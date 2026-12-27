@@ -500,6 +500,7 @@ def start_worktree_race(
                 clone_mode=("cow" if cow_seed else str(wt_cfg.get("clone_mode") or "standard")),
                 seed_from=list(wt_cfg.get("seed_from") or []),
                 allow_cow_fallback=bool(wt_cfg.get("allow_cow_fallback", True)),
+                allocate_ports=True,
                 read_only=bool(read_only_verifier),
             )
         except Exception as exc:

@@ -34,7 +34,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -3458,18 +3458,238 @@ def _priv06_is_triage_inbox_epic(
     return False
 
 
+_PRIV06_ID_SEGMENT_RE = re.compile(r"[A-Za-z0-9_]+(?:-[A-Za-z0-9][A-Za-z0-9_]*)*")
+_PRIV06_EPIC_SEG_RE = re.compile(r"[^/\-_]+")
+_PRIV06_WORD_RE = re.compile(r"\w+")
+_PRIV06_EPIC_DELIM_CHARS = frozenset({"/", "-", "_"})
+
+
+class _Priv06TokenMatch:
+    """Lightweight ``re.Match``-compatible hit returned by ``_Priv06TokenSetMatcher``."""
+
+    __slots__ = ("_text", "_start", "_end")
+
+    def __init__(self, text: str, start: int, end: int) -> None:
+        self._text = text
+        self._start = start
+        self._end = end
+
+    def group(self, index: int = 0) -> str:
+        if index != 0:
+            raise IndexError(f"no such group: {index}")
+        return self._text
+
+    def start(self, index: int = 0) -> int:
+        if index != 0:
+            raise IndexError(f"no such group: {index}")
+        return self._start
+
+    def end(self, index: int = 0) -> int:
+        if index != 0:
+            raise IndexError(f"no such group: {index}")
+        return self._end
+
+    def span(self, index: int = 0) -> tuple[int, int]:
+        if index != 0:
+            raise IndexError(f"no such group: {index}")
+        return (self._start, self._end)
+
+
+class _Priv06TokenSetMatcher:
+    """O(tokens) ``frozenset`` matcher for exact PRIV-06 card IDs.
+
+    Preserves the exact boundary semantics of
+    ``(?<![A-Za-z0-9_-])(?:<id>)(?![A-Za-z0-9_]|-[A-Za-z0-9])`` without compiling
+    a giant alternation regex, while exposing ``.search()`` and ``.finditer()``
+    for all callers (``cns_privacy``, ``cns_publish_audit``, ``cns_hub``).
+    """
+
+    __slots__ = ("_fast_ids", "_extra_re")
+
+    def __init__(self, exact_ids: Iterable[str]) -> None:
+        fast: set[str] = set()
+        extra: list[str] = []
+        for cid in exact_ids:
+            if not cid:
+                continue
+            if _PRIV06_ID_SEGMENT_RE.fullmatch(cid):
+                fast.add(cid)
+            else:
+                extra.append(cid)
+        self._fast_ids: frozenset[str] = frozenset(fast)
+        if extra:
+            extra_sorted = sorted(set(extra), key=lambda s: (-len(s), s))
+            self._extra_re: re.Pattern[str] | None = re.compile(
+                r"(?<![A-Za-z0-9_-])(?:"
+                + "|".join(re.escape(cid) for cid in extra_sorted)
+                + r")(?![A-Za-z0-9_]|-[A-Za-z0-9])"
+            )
+        else:
+            self._extra_re = None
+
+    def __bool__(self) -> bool:
+        return bool(self._fast_ids or self._extra_re is not None)
+
+    def _iter_fast(self, text: str) -> Iterator[_Priv06TokenMatch]:
+        if not self._fast_ids or not text:
+            return
+        fast = self._fast_ids
+        for m in _PRIV06_ID_SEGMENT_RE.finditer(text):
+            s = m.start()
+            if s > 0 and text[s - 1] == "-":
+                continue
+            tok = m.group(0)
+            if tok in fast:
+                yield _Priv06TokenMatch(tok, s, m.end())
+
+    def finditer(self, text: str) -> Iterator[_Priv06TokenMatch]:
+        if not text:
+            return
+        if self._extra_re is None:
+            yield from self._iter_fast(text)
+            return
+        hits: list[_Priv06TokenMatch] = list(self._iter_fast(text))
+        for m in self._extra_re.finditer(text):
+            hits.append(_Priv06TokenMatch(m.group(0), m.start(), m.end()))
+        if not hits:
+            return
+        hits.sort(key=lambda hm: (hm._start, -(hm._end - hm._start)))
+        last_end = -1
+        for hm in hits:
+            if hm._start >= last_end:
+                yield hm
+                last_end = hm._end
+
+    def search(self, text: str) -> _Priv06TokenMatch | None:
+        if not text:
+            return None
+        best: _Priv06TokenMatch | None = None
+        for m in self._iter_fast(text):
+            best = m
+            break
+        if self._extra_re is not None:
+            m_extra = self._extra_re.search(text)
+            if m_extra is not None and (
+                best is None
+                or m_extra.start() < best._start
+                or (m_extra.start() == best._start and m_extra.end() > best._end)
+            ):
+                best = _Priv06TokenMatch(m_extra.group(0), m_extra.start(), m_extra.end())
+        return best
+
+
+class _Priv06EpicRefIndex:
+    """O(tokens) ``frozenset`` index for private epic IDs.
+
+    Supports both carrier ref segment boundaries ``(?:^|/|-|_)<id>(?:$|/|-|_)``
+    and word boundaries ``\\b<id>\\b`` without ``O(refs * private_epics)`` regex loops.
+    """
+
+    __slots__ = (
+        "_seg_fast",
+        "_seg_spans",
+        "_seg_first_tokens",
+        "_seg_extra_ids",
+        "_word_fast",
+        "_word_extra_ids",
+    )
+
+    def __init__(self, epic_ids: Iterable[str]) -> None:
+        seg_fast: set[str] = set()
+        seg_spans: set[int] = set()
+        seg_first: set[str] = set()
+        seg_extra: list[str] = []
+        word_fast: set[str] = set()
+        word_extra: list[str] = []
+        for ep_id in sorted(set(epic_ids)):
+            if not ep_id:
+                continue
+            if ep_id[0] in _PRIV06_EPIC_DELIM_CHARS or ep_id[-1] in _PRIV06_EPIC_DELIM_CHARS:
+                seg_extra.append(ep_id)
+            else:
+                parts = _PRIV06_EPIC_SEG_RE.findall(ep_id)
+                if parts:
+                    seg_fast.add(ep_id)
+                    seg_spans.add(len(parts))
+                    seg_first.add(parts[0])
+                else:
+                    seg_extra.append(ep_id)
+            if _PRIV06_WORD_RE.fullmatch(ep_id):
+                word_fast.add(ep_id)
+            else:
+                word_extra.append(ep_id)
+        self._seg_fast: frozenset[str] = frozenset(seg_fast)
+        self._seg_spans: tuple[int, ...] = tuple(sorted(seg_spans))
+        self._seg_first_tokens: frozenset[str] = frozenset(seg_first)
+        self._seg_extra_ids: tuple[str, ...] = tuple(seg_extra)
+        self._word_fast: frozenset[str] = frozenset(word_fast)
+        self._word_extra_ids: tuple[str, ...] = tuple(word_extra)
+
+    def match_ref_ids(self, norm_ref: str) -> list[str]:
+        if not norm_ref or (not self._seg_fast and not self._seg_extra_ids):
+            return []
+        found: set[str] = set()
+        if self._seg_fast:
+            spans_pos = [(m.start(), m.end()) for m in _PRIV06_EPIC_SEG_RE.finditer(norm_ref)]
+            n = len(spans_pos)
+            seg_fast = self._seg_fast
+            first_tokens = self._seg_first_tokens
+            for i in range(n):
+                if norm_ref[spans_pos[i][0] : spans_pos[i][1]] not in first_tokens:
+                    continue
+                for k in self._seg_spans:
+                    end_i = i + k - 1
+                    if end_i >= n:
+                        break
+                    cand = norm_ref[spans_pos[i][0] : spans_pos[end_i][1]]
+                    if cand in seg_fast:
+                        found.add(cand)
+        for ep_id in self._seg_extra_ids:
+            if re.search(rf"(?:^|/|-|_){re.escape(ep_id)}(?:$|/|-|_)", norm_ref):
+                found.add(ep_id)
+        return sorted(found)
+
+    def match_word_positions(self, text: str) -> dict[str, int]:
+        if not text or (not self._word_fast and not self._word_extra_ids):
+            return {}
+        found: dict[str, int] = {}
+        if self._word_fast:
+            word_fast = self._word_fast
+            for m in _PRIV06_WORD_RE.finditer(text):
+                tok = m.group(0)
+                if tok in word_fast and tok not in found:
+                    found[tok] = m.start()
+        for ep_id in self._word_extra_ids:
+            m_ep = re.search(rf"\b{re.escape(ep_id)}\b", text)
+            if m_ep is not None and ep_id not in found:
+                found[ep_id] = m_ep.start()
+        return found
+
+
+def _get_priv06_epic_index(root: Path, private_epic_ids: set[str]) -> _Priv06EpicRefIndex:
+    cache = _scan_cache()
+    ckey = ("priv06_epic_index", str(root))
+    if cache is not None and ckey in cache:
+        return cache[ckey]
+    idx = _Priv06EpicRefIndex(private_epic_ids)
+    if cache is not None:
+        cache[ckey] = idx
+    return idx
+
+
 def _priv06_epic_scope(
     root: Path,
     configured_streams: list[dict[str, Any]],
     eff_policy: dict[str, Any],
 ) -> tuple[set[str], Any, Any, Any]:
-    """Repo-wide private epic IDs and private card-ID regexes for PRIV-06.
+    """Repo-wide private epic IDs and private card-ID matchers for PRIV-06.
 
-    Returns ``(private_epic_ids, exclusive_prefix_id_re, exclusive_prefix_num_re, exact_private_card_id_re)``.
-    The exact-ID regex covers cards that live in private epics even when their prefix is a built-in
-    or public stage (e.g. a private ``CRM-02``); IDs that also exist as a public card are excluded
-    from bare-ID matching because a bare reference is then indistinguishable from the public card
-    (epic-qualified references still match through the private epic ID).
+    Returns ``(private_epic_ids, exclusive_prefix_id_re, exclusive_prefix_num_re, exact_private_card_id_matcher)``.
+    The exact-ID matcher is an O(tokens) ``frozenset`` matcher covering cards that live in private
+    epics even when their prefix is a built-in or public stage (e.g. a private ``CRM-02``); IDs that
+    also exist as a public card are excluded from bare-ID matching because a bare reference is then
+    indistinguishable from the public card (epic-qualified references still match through the private
+    epic ID).
 
     Identical for every card in a repo, so it is memoized inside :func:`repo_scan_scope`
     instead of being rebuilt per card (which made full audits O(cards x epics)).
@@ -3520,19 +3740,12 @@ def _priv06_epic_scope(
         if private_exclusive_prefixes
         else None
     )
-    exact_private_ids = sorted(private_card_ids - public_card_ids, key=lambda s: (-len(s), s))
-    priv_exact_id_re = (
-        re.compile(
-            r"(?<![A-Za-z0-9_-])(?:"
-            + "|".join(re.escape(cid) for cid in exact_private_ids)
-            + r")(?![A-Za-z0-9_]|-[A-Za-z0-9])"
-        )
-        if exact_private_ids
-        else None
-    )
+    exact_private_ids = private_card_ids - public_card_ids
+    priv_exact_id_re = _Priv06TokenSetMatcher(exact_private_ids) if exact_private_ids else None
     result = (private_epic_ids, priv_pfx_id_re, priv_pfx_num_re, priv_exact_id_re)
     if cache is not None:
         cache[ckey] = result
+        cache[("priv06_epic_index", str(root))] = _Priv06EpicRefIndex(private_epic_ids)
     return result
 
 
@@ -3631,6 +3844,7 @@ def check_priv06_references(
     private_epic_ids, priv_pfx_id_re, priv_pfx_num_re, priv_exact_id_re = _priv06_epic_scope(
         root, configured_streams, eff_policy
     )
+    private_epic_index = _get_priv06_epic_index(root, private_epic_ids)
 
     # Each hit: {"where": str, "label": str, "ref": str, "line": int | None}; rendered at the end so
     # raw private identifiers can be replaced by ``private-ref:<sha8>`` tokens in redacted mode.
@@ -3652,9 +3866,9 @@ def check_priv06_references(
             cp_low = cp.lower()
             if low == cp_low or low.startswith(cp_low + "/") or ("/" + cp_low + "/") in low:
                 return ("private stream path", val)
-        for ep_id in sorted(private_epic_ids):
-            if re.search(rf"\b{re.escape(ep_id)}\b", norm):
-                return ("private epic ID", ep_id)
+        ep_hits = private_epic_index.match_word_positions(norm)
+        if ep_hits:
+            return ("private epic ID", min(ep_hits))
         if priv_pfx_id_re is not None:
             m_pfx = priv_pfx_id_re.search(norm)
             if m_pfx:
@@ -3739,10 +3953,9 @@ def check_priv06_references(
                     if suffix and suffix.lower() not in ("/_cns", "/_cns/work", "/_eos", "/_eos/work"):
                         _add_body_hit("configured private stream path", cp, eff_body, m_cp.group(0), idx=m_cp.start())
                         break
-        for ep_id in sorted(private_epic_ids):
-            m_ep = re.search(rf"\b{re.escape(ep_id)}\b", eff_body)
-            if m_ep:
-                _add_body_hit("private epic ID", ep_id, eff_body, ep_id, idx=m_ep.start())
+        ep_body_hits = private_epic_index.match_word_positions(eff_body)
+        for ep_id in sorted(ep_body_hits):
+            _add_body_hit("private epic ID", ep_id, eff_body, ep_id, idx=ep_body_hits[ep_id])
         if priv_pfx_num_re is not None:
             for m_pfx in priv_pfx_num_re.finditer(eff_body):
                 _add_body_hit("private-stream card ID", m_pfx.group(0), eff_body, m_pfx.group(0), idx=m_pfx.start())
@@ -4594,10 +4807,10 @@ def _scan_carrier_ref_name_findings(
     private_epic_ids, priv_pfx_id_re, _priv_pfx_num_re, priv_exact_id_re = _priv06_epic_scope(
         root, configured_streams, policy
     )
+    private_epic_index = _get_priv06_epic_index(root, private_epic_ids)
     priv_reasons: list[str] = []
-    for ep_id in sorted(private_epic_ids):
-        if re.search(rf"(?:^|/|-|_){re.escape(ep_id)}(?:$|/|-|_)", norm_ref):
-            priv_reasons.append(f"private epic ID {private_ref_token(ep_id) if redact_findings else repr(ep_id)}")
+    for ep_id in private_epic_index.match_ref_ids(norm_ref):
+        priv_reasons.append(f"private epic ID {private_ref_token(ep_id) if redact_findings else repr(ep_id)}")
     if priv_pfx_id_re is not None:
         m_pfx = priv_pfx_id_re.search(norm_ref)
         if m_pfx:

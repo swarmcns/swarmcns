@@ -24121,6 +24121,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     wt_sp.add_argument("--no-sync-allowlist", dest="no_sync_allowlist", action="store_true", help="skip copying .eos-worktree-allowlist env files")
     wt_sp.add_argument("--bind", action="store_true", help="also update the card front-matter worktree and branch")
     wt_sp.add_argument("--read-only", dest="read_only", action="store_true", help="apply OS read-only verifier permissions to the spawned worktree")
+    wt_sp.add_argument("--allocate-ports", dest="allocate_ports", action="store_true", default=None, help="opt in to allocating a disjoint localhost port range for this worktree")
     wt_sp.add_argument("--port-start", dest="port_start", type=int, default=None, help="override localhost port allocation start (default: 4100)")
     wt_sp.add_argument("--port-span", dest="port_span", type=int, default=None, help="override localhost port allocation span per worktree (default: 10)")
     wt_sp.add_argument("--slot-index", dest="slot_index", type=int, default=None, help="request a specific port slot index")
@@ -31842,6 +31843,7 @@ def _main_bound(
                     port_start=getattr(args, "port_start", None),
                     port_span=getattr(args, "port_span", None),
                     slot_index=getattr(args, "slot_index", None),
+                    allocate_ports=getattr(args, "allocate_ports", None),
                     read_only=bool(getattr(args, "read_only", False)),
                 )
                 if args.bind:
@@ -31867,7 +31869,9 @@ def _main_bound(
                 if args.as_json:
                     print(json.dumps(sp_res, indent=2))
                 else:
-                    extras = f", ports={sp_res.get('port_base')}-{sp_res.get('port_end')}"
+                    extras = ""
+                    if sp_res.get("port_base") is not None and sp_res.get("port_end") is not None:
+                        extras = f", ports={sp_res.get('port_base')}-{sp_res.get('port_end')}"
                     if sp_res.get("read_only"):
                         extras += ", read-only"
                     print(f"spawned {sp_res['worktree']} (branch={sp_res['branch']}, epoch={sp_res['epoch']}{extras})")

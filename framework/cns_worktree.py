@@ -1199,6 +1199,48 @@ def resolve_port_config(
     return _validate_port_bounds(eff_start, eff_span)
 
 
+def _resolve_allocate_ports(
+    repo_root: Path | str,
+    *,
+    allocate_ports: bool | None = None,
+    port_start: int | None = None,
+    port_span: int | None = None,
+    slot_index: int | None = None,
+) -> bool:
+    """Return True when a worktree spawn should allocate a disjoint localhost port range.
+
+    Lazy/opt-in policy (Tier-0 zero ceiling): allocates only when ``allocate_ports is True``,
+    any explicit port arg (``port_start``/``port_span``/``slot_index``) is provided, or
+    ``allocate_ports is None`` and ``worktrees.allocate_ports`` (or ``worktree.allocate_ports``)
+    is ``true`` in ``cns_repo_config.yaml``.
+    """
+    if allocate_ports is not None and not isinstance(allocate_ports, bool):
+        raise WorktreeError(f"allocate_ports must be a boolean or None, got {allocate_ports!r}")
+    if allocate_ports is True:
+        return True
+    if port_start is not None or port_span is not None or slot_index is not None:
+        return True
+    if allocate_ports is None:
+        primary = resolve_primary_repo_root(repo_root)
+        repo_cfg = cns_config.load_repo_config(repo_root=primary)
+        wt_plural = repo_cfg.get("worktrees") if isinstance(repo_cfg, dict) else None
+        wt_singular = repo_cfg.get("worktree") if isinstance(repo_cfg, dict) else None
+        raw_val: Any = None
+        if isinstance(wt_plural, dict) and "allocate_ports" in wt_plural and wt_plural["allocate_ports"] is not None:
+            raw_val = wt_plural["allocate_ports"]
+        elif (
+            isinstance(wt_singular, dict)
+            and "allocate_ports" in wt_singular
+            and wt_singular["allocate_ports"] is not None
+        ):
+            raw_val = wt_singular["allocate_ports"]
+        if raw_val is not None:
+            if not isinstance(raw_val, bool):
+                raise WorktreeError(f"worktrees.allocate_ports must be a boolean, got {raw_val!r}")
+            return raw_val
+    return False
+
+
 def _collect_active_port_ranges(
     lineage_map: dict[str, dict[str, Any]],
     *,
@@ -3129,6 +3171,7 @@ def spawn_worktree(
     port_start: int | None = None,
     port_span: int | None = None,
     slot_index: int | None = None,
+    allocate_ports: bool | None = None,
     read_only: bool = False,
     write_env_file: bool = True,
 ) -> dict[str, Any]:
@@ -3160,18 +3203,28 @@ def spawn_worktree(
     if epoch_num < 1:
         raise WorktreeError(f"epoch must be >= 1 (got {epoch!r})")
 
-    eff_port_start, eff_port_span = resolve_port_config(
+    do_allocate_ports = _resolve_allocate_ports(
         primary,
+        allocate_ports=allocate_ports,
         port_start=port_start,
         port_span=port_span,
-    )
-    # Fail closed before creating the worktree if no port slot is available.
-    _select_disjoint_port_range(
-        _collect_active_port_ranges(_safe_load_lineage_map(primary)),
-        eff_port_start,
-        eff_port_span,
         slot_index=slot_index,
     )
+    eff_port_start: int | None = None
+    eff_port_span: int | None = None
+    if do_allocate_ports:
+        eff_port_start, eff_port_span = resolve_port_config(
+            primary,
+            port_start=port_start,
+            port_span=port_span,
+        )
+        # Fail closed before creating the worktree if no port slot is available.
+        _select_disjoint_port_range(
+            _collect_active_port_ranges(_safe_load_lineage_map(primary)),
+            eff_port_start,
+            eff_port_span,
+            slot_index=slot_index,
+        )
 
     cfg = get_worktree_settings(primary)
     eff_prefix = (branch_prefix if branch_prefix is not None else cfg.get("branch_prefix")) or DEFAULT_BRANCH_PREFIX
@@ -3272,13 +3325,19 @@ def spawn_worktree(
         with worktree_lineage_lock(primary):
             data = load_worktree_lineage(primary)
             wt_key = str(resolved_wt)
-            occupied = _collect_active_port_ranges(data["worktrees"], exclude_worktree=wt_key)
-            port_alloc = _select_disjoint_port_range(
-                occupied,
-                eff_port_start,
-                eff_port_span,
-                slot_index=slot_index,
-            )
+            if do_allocate_ports:
+                assert eff_port_start is not None and eff_port_span is not None
+                occupied = _collect_active_port_ranges(data["worktrees"], exclude_worktree=wt_key)
+                port_alloc: dict[str, int | None] = dict(
+                    _select_disjoint_port_range(
+                        occupied,
+                        eff_port_start,
+                        eff_port_span,
+                        slot_index=slot_index,
+                    )
+                )
+            else:
+                port_alloc = {"port_base": None, "port_span": None, "port_end": None}
             data["worktrees"][wt_key] = {
                 "worktree": wt_key,
                 "base_commit": base_sha,
@@ -3297,13 +3356,19 @@ def spawn_worktree(
             "card_uid": eff_card_uid,
         }
     else:
-        occupied = _collect_active_port_ranges(_safe_load_lineage_map(primary))
-        port_alloc = _select_disjoint_port_range(
-            occupied,
-            eff_port_start,
-            eff_port_span,
-            slot_index=slot_index,
-        )
+        if do_allocate_ports:
+            assert eff_port_start is not None and eff_port_span is not None
+            occupied = _collect_active_port_ranges(_safe_load_lineage_map(primary))
+            port_alloc = dict(
+                _select_disjoint_port_range(
+                    occupied,
+                    eff_port_start,
+                    eff_port_span,
+                    slot_index=slot_index,
+                )
+            )
+        else:
+            port_alloc = {"port_base": None, "port_span": None, "port_end": None}
         forked_from = {
             "base_commit": base_sha,
             "parent_branch": eff_parent_branch,
@@ -3311,7 +3376,12 @@ def spawn_worktree(
         }
 
     env_file_path: str | None = None
-    if write_env_file:
+    if (
+        write_env_file
+        and port_alloc["port_base"] is not None
+        and port_alloc["port_span"] is not None
+        and port_alloc["port_end"] is not None
+    ):
         env_file_path = str(
             _write_worktree_env_file(
                 primary,
@@ -3371,6 +3441,7 @@ def spawn_chain_worktree(
     port_start: int | None = None,
     port_span: int | None = None,
     slot_index: int | None = None,
+    allocate_ports: bool | None = None,
     read_only: bool = False,
     write_env_file: bool = True,
 ) -> dict[str, Any]:
@@ -3434,6 +3505,7 @@ def spawn_chain_worktree(
         port_start=port_start,
         port_span=port_span,
         slot_index=slot_index,
+        allocate_ports=allocate_ports,
         read_only=read_only,
         write_env_file=write_env_file,
     )

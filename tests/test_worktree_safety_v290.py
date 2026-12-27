@@ -192,9 +192,9 @@ def test_port_config_resolution_yaml_and_git_config_fallback(tmp_path: Path) -> 
 
 def test_spawn_worktree_disjoint_ports_env_exclude_and_gap_reuse(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "ports-repo")
-    sp1 = cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-01", epoch=1, base_ref="main")
-    sp2 = cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-02", epoch=1, base_ref="main")
-    sp3 = cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-03", epoch=1, base_ref="main")
+    sp1 = cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-01", epoch=1, base_ref="main", allocate_ports=True)
+    sp2 = cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-02", epoch=1, base_ref="main", allocate_ports=True)
+    sp3 = cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-03", epoch=1, base_ref="main", allocate_ports=True)
 
     assert (sp1["port_base"], sp1["port_span"], sp1["port_end"]) == (4100, 10, 4109)
     assert (sp2["port_base"], sp2["port_span"], sp2["port_end"]) == (4110, 10, 4119)
@@ -243,12 +243,12 @@ def test_spawn_worktree_disjoint_ports_env_exclude_and_gap_reuse(tmp_path: Path)
     assert len(gc_res["removed"]) == 1
     assert Path(gc_res["removed"][0]["path"]) == Path(os.path.realpath(sp2["worktree"]))
 
-    sp4 = cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-04", epoch=1, base_ref="main")
+    sp4 = cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-04", epoch=1, base_ref="main", allocate_ports=True)
     assert (sp4["port_base"], sp4["port_span"], sp4["port_end"]) == (4110, 10, 4119)
 
     # Explicit slot_index overlap refused without leaving a worktree behind
     with pytest.raises(cns_worktree.WorktreeError, match="overlaps"):
-        cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-05", slot_index=0, base_ref="main")
+        cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-05", slot_index=0, base_ref="main", allocate_ports=True)
     assert not (tmp_path / "ports-repo-wt-EPIC_064_WTR-S1-05-e1").exists()
 
     # Overflow above 65535 fails closed without creating a worktree
@@ -260,6 +260,7 @@ def test_spawn_worktree_disjoint_ports_env_exclude_and_gap_reuse(tmp_path: Path)
             port_start=65530,
             port_span=10,
             base_ref="main",
+            allocate_ports=True,
         )
     assert not (tmp_path / "ports-repo-wt-EPIC_064_WTR-S1-06-e1").exists()
 
@@ -296,6 +297,7 @@ def test_port_allocation_heterogeneous_spans_and_concurrent_spawns(tmp_path: Pat
             f"C-{idx}",
             epoch=1,
             base_ref="main",
+            allocate_ports=True,
         )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -429,7 +431,7 @@ def test_snapshot_dirty_worktree_preserves_index_and_captures_all_non_ignored(tm
 
 def test_discard_worktree_and_gc_backup_guards(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "disc-repo")
-    sp_dirty = cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-D1", epoch=1, base_ref="main")
+    sp_dirty = cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-D1", epoch=1, base_ref="main", allocate_ports=True)
     wt_dirty = Path(sp_dirty["worktree"])
     (wt_dirty / "wip.txt").write_text("important wip\n", encoding="utf-8")
     (wt_dirty / "README.md").write_text("changed readme\n", encoding="utf-8")
@@ -479,7 +481,7 @@ def test_discard_worktree_and_gc_backup_guards(tmp_path: Path) -> None:
     assert _git(repo, "show", f"{ok_disc['backup_ref']}:README.md").stdout == "changed readme\n"
 
     # Port 4100 is freed and reused on next spawn
-    sp_reuse = cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-D2", epoch=1, base_ref="main")
+    sp_reuse = cns_worktree.spawn_worktree(repo, "EPIC_064_WTR", "S1-D2", epoch=1, base_ref="main", allocate_ports=True)
     assert sp_reuse["port_base"] == 4100
     wt_d2 = Path(sp_reuse["worktree"])
     (wt_d2 / "gc_wip.txt").write_text("gc saved me\n", encoding="utf-8")
