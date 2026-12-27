@@ -56,6 +56,7 @@ import cns_device  # noqa: E402
 import cns_followon  # noqa: E402
 import cns_llm_router  # noqa: E402
 import cns_mandates  # noqa: E402
+import cns_models  # noqa: E402
 import cns_privacy  # noqa: E402
 import cns_proof  # noqa: E402
 import cns_reflex  # noqa: E402
@@ -750,6 +751,63 @@ def _claim_card_with_skipped_precedence(
             ack_precedence=f"Autopilot skipped {top_cid} (cyclic deadlock or claim error)",
             **claim_kwargs,
         )
+
+
+def resolve_autopilot_step_class_route(
+    repo_root: Path | str,
+    *,
+    step_class: str = "implement",
+    scope_id: str | None = None,
+    egress_policy: str | None = None,
+    repo_config: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve opt-in step-class model composition route for Autopilot.
+
+    Returns ``None`` immediately when ``models.composition`` is not configured,
+    guaranteeing zero behavior change on existing repositories. When configured,
+    enforces egress constraints (``local_only`` / ``zdr_only``) and cross-lab
+    independence fail-closed.
+    """
+    primary_root = _resolve_repo_root(repo_root)
+    eff_cfg = (
+        dict(repo_config)
+        if isinstance(repo_config, Mapping)
+        else cns_config.load_repo_config(repo_root=primary_root)
+    )
+    if not cns_models.is_composition_configured(eff_cfg):
+        return None
+    try:
+        plan = cns_models.resolve_composition_plan(
+            primary_root,
+            scope_id=scope_id,
+            egress_policy=egress_policy,
+            step_class=step_class,
+            repo_config=eff_cfg,
+        )
+    except cns_models.ModelCompositionError as exc:
+        return {
+            "ok": False,
+            "gate_decision": f"deny_model_composition:{exc.code}",
+            "reason": str(exc),
+            "step_class": step_class,
+        }
+    step = dict(plan["selected_step"])
+    return {
+        "ok": True,
+        "gate_decision": "allow",
+        "step_class": plan["selected_step_class"],
+        "composition_preset": plan["preset"],
+        "egress_policy": plan["egress_policy"],
+        "provider": step["provider"],
+        "model": step["model"],
+        "model_family": step["model_family"],
+        "model_lab": step["lab"],
+        "is_local": step["is_local"],
+        "zdr_compliant": step["zdr_compliant"],
+        "implement_lab": plan["implement_lab"],
+        "blind_verify_lab": plan["blind_verify_lab"],
+        "selected_profile": f"composition:{plan['preset']}:{plan['selected_step_class']}",
+    }
 
 
 def _resolve_epic_scope_for_autopilot(
@@ -2763,6 +2821,30 @@ def _execute_claimed_card_worker(
         )
         if not eff_route.get("ok", True):
             persona_route_err = str(eff_route.get("gate_decision") or "deny_untrusted_card_override")
+        elif cns_models.is_composition_configured(repo_config):
+            comp_step = "blind_verify" if route_surface == "cross_model_verifier" else "implement"
+            comp_scope = str(card.opt("scope_id") or "").strip() or ("local_private" if is_private else "public")
+            comp_route = resolve_autopilot_step_class_route(
+                primary_root,
+                step_class=comp_step,
+                scope_id=comp_scope,
+                repo_config=repo_config,
+            )
+            if comp_route is not None:
+                if not comp_route.get("ok", False):
+                    persona_route_err = str(comp_route.get("gate_decision") or "deny_model_composition")
+                else:
+                    eff_route = {
+                        **eff_route,
+                        "selected_profile": comp_route["selected_profile"],
+                        "provider": comp_route["provider"],
+                        "model": comp_route["model"],
+                        "model_family": comp_route["model_family"],
+                        "model_lab": comp_route["model_lab"],
+                        "step_class": comp_route["step_class"],
+                        "egress_policy": comp_route["egress_policy"],
+                        "composition_preset": comp_route["composition_preset"],
+                    }
 
     if persona_route_err:
         rewind_res = archive_and_rewind_failed_run(
@@ -2836,6 +2918,12 @@ def _execute_claimed_card_worker(
         "CNS_MODEL_ID": model_id,
         "CNS_MODEL_FAMILY": resolved_model_family,
     }
+    if eff_route.get("step_class"):
+        extra_persona_model_env["CNS_STEP_CLASS"] = str(eff_route["step_class"])
+    if eff_route.get("model_lab"):
+        extra_persona_model_env["CNS_MODEL_LAB"] = str(eff_route["model_lab"])
+    if eff_route.get("egress_policy"):
+        extra_persona_model_env["CNS_EGRESS_POLICY"] = str(eff_route["egress_policy"])
 
     active_card_ctx = _build_active_card_context(
         ep,
