@@ -597,7 +597,7 @@ theorem unacked_authoritative_high_priority_pinned
     evaluateBoardPriorityRolloverGate p r false quotaExceeded capHit scope =
       BoardPriorityRolloverDecision.pin_retain := by
   rw [table_matches_model]
-  cases p <;> cases r <;> first | rfl | cases hp | cases hr
+  cases p <;> cases r <;> first | rfl | exact absurd hp (by decide) | exact absurd hr (by decide)
 
 /-- No unacked high-priority message is ever evicted during rollover. -/
 theorem unacked_high_priority_never_evicted
@@ -605,7 +605,7 @@ theorem unacked_high_priority_never_evicted
     (hp : isHighPriority p = true) :
     isEvicted (evaluateBoardPriorityRolloverGate p r false quotaExceeded capHit scope) = false := by
   rw [table_matches_model]
-  cases p <;> cases r <;> cases quotaExceeded <;> first | rfl | cases hp
+  cases p <;> cases r <;> cases quotaExceeded <;> first | rfl | exact absurd hp (by decide)
 
 /-- Non-authoritative unacked high-priority excess routes to quarantine_overflow. -/
 theorem non_leader_high_priority_quota_quarantined
@@ -614,7 +614,7 @@ theorem non_leader_high_priority_quota_quarantined
     evaluateBoardPriorityRolloverGate p r false true capHit scope =
       BoardPriorityRolloverDecision.quarantine_overflow := by
   rw [table_matches_model]
-  cases p <;> cases r <;> first | rfl | cases hp | cases hr
+  cases p <;> cases r <;> first | rfl | exact absurd hp (by decide) | exact absurd hr (by decide)
 
 /-- Acked ephemeral chatter rolls over deterministically when the channel cap is hit. -/
 theorem acked_ephemeral_rolls_over_at_cap
@@ -631,7 +631,7 @@ theorem authoritative_never_quarantined
     evaluateBoardPriorityRolloverGate p r acked quotaExceeded capHit scope ≠
       BoardPriorityRolloverDecision.quarantine_overflow := by
   rw [table_matches_model]
-  cases p <;> cases r <;> cases acked <;> cases quotaExceeded <;> cases capHit <;> first | decide | cases hr
+  cases p <;> cases r <;> cases acked <;> cases quotaExceeded <;> cases capHit <;> cases scope <;> first | decide | exact absurd hr (by decide)
 
 /-- Exhaustive coverage: every state maps to one of the 4 decisions. -/
 theorem gate_exhaustive_coverage
