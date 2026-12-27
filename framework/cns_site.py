@@ -3191,9 +3191,9 @@ def render_site_html(
             (
                 f'<script>window.__CNS_APP_SHELL__ = true;</script>\n'
                 f'  <script src="/assets/cns-lens-widget.js?v={lens_js_ver}" defer></script>\n'
+                f'  <script src="/assets/app.js?v={js_ver}" defer></script>\n'
                 f'  <script src="/assets/lens_lean.js?v={lens_lean_ver}" defer></script>\n'
-                f'  <script src="/assets/lens_exp_dialectic.js?v={lens_ed_ver}" defer></script>\n'
-                f'  <script src="/assets/app.js?v={js_ver}" defer></script>'
+                f'  <script src="/assets/lens_exp_dialectic.js?v={lens_ed_ver}" defer></script>'
             ),
         )
         return rendered
@@ -3202,9 +3202,10 @@ def render_site_html(
     lens_js_entry = _load_static_asset_entry("cns-lens-widget.js")
     lens_lean_entry = _load_static_asset_entry("lens_lean.js")
     lens_ed_entry = _load_static_asset_entry("lens_exp_dialectic.js")
-    lens_js_parts = [
+    widget_js_parts = [lens_js_entry["raw"].decode("utf-8")] if lens_js_entry is not None else []
+    post_app_lens_parts = [
         entry["raw"].decode("utf-8")
-        for entry in (lens_js_entry, lens_lean_entry, lens_ed_entry)
+        for entry in (lens_lean_entry, lens_ed_entry)
         if entry is not None
     ]
     js = (ASSETS_DIR / "app.js").read_text(encoding="utf-8")
@@ -3222,7 +3223,10 @@ def render_site_html(
         "__EOS_I18N_BUNDLES_JSON__",
         _safe_json_for_script(i18n_bundles, compact=True) if i18n_bundles is not None else "null",
     )
-    rendered = rendered.replace("__EOS_INLINE_JS__", "\n".join([*lens_js_parts, js]) if lens_js_parts else js)
+    rendered = rendered.replace(
+        "__EOS_INLINE_JS__",
+        "\n".join([*widget_js_parts, js, *post_app_lens_parts]),
+    )
     return rendered
 
 

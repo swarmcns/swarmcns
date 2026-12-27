@@ -524,11 +524,13 @@
     var positions = {};
     var depthKeys = Object.keys(byDepth).map(Number).sort(function (a, b) { return a - b; });
     var cols = Math.max(1, depthKeys.length);
-    var padX = 68;
+    var padLeft = 48;
+    var padRight = shownLabelReserve(nodes.length);
     var padY = 38;
+    var usableW = Math.max(120, width - padLeft - padRight);
     for (var c = 0; c < depthKeys.length; c++) {
       var group = byDepth[depthKeys[c]];
-      var x = cols === 1 ? width / 2 : padX + (c / (cols - 1)) * (width - padX * 2);
+      var x = cols === 1 ? padLeft + usableW * 0.25 : padLeft + (c / (cols - 1)) * usableW;
       for (var r = 0; r < group.length; r++) {
         var y = group.length === 1 ? height / 2 : padY + (r / (group.length - 1)) * (height - padY * 2);
         var nid = sanitizeText(group[r].node_id || group[r].id || (depthKeys[c] + "-" + r));
@@ -536,6 +538,10 @@
       }
     }
     return positions;
+  }
+
+  function shownLabelReserve(count) {
+    return count <= 36 ? 185 : 56;
   }
 
   function renderSolutionTree(doc, block, opts) {
@@ -548,6 +554,18 @@
     }
     var maxRender = Math.min(nodes.length, 240);
     var shownNodes = nodes.slice(0, maxRender);
+    // Derive fallback edges from node.parents when explicit edges are absent
+    var effectiveEdges = edges.slice();
+    if (!effectiveEdges.length) {
+      for (var ni = 0; ni < shownNodes.length; ni++) {
+        var nd = shownNodes[ni] || {};
+        var childId = sanitizeText(nd.node_id || nd.id || "");
+        var parents = Array.isArray(nd.parents) ? nd.parents : [];
+        for (var pi = 0; pi < parents.length; pi++) {
+          effectiveEdges.push({ from: sanitizeText(parents[pi]), to: childId, rel: "depends_on" });
+        }
+      }
+    }
     var canvas = el(doc, "canvas", "cns-lens-tree-canvas");
     var ctx = null;
     try {
@@ -556,7 +574,7 @@
       ctx = null;
     }
     var cssW = 860;
-    var cssH = 320;
+    var cssH = 340;
     var positions = layoutTreeNodes(shownNodes, cssW, cssH);
 
     if (ctx) {
@@ -567,17 +585,35 @@
       if (typeof ctx.scale === "function") ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, cssW, cssH);
 
-      // Draw edges
-      ctx.lineWidth = 1.25;
-      for (var e = 0; e < edges.length; e++) {
-        var ed = edges[e] || {};
-        var fromPos = positions[sanitizeText(ed.from)];
-        var toPos = positions[sanitizeText(ed.to)];
+      var isDark = false;
+      try {
+        var de = doc && doc.documentElement;
+        isDark = Boolean(de && (de.getAttribute("data-theme") === "dark" || (de.classList && de.classList.contains("dark"))));
+      } catch (_tErr) {
+        isDark = false;
+      }
+
+      // Draw edges (curved Bezier + subtle direction)
+      ctx.lineWidth = 1.5;
+      for (var e = 0; e < effectiveEdges.length; e++) {
+        var ed = effectiveEdges[e] || {};
+        var fromId = sanitizeText(ed.from || ed.source || "");
+        var toId = sanitizeText(ed.to || ed.target || "");
+        var fromPos = positions[fromId];
+        var toPos = positions[toId];
         if (!fromPos || !toPos) continue;
-        ctx.strokeStyle = ed.rel === "refutes" ? "#dc262699" : "#64748b66";
+        var rel = sanitizeText(ed.rel || ed.type || "");
+        ctx.strokeStyle = (rel === "refutes" || rel === "contradicts")
+          ? "rgba(220, 38, 38, 0.7)"
+          : (isDark ? "rgba(148, 163, 184, 0.55)" : "rgba(100, 116, 139, 0.5)");
         ctx.beginPath();
+        var midX = (fromPos.x + toPos.x) / 2;
         ctx.moveTo(fromPos.x, fromPos.y);
-        ctx.lineTo(toPos.x, toPos.y);
+        if (typeof ctx.bezierCurveTo === "function") {
+          ctx.bezierCurveTo(midX, fromPos.y, midX, toPos.y, toPos.x, toPos.y);
+        } else {
+          ctx.lineTo(toPos.x, toPos.y);
+        }
         ctx.stroke();
       }
 
@@ -592,11 +628,11 @@
         ctx.arc(item.x, item.y, nodeRadius, 0, Math.PI * 2);
         ctx.fill();
         if (shownNodes.length <= 36) {
-          ctx.fillStyle = "#334155";
+          ctx.fillStyle = isDark ? "#e2e8f0" : "#334155";
           ctx.font = "11px sans-serif";
           ctx.textBaseline = "middle";
-          var shortLbl = sanitizeText(item.node.title || posKeys[p]).slice(0, 22);
-          ctx.fillText(shortLbl, item.x + nodeRadius + 5, item.y);
+          var shortLbl = sanitizeText(item.node.title || posKeys[p]).slice(0, 26);
+          ctx.fillText(shortLbl, item.x + nodeRadius + 6, item.y);
         }
       }
 
@@ -624,6 +660,20 @@
     } else {
       wrap.appendChild(el(doc, "div", "cns-lens-subtitle", lbl(opts, "tree_fallback_note")));
     }
+
+    // Always include a compact color legend directly on the Proof-Search & Dependency Tree card
+    var treeLegend = el(doc, "div", "cns-lens-legend");
+    var treeLegendStates = ["solved", "testing", "ready", "stuck", "backtracked", "blocked"];
+    for (var tl = 0; tl < treeLegendStates.length; tl++) {
+      var tlk = treeLegendStates[tl];
+      var tli = el(doc, "span", "cns-lens-legend-item");
+      var tdot = el(doc, "span", "cns-lens-dot");
+      tdot.style.backgroundColor = STATE_COLORS[tlk];
+      tli.appendChild(tdot);
+      tli.appendChild(el(doc, "span", "", lbl(opts, "state_" + tlk)));
+      treeLegend.appendChild(tli);
+    }
+    wrap.appendChild(treeLegend);
 
     // Accessible clickable node summary strip (also powers keyboard users & inspector click-through)
     var list = el(doc, "div", "cns-lens-tree-list");
