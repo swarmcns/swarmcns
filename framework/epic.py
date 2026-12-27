@@ -23905,6 +23905,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     usg_lb.add_argument("--since-days", dest="since_days", type=int, default=None, help="filter usage events to the last N days (omit or <=0 for all time)")
     usg_lb.add_argument("--billing-mode", dest="billing_mode", choices=("api", "subscription"), default=None, help="cost view mode ('api' or 'subscription'); defaults to repo finops.billing_mode or 'api'")
     usg_lb.add_argument("--share-card", dest="share_card", action="store_true", help="emit anonymized public-safe Markdown share card (excludes private epics)")
+    usg_lb.add_argument("--by-step-class", dest="by_step_class", action="store_true", help="emit per-step-class FinOps cost breakdown and multi-lab composition savings")
     usg_lb.add_argument("--include-repo-name", dest="include_repo_name", action="store_true", help="include repository basename on the share card")
     usg_lb.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     usg_lb.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
@@ -24772,6 +24773,11 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     rc_p.add_argument("query", nargs="?", default=None, help="search query string (optional when --backfill-hebbian is passed)")
     rc_p.add_argument("--epic", default=None, help="filter results to a specific epic ID or path")
     rc_p.add_argument("--backfill-hebbian", dest="backfill_hebbian", action="store_true", help="idempotently seed Hebbian reinforcement for verified structural citations on already-completed (status: done) cards using their real completion dates")
+    rc_p.add_argument("--consolidate", dest="consolidate", action="store_true", help="run opt-in observational memory consolidation pass over aged board archives, closed epics, and Negative Memory")
+    rc_p.add_argument("--dry-run", dest="dry_run", action="store_true", help="with --consolidate: compute deterministic stats without persisting digests")
+    rc_p.add_argument("--scope", dest="consolidate_scope", default=None, help="with --consolidate: scope filter (public, private, repo_private, local_private, or custom ScopeId)")
+    rc_p.add_argument("--after-days", dest="after_days", type=int, default=14, help="with --consolidate: minimum age in days for archived observations (default: 14)")
+    rc_p.add_argument("--mode", dest="consolidate_mode", choices=("extractive", "triage_model"), default="extractive", help="with --consolidate: summarization mode (default: $0 extractive)")
     rc_p.add_argument("--no-decay", dest="no_decay", action="store_true", help="disable 45-day exponential recency decay")
     rc_p.add_argument("--decay-floor", dest="decay_floor", type=float, default=None, help="minimum recency decay floor in [0.0, 1.0] (default: 0.20)")
     rc_p.add_argument("--no-reinforce", dest="no_reinforce", action="store_true", help="disable privacy-partitioned Hebbian edge reinforcement on traversed bridges")
@@ -25382,8 +25388,22 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     gd_hk.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     gd_hk.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
-    mdl_p = sub.add_parser("models", help="inspect, test, or configure optional per-task LLM router (.eos-local/models.json)")
-    mdl_sub = mdl_p.add_subparsers(dest="models_cmd", required=True)
+    mdl_p = sub.add_parser("models", help="inspect, test, or configure optional per-task LLM router and multi-lab step-class composition")
+    mdl_p.add_argument("--compose", dest="compose", action="store_true", help="inspect effective within-task multi-lab step-class model composition plan")
+    mdl_p.add_argument("--scope", dest="compose_scope", default="public", help="with --compose: ScopeId for per-scope egress policy evaluation (default: public)")
+    mdl_p.add_argument("--preset", dest="compose_preset", default=None, help="with --compose: preview a starter composition preset without writing config")
+    mdl_p.add_argument("--repo", dest="models_repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    mdl_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    mdl_sub = mdl_p.add_subparsers(dest="models_cmd", required=False)
+    mdl_pr = mdl_sub.add_parser("preset", help="list or apply starter multi-lab step-class model composition presets")
+    mdl_pr_sub = mdl_pr.add_subparsers(dest="models_preset_cmd", required=True)
+    mdl_pr_ls = mdl_pr_sub.add_parser("list", help="list built-in multi-lab composition presets")
+    mdl_pr_ls.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    mdl_pr_ap = mdl_pr_sub.add_parser("apply", help="idempotently apply a multi-lab composition preset to cns/cns_repo_config.yaml")
+    mdl_pr_ap.add_argument("preset_name", help="preset name (balanced_multi_lab, budget_guarded, high_assurance_cross_lab)")
+    mdl_pr_ap.add_argument("--dry-run", dest="dry_run", action="store_true", help="preview changes without writing config")
+    mdl_pr_ap.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    mdl_pr_ap.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     mdl_st = mdl_sub.add_parser("status", help="show effective per-task model routing profiles, surfaces, and FinOps caps")
     mdl_st.add_argument("--surface", default="", help="optional task surface to highlight")
     mdl_st.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
@@ -25818,6 +25838,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     lp_ev.add_argument("--force", action="store_true", help="human override allowing iteration in non-Green budget zone")
     lp_ev.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
+    import cns_a2a as _cns_a2a_cli  # noqa: PLC0415
     import cns_action_policy as _cns_ap_cli  # noqa: PLC0415
     import cns_blind_review as _cns_br_cli  # noqa: PLC0415
     import cns_gc as _cns_gc_cli  # noqa: PLC0415
@@ -25825,6 +25846,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     import cns_lane_check as _cns_lc_cli  # noqa: PLC0415
     import cns_upstream as _cns_up_cli  # noqa: PLC0415
 
+    _cns_a2a_cli.register_cli_subparsers(sub)
     _cns_ap_cli.register_cli_subparsers(sub)
     _cns_br_cli.register_cli_subparsers(sub, common)
     _cns_lc_cli.register_cli_subparsers(sub)
@@ -26492,6 +26514,10 @@ def _main_bound(
                 raise
             except Exception:  # noqa: BLE001
                 pass
+        if args.cmd == "a2a":
+            import cns_a2a as _cns_a2a  # noqa: PLC0415
+
+            return int(_cns_a2a.cmd_a2a(args, repo_root=cli_repo_root))
         if args.cmd == "hub":
             return _handle_hub_cmd(args, cli_repo_root)
         if args.cmd == "join":
@@ -29772,6 +29798,19 @@ def _main_bound(
                             if eff_bm == "subscription"
                             else "api_billed_or_estimated"
                         )
+                if bool(getattr(args, "by_step_class", False)):
+                    sc_lb = _eos_finops.build_step_class_leaderboard(
+                        primary_root,
+                        epic_filter=epic_filt,
+                        card_filter=getattr(args, "card", None),
+                        include_private=not share_mode,
+                        since_days=getattr(args, "since_days", None),
+                    )
+                    if args.as_json:
+                        print(json.dumps(sc_lb, indent=2))
+                    else:
+                        print(_eos_finops.format_step_class_leaderboard_text(sc_lb), end="")
+                    return 0
                 if share_mode:
                     card_md = _eos_finops.format_share_card(
                         lb,
@@ -29945,10 +29984,29 @@ def _main_bound(
                 cand_ef = Path(str(epic_filt)).expanduser()
                 if cand_ef.exists() and (cns_config.has_epic_meta_dir(cand_ef) or cand_ef.name in ("_cns", "_eos")):
                     epic_filt = load_epic(cand_ef).name
+            want_consolidate = bool(getattr(args, "consolidate", False))
             want_backfill = bool(getattr(args, "backfill_hebbian", False))
             rc_query = getattr(args, "query", None)
+            if want_consolidate:
+                try:
+                    c_res = _cns_recall.consolidate_observational_memory(
+                        rc_repo,
+                        scope_id=getattr(args, "consolidate_scope", None),
+                        after_days=int(getattr(args, "after_days", 14) or 14),
+                        dry_run=bool(getattr(args, "dry_run", False)),
+                        mode=str(getattr(args, "consolidate_mode", "extractive") or "extractive"),
+                        exclude_private=bool(getattr(args, "exclude_private", False)),
+                        require_enabled=False,
+                    )
+                except (_cns_recall.RecallError, ValueError) as exc:
+                    raise CnsError(str(exc)) from exc
+                if args.as_json:
+                    print(json.dumps(c_res, indent=2, default=str))
+                else:
+                    print(_cns_recall.format_consolidation_text(c_res))
+                return 0
             if not want_backfill and not (rc_query and str(rc_query).strip()):
-                raise CnsError("recall requires a search query (or pass --backfill-hebbian)")
+                raise CnsError("recall requires a search query (or pass --backfill-hebbian / --consolidate)")
             if want_backfill:
                 try:
                     bf_res = _cns_recall.backfill_verified_card_citations(
@@ -30702,7 +30760,51 @@ def _main_bound(
         if args.cmd == "models":
             import cns_llm_router as _eos_llm_router
 
-            repo_root = _resolve_cli_repo_root(getattr(args, "repo", None))
+            repo_root = _resolve_cli_repo_root(getattr(args, "repo", None) or getattr(args, "models_repo", None))
+            if bool(getattr(args, "compose", False)):
+                import cns_models as _cns_models  # noqa: PLC0415
+
+                try:
+                    plan = _cns_models.resolve_composition_plan(
+                        repo_root,
+                        scope_id=str(getattr(args, "compose_scope", "public") or "public"),
+                        preset=getattr(args, "compose_preset", None),
+                    )
+                except _cns_models.ModelCompositionError as exc:
+                    raise CnsError(str(exc)) from exc
+                if args.as_json:
+                    print(json.dumps(plan, indent=2))
+                else:
+                    print(_cns_models.format_composition_plan_text(plan))
+                return 0
+            if args.models_cmd == "preset":
+                import cns_models as _cns_models  # noqa: PLC0415
+
+                if args.models_preset_cmd == "list":
+                    presets = _cns_models.list_composition_presets()
+                    if args.as_json:
+                        print(json.dumps({"ok": True, "presets": presets}, indent=2))
+                    else:
+                        for pname, pdesc in presets.items():
+                            print(f"{pname}\t{pdesc.get('description', '')}")
+                    return 0
+                if args.models_preset_cmd == "apply":
+                    try:
+                        res = _cns_models.apply_composition_preset(
+                            repo_root,
+                            args.preset_name,
+                            dry_run=bool(getattr(args, "dry_run", False)),
+                        )
+                    except _cns_models.ModelCompositionError as exc:
+                        raise CnsError(str(exc)) from exc
+                    if args.as_json:
+                        print(json.dumps(res, indent=2))
+                    else:
+                        tag = "dry-run" if res.get("dry_run") else ("updated" if res.get("changed") else "unchanged")
+                        print(f"models preset apply {args.preset_name}: {tag}")
+                    return 0
+            if not args.models_cmd:
+                raise CnsError("Specify a models subcommand (status, test, set, profile, preset) or pass --compose")
             if args.models_cmd == "status":
                 surf = str(getattr(args, "surface", "") or "").strip() or None
                 if surf and surf not in _eos_llm_router.ALL_TASK_SURFACES:

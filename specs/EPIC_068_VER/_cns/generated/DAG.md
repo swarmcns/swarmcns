@@ -8,7 +8,7 @@
 
 #### Stream (no stream)
 
-- [S2-03](../work/S2-03.md) — Dashboard Pending Action Approvals UI (14-Locale RTL), Handbook #54 & Visual QA
+- [S3-01](../work/S3-01.md) — EPIC 068 Cross-Seam Security Audit, Cold @verifier Sign-Off & Release Gates
 
 ## In progress
 
@@ -24,7 +24,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-2 cards: S2-03 (todo) → S3-01 (todo)
+1 cards: S3-01 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -34,11 +34,7 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S2 [S2]
-    S2_03["S2-03 · Dashboard Pending Action Approvals UI (14-Locale RTL), Hand…"]:::todo
-  end
   subgraph stage_S3 [S3]
     S3_01["S3-01 · EPIC 068 Cross-Seam Security Audit, Cold @verifier Sign-Off…"]:::todo
   end
-  S2_03 --> S3_01
 ```

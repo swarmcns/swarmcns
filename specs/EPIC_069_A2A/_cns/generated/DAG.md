@@ -8,9 +8,7 @@
 
 #### Stream (no stream)
 
-- [S1-01](../work/S1-01.md) — Zero-Dependency A2A Protocol Server (cns a2a serve), Agent Card & Lean 4 #105
-- [S2-01](../work/S2-01.md) — Within-Task Step-Class Multi-Lab Model Composition (cns models --compose)
-- [S2-02](../work/S2-02.md) — Opt-In Observational Memory Consolidation (cns recall --consolidate)
+- [S2-03](../work/S2-03.md) — Universal Framework Interop Pack (Agno, Mastra TS, AWS Strands, MS Agent Framework, Swarms/Dify)
 
 ## In progress
 
@@ -26,7 +24,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-6 cards: S1-01 (todo) → S2-03 (todo) → S3-01 (todo) → S3-02 (todo) → S3-03 (todo) → S3-04 (todo)
+5 cards: S2-03 (todo) → S3-01 (todo) → S3-02 (todo) → S3-03 (todo) → S3-04 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -36,12 +34,7 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    S1_01["S1-01 · Zero-Dependency A2A Protocol Server (cns a2a serve), Agent…"]:::todo
-  end
   subgraph stage_S2 [S2]
-    S2_01["S2-01 · Within-Task Step-Class Multi-Lab Model Composition (cns mod…"]:::todo
-    S2_02["S2-02 · Opt-In Observational Memory Consolidation (cns recall --con…"]:::todo
     S2_03["S2-03 · Universal Framework Interop Pack (Agno, Mastra TS, AWS Stra…"]:::todo
   end
   subgraph stage_S3 [S3]
@@ -50,9 +43,6 @@ graph TD
     S3_03["S3-03 · Storage Substrate SPI Additions: Safe Authoritative Mount R…"]:::todo
     S3_04["S3-04 · Final Pre-Push Integrated Whole-App Deep Bug Hunt, Docs/REA…"]:::todo
   end
-  S1_01 --> S2_03
-  S2_01 --> S3_01
-  S2_02 --> S3_01
   S2_03 --> S3_01
   S3_01 --> S3_02
   S3_02 --> S3_03

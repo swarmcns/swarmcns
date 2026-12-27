@@ -622,7 +622,10 @@ def _read_yaml_via_store(
         mount=cns_storage.DEFAULT_MOUNT,
         logical_key=rel_key,
     )
-    res = store.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+    try:
+        res = store.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+    except cns_storage.ArtifactNotFoundError:
+        return {}, None, cns_storage.SCOPE_PUBLIC
     if isinstance(res, cns_storage.Readable):
         text = res.content.decode("utf-8") if isinstance(res.content, (bytes, bytearray)) else str(res.content)
         loaded = cns_config.yaml_safe_load(text)

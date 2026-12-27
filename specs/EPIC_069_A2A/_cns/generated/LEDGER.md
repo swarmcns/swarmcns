@@ -8,17 +8,17 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| S2 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
+| S1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| S2 | 1 | 0 | 0 | 2 | 0 | 0 | 0 | 3 |
 | S3 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
-| **Total** | **8** | **0** | **0** | **0** | **0** | **0** | **0** | **8** |
+| **Total** | **5** | **0** | **0** | **3** | **0** | **0** | **0** | **8** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
 | 069_000_A2A_MASTER_ORCHESTRATION | 069_000_A2A_MASTER_ORCHESTRATION: 0 of 3 done | — | — | S3-02, S3-03, S3-04 |
-| 069_001_A2A_PROTOCOL_COMPOSITION_MEMORY_AND_INTEROP | 069_001_A2A_PROTOCOL_COMPOSITION_MEMORY_AND_INTEROP: 0 of 5 done | — | — | S1-01, S2-01, S2-02, S2-03, S3-01 |
+| 069_001_A2A_PROTOCOL_COMPOSITION_MEMORY_AND_INTEROP | 069_001_A2A_PROTOCOL_COMPOSITION_MEMORY_AND_INTEROP: 3 of 5 done | — | — | S1-01, S2-01, S2-02, S2-03, S3-01 |
 
 ## Cards
 
@@ -26,14 +26,14 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Zero-Dependency A2A Protocol Server (cns a2a serve), Agent Card & Lean 4 #105 | todo | — | — | — | — | — |
+| [S1-01](../work/S1-01.md) | Zero-Dependency A2A Protocol Server (cns a2a serve), Agent Card & Lean 4 #105 | done | — | — | — | — | — |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | Within-Task Step-Class Multi-Lab Model Composition (cns models --compose) | todo | — | — | — | — | — |
-| [S2-02](../work/S2-02.md) | Opt-In Observational Memory Consolidation (cns recall --consolidate) | todo | — | — | — | — | — |
+| [S2-01](../work/S2-01.md) | Within-Task Step-Class Multi-Lab Model Composition (cns models --compose) | done | — | — | — | — | — |
+| [S2-02](../work/S2-02.md) | Opt-In Observational Memory Consolidation (cns recall --consolidate) | done | — | — | — | — | — |
 | [S2-03](../work/S2-03.md) | Universal Framework Interop Pack (Agno, Mastra TS, AWS Strands, MS Agent Framework, Swarms/Dify) | todo | — | — | — | — | S1-01 |
 
 ### S3

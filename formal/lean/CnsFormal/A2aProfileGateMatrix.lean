@@ -271,15 +271,9 @@ theorem human_gate_never_dispatches
       scopeAllowed requestsLocalPrivate policyAllowed true) = false := by
   rw [table_matches_model]
   unfold evalA2aProfileGateModel
-  cases isLoopbackOrOptIn <;> simp [isAllowDecision]
-  cases tokenValidAndLive <;> simp [isAllowDecision]
-  cases isHumanOnlyEscape <;> simp [isAllowDecision]
-  cases skillTier <;> simp [isAllowDecision, skillTierAllowed] <;>
-    cases scopeAllowed <;> simp [isAllowDecision] <;>
-    cases tokenProfile <;> simp [isAllowDecision, skillTierAllowed] <;>
-    cases requestsLocalPrivate <;> simp [isAllowDecision] <;>
-    cases serverProfile <;> simp [isAllowDecision, profileLeq] <;>
-    cases policyAllowed <;> simp [isAllowDecision]
+  cases isLoopbackOrOptIn <;> cases tokenValidAndLive <;> cases isHumanOnlyEscape <;>
+    cases skillTier <;> cases scopeAllowed <;> cases tokenProfile <;>
+    cases requestsLocalPrivate <;> cases serverProfile <;> cases policyAllowed <;> rfl
 
 /-- (14) Exact characterization: `allow_dispatch` iff every safety precondition holds. -/
 theorem allow_iff_all_invariants_hold
@@ -308,27 +302,33 @@ theorem allow_iff_all_invariants_hold
   cases tokenValidAndLive
   · simp
   cases isHumanOnlyEscape
-  swap
-  · simp
-  cases skillTier
-  · cases scopeAllowed
-    · simp
-    cases tokenProfile <;> cases requestsLocalPrivate <;> simp [skillTierAllowed] <;>
-      cases serverProfile <;> simp [profileLeq] <;>
-      cases policyAllowed <;> simp <;>
-      cases needsHumanInput <;> simp
-  · cases scopeAllowed
-    · simp
-    cases tokenProfile <;> cases requestsLocalPrivate <;> simp [skillTierAllowed] <;>
-      cases serverProfile <;> simp [profileLeq] <;>
-      cases policyAllowed <;> simp <;>
-      cases needsHumanInput <;> simp
-  · cases scopeAllowed
-    · simp
-    cases tokenProfile <;> cases requestsLocalPrivate <;> simp [skillTierAllowed] <;>
-      cases serverProfile <;> simp [profileLeq] <;>
-      cases policyAllowed <;> simp <;>
-      cases needsHumanInput <;> simp
+  · cases skillTier
+    · cases scopeAllowed
+      · simp; decide
+      cases policyAllowed
+      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;>
+          cases needsHumanInput <;> decide
+      cases needsHumanInput
+      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;> decide
+      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;> decide
+    · cases scopeAllowed
+      · simp; decide
+      cases policyAllowed
+      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;>
+          cases needsHumanInput <;> decide
+      cases needsHumanInput
+      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;> decide
+      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;> decide
+    · cases scopeAllowed
+      · simp; decide
+      cases policyAllowed
+      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;>
+          cases needsHumanInput <;> decide
+      cases needsHumanInput
+      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;> decide
+      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;> decide
+    · have h : (A2aSkillTier.human_only_escape == A2aSkillTier.human_only_escape) = true := rfl
+      simp [h]
   · simp
 
 /-- (15) Exhaustive coverage over all 9 `A2aGateDecision` constructors. -/
