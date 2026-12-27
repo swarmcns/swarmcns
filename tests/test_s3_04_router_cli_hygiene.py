@@ -266,3 +266,9 @@ def test_assistant_omits_phantom_lens_yaml_and_answers_new_topics(tmp_path: Path
 
     adv = cns_control.handle_chat_message(repo, snap, "What is Adversarial Critic-Synthesizer?", writable=False)
     assert "arXiv:2612.11008" in adv["reply"]
+
+    rel = cns_control.handle_chat_message(repo, snap, "How does cns storage relocate work?", writable=False)
+    assert "--epic" not in rel["reply"]
+    assert "--undo" not in rel["reply"]
+    assert "cns storage relocate <EPIC> --to-mount <id>" in rel["reply"]
+    assert "cns pod drain <pod-id> --to-pod default --apply" in rel["reply"]

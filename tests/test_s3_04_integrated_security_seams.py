@@ -615,3 +615,125 @@ def test_cns_openapi_call_json_body_has_explicit_schema_type(tmp_path: Path) -> 
     json_body_schema = spec["inputSchema"]["properties"]["json_body"]
     assert "type" in json_body_schema
     assert set(json_body_schema["type"]) >= {"object", "array", "string", "number", "boolean", "null"}
+
+
+# ---------------------------------------------------------------------------
+# Round-2 Carbon Audit Regressions:
+#   1. P0: resolve_target_scope_id on .cns-local/streams/* bare epic & omitted epic
+#   2. P1: .cns-local/pods/<pod> public mount NOT misclassified as local_private
+#   3. P1: empty spare pods inherit repo default_scope & drain preserves public lens
+# ---------------------------------------------------------------------------
+
+
+def test_action_policy_resolve_target_scope_covers_private_streams_and_omitted_epic(tmp_path: Path) -> None:
+    repo = tmp_path / "priv_stream_repo"
+    repo.mkdir()
+    (repo / "cns").mkdir()
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "privacy:\n  repo_posture: public\n"
+        "streams:\n"
+        "  - id: priv_hr\n"
+        "    path: .cns-local/streams/priv_hr\n"
+        "    private: true\n",
+        encoding="utf-8",
+    )
+    priv_ep = repo / ".cns-local" / "streams" / "priv_hr" / "EPIC_002_PRV"
+    (priv_ep / "work").mkdir(parents=True)
+    (priv_ep / "EPIC.md").write_text("---\nepic_id: EPIC_002_PRV\nvisibility: local_private\n---\n", encoding="utf-8")
+    (priv_ep / "work" / "S1-PRIV.md").write_text(
+        "---\nid: S1-PRIV\nvisibility: local_private\nstatus: todo\ntitle: Secret\n---\n",
+        encoding="utf-8",
+    )
+
+    # 1. Bare epic name pointing into .cns-local/streams/priv_hr/EPIC_002_PRV
+    assert (
+        cns_action_policy.resolve_target_scope_id(
+            repo,
+            {"epic": "EPIC_002_PRV", "card_id": "S1-PRIV"},
+            tool="cns_card_trash",
+        )
+        == "local_private"
+    )
+    # 2. Omitted optional `epic` with only `card_id`
+    assert (
+        cns_action_policy.resolve_target_scope_id(
+            repo,
+            {"card_id": "S1-PRIV"},
+            tool="cns_card_trash",
+        )
+        == "local_private"
+    )
+    # 3. Omitted `epic` + caller-spoofed `scope_id: public` still fails closed to local_private
+    assert (
+        cns_action_policy.resolve_target_scope_id(
+            repo,
+            {"card_id": "S1-PRIV", "scope_id": "public"},
+            tool="cns_card_trash",
+        )
+        == "local_private"
+    )
+
+
+def test_pod_mounts_preserve_public_visibility_across_scale_pods_policy_and_drain(tmp_path: Path) -> None:
+    repo = tmp_path / "pub_pod_repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "cns").mkdir()
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "repo_id: pub_pod_repo\nprivacy:\n  repo_posture: public\n",
+        encoding="utf-8",
+    )
+    _write_epic(
+        repo,
+        "EPIC_001_TST",
+        cards={
+            "S1-01": "---\nid: S1-01\nstatus: todo\ntitle: Public One\n---\n",
+            "S1-02": "---\nid: S1-02\nstatus: done\ntitle: Public Two\n---\n",
+        },
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+    boot = cns_pods.bootstrap_pods(repo, target_agents=1200, pods=2, apply=True)
+    assert boot["ok"] is True
+
+    # Empty spare pod-2 inherits repo_posture: public -> default_scope: public
+    cfg_text = (repo / "cns" / "cns_repo_config.yaml").read_text(encoding="utf-8")
+    import yaml
+
+    cfg_doc = yaml.safe_load(cfg_text)
+    assert cfg_doc["storage"]["mounts"]["pod-1"]["default_scope"] == "public"
+    assert cfg_doc["storage"]["mounts"]["pod-2"]["default_scope"] == "public"
+
+    # 1. cns_scale.rebuild_index indexes public cards on pod-1 as `public`, NOT `local_private`
+    cns_storage.clear_lazy_storage_config_cache()
+    cns_scale.rebuild_index(repo)
+    pub_viewer = cns_storage.ViewerContext.create("pub", visible=frozenset({"public"}))
+    store = cns_scale._open_tier1_store(repo)
+    try:
+        rows = store.list_card_index()
+        by_cid = {r["card_id"]: r for r in rows}
+        assert by_cid["S1-01"]["scope_id"] == "public"
+        assert by_cid["S1-02"]["scope_id"] == "public"
+    finally:
+        store.close()
+
+    # 2. cns_pods.discover_epics_profile still sees EPIC_001_TST as `public`
+    profiles = cns_pods.discover_epics_profile(repo, viewer=pub_viewer)
+    assert len(profiles) == 1
+    assert profiles[0]["epic_id"] == "EPIC_001_TST"
+    assert profiles[0]["scope_hint"] == "public"
+
+    # 3. cns_action_policy.resolve_target_scope_id resolves public pod epic as `public`
+    assert (
+        cns_action_policy.resolve_target_scope_id(repo, {"epic": "EPIC_001_TST"}, tool="cns_claim")
+        == "public"
+    )
+
+    # 4. Draining pod-1 -> pod-2 preserves public visibility in Mission Lenses (`delivery`)
+    dr = cns_pods.drain_pod(repo, "pod-1", to_pod="pod-2", apply=True)
+    assert dr["ok"] is True
+    cns_storage.clear_lazy_storage_config_cache()
+    lens = cns_frontier.build_lens(repo, "delivery", viewer=pub_viewer)
+    assert len(lens.get("nodes") or []) >= 2
+

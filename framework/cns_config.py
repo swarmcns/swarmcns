@@ -974,14 +974,26 @@ def _is_private_epic_root(
     if bool(fm.get("private")) or str(fm.get("visibility") or "").strip().lower() in ("private", "local_private"):
         return True
     norm_ep = ep_res.as_posix().lower()
-    if "/.cns-local/" in norm_ep or "/.eos-local/" in norm_ep or "/internal/private/" in norm_ep or "/internal/founder-private/" in norm_ep:
+    _is_pod_mount_path = (
+        "/.cns-local/pods/" in norm_ep
+        or "/.eos-local/pods/" in norm_ep
+        or norm_ep.endswith("/.cns-local/pods")
+        or norm_ep.endswith("/.eos-local/pods")
+    )
+    if (
+        (not _is_pod_mount_path and ("/.cns-local/" in norm_ep or "/.eos-local/" in norm_ep))
+        or "/internal/private/" in norm_ep
+        or "/internal/founder-private/" in norm_ep
+    ):
         return True
     if repo_root is not None:
         try:
             rr = Path(repo_root).expanduser().resolve()
             if ep_res.is_relative_to(rr):
                 rel_ep = ep_res.relative_to(rr).as_posix().strip("/").lower()
-                if any(rel_ep == p.strip("/") or rel_ep.startswith(p) for p in _PRIVATE_STORAGE_PREFIXES):
+                if not _is_pod_mount_path and any(
+                    rel_ep == p.strip("/") or rel_ep.startswith(p) for p in _PRIVATE_STORAGE_PREFIXES
+                ):
                     return True
                 for lf in _iter_local_stream_files(repo_root=rr):
                     doc = _read_yaml_mapping_no_symlink(lf)

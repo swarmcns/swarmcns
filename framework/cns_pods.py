@@ -574,8 +574,12 @@ def _partition_epics_to_pods(
     pod_ids: Sequence[str],
     *,
     strategy: str = DEFAULT_STRATEGY,
+    default_scope: str = "repo_private",
 ) -> tuple[list[dict[str, Any]], int]:
     """Deterministically assign each epic to exactly one pod minimizing cross-pod ``owns_paths`` overlap."""
+    eff_default_scope = str(default_scope or "repo_private")
+    if eff_default_scope not in ("public", "repo_private", "local_private"):
+        eff_default_scope = "repo_private"
     buckets: dict[str, dict[str, Any]] = {
         pid: {
             "pod_id": pid,
@@ -593,7 +597,7 @@ def _partition_epics_to_pods(
                 "pod_id": b["pod_id"],
                 "epics": [],
                 "card_count": 0,
-                "scope_hint": "repo_private",
+                "scope_hint": eff_default_scope,
                 "owns_paths_count": 0,
             }
             for b in buckets.values()
@@ -685,7 +689,7 @@ def _partition_epics_to_pods(
                 "pod_id": pid,
                 "epics": sorted(b["epics"]),
                 "card_count": int(b["card_count"]),
-                "scope_hint": str(b["scope_hint"]) if b["epics"] else "repo_private",
+                "scope_hint": str(b["scope_hint"]) if b["epics"] else eff_default_scope,
                 "owns_paths_count": len(b["owns_paths"]),
             }
         )
@@ -788,8 +792,9 @@ def plan_pods(
         pod_target_agents=eff_max_per_pod,
     )
     profiles = discover_epics_profile(root, viewer=eff_viewer)
+    repo_default_scope = _repo_default_scope(root)[0]
     assignments, cross_pairs = (
-        _partition_epics_to_pods(profiles, pod_ids, strategy=eff_strategy)
+        _partition_epics_to_pods(profiles, pod_ids, strategy=eff_strategy, default_scope=repo_default_scope)
         if pod_ids
         else ([], 0)
     )
@@ -1034,6 +1039,7 @@ def bootstrap_pods(
             pods_entries[old_pid] = dict(old_spec)
     has_git_head = _repo_has_git_head(root)
 
+    repo_default_scope = _repo_default_scope(root)[0]
     if int(plan["recommended_tier"]) >= 2:
         for a in assignments:
             pid = _validate_pod_id(str(a["pod_id"]))
@@ -1042,9 +1048,9 @@ def bootstrap_pods(
             mirror_path, mirror_rel_norm = _resolve_confined_repo_subdir(root, mirror_rel_str, label=f"mirror_path({pid})")
             mount_path, mount_rel_norm = _resolve_confined_repo_subdir(root, mount_rel_str, label=f"mount_path({pid})")
             mount_path.mkdir(parents=True, exist_ok=True)
-            scope_hint = str(a.get("scope_hint") or "repo_private")
+            scope_hint = str(a.get("scope_hint") or repo_default_scope)
             if scope_hint not in ("public", "repo_private", "local_private"):
-                scope_hint = "repo_private"
+                scope_hint = repo_default_scope
 
             mirror_info: dict[str, Any] = {
                 "ok": True,

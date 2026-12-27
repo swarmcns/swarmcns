@@ -642,6 +642,15 @@ def resolve_target_scope_id(
 
     def _is_private_rel_hint(raw_s: str) -> bool:
         norm = raw_s.replace("\\", "/").strip().lower()
+        if (
+            "/.cns-local/pods/" in norm
+            or norm.startswith(".cns-local/pods/")
+            or norm == ".cns-local/pods"
+            or "/.eos-local/pods/" in norm
+            or norm.startswith(".eos-local/pods/")
+            or norm == ".eos-local/pods"
+        ):
+            return False
         return (
             "internal/private" in norm
             or ".cns-local" in norm
@@ -793,18 +802,145 @@ def resolve_target_scope_id(
                         _note(_scope_from_front_matter(fm))
                         break
 
+    def _iter_all_repo_epic_dirs() -> list[Path]:
+        """Enumerate candidate epic directories across tracked, private, configured streams, and storage mounts."""
+        roots_to_scan: list[Path] = [
+            root / "specs",
+            root / "internal" / "private",
+            root / "internal" / "founder-private",
+        ]
+        for streams_base in (root / ".cns-local" / "streams", root / ".eos-local" / "streams"):
+            if streams_base.is_symlink():
+                _note("local_private")
+                continue
+            if streams_base.is_dir():
+                roots_to_scan.append(streams_base)
+                try:
+                    for sub_st in sorted(streams_base.iterdir()):
+                        if sub_st.is_symlink():
+                            _note("local_private")
+                            continue
+                        if sub_st.is_dir():
+                            roots_to_scan.append(sub_st)
+                except OSError:
+                    _note("local_private")
+        for st_obj in configured_streams or ():
+            if not isinstance(st_obj, Mapping):
+                continue
+            raw_sp = str(st_obj.get("path") or "").strip()
+            if not raw_sp:
+                continue
+            sp = Path(raw_sp).expanduser()
+            if not sp.is_absolute():
+                sp = root / sp
+            if sp.is_symlink():
+                _note("local_private")
+                continue
+            if sp.is_dir():
+                roots_to_scan.append(sp)
+        if registry is not None:
+            try:
+                for mid in registry.list_mounts():
+                    if mid == cns_storage.DEFAULT_MOUNT:
+                        continue
+                    mreg = registry.get_mount(mid)
+                    m_root = getattr(mreg, "root_path", None)
+                    if m_root is not None:
+                        m_specs = Path(m_root).expanduser() / "specs"
+                        if m_specs.is_symlink():
+                            _note("local_private")
+                            continue
+                        if m_specs.is_dir():
+                            roots_to_scan.append(m_specs)
+            except Exception:  # noqa: BLE001
+                _note("local_private")
+
+        found: list[Path] = []
+        seen_keys: set[str] = set()
+
+        def _add_ep(ep_cand: Path) -> None:
+            if ep_cand.is_symlink():
+                _note("local_private")
+                return
+            try:
+                key = str(ep_cand.resolve())
+            except OSError:
+                _note("local_private")
+                return
+            if key not in seen_keys:
+                seen_keys.add(key)
+                found.append(ep_cand)
+
+        def _looks_like_epic_dir(d: Path) -> bool:
+            return (
+                (d / "_cns" / "EPIC.md").is_file()
+                or (d / "_eos" / "EPIC.md").is_file()
+                or (d / "_cns" / "work").is_dir()
+                or (d / "_eos" / "work").is_dir()
+                or (d / "work").is_dir()
+                or (d / "EPIC.md").is_file()
+            )
+
+        for scan_root in roots_to_scan:
+            if scan_root.is_symlink():
+                _note("local_private")
+                continue
+            if not scan_root.is_dir():
+                continue
+            if _looks_like_epic_dir(scan_root):
+                _add_ep(scan_root)
+            try:
+                for child in sorted(scan_root.iterdir()):
+                    if child.is_symlink():
+                        _note("local_private")
+                        continue
+                    if child.is_dir() and _looks_like_epic_dir(child):
+                        _add_ep(child)
+            except OSError:
+                _note("local_private")
+        return found
+
+    def _epic_dir_has_card(ep_dir: Path, cid: str) -> bool:
+        if not cid or ep_dir.is_symlink():
+            return False
+        work_dirs: list[Path] = []
+        for wd in (ep_dir / "_cns" / "work", ep_dir / "_eos" / "work", ep_dir / "work"):
+            if wd.is_symlink():
+                _note("local_private")
+                return True
+            if wd.is_dir():
+                work_dirs.append(wd)
+        for work_dir in work_dirs:
+            cand_card = work_dir / f"{cid}.md"
+            if cand_card.is_symlink():
+                _note("local_private")
+                return True
+            if cand_card.is_file():
+                return True
+            try:
+                for wfile in work_dir.glob("*.md"):
+                    if wfile.is_symlink():
+                        continue
+                    fm = _parse_front_matter_lite(wfile)
+                    if str(fm.get("id") or wfile.stem).strip() == cid:
+                        return True
+            except OSError:
+                _note("local_private")
+        return False
+
     if epic_str:
         if _is_private_rel_hint(epic_str):
             _note("local_private")
+        epic_base = Path(epic_str).name
         if registry is not None:
             try:
-                bound_mid = registry.mount_for_epic(Path(epic_str).name)
+                bound_mid = registry.mount_for_epic(epic_base)
                 if bound_mid and bound_mid != cns_storage.DEFAULT_MOUNT and registry.has_mount(bound_mid):
                     mreg = registry.get_mount(bound_mid)
                     _note(str(mreg.default_scope))
                     m_root = getattr(mreg, "root_path", None)
                     if m_root is not None:
-                        _inspect_epic_dir(Path(m_root) / "specs" / Path(epic_str).name, Path(epic_str).name)
+                        _inspect_epic_dir(Path(m_root) / "specs" / epic_base, epic_base)
             except Exception:  # noqa: BLE001
                 _note("local_private")
         cand_ep_paths: list[Path] = []
@@ -815,12 +951,37 @@ def resolve_target_scope_id(
             cand_ep_paths.append(root / epic_str)
             cand_ep_paths.append(root / "specs" / epic_str)
             cand_ep_paths.append(root / "internal" / "private" / epic_str)
+        # Also match bare epic IDs / directory names across configured private streams & mounts
+        for disc_ep in _iter_all_repo_epic_dirs():
+            if disc_ep.name == epic_base or disc_ep.name.startswith(f"{epic_base}_"):
+                cand_ep_paths.append(disc_ep)
+                continue
+            try:
+                rel_d = disc_ep.resolve().relative_to(root).as_posix()
+                if rel_d == epic_str.replace("\\", "/").strip("/"):
+                    cand_ep_paths.append(disc_ep)
+            except (OSError, ValueError):
+                pass
+        inspected_ep_keys: set[str] = set()
         for cand_ep in cand_ep_paths:
             if cand_ep.is_symlink():
                 _note("local_private")
                 continue
             if cand_ep.is_dir():
-                _inspect_epic_dir(cand_ep, cand_ep.name)
+                try:
+                    ekey = str(cand_ep.resolve())
+                except OSError:
+                    _note("local_private")
+                    continue
+                if ekey not in inspected_ep_keys:
+                    inspected_ep_keys.add(ekey)
+                    _inspect_epic_dir(cand_ep, cand_ep.name)
+    elif card_id_str:
+        # Tool calls omitting optional `epic` (e.g. cns_card_trash/cns_claim/cns_comment):
+        # scan all discovered epic dirs and inspect every matching epic fail-closed.
+        for disc_ep in _iter_all_repo_epic_dirs():
+            if _epic_dir_has_card(disc_ep, card_id_str):
+                _inspect_epic_dir(disc_ep, disc_ep.name)
 
     if not discovered:
         return caller_scope or default
