@@ -128,7 +128,7 @@ EXPECTED_MODELS: dict[str, dict[str, object]] = {
     },
     "CnsMergeTrainBisect": {
         "models": [
-            "framework/cns_worktree.py",
+            "framework/cns_merge_train.py",
             "framework/cns_hyperscale_gates.py",
         ],
         "flag": "AllowBuggyMerge",
@@ -248,6 +248,7 @@ def test_run_tlc_discover_and_list() -> None:
         "CnsPolicyEpochDecisionBlock_Fixed.cfg": "pass",
         "CnsRemoteCasLease_Buggy.cfg": "fail",
         "CnsRemoteCasLease_Fixed.cfg": "pass",
+        "CnsRemoteCasLease_IndInv.cfg": "pass",
         "CnsSwarmAutopilotBridge_Buggy.cfg": "fail",
         "CnsSwarmAutopilotBridge_Fixed.cfg": "pass",
         "CnsAmbientConflictArbiter_Buggy.cfg": "fail",
@@ -260,6 +261,7 @@ def test_run_tlc_discover_and_list() -> None:
         "CnsHubCredLedger_Fixed.cfg": "pass",
         "CnsPriorityBoardRollover_Buggy.cfg": "fail",
         "CnsPriorityBoardRollover_Fixed.cfg": "pass",
+        "CnsPriorityBoardRollover_IndInv.cfg": "pass",
         "CnsMergeTrainBisect_Buggy.cfg": "fail",
         "CnsMergeTrainBisect_Fixed.cfg": "pass",
         "CnsShardedCounterCoalesce_Buggy.cfg": "fail",
@@ -283,18 +285,46 @@ def test_run_tlc_discover_and_list() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 36
+    assert len(payload["configs"]) == 38
 
 
 def test_tla_indinv_symmetry_and_liveness_declarations() -> None:
     for mod in ("CnsRemoteCasLease", "CnsPriorityBoardRollover"):
         tla_text = (TLA_DIR / f"{mod}.tla").read_text(encoding="utf-8")
         fixed_cfg = (TLA_DIR / f"{mod}_Fixed.cfg").read_text(encoding="utf-8")
+        indinv_cfg = (TLA_DIR / f"{mod}_IndInv.cfg").read_text(encoding="utf-8")
         assert re.search(r"(?m)^IndInv\s*==", tla_text), f"Missing IndInv in {mod}.tla"
         assert re.search(r"(?m)^IndSpec\s*==", tla_text), f"Missing IndSpec in {mod}.tla"
         assert re.search(r"(?m)^Sym\s*==\s*Permutations\(", tla_text), f"Missing Sym in {mod}.tla"
         assert "INVARIANT IndInv" in fixed_cfg
-        assert "SYMMETRY Sym" in fixed_cfg
+        assert "SPECIFICATION IndSpec" in indinv_cfg
+        assert "INVARIANT IndInv" in indinv_cfg
+        assert "PROPERTY " not in indinv_cfg, f"{mod}_IndInv.cfg must remain pure safety"
+        assert "SYMMETRY Sym" in indinv_cfg
+
+    # Liveness soundness: CnsPriorityBoardRollover_Fixed.cfg checks PROPERTY and must NOT use SYMMETRY.
+    pbr_fixed = (TLA_DIR / "CnsPriorityBoardRollover_Fixed.cfg").read_text(encoding="utf-8")
+    pbr_active_lines = [ln.strip() for ln in pbr_fixed.splitlines() if ln.strip() and not ln.strip().startswith("\\*")]
+    assert not any(ln.startswith("SYMMETRY") for ln in pbr_active_lines), "SYMMETRY with temporal PROPERTY is unsound in TLC"
+    assert "PROPERTY LivenessCriticalAcked" in pbr_fixed
+
+    # Pure safety config keeps SYMMETRY.
+    rcl_fixed = (TLA_DIR / "CnsRemoteCasLease_Fixed.cfg").read_text(encoding="utf-8")
+    assert "SYMMETRY Sym" in rcl_fixed
+    assert "PROPERTY " not in rcl_fixed
+
+    # Model fidelity checks for binary halving, rollup conservation, and non-dead buggy flags.
+    mt_tla = (TLA_DIR / "CnsMergeTrainBisect.tla").read_text(encoding="utf-8")
+    assert "framework/cns_merge_train.py" in mt_tla
+    assert "Len(b) \\div 2" in mt_tla
+    assert "nonMonotonicHead' = TRUE" in mt_tla
+
+    pbr_tla = (TLA_DIR / "CnsPriorityBoardRollover.tla").read_text(encoding="utf-8")
+    assert "digestRegression' = TRUE" in pbr_tla
+
+    sc_tla = (TLA_DIR / "CnsShardedCounterCoalesce.tla").read_text(encoding="utf-8")
+    assert "@ - observed" in sc_tla
+    assert "parentTotal" in sc_tla
 
     for mod, prop in (
         ("CnsPriorityBoardRollover", "LivenessCriticalAcked"),

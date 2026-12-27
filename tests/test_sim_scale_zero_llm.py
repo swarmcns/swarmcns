@@ -42,9 +42,10 @@ def test_tier_c_deterministic_and_non_quadratic() -> None:
     assert r1["root_coordinator_tokens"] <= cns_sim_scale.TIER_C_ROOT_TOKEN_LIMIT
     assert r1["priv06_scope_leaks"] == 0
     assert r1["trie_overlap_p99_ms"] < cns_sim_scale.TIER_C_TRIE_P99_MS_LIMIT
-    # Deterministic event counts & escape coalescing across identical seeds
+    # Deterministic event counts & non-empty escape coalescing across identical seeds
     assert [p["events_processed"] for p in r1["points"]] == [p["events_processed"] for p in r2["points"]]
     assert [p["coalesced_escapes"] for p in r1["points"]] == [p["coalesced_escapes"] for p in r2["points"]]
+    assert all(p["coalesced_escapes"] > 0 for p in r1["points"])
 
 
 def test_tier_a_small_real_subprocesses() -> None:
@@ -59,7 +60,7 @@ def test_tier_a_small_real_subprocesses() -> None:
 
 
 def test_tier_b_small_hybrid_pool() -> None:
-    res = cns_sim_scale.run_tier_b(agents=40, seed=42)
+    res = cns_sim_scale.run_tier_b(agents=40, seed=42, with_miniflare=True)
     assert res["ok"], res["violations"]
     assert res["distinct_worker_pids"] == res["worker_pool_size"]
     assert res["corrupt_files"] == 0
@@ -69,6 +70,24 @@ def test_tier_b_small_hybrid_pool() -> None:
     assert res["dashboard_pagination"]["seen_unique"] == 40
     assert res["merge_train"]["ok"] is True
     assert res["merge_train"]["evicted_count"] >= 1
+    assert res["miniflare_driver"] == {
+        "status": "skipped_no_hub_repo",
+        "note": "Pass --hub-repo <path> to execute Miniflare Tier-B benchmark",
+    }
+
+
+def test_sim_scale_repo_config_and_no_internal_epic_refs(tmp_path: Path) -> None:
+    src = (FRAMEWORK_DIR / "cns_sim_scale.py").read_text(encoding="utf-8")
+    assert "EPIC_066" not in src
+    assert "hub_scale_receipt" not in src
+    assert "channel_segment_max_lines" not in src
+    assert "S2-02" not in src
+
+    repo = tmp_path / "cfg_repo"
+    cns_sim_scale._init_sim_repo(repo)
+    cfg_txt = (repo / "cns" / "cns_repo_config.yaml").read_text(encoding="utf-8")
+    assert "segment_max_lines: 500" in cfg_txt
+    assert "channel_segment_max_lines" not in cfg_txt
 
 
 def test_chaos_plane_small() -> None:
@@ -80,6 +99,7 @@ def test_chaos_plane_small() -> None:
     assert res["clock_skew_boundary"]["premature_steals"] == 0
     assert res["corrupt_jsonl_tail"]["ok"] is True
     assert res["corrupt_jsonl_tail"]["valid_and_critical_preserved"] is True
+    assert res["corrupt_jsonl_tail"]["corrupt_tail_lines_reported"] > 0
     assert res["thundering_herd_and_flood"]["ok"] is True
     assert res["thundering_herd_and_flood"]["winners"] == 1
     assert res["thundering_herd_and_flood"]["owner_critical_intact"] is True

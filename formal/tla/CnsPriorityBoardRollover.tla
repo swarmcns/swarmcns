@@ -138,13 +138,25 @@ RolloverEvict ==
               >>
 
 AdvanceDigest ==
-    /\ digestSeq < MaxDigestSeq
-    /\ prevDigestSeq' = digestSeq
-    /\ digestSeq' = digestSeq + 1
+    /\ IF ~AllowBuggyEvict THEN
+           /\ digestSeq < MaxDigestSeq
+           /\ prevDigestSeq' = digestSeq
+           /\ digestSeq' = digestSeq + 1
+           /\ UNCHANGED digestRegression
+       ELSE
+           \/ /\ digestSeq < MaxDigestSeq
+              /\ prevDigestSeq' = digestSeq
+              /\ digestSeq' = digestSeq + 1
+              /\ UNCHANGED digestRegression
+           \/ \* Buggy variant: causal digest sequence regression
+              /\ digestSeq > 0
+              /\ prevDigestSeq' = digestSeq
+              /\ digestSeq' = digestSeq - 1
+              /\ digestRegression' = TRUE
     /\ UNCHANGED <<
         ownerCriticalPosted, ownerCriticalPinned, ownerCriticalAcked,
         evictedUnackedCritical, agentCriticalCount, quarantineCount,
-        channelCount, digestRegression
+        channelCount
        >>
 
 \* ---------------------------------------------------------------------------

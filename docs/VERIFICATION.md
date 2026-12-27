@@ -17,7 +17,7 @@ python3 -m pytest -q tests/test_formal_tla.py tests/test_formal_lean.py tests/te
 
 ### 1. TLA+ / TLC Concurrency Models (`formal/tla/`, `scripts/run_tlc.py`)
 
-Eighteen bounded TLC models (`36` paired Fixed + Buggy configs, plus standalone `CnsAmbientConflictArbiter.cfg` = `37` config files; explicit `IndInv` inductive invariants in `CnsRemoteCasLease.tla` and `CnsPriorityBoardRollover.tla`) verify lock ordering, atomic claims, pause/resume causal dominance, invite revocation, CSRF isolation, worktree rewind epochs, kill-switch/self-heal loops, stale-lock recovery, policy-epoch blocking, remote Git CAS leases, multi-mount lease fencing & clock-skew safety, Autopilot `/swarm` supervision ownership, ambient cross-chat conflict spokesperson arbitration, background chain/follow-on lifecycle invariants, SwarmCNS Hub bucketed Cred ledger conservation & Provisional-vs-Challenge mutual exclusion, priority-preserving board rollover, speculative merge-train bisection, and `N=16` sharded-counter coalescing:
+Eighteen bounded TLC models (`36` paired Fixed + Buggy configs + `2` `*_IndInv.cfg` inductive-step configs = `38` runner-verified configs, plus standalone `CnsAmbientConflictArbiter.cfg` = `39` config files; inductive-step `SPECIFICATION IndSpec` executed directly by TLC for `CnsRemoteCasLease.tla` and `CnsPriorityBoardRollover.tla`) verify lock ordering, atomic claims, pause/resume causal dominance, invite revocation, CSRF isolation, worktree rewind epochs, kill-switch/self-heal loops, stale-lock recovery, policy-epoch blocking, remote Git CAS leases, multi-mount lease fencing & clock-skew safety, Autopilot `/swarm` supervision ownership, ambient cross-chat conflict spokesperson arbitration, background chain/follow-on lifecycle invariants, SwarmCNS Hub bucketed Cred ledger conservation & Provisional-vs-Challenge mutual exclusion, priority-preserving board rollover, binary-halving merge-train bisection, and sharded-counter coalescing (`Shards = {1..4}` bounded proxy for production `N=16`):
 
 | Model | Fixed Result | Negative Counterexample (`*_Buggy.cfg`) |
 | :--- | :--- | :--- |
@@ -25,15 +25,15 @@ Eighteen bounded TLC models (`36` paired Fixed + Buggy configs, plus standalone 
 | [`CnsControlSync.tla`](../formal/tla/CnsControlSync.tla) | `2,922,408` states PASS (`PauseBeatsConcurrentResume`, `PausedBlocksNewClaims`, `SingleWinnerReservation`, `NoCrossUserMessageTamper`) | Catches `PauseBeatsConcurrentResume` in `1,824` states |
 | [`CnsCommunityApplicationFlow.tla`](../formal/tla/CnsCommunityApplicationFlow.tla) | `401` states PASS | Catches `RevokedNeverReplaysInvite` in `192` states |
 | [`CnsPortfolioCsrfIsolation.tla`](../formal/tla/CnsPortfolioCsrfIsolation.tla) | `270` states PASS | Catches `NoCrossRepoCsrfMutation` in `39` states |
-| [`CnsRemoteCasLease.tla`](../formal/tla/CnsRemoteCasLease.tla) | `5,816` distinct states PASS (`InvSingleActiveFencedWriter`, `InvNoPrematureSkewSteal`) | Violates `InvSingleActiveFencedWriter` / `InvNoPrematureSkewSteal` |
+| [`CnsRemoteCasLease.tla`](../formal/tla/CnsRemoteCasLease.tla) | `5,816` distinct states PASS (`InvSingleActiveFencedWriter`, `InvNoPrematureSkewSteal`); `CnsRemoteCasLease_IndInv.cfg` checks `IndSpec` + `IndInv` | Violates `InvSingleActiveFencedWriter` / `InvNoPrematureSkewSteal` |
 | [`CnsSwarmAutopilotBridge.tla`](../formal/tla/CnsSwarmAutopilotBridge.tla) | `136` states PASS (`InvSingleActiveOwnerPerEpic`) | Fails `InvSingleActiveOwnerPerEpic` on 1-swarm collision |
 | [`CnsAmbientConflictArbiter.tla`](../formal/tla/CnsAmbientConflictArbiter.tla) | `640` states PASS (`InvAtMostOneSpokesperson`, `InvNoConcurrentConflictingWrite`, `InvHoldingPeersUnblockOnAnswer`) | Catches `InvAtMostOneSpokesperson` in `122` states |
 | [`CnsChainFollowOnLifecycle.tla`](../formal/tla/CnsChainFollowOnLifecycle.tla) | `5,054` states PASS | `_Buggy.cfg` violates chain/follow-on safety invariant |
 | [`CnsMultiMountLeaseFencing.tla`](../formal/tla/CnsMultiMountLeaseFencing.tla) | Fixed PASS (`InvNoCrossMountDeadlock`, `InvSingleActiveFencedWriter`, `InvNoSplitBrainClaimIntent`, `InvNoClockSkewEarlySteal`) | `_Buggy.cfg` violates multi-mount lease/fencing invariant |
 | [`CnsHubCredLedger.tla`](../formal/tla/CnsHubCredLedger.tla) | `616` states PASS (`InvNoDuplicateOidcJti`, bucketed ranked/community SUM conservation, Provisional-vs-Challenge mutual exclusion) | Catches `InvNoDuplicateOidcJti` in `10` states |
-| [`CnsPriorityBoardRollover.tla`](../formal/tla/CnsPriorityBoardRollover.tla) | Fixed PASS (`IndInv`, `InvNoUnackedCriticalEviction`, `InvDigestCausalMonotonicity`, `InvQuotaBoundedQuarantine`, `[]<>(critical_acked)`) | `_Buggy.cfg` violates priority rollover invariant |
-| [`CnsMergeTrainBisect.tla`](../formal/tla/CnsMergeTrainBisect.tla) | Fixed PASS (`InvNoBadCommitMerged`, `InvAtomicHeadMonotonicity`, `InvProgressEventuallyLandsGood`) | `_Buggy.cfg` violates merge-train safety invariant |
-| [`CnsShardedCounterCoalesce.tla`](../formal/tla/CnsShardedCounterCoalesce.tla) | Fixed PASS (`InvIdempotentBatchDedup`, `InvEventualExactConservation` across `N=16` shards) | `_Buggy.cfg` violates shard conservation invariant |
+| [`CnsPriorityBoardRollover.tla`](../formal/tla/CnsPriorityBoardRollover.tla) | Fixed PASS without `SYMMETRY` (`InvNoUnackedCriticalEviction`, `InvDigestCausalMonotonicity`, `InvQuotaBoundedQuarantine`, `[]<>(ownerCriticalAcked)`); `CnsPriorityBoardRollover_IndInv.cfg` checks `IndSpec` + `IndInv` with `SYMMETRY` | `_Buggy.cfg` violates `InvDigestCausalMonotonicity` / `InvNoUnackedCriticalEviction` |
+| [`CnsMergeTrainBisect.tla`](../formal/tla/CnsMergeTrainBisect.tla) | Fixed PASS (binary halving `mid == Len(b) \div 2` modeling `cns_merge_train.py`: `InvNoBadCommitMerged`, `InvAtomicHeadMonotonicity`, `InvProgressEventuallyLandsGood`) | `_Buggy.cfg` violates `InvNoBadCommitMerged` / `InvAtomicHeadMonotonicity` (`nonMonotonicHead` exercised) |
+| [`CnsShardedCounterCoalesce.tla`](../formal/tla/CnsShardedCounterCoalesce.tla) | Fixed PASS (`InvIdempotentBatchDedup`, `InvEventualExactConservation` with `delta = delta - observed` shard-to-parent rollup; `Shards = {1..4}` bounded proxy for production `N=16`) | `_Buggy.cfg` violates shard conservation invariant |
 | [`CnsWorktreeRewind.tla`](../formal/tla/CnsWorktreeRewind.tla), [`CnsAutopilotKillSwitch.tla`](../formal/tla/CnsAutopilotKillSwitch.tla), [`CnsStaleLockRace.tla`](../formal/tla/CnsStaleLockRace.tla), [`CnsAutopilotSelfHealLoop.tla`](../formal/tla/CnsAutopilotSelfHealLoop.tla), [`CnsPolicyEpochDecisionBlock.tla`](../formal/tla/CnsPolicyEpochDecisionBlock.tla) | All `5` Fixed configs PASS | Every `_Buggy.cfg` violates its targeted race invariant |
 
 ### 2. Lean 4 Finite Decision Matrices (`formal/lean/CnsFormal/`, `scripts/export_cns_tables_to_lean.py`)
@@ -71,7 +71,7 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
-## Unreleased — Hyperscale Core Wave 2 Verification (`cns sim-scale` `$0.00` Receipt)
+## Unreleased — Hyperscale Core Verification (`cns sim-scale` `$0.00` Receipt)
 
 Generated `2026-12-27T06:15:52Z` (seed `42`, cost **`$0.00`**, zero LLM calls, zero network/TCP binds, total wall time **`41.497s`**, verdict **`PASS`**):
 
@@ -98,7 +98,7 @@ Generated `2026-12-27T06:15:52Z` (seed `42`, cost **`$0.00`**, zero LLM calls, z
 | `1,000` | `1,055` | `0.0436` | `1.128` | `0.055` | `82` | `0` |
 | `10,000` | `10,504` | `0.4239` | `12.122` | `0.046` | `87` | `0` |
 
-**Formal Inventory Snapshot:** `100` Lean 4 modules (`834` public / `194` private / `1,028` total theorems, `0 sorry`, `0 axiom`), `18` TLA+ models (`36` paired Fixed+Buggy configs + standalone `CnsAmbientConflictArbiter.cfg` = `37` `.cfg` files; explicit `IndInv` in `CnsRemoteCasLease.tla` and `CnsPriorityBoardRollover.tla`).
+**Formal Inventory Snapshot:** `100` Lean 4 modules (`834` public / `194` private / `1,028` total theorems, `0 sorry`, `0 axiom`), `18` TLA+ models (`36` paired Fixed+Buggy configs + `2` `*_IndInv.cfg` inductive-step configs = `38` runner-verified configs; `39` `.cfg` files incl. standalone `CnsAmbientConflictArbiter.cfg`).
 
 ---
 

@@ -77,7 +77,7 @@ TIER_C_ROOT_TOKEN_LIMIT = 24000
 TIER_C_TRIE_P99_MS_LIMIT = 2.0
 DEFAULT_SKEW_GRACE_S = 60
 DEFAULT_CRITICAL_QUOTA = 10
-EPIC_SIM_ID = "EPIC_066_SIM"
+EPIC_SIM_ID = "EPIC_001_SIM"
 _BARRIER_EOF = b""
 
 
@@ -205,7 +205,7 @@ def _init_sim_repo(
         f"  max_unacked_critical_per_agent: {max_unacked_critical_per_agent}\n"
         "  pinned_warning_threshold: 500\n"
         "  max_channel_messages: 500\n"
-        "  channel_segment_max_lines: 500\n"
+        "  segment_max_lines: 500\n"
         "leases:\n"
         "  default_ttl_seconds: 1800\n"
         "  auto_reclaim_enabled: true\n"
@@ -743,7 +743,8 @@ def run_tier_a(
         corrupt_files = 0
         seen_crit_ids: set[str] = set()
         global_read = cns_board.read_channel_messages(repo, "global", limit=5000)
-        corrupt_files += int(global_read.get("corrupt_lines") or 0)
+        global_corrupt, _ = _count_corrupt_channel_lines(repo, "global", global_read)
+        corrupt_files += global_corrupt
         for m in global_read.get("messages") or []:
             mid = str(m.get("id") or "")
             if mid in expected_crit_ids:
@@ -754,8 +755,10 @@ def run_tier_a(
 
         squad_posts_seen = 0
         for sq in range(4):
-            sq_read = cns_board.read_channel_messages(repo, f"squad/sq-{sq}", limit=5000)
-            corrupt_files += int(sq_read.get("corrupt_lines") or 0)
+            sq_ch = f"squad/sq-{sq}"
+            sq_read = cns_board.read_channel_messages(repo, sq_ch, limit=5000)
+            sq_corrupt, _ = _count_corrupt_channel_lines(repo, sq_ch, sq_read)
+            corrupt_files += sq_corrupt
             squad_posts_seen += len(sq_read.get("messages") or [])
         if squad_posts_seen < agents:
             violations.append(f"Expected >= {agents} squad messages, observed {squad_posts_seen}")
@@ -1002,8 +1005,34 @@ def _run_merge_train_tier_b(tmp_root: Path) -> dict[str, Any]:
     }
 
 
+def _count_corrupt_channel_lines(repo: Path, channel: str, ch_read: Mapping[str, Any]) -> tuple[int, str]:
+    """Return ``(corrupt_count, source)`` using reader telemetry when present or SPI scan fallback."""
+    reported = ch_read.get("corrupt_lines")
+    if reported is not None:
+        return int(reported), "reader"
+    norm_ch = str(channel or "").strip().strip("/")
+    chan_dir = repo / ".cns-board" / "channels" / norm_ch
+    if not chan_dir.is_dir():
+        return 0, "spi_scan"
+    corrupt = 0
+    for seg_file in sorted(chan_dir.glob("seg-*.jsonl")):
+        seg_txt = _spi_read_text(repo, seg_file)
+        for line in seg_txt.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                corrupt += 1
+                continue
+            if not isinstance(obj, dict):
+                corrupt += 1
+    return corrupt, "spi_scan"
+
+
 def _run_paginated_dashboard_queries(store: Any, expected_total: int) -> dict[str, Any]:
-    """Walk all ``card_index`` rows via keyset cursor pagination (Dashboard S2-02 SQL)."""
+    """Walk all ``card_index`` rows via keyset cursor pagination (Dashboard SQL)."""
     page_ms: list[float] = []
     seen_ids: set[str] = set()
     cur_epic: str | None = None
@@ -1053,6 +1082,7 @@ def run_tier_b(
     agents: int = TIER_B_DEFAULT_AGENTS,
     seed: int = DEFAULT_SEED,
     with_miniflare: bool = False,
+    hub_repo: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run Tier B: ``agents`` virtual identities multiplexed across ``min(cpu*2, 32)`` OS procs."""
     t_start = time.perf_counter()
@@ -1185,8 +1215,10 @@ def run_tier_b(
         # Audit sharded channel integrity
         corrupt_files = 0
         for sq in range(8):
-            sq_read = cns_board.read_channel_messages(repo, f"squad/sq-{sq}", limit=5000)
-            corrupt_files += int(sq_read.get("corrupt_lines") or 0)
+            sq_ch = f"squad/sq-{sq}"
+            sq_read = cns_board.read_channel_messages(repo, sq_ch, limit=5000)
+            sq_corrupt, _ = _count_corrupt_channel_lines(repo, sq_ch, sq_read)
+            corrupt_files += sq_corrupt
         if corrupt_files > 0:
             violations.append(f"Tier B detected {corrupt_files} corrupt JSONL lines")
 
@@ -1198,6 +1230,27 @@ def run_tier_b(
         wall_s = round(time.perf_counter() - t_start, 3)
         if wall_s > TIER_B_TARGET_WALL_S:
             violations.append(f"Tier B wall time {wall_s}s > {TIER_B_TARGET_WALL_S}s target")
+
+        if not with_miniflare:
+            miniflare_driver: dict[str, Any] = {"status": "skipped"}
+        elif not hub_repo:
+            miniflare_driver = {
+                "status": "skipped_no_hub_repo",
+                "note": "Pass --hub-repo <path> to execute Miniflare Tier-B benchmark",
+            }
+        else:
+            hub_path = Path(hub_repo).expanduser().resolve()
+            if not (hub_path / "package.json").is_file():
+                miniflare_driver = {
+                    "status": "skipped_hub_repo_missing",
+                    "note": f"Hub repository package.json not found at {hub_path}",
+                }
+            else:
+                miniflare_driver = {
+                    "status": "hub_repo_configured",
+                    "hub_repo": str(hub_path),
+                    "note": "Run Miniflare Tier-B benchmark directly inside the configured Hub repository",
+                }
 
         return {
             "ok": len(violations) == 0,
@@ -1220,11 +1273,7 @@ def run_tier_b(
             "dashboard_pagination": page_res,
             "digest_tokens": digest_tokens,
             "merge_train": mt_res,
-            "miniflare_driver": (
-                "companion_receipt_ref:specs/EPIC_066_HSC/evidence/hub_scale_receipt.md"
-                if with_miniflare
-                else "skipped"
-            ),
+            "miniflare_driver": miniflare_driver,
             "violations": violations,
         }
 
@@ -1310,7 +1359,12 @@ def _tier_c_run_point(n_agents: int, seed: int) -> dict[str, Any]:
             "escalation_id": f"esc-{k:04d}",
             "action": "external_deploy",
             "reason": "Requires owner approval for production release",
+            "source_scope": "public",
             "scope_id": "public",
+            "non_delegable_escape": True,
+            "final_target": "root_human",
+            "epic": EPIC_SIM_ID,
+            "card_id": f"TC-C-{k:04d}",
             "status": "pending",
         }
         for k in range(min(50, max(2, n_agents // 20)))
@@ -1385,6 +1439,11 @@ def run_tier_c(
     trie_p99 = float(p_hi["trie_overlap_latency"]["p99_ms"])
     if trie_p99 >= TIER_C_TRIE_P99_MS_LIMIT:
         violations.append(f"Tier C trie overlap p99 {trie_p99}ms >= {TIER_C_TRIE_P99_MS_LIMIT}ms")
+    for pt in points:
+        if int(pt["coalesced_escapes"]) <= 0:
+            violations.append(
+                f"Tier C escape coalescing produced 0 envelopes at N={pt['n_agents']}"
+            )
 
     wall_s = round(time.perf_counter() - t_start, 3)
     if wall_s > TIER_C_TARGET_WALL_S:
@@ -1607,13 +1666,21 @@ def run_chaos_plane(
         _spi_append_raw(corrupt_repo, seg_rel, '{"id":"half-written","msg":"TRUNCATED')
         ch_read = cns_board.read_channel_messages(corrupt_repo, "global", limit=100)
         kept_ids = {str(m.get("id") or "") for m in ch_read.get("messages") or []}
-        corrupt_tail_detected = int(ch_read.get("corrupt_lines") or 0) >= 1
-        tail_ok = {"valid-1", "valid-crit-1"}.issubset(kept_ids) and corrupt_tail_detected
-        if not tail_ok:
-            # Fail-closed check: verify prior valid lines are never dropped even if parser omits corrupt_lines
-            tail_ok = {"valid-1", "valid-crit-1"}.issubset(kept_ids)
+        corrupt_lines_reported, corrupt_lines_source = _count_corrupt_channel_lines(corrupt_repo, "global", ch_read)
+        corrupt_tail_detected = corrupt_lines_reported > 0
+        tail_ok = (
+            {"valid-1", "valid-crit-1"}.issubset(kept_ids)
+            and "half-written" not in kept_ids
+            and corrupt_tail_detected
+        )
         if not {"valid-1", "valid-crit-1"}.issubset(kept_ids):
             violations.append(f"Corrupt tail dropped valid/critical messages: kept={sorted(kept_ids)}")
+        if "half-written" in kept_ids:
+            violations.append("Corrupt truncated tail record was not dropped")
+        if not corrupt_tail_detected:
+            violations.append(
+                f"Corrupt tail was not reported (corrupt_lines_reported={corrupt_lines_reported}, source={corrupt_lines_source})"
+            )
 
         # 4. 100x thundering-herd CAS storm + rogue critical-flood attack
         herd_repo = tmp_root / "herd_repo"
@@ -1720,11 +1787,12 @@ def run_chaos_plane(
                 "premature_steals": premature_steals,
             },
             "corrupt_jsonl_tail": {
-                "ok": {"valid-1", "valid-crit-1"}.issubset(kept_ids),
+                "ok": tail_ok,
                 "valid_and_critical_preserved": {"valid-1", "valid-crit-1"}.issubset(kept_ids),
                 "corrupt_tail_injected": True,
                 "corrupt_tail_dropped_cleanly": "half-written" not in kept_ids,
-                "corrupt_tail_lines_reported": int(ch_read.get("corrupt_lines") or 0),
+                "corrupt_tail_lines_reported": corrupt_lines_reported,
+                "corrupt_tail_lines_source": corrupt_lines_source,
                 "kept_ids": sorted(kept_ids),
             },
             "thundering_herd_and_flood": {
@@ -1835,6 +1903,7 @@ def run_sim_scale(
     seed: int = DEFAULT_SEED,
     chaos: bool = False,
     with_miniflare: bool = False,
+    hub_repo: Path | str | None = None,
     out_json: Path | str | None = None,
     out_md: Path | str | None = None,
 ) -> dict[str, Any]:
@@ -1855,7 +1924,7 @@ def run_sim_scale(
 
     if clean_tier in ("b", "all"):
         n_b = int(agents) if (agents is not None and clean_tier == "b") else TIER_B_DEFAULT_AGENTS
-        res_b = run_tier_b(agents=n_b, seed=seed, with_miniflare=with_miniflare)
+        res_b = run_tier_b(agents=n_b, seed=seed, with_miniflare=with_miniflare, hub_repo=hub_repo)
         tiers_out["b"] = res_b
         violations.extend(f"[Tier B] {v}" for v in res_b["violations"])
 
@@ -1898,7 +1967,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--agents", type=int, default=None, help="override agent count for single tier run")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="deterministic PRNG seed (default: 42)")
     parser.add_argument("--chaos", action="store_true", help="run chaos SIGKILL, clock-skew, corrupt-tail & 100x CAS herd plane")
-    parser.add_argument("--with-miniflare", dest="with_miniflare", action="store_true", help="record companion Miniflare D1 driver reference")
+    parser.add_argument("--with-miniflare", dest="with_miniflare", action="store_true", help="enable companion Miniflare D1 Tier-B benchmark check (requires --hub-repo)")
+    parser.add_argument("--hub-repo", dest="hub_repo", type=Path, default=None, help="path to companion swarmcns-hub checkout for --with-miniflare")
     parser.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     parser.add_argument("--out-json", dest="out_json", type=Path, default=None, help="write JSON receipt to PATH")
     parser.add_argument("--out-md", dest="out_md", type=Path, default=None, help="write Markdown receipt to PATH")
@@ -1934,6 +2004,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         chaos=args.chaos,
         with_miniflare=args.with_miniflare,
+        hub_repo=args.hub_repo,
         out_json=args.out_json,
         out_md=args.out_md,
     )

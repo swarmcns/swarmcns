@@ -3,6 +3,7 @@
 
 Expects:
 - ``*_Fixed.cfg`` configurations to PASS (TLC exit code 0, zero invariant violations).
+- ``*_IndInv.cfg`` inductive-step configurations to PASS (TLC exit code 0 under ``IndSpec``).
 - ``*_Buggy*.cfg`` configurations to FAIL (non-zero TLC exit code with an invariant violation).
 
 Gracefully skips with clear installation instructions when ``java`` or
@@ -26,7 +27,7 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_TLA_DIR = REPO_ROOT / "formal" / "tla"
-CFG_PATTERN = re.compile(r"^(?P<module>.+)_(?P<kind>Fixed|Buggy.*)\.cfg$")
+CFG_PATTERN = re.compile(r"^(?P<module>.+)_(?P<kind>Fixed|IndInv|Buggy.*)\.cfg$")
 KNOWN_TLA_MODULES: tuple[str, ...] = (
     "CnsClaimReorder",
     "CnsControlSync",
@@ -50,7 +51,7 @@ KNOWN_TLA_MODULES: tuple[str, ...] = (
 
 
 def discover_configs(tla_dir: pathlib.Path = DEFAULT_TLA_DIR) -> list[dict[str, Any]]:
-    """Discover ``*_Fixed.cfg`` and ``*_Buggy*.cfg`` configurations and their ``.tla`` modules."""
+    """Discover ``*_Fixed.cfg``, ``*_IndInv.cfg``, and ``*_Buggy*.cfg`` configurations and their ``.tla`` modules."""
     if not tla_dir.is_dir():
         return []
     entries: list[dict[str, Any]] = []
@@ -68,7 +69,7 @@ def discover_configs(tla_dir: pathlib.Path = DEFAULT_TLA_DIR) -> list[dict[str, 
                 "tla": tla_path,
                 "tla_rel": tla_path.relative_to(REPO_ROOT).as_posix() if tla_path.is_relative_to(REPO_ROOT) else str(tla_path),
                 "module": mod_name,
-                "expected": "pass" if kind == "Fixed" else "fail",
+                "expected": "pass" if kind in ("Fixed", "IndInv") else "fail",
             }
         )
     return entries
@@ -288,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if not configs:
-        msg = f"No *_Fixed.cfg or *_Buggy*.cfg files found under {tla_dir}"
+        msg = f"No *_Fixed.cfg, *_IndInv.cfg, or *_Buggy*.cfg files found under {tla_dir}"
         if args.json:
             print(json.dumps({"ok": False, "error": msg}, indent=2))
         else:

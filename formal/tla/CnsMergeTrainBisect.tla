@@ -1,5 +1,5 @@
 ---- MODULE CnsMergeTrainBisect ----
-\* Models: framework/cns_worktree.py, framework/cns_hyperscale_gates.py
+\* Models: framework/cns_merge_train.py, framework/cns_hyperscale_gates.py
 \*
 \* Bounded TLA+ model of speculative merge-train batching with automatic bisection
 \* and singleton eviction so poisoned branches never land on the protected head while
@@ -49,6 +49,18 @@ Init ==
     /\ nonMonotonicHead = FALSE
 
 \* ---------------------------------------------------------------------------
+\* Helpers (deterministic sequence conversion for binary halving)
+\* ---------------------------------------------------------------------------
+
+RECURSIVE SetToSeq(_)
+SetToSeq(S) ==
+    IF S = {} THEN <<>>
+    ELSE LET x == CHOOSE y \in S : TRUE
+         IN <<x>> \o SetToSeq(S \ {x})
+
+SeqToSet(sq) == {sq[i] : i \in 1..Len(sq)}
+
+\* ---------------------------------------------------------------------------
 \* Actions
 \* ---------------------------------------------------------------------------
 
@@ -81,11 +93,21 @@ BisectFailingBatch ==
     /\ activeBatch # {}
     /\ activeBatch \cap BadBranches # {}
     /\ Cardinality(activeBatch) > 1
-    /\ \E b \in activeBatch :
-           \* Deterministic bisection split: test singleton {b}, requeue remaining siblings
-           /\ activeBatch' = {b}
-           /\ pending' = pending \cup (activeBatch \ {b})
+    /\ LET b == SetToSeq(activeBatch)
+           mid == Len(b) \div 2
+           left == SeqToSet(SubSeq(b, 1, mid))
+           right == SeqToSet(SubSeq(b, mid + 1, Len(b)))
+       IN /\ activeBatch' = left
+          /\ pending' = pending \cup right
     /\ UNCHANGED <<merged, evicted, headVersion, prevHeadVersion, badCommitMerged, nonMonotonicHead>>
+
+BuggyHeadRegression ==
+    /\ AllowBuggyMerge
+    /\ headVersion > 0
+    /\ prevHeadVersion' = headVersion
+    /\ headVersion' = headVersion - 1
+    /\ nonMonotonicHead' = TRUE
+    /\ UNCHANGED <<pending, activeBatch, merged, evicted, badCommitMerged>>
 
 EvictFailingSingleton ==
     /\ Cardinality(activeBatch) = 1
@@ -103,6 +125,7 @@ Next ==
     \/ LandCleanBatch
     \/ BisectFailingBatch
     \/ EvictFailingSingleton
+    \/ BuggyHeadRegression
 
 Fairness ==
     /\ WF_vars(FormBatch)

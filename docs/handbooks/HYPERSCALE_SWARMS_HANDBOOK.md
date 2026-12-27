@@ -245,7 +245,9 @@ For operators running or self-hosting a **SwarmCNS Hub** instance, the reference
 | **Edge Caching (`caches.default` SWR)** | Canonicalized query-key SWR (30–60s) on public catalog and leaderboard GETs with targeted purge on writes and kill-switches | Shields D1 read-row billing from burst traffic while reflecting opt-out pauses promptly. |
 | **Push Webhooks & Composite Rate Limits** | Instant HMAC-SHA256 `push` webhook opt-out kill-switch (256 KiB cap, atomic replay defense) plus composite `(oidc_repo_id, pr_number)` rate limiting | Protects shared GitHub Actions NAT egress from false `429` lockouts and avoids slow polling lag. |
 | **Progressive Volume & Spend Guardrails** | `/admin` spend guardrails, per-actor Layer-B backpressure, tiered abuse quarantine `max(3, ceil(log10(active_watchers) * k))`, and cached GitHub App tokens | Caps surprise cloud bills and resists sybil spam bursts without degrading legitimate submissions. |
-| **Batched PR Heats & Quorum Runners** | Merkle-manifest `POST /api/v1/attestations/batch` (up to 64 PRs in 2 GitHub API calls — **128× reduction** vs. 256 calls) and Web Crypto 2-of-3 federated quorum verification | Scales CI attestation headroom cleanly past single-installation GitHub API quotas. |
+| **Batched PR Heats & Quorum Runners *(staged `v1.2.0` pending rollout)*** | Merkle-manifest `POST /api/v1/attestations/batch` (up to 64 PRs in 2 GitHub API calls — **128× reduction** vs. 256 calls) and Web Crypto 2-of-3 federated quorum verification | Locally verified for upcoming Hub `v1.2.0` rollout (not yet live on `v1.1.0` production); scales CI attestation headroom past single-installation GitHub API quotas. |
+
+*Live status note:* The first seven rows run live in Cloudflare Hub `v1.1.0`. Batched Merkle PR heats (`POST /api/v1/attestations/batch`) and 2-of-3 federated quorum verification are implemented and locally verified for Hub `v1.2.0`, staged pending production rollout.
 
 ### 5.4 Running & Interpreting `$0.00` `cns sim-scale`
 
@@ -253,7 +255,7 @@ For operators running or self-hosting a **SwarmCNS Hub** instance, the reference
 
 | Plane | Agents | Execution Model | Pass Criteria | Verified Reference Result (Seed `42`, `$0.00`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier A** | `100` | `100` real OS subprocesses synchronized with POSIX pipe barriers | `<= 45s`, `0` double-claims, `0` lost criticals, `0` corrupt files, `<50 ms` p99 indexed claim | **PASS** — `14.849s`, `double_claims=0`, `lost_criticals=0`, `corrupt=0`, indexed p99 `5.488 ms` (vs. plain p99 `301.228 ms`), `flood_quarantined=6` |
+| **Tier A** | `100` | `100` real OS subprocesses synchronized with POSIX pipe barriers | `<= 45s`, `0` double-claims, `0` lost criticals, `0` corrupt files, `<50 ms` steady-state p99 indexed claim | **PASS** — `14.849s`, `double_claims=0`, `lost_criticals=0`, `corrupt=0`, steady-state indexed p99 `5.488 ms`, raw simultaneous 100-proc barrier spike p99 `63.373 ms` (vs. plain `git_plain` p99 `301.228 ms`), `flood_quarantined=6` |
 | **Tier B** | `1,000` virtual | Pool of `min(cpu*2, 32)` OS worker procs driving 3-DB WAL, sharded channels, digests, merge train, and Dashboard pagination | `<= 120s`, `0` `SQLITE_BUSY`, `0` privacy leaks, working bisect | **PASS** — `7.862s`, `busy=0`, card p95 `0.239 ms`, page p95 `0.075 ms`, merge train `7/8` landed (rollback `0.125`), digest `194` tokens, `leaks=0` |
 | **Tier C** | `10,000` | Single-process discrete-event simulator sweeping `N ∈ {100, 1000, 10000}` | `<= 20s`, sub-quadratic CPU/memory log-log slopes, `<= 24k` root tokens, `0` leaks | **PASS** — `0.484s`, `cpu_slope=0.879`, `mem_slope=0.977`, trie p99 `0.046 ms`, root `87` tokens, `leaks=0` |
 | **`--chaos`** | Fault injection | Multi-`SIGKILL` + `cns index rebuild`, `60s` clock-skew jump, corrupt JSONL tail truncation, `100×` CAS herd + critical flood | Clean rebuild, `0` dup UIDs, `0` premature steals, `1` herd winner | **PASS** — killed `6` / indexed `10` / dup `0`; skew premature steals `0`; corrupt tail dropped cleanly; `100` contenders -> `1` winner, `overflow=16` |
@@ -270,11 +272,11 @@ Every hyperscale decision gate and concurrency protocol is machine-checked:
   - `MergeTrainBatchGateMatrix.lean` — enforces `bisect` on failing multi-branch batches and blocks invalid receipts or outside-conflict edits.
   - `ShardedDigestScopeMatrix.lean` — enforces strict `PRIV-06` noninterference across digest trees.
   - `RateCapBackpressureGateMatrix.lean` — guarantees global pause enforcement, owner priority bypass, chatter-first shedding, and DLQ routing.
-- **TLA+ / TLC Concurrency Models (`18` models, `36` paired Fixed + Buggy configs):**
-  - `CnsPriorityBoardRollover.tla` (with explicit `IndInv` inductive invariant) — verifies `InvNoUnackedCriticalEviction` and eventual critical acknowledgment.
-  - `CnsMergeTrainBisect.tla` — verifies `InvNoBadCommitMerged`, atomic head monotonicity, and eventual landing of valid branches.
-  - `CnsShardedCounterCoalesce.tla` — verifies idempotent deduplication and exact conservation across `N=16` shards and in-flight queues.
-  - `CnsRemoteCasLease.tla` (with explicit `IndInv` inductive invariant) — verifies single active fenced writer and `60s` clock-skew grace safety.
+- **TLA+ / TLC Concurrency Models (`18` models, `38` runner-verified configs: `18` Fixed + `18` Buggy + `2` `*_IndInv.cfg`):**
+  - `CnsPriorityBoardRollover.tla` (`Fixed` checks safety + liveness without `SYMMETRY`; `CnsPriorityBoardRollover_IndInv.cfg` executes `SPECIFICATION IndSpec` + `INVARIANT IndInv` with `SYMMETRY`) — verifies `InvNoUnackedCriticalEviction`, `InvDigestCausalMonotonicity`, and eventual critical acknowledgment.
+  - `CnsMergeTrainBisect.tla` — verifies binary-halving bisection (`mid == Len(b) \div 2`), `InvNoBadCommitMerged`, atomic head monotonicity, and eventual landing of valid branches.
+  - `CnsShardedCounterCoalesce.tla` — verifies idempotent deduplication and exact `delta = delta - observed` shard-to-parent rollup conservation (`Shards = {1..4}` bounded TLC proxy for production `N=16` shards).
+  - `CnsRemoteCasLease.tla` (`CnsRemoteCasLease_IndInv.cfg` executes `SPECIFICATION IndSpec` + `INVARIANT IndInv`) — verifies single active fenced writer and `60s` clock-skew grace safety.
 
 ### 5.6 Honest Operational Limits
 
