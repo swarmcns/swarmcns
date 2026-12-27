@@ -396,7 +396,7 @@ def test_tla_stale_lock_race_spec_invariants_and_14_configs() -> None:
     by_name = {c["config"].name: c["expected"] for c in configs}
     assert by_name["CnsStaleLockRace_Fixed.cfg"] == "pass"
     assert by_name["CnsStaleLockRace_Buggy.cfg"] == "fail"
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 18
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 19
 
     proc = subprocess.run(
         [sys.executable, str(SCRIPTS / "run_tlc.py"), "--list", "--json"],

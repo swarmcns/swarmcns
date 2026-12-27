@@ -388,7 +388,7 @@ def test_tla_kill_switch_spec_invariants_and_12_configs() -> None:
     assert by_name["CnsAutopilotKillSwitch_Buggy.cfg"] == "fail"
     assert by_name["CnsStaleLockRace_Fixed.cfg"] == "pass"
     assert by_name["CnsStaleLockRace_Buggy.cfg"] == "fail"
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 18
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 19
 
     proc = subprocess.run(
         [sys.executable, str(SCRIPTS / "run_tlc.py"), "--list", "--json"],

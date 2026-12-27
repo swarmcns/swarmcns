@@ -245,7 +245,7 @@ def test_lean_63_modules_option_c_parity_and_tamper_detection(tmp_path: Path) ->
 
 
 def test_tla_10_models_20_configs_and_option_c_ast_ratchets(tmp_path: Path) -> None:
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 18
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 19
     assert "CnsRemoteCasLease" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsSwarmAutopilotBridge" in run_tlc.KNOWN_TLA_MODULES
     configs = run_tlc.discover_configs(TLA_DIR)

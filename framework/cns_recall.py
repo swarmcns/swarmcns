@@ -4462,6 +4462,14 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             if _is_non_default_mount_card:
                 rel_path = str(_card_ref.logical_key).replace("\\", "/").lstrip("/")
                 if card.path is not None and card.path.is_file():
+                    ok_p, safe_rel = _is_safe_indexable_file(
+                        card.path,
+                        root,
+                        real_root=real_root,
+                        verified_dirs=verified_dirs,
+                    )
+                    if ok_p and safe_rel:
+                        rel_path = safe_rel
                     try:
                         st = card.path.stat()
                         mtime_ns = int(st.st_mtime_ns)
@@ -4489,7 +4497,11 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                         raw_text = ""
                 if not raw_text:
                     continue
-                _sidecar_scope = None
+                _sidecar_scope = (
+                    cns_storage.SCOPE_LOCAL_PRIVATE
+                    if not _sidecar_ok
+                    else (_scope_map.get(rel_path) if _is_gp_scope else None)
+                )
                 _card_mount_scope = (
                     _scope_reg.get_mount(_card_ref.mount).default_scope
                     if (_scope_reg is not None and _scope_reg.has_mount(_card_ref.mount))

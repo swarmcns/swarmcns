@@ -11029,7 +11029,13 @@ def claim_card(
                             approved_by=local_handle,
                             actor_uid=local_uid,
                         )
-                    pre_claim_text = _store_read_text(path, repo_root=board_root, viewer=viewer)
+                    _cs_cl = _storage_spi()
+                    _pre_claim_viewer = _cs_cl.ViewerContext.create(
+                        "claim_rollback",
+                        visible=frozenset(_cs_cl.CORE_SCOPE_TIERS)
+                        | (getattr(viewer, "visible", frozenset()) if viewer is not None else frozenset()),
+                    )
+                    pre_claim_text = _store_read_text(path, repo_root=board_root, viewer=_pre_claim_viewer)
                     next_epoch = cur_epoch if was_already_claimed else (cur_epoch + 1)
                     claimed_iso = (
                         card.opt("claimed_at")

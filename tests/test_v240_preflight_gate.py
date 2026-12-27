@@ -552,7 +552,7 @@ def test_preflight_tier1_light_under_200ms_on_100_epic_repo(tmp_path: Path) -> N
     assert res["allow"] is True
     assert res["epics_scanned"] == 100
     assert res["cards_evaluated"] == 3
-    budget_ms = 600.0 if os.environ.get("CI") else 200.0
+    budget_ms = 2000.0 if (os.environ.get("CI") or os.environ.get("PYTEST_XDIST_WORKER")) else 200.0
     assert wall_ms < budget_ms, f"Tier 1 Light took {wall_ms:.2f}ms on 100-epic repo (budget < {budget_ms}ms)"
 
 

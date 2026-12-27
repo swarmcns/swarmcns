@@ -644,7 +644,7 @@ def test_tla_two_new_v190_models_and_18_config_discovery() -> None:
     assert by_name["CnsAutopilotSelfHealLoop_Buggy.cfg"] == "fail"
     assert by_name["CnsPolicyEpochDecisionBlock_Fixed.cfg"] == "pass"
     assert by_name["CnsPolicyEpochDecisionBlock_Buggy.cfg"] == "fail"
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 18
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 19
 
     proc = subprocess.run(
         [sys.executable, str(SCRIPTS / "run_tlc.py"), "--list", "--json"],
