@@ -75,19 +75,106 @@ def _is_valid_receipt_sha(value: str) -> bool:
     return bool(clean and _RECEIPT_SHA_RE.match(clean))
 
 
+def _parse_simple_front_matter(text: str) -> dict[str, Any]:
+    """Parse minimal YAML front-matter keys needed for fail-closed scope resolution."""
+    if not text.startswith("---"):
+        return {}
+    lines = text.splitlines()
+    if len(lines) < 3 or lines[0].strip() != "---":
+        return {}
+    out: dict[str, Any] = {}
+    for line in lines[1:]:
+        stripped = line.strip()
+        if stripped == "---":
+            break
+        if ":" not in stripped or stripped.startswith("#"):
+            continue
+        k, v = stripped.split(":", 1)
+        key = k.strip()
+        val = v.strip().strip('"').strip("'")
+        low = val.lower()
+        if low == "true":
+            out[key] = True
+        elif low == "false":
+            out[key] = False
+        else:
+            out[key] = val
+    return out
+
+
+def _scope_from_front_matter(meta: Mapping[str, Any]) -> str | None:
+    if not meta:
+        return None
+    if bool(meta.get("local_private")) or bool(meta.get("private")):
+        raw_s = str(meta.get("scope_id") or "").strip()
+        if raw_s and raw_s != cns_storage.SCOPE_PUBLIC and cns_storage.is_valid_scope_id(raw_s):
+            return raw_s
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    raw_scope = str(meta.get("scope_id") or "").strip()
+    if raw_scope and raw_scope != cns_storage.SCOPE_PUBLIC and cns_storage.is_valid_scope_id(raw_scope):
+        return raw_scope
+    vis = str(meta.get("visibility") or "").strip().lower()
+    if vis in ("local_private", "private", "repo_private"):
+        return cns_storage.SCOPE_LOCAL_PRIVATE if vis in ("local_private", "private") else "repo_private"
+    return None
+
+
+def _candidate_epic_dirs(root: Path, epic_name: str) -> list[Path]:
+    safe_epic = Path(epic_name).name
+    if not safe_epic or safe_epic in (".", ".."):
+        return []
+    candidates = [
+        root / "specs" / safe_epic,
+        root / ".cns-local" / "private" / safe_epic,
+        root / ".cns-local" / "private" / "specs" / safe_epic,
+        root / "internal" / "private" / safe_epic,
+        root / "internal" / "private" / "specs" / safe_epic,
+    ]
+    return candidates
+
+
 def _resolve_entry_scope(root: Path, entry: Mapping[str, Any]) -> str:
     raw_scope = str(entry.get("scope_id") or "").strip()
-    if raw_scope and cns_storage.is_valid_scope_id(raw_scope):
+    if raw_scope and raw_scope != cns_storage.SCOPE_PUBLIC and cns_storage.is_valid_scope_id(raw_scope):
         return raw_scope
     epic_name = str(entry.get("epic") or "").strip()
+    card_id = str(entry.get("card_id") or "").strip()
     if epic_name:
-        ep_dir = root / "specs" / Path(epic_name).name
-        if ep_dir.is_dir():
+        for ep_dir in _candidate_epic_dirs(root, epic_name):
+            if not ep_dir.is_dir():
+                continue
             try:
                 if cns_config._is_private_epic_root(ep_dir, repo_root=root):
                     return cns_storage.SCOPE_LOCAL_PRIVATE
             except Exception:  # noqa: BLE001
                 return cns_storage.SCOPE_LOCAL_PRIVATE
+            # Check private subdir paths directly
+            rel_parts = ep_dir.relative_to(root).parts
+            if ".cns-local" in rel_parts or ("internal" in rel_parts and "private" in rel_parts):
+                return cns_storage.SCOPE_LOCAL_PRIVATE
+            for state_sub in ("_cns", "_eos"):
+                ep_md = ep_dir / state_sub / "EPIC.md"
+                if ep_md.is_file():
+                    try:
+                        ep_txt = cns_board._spi_read_text(root, ep_md) or ""
+                        ep_scope = _scope_from_front_matter(_parse_simple_front_matter(ep_txt))
+                        if ep_scope:
+                            return ep_scope
+                    except Exception:  # noqa: BLE001
+                        return cns_storage.SCOPE_LOCAL_PRIVATE
+                if card_id:
+                    safe_card = Path(card_id).name
+                    card_md = ep_dir / state_sub / "work" / f"{safe_card}.md"
+                    if card_md.is_file():
+                        try:
+                            c_txt = cns_board._spi_read_text(root, card_md) or ""
+                            c_scope = _scope_from_front_matter(_parse_simple_front_matter(c_txt))
+                            if c_scope:
+                                return c_scope
+                        except Exception:  # noqa: BLE001
+                            return cns_storage.SCOPE_LOCAL_PRIVATE
+    if raw_scope and cns_storage.is_valid_scope_id(raw_scope):
+        return raw_scope
     return cns_storage.SCOPE_PUBLIC
 
 # Optional Tier-2 SPI re-exports (zero artificial agent-count caps).
@@ -560,6 +647,7 @@ def control_merge_train(
     branch: str | None = None,
     batch_cap: int | None = None,
     reason: str = "",
+    viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
     """Execute a CAS-guarded merge-train operator control action.
 
@@ -610,6 +698,10 @@ def control_merge_train(
             )
             if match_idx is None:
                 raise MergeTrainError(f"Branch {clean_branch!r} not found in bounced list")
+            target_item = bounced[match_idx]
+            target_scope = _resolve_entry_scope(root, target_item)
+            if viewer is not None and not viewer.can_see(target_scope):
+                raise PermissionError(f"Viewer cannot access branch {clean_branch!r} in scope {target_scope!r}")
             item = bounced.pop(match_idx)
             state["bounced"] = bounced
             commit_oid, err = _resolve_commit_oid(root, clean_branch)
@@ -620,6 +712,7 @@ def control_merge_train(
                 "epic": str(item.get("epic") or ""),
                 "agent": str(item.get("agent") or ""),
                 "verify_receipt_sha": str(item.get("verify_receipt_sha") or ""),
+                "scope_id": target_scope,
                 "enqueued_at": _utc_now_iso(),
                 "retries": int(item.get("retries") or 0) + 1,
             }
@@ -640,15 +733,22 @@ def control_merge_train(
                 None,
             )
             if q_idx is not None:
+                target_scope = _resolve_entry_scope(root, queue[q_idx])
+                if viewer is not None and not viewer.can_see(target_scope):
+                    raise PermissionError(f"Viewer cannot access branch {clean_branch!r} in scope {target_scope!r}")
                 item = queue.pop(q_idx)
                 state["queue"] = queue
                 skipped_from = "queue"
             elif b_idx is not None:
+                target_scope = _resolve_entry_scope(root, bounced[b_idx])
+                if viewer is not None and not viewer.can_see(target_scope):
+                    raise PermissionError(f"Viewer cannot access branch {clean_branch!r} in scope {target_scope!r}")
                 item = bounced.pop(b_idx)
                 state["bounced"] = bounced
                 skipped_from = "bounced"
             else:
                 raise MergeTrainError(f"Branch {clean_branch!r} not found in queue or bounced list")
+            item["scope_id"] = target_scope
             item["skipped_from"] = skipped_from
             item["skipped_by"] = clean_actor
             item["skipped_reason"] = str(reason or "")

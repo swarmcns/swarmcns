@@ -477,3 +477,37 @@ def test_quota_alert_preserves_private_scope_and_sharded_append_enforces_quota(t
     assert prom["ok"] is True
     after_sh = cns_board.read_channel_messages(repo, "squad/S1")
     assert "PROM-1" in [m.get("id") for m in after_sh["messages"]]
+
+
+def test_remote_merge_multi_overflow_dedups_coalesced_alert(tmp_path: Path) -> None:
+    """6 remote criticals at quota=2 must produce exactly 1 coalesced alert row (zero duplicate MSG-* IDs)."""
+    repo = _init_git_repo(tmp_path / "remote_flood_dedup")
+    _write_repo_cfg(repo, "board:\n  max_unacked_critical_per_agent: 2\n")
+    bdir = cns_board.board_dir(repo)
+    incoming = [
+        {
+            "id": f"MSG-20261227-02000{i}-dead0{i}",
+            "ts": f"2026-12-27T02:00:0{i}Z",
+            "from_agent": "rogue-remote",
+            "from_user": "rogue-remote",
+            "to": "@all",
+            "kind": "escalation",
+            "priority": "critical",
+            "message": f"remote spam {i}",
+        }
+        for i in range(6)
+    ]
+    quarantined: list[dict[str, Any]] = []
+    merged = cns_board._merge_messages(
+        [],
+        incoming,
+        repo_root=repo,
+        quarantined_out=quarantined,
+    )
+    assert len(quarantined) == 4
+    ids = [str(m.get("id") or "") for m in merged]
+    assert len(ids) == len(set(ids)), f"Duplicate message IDs found in merged board: {ids}"
+    alerts = [m for m in merged if str(m.get("coalesce_key") or "").startswith("priority_quota_exceeded:")]
+    assert len(alerts) == 1
+    assert int(alerts[0].get("overflow_count") or 0) == 4
+

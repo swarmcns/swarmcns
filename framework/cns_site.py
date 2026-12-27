@@ -24834,8 +24834,13 @@ def create_live_server(
                         "tier" in sig_mtc.parameters
                         or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_mtc.parameters.values())
                     )
+                    mtc_has_viewer = (
+                        "viewer" in sig_mtc.parameters
+                        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_mtc.parameters.values())
+                    )
                 except (TypeError, ValueError):
                     mtc_has_tier = False
+                    mtc_has_viewer = False
                 mtc_kwargs: dict[str, Any] = {
                     "action": str(body.get("action") or ""),
                     "expected_epoch": exp_epoch,
@@ -24846,6 +24851,8 @@ def create_live_server(
                 }
                 if mtc_has_tier:
                     mtc_kwargs["tier"] = mt_tier
+                if mtc_has_viewer:
+                    mtc_kwargs["viewer"] = req_viewer_mt
                 try:
                     mt_res = mt_mod.control_merge_train(ctx.repo_root, **mtc_kwargs)
                 except PermissionError as exc:

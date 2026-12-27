@@ -24557,6 +24557,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     mt_enq.add_argument("--epic", default="", help="optional epic ID")
     mt_enq.add_argument("--agent", default="", help="optional agent handle")
     mt_enq.add_argument("--receipt-sha", dest="receipt_sha", default="", help="optional verify receipt SHA-256")
+    mt_enq.add_argument("--scope", dest="scope_id", default="", help="optional PRIV-06 scope_id (e.g. local_private, tenant:*)")
     mt_enq.add_argument("--repo", type=Path, default=None, help="repository root")
     mt_enq.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     mt_run = mt_sub.add_parser("run", help="run one speculative merge-train batch with O(log B) bisection and atomic CAS")
@@ -28057,6 +28058,7 @@ def _main_bound(
                         epic=args.epic,
                         agent=args.agent,
                         verify_receipt_sha=args.receipt_sha,
+                        scope_id=getattr(args, "scope_id", "") or None,
                     )
                 elif args.merge_train_cmd == "run":
                     res = _cns_mt.run_merge_train(

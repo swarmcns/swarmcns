@@ -10717,7 +10717,13 @@ def _merge_messages(
                 private=(om_scope != "public" or bool(om.get("private"))),
             )
             if alert_entry is not None:
-                ephemeral.append((len(ordered) + len(ephemeral), alert_entry))
+                alert_id = str(alert_entry.get("id") or "")
+                already_present = bool(alert_id) and (
+                    any(str(m.get("id") or "") == alert_id for _i, m in ephemeral)
+                    or any(str(m.get("id") or "") == alert_id for _i, m in pinned)
+                )
+                if not already_present:
+                    ephemeral.append((len(ordered) + len(ephemeral), alert_entry))
     elif remote_quota_overflow and quarantined_out is not None:
         for _skey, om, _cur_cnt in remote_quota_overflow:
             quarantined_out.append({

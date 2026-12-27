@@ -313,3 +313,77 @@ def test_merge_train_receipt_gate_skip_bounced_viewer_filter_mid_bisect_and_cort
     assert "mb-1" in [x["branch"] for x in st_crash["landed"]]
     assert "mb-1" not in [x["branch"] for x in st_crash["queue"]]
     assert "mb-2" in [x["branch"] for x in st_crash["queue"]]
+
+
+def test_merge_train_priv06_card_scope_retry_and_viewer_control(tmp_path: Path) -> None:
+    """Private card inside public epic keeps local_private across retry_branch and blocks narrowed control."""
+    import cns_storage
+
+    repo = _init_repo(tmp_path)
+    card_dir = repo / "specs" / "EPIC_PUB" / "_cns" / "work"
+    card_dir.mkdir(parents=True)
+    (card_dir / "P1-01.md").write_text(
+        "---\nid: P1-01\ntitle: Secret card\nlocal_private: true\nstatus: in_progress\n---\n# Secret\n",
+        encoding="utf-8",
+    )
+    br = "priv-card-br"
+    _make_branch(repo, br, {"secret.txt": "classified\n"})
+
+    enq = cns_merge_train.enqueue_branch(
+        repo,
+        br,
+        card_id="P1-01",
+        epic="EPIC_PUB",
+        agent="worker-p",
+        verify_receipt_sha="",  # invalid receipt -> will bounce so we test retry_branch
+    )
+    assert enq["entry"]["scope_id"] == cns_storage.SCOPE_LOCAL_PRIVATE
+
+    # Run merge train -> bounces because receipt is invalid
+    run_res = cns_merge_train.run_merge_train(repo, audit_outside_conflict=False)
+    assert any(b.get("branch") == br for b in run_res.get("bounced", []))
+
+    pub_viewer = cns_storage.ViewerContext.public_only()
+    priv_viewer = cns_storage.ViewerContext.local_cli()
+
+    # Narrowed public viewer cannot see or control the private bounced branch
+    st_pub = cns_merge_train.get_merge_train_status(repo, viewer=pub_viewer)
+    assert st_pub["bounced_count"] == 0
+    with pytest.raises(PermissionError):
+        cns_merge_train.control_merge_train(
+            repo,
+            action="retry_branch",
+            expected_epoch=st_pub["epoch"],
+            actor="viewer",
+            branch=br,
+            viewer=pub_viewer,
+        )
+
+    # Owner retries the private bounced branch -> scope_id MUST remain local_private (never downgraded to public)
+    st_priv = cns_merge_train.get_merge_train_status(repo, viewer=priv_viewer)
+    assert st_priv["bounced_count"] == 1
+    cns_merge_train.control_merge_train(
+        repo,
+        action="retry_branch",
+        expected_epoch=st_priv["epoch"],
+        actor="owner",
+        branch=br,
+        viewer=priv_viewer,
+    )
+    st_after_pub = cns_merge_train.get_merge_train_status(repo, viewer=pub_viewer)
+    assert st_after_pub["queue_length"] == 0
+    st_after_priv = cns_merge_train.get_merge_train_status(repo, viewer=priv_viewer)
+    assert st_after_priv["queue_length"] == 1
+    assert st_after_priv["queue"][0]["scope_id"] == cns_storage.SCOPE_LOCAL_PRIVATE
+
+    # Narrowed viewer also blocked from skip_branch on queued private branch
+    with pytest.raises(PermissionError):
+        cns_merge_train.control_merge_train(
+            repo,
+            action="skip_branch",
+            expected_epoch=st_after_priv["epoch"],
+            actor="viewer",
+            branch=br,
+            viewer=pub_viewer,
+        )
+
