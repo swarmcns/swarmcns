@@ -343,8 +343,8 @@ When `--to-epic <EPIC_ID>` is passed, SwarmCNS inspects active sessions in `.cns
 | :--- | :--- | :--- |
 | **1 active coordinator** (`role=coordinator` or `coordinator` in handle) | `@<coordinator>` | Routes directly to the coordinator and records `resolved_recipients`. |
 | **1 active non-coordinator agent** | `@<agent>` | Routes directly to that live agent handle. |
-| **Multiple active non-coordinator agents** | `@all` (`epic=<EPIC_ID>`) | Scopes broadcast to the epic and lists all live handles in `resolved_recipients`. |
-| **No live session active** | *(fails closed, exit `1`)* | Returns actionable offline guidance (`epic.py inbox add` or fresh-session prompt). Pass `--allow-offline` to intentionally queue with `to=@all`. |
+| **Multiple active agents or coordinators** | `epic:<EPIC_ID>` (`epic=<EPIC_ID>`) | Scopes delivery to that epic without broadcasting to unrelated `@all` epics and lists all live handles in `resolved_recipients`. |
+| **No live session active** | *(fails closed, exit `1`)* | Returns actionable offline guidance (`epic.py inbox add` or fresh-session prompt). Pass `--allow-offline` to intentionally queue with `to=epic:<EPIC_ID>`. |
 
 ```sh
 # 1. Inspect active sessions before drafting a message or prompt

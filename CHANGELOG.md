@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.10.1 — 2026-12-26
+
+### Fixed
+- **Zero-Loss Priority Board Rollover, Epic Channel Routing & `O(M+S)` Watchers (`framework/cns_board.py`, `framework/streams.py`, `framework/cns_site.py`):**
+  - Replaced recency-only `messages[-500:]` slicing in both `_save_messages_unlocked` and remote `_merge_messages` with a two-bucket partition: unacked `critical`, `directive`, `escalation`, `human_owner`/`human_collaborator`, and unresolved `needs_human` messages stay pinned until acknowledged/resolved, while ephemeral chatter overflow archives cleanly instead of being silently dropped.
+  - Enforced remote revocation and `multi_user` messaging policy checks *before* archive watermark filtering in `_merge_messages`, exempted unacked pinned messages from watermark shunting, expanded UID/handle/presence cursors so acknowledged directives unpin reliably, persisted monotonic `next_archive_seq` in `archive/index.json`, and archived overflowed `card_freed`/`card_unblocked` wake events loudly on CAS contention under `SCOPE_PUBLIC`.
+  - Updated `--to-epic <EPIC_ID>` multi-coordinator, multi-agent, and `--allow-offline` routing to target `epic:<EPIC_ID>` instead of broadcasting to `@all`, with full `exclude_private` filtering, `multi_user` broadcast-policy parity, and offline epic escalation clearance.
+  - Replaced `O(M²·S)` directive cursor scans with an `O(M+S)` `id -> idx` lookup and stat-gated `events.jsonl` and `presence.json` polling in `board watch --wake-on-message` (preserving configured non-default storage mounts).
+- **Bounded Streaming Archive API & Ambient Conflict TTL Pruning (`framework/cns_board.py`, `framework/cns_site.py`, `framework/streams.py`, `framework/cns_ambient.py`, `framework/cns_config.py`):**
+  - Removed the `limit=100_000` private-filter override on `GET /api/board/archive` in favor of reverse-streaming `read_archive(..., record_filter=...)` pagination, metadata-only `403` pre-checks before scanning, and streaming summary sanitization without loading full archive files into memory.
+  - Added configurable TTL archive pruning for `resolved` entries in `.cns-board/ambient.json` (`ambient.resolved_conflict_ttl_hours`, default `24.0`, validated by `validate_ambient_config()`), archiving expired records to `.cns-board/archive/ambient-conflicts/conflicts-YYYYMMDD.jsonl`, keeping `next_conflict_seq` monotonic, and marking matching escalated board records resolved under lock.
+- **Lazy Opt-In Worktree Port Allocation & `O(tokens)` Privacy Scanning (`framework/cns_worktree.py`, `framework/cns_worktree_race.py`, `framework/cns_config.py`, `framework/epic.py`, `framework/cns_privacy.py`, `framework/cns_hub.py`, `framework/cns_publish_audit.py`):**
+  - Made localhost 10-port worktree slot allocation opt-in (`cns worktree spawn --allocate-ports`, `worktrees.allocate_ports: true`, or explicit `--port-start`/`--port-span`/`--slot-index`), lifting the hard `6,143`-worktree ceiling while keeping disjoint race slot ports intact and omitting `ports=None-None` from plain-text CLI output.
+  - Replaced giant alternation regexes over private card and epic IDs with single-pass `O(tokens)` `frozenset` matchers (`_Priv06TokenSetMatcher`, `_Priv06EpicRefIndex`) with proper scan-cache keying, wired `cns_publish_audit` commit scanning onto the index, and fixed `cns_hub._find_priv06_hits` to invoke `_load_all_configured_streams` cleanly. All fixes preserve zero startup overhead and zero `sqlite3` imports on default `git_plain` repositories.
+
 ## 2.10.0 — 2026-12-26
 
 ### Added

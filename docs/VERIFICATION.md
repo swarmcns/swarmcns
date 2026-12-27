@@ -67,6 +67,25 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.10.1 verification (Zero-Loss Priority Board Rollover, Epic Channel Routing, Ambient TTL Pruning, Streaming Archive API, Lazy Worktree Ports & `O(tokens)` Privacy Hardening)
+
+Verified 2026-12-26 on macOS (`Python 3.9+`) across Release Playbook Gates 1–5 and Gate 5B:
+
+- **Formal Verification & Static Ratchets (Gate 1):**
+  - **Lean 4 (`lake --dir formal/lean build`):** **PASS** (`195` jobs; **95** Lean 4 modules / `795` public / `975` total theorems, `0 sorry`, `0 axiom`); `scripts/export_cns_tables_to_lean.py --check` **PASS** (`0` drift).
+  - **TLA+ / TLC (`scripts/run_tlc.py`):** **PASS** (`30/30` Fixed + Buggy configs, `3,005,899` Fixed states).
+  - **Static AST, Privacy, i18n & Hygiene Ratchets:** `scripts/check_cns_invariants.py` **PASS** (`0` violations across all AST, lock-order, HTTP-gate, privacy, brand-token, 14-locale Dashboard i18n, and `14` `docs/i18n/` SHA-256 sync checks); `check-rules --strict` (`0` errors/`0` warnings across `66` epics), `check-privacy --strict` (`0` errors/`0` warnings), `stale --strict` (`0` stale), `gc --shipped --dry-run --strict` (`0` unclosed shipped), `validate --strict --epic examples/EPIC_001_DEM` (`OK`), `epic.py sim-lab --json` (`7/7` passed, weighted score `1.0`, `$0.00`).
+- **Wave 1 Adversarial Polish Round & Regression Verification:**
+  - Two-lens read-only Adversarial Cross-Seam (`Gemini Carbon Medium`) + Sibling-Surface Polish (`Gemini Helium High`) sweep caught and remediated `1` P0 (`_merge_messages` revocation/policy ordering before watermark + pinned critical exemption), `7` P1 (UID-keyed cursor unpinning, offline `epic:<ID>` unpinning & `multi_user` broadcast policy, resolved ambient escalation `needs_human` clearing, `to="epic:<PRIV>"` `exclude_private` bypass, streaming archive metadata `403` pre-check & zero-full-scan sanitization, `_get_priv06_epic_index` cache key, and `cns_hub._find_priv06_hits` `_load_all_configured_streams`), `5` P2, and `1` improvement (`cns_publish_audit` `O(tokens)` commit scan), all backed by unit, differential fuzz (`2,000` trials), and cross-seam regression tests (`tests/test_v2101_*.py`, `37/37` loopback HTTP tests in `test_i18n_v110.py`/`test_board.py`/`test_board_v062.py`/`test_security_audit_sec_v152.py`, `tests/test_stranger_cli_e2e.py`, `tests/test_cns_assistant.py`, `tests/test_readme_and_quickstart.py`).
+  - Confirmed zero `sqlite3` imports across `cns_board`, `cns_ambient`, `cns_worktree`, and `cns_privacy` on default `git_plain` repositories.
+- **Gate 5B Local Live Upgrade & Real-Browser QA (`http://127.0.0.1:18767/`):**
+  - Literal `scripts/install.py --destination <disposable_copy> --upgrade --force --no-ingest`: exit `0` in **`1.71s`** (`<10s` budget).
+  - Live `site serve --writable` real-browser QA (`1440×900`): `SwarmCNS v2.10.1` loaded in **`169–281 ms`** (`789 ms` Overview KPI hydration), held **`7.75 s`** across `13` Auto-Refresh samples with zero flicker/blanking/reload loops, verified **Overview**, **Board & Swarms**, and **Epics & Specs** tabs (visually inspected captured PNG) with **`0` console errors** and **`0` failed/aborted HTTP requests**.
+- **Companion Wave 1 Releases Verified (`BUG-02`):** `swarmcns/swarmcns-hub@v1.0.3` (`195b296`) and `swarmcns/hub-evaluator@v1.0.1` (`b9d637a`) tagged and pushed.
+- **Untested limits:** Real-network GitHub Actions CI matrix, PyPI OIDC publish, Official MCP Registry publish, Discussion `#8` update, Atom feed broadcast (`updates.swarmcns.ai/feed.atom`), and `swarmcns/herdr-swarmcns` mirror sync execute during Gate 6.
+
+---
+
 ## v2.10.0 verification (SwarmCNS™ Hub Protocol & CLI, OIDC Attestations, Upstream Lean 4 Metaprogramming Audit & Dashboard Hub/About/Support)
 
 Verified 2026-12-26 on macOS (`Python 3.9/3.12`) across Release Playbook Gates 1–5 and Gate 5B:

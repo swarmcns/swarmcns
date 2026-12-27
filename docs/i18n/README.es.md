@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 67b81334a8e07b85ccd13f138909b183cb4aeb25d37a7aa886280cba67624b09 -->
+<!-- cns-i18n-source-sha256: ba32068a6feb91cb8c12f95a819a9b2c2431e0fed2cb504ae1d7bb4b04cf9828 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — El Sistema Nervioso Central para Agentes de Programación IA](../../docs/images/swarmcns-cover.png)
 
@@ -161,7 +161,9 @@ También puedes pegar el **[Prompt de Inicio](../../instructions/GET_STARTED_PRO
 
 ---
 
-## Novedades en `v2.10.0`
+## Novedades en `v2.10.1`
+
+- **Rotación de tablero prioritaria sin pérdidas, enrutamiento por canal de épica y endurecimiento de escala (`v2.10.1`):** Protege los mensajes críticos, directivas, escalados, del propietario y `needs_human` sin confirmar frente a la rotación de ruido y las pérdidas de sincronización remota, enruta las publicaciones multi-agente/sin conexión con `--to-epic` hacia `epic:<EPIC_ID>` en lugar de `@all`, añade escaneos de cursor de directivas `O(M+S)` y observadores de tablero controlados por `stat`, poda conflictos ambientales resueltos con un TTL de archivo configurable de 24 h, cambia `/api/board/archive` con filtro privado a paginación por transmisión inversa, elimina el límite de `6,143` puertos de worktree mediante `--allocate-ports` opcional (manteniendo intactos los puertos de carrera) y reemplaza expresiones regulares gigantes de ID privados por comparadores `frozenset` en `O(tokens)` — con cero sobrecarga en repositorios pequeños de Git plano ([`CHANGELOG.md#2101--2026-12-26`](../../CHANGELOG.md#2101--2026-12-26)).
 
 - **Protocolo SwarmCNS™ Hub, CLI `cns hub`, Atestaciones OIDC y 6 Nuevas Pruebas Formales (`v2.10.0`):** Conecta cualquier repositorio público a **[hub.swarmcns.ai](https://hub.swarmcns.ai)** mediante `cns/hub.yaml` opcional, la CLI `cns hub` con protección SSRF, el reportero Apache-2.0 de atestaciones OIDC + Sigstore (`actions/cns-hub-report/`), 6 nuevas pruebas Lean 4 (`#90`–`#95` → `95` módulos / `795` públicos / `975` teoremas), `CnsHubCredLedger.tla` (`#15`), auditoría Lean 4 reforzada contra metaprogramación (`modules/lean/lean_audit.py`), instalación por etiqueta exacta (`scripts/install.py --ref` / `--released`), enlaces **Hub ↗**, **About ↗** y **♥ Support ↗** en 14 idiomas en el Panel, y el Manual `#51` ([Manual de SwarmCNS Hub](../../docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) · [`CHANGELOG.md#2100--2026-12-26`](../../CHANGELOG.md#2100--2026-12-26)).
 
@@ -251,7 +253,7 @@ Consulta cada subcomando, operación del tablero Meta-enjambre, verificación de
 
 SwarmCNS nació tras escribir aproximadamente **15 millones de líneas de código con agentes** entre Cursor, Claude Code, Codex y Antigravity — y después usar el propio SwarmCNS para coordinar Meta-enjambres multi-IDE sobre su propio código. Creado y mantenido por **Nova Spivack**, SwarmCNS ha sido construido en colaboración por:
 
-1. **Antigravity** — Constructor principal y orquestador de Meta-enjambres multi-agente desde SwarmCNS `v0.1` hasta `v2.10.0`, liderando la CLI nativa en Git, el servidor MCP, el Panel local, los módulos opcionales y la suite de verificación formal.
+1. **Antigravity** — Constructor principal y orquestador de Meta-enjambres multi-agente desde SwarmCNS `v0.1` hasta `v2.10.1`, liderando la CLI nativa en Git, el servidor MCP, el Panel local, los módulos opcionales y la suite de verificación formal.
 2. **Claude Code** — Codesarrollo multi-IDE, aportes al módulo opcional Theory & Reasoning y pruebas multisesión.
 3. **Codex** — Pruebas de coordinación multi-IDE, refinamiento de la CLI y revisiones de código.
 4. **Grok Build (antes Cursor)** — Pruebas de coordinación multi-IDE, integración de espacio de trabajo e iteración de interfaz.

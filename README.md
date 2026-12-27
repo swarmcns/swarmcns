@@ -160,7 +160,9 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ---
 
-## What's New in `v2.10.0`
+## What's New in `v2.10.1`
+
+- **Zero-Loss Priority Board Rollover, Epic Channel Routing & Scale Hardening (`v2.10.1`):** Protects unacked critical, directive, escalation, owner, and `needs_human` messages from chatter rollover and remote sync drops, routes `--to-epic` multi-agent/offline posts to `epic:<EPIC_ID>` instead of `@all`, adds `O(M+S)` directive cursor scans and stat-gated board watchers, prunes resolved ambient conflicts on a configurable 24h archive TTL, switches private-filtered `/api/board/archive` to reverse-streaming pagination, lifts the `6,143`-worktree port ceiling via opt-in `--allocate-ports` (keeping race ports intact), and replaces giant private-ID regexes with `O(tokens)` `frozenset` matchers — with zero overhead on small plain-Git repos ([`CHANGELOG.md#2101--2026-12-26`](CHANGELOG.md#2101--2026-12-26)).
 
 - **SwarmCNS™ Hub Protocol, `cns hub` CLI, OIDC Attestations & 6 New Formal Proofs (`v2.10.0`):** Connect any public repository to **[hub.swarmcns.ai](https://hub.swarmcns.ai)** via opt-in `cns/hub.yaml`, the SSRF-pinned `cns hub` CLI, the Apache-2.0 two-stage OIDC + Sigstore Artifact Attestations reporter (`actions/cns-hub-report/`), 6 new Lean 4 gate proofs (`#90`–`#95` → `95` modules / `795` public / `975` total theorems), `CnsHubCredLedger.tla` (`#15`), hardened upstream Lean 4 metaprogramming audit (`modules/lean/lean_audit.py`), exact-tag `scripts/install.py --ref` / `--released`, 14-locale Dashboard **Hub ↗**, **About ↗**, and **♥ Support ↗** links, and Handbook `#51` ([SwarmCNS Hub Handbook](docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) · [`CHANGELOG.md#2100--2026-12-26`](CHANGELOG.md#2100--2026-12-26)).
 
@@ -250,7 +252,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.10.0`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.10.1`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.

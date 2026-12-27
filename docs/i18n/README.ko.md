@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 67b81334a8e07b85ccd13f138909b183cb4aeb25d37a7aa886280cba67624b09 -->
+<!-- cns-i18n-source-sha256: ba32068a6feb91cb8c12f95a819a9b2c2431e0fed2cb504ae1d7bb4b04cf9828 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -161,7 +161,9 @@ cns ui
 
 ---
 
-## `v2.10.0` 새로운 기능
+## `v2.10.1` 새로운 기능
+
+- **무손실 우선순위 보드 롤오버, 에픽 채널 라우팅 및 대규모 확장성 강화 (`v2.10.1`):** 미확인된 중요·지시·에스컬레이션·소유자·`needs_human` 메시지를 잡담 롤오버 및 원격 동기화 누락으로부터 보호하고, `--to-epic` 다중 에이전트/오프라인 게시물을 `@all` 대신 `epic:<EPIC_ID>`로 라우팅합니다. 또한 `O(M+S)` 지시 커서 스캔 및 stat 게이트 보드 워처 추가, 설정 가능한 24시간 아카이브 TTL 기반의 해결된 환경 충돌 정리, 프라이빗 필터 적용 시 `/api/board/archive`의 역방향 스트리밍 페이지네이션 전환, 옵트인 `--allocate-ports`를 통한 `6,143` 워크트리 포트 상한 해제(레이스 포트는 유지), 거대한 프라이빗 ID 정규식의 `O(tokens)` `frozenset` 매처 교체를 포함하며, 소규모 순수 Git 저장소에는 오버헤드가 전혀 없습니다([`CHANGELOG.md#2101--2026-12-26`](../../CHANGELOG.md#2101--2026-12-26)).
 
 - **SwarmCNS™ Hub 프로토콜, `cns hub` CLI, OIDC 증명 및 6개 신규 정형 증명 (`v2.10.0`):** 옵트인 `cns/hub.yaml`, SSRF 고정 `cns hub` CLI, Apache-2.0 2단계 OIDC + Sigstore 아티팩트 증명 리포터(`actions/cns-hub-report/`), 6개 신규 Lean 4 게이트 증명(`#90`–`#95` → `95`개 모듈 / `795` 공개 / `975` 전체 정리), `CnsHubCredLedger.tla`(`#15`), 강화된 업스트림 Lean 4 메타프로그래밍 감사(`modules/lean/lean_audit.py`), 정확 태그 설치(`scripts/install.py --ref` / `--released`), 14개 언어 대시보드 **Hub ↗**·**About ↗**·**♥ Support ↗** 링크 및 핸드북 `#51`을 통해 모든 공개 저장소를 **[hub.swarmcns.ai](https://hub.swarmcns.ai)**에 연결할 수 있습니다([SwarmCNS Hub 핸드북](../../docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) · [`CHANGELOG.md#2100--2026-12-26`](../../CHANGELOG.md#2100--2026-12-26)).
 
@@ -253,7 +255,7 @@ cns upstream status
 
 SwarmCNS는 Cursor, Claude Code, Codex, Antigravity를 넘나들며 약 **1,500만 줄의 에이전트 코드**를 작성한 경험에서 탄생했으며, 이후 SwarmCNS 자체를 사용해 자사 코드베이스의 멀티 IDE 메타스웜을 조율하며 성장했습니다. **Nova Spivack**이 제작·유지보수하고 있으며 다음 도구들이 협업해 구축했습니다:
 
-1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.10.0`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
+1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.10.1`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
 2. **Claude Code** — 크로스 IDE 공동 개발, 선택형 Theory & Reasoning 모듈 기여, 멀티 세션 테스트.
 3. **Codex** — 크로스 IDE 조율 테스트, CLI 개선, 코드 리뷰.
 4. **Grok Build (구 Cursor)** — 크로스 IDE 조율 테스트, 워크스페이스 통합, UI 개선.

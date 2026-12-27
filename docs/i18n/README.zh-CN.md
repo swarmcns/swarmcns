@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 67b81334a8e07b85ccd13f138909b183cb4aeb25d37a7aa886280cba67624b09 -->
+<!-- cns-i18n-source-sha256: ba32068a6feb91cb8c12f95a819a9b2c2431e0fed2cb504ae1d7bb4b04cf9828 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -161,7 +161,9 @@ cns ui
 
 ---
 
-## `v2.10.0` 更新亮点
+## `v2.10.1` 更新亮点
+
+- **零丢失高优先级看板轮转、史诗频道定向路由与规模化加固（`v2.10.1`）：** 保护未确认的关键、指令、升级、负责人及 `needs_human` 消息免受闲聊轮转和远程同步丢弃；将 `--to-epic` 的多智能体/离线消息路由至 `epic:<EPIC_ID>` 而非 `@all`；新增 `O(M+S)` 指令游标扫描与基于文件状态门控的看板监听；按可配置的 24 小时归档 TTL 清理已解决的环境冲突；将经过隐私过滤的 `/api/board/archive` 切换为反向流式分页；通过可选的 `--allocate-ports` 解除 `6,143` 个工作树的端口上限（保持竞速模式端口不变）；并将庞大的私有 ID 正则表达式替换为 `O(tokens)` 的 `frozenset` 匹配器——对小型纯 Git 仓库保持零开销（[`CHANGELOG.md#2101--2026-12-26`](../../CHANGELOG.md#2101--2026-12-26)）。
 
 - **SwarmCNS™ Hub 协议、`cns hub` CLI、OIDC 证明与 6 项新形式化证明（`v2.10.0`）：** 通过自愿启用的 `cns/hub.yaml`、SSRF 固定 HTTPS 的 `cns hub` CLI、Apache-2.0 两阶段 OIDC + Sigstore 构建来源证明报告器（`actions/cns-hub-report/`）、6 个全新 Lean 4 门控证明（`#90`–`#95` → `95` 个模块 / `795` 公开 / `975` 总定理）、`CnsHubCredLedger.tla`（`#15`）、强化的上游 Lean 4 元编程审计（`modules/lean/lean_audit.py`）、精确标签安装（`scripts/install.py --ref` / `--released`）、14 语言仪表盘 **Hub ↗**、**About ↗** 与 **♥ Support ↗** 链接以及第 51 篇手册，将任意公开仓库接入 **[hub.swarmcns.ai](https://hub.swarmcns.ai)**（[SwarmCNS Hub 手册](../../docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) · [`CHANGELOG.md#2100--2026-12-26`](../../CHANGELOG.md#2100--2026-12-26)）。
 
@@ -251,7 +253,7 @@ cns upstream status
 
 SwarmCNS 诞生于跨 Cursor、Claude Code、Codex 和 Antigravity 编写约 **1500 万行智能体代码**的实战之中——随后使用 SwarmCNS 自身来协调针对其代码库的多 IDE 超级蜂群。该项目由 **Nova Spivack** 创建并维护，由以下工具协同构建：
 
-1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.10.0` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
+1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.10.1` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
 2. **Claude Code** — 跨 IDE 协同开发、可选 Theory & Reasoning 模块贡献与多会话测试。
 3. **Codex** — 跨 IDE 协同测试、CLI 打磨与代码审查。
 4. **Grok Build（原 Cursor）** — 跨 IDE 协同测试、工作区集成与界面迭代。

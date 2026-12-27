@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 67b81334a8e07b85ccd13f138909b183cb4aeb25d37a7aa886280cba67624b09 -->
+<!-- cns-i18n-source-sha256: ba32068a6feb91cb8c12f95a819a9b2c2431e0fed2cb504ae1d7bb4b04cf9828 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -161,7 +161,9 @@ cns ui
 
 ---
 
-## `v2.10.0` の新機能
+## `v2.10.1` の新機能
+
+- **ゼロロスの優先度ボードロールオーバー、Epic チャンネルルーティング、およびスケーリング強化（`v2.10.1`）:** 未確認のクリティカル・指示・エスカレーション・オーナー・`needs_human` メッセージを雑談ロールオーバーやリモート同期でのドロップから保護し、`--to-epic` のマルチエージェント／オフライン投稿を `@all` ではなく `epic:<EPIC_ID>` にルーティングします。また、`O(M+S)` の指示カーソルスキャンと stat ゲート付きボードウォッチャーの追加、設定可能な 24 時間アーカイブ TTL による解決済み環境競合の整理、プライバシーフィルタ適用時の `/api/board/archive` の逆順ストリーミングページネーション化、オプトインの `--allocate-ports` による `6,143` ワークツリーポート上限の解除（レースポートは維持）、巨大なプライベート ID 正規表現の `O(tokens)` `frozenset` マッチャーへの置換を実装しました——小規模なプレーン Git リポジトリではオーバーヘッドゼロです（[`CHANGELOG.md#2101--2026-12-26`](../../CHANGELOG.md#2101--2026-12-26)）。
 
 - **SwarmCNS™ Hub プロトコル、`cns hub` CLI、OIDC 証明、および 6 つの新形式証明（`v2.10.0`）:** オプトインの `cns/hub.yaml`、SSRF 固定の `cns hub` CLI、Apache-2.0 二段階 OIDC + Sigstore ビルド証明レポーター（`actions/cns-hub-report/`）、6 つの新しい Lean 4 ゲート証明（`#90`–`#95` → `95` モジュール / `795` 公開 / `975` 全定理）、`CnsHubCredLedger.tla`（`#15`）、強化された Lean 4 メタプログラミング監査（`modules/lean/lean_audit.py`）、厳密タグインストール（`scripts/install.py --ref` / `--released`）、14 言語ダッシュボードの **Hub ↗**・**About ↗**・**♥ Support ↗** リンク、およびハンドブック `#51` により、任意の公開リポジトリを **[hub.swarmcns.ai](https://hub.swarmcns.ai)** に接続できます（[SwarmCNS Hub ハンドブック](../../docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) · [`CHANGELOG.md#2100--2026-12-26`](../../CHANGELOG.md#2100--2026-12-26)）。
 
@@ -251,7 +253,7 @@ cns upstream status
 
 SwarmCNS は Cursor、Claude Code、Codex、Antigravity をまたいで約 **1,500 万行のエージェントコード**を書いてきた実践から生まれ、やがて SwarmCNS 自身を使って自らのコードベース上のマルチ IDE メタスウォームを協調させるまでに育ちました。**Nova Spivack** が作成・保守し、以下のツール群が協働して構築しました：
 
-1. **Antigravity** — SwarmCNS `v0.1` から `v2.10.0` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
+1. **Antigravity** — SwarmCNS `v0.1` から `v2.10.1` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
 2. **Claude Code** — クロス IDE 共同開発、任意の Theory & Reasoning モジュール貢献、マルチセッション検証。
 3. **Codex** — クロス IDE 協調テスト、CLI の洗練、コードレビュー。
 4. **Grok Build（旧 Cursor）** — クロス IDE 協調テスト、ワークスペース統合、UI 反復改善。

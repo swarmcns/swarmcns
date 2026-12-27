@@ -184,8 +184,8 @@ Pass `--to-epic <EPIC_ID>` to `epic.py board post` to resolve the live recipient
 | :--- | :--- | :--- |
 | **1 active coordinator** (`role=coordinator` or `"coordinator"` in handle) | `@<coordinator>` | Routes directly to the coordinator and records `resolved_recipients`. |
 | **1 active non-coordinator session** | `@<agent>` | Routes directly to that live agent handle. |
-| **Multiple active non-coordinator sessions** | `@all` (`epic=<EPIC_ID>`) | Scopes broadcast to that epic and lists all live handles in `resolved_recipients`. |
-| **No live session active** | *(fails closed, exit `1`)* | Prints offline guidance (`epic.py inbox add` or fresh-session prompt). Pass `--allow-offline` to queue intentionally as `to=@all`. |
+| **Multiple active sessions or coordinators** | `epic:<EPIC_ID>` (`epic=<EPIC_ID>`) | Scopes delivery to that epic without broadcasting to unrelated `@all` epics and lists all live handles in `resolved_recipients`. |
+| **No live session active** | *(fails closed, exit `1`)* | Prints offline guidance (`epic.py inbox add` or fresh-session prompt). Pass `--allow-offline` to queue intentionally as `to=epic:<EPIC_ID>`. |
 
 *(Sessions in `paused` status remain reachable by `--to-epic` so emergency instructions and resume checks still reach them cleanly.)*
 

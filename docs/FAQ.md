@@ -700,7 +700,7 @@ Click **`↗ Pop Out`** beside **`Collapse All`** to open the active tab in a st
 
 SwarmCNS pairs targeted cross-swarm routing with zero-token file watching and an optional interactive supervisory mode:
 
-- **Direct-to-Live-Swarm Messaging (`board post --to-epic`):** Route a directive straight to whichever coordinator or session currently holds cards on `<EPIC_ID>` without looking up individual agent handles first (add `--allow-offline` to queue to `@all` if no session is active yet).
+- **Direct-to-Live-Swarm Messaging (`board post --to-epic`):** Route a directive straight to whichever coordinator or session currently holds cards on `<EPIC_ID>` without looking up individual agent handles first (multi-session and `--allow-offline` deliveries route cleanly to `epic:<EPIC_ID>` instead of `@all`).
 - **Zero-Token Reactive Wakeup (`board watch --wake-on-message`):** Polls `.cns-board/` via pure-stdlib `os.stat()` using **zero LLM tokens**, exiting immediately with exit code `12` (`NEW_BOARD_MESSAGE`) when matching unread messages arrive (or `0` after `--timeout`, default `300s`).
 - **Optional Interactive Program Orchestrator (`--role program-lead`):** When running `>= 2` concurrent or Sentinel-chained swarms, you can optionally run a supervisory `--role program-lead` chat that stays read-only on source files while steering swarms and mirroring updates between chat and the Dashboard ([Program Orchestrator Handbook](handbooks/PROGRAM_ORCHESTRATOR_HANDBOOK.md)).
 
