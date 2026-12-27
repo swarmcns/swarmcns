@@ -10,14 +10,14 @@
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
 | S2 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **1** | **0** | **0** | **6** | **0** | **0** | **0** | **7** |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **7** | **0** | **0** | **0** | **7** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 068_000_VER_MASTER_ORCHESTRATION | 068_000_VER_MASTER_ORCHESTRATION: 0 of 1 done | — | — | S3-01 |
+| 068_000_VER_MASTER_ORCHESTRATION | 068_000_VER_MASTER_ORCHESTRATION: 1 of 1 done | — | — | S3-01 |
 | 068_001_VER_BLIND_REVIEW_ACTION_POLICY_AND_CREDENTIAL_GATEWAY | 068_001_VER_BLIND_REVIEW_ACTION_POLICY_AND_CREDENTIAL_GATEWAY: 5 of 5 done | — | — | S1-01, S1-02, S2-01, S2-02, S2-03 |
 
 ## Cards
@@ -42,4 +42,4 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | EPIC 068 Cross-Seam Security Audit, Cold @verifier Sign-Off & Release Gates | todo | — | — | — | — | S2-03 |
+| [S3-01](../work/S3-01.md) | EPIC 068 Cross-Seam Security Audit, Cold @verifier Sign-Off & Release Gates | done | — | — | — | — | S2-03 |

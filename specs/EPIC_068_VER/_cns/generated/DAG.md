@@ -4,11 +4,7 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [S3-01](../work/S3-01.md) — EPIC 068 Cross-Seam Security Audit, Cold @verifier Sign-Off & Release Gates
+_None._
 
 ## In progress
 
@@ -24,17 +20,8 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-1 cards: S3-01 (todo)
+_No open cards._
 
 ## Graph (open cards only; done and dropped cards omitted)
 
-```mermaid
-graph TD
-  classDef todo fill:#ffffff,stroke:#888888
-  classDef in_progress fill:#dbeafe,stroke:#1d4ed8
-  classDef blocked fill:#fee2e2,stroke:#b91c1c
-  classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S3 [S3]
-    S3_01["S3-01 · EPIC 068 Cross-Seam Security Audit, Cold @verifier Sign-Off…"]:::todo
-  end
-```
+_No open cards._

@@ -10,15 +10,15 @@
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
 | S2 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
-| S3 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
-| **Total** | **4** | **0** | **0** | **4** | **0** | **0** | **0** | **8** |
+| S3 | 3 | 0 | 0 | 1 | 0 | 0 | 0 | 4 |
+| **Total** | **3** | **0** | **0** | **5** | **0** | **0** | **0** | **8** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
 | 069_000_A2A_MASTER_ORCHESTRATION | 069_000_A2A_MASTER_ORCHESTRATION: 0 of 3 done | — | — | S3-02, S3-03, S3-04 |
-| 069_001_A2A_PROTOCOL_COMPOSITION_MEMORY_AND_INTEROP | 069_001_A2A_PROTOCOL_COMPOSITION_MEMORY_AND_INTEROP: 4 of 5 done | — | — | S1-01, S2-01, S2-02, S2-03, S3-01 |
+| 069_001_A2A_PROTOCOL_COMPOSITION_MEMORY_AND_INTEROP | 069_001_A2A_PROTOCOL_COMPOSITION_MEMORY_AND_INTEROP: 5 of 5 done | — | — | S1-01, S2-01, S2-02, S2-03, S3-01 |
 
 ## Cards
 
@@ -40,7 +40,7 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Dashboard A2A/Composition Settings (14-Locale RTL), Handbook #55 & Docs Sync | todo | — | — | — | — | S2-01, S2-02, S2-03 |
+| [S3-01](../work/S3-01.md) | Dashboard A2A/Composition Settings (14-Locale RTL), Handbook #55 & Docs Sync | done | — | — | — | — | S2-01, S2-02, S2-03 |
 | [S3-02](../work/S3-02.md) | EPIC 069 Cross-Seam Audit, Cold @verifier Sign-Off & Release Gates | todo | — | — | — | — | S3-01 |
 | [S3-03](../work/S3-03.md) | Storage Substrate SPI Additions: Safe Authoritative Mount Relocation & Materialized Projection Sink SPI | todo | — | — | — | — | S3-02 |
 | [S3-04](../work/S3-04.md) | Final Pre-Push Integrated Whole-App Deep Bug Hunt, Docs/README/Knowledge & Shipped Rules Audit (Carbon) | todo | — | — | — | — | S3-03 |
