@@ -319,13 +319,50 @@ def _find_existing_race_manifest_path(primary: Path, race_id: str) -> Path | Non
     return None
 
 
-def _spi_read_json(path: Path, *, repo_root: Path) -> dict[str, Any]:
-    reg = cns_storage.StoreRegistry.for_repo(repo_root)
-    ref = reg.to_ref(path.resolve(), repo_root=repo_root.resolve(), for_write=False)
-    provider = reg.get_provider(ref.mount)
-    readable = cns_storage.unwrap_readable(
-        provider.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+def _resolve_worktree_race_viewer(
+    viewer: cns_storage.ViewerContext | None = None,
+    *,
+    is_local_race_manifest: bool = True,
+) -> cns_storage.ViewerContext:
+    """Resolve caller viewer or bounded local race-manifest viewer (never custom scopes)."""
+    if viewer is not None:
+        return viewer
+    if is_local_race_manifest:
+        # Race manifests live in owner-only .cns-local/worktree_races/ (0600, local_private).
+        # Never grant repo_private or custom mount:/tenant:/stream: clearance by default.
+        return cns_storage.ViewerContext.create(
+            viewer_id="worktree_race_local",
+            visible=frozenset({cns_storage.SCOPE_LOCAL_PRIVATE}),
+        )
+    return cns_storage.ViewerContext.public_only(viewer_id="worktree_race")
+
+
+def _spi_read_json(
+    path: Path,
+    *,
+    repo_root: Path,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> dict[str, Any]:
+    resolved_path = path.resolve()
+    resolved_root = repo_root.resolve()
+    rel_parts: tuple[str, ...] = ()
+    try:
+        rel_parts = resolved_path.relative_to(resolved_root).parts
+    except ValueError:
+        rel_parts = ()
+    is_local_manifest = (
+        len(rel_parts) >= 3
+        and rel_parts[0] in (".cns-local", ".eos-local")
+        and rel_parts[1] == RACE_MANIFEST_DIRNAME
     )
+    eff_viewer = _resolve_worktree_race_viewer(
+        viewer,
+        is_local_race_manifest=is_local_manifest,
+    )
+    reg = cns_storage.StoreRegistry.for_repo(resolved_root)
+    ref = reg.to_ref(resolved_path, repo_root=resolved_root, for_write=False)
+    provider = reg.get_provider(ref.mount)
+    readable = cns_storage.unwrap_readable(provider.read(ref, viewer=eff_viewer))
     raw = (
         readable.content.decode("utf-8", errors="strict")
         if isinstance(readable.content, bytes)
@@ -334,6 +371,20 @@ def _spi_read_json(path: Path, *, repo_root: Path) -> dict[str, Any]:
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise WorktreeRaceError(f"Race manifest must be a JSON object: {path}")
+    raw_scope = data.get("scope_id")
+    if raw_scope is not None and str(raw_scope).strip():
+        declared_scope = str(raw_scope).strip()
+        if not cns_storage.is_valid_scope_id(declared_scope) or not eff_viewer.can_see(declared_scope):
+            raise cns_storage.ArtifactLockedError(
+                f"Race manifest {path.name} is locked (scope={declared_scope!r})",
+                ref=ref,
+                scope_id=(
+                    declared_scope
+                    if cns_storage.is_valid_scope_id(declared_scope)
+                    else cns_storage.SCOPE_LOCAL_PRIVATE
+                ),
+                reason="insufficient_viewer_clearance",
+            )
     return data
 
 
@@ -356,13 +407,18 @@ def _spi_write_manifest(path: Path, manifest: dict[str, Any], *, repo_root: Path
     return path
 
 
-def load_worktree_race(repo_root: Path | str, race_id: str) -> dict[str, Any]:
-    """Load a race manifest by ``race_id`` (fail closed if missing or corrupt)."""
+def load_worktree_race(
+    repo_root: Path | str,
+    race_id: str,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> dict[str, Any]:
+    """Load a race manifest by ``race_id`` (fail closed if missing, locked, or corrupt)."""
     primary = cns_worktree.resolve_primary_repo_root(repo_root)
     path = _find_existing_race_manifest_path(primary, race_id)
     if path is None:
         raise WorktreeRaceError(f"Worktree race manifest not found: {race_id!r}")
-    data = _spi_read_json(path, repo_root=primary)
+    data = _spi_read_json(path, repo_root=primary, viewer=viewer)
     if str(data.get("race_id") or "") != _validate_race_id(race_id):
         raise WorktreeRaceError(f"Race manifest ID mismatch in {path}")
     if not isinstance(data.get("slots"), list):
@@ -370,8 +426,12 @@ def load_worktree_race(repo_root: Path | str, race_id: str) -> dict[str, Any]:
     return data
 
 
-def list_worktree_races(repo_root: Path | str) -> list[dict[str, Any]]:
-    """List race manifests for ``repo_root`` sorted newest-first (read-only)."""
+def list_worktree_races(
+    repo_root: Path | str,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> list[dict[str, Any]]:
+    """List race manifests for ``repo_root`` sorted newest-first (read-only, viewer-scoped)."""
     primary = cns_worktree.resolve_primary_repo_root(repo_root)
     seen_ids: set[str] = set()
     races: list[dict[str, Any]] = []
@@ -382,7 +442,9 @@ def list_worktree_races(repo_root: Path | str) -> list[dict[str, Any]]:
             if entry.is_symlink() or not entry.is_file() or entry.suffix != ".json":
                 continue
             try:
-                data = _spi_read_json(entry, repo_root=primary)
+                data = _spi_read_json(entry, repo_root=primary, viewer=viewer)
+            except (cns_storage.ArtifactLockedError, cns_storage.ArtifactRedactedError):
+                continue
             except Exception:
                 continue
             rid = str(data.get("race_id") or "").strip()
@@ -394,10 +456,14 @@ def list_worktree_races(repo_root: Path | str) -> list[dict[str, Any]]:
     return races
 
 
-def active_race_backup_labels(repo_root: Path | str) -> list[str]:
+def active_race_backup_labels(
+    repo_root: Path | str,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> list[str]:
     """Return active race identifiers and slot tokens for backup-ref prune protection."""
     tokens: list[str] = []
-    for race in list_worktree_races(repo_root):
+    for race in list_worktree_races(repo_root, viewer=viewer):
         if str(race.get("status") or "").lower() != "active":
             continue
         rid = str(race.get("race_id") or "").strip()
@@ -754,10 +820,11 @@ def compare_worktree_race(
     race_id: str,
     *,
     diff_slots: tuple[int | str, int | str] | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
     """Read-only comparison of all race slots anchored strictly to ``fork_sha``."""
     primary = cns_worktree.resolve_primary_repo_root(repo_root)
-    race = load_worktree_race(primary, race_id)
+    race = load_worktree_race(primary, race_id, viewer=viewer)
     fork_sha = str(race["fork_sha"]).lower()
     receipts = _load_receipts_ordered(primary)
 
@@ -979,10 +1046,11 @@ def land_worktree_race(
     allow_checked_out_merge: bool = False,
     archive_losers: bool = False,
     request_delete_loser_branches: bool = False,
+    viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
     """Validate land gate and atomically land winner commit via ``--no-ff`` + CAS ``update-ref``."""
     primary = cns_worktree.resolve_primary_repo_root(repo_root)
-    race = load_worktree_race(primary, race_id)
+    race = load_worktree_race(primary, race_id, viewer=viewer)
     if str(race.get("status") or "") != "active":
         return {
             "ok": False,
@@ -1198,10 +1266,11 @@ def abort_worktree_race(
     race_id: str,
     *,
     archive_worktrees: bool = False,
+    viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
     """Abort an active race, optionally snapshotting & removing worktrees (branches preserved)."""
     primary = cns_worktree.resolve_primary_repo_root(repo_root)
-    race = load_worktree_race(primary, race_id)
+    race = load_worktree_race(primary, race_id, viewer=viewer)
     if str(race.get("status") or "") == "landed":
         raise WorktreeRaceError(f"Cannot abort already-landed race {race['race_id']}")
 

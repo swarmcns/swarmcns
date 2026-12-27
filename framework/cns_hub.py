@@ -1339,8 +1339,9 @@ def load_and_validate_hub_manifest(
     *,
     path: Path | str | None = None,
     cns_version: str | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
-    """Load ``cns/hub.yaml`` from ``repo_root`` (fail-closed on symlink/oversize) and validate it."""
+    """Load ``cns/hub.yaml`` from ``repo_root`` (fail-closed on symlink/oversize/non-public scope) and validate it."""
     root = Path(repo_root).expanduser().resolve()
     target = Path(path) if path is not None else (root / HUB_MANIFEST_REL_PATH)
     if target.is_symlink():
@@ -1391,8 +1392,15 @@ def load_and_validate_hub_manifest(
     reg = cns_storage.StoreRegistry.for_repo(root)
     ref = reg.to_ref(resolved_target, repo_root=root, for_write=False)
     provider = reg.get_provider(ref.mount)
+    # Unconditionally clamp Hub manifest reads to static-export public scope so
+    # non-public or custom mount:/tenant:/stream: scopes never leak regardless of caller viewer.
+    eff_viewer = (
+        viewer.restrict(frozenset({cns_storage.SCOPE_PUBLIC}), is_static_export=True)
+        if viewer is not None
+        else cns_storage.ViewerContext.for_static_export()
+    )
     readable = cns_storage.unwrap_readable(
-        provider.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+        provider.read(ref, viewer=eff_viewer)
     )
     text = (
         readable.content.decode("utf-8", errors="replace")

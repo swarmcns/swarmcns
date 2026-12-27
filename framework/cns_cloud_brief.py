@@ -311,10 +311,39 @@ def _is_private_path(rel_key: str) -> bool:
     return any(marker in low for marker in _PRIVATE_PATH_MARKERS)
 
 
-def _load_quarantined_card_uids(reg: Any, *, viewer: Any) -> set[str]:
+def _resolve_cloud_brief_viewer(
+    viewer: cns_storage.ViewerContext | None = None,
+) -> cns_storage.ViewerContext:
+    """Clamp cloud-brief content reads strictly to static-export public scope.
+
+    Cloud briefs are external dispatch packets and must never grant
+    ``local_private``, ``repo_private``, or custom ``mount:``/``tenant:``/
+    ``stream:`` clearance even when a caller passes a broader viewer.
+    """
+    if viewer is None:
+        return cns_storage.ViewerContext.for_static_export(viewer_id="cloud_brief")
+    return viewer.restrict(
+        frozenset({cns_storage.SCOPE_PUBLIC}),
+        is_static_export=True,
+    )
+
+
+def _internal_guard_viewer() -> cns_storage.ViewerContext:
+    """Scoped guard viewer strictly for local quarantine/collision refusal checks."""
+    return cns_storage.ViewerContext.create(
+        viewer_id="cloud_brief_security_guard",
+        visible=frozenset({cns_storage.SCOPE_LOCAL_PRIVATE}),
+    )
+
+
+def _load_quarantined_card_uids(reg: Any, *, viewer: Any = None) -> set[str]:
+    del viewer  # Always inspect local quarantine ledger via guard viewer (never exported).
+    guard_viewer = _internal_guard_viewer()
     quarantined: set[str] = set()
     for base in (".cns-local", ".eos-local"):
-        raw_text, state = _spi_read_text_optional(reg, f"{base}/autopilot_quarantine.json", viewer=viewer)
+        raw_text, state = _spi_read_text_optional(
+            reg, f"{base}/autopilot_quarantine.json", viewer=guard_viewer
+        )
         if state != "readable" or not raw_text:
             continue
         try:
@@ -393,8 +422,9 @@ def _locate_card_key(
         )
 
     # Check private storage mirrors first so a private card can never masquerade or leak.
+    guard_viewer = _internal_guard_viewer()
     for priv_root in (".cns-local/streams", ".cns-local/private", ".eos-local/streams", ".eos-local/private", "internal/private", "internal/founder-private"):
-        priv_keys = _spi_list_keys(reg, priv_root, viewer=viewer)
+        priv_keys = _spi_list_keys(reg, priv_root, viewer=guard_viewer)
         for pk in priv_keys:
             if pk.endswith(f"/work/{clean_cid}.md"):
                 if not eff_epic or f"/{eff_epic}/" in f"/{pk}":
@@ -449,11 +479,13 @@ def _check_card_not_private_or_blocked(
             f"Refusing cloud brief for local_private card path {card_key!r}"
         )
 
-    # Check raw scope / visibility conflicts and local_private labels.
+    # Check raw scope / visibility conflicts and non-public labels.
     vis_raw = card_meta.get("visibility")
     if vis_raw is not None:
         vis_str = str(vis_raw).strip().lower()
-        if vis_str in ("local_private", "_scope_conflict"):
+        if vis_str in ("local_private", "repo_private", "_scope_conflict") or vis_str.startswith(
+            ("mount:", "tenant:", "stream:")
+        ):
             raise CloudBriefPrivacyError(
                 f"Refusing cloud brief for {epic_id}/{card_id}: visibility={vis_raw!r} is forbidden in cloud briefs"
             )
@@ -468,7 +500,15 @@ def _check_card_not_private_or_blocked(
             ) from exc
 
     scope_raw = str(card_meta.get("scope") or "").strip().lower()
-    if scope_raw in ("local_private", "_scope_conflict") or _coerce_bool(card_meta.get("private")):
+    scope_id_raw = str(card_meta.get("scope_id") or "").strip().lower()
+    if (
+        scope_raw in ("local_private", "repo_private", "_scope_conflict")
+        or scope_raw.startswith(("mount:", "tenant:", "stream:"))
+        or scope_id_raw in ("local_private", "repo_private", "_scope_conflict")
+        or scope_id_raw.startswith(("mount:", "tenant:", "stream:"))
+        or _coerce_bool(card_meta.get("private"))
+        or _coerce_bool(card_meta.get("local_private"))
+    ):
         raise CloudBriefPrivacyError(
             f"Refusing cloud brief for private/conflicted card {epic_id}/{card_id}"
         )
@@ -505,13 +545,19 @@ def _check_card_not_private_or_blocked(
         ep_meta, _ = _parse_frontmatter(ep_txt)
         ep_vis = str(ep_meta.get("visibility") or "").strip().lower()
         ep_scope = str(ep_meta.get("scope") or "").strip().lower()
+        ep_scope_id = str(ep_meta.get("scope_id") or "").strip().lower()
         if (
-            ep_vis in ("local_private", "_scope_conflict")
-            or ep_scope in ("local_private", "_scope_conflict")
+            ep_vis in ("local_private", "repo_private", "_scope_conflict")
+            or ep_vis.startswith(("mount:", "tenant:", "stream:"))
+            or ep_scope in ("local_private", "repo_private", "_scope_conflict")
+            or ep_scope.startswith(("mount:", "tenant:", "stream:"))
+            or ep_scope_id in ("local_private", "repo_private", "_scope_conflict")
+            or ep_scope_id.startswith(("mount:", "tenant:", "stream:"))
             or _coerce_bool(ep_meta.get("private"))
+            or _coerce_bool(ep_meta.get("local_private"))
         ):
             raise CloudBriefPrivacyError(
-                f"Refusing cloud brief for card {epic_id}/{card_id}: owning epic {epic_id} is local_private or conflicted"
+                f"Refusing cloud brief for card {epic_id}/{card_id}: owning epic {epic_id} is non-public or conflicted"
             )
 
     # Enforce repo privacy policy on stream/epic ID.
@@ -691,10 +737,13 @@ def build_cloud_brief(
     agent_id: str = "",
     model_family: str = "",
     ttl_seconds: int = DEFAULT_CLOUD_LEASE_TTL_SECONDS,
+    viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
     """Build a self-contained, PRIV-06-clean cloud agent prompt packet via ``StoreRegistry``.
 
-    Read-only by default (``acquire_lease=False``). Hard-refuses ``local_private``,
+    Read-only by default (``acquire_lease=False``). Clamps content reads strictly
+    to static-export ``public`` scope and hard-refuses ``local_private``,
+    ``repo_private``, custom ``mount:``/``tenant:``/``stream:`` scopes,
     locked/redacted, ``_SCOPE_CONFLICT``, quarantined ``INB-*``, and ``hold: true`` cards.
     """
     eff_root = Path(repo_root).expanduser().resolve()
@@ -703,15 +752,15 @@ def build_cloud_brief(
         clean_provider = _SAFE_CARD_TOKEN_RE.sub("-", clean_provider).strip("-") or "generic"
 
     reg = cns_storage.StoreRegistry.for_repo(eff_root)
-    viewer = cns_storage.ViewerContext.local_cli()
+    eff_viewer = _resolve_cloud_brief_viewer(viewer)
 
     epic_id, clean_card_id, card_key = _locate_card_key(
         reg,
         card_id,
         epic=epic,
-        viewer=viewer,
+        viewer=eff_viewer,
     )
-    card_text, card_state = _spi_read_text_optional(reg, card_key, viewer=viewer)
+    card_text, card_state = _spi_read_text_optional(reg, card_key, viewer=eff_viewer)
     if card_state in ("locked", "redacted"):
         raise CloudBriefPrivacyError(
             f"Refusing cloud brief for {card_state} card {epic_id}/{clean_card_id}"
@@ -727,10 +776,10 @@ def build_cloud_brief(
         card_id=clean_card_id,
         card_key=card_key,
         card_meta=card_meta,
-        viewer=viewer,
+        viewer=eff_viewer,
     )
 
-    repo_cfg = _resolve_repo_config(reg, viewer=viewer)
+    repo_cfg = _resolve_repo_config(reg, viewer=eff_viewer)
     skeptic_cfg = repo_cfg.get("skeptic") if isinstance(repo_cfg.get("skeptic"), Mapping) else {}
     require_cross_model = _coerce_bool(
         card_meta.get("require_cross_model")

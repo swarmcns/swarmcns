@@ -160,13 +160,25 @@ def _stricter_scope(scope_a: str | None, scope_b: str | None) -> str | None:
     return cns_storage.SCOPE_LOCAL_PRIVATE
 
 
-def _read_scope_from_md(root: Path, md_path: Path) -> str | None:
+def _read_scope_from_md(
+    root: Path,
+    md_path: Path,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> str | None:
     """Read a Markdown artifact's declared scope via Storage SPI, failing closed on lock/redaction."""
     try:
         cns_storage_mod, prov = cns_board._spi_provider(root)
+        # Never elevate to local_cli() just to classify scope: probe with caller viewer or public_only(),
+        # relying on ArtifactLockedError.scope_id (or local_private fallback) when non-public.
+        probe_viewer = (
+            viewer
+            if viewer is not None
+            else cns_storage_mod.ViewerContext.public_only(viewer_id="merge_train_scope_probe")
+        )
         raw, _trunc = prov.read_local_path_bounded(
             md_path,
-            viewer=cns_storage_mod.ViewerContext.local_cli(),
+            viewer=probe_viewer,
         )
         txt = raw.decode("utf-8", errors="replace")
         return _scope_from_front_matter(_parse_simple_front_matter(txt))
@@ -179,7 +191,12 @@ def _read_scope_from_md(root: Path, md_path: Path) -> str | None:
         return cns_storage.SCOPE_LOCAL_PRIVATE
 
 
-def _resolve_entry_scope(root: Path, entry: Mapping[str, Any]) -> str:
+def _resolve_entry_scope(
+    root: Path,
+    entry: Mapping[str, Any],
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> str:
     raw_scope = str(entry.get("scope_id") or "").strip()
     resolved: str | None = None
     if raw_scope and cns_storage.is_valid_scope_id(raw_scope):
@@ -206,12 +223,12 @@ def _resolve_entry_scope(root: Path, entry: Mapping[str, Any]) -> str:
                 c_scope: str | None = None
                 ep_md = ep_dir / state_sub / "EPIC.md"
                 if ep_md.is_file():
-                    ep_scope = _read_scope_from_md(root, ep_md)
+                    ep_scope = _read_scope_from_md(root, ep_md, viewer=viewer)
                 if card_id:
                     safe_card = Path(card_id).name
                     card_md = ep_dir / state_sub / "work" / f"{safe_card}.md"
                     if card_md.is_file():
-                        c_scope = _read_scope_from_md(root, card_md)
+                        c_scope = _read_scope_from_md(root, card_md, viewer=viewer)
                 combined = _stricter_scope(ep_scope, c_scope)
                 if combined is not None:
                     resolved = _stricter_scope(resolved, combined)
@@ -220,6 +237,18 @@ def _resolve_entry_scope(root: Path, entry: Mapping[str, Any]) -> str:
     if resolved and cns_storage.is_valid_scope_id(resolved):
         return resolved
     return cns_storage.SCOPE_PUBLIC
+
+
+def _default_merge_train_viewer(
+    viewer: cns_storage.ViewerContext | None,
+) -> cns_storage.ViewerContext:
+    """Return explicit caller viewer or core-tiers-only viewer (never custom mount:/tenant:/stream:)."""
+    if viewer is not None:
+        return viewer
+    return cns_storage.ViewerContext.create(
+        viewer_id="merge_train_local",
+        visible=frozenset(cns_storage.CORE_SCOPE_TIERS),
+    )
 
 # Optional Tier-2 SPI re-exports (zero artificial agent-count caps).
 try:
@@ -592,6 +621,7 @@ def enqueue_branch(
     scope_id: str | None = None,
     expected_sha: str | None = None,
     owns_paths: Sequence[str] | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
     """Enqueue a verified task branch into the speculative merge train queue."""
     eff_tier = _validate_tier(tier)
@@ -610,8 +640,10 @@ def enqueue_branch(
     eff_scope = (
         cns_storage.normalize_scope_id(raw_scope)
         if raw_scope
-        else _resolve_entry_scope(root, {"epic": epic, "card_id": card_id})
+        else _resolve_entry_scope(root, {"epic": epic, "card_id": card_id}, viewer=viewer)
     )
+    if viewer is not None and not viewer.can_see(eff_scope):
+        raise PermissionError(f"Viewer cannot enqueue branch {safe_branch!r} in scope {eff_scope!r}")
     clean_receipt = str(verify_receipt_sha or "").strip()
     clean_owns: list[str] | None = (
         [str(p).strip() for p in owns_paths if str(p).strip()]
@@ -704,16 +736,16 @@ def get_merge_train_status(
     root = _resolve_root(repo_root)
     state = _load_state_unlocked(root, eff_tier)
     git_check = cns_merge_audit.check_git_merge_tree_supported(root)
+    eff_viewer = _default_merge_train_viewer(viewer)
 
     def _visible(entries: Sequence[Any]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for item in entries:
             if not isinstance(item, dict):
                 continue
-            if viewer is not None:
-                item_scope = _resolve_entry_scope(root, item)
-                if not viewer.can_see(item_scope):
-                    continue
+            item_scope = _resolve_entry_scope(root, item, viewer=viewer)
+            if not eff_viewer.can_see(item_scope):
+                continue
             out.append(dict(item))
         return out
 
@@ -769,6 +801,7 @@ def control_merge_train(
         raise ValueError("actor is required")
 
     root = _resolve_root(repo_root)
+    eff_viewer = _default_merge_train_viewer(viewer)
     with cns_board._flock_path(_lock_path(root, eff_tier)):
         state = _load_state_unlocked(root, eff_tier)
         actual_epoch = int(state["epoch"])
@@ -804,8 +837,8 @@ def control_merge_train(
             if match_idx is None:
                 raise MergeTrainError(f"Branch {clean_branch!r} not found in bounced list")
             target_item = bounced[match_idx]
-            target_scope = _resolve_entry_scope(root, target_item)
-            if viewer is not None and not viewer.can_see(target_scope):
+            target_scope = _resolve_entry_scope(root, target_item, viewer=viewer)
+            if not eff_viewer.can_see(target_scope):
                 raise PermissionError(f"Viewer cannot access branch {clean_branch!r} in scope {target_scope!r}")
             item = bounced.pop(match_idx)
             state["bounced"] = bounced
@@ -838,15 +871,15 @@ def control_merge_train(
                 None,
             )
             if q_idx is not None:
-                target_scope = _resolve_entry_scope(root, queue[q_idx])
-                if viewer is not None and not viewer.can_see(target_scope):
+                target_scope = _resolve_entry_scope(root, queue[q_idx], viewer=viewer)
+                if not eff_viewer.can_see(target_scope):
                     raise PermissionError(f"Viewer cannot access branch {clean_branch!r} in scope {target_scope!r}")
                 item = queue.pop(q_idx)
                 state["queue"] = queue
                 skipped_from = "queue"
             elif b_idx is not None:
-                target_scope = _resolve_entry_scope(root, bounced[b_idx])
-                if viewer is not None and not viewer.can_see(target_scope):
+                target_scope = _resolve_entry_scope(root, bounced[b_idx], viewer=viewer)
+                if not eff_viewer.can_see(target_scope):
                     raise PermissionError(f"Viewer cannot access branch {clean_branch!r} in scope {target_scope!r}")
                 item = bounced.pop(b_idx)
                 state["bounced"] = bounced
@@ -1279,6 +1312,7 @@ def promote_branch_to_tier(
     audit_outside_conflict: bool = True,
     allow_unverified: bool = False,
     actor: str = "merge-train",
+    viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
     """Enqueue a single integration branch into ``tier`` and run the merge train onto ``target_ref``."""
     enq = enqueue_branch(
@@ -1291,6 +1325,7 @@ def promote_branch_to_tier(
         verify_receipt_sha=verify_receipt_sha,
         scope_id=scope_id,
         owns_paths=owns_paths,
+        viewer=viewer,
     )
     run_res = run_merge_train(
         repo_root,

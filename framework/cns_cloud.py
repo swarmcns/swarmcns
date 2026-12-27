@@ -135,13 +135,30 @@ def _eff_root(repo_root: Path | str) -> Path:
     return Path(repo_root).expanduser().resolve()
 
 
-def _spi_read_text(path: Path, *, repo_root: Path) -> str | None:
+def _resolve_cloud_viewer(
+    viewer: cns_storage.ViewerContext | None = None,
+) -> cns_storage.ViewerContext:
+    """Clamp cloud adapter reads strictly to static-export public scope."""
+    if viewer is None:
+        return cns_storage.ViewerContext.for_static_export(viewer_id="cns_cloud")
+    return viewer.restrict(
+        frozenset({cns_storage.SCOPE_PUBLIC}),
+        is_static_export=True,
+    )
+
+
+def _spi_read_text(
+    path: Path,
+    *,
+    repo_root: Path,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> str | None:
     if not path.is_file() or path.is_symlink():
         return None
     reg = cns_storage.StoreRegistry.for_repo(repo_root)
     ref = reg.to_ref(path, repo_root=repo_root, for_write=False)
-    viewer = cns_storage.ViewerContext.local_cli()
-    res = reg.get_provider(ref.mount).read(ref, viewer=viewer)
+    eff_viewer = _resolve_cloud_viewer(viewer)
+    res = reg.get_provider(ref.mount).read(ref, viewer=eff_viewer)
     readable = cns_storage.unwrap_readable(res)
     return readable.as_text()
 
@@ -543,6 +560,7 @@ def init_cloud_adapters(
     write_repo_mcp: bool = False,
     dry_run: bool = False,
     remove: bool = False,
+    viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
     """Generate, preview (``dry_run``), or reverse (``remove``) cloud adapters.
 
@@ -551,6 +569,7 @@ def init_cloud_adapters(
     ``write_repo_mcp=True`` together with a strict ``https://`` ``mcp_url``.
     """
     root = _eff_root(repo_root)
+    eff_viewer = _resolve_cloud_viewer(viewer)
     norm_providers = normalize_providers(providers)
     clean_mode = str(mode or "auto").strip().lower()
     if clean_mode not in VALID_CLOUD_MODES:
@@ -568,7 +587,7 @@ def init_cloud_adapters(
     # 1. Shared POSIX bootstrap script at .cns-cloud/cloud_setup.sh (unless vendored & unchanged)
     if remove:
         setup_path = root / _CLOUD_SETUP_REL
-        existing_setup = _spi_read_text(setup_path, repo_root=root)
+        existing_setup = _spi_read_text(setup_path, repo_root=root, viewer=eff_viewer)
         if existing_setup is not None:
             _record_plan_change(
                 repo_root=root,
@@ -581,7 +600,7 @@ def init_cloud_adapters(
             )
     elif not uses_vendored:
         tmpl_text = _load_static_cloud_setup_template()
-        existing_setup = _spi_read_text(root / _CLOUD_SETUP_REL, repo_root=root)
+        existing_setup = _spi_read_text(root / _CLOUD_SETUP_REL, repo_root=root, viewer=eff_viewer)
         _record_plan_change(
             repo_root=root,
             rel_path=_CLOUD_SETUP_REL,
@@ -600,7 +619,7 @@ def init_cloud_adapters(
             continue
         handled_rule_paths.add(rel_rule)
         rule_path = root / rel_rule
-        existing_rule = _spi_read_text(rule_path, repo_root=root)
+        existing_rule = _spi_read_text(rule_path, repo_root=root, viewer=eff_viewer)
         if remove:
             if existing_rule is None:
                 continue
@@ -643,7 +662,7 @@ def init_cloud_adapters(
 
     # 3. Provider-specific bootstrap files
     if "cursor" in norm_providers:
-        existing_ce = _spi_read_text(root / _CURSOR_ENV_REL, repo_root=root)
+        existing_ce = _spi_read_text(root / _CURSOR_ENV_REL, repo_root=root, viewer=eff_viewer)
         new_ce, _ = _merge_cursor_env_json(existing_ce, setup_cmd, remove=remove)
         _record_plan_change(
             repo_root=root,
@@ -656,7 +675,7 @@ def init_cloud_adapters(
         )
 
     if "copilot" in norm_providers:
-        existing_wf = _spi_read_text(root / _COPILOT_WF_REL, repo_root=root)
+        existing_wf = _spi_read_text(root / _COPILOT_WF_REL, repo_root=root, viewer=eff_viewer)
         new_wf: str | None = None if remove else _build_copilot_workflow(setup_cmd)
         _record_plan_change(
             repo_root=root,
@@ -669,7 +688,7 @@ def init_cloud_adapters(
         )
 
     if "openhands" in norm_providers:
-        existing_oh = _spi_read_text(root / _OPENHANDS_SETUP_REL, repo_root=root)
+        existing_oh = _spi_read_text(root / _OPENHANDS_SETUP_REL, repo_root=root, viewer=eff_viewer)
         new_oh: str | None = None if remove else _build_openhands_setup(setup_cmd)
         _record_plan_change(
             repo_root=root,
@@ -684,7 +703,7 @@ def init_cloud_adapters(
     # 4. Optional repo-tracked Mode B MCP configs (ONLY when write_repo_mcp=True or remove=True)
     if write_repo_mcp or remove:
         if "claude" in norm_providers:
-            existing_cm = _spi_read_text(root / _CLAUDE_MCP_REL, repo_root=root)
+            existing_cm = _spi_read_text(root / _CLAUDE_MCP_REL, repo_root=root, viewer=eff_viewer)
             if existing_cm is not None or not remove:
                 claude_entry = {
                     "type": "http",
@@ -703,7 +722,7 @@ def init_cloud_adapters(
                 )
 
         if "cursor" in norm_providers:
-            existing_cur = _spi_read_text(root / _CURSOR_MCP_REL, repo_root=root)
+            existing_cur = _spi_read_text(root / _CURSOR_MCP_REL, repo_root=root, viewer=eff_viewer)
             if existing_cur is not None or not remove:
                 cursor_entry = {
                     "url": eff_mcp_url,
@@ -721,7 +740,7 @@ def init_cloud_adapters(
                 )
 
         if "codex" in norm_providers:
-            existing_cx = _spi_read_text(root / _CODEX_TOML_REL, repo_root=root)
+            existing_cx = _spi_read_text(root / _CODEX_TOML_REL, repo_root=root, viewer=eff_viewer)
             if existing_cx is not None or not remove:
                 new_cx, _ = _merge_codex_toml(existing_cx, eff_mcp_url, remove=remove)
                 _record_plan_change(
@@ -772,16 +791,18 @@ def get_cloud_status(
     repo_root: Path | str,
     *,
     include_stale: bool = False,
+    viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
     """Read-only status summary for cloud adapters, Mode A/B readiness, and repo MCP configs."""
     root = _eff_root(repo_root)
+    eff_viewer = _resolve_cloud_viewer(viewer)
     setup_cmd, uses_vendored = _resolve_setup_command(root)
     repo_setup_present = (root / _CLOUD_SETUP_REL).is_file() or uses_vendored
 
     providers_status: dict[str, dict[str, Any]] = {}
     for provider in CLOUD_PROVIDERS:
         rule_rel, _ = cns_clients.resolve_cloud_rule_path(provider)
-        rule_text = _spi_read_text(root / rule_rel, repo_root=root)
+        rule_text = _spi_read_text(root / rule_rel, repo_root=root, viewer=eff_viewer)
         rule_state = cns_clients.inspect_marker_state(rule_text) if rule_text is not None else "absent"
         adapter_files: list[str] = []
         if provider == "cursor" and (root / _CURSOR_ENV_REL).is_file():
@@ -874,9 +895,14 @@ def _verify_posix_shell_script(repo_root: Path, rel_path: str, text: str, errors
             warnings.append(f"{rel_path}: skipped sh -n check ({exc})")
 
 
-def verify_cloud_config(repo_root: Path | str) -> dict[str, Any]:
+def verify_cloud_config(
+    repo_root: Path | str,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> dict[str, Any]:
     """Read-only verification of generated cloud adapter scripts, workflows, and MCP configs."""
     root = _eff_root(repo_root)
+    eff_viewer = _resolve_cloud_viewer(viewer)
     errors: list[str] = []
     warnings: list[str] = []
     checked_files: list[str] = []
@@ -899,7 +925,7 @@ def verify_cloud_config(repo_root: Path | str) -> dict[str, Any]:
         if path.is_symlink():
             errors.append(f"{rel}: symlink cloud adapter file is refused")
             continue
-        text = _spi_read_text(path, repo_root=root)
+        text = _spi_read_text(path, repo_root=root, viewer=eff_viewer)
         if text is None:
             continue
         checked_files.append(rel)
