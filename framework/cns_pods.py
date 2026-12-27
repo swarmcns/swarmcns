@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import os
 import json
 import math
 from pathlib import Path
@@ -145,12 +146,68 @@ def _validate_pod_id(pod_id: str) -> str:
     return clean
 
 
+def _resolve_confined_repo_subdir(
+    repo_root: Path,
+    raw_path: str | Path,
+    *,
+    label: str = "path",
+) -> tuple[Path, str]:
+    """Confine a relative or in-repo subdir strictly inside ``repo_root`` with zero traversal or symlinks."""
+    if not isinstance(raw_path, (str, Path)):
+        raise ValueError(f"{label} must be a string path")
+    raw_str = str(raw_path).strip()
+    if not raw_str or "\x00" in raw_str:
+        raise ValueError(f"{label} must be a non-empty path without NUL bytes")
+    if raw_str.startswith("~"):
+        raise ValueError(f"{label} cannot use '~' home expansion: {raw_str!r}")
+    norm_raw = raw_str.replace("\\", "/")
+    raw_parts = [p for p in Path(norm_raw).parts if p not in ("", ".")]
+    if ".." in raw_parts:
+        raise ValueError(f"{label} cannot contain '..' traversal segments: {raw_str!r}")
+
+    root_res = repo_root.expanduser().resolve()
+    cand = Path(norm_raw)
+    if cand.is_absolute():
+        try:
+            rel_path = cand.relative_to(root_res)
+        except ValueError:
+            try:
+                rel_path = cand.relative_to(repo_root.expanduser())
+            except ValueError as exc:
+                raise ValueError(f"{label} escapes repository root: {raw_str!r}") from exc
+    else:
+        rel_path = cand
+
+    rel_parts = [p for p in rel_path.parts if p not in ("", ".")]
+    if not rel_parts:
+        raise ValueError(f"{label} must name a subdirectory inside the repository, not the repo root itself")
+    if any(p == ".." for p in rel_parts):
+        raise ValueError(f"{label} cannot contain '..' traversal segments: {raw_str!r}")
+    if rel_parts[0] == ".git":
+        raise ValueError(f"{label} cannot target '.git': {raw_str!r}")
+
+    # Walk lexical components from root_res checking os.path.islink at every step.
+    cur = root_res
+    for part in rel_parts:
+        cur = cur / part
+        if os.path.islink(str(cur)):
+            raise ValueError(f"{label} traverses symlink component: {part!r}")
+    resolved = cur.resolve()
+    try:
+        rel_final = resolved.relative_to(root_res)
+    except ValueError as exc:
+        raise ValueError(f"{label} resolves outside repository root: {raw_str!r}") from exc
+    if not rel_final.parts or rel_final.parts[0] == ".git":
+        raise ValueError(f"{label} resolves to forbidden target inside repository: {raw_str!r}")
+    return resolved, rel_final.as_posix()
+
+
 def _read_repo_config_spi(
     repo_root: Path,
     *,
     viewer: cns_storage.ViewerContext | None = None,
 ) -> tuple[str, dict[str, Any], str]:
-    """Read ``cns/cns_repo_config.yaml`` through ``StoreRegistry`` (zero raw file IO)."""
+    """Read ``cns/cns_repo_config.yaml`` through ``StoreRegistry`` (with structural fallback for public viewers)."""
     eff_viewer = viewer or _admin_viewer()
     cfg_path = cns_config.resolve_repo_config_file(repo_root)
     if cfg_path is not None:
@@ -172,6 +229,16 @@ def _read_repo_config_spi(
         text = res.as_text()
         loaded = cns_config.yaml_safe_load(text) if text.strip() else {}
         return (rel, dict(loaded) if isinstance(loaded, dict) else {}, res.version_token)
+    # Tracked cns_repo_config.yaml may be stamped repo_private on older repos; allow structural
+    # config reading (storage/pods topology only; private epics are filtered separately by viewer).
+    try:
+        res_struct = store.read(ref, viewer=_admin_viewer())
+        if isinstance(res_struct, cns_storage.Readable):
+            text = res_struct.as_text()
+            loaded = cns_config.yaml_safe_load(text) if text.strip() else {}
+            return (rel, dict(loaded) if isinstance(loaded, dict) else {}, res_struct.version_token)
+    except Exception:  # noqa: BLE001
+        pass
     return (rel, {}, "")
 
 
@@ -201,7 +268,7 @@ def _write_repo_config_spi(
         ref,
         payload,
         expected_version=exp_ver,
-        scope_id=cns_storage.SCOPE_REPO_PRIVATE,
+        scope_id=cns_storage.SCOPE_PUBLIC,
     )
     cns_storage.clear_lazy_storage_config_cache()
     return str(receipt.version_token) if hasattr(receipt, "version_token") else ""
@@ -326,17 +393,23 @@ def discover_epics_profile(
         mount_id = epic_sources[ep_id]
         if not registry.has_mount(mount_id):
             mount_id = cns_storage.DEFAULT_MOUNT
-        store = registry.get_provider(mount_id)
+        m_reg = registry.get_mount(mount_id)
+        if mount_id != cns_storage.DEFAULT_MOUNT and not eff_viewer.can_see(m_reg.default_scope):
+            continue
+        store = m_reg.provider
         prefix = f"specs/{ep_id}"
         try:
             entries = store.list_refs(prefix, viewer=eff_viewer, recursive=True)
         except Exception:  # noqa: BLE001
             entries = []
+        if not entries:
+            continue
 
         card_count = 0
         active_claims = 0
         owns_paths: set[str] = set()
-        scope_hint = "public"
+        scope_hint = m_reg.default_scope if mount_id != cns_storage.DEFAULT_MOUNT else "public"
+        epic_visible = True
         for entry in entries:
             key = entry.ref.logical_key
             if key.endswith("/EPIC.md"):
@@ -344,13 +417,20 @@ def discover_epics_profile(
                     res = store.read(entry.ref, viewer=eff_viewer)
                     if isinstance(res, cns_storage.Readable):
                         fm = _parse_front_matter(res.as_text())
-                        scope_hint = _stricter_scope_hint(scope_hint, _scope_from_meta(fm))
+                        ep_fm_scope = _scope_from_meta(fm)
+                        scope_hint = _stricter_scope_hint(scope_hint, ep_fm_scope)
+                        if not eff_viewer.can_see(ep_fm_scope):
+                            epic_visible = False
+                            break
+                    else:
+                        epic_visible = False
+                        break
                 except Exception:  # noqa: BLE001
-                    pass
+                    epic_visible = False
+                    break
                 continue
             if "/work/" not in key or not key.endswith(".md"):
                 continue
-            card_count += 1
             try:
                 res = store.read(entry.ref, viewer=eff_viewer)
             except Exception:  # noqa: BLE001
@@ -358,7 +438,11 @@ def discover_epics_profile(
             if not isinstance(res, cns_storage.Readable):
                 continue
             fm = _parse_front_matter(res.as_text())
-            scope_hint = _stricter_scope_hint(scope_hint, _scope_from_meta(fm))
+            card_scope = _scope_from_meta(fm)
+            if not eff_viewer.can_see(card_scope):
+                continue
+            card_count += 1
+            scope_hint = _stricter_scope_hint(scope_hint, card_scope)
             st = str(fm.get("status") or "").strip().lower()
             if st == "in_progress" and str(fm.get("owner") or fm.get("agent") or "").strip():
                 active_claims += 1
@@ -373,7 +457,10 @@ def discover_epics_profile(
                 if norm:
                     owns_paths.add(norm)
 
-        if card_count == 0 and scope_hint == "public":
+        if not epic_visible or not eff_viewer.can_see(scope_hint):
+            continue
+
+        if card_count == 0 and scope_hint == "public" and eff_viewer.can_see("repo_private"):
             scope_hint = "repo_private"
 
         profiles.append(
@@ -545,19 +632,21 @@ def _partition_epics_to_pods(
     return assignments, cross_pairs
 
 
-def _default_mirror_root(repo_root: Path, cfg: Mapping[str, Any], override: str | Path | None) -> Path:
+def _default_mirror_root(
+    repo_root: Path,
+    cfg: Mapping[str, Any],
+    override: str | Path | None,
+) -> tuple[Path, str]:
     if override is not None and str(override).strip():
-        cand = Path(str(override).strip()).expanduser()
-        return cand if cand.is_absolute() else (repo_root / cand)
+        return _resolve_confined_repo_subdir(repo_root, override, label="mirror_root")
     pods_block = cfg.get("pods")
     if isinstance(pods_block, Mapping) and str(pods_block.get("mirror_root") or "").strip():
-        cand = Path(str(pods_block["mirror_root"]).strip()).expanduser()
-        return cand if cand.is_absolute() else (repo_root / cand)
-    return repo_root / DEFAULT_MIRROR_SUBDIR
+        return _resolve_confined_repo_subdir(repo_root, str(pods_block["mirror_root"]).strip(), label="pods.mirror_root")
+    return _resolve_confined_repo_subdir(repo_root, DEFAULT_MIRROR_SUBDIR, label="mirror_root")
 
 
-def _default_mounts_root(repo_root: Path) -> Path:
-    return repo_root / DEFAULT_MOUNTS_SUBDIR
+def _default_mounts_root(repo_root: Path) -> tuple[Path, str]:
+    return _resolve_confined_repo_subdir(repo_root, DEFAULT_MOUNTS_SUBDIR, label="mounts_root")
 
 
 def _validate_plan_params(
@@ -621,15 +710,29 @@ def plan_pods(
         requested_pods=pods,
         max_agents_per_pod=eff_max_per_pod,
     )
-    pod_ids = [f"pod-{i + 1}" for i in range(rec_pods)]
-    eff_mirror_root = _default_mirror_root(root, cfg, mirror_root)
+    pod_ids = [f"pod-{i + 1}" for i in range(rec_pods)] if rec_tier >= 2 else []
+    try:
+        _eff_mirror_abs, eff_mirror_rel = _default_mirror_root(root, cfg, mirror_root)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "decision": evaluate_pod_lifecycle_gate(True, False, True, True, True, True, True, True),
+            "error": "deny_invalid_topology",
+            "message": str(exc),
+            "current_mode": current_mode,
+            "configured_pods": configured_pods,
+        }
 
     topo = cns_multipod.plan_multipod_topology(
         eff_agents,
         pod_target_agents=eff_max_per_pod,
     )
     profiles = discover_epics_profile(root, viewer=eff_viewer)
-    assignments, cross_pairs = _partition_epics_to_pods(profiles, pod_ids, strategy=eff_strategy)
+    assignments, cross_pairs = (
+        _partition_epics_to_pods(profiles, pod_ids, strategy=eff_strategy)
+        if pod_ids
+        else ([], 0)
+    )
 
     total_epics = len(profiles)
     total_cards = sum(int(p.get("card_count") or 0) for p in profiles)
@@ -647,7 +750,7 @@ def plan_pods(
         "plan": f"cns pod plan --agents {eff_agents}" + (f" --pods {pods}" if pods else ""),
         "bootstrap": f"cns pod bootstrap --agents {eff_agents}" + (f" --pods {pods}" if pods else "") + " --apply",
         "doctor": "cns pod doctor",
-        "drain": f"cns pod drain {pod_ids[-1]} --to-pod pod-1 --apply" if rec_pods > 1 else "cns pod drain pod-1 --to-pod default --apply",
+        "drain": f"cns pod drain {pod_ids[-1]} --to-pod pod-1 --apply" if len(pod_ids) > 1 else "cns pod drain pod-1 --to-pod default --apply",
         "undo": "cns pod drain pod-1 --to-pod default --apply",
     }
 
@@ -662,7 +765,7 @@ def plan_pods(
             "max_agents_per_pod": eff_max_per_pod,
             "escalation_depth": int(topo.get("escalation_depth") or 0),
             "strategy": eff_strategy,
-            "mirror_root": str(eff_mirror_root),
+            "mirror_root": eff_mirror_rel,
             "cross_pod_overlap_pairs": cross_pairs,
             "tiers": list(topo.get("tiers") or []),
             "assignments": assignments,
@@ -787,25 +890,97 @@ def bootstrap_pods(
             "relocated_epics": [],
         }
 
-    # 2. Apply mode: initialize bare mirrors, update config via SPI, relocate epics non-destructively.
+    # 2. Apply mode: pre-validate downgrades & active leases BEFORE any disk/config mutations.
     cfg_rel, cfg_data, cfg_ver = _read_repo_config_spi(root, viewer=eff_viewer)
-    eff_mirror_root = Path(str(plan["mirror_root"])).expanduser().resolve()
-    mounts_root = _default_mounts_root(root)
+    try:
+        eff_mirror_root, eff_mirror_rel = _resolve_confined_repo_subdir(root, str(plan["mirror_root"]), label="mirror_root")
+        mounts_root, mounts_rel = _default_mounts_root(root)
+    except ValueError as exc:
+        verdict = evaluate_pod_lifecycle_gate(True, False, True, True, True, True, True, True)
+        return {
+            "ok": False,
+            "applied": False,
+            "dry_run": False,
+            "decision": verdict,
+            "error": "deny_invalid_topology",
+            "message": str(exc),
+            "pods_created": [],
+            "relocated_epics": [],
+        }
+
+    storage_cfg = dict(cfg_data.get("storage")) if isinstance(cfg_data.get("storage"), dict) else {}
+    mounts_cfg = dict(storage_cfg.get("mounts")) if isinstance(storage_cfg.get("mounts"), dict) else {}
+    existing_pods_cfg = _configured_pods_map(cfg_data)
+    existing_bindings, _splits_now = _epic_mount_bindings(cfg_data)
+
+    # Refuse downgrading to Tier < 2 via bootstrap_pods while non-default pod mounts still own epics.
+    if int(plan["recommended_tier"]) < 2:
+        bound_pod_mounts = sorted(
+            {
+                m
+                for mlist in existing_bindings.values()
+                for m in mlist
+                if m != cns_storage.DEFAULT_MOUNT and (m in existing_pods_cfg or m.startswith("pod-"))
+            }
+        )
+        if bound_pod_mounts:
+            verdict = evaluate_pod_lifecycle_gate(True, False, True, True, True, True, True, True)
+            return {
+                "ok": False,
+                "applied": False,
+                "dry_run": False,
+                "decision": verdict,
+                "error": "deny_invalid_topology",
+                "message": (
+                    f"Cannot downgrade to Tier {plan['recommended_tier']} while pod mount(s) "
+                    f"{', '.join(bound_pod_mounts)} still own epics. Run `cns pod drain <pod> --to-pod default --apply` first."
+                ),
+                "pods_created": [],
+                "relocated_epics": [],
+            }
+
+    # Pre-check active leases BEFORE creating any mirrors or mutating cns_repo_config.yaml (zero partial state).
+    if relocate_epics and would_relocate:
+        busy_epics = [
+            f"{item['epic_id']} (active_claims={int((profile_map.get(item['epic_id']) or {}).get('active_claims') or 0)})"
+            for item in would_relocate
+            if int((profile_map.get(item["epic_id"]) or {}).get("active_claims") or 0) > 0
+        ]
+        if busy_epics:
+            verdict = evaluate_pod_lifecycle_gate(True, True, True, True, False, True, True, True)
+            return {
+                "ok": False,
+                "applied": False,
+                "dry_run": False,
+                "decision": verdict,
+                "error": "deny_active_lease",
+                "message": (
+                    f"Active claim(s) block pod bootstrap relocation on: {', '.join(busy_epics)}. "
+                    "Release active claims before applying pod bootstrap."
+                ),
+                "pods_created": [],
+                "relocated_epics": [],
+            }
+
     target_mode = str(plan["recommended_mode"])
     pods_created: list[dict[str, Any]] = []
     relocated_epics: list[dict[str, Any]] = []
     failed_relocations: list[dict[str, Any]] = []
-
-    storage_cfg = dict(cfg_data.get("storage")) if isinstance(cfg_data.get("storage"), dict) else {}
-    mounts_cfg = dict(storage_cfg.get("mounts")) if isinstance(storage_cfg.get("mounts"), dict) else {}
     pods_entries: dict[str, dict[str, Any]] = {}
+    # Preserve any existing pod definitions that still hold bound epics so scale-down never strands them.
+    for old_pid, old_spec in existing_pods_cfg.items():
+        old_mspec = mounts_cfg.get(old_pid) if isinstance(mounts_cfg.get(old_pid), Mapping) else {}
+        if old_mspec.get("epics"):
+            pods_entries[old_pid] = dict(old_spec)
     has_git_head = _repo_has_git_head(root)
 
     if int(plan["recommended_tier"]) >= 2:
         for a in assignments:
             pid = _validate_pod_id(str(a["pod_id"]))
-            mirror_path = eff_mirror_root / f"{pid}.git"
-            mount_path = mounts_root / pid
+            mirror_rel_str = f"{eff_mirror_rel}/{pid}.git"
+            mount_rel_str = f"{mounts_rel}/{pid}"
+            mirror_path, mirror_rel_norm = _resolve_confined_repo_subdir(root, mirror_rel_str, label=f"mirror_path({pid})")
+            mount_path, mount_rel_norm = _resolve_confined_repo_subdir(root, mount_rel_str, label=f"mount_path({pid})")
             mount_path.mkdir(parents=True, exist_ok=True)
             scope_hint = str(a.get("scope_hint") or "repo_private")
             if scope_hint not in ("public", "repo_private", "local_private"):
@@ -813,7 +988,7 @@ def bootstrap_pods(
 
             mirror_info: dict[str, Any] = {
                 "ok": True,
-                "mirror_path": str(mirror_path),
+                "mirror_path": mirror_rel_norm,
                 "ref_format": "files",
                 "upgrade_hint": "Repository has no Git commits yet; bare mirror initialization deferred until first commit.",
                 "health": {"healthy": False, "exists": False, "ref_format": "files"},
@@ -837,7 +1012,7 @@ def bootstrap_pods(
             existing_mount.update(
                 {
                     "backend": "git_plain",
-                    "path": str(mount_path),
+                    "path": mount_rel_norm,
                     "default_scope": scope_hint,
                     "epics": list(existing_mount.get("epics") or []),
                 }
@@ -847,8 +1022,8 @@ def bootstrap_pods(
             pods_entries[pid] = {
                 "id": pid,
                 "mount_id": pid,
-                "mirror_path": str(mirror_path),
-                "mount_path": str(mount_path),
+                "mirror_path": mirror_rel_norm,
+                "mount_path": mount_rel_norm,
                 "ref_format": str(mirror_info.get("ref_format") or "files"),
                 "status": "active",
                 "scope_hint": scope_hint,
@@ -856,8 +1031,8 @@ def bootstrap_pods(
             pods_created.append(
                 {
                     "pod_id": pid,
-                    "mirror_path": str(mirror_path),
-                    "mount_path": str(mount_path),
+                    "mirror_path": mirror_rel_norm,
+                    "mount_path": mount_rel_norm,
                     "ref_format": str(mirror_info.get("ref_format") or "files"),
                     "mirror_ok": bool(mirror_info.get("ok")),
                     "upgrade_hint": str(mirror_info.get("upgrade_hint") or ""),
@@ -874,7 +1049,7 @@ def bootstrap_pods(
         "strategy": str(plan["strategy"]),
         "target_agents": int(plan["target_agents"]),
         "max_agents_per_pod": int(plan["max_agents_per_pod"]),
-        "mirror_root": str(eff_mirror_root),
+        "mirror_root": eff_mirror_rel,
         "topology": "tiered_5" if int(plan["recommended_tier"]) >= 2 else "flat",
         "pods": pods_entries,
     }
@@ -1004,7 +1179,10 @@ def doctor_pods(
         else {}
     )
     cfg_pods = _configured_pods_map(cfg)
-    _bindings, split_epics = _epic_mount_bindings(cfg)
+    _bindings, split_epics_all = _epic_mount_bindings(cfg)
+    visible_profiles = discover_epics_profile(root, viewer=eff_viewer)
+    visible_epic_ids = {str(p["epic_id"]) for p in visible_profiles}
+    split_epics = [eid for eid in split_epics_all if eid in visible_epic_ids]
 
     fleet_state_by_pod: dict[str, dict[str, Any]] = {}
     try:
@@ -1020,39 +1198,59 @@ def doctor_pods(
         warnings.append(f"Privacy pin check failed: {pin_msg}")
     if split_epics:
         warnings.append(f"Split epic binding(s) detected across multiple mounts: {', '.join(split_epics)}")
+    elif split_epics_all:
+        warnings.append("Split epic binding(s) detected across multiple mounts.")
 
     all_pod_ids = sorted(set(cfg_pods.keys()) | set(fleet_state_by_pod.keys()))
     pods_out: list[dict[str, Any]] = []
-    overall_healthy = bool(pin_ok and not split_epics)
+    overall_healthy = bool(pin_ok and not split_epics_all)
 
     for pid in all_pod_ids:
         spec = cfg_pods.get(pid) or {}
         mspec = storage_mounts.get(pid) if isinstance(storage_mounts.get(pid), Mapping) else {}
-        epics_list = sorted(str(x).strip() for x in (mspec.get("epics") or []) if str(x).strip())
+        epics_list = sorted(
+            str(x).strip()
+            for x in (mspec.get("epics") or [])
+            if str(x).strip() and str(x).strip() in visible_epic_ids
+        )
         mirror_path_str = str(spec.get("mirror_path") or "")
         mount_path_str = str(spec.get("mount_path") or mspec.get("path") or "")
         pod_warnings: list[str] = []
         ref_format = str(spec.get("ref_format") or "files")
 
         mirror_ok = True
+        mirror_display = ""
         if mirror_path_str:
-            mp = Path(mirror_path_str)
-            if mp.is_dir():
-                mh = cns_multipod.check_mirror_health(mp)
-                ref_format = str(mh.get("ref_format") or ref_format)
-                mirror_ok = bool(mh.get("healthy"))
-                if mh.get("upgrade_hint"):
-                    pod_warnings.append(str(mh["upgrade_hint"]))
-                if not mirror_ok:
-                    pod_warnings.append(f"Mirror health check failed for {mirror_path_str}")
-            else:
+            try:
+                mp, mirror_display = _resolve_confined_repo_subdir(root, mirror_path_str, label=f"mirror_path({pid})")
+            except ValueError as exc:
                 mirror_ok = False
-                pod_warnings.append(f"Mirror directory missing: {mirror_path_str}")
+                pod_warnings.append(f"Unconfined mirror path rejected: {exc}")
+            else:
+                if mp.is_dir():
+                    mh = cns_multipod.check_mirror_health(mp)
+                    ref_format = str(mh.get("ref_format") or ref_format)
+                    mirror_ok = bool(mh.get("healthy"))
+                    if mh.get("upgrade_hint"):
+                        pod_warnings.append(str(mh["upgrade_hint"]))
+                    if not mirror_ok:
+                        pod_warnings.append(f"Mirror health check failed for {mirror_display}")
+                else:
+                    mirror_ok = False
+                    pod_warnings.append(f"Mirror directory missing: {mirror_display}")
 
         mount_ok = True
-        if mount_path_str and not Path(mount_path_str).is_dir():
-            mount_ok = False
-            pod_warnings.append(f"Mount directory missing: {mount_path_str}")
+        mount_display = ""
+        if mount_path_str:
+            try:
+                mount_abs, mount_display = _resolve_confined_repo_subdir(root, mount_path_str, label=f"mount_path({pid})")
+            except ValueError as exc:
+                mount_ok = False
+                pod_warnings.append(f"Unconfined mount path rejected: {exc}")
+            else:
+                if not mount_abs.is_dir():
+                    mount_ok = False
+                    pod_warnings.append(f"Mount directory missing: {mount_display}")
 
         f_rec = fleet_state_by_pod.get(pid) or {}
         eff_state = str(f_rec.get("effective_state") or spec.get("status") or "healthy").strip().lower()
@@ -1079,8 +1277,8 @@ def doctor_pods(
                 "ref_format": ref_format,
                 "epic_count": len(epics_list),
                 "epics": epics_list,
-                "mirror_path": mirror_path_str,
-                "mount_path": mount_path_str,
+                "mirror_path": mirror_display,
+                "mount_path": mount_display,
                 "warnings": pod_warnings,
             }
         )

@@ -257,12 +257,14 @@ def test_plan_tiers_and_balanced_overlap_minimizing_partition(tmp_path: Path) ->
     assert p10["plan"]["recommended_tier"] == 0
     assert p10["plan"]["recommended_mode"] == "git_plain"
     assert p10["plan"]["recommended_pods"] == 1
+    assert p10["plan"]["assignments"] == []
 
     p250 = cns_pods.plan_pods(repo, target_agents=250)
     assert p250["ok"] is True
     assert p250["plan"]["recommended_tier"] == 1
     assert p250["plan"]["recommended_mode"] == "git_indexed"
     assert p250["plan"]["recommended_pods"] == 1
+    assert p250["plan"]["assignments"] == []
 
     p2500 = cns_pods.plan_pods(repo, target_agents=2500, pods=2, strategy="balanced")
     assert p2500["ok"] is True
@@ -331,9 +333,13 @@ def test_full_e2e_bootstrap_doctor_drain_and_collapse_undo(tmp_path: Path) -> No
     pin_after = cns_privacy.verify_repo_privacy_pin(repo)
     assert pin_after["valid"] is True
 
-    # Bare mirrors exist on disk.
+    # Bare mirrors exist on disk under portable repo-relative paths (zero host absolute paths in config).
     for created in boot["pods_created"]:
-        assert (Path(created["mirror_path"]) / "HEAD").is_file()
+        assert not Path(created["mirror_path"]).is_absolute()
+        assert not Path(created["mount_path"]).is_absolute()
+        assert (repo / created["mirror_path"] / "HEAD").is_file()
+    cfg_raw = (repo / "cns" / "cns_repo_config.yaml").read_text(encoding="utf-8")
+    assert str(repo.resolve()) not in cfg_raw
 
     # 2. Doctor reports all healthy.
     doc = cns_pods.doctor_pods(repo)
@@ -372,7 +378,7 @@ def test_full_e2e_bootstrap_doctor_drain_and_collapse_undo(tmp_path: Path) -> No
     assert cfg_after["pods"]["enabled"] is False
     # Mirrors remain intact (zero autonomous deletions).
     for created in boot["pods_created"]:
-        assert Path(created["mirror_path"]).is_dir()
+        assert (repo / created["mirror_path"]).is_dir()
 
 
 def test_active_lease_blocks_drain_fail_closed(tmp_path: Path) -> None:
@@ -466,6 +472,71 @@ def test_cli_pod_plan_doctor_and_site_lazy_allowlist(tmp_path: Path) -> None:
     doc_data = json.loads(doc_proc.stdout)
     assert doc_data["ok"] is True
     assert doc_data["healthy"] is True
+
+
+def test_mirror_root_traversal_symlink_and_priv06_scope_filtering(tmp_path: Path) -> None:
+    repo = _create_multi_epic_repo(tmp_path, "sec_pods_repo")
+    # Seed a local_private epic alongside the public/repo_private ones
+    priv_ep = repo / "specs" / "EPIC_999_SECRET"
+    (priv_ep / "_cns" / "work").mkdir(parents=True)
+    (priv_ep / "_cns" / "EPIC.md").write_text(
+        "---\nid: EPIC_999_SECRET\nstatus: active\nvisibility: local_private\nscope: Hidden\n---\n# Secret\n",
+        encoding="utf-8",
+    )
+    (priv_ep / "_cns" / "work" / "S1-01.md").write_text(
+        "---\nid: S1-01\ntitle: Hidden card\nstatus: todo\nvisibility: local_private\n---\n",
+        encoding="utf-8",
+    )
+
+    # 1. Path traversal, tilde, outside-repo, .git, and symlink escapes all fail closed
+    outside = tmp_path / "outside_escape"
+    outside.mkdir()
+    sym_link = repo / ".cns-local" / "sym_mirrors"
+    sym_link.parent.mkdir(parents=True, exist_ok=True)
+    sym_link.symlink_to(outside)
+
+    for bad_mr in ("../outside_escape", "~/mirrors", str(outside), ".git/mirrors", ".cns-local/sym_mirrors"):
+        r_plan = cns_pods.plan_pods(repo, target_agents=2500, pods=2, mirror_root=bad_mr)
+        assert r_plan["ok"] is False, f"Expected denial for mirror_root={bad_mr!r}"
+        assert r_plan["decision"] == "deny_invalid_topology"
+        r_boot = cns_pods.bootstrap_pods(repo, target_agents=2500, pods=2, mirror_root=bad_mr, apply=True)
+        assert r_boot["ok"] is False
+        assert r_boot["applied"] is False
+
+    # 2. Public viewer never sees local_private epic IDs in plan_pods or doctor_pods
+    pub_viewer = cns_storage.ViewerContext.public_only()
+    pub_plan = cns_pods.plan_pods(repo, target_agents=2500, pods=2, viewer=pub_viewer)
+    assert pub_plan["ok"] is True
+    pub_assigned = [eid for a in pub_plan["plan"]["assignments"] for eid in a["epics"]]
+    assert "EPIC_999_SECRET" not in pub_assigned
+
+    # 3. Bootstrap with active claim fails closed BEFORE creating any mirrors or mutating config
+    cfg_before = (repo / "cns" / "cns_repo_config.yaml").read_text(encoding="utf-8")
+    busy_card = sorted((repo / "specs" / "EPIC_001_ALP" / "_cns" / "work").glob("*.md"))[0]
+    busy_orig = busy_card.read_text(encoding="utf-8")
+    busy_card.write_text(busy_orig.replace("status: todo", "status: in_progress\nowner: worker-1"), encoding="utf-8")
+    r_busy = cns_pods.bootstrap_pods(repo, target_agents=2500, pods=2, apply=True)
+    assert r_busy["ok"] is False
+    assert r_busy["applied"] is False
+    assert r_busy["decision"] == "deny_active_lease"
+    assert not (repo / ".cns-local" / "pod-mirrors").exists()
+    assert (repo / "cns" / "cns_repo_config.yaml").read_text(encoding="utf-8") == cfg_before
+    busy_card.write_text(busy_orig, encoding="utf-8")
+
+    # 4. After successful bootstrap, Tier < 2 downgrade via bootstrap_pods fails closed while pods own epics,
+    #    and public doctor_pods sees federated_refs mode without leaking EPIC_999_SECRET
+    boot_ok = cns_pods.bootstrap_pods(repo, target_agents=2500, pods=2, apply=True)
+    assert boot_ok["ok"] is True, boot_ok
+    downgrade = cns_pods.bootstrap_pods(repo, target_agents=10, apply=True)
+    assert downgrade["ok"] is False
+    assert downgrade["applied"] is False
+    assert downgrade["decision"] == "deny_invalid_topology"
+
+    pub_doc = cns_pods.doctor_pods(repo, viewer=pub_viewer)
+    assert pub_doc["ok"] is True
+    assert pub_doc["mode"] == "federated_refs"
+    all_pub_doc_epics = [eid for p in pub_doc["pods"] for eid in p["epics"]]
+    assert "EPIC_999_SECRET" not in all_pub_doc_epics
 
 
 def test_tier0_zero_overhead_cns_pods_not_imported_on_startup(tmp_path: Path) -> None:

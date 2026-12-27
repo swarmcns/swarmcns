@@ -21695,16 +21695,33 @@ def create_live_server(
                 body = self._read_json_body()
                 if body is None:
                     return
+                def _parse_opt_pos_int(raw_v: Any, field_name: str) -> int | None:
+                    if raw_v is None:
+                        return None
+                    if isinstance(raw_v, bool):
+                        raise ValueError(f"{field_name} must be a positive integer, not boolean")
+                    if isinstance(raw_v, str) and not raw_v.strip():
+                        return None
+                    parsed_v = int(raw_v)
+                    if parsed_v < 1:
+                        raise ValueError(f"{field_name} must be >= 1")
+                    return parsed_v
+
                 try:
-                    raw_agents = body.get("target_agents") if body.get("target_agents") is not None else body.get("agents")
-                    raw_pods = body.get("pods")
-                    agents_val = int(raw_agents) if raw_agents is not None and str(raw_agents).strip() != "" else None
-                    pods_val = int(raw_pods) if raw_pods is not None and str(raw_pods).strip() != "" else None
-                    max_per_pod = int(body.get("max_agents_per_pod") or pods_mod.DEFAULT_MAX_AGENTS_PER_POD)
-                except (TypeError, ValueError):
+                    raw_agents = body.get("target_agents") if "target_agents" in body else body.get("agents")
+                    agents_val = _parse_opt_pos_int(raw_agents, "target_agents")
+                    pods_val = _parse_opt_pos_int(body.get("pods"), "pods")
+                    max_per_pod_opt = _parse_opt_pos_int(body.get("max_agents_per_pod"), "max_agents_per_pod")
+                    max_per_pod = max_per_pod_opt if max_per_pod_opt is not None else pods_mod.DEFAULT_MAX_AGENTS_PER_POD
+                    raw_mirror_root = body.get("mirror_root")
+                    if raw_mirror_root is not None:
+                        if not isinstance(raw_mirror_root, str) or not raw_mirror_root.strip():
+                            raise ValueError("mirror_root must be a non-empty repo-relative string")
+                        pods_mod._resolve_confined_repo_subdir(ctx.repo_root, raw_mirror_root, label="mirror_root")
+                except (TypeError, ValueError) as exc:
                     self._send_json(
                         400,
-                        {"ok": False, "error": "deny_invalid_topology", "message": "Pod sizing parameters must be integers."},
+                        {"ok": False, "error": "deny_invalid_topology", "message": str(exc)},
                         vary=_SCOPE_VARY_HEADERS,
                         cache_control="no-store",
                     )

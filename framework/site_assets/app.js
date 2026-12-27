@@ -31567,21 +31567,21 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const agents = clampPodsAgents(targetAgents);
     const override = parsePodsOverride(requestedPods);
     let tier = 0;
-    let mode = "single_repo";
+    let mode = "git_plain";
     let recPods = 1;
-    let maxPerPod = 20;
-    let depth = 1;
+    let maxPerPod = 200;
+    let depth = 0;
     if (agents > 1000 || (override !== null && override >= 2)) {
       tier = 2;
-      mode = "multi_pod";
-      recPods = override !== null ? override : Math.max(2, Math.ceil(agents / 500));
-      maxPerPod = Math.max(1, Math.ceil(agents / recPods));
+      mode = "federated_refs";
+      recPods = override !== null ? override : Math.max(2, Math.ceil(agents / 200));
+      maxPerPod = 200;
       depth = 4;
     } else if (agents > 20) {
       tier = 1;
-      mode = "single_repo_sharded";
+      mode = "git_indexed";
       recPods = override !== null ? override : 1;
-      maxPerPod = 1000;
+      maxPerPod = 200;
       depth = 2;
     }
     const cli = buildPodsCliCommands(agents, override, "pod-1");

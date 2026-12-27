@@ -250,7 +250,7 @@ const flush = () => new Promise((r) => setImmediate(r));
         json: async () => ({
           ok: true,
           healthy: false,
-          mode: "multi_pod",
+          mode: "federated_refs",
           summary: "1 pod healthy, 1 pod warning",
           pods: [
             { pod_id: "pod-1", state: "healthy", healthy: true, ref_format: "reftable", epic_count: 2, warnings: [] },
@@ -269,15 +269,15 @@ const flush = () => new Promise((r) => setImmediate(r));
           ok: true,
           writable: true,
           can_edit: true,
-          current_mode: "single_repo",
+          current_mode: "git_plain",
           configured_pods: [],
           plan: {
             target_agents: agents,
             recommended_tier: 0,
-            recommended_mode: "single_repo",
+            recommended_mode: "git_plain",
             recommended_pods: 1,
-            max_agents_per_pod: 20,
-            escalation_depth: 1,
+            max_agents_per_pod: 200,
+            escalation_depth: 0,
             tiers: [],
             assignments: [],
             cli_commands: {
@@ -300,17 +300,17 @@ const flush = () => new Promise((r) => setImmediate(r));
           ok: true,
           writable: true,
           can_edit: true,
-          current_mode: "single_repo",
+          current_mode: "git_plain",
           configured_pods: [],
           plan: {
             target_agents: agents,
             recommended_tier: 1,
-            recommended_mode: "single_repo_sharded",
+            recommended_mode: "git_indexed",
             recommended_pods: 1,
-            max_agents_per_pod: 1000,
+            max_agents_per_pod: 200,
             escalation_depth: 2,
             tiers: [],
-            assignments: [{ pod_id: "default", epics: ["EPIC_001_APP"], card_count: 14, scope_hint: "src/" }],
+            assignments: [],
             cli_commands: {
               plan: `cns pod plan --agents ${agents}`,
               bootstrap: `cns pod bootstrap --agents ${agents} --apply`,
@@ -330,14 +330,14 @@ const flush = () => new Promise((r) => setImmediate(r));
         ok: true,
         writable: true,
         can_edit: true,
-        current_mode: "single_repo",
+        current_mode: "git_plain",
         configured_pods: [],
         plan: {
           target_agents: agents,
           recommended_tier: 2,
-          recommended_mode: "multi_pod",
+          recommended_mode: "federated_refs",
           recommended_pods: 5,
-          max_agents_per_pod: 500,
+          max_agents_per_pod: 200,
           escalation_depth: 4,
           tiers: [],
           assignments: [
@@ -362,7 +362,7 @@ const flush = () => new Promise((r) => setImmediate(r));
   await flush();
   await flush();
   assert.equal(host.findById("podsWizardTierBadge").textContent, en["pods_wizard.tier_1_badge"]);
-  assert.equal(host.findById("podsWizardModeVal").textContent, "single_repo_sharded");
+  assert.equal(host.findById("podsWizardModeVal").textContent, "git_indexed");
   assert.equal(host.findById("podsWizardDoctorBadge").textContent, en["pods_wizard.doctor_unhealthy_badge"]);
   assert.ok(host.findById("podsDoctorRow_pod-2").allText().includes("Upgrade Git >= 2.45 for reftable"));
 
@@ -370,14 +370,14 @@ const flush = () => new Promise((r) => setImmediate(r));
   await host.findById("podsWizardPreset_10").trigger("click");
   await flush();
   assert.equal(host.findById("podsWizardTierBadge").textContent, en["pods_wizard.tier_0_badge"]);
-  assert.equal(host.findById("podsWizardModeVal").textContent, "single_repo");
+  assert.equal(host.findById("podsWizardModeVal").textContent, "git_plain");
   assert.ok(host.findById("podsWizardPartitionEmpty"), "Tier 0 empty partition notice missing");
 
   // Switch preset to Tier 2 (2500 agents) -> partition cards shown
   await host.findById("podsWizardPreset_2500").trigger("click");
   await flush();
   assert.equal(host.findById("podsWizardTierBadge").textContent, en["pods_wizard.tier_2_badge"]);
-  assert.equal(host.findById("podsWizardModeVal").textContent, "multi_pod");
+  assert.equal(host.findById("podsWizardModeVal").textContent, "federated_refs");
   assert.equal(host.findById("podsWizardPodsVal").textContent, "5");
   assert.equal(host.findById("podsWizardDepthVal").textContent, "4");
   const card1 = host.findById("podsPartitionCard_pod-1");
@@ -449,7 +449,8 @@ const flush = () => new Promise((r) => setImmediate(r));
   state.podsPlanAgents = 3200;
   renderPodsWizardPanel(host);
   assert.equal(host.findById("podsWizardTierBadge").textContent, en["pods_wizard.tier_2_badge"]);
-  assert.equal(host.findById("podsWizardPodsVal").textContent, "7");
+  assert.equal(host.findById("podsWizardModeVal").textContent, "federated_refs");
+  assert.equal(host.findById("podsWizardPodsVal").textContent, "16");
   assert.equal(host.findById("podsCliCmdDoctor").textContent, "cns pod doctor");
   assert.equal(host.findById("podsCliCmdDrain").textContent, "cns pod drain pod-1 --to-pod default --apply");
 
