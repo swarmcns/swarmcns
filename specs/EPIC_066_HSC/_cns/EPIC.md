@@ -1,7 +1,7 @@
 ---
 id: EPIC_066_HSC
 title: "Hyperscale Swarms Architecture (50 -> 10k Agents) & Zero-LLM Formal Scale Proof (v2.11)"
-status: active
+status: complete
 scope: "Design and build the v2.11.0 3-tier Hyperscale Architecture across SwarmCNS, SwarmCNS Hub, and Hub Evaluator (50 -> 100 -> 1,000 -> 10,000 concurrent agents) with zero overhead on 1-20 agent repos and a $0.00 zero-LLM verification & formal-proof harness."
 supersedes: []
 superseded_by: []
