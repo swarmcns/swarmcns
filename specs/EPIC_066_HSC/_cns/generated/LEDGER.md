@@ -12,17 +12,17 @@
 | S2 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
 | S3 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
 | S4 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
-| S5 | 7 | 0 | 0 | 2 | 0 | 0 | 0 | 9 |
+| S5 | 2 | 0 | 0 | 7 | 0 | 0 | 0 | 9 |
 | BUG | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
-| **Total** | **7** | **0** | **0** | **20** | **0** | **0** | **0** | **27** |
+| **Total** | **2** | **0** | **0** | **25** | **0** | **0** | **0** | **27** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 066_000_HSC_MASTER_ORCHESTRATION | 066_000_HSC_MASTER_ORCHESTRATION: 2 of 5 done | — | — | S4-01, S5-04, S5-07, S5-09, BUG-03 |
-| 066_001_HSC_CORE_BOARD_STORAGE_AND_MERGE_TRAINS | 066_001_HSC_CORE_BOARD_STORAGE_AND_MERGE_TRAINS: 7 of 9 done | — | — | S1-01, S1-02, S1-03, S1-04, S1-05, S2-01, S5-01, S5-02, BUG-01 |
-| 066_002_HSC_HUB_DASHBOARD_AND_EVALUATOR_SCALE | 066_002_HSC_HUB_DASHBOARD_AND_EVALUATOR_SCALE: 7 of 11 done | — | — | S2-02, S2-04, S3-02, S3-03, S5-02, S5-03, S5-05, S5-06, S5-07, S5-08, BUG-02 |
+| 066_000_HSC_MASTER_ORCHESTRATION | 066_000_HSC_MASTER_ORCHESTRATION: 3 of 5 done | — | — | S4-01, S5-04, S5-07, S5-09, BUG-03 |
+| 066_001_HSC_CORE_BOARD_STORAGE_AND_MERGE_TRAINS | 066_001_HSC_CORE_BOARD_STORAGE_AND_MERGE_TRAINS: 9 of 9 done | — | — | S1-01, S1-02, S1-03, S1-04, S1-05, S2-01, S5-01, S5-02, BUG-01 |
+| 066_002_HSC_HUB_DASHBOARD_AND_EVALUATOR_SCALE | 066_002_HSC_HUB_DASHBOARD_AND_EVALUATOR_SCALE: 10 of 11 done | — | — | S2-02, S2-04, S3-02, S3-03, S5-02, S5-03, S5-05, S5-06, S5-07, S5-08, BUG-02 |
 | 066_003_HSC_ZERO_LLM_SIM_AND_FORMAL_PROOFS | 066_003_HSC_ZERO_LLM_SIM_AND_FORMAL_PROOFS: 2 of 2 done | — | — | S2-03, S3-01 |
 | 066_004_HSC_ADMIN_UI_AND_OPERATOR_CONTROL_PLANE_CRUCIBLE | 066_004_HSC_ADMIN_UI_AND_OPERATOR_CONTROL_PLANE_CRUCIBLE: 1 of 1 done | — | — | S5-06 |
 
@@ -68,14 +68,14 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S5-01](../work/S5-01.md) | Wave 3 (v2.12.0): Tier-2 Multi-Pod Execution Engine (reftable mirrors, tiered merge trains, depth=4, remote relays) | todo | — | — | — | — | S4-01 |
-| [S5-02](../work/S5-02.md) | Wave 3 (v2.12.0): Cross-Pod Shared Cortex Delta Sync & Multi-Pod Fleet Heatmap in Dashboard | todo | — | — | — | — | S5-01 |
-| [S5-03](../work/S5-03.md) | Wave 3 (v2.12.0): Companion Batched Merkle PR Heats (16-64x API cut) & Federated 2-of-3 Quorum Evaluators | todo | — | — | — | — | S5-01 |
-| [S5-04](../work/S5-04.md) | Wave 3 Multi-Container Multi-Pod E2E Proof, Adversarial Polish Round, v2.12.0 Release & EPIC_066 Closeout | todo | — | — | — | — | S5-02, S5-03 |
+| [S5-01](../work/S5-01.md) | Wave 3 (v2.12.0): Tier-2 Multi-Pod Execution Engine (reftable mirrors, tiered merge trains, depth=4, remote relays) | done | — | — | — | — | S4-01 |
+| [S5-02](../work/S5-02.md) | Wave 3 (v2.12.0): Cross-Pod Shared Cortex Delta Sync & Multi-Pod Fleet Heatmap in Dashboard | done | — | — | — | — | S5-01 |
+| [S5-03](../work/S5-03.md) | Wave 3 (v2.12.0): Companion Batched Merkle PR Heats (16-64x API cut) & Federated 2-of-3 Quorum Evaluators | done | — | — | — | — | S5-01 |
+| [S5-04](../work/S5-04.md) | Wave 3 Multi-Container Multi-Pod E2E Proof, Adversarial Polish Round, v2.12.0 Release & EPIC_066 Closeout | done | — | — | — | — | S5-02, S5-03 |
 | [S5-05](../work/S5-05.md) | Live Progress Map Live-Activity Focus, Open Epics/Recent Activity Buttons, Click-to-Zoom & README Screenshots | done | — | — | — | — | BUG-04, BUG-05 |
 | [S5-06](../work/S5-06.md) | EPIC 066 Waves 1-3 Admin UI & Operator Control Plane Crucible (Core Dashboard + Hub Admin) | done | — | — | — | — | — |
 | [S5-07](../work/S5-07.md) | README & Docs Overhaul: 1-to-10,000 Agent Scale Section, SwarmCNS Hub Section & Updated Scale Claims | todo | — | — | — | — | S5-05 |
-| [S5-08](../work/S5-08.md) | Hub Cloudflare $200/mo Budget Ceiling, $50/$100/$150/$200 Alerts, Soft-Then-Hard Guards & Urgent Inbox/Email Hook | todo | — | — | — | — | — |
+| [S5-08](../work/S5-08.md) | Hub Cloudflare $200/mo Budget Ceiling, $50/$100/$150/$200 Alerts, Soft-Then-Hard Guards & Urgent Inbox/Email Hook | done | — | — | — | — | — |
 | [S5-09](../work/S5-09.md) | Wave 4b Final Convergence: Post-Core-W2/W3 UI Reconciliation, S5-07 14-Lang Docs/README & Coordinated Release Gate | todo | — | — | — | — | S5-04, S5-05, S5-06, S5-07, S5-08 |
 
 ### BUG

@@ -48,5 +48,15 @@ Verified live against `http://127.0.0.1:18771/` (`--exclude-private --writable`,
 
 ## 4. Adversarial Polish Round & Cold Cross-Model `@verifier`
 
-- **Round-1 Adversarial Polish:** `audit-cross-seam` (Gemini Carbon Medium, `#12`) + `audit-skeptic` (Gemini Neon High, `#11`) surfaced `1 P0`, `6 P1`, and `8 P2` findings across both repos — **100% remediated and regression-tested** in Core (`9065b30b`, `abfc89af`) and Hub (`S5-08` polish).
-- **Cold Cross-Model `@verifier`:** Pending final verdict below (updated upon PASS).
+- **Round-1 Adversarial Polish:** `audit-cross-seam` (Gemini Carbon Medium, `#12`) + `audit-skeptic` (Gemini Neon High, `#11`) surfaced `1 P0`, `6 P1`, and `8 P2` findings across both repos — **100% remediated and regression-tested** in Core (`9065b30b`, `abfc89af`) and Hub (`383d47a`).
+- **Cold Cross-Model `@verifier`:** Independent Gemini Carbon Medium (`cold-verifier`, `#23` -> delta `#25` on Core `7a660503..4107bfba` and Hub `5d3f777..383d47a`) caught & verified resolution of final `1 P2` (`#hscStorageModeSel` `"federated_refs"` option) + `2 P3` (`PLATFORM_ARCHITECTURE_MAP.md` TOC anchor, `run_tiered_merge_train` `owns_paths` forwarding) -> **`VERDICT: PASS (P0: 0 | P1: 0 | P2: 0)`** (`0` findings on Hub, `0` findings on Core).
+
+---
+
+## 5. Local Verified Commits Across Companion Surfaces (Held Unpushed for Wave 4b)
+
+| Repository | Local `main` Commit SHA(s) | Push / Deploy State |
+|---|---|---|
+| `swarmcns/swarmcns` | `0d0e4cbc` (`S5-01`), `899b116f` (`S5-02`), `7be1d9e1` (integration + `S5-03` receipt), `9065b30b` (`fix-core-ui`), `abfc89af` (`fix-core-mp`), `4107bfba` (Cold Verifier delta + E2E receipt) | **LOCAL ONLY** (`0` pushes, `0` tags) |
+| `swarmcns/swarmcns-hub` | `383d47a` (`S5-08` `$200/mo` budget ceiling, `$50/$100/$150/$200` progressive alerts, soft-then-hard guards & `/admin` meter; `144/144` Miniflare tests PASS) | **LOCAL ONLY** (`0` remote migrations, `0` deploys, `0` pushes) |
+| `swarmcns/hub-evaluator` | `124973dd` (`v1.2.0` Batch Heats + 2-of-3 Quorum; `101/101` pytest PASS) | **LOCAL ONLY** (`0` pushes, `0` tags) |

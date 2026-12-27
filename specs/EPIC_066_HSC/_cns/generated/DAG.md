@@ -9,8 +9,6 @@
 #### Stream (no stream)
 
 - [S5-07](../work/S5-07.md) — README & Docs Overhaul: 1-to-10,000 Agent Scale Section, SwarmCNS Hub Section & Updated Scale Claims
-- [S5-08](../work/S5-08.md) — Hub Cloudflare $200/mo Budget Ceiling, $50/$100/$150/$200 Alerts, Soft-Then-Hard Guards & Urgent Inbox/Email Hook
-- [S5-01](../work/S5-01.md) — Wave 3 (v2.12.0): Tier-2 Multi-Pod Execution Engine (reftable mirrors, tiered merge trains, depth=4, remote relays)
 
 ## In progress
 
@@ -26,7 +24,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-4 cards: S5-01 (todo) → S5-02 (todo) → S5-04 (todo) → S5-09 (todo)
+2 cards: S5-07 (todo) → S5-09 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -37,19 +35,8 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S5 [S5]
-    S5_01["S5-01 · Wave 3 (v2.12.0): Tier-2 Multi-Pod Execution Engine (reftab…"]:::todo
-    S5_02["S5-02 · Wave 3 (v2.12.0): Cross-Pod Shared Cortex Delta Sync & Mult…"]:::todo
-    S5_03["S5-03 · Wave 3 (v2.12.0): Companion Batched Merkle PR Heats (16-64x…"]:::todo
-    S5_04["S5-04 · Wave 3 Multi-Container Multi-Pod E2E Proof, Adversarial Pol…"]:::todo
     S5_07["S5-07 · README & Docs Overhaul: 1-to-10,000 Agent Scale Section, Sw…"]:::todo
-    S5_08["S5-08 · Hub Cloudflare $200/mo Budget Ceiling, $50/$100/$150/$200 A…"]:::todo
     S5_09["S5-09 · Wave 4b Final Convergence: Post-Core-W2/W3 UI Reconciliatio…"]:::todo
   end
-  S5_01 --> S5_02
-  S5_01 --> S5_03
-  S5_02 --> S5_04
-  S5_03 --> S5_04
-  S5_04 --> S5_09
   S5_07 --> S5_09
-  S5_08 --> S5_09
 ```
