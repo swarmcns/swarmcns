@@ -645,6 +645,15 @@
     actionApprovalsActingId: "",
     actionApprovalsNoteDrafts: {},
     actionApprovalOneTimeToken: null,
+    a2aCompositionData: null,
+    a2aCompositionLoading: false,
+    a2aCompositionError: "",
+    a2aCompositionErrorCode: "",
+    a2aCompositionRepo: null,
+    a2aCompositionActingPreset: "",
+    a2aCompositionSelectedPreset: "",
+    a2aCompositionStatusMsg: "",
+    a2aCompositionStatusKind: "",
     desktopAlertsEnabled: (() => {
       try {
         return localStorage.getItem("eos-desktop-alerts") === "1";
@@ -25119,7 +25128,21 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
 
     head.appendChild(controls);
     panel.appendChild(head);
-    panel.appendChild(makePrivacyEl("p", "action-approvals-subtitle", t("action_approvals.subtitle")));
+    const aaSubEl = makePrivacyEl("p", "action-approvals-subtitle", "");
+    const aaSubText = t("action_approvals.subtitle");
+    const aaPolicyToken = "cns/action_policy.yaml";
+    const aaPolicyIdx = aaSubText.indexOf(aaPolicyToken);
+    if (aaPolicyIdx >= 0) {
+      if (aaPolicyIdx > 0) aaSubEl.appendChild(makePrivacyEl("span", "", aaSubText.slice(0, aaPolicyIdx)));
+      const aaBdi = makePrivacyEl("bdi", "action-approval-mono", aaPolicyToken);
+      aaBdi.setAttribute("dir", "ltr");
+      aaSubEl.appendChild(aaBdi);
+      const aaAfter = aaSubText.slice(aaPolicyIdx + aaPolicyToken.length);
+      if (aaAfter) aaSubEl.appendChild(makePrivacyEl("span", "", aaAfter));
+    } else {
+      aaSubEl.textContent = aaSubText;
+    }
+    panel.appendChild(aaSubEl);
 
     if (state.actionApprovalOneTimeToken && state.actionApprovalOneTimeToken.token) {
       const tok = state.actionApprovalOneTimeToken;
@@ -30571,6 +30594,443 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     hostEl.appendChild(wrap);
   }
 
+  // --- Settings: A2A Bridge & Model Composition ---
+  function getA2aCompositionEndpoint() {
+    if (RUNTIME && typeof RUNTIME.a2a_composition_api === "string" && RUNTIME.a2a_composition_api) {
+      return RUNTIME.a2a_composition_api;
+    }
+    return `${getPrivacyApiPrefix()}/a2a-composition`;
+  }
+
+  function getModelsCompositionPresetEndpoint() {
+    if (RUNTIME && typeof RUNTIME.models_composition_preset_api === "string" && RUNTIME.models_composition_preset_api) {
+      return RUNTIME.models_composition_preset_api;
+    }
+    return `${getPrivacyApiPrefix()}/models/composition-preset`;
+  }
+
+  function canMutateA2aComposition() {
+    if (!RUNTIME || !RUNTIME.writable || RUNTIME.untrusted_forced_readonly) return false;
+    if (state.a2aCompositionData && state.a2aCompositionData.writable === false) return false;
+    return true;
+  }
+
+  function getA2aStepClassLabel(stepKey) {
+    if (stepKey === "triage_and_format") return t("a2a_composition.step_triage_and_format");
+    if (stepKey === "plan_and_architect") return t("a2a_composition.step_plan_and_architect");
+    if (stepKey === "implement") return t("a2a_composition.step_implement");
+    if (stepKey === "blind_verify") return t("a2a_composition.step_blind_verify");
+    return String(stepKey || "");
+  }
+
+  function getA2aPresetLabel(presetKey) {
+    if (presetKey === "balanced_multi_lab") return t("a2a_composition.preset_balanced_multi_lab");
+    if (presetKey === "budget_guarded") return t("a2a_composition.preset_budget_guarded");
+    if (presetKey === "high_assurance_cross_lab") return t("a2a_composition.preset_high_assurance_cross_lab");
+    return String(presetKey || "");
+  }
+
+  function getA2aEgressLabel(egressKey) {
+    if (egressKey === "local_only") return t("a2a_composition.egress_local_only");
+    if (egressKey === "zdr_only") return t("a2a_composition.egress_zdr_only");
+    return t("a2a_composition.egress_standard");
+  }
+
+  function getA2aCostTierLabel(tierKey) {
+    if (tierKey === "frontier") return t("a2a_composition.tier_frontier");
+    if (tierKey === "low") return t("a2a_composition.tier_low");
+    if (tierKey === "standard") return t("a2a_composition.tier_standard");
+    return String(tierKey || "");
+  }
+
+  function extractA2aTokenCount(a2aInfo) {
+    if (!a2aInfo || typeof a2aInfo !== "object") return null;
+    if (Array.isArray(a2aInfo.tokens)) return a2aInfo.tokens.length;
+    if (a2aInfo.tokens && typeof a2aInfo.tokens === "object" && Array.isArray(a2aInfo.tokens.tokens)) {
+      return a2aInfo.tokens.tokens.length;
+    }
+    if (typeof a2aInfo.token_count === "number" && Number.isFinite(a2aInfo.token_count)) {
+      return a2aInfo.token_count;
+    }
+    return null;
+  }
+
+  async function fetchA2aComposition(force) {
+    if (!isLivePrivacyApiAvailable()) return null;
+    if (state.a2aCompositionLoading && !force) return state.a2aCompositionData;
+    const reqRepo = getActiveRepoId();
+    state.a2aCompositionLoading = true;
+    state.a2aCompositionError = "";
+    state.a2aCompositionErrorCode = "";
+    state.a2aCompositionRepo = reqRepo;
+    try {
+      const res = await fetch(getA2aCompositionEndpoint(), { cache: "no-store" });
+      if (typeof checkResponseBootAndCsrf === "function") checkResponseBootAndCsrf(res);
+      let data = null;
+      try { data = await res.json(); } catch (_err) { data = null; }
+      if (getActiveRepoId() !== reqRepo) return null;
+      if (!res.ok || !data || data.ok === false) {
+        if (res.status === 403 && data && data.error === "privacy_denied") {
+          state.a2aCompositionErrorCode = "privacy_denied";
+          state.a2aCompositionError = t("a2a_composition.privacy_denied");
+        } else {
+          state.a2aCompositionErrorCode = (data && data.error) ? String(data.error) : "fetch_failed";
+          state.a2aCompositionError = (data && data.message) ? String(data.message) : t("a2a_composition.error_fetch");
+        }
+        state.a2aCompositionData = null;
+        return null;
+      }
+      state.a2aCompositionData = data;
+      const planPreset = data.composition && data.composition.plan && data.composition.plan.preset
+        ? String(data.composition.plan.preset)
+        : "";
+      if (planPreset && !state.a2aCompositionSelectedPreset) {
+        state.a2aCompositionSelectedPreset = planPreset;
+      }
+      return data;
+    } catch (_err) {
+      if (getActiveRepoId() !== reqRepo) return null;
+      state.a2aCompositionErrorCode = "fetch_failed";
+      state.a2aCompositionError = t("a2a_composition.error_fetch");
+      return null;
+    } finally {
+      state.a2aCompositionLoading = false;
+      if (_HAS_DOCUMENT) {
+        const host = document.getElementById("settingsA2aCompositionMount");
+        if (host) renderA2aCompositionSettingsSection(host);
+      }
+    }
+  }
+
+  async function applyA2aCompositionPreset(presetName) {
+    const cleanPreset = String(presetName || "").trim();
+    if (!cleanPreset || !canMutateA2aComposition()) return null;
+    state.a2aCompositionActingPreset = cleanPreset;
+    state.a2aCompositionStatusMsg = t("a2a_composition.applying");
+    state.a2aCompositionStatusKind = "";
+    const hostNow = _HAS_DOCUMENT ? document.getElementById("settingsA2aCompositionMount") : null;
+    if (hostNow) renderA2aCompositionSettingsSection(hostNow);
+    try {
+      const { res, data } = await apiPostJson(
+        getModelsCompositionPresetEndpoint(),
+        { preset: cleanPreset },
+        { silentSync: true },
+      );
+      if (!res || !res.ok || !data || data.ok === false) {
+        const errMsg = (data && data.message) ? String(data.message) : t("a2a_composition.apply_failed");
+        state.a2aCompositionStatusMsg = errMsg;
+        state.a2aCompositionStatusKind = "error";
+        showToast(errMsg, "error");
+        return null;
+      }
+      state.a2aCompositionSelectedPreset = cleanPreset;
+      const okMsg = t("a2a_composition.applied_toast", { preset: getA2aPresetLabel(cleanPreset) });
+      state.a2aCompositionStatusMsg = okMsg;
+      state.a2aCompositionStatusKind = "ok";
+      showToast(okMsg, "ok");
+      await fetchA2aComposition(true);
+      return data;
+    } catch (_err) {
+      const errMsg = t("a2a_composition.apply_failed");
+      state.a2aCompositionStatusMsg = errMsg;
+      state.a2aCompositionStatusKind = "error";
+      showToast(errMsg, "error");
+      return null;
+    } finally {
+      state.a2aCompositionActingPreset = "";
+      if (_HAS_DOCUMENT) {
+        const hostAfter = document.getElementById("settingsA2aCompositionMount");
+        if (hostAfter) renderA2aCompositionSettingsSection(hostAfter);
+      }
+    }
+  }
+
+  function renderA2aCompositionSettingsSection(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    clearDomNode(hostEl);
+    if (!isLivePrivacyApiAvailable()) return;
+
+    const activeRepo = getActiveRepoId();
+    if (
+      state.a2aCompositionRepo !== activeRepo
+      && !state.a2aCompositionLoading
+      && !state.a2aCompositionError
+      && !state.a2aCompositionData
+    ) {
+      void fetchA2aComposition(false);
+    }
+
+    const card = makePrivacyEl("div", "panel a2a-composition-card");
+    card.id = "settingsA2aCompositionCard";
+
+    const head = makePrivacyEl("div", "a2a-comp-head");
+    const titleWrap = makePrivacyEl("div", "streams-settings-title-wrap");
+    titleWrap.appendChild(makePrivacyEl("strong", "streams-settings-heading", t("a2a_composition.heading")));
+    titleWrap.appendChild(makePrivacyEl("div", "streams-settings-sub", t("a2a_composition.subtitle")));
+    head.appendChild(titleWrap);
+
+    const refreshBtn = makePrivacyEl("button", "btn btn-sm", t("a2a_composition.refresh_btn"));
+    refreshBtn.type = "button";
+    refreshBtn.id = "a2aCompositionRefreshBtn";
+    refreshBtn.disabled = Boolean(state.a2aCompositionLoading);
+    refreshBtn.addEventListener("click", () => { void fetchA2aComposition(true); });
+    head.appendChild(refreshBtn);
+    card.appendChild(head);
+
+    if (state.a2aCompositionLoading && !state.a2aCompositionData) {
+      card.appendChild(makePrivacyEl("div", "a2a-comp-empty", t("a2a_composition.loading")));
+      hostEl.appendChild(card);
+      return;
+    }
+
+    if (state.a2aCompositionError) {
+      const errBox = makePrivacyEl("div", "a2a-comp-error", state.a2aCompositionError);
+      errBox.setAttribute("role", "alert");
+      card.appendChild(errBox);
+      hostEl.appendChild(card);
+      return;
+    }
+
+    const data = state.a2aCompositionData;
+    if (!data) {
+      hostEl.appendChild(card);
+      return;
+    }
+
+    // --- Section A: A2A Protocol Bridge ---
+    const a2aWrap = makePrivacyEl("div", "a2a-comp-section");
+    a2aWrap.id = "settingsA2aBridgeSection";
+    a2aWrap.appendChild(makePrivacyEl("h4", "a2a-comp-subheading", t("a2a_composition.a2a_heading")));
+
+    const a2a = data.a2a || {};
+    if (!a2a.available || !a2a.agent_card) {
+      a2aWrap.appendChild(makePrivacyEl("div", "a2a-comp-empty", t("a2a_composition.a2a_unavailable")));
+    } else {
+      const ac = a2a.agent_card;
+      const metaRow = makePrivacyEl("div", "a2a-comp-badges");
+
+      const protoPill = makePrivacyEl("span", "pill a2a-comp-pill", "");
+      protoPill.appendChild(makePrivacyEl("span", "", `${t("a2a_composition.protocol_version")}: `));
+      const protoVal = makePrivacyEl("bdi", "a2a-comp-mono", String(ac.protocolVersion || "—"));
+      protoVal.setAttribute("dir", "ltr");
+      protoPill.appendChild(protoVal);
+      metaRow.appendChild(protoPill);
+
+      const ceilPill = makePrivacyEl("span", "pill a2a-comp-pill", "");
+      ceilPill.appendChild(makePrivacyEl("span", "", `${t("a2a_composition.profile_ceiling")}: `));
+      const ceilVal = makePrivacyEl("bdi", "a2a-comp-mono", String(ac.supportedProfileCeiling || "readonly"));
+      ceilVal.setAttribute("dir", "ltr");
+      ceilPill.appendChild(ceilVal);
+      metaRow.appendChild(ceilPill);
+
+      metaRow.appendChild(makePrivacyEl("span", "pill a2a-comp-pill a2a-comp-loopback", t("a2a_composition.loopback_default")));
+
+      const tokenCount = extractA2aTokenCount(a2a);
+      if (tokenCount !== null) {
+        const tokPill = makePrivacyEl("span", "pill a2a-comp-pill", t("a2a_composition.token_count", { count: tokenCount }));
+        tokPill.id = "a2aTokenCountPill";
+        metaRow.appendChild(tokPill);
+      }
+      a2aWrap.appendChild(metaRow);
+
+      const skillsRow = makePrivacyEl("div", "a2a-comp-skills");
+      skillsRow.appendChild(makePrivacyEl("span", "a2a-comp-label", `${t("a2a_composition.skills_label")}:`));
+      const skills = Array.isArray(ac.skills) ? ac.skills : [];
+      if (skills.length === 0) {
+        skillsRow.appendChild(makePrivacyEl("span", "a2a-comp-muted", t("a2a_composition.no_skills")));
+      } else {
+        skills.forEach((sk) => {
+          const skId = (sk && typeof sk === "object") ? String(sk.id || sk.name || "") : String(sk || "");
+          if (!skId) return;
+          const skPill = makePrivacyEl("span", "pill pill-mono a2a-comp-mono", skId);
+          skPill.setAttribute("dir", "ltr");
+          if (sk && typeof sk === "object" && sk.description) {
+            skPill.title = String(sk.description);
+          }
+          skillsRow.appendChild(skPill);
+        });
+      }
+      a2aWrap.appendChild(skillsRow);
+
+      const cliRow = makePrivacyEl("div", "a2a-comp-cli-row");
+      cliRow.appendChild(makePrivacyEl("span", "a2a-comp-label", t("a2a_composition.cli_serve_label")));
+      const serveCode = makePrivacyEl("code", "a2a-comp-code", "cns a2a serve --profile readonly");
+      serveCode.setAttribute("dir", "ltr");
+      cliRow.appendChild(serveCode);
+      a2aWrap.appendChild(cliRow);
+    }
+    card.appendChild(a2aWrap);
+
+    // --- Section B: Multi-Lab Model Composition ---
+    const compWrap = makePrivacyEl("div", "a2a-comp-section");
+    compWrap.id = "settingsModelCompositionSection";
+    compWrap.appendChild(makePrivacyEl("h4", "a2a-comp-subheading", t("a2a_composition.comp_heading")));
+
+    const comp = data.composition || {};
+    if (!comp.available) {
+      compWrap.appendChild(makePrivacyEl("div", "a2a-comp-empty", t("a2a_composition.comp_unavailable")));
+      card.appendChild(compWrap);
+      hostEl.appendChild(card);
+      return;
+    }
+
+    if (comp.error) {
+      const compErr = makePrivacyEl("div", "a2a-comp-error", String(comp.error));
+      compErr.setAttribute("role", "alert");
+      compWrap.appendChild(compErr);
+    }
+
+    const plan = comp.plan || null;
+    const presetsMap = (comp.presets && typeof comp.presets === "object") ? comp.presets : {};
+    const presetKeys = Object.keys(presetsMap);
+    const orderedPresets = presetKeys.length > 0
+      ? presetKeys
+      : ["balanced_multi_lab", "budget_guarded", "high_assurance_cross_lab"];
+    const activePreset = (plan && plan.preset) ? String(plan.preset) : orderedPresets[0];
+    const selectedPreset = orderedPresets.includes(state.a2aCompositionSelectedPreset)
+      ? state.a2aCompositionSelectedPreset
+      : activePreset;
+
+    if (plan) {
+      const badges = makePrivacyEl("div", "a2a-comp-badges");
+      const crossOk = Boolean(plan.cross_lab_verified);
+      const implLab = String(plan.implement_lab || "—");
+      const verLab = String(plan.blind_verify_lab || "—");
+      const crossPill = makePrivacyEl(
+        "span",
+        crossOk ? "pill a2a-comp-badge-ok" : "pill a2a-comp-badge-warn",
+        crossOk
+          ? t("a2a_composition.cross_lab_ok", { impl: implLab, verify: verLab })
+          : t("a2a_composition.cross_lab_fail"),
+      );
+      crossPill.id = "a2aCrossLabBadge";
+      badges.appendChild(crossPill);
+
+      const egressPill = makePrivacyEl("span", "pill a2a-comp-pill", "");
+      egressPill.id = "a2aEgressPolicyBadge";
+      egressPill.appendChild(makePrivacyEl("span", "", `${t("a2a_composition.egress_label")}: `));
+      egressPill.appendChild(makePrivacyEl("span", "", getA2aEgressLabel(String(plan.egress_policy || "standard"))));
+      badges.appendChild(egressPill);
+
+      const presetPill = makePrivacyEl("span", "pill a2a-comp-pill", t("a2a_composition.preset_active", { preset: getA2aPresetLabel(activePreset) }));
+      badges.appendChild(presetPill);
+      if (plan.configured === false) {
+        badges.appendChild(makePrivacyEl("span", "pill a2a-comp-pill", t("a2a_composition.preset_default_badge")));
+      }
+      compWrap.appendChild(badges);
+
+      const stepOrder = ["triage_and_format", "plan_and_architect", "implement", "blind_verify"];
+      const stepsObj = (plan.steps && typeof plan.steps === "object") ? plan.steps : {};
+      const tableWrap = makePrivacyEl("div", "a2a-comp-table-wrap");
+      const table = makePrivacyEl("table", "a2a-comp-table");
+      const thead = document.createElement("thead");
+      const hRow = document.createElement("tr");
+      [
+        t("a2a_composition.step_col_class"),
+        t("a2a_composition.step_col_provider"),
+        t("a2a_composition.step_col_model"),
+        t("a2a_composition.step_col_lab"),
+        t("a2a_composition.step_col_tier"),
+      ].forEach((hdr) => {
+        hRow.appendChild(makePrivacyEl("th", "", hdr));
+      });
+      thead.appendChild(hRow);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+      stepOrder.forEach((stepKey) => {
+        const s = stepsObj[stepKey] || {};
+        const tr = document.createElement("tr");
+        tr.setAttribute("data-step-class", stepKey);
+        tr.appendChild(makePrivacyEl("td", "a2a-comp-step-name", getA2aStepClassLabel(stepKey)));
+
+        const provTd = document.createElement("td");
+        const provCode = makePrivacyEl("span", "a2a-comp-mono", String(s.provider || "—"));
+        provCode.setAttribute("dir", "ltr");
+        provTd.appendChild(provCode);
+        tr.appendChild(provTd);
+
+        const modTd = document.createElement("td");
+        const modCode = makePrivacyEl("code", "a2a-comp-code", String(s.model || "—"));
+        modCode.setAttribute("dir", "ltr");
+        modTd.appendChild(modCode);
+        tr.appendChild(modTd);
+
+        const labTd = document.createElement("td");
+        const labCode = makePrivacyEl("span", "a2a-comp-mono", String(s.lab || "—"));
+        labCode.setAttribute("dir", "ltr");
+        labTd.appendChild(labCode);
+        tr.appendChild(labTd);
+
+        tr.appendChild(makePrivacyEl("td", "", getA2aCostTierLabel(String(s.cost_tier || s.tier || "—"))));
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+      tableWrap.appendChild(table);
+      compWrap.appendChild(tableWrap);
+    }
+
+    const canMutate = canMutateA2aComposition();
+    const controls = makePrivacyEl("div", "a2a-comp-controls");
+    const selLabel = makePrivacyEl("label", "stream-settings-ctl", "");
+    selLabel.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", t("a2a_composition.preset_label")));
+    const sel = makePrivacyEl("select", "", "");
+    sel.id = "a2aCompositionPresetSelect";
+    sel.disabled = !canMutate || Boolean(state.a2aCompositionActingPreset);
+    orderedPresets.forEach((pKey) => {
+      const opt = makePrivacyEl("option", "", getA2aPresetLabel(pKey));
+      opt.value = pKey;
+      if (pKey === selectedPreset) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    sel.value = selectedPreset;
+    sel.addEventListener("change", () => {
+      state.a2aCompositionSelectedPreset = sel.value;
+      renderA2aCompositionSettingsSection(hostEl);
+    });
+    selLabel.appendChild(sel);
+    controls.appendChild(selLabel);
+
+    const applyBtn = makePrivacyEl(
+      "button",
+      "btn btn-primary btn-sm",
+      state.a2aCompositionActingPreset ? t("a2a_composition.applying") : t("a2a_composition.apply_btn"),
+    );
+    applyBtn.type = "button";
+    applyBtn.id = "a2aCompositionApplyPresetBtn";
+    applyBtn.disabled = !canMutate || Boolean(state.a2aCompositionActingPreset);
+    applyBtn.addEventListener("click", () => {
+      void applyA2aCompositionPreset(sel.value);
+    });
+    controls.appendChild(applyBtn);
+
+    if (state.a2aCompositionStatusMsg) {
+      const stEl = makePrivacyEl(
+        "span",
+        `privacy-status-msg${state.a2aCompositionStatusKind ? ` is-${state.a2aCompositionStatusKind}` : ""}`,
+        state.a2aCompositionStatusMsg,
+      );
+      stEl.id = "a2aCompositionStatusMsg";
+      stEl.setAttribute("aria-live", "polite");
+      controls.appendChild(stEl);
+    }
+    compWrap.appendChild(controls);
+
+    if (!canMutate) {
+      const roRow = makePrivacyEl("div", "a2a-comp-cli-row a2a-comp-ro-hint");
+      roRow.id = "a2aCompositionReadonlyHint";
+      roRow.appendChild(makePrivacyEl("span", "a2a-comp-label", t("a2a_composition.readonly_cli_hint")));
+      const presetCode = makePrivacyEl("code", "a2a-comp-code", `cns models preset apply ${selectedPreset}`);
+      presetCode.setAttribute("dir", "ltr");
+      roRow.appendChild(presetCode);
+      compWrap.appendChild(roRow);
+    }
+
+    card.appendChild(compWrap);
+    hostEl.appendChild(card);
+  }
+  // --- /Settings: A2A Bridge & Model Composition ---
+
   async function openSettingsModal() {
     const rawOpts = arguments.length > 0 ? arguments[0] : undefined;
     const options = rawOpts && typeof rawOpts === "object" ? rawOpts : {};
@@ -30655,6 +31115,13 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       }
     } else {
       state.cloudStatusData = null;
+    }
+    if (isLivePrivacyApiAvailable()) {
+      if (!options.preserveOpen || !state.a2aCompositionData) {
+        await fetchA2aComposition(false);
+      }
+    } else {
+      state.a2aCompositionData = null;
     }
 
     state.activeInspectorUid = "__settings__";
@@ -30930,6 +31397,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       </div>
       <div id="settingsModelsPanel" class="settings-models-panel settings-tab-panel" ${activeTab === "models" ? "" : "hidden"}>
         ${aiSectionHtml}
+        <div id="settingsA2aCompositionMount"></div>
       </div>
     `;
 
@@ -30984,6 +31452,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const cloudAgentsHost = document.getElementById("settingsCloudAgentsMount");
     if (cloudAgentsHost) {
       renderCloudAgentsSettingsSection(cloudAgentsHost);
+    }
+    const a2aCompositionHost = document.getElementById("settingsA2aCompositionMount");
+    if (a2aCompositionHost) {
+      renderA2aCompositionSettingsSection(a2aCompositionHost);
     }
     const privacyPanelHost = document.getElementById("settingsPrivacyPanel");
     if (privacyPanelHost) {
