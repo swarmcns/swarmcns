@@ -185,10 +185,26 @@ def test_en_catalog_parity_with_index_html_and_app_js() -> None:
 
     html_keys = set(re.findall(r'data-i18n(?:-[a-z-]+)?="([^"]+)"', html_text))
     js_keys = set(re.findall(r'\b(?:t|_tHebbian|_tProgressive)\(\s*"([^"]+)"', js_text))
-    used_keys = html_keys | js_keys
+    lens_keys: set[str] = set()
+    for lens_name, block_name in (
+        ("lens_lean.js", "DEFAULT_I18N"),
+        ("lens_exp_dialectic.js", "FALLBACK_I18N"),
+    ):
+        lens_text = (ASSETS_DIR / lens_name).read_text(encoding="utf-8")
+        m_block = re.search(rf"var {block_name} = Object\.freeze\((\{{.*?\n  \}})\);", lens_text, re.S)
+        assert m_block is not None, f"Missing {block_name} in {lens_name}"
+        raw_block = re.sub(r"/\*.*?\*/", "", m_block.group(1), flags=re.S)
+        raw_block = re.sub(r",\s*\}", "}", raw_block)
+        lens_dict = json.loads(raw_block)
+        lens_keys |= {k for k in lens_dict if k.startswith("mission.")}
+        lens_keys |= {
+            k for k in re.findall(r'\b(?:tr|localize)\([^)]*?"(mission\.[^"]+)"', lens_text)
+            if not k.endswith("_")
+        }
+    used_keys = html_keys | js_keys | lens_keys
 
     missing = sorted(used_keys - en_keys)
-    assert missing == [], f"Keys referenced in index.html/app.js missing from en.json: {missing}"
+    assert missing == [], f"Keys referenced in UI assets missing from en.json: {missing}"
 
     orphan_candidates = sorted(en_keys - used_keys)
     unexpected_orphans = [

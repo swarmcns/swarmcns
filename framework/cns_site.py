@@ -992,6 +992,8 @@ def _resolve_i18n_catalog_path(locale_code: str) -> Path | None:
 _STATIC_ASSET_ALLOWLIST: dict[str, tuple[str, str]] = {
     "app.js": ("app.js", "application/javascript; charset=utf-8"),
     "cns-lens-widget.js": ("cns-lens-widget.js", "application/javascript; charset=utf-8"),
+    "lens_lean.js": ("lens_lean.js", "application/javascript; charset=utf-8"),
+    "lens_exp_dialectic.js": ("lens_exp_dialectic.js", "application/javascript; charset=utf-8"),
     "styles.css": ("styles.css", "text/css; charset=utf-8"),
 }
 
@@ -3156,9 +3158,13 @@ def render_site_html(
         en_catalog_json = en_entry["raw"].decode("utf-8") if en_entry is not None else "{}"
         css_entry = _load_static_asset_entry("styles.css")
         lens_js_entry = _load_static_asset_entry("cns-lens-widget.js")
+        lens_lean_entry = _load_static_asset_entry("lens_lean.js")
+        lens_ed_entry = _load_static_asset_entry("lens_exp_dialectic.js")
         js_entry = _load_static_asset_entry("app.js")
         css_ver = css_entry["sha12"] if css_entry is not None else "0"
         lens_js_ver = lens_js_entry["sha12"] if lens_js_entry is not None else "0"
+        lens_lean_ver = lens_lean_entry["sha12"] if lens_lean_entry is not None else "0"
+        lens_ed_ver = lens_ed_entry["sha12"] if lens_ed_entry is not None else "0"
         js_ver = js_entry["sha12"] if js_entry is not None else "0"
         runtime_cfg["app_shell"] = True
         runtime_cfg["overview_api"] = overview_api_url or f"{prefix}/overview.json"
@@ -3182,13 +3188,25 @@ def render_site_html(
         rendered = rendered.replace("__EOS_I18N_BUNDLES_JSON__", "null")
         rendered = rendered.replace(
             "<script>__EOS_INLINE_JS__</script>",
-            f'<script>window.__CNS_APP_SHELL__ = true;</script>\n  <script src="/assets/cns-lens-widget.js?v={lens_js_ver}" defer></script>\n  <script src="/assets/app.js?v={js_ver}" defer></script>',
+            (
+                f'<script>window.__CNS_APP_SHELL__ = true;</script>\n'
+                f'  <script src="/assets/cns-lens-widget.js?v={lens_js_ver}" defer></script>\n'
+                f'  <script src="/assets/lens_lean.js?v={lens_lean_ver}" defer></script>\n'
+                f'  <script src="/assets/lens_exp_dialectic.js?v={lens_ed_ver}" defer></script>\n'
+                f'  <script src="/assets/app.js?v={js_ver}" defer></script>'
+            ),
         )
         return rendered
 
     css = (ASSETS_DIR / "styles.css").read_text(encoding="utf-8")
     lens_js_entry = _load_static_asset_entry("cns-lens-widget.js")
-    lens_js = lens_js_entry["raw"].decode("utf-8") if lens_js_entry is not None else ""
+    lens_lean_entry = _load_static_asset_entry("lens_lean.js")
+    lens_ed_entry = _load_static_asset_entry("lens_exp_dialectic.js")
+    lens_js_parts = [
+        entry["raw"].decode("utf-8")
+        for entry in (lens_js_entry, lens_lean_entry, lens_ed_entry)
+        if entry is not None
+    ]
     js = (ASSETS_DIR / "app.js").read_text(encoding="utf-8")
     en_catalog = _load_i18n_catalog("en") or {}
     i18n_bundles = _load_all_i18n_bundles(locales_meta) if not is_live else None
@@ -3204,7 +3222,7 @@ def render_site_html(
         "__EOS_I18N_BUNDLES_JSON__",
         _safe_json_for_script(i18n_bundles, compact=True) if i18n_bundles is not None else "null",
     )
-    rendered = rendered.replace("__EOS_INLINE_JS__", f"{lens_js}\n{js}" if lens_js else js)
+    rendered = rendered.replace("__EOS_INLINE_JS__", "\n".join([*lens_js_parts, js]) if lens_js_parts else js)
     return rendered
 
 
@@ -16390,7 +16408,16 @@ def create_live_server(
             h = hashlib.sha256()
             h.update(f"gen={req_gen};".encode("utf-8"))
             # Include UI asset mtimes/sizes so live asset edits bust HTML cache immediately
-            for asset_rel in ("index.html", "styles.css", "cns-lens-widget.js", "app.js", "i18n/en.json", "i18n/locales.json"):
+            for asset_rel in (
+                "index.html",
+                "styles.css",
+                "cns-lens-widget.js",
+                "lens_lean.js",
+                "lens_exp_dialectic.js",
+                "app.js",
+                "i18n/en.json",
+                "i18n/locales.json",
+            ):
                 ap = ASSETS_DIR / asset_rel
                 try:
                     st = ap.stat()
