@@ -13793,7 +13793,9 @@ _FLEET_VALID_SCOPES: frozenset[str] = frozenset({"global", "domain", "pod"})
 _FLEET_VALID_ACTIONS: frozenset[str] = frozenset(
     {"pause", "resume", "throttle", "kill_switch_trigger", "kill_switch_clear"}
 )
-_FLEET_CONFIRM_REQUIRED_ACTIONS: frozenset[str] = frozenset({"resume", "kill_switch_clear"})
+_FLEET_CONFIRM_REQUIRED_ACTIONS: frozenset[str] = frozenset(
+    {"resume", "kill_switch_trigger", "kill_switch_clear"}
+)
 _FLEET_REASON_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{2,64}$")
 
 
@@ -13824,15 +13826,111 @@ def _fleet_read_json_doc(repo_root: Path, path: Path, default: dict[str, Any]) -
 def _fleet_default_control_doc() -> dict[str, Any]:
     return {
         "version": 1,
+        "epoch": 0,
+        "kill_switch_active": False,
+        "kill_switch": None,
         "global": {
+            "state": "active",
             "paused": False,
             "kill_switch": False,
+            "throttled": False,
             "throttle_factor": 1.0,
         },
         "domains": {},
         "pods": {},
+        "audit_trail": [],
         "audit": [],
     }
+
+
+def _normalize_fleet_ctrl_entry(entry: Any) -> dict[str, Any]:
+    out = dict(entry) if isinstance(entry, dict) else {}
+    raw_st = str(out.get("state") or "").strip().lower()
+    ks = bool(out.get("kill_switch")) or raw_st == "killed"
+    paused = bool(out.get("paused")) or ks or raw_st == "paused"
+    tf_raw = out.get("throttle_factor")
+    try:
+        tf = float(tf_raw) if tf_raw is not None else 1.0
+    except (TypeError, ValueError):
+        tf = 1.0
+    throttled = bool(out.get("throttled")) or raw_st == "throttled" or (not paused and not ks and tf < 1.0)
+    if ks:
+        eff_st = "killed"
+    elif paused:
+        eff_st = "paused"
+    elif throttled:
+        eff_st = "throttled"
+    else:
+        eff_st = "active"
+    out["state"] = eff_st
+    out["kill_switch"] = ks
+    out["paused"] = paused
+    out["throttled"] = throttled
+    out["throttle_factor"] = tf
+    return out
+
+
+def _fleet_visibility_sets(repo_root: Path, viewer: Any) -> tuple[set[str], set[str]]:
+    """Return ``(hidden_pod_ids, visible_domains)`` from ``pods.json`` for ``viewer``."""
+    fleet_dir = cns_board.board_dir(repo_root) / "fleet"
+    pods_doc = _fleet_read_json_doc(repo_root, fleet_dir / "pods.json", {"version": 1, "pods": {}})
+    raw_pods = pods_doc.get("pods")
+    pod_iter = list(raw_pods.values()) if isinstance(raw_pods, dict) else (list(raw_pods) if isinstance(raw_pods, list) else [])
+    hidden_pod_ids: set[str] = set()
+    visible_domains: set[str] = set()
+    for rec in pod_iter:
+        if not isinstance(rec, dict):
+            continue
+        pid = str(rec.get("pod_id") or "").strip()
+        sc_val = str(rec.get("scope_id") or "public").strip() or "public"
+        if viewer is not None and not viewer.can_see(sc_val):
+            if pid:
+                hidden_pod_ids.add(pid)
+            continue
+        visible_domains.add(str(rec.get("domain") or "default").strip() or "default")
+    return hidden_pod_ids, visible_domains
+
+
+def _filter_fleet_control_for_viewer(
+    repo_root: Path,
+    fleet_res: dict[str, Any],
+    viewer: Any,
+) -> dict[str, Any]:
+    """Defense-in-depth PRIV-06 filtering of ``control.pods``, ``control.domains``, and ``audit_trail``."""
+    if viewer is None or not isinstance(fleet_res, dict):
+        return fleet_res
+    ctrl = fleet_res.get("control")
+    if not isinstance(ctrl, dict):
+        return fleet_res
+    hidden_pod_ids, visible_domains = _fleet_visibility_sets(repo_root, viewer)
+    ctrl_out = dict(ctrl)
+    if isinstance(ctrl.get("pods"), dict):
+        ctrl_out["pods"] = {
+            str(k): _normalize_fleet_ctrl_entry(v)
+            for k, v in ctrl["pods"].items()
+            if isinstance(v, dict)
+            and str(k) not in hidden_pod_ids
+            and viewer.can_see(str(v.get("scope_id") or "public").strip() or "public")
+        }
+    if isinstance(ctrl.get("domains"), dict):
+        ctrl_out["domains"] = {
+            str(k): _normalize_fleet_ctrl_entry(v)
+            for k, v in ctrl["domains"].items()
+            if isinstance(v, dict)
+            and viewer.can_see(str(v.get("scope_id") or "public").strip() or "public")
+            and (not hidden_pod_ids or str(k) in visible_domains)
+        }
+    if isinstance(ctrl.get("audit_trail"), list):
+        ctrl_out["audit_trail"] = [
+            dict(entry)
+            for entry in ctrl["audit_trail"]
+            if isinstance(entry, dict)
+            and str(entry.get("target_id") or "") not in hidden_pod_ids
+            and viewer.can_see(str(entry.get("scope_id") or "public").strip() or "public")
+        ]
+    res_out = dict(fleet_res)
+    res_out["control"] = ctrl_out
+    return res_out
 
 
 def _fleet_list_pods_fallback(
@@ -13848,6 +13946,8 @@ def _fleet_list_pods_fallback(
 
     raw_pods = pods_doc.get("pods")
     pod_items: list[dict[str, Any]] = []
+    hidden_pod_ids: set[str] = set()
+    visible_domains: set[str] = set()
     if isinstance(raw_pods, dict):
         pod_iter = list(raw_pods.values())
     elif isinstance(raw_pods, list):
@@ -13855,14 +13955,79 @@ def _fleet_list_pods_fallback(
     else:
         pod_iter = []
 
+    g_ctrl = _normalize_fleet_ctrl_entry(ctrl_doc.get("global"))
+    kill_switch_active = bool(ctrl_doc.get("kill_switch_active") or g_ctrl["kill_switch"])
+    if kill_switch_active:
+        g_ctrl["kill_switch"] = True
+        g_ctrl["paused"] = True
+        g_ctrl["state"] = "killed"
+
+    raw_ctrl_domains = ctrl_doc.get("domains") if isinstance(ctrl_doc.get("domains"), dict) else {}
+    raw_ctrl_pods = ctrl_doc.get("pods") if isinstance(ctrl_doc.get("pods"), dict) else {}
+
     for rec in pod_iter:
         if not isinstance(rec, dict):
             continue
+        pid = str(rec.get("pod_id") or "").strip()
         sc_val = str(rec.get("scope_id") or "public").strip() or "public"
         if viewer is not None and not viewer.can_see(sc_val):
+            if pid:
+                hidden_pod_ids.add(pid)
             continue
-        pod_items.append(dict(rec))
+        dom = str(rec.get("domain") or "default").strip() or "default"
+        visible_domains.add(dom)
+        merged = dict(rec)
+        merged["scope_id"] = sc_val
+        p_norm = _normalize_fleet_ctrl_entry(raw_ctrl_pods.get(pid))
+        d_norm = _normalize_fleet_ctrl_entry(raw_ctrl_domains.get(dom))
+        if kill_switch_active or d_norm["kill_switch"] or p_norm["kill_switch"]:
+            merged["effective_state"] = "killed"
+            merged["throttle_factor"] = 0.0
+            merged["control_source"] = "global" if kill_switch_active else ("domain" if d_norm["kill_switch"] else "pod")
+        elif g_ctrl["paused"] or d_norm["paused"] or p_norm["paused"]:
+            merged["effective_state"] = "paused"
+            merged["throttle_factor"] = 0.0
+            merged["control_source"] = "global" if g_ctrl["paused"] else ("domain" if d_norm["paused"] else "pod")
+        elif g_ctrl["throttled"] or d_norm["throttled"] or p_norm["throttled"]:
+            merged["effective_state"] = "throttled"
+            merged["throttle_factor"] = min(g_ctrl["throttle_factor"], d_norm["throttle_factor"], p_norm["throttle_factor"])
+            merged["control_source"] = "pod" if p_norm["throttled"] else ("domain" if d_norm["throttled"] else "global")
+        else:
+            merged["effective_state"] = "active"
+            merged["throttle_factor"] = 1.0
+            merged["control_source"] = "none"
+        pod_items.append(merged)
     pod_items.sort(key=lambda p: (str(p.get("domain") or "default"), str(p.get("pod_id") or "")))
+
+    vis_ctrl_pods = {
+        str(k): _normalize_fleet_ctrl_entry(v)
+        for k, v in raw_ctrl_pods.items()
+        if isinstance(v, dict)
+        and str(k) not in hidden_pod_ids
+        and (viewer is None or viewer.can_see(str(v.get("scope_id") or "public").strip() or "public"))
+    }
+    vis_ctrl_domains = {
+        str(k): _normalize_fleet_ctrl_entry(v)
+        for k, v in raw_ctrl_domains.items()
+        if isinstance(v, dict)
+        and (viewer is None or viewer.can_see(str(v.get("scope_id") or "public").strip() or "public"))
+        and (viewer is None or not hidden_pod_ids or str(k) in visible_domains)
+    }
+    raw_audit = ctrl_doc.get("audit_trail") if isinstance(ctrl_doc.get("audit_trail"), list) else (
+        ctrl_doc.get("audit") if isinstance(ctrl_doc.get("audit"), list) else []
+    )
+    vis_audit = [
+        dict(entry)
+        for entry in raw_audit
+        if isinstance(entry, dict)
+        and (
+            viewer is None
+            or (
+                str(entry.get("target_id") or "") not in hidden_pod_ids
+                and viewer.can_see(str(entry.get("scope_id") or "public").strip() or "public")
+            )
+        )
+    ]
 
     enabled = storage_mode == "federated_refs" or len(pod_items) > 0
     total_agents = sum(max(0, int(p.get("active_agents") or 0)) for p in pod_items)
@@ -13873,17 +14038,15 @@ def _fleet_list_pods_fallback(
         if isinstance(p.get("mirror_health"), dict) and not bool(p["mirror_health"].get("healthy", True))
     )
     paused_scopes = 0
-    g_ctrl = ctrl_doc.get("global") if isinstance(ctrl_doc.get("global"), dict) else {}
-    if g_ctrl.get("paused") or g_ctrl.get("kill_switch"):
+    if kill_switch_active or g_ctrl["paused"]:
         paused_scopes += 1
-    for bucket in ("domains", "pods"):
-        b_map = ctrl_doc.get(bucket)
-        if isinstance(b_map, dict):
-            for entry in b_map.values():
-                if isinstance(entry, dict) and (entry.get("paused") or entry.get("kill_switch")):
-                    paused_scopes += 1
+    for b_map in (vis_ctrl_domains, vis_ctrl_pods):
+        for entry in b_map.values():
+            if entry["paused"] or entry["kill_switch"]:
+                paused_scopes += 1
 
     return {
+        "ok": True,
         "enabled": enabled,
         "storage_mode": storage_mode,
         "pods": pod_items,
@@ -13895,9 +14058,14 @@ def _fleet_list_pods_fallback(
             "paused_scopes": paused_scopes,
         },
         "control": {
-            "global": dict(g_ctrl),
-            "domains": dict(ctrl_doc.get("domains") or {}) if isinstance(ctrl_doc.get("domains"), dict) else {},
-            "pods": dict(ctrl_doc.get("pods") or {}) if isinstance(ctrl_doc.get("pods"), dict) else {},
+            "epoch": int(ctrl_doc.get("epoch") or 0),
+            "kill_switch_active": kill_switch_active,
+            "kill_switch": ctrl_doc.get("kill_switch"),
+            "global": g_ctrl,
+            "domains": vis_ctrl_domains,
+            "pods": vis_ctrl_pods,
+            "audit_trail": vis_audit[-50:],
+            "updated_at": ctrl_doc.get("updated_at"),
         },
     }
 
@@ -13912,50 +14080,118 @@ def _fleet_control_fallback(
     reason_code: str,
     reason: str,
     throttle_factor: float | None = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     fleet_dir = cns_board.board_dir(repo_root) / "fleet"
+    pods_doc = _fleet_read_json_doc(repo_root, fleet_dir / "pods.json", {"version": 1, "pods": {}})
     ctrl_path = fleet_dir / "control.json"
     ctrl_doc = _fleet_read_json_doc(repo_root, ctrl_path, _fleet_default_control_doc())
     for k in ("global", "domains", "pods"):
         if not isinstance(ctrl_doc.get(k), dict):
-            ctrl_doc[k] = {} if k != "global" else {"paused": False, "kill_switch": False, "throttle_factor": 1.0}
+            ctrl_doc[k] = {} if k != "global" else {
+                "state": "active",
+                "paused": False,
+                "kill_switch": False,
+                "throttled": False,
+                "throttle_factor": 1.0,
+            }
+    if not isinstance(ctrl_doc.get("audit_trail"), list):
+        ctrl_doc["audit_trail"] = list(ctrl_doc.get("audit") or []) if isinstance(ctrl_doc.get("audit"), list) else []
     if not isinstance(ctrl_doc.get("audit"), list):
-        ctrl_doc["audit"] = []
+        ctrl_doc["audit"] = list(ctrl_doc["audit_trail"])
+
+    target_scope_id = "public"
+    raw_pods = pods_doc.get("pods") if isinstance(pods_doc.get("pods"), dict) else {}
+    if scope == "pod":
+        existing_pod = raw_pods.get(target_id) if isinstance(raw_pods.get(target_id), dict) else None
+        existing_ctrl_pod = ctrl_doc["pods"].get(target_id) if isinstance(ctrl_doc["pods"].get(target_id), dict) else None
+        if existing_pod is not None:
+            target_scope_id = str(existing_pod.get("scope_id") or "public").strip() or "public"
+        elif existing_ctrl_pod is not None:
+            target_scope_id = str(existing_ctrl_pod.get("scope_id") or "public").strip() or "public"
+        if viewer is not None and not viewer.can_see(target_scope_id):
+            raise PermissionError(f"Viewer cannot control pod {target_id!r} in scope {target_scope_id!r}")
+    elif scope == "domain":
+        dom_scopes = {
+            str(p.get("scope_id") or "public").strip() or "public"
+            for p in raw_pods.values()
+            if isinstance(p, dict) and str(p.get("domain") or "default").strip() == target_id
+        }
+        if viewer is not None and any(not viewer.can_see(sc) for sc in dom_scopes):
+            raise PermissionError(f"Viewer cannot control domain {target_id!r} containing restricted pods")
+        if dom_scopes and all(sc != "public" for sc in dom_scopes):
+            target_scope_id = sorted(dom_scopes)[0]
 
     if scope == "global":
-        target_state = ctrl_doc["global"]
+        target_state = _normalize_fleet_ctrl_entry(ctrl_doc["global"])
     elif scope == "domain":
-        target_state = dict(ctrl_doc["domains"].get(target_id) or {"paused": False, "kill_switch": False, "throttle_factor": 1.0})
+        target_state = _normalize_fleet_ctrl_entry(ctrl_doc["domains"].get(target_id))
     else:
-        target_state = dict(ctrl_doc["pods"].get(target_id) or {"paused": False, "kill_switch": False, "throttle_factor": 1.0})
+        target_state = _normalize_fleet_ctrl_entry(ctrl_doc["pods"].get(target_id))
+
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    new_epoch = int(ctrl_doc.get("epoch") or 0) + 1
+    ctrl_doc["epoch"] = new_epoch
 
     if action == "pause":
         target_state["paused"] = True
+        target_state["throttled"] = False
+        target_state["state"] = "killed" if target_state["kill_switch"] else "paused"
     elif action == "resume":
         target_state["paused"] = False
+        target_state["throttled"] = False
         target_state["throttle_factor"] = 1.0
+        target_state["state"] = "killed" if target_state["kill_switch"] else "active"
     elif action == "throttle":
         eff_factor = 0.5 if throttle_factor is None else float(throttle_factor)
         target_state["throttle_factor"] = round(eff_factor, 4)
+        target_state["throttled"] = True
+        if not target_state["paused"] and not target_state["kill_switch"]:
+            target_state["state"] = "throttled"
     elif action == "kill_switch_trigger":
         target_state["kill_switch"] = True
         target_state["paused"] = True
+        target_state["throttled"] = False
+        target_state["throttle_factor"] = 0.0
+        target_state["state"] = "killed"
+        if scope == "global":
+            ctrl_doc["kill_switch_active"] = True
+            ctrl_doc["kill_switch"] = {
+                "triggered_by": actor,
+                "triggered_at": now_iso,
+                "reason_code": reason_code,
+                "reason": reason,
+            }
     elif action == "kill_switch_clear":
         target_state["kill_switch"] = False
         target_state["paused"] = False
+        target_state["throttled"] = False
+        target_state["throttle_factor"] = 1.0
+        target_state["state"] = "active"
+        if scope == "global":
+            ctrl_doc["kill_switch_active"] = False
+            ctrl_doc["kill_switch"] = {
+                "cleared_by": actor,
+                "cleared_at": now_iso,
+                "reason_code": reason_code,
+                "reason": reason,
+            }
 
-    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    target_state["scope_id"] = target_scope_id
     target_state["updated_at"] = now_iso
     target_state["updated_by"] = actor
     target_state["reason_code"] = reason_code
     target_state["reason"] = reason
 
-    if scope == "domain":
+    if scope == "global":
+        ctrl_doc["global"] = target_state
+    elif scope == "domain":
         ctrl_doc["domains"][target_id] = target_state
-    elif scope == "pod":
+    else:
         ctrl_doc["pods"][target_id] = target_state
 
     audit_entry = {
+        "epoch": new_epoch,
         "scope": scope,
         "target_id": target_id or "global",
         "action": action,
@@ -13963,16 +14199,28 @@ def _fleet_control_fallback(
         "reason_code": reason_code,
         "reason": reason,
         "throttle_factor": target_state.get("throttle_factor"),
+        "scope_id": target_scope_id,
         "at": now_iso,
+        "ts": now_iso,
     }
-    ctrl_doc["audit"].append(audit_entry)
-    ctrl_doc["audit"] = ctrl_doc["audit"][-200:]
+    ctrl_doc["audit_trail"].append(audit_entry)
+    ctrl_doc["audit_trail"] = ctrl_doc["audit_trail"][-200:]
+    ctrl_doc["audit"] = list(ctrl_doc["audit_trail"])
     ctrl_doc["updated_at"] = now_iso
+    backing_scope = (
+        "local_private"
+        if any(
+            str(e.get("scope_id") or "public") != "public"
+            for e in ctrl_doc["audit_trail"]
+            if isinstance(e, dict)
+        )
+        else "public"
+    )
     cns_board._spi_write_json(
         repo_root,
         ctrl_path,
         ctrl_doc,
-        scope_id="public",
+        scope_id=backing_scope,
         indent=2,
         mode=0o600,
     )
@@ -13981,8 +14229,17 @@ def _fleet_control_fallback(
         "scope": scope,
         "target_id": target_id or "global",
         "action": action,
-        "state": target_state,
+        "epoch": new_epoch,
+        "kill_switch_active": bool(ctrl_doc.get("kill_switch_active")),
+        "state": dict(target_state),
         "audit_entry": audit_entry,
+        "control": {
+            "epoch": new_epoch,
+            "kill_switch_active": bool(ctrl_doc.get("kill_switch_active")),
+            "global": _normalize_fleet_ctrl_entry(ctrl_doc["global"]),
+            "domains": {k: _normalize_fleet_ctrl_entry(v) for k, v in ctrl_doc["domains"].items() if isinstance(v, dict)},
+            "pods": {k: _normalize_fleet_ctrl_entry(v) for k, v in ctrl_doc["pods"].items() if isinstance(v, dict)},
+        },
     }
 
 
@@ -19529,6 +19786,7 @@ def create_live_server(
                             and not bool(p["mirror_health"].get("healthy", True))
                         )
                         fleet_res["summary"] = summary
+                fleet_res = _filter_fleet_control_for_viewer(ctx.repo_root, fleet_res, req_viewer)
                 self._send_json(
                     200,
                     {
@@ -25342,7 +25600,7 @@ def create_live_server(
                             "target_id": fl_target,
                             "reason_code": fl_reason_code,
                             "reason": fl_reason,
-                            "confirm_token": fl_confirm or (f"csrf-leader:{actor_handle_fl}" if fl_action == "kill_switch_trigger" else ""),
+                            "confirm_token": fl_confirm,
                             "viewer": req_viewer_fl,
                         }
                         if fc_has_tf and fl_throttle is not None:
@@ -25355,16 +25613,22 @@ def create_live_server(
                         self._send_json(400, {"ok": False, "error": "invalid_fleet_control", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                         return
                 if fl_res is None:
-                    fl_res = _fleet_control_fallback(
-                        ctx.repo_root,
-                        scope=fl_scope,
-                        action=fl_action,
-                        actor=actor_handle_fl,
-                        target_id=fl_target,
-                        reason_code=fl_reason_code,
-                        reason=fl_reason,
-                        throttle_factor=fl_throttle,
-                    )
+                    try:
+                        fl_res = _fleet_control_fallback(
+                            ctx.repo_root,
+                            scope=fl_scope,
+                            action=fl_action,
+                            actor=actor_handle_fl,
+                            target_id=fl_target,
+                            reason_code=fl_reason_code,
+                            reason=fl_reason,
+                            throttle_factor=fl_throttle,
+                            viewer=req_viewer_fl,
+                        )
+                    except PermissionError as exc:
+                        self._send_json(403, {"ok": False, "error": "forbidden_actor", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                fl_res = _filter_fleet_control_for_viewer(ctx.repo_root, fl_res, req_viewer_fl)
                 ctx.invalidate_cache()
                 self._send_json(
                     200,

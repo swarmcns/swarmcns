@@ -699,6 +699,8 @@ def test_fleet_control_api_security_rbac_and_validation(
         {"scope": "global", "action": "pause", "reason_code": "ops_check", "reason": "no"},
         {"scope": "global", "action": "throttle", "throttle_factor": 1.5, "reason_code": "ops_check", "reason": "too high"},
         {"scope": "global", "action": "resume", "reason_code": "ops_check", "reason": "missing confirm"},
+        {"scope": "global", "action": "kill_switch_trigger", "reason_code": "incident", "reason": "missing confirm"},
+        {"scope": "pod", "action": "kill_switch_trigger", "target_id": "pod-1", "confirm_token": "wrong", "reason_code": "incident", "reason": "wrong confirm"},
         {"scope": "pod", "action": "kill_switch_clear", "target_id": "pod-1", "confirm_token": "wrong", "reason_code": "ops_check", "reason": "wrong confirm"},
     ):
         st_bad, _d, _h = _dispatch(lead_srv, "POST", "/api/fleet/control", body_json=bad_body, csrf=True)
@@ -728,7 +730,7 @@ def test_fleet_control_api_security_rbac_and_validation(
         lead_srv,
         "POST",
         "/api/fleet/control",
-        body_json={"scope": "global", "action": "kill_switch_trigger", "reason_code": "incident", "reason": "Emergency fleet halt"},
+        body_json={"scope": "global", "action": "kill_switch_trigger", "confirm_token": "global", "reason_code": "incident", "reason": "Emergency fleet halt"},
         csrf=True,
     )
     assert st_k == 200 and d_k["state"]["kill_switch"] is True and d_k["state"]["paused"] is True
@@ -768,6 +770,7 @@ assert.strictEqual(app.shouldRenderFleetHeatmap({ enabled: true, pods: [] }), tr
 
 const nowSec = Math.floor(Date.now() / 1000);
 assert.ok(app.formatFleetHeartbeatAge({ last_heartbeat_epoch: nowSec - 12 }).includes("s"));
+assert.ok(app.formatFleetHeartbeatAge({ heartbeat_epoch: nowSec - 18 }).includes("s"));
 assert.ok(app.formatFleetHeartbeatAge({}).length > 0);
 console.log("JS_FLEET_OK");
 '''
@@ -781,3 +784,407 @@ console.log("JS_FLEET_OK");
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert "JS_FLEET_OK" in proc.stdout
+
+
+def test_fleet_ui_resolver_matches_real_multipod_list_fleet_pods(tmp_path: Path) -> None:
+    """E2E JS seam check: app._resolveFleetEffectiveState parses real cns_multipod.list_fleet_pods() payloads."""
+    import cns_multipod
+
+    repo = _init_pod_repo(tmp_path / "mp-ui-repo", "mp-ui-repo")
+    cns_multipod.register_pod_heartbeat(
+        repo,
+        pod_id="pod-a",
+        domain="lean-math",
+        active_agents=42,
+        max_agents_hint=200,
+        cortex_sync_lag_s=2.5,
+        mirror_health={"ref_format": "reftable", "healthy": True},
+        status="healthy",
+        scope_id="public",
+    )
+
+    snapshots: dict[str, Any] = {}
+    snapshots["initial"] = cns_multipod.list_fleet_pods(repo)
+
+    cns_multipod.control_fleet_pods(repo, scope="pod", action="pause", actor="alice", target_id="pod-a", reason_code="ops_test", reason="pause pod")
+    snapshots["paused_pod"] = cns_multipod.list_fleet_pods(repo)
+
+    cns_multipod.control_fleet_pods(repo, scope="pod", action="resume", actor="alice", target_id="pod-a", reason_code="ops_test", reason="resume pod")
+    cns_multipod.control_fleet_pods(repo, scope="domain", action="throttle", actor="alice", target_id="lean-math", throttle_factor=0.35, reason_code="ops_test", reason="throttle dom")
+    snapshots["throttled_dom"] = cns_multipod.list_fleet_pods(repo)
+
+    cns_multipod.control_fleet_pods(repo, scope="global", action="kill_switch_trigger", actor="alice", confirm_token="global", reason_code="ops_test", reason="halt all")
+    snapshots["killed_global"] = cns_multipod.list_fleet_pods(repo)
+
+    cns_multipod.control_fleet_pods(repo, scope="global", action="kill_switch_clear", actor="alice", confirm_token="global", reason_code="ops_test", reason="clear halt")
+    cns_multipod.control_fleet_pods(repo, scope="domain", action="resume", actor="alice", target_id="lean-math", reason_code="ops_test", reason="resume dom")
+    snapshots["resumed_all"] = cns_multipod.list_fleet_pods(repo)
+
+    payload_json = json.dumps(snapshots)
+    script = r'''
+const assert = require("assert");
+const app = require("./framework/site_assets/app.js");
+const snaps = JSON.parse(process.env.FLEET_SNAPS);
+
+// Initial: healthy
+let st = app._resolveFleetEffectiveState(snaps.initial.control, "pod", "pod-a", snaps.initial.pods[0]);
+assert.strictEqual(st.paused, false);
+assert.strictEqual(st.kill_switch, false);
+assert.strictEqual(st.throttled, false);
+assert.strictEqual(st.throttle_factor, 1);
+
+// Pause pod via real cns_multipod state="paused"
+st = app._resolveFleetEffectiveState(snaps.paused_pod.control, "pod", "pod-a", snaps.paused_pod.pods[0]);
+assert.strictEqual(st.paused, true);
+assert.strictEqual(st.kill_switch, false);
+
+// Throttle domain via real cns_multipod state="throttled"
+let domSt = app._resolveFleetEffectiveState(snaps.throttled_dom.control, "domain", "lean-math");
+assert.strictEqual(domSt.paused, false);
+assert.strictEqual(domSt.throttled, true);
+assert.ok(Math.abs(domSt.throttle_factor - 0.35) < 1e-6);
+st = app._resolveFleetEffectiveState(snaps.throttled_dom.control, "pod", "pod-a", snaps.throttled_dom.pods[0]);
+assert.strictEqual(st.throttled, true);
+assert.ok(Math.abs(st.throttle_factor - 0.35) < 1e-6);
+
+// Global kill-switch via real cns_multipod kill_switch_active=true
+let gSt = app._resolveFleetEffectiveState(snaps.killed_global.control, "global", "");
+assert.strictEqual(gSt.kill_switch, true);
+assert.strictEqual(gSt.paused, true);
+st = app._resolveFleetEffectiveState(snaps.killed_global.control, "pod", "pod-a", snaps.killed_global.pods[0]);
+assert.strictEqual(st.kill_switch, true);
+assert.strictEqual(st.paused, true);
+
+// Clear kill-switch + resume domain
+gSt = app._resolveFleetEffectiveState(snaps.resumed_all.control, "global", "");
+assert.strictEqual(gSt.kill_switch, false);
+assert.strictEqual(gSt.paused, false);
+st = app._resolveFleetEffectiveState(snaps.resumed_all.control, "pod", "pod-a", snaps.resumed_all.pods[0]);
+assert.strictEqual(st.kill_switch, false);
+assert.strictEqual(st.paused, false);
+assert.strictEqual(st.throttled, false);
+console.log("MULTIPOD_UI_SEAM_OK");
+'''
+    proc = subprocess.run(
+        ["node", "-e", script],
+        cwd=str(REPO_ROOT),
+        env={**dict(__import__("os").environ), "FLEET_SNAPS": payload_json},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "MULTIPOD_UI_SEAM_OK" in proc.stdout
+
+
+def test_cortex_sync_cross_scope_cursor_isolation(tmp_path: Path) -> None:
+    """Public sync waves must never advance repo_private cursors or leak private fact IDs."""
+    repo = _init_pod_repo(tmp_path / "iso-pod", "iso-pod")
+    v_all = cns_storage.ViewerContext.create(
+        "sync-all",
+        visible=frozenset({cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE}),
+    )
+    v_pub = cns_storage.ViewerContext.create("sync-pub", visible=frozenset({cns_storage.SCOPE_PUBLIC}))
+
+    pub1 = cns_cortex.publish_fact(
+        repo,
+        fact_type="PROVED",
+        target_key="thm/pub-1",
+        payload={"summary": "public 1"},
+        scope_id="public",
+        viewer=v_all,
+        post_board_message=False,
+    )
+    priv = cns_cortex.publish_fact(
+        repo,
+        fact_type="PROVED",
+        target_key="thm/secret-priv",
+        payload={"summary": "secret internal"},
+        scope_id="repo_private",
+        viewer=v_all,
+        post_board_message=False,
+    )
+    pub2 = cns_cortex.publish_fact(
+        repo,
+        fact_type="PROVED",
+        target_key="thm/pub-2",
+        payload={"summary": "public 2"},
+        scope_id="public",
+        viewer=v_all,
+        post_board_message=False,
+    )
+
+    class _CaptureAdapter:
+        supports_per_pod_cursor = True
+
+        def __init__(self) -> None:
+            self.pushed: list[dict[str, Any]] = []
+
+        def push_facts(self, facts: Any) -> dict[str, Any]:
+            batch = [dict(f) for f in facts]
+            self.pushed.extend(batch)
+            return {"ok": True, "pushed": len(batch), "skipped_private": 0}
+
+        def pull_facts(self, since_seq: int = 0, **kwargs: Any) -> list[dict[str, Any]]:
+            return []
+
+        def sync_snapshot(self, repo_root: Path | str, *, viewer: Any = None) -> dict[str, Any]:
+            return {"ok": True}
+
+    adapter = _CaptureAdapter()
+    # First run public wave (sees seq 1 and seq 3; must NOT advance repo_private cursor past seq 2).
+    res_pub = cns_cortex_sync.sync_cortex_wave(
+        repo,
+        adapter,
+        pod_id="pod-iso",
+        scope_id="public",
+        viewer=v_pub,
+        post_board_message=False,
+    )
+    assert res_pub["pushed"] == 2
+    assert {f["fact_id"] for f in adapter.pushed} == {pub1["fact"]["fact_id"], pub2["fact"]["fact_id"]}
+
+    pub_cursor_path = cns_cortex_sync._cursor_state_path(repo, scope_id="public")
+    priv_cursor_path = cns_cortex_sync._cursor_state_path(repo, scope_id="repo_private")
+    assert pub_cursor_path != priv_cursor_path
+    pub_cursor_raw = pub_cursor_path.read_text(encoding="utf-8")
+    assert priv["fact"]["fact_id"] not in pub_cursor_raw
+
+    # Now run repo_private wave — seq 2 MUST still be exported!
+    adapter.pushed.clear()
+    res_priv = cns_cortex_sync.sync_cortex_wave(
+        repo,
+        adapter,
+        pod_id="pod-iso",
+        scope_id="repo_private",
+        viewer=v_all,
+        post_board_message=False,
+    )
+    assert res_priv["pushed"] == 1
+    assert [f["fact_id"] for f in adapter.pushed] == [priv["fact"]["fact_id"]]
+    priv_cursor = json.loads(priv_cursor_path.read_text(encoding="utf-8"))
+    assert priv_cursor["scope_id"] == "repo_private"
+
+
+def test_cortex_sync_paginates_over_1000_facts(tmp_path: Path) -> None:
+    """sync_cortex_wave exports all >1,000 facts in ascending seq order (no silent cutoff)."""
+    repo = _init_pod_repo(tmp_path / "bulk-pod", "bulk-pod")
+    facts_path = cns_board.board_dir(repo) / cns_cortex.CORTEX_DIR_NAME / "facts.jsonl"
+    facts_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for seq in range(1, 1051):
+        lines.append(
+            json.dumps(
+                {
+                    "seq": seq,
+                    "fact_id": f"CTX-{seq:06d}-bulk",
+                    "fact_type": "PROVED",
+                    "target_key": f"thm/item-{seq}",
+                    "approach_hash": "",
+                    "scope_id": "public",
+                    "author": "agent-bulk",
+                    "verify_receipt_sha": "",
+                    "payload": {"idx": seq},
+                    "created_at": "2026-12-27T00:00:00Z",
+                }
+            )
+        )
+    facts_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    class _BulkCapture:
+        supports_per_pod_cursor = True
+
+        def __init__(self) -> None:
+            self.seqs: list[int] = []
+
+        def push_facts(self, facts: Any) -> dict[str, Any]:
+            self.seqs = [int(f["seq"]) for f in facts]
+            return {"ok": True, "pushed": len(self.seqs), "skipped_private": 0}
+
+        def pull_facts(self, since_seq: int = 0, **kwargs: Any) -> list[dict[str, Any]]:
+            return []
+
+        def sync_snapshot(self, repo_root: Path | str, *, viewer: Any = None) -> dict[str, Any]:
+            return {"ok": True}
+
+    cap = _BulkCapture()
+    res = cns_cortex_sync.sync_cortex_wave(
+        repo,
+        cap,
+        pod_id="pod-bulk",
+        scope_id="public",
+        post_board_message=False,
+    )
+    assert res["pushed"] == 1050
+    assert cap.seqs == list(range(1, 1051))
+
+
+def test_cortex_sync_preserves_existing_pod_heartbeat_telemetry(tmp_path: Path) -> None:
+    """Omitting active_agents / mirror_health in sync_cortex_wave must not clobber existing pod metrics."""
+    repo = _init_pod_repo(tmp_path / "hb-pod", "hb-pod")
+    cns_board._spi_write_json(
+        repo,
+        repo / ".cns-board" / "fleet" / "pods.json",
+        {
+            "version": 1,
+            "pods": {
+                "pod-alpha": {
+                    "pod_id": "pod-alpha",
+                    "domain": "lean-math",
+                    "scope_id": "public",
+                    "status": "healthy",
+                    "active_agents": 77,
+                    "max_agents_hint": 300,
+                    "cortex_sync_lag_s": 5.0,
+                    "mirror_health": {"ref_format": "reftable", "healthy": True},
+                }
+            },
+        },
+        scope_id="public",
+    )
+
+    class _NoopAdapter:
+        supports_per_pod_cursor = True
+
+        def push_facts(self, facts: Any) -> dict[str, Any]:
+            return {"ok": True, "pushed": 0, "skipped_private": 0}
+
+        def pull_facts(self, since_seq: int = 0, **kwargs: Any) -> list[dict[str, Any]]:
+            return []
+
+        def sync_snapshot(self, repo_root: Path | str, *, viewer: Any = None) -> dict[str, Any]:
+            return {"ok": True}
+
+    res = cns_cortex_sync.sync_cortex_wave(
+        repo,
+        _NoopAdapter(),
+        pod_id="pod-alpha",
+        domain="lean-math",
+        scope_id="public",
+        active_agents=None,
+        mirror_health=None,
+        post_board_message=False,
+    )
+    assert res["ok"] is True
+    pods_doc = json.loads((repo / ".cns-board" / "fleet" / "pods.json").read_text(encoding="utf-8"))
+    pod = pods_doc["pods"]["pod-alpha"]
+    assert pod["active_agents"] == 77
+    assert pod["max_agents_hint"] == 300
+    assert pod["mirror_health"] == {"ref_format": "reftable", "healthy": True}
+
+
+def test_fleet_control_api_priv06_filters_response_for_narrowed_viewer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST /api/fleet/control must filter private pods/domains/audit_trail from narrowed viewers."""
+    repo = _init_pod_repo(
+        tmp_path / "priv-ctl-repo",
+        "priv-ctl-repo",
+        multi_user=True,
+        local_handle="alice",
+        local_role="leader",
+    )
+    cns_board._spi_write_json(
+        repo,
+        repo / ".cns-board" / "fleet" / "pods.json",
+        {
+            "version": 1,
+            "pods": {
+                "pod-pub-1": {
+                    "pod_id": "pod-pub-1",
+                    "domain": "pub-dom",
+                    "scope_id": "public",
+                    "status": "healthy",
+                    "active_agents": 10,
+                    "max_agents_hint": 100,
+                },
+                "pod-priv-1": {
+                    "pod_id": "pod-priv-1",
+                    "domain": "priv-dom",
+                    "scope_id": "local_private",
+                    "status": "healthy",
+                    "active_agents": 5,
+                    "max_agents_hint": 100,
+                },
+            },
+        },
+        scope_id="local_private",
+    )
+    cns_board._spi_write_json(
+        repo,
+        repo / ".cns-board" / "fleet" / "control.json",
+        {
+            "version": 1,
+            "epoch": 2,
+            "kill_switch_active": False,
+            "global": {"state": "active", "throttle_factor": 1.0},
+            "domains": {
+                "priv-dom": {
+                    "state": "paused",
+                    "reason": "SECRET_DOMAIN_REASON",
+                    "scope_id": "local_private",
+                }
+            },
+            "pods": {
+                "pod-priv-1": {
+                    "state": "paused",
+                    "reason": "SECRET_POD_REASON",
+                    "updated_by": "secret-ops",
+                    "scope_id": "local_private",
+                }
+            },
+            "audit_trail": [
+                {
+                    "epoch": 1,
+                    "scope": "pod",
+                    "target_id": "pod-priv-1",
+                    "action": "pause",
+                    "actor": "secret-ops",
+                    "reason": "SECRET_AUDIT_REASON",
+                    "scope_id": "local_private",
+                }
+            ],
+        },
+        scope_id="local_private",
+    )
+    srv = _make_unbound_server(repo, monkeypatch, writable=True)
+
+    # Attempting to control private pod directly with narrowed viewer -> 403
+    st_priv, _d_priv, _h = _dispatch(
+        srv,
+        "POST",
+        "/api/fleet/control?exclude_private=1",
+        body_json={
+            "scope": "pod",
+            "target_id": "pod-priv-1",
+            "action": "pause",
+            "reason_code": "ops_check",
+            "reason": "try private",
+        },
+        csrf=True,
+    )
+    assert st_priv == 403
+
+    # Controlling public pod with narrowed viewer -> 200 with zero private leakage
+    st_pub, d_pub, _h = _dispatch(
+        srv,
+        "POST",
+        "/api/fleet/control?exclude_private=1",
+        body_json={
+            "scope": "pod",
+            "target_id": "pod-pub-1",
+            "action": "pause",
+            "reason_code": "ops_check",
+            "reason": "public pause",
+        },
+        csrf=True,
+    )
+    assert st_pub == 200
+    assert "pod-pub-1" in d_pub["control"]["pods"]
+    assert "pod-priv-1" not in d_pub["control"]["pods"]
+    assert "priv-dom" not in d_pub["control"]["domains"]
+    raw_dump = json.dumps(d_pub)
+    for leak in ("pod-priv-1", "priv-dom", "SECRET_DOMAIN_REASON", "SECRET_POD_REASON", "SECRET_AUDIT_REASON", "secret-ops"):
+        assert leak not in raw_dump, f"PRIV-06 leak detected: {leak!r}"

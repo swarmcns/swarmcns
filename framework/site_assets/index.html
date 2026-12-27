@@ -519,6 +519,10 @@
           <span id="hscConfirmTargetLabel" class="stream-settings-ctl-label"></span>
           <input id="hscConfirmTargetInput" name="confirm_target" type="text" dir="ltr" autocomplete="off">
         </label>
+        <label id="hscConfirmThrottleWrap" class="stream-settings-ctl" hidden>
+          <span class="stream-settings-ctl-label" data-i18n="hsc.fleet.throttle_factor_label">Throttle factor (0.1–1.0)</span>
+          <input id="hscConfirmThrottleInput" name="throttle_factor" type="number" min="0.1" max="1.0" step="0.1" value="0.5" dir="ltr">
+        </label>
         <div class="trash-purge-actions">
           <button type="button" class="btn btn-sm" id="hscConfirmCancelBtn" data-i18n="common.cancel">Cancel</button>
           <button type="submit" class="btn btn-sm btn-primary" id="hscConfirmSubmitBtn" data-i18n="hsc.confirm.submit_btn">Confirm</button>

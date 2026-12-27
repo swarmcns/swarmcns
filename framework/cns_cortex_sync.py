@@ -325,6 +325,52 @@ def _serialize_fact_for_sync(
     return rec
 
 
+def _iter_all_cortex_facts(
+    repo_root: Path,
+    *,
+    viewer: cns_storage.ViewerContext,
+    page_size: int = 1000,
+) -> list[dict[str, Any]]:
+    """Paginate ``list_cortex_facts`` across all visible facts in ascending ``seq`` order."""
+    eff_page = max(1, min(1000, int(page_size)))
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    by_id: dict[str, dict[str, Any]] = {}
+    fallback_rows: list[dict[str, Any]] = []
+    while True:
+        listed = cns_cortex.list_cortex_facts(
+            repo_root,
+            viewer=viewer,
+            limit=eff_page,
+            cursor=cursor,
+        )
+        for rec in listed.get("facts") or []:
+            if not isinstance(rec, Mapping):
+                continue
+            fid = str(rec.get("fact_id") or "").strip()
+            if fid:
+                by_id[fid] = dict(rec)
+            else:
+                fallback_rows.append(dict(rec))
+        has_more = bool(listed.get("has_more"))
+        next_cursor = listed.get("next_cursor")
+        if not has_more or next_cursor is None:
+            break
+        nc_str = str(next_cursor).strip()
+        if not nc_str or nc_str in seen_cursors:
+            break
+        seen_cursors.add(nc_str)
+        cursor = nc_str
+    rows = list(by_id.values()) + fallback_rows
+    rows.sort(
+        key=lambda r: (
+            int(r.get("seq") or 0),
+            str(r.get("fact_id") or ""),
+        )
+    )
+    return rows
+
+
 def _ensure_bare_mirror(mirror_path: Path, git_bin: str) -> None:
     if (mirror_path / "HEAD").is_file() or (mirror_path / ".git").exists():
         return
@@ -579,8 +625,7 @@ class GitRefCortexSync:
         """Export local visible non-``local_private`` facts into the shared Git mirror."""
         eff_root = _resolve_root(repo_root)
         eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
-        listed = cns_cortex.list_cortex_facts(eff_root, viewer=eff_viewer, limit=1000)
-        facts = list(listed.get("facts") or [])
+        facts = _iter_all_cortex_facts(eff_root, viewer=eff_viewer)
         push_res = self.push_facts(facts)
         return {
             "ok": True,
@@ -829,8 +874,7 @@ class HttpCortexDeltaSync:
         """Export local visible non-``local_private`` facts to the HTTP/R2 delta mirror."""
         eff_root = _resolve_root(repo_root)
         eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
-        listed = cns_cortex.list_cortex_facts(eff_root, viewer=eff_viewer, limit=1000)
-        facts = list(listed.get("facts") or [])
+        facts = _iter_all_cortex_facts(eff_root, viewer=eff_viewer)
         push_res = self.push_facts(facts)
         return {
             "ok": True,
@@ -841,18 +885,30 @@ class HttpCortexDeltaSync:
         }
 
 
-def _cursor_state_path(root: Path) -> Path:
-    return cns_board.board_dir(root) / cns_cortex.CORTEX_DIR_NAME / SYNC_CURSOR_FILENAME
+def _cursor_state_path(
+    root: Path,
+    *,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+) -> Path:
+    eff_scope = _normalize_scope(scope_id)
+    fname = f"sync_cursors_{_scope_hash(eff_scope)}.json"
+    return cns_board.board_dir(root) / cns_cortex.CORTEX_DIR_NAME / fname
 
 
 def _fleet_pods_path(root: Path) -> Path:
     return cns_board.board_dir(root) / FLEET_DIR_NAME / FLEET_PODS_FILENAME
 
 
-def _load_cursor_state(root: Path) -> dict[str, Any]:
-    raw = cns_board._spi_read_text(root, _cursor_state_path(root))
+def _load_cursor_state(
+    root: Path,
+    *,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+) -> dict[str, Any]:
+    eff_scope = _normalize_scope(scope_id)
+    raw = cns_board._spi_read_text(root, _cursor_state_path(root, scope_id=eff_scope))
     default: dict[str, Any] = {
         "version": 1,
+        "scope_id": eff_scope,
         "last_seq": 0,
         "last_seq_by_pod": {},
         "last_pushed_seq": 0,
@@ -868,6 +924,7 @@ def _load_cursor_state(root: Path) -> dict[str, Any]:
             default.update(parsed)
     except json.JSONDecodeError:
         pass
+    default["scope_id"] = eff_scope
     if not isinstance(default.get("last_seq_by_pod"), dict):
         default["last_seq_by_pod"] = {}
     if not isinstance(default.get("seen_fact_ids"), list):
@@ -875,16 +932,23 @@ def _load_cursor_state(root: Path) -> dict[str, Any]:
     return default
 
 
-def _save_cursor_state(root: Path, state: dict[str, Any]) -> None:
+def _save_cursor_state(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+) -> None:
+    eff_scope = _normalize_scope(scope_id)
     seen = list(state.get("seen_fact_ids") or [])
     if len(seen) > MAX_SEEN_FACT_IDS:
         state["seen_fact_ids"] = seen[-MAX_SEEN_FACT_IDS:]
+    state["scope_id"] = eff_scope
     state["updated_at"] = _utc_now_iso()
     cns_board._spi_write_json(
         root,
-        _cursor_state_path(root),
+        _cursor_state_path(root, scope_id=eff_scope),
         state,
-        scope_id=cns_storage.SCOPE_PUBLIC,
+        scope_id=eff_scope,
         indent=2,
         mode=0o600,
     )
@@ -895,31 +959,41 @@ def _record_pod_heartbeat(
     *,
     pod_id: str,
     domain: str,
-    active_agents: int,
+    active_agents: int | None,
     cortex_sync_lag_s: float,
     mirror_health: Mapping[str, Any] | None,
     scope_id: str,
     status: str = "healthy",
 ) -> dict[str, Any]:
     """Update pod heartbeat via ``cns_multipod`` when importable, else fallback SPI write."""
+    eff_agents = int(active_agents) if active_agents is not None else None
+    eff_mh = dict(mirror_health) if isinstance(mirror_health, Mapping) else None
+    mp_mod: Any = None
     try:
         if __package__:
-            from . import cns_multipod  # type: ignore[attr-defined]  # noqa: PLC0415
+            from . import cns_multipod as _mp_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+            mp_mod = _mp_mod
         else:  # pragma: no cover
-            import cns_multipod  # type: ignore[import-not-found]  # noqa: PLC0415
-        if hasattr(cns_multipod, "register_pod_heartbeat"):
-            return cns_multipod.register_pod_heartbeat(
+            import cns_multipod as _mp_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+            mp_mod = _mp_mod2
+    except ImportError:
+        mp_mod = None
+    if mp_mod is not None and hasattr(mp_mod, "register_pod_heartbeat"):
+        try:
+            return mp_mod.register_pod_heartbeat(
                 root,
                 pod_id=pod_id,
                 domain=domain,
-                active_agents=int(active_agents),
+                active_agents=eff_agents,
                 cortex_sync_lag_s=round(float(cortex_sync_lag_s), 3),
-                mirror_health=dict(mirror_health) if isinstance(mirror_health, Mapping) else None,
+                mirror_health=eff_mh,
                 status=status,
                 scope_id=scope_id,
             )
-    except Exception:  # noqa: BLE001 — clean fallback when cns_multipod is absent
-        pass
+        except (TypeError, ValueError) as exc:
+            # Allow seamless fallback when an older cns_multipod rejects None telemetry.
+            if eff_agents is not None or "active_agents" not in str(exc):
+                raise
 
     pods_path = _fleet_pods_path(root)
     raw = cns_board._spi_read_text(root, pods_path)
@@ -934,6 +1008,7 @@ def _record_pod_heartbeat(
     if not isinstance(doc.get("pods"), dict):
         doc["pods"] = {}
     now_iso = _utc_now_iso()
+    now_ep = _now_epoch_float()
     existing = doc["pods"].get(pod_id)
     prev_agents = int(existing.get("active_agents") or 0) if isinstance(existing, dict) else 0
     prev_max = int(existing.get("max_agents_hint") or 200) if isinstance(existing, dict) else 200
@@ -943,20 +1018,31 @@ def _record_pod_heartbeat(
         "domain": domain,
         "scope_id": scope_id,
         "status": status,
-        "active_agents": max(0, int(active_agents if active_agents is not None else prev_agents)),
+        "active_agents": max(0, eff_agents if eff_agents is not None else prev_agents),
         "max_agents_hint": prev_max,
         "cortex_sync_lag_s": round(max(0.0, float(cortex_sync_lag_s)), 3),
-        "mirror_health": dict(mirror_health) if isinstance(mirror_health, Mapping) else prev_mh,
+        "mirror_health": eff_mh if eff_mh is not None else prev_mh,
         "last_heartbeat_at": now_iso,
-        "last_heartbeat_epoch": int(_now_epoch_float()),
+        "last_heartbeat_epoch": int(now_ep),
+        "heartbeat_epoch": now_ep,
     }
     doc["pods"][pod_id] = entry
     doc["updated_at"] = now_iso
+    backing_scope = (
+        cns_storage.SCOPE_LOCAL_PRIVATE
+        if any(
+            isinstance(p, Mapping)
+            and _normalize_scope(p.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+            != cns_storage.SCOPE_PUBLIC
+            for p in doc["pods"].values()
+        )
+        else cns_storage.SCOPE_PUBLIC
+    )
     cns_board._spi_write_json(
         root,
         pods_path,
         doc,
-        scope_id=cns_storage.SCOPE_PUBLIC,
+        scope_id=backing_scope,
         indent=2,
         mode=0o600,
     )
@@ -1029,7 +1115,7 @@ def sync_cortex_wave(
             f"Viewer {eff_viewer.viewer_id!r} lacks clearance for scope {eff_scope!r}"
         )
 
-    cursor_state = _load_cursor_state(root)
+    cursor_state = _load_cursor_state(root, scope_id=eff_scope)
     seen_list = list(cursor_state.get("seen_fact_ids") or [])
     seen_set: set[str] = set(seen_list)
     last_seq = int(cursor_state.get("last_seq") or 0)
@@ -1042,17 +1128,12 @@ def sync_cortex_wave(
     pushed = 0
     skipped_private_out = 0
     if export_local:
-        listed = cns_cortex.list_cortex_facts(root, viewer=eff_viewer, limit=1000)
+        all_local_facts = _iter_all_cortex_facts(root, viewer=eff_viewer)
         local_new: list[dict[str, Any]] = []
         max_local_seq = last_pushed_seq
-        for rec in listed.get("facts") or []:
+        for rec in all_local_facts:
             seq = int(rec.get("seq") or 0)
             if seq <= last_pushed_seq:
-                continue
-            payload = rec.get("payload") if isinstance(rec.get("payload"), Mapping) else {}
-            if payload.get("origin_pod_id") and str(payload.get("origin_pod_id")) != clean_pod:
-                # Avoid re-echoing remote facts imported from another pod.
-                max_local_seq = max(max_local_seq, seq)
                 continue
             rec_scope = _normalize_scope(
                 rec.get("scope_id"),
@@ -1060,9 +1141,13 @@ def sync_cortex_wave(
             )
             if _is_local_private_scope(rec_scope):
                 skipped_private_out += 1
-                max_local_seq = max(max_local_seq, seq)
                 continue
             if rec_scope != eff_scope:
+                continue
+            payload = rec.get("payload") if isinstance(rec.get("payload"), Mapping) else {}
+            if payload.get("origin_pod_id") and str(payload.get("origin_pod_id")) != clean_pod:
+                # Avoid re-echoing remote facts imported from another pod in this scope.
+                max_local_seq = max(max_local_seq, seq)
                 continue
             norm_out = dict(rec)
             norm_out["origin_pod_id"] = clean_pod
@@ -1188,13 +1273,13 @@ def sync_cortex_wave(
     cursor_state["seen_fact_ids"] = seen_list
     cursor_state["last_sync_at"] = _utc_now_iso()
     cursor_state["last_lag_s"] = sync_lag_s
-    _save_cursor_state(root, cursor_state)
+    _save_cursor_state(root, cursor_state, scope_id=eff_scope)
 
     hb_res = _record_pod_heartbeat(
         root,
         pod_id=clean_pod,
         domain=domain,
-        active_agents=int(active_agents or 0),
+        active_agents=active_agents,
         cortex_sync_lag_s=sync_lag_s,
         mirror_health=mirror_health,
         scope_id=eff_scope,

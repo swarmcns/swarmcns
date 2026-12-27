@@ -36126,8 +36126,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const targetWrap = document.getElementById("hscConfirmTargetWrap");
     const targetLbl = document.getElementById("hscConfirmTargetLabel");
     const targetInp = document.getElementById("hscConfirmTargetInput");
+    const throttleWrap = document.getElementById("hscConfirmThrottleWrap");
+    const throttleInp = document.getElementById("hscConfirmThrottleInput");
     const cancelBtn = document.getElementById("hscConfirmCancelBtn");
     const requiredTarget = opts && opts.requireTarget ? String(opts.requireTarget) : "";
+    const showThrottle = Boolean(opts && opts.showThrottleInput);
 
     if (titleEl) titleEl.textContent = (opts && opts.title) || t("hsc.confirm.default_title");
     if (summaryEl) summaryEl.textContent = (opts && opts.summary) || "";
@@ -36143,6 +36146,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       if (requiredTarget) {
         targetLbl.textContent = t("hsc.confirm.target_label", { target: requiredTarget });
       }
+    }
+    if (throttleWrap && throttleInp) {
+      throttleWrap.hidden = !showThrottle;
+      throttleInp.value = String((opts && opts.defaultThrottleFactor != null) ? opts.defaultThrottleFactor : "0.5");
     }
 
     return new Promise((resolve) => {
@@ -36178,10 +36185,24 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           }
           return;
         }
-        finish({
+        let throttleVal = null;
+        if (showThrottle) {
+          const parsedTf = throttleInp ? Number(throttleInp.value) : NaN;
+          if (!Number.isFinite(parsedTf) || parsedTf < 0.1 || parsedTf > 1.0) {
+            if (errEl) {
+              errEl.textContent = t("hsc.fleet.throttle_factor_invalid");
+              errEl.hidden = false;
+            }
+            return;
+          }
+          throttleVal = Math.round(parsedTf * 100) / 100;
+        }
+        const out = {
           reason_code: codeSel ? String(codeSel.value || "operator_approved") : "operator_approved",
           reason,
-        });
+        };
+        if (showThrottle && throttleVal != null) out.throttle_factor = throttleVal;
+        finish(out);
       };
       if (form) form.addEventListener("submit", onSubmit);
       if (cancelBtn) cancelBtn.addEventListener("click", onCancel);
@@ -37610,7 +37631,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
   }
 
   function formatFleetHeartbeatAge(pod) {
-    const epRaw = pod && pod.last_heartbeat_epoch != null ? Number(pod.last_heartbeat_epoch) : NaN;
+    const rawEpoch = (pod && pod.last_heartbeat_epoch != null)
+      ? pod.last_heartbeat_epoch
+      : (pod && pod.heartbeat_epoch != null ? pod.heartbeat_epoch : NaN);
+    const epRaw = Number(rawEpoch);
     let ageSec = NaN;
     if (Number.isFinite(epRaw) && epRaw > 0) {
       ageSec = Math.max(0, Math.round(Date.now() / 1000 - epRaw));
@@ -37663,28 +37687,64 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     }
   }
 
-  function _resolveFleetEffectiveState(ctrl, scope, targetId) {
-    if (!ctrl || typeof ctrl !== "object") return { paused: false, kill_switch: false, throttle_factor: 1.0 };
-    const g = (ctrl.global && typeof ctrl.global === "object") ? ctrl.global : {};
-    const d = (ctrl.domains && typeof ctrl.domains === "object") ? ctrl.domains : {};
-    const p = (ctrl.pods && typeof ctrl.pods === "object") ? ctrl.pods : {};
+  function _readFleetControlEntryFlags(entry) {
+    if (!entry || typeof entry !== "object") {
+      return { paused: false, kill_switch: false, throttled: false, throttle_factor: 1.0 };
+    }
+    const st = String(entry.state || "").trim().toLowerCase();
+    const ks = Boolean(entry.kill_switch) || st === "killed";
+    const paused = Boolean(entry.paused) || ks || st === "paused";
+    const tfRaw = entry.throttle_factor != null ? Number(entry.throttle_factor) : 1.0;
+    const tf = Number.isFinite(tfRaw) ? tfRaw : 1.0;
+    const throttled = Boolean(entry.throttled) || st === "throttled" || (!paused && !ks && tf < 1.0);
+    return { paused, kill_switch: ks, throttled, throttle_factor: tf };
+  }
+
+  function _resolveFleetEffectiveState(ctrl, scope, targetId, podObj) {
+    const c = (ctrl && typeof ctrl === "object") ? ctrl : {};
+    const g = (c.global && typeof c.global === "object") ? c.global : {};
+    const d = (c.domains && typeof c.domains === "object") ? c.domains : {};
+    const p = (c.pods && typeof c.pods === "object") ? c.pods : {};
+    const gFlags = _readFleetControlEntryFlags(g);
     const eff = {
-      paused: Boolean(g.paused),
-      kill_switch: Boolean(g.kill_switch),
-      throttle_factor: Number(g.throttle_factor != null ? g.throttle_factor : 1.0),
+      paused: gFlags.paused,
+      kill_switch: Boolean(c.kill_switch_active) || gFlags.kill_switch,
+      throttled: gFlags.throttled,
+      throttle_factor: gFlags.throttle_factor,
     };
+    if (eff.kill_switch) eff.paused = true;
+
     if (scope === "domain" && targetId && d[targetId]) {
-      const ds = d[targetId];
-      eff.paused = eff.paused || Boolean(ds.paused);
-      eff.kill_switch = eff.kill_switch || Boolean(ds.kill_switch);
-      if (ds.throttle_factor != null) eff.throttle_factor = Math.min(eff.throttle_factor, Number(ds.throttle_factor));
+      const dFlags = _readFleetControlEntryFlags(d[targetId]);
+      eff.kill_switch = eff.kill_switch || dFlags.kill_switch;
+      eff.paused = eff.paused || eff.kill_switch || dFlags.paused;
+      eff.throttled = eff.throttled || dFlags.throttled;
+      eff.throttle_factor = Math.min(eff.throttle_factor, dFlags.throttle_factor);
     } else if (scope === "pod" && targetId) {
-      const ps = p[targetId];
-      if (ps) {
-        eff.paused = eff.paused || Boolean(ps.paused);
-        eff.kill_switch = eff.kill_switch || Boolean(ps.kill_switch);
-        if (ps.throttle_factor != null) eff.throttle_factor = Math.min(eff.throttle_factor, Number(ps.throttle_factor));
+      if (p[targetId]) {
+        const pFlags = _readFleetControlEntryFlags(p[targetId]);
+        eff.kill_switch = eff.kill_switch || pFlags.kill_switch;
+        eff.paused = eff.paused || eff.kill_switch || pFlags.paused;
+        eff.throttled = eff.throttled || pFlags.throttled;
+        eff.throttle_factor = Math.min(eff.throttle_factor, pFlags.throttle_factor);
       }
+      if (podObj && typeof podObj === "object") {
+        const podEffSt = String(podObj.effective_state || "").trim().toLowerCase();
+        if (podEffSt === "killed") {
+          eff.kill_switch = true;
+          eff.paused = true;
+        } else if (podEffSt === "paused") {
+          eff.paused = true;
+        } else if (podEffSt === "throttled") {
+          eff.throttled = true;
+        }
+        if (podObj.throttle_factor != null && Number.isFinite(Number(podObj.throttle_factor))) {
+          eff.throttle_factor = Math.min(eff.throttle_factor, Number(podObj.throttle_factor));
+        }
+      }
+    }
+    if (!eff.paused && !eff.kill_switch && eff.throttle_factor < 1.0) {
+      eff.throttled = true;
     }
     return eff;
   }
@@ -37692,7 +37752,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
   async function _dispatchFleetControlAction(hostEl, { scope, targetId, action, label }) {
     const base = getHyperscaleApiBase();
     if (!base) return;
-    const requireTarget = (action === "resume" || action === "kill_switch_clear")
+    const requireTarget = (action === "resume" || action === "kill_switch_trigger" || action === "kill_switch_clear")
       ? (scope === "global" ? "global" : String(targetId || ""))
       : "";
     const summaryText = action === "throttle"
@@ -37702,6 +37762,8 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       title: label,
       summary: summaryText,
       requireTarget,
+      showThrottleInput: action === "throttle",
+      defaultThrottleFactor: 0.5,
     });
     if (!conf) return;
     const payload = {
@@ -37711,7 +37773,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       reason_code: conf.reason_code || "operator_approved",
       reason: conf.reason,
     };
-    if (action === "throttle") payload.throttle_factor = 0.5;
+    if (action === "throttle") payload.throttle_factor = Number(conf.throttle_factor);
     if (requireTarget) payload.confirm_token = requireTarget;
     const res = await _hscPostJson(`${base}/fleet/control`, payload);
     if (res && res.ok) {
@@ -37786,7 +37848,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       const gBar = makePrivacyEl("div", "hsc-fleet-global-actions");
       gBar.appendChild(makePrivacyEl("span", "hsc-section-label", t("hsc.fleet.global_controls")));
       const gDefs = [
-        gEff.paused
+        (gEff.paused || gEff.throttled)
           ? { action: "resume", label: t("hsc.fleet.action_resume"), cls: "btn btn-sm btn-primary" }
           : { action: "pause", label: t("hsc.fleet.action_pause"), cls: "btn btn-sm" },
         { action: "throttle", label: t("hsc.fleet.action_throttle"), cls: "btn btn-sm" },
@@ -37803,6 +37865,54 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         gBar.appendChild(b);
       });
       panel.appendChild(gBar);
+
+      const domainSet = new Set();
+      pods.forEach((pod) => { domainSet.add(String(pod.domain || "default")); });
+      if (ctrl.domains && typeof ctrl.domains === "object") {
+        Object.keys(ctrl.domains).forEach((domKey) => { if (domKey) domainSet.add(domKey); });
+      }
+      const uniqueDomains = Array.from(domainSet).sort();
+      if (uniqueDomains.length > 0) {
+        const dWrap = makePrivacyEl("div", "hsc-fleet-domains");
+        dWrap.appendChild(makePrivacyEl("span", "hsc-section-label", t("hsc.fleet.domain_controls")));
+        const dCtrlMap = (ctrl.domains && typeof ctrl.domains === "object") ? ctrl.domains : {};
+        uniqueDomains.forEach((domName) => {
+          const dOwn = _readFleetControlEntryFlags(dCtrlMap[domName]);
+          const dRow = makePrivacyEl("div", "hsc-fleet-domain-row");
+          dRow.setAttribute("data-domain", domName);
+          const dMeta = makePrivacyEl("div", "hsc-fleet-domain-meta");
+          dMeta.appendChild(makePrivacyEl("span", "pill pill-mono", domName));
+          if (dOwn.kill_switch) {
+            dMeta.appendChild(makePrivacyEl("span", "pill pill-danger", t("hsc.fleet.status_kill_switch")));
+          } else if (dOwn.paused) {
+            dMeta.appendChild(makePrivacyEl("span", "pill pill-warn", t("hsc.fleet.status_paused")));
+          } else if (dOwn.throttled) {
+            dMeta.appendChild(makePrivacyEl("span", "pill pill-warn", t("hsc.fleet.status_throttled", { pct: Math.round(dOwn.throttle_factor * 100) })));
+          }
+          dRow.appendChild(dMeta);
+          const dActs = makePrivacyEl("div", "hsc-fleet-domain-actions");
+          const dDefs = [
+            (dOwn.paused || dOwn.throttled)
+              ? { action: "resume", label: t("hsc.fleet.action_resume"), cls: "btn btn-sm btn-primary" }
+              : { action: "pause", label: t("hsc.fleet.action_pause"), cls: "btn btn-sm" },
+            { action: "throttle", label: t("hsc.fleet.action_throttle"), cls: "btn btn-sm" },
+            dOwn.kill_switch
+              ? { action: "kill_switch_clear", label: t("hsc.fleet.action_clear_kill"), cls: "btn btn-sm btn-primary" }
+              : { action: "kill_switch_trigger", label: t("hsc.fleet.action_kill"), cls: "btn btn-sm btn-danger" },
+          ];
+          dDefs.forEach((dd) => {
+            const b = makePrivacyEl("button", dd.cls, dd.label);
+            b.type = "button";
+            b.addEventListener("click", () => {
+              void _dispatchFleetControlAction(hostEl, { scope: "domain", targetId: domName, action: dd.action, label: dd.label });
+            });
+            dActs.appendChild(b);
+          });
+          dRow.appendChild(dActs);
+          dWrap.appendChild(dRow);
+        });
+        panel.appendChild(dWrap);
+      }
     }
 
     if (!pods.length) {
@@ -37820,11 +37930,14 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       const loadPct = Math.min(100, Math.round((active / maxHint) * 100));
       const lag = Math.max(0, Number(pod.cortex_sync_lag_s || 0));
       const heat = classifyCortexLagHeat(lag);
-      const eff = _resolveFleetEffectiveState(ctrl, "pod", podId);
+      const eff = _resolveFleetEffectiveState(ctrl, "pod", podId, pod);
       const domEff = _resolveFleetEffectiveState(ctrl, "domain", domain);
+      const pCtrlMap = (ctrl.pods && typeof ctrl.pods === "object") ? ctrl.pods : {};
+      const podOwn = _readFleetControlEntryFlags(pCtrlMap[podId]);
       const isKilled = eff.kill_switch || domEff.kill_switch;
       const isPaused = eff.paused || domEff.paused;
       const tf = Math.min(eff.throttle_factor, domEff.throttle_factor);
+      const isThrottled = !isKilled && !isPaused && (eff.throttled || domEff.throttled || tf < 1.0);
       const mh = (pod.mirror_health && typeof pod.mirror_health === "object") ? pod.mirror_health : null;
 
       const cardClasses = ["hsc-fleet-card", `is-heat-${heat}`];
@@ -37847,7 +37960,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       } else if (isPaused) {
         statusLabel = t("hsc.fleet.status_paused");
         statusCls = "pill pill-warn";
-      } else if (tf < 1.0) {
+      } else if (isThrottled) {
         statusLabel = t("hsc.fleet.status_throttled", { pct: Math.round(tf * 100) });
         statusCls = "pill pill-warn";
       } else if (String(pod.status || "").toLowerCase() !== "healthy") {
@@ -37892,12 +38005,15 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
 
       if (canWrite) {
         const pActs = makePrivacyEl("div", "hsc-fleet-actions");
+        const podSrcIsPod = String(pod.control_source || "").toLowerCase() === "pod";
+        const podShowResume = podOwn.paused || podOwn.throttled || (podSrcIsPod && (eff.paused || eff.throttled));
+        const podShowClearKill = podOwn.kill_switch || (podSrcIsPod && eff.kill_switch);
         const pDefs = [
-          eff.paused
+          podShowResume
             ? { action: "resume", label: t("hsc.fleet.action_resume"), cls: "btn btn-sm btn-primary" }
             : { action: "pause", label: t("hsc.fleet.action_pause"), cls: "btn btn-sm" },
           { action: "throttle", label: t("hsc.fleet.action_throttle"), cls: "btn btn-sm" },
-          eff.kill_switch
+          podShowClearKill
             ? { action: "kill_switch_clear", label: t("hsc.fleet.action_clear_kill"), cls: "btn btn-sm btn-primary" }
             : { action: "kill_switch_trigger", label: t("hsc.fleet.action_kill"), cls: "btn btn-sm btn-danger" },
         ];
@@ -37934,6 +38050,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       renderHscOperatorTriageStrip,
       renderHscFrontierPanel,
       renderHscFleetHeatmap,
+      _resolveFleetEffectiveState,
       classifyCortexLagHeat,
       shouldRenderFleetHeatmap,
       formatFleetHeartbeatAge,
