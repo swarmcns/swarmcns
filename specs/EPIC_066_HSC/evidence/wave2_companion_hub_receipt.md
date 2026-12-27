@@ -12,8 +12,8 @@
 
 | Repository | Commit SHA(s) | Tag | Remote Push | Deploy / Runtime |
 |---|---|---|---|---|
-| `swarmcns/swarmcns-hub` (`/Users/nova/swarmcns-hub`) | `20cf42feaec4da60e83d68cf1f53ea162537fd49` | `v1.1.0` | `origin/main` + `v1.1.0` pushed | Production `hub.swarmcns.ai` (`caf5eb90-597e-4a90-9cee-3cdf89e3d309`, `22ms` startup) & Staging `staging-hub.swarmcns.ai` (`bad0286e-8ff9-48d6-8467-cdc493d940db`, `21ms` startup) |
-| `swarmcns/hub-evaluator` (`/Users/nova/hub-evaluator`) | `8d5e5f6d75bac83c8f973033e667054fc4f9ac79` (runners) → `9b25c00929f3d12f27620be750c19dac82a134a1` (workflows + SHA pin) | `v1.1.0` | `origin/main` + `v1.1.0` pushed | Reusable GitHub Actions workflows live on `main` + `v1.1.0` |
+| `swarmcns/swarmcns-hub` | `20cf42feaec4da60e83d68cf1f53ea162537fd49` | `v1.1.0` | `origin/main` + `v1.1.0` pushed | Production `hub.swarmcns.ai` (`caf5eb90-597e-4a90-9cee-3cdf89e3d309`, `22ms` startup) & Staging `staging-hub.swarmcns.ai` (`bad0286e-8ff9-48d6-8467-cdc493d940db`, `21ms` startup) |
+| `swarmcns/hub-evaluator` | `8d5e5f6d75bac83c8f973033e667054fc4f9ac79` (runners) → `9b25c00929f3d12f27620be750c19dac82a134a1` (workflows + SHA pin) | `v1.1.0` | `origin/main` + `v1.1.0` pushed | Reusable GitHub Actions workflows live on `main` + `v1.1.0` |
 
 ### Provisioned Cloudflare Infrastructure
 - **Production Queues & DLQs:** `swarmcns-hub-og`, `swarmcns-hub-sync-dlq`, `swarmcns-hub-og-dlq` (alongside existing `swarmcns-hub-sync`)
