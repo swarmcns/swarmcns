@@ -7149,13 +7149,48 @@
       kpi_stuck: t("mission.kpi_stuck"),
       kpi_backtracked: t("mission.kpi_backtracked"),
       kpi_attempt_honesty: t("mission.kpi_attempt_honesty"),
-      gaps_title: t("mission.gaps_title"),
-      gaps_empty: t("mission.gaps_empty"),
-      gaps_promote: t("mission.gaps_promote"),
       sparkline_empty: t("mission.sparkline_empty"),
       sparkline_best: t("mission.sparkline_best"),
       depth_title: t("mission.depth_title"),
+      depth_empty: t("mission.widget.depth_empty"),
+      depth_label: t("mission.widget.depth_label"),
+      depth_main: t("mission.widget.depth_main"),
+      depth_hint: t("mission.lean.depth_hint"),
+      depth_fit: t("mission.lean.depth_fit"),
+      depth_expand: t("mission.lean.depth_expand"),
       tree_title: t("mission.tree_title"),
+      tree_empty: t("mission.lean.empty"),
+      tree_fallback_note: t("mission.lean.tree_canvas_fallback"),
+      tree_hint: t("mission.lean.tree_hint"),
+      zoom_in: t("mission.widget.zoom_in"),
+      zoom_out: t("mission.widget.zoom_out"),
+      zoom_fit: t("mission.lean.zoom_reset"),
+      trajectory_title: t("mission.exp.chart_title"),
+      trajectory_empty: t("mission.exp.chart_empty"),
+      trajectory_par: t("mission.exp.chart_overlay_par"),
+      feed_title: t("mission.dialectic.feed_title"),
+      feed_empty: t("mission.dialectic.feed_empty"),
+      feed_filter_all: t("mission.dialectic.feed_filter_all"),
+      feed_sort_newest: t("mission.dialectic.feed_sort_newest"),
+      feed_sort_cited: t("mission.dialectic.feed_sort_cited"),
+      feed_cites: t("mission.dialectic.feed_cites"),
+      gaps_title: t("mission.gaps_title"),
+      gaps_empty: t("mission.gaps_empty"),
+      gaps_promote: t("mission.gaps_promote"),
+      gaps_attempts: t("mission.widget.gaps_attempts"),
+      gaps_models: t("mission.widget.gaps_models"),
+      table_empty: t("mission.widget.table_empty"),
+      table_key: t("mission.widget.table_key"),
+      table_value: t("mission.widget.table_value"),
+      unknown_primitive: t("mission.widget.unknown_primitive"),
+      no_blocks: t("mission.empty"),
+      state_solved: t("mission.lean.state_solved"),
+      state_testing: t("mission.lean.state_testing"),
+      state_ready: t("mission.lean.state_ready"),
+      state_stuck: t("mission.lean.state_stuck"),
+      state_backtracked: t("mission.lean.state_backtracked"),
+      state_blocked: t("mission.lean.state_blocked"),
+      race_prefix: t("mission.widget.race_prefix"),
       open_link: t("mission.open_link"),
     };
   }
@@ -32164,8 +32199,16 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
   function init() {
     let bootLocale = null;
     try {
-      bootLocale = _tryNormalizeLocale(localStorage.getItem("eos-ui-locale"));
+      if (_HAS_WINDOW && window.location && window.location.search) {
+        const urlLang = new URLSearchParams(window.location.search).get("lang");
+        if (urlLang) bootLocale = _tryNormalizeLocale(urlLang);
+      }
     } catch (_err) {}
+    if (!bootLocale) {
+      try {
+        bootLocale = _tryNormalizeLocale(localStorage.getItem("eos-ui-locale"));
+      } catch (_err) {}
+    }
     if (!bootLocale) bootLocale = detectBrowserLocale();
     const bootMeta = getLocaleMeta(bootLocale);
     _applyDocumentLocaleAttrs(bootMeta);

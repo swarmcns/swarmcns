@@ -142,6 +142,10 @@
     "mission.exp.open_card": "Open Card",
     "mission.exp.open_run": "Open Run",
     "mission.exp.epistemic_label": "Epistemic",
+    "mission.exp.zoom_in": "+",
+    "mission.exp.zoom_out": "\u2212",
+    "mission.exp.zoom_fit": "Fit",
+    "mission.exp.envelope_note": "Envelope: {shown} buckets summarizing {total} total trials",
     "mission.dialectic.tab_label": "Dialectical Reasoning",
     "mission.dialectic.title": "Dialectical Reasoning & Strategy Tree",
     "mission.dialectic.subtitle": "Questions, competing hypotheses, supporting evidence vs. refutations, supersession pivots, decisions, and epistemic reasoning feed.",
@@ -201,7 +205,12 @@
     "mission.dialectic.stamp_kernel": "kernel",
     "mission.dialectic.stamp_roundtrip": "roundtrip",
     "mission.dialectic.stamp_agreement": "agreement",
-    "mission.dialectic.stamp_claim": "claim"
+    "mission.dialectic.stamp_claim": "claim",
+    "mission.dialectic.zoom_in": "+",
+    "mission.dialectic.zoom_out": "\u2212",
+    "mission.dialectic.zoom_fit": "Fit",
+    "mission.dialectic.feed_load_more": "Load more ({remaining} remaining)",
+    "mission.dialectic.feed_loading_more": "Loading more entries\u2026"
   });
 
   var STYLE_TEXT = [
@@ -237,8 +246,8 @@
     ".cns-ed-dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0;}",
     ".cns-ed-split{display:grid;grid-template-columns:minmax(0,2fr) minmax(250px,1fr);gap:12px;align-items:start;}",
     "@media (max-width:860px){.cns-ed-split{grid-template-columns:1fr;}}",
-    ".cns-ed-tree-wrap{overflow-x:auto;padding:4px 0;}",
-    ".cns-ed-tree-svg{width:100%;min-width:560px;height:280px;display:block;background:var(--bg-elevated,#f8fafc);border:1px solid var(--border,#dce3ee);border-radius:8px;}",
+    ".cns-ed-tree-wrap{overflow-x:auto;scroll-behavior:smooth;padding:4px 0;}",
+    ".cns-ed-tree-svg{width:100%;min-width:560px;height:280px;display:block;background:var(--bg-elevated,#f8fafc);border:1px solid var(--border,#dce3ee);border-radius:8px;transform-origin:top left;}",
     ".cns-ed-wave-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;}",
     ".cns-ed-wave-col{background:var(--bg-elevated,#f8fafc);border:1px solid var(--border,#dce3ee);border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:7px;min-width:0;}",
     ".cns-ed-wave-hdr{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.03em;color:var(--text-secondary,#475569);padding-bottom:4px;border-bottom:1px solid var(--border,#dce3ee);}",
@@ -686,7 +695,9 @@
     var state = {
       selectedId: ordered[0].id,
       outcomeFilter: "all",
-      showOverlay: hasArmOverlay
+      showOverlay: hasArmOverlay,
+      chartZoom: 1,
+      treeZoom: 1
     };
 
     var inspectorBox = el(doc, "aside", "cns-ed-inspector");
@@ -761,10 +772,19 @@
       if (actions.childNodes.length) inspectorBox.appendChild(actions);
     }
 
-    // Section 1: Frontier Metric-Climb Chart
+    // Section 1: Frontier Metric-Climb Chart (uses compact trajectory_envelope when available)
+    var env = data.trajectory_envelope && typeof data.trajectory_envelope === "object" && Array.isArray(data.trajectory_envelope.points) && data.trajectory_envelope.points.length
+      ? data.trajectory_envelope
+      : null;
+    if (env) {
+      if (env.direction === "max" || env.direction === "min") direction = env.direction;
+      if (finiteNum(env.baseline) !== null && baselineVal === null) baselineVal = finiteNum(env.baseline);
+    }
+
     var chartSec = el(doc, "section", "cns-ed-section");
     var chartHead = el(doc, "div", "cns-ed-section-head");
     chartHead.appendChild(el(doc, "h3", "cns-ed-section-title", localize(tFn, "mission.exp.chart_title")));
+    var chartCtrls = el(doc, "div", "cns-ed-controls");
     if (hasArmOverlay) {
       var overlayBtn = el(doc, "button", "cns-ed-chip", localize(tFn, "mission.exp.chart_overlay_toggle"));
       overlayBtn.type = "button";
@@ -774,13 +794,51 @@
         overlayBtn.setAttribute("aria-pressed", state.showOverlay ? "true" : "false");
         drawChart();
       });
-      chartHead.appendChild(overlayBtn);
+      chartCtrls.appendChild(overlayBtn);
     }
+    var czOut = el(doc, "button", "cns-ed-btn", localize(tFn, "mission.exp.zoom_out"));
+    czOut.type = "button";
+    var czFit = el(doc, "button", "cns-ed-btn", localize(tFn, "mission.exp.zoom_fit"));
+    czFit.type = "button";
+    var czIn = el(doc, "button", "cns-ed-btn", localize(tFn, "mission.exp.zoom_in"));
+    czIn.type = "button";
+    czOut.addEventListener("click", function () { state.chartZoom = Math.max(1, Number((state.chartZoom / 1.35).toFixed(2))); drawChart(); });
+    czFit.addEventListener("click", function () { state.chartZoom = 1; drawChart(); });
+    czIn.addEventListener("click", function () { state.chartZoom = Math.min(4, Number((state.chartZoom * 1.35).toFixed(2))); drawChart(); });
+    chartCtrls.appendChild(czOut);
+    chartCtrls.appendChild(czFit);
+    chartCtrls.appendChild(czIn);
+    chartHead.appendChild(chartCtrls);
     chartSec.appendChild(chartHead);
-    var chartHost = el(doc, "div", "");
+    if (env && finiteNum(env.total_trials) > ordered.length) {
+      chartSec.appendChild(el(doc, "div", "cns-ed-subtitle", localize(tFn, "mission.exp.envelope_note", {
+        shown: env.points.length,
+        total: finiteNum(env.total_trials)
+      })));
+    }
+    var chartHost = el(doc, "div", "cns-ed-tree-wrap");
     chartSec.appendChild(chartHost);
 
-    var chartPoints = ordered.filter(function (it) { return it.metric.candidate !== null; });
+    var chartPoints = env
+      ? env.points.map(function (pt, idx) {
+          var pid = sanitizeText(pt.node_id || ("env-" + idx));
+          return {
+            id: pid,
+            node: byId[pid] ? byId[pid].node : {
+              node_id: pid,
+              title: sanitizeText(pt.title || ("Wave " + pt.wave)),
+              epistemic_mark: pt.epistemic_mark || "claim",
+              metric: { candidate_value: pt.value, wave: pt.wave, keep_decision: pt.status }
+            },
+            metric: {
+              candidate: finiteNum(pt.value),
+              wave: finiteNum(pt.wave) || 0,
+              keepDecision: sanitizeText(pt.status || "keep")
+            },
+            outcome: sanitizeText(pt.status || "keep")
+          };
+        }).filter(function (it) { return it.metric.candidate !== null; })
+      : ordered.filter(function (it) { return it.metric.candidate !== null; });
 
     function drawChart() {
       clearNode(chartHost);
@@ -819,6 +877,10 @@
         role: "img",
         "aria-label": localize(tFn, "mission.exp.chart_title")
       });
+      if (state.chartZoom > 1) {
+        svg.style.width = Math.round(state.chartZoom * 100) + "%";
+        svg.style.minWidth = Math.round(width * state.chartZoom) + "px";
+      }
 
       // Horizontal guide gridlines (3 lines: max, mid, min)
       var gridVals = [maxV, (minV + maxV) / 2, minV];
@@ -1047,6 +1109,18 @@
         filterBar.appendChild(btn);
       })(filterOptions[fo]);
     }
+    var tzOut = el(doc, "button", "cns-ed-btn", localize(tFn, "mission.exp.zoom_out"));
+    tzOut.type = "button";
+    var tzFit = el(doc, "button", "cns-ed-btn", localize(tFn, "mission.exp.zoom_fit"));
+    tzFit.type = "button";
+    var tzIn = el(doc, "button", "cns-ed-btn", localize(tFn, "mission.exp.zoom_in"));
+    tzIn.type = "button";
+    tzOut.addEventListener("click", function () { state.treeZoom = Math.max(0.6, Number((state.treeZoom / 1.25).toFixed(2))); drawTree(); });
+    tzFit.addEventListener("click", function () { state.treeZoom = 1; drawTree(); });
+    tzIn.addEventListener("click", function () { state.treeZoom = Math.min(3.5, Number((state.treeZoom * 1.25).toFixed(2))); drawTree(); });
+    filterBar.appendChild(tzOut);
+    filterBar.appendChild(tzFit);
+    filterBar.appendChild(tzIn);
     treeHead.appendChild(filterBar);
     treeSec.appendChild(treeHead);
 
@@ -1113,6 +1187,10 @@
         role: "img",
         "aria-label": localize(tFn, "mission.exp.tree_title")
       });
+      if (state.treeZoom !== 1) {
+        svg.style.minWidth = Math.round(svgW * state.treeZoom) + "px";
+        svg.style.height = Math.round(svgH * state.treeZoom) + "px";
+      }
       for (var col = 0; col < waveKeys.length; col++) {
         var grp = waveMap[waveKeys[col]];
         var cx = waveKeys.length === 1 ? svgW / 2 : 72 + (col / (waveKeys.length - 1)) * (svgW - 144);
@@ -1454,12 +1532,20 @@
     addKpi(localize(tFn, "mission.dialectic.kpi_contested"), contestedCount);
     root.appendChild(kpiRow);
 
+    var feedMetaPag = data.feed_pagination && typeof data.feed_pagination === "object"
+      ? data.feed_pagination
+      : (data.pagination && typeof data.pagination === "object" ? data.pagination : null);
     var state = {
       selectedId: nodes.length ? sanitizeText(nodes[0].node_id || nodes[0].id || "") : "",
       relFilter: "all",
-      actFilter: "all",
-      sortMode: "newest",
-      highlightedFeedId: ""
+      actFilter: (feedMetaPag && feedMetaPag.act) ? sanitizeText(feedMetaPag.act) : "all",
+      sortMode: (feedMetaPag && feedMetaPag.sort) ? sanitizeText(feedMetaPag.sort) : "newest",
+      highlightedFeedId: "",
+      graphZoom: 1,
+      feedOffset: feedEntries.length,
+      feedTotal: feedMetaPag ? (finiteNum(feedMetaPag.total_filtered !== undefined ? feedMetaPag.total_filtered : feedMetaPag.total) || feedEntries.length) : feedEntries.length,
+      feedHasMore: Boolean(feedMetaPag && feedMetaPag.has_more),
+      feedLoadingMore: false
     };
 
     // Section 1: Interactive Hypothesis & Argument Graph
@@ -1493,6 +1579,18 @@
         relBar.appendChild(rBtn);
       })(relOpts[ro]);
     }
+    var gzOut = el(doc, "button", "cns-ed-btn", localize(tFn, "mission.dialectic.zoom_out"));
+    gzOut.type = "button";
+    var gzFit = el(doc, "button", "cns-ed-btn", localize(tFn, "mission.dialectic.zoom_fit"));
+    gzFit.type = "button";
+    var gzIn = el(doc, "button", "cns-ed-btn", localize(tFn, "mission.dialectic.zoom_in"));
+    gzIn.type = "button";
+    gzOut.addEventListener("click", function () { state.graphZoom = Math.max(0.6, Number((state.graphZoom / 1.25).toFixed(2))); drawGraphSvg(); });
+    gzFit.addEventListener("click", function () { state.graphZoom = 1; drawGraphSvg(); });
+    gzIn.addEventListener("click", function () { state.graphZoom = Math.min(3.5, Number((state.graphZoom * 1.25).toFixed(2))); drawGraphSvg(); });
+    relBar.appendChild(gzOut);
+    relBar.appendChild(gzFit);
+    relBar.appendChild(gzIn);
     graphHead.appendChild(relBar);
     graphSec.appendChild(graphHead);
 
@@ -1528,6 +1626,10 @@
         role: "img",
         "aria-label": localize(tFn, "mission.dialectic.graph_title")
       });
+      if (state.graphZoom !== 1) {
+        svg.style.minWidth = Math.round(svgW * state.graphZoom) + "px";
+        svg.style.height = Math.round(svgH * state.graphZoom) + "px";
+      }
 
       var pos = {};
       for (var c = 0; c < nonEmptyLanes.length; c++) {
@@ -1778,8 +1880,92 @@
     feedSec.appendChild(actBar);
 
     var feedList = el(doc, "div", "cns-ed-feed-list");
+    var feedMoreWrap = el(doc, "div", "cns-ed-actions");
     feedSec.appendChild(feedList);
+    feedSec.appendChild(feedMoreWrap);
     root.appendChild(feedSec);
+
+    function loadMoreFeed() {
+      if (state.feedLoadingMore || !state.feedHasMore) return;
+      state.feedLoadingMore = true;
+      renderLoadMoreBtn();
+      var lim = (feedMetaPag && finiteNum(feedMetaPag.limit)) || 80;
+      var qs = "limit=" + encodeURIComponent(String(lim)) +
+        "&offset=" + encodeURIComponent(String(state.feedOffset)) +
+        "&sort=" + encodeURIComponent(state.sortMode) +
+        (state.actFilter && state.actFilter !== "all" ? "&act=" + encodeURIComponent(state.actFilter) : "");
+      var req = (ctx && typeof ctx.fetchLens === "function")
+        ? Promise.resolve(ctx.fetchLens(DIALECTIC_LENS_ID, { limit: lim, offset: state.feedOffset, act: state.actFilter, sort: state.sortMode }, qs))
+        : (typeof fetch === "function"
+            ? fetch(resolveLensApiUrl(ctx, DIALECTIC_LENS_ID) + "?" + qs, { credentials: "same-origin" }).then(function (res) {
+                if (!res.ok) throw new Error("HTTP " + res.status);
+                return res.json();
+              })
+            : Promise.reject(new Error("fetch_unavailable")));
+      req.then(function (nextPayload) {
+        state.feedLoadingMore = false;
+        var nextArr = nextPayload && Array.isArray(nextPayload.feed) ? nextPayload.feed : [];
+        var seenIds = {};
+        for (var s = 0; s < feedEntries.length; s++) seenIds[feedEntries[s].id] = true;
+        for (var ni = 0; ni < nextArr.length; ni++) {
+          var nf = nextArr[ni] || {};
+          var nId = sanitizeText(nf.id || nf.node_id || ("feed-more-" + state.feedOffset + "-" + ni));
+          if (seenIds[nId]) continue;
+          seenIds[nId] = true;
+          var nAct = sanitizeText(nf.act || nf.kind || "finding").trim().toLowerCase();
+          if (REASONING_ACTS.indexOf(nAct) === -1) nAct = "finding";
+          feedEntries.push({
+            id: nId,
+            act: nAct,
+            title: sanitizeText(nf.title || nId),
+            body: sanitizeText(nf.body || nf.summary || ""),
+            author: sanitizeText(nf.author || ""),
+            created_at: sanitizeText(nf.created_at || nf.updated_at || ""),
+            seq: finiteNum(nf.seq) || feedEntries.length,
+            epistemic_mark: sanitizeText(nf.epistemic_mark || "claim").toLowerCase(),
+            stance: sanitizeText(nf.stance || "").toLowerCase(),
+            cites: Array.isArray(nf.cites) ? nf.cites.map(sanitizeText).filter(Boolean) : [],
+            cited_by_count: finiteNum(nf.cited_by_count) || 0,
+            replies: Array.isArray(nf.replies) ? nf.replies : [],
+            epic: sanitizeText(nf.epic || ""),
+            card_id: sanitizeText(nf.card_id || ""),
+            decision_id: sanitizeText(nf.decision_id || ""),
+            href: sanitizeText(nf.href || "")
+          });
+        }
+        state.feedOffset += nextArr.length;
+        var nPag = nextPayload && nextPayload.feed_pagination;
+        if (nPag && typeof nPag === "object") {
+          state.feedHasMore = Boolean(nPag.has_more);
+          state.feedTotal = finiteNum(nPag.total_filtered) || state.feedTotal;
+        } else {
+          state.feedHasMore = false;
+        }
+        drawFeed();
+      }).catch(function () {
+        state.feedLoadingMore = false;
+        renderLoadMoreBtn();
+      });
+    }
+
+    function renderLoadMoreBtn() {
+      clearNode(feedMoreWrap);
+      if (!state.feedHasMore) return;
+      var rem = Math.max(0, state.feedTotal - state.feedOffset);
+      var btn = el(
+        doc,
+        "button",
+        "cns-ed-btn cns-ed-btn-primary",
+        state.feedLoadingMore
+          ? localize(tFn, "mission.dialectic.feed_loading_more")
+          : localize(tFn, "mission.dialectic.feed_load_more", { remaining: rem })
+      );
+      btn.type = "button";
+      btn.setAttribute("data-feed-load-more", "true");
+      btn.disabled = state.feedLoadingMore;
+      btn.addEventListener("click", loadMoreFeed);
+      feedMoreWrap.appendChild(btn);
+    }
 
     function drawFeed() {
       clearNode(feedList);
@@ -1895,6 +2081,7 @@
     drawGraphSvg();
     updateArgInspector(state.selectedId);
     drawFeed();
+    renderLoadMoreBtn();
   }
 
   function renderDialecticalLens(container, ctx) {

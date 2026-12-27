@@ -19638,6 +19638,10 @@ def create_live_server(
                     return
                 lens_q = (qs.get("lens") or [""])[0].strip() or None
                 gaps_q = (qs.get("gaps") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                try:
+                    gap_lim_q = max(1, min(int((qs.get("gap_limit") or ["50"])[0]), 500))
+                except ValueError:
+                    gap_lim_q = 50
                 no_store = bool(
                     fr_mod.viewer_has_no_disk_index_mount(ctx.repo_root, viewer=req_viewer)
                 )
@@ -19646,7 +19650,7 @@ def create_live_server(
                     sig = None if no_store else fr_mod.frontier_disk_signature(ctx.repo_root, lens_id=lens_q)
                     raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
                         "frontier",
-                        f"{lens_q or ''}|{int(gaps_q)}",
+                        f"{lens_q or ''}|{int(gaps_q)}|{gap_lim_q}",
                         viewer_hash=req_clearance_hash,
                         sig=sig,
                         bypass_cache=(force or no_store),
@@ -19657,6 +19661,7 @@ def create_live_server(
                                 viewer=req_viewer,
                                 lens_id=lens_q,
                                 gaps_only=gaps_q,
+                                gap_limit=gap_lim_q,
                                 config_path=ctx.config_path,
                             ),
                         },
@@ -19735,15 +19740,60 @@ def create_live_server(
                 except ValueError:
                     off_l = 0
                 state_l = (qs.get("state") or [""])[0].strip().lower() or None
+                focus_l = (qs.get("focus") or [""])[0].strip().lower() or None
+                raw_depth_l = (qs.get("depth") or [""])[0].strip()
+                try:
+                    depth_l = int(raw_depth_l) if raw_depth_l != "" else None
+                except ValueError:
+                    depth_l = None
+                namespace_l = (qs.get("namespace") or [""])[0].strip() or None
+                q_l = (qs.get("q") or [""])[0].strip() or None
+                focus_node_l = (qs.get("focus_node") or [""])[0].strip() or None
+                try:
+                    hops_l = max(0, min(int((qs.get("hops") or ["2"])[0]), 3))
+                except ValueError:
+                    hops_l = 2
+                raw_wmin_l = (qs.get("wave_min") or [""])[0].strip()
+                try:
+                    wave_min_l = int(raw_wmin_l) if raw_wmin_l != "" else None
+                except ValueError:
+                    wave_min_l = None
+                raw_wmax_l = (qs.get("wave_max") or [""])[0].strip()
+                try:
+                    wave_max_l = int(raw_wmax_l) if raw_wmax_l != "" else None
+                except ValueError:
+                    wave_max_l = None
+                act_l = (qs.get("act") or [""])[0].strip().lower() or None
+                sort_l = (qs.get("sort") or ["newest"])[0].strip().lower()
+                if sort_l not in ("newest", "most_cited"):
+                    sort_l = "newest"
                 no_store = bool(
                     fr_mod.viewer_has_no_disk_index_mount(ctx.repo_root, viewer=req_viewer)
                 )
                 cache_ctrl = "no-store" if no_store else "no-cache"
+                lens_cache_key = "|".join(
+                    [
+                        safe_lens_id,
+                        str(lim_l),
+                        str(off_l),
+                        state_l or "",
+                        focus_l or "",
+                        "" if depth_l is None else str(depth_l),
+                        namespace_l or "",
+                        q_l or "",
+                        focus_node_l or "",
+                        str(hops_l),
+                        "" if wave_min_l is None else str(wave_min_l),
+                        "" if wave_max_l is None else str(wave_max_l),
+                        act_l or "",
+                        sort_l,
+                    ]
+                )
                 try:
                     sig = None if no_store else fr_mod.frontier_disk_signature(ctx.repo_root, lens_id=safe_lens_id)
                     raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
                         "lens",
-                        f"{safe_lens_id}|{lim_l}|{off_l}|{state_l or ''}",
+                        lens_cache_key,
                         viewer_hash=req_clearance_hash,
                         sig=sig,
                         bypass_cache=(force or no_store),
@@ -19756,6 +19806,16 @@ def create_live_server(
                                 limit=lim_l,
                                 offset=off_l,
                                 state=state_l,
+                                focus=focus_l,
+                                depth=depth_l,
+                                namespace=namespace_l,
+                                q=q_l,
+                                focus_node=focus_node_l,
+                                hops=hops_l,
+                                wave_min=wave_min_l,
+                                wave_max=wave_max_l,
+                                act=act_l,
+                                sort=sort_l,
                                 config_path=ctx.config_path,
                             ),
                         },

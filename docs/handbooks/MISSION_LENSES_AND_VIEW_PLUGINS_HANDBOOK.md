@@ -273,7 +273,23 @@ When `cns/hub.yaml` omits a `lens:` block, SwarmCNS Hub chooses a default Missio
 
 Hub serves only Tier-1 declarative JSON snapshots (`cns.hub.lens.v1`, `<= 512 KiB` raw) uploaded alongside OIDC-attested CI reports and edge-cached from R2 via `GET /api/v1/swarms/<slug>/lens`.
 
-### 5.6 Security Invariants & Operational Limits
+### 5.6 Hyperscale Lens Architecture (17M-Line / 100K-Trial / 50K-Post Campaigns)
+
+To keep Mission Lenses responsive (`<15 KiB` Macro payloads and `<100 ms` interactive redraws) on massive formalization, optimization, and dialectical campaigns, `GET /api/lens/<lens_id>` and `build_lens()` enforce server-side aggregation and windowing after `ViewerContext` privacy filtering:
+
+| Capability | Query Param / Field | Behavior |
+| :--- | :--- | :--- |
+| **Pre-aggregated Depth Bins** | `depth_bins` | Always computed across all matching nodes (`O(depth_layers)`, `<15 KiB`) so the Import-Depth Scrubber reflects the entire graph even when nodes are windowed |
+| **Macro Namespace Clusters** | `namespace_clusters` | Prioritized module/namespace super-nodes (`<= 100` clusters) ranked by `stuck`/`testing`/`backtracked` count, powering clickable cluster drill-down |
+| **Active Window Focus** | `focus=frontier\|gaps\|clusters\|all` | Defaults to `frontier` when matching nodes exceed `500` (returning top Gap Ledger bottlenecks, active races, recent `DEAD_END`s, and 1–2 hop context up to `limit`); `clusters` returns Macro super-nodes only |
+| **Scoped Drill-Down Filters** | `depth`, `namespace`, `q`, `focus_node`, `hops` | Filter to a single depth layer, module prefix, search substring, or local N-hop cone (`hops` default `2`, max `3`); all params are included in the HTTP `ETag` cache key |
+| **Experiments Envelope** | `trajectory_envelope` | Compresses 100K-trial runs into monotonic new-best frontier steps plus downsampled wave buckets (`<= 120` points, `<15 KiB`); optional `wave_min` / `wave_max` filter |
+| **Paginated Epistemic Feed** | `act`, `sort`, `limit`, `offset`, `feed_pagination` | Server-side filtering (`newest` or `most_cited`) and cursor-free pagination (`has_more`, `total_filtered`) with a **Load more** control in `reasoning-dialectic` |
+| **Bounded Frontier Summary** | `gap_limit` / `gap_total` | `build_frontier()` caps sparklines at `<= 120` buckets and `gap_ledger` default page to top `50` gaps while reporting `gap_total` |
+
+Every Mission Lens surface supports large datasets interactively without trapping users in fixed frames: horizontally scrollable Import-Depth Scrubbers (`Fit` / `Expand` toggle), directed curved Bézier dependency graphs with drag-to-pan, wheel zoom, `+` / `−` / `Fit` controls, label-aware auto-Fit, hover/select ancestor-descendant path highlighting, inline legends, and responsive `devicePixelRatio` canvases.
+
+### 5.7 Security Invariants & Operational Limits
 
 - **Zero DOM HTML sinks & zero CDN URLs:** All three lens assets (`cns-lens-widget.js`, `lens_lean.js`, `lens_exp_dialectic.js`) are statically verified by `scripts/check_cns_invariants.py` to contain zero `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, or external CDN references.
 - **Zero Tier-0 startup overhead:** On plain Git repositories without problem-solving modules or custom frontier streams, `framework/cns_frontier.py` imports zero `sqlite3` modules and zero `modules/*` packages statically.

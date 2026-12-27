@@ -126,7 +126,24 @@
     "mission.lean.tree_showing_all": "Showing {shown} of {total} nodes",
     "mission.lean.zoom_in": "Zoom in",
     "mission.lean.zoom_out": "Zoom out",
-    "mission.lean.zoom_reset": "Reset view",
+    "mission.lean.zoom_reset": "Fit",
+    "mission.lean.depth_fit": "Fit",
+    "mission.lean.depth_expand": "Expand",
+    "mission.lean.depth_col_label": "Depth {depth}",
+    "mission.lean.depth_col_main": "Depth {depth} \u00B7 Main",
+    "mission.lean.focus_frontier": "Frontier",
+    "mission.lean.focus_gaps": "Gaps",
+    "mission.lean.focus_clusters": "Clusters",
+    "mission.lean.focus_all": "All",
+    "mission.lean.search_placeholder": "Search nodes, titles, or summaries\u2026",
+    "mission.lean.search_btn": "Search",
+    "mission.lean.clear_filter": "Clear filter",
+    "mission.lean.clusters_title": "Namespace Clusters",
+    "mission.lean.clusters_hint": "Click a module cluster to drill into its dependencies and active gaps.",
+    "mission.lean.cluster_depths": "Depth {min}\u2013{max}",
+    "mission.lean.cluster_kernel": "{count} kernel",
+    "mission.lean.filter_active": "Filter: {label}",
+    "mission.lean.window_notice": "Windowed to {shown} of {total} total nodes",
     "mission.lean.inspector_title": "Declaration Inspector",
     "mission.lean.inspector_empty": "Select a Lean node to inspect its signature, imports, races, and failure notes.",
     "mission.lean.inspector_close": "Close inspector",
@@ -191,7 +208,7 @@
     ".cns-ml-spark-card{background:var(--bg-elevated,#f8fafc);border:1px solid var(--border,#dce3ee);border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;min-width:0;}",
     ".cns-ml-spark-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px;}",
     ".cns-ml-spark-val{font-size:14px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--text-primary,#0f172a);}",
-    ".cns-ml-spark-svg{width:100%;height:42px;display:block;overflow:visible;}",
+    ".cns-ml-spark-svg{width:100%;max-height:48px;height:auto;display:block;overflow:visible;}",
     ".cns-ml-spark-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:11px;color:var(--text-secondary,#475569);}",
     ".cns-ml-link{color:var(--accent,#2563eb);text-decoration:none;font-weight:600;background:transparent;border:none;padding:0;cursor:pointer;font-size:inherit;}",
     ".cns-ml-link:hover{text-decoration:underline;}",
@@ -201,8 +218,20 @@
     ".cns-ml-btn-promote{border-color:var(--warn,#d97706);color:var(--warn,#d97706);background:var(--bg-surface,#ffffff);}",
     ".cns-ml-btn-promote:hover{background:#fef3c7;}",
     ".cns-ml-scrubber-ends{display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted,#64748b);margin-bottom:4px;}",
-    ".cns-ml-hist{display:flex;align-items:flex-end;gap:3px;min-height:132px;padding:6px 4px 2px;overflow-x:auto;touch-action:none;user-select:none;}",
-    ".cns-ml-hist-col{display:flex;flex-direction:column;align-items:center;gap:3px;min-width:18px;flex:1 0 18px;border:1px solid transparent;border-radius:5px;padding:2px 1px;background:transparent;color:inherit;cursor:pointer;}",
+    ".cns-ml-hist{display:flex;align-items:flex-end;gap:3px;min-height:132px;padding:6px 4px 2px;overflow-x:auto;scroll-behavior:smooth;touch-action:none;user-select:none;}",
+    ".cns-ml-hist.is-compact .cns-ml-hist-col{min-width:12px;flex:1 1 12px;}",
+    ".cns-ml-hist-col{display:flex;flex-direction:column;align-items:center;gap:3px;min-width:24px;flex:1 0 24px;border:1px solid transparent;border-radius:5px;padding:2px 1px;background:transparent;color:inherit;cursor:pointer;}",
+    ".cns-ml-scale-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;}",
+    ".cns-ml-chip{border:1px solid var(--border-strong,#cbd5e1);background:var(--bg-surface,#ffffff);color:var(--text-primary,#0f172a);border-radius:999px;padding:3px 10px;font-size:11.5px;font-weight:600;cursor:pointer;}",
+    ".cns-ml-chip:hover,.cns-ml-chip:focus-visible{border-color:var(--accent,#2563eb);outline:none;}",
+    ".cns-ml-chip[aria-pressed='true']{background:var(--accent,#2563eb);border-color:var(--accent,#2563eb);color:#ffffff;}",
+    ".cns-ml-search-form{display:flex;flex-wrap:wrap;align-items:center;gap:6px;flex:1;justify-content:flex-end;min-width:200px;}",
+    ".cns-ml-search-input{border:1px solid var(--border-strong,#cbd5e1);background:var(--bg-elevated,#f8fafc);color:var(--text-primary,#0f172a);border-radius:6px;padding:4px 9px;font-size:12px;min-width:160px;max-width:280px;flex:1;}",
+    ".cns-ml-cluster-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:8px;margin-top:8px;}",
+    ".cns-ml-cluster-card{display:flex;flex-direction:column;align-items:flex-start;gap:4px;text-align:start;background:var(--bg-elevated,#f8fafc);border:1px solid var(--border,#dce3ee);border-radius:8px;padding:9px 10px;color:inherit;cursor:pointer;font-size:12px;}",
+    ".cns-ml-cluster-card:hover,.cns-ml-cluster-card:focus-visible,.cns-ml-cluster-card.is-active{border-color:var(--accent,#2563eb);background:var(--accent-soft,#e8f0fe);outline:none;}",
+    ".cns-ml-cluster-bar{display:flex;width:100%;height:5px;border-radius:999px;overflow:hidden;background:var(--bg-subtle,#eef2f7);}",
+    ".cns-ml-cluster-bar span{height:100%;display:block;}",
     ".cns-ml-hist-col:focus-visible,.cns-ml-hist-col.is-active{border-color:var(--accent,#2563eb);background:var(--bg-elevated,#f8fafc);outline:none;}",
     ".cns-ml-hist-stack{display:flex;flex-direction:column-reverse;width:100%;min-height:96px;border-radius:3px;overflow:hidden;background:var(--bg-subtle,#eef2f7);}",
     ".cns-ml-hist-seg{width:100%;display:block;}",
@@ -388,7 +417,7 @@
     var pad = 4;
     var svg = svgEl(doc, "svg", {
       viewBox: "0 0 " + width + " " + height,
-      preserveAspectRatio: "none",
+      preserveAspectRatio: "xMidYMid meet",
       "class": "cns-ml-spark-svg cns-ml-ltr",
       role: "img",
       "aria-label": sanitizeText((opts && opts.title) || "Sparkline")
@@ -842,9 +871,36 @@
       if (gaps[gi] && gaps[gi].node_id) gapIds.add(sanitizeText(gaps[gi].node_id));
     }
 
+    // Derive edges from explicit data.edges plus fallback node.parents / node.children
+    var effectiveEdges = [];
+    var seenEdgeKey = new Set();
+    function addEffectiveEdge(fromId, toId, rel) {
+      var fs = sanitizeText(fromId).trim();
+      var ts = sanitizeText(toId).trim();
+      if (!fs || !ts || fs === ts) return;
+      var ek = fs + "->" + ts;
+      if (seenEdgeKey.has(ek)) return;
+      seenEdgeKey.add(ek);
+      effectiveEdges.push({ from: fs, to: ts, rel: sanitizeText(rel || "depends_on") });
+    }
+    for (var ee = 0; ee < edges.length; ee++) {
+      var eObj = edges[ee];
+      if (!eObj || typeof eObj !== "object") continue;
+      addEffectiveEdge(eObj.from || eObj.source, eObj.to || eObj.target, eObj.rel || eObj.type);
+    }
+    for (var en = 0; en < nodes.length; en++) {
+      var nObj = nodes[en];
+      if (!nObj || typeof nObj !== "object") continue;
+      var nId = sanitizeText(nObj.node_id || nObj.id || ("lean:" + en));
+      var ps = Array.isArray(nObj.parents) ? nObj.parents : [];
+      for (var pi = 0; pi < ps.length; pi++) addEffectiveEdge(ps[pi], nId, "depends_on");
+      var cs = Array.isArray(nObj.children) ? nObj.children : [];
+      for (var ci = 0; ci < cs.length; ci++) addEffectiveEdge(nId, cs[ci], "depends_on");
+    }
+
     return {
       nodes: nodes,
-      edges: edges,
+      edges: effectiveEdges,
       nodeById: nodeById,
       importsById: importsById,
       usedById: usedById,
@@ -852,7 +908,11 @@
       binByDepth: binMap,
       maxDepth: maxDepth,
       gapIds: gapIds,
-      gapLedger: gaps
+      gapLedger: gaps,
+      clusters: Array.isArray(data.namespace_clusters) ? data.namespace_clusters : [],
+      pagination: data.pagination && typeof data.pagination === "object" ? data.pagination : null,
+      focus: sanitizeText(data.focus || ""),
+      filters: data.filters && typeof data.filters === "object" ? data.filters : {}
     };
   }
 
@@ -901,8 +961,11 @@
     var maxY = -Infinity;
     var spatial = new Map();
 
+    var depthColumns = [];
     for (var col = 0; col < sortedDepths.length; col++) {
-      var arr = depthBuckets.get(sortedDepths[col]);
+      var colDepth = sortedDepths[col];
+      var colStartX = curX;
+      var arr = depthBuckets.get(colDepth);
       // Lightweight single-pass priority ordering for small/medium columns
       if (arr.length <= 2000) {
         arr.sort(function (ia, ib) {
@@ -919,7 +982,7 @@
         var sc = Math.floor(r / rowsInSub);
         var sr = r % rowsInSub;
         var x = curX + sc * (count > 2000 ? 14 : 26);
-        var y = padY + sr * rowGap;
+        var y = padY + 18 + sr * rowGap;
         xs[idx] = x;
         ys[idx] = y;
         var st = states[idx];
@@ -935,6 +998,12 @@
         if (bucketArr) bucketArr.push(idx);
         else spatial.set(hKey, [idx]);
       }
+      var colEndX = curX + Math.max(0, subCols - 1) * (count > 2000 ? 14 : 26);
+      depthColumns.push({
+        depth: colDepth,
+        x: (colStartX + colEndX) / 2,
+        isMain: colDepth === sortedDepths[sortedDepths.length - 1] && sortedDepths.length > 1
+      });
       curX += subCols * (count > 2000 ? 14 : 26) + colGap;
     }
 
@@ -951,6 +1020,7 @@
       idToIdx: idToIdx,
       spatial: spatial,
       cellSize: cellSize,
+      columns: depthColumns,
       bounds: { minX: minX, maxX: maxX, minY: minY, maxY: maxY }
     };
   }
@@ -985,12 +1055,91 @@
     return bestIdx;
   }
 
+  function collectLineageIndices(layout, edges, focusId) {
+    var nodeSet = new Set();
+    var edgeSet = new Set();
+    if (!focusId) return { nodeSet: nodeSet, edgeSet: edgeSet };
+    var startIdx = layout.idToIdx.get(focusId);
+    if (startIdx === undefined) return { nodeSet: nodeSet, edgeSet: edgeSet };
+    nodeSet.add(startIdx);
+    // Build fast index adjacency once (only runs on select/hover)
+    var upAdj = new Map();
+    var dnAdj = new Map();
+    for (var i = 0; i < edges.length; i++) {
+      var ed = edges[i];
+      if (!ed) continue;
+      var ai = layout.idToIdx.get(sanitizeText(ed.from || ed.source));
+      var bi = layout.idToIdx.get(sanitizeText(ed.to || ed.target));
+      if (ai === undefined || bi === undefined) continue;
+      if (!dnAdj.has(ai)) dnAdj.set(ai, []);
+      dnAdj.get(ai).push({ nb: bi, ei: i });
+      if (!upAdj.has(bi)) upAdj.set(bi, []);
+      upAdj.get(bi).push({ nb: ai, ei: i });
+    }
+    var upQ = [startIdx];
+    while (upQ.length) {
+      var cu = upQ.shift();
+      var uList = upAdj.get(cu) || [];
+      for (var u = 0; u < uList.length; u++) {
+        edgeSet.add(uList[u].ei);
+        if (!nodeSet.has(uList[u].nb)) {
+          nodeSet.add(uList[u].nb);
+          upQ.push(uList[u].nb);
+        }
+      }
+    }
+    var dnQ = [startIdx];
+    while (dnQ.length) {
+      var cd = dnQ.shift();
+      var dList = dnAdj.get(cd) || [];
+      for (var d = 0; d < dList.length; d++) {
+        edgeSet.add(dList[d].ei);
+        if (!nodeSet.has(dList[d].nb)) {
+          nodeSet.add(dList[d].nb);
+          dnQ.push(dList[d].nb);
+        }
+      }
+    }
+    return { nodeSet: nodeSet, edgeSet: edgeSet };
+  }
+
+  function drawCurvedEdgeWithArrow(ctx, ax, ay, bx, by, targetRad, color, lineW, drawArrow) {
+    var midX = (ax + bx) / 2;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineW;
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    if (typeof ctx.bezierCurveTo === "function") {
+      ctx.bezierCurveTo(midX, ay, midX, by, bx, by);
+    } else {
+      ctx.lineTo(bx, by);
+    }
+    ctx.stroke();
+    if (drawArrow && typeof ctx.closePath === "function") {
+      var dx = bx - midX;
+      var dy = 0;
+      if (Math.abs(dx) < 0.01) { dx = bx - ax; dy = by - ay; }
+      var ang = Math.atan2(dy, dx);
+      var tipX = bx - Math.cos(ang) * (targetRad + 2);
+      var tipY = by - Math.sin(ang) * (targetRad + 2);
+      var sz = Math.min(8, Math.max(4.5, lineW * 4.2));
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(tipX, tipY);
+      ctx.lineTo(tipX - sz * Math.cos(ang - 0.42), tipY - sz * Math.sin(ang - 0.42));
+      ctx.lineTo(tipX - sz * Math.cos(ang + 0.42), tipY - sz * Math.sin(ang + 0.42));
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
   function renderTreeToCanvas(ctx, layout, edges, view, selectedId, hoveredId) {
     var width = view.width;
     var height = view.height;
     var zoom = view.zoom;
     var panX = view.panX;
     var panY = view.panY;
+    var isDark = Boolean(view.isDark);
 
     ctx.save();
     ctx.clearRect(0, 0, width, height);
@@ -1002,14 +1151,39 @@
     var visMinY = (-panY) / zoom - 20;
     var visMaxY = (height - panY) / zoom + 20;
 
-    // 1. Draw edges (capped cleanly for 10K+ frame budget; selected node edges always drawn)
-    var selIdx = selectedId ? layout.idToIdx.get(selectedId) : -1;
+    // 0. Subtle column depth headers along the top
+    if (Array.isArray(layout.columns) && layout.columns.length && layout.count <= 2000) {
+      ctx.font = "600 10.5px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      ctx.fillStyle = view.headerColor || (isDark ? "#94a3b8" : "#64748b");
+      var hdrY = layout.bounds.minY - 34;
+      for (var hc = 0; hc < layout.columns.length; hc++) {
+        var colInfo = layout.columns[hc];
+        var hdrTxt = view.formatDepthHeader
+          ? view.formatDepthHeader(colInfo.depth, colInfo.isMain)
+          : ("Depth " + colInfo.depth + (colInfo.isMain ? " \u00B7 Main" : ""));
+        ctx.fillText(hdrTxt, colInfo.x, hdrY);
+      }
+      ctx.textAlign = "start";
+    }
+
+    // 1. Directed curved Bezier dependency links + upstream/downstream lineage highlight
+    var focusId = hoveredId || selectedId || "";
+    var lineage = focusId ? collectLineageIndices(layout, edges, focusId) : null;
     var edgeCap = layout.count > 1500 ? 600 : DEFAULT_MAX_EDGES_FULL;
-    ctx.lineWidth = Math.max(0.6, 1.1 / Math.max(zoom, 0.5));
+    var baseLineW = Math.max(0.7, 1.25 / Math.max(zoom, 0.5));
+    var hiLineW = Math.max(1.3, 2.1 / Math.max(zoom, 0.5));
+    var drawArrows = layout.count <= 250;
     var drawnEdges = 0;
-    ctx.strokeStyle = "rgba(100,116,139,0.28)";
-    ctx.beginPath();
+    var baseEdgeColor = lineage
+      ? (isDark ? "rgba(148,163,184,0.12)" : "rgba(100,116,139,0.12)")
+      : (isDark ? "rgba(148,163,184,0.44)" : "rgba(100,116,139,0.44)");
+    var hiEdgeColor = isDark ? "#60a5fa" : "#2563eb";
+    var refuteColor = isDark ? "rgba(248,113,113,0.8)" : "rgba(220,38,38,0.78)";
+
     for (var e = 0; e < edges.length && drawnEdges < edgeCap; e++) {
+      if (lineage && lineage.edgeSet.has(e)) continue;
       var ed = edges[e];
       if (!ed) continue;
       var ai = layout.idToIdx.get(sanitizeText(ed.from || ed.source));
@@ -1019,41 +1193,44 @@
       var bx = layout.xs[bi]; var by = layout.ys[bi];
       if ((ax < visMinX && bx < visMinX) || (ax > visMaxX && bx > visMaxX)) continue;
       if ((ay < visMinY && by < visMinY) || (ay > visMaxY && by > visMaxY)) continue;
-      ctx.moveTo(ax, ay);
-      ctx.lineTo(bx, by);
+      var rel = sanitizeText(ed.rel || ed.type || "");
+      var col = (rel === "refutes" || rel === "contradicts") && !lineage ? refuteColor : baseEdgeColor;
+      drawCurvedEdgeWithArrow(ctx, ax, ay, bx, by, layout.radii[bi], col, baseLineW, drawArrows && !lineage);
       drawnEdges += 1;
     }
-    ctx.stroke();
 
-    // Highlight incident edges for selected node
-    if (selIdx !== undefined && selIdx >= 0) {
-      ctx.strokeStyle = "#2563eb";
-      ctx.lineWidth = Math.max(1.2, 2.0 / Math.max(zoom, 0.5));
-      ctx.beginPath();
-      for (var se = 0; se < edges.length; se++) {
-        var sed = edges[se];
-        if (!sed) continue;
+    if (lineage && lineage.edgeSet.size) {
+      lineage.edgeSet.forEach(function (ei) {
+        var sed = edges[ei];
+        if (!sed) return;
         var sai = layout.idToIdx.get(sanitizeText(sed.from || sed.source));
         var sbi = layout.idToIdx.get(sanitizeText(sed.to || sed.target));
-        if (sai !== selIdx && sbi !== selIdx) continue;
-        if (sai === undefined || sbi === undefined) continue;
-        ctx.moveTo(layout.xs[sai], layout.ys[sai]);
-        ctx.lineTo(layout.xs[sbi], layout.ys[sbi]);
-      }
-      ctx.stroke();
+        if (sai === undefined || sbi === undefined) return;
+        var srel = sanitizeText(sed.rel || sed.type || "");
+        var scol = (srel === "refutes" || srel === "contradicts") ? refuteColor : hiEdgeColor;
+        drawCurvedEdgeWithArrow(ctx, layout.xs[sai], layout.ys[sai], layout.xs[sbi], layout.ys[sbi], layout.radii[sbi], scol, hiLineW, true);
+        drawnEdges += 1;
+      });
     }
 
-    // 2. Batch node fills per state color for fast 10K+ rendering
+    // 2. Batch node fills per state color for fast 10K+ rendering (always <= 7 fill() calls for count > 2500)
+    var splitLineageNodes = Boolean(lineage && layout.count <= 2500);
     var batches = {};
-    for (var st = 0; st < STATE_ORDER.length; st++) batches[STATE_ORDER[st]] = [];
+    var dimBatches = {};
+    for (var st = 0; st < STATE_ORDER.length; st++) {
+      batches[STATE_ORDER[st]] = [];
+      dimBatches[STATE_ORDER[st]] = [];
+    }
     var raceIndices = [];
     for (var i = 0; i < layout.count; i++) {
       var x = layout.xs[i];
       var y = layout.ys[i];
       if (x < visMinX || x > visMaxX || y < visMinY || y > visMaxY) continue;
       var sKey = layout.states[i] || "ready";
-      if (batches[sKey]) batches[sKey].push(i);
-      else batches.ready.push(i);
+      var isDim = splitLineageNodes && !lineage.nodeSet.has(i);
+      var targetMap = isDim ? dimBatches : batches;
+      if (targetMap[sKey]) targetMap[sKey].push(i);
+      else targetMap.ready.push(i);
       var nodeObj = layout.nodes[i];
       if (nodeObj && nodeObj.attempts && num(nodeObj.attempts.active_races, 0) > 0) {
         raceIndices.push(i);
@@ -1061,30 +1238,36 @@
     }
 
     var useSquares = layout.count > 2500 && zoom < 1.25;
-    for (var b = 0; b < STATE_ORDER.length; b++) {
-      var key = STATE_ORDER[b];
-      var list = batches[key];
-      if (!list.length) continue;
-      ctx.fillStyle = STATE_COLORS[key];
-      ctx.beginPath();
-      for (var k = 0; k < list.length; k++) {
-        var ni = list[k];
-        var nx = layout.xs[ni];
-        var ny = layout.ys[ni];
-        var nr = layout.radii[ni];
-        if (useSquares) {
-          ctx.rect(nx - nr, ny - nr, nr * 2, nr * 2);
-        } else {
-          ctx.moveTo(nx + nr, ny);
-          ctx.arc(nx, ny, nr, 0, TWO_PI);
+    function flushBatch(bMap, alpha) {
+      ctx.globalAlpha = alpha;
+      for (var b = 0; b < STATE_ORDER.length; b++) {
+        var key = STATE_ORDER[b];
+        var list = bMap[key];
+        if (!list.length) continue;
+        ctx.fillStyle = STATE_COLORS[key];
+        ctx.beginPath();
+        for (var k = 0; k < list.length; k++) {
+          var ni = list[k];
+          var nx = layout.xs[ni];
+          var ny = layout.ys[ni];
+          var nr = layout.radii[ni];
+          if (useSquares) {
+            ctx.rect(nx - nr, ny - nr, nr * 2, nr * 2);
+          } else {
+            ctx.moveTo(nx + nr, ny);
+            ctx.arc(nx, ny, nr, 0, TWO_PI);
+          }
         }
+        ctx.fill();
       }
-      ctx.fill();
     }
+    if (splitLineageNodes) flushBatch(dimBatches, 0.28);
+    flushBatch(batches, 1);
+    ctx.globalAlpha = 1;
 
     // 3. Outer halo for active parallel races
     if (raceIndices.length) {
-      ctx.strokeStyle = "#1d4ed8";
+      ctx.strokeStyle = isDark ? "#60a5fa" : "#1d4ed8";
       ctx.lineWidth = Math.max(1, 1.8 / Math.max(zoom, 0.5));
       ctx.beginPath();
       for (var ri = 0; ri < raceIndices.length; ri++) {
@@ -1098,7 +1281,7 @@
 
     // 4. Crisp labels when zoomed in or node count is compact
     if (layout.count <= 45 || zoom >= 1.55) {
-      ctx.fillStyle = view.labelColor || "#334155";
+      ctx.fillStyle = view.labelColor || (isDark ? "#e2e8f0" : "#1e293b");
       ctx.font = "11px sans-serif";
       ctx.textBaseline = "middle";
       var labelsDrawn = 0;
@@ -1109,16 +1292,18 @@
         var lNode = layout.nodes[li];
         var title = sanitizeText((lNode && (lNode.title || lNode.node_id)) || "").slice(0, 26);
         if (title) {
+          ctx.globalAlpha = lineage && !lineage.nodeSet.has(li) ? 0.35 : 1;
           ctx.fillText(title, lx + layout.radii[li] + 4, ly);
           labelsDrawn += 1;
         }
       }
+      ctx.globalAlpha = 1;
     }
 
     // 5. Selection & hover rings
     var hiIds = [
-      { id: hoveredId, color: "#64748b", width: 1.5 },
-      { id: selectedId, color: "#0f172a", width: 2.5 }
+      { id: hoveredId, color: isDark ? "#94a3b8" : "#64748b", width: 1.5 },
+      { id: selectedId, color: isDark ? "#f1f5f9" : "#0f172a", width: 2.5 }
     ];
     for (var h = 0; h < hiIds.length; h++) {
       if (!hiIds[h].id) continue;
@@ -1344,12 +1529,168 @@
     root.setAttribute("data-cns-lens", "lean-proof");
     if (opts.dir === "rtl" || opts.dir === "ltr") root.setAttribute("dir", opts.dir);
 
-    if (!index.nodes.length && !index.depthBins.length) {
+    var canReloadServer = Boolean(
+      typeof opts.fetchLens === "function" ||
+      (typeof fetch === "function" && (!opts.lensData || opts.allowServerReload))
+    );
+    var activeQuery = Object.assign({
+      focus: index.focus || "",
+      namespace: sanitizeText((index.filters && index.filters.namespace) || ""),
+      q: sanitizeText((index.filters && index.filters.q) || ""),
+      depth: (index.filters && index.filters.depth !== null && index.filters.depth !== undefined) ? index.filters.depth : null,
+      focus_node: sanitizeText((index.filters && index.filters.focus_node) || "")
+    }, opts._activeQuery || {});
+
+    function reloadWithQuery(patch) {
+      var nextQ = Object.assign({}, activeQuery, patch || {});
+      if (typeof opts.onQueryChange === "function") {
+        opts.onQueryChange(nextQ);
+        return;
+      }
+      var params = ["limit=" + DEFAULT_LENS_FETCH_LIMIT];
+      if (nextQ.focus) params.push("focus=" + encodeURIComponent(nextQ.focus));
+      if (nextQ.namespace) params.push("namespace=" + encodeURIComponent(nextQ.namespace));
+      if (nextQ.q) params.push("q=" + encodeURIComponent(nextQ.q));
+      if (nextQ.depth !== null && nextQ.depth !== undefined && nextQ.depth !== "") params.push("depth=" + encodeURIComponent(String(nextQ.depth)));
+      if (nextQ.focus_node) params.push("focus_node=" + encodeURIComponent(nextQ.focus_node));
+      var qs = params.join("&");
+      var nextOpts = Object.assign({}, opts, { lensData: null, forceReload: true, _activeQuery: nextQ });
+      if (typeof opts.fetchLens === "function") {
+        Promise.resolve(opts.fetchLens("lean-proof", nextQ, qs)).then(function (nextPayload) {
+          if (nextPayload) {
+            _lensPayloadCache["lean-proof"] = nextPayload;
+            renderLeanPayload(container, nextPayload, Object.assign({}, opts, { _activeQuery: nextQ }));
+          }
+        }).catch(function () {});
+        return;
+      }
+      if (canReloadServer && typeof fetch === "function") {
+        var lensApi = opts.lensApi || "/api/lens";
+        fetch(lensApi + "/lean-proof?" + qs, { credentials: "same-origin" })
+          .then(function (res) { if (!res.ok) throw new Error("HTTP " + res.status); return res.json(); })
+          .then(function (nextPayload) {
+            _lensPayloadCache["lean-proof"] = nextPayload;
+            renderLeanPayload(container, nextPayload, Object.assign({}, opts, { _activeQuery: nextQ }));
+          })
+          .catch(function () {});
+      }
+    }
+
+    // --- Hyperscale Controls Bar (Focus pills + Search + Active Filter pill) ---
+    var scalePanel = el(doc, "div", "cns-ml-panel");
+    var scaleBar = el(doc, "div", "cns-ml-scale-bar");
+    var focusGroup = el(doc, "div", "cns-ml-toolbar-group");
+    var focusModes = ["frontier", "gaps", "clusters", "all"];
+    for (var fm = 0; fm < focusModes.length; fm++) {
+      (function (fMode) {
+        var fBtn = el(doc, "button", "cns-ml-chip", tr("mission.lean.focus_" + fMode));
+        fBtn.type = "button";
+        fBtn.setAttribute("data-focus-mode", fMode);
+        fBtn.setAttribute("aria-pressed", (activeQuery.focus || "all") === fMode ? "true" : "false");
+        fBtn.addEventListener("click", function () {
+          reloadWithQuery({ focus: fMode, focus_node: "" });
+        });
+        focusGroup.appendChild(fBtn);
+      })(focusModes[fm]);
+    }
+    scaleBar.appendChild(focusGroup);
+
+    var searchForm = el(doc, "form", "cns-ml-search-form");
+    var searchInput = el(doc, "input", "cns-ml-search-input");
+    searchInput.type = "search";
+    searchInput.value = activeQuery.q || "";
+    searchInput.placeholder = tr("mission.lean.search_placeholder");
+    searchInput.setAttribute("aria-label", tr("mission.lean.search_placeholder"));
+    var searchBtn = el(doc, "button", "cns-ml-chip", tr("mission.lean.search_btn"));
+    searchBtn.type = "submit";
+    searchForm.appendChild(searchInput);
+    searchForm.appendChild(searchBtn);
+    searchForm.addEventListener("submit", function (ev) {
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      reloadWithQuery({ q: sanitizeText(searchInput.value).trim() });
+    });
+    scaleBar.appendChild(searchForm);
+    scalePanel.appendChild(scaleBar);
+
+    var filterRow = el(doc, "div", "cns-ml-toolbar-group");
+    if (index.pagination && num(index.pagination.total_nodes, 0) > index.nodes.length) {
+      filterRow.appendChild(el(doc, "span", "cns-ml-muted", tr("mission.lean.window_notice", {
+        shown: index.nodes.length,
+        total: num(index.pagination.total_nodes, index.nodes.length)
+      })));
+    }
+    var activeFilterParts = [];
+    if (activeQuery.namespace) activeFilterParts.push(activeQuery.namespace);
+    if (activeQuery.focus_node) activeFilterParts.push(activeQuery.focus_node);
+    if (activeQuery.q) activeFilterParts.push("\"" + activeQuery.q + "\"");
+    if (activeFilterParts.length) {
+      filterRow.appendChild(el(doc, "span", "cns-ml-badge", tr("mission.lean.filter_active", { label: activeFilterParts.join(" · ") })));
+      var clearBtn = el(doc, "button", "cns-ml-chip", tr("mission.lean.clear_filter"));
+      clearBtn.type = "button";
+      clearBtn.addEventListener("click", function () {
+        reloadWithQuery({ namespace: "", q: "", focus_node: "", depth: null });
+      });
+      filterRow.appendChild(clearBtn);
+    }
+    if (filterRow.childNodes.length) scalePanel.appendChild(filterRow);
+    root.appendChild(scalePanel);
+
+    if (!index.nodes.length && !index.depthBins.length && !index.clusters.length) {
       var emptyPanel = el(doc, "div", "cns-ml-panel");
       emptyPanel.appendChild(el(doc, "div", "cns-ml-empty", tr("mission.lean.empty")));
       root.appendChild(emptyPanel);
       container.appendChild(root);
       return { root: root, index: index };
+    }
+
+    // --- Clickable Macro Namespace Cluster Cards (supports 17M-line campaigns) ---
+    if (index.clusters.length > 0 && (activeQuery.focus === "clusters" || index.clusters.length > 1 || (index.pagination && num(index.pagination.total_nodes, 0) > 500))) {
+      var clPanel = el(doc, "div", "cns-ml-panel");
+      var clHead = el(doc, "div", "cns-ml-head");
+      var clLeft = el(doc, "div", "");
+      clLeft.appendChild(el(doc, "h3", "cns-ml-title", tr("mission.lean.clusters_title")));
+      clLeft.appendChild(el(doc, "p", "cns-ml-sub", tr("mission.lean.clusters_hint")));
+      clHead.appendChild(clLeft);
+      clPanel.appendChild(clHead);
+      var clGrid = el(doc, "div", "cns-ml-cluster-grid");
+      var clCap = Math.min(index.clusters.length, 48);
+      for (var ci = 0; ci < clCap; ci++) {
+        (function (cl) {
+          var cBtn = el(doc, "button", "cns-ml-cluster-card" + (activeQuery.namespace === cl.cluster_id ? " is-active" : ""));
+          cBtn.type = "button";
+          cBtn.setAttribute("data-cluster-id", sanitizeText(cl.cluster_id));
+          cBtn.appendChild(el(doc, "strong", "cns-ml-ltr", cl.label || cl.cluster_id));
+          var cMeta = el(doc, "div", "cns-ml-toolbar-group");
+          cMeta.appendChild(el(doc, "span", "cns-ml-muted", tr("mission.lean.cluster_depths", { min: num(cl.depth_min, 0), max: num(cl.depth_max, 0) })));
+          if (num(cl.epistemic_kernel, 0) > 0) {
+            cMeta.appendChild(el(doc, "span", "cns-ml-badge cns-ml-badge-kernel", tr("mission.lean.cluster_kernel", { count: num(cl.epistemic_kernel, 0) })));
+          }
+          if (num(cl.stuck, 0) > 0) {
+            cMeta.appendChild(el(doc, "span", "cns-ml-badge cns-ml-badge-stuck", tr("mission.lean.state_stuck") + ": " + num(cl.stuck, 0)));
+          }
+          cBtn.appendChild(cMeta);
+          var bar = el(doc, "div", "cns-ml-cluster-bar");
+          var totCl = Math.max(1, num(cl.total, 1));
+          var barStates = ["solved", "testing", "ready", "stuck", "backtracked", "blocked"];
+          for (var bs = 0; bs < barStates.length; bs++) {
+            var bsk = barStates[bs];
+            var bv = num(cl[bsk], 0);
+            if (bv > 0) {
+              var seg = el(doc, "span", "");
+              seg.style.width = ((bv / totCl) * 100).toFixed(1) + "%";
+              seg.style.backgroundColor = STATE_COLORS[bsk];
+              bar.appendChild(seg);
+            }
+          }
+          cBtn.appendChild(bar);
+          cBtn.addEventListener("click", function () {
+            reloadWithQuery({ namespace: cl.cluster_id, focus: "frontier", focus_node: "" });
+          });
+          clGrid.appendChild(cBtn);
+        })(index.clusters[ci]);
+      }
+      clPanel.appendChild(clGrid);
+      root.appendChild(clPanel);
     }
 
     // Active UI state
@@ -1378,10 +1719,19 @@
     scrubHeadLeft.appendChild(el(doc, "p", "cns-ml-sub", tr("mission.lean.subtitle")));
     scrubHead.appendChild(scrubHeadLeft);
 
+    var scrubBtns = el(doc, "div", "cns-ml-toolbar-group");
+    var histFitBtn = null;
+    if (index.depthBins.length > 18) {
+      histFitBtn = el(doc, "button", "cns-ml-btn", tr("mission.lean.depth_fit"));
+      histFitBtn.type = "button";
+      histFitBtn.setAttribute("aria-pressed", "false");
+      scrubBtns.appendChild(histFitBtn);
+    }
     var allBtn = el(doc, "button", "cns-ml-btn", tr("mission.lean.depth_all"));
     allBtn.type = "button";
     allBtn.setAttribute("aria-pressed", "true");
-    scrubHead.appendChild(allBtn);
+    scrubBtns.appendChild(allBtn);
+    scrubHead.appendChild(scrubBtns);
     scrubPanel.appendChild(scrubHead);
 
     var ends = el(doc, "div", "cns-ml-scrubber-ends");
@@ -1392,6 +1742,13 @@
     var hist = el(doc, "div", "cns-ml-hist");
     hist.setAttribute("role", "listbox");
     hist.setAttribute("aria-label", tr("mission.lean.depth_aria"));
+    if (histFitBtn) {
+      histFitBtn.addEventListener("click", function () {
+        var compact = hist.classList.toggle("is-compact");
+        histFitBtn.setAttribute("aria-pressed", compact ? "true" : "false");
+        histFitBtn.textContent = compact ? tr("mission.lean.depth_expand") : tr("mission.lean.depth_fit");
+      });
+    }
 
     var maxTotal = 1;
     for (var bi = 0; bi < index.depthBins.length; bi++) {
@@ -1445,6 +1802,22 @@
       treePanel.appendChild(el(doc, "div", "cns-ml-muted", tr("mission.lean.tree_canvas_fallback")));
     }
 
+    function makeStateLegend() {
+      var lg = el(doc, "div", "cns-ml-legend");
+      for (var l = 0; l < STATE_ORDER.length; l++) {
+        var lk = STATE_ORDER[l];
+        var li = el(doc, "span", "cns-ml-legend-item");
+        var ldot = el(doc, "span", "cns-ml-dot");
+        ldot.style.backgroundColor = STATE_COLORS[lk];
+        li.appendChild(ldot);
+        li.appendChild(el(doc, "span", "", stateLabel(lk, tr)));
+        lg.appendChild(li);
+      }
+      return lg;
+    }
+
+    treePanel.appendChild(makeStateLegend());
+
     var accList = el(doc, "div", "cns-ml-list");
     treePanel.appendChild(accList);
 
@@ -1458,16 +1831,54 @@
       return bin ? bin.nodes : [];
     }
 
+    function measureCanvasSize() {
+      var cw = 0;
+      if (canvas.clientWidth && canvas.clientWidth > 0) cw = canvas.clientWidth;
+      else if (treePanel.clientWidth && treePanel.clientWidth > 0) cw = treePanel.clientWidth - 28;
+      if (!cw || cw < 120) cw = 760;
+      cssW = Math.round(cw);
+      cssH = cssW < 520 ? 320 : 420;
+      canvas.style.height = cssH + "px";
+    }
+
+    function detectDarkTheme() {
+      try {
+        var de = doc && doc.documentElement;
+        if (de && (de.getAttribute("data-theme") === "dark" || (de.classList && de.classList.contains("dark")))) return true;
+        if (de && de.getAttribute("data-theme") === "light") return false;
+        if (rootScope && typeof rootScope.matchMedia === "function") {
+          return Boolean(rootScope.matchMedia("(prefers-color-scheme: dark)").matches);
+        }
+      } catch (_tErr) {}
+      return false;
+    }
+
     function fitViewToLayout() {
       if (!activeLayout || !activeLayout.count) return;
       var b = activeLayout.bounds;
-      var bw = Math.max(80, b.maxX - b.minX + 60);
-      var bh = Math.max(80, b.maxY - b.minY + 60);
+      var maxLblW = 0;
+      if (activeLayout.count <= 45) {
+        for (var i = 0; i < activeLayout.count; i++) {
+          var lNode = activeLayout.nodes[i];
+          var txt = sanitizeText((lNode && (lNode.title || lNode.node_id)) || "").slice(0, 26);
+          var wEst = (ctx2d && typeof ctx2d.measureText === "function")
+            ? ctx2d.measureText(txt).width
+            : txt.length * 6.8;
+          if (wEst > maxLblW) maxLblW = wEst;
+        }
+        maxLblW = Math.max(maxLblW, 120) + 24;
+      }
+      var minX = b.minX - 42;
+      var maxX = b.maxX + Math.max(42, maxLblW);
+      var minY = b.minY - 48;
+      var maxY = b.maxY + 34;
+      var bw = Math.max(100, maxX - minX);
+      var bh = Math.max(100, maxY - minY);
       var sx = cssW / bw;
       var sy = cssH / bh;
       uiState.zoom = Math.max(0.18, Math.min(2.0, Math.min(sx, sy)));
-      uiState.panX = (cssW - (b.minX + b.maxX) * uiState.zoom) / 2;
-      uiState.panY = (cssH - (b.minY + b.maxY) * uiState.zoom) / 2;
+      uiState.panX = (cssW - (minX + maxX) * uiState.zoom) / 2;
+      uiState.panY = (cssH - (minY + maxY) * uiState.zoom) / 2;
     }
 
     function repaintCanvas() {
@@ -1486,7 +1897,19 @@
         ctx2d,
         activeLayout,
         index.edges,
-        { width: cssW, height: cssH, zoom: uiState.zoom, panX: uiState.panX, panY: uiState.panY },
+        {
+          width: cssW,
+          height: cssH,
+          zoom: uiState.zoom,
+          panX: uiState.panX,
+          panY: uiState.panY,
+          isDark: detectDarkTheme(),
+          formatDepthHeader: function (depth, isMain) {
+            return isMain
+              ? tr("mission.lean.depth_col_main", { depth: depth })
+              : tr("mission.lean.depth_col_label", { depth: depth });
+          }
+        },
         uiState.selectedNodeId,
         uiState.hoveredNodeId
       );
@@ -1573,6 +1996,9 @@
         colBtns[c].classList.toggle("is-active", active);
         colBtns[c].setAttribute("aria-selected", active ? "true" : "false");
         colBtns[c].setAttribute("tabindex", active ? "0" : "-1");
+      }
+      if (colBtns[clamped] && typeof colBtns[clamped].scrollIntoView === "function") {
+        try { colBtns[clamped].scrollIntoView({ inline: "nearest", block: "nearest" }); } catch (_sErr) {}
       }
       depthReadout.textContent = tr("mission.lean.depth_range", { depth: curBin.depth, count: curBin.total });
       if (focusCol && colBtns[clamped] && typeof colBtns[clamped].focus === "function") {
@@ -1725,30 +2151,31 @@
       }
     });
 
-    // Assemble legend & panel
-    var legend = el(doc, "div", "cns-ml-legend");
-    for (var l = 0; l < STATE_ORDER.length; l++) {
-      var lk = STATE_ORDER[l];
-      var li = el(doc, "span", "cns-ml-legend-item");
-      var ldot = el(doc, "span", "cns-ml-dot");
-      ldot.style.backgroundColor = STATE_COLORS[lk];
-      li.appendChild(ldot);
-      li.appendChild(el(doc, "span", "", stateLabel(lk, tr)));
-      legend.appendChild(li);
-    }
-
+    // Assemble scrubber legend & panel (tree panel legend appended above accList)
     scrubPanel.appendChild(hist);
     scrubPanel.appendChild(depthReadout);
-    scrubPanel.appendChild(legend);
+    scrubPanel.appendChild(makeStateLegend());
     scrubPanel.appendChild(el(doc, "div", "cns-ml-muted", tr("mission.lean.depth_hint")));
 
     root.appendChild(scrubPanel);
     root.appendChild(workspace);
     container.appendChild(root);
 
+    measureCanvasSize();
     setScrubberIdx(uiState.scrubberIdx, false, false);
     rebuildSlice(true);
     updateDrawer();
+
+    if (ctx2d && rootScope && typeof rootScope.ResizeObserver === "function") {
+      try {
+        var ro = new rootScope.ResizeObserver(function () {
+          measureCanvasSize();
+          fitViewToLayout();
+          repaintCanvas();
+        });
+        ro.observe(canvas);
+      } catch (_roErr) {}
+    }
 
     return {
       root: root,

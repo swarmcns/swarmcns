@@ -142,6 +142,15 @@ DEFAULT_GAP_THRESHOLD: int = 3
 DEFAULT_GAP_MIN_MODELS: int = 2
 DEFAULT_SPARKLINE_BUCKETS: int = 12
 DEFAULT_MAX_NODES_PER_LENS: int = 2000
+HYPERSCALE_NODE_THRESHOLD: int = 500
+DEFAULT_MAX_CLUSTERS: int = 100
+DEFAULT_MAX_TRAJECTORY_ENVELOPE: int = 120
+DEFAULT_MAX_SPARKLINE_POINTS: int = 120
+DEFAULT_GAP_LEDGER_LIMIT: int = 50
+MAX_FOCUS_NODE_HOPS: int = 3
+DEFAULT_FOCUS_NODE_HOPS: int = 2
+VALID_FOCUS_MODES: tuple[str, ...] = ("frontier", "gaps", "clusters", "all")
+VALID_FEED_SORTS: tuple[str, ...] = ("newest", "most_cited")
 MAX_ERROR_SIGNATURE_CHARS: int = 280
 MAX_NEGATIVE_MEMORY_ITEMS: int = 8
 
@@ -2758,12 +2767,564 @@ def _collect_all_lenses(
     return clean_by_lens, dead_ends, active_races, cfg, frontier_mode, auto_show_mission_tab
 
 
+def _extract_namespace_prefix(node: Mapping[str, Any]) -> str:
+    """Derive a compact Macro namespace/module prefix for clustering."""
+    meta = node.get("meta") if isinstance(node.get("meta"), Mapping) else None
+    explicit = str((meta or {}).get("namespace") or node.get("namespace") or "").strip()
+    if explicit:
+        parts = [p for p in re.split(r"[./]+", explicit) if p]
+        if parts:
+            return ".".join(parts[:2])[:80]
+    raw_id = str(node.get("node_id") or "").strip()
+    if ":" in raw_id:
+        raw_id = raw_id.split(":", 1)[1]
+    parts = [p for p in re.split(r"[./]+", raw_id) if p]
+    if len(parts) >= 2:
+        return ".".join(parts[:2])[:80]
+    if len(parts) == 1:
+        return parts[0][:80]
+    return str(node.get("domain") or "root")[:80]
+
+
+def _build_namespace_clusters(
+    nodes: Sequence[Mapping[str, Any]],
+    *,
+    max_clusters: int = DEFAULT_MAX_CLUSTERS,
+) -> list[dict[str, Any]]:
+    """Aggregate visible nodes into prioritized Macro namespace super-nodes."""
+    clusters: dict[str, dict[str, Any]] = {}
+    for n in nodes:
+        cid = _extract_namespace_prefix(n)
+        depth = max(0, int(n.get("depth") or 0))
+        st = normalize_state(n.get("state"))
+        mk = normalize_epistemic_mark(n.get("epistemic_mark"))
+        c = clusters.get(cid)
+        if c is None:
+            c = {
+                "cluster_id": cid,
+                "label": cid,
+                "depth_min": depth,
+                "depth_max": depth,
+                "total": 0,
+                "solved": 0,
+                "testing": 0,
+                "ready": 0,
+                "stuck": 0,
+                "backtracked": 0,
+                "blocked": 0,
+                "epistemic_kernel": 0,
+                "epistemic_roundtrip": 0,
+                "epistemic_agreement": 0,
+                "epistemic_claim": 0,
+            }
+            clusters[cid] = c
+        else:
+            if depth < c["depth_min"]:
+                c["depth_min"] = depth
+            if depth > c["depth_max"]:
+                c["depth_max"] = depth
+        c["total"] += 1
+        c[st] += 1
+        c[f"epistemic_{mk}"] += 1
+    ranked = sorted(
+        clusters.values(),
+        key=lambda c: (-c["stuck"], -c["testing"], -c["backtracked"], -c["total"], c["cluster_id"]),
+    )
+    cap = max(1, int(max_clusters))
+    return ranked[:cap]
+
+
+def _downsample_sparkline(
+    points: Sequence[Mapping[str, Any]],
+    *,
+    max_points: int = DEFAULT_MAX_SPARKLINE_POINTS,
+) -> list[dict[str, Any]]:
+    """Downsample sparkline buckets uniformly to at most ``max_points`` points."""
+    cap = max(2, int(max_points))
+    n = len(points)
+    if n <= cap:
+        return [dict(p) for p in points]
+    out: list[dict[str, Any]] = []
+    for i in range(cap):
+        start = (i * n) // cap
+        end = ((i + 1) * n) // cap
+        if end <= start:
+            end = min(n, start + 1)
+        chunk = points[start:end]
+        out.append(
+            {
+                "bucket": i,
+                "total": sum(int(p.get("total") or 0) for p in chunk),
+                "solved": sum(int(p.get("solved") or 0) for p in chunk),
+                "testing": sum(int(p.get("testing") or 0) for p in chunk),
+                "backtracked": sum(int(p.get("backtracked") or 0) for p in chunk),
+                "stuck": sum(int(p.get("stuck") or 0) for p in chunk),
+                "blocked": sum(int(p.get("blocked") or 0) for p in chunk),
+                "ready": sum(int(p.get("ready") or 0) for p in chunk),
+            }
+        )
+    return out
+
+
+def _build_trajectory_envelope(
+    nodes: Sequence[Mapping[str, Any]],
+    *,
+    max_points: int = DEFAULT_MAX_TRAJECTORY_ENVELOPE,
+) -> dict[str, Any] | None:
+    """Build a compact monotonic best-so-far + wave-bucketed envelope for 100K-trial runs."""
+    scored: list[tuple[int, str, int, str, float, str, str, str, str]] = []
+    baseline_val: float | None = None
+    lower_is_better = True
+    has_direction = False
+    for n in nodes:
+        metric = n.get("metric") if isinstance(n.get("metric"), Mapping) else None
+        meta = n.get("meta") if isinstance(n.get("meta"), Mapping) else None
+        cand_raw = None
+        wave = int(n.get("depth") or 0)
+        if metric is not None:
+            cand_raw = metric.get("candidate_value")
+            if cand_raw is None:
+                cand_raw = metric.get("value")
+            if baseline_val is None:
+                baseline_val = _coerce_finite_float(metric.get("baseline_value"))
+            if not has_direction and metric.get("metric_direction"):
+                mdir = str(metric.get("metric_direction") or "").strip().lower()
+                lower_is_better = mdir not in ("max", "higher", "up")
+                has_direction = True
+            w_raw = metric.get("wave")
+            if isinstance(w_raw, int) and not isinstance(w_raw, bool):
+                wave = max(0, w_raw)
+        elif meta is not None:
+            cand_raw = meta.get("metric_value")
+            if baseline_val is None:
+                baseline_val = _coerce_finite_float(meta.get("baseline_value"))
+        val = _coerce_finite_float(cand_raw)
+        if val is None:
+            continue
+        raw_kd = str((metric or {}).get("keep_decision") or "").strip().lower()
+        if raw_kd in HUB_LENS_TRAJECTORY_STATUSES:
+            status = raw_kd
+        else:
+            st = normalize_state(n.get("state"))
+            status = st if st in HUB_LENS_TRAJECTORY_STATUSES else "keep"
+        scored.append(
+            (
+                wave,
+                str(n.get("updated_at") or ""),
+                int(n.get("seq") or 0),
+                str(n.get("node_id") or ""),
+                val,
+                status,
+                _sanitize_text(n.get("title") or n.get("node_id") or "", max_chars=80),
+                normalize_epistemic_mark(n.get("epistemic_mark")),
+                str((metric or {}).get("platform") or ""),
+            )
+        )
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+
+    def _is_better(a: float, b: float) -> bool:
+        return (a < b) if lower_is_better else (a > b)
+
+    # First aggregate by wave while tracking global monotonic new-best steps
+    best_val: float | None = None
+    best_node_id = ""
+    wave_buckets: dict[int, dict[str, Any]] = {}
+    wave_order: list[int] = []
+    frontier_steps: list[dict[str, Any]] = []
+
+    for wave, _ts, _seq, nid, val, status, title, mark, _plat in scored:
+        is_new_best = False
+        if best_val is None or _is_better(val, best_val):
+            best_val = val
+            best_node_id = nid
+            is_new_best = True
+            frontier_steps.append(
+                {
+                    "wave": wave,
+                    "value": round(val, 6),
+                    "best_so_far": round(best_val, 6),
+                    "status": status,
+                    "is_new_best": True,
+                    "node_id": nid,
+                    "title": title,
+                    "epistemic_mark": mark,
+                }
+            )
+        wb = wave_buckets.get(wave)
+        if wb is None:
+            wb = {
+                "wave": wave,
+                "value": round(val, 6),
+                "best_so_far": round(best_val, 6),
+                "count": 1,
+                "kept": 1 if status in ("keep", "beam_keep", "solved") else 0,
+                "discarded": 1 if status == "discard" else 0,
+                "backtracked": 1 if status == "backtracked" else 0,
+                "status": status,
+                "is_new_best": is_new_best,
+                "node_id": nid,
+                "title": title,
+                "epistemic_mark": mark,
+                "_best_in_wave": val,
+            }
+            wave_buckets[wave] = wb
+            wave_order.append(wave)
+        else:
+            wb["count"] += 1
+            if status in ("keep", "beam_keep", "solved"):
+                wb["kept"] += 1
+            elif status == "discard":
+                wb["discarded"] += 1
+            elif status == "backtracked":
+                wb["backtracked"] += 1
+            if _is_better(val, wb["_best_in_wave"]):
+                wb["_best_in_wave"] = val
+                wb["value"] = round(val, 6)
+                wb["status"] = status
+                wb["node_id"] = nid
+                wb["title"] = title
+                wb["epistemic_mark"] = mark
+            wb["best_so_far"] = round(best_val, 6)
+            if is_new_best:
+                wb["is_new_best"] = True
+
+    cap = max(2, int(max_points))
+    raw_waves = [wave_buckets[w] for w in wave_order]
+    for wb in raw_waves:
+        wb.pop("_best_in_wave", None)
+
+    truncated = False
+    if len(raw_waves) <= cap:
+        points = raw_waves
+    else:
+        truncated = True
+        # Downsample waves into cap buckets, always keeping the best wave in each bucket
+        points = []
+        n_waves = len(raw_waves)
+        for i in range(cap):
+            start = (i * n_waves) // cap
+            end = ((i + 1) * n_waves) // cap
+            if end <= start:
+                end = min(n_waves, start + 1)
+            chunk = raw_waves[start:end]
+            pick = chunk[0]
+            for cand in chunk[1:]:
+                if _is_better(float(cand["value"]), float(pick["value"])):
+                    pick = cand
+            points.append(
+                {
+                    "wave": pick["wave"],
+                    "value": pick["value"],
+                    "best_so_far": chunk[-1]["best_so_far"],
+                    "count": sum(int(c["count"]) for c in chunk),
+                    "kept": sum(int(c["kept"]) for c in chunk),
+                    "discarded": sum(int(c["discarded"]) for c in chunk),
+                    "backtracked": sum(int(c["backtracked"]) for c in chunk),
+                    "status": pick["status"],
+                    "is_new_best": any(bool(c["is_new_best"]) for c in chunk),
+                    "node_id": pick["node_id"],
+                    "title": pick["title"],
+                    "epistemic_mark": pick["epistemic_mark"],
+                }
+            )
+
+    if len(frontier_steps) > cap:
+        step_out = [frontier_steps[0]]
+        inner_cap = cap - 2
+        if inner_cap > 0:
+            span = len(frontier_steps) - 2
+            for i in range(inner_cap):
+                idx = 1 + (i * span) // inner_cap
+                step_out.append(frontier_steps[idx])
+        step_out.append(frontier_steps[-1])
+        frontier_steps = step_out
+
+    result: dict[str, Any] = {
+        "direction": "min" if lower_is_better else "max",
+        "total_trials": len(scored),
+        "total_waves": len(raw_waves),
+        "best_value": round(best_val, 6) if best_val is not None else None,
+        "best_node_id": best_node_id,
+        "points": points[:cap],
+        "frontier_points": frontier_steps[:cap],
+        "truncated": truncated,
+    }
+    if baseline_val is not None:
+        result["baseline"] = round(baseline_val, 6)
+    return result
+
+
+def _select_focus_node_cone(
+    nodes_map: Mapping[str, dict[str, Any]],
+    focus_node: str,
+    *,
+    hops: int = DEFAULT_FOCUS_NODE_HOPS,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Return the local N-hop dependency cone around ``focus_node`` (both upstream & downstream)."""
+    if focus_node not in nodes_map:
+        return []
+    eff_hops = max(0, min(int(hops), MAX_FOCUS_NODE_HOPS))
+    cap = max(1, int(limit))
+    # Build reverse adjacency lazily only when BFS needs downstream neighbors
+    rev_adj: dict[str, list[str]] = defaultdict(list)
+    if eff_hops > 0:
+        for nid, n in nodes_map.items():
+            for p in n.get("parents") or ():
+                if p in nodes_map:
+                    rev_adj[p].append(nid)
+            for rel in n.get("relations") or ():
+                tgt = rel.get("target")
+                if tgt and tgt in nodes_map:
+                    rev_adj[tgt].append(nid)
+    visited: set[str] = {focus_node}
+    ordered: list[dict[str, Any]] = [nodes_map[focus_node]]
+    queue: deque[tuple[str, int]] = deque([(focus_node, 0)])
+    while queue and len(ordered) < cap:
+        cur_id, dist = queue.popleft()
+        if dist >= eff_hops:
+            continue
+        cur = nodes_map[cur_id]
+        neighbors: list[str] = []
+        neighbors.extend(cur.get("parents") or ())
+        neighbors.extend(cur.get("children") or ())
+        neighbors.extend(rel.get("target") or "" for rel in (cur.get("relations") or ()))
+        neighbors.extend(rev_adj.get(cur_id) or ())
+        for nb in neighbors:
+            if nb and nb in nodes_map and nb not in visited:
+                visited.add(nb)
+                ordered.append(nodes_map[nb])
+                queue.append((nb, dist + 1))
+                if len(ordered) >= cap:
+                    break
+    return ordered
+
+
+def _select_frontier_window(
+    nodes_map: Mapping[str, dict[str, Any]],
+    *,
+    limit: int = 200,
+    gap_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Select the high-signal active frontier window (gaps, races, dead-ends, 1-2 hop context)."""
+    cap = max(1, int(limit))
+    gids = gap_ids or set()
+    stuck_seeds: list[dict[str, Any]] = []
+    testing_seeds: list[dict[str, Any]] = []
+    backtracked_seeds: list[dict[str, Any]] = []
+    roots: list[dict[str, Any]] = []
+    max_depth = 0
+    for n in nodes_map.values():
+        d = int(n.get("depth") or 0)
+        if d > max_depth:
+            max_depth = d
+        st = n.get("state")
+        if st == "stuck" or n["node_id"] in gids:
+            stuck_seeds.append(n)
+        elif st == "testing" or int(n["attempts"]["active_races"]) > 0:
+            testing_seeds.append(n)
+        elif st == "backtracked":
+            backtracked_seeds.append(n)
+    # Grab a handful of highest-depth root/main anchors
+    for n in nodes_map.values():
+        if int(n.get("depth") or 0) == max_depth:
+            roots.append(n)
+            if len(roots) >= 12:
+                break
+
+    stuck_seeds.sort(
+        key=lambda n: (-int(n["attempts"]["failed"]), -int(n["depth"]), str(n["node_id"]))
+    )
+    testing_seeds.sort(
+        key=lambda n: (-int(n["attempts"]["active_races"]), -int(n["depth"]), str(n["node_id"]))
+    )
+    backtracked_seeds.sort(
+        key=lambda n: (str(n.get("updated_at") or ""), int(n.get("depth") or 0), str(n["node_id"])),
+        reverse=True,
+    )
+
+    selected: dict[str, dict[str, Any]] = {}
+    queue: deque[tuple[str, int]] = deque()
+    # Reserve proportional budgets for each high-signal seed class
+    for n in stuck_seeds[: max(1, cap // 3)]:
+        nid = n["node_id"]
+        if nid not in selected and len(selected) < cap:
+            selected[nid] = n
+            queue.append((nid, 0))
+    for n in testing_seeds[: max(1, cap // 3)]:
+        nid = n["node_id"]
+        if nid not in selected and len(selected) < cap:
+            selected[nid] = n
+            queue.append((nid, 0))
+    for n in backtracked_seeds[: max(1, cap // 6)]:
+        nid = n["node_id"]
+        if nid not in selected and len(selected) < cap:
+            selected[nid] = n
+            queue.append((nid, 0))
+    for n in roots[:8]:
+        nid = n["node_id"]
+        if nid not in selected and len(selected) < cap:
+            selected[nid] = n
+            queue.append((nid, 0))
+
+    # Expand 1-2 hops along parents/children/relations toward root/main
+    while queue and len(selected) < cap:
+        cur_id, dist = queue.popleft()
+        if dist >= 2:
+            continue
+        cur = nodes_map[cur_id]
+        neighbors: list[str] = []
+        neighbors.extend(cur.get("parents") or ())
+        neighbors.extend(cur.get("children") or ())
+        neighbors.extend(rel.get("target") or "" for rel in (cur.get("relations") or ()))
+        for nb in neighbors:
+            if nb and nb in nodes_map and nb not in selected:
+                selected[nb] = nodes_map[nb]
+                queue.append((nb, dist + 1))
+                if len(selected) >= cap:
+                    break
+
+    # If still under cap (e.g. calm repo with mostly solved/ready nodes), fill by depth desc
+    if len(selected) < cap and len(selected) < len(nodes_map):
+        for n in nodes_map.values():
+            if len(selected) >= cap:
+                break
+            nid = n["node_id"]
+            if nid not in selected:
+                selected[nid] = n
+
+    out = list(selected.values())
+    out.sort(key=lambda n: (-int(n["depth"]), str(n["node_id"])))
+    return out
+
+
+def _paginate_epistemic_feed(
+    nodes: Sequence[Mapping[str, Any]],
+    *,
+    act: str | None = None,
+    sort: str = "newest",
+    q: str | None = None,
+    limit: int = HUB_LENS_DEFAULT_MAX_FEED,
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Filter, sort, and paginate epistemic feed entries across all visible nodes."""
+    inbound_counts: dict[str, int] = defaultdict(int)
+    visible_ids = {str(n.get("node_id") or "") for n in nodes}
+    for n in nodes:
+        for rel in n.get("relations") or ():
+            tgt = str(rel.get("target") or "")
+            if tgt in visible_ids:
+                inbound_counts[tgt] += 1
+
+    act_filter = str(act or "").strip().lower() or None
+    q_filter = str(q or "").strip().lower() or None
+    sort_mode = sort if sort in VALID_FEED_SORTS else "newest"
+
+    entries: list[dict[str, Any]] = []
+    for n in nodes:
+        nid = str(n.get("node_id") or "")
+        meta = n.get("meta") if isinstance(n.get("meta"), Mapping) else {}
+        raw_kind = str(meta.get("act") or meta.get("kind") or "").strip().lower()
+        st = normalize_state(n.get("state"))
+        if raw_kind in HUB_LENS_FEED_ACTS:
+            entry_act = raw_kind
+        elif st == "stuck":
+            entry_act = "stuck"
+        elif st == "backtracked":
+            entry_act = "refutation"
+        elif raw_kind == "theorem":
+            entry_act = "lemma"
+        else:
+            entry_act = "finding"
+        if act_filter and act_filter != "all" and entry_act != act_filter:
+            continue
+        title = str(n.get("title") or nid)
+        summary_src = str(
+            meta.get("summary")
+            or n.get("error_signature")
+            or ((n.get("negative_memory") or [""])[-1] if n.get("negative_memory") else "")
+        )
+        if q_filter and q_filter not in nid.lower() and q_filter not in title.lower() and q_filter not in summary_src.lower():
+            continue
+        rels = list(n.get("relations") or ())
+        cites = list(dict.fromkeys(str(r.get("target") or "") for r in rels if r.get("target") in visible_ids))[:12]
+        rel_types = {str(r.get("type") or "") for r in rels}
+        stance = ""
+        if "refutes" in rel_types or "contradicts" in rel_types or st == "backtracked":
+            stance = "disputes"
+        elif "supports" in rel_types:
+            stance = "supports"
+        entry: dict[str, Any] = {
+            "id": nid,
+            "act": entry_act,
+            "epistemic_mark": normalize_epistemic_mark(n.get("epistemic_mark")),
+            "title": title,
+            "summary": summary_src,
+            "cited_by_count": inbound_counts.get(nid, 0),
+            "created_at": str(n.get("updated_at") or ""),
+            "seq": int(n.get("seq") or 0),
+            "epic": str(n.get("epic") or ""),
+            "card_id": str(n.get("card_id") or ""),
+        }
+        if stance:
+            entry["stance"] = stance
+        if cites:
+            entry["cites"] = cites
+        entries.append(entry)
+
+    if sort_mode == "most_cited":
+        entries.sort(
+            key=lambda e: (
+                -int(e.get("cited_by_count") or 0),
+                str(e.get("created_at") or ""),
+                -int(e.get("seq") or 0),
+                str(e.get("id") or ""),
+            )
+        )
+    else:
+        entries.sort(
+            key=lambda e: (
+                str(e.get("created_at") or ""),
+                int(e.get("seq") or 0),
+                str(e.get("id") or ""),
+            ),
+            reverse=True,
+        )
+
+    total_filtered = len(entries)
+    eff_limit = max(1, min(int(limit or HUB_LENS_DEFAULT_MAX_FEED), 500))
+    eff_offset = max(0, int(offset or 0))
+    page = entries[eff_offset : eff_offset + eff_limit]
+    has_more = (eff_offset + eff_limit) < total_filtered
+    return page, total_filtered, has_more
+
+
+def _build_depth_bins_with_totals(nodes: Sequence[Mapping[str, Any]]) -> list[dict[str, int]]:
+    """Aggregate per-depth state counts including explicit ``total`` across all matching nodes."""
+    by_depth: dict[int, dict[str, int]] = {}
+    for node in nodes:
+        d = max(0, int(node.get("depth") or 0))
+        bucket = by_depth.get(d)
+        if bucket is None:
+            bucket = {"depth": d, "total": 0}
+            for st in FRONTIER_STATES:
+                bucket[st] = 0
+            by_depth[d] = bucket
+        st_key = normalize_state(node.get("state"))
+        bucket[st_key] += 1
+        bucket["total"] += 1
+    return [by_depth[d] for d in sorted(by_depth)]
+
+
 def build_frontier(
     repo_root: Path | str,
     *,
     viewer: cns_storage.ViewerContext | None = None,
     lens_id: str | None = None,
     gaps_only: bool = False,
+    gap_limit: int = DEFAULT_GAP_LEDGER_LIMIT,
     config_path: Path | None = None,
     registry: cns_storage.StoreRegistry | None = None,
     extra_module_hooks: Mapping[str, Any] | None = None,
@@ -2786,11 +3347,14 @@ def build_frontier(
     for lid in sorted(nodes_by_lens):
         all_nodes.extend(nodes_by_lens[lid].values())
 
-    gap_ledger = promote_gap_ledger(
+    all_gaps = promote_gap_ledger(
         all_nodes,
         gap_threshold=cfg["gap_threshold"],
         gap_min_models=cfg["gap_min_models"],
     )
+    eff_gap_limit = max(1, min(int(gap_limit or DEFAULT_GAP_LEDGER_LIMIT), 500))
+    gap_total = len(all_gaps)
+    gap_ledger = all_gaps[:eff_gap_limit]
     # Refresh per-lens counts after Gap Ledger marks failing nodes as "stuck".
     lenses_summary: list[dict[str, Any]] = []
     for lid in sorted(nodes_by_lens):
@@ -2819,6 +3383,9 @@ def build_frontier(
                 }
             )
 
+    raw_spark = compute_sparkline(all_nodes, buckets=min(cfg["sparkline_buckets"], DEFAULT_MAX_SPARKLINE_POINTS))
+    sparkline = _downsample_sparkline(raw_spark, max_points=DEFAULT_MAX_SPARKLINE_POINTS)
+
     payload: dict[str, Any] = {
         "schema_version": FRONTIER_SCHEMA_VERSION,
         "generated_at": _utc_now_iso(),
@@ -2832,9 +3399,10 @@ def build_frontier(
         "epistemic_summary": epistemic_summary(all_nodes),
         "attempt_honesty": compute_attempt_honesty(all_nodes),
         "control_arms": compute_control_arms(all_nodes),
-        "sparkline": compute_sparkline(all_nodes, buckets=cfg["sparkline_buckets"]),
+        "sparkline": sparkline,
         "lenses": lenses_summary,
         "gap_ledger": gap_ledger,
+        "gap_total": gap_total,
         "active_races": active_races,
         "dead_ends": dead_ends,
         "visible_scopes": sorted(eff_viewer.visible),
@@ -2853,11 +3421,22 @@ def build_lens(
     limit: int = 200,
     offset: int = 0,
     state: str | None = None,
+    focus: str | None = None,
+    depth: int | None = None,
+    namespace: str | None = None,
+    q: str | None = None,
+    focus_node: str | None = None,
+    hops: int = DEFAULT_FOCUS_NODE_HOPS,
+    wave_min: int | None = None,
+    wave_max: int | None = None,
+    act: str | None = None,
+    sort: str = "newest",
+    gap_limit: int = DEFAULT_GAP_LEDGER_LIMIT,
     config_path: Path | None = None,
     registry: cns_storage.StoreRegistry | None = None,
     extra_module_hooks: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a paginated, ``ViewerContext``-filtered Mission Lens payload."""
+    """Build a paginated, windowed, ``ViewerContext``-filtered Mission Lens payload."""
     root = _resolve_root(repo_root)
     eff_viewer = _effective_viewer(viewer)
     safe_lens = validate_lens_id(lens_id)
@@ -2872,58 +3451,194 @@ def build_lens(
     if safe_lens not in nodes_by_lens and safe_lens not in BUILTIN_LENS_IDS:
         raise LensNotFoundError(f"Lens {safe_lens!r} not found")
 
-    lnodes = list(nodes_by_lens.get(safe_lens, {}).values())
-    gap_ledger = promote_gap_ledger(
+    lens_map = nodes_by_lens.get(safe_lens, {})
+    lnodes = list(lens_map.values())
+    all_gaps = promote_gap_ledger(
         lnodes,
         gap_threshold=cfg["gap_threshold"],
         gap_min_models=cfg["gap_min_models"],
     )
-    state_filter = str(state or "").strip().lower() or None
-    if state_filter and state_filter in FRONTIER_STATES:
-        filtered = [n for n in lnodes if n["state"] == state_filter]
-    else:
-        filtered = lnodes
+    eff_gap_limit = max(1, min(int(gap_limit or DEFAULT_GAP_LEDGER_LIMIT), 500))
+    gap_total = len(all_gaps)
+    gap_ledger = all_gaps[:eff_gap_limit]
+    gap_ids = {str(g["node_id"]) for g in all_gaps}
 
-    filtered.sort(key=lambda n: (-int(n["depth"]), str(n["node_id"])))
+    # Macro summaries computed over ALL visible lens nodes (namespace_clusters always lets UI switch clusters).
+    namespace_clusters = _build_namespace_clusters(lnodes, max_clusters=DEFAULT_MAX_CLUSTERS)
+
+    # Apply attribute filters before depth_bins & window selection.
+    state_filter = str(state or "").strip().lower() or None
+    ns_filter = str(namespace or "").strip() or None
+    q_filter = str(q or "").strip().lower() or None
+    focus_node_clean = str(focus_node or "").strip() or None
+    eff_sort = str(sort or "newest").strip().lower()
+    if eff_sort not in VALID_FEED_SORTS:
+        eff_sort = "newest"
+    act_clean = str(act or "").strip().lower() or None
+
+    matching: list[dict[str, Any]] = lnodes
+    if state_filter and state_filter in FRONTIER_STATES:
+        matching = [n for n in matching if n["state"] == state_filter]
+    if depth is not None:
+        d_target = int(depth)
+        matching = [n for n in matching if int(n.get("depth") or 0) == d_target]
+    if ns_filter:
+        ns_low = ns_filter.lower()
+        matching = [
+            n for n in matching
+            if _extract_namespace_prefix(n).lower().startswith(ns_low)
+            or str(n.get("node_id") or "").lower().startswith(ns_low)
+            or str(n.get("node_id") or "").lower().startswith(f"{safe_lens}:{ns_low}".lower())
+        ]
+    if q_filter:
+        matching = [
+            n for n in matching
+            if q_filter in str(n.get("node_id") or "").lower()
+            or q_filter in str(n.get("title") or "").lower()
+            or q_filter in str((n.get("meta") or {}).get("summary") or "").lower()
+            or q_filter in str(n.get("error_signature") or "").lower()
+        ]
+    if wave_min is not None or wave_max is not None:
+        w_min = int(wave_min) if wave_min is not None else None
+        w_max = int(wave_max) if wave_max is not None else None
+        wave_filtered: list[dict[str, Any]] = []
+        for n in matching:
+            m = n.get("metric") if isinstance(n.get("metric"), Mapping) else None
+            w = m.get("wave") if (m and isinstance(m.get("wave"), int) and not isinstance(m.get("wave"), bool)) else int(n.get("depth") or 0)
+            if w_min is not None and w < w_min:
+                continue
+            if w_max is not None and w > w_max:
+                continue
+            wave_filtered.append(n)
+        matching = wave_filtered
+
+    # Depth histogram bins across ALL matching nodes (pre-windowing, O(depth_layers), <15 KiB).
+    depth_bins = _build_depth_bins_with_totals(matching)
+
     max_lim = cfg["max_nodes_per_lens"]
     eff_limit = max(1, min(int(limit or 200), max_lim))
     eff_offset = max(0, int(offset or 0))
-    page = filtered[eff_offset : eff_offset + eff_limit]
-    page_ids = {n["node_id"] for n in page}
 
+    raw_focus = str(focus or "").strip().lower() or None
+    if raw_focus in VALID_FOCUS_MODES:
+        eff_focus = raw_focus
+    else:
+        eff_focus = "frontier" if len(matching) > HYPERSCALE_NODE_THRESHOLD else "all"
+
+    if focus_node_clean:
+        page = _select_focus_node_cone(
+            lens_map,
+            focus_node_clean,
+            hops=hops,
+            limit=eff_limit,
+        )
+        total_window_source = len(page)
+        has_more = False
+    elif eff_focus == "clusters":
+        page = []
+        total_window_source = len(matching)
+        has_more = False
+    elif eff_focus == "gaps":
+        gap_nodes = [n for n in matching if n["state"] == "stuck" or n["node_id"] in gap_ids]
+        gap_nodes.sort(key=lambda n: (-int(n["attempts"]["failed"]), -int(n["depth"]), str(n["node_id"])))
+        total_window_source = len(gap_nodes)
+        page = gap_nodes[eff_offset : eff_offset + eff_limit]
+        has_more = (eff_offset + eff_limit) < total_window_source
+    elif eff_focus == "frontier":
+        matching_map = lens_map if len(matching) == len(lnodes) else {n["node_id"]: n for n in matching}
+        page = _select_frontier_window(matching_map, limit=eff_limit, gap_ids=gap_ids)
+        total_window_source = len(matching)
+        has_more = len(page) < total_window_source
+    else:
+        matching_sorted = sorted(matching, key=lambda n: (-int(n["depth"]), str(n["node_id"])))
+        total_window_source = len(matching_sorted)
+        page = matching_sorted[eff_offset : eff_offset + eff_limit]
+        has_more = (eff_offset + eff_limit) < total_window_source
+
+    page_ids = {n["node_id"] for n in page}
+    include_external_targets = len(lnodes) <= 2000
     edges: list[dict[str, str]] = []
     for n in page:
         for rel in n["relations"]:
-            if rel["target"] in page_ids or rel["target"] in nodes_by_lens.get(safe_lens, {}):
-                edges.append({"from": n["node_id"], "to": rel["target"], "rel": rel["type"]})
+            tgt = rel["target"]
+            if tgt in page_ids or (include_external_targets and tgt in lens_map):
+                edges.append({"from": n["node_id"], "to": tgt, "rel": rel["type"]})
 
-    return {
+    raw_spark = compute_sparkline(lnodes, buckets=min(cfg["sparkline_buckets"], DEFAULT_MAX_SPARKLINE_POINTS))
+    sparkline = _downsample_sparkline(raw_spark, max_points=DEFAULT_MAX_SPARKLINE_POINTS)
+    lnode_ids = set(lens_map.keys())
+
+    payload: dict[str, Any] = {
         "schema_version": FRONTIER_SCHEMA_VERSION,
         "generated_at": _utc_now_iso(),
         "frontier_mode": frontier_mode,
         "auto_show_mission_tab": auto_show_mission_tab,
         "lens_id": safe_lens,
         "builtin": safe_lens in BUILTIN_LENS_IDS,
+        "focus": eff_focus,
         "counts": _state_counts(lnodes),
         "epistemic_counts": _epistemic_counts(lnodes),
         "epistemic_summary": epistemic_summary(lnodes),
         "attempt_honesty": compute_attempt_honesty(lnodes),
         "control_arms": compute_control_arms(lnodes),
-        "sparkline": compute_sparkline(lnodes, buckets=cfg["sparkline_buckets"]),
+        "sparkline": sparkline,
+        "depth_bins": depth_bins,
+        "namespace_clusters": namespace_clusters,
         "gap_ledger": gap_ledger,
+        "gap_total": gap_total,
         "active_races": active_races,
-        "dead_ends": [d for d in dead_ends if d["node_id"] in {n["node_id"] for n in lnodes}],
+        "dead_ends": [d for d in dead_ends if d["node_id"] in lnode_ids],
         "nodes": page,
         "edges": edges,
         "pagination": {
-            "total": len(filtered),
+            "total": total_window_source,
+            "total_nodes": len(lnodes),
             "limit": eff_limit,
             "offset": eff_offset,
-            "has_more": (eff_offset + eff_limit) < len(filtered),
+            "has_more": has_more,
+        },
+        "filters": {
+            "state": state_filter,
+            "focus": eff_focus,
+            "depth": int(depth) if depth is not None else None,
+            "namespace": ns_filter,
+            "q": q_filter,
+            "focus_node": focus_node_clean,
+            "hops": max(0, min(int(hops), MAX_FOCUS_NODE_HOPS)),
+            "wave_min": int(wave_min) if wave_min is not None else None,
+            "wave_max": int(wave_max) if wave_max is not None else None,
+            "act": act_clean,
+            "sort": eff_sort,
         },
         "visible_scopes": sorted(eff_viewer.visible),
         "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
     }
+
+    if safe_lens == "experiments-search":
+        envelope = _build_trajectory_envelope(matching, max_points=DEFAULT_MAX_TRAJECTORY_ENVELOPE)
+        if envelope is not None:
+            payload["trajectory_envelope"] = envelope
+
+    if safe_lens == "reasoning-dialectic":
+        feed_page, feed_total, feed_has_more = _paginate_epistemic_feed(
+            matching,
+            act=act_clean,
+            sort=eff_sort,
+            q=q_filter,
+            limit=eff_limit,
+            offset=eff_offset,
+        )
+        payload["feed"] = feed_page
+        payload["feed_pagination"] = {
+            "total_filtered": feed_total,
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "has_more": feed_has_more,
+            "act": act_clean or "all",
+            "sort": eff_sort,
+        }
+
+    return payload
 
 
 def frontier_disk_signature(repo_root: Path | str, *, lens_id: str | None = None) -> str:
