@@ -26,7 +26,7 @@ def _git(repo: Path, *args: str) -> None:
 
 def test_assistant_knowledge_contains_v130_surfaces() -> None:
     """CNS_ASSISTANT_KNOWLEDGE.md stays synchronized with CNS_VERSION and v2.3.3 capabilities."""
-    assert CNS_VERSION == "2.10.1"
+    assert CNS_VERSION == "2.12.0"
     knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     for needle in (
         f"**SwarmCNS Version:** `{CNS_VERSION}`",
@@ -46,7 +46,13 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "epic.py intake",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "95 Lean 4 modules with `795` public theorems",
+        "100 Lean 4 modules with `834` public theorems",
+        "1,028` total theorems",
+        "18 TLA+ / TLC concurrency models",
+        "38/38 verified configs",
+        "119` Q&A",
+        "52` step-by-step operational handbooks",
+        "3,168` keys",
         "RefSyncPrivacyGateMatrix.lean",
         "JoinConsentGateMatrix.lean",
         "framework/cns_join.py",
@@ -152,7 +158,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "repo_scan_scope",
         "fast_filed",
         "unclaimed_watchdog_anchor",
-        "116` Q&A",
+        "119` Q&A",
         "MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md",
         "BREAKTHROUGH_DISCOVERY_HANDBOOK.md",
         "WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md",
@@ -351,6 +357,20 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "epic.py promote",
         "DOC-01`..`DOC-24",
         "`47` readonly / `47` owner_readonly / `2` inbox_only / `14` cloud_worker / `20` core / `88` cos / `90` full",
+        "100 Lean 4",
+        "834",
+        "1,028",
+        "18 TLA+",
+        "38/38",
+        "52 operational handbooks",
+        "3,168",
+        "cns sim-scale",
+        "Multi-Pod Fleet Heatmap",
+        "Live Progress Map",
+        "Hub `v1.2.0`",
+        "128×",
+        "2-of-3 federated quorum",
+        "$200/mo",
         "95 Lean 4",
         "795",
         "15 TLA+",
@@ -383,7 +403,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "epic.py sync",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "51 operational handbooks",
+        "52 operational handbooks",
         "eos guard",
         "DestructiveGuardGateMatrix.lean",
         "BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md",
@@ -721,8 +741,10 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "validate_owned_adapters()",
         "UpstreamDriftGateMatrix.lean",
         "cns_upstream_status",
+        "52 operational handbooks",
+        "`100` Lean 4",
+        "`3,168`",
         "47/47/2/14/20/88/90",
-        "51 operational handbooks",
     ):
         assert tok.lower() in res_upstream["reply"].lower(), f"Missing {tok!r}: {res_upstream['reply']}"
 
@@ -745,8 +767,10 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "0=PASS | 1=FAIL | 2=ERROR | 3=INCOMPLETE",
         "blocked_no_cleared_verifier",
         "RedactedEscalation",
-        "95",
-        "795",
+        "100",
+        "834",
+        "1,028",
+        "52 operational handbooks",
         "CnsMultiMountLeaseFencing.tla",
         "STORAGE_SUBSTRATE_SPI_HANDBOOK.md",
         "non_git_mount",
@@ -857,8 +881,22 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
         "BoardTransportSPI",
         "CortexSyncSPI",
         "100` Lean 4 modules",
+        "834` public",
+        "1,028` total theorems",
         "18` TLA+ models",
+        "38/38",
         "3,168` UI keys",
+        "119` Q&A",
+        "cns_multipod",
+        "cns_remote_lease_provider",
+        "cns_board_relay",
+        "cns_cortex_sync",
+        "cns_hyperscale_gates",
+        "128×",
+        "2-of-3 federated quorum",
+        "$200/mo",
+        "Live Progress Map",
+        "Multi-Pod Fleet Heatmap",
     ):
         assert needle in knowledge, f"CNS_ASSISTANT_KNOWLEDGE.md missing {needle!r}"
 
@@ -876,11 +914,39 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
         "How do I run cns sim-scale --tier all --chaos?",
         "What is the Shared Cortex Blackboard?",
         "Where is Handbook #52?",
+        "How does multi-pod federated_refs scaling from 1 to 10,000 agents work?",
     ):
         res = cns_control.handle_chat_message(repo, snap, prompt, writable=False)
         assert res["provider"] == "local"
         reply = res["reply"]
         for tok in ("cns scale", "cns merge-train", "cns sim-scale", "Shared Cortex", "HYPERSCALE_SWARMS_HANDBOOK.md"):
             assert tok in reply, f"Prompt {prompt!r} missing {tok!r}: {reply}"
+        for tok in (
+            "100 Lean 4", "834", "1,028", "18 TLA+", "38/38", "3,168",
+            "cns_multipod", "cns_remote_lease_provider", "cns_board_relay", "cns_cortex_sync", "cns_hyperscale_gates",
+            "reftable", "Multi-Pod Fleet Heatmap",
+        ):
+            assert tok in reply, f"Prompt {prompt!r} missing {tok!r}: {reply}"
         for spi in ("LeaseProviderSPI", "BoardTransportSPI", "CortexSyncSPI"):
             assert spi in reply, f"Prompt {prompt!r} missing SPI {spi!r}: {reply}"
+
+    # Hub v1.2.0: 64-PR batched heats, 2-of-3 quorum, $200/mo spend guard
+    res_hub = cns_control.handle_chat_message(
+        repo, snap, "How do SwarmCNS Hub v1.2.0 batch heats, 2-of-3 quorum, and $200/mo spend guards work?", writable=False
+    )
+    for tok in ("v1.2.0", "64-PR", "128×", "2-of-3 federated quorum", "$200/mo", "$50/$100/$150/$200", "attestations/batch", "attestations/federated"):
+        assert tok in res_hub["reply"], f"Hub reply missing {tok!r}: {res_hub['reply']}"
+
+    # Refreshed Live Progress Map UX
+    res_pm = cns_control.handle_chat_message(
+        repo, snap, "What changed in the Live Progress Map?", writable=False
+    )
+    for tok in ("Subway Map", "Completion Grid", "Gantt Timeline", "live pulsing", "Open Epics", "click-to-focus zoom", "3,168"):
+        assert tok in res_pm["reply"], f"Progress Map reply missing {tok!r}: {res_pm['reply']}"
+
+    # Formal proof counts query
+    res_formal = cns_control.handle_chat_message(
+        repo, snap, "How many Lean 4 modules and TLA+ models does SwarmCNS have?", writable=False
+    )
+    for tok in ("100", "834", "1,028", "0 sorry", "18", "38/38", "IndInv", "90", "52", "119", "3,168"):
+        assert tok in res_formal["reply"], f"Formal counts reply missing {tok!r}: {res_formal['reply']}"

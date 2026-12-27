@@ -3,7 +3,7 @@
 Configuration-only **Agent Plugins v1.0.0** package for **[SwarmCNS](https://github.com/swarmcns/swarmcns)** — compatible with **Nous Research Hermes Agent** and any Agent Plugins v1.0.0 harness.
 
 Provides:
-- **Stdio MCP Server (`mcp.json`):** Launches the user's locally installed `cns` CLI (`cns mcp serve --profile cos` — 85 Chief of Staff tools; `core` 20 tools, `readonly` 44 tools, `owner_readonly` 44 tools, `inbox_only` 2 intake tools, and `full` 87 tools are also supported).
+- **Stdio MCP Server (`mcp.json`):** Launches the user's locally installed `cns` CLI (`cns mcp serve --profile cos` — 88 Chief of Staff tools; `core` 20 tools, `readonly` 47 tools, `owner_readonly` 47 tools, `cloud_worker` 14 tools, `inbox_only` 2 intake tools, and `full` 90 tools are also supported).
 - **Workflow Skill (`skills/cns-workflow/SKILL.md`):** On-demand execution protocol for SwarmCNS state rehydration, atomic work-card claims, `cns verify` receipts, conversation forking safety, live board directives, and strict pre-push checks.
 - **17-Command `/cns` Skill Pack (`18` skills via `skills/cns*/SKILL.md`):** Portable skills for `/cns`, `/cns-status`, `/cns-next`, `/cns-card`, `/cns-bug`, `/cns-ship`, `/cns-rewind`, `/cns-top`, `/cns-plan`, `/cns-crucible`, `/cns-panel`, `/cns-flow`, `/cns-design`, `/cns-audit`, `/cns-harden`, `/cns-govern`, and `/cns-autopilot` (plus `cns-workflow`).
 
@@ -27,11 +27,12 @@ cns --version
 | Profile | Tools | Capabilities |
 | :--- | :---: | :--- |
 | **`core`** *(cns-mcp default)* | 20 | Compact default coding & swarm surface (`8` read, `2` intake, `8` CoS write, `2` claim/release) |
-| **`readonly`** | 44 | Read-only portfolio, epic, card, board, preflight coherence, chain status, follow-on ledger, strategy digest, upstream drift radar status, source_id freshness resolution, ambient, OpenAPI spec, recall, worktree, FinOps, autopilot, housekeep plan, reflex, skills, mandates, decisions, personas, teams, workflows, and doctor inspection |
-| **`owner_readonly`** | 44 | Owner read-only surface (same 44 read-only inspection tools without mutations) |
+| **`readonly`** | 47 | Read-only portfolio, epic, card, board, preflight coherence, chain status, follow-on ledger, strategy digest, upstream drift radar status, source_id freshness resolution, worktree race status, merge audit, ambient, OpenAPI spec, recall, worktree, FinOps, autopilot, housekeep plan, reflex, skills, mandates, decisions, personas, teams, workflows, and doctor inspection |
+| **`owner_readonly`** | 47 | Owner read-only surface (same 47 read-only inspection tools plus owner-authorized private-stream read access) |
+| **`cloud_worker`** | 14 | Least-privilege Mode B HTTP MCP profile for remote cloud coding VMs (`10` read + `4` gitignored coordination/telemetry writes; zero host worktree mutators) |
 | **`inbox_only`** | 2 | Blind intake drop & creator-scoped reply closure (`cns_intake_add`, `cns_intake_resolve`; zero read or execution access) |
-| **`cos`** *(default)* | 85 | Chief of Staff triage, intake, carding, board steering, preflight coherence, source_id freshness resolution, follow-on ledger triage, ambient conflict arbitration, governed OpenAPI calls, rewind, worktree GC, opt-in self-housekeeping, kill-switch, mandates, decisions, archive/trash, email CoS, and verification |
-| **`full`** | 87 | Full local operator surface (human-only constitutional security escapes remain excluded) |
+| **`cos`** *(default)* | 88 | Chief of Staff triage, intake, carding, board steering, preflight coherence, source_id freshness resolution, worktree race status, merge audit, follow-on ledger triage, ambient conflict arbitration, governed OpenAPI calls, rewind, worktree GC, opt-in self-housekeeping, kill-switch, mandates, decisions, archive/trash, email CoS, and verification |
+| **`full`** | 90 | Full local operator surface (human-only constitutional security escapes remain excluded) |
 
 ## Disclosure (Hermes Catalog Rule 13)
 
