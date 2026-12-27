@@ -991,6 +991,7 @@ def _resolve_i18n_catalog_path(locale_code: str) -> Path | None:
 
 _STATIC_ASSET_ALLOWLIST: dict[str, tuple[str, str]] = {
     "app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "cns-lens-widget.js": ("cns-lens-widget.js", "application/javascript; charset=utf-8"),
     "styles.css": ("styles.css", "text/css; charset=utf-8"),
 }
 
@@ -3141,6 +3142,8 @@ def render_site_html(
         "followons_add_api": f"{prefix}/followons/add" if is_write else None,
         "followons_resolve_api": f"{prefix}/followons/resolve" if is_write else None,
         "followons_promote_api": f"{prefix}/followons/promote" if is_write else None,
+        "frontier_api": f"{prefix}/frontier" if is_live else None,
+        "lens_api": f"{prefix}/lens" if is_live else None,
         "extension_tabs": _collect_extension_tabs_for_repo(meta.get("repo_root") or None) if is_live else [],
         "i18n_api": f"{prefix}/i18n" if is_live else None,
         "registration_banner_dismissed": eff_reg_banner_dismissed,
@@ -3152,8 +3155,10 @@ def render_site_html(
         en_entry = _load_static_asset_entry("i18n/en.json")
         en_catalog_json = en_entry["raw"].decode("utf-8") if en_entry is not None else "{}"
         css_entry = _load_static_asset_entry("styles.css")
+        lens_js_entry = _load_static_asset_entry("cns-lens-widget.js")
         js_entry = _load_static_asset_entry("app.js")
         css_ver = css_entry["sha12"] if css_entry is not None else "0"
+        lens_js_ver = lens_js_entry["sha12"] if lens_js_entry is not None else "0"
         js_ver = js_entry["sha12"] if js_entry is not None else "0"
         runtime_cfg["app_shell"] = True
         runtime_cfg["overview_api"] = overview_api_url or f"{prefix}/overview.json"
@@ -3177,11 +3182,13 @@ def render_site_html(
         rendered = rendered.replace("__EOS_I18N_BUNDLES_JSON__", "null")
         rendered = rendered.replace(
             "<script>__EOS_INLINE_JS__</script>",
-            f'<script>window.__CNS_APP_SHELL__ = true;</script>\n  <script src="/assets/app.js?v={js_ver}" defer></script>',
+            f'<script>window.__CNS_APP_SHELL__ = true;</script>\n  <script src="/assets/cns-lens-widget.js?v={lens_js_ver}" defer></script>\n  <script src="/assets/app.js?v={js_ver}" defer></script>',
         )
         return rendered
 
     css = (ASSETS_DIR / "styles.css").read_text(encoding="utf-8")
+    lens_js_entry = _load_static_asset_entry("cns-lens-widget.js")
+    lens_js = lens_js_entry["raw"].decode("utf-8") if lens_js_entry is not None else ""
     js = (ASSETS_DIR / "app.js").read_text(encoding="utf-8")
     en_catalog = _load_i18n_catalog("en") or {}
     i18n_bundles = _load_all_i18n_bundles(locales_meta) if not is_live else None
@@ -3197,7 +3204,7 @@ def render_site_html(
         "__EOS_I18N_BUNDLES_JSON__",
         _safe_json_for_script(i18n_bundles, compact=True) if i18n_bundles is not None else "null",
     )
-    rendered = rendered.replace("__EOS_INLINE_JS__", js)
+    rendered = rendered.replace("__EOS_INLINE_JS__", f"{lens_js}\n{js}" if lens_js else js)
     return rendered
 
 
@@ -8610,12 +8617,33 @@ def _sanitize_extension_tabs(raw_tabs: list[dict[str, Any]] | tuple[dict[str, An
     return tabs_out
 
 
-def _collect_extension_tabs_for_repo(repo_root: Path | str | None) -> list[dict[str, Any]]:
+def _collect_extension_tabs_for_repo(
+    repo_root: Path | str | None,
+    *,
+    viewer: Any = None,
+) -> list[dict[str, Any]]:
     ext_mod = _load_cns_extensions()
     if ext_mod is None or not ext_mod.has_installed_extensions():
         return []
+    viewer_scopes: list[str] = ["public"]
+    has_no_disk_idx = False
+    if viewer is not None:
+        vis = getattr(viewer, "visible", None)
+        if vis:
+            viewer_scopes = sorted(str(s) for s in vis if str(s).strip()) or ["public"]
+    if repo_root is not None:
+        fr_mod = _lazy_import_framework_module("cns_frontier")
+        if fr_mod is not None and hasattr(fr_mod, "viewer_has_no_disk_index_mount"):
+            try:
+                has_no_disk_idx = bool(fr_mod.viewer_has_no_disk_index_mount(repo_root, viewer=viewer))
+            except Exception:  # noqa: BLE001
+                has_no_disk_idx = False
     try:
-        raw_tabs = ext_mod.collect_dashboard_tabs(repo_root=repo_root)
+        raw_tabs = ext_mod.collect_dashboard_tabs(
+            repo_root=repo_root,
+            viewer_scopes=viewer_scopes,
+            has_no_disk_index_mount=has_no_disk_idx,
+        )
     except Exception:  # noqa: BLE001
         return []
     return _sanitize_extension_tabs(raw_tabs)
@@ -16090,6 +16118,9 @@ def create_live_server(
             content_disposition: str | None = None,
             vary: tuple[str, ...] | str | None = None,
             precompressed_gzip: bytes | None = None,
+            csp_override: str | None = None,
+            referrer_policy: str | None = None,
+            x_frame_options: str = "DENY",
         ) -> None:
             payload = body
             compressed = False
@@ -16123,9 +16154,11 @@ def create_live_server(
             )
             if vary_val:
                 self.send_header("Vary", vary_val)
-            self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+            self.send_header("Content-Security-Policy", csp_override if csp_override is not None else CONTENT_SECURITY_POLICY)
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "DENY")
+            if referrer_policy:
+                self.send_header("Referrer-Policy", referrer_policy)
+            self.send_header("X-Frame-Options", x_frame_options)
             self.end_headers()
             if not head_only and status != 304 and payload:
                 self.wfile.write(payload)
@@ -16357,7 +16390,7 @@ def create_live_server(
             h = hashlib.sha256()
             h.update(f"gen={req_gen};".encode("utf-8"))
             # Include UI asset mtimes/sizes so live asset edits bust HTML cache immediately
-            for asset_rel in ("index.html", "styles.css", "app.js", "i18n/en.json", "i18n/locales.json"):
+            for asset_rel in ("index.html", "styles.css", "cns-lens-widget.js", "app.js", "i18n/en.json", "i18n/locales.json"):
                 ap = ASSETS_DIR / asset_rel
                 try:
                     st = ap.stat()
@@ -16857,7 +16890,7 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                ext_tabs = _collect_extension_tabs_for_repo(ctx.repo_root)
+                ext_tabs = _collect_extension_tabs_for_repo(ctx.repo_root, viewer=req_viewer)
                 if not ext_tabs and not svs["server_restart_required"] and not svs["assets_changed"] and isinstance(snap_entry.get("json_bytes"), (bytes, bytearray)):
                     # Serve pre-encoded json_bytes + gzip directly without re-running json.dumps
                     self._send(
@@ -20320,6 +20353,63 @@ def create_live_server(
             ext_mod = _load_cns_extensions()
             if ext_mod is None or not ext_mod.has_installed_extensions():
                 return False
+            # Tier-2 sandboxed iframe static asset route: /api/ext/<plugin>/asset/<file>
+            if method in ("GET", "HEAD") and "/asset/" in route_path and hasattr(ext_mod, "resolve_dashboard_plugin_asset"):
+                resolved = self._resolve_request_viewer_or_400(ctx, qs or {}, head_only=head_only)
+                if resolved is None:
+                    return True
+                req_viewer, _req_excl = resolved
+                viewer_scopes = sorted(str(s) for s in (getattr(req_viewer, "visible", None) or ("public",)) if str(s).strip()) or ["public"]
+                has_no_disk_idx = False
+                fr_mod = _lazy_import_framework_module("cns_frontier")
+                if fr_mod is not None and hasattr(fr_mod, "viewer_has_no_disk_index_mount"):
+                    try:
+                        has_no_disk_idx = bool(fr_mod.viewer_has_no_disk_index_mount(ctx.repo_root, viewer=req_viewer))
+                    except Exception:  # noqa: BLE001
+                        has_no_disk_idx = False
+                asset_res = ext_mod.resolve_dashboard_plugin_asset(
+                    route_path,
+                    repo_root=ctx.repo_root,
+                    viewer_scopes=viewer_scopes,
+                    has_no_disk_index_mount=has_no_disk_idx,
+                )
+                if not asset_res.get("ok"):
+                    self._send_json(
+                        int(asset_res.get("status") or 403),
+                        {
+                            "ok": False,
+                            "error": str(asset_res.get("error") or "plugin_asset_denied"),
+                            "blocked_scopes": list(asset_res.get("blocked_scopes") or ()),
+                        },
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return True
+                asset_path_str = str(asset_res.get("asset_path") or "")
+                try:
+                    asset_bytes = _read_packaged_asset_bytes(Path(asset_path_str)) if asset_path_str else b""
+                except OSError:
+                    self._send_json(
+                        404,
+                        {"ok": False, "error": "asset_not_found"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return True
+                self._send(
+                    200,
+                    str(asset_res.get("content_type") or "application/octet-stream"),
+                    asset_bytes,
+                    head_only=head_only,
+                    cache_control="no-store",
+                    vary=_SCOPE_VARY_HEADERS,
+                    csp_override=str(asset_res.get("csp") or ext_mod.SANDBOXED_IFRAME_CSP),
+                    referrer_policy="no-referrer",
+                    x_frame_options="SAMEORIGIN",
+                )
+                return True
             try:
                 routes = ext_mod.collect_dashboard_routes(repo_root=ctx.repo_root)
             except Exception as exc:  # noqa: BLE001

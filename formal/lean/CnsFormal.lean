@@ -98,3 +98,4 @@ import CnsFormal.LeaseReapFencingGateMatrix
 import CnsFormal.MergeTrainBatchGateMatrix
 import CnsFormal.ShardedDigestScopeMatrix
 import CnsFormal.RateCapBackpressureGateMatrix
+import CnsFormal.LensPluginGateMatrix

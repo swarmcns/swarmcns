@@ -567,6 +567,12 @@
         : "api",
     finopsReqToken: 0,
     finopsShareCardMarkdown: "",
+    frontierData: null,
+    frontierLoading: false,
+    frontierError: "",
+    frontierProbed: false,
+    missionActiveLens: null,
+    missionLensCache: {},
     doctorNoticeData: null,
     doctorNoticeRepo: null,
     doctorNoticeLoading: false,
@@ -7053,6 +7059,7 @@
     }
     syncPortfolioHeader();
     syncAlertsToggleButton();
+    syncMissionTab();
     syncBoardTab();
     syncFinopsTab();
     renderReadonlyModeBanner();
@@ -7060,6 +7067,443 @@
     renderRegistrationBanner();
     if (typeof syncAutopilotControlPill === "function") syncAutopilotControlPill();
     if (typeof syncPopoutIndicators === "function") syncPopoutIndicators();
+  }
+
+  // --- Mission Frontier & Dashboard View Plugin Registry (EPIC_067_LNS/S2-01) ---
+  const _missionLensRegistry = new Map();
+  const CnsMissionLenses = {
+    register(spec) {
+      if (!spec || typeof spec !== "object") return false;
+      const id = String(spec.id || "").trim().toLowerCase();
+      if (!id || typeof spec.render !== "function") return false;
+      _missionLensRegistry.set(id, {
+        id,
+        label: String(spec.label || id),
+        labelKey: spec.labelKey ? String(spec.labelKey) : null,
+        order: Number.isFinite(Number(spec.order)) ? Number(spec.order) : 50,
+        match: typeof spec.match === "function" ? spec.match : null,
+        render: spec.render,
+      });
+      if (_HAS_DOCUMENT && typeof syncMissionTab === "function") {
+        syncMissionTab();
+        if (state.tab === "mission") renderMission();
+      }
+      return true;
+    },
+    unregister(id) {
+      const key = String(id || "").trim().toLowerCase();
+      const removed = _missionLensRegistry.delete(key);
+      if (removed && _HAS_DOCUMENT && state.tab === "mission") renderMission();
+      return removed;
+    },
+    get(id) {
+      return _missionLensRegistry.get(String(id || "").trim().toLowerCase()) || null;
+    },
+    list() {
+      return Array.from(_missionLensRegistry.values()).sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+    },
+  };
+  if (_HAS_WINDOW) {
+    window.CnsMissionLenses = CnsMissionLenses;
+  }
+
+  function getExtensionTabs() {
+    const rawMeta = SNAP && SNAP.meta && Array.isArray(SNAP.meta.extension_tabs) ? SNAP.meta.extension_tabs : [];
+    const rawRuntime = RUNTIME && Array.isArray(RUNTIME.extension_tabs) ? RUNTIME.extension_tabs : [];
+    const merged = [];
+    const seen = new Set();
+    for (const item of rawMeta.concat(rawRuntime)) {
+      if (!item || typeof item !== "object") continue;
+      const id = String(item.id || "").trim().toLowerCase();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      merged.push(item);
+    }
+    return merged;
+  }
+
+  function shouldShowMissionTab() {
+    if (getExtensionTabs().length > 0) return true;
+    const fd = state.frontierData;
+    if (fd && typeof fd === "object") {
+      if (fd.auto_show_mission_tab === true || fd.frontier_mode === "problem_solving") return true;
+      if (fd.auto_show_mission_tab === false && fd.frontier_mode === "delivery") return false;
+    }
+    const meta = SNAP && SNAP.meta && typeof SNAP.meta === "object" ? SNAP.meta : null;
+    if (meta && (meta.auto_show_mission_tab === true || meta.frontier_mode === "problem_solving")) return true;
+    return false;
+  }
+
+  function syncMissionTab() {
+    if (!_HAS_DOCUMENT) return;
+    const btn = document.getElementById("tab-mission");
+    if (!btn) return;
+    btn.hidden = !shouldShowMissionTab();
+    btn.setAttribute("aria-selected", String(state.tab === "mission"));
+  }
+
+  function _missionWidgetLabels() {
+    return {
+      kpi_solved: t("mission.kpi_solved"),
+      kpi_testing: t("mission.kpi_testing"),
+      kpi_stuck: t("mission.kpi_stuck"),
+      kpi_backtracked: t("mission.kpi_backtracked"),
+      kpi_attempt_honesty: t("mission.kpi_attempt_honesty"),
+      gaps_title: t("mission.gaps_title"),
+      gaps_empty: t("mission.gaps_empty"),
+      gaps_promote: t("mission.gaps_promote"),
+      sparkline_empty: t("mission.sparkline_empty"),
+      sparkline_best: t("mission.sparkline_best"),
+      depth_title: t("mission.depth_title"),
+      tree_title: t("mission.tree_title"),
+      open_link: t("mission.open_link"),
+    };
+  }
+
+  function _isSafePluginEndpoint(url, allowLens) {
+    if (typeof url !== "string") return false;
+    const s = url.trim();
+    if (!s || s.includes("..") || s.includes("\\") || s.includes("\u0000")) return false;
+    if (s.startsWith("/api/ext/")) return true;
+    if (allowLens && s.startsWith("/api/lens/")) return true;
+    return false;
+  }
+
+  function _buildReadOnlyIframeSnapshot(tab, frontierData) {
+    const fd = frontierData && typeof frontierData === "object" ? frontierData : null;
+    return {
+      type: "cns.lens.state.v1",
+      version: 1,
+      readOnly: true,
+      tabId: String(tab.id || ""),
+      extension: String(tab.extension || ""),
+      visibleScopes: fd && Array.isArray(fd.visible_scopes) ? fd.visible_scopes.slice() : ["public"],
+      frontier: fd
+        ? {
+            frontier_mode: fd.frontier_mode || "delivery",
+            counts: fd.counts || {},
+            epistemic_counts: fd.epistemic_counts || {},
+            attempt_honesty: fd.attempt_honesty || {},
+            sparkline: Array.isArray(fd.sparkline) ? fd.sparkline : [],
+            gap_ledger: Array.isArray(fd.gap_ledger) ? fd.gap_ledger : [],
+            lenses: Array.isArray(fd.lenses) ? fd.lenses : [],
+          }
+        : null,
+    };
+  }
+
+  function _fetchFrontierPayload(force) {
+    if (!RUNTIME || !RUNTIME.frontier_api) return Promise.resolve(null);
+    if (state.frontierLoading) return Promise.resolve(state.frontierData);
+    if (state.frontierData && !force) return Promise.resolve(state.frontierData);
+    state.frontierLoading = true;
+    state.frontierError = "";
+    const url = force ? `${RUNTIME.frontier_api}?force=1` : RUNTIME.frontier_api;
+    return fetch(url, { credentials: "same-origin" })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then((data) => {
+        state.frontierData = data && typeof data === "object" ? data : null;
+        state.frontierLoading = false;
+        state.frontierProbed = true;
+        syncMissionTab();
+        if (state.tab === "mission") renderMission();
+        return state.frontierData;
+      })
+      .catch((err) => {
+        state.frontierLoading = false;
+        state.frontierProbed = true;
+        state.frontierError = err && err.message ? String(err.message) : "error";
+        if (state.tab === "mission") renderMission();
+        return null;
+      });
+  }
+
+  function maybeProbeFrontierMode() {
+    if (state.frontierProbed || !RUNTIME || !RUNTIME.frontier_api) return;
+    _fetchFrontierPayload(false);
+  }
+
+  function _clearEl(node) {
+    while (node && node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function _renderExtensionTabContent(host, tab) {
+    _clearEl(host);
+    const metaBar = document.createElement("div");
+    metaBar.className = "mission-plugin-meta";
+    const kind = String(tab.kind || "declarative").toLowerCase();
+    const kindBadge = document.createElement("span");
+    kindBadge.className = "mission-plugin-badge";
+    kindBadge.textContent = kind === "sandboxed_iframe" ? t("mission.plugin_sandbox_badge") : t("mission.plugin_declarative_badge");
+    metaBar.appendChild(kindBadge);
+    if (tab.scope_clamped_public) {
+      const clampBadge = document.createElement("span");
+      clampBadge.className = "mission-plugin-badge";
+      clampBadge.textContent = t("mission.plugin_scope_clamped");
+      metaBar.appendChild(clampBadge);
+    }
+    host.appendChild(metaBar);
+
+    if (tab.allowed === false) {
+      const denied = document.createElement("div");
+      denied.className = "mission-plugin-denied";
+      denied.textContent = t("mission.plugin_denied", { reason: String(tab.gate_verdict || "denied") });
+      host.appendChild(denied);
+      return;
+    }
+
+    if (kind === "sandboxed_iframe") {
+      const assetUrl = String(tab.asset_url || "").trim();
+      const strictSandbox = String(tab.sandbox || "").trim() === "allow-scripts";
+      if (!tab.iframe_allowed || !strictSandbox || !_isSafePluginEndpoint(assetUrl, false) || !assetUrl.includes("/asset/")) {
+        const denied = document.createElement("div");
+        denied.className = "mission-plugin-denied";
+        denied.textContent = t("mission.plugin_denied", { reason: String(tab.gate_verdict || "sandbox_blocked") });
+        host.appendChild(denied);
+        return;
+      }
+      const iframe = document.createElement("iframe");
+      iframe.className = "mission-plugin-iframe";
+      iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.setAttribute("referrerpolicy", "no-referrer");
+      iframe.setAttribute("title", String(tab.label || tab.id || "Plugin"));
+      iframe.setAttribute("src", assetUrl);
+      iframe.addEventListener("load", () => {
+        try {
+          if (iframe.contentWindow && typeof iframe.contentWindow.postMessage === "function") {
+            iframe.contentWindow.postMessage(_buildReadOnlyIframeSnapshot(tab, state.frontierData), "*");
+          }
+        } catch (_err) {}
+      });
+      host.appendChild(iframe);
+      return;
+    }
+
+    // Tier 1 Declarative JSON Lens (default, zero-XSS via CnsLensWidget)
+    const widget = _HAS_WINDOW && window.CnsLensWidget ? window.CnsLensWidget : null;
+    const inlineSpec = Array.isArray(tab.blocks) ? { title: tab.label, blocks: tab.blocks } : (tab.spec && typeof tab.spec === "object" ? tab.spec : null);
+    if (inlineSpec && widget) {
+      const body = document.createElement("div");
+      host.appendChild(body);
+      widget.renderDeclarativeLens(body, inlineSpec, {
+        dir: document.documentElement.dir || "ltr",
+        labels: _missionWidgetLabels(),
+        writable: Boolean(RUNTIME && RUNTIME.writable),
+      });
+      return;
+    }
+    const dataUrl = String(tab.data_url || "").trim();
+    if (!_isSafePluginEndpoint(dataUrl, true)) {
+      const denied = document.createElement("div");
+      denied.className = "mission-plugin-denied";
+      denied.textContent = t("mission.plugin_denied", { reason: "invalid_data_url" });
+      host.appendChild(denied);
+      return;
+    }
+    const loading = document.createElement("div");
+    loading.className = "mission-subtitle";
+    loading.textContent = t("mission.plugin_loading");
+    host.appendChild(loading);
+    fetch(dataUrl, { credentials: "same-origin" })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then((payload) => {
+        _clearEl(loading);
+        if (widget) {
+          widget.renderDeclarativeLens(loading, payload, {
+            dir: document.documentElement.dir || "ltr",
+            labels: _missionWidgetLabels(),
+            writable: Boolean(RUNTIME && RUNTIME.writable),
+          });
+        }
+      })
+      .catch((err) => {
+        loading.textContent = t("mission.plugin_error", { err: err && err.message ? String(err.message) : "error" });
+      });
+  }
+
+  function _renderBuiltinLensDeclarative(host, lensId) {
+    const widget = _HAS_WINDOW && window.CnsLensWidget ? window.CnsLensWidget : null;
+    if (!widget || !RUNTIME || !RUNTIME.lens_api) return;
+    const cached = state.missionLensCache[lensId];
+    const renderPayload = (payload) => {
+      _clearEl(host);
+      const nodes = Array.isArray(payload.nodes) ? payload.nodes : [];
+      const depthMap = new Map();
+      for (const n of nodes) {
+        const d = Math.max(0, Math.floor(Number(n.depth || 0)));
+        if (!depthMap.has(d)) depthMap.set(d, { depth: d, solved: 0, testing: 0, ready: 0, stuck: 0, backtracked: 0, blocked: 0 });
+        const bin = depthMap.get(d);
+        const st = String(n.state || "ready");
+        if (Object.prototype.hasOwnProperty.call(bin, st)) bin[st] += 1;
+      }
+      const bins = Array.from(depthMap.values()).sort((a, b) => a.depth - b.depth);
+      const blocks = [];
+      if (bins.length) blocks.push({ type: "depth_histogram", bins, title: t("mission.depth_title") });
+      if (nodes.length) blocks.push({ type: "solution_tree", nodes, edges: Array.isArray(payload.edges) ? payload.edges : [], title: t("mission.tree_title") });
+      blocks.push({ type: "gap_ledger", gaps: Array.isArray(payload.gap_ledger) ? payload.gap_ledger : [] });
+      widget.renderDeclarativeLens(host, { title: lensId, blocks }, {
+        dir: document.documentElement.dir || "ltr",
+        labels: _missionWidgetLabels(),
+        writable: Boolean(RUNTIME && RUNTIME.writable),
+        onPromoteGap: (gap) => {
+          showToast(t("mission.promote_gap_soon", { title: String((gap && (gap.title || gap.node_id)) || "") }), "info");
+        },
+      });
+    };
+    if (cached) {
+      renderPayload(cached);
+      return;
+    }
+    host.textContent = t("mission.loading");
+    fetch(`${RUNTIME.lens_api}/${encodeURIComponent(lensId)}`, { credentials: "same-origin" })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then((data) => {
+        state.missionLensCache[lensId] = data;
+        if (state.tab === "mission" && state.missionActiveLens === `lens:${lensId}`) renderPayload(data);
+      })
+      .catch((err) => {
+        host.textContent = t("mission.load_error", { err: err && err.message ? String(err.message) : "error" });
+      });
+  }
+
+  function renderMission() {
+    if (!_HAS_DOCUMENT) return;
+    const el = document.getElementById("panel-mission");
+    if (!el) return;
+    _clearEl(el);
+    const wrap = document.createElement("div");
+    wrap.className = "mission-view";
+
+    const head = document.createElement("div");
+    head.className = "mission-header";
+    const title = document.createElement("h2");
+    title.className = "mission-title";
+    title.textContent = t("mission.title");
+    const sub = document.createElement("p");
+    sub.className = "mission-subtitle";
+    sub.textContent = t("mission.subtitle");
+    head.appendChild(title);
+    head.appendChild(sub);
+    wrap.appendChild(head);
+
+    if (!state.frontierData && !state.frontierLoading && !state.frontierError && RUNTIME && RUNTIME.frontier_api) {
+      _fetchFrontierPayload(false);
+    }
+
+    const widget = _HAS_WINDOW && window.CnsLensWidget ? window.CnsLensWidget : null;
+    const stripHost = document.createElement("div");
+    stripHost.setAttribute("aria-label", t("mission.frontier_strip_label"));
+    if (state.frontierData && widget) {
+      widget.renderFrontierOverview(stripHost, state.frontierData, {
+        dir: document.documentElement.dir || "ltr",
+        labels: _missionWidgetLabels(),
+        writable: Boolean(RUNTIME && RUNTIME.writable),
+        onPromoteGap: (gap) => {
+          showToast(t("mission.promote_gap_soon", { title: String((gap && (gap.title || gap.node_id)) || "") }), "info");
+        },
+      });
+    } else if (state.frontierError) {
+      const errDiv = document.createElement("div");
+      errDiv.className = "mission-plugin-denied";
+      errDiv.textContent = t("mission.load_error", { err: state.frontierError });
+      stripHost.appendChild(errDiv);
+    } else if (state.frontierLoading) {
+      const loadDiv = document.createElement("div");
+      loadDiv.className = "mission-subtitle";
+      loadDiv.textContent = t("mission.loading");
+      stripHost.appendChild(loadDiv);
+    }
+    wrap.appendChild(stripHost);
+
+    // Collect selectable lens pills: registered CnsMissionLenses + frontier lenses + extension_tabs
+    const choices = [];
+    const seenKeys = new Set();
+    for (const reg of CnsMissionLenses.list()) {
+      const key = `reg:${reg.id}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      choices.push({ key, label: reg.labelKey ? t(reg.labelKey) : reg.label, kind: "registered", spec: reg });
+    }
+    const fLenses = state.frontierData && Array.isArray(state.frontierData.lenses) ? state.frontierData.lenses : [];
+    for (const fl of fLenses) {
+      const lid = String(fl && fl.lens_id ? fl.lens_id : "").trim();
+      if (!lid || _missionLensRegistry.has(lid)) continue;
+      const key = `lens:${lid}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      choices.push({ key, label: lid, kind: "lens", lensId: lid });
+    }
+    const extTabs = getExtensionTabs();
+    for (const tab of extTabs) {
+      const key = `ext:${String(tab.id || "").toLowerCase()}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      choices.push({ key, label: String(tab.label || tab.id), kind: "ext", tab });
+    }
+
+    if (!choices.length) {
+      const empty = document.createElement("div");
+      empty.className = "mission-subtitle";
+      empty.textContent = t("mission.empty");
+      wrap.appendChild(empty);
+      el.appendChild(wrap);
+      return;
+    }
+
+    if (!state.missionActiveLens || !choices.some((c) => c.key === state.missionActiveLens)) {
+      state.missionActiveLens = choices[0].key;
+    }
+
+    const bar = document.createElement("div");
+    bar.className = "mission-subbar";
+    bar.setAttribute("role", "group");
+    bar.setAttribute("aria-label", t("mission.lenses_aria"));
+    for (const ch of choices) {
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "mission-lens-pill";
+      pill.setAttribute("aria-pressed", String(ch.key === state.missionActiveLens));
+      pill.textContent = ch.label;
+      pill.addEventListener("click", () => {
+        state.missionActiveLens = ch.key;
+        renderMission();
+      });
+      bar.appendChild(pill);
+    }
+    wrap.appendChild(bar);
+
+    const activeHost = document.createElement("div");
+    activeHost.id = "missionActiveLensHost";
+    const activeChoice = choices.find((c) => c.key === state.missionActiveLens) || choices[0];
+    if (activeChoice.kind === "ext") {
+      _renderExtensionTabContent(activeHost, activeChoice.tab);
+    } else if (activeChoice.kind === "registered") {
+      try {
+        activeChoice.spec.render(activeHost, {
+          frontier: state.frontierData,
+          lensId: activeChoice.spec.id,
+          writable: Boolean(RUNTIME && RUNTIME.writable),
+          widget,
+          t,
+          dir: document.documentElement.dir || "ltr",
+        });
+      } catch (err) {
+        activeHost.textContent = t("mission.plugin_error", { err: err && err.message ? String(err.message) : "error" });
+      }
+    } else if (activeChoice.kind === "lens") {
+      _renderBuiltinLensDeclarative(activeHost, activeChoice.lensId);
+    }
+    wrap.appendChild(activeHost);
+    el.appendChild(wrap);
   }
 
   function hasBoardTab() {
@@ -7110,6 +7554,7 @@
 
     const valid = ["overview", "kanban", "epics", "graphs", "audit", "chronology", "finops"];
     if (enabledMods.length > 0) valid.push("module");
+    if (shouldShowMissionTab()) valid.push("mission");
     if (hasBoardTab()) valid.push("board");
     if (!valid.includes(rawTab)) rawTab = "overview";
     if (rawTab === "module" && (!state.activeModule || !enabledMods.includes(state.activeModule))) {
@@ -7496,6 +7941,7 @@
       return;
     }
     if (state.tab === "overview") renderOverview();
+    else if (state.tab === "mission") renderMission();
     else if (state.tab === "kanban") renderKanban();
     else if (state.tab === "epics") renderEpics();
     else if (state.tab === "graphs") renderGraphs();
@@ -31737,6 +32183,8 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     initDialogFallback();
     initCommandPalette();
     initExportMenu();
+    syncMissionTab();
+    maybeProbeFrontierMode();
 
     const serverReloadBtn = document.getElementById("serverReloadBtn");
     if (serverReloadBtn) {

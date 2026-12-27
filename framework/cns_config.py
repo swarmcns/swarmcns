@@ -8728,6 +8728,12 @@ def _normalize_single_storage_mount(
                 f"storage.mounts.{clean_id}.allow_plaintext_disk_index must be a boolean"
             )
         norm["allow_plaintext_disk_index"] = raw_spec["allow_plaintext_disk_index"]
+    if "allow_view_plugins" in raw_spec:
+        if not isinstance(raw_spec["allow_view_plugins"], bool):
+            raise SwarmCNSConfigError(
+                f"storage.mounts.{clean_id}.allow_view_plugins must be a boolean"
+            )
+        norm["allow_view_plugins"] = raw_spec["allow_view_plugins"]
     return norm
 
 

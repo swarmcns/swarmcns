@@ -1157,7 +1157,7 @@ def check_site_assets(
             errors.append(f"Raw </script> closing tag found in inline JS asset {rel} (breaks inline <script> parsing)")
         if asset.suffix == ".css" and re.search(r"</style\b", text, re.IGNORECASE):
             errors.append(f"Raw </style> closing tag found in inline CSS asset {rel} (breaks inline <style> parsing)")
-        if asset.name in ("cns-widget.js", "embed.html"):
+        if asset.name in ("cns-widget.js", "cns-lens-widget.js", "embed.html"):
             sink_m = dom_html_sink_re.search(text)
             if sink_m:
                 errors.append(f"Forbidden DOM HTML sink {sink_m.group(0)!r} in embed asset {rel}")
