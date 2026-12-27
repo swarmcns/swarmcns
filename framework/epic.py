@@ -2395,22 +2395,145 @@ def _resolve_epic_dir_from_path_candidate(cand: Path) -> Path | None:
     return None
 
 
+def _resolve_epic_store_binding(
+    epic: Epic,
+    *,
+    repo_root: Path | None = None,
+) -> tuple[Any, Any, str, str, Any] | None:
+    """Return ``(registry, store, mount_id, ep_rel, default_viewer)`` if ``epic`` is bound to a non-default mount."""
+    eff_root = repo_root or epic.repo_root or find_repo_root(epic.root)
+    if eff_root is None or not _has_configured_storage_mounts(eff_root):
+        return None
+    cs = _storage_spi()
+    eff_root_res = Path(eff_root).expanduser().resolve()
+    reg = cs.StoreRegistry.for_repo(eff_root_res)
+    if not reg.epic_bindings():
+        return None
+    try:
+        ep_rel = epic.root.expanduser().resolve().relative_to(eff_root_res).as_posix().strip("/")
+    except ValueError:
+        ep_rel = epic.name
+    bound_mount = reg.mount_for_epic(epic.name) or reg.mount_for_logical_key(ep_rel)
+    if not bound_mount or bound_mount == cs.DEFAULT_MOUNT or not reg.has_mount(bound_mount):
+        return None
+    m_reg = reg.get_mount(bound_mount)
+    visible = frozenset(cs.CORE_SCOPE_TIERS) | frozenset({m_reg.default_scope})
+    def_viewer = cs.ViewerContext.create("local_cli", visible=visible)
+    return reg, m_reg.provider, bound_mount, ep_rel, def_viewer
+
+
+def _epic_meta_read_text(
+    epic: Epic,
+    rel_in_meta: str,
+    *,
+    viewer: Any = None,
+    repo_root: Path | None = None,
+) -> str | None:
+    """Read ``<epic>/_cns/<rel_in_meta>`` (or ``_eos/``) from the authoritative bound mount or local disk."""
+    binding = _resolve_epic_store_binding(epic, repo_root=repo_root)
+    if binding is not None:
+        _reg, store, mount_id, ep_rel, def_viewer = binding
+        cs = _storage_spi()
+        eff_viewer = viewer if viewer is not None else def_viewer
+        backend_id = store.capabilities().backend_id
+        for meta_dir in ("_cns", "_eos"):
+            key = f"{ep_rel}/{meta_dir}/{rel_in_meta.lstrip('/')}" if ep_rel else f"{meta_dir}/{rel_in_meta.lstrip('/')}"
+            ref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=key)
+            try:
+                res = store.read(ref, viewer=eff_viewer)
+            except cs.ArtifactNotFoundError:
+                continue
+            if isinstance(res, cs.Readable):
+                return res.as_text()
+            return None
+        return None
+    p = epic.eos / rel_in_meta
+    if not p.is_file():
+        return None
+    return p.read_text(encoding="utf-8")
+
+
+def _epic_meta_exists(
+    epic: Epic,
+    rel_in_meta: str,
+    *,
+    viewer: Any = None,
+    repo_root: Path | None = None,
+) -> bool:
+    """Return True if ``<epic>/_cns/<rel_in_meta>`` (or ``_eos/``) exists on the authoritative mount."""
+    binding = _resolve_epic_store_binding(epic, repo_root=repo_root)
+    if binding is not None:
+        return _epic_meta_read_text(epic, rel_in_meta, viewer=viewer, repo_root=repo_root) is not None
+    return (epic.eos / rel_in_meta).is_file()
+
+
+def _discover_bound_mount_epics(repo_root: Path) -> list[tuple[Path, str]]:
+    """Return ``[(logical_epic_dir_under_repo_root, mount_id), ...]`` for epics bound to non-default mounts."""
+    root = repo_root.expanduser().resolve()
+    if not _has_configured_storage_mounts(root):
+        return []
+    cs = _storage_spi()
+    try:
+        reg = cs.StoreRegistry.for_repo(root)
+    except Exception:  # noqa: BLE001
+        return []
+    bindings = reg.epic_bindings()
+    if not bindings:
+        return []
+    out: list[tuple[Path, str]] = []
+    for epic_id, mount_id in bindings.items():
+        if mount_id == cs.DEFAULT_MOUNT or not reg.has_mount(mount_id):
+            continue
+        m_reg = reg.get_mount(mount_id)
+        store = m_reg.provider
+        viewer = cs.ViewerContext.create("local_cli", visible=frozenset(cs.CORE_SCOPE_TIERS) | {m_reg.default_scope})
+        chosen_prefix: str | None = None
+        for cand_pref in (
+            f"specs/{epic_id}",
+            f"specs/INCOMPLETE/IN-PROCESS/{epic_id}",
+            f"specs/INCOMPLETE/DEFERRED/{epic_id}",
+            f"specs/DEFERRED/{epic_id}",
+            f"specs/COMPLETE/{epic_id}",
+            f"internal/specs/{epic_id}",
+            f"internal/private/{epic_id}",
+            epic_id,
+        ):
+            try:
+                entries = store.list_refs(cand_pref, viewer=viewer, recursive=True)
+            except Exception:  # noqa: BLE001
+                entries = []
+            if any(
+                e.ref.logical_key.endswith(("/_cns/EPIC.md", "/_eos/EPIC.md"))
+                or "/_cns/work/" in e.ref.logical_key
+                or "/_eos/work/" in e.ref.logical_key
+                for e in entries
+            ):
+                chosen_prefix = cand_pref
+                break
+        if chosen_prefix is not None:
+            out.append(((root / chosen_prefix).resolve(), mount_id))
+    return out
+
+
 def _discover_epics_for_resolution(repo_root: Path) -> list[tuple[Path, str | None]]:
     """Return ``[(resolved_epic_root, private_stream_id_or_none), ...]`` across the repo."""
     root = repo_root.resolve()
     by_root: dict[Path, str | None] = {}
 
-    def _register(ep_dir: Path, stream_id: str | None = None) -> None:
+    def _register(ep_dir: Path, stream_id: str | None = None, *, allow_virtual: bool = False) -> None:
         res = ep_dir.resolve()
-        if not cns_config.has_epic_meta_dir(res):
+        if not allow_virtual and not cns_config.has_epic_meta_dir(res):
             return
         if res not in by_root or (stream_id and not by_root[res]):
             by_root[res] = stream_id
 
     for ep_obj in _iter_repo_epics_for_board(root):
-        _register(ep_obj.root)
+        _register(ep_obj.root, allow_virtual=_resolve_epic_store_binding(ep_obj, repo_root=root) is not None)
     if cns_config.has_epic_meta_dir(root):
         _register(root)
+
+    for bound_ep_dir, _bound_mid in _discover_bound_mount_epics(root):
+        _register(bound_ep_dir, allow_virtual=True)
 
     for rel_base in (
         "specs",
@@ -2559,6 +2682,11 @@ def load_epic(path: str | Path, *, repo_root: Path | None = None) -> Epic:
         p = p.parent
     if cns_config.has_epic_meta_dir(p):
         return Epic(p)
+    eff_rr = repo_root.expanduser().resolve() if repo_root is not None else find_repo_root(p)
+    if eff_rr is not None and _has_configured_storage_mounts(eff_rr):
+        ep_cand = Epic(p)
+        if _resolve_epic_store_binding(ep_cand, repo_root=eff_rr) is not None:
+            return ep_cand
     resolved = _resolve_epic_dir_unified(repo_root, path)
     return Epic(resolved)
 
@@ -3326,22 +3454,40 @@ def load_cards(
     errors: list[str] = []
     cards: dict[str, Card] = {}
     eff_store = store
+    eff_store_viewer = viewer
+    eff_store_prefix = prefix
     if eff_store is None:
         eff_root = epic.repo_root if epic.repo_root is not None else find_repo_root(epic.root.expanduser().resolve())
         if eff_root is not None and _has_configured_storage_mounts(eff_root):
             cs = _storage_spi()
-            reg = cs.StoreRegistry.for_repo(eff_root)
-            ref = reg.to_ref(epic.work, repo_root=eff_root, for_write=False)
+            eff_root_res = Path(eff_root).expanduser().resolve()
+            reg = cs.StoreRegistry.for_repo(eff_root_res)
+            ref = reg.to_ref(epic.work, repo_root=eff_root_res, for_write=False)
             cand_store = reg.get_provider(ref.mount)
-            if not cand_store.capabilities().posix_path_backed:
+            if ref.mount != cs.DEFAULT_MOUNT or not cand_store.capabilities().posix_path_backed:
                 eff_store = cand_store
+                if eff_store_viewer is None:
+                    m_reg = reg.get_mount(ref.mount)
+                    eff_store_viewer = cs.ViewerContext.create(
+                        "local_cli",
+                        visible=frozenset(cs.CORE_SCOPE_TIERS) | {m_reg.default_scope},
+                    )
+                if eff_store_prefix is None:
+                    try:
+                        ep_rel = epic.root.expanduser().resolve().relative_to(eff_root_res).as_posix().strip("/")
+                        eff_store_prefix = f"{ep_rel}/_cns/work" if ep_rel else "_cns/work"
+                    except ValueError:
+                        pass
     if eff_store is not None:
         cs = _storage_spi()
-        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+        eff_viewer = eff_store_viewer if eff_store_viewer is not None else cs.ViewerContext.local_cli()
         caps = eff_store.capabilities()
         cand_prefixes: list[str] = []
-        if prefix is not None:
-            cand_prefixes.append(prefix.strip("/"))
+        if eff_store_prefix is not None:
+            clean_p = eff_store_prefix.strip("/")
+            cand_prefixes.append(clean_p)
+            if clean_p.endswith("/_cns/work"):
+                cand_prefixes.append(clean_p[:-len("/_cns/work")] + "/_eos/work")
         else:
             mount_root = getattr(eff_store, "mount_root", None) or getattr(eff_store, "repo_root", None) or epic.repo_root
             if mount_root is not None and epic.work.is_absolute():
@@ -3540,6 +3686,21 @@ def load_decisions(
                 continue
             return parse_decisions(cs.unwrap_readable(res).as_text())
         return [], []
+
+    if store is None:
+        binding = _resolve_epic_store_binding(epic)
+        if binding is not None:
+            _reg, bound_store, bound_mid, ep_rel, def_viewer = binding
+            eff_viewer = viewer if viewer is not None else def_viewer
+            b_id = bound_store.capabilities().backend_id
+            for meta_dir in ("_cns", "_eos"):
+                key = f"{ep_rel}/{meta_dir}/DECISIONS.md" if ep_rel else f"{meta_dir}/DECISIONS.md"
+                try:
+                    res = bound_store.read(cs.ObjRef(backend=b_id, mount=bound_mid, logical_key=key), viewer=eff_viewer)
+                except cs.ArtifactNotFoundError:
+                    continue
+                return parse_decisions(cs.unwrap_readable(res).as_text())
+            return [], []
 
     path = epic.eos / "DECISIONS.md"
     if not path.exists():
@@ -5327,9 +5488,9 @@ def validate(
     rep = Report(strict=strict)
     currency = rep.currency
     for f in REQUIRED_EOS_FILES:
-        if not (epic.eos / f).is_file():
+        if not _epic_meta_exists(epic, f, viewer=viewer):
             rep.errors.append(f"_eos/{f} is missing")
-    if not (epic.eos / "PLAN.md").is_file():
+    if not _epic_meta_exists(epic, "PLAN.md", viewer=viewer):
         rep.warnings.append("_eos/PLAN.md is missing (optional only for small epics)")
     rep.errors.extend(check_epic_front_matter(epic))
 
@@ -5497,9 +5658,9 @@ def validate(
         for sec in row["uncovered"]:
             rep.errors.append(f"spec coverage: {row['doc']} section {sec!r} is marked as work but no card cites it")
 
-    state = epic.eos / "STATE.md"
-    if state.is_file():
-        n = len(state.read_text(encoding="utf-8").rstrip("\n").split("\n"))
+    state_text_val = _epic_meta_read_text(epic, "STATE.md", viewer=viewer)
+    if state_text_val is not None:
+        n = len(state_text_val.rstrip("\n").split("\n"))
         if n > STATE_SOFT_LINE_WARNING_THRESHOLD:
             rep.warnings.append(
                 f"STATE.md has {n} lines (soft threshold {STATE_SOFT_LINE_WARNING_THRESHOLD}); "
@@ -5697,15 +5858,15 @@ def validate(
         )
 
     render_cmd = f"python3 {_epic_tool_for(epic)} render --epic {epic.display(epic.root)}"
-    if cards or any((epic.generated / n).exists() for n in expected):
+    if cards or any(_epic_meta_exists(epic, f"generated/{n}", viewer=viewer) for n in expected):
         for fname, content in expected.items():
-            p = epic.generated / fname
-            if not p.exists():
+            gen_txt = _epic_meta_read_text(epic, f"generated/{fname}", viewer=viewer)
+            if gen_txt is None:
                 currency.append(f"generated/{fname} is missing; the orchestrator runs: {render_cmd}")
-            elif _norm_gen_banner(p.read_text(encoding="utf-8")) != _norm_gen_banner(content):
+            elif _norm_gen_banner(gen_txt) != _norm_gen_banner(content):
                 currency.append(f"generated/{fname} is stale; the orchestrator runs: {render_cmd}")
-    if state.is_file():
-        state_text = state.read_text(encoding="utf-8")
+    if state_text_val is not None:
+        state_text = state_text_val
         if STATE_AUTO_START not in state_text and STATE_AUTO_END not in state_text:
             rep.warnings.append("STATE.md has no 'eos:auto' markers; add them (see scripts/cns_templates/STATE.md) so `state` can keep the mechanical sections current")
         else:
@@ -5766,11 +5927,11 @@ def check_epic_front_matter(epic: Epic) -> list[str]:
     The contract keeps the work-tracking map satisfied from day one: an epic whose `open_items` name work but whose
     `tracked_by` is empty is reported there as a dropped ball (the failure that prompted this check).
     """
-    path = epic.eos / "EPIC.md"
-    if not path.is_file():
+    raw_epic_text = _epic_meta_read_text(epic, "EPIC.md")
+    if raw_epic_text is None:
         return []  # the missing file is reported by validate
     hint = "see scripts/cns_templates/EPIC.md and `.cursorrules` 'Spec/epic front matter'"
-    fm, _body, _n = split_front_matter(path.read_text(encoding="utf-8"))
+    fm, _body, _n = split_front_matter(raw_epic_text)
     if fm is None:
         return [f"EPIC.md: no YAML front matter ({hint})"]
     try:
@@ -5982,15 +6143,15 @@ def mask_state_auto(text: str) -> str:
 def check_state_status_mismatch(epic: Epic, cards: dict[str, Card]) -> list[str]:
     """Warn when the STATE.md narrative states a card's status ('S1-26 (done)', 'X-60: in progress', or a table row
     with the id and a status cell) and the card says otherwise. The card is the truth; STATE.md is stale."""
-    path = epic.eos / "STATE.md"
-    if not path.is_file() or not cards:
+    state_raw = _epic_meta_read_text(epic, "STATE.md")
+    if state_raw is None or not cards:
         return []
     ids = sorted((k for k, c in cards.items() if not c.error), key=lambda s: (-len(s), s))
     if not ids:
         return []
     mention = re.compile(r"(?<![\w-])(" + "|".join(re.escape(i) for i in ids) + r")(?![\w-])")
     warns: list[str] = []
-    for n, line in enumerate(mask_state_auto(path.read_text(encoding="utf-8")).split("\n"), start=1):
+    for n, line in enumerate(mask_state_auto(state_raw).split("\n"), start=1):
         if not line.strip():
             continue
         found: list[tuple[str, str]] = []
@@ -18791,6 +18952,13 @@ def _iter_repo_epics_for_board(repo_root: Path) -> list[Epic]:
                 dirnames[:] = sorted(d for d in dirnames if d not in skip and d not in ("_cns", "_eos"))
                 continue
             dirnames[:] = sorted(d for d in dirnames if d not in skip)
+    for bound_ep_dir, _bound_mid in _discover_bound_mount_epics(repo_root):
+        if bound_ep_dir not in seen_roots:
+            seen_roots.add(bound_ep_dir)
+            try:
+                found.append(load_epic(bound_ep_dir, repo_root=repo_root))
+            except CnsError:
+                pass
     found.sort(key=lambda ep: str(ep.root))
     return found
 
@@ -25943,6 +26111,8 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
         hcmd = str(getattr(args, "hub_cmd", "") or "")
         if hcmd == "init":
             return bool(getattr(args, "apply", False)) and not bool(getattr(args, "dry_run", False))
+    if cmd == "storage":
+        return bool(getattr(args, "apply", False))
         return False
     if cmd == "worktree":
         wcmd = str(getattr(args, "worktree_cmd", "") or "")

@@ -20069,7 +20069,7 @@ def create_live_server(
                 configured_purposes: list[str] = []
                 if isinstance(raw_cfg_purposes, list):
                     configured_purposes = [str(p).strip().lower() for p in raw_cfg_purposes if str(p).strip()]
-                detected_purposes, _sigs = ini_mod.detect_repo_purposes(ctx.repo_root)
+                detected_purposes = list(ini_mod.detect_repo_purposes(ctx.repo_root))
                 active_purposes = configured_purposes or list(detected_purposes)
                 plan_preview = ini_mod.build_purpose_plan(active_purposes)
                 policy_exists = (ctx.repo_root / "cns" / "action_policy.yaml").is_file()

@@ -72,6 +72,8 @@ if __package__:
         WriteResult,
         _check_confined_lexical_path,
         _dual_read_meta_key,
+        extract_epic_meta_prefix,
+        is_relocation_control_key,
         is_valid_scope_id,
         normalize_scope_id,
         parse_obj_ref,
@@ -112,6 +114,8 @@ else:  # pragma: no cover - direct framework/ import path
         WriteResult,
         _check_confined_lexical_path,
         _dual_read_meta_key,
+        extract_epic_meta_prefix,
+        is_relocation_control_key,
         is_valid_scope_id,
         normalize_scope_id,
         parse_obj_ref,
@@ -2120,6 +2124,7 @@ class GitPlainStore:
 
         with self._mount_mutex():
             eff_ref, target, _legacy = self._resolve_confined(ref, for_write=True)
+            self._assert_prefix_not_relocated_locked(eff_ref.logical_key)
             eff_write_scope = _clamp_local_private_override(eff_ref.logical_key, validated_scope)
             existed = target.exists()
             prev_version: str | None = None
@@ -2223,6 +2228,43 @@ class GitPlainStore:
                 local_path=target,
             )
 
+    def _assert_prefix_not_relocated_locked(self, logical_key: str) -> None:
+        """Fail closed when writing to a prefix locked by ``relocated_to.json`` or read-only ``.relocating_to.json``."""
+        if is_relocation_control_key(logical_key):
+            return
+        extracted = extract_epic_meta_prefix(logical_key)
+        if extracted is None:
+            return
+        epic_prefix, _meta_seg = extracted
+        base_dir = (self._repo_root / epic_prefix) if epic_prefix else self._repo_root
+        for meta_dir in ("_cns", "_eos"):
+            tomb = base_dir / meta_dir / "relocated_to.json"
+            if tomb.is_file() and not tomb.is_symlink():
+                raise StorageError(
+                    f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} has been relocated "
+                    f"(tombstone present at {meta_dir}/relocated_to.json); writes must target the authoritative mount."
+                )
+            reloc = base_dir / meta_dir / ".relocating_to.json"
+            if reloc.is_file() and not reloc.is_symlink():
+                try:
+                    raw_bytes, _st = _read_regular_nofollow(
+                        reloc, max_bytes=65536, ref_uri=f"cns://git_plain/{self._mount_id}/{meta_dir}/.relocating_to.json"
+                    )
+                    raw_m = json.loads(raw_bytes.decode("utf-8"))
+                    if isinstance(raw_m, dict) and raw_m.get("read_only") is True:
+                        raise StorageError(
+                            f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} is read-only "
+                            f"(relocating_to={raw_m.get('relocating_to') or raw_m.get('relocated_to')!r}); "
+                            "writes are blocked until cutover completes."
+                        )
+                except StorageError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    raise StorageError(
+                        f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} has an unreadable relocation lock "
+                        f"({meta_dir}/.relocating_to.json); failing closed."
+                    )
+
     def append_record(
         self,
         ref: ObjRef,
@@ -2249,6 +2291,7 @@ class GitPlainStore:
 
         with self._mount_mutex():
             eff_ref, target, _legacy = self._resolve_confined(ref, for_write=True)
+            self._assert_prefix_not_relocated_locked(eff_ref.logical_key)
             eff_write_scope = _clamp_local_private_override(eff_ref.logical_key, validated_scope)
 
             if idempotency_key is not None:

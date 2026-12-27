@@ -678,6 +678,162 @@ def test_projection_sink_read_only_scope_lattice_and_plaintext_guard(tmp_path: P
     assert "body" not in last_ev["record"]
 
 
+def test_relocate_archive_source_target_mount_routing_and_tombstone_write_lock(tmp_path: Path) -> None:
+    """Prove post-cutover ready/find/recall/validate run strictly off target mount with archive_source=True,
+    reflect post-cutover mutations on target mount, and fail closed on writes to the tombstoned old mount."""
+    db_dir = tmp_path / "sqlite_routed"
+    extra_cfg = (
+        "storage:\n"
+        "  default_mount: default\n"
+        "  default_backend: git_plain\n"
+        "  default_scope: public\n"
+        "  allow_plaintext_disk_index: true\n"
+        "  projection_sinks:\n"
+        "    - local_sqlite\n"
+        "  projection_metadata_allowlist:\n"
+        "    - card_id\n"
+        "    - status\n"
+        "  mounts:\n"
+        "    workbench:\n"
+        "      backend: sqlite_local\n"
+        f"      db_dir: {db_dir}\n"
+        "      default_scope: repo_private\n"
+        "      projection_metadata_allowlist:\n"
+        "        - card_id\n"
+        "        - status\n"
+    )
+    repo, epic_id = _create_epic_repo(tmp_path, "reloc_archive_routed", extra_config=extra_cfg)
+
+    # 1. Config validation accepts projection sink & mount metadata keys
+    cfg_loaded = cns_config.load_repo_config(repo / "cns" / "cns_repo_config.yaml", repo_root=repo)
+    assert cns_config.validate_storage_config(cfg_loaded) == []
+
+    # 2. Relocate with archive_source=True so source files are removed from specs/<epic_id>/_cns/work/
+    res = cns_storage_relocate.relocate_mount(
+        repo,
+        epic_id,
+        to_mount="workbench",
+        dry_run=False,
+        archive_source=True,
+    )
+    assert res.ok is True, res.reason
+    assert res.archived_source_count >= 5
+    assert not (repo / "specs" / epic_id / "_cns" / "work" / "S1-01.md").exists()
+    assert (repo / "specs" / epic_id / "_cns" / "relocated_to.json").is_file()
+
+    # 3. StoreRegistry routes specs/<epic_id>/* to workbench (sqlite_local)
+    reg = cns_storage.StoreRegistry.for_repo(repo)
+    assert reg.mount_for_epic(epic_id) == "workbench"
+    routed_ref = reg.to_ref(repo / "specs" / epic_id / "_cns" / "work" / "S1-01.md", repo_root=repo)
+    assert routed_ref.mount == "workbench"
+    assert routed_ref.backend == "sqlite_local"
+
+    # 4. Writes to tombstoned source mount fail closed (preventing split-brain)
+    default_store = reg.get_provider(cns_storage.DEFAULT_MOUNT)
+    old_ref = cns_storage.ObjRef("git_plain", cns_storage.DEFAULT_MOUNT, f"specs/{epic_id}/_cns/work/S1-01.md")
+    with pytest.raises(cns_storage.StorageError, match="relocated"):
+        default_store.write_cas(
+            old_ref,
+            b"split-brain write attempt",
+            expected_version=cns_storage.UNCONDITIONAL,
+            scope_id=cns_storage.SCOPE_PUBLIC,
+        )
+
+    # 5. Post-cutover CLI commands succeed strictly from sqlite_local (zero fallback to archived git_plain)
+    p_ready = _run_cns(repo, "ready", "--epic", f"specs/{epic_id}")
+    assert p_ready.returncode == 0, p_ready.stderr + p_ready.stdout
+    assert "S1-01" in p_ready.stdout
+
+    p_find = _run_cns(repo, "find", "relocatable")
+    assert p_find.returncode == 0, p_find.stderr + p_find.stdout
+    assert "S1-01" in p_find.stdout
+
+    p_recall = _run_cns(repo, "recall", "relocatable")
+    assert p_recall.returncode == 0, p_recall.stderr + p_recall.stdout
+    assert "S1-01" in p_recall.stdout
+
+    p_val = _run_cns(repo, "validate", "--strict", "--epic", f"specs/{epic_id}")
+    assert p_val.returncode == 0, p_val.stderr + p_val.stdout
+
+    # 6. Mutating card on target sqlite_local mount is immediately reflected in find/recall
+    target_store = reg.get_provider("workbench")
+    v_cli = cns_storage.ViewerContext.local_cli()
+    cur_read = target_store.read(routed_ref, viewer=v_cli)
+    assert isinstance(cur_read, cns_storage.Readable)
+    updated_md = cur_read.as_text() + "\nUnique target mutation token: zyzzyva_relocated_target_99.\n"
+    target_store.write_cas(
+        routed_ref,
+        updated_md,
+        expected_version=cns_storage.UNCONDITIONAL,
+        scope_id=cns_storage.SCOPE_REPO_PRIVATE,
+    )
+
+    p_find2 = _run_cns(repo, "find", "zyzzyva_relocated_target_99")
+    assert p_find2.returncode == 0, p_find2.stderr + p_find2.stdout
+    assert "S1-01" in p_find2.stdout
+
+    p_recall2 = _run_cns(repo, "recall", "zyzzyva_relocated_target_99")
+    assert p_recall2.returncode == 0, p_recall2.stderr + p_recall2.stdout
+    assert "S1-01" in p_recall2.stdout
+
+    # 6b. Live Dashboard snapshot (streams.collect_repo_snapshot) sees relocated epic & mutated card off sqlite_local
+    import epic as epic_mod
+    import streams as streams_mod
+
+    snap_reloc = streams_mod.collect_repo_snapshot(repo, epic_mod=epic_mod)
+    reloc_ids = {it.get("id") for it in snap_reloc.get("items", [])}
+    assert "S1-01" in reloc_ids
+
+    # 7. Undo / Reverse-relocation: move epic cleanly back from workbench (sqlite_local) -> default (git_plain)
+    undo_res = cns_storage_relocate.relocate_mount(
+        repo,
+        epic_id,
+        to_mount=cns_storage.DEFAULT_MOUNT,
+        dry_run=False,
+        archive_source=False,
+    )
+    assert undo_res.ok is True, undo_res.reason
+    assert undo_res.source_mount == "workbench"
+    assert undo_res.target_mount == cns_storage.DEFAULT_MOUNT
+    assert undo_res.verified_count == undo_res.object_count
+    assert undo_res.source_manifest_sha256 == undo_res.target_manifest_sha256
+    # Restored on git_plain WITH the post-cutover mutation intact, and old tombstone reversibly archived
+    restored_card = repo / "specs" / epic_id / "_cns" / "work" / "S1-01.md"
+    assert restored_card.is_file()
+    assert "zyzzyva_relocated_target_99" in restored_card.read_text(encoding="utf-8")
+    assert not (repo / "specs" / epic_id / "_cns" / "relocated_to.json").exists()
+    cfg_undone = cns_config.load_repo_config(repo / "cns" / "cns_repo_config.yaml", repo_root=repo)
+    assert epic_id not in (cfg_undone["storage"]["mounts"]["workbench"].get("epics") or [])
+    # Old sqlite_local source is now tombstoned read-only; writes to workbench fail closed
+    reg_after_undo = cns_storage.StoreRegistry.for_repo(repo)
+    with pytest.raises(cns_storage.StorageError, match="relocated"):
+        reg_after_undo.get_provider("workbench").write_cas(
+            routed_ref,
+            b"stale write to old sqlite mount after undo",
+            expected_version=cns_storage.UNCONDITIONAL,
+            scope_id=cns_storage.SCOPE_REPO_PRIVATE,
+        )
+    # Post-undo CLI commands succeed strictly from default (git_plain)
+    p_ready_u = _run_cns(repo, "ready", "--epic", f"specs/{epic_id}")
+    assert p_ready_u.returncode == 0, p_ready_u.stderr + p_ready_u.stdout
+    assert "S1-01" in p_ready_u.stdout
+    p_val_u = _run_cns(repo, "validate", "--strict", "--epic", f"specs/{epic_id}")
+    assert p_val_u.returncode == 0, p_val_u.stderr + p_val_u.stdout
+    p_find_u = _run_cns(repo, "find", "zyzzyva_relocated_target_99")
+    assert p_find_u.returncode == 0, p_find_u.stderr + p_find_u.stdout
+    assert "S1-01" in p_find_u.stdout
+
+
+def test_cli_storage_relocate_dry_run_is_non_mutating() -> None:
+    import argparse
+    import epic as epic_mod
+
+    ns_dry = argparse.Namespace(cmd="storage", storage_cmd="relocate", dry_run=True, apply=False)
+    ns_apply = argparse.Namespace(cmd="storage", storage_cmd="relocate", dry_run=False, apply=True)
+    assert epic_mod._is_cli_command_mutating(ns_dry) is False
+    assert epic_mod._is_cli_command_mutating(ns_apply) is True
+
+
 def test_tier0_zero_sqlite_and_zero_plugin_scan_overhead() -> None:
     proc = subprocess.run(
         [

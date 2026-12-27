@@ -3904,6 +3904,20 @@ def _discover_all_epics(repo_root: Path) -> list[epic_mod.Epic]:
     except Exception:  # noqa: BLE001
         pass
 
+    try:
+        for bound_ep_dir, _bound_mid in epic_mod._discover_bound_mount_epics(root):
+            res_b = bound_ep_dir.resolve()
+            if res_b in seen:
+                continue
+            try:
+                ep_b = epic_mod.load_epic(res_b, repo_root=root)
+                seen.add(res_b)
+                epics.append(ep_b)
+            except Exception:  # noqa: BLE001
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+
     return epics
 
 
@@ -4440,35 +4454,79 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                         pass
             if getattr(card, "error", None):
                 continue
-            ok, rel_path = _is_safe_indexable_file(
-                card.path,
-                root,
-                real_root=real_root,
-                verified_dirs=verified_dirs,
+            _card_ref = getattr(card, "ref", None)
+            _is_non_default_mount_card = bool(
+                _card_ref is not None
+                and getattr(_card_ref, "mount", cns_storage.DEFAULT_MOUNT) != cns_storage.DEFAULT_MOUNT
             )
-            if not ok:
-                continue
-            try:
-                st = card.path.stat()
-                mtime_ns = int(st.st_mtime_ns)
-                fallback_epoch = st.st_mtime
-            except OSError:
-                continue
-            raw_text = ""
-            if cid in extras and isinstance(extras[cid], tuple) and len(extras[cid]) >= 3:
-                raw_text = str(extras[cid][2] or "")
-            if not raw_text:
+            if _is_non_default_mount_card:
+                rel_path = str(_card_ref.logical_key).replace("\\", "/").lstrip("/")
+                if card.path is not None and card.path.is_file():
+                    try:
+                        st = card.path.stat()
+                        mtime_ns = int(st.st_mtime_ns)
+                        fallback_epoch = st.st_mtime
+                    except OSError:
+                        mtime_ns = 0
+                        fallback_epoch = 0.0
+                else:
+                    mtime_ns = 0
+                    fallback_epoch = 0.0
+                raw_text = ""
+                if cid in extras and isinstance(extras[cid], tuple) and len(extras[cid]) >= 3:
+                    raw_text = str(extras[cid][2] or "")
+                if not raw_text and _scope_reg is not None and _scope_reg.has_mount(_card_ref.mount):
+                    try:
+                        _m_reg_rc = _scope_reg.get_mount(_card_ref.mount)
+                        _rc_v = cns_storage.ViewerContext.create(
+                            "local_indexer",
+                            visible=frozenset(cns_storage.CORE_SCOPE_TIERS) | {_m_reg_rc.default_scope},
+                        )
+                        _rc_read = _m_reg_rc.provider.read(_card_ref, viewer=_rc_v)
+                        if isinstance(_rc_read, cns_storage.Readable):
+                            raw_text = _rc_read.as_text()
+                    except Exception:  # noqa: BLE001
+                        raw_text = ""
+                if not raw_text:
+                    continue
+                _sidecar_scope = None
+                _card_mount_scope = (
+                    _scope_reg.get_mount(_card_ref.mount).default_scope
+                    if (_scope_reg is not None and _scope_reg.has_mount(_card_ref.mount))
+                    else None
+                )
+            else:
+                if card.path is None:
+                    continue
+                ok, rel_path = _is_safe_indexable_file(
+                    card.path,
+                    root,
+                    real_root=real_root,
+                    verified_dirs=verified_dirs,
+                )
+                if not ok:
+                    continue
                 try:
-                    raw_text = card.path.read_text(encoding="utf-8", errors="replace")
+                    st = card.path.stat()
+                    mtime_ns = int(st.st_mtime_ns)
+                    fallback_epoch = st.st_mtime
                 except OSError:
                     continue
+                raw_text = ""
+                if cid in extras and isinstance(extras[cid], tuple) and len(extras[cid]) >= 3:
+                    raw_text = str(extras[cid][2] or "")
+                if not raw_text:
+                    try:
+                        raw_text = card.path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
 
-            _sidecar_scope = (
-                cns_storage.SCOPE_LOCAL_PRIVATE
-                if not _sidecar_ok
-                else (_scope_map.get(rel_path) if _is_gp_scope else None)
-            )
-            _card_mount_scope = _mount_default_scope_for_path(_scope_reg, card.path)
+                _sidecar_scope = (
+                    cns_storage.SCOPE_LOCAL_PRIVATE
+                    if not _sidecar_ok
+                    else (_scope_map.get(rel_path) if _is_gp_scope else None)
+                )
+                _card_mount_scope = _mount_default_scope_for_path(_scope_reg, card.path)
             _card_intrinsic_scope = _clamp_monotonic_scope(
                 _orig_card_scope,
                 getattr(card, "scope_id", None),
@@ -5645,6 +5703,28 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
             _walk_dir(ep.root / "specs")
         else:
             _walk_dir(ep.root)
+    try:
+        bound_epics_fp = epic_mod._discover_bound_mount_epics(root)
+        if bound_epics_fp:
+            fp_reg = cns_storage.StoreRegistry.for_repo(root)
+            for bound_ep_dir, bound_mid in bound_epics_fp:
+                if not fp_reg.has_mount(bound_mid):
+                    continue
+                m_reg_fp = fp_reg.get_mount(bound_mid)
+                v_fp = cns_storage.ViewerContext.create(
+                    "local_indexer",
+                    visible=frozenset(cns_storage.CORE_SCOPE_TIERS) | {m_reg_fp.default_scope},
+                )
+                try:
+                    b_rel = bound_ep_dir.resolve().relative_to(root.resolve()).as_posix().strip("/")
+                except ValueError:
+                    b_rel = bound_ep_dir.name
+                for ent in m_reg_fp.provider.list_refs(b_rel, viewer=v_fp, recursive=True):
+                    entries.append(
+                        f"mount:{bound_mid}:{ent.ref.logical_key}:{ent.version_token or ''}:{ent.size_bytes}"
+                    )
+    except Exception:  # noqa: BLE001
+        pass
     try:
         for st_def in cns_privacy._load_all_configured_streams(root):
             for rel_s in cns_privacy._stream_paths(st_def, root):
@@ -11946,6 +12026,14 @@ def _discover_card_index_epic_roots(
                 for d in sorted(dirnames)
                 if d not in _CARD_INDEX_SKIP_DIRS and (not is_epic or _EPIC_DIR_NAME_RE.match(d) or d == "specs")
             ]
+    try:
+        for bound_ep_dir, _bound_mid in epic_mod._discover_bound_mount_epics(root):
+            res_b = bound_ep_dir.resolve()
+            if res_b not in seen:
+                seen.add(res_b)
+                found.append(res_b)
+    except Exception:  # noqa: BLE001
+        pass
     found.sort(key=lambda p: str(p))
     return found
 
@@ -12469,6 +12557,102 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
                 ep_stream_aliases = []
             privacy_changed = False
             stream_changed = False
+
+        _bound_mid_ci: str | None = None
+        _bound_store_ci: Any = None
+        _bound_viewer_ci: Any = None
+        _bound_mount_scope_ci: str | None = None
+        if _scope_reg is not None and _scope_reg.epic_bindings():
+            _cand_bm = _scope_reg.mount_for_epic(epic_id) or _scope_reg.mount_for_logical_key(ep_rel)
+            if _cand_bm and _cand_bm != cns_storage.DEFAULT_MOUNT and _scope_reg.has_mount(_cand_bm):
+                _bound_mid_ci = _cand_bm
+                _bm_reg = _scope_reg.get_mount(_cand_bm)
+                _bound_store_ci = _bm_reg.provider
+                _bound_mount_scope_ci = _bm_reg.default_scope
+                _bound_viewer_ci = cns_storage.ViewerContext.create(
+                    "local_indexer",
+                    visible=frozenset(cns_storage.CORE_SCOPE_TIERS) | {_bm_reg.default_scope},
+                )
+
+        if _bound_store_ci is not None and _bound_viewer_ci is not None:
+            _bound_entries_ci: list[Any] = []
+            _bound_meta_ci = "_cns"
+            for _m_cand in ("_cns", "_eos"):
+                _w_pref = f"{ep_rel}/{_m_cand}/work" if ep_rel != "." else f"{_m_cand}/work"
+                try:
+                    _found_e = _bound_store_ci.list_refs(_w_pref, viewer=_bound_viewer_ci, recursive=False)
+                except Exception:  # noqa: BLE001
+                    _found_e = []
+                _md_e = [e for e in _found_e if str(e.ref.logical_key).endswith(".md")]
+                if _md_e:
+                    _bound_entries_ci = _md_e
+                    _bound_meta_ci = _m_cand
+                    break
+            for _ent in sorted(_bound_entries_ci, key=lambda e: str(e.ref.logical_key)):
+                cards_seen += 1
+                rel_path = str(_ent.ref.logical_key).replace("\\", "/").lstrip("/")
+                if _is_forbidden_recall_rel(rel_path, allow_private_stream_md=True):
+                    continue
+                mtime_ns = int(hashlib.sha256(str(_ent.version_token or "").encode("utf-8")).hexdigest()[:12], 16)
+                size = int(_ent.size_bytes or 0)
+                sig = (mtime_ns, size)
+                if not (force or cfg_changed or not _sidecar_ok or privacy_changed or stream_changed):
+                    if old_cards.get(rel_path) == sig:
+                        kept_cards.add(rel_path)
+                        continue
+                    if old_skipped.get(rel_path) == sig:
+                        kept_skipped.add(rel_path)
+                        continue
+                try:
+                    card = epic_mod.parse_card_from_store(
+                        _ent.ref,
+                        store=_bound_store_ci,
+                        viewer=_bound_viewer_ci,
+                        local_path=None,
+                    )
+                except Exception:  # noqa: BLE001
+                    card = None
+                parsed += 1
+                touched_epics.add(ep_rel)
+                if card is None or getattr(card, "error", None):
+                    upsert_skipped.append((rel_path, 1 if ep_is_private else 0, mtime_ns, size))
+                    kept_skipped.add(rel_path)
+                    continue
+                _orig_card_scope = getattr(card, "scope_id", None)
+                _card_eff_scope = _clamp_many_scopes_or_none(
+                    _orig_card_scope,
+                    ep_scope_id,
+                    _ep_sidecar_scope,
+                    _bound_mount_scope_ci,
+                    card.meta.get("scope_id") if isinstance(getattr(card, "meta", None), dict) else None,
+                )
+                if _card_eff_scope is None or _card_eff_scope == _SCOPE_CONFLICT:
+                    continue
+                pol, _streams = _policy_ctx()
+                m_by_sha, m_by_uid = _mirror_ctx()
+                record = _build_card_index_record(
+                    card,
+                    root=root,
+                    epic_id=epic_id,
+                    epic_dir=ep_rel,
+                    ep_root=ep_root,
+                    rel_path=rel_path,
+                    mtime_ns=mtime_ns,
+                    size=size,
+                    ep_is_private=ep_is_private,
+                    ep_stream_id=stream_id,
+                    ep_stream_aliases=ep_stream_aliases,
+                    policy=pol,
+                    priv_rels=priv_rels,
+                    mirror_by_sha=m_by_sha,
+                    mirror_by_uid=m_by_uid,
+                    explicit_scope=_card_eff_scope,
+                )
+                if record is None:
+                    continue
+                upsert_cards.append(record)
+                kept_cards.add(rel_path)
+            continue
 
         for name, mtime_ns, size in _scan_epic_card_files(ep_root):
             cards_seen += 1

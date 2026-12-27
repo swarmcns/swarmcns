@@ -2127,6 +2127,16 @@ def _auto_discover_streams(
         (repo_root / ".cns-local" / "streams").resolve(),
         (repo_root / ".eos-local" / "streams").resolve(),
     )
+    try:
+        import epic as _ep_bound_mod
+        if hasattr(_ep_bound_mod, "_discover_bound_mount_epics"):
+            seen_ep_set = {p.resolve() for p in epics}
+            for _b_dir, _b_mid in _ep_bound_mod._discover_bound_mount_epics(repo_root):
+                if _b_dir.resolve() not in seen_ep_set:
+                    seen_ep_set.add(_b_dir.resolve())
+                    epics.append(_b_dir.resolve())
+    except Exception:  # noqa: BLE001
+        pass
     for ep_dir in epics:
         resolved_ep = ep_dir.resolve()
         if resolved_ep in excluded or _is_custom_stream_storage_path(resolved_ep, repo_root, resolved_bases=custom_bases):
@@ -2383,6 +2393,14 @@ def _load_cards_cached(
                 else:
                     cand_ref = pre_reg.to_ref(ep.work, repo_root=eff_rr_res, for_write=False)
                     pre_store = pre_reg.get_provider(cand_ref.mount)
+                    if cand_ref.mount != cs.DEFAULT_MOUNT:
+                        eff_store = pre_store
+                        if viewer is None:
+                            m_reg_c = pre_reg.get_mount(cand_ref.mount)
+                            eff_viewer = cs.ViewerContext.create(
+                                eff_viewer.viewer_id,
+                                visible=frozenset(eff_viewer.visible) | {m_reg_c.default_scope},
+                            )
                 pre_caps = pre_store.capabilities()
                 if not pre_caps.posix_path_backed:
                     eff_store = pre_store
@@ -5081,7 +5099,11 @@ def _collect_repo_snapshot_impl(
             ep_fp,
         )
         cached_ing = None
-        if not has_audit_claims and snap_is_posix and not snapshot_sidecar_failed and snapshot_mount_ok:
+        _is_bound_non_default = bool(
+            hasattr(epic_mod, "_resolve_epic_store_binding")
+            and epic_mod._resolve_epic_store_binding(epic_mod.Epic(resolved), repo_root=root) is not None
+        )
+        if not has_audit_claims and snap_is_posix and not _is_bound_non_default and not snapshot_sidecar_failed and snapshot_mount_ok:
             with _STREAM_CACHE_LOCK:
                 cached_ing = _EPIC_INGEST_CACHE.get(viewer_ingest_key)
         if cached_ing is not None and cached_ing[0] == ep_fp:
@@ -5171,20 +5193,24 @@ def _collect_repo_snapshot_impl(
         epic_scope = ""
         epic_closed_flag = False
         epic_read_scope_id: str | None = None
+        raw_epic_loaded: str | None = None
         if epic_md.is_file():
             try:
-                raw_epic, _trunc_ep, epic_read_scope_id = _safe_read_text_with_scope(
+                raw_epic_loaded, _trunc_ep, epic_read_scope_id = _safe_read_text_with_scope(
                     epic_md, repo_root=root, viewer=eff_viewer, skip_cache=True
                 )
             except (cs.ArtifactLockedError, cs.ArtifactRedactedError, cs.PathEscapeError):
                 return 0
-            epic_meta, epic_body = _split_front_matter(raw_epic)
+        elif hasattr(epic_mod, "_epic_meta_read_text"):
+            raw_epic_loaded = epic_mod._epic_meta_read_text(ep, "EPIC.md", viewer=eff_viewer, repo_root=root)
+        if raw_epic_loaded is not None:
+            epic_meta, epic_body = _split_front_matter(raw_epic_loaded)
             t_fallback, _h, exc_txt = _extract_title_and_headings(epic_body, ep.name)
             epic_title = str(epic_meta.get("title") or t_fallback or ep.name)
             epic_scope = str(epic_meta.get("scope") or exc_txt or "")
             epic_closed_flag = re.search(
                 r"(?m)^status\s*:\s*['\"]?(complete|superseded)['\"]?\s*$",
-                raw_epic[:2048],
+                raw_epic_loaded[:2048],
             ) is not None
 
         if priv_stream_fast_path:
@@ -6353,7 +6379,11 @@ def _collect_repo_snapshot_impl(
         elif kind == "epics_list":
             for ep_rel in raw_stream.get("paths") or []:
                 ep_dir = (root / str(ep_rel)).resolve()
-                if ep_dir.is_dir():
+                is_bound_ep = bool(
+                    hasattr(epic_mod, "_resolve_epic_store_binding")
+                    and epic_mod._resolve_epic_store_binding(epic_mod.Epic(ep_dir), repo_root=root) is not None
+                )
+                if ep_dir.is_dir() or is_bound_ep:
                     item_count += _ingest_epic(
                         ep_dir, stream_id=sid, stream_title=title, category=category, is_private=is_private, stream_kind=stream_kind_val, stream_visibility=stream_visibility
                     )
@@ -6367,12 +6397,14 @@ def _collect_repo_snapshot_impl(
                     continue
                 any_exists = True
                 target_in_custom_storage = _is_custom_stream_storage_path(target, root, resolved_bases=custom_storage_bases)
+                seen_ep_dirs_bp: set[Path] = set()
                 for ep_dir in _discover_epic_dirs(
                     target,
                     max_depth=int(raw_stream.get("max_depth", 4)),
                     prune_nested_projects=False,
                 ):
                     resolved_ep = ep_dir.resolve()
+                    seen_ep_dirs_bp.add(resolved_ep)
                     if resolved_ep in claimed_epic_dirs:
                         continue
                     if not is_custom_stream and not target_in_custom_storage and _is_custom_stream_storage_path(resolved_ep, root, resolved_bases=custom_storage_bases):
@@ -6380,6 +6412,18 @@ def _collect_repo_snapshot_impl(
                     item_count += _ingest_epic(
                         ep_dir, stream_id=sid, stream_title=title, category=category, is_private=is_private, stream_kind=stream_kind_val, stream_visibility=stream_visibility
                     )
+                if hasattr(epic_mod, "_discover_bound_mount_epics"):
+                    for bound_ep_dir, _bound_mid in epic_mod._discover_bound_mount_epics(root):
+                        resolved_b = bound_ep_dir.resolve()
+                        if resolved_b in seen_ep_dirs_bp or resolved_b in claimed_epic_dirs:
+                            continue
+                        if not resolved_b.is_relative_to(target):
+                            continue
+                        if not is_custom_stream and not target_in_custom_storage and _is_custom_stream_storage_path(resolved_b, root, resolved_bases=custom_storage_bases):
+                            continue
+                        item_count += _ingest_epic(
+                            resolved_b, stream_id=sid, stream_title=title, category=category, is_private=is_private, stream_kind=stream_kind_val, stream_visibility=stream_visibility
+                        )
             source_missing = not any_exists
         elif kind in ("epic_stream", "cns_epics"):
             target = (root / rel_path_str).resolve() if rel_path_str else root

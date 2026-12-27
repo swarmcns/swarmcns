@@ -1076,10 +1076,38 @@ class MountRegistration:
     provider: ArtifactStoreProvider
     root_path: Path | None = None
     default_scope: ScopeId = SCOPE_REPO_PRIVATE
+    epics: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         validate_mount_id(self.mount_id)
         validate_scope_id(self.default_scope)
+
+
+_RELOCATION_CONTROL_NAMES: frozenset[str] = frozenset({".relocating_to.json", "relocated_to.json"})
+
+
+def extract_epic_meta_prefix(logical_key: str) -> tuple[str, str] | None:
+    """Return ``(epic_prefix, meta_dir_name)`` when ``logical_key`` lies under ``<prefix>/_cns/...`` or ``_eos/...``."""
+    norm = str(logical_key or "").replace("\\", "/").strip("/")
+    if not norm or norm.startswith(".cns-local/relocated_archive/") or norm.startswith(".eos-local/relocated_archive/"):
+        return None
+    parts = norm.split("/")
+    for idx, seg in enumerate(parts):
+        if seg in ("_cns", "_eos"):
+            prefix = "/".join(parts[:idx])
+            if prefix:
+                return prefix, seg
+            return "", seg
+    return None
+
+
+def is_relocation_control_key(logical_key: str) -> bool:
+    """Return True strictly for relocation lock/tombstone marker keys inside ``_cns/`` or ``_eos/``."""
+    norm = str(logical_key or "").replace("\\", "/").strip("/")
+    parts = norm.split("/")
+    if len(parts) < 2:
+        return False
+    return parts[-2] in ("_cns", "_eos") and parts[-1] in _RELOCATION_CONTROL_NAMES
 
 
 class _ClassOrInstanceMethod:
@@ -1269,6 +1297,7 @@ class StoreRegistry:
             Path(repo_root).expanduser().resolve() if repo_root is not None else None
         )
         self._mounts: dict[str, MountRegistration] = {}
+        self._epic_to_mount: dict[str, str] = {}
 
     @property
     def repo_root(self) -> Path | None:
@@ -1281,6 +1310,7 @@ class StoreRegistry:
         *,
         root_path: Path | str | None = None,
         default_scope: ScopeId = SCOPE_REPO_PRIVATE,
+        epics: Iterable[str] = (),
         replace: bool = False,
     ) -> MountRegistration:
         validate_mount_id(mount_id)
@@ -1301,14 +1331,67 @@ class StoreRegistry:
                 f"Non-POSIX backend {caps.backend_id!r} mount {mount_id!r} must not bind a local root_path"
             )
 
+        clean_epics = tuple(sorted({str(e).strip() for e in (epics or ()) if str(e).strip()}))
+        for ep_id in clean_epics:
+            prev_owner = self._epic_to_mount.get(ep_id)
+            if prev_owner is not None and prev_owner != mount_id:
+                raise StorageError(
+                    f"Single-authoritative-mount violation: epic {ep_id!r} is bound to both "
+                    f"{prev_owner!r} and {mount_id!r}"
+                )
+
+        if replace and mount_id in self._mounts:
+            for prev_ep in self._mounts[mount_id].epics:
+                if self._epic_to_mount.get(prev_ep) == mount_id:
+                    del self._epic_to_mount[prev_ep]
+
         reg = MountRegistration(
             mount_id=mount_id,
             provider=provider,
             root_path=resolved_root,
             default_scope=default_scope,
+            epics=clean_epics,
         )
         self._mounts[mount_id] = reg
+        for ep_id in clean_epics:
+            self._epic_to_mount[ep_id] = mount_id
         return reg
+
+    def mount_for_epic(self, epic_id: str) -> str | None:
+        """Return the authoritative mount ID explicitly bound to ``epic_id``, or ``None``."""
+        clean = str(epic_id or "").strip()
+        if not clean:
+            return None
+        return self._epic_to_mount.get(clean)
+
+    def epic_bindings(self) -> dict[str, str]:
+        """Return ``{epic_id: mount_id}`` in canonical lexicographic order."""
+        return dict(sorted(self._epic_to_mount.items()))
+
+    def mount_for_logical_key(self, logical_key: str) -> str | None:
+        """Return the bound mount ID for ``logical_key`` if it targets an explicitly bound epic/stream."""
+        if not self._epic_to_mount:
+            return None
+        norm = str(logical_key or "").replace("\\", "/").strip("/")
+        if not norm or norm.startswith((".cns-local/", ".eos-local/")):
+            return None
+        parts = norm.split("/")
+        # Match specs/<EPIC_ID>(/...), internal/specs/<EPIC_ID>(/...), internal/private/<EPIC_ID>(/...), or <EPIC_ID>(/...)
+        candidates: list[str] = []
+        if len(parts) >= 2 and parts[0] == "specs":
+            candidates.append(parts[1])
+            if len(parts) >= 3 and parts[1] in ("COMPLETE", "DEFERRED"):
+                candidates.append(parts[2])
+            if len(parts) >= 4 and parts[1] == "INCOMPLETE":
+                candidates.append(parts[3])
+        elif len(parts) >= 3 and parts[0] == "internal" and parts[1] in ("specs", "private"):
+            candidates.append(parts[2])
+        candidates.append(parts[0])
+        for cand in candidates:
+            owner = self._epic_to_mount.get(cand)
+            if owner is not None:
+                return owner
+        return None
 
     def has_mount(self, mount_id: str) -> bool:
         return mount_id in self._mounts
@@ -1725,11 +1808,16 @@ class StoreRegistry:
                 raise StorageError(f"storage.mounts cannot override reserved mount_id {DEFAULT_MOUNT!r}")
             backend = str(mspec.get("backend") or "companion_git").strip()
             store, m_root, m_scope = _build_configured_store(backend, mid, mspec)
+            raw_epics = mspec.get("epics")
+            bound_epics: tuple[str, ...] = ()
+            if isinstance(raw_epics, Sequence) and not isinstance(raw_epics, (str, bytes)):
+                bound_epics = tuple(str(x).strip() for x in raw_epics if str(x).strip())
             registry.register_mount(
                 mid,
                 store,
                 root_path=m_root,
                 default_scope=m_scope,
+                epics=bound_epics,
             )
         return registry
 
@@ -1809,6 +1897,11 @@ class StoreRegistry:
             raise InvalidObjRefError("Cannot map repository root itself to ObjRef")
 
         norm_key = _dual_read_meta_key(rel_posix, base_resolved, for_write=for_write)
+        if self_or_none is not None and mount == DEFAULT_MOUNT and self_or_none._epic_to_mount:
+            bound_mount = self_or_none.mount_for_logical_key(norm_key)
+            if bound_mount is not None and bound_mount != DEFAULT_MOUNT and self_or_none.has_mount(bound_mount):
+                bound_backend = self_or_none.get_mount(bound_mount).provider.capabilities().backend_id
+                return ObjRef(backend=bound_backend, mount=bound_mount, logical_key=norm_key)
         return ObjRef(backend=backend, mount=mount, logical_key=norm_key)
 
     to_ref = _ClassOrInstanceMethod(_to_ref_impl)

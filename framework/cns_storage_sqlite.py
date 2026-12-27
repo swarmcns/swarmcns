@@ -81,6 +81,8 @@ if __package__:
         ViewerContext,
         WriteResult,
         _check_confined_lexical_path,
+        extract_epic_meta_prefix,
+        is_relocation_control_key,
         validate_backend_id,
         validate_mount_id,
         validate_purge_trashed_only,
@@ -136,6 +138,8 @@ else:  # pragma: no cover - direct framework/ import path
         ViewerContext,
         WriteResult,
         _check_confined_lexical_path,
+        extract_epic_meta_prefix,
+        is_relocation_control_key,
         validate_backend_id,
         validate_mount_id,
         validate_purge_trashed_only,
@@ -1722,6 +1726,54 @@ class SqliteLocalStore:
             )
         return entries
 
+    def _assert_prefix_not_relocated_tx(self, conn: sqlite3.Connection, logical_key: str) -> None:
+        """Fail closed inside a SQLite write transaction when a prefix is tombstoned or read-only relocating."""
+        if is_relocation_control_key(logical_key):
+            return
+        extracted = extract_epic_meta_prefix(logical_key)
+        if extracted is None:
+            return
+        epic_prefix, _meta_seg = extracted
+        prefix_head = f"{epic_prefix}/" if epic_prefix else ""
+        tomb_keys = (f"{prefix_head}_cns/relocated_to.json", f"{prefix_head}_eos/relocated_to.json")
+        tomb_row = conn.execute(
+            """
+            SELECT logical_key FROM artifacts
+            WHERE mount_id = ? AND bucket = 'active' AND logical_key IN (?, ?)
+            LIMIT 1
+            """,
+            (self._mount_id, tomb_keys[0], tomb_keys[1]),
+        ).fetchone()
+        if tomb_row is not None:
+            raise StorageError(
+                f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} has been relocated "
+                f"(tombstone present at {tomb_row['logical_key']}); writes must target the authoritative mount."
+            )
+        reloc_keys = (f"{prefix_head}_cns/.relocating_to.json", f"{prefix_head}_eos/.relocating_to.json")
+        reloc_row = conn.execute(
+            """
+            SELECT logical_key, content FROM artifacts
+            WHERE mount_id = ? AND bucket = 'active' AND logical_key IN (?, ?)
+            LIMIT 1
+            """,
+            (self._mount_id, reloc_keys[0], reloc_keys[1]),
+        ).fetchone()
+        if reloc_row is not None:
+            try:
+                raw_m = json.loads(bytes(reloc_row["content"]).decode("utf-8"))
+                if isinstance(raw_m, dict) and raw_m.get("read_only") is True:
+                    raise StorageError(
+                        f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} is read-only "
+                        f"(relocating_to={raw_m.get('relocating_to') or raw_m.get('relocated_to')!r}); "
+                        "writes are blocked."
+                    )
+            except StorageError:
+                raise
+            except Exception:  # noqa: BLE001
+                raise StorageError(
+                    f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} has an unreadable relocation lock; failing closed."
+                )
+
     def write_cas(
         self,
         ref: ObjRef,
@@ -1760,6 +1812,7 @@ class SqliteLocalStore:
         )
 
         def _tx(conn: sqlite3.Connection) -> WriteResult:
+            self._assert_prefix_not_relocated_tx(conn, ref.logical_key)
             existing = conn.execute(
                 "SELECT version_seq, version_token, bucket FROM artifacts WHERE mount_id = ? AND logical_key = ?",
                 (self._mount_id, ref.logical_key),
@@ -1891,6 +1944,7 @@ class SqliteLocalStore:
         now_iso = _utc_now_iso()
 
         def _tx(conn: sqlite3.Connection) -> AppendResult:
+            self._assert_prefix_not_relocated_tx(conn, ref.logical_key)
             if clean_idem is not None:
                 dup = conn.execute(
                     """
@@ -2253,6 +2307,7 @@ class SqliteLocalStore:
         now_iso = _utc_now_iso()
 
         def _tx(conn: sqlite3.Connection) -> WriteResult:
+            self._assert_prefix_not_relocated_tx(conn, ref.logical_key)
             existing = conn.execute(
                 "SELECT version_seq, version_token FROM blobs WHERE mount_id = ? AND logical_key = ?",
                 (self._mount_id, ref.logical_key),

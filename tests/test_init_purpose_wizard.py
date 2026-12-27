@@ -448,3 +448,159 @@ def test_idempotent_merge_on_already_initialized_repo_preserves_existing_state(t
     assert res3["purpose_plan"]["action_policy_written"] is None
     cfg3 = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     assert cfg3["modules"]["enabled"] == ["trackers", "github_bridge", "theory", "experiments", "ops"]
+    assert cfg3["purposes"] == ["ops"]
+
+
+def test_run_repo_init_refuses_tampered_pin_and_never_weakens_human_pin(tmp_path: Path) -> None:
+    import json
+    import cns_privacy
+
+    home = tmp_path / "home"
+    home.mkdir()
+    ledger_path = home / ".cns" / "repo_privacy_ledger.json"
+    repo = _make_git_repo(tmp_path, "pinned_public_repo")
+
+    # 1. Initialize once and establish a human pin at 'public'
+    res0 = cns_init.run_repo_init(
+        repo,
+        yes=True,
+        no_open=True,
+        posture="public",
+        purpose="coding",
+        home_dir=home,
+        is_tty=False,
+    )
+    assert res0["ok"] is True, res0
+    cns_privacy.pin_repo_privacy_posture(repo, "public", by="human_owner", ledger_path=ledger_path, update_config=True)
+    assert cns_privacy.verify_repo_privacy_pin(repo, ledger_path=ledger_path)["valid"] is True
+
+    # 2. Re-running cns init --purpose with matching posture preserves human_owner pin untouched
+    res_same = cns_init.run_repo_init(
+        repo,
+        yes=True,
+        no_open=True,
+        purpose="coding,research",
+        home_dir=home,
+        is_tty=False,
+    )
+    assert res_same["ok"] is True, res_same
+    ledger_doc = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger_doc["repos"][str(repo.resolve())]["pinned_by"] == "human_owner"
+    assert cns_privacy.verify_repo_privacy_pin(repo, ledger_path=ledger_path)["valid"] is True
+    cfg_after = yaml.safe_load((repo / "cns" / "cns_repo_config.yaml").read_text(encoding="utf-8"))
+    assert cfg_after["purposes"] == ["coding", "research"]
+
+    # 3. Attempting to weaken existing 'public' pin to 'local_only' via cns init fails closed
+    res_weak = cns_init.run_repo_init(
+        repo,
+        yes=True,
+        no_open=True,
+        purpose="coding",
+        posture="local_only",
+        home_dir=home,
+        is_tty=False,
+    )
+    assert res_weak["ok"] is False
+    assert res_weak["gate"] == "deny_weaken_privacy_pin"
+    assert cns_privacy.verify_repo_privacy_pin(repo, ledger_path=ledger_path)["valid"] is True
+
+    # 4. Tampering cns_repo_config.yaml privacy.repo_posture -> local_only must fail closed (never launder pin)
+    cfg_path = repo / "cns" / "cns_repo_config.yaml"
+    tampered = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    tampered["privacy"]["repo_posture"] = "local_only"
+    cfg_path.write_text(yaml.safe_dump(tampered, sort_keys=False), encoding="utf-8")
+    assert cns_privacy.verify_repo_privacy_pin(repo, ledger_path=ledger_path)["valid"] is False
+
+    res_tamp = cns_init.run_repo_init(
+        repo,
+        yes=True,
+        no_open=True,
+        purpose="coding",
+        home_dir=home,
+        is_tty=False,
+    )
+    assert res_tamp["ok"] is False
+    assert res_tamp["gate"] == "deny_policy_pin_tampered"
+    # Pin ledger remains untampered and still flags invalid
+    assert cns_privacy.verify_repo_privacy_pin(repo, ledger_path=ledger_path)["valid"] is False
+    ledger_doc2 = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger_doc2["repos"][str(repo.resolve())]["pinned_by"] == "human_owner"
+    assert ledger_doc2["repos"][str(repo.resolve())]["repo_posture"] == "public"
+
+
+def test_http_repo_purpose_get_post_get_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    import json
+    import threading
+    import cns_site
+    import epic as epic_mod
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("CNS_HOME", str(home / ".cns"))
+    repo = _make_git_repo(tmp_path, "http_purpose_roundtrip")
+    # Seed 2 purpose signals (coding + research) so detect_repo_purposes returns a 2-element list
+    (repo / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    (repo / "papers").mkdir()
+
+    res0 = cns_init.run_repo_init(repo, yes=True, no_open=True, home_dir=home, is_tty=False)
+    assert res0["ok"] is True, res0
+
+    try:
+        srv = cns_site.create_live_server(repo, host="127.0.0.1", port=0, writable=True, epic_mod=epic_mod)
+    except PermissionError:
+        pytest.skip("Loopback socket bind disabled in sandbox")
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    host, port = srv.server_address[:2]
+    csrf = getattr(srv, "cns_csrf_token", "")
+    assert csrf
+
+    def _req(method: str, path: str, body: dict[str, object] | None = None, headers: dict[str, str] | None = None) -> tuple[int, dict[str, object]]:
+        conn = http.client.HTTPConnection(host, port, timeout=10)
+        try:
+            hdrs = dict(headers or {})
+            payload = None
+            if body is not None:
+                payload = json.dumps(body).encode("utf-8")
+                hdrs["Content-Type"] = "application/json"
+            conn.request(method, path, body=payload, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else {}
+        finally:
+            conn.close()
+
+    try:
+        # 1. Initial GET succeeds with 2 detected purposes (no ValueError unpack crash!)
+        st1, d1 = _req("GET", "/api/repo-purpose")
+        assert st1 == 200, d1
+        assert d1["ok"] is True
+        assert d1["configured"] is False
+        assert sorted(d1["detected_purposes"]) == ["coding", "research"]
+        assert d1["can_edit"] is True
+
+        # 2. POST saves explicit purposes ['coding', 'lean', 'ops'] + scaffolds action_policy.yaml
+        st2, d2 = _req(
+            "POST",
+            "/api/repo-purpose",
+            body={"purposes": ["coding", "lean", "ops"], "scaffold_action_policy": True},
+            headers={"X-SwarmCNS-CSRF": csrf, "Origin": f"http://{host}:{port}"},
+        )
+        assert st2 == 200, d2
+        assert d2["ok"] is True
+        assert d2["purposes"] == ["coding", "lean", "ops"]
+        assert (repo / "cns" / "action_policy.yaml").is_file()
+
+        # 3. Follow-up GET round-trips persisted purposes with configured=True
+        st3, d3 = _req("GET", "/api/repo-purpose")
+        assert st3 == 200, d3
+        assert d3["ok"] is True
+        assert d3["configured"] is True
+        assert d3["purposes"] == ["coding", "lean", "ops"]
+        assert d3["action_policy_exists"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+

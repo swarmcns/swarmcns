@@ -472,7 +472,13 @@ def _read_artifact_bytes(
     viewer: ViewerContext,
     is_binary: bool,
 ) -> tuple[bytes, ScopeId]:
-    res = provider.read_blob(ref, viewer=viewer) if is_binary else provider.read(ref, viewer=viewer)
+    if is_binary:
+        try:
+            res = provider.read_blob(ref, viewer=viewer)
+        except ArtifactNotFoundError:
+            res = provider.read(ref, viewer=viewer)
+    else:
+        res = provider.read(ref, viewer=viewer)
     if isinstance(res, Readable):
         return (res.as_bytes(), res.scope_id)
     if isinstance(res, Locked):
@@ -493,7 +499,11 @@ def _write_artifact_bytes(
     if is_binary:
         provider.write_blob(ref, data, expected_version=UNCONDITIONAL, scope_id=scope_id)
     else:
-        provider.write_cas(ref, data, expected_version=UNCONDITIONAL, scope_id=scope_id)
+        try:
+            payload: str | bytes = data.decode("utf-8")
+        except UnicodeDecodeError:
+            payload = data
+        provider.write_cas(ref, payload, expected_version=UNCONDITIONAL, scope_id=scope_id)
 
 
 def _collect_active_leases(
@@ -898,6 +908,32 @@ def relocate_mount(
                 manual_cleanup_steps=cleanup_steps,
                 reason="Dry-run passed: zero active leases, single authoritative mount verified, manifest computed.",
             )
+
+        # If the target mount previously held a stale relocation tombstone/lock for this epic
+        # (e.g., an authorized reverse-relocation / undo back to the original mount), reversibly
+        # archive those markers via transition_bucket (zero deletions) before writing artifacts.
+        ts_slug = _utc_now_iso().replace(":", "").replace("-", "")
+        for _ctrl_meta in ("_cns", "_eos"):
+            for _ctrl_name in (RELOCATED_TOMBSTONE_FILENAME, RELOCATING_MARKER_FILENAME):
+                _ctrl_key = f"{prefix}/{_ctrl_meta}/{_ctrl_name}"
+                _ctrl_ref = ObjRef(backend=tgt_caps.backend_id, mount=tgt_mount, logical_key=_ctrl_key)
+                try:
+                    _ctrl_stat = tgt_store.stat(_ctrl_ref, viewer=eff_viewer)
+                except Exception:  # noqa: BLE001
+                    _ctrl_stat = None
+                if _ctrl_stat is not None:
+                    _arch_ctrl_ref = ObjRef(
+                        backend=tgt_caps.backend_id,
+                        mount=tgt_mount,
+                        logical_key=f"{RELOCATED_ARCHIVE_ROOT}/superseded_tombstones/{ts_slug}/{_ctrl_key}",
+                    )
+                    tgt_store.transition_bucket(
+                        _ctrl_ref,
+                        _arch_ctrl_ref,
+                        None,
+                        expected_src_version=UNCONDITIONAL,
+                        scope_id=SCOPE_REPO_PRIVATE,
+                    )
 
         # Write every artifact to target mount.
         for digest in src_digests:

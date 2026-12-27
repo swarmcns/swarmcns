@@ -7536,6 +7536,12 @@ def validate_storage_config(cfg: Any) -> list[str]:
         "hint_cards_threshold",
         "hint_lock_wait_ms",
         "mounts",
+        "default_mount",
+        "default_backend",
+        "default_scope",
+        "projection_sinks",
+        "allow_plaintext_disk_index",
+        "projection_metadata_allowlist",
     }
     unknown = sorted(str(k) for k in raw if str(k) not in known)
     if unknown:
@@ -8734,6 +8740,20 @@ def _normalize_single_storage_mount(
                 f"storage.mounts.{clean_id}.allow_view_plugins must be a boolean"
             )
         norm["allow_view_plugins"] = raw_spec["allow_view_plugins"]
+    if "epics" in raw_spec and raw_spec["epics"] is not None:
+        raw_epics = raw_spec["epics"]
+        if not isinstance(raw_epics, list) or not all(isinstance(x, str) and x.strip() for x in raw_epics):
+            raise SwarmCNSConfigError(
+                f"storage.mounts.{clean_id}.epics must be a list of non-empty epic/stream IDs"
+            )
+        norm["epics"] = sorted({x.strip() for x in raw_epics})
+    if "projection_metadata_allowlist" in raw_spec and raw_spec["projection_metadata_allowlist"] is not None:
+        raw_allow = raw_spec["projection_metadata_allowlist"]
+        if not isinstance(raw_allow, list) or not all(isinstance(x, str) and x.strip() for x in raw_allow):
+            raise SwarmCNSConfigError(
+                f"storage.mounts.{clean_id}.projection_metadata_allowlist must be a list of non-empty field names"
+            )
+        norm["projection_metadata_allowlist"] = sorted({x.strip() for x in raw_allow})
     return norm
 
 

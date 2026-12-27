@@ -1553,6 +1553,7 @@ def _apply_purpose_to_repo_config(
             raise ValueError(f"Config file is not a YAML mapping: {cfg_path}")
 
         updated = json.loads(json.dumps(loaded))
+        updated["purposes"] = list(purpose_plan.get("purposes") or [])
         updated["modules"] = _merge_enabled_modules(updated.get("modules"), purpose_plan.get("modules") or [])
 
         existing_frontier = updated.get("frontier")
@@ -2903,6 +2904,30 @@ def run_repo_init(
 
     posture_info = dict(xray.get("posture_info") or {})
     ledger_override, exceptions_override = _resolve_privacy_ledger_overrides(home_dir)
+    existing_pin_check = cns_privacy.verify_repo_privacy_pin(
+        resolved_root,
+        ledger_path=ledger_override,
+    )
+    if existing_pin_check.get("pinned") and not existing_pin_check.get("valid"):
+        return {
+            "ok": False,
+            "status": "refused",
+            "exit_code": 2,
+            "gate": "deny_policy_pin_tampered",
+            "xray": xray,
+            "error": str(
+                existing_pin_check.get("message")
+                or (
+                    "Repository privacy pin mismatch (deny_policy_pin_tampered). "
+                    "Restore cns/cns_repo_config.yaml or run `cns privacy posture --set <posture>` as a human."
+                )
+            ),
+        }
+    existing_valid_pin_posture: str | None = (
+        str(existing_pin_check.get("repo_posture") or "").strip().lower()
+        if (existing_pin_check.get("pinned") and existing_pin_check.get("valid"))
+        else None
+    )
     has_existing_pin_or_cfg = _has_existing_posture_pin_or_config(
         resolved_root, posture_info, ledger_path=ledger_override
     )
@@ -3010,6 +3035,22 @@ def run_repo_init(
         scaffold_action_policy=eff_scaffold_policy,
     )
 
+    _posture_rank = {p: idx for idx, p in enumerate(cns_privacy.VALID_REPO_POSTURES)}
+    if existing_valid_pin_posture is not None and not trial and eff_posture != existing_valid_pin_posture:
+        if _posture_rank.get(eff_posture, 99) > _posture_rank.get(existing_valid_pin_posture, 0):
+            return {
+                "ok": False,
+                "status": "refused",
+                "exit_code": 2,
+                "gate": "deny_weaken_privacy_pin",
+                "xray": xray,
+                "error": (
+                    f"Refusing to weaken existing privacy pin from {existing_valid_pin_posture!r} "
+                    f"to {eff_posture!r} via cns init. Run `cns privacy posture --set {eff_posture}` "
+                    "explicitly as a human if intended."
+                ),
+            }
+
     target_root = resolved_root
     trial_dir_str: str | None = None
     if trial:
@@ -3095,10 +3136,14 @@ def run_repo_init(
     action_policy_written: str | None = None
     if apply_purpose_to_config:
         try:
+            should_update_posture_in_cfg = (
+                posture_source in ("cli", "interactive", "purpose_default")
+                and (existing_valid_pin_posture is None or trial or eff_posture != existing_valid_pin_posture)
+            )
             purpose_written, action_policy_written = _apply_purpose_to_repo_config(
                 target_root,
                 purpose_plan,
-                update_posture=(eff_posture if posture_source in ("cli", "interactive", "purpose_default") else None),
+                update_posture=(eff_posture if should_update_posture_in_cfg else None),
                 scaffold_action_policy=eff_scaffold_policy,
             )
         except ValueError as exc:
@@ -3114,13 +3159,24 @@ def run_repo_init(
             if rel_pw not in written_files:
                 written_files.append(rel_pw)
 
-    pin_result = cns_privacy.pin_repo_privacy_posture(
-        target_root,
-        eff_posture,
-        by="cns_init",
-        ledger_path=ledger_override,
-        update_config=(explicit_posture is not None or posture_source in ("interactive", "purpose_default")),
-    )
+    if existing_valid_pin_posture is not None and not trial and eff_posture == existing_valid_pin_posture:
+        pin_result = {
+            "ok": True,
+            "repo_root": str(target_root),
+            "repo_posture": existing_valid_pin_posture,
+            "privacy_policy_sha256": str(existing_pin_check.get("privacy_policy_sha256") or ""),
+            "pinned_by": "preserved_existing_pin",
+            "preserved": True,
+            "ledger_path": str(existing_pin_check.get("ledger_path") or ""),
+        }
+    else:
+        pin_result = cns_privacy.pin_repo_privacy_posture(
+            target_root,
+            eff_posture,
+            by="cns_init",
+            ledger_path=ledger_override,
+            update_config=(explicit_posture is not None or posture_source in ("interactive", "purpose_default")),
+        )
     posture_banner = cns_privacy.format_posture_banner(
         target_root,
         policy={
