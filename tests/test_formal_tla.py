@@ -113,6 +113,41 @@ EXPECTED_MODELS: dict[str, dict[str, object]] = {
             "InvNoClockSkewEarlySteal",
         ],
     },
+    "CnsPriorityBoardRollover": {
+        "models": [
+            "framework/cns_board.py",
+            "framework/cns_board_digest.py",
+            "framework/cns_hyperscale_gates.py",
+        ],
+        "flag": "AllowBuggyEvict",
+        "invariants": [
+            "InvNoUnackedCriticalEviction",
+            "InvDigestCausalMonotonicity",
+            "InvQuotaBoundedQuarantine",
+        ],
+    },
+    "CnsMergeTrainBisect": {
+        "models": [
+            "framework/cns_worktree.py",
+            "framework/cns_hyperscale_gates.py",
+        ],
+        "flag": "AllowBuggyMerge",
+        "invariants": [
+            "InvNoBadCommitMerged",
+            "InvAtomicHeadMonotonicity",
+        ],
+    },
+    "CnsShardedCounterCoalesce": {
+        "models": [
+            "framework/cns_hub.py",
+            "framework/cns_hyperscale_gates.py",
+        ],
+        "flag": "AllowBuggyDupDelta",
+        "invariants": [
+            "InvIdempotentBatchDedup",
+            "InvEventualExactConservation",
+        ],
+    },
 }
 
 
@@ -223,11 +258,20 @@ def test_run_tlc_discover_and_list() -> None:
         "CnsMultiMountLeaseFencing_Fixed.cfg": "pass",
         "CnsHubCredLedger_Buggy.cfg": "fail",
         "CnsHubCredLedger_Fixed.cfg": "pass",
+        "CnsPriorityBoardRollover_Buggy.cfg": "fail",
+        "CnsPriorityBoardRollover_Fixed.cfg": "pass",
+        "CnsMergeTrainBisect_Buggy.cfg": "fail",
+        "CnsMergeTrainBisect_Fixed.cfg": "pass",
+        "CnsShardedCounterCoalesce_Buggy.cfg": "fail",
+        "CnsShardedCounterCoalesce_Fixed.cfg": "pass",
     }
 
     assert "CnsMultiMountLeaseFencing" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsHubCredLedger" in run_tlc.KNOWN_TLA_MODULES
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 15
+    assert "CnsPriorityBoardRollover" in run_tlc.KNOWN_TLA_MODULES
+    assert "CnsMergeTrainBisect" in run_tlc.KNOWN_TLA_MODULES
+    assert "CnsShardedCounterCoalesce" in run_tlc.KNOWN_TLA_MODULES
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 18
 
     proc = subprocess.run(
         [sys.executable, str(RUN_TLC), "--list", "--json"],
@@ -239,7 +283,28 @@ def test_run_tlc_discover_and_list() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 30
+    assert len(payload["configs"]) == 36
+
+
+def test_tla_indinv_symmetry_and_liveness_declarations() -> None:
+    for mod in ("CnsRemoteCasLease", "CnsPriorityBoardRollover"):
+        tla_text = (TLA_DIR / f"{mod}.tla").read_text(encoding="utf-8")
+        fixed_cfg = (TLA_DIR / f"{mod}_Fixed.cfg").read_text(encoding="utf-8")
+        assert re.search(r"(?m)^IndInv\s*==", tla_text), f"Missing IndInv in {mod}.tla"
+        assert re.search(r"(?m)^IndSpec\s*==", tla_text), f"Missing IndSpec in {mod}.tla"
+        assert re.search(r"(?m)^Sym\s*==\s*Permutations\(", tla_text), f"Missing Sym in {mod}.tla"
+        assert "INVARIANT IndInv" in fixed_cfg
+        assert "SYMMETRY Sym" in fixed_cfg
+
+    for mod, prop in (
+        ("CnsPriorityBoardRollover", "LivenessCriticalAcked"),
+        ("CnsMergeTrainBisect", "InvProgressEventuallyLandsGood"),
+        ("CnsShardedCounterCoalesce", "PropEventuallyDrained"),
+    ):
+        tla_text = (TLA_DIR / f"{mod}.tla").read_text(encoding="utf-8")
+        fixed_cfg = (TLA_DIR / f"{mod}_Fixed.cfg").read_text(encoding="utf-8")
+        assert "WF_vars(" in tla_text, f"Missing weak fairness WF_vars in {mod}.tla"
+        assert f"PROPERTY {prop}" in fixed_cfg, f"Missing PROPERTY {prop} in {mod}_Fixed.cfg"
 
 
 def test_run_tlc_missing_jar_graceful_and_required_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

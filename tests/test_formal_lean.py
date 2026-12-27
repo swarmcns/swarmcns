@@ -31,6 +31,7 @@ import cns_chain  # noqa: E402
 import cns_community  # noqa: E402
 import cns_config  # noqa: E402
 import cns_followon  # noqa: E402
+import cns_hyperscale_gates  # noqa: E402
 import cns_llm_router  # noqa: E402
 import cns_mcp  # noqa: E402
 import cns_openapi  # noqa: E402
@@ -109,8 +110,14 @@ def test_lean_project_files_and_toolchain_exist() -> None:
         "OpenApiCallGateMatrix",
         "ChainLaunchGateMatrix",
         "FollowOnTriageGateMatrix",
+        "BoardPriorityRolloverGateMatrix",
+        "LeaseReapFencingGateMatrix",
+        "MergeTrainBatchGateMatrix",
+        "ShardedDigestScopeMatrix",
+        "RateCapBackpressureGateMatrix",
     )
     matrix_paths = [LEAN_DIR / "CnsFormal" / f"{name}.lean" for name in matrix_names]
+    assert len(list((LEAN_DIR / "CnsFormal").glob("*.lean"))) == 100
 
     for path in (toolchain, lakefile, root_mod, *matrix_paths):
         assert path.is_file(), f"Missing Lean file: {path}"
@@ -863,8 +870,8 @@ def test_cloud_worker_token_and_dispatch_gate_matrices_parity() -> None:
 def test_visibility_exception_gate_matrix_theorems_and_live_python_parity() -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 95
-    assert len(exporter.generate_lean_files()) == 95
+    assert len(all_mods) == 100
+    assert len(exporter.generate_lean_files()) == 100
     assert re.search(r"^import\s+CnsFormal\.HebbianSignalGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.VisibilityExceptionGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.SpiPluginMonotonicGateMatrix\s*$", root_lean, flags=re.MULTILINE)
@@ -1369,3 +1376,221 @@ def test_multi_mount_lease_gate_matrix_theorems_and_live_python_parity() -> None
                                         assert expected == "deny_non_human_revoke"
                                     elif not is_rev and (revoked or expired or not holder or not tok_ok or not exists):
                                         assert expected != "allow_write"
+
+
+def test_board_priority_rollover_gate_matrix_theorems_and_live_python_parity() -> None:
+    root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
+    assert re.search(r"^import\s+CnsFormal\.BoardPriorityRolloverGateMatrix\s*$", root_lean, flags=re.MULTILINE)
+
+    txt = (LEAN_DIR / "CnsFormal" / "BoardPriorityRolloverGateMatrix.lean").read_text(encoding="utf-8")
+    for forbidden in ("sorry", "admit", "axiom"):
+        assert not re.search(rf"\b{forbidden}\b", txt), f"Found forbidden token '{forbidden}'"
+
+    for thm in (
+        "table_matches_model",
+        "unacked_authoritative_high_priority_pinned",
+        "unacked_high_priority_never_evicted",
+        "non_leader_high_priority_quota_quarantined",
+        "acked_ephemeral_rolls_over_at_cap",
+        "authoritative_never_quarantined",
+        "gate_exhaustive_coverage",
+    ):
+        assert re.search(rf"\btheorem\s+{re.escape(thm)}\b", txt), f"Missing theorem {thm}"
+
+    table_block = txt.split("def evaluateBoardPriorityRolloverGate", 1)[1].split("private theorem", 1)[0]
+    arms = re.findall(
+        r"^\s*\|\s*BoardPriority\.(\w+),\s*SenderRole\.(\w+),\s*(true|false),\s*(true|false),\s*"
+        r"(true|false),\s*ScopeTier\.(\w+)\s*=>\s*BoardPriorityRolloverDecision\.(\w+)\s*$",
+        table_block,
+        flags=re.MULTILINE,
+    )
+    assert len(arms) == 480
+    parsed = {(p, r, a == "true", q == "true", c == "true", s): d for p, r, a, q, c, s, d in arms}
+    for prio in cns_hyperscale_gates.BOARD_PRIORITIES:
+        for role in cns_hyperscale_gates.BOARD_SENDER_ROLES:
+            for acked in (False, True):
+                for quota in (False, True):
+                    for cap in (False, True):
+                        for scope in cns_hyperscale_gates.BOARD_SCOPE_TIERS:
+                            expected = cns_hyperscale_gates.evaluate_board_priority_rollover_gate(
+                                prio, role, acked, quota, cap, scope
+                            )
+                            assert parsed[(prio, role, acked, quota, cap, scope)] == expected
+                            if prio in ("critical", "directive", "escalation") and not acked:
+                                assert expected != "evict_rollover"
+                                if role in ("human_owner", "leader"):
+                                    assert expected == "pin_retain"
+
+
+def test_lease_reap_fencing_gate_matrix_theorems_and_live_python_parity() -> None:
+    root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
+    assert re.search(r"^import\s+CnsFormal\.LeaseReapFencingGateMatrix\s*$", root_lean, flags=re.MULTILINE)
+
+    txt = (LEAN_DIR / "CnsFormal" / "LeaseReapFencingGateMatrix.lean").read_text(encoding="utf-8")
+    for forbidden in ("sorry", "admit", "axiom"):
+        assert not re.search(rf"\b{forbidden}\b", txt), f"Found forbidden token '{forbidden}'"
+
+    for thm in (
+        "table_matches_model",
+        "stale_token_always_rejected",
+        "human_revoked_never_writes_or_reaps",
+        "active_holder_never_reaped",
+        "unelapsed_skew_grace_never_reaped",
+        "reap_requires_backup_ref",
+        "write_iff_valid_fenced_holder",
+        "reap_iff_all_conditions_hold",
+        "gate_exhaustive_coverage",
+    ):
+        assert re.search(rf"\btheorem\s+{re.escape(thm)}\b", txt), f"Missing theorem {thm}"
+
+    table_block = txt.split("def evaluateLeaseReapFencingGate", 1)[1].split("theorem table_matches_model", 1)[0]
+    arms = re.findall(
+        r"^\s*\|\s*(true|false),\s*(true|false),\s*(true|false),\s*(true|false),\s*"
+        r"(true|false),\s*(true|false)\s*=>\s*LeaseReapFencingDecision\.(\w+)\s*$",
+        table_block,
+        flags=re.MULTILINE,
+    )
+    assert len(arms) == 64
+    parsed = {tuple(x == "true" for x in row[:6]): row[6] for row in arms}
+    for a in (False, True):
+        for b in (False, True):
+            for c in (False, True):
+                for d in (False, True):
+                    for e in (False, True):
+                        for f in (False, True):
+                            expected = cns_hyperscale_gates.evaluate_lease_reap_fencing_gate(a, b, c, d, e, f)
+                            assert parsed[(a, b, c, d, e, f)] == expected
+                            if not d:
+                                assert expected == "deny_stale_fencing_token"
+                            if a or not c or not f:
+                                assert expected != "allow_reap_and_reset"
+
+
+def test_merge_train_batch_gate_matrix_theorems_and_live_python_parity() -> None:
+    root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
+    assert re.search(r"^import\s+CnsFormal\.MergeTrainBatchGateMatrix\s*$", root_lean, flags=re.MULTILINE)
+
+    txt = (LEAN_DIR / "CnsFormal" / "MergeTrainBatchGateMatrix.lean").read_text(encoding="utf-8")
+    for forbidden in ("sorry", "admit", "axiom"):
+        assert not re.search(rf"\b{forbidden}\b", txt), f"Found forbidden token '{forbidden}'"
+
+    for thm in (
+        "table_matches_model",
+        "invalid_receipt_never_lands",
+        "outside_conflict_never_lands",
+        "stale_base_rebases_never_lands",
+        "failing_multi_branch_batch_bisects",
+        "failing_single_branch_batch_evicts",
+        "land_iff_all_preconditions_hold",
+        "gate_exhaustive_coverage",
+    ):
+        assert re.search(rf"\btheorem\s+{re.escape(thm)}\b", txt), f"Missing theorem {thm}"
+
+    table_block = txt.split("def evaluateMergeTrainBatchGate", 1)[1].split("theorem table_matches_model", 1)[0]
+    arms = re.findall(
+        r"^\s*\|\s*(true|false),\s*(true|false),\s*(true|false),\s*(true|false),\s*"
+        r"(true|false),\s*(true|false)\s*=>\s*MergeTrainBatchDecision\.(\w+)\s*$",
+        table_block,
+        flags=re.MULTILINE,
+    )
+    assert len(arms) == 64
+    parsed = {tuple(x == "true" for x in row[:6]): row[6] for row in arms}
+    for a in (False, True):
+        for b in (False, True):
+            for c in (False, True):
+                for d in (False, True):
+                    for e in (False, True):
+                        for f in (False, True):
+                            expected = cns_hyperscale_gates.evaluate_merge_train_batch_gate(a, b, c, d, e, f)
+                            assert parsed[(a, b, c, d, e, f)] == expected
+                            if not f or not c:
+                                assert expected != "land_batch"
+
+
+def test_sharded_digest_scope_matrix_theorems_and_live_python_parity() -> None:
+    root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
+    assert re.search(r"^import\s+CnsFormal\.ShardedDigestScopeMatrix\s*$", root_lean, flags=re.MULTILINE)
+
+    txt = (LEAN_DIR / "CnsFormal" / "ShardedDigestScopeMatrix.lean").read_text(encoding="utf-8")
+    for forbidden in ("sorry", "admit", "axiom"):
+        assert not re.search(rf"\b{forbidden}\b", txt), f"Found forbidden token '{forbidden}'"
+
+    for thm in (
+        "table_matches_model",
+        "nonpublic_export_always_denied",
+        "uncleared_viewer_never_receives_content",
+        "local_private_never_plaintext_in_public_or_foreign",
+        "incomparable_tenants_never_leak_plaintext",
+        "redacted_pointer_requires_clearance_bridge_and_non_export",
+        "gate_exhaustive_coverage",
+    ):
+        assert re.search(rf"\btheorem\s+{re.escape(thm)}\b", txt), f"Missing theorem {thm}"
+
+    table_block = txt.split("def evaluateShardedDigestScopeGate", 1)[1].split("private theorem", 1)[0]
+    arms = re.findall(
+        r"^\s*\|\s*DigestScope\.(\w+),\s*DigestScope\.(\w+),\s*(true|false),\s*(true|false),\s*"
+        r"(true|false)\s*=>\s*ShardedDigestScopeDecision\.(\w+)\s*$",
+        table_block,
+        flags=re.MULTILINE,
+    )
+    assert len(arms) == 288
+    parsed = {(s, d, c == "true", b == "true", p == "true"): dec for s, d, c, b, p, dec in arms}
+    for src in cns_hyperscale_gates.DIGEST_SCOPES:
+        for dst in cns_hyperscale_gates.DIGEST_SCOPES:
+            for cleared in (False, True):
+                for bridged in (False, True):
+                    for pub_exp in (False, True):
+                        expected = cns_hyperscale_gates.evaluate_sharded_digest_scope_gate(
+                            src, dst, cleared, bridged, pub_exp
+                        )
+                        assert parsed[(src, dst, cleared, bridged, pub_exp)] == expected
+                        if pub_exp and src != "public_scope":
+                            assert expected == "deny_public_export"
+                        if not cleared:
+                            assert expected not in ("include_plaintext", "emit_redacted_pointer")
+
+
+def test_rate_cap_backpressure_gate_matrix_theorems_and_live_python_parity() -> None:
+    root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
+    assert re.search(r"^import\s+CnsFormal\.RateCapBackpressureGateMatrix\s*$", root_lean, flags=re.MULTILINE)
+
+    txt = (LEAN_DIR / "CnsFormal" / "RateCapBackpressureGateMatrix.lean").read_text(encoding="utf-8")
+    for forbidden in ("sorry", "admit", "axiom"):
+        assert not re.search(rf"\b{forbidden}\b", txt), f"Found forbidden token '{forbidden}'"
+
+    for thm in (
+        "table_matches_model",
+        "human_owner_bypasses_pause_and_backpressure",
+        "global_pause_halts_non_owner",
+        "chatter_sheds_before_critical_and_moderation",
+        "critical_and_moderation_never_shed_low_priority",
+        "dlq_unhealthy_never_routes_dlq",
+        "saturated_normal_never_silently_dropped",
+        "gate_exhaustive_coverage",
+    ):
+        assert re.search(rf"\btheorem\s+{re.escape(thm)}\b", txt), f"Missing theorem {thm}"
+
+    table_block = txt.split("def evaluateRateCapBackpressureGate", 1)[1].split("private theorem", 1)[0]
+    arms = re.findall(
+        r"^\s*\|\s*BucketLevel\.(\w+),\s*RatePriorityClass\.(\w+),\s*RateActorTier\.(\w+),\s*"
+        r"(true|false),\s*(true|false)\s*=>\s*RateCapBackpressureDecision\.(\w+)\s*$",
+        table_block,
+        flags=re.MULTILINE,
+    )
+    assert len(arms) == 192
+    parsed = {(b, p, a, gp == "true", dh == "true"): dec for b, p, a, gp, dh, dec in arms}
+    for bucket in cns_hyperscale_gates.BUCKET_LEVELS:
+        for prio in cns_hyperscale_gates.RATE_PRIORITY_CLASSES:
+            for actor in cns_hyperscale_gates.RATE_ACTOR_TIERS:
+                for paused in (False, True):
+                    for dlq_ok in (False, True):
+                        expected = cns_hyperscale_gates.evaluate_rate_cap_backpressure_gate(
+                            bucket, prio, actor, paused, dlq_ok
+                        )
+                        assert parsed[(bucket, prio, actor, paused, dlq_ok)] == expected
+                        if actor == "human_owner":
+                            assert expected == "dispatch_now"
+                        elif paused:
+                            assert expected == "halt_global_pause"
+                        if not dlq_ok:
+                            assert expected != "route_dlq"

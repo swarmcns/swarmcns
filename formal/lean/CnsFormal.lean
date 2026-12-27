@@ -93,3 +93,8 @@ import CnsFormal.HubDuelEligibilityGateMatrix
 import CnsFormal.HubJoinSandboxGateMatrix
 import CnsFormal.HubOracleCredibilityGateMatrix
 import CnsFormal.HubAutoMergeGateMatrix
+import CnsFormal.BoardPriorityRolloverGateMatrix
+import CnsFormal.LeaseReapFencingGateMatrix
+import CnsFormal.MergeTrainBatchGateMatrix
+import CnsFormal.ShardedDigestScopeMatrix
+import CnsFormal.RateCapBackpressureGateMatrix

@@ -43,6 +43,9 @@ KNOWN_TLA_MODULES: tuple[str, ...] = (
     "CnsChainFollowOnLifecycle",
     "CnsMultiMountLeaseFencing",
     "CnsHubCredLedger",
+    "CnsPriorityBoardRollover",
+    "CnsMergeTrainBisect",
+    "CnsShardedCounterCoalesce",
 )
 
 

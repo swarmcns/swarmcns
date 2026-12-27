@@ -360,4 +360,70 @@ InvRevokedTokenCannotCommit ==
 InvNoPrematureSkewSteal ==
     ~prematureSkewSteal
 
+\* ---------------------------------------------------------------------------
+\* Symmetry Reduction & Explicit Inductive Invariant (arbitrary-N bridge)
+\* ---------------------------------------------------------------------------
+
+Sym == Permutations(Workers)
+
+TypeOK ==
+    /\ remoteExists \in BOOLEAN
+    /\ remoteOid \in 0..MaxOid
+    /\ leaseStatus \in {"none", "active", "grace", "expired", "released", "revoked"}
+    /\ skewGraceElapsed \in BOOLEAN
+    /\ leaseHolder \in (Workers \cup {"NONE"})
+    /\ leaseToken \in 0..MaxToken
+    /\ prevLeaseToken \in 0..MaxToken
+    /\ revokedTokens \subseteq (1..MaxToken)
+    /\ wPhase \in [Workers -> {"idle", "probed", "holding"}]
+    /\ wSnapOid \in [Workers -> 0..MaxOid]
+    /\ wToken \in [Workers -> 0..MaxToken]
+    /\ lastCommitToken \in 0..MaxToken
+    /\ stolenActiveLease \in BOOLEAN
+    /\ prematureSkewSteal \in BOOLEAN
+    /\ staleOrUnfencedCommit \in BOOLEAN
+    /\ monotonicTokenViolation \in BOOLEAN
+    /\ revokedCommitViolation \in BOOLEAN
+
+Safety ==
+    /\ InvSingleActiveFencedWriter
+    /\ InvMonotonicFencingToken
+    /\ InvRevokedTokenCannotCommit
+    /\ InvNoPrematureSkewSteal
+
+IndInv ==
+    /\ TypeOK
+    /\ Safety
+    /\ (~remoteExists =>
+           /\ leaseStatus = "none"
+           /\ leaseHolder = "NONE"
+           /\ leaseToken = 0
+           /\ prevLeaseToken = 0
+           /\ remoteOid = 0
+           /\ revokedTokens = {}
+           /\ ~skewGraceElapsed)
+    /\ (remoteExists =>
+           /\ leaseStatus \in {"active", "grace", "expired", "released", "revoked"}
+           /\ leaseToken >= 1
+           /\ remoteOid >= 1)
+    /\ ((leaseStatus = "active") =>
+           /\ leaseHolder \in Workers
+           /\ ~skewGraceElapsed
+           /\ leaseToken \notin revokedTokens
+           /\ wPhase[leaseHolder] = "holding"
+           /\ wToken[leaseHolder] = leaseToken)
+    /\ ((leaseStatus = "grace") => ~skewGraceElapsed)
+    /\ ((leaseStatus = "expired") => skewGraceElapsed)
+    /\ ((leaseStatus \in {"released", "revoked"}) => leaseHolder = "NONE")
+    /\ (\A t \in revokedTokens : t < leaseToken)
+    /\ lastCommitToken <= leaseToken
+    /\ (\A w \in Workers :
+           /\ wToken[w] <= leaseToken
+           /\ ((wPhase[w] = "holding") => wToken[w] >= 1)
+           /\ ((wPhase[w] = "idle") => wToken[w] = 0)
+           /\ ((wPhase[w] = "probed") => (wSnapOid[w] <= remoteOid /\ wToken[w] = 0))
+           /\ ((remoteExists /\ leaseStatus = "active" /\ w # leaseHolder) => wToken[w] < leaseToken))
+
+IndSpec == IndInv /\ [][Next]_vars
+
 ====
