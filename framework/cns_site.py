@@ -13822,6 +13822,20 @@ def _lazy_import_framework_module(name: str) -> Any | None:
             return _mp_mod2
         except ImportError:
             return None
+    if name == "cns_pods":
+        try:
+            if __package__:
+                from . import cns_pods as _pods_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _pods_mod
+        except ImportError:
+            pass
+        try:
+            import cns_pods as _pods_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _pods_mod2
+        except ImportError:
+            return None
     if name == "cns_cortex_sync":
         try:
             if __package__:
@@ -20092,6 +20106,79 @@ def create_live_server(
                     cache_control="no-store",
                 )
                 return
+            if route_path == "/api/pods/plan":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                pods_mod = _lazy_import_framework_module("cns_pods")
+                if pods_mod is None or not hasattr(pods_mod, "plan_pods"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "pods_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                raw_agents = (qs.get("agents") or [""])[0].strip()
+                raw_pods = (qs.get("pods") or [""])[0].strip()
+                raw_strat = (qs.get("strategy") or ["balanced"])[0].strip() or "balanced"
+                try:
+                    agents_val = int(raw_agents) if raw_agents else None
+                    pods_val = int(raw_pods) if raw_pods else None
+                except ValueError:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_topology_param", "message": "agents and pods must be integers."},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                res = pods_mod.plan_pods(
+                    ctx.repo_root,
+                    target_agents=agents_val,
+                    pods=pods_val,
+                    strategy=raw_strat,
+                    viewer=req_viewer,
+                )
+                status_code = 200 if res.get("ok") else 400
+                payload = dict(res)
+                payload["writable"] = bool(ctx.writable)
+                payload["can_edit"] = bool(ctx.writable and not req_excl and req_viewer.can_see("local_private"))
+                self._send_json(
+                    status_code,
+                    payload,
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+            if route_path == "/api/pods/doctor":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                pods_mod = _lazy_import_framework_module("cns_pods")
+                if pods_mod is None or not hasattr(pods_mod, "doctor_pods"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "pods_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                res = pods_mod.doctor_pods(ctx.repo_root, viewer=req_viewer)
+                self._send_json(
+                    200,
+                    res,
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
             if route_path == "/api/cortex/facts":
                 resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
                 if resolved is None:
@@ -21569,6 +21656,75 @@ def create_live_server(
                         "purpose_plan": res.get("purpose_plan") or {},
                         "action_policy_exists": (ctx.repo_root / "cns" / "action_policy.yaml").is_file(),
                     },
+                    cache_control="no-store",
+                )
+                return
+
+            if route_path == "/api/pods/bootstrap":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "bootstrap hyperscale pods")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs_pb = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_pb = self._resolve_request_viewer_or_400(ctx, qs_pb)
+                if resolved_pb is None:
+                    return
+                req_viewer_pb, req_excl_pb = resolved_pb
+                if req_excl_pb or not req_viewer_pb.can_see("local_private"):
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "privacy_denied",
+                            "message": "Bootstrapping hyperscale pods requires local owner clearance.",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                pods_mod = _lazy_import_framework_module("cns_pods")
+                if pods_mod is None or not hasattr(pods_mod, "bootstrap_pods"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "pods_unavailable"},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                try:
+                    raw_agents = body.get("target_agents") if body.get("target_agents") is not None else body.get("agents")
+                    raw_pods = body.get("pods")
+                    agents_val = int(raw_agents) if raw_agents is not None and str(raw_agents).strip() != "" else None
+                    pods_val = int(raw_pods) if raw_pods is not None and str(raw_pods).strip() != "" else None
+                    max_per_pod = int(body.get("max_agents_per_pod") or pods_mod.DEFAULT_MAX_AGENTS_PER_POD)
+                except (TypeError, ValueError):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "deny_invalid_topology", "message": "Pod sizing parameters must be integers."},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                res = pods_mod.bootstrap_pods(
+                    ctx.repo_root,
+                    target_agents=agents_val,
+                    pods=pods_val,
+                    max_agents_per_pod=max_per_pod,
+                    strategy=str(body.get("strategy") or "balanced"),
+                    mirror_root=body.get("mirror_root"),
+                    relocate_epics=bool(body.get("relocate_epics", True)),
+                    apply=bool(body.get("apply", False)),
+                    viewer=req_viewer_pb,
+                )
+                ctx.invalidate_cache()
+                self._send_json(
+                    200 if res.get("ok") else 400,
+                    res,
+                    vary=_SCOPE_VARY_HEADERS,
                     cache_control="no-store",
                 )
                 return

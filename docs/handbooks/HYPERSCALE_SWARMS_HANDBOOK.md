@@ -140,7 +140,52 @@ Operators can pause, resume, skip, retry, or cap batch sizes safely using compar
 cns merge-train control pause --tier main --expected-epoch 0 --actor lead --reason "Investigating flaky test"
 ```
 
-### Step 6: Run the `$0.00` Three-Tier Scale Simulation
+### Step 6: Plan, Bootstrap, Inspect, Drain & Collapse Multi-Pod Topologies (`cns pod`)
+
+For fleets growing past 1,000 concurrent agents (Tier 2 `federated_refs`), `cns pod` plans balanced epic partitions, creates bare `reftable`/fallback mirrors, verifies health, and safely drains or collapses back to Tier 0 plain Markdown without deleting files.
+
+1. **Plan your tier and epic partition (read-only):** Preview recommended tier, pod count, escalation depth, and epic assignments minimizing overlapping file ownership.
+
+```sh
+# Preview recommended tier and balanced epic partition for 2,500 agents
+cns pod plan --agents 2500 --json
+```
+
+2. **Bootstrap pods (dry-run by default, then apply):** Verify human privacy pins, initialize bare mirrors under `.cns-local/pod-mirrors/`, update `cns/cns_repo_config.yaml`, and relocate assigned epics with SHA-256 parity checks.
+
+```sh
+# Preview bootstrap with zero mutations
+cns pod bootstrap --agents 2500 --dry-run
+
+# Create bare mirrors, register pod mounts, and relocate assigned epics
+cns pod bootstrap --agents 2500 --apply
+```
+
+3. **Check pod health:** Inspect privacy pin integrity, bare mirror health, `reftable` upgrade hints, and unique epic-to-mount bindings.
+
+```sh
+# Check health of all configured pods and bare mirrors
+cns pod doctor
+```
+
+4. **Drain a pod or rebalance drifted epics:** Move epics off a pod non-destructively (blocked if any active claim or TTL lease exists) and pause the drained pod.
+
+```sh
+# Move all epics from pod-2 onto pod-1 with SHA-256 parity and pause pod-2
+cns pod drain pod-2 --to-pod pod-1 --apply
+
+# Recompute balanced placement and migrate drifted epics
+cns pod rebalance --agents 2500 --apply
+```
+
+5. **Collapse / undo back to Tier 0 (`git_plain`):** Drain remaining epics back to `default`. When zero epics remain on non-default pod mounts, SwarmCNS cleanly reverts `storage.mode` to `git_plain` while leaving mirrors and archives intact on disk.
+
+```sh
+# Drain remaining epics back to default and revert to git_plain
+cns pod drain pod-1 --to-pod default --apply
+```
+
+### Step 7: Run the `$0.00` Three-Tier Scale Simulation
 
 Validate local concurrency, throughput, complexity slopes, and crash recovery without calling any LLM or external network.
 

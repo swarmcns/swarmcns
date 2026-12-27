@@ -145,6 +145,7 @@ CORE_REQUIRED_EOS_FILES: tuple[str, ...] = (
     "cns_hyperscale_gates.py",
     "cns_merge_train.py",
     "cns_multipod.py",
+    "cns_pods.py",
     "cns_path_trie.py",
     "cns_remote_lease_provider.py",
     "cns_scale.py",
