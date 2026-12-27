@@ -387,6 +387,14 @@ def _is_broadcast_target(to: str | None) -> bool:
     return target in ("", "all", "*", "everyone", "team")
 
 
+def _is_broadcast_policy_target(to: str | None) -> bool:
+    """Return True for targets governed as broadcasts by ``evaluate_messaging_policy``."""
+    if _is_broadcast_target(to):
+        return True
+    target = str(to or "").strip().lstrip("@").lower()
+    return target.startswith("epic:")
+
+
 def _resolve_allowed_signers_path(root: Path, team_cfg: dict[str, Any]) -> Path | None:
     resolved_root = root.expanduser().resolve()
     explicit = team_cfg.get("allowed_signers_file")
@@ -1452,7 +1460,7 @@ def _archive_events_chunk_unlocked(bdir: Path, overflow: list[dict[str, Any]]) -
     caps = provider.capabilities()
     writer_viewer = cns_storage.ViewerContext.create(
         viewer_id="board-event-archive-writer",
-        visible=frozenset({cns_storage.SCOPE_LOCAL_PRIVATE}),
+        visible=frozenset({cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_LOCAL_PRIVATE}),
     )
     for day_tag, items in sorted(by_day.items()):
         arc_path = ev_adir / f"events-{day_tag}.jsonl"
@@ -1463,6 +1471,7 @@ def _archive_events_chunk_unlocked(bdir: Path, overflow: list[dict[str, Any]]) -
             mount=eff_mount,
             logical_key=f"{bdir.name}/archive/events/events-{day_tag}.jsonl",
         )
+        archived = False
         for _attempt in range(8):
             try:
                 cur = provider.read(arc_ref, viewer=writer_viewer)
@@ -1479,6 +1488,7 @@ def _archive_events_chunk_unlocked(bdir: Path, overflow: list[dict[str, Any]]) -
             seen_ids = {str(e.get("id") or "") for e in existing if e.get("id")}
             fresh = [e for e in items if not e.get("id") or str(e.get("id")) not in seen_ids]
             if not fresh:
+                archived = True
                 break
             merged = existing + fresh
             body = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in merged)
@@ -1487,12 +1497,15 @@ def _archive_events_chunk_unlocked(bdir: Path, overflow: list[dict[str, Any]]) -
                     arc_ref,
                     body,
                     expected_version=expected_ver,
-                    scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+                    scope_id=cns_storage.SCOPE_PUBLIC,
                     mode=0o600,
                 )
+                archived = True
                 break
             except cns_storage.VersionConflictError:
                 continue
+        if not archived:
+            raise BoardPolicyError(f"Failed to archive public board events after CAS retries: {arc_ref.uri}")
 
 
 def _save_events_unlocked(bdir: Path, events: list[dict[str, Any]]) -> None:
@@ -2008,6 +2021,239 @@ def _write_archive_chunk_unlocked(
     return meta
 
 
+def _pick_higher_cursor(
+    a: dict[str, str],
+    b: dict[str, str],
+    msg_idx_by_id: dict[str, int] | None = None,
+) -> dict[str, str]:
+    """Return whichever cursor dict is further ahead."""
+    a_id = str(a.get("last_read_id") or "")
+    b_id = str(b.get("last_read_id") or "")
+    a_idx = msg_idx_by_id.get(a_id) if (msg_idx_by_id and a_id) else None
+    b_idx = msg_idx_by_id.get(b_id) if (msg_idx_by_id and b_id) else None
+    if a_idx is not None and b_idx is not None:
+        return b if b_idx > a_idx else a
+    a_ts = str(a.get("last_read_ts") or "")
+    b_ts = str(b.get("last_read_ts") or "")
+    if (b_ts, b_id) > (a_ts, a_id):
+        return b
+    return a
+
+
+def _leader_identity_tokens(
+    repo_root: Path | None,
+    *,
+    cfg: dict[str, Any] | None = None,
+    team_cfg: dict[str, Any] | None = None,
+    users_reg: dict[str, Any] | None = None,
+) -> set[str]:
+    """Return lowercased UID/handle/alias tokens for the configured ``team.leader``."""
+    eff_cfg = cfg if cfg is not None else (_load_repo_cfg(repo_root) if repo_root is not None else {})
+    eff_team = team_cfg if team_cfg is not None else cns_config.load_team_config(eff_cfg)
+    raw_team = eff_cfg.get("team") if isinstance(eff_cfg.get("team"), dict) else {}
+    leader = str(eff_team.get("leader") or raw_team.get("leader") or "").strip()
+    if not leader:
+        return set()
+    tokens: set[str] = {leader.lstrip("@").lower()}
+    leader_member = cns_config.find_team_member(eff_team, handle=leader) or cns_config.find_team_member(
+        eff_team, uid=leader
+    )
+    if leader_member is not None:
+        for val in (
+            leader_member.get("uid"),
+            leader_member.get("handle"),
+            *(leader_member.get("aliases") or []),
+        ):
+            s = str(val or "").strip().lstrip("@").lower()
+            if s:
+                tokens.add(s)
+    if users_reg is not None:
+        reg_leader = _find_registry_user(users_reg, uid=leader) or _find_registry_user(users_reg, handle=leader)
+        if reg_leader is not None:
+            for val in (
+                reg_leader.get("uid"),
+                reg_leader.get("handle"),
+                *(reg_leader.get("aliases") or []),
+                *(reg_leader.get("previous_handles") or []),
+            ):
+                s = str(val or "").strip().lstrip("@").lower()
+                if s:
+                    tokens.add(s)
+    return tokens
+
+
+def _active_agents_by_epic_from_presence(
+    sessions: dict[str, dict[str, Any]],
+    *,
+    now: datetime | None = None,
+) -> dict[str, set[str]]:
+    """Map normalized lowercased epic token -> active agent handles from ``presence.json``."""
+    ref_now = now or _utc_now()
+    by_epic: dict[str, set[str]] = {}
+    for rec in sessions.values():
+        if not isinstance(rec, dict) or rec.get("status") not in ("active", "paused"):
+            continue
+        seen = _parse_iso(rec.get("last_seen"))
+        ttl = int(rec.get("ttl_seconds") or DEFAULT_PRESENCE_TTL_SECONDS)
+        if seen is not None and (ref_now - seen).total_seconds() > max(60, ttl):
+            continue
+        rec_epic = _normalize_epic_token(rec.get("epic"))
+        if not rec_epic:
+            continue
+        ag = str(rec.get("agent") or "").strip().lstrip("@").lower()
+        us = str(rec.get("user") or "").strip().lstrip("@").lower()
+        ui = str(rec.get("uid") or "").strip().lstrip("@").lower()
+        rep = ag or us or ui
+        if rep:
+            by_epic.setdefault(rec_epic.casefold(), set()).add(rep)
+    return by_epic
+
+
+def _build_pin_context(
+    bdir: Path | None,
+    *,
+    repo_root: Path | None = None,
+    cfg: dict[str, Any] | None = None,
+    team_cfg: dict[str, Any] | None = None,
+    users_reg: dict[str, Any] | None = None,
+    cursors: dict[str, dict[str, str]] | None = None,
+    msg_idx_by_id: dict[str, int] | None = None,
+) -> tuple[
+    dict[str, dict[str, str]] | None,
+    set[str] | None,
+    dict[str, set[str]] | None,
+    set[str],
+    dict[str, set[str]],
+]:
+    """Build expanded cursors, live agent/epic sets, leader tokens, and identity groups."""
+    eff_cursors: dict[str, dict[str, str]] | None = (
+        dict(cursors) if cursors is not None else (_load_cursors_unlocked(bdir) if bdir is not None else None)
+    )
+    eff_root = repo_root if repo_root is not None else (bdir.parent if bdir is not None else None)
+    eff_cfg = cfg if cfg is not None else (_load_repo_cfg(eff_root) if eff_root is not None else {})
+    eff_team = team_cfg if team_cfg is not None else cns_config.load_team_config(eff_cfg)
+    eff_users = users_reg if users_reg is not None else (_load_user_registry_unlocked(bdir) if bdir is not None else None)
+    sessions = _load_presence_unlocked(bdir) if bdir is not None else {}
+
+    leader_tokens = _leader_identity_tokens(eff_root, cfg=eff_cfg, team_cfg=eff_team, users_reg=eff_users)
+
+    # Build identity groups from users.json, team.members, and presence.json.
+    groups: list[set[str]] = []
+
+    def _add_group(vals: Any) -> None:
+        g = {str(v or "").strip().lstrip("@").lower() for v in vals if str(v or "").strip()}
+        if len(g) >= 2:
+            groups.append(g)
+
+    if isinstance(eff_users, dict):
+        u_map = eff_users.get("users")
+        if isinstance(u_map, dict):
+            for rec_uid, rec in u_map.items():
+                if not isinstance(rec, dict):
+                    continue
+                _add_group([
+                    rec_uid,
+                    rec.get("uid"),
+                    rec.get("handle"),
+                    *(rec.get("aliases") or []),
+                    *(rec.get("previous_handles") or []),
+                ])
+    for member in eff_team.get("members") or []:
+        if not isinstance(member, dict):
+            continue
+        _add_group([
+            member.get("uid"),
+            member.get("handle"),
+            *(member.get("aliases") or []),
+        ])
+    agents_by_uid: dict[str, set[str]] = {}
+    for rec in sessions.values():
+        if not isinstance(rec, dict):
+            continue
+        ui = str(rec.get("uid") or "").strip().lstrip("@").lower()
+        ag = str(rec.get("agent") or "").strip().lstrip("@").lower()
+        if ui and ag:
+            agents_by_uid.setdefault(ui, set()).add(ag)
+
+    for rec in sessions.values():
+        if not isinstance(rec, dict):
+            continue
+        # Only link a presence session's agent handle to its UID when that UID maps
+        # to a single agent handle (or matches user/uid directly). On single-user repos
+        # distinct workers (worker-1, worker-2) share the same OS uid/user and must
+        # never bleed cursors into one another.
+        ui = str(rec.get("uid") or "").strip().lstrip("@").lower()
+        ag = str(rec.get("agent") or "").strip().lstrip("@").lower()
+        us = str(rec.get("user") or "").strip().lstrip("@").lower()
+        if ui:
+            _add_group([ui, us])
+            if ag and (len(agents_by_uid.get(ui) or ()) == 1 or ag == ui or ag == us):
+                _add_group([ui, ag])
+
+    identity_groups: dict[str, set[str]] = {}
+    for g in groups:
+        for tok in g:
+            identity_groups.setdefault(tok, set()).update(g)
+
+    expanded_cursors: dict[str, dict[str, str]] | None = None
+    if eff_cursors is not None:
+        expanded_cursors = {}
+        for ckey, cur in eff_cursors.items():
+            if not isinstance(cur, dict):
+                continue
+            ck = str(ckey or "").strip().lstrip("@").lower()
+            if not ck:
+                continue
+            prev = expanded_cursors.get(ck)
+            expanded_cursors[ck] = _pick_higher_cursor(prev, cur, msg_idx_by_id) if prev is not None else cur
+        # Propagate highest cursor across every token in each identity group.
+        for g in groups:
+            best: dict[str, str] | None = None
+            for tok in g:
+                cur = expanded_cursors.get(tok)
+                if cur is not None:
+                    best = _pick_higher_cursor(best, cur, msg_idx_by_id) if best is not None else cur
+            if best is not None:
+                for tok in g:
+                    prev = expanded_cursors.get(tok)
+                    expanded_cursors[tok] = _pick_higher_cursor(prev, best, msg_idx_by_id) if prev is not None else best
+
+    now = _utc_now()
+    live: set[str] = set()
+    active_agents_by_epic: dict[str, set[str]] = {}
+    for rec in sessions.values():
+        if not isinstance(rec, dict) or rec.get("status") not in ("active", "paused"):
+            continue
+        seen = _parse_iso(rec.get("last_seen"))
+        ttl = int(rec.get("ttl_seconds") or DEFAULT_PRESENCE_TTL_SECONDS)
+        if seen is not None and (now - seen).total_seconds() > max(60, ttl):
+            continue
+        ag = str(rec.get("agent") or "").strip().lstrip("@").lower()
+        us = str(rec.get("user") or "").strip().lstrip("@").lower()
+        ui = str(rec.get("uid") or "").strip().lstrip("@").lower()
+        if ag:
+            live.add(ag)
+        if ui and (len(agents_by_uid.get(ui) or ()) == 1 or ag == ui or not ag):
+            live.add(ui)
+            if us:
+                live.add(us)
+        elif not ag and us:
+            live.add(us)
+        rec_epic = _normalize_epic_token(rec.get("epic"))
+        if rec_epic:
+            rep = ag or ui or us
+            if rep:
+                active_agents_by_epic.setdefault(rec_epic.casefold(), set()).add(rep)
+
+    return (
+        expanded_cursors,
+        live or None,
+        active_agents_by_epic or None,
+        leader_tokens,
+        identity_groups,
+    )
+
+
 def _is_msg_acked_for_pin(
     msg: dict[str, Any],
     idx: int,
@@ -2015,6 +2261,9 @@ def _is_msg_acked_for_pin(
     cursors: dict[str, dict[str, str]] | None,
     msg_idx_by_id: dict[str, int],
     active_agents: set[str] | None = None,
+    active_agents_by_epic: dict[str, set[str]] | None = None,
+    leader_tokens: set[str] | None = None,
+    identity_groups: dict[str, set[str]] | None = None,
 ) -> bool:
     if bool(msg.get("acked")) or bool(msg.get("resolved")):
         return True
@@ -2029,38 +2278,53 @@ def _is_msg_acked_for_pin(
 
     raw_to = str(msg.get("to") or "@all").strip()
     norm_to = raw_to.lstrip("@").lower()
+    lower_cursors = {str(k).strip().lstrip("@").lower(): v for k, v in cursors.items()}
     if norm_to.startswith("epic:"):
         resolved = msg.get("resolved_recipients")
-        if not isinstance(resolved, list) or not resolved:
+        targets: list[str] = []
+        if isinstance(resolved, list) and resolved:
+            targets = [
+                str(r or "").strip().lstrip("@").lower()
+                for r in resolved
+                if str(r or "").strip()
+            ]
+        if not targets:
+            target_epic_norm = _normalize_epic_token(norm_to[5:])
+            target_epic_cf = target_epic_norm.casefold() if target_epic_norm else ""
+            if target_epic_cf and active_agents_by_epic:
+                targets = sorted(active_agents_by_epic.get(target_epic_cf) or ())
+        if not targets:
             return False
-        lower_cursors = {str(k).strip().lower(): v for k, v in cursors.items()}
-        for recip in resolved:
-            r_tok = str(recip or "").strip().lstrip("@").lower()
-            if not r_tok:
-                continue
+        for r_tok in targets:
             r_cur = lower_cursors.get(r_tok)
             if r_cur is None or not _cur_covers(r_cur):
                 return False
         return True
     if norm_to in ("", "all", "*", "everyone", "team"):
-        sender_agent = str(msg.get("from_agent") or "").strip().lower()
-        sender_user = str(msg.get("from_user") or "").strip().lower()
-        lower_cursors = {str(k).strip().lower(): v for k, v in cursors.items()}
+        sender_agent = str(msg.get("from_agent") or "").strip().lstrip("@").lower()
+        sender_user = str(msg.get("from_user") or "").strip().lstrip("@").lower()
+        sender_uid = str(msg.get("from_uid") or "").strip().lstrip("@").lower()
+        sender_tokens = {t for t in (sender_agent, sender_user, sender_uid) if t}
+        if identity_groups and sender_tokens:
+            expanded_sender = set(sender_tokens)
+            for t in sender_tokens:
+                expanded_sender.update(identity_groups.get(t) or ())
+            sender_tokens = expanded_sender
         if active_agents:
-            required = {a for a in active_agents if a and a not in (sender_agent, sender_user)}
+            required = {a for a in active_agents if a and a not in sender_tokens}
             if required:
                 return all(
                     (lower_cursors.get(a) is not None and _cur_covers(lower_cursors[a]))
                     for a in required
                 )
         for ckey, cur in lower_cursors.items():
-            if ckey and ckey not in (sender_agent, sender_user) and _cur_covers(cur):
+            if ckey and ckey not in sender_tokens and _cur_covers(cur):
                 return True
         return False
-    lower_cursors = {str(k).strip().lower(): v for k, v in cursors.items()}
     if norm_to == "owner":
+        owner_tokens = {"owner"} | ({t.lower() for t in leader_tokens} if leader_tokens else set())
         return any(
-            (ck == "owner" or ck.startswith("human:")) and _cur_covers(cur)
+            (ck in owner_tokens or ck.startswith("human:")) and _cur_covers(cur)
             for ck, cur in lower_cursors.items()
         )
     t_cur = lower_cursors.get(norm_to)
@@ -2074,14 +2338,19 @@ def _is_pinned_critical_message(
     cursors: dict[str, dict[str, str]] | None,
     msg_idx_by_id: dict[str, int],
     active_agents: set[str] | None = None,
+    active_agents_by_epic: dict[str, set[str]] | None = None,
+    leader_tokens: set[str] | None = None,
+    identity_groups: dict[str, set[str]] | None = None,
 ) -> bool:
     """Return True iff ``msg`` belongs to the non-evicting Pinned Critical Lane."""
     if bool(msg.get("needs_human")):
         if not (bool(msg.get("resolved")) or bool(msg.get("human_resolved")) or bool(msg.get("acked"))):
             human_acked = False
             if cursors:
+                owner_tokens = {"owner"} | ({t.lower() for t in leader_tokens} if leader_tokens else set())
                 for ckey, cur in cursors.items():
-                    if str(ckey).strip().lower().startswith("human:"):
+                    ck = str(ckey).strip().lstrip("@").lower()
+                    if ck.startswith("human:") or ck in owner_tokens:
                         c_id = cur.get("last_read_id")
                         c_ts = cur.get("last_read_ts")
                         c_idx = msg_idx_by_id.get(str(c_id)) if c_id else None
@@ -2106,6 +2375,9 @@ def _is_pinned_critical_message(
         cursors=cursors,
         msg_idx_by_id=msg_idx_by_id,
         active_agents=active_agents,
+        active_agents_by_epic=active_agents_by_epic,
+        leader_tokens=leader_tokens,
+        identity_groups=identity_groups,
     )
 
 
@@ -2116,28 +2388,18 @@ def _partition_messages_for_rollover(
     cursors: dict[str, dict[str, str]] | None = None,
 ) -> tuple[list[tuple[int, dict[str, Any]]], list[tuple[int, dict[str, Any]]]]:
     """Partition ``messages`` into ``(pinned, ephemeral)`` preserving original indices."""
-    eff_cursors = cursors if cursors is not None else (_load_cursors_unlocked(bdir) if bdir is not None else None)
-    active_agents: set[str] | None = None
-    if bdir is not None and eff_cursors:
-        sessions = _load_presence_unlocked(bdir)
-        now = _utc_now()
-        live: set[str] = set()
-        for rec in sessions.values():
-            if not isinstance(rec, dict) or rec.get("status") not in ("active", "paused"):
-                continue
-            seen = _parse_iso(rec.get("last_seen"))
-            ttl = int(rec.get("ttl_seconds") or DEFAULT_PRESENCE_TTL_SECONDS)
-            if seen is not None and (now - seen).total_seconds() > max(60, ttl):
-                continue
-            ag = str(rec.get("agent") or "").strip().lower()
-            if ag:
-                live.add(ag)
-        active_agents = live or None
     msg_idx_by_id = {
         str(m["id"]): i
         for i, m in enumerate(messages)
         if isinstance(m, dict) and m.get("id")
     }
+    (
+        eff_cursors,
+        active_agents,
+        active_agents_by_epic,
+        leader_tokens,
+        identity_groups,
+    ) = _build_pin_context(bdir, cursors=cursors, msg_idx_by_id=msg_idx_by_id)
     pinned: list[tuple[int, dict[str, Any]]] = []
     ephemeral: list[tuple[int, dict[str, Any]]] = []
     for idx, msg in enumerate(messages):
@@ -2147,6 +2409,9 @@ def _partition_messages_for_rollover(
             cursors=eff_cursors,
             msg_idx_by_id=msg_idx_by_id,
             active_agents=active_agents,
+            active_agents_by_epic=active_agents_by_epic,
+            leader_tokens=leader_tokens,
+            identity_groups=identity_groups,
         ):
             pinned.append((idx, msg))
         else:
@@ -3916,7 +4181,7 @@ def post_message(
         decision = "approved"
         if team_cfg["mode"] == "multi_user":
             policy = str(team_cfg.get("messaging_policy") or "all_authorized").strip().lower()
-            is_bcast = _is_broadcast_target(clean_to)
+            is_bcast = _is_broadcast_policy_target(clean_to)
             decision = cns_config.evaluate_messaging_policy(team_role, policy, is_broadcast=is_bcast)
             if decision == "denied":
                 raise BoardPolicyError(
@@ -4951,7 +5216,15 @@ def _has_unread_escalations(
     cursors: dict[str, dict[str, str]],
     *,
     leader_handle: str | None = None,
+    active_agents_by_epic: dict[str, set[str]] | None = None,
+    presence: dict[str, dict[str, Any]] | None = None,
+    leader_tokens: set[str] | None = None,
 ) -> bool:
+    ep_map = (
+        active_agents_by_epic
+        if active_agents_by_epic is not None
+        else (_active_agents_by_epic_from_presence(presence) if isinstance(presence, dict) else {})
+    )
     for idx, msg in enumerate(messages):
         if str(msg.get("kind") or "").lower() != "escalation":
             continue
@@ -4960,19 +5233,26 @@ def _has_unread_escalations(
         sender_user = str(msg.get("from_user") or "").strip().lower()
         read_by_target = False
         for ckey, cur in cursors.items():
-            ck = str(ckey or "").strip().lower()
+            ck = str(ckey or "").strip().lstrip("@").lower()
             if to_raw not in ("", "all", "*", "everyone", "team"):
                 allowed_targets = {to_raw}
-                if to_raw == "owner" and leader_handle:
-                    allowed_targets.add(leader_handle.strip().lower())
+                if to_raw == "owner":
+                    if leader_handle:
+                        allowed_targets.add(leader_handle.strip().lstrip("@").lower())
+                    if leader_tokens:
+                        allowed_targets.update(t.strip().lstrip("@").lower() for t in leader_tokens if t)
                 elif to_raw.startswith("epic:"):
                     resolved = msg.get("resolved_recipients")
-                    if isinstance(resolved, list):
+                    if isinstance(resolved, list) and resolved:
                         allowed_targets.update(
                             str(r).strip().lstrip("@").lower()
                             for r in resolved
                             if str(r or "").strip()
                         )
+                    else:
+                        target_epic_norm = _normalize_epic_token(to_raw[5:])
+                        if target_epic_norm:
+                            allowed_targets.update(ep_map.get(target_epic_norm.casefold()) or ())
                 if ck not in allowed_targets:
                     continue
             else:
@@ -5028,7 +5308,19 @@ def archive_board(
                     "(resolve moderation queue or pass force=True)."
                 )
             cursors = _load_cursors_unlocked(bdir)
-            if _has_unread_escalations(messages, cursors, leader_handle=_configured_leader(root)):
+            msg_idx_by_id = {
+                str(m["id"]): i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("id")
+            }
+            exp_cursors, _live_ag, ep_agents, leader_toks, _id_groups = _build_pin_context(
+                bdir, repo_root=root, cursors=cursors, msg_idx_by_id=msg_idx_by_id
+            )
+            if _has_unread_escalations(
+                messages,
+                exp_cursors if exp_cursors is not None else cursors,
+                leader_handle=_configured_leader(root),
+                active_agents_by_epic=ep_agents,
+                leader_tokens=leader_toks,
+            ):
                 raise BoardPolicyError(
                     "Cannot archive board while unread escalation message(s) exist "
                     "(acknowledge/read escalations or pass force=True)."
@@ -8111,6 +8403,9 @@ def _watch_board_wake_on_message(
             or any(s != "public" for s in eff_viewer.visible)
         )
     )
+    use_local_scoped_stat = bool(
+        poll_scoped_events and registry is None and not _has_configured_storage_mounts(root)
+    )
 
     # Stat BEFORE reading so a concurrent write between stat and read is never
     # masked by recording a post-write stat signature for pre-write contents.
@@ -8120,7 +8415,7 @@ def _watch_board_wake_on_message(
     last_events_sig = _file_stat_sig(events_path) if wake_on_release else None
     last_presence_sig = _file_stat_sig(presence_path) if wake_on_release else None
     last_scoped_events_sig = (
-        _scoped_events_stat_sig(bdir) if (poll_scoped_events and registry is None) else None
+        _scoped_events_stat_sig(bdir) if use_local_scoped_stat else None
     )
     ctrl = _load_control_readonly(ctrl_path)
     messages = _filter_msgs_for_viewer(_read_messages_readonly(msgs_path))
@@ -8275,7 +8570,7 @@ def _watch_board_wake_on_message(
         cur_events_sig = _file_stat_sig(events_path) if wake_on_release else None
         cur_presence_sig = _file_stat_sig(presence_path) if wake_on_release else None
         cur_scoped_events_sig = (
-            _scoped_events_stat_sig(bdir) if (poll_scoped_events and registry is None) else None
+            _scoped_events_stat_sig(bdir) if use_local_scoped_stat else None
         )
         board_changed = not (
             cur_ctrl_sig == last_ctrl_sig
@@ -8348,7 +8643,7 @@ def _watch_board_wake_on_message(
             was_paused = is_paused
 
         if wake_on_release:
-            if poll_scoped_events and registry is not None and not events_reloaded_this_tick:
+            if poll_scoped_events and not use_local_scoped_stat and not events_reloaded_this_tick:
                 events = _load_visible_events()
             active_git_op = None if ignore_git_op else detect_active_git_op(eff_wt)
             if active_git_op is None:
@@ -9855,6 +10150,26 @@ def _merge_messages(
             san["message"] = _truncate_utf8(str(m.get("message") or ""), MAX_MESSAGE_BYTES)
             by_id[mid] = san
 
+    wm_pin_cursors: dict[str, dict[str, str]] | None = None
+    wm_active_agents: set[str] | None = None
+    wm_agents_by_epic: dict[str, set[str]] | None = None
+    wm_leader_tokens: set[str] = set()
+    wm_identity_groups: dict[str, set[str]] = {}
+    if eff_watermark:
+        (
+            wm_pin_cursors,
+            wm_active_agents,
+            wm_agents_by_epic,
+            wm_leader_tokens,
+            wm_identity_groups,
+        ) = _build_pin_context(
+            bdir,
+            repo_root=repo_root,
+            cfg=eff_cfg,
+            team_cfg=team_cfg,
+            users_reg=users_reg,
+        )
+
     older_than_watermark: list[dict[str, Any]] = []
     for m in remote:
         mid = str(m.get("id") or "")
@@ -9870,14 +10185,6 @@ def _merge_messages(
             sig_verified=bool(m.get("verified_sig") is True),
             leader_verified=is_leader_sender,
         )
-        if eff_watermark:
-            m_ts = str(san.get("ts") or "")
-            m_dt = _parse_iso(m_ts)
-            if (wm_dt is not None and m_dt is not None and m_dt <= wm_dt) or (
-                (wm_dt is None or m_dt is None) and m_ts and m_ts <= eff_watermark
-            ):
-                older_than_watermark.append(san)
-                continue
         if revoked_tokens and _is_record_from_revoked(
             san, revoked_tokens, user_keys=("from_user", "user", "from_agent"), uid_keys=("from_uid",)
         ):
@@ -9897,7 +10204,7 @@ def _merge_messages(
                 and _is_leader(repo_root, user=str(san.get("approved_by") or ""))
             )
             if not is_leader_approved_receipt:
-                is_bcast = _is_broadcast_target(san.get("to"))
+                is_bcast = _is_broadcast_policy_target(san.get("to"))
                 decision = cns_config.evaluate_messaging_policy(sender_role, policy, is_broadcast=is_bcast)
                 if decision == "denied":
                     if quarantined_out is not None:
@@ -9920,6 +10227,24 @@ def _merge_messages(
                     san.pop("approved_by", None)
                     san.pop("approved_at", None)
                     san["approval_state"] = "approved"
+        if eff_watermark:
+            m_ts = str(san.get("ts") or "")
+            m_dt = _parse_iso(m_ts)
+            if (wm_dt is not None and m_dt is not None and m_dt <= wm_dt) or (
+                (wm_dt is None or m_dt is None) and m_ts and m_ts <= eff_watermark
+            ):
+                if not _is_pinned_critical_message(
+                    san,
+                    0,
+                    cursors=wm_pin_cursors,
+                    msg_idx_by_id={},
+                    active_agents=wm_active_agents,
+                    active_agents_by_epic=wm_agents_by_epic,
+                    leader_tokens=wm_leader_tokens,
+                    identity_groups=wm_identity_groups,
+                ):
+                    older_than_watermark.append(san)
+                    continue
         by_id[mid] = san
 
     ordered = sorted(by_id.values(), key=lambda m: (str(m.get("ts") or ""), str(m.get("id") or "")))

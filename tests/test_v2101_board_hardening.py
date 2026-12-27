@@ -604,3 +604,501 @@ def test_read_archive_record_filter_exact_pagination_single_pass_and_utf8(tmp_pa
     assert utf8_total == 7
     assert [m["id"] for m in utf8_page] == ["MSG-011", "MSG-013"]
     assert all("café résumé naïve 日本語" in m["message"] for m in utf8_page)
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 Adversarial Polish Round regressions (#11 / #12)
+# ---------------------------------------------------------------------------
+
+
+def _write_multi_user_config(repo: Path, *, messaging_policy: str = "leader_only") -> None:
+    (repo / "cns").mkdir(parents=True, exist_ok=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "\n".join(
+            [
+                "repo_id: test_repo",
+                "team:",
+                "  mode: multi_user",
+                "  leader: lead",
+                f"  messaging_policy: {messaging_policy}",
+                "  members:",
+                "    - uid: u_lead_01",
+                "      handle: lead",
+                "      role: leader",
+                "      aliases: [boss]",
+                "    - uid: u_alice_02",
+                "      handle: alice",
+                "      role: member",
+                "    - uid: u_obs_03",
+                "      handle: obs",
+                "      role: observer",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_merge_messages_authz_before_watermark_and_exempts_unacked_critical(tmp_path: Path) -> None:
+    """Fix #1 (#12-1): revoke/policy run before watermark; unacked critical skips archive watermark."""
+    repo = _init_git_repo(tmp_path / "merge_wm_authz")
+    _write_multi_user_config(repo, messaging_policy="leader_only")
+    with cns_board.board_lock(repo) as bdir:
+        cns_board._save_archive_index_unlocked(
+            bdir,
+            [],
+            archive_watermark_ts="2026-12-26T12:05:00Z",
+            next_archive_seq=2,
+        )
+        ctrl = cns_board._load_control_unlocked(bdir, allow_repair=True)
+        ctrl["revoked_members"] = ["u_rev_04"]
+        cns_board._save_control_unlocked(bdir, ctrl)
+
+    quarantined: list[dict[str, Any]] = []
+    pending: list[dict[str, Any]] = []
+    remote = [
+        # Backdated unacked critical escalation from leader (approved under leader_only) -> must stay active!
+        {
+            "id": "MSG-CRIT-OLD",
+            "ts": "2026-12-26T12:04:00Z",
+            "from_agent": "lead",
+            "from_user": "lead",
+            "from_uid": "u_lead_01",
+            "to": "@alice",
+            "kind": "escalation",
+            "priority": "critical",
+            "needs_human": True,
+            "message": "Unacked critical before watermark",
+        },
+        # Backdated ephemeral note from leader (approved under leader_only) -> archived as older_than_watermark.
+        {
+            "id": "MSG-NOTE-OLD",
+            "ts": "2026-12-26T12:04:10Z",
+            "from_agent": "lead",
+            "from_user": "lead",
+            "from_uid": "u_lead_01",
+            "to": "@alice",
+            "kind": "note",
+            "priority": "normal",
+            "message": "Old note before watermark",
+        },
+        # Backdated direct member message under leader_only -> pending_moderation, NOT archived.
+        {
+            "id": "MSG-MOD-OLD",
+            "ts": "2026-12-26T12:04:05Z",
+            "from_agent": "alice",
+            "from_user": "alice",
+            "from_uid": "u_alice_02",
+            "to": "@lead",
+            "kind": "note",
+            "priority": "normal",
+            "message": "Member direct note needing moderation",
+        },
+        # Backdated revoked sender -> must be quarantined, NOT archived.
+        {
+            "id": "MSG-REV-OLD",
+            "ts": "2026-12-26T12:03:00Z",
+            "from_agent": "mallory",
+            "from_user": "mallory",
+            "from_uid": "u_rev_04",
+            "to": "@lead",
+            "kind": "note",
+            "message": "Revoked injection attempt",
+        },
+        # Backdated observer under leader_only -> must be denied/quarantined, NOT archived.
+        {
+            "id": "MSG-OBS-OLD",
+            "ts": "2026-12-26T12:03:30Z",
+            "from_agent": "obs",
+            "from_user": "obs",
+            "from_uid": "u_obs_03",
+            "to": "@lead",
+            "kind": "note",
+            "message": "Observer injection attempt",
+        },
+        # Backdated member epic broadcast under leader_only -> denied/quarantined, NOT archived.
+        {
+            "id": "MSG-EPIC-OLD",
+            "ts": "2026-12-26T12:03:45Z",
+            "from_agent": "alice",
+            "from_user": "alice",
+            "from_uid": "u_alice_02",
+            "to": "epic:EPIC_066_HSC",
+            "kind": "note",
+            "message": "Backdated epic fanout",
+        },
+    ]
+
+    merged = cns_board._merge_messages(
+        [],
+        remote,
+        now=datetime(2026, 12, 26, 12, 10, 0, tzinfo=timezone.utc),
+        repo_root=repo,
+        quarantined_out=quarantined,
+        pending_moderation_out=pending,
+    )
+    merged_ids = {m["id"] for m in merged}
+    archived_ids = _read_all_archived_ids(repo)
+    quarantined_ids = {q["record"]["id"] for q in quarantined}
+    pending_ids = {p["id"] for p in pending}
+
+    assert "MSG-CRIT-OLD" in merged_ids
+    assert "MSG-CRIT-OLD" not in archived_ids
+    assert "MSG-NOTE-OLD" not in merged_ids
+    assert "MSG-NOTE-OLD" in archived_ids
+    assert "MSG-MOD-OLD" in pending_ids
+    assert "MSG-MOD-OLD" not in archived_ids
+    assert "MSG-REV-OLD" in quarantined_ids
+    assert "MSG-REV-OLD" not in archived_ids
+    assert "MSG-OBS-OLD" in quarantined_ids
+    assert "MSG-OBS-OLD" not in archived_ids
+    assert "MSG-EPIC-OLD" in quarantined_ids
+    assert "MSG-EPIC-OLD" not in archived_ids
+
+
+def test_epic_target_treated_as_broadcast_for_policy_local_and_remote(tmp_path: Path) -> None:
+    """Fix #2 (#11-2 & #12-3): epic:<ID> is broadcast for messaging policy locally & remotely."""
+    repo = _init_git_repo(tmp_path / "epic_bcast_policy")
+    _write_multi_user_config(repo, messaging_policy="leader_only")
+    assert cns_board._is_broadcast_target("epic:EPIC_066_HSC") is False
+    assert cns_board._is_broadcast_policy_target("epic:EPIC_066_HSC") is True
+
+    # Local post_message with --to-epic --allow-offline -> denied for member under leader_only
+    # (same as @all broadcast), approved for leader.
+    with pytest.raises(cns_board.BoardPolicyError):
+        cns_board.post_message(
+            repo,
+            from_agent="alice",
+            user="alice",
+            uid="u_alice_02",
+            to_epic="EPIC_066_HSC",
+            allow_offline=True,
+            kind="note",
+            message="Member epic fanout",
+        )
+
+    res_lead = cns_board.post_message(
+        repo,
+        from_agent="lead",
+        user="lead",
+        uid="u_lead_01",
+        to_epic="EPIC_066_HSC",
+        allow_offline=True,
+        kind="note",
+        message="Leader epic fanout",
+    )
+    assert res_lead["approval_state"] == "approved"
+
+    # Observer denied locally for epic:<ID>
+    with pytest.raises(cns_board.BoardPolicyError):
+        cns_board.post_message(
+            repo,
+            from_agent="obs",
+            user="obs",
+            uid="u_obs_03",
+            to_epic="EPIC_066_HSC",
+            allow_offline=True,
+            kind="note",
+            message="Observer epic fanout",
+        )
+
+    # Remote _merge_messages treats epic:<ID> as broadcast too (member & observer both denied).
+    pending_out: list[dict[str, Any]] = []
+    quarantined_out: list[dict[str, Any]] = []
+    remote = [
+        {
+            "id": "MSG-REM-MEM-EPIC",
+            "ts": "2026-12-26T12:00:00Z",
+            "from_agent": "alice",
+            "from_user": "alice",
+            "from_uid": "u_alice_02",
+            "to": "epic:EPIC_066_HSC",
+            "kind": "note",
+            "message": "Remote member epic",
+        },
+        {
+            "id": "MSG-REM-OBS-EPIC",
+            "ts": "2026-12-26T12:00:01Z",
+            "from_agent": "obs",
+            "from_user": "obs",
+            "from_uid": "u_obs_03",
+            "to": "epic:EPIC_066_HSC",
+            "kind": "note",
+            "message": "Remote observer epic",
+        },
+    ]
+    merged = cns_board._merge_messages(
+        [],
+        remote,
+        now=datetime(2026, 12, 26, 12, 5, 0, tzinfo=timezone.utc),
+        repo_root=repo,
+        pending_moderation_out=pending_out,
+        quarantined_out=quarantined_out,
+    )
+    assert merged == []
+    assert pending_out == []
+    assert {q["record"]["id"] for q in quarantined_out} == {"MSG-REM-MEM-EPIC", "MSG-REM-OBS-EPIC"}
+
+
+def test_uid_cursors_and_leader_tokens_unpin_critical_and_needs_human(tmp_path: Path) -> None:
+    """Fix #3 (#12-2) & Fix #5 (#12-4 board side): UID-keyed cursors & owner/leader unpin."""
+    repo = _init_git_repo(tmp_path / "uid_unpin")
+    _write_multi_user_config(repo, messaging_policy="all_authorized")
+    cns_board.record_presence(repo, agent="alice", epic="EPIC_066_HSC")
+    # Attach user/uid to presence record to mirror multi-user runtime.
+    with cns_board.board_lock(repo) as bdir:
+        pres = cns_board._load_presence_unlocked(bdir)
+        for rec in pres.values():
+            if rec.get("agent") == "alice":
+                rec["user"] = "alice"
+                rec["uid"] = "u_alice_02"
+        cns_board._save_presence_unlocked(bdir, pres)
+
+    m_direct = cns_board.post_message(
+        repo,
+        from_agent="lead",
+        user="lead",
+        uid="u_lead_01",
+        to="@alice",
+        kind="directive",
+        priority="critical",
+        message="Direct critical for alice",
+    )
+    m_bcast = cns_board.post_message(
+        repo,
+        from_agent="lead",
+        user="lead",
+        uid="u_lead_01",
+        to="@all",
+        kind="directive",
+        priority="critical",
+        message="Broadcast critical",
+    )
+    m_owner = cns_board.post_message(
+        repo,
+        from_agent="alice",
+        user="alice",
+        uid="u_alice_02",
+        to="@owner",
+        kind="escalation",
+        priority="critical",
+        needs_human=True,
+        message="Owner escalation needs human",
+    )
+
+    with cns_board.board_lock(repo) as bdir:
+        msgs = cns_board._load_messages_unlocked(bdir)
+        pinned, _ = cns_board._partition_messages_for_rollover(msgs, bdir=bdir)
+        assert {m["id"] for _i, m in pinned} == {m_direct["id"], m_bcast["id"], m_owner["id"]}
+
+    # Alice acks via UID -> m_direct and m_bcast unpin; m_owner stays pinned.
+    cns_board.ack_messages(repo, agent="alice", user="alice", uid="u_alice_02", up_to=m_bcast["id"])
+    with cns_board.board_lock(repo) as bdir:
+        msgs = cns_board._load_messages_unlocked(bdir)
+        pinned, _ = cns_board._partition_messages_for_rollover(msgs, bdir=bdir)
+        assert {m["id"] for _i, m in pinned} == {m_owner["id"]}
+
+    # Leader acks via UID -> m_owner (to=@owner + needs_human) unpins.
+    cns_board.ack_messages(repo, agent="lead", user="lead", uid="u_lead_01", up_to=m_owner["id"])
+    with cns_board.board_lock(repo) as bdir:
+        msgs = cns_board._load_messages_unlocked(bdir)
+        pinned, _ = cns_board._partition_messages_for_rollover(msgs, bdir=bdir)
+        assert pinned == []
+
+    # Standalone needs_human item is unpinned by plain `owner` cursor too.
+    m_nh2 = cns_board.post_message(
+        repo,
+        from_agent="alice",
+        user="alice",
+        uid="u_alice_02",
+        to="@all",
+        kind="note",
+        needs_human=True,
+        message="Needs human 2",
+    )
+    with cns_board.board_lock(repo) as bdir:
+        msgs = cns_board._load_messages_unlocked(bdir)
+        pinned, _ = cns_board._partition_messages_for_rollover(msgs, bdir=bdir)
+        assert m_nh2["id"] in {m["id"] for _i, m in pinned}
+    cns_board.ack_messages(repo, agent="owner", up_to=m_nh2["id"])
+    with cns_board.board_lock(repo) as bdir:
+        msgs = cns_board._load_messages_unlocked(bdir)
+        pinned, _ = cns_board._partition_messages_for_rollover(msgs, bdir=bdir)
+        assert m_nh2["id"] not in {m["id"] for _i, m in pinned}
+
+
+def test_offline_epic_directive_and_escalation_unpin_and_clear_once_epic_agents_ack(
+    tmp_path: Path,
+) -> None:
+    """Fix #4 (#12-3 & #11-3): offline epic:<ID> unpins & clears escalation once epic agents ack."""
+    repo = _init_git_repo(tmp_path / "offline_epic_unpin")
+    m_dir = cns_board.post_message(
+        repo,
+        from_agent="coord",
+        to_epic="EPIC_066_HSC",
+        allow_offline=True,
+        kind="directive",
+        priority="critical",
+        message="Offline critical directive",
+    )
+    m_esc = cns_board.post_message(
+        repo,
+        from_agent="coord",
+        to_epic="EPIC_066_HSC",
+        allow_offline=True,
+        kind="escalation",
+        message="Offline escalation",
+    )
+    assert m_dir["to"] == "epic:EPIC_066_HSC"
+    assert m_dir["resolved_recipients"] == []
+
+    # With 0 agents on the epic, both stay pinned and escalation stays unread.
+    with cns_board.board_lock(repo) as bdir:
+        msgs = cns_board._load_messages_unlocked(bdir)
+        pinned, _ = cns_board._partition_messages_for_rollover(msgs, bdir=bdir)
+        assert {m["id"] for _i, m in pinned} == {m_dir["id"], m_esc["id"]}
+        assert cns_board._has_unread_escalations(msgs, {}, presence={}) is True
+
+    # Two agents join EPIC_066_HSC; neither has acked yet.
+    cns_board.record_presence(repo, agent="worker-1", epic="specs/EPIC_066_HSC")
+    cns_board.record_presence(repo, agent="worker-2", epic="EPIC_066_HSC")
+    with cns_board.board_lock(repo) as bdir:
+        msgs = cns_board._load_messages_unlocked(bdir)
+        pinned, _ = cns_board._partition_messages_for_rollover(msgs, bdir=bdir)
+        assert {m["id"] for _i, m in pinned} == {m_dir["id"], m_esc["id"]}
+        pres = cns_board._load_presence_unlocked(bdir)
+        assert cns_board._has_unread_escalations(msgs, {}, presence=pres) is True
+
+    # worker-1 acks: pin requires ALL active epic agents, escalation clears once read by an epic agent.
+    cns_board.ack_messages(repo, agent="worker-1", up_to=m_esc["id"])
+    with cns_board.board_lock(repo) as bdir:
+        msgs = cns_board._load_messages_unlocked(bdir)
+        pinned, _ = cns_board._partition_messages_for_rollover(msgs, bdir=bdir)
+        assert {m["id"] for _i, m in pinned} == {m_dir["id"], m_esc["id"]}
+        cursors = cns_board._load_cursors_unlocked(bdir)
+        pres = cns_board._load_presence_unlocked(bdir)
+        assert cns_board._has_unread_escalations(msgs, cursors, presence=pres) is False
+
+    # worker-2 acks: both unpin cleanly.
+    cns_board.ack_messages(repo, agent="worker-2", up_to=m_esc["id"])
+    with cns_board.board_lock(repo) as bdir:
+        msgs = cns_board._load_messages_unlocked(bdir)
+        pinned, _ = cns_board._partition_messages_for_rollover(msgs, bdir=bdir)
+        assert pinned == []
+
+
+def test_watch_board_polls_scoped_events_when_storage_mounts_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix #6 (#12-7): watcher polls _load_visible_events() when storage.mounts is configured."""
+    repo = _init_git_repo(tmp_path / "watch_mounted_scopes")
+    (repo / "cns").mkdir(parents=True, exist_ok=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "\n".join(
+            [
+                "repo_id: mounted_test",
+                "storage:",
+                "  mounts:",
+                "    - mount_id: ext_mount",
+                "      backend: git_plain",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    poll_calls = 0
+    released_event = {
+        "id": "EV-MOUNT-1",
+        "seq": 1,
+        "event": "card_freed",
+        "epic": "EPIC_066_HSC",
+        "card_id": "BUG-01",
+        "ts": "2026-12-26T12:00:00Z",
+        "scope_id": "local_private",
+    }
+
+    def _fake_read_events(root: Any, *, viewer: Any = None, registry: Any = None, limit: int = 200):
+        nonlocal poll_calls
+        poll_calls += 1
+        return [] if poll_calls == 1 else [released_event]
+
+    monkeypatch.setattr(cns_board, "read_board_events", _fake_read_events)
+    monkeypatch.setattr(cns_board, "_scoped_events_stat_sig", lambda _bdir: (_ for _ in ()).throw(AssertionError("should not use local stat sig")))
+
+    code, payload = cns_board.watch_board(
+        repo,
+        agent="worker-1",
+        wake_on_message=False,
+        wake_on_release=True,
+        epic="EPIC_066_HSC",
+        card_id="BUG-01",
+        timeout_seconds=1.5,
+        poll_interval=0.05,
+        ignore_git_op=True,
+    )
+    assert code == 14
+    assert payload.get("event") in ("CARD_RELEASED", "CARD_FREED", "RELEASE_READY") or payload.get("events")
+    assert poll_calls >= 2
+
+
+def test_archive_events_chunk_uses_scope_public_and_raises_on_cas_exhaustion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix #7 (#12-8): public event archive uses SCOPE_PUBLIC and fails loudly on 8x CAS conflict."""
+    repo = _init_git_repo(tmp_path / "events_archive_cas")
+    recorded_scopes: list[str] = []
+    orig_for_repo = cns_storage.StoreRegistry.for_repo
+
+    class _RecordingProvider:
+        def __init__(self, inner: Any, *, fail_cas: bool = False) -> None:
+            self._inner = inner
+            self._fail_cas = fail_cas
+
+        def capabilities(self) -> Any:
+            return self._inner.capabilities()
+
+        def read(self, ref: Any, *, viewer: Any) -> Any:
+            return self._inner.read(ref, viewer=viewer)
+
+        def write_cas(self, ref: Any, data: Any, *, expected_version: Any, scope_id: str, mode: int | None = None) -> Any:
+            recorded_scopes.append(scope_id)
+            if self._fail_cas:
+                raise cns_storage.VersionConflictError(f"conflict for {ref.uri}")
+            return self._inner.write_cas(ref, data, expected_version=expected_version, scope_id=scope_id, mode=mode)
+
+    class _RecordingRegistry:
+        def __init__(self, inner: Any, *, fail_cas: bool = False) -> None:
+            self._inner = inner
+            self._fail_cas = fail_cas
+
+        def get_provider(self, mount_id: str = cns_storage.DEFAULT_MOUNT) -> Any:
+            return _RecordingProvider(self._inner.get_provider(mount_id), fail_cas=self._fail_cas)
+
+    sample_events = [
+        {"id": "EV-1", "seq": 1, "ts": "2026-12-26T12:00:00Z", "event": "card_freed", "epic": "EPIC_066_HSC", "card": "C1"}
+    ]
+
+    # 1. Verify SCOPE_PUBLIC on normal write.
+    monkeypatch.setattr(
+        cns_storage.StoreRegistry,
+        "for_repo",
+        classmethod(lambda cls, r: _RecordingRegistry(orig_for_repo(r), fail_cas=False)),
+    )
+    with cns_board.board_lock(repo) as bdir:
+        cns_board._archive_events_chunk_unlocked(bdir, sample_events)
+    assert recorded_scopes == [cns_storage.SCOPE_PUBLIC]
+
+    # 2. Verify BoardPolicyError raised if all 8 CAS attempts fail.
+    recorded_scopes.clear()
+    monkeypatch.setattr(
+        cns_storage.StoreRegistry,
+        "for_repo",
+        classmethod(lambda cls, r: _RecordingRegistry(orig_for_repo(r), fail_cas=True)),
+    )
+    sample_events_2 = [
+        {"id": "EV-2", "seq": 2, "ts": "2026-12-26T12:01:00Z", "event": "card_freed", "epic": "EPIC_066_HSC", "card": "C2"}
+    ]
+    with cns_board.board_lock(repo) as bdir:
+        with pytest.raises(cns_board.BoardPolicyError, match="CAS retries"):
+            cns_board._archive_events_chunk_unlocked(bdir, sample_events_2)
+    assert len(recorded_scopes) == 8

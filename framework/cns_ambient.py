@@ -269,7 +269,6 @@ def _archive_resolved_conflicts_unlocked(
     else:  # pragma: no cover
         import cns_storage as cs  # type: ignore[no-redef]
     day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y%m%d")
-    _ = bdir
     rel_key = f"{cns_board.BOARD_DIR_NAME}/{'/'.join(AMBIENT_CONFLICT_ARCHIVE_SUBDIR)}/conflicts-{day}.jsonl"
     store = cs.StoreRegistry.for_repo(root).get_provider()
     ref = cs.ObjRef(
@@ -283,7 +282,7 @@ def _archive_resolved_conflicts_unlocked(
         payload.setdefault("conflict_id", cid)
         payload["archived_at"] = archived_at
         store.append_record(ref, payload, scope_id=cs.SCOPE_LOCAL_PRIVATE)
-    return root / rel_key
+    return bdir / Path(*AMBIENT_CONFLICT_ARCHIVE_SUBDIR) / f"conflicts-{day}.jsonl"
 
 
 def _prune_expired_unlocked(
@@ -420,6 +419,38 @@ def _append_board_message_unlocked(
     messages.append(entry)
     cns_board._save_messages_unlocked(bdir, messages)
     return entry
+
+
+def _mark_conflict_needs_human_resolved_unlocked(
+    bdir: Path,
+    conflict_id: str,
+    *,
+    resolved_by: str = "",
+    resolved_at: str = "",
+) -> int:
+    """Mark matching ``needs_human`` board escalation messages resolved under held ``board_lock``."""
+    cid = str(conflict_id or "").strip()
+    if not cid:
+        return 0
+    messages = cns_board._load_messages_unlocked(bdir, allow_repair=True)
+    updated = 0
+    for m in messages:
+        if (
+            isinstance(m, dict)
+            and str(m.get("conflict_id") or "").strip() == cid
+            and bool(m.get("needs_human"))
+            and not (bool(m.get("resolved")) and bool(m.get("human_resolved")))
+        ):
+            m["resolved"] = True
+            m["human_resolved"] = True
+            if resolved_by:
+                m.setdefault("resolved_by", resolved_by)
+            if resolved_at:
+                m.setdefault("resolved_at", resolved_at)
+            updated += 1
+    if updated:
+        cns_board._save_messages_unlocked(bdir, messages)
+    return updated
 
 
 def _session_sort_key(rec: dict[str, Any]) -> tuple[float, str]:
@@ -1038,6 +1069,12 @@ def negotiate_ambient_conflict(
                 conflict["resolved_at"] = _utc_iso(now)
                 conflict["resolved_ts"] = now
                 conflict["updated_at"] = _utc_iso(now)
+                _mark_conflict_needs_human_resolved_unlocked(
+                    bdir,
+                    cid,
+                    resolved_by="negotiated",
+                    resolved_at=conflict["resolved_at"],
+                )
                 auto_resolved = True
             else:
                 resolve_block_reason = "resolved_paths_still_overlap"
@@ -1229,6 +1266,12 @@ def resolve_ambient_conflict(
         conflict["updated_at"] = _utc_iso(now)
         conflict_paths = list(conflict.get("paths") or [])
 
+        _mark_conflict_needs_human_resolved_unlocked(
+            bdir,
+            cid,
+            resolved_by=clean_by,
+            resolved_at=conflict["resolved_at"],
+        )
         msg_entry = _append_board_message_unlocked(
             bdir,
             from_agent=clean_by,

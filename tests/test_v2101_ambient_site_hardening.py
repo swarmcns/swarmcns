@@ -507,3 +507,93 @@ def test_site_api_board_archive_private_filtering_and_403_no_tcp(
     assert body_p2["limit"] == 2
     assert body_p2["has_more"] is False
     assert [m["message"] for m in body_p2["messages"]] == ["pub-1", "pub-2"]
+
+
+def test_ambient_resolve_and_negotiate_unpin_needs_human_escalations(tmp_path: Path) -> None:
+    """Fix #5 (#12-4 ambient side): resolve & negotiate auto-resolve mark needs_human resolved."""
+    repo = _make_repo(tmp_path, "ambient_unpin")
+
+    # Case A: resolve_ambient_conflict
+    cns_ambient.acquire_ambient_lease(repo, session_id="s1", agent="w1", paths=["src/a.py"], now_ts=100.0)
+    chk_a = cns_ambient.acquire_ambient_lease(repo, session_id="s2", agent="w2", paths=["src/a.py"], now_ts=101.0)
+    cid_a = chk_a["conflict_id"]
+    cns_ambient.escalate_ambient_conflict(
+        repo, conflict_id=cid_a, session_id="s1", agent="w1", question="Who edits src/a.py?", now_ts=103.0
+    )
+    cns_ambient.resolve_ambient_conflict(
+        repo, conflict_id=cid_a, answer="w1 owns src/a.py", answered_by="owner", now_ts=104.0
+    )
+    with cns_board.board_lock(repo) as bdir:
+        msgs = cns_board._load_messages_unlocked(bdir)
+        esc_a = next(m for m in msgs if m.get("conflict_id") == cid_a and m.get("kind") == "ambient_conflict_escalated")
+        assert esc_a["resolved"] is True
+        assert esc_a["human_resolved"] is True
+        pinned, _ = cns_board._partition_messages_for_rollover(msgs, bdir=bdir)
+        assert esc_a["id"] not in {m["id"] for _i, m in pinned}
+
+    # Case B: negotiate_ambient_conflict auto-resolve marks any matching needs_human msg resolved
+    cns_ambient.acquire_ambient_lease(repo, session_id="s3", agent="w3", paths=["src/b.py"], now_ts=200.0)
+    chk_b = cns_ambient.acquire_ambient_lease(repo, session_id="s4", agent="w4", paths=["src/b.py"], now_ts=201.0)
+    cid_b = chk_b["conflict_id"]
+    with cns_board.board_lock(repo) as bdir:
+        cns_ambient._append_board_message_unlocked(
+            bdir,
+            from_agent="w3",
+            kind="ambient_conflict_escalated",
+            message=f"[{cid_b} ESCALATED] Split src/b.py?",
+            to="@all",
+            paths=["src/b.py"],
+            priority="high",
+            session_id="s3",
+            conflict_id=cid_b,
+            extra={"needs_human": True},
+            now=203.0,
+        )
+    cns_ambient.negotiate_ambient_conflict(
+        repo,
+        conflict_id=cid_b,
+        session_id="s3",
+        agent="w3",
+        proposal="I take b1",
+        resolved_paths=["src/b1.py"],
+        now_ts=204.0,
+    )
+    neg = cns_ambient.negotiate_ambient_conflict(
+        repo,
+        conflict_id=cid_b,
+        session_id="s4",
+        agent="w4",
+        proposal="I take b2",
+        resolved_paths=["src/b2.py"],
+        now_ts=205.0,
+    )
+    assert neg["resolved"] is True
+    with cns_board.board_lock(repo) as bdir:
+        msgs = cns_board._load_messages_unlocked(bdir)
+        esc_b = next(m for m in msgs if m.get("conflict_id") == cid_b and m.get("kind") == "ambient_conflict_escalated")
+        assert esc_b["resolved"] is True
+        assert esc_b["human_resolved"] is True
+        pinned, _ = cns_board._partition_messages_for_rollover(msgs, bdir=bdir)
+        assert esc_b["id"] not in {m["id"] for _i, m in pinned}
+
+
+def test_archive_resolved_conflicts_returns_real_eos_board_path_on_legacy_repo(tmp_path: Path) -> None:
+    """Fix #8 (#12-9): legacy .eos-board repo returns real on-disk .eos-board archive path."""
+    repo = tmp_path / "legacy_eos_ambient"
+    (repo / ".eos-board").mkdir(parents=True, exist_ok=True)
+    (repo / ".eos-board" / "messages.jsonl").write_text("", encoding="utf-8")
+    (repo / "cns").mkdir(parents=True, exist_ok=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text("repo_id: legacy_eos\n", encoding="utf-8")
+
+    bdir = cns_board.board_dir(repo)
+    assert bdir.name == ".eos-board"
+    now = 1766750400.0  # 2025-12-26T12:00:00Z
+    entries = [("AMB-LEG-1", {"status": "resolved", "paths": ["src/shared.py"], "resolved_ts": now - 999999.0})]
+    returned = cns_ambient._archive_resolved_conflicts_unlocked(repo, bdir, entries, now)
+    assert returned is not None
+    assert returned.parent.parent.parent.name == ".eos-board"
+    assert returned.is_file()
+    assert not (repo / ".cns-board" / "archive" / "ambient-conflicts").exists()
+    rows = [json.loads(line) for line in returned.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert rows[0]["conflict_id"] == "AMB-LEG-1"
