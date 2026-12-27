@@ -2095,6 +2095,7 @@ class SqliteLocalStore:
         now_iso = _utc_now_iso()
 
         def _tx(conn: sqlite3.Connection) -> WriteResult:
+            self._assert_prefix_not_relocated_tx(conn, dst_ref.logical_key)
             src_row = conn.execute(
                 "SELECT * FROM artifacts WHERE mount_id = ? AND logical_key = ?",
                 (self._mount_id, src_ref.logical_key),

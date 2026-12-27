@@ -35,6 +35,9 @@ graph TD
     S3_03["S3-03 · Storage Substrate SPI Additions: Safe Authoritative Mount R…"]:::in_progress
     S3_04["S3-04 · Final Pre-Push Integrated Whole-App Deep Bug Hunt, Docs/REA…"]:::todo
     S3_05["S3-05 · Interactive Purpose Setup Wizard in cns init (--purpose cod…"]:::in_progress
+    S3_06_01["S3-06-01 · Hyperscale Pod Topology Planner, Auto-Provisioner, Drain/Re…"]:::todo
   end
   S3_03 --> S3_04
+  S3_03 --> S3_06_01
+  S3_05 --> S3_06_01
 ```

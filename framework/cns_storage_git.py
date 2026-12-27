@@ -2438,6 +2438,7 @@ class GitPlainStore:
         with self._mount_mutex():
             eff_src, src_path, _src_legacy = self._resolve_confined(src_ref, for_write=False)
             eff_dst, dst_path, _dst_legacy = self._resolve_confined(dst_ref, for_write=True)
+            self._assert_prefix_not_relocated_locked(eff_dst.logical_key)
             if src_path == dst_path:
                 raise StorageError(f"Source and destination resolve to the same artifact: {eff_src.uri}")
 

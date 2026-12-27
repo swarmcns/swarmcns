@@ -830,8 +830,10 @@ def test_cli_storage_relocate_dry_run_is_non_mutating() -> None:
 
     ns_dry = argparse.Namespace(cmd="storage", storage_cmd="relocate", dry_run=True, apply=False)
     ns_apply = argparse.Namespace(cmd="storage", storage_cmd="relocate", dry_run=False, apply=True)
+    ns_hub_ro = argparse.Namespace(cmd="hub", hub_cmd="validate")
     assert epic_mod._is_cli_command_mutating(ns_dry) is False
     assert epic_mod._is_cli_command_mutating(ns_apply) is True
+    assert epic_mod._is_cli_command_mutating(ns_hub_ro) is False
 
 
 def test_tier0_zero_sqlite_and_zero_plugin_scan_overhead() -> None:

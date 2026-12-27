@@ -26111,9 +26111,9 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
         hcmd = str(getattr(args, "hub_cmd", "") or "")
         if hcmd == "init":
             return bool(getattr(args, "apply", False)) and not bool(getattr(args, "dry_run", False))
+        return False
     if cmd == "storage":
         return bool(getattr(args, "apply", False))
-        return False
     if cmd == "worktree":
         wcmd = str(getattr(args, "worktree_cmd", "") or "")
         if wcmd in {"list", "check", "compare"}:
