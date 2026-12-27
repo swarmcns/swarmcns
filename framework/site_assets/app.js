@@ -5647,6 +5647,12 @@
     const stageInput = document.getElementById("qaStageInput");
     const titleInput = document.getElementById("qaTitleInput");
     const detailsInput = document.getElementById("qaDetailsInput");
+    if (opts && typeof opts.title === "string" && titleInput) {
+      titleInput.value = opts.title;
+    }
+    if (opts && typeof opts.details === "string" && detailsInput && !relatedCardUid) {
+      detailsInput.value = opts.details;
+    }
     const tagsInput = document.getElementById("qaTagsInput");
     const tplSel = document.getElementById("qaTemplateSel");
     const tplDesc = document.getElementById("qaTemplateDesc");
@@ -6738,6 +6744,9 @@
 
   function resetRepoFocusState() {
     if (typeof clearApiEtagCache === "function") clearApiEtagCache();
+    if (typeof window !== "undefined" && window.CnsMissionLeanLens && typeof window.CnsMissionLeanLens.clearCache === "function") {
+      window.CnsMissionLeanLens.clearCache();
+    }
     state.progressMapAutoFollow = true;
     state.progressMapAutoFollowMode = "default";
     state.dagAutoFollow = true;
@@ -7005,7 +7014,13 @@
       );
     }
     if (LIVE_API) {
-      document.getElementById("refreshBtn").hidden = false;
+      const rBtn = document.getElementById("refreshBtn");
+      if (rBtn) rBtn.hidden = false;
+      const rSplit = document.getElementById("refreshSplitWrap");
+      if (rSplit) {
+        rSplit.hidden = false;
+        rSplit.classList.toggle("is-auto-live", Boolean(state.autoRefresh));
+      }
       const arWrap = document.getElementById("autoRefreshWrap");
       const arChk = document.getElementById("autoRefreshChk");
       if (arWrap) arWrap.hidden = false;
@@ -7525,14 +7540,76 @@
     if (activeChoice.kind === "ext") {
       _renderExtensionTabContent(activeHost, activeChoice.tab);
     } else if (activeChoice.kind === "registered") {
+      const resolveLensCard = (cardRef, epic, cardId) => {
+        const refStr = String(cardRef || "").trim();
+        let found = refStr ? itemByUid(refStr) : null;
+        if (!found && (epic || cardId)) {
+          const epStr = String(epic || "").trim();
+          const idStr = String(cardId || "").trim();
+          found = (SNAP.items || []).find((it) => {
+            if (idStr && String(it.id || "") !== idStr && String(it.uid || "") !== refStr) return false;
+            if (epStr && String(it.epic_id || "") !== epStr) return false;
+            return true;
+          }) || null;
+        }
+        if (found && found.uid) {
+          openItemInspector(found.uid);
+          return true;
+        }
+        if (typeof showToast === "function") {
+          showToast(t("mission.load_error", { err: refStr || String(cardId || "card") }), "info");
+        }
+        return false;
+      };
+      const resolveLensDecision = (decRef, epic, decId) => {
+        const refStr = String(decRef || "").trim();
+        let found = refStr ? decisionByUid(refStr) : null;
+        if (!found && (epic || decId)) {
+          const epStr = String(epic || "").trim();
+          const idStr = String(decId || "").trim();
+          found = (SNAP.decisions || []).find((d) => {
+            if (idStr && String(d.id || "") !== idStr && String(d.uid || "") !== refStr) return false;
+            if (epStr && String(d.epic_id || "") !== epStr) return false;
+            return true;
+          }) || null;
+        }
+        if (found && found.uid) {
+          openDecisionInspector(found.uid);
+          return true;
+        }
+        if (typeof showToast === "function") {
+          showToast(t("mission.load_error", { err: refStr || String(decId || "decision") }), "info");
+        }
+        return false;
+      };
       try {
         activeChoice.spec.render(activeHost, {
           frontier: state.frontierData,
           lensId: activeChoice.spec.id,
+          lensApi: (RUNTIME && RUNTIME.lens_api) || "",
           writable: Boolean(RUNTIME && RUNTIME.writable),
           widget,
           t,
           dir: document.documentElement.dir || "ltr",
+          onPromoteGap: (gapPayload) => {
+            const gTitle = String((gapPayload && gapPayload.title) || "").trim();
+            if (RUNTIME && RUNTIME.writable) {
+              openQuickAddModal({
+                defaultKind: "card",
+                epicId: (gapPayload && gapPayload.epic) || undefined,
+                title: gTitle,
+                details: gapPayload && gapPayload.detail ? String(gapPayload.detail) : "",
+              });
+              if (typeof showToast === "function") {
+                showToast(t("mission.promote_gap_soon", { title: gTitle }), "info");
+              }
+            } else if (typeof showToast === "function") {
+              showToast(t("mission.promote_gap_soon", { title: gTitle }), "info");
+            }
+          },
+          onSelectCard: (cardRef, epic, cardId) => resolveLensCard(cardRef, epic, cardId),
+          onOpenCard: (cardRef, epic, cardId) => resolveLensCard(cardRef, epic, cardId),
+          onOpenDecision: (decRef, epic, decId) => resolveLensDecision(decRef, epic, decId),
         });
       } catch (err) {
         activeHost.textContent = t("mission.plugin_error", { err: err && err.message ? String(err.message) : "error" });
@@ -31875,6 +31952,8 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     if (topChk) topChk.checked = state.autoRefresh;
     const popChk = document.getElementById("popoutAutoRefreshChk");
     if (popChk) popChk.checked = state.autoRefresh;
+    const rSplit = document.getElementById("refreshSplitWrap");
+    if (rSplit) rSplit.classList.toggle("is-auto-live", state.autoRefresh);
     if (state.tab === "board") renderBoard();
   }
 
@@ -32292,7 +32371,39 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       }
     });
 
-    document.getElementById("refreshBtn").addEventListener("click", () => refreshSnapshot(true));
+    const refreshBtnEl = document.getElementById("refreshBtn");
+    if (refreshBtnEl) refreshBtnEl.addEventListener("click", () => refreshSnapshot(true));
+    const refreshMenuBtnEl = document.getElementById("refreshMenuBtn");
+    const refreshDropdownEl = document.getElementById("refreshDropdown");
+    const refreshSplitWrapEl = document.getElementById("refreshSplitWrap");
+    if (refreshMenuBtnEl && refreshDropdownEl && refreshSplitWrapEl) {
+      const closeRefreshMenu = (restoreFocus) => {
+        if (refreshDropdownEl.hidden) return;
+        refreshDropdownEl.hidden = true;
+        refreshMenuBtnEl.setAttribute("aria-expanded", "false");
+        if (restoreFocus && typeof refreshMenuBtnEl.focus === "function") refreshMenuBtnEl.focus();
+      };
+      refreshMenuBtnEl.addEventListener("click", (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        const nextOpen = refreshDropdownEl.hidden;
+        refreshDropdownEl.hidden = !nextOpen;
+        refreshMenuBtnEl.setAttribute("aria-expanded", String(nextOpen));
+      });
+      if (_HAS_DOCUMENT && typeof document.addEventListener === "function") {
+        document.addEventListener("click", (ev) => {
+          if (refreshDropdownEl.hidden) return;
+          if (!refreshSplitWrapEl.contains || !refreshSplitWrapEl.contains(ev.target)) {
+            closeRefreshMenu(false);
+          }
+        });
+        document.addEventListener("keydown", (ev) => {
+          if (ev.key === "Escape" && !refreshDropdownEl.hidden) {
+            closeRefreshMenu(true);
+          }
+        });
+      }
+      refreshSplitWrapEl.classList.toggle("is-auto-live", Boolean(state.autoRefresh));
+    }
     const arChkInit = document.getElementById("autoRefreshChk");
     if (arChkInit) {
       arChkInit.checked = Boolean(state.autoRefresh);

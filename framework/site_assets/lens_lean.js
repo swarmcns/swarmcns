@@ -240,6 +240,13 @@
     ".cns-ml-legend{display:flex;flex-wrap:wrap;gap:10px;font-size:11px;color:var(--text-secondary,#475569);margin-top:8px;}",
     ".cns-ml-legend-item{display:inline-flex;align-items:center;gap:4px;}",
     ".cns-ml-dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0;}",
+    ".cns-ml-live-dot{position:relative;display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent,#2563eb);flex-shrink:0;vertical-align:middle;}",
+    ".cns-ml-live-dot::after{content:'';position:absolute;inset:-3px;border-radius:50%;border:1.5px solid var(--accent,#2563eb);opacity:0;animation:cns-ml-live-pulse 1.8s ease-out infinite;}",
+    ".cns-ml-hist-col.has-live .cns-ml-hist-lbl{display:inline-flex;align-items:center;gap:2px;font-weight:700;color:var(--accent,#2563eb);}",
+    ".cns-ml-cluster-card.has-live{border-color:color-mix(in srgb,var(--accent,#2563eb) 45%,var(--border,#dce3ee));}",
+    ".cns-ml-cluster-head{display:flex;align-items:center;gap:6px;max-width:100%;min-width:0;}",
+    "@keyframes cns-ml-live-pulse{0%{transform:scale(0.6);opacity:0.85;}100%{transform:scale(1.85);opacity:0;}}",
+    "@media (prefers-reduced-motion:reduce){.cns-ml-live-dot::after{animation:none;opacity:0;}}",
     ".cns-ml-workspace{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:12px;align-items:start;}",
     ".cns-ml-workspace.no-drawer{grid-template-columns:minmax(0,1fr);}",
     "@media (max-width:960px){.cns-ml-workspace{grid-template-columns:minmax(0,1fr);}}",
@@ -1223,6 +1230,7 @@
       dimBatches[STATE_ORDER[st]] = [];
     }
     var raceIndices = [];
+    var activePulseIndices = [];
     for (var i = 0; i < layout.count; i++) {
       var x = layout.xs[i];
       var y = layout.ys[i];
@@ -1233,8 +1241,12 @@
       if (targetMap[sKey]) targetMap[sKey].push(i);
       else targetMap.ready.push(i);
       var nodeObj = layout.nodes[i];
-      if (nodeObj && nodeObj.attempts && num(nodeObj.attempts.active_races, 0) > 0) {
+      var nodeRaces = nodeObj && nodeObj.attempts ? num(nodeObj.attempts.active_races, 0) : 0;
+      if (nodeRaces > 0) {
         raceIndices.push(i);
+      }
+      if (sKey === "testing" || nodeRaces > 0) {
+        activePulseIndices.push(i);
       }
     }
 
@@ -1266,7 +1278,7 @@
     flushBatch(batches, 1);
     ctx.globalAlpha = 1;
 
-    // 3. Outer halo for active parallel races
+    // 3. Outer halo for active parallel races + synchronized expanding pulse ring on all active testing/racing nodes
     if (raceIndices.length) {
       ctx.strokeStyle = isDark ? "#60a5fa" : "#1d4ed8";
       ctx.lineWidth = Math.max(1, 1.8 / Math.max(zoom, 0.5));
@@ -1278,6 +1290,29 @@
         ctx.arc(rx, ry, rr, 0, TWO_PI);
       }
       ctx.stroke();
+    }
+    var pulsePhase = typeof view.pulsePhase === "number" && Number.isFinite(view.pulsePhase) ? view.pulsePhase : null;
+    if (pulsePhase !== null && activePulseIndices.length) {
+      var clampedP = ((pulsePhase % 1) + 1) % 1;
+      var pAlpha = (1 - clampedP) * (isDark ? 0.72 : 0.62);
+      if (pAlpha > 0.02) {
+        ctx.save();
+        ctx.strokeStyle = isDark ? "#60a5fa" : "#2563eb";
+        ctx.globalAlpha = pAlpha;
+        ctx.lineWidth = Math.max(1, 1.9 / Math.max(zoom, 0.5));
+        ctx.beginPath();
+        var expandPx = 2 + clampedP * 11;
+        for (var pi = 0; pi < activePulseIndices.length; pi++) {
+          var pIdx = activePulseIndices[pi];
+          var px = layout.xs[pIdx];
+          var py = layout.ys[pIdx];
+          var pr = layout.radii[pIdx] + expandPx;
+          ctx.moveTo(px + pr, py);
+          ctx.arc(px, py, pr, 0, TWO_PI);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     // 4. Crisp labels when zoomed in or node count is compact
@@ -1519,7 +1554,44 @@
    * 4. Lean Proof & Verification Tree Lens Renderer
    * ------------------------------------------------------------------------- */
 
+  function resolveLensApi(opts) {
+    if (opts && typeof opts.lensApi === "string" && opts.lensApi.trim()) {
+      return opts.lensApi.trim().replace(/\/+$/, "");
+    }
+    var rt = rootScope && rootScope.__EOS_RUNTIME__;
+    if (rt && typeof rt.lens_api === "string" && rt.lens_api.trim()) {
+      return rt.lens_api.trim().replace(/\/+$/, "");
+    }
+    return "/api/lens";
+  }
+
+  function leanCacheKey(opts) {
+    return resolveLensApi(opts) + "|lean-proof";
+  }
+
+  function prefersReducedMotion() {
+    try {
+      if (rootScope && typeof rootScope.matchMedia === "function") {
+        return Boolean(rootScope.matchMedia("(prefers-reduced-motion: reduce)").matches);
+      }
+    } catch (_err) {}
+    return false;
+  }
+
+  function isNodeLiveActive(node) {
+    if (!node || typeof node !== "object") return false;
+    if (node.loaded === false) return false;
+    if (normalizeState(node.state) === "testing") return true;
+    if (node.attempts && num(node.attempts.active_races, 0) > 0) return true;
+    if (num(node.active_races, 0) > 0) return true;
+    return false;
+  }
+
   function renderLeanPayload(container, payload, ctx) {
+    if (container && typeof container._cnsMlPulseCleanup === "function") {
+      container._cnsMlPulseCleanup();
+      container._cnsMlPulseCleanup = null;
+    }
     var doc = container.ownerDocument || (rootScope && rootScope.document);
     ensureStyles(doc);
     clearNode(container);
@@ -1527,6 +1599,7 @@
     var opts = ctx || {};
     var tr = makeTranslator(opts.t);
     var index = buildLeanIndex(payload);
+    var cacheKey = leanCacheKey(opts);
 
     var root = el(doc, "section", "cns-ml-root");
     root.setAttribute("data-cns-lens", "lean-proof");
@@ -1561,18 +1634,18 @@
       if (typeof opts.fetchLens === "function") {
         Promise.resolve(opts.fetchLens("lean-proof", nextQ, qs)).then(function (nextPayload) {
           if (nextPayload) {
-            _lensPayloadCache["lean-proof"] = nextPayload;
+            _lensPayloadCache[cacheKey] = nextPayload;
             renderLeanPayload(container, nextPayload, Object.assign({}, opts, { _activeQuery: nextQ }));
           }
         }).catch(function () {});
         return;
       }
       if (canReloadServer && typeof fetch === "function") {
-        var lensApi = opts.lensApi || "/api/lens";
+        var lensApi = resolveLensApi(opts);
         fetch(lensApi + "/lean-proof?" + qs, { credentials: "same-origin" })
           .then(function (res) { if (!res.ok) throw new Error("HTTP " + res.status); return res.json(); })
           .then(function (nextPayload) {
-            _lensPayloadCache["lean-proof"] = nextPayload;
+            _lensPayloadCache[cacheKey] = nextPayload;
             renderLeanPayload(container, nextPayload, Object.assign({}, opts, { _activeQuery: nextQ }));
           })
           .catch(function () {});
@@ -1659,10 +1732,19 @@
       var clCap = Math.min(index.clusters.length, 48);
       for (var ci = 0; ci < clCap; ci++) {
         (function (cl) {
-          var cBtn = el(doc, "button", "cns-ml-cluster-card" + (activeQuery.namespace === cl.cluster_id ? " is-active" : ""));
+          var isClusterLive = num(cl.testing, 0) > 0;
+          var cBtn = el(doc, "button", "cns-ml-cluster-card" + (activeQuery.namespace === cl.cluster_id ? " is-active" : "") + (isClusterLive ? " has-live" : ""));
           cBtn.type = "button";
           cBtn.setAttribute("data-cluster-id", sanitizeText(cl.cluster_id));
-          cBtn.appendChild(el(doc, "strong", "cns-ml-ltr", cl.label || cl.cluster_id));
+          if (isClusterLive) cBtn.setAttribute("data-live-active", "true");
+          var cHead = el(doc, "div", "cns-ml-cluster-head");
+          if (isClusterLive) {
+            var cLiveDot = el(doc, "span", "cns-ml-live-dot");
+            cLiveDot.setAttribute("aria-hidden", "true");
+            cHead.appendChild(cLiveDot);
+          }
+          cHead.appendChild(el(doc, "strong", "cns-ml-ltr", cl.label || cl.cluster_id));
+          cBtn.appendChild(cHead);
           var cMeta = el(doc, "div", "cns-ml-toolbar-group");
           cMeta.appendChild(el(doc, "span", "cns-ml-muted", tr("mission.lean.cluster_depths", { min: num(cl.depth_min, 0), max: num(cl.depth_max, 0) })));
           if (num(cl.epistemic_kernel, 0) > 0) {
@@ -1896,7 +1978,26 @@
       uiState.panY = (cssH - (minY + maxY) * uiState.zoom) / 2;
     }
 
-    function repaintCanvas() {
+    var pulseRafId = 0;
+    var pulseActive = false;
+
+    function hasLiveCanvasNodes() {
+      if (!activeLayout || !activeLayout.nodes) return false;
+      for (var i = 0; i < activeLayout.count; i++) {
+        if (isNodeLiveActive(activeLayout.nodes[i])) return true;
+      }
+      return false;
+    }
+
+    function stopPulseLoop() {
+      pulseActive = false;
+      if (pulseRafId && rootScope && typeof rootScope.cancelAnimationFrame === "function") {
+        rootScope.cancelAnimationFrame(pulseRafId);
+      }
+      pulseRafId = 0;
+    }
+
+    function repaintCanvas(pulsePhaseVal) {
       if (!ctx2d || !activeLayout) return;
       var dpr = Math.max(1, Math.min((rootScope && num(rootScope.devicePixelRatio, 1)) || 1, 3));
       var targetW = Math.round(cssW * dpr);
@@ -1908,6 +2009,9 @@
       } else if (typeof ctx2d.scale === "function") {
         ctx2d.scale(dpr, dpr);
       }
+      var effPhase = typeof pulsePhaseVal === "number"
+        ? pulsePhaseVal
+        : (pulseActive ? ((Date.now() % 1800) / 1800) : null);
       renderTreeToCanvas(
         ctx2d,
         activeLayout,
@@ -1918,6 +2022,7 @@
           zoom: uiState.zoom,
           panX: uiState.panX,
           panY: uiState.panY,
+          pulsePhase: effPhase,
           isDark: detectDarkTheme(),
           formatDepthHeader: function (depth, isMain) {
             return isMain
@@ -1930,6 +2035,52 @@
       );
     }
 
+    function syncPulseLoop() {
+      var canAnimate = Boolean(
+        ctx2d &&
+        rootScope &&
+        typeof rootScope.requestAnimationFrame === "function" &&
+        !prefersReducedMotion() &&
+        !(doc && doc.hidden) &&
+        hasLiveCanvasNodes()
+      );
+      if (!canAnimate) {
+        if (pulseActive) {
+          stopPulseLoop();
+          repaintCanvas(null);
+        }
+        return;
+      }
+      if (pulseActive) return;
+      pulseActive = true;
+      function tick() {
+        if (!pulseActive) return;
+        if ((doc && doc.hidden) || prefersReducedMotion() || !hasLiveCanvasNodes() || (canvas.isConnected === false)) {
+          stopPulseLoop();
+          if (canvas.isConnected !== false) repaintCanvas(null);
+          return;
+        }
+        repaintCanvas((Date.now() % 1800) / 1800);
+        pulseRafId = rootScope.requestAnimationFrame(tick);
+      }
+      pulseRafId = rootScope.requestAnimationFrame(tick);
+    }
+
+    function onPulseVisibilityChange() {
+      syncPulseLoop();
+    }
+    if (doc && typeof doc.addEventListener === "function") {
+      doc.addEventListener("visibilitychange", onPulseVisibilityChange);
+    }
+    if (container) {
+      container._cnsMlPulseCleanup = function () {
+        stopPulseLoop();
+        if (doc && typeof doc.removeEventListener === "function") {
+          doc.removeEventListener("visibilitychange", onPulseVisibilityChange);
+        }
+      };
+    }
+
     function renderAccessibleList(visNodes) {
       clearNode(accList);
       var cap = Math.min(visNodes.length, DEFAULT_ACCESSIBLE_LIST_CAP);
@@ -1940,9 +2091,17 @@
           btn.type = "button";
           btn.setAttribute("data-node-id", nid);
           var top = el(doc, "div", "cns-ml-toolbar-group");
-          var dot = el(doc, "span", "cns-ml-dot");
-          dot.style.backgroundColor = STATE_COLORS[node.loaded === false ? "not_loaded" : normalizeState(node.state)];
-          top.appendChild(dot);
+          var nodeIsLive = isNodeLiveActive(node);
+          if (nodeIsLive) {
+            var nLiveDot = el(doc, "span", "cns-ml-live-dot");
+            nLiveDot.setAttribute("aria-hidden", "true");
+            top.appendChild(nLiveDot);
+            btn.setAttribute("data-live-active", "true");
+          } else {
+            var dot = el(doc, "span", "cns-ml-dot");
+            dot.style.backgroundColor = STATE_COLORS[node.loaded === false ? "not_loaded" : normalizeState(node.state)];
+            top.appendChild(dot);
+          }
           top.appendChild(el(doc, "strong", "cns-ml-ltr", node.title || nid));
           btn.appendChild(top);
           var meta = el(doc, "div", "cns-ml-toolbar-group");
@@ -1998,6 +2157,7 @@
         ? tr("mission.lean.tree_showing_all", { shown: vis.length, total: index.nodes.length })
         : tr("mission.lean.tree_showing_slice", { shown: vis.length, total: index.nodes.length, depth: uiState.selectedDepth });
       repaintCanvas();
+      syncPulseLoop();
       renderAccessibleList(vis);
     }
 
@@ -2029,10 +2189,12 @@
     for (var j = 0; j < index.depthBins.length; j++) {
       (function (bIdx) {
         var bin = index.depthBins[bIdx];
-        var colBtn = el(doc, "button", "cns-ml-hist-col");
+        var isBinLive = num(bin.testing, 0) > 0;
+        var colBtn = el(doc, "button", "cns-ml-hist-col" + (isBinLive ? " has-live" : ""));
         colBtn.type = "button";
         colBtn.setAttribute("role", "option");
         colBtn.setAttribute("data-depth", String(bin.depth));
+        if (isBinLive) colBtn.setAttribute("data-live-active", "true");
         var stack = el(doc, "div", "cns-ml-hist-stack");
         var scaledPx = bin.total > 0 ? Math.max(6, Math.round((Math.sqrt(bin.total) / sqrtMax) * 96)) : 0;
         for (var m = 0; m < STATE_ORDER.length; m++) {
@@ -2047,7 +2209,14 @@
           }
         }
         colBtn.appendChild(stack);
-        colBtn.appendChild(el(doc, "span", "cns-ml-hist-lbl", String(bin.depth)));
+        var lblEl = el(doc, "span", "cns-ml-hist-lbl");
+        if (isBinLive) {
+          var dLiveDot = el(doc, "span", "cns-ml-live-dot");
+          dLiveDot.setAttribute("aria-hidden", "true");
+          lblEl.appendChild(dLiveDot);
+        }
+        lblEl.appendChild(doc.createTextNode(String(bin.depth)));
+        colBtn.appendChild(lblEl);
         colBtn.setAttribute("aria-label", tr("mission.lean.depth_range", { depth: bin.depth, count: bin.total }));
         colBtn.addEventListener("click", function () { setScrubberIdx(bIdx, true, false); });
         colBtn.addEventListener("keydown", function (ev) {
@@ -2223,12 +2392,13 @@
     if (opts.nodes && Array.isArray(opts.nodes)) {
       return renderLeanPayload(container, opts, opts);
     }
-    if (_lensPayloadCache["lean-proof"] && !opts.forceReload) {
-      return renderLeanPayload(container, _lensPayloadCache["lean-proof"], opts);
+    var cacheKey = leanCacheKey(opts);
+    if (_lensPayloadCache[cacheKey] && !opts.forceReload) {
+      return renderLeanPayload(container, _lensPayloadCache[cacheKey], opts);
     }
 
     var loader = typeof opts.fetchLens === "function" ? opts.fetchLens : null;
-    var lensApi = opts.lensApi || "/api/lens";
+    var lensApi = resolveLensApi(opts);
     if (!loader && typeof fetch !== "function") {
       return renderLeanPayload(container, { nodes: [], edges: [] }, opts);
     }
@@ -2247,7 +2417,7 @@
           });
 
     req.then(function (payload) {
-      _lensPayloadCache["lean-proof"] = payload;
+      _lensPayloadCache[cacheKey] = payload;
       renderLeanPayload(container, payload, opts);
     }).catch(function (err) {
       clearNode(container);

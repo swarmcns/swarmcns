@@ -244,6 +244,14 @@
     ".cns-ed-legend{display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:var(--text-secondary,#475569);align-items:center;}",
     ".cns-ed-legend-item{display:inline-flex;align-items:center;gap:5px;}",
     ".cns-ed-dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0;}",
+    ".cns-ed-live-dot{position:relative;display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent,#2563eb);flex-shrink:0;vertical-align:middle;}",
+    ".cns-ed-live-dot::after{content:'';position:absolute;inset:-3px;border-radius:50%;border:1.5px solid var(--accent,#2563eb);opacity:0;animation:cns-ed-live-pulse 1.8s ease-out infinite;}",
+    ".cns-ed-node-card.is-live{border-color:color-mix(in srgb,var(--accent,#2563eb) 48%,var(--border,#dce3ee));}",
+    ".cns-ed-live-title{display:flex;align-items:center;gap:6px;}",
+    ".cns-ed-live-ring{fill:none;stroke:var(--accent,#2563eb);stroke-width:1.6;transform-box:fill-box;transform-origin:center;animation:cns-ed-live-ring 1.8s ease-out infinite;}",
+    "@keyframes cns-ed-live-pulse{0%{transform:scale(0.6);opacity:0.85;}100%{transform:scale(1.85);opacity:0;}}",
+    "@keyframes cns-ed-live-ring{0%{transform:scale(0.85);opacity:0.85;}100%{transform:scale(2.15);opacity:0;}}",
+    "@media (prefers-reduced-motion:reduce){.cns-ed-live-dot::after,.cns-ed-live-ring{animation:none;opacity:0;}}",
     ".cns-ed-split{display:grid;grid-template-columns:minmax(0,2fr) minmax(250px,1fr);gap:12px;align-items:start;}",
     "@media (max-width:860px){.cns-ed-split{grid-template-columns:1fr;}}",
     ".cns-ed-tree-wrap{overflow-x:auto;scroll-behavior:smooth;padding:4px 0;}",
@@ -518,10 +526,34 @@
     if (ctx && typeof ctx.lensApi === "string" && ctx.lensApi.trim()) {
       return ctx.lensApi.replace(/\/+$/, "") + "/" + encodeURIComponent(lensId);
     }
+    var bootRt = rootScope && rootScope.__EOS_RUNTIME__;
+    if (bootRt && typeof bootRt.lens_api === "string" && bootRt.lens_api.trim()) {
+      return bootRt.lens_api.replace(/\/+$/, "") + "/" + encodeURIComponent(lensId);
+    }
     if (rootScope && rootScope.RUNTIME && typeof rootScope.RUNTIME.lens_api === "string" && rootScope.RUNTIME.lens_api.trim()) {
       return rootScope.RUNTIME.lens_api.replace(/\/+$/, "") + "/" + encodeURIComponent(lensId);
     }
     return "/api/lens/" + encodeURIComponent(lensId);
+  }
+
+  function isTrialNodeLive(node) {
+    if (!node || typeof node !== "object") return false;
+    var st = sanitizeText(node.state || "").trim().toLowerCase();
+    if (st === "testing") return true;
+    if (node.attempts && finiteNum(node.attempts.active_races) > 0) return true;
+    if (finiteNum(node.active_races) > 0) return true;
+    return false;
+  }
+
+  function isArgumentNodeLive(node) {
+    if (!node || typeof node !== "object") return false;
+    if (isTrialNodeLive(node)) return true;
+    var nMeta = node.meta && typeof node.meta === "object" ? node.meta : {};
+    var derived = sanitizeText(nMeta.derived_state || "").trim().toLowerCase();
+    var kindStr = sanitizeText(nMeta.kind || "").trim().toLowerCase();
+    if (derived === "testing") return true;
+    if (derived === "open" && (kindStr === "question" || kindStr === "decision")) return true;
+    return false;
   }
 
   function renderAsyncShell(container, ctx, lensId, loadingKey, errorKey, retryKey, renderBodyFn) {
@@ -1229,6 +1261,15 @@
       for (var pk = 0; pk < pKeys.length; pk++) {
         (function (entry) {
           var colStr = OUTCOME_COLORS[entry.item.outcome] || "var(--accent, #2563eb)";
+          if (isTrialNodeLive(entry.item.node)) {
+            svg.appendChild(svgEl(doc, "circle", {
+              cx: entry.x.toFixed(1),
+              cy: entry.y.toFixed(1),
+              r: "7",
+              "class": "cns-ed-live-ring",
+              "aria-hidden": "true"
+            }));
+          }
           var nodeDot = svgEl(doc, "circle", {
             cx: entry.x.toFixed(1),
             cy: entry.y.toFixed(1),
@@ -1259,12 +1300,21 @@
         var groupItems = waveMap[wkVal];
         for (var gi = 0; gi < groupItems.length; gi++) {
           (function (item) {
-            var btn = el(doc, "button", "cns-ed-node-card");
+            var isTrialLive = isTrialNodeLive(item.node);
+            var btn = el(doc, "button", "cns-ed-node-card" + (isTrialLive ? " is-live" : ""));
             btn.type = "button";
             btn.setAttribute("data-node-id", item.id);
             btn.setAttribute("data-outcome", item.outcome);
+            if (isTrialLive) btn.setAttribute("data-live-active", "true");
             btn.classList.toggle("is-selected", item.id === state.selectedId);
-            btn.appendChild(el(doc, "div", "cns-ed-node-title", item.node.title || item.id));
+            var titleWrap = el(doc, "div", isTrialLive ? "cns-ed-node-title cns-ed-live-title" : "cns-ed-node-title");
+            if (isTrialLive) {
+              var tLiveDot = el(doc, "span", "cns-ed-live-dot");
+              tLiveDot.setAttribute("aria-hidden", "true");
+              titleWrap.appendChild(tLiveDot);
+            }
+            titleWrap.appendChild(doc.createTextNode(sanitizeText(item.node.title || item.id)));
+            btn.appendChild(titleWrap);
             var mRow = el(doc, "div", "cns-ed-meta");
             mRow.appendChild(el(doc, "span", "cns-ed-badge cns-ed-badge-" + item.outcome, localize(tFn, "mission.exp.outcome_" + item.outcome)));
             if (item.metric.delta !== null) {
@@ -1678,6 +1728,15 @@
         (function (idStr, entry) {
           var st = sanitizeText(entry.node.state || "ready");
           var isSel = idStr === state.selectedId;
+          if (isArgumentNodeLive(entry.node)) {
+            svg.appendChild(svgEl(doc, "circle", {
+              cx: entry.x.toFixed(1),
+              cy: entry.y.toFixed(1),
+              r: "7.5",
+              "class": "cns-ed-live-ring",
+              "aria-hidden": "true"
+            }));
+          }
           var dot = svgEl(doc, "circle", {
             cx: entry.x.toFixed(1),
             cy: entry.y.toFixed(1),
@@ -1725,12 +1784,21 @@
         for (var ln = 0; ln < laneNodes.length; ln++) {
           (function (nObj) {
             var idStr = sanitizeText(nObj.node_id || nObj.id || "");
-            var btn = el(doc, "button", "cns-ed-node-card");
+            var isArgLive = isArgumentNodeLive(nObj);
+            var btn = el(doc, "button", "cns-ed-node-card" + (isArgLive ? " is-live" : ""));
             btn.type = "button";
             btn.setAttribute("data-node-id", idStr);
             btn.setAttribute("data-state", sanitizeText(nObj.state || "ready"));
+            if (isArgLive) btn.setAttribute("data-live-active", "true");
             btn.classList.toggle("is-selected", idStr === state.selectedId);
-            btn.appendChild(el(doc, "div", "cns-ed-node-title", nObj.title || idStr));
+            var argTitleWrap = el(doc, "div", isArgLive ? "cns-ed-node-title cns-ed-live-title" : "cns-ed-node-title");
+            if (isArgLive) {
+              var aLiveDot = el(doc, "span", "cns-ed-live-dot");
+              aLiveDot.setAttribute("aria-hidden", "true");
+              argTitleWrap.appendChild(aLiveDot);
+            }
+            argTitleWrap.appendChild(doc.createTextNode(sanitizeText(nObj.title || idStr)));
+            btn.appendChild(argTitleWrap);
             var metaRow = el(doc, "div", "cns-ed-meta");
             metaRow.appendChild(makeEpistemicBadge(doc, tFn, nObj.epistemic_mark || "claim"));
             var nMeta = nObj.meta && typeof nObj.meta === "object" ? nObj.meta : {};
@@ -1837,6 +1905,102 @@
     var feedHead = el(doc, "div", "cns-ed-section-head");
     feedHead.appendChild(el(doc, "h3", "cns-ed-section-title", localize(tFn, "mission.dialectic.feed_title")));
 
+    var canFetchFeed = Boolean((ctx && typeof ctx.fetchLens === "function") || typeof fetch === "function");
+    var serverFeedPaginated = Boolean(
+      feedMetaPag &&
+      typeof feedMetaPag === "object" &&
+      (state.feedHasMore || (finiteNum(feedMetaPag.total_filtered) || 0) > feedEntries.length)
+    );
+    var feedReqSeq = 0;
+
+    function normalizeFeedItem(nf, idxFallback) {
+      var obj = nf || {};
+      var nId = sanitizeText(obj.id || obj.node_id || ("feed-item-" + idxFallback));
+      var nAct = sanitizeText(obj.act || obj.kind || "finding").trim().toLowerCase();
+      if (REASONING_ACTS.indexOf(nAct) === -1) nAct = "finding";
+      return {
+        id: nId,
+        act: nAct,
+        title: sanitizeText(obj.title || nId),
+        body: sanitizeText(obj.body || obj.summary || ""),
+        author: sanitizeText(obj.author || ""),
+        created_at: sanitizeText(obj.created_at || obj.updated_at || ""),
+        seq: finiteNum(obj.seq) || idxFallback,
+        epistemic_mark: sanitizeText(obj.epistemic_mark || "claim").toLowerCase(),
+        stance: sanitizeText(obj.stance || "").toLowerCase(),
+        cites: Array.isArray(obj.cites) ? obj.cites.map(sanitizeText).filter(Boolean) : [],
+        cited_by_count: finiteNum(obj.cited_by_count) || 0,
+        replies: Array.isArray(obj.replies) ? obj.replies : [],
+        epic: sanitizeText(obj.epic || ""),
+        card_id: sanitizeText(obj.card_id || ""),
+        decision_id: sanitizeText(obj.decision_id || ""),
+        href: sanitizeText(obj.href || "")
+      };
+    }
+
+    function requestFeedPage(offsetVal, replaceAll) {
+      if (!canFetchFeed) return Promise.resolve();
+      var reqId = ++feedReqSeq;
+      var lim = (feedMetaPag && finiteNum(feedMetaPag.limit)) || 80;
+      var qs = "limit=" + encodeURIComponent(String(lim)) +
+        "&offset=" + encodeURIComponent(String(offsetVal)) +
+        "&sort=" + encodeURIComponent(state.sortMode) +
+        (state.actFilter && state.actFilter !== "all" ? "&act=" + encodeURIComponent(state.actFilter) : "");
+      state.feedLoadingMore = true;
+      renderLoadMoreBtn();
+      var req = (ctx && typeof ctx.fetchLens === "function")
+        ? Promise.resolve(ctx.fetchLens(DIALECTIC_LENS_ID, { limit: lim, offset: offsetVal, act: state.actFilter, sort: state.sortMode }, qs))
+        : fetch(resolveLensApiUrl(ctx, DIALECTIC_LENS_ID) + "?" + qs, { credentials: "same-origin" }).then(function (res) {
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return res.json();
+          });
+      return req.then(function (nextPayload) {
+        if (reqId !== feedReqSeq) return;
+        state.feedLoadingMore = false;
+        var nextArr = nextPayload && Array.isArray(nextPayload.feed) ? nextPayload.feed : [];
+        if (replaceAll) {
+          feedEntries = [];
+          var seenReset = {};
+          for (var ri = 0; ri < nextArr.length; ri++) {
+            var itemR = normalizeFeedItem(nextArr[ri], ri);
+            if (seenReset[itemR.id]) continue;
+            seenReset[itemR.id] = true;
+            feedEntries.push(itemR);
+          }
+          state.feedOffset = nextArr.length;
+        } else {
+          var seenIds = {};
+          for (var s = 0; s < feedEntries.length; s++) seenIds[feedEntries[s].id] = true;
+          for (var ni = 0; ni < nextArr.length; ni++) {
+            var itemM = normalizeFeedItem(nextArr[ni], state.feedOffset + ni);
+            if (seenIds[itemM.id]) continue;
+            seenIds[itemM.id] = true;
+            feedEntries.push(itemM);
+          }
+          state.feedOffset += nextArr.length;
+        }
+        var nPag = nextPayload && nextPayload.feed_pagination;
+        if (nPag && typeof nPag === "object") {
+          state.feedHasMore = Boolean(nPag.has_more);
+          state.feedTotal = finiteNum(nPag.total_filtered) !== null ? finiteNum(nPag.total_filtered) : state.feedTotal;
+        } else {
+          state.feedHasMore = false;
+          if (replaceAll) state.feedTotal = feedEntries.length;
+        }
+        drawFeed();
+        renderLoadMoreBtn();
+      }).catch(function () {
+        if (reqId !== feedReqSeq) return;
+        state.feedLoadingMore = false;
+        renderLoadMoreBtn();
+      });
+    }
+
+    function reloadFeedFromServer() {
+      state.feedOffset = 0;
+      return requestFeedPage(0, true);
+    }
+
     var sortBtn = el(doc, "button", "cns-ed-btn", localize(tFn, "mission.dialectic.feed_sort_label") + ": " + localize(tFn, "mission.dialectic.feed_sort_newest"));
     sortBtn.type = "button";
     sortBtn.setAttribute("data-feed-sort", state.sortMode);
@@ -1847,7 +2011,11 @@
         tFn,
         state.sortMode === "newest" ? "mission.dialectic.feed_sort_newest" : "mission.dialectic.feed_sort_cited"
       );
-      drawFeed();
+      if (serverFeedPaginated && canFetchFeed) {
+        reloadFeedFromServer();
+      } else {
+        drawFeed();
+      }
     });
     feedHead.appendChild(sortBtn);
     feedSec.appendChild(feedHead);
@@ -1871,7 +2039,11 @@
           for (var x = 0; x < actBtns.length; x++) {
             actBtns[x].btn.setAttribute("aria-pressed", actBtns[x].key === actKey ? "true" : "false");
           }
-          drawFeed();
+          if (serverFeedPaginated && canFetchFeed) {
+            reloadFeedFromServer();
+          } else {
+            drawFeed();
+          }
         });
         actBtns.push({ key: actKey, btn: btn });
         actBar.appendChild(btn);
@@ -1887,65 +2059,7 @@
 
     function loadMoreFeed() {
       if (state.feedLoadingMore || !state.feedHasMore) return;
-      state.feedLoadingMore = true;
-      renderLoadMoreBtn();
-      var lim = (feedMetaPag && finiteNum(feedMetaPag.limit)) || 80;
-      var qs = "limit=" + encodeURIComponent(String(lim)) +
-        "&offset=" + encodeURIComponent(String(state.feedOffset)) +
-        "&sort=" + encodeURIComponent(state.sortMode) +
-        (state.actFilter && state.actFilter !== "all" ? "&act=" + encodeURIComponent(state.actFilter) : "");
-      var req = (ctx && typeof ctx.fetchLens === "function")
-        ? Promise.resolve(ctx.fetchLens(DIALECTIC_LENS_ID, { limit: lim, offset: state.feedOffset, act: state.actFilter, sort: state.sortMode }, qs))
-        : (typeof fetch === "function"
-            ? fetch(resolveLensApiUrl(ctx, DIALECTIC_LENS_ID) + "?" + qs, { credentials: "same-origin" }).then(function (res) {
-                if (!res.ok) throw new Error("HTTP " + res.status);
-                return res.json();
-              })
-            : Promise.reject(new Error("fetch_unavailable")));
-      req.then(function (nextPayload) {
-        state.feedLoadingMore = false;
-        var nextArr = nextPayload && Array.isArray(nextPayload.feed) ? nextPayload.feed : [];
-        var seenIds = {};
-        for (var s = 0; s < feedEntries.length; s++) seenIds[feedEntries[s].id] = true;
-        for (var ni = 0; ni < nextArr.length; ni++) {
-          var nf = nextArr[ni] || {};
-          var nId = sanitizeText(nf.id || nf.node_id || ("feed-more-" + state.feedOffset + "-" + ni));
-          if (seenIds[nId]) continue;
-          seenIds[nId] = true;
-          var nAct = sanitizeText(nf.act || nf.kind || "finding").trim().toLowerCase();
-          if (REASONING_ACTS.indexOf(nAct) === -1) nAct = "finding";
-          feedEntries.push({
-            id: nId,
-            act: nAct,
-            title: sanitizeText(nf.title || nId),
-            body: sanitizeText(nf.body || nf.summary || ""),
-            author: sanitizeText(nf.author || ""),
-            created_at: sanitizeText(nf.created_at || nf.updated_at || ""),
-            seq: finiteNum(nf.seq) || feedEntries.length,
-            epistemic_mark: sanitizeText(nf.epistemic_mark || "claim").toLowerCase(),
-            stance: sanitizeText(nf.stance || "").toLowerCase(),
-            cites: Array.isArray(nf.cites) ? nf.cites.map(sanitizeText).filter(Boolean) : [],
-            cited_by_count: finiteNum(nf.cited_by_count) || 0,
-            replies: Array.isArray(nf.replies) ? nf.replies : [],
-            epic: sanitizeText(nf.epic || ""),
-            card_id: sanitizeText(nf.card_id || ""),
-            decision_id: sanitizeText(nf.decision_id || ""),
-            href: sanitizeText(nf.href || "")
-          });
-        }
-        state.feedOffset += nextArr.length;
-        var nPag = nextPayload && nextPayload.feed_pagination;
-        if (nPag && typeof nPag === "object") {
-          state.feedHasMore = Boolean(nPag.has_more);
-          state.feedTotal = finiteNum(nPag.total_filtered) || state.feedTotal;
-        } else {
-          state.feedHasMore = false;
-        }
-        drawFeed();
-      }).catch(function () {
-        state.feedLoadingMore = false;
-        renderLoadMoreBtn();
-      });
+      return requestFeedPage(state.feedOffset, false);
     }
 
     function renderLoadMoreBtn() {

@@ -903,3 +903,158 @@ def test_async_fetch_error_and_retry_flow() -> None:
     assert res["calls"] == 2
     assert res["hadError"] is True
     assert res["recovered"] is True
+
+
+def test_dialectic_server_pagination_reloads_offset_zero_and_live_pulsing() -> None:
+    initial_payload = {
+        "lens_id": "reasoning-dialectic",
+        "nodes": [
+            {
+                "node_id": "theory:question/E/Q1",
+                "title": "Open live question",
+                "state": "testing",
+                "epistemic_mark": "claim",
+                "meta": {"kind": "question", "derived_state": "open"},
+            },
+            {
+                "node_id": "theory:decision/E/D1",
+                "title": "Resolved decision",
+                "state": "solved",
+                "epistemic_mark": "roundtrip",
+                "meta": {"kind": "decision", "derived_state": "closed"},
+            },
+        ],
+        "edges": [],
+        "feed": [
+            {
+                "id": "p-page1-only",
+                "act": "finding",
+                "title": "Page 1 finding",
+                "created_at": "2026-12-27T09:00:00Z",
+                "epistemic_mark": "claim",
+                "cited_by_count": 1,
+            }
+        ],
+        "feed_pagination": {
+            "limit": 1,
+            "offset": 0,
+            "total_filtered": 2,
+            "has_more": True,
+        },
+    }
+    res = _run_node(
+        f"""
+        {_MOCK_DOM_PREAMBLE}
+        const mod = require({json.dumps(str(LENS_JS))});
+        const doc = makeDoc("ltr");
+        const container = doc.createElement("div");
+        const requests = [];
+        const fetchLens = (_lid, params, qs) => {{
+          requests.push({{ params, qs }});
+          if (params.act === "refutation") {{
+            return Promise.resolve({{
+              feed: [{{
+                id: "p-offpage-ref",
+                act: "refutation",
+                title: "Off-page refutation",
+                "created_at": "2026-12-26T09:00:00Z",
+                epistemic_mark: "kernel",
+                cited_by_count: 9,
+              }}],
+              feed_pagination: {{ limit: 1, offset: 0, total_filtered: 1, has_more: false }},
+            }});
+          }}
+          return Promise.resolve({{
+            feed: [{{
+              id: "p-most-cited-p1",
+              act: "lemma",
+              title: "Most cited lemma",
+              created_at: "2026-12-25T09:00:00Z",
+              epistemic_mark: "kernel",
+              cited_by_count: 15,
+            }}],
+            feed_pagination: {{ limit: 1, offset: 0, total_filtered: 2, has_more: true }},
+          }});
+        }};
+        mod.renderDialecticalLens(container, {{
+          lensData: {json.dumps(initial_payload)},
+          fetchLens,
+        }});
+        (async () => {{
+          // Click Sort -> must reload offset=0 with sort=most_cited
+          container.querySelector((n) => n.getAttribute("data-feed-sort") !== null).click();
+          await new Promise((r) => setTimeout(r, 15));
+          const afterSortIds = container.querySelectorAll((n) => hasClass(n, "cns-ed-feed-card")).map((n) => n.getAttribute("data-feed-id"));
+
+          // Click act filter "refutation" -> must reload offset=0 with act=refutation
+          container.querySelector((n) => n.getAttribute("data-act-filter") === "refutation").click();
+          await new Promise((r) => setTimeout(r, 15));
+          const afterActIds = container.querySelectorAll((n) => hasClass(n, "cns-ed-feed-card")).map((n) => n.getAttribute("data-feed-id"));
+
+          // Check live pulsing rings & cards
+          const liveRings = container.querySelectorAll((n) => hasClass(n, "cns-ed-live-ring")).length;
+          const liveCards = container.querySelectorAll((n) => n.getAttribute("data-live-active") === "true").length;
+
+          // Experiments live trial pulsing
+          const expHost = doc.createElement("div");
+          mod.renderExperimentsLens(expHost, {{
+            lensData: {{
+              nodes: [
+                {{ node_id: "exp:run", title: "Live trial", state: "testing", metric: {{ candidate_value: 2.0, wave: 0 }} }},
+                {{ node_id: "exp:done", title: "Done trial", state: "solved", metric: {{ candidate_value: 1.0, keep_decision: "keep", wave: 1 }} }},
+              ],
+            }},
+          }});
+          const expLiveRings = expHost.querySelectorAll((n) => hasClass(n, "cns-ed-live-ring")).length;
+          const expLiveCards = expHost.querySelectorAll((n) => n.getAttribute("data-live-active") === "true").length;
+
+          console.log(JSON.stringify({{
+            requests,
+            afterSortIds,
+            afterActIds,
+            liveRings,
+            liveCards,
+            expLiveRings,
+            expLiveCards,
+          }}));
+        }})();
+        """
+    )
+    assert res["requests"][0]["params"]["offset"] == 0
+    assert res["requests"][0]["params"]["sort"] == "most_cited"
+    assert res["afterSortIds"] == ["p-most-cited-p1"]
+    assert res["requests"][1]["params"]["offset"] == 0
+    assert res["requests"][1]["params"]["act"] == "refutation"
+    assert res["afterActIds"] == ["p-offpage-ref"]
+    assert res["liveRings"] == 1
+    assert res["liveCards"] == 1
+    assert res["expLiveRings"] == 1
+    assert res["expLiveCards"] == 1
+
+
+def test_multirepo_eos_runtime_lens_api_fallback() -> None:
+    res = _run_node(
+        f"""
+        {_MOCK_DOM_PREAMBLE}
+        const fs = require("fs");
+        const vm = require("vm");
+        const urls = [];
+        const sandbox = {{
+          window: {{ __EOS_RUNTIME__: {{ lens_api: "/r/demo-repo/api/lens" }} }},
+          fetch: (url) => {{
+            urls.push(url);
+            return Promise.resolve({{ ok: true, json: () => Promise.resolve({{ nodes: [], edges: [] }}) }});
+          }},
+          console,
+          Promise,
+          setTimeout,
+          module: {{ exports: {{}} }},
+        }};
+        sandbox.globalThis = sandbox.window;
+        vm.runInNewContext(fs.readFileSync({json.dumps(str(LENS_JS))}, "utf8"), sandbox);
+        const doc = makeDoc("ltr");
+        sandbox.module.exports.renderDialecticalLens(doc.createElement("div"), {{}});
+        setTimeout(() => console.log(JSON.stringify({{ urls }})), 15);
+        """
+    )
+    assert res["urls"] == ["/r/demo-repo/api/lens/reasoning-dialectic"]

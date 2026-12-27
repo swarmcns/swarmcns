@@ -141,6 +141,11 @@
     ".cns-lens-legend{display:flex;flex-wrap:wrap;gap:10px;font-size:11px;color:var(--text-secondary,#52627a);margin-top:6px;}",
     ".cns-lens-legend-item{display:inline-flex;align-items:center;gap:4px;}",
     ".cns-lens-dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0;}",
+    ".cns-lens-live-dot{position:relative;display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent,#2563eb);flex-shrink:0;vertical-align:middle;}",
+    ".cns-lens-live-dot::after{content:'';position:absolute;inset:-3px;border-radius:50%;border:1.5px solid var(--accent,#2563eb);opacity:0;animation:cns-lens-live-pulse 1.8s ease-out infinite;}",
+    ".cns-lens-hist-col.has-live .cns-lens-hist-lbl{display:inline-flex;align-items:center;gap:2px;font-weight:700;color:var(--accent,#2563eb);}",
+    "@keyframes cns-lens-live-pulse{0%{transform:scale(0.6);opacity:0.85;}100%{transform:scale(1.85);opacity:0;}}",
+    "@media (prefers-reduced-motion:reduce){.cns-lens-live-dot::after{animation:none;opacity:0;}}",
     ".cns-lens-tree-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;}",
     ".cns-lens-tree-canvas{width:100%;height:340px;display:block;border:1px solid var(--border,#d8e0eb);border-radius:8px;background:var(--bg-elevated,var(--surface-alt,#f6f8fb));cursor:grab;touch-action:none;}",
     ".cns-lens-tree-canvas:active{cursor:grabbing;}",
@@ -485,9 +490,11 @@
     for (var j = 0; j < bins.length; j++) {
       (function (idx) {
         var bin = bins[idx] || {};
-        var colBtn = el(doc, "button", "cns-lens-hist-col");
+        var isBinLive = Math.max(0, num(bin.testing, 0)) > 0;
+        var colBtn = el(doc, "button", "cns-lens-hist-col" + (isBinLive ? " has-live" : ""));
         colBtn.type = "button";
         colBtn.setAttribute("role", "option");
+        if (isBinLive) colBtn.setAttribute("data-live-active", "true");
         var stack = el(doc, "div", "cns-lens-hist-stack");
         var totalBin = 0;
         for (var k = 0; k < STATE_ORDER.length; k++) totalBin += Math.max(0, num(bin[STATE_ORDER[k]], 0));
@@ -505,7 +512,14 @@
           }
         }
         colBtn.appendChild(stack);
-        colBtn.appendChild(el(doc, "span", "cns-lens-hist-lbl", bin.depth !== undefined ? bin.depth : idx));
+        var histLbl = el(doc, "span", "cns-lens-hist-lbl");
+        if (isBinLive) {
+          var hLiveDot = el(doc, "span", "cns-lens-live-dot");
+          hLiveDot.setAttribute("aria-hidden", "true");
+          histLbl.appendChild(hLiveDot);
+        }
+        histLbl.appendChild(doc.createTextNode(sanitizeText(bin.depth !== undefined ? bin.depth : idx)));
+        colBtn.appendChild(histLbl);
         colBtn.setAttribute("aria-label", lbl(opts, "depth_label") + " " + sanitizeText(bin.depth !== undefined ? bin.depth : idx) + " (" + totalBin + ")");
         colBtn.addEventListener("click", function () { updateActive(idx, true); });
         colBtn.addEventListener("keydown", function (ev) {
@@ -735,7 +749,45 @@
       c.fill();
     }
 
-    function paint() {
+    function isWidgetNodeLive(node) {
+      if (!node || typeof node !== "object") return false;
+      if (sanitizeText(node.state || "").toLowerCase() === "testing") return true;
+      if (num(node.active_races, 0) > 0) return true;
+      if (node.attempts && num(node.attempts.active_races, 0) > 0) return true;
+      return false;
+    }
+
+    function prefersReducedMotionWidget() {
+      try {
+        if (rootScope && typeof rootScope.matchMedia === "function") {
+          return Boolean(rootScope.matchMedia("(prefers-reduced-motion: reduce)").matches);
+        }
+      } catch (_err) {}
+      return false;
+    }
+
+    var pulseRafId = 0;
+    var pulseRunning = false;
+
+    function collectActiveIds() {
+      var out = [];
+      var keys = Object.keys(layout.positions);
+      for (var k = 0; k < keys.length; k++) {
+        if (isWidgetNodeLive(layout.positions[keys[k]].node)) out.push(keys[k]);
+      }
+      return out;
+    }
+    var activeLiveIds = collectActiveIds();
+
+    function stopPulse() {
+      pulseRunning = false;
+      if (pulseRafId && rootScope && typeof rootScope.cancelAnimationFrame === "function") {
+        rootScope.cancelAnimationFrame(pulseRafId);
+      }
+      pulseRafId = 0;
+    }
+
+    function paint(pulsePhaseVal) {
       if (!ctx) return;
       var dpr = (rootScope && Number(rootScope.devicePixelRatio)) || 1;
       dpr = Math.max(1, Math.min(dpr, 3));
@@ -831,6 +883,28 @@
 
       // Draw nodes & labels
       var posKeys = Object.keys(layout.positions);
+      var effPulse = typeof pulsePhaseVal === "number" && Number.isFinite(pulsePhaseVal)
+        ? ((pulsePhaseVal % 1) + 1) % 1
+        : null;
+      if (effPulse !== null && activeLiveIds.length) {
+        var ringAlpha = (1 - effPulse) * (isDark ? 0.72 : 0.62);
+        if (ringAlpha > 0.02) {
+          ctx.save();
+          ctx.strokeStyle = isDark ? "#60a5fa" : "#2563eb";
+          ctx.globalAlpha = ringAlpha;
+          ctx.lineWidth = Math.max(1, 1.9 / Math.max(view.zoom, 0.5));
+          ctx.beginPath();
+          var expandR = nodeRadius + 2 + effPulse * 11;
+          for (var al = 0; al < activeLiveIds.length; al++) {
+            var livePos = layout.positions[activeLiveIds[al]];
+            if (!livePos) continue;
+            ctx.moveTo(livePos.x + expandR, livePos.y);
+            ctx.arc(livePos.x, livePos.y, expandR, 0, Math.PI * 2);
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
       for (var p = 0; p < posKeys.length; p++) {
         var pid = posKeys[p];
         var item = layout.positions[pid];
@@ -901,7 +975,41 @@
       wrap.appendChild(canvas);
       measureCanvasSize();
       fitView();
-      paint();
+      paint(null);
+
+      function syncWidgetPulse() {
+        var canPulse = Boolean(
+          activeLiveIds.length > 0 &&
+          rootScope &&
+          typeof rootScope.requestAnimationFrame === "function" &&
+          !prefersReducedMotionWidget() &&
+          !(doc && doc.hidden)
+        );
+        if (!canPulse) {
+          if (pulseRunning) {
+            stopPulse();
+            paint(null);
+          }
+          return;
+        }
+        if (pulseRunning) return;
+        pulseRunning = true;
+        function tick() {
+          if (!pulseRunning) return;
+          if ((doc && doc.hidden) || prefersReducedMotionWidget() || canvas.isConnected === false) {
+            stopPulse();
+            if (canvas.isConnected !== false) paint(null);
+            return;
+          }
+          paint((Date.now() % 1800) / 1800);
+          pulseRafId = rootScope.requestAnimationFrame(tick);
+        }
+        pulseRafId = rootScope.requestAnimationFrame(tick);
+      }
+      if (doc && typeof doc.addEventListener === "function") {
+        doc.addEventListener("visibilitychange", syncWidgetPulse);
+      }
+      syncWidgetPulse();
 
       zInBtn.addEventListener("click", function () { zoomBy(1.25); });
       zOutBtn.addEventListener("click", function () { zoomBy(0.8); });
@@ -990,9 +1098,16 @@
         var btn = el(doc, "button", "cns-lens-node-btn");
         btn.type = "button";
         var topRow = el(doc, "div", "cns-lens-feed-meta");
-        var dot = el(doc, "span", "cns-lens-dot");
-        dot.style.backgroundColor = STATE_COLORS[sanitizeText(node.state || "ready")] || "#64748b";
-        topRow.appendChild(dot);
+        if (isWidgetNodeLive(node)) {
+          var liveDot = el(doc, "span", "cns-lens-live-dot");
+          liveDot.setAttribute("aria-hidden", "true");
+          topRow.appendChild(liveDot);
+          btn.setAttribute("data-live-active", "true");
+        } else {
+          var dot = el(doc, "span", "cns-lens-dot");
+          dot.style.backgroundColor = STATE_COLORS[sanitizeText(node.state || "ready")] || "#64748b";
+          topRow.appendChild(dot);
+        }
         topRow.appendChild(el(doc, "strong", "", node.title || node.node_id || "node"));
         if (node.race_count && num(node.race_count, 0) > 1) {
           topRow.appendChild(el(doc, "span", "cns-lens-badge", lbl(opts, "race_prefix") + ":" + num(node.race_count, 0)));

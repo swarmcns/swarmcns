@@ -3037,7 +3037,7 @@ assert.strictEqual(mod.isChatFabHidden(), false);
 assert.strictEqual(store.has("cns_chat_fab_hidden"), false);
 assert.strictEqual(chatFabWrap.hidden, false);
 assert.strictEqual(chatFabBtn.hidden, false);
-assert.strictEqual(chatToggleBtn.getAttribute("aria-expanded"), "false");
+assert.strictEqual(chatFabBtn.getAttribute("aria-expanded"), "false");
 
 mod.setChatFabHidden(true);
 assert.strictEqual(store.get("cns_chat_fab_hidden"), "1");

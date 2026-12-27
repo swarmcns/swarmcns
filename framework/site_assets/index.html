@@ -150,13 +150,23 @@
           </div>
           <div class="topbar-group topbar-group-utility">
             <button id="alertsToggleBtn" type="button" class="btn btn-quiet" hidden data-i18n="topbar.alerts" data-i18n-title="topbar.alerts_title" title="Enable or disable browser desktop notifications">🔔 Alerts</button>
-            <button id="chatToggleBtn" type="button" class="btn btn-quiet" aria-controls="chatDrawer" aria-expanded="false" data-i18n="topbar.cns_chat" data-i18n-title="topbar.cns_chat_title" title="Open the SwarmCNS Assistant chat drawer grounded in live repository state">SwarmCNS Chat</button>
             <button id="settingsBtn" type="button" class="btn btn-quiet" data-i18n="topbar.settings" data-i18n-title="topbar.settings_title" title="Configure privacy posture, language, SwarmCNS Assistant provider/model, and local Dashboard preferences">Settings</button>
-            <label id="autoRefreshWrap" class="auto-refresh-toggle" data-i18n-title="topbar.auto_refresh_title" title="Automatically update live SwarmCNS state and Board &amp; Presence without full-page reloads" hidden>
-              <input id="autoRefreshChk" type="checkbox" checked>
-              <span data-i18n="topbar.auto_refresh">Auto-Refresh</span>
-            </label>
-            <button id="refreshBtn" type="button" class="btn btn-quiet" data-i18n="topbar.refresh" data-i18n-title="topbar.refresh_title" title="Re-scan repository files and reload live SwarmCNS state now" hidden>Refresh</button>
+            <div id="refreshSplitWrap" class="refresh-split-wrap" hidden>
+              <div class="refresh-split-group">
+                <button id="refreshBtn" type="button" class="btn btn-quiet refresh-split-main" data-i18n-title="topbar.refresh_title" title="Re-scan repository files and reload live SwarmCNS state now" hidden>
+                  <span class="refresh-live-dot" id="refreshLiveDot" aria-hidden="true"></span>
+                  <span aria-hidden="true">↻</span>
+                  <span data-i18n="topbar.refresh">Refresh</span>
+                </button>
+                <button id="refreshMenuBtn" type="button" class="btn btn-quiet refresh-split-caret" aria-haspopup="menu" aria-expanded="false" aria-controls="refreshDropdown" data-i18n-aria-label="topbar.refresh_options_aria" aria-label="Refresh options" data-i18n-title="topbar.auto_refresh_title" title="Automatically update live SwarmCNS state and Board &amp; Presence without full-page reloads">▾</button>
+              </div>
+              <div id="refreshDropdown" class="export-dropdown refresh-dropdown" role="menu" data-i18n-aria-label="topbar.refresh_options_aria" aria-label="Refresh options" hidden>
+                <label id="autoRefreshWrap" class="auto-refresh-toggle refresh-menu-toggle" data-i18n-title="topbar.auto_refresh_title" title="Automatically update live SwarmCNS state and Board &amp; Presence without full-page reloads">
+                  <input id="autoRefreshChk" type="checkbox" checked>
+                  <span data-i18n="topbar.auto_refresh">Auto-Refresh</span>
+                </label>
+              </div>
+            </div>
             <div class="segmented" role="group" data-i18n-aria-label="topbar.color_theme_aria" aria-label="Color theme">
               <button type="button" data-theme="system" aria-pressed="true" data-i18n="topbar.theme_system">System</button>
               <button type="button" data-theme="light" aria-pressed="false" data-i18n="topbar.theme_light">Light</button>
@@ -546,7 +556,7 @@
       </svg>
       <span class="chat-fab-label" data-i18n="chat.fab_label">SwarmCNS Chat</span>
     </button>
-    <button id="chatFabHideBtn" type="button" class="chat-fab-hide" data-i18n-aria-label="chat.fab_hide_aria" aria-label="Hide floating SwarmCNS Chat button" data-i18n-title="chat.fab_hide_title" title="Hide floating SwarmCNS Chat button (reopen anytime from topbar SwarmCNS Chat or Settings)">×</button>
+    <button id="chatFabHideBtn" type="button" class="chat-fab-hide" data-i18n-aria-label="chat.fab_hide_aria" aria-label="Hide floating SwarmCNS Chat button" data-i18n-title="chat.fab_hide_title" title="Hide floating SwarmCNS Chat button (reopen anytime from Settings)">×</button>
   </div>
 
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>

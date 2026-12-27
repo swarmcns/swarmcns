@@ -3367,6 +3367,69 @@ dialog.inspector-dialog::backdrop {
   display: inline-block;
 }
 
+.refresh-split-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.refresh-split-wrap[hidden] {
+  display: none;
+}
+
+.refresh-split-group {
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: var(--radius-sm);
+}
+
+.refresh-split-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+
+.refresh-split-caret {
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+  border-inline-start: 1px solid var(--border);
+  padding-inline: 6px;
+}
+
+.refresh-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  display: inline-block;
+  flex-shrink: 0;
+  opacity: 0.45;
+  transition: background-color 0.2s ease, opacity 0.2s ease;
+}
+
+.refresh-split-wrap.is-auto-live .refresh-live-dot {
+  background: var(--ok, #16a34a);
+  opacity: 1;
+}
+
+.refresh-dropdown {
+  min-width: 170px;
+  padding: 6px 8px;
+}
+
+.refresh-menu-toggle {
+  width: 100%;
+  padding: 4px 6px;
+  white-space: nowrap;
+}
+
+[dir="rtl"] .refresh-dropdown {
+  right: auto;
+  left: 0;
+}
+
 .export-dropdown {
   position: absolute;
   top: calc(100% + 6px);
@@ -5427,7 +5490,9 @@ dialog.embed-dialog {
 }
 
 body:has(#chatDrawer:not([hidden]), dialog[open], .k-cols-menu:not([hidden]), .export-dropdown:not([hidden]), .modules-dropdown:not([hidden]), .chat-history-panel:not([hidden])) .chat-fab-wrap,
-body:has(#chatDrawer:not([hidden]), dialog[open], .k-cols-menu:not([hidden]), .export-dropdown:not([hidden]), .modules-dropdown:not([hidden])) .chat-fab {
+body:has(#chatDrawer:not([hidden]), dialog[open], .k-cols-menu:not([hidden]), .export-dropdown:not([hidden]), .modules-dropdown:not([hidden])) .chat-fab,
+body:has(#refreshDropdown:not([hidden])) .chat-fab-wrap,
+body:has(#refreshDropdown:not([hidden])) .chat-fab {
   display: none;
 }
 

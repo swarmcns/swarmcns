@@ -697,3 +697,96 @@ setTimeout(() => {{
     ]
     assert "LemmaA" in out["loadedText"]
     assert "boom-503" in out["errText"]
+
+
+def test_multirepo_lens_api_scoped_cache_and_live_pulsing() -> None:
+    out = _run_node(
+        f"""
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync({json.dumps(str(LENS_JS))}, "utf8");
+const fetchedUrls = [];
+const sandbox = {{
+  window: {{
+    __EOS_RUNTIME__: {{ lens_api: "/r/repo-a/api/lens" }},
+  }},
+  fetch: (url) => {{
+    fetchedUrls.push(url);
+    const label = url.includes("repo-b") ? "LemmaRepoB" : "LemmaRepoA";
+    return Promise.resolve({{
+      ok: true,
+      json: () => Promise.resolve({{
+        nodes: [
+          {{ node_id: "lean:L1", title: label, depth: 0, state: "testing", epistemic_mark: "claim" }},
+          {{ node_id: "lean:L2", title: label + "Race", depth: 1, state: "ready", epistemic_mark: "claim", attempts: {{ active_races: 2 }} }},
+        ],
+        edges: [],
+        namespace_clusters: [
+          {{ cluster_id: "NS.Active", label: "NS.Active", total: 2, solved: 0, testing: 1, ready: 1, stuck: 0, backtracked: 0, blocked: 0, depth_min: 0, depth_max: 1 }},
+          {{ cluster_id: "NS.Idle", label: "NS.Idle", total: 1, solved: 1, testing: 0, ready: 0, stuck: 0, backtracked: 0, blocked: 0, depth_min: 0, depth_max: 0 }},
+        ],
+      }}),
+    }});
+  }},
+  console,
+  Promise,
+}};
+sandbox.globalThis = sandbox.window;
+sandbox.fetch = sandbox.fetch;
+vm.runInNewContext(code, sandbox);
+
+const api = sandbox.window.CnsMissionLeanLens;
+const doc = makeMockDocument();
+const hostA = doc.createElement("div");
+api.renderLeanLens(hostA, {{}});
+
+setTimeout(() => {{
+  const textA = collectText(hostA);
+  // Switch repo prefix — must NOT serve cached repo-a payload
+  const hostB = doc.createElement("div");
+  api.renderLeanLens(hostB, {{ lensApi: "/r/repo-b/api/lens" }});
+  setTimeout(() => {{
+    const textB = collectText(hostB);
+    const liveClusterCount = hostB.querySelectorAll(".cns-ml-cluster-card").filter((e) => e.getAttribute("data-live-active") === "true").length;
+    const liveHistCount = hostB.querySelectorAll(".cns-ml-hist-col").filter((e) => e.getAttribute("data-live-active") === "true").length;
+    const liveNodeCount = hostB.querySelectorAll(".cns-ml-node-btn").filter((e) => e.getAttribute("data-live-active") === "true").length;
+
+    // Verify renderTreeToCanvas emits pulse ring stroke when pulsePhase is provided
+    const strokeCalls = [];
+    const mockCtx = {{
+      clearRect() {{}}, save() {{}}, restore() {{}}, translate() {{}}, scale() {{}},
+      beginPath() {{}}, moveTo() {{}}, arc() {{}}, rect() {{}}, fill() {{}},
+      stroke() {{ strokeCalls.push(this.strokeStyle); }},
+      fillText() {{}}, closePath() {{}}, bezierCurveTo() {{}}, lineTo() {{}}, setTransform() {{}},
+      measureText(t) {{ return {{ width: String(t).length * 7 }}; }},
+    }};
+    const layout = api.computeTreeLayout([
+      {{ node_id: "n1", title: "T1", depth: 0, state: "testing" }},
+      {{ node_id: "n2", title: "T2", depth: 1, state: "ready", attempts: {{ active_races: 1 }} }},
+    ]);
+    api.renderTreeToCanvas(mockCtx, layout, [], {{ width: 400, height: 300, zoom: 1, panX: 0, panY: 0, pulsePhase: 0.25 }}, null, null);
+    console.log(JSON.stringify({{
+      fetchedUrls,
+      hasRepoA: textA.includes("LemmaRepoA"),
+      hasRepoB: textB.includes("LemmaRepoB"),
+      hasStaleAInB: textB.includes("LemmaRepoA"),
+      liveClusterCount,
+      liveHistCount,
+      liveNodeCount,
+      strokeCallCount: strokeCalls.length,
+    }}));
+  }}, 15);
+}}, 15);
+"""
+    )
+    assert out["fetchedUrls"] == [
+        "/r/repo-a/api/lens/lean-proof?limit=2000",
+        "/r/repo-b/api/lens/lean-proof?limit=2000",
+    ]
+    assert out["hasRepoA"] is True
+    assert out["hasRepoB"] is True
+    assert out["hasStaleAInB"] is False
+    assert out["liveClusterCount"] == 1
+    assert out["liveHistCount"] == 1
+    assert out["liveNodeCount"] == 2
+    assert out["strokeCallCount"] >= 2
