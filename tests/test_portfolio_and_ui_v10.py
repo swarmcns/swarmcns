@@ -2155,10 +2155,11 @@ def test_dashboard_latest_epic_picker_skips_standing_ledgers_and_buttons_present
     for chat_btn in ("chatHistoryBtn", "chatNewPhaseBtn", "chatSettingsBtn", "chatCloseBtn"):
         assert re.search(rf'id="{chat_btn}"[^>]*\btitle="[^"]+"', index_html), f"Missing tooltip on #{chat_btn}"
 
-    # Verify all 4 epic-scoped views expose a 1-click Recent Epic jump button and active CSS
+    # Verify all 4 epic-scoped views expose a 1-click Recent Activity / Recent Epic jump button and active CSS
     for btn_id in ("pmQuickLatest", "kQuickLatest", "epicQuickLatest", "dagQuickLatest"):
         assert f'id="{btn_id}"' in app_js, f"Missing Recent Epic button #{btn_id} in app.js"
-    assert ">Recent Epic</button>" in app_js
+    assert 't("progress_map.recent_activity")' in app_js
+    assert 't("progress_map.recent_epic")' in app_js
     assert ">Recent</button>" in app_js
     assert 'data-epic-status-filter="open"' in app_js
     assert 'data-epic-status-filter="complete"' in app_js

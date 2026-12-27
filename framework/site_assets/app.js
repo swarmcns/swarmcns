@@ -70,6 +70,17 @@
     "palette.action_kg": "Graphs: Knowledge Graph",
     "palette.action_portfolio": "Open Multi-Repo Portfolio Drawer",
     "palette.module_prefix": "Module",
+    "progress_map.back_to_overview": "Back to {scope}",
+    "progress_map.back_to_overview_title": "Zoom back out to the previous multi-epic view (Esc)",
+    "progress_map.focus_epic_hint": "Click to focus {epic}",
+    "progress_map.legend_hint_multi": "Click an epic lane to focus · click any node to inspect",
+    "progress_map.legend_hint_single": "Click any node to inspect · Esc to zoom out",
+    "progress_map.open_epics_btn": "Open Epics",
+    "progress_map.open_epics_btn_title": "Show all open engineering epics ({count} cards)",
+    "progress_map.recent_activity": "Recent Activity",
+    "progress_map.recent_activity_title": "Focus on the live or most recently active engineering epic ({epic})",
+    "progress_map.scope_all_label": "All Epics",
+    "progress_map.scope_open_label": "Open Epics",
     "progress_map.unscheduled_lane": "Unscheduled (no timestamps) — {count} {unit}",
     "tabs.modules": "Modules ▾",
     "trust.skew_hint_title": "Common benign cause:",
@@ -707,8 +718,9 @@
     epicQueueRevs: {},
     progressMapMode: "subway", // "subway" | "grid" | "gantt"
     progressMapColor: "status", // "status" | "actor"
-    progressMapEpic: null, // null = auto (>80 cards -> active epic, else "all")
+    progressMapEpic: null, // null = auto (>80 cards -> open epics / live epic, else "all")
     progressMapAutoFollow: true,
+    progressMapPrevScope: null, // prior multi-epic scope when zoomed into a single epic
     expandedOverviewEpics: {},
     upstreamUpdateOptIn: (() => {
       try {
@@ -6665,6 +6677,7 @@
     state.dagAutoFollow = true;
     state.epicsAutoFollow = true;
     state.progressMapEpic = null;
+    state.progressMapPrevScope = null;
     state.dagEpic = null;
     state.selectedEpicId = null;
     state.worktreesData = null;
@@ -8027,6 +8040,9 @@
         has_worktree: Boolean(raw.has_worktree || (it && it.has_worktree) || raw.worktree || (it && it.worktree)),
         actor,
         stage: String(raw.stage || (it && it.stage) || ""),
+        stream_id: String(raw.stream_id || (it && it.stream_id) || ""),
+        stream_kind: String(raw.stream_kind || (it && it.stream_kind) || ""),
+        quarantine: Boolean(raw.quarantine === true || (it && it.quarantine === true)),
         priority: raw.priority != null ? raw.priority : (it ? it.priority : null),
         is_bug: Boolean(raw.is_bug || (it && it.is_bug)),
         severity: String(raw.severity || (it && it.severity) || ""),
@@ -8104,9 +8120,9 @@
     return { nodes, edges };
   }
 
-  const STANDING_LEDGER_STAGES = new Set(["CRM", "WCH", "IDE", "NOT", "PAP"]);
-  const STANDING_LEDGER_SUFFIX_RE = /_(?:CRM|WCH|IDE|NOT|PAP)$/i;
-  const STANDING_LEDGER_STREAMS = new Set(["crm", "ideas", "watchlist", "notes", "papers"]);
+  const STANDING_LEDGER_STAGES = new Set(["CRM", "WCH", "IDE", "NOT", "PAP", "INB"]);
+  const STANDING_LEDGER_SUFFIX_RE = /_(?:CRM|WCH|IDE|NOT|PAP|INB)$/i;
+  const STANDING_LEDGER_STREAMS = new Set(["crm", "ideas", "watchlist", "notes", "papers", "inbox", "triage", "triage_inbox"]);
   const _HUMAN_CLAIM_HANDLES = new Set(["owner", "human", "user", "admin", "me", "self"]);
 
   function _isHumanHandle(rawHandle) {
@@ -8293,7 +8309,41 @@
   }
   // </sentinel-alert-filter>
 
+  function isNonEpicTriageStream(epicId, epicNodes, epicMeta) {
+    const id = String(epicId || "").trim();
+    const idUpper = id.toUpperCase();
+    if (idUpper === "INBOX" || idUpper === "EPIC_000_INB" || /_INB$/i.test(id)) return true;
+    const meta = epicMeta && typeof epicMeta === "object" ? epicMeta : null;
+    if (meta) {
+      const mStreamId = String(meta.stream_id || "").trim().toLowerCase();
+      const mKind = String(meta.kind || "").trim().toLowerCase();
+      const mStreamKind = String(meta.stream_kind || "").trim().toLowerCase();
+      if (mStreamId === "inbox" || mStreamId === "triage" || mStreamId === "triage_inbox") return true;
+      if (mKind === "triage_inbox" || mStreamKind === "triage_inbox") return true;
+      if (meta.quarantine === true || meta.is_inbox === true) return true;
+    }
+    if (Array.isArray(epicNodes) && epicNodes.length > 0) {
+      const allTriage = epicNodes.every((n) => {
+        if (!n || typeof n !== "object") return false;
+        const st = String(n.stage || "").trim().toUpperCase();
+        const sid = String(n.stream_id || "").trim().toLowerCase();
+        const cid = String(n.id || "").trim().toUpperCase();
+        return (
+          st === "INB" ||
+          sid === "inbox" ||
+          sid === "triage" ||
+          sid === "triage_inbox" ||
+          n.quarantine === true ||
+          cid.startsWith("INB-")
+        );
+      });
+      if (allTriage) return true;
+    }
+    return false;
+  }
+
   function isStandingLedgerEpic(epicId, epicNodes, epicMeta) {
+    if (isNonEpicTriageStream(epicId, epicNodes, epicMeta)) return true;
     const id = String(epicId || "");
     if (STANDING_LEDGER_SUFFIX_RE.test(id)) return true;
     const streamId = String((epicMeta && epicMeta.stream_id) || "").toLowerCase();
@@ -8509,8 +8559,20 @@
     );
     const prioVal = (n) => (n && n.priority != null && Number.isFinite(Number(n.priority)) ? Number(n.priority) : 9999);
 
+    const nodesByEpic = new Map();
+    list.forEach((n) => {
+      if (!n || !n.epic_id) return;
+      if (!nodesByEpic.has(n.epic_id)) nodesByEpic.set(n.epic_id, []);
+      nodesByEpic.get(n.epic_id).push(n);
+    });
+    const isExcludedTargetEpic = (epId) =>
+      isNonEpicTriageStream(epId, nodesByEpic.get(epId), epicMeta.get(epId)) ||
+      isStandingLedgerEpic(epId, nodesByEpic.get(epId), epicMeta.get(epId));
+    const nonTriageList = list.filter((n) => n && !isExcludedTargetEpic(n.epic_id));
+    const targetList = nonTriageList.length ? nonTriageList : list;
+
     // Tier 1: Live active agent/swarm card
-    const tier1 = list
+    const tier1 = targetList
       .filter((n) => isCardActivelyExecutingByAgent(n, { snapshot: _snap, worktreesData: _wt, nowMs: ctx.nowMs }))
       .sort((a, b) => (nodeRecency(b) - nodeRecency(a)) || (prioVal(a) - prioVal(b)) || naturalCmp(a.id, b.id));
     if (tier1.length) {
@@ -8518,7 +8580,7 @@
     }
 
     // Tier 2: Ready/todo frontier card on the most recently active swarm/non-deferred epic
-    const epicStats = _buildEpicStatsEntries(list, epicList, { requireCards: true, snapshot: _snap, worktreesData: _wt, nowMs: ctx.nowMs })
+    const epicStats = _buildEpicStatsEntries(targetList, epicList, { requireCards: true, snapshot: _snap, worktreesData: _wt, nowMs: ctx.nowMs })
       .filter((e) => !e.isDeferred);
     const epicRankById = new Map();
     epicStats
@@ -8531,7 +8593,7 @@
       })
       .forEach((e, idx) => epicRankById.set(e.epic_id, idx));
 
-    const frontierCandidates = list
+    const frontierCandidates = targetList
       .filter((n) => {
         if (!isNonDeferred(n) || isPaused(n)) return false;
         const st = String(n.status || "").toLowerCase();
@@ -8556,7 +8618,7 @@
     }
 
     // Tier 3: Final fallback — idle/human in_progress card
-    const tier3 = list
+    const tier3 = targetList
       .filter((n) => String((n && n.status) || "").toLowerCase() === "in_progress")
       .sort((a, b) => {
         const pa = isPaused(a) ? 1 : 0;
@@ -8568,7 +8630,7 @@
       return { kind: "card", tier: 3, card: tier3[0], epic_id: tier3[0].epic_id };
     }
 
-    const fallbackEpic = pickPresentEpic(list, epicList, { requireCards: true, snapshot: _snap, worktreesData: _wt, nowMs: ctx.nowMs }).epicId;
+    const fallbackEpic = pickPresentEpic(targetList, epicList, { requireCards: true, snapshot: _snap, worktreesData: _wt, nowMs: ctx.nowMs }).epicId;
     return { kind: "lane", tier: 4, card: null, epic_id: fallbackEpic };
   }
 
@@ -8597,13 +8659,23 @@
   }
 
   function pickDefaultProgressMapEpic(nodes, epics) {
-    if (!Array.isArray(nodes) || nodes.length <= 80) return "all";
-    const activeIds = getActiveEpicIdSet(nodes, epics);
+    if (!Array.isArray(nodes) || !nodes.length) return "all";
+    const epicMeta = new Map((Array.isArray(epics) ? epics : []).map((e) => [e && e.id, e]));
+    const nodesByEpic = new Map();
+    nodes.forEach((n) => {
+      if (!n || !n.epic_id) return;
+      if (!nodesByEpic.has(n.epic_id)) nodesByEpic.set(n.epic_id, []);
+      nodesByEpic.get(n.epic_id).push(n);
+    });
+    const realNodes = nodes.filter((n) => n && !isNonEpicTriageStream(n.epic_id, nodesByEpic.get(n.epic_id), epicMeta.get(n.epic_id)));
+    const poolNodes = realNodes.length ? realNodes : nodes;
+    if (poolNodes.length <= 80) return "all";
+    const activeIds = getActiveEpicIdSet(poolNodes, epics);
     if (activeIds.size >= 2) {
-      const activeNodeCount = nodes.filter((n) => activeIds.has(n && n.epic_id)).length;
+      const activeNodeCount = poolNodes.filter((n) => activeIds.has(n && n.epic_id)).length;
       if (activeNodeCount > 0 && activeNodeCount <= 80) return "__active__";
     }
-    return pickPresentEpic(nodes, epics, { requireCards: true }).epicId;
+    return pickPresentEpic(poolNodes, epics, { requireCards: true }).epicId;
   }
 
   function progressMapNodeColor(node, colorMode) {
@@ -8808,27 +8880,33 @@
     parts.push(`<svg id="pmSvg" class="pm-svg pm-svg-subway" viewBox="0 0 ${svgW} ${svgH}" width="${svgW}" height="${svgH}" role="img" aria-label="${esc(t("progress_map.live_subway_aria"))}">`);
 
     // Lane bands, left-edge epic accent pills, and labels
+    const allowEpicZoom = Boolean(options.allowEpicZoom && lanes.length > 1);
     lanes.forEach((ln, idx) => {
       const isPresent = idx === 0;
       const bandFill = idx % 2 === 1 ? "var(--bg-elevated)" : "transparent";
       const bandOpacity = idx % 2 === 1 ? "0.65" : "1";
       const bandAttrs = [
-        `class="pm-lane-band${isPresent ? " pm-present-lane" : ""}"`,
+        `class="pm-lane-band${isPresent ? " pm-present-lane" : ""}${allowEpicZoom ? " pm-lane-zoomable" : ""}"`,
         `data-pm-epic="${esc(ln.epic_id)}"`,
         isPresent ? `data-pm-present="true"` : "",
         ln.hasActive ? `data-pm-active="true"` : "",
+        ln.isLiveSwarm ? `data-pm-live-swarm="true"` : "",
+        allowEpicZoom ? `data-pm-zoom-epic="${esc(ln.epic_id)}"` : "",
+        allowEpicZoom ? `tabindex="0" role="button" aria-label="${esc(t("progress_map.focus_epic_hint", { epic: ln.epic_id }))}"` : "",
+        allowEpicZoom ? `pointer-events="all"` : "",
       ].filter(Boolean).join(" ");
       parts.push(`<rect ${bandAttrs} x="8" y="${ln.topY}" width="${svgW - 16}" height="${ln.height}" rx="10" fill="${bandFill}" opacity="${bandOpacity}" />`);
-      parts.push(`<rect x="10" y="${ln.railY - 14}" width="4" height="32" rx="2" fill="${ln.color}" opacity="0.72" />`);
+      parts.push(`<rect x="10" y="${ln.railY - 14}" width="4" height="32" rx="2" fill="${ln.color}" opacity="0.72" pointer-events="none" />`);
       const epShort = ln.epic_id.length > 18 ? ln.epic_id.slice(0, 17) + "…" : ln.epic_id;
       const pct = ln.total ? Math.round((ln.done / ln.total) * 100) : 0;
-      parts.push(`<text x="20" y="${ln.railY - 2}" fill="var(--text-primary)" font-size="12" font-weight="700" font-family="var(--font-mono)" direction="ltr" unicode-bidi="isolate">${esc(epShort)}</text>`);
-      parts.push(`<text x="20" y="${ln.railY + 14}" fill="var(--text-muted)" font-size="10.5">${esc(t("progress_map.done_ratio_pct", { done: ln.done, total: ln.total, pct }))}</text>`);
+      const lblZoomAttr = allowEpicZoom ? ` class="pm-lane-label-zoomable" data-pm-zoom-epic="${esc(ln.epic_id)}"` : "";
+      parts.push(`<text${lblZoomAttr} x="20" y="${ln.railY - 2}" fill="var(--text-primary)" font-size="12" font-weight="700" font-family="var(--font-mono)" direction="ltr" unicode-bidi="isolate">${esc(epShort)}</text>`);
+      parts.push(`<text${lblZoomAttr} x="20" y="${ln.railY + 14}" fill="var(--text-muted)" font-size="10.5">${esc(t("progress_map.done_ratio_pct", { done: ln.done, total: ln.total, pct }))}</text>`);
       if (ln.isLiveSwarm) {
         const badgeLbl = t("overview.live_swarm_badge");
         const bw = Math.max(66, badgeLbl.length * 6.2 + 16);
-        parts.push(`<rect data-pm-live-swarm-badge="true" x="20" y="${ln.railY + 20}" width="${bw}" height="16" rx="8" fill="color-mix(in srgb, var(--claimed) 18%, var(--bg-surface))" stroke="var(--claimed)" stroke-width="1" />`);
-        parts.push(`<text x="${20 + bw / 2}" y="${ln.railY + 31.5}" text-anchor="middle" fill="var(--claimed)" font-size="9.5" font-weight="700">${esc(badgeLbl)}</text>`);
+        parts.push(`<rect class="pm-live-swarm-badge" data-pm-live-swarm-badge="true" x="20" y="${ln.railY + 20}" width="${bw}" height="16" rx="8" fill="color-mix(in srgb, var(--claimed) 18%, var(--bg-surface))" stroke="var(--claimed)" stroke-width="1" pointer-events="none" />`);
+        parts.push(`<text class="pm-live-swarm-badge" x="${20 + bw / 2}" y="${ln.railY + 31.5}" text-anchor="middle" fill="var(--claimed)" font-size="9.5" font-weight="700" pointer-events="none">${esc(badgeLbl)}</text>`);
       }
     });
 
@@ -8872,7 +8950,8 @@
       }
       if (bucket === "active") {
         if (isLiveAgent) {
-          parts.push(`<circle class="pm-live-halo" cx="${n.x}" cy="${n.y}" r="${r + 5}" fill="none" stroke="${col}" stroke-width="2.2" stroke-opacity="0.7" />`);
+          parts.push(`<circle class="pm-live-ripple" cx="${n.x}" cy="${n.y}" r="${r + 5}" fill="none" stroke="${col}" stroke-width="2" />`);
+          parts.push(`<circle class="pm-live-halo" cx="${n.x}" cy="${n.y}" r="${r + 5}" fill="none" stroke="${col}" stroke-width="2.4" stroke-opacity="0.85" />`);
         }
         parts.push(`<circle cx="${n.x}" cy="${n.y}" r="${r}" fill="${col}" stroke="var(--bg-surface)" stroke-width="2.2" />`);
         parts.push(`<circle cx="${n.x}" cy="${n.y}" r="3.2" fill="#ffffff" />`);
@@ -8931,6 +9010,7 @@
     const parts = [];
     let curY = 14;
 
+    const allowEpicZoom = Boolean(options.allowEpicZoom && epicOrder.length > 1);
     epicOrder.forEach((ep, idx) => {
       const cards = epicBuckets.get(ep).slice().sort((a, b) => NATURAL_COLLATOR.compare(a.id, b.id));
       const doneCnt = cards.filter((n) => progressMapStatusBucket(n) === "done").length;
@@ -8946,25 +9026,31 @@
       const boxH = 34 + rows * STRIDE + 10;
       const isPresent = idx === 0;
       const isActiveEpic = Boolean(activeByEpic.get(ep));
+      const isLiveSwarmEpic = Boolean(liveSwarmByEpic.get(ep));
       const boxAttrs = [
-        `class="pm-grid-lane${isPresent ? " pm-present-lane" : ""}"`,
+        `class="pm-grid-lane${isPresent ? " pm-present-lane" : ""}${allowEpicZoom ? " pm-lane-zoomable" : ""}"`,
         `data-pm-epic="${esc(ep)}"`,
         isPresent ? `data-pm-present="true"` : "",
         isActiveEpic ? `data-pm-active="true"` : "",
+        isLiveSwarmEpic ? `data-pm-live-swarm="true"` : "",
+        allowEpicZoom ? `data-pm-zoom-epic="${esc(ep)}"` : "",
+        allowEpicZoom ? `tabindex="0" role="button" aria-label="${esc(t("progress_map.focus_epic_hint", { epic: ep }))}"` : "",
+        allowEpicZoom ? `pointer-events="all"` : "",
       ].filter(Boolean).join(" ");
 
       parts.push(`<rect ${boxAttrs} x="8" y="${curY}" width="${W - 16}" height="${boxH}" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1" />`);
-      parts.push(`<text x="${PAD_X + 4}" y="${curY + 21}" fill="var(--text-primary)" font-size="12.5" font-weight="700">${esc(headShort)}</text>`);
+      const lblZoomAttr = allowEpicZoom ? ` class="pm-lane-label-zoomable" data-pm-zoom-epic="${esc(ep)}"` : "";
+      parts.push(`<text${lblZoomAttr} x="${PAD_X + 4}" y="${curY + 21}" fill="var(--text-primary)" font-size="12.5" font-weight="700">${esc(headShort)}</text>`);
       let rightBadgeOffset = PAD_X + pillW + 4;
-      if (liveSwarmByEpic.get(ep)) {
+      if (isLiveSwarmEpic) {
         const lsLbl = t("overview.live_swarm_badge");
         const lsW = Math.max(72, lsLbl.length * 6.5 + 16);
         const lsX = W - rightBadgeOffset - lsW - 6;
-        parts.push(`<rect data-pm-live-swarm-badge="true" x="${lsX}" y="${curY + 7}" width="${lsW}" height="20" rx="10" fill="color-mix(in srgb, var(--claimed) 16%, var(--bg-surface))" stroke="var(--claimed)" stroke-width="1" />`);
-        parts.push(`<text x="${lsX + lsW / 2}" y="${curY + 20.5}" text-anchor="middle" fill="var(--claimed)" font-size="10.5" font-weight="700">${esc(lsLbl)}</text>`);
+        parts.push(`<rect class="pm-live-swarm-badge" data-pm-live-swarm-badge="true" x="${lsX}" y="${curY + 7}" width="${lsW}" height="20" rx="10" fill="color-mix(in srgb, var(--claimed) 16%, var(--bg-surface))" stroke="var(--claimed)" stroke-width="1" pointer-events="none" />`);
+        parts.push(`<text class="pm-live-swarm-badge" x="${lsX + lsW / 2}" y="${curY + 20.5}" text-anchor="middle" fill="var(--claimed)" font-size="10.5" font-weight="700" pointer-events="none">${esc(lsLbl)}</text>`);
       }
-      parts.push(`<rect x="${W - PAD_X - pillW - 4}" y="${curY + 7}" width="${pillW}" height="20" rx="10" fill="var(--bg-subtle)" stroke="${pillColor}" stroke-width="1" stroke-opacity="0.55" />`);
-      parts.push(`<text x="${W - PAD_X - pillW / 2 - 4}" y="${curY + 20.5}" text-anchor="middle" fill="${pillColor}" font-size="11" font-weight="700" font-family="var(--font-mono)">${esc(pillText)}</text>`);
+      parts.push(`<rect x="${W - PAD_X - pillW - 4}" y="${curY + 7}" width="${pillW}" height="20" rx="10" fill="var(--bg-subtle)" stroke="${pillColor}" stroke-width="1" stroke-opacity="0.55" pointer-events="none" />`);
+      parts.push(`<text x="${W - PAD_X - pillW / 2 - 4}" y="${curY + 20.5}" text-anchor="middle" fill="${pillColor}" font-size="11" font-weight="700" font-family="var(--font-mono)" pointer-events="none">${esc(pillText)}</text>`);
 
       const gridTop = curY + 34;
       cards.forEach((n, idx) => {
@@ -8986,7 +9072,8 @@
         parts.push(`<g class="pm-node pm-tile" data-pm-uid="${esc(n.uid)}"${actorAttr} tabindex="0" role="button" aria-label="${esc(tipText)}">`);
         if (bucket === "active") {
           if (isLiveAgent) {
-            parts.push(`<rect class="pm-live-tile" x="${tx - 1.5}" y="${ty - 1.5}" width="${TILE + 3}" height="${TILE + 3}" rx="5" fill="none" stroke="${col}" stroke-width="1.8" />`);
+            parts.push(`<rect class="pm-live-ripple" x="${tx - 2}" y="${ty - 2}" width="${TILE + 4}" height="${TILE + 4}" rx="5" fill="none" stroke="${col}" stroke-width="1.8" />`);
+            parts.push(`<rect class="pm-live-tile" x="${tx - 1.5}" y="${ty - 1.5}" width="${TILE + 3}" height="${TILE + 3}" rx="5" fill="none" stroke="${col}" stroke-width="2.2" />`);
           }
           parts.push(`<rect x="${tx}" y="${ty}" width="${TILE}" height="${TILE}" rx="4" fill="${col}" />`);
           parts.push(`<circle cx="${tx + TILE / 2}" cy="${ty + TILE / 2}" r="3" fill="#ffffff" />`);
@@ -9177,27 +9264,34 @@
       const barRectByUid = new Map();
       const barParts = [];
       const edgeParts = [];
+      const allowEpicZoom = Boolean(options.allowEpicZoom && isMultiEpic);
       scheduled.forEach((row, idx) => {
         const ry = curY + idx * ROW_H;
         const n = row.node;
         const col = progressMapNodeColor(n, colorMode);
         const isPresent = idx === 0;
-        if (isPresent || idx % 2 === 1) {
+        const isLiveSwarmRow = Boolean(row.isLiveAgent);
+        if (isPresent || allowEpicZoom || row.isLiveAgent || isLiveSwarmRow || idx % 2 === 1) {
           const rowFill = idx % 2 === 1 ? "var(--bg-elevated)" : "transparent";
           const rowOpacity = idx % 2 === 1 ? "0.55" : "1";
           const rowAttrs = [
-            `class="pm-gantt-row${isPresent ? " pm-present-lane" : ""}"`,
+            `class="pm-gantt-row${isPresent ? " pm-present-lane" : ""}${allowEpicZoom ? " pm-lane-zoomable" : ""}"`,
             `data-pm-epic="${esc(n.epic_id)}"`,
             isPresent ? `data-pm-present="true"` : "",
             row.isLiveAgent ? `data-pm-active="true"` : "",
+            isLiveSwarmRow ? `data-pm-live-swarm="true"` : "",
+            allowEpicZoom ? `data-pm-zoom-epic="${esc(n.epic_id)}"` : "",
+            allowEpicZoom ? `tabindex="0" role="button" aria-label="${esc(t("progress_map.focus_epic_hint", { epic: n.epic_id }))}"` : "",
+            allowEpicZoom ? `pointer-events="all"` : "",
           ].filter(Boolean).join(" ");
           parts.push(`<rect ${rowAttrs} x="8" y="${ry}" width="${W - 16}" height="${ROW_H}" rx="4" fill="${rowFill}" opacity="${rowOpacity}" />`);
         }
+        const gLblZoomAttr = allowEpicZoom ? ` class="pm-lane-label-zoomable" data-pm-zoom-epic="${esc(n.epic_id)}"` : "";
         if (isMultiEpic) {
           const prefixTxt = `${n.epic_id} · ${n.id}`;
           const maxTitleLen = Math.max(8, 36 - prefixTxt.length);
           const titleShort = n.title.length > maxTitleLen ? n.title.slice(0, maxTitleLen - 1) + "…" : n.title;
-          parts.push(`<text x="16" y="${ry + 19}" fill="var(--text-primary)" font-size="11" font-weight="600"><tspan font-family="var(--font-mono)" direction="ltr" unicode-bidi="isolate">${esc(prefixTxt)}</tspan><tspan fill="var(--text-secondary)"> · ${esc(titleShort)}</tspan></text>`);
+          parts.push(`<text${gLblZoomAttr} x="16" y="${ry + 19}" fill="var(--text-primary)" font-size="11" font-weight="600"><tspan font-family="var(--font-mono)" direction="ltr" unicode-bidi="isolate">${esc(prefixTxt)}</tspan><tspan fill="var(--text-secondary)"> · ${esc(titleShort)}</tspan></text>`);
         } else {
           const lblText = `${n.id} · ${n.title}`;
           const lblShort = lblText.length > 27 ? lblText.slice(0, 26) + "…" : lblText;
@@ -9217,8 +9311,9 @@
         const actorAttr = displayAgent ? ` data-actor="${esc(displayAgent)}"` : "";
         barParts.push(`<g class="pm-node pm-gantt-item" data-pm-uid="${esc(n.uid)}"${actorAttr} tabindex="0" role="button" aria-label="${esc(tipText)}">`);
         if (row.isActive && row.isLiveAgent) {
-          barParts.push(`<rect class="pm-gantt-inflight" x="${clampedBx.toFixed(1)}" y="${by}" width="${clampedBw.toFixed(1)}" height="${BAR_H}" rx="5" fill="${col}" stroke="var(--claimed)" stroke-width="1.6" />`);
-          barParts.push(`<circle class="pm-live-halo" cx="${(clampedBx + clampedBw).toFixed(1)}" cy="${(by + BAR_H / 2).toFixed(1)}" r="5" fill="${col}" stroke="#ffffff" stroke-width="1.5" />`);
+          barParts.push(`<rect class="pm-gantt-inflight" x="${clampedBx.toFixed(1)}" y="${by}" width="${clampedBw.toFixed(1)}" height="${BAR_H}" rx="5" fill="${col}" stroke="var(--claimed)" stroke-width="1.8" />`);
+          barParts.push(`<circle class="pm-live-ripple" cx="${(clampedBx + clampedBw).toFixed(1)}" cy="${(by + BAR_H / 2).toFixed(1)}" r="6" fill="none" stroke="${col}" stroke-width="2.2" />`);
+          barParts.push(`<circle class="pm-live-halo" cx="${(clampedBx + clampedBw).toFixed(1)}" cy="${(by + BAR_H / 2).toFixed(1)}" r="5.5" fill="${col}" stroke="#ffffff" stroke-width="1.6" />`);
         } else if (row.bucket === "held") {
           const heldFill = colorMode === "actor" ? col : "var(--warn)";
           barParts.push(`<rect class="pm-gantt-held" x="${clampedBx.toFixed(1)}" y="${by}" width="${clampedBw.toFixed(1)}" height="${BAR_H}" rx="5" fill="${heldFill}" fill-opacity="0.72" stroke="var(--warn)" stroke-width="1.4" stroke-dasharray="4 2" />`);
@@ -10092,10 +10187,22 @@
     return `${prefix}: ${presentInfo.epicId}${tsText ? " (" + tsText + ")" : ""}`;
   }
 
+  let _pmEscBound = false;
+
   function renderProgressMap(host, snap, helpers) {
     if (!host) return false;
     const s = snap || SNAP || {};
     const h = helpers || {};
+    // Avoid wiping #pmEpicSel mid-interaction during background refreshes
+    if (
+      h.silent === true &&
+      _HAS_DOCUMENT &&
+      document.activeElement &&
+      document.activeElement.id === "pmEpicSel" &&
+      host.contains(document.activeElement)
+    ) {
+      return true;
+    }
     const inspectFn = typeof h.openItemInspector === "function" ? h.openItemInspector : openItemInspector;
     const data = buildProgressMapData(s);
     const allNodes = data.nodes;
@@ -10111,7 +10218,20 @@
 
     const epics = Array.isArray(s.epics) ? s.epics : [];
     const epicMetaById = new Map(epics.map((e) => [e.id, e]));
+    const nodesByEpicMap = new Map();
+    allNodes.forEach((n) => {
+      if (!nodesByEpicMap.has(n.epic_id)) nodesByEpicMap.set(n.epic_id, []);
+      nodesByEpicMap.get(n.epic_id).push(n);
+    });
+    const isTriageEpicId = (epId) =>
+      isNonEpicTriageStream(epId, nodesByEpicMap.get(epId), epicMetaById.get(epId));
+    const engineeringNodes = allNodes.filter((n) => !isTriageEpicId(n.epic_id));
+    const allScopeNodes = engineeringNodes.length ? engineeringNodes : allNodes;
+
     const epicIdsInMap = Array.from(new Set(allNodes.map((n) => n.epic_id))).sort((a, b) => {
+      const aTriage = isTriageEpicId(a);
+      const bTriage = isTriageEpicId(b);
+      if (aTriage !== bTriage) return aTriage ? 1 : -1;
       const na = epicNumOf(epicMetaById.get(a) || { id: a });
       const nb = epicNumOf(epicMetaById.get(b) || { id: b });
       if (nb !== na) return nb - na;
@@ -10119,48 +10239,48 @@
     });
     const activeEpicIds = getActiveEpicIdSet(allNodes, epics);
     const activeEpicNodes = allNodes.filter((n) => activeEpicIds.has(n.epic_id));
-    const hasActiveGroupOption = activeEpicIds.size >= 2 && activeEpicNodes.length > 0;
+    const hasActiveGroupOption = activeEpicIds.size >= 1 && activeEpicNodes.length > 0;
     const presentInfo = pickPresentEpic(allNodes, epics, { requireCards: true, snapshot: s, worktreesData: state.worktreesData });
     const latestEpicId = presentInfo.epicId;
     const highestEpicId = pickLatestActiveEpicId(allNodes, epics, { requireCards: true, snapshot: s, worktreesData: state.worktreesData });
     const isValidScope = (sc) => sc === "all" || (sc === "__active__" && hasActiveGroupOption) || epicIdsInMap.includes(sc);
+
     let selectedEpic = state.progressMapEpic;
     let autoScoped = false;
-    if (state.progressMapAutoFollow) {
-      if (selectedEpic === null || !isValidScope(selectedEpic)) {
-        selectedEpic = pickDefaultProgressMapEpic(allNodes, epics);
-        autoScoped = allNodes.length > 80 && selectedEpic !== "all";
-      } else if (selectedEpic === "__active__") {
-        autoScoped = allNodes.length > 80;
-      } else if (selectedEpic !== "all" || allNodes.length > 80) {
-        selectedEpic = pickDefaultProgressMapEpic(allNodes, epics);
-        state.progressMapEpic = selectedEpic;
-        autoScoped = allNodes.length > 80 && selectedEpic !== "all";
-      }
-    } else if (selectedEpic === null || !isValidScope(selectedEpic)) {
+    if (selectedEpic === null || !isValidScope(selectedEpic)) {
       selectedEpic = pickDefaultProgressMapEpic(allNodes, epics);
-      autoScoped = allNodes.length > 80 && selectedEpic !== "all";
+      state.progressMapEpic = selectedEpic;
+      state.progressMapAutoFollow = true;
+      autoScoped = allScopeNodes.length > 80 && selectedEpic !== "all";
+    } else if (state.progressMapAutoFollow) {
+      autoScoped = allScopeNodes.length > 80 && selectedEpic !== "all";
     }
 
     const filteredNodes = selectedEpic === "all"
-      ? allNodes
+      ? allScopeNodes
       : selectedEpic === "__active__"
       ? activeEpicNodes
       : allNodes.filter((n) => n.epic_id === selectedEpic);
     const filteredUidSet = new Set(filteredNodes.map((n) => n.uid));
     const filteredEdges = allEdges.filter((e) => filteredUidSet.has(e.from) && filteredUidSet.has(e.to));
+    const isMultiEpicView = new Set(filteredNodes.map((n) => n.epic_id)).size > 1;
+    const showBackBtn = Boolean(
+      state.progressMapPrevScope &&
+      isValidScope(state.progressMapPrevScope) &&
+      state.progressMapPrevScope !== selectedEpic
+    );
 
     const mode = state.progressMapMode || "subway";
     const colorMode = state.progressMapColor || "status";
     const svgHtml = mode === "grid"
-      ? buildCompletionGridSvgString(filteredNodes, epics, { colorMode, snapshot: s, worktreesData: state.worktreesData })
+      ? buildCompletionGridSvgString(filteredNodes, epics, { colorMode, snapshot: s, worktreesData: state.worktreesData, allowEpicZoom: isMultiEpicView })
       : mode === "gantt"
-      ? buildGanttTimelineSvgString(filteredNodes, filteredEdges, { colorMode, epics, snapshot: s, worktreesData: state.worktreesData })
-      : buildSubwayMapSvgString(filteredNodes, filteredEdges, { colorMode, epics, snapshot: s, worktreesData: state.worktreesData });
+      ? buildGanttTimelineSvgString(filteredNodes, filteredEdges, { colorMode, epics, snapshot: s, worktreesData: state.worktreesData, allowEpicZoom: isMultiEpicView })
+      : buildSubwayMapSvgString(filteredNodes, filteredEdges, { colorMode, epics, snapshot: s, worktreesData: state.worktreesData, allowEpicZoom: isMultiEpicView });
 
     const doneCount = filteredNodes.filter((n) => progressMapStatusBucket(n) === "done").length;
     const epicOptionsHtml = [
-      `<option value="all" ${selectedEpic === "all" ? "selected" : ""}>${esc(t("progress_map.all_epics_option", { count: allNodes.length }))}</option>`,
+      `<option value="all" ${selectedEpic === "all" ? "selected" : ""}>${esc(t("progress_map.all_epics_option", { count: allScopeNodes.length }))}</option>`,
       ...(hasActiveGroupOption
         ? [`<option value="__active__" ${selectedEpic === "__active__" ? "selected" : ""}>${esc(t("progress_map.active_epics_option", { count: activeEpicNodes.length }))}</option>`]
         : []),
@@ -10171,21 +10291,32 @@
       }),
     ].join("");
 
-    const pmTooltip = formatPresentEpicTooltip(presentInfo, epics);
+    const pmTooltip = formatPresentEpicTooltip(presentInfo, epics) || t("progress_map.recent_activity_title", { epic: latestEpicId });
     const showPmHighest = Boolean(highestEpicId && highestEpicId !== "all" && highestEpicId !== latestEpicId);
-    const pmRecentLbl = t("progress_map.recent_epic");
     const pmQuickBtnHtml = latestEpicId && latestEpicId !== "all"
       ? (presentInfo.mode === "active"
-          ? `<button type="button" class="btn btn-sm is-active-epic" id="pmQuickLatest" aria-pressed="${selectedEpic === latestEpicId}" title="${esc(pmTooltip)}"><span class="pulse-dot active-epic-dot" aria-hidden="true"></span> ${esc(t("progress_map.active_epic"))}</button>`
-          : pmRecentLbl === "Recent Epic"
-            ? `<button type="button" class="btn btn-sm" id="pmQuickLatest" aria-pressed="${selectedEpic === latestEpicId}" title="${esc(pmTooltip)}">Recent Epic</button>`
-            : `<button type="button" class="btn btn-sm" id="pmQuickLatest" aria-pressed="${selectedEpic === latestEpicId}" title="${esc(pmTooltip)}">${esc(pmRecentLbl)}</button>`)
+          ? `<button type="button" class="btn btn-sm is-active-epic" id="pmQuickLatest" aria-pressed="${selectedEpic === latestEpicId}" title="${esc(pmTooltip)}"><span class="pulse-dot active-epic-dot" aria-hidden="true"></span> ${esc(t("progress_map.recent_activity"))}</button>`
+          : `<button type="button" class="btn btn-sm" id="pmQuickLatest" aria-pressed="${selectedEpic === latestEpicId}" title="${esc(pmTooltip)}">${esc(t("progress_map.recent_activity"))}</button>`)
+      : "";
+    const pmQuickOpenBtnHtml = hasActiveGroupOption
+      ? `<button type="button" class="btn btn-sm" id="pmQuickOpen" aria-pressed="${selectedEpic === "__active__"}" title="${esc(t("progress_map.open_epics_btn_title", { count: activeEpicNodes.length }))}">${esc(t("progress_map.open_epics_btn"))}</button>`
+      : "";
+    const prevScopeLabel = state.progressMapPrevScope === "__active__"
+      ? t("progress_map.scope_open_label")
+      : state.progressMapPrevScope === "all"
+      ? t("progress_map.scope_all_label")
+      : String(state.progressMapPrevScope || "");
+    const pmBackBtnHtml = showBackBtn
+      ? `<button type="button" class="btn btn-sm pm-back-btn" id="pmBackToOverviewBtn" title="${esc(t("progress_map.back_to_overview_title"))}"><span class="pm-back-arrow" aria-hidden="true">←</span> ${esc(t("progress_map.back_to_overview", { scope: prevScopeLabel }))}</button>`
       : "";
 
     const jumpNowTitle = mode === "gantt"
       ? t("progress_map.jump_now_gantt_title")
       : t("progress_map.jump_now_lane_title");
     const pmJumpNowBtnHtml = `<button type="button" class="btn btn-sm" id="pmJumpNowBtn" data-pm-jump-now="true" title="${esc(jumpNowTitle)}">${esc(t("progress_map.jump_to_now"))}</button>`;
+    const legendHintText = isMultiEpicView
+      ? t("progress_map.legend_hint_multi")
+      : (showBackBtn ? t("progress_map.legend_hint_single") : t("progress_map.legend_hint"));
 
     host.innerHTML = `
       <div class="panel pm-hero-panel" data-collapse-key="overview:progress_map">
@@ -10194,11 +10325,13 @@
             <h2 class="section-heading">
               <span>${esc(t("overview.progress_map"))}</span>
               <span class="pill pill-mono">${esc(t("progress_map.done_count", { done: doneCount, total: filteredNodes.length }))}</span>
-              ${autoScoped ? `<span class="pill pill-claimed pm-scope-badge" title="${esc(t("progress_map.auto_scoped_title", { count: allNodes.length }))}">${esc(t("progress_map.auto_scoped_badge"))}</span>` : ""}
+              ${autoScoped ? `<span class="pill pill-claimed pm-scope-badge" title="${esc(t("progress_map.auto_scoped_title", { count: allScopeNodes.length }))}">${esc(t("progress_map.auto_scoped_badge"))}</span>` : ""}
             </h2>
           </div>
           <div class="pm-controls">
+            ${pmBackBtnHtml}
             ${pmQuickBtnHtml}
+            ${pmQuickOpenBtnHtml}
             ${showPmHighest ? `<button type="button" class="btn btn-sm btn-quiet" id="pmQuickHighest" aria-pressed="${selectedEpic === highestEpicId}" title="${esc(t("progress_map.latest_title", { epic: highestEpicId }))}">${esc(t("progress_map.latest"))}</button>` : ""}
             ${pmJumpNowBtnHtml}
             <select id="pmEpicSel" class="pm-epic-select" aria-label="${esc(t("progress_map.epic_scope_aria"))}">
@@ -10225,35 +10358,59 @@
           <div class="pm-canvas-wrap" id="pmCanvasWrap">${svgHtml}</div>
           <div class="pm-legend" aria-label="${esc(t("progress_map.legend_aria"))}">
             ${renderProgressMapLegendHtml(filteredNodes, colorMode)}
-            <span class="pm-legend-hint">${esc(t("progress_map.legend_hint"))}</span>
+            <span class="pm-legend-hint">${esc(legendHintText)}</span>
           </div>
         </div>
       </div>
     `;
+
+    const zoomOutToPrevScope = () => {
+      if (!state.progressMapPrevScope) return;
+      state.progressMapEpic = state.progressMapPrevScope;
+      state.progressMapPrevScope = null;
+      state.progressMapAutoFollow = false;
+      renderProgressMap(host, s, { ...h, silent: false });
+    };
 
     const nodeByUid = new Map(filteredNodes.map((n) => [n.uid, n]));
     const epicSel = host.querySelector("#pmEpicSel");
     if (epicSel) {
       epicSel.addEventListener("change", (ev) => {
         state.progressMapAutoFollow = false;
+        state.progressMapPrevScope = null;
         state.progressMapEpic = ev.target.value;
-        renderProgressMap(host, s, h);
+        renderProgressMap(host, s, { ...h, silent: false });
       });
+    }
+    const pmBackBtn = host.querySelector("#pmBackToOverviewBtn");
+    if (pmBackBtn) {
+      pmBackBtn.addEventListener("click", zoomOutToPrevScope);
     }
     const pmLatestBtn = host.querySelector("#pmQuickLatest");
     if (pmLatestBtn && latestEpicId && latestEpicId !== "all") {
       pmLatestBtn.addEventListener("click", () => {
         state.progressMapAutoFollow = true;
+        state.progressMapPrevScope = null;
         state.progressMapEpic = latestEpicId;
-        renderProgressMap(host, s, h);
+        renderProgressMap(host, s, { ...h, silent: false });
+      });
+    }
+    const pmOpenBtn = host.querySelector("#pmQuickOpen");
+    if (pmOpenBtn && hasActiveGroupOption) {
+      pmOpenBtn.addEventListener("click", () => {
+        state.progressMapAutoFollow = false;
+        state.progressMapPrevScope = null;
+        state.progressMapEpic = "__active__";
+        renderProgressMap(host, s, { ...h, silent: false });
       });
     }
     const pmHighestBtn = host.querySelector("#pmQuickHighest");
     if (pmHighestBtn && showPmHighest) {
       pmHighestBtn.addEventListener("click", () => {
         state.progressMapAutoFollow = false;
+        state.progressMapPrevScope = null;
         state.progressMapEpic = highestEpicId;
-        renderProgressMap(host, s, h);
+        renderProgressMap(host, s, { ...h, silent: false });
       });
     }
     const pmJumpNowBtn = host.querySelector("#pmJumpNowBtn");
@@ -10446,19 +10603,72 @@
       canvasWrap.addEventListener("mouseleave", hideTip);
       canvasWrap.addEventListener("click", (ev) => {
         const nodeEl = ev.target && ev.target.closest ? ev.target.closest("[data-pm-uid]") : null;
-        if (!nodeEl) return;
-        hideTip();
-        const uid = nodeEl.getAttribute("data-pm-uid");
-        if (uid) inspectFn(uid);
+        if (nodeEl) {
+          hideTip();
+          const uid = nodeEl.getAttribute("data-pm-uid");
+          if (uid) inspectFn(uid);
+          return;
+        }
+        const zoomEl = ev.target && ev.target.closest ? ev.target.closest("[data-pm-zoom-epic]") : null;
+        if (zoomEl) {
+          const targetEp = zoomEl.getAttribute("data-pm-zoom-epic");
+          if (targetEp && targetEp !== selectedEpic) {
+            hideTip();
+            state.progressMapPrevScope = selectedEpic;
+            state.progressMapAutoFollow = false;
+            state.progressMapEpic = targetEp;
+            renderProgressMap(host, s, { ...h, silent: false });
+          }
+        }
       });
       canvasWrap.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && state.progressMapPrevScope) {
+          ev.preventDefault();
+          hideTip();
+          zoomOutToPrevScope();
+          return;
+        }
         if (ev.key !== "Enter" && ev.key !== " ") return;
         const nodeEl = ev.target && ev.target.closest ? ev.target.closest("[data-pm-uid]") : null;
-        if (!nodeEl) return;
+        if (nodeEl) {
+          ev.preventDefault();
+          hideTip();
+          const uid = nodeEl.getAttribute("data-pm-uid");
+          if (uid) inspectFn(uid);
+          return;
+        }
+        const zoomEl = ev.target && ev.target.closest ? ev.target.closest("[data-pm-zoom-epic]") : null;
+        if (zoomEl) {
+          const targetEp = zoomEl.getAttribute("data-pm-zoom-epic");
+          if (targetEp && targetEp !== selectedEpic) {
+            ev.preventDefault();
+            hideTip();
+            state.progressMapPrevScope = selectedEpic;
+            state.progressMapAutoFollow = false;
+            state.progressMapEpic = targetEp;
+            renderProgressMap(host, s, { ...h, silent: false });
+          }
+        }
+      });
+    }
+
+    if (!_pmEscBound && _HAS_DOCUMENT && typeof document.addEventListener === "function") {
+      _pmEscBound = true;
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Escape" || !state.progressMapPrevScope) return;
+        if (state.tab !== "overview") return;
+        const activeTag = document.activeElement && document.activeElement.tagName
+          ? String(document.activeElement.tagName).toLowerCase()
+          : "";
+        if (activeTag === "input" || activeTag === "textarea" || activeTag === "select") return;
+        if (document.querySelector && document.querySelector("dialog[open]")) return;
+        const liveHost = document.getElementById("overviewProgressMapHost");
+        if (!liveHost || liveHost.hidden) return;
         ev.preventDefault();
-        hideTip();
-        const uid = nodeEl.getAttribute("data-pm-uid");
-        if (uid) inspectFn(uid);
+        state.progressMapEpic = state.progressMapPrevScope;
+        state.progressMapPrevScope = null;
+        state.progressMapAutoFollow = false;
+        renderProgressMap(liveHost, SNAP || s, { esc, openItemInspector, setTab });
       });
     }
 
@@ -31354,6 +31564,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
               esc,
               openItemInspector,
               setTab,
+              silent: true,
             });
           } catch (e) {}
         }
@@ -35121,6 +35332,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       pickLatestEpicId,
       pickJumpToNowTarget,
       pickDefaultProgressMapEpic,
+      isNonEpicTriageStream,
       isCardActivelyExecutingByAgent,
       collectLiveSwarmContext,
       buildActiveEpicsProgressModel,
