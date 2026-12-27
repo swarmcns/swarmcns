@@ -70,6 +70,7 @@ MIN_TIMEOUT_SECONDS: float = 0.5
 MAX_TIMEOUT_SECONDS: float = 30.0
 MAX_RESPONSE_BYTES: int = 1024 * 1024  # 1 MiB hard cap
 DEFAULT_CACHE_TTL_SECONDS: int = 300
+DEFAULT_CACHE_MAX_BYTES: int = 50 * 1024 * 1024  # 50 MiB LRU cap for ~/.cns/hub_cache/
 MAX_REDIRECTS: int = 3
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -453,6 +454,118 @@ def _cache_entry_path(cdir: Path, key: str) -> Path:
     return cdir / f"{digest}.json"
 
 
+def _resolve_cache_max_bytes(
+    *,
+    override: int | None = None,
+    repo_root: Path | str | None = None,
+) -> int:
+    """Resolve ``hub.cache_max_bytes`` from override, repo config, user hub.yaml, or 50 MiB default."""
+    if override is not None and not isinstance(override, bool):
+        try:
+            return max(0, int(override))
+        except (TypeError, ValueError):
+            pass
+    if repo_root is not None:
+        try:
+            cfg_path = cns_config.resolve_repo_config_file(Path(repo_root).expanduser().resolve())
+            if cfg_path is not None:
+                rcfg = cns_config.load_repo_config(path=cfg_path)
+                hub_sec = rcfg.get("hub") if isinstance(rcfg, Mapping) else None
+                if isinstance(hub_sec, Mapping):
+                    raw_val = hub_sec.get("cache_max_bytes")
+                    if isinstance(raw_val, int) and not isinstance(raw_val, bool) and raw_val >= 0:
+                        return int(raw_val)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        ucfg = load_user_hub_config()
+        raw_user = ucfg.get("cache_max_bytes")
+        if raw_user is None and isinstance(ucfg.get("hub"), Mapping):
+            raw_user = ucfg["hub"].get("cache_max_bytes")
+        if isinstance(raw_user, int) and not isinstance(raw_user, bool) and raw_user >= 0:
+            return int(raw_user)
+    except Exception:  # noqa: BLE001
+        pass
+    return DEFAULT_CACHE_MAX_BYTES
+
+
+def _spi_evict_cache_entry(path: Path, *, root: Path) -> None:
+    """Evict a cache entry strictly via Storage SPI (``transition_bucket`` -> ``trash`` -> ``purge_trashed_only``)."""
+    reg = cns_storage.StoreRegistry.for_repo(root)
+    src_ref = reg.to_ref(path, repo_root=root, for_write=False)
+    dst_ref = cns_storage.ObjRef(
+        backend=src_ref.backend,
+        mount=src_ref.mount,
+        logical_key=f"trash/{path.name}",
+    )
+    provider = reg.get_provider(src_ref.mount)
+    provider.transition_bucket(
+        src_ref,
+        dst_ref,
+        None,
+        expected_src_version=cns_storage.UNCONDITIONAL,
+        scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+    )
+    provider.purge_trashed_only(
+        dst_ref,
+        actor="hub_cache_lru",
+        reason="hub_cache_max_bytes_lru_eviction",
+        gate_verdict=cns_storage.PURGE_ALLOWED_GATE_VERDICT,
+    )
+
+
+def _evict_cache_lru(
+    cdir: Path,
+    *,
+    max_bytes: int | None = None,
+    protect_entry: Path | None = None,
+) -> int:
+    """Evict least-recently-used JSON cache entries in ``cdir`` until total size <= ``max_bytes``."""
+    cap = DEFAULT_CACHE_MAX_BYTES if max_bytes is None else max(0, int(max_bytes))
+    try:
+        cdir_res = cdir.resolve()
+        if not cdir_res.is_dir():
+            return 0
+    except OSError:
+        return 0
+    entries: list[tuple[int, int, Path]] = []
+    total_bytes = 0
+    protect_res = protect_entry.resolve() if protect_entry is not None else None
+    try:
+        for child in cdir_res.iterdir():
+            if child.suffix != ".json" or child.is_symlink():
+                continue
+            try:
+                st = child.lstat()
+            except OSError:
+                continue
+            if not (st.st_mode & 0o100000):  # regular file check (S_IFREG)
+                continue
+            size = int(st.st_size)
+            total_bytes += size
+            mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+            entries.append((mtime_ns, size, child))
+    except OSError:
+        return 0
+    if total_bytes <= cap:
+        return 0
+    # Oldest mtime first; keep protected newly-written entry last if possible.
+    entries.sort(key=lambda item: (1 if (protect_res is not None and item[2].resolve() == protect_res) else 0, item[0]))
+    evicted = 0
+    for _mtime_ns, size, path in entries:
+        if total_bytes <= cap:
+            break
+        if protect_res is not None and path.resolve() == protect_res and len(entries) > 1:
+            continue
+        try:
+            _spi_evict_cache_entry(path, root=cdir_res)
+            total_bytes -= size
+            evicted += 1
+        except Exception:  # noqa: BLE001
+            continue
+    return evicted
+
+
 def _read_cache(
     key: str,
     *,
@@ -471,7 +584,13 @@ def _read_cache(
         if ttl_seconds >= 0 and (time.time() - cached_at) > ttl_seconds:
             return None
         data = raw.get("data")
-        return data if isinstance(data, dict) else None
+        if isinstance(data, dict):
+            try:
+                os.utime(entry, None)
+            except OSError:
+                pass
+            return data
+        return None
     except Exception:  # noqa: BLE001
         return None
 
@@ -481,8 +600,12 @@ def _write_cache(
     data: Mapping[str, Any],
     *,
     repo_root: Path | str | None = None,
+    max_bytes: int | None = None,
 ) -> None:
     try:
+        eff_max = _resolve_cache_max_bytes(override=max_bytes, repo_root=repo_root)
+        if eff_max <= 0:
+            return
         cdir = _ensure_cache_dir(repo_root=repo_root)
         entry = _cache_entry_path(cdir, key)
         if entry.is_symlink():
@@ -498,6 +621,7 @@ def _write_cache(
                 os.chmod(entry, 0o600)
             except OSError:
                 pass
+        _evict_cache_lru(cdir, max_bytes=eff_max, protect_entry=entry)
     except Exception:  # noqa: BLE001
         pass
 
@@ -815,6 +939,7 @@ class HubClient:
         allow_local_hub: bool = False,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         cache_ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS,
+        cache_max_bytes: int | None = None,
         use_cache: bool = True,
         opener: Any = None,
         ssl_context: ssl.SSLContext | None = None,
@@ -833,6 +958,7 @@ class HubClient:
         self._opener = opener
         self._ssl_context = ssl_context
         self._repo_root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+        self.cache_max_bytes = _resolve_cache_max_bytes(override=cache_max_bytes, repo_root=self._repo_root)
         self._staging_key = staging_key
 
     def _build_url(self, path: str, query: Mapping[str, Any] | None = None) -> str:
@@ -940,7 +1066,12 @@ class HubClient:
 
         sanitized = sanitize_remote_payload(decoded)
         if eff_cache:
-            _write_cache(cleaned_url, sanitized, repo_root=self._repo_root)
+            _write_cache(
+                cleaned_url,
+                sanitized,
+                repo_root=self._repo_root,
+                max_bytes=self.cache_max_bytes,
+            )
         return sanitized
 
     def list_swarms(
@@ -952,6 +1083,7 @@ class HubClient:
         bounty_only: bool = False,
         sort: str | None = None,
         limit: int = 20,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
         eff_limit = max(1, min(100, int(limit or 20)))
         query: dict[str, Any] = {"limit": eff_limit}
@@ -965,6 +1097,8 @@ class HubClient:
             query["has_bounty"] = "true"
         if sort:
             query["sort"] = str(sort).strip()
+        if cursor is not None and str(cursor).strip():
+            query["cursor"] = str(cursor).strip()
         data = self.get_json("/swarms", query=query)
         raw_items = data.get("swarms") if isinstance(data.get("swarms"), list) else data.get("items") or []
         fenced_entries = [fence_hub_entry(e) for e in raw_items if isinstance(e, Mapping)]
@@ -1045,6 +1179,7 @@ class HubClient:
 
 
 __all__ = [
+    "DEFAULT_CACHE_MAX_BYTES",
     "DEFAULT_CACHE_TTL_SECONDS",
     "DEFAULT_HUB_API_URL",
     "DEFAULT_HUB_ORIGIN",

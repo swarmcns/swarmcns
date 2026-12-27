@@ -12,6 +12,7 @@ edits on cards currently claimed by an active agent (HTTP ``409 card_claimed_by_
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import copy
 import functools
@@ -136,6 +137,14 @@ try:
     import cns_cloud_brief
 except ImportError:  # pragma: no cover
     cns_cloud_brief = None  # type: ignore[assignment]
+try:
+    import cns_scale
+except ImportError:  # pragma: no cover
+    cns_scale = None  # type: ignore[assignment]
+try:
+    import cns_board_digest
+except ImportError:  # pragma: no cover
+    cns_board_digest = None  # type: ignore[assignment]
 cns_mcp_http: Any = None
 
 
@@ -11066,6 +11075,11 @@ class _RepoContext:
         self._board_cache: dict[tuple[str, str, str, str], tuple[bytes, str]] = {}
         self._overview_cache_lock = threading.Lock()
         self._overview_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._route_etag_cache_lock = threading.Lock()
+        self._route_etag_cache: dict[tuple[str, str], tuple[str, bytes, bytes | None]] = {}
+        self._tier1_store_lock = threading.Lock()
+        self._tier1_store: Any = None
+        self._tier1_store_key: tuple[int, int] | None = None
         self._bg_refresh_lock = threading.Lock()
         self._bg_refresh_inflight: set[tuple[str, str]] = set()
         self._disk_cache_enabled = os.environ.get("CNS_DASHBOARD_DISK_CACHE", "1").strip().lower() not in (
@@ -12635,6 +12649,28 @@ class _RepoContext:
                 snap["board"] = self.enrich_board_payload(snap["board"], viewer=eff_viewer)
                 snap["human_waits"] = list(snap["board"].get("human_waits") or [])
             raw_bytes = json.dumps(snap, ensure_ascii=False).encode("utf-8")
+            gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+            items_by_uid: dict[str, dict[str, Any]] = {}
+            for _it in (snap.get("items") or []):
+                if isinstance(_it, dict) and _it.get("uid"):
+                    items_by_uid[str(_it["uid"])] = _it
+            specs_by_uid: dict[str, dict[str, Any]] = {}
+            for _ep in (snap.get("epics") or []):
+                if not isinstance(_ep, dict):
+                    continue
+                _ep_id = str(_ep.get("id") or "")
+                _cand_docs = ([_ep.get("master_doc")] if _ep.get("master_doc") else []) + list(_ep.get("specs") or [])
+                for _sp in _cand_docs:
+                    if not isinstance(_sp, dict) or not _sp.get("path"):
+                        continue
+                    _sp_id = str(_sp.get("id") or "")
+                    for _k in (f"spec/{_ep_id}/{_sp_id}", f"{_ep_id}/{_sp_id}", _sp_id, _sp.get("rel_path")):
+                        if _k:
+                            specs_by_uid.setdefault(str(_k), _sp)
+            decisions_by_uid: dict[str, dict[str, Any]] = {}
+            for _dec in (snap.get("decisions") or []):
+                if isinstance(_dec, dict) and _dec.get("uid"):
+                    decisions_by_uid[str(_dec["uid"])] = _dec
             sem_snap_hash = str(snap_meta.get("snapshot_hash") or "")
             sem_board = snap.get("board") or {}
             sem_board_hash = str(sem_board.get("board_hash") or "")
@@ -12692,6 +12728,10 @@ class _RepoContext:
                 "repo_sig": cur_sig,
                 "snapshot": snap,
                 "json_bytes": raw_bytes,
+                "gzip_bytes": gz_bytes,
+                "items_by_uid": items_by_uid,
+                "specs_by_uid": specs_by_uid,
+                "decisions_by_uid": decisions_by_uid,
                 "etag": etag,
                 "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
             }
@@ -12701,7 +12741,7 @@ class _RepoContext:
                     self.cache[viewer_cache_key] = built
                     self._skip_disk_load_keys.discard(viewer_cache_key)
                     self._disk_cache_fresh_keys.add(viewer_cache_key)
-                    save_disk = True
+                    save_disk = len(raw_bytes) <= self._DISK_CACHE_MAX_BYTES
             if save_disk:
                 self._save_disk_snapshot_cache(
                     eff_viewer=eff_viewer,
@@ -12714,10 +12754,473 @@ class _RepoContext:
             self.build_lock.release()
 
     _OVERVIEW_CACHE_MAX_ENTRIES = 16
+    _ROUTE_ETAG_CACHE_MAX_ENTRIES = 64
+
+    def _close_tier1_store(self) -> None:
+        with self._tier1_store_lock:
+            store = self._tier1_store
+            self._tier1_store = None
+            self._tier1_store_key = None
+        if store is not None:
+            try:
+                store.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _tier1_db_dir(self) -> Path | None:
+        """Return ``.cns-local/tier1`` when ``storage.mode == 'git_indexed'`` (zero ``sqlite3`` import)."""
+        if cns_scale is None:
+            return None
+        try:
+            rcfg = cns_config.load_repo_config(self.config_path, repo_root=self.repo_root)
+            if not cns_scale.is_tier1_indexed(self.repo_root, cfg=rcfg):
+                return None
+            db_dir = cns_config.resolve_repo_state_dir(self.repo_root, ".cns-local", for_write=False) / cns_scale.TIER1_DIR_NAME
+            state_db = db_dir / "state.sqlite"
+            if not state_db.is_file() or state_db.is_symlink():
+                return None
+            return db_dir
+        except Exception:  # noqa: BLE001
+            return None
+
+    def get_tier1_store(self) -> Any | None:
+        """Lazily return a pooled Tier-1 ``SqliteLocalStore`` if ``git_indexed`` DB exists (zero Tier-0 import)."""
+        db_dir = self._tier1_db_dir()
+        if db_dir is None:
+            return None
+        state_db = db_dir / "state.sqlite"
+        try:
+            d_st = os.lstat(str(db_dir))
+            f_st = os.lstat(str(state_db))
+            key = (int(d_st.st_ino), int(f_st.st_ino))
+        except OSError:
+            return None
+        with self._tier1_store_lock:
+            if self._tier1_store is not None and self._tier1_store_key == key:
+                return self._tier1_store
+            old = self._tier1_store
+            self._tier1_store = None
+            self._tier1_store_key = None
+        if old is not None:
+            try:
+                old.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            rcfg = cns_config.load_repo_config(self.config_path, repo_root=self.repo_root)
+            store = cns_scale._open_tier1_store(self.repo_root, cfg=rcfg)
+        except Exception:  # noqa: BLE001
+            return None
+        with self._tier1_store_lock:
+            self._tier1_store = store
+            self._tier1_store_key = key
+        return store
+
+    def _tier1_visible_scopes_clause(self, viewer: Any) -> tuple[str, list[str]] | None:
+        scopes = sorted(str(s) for s in getattr(viewer, "visible", frozenset()) if s)
+        if not scopes:
+            return None
+        placeholders = ",".join("?" for _ in scopes)
+        return f"scope_id IN ({placeholders})", scopes
+
+    def _compute_tier1_overview_sig(self, store: Any, viewer: Any) -> str | None:
+        """Fast SQLite-backed overview signature (zero max_depth=6 os.lstat tree walk)."""
+        eff_viewer, _ = self._resolve_eff_viewer(viewer)
+        v_hash = str(eff_viewer.viewer_clearance_hash)
+        sc = self._tier1_visible_scopes_clause(eff_viewer)
+        mid = str(getattr(store, "_mount_id", "tier1_index"))
+        try:
+            if sc is None:
+                c_cnt, c_upd, e_max = 0, "", 0
+            else:
+                sc_sql, sc_params = sc
+                c_row = store._state_db.run_read(
+                    lambda conn: conn.execute(
+                        f"SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM card_index WHERE mount_id = ? AND {sc_sql}",
+                        (mid, *sc_params),
+                    ).fetchone()
+                )
+                e_row = store._state_db.run_read(
+                    lambda conn: conn.execute(
+                        f"SELECT COALESCE(MAX(seq), 0) FROM card_events WHERE mount_id = ? AND {sc_sql}",
+                        (mid, *sc_params),
+                    ).fetchone()
+                )
+                c_cnt = int(c_row[0]) if c_row else 0
+                c_upd = str(c_row[1]) if c_row else ""
+                e_max = int(e_row[0]) if e_row else 0
+            cfg_sig = ""
+            cfg_p = self.config_path or cns_config.resolve_repo_config_file(self.repo_root)
+            if cfg_p is not None and cfg_p.is_file():
+                try:
+                    cst = os.lstat(str(cfg_p))
+                    cfg_sig = f"{int(cst.st_mtime_ns)}:{int(cst.st_size)}"
+                except OSError:
+                    cfg_sig = ""
+            raw = f"t1|r:{self.repo_id}|v:{v_hash}|c:{c_cnt}:{c_upd}|e:{e_max}|cfg:{cfg_sig}"
+            return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24]
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _build_tier1_overview_payload(self, store: Any, viewer: Any) -> dict[str, Any]:
+        """Compute ``/api/overview.json`` directly via SQLite aggregates (never calls ``get_snapshot_entry``)."""
+        eff_viewer, _ = self._resolve_eff_viewer(viewer)
+        sc = self._tier1_visible_scopes_clause(eff_viewer)
+        mid = str(getattr(store, "_mount_id", "tier1_index"))
+        status_counts: dict[str, int] = {}
+        epics_map: dict[str, dict[str, Any]] = {}
+        total_cards = 0
+        event_count = 0
+        max_event_seq = 0
+        if sc is not None:
+            sc_sql, sc_params = sc
+            grouped = store._state_db.run_read(
+                lambda conn: conn.execute(
+                    f"SELECT epic_id, status, COUNT(*) AS cnt FROM card_index "
+                    f"WHERE mount_id = ? AND {sc_sql} GROUP BY epic_id, status ORDER BY epic_id ASC, status ASC",
+                    (mid, *sc_params),
+                ).fetchall()
+            )
+            for row in grouped:
+                ep_id = str(row[0] or "")
+                st = str(row[1] or "todo").strip().lower()
+                cnt = int(row[2] or 0)
+                total_cards += cnt
+                status_counts[st] = status_counts.get(st, 0) + cnt
+                ep_entry = epics_map.setdefault(
+                    ep_id,
+                    {"id": ep_id, "card_count": 0, "status_counts": {}, "done_count": 0, "active_count": 0},
+                )
+                ep_entry["card_count"] += cnt
+                ep_entry["status_counts"][st] = cnt
+                if st in _OVERVIEW_DONE_STATUSES:
+                    ep_entry["done_count"] += cnt
+                elif st in ("in_progress", "claimed", "active"):
+                    ep_entry["active_count"] += cnt
+            ev_row = store._state_db.run_read(
+                lambda conn: conn.execute(
+                    f"SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM card_events WHERE mount_id = ? AND {sc_sql}",
+                    (mid, *sc_params),
+                ).fetchone()
+            )
+            if ev_row:
+                event_count = int(ev_row[0] or 0)
+                max_event_seq = int(ev_row[1] or 0)
+        epics_list = list(epics_map.values())
+        return {
+            "schema_version": 2,
+            "progressive_tier": "overview",
+            "storage_mode": "git_indexed",
+            "source": "sqlite",
+            "progressive_incomplete_tabs": list(_OVERVIEW_INCOMPLETE_TABS),
+            "meta": {
+                "repo_id": self.repo_id,
+                "storage_mode": "git_indexed",
+                "total_cards": total_cards,
+                "status_counts": status_counts,
+                "epic_count": len(epics_list),
+                "event_count": event_count,
+                "max_event_seq": max_event_seq,
+                "untrusted_forced_readonly": self.forced_readonly,
+                "trust_warnings": list(self.trust_warnings),
+                "trust_status": self.trust_status,
+                "visible_scopes": sorted(eff_viewer.visible),
+                "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+            },
+            "status_counts": status_counts,
+            "total_cards": total_cards,
+            "epics": epics_list,
+            "items": [],
+            "decisions": [],
+            "owner_inbox": [],
+            "dag": {"nodes": [], "edges": []},
+            "knowledge": {"nodes": [], "edges": []},
+            "audit": {"stale_evidence": [], "awaiting_owner": [], "overdue_ledger": [], "parse_errors": []},
+            "telemetry": {},
+            "proof_readiness": {},
+            "board": {},
+            "sentinels": [],
+            "human_waits": [],
+            "chronology_count": event_count,
+        }
+
+    def query_items_page(
+        self,
+        *,
+        viewer: Any = None,
+        epic: str | None = None,
+        status: str | None = None,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Keyset-paginated card items (Tier-1 SQLite fast path with Tier-0 snapshot fallback)."""
+        eff_viewer, _ = self._resolve_eff_viewer(viewer)
+        eff_limit = max(1, min(int(limit or 50), 250))
+        cur_epic, cur_card = _decode_item_cursor(cursor)
+        store = self.get_tier1_store()
+        if store is not None:
+            sc = self._tier1_visible_scopes_clause(eff_viewer)
+            if sc is None:
+                return {
+                    "ok": True,
+                    "source": "sqlite",
+                    "items": [],
+                    "total": 0,
+                    "limit": eff_limit,
+                    "next_cursor": None,
+                    "has_more": False,
+                    "visible_scopes": [],
+                    "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+                }
+            mid = str(getattr(store, "_mount_id", "tier1_index"))
+            sc_sql, sc_params = sc
+            base_clauses = ["mount_id = ?", sc_sql]
+            base_params: list[Any] = [mid, *sc_params]
+            if epic:
+                base_clauses.append("epic_id = ?")
+                base_params.append(str(epic).strip())
+            if status:
+                base_clauses.append("status = ?")
+                base_params.append(str(status).strip().lower())
+            base_where = " AND ".join(base_clauses)
+
+            page_clauses = list(base_clauses)
+            page_params = list(base_params)
+            if cur_epic is not None and cur_card is not None:
+                page_clauses.append("(epic_id > ? OR (epic_id = ? AND card_id > ?))")
+                page_params.extend([cur_epic, cur_epic, cur_card])
+            page_where = " AND ".join(page_clauses)
+
+            total_row = store._state_db.run_read(
+                lambda conn: conn.execute(
+                    f"SELECT COUNT(*) FROM card_index WHERE {base_where}",
+                    tuple(base_params),
+                ).fetchone()
+            )
+            total = int(total_row[0]) if total_row else 0
+            rows = store._state_db.run_read(
+                lambda conn: conn.execute(
+                    f"SELECT epic_id, card_id, card_uid, scope_id, status, owner, claim_epoch, "
+                    f"priority, stage, owns_paths_json, depends_on_json, updated_at "
+                    f"FROM card_index WHERE {page_where} ORDER BY epic_id ASC, card_id ASC LIMIT ?",
+                    (*page_params, eff_limit + 1),
+                ).fetchall()
+            )
+            has_more = len(rows) > eff_limit
+            page_rows = rows[:eff_limit]
+            items = [
+                {
+                    "epic_id": str(r[0]),
+                    "card_id": str(r[1]),
+                    "uid": str(r[2]),
+                    "scope_id": str(r[3]),
+                    "status": str(r[4]),
+                    "owner": r[5],
+                    "claim_epoch": int(r[6] or 0),
+                    "priority": str(r[7] or ""),
+                    "stage": str(r[8] or ""),
+                    "owns_paths": json.loads(str(r[9] or "[]")),
+                    "depends_on": json.loads(str(r[10] or "[]")),
+                    "updated_at": str(r[11] or ""),
+                }
+                for r in page_rows
+            ]
+            next_cursor = (
+                _encode_item_cursor(items[-1]["epic_id"], items[-1]["card_id"])
+                if (has_more and items)
+                else None
+            )
+            return {
+                "ok": True,
+                "source": "sqlite",
+                "items": items,
+                "total": total,
+                "limit": eff_limit,
+                "next_cursor": next_cursor,
+                "has_more": has_more,
+                "visible_scopes": sorted(eff_viewer.visible),
+                "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+            }
+
+        # Tier-0 graceful in-memory fallback
+        snap = self.get_snapshot(force=False, lite=True, viewer=eff_viewer)
+        all_items = [it for it in (snap.get("items") or []) if isinstance(it, dict)]
+        if epic:
+            ep_f = str(epic).strip()
+            all_items = [it for it in all_items if str(it.get("epic_id") or "") == ep_f]
+        if status:
+            st_f = str(status).strip().lower()
+            all_items = [it for it in all_items if str(it.get("status") or "").strip().lower() == st_f]
+        all_items.sort(key=lambda it: (str(it.get("epic_id") or ""), str(it.get("id") or it.get("card_id") or "")))
+        total = len(all_items)
+        if cur_epic is not None and cur_card is not None:
+            all_items = [
+                it
+                for it in all_items
+                if (str(it.get("epic_id") or ""), str(it.get("id") or it.get("card_id") or "")) > (cur_epic, cur_card)
+            ]
+        has_more = len(all_items) > eff_limit
+        page = all_items[:eff_limit]
+        next_cursor = (
+            _encode_item_cursor(str(page[-1].get("epic_id") or ""), str(page[-1].get("id") or page[-1].get("card_id") or ""))
+            if (has_more and page)
+            else None
+        )
+        return {
+            "ok": True,
+            "source": "snapshot",
+            "items": page,
+            "total": total,
+            "limit": eff_limit,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+            "visible_scopes": sorted(eff_viewer.visible),
+            "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+        }
+
+    def query_events_page(
+        self,
+        *,
+        viewer: Any = None,
+        after_seq: int = 0,
+        limit: int = 100,
+        epic: str | None = None,
+        card_id: str | None = None,
+        source: str = "card",
+    ) -> dict[str, Any]:
+        """Keyset-paginated event stream (Tier-1 SQLite fast path with Tier-0 fallback)."""
+        eff_viewer, _ = self._resolve_eff_viewer(viewer)
+        eff_limit = max(1, min(int(limit or 100), 500))
+        eff_after = max(0, int(after_seq or 0))
+        store = self.get_tier1_store()
+        if store is not None:
+            sc = self._tier1_visible_scopes_clause(eff_viewer)
+            if sc is None:
+                return {
+                    "ok": True,
+                    "source": "sqlite",
+                    "events": [],
+                    "after_seq": eff_after,
+                    "next_after_seq": eff_after,
+                    "limit": eff_limit,
+                    "has_more": False,
+                    "visible_scopes": [],
+                    "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+                }
+            mid = str(getattr(store, "_mount_id", "tier1_index"))
+            sc_sql, sc_params = sc
+            if str(source or "card").strip().lower() == "board":
+                rows = store._board_db.run_read(
+                    lambda conn: conn.execute(
+                        f"SELECT seq, scope_id, event_id, payload_json, created_at "
+                        f"FROM board_events WHERE mount_id = ? AND seq > ? AND {sc_sql} "
+                        f"ORDER BY seq ASC LIMIT ?",
+                        (mid, eff_after, *sc_params, eff_limit + 1),
+                    ).fetchall()
+                )
+                has_more = len(rows) > eff_limit
+                page_rows = rows[:eff_limit]
+                events = [
+                    {
+                        "seq": int(r[0]),
+                        "scope_id": str(r[1]),
+                        "event_id": r[2],
+                        "payload": json.loads(str(r[3] or "{}")),
+                        "created_at": str(r[4] or ""),
+                    }
+                    for r in page_rows
+                ]
+                next_seq = events[-1]["seq"] if events else eff_after
+                return {
+                    "ok": True,
+                    "source": "sqlite_board",
+                    "events": events,
+                    "after_seq": eff_after,
+                    "next_after_seq": next_seq,
+                    "limit": eff_limit,
+                    "has_more": has_more,
+                    "visible_scopes": sorted(eff_viewer.visible),
+                    "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+                }
+
+            clauses = ["mount_id = ?", "seq > ?", sc_sql]
+            params: list[Any] = [mid, eff_after, *sc_params]
+            if epic:
+                clauses.append("epic_id = ?")
+                params.append(str(epic).strip())
+            if card_id:
+                clauses.append("card_id = ?")
+                params.append(str(card_id).strip())
+            where_sql = " AND ".join(clauses)
+            rows = store._state_db.run_read(
+                lambda conn: conn.execute(
+                    f"SELECT seq, epic_id, card_id, scope_id, event_type, payload_json, created_at "
+                    f"FROM card_events WHERE {where_sql} ORDER BY seq ASC LIMIT ?",
+                    (*params, eff_limit + 1),
+                ).fetchall()
+            )
+            has_more = len(rows) > eff_limit
+            page_rows = rows[:eff_limit]
+            events = [
+                {
+                    "seq": int(r[0]),
+                    "epic_id": str(r[1]),
+                    "card_id": str(r[2]),
+                    "scope_id": str(r[3]),
+                    "event_type": str(r[4]),
+                    "payload": json.loads(str(r[5] or "{}")),
+                    "created_at": str(r[6] or ""),
+                }
+                for r in page_rows
+            ]
+            next_seq = events[-1]["seq"] if events else eff_after
+            return {
+                "ok": True,
+                "source": "sqlite",
+                "events": events,
+                "after_seq": eff_after,
+                "next_after_seq": next_seq,
+                "limit": eff_limit,
+                "has_more": has_more,
+                "visible_scopes": sorted(eff_viewer.visible),
+                "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+            }
+
+        # Tier-0 graceful in-memory fallback
+        raw_events = cns_board.read_events(self.repo_root, limit=500, viewer=eff_viewer) if hasattr(cns_board, "read_events") else []
+        if not isinstance(raw_events, list):
+            raw_events = []
+        indexed = [{"seq": i + 1, **ev} for i, ev in enumerate(raw_events) if isinstance(ev, dict)]
+        if epic:
+            ep_f = str(epic).strip()
+            indexed = [ev for ev in indexed if str(ev.get("epic_id") or ev.get("epic") or "") == ep_f]
+        if card_id:
+            c_f = str(card_id).strip()
+            indexed = [ev for ev in indexed if str(ev.get("card_id") or ev.get("card") or "") == c_f]
+        filtered = [ev for ev in indexed if int(ev.get("seq") or 0) > eff_after]
+        has_more = len(filtered) > eff_limit
+        page = filtered[:eff_limit]
+        next_seq = int(page[-1]["seq"]) if page else eff_after
+        return {
+            "ok": True,
+            "source": "board",
+            "events": page,
+            "after_seq": eff_after,
+            "next_after_seq": next_seq,
+            "limit": eff_limit,
+            "has_more": has_more,
+            "visible_scopes": sorted(eff_viewer.visible),
+            "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+        }
 
     def _compute_overview_sig(self, *, viewer: Any = None, repo_sig: str | None = None) -> str | None:
         """Compute viewer-isolated cache signature for ``/api/overview.json``."""
         eff_viewer, _eff_excl = self._resolve_eff_viewer(viewer)
+        t1_store = self.get_tier1_store()
+        if t1_store is not None:
+            t1_sig = self._compute_tier1_overview_sig(t1_store, eff_viewer)
+            if t1_sig is not None:
+                return t1_sig
         v_hash = str(eff_viewer.viewer_clearance_hash)
         r_sig = repo_sig if repo_sig is not None else self._compute_repo_snapshot_sig(viewer=eff_viewer)
         b_sig = self._compute_board_dir_sig(viewer=eff_viewer)
@@ -12739,6 +13242,37 @@ class _RepoContext:
             eff_viewer, _eff_excl = self._resolve_eff_viewer(viewer)
             req_clearance_hash = str(eff_viewer.viewer_clearance_hash)
             use_cache = (not force) and (self.cache_ttl_seconds > 0.0)
+            t1_store = self.get_tier1_store()
+            if t1_store is not None:
+                ov_sig = self._compute_tier1_overview_sig(t1_store, eff_viewer) if use_cache else None
+                if use_cache and ov_sig is not None:
+                    with self._overview_cache_lock:
+                        hit = self._overview_cache.get((self.repo_id, req_clearance_hash, ov_sig))
+                        if hit is not None:
+                            return dict(hit)
+                overview_snap = self._build_tier1_overview_payload(t1_store, eff_viewer)
+                raw_bytes = json.dumps(overview_snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+                sem_key = hashlib.sha256(raw_bytes).hexdigest()[:16]
+                etag = f'"ov1-{sem_key}-{req_clearance_hash}"'
+                built = {
+                    "ts": time.monotonic(),
+                    "overview": overview_snap,
+                    "json_bytes": raw_bytes,
+                    "gzip_bytes": gz_bytes,
+                    "etag": etag,
+                    "viewer_clearance_hash": req_clearance_hash,
+                    "repo_sig": ov_sig,
+                    "overview_sig": ov_sig,
+                }
+                if use_cache and ov_sig is not None:
+                    c_key = (self.repo_id, req_clearance_hash, ov_sig)
+                    with self._overview_cache_lock:
+                        self._overview_cache.pop(c_key, None)
+                        while len(self._overview_cache) >= self._OVERVIEW_CACHE_MAX_ENTRIES:
+                            self._overview_cache.pop(next(iter(self._overview_cache)), None)
+                        self._overview_cache[c_key] = built
+                return dict(built)
             viewer_cache_key = self._snapshot_viewer_cache_key(True, eff_viewer)
             stale_entry: dict[str, Any] | None = None
             ov_sig = self._compute_overview_sig(viewer=eff_viewer) if use_cache else None
@@ -12865,6 +13399,9 @@ class _RepoContext:
             self._board_cache.clear()
         with self._overview_cache_lock:
             self._overview_cache.clear()
+        with self._route_etag_cache_lock:
+            self._route_etag_cache.clear()
+        self._close_tier1_store()
         clear_proof_readiness_cache(self.repo_root)
         if cns_finops is not None and callable(getattr(cns_finops, "clear_finops_caches", None)):
             cns_finops.clear_finops_caches()
@@ -12941,6 +13478,334 @@ class _RepoContext:
             "sentinels": list(snap.get("sentinels") or []),
             "snapshot_hash": str(meta.get("snapshot_hash") or ""),
         }
+
+
+def _encode_item_cursor(epic_id: str, card_id: str) -> str:
+    raw = json.dumps([str(epic_id), str(card_id)], separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_item_cursor(cursor: str | None) -> tuple[str | None, str | None]:
+    raw = str(cursor or "").strip()
+    if not raw:
+        return None, None
+    try:
+        padded = raw + ("=" * (-len(raw) % 4))
+        arr = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if isinstance(arr, list) and len(arr) == 2 and all(isinstance(x, str) for x in arr):
+            return arr[0], arr[1]
+    except Exception:  # noqa: BLE001
+        pass
+    return None, None
+
+
+def _lazy_import_framework_module(name: str) -> Any | None:
+    """Lazy-import an allowlisted sibling framework module without startup overhead."""
+    if name == "cns_cortex":
+        try:
+            if __package__:
+                from . import cns_cortex as _mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _mod
+        except ImportError:
+            pass
+        try:
+            import cns_cortex as _mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _mod2
+        except ImportError:
+            return None
+    if name == "cns_merge_train":
+        try:
+            if __package__:
+                from . import cns_merge_train as _mt_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _mt_mod
+        except ImportError:
+            pass
+        try:
+            import cns_merge_train as _mt_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _mt_mod2
+        except ImportError:
+            return None
+    return None
+
+
+def _read_jsonl_archive_files(
+    repo_root: Path,
+    files: list[tuple[Path, str]],
+    *,
+    limit: int,
+    offset: int,
+    keep_fn: Any,
+    items_key: str,
+) -> dict[str, Any]:
+    """Read newest-first JSONL archive files strictly via Storage SPI with PRIV-06 filtering."""
+    eff_limit = max(1, min(int(limit or 50), 250))
+    eff_offset = max(0, int(offset or 0))
+    kept_total = 0
+    page: list[dict[str, Any]] = []
+    files_scanned = 0
+    for fpath, default_scope in sorted(files, key=lambda pair: pair[0].name, reverse=True):
+        if not fpath.is_file() or fpath.is_symlink():
+            continue
+        raw_text = cns_board._spi_read_text(repo_root, fpath)
+        if not raw_text:
+            continue
+        files_scanned += 1
+        lines = raw_text.splitlines()
+        for raw_line in reversed(lines):
+            s = raw_line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if not keep_fn(rec, default_scope):
+                continue
+            if kept_total >= eff_offset and len(page) < eff_limit:
+                page.append(rec)
+            kept_total += 1
+    has_more = (eff_offset + eff_limit) < kept_total
+    return {
+        "ok": True,
+        items_key: page,
+        "total": kept_total,
+        "offset": eff_offset,
+        "limit": eff_limit,
+        "has_more": has_more,
+        "files_scanned": files_scanned,
+    }
+
+
+def _read_board_events_archive(
+    repo_root: Path,
+    *,
+    limit: int,
+    offset: int,
+    viewer: Any,
+    scope: Mapping[str, Any],
+    filter_private: bool,
+) -> dict[str, Any]:
+    """Read archived board events strictly filtered by PRIV-06 / ViewerContext."""
+    bdir = cns_board.board_dir(repo_root)
+    files: list[tuple[Path, str]] = []
+    pub_dir = bdir / "archive" / "events"
+    if pub_dir.is_dir() and not pub_dir.is_symlink():
+        files.extend((p, "public") for p in pub_dir.glob("*.jsonl") if p.is_file() and not p.is_symlink())
+    # Scoped event archive files default fail-closed to local_private when scope_id is omitted.
+    scopes_dir = bdir / "scopes"
+    if scopes_dir.is_dir() and not scopes_dir.is_symlink():
+        for sc_entry in sorted(scopes_dir.iterdir()):
+            if not sc_entry.is_dir() or sc_entry.is_symlink():
+                continue
+            ev_arc = sc_entry / "events-archive.jsonl"
+            if ev_arc.is_file() and not ev_arc.is_symlink():
+                files.append((ev_arc, "local_private"))
+
+    def _keep(rec: dict[str, Any], default_scope: str) -> bool:
+        ev_scope = str(rec.get("scope_id") or "").strip()
+        if not ev_scope:
+            ev_scope = "local_private" if (rec.get("private") or str(rec.get("visibility") or "").lower() == "private") else default_scope
+        if not viewer.can_see(ev_scope):
+            return False
+        if filter_private and streams.is_board_record_private(rec, scope):
+            return False
+        return True
+
+    return _read_jsonl_archive_files(
+        repo_root,
+        files,
+        limit=limit,
+        offset=offset,
+        keep_fn=_keep,
+        items_key="events",
+    )
+
+
+def _read_ambient_conflicts_archive(
+    repo_root: Path,
+    *,
+    limit: int,
+    offset: int,
+    viewer: Any,
+    scope: Mapping[str, Any],
+    filter_private: bool,
+) -> dict[str, Any]:
+    """Read archived resolved ambient conflicts strictly filtered by PRIV-06 / ViewerContext."""
+    bdir = cns_board.board_dir(repo_root)
+    arc_dir = bdir / "archive" / "ambient-conflicts"
+    files: list[tuple[Path, str]] = []
+    if arc_dir.is_dir() and not arc_dir.is_symlink():
+        files.extend((p, "public") for p in arc_dir.glob("*.jsonl") if p.is_file() and not p.is_symlink())
+
+    def _keep(rec: dict[str, Any], default_scope: str) -> bool:
+        rec_scope = str(rec.get("scope_id") or "").strip()
+        if not rec_scope:
+            rec_scope = "local_private" if (rec.get("private") or str(rec.get("visibility") or "").lower() == "private") else default_scope
+        if not viewer.can_see(rec_scope):
+            return False
+        if filter_private and streams.is_board_record_private(rec, scope):
+            return False
+        return True
+
+    return _read_jsonl_archive_files(
+        repo_root,
+        files,
+        limit=limit,
+        offset=offset,
+        keep_fn=_keep,
+        items_key="conflicts",
+    )
+
+
+_SCALE_CONFIG_BOARD_MODES = ("flat", "sharded")
+_SCALE_CONFIG_DEFAULT_HUB_CACHE_BYTES = 50 * 1024 * 1024
+
+
+def _collect_scale_config_payload(ctx: _RepoContext, *, viewer: Any) -> dict[str, Any]:
+    """Return Wave 2 Core Admin scale configuration plus ``config_sha256`` for CAS updates."""
+    cfg_p = ctx.config_path or cns_config.resolve_repo_config_file(ctx.repo_root)
+    raw_existing = ""
+    if cfg_p is not None and cfg_p.is_file() and not cfg_p.is_symlink():
+        raw_existing = cns_board._spi_read_text(ctx.repo_root, cfg_p) or ""
+    cfg_sha256 = hashlib.sha256(raw_existing.encode("utf-8")).hexdigest() if raw_existing else ""
+    rcfg = cns_config.yaml_safe_load(raw_existing) if raw_existing.strip() else {}
+    if not isinstance(rcfg, dict):
+        rcfg = {}
+
+    storage_cfg = cns_config.load_storage_config(rcfg)
+    leases_cfg = cns_config.load_leases_config(rcfg)
+    board_cfg = cns_board.load_board_scale_config(ctx.repo_root) if hasattr(cns_board, "load_board_scale_config") else {}
+    raw_board = rcfg.get("board") if isinstance(rcfg.get("board"), dict) else {}
+    raw_hub = rcfg.get("hub") if isinstance(rcfg.get("hub"), dict) else {}
+    hub_cache_max = raw_hub.get("cache_max_bytes", _SCALE_CONFIG_DEFAULT_HUB_CACHE_BYTES)
+    if isinstance(hub_cache_max, bool) or not isinstance(hub_cache_max, int) or hub_cache_max < 0:
+        hub_cache_max = _SCALE_CONFIG_DEFAULT_HUB_CACHE_BYTES
+
+    return {
+        "ok": True,
+        "repo_id": ctx.repo_id,
+        "writable": bool(ctx.writable),
+        "config_sha256": cfg_sha256,
+        "storage": {
+            "mode": str(storage_cfg.get("mode", "git_plain")),
+            "fsync_mode": str(storage_cfg.get("fsync_mode", "strict")),
+        },
+        "board": {
+            "mode": str(raw_board.get("mode") or board_cfg.get("mode") or "flat"),
+            "max_channel_messages": int(raw_board.get("max_channel_messages", board_cfg.get("max_channel_messages", 500))),
+            "max_unacked_critical_per_agent": int(
+                raw_board.get(
+                    "max_unacked_critical_per_agent",
+                    board_cfg.get("max_unacked_critical_per_agent", 10),
+                )
+            ),
+        },
+        "leases": {
+            "default_ttl_seconds": int(leases_cfg.get("default_ttl_seconds", 1800)),
+            "auto_reclaim_enabled": bool(leases_cfg.get("auto_reclaim_enabled", False)),
+        },
+        "hub": {
+            "cache_max_bytes": int(hub_cache_max),
+        },
+        "visible_scopes": sorted(viewer.visible),
+        "viewer_clearance_hash": viewer.viewer_clearance_hash,
+    }
+
+
+def _apply_scale_config_update(cur_cfg: dict[str, Any], body: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Validate and merge Wave 2 scale-config sections into ``cur_cfg``."""
+    updated = dict(cur_cfg)
+    errors: list[str] = []
+
+    if "storage" in body and body.get("storage") is not None:
+        raw_st = body.get("storage")
+        if not isinstance(raw_st, dict):
+            errors.append("storage must be a mapping")
+        else:
+            merged_st = dict(updated.get("storage")) if isinstance(updated.get("storage"), dict) else {}
+            for k in ("mode", "fsync_mode"):
+                if k in raw_st and raw_st[k] is not None:
+                    merged_st[k] = raw_st[k]
+            unknown_st = sorted(str(k) for k in raw_st if str(k) not in ("mode", "fsync_mode"))
+            if unknown_st:
+                errors.append(f"storage has unsupported scale-config key(s): {', '.join(unknown_st)}")
+            st_errs = cns_config.validate_storage_config({"storage": merged_st})
+            errors.extend(st_errs)
+            if not st_errs:
+                updated["storage"] = merged_st
+
+    if "board" in body and body.get("board") is not None:
+        raw_bd = body.get("board")
+        if not isinstance(raw_bd, dict):
+            errors.append("board must be a mapping")
+        else:
+            merged_bd = dict(updated.get("board")) if isinstance(updated.get("board"), dict) else {}
+            allowed_bd = ("mode", "max_channel_messages", "max_unacked_critical_per_agent")
+            unknown_bd = sorted(str(k) for k in raw_bd if str(k) not in allowed_bd)
+            if unknown_bd:
+                errors.append(f"board has unsupported scale-config key(s): {', '.join(unknown_bd)}")
+            if "mode" in raw_bd and raw_bd["mode"] is not None:
+                bmode = str(raw_bd["mode"]).strip()
+                if bmode not in _SCALE_CONFIG_BOARD_MODES:
+                    errors.append(f"board.mode must be one of {', '.join(_SCALE_CONFIG_BOARD_MODES)}")
+                else:
+                    merged_bd["mode"] = bmode
+            if "max_channel_messages" in raw_bd and raw_bd["max_channel_messages"] is not None:
+                mcm = raw_bd["max_channel_messages"]
+                if isinstance(mcm, bool) or not isinstance(mcm, int) or mcm < 10 or mcm > 100000:
+                    errors.append("board.max_channel_messages must be an integer between 10 and 100000")
+                else:
+                    merged_bd["max_channel_messages"] = mcm
+            if "max_unacked_critical_per_agent" in raw_bd and raw_bd["max_unacked_critical_per_agent"] is not None:
+                muc = raw_bd["max_unacked_critical_per_agent"]
+                if isinstance(muc, bool) or not isinstance(muc, int) or muc < 1 or muc > 1000:
+                    errors.append("board.max_unacked_critical_per_agent must be an integer between 1 and 1000")
+                else:
+                    merged_bd["max_unacked_critical_per_agent"] = muc
+            updated["board"] = merged_bd
+
+    if "leases" in body and body.get("leases") is not None:
+        raw_ls = body.get("leases")
+        if not isinstance(raw_ls, dict):
+            errors.append("leases must be a mapping")
+        else:
+            merged_ls = dict(updated.get("leases")) if isinstance(updated.get("leases"), dict) else {}
+            allowed_ls = ("default_ttl_seconds", "auto_reclaim_enabled")
+            unknown_ls = sorted(str(k) for k in raw_ls if str(k) not in allowed_ls)
+            if unknown_ls:
+                errors.append(f"leases has unsupported scale-config key(s): {', '.join(unknown_ls)}")
+            for k in allowed_ls:
+                if k in raw_ls and raw_ls[k] is not None:
+                    merged_ls[k] = raw_ls[k]
+            ls_errs = cns_config.validate_leases_config({"leases": merged_ls})
+            errors.extend(ls_errs)
+            if not ls_errs:
+                updated["leases"] = merged_ls
+
+    if "hub" in body and body.get("hub") is not None:
+        raw_hub = body.get("hub")
+        if not isinstance(raw_hub, dict):
+            errors.append("hub must be a mapping")
+        else:
+            merged_hub = dict(updated.get("hub")) if isinstance(updated.get("hub"), dict) else {}
+            unknown_hub = sorted(str(k) for k in raw_hub if str(k) != "cache_max_bytes")
+            if unknown_hub:
+                errors.append(f"hub has unsupported scale-config key(s): {', '.join(unknown_hub)}")
+            if "cache_max_bytes" in raw_hub and raw_hub["cache_max_bytes"] is not None:
+                cmb = raw_hub["cache_max_bytes"]
+                if isinstance(cmb, bool) or not isinstance(cmb, int) or cmb < 0 or cmb > 10 * 1024 * 1024 * 1024:
+                    errors.append("hub.cache_max_bytes must be an integer between 0 and 10737418240")
+                else:
+                    merged_hub["cache_max_bytes"] = cmb
+            updated["hub"] = merged_hub
+
+    return updated, errors
 
 
 def _read_archive_private_filtered(
@@ -14623,14 +15488,18 @@ def create_live_server(
             head_only: bool = False,
             etag: str | None = None,
             vary: tuple[str, ...] | str | None = None,
+            cache_control: str = "no-cache",
+            precompressed_gzip: bytes | None = None,
         ) -> None:
             self._send(
                 status,
                 "application/json; charset=utf-8",
                 json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 head_only=head_only,
+                cache_control=cache_control,
                 etag=etag,
                 vary=vary,
+                precompressed_gzip=precompressed_gzip,
             )
 
         def _send_readonly_error(self, ctx: _RepoContext, action_label: str) -> None:
@@ -15262,12 +16131,24 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
+                ext_tabs = _collect_extension_tabs_for_repo(ctx.repo_root)
+                if not ext_tabs and not svs["server_restart_required"] and not svs["assets_changed"] and isinstance(snap_entry.get("json_bytes"), (bytes, bytearray)):
+                    # Serve pre-encoded json_bytes + gzip directly without re-running json.dumps
+                    self._send(
+                        200,
+                        "application/json; charset=utf-8",
+                        snap_entry["json_bytes"],
+                        head_only=head_only,
+                        etag=etag,
+                        vary=_SCOPE_VARY_HEADERS,
+                        precompressed_gzip=snap_entry.get("gzip_bytes"),
+                    )
+                    return
                 snap_payload = {
                     **snap_entry["snapshot"],
                     "cns_version": boot_eos_version,
                     "server_version_status": svs,
                 }
-                ext_tabs = _collect_extension_tabs_for_repo(ctx.repo_root)
                 if ext_tabs:
                     snap_meta = dict(snap_payload.get("meta") or {})
                     snap_meta["extension_tabs"] = ext_tabs
@@ -15359,69 +16240,86 @@ def create_live_server(
                 doc_title = ""
                 target_path: Path | None = None
                 if req_uid:
-                    snap = ctx.get_snapshot(force=False, lite=True, viewer=req_viewer)
-                    for it in snap.get("items") or []:
-                        if it.get("uid") == req_uid and it.get("path"):
-                            target_path = Path(str(it["path"]))
-                            doc_title = str(it.get("title") or req_uid)
-                            break
-                    if target_path is None:
-                        for ep_rec in snap.get("epics") or []:
-                            ep_id = str(ep_rec.get("id") or "")
-                            cand_docs = ([ep_rec.get("master_doc")] if ep_rec.get("master_doc") else []) + list(ep_rec.get("specs") or [])
-                            for sp in cand_docs:
-                                if not isinstance(sp, dict) or not sp.get("path"):
-                                    continue
-                                sp_id = str(sp.get("id") or "")
-                                if req_uid in (f"spec/{ep_id}/{sp_id}", f"{ep_id}/{sp_id}", sp_id, sp.get("rel_path")):
-                                    target_path = Path(str(sp["path"]))
-                                    doc_title = str(sp.get("title") or sp_id)
-                                    break
-                            if target_path is not None:
+                    snap_entry = ctx.get_snapshot_entry(force=False, lite=True, viewer=req_viewer)
+                    snap = snap_entry["snapshot"]
+                    items_map = snap_entry.get("items_by_uid")
+                    if isinstance(items_map, dict):
+                        it_hit = items_map.get(req_uid)
+                        if isinstance(it_hit, dict) and it_hit.get("path"):
+                            target_path = Path(str(it_hit["path"]))
+                            doc_title = str(it_hit.get("title") or req_uid)
+                    else:
+                        for it in snap.get("items") or []:
+                            if it.get("uid") == req_uid and it.get("path"):
+                                target_path = Path(str(it["path"]))
+                                doc_title = str(it.get("title") or req_uid)
                                 break
                     if target_path is None:
-                        for dec in snap.get("decisions") or []:
-                            if dec.get("uid") == req_uid:
-                                if not head_only:
-                                    try:
-                                        _rec_mod = _load_eos_recall()
-                                        if _rec_mod is not None:
-                                            _dec_vis = str(dec.get("visibility") or "").strip().lower()
-                                            _is_priv_dec = (
-                                                _meta_flag_truthy(dec.get("private"))
-                                                or _meta_flag_truthy(dec.get("is_private"))
-                                                or _dec_vis in (
-                                                    "private",
-                                                    "local_private",
-                                                    "repo_private",
-                                                    "tracked",
-                                                )
+                        specs_map = snap_entry.get("specs_by_uid")
+                        if isinstance(specs_map, dict):
+                            sp_hit = specs_map.get(req_uid)
+                            if isinstance(sp_hit, dict) and sp_hit.get("path"):
+                                target_path = Path(str(sp_hit["path"]))
+                                doc_title = str(sp_hit.get("title") or sp_hit.get("id") or req_uid)
+                        else:
+                            for ep_rec in snap.get("epics") or []:
+                                ep_id = str(ep_rec.get("id") or "")
+                                cand_docs = ([ep_rec.get("master_doc")] if ep_rec.get("master_doc") else []) + list(ep_rec.get("specs") or [])
+                                for sp in cand_docs:
+                                    if not isinstance(sp, dict) or not sp.get("path"):
+                                        continue
+                                    sp_id = str(sp.get("id") or "")
+                                    if req_uid in (f"spec/{ep_id}/{sp_id}", f"{ep_id}/{sp_id}", sp_id, sp.get("rel_path")):
+                                        target_path = Path(str(sp["path"]))
+                                        doc_title = str(sp.get("title") or sp_id)
+                                        break
+                                if target_path is not None:
+                                    break
+                    if target_path is None:
+                        dec_map = snap_entry.get("decisions_by_uid")
+                        dec_hit = dec_map.get(req_uid) if isinstance(dec_map, dict) else next((d for d in (snap.get("decisions") or []) if d.get("uid") == req_uid), None)
+                        if isinstance(dec_hit, dict):
+                            dec = dec_hit
+                            if not head_only:
+                                try:
+                                    _rec_mod = _load_eos_recall()
+                                    if _rec_mod is not None:
+                                        _dec_vis = str(dec.get("visibility") or "").strip().lower()
+                                        _is_priv_dec = (
+                                            _meta_flag_truthy(dec.get("private"))
+                                            or _meta_flag_truthy(dec.get("is_private"))
+                                            or _dec_vis in (
+                                                "private",
+                                                "local_private",
+                                                "repo_private",
+                                                "tracked",
                                             )
-                                            _rec_mod.confirm_hebbian_followup(
-                                                ctx.repo_root,
-                                                epic_id=str(dec.get("epic_id") or "") or None,
-                                                decision_ids=[str(dec.get("id") or req_uid)],
-                                                signal_kind="followup_open",
-                                                exclude_private=req_exclude_private,
-                                                caller_is_private=_is_priv_dec,
-                                                is_static_export=False,
-                                            )
-                                    except Exception:  # noqa: BLE001
-                                        pass
-                                self._send_json(
-                                    200,
-                                    {
-                                        "ok": True,
-                                        "uid": req_uid,
-                                        "title": str(dec.get("title") or req_uid),
-                                        "rel_path": str(dec.get("rel_path") or ""),
-                                        "markdown": str(dec.get("markdown") or ""),
-                                        "truncated": False,
-                                    },
-                                    head_only=head_only,
-                                    vary=_SCOPE_VARY_HEADERS,
-                                )
-                                return
+                                        )
+                                        _rec_mod.confirm_hebbian_followup(
+                                            ctx.repo_root,
+                                            epic_id=str(dec.get("epic_id") or "") or None,
+                                            decision_ids=[str(dec.get("id") or req_uid)],
+                                            signal_kind="followup_open",
+                                            exclude_private=req_exclude_private,
+                                            caller_is_private=_is_priv_dec,
+                                            is_static_export=False,
+                                        )
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "uid": req_uid,
+                                    "title": str(dec.get("title") or req_uid),
+                                    "rel_path": str(dec.get("rel_path") or ""),
+                                    "markdown": str(dec.get("markdown") or ""),
+                                    "truncated": False,
+                                },
+                                head_only=head_only,
+                                vary=_SCOPE_VARY_HEADERS,
+                            )
+                            return
                 if target_path is None and req_path:
                     if "\x00" in req_path:
                         self._send_json(400, {"error": "path_escape", "message": "Invalid document path."}, head_only=head_only)
@@ -15926,17 +16824,35 @@ def create_live_server(
                 if resolved is None:
                     return
                 req_viewer, _req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
                 sents = (
                     cns_sentinel.list_sentinels(ctx.repo_root, viewer=req_viewer)
                     if cns_sentinel is not None
                     else []
                 )
                 sents = streams.filter_sentinels_for_private(ctx.repo_root, sents, viewer=req_viewer)
-                self._send_json(
+                raw_bytes = json.dumps({"ok": True, "sentinels": sents}, ensure_ascii=False).encode("utf-8")
+                etag = f'"snt-{hashlib.sha256(raw_bytes).hexdigest()[:16]}-{req_clearance_hash}"'
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
+                    return
+                gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+                with ctx._route_etag_cache_lock:
+                    if len(ctx._route_etag_cache) >= ctx._ROUTE_ETAG_CACHE_MAX_ENTRIES:
+                        ctx._route_etag_cache.pop(next(iter(ctx._route_etag_cache)), None)
+                    ctx._route_etag_cache[("sentinels", req_clearance_hash)] = (etag, raw_bytes, gz_bytes)
+                self._send(
                     200,
-                    {"ok": True, "sentinels": sents},
+                    "application/json; charset=utf-8",
+                    raw_bytes,
                     head_only=head_only,
+                    etag=etag,
                     vary=_SCOPE_VARY_HEADERS,
+                    precompressed_gzip=gz_bytes,
                 )
                 return
             if route_path == "/api/orchestrator":
@@ -15944,16 +16860,34 @@ def create_live_server(
                 if resolved is None:
                     return
                 req_viewer, req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
                 orch = _collect_orchestrator_payload(
                     ctx.repo_root,
                     exclude_private=req_excl,
                     viewer=req_viewer,
                 )
-                self._send_json(
+                raw_bytes = json.dumps({"ok": True, "orchestrator": orch}, ensure_ascii=False).encode("utf-8")
+                etag = f'"orch-{hashlib.sha256(raw_bytes).hexdigest()[:16]}-{req_clearance_hash}"'
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
+                    return
+                gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+                with ctx._route_etag_cache_lock:
+                    if len(ctx._route_etag_cache) >= ctx._ROUTE_ETAG_CACHE_MAX_ENTRIES:
+                        ctx._route_etag_cache.pop(next(iter(ctx._route_etag_cache)), None)
+                    ctx._route_etag_cache[("orchestrator", req_clearance_hash)] = (etag, raw_bytes, gz_bytes)
+                self._send(
                     200,
-                    {"ok": True, "orchestrator": orch},
+                    "application/json; charset=utf-8",
+                    raw_bytes,
                     head_only=head_only,
+                    etag=etag,
                     vary=_SCOPE_VARY_HEADERS,
+                    precompressed_gzip=gz_bytes,
                 )
                 return
             if route_path == "/api/templates":
@@ -16343,7 +17277,30 @@ def create_live_server(
                 payload["exclude_private"] = eff_exclude_private
                 payload["visible_scopes"] = sorted(eff_viewer.visible)
                 payload["viewer_clearance_hash"] = eff_viewer.viewer_clearance_hash
-                self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                req_clearance_hash = str(eff_viewer.viewer_clearance_hash)
+                raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                etag = f'"amb-{hashlib.sha256(raw_bytes).hexdigest()[:16]}-{req_clearance_hash}"'
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
+                    return
+                gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+                with target_ctx._route_etag_cache_lock:
+                    if len(target_ctx._route_etag_cache) >= target_ctx._ROUTE_ETAG_CACHE_MAX_ENTRIES:
+                        target_ctx._route_etag_cache.pop(next(iter(target_ctx._route_etag_cache)), None)
+                    target_ctx._route_etag_cache[("ambient_status", f"{sid or ''}:{req_clearance_hash}")] = (etag, raw_bytes, gz_bytes)
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
+                    vary=_SCOPE_VARY_HEADERS,
+                    precompressed_gzip=gz_bytes,
+                )
                 return
             if route_path == "/api/chains/status":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -17429,6 +18386,91 @@ def create_live_server(
             if route_path == "/api/doctor/notice":
                 self._send_json(200, ctx.post_upgrade_notice_state(), head_only=head_only)
                 return
+            if route_path == "/api/items":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                ep_filter = (qs.get("epic") or [""])[0].strip() or None
+                st_filter = (qs.get("status") or [""])[0].strip() or None
+                cursor_val = (qs.get("cursor") or [""])[0].strip() or None
+                try:
+                    lim = max(1, min(int((qs.get("limit") or ["50"])[0]), 250))
+                except ValueError:
+                    lim = 50
+                page_payload = ctx.query_items_page(
+                    viewer=req_viewer,
+                    epic=ep_filter,
+                    status=st_filter,
+                    cursor=cursor_val,
+                    limit=lim,
+                )
+                raw_bytes = json.dumps(page_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                etag = f'"items-{hashlib.sha256(raw_bytes).hexdigest()[:16]}-{req_clearance_hash}"'
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
+                    return
+                gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
+                    vary=_SCOPE_VARY_HEADERS,
+                    precompressed_gzip=gz_bytes,
+                )
+                return
+            if route_path == "/api/events":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                try:
+                    after_seq = max(0, int((qs.get("after_seq") or ["0"])[0]))
+                except ValueError:
+                    after_seq = 0
+                try:
+                    lim = max(1, min(int((qs.get("limit") or ["100"])[0]), 500))
+                except ValueError:
+                    lim = 100
+                ep_filter = (qs.get("epic") or [""])[0].strip() or None
+                card_filter = (qs.get("card_id") or [""])[0].strip() or None
+                src_filter = (qs.get("source") or ["card"])[0].strip().lower() or "card"
+                ev_payload = ctx.query_events_page(
+                    viewer=req_viewer,
+                    after_seq=after_seq,
+                    limit=lim,
+                    epic=ep_filter,
+                    card_id=card_filter,
+                    source=src_filter,
+                )
+                raw_bytes = json.dumps(ev_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                etag = f'"events-{hashlib.sha256(raw_bytes).hexdigest()[:16]}-{req_clearance_hash}"'
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
+                    return
+                gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
+                    vary=_SCOPE_VARY_HEADERS,
+                    precompressed_gzip=gz_bytes,
+                )
+                return
             if route_path == "/api/cards/lifecycle":
                 if cns_card_lifecycle is None:
                     self._send_json(503, {"error": "card_lifecycle_unavailable"}, head_only=head_only)
@@ -17437,11 +18479,452 @@ def create_live_server(
                 if resolved is None:
                     return
                 req_viewer, req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                cursor_param = (qs.get("cursor") or [""])[0].strip() or None
+                limit_raw = (qs.get("limit") or [""])[0].strip()
+                t1_store = ctx.get_tier1_store()
+                if t1_store is not None or cursor_param is not None or limit_raw:
+                    try:
+                        lim = max(1, min(int(limit_raw or "50"), 250))
+                    except ValueError:
+                        lim = 50
+                    if t1_store is not None:
+                        lc_items = ctx.query_items_page(
+                            viewer=req_viewer,
+                            cursor=cursor_param,
+                            limit=lim,
+                        )
+                        lc_payload = {
+                            "ok": True,
+                            "source": "sqlite",
+                            "items": lc_items["items"],
+                            "total": lc_items["total"],
+                            "limit": lim,
+                            "next_cursor": lc_items["next_cursor"],
+                            "has_more": lc_items["has_more"],
+                            "archived": [],
+                            "trashed": [],
+                            "archived_count": 0,
+                            "trashed_count": 0,
+                            "visible_scopes": sorted(req_viewer.visible),
+                            "viewer_clearance_hash": req_clearance_hash,
+                        }
+                    else:
+                        full_lc = _collect_cards_lifecycle_payload(ctx, exclude_private=req_excl, viewer=req_viewer)
+                        combined = [
+                            {"lifecycle_kind": "archived", **r}
+                            for r in (full_lc.get("archived") or [])
+                            if isinstance(r, dict)
+                        ] + [
+                            {"lifecycle_kind": "trashed", **r}
+                            for r in (full_lc.get("trashed") or [])
+                            if isinstance(r, dict)
+                        ]
+                        combined.sort(key=lambda r: (str(r.get("epic_id") or ""), str(r.get("id") or r.get("card_id") or "")))
+                        cur_ep, cur_cid = _decode_item_cursor(cursor_param)
+                        if cur_ep is not None and cur_cid is not None:
+                            combined = [
+                                r
+                                for r in combined
+                                if (str(r.get("epic_id") or ""), str(r.get("id") or r.get("card_id") or "")) > (cur_ep, cur_cid)
+                            ]
+                        has_more = len(combined) > lim
+                        page_lc = combined[:lim]
+                        next_cur = (
+                            _encode_item_cursor(
+                                str(page_lc[-1].get("epic_id") or ""),
+                                str(page_lc[-1].get("id") or page_lc[-1].get("card_id") or ""),
+                            )
+                            if (has_more and page_lc)
+                            else None
+                        )
+                        lc_payload = {
+                            **full_lc,
+                            "source": "filesystem",
+                            "items": page_lc,
+                            "limit": lim,
+                            "next_cursor": next_cur,
+                            "has_more": has_more,
+                            "visible_scopes": sorted(req_viewer.visible),
+                            "viewer_clearance_hash": req_clearance_hash,
+                        }
+                    raw_bytes = json.dumps(lc_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    etag = f'"lc-{hashlib.sha256(raw_bytes).hexdigest()[:16]}-{req_clearance_hash}"'
+                    if _etag_matches(
+                        self.headers.get("If-None-Match"),
+                        etag,
+                        viewer_clearance_hash=req_clearance_hash,
+                    ):
+                        self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
+                        return
+                    self._send(
+                        200,
+                        "application/json; charset=utf-8",
+                        raw_bytes,
+                        head_only=head_only,
+                        etag=etag,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
                 self._send_json(
                     200,
                     _collect_cards_lifecycle_payload(ctx, exclude_private=req_excl, viewer=req_viewer),
                     head_only=head_only,
                     vary=_SCOPE_VARY_HEADERS,
+                )
+                return
+            if route_path == "/api/board/events/archive":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                eff_bin_excl = bool(req_viewer.is_static_export or not req_viewer.can_see("local_private"))
+                try:
+                    lim = max(1, min(int((qs.get("limit") or ["50"])[0]), 250))
+                except ValueError:
+                    lim = 50
+                try:
+                    off = max(0, int((qs.get("offset") or ["0"])[0]))
+                except ValueError:
+                    off = 0
+                scope = streams.collect_private_board_scope(
+                    ctx.repo_root,
+                    config_path=ctx.config_path,
+                    extra_streams_path=ctx.extra_streams_path,
+                    viewer=req_viewer,
+                )
+                has_blocked = bool(
+                    scope.get("priv_epic_names")
+                    or scope.get("priv_card_uids")
+                    or scope.get("priv_card_ids")
+                    or scope.get("priv_rel_paths")
+                    or scope.get("token_re") is not None
+                )
+                if (eff_bin_excl or has_blocked) and scope.get("fail_closed"):
+                    self._send_json(
+                        403,
+                        {"error": "forbidden_path", "message": "Access to private events archive refused."},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                res_ev_arc = _read_board_events_archive(
+                    ctx.repo_root,
+                    limit=lim,
+                    offset=off,
+                    viewer=req_viewer,
+                    scope=scope,
+                    filter_private=bool(eff_bin_excl or has_blocked),
+                )
+                res_ev_arc["visible_scopes"] = sorted(req_viewer.visible)
+                res_ev_arc["viewer_clearance_hash"] = req_viewer.viewer_clearance_hash
+                self._send_json(200, res_ev_arc, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                return
+            if route_path == "/api/ambient/conflicts/archive":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                eff_bin_excl = bool(req_viewer.is_static_export or not req_viewer.can_see("local_private"))
+                try:
+                    lim = max(1, min(int((qs.get("limit") or ["50"])[0]), 250))
+                except ValueError:
+                    lim = 50
+                try:
+                    off = max(0, int((qs.get("offset") or ["0"])[0]))
+                except ValueError:
+                    off = 0
+                scope = streams.collect_private_board_scope(
+                    ctx.repo_root,
+                    config_path=ctx.config_path,
+                    extra_streams_path=ctx.extra_streams_path,
+                    viewer=req_viewer,
+                )
+                has_blocked = bool(
+                    scope.get("priv_epic_names")
+                    or scope.get("priv_card_uids")
+                    or scope.get("priv_card_ids")
+                    or scope.get("priv_rel_paths")
+                    or scope.get("token_re") is not None
+                )
+                if (eff_bin_excl or has_blocked) and scope.get("fail_closed"):
+                    self._send_json(
+                        403,
+                        {"error": "forbidden_path", "message": "Access to private conflicts archive refused."},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                res_amb_arc = _read_ambient_conflicts_archive(
+                    ctx.repo_root,
+                    limit=lim,
+                    offset=off,
+                    viewer=req_viewer,
+                    scope=scope,
+                    filter_private=bool(eff_bin_excl or has_blocked),
+                )
+                res_amb_arc["visible_scopes"] = sorted(req_viewer.visible)
+                res_amb_arc["viewer_clearance_hash"] = req_viewer.viewer_clearance_hash
+                self._send_json(200, res_amb_arc, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                return
+            if route_path == "/api/admin/scale-config":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                self._send_json(
+                    200,
+                    _collect_scale_config_payload(ctx, viewer=req_viewer),
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+            if route_path == "/api/board/quarantine":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                st_filter = (qs.get("status") or [""])[0].strip() or None
+                sender_filter = (qs.get("sender") or [""])[0].strip() or None
+                try:
+                    lim = max(1, min(int((qs.get("limit") or ["200"])[0]), 500))
+                except ValueError:
+                    lim = 200
+                items_q = cns_board.list_priority_overflow(
+                    ctx.repo_root,
+                    status=st_filter,
+                    sender=sender_filter,
+                    viewer=req_viewer,
+                    limit=lim,
+                )
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "items": items_q,
+                        "count": len(items_q),
+                        "visible_scopes": sorted(req_viewer.visible),
+                        "viewer_clearance_hash": req_viewer.viewer_clearance_hash,
+                    },
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+            if route_path == "/api/board/digest":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                if cns_board_digest is None:
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "board_digest_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                ep_f = (qs.get("epic") or [""])[0].strip() or None
+                sq_f = (qs.get("squad") or [""])[0].strip() or None
+                tier_f = (qs.get("tier") or [""])[0].strip() or None
+                since_f = (qs.get("since") or [""])[0].strip() or None
+                scope_f = (qs.get("scope") or [""])[0].strip() or None
+                ch_f = (qs.get("channel") or [""])[0].strip() or None
+                fmt_f = (qs.get("fmt") or ["json"])[0].strip().lower() or "json"
+                budget_raw = (qs.get("budget_tokens") or [""])[0].strip()
+                budget_f: int | None = None
+                if budget_raw:
+                    try:
+                        budget_f = int(budget_raw)
+                    except ValueError:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "invalid_budget_tokens"},
+                            head_only=head_only,
+                            vary=_SCOPE_VARY_HEADERS,
+                            cache_control="no-store",
+                        )
+                        return
+                try:
+                    dig = cns_board_digest.generate_board_digest(
+                        ctx.repo_root,
+                        epic=ep_f,
+                        squad=sq_f,
+                        tier=tier_f,
+                        since=since_f,
+                        budget_tokens=budget_f,
+                        viewer=req_viewer,
+                        scope_id=scope_f,
+                        channel=ch_f,
+                        fmt=fmt_f,
+                    )
+                except PermissionError as exc:
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "forbidden_scope", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                except ValueError as exc:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_digest_request", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                self._send_json(
+                    200,
+                    {"ok": True, **dig},
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+            if route_path == "/api/orchestrator/escapes":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                if cns_orchestrator is None or not hasattr(cns_orchestrator, "list_coalesced_escapes"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "orchestrator_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                scope_f = (qs.get("scope") or [""])[0].strip() or None
+                inc_dec = (qs.get("include_decided") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                esc_res = cns_orchestrator.list_coalesced_escapes(
+                    ctx.repo_root,
+                    viewer=req_viewer,
+                    scope=scope_f,
+                    include_decided=inc_dec,
+                )
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        **esc_res,
+                        "visible_scopes": sorted(req_viewer.visible),
+                        "viewer_clearance_hash": req_viewer.viewer_clearance_hash,
+                    },
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+            if route_path == "/api/cortex/facts":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                cortex_mod = _lazy_import_framework_module("cns_cortex")
+                if cortex_mod is None or not hasattr(cortex_mod, "list_cortex_facts"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "cortex_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                kind_f = (qs.get("kind") or [""])[0].strip() or None
+                cursor_f = (qs.get("cursor") or [""])[0].strip() or None
+                try:
+                    lim = max(1, min(int((qs.get("limit") or ["100"])[0]), 500))
+                except ValueError:
+                    lim = 100
+                try:
+                    facts_res = cortex_mod.list_cortex_facts(
+                        ctx.repo_root,
+                        kind=kind_f,
+                        viewer=req_viewer,
+                        limit=lim,
+                        cursor=cursor_f,
+                    )
+                except PermissionError as exc:
+                    self._send_json(403, {"ok": False, "error": "forbidden_scope", "message": str(exc)}, head_only=head_only, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_request", "message": str(exc)}, head_only=head_only, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                self._send_json(200, {"ok": True, **facts_res}, head_only=head_only, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                return
+            if route_path == "/api/cortex/leases":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                cortex_mod = _lazy_import_framework_module("cns_cortex")
+                if cortex_mod is None or not hasattr(cortex_mod, "list_semantic_leases"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "cortex_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                ns_f = (qs.get("namespace") or [""])[0].strip() or None
+                try:
+                    lim = max(1, min(int((qs.get("limit") or ["100"])[0]), 500))
+                except ValueError:
+                    lim = 100
+                try:
+                    leases_res = cortex_mod.list_semantic_leases(
+                        ctx.repo_root,
+                        namespace=ns_f,
+                        viewer=req_viewer,
+                        limit=lim,
+                    )
+                except PermissionError as exc:
+                    self._send_json(403, {"ok": False, "error": "forbidden_scope", "message": str(exc)}, head_only=head_only, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_request", "message": str(exc)}, head_only=head_only, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                self._send_json(200, {"ok": True, **leases_res}, head_only=head_only, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                return
+            if route_path == "/api/merge-train/status":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                mt_mod = _lazy_import_framework_module("cns_merge_train")
+                if mt_mod is None or not hasattr(mt_mod, "get_merge_train_status"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "merge_train_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                tier_f = (qs.get("tier") or ["main"])[0].strip() or "main"
+                try:
+                    mt_res = mt_mod.get_merge_train_status(ctx.repo_root, tier=tier_f)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_tier", "message": str(exc)}, head_only=head_only, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        **mt_res,
+                        "visible_scopes": sorted(req_viewer.visible),
+                        "viewer_clearance_hash": req_viewer.viewer_clearance_hash,
+                    },
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
                 )
                 return
             if route_path == "/api/intake/routes":
@@ -22457,6 +23940,579 @@ def create_live_server(
                         "tokens": updated_rows,
                     },
                     vary=_SCOPE_VARY_HEADERS,
+                )
+                return
+
+            if route_path == "/api/admin/scale-config":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "update scale configuration")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs_sc = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_sc = self._resolve_request_viewer_or_400(ctx, qs_sc)
+                if resolved_sc is None:
+                    return
+                req_viewer_sc, _ = resolved_sc
+                body = self._read_json_body()
+                if body is None:
+                    return
+                repo_cfg_sc = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root)
+                team_cfg_sc = cns_config.load_team_config(repo_cfg_sc)
+                local_ident_sc, actor_handle_sc = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                if team_cfg_sc.get("mode") == "multi_user" and str(local_ident_sc.get("role") or "").lower() != "leader":
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "leader_required",
+                            "message": f"Leader role required to update scale config (actor={actor_handle_sc}).",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                cfg_p = ctx.config_path or cns_config.resolve_repo_config_file(ctx.repo_root)
+                if cfg_p is None:
+                    cfg_p = cns_config.resolve_runtime_dir(ctx.repo_root) / "cns_repo_config.yaml"
+                if cfg_p.is_symlink():
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "symlink_config", "message": "Refusing symlinked repo config"},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                expected_sha = (
+                    str(body.get("expected_sha256"))
+                    if ("expected_sha256" in body and body.get("expected_sha256") is not None)
+                    else None
+                )
+                with cns_config.repo_config_write_guard(ctx.repo_root):
+                    if cfg_p.is_symlink():
+                        self._send_json(
+                            403,
+                            {"ok": False, "error": "symlink_config", "message": "Refusing symlinked repo config"},
+                            vary=_SCOPE_VARY_HEADERS,
+                            cache_control="no-store",
+                        )
+                        return
+                    raw_existing = (cns_board._spi_read_text(ctx.repo_root, cfg_p) or "") if cfg_p.is_file() else ""
+                    cur_sha = hashlib.sha256(raw_existing.encode("utf-8")).hexdigest() if raw_existing else ""
+                    if expected_sha is not None and expected_sha != cur_sha:
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "error": "settings_conflict",
+                                "message": "Repository config changed concurrently; reload and retry.",
+                                "current_sha256": cur_sha,
+                            },
+                            vary=_SCOPE_VARY_HEADERS,
+                            cache_control="no-store",
+                        )
+                        return
+                    cur_cfg = cns_config.yaml_safe_load(raw_existing) if raw_existing.strip() else {}
+                    if not isinstance(cur_cfg, dict):
+                        cur_cfg = {}
+                    next_cfg, sc_errs = _apply_scale_config_update(cur_cfg, body)
+                    if sc_errs:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "invalid_scale_config", "message": "; ".join(sc_errs)},
+                            vary=_SCOPE_VARY_HEADERS,
+                            cache_control="no-store",
+                        )
+                        return
+                    cns_config._atomic_write_yaml_mapping(cfg_p, next_cfg)
+                    cns_config._CONFIG = None
+                    cns_config._REPO_CONFIG_CACHE.clear()
+                ctx.invalidate_cache()
+                self._send_json(
+                    200,
+                    _collect_scale_config_payload(ctx, viewer=req_viewer_sc),
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+
+            if route_path == "/api/admin/scale/action":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "run scale action")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs_sa = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_sa = self._resolve_request_viewer_or_400(ctx, qs_sa)
+                if resolved_sa is None:
+                    return
+                req_viewer_sa, _ = resolved_sa
+                body = self._read_json_body()
+                if body is None:
+                    return
+                repo_cfg_sa = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root)
+                team_cfg_sa = cns_config.load_team_config(repo_cfg_sa)
+                local_ident_sa, actor_handle_sa = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                if team_cfg_sa.get("mode") == "multi_user" and str(local_ident_sa.get("role") or "").lower() != "leader":
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "leader_required",
+                            "message": f"Leader role required for scale actions (actor={actor_handle_sa}).",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                if body.get("confirm") is not True:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "confirmation_required", "message": "Scale action requires confirm: true."},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                if cns_scale is None:
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "scale_module_unavailable"},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                action = str(body.get("action") or "").strip().lower()
+                if action not in ("enable_indexed", "export_plain", "rebuild_index"):
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "invalid_scale_action",
+                            "message": "action must be one of enable_indexed, export_plain, rebuild_index",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                try:
+                    if action == "enable_indexed":
+                        fsync_mode = str(body.get("fsync_mode") or "").strip() or None
+                        act_res = cns_scale.enable_tier1(ctx.repo_root, tier="git_indexed", fsync_mode=fsync_mode)
+                    elif action == "export_plain":
+                        revert_mode = bool(body.get("revert_mode", True))
+                        act_res = cns_scale.export_plain(ctx.repo_root, revert_mode=revert_mode)
+                    else:
+                        act_res = cns_scale.rebuild_index(ctx.repo_root)
+                except ValueError as exc:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_scale_action", "message": str(exc)},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                cns_config._CONFIG = None
+                cns_config._REPO_CONFIG_CACHE.clear()
+                ctx.invalidate_cache()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "action": action,
+                        "result": act_res,
+                        "visible_scopes": sorted(req_viewer_sa.visible),
+                        "viewer_clearance_hash": req_viewer_sa.viewer_clearance_hash,
+                    },
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+
+            if route_path == "/api/board/quarantine/triage":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "triage quarantined messages")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs_qt = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_qt = self._resolve_request_viewer_or_400(ctx, qs_qt)
+                if resolved_qt is None:
+                    return
+                req_viewer_qt, _ = resolved_qt
+                body = self._read_json_body()
+                if body is None:
+                    return
+                repo_cfg_qt = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root)
+                team_cfg_qt = cns_config.load_team_config(repo_cfg_qt)
+                local_ident_qt, actor_handle_qt = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                if team_cfg_qt.get("mode") == "multi_user" and str(local_ident_qt.get("role") or "").lower() != "leader":
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "leader_required",
+                            "message": f"Leader role required to triage quarantine (actor={actor_handle_qt}).",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                try:
+                    qt_res = cns_board.triage_priority_overflow(
+                        ctx.repo_root,
+                        overflow_id=str(body.get("overflow_id") or ""),
+                        action=str(body.get("action") or ""),
+                        actor=actor_handle_qt,
+                        reason=str(body.get("reason") or ""),
+                        viewer=req_viewer_qt,
+                    )
+                except KeyError as exc:
+                    self._send_json(404, {"ok": False, "error": "quarantine_item_not_found", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except cns_board.BoardPolicyError as exc:
+                    self._send_json(403, {"ok": False, "error": "forbidden_scope", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_quarantine_triage", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                ctx.invalidate_cache()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        **qt_res,
+                        "visible_scopes": sorted(req_viewer_qt.visible),
+                        "viewer_clearance_hash": req_viewer_qt.viewer_clearance_hash,
+                    },
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+
+            if route_path == "/api/orchestrator/escapes/decide":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "decide coalesced escape")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs_ed = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_ed = self._resolve_request_viewer_or_400(ctx, qs_ed)
+                if resolved_ed is None:
+                    return
+                req_viewer_ed, _ = resolved_ed
+                body = self._read_json_body()
+                if body is None:
+                    return
+                repo_cfg_ed = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root)
+                team_cfg_ed = cns_config.load_team_config(repo_cfg_ed)
+                local_ident_ed, actor_handle_ed = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                if team_cfg_ed.get("mode") == "multi_user" and str(local_ident_ed.get("role") or "").lower() != "leader":
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "leader_required",
+                            "message": f"Leader role required to decide coalesced escapes (actor={actor_handle_ed}).",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                if cns_orchestrator is None or not hasattr(cns_orchestrator, "decide_coalesced_escape"):
+                    self._send_json(503, {"ok": False, "error": "orchestrator_unavailable"}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                actor_type_ed = str(body.get("actor_type") or "human").strip().lower()
+                if "expected_scope_epoch" not in body or "expected_visible_count" not in body or "expected_sorted_ids_sha256" not in body:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "missing_cas_tuple",
+                            "message": "expected_scope_epoch, expected_visible_count, and expected_sorted_ids_sha256 are required.",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                try:
+                    exp_epoch = int(body["expected_scope_epoch"])
+                    exp_cnt = int(body["expected_visible_count"])
+                except (TypeError, ValueError):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_cas_tuple", "message": "expected_scope_epoch and expected_visible_count must be integers."},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                try:
+                    ed_res = cns_orchestrator.decide_coalesced_escape(
+                        ctx.repo_root,
+                        envelope_key=str(body.get("envelope_key") or ""),
+                        decision=str(body.get("decision") or ""),
+                        actor=actor_handle_ed,
+                        actor_type=actor_type_ed,
+                        reason=str(body.get("reason") or ""),
+                        expected_scope_epoch=exp_epoch,
+                        expected_visible_count=exp_cnt,
+                        expected_sorted_ids_sha256=str(body.get("expected_sorted_ids_sha256") or ""),
+                        viewer=req_viewer_ed,
+                        scope=str(body.get("scope") or "").strip() or None,
+                    )
+                except PermissionError as exc:
+                    self._send_json(403, {"ok": False, "error": "forbidden_actor", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except KeyError as exc:
+                    self._send_json(404, {"ok": False, "error": "escape_not_found", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_escape_decision", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except Exception as exc:
+                    if getattr(exc, "status_code", None) == 409 or exc.__class__.__name__ == "EscapeCasConflictError":
+                        self._send_json(409, {"ok": False, "error": "escape_cas_conflict", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    raise
+                ctx.invalidate_cache()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        **ed_res,
+                        "visible_scopes": sorted(req_viewer_ed.visible),
+                        "viewer_clearance_hash": req_viewer_ed.viewer_clearance_hash,
+                    },
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+
+            if route_path == "/api/cortex/dead-end/invalidate":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "invalidate cortex dead-end fact")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs_ci = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_ci = self._resolve_request_viewer_or_400(ctx, qs_ci)
+                if resolved_ci is None:
+                    return
+                req_viewer_ci, _ = resolved_ci
+                body = self._read_json_body()
+                if body is None:
+                    return
+                repo_cfg_ci = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root)
+                team_cfg_ci = cns_config.load_team_config(repo_cfg_ci)
+                local_ident_ci, actor_handle_ci = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                if team_cfg_ci.get("mode") == "multi_user" and str(local_ident_ci.get("role") or "").lower() != "leader":
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "leader_required",
+                            "message": f"Leader role required to invalidate cortex dead-end facts (actor={actor_handle_ci}).",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                cortex_mod = _lazy_import_framework_module("cns_cortex")
+                if cortex_mod is None or not hasattr(cortex_mod, "invalidate_dead_end"):
+                    self._send_json(503, {"ok": False, "error": "cortex_unavailable"}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                fact_id = str(body.get("fact_id") or "").strip()
+                if not fact_id:
+                    self._send_json(400, {"ok": False, "error": "missing_fact_id"}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                try:
+                    ci_res = cortex_mod.invalidate_dead_end(
+                        ctx.repo_root,
+                        fact_id,
+                        actor=actor_handle_ci,
+                        reason=str(body.get("reason") or ""),
+                        viewer=req_viewer_ci,
+                    )
+                except PermissionError as exc:
+                    self._send_json(403, {"ok": False, "error": "forbidden_scope", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except KeyError as exc:
+                    self._send_json(404, {"ok": False, "error": "fact_not_found", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_request", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except Exception as exc:
+                    if getattr(exc, "status_code", None) == 409 or "CasConflict" in exc.__class__.__name__:
+                        self._send_json(409, {"ok": False, "error": "cortex_cas_conflict", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    raise
+                ctx.invalidate_cache()
+                self._send_json(200, {"ok": True, **ci_res}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                return
+
+            if route_path == "/api/cortex/lease/reclaim":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "reclaim cortex semantic lease")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs_cr = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_cr = self._resolve_request_viewer_or_400(ctx, qs_cr)
+                if resolved_cr is None:
+                    return
+                req_viewer_cr, _ = resolved_cr
+                body = self._read_json_body()
+                if body is None:
+                    return
+                repo_cfg_cr = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root)
+                team_cfg_cr = cns_config.load_team_config(repo_cfg_cr)
+                local_ident_cr, actor_handle_cr = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                if team_cfg_cr.get("mode") == "multi_user" and str(local_ident_cr.get("role") or "").lower() != "leader":
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "leader_required",
+                            "message": f"Leader role required to reclaim semantic leases (actor={actor_handle_cr}).",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                cortex_mod = _lazy_import_framework_module("cns_cortex")
+                if cortex_mod is None or not hasattr(cortex_mod, "reclaim_semantic_lease"):
+                    self._send_json(503, {"ok": False, "error": "cortex_unavailable"}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                lease_key = str(body.get("lease_key") or "").strip()
+                if not lease_key or "expected_epoch" not in body:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "missing_lease_cas", "message": "lease_key and expected_epoch are required."},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                try:
+                    exp_epoch = int(body["expected_epoch"])
+                except (TypeError, ValueError):
+                    self._send_json(400, {"ok": False, "error": "invalid_expected_epoch"}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                try:
+                    cr_res = cortex_mod.reclaim_semantic_lease(
+                        ctx.repo_root,
+                        lease_key,
+                        expected_epoch=exp_epoch,
+                        actor=actor_handle_cr,
+                        reason=str(body.get("reason") or ""),
+                        viewer=req_viewer_cr,
+                    )
+                except PermissionError as exc:
+                    self._send_json(403, {"ok": False, "error": "forbidden_scope", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except KeyError as exc:
+                    self._send_json(404, {"ok": False, "error": "lease_not_found", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_request", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except Exception as exc:
+                    if getattr(exc, "status_code", None) == 409 or "CasConflict" in exc.__class__.__name__:
+                        self._send_json(409, {"ok": False, "error": "cortex_cas_conflict", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    raise
+                ctx.invalidate_cache()
+                self._send_json(200, {"ok": True, **cr_res}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                return
+
+            if route_path == "/api/merge-train/control":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "control merge train")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs_mt = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_mt = self._resolve_request_viewer_or_400(ctx, qs_mt)
+                if resolved_mt is None:
+                    return
+                req_viewer_mt, _ = resolved_mt
+                body = self._read_json_body()
+                if body is None:
+                    return
+                repo_cfg_mt = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root)
+                team_cfg_mt = cns_config.load_team_config(repo_cfg_mt)
+                local_ident_mt, actor_handle_mt = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                if team_cfg_mt.get("mode") == "multi_user" and str(local_ident_mt.get("role") or "").lower() != "leader":
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "leader_required",
+                            "message": f"Leader role required to control merge train (actor={actor_handle_mt}).",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                mt_mod = _lazy_import_framework_module("cns_merge_train")
+                if mt_mod is None or not hasattr(mt_mod, "control_merge_train"):
+                    self._send_json(503, {"ok": False, "error": "merge_train_unavailable"}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                if "expected_epoch" not in body:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "missing_expected_epoch", "message": "expected_epoch is required."},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                try:
+                    exp_epoch = int(body["expected_epoch"])
+                except (TypeError, ValueError):
+                    self._send_json(400, {"ok": False, "error": "invalid_expected_epoch"}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                raw_bcap = body.get("batch_cap")
+                batch_cap: int | None = None
+                if raw_bcap is not None:
+                    if isinstance(raw_bcap, bool):
+                        self._send_json(400, {"ok": False, "error": "invalid_batch_cap"}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    try:
+                        batch_cap = int(raw_bcap)
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"ok": False, "error": "invalid_batch_cap"}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                try:
+                    mt_res = mt_mod.control_merge_train(
+                        ctx.repo_root,
+                        action=str(body.get("action") or ""),
+                        expected_epoch=exp_epoch,
+                        actor=actor_handle_mt,
+                        branch=str(body.get("branch") or "").strip() or None,
+                        batch_cap=batch_cap,
+                        reason=str(body.get("reason") or ""),
+                    )
+                except PermissionError as exc:
+                    self._send_json(403, {"ok": False, "error": "forbidden_actor", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_merge_train_control", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                    return
+                except Exception as exc:
+                    if getattr(exc, "status_code", None) == 409 or "Cas" in exc.__class__.__name__:
+                        self._send_json(409, {"ok": False, "error": "merge_train_cas_conflict", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    raise
+                ctx.invalidate_cache()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        **mt_res,
+                        "visible_scopes": sorted(req_viewer_mt.visible),
+                        "viewer_clearance_hash": req_viewer_mt.viewer_clearance_hash,
+                    },
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
                 )
                 return
 
