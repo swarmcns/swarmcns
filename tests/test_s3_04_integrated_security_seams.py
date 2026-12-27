@@ -737,3 +737,75 @@ def test_pod_mounts_preserve_public_visibility_across_scale_pods_policy_and_drai
     lens = cns_frontier.build_lens(repo, "delivery", viewer=pub_viewer)
     assert len(lens.get("nodes") or []) >= 2
 
+
+def test_bound_mount_post_cutover_full_card_lifecycle_and_blind_review(tmp_path: Path) -> None:
+    """Round-3 Carbon E2E: new/claim/comment/verify/review-packet/release work on pod-bound & archived-source epics."""
+    import cns_blind_review
+    import cns_storage_relocate
+    import epic as epic_mod
+
+    repo = tmp_path / "pod_lifecycle_repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "cns").mkdir()
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "repo_id: pod_lifecycle_repo\nprivacy:\n  repo_posture: public\n",
+        encoding="utf-8",
+    )
+    epic_mod.init_epic(repo / "specs" / "EPIC_001_TST", "EPIC_001_TST", title="Pod Lifecycle Test")
+    ep = epic_mod.load_epic(repo / "specs" / "EPIC_001_TST")
+    epic_mod.new_card(ep, "S1-01", title="Pre-cutover card", stage="S1", scope="Initial scope")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+    # Bootstrap onto 2 pods (moves EPIC_001_TST to pod-1)
+    boot = cns_pods.bootstrap_pods(repo, target_agents=1200, pods=2, apply=True)
+    assert boot["ok"] is True
+    cns_storage.clear_lazy_storage_config_cache()
+
+    # 1. `new_card` after cutover writes to pod-1 (NOT tombstoned default mount)
+    ep_after = epic_mod.load_epic(repo / "specs" / "EPIC_001_TST")
+    epic_mod.new_card(ep_after, "S1-02", title="Post-cutover card", stage="S1", scope="Bound scope")
+    assert not (repo / "specs" / "EPIC_001_TST" / "_cns" / "work" / "S1-02.md").exists()
+    assert (repo / ".cns-local" / "pods" / "pod-1" / "specs" / "EPIC_001_TST" / "_cns" / "work" / "S1-02.md").is_file()
+
+    # Duplicate creation on bound mount still raises CnsError
+    with pytest.raises(epic_mod.CnsError, match="already exists"):
+        epic_mod.new_card(ep_after, "S1-02", title="Dup", stage="S1", scope="Dup")
+
+    # 2. load_cards sees both S1-01 and S1-02
+    cards_now, errs = epic_mod.load_cards(ep_after)
+    assert not errs
+    assert set(cards_now.keys()) == {"S1-01", "S1-02"}
+
+    # 3. claim -> comment -> verify -> review-packet --blind -> release all succeed on S1-02 (only on pod-1!)
+    epic_mod.claim_card(ep_after, "S1-02", agent="worker-1", owns_paths=["src/mod.py"])
+    comm = epic_mod.add_card_comment_epic(ep_after, "S1-02", author="worker-1", message="Verified comment on pod-1")
+    assert comm["card_id"] == "S1-02"
+    v_res = epic_mod.run_card_verification(ep_after, "S1-02", [sys.executable, "-c", "print('ok')"], agent="worker-1")
+    assert v_res["exit_code"] == 0
+    pkt = cns_blind_review.build_blind_review_packet(ep_after, "S1-02", repo_root=repo)
+    assert pkt["card_id"] == "S1-02"
+    assert len(pkt.get("verification_receipts") or pkt.get("receipts") or []) >= 1
+    epic_mod.release_card(ep_after, "S1-02", agent="worker-1", status="done", note="Done on pod-1")
+    done_cards, _ = epic_mod.load_cards(ep_after)
+    assert done_cards["S1-02"].status == "done"
+
+    # 4. Relocate with --archive-source onto pod-2 and verify S1-01 lifecycle works with 0 files on default
+    rel = cns_storage_relocate.relocate_mount(
+        repo,
+        "EPIC_001_TST",
+        to_mount="pod-2",
+        from_mount="pod-1",
+        dry_run=False,
+        archive_source=True,
+    )
+    assert rel.ok is True
+    cns_storage.clear_lazy_storage_config_cache()
+    ep_pod2 = epic_mod.load_epic(repo / "specs" / "EPIC_001_TST")
+    epic_mod.claim_card(ep_pod2, "S1-01", agent="worker-2", owns_paths=["src/other.py"])
+    epic_mod.add_card_comment_epic(ep_pod2, "S1-01", author="worker-2", message="Works after archive-source")
+    pkt2 = cns_blind_review.build_blind_review_packet(ep_pod2, "S1-01", repo_root=repo)
+    assert pkt2["card_id"] == "S1-01"
+
+

@@ -678,13 +678,47 @@ def _resolve_evidence_path(repo_root: Path, epic_obj: Any, raw_ref: str) -> Path
     clean_ref = ref.split("#", 1)[0].strip()
     if not clean_ref or ".." in Path(clean_ref).parts:
         return None
+    resolved_root = repo_root.resolve()
+    # Check bound non-default POSIX mount first so receipts written on pod/companion mounts resolve.
+    try:
+        reg = cns_storage.StoreRegistry.for_repo(resolved_root)
+        ep_name = str(getattr(epic_obj, "name", "") or Path(getattr(epic_obj, "root", "")).name)
+        bound_mid = reg.mount_for_epic(ep_name) if ep_name else None
+        if bound_mid and bound_mid != cns_storage.DEFAULT_MOUNT and reg.has_mount(bound_mid):
+            mreg = reg.get_mount(bound_mid)
+            m_root = getattr(mreg, "root_path", None)
+            if m_root is not None:
+                m_res = Path(m_root).expanduser().resolve()
+                try:
+                    ep_rel = Path(epic_obj.root).resolve().relative_to(resolved_root)
+                except ValueError:
+                    ep_rel = Path("specs") / ep_name
+                m_ep = m_res / ep_rel
+                for cand in (
+                    m_ep / "_cns" / clean_ref,
+                    m_ep / "_cns" / "evidence" / clean_ref,
+                    m_ep / "_eos" / clean_ref,
+                    m_ep / "_eos" / "evidence" / clean_ref,
+                    m_ep / clean_ref,
+                    m_ep / "evidence" / clean_ref,
+                    m_res / clean_ref,
+                ):
+                    if cand.is_symlink():
+                        return None
+                    try:
+                        cand.resolve().relative_to(m_res)
+                    except ValueError:
+                        continue
+                    if cand.is_file():
+                        return cand
+    except Exception:  # noqa: BLE001
+        pass
     candidates = [
         Path(epic_obj.eos) / clean_ref,
         Path(epic_obj.root) / clean_ref,
         Path(epic_obj.eos) / "evidence" / clean_ref,
         repo_root / clean_ref,
     ]
-    resolved_root = repo_root.resolve()
     for cand in candidates:
         if cand.is_symlink():
             return None

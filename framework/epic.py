@@ -368,6 +368,8 @@ def _confined_card_path(
         if not cns_config.is_safe_existing_card_id(clean_id, work_dir=epic.work, require_on_disk=True):
             if cpath.is_symlink():
                 raise PathContainmentError(f"Refusing symlinked card path: {epic.display(cpath)}")
+            if _resolve_epic_store_binding(epic) is not None and _epic_meta_exists(epic, f"work/{clean_id}.md"):
+                return cpath
             if missing_ok:
                 return None
             raise CnsError(f"no card {clean_id} at {epic.display(cpath)}")
@@ -635,6 +637,23 @@ def resolve_evidence_path(
         fallback = epic_obj.resolve_stored(candidate)
         if fallback.exists():
             return fallback
+    # Bound non-default mount fallback (pod / companion_git / sqlite_local)
+    binding = _resolve_epic_store_binding(epic_obj, repo_root=repo_root)
+    if binding is not None:
+        eff_root = repo_root or epic_obj.repo_root
+        for logical_cand in (
+            epic_obj.root / candidate,
+            epic_obj.eos / candidate,
+            epic_obj.eos / "evidence" / candidate,
+            (eff_root / candidate) if eff_root is not None else epic_obj.resolve_stored(candidate),
+        ):
+            try:
+                cs = _storage_spi()
+                res = _store_read_result(logical_cand, repo_root=eff_root)
+                if isinstance(res, cs.Readable):
+                    return logical_cand
+            except Exception:  # noqa: BLE001
+                continue
     return None
 
 
@@ -646,7 +665,7 @@ def normalize_evidence_digest(raw: Any) -> str:
     return s
 
 
-def hash_evidence_target(path: Path) -> str:
+def hash_evidence_target(path: Path, *, repo_root: Path | None = None) -> str:
     """Compute a deterministic ``sha256:<hex>`` content digest for an evidence file or directory."""
     target = Path(path)
     if target.is_file():
@@ -673,6 +692,15 @@ def hash_evidence_target(path: Path) -> str:
                     fh_hash.update(chunk)
             h.update(f"F:{rel}:{fh_hash.hexdigest()}\n".encode("utf-8"))
         return f"sha256:{h.hexdigest()}"
+    # Fallback to Storage Substrate SPI for artifacts on non-default mounts (pod / companion_git / sqlite_local)
+    try:
+        cs = _storage_spi()
+        res = _store_read_result(target, repo_root=repo_root)
+        if isinstance(res, cs.Readable):
+            raw_bytes = res.content if isinstance(res.content, bytes) else str(res.content).encode("utf-8")
+            return f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
+    except Exception:  # noqa: BLE001
+        pass
     raise CnsError(f"Cannot hash non-existent evidence target: {target}")
 
 
@@ -1242,7 +1270,7 @@ def run_card_verification(
     )
     ev_dir.mkdir(parents=True, exist_ok=True)
     _store_write_text(receipt_path, receipt_body, repo_root=target_epic.repo_root)
-    receipt_sha = hash_evidence_target(receipt_path)
+    receipt_sha = hash_evidence_target(receipt_path, repo_root=target_epic.repo_root)
     rel_receipt = target_epic.display(receipt_path)
     mirror_agent = (agent or pre_card.opt("agent") or "local").strip()
     _append_verify_receipt_mirror(
@@ -6894,7 +6922,11 @@ def new_card(epic: Epic, card_id: str, title: str, stage: str, stream: str | Non
 
     path = _confined_card_path(epic, card_id, require_on_disk=False)
     assert path is not None
-    if path.exists():
+    bound_mount = _resolve_epic_store_binding(epic, repo_root=repo_root)
+    if bound_mount is not None:
+        if _epic_meta_exists(epic, f"work/{card_id}.md", repo_root=repo_root):
+            raise CnsError(f"card {card_id} already exists: {epic.display(path)}")
+    elif path.exists():
         raise CnsError(f"card {card_id} already exists: {epic.display(path)}")
     today = today_et()
 
@@ -6911,7 +6943,10 @@ def new_card(epic: Epic, card_id: str, title: str, stage: str, stream: str | Non
         if need_top_calc and assigned_priority is None:
             cards_now, _ = load_cards(epic)
             assigned_priority = _compute_top_priority_unlocked(epic, cards_now, card_id)
-        if path.exists():
+        if bound_mount is not None:
+            if _epic_meta_exists(epic, f"work/{card_id}.md", repo_root=repo_root):
+                raise CnsError(f"card {card_id} already exists: {epic.display(path)}")
+        elif path.exists():
             raise CnsError(f"card {card_id} already exists: {epic.display(path)}")
         meta: dict[str, Any] = {
             "id": card_id, "title": clean_title, "stage": stage, "lane": lane, "gate": gate, "status": status,
@@ -6970,11 +7005,23 @@ def new_card(epic: Epic, card_id: str, title: str, stage: str, stream: str | Non
         probe_errs = validate_card_schema(Card(path=path, meta=parsed_fm_chk, body=body_chk), repo_root=repo_root)
         if probe_errs:
             raise CnsError(f"Card {card_id!r} failed schema validation: {'; '.join(probe_errs)}")
-        epic.work.mkdir(parents=True, exist_ok=True)
-        try:
-            _atomic_create_exclusive_text(path, rendered_md, encoding="utf-8")
-        except FileExistsError as exc:
-            raise CnsError(f"card {card_id} already exists: {epic.display(path)}") from exc
+        if bound_mount is not None:
+            cs = _storage_spi()
+            try:
+                _store_write_text(
+                    path,
+                    rendered_md,
+                    repo_root=repo_root or epic.repo_root or epic.root,
+                    expected_version=cs.CREATE_IF_ABSENT,
+                )
+            except cs.CasConflictError as exc:
+                raise CnsError(f"card {card_id} already exists: {epic.display(path)}") from exc
+        else:
+            epic.work.mkdir(parents=True, exist_ok=True)
+            try:
+                _atomic_create_exclusive_text(path, rendered_md, encoding="utf-8")
+            except FileExistsError as exc:
+                raise CnsError(f"card {card_id} already exists: {epic.display(path)}") from exc
         # In multi_user mode, record local authorship/approval in gitignored .eos-local/approvals.json
         # so locally-created cards work seamlessly while forged YAML `created_by` on peer cards can never bypass consent/danger gates.
         try:
@@ -7694,12 +7741,12 @@ def record_card_auditor_metadata(
         path = _confined_card_path(epic, card_id, require_on_disk=True, missing_ok=True)
         if path is None:
             return None
-        text = path.read_text(encoding="utf-8")
+        text = _store_read_text(path, repo_root=epic.repo_root or epic.root)
         lines = text.split("\n")
         _fm, _b, fm_lines = split_front_matter(text)
         updates["updated"] = today_et()
         set_front_matter(lines, fm_lines, updates, path.name)
-        atomic_write_text(path, "\n".join(lines), encoding="utf-8")
+        _store_write_text(path, "\n".join(lines), repo_root=epic.repo_root or epic.root)
     return path
 
 
@@ -9097,12 +9144,12 @@ def _rollback_claimed_card(target_epic: Epic, card_id: str, agent: str, pre_clai
     if pre_claim_text is None:
         return
     with epic_lock(target_epic):
-        if not cns_config.is_safe_existing_card_id(card_id, work_dir=target_epic.work, require_on_disk=True):
+        path = _confined_card_path(target_epic, card_id, require_on_disk=True, missing_ok=True)
+        if path is None:
             return
-        path = target_epic.work / f"{card_id.strip()}.md"
         cur = parse_card(path)
         if not cur.error and claimed_by(cur) == agent:
-            atomic_write_text(path, pre_claim_text, encoding="utf-8")
+            _store_write_text(path, pre_claim_text, repo_root=target_epic.repo_root or target_epic.root)
 
 
 def _inbox_entry_blocks_claim(entry: dict[str, Any], card_id: str) -> bool:
@@ -10942,7 +10989,7 @@ def claim_card(
                             approved_by=local_handle,
                             actor_uid=local_uid,
                         )
-                    pre_claim_text = path.read_text(encoding="utf-8")
+                    pre_claim_text = _store_read_text(path, repo_root=board_root)
                     next_epoch = cur_epoch if was_already_claimed else (cur_epoch + 1)
                     claimed_iso = (
                         card.opt("claimed_at")
@@ -13730,7 +13777,7 @@ def rewind_card(
         card_wt = card.opt("worktree")
         eff_wt = card_wt or str(board_root)
         card_meta_copy = dict(card.meta)
-        pre_rewind_card_text = path.read_text(encoding="utf-8")
+        pre_rewind_card_text = _store_read_text(path, repo_root=board_root)
         pre_ref_sha = None
         if cns_worktree.resolve_git_common_dir(board_root) is not None:
             pre_ref_sha = _eos_rewind.resolve_pre_claim_ref(
@@ -13799,16 +13846,16 @@ def rewind_card(
             and Path(reset_wt_str).resolve() == board_root.resolve()
         )
         if primary_was_reset:
-            if not cur_path.is_file():
-                atomic_write_text(cur_path, pre_rewind_card_text, encoding="utf-8")
+            if not _epic_meta_exists(target_epic, f"work/{card_id}.md", repo_root=board_root):
+                _store_write_text(cur_path, pre_rewind_card_text, repo_root=board_root)
             else:
                 probe_card = parse_card(cur_path)
                 if (
                     not probe_card.error
                     and card_claim_epoch(probe_card) <= old_epoch
-                    and cur_path.read_text(encoding="utf-8") != pre_rewind_card_text
+                    and _store_read_text(cur_path, repo_root=board_root) != pre_rewind_card_text
                 ):
-                    atomic_write_text(cur_path, pre_rewind_card_text, encoding="utf-8")
+                    _store_write_text(cur_path, pre_rewind_card_text, repo_root=board_root)
         cur_card = parse_card(cur_path)
         if cur_card.error:
             raise CnsError(f"{card_id}.md: {cur_card.error}")
@@ -13833,7 +13880,7 @@ def rewind_card(
             rewound_at_epoch=eff_epoch,
         )
         if neg_entry_md:
-            cur_text = updated_path.read_text(encoding="utf-8")
+            cur_text = _store_read_text(updated_path, repo_root=board_root)
             new_text, injected = _eos_rewind.apply_negative_memory_to_card_text(
                 cur_text,
                 card_meta_copy,
@@ -13842,7 +13889,7 @@ def rewind_card(
                 epic_root=target_epic.root,
             )
             if injected and new_text != cur_text:
-                atomic_write_text(updated_path, new_text)
+                _store_write_text(updated_path, new_text, repo_root=board_root)
 
     # Zero-nested-lock invariant: ledger/board operations happen strictly outside epic_lock.
     try:
@@ -14986,7 +15033,8 @@ def _mutate_card_front_matter_unlocked(
         raise CardClaimedError(card.id, claimed_by(card) or "active worker")
 
     stamp = now_et()
-    text = path.read_text(encoding="utf-8")
+    eff_root = epic.repo_root or epic.root
+    text = _store_read_text(path, repo_root=eff_root)
     _fm, _b, fm_lines = split_front_matter(text)
     lines = text.split("\n")
     fm_block = list(lines[1 : fm_lines - 1])
@@ -15025,7 +15073,7 @@ def _mutate_card_front_matter_unlocked(
             last -= 1
         insert_at = last + 1
         lines[insert_at:insert_at] = [entry] if last > hist else ["", entry]
-    atomic_write_text(path, "\n".join(lines), encoding="utf-8")
+    _store_write_text(path, "\n".join(lines), repo_root=eff_root)
     return path
 
 
@@ -15121,7 +15169,8 @@ def triage_card(
             desc += f". {note.strip()}"
         _mutate_card_front_matter_unlocked(epic, card_id, updates, desc)
         if clean_acc:
-            text = path.read_text(encoding="utf-8")
+            eff_root = epic.repo_root or epic.root
+            text = _store_read_text(path, repo_root=eff_root)
             _fm, _b, fm_lines = split_front_matter(text)
             lines = text.split("\n")
             start: int | None = None
@@ -15148,7 +15197,7 @@ def triage_card(
                         end = i
                         break
                 lines[start + 1:end] = block
-            atomic_write_text(path, "\n".join(lines), encoding="utf-8")
+            _store_write_text(path, "\n".join(lines), repo_root=eff_root)
     return {
         "card_id": card_id,
         "path": epic.display(path),
@@ -15319,7 +15368,7 @@ def resume_human_card(
         "hold": None,
         "hold_reason": None,
     }
-    pre_card_text = card_path.read_text(encoding="utf-8")
+    pre_card_text = _store_read_text(card_path, repo_root=repo_root)
     note_suffix = f": {clean_note}" if clean_note else ""
     _mutate_unclaimed_card_front_matter(
         target_epic,
@@ -15341,8 +15390,8 @@ def resume_human_card(
         )
     except Exception:
         with epic_lock(target_epic):
-            if card_path.is_file():
-                atomic_write_text(card_path, pre_card_text, encoding="utf-8")
+            if _epic_meta_exists(target_epic, f"work/{card_id}.md", repo_root=repo_root):
+                _store_write_text(card_path, pre_card_text, repo_root=repo_root)
         raise
     _emit_webhook_best_effort(
         repo_root,
@@ -15892,7 +15941,8 @@ def add_card_comment_epic(
         path = raw_path.resolve()
         if not path.is_relative_to(target_epic.work.resolve()):
             raise CnsError(f"card path for {clean_cid!r} resolves outside epic work directory")
-        if not path.is_file():
+        eff_root = target_epic.repo_root or target_epic.root
+        if not _epic_meta_exists(target_epic, f"work/{clean_cid}.md", repo_root=eff_root):
             raise CnsError(f"no card {clean_cid} at {target_epic.display(path)}")
         card = parse_card(path)
         if card.error:
@@ -15902,7 +15952,7 @@ def add_card_comment_epic(
         ts_str = stamp.strftime("%Y-%m-%d %H:%M ET")
         entry = f"- {ts_str} (@{clean_author}): {clean_msg}"
 
-        text = path.read_text(encoding="utf-8")
+        text = _store_read_text(path, repo_root=eff_root)
         _fm, _b, fm_lines = split_front_matter(text)
         lines = text.split("\n")
 
@@ -15936,7 +15986,7 @@ def add_card_comment_epic(
             insert_at = last + 1
             lines[insert_at:insert_at] = [entry] if last > comm_idx else ["", entry]
 
-        atomic_write_text(path, "\n".join(lines), encoding="utf-8")
+        _store_write_text(path, "\n".join(lines), repo_root=eff_root)
 
     return {
         "card_id": card.id,
