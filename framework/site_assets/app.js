@@ -654,6 +654,15 @@
     a2aCompositionSelectedPreset: "",
     a2aCompositionStatusMsg: "",
     a2aCompositionStatusKind: "",
+    repoPurposeData: null,
+    repoPurposeLoading: false,
+    repoPurposeError: "",
+    repoPurposeRepo: null,
+    repoPurposeSelected: null,
+    repoPurposeScaffoldPolicy: false,
+    repoPurposeSaving: false,
+    repoPurposeStatusMsg: "",
+    repoPurposeStatusKind: "",
     desktopAlertsEnabled: (() => {
       try {
         return localStorage.getItem("eos-desktop-alerts") === "1";
@@ -31031,6 +31040,448 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
   }
   // --- /Settings: A2A Bridge & Model Composition ---
 
+  // --- Settings: Repository Purpose ---
+  const REPO_PURPOSE_IDS = ["coding", "lean", "research", "ops"];
+
+  function getRepoPurposeEndpoint() {
+    if (RUNTIME && typeof RUNTIME.repo_purpose_api === "string" && RUNTIME.repo_purpose_api) {
+      return RUNTIME.repo_purpose_api;
+    }
+    return `${getPrivacyApiPrefix()}/repo-purpose`;
+  }
+
+  function canEditRepoPurpose() {
+    if (!RUNTIME || !RUNTIME.writable || RUNTIME.untrusted_forced_readonly) return false;
+    const data = state.repoPurposeData;
+    if (!data || data.writable === false || data.can_edit === false) return false;
+    return true;
+  }
+
+  function getRepoPurposeMeta(pid) {
+    if (pid === "coding") {
+      return { label: t("repo_purpose.option_coding_label"), desc: t("repo_purpose.option_coding_desc") };
+    }
+    if (pid === "lean") {
+      return { label: t("repo_purpose.option_lean_label"), desc: t("repo_purpose.option_lean_desc") };
+    }
+    if (pid === "research") {
+      return { label: t("repo_purpose.option_research_label"), desc: t("repo_purpose.option_research_desc") };
+    }
+    return { label: t("repo_purpose.option_ops_label"), desc: t("repo_purpose.option_ops_desc") };
+  }
+
+  function computeRepoPurposePreview(selectedList) {
+    const sel = new Set(Array.isArray(selectedList) ? selectedList : []);
+    const ordered = REPO_PURPOSE_IDS.filter((p) => sel.has(p));
+    const modules = [];
+    const addMod = (name) => {
+      if (!modules.includes(name)) modules.push(name);
+    };
+    if (sel.has("coding")) addMod("github_bridge");
+    if (sel.has("lean")) addMod("lean");
+    if (sel.has("research")) {
+      addMod("theory");
+      addMod("experiments");
+    }
+    if (sel.has("ops")) addMod("ops");
+    const isProblemSolving = sel.has("lean") || sel.has("research");
+    return {
+      purposes: ordered,
+      modules,
+      frontierMode: isProblemSolving ? "problem_solving" : "delivery",
+      autoShowMissionTab: isProblemSolving,
+      blindReview: sel.has("lean"),
+      suggestedPosture: sel.has("ops") ? "private_team" : "",
+    };
+  }
+
+  function appendRepoPurposeTextWithCode(parent, template, codeText) {
+    const marker = "{path}";
+    const str = String(template || "");
+    const idx = str.indexOf(marker);
+    if (idx === -1) {
+      parent.appendChild(makePrivacyEl("span", "", str));
+      return;
+    }
+    const before = str.slice(0, idx);
+    const after = str.slice(idx + marker.length);
+    if (before) parent.appendChild(makePrivacyEl("span", "", before));
+    const codeEl = makePrivacyEl("code", "repo-purpose-code", codeText);
+    codeEl.setAttribute("dir", "ltr");
+    parent.appendChild(codeEl);
+    if (after) parent.appendChild(makePrivacyEl("span", "", after));
+  }
+
+  function buildRepoPurposeCliCmd(selectedList) {
+    const ordered = REPO_PURPOSE_IDS.filter((p) => (selectedList || []).includes(p));
+    const arg = ordered.length > 0 ? ordered.join(",") : "coding";
+    return `cns init --purpose ${arg}`;
+  }
+
+  async function fetchRepoPurpose(force) {
+    if (!isLivePrivacyApiAvailable()) return null;
+    if (state.repoPurposeLoading && !force) return state.repoPurposeData;
+    const reqRepo = getActiveRepoId();
+    state.repoPurposeLoading = true;
+    state.repoPurposeError = "";
+    state.repoPurposeRepo = reqRepo;
+    try {
+      const res = await fetch(getRepoPurposeEndpoint(), { cache: "no-store" });
+      if (typeof checkResponseBootAndCsrf === "function") checkResponseBootAndCsrf(res);
+      let data = null;
+      try { data = await res.json(); } catch (_err) { data = null; }
+      if (getActiveRepoId() !== reqRepo) return null;
+      if (!res.ok || !data || data.ok === false) {
+        if (res.status === 503 && data && data.error === "repo_purpose_unavailable") {
+          state.repoPurposeError = t("repo_purpose.unavailable");
+        } else {
+          state.repoPurposeError = (data && data.message) ? String(data.message) : t("repo_purpose.error_fetch");
+        }
+        state.repoPurposeData = null;
+        return null;
+      }
+      state.repoPurposeData = data;
+      const incoming = Array.isArray(data.purposes)
+        ? data.purposes.map((p) => String(p || "").trim().toLowerCase()).filter((p) => REPO_PURPOSE_IDS.includes(p))
+        : [];
+      state.repoPurposeSelected = REPO_PURPOSE_IDS.filter((p) => incoming.includes(p));
+      if (data.action_policy_exists) {
+        state.repoPurposeScaffoldPolicy = false;
+      }
+      return data;
+    } catch (_err) {
+      if (getActiveRepoId() !== reqRepo) return null;
+      state.repoPurposeError = t("repo_purpose.error_fetch");
+      return null;
+    } finally {
+      state.repoPurposeLoading = false;
+      if (_HAS_DOCUMENT) {
+        const host = document.getElementById("settingsRepoPurposeMount");
+        if (host) mountRepoPurposePanel(host);
+      }
+    }
+  }
+
+  async function saveRepoPurpose(hostEl) {
+    if (!canEditRepoPurpose() || state.repoPurposeSaving) return null;
+    const selected = Array.isArray(state.repoPurposeSelected)
+      ? REPO_PURPOSE_IDS.filter((p) => state.repoPurposeSelected.includes(p))
+      : [];
+    if (selected.length === 0) {
+      state.repoPurposeStatusMsg = t("repo_purpose.min_one_warning");
+      state.repoPurposeStatusKind = "error";
+      if (hostEl) mountRepoPurposePanel(hostEl);
+      return null;
+    }
+    const dataNow = state.repoPurposeData || {};
+    const sendScaffold = selected.includes("ops") && !dataNow.action_policy_exists && Boolean(state.repoPurposeScaffoldPolicy);
+    state.repoPurposeSaving = true;
+    state.repoPurposeStatusMsg = t("repo_purpose.saving");
+    state.repoPurposeStatusKind = "";
+    if (hostEl) mountRepoPurposePanel(hostEl);
+    try {
+      const { res, data } = await apiPostJson(
+        getRepoPurposeEndpoint(),
+        {
+          purposes: selected,
+          scaffold_action_policy: sendScaffold,
+        },
+        { silentSync: true },
+      );
+      if (!res || !res.ok || !data || data.ok === false) {
+        const errMsg = (data && data.message) ? String(data.message) : t("repo_purpose.save_failed");
+        state.repoPurposeStatusMsg = errMsg;
+        state.repoPurposeStatusKind = "error";
+        showToast(errMsg, "error");
+        return null;
+      }
+      const nextPurposes = Array.isArray(data.purposes)
+        ? data.purposes.map((p) => String(p || "").trim().toLowerCase()).filter((p) => REPO_PURPOSE_IDS.includes(p))
+        : selected;
+      state.repoPurposeData = Object.assign({}, dataNow, {
+        configured: true,
+        purposes: nextPurposes,
+        plan: (data.purpose_plan && typeof data.purpose_plan === "object") ? data.purpose_plan : dataNow.plan,
+        action_policy_exists: Boolean(data.action_policy_exists),
+      });
+      state.repoPurposeSelected = REPO_PURPOSE_IDS.filter((p) => nextPurposes.includes(p));
+      if (data.action_policy_exists) state.repoPurposeScaffoldPolicy = false;
+      const okMsg = t("repo_purpose.saved_toast");
+      state.repoPurposeStatusMsg = okMsg;
+      state.repoPurposeStatusKind = "ok";
+      showToast(okMsg, "ok");
+      return data;
+    } catch (_err) {
+      const errMsg = t("repo_purpose.save_failed");
+      state.repoPurposeStatusMsg = errMsg;
+      state.repoPurposeStatusKind = "error";
+      showToast(errMsg, "error");
+      return null;
+    } finally {
+      state.repoPurposeSaving = false;
+      if (_HAS_DOCUMENT) {
+        const target = hostEl || document.getElementById("settingsRepoPurposeMount");
+        if (target) mountRepoPurposePanel(target);
+      }
+    }
+  }
+
+  function mountRepoPurposePanel(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    clearDomNode(hostEl);
+    if (!isLivePrivacyApiAvailable()) return;
+
+    const activeRepo = getActiveRepoId();
+    if (
+      state.repoPurposeRepo !== activeRepo
+      && !state.repoPurposeLoading
+      && !state.repoPurposeError
+      && !state.repoPurposeData
+    ) {
+      void fetchRepoPurpose(false);
+    }
+
+    const card = makePrivacyEl("div", "panel repo-purpose-card");
+    card.id = "settingsRepoPurposeCard";
+
+    const head = makePrivacyEl("div", "repo-purpose-head");
+    const titleWrap = makePrivacyEl("div", "repo-purpose-title-wrap");
+    const titleRow = makePrivacyEl("div", "repo-purpose-title-row");
+    titleRow.appendChild(makePrivacyEl("strong", "repo-purpose-heading", t("repo_purpose.heading")));
+
+    const data = state.repoPurposeData;
+    if (data) {
+      const statusBadge = makePrivacyEl(
+        "span",
+        data.configured ? "pill repo-purpose-badge-configured" : "pill repo-purpose-badge-xray",
+        data.configured ? t("repo_purpose.configured_badge") : t("repo_purpose.xray_badge"),
+      );
+      statusBadge.id = "repoPurposeSourceBadge";
+      titleRow.appendChild(statusBadge);
+    }
+    titleWrap.appendChild(titleRow);
+    titleWrap.appendChild(makePrivacyEl("div", "repo-purpose-sub", t("repo_purpose.subtitle")));
+    head.appendChild(titleWrap);
+
+    const refreshBtn = makePrivacyEl("button", "btn btn-sm", t("repo_purpose.refresh_btn"));
+    refreshBtn.type = "button";
+    refreshBtn.id = "repoPurposeRefreshBtn";
+    refreshBtn.disabled = Boolean(state.repoPurposeLoading || state.repoPurposeSaving);
+    refreshBtn.addEventListener("click", () => { void fetchRepoPurpose(true); });
+    head.appendChild(refreshBtn);
+    card.appendChild(head);
+
+    if (state.repoPurposeLoading && !data) {
+      card.appendChild(makePrivacyEl("div", "repo-purpose-empty", t("repo_purpose.loading")));
+      hostEl.appendChild(card);
+      return;
+    }
+
+    if (state.repoPurposeError) {
+      const errBox = makePrivacyEl("div", "repo-purpose-error", state.repoPurposeError);
+      errBox.setAttribute("role", "alert");
+      card.appendChild(errBox);
+      hostEl.appendChild(card);
+      return;
+    }
+
+    if (!data) {
+      hostEl.appendChild(card);
+      return;
+    }
+
+    const canEdit = canEditRepoPurpose();
+    const detectedSet = new Set(
+      Array.isArray(data.detected_purposes)
+        ? data.detected_purposes.map((p) => String(p || "").trim().toLowerCase())
+        : [],
+    );
+    const activePurposes = Array.isArray(state.repoPurposeSelected)
+      ? state.repoPurposeSelected
+      : (Array.isArray(data.purposes) ? data.purposes : []);
+    const selectedSet = new Set(activePurposes.map((p) => String(p || "").trim().toLowerCase()));
+    const validList = Array.isArray(data.valid_purposes) && data.valid_purposes.length > 0
+      ? data.valid_purposes.map((p) => String(p || "").trim().toLowerCase()).filter((p) => REPO_PURPOSE_IDS.includes(p))
+      : REPO_PURPOSE_IDS;
+    const purposeOrder = validList.length > 0 ? validList : REPO_PURPOSE_IDS;
+
+    const list = makePrivacyEl("div", "repo-purpose-grid");
+    list.id = "repoPurposeOptionsGrid";
+    purposeOrder.forEach((pid) => {
+      const meta = getRepoPurposeMeta(pid);
+      const isChecked = selectedSet.has(pid);
+      const lbl = makePrivacyEl("label", `repo-purpose-option${isChecked ? " is-selected" : ""}`);
+      const chk = makePrivacyEl("input", "repo-purpose-checkbox");
+      chk.type = "checkbox";
+      chk.id = `repoPurposeChk_${pid}`;
+      chk.value = pid;
+      chk.checked = isChecked;
+      chk.disabled = !canEdit || Boolean(state.repoPurposeSaving);
+      chk.addEventListener("change", () => {
+        const next = new Set(selectedSet);
+        if (chk.checked) next.add(pid);
+        else next.delete(pid);
+        state.repoPurposeSelected = REPO_PURPOSE_IDS.filter((p) => next.has(p));
+        state.repoPurposeStatusMsg = "";
+        state.repoPurposeStatusKind = "";
+        mountRepoPurposePanel(hostEl);
+      });
+      lbl.appendChild(chk);
+
+      const copy = makePrivacyEl("span", "repo-purpose-option-body");
+      const topRow = makePrivacyEl("span", "repo-purpose-option-title-row");
+      topRow.appendChild(makePrivacyEl("span", "repo-purpose-option-title", meta.label));
+      if (!data.configured && detectedSet.has(pid)) {
+        topRow.appendChild(makePrivacyEl("span", "pill repo-purpose-detected-chip", t("repo_purpose.detected_chip")));
+      }
+      copy.appendChild(topRow);
+      copy.appendChild(makePrivacyEl("span", "repo-purpose-option-desc", meta.desc));
+      lbl.appendChild(copy);
+      list.appendChild(lbl);
+    });
+    card.appendChild(list);
+
+    const preview = computeRepoPurposePreview(Array.from(selectedSet));
+    const previewBox = makePrivacyEl("div", "repo-purpose-preview");
+    previewBox.id = "repoPurposePreviewBox";
+    previewBox.appendChild(makePrivacyEl("div", "repo-purpose-preview-heading", t("repo_purpose.preview_heading")));
+
+    const previewRows = makePrivacyEl("div", "repo-purpose-preview-rows");
+
+    const modsRow = makePrivacyEl("div", "repo-purpose-preview-row");
+    modsRow.appendChild(makePrivacyEl("span", "repo-purpose-preview-label", t("repo_purpose.preview_modules_label")));
+    const modsVal = makePrivacyEl("div", "repo-purpose-preview-values");
+    if (preview.modules.length === 0) {
+      modsVal.appendChild(makePrivacyEl("span", "repo-purpose-muted", t("repo_purpose.preview_modules_none")));
+    } else {
+      preview.modules.forEach((mod) => {
+        const modChip = makePrivacyEl("bdi", "pill pill-mono repo-purpose-code", mod);
+        modChip.setAttribute("dir", "ltr");
+        modsVal.appendChild(modChip);
+      });
+    }
+    modsRow.appendChild(modsVal);
+    previewRows.appendChild(modsRow);
+
+    const lensRow = makePrivacyEl("div", "repo-purpose-preview-row");
+    lensRow.appendChild(makePrivacyEl("span", "repo-purpose-preview-label", t("repo_purpose.preview_frontier_label")));
+    const lensVal = makePrivacyEl("div", "repo-purpose-preview-values");
+    const modeChip = makePrivacyEl("bdi", "pill pill-mono repo-purpose-code", preview.frontierMode);
+    modeChip.id = "repoPurposeFrontierMode";
+    modeChip.setAttribute("dir", "ltr");
+    lensVal.appendChild(modeChip);
+    lensVal.appendChild(makePrivacyEl(
+      "span",
+      "repo-purpose-muted",
+      preview.autoShowMissionTab
+        ? t("repo_purpose.preview_frontier_problem_solving_note")
+        : t("repo_purpose.preview_frontier_delivery_note"),
+    ));
+    lensRow.appendChild(lensVal);
+    previewRows.appendChild(lensRow);
+
+    const blindRow = makePrivacyEl("div", "repo-purpose-preview-row");
+    blindRow.appendChild(makePrivacyEl("span", "repo-purpose-preview-label", t("repo_purpose.preview_blind_review_label")));
+    const blindVal = makePrivacyEl("div", "repo-purpose-preview-values");
+    const blindPill = makePrivacyEl(
+      "span",
+      preview.blindReview ? "pill repo-purpose-badge-xray" : "pill",
+      preview.blindReview ? t("repo_purpose.preview_blind_review_on") : t("repo_purpose.preview_blind_review_off"),
+    );
+    blindPill.id = "repoPurposeBlindReviewBadge";
+    blindVal.appendChild(blindPill);
+    blindRow.appendChild(blindVal);
+    previewRows.appendChild(blindRow);
+
+    if (preview.suggestedPosture) {
+      const postRow = makePrivacyEl("div", "repo-purpose-preview-row");
+      postRow.appendChild(makePrivacyEl("span", "repo-purpose-preview-label", t("repo_purpose.preview_posture_label")));
+      const postVal = makePrivacyEl("div", "repo-purpose-preview-values");
+      const postChip = makePrivacyEl("bdi", "pill pill-mono repo-purpose-code", preview.suggestedPosture);
+      postChip.setAttribute("dir", "ltr");
+      postVal.appendChild(postChip);
+      postVal.appendChild(makePrivacyEl("span", "repo-purpose-muted", t("repo_purpose.preview_posture_private_team_note")));
+      postRow.appendChild(postVal);
+      previewRows.appendChild(postRow);
+    }
+
+    previewBox.appendChild(previewRows);
+    card.appendChild(previewBox);
+
+    if (selectedSet.has("ops") && !data.action_policy_exists) {
+      const scafLabel = makePrivacyEl("label", "checkbox-label repo-purpose-scaffold-row");
+      scafLabel.id = "repoPurposeScaffoldWrap";
+      const scafChk = makePrivacyEl("input", "");
+      scafChk.type = "checkbox";
+      scafChk.id = "repoPurposeScaffoldPolicyChk";
+      scafChk.checked = Boolean(state.repoPurposeScaffoldPolicy);
+      scafChk.disabled = !canEdit || Boolean(state.repoPurposeSaving);
+      scafChk.addEventListener("change", () => {
+        state.repoPurposeScaffoldPolicy = Boolean(scafChk.checked);
+      });
+      scafLabel.appendChild(scafChk);
+      const scafText = makePrivacyEl("span", "");
+      appendRepoPurposeTextWithCode(scafText, t("repo_purpose.scaffold_policy_label"), "cns/action_policy.yaml");
+      scafLabel.appendChild(scafText);
+      card.appendChild(scafLabel);
+    }
+
+    const noteEl = makePrivacyEl("div", "repo-purpose-note");
+    noteEl.id = "repoPurposeNonDestructiveNote";
+    appendRepoPurposeTextWithCode(noteEl, t("repo_purpose.non_destructive_note"), "cns/cns_repo_config.yaml");
+    card.appendChild(noteEl);
+
+    if (canEdit) {
+      const controls = makePrivacyEl("div", "repo-purpose-controls");
+      const saveBtn = makePrivacyEl(
+        "button",
+        "btn btn-primary btn-sm",
+        state.repoPurposeSaving ? t("repo_purpose.saving") : t("repo_purpose.save_btn"),
+      );
+      saveBtn.type = "button";
+      saveBtn.id = "repoPurposeSaveBtn";
+      saveBtn.disabled = preview.purposes.length === 0 || Boolean(state.repoPurposeSaving);
+      saveBtn.addEventListener("click", () => {
+        void saveRepoPurpose(hostEl);
+      });
+      controls.appendChild(saveBtn);
+
+      if (preview.purposes.length === 0) {
+        const warnEl = makePrivacyEl("span", "privacy-status-msg is-error", t("repo_purpose.min_one_warning"));
+        warnEl.id = "repoPurposeMinOneWarning";
+        controls.appendChild(warnEl);
+      } else if (state.repoPurposeStatusMsg) {
+        const stEl = makePrivacyEl(
+          "span",
+          `privacy-status-msg${state.repoPurposeStatusKind ? ` is-${state.repoPurposeStatusKind}` : ""}`,
+          state.repoPurposeStatusMsg,
+        );
+        stEl.id = "repoPurposeStatusMsg";
+        stEl.setAttribute("aria-live", "polite");
+        controls.appendChild(stEl);
+      }
+      card.appendChild(controls);
+    } else {
+      const cliCmd = buildRepoPurposeCliCmd(preview.purposes);
+      const roRow = makePrivacyEl("div", "repo-purpose-cli-row");
+      roRow.id = "repoPurposeReadonlyHint";
+      roRow.appendChild(makePrivacyEl("span", "repo-purpose-preview-label", t("repo_purpose.readonly_cli_hint")));
+      const cmdCode = makePrivacyEl("code", "repo-purpose-code", cliCmd);
+      cmdCode.id = "repoPurposeCliCmd";
+      cmdCode.setAttribute("dir", "ltr");
+      roRow.appendChild(cmdCode);
+      const copyBtn = makePrivacyEl("button", "btn btn-sm", t("repo_purpose.copy_cli_btn"));
+      copyBtn.type = "button";
+      copyBtn.id = "repoPurposeCopyCliBtn";
+      copyBtn.dataset.copyText = cliCmd;
+      roRow.appendChild(copyBtn);
+      card.appendChild(roRow);
+    }
+
+    hostEl.appendChild(card);
+  }
+  // --- /Settings: Repository Purpose ---
+
   async function openSettingsModal() {
     const rawOpts = arguments.length > 0 ? arguments[0] : undefined;
     const options = rawOpts && typeof rawOpts === "object" ? rawOpts : {};
@@ -31298,6 +31749,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
             </label>
           </div>
         </div>
+        <div id="settingsRepoPurposeMount"></div>
         ${
           hasBoardTab()
             ? `<div class="panel" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-color:color-mix(in srgb, var(--accent) 45%, var(--border))">
@@ -31429,6 +31881,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     switchSettingsTab(activeTab);
 
     const langSel = document.getElementById("settingsLanguageSelect");
+    const repoPurposeHost = document.getElementById("settingsRepoPurposeMount");
+    if (repoPurposeHost) {
+      mountRepoPurposePanel(repoPurposeHost);
+    }
     const preflightHost = document.getElementById("settingsPreflightMount");
     if (preflightHost) {
       renderPreflightSettingsSection(preflightHost);

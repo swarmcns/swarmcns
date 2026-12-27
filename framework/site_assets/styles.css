@@ -12228,6 +12228,210 @@ dialog.rewind-dialog {
   text-align: left;
 }
 
+/* --- Settings: Repository Purpose --- */
+.repo-purpose-card {
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.repo-purpose-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.repo-purpose-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.repo-purpose-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.repo-purpose-heading {
+  font-size: 13.5px;
+}
+
+.repo-purpose-sub,
+.repo-purpose-muted,
+.repo-purpose-empty {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.repo-purpose-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.repo-purpose-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface, transparent);
+  cursor: pointer;
+}
+
+.repo-purpose-option.is-selected {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+.repo-purpose-checkbox {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.repo-purpose-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.repo-purpose-option-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.repo-purpose-option-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.repo-purpose-option-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.repo-purpose-badge-xray {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+  color: var(--accent);
+}
+
+.repo-purpose-badge-configured {
+  border-color: color-mix(in srgb, var(--ok, #16a34a) 55%, var(--border));
+  color: var(--ok, #15803d);
+}
+
+.repo-purpose-detected-chip {
+  font-size: 10.5px;
+  padding: 1px 6px;
+}
+
+.repo-purpose-preview {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2, var(--bg-elevated));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.repo-purpose-preview-heading {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.repo-purpose-preview-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.repo-purpose-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.repo-purpose-preview-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.repo-purpose-preview-values {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.repo-purpose-scaffold-row {
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.repo-purpose-note {
+  font-size: 12px;
+  color: var(--text-secondary);
+  border-inline-start: 3px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+  border-radius: 6px;
+}
+
+.repo-purpose-error {
+  font-size: 12px;
+  color: var(--danger);
+  border-inline-start: 3px solid var(--danger);
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  border-radius: 6px;
+}
+
+.repo-purpose-controls,
+.repo-purpose-cli-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.repo-purpose-code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--surface-2, var(--bg-elevated));
+  border: 1px solid var(--border);
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+[dir="rtl"] .repo-purpose-card {
+  text-align: right;
+}
+
+[dir="rtl"] .repo-purpose-code {
+  direction: ltr;
+  unicode-bidi: isolate;
+  text-align: left;
+}
+
 
 
 
