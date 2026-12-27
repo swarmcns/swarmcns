@@ -1,0 +1,68 @@
+{
+  "schema_version": "1.0",
+  "name": "swarmcns-dify-mcp-a2a-node",
+  "description": "Least-privilege Dify custom MCP and loopback A2A tool node recipe for SwarmCNS.",
+  "agent_handles": {
+    "builder": "dify-builder",
+    "auditor": "dify-auditor",
+    "require_distinct": true
+  },
+  "mcp_servers": {
+    "swarmcns_readonly": {
+      "transport": "stdio",
+      "command": "~/.cns/bin/cns",
+      "args": [
+        "--repo",
+        "${CNS_REPO_PATH}",
+        "mcp",
+        "serve",
+        "--profile",
+        "readonly",
+        "--agent",
+        "dify-auditor"
+      ]
+    },
+    "swarmcns_core": {
+      "transport": "stdio",
+      "command": "~/.cns/bin/cns",
+      "args": [
+        "--repo",
+        "${CNS_REPO_PATH}",
+        "mcp",
+        "serve",
+        "--profile",
+        "core",
+        "--agent",
+        "dify-builder"
+      ]
+    }
+  },
+  "a2a_bridge": {
+    "agent_card_url": "http://127.0.0.1:8768/.well-known/agent.json",
+    "rpc_url": "http://127.0.0.1:8768/a2a",
+    "auth_header": "Authorization: Bearer ${CNS_A2A_TOKEN}",
+    "token_env": "CNS_A2A_TOKEN",
+    "methods": ["tasks/send", "tasks/get", "tasks/cancel"],
+    "default_skill": "triage_ready_cards",
+    "exclude_private_default": true
+  },
+  "human_interrupt_routing": {
+    "mcp_field": "structuredContent.outcome_state",
+    "mcp_pause_values": ["needs_human", "refused"],
+    "a2a_field": "status.state",
+    "a2a_pause_values": ["input-required"],
+    "preserve_ids": ["approval_request_id", "decision_id"],
+    "respect_action_policy": "cns/action_policy.yaml",
+    "bypass_allowed": false
+  },
+  "forbidden_human_escape_tools": [
+    "cns_allow_unsandboxed",
+    "cns_override_quota",
+    "cns_override_skeptic",
+    "cns_sandbox_run",
+    "cns_sandbox_shell",
+    "cns_skip_skeptic",
+    "cns_team_kick",
+    "cns_trust_approve"
+  ]
+}
