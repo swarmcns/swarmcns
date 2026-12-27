@@ -1826,6 +1826,7 @@ def _scan_plane3_git_metadata(
     commits_truncated = len(raw_records) > max_commits
     records = raw_records[:max_commits]
 
+    priv_epic_index = cns_privacy._get_priv06_epic_index(root, private_epic_ids)
     email_index: dict[str, dict[str, Any]] = {}
     for rec in records:
         fields = rec.lstrip("\r\n").split("\x1f")
@@ -1875,9 +1876,8 @@ def _scan_plane3_git_metadata(
             for sp in private_stream_paths:
                 if sp.lower() in msg.lower():
                     priv_hits.append(sp)
-            for ep_id in sorted(private_epic_ids):
-                if re.search(rf"\b{re.escape(ep_id)}\b", msg):
-                    priv_hits.append(ep_id)
+            if private_epic_ids:
+                priv_hits.extend(sorted(priv_epic_index.match_word_positions(msg)))
             if cns_secret_patterns.LOCAL_HOME_PATH_PATTERN.search(msg):
                 priv_hits.append("local_home_path")
             if priv_hits:

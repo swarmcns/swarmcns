@@ -3668,7 +3668,7 @@ class _Priv06EpicRefIndex:
 
 def _get_priv06_epic_index(root: Path, private_epic_ids: set[str]) -> _Priv06EpicRefIndex:
     cache = _scan_cache()
-    ckey = ("priv06_epic_index", str(root))
+    ckey = ("priv06_epic_index", str(root), frozenset(private_epic_ids))
     if cache is not None and ckey in cache:
         return cache[ckey]
     idx = _Priv06EpicRefIndex(private_epic_ids)
@@ -3695,7 +3695,14 @@ def _priv06_epic_scope(
     instead of being rebuilt per card (which made full audits O(cards x epics)).
     """
     cache = _scan_cache()
-    ckey = ("priv06_epic_scope", str(root))
+    policy_map = eff_policy if isinstance(eff_policy, dict) else {}
+    ckey = (
+        "priv06_epic_scope",
+        str(root),
+        policy_map.get("repo_posture"),
+        policy_map.get("private_storage_root"),
+        len(configured_streams),
+    )
     if cache is not None and ckey in cache:
         return cache[ckey]
     private_epic_ids: set[str] = set()
@@ -3745,7 +3752,7 @@ def _priv06_epic_scope(
     result = (private_epic_ids, priv_pfx_id_re, priv_pfx_num_re, priv_exact_id_re)
     if cache is not None:
         cache[ckey] = result
-        cache[("priv06_epic_index", str(root))] = _Priv06EpicRefIndex(private_epic_ids)
+        cache[("priv06_epic_index", str(root), frozenset(private_epic_ids))] = _Priv06EpicRefIndex(private_epic_ids)
     return result
 
 

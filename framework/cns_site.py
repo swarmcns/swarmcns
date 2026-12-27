@@ -15681,14 +15681,51 @@ def create_live_server(
                     or scope.get("priv_rel_paths")
                     or scope.get("token_re") is not None
                 )
+                filter_archive = bool(eff_bin_excl or has_arc_blocked)
+                if filter_archive:
+                    if scope.get("fail_closed"):
+                        self._send_json(
+                            403,
+                            {"error": "forbidden_path", "message": "Access to private archive refused."},
+                            head_only=head_only,
+                            vary=_SCOPE_VARY_HEADERS,
+                        )
+                        return
+                    try:
+                        arc_entries = cns_board.list_archives(ctx.repo_root)
+                    except Exception:  # noqa: BLE001
+                        arc_entries = []
+                    pre_arc_meta = next(
+                        (
+                            a
+                            for a in arc_entries
+                            if isinstance(a, dict) and str(a.get("id") or "").strip() == arc_id
+                        ),
+                        None,
+                    )
+                    if (
+                        pre_arc_meta is not None
+                        and streams.sanitize_archive_entry_for_private(
+                            ctx.repo_root, pre_arc_meta, scope, skip_chunk_scan=True
+                        )
+                        is None
+                    ):
+                        self._send_json(
+                            403,
+                            {"error": "forbidden_path", "message": "Access to private archive refused."},
+                            head_only=head_only,
+                            vary=_SCOPE_VARY_HEADERS,
+                        )
+                        return
+                keep_fn = lambda m: not streams.is_board_record_private(m, scope)
                 try:
-                    if eff_bin_excl or has_arc_blocked:
+                    if filter_archive:
                         data = _read_archive_private_filtered(
                             ctx.repo_root,
                             arc_id,
                             limit=lim,
                             offset=off,
-                            keep_fn=lambda m: not streams.is_board_record_private(m, scope),
+                            keep_fn=keep_fn,
                         )
                     else:
                         data = cns_board.read_archive(ctx.repo_root, arc_id, limit=lim, offset=off)
@@ -15700,9 +15737,43 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                if (eff_bin_excl or has_arc_blocked) and isinstance(data, dict):
+                if filter_archive and isinstance(data, dict):
+                    pub_msgs = data.get("messages") if isinstance(data.get("messages"), list) else []
+                    try:
+                        pub_total = int(data.get("total") or 0)
+                    except (TypeError, ValueError):
+                        pub_total = len(pub_msgs)
+                    raw_arc_meta = data.get("archive") if isinstance(data.get("archive"), dict) else {}
+                    orig_arc_count: int | None = None
+                    if raw_arc_meta.get("count") is not None and not isinstance(raw_arc_meta.get("count"), bool):
+                        try:
+                            orig_arc_count = int(raw_arc_meta["count"])
+                        except (TypeError, ValueError):
+                            orig_arc_count = None
+                    latest_pub_msg: dict[str, Any] | None = None
+                    if pub_total > 0:
+                        if off == 0 and pub_msgs and isinstance(pub_msgs[-1], dict):
+                            latest_pub_msg = pub_msgs[-1]
+                        elif orig_arc_count is None or pub_total != orig_arc_count:
+                            try:
+                                peek = _read_archive_private_filtered(
+                                    ctx.repo_root,
+                                    arc_id,
+                                    limit=1,
+                                    offset=0,
+                                    keep_fn=keep_fn,
+                                )
+                                peek_msgs = peek.get("messages") if isinstance(peek, dict) else None
+                                if isinstance(peek_msgs, list) and peek_msgs and isinstance(peek_msgs[-1], dict):
+                                    latest_pub_msg = peek_msgs[-1]
+                            except Exception:  # noqa: BLE001
+                                latest_pub_msg = None
                     sanitized_arc = streams.sanitize_archive_entry_for_private(
-                        ctx.repo_root, data.get("archive"), scope
+                        ctx.repo_root,
+                        data.get("archive"),
+                        scope,
+                        public_total=pub_total,
+                        latest_public_msg=latest_pub_msg,
                     )
                     if sanitized_arc is None:
                         self._send_json(
@@ -15718,11 +15789,7 @@ def create_live_server(
                         data.setdefault("offset", off)
                         data.setdefault("limit", lim)
                         if "has_more" not in data:
-                            try:
-                                total_pub = int(data.get("total") or 0)
-                            except (TypeError, ValueError):
-                                total_pub = len(data["messages"])
-                            data["has_more"] = max(0, total_pub - off - lim) > 0
+                            data["has_more"] = max(0, pub_total - off - lim) > 0
                 if isinstance(data, dict):
                     data = dict(data)
                     data["visible_scopes"] = sorted(req_viewer.visible)
@@ -18842,10 +18909,16 @@ def create_live_server(
                     eff_sender_type = str(body.get("sender_type") or default_sender_type).strip() or default_sender_type
                 raw_epic = str(body.get("epic") or "").strip()
                 raw_to_epic = str(body.get("to_epic") or "").strip()
+                raw_to_str = str(body.get("to") or "").strip()
+                raw_to_target_epic = (
+                    raw_to_str[5:].strip()
+                    if raw_to_str.lower().startswith("epic:")
+                    else ""
+                )
                 post_card = str(body.get("card") or "").strip()
                 if ctx.exclude_private:
                     epic_candidates: list[str] = []
-                    for ep_cand in (raw_epic, raw_to_epic):
+                    for ep_cand in (raw_epic, raw_to_epic, raw_to_target_epic):
                         if ep_cand and ep_cand not in epic_candidates:
                             epic_candidates.append(ep_cand)
                     if epic_candidates:
@@ -18863,9 +18936,13 @@ def create_live_server(
                         priv_scope = streams.collect_private_board_scope(ctx.repo_root)
                         norm_epic_tok = cns_board._normalize_epic_token(raw_epic) or raw_epic
                         norm_to_epic_tok = cns_board._normalize_epic_token(raw_to_epic) or raw_to_epic
+                        norm_to_target_tok = (
+                            cns_board._normalize_epic_token(raw_to_target_epic) or raw_to_target_epic
+                        )
                         synth_rec = {
                             "epic": norm_epic_tok,
-                            "to_epic": norm_to_epic_tok,
+                            "to_epic": norm_to_epic_tok or norm_to_target_tok,
+                            "to": f"epic:{norm_to_target_tok}" if norm_to_target_tok else raw_to_str,
                             "card": post_card,
                         }
                         if streams.is_board_record_private(synth_rec, priv_scope):

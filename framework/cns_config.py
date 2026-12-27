@@ -1459,6 +1459,33 @@ def validate_worktree_config(cfg: dict[str, Any] | None) -> list[str]:
     return errors
 
 
+def validate_ambient_config(cfg: dict[str, Any] | None) -> list[str]:
+    """Validate optional ``ambient:`` block in ``cns_repo_config.yaml``."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    raw = cfg.get("ambient")
+    if raw is None or raw == {}:
+        return []
+    if not isinstance(raw, dict):
+        return ["ambient must be a mapping"]
+    errors: list[str] = []
+    known = {"resolved_conflict_ttl_hours"}
+    unknown = sorted(k for k in raw if str(k) not in known)
+    if unknown:
+        errors.append(f"ambient has unknown key(s): {', '.join(str(k) for k in unknown)}")
+    if "resolved_conflict_ttl_hours" in raw and raw["resolved_conflict_ttl_hours"] is not None:
+        rv = raw["resolved_conflict_ttl_hours"]
+        if isinstance(rv, bool) or not isinstance(rv, (int, float)):
+            errors.append("ambient.resolved_conflict_ttl_hours must be a finite non-negative number")
+        else:
+            rf = float(rv)
+            if not math.isfinite(rf) or rf < 0.0:
+                errors.append("ambient.resolved_conflict_ttl_hours must be a finite non-negative number")
+    return errors
+
+
 def require_signed_commits(cfg: dict[str, Any] | None = None) -> bool:
     """Return True when ``security.require_signed_commits`` is enabled (default False)."""
     if not isinstance(cfg, dict):

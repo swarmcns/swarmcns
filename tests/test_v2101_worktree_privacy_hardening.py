@@ -446,3 +446,98 @@ def test_priv06_token_set_scales_cleanly_at_5000_ids() -> None:
     assert hit_id is not None and hit_id.group(0) == "PRIV-04999"
     assert hit_ep == ["EPIC_499_PRV"]
     assert elapsed < 1.0, f"Token-set PRIV-06 scan took unexpectedly long: {elapsed:.3f}s"
+
+
+def test_priv06_epic_index_cache_key_includes_private_ids_and_policy(tmp_path: Path) -> None:
+    """#12-5: repo_scan_scope caches _get_priv06_epic_index by private_epic_ids and _priv06_epic_scope by policy/streams."""
+    repo = _init_repo(tmp_path / "priv_cache_key")
+    priv_ep = repo / "custom_priv" / "EPIC_999_REP" / "_cns"
+    (priv_ep / "work").mkdir(parents=True, exist_ok=True)
+    (priv_ep / "EPIC.md").write_text(
+        "---\nid: EPIC_999_REP\ntitle: Private\nstatus: active\n---\n",
+        encoding="utf-8",
+    )
+    _write_repo_cfg(
+        repo,
+        "privacy:\n  repo_posture: public\nstreams:\n"
+        "  - id: crm\n    path: custom_priv\n    visibility: local_private\n",
+    )
+    policy = cns_privacy.load_privacy_policy(repo)
+    stream_cfg = cns_privacy._load_all_configured_streams(repo)
+    with cns_privacy.repo_scan_scope():
+        empty_epics, *_ = cns_privacy._priv06_epic_scope(repo, [], policy)
+        assert empty_epics == set()
+        assert cns_privacy._get_priv06_epic_index(repo, set()).match_word_positions("see EPIC_999_REP here") == {}
+
+        # Calling with a non-empty set must NOT reuse the cached empty index.
+        idx_nonempty = cns_privacy._get_priv06_epic_index(repo, {"EPIC_999_REP"})
+        assert "EPIC_999_REP" in idx_nonempty.match_word_positions("see EPIC_999_REP here")
+
+        # Calling _priv06_epic_scope with a different stream list length or policy must NOT reuse the empty scope.
+        with_stream_epics, *_ = cns_privacy._priv06_epic_scope(repo, stream_cfg, policy)
+        assert "EPIC_999_REP" in with_stream_epics
+
+        alt_policy = dict(policy, repo_posture="private_may_publish", private_storage_root=".cns-local/alt")
+        alt_policy_epics, *_ = cns_privacy._priv06_epic_scope(repo, stream_cfg, alt_policy)
+        assert "EPIC_999_REP" in alt_policy_epics
+
+        cache = cns_privacy._scan_cache()
+        assert cache is not None
+        scope_keys = [k for k in cache if isinstance(k, tuple) and k[0] == "priv06_epic_scope"]
+        idx_keys = [k for k in cache if isinstance(k, tuple) and k[0] == "priv06_epic_index"]
+        assert len(scope_keys) >= 3, scope_keys
+        assert len(idx_keys) >= 2, idx_keys
+
+
+def test_publish_audit_uses_priv06_epic_index_for_commit_msgs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#11-8: cns_publish_audit commit-message scan uses _get_priv06_epic_index.match_word_positions."""
+    import cns_publish_audit
+
+    repo = _init_repo(tmp_path / "pub_audit_idx")
+    priv_ep = repo / "custom_priv" / "EPIC_888_REP" / "_cns"
+    (priv_ep / "work").mkdir(parents=True, exist_ok=True)
+    (priv_ep / "EPIC.md").write_text(
+        "---\nid: EPIC_888_REP\ntitle: Private\nstatus: active\nvisibility: local_private\n---\n",
+        encoding="utf-8",
+    )
+    _write_repo_cfg(
+        repo,
+        "privacy:\n  repo_posture: public\nstreams:\n"
+        "  - id: priv\n    path: custom_priv\n    visibility: local_private\n",
+    )
+    (repo / "note.txt").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "note.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "chore: touch EPIC_888_REP docs"], cwd=repo, check=True)
+
+    calls: list[frozenset[str]] = []
+    orig_get_idx = cns_privacy._get_priv06_epic_index
+
+    def _spy_get_idx(root: Path, private_epic_ids: set[str]) -> object:
+        calls.append(frozenset(private_epic_ids))
+        return orig_get_idx(root, private_epic_ids)
+
+    monkeypatch.setattr(cns_privacy, "_get_priv06_epic_index", _spy_get_idx)
+
+    policy = cns_privacy.load_privacy_policy(repo)
+    stream_cfg = cns_privacy._load_all_configured_streams(repo)
+    collector = cns_publish_audit._FindingCollector()
+    with cns_privacy.repo_scan_scope():
+        # Prime empty cache before running audit to prove #12-5 + #11-8 compose safely.
+        cns_privacy._priv06_epic_scope(repo, [], policy)
+        cns_publish_audit._scan_plane3_git_metadata(
+            repo,
+            is_git=True,
+            policy=policy,
+            configured_streams=stream_cfg,
+            collector=collector,
+        )
+
+    assert any("EPIC_888_REP" in s for s in calls), calls
+    p1_findings = collector.findings.get("P1") or []
+    assert any(
+        f["code"] == "COMMIT_MSG_PRIVATE_REF" and "EPIC_888_REP" in f.get("details", {}).get("matches", [])
+        for f in p1_findings
+    ), collector.findings

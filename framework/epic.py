@@ -5582,6 +5582,8 @@ def validate(
             rep.errors.extend(cns_config.validate_pr_proof_config(repo_cfg))
         if "worktree" in repo_cfg and repo_cfg.get("worktree") is not None:
             rep.errors.extend(cns_config.validate_worktree_config(repo_cfg))
+        if "ambient" in repo_cfg and repo_cfg.get("ambient") is not None:
+            rep.errors.extend(cns_config.validate_ambient_config(repo_cfg))
         if "security" in repo_cfg and repo_cfg.get("security") is not None:
             rep.errors.extend(cns_config.validate_security_config(repo_cfg))
         if "autopilot" in repo_cfg and repo_cfg.get("autopilot") is not None:
@@ -32045,9 +32047,12 @@ def _main_bound(
                         f"slots={len(race_res['slots'])})"
                     )
                     for sl in race_res["slots"]:
+                        p_base = sl.get("port_base")
+                        p_end = sl.get("port_end")
+                        ports_part = f" ports={p_base}-{p_end}" if p_base is not None and p_end is not None else ""
                         print(
-                            f"  slot {sl['slot']} ({sl['label']}): {sl['branch']} "
-                            f"ports={sl.get('port_base')}-{sl.get('port_end')} -> {sl['worktree_path']}"
+                            f"  slot {sl['slot']} ({sl['label']}): {sl['branch']}"
+                            f"{ports_part} -> {sl['worktree_path']}"
                         )
                 return 0
             if args.worktree_cmd == "compare":

@@ -161,3 +161,316 @@ def test_tier0_zero_sqlite3_import_across_bug01_modules() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def _dispatch_in_process(
+    server: object,
+    method: str,
+    path: str,
+    *,
+    body: dict | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict]:
+    """Invoke cns_site RequestHandlerClass in-memory without binding any TCP port."""
+    import io
+
+    payload = json.dumps(body).encode("utf-8") if body is not None else b""
+    req_lines = [f"{method} {path} HTTP/1.1", "Host: 127.0.0.1:8765"]
+    hdrs = dict(headers or {})
+    if body is not None:
+        hdrs.setdefault("Content-Type", "application/json")
+        hdrs.setdefault("Content-Length", str(len(payload)))
+    for hk, hv in hdrs.items():
+        req_lines.append(f"{hk}: {hv}")
+    raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8") + payload
+
+    class _FakeSocket:
+        def __init__(self, data: bytes) -> None:
+            self._in = io.BytesIO(data)
+            self._out = io.BytesIO()
+
+        def makefile(self, mode: str, *args: object, **kwargs: object) -> io.BytesIO:
+            return self._in if "r" in mode else self._out
+
+        def sendall(self, chunk: bytes) -> None:
+            self._out.write(chunk)
+
+        def close(self) -> None:
+            pass
+
+    sock = _FakeSocket(raw_req)
+    server.RequestHandlerClass(sock, ("127.0.0.1", 50000), server)  # type: ignore[attr-defined]
+    raw_resp = sock._out.getvalue()
+    head, _, resp_body = raw_resp.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+    status_code = int(status_line.split(" ", 2)[1])
+    return status_code, json.loads(resp_body.decode("utf-8"))
+
+
+def _make_unbound_server(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    exclude_private: bool = True,
+    writable: bool = False,
+) -> object:
+    import http.server
+    import socketserver
+
+    import epic as epic_mod
+
+    def _fake_bind(self: object) -> None:
+        self.server_address = ("127.0.0.1", 8765)  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(socketserver.TCPServer, "server_bind", _fake_bind)
+    monkeypatch.setattr(socketserver.TCPServer, "server_activate", lambda self: None)
+    monkeypatch.setattr(http.server.BaseHTTPRequestHandler, "log_message", lambda self, *args: None)
+    srv = cns_site.create_live_server(
+        repo,
+        port=8765,
+        exclude_private=exclude_private,
+        writable=writable,
+        epic_mod=epic_mod,
+    )
+    srv.server_close = lambda: None  # type: ignore[method-assign]
+    return srv
+
+
+def _create_scoped_epic(repo: Path, epic_id: str, *, private: bool) -> None:
+    ed = repo / "specs" / epic_id / "_cns"
+    (ed / "work").mkdir(parents=True, exist_ok=True)
+    vis = "local_private" if private else "public"
+    (ed / "EPIC.md").write_text(
+        f"---\nid: {epic_id}\ntitle: {epic_id}\nstatus: active\nvisibility: {vis}\n---\n",
+        encoding="utf-8",
+    )
+    (ed / "STATE.md").write_text("# State\n", encoding="utf-8")
+    (ed / "DECISIONS.md").write_text("# Decisions\n", encoding="utf-8")
+
+
+def test_is_board_record_private_catches_to_epic_prefix() -> None:
+    """#11-1: to='epic:<PRIV_EPIC>' without epic/to_epic is treated as private fail-closed."""
+    scope = {
+        "priv_epic_names": {"EPIC_999_PRV"},
+        "priv_card_uids": set(),
+        "priv_card_ids": set(),
+        "priv_rel_paths": set(),
+        "token_re": None,
+    }
+    assert cns_streams.is_board_record_private({"to": "epic:EPIC_999_PRV", "message": "ping"}, scope) is True
+    assert cns_streams.is_board_record_private({"to": "EPIC:epic_999_prv", "message": "ping"}, scope) is True
+    assert cns_streams.is_board_record_private({"to": "epic:specs/EPIC_999_PRV", "message": "ping"}, scope) is True
+    assert cns_streams.is_board_record_private({"to": ["@worker", "epic:EPIC_999_PRV"], "message": "ping"}, scope) is True
+    assert cns_streams.is_board_record_private({"to": "epic:EPIC_001_PUB", "message": "ping"}, scope) is False
+    assert cns_streams.is_board_record_private({"to": "@all", "message": "ping"}, scope) is False
+
+
+def test_site_post_board_blocks_to_epic_private_with_blank_epic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#11-1: POST /api/board/post blocks to='epic:<PRIV_EPIC>' even when epic/to_epic are blank or public."""
+    repo = _init_git_repo(tmp_path / "post_to_epic_priv")
+    _create_scoped_epic(repo, "EPIC_001_PUB", private=False)
+    _create_scoped_epic(repo, "EPIC_999_PRV", private=True)
+
+    srv = _make_unbound_server(repo, monkeypatch, exclude_private=True, writable=True)
+    hdrs = {
+        "Origin": "http://127.0.0.1:8765",
+        "X-SwarmCNS-CSRF": srv.cns_csrf_token,  # type: ignore[attr-defined]
+    }
+
+    st_blank, body_blank = _dispatch_in_process(
+        srv,
+        "POST",
+        "/api/board/post",
+        body={"to": "epic:EPIC_999_PRV", "message": "ping"},
+        headers=hdrs,
+    )
+    assert st_blank == 403
+    assert body_blank["error"] == "forbidden_path"
+
+    st_spoof, body_spoof = _dispatch_in_process(
+        srv,
+        "POST",
+        "/api/board/post",
+        body={
+            "to": "epic:EPIC_999_PRV",
+            "epic": "EPIC_001_PUB",
+            "to_epic": "EPIC_001_PUB",
+            "message": "ping",
+        },
+        headers=hdrs,
+    )
+    assert st_spoof == 403
+    assert body_spoof["error"] == "forbidden_path"
+
+    st_pub, _ = _dispatch_in_process(
+        srv,
+        "POST",
+        "/api/board/post",
+        body={"to": "epic:EPIC_001_PUB", "message": "public ping"},
+        headers=hdrs,
+    )
+    assert st_pub in (200, 201)
+
+
+def test_site_archive_prechecks_403_before_scan_and_avoids_full_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#11-4 & #12-6: GET /api/board/archive?id=... fast-refuses private archives and never calls _read_messages_readonly."""
+    repo = _init_git_repo(tmp_path / "arc_fast_refuse")
+    _create_scoped_epic(repo, "EPIC_001_PUB", private=False)
+    _create_scoped_epic(repo, "EPIC_002_PRV", private=True)
+
+    cns_board.post_message(repo, from_agent="priv-agent", message="TOP_SECRET_ONLY", epic="EPIC_002_PRV")
+    arc_priv = cns_board.archive_board(repo, reason="Priv", archived_by="owner", epic="EPIC_002_PRV", force=True)
+
+    for agent, text, ep in (
+        ("pub-agent", "pub-1", "EPIC_001_PUB"),
+        ("priv-agent", "secret-1", "EPIC_002_PRV"),
+        ("pub-agent", "pub-2", "EPIC_001_PUB"),
+        ("priv-agent", "secret-2", "EPIC_002_PRV"),
+        ("pub-agent", "pub-3", "EPIC_001_PUB"),
+        ("priv-agent", "secret-3", "EPIC_002_PRV"),
+        ("pub-agent", "pub-4", "EPIC_001_PUB"),
+    ):
+        cns_board.post_message(repo, from_agent=agent, message=text, epic=ep)
+    arc_mixed = cns_board.archive_board(repo, reason="Mixed", archived_by="owner", epic="general", force=True)
+
+    # Forbid full-file _read_messages_readonly during paginated archive GETs.
+    monkeypatch.setattr(
+        cns_board,
+        "_read_messages_readonly",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("_read_messages_readonly must not be called")),
+    )
+    scan_calls = 0
+    orig_filtered = cns_site._read_archive_private_filtered
+
+    def _counting_filtered(*args: object, **kwargs: object) -> dict:
+        nonlocal scan_calls
+        scan_calls += 1
+        return orig_filtered(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cns_site, "_read_archive_private_filtered", _counting_filtered)
+
+    srv = _make_unbound_server(repo, monkeypatch, exclude_private=True, writable=False)
+
+    st_priv, body_priv = _dispatch_in_process(
+        srv, "GET", f"/api/board/archive?id={arc_priv['archive_id']}&limit=10&offset=0"
+    )
+    assert st_priv == 403
+    assert body_priv["error"] == "forbidden_path"
+    assert scan_calls == 0
+
+    st_p0, body_p0 = _dispatch_in_process(
+        srv, "GET", f"/api/board/archive?id={arc_mixed['archive_id']}&limit=2&offset=0"
+    )
+    assert st_p0 == 200
+    assert body_p0["archive"]["count"] == 4
+    assert body_p0["archive"]["preview"] == "pub-4"
+    assert body_p0["archive"]["preview_epic"] == "EPIC_001_PUB"
+    assert "EPIC_002_PRV" not in (body_p0["archive"].get("epics") or [])
+    assert scan_calls == 1
+
+    st_p1, body_p1 = _dispatch_in_process(
+        srv, "GET", f"/api/board/archive?id={arc_mixed['archive_id']}&limit=2&offset=2"
+    )
+    assert st_p1 == 200
+    assert body_p1["archive"]["count"] == 4
+    assert body_p1["archive"]["preview"] == "pub-4"
+    assert body_p1["archive"]["preview_epic"] == "EPIC_001_PUB"
+    assert [m["message"] for m in body_p1["messages"]] == ["pub-1", "pub-2"]
+
+    scope = {
+        "priv_epic_names": {"EPIC_002_PRV"},
+        "priv_card_uids": set(),
+        "priv_card_ids": set(),
+        "priv_rel_paths": set(),
+        "token_re": None,
+    }
+    assert (
+        cns_streams.sanitize_archive_entry_for_private(
+            repo, {"id": "a1", "epic": "general", "count": 5}, scope, public_total=0, latest_public_msg=None
+        )
+        is None
+    )
+    empty_ok = cns_streams.sanitize_archive_entry_for_private(
+        repo, {"id": "a0", "epic": "general", "count": 0}, scope, public_total=0, latest_public_msg=None
+    )
+    assert empty_ok is not None and empty_ok["count"] == 0
+
+
+def test_cns_config_validate_ambient_config_and_epic_wiring(tmp_path: Path) -> None:
+    """#11-5: validate_ambient_config validates TTL and unknown keys, and epic.validate_epic invokes it."""
+    assert cns_config.validate_ambient_config(None) == []
+    assert cns_config.validate_ambient_config({}) == []
+    assert cns_config.validate_ambient_config({"ambient": {}}) == []
+    assert cns_config.validate_ambient_config({"ambient": {"resolved_conflict_ttl_hours": None}}) == []
+    assert cns_config.validate_ambient_config({"ambient": {"resolved_conflict_ttl_hours": 0}}) == []
+    assert cns_config.validate_ambient_config({"ambient": {"resolved_conflict_ttl_hours": 12.5}}) == []
+
+    assert any("mapping" in e for e in cns_config.validate_ambient_config({"ambient": "bad"}))
+    assert any("unknown key" in e for e in cns_config.validate_ambient_config({"ambient": {"ttl_hours": 1}}))
+    for bad_val in (True, False, "24", -0.5, float("nan"), float("inf"), float("-inf")):
+        errs = cns_config.validate_ambient_config({"ambient": {"resolved_conflict_ttl_hours": bad_val}})
+        assert errs, f"Expected validation error for {bad_val!r}"
+
+    import epic as epic_mod
+
+    repo = _init_git_repo(tmp_path / "ambient_cfg_epic")
+    _create_scoped_epic(repo, "EPIC_001_AMB", private=False)
+    (repo / "cns").mkdir(parents=True, exist_ok=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "ambient:\n  resolved_conflict_ttl_hours: -5\n  typo_key: true\n",
+        encoding="utf-8",
+    )
+    ep = epic_mod.load_epic(repo / "specs" / "EPIC_001_AMB")
+    rep = epic_mod.validate(ep, strict=False)
+    assert any("ambient.resolved_conflict_ttl_hours" in e for e in rep.errors)
+    assert any("ambient has unknown key(s): typo_key" in e for e in rep.errors)
+
+
+def test_cli_worktree_race_omits_none_ports_on_failed_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#11-6: cns worktree race omits ports=None-None when a slot has port_base/port_end None."""
+    import cns_worktree_race
+    import epic as epic_mod
+
+    repo = _init_git_repo(tmp_path / "wt_race_fmt")
+
+    def _fake_start(*_args: object, **_kwargs: object) -> dict:
+        return {
+            "race_id": "race-001",
+            "base_ref": "main",
+            "fork_sha": "abcdef1234567890",
+            "slots": [
+                {
+                    "slot": 1,
+                    "label": "a",
+                    "branch": "cns/wt-a",
+                    "port_base": 4100,
+                    "port_end": 4109,
+                    "worktree_path": str(tmp_path / "wt-a"),
+                },
+                {
+                    "slot": 2,
+                    "label": "b",
+                    "branch": "cns/wt-b",
+                    "port_base": None,
+                    "port_end": None,
+                    "worktree_path": str(tmp_path / "wt-b"),
+                },
+            ],
+        }
+
+    monkeypatch.setattr(cns_worktree_race, "start_worktree_race", _fake_start)
+    rc = epic_mod.main(["worktree", "race", "--repo", str(repo), "--card", "BUG-01", "--slots", "2"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "ports=4100-4109" in out
+    assert "ports=None-None" not in out

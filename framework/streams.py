@@ -3839,9 +3839,26 @@ def is_board_record_private(row: Any, scope: dict[str, Any]) -> bool:
         str(row.get(k) or "").strip()
         for k in ("epic", "from_epic", "to_epic", "epic_id")
     ]
+    raw_to = row.get("to")
+    if isinstance(raw_to, str):
+        to_candidates = [raw_to]
+    elif isinstance(raw_to, (list, tuple)):
+        to_candidates = [str(item or "") for item in raw_to]
+    else:
+        to_candidates = []
+    for to_val in to_candidates:
+        t_clean = to_val.strip()
+        if t_clean.lower().startswith("epic:"):
+            to_ep = t_clean[5:].strip()
+            if to_ep:
+                epic_vals.append(to_ep)
+                if ("/" in to_ep or "\\" in to_ep) and _path_matches_private_scope(to_ep, scope):
+                    return True
     non_empty_epics = [ev for ev in epic_vals if ev]
-    if any(ev in priv_epics for ev in non_empty_epics):
-        return True
+    if priv_epics and non_empty_epics:
+        priv_epics_cf = {pe.casefold() for pe in priv_epics if pe}
+        if any(ev in priv_epics or ev.casefold() in priv_epics_cf for ev in non_empty_epics):
+            return True
 
     for ck in ("card", "last_card", "card_id"):
         cv = str(row.get(ck) or "").strip()
@@ -3886,6 +3903,10 @@ def sanitize_archive_entry_for_private(
     repo_root: Path | str,
     arc: Any,
     scope: dict[str, Any],
+    *,
+    public_total: int | None = None,
+    latest_public_msg: dict[str, Any] | None = None,
+    skip_chunk_scan: bool = False,
 ) -> dict[str, Any] | None:
     """Return a sanitized archive metadata dict for ``exclude_private``, or ``None`` if purely private.
 
@@ -3893,12 +3914,17 @@ def sanitize_archive_entry_for_private(
     messages in the underlying archive chunk) are dropped (returns ``None``). Mixed archives keep
     public visibility while stripping private epic names, redacting private reasons, and replacing
     any private preview with the last public message preview (or empty string).
+
+    When callers already streamed the archive page, pass ``public_total`` and ``latest_public_msg``
+    so this helper never loads the full JSONL chunk into memory. Pass ``skip_chunk_scan=True`` for
+    a fast metadata-only pre-check before opening the archive file.
     """
     if not isinstance(arc, dict):
         return None
     if scope.get("fail_closed"):
         return None
     priv_epics: set[str] = scope.get("priv_epic_names") or set()
+    priv_epics_cf = {pe.casefold() for pe in priv_epics if pe}
     priv_uids: set[str] = scope.get("priv_card_uids") or set()
     priv_cids: set[str] = scope.get("priv_card_ids") or set()
     priv_rel_paths: set[str] = scope.get("priv_rel_paths") or set()
@@ -3907,19 +3933,29 @@ def sanitize_archive_entry_for_private(
     )
 
     bucket = str(arc.get("epic") or "").strip()
-    if bucket and bucket in priv_epics:
+    if bucket and (bucket in priv_epics or bucket.casefold() in priv_epics_cf):
         return None
 
     raw_epics = arc.get("epics")
     epics_list = [str(e or "").strip() for e in raw_epics if str(e or "").strip()] if isinstance(raw_epics, (list, tuple)) else []
-    if epics_list and all(e in priv_epics for e in epics_list):
+    if epics_list and all(e in priv_epics or e.casefold() in priv_epics_cf for e in epics_list):
         return None
 
-    # Inspect the archive chunk file when private epics/cards exist so purely-private archives
-    # (e.g. private card inside a public epic) are dropped and mixed previews are replaced cleanly.
+    # Inspect the archive chunk file only when neither streaming stats nor metadata-only mode was requested.
     public_msgs: list[dict[str, Any]] | None = None
     total_chunk_msgs = 0
-    if has_private_scope:
+    if public_total is not None:
+        raw_cnt = arc.get("count")
+        orig_count: int | None = None
+        if raw_cnt is not None and not isinstance(raw_cnt, bool):
+            try:
+                orig_count = int(raw_cnt)
+            except (TypeError, ValueError):
+                orig_count = None
+        eff_pub_total = max(0, int(public_total))
+        if has_private_scope and eff_pub_total == 0 and (orig_count is None or orig_count > 0):
+            return None
+    elif not skip_chunk_scan and has_private_scope:
         rel_file = str(arc.get("file") or "").strip()
         if rel_file:
             try:
@@ -3938,7 +3974,7 @@ def sanitize_archive_entry_for_private(
 
     cleaned = dict(arc)
     if isinstance(raw_epics, (list, tuple)):
-        cleaned["epics"] = [e for e in epics_list if e not in priv_epics]
+        cleaned["epics"] = [e for e in epics_list if e not in priv_epics and e.casefold() not in priv_epics_cf]
     if cleaned.get("reason") and is_board_record_private({"message": cleaned.get("reason")}, scope):
         cleaned["reason"] = "[redacted private archive reason]"
     if cleaned.get("archived_by") and is_board_record_private({"message": cleaned.get("archived_by")}, scope):
@@ -3951,7 +3987,37 @@ def sanitize_archive_entry_for_private(
         "preview": cleaned.get("preview") or "",
     }
     preview_is_private = is_board_record_private(preview_probe, scope)
-    if public_msgs is not None:
+    if public_total is not None:
+        raw_cnt = arc.get("count")
+        orig_count = None
+        if raw_cnt is not None and not isinstance(raw_cnt, bool):
+            try:
+                orig_count = int(raw_cnt)
+            except (TypeError, ValueError):
+                orig_count = None
+        eff_pub_total = max(0, int(public_total))
+        if orig_count is None or eff_pub_total != orig_count:
+            cleaned["count"] = eff_pub_total
+            if isinstance(latest_public_msg, dict):
+                cleaned["preview"] = str(latest_public_msg.get("message") or "")[:140]
+                cleaned["preview_epic"] = str(latest_public_msg.get("epic") or "")
+                cleaned["preview_card"] = str(latest_public_msg.get("card") or "")
+                pub_agent = str(latest_public_msg.get("from_agent") or "").strip()
+                cleaned["agents"] = [pub_agent] if pub_agent else []
+                cleaned["first_ts"] = ""
+                cleaned["last_ts"] = str(latest_public_msg.get("ts") or "")
+            else:
+                cleaned["preview"] = ""
+                cleaned["preview_epic"] = ""
+                cleaned["preview_card"] = ""
+                cleaned["agents"] = []
+                cleaned["first_ts"] = ""
+                cleaned["last_ts"] = ""
+        elif preview_is_private:
+            cleaned["preview"] = ""
+            cleaned["preview_epic"] = ""
+            cleaned["preview_card"] = ""
+    elif public_msgs is not None:
         if len(public_msgs) != total_chunk_msgs:
             cleaned["count"] = len(public_msgs)
             if public_msgs:
