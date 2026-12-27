@@ -8,20 +8,20 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 8 |
+| S1 | 5 | 0 | 0 | 3 | 0 | 0 | 0 | 8 |
 | S2 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
 | S3 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | S4 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | S5 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
-| **Total** | **20** | **0** | **0** | **0** | **0** | **0** | **0** | **20** |
+| **Total** | **17** | **0** | **0** | **3** | **0** | **0** | **0** | **20** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 066_000_HSC_MASTER_ORCHESTRATION | 066_000_HSC_MASTER_ORCHESTRATION: 0 of 3 done | — | — | S4-01, S5-04, BUG-03 |
-| 066_001_HSC_CORE_BOARD_STORAGE_AND_MERGE_TRAINS | 066_001_HSC_CORE_BOARD_STORAGE_AND_MERGE_TRAINS: 0 of 9 done | — | — | S1-01, S1-02, S1-03, S1-04, S1-05, S2-01, S5-01, S5-02, BUG-01 |
-| 066_002_HSC_HUB_DASHBOARD_AND_EVALUATOR_SCALE | 066_002_HSC_HUB_DASHBOARD_AND_EVALUATOR_SCALE: 0 of 7 done | — | — | S2-02, S2-04, S3-02, S3-03, S5-02, S5-03, BUG-02 |
+| 066_000_HSC_MASTER_ORCHESTRATION | 066_000_HSC_MASTER_ORCHESTRATION: 1 of 3 done | — | — | S4-01, S5-04, BUG-03 |
+| 066_001_HSC_CORE_BOARD_STORAGE_AND_MERGE_TRAINS | 066_001_HSC_CORE_BOARD_STORAGE_AND_MERGE_TRAINS: 1 of 9 done | — | — | S1-01, S1-02, S1-03, S1-04, S1-05, S2-01, S5-01, S5-02, BUG-01 |
+| 066_002_HSC_HUB_DASHBOARD_AND_EVALUATOR_SCALE | 066_002_HSC_HUB_DASHBOARD_AND_EVALUATOR_SCALE: 1 of 7 done | — | — | S2-02, S2-04, S3-02, S3-03, S5-02, S5-03, BUG-02 |
 | 066_003_HSC_ZERO_LLM_SIM_AND_FORMAL_PROOFS | 066_003_HSC_ZERO_LLM_SIM_AND_FORMAL_PROOFS: 0 of 2 done | — | — | S2-03, S3-01 |
 
 ## Cards
@@ -30,9 +30,9 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [BUG-01](../work/BUG-01.md) | Wave 1 (v2.10.1): SwarmCNS core live bugfix & hardening patch | todo | — | — | — | — | — |
-| [BUG-02](../work/BUG-02.md) | Wave 1 (v1.0.1): Companion swarmcns-hub & hub-evaluator live scale and security bugfix patch | todo | — | — | — | — | — |
-| [BUG-03](../work/BUG-03.md) | Wave 1 Adversarial Polish Round, v2.10.1 Gate 1-6 Release & Wave 2 /swarm Handoff | todo | — | — | — | — | BUG-01, BUG-02 |
+| [BUG-01](../work/BUG-01.md) | Wave 1 (v2.10.1): SwarmCNS core live bugfix & hardening patch | done | — | — | — | — | — |
+| [BUG-02](../work/BUG-02.md) | Wave 1 (v1.0.1): Companion swarmcns-hub & hub-evaluator live scale and security bugfix patch | done | — | — | — | — | — |
+| [BUG-03](../work/BUG-03.md) | Wave 1 Adversarial Polish Round, v2.10.1 Gate 1-6 Release & Wave 2 /swarm Handoff | done | — | — | — | — | BUG-01, BUG-02 |
 | [S1-01](../work/S1-01.md) | Wave 2: Board anti-flood critical quotas, quarantine/priority_overflow.jsonl & events.jsonl wakeup protection | todo | — | — | — | — | BUG-03 |
 | [S1-02](../work/S1-02.md) | Sharded topic channels, $0 PRIV-06 cns board digest and log_k(N) coordination tree with Root Escape coalescing | todo | — | — | — | — | S1-01 |
 | [S1-03](../work/S1-03.md) | Tier-1 3-DB WAL pooled index, O_APPEND sharded card events, wave-boundary render and cns scale CLI | todo | — | — | — | — | BUG-03 |

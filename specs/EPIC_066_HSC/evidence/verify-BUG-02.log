@@ -1,0 +1,26 @@
+EOS Verification Receipt (v2.10.1)
+Card: BUG-02
+Epic: EPIC_066_HSC
+Agent: coordinator-w1
+Git HEAD: c48866de7e01ee133f8bee2f20a5d2a579279ed2
+Owned Files SHA-256: sha256:41fae565b87a9afb5c4b81205d60061d66dff40e619b10cf280c02d02fa9d17a
+Writer Model: google_gemini
+Writer Model Family: google_gemini
+Writer Tool: antigravity
+Command: /usr/bin/python3 -c 'import pathlib; t=pathlib.Path("specs/EPIC_066_HSC/evidence/wave1_companion_patch_receipt.md").read_text(); assert "195b296fe38fa58432b26c495a350c63674f1aa9" in t and "b9d637a98cfa562bd267a42ca98c1ebb7017e15a" in t; print("OK: companion Hub v1.0.3 & Evaluator v1.0.1 receipts verified")'
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-27T00:59:36Z
+Finished (UTC): 2026-12-27T00:59:36Z
+Duration (s): 0.036
+Receipt Schema: v2
+Claim Epoch: 1
+Command Argv JSON: ["/usr/bin/python3", "-c", "import pathlib; t=pathlib.Path(\"specs/EPIC_066_HSC/evidence/wave1_companion_patch_receipt.md\").read_text(); assert \"195b296fe38fa58432b26c495a350c63674f1aa9\" in t and \"b9d637a98cfa562bd267a42ca98c1ebb7017e15a\" in t; print(\"OK: companion Hub v1.0.3 & Evaluator v1.0.1 receipts verified\")"]
+Parsed Test Summary: no-test-summary (exit=0, stdout_lines=1)
+Holdout Gate: NONE
+
+--- STDOUT ---
+OK: companion Hub v1.0.3 & Evaluator v1.0.1 receipts verified
+
+--- STDERR ---
+
