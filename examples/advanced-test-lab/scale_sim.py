@@ -1917,6 +1917,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed (default: 42)")
     parser.add_argument("--chaos", action="store_true", help="Enable Plane 5 chaos fault injection & recovery")
     parser.add_argument("--multi-backend", action="store_true", help="Enable Plane 6 multi-backend chaos across git_plain, companion_git, and sqlite_local")
+    parser.add_argument("--tier", choices=("a", "b", "c", "all"), default=None, help="Delegate to wheel-packaged cns sim-scale 3-tier harness (a|b|c|all)")
+    parser.add_argument("--out-json", dest="out_json", type=Path, default=None, help="Write JSON receipt (when --tier is specified)")
+    parser.add_argument("--out-md", dest="out_md", type=Path, default=None, help="Write Markdown receipt (when --tier is specified)")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON report")
 
     # Internal worker process flags
@@ -1940,6 +1943,24 @@ def main(argv: list[str] | None = None) -> int:
         return _mb_worker_entrypoint(args)
     if args._mb_victim:
         return _mb_victim_entrypoint(args)
+
+    if args.tier is not None:
+        import cns_sim_scale  # noqa: PLC0415
+
+        tier_agents = args.agents if (args.tier in ("a", "b", "c") and args.agents != 20) else None
+        sim_res = cns_sim_scale.run_sim_scale(
+            tier=args.tier,
+            agents=tier_agents,
+            seed=args.seed,
+            chaos=args.chaos,
+            out_json=args.out_json,
+            out_md=args.out_md,
+        )
+        if args.as_json:
+            print(json.dumps(sim_res, indent=2))
+        else:
+            print(cns_sim_scale.build_markdown_receipt(sim_res))
+        return 0 if sim_res["ok"] else 1
 
     res = run_scale_sim(
         agents=args.agents,

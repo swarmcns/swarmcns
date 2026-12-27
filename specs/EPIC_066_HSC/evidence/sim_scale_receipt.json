@@ -1,0 +1,228 @@
+{
+  "ok": true,
+  "generated_at": "2026-12-27T06:15:52Z",
+  "tier": "all",
+  "seed": 42,
+  "cost_usd": 0.0,
+  "total_wall_seconds": 41.497,
+  "tiers": {
+    "a": {
+      "ok": true,
+      "tier": "A",
+      "seed": 42,
+      "agents": 100,
+      "distinct_pids": 100,
+      "wall_seconds": 14.849,
+      "target_wall_seconds": 45.0,
+      "double_claims": 0,
+      "lost_criticals": 0,
+      "corrupt_files": 0,
+      "overlapping_active_leases": 0,
+      "sqlite_busy_events": 0,
+      "plain_claim_latency": {
+        "count": 100,
+        "p50_ms": 169.301,
+        "p95_ms": 293.458,
+        "p99_ms": 301.228,
+        "max_ms": 302.223
+      },
+      "indexed_claim_latency": {
+        "count": 100,
+        "p50_ms": 0.498,
+        "p95_ms": 3.038,
+        "p99_ms": 5.488,
+        "max_ms": 5.695
+      },
+      "indexed_barrier_spike_latency": {
+        "count": 100,
+        "p50_ms": 33.178,
+        "p95_ms": 59.389,
+        "p99_ms": 63.373,
+        "max_ms": 63.528
+      },
+      "p99_claim_ms": 5.488,
+      "channel_posts_ok": 100,
+      "squad_messages_verified": 100,
+      "critical_ids_verified": 10,
+      "rogue_flood_quarantined": 6,
+      "phase_wall_s": {
+        "p1_git_plain": 12.155,
+        "p2_git_indexed_trie": 0.122,
+        "p3_sharded_board": 0.434
+      },
+      "violations": []
+    },
+    "b": {
+      "ok": true,
+      "tier": "B",
+      "seed": 42,
+      "agents": 1000,
+      "worker_pool_size": 32,
+      "distinct_worker_pids": 32,
+      "wall_seconds": 7.862,
+      "exec_wall_seconds": 2.623,
+      "target_wall_seconds": 120.0,
+      "sqlite_busy_events": 0,
+      "corrupt_files": 0,
+      "overlapping_active_leases": 0,
+      "priv06_leaks": 0,
+      "posts_ok": 1000,
+      "card_write_latency": {
+        "count": 1000,
+        "p50_ms": 0.134,
+        "p95_ms": 0.239,
+        "p99_ms": 2.246,
+        "max_ms": 4.427
+      },
+      "lease_latency": {
+        "count": 1000,
+        "p50_ms": 0.311,
+        "p95_ms": 0.96,
+        "p99_ms": 3.999,
+        "max_ms": 9.577
+      },
+      "channel_post_latency": {
+        "count": 1000,
+        "p50_ms": 60.913,
+        "p95_ms": 222.343,
+        "p99_ms": 267.652,
+        "max_ms": 276.382
+      },
+      "dashboard_pagination": {
+        "ok": true,
+        "expected_total": 1000,
+        "seen_unique": 1000,
+        "pages": 20,
+        "latency": {
+          "count": 20,
+          "p50_ms": 0.056,
+          "p95_ms": 0.075,
+          "p99_ms": 0.535,
+          "max_ms": 0.535
+        }
+      },
+      "digest_tokens": 194,
+      "merge_train": {
+        "ok": true,
+        "submitted": 8,
+        "landed_count": 7,
+        "evicted_count": 1,
+        "rollback_rate": 0.125,
+        "elapsed_ms": 787.347,
+        "bisect_steps": 7
+      },
+      "miniflare_driver": "skipped",
+      "violations": []
+    },
+    "c": {
+      "ok": true,
+      "tier": "C",
+      "seed": 42,
+      "agents": 10000,
+      "wall_seconds": 0.484,
+      "target_wall_seconds": 20.0,
+      "cpu_scaling_slope": 0.879,
+      "mem_scaling_slope": 0.977,
+      "slope_limit": 1.35,
+      "trie_overlap_p99_ms": 0.046,
+      "root_coordinator_tokens": 87,
+      "root_token_limit": 24000,
+      "priv06_scope_leaks": 0,
+      "points": [
+        {
+          "n_agents": 100,
+          "events_processed": 104,
+          "cpu_seconds": 0.0074,
+          "peak_mem_bytes": 141263,
+          "peak_mem_mb": 0.135,
+          "trie_overlap_latency": {
+            "count": 100,
+            "p50_ms": 0.02,
+            "p95_ms": 0.033,
+            "p99_ms": 0.068,
+            "max_ms": 0.086
+          },
+          "root_coordinator_tokens": 77,
+          "tree_depth": 3,
+          "coalesced_escapes": 0,
+          "priv06_scope_leaks": 0
+        },
+        {
+          "n_agents": 1000,
+          "events_processed": 1055,
+          "cpu_seconds": 0.0436,
+          "peak_mem_bytes": 1182461,
+          "peak_mem_mb": 1.128,
+          "trie_overlap_latency": {
+            "count": 200,
+            "p50_ms": 0.02,
+            "p95_ms": 0.026,
+            "p99_ms": 0.055,
+            "max_ms": 0.061
+          },
+          "root_coordinator_tokens": 82,
+          "tree_depth": 3,
+          "coalesced_escapes": 0,
+          "priv06_scope_leaks": 0
+        },
+        {
+          "n_agents": 10000,
+          "events_processed": 10504,
+          "cpu_seconds": 0.4239,
+          "peak_mem_bytes": 12711017,
+          "peak_mem_mb": 12.122,
+          "trie_overlap_latency": {
+            "count": 200,
+            "p50_ms": 0.021,
+            "p95_ms": 0.026,
+            "p99_ms": 0.046,
+            "max_ms": 0.295
+          },
+          "root_coordinator_tokens": 87,
+          "tree_depth": 4,
+          "coalesced_escapes": 0,
+          "priv06_scope_leaks": 0
+        }
+      ],
+      "violations": []
+    }
+  },
+  "chaos": {
+    "ok": true,
+    "seed": 42,
+    "wall_seconds": 13.678,
+    "sigkill_mid_commit": {
+      "ok": true,
+      "workers_killed": 6,
+      "cards_indexed_after_rebuild": 10,
+      "duplicate_card_uids": 0
+    },
+    "clock_skew_boundary": {
+      "ok": true,
+      "skew_grace_seconds": 60,
+      "premature_steals": 0
+    },
+    "corrupt_jsonl_tail": {
+      "ok": true,
+      "valid_and_critical_preserved": true,
+      "corrupt_tail_injected": true,
+      "corrupt_tail_dropped_cleanly": true,
+      "corrupt_tail_lines_reported": 0,
+      "kept_ids": [
+        "valid-1",
+        "valid-crit-1"
+      ]
+    },
+    "thundering_herd_and_flood": {
+      "ok": true,
+      "contenders": 100,
+      "winners": 1,
+      "conflicts": 99,
+      "owner_critical_intact": true,
+      "rogue_quarantined_flagged": 16,
+      "overflow_jsonl_count": 16
+    },
+    "violations": []
+  },
+  "violations": []
+}

@@ -24659,6 +24659,16 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     sim_p.add_argument("--emit-template", dest="emit_template", type=Path, default=None, help="write a portable $0 Sim-Lab template into <dir>")
     sim_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
+    sim_scl_p = sub.add_parser("sim-scale", help="run the $0 deterministic 3-tier scale simulation and chaos fuzzing harness")
+    sim_scl_p.add_argument("--tier", default="all", choices=("a", "b", "c", "all"), help="simulation tier: a (100 procs), b (1,000 virtual), c (10,000 slope), or all")
+    sim_scl_p.add_argument("--agents", type=int, default=None, help="override agent count for a single tier run")
+    sim_scl_p.add_argument("--seed", type=int, default=42, help="deterministic PRNG seed (default: 42)")
+    sim_scl_p.add_argument("--chaos", action="store_true", help="enable SIGKILL, clock-skew, corrupt-tail, and 100x CAS herd chaos plane")
+    sim_scl_p.add_argument("--with-miniflare", dest="with_miniflare", action="store_true", help="include companion Miniflare D1 driver receipt reference")
+    sim_scl_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    sim_scl_p.add_argument("--out-json", dest="out_json", type=Path, default=None, help="write JSON receipt to PATH")
+    sim_scl_p.add_argument("--out-md", dest="out_md", type=Path, default=None, help="write Markdown receipt to PATH")
+
     acp_p = sub.add_parser("acp", help="run the zero-dependency native EOS ACP JSON-RPC 2.0 stdio adapter")
     acp_sub = acp_p.add_subparsers(dest="acp_cmd", required=True)
     acp_serve = acp_sub.add_parser("serve", help="serve EOS over ACP JSON-RPC 2.0 stdio")
@@ -29848,6 +29858,23 @@ def _main_bound(
             else:
                 print(_eos_sim.format_sim_lab_report(sim_res))
             return 0 if bool(sim_res.get("all_passed")) else 1
+        if args.cmd == "sim-scale":
+            import cns_sim_scale as _cns_sim_scale  # noqa: PLC0415
+
+            scl_res = _cns_sim_scale.run_sim_scale(
+                tier=str(args.tier),
+                agents=args.agents,
+                seed=int(args.seed),
+                chaos=bool(args.chaos),
+                with_miniflare=bool(args.with_miniflare),
+                out_json=args.out_json,
+                out_md=args.out_md,
+            )
+            if args.as_json:
+                print(json.dumps(scl_res, indent=2))
+            else:
+                print(_cns_sim_scale.build_markdown_receipt(scl_res))
+            return 0 if bool(scl_res.get("ok")) else 1
         if args.cmd == "acp":
             import cns_acp as _eos_acp
 
