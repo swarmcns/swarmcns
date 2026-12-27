@@ -16648,11 +16648,11 @@ def create_live_server(
                         ):
                             continue
                         safe_wts.append(w)
-                    payload["worktrees"] = safe_wts
                     visible_wts = [
                         w for w in safe_wts
                         if not (req_excl and w.get("path") == "[private-worktree]")
                     ]
+                    payload["worktrees"] = visible_wts
                     payload["summary"] = {
                         "total": len(visible_wts),
                         "linked": sum(1 for w in visible_wts if w.get("is_linked")),

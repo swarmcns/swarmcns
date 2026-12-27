@@ -371,7 +371,7 @@ Autopilot v2 can optionally triage non-blocking Tier-1/Tier-2 items from the dur
 
 ## Related Documentation
 
-- **[Demo Project, Collision Lab, and Advanced Test Lab Handbook](DEMO_AND_COLLISION_LAB_HANDBOOK.md)** — Offline `$0` 7+1 Autopilot & Orchestration test lab, verified 20–50 local OS-process chaos scale harness (Core 100→10,000-agent scaling on roadmap; Hub `v1.1.0` Tier-B 1,000-agent live), and 16-epic playground.
+- **[Demo Project, Collision Lab, and Advanced Test Lab Handbook](DEMO_AND_COLLISION_LAB_HANDBOOK.md)** — Offline `$0` 7+1 Autopilot & Orchestration test lab, verified 20–50 local OS-process chaos scale harness (Core 100→10,000-agent scaling on roadmap; Hub `v1.1.0` 1,000-agent edge benchmark live), and 16-epic playground.
 - **[Advanced Test Lab README](../../examples/advanced-test-lab/README.md)** — Suite inventory, hard stopping bounds, and scorecard flags.
 - **[Optional Per-Task Model Routing, OpenRouter & API Keys Handbook](MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md)** — `autopilot_reflex` and `headless_worker` per-task routing, OpenRouter, and hard USD caps.
 - **[Autonomous Project Lifecycle Handbook](AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)** — Autopilot v2 (`3A–3D`), Policy Studio, Layer `0.5` Constitution, `cns guard` / `/freeze`, and Causal Rollback.

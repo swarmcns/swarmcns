@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SwarmCNS EPIC 066 Wave 4a — UI Showcase Deck</title>
+  <style>
+    :root { --bg:#0d1220; --card:#151c2f; --text:#e8eefc; --muted:#9aa8c7; --accent:#38bdf8; --border:#25314d; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--text); }
+    header { padding:16px 24px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; }
+    h1 { margin:0; font-size:18px; }
+    .sub { color:var(--muted); font-size:13px; }
+    main { max-width:1360px; margin:0 auto; padding:20px 24px 36px; }
+    .stage { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
+    .stage img { width:100%; height:auto; border-radius:8px; border:1px solid var(--border); display:block; }
+    .caption { margin-top:12px; display:flex; justify-content:space-between; align-items:center; gap:16px; flex-wrap:wrap; }
+    .caption h2 { margin:0 0 4px; font-size:16px; }
+    .caption p { margin:0; color:var(--muted); font-size:13px; }
+    .nav { display:flex; gap:8px; }
+    button { background:#1e2942; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 14px; cursor:pointer; font-size:13px; }
+    button:hover { border-color:var(--accent); }
+    .thumbs { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:10px; margin-top:16px; }
+    .thumb { background:var(--card); border:2px solid var(--border); border-radius:8px; padding:6px; cursor:pointer; text-align:left; }
+    .thumb.active { border-color:var(--accent); }
+    .thumb img { width:100%; border-radius:4px; display:block; }
+    .thumb span { display:block; margin-top:6px; font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>SwarmCNS EPIC 066 Wave 4a — Verified UI Showcase Deck</h1>
+      <div class="sub">Live Progress Map (BUG-04, BUG-05, S5-05) &amp; Wave 1 Core Runtime &amp; Scale Settings (S5-06) · Real Browser QA (1440×900, 0 console / 0 HTTP errors)</div>
+    </div>
+    <div class="nav">
+      <button id="prevBtn" type="button">← Prev</button>
+      <span id="counter" class="sub" style="align-self:center">1 / 8</span>
+      <button id="nextBtn" type="button">Next →</button>
+    </div>
+  </header>
+  <main>
+    <div class="stage">
+      <img id="slideImg" src="screenshots/01-live-map-default-subway.png" alt="">
+      <div class="caption">
+        <div>
+          <h2 id="slideTitle"></h2>
+          <p id="slideDesc"></p>
+        </div>
+      </div>
+    </div>
+    <div class="thumbs" id="thumbs"></div>
+  </main>
+  <script>
+    const SLIDES = [
+      { src: "screenshots/01-live-map-default-subway.png", title: "1. First-Load Default — Live Active Epic (EPIC_066_HSC)", desc: "Auto-focuses on live engineering activity (never INBOX, never 662-card All Epics); Recent Activity & Open Epics quick buttons + dual-wave pulsing rings on S5-06, BUG-04, BUG-05." },
+      { src: "screenshots/02-live-map-open-epics-subway.png", title: "2. Open Epics Quick View (Single-Click, Renamed from Active Epics)", desc: "Single click on Open Epics or single dropdown selection loads all 7 open engineering epics immediately (zero double-select bug)." },
+      { src: "screenshots/03-live-map-zoomed-single-epic.png", title: "3. Click-to-Focus Single-Epic Zoom + Back to Open Epics", desc: "Clicking any epic lane header zooms cleanly into that epic at full readable scale with ← Back to Open Epics (plus Escape support)." },
+      { src: "screenshots/04-live-map-completion-grid.png", title: "4. Completion Grid — Active Tile & Lane Pulsing", desc: "Unmistakable glowing cyan active tiles, pulsing lane border, and Live Swarm pill across Completion Grid." },
+      { src: "screenshots/05-live-map-gantt-timeline.png", title: "5. Gantt Timeline — Stationary Dot + Pulsing Halo & Live Swarm Badge", desc: "Inflight Gantt bars pulse with a stationary inner dot under a hollow expanding halo and lane Live Swarm badge." },
+      { src: "screenshots/06-live-map-agent-mode.png", title: "6. Agent Color Mode Parity", desc: "Live pulsing, Open Epics, and click-to-zoom work consistently in both Status and Agent color modes." },
+      { src: "screenshots/07-live-map-light-theme.png", title: "7. Light Theme Visual QA", desc: "High-contrast pulsing halos, crisp lane borders, and clean Open Epics controls in Light theme." },
+      { src: "screenshots/08-settings-runtime-scale.png", title: "8. Settings → General: Runtime & Scale Controls (S5-06)", desc: "Worktree port allocation, race slots, and ambient conflict TTL with propagation hint and 14-locale RTL parity (0 raw i18n keys)." }
+    ];
+    let idx = 0;
+    const img = document.getElementById("slideImg");
+    const title = document.getElementById("slideTitle");
+    const desc = document.getElementById("slideDesc");
+    const counter = document.getElementById("counter");
+    const thumbs = document.getElementById("thumbs");
+
+    function render() {
+      const s = SLIDES[idx];
+      img.src = s.src;
+      img.alt = s.title;
+      title.textContent = s.title;
+      desc.textContent = s.desc;
+      counter.textContent = (idx + 1) + " / " + SLIDES.length;
+      Array.from(thumbs.children).forEach((el, i) => el.classList.toggle("active", i === idx));
+    }
+
+    SLIDES.forEach((s, i) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "thumb";
+      const ti = document.createElement("img");
+      ti.src = s.src;
+      ti.alt = s.title;
+      const sp = document.createElement("span");
+      sp.textContent = s.title;
+      b.appendChild(ti);
+      b.appendChild(sp);
+      b.addEventListener("click", () => { idx = i; render(); });
+      thumbs.appendChild(b);
+    });
+    document.getElementById("prevBtn").addEventListener("click", () => { idx = (idx - 1 + SLIDES.length) % SLIDES.length; render(); });
+    document.getElementById("nextBtn").addEventListener("click", () => { idx = (idx + 1) % SLIDES.length; render(); });
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight") { idx = (idx + 1) % SLIDES.length; render(); }
+      if (e.key === "ArrowLeft") { idx = (idx - 1 + SLIDES.length) % SLIDES.length; render(); }
+    });
+    render();
+  </script>
+</body>
+</html>

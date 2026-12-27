@@ -246,28 +246,25 @@ def test_worktrees_api_gc_gates_and_privacy_isolation(tmp_path: Path) -> None:
         st, data = _dispatch(srv_ro, "GET", "/api/worktrees")
         assert st == 200
         assert data["ok"] is True
-        assert data["summary"]["total"] == 4  # primary + wt1 + wt2 + wt3
-        assert data["summary"]["linked"] == 3
-        assert data["summary"]["dirty"] >= 2
-        assert data["summary"]["split_brain"] == 1
+        # Private worktree wt3 is omitted completely on exclude_private=True (zero count/stub leak)
+        assert data["summary"]["total"] == 3  # primary + wt1 + wt2
+        assert data["summary"]["linked"] == 2
+        assert data["summary"]["dirty"] >= 1
+        assert data["summary"]["split_brain"] == 0
         assert data["summary"]["gc_eligible"] == 1
 
-        # Private card S1-99 must NOT be exposed in bound_card or dirty_eos_files when exclude_private=True
+        # Private card S1-99 and wt3 must NOT be exposed when exclude_private=True
         serialized = json.dumps(data)
         assert "S1-99" not in serialized
         assert "PRIVATE_WT_TITLE" not in serialized
         assert env["secret_tok"] not in serialized
+        assert "[private-worktree]" not in serialized
+        assert str(wt3.resolve()) not in serialized
 
         wt2_row = next(w for w in data["worktrees"] if w["path"] == str(wt2.resolve()))
         assert wt2_row["merge_status"] == "clean_merged"
         assert wt2_row["gc_eligible"] is True
         assert wt2_row["bound_card"]["id"] == "S1-02"
-
-        wt3_row = next(w for w in data["worktrees"] if w["display_path"] == "[private-worktree]")
-        assert wt3_row["split_brain_eos_diff"] is True
-        assert wt3_row["dirty_eos_files"] == []
-        assert wt3_row["bound_card"] is None
-        assert wt3_row["branch"] == "[private-branch]"
 
         # Bad Host rejected
         bad_st, _ = _dispatch(srv_ro, "GET", "/api/worktrees", host="evil.example.com:8000")
@@ -339,13 +336,31 @@ def test_worktrees_api_gc_gates_and_privacy_isolation(tmp_path: Path) -> None:
         assert dry_res["eligible"][0]["path"] == str(wt2.resolve())
         assert wt2.is_dir()
 
-        # confirm=True removes wt2 only; wt1 (dirty/active) and wt3 (private dirty/split-brain) remain!
-        cf_st, cf_res = _dispatch(
+        # Narrowed exclude_private=True viewer cannot execute repo-wide destructive GC (403 forbidden_scope)
+        narrow_cf_st, narrow_cf_res = _dispatch(
             srv_rw,
             "POST",
             "/api/worktrees/gc",
             body_json={"confirm": True},
             headers={"X-SwarmCNS-CSRF": srv_rw.cns_csrf_token},
+        )
+        assert narrow_cf_st == 403
+        assert narrow_cf_res.get("error") == "forbidden_scope"
+        assert wt2.is_dir()
+    finally:
+        srv_rw.server_close()
+
+    # Full local-private viewer can execute confirm=True; removes wt2 only, keeping wt1 and wt3!
+    srv_rw_full = cns_site.create_live_server(
+        repo, port=0, exclude_private=False, writable=True, epic_mod=epic_mod
+    )
+    try:
+        cf_st, cf_res = _dispatch(
+            srv_rw_full,
+            "POST",
+            "/api/worktrees/gc",
+            body_json={"confirm": True},
+            headers={"X-SwarmCNS-CSRF": srv_rw_full.cns_csrf_token},
         )
         assert cf_st == 200
         assert cf_res["dry_run"] is False
@@ -355,7 +370,7 @@ def test_worktrees_api_gc_gates_and_privacy_isolation(tmp_path: Path) -> None:
         assert env["wt1"].is_dir()
         assert wt3.is_dir()
     finally:
-        srv_rw.server_close()
+        srv_rw_full.server_close()
 
 
 def test_rewind_and_attempts_api_gates_redaction_and_static_exclusion(tmp_path: Path) -> None:
