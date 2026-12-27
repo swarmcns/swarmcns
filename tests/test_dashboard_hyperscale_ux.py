@@ -218,3 +218,46 @@ def test_s204_14_locale_parity_zh_distinct_and_rtl_css() -> None:
         '[dir="rtl"] .hsc-rollup-card',
     ):
         assert token in css, f"Missing CSS rule {token!r} in styles.css"
+
+
+def test_s204_wave2_polish_contracts() -> None:
+    """Verify Wave 2 QA & cross-seam UI contracts (fsync enum, digest tiers/keys, escape fields, merge train, cortex, dedup chip)."""
+    app_js = (ASSETS / "app.js").read_text(encoding="utf-8")
+    marker = "// EPIC_066_HSC S2-04 — Hyperscale Human Dashboard Visual UX"
+    s204_block = app_js[app_js.index(marker):]
+
+    # P1.3: fsync_mode options must match VALID_FSYNC_MODES ("strict", "batch", "checkpoint")
+    assert '["strict", "batch", "checkpoint"]' in s204_block
+    assert '["strict", "normal", "relaxed"]' not in s204_block
+
+    # P1.1: Digest channel tiers map cleanly to program/domain/squad and clear stale alert on switch
+    assert 'ch === "epic" ? "domain" : ch === "squad" ? "squad" : "program"' in s204_block
+    assert 'state.hscDigestError = "";' in s204_block
+
+    # P1.7: Digest & escape triage field fallbacks
+    assert "state.hscDigestData.pinned_critical" in s204_block
+    assert "state.hscDigestData.open_blockers" in s204_block
+    assert "escItem.reason || escItem.summary" in s204_block
+    assert "escItem.affected_cards" in s204_block
+
+    # P1.6: Virtualized Kanban Level-2 forwards active stage/group filter
+    assert 'params.set("stage", state.hscKanbanGroup)' in s204_block
+
+    # P1.4: Merge train renders skip_branch on queue, passes tier on ALL control POSTs
+    mt_calls = re.findall(r'_hscPostJson\(`\$\{base\}/merge-train/control`,\s*\{([^}]+)\}', s204_block)
+    assert len(mt_calls) >= 4, f"Expected >=4 merge-train control POSTs, got {len(mt_calls)}"
+    for body_src in mt_calls:
+        assert "tier:" in body_src, f"Missing tier in merge-train control POST body: {body_src!r}"
+    assert "Array.isArray(mt.queue)" in s204_block
+
+    # P2.1 & P1.5: Cortex facts include LANDED, verify_receipt_sha, payload.summary, target_key; leases use lease_mode & record_key
+    assert '"LANDED"' in s204_block
+    assert "f.verify_receipt_sha || f.receipt_sha" in s204_block
+    assert "f.payload && f.payload.summary" in s204_block
+    assert "f.target_key" in s204_block
+    assert "ls.lease_mode || ls.approach" in s204_block
+    assert "ls.record_key || ls.lease_key" in s204_block
+
+    # P2.13: Ring-buffer attach removes any existing #boardNewEventsChip before inserting
+    assert 'parent.querySelector("#boardNewEventsChip")' in s204_block
+    assert "existingChip.remove()" in s204_block

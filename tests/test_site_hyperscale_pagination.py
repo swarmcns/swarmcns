@@ -864,3 +864,279 @@ def test_hub_client_cursor_and_lru_cache_eviction(tmp_path: Path) -> None:
     assert p1.exists(), "Recently read k1 should be preserved by LRU"
     assert not p2.exists(), "Least-recently-used k2 should be evicted"
     assert cns_hub_client._cache_entry_path(cdir, "k3").exists()
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 2 QA & Cross-Seam Regression Tests (P0.2, P1.1, P1.4, P1.6)
+# ---------------------------------------------------------------------------
+
+
+def test_board_digest_tier_aliases_global_and_epic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _make_repo(tmp_path, "digest_alias_repo")
+    _create_epic(repo, "EPIC_001_DIG", cards=2)
+    srv = _make_unbound_server(repo, monkeypatch, writable=True)
+
+    st_g, g_res, _ = _dispatch(srv, "GET", "/api/board/digest?tier=global&fmt=json")
+    assert st_g == 200
+    assert g_res.get("tier") == "program"
+
+    st_e, e_res, _ = _dispatch(srv, "GET", "/api/board/digest?tier=epic&fmt=json")
+    assert st_e == 200
+    assert e_res.get("tier") == "domain"
+
+    st_s, s_res, _ = _dispatch(srv, "GET", "/api/board/digest?tier=squad&fmt=json")
+    assert st_s == 200
+    assert s_res.get("tier") == "squad"
+
+    st_bad, _, _ = _dispatch(srv, "GET", "/api/board/digest?tier=nonexistent_tier&fmt=json")
+    assert st_bad == 400
+
+
+def test_merge_train_status_priv06_and_viewer_passthrough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _make_repo(tmp_path, "mt_priv_repo", multi_user=True, local_handle="alice", local_role="leader")
+    _create_epic(repo, "EPIC_001_PUB", cards=1)
+    # Create a private epic marked local_private in frontmatter
+    priv_ep = repo / "specs" / "EPIC_002_PRV"
+    priv_work = priv_ep / "_cns" / "work"
+    priv_work.mkdir(parents=True, exist_ok=True)
+    (priv_ep / "EPIC_002_PRV_MASTER_ORCHESTRATION.md").write_text(
+        "---\nid: EPIC_002_PRV\ntitle: Secret Epic\nstatus: active\nprivacy: local_private\n---\n",
+        encoding="utf-8",
+    )
+    (priv_work / "S1-01.md").write_text(
+        "---\nid: S1-01\ntitle: Secret Card\nstatus: in_progress\nlocal_private: true\nvisibility: local_private\n---\n",
+        encoding="utf-8",
+    )
+
+    seen_calls: list[dict[str, Any]] = []
+    fake_mt = types.ModuleType("cns_merge_train")
+
+    def _status(repo_root: Any, *, tier: str = "main", viewer: Any = None) -> dict[str, Any]:
+        seen_calls.append({"fn": "status", "tier": tier, "viewer": viewer})
+        return {
+            "tier": tier,
+            "epoch": 7,
+            "paused": False,
+            "queue_length": 2,
+            "queue": [
+                {"branch": "feat/pub", "epic": "EPIC_001_PUB", "card_id": "S1-01", "scope_id": "public"},
+                {"branch": "feat/prv", "epic": "EPIC_002_PRV", "card_id": "S1-01", "scope_id": "local_private"},
+            ],
+            "landed_count": 2,
+            "landed": [
+                {"branch": "feat/pub-old", "epic": "EPIC_001_PUB", "card_id": "S1-01", "scope_id": "public"},
+                {"branch": "feat/prv-old", "epic": "EPIC_002_PRV", "card_id": "S1-01", "scope_id": "local_private"},
+            ],
+            "bounced_count": 2,
+            "bounced": [
+                {
+                    "branch": "feat/pub-bad",
+                    "epic": "EPIC_001_PUB",
+                    "card_id": "S1-01",
+                    "scope_id": "public",
+                    "conflicted_paths": ["README.md", "specs/EPIC_002_PRV/_cns/work/S1-01.md"],
+                },
+                {
+                    "branch": "feat/prv-bad",
+                    "epic": "EPIC_002_PRV",
+                    "card_id": "S1-01",
+                    "scope_id": "local_private",
+                    "conflicted_paths": ["specs/EPIC_002_PRV/_cns/work/S1-01.md"],
+                },
+            ],
+        }
+
+    def _ctrl(repo_root: Any, *, action: str, expected_epoch: int, actor: str, tier: str = "main", **kw: Any) -> dict[str, Any]:
+        seen_calls.append({"fn": "control", "action": action, "tier": tier, "expected_epoch": expected_epoch})
+        return {"tier": tier, "action": action, "epoch": expected_epoch + 1}
+
+    fake_mt.get_merge_train_status = _status  # type: ignore[attr-defined]
+    fake_mt.control_merge_train = _ctrl  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "cns_merge_train", fake_mt)
+
+    srv = _make_unbound_server(repo, monkeypatch, writable=True)
+
+    st_pub, res_pub, hdr_pub = _dispatch(
+        srv,
+        "GET",
+        "/api/merge-train/status?tier=squad&scopes=public",
+        headers={"X-CNS-Scopes": "public"},
+    )
+    assert st_pub == 200
+    vary_low = hdr_pub.get("vary", "").lower()
+    assert "authorization" in vary_low and "x-cns-scopes" in vary_low
+    assert seen_calls[-1]["viewer"] is not None
+    assert [q["branch"] for q in res_pub["queue"]] == ["feat/pub"]
+    assert res_pub["queue_length"] == 1
+    assert [l["branch"] for l in res_pub["landed"]] == ["feat/pub-old"]
+    assert res_pub["landed_count"] == 1
+    assert [b["branch"] for b in res_pub["bounced"]] == ["feat/pub-bad"]
+    assert res_pub["bounced_count"] == 1
+    assert res_pub["bounced"][0]["conflicted_paths"] == ["README.md"]
+
+    # Control forwards tier
+    st_ctrl, ctrl_res, _ = _dispatch(
+        srv,
+        "POST",
+        "/api/merge-train/control",
+        body_json={"action": "pause", "tier": "squad", "expected_epoch": 7, "reason": "check"},
+        csrf=True,
+    )
+    assert st_ctrl == 200
+    assert ctrl_res["tier"] == "squad"
+    assert seen_calls[-1] == {"fn": "control", "action": "pause", "tier": "squad", "expected_epoch": 7}
+
+
+def test_cortex_and_merge_train_typed_errors_no_500(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _make_repo(tmp_path, "err_map_repo", multi_user=True, local_handle="alice", local_role="leader")
+
+    class CortexNotFoundError(RuntimeError):
+        status_code = 404
+
+    class CortexLeaseConflictError(RuntimeError):
+        status_code = 409
+
+    class MergeTrainError(RuntimeError):
+        status_code = 400
+
+    class MergeTrainCasError(MergeTrainError):
+        status_code = 409
+
+    fake_cortex = types.ModuleType("cns_cortex")
+
+    def _inv(repo_root: Any, fact_id: str, **kw: Any) -> dict[str, Any]:
+        raise CortexNotFoundError(f"missing fact {fact_id}")
+
+    def _rec(repo_root: Any, lease_key: str, **kw: Any) -> dict[str, Any]:
+        if lease_key == "missing":
+            raise CortexNotFoundError("missing lease")
+        raise CortexLeaseConflictError("lease conflict")
+
+    fake_cortex.invalidate_dead_end = _inv  # type: ignore[attr-defined]
+    fake_cortex.reclaim_semantic_lease = _rec  # type: ignore[attr-defined]
+
+    fake_mt = types.ModuleType("cns_merge_train")
+
+    def _ctrl(repo_root: Any, **kw: Any) -> dict[str, Any]:
+        if kw["action"] == "skip_branch":
+            raise MergeTrainError("not in queue")
+        raise MergeTrainCasError("stale epoch")
+
+    fake_mt.control_merge_train = _ctrl  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "cns_cortex", fake_cortex)
+    monkeypatch.setitem(sys.modules, "cns_merge_train", fake_mt)
+
+    srv = _make_unbound_server(repo, monkeypatch, writable=True)
+
+    st_f404, _, _ = _dispatch(srv, "POST", "/api/cortex/dead-end/invalidate", body_json={"fact_id": "F-404"}, csrf=True)
+    assert st_f404 == 404
+
+    st_l404, _, _ = _dispatch(
+        srv, "POST", "/api/cortex/lease/reclaim", body_json={"lease_key": "missing", "expected_epoch": 1}, csrf=True
+    )
+    assert st_l404 == 404
+
+    st_l409, _, _ = _dispatch(
+        srv, "POST", "/api/cortex/lease/reclaim", body_json={"lease_key": "busy", "expected_epoch": 1}, csrf=True
+    )
+    assert st_l409 == 409
+
+    st_mt400, _, _ = _dispatch(
+        srv,
+        "POST",
+        "/api/merge-train/control",
+        body_json={"action": "skip_branch", "branch": "feat/bounced", "expected_epoch": 1},
+        csrf=True,
+    )
+    assert st_mt400 == 400
+
+    st_mt409, _, _ = _dispatch(
+        srv, "POST", "/api/merge-train/control", body_json={"action": "pause", "expected_epoch": 99}, csrf=True
+    )
+    assert st_mt409 == 409
+
+
+def test_tier1_overview_lifecycle_and_items_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _make_repo(
+        tmp_path,
+        "t1_ux_repo",
+        config={"repo_id": "t1_ux_repo", "storage": {"mode": "git_indexed", "fsync_mode": "batch"}},
+    )
+    ep_dir = _create_epic(repo, "EPIC_001_UX", cards=2)
+    arch_dir = ep_dir / "_cns" / "archive"
+    trash_dir = ep_dir / "_cns" / "trash"
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    trash_dir.mkdir(parents=True, exist_ok=True)
+    (arch_dir / "S9-01.md").write_text("---\nid: S9-01\ntitle: Archived Card\nstatus: done\n---\n", encoding="utf-8")
+    (trash_dir / "S9-02.md").write_text("---\nid: S9-02\ntitle: Trashed Card\nstatus: dropped\n---\n", encoding="utf-8")
+
+    rcfg = cns_config.load_repo_config(repo / "cns" / "cns_repo_config.yaml", repo_root=repo)
+    store = cns_scale._open_tier1_store(repo, cfg=rcfg)
+    try:
+        store.upsert_card_index(
+            epic_id="EPIC_001_UX",
+            card_id="S1-01",
+            card_uid="EPIC_001_UX/S1-01",
+            scope_id="public",
+            status="in_progress",
+            owner="worker-a",
+            claim_epoch=1,
+            priority="P1",
+            stage="build",
+            owns_paths=["src/a.py"],
+            depends_on=[],
+            meta={"title": "Build Alpha Feature", "epic_title": "UX Polish Epic"},
+        )
+        store.upsert_card_index(
+            epic_id="EPIC_001_UX",
+            card_id="S1-02",
+            card_uid="EPIC_001_UX/S1-02",
+            scope_id="public",
+            status="done",
+            owner="worker-b",
+            claim_epoch=2,
+            priority="P2",
+            stage="verify",
+            owns_paths=["tests/a.py"],
+            depends_on=["S1-01"],
+            meta={"title": "Verify Alpha Feature", "epic_title": "UX Polish Epic"},
+        )
+    finally:
+        store.close()
+
+    srv = _make_unbound_server(repo, monkeypatch, writable=True)
+    st_ov, ov, _ = _dispatch(srv, "GET", "/api/overview.json")
+    assert st_ov == 200
+    assert ov["source"] == "sqlite"
+    assert ov["meta"]["counts"]["epics"] == 1
+    assert ov["meta"]["counts"]["cards"] == 2
+    assert ov["meta"]["counts"]["done"] == 1
+    assert ov["meta"]["counts"]["in_progress"] == 1
+    ep0 = ov["epics"][0]
+    assert ep0["title"] == "UX Polish Epic"
+    assert ep0["done"] == 1 and ep0["total"] == 2 and ep0["in_progress"] == 1
+    assert ep0["status"] == "in_progress"
+    assert isinstance(ov["items"], list) and len(ov["items"]) == 2
+    assert ov["items"][0]["title"] == "Build Alpha Feature"
+    assert isinstance(ov["board"], dict) and ov["board"]["total_cards"] == 2
+    assert isinstance(ov["sentinels"], list)
+    assert isinstance(ov["human_waits"], list)
+    assert isinstance(ov["owner_inbox"], list)
+
+    st_lc, lc, _ = _dispatch(srv, "GET", "/api/cards/lifecycle?limit=50")
+    assert st_lc == 200
+    assert lc["source"] == "sqlite"
+    assert lc["archived_count"] == 1
+    assert lc["trashed_count"] == 1
+    assert lc["archived"][0]["id"] == "S9-01"
+    assert lc["trashed"][0]["id"] == "S9-02"
+
+    st_it, it_page, _ = _dispatch(srv, "GET", "/api/items?epic=EPIC_001_UX&stage=build&limit=50")
+    assert st_it == 200
+    assert len(it_page["items"]) == 1
+    row = it_page["items"][0]
+    assert row["id"] == "S1-01" and row["card_id"] == "S1-01"
+    assert row["title"] == "Build Alpha Feature"
+    assert row["claimed_by"] == "worker-a" and row["owner"] == "worker-a"
+    assert row["epic"] == "EPIC_001_UX" and row["stage"] == "build" and row["status"] == "in_progress"
+    assert row["updated_at"]

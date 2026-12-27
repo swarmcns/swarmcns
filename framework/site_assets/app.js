@@ -36369,8 +36369,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           top.appendChild(acts);
         }
         row.appendChild(top);
-        row.appendChild(makePrivacyEl("div", "hsc-item-body", String(escItem.summary || escItem.action || escItem.envelope_key || "")));
-        const samples = Array.isArray(escItem.sample_refs) ? escItem.sample_refs : [];
+        row.appendChild(makePrivacyEl("div", "hsc-item-body", String(escItem.reason || escItem.summary || escItem.action || escItem.envelope_key || "")));
+        const samples = Array.isArray(escItem.affected_cards)
+          ? escItem.affected_cards
+          : (Array.isArray(escItem.sample_refs) ? escItem.sample_refs : []);
         if (samples.length) {
           const det = makePrivacyEl("details", "hsc-samples-details");
           det.appendChild(makePrivacyEl("summary", "", t("hsc.triage.samples_label")));
@@ -36528,7 +36530,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     };
 
     const stMode = mkSelect(t("hsc.scale.storage_mode"), "hscStorageModeSel", ["git_plain", "git_indexed"], stCfg.mode || "git_plain");
-    const fsMode = mkSelect(t("hsc.scale.fsync_mode"), "hscFsyncModeSel", ["strict", "normal", "relaxed"], stCfg.fsync_mode || "strict");
+    const fsMode = mkSelect(t("hsc.scale.fsync_mode"), "hscFsyncModeSel", ["strict", "batch", "checkpoint"], stCfg.fsync_mode || "strict");
     const bdMode = mkSelect(t("hsc.scale.board_mode"), "hscBoardModeSel", ["flat", "sharded"], bdCfg.mode || "flat");
     const maxCh = mkNumber(t("hsc.scale.max_channel_msgs"), "hscMaxChannelMsgsInp", bdCfg.max_channel_messages || 500, 10, 100000);
     const maxCr = mkNumber(t("hsc.scale.max_unacked_crit"), "hscMaxUnackedCritInp", bdCfg.max_unacked_critical_per_agent || 10, 1, 1000);
@@ -36629,6 +36631,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     try {
       const params = new URLSearchParams();
       if (state.hscKanbanEpic) params.set("epic", state.hscKanbanEpic);
+      if (state.hscKanbanGroup) params.set("stage", state.hscKanbanGroup);
       if (state.hscKanbanFilter === "blocked") params.set("status", "blocked");
       if (append && state.hscKanbanCursor) params.set("cursor", state.hscKanbanCursor);
       params.set("limit", "50");
@@ -36831,9 +36834,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const base = getHyperscaleApiBase();
     if (!base || typeof fetch !== "function") return;
     const ch = state.hscBoardChannel || "global";
-    const tier = ch === "epic" ? "epic" : ch === "squad" ? "squad" : "global";
+    const tier = ch === "epic" ? "domain" : ch === "squad" ? "squad" : "program";
+    state.hscDigestError = "";
     try {
       const res = await _hscFetchJson(`${base}/board/digest?tier=${encodeURIComponent(tier)}`);
+      if ((state.hscBoardChannel || "global") !== ch) return;
       if (res.ok) {
         state.hscDigestData = res.data;
         state.hscDigestError = "";
@@ -36844,6 +36849,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         state.hscDigestError = `${res.status}: ${res.data.message || res.data.error || "digest_failed"}`;
       }
     } catch (err) {
+      if ((state.hscBoardChannel || "global") !== ch) return;
       state.hscDigestError = String((err && err.message) || err);
     }
     const host = _HAS_DOCUMENT ? document.getElementById("boardHscChannelHost") : null;
@@ -36896,6 +36902,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       b.setAttribute("aria-pressed", state.hscBoardChannel === ch.key ? "true" : "false");
       b.addEventListener("click", () => {
         state.hscBoardChannel = ch.key;
+        state.hscDigestError = "";
         renderHscBoardDigestAndChannels(hostEl);
         if (ch.key === "cortex") {
           void loadHscFrontierData(true);
@@ -36931,20 +36938,24 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     } else if (state.hscDigestData) {
       const box = makePrivacyEl("div", "hsc-digest-box");
       box.appendChild(makePrivacyEl("strong", "", t("hsc.board.digest_heading")));
-      const crits = Array.isArray(state.hscDigestData.criticals) ? state.hscDigestData.criticals : [];
-      const blockers = Array.isArray(state.hscDigestData.blockers) ? state.hscDigestData.blockers : [];
+      const crits = Array.isArray(state.hscDigestData.pinned_critical)
+        ? state.hscDigestData.pinned_critical
+        : (Array.isArray(state.hscDigestData.criticals) ? state.hscDigestData.criticals : []);
+      const blockers = Array.isArray(state.hscDigestData.open_blockers)
+        ? state.hscDigestData.open_blockers
+        : (Array.isArray(state.hscDigestData.blockers) ? state.hscDigestData.blockers : []);
       const reds = Array.isArray(state.hscDigestData.redacted_escalations) ? state.hscDigestData.redacted_escalations : [];
       if (!crits.length && !blockers.length && !reds.length) {
         box.appendChild(makePrivacyEl("div", "hsc-strip-sub", t("hsc.board.no_digest_items")));
       } else {
         crits.forEach((c) => {
           const row = makePrivacyEl("div", "hsc-item-row is-escape");
-          row.appendChild(makePrivacyEl("div", "hsc-item-body", `${c.from_agent || ""} (${c.count || 1}): ${c.summary || ""}`));
+          row.appendChild(makePrivacyEl("div", "hsc-item-body", `${c.from_agent || ""} (${c.count || 1}): ${c.summary || c.message || ""}`));
           box.appendChild(row);
         });
         blockers.forEach((bl) => {
           const row = makePrivacyEl("div", "hsc-item-row");
-          row.appendChild(makePrivacyEl("div", "hsc-item-body", `${bl.card || ""}: ${bl.summary || ""}`));
+          row.appendChild(makePrivacyEl("div", "hsc-item-body", `${bl.card || bl.card_id || ""}: ${bl.summary || bl.message || ""}`));
           box.appendChild(row);
         });
         if (reds.length) {
@@ -37021,18 +37032,26 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     }
 
     const parent = msgListEl.parentNode;
-    if (parent && state.hscBoardRingPaused && state.hscBoardNewEventsCount > 0) {
-      const chip = makePrivacyEl("button", "hsc-new-events-chip", t("hsc.board.new_events_chip", { count: state.hscBoardNewEventsCount }));
-      chip.type = "button";
-      chip.id = "boardNewEventsChip";
-      chip.addEventListener("click", () => {
-        state.hscBoardRingPaused = false;
-        state.hscBoardNewEventsCount = 0;
-        state.hscBoardSeenMsgIds = curIds;
-        msgListEl.scrollTop = 0;
-        renderBoard();
-      });
-      parent.insertBefore(chip, msgListEl);
+    if (parent) {
+      const existingChip = (typeof parent.querySelector === "function")
+        ? parent.querySelector("#boardNewEventsChip")
+        : (_HAS_DOCUMENT ? document.getElementById("boardNewEventsChip") : null);
+      if (existingChip && typeof existingChip.remove === "function") {
+        existingChip.remove();
+      }
+      if (state.hscBoardRingPaused && state.hscBoardNewEventsCount > 0) {
+        const chip = makePrivacyEl("button", "hsc-new-events-chip", t("hsc.board.new_events_chip", { count: state.hscBoardNewEventsCount }));
+        chip.type = "button";
+        chip.id = "boardNewEventsChip";
+        chip.addEventListener("click", () => {
+          state.hscBoardRingPaused = false;
+          state.hscBoardNewEventsCount = 0;
+          state.hscBoardSeenMsgIds = curIds;
+          msgListEl.scrollTop = 0;
+          renderBoard();
+        });
+        parent.insertBefore(chip, msgListEl);
+      }
     }
 
     // Apply visual ring-buffer cap (<= 200 DOM message cards)
@@ -37309,27 +37328,34 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         bounced: Number(mt.bounced_count || 0),
       })));
       strip.appendChild(left);
+      const activeMtTier = String(state.hscMergeTrainTier || mt.tier || "main");
       if (canWrite) {
         const acts = makePrivacyEl("div", "hsc-item-actions");
         const pauseToggle = makePrivacyEl("button", "btn btn-sm", mt.paused ? t("hsc.train.resume_btn") : t("hsc.train.pause_btn"));
         pauseToggle.type = "button";
         pauseToggle.addEventListener("click", async () => {
           const action = mt.paused ? "resume" : "pause";
-          const conf = await _hscOpenConfirmDialog({ title: pauseToggle.textContent, summary: `${mt.tier} (epoch ${mt.epoch})` });
+          const conf = await _hscOpenConfirmDialog({ title: pauseToggle.textContent, summary: `${activeMtTier} (epoch ${mt.epoch})` });
           if (!conf) return;
           const res = await _hscPostJson(`${base}/merge-train/control`, {
+            tier: activeMtTier,
             action,
             expected_epoch: Number(mt.epoch || 0),
             reason: conf.reason,
           });
           if (res && res.status === 409) {
+            state.hscMergeTrainError = "";
             showToast(t("hsc.triage.cas_conflict"), "warn");
             await loadHscFrontierData(true);
           } else if (res && res.ok) {
+            state.hscMergeTrainError = "";
             showToast(t("hsc.triage.action_done"), "ok");
             await loadHscFrontierData(true);
           } else {
-            showToast(t("hsc.triage.action_failed", { error: String((res && res.data && (res.data.message || res.data.error)) || res.status || "error") }), "error");
+            const errMsg = String((res && res.data && (res.data.message || res.data.error)) || (res && res.status) || "error");
+            state.hscMergeTrainError = `${(res && res.status) || "ERR"}: ${errMsg}`;
+            showToast(t("hsc.triage.action_failed", { error: errMsg }), "error");
+            renderHscFrontierPanel(hostEl, opts);
           }
         });
         const capInp = makePrivacyEl("input");
@@ -37343,16 +37369,24 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         capBtn.type = "button";
         capBtn.addEventListener("click", async () => {
           const res = await _hscPostJson(`${base}/merge-train/control`, {
+            tier: activeMtTier,
             action: "set_batch_cap",
             expected_epoch: Number(mt.epoch || 0),
             batch_cap: Number(capInp.value),
           });
           if (res && res.status === 409) {
+            state.hscMergeTrainError = "";
             showToast(t("hsc.triage.cas_conflict"), "warn");
             await loadHscFrontierData(true);
           } else if (res && res.ok) {
+            state.hscMergeTrainError = "";
             showToast(t("hsc.triage.action_done"), "ok");
             await loadHscFrontierData(true);
+          } else {
+            const errMsg = String((res && res.data && (res.data.message || res.data.error)) || (res && res.status) || "error");
+            state.hscMergeTrainError = `${(res && res.status) || "ERR"}: ${errMsg}`;
+            showToast(t("hsc.triage.action_failed", { error: errMsg }), "error");
+            renderHscFrontierPanel(hostEl, opts);
           }
         });
         acts.appendChild(capInp);
@@ -37361,6 +37395,47 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         strip.appendChild(acts);
       }
       panel.appendChild(strip);
+
+      const queue = Array.isArray(mt.queue) ? mt.queue : [];
+      if (queue.length && canWrite) {
+        queue.slice(0, 10).forEach((qr) => {
+          const qRow = makePrivacyEl("div", "hsc-item-row");
+          const qTop = makePrivacyEl("div", "hsc-item-top");
+          const qMeta = makePrivacyEl("div", "hsc-item-meta");
+          qMeta.appendChild(makePrivacyEl("span", "pill pill-mono", String(qr.branch || "")));
+          if (qr.card_id) qMeta.appendChild(makePrivacyEl("span", "pill pill-mono", String(qr.card_id)));
+          qTop.appendChild(qMeta);
+          const qActs = makePrivacyEl("div", "hsc-item-actions");
+          const skipQBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.train.skip_btn"));
+          skipQBtn.type = "button";
+          skipQBtn.addEventListener("click", async () => {
+            const res = await _hscPostJson(`${base}/merge-train/control`, {
+              tier: activeMtTier,
+              action: "skip_branch",
+              branch: String(qr.branch || ""),
+              expected_epoch: Number(mt.epoch || 0),
+            });
+            if (res && res.ok) {
+              state.hscMergeTrainError = "";
+              showToast(t("hsc.triage.action_done"), "ok");
+              await loadHscFrontierData(true);
+            } else if (res && res.status === 409) {
+              state.hscMergeTrainError = "";
+              showToast(t("hsc.triage.cas_conflict"), "warn");
+              await loadHscFrontierData(true);
+            } else {
+              const errMsg = String((res && res.data && (res.data.message || res.data.error)) || (res && res.status) || "error");
+              state.hscMergeTrainError = `${(res && res.status) || "ERR"}: ${errMsg}`;
+              showToast(t("hsc.triage.action_failed", { error: errMsg }), "error");
+              renderHscFrontierPanel(hostEl, opts);
+            }
+          });
+          qActs.appendChild(skipQBtn);
+          qTop.appendChild(qActs);
+          qRow.appendChild(qTop);
+          panel.appendChild(qRow);
+        });
+      }
 
       const bounced = Array.isArray(mt.bounced) ? mt.bounced : [];
       if (bounced.length && canWrite) {
@@ -37377,12 +37452,25 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
             b.type = "button";
             b.addEventListener("click", async () => {
               const res = await _hscPostJson(`${base}/merge-train/control`, {
+                tier: activeMtTier,
                 action: bd.act,
                 branch: String(br.branch || ""),
                 expected_epoch: Number(mt.epoch || 0),
               });
-              if (res && res.ok) await loadHscFrontierData(true);
-              else if (res && res.status === 409) { showToast(t("hsc.triage.cas_conflict"), "warn"); await loadHscFrontierData(true); }
+              if (res && res.ok) {
+                state.hscMergeTrainError = "";
+                showToast(t("hsc.triage.action_done"), "ok");
+                await loadHscFrontierData(true);
+              } else if (res && res.status === 409) {
+                state.hscMergeTrainError = "";
+                showToast(t("hsc.triage.cas_conflict"), "warn");
+                await loadHscFrontierData(true);
+              } else {
+                const errMsg = String((res && res.data && (res.data.message || res.data.error)) || (res && res.status) || "error");
+                state.hscMergeTrainError = `${(res && res.status) || "ERR"}: ${errMsg}`;
+                showToast(t("hsc.triage.action_failed", { error: errMsg }), "error");
+                renderHscFrontierPanel(hostEl, opts);
+              }
             });
             brActs.appendChild(b);
           });
@@ -37398,7 +37486,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         panel.appendChild(makePrivacyEl("div", "empty-state", t("hsc.frontier.empty_facts")));
       } else {
         const fBar = makePrivacyEl("div", "hsc-channel-bar");
-        ["all", "PROVED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT"].forEach((fk) => {
+        ["all", "PROVED", "LANDED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT"].forEach((fk) => {
           const fb = makePrivacyEl("button", "filter-chip", fk === "all" ? t("common.all") : fk);
           fb.type = "button";
           fb.setAttribute("aria-pressed", state.hscFrontierFactFilter === fk ? "true" : "false");
@@ -37410,13 +37498,14 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         const shownFacts = facts.filter((f) => state.hscFrontierFactFilter === "all" || String(f.fact_type || "").toUpperCase() === state.hscFrontierFactFilter);
         shownFacts.slice(0, 25).forEach((f) => {
           const ftype = String(f.fact_type || "").toUpperCase();
-          const cls = ftype === "PROVED" ? "is-proved" : ftype === "DEAD_END" ? "is-dead-end" : ftype === "NEEDED_LEMMA" ? "is-lemma" : ftype === "STRATEGY_PIVOT" ? "is-pivot" : "";
+          const cls = (ftype === "PROVED" || ftype === "LANDED") ? "is-proved" : ftype === "DEAD_END" ? "is-dead-end" : ftype === "NEEDED_LEMMA" ? "is-lemma" : ftype === "STRATEGY_PIVOT" ? "is-pivot" : "";
           const row = makePrivacyEl("div", `hsc-item-row ${cls}`);
           const top = makePrivacyEl("div", "hsc-item-top");
           const meta = makePrivacyEl("div", "hsc-item-meta");
           meta.appendChild(makePrivacyEl("span", "pill pill-mono", ftype || "FACT"));
           if (f.fact_id) meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(f.fact_id)));
-          if (f.receipt_sha) meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(f.receipt_sha).slice(0, 10)));
+          const receiptSha = f.verify_receipt_sha || f.receipt_sha || "";
+          if (receiptSha) meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(receiptSha).slice(0, 10)));
           top.appendChild(meta);
           if (canWrite && ftype === "DEAD_END" && !f.invalidated) {
             const invBtn = makePrivacyEl("button", "btn btn-sm btn-danger", t("hsc.frontier.invalidate_btn"));
@@ -37425,12 +37514,22 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
               const conf = await _hscOpenConfirmDialog({ title: t("hsc.frontier.invalidate_btn"), summary: String(f.fact_id || "") });
               if (!conf) return;
               const res = await _hscPostJson(`${base}/cortex/dead-end/invalidate`, { fact_id: String(f.fact_id || ""), reason: conf.reason });
-              if (res && res.ok) { showToast(t("hsc.triage.action_done"), "ok"); await loadHscFrontierData(true); }
+              if (res && res.ok) {
+                state.hscCortexFactsError = "";
+                showToast(t("hsc.triage.action_done"), "ok");
+                await loadHscFrontierData(true);
+              } else {
+                const errMsg = String((res && res.data && (res.data.message || res.data.error)) || (res && res.status) || "error");
+                state.hscCortexFactsError = `${(res && res.status) || "ERR"}: ${errMsg}`;
+                showToast(t("hsc.triage.action_failed", { error: errMsg }), "error");
+                renderHscFrontierPanel(hostEl, opts);
+              }
             });
             top.appendChild(invBtn);
           }
           row.appendChild(top);
-          row.appendChild(makePrivacyEl("div", "hsc-item-body", String(f.summary || f.statement || f.symbol || f.fact_id || "")));
+          const factSummary = (f.payload && f.payload.summary) || f.summary || f.statement || f.target_key || f.symbol || f.fact_id || "";
+          row.appendChild(makePrivacyEl("div", "hsc-item-body", String(factSummary)));
           panel.appendChild(row);
         });
       }
@@ -37439,7 +37538,8 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     } else {
       const grid = makePrivacyEl("div", "hsc-race-grid");
       leases.slice(0, 30).forEach((ls) => {
-        const row = makePrivacyEl("div", `hsc-item-row${String(ls.approach || "").startsWith("race:") ? " is-pivot" : ""}`);
+        const isRacing = String(ls.lease_mode || ls.approach || "").startsWith("race:");
+        const row = makePrivacyEl("div", `hsc-item-row${isRacing ? " is-pivot" : ""}`);
         const top = makePrivacyEl("div", "hsc-item-top");
         const meta = makePrivacyEl("div", "hsc-item-meta");
         meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(ls.lease_key || "")));
@@ -37450,15 +37550,28 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           const recBtn = makePrivacyEl("button", "btn btn-sm btn-danger", t("hsc.frontier.reclaim_btn"));
           recBtn.type = "button";
           recBtn.addEventListener("click", async () => {
-            const conf = await _hscOpenConfirmDialog({ title: t("hsc.frontier.reclaim_btn"), summary: String(ls.lease_key || "") });
+            const targetKey = String(ls.record_key || ls.lease_key || "");
+            const conf = await _hscOpenConfirmDialog({ title: t("hsc.frontier.reclaim_btn"), summary: String(ls.lease_key || targetKey) });
             if (!conf) return;
             const res = await _hscPostJson(`${base}/cortex/lease/reclaim`, {
-              lease_key: String(ls.lease_key || ""),
+              lease_key: targetKey,
               expected_epoch: Number(ls.claim_epoch != null ? ls.claim_epoch : (ls.epoch || 0)),
               reason: conf.reason,
             });
-            if (res && res.status === 409) { showToast(t("hsc.triage.cas_conflict"), "warn"); await loadHscFrontierData(true); }
-            else if (res && res.ok) { showToast(t("hsc.triage.action_done"), "ok"); await loadHscFrontierData(true); }
+            if (res && res.status === 409) {
+              state.hscCortexLeasesError = "";
+              showToast(t("hsc.triage.cas_conflict"), "warn");
+              await loadHscFrontierData(true);
+            } else if (res && res.ok) {
+              state.hscCortexLeasesError = "";
+              showToast(t("hsc.triage.action_done"), "ok");
+              await loadHscFrontierData(true);
+            } else {
+              const errMsg = String((res && res.data && (res.data.message || res.data.error)) || (res && res.status) || "error");
+              state.hscCortexLeasesError = `${(res && res.status) || "ERR"}: ${errMsg}`;
+              showToast(t("hsc.triage.action_failed", { error: errMsg }), "error");
+              renderHscFrontierPanel(hostEl, opts);
+            }
           });
           top.appendChild(recBtn);
         }

@@ -12864,19 +12864,38 @@ class _RepoContext:
 
     def _build_tier1_overview_payload(self, store: Any, viewer: Any) -> dict[str, Any]:
         """Compute ``/api/overview.json`` directly via SQLite aggregates (never calls ``get_snapshot_entry``)."""
-        eff_viewer, _ = self._resolve_eff_viewer(viewer)
+        eff_viewer, eff_exclude_private = self._resolve_eff_viewer(viewer)
         sc = self._tier1_visible_scopes_clause(eff_viewer)
         mid = str(getattr(store, "_mount_id", "tier1_index"))
         status_counts: dict[str, int] = {}
         epics_map: dict[str, dict[str, Any]] = {}
         total_cards = 0
+        done_total = 0
+        active_total = 0
+        blocked_total = 0
+        todo_total = 0
         event_count = 0
         max_event_seq = 0
+        bounded_items: list[dict[str, Any]] = []
+
+        def _parse_iso_epoch(ts: str) -> int:
+            raw = str(ts or "").strip()
+            if not raw:
+                return 0
+            try:
+                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return int(dt.timestamp())
+            except ValueError:
+                return 0
+
         if sc is not None:
             sc_sql, sc_params = sc
             grouped = store._state_db.run_read(
                 lambda conn: conn.execute(
-                    f"SELECT epic_id, status, COUNT(*) AS cnt FROM card_index "
+                    f"SELECT epic_id, status, COUNT(*) AS cnt, MAX(updated_at) AS max_upd, MAX(stage) AS max_stage "
+                    f"FROM card_index "
                     f"WHERE mount_id = ? AND {sc_sql} GROUP BY epic_id, status ORDER BY epic_id ASC, status ASC",
                     (mid, *sc_params),
                 ).fetchall()
@@ -12885,18 +12904,56 @@ class _RepoContext:
                 ep_id = str(row[0] or "")
                 st = str(row[1] or "todo").strip().lower()
                 cnt = int(row[2] or 0)
+                max_upd = str(row[3] or "")
+                max_stage = str(row[4] or "")
+                upd_ep = _parse_iso_epoch(max_upd)
                 total_cards += cnt
                 status_counts[st] = status_counts.get(st, 0) + cnt
                 ep_entry = epics_map.setdefault(
                     ep_id,
-                    {"id": ep_id, "card_count": 0, "status_counts": {}, "done_count": 0, "active_count": 0},
+                    {
+                        "id": ep_id,
+                        "title": ep_id,
+                        "status": "todo",
+                        "stage": "",
+                        "done": 0,
+                        "total": 0,
+                        "in_progress": 0,
+                        "card_count": 0,
+                        "status_counts": {},
+                        "done_count": 0,
+                        "active_count": 0,
+                        "updated_epoch": 0,
+                    },
                 )
                 ep_entry["card_count"] += cnt
+                ep_entry["total"] += cnt
                 ep_entry["status_counts"][st] = cnt
+                if upd_ep > ep_entry["updated_epoch"]:
+                    ep_entry["updated_epoch"] = upd_ep
+                if max_stage and not ep_entry["stage"]:
+                    ep_entry["stage"] = max_stage
                 if st in _OVERVIEW_DONE_STATUSES:
                     ep_entry["done_count"] += cnt
+                    ep_entry["done"] += cnt
+                    done_total += cnt
                 elif st in ("in_progress", "claimed", "active"):
                     ep_entry["active_count"] += cnt
+                    ep_entry["in_progress"] += cnt
+                    active_total += cnt
+                elif st == "blocked":
+                    blocked_total += cnt
+                else:
+                    todo_total += cnt
+
+            for ep_entry in epics_map.values():
+                if ep_entry["total"] > 0 and ep_entry["done"] >= ep_entry["total"]:
+                    ep_entry["status"] = "complete"
+                elif ep_entry["in_progress"] > 0 or ep_entry["done"] > 0:
+                    ep_entry["status"] = "in_progress"
+                else:
+                    ep_entry["status"] = "todo"
+
             ev_row = store._state_db.run_read(
                 lambda conn: conn.execute(
                     f"SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM card_events WHERE mount_id = ? AND {sc_sql}",
@@ -12906,7 +12963,144 @@ class _RepoContext:
             if ev_row:
                 event_count = int(ev_row[0] or 0)
                 max_event_seq = int(ev_row[1] or 0)
+
+            item_rows = store._state_db.run_read(
+                lambda conn: conn.execute(
+                    f"SELECT epic_id, card_id, card_uid, scope_id, status, owner, claim_epoch, "
+                    f"priority, stage, owns_paths_json, depends_on_json, meta_json, updated_at "
+                    f"FROM card_index WHERE mount_id = ? AND {sc_sql} "
+                    f"ORDER BY CASE "
+                    f"  WHEN status IN ('in_progress', 'claimed', 'active', 'blocked') THEN 0 "
+                    f"  WHEN status IN ('done', 'completed', 'moved', 'dropped') THEN 2 "
+                    f"  ELSE 1 END ASC, "
+                    f"updated_at DESC, epic_id ASC, card_id ASC LIMIT 200",
+                    (mid, *sc_params),
+                ).fetchall()
+            )
+            for r in item_rows:
+                ep_id = str(r[0] or "")
+                cid = str(r[1] or "")
+                st = str(r[4] or "todo").strip().lower()
+                owner = r[5]
+                stage_val = str(r[8] or "")
+                try:
+                    meta_obj = json.loads(str(r[11] or "{}"))
+                    if not isinstance(meta_obj, dict):
+                        meta_obj = {}
+                except (TypeError, ValueError):
+                    meta_obj = {}
+                ep_title_meta = str(meta_obj.get("epic_title") or "").strip()
+                if ep_title_meta and ep_id in epics_map and epics_map[ep_id]["title"] == ep_id:
+                    epics_map[ep_id]["title"] = ep_title_meta
+                title = str(meta_obj.get("title") or meta_obj.get("name") or cid).strip()
+                bounded_items.append(
+                    {
+                        "id": cid,
+                        "card_id": cid,
+                        "uid": str(r[2] or f"{ep_id}/{cid}"),
+                        "item_kind": "card",
+                        "epic": ep_id,
+                        "epic_id": ep_id,
+                        "epic_title": epics_map.get(ep_id, {}).get("title") or ep_id,
+                        "title": title,
+                        "scope_id": str(r[3] or ""),
+                        "status": st,
+                        "effective_status": st,
+                        "owner": owner,
+                        "claimed_by": owner,
+                        "claim_epoch": int(r[6] or 0),
+                        "priority": str(r[7] or ""),
+                        "stage": stage_val,
+                        "owns_paths": json.loads(str(r[9] or "[]")),
+                        "depends_on": json.loads(str(r[10] or "[]")),
+                        "updated_at": str(r[12] or ""),
+                    }
+                )
+
         epics_list = list(epics_map.values())
+        sentinels_list: list[dict[str, Any]] = []
+        if cns_sentinel is not None:
+            try:
+                raw_sents = cns_sentinel.list_sentinels(self.repo_root, viewer=eff_viewer)
+                if raw_sents:
+                    sentinels_list = list(
+                        streams.filter_sentinels_for_private(self.repo_root, raw_sents, viewer=eff_viewer)
+                    )
+            except Exception:  # noqa: BLE001
+                sentinels_list = []
+
+        human_waits_list: list[dict[str, Any]] = []
+        if cns_human_wait is not None:
+            try:
+                raw_waits = cns_human_wait.list_active_human_waits(self.repo_root, viewer=eff_viewer)
+                if eff_exclude_private and raw_waits:
+                    priv_scope = streams.collect_private_board_scope(self.repo_root)
+                    priv_epics_cf = {str(e).strip().casefold() for e in (priv_scope.get("priv_epic_names") or ()) if str(e).strip()}
+                    priv_uids_cf = {str(u).strip().casefold() for u in (priv_scope.get("priv_card_uids") or ()) if str(u).strip()}
+                    priv_cids_cf = {str(c).strip().casefold() for c in (priv_scope.get("priv_card_ids") or ()) if str(c).strip()}
+                    for row in raw_waits:
+                        if not isinstance(row, dict):
+                            continue
+                        w_epic = str(row.get("epic_id") or "").strip()
+                        w_card = str(row.get("card_id") or "").strip()
+                        if (
+                            w_epic.casefold() in priv_epics_cf
+                            or f"{w_epic}/{w_card}".casefold() in priv_uids_cf
+                            or w_card.casefold() in priv_cids_cf
+                        ):
+                            continue
+                        human_waits_list.append(row)
+                else:
+                    human_waits_list = [r for r in (raw_waits or []) if isinstance(r, dict)]
+            except Exception:  # noqa: BLE001
+                human_waits_list = []
+
+        owner_inbox: list[dict[str, Any]] = []
+        for hw in human_waits_list[:25]:
+            owner_inbox.append(
+                {
+                    "kind": "human_wait",
+                    "epic_id": str(hw.get("epic_id") or ""),
+                    "card_id": str(hw.get("card_id") or ""),
+                    "uid": str(hw.get("uid") or f"{hw.get('epic_id') or ''}/{hw.get('card_id') or ''}".strip("/")),
+                    "title": str(hw.get("question") or hw.get("reason") or hw.get("card_id") or ""),
+                    "status": "waiting_human",
+                }
+            )
+        for it in bounded_items:
+            if len(owner_inbox) >= 50:
+                break
+            if it.get("status") in ("blocked", "waiting_human", "needs_human"):
+                owner_inbox.append(
+                    {
+                        "kind": "card",
+                        "epic_id": it["epic_id"],
+                        "card_id": it["card_id"],
+                        "uid": it["uid"],
+                        "title": it["title"],
+                        "status": it["status"],
+                        "updated_at": it["updated_at"],
+                    }
+                )
+
+        board_summary = {
+            "total_cards": total_cards,
+            "status_counts": status_counts,
+            "event_count": event_count,
+            "max_event_seq": max_event_seq,
+            "human_waits_count": len(human_waits_list),
+            "sentinels_count": len(sentinels_list),
+        }
+        meta_counts = {
+            "epics": len(epics_list),
+            "cards": total_cards,
+            "total_cards": total_cards,
+            "done": done_total,
+            "in_progress": active_total,
+            "blocked": blocked_total,
+            "todo": todo_total,
+            "events": event_count,
+        }
         return {
             "schema_version": 2,
             "progressive_tier": "overview",
@@ -12916,6 +13110,7 @@ class _RepoContext:
             "meta": {
                 "repo_id": self.repo_id,
                 "storage_mode": "git_indexed",
+                "counts": meta_counts,
                 "total_cards": total_cards,
                 "status_counts": status_counts,
                 "epic_count": len(epics_list),
@@ -12930,17 +13125,17 @@ class _RepoContext:
             "status_counts": status_counts,
             "total_cards": total_cards,
             "epics": epics_list,
-            "items": [],
+            "items": bounded_items,
             "decisions": [],
-            "owner_inbox": [],
+            "owner_inbox": owner_inbox,
             "dag": {"nodes": [], "edges": []},
             "knowledge": {"nodes": [], "edges": []},
             "audit": {"stale_evidence": [], "awaiting_owner": [], "overdue_ledger": [], "parse_errors": []},
             "telemetry": {},
             "proof_readiness": {},
-            "board": {},
-            "sentinels": [],
-            "human_waits": [],
+            "board": board_summary,
+            "sentinels": sentinels_list,
+            "human_waits": human_waits_list,
             "chronology_count": event_count,
         }
 
@@ -12950,6 +13145,7 @@ class _RepoContext:
         viewer: Any = None,
         epic: str | None = None,
         status: str | None = None,
+        stage: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
@@ -12982,6 +13178,14 @@ class _RepoContext:
             if status:
                 base_clauses.append("status = ?")
                 base_params.append(str(status).strip().lower())
+            if stage:
+                st_grp = str(stage).strip()
+                if st_grp.lower() == "general":
+                    base_clauses.append("(stage = ? OR stage = '')")
+                    base_params.append(st_grp)
+                else:
+                    base_clauses.append("stage = ?")
+                    base_params.append(st_grp)
             base_where = " AND ".join(base_clauses)
 
             page_clauses = list(base_clauses)
@@ -13001,30 +13205,48 @@ class _RepoContext:
             rows = store._state_db.run_read(
                 lambda conn: conn.execute(
                     f"SELECT epic_id, card_id, card_uid, scope_id, status, owner, claim_epoch, "
-                    f"priority, stage, owns_paths_json, depends_on_json, updated_at "
+                    f"priority, stage, owns_paths_json, depends_on_json, meta_json, updated_at "
                     f"FROM card_index WHERE {page_where} ORDER BY epic_id ASC, card_id ASC LIMIT ?",
                     (*page_params, eff_limit + 1),
                 ).fetchall()
             )
             has_more = len(rows) > eff_limit
             page_rows = rows[:eff_limit]
-            items = [
-                {
-                    "epic_id": str(r[0]),
-                    "card_id": str(r[1]),
-                    "uid": str(r[2]),
-                    "scope_id": str(r[3]),
-                    "status": str(r[4]),
-                    "owner": r[5],
-                    "claim_epoch": int(r[6] or 0),
-                    "priority": str(r[7] or ""),
-                    "stage": str(r[8] or ""),
-                    "owns_paths": json.loads(str(r[9] or "[]")),
-                    "depends_on": json.loads(str(r[10] or "[]")),
-                    "updated_at": str(r[11] or ""),
-                }
-                for r in page_rows
-            ]
+            items = []
+            for r in page_rows:
+                ep_val = str(r[0])
+                cid_val = str(r[1])
+                st_val = str(r[4])
+                own_val = r[5]
+                try:
+                    meta_obj = json.loads(str(r[11] or "{}"))
+                    if not isinstance(meta_obj, dict):
+                        meta_obj = {}
+                except (TypeError, ValueError):
+                    meta_obj = {}
+                title_val = str(meta_obj.get("title") or meta_obj.get("name") or "").strip()
+                items.append(
+                    {
+                        "id": cid_val,
+                        "card_id": cid_val,
+                        "epic": ep_val,
+                        "epic_id": ep_val,
+                        "uid": str(r[2]),
+                        "item_kind": "card",
+                        "title": title_val,
+                        "scope_id": str(r[3]),
+                        "status": st_val,
+                        "effective_status": st_val,
+                        "owner": own_val,
+                        "claimed_by": own_val,
+                        "claim_epoch": int(r[6] or 0),
+                        "priority": str(r[7] or ""),
+                        "stage": str(r[8] or ""),
+                        "owns_paths": json.loads(str(r[9] or "[]")),
+                        "depends_on": json.loads(str(r[10] or "[]")),
+                        "updated_at": str(r[12] or ""),
+                    }
+                )
             next_cursor = (
                 _encode_item_cursor(items[-1]["epic_id"], items[-1]["card_id"])
                 if (has_more and items)
@@ -13051,6 +13273,13 @@ class _RepoContext:
         if status:
             st_f = str(status).strip().lower()
             all_items = [it for it in all_items if str(it.get("status") or "").strip().lower() == st_f]
+        if stage:
+            stg_f = str(stage).strip()
+            all_items = [
+                it
+                for it in all_items
+                if str(it.get("squad") or it.get("stage") or "general").strip() == stg_f
+            ]
         all_items.sort(key=lambda it: (str(it.get("epic_id") or ""), str(it.get("id") or it.get("card_id") or "")))
         total = len(all_items)
         if cur_epic is not None and cur_card is not None:
@@ -18394,6 +18623,7 @@ def create_live_server(
                 req_clearance_hash = str(req_viewer.viewer_clearance_hash)
                 ep_filter = (qs.get("epic") or [""])[0].strip() or None
                 st_filter = (qs.get("status") or [""])[0].strip() or None
+                stage_filter = (qs.get("stage") or qs.get("group") or [""])[0].strip() or None
                 cursor_val = (qs.get("cursor") or [""])[0].strip() or None
                 try:
                     lim = max(1, min(int((qs.get("limit") or ["50"])[0]), 250))
@@ -18403,6 +18633,7 @@ def create_live_server(
                     viewer=req_viewer,
                     epic=ep_filter,
                     status=st_filter,
+                    stage=stage_filter,
                     cursor=cursor_val,
                     limit=lim,
                 )
@@ -18494,6 +18725,7 @@ def create_live_server(
                             cursor=cursor_param,
                             limit=lim,
                         )
+                        full_lc = _collect_cards_lifecycle_payload(ctx, exclude_private=req_excl, viewer=req_viewer)
                         lc_payload = {
                             "ok": True,
                             "source": "sqlite",
@@ -18502,10 +18734,10 @@ def create_live_server(
                             "limit": lim,
                             "next_cursor": lc_items["next_cursor"],
                             "has_more": lc_items["has_more"],
-                            "archived": [],
-                            "trashed": [],
-                            "archived_count": 0,
-                            "trashed_count": 0,
+                            "archived": list(full_lc.get("archived") or []),
+                            "trashed": list(full_lc.get("trashed") or []),
+                            "archived_count": int(full_lc.get("archived_count") or 0),
+                            "trashed_count": int(full_lc.get("trashed_count") or 0),
                             "visible_scopes": sorted(req_viewer.visible),
                             "viewer_clearance_hash": req_clearance_hash,
                         }
@@ -18728,7 +18960,13 @@ def create_live_server(
                     return
                 ep_f = (qs.get("epic") or [""])[0].strip() or None
                 sq_f = (qs.get("squad") or [""])[0].strip() or None
-                tier_f = (qs.get("tier") or [""])[0].strip() or None
+                tier_raw = (qs.get("tier") or [""])[0].strip() or None
+                if tier_raw is not None:
+                    _tier_aliases = {"global": "program", "epic": "domain"}
+                    tier_low = tier_raw.lower()
+                    tier_f: str | None = _tier_aliases.get(tier_low, tier_low)
+                else:
+                    tier_f = None
                 since_f = (qs.get("since") or [""])[0].strip() or None
                 scope_f = (qs.get("scope") or [""])[0].strip() or None
                 ch_f = (qs.get("channel") or [""])[0].strip() or None
@@ -18897,7 +19135,7 @@ def create_live_server(
                 resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
                 if resolved is None:
                     return
-                req_viewer, _req_excl = resolved
+                req_viewer, req_excl = resolved
                 mt_mod = _lazy_import_framework_module("cns_merge_train")
                 if mt_mod is None or not hasattr(mt_mod, "get_merge_train_status"):
                     self._send_json(
@@ -18910,15 +19148,101 @@ def create_live_server(
                     return
                 tier_f = (qs.get("tier") or ["main"])[0].strip() or "main"
                 try:
-                    mt_res = mt_mod.get_merge_train_status(ctx.repo_root, tier=tier_f)
+                    sig_mt = inspect.signature(mt_mod.get_merge_train_status)
+                    accepts_viewer = (
+                        "viewer" in sig_mt.parameters
+                        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_mt.parameters.values())
+                    )
+                except (TypeError, ValueError):
+                    accepts_viewer = False
+                try:
+                    if accepts_viewer:
+                        try:
+                            mt_res = mt_mod.get_merge_train_status(ctx.repo_root, tier=tier_f, viewer=req_viewer)
+                        except TypeError:
+                            mt_res = mt_mod.get_merge_train_status(ctx.repo_root, tier=tier_f)
+                    else:
+                        mt_res = mt_mod.get_merge_train_status(ctx.repo_root, tier=tier_f)
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": "invalid_tier", "message": str(exc)}, head_only=head_only, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                     return
+
+                def _mt_path_allowed(rel_p: str) -> bool:
+                    clean_p = str(rel_p or "").strip()
+                    if not clean_p:
+                        return False
+                    try:
+                        resolved_p = (ctx.repo_root / clean_p).resolve()
+                        if not resolved_p.is_relative_to(ctx.repo_root.resolve()):
+                            return False
+                        return not _is_path_in_private_scope(ctx, resolved_p, viewer=req_viewer)
+                    except Exception:  # noqa: BLE001 — fail closed on privacy checks
+                        return False
+
+                def _mt_entry_visible(entry: Any) -> bool:
+                    if not isinstance(entry, dict):
+                        return False
+                    sc_val = str(entry.get("scope_id") or "").strip()
+                    if sc_val and not req_viewer.can_see(sc_val):
+                        return False
+                    ep_val = str(entry.get("epic") or entry.get("epic_id") or "").strip()
+                    cid_val = str(entry.get("card_id") or entry.get("id") or "").strip()
+                    if ep_val or cid_val:
+                        try:
+                            if _card_access_forbidden_reason(
+                                ctx,
+                                ep_val,
+                                cid_val,
+                                exclude_private=req_excl,
+                                viewer=req_viewer,
+                            ):
+                                return False
+                        except Exception:  # noqa: BLE001 — fail closed
+                            return False
+                    return True
+
+                def _filter_mt_entries(raw_entries: Any) -> tuple[list[dict[str, Any]], bool]:
+                    if not isinstance(raw_entries, list):
+                        return [], False
+                    out: list[dict[str, Any]] = []
+                    dropped = False
+                    for ent in raw_entries:
+                        if not _mt_entry_visible(ent):
+                            dropped = True
+                            continue
+                        cleaned = dict(ent)
+                        if isinstance(cleaned.get("conflicted_paths"), list):
+                            cleaned["conflicted_paths"] = [
+                                p for p in cleaned["conflicted_paths"] if _mt_path_allowed(str(p))
+                            ]
+                        out.append(cleaned)
+                    return out, dropped
+
+                filtered_mt = dict(mt_res) if isinstance(mt_res, dict) else {}
+                if "queue" in filtered_mt:
+                    q_out, _ = _filter_mt_entries(filtered_mt.get("queue"))
+                    filtered_mt["queue"] = q_out
+                    filtered_mt["queue_length"] = len(q_out)
+                if "landed" in filtered_mt:
+                    l_out, l_drop = _filter_mt_entries(filtered_mt.get("landed"))
+                    filtered_mt["landed"] = l_out
+                    if l_drop:
+                        filtered_mt["landed_count"] = len(l_out)
+                if "bounced" in filtered_mt:
+                    b_out, b_drop = _filter_mt_entries(filtered_mt.get("bounced"))
+                    filtered_mt["bounced"] = b_out
+                    if b_drop:
+                        filtered_mt["bounced_count"] = len(b_out)
+                if isinstance(filtered_mt.get("conflicted_paths"), list):
+                    filtered_mt["conflicted_paths"] = [
+                        p for p in filtered_mt["conflicted_paths"] if _mt_path_allowed(str(p))
+                    ]
+
                 self._send_json(
                     200,
                     {
                         "ok": True,
-                        **mt_res,
+                        **filtered_mt,
                         "visible_scopes": sorted(req_viewer.visible),
                         "viewer_clearance_hash": req_viewer.viewer_clearance_hash,
                     },
@@ -24342,8 +24666,19 @@ def create_live_server(
                     self._send_json(400, {"ok": False, "error": "invalid_request", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                     return
                 except Exception as exc:
-                    if getattr(exc, "status_code", None) == 409 or "CasConflict" in exc.__class__.__name__:
+                    sc_exc = getattr(exc, "status_code", None)
+                    ename = exc.__class__.__name__
+                    if sc_exc == 403 or "Permission" in ename:
+                        self._send_json(403, {"ok": False, "error": "forbidden_scope", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    if sc_exc == 404 or "NotFound" in ename:
+                        self._send_json(404, {"ok": False, "error": "fact_not_found", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    if sc_exc == 409 or "CasConflict" in ename or "LeaseConflict" in ename:
                         self._send_json(409, {"ok": False, "error": "cortex_cas_conflict", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    if sc_exc == 400 or ename in ("CortexError",):
+                        self._send_json(400, {"ok": False, "error": "invalid_request", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                         return
                     raise
                 ctx.invalidate_cache()
@@ -24416,8 +24751,19 @@ def create_live_server(
                     self._send_json(400, {"ok": False, "error": "invalid_request", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                     return
                 except Exception as exc:
-                    if getattr(exc, "status_code", None) == 409 or "CasConflict" in exc.__class__.__name__:
+                    sc_exc = getattr(exc, "status_code", None)
+                    ename = exc.__class__.__name__
+                    if sc_exc == 403 or "Permission" in ename:
+                        self._send_json(403, {"ok": False, "error": "forbidden_scope", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    if sc_exc == 404 or "NotFound" in ename:
+                        self._send_json(404, {"ok": False, "error": "lease_not_found", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    if sc_exc == 409 or "CasConflict" in ename or "LeaseConflict" in ename:
                         self._send_json(409, {"ok": False, "error": "cortex_cas_conflict", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    if sc_exc == 400 or ename in ("CortexError",):
+                        self._send_json(400, {"ok": False, "error": "invalid_request", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                         return
                     raise
                 ctx.invalidate_cache()
@@ -24481,16 +24827,27 @@ def create_live_server(
                     except (TypeError, ValueError):
                         self._send_json(400, {"ok": False, "error": "invalid_batch_cap"}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                         return
+                mt_tier = str(body.get("tier") or "main").strip() or "main"
                 try:
-                    mt_res = mt_mod.control_merge_train(
-                        ctx.repo_root,
-                        action=str(body.get("action") or ""),
-                        expected_epoch=exp_epoch,
-                        actor=actor_handle_mt,
-                        branch=str(body.get("branch") or "").strip() or None,
-                        batch_cap=batch_cap,
-                        reason=str(body.get("reason") or ""),
+                    sig_mtc = inspect.signature(mt_mod.control_merge_train)
+                    mtc_has_tier = (
+                        "tier" in sig_mtc.parameters
+                        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_mtc.parameters.values())
                     )
+                except (TypeError, ValueError):
+                    mtc_has_tier = False
+                mtc_kwargs: dict[str, Any] = {
+                    "action": str(body.get("action") or ""),
+                    "expected_epoch": exp_epoch,
+                    "actor": actor_handle_mt,
+                    "branch": str(body.get("branch") or "").strip() or None,
+                    "batch_cap": batch_cap,
+                    "reason": str(body.get("reason") or ""),
+                }
+                if mtc_has_tier:
+                    mtc_kwargs["tier"] = mt_tier
+                try:
+                    mt_res = mt_mod.control_merge_train(ctx.repo_root, **mtc_kwargs)
                 except PermissionError as exc:
                     self._send_json(403, {"ok": False, "error": "forbidden_actor", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                     return
@@ -24498,8 +24855,19 @@ def create_live_server(
                     self._send_json(400, {"ok": False, "error": "invalid_merge_train_control", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                     return
                 except Exception as exc:
-                    if getattr(exc, "status_code", None) == 409 or "Cas" in exc.__class__.__name__:
+                    sc_exc = getattr(exc, "status_code", None)
+                    ename = exc.__class__.__name__
+                    if sc_exc == 403 or "Permission" in ename:
+                        self._send_json(403, {"ok": False, "error": "forbidden_actor", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    if sc_exc == 404 or "NotFound" in ename:
+                        self._send_json(404, {"ok": False, "error": "merge_train_not_found", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    if sc_exc == 409 or "Cas" in ename:
                         self._send_json(409, {"ok": False, "error": "merge_train_cas_conflict", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    if sc_exc == 400 or ename == "MergeTrainError":
+                        self._send_json(400, {"ok": False, "error": "invalid_merge_train_control", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                         return
                     raise
                 ctx.invalidate_cache()
