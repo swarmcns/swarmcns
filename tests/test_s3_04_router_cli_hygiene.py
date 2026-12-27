@@ -272,3 +272,9 @@ def test_assistant_omits_phantom_lens_yaml_and_answers_new_topics(tmp_path: Path
     assert "--undo" not in rel["reply"]
     assert "cns storage relocate <EPIC> --to-mount <id>" in rel["reply"]
     assert "cns pod drain <pod-id> --to-pod default --apply" in rel["reply"]
+
+
+def test_hebbian_graph_error_does_not_infinite_loop_loading() -> None:
+    app_js = (FRAMEWORK / "site_assets" / "app.js").read_text(encoding="utf-8")
+    assert "!state.hebbianLoading && !state.hebbianError" in app_js
+    assert "hebErrorRetryBtn" in app_js

@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.13.0 — 2026-12-27
+
+### Added
+- **Mission Lenses, Dashboard View Plugins & Epistemic Marks (`framework/cns_frontier.py`, `cns_lens_plugins.py`, `cns_site_assets/cns-lens-widget.js`, `lens_lean.js`, `lens_exp_dialectic.js`, Handbook `#53`):**
+  - Added the **Solution Frontier Engine** (`cns frontier status|emit|export`, `GET /api/frontier`, `GET /api/lens/<name>`, `cns_frontier_status` MCP tool #91) with auto-activated **Delivery**, **Lean 4**, **Experiments**, **Dialectical Reasoning**, and **Custom** Mission Lenses, Epistemic Marks (`kernel`, `roundtrip`, `agreement`, `claim`), and zero-DOM-sink `<cns-lens-widget>` visualization.
+  - Added hyperscale 17M-line windowed rendering (`window_size`, `depth_filter`, `search`, pan/zoom/scroll, multi-node live pulsing, clickable Gap Ledger) and a top-bar UI cleanup consolidating Auto-Refresh & Refresh while removing the redundant header chat button.
+  - Added safe Dashboard View Plugins (`register_dashboard_tabs()`, Tier-1 Declarative JSON + Tier-2 Sandboxed Iframe clamped `public`-only by default) backed by `LensPluginGateMatrix.lean` (`#101`) and public Hub Mission Lens export (`cns frontier export --format hub-lens`, paired with `cns_hub.py` + `actions/cns-hub-report/`).
+- **Blind Review, Default-Deny Action Policy, Single-Use Approvals & Zero-Secret Gateway (`framework/cns_blind_review.py`, `cns_action_policy.py`, `cns_cred_gateway.py`, `cns_lane_check.py`, Handbook `#54`):**
+  - Added deterministic reasoning-stripped blind review packets (`cns review-packet --blind`, strictly RAM-only on `allow_plaintext_disk_index: false` mounts), cross-vendor round-trip verification (`cns verify-roundtrip`), and `cns release --blind-review`.
+  - Added default-deny `cns/action_policy.yaml` evaluation with single-use `flock`-atomic human approval tokens (`cns approve-action`), Dashboard **Audit & Rules → Pending Action Approvals** UI, loopback credential-isolated OpenAPI/tool gateway (`cns openapi proxy`, secrets confined to `0o600 .cns-local/vault/`), volunteer lane isolation (`cns lane-check`), and plugin extension hooks (`register_action_policy_hooks`, `register_credential_custody_hooks`).
+  - Verified with 3 Lean 4 gates (`ActionPolicyGateMatrix` `#102`, `SingleUseApprovalGateMatrix` `#103`, `CredentialGatewayGateMatrix` `#104`) and 19th TLA+ model `CnsSingleUseApproval.tla` (`40/40` TLC configs PASS).
+- **A2A Protocol Bridge, Multi-Lab Composition, Observational Memory & 9 Framework Adapters (`framework/cns_a2a.py`, `cns_models.py`, `cns_recall.py`, `examples/integrations/`, Handbook `#55`):**
+  - Added zero-dependency loopback-first A2A JSON-RPC 2.0 bridge (`cns a2a serve|tokens`, `GET /.well-known/agent.json`, scope-bound bearer tokens, `A2aProfileGateMatrix.lean` `#105`).
+  - Added cross-lab multi-model composition (`cns models --compose`, per-scope `local_only`/`zdr_only` egress filtering, distinct open-weights vendor families, Gemini 4 & reasoning-model catalog support), per-scope observational memory consolidation (`cns recall --consolidate`, respecting `allow_plaintext_disk_index: false`), Dashboard **Settings → A2A & Model Composition**, and 5 new zero-dep framework adapters (`Agno`, `Mastra TS`, `AWS Strands`, `Microsoft Agent Framework v1.0`, `Swarms / Dify` — 9 total).
+- **Safe Authoritative Mount Relocation, `ProjectionSinkProvider` v1.2, Purpose Setup Wizard & Hyperscale Pod Automation (`framework/cns_storage_relocate.py`, `cns_purpose_wizard.py`, `cns_pods.py`):**
+  - Added fail-closed 4-phase `cns storage relocate <EPIC> --to-mount <id> [--dry-run | --apply] [--archive-source]` across `git_plain`, `companion_git`, `sqlite_local`, and plugin mounts (100% SHA-256 parity, reversible tombstones, `MountRelocationGateMatrix.lean` `#106`), plus neutral read-only `ProjectionSinkProvider` (`register_projection_sinks`, `EXTENSION_API_VERSION = "1.2"`).
+  - Added interactive Purpose-Driven Onboarding (`cns init --purpose/--wizard` + Dashboard **Settings → General → Repository Purpose**), full Hyperscale Pod Lifecycle Automation (`cns pod plan|bootstrap|doctor|drain|rebalance`, `PodLifecycleGateMatrix.lean` `#107`, Dashboard **Settings → General → Scaling & Hyperscale Pods**), and **Adversarial Critic-Synthesizer** (`arXiv:2612.11008`) integration across breakthrough/crucible/panel workflows.
+- **Expanded Formal Verification, Localization & Wrong-Repo Stop Guard:**
+  - Reached **`107` Lean 4 proof modules** (`912` public / `194` private / `1,106` total theorems, `0 sorry`, `0 axiom`), **`19` TLA+ models** (`40/40` TLC configs), **`91` MCP tools**, **`55` operational handbooks**, and **`3,589` Dashboard UI keys × `14` locales + RTL**, plus upstream **Wrong-Repo & Wrong-Chat/Epic Stop Guard** in `instructions/CNS_AGENT_RULES.md`, Antigravity rules, and `cns-workflow/SKILL.md`.
+
+### Fixed
+- **Integrated Pre-Push Deep Security & Bound-Mount Seam Hardening:** Clamped `cns_hub.py` manifests/telemetry unconditionally to `ViewerContext.static_export()`, threaded explicit policy-bounded `ViewerContext` across `cns_cloud_brief.py`/`cns_cloud.py`/`cns_worktree_race.py`/`cns_merge_train.py`, resolved authoritative target scopes across `.cns-local/streams/*` and omitted-`epic` tool calls, routed post-relocation `new`/`claim`/`comment`/`verify`/`release`/Skeptic QA/stale-evidence/blind-review receipts cleanly through bound mounts, preserved `public` visibility on `.cns-local/pods/*` and empty spare pods, lazy-guarded CLI startup (`~45ms` Tier 0), calibrated `cns_sim_scale.py` against CI runner GC jitter, and scrubbed 30 legacy `eos` UI strings.
+
 ## 2.12.0 — 2026-12-27
 
 ### Added

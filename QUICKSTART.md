@@ -1,4 +1,4 @@
-# SwarmCNS™ Quick Start (2 Minutes — `v2.12.0`)
+# SwarmCNS™ Quick Start (2 Minutes — `v2.13.0`)
 
 > [!TIP]
 > **🌐 Front-Door Languages (8):** 🇺🇸 **English** · 🇨🇳 [简体中文](docs/i18n/QUICKSTART.zh-CN.md) · 🇯🇵 [日本語](docs/i18n/QUICKSTART.ja.md) · 🇰🇷 [한국어](docs/i18n/QUICKSTART.ko.md) · 🇪🇸 [Español](docs/i18n/QUICKSTART.es.md) · 🇧🇷 [Português](docs/i18n/QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](docs/i18n/QUICKSTART.de.md) · 🇫🇷 [Français](docs/i18n/QUICKSTART.fr.md)
@@ -8,7 +8,7 @@
 > **SwarmCNS (CNS) is the Central Nervous System for AI agent swarms — like a CMS, for agents.**
 > **Say *"card this in your CNS"* or run `cns` / `scns` / `swarmcns` (`cns ui` launches the live Dashboard) across any IDE or chat.**
 
-**Supercharge the AI coding agents you already pay for in under two minutes — with zero cloud server, zero database, and zero mandatory API keys.** Your coding models and IDEs are the **brains**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) connects them in plain Git files inside your repository, giving isolated agents across chats, IDEs, cloud sandboxes, and machines shared memory, `$0` local reflexes, collision-proof coordination, and safety homeostasis — scaling progressively from `1` to `10,000+` agents with zero artificial caps. **Thin-Repo by default (`<80` lines, zero vendored Python) — start with `cns init` (or pass `--vendor` for air-gapped repos), join from a second laptop via consent-first zero-diff `cns join`, and add Cross-Model Verification (`Writer != Auditor`), Tier 1/2 scaling (`cns scale` / `federated_refs`), personas, teams, composable workflows, panels, gates, and model routing only when you opt in.** This guide is for both first-time evaluators trying the bundled showcase and engineers setting up any of SwarmCNS's workflows (see [CHANGELOG.md](CHANGELOG.md#2120--2026-12-27) for `v2.12.0` release notes, the [Hyperscale Swarms Handbook](docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md), [SwarmCNS Hub](https://hub.swarmcns.ai) & the [SwarmCNS Hub Handbook](docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md), and the [Worktree Race & Herdr Handbook](docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md)).
+**Supercharge the AI coding agents you already pay for in under two minutes — with zero cloud server, zero database, and zero mandatory API keys.** Your coding models and IDEs are the **brains**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) connects them in plain Git files inside your repository, giving isolated agents across chats, IDEs, cloud sandboxes, and machines shared memory, `$0` local reflexes, collision-proof coordination, and safety homeostasis — scaling progressively from `1` to `10,000+` agents with zero artificial caps. **Thin-Repo by default (`<80` lines, zero vendored Python) — start with `cns init` (or pass `--vendor` for air-gapped repos), join from a second laptop via consent-first zero-diff `cns join`, and add Cross-Model Verification (`Writer != Auditor`), Tier 1/2 scaling (`cns scale` / `federated_refs`), personas, teams, composable workflows, panels, gates, and model routing only when you opt in.** This guide is for both first-time evaluators trying the bundled showcase and engineers setting up any of SwarmCNS's workflows (see [CHANGELOG.md](CHANGELOG.md#2130--2026-12-27) for `v2.13.0` release notes, the [Mission Lenses & View Plugins Handbook](docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md), the [Blind Review & Action Policy Handbook](docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md), the [A2A & Universal Agent Interop Handbook](docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md), and the [Hyperscale Swarms Handbook](docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)).
 
 > **Prerequisite:** Your project must be a **Git repository** (`git init`) running **Python 3.10+** with `PyYAML` on macOS or Linux.
 >
@@ -31,13 +31,13 @@ Choose your comfort level — from a **100% reversible dry run** on an isolated 
 
 ### Zero-Risk Dry Run on Your Own Repo *(100% Reversible)*
 
-Clones your repo into an isolated sibling folder (`../<repo>-eos-trial`), wires the full working `cns/` runtime and repo-local agent rules inside that trial copy, launches the live Dashboard on *your* real codebase, and **never modifies your original repo, `main` branch, or global IDE files** (full playbook: **[instructions/DRY_RUN_PROMPT.md](instructions/DRY_RUN_PROMPT.md)**):
+Clones your repo into an isolated sibling folder (`../<repo>-cns-trial`), wires the full working `cns/` runtime and repo-local agent rules inside that trial copy, launches the live Dashboard on *your* real codebase, and **never modifies your original repo, `main` branch, or global IDE files** (full playbook: **[instructions/DRY_RUN_PROMPT.md](instructions/DRY_RUN_PROMPT.md)**):
 
 ```markdown
 Do a zero-risk, reversible SwarmCNS dry run on this repo by reading and following https://raw.githubusercontent.com/swarmcns/swarmcns/main/instructions/DRY_RUN_PROMPT.md (or `instructions/DRY_RUN_PROMPT.md` in my local SwarmCNS checkout).
 ```
 
-When you finish exploring, either promote the trial into your real repo in one step or delete `../<repo>-eos-trial` to leave zero trace.
+When you finish exploring, either promote the trial into your real repo in one step or delete `../<repo>-cns-trial` to leave zero trace.
 
 ### Install Into Your Repo *(New Repo, Existing Repo, or Upgrade)*
 
@@ -64,13 +64,14 @@ Every install copies the **full SwarmCNS runtime** (`cns/`), agent rules (`CNS_A
 | Domain modules (`--with-module <name>`) | Repeatable opt-in modules: `autopilot`, `experiments`, `github_bridge`, `lean`, `ops`, `releases`, `theory`, `trackers` | Specialized Autopilot dispatch, research, GitHub Issues/PR sync, Jira/Linear/Trello/Notion/CRM/Sentry/CI working sets, proof, release, or ops workflows |
 | Global Trusted CLI (`scripts/install_global.py`) | Read-only `~/.cns/trusted/` + `~/.cns/bin/cns` launcher | Multi-Repo Portfolio mode & zero-trust verification of external repos |
 | PyPI CLI Package (`pip install swarmcns`) | Standalone `cns` and `cns-mcp` (defaulting to compact `core` 20-tool profile; pass `--profile cos` or `full`) commands on `PATH` with zero-trust import isolation | Instant CLI, MCP server (`uvx` / `cns-mcp`), `$0` `cns sim-lab`, and Hermes / MCP Registry clients |
-| IDE Plugin Bundle (`scripts/install_plugin.py`) | Antigravity plugin (`~/.gemini/config/plugins/cns/`), native zero-dep OpenCode TS hooks (`plugins/cns.ts`), or Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp snippets (`--target all --upgrade` refreshes installed IDEs) | 1-command MCP (`cos` `88` tools / `core` `20` tools), lifecycle card-guard & live board hooks (Antigravity, Claude Code, OpenCode), `17` native `/cns*` slash commands + `18` skills & lean pointer rule |
+| IDE Plugin Bundle (`scripts/install_plugin.py`) | Antigravity plugin (`~/.gemini/config/plugins/cns/`), native zero-dep OpenCode TS hooks (`plugins/cns.ts`), or Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp snippets (`--target all --upgrade` refreshes installed IDEs) | 1-command MCP (`cos` `89` tools / `core` `20` tools / `full` `91` tools), lifecycle card-guard & live board hooks (Antigravity, Claude Code, OpenCode), `17` native `/cns*` slash commands + `18` skills & lean pointer rule |
 
 ```sh
-# 1. Default Thin-Repo init (<80 lines, zero vendored Python, automatic refs/cns/* sync)
+# 1. Default Thin-Repo init (<80 lines, zero vendored Python; add --purpose or --wizard to tailor modules & lenses)
 pip install swarmcns
 cns init --dry-run
 cns init --repo .
+cns init --purpose coding,lean --dry-run
 
 # 2. Create your first epic and card (starter epic is opt-in via --with-starter on Thin Repos)
 cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "Core App"
@@ -354,7 +355,7 @@ python3 framework/epic.py personas catalog
 python3 framework/epic.py methodology list --json
 
 # 2. Spin up a disposable multi-IDE Collision Lab, 6-process Metaswarm simulator, $0.00 3-tier cns sim-scale (100 -> 1,000 -> 10,000 + chaos), or Advanced Test Lab
-python3 examples/collision-lab/create_lab.py --output /tmp/eos-collision-lab
+python3 examples/collision-lab/create_lab.py --output /tmp/cns-collision-lab
 python3 examples/collision-lab/metaswarm_sim.py --coordinators 6 --rounds 30 --json
 python3 examples/advanced-test-lab/run_lab.py --bench all --mode deterministic --json
 cns sim-scale --tier all --chaos --seed 42
@@ -386,7 +387,7 @@ python3 framework/epic.py panel formats --json
 python3 framework/epic.py workflow list
 ```
 
-**Next steps:** Browse the [FAQ](docs/FAQ.md) (`119` Q&A), explore the [52 Operational Handbooks](docs/handbooks/README.md) (including [Hyperscale Swarms & Self-Hosting Scaling](docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md), [SwarmCNS Hub & Swarm Duels](docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md), [Worktree Race Mode & Herdr](docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md), [Thin-Repo & Swarm Join](docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md), [Storage-Agnostic Substrate SPI](docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md), [Upstream Drift Radar & Auto-Maintenance](docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md), [External Bots & Automated Streams](docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md), [Workflows, Teams, Personas & Dialectical Panels](docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md), [Quality Gates, Remote Leases & Contributor Fork Mode](docs/handbooks/QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md), [Breakthrough Discovery & Dialectical Panels](docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md), [Model Routing & API Keys](docs/handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md), [Autonomous Project Lifecycle](docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md), [Community & Support Control Plane](docs/handbooks/COMMUNITY_SUPPORT_CONTROL_PLANE_HANDBOOK.md), [Background Services & Auto-Start](docs/handbooks/BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md), [Git-Native Knowledge Factory](docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md), [Inbox Triage & Email Bridge](docs/handbooks/INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md), [Hot-Path Profiling & Speedup](docs/handbooks/HOT_PATH_PROFILING_AND_SPEEDUP_HANDBOOK.md), [Rigorous Design (`/cns-design`)](docs/handbooks/RIGOROUS_DESIGN_METHODOLOGY_HANDBOOK.md), [SRE & Incident Ops](docs/handbooks/SRE_AND_INCIDENT_OPS_HANDBOOK.md), [Autopilot, Reflexes, Skills & ACP](docs/handbooks/AUTOPILOT_REFLEX_AND_ACP_HANDBOOK.md), [Hybrid Recall, `wake_on:` Triggers, Bake-Offs & Sim-Lab](docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md), [PR Proof Packets & Trust](docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md), [Cross-Model Verification & Skeptic](docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md), [Worktree & `cns rewind`](docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md), [Terminal Control Room & FinOps](docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md), [Power Workflows (`v1.5.0`)](docs/handbooks/POWER_WORKFLOWS_HANDBOOK.md), [Tracker & CRM Bridge](docs/handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md), [CRM & Business Operations](docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md), and [Autonomous Bot Fleet & Company Ops](docs/handbooks/AUTONOMOUS_BOT_FLEET_COMPANY_OPS_HANDBOOK.md)), or review [Agent Terminal Permissions](docs/AGENT_PERMISSIONS.md), the [Security Model](SECURITY.md) (private support: `support@swarmcns.ai`), and [Architecture Guide](docs/ARCHITECTURE.md). Dashboard UI ships **`3,168` keys × `14` locales** (including Arabic & Hebrew RTL). Optionally opt into `cns upstream init` (default OFF) to watch external CLIs, MCP specs, and SDK adapters without noise.
+**Next steps:** Browse the [FAQ](docs/FAQ.md) (`119` Q&A), explore the [55 Operational Handbooks](docs/handbooks/README.md) (including [Mission Lenses & View Plugins](docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md), [Blind Review & Action Policy](docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md), [A2A & Universal Agent Interop](docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md), [Hyperscale Swarms & Self-Hosting Scaling](docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md), [SwarmCNS Hub & Swarm Duels](docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md), [Worktree Race Mode & Herdr](docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md), [Thin-Repo & Swarm Join](docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md), [Storage-Agnostic Substrate SPI](docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md), [Upstream Drift Radar & Auto-Maintenance](docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md), [External Bots & Automated Streams](docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md), [Workflows, Teams, Personas & Dialectical Panels](docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md), [Quality Gates, Remote Leases & Contributor Fork Mode](docs/handbooks/QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md), [Breakthrough Discovery & Dialectical Panels](docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md), [Model Routing & API Keys](docs/handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md), [Autonomous Project Lifecycle](docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md), [Community & Support Control Plane](docs/handbooks/COMMUNITY_SUPPORT_CONTROL_PLANE_HANDBOOK.md), [Background Services & Auto-Start](docs/handbooks/BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md), [Git-Native Knowledge Factory](docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md), [Inbox Triage & Email Bridge](docs/handbooks/INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md), [Hot-Path Profiling & Speedup](docs/handbooks/HOT_PATH_PROFILING_AND_SPEEDUP_HANDBOOK.md), [Rigorous Design (`/cns-design`)](docs/handbooks/RIGOROUS_DESIGN_METHODOLOGY_HANDBOOK.md), [SRE & Incident Ops](docs/handbooks/SRE_AND_INCIDENT_OPS_HANDBOOK.md), [Autopilot, Reflexes, Skills & ACP](docs/handbooks/AUTOPILOT_REFLEX_AND_ACP_HANDBOOK.md), [Hybrid Recall, `wake_on:` Triggers, Bake-Offs & Sim-Lab](docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md), [PR Proof Packets & Trust](docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md), [Cross-Model Verification & Skeptic](docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md), [Worktree & `cns rewind`](docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md), [Terminal Control Room & FinOps](docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md), [Power Workflows (`v1.5.0`)](docs/handbooks/POWER_WORKFLOWS_HANDBOOK.md), [Tracker & CRM Bridge](docs/handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md), [CRM & Business Operations](docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md), and [Autonomous Bot Fleet & Company Ops](docs/handbooks/AUTONOMOUS_BOT_FLEET_COMPANY_OPS_HANDBOOK.md)), or review [Agent Terminal Permissions](docs/AGENT_PERMISSIONS.md), the [Security Model](SECURITY.md) (private support: `support@swarmcns.ai`), and [Architecture Guide](docs/ARCHITECTURE.md). Dashboard UI ships **`3,589` keys × `14` locales** (including Arabic & Hebrew RTL). Optionally opt into `cns upstream init` (default OFF) to watch external CLIs, MCP specs, and SDK adapters without noise.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -661,6 +662,14 @@ python3 cns/epic.py showcase build --epic specs/EPIC_001_APP --images-dir docs/i
 python3 cns/epic.py upstream init --dry-run
 python3 cns/epic.py upstream status --json
 python3 cns/epic.py upstream check --dry-run --json
+
+# Mission Lenses, Blind Review, Action Policy, A2A Bridge, Multi-Lab Composition, Relocation & Pods (v2.13.0)
+cns frontier status --gaps
+cns approve-action --list
+cns lane-check --json
+cns models --compose --json
+cns storage relocate EPIC_001_APP --to-mount pod-1 --dry-run
+cns pod plan --agents 1500
 ```
 
 [↑ Back to Top](#table-of-contents)

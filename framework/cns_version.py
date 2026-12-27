@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-CNS_VERSION = "2.12.0"
+CNS_VERSION = "2.13.0"
 EOS_VERSION = CNS_VERSION
 
 CNS_WHATS_NEW: dict[str, Any] = {
     "version": CNS_VERSION,
-    "headline": "Hyperscale Swarms (1 -> 10,000+ Agents), Cross-Pod Shared Cortex, Speculative Merge Trains & Live Progress Map",
+    "headline": "Mission Lenses, Blind Review & Action Policy, A2A Interop, Safe Mount Relocation, Purpose Wizard & Hyperscale Pod Automation",
     "highlights": [
-        "Three-tier scaling architecture keeping Tier 0 (git_plain, 1-20 agents) zero-overhead while unlocking Tier 1 (git_indexed, 20-1,000 agents via O_APPEND card shards, pooled 3-DB WAL, Segment Radix Trie leases, Shared Cortex blackboard, and O(log B) speculative cns merge-train) and Tier 2 (federated_refs, 1,000-10,000+ multi-pod reftable mirrors, distributed lease/board/Cortex delta sync, and tiered Squad -> Area -> main merge trains) with open SPIs and zero artificial agent caps.",
-        "Verified at $0.00 end-to-end: cns sim-scale (100 OS procs / 1,000 virtual / 10,000 slope + 4/4 chaos), 100 Lean 4 proof modules (834 public / 1,028 total theorems, 0 sorry), 18 TLA+ models (38/38 TLC configs incl. IndInv), live 3-container Git 2.47.3 reftable Docker E2E, and SwarmCNS Hub v1.2.0 64-PR Merkle batch heats (128x fewer GitHub API calls), 2-of-3 federated quorum, and configurable $200/mo spend guardrails.",
-        "Hyperscale Human Dashboard UX (3,168 keys x 14 locales + RTL): rebuilt Live Progress Map with dual-wave live pulsing, single-click Open Epics & click-to-focus zoom, Exception-First Triage, Virtualized Kanban, Multi-Pod Fleet Heatmap, and Core Runtime & Scale Admin controls.",
+        "Mission Lenses & Dashboard View Plugins (cns frontier + Mission tab): live Frontier Strip, Import-Depth Scrubber, hyperscale 17M-line windowed Proof-Search Tree, Experiments/Dialectical views, Epistemic Marks, zero-DOM-sink cns-lens-widget.js, and Sandbox-isolated Tier-1/Tier-2 view plugins (register_dashboard_tabs).",
+        "Blind Review, Default-Deny Action Policy & Zero-Secret Gateway: reasoning-stripped cns review-packet --blind, cross-vendor cns verify-roundtrip, single-use flock-atomic cns approve-action tokens, loopback credential-isolated cns openapi proxy, volunteer lane caps (cns lane-check), and Dashboard Pending Action Approvals.",
+        "A2A Protocol Bridge, Multi-Lab Composition, Safe Mount Relocation, Purpose Wizard & Hyperscale Pod Automation: loopback cns a2a serve, cross-lab cns models --compose, per-scope cns recall --consolidate, 9 zero-dep framework adapters, cns storage relocate + ProjectionSinkProvider v1.2, cns init --purpose/--wizard, cns pod plan|bootstrap|doctor|drain|rebalance, Adversarial Critic-Synthesizer (arXiv:2612.11008), 107 Lean 4 modules (912 public theorems), 19 TLA+ models (40/40 configs), 91 MCP tools, 55 handbooks, and 3,589 UI keys x 14 locales + RTL.",
     ],
     "release_url": f"https://github.com/swarmcns/swarmcns/releases/tag/v{CNS_VERSION}",
 }

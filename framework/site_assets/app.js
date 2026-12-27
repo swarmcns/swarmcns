@@ -21724,6 +21724,7 @@ cns board search "SummaryRecord"</code></pre>
     }
     state.hebbianLoading = true;
     state.hebbianError = "";
+    state.hebbianRepo = activeRepo;
     if (state.tab === "graphs" && state.graphsMode === "hebbian") {
       const host = document.getElementById("graphsContentHost");
       if (host) renderHebbianGraph(host, { skipFetch: true });
@@ -22500,7 +22501,10 @@ cns board search "SummaryRecord"</code></pre>
     }
 
     const activeRepo = getActiveRepoId();
-    if (!options.skipFetch && (!state.hebbianData || state.hebbianRepo !== activeRepo) && !state.hebbianLoading) {
+    if (state.hebbianRepo && state.hebbianRepo !== activeRepo) {
+      state.hebbianError = "";
+    }
+    if (!options.skipFetch && (!state.hebbianData || state.hebbianRepo !== activeRepo) && !state.hebbianLoading && !state.hebbianError) {
       fetchHebbianGraph(false);
       return;
     }
@@ -22509,7 +22513,13 @@ cns board search "SummaryRecord"</code></pre>
       return;
     }
     if (state.hebbianError) {
-      el.innerHTML = `<div class="panel"><div class="dirty-diff-banner is-danger">${esc(state.hebbianError)}</div></div>`;
+      el.innerHTML = `<div class="panel"><div class="dirty-diff-banner is-danger" style="display:flex;align-items:center;justify-content:space-between;gap:12px;"><span>${esc(state.hebbianError)}</span><button type="button" class="btn btn-sm" id="hebErrorRetryBtn">${esc(t("graphs.hebbian_refresh_btn"))}</button></div></div>`;
+      const retryBtn = document.getElementById("hebErrorRetryBtn");
+      if (retryBtn) {
+        retryBtn.addEventListener("click", () => {
+          fetchHebbianGraph(true);
+        });
+      }
       return;
     }
 
