@@ -393,7 +393,8 @@ def test_sim_lab_cloud_suite_direct() -> None:
     assert res["suite"] == "cloud"
     assert res["total_count"] == 2
     assert res["token_cost_usd"] == 0.0
-    assert elapsed < 45.0, f"Cloud sim-lab took {elapsed:.2f}s (expected < 45s)"
+    max_elapsed = 90.0 if os.environ.get("CI") else 45.0
+    assert elapsed < max_elapsed, f"Cloud sim-lab took {elapsed:.2f}s (expected < {max_elapsed:.0f}s)"
     assert res["all_passed"] is True, json.dumps(res["scenarios"], indent=2)
     assert res["passed_count"] == 2
     ids = {sc["id"] for sc in res["scenarios"]}

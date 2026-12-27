@@ -4510,7 +4510,8 @@ def post_intake_notice(
                 resolved_recipients = list(resolution["resolved_recipients"])
                 offline_fallback = False
             else:
-                clean_to = str(resolution["to"])
+                # Offline intake drops fall back to @all on channel="inbox" so repo coordinators see quarantined drops.
+                clean_to = "@all"
                 resolved_recipients = []
                 offline_fallback = True
 

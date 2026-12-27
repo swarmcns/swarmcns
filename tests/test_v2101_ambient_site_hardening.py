@@ -341,7 +341,17 @@ def test_ambient_prune_keeps_escalated_legacy_no_ts_and_handles_stale_seq_and_wr
     assert "CONFLICT-08" in after["conflicts"]
     assert "CONFLICT-09" in after["conflicts"]
     assert after["next_conflict_seq"] >= 8
-    assert "sqlite3" not in sys.modules or "cns_storage_sqlite" not in sys.modules
+    # Verify in a clean subprocess (immune to prior tests in the same pytest-xdist worker)
+    # that git_plain ambient conflict pruning imports zero sqlite3.
+    probe_code = (
+        f"import sys; sys.path.insert(0, {str(FRAMEWORK)!r}); "
+        f"import cns_ambient; cns_ambient.heartbeat_ambient_session({str(repo)!r}, session_id='s-probe', agent='alice', now_ts={now!r}); "
+        "assert 'sqlite3' not in sys.modules and 'cns_storage_sqlite' not in sys.modules"
+    )
+    import subprocess  # noqa: PLC0415
+
+    probe = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, check=False)
+    assert probe.returncode == 0, probe.stderr
 
 
 # ---------------------------------------------------------------------------
