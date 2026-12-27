@@ -133,10 +133,59 @@ def _candidate_epic_dirs(root: Path, epic_name: str) -> list[Path]:
     return candidates
 
 
+def _stricter_scope(scope_a: str | None, scope_b: str | None) -> str | None:
+    """Return the stricter of two scopes, failing closed to ``local_private`` on incomparable isolated scopes."""
+    a = str(scope_a or "").strip() or None
+    b = str(scope_b or "").strip() or None
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if a == b:
+        return a
+    if a == cns_storage.SCOPE_LOCAL_PRIVATE or b == cns_storage.SCOPE_LOCAL_PRIVATE:
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    core_rank = {
+        cns_storage.SCOPE_PUBLIC: 0,
+        cns_storage.SCOPE_REPO_PRIVATE: 1,
+        cns_storage.SCOPE_LOCAL_PRIVATE: 2,
+    }
+    if a in core_rank and b in core_rank:
+        return a if core_rank[a] >= core_rank[b] else b
+    if a in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE):
+        return b
+    if b in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE):
+        return a
+    # Two distinct isolated scopes (e.g. tenant:a vs tenant:b) are incomparable: fail closed.
+    return cns_storage.SCOPE_LOCAL_PRIVATE
+
+
+def _read_scope_from_md(root: Path, md_path: Path) -> str | None:
+    """Read a Markdown artifact's declared scope via Storage SPI, failing closed on lock/redaction."""
+    try:
+        cns_storage_mod, prov = cns_board._spi_provider(root)
+        raw, _trunc = prov.read_local_path_bounded(
+            md_path,
+            viewer=cns_storage_mod.ViewerContext.local_cli(),
+        )
+        txt = raw.decode("utf-8", errors="replace")
+        return _scope_from_front_matter(_parse_simple_front_matter(txt))
+    except cns_storage.ArtifactLockedError as exc:
+        locked_scope = str(getattr(exc, "scope_id", "") or "").strip()
+        if locked_scope and cns_storage.is_valid_scope_id(locked_scope):
+            return locked_scope
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    except Exception:  # noqa: BLE001
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+
+
 def _resolve_entry_scope(root: Path, entry: Mapping[str, Any]) -> str:
     raw_scope = str(entry.get("scope_id") or "").strip()
-    if raw_scope and raw_scope != cns_storage.SCOPE_PUBLIC and cns_storage.is_valid_scope_id(raw_scope):
-        return raw_scope
+    resolved: str | None = None
+    if raw_scope and cns_storage.is_valid_scope_id(raw_scope):
+        resolved = raw_scope
+        if resolved == cns_storage.SCOPE_LOCAL_PRIVATE:
+            return cns_storage.SCOPE_LOCAL_PRIVATE
     epic_name = str(entry.get("epic") or "").strip()
     card_id = str(entry.get("card_id") or "").strip()
     if epic_name:
@@ -153,28 +202,23 @@ def _resolve_entry_scope(root: Path, entry: Mapping[str, Any]) -> str:
             if ".cns-local" in rel_parts or ("internal" in rel_parts and "private" in rel_parts):
                 return cns_storage.SCOPE_LOCAL_PRIVATE
             for state_sub in ("_cns", "_eos"):
+                ep_scope: str | None = None
+                c_scope: str | None = None
                 ep_md = ep_dir / state_sub / "EPIC.md"
                 if ep_md.is_file():
-                    try:
-                        ep_txt = cns_board._spi_read_text(root, ep_md) or ""
-                        ep_scope = _scope_from_front_matter(_parse_simple_front_matter(ep_txt))
-                        if ep_scope:
-                            return ep_scope
-                    except Exception:  # noqa: BLE001
-                        return cns_storage.SCOPE_LOCAL_PRIVATE
+                    ep_scope = _read_scope_from_md(root, ep_md)
                 if card_id:
                     safe_card = Path(card_id).name
                     card_md = ep_dir / state_sub / "work" / f"{safe_card}.md"
                     if card_md.is_file():
-                        try:
-                            c_txt = cns_board._spi_read_text(root, card_md) or ""
-                            c_scope = _scope_from_front_matter(_parse_simple_front_matter(c_txt))
-                            if c_scope:
-                                return c_scope
-                        except Exception:  # noqa: BLE001
-                            return cns_storage.SCOPE_LOCAL_PRIVATE
-    if raw_scope and cns_storage.is_valid_scope_id(raw_scope):
-        return raw_scope
+                        c_scope = _read_scope_from_md(root, card_md)
+                combined = _stricter_scope(ep_scope, c_scope)
+                if combined is not None:
+                    resolved = _stricter_scope(resolved, combined)
+                    if resolved == cns_storage.SCOPE_LOCAL_PRIVATE:
+                        return cns_storage.SCOPE_LOCAL_PRIVATE
+    if resolved and cns_storage.is_valid_scope_id(resolved):
+        return resolved
     return cns_storage.SCOPE_PUBLIC
 
 # Optional Tier-2 SPI re-exports (zero artificial agent-count caps).
@@ -1154,4 +1198,49 @@ def run_merge_train(
         "epoch": final_epoch,
         "landed": landed_entries,
         "bounced": bounced_entries,
+    }
+
+
+def promote_branch_to_tier(
+    repo_root: Path | str,
+    branch: str,
+    *,
+    tier: str = "area",
+    target_ref: str = "refs/heads/main",
+    card_id: str = "",
+    epic: str = "",
+    agent: str = "",
+    verify_receipt_sha: str = "",
+    scope_id: str | None = None,
+    verify_tree_fn: Callable[[Path, str, list[dict[str, Any]]], Any] | None = None,
+    max_batch_size: int | None = None,
+    audit_outside_conflict: bool = True,
+    allow_unverified: bool = False,
+    actor: str = "merge-train",
+) -> dict[str, Any]:
+    """Enqueue a single integration branch into ``tier`` and run the merge train onto ``target_ref``."""
+    enq = enqueue_branch(
+        repo_root,
+        branch,
+        tier=tier,
+        card_id=card_id,
+        epic=epic,
+        agent=agent,
+        verify_receipt_sha=verify_receipt_sha,
+        scope_id=scope_id,
+    )
+    run_res = run_merge_train(
+        repo_root,
+        tier=tier,
+        target_ref=target_ref,
+        verify_tree_fn=verify_tree_fn,
+        max_batch_size=max_batch_size,
+        audit_outside_conflict=audit_outside_conflict,
+        allow_unverified=allow_unverified,
+        actor=actor,
+    )
+    return {
+        "ok": bool(run_res.get("ok")),
+        "enqueue": enq,
+        **run_res,
     }
