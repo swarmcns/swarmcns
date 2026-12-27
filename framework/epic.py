@@ -22757,7 +22757,7 @@ def _register_ambient_and_openapi_subparsers(
     oa_call.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     _oa_tok_set = set(_argv or ())
-    if _argv and "openapi" in _oa_tok_set:
+    if _argv is None or (_argv and "openapi" in _oa_tok_set):
         import cns_cred_gateway as _cns_cg_cli  # noqa: PLC0415
 
         _cns_cg_cli.register_cli_subparsers(oa_sub)
@@ -26034,10 +26034,11 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     import cns_housekeep as _cns_hk_cli  # noqa: PLC0415
     import cns_upstream as _cns_up_cli  # noqa: PLC0415
 
+    _full_parser = _argv is None
     _tok_set = set(_argv or ())
     _want_help = "-h" in _tok_set or "--help" in _tok_set
 
-    if _argv and "a2a" in _tok_set:
+    if _full_parser or (_argv and "a2a" in _tok_set):
         import cns_a2a as _cns_a2a_cli  # noqa: PLC0415
 
         _cns_a2a_cli.register_cli_subparsers(sub)
@@ -26047,7 +26048,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
             parents=[common],
             help="zero-dependency loopback-first A2A protocol bridge",
         )
-    if _argv and "approve-action" in _tok_set:
+    if _full_parser or (_argv and "approve-action" in _tok_set):
         import cns_action_policy as _cns_ap_cli  # noqa: PLC0415
 
         _cns_ap_cli.register_cli_subparsers(sub)
@@ -26057,7 +26058,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
             parents=[common],
             help="list, approve (mint single-use token), or deny pending action policy requests",
         )
-    if _argv and ("review-packet" in _tok_set or "verify-roundtrip" in _tok_set):
+    if _full_parser or (_argv and ("review-packet" in _tok_set or "verify-roundtrip" in _tok_set)):
         import cns_blind_review as _cns_br_cli  # noqa: PLC0415
 
         _cns_br_cli.register_cli_subparsers(sub, common)
@@ -26071,7 +26072,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
             "verify-roundtrip",
             help="verify a blind cross-vendor formal<->natural round-trip and emit cns.epistemic.roundtrip.v1 receipt",
         )
-    if _argv and "lane-check" in _tok_set:
+    if _full_parser or (_argv and "lane-check" in _tok_set):
         import cns_lane_check as _cns_lc_cli  # noqa: PLC0415
 
         _cns_lc_cli.register_cli_subparsers(sub)
@@ -26081,7 +26082,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
             parents=[common],
             help="verify volunteer swarm lane isolation and subscription cap guards",
         )
-    if _argv and "storage" in _tok_set:
+    if _full_parser or (_argv and "storage" in _tok_set):
         st_p = sub.add_parser("storage", help="Storage Substrate SPI operations (safe authoritative mount relocation)")
         st_sub = st_p.add_subparsers(dest="storage_cmd", required=True)
         import cns_storage_relocate as _cns_sr_cli  # noqa: PLC0415
@@ -26092,7 +26093,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
             "storage",
             help="Storage Substrate SPI operations (safe authoritative mount relocation)",
         )
-    if _argv and "pod" in _tok_set:
+    if _full_parser or (_argv and "pod" in _tok_set):
         import cns_pods as _cns_pods_cli  # noqa: PLC0415
 
         _cns_pods_cli.register_cli_subparsers(sub)
