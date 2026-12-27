@@ -658,4 +658,5 @@ def test_a2a_ask_approve_and_single_use_resume_e2e(tmp_path: Path) -> None:
             },
         ),
     )
-    assert c3 == 403 or r3.get("result", {}).get("status", {}).get("state") != "completed"
+    assert c3 == 403
+    assert r3["error"]["data"]["approval_verdict"] == "deny_replayed"

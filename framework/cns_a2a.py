@@ -1792,7 +1792,7 @@ class A2aServer:
             is_human_only_escape=False,
         )
         pol_verdict = str(pol_res.get("verdict") or "")
-        if pol_verdict == "ask_human":
+        if pol_verdict == "ask_human" and approval_token is None:
             apr_id = str(pol_res.get("approval_request_id") or "")
             if not apr_id:
                 try:
@@ -1865,7 +1865,7 @@ class A2aServer:
                     req_id,
                     -32003,
                     f"Action policy denied skill {skill_name!r} ({pol_verdict}).",
-                    {"decision": gate_dec, "policy_verdict": pol_verdict, "reasons": list(pol_res.get("reasons") or [])},
+                    {"decision": gate_dec, "policy_verdict": pol_verdict, "approval_verdict": pol_res.get("approval_verdict"), "reasons": list(pol_res.get("reasons") or [])},
                 ),
                 skill_name,
                 gate_dec,

@@ -14991,13 +14991,65 @@ def build_default_triage_model_summarizer(
 
         import cns_llm_router as _cns_llm_router  # noqa: PLC0415
 
+        eff_surface = (
+            "summarizer_and_digest"
+            if "summarizer_and_digest" in getattr(_cns_llm_router, "TASK_SURFACES", ())
+            else "dashboard_chat"
+        )
+        r_cfg = _cns_llm_router.load_effective_models_config(root, surface=eff_surface)
+        profiles_map = r_cfg.get("profiles") if isinstance(r_cfg.get("profiles"), Mapping) else {}
+        surfaces_map = r_cfg.get("surfaces") if isinstance(r_cfg.get("surfaces"), Mapping) else {}
+        surf_entry = surfaces_map.get(eff_surface) if isinstance(surfaces_map.get(eff_surface), Mapping) else {}
+
+        # Prefer an enabled router profile matching the resolved composition (provider, model),
+        # otherwise fall back to the surface's selected profile.
+        chosen_profile = str(r_cfg.get("selected_profile") or surf_entry.get("profile") or "").strip()
+        for pname, pcfg in profiles_map.items():
+            if not isinstance(pcfg, Mapping):
+                continue
+            if (
+                str(pcfg.get("provider") or "").strip().lower() == provider.lower()
+                and str(pcfg.get("model") or "").strip() == model
+            ):
+                chosen_profile = str(pname)
+                break
+
+        fallbacks_raw = surf_entry.get("fallbacks") if isinstance(surf_entry.get("fallbacks"), Sequence) else ()
+        candidate_hops = [chosen_profile] + [str(fb).strip() for fb in fallbacks_raw if str(fb).strip() and str(fb).strip() != chosen_profile]
+        zdr_providers = _cns_models.load_zdr_providers(root) if hasattr(_cns_models, "load_zdr_providers") else ()
+
+        if not chosen_profile or chosen_profile not in profiles_map:
+            raise RecallError(
+                f"triage_model consolidation for scope {scope_id!r} could not find an enabled router profile for {provider}/{model}."
+            )
+
+        # Enforce per-scope egress policy across EVERY reachable router hop (primary + fallbacks) BEFORE calling route_llm_call.
+        if egress in ("local_only", "zdr_only"):
+            for hop_name in candidate_hops:
+                hop_cfg = profiles_map.get(hop_name)
+                if not isinstance(hop_cfg, Mapping):
+                    raise RecallError(
+                        f"triage_model consolidation for scope {scope_id!r} denied: unknown router hop {hop_name!r} under egress={egress!r}."
+                    )
+                if egress == "local_only" and not _cns_models.is_local_model_spec(hop_cfg):
+                    raise RecallError(
+                        f"triage_model consolidation for scope {scope_id!r} denied: router hop {hop_name!r} "
+                        f"({hop_cfg.get('provider')}/{hop_cfg.get('model')}) violates egress='local_only'."
+                    )
+                if egress == "zdr_only" and not _cns_models.is_zdr_compliant_spec(hop_cfg, zdr_providers=zdr_providers):
+                    raise RecallError(
+                        f"triage_model consolidation for scope {scope_id!r} denied: router hop {hop_name!r} "
+                        f"({hop_cfg.get('provider')}/{hop_cfg.get('model')}) violates egress='zdr_only'."
+                    )
+
         bullets = "\n".join(
-            f"- [{it.get('source_id', '')}] {it.get('title', '')}: {str(it.get('summary') or '')[:240]}"
+            f"- [{it.get('source_id', '')}] {it.get('title', '')}: {str(it.get('excerpt') or it.get('text') or '')[:240]}"
             for it in items
         )
         res = _cns_llm_router.route_llm_call(
             root,
-            surface="dashboard_chat",
+            surface=eff_surface,
+            profile_override=chosen_profile,
             system_prompt=(
                 f"Summarize these aged SwarmCNS observations for scope {scope_id} concisely in Markdown. "
                 "Preserve every [source_id] citation verbatim."
