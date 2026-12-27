@@ -72,13 +72,23 @@ except ImportError:  # pragma: no cover - package-relative fallback
     except ImportError:  # pragma: no cover - standalone fallback
         cns_config = None  # type: ignore[assignment]
 
-try:
-    import cns_extensions
-except ImportError:  # pragma: no cover - package-relative fallback
+_cns_extensions_cache: Any = False
+
+
+def _get_cns_extensions() -> Any:
+    """Lazily import ``cns_extensions`` so Tier-0 CLI startup stays zero-extension."""
+    global _cns_extensions_cache
+    if _cns_extensions_cache is not False:
+        return _cns_extensions_cache
     try:
-        from . import cns_extensions  # type: ignore[no-redef]
-    except ImportError:  # pragma: no cover - standalone fallback
-        cns_extensions = None  # type: ignore[assignment]
+        import cns_extensions as _ext_mod
+    except ImportError:  # pragma: no cover - package-relative fallback
+        try:
+            from . import cns_extensions as _ext_mod  # type: ignore[no-redef]
+        except ImportError:  # pragma: no cover - standalone fallback
+            _ext_mod = None  # type: ignore[assignment]
+    _cns_extensions_cache = _ext_mod
+    return _ext_mod
 
 
 # ---------------------------------------------------------------------------
@@ -407,11 +417,151 @@ def _token_digest(raw_token: str) -> str:
     return hashlib.sha256(str(raw_token).encode("utf-8")).hexdigest()
 
 
+_CORE_SCOPE_RANK: dict[str, int] = {
+    "public": 0,
+    "repo_private": 1,
+    "local_private": 2,
+}
+
+
+def _resolve_primary_state_root(repo_root: Path | str) -> Path:
+    """Resolve primary Git checkout root for shared ``.cns-local/`` state (refusing symlinks)."""
+    raw = Path(repo_root).expanduser()
+    try:
+        if raw.is_symlink():
+            raise ActionPolicyError(f"Refusing symlinked repo_root: {raw}")
+    except OSError as exc:
+        raise ActionPolicyError(f"Unable to inspect repo_root {raw}: {exc}") from exc
+    resolved = raw.resolve()
+    try:
+        if __package__:
+            from . import cns_board as _board_mod
+        else:  # pragma: no cover
+            import cns_board as _board_mod  # type: ignore[no-redef]
+        primary = Path(_board_mod.resolve_primary_repo_root(resolved)).expanduser()
+        if primary.is_symlink():
+            raise ActionPolicyError(f"Refusing symlinked primary repo root: {primary}")
+        return primary.resolve()
+    except ActionPolicyError:
+        raise
+    except Exception:  # noqa: BLE001
+        return resolved
+
+
 def _resolve_repo_id(repo_root: Path | str) -> str:
     try:
-        return str(Path(repo_root).expanduser().resolve())
-    except OSError:
-        return str(repo_root)
+        return str(_resolve_primary_state_root(repo_root))
+    except (ActionPolicyError, OSError):
+        try:
+            return str(Path(repo_root).expanduser().resolve())
+        except OSError:
+            return str(repo_root)
+
+
+def _is_valid_scope_token(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    val = raw.strip()
+    if not val:
+        return False
+    if cns_storage is not None and hasattr(cns_storage, "is_valid_scope_id"):
+        return bool(cns_storage.is_valid_scope_id(val))
+    if val in _CORE_SCOPE_RANK:
+        return True
+    return any(val.startswith(p) and len(val) > len(p) for p in ("mount:", "tenant:", "stream:"))
+
+
+def stricter_scope_id(scope_a: Any, scope_b: Any, *, default: str = "local_private") -> str:
+    """Fail-closed join returning the stricter scope (or ``local_private`` on conflict)."""
+    a = str(scope_a or "").strip()
+    b = str(scope_b or "").strip()
+    a_ok = _is_valid_scope_token(a)
+    b_ok = _is_valid_scope_token(b)
+    if not a_ok and not b_ok:
+        return default
+    if not a_ok:
+        return "local_private"
+    if not b_ok:
+        return "local_private"
+    if a == b:
+        return a
+    if a == "local_private" or b == "local_private":
+        return "local_private"
+    a_core = a in _CORE_SCOPE_RANK
+    b_core = b in _CORE_SCOPE_RANK
+    if a_core and b_core:
+        return a if _CORE_SCOPE_RANK[a] >= _CORE_SCOPE_RANK[b] else b
+    if a_core and not b_core:
+        return b
+    if b_core and not a_core:
+        return a
+    return "local_private"
+
+
+def _scope_from_front_matter(meta: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(meta, Mapping):
+        return None
+    raw_sc = meta.get("scope_id")
+    if isinstance(raw_sc, str) and raw_sc.strip() and raw_sc.strip().lower() not in ("null", "none", "~"):
+        cand = raw_sc.strip()
+        return cand if _is_valid_scope_token(cand) else "local_private"
+    if bool(meta.get("local_private")) or bool(meta.get("private")) or bool(meta.get("is_private")):
+        return "local_private"
+    raw_vis = meta.get("visibility")
+    if raw_vis is True:
+        return "local_private"
+    if isinstance(raw_vis, str) and raw_vis.strip():
+        vis = raw_vis.strip().lower()
+        if vis in ("private", "local_private", "internal"):
+            return "local_private"
+        if vis in ("repo_private", "tracked"):
+            return "repo_private"
+        if vis == "public":
+            return "public"
+        if _is_valid_scope_token(vis):
+            return vis
+        return "local_private"
+    return None
+
+
+def _parse_front_matter_lite(path: Path, *, store_root: Path | None = None) -> dict[str, Any]:
+    """Read YAML front matter via Storage SPI (zero raw file IO)."""
+    if cns_storage_git is None or cns_storage is None:
+        return {}
+    try:
+        if path.is_symlink() or not path.is_file():
+            return {}
+        resolved_path = path.resolve()
+        if store_root is not None:
+            base = store_root.resolve()
+        else:
+            base = resolved_path.parent
+        rel = resolved_path.relative_to(base).as_posix()
+        store = cns_storage_git.GitPlainStore(base)
+        ref = cns_storage.ObjRef(
+            backend=cns_storage.DEFAULT_BACKEND,
+            mount=cns_storage.DEFAULT_MOUNT,
+            logical_key=rel,
+        )
+        res = store.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+        if not isinstance(res, cns_storage.Readable):
+            return {}
+        text = res.as_text()
+    except Exception:  # noqa: BLE001
+        return {}
+    if not text.startswith("---"):
+        return {}
+    end = text.find("\n---", 3)
+    if end == -1:
+        return {}
+    raw = text[3:end].strip()
+    if not raw:
+        return {}
+    try:
+        loaded = yaml.safe_load(raw)
+        return dict(loaded) if isinstance(loaded, Mapping) else {}
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def infer_target_resource(args: Mapping[str, Any] | None) -> str:
@@ -425,16 +575,262 @@ def infer_target_resource(args: Mapping[str, Any] | None) -> str:
     return ""
 
 
-def infer_scope_id(args: Mapping[str, Any] | None, *, default: str = "repo_private") -> str:
-    """Best-effort extraction of ``scope_id`` from tool arguments."""
+def infer_scope_id(
+    args: Mapping[str, Any] | None,
+    *,
+    default: str = "repo_private",
+    tool: str = "",
+) -> str:
+    """Best-effort extraction of validated ``scope_id`` from tool arguments.
+
+    Never reads ``"scope"`` on ``cns_new_card`` (where ``"scope"`` is the card
+    description prose), and only accepts candidate values validated by
+    ``cns_storage.is_valid_scope_id``.
+    """
     if isinstance(args, Mapping):
-        for key in ("scope_id", "scope"):
+        if args.get("private") is True or args.get("local_private") is True:
+            return "local_private"
+        keys = ("scope_id",) if str(tool or "").strip() == "cns_new_card" else ("scope_id", "scope")
+        for key in keys:
             val = args.get(key)
             if isinstance(val, str) and val.strip():
-                return val.strip()
-        if args.get("private") is True:
-            return "local_private"
+                cand = val.strip()
+                if _is_valid_scope_token(cand):
+                    return cand
     return default
+
+
+def resolve_target_scope_id(
+    repo_root: Path | str,
+    args: Mapping[str, Any] | None,
+    *,
+    tool: str = "",
+    default: str = "repo_private",
+) -> str:
+    """Resolve authoritative policy ``scope_id`` from referenced target artifacts on disk/mounts.
+
+    Intersects any caller-supplied valid ``scope_id`` with the resolved target
+    scope via :func:`stricter_scope_id` so callers can tighten—never weaken—policy
+    evaluation. Fails closed to ``local_private`` on unreadable or private targets.
+    """
+    caller_scope: str | None = None
+    if isinstance(args, Mapping):
+        if args.get("private") is True or args.get("local_private") is True:
+            caller_scope = "local_private"
+        else:
+            keys = ("scope_id",) if str(tool or "").strip() == "cns_new_card" else ("scope_id", "scope")
+            for key in keys:
+                val = args.get(key)
+                if isinstance(val, str) and val.strip():
+                    cand = val.strip()
+                    if _is_valid_scope_token(cand):
+                        caller_scope = cand if caller_scope is None else stricter_scope_id(caller_scope, cand)
+
+    if not isinstance(args, Mapping):
+        return caller_scope or default
+
+    try:
+        root = Path(repo_root).expanduser().resolve()
+    except OSError:
+        return "local_private"
+
+    discovered: list[str] = []
+
+    def _note(sc: str | None) -> None:
+        if sc:
+            discovered.append(sc)
+
+    def _is_private_rel_hint(raw_s: str) -> bool:
+        norm = raw_s.replace("\\", "/").strip().lower()
+        return (
+            "internal/private" in norm
+            or ".cns-local" in norm
+            or ".eos-local" in norm
+            or norm.startswith("private/")
+        )
+
+    priv_mod: Any = None
+    policy: dict[str, Any] = {}
+    configured_streams: list[Any] = []
+    try:
+        if __package__:
+            from . import cns_privacy as priv_mod
+        else:  # pragma: no cover
+            import cns_privacy as priv_mod  # type: ignore[no-redef]
+        policy = priv_mod.load_privacy_policy(root)
+        configured_streams = priv_mod._load_all_configured_streams(root)
+    except Exception:  # noqa: BLE001
+        priv_mod = None
+
+    registry: Any = None
+    if cns_storage is not None and hasattr(cns_storage, "StoreRegistry"):
+        try:
+            registry = cns_storage.StoreRegistry.for_repo(root)
+        except Exception:  # noqa: BLE001
+            registry = None
+
+    # 1. Stream argument check
+    raw_stream = args.get("stream")
+    if isinstance(raw_stream, str) and raw_stream.strip():
+        st_name = raw_stream.strip()
+        if _is_private_rel_hint(st_name):
+            _note("local_private")
+        elif priv_mod is not None:
+            for st_obj in configured_streams or ():
+                if isinstance(st_obj, Mapping):
+                    s_id = str(st_obj.get("id") or st_obj.get("name") or "").strip()
+                    if s_id == st_name and (
+                        bool(st_obj.get("local_private"))
+                        or str(st_obj.get("visibility") or "").strip().lower() in ("private", "local_private")
+                    ):
+                        _note("local_private")
+
+    # 2. Path / file / target_resource argument checks
+    for pkey in ("path", "file", "target_resource"):
+        raw_p = args.get(pkey)
+        if not isinstance(raw_p, str) or not raw_p.strip():
+            continue
+        p_str = raw_p.strip()
+        if _is_private_rel_hint(p_str):
+            _note("local_private")
+            continue
+        if p_str.startswith(("http://", "https://")):
+            continue
+        try:
+            cand_p = Path(p_str).expanduser()
+            if not cand_p.is_absolute():
+                cand_p = root / cand_p
+            if cand_p.is_symlink():
+                _note("local_private")
+                continue
+            cand_res = cand_p.resolve()
+            if cns_config is not None and hasattr(cns_config, "_is_private_epic_root"):
+                if cns_config._is_private_epic_root(cand_res, repo_root=root):
+                    _note("local_private")
+                    continue
+            if registry is not None:
+                for mid in registry.list_mounts():
+                    if mid == cns_storage.DEFAULT_MOUNT:
+                        continue
+                    mreg = registry.get_mount(mid)
+                    m_root = getattr(mreg, "root_path", None)
+                    if m_root is not None:
+                        m_res = Path(m_root).expanduser().resolve()
+                        if cand_res == m_res or m_res in cand_res.parents:
+                            _note(str(getattr(mreg, "default_scope", "local_private")))
+        except OSError:
+            _note("local_private")
+
+    # 3. Epic & card argument resolution
+    raw_epic = args.get("epic")
+    raw_card = args.get("card_id") or args.get("id") or args.get("card")
+    card_id_str = str(raw_card).strip() if isinstance(raw_card, str) and raw_card.strip() else ""
+    epic_str = str(raw_epic).strip() if isinstance(raw_epic, str) and raw_epic.strip() else ""
+
+    def _inspect_epic_dir(ep_dir: Path, ep_name: str) -> None:
+        if ep_dir.is_symlink():
+            _note("local_private")
+            return
+        try:
+            ep_res = ep_dir.resolve()
+        except OSError:
+            _note("local_private")
+            return
+        if cns_config is not None and hasattr(cns_config, "_is_private_epic_root"):
+            try:
+                if cns_config._is_private_epic_root(ep_res, repo_root=root):
+                    _note("local_private")
+            except Exception:  # noqa: BLE001
+                _note("local_private")
+        if priv_mod is not None:
+            try:
+                if priv_mod.is_epic_in_private_stream(
+                    root, ep_res, policy=policy, configured_streams=configured_streams
+                ):
+                    _note("local_private")
+            except Exception:  # noqa: BLE001
+                _note("local_private")
+        if registry is not None:
+            try:
+                mid = registry.mount_for_epic(ep_name) if ep_name else None
+                if mid and mid != cns_storage.DEFAULT_MOUNT and registry.has_mount(mid):
+                    _note(str(registry.get_mount(mid).default_scope))
+                else:
+                    for m_id in registry.list_mounts():
+                        if m_id == cns_storage.DEFAULT_MOUNT:
+                            continue
+                        mreg = registry.get_mount(m_id)
+                        m_root = getattr(mreg, "root_path", None)
+                        if m_root is not None:
+                            m_res = Path(m_root).expanduser().resolve()
+                            if ep_res == m_res or m_res in ep_res.parents:
+                                _note(str(mreg.default_scope))
+            except Exception:  # noqa: BLE001
+                _note("local_private")
+        meta_dir = (
+            Path(cns_config.resolve_epic_meta_dir(ep_res))
+            if cns_config is not None and hasattr(cns_config, "resolve_epic_meta_dir")
+            else (ep_res / "_cns" if (ep_res / "_cns").is_dir() else ep_res / "_eos")
+        )
+        ep_md = meta_dir / "EPIC.md"
+        if ep_md.is_symlink():
+            _note("local_private")
+        elif ep_md.is_file():
+            _note(_scope_from_front_matter(_parse_front_matter_lite(ep_md)))
+        if card_id_str:
+            work_dir = meta_dir / "work"
+            cand_card = work_dir / f"{card_id_str}.md"
+            if cand_card.is_symlink():
+                _note("local_private")
+            elif cand_card.is_file():
+                _note(_scope_from_front_matter(_parse_front_matter_lite(cand_card)))
+            elif work_dir.is_dir():
+                for wfile in work_dir.glob("*.md"):
+                    if wfile.is_symlink():
+                        continue
+                    fm = _parse_front_matter_lite(wfile)
+                    if str(fm.get("id") or wfile.stem).strip() == card_id_str:
+                        _note(_scope_from_front_matter(fm))
+                        break
+
+    if epic_str:
+        if _is_private_rel_hint(epic_str):
+            _note("local_private")
+        if registry is not None:
+            try:
+                bound_mid = registry.mount_for_epic(Path(epic_str).name)
+                if bound_mid and bound_mid != cns_storage.DEFAULT_MOUNT and registry.has_mount(bound_mid):
+                    mreg = registry.get_mount(bound_mid)
+                    _note(str(mreg.default_scope))
+                    m_root = getattr(mreg, "root_path", None)
+                    if m_root is not None:
+                        _inspect_epic_dir(Path(m_root) / "specs" / Path(epic_str).name, Path(epic_str).name)
+            except Exception:  # noqa: BLE001
+                _note("local_private")
+        cand_ep_paths: list[Path] = []
+        raw_ep_p = Path(epic_str).expanduser()
+        if raw_ep_p.is_absolute():
+            cand_ep_paths.append(raw_ep_p)
+        else:
+            cand_ep_paths.append(root / epic_str)
+            cand_ep_paths.append(root / "specs" / epic_str)
+            cand_ep_paths.append(root / "internal" / "private" / epic_str)
+        for cand_ep in cand_ep_paths:
+            if cand_ep.is_symlink():
+                _note("local_private")
+                continue
+            if cand_ep.is_dir():
+                _inspect_epic_dir(cand_ep, cand_ep.name)
+
+    if not discovered:
+        return caller_scope or default
+
+    target_scope = discovered[0]
+    for sc in discovered[1:]:
+        target_scope = stricter_scope_id(target_scope, sc)
+    if caller_scope is not None:
+        return stricter_scope_id(target_scope, caller_scope)
+    return target_scope
 
 
 # ---------------------------------------------------------------------------
@@ -462,7 +858,7 @@ def action_policy_exists(repo_root: Path | str) -> bool:
 
 
 def _resolve_local_state_dir(repo_root: Path | str) -> Path:
-    root = Path(repo_root).expanduser().resolve()
+    root = _resolve_primary_state_root(repo_root)
     if cns_config is not None and hasattr(cns_config, "resolve_repo_state_dir"):
         return Path(cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local", for_write=True))
     return root / ".cns-local"
@@ -479,14 +875,14 @@ def resolve_approvals_lock_path(repo_root: Path | str) -> Path:
 
 
 def _storage_store(repo_root: Path | str) -> Any:
-    root = Path(repo_root).expanduser().resolve()
+    root = _resolve_primary_state_root(repo_root)
     if cns_storage_git is None or cns_storage is None:
         raise ActionPolicyError("SwarmCNS Storage SPI (cns_storage / cns_storage_git) is unavailable.")
     return cns_storage_git.GitPlainStore(root)
 
 
 def _storage_ref(repo_root: Path | str, target: Path) -> Any:
-    root = Path(repo_root).expanduser().resolve()
+    root = _resolve_primary_state_root(repo_root)
     rel = target.resolve().relative_to(root).as_posix()
     return cns_storage.ObjRef(
         backend=cns_storage.DEFAULT_BACKEND,
@@ -797,9 +1193,10 @@ def _rule_matches(
 
 
 def _is_known_escape_tool(tool: str) -> bool:
-    if cns_extensions is not None and hasattr(cns_extensions, "_is_human_only_escape_name"):
+    ext_mod = _get_cns_extensions()
+    if ext_mod is not None and hasattr(ext_mod, "_is_human_only_escape_name"):
         try:
-            return bool(cns_extensions._is_human_only_escape_name(tool))
+            return bool(ext_mod._is_human_only_escape_name(tool))
         except Exception:  # noqa: BLE001
             return False
     return False
@@ -1337,11 +1734,12 @@ def evaluate_action_policy(
     eff_escape = bool(is_human_only_escape) or _is_known_escape_tool(clean_tool)
     eff_const = bool(violates_constitution_or_priv)
 
+    ext_mod = _get_cns_extensions() if run_hooks else None
     hooks_active = bool(
         run_hooks
-        and cns_extensions is not None
-        and hasattr(cns_extensions, "has_action_policy_hooks")
-        and cns_extensions.has_action_policy_hooks()
+        and ext_mod is not None
+        and hasattr(ext_mod, "has_action_policy_hooks")
+        and ext_mod.has_action_policy_hooks()
     )
 
     if policy_data is None and not action_policy_exists(repo_root) and not hooks_active:
@@ -1424,7 +1822,7 @@ def evaluate_action_policy(
                     reasons.append(f"{rule['id']}: {rule['reason']}")
 
     hook_diagnostics: list[dict[str, Any]] = []
-    if hooks_active and cns_extensions is not None and hasattr(cns_extensions, "run_action_policy_hooks"):
+    if hooks_active and ext_mod is not None and hasattr(ext_mod, "run_action_policy_hooks"):
         base_effect = (
             "forbid"
             if (eff_escape or eff_const or forbid_ids or (policy_present and not ask_ids and not permit_ids))
@@ -1443,7 +1841,7 @@ def evaluate_action_policy(
             "binding_sha256": binding_sha,
             "policy_present": policy_present,
         }
-        hook_out = cns_extensions.run_action_policy_hooks(
+        hook_out = ext_mod.run_action_policy_hooks(
             {
                 "effect": base_effect,
                 "forbid_matched": bool(forbid_ids),

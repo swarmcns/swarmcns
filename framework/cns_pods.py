@@ -306,18 +306,57 @@ def _paths_overlap(a: str, b: str) -> bool:
 
 
 def _stricter_scope_hint(a: str, b: str) -> str:
-    ra = _SCOPE_RANK.get(a, 1)
-    rb = _SCOPE_RANK.get(b, 1)
-    return a if ra >= rb else b
-
-
-def _scope_from_meta(meta: Mapping[str, Any]) -> str:
-    raw = str(meta.get("scope_id") or meta.get("visibility") or "").strip().lower()
-    if raw in ("local_private", "private", "internal") or bool(meta.get("local_private")) or bool(meta.get("private")):
+    sa = str(a or "").strip()
+    sb = str(b or "").strip()
+    if sa == sb:
+        return sa or "local_private"
+    if not sa or not sb:
         return "local_private"
+    if sa == "local_private" or sb == "local_private":
+        return "local_private"
+    a_core = sa in _SCOPE_RANK
+    b_core = sb in _SCOPE_RANK
+    if a_core and b_core:
+        return sa if _SCOPE_RANK[sa] >= _SCOPE_RANK[sb] else sb
+    if a_core and not b_core:
+        return sb
+    if b_core and not a_core:
+        return sa
+    return "local_private"
+
+
+def _repo_default_scope(root: Path) -> tuple[str, dict[str, Any], list[Any], Any]:
+    """Return ``(default_scope, policy, configured_streams, privacy_mod)``."""
+    priv_mod: Any = None
+    try:
+        if __package__:
+            from . import cns_privacy as priv_mod
+        else:  # pragma: no cover
+            import cns_privacy as priv_mod  # type: ignore[no-redef]
+        policy = priv_mod.load_privacy_policy(root)
+        streams = priv_mod._load_all_configured_streams(root)
+        posture = str(policy.get("repo_posture") or "").strip().lower()
+        return ("public" if posture == "public" else "repo_private", policy, streams, priv_mod)
+    except Exception:  # noqa: BLE001
+        return ("repo_private", {}, [], None)
+
+
+def _scope_from_meta(meta: Mapping[str, Any], *, default_scope: str = "repo_private") -> str:
+    if bool(meta.get("local_private")) or bool(meta.get("private")) or bool(meta.get("is_private")):
+        return "local_private"
+    raw_orig = str(meta.get("scope_id") or meta.get("visibility") or "").strip()
+    if not raw_orig or raw_orig.lower() in ("null", "none", "~"):
+        return default_scope
+    raw = raw_orig.lower()
+    if raw in ("local_private", "private", "internal"):
+        return "local_private"
+    if raw in ("repo_private", "tracked"):
+        return "repo_private"
     if raw == "public":
         return "public"
-    return "repo_private"
+    if cns_storage.is_valid_scope_id(raw_orig):
+        return raw_orig
+    return "local_private"
 
 
 def _configured_pods_map(cfg: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -388,6 +427,7 @@ def discover_epics_profile(
         if mlist:
             epic_sources[ep_id] = mlist[0]
 
+    repo_default_scope, policy, configured_streams, priv_mod = _repo_default_scope(root)
     profiles: list[dict[str, Any]] = []
     for ep_id in sorted(epic_sources.keys()):
         mount_id = epic_sources[ep_id]
@@ -396,6 +436,23 @@ def discover_epics_profile(
         m_reg = registry.get_mount(mount_id)
         if mount_id != cns_storage.DEFAULT_MOUNT and not eff_viewer.can_see(m_reg.default_scope):
             continue
+        m_root = getattr(m_reg, "root_path", None)
+        ep_disk_dir = (Path(m_root) / "specs" / ep_id) if m_root is not None else (root / "specs" / ep_id)
+        ep_is_priv = False
+        try:
+            ep_is_priv = bool(cns_config._is_private_epic_root(ep_disk_dir, repo_root=root))
+        except Exception:  # noqa: BLE001
+            ep_is_priv = False
+        if not ep_is_priv and priv_mod is not None:
+            try:
+                ep_is_priv = bool(
+                    priv_mod.is_epic_in_private_stream(
+                        root, ep_disk_dir, policy=policy, configured_streams=configured_streams
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                ep_is_priv = False
+        ep_default_scope = "local_private" if ep_is_priv else repo_default_scope
         store = m_reg.provider
         prefix = f"specs/{ep_id}"
         try:
@@ -408,8 +465,13 @@ def discover_epics_profile(
         card_count = 0
         active_claims = 0
         owns_paths: set[str] = set()
-        scope_hint = m_reg.default_scope if mount_id != cns_storage.DEFAULT_MOUNT else "public"
+        scope_hint = (
+            _stricter_scope_hint(m_reg.default_scope, "local_private")
+            if (mount_id != cns_storage.DEFAULT_MOUNT and ep_is_priv)
+            else (m_reg.default_scope if mount_id != cns_storage.DEFAULT_MOUNT else ep_default_scope)
+        )
         epic_visible = True
+        ep_fallback_for_cards = scope_hint
         for entry in entries:
             key = entry.ref.logical_key
             if key.endswith("/EPIC.md"):
@@ -417,8 +479,9 @@ def discover_epics_profile(
                     res = store.read(entry.ref, viewer=eff_viewer)
                     if isinstance(res, cns_storage.Readable):
                         fm = _parse_front_matter(res.as_text())
-                        ep_fm_scope = _scope_from_meta(fm)
+                        ep_fm_scope = _scope_from_meta(fm, default_scope=ep_default_scope)
                         scope_hint = _stricter_scope_hint(scope_hint, ep_fm_scope)
+                        ep_fallback_for_cards = scope_hint
                         if not eff_viewer.can_see(ep_fm_scope):
                             epic_visible = False
                             break
@@ -438,7 +501,7 @@ def discover_epics_profile(
             if not isinstance(res, cns_storage.Readable):
                 continue
             fm = _parse_front_matter(res.as_text())
-            card_scope = _scope_from_meta(fm)
+            card_scope = _scope_from_meta(fm, default_scope=ep_fallback_for_cards)
             if not eff_viewer.can_see(card_scope):
                 continue
             card_count += 1
@@ -459,9 +522,6 @@ def discover_epics_profile(
 
         if not epic_visible or not eff_viewer.can_see(scope_hint):
             continue
-
-        if card_count == 0 and scope_hint == "public" and eff_viewer.can_see("repo_private"):
-            scope_hint = "repo_private"
 
         profiles.append(
             {

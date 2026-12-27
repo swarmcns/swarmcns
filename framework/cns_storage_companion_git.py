@@ -571,6 +571,7 @@ class CompanionGitStore:
         primary_repo_root: Path | str | None = None,
         default_scope: ScopeId = SCOPE_REPO_PRIVATE,
         scope_resolver: Any = None,
+        allow_plaintext_disk_index: bool = True,
     ) -> None:
         validate_mount_id(mount_id)
         validate_scope_id(default_scope)
@@ -587,6 +588,7 @@ class CompanionGitStore:
             else None
         )
         self._default_scope = default_scope
+        self._allow_plaintext_disk_index = bool(allow_plaintext_disk_index)
         self._caps = StoreCapabilities(
             backend_id=COMPANION_GIT_BACKEND,
             posix_path_backed=True,
@@ -596,7 +598,7 @@ class CompanionGitStore:
             supports_worktrees=True,
             supports_git_history=True,
             supports_locking=True,
-            allow_plaintext_disk_index=True,
+            allow_plaintext_disk_index=self._allow_plaintext_disk_index,
         )
         self._workspace_caps = WorkspaceCapabilities(
             supports_worktrees=True,
@@ -608,6 +610,7 @@ class CompanionGitStore:
             mount_id=mount_id,
             default_scope=default_scope,
             scope_resolver=scope_resolver,
+            allow_plaintext_disk_index=self._allow_plaintext_disk_index,
         )
 
     @property

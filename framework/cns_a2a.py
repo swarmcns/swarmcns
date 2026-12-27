@@ -59,11 +59,6 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_config  # type: ignore[no-redef]
 
 try:
-    import cns_mcp  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - package-relative fallback
-    from . import cns_mcp  # type: ignore[no-redef]
-
-try:
     import cns_storage  # type: ignore[import-not-found]
     import cns_storage_git  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - package-relative fallback
@@ -475,16 +470,35 @@ def _repo_root_resolved(repo_root: Path | str) -> Path:
     return resolved
 
 
+def _state_root_resolved(repo_root: Path | str) -> Path:
+    """Resolve primary Git checkout root for shared ``.cns-local/`` A2A state (refusing symlinks)."""
+    resolved = _repo_root_resolved(repo_root)
+    try:
+        if __package__:
+            from . import cns_board as _board_mod
+        else:  # pragma: no cover
+            import cns_board as _board_mod  # type: ignore[no-redef]
+        primary = Path(_board_mod.resolve_primary_repo_root(resolved)).expanduser()
+        if primary.is_symlink():
+            raise A2aTokenError(f"Refusing symlinked primary repository root: {primary}")
+        return primary.resolve()
+    except A2aTokenError:
+        raise
+    except Exception:  # noqa: BLE001
+        return resolved
+
+
 def _repo_root_sha256(repo_root: Path | str) -> str:
-    return hashlib.sha256(str(_repo_root_resolved(repo_root)).encode("utf-8")).hexdigest()
+    return hashlib.sha256(str(_state_root_resolved(repo_root)).encode("utf-8")).hexdigest()
 
 
 def _store_for(repo_root: Path) -> Any:
-    return cns_storage_git.GitPlainStore(repo_root)
+    return cns_storage_git.GitPlainStore(_state_root_resolved(repo_root))
 
 
 def _local_state_path(repo_root: Path, filename: str, *, create_dir: bool = False) -> Path:
-    cns_local = repo_root / ".cns-local"
+    state_root = _state_root_resolved(repo_root)
+    cns_local = state_root / ".cns-local"
     try:
         if os.path.islink(str(cns_local)) or cns_local.is_symlink():
             raise A2aTokenError(f"Refusing symlinked .cns-local directory: {cns_local}")
@@ -512,13 +526,14 @@ def _local_state_path(repo_root: Path, filename: str, *, create_dir: bool = Fals
     if target.exists():
         if not target.is_file():
             raise A2aTokenError(f"Expected regular file at {target}")
-        if not target.resolve().is_relative_to(repo_root):
+        if not target.resolve().is_relative_to(state_root):
             raise A2aTokenError(f"Target path escapes repo_root: {target}")
     return target
 
 
 def _obj_ref_for(repo_root: Path, target: Path) -> Any:
-    rel = target.relative_to(repo_root).as_posix()
+    state_root = _state_root_resolved(repo_root)
+    rel = target.relative_to(state_root).as_posix()
     return cns_storage.ObjRef(
         backend=cns_storage.DEFAULT_BACKEND,
         mount=cns_storage.DEFAULT_MOUNT,
@@ -659,7 +674,11 @@ def _is_human_only_escape_name(name: str) -> bool:
     if not clean:
         return False
     norm = re.sub(r"[\s-]+", "_", clean.lower())
-    return clean in cns_mcp.HUMAN_ONLY_ESCAPE_TOOLS or norm in cns_mcp.HUMAN_ONLY_ESCAPE_TOOLS
+    try:
+        import cns_mcp as _mcp_mod  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_mcp as _mcp_mod  # type: ignore[no-redef]
+    return clean in _mcp_mod.HUMAN_ONLY_ESCAPE_TOOLS or norm in _mcp_mod.HUMAN_ONLY_ESCAPE_TOOLS
 
 
 def _normalize_scope_list(raw: Any) -> list[str]:
@@ -1774,7 +1793,12 @@ class A2aServer:
 
         actor_id = f"a2a:{token_label}"
         target_resource = cns_action_policy.infer_target_resource(call_args)
-        policy_scope_id = cns_action_policy.infer_scope_id(call_args, default="repo_private")
+        policy_scope_id = cns_action_policy.resolve_target_scope_id(
+            self.repo_root,
+            skill_args,
+            tool=str(spec["mcp_tool"]),
+            default="repo_private",
+        )
 
         # Pre-check declarative cns/action_policy.yaml WITHOUT consuming the single-use token here;
         # CnsMcpServer._handle_tools_call performs the single atomic consume_approval=True on dispatch.
@@ -1873,7 +1897,11 @@ class A2aServer:
 
         # 5. Dispatch through CnsMcpServer preserving owns_paths, claim_epoch, ViewerContext,
         # and forwarding _approval_token for single atomic consume_approval=True.
-        mcp_srv = cns_mcp.CnsMcpServer(
+        try:
+            import cns_mcp as _mcp_mod  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_mcp as _mcp_mod  # type: ignore[no-redef]
+        mcp_srv = _mcp_mod.CnsMcpServer(
             self.repo_root,
             profile=token_profile,
             agent=f"a2a-{token_label}",
