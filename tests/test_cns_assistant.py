@@ -842,3 +842,45 @@ def test_assistant_thin_repo_refs_sync_and_join_qa(tmp_path: Path) -> None:
     assert pause_res["proposals"]
     assert pause_res["proposals"][0]["cli_preview"].startswith("cns board pause ")
     assert "eos/epic.py" not in pause_res["proposals"][0]["cli_preview"]
+
+
+def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
+    """$0 Chat Assistant answers questions about cns scale, merge-train, sim-scale, Shared Cortex, and Handbook #52."""
+    knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
+    for needle in (
+        "HYPERSCALE_SWARMS_HANDBOOK.md",
+        "cns scale enable",
+        "cns merge-train",
+        "cns sim-scale",
+        "Shared Cortex",
+        "LeaseProviderSPI",
+        "BoardTransportSPI",
+        "CortexSyncSPI",
+        "100` Lean 4 modules",
+        "18` TLA+ models",
+        "3,138` UI keys",
+    ):
+        assert needle in knowledge, f"CNS_ASSISTANT_KNOWLEDGE.md missing {needle!r}"
+
+    repo = tmp_path / "assistant_hyperscale_repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    install_mod.install(repo)
+    snap = streams_mod.collect_repo_snapshot(repo, epic_mod=epic_mod)
+
+    for prompt in (
+        "How do cns scale enable and git_indexed work?",
+        "How does cns merge-train bisect failing batches?",
+        "How do I run cns sim-scale --tier all --chaos?",
+        "What is the Shared Cortex Blackboard?",
+        "Where is Handbook #52?",
+    ):
+        res = cns_control.handle_chat_message(repo, snap, prompt, writable=False)
+        assert res["provider"] == "local"
+        reply = res["reply"]
+        for tok in ("cns scale", "cns merge-train", "cns sim-scale", "Shared Cortex", "HYPERSCALE_SWARMS_HANDBOOK.md"):
+            assert tok in reply, f"Prompt {prompt!r} missing {tok!r}: {reply}"
+        for spi in ("LeaseProviderSPI", "BoardTransportSPI", "CortexSyncSPI"):
+            assert spi in reply, f"Prompt {prompt!r} missing SPI {spi!r}: {reply}"

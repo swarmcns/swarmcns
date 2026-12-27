@@ -17,7 +17,7 @@ python3 -m pytest -q tests/test_formal_tla.py tests/test_formal_lean.py tests/te
 
 ### 1. TLA+ / TLC Concurrency Models (`formal/tla/`, `scripts/run_tlc.py`)
 
-Fifteen bounded TLC models (`30` paired Fixed + Buggy configs; `3,005,899` Fixed states) verify lock ordering, atomic claims, pause/resume causal dominance, invite revocation, CSRF isolation, worktree rewind epochs, kill-switch/self-heal loops, stale-lock recovery, policy-epoch blocking, remote Git CAS leases, multi-mount lease fencing & clock-skew safety, Autopilot `/swarm` supervision ownership, ambient cross-chat conflict spokesperson arbitration, background chain/follow-on lifecycle invariants, and SwarmCNS Hub bucketed Cred ledger conservation & Provisional-vs-Challenge mutual exclusion:
+Eighteen bounded TLC models (`36` paired Fixed + Buggy configs, plus standalone `CnsAmbientConflictArbiter.cfg` = `37` config files; explicit `IndInv` inductive invariants in `CnsRemoteCasLease.tla` and `CnsPriorityBoardRollover.tla`) verify lock ordering, atomic claims, pause/resume causal dominance, invite revocation, CSRF isolation, worktree rewind epochs, kill-switch/self-heal loops, stale-lock recovery, policy-epoch blocking, remote Git CAS leases, multi-mount lease fencing & clock-skew safety, Autopilot `/swarm` supervision ownership, ambient cross-chat conflict spokesperson arbitration, background chain/follow-on lifecycle invariants, SwarmCNS Hub bucketed Cred ledger conservation & Provisional-vs-Challenge mutual exclusion, priority-preserving board rollover, speculative merge-train bisection, and `N=16` sharded-counter coalescing:
 
 | Model | Fixed Result | Negative Counterexample (`*_Buggy.cfg`) |
 | :--- | :--- | :--- |
@@ -31,11 +31,14 @@ Fifteen bounded TLC models (`30` paired Fixed + Buggy configs; `3,005,899` Fixed
 | [`CnsChainFollowOnLifecycle.tla`](../formal/tla/CnsChainFollowOnLifecycle.tla) | `5,054` states PASS | `_Buggy.cfg` violates chain/follow-on safety invariant |
 | [`CnsMultiMountLeaseFencing.tla`](../formal/tla/CnsMultiMountLeaseFencing.tla) | Fixed PASS (`InvNoCrossMountDeadlock`, `InvSingleActiveFencedWriter`, `InvNoSplitBrainClaimIntent`, `InvNoClockSkewEarlySteal`) | `_Buggy.cfg` violates multi-mount lease/fencing invariant |
 | [`CnsHubCredLedger.tla`](../formal/tla/CnsHubCredLedger.tla) | `616` states PASS (`InvNoDuplicateOidcJti`, bucketed ranked/community SUM conservation, Provisional-vs-Challenge mutual exclusion) | Catches `InvNoDuplicateOidcJti` in `10` states |
+| [`CnsPriorityBoardRollover.tla`](../formal/tla/CnsPriorityBoardRollover.tla) | Fixed PASS (`IndInv`, `InvNoUnackedCriticalEviction`, `InvDigestCausalMonotonicity`, `InvQuotaBoundedQuarantine`, `[]<>(critical_acked)`) | `_Buggy.cfg` violates priority rollover invariant |
+| [`CnsMergeTrainBisect.tla`](../formal/tla/CnsMergeTrainBisect.tla) | Fixed PASS (`InvNoBadCommitMerged`, `InvAtomicHeadMonotonicity`, `InvProgressEventuallyLandsGood`) | `_Buggy.cfg` violates merge-train safety invariant |
+| [`CnsShardedCounterCoalesce.tla`](../formal/tla/CnsShardedCounterCoalesce.tla) | Fixed PASS (`InvIdempotentBatchDedup`, `InvEventualExactConservation` across `N=16` shards) | `_Buggy.cfg` violates shard conservation invariant |
 | [`CnsWorktreeRewind.tla`](../formal/tla/CnsWorktreeRewind.tla), [`CnsAutopilotKillSwitch.tla`](../formal/tla/CnsAutopilotKillSwitch.tla), [`CnsStaleLockRace.tla`](../formal/tla/CnsStaleLockRace.tla), [`CnsAutopilotSelfHealLoop.tla`](../formal/tla/CnsAutopilotSelfHealLoop.tla), [`CnsPolicyEpochDecisionBlock.tla`](../formal/tla/CnsPolicyEpochDecisionBlock.tla) | All `5` Fixed configs PASS | Every `_Buggy.cfg` violates its targeted race invariant |
 
 ### 2. Lean 4 Finite Decision Matrices (`formal/lean/CnsFormal/`, `scripts/export_cns_tables_to_lean.py`)
 
-Live Python security, governance, and authorization tables auto-export into **95 Lean 4 modules with `795` public theorems** (`180` private, `975` total theorems, `0 sorry`, `0 axiom`, zero Mathlib) and are checked for zero drift on every PR:
+Live Python security, governance, and authorization tables auto-export into **100 Lean 4 modules with `834` public theorems** (`194` private, `1,028` total theorems, `0 sorry`, `0 axiom`, zero Mathlib) and are checked for zero drift on every PR:
 
 | Domain | Modules |
 | :--- | :--- |
@@ -45,6 +48,7 @@ Live Python security, governance, and authorization tables auto-export into **95
 | **Autopilot, Cloud Dispatch, Reflexes, Intake, Routing, Housekeeping, Chains, Next-Batch, OpenAPI, Upstream Radar & Skills (`28`)** | `AutopilotCapabilityGateMatrix.lean`, `BudgetPacingBandGateMatrix.lean`, `ReflexDispatchGateMatrix.lean`, `AutopilotDispatchGateMatrix.lean`, `CloudDispatchGateMatrix.lean` (`128` states, `10` theorems), `SelfHealRetryGateMatrix.lean`, `AdmittedSkillPromotionGateMatrix.lean`, `SkillPolicySandboxGateMatrix.lean`, `ExternalSkillAdmissionGateMatrix.lean` (`192` states), `ModelRoutingBudgetGateMatrix.lean` (`256` states), `CapabilityPreflightGateMatrix.lean`, `BakeoffDispatchGateMatrix.lean`, `WakeOnTriggerGateMatrix.lean`, `InboxQuarantineGateMatrix.lean`, `EmailIntakeGateMatrix.lean`, `IntakeRoutingGateMatrix.lean` (`96` states), `HousekeepActionGateMatrix.lean` (`576` states), `NextBatchPolicyGateMatrix.lean` (`512` states), `OpenApiCallGateMatrix.lean` (`640` states), `UpstreamDriftGateMatrix.lean` (`256` states), `ChainLaunchGateMatrix.lean`, `FollowOnTriageGateMatrix.lean`, `OutboundReplyGateMatrix.lean`, `FactoryApplyPolicyMatrix.lean`, `TrackerImportGateMatrix.lean`, `TopControlGateMatrix.lean`, `FinopsAttributionGateMatrix.lean`, `OtlpReceiverGateMatrix.lean` |
 | **Storage-Agnostic Substrate SPI & Multi-Scope Isolation (`5`)** | `SpiPluginMonotonicGateMatrix.lean` (`256` states, `8` theorems), `MultiScopeVisibilityMatrix.lean` (`160` states, `9` theorems), `MultiMountLeaseGateMatrix.lean` (`256` states, `8` theorems), `TriStateValidationGateMatrix.lean` (`256` states, `7` theorems), `ScopeMatchedDispatchMatrix.lean` (`192` states, `8` theorems) |
 | **SwarmCNS Hub Protocol, Submission, Sandbox, Duel, Oracle & Auto-Merge Gates (`6`)** | `HubManifestPolicyGateMatrix.lean`, `HubSubmissionExportGateMatrix.lean`, `HubJoinSandboxGateMatrix.lean`, `HubDuelEligibilityGateMatrix.lean`, `HubOracleCredibilityGateMatrix.lean`, `HubAutoMergeGateMatrix.lean` (`#90`–`#95`) |
+| **Hyperscale Board Rollover, Lease Reaping, Merge Train, Digest Scope & Backpressure Gates (`5`)** | `BoardPriorityRolloverGateMatrix.lean` (`7` pub / `12` tot), `LeaseReapFencingGateMatrix.lean` (`9` pub / `9` tot), `MergeTrainBatchGateMatrix.lean` (`8` pub / `8` tot), `ShardedDigestScopeMatrix.lean` (`7` pub / `13` tot), `RateCapBackpressureGateMatrix.lean` (`8` pub / `11` tot) (`#96`–`#100`) |
 
 ### 3. Static AST & Hygiene CI Ratchets (`scripts/check_cns_invariants.py`)
 
@@ -64,6 +68,37 @@ Sub-second Python stdlib checks enforce:
 | [`examples/collision-lab/metaswarm_sim.py`](../examples/collision-lab/metaswarm_sim.py) | `6`-process OS collision simulator (`623` concurrent ops, `0` violations) and `50`-epic / `1,500`-card `--scale-bench` |
 | [`tests/test_v191_eval_regression_gate.py`](../tests/test_v191_eval_regression_gate.py), [`tests/test_v191_hardening_chaos.py`](../tests/test_v191_hardening_chaos.py), [`tests/test_v191_stress_sim_and_wheel_e2e.py`](../tests/test_v191_stress_sim_and_wheel_e2e.py) | Quantitative Eval Regression Gate, Hostile Seeded Chaos Fuzz, 12-agent worktree stress lab, `12`-scenario `$0` Sim-Lab, and isolated-venv wheel Stranger E2E |
 | [`tests/test_v194_formal_and_chaos.py`](../tests/test_v194_formal_and_chaos.py), [`tests/test_v194_router_skills_formal_chaos.py`](../tests/test_v194_router_skills_formal_chaos.py), [`tests/test_v193_privacy_chaos.py`](../tests/test_v193_privacy_chaos.py), [`tests/test_v18_chaos_fuzz.py`](../tests/test_v18_chaos_fuzz.py), [`tests/test_v170_formal_and_chaos.py`](../tests/test_v170_formal_and_chaos.py), [`tests/test_v160_formal_and_chaos.py`](../tests/test_v160_formal_and_chaos.py), [`tests/test_top_finops_chaos.py`](../tests/test_top_finops_chaos.py), [`tests/test_worktree_rewind_chaos.py`](../tests/test_worktree_rewind_chaos.py), [`tests/test_v140_chaos_fuzz.py`](../tests/test_v140_chaos_fuzz.py), [`tests/test_v130_formal_and_chaos.py`](../tests/test_v130_formal_and_chaos.py), [`tests/test_v120_formal_and_fuzz.py`](../tests/test_v120_formal_and_fuzz.py) | Release-wave seeded chaos fuzzers covering model routing, external skills, privacy postures/TOCTOU exceptions, intake/email bridges, Autopilot/kill-switch/self-heal, Recall/OTLP/triggers, worktree/rewind, Top/FinOps, PR proofs/replay/init, tracker/fork/retry loops, and webhook SSRF/HMAC (`1,670+` trials) |
+
+---
+
+## Unreleased — Hyperscale Core Wave 2 Verification (`cns sim-scale` `$0.00` Receipt)
+
+Generated `2026-12-27T06:15:52Z` (seed `42`, cost **`$0.00`**, zero LLM calls, zero network/TCP binds, total wall time **`41.497s`**, verdict **`PASS`**):
+
+| Plane | Verdict | Agents | Wall (s) | Target (s) | Key Metrics |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Tier A** (OS Procs + POSIX Pipe Barrier) | **PASS** | `100` (`100` PIDs) | `14.849` | `<= 45.0` | `double_claims=0`, `lost_criticals=0`, `corrupt=0`, indexed p99=`5.488ms` (spike=`63.373ms`), plain p99=`301.228ms`, `flood_quarantined=6` |
+| **Tier B** (Pool `32` Procs) | **PASS** | `1,000` virtual | `7.862` | `<= 120.0` | `busy=0`, card p95=`0.239ms`, page p95=`0.075ms`, merge_train landed=`7/8` (rollback=`0.125`), `digest_tokens=194`, `leaks=0` |
+| **Tier C** (Discrete-Event Slope) | **PASS** | `10,000` | `0.484` | `<= 20.0` | `cpu_slope=0.879`, `mem_slope=0.977`, trie p99=`0.046ms`, `root_tokens=87`, `leaks=0` |
+
+**Chaos Crash & Collision Fuzzing (`--chaos`):**
+
+| Sub-Plane | Verdict | Key Observations |
+| :--- | :--- | :--- |
+| Multi-`SIGKILL` + `cns index rebuild` | **PASS** | `killed=6`, `cards_indexed=10`, `dup_uids=0` |
+| Clock-Skew Boundary (`60s` grace) | **PASS** | `premature_steals=0`, `grace=60s` |
+| Corrupt JSONL Tail Truncation | **PASS** | `valid_and_critical_preserved=True`, `partial_dropped_cleanly=True`, `corrupt_lines_reported=0` |
+| `100×` CAS Herd + Critical Flood | **PASS** | `contenders=100`, `winners=1`, `owner_intact=True`, `overflow=16` |
+
+**Tier C Scaling Sweep Points:**
+
+| `N` Agents | Events | CPU (s) | Peak Mem (MB) | Trie Overlap p99 (ms) | Root Tokens | `PRIV-06` Leaks |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `100` | `104` | `0.0074` | `0.135` | `0.068` | `77` | `0` |
+| `1,000` | `1,055` | `0.0436` | `1.128` | `0.055` | `82` | `0` |
+| `10,000` | `10,504` | `0.4239` | `12.122` | `0.046` | `87` | `0` |
+
+**Formal Inventory Snapshot:** `100` Lean 4 modules (`834` public / `194` private / `1,028` total theorems, `0 sorry`, `0 axiom`), `18` TLA+ models (`36` paired Fixed+Buggy configs + standalone `CnsAmbientConflictArbiter.cfg` = `37` `.cfg` files; explicit `IndInv` in `CnsRemoteCasLease.tla` and `CnsPriorityBoardRollover.tla`).
 
 ---
 

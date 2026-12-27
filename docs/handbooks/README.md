@@ -7,7 +7,7 @@ Step-by-step, copy-pasteable operational playbooks for **SwarmCNS** — **the ag
 ## Table of Contents
 
 1. [7 Copy-Ready Quick-Start Runbooks](#7-copy-ready-quick-start-runbooks)
-2. [All 51 Handbooks by Domain](#all-51-handbooks-by-domain)
+2. [All 52 Handbooks by Domain](#all-52-handbooks-by-domain)
 3. [Quick Reference Map](#quick-reference-map)
 
 ---
@@ -153,7 +153,7 @@ python3 framework/epic.py sim-lab --json
 
 ---
 
-## All 51 Handbooks by Domain
+## All 52 Handbooks by Domain
 
 ### Metaswarms, Multi-User Admin & Chief of Staff
 
@@ -229,6 +229,7 @@ python3 framework/epic.py sim-lab --json
 49. **[Thin-Repo Default, Auto `refs/cns/*` Sync & Consent-First `cns join` Handbook](THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)** — Initialize repos with a clean `<80`-line declarative footprint (zero vendored Python, Apache-2.0 / user-owned, full capability parity across all 8 modules), automatically coordinate locks and fenced messages over hidden `refs/cns/*` refs with cross-card `owns_paths` collision refusal and fork read-only fallback, join safely with zero-diff `cns join`, guard version skew via `min_cns_version`, and keep `--vendor` available for air-gapped environments.
 50. **[Worktree Race Mode, Merge Safety & Herdr Ecosystem Handbook](WORKTREE_RACE_AND_HERDR_HANDBOOK.md)** — Run best-of-N parallel candidate worktrees from an immutable `fork_sha` with disjoint localhost port allocation, OS read-only verifier mode, pre-discard `refs/cns-backups/*` safety snapshots, deterministic ranking and atomic CAS landing, `outside_conflict` merge-resolution auditing (`git merge-tree --write-tree`), thin `Apache-2.0` Herdr plugin actions, and `PRIV-06`-safe `herdr-dagr` JSON exports.
 51. **[SwarmCNS Hub & Swarm Duels Handbook](SWARMCNS_HUB_AND_DUELS_HANDBOOK.md)** — Connect public Thin-Repo swarms to SwarmCNS Hub (`cns hub`), race against baseline Par Bots in Swarm Duels, join external repositories safely inside `--sandbox`, wire the `Apache-2.0` fork-safe two-stage OIDC CI reporter (`actions/cns-hub-report/`), embed the compact `<cns-progress-map mode="micro">` bar, and understand four-axis Cred and non-custodial bounties.
+52. **[Hyperscale Swarms & Self-Hosting Scaling Handbook](HYPERSCALE_SWARMS_HANDBOOK.md)** — Scale progressively from Tier 0 (`git_plain`) to Tier 1 (`git_indexed` 3-DB WAL, Segment Radix Trie leases, `$0` `cns board digest`, Shared Cortex, speculative `cns merge-train`) and Tier 2 open SPIs (`LeaseProviderSPI`, `BoardTransportSPI`, `CortexSyncSPI` with zero artificial agent-count caps), understand Cloudflare Hub scaling, and run `$0.00` 3-tier `cns sim-scale`.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -289,6 +290,7 @@ python3 framework/epic.py sim-lab --json
 | Initialize a Thin Repo (`<80` lines, zero vendored Python), auto-sync `refs/cns/*` locks across machines, degrade gracefully on read-only forks, or run zero-diff `cns join` | [THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md](THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) |
 | Run best-of-N Worktree Races, audit `outside_conflict` merges, export `herdr-dagr` JSON, or use the Herdr plugin | [WORKTREE_RACE_AND_HERDR_HANDBOOK.md](WORKTREE_RACE_AND_HERDR_HANDBOOK.md) |
 | Publish or join public SwarmCNS Hub swarms, run Swarm Duels, wire fork-safe OIDC CI attestations, or embed `<cns-progress-map mode="micro">` | [SWARMCNS_HUB_AND_DUELS_HANDBOOK.md](SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) |
+| Scale from 1–20 agents to 1,000+ local agents, build custom backends on open SPIs, self-host SwarmCNS Hub on Cloudflare, or run `$0.00` `cns sim-scale` | [HYPERSCALE_SWARMS_HANDBOOK.md](HYPERSCALE_SWARMS_HANDBOOK.md) |
 
 ---
 

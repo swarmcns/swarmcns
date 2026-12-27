@@ -22,6 +22,7 @@ A complete, numbered hierarchical guide to **SwarmCNS `v2.10.1`** — **the agen
    - [2.5 Multi-User Metaswarms, Hidden Git Sibling Refs & Community Portal](#25-multi-user-metaswarms-hidden-git-sibling-refs--community-portal)
    - [2.6 SwarmCNS Hub Protocol, Opt-In Client & Two-Stage OIDC CI Reporter](#26-swarmcns-hub-protocol-opt-in-client--two-stage-oidc-ci-reporter)
    - [2.7 Optional Remote Git CAS Leases (`epic.py lease`) & `$0` Wake-on-Release (`wait-card`)](#27-optional-remote-git-cas-leases-epicpy-lease--0-wake-on-release-wait-card)
+   - [2.8 Progressive Hyperscale Engine, Shared Cortex, Merge Trains & Open Tier-2 SPIs](#28-progressive-hyperscale-engine-shared-cortex-merge-trains--open-tier-2-spis)
 3. [Persistent Memory, Hybrid Recall & Reactive Triggers](#3-persistent-memory-hybrid-recall--reactive-triggers)
    - [3.1 Session Handoff (`CNS_HOME.md`, `STATE.md`, `DECISIONS.md` & `cns brief`)](#31-session-handoff-cns_homemd-statemd-decisionsmd--cns-brief)
    - [3.2 Hybrid Local Recall (`cns recall` `O(N)` GraphRAG Schema v2)](#32-hybrid-local-recall-cns-recall-on-graphrag-schema-v2)
@@ -176,6 +177,12 @@ Distributed teams synchronize board state over hidden Git sibling refs (`refs/eo
 
 - **Learn more:** [Quality Gates, Remote Leases & Fork Mode Handbook](handbooks/QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md) · [Local Metaswarm Handbook](handbooks/LOCAL_METASWARM_HANDBOOK.md)
 
+### 2.8 Progressive Hyperscale Engine, Shared Cortex, Merge Trains & Open Tier-2 SPIs
+
+Seven pure-stdlib modules keep Tier 0 (`git_plain`, 1–20 agents) zero-SQLite and zero-daemon by default while unlocking opt-in Tier 1 (`git_indexed`, 20–1,000 agents) and open Tier 2 (`federated_refs`, 1,000–10,000+ agents) extension points with **zero artificial agent-count caps**: `framework/cns_scale.py` (`cns scale`, `cns index rebuild`, 3-DB WAL + `O_APPEND` card event shards), `framework/cns_path_trie.py` (Segment Radix Trie & static-prefix glob bucket across `path`, `symbol`, `subgoal`, and `approach`), `framework/cns_board_digest.py` (`$0` `PRIV-06`-partitioned `cns board digest` across `worker`/`squad`/`area`/`domain`/`program` budgets), `framework/cns_cortex.py` (`cns cortex` Shared Cortex Blackboard, semantic exclusive/`race:<K>` leases, `<10ms` Hebbian recall), `framework/cns_merge_train.py` (`cns merge-train` speculative `git merge-tree --write-tree` batches with `O(log B)` bisection and atomic CAS), `framework/cns_hyperscale_gates.py` (pure finite decision gates matching Lean 4 `#96`–`#100`), and `framework/cns_sim_scale.py` (`$0.00` 3-tier `cns sim-scale` with `--chaos`). Open Tier-2 protocols **`LeaseProviderSPI`**, **`BoardTransportSPI`**, and **`CortexSyncSPI`** enable pluggable remote backends without modifying core code.
+
+- **Learn more:** [Hyperscale Swarms & Self-Hosting Scaling Handbook](handbooks/HYPERSCALE_SWARMS_HANDBOOK.md) · [Architecture](ARCHITECTURE.md)
+
 [↑ Back to Top](#table-of-contents)
 
 ---
@@ -241,9 +248,9 @@ SwarmCNS's core security and concurrency invariants are verified across four sta
 | Layer | Technology | Current Verified Coverage (`v2.10.1`) |
 | :--- | :--- | :--- |
 | **1. Static CI Ratchets** | `scripts/check_cns_invariants.py` | Zero `shell=True`, zero `framework -> modules`, `0` raw-IO/atomic AST debt across all SPI-routed modules, front-door external-hygiene ratchet, i18n parity, privacy (`PRIV-05`/`PRIV-06`), context-budget ceilings, guard/except-pass, zero GC deletions, extension escape-wall, ambient & chain/followon POST guards, never-tracked & lock-order ratchets, constitution & anchor ratchets |
-| **2. Seeded Chaos Fuzzing & Eval Gates** | Pure Python stdlib property/chaos + `5,300+` tests (`472+` test files) | Multi-process claim races, 3-clone bare-remote Thin-Repo/join/fork E2E, corruption recovery, symlink/traversal, chain TOCTOU/harvester/PGID fuzzing, mandate/rollback/privacy-posture fuzzing, `$0` Advanced Test Lab, verified **20–50 concurrent local OS process** `--multi-backend` chaos scale sims (with Core 100→10,000-agent sharding/CQRS on the roadmap; SwarmCNS Hub `v1.1.0` LIVE 1,000-agent Miniflare D1 edge benchmark + Hub `v1.2.0` local 64-PR batched-heat benchmark & 2-of-3 quorum), and deterministic Eval Regression Gates |
-| **3. Finite Decision Proofs** | **Lean 4** (`formal/lean/`, zero `sorry` / zero `axiom`) | **95 modules / 795 public theorems** (`180` private, `975` total) exported directly from live Python (incl. `#90`–`#95` `Hub*.lean` matrices) |
-| **4. Concurrency Model Checking** | **TLA+ TLC** (`formal/tla/`) | **15 models / 30 paired configs** (`Fixed` PASS + `Buggy` FAIL counterexamples, incl. `CnsHubCredLedger.tla`, `CnsRemoteCasLease.tla` `InvNoPrematureSkewSteal`, and `CnsMultiMountLeaseFencing.tla`) |
+| **2. Seeded Chaos Fuzzing & Eval Gates** | Pure Python stdlib property/chaos + `5,300+` tests (`472+` test files) | Multi-process claim races, 3-clone bare-remote Thin-Repo/join/fork E2E, corruption recovery, symlink/traversal, chain TOCTOU/harvester/PGID fuzzing, mandate/rollback/privacy-posture fuzzing, `$0` Advanced Test Lab, **`$0.00` 3-tier `cns sim-scale`** (`100` OS procs / `1,000` virtual pool / `10,000` discrete-event slope sweep + `--chaos`), SwarmCNS Hub Miniflare D1 edge benchmarks (`1,000` agents + `64`-PR batched heats & `2-of-3` quorum), and deterministic Eval Regression Gates |
+| **3. Finite Decision Proofs** | **Lean 4** (`formal/lean/`, zero `sorry` / zero `axiom`) | **100 modules / 834 public theorems** (`194` private, `1,028` total) exported directly from live Python (incl. `#90`–`#95` `Hub*.lean` and `#96`–`#100` hyperscale decision matrices) |
+| **4. Concurrency Model Checking** | **TLA+ TLC** (`formal/tla/`) | **18 models / 36 paired configs** (`Fixed` PASS + `Buggy` FAIL counterexamples, incl. `CnsPriorityBoardRollover.tla`, `CnsMergeTrainBisect.tla`, `CnsShardedCounterCoalesce.tla`, and explicit `IndInv` lemmas in `CnsRemoteCasLease.tla` and `CnsPriorityBoardRollover.tla`) |
 
 - **Learn more:** [Formal Verification Handbook](handbooks/FORMAL_VERIFICATION_HANDBOOK.md) · [Verification Record](VERIFICATION.md)
 
@@ -498,6 +505,6 @@ SwarmCNS enforces **4 repository postures** (`public`, `private_may_publish`, `p
 
 ---
 
-*See also: [README](../README.md) · [Quick Start](../QUICKSTART.md) · [Comparison Matrix](COMPARISON_MATRIX.md) · [All 51 Handbooks](handbooks/README.md) · [SwarmCNS Hub & Duels Handbook](handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) · [Worktree Race & Herdr Handbook](handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [Thin-Repo & `cns join` Handbook](handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [Storage Substrate SPI Handbook](handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md) · [Architecture & Limits](ARCHITECTURE.md) · [FAQ (119 Q&A)](FAQ.md) · [Verification](VERIFICATION.md)*
+*See also: [README](../README.md) · [Quick Start](../QUICKSTART.md) · [Comparison Matrix](COMPARISON_MATRIX.md) · [All 52 Handbooks](handbooks/README.md) · [Hyperscale Swarms Handbook](handbooks/HYPERSCALE_SWARMS_HANDBOOK.md) · [SwarmCNS Hub & Duels Handbook](handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) · [Worktree Race & Herdr Handbook](handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [Thin-Repo & `cns join` Handbook](handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [Storage Substrate SPI Handbook](handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md) · [Architecture & Limits](ARCHITECTURE.md) · [FAQ (119 Q&A)](FAQ.md) · [Verification](VERIFICATION.md)*
 
 [↑ Back to Top](#table-of-contents)

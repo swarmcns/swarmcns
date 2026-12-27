@@ -15,7 +15,8 @@ Complete command-line and MCP profile reference for **SwarmCNS™ (`CNS`)** (`cn
 9. [Native MCP Server, Master Orchestrator & Optional Modules](#native-mcp-server-master-orchestrator--optional-modules)
 10. [Storage Substrate SPI, `cns resolve` & Tri-State Scope Flags](#storage-substrate-spi-cns-resolve--tri-state-scope-flags)
 11. [Universal Cloud & Remote Agents (`cns cloud`, `cns mcp token`, `cns brief --cloud`)](#universal-cloud--remote-agents-cns-cloud-cns-mcp-token-cns-brief---cloud)
-12. [Least-Privilege MCP Profiles & Tool Tiers](#least-privilege-mcp-profiles--tool-tiers)
+12. [Hyperscale Scaling, Shared Cortex, Merge Trains & Simulation (`cns scale`, `cns index`, `cns board digest`, `cns cortex`, `cns merge-train`, `cns sim-scale`)](#hyperscale-scaling-shared-cortex-merge-trains--simulation)
+13. [Least-Privilege MCP Profiles & Tool Tiers](#least-privilege-mcp-profiles--tool-tiers)
 
 ---
 
@@ -515,6 +516,43 @@ cns sim-lab --suite cloud --json
 ```
 
 *(Repo-tracked MCP config files are emitted only when you explicitly pass `--write-repo-mcp --mcp-url https://...` and contain strictly env-var placeholders — never raw tokens. Run `cns doctor` to verify `DOC-24` secret hygiene across all 18 cloud/MCP config paths.)*
+
+[↑ Back to Top](#table-of-contents)
+
+---
+
+## Hyperscale Scaling, Shared Cortex, Merge Trains & Simulation
+
+Opt into Tier-1 `git_indexed` storage (keeping plain Markdown as source of truth), generate bounded `$0` digests, share verified facts across pods, land branches via speculative `O(log B)` merge trains, and run deterministic `$0.00` scale simulations ([Hyperscale Swarms & Self-Hosting Scaling Handbook](handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)):
+
+```sh
+# 1. Inspect scale status, enable Tier-1 3-DB WAL index, rebuild, or revert cleanly to git_plain
+cns scale status --json
+cns scale enable --tier git_indexed --fsync-mode checkpoint
+cns index rebuild --json
+cns scale export-plain --revert-mode
+
+# 2. Generate deterministic $0 PRIV-06-partitioned board digests
+cns board digest --squad backend --tier squad --format md
+cns board digest --tier program --budget-tokens 24000 --format json
+
+# 3. Publish facts, take semantic leases/races, and recall context (<10 ms, <= 4k tokens)
+cns cortex publish PROVED symbol:auth.verify_token --summary "Signature expiry proved" --receipt-sha abc123 --export-ref
+cns cortex list --kind PROVED --limit 25 --json
+cns cortex lease symbol:auth.verify_token --holder worker-01 --card S1-01 --ttl 1800
+cns cortex race subgoal:fast_solver --k 3 --approach spectral --holder worker-02
+cns cortex recall "auth token expiry" --max-tokens 4000 --json
+
+# 4. Enqueue, run, inspect, and CAS-control speculative merge trains
+cns merge-train enqueue cns/work/s1/S1-01-e1 --tier main --card S1-01 --agent worker-01 --receipt-sha abc123
+cns merge-train run --tier main --target-ref refs/heads/main --max-batch-size 16 --json
+cns merge-train status --tier main --json
+cns merge-train control pause --tier main --expected-epoch 0 --actor lead --reason "Investigating flaky test"
+
+# 5. Run $0.00 3-tier scale simulation (100 / 1,000 / 10,000 agents) with chaos fuzzing
+cns sim-scale --tier all --seed 42 --chaos --out-json sim_scale.json --out-md sim_scale.md
+cns sim-scale --tier c --agents 10000 --seed 42 --json
+```
 
 [↑ Back to Top](#table-of-contents)
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Hyperscale Core Engine, Shared Cortex, Speculative Merge Trains & Open Tier-2 SPIs (`framework/cns_scale.py`, `framework/cns_path_trie.py`, `framework/cns_board_digest.py`, `framework/cns_cortex.py`, `framework/cns_merge_train.py`, `framework/cns_hyperscale_gates.py`):**
+  - Preserved zero-overhead Tier 0 (`git_plain`, 1–20 agents) with zero SQLite imports and zero daemons while adding opt-in Tier 1 (`git_indexed`, 20–1,000 agents) via `cns scale enable|export-plain|status` and `cns index rebuild` (plain Markdown canonical state + `O_APPEND` card event shards + thread-local pooled 3-DB WAL `state.sqlite`, `leases.sqlite`, `board.sqlite`).
+  - Added Segment Radix Trie + static-prefix glob leases (`path`, `symbol`, `subgoal`, `approach`), out-of-lock TTL auto-reaper, `$0` `PRIV-06`-partitioned `cns board digest` (`worker`/`squad`/`area`/`domain`/`program` budgets), **Shared Cortex Blackboard** (`cns cortex publish|list|lease|race|recall` with `PROVED`/`LANDED`/`DEAD_END`/`NEEDED_LEMMA`/`STRATEGY_PIVOT` and `<10ms` Hebbian recall), single-host speculative **`cns merge-train`** (`git merge-tree --write-tree`, adaptive batches `(4, 8, 16, 32)`, `O(log B)` bisection, atomic CAS `update-ref`), and open Tier-2 SPI protocols (`LeaseProviderSPI`, `BoardTransportSPI`, `CortexSyncSPI`) with zero artificial agent-count caps.
+  - Added the 7 new framework modules to `scripts/install.py` (`REQUIRED_PACKAGED_RUNTIME_ASSETS`) and `framework/cns_trust.py` (`CORE_REQUIRED_EOS_FILES`).
+- **`$0.00` Three-Tier Scale Simulation, 5 New Lean 4 Proofs (`#96`–`#100`), 3 New TLA+ Models (`#16`–`#18`) & Handbook `#52` (`framework/cns_sim_scale.py`, `formal/`, `docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md`):**
+  - Added pure-stdlib, zero-LLM `cns sim-scale --tier a|b|c|all --chaos` covering 100 OS subprocesses (pipe barriers), 1,000 virtual agents (32-proc pool), 10,000-agent discrete-event slope sweeps, and chaos injection (`SIGKILL`, `60s` clock skew, corrupt JSONL tails, `100×` CAS herd).
+  - Expanded formal verification to **100 Lean 4 modules** (`834` public / `194` private / `1,028` total theorems, `0 sorry`, `0 axiom`) and **18 TLA+ models** (`36` paired Fixed+Buggy configs + explicit `IndInv` lemmas in `CnsRemoteCasLease.tla` and `CnsPriorityBoardRollover.tla`).
+  - Added **Handbook `#52`** (`docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md`) documenting Tier 0/1/2 scaling, open SPI custom backends, Cloudflare Hub scaling, and `$0.00` `cns sim-scale` verification, and synchronized `docs/ARCHITECTURE.md`, `docs/PLATFORM_ARCHITECTURE_MAP.md`, `docs/CLI_REFERENCE.md`, `docs/VERIFICATION.md`, `framework/CNS_ASSISTANT_KNOWLEDGE.md`, and the `$0` Chat Assistant.
+
 ## 2.10.1 — 2026-12-26
 
 ### Fixed

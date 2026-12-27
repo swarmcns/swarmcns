@@ -5095,6 +5095,25 @@ def _local_grounded_chat(
         return {"provider": "local", "reply": "\n".join(lines), "proposals": [], "writable": writable}
 
     if any(k in low for k in (
+        "cns scale", "cns index", "git_indexed", "board digest", "cns cortex",
+        "shared cortex", "merge-train", "merge train", "cns sim-scale", "sim-scale",
+        "hyperscale", "leaseproviderspi", "boardtransportspi", "cortexsyncspi",
+        "handbook #52", "handbook 52",
+    )):
+        return {
+            "provider": "local",
+            "reply": (
+                f"**SwarmCNS Hyperscale Core (Progressive Tiers, Shared Cortex, Merge Train & `$0.00` Scale Sim):**\n"
+                "- **Tier 0 -> Tier 1 -> Tier 2 (`framework/cns_scale.py`, `framework/cns_path_trie.py`):** Tier 0 (`git_plain`, 1–20 agents) stays zero-SQLite and zero-daemon. Opt-in Tier 1 (`cns scale enable --tier git_indexed`, `cns index rebuild`, `cns scale export-plain --revert-mode`) keeps plain Markdown authoritative while adding `O_APPEND` card event shards, thread-local pooled 3-DB WAL (`state`/`leases`/`board.sqlite`), and a Segment Radix Trie across `path`, `symbol`, `subgoal`, and `approach`.\n"
+                "- **Digests & Shared Cortex (`framework/cns_board_digest.py`, `framework/cns_cortex.py`):** `$0` `PRIV-06`-partitioned `cns board digest` enforces bounded budgets (`worker: 4k`, `squad: 8k`, `area: 12k`, `domain: 16k`, `program: 24k`). `cns cortex publish|list|lease|race|recall` replicates compact verified facts (`PROVED`, `LANDED`, `DEAD_END`, `NEEDED_LEMMA`, `STRATEGY_PIVOT`), semantic exclusive/`race:<K>` leases, and `<10ms` Hebbian recall (`<= 4k` tokens).\n"
+                "- **Speculative Merge Train & Open SPIs (`framework/cns_merge_train.py`):** `cns merge-train enqueue|run|status|control` uses `git merge-tree --write-tree`, adaptive batches `(4, 8, 16, 32)`, `O(log B)` bisection, and atomic CAS `update-ref`. Open Tier-2 protocols **`LeaseProviderSPI`**, **`BoardTransportSPI`**, and **`CortexSyncSPI`** impose zero artificial agent-count caps.\n"
+                "- **Simulation, Proofs & Handbook #52 (`framework/cns_sim_scale.py`):** `cns sim-scale --tier a|b|c|all --chaos` verifies 100 OS procs, 1,000 virtual agents, and 10,000-agent scaling slopes at `$0.00`, backed by **100 Lean 4 modules (`834` public / `1,028` total theorems, `0 sorry`)**, **18 TLA+ models (`36` paired configs + `IndInv`)**, and **3,138 UI keys × 14 locales**. See `docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md`."
+            ),
+            "proposals": [],
+            "writable": writable,
+        }
+
+    if any(k in low for k in (
         "cns hub", "swarmcns hub", "hub.yaml", "swarm duel", "swarm duels",
         "bot_tournament", "hub.swarmcns.ai", "cns_hub", "cns_hub_client",
     )):
