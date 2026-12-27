@@ -112,6 +112,8 @@ else:  # pragma: no cover - direct framework/ import path
 
 SHARD_SCHEMA_VERSION: str = "1"
 INGEST_META_PREFIX: str = "ingest_sig:"
+CONSOLIDATION_META_PREFIX: str = "consolidation_pruned:"
+EPISODIC_DIGEST_KIND: str = "episodic_digest"
 DEFAULT_RRF_K: int = 60
 MAX_QUERY_TOKENS: int = 12
 SQLITE_BUSY_TIMEOUT_MS: int = 5000
@@ -1925,6 +1927,164 @@ class SqliteRecallShardProvider:
             conn.execute("DELETE FROM shard_meta WHERE key = ?", (key,))
             conn.commit()
         return prior_doc_id
+
+    def upsert_episodic_digest(
+        self,
+        scope_id: ScopeId,
+        digest_doc: Mapping[str, Any],
+        *,
+        pruned_records: Sequence[Mapping[str, Any]] = (),
+        meta: Mapping[str, Any] | None = None,
+        consolidated_at: str = "",
+        mode: ShardMode | None = None,
+    ) -> str:
+        """Persist a consolidated episodic digest and non-destructive pruning state in one scope shard."""
+        valid = self._assert_scope_match(scope_id, digest_doc.get("scope_id"))
+        doc_id = str(digest_doc.get("doc_id") or "").strip()
+        if not doc_id:
+            raise ShardError("upsert_episodic_digest requires a non-empty doc_id")
+        doc_payload = dict(digest_doc)
+        doc_payload["scope_id"] = valid
+        doc_payload.setdefault("kind", EPISODIC_DIGEST_KIND)
+        doc_payload.setdefault("status", "consolidated")
+        doc_payload.setdefault("visibility", valid)
+        doc_payload.setdefault("is_private", 0 if valid == SCOPE_PUBLIC else 1)
+        body = str(doc_payload.get("body") or "")
+        title = str(doc_payload.get("title") or "")
+        tokens_meta = str(doc_payload.get("tokens_meta") or "")
+        chunk_entries = [
+            {
+                "chunk_idx": 0,
+                "title": title,
+                "body": body,
+                "tokens_meta": tokens_meta,
+            }
+        ]
+        eff_meta = dict(meta or {})
+        eff_meta.setdefault("scope_id", valid)
+        eff_meta.setdefault("kind", EPISODIC_DIGEST_KIND)
+        if consolidated_at:
+            eff_meta.setdefault("consolidated_at", consolidated_at)
+        self.upsert_doc(
+            valid,
+            doc_payload,
+            meta=eff_meta,
+            chunks=chunk_entries,
+            mode=mode,
+        )
+        conn = self.open_shard(valid, mode=mode)
+        meta_key = f"{CONSOLIDATION_META_PREFIX}{scope_shard_hash(valid)}"
+        existing_raw = _get_meta(conn, meta_key, "")
+        existing_state: dict[str, Any] = {}
+        if existing_raw:
+            try:
+                parsed = json.loads(existing_raw)
+                if isinstance(parsed, dict):
+                    existing_state = parsed
+            except ValueError:
+                existing_state = {}
+        merged_pruned: dict[str, dict[str, Any]] = {}
+        for prev in existing_state.get("pruned_observations") or []:
+            if isinstance(prev, dict) and prev.get("source_id"):
+                merged_pruned[str(prev["source_id"])] = dict(prev)
+        for rec in pruned_records:
+            if isinstance(rec, Mapping) and rec.get("source_id"):
+                entry = dict(rec)
+                entry["scope_id"] = valid
+                entry["archived"] = True
+                merged_pruned[str(entry["source_id"])] = entry
+        state_obj = {
+            "scope_id": valid,
+            "digest_doc_id": doc_id,
+            "consolidated_at": consolidated_at or str(existing_state.get("consolidated_at") or ""),
+            "pruned_count": len(merged_pruned),
+            "pruned_observations": [merged_pruned[k] for k in sorted(merged_pruned.keys())],
+        }
+        _set_meta(conn, meta_key, json.dumps(state_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+        conn.commit()
+        return doc_id
+
+    def list_episodic_digests(
+        self,
+        scope_id: ScopeId,
+        *,
+        mode: ShardMode | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return consolidated episodic digest rows strictly inside ``scope_id``'s shard."""
+        valid = validate_scope_id(scope_id)
+        conn = self.open_shard(valid, mode=mode)
+        rows = conn.execute(
+            "SELECT d.doc_id, d.title, d.body, d.status, d.visibility, d.scope_id, "
+            "d.updated_epoch, d.sha256, d.tokens_meta, m.meta_json "
+            "FROM docs d LEFT JOIN doc_meta m ON m.doc_id = d.doc_id "
+            "WHERE d.kind = ? AND d.scope_id = ? ORDER BY d.updated_epoch DESC, d.doc_id ASC",
+            (EPISODIC_DIGEST_KIND, valid),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            meta_obj: dict[str, Any] = {}
+            raw_meta = str(row["meta_json"] or "")
+            if raw_meta:
+                try:
+                    parsed = json.loads(raw_meta)
+                    if isinstance(parsed, dict):
+                        meta_obj = parsed
+                except ValueError:
+                    meta_obj = {}
+            out.append(
+                {
+                    "doc_id": str(row["doc_id"]),
+                    "title": str(row["title"]),
+                    "body": str(row["body"]),
+                    "status": str(row["status"]),
+                    "visibility": str(row["visibility"]),
+                    "scope_id": str(row["scope_id"]),
+                    "updated_epoch": float(row["updated_epoch"]),
+                    "sha256": str(row["sha256"]),
+                    "tokens_meta": str(row["tokens_meta"]),
+                    "meta": meta_obj,
+                }
+            )
+        return out
+
+    def get_consolidation_state(
+        self,
+        scope_id: ScopeId,
+        *,
+        mode: ShardMode | None = None,
+    ) -> dict[str, Any]:
+        """Return non-destructive consolidation/pruning metadata for ``scope_id``'s shard."""
+        valid = validate_scope_id(scope_id)
+        conn = self.open_shard(valid, mode=mode)
+        meta_key = f"{CONSOLIDATION_META_PREFIX}{scope_shard_hash(valid)}"
+        raw = _get_meta(conn, meta_key, "")
+        if not raw:
+            return {
+                "scope_id": valid,
+                "digest_doc_id": "",
+                "consolidated_at": "",
+                "pruned_count": 0,
+                "pruned_observations": [],
+            }
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {
+                "scope_id": valid,
+                "digest_doc_id": "",
+                "consolidated_at": "",
+                "pruned_count": 0,
+                "pruned_observations": [],
+            }
+        if not isinstance(parsed, dict):
+            return {
+                "scope_id": valid,
+                "digest_doc_id": "",
+                "consolidated_at": "",
+                "pruned_count": 0,
+                "pruned_observations": [],
+            }
+        return dict(parsed)
 
     def evict_doc_all_tables(
         self,
@@ -3917,8 +4077,10 @@ __all__ = [
     "BINARY_MAGIC",
     "CODEC_BINARY",
     "CODEC_GZIP_BUNDLE",
+    "CONSOLIDATION_META_PREFIX",
     "DEFAULT_OPAQUE_PREFIX",
     "DEFAULT_RRF_K",
+    "EPISODIC_DIGEST_KIND",
     "GZIP_BUNDLE_MAGIC",
     "HEBBIAN_DENY_INCOMPARABLE",
     "HEBBIAN_DENY_INVISIBLE",
