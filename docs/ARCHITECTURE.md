@@ -113,13 +113,13 @@ When human operators, Chief of Staff assistants, `$0` reflexes, opt-in Autopilot
 flowchart TD
     Ext["External Sources (GitHub / support@swarmcns.ai / Turnstile Form / Email)"] -->|"intake add (untrusted_external)"| Inb1["Stream #1 Inbox (INB-*, auto_dispatch: false)"]
     Owner["Human Owner (CLI / Dashboard / Authenticated Email-to-CoS)"] -->|"inbox add / Dashboard / Owner Email"| OInbox["_cns/OWNER_INBOX.md (OI-*)"]
-    Owner -->|"MCP HTTP owner_readonly (45 tools)"| HttpMcp["Loopback Streamable-HTTP MCP (127.0.0.1, Bearer SHA-256)"]
+    Owner -->|"MCP HTTP owner_readonly (47 tools)"| HttpMcp["Loopback Streamable-HTTP MCP (127.0.0.1, Bearer SHA-256)"]
     Inb1 -->|"Human Triage: promote --confirm / route / drop"| ReadyQ["Ready Queue & Topology Gate (cns_control_loops.py)"]
     OInbox -->|"Ack & Precedence Check"| ReadyQ
     HttpMcp -.->|"Read-Only Inspection"| ReadyQ
 
     ReadyQ -->|"Solo / Manual"| Solo["Solo Human + Coding Agent (Zero-Tax)"]
-    ReadyQ -->|"CoS (86-tool MCP)"| CoS["Chief of Staff Coordinator (board post --to-epic)"]
+    ReadyQ -->|"CoS (88-tool MCP)"| CoS["Chief of Staff Coordinator (board post --to-epic)"]
     ReadyQ -->|"Autopilot + $0 Reflex"| Auto["modules/autopilot + cns_reflex (3A-3D + Kill-Switch)"]
     ReadyQ -->|"Multi-Swarm (--role program-lead)"| Multi["Concurrent / Sentinel-Chained Swarms (Auto-Sentinels)"]
 
@@ -138,7 +138,7 @@ flowchart TD
 | Topology / Signal | Authoritative Owner | Preventing Collisions & Dropped Items |
 | :--- | :--- | :--- |
 | **`Solo` (no active coordinator/autopilot)** | Local human + active coding session | Zero-Tax defaults; unacked `OWNER_INBOX.md` directives surface on `ready`/`claim`. |
-| **`CoS` (`--profile cos` / Owner Email-to-CoS)** | Chief of Staff assistant (`85` MCP tools) | Steers running swarms via `board post --to-epic` or `OWNER_INBOX.md`; never steals `execution_claim` locks (`cns_claim` stays `full`-only). |
+| **`CoS` (`--profile cos` / Owner Email-to-CoS)** | Chief of Staff assistant (`88` MCP tools) | Steers running swarms via `board post --to-epic` or `OWNER_INBOX.md`; never steals `execution_claim` locks (`cns_claim` stays `full`-only). |
 | **`Autopilot + $0 Reflex`** | Opt-in `modules/autopilot/` clamped by `Layer 0.5` & `master_policy.yaml` | `evaluate_control_loop_authority_gate()` (`1,600` states in `ControlLoopAuthorityGateMatrix.lean`, plus `CnsSwarmAutopilotBridge.tla`) prevents simultaneous Autopilot dispatch against epics already held by live IDE coordinators or unsupervised manual `/swarm` sessions while allowing Autopilot-supervised `antigravity-swarm` waves; `$0` reflex wakes strictly on `addressed`/`failed` under hop & budget caps. |
 | **`Multi-Swarm` & Hybrid CoS + Running Swarms** | Designated `--role program-lead` or per-epic `@coordinator` | Every `claim`/`release`/`checkpoint` updates canonical `.cns-board/sentinels/<epic_id_lower>.json`; mid-run directives route directly via `--to-epic` rather than duplicating cards. |
 | **External Drops (`#1 Inbox`) vs. `wait-human` / `awaiting:`** | Human triage / human-only `resume-human` | External `INB-*` items stay quarantined behind `auto_dispatch: false` until promoted; `wait-human` and `awaiting:` human-gate shields pause card budget clocks and block `ready`/`claim`/Autopilot until human completion. |

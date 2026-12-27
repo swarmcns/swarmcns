@@ -187,7 +187,7 @@ python3 examples/advanced-test-lab/run_lab.py --bench all --mode deterministic -
 # 2. Run only the Autopilot bench (Suites 1-5) in a disposable temp repository
 python3 examples/advanced-test-lab/run_lab.py --bench autopilot --mode deterministic --json
 
-# 3. Stress-test 50 concurrent OS processes with chaos recovery (0 double-claims/corruption/lost msgs)
+# 3. Stress-test 50 concurrent local OS processes with chaos recovery (0 double-claims/corruption/lost msgs; Core 100→10k on roadmap)
 python3 examples/advanced-test-lab/scale_sim.py --agents 50 --chaos --json
 ```
 
@@ -361,7 +361,7 @@ Autopilot v2 can optionally triage non-blocking Tier-1/Tier-2 items from the dur
 ### Dashboard, MCP Tools, Doctor (`DOC-17`) & Formal Guarantees
 
 - **Dashboard Autopilot & Safety Module:** When `autopilot` is enabled (or Autopilot state exists), select **Modules → Autopilot** in the SwarmCNS Dashboard (`GET /api/autopilot/status`, `GET /api/autopilot/report`, `GET /api/autopilot/dry-run`, `POST /api/autopilot/reporting-cadence`, `POST /api/autopilot/kill-switch` gated by `Host`/`CSRF`/`--writable`, zero leakage in static/public exports) to view the Status Digest panel, 4-part Stop-and-Ask handoff banner, unified `frozen`/`canary`/`cooloff` badges, Reporting Cadence selector, `$0` Dry-Run Preview, Green/Amber/Orange/Red pacing meter, active Agent Registry, `$0` Reflex rules, Quarantined Observations vs. Admitted Skills, `ResultsLedger`, and the 1-click **Emergency Stop (`<= 5s`)** / **Clear & Resume** controls across all 14 UI languages (including Arabic & Hebrew RTL), alongside the Board & Swarms Chains & Follow-Ons cockpit.
-- **MCP Tools (`87` total across `6` profiles `44/44/2/20/85/87`):** `cns_preflight_check`, `cns_resolve_source_id`, `cns_upstream_status`, `cns_autopilot_status`, `cns_autopilot_report`, `cns_next_batch`, `cns_chain_status`, `cns_followon_list`, `cns_followon_add`, `cns_followon_resolve`, `cns_strategy_digest`, `cns_housekeep_plan`, `cns_housekeep_run`, `cns_reflex_status`, `cns_models_status`, `cns_skills_status`, `cns_skills_catalog_search` (`read` tier), `cns_skills_propose_external`, and `cns_kill_switch_trigger` (`cos_write` tier, `effect_class: "irreversible"`).
+- **MCP Tools (`90` total across `7` profiles `47/47/2/14/20/88/90`):** `cns_preflight_check`, `cns_resolve_source_id`, `cns_worktree_race_status`, `cns_merge_audit`, `cns_upstream_status`, `cns_autopilot_status`, `cns_autopilot_report`, `cns_next_batch`, `cns_chain_status`, `cns_followon_list`, `cns_followon_add`, `cns_followon_resolve`, `cns_strategy_digest`, `cns_housekeep_plan`, `cns_housekeep_run`, `cns_reflex_status`, `cns_models_status`, `cns_skills_status`, `cns_skills_catalog_search` (`read` tier), `cns_skills_propose_external`, and `cns_kill_switch_trigger` (`cos_write` tier, `effect_class: "irreversible"`).
 - **Doctor (`DOC-17`):** Audits `.cns-local/` permissions (`0o600`, symlink-free), active kill-switch status, `verify_admitted_skills` SHA-256 integrity, reflex hop/state health, and orphaned `managed_by_autopilot` PIDs in `presence.json`.
 - **Formal Verification & `$0` Sim-Lab:** Security and authority decision gates are auto-exported to Lean 4 (`AutopilotCapabilityGateMatrix.lean`, `BudgetPacingBandGateMatrix.lean`, `ReflexDispatchGateMatrix.lean`, `AdmittedSkillPromotionGateMatrix.lean`, `AutopilotDispatchGateMatrix.lean`, `1,600`-state `ControlLoopAuthorityGateMatrix.lean`, `512`-state `ChainLaunchGateMatrix.lean`, and `512`-state `FollowOnTriageGateMatrix.lean`, `0 sorry`, `0 axiom`), concurrency, kill-switch termination, chain/follow-on lifecycles, and Autopilot `/swarm` single-owner supervision are modeled in `formal/tla/CnsAutopilotKillSwitch.tla`, `formal/tla/CnsSwarmAutopilotBridge.tla`, and `formal/tla/CnsChainFollowOnLifecycle.tla` (`Fixed` + `Buggy`), and `epic.py sim-lab --json` runs Scenario 6 (`autopilot_safety_cycle`) against a real child process group at `$0.00` token cost.
 
@@ -371,7 +371,7 @@ Autopilot v2 can optionally triage non-blocking Tier-1/Tier-2 items from the dur
 
 ## Related Documentation
 
-- **[Demo Project, Collision Lab, and Advanced Test Lab Handbook](DEMO_AND_COLLISION_LAB_HANDBOOK.md)** — Offline `$0` 7+1 Autopilot & Orchestration test lab, 20–50 agent chaos scale harness, and 16-epic playground.
+- **[Demo Project, Collision Lab, and Advanced Test Lab Handbook](DEMO_AND_COLLISION_LAB_HANDBOOK.md)** — Offline `$0` 7+1 Autopilot & Orchestration test lab, verified 20–50 local OS-process chaos scale harness (Core 100→10,000-agent scaling on roadmap; Hub `v1.1.0` Tier-B 1,000-agent live), and 16-epic playground.
 - **[Advanced Test Lab README](../../examples/advanced-test-lab/README.md)** — Suite inventory, hard stopping bounds, and scorecard flags.
 - **[Optional Per-Task Model Routing, OpenRouter & API Keys Handbook](MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md)** — `autopilot_reflex` and `headless_worker` per-task routing, OpenRouter, and hard USD caps.
 - **[Autonomous Project Lifecycle Handbook](AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)** — Autopilot v2 (`3A–3D`), Policy Studio, Layer `0.5` Constitution, `cns guard` / `/freeze`, and Causal Rollback.

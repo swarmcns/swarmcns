@@ -240,7 +240,7 @@ Precedence is strictly **`2 > 1 > 3 > 0`**: a visible `FAIL` is never downgraded
 | **`cns resolve <source_id>`** | Flags: `--mount`, `--scopes`, `--repo`, `--json`. Offline read-only freshness resolver. |
 | **Tri-state flags (`validate`, `check-pr`, `preflight`)** | `--scopes <s1,s2>`, `--allow-incomplete-scopes`, `--include-locked-artifact-count`. |
 | **Scope filter flags (`recall`, `find`)** | `--scopes <s1,s2>` (intersects with clearance; never widens). |
-| **MCP tool `cns_resolve_source_id`** | Read-only offline tool (`openWorldHint: false`) included in `readonly`, `owner_readonly`, `cos`, and `full` profiles (`87` total MCP tools: `44/44/2/20/85/87`, `82` offline / `5` outbound). |
+| **MCP tool `cns_resolve_source_id`** | Read-only offline tool (`openWorldHint: false`) included in `readonly`, `owner_readonly`, `cos`, and `full` profiles (`90` total MCP tools: `47/47/2/14/20/88/90`, `85` offline / `5` outbound). |
 | **Per-token HTTP MCP scopes** | `.cns-local/mcp_http_tokens.json` supports `allowed_scopes` (fail-closed default `["public"]`), bound into `McpHttpSessionStore` (`403 session_forbidden` if scopes narrow mid-session). |
 | **Formal Verification (`+5` Lean 4, `+1` TLA+)** | `SpiPluginMonotonicGateMatrix.lean` (`256` states), `MultiScopeVisibilityMatrix.lean` (`160` states), `MultiMountLeaseGateMatrix.lean` (`256` states), `TriStateValidationGateMatrix.lean` (`256` states), `ScopeMatchedDispatchMatrix.lean` (`192` states), and `CnsMultiMountLeaseFencing.tla` (`Fixed` PASS + `Buggy` FAIL). |
 

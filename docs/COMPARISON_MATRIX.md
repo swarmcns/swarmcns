@@ -1,32 +1,38 @@
-# SwarmCNS™ Comparison Matrix: Software Factories, Agent Harnesses & Orchestration Frameworks
+# SwarmCNS™ Comparison Matrix: Agent OS Platforms, Software Factories, Harnesses & Orchestration Frameworks
 
 > **SwarmCNS is the agentic nervous system.**
 > **A breakthrough cross-platform coordination layer for AI agents and swarms.**
 
-How **SwarmCNS** compares with hosted and self-hosted **AI software factories**, native **coding agent harnesses**, **multi-agent orchestration frameworks**, and **traditional issue trackers**. Your coding models and IDEs are the **brains**; SwarmCNS connects the coding agents you already pay for across chats, IDEs, and machines in plain Git files — **not redundant** to existing IDE swarms or harnesses, it **supercharges** them underneath with shared memory, `$0` local reflexes, collision-proof signaling, and safety homeostasis (**zero cloud server**, zero database, and zero mandatory API keys). This guide is factual, fair, and practical — showing where each tool excels, where SwarmCNS differs architecturally, and when they work best **together**.
+How **SwarmCNS (`v2.10.1`)** compares with **managed AI agent operating systems**, **hosted and self-hosted software factories**, **cloud agent runtimes**, **native coding agent harnesses**, **multi-agent orchestration frameworks**, **visual LLM app builders**, and **traditional issue trackers**. Your coding models and IDEs are the **brains**; SwarmCNS connects the agents you already run across chats, IDEs, and machines in plain Git files — **supercharging** them with shared memory, `$0` local reflexes, collision-proof locking, tamper-evident verification, and safety homeostasis (**zero cloud server**, zero database, and zero mandatory API keys).
+
+This guide is factual, fair, and practical — showing where each tool excels, where SwarmCNS differs architecturally, and when they work best **together**.
 
 ## Table of Contents
 
 1. [The Core Architectural Difference](#1-the-core-architectural-difference)
 2. [At-a-Glance Category Matrix](#2-at-a-glance-category-matrix)
-3. [SwarmCNS vs. Hosted & Self-Hosted AI Software Factories](#3-swarmcns-vs-hosted--self-hosted-ai-software-factories)
-4. [SwarmCNS vs. Native IDE & CLI Agent Harnesses](#4-swarmcns-vs-native-ide--cli-agent-harnesses)
-5. [SwarmCNS vs. Git-Native & Programmatic Multi-Agent Frameworks](#5-swarmcns-vs-git-native--programmatic-multi-agent-frameworks)
-6. [SwarmCNS vs. Traditional Issue Trackers (Linear, Jira, GitHub Issues)](#6-swarmcns-vs-traditional-issue-trackers-linear-jira-github-issues)
-7. [Using SwarmCNS Together With Your Existing Stack](#7-using-swarmcns-together-with-your-existing-stack)
-8. [When to Choose SwarmCNS — And When Not To](#8-when-to-choose-swarmcns--and-when-not-to)
+3. [SwarmCNS vs. Managed Agent OS Platforms & Software Factories](#3-swarmcns-vs-managed-agent-os-platforms--software-factories)
+4. [SwarmCNS vs. Cloud Agent Runtimes & Enterprise SDKs](#4-swarmcns-vs-cloud-agent-runtimes--enterprise-sdks)
+5. [SwarmCNS vs. Native IDE & CLI Agent Harnesses](#5-swarmcns-vs-native-ide--cli-agent-harnesses)
+6. [SwarmCNS vs. Multi-Agent Orchestration Frameworks & Visual Builders](#6-swarmcns-vs-multi-agent-orchestration-frameworks--visual-builders)
+7. [SwarmCNS vs. Traditional Issue Trackers (Linear, Jira, GitHub Issues)](#7-swarmcns-vs-traditional-issue-trackers-linear-jira-github-issues)
+8. [Using SwarmCNS Together With Your Existing Stack](#8-using-swarmcns-together-with-your-existing-stack)
+9. [When to Choose SwarmCNS — And When Not To](#9-when-to-choose-swarmcns--and-when-not-to)
 
 ---
 
 ## 1. The Core Architectural Difference
 
-Most tools in the AI coding ecosystem fall into one of three layers:
+Most tools in the AI agent ecosystem fall into one of four layers:
 
 1. **Agent Harnesses** (Claude Code, OpenAI Codex, Antigravity, Cursor, Aider, `the-harness`) wrap an LLM in a tool-calling loop to read files, edit code, and run commands.
-2. **Hosted Software Factories** (SuperPlane, Factory.ai Droids, Cognition Devin, OpenHands Cloud) run coding agents for you on managed or self-hosted servers, turning backlog issues into pull requests asynchronously.
-3. **Programmatic Orchestration Frameworks** (LangGraph, CrewAI) give developers Python/TypeScript SDKs to build custom stateful multi-agent graphs and products from scratch.
+2. **Managed Agent OS & Software Factories** (SPIRITT, SuperPlane, Factory.ai Droids, Cognition Devin, OpenHands Cloud) run autonomous agents for you in isolated cloud sandboxes or self-hosted runners, connecting apps and opening pull requests asynchronously.
+3. **Cloud Runtimes & Enterprise Agent SDKs** (Agno / AgentOS, AWS Strands + Bedrock AgentCore, Microsoft Agent Framework v1.0) give engineering teams production APIs, microVMs, identity, and telemetry for shipping custom agent services.
+4. **Orchestration Frameworks & Visual App Builders** (LangGraph, CrewAI, Swarms, Mastra, Dify) let developers build custom stateful agent graphs, typed workflows, or visual RAG applications.
 
-**SwarmCNS occupies a distinct layer: the Git-native, local-first control plane that supercharges the coding agents you already run.** Built-in IDE swarms (in Antigravity, Claude Code, Codex, and Cursor) are ephemeral, single-tool, chat-scoped workers. Instead of replacing them or forcing you onto a hosted cloud server, SwarmCNS stays lightweight by default (`new -> claim -> verify -> release -> checkpoint`) in plain Markdown and YAML inside your repository — giving *all* the agents and humans you already use one shared board, atomic card claims, file-scope locks, compaction-proof persistent memory, tamper-evident verify receipts, PR Proof gates, and formally verified guardrails, plus **100% opt-in** Single-Orchestrator Background Swarm Chains (`cns chain`), Durable Follow-On Ledger (`cns followon`), Specialist Personas (`13`), Named Agent Teams (`5` with human seats), Hybrid Dialectical Panels (`/cns-panel`), Composable Bounded-Recursive Workflows (`/cns-flow`), Plan/QA Gates, Remote Git CAS Leases, Per-Task Model Routing, and local Constitutional `cns dispatch` Autopilot.
+**SwarmCNS occupies a distinct layer: the Git-native, local-first control plane that coordinates the agents you already run.** Built-in IDE swarms (in Antigravity, Claude Code, Codex, and Cursor) are ephemeral and single-tool. Instead of replacing them or requiring a cloud server, SwarmCNS defaults to a clean **Thin Repo** (`<80` lines of declarative config, zero vendored Python) with automatic hidden `refs/cns/*` sync and consent-first zero-diff `cns join`.
+
+On top of that lightweight core (`new -> claim -> verify -> release -> checkpoint`), teams can opt into **Worktree Race Mode** with `outside_conflict` merge auditing and the **Herdr** plugin pack, an interactive **HiDPI Canvas Hebbian Memory Graph**, **sub-500ms Live Progress Map** views (Subway, Grid, Gantt), **SwarmCNS Hub** (`https://hub.swarmcns.ai`) with OIDC/Sigstore attestations, composable workflows, specialist personas, named teams, dialectical panels, `cns chain` background chains, and local Constitutional Autopilot.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -34,78 +40,96 @@ Most tools in the AI coding ecosystem fall into one of three layers:
 
 ## 2. At-a-Glance Category Matrix
 
-| Dimension | **SwarmCNS (`v2.6.3`)** | Hosted Software Factories *(SuperPlane, Factory.ai, Devin)* | Open-Source Agent Runtimes *(OpenHands, Gas Town/Beads)* | Native IDE / CLI Harnesses *(Claude Code, Codex, Cursor, Aider)* | Programmatic Frameworks *(LangGraph, CrewAI)* |
+| Dimension | **SwarmCNS (`v2.10.1`)** | Managed Agent OS & Factories *(SPIRITT, SuperPlane, Factory.ai, Devin)* | Cloud Runtimes & Enterprise SDKs *(Agno/AgentOS, AWS Strands + AgentCore, MS Agent Framework)* | Native IDE / CLI Harnesses *(Claude Code, Codex, Cursor, Aider)* | Orchestration Frameworks & Visual Builders *(LangGraph, CrewAI, Swarms, Mastra, Dify)* |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Primary Role** | Git-native control plane (lightweight core + opt-in chains, follow-on ledger, workflows/teams/panels, memory, proof & local Autopilot) | Turnkey server/cloud pipelines that run agents and open PRs | Agent execution runtimes / terminal factories you self-host | Interactive & background coding agent harnesses | SDKs for building custom multi-agent apps & state machines |
-| **Runs Agents For You?** | **Optional** (`cns chain` background chains, `modules/autopilot` local `cns dispatch`, opt-in `cns models` router); coordinates any agent you run | **Yes** (managed cloud sandboxes or self-hosted runners) | **Yes** (Docker/VPC sandboxes or tmux/worktree loops) | **Yes** (each vendor's own model/runtime loop) | **Yes** (you write the agent graph & tool bindings in code) |
-| **Works Across Different IDEs & Models Simultaneously?** | **Yes** (`90` MCP tools, `16` `--client` presets + ACP + CLI; mix Claude, Codex, Antigravity, Cursor, Gemini, OpenClaw in one repo) | Varies (several support BYO models/keys; locked to one orchestration plane) | Mostly model-agnostic; single harness topology | Single vendor harness (e.g. Claude-only or Cursor-only) | Model-agnostic inside code you author and maintain |
-| **State Substrate** | Storage-Agnostic Substrate SPI: plain Git Markdown/YAML (`git_plain`, zero overhead), mounted companion Git repos (`companion_git`), zero-dep local SQLite (`sqlite_local`), or `swarmcns.plugins` entry points + per-scope `0600` SQLite FTS5 recall shards | Vendor database / SaaS control plane (some export YAML) | Docker runtime state or Git-backed Dolt SQL DB (Beads) | Ephemeral session transcripts + local JSON/task files | PostgreSQL / Redis / SQLite checkpointers you host |
-| **Multi-Agent File-Scope Locks & Atomic Claims** | **Built-in** (`flock`, `claim_epoch`, `owns_paths`, `protected_paths`, `/fork` guard, plus optional Remote Git CAS Leases) | Task-level sandbox isolation (few offer shared-repo file locks) | Worktree isolation (Gas Town) / per-task container (OpenHands) | Built-in worktrees (Codex/Claude Teams); no cross-IDE lock | Up to the application developer |
-| **Composable Workflows, Teams & Hybrid Panels** | **Built-in opt-in** (`24` blueprints [`19` engineering + `5` vertical], `13` contained personas, `5` named teams with human seats, `/cns-panel`, `/cns-flow` `max_depth <= 6` / `<= 40` cards) | Pipeline/workflow steps inside vendor cloud | Custom scripts / runtime loops | Ad-hoc prompt subagents | Authored manually in Python/TS graph code |
-| **Cryptographic Verify Receipts & PR Proof Gate** | **Built-in** (`Owned Files SHA-256`, `HEAD`-drift & `approved_base_commit` check, Holdouts, `Writer != Auditor`, opt-in `plan_gate`/`qa_gate`, SLSA provenance) | CI/preview feedback loops & merge-risk checks | Test execution inside sandbox; no standardized proof packet | Agent runs tests in session; no tamper-evident PR receipt | Up to the application developer |
-| **Formal Verification of Guardrails** | **89 Lean 4 modules** (`773` public / `953` total theorems, `0 sorry`) + **14 TLA+ models** (`28` paired configs) + AST & context-budget ratchets | Not documented | Not documented | Not documented | Not documented |
-| **Governance, Constitution & Causal Rollback** | **Built-in opt-in Zero-Tax Governance** (`Layer 0.5` AI Constitution, 3-Choice Policy Studio, `8` dials, `plan_gate`/`qa_gate`, `cns rewind` + Causal `DEC-*` Rollback Sagas) | Workspace RBAC / PR close | Git branch reset / container discard | Git undo / session checkpoints (Aider auto-commits) | StateGraph time-travel checkpoints |
-| **Price & License** | **100% Free** (Fair Source `FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge; commercial license optional); zero API keys or usage markup | Freemium / seat + usage / enterprise pricing (SuperPlane Apache 2.0 core + `/ee`) | Free OSS (MIT/Apache); you pay model APIs + host infra | Subscriptions / metered tokens per vendor | OSS core (MIT) + optional paid cloud/platform tiers |
-| **Data Residency** | **100% local & Git-native** (zero outbound network calls by default) | Cloud SaaS by default (VPC/self-host on higher tiers) | Self-hosted or cloud | Local CLI or vendor cloud VMs (Cursor Cloud / Codex Cloud) | Wherever you deploy your service |
+| **Primary Role** | Git-native control plane coordinating coding, research, and ops agents inside repos | Hosted cloud computers/runners turning tasks into PRs or business actions | Production SDKs and managed cloud runtimes for shipping custom agent services | Interactive and background coding agent loops | Libraries and visual studios for building custom LLM apps, RAG, and multi-agent flows |
+| **Runs Agents For You?** | **Optional** (`cns chain`, `modules/autopilot` `cns dispatch`, opt-in `cns models` router); coordinates any agent you run | **Yes** (managed cloud sandboxes or self-hosted runners) | **Yes** (you deploy FastAPI/containers, AWS microVMs, or .NET/Python services) | **Yes** (each vendor's own model/runtime loop) | **Yes** (you author graph/workflow code or canvas nodes) |
+| **Cross-IDE & Multi-Model Interop** | **Yes** (`90` MCP tools: `47/47/2/14/20/88/90` across `7` profiles, `16` `--client` presets + ACP + CLI) | Varies (mostly BYO models inside one hosted plane) | Model-agnostic; MCP and A2A supported natively | Single vendor harness (Claude-only, Codex-only, etc.) | Model-agnostic inside code or flows you build |
+| **Default Repo / State Footprint** | **Thin Repo (`<80` lines, zero vendored Python)** + auto `refs/cns/*` sync + zero-diff `cns join`; Storage Substrate SPI (`git_plain`, `companion_git`, `sqlite_local`, `swarmcns.plugins`) | Vendor cloud DB / SaaS control plane (some export YAML) | Your database (Postgres/Redis/SQLite) or managed AWS AgentCore Memory/Registry | Ephemeral session transcripts + local JSON/task files | Postgres/Redis/SQLite checkpointers or self-hosted Docker DB |
+| **Same-Repo File Locks & Parallel Racing** | **Built-in** (`flock`, `claim_epoch`, `owns_paths`, `protected_paths`, Remote Git CAS Leases, **Worktree Race Mode** + `outside_conflict` merge audit + Herdr pack) | Per-task sandbox or cloud computer isolation | Session/microVM isolation; repo file locks left to app code | Built-in worktrees (single vendor); no cross-IDE lock | Up to the application developer |
+| **Memory & Visualization** | Git-native `DECISIONS.md`/`STATE.md`, `O(N)` GraphRAG `cns recall`, **HiDPI Canvas Hebbian Memory Graph**, **Live Progress Map** (Subway/Grid/Gantt), 14-locale RTL Dashboard (`3,022` keys) | Vendor web dashboard and connector audit trails | Telemetry/OTel dashboards, AgentCore Observability, or Agno Control Plane | Terminal / IDE chat UI | Mastra Studio, Dify Canvas, LangSmith, or custom UIs |
+| **Public Hub & Cryptographic Verification** | **Built-in** (`Owned Files SHA-256`, `HEAD`-drift & `approved_base_commit`, Holdouts, `Writer != Auditor`, **SwarmCNS Hub** `hub.swarmcns.ai` with OIDC/Sigstore attestations) | CI/preview feedback loops and action approval logs | IAM/RBAC, policy guards, and eval scorers | In-session test execution; no tamper-evident PR proof | Custom evals, scorers, and trace spans |
+| **Formal Verification of Guardrails** | **95 Lean 4 modules** (`795` public / `975` total theorems, `0 sorry`) + **15 TLA+ models** (`30` paired configs) + AST & context-budget ratchets | Not documented | Not documented | Not documented | Not documented |
+| **Hyperscale Scaling (Honest Status)** | **Core today:** verified **20–50 concurrent local OS processes** (`0` double-claims/corruption/lost msgs). **Hub `v1.1.0` LIVE:** verified Tier-B **1,000-agent** Miniflare D1 receipt (100 swarms, 2,500 submissions, 16-shard counters). **Hub `v1.2.0` (verified locally):** Tier-C **batched 64-PR heats** (`128×` fewer GH API calls) + **2-of-3 federated quorum**. **Core 100 → 10,000-agent sharding/CQRS:** *Roadmap (planned, unrun)*. | Scales elastically via managed cloud sandboxes / GKE microVMs (e.g., SPIRITT on Google Cloud Agent Substrate) | Scales horizontally via stateless containers, AWS AgentCore microVMs, or Kubernetes | Cloud VM scaling per vendor subscription / API tier | Scales with your hosted workers, queues, or vendor cloud |
+| **Governance & Causal Rollback** | Opt-in `Layer 0.5` AI Constitution, 3-Choice Policy Studio, `8` dials, `<= 5s` kill-switch, `cns rewind` + Causal `DEC-*` Rollback Sagas | Per-integration Read/Write/Destructive rules & single-use approvals | Enterprise RBAC, SSO/SAML, IAM policies, and middleware hooks | Git undo / session checkpoints | Human-in-the-loop suspend/resume and DB checkpoints |
+| **Price & License** | **100% Free** (Fair Source `FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge); zero API keys or usage markup | Commercial seat/usage/enterprise tiers (SuperPlane Apache-2.0 core + `/ee`) | Apache-2.0/MIT SDKs + pay-per-use AWS or paid control planes (Agno Pro ~$150/mo) | Subscriptions / metered tokens per vendor | Apache-2.0/MIT cores; commercial `ee/` (Mastra), multi-tenant restriction (Dify), or paid clouds |
+| **Data Residency** | **100% local & Git-native** (zero outbound network calls by default; Hub is opt-in) | Cloud SaaS by default (VPC/self-host on higher tiers) | Your cloud VPC or AWS account | Local CLI or vendor cloud VMs | Wherever you deploy your service (or vendor cloud) |
 
 [↑ Back to Top](#table-of-contents)
 
 ---
 
-## 3. SwarmCNS vs. Hosted & Self-Hosted AI Software Factories
+## 3. SwarmCNS vs. Managed Agent OS Platforms & Software Factories
 
-Hosted and self-hosted software factories excel when you want a managed server to pick up routine backlog tickets asynchronously and deliver pull requests without anyone running an IDE locally. SwarmCNS excels when you want **multi-agent safety, cross-tool coordination, local sovereignty, and tamper-evident proof** across complex work using the subscriptions you already own.
+Managed agent operating systems and software factories excel when you want a cloud service to provision isolated computers, connect SaaS apps, and execute routine backlog tickets while your laptop is closed. SwarmCNS excels when you want **multi-agent safety across IDEs you already use, local sovereignty, Git-native memory, and formally verified proof gates** with zero vendor lock-in.
 
-| Capability | **SwarmCNS (`v2.6.3`)** | **SuperPlane (`1.1`)** | **Factory.ai (Droids)** | **Cognition Devin** | **OpenHands** |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Core Model** | Git-native control plane + opt-in local `cns dispatch` | Open-source automation engine with built-in agent runners | Multi-agent "Droids" & Missions (CLI, Desktop, CI, VPC) | Managed autonomous cloud AI software engineer | Open-source agent runtime & visual workspace (Docker/Cloud) |
-| **License & Cost** | Fair Source (`FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge), `$0`, zero usage markup | Apache 2.0 core + Enterprise `/ee`; `$0`–`$20`/seat + usage | Commercial (Pro ~$20/mo + metered usage; Enterprise VPC) | Commercial (Pro ~$20/mo; Teams/Enterprise tiers) | MIT OSS (BYO keys/infra) + OpenHands Cloud |
-| **Workflow as Code** | Plain `_cns/` cards + opt-in `cns_factory.yaml` + `4` composable starter workflows (`include_workflow:` + `loop_contract`) | `.superplane/main.yml` (export/plan/apply) | Mission specs, CLI/SDK & CI configs | Slack/Linear/GitHub ticket workflows | Python SDK, CLI & Agent Canvas |
-| **Readiness / Risk Scoring** | `cns ready --score` + `$0` `backlog hygiene` + PR Proof `Merge Confidence` | Agent-readiness scoring + merge confidence | Automated CI guardrails & review loops | Task planning & interactive feedback | Sandbox test runs & evaluation harnesses |
-| **Multi-Tool Interop** | Coordinates **16+ tools simultaneously** in one repo | BYO Codex/Claude/model APIs inside SuperPlane runners | Model-agnostic inside Factory Droid runtime | Devin runtime (integrates via GitHub/Linear/Slack) | Model-agnostic inside OpenHands runtime |
-| **Multi-Agent Same-Repo Locking** | Atomic `claim_epoch`, `owns_paths`, `protected_paths`, worktrees + optional Remote Git CAS Leases + Contributor Fork Mode | Per-task sandbox isolation | Coordinated Missions across repos | Per-session cloud VM isolation | Per-task container isolation |
-| **Verification & Audit Trail** | SHA-256 verify receipts, Holdout Scenarios, `Writer != Auditor`, opt-in `plan_gate`/`qa_gate`, SLSA provenance, Lean 4 + TLA+ | CI/preview QA feedback loops & required PR checks | Automated tests, lint, and CI verification | Cloud browser/shell tests + PR checks | Sandbox shell/test execution |
-| **Best Fit** | Parallel local/hybrid multi-IDE teams, complex shared code, strict privacy & high-assurance proof | Turnkey cloud/self-hosted issue-to-PR automation with 400+ DevOps connectors | Enterprise cross-service migrations & air-gapped/VPC Droid pipelines | Hands-off async delegation of well-scoped tickets from Slack/Linear | Self-hosted, hackable open-source autonomous coding sandbox |
+| Capability | **SwarmCNS (`v2.10.1`)** | **SPIRITT** *(spiritt.ai)* | **SuperPlane (`1.1`)** | **Factory.ai (Droids)** | **Cognition Devin** | **OpenHands** |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Core Model** | Git-native control plane + opt-in local `cns dispatch` + optional Hub | Managed enterprise AI agent OS / autonomous workforce | Open-source automation engine with built-in agent runners | Multi-agent "Droids" & Missions (CLI, Desktop, CI, VPC) | Managed autonomous cloud AI software engineer | Open-source agent runtime & visual workspace |
+| **License & Cost** | `FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge, `$0`, zero markup | Commercial enterprise platform (managed cloud) | Apache-2.0 core + Enterprise `/ee`; seat + usage | Commercial (Pro + metered usage; Enterprise VPC) | Commercial (Pro; Teams/Enterprise tiers) | MIT OSS (BYO keys/infra) + OpenHands Cloud |
+| **App Connectors & Compute** | Zero-dep `stdio`/HTTP MCP (`90` tools), webhooks, trackers, and local/CI runners | Dedicated cloud computers (incl. Google Cloud Agent Substrate on GKE), `1,500+` app connectors, Browser Bridge | `400+` DevOps connectors and cloud/self-hosted runners | Repo/CI/VPC Droid execution | Managed cloud VM + Slack/Linear/GitHub | Docker/VPC sandboxes or OpenHands Cloud |
+| **Security & Approval Gates** | `Layer 0.5` Constitution, `owns_paths`, `writer != auditor`, Lean 4 + TLA+, `<= 5s` kill-switch | Granular Read/Write/Destructive rules per connector, external key injection, single-use approvals | CI/preview feedback loops & workspace RBAC | Automated CI guardrails & VPC isolation | Interactive feedback & PR review checks | Container isolation & sandbox test runs |
+| **Cross-IDE Same-Repo Coordination** | **Built-in** (unifies `16+` tools via Thin Repo + `refs/cns/*` + Worktree Races) | Hosted workforce plane (replaces local harness silos) | Runs BYO Codex/Claude inside SuperPlane runners | Factory Droid runtime | Devin runtime | OpenHands runtime |
+| **Best Fit** | Parallel local/hybrid multi-IDE teams, complex shared repos, strict privacy & verifiable proofs | Enterprise teams deploying autonomous cloud workers across `1,500+` SaaS apps with strict connector permissions | Turnkey cloud/self-hosted issue-to-PR DevOps automation | Enterprise cross-service migrations & air-gapped Droid pipelines | Hands-off async delegation of well-scoped tickets from Slack/Linear | Self-hosted, hackable open-source autonomous coding sandbox |
 
 [↑ Back to Top](#table-of-contents)
 
 ---
 
-## 4. SwarmCNS vs. Native IDE & CLI Agent Harnesses
+## 4. SwarmCNS vs. Cloud Agent Runtimes & Enterprise SDKs
 
-Agent harnesses are the **workers** that actually read code, call LLMs, and edit files. SwarmCNS does not compete with them as an LLM editor — it sits directly beneath them as the shared operating system so multiple harnesses (or multiple sessions of the same harness) never collide or lose context.
+Cloud agent runtimes and enterprise SDKs are built for **application engineers deploying custom AI agent services** behind APIs, databases, or cloud microVMs. SwarmCNS is built for **developers and teams coordinating coding, research, and ops agents inside Git repositories** without standing up FastAPI servers, Postgres databases, or cloud accounts.
 
-| Capability | **SwarmCNS (`v2.6.3`)** | **Claude Code & Agent Teams** | **OpenAI Codex (CLI / Cloud)** | **Cursor & Background Agents** | **Aider** | **`the-harness`** |
+| Capability | **SwarmCNS (`v2.10.1`)** | **Agno / AgentOS** *(agno.com, ex-Phidata)* | **AWS Strands Agents SDK + Bedrock AgentCore** | **Microsoft Agent Framework v1.0** |
+| :--- | :--- | :--- | :--- | :--- |
+| **Core Model** | Git-native multi-agent control plane (zero server, zero DB) | Python SDK + production FastAPI runtime (`80+` endpoints) | Model-driven SDK (Python, TypeScript, Rust) + serverless AWS AgentCore platform | Unified **.NET + Python** successor consolidating **Semantic Kernel** + **AutoGen** |
+| **License & Pricing** | `FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge (`$0`) | **Apache-2.0** SDK & AgentOS runtime (`$0` self-host) + paid Control Plane (Pro ~$150/mo, Enterprise custom) | **Apache-2.0** Strands SDK + pay-per-use managed AWS Bedrock AgentCore | **Apache-2.0 / MIT** open-source SDK (optional Azure AI Foundry hosting) |
+| **Runtime & Isolation** | Local OS processes, Git worktrees, Worktree Race Mode, optional OCI sandbox | Self-hosted Docker/K8s/FastAPI inside your cloud & DB | Dedicated per-session **microVMs** on AgentCore Runtime | .NET / Python service hosting with graph-based state machines |
+| **Protocols & Tooling** | `90` MCP tools (`7` profiles), ACP, `16` IDE presets, `refs/cns/*`, OIDC/Sigstore Hub | Native **MCP** & **A2A**, `100+` pre-built toolkits, JWT/RBAC, OTel | Native **MCP** & **A2A**, AgentCore Gateway, Memory, Identity, Policy/Evals, Registry | Native **MCP** & **A2A**, Sequential / Concurrent / Group Chat / **Magentic-One** orchestration |
+| **Repo-Native Locks & PR Proofs** | **Built-in** (`flock`, `owns_paths`, SHA-256 PR Proof, Merge Audit, Lean 4 + TLA+) | Build in app code | Build in app code | Build in app code |
+| **Best Fit** | Coordinating coding/research/ops agents across IDEs with zero cloud infra and formal proofs | Teams shipping production Python agent APIs inside their own cloud/Postgres stack | AWS-native enterprises needing managed microVM isolation, IAM identity, and serverless scale | Enterprise .NET/Python engineering teams migrating off Semantic Kernel or AutoGen onto Azure/cloud services |
+
+[↑ Back to Top](#table-of-contents)
+
+---
+
+## 5. SwarmCNS vs. Native IDE & CLI Agent Harnesses
+
+Agent harnesses are the **workers** that read code, call LLMs, and edit files. SwarmCNS sits directly beneath them as the shared operating system so multiple harnesses (or multiple chats of the same harness) never collide, repeat work, or lose context across compactions.
+
+| Capability | **SwarmCNS (`v2.10.1`)** | **Claude Code & Agent Teams** | **OpenAI Codex (CLI / Cloud)** | **Cursor & Background Agents** | **Aider** | **`the-harness`** |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Primary Role** | Cross-harness coordination, memory, proof & safety layer | Anthropic CLI coding harness + native multi-session teams | OpenAI CLI/IDE/Cloud coding harness with worktrees | AI-first IDE + cloud VM background agents | Git-first terminal pair programmer | Lightweight open-source agent execution harness |
-| **Works Across Vendors?** | **Yes** (unifies all 5 harnesses in one shared repo board) | Claude models/runtime | OpenAI models/runtime | Multi-model inside Cursor IDE/Cloud | Multi-model inside Aider CLI | Multi-model inside `the-harness` |
-| **Cross-Session Memory** | Git-native `DECISIONS.md`, `STATE.md`, `cns recall` (FTS5+graph), `cns rewind` Negative Memory | Shared task lists + local JSON mailboxes + `CLAUDE.md` | `AGENTS.md` + task/worktree state | IDE rules/indexing + thread history | Tree-sitter repo map + Git commits | Session memory + harness state |
+| **Works Across Vendors?** | **Yes** (unifies all `5` harnesses in one shared repo board) | Claude models/runtime | OpenAI models/runtime | Multi-model inside Cursor IDE/Cloud | Multi-model inside Aider CLI | Multi-model inside `the-harness` |
+| **Cross-Session Memory** | Git-native `DECISIONS.md`, `STATE.md`, `O(N)` GraphRAG `cns recall`, HiDPI Hebbian Memory Graph, `cns rewind` | Shared task lists + local JSON mailboxes + `CLAUDE.md` | `AGENTS.md` + task/worktree state | IDE rules/indexing + thread history | Tree-sitter repo map + Git commits | Session memory + harness state |
+| **Parallel Best-of-N Worktree Racing** | **Built-in** (**Worktree Race Mode** with disjoint ports, read-only verifier, atomic CAS land & Herdr pack) | Manual worktrees / teams | Manual worktrees | Parallel cloud agents | Single working tree | Single loop |
 | **Cross-Model `Writer != Auditor`** | **Mechanical & CI-enforced** (`cns_proof` + `master_policy.yaml`) | Same-family by default | Same-family by default | Manual model switching | Manual | Manual / prompt-based |
-| **Quarantined Intake & Two-Tier Support** | **Built-in** (Stream #1 `Inbox`, `inbox_only` MCP, `support@swarmcns.ai` back office, Owner Email-to-CoS) | No | No | Linear/GitHub delegation | No | No |
-| **Local Dashboard & FinOps** | 14-language RTL Dashboard + `cns top` + multi-tool FinOps ledger | Terminal / IDE UI | CLI / Codex App UI | Cursor IDE / Web UI | Terminal | Terminal |
+| **Local Dashboard & FinOps** | 14-language RTL Dashboard (`3,022` keys) + Live Progress Map + `cns top` + FinOps ledger | Terminal / IDE UI | CLI / Codex App UI | Cursor IDE / Web UI | Terminal | Terminal |
 
 [↑ Back to Top](#table-of-contents)
 
 ---
 
-## 5. SwarmCNS vs. Git-Native & Programmatic Multi-Agent Frameworks
+## 6. SwarmCNS vs. Multi-Agent Orchestration Frameworks & Visual Builders
 
-| Capability | **SwarmCNS (`v2.6.3`)** | **Gas Town / Beads / Gas City** | **LangGraph** | **CrewAI** |
-| :--- | :--- | :--- | :--- | :--- |
-| **Category** | Git-native AI software factory control plane | Terminal/tmux dark factory + Dolt SQL task graph (`bd`) | Stateful graph orchestration SDK (`StateGraph`) | Role-based multi-agent Python framework (`Crews` & `Flows`) |
-| **Setup & Runtime Footprint** | Pure Python 3.10+ stdlib + `PyYAML`; zero database, zero server | `tmux` + Dolt Git-versioned SQL database + CLI packs | Python/JS library + Postgres/Redis/SQLite checkpointers | Python framework + optional CrewAI Enterprise |
-| **Target User** | Developers & teams coordinating real coding agents in Git repos | Power users running autonomous terminal agent colonies | Engineers building custom stateful AI apps & pipelines | Developers building role-based multi-agent workflows in Python |
-| **Human-in-the-Loop Governance** | `Layer 0.5` AI Constitution, 3-Choice Policy Studio, `DEC-*` blocking + Causal Rollback, `<= 5s` kill-switch, 14-language Dashboard, formal Lean 4/TLA+ gates | "Mayor" PM prompt interface over tmux workers | Programmatic `interrupt()` checkpoints you wire into your app | Human-input hooks you wire into Python tasks |
-| **Drop-In Repo Verification (`Verified by SwarmCNS`)** | **Built-in** (5-line GitHub Action + PR Proof Packets) | No standardized PR Proof Action | Build your own | Build your own |
-| **Zero-Code & Business Ops Support** | Built-in optional modules (`theory`, `lean`, `experiments`, and `ops` for [CRM & Business Operations](handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md)) | Code-focused task graph | General-purpose agent graph SDK | General-purpose agent workflow SDK |
+Orchestration frameworks and visual builders help you **program or draw custom multi-agent applications** (chatbots, RAG pipelines, automated workflows). SwarmCNS helps you **coordinate real coding, research, and ops agents operating directly on a Git repository** with formal verification, file locks, and tamper-evident proofs.
+
+| Capability | **SwarmCNS (`v2.10.1`)** | **Gas Town / Beads** | **LangGraph** | **CrewAI** | **Swarms** *(swarms.ai)* | **Mastra** *(mastra.ai)* | **Dify** *(dify.ai)* |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Category** | Git-native AI control plane | Terminal/tmux dark factory + Dolt SQL graph | Stateful graph orchestration SDK | Role-based multi-agent Python SDK | Python & Rust (`swarms-rs`) multi-agent topology framework | **TypeScript-first** agent & workflow framework | Visual drag-and-drop LLM app, RAG & workflow platform |
+| **License & Pricing** | `FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge (`$0`) | OSS | MIT core + paid LangSmith/Platform | MIT core + CrewAI Enterprise | **Apache-2.0** OSS + Swarms Cloud | **Apache-2.0** core + commercial `ee/` | **Dify Open Source License** *(Apache-2.0 + multi-tenant SaaS restriction)* + Cloud/Enterprise |
+| **Language / Runtime** | Pure Python 3.10+ stdlib + `PyYAML`; zero DB, zero server | `tmux` + Dolt Git-versioned SQL DB | Python / JS + Postgres/Redis/SQLite | Python library | Python + Rust (`swarms-rs` ~6ms cold start) | TypeScript / Next.js / Node.js + DB adapters | Docker Compose (Community), Cloud, Enterprise VPC/Helm |
+| **Key Orchestration Primitives** | Atomic claims, `cns chain`, `13` personas, `5` teams, `/cns-panel`, `/cns-flow`, Worktree Races | "Mayor" PM prompt over tmux workers | `StateGraph` nodes, edges, `interrupt()` checkpoints | `Crews` & `Flows` with role delegation | Sequential, Concurrent, Hierarchical, **`GraphWorkflow`** (`rustworkx`/DAGWorkflow), MCP | Typed Zod workflows (`.then`/`.branch`/`.parallel`), suspend/resume, memory, evals, **Mastra Studio** | Node-based Workflows & Chatflows, end-to-end **RAG Knowledge** pipeline, agent tools & MCP |
+| **Repo Verification & Formal Guarantees** | SHA-256 PR Proof, Merge Audit, Hub OIDC/Sigstore, **95 Lean 4** + **15 TLA+** | No standardized PR Proof Action | Build your own | Build your own | Build your own | Built-in LLM evals/scorers & OTel spans | Workflow logs, eval integrations & Enterprise audit logs |
+| **Best Fit** | Parallel multi-IDE software/research/ops teams needing locks, proofs & zero infra | Terminal-native autonomous agent colonies | Custom stateful AI apps & backend agents | Role-based Python multi-agent pipelines | High-throughput Python/Rust graph topologies & Swarms Cloud | TS/JS product teams building AI features inside Next.js/Node apps | Cross-functional teams visually building RAG chatbots & internal LLM workflows |
 
 [↑ Back to Top](#table-of-contents)
 
 ---
 
-## 6. SwarmCNS vs. Traditional Issue Trackers (Linear, Jira, GitHub Issues)
+## 7. SwarmCNS vs. Traditional Issue Trackers (Linear, Jira, GitHub Issues)
 
-Linear, Jira, and GitHub Issues are built for **human project tracking** in a cloud SaaS database. They do not enforce local file-scope locks, atomic claim epochs, worktree routing, `Owned Files SHA-256` verification receipts, or cross-model Skeptic QA.
+Linear, Jira, and GitHub Issues are built for **human project tracking** in a cloud SaaS database. They do not enforce local file-scope locks, atomic claim epochs, worktree race landing, `Owned Files SHA-256` verification receipts, or cross-model Skeptic QA.
 
 SwarmCNS does not require you to abandon them: enable `--with-module trackers` or `--with-module github_bridge` to pull filtered active working sets from Jira, Linear, Trello, Notion, or GitHub Issues into quarantined thin SwarmCNS cards (`<= 4 KB`, fenced against prompt injection) and post compact SHA-256 verification summaries back automatically.
 
@@ -115,34 +139,36 @@ SwarmCNS does not require you to abandon them: enable `--with-module trackers` o
 
 ---
 
-## 7. Using SwarmCNS Together With Your Existing Stack
+## 8. Using SwarmCNS Together With Your Existing Stack
 
-Because SwarmCNS is pure Git-native files plus local `stdio` MCP/ACP and a 5-line GitHub Action, it composes cleanly alongside every category above:
+Because SwarmCNS ships as a `<80`-line Thin Repo plus local `stdio`/HTTP MCP (`90` tools), ACP, and drop-in CI checks, it composes cleanly alongside every category above:
 
 | If you already use... | How SwarmCNS pairs with it | Recipe / Handbook |
 | :--- | :--- | :--- |
 | **Claude Code, Codex, Antigravity, Cursor, Gemini CLI, Zed, Goose, Amp** | Connect all of them simultaneously via `cns mcp config --client <name>` so they share one board, file locks, memory, and FinOps ledger | [Chief of Staff MCP Handbook](handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) |
+| **Herdr & Parallel Worktrees** | Run best-of-N Worktree Races, audit `outside_conflict` merges, and export `PRIV-06`-safe `herdr-dagr` JSON with the thin Herdr plugin | [Worktree Race & Herdr Handbook](handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) |
 | **SuperPlane** | Add `Verified by SwarmCNS` (`swarmcns/swarmcns/actions/cns-proof-check@v2`) as a required PR merge check inside `.superplane/main.yml` | [SuperPlane Recipe](../examples/integrations/superplane-verified-by-cns.md) |
-| **Cognition Devin / OpenHands / Factory.ai / Jules** | Dispatch cloud sandboxes on claimed SwarmCNS cards, ingest Devin `--acus` FinOps, and verify PRs with PR Proof Packets | [Cloud Workers & Sandbox Handbook](handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) |
-| **LangGraph / CrewAI / OpenAI or Anthropic Agent SDKs** | Connect your custom agent graphs to SwarmCNS's board, memory, and verification gates via `cns mcp config --client generic` + `cns mcp serve` or `cns acp serve` | [Code Graph & LangGraph Recipe](../examples/integrations/code-graph-repomix-deepwiki-langgraph.md) |
-| **Jira, Linear, GitHub Issues, Sentry, Datadog** | Pair Atlassian Remote MCP or Linear MCP side-by-side with SwarmCNS MCP (`<= 25` tickets, zero repo OAuth keys), or sync filtered working sets into quarantined cards with opt-in SHA-256 proof comment write-back | [Dual-MCP Recipe](../examples/integrations/dual-mcp-jira-linear.md) · [Tracker & CRM Bridge Handbook](handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md) |
+| **SPIRITT / Devin / OpenHands / Factory.ai / Jules** | Dispatch cloud sandboxes on claimed SwarmCNS cards, connect scoped `cloud_worker` HTTP MCP (`14` tools), and verify PRs with SHA-256 proof packets | [Cloud Workers & Sandbox Handbook](handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) |
+| **Agno / AWS Strands / MS Agent Framework / LangGraph / CrewAI / Swarms / Mastra / Dify** | Connect custom agent apps to SwarmCNS's board, memory, and proof gates via `cns mcp config --client generic` + `cns mcp serve` or `cns acp serve` | [Code Graph & LangGraph Recipe](../examples/integrations/code-graph-repomix-deepwiki-langgraph.md) |
+| **Jira, Linear, GitHub Issues, Sentry, Datadog** | Pair Atlassian Remote MCP or Linear MCP side-by-side with SwarmCNS MCP (`<= 25` tickets, zero repo OAuth keys), or sync filtered working sets into quarantined cards with opt-in SHA-256 proof write-back | [Dual-MCP Recipe](../examples/integrations/dual-mcp-jira-linear.md) · [Tracker & CRM Bridge Handbook](handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md) |
 | **GitLab CI & Bitbucket Pipelines** | Enforce **Verified by SwarmCNS** merge/pull-request gates (`cns check-pr --strict`) with full non-shallow Git history and `cns-proof-packet.json` artifacts | [GitLab CI Template](../examples/ci/gitlab-ci-cns-proof.yml) · [Bitbucket Pipelines Template](../examples/ci/bitbucket-pipelines-cns-proof.yml) |
 
 [↑ Back to Top](#table-of-contents)
 
 ---
 
-## 8. When to Choose SwarmCNS — And When Not To
+## 9. When to Choose SwarmCNS — And When Not To
 
 - **Choose SwarmCNS when:**
-  - You run multiple AI coding agents or parallel chats (across one or several tools) on shared code and want **zero file collisions**, persistent Git-native memory, and tamper-evident proof.
-  - You want **100% free, local-first, zero-database, zero-API-key** infrastructure with strict privacy and data sovereignty.
-  - You want **mechanical guardrails** (Holdout Scenarios, `Writer != Auditor` cross-model sign-off, `<= 5s` Autopilot kill-switch, and Lean 4/TLA+-verified policy matrices) rather than prompt-only reminders.
-- **Pair SwarmCNS with (or prefer) a hosted runner when:**
-  - You want a managed cloud service to host container VMs, manage SSO/SCIM enterprise identity, and open PRs on routine backlog issues while your laptop is closed — in which case SwarmCNS's `Verified by SwarmCNS` PR Proof Action still layers seamlessly on top as your merge gate.
+  - You run multiple AI coding agents or parallel chats (across one or several tools) on shared code and want **zero file collisions**, persistent Git-native memory, **Worktree Race Mode**, and tamper-evident PR proof.
+  - You want **100% free, local-first, zero-database, zero-API-key** infrastructure with a clean Thin-Repo footprint (`<80` lines), strict privacy (`PRIV-06`), and opt-in **SwarmCNS Hub** OIDC/Sigstore attestation.
+  - You want **mechanical, formally verified guardrails** (Holdout Scenarios, `Writer != Auditor`, `<= 5s` kill-switch, **95 Lean 4 modules** / **15 TLA+ models**) rather than prompt-only reminders.
+- **Pair SwarmCNS with (or prefer) another tool when:**
+  - You need a **hosted cloud workforce** operating `1,500+` SaaS apps (`SPIRITT`), **managed per-session cloud microVMs** (`AWS Bedrock AgentCore`), or **enterprise .NET/Python/TS app SDKs** (`Microsoft Agent Framework`, `Agno`, `Mastra`, `Swarms`, `LangGraph`).
+  - You need a **visual drag-and-drop RAG & LLM app builder** (`Dify`). In all of these cases, SwarmCNS's `Verified by SwarmCNS` PR Proof Action and `stdio`/HTTP MCP server still layer seamlessly on top to coordinate repo work and verify merges.
 
 ---
 
-*See also: [README](../README.md) · [Platform Architecture Map](PLATFORM_ARCHITECTURE_MAP.md) · [Architecture & Limits](ARCHITECTURE.md) · [All 48 Handbooks](handbooks/README.md) · [Storage Substrate SPI Handbook](handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md) · [FAQ (112 Q&A)](FAQ.md)*
+*See also: [README](../README.md) · [Platform Architecture Map](PLATFORM_ARCHITECTURE_MAP.md) · [Architecture & Limits](ARCHITECTURE.md) · [All 51 Handbooks](handbooks/README.md) · [SwarmCNS Hub & Duels Handbook](handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) · [Worktree Race & Herdr Handbook](handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [Thin-Repo & `cns join` Handbook](handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [Storage Substrate SPI Handbook](handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md) · [FAQ (119 Q&A)](FAQ.md)*
 
 [↑ Back to Top](#table-of-contents)

@@ -221,4 +221,11 @@ streams:
 | `markdown_dir` | Directory of living Markdown notes |
 | `knowledge_index` | `knowledge.py` inventory directory containing `CURRENT.json` |
 
+### Recent Capabilities & Where to Learn More
+
+- **Thin-Repo default & zero-diff `cns join`:** New repos initialize with `<80` lines of declarative config (zero vendored Python), auto-sync hidden `refs/cns/*` locks and messages, and let teammates join safely without dirtying tracked files ([Thin-Repo & `cns join` Handbook](handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)).
+- **Worktree Race Mode & Herdr integration:** Race multiple parallel candidate worktrees from an immutable `fork_sha` with disjoint ports, read-only verifier mode, `outside_conflict` merge auditing, and atomic CAS landing ([Worktree Race & Herdr Handbook](handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md)).
+- **HiDPI Canvas Hebbian Memory Graph:** Explore cross-epic knowledge links and utility-confirmed co-activation edges directly inside the Dashboard's **Knowledge Graph** tab ([Knowledge Factory Handbook](handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md)).
+- **SwarmCNS Hub & Swarm Duels:** Publish public swarms optionally to [hub.swarmcns.ai](https://hub.swarmcns.ai), verify runs via fork-safe OIDC/Sigstore attestations, and join external swarms safely inside `--sandbox` ([SwarmCNS Hub & Duels Handbook](handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md)).
+
 [↑ Back to Top](#table-of-contents)

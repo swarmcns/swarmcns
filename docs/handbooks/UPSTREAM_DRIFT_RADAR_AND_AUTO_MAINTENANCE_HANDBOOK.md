@@ -184,7 +184,7 @@ Every check and sweep evaluates the pure 8-boolean, 256-state decision matrix `e
 - **SSRF & Redirect Defense:** Reuses `cns_webhooks` pinned-IP HTTPS opener without `ProxyHandler`, rejects HTTP, embedded credentials, loopback/RFC1918/link-local/metadata IPs, and `.localhost`/`.local`/`.internal`/`.arpa`/`.home`/`.corp` suffixes across redirects, and honors `ETag` / `Last-Modified` `304 Not Modified` caching.
 - **Prompt-Injection Fencing & `0o600` State:** Release notes are sanitized, secret/token-scrubbed, truncated to `<= 2,000` chars, and unconditionally fenced as `trust_tier="unverified_peer"`. Raw payloads are never persisted in `.cns-local/upstream_state.json` (`0o600`, `O_NOFOLLOW`, non-nested `.cns-local/upstream_watch.lock`).
 - **Consuming-Repo Core Protection:** `is_swarmcns_source_repo()` fails closed to `False` if any required source-repo file is missing, symlinked, or if vendored `cns/epic.py` / `eos/epic.py` exists. In consuming repos, `validate_owned_adapters()` rejects `framework/**`, `cns/**`, `eos/**`, `.cns-local/**`, `.github/**`, `formal/**`, `holdout.paths`, constitutional paths, symlinks, `..` traversal, and broad wildcards. Both `cns/upstream_watch.yaml` and `eos/upstream_watch.yaml` are protected in `L0` constitutional immutability lists (`cns_mandates.py`, `cns_guard.py`).
-- **MCP & Dashboard Integration:** Exposes read-only MCP tool `cns_upstream_status` (`read` tier, `openWorldHint: false`, `PRIV-06` `exclude_private` redaction; keeping `core=20`, total `86` tools across `43/43/2/20/84/86`) and loopback Dashboard endpoints (`GET /api/upstream/status`, CSRF + `--writable`-gated `POST /api/upstream/check` and `POST /api/upstream/ack`) localized across all `14` UI languages (`2,712` keys).
+- **MCP & Dashboard Integration:** Exposes read-only MCP tool `cns_upstream_status` (`read` tier, `openWorldHint: false`, `PRIV-06` `exclude_private` redaction; keeping `core=20`, total `90` tools across `47/47/2/14/20/88/90`) and loopback Dashboard endpoints (`GET /api/upstream/status`, CSRF + `--writable`-gated `POST /api/upstream/check` and `POST /api/upstream/ack`) localized across all `14` UI languages (`3,022` keys).
 
 [↑ Back to Top](#table-of-contents)
 
@@ -192,7 +192,7 @@ Every check and sweep evaluates the pure 8-boolean, 256-state decision matrix `e
 
 ## Related Documentation
 
-- **[Handbooks Index](README.md)** — All `47` SwarmCNS operational handbooks.
+- **[Handbooks Index](README.md)** — All `51` SwarmCNS operational handbooks.
 - **[CLI Reference](../CLI_REFERENCE.md)** — Full `cns` command and MCP profile catalog.
 - **[Platform Architecture Map](../PLATFORM_ARCHITECTURE_MAP.md)** — Hierarchical map of all SwarmCNS subsystems.
 - **[Formal Verification Handbook](FORMAL_VERIFICATION_HANDBOOK.md)** — How Lean 4 decision matrices, TLA+, chaos fuzzing, and AST ratchets protect SwarmCNS gates.

@@ -1,6 +1,6 @@
 # Demo Project, Collision Lab, and Advanced Test Lab Handbook: Explore and Stress-Test SwarmCNS™
 
-Explore SwarmCNS on a realistic 16-epic project, stress-test its anti-collision locks with concurrent OS processes and live AI chats, and verify Autopilot safety profiles, Dialectical Panels, and 50-agent swarm scale in a disposable repo—without touching any of your own repositories. This hands-on handbook guides first-time users, team leads, and platform engineers through the **16-Epic Demo Project**, the **Multi-Agent Collision Lab**, and the **Advanced Test Lab**.
+Explore SwarmCNS on a realistic 16-epic project, stress-test its anti-collision locks with concurrent OS processes and live AI chats, and verify Autopilot safety profiles, Dialectical Panels, and verified 20–50 local OS-process chaos scaling in a disposable repo—without touching any of your own repositories. This hands-on handbook guides first-time users, team leads, and platform engineers through the **16-Epic Demo Project**, the **Multi-Agent Collision Lab**, and the **Advanced Test Lab**. *(Note: Core 100→10,000-agent sharding/CQRS is on the roadmap; SwarmCNS Hub `v1.1.0` separately carries a live Tier-B 1,000-agent Miniflare D1 receipt.)*
 
 *(Nothing under `examples/` is ever copied into consumer repositories by [`scripts/install.py`](../../scripts/install.py).)*
 
@@ -23,7 +23,7 @@ SwarmCNS ships three self-contained playgrounds inside its repository:
 
 - **The 16-Epic Demo Project** ([`examples/showcase-demo/`](../../examples/showcase-demo/README.md)): A 100% synthetic, multi-stream project containing **16 epics**, **152 cards**, **38 append-only decisions**, **4 streams**, and **353 Knowledge Graph nodes across 947 edges**.
 - **The Multi-Agent Collision Lab** ([`examples/collision-lab/`](../../examples/collision-lab/README.md)): A generator that creates a fresh, disposable Git repository with standard shipped agent instructions, a small Python codebase, a 7-card epic, and automated multi-process race harnesses.
-- **The Advanced Test Lab** ([`examples/advanced-test-lab/`](../../examples/advanced-test-lab/README.md)): A clean-room verification lab that runs **7+1 Autopilot and Orchestration suites** in under 60 seconds at `$0` (plus hard-capped `--mode live` bake-offs) alongside a **20–50 Agent Swarm Scale Simulation & Chaos Harness** (`scale_sim.py`).
+- **The Advanced Test Lab** ([`examples/advanced-test-lab/`](../../examples/advanced-test-lab/README.md)): A clean-room verification lab that runs **7+1 Autopilot and Orchestration suites** in under 60 seconds at `$0` (plus hard-capped `--mode live` bake-offs) alongside a **20–50 Local OS-Process Scale Simulation & Chaos Harness** (`scale_sim.py`). *(Core 100→10,000-agent sharding/CQRS is planned on the roadmap; SwarmCNS Hub `v1.1.0` is live with a verified Tier-B 1,000-agent Miniflare D1 receipt.)*
 
 ### What Problem It Solves
 
@@ -60,7 +60,7 @@ Think of the two playgrounds as **touring a furnished model city, then crash-tes
 | **Multi-IDE Power User** | Plans to run Antigravity, Claude Code, and Codex chats on one repo simultaneously | Launches 3 uncoached chats against a disposable Collision Lab repo and watches each pick up a distinct card cleanly |
 | **Platform / Scale Architect** | Needs p95 latency and chaos resilience data at high epic and card volume | Runs the 6-coordinator Metaswarm chaos simulator (600+ ops) and the 50-epic, 1,500-card scale benchmark |
 | **Autopilot & Governance Evaluator** | Wants to verify `3A` self-heal, autonomy profiles, 6 circuit breakers, and `<= 5s` kill-switch before enabling Autopilot | Runs the Advanced Test Lab (`run_lab.py`) across all 7+1 suites in `< 60s` at `$0` deterministic cost |
-| **Swarm Scale Engineer** | Needs empirical proof of POSIX `flock` claim safety and board integrity at 20–50 concurrent agents | Runs `scale_sim.py` with 50 OS processes and `--chaos`, verifying `0` double-claims, `0` corrupted cards, and `0` lost board messages |
+| **Swarm Scale Engineer** | Needs empirical proof of POSIX `flock` claim safety and board integrity at 20–50 concurrent local OS processes | Runs `scale_sim.py` with 50 OS processes and `--chaos`, verifying `0` double-claims, `0` corrupted cards, and `0` lost board messages |
 | **Live Runner Bake-Off Operator** | Wants to compare live LLM runners (`codex`, `claude-code`, `antigravity`, `opencode`, `custom-local`) safely | Runs bounded `--mode live` trials in a disposable lab repo guarded by mandatory budget, wave, and timeout caps |
 
 [↑ Back to Top](#table-of-contents)
@@ -247,9 +247,9 @@ python3 examples/advanced-test-lab/run_lab.py \
   --scorecard-md /tmp/scorecard.md
 ```
 
-### Step 8: Run the 20–50 Agent Swarm Scale Simulation & Chaos Harness
+### Step 8: Run the 20–50 Local OS-Process Scale Simulation & Chaos Harness
 
-Benchmark real POSIX `flock` claim contention, `claim_epoch` fencing, `strict_path_locks`, high-throughput `.cns-board/` messaging, and chaos fault recovery across 20 to 50 concurrent OS processes at `$0`:
+Benchmark real POSIX `flock` claim contention, `claim_epoch` fencing, `strict_path_locks`, high-throughput `.cns-board/` messaging, and chaos fault recovery across 20 to 50 concurrent local OS processes at `$0`:
 
 ```sh
 # 1. Default 20-agent scale simulation (40 contended cards)
@@ -306,9 +306,9 @@ Because `/tmp/eos-collision-lab` lives in a throwaway directory outside your rea
 
 - **Fail-closed `--mode live` gates:** Refuses execution with exit code `2` unless `--budget-cap-usd`, `--max-waves`, and `--timeout` are all positive, requires `--allow-high-budget` above `$10.00`, and restricts `--runner` to `codex`, `claude-code`, `antigravity`, `opencode`, or `custom-local`.
 
-### 20–50 Agent Swarm Scale Simulation & Chaos Harness (`scale_sim.py`)
+### 20–50 Local OS-Process Scale Simulation & Chaos Harness (`scale_sim.py`)
 
-`examples/advanced-test-lab/scale_sim.py` spawns 20–50 real OS worker processes at `$0` across five planes:
+`examples/advanced-test-lab/scale_sim.py` spawns 20–50 real local OS worker processes at `$0` across five planes:
 
 1. **Plane 1 — High-Contention CAS Claim Storm:** Barrier-synchronized workers race on overlapping ready cards under POSIX `flock`, reporting `claim_ops/sec` and p50/p95/p99 latencies.
 2. **Plane 2 — `claim_epoch` Monotonic Fencing:** Verifies stale claim holders and stale releases are rejected with `0` stolen claims.
@@ -316,7 +316,7 @@ Because `/tmp/eos-collision-lab` lives in a throwaway directory outside your rea
 4. **Plane 4 — `.cns-board/` Message & Presence Storm:** Verifies high-throughput board writes, rollover archiving, and monotonic `ack` with `0` lost or corrupted messages.
 5. **Plane 5 — Seeded Chaos Fault Injection (`--chaos`):** Tests secret-redacted `cns diff` in dirty linked worktrees, `cns rewind` Negative Memory recovery, stale `.git/index.lock` detection, and final `epic.py validate --strict` integrity.
 
-Verified invariants across 20-agent and 50-agent `--chaos` runs: **`0` double-claims, `0` corrupted cards, and `0` lost `.cns-board/` messages**.
+Verified invariants across 20-process and 50-process `--chaos` runs: **`0` double-claims, `0` corrupted cards, and `0` lost `.cns-board/` messages**. *(Core 100→10,000-agent sharding/CQRS scaling is planned on the roadmap and not yet benchmarked. Separately, **SwarmCNS Hub `v1.1.0`** at [hub.swarmcns.ai](https://hub.swarmcns.ai) is live with a verified Tier-B 1,000-agent Miniflare D1 receipt, and Hub `v1.2.0` carries local Tier-C batched 64-PR heat and 2-of-3 federated quorum receipts.)*
 
 ### Collision Lab Repository Anatomy
 

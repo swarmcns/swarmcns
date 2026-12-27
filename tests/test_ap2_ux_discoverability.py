@@ -138,9 +138,9 @@ def test_docs_autonomy_ladder_runbook8_and_assistant_sync(tmp_path: Path) -> Non
 
     for doc in (faq, arch, hb_ap, hb_apl):
         assert "/cns-autopilot" in doc
-        assert "cns_autopilot_report" in doc or "44/44/2/20/85/87" in doc
+        assert "cns_autopilot_report" in doc or "47/47/2/14/20/88/90" in doc
     assert "/cns-autopilot" in hb_ide
-    assert "87" in hb_ide and "18" in hb_ide and "17" in hb_ide
+    assert "90" in hb_ide and "18" in hb_ide and "17" in hb_ide
     assert "Zero-Tax" in hb_wf or "Orchestration" in hb_wf
     assert "autopilot report" in hb_ap
 

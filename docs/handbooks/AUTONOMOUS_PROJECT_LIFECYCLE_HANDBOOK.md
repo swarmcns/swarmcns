@@ -309,6 +309,6 @@ SwarmCNS `v1.9.0` replaces risky manual file deletions with a **reversible 2-ste
 - **[Git-Native Knowledge Factory Handbook](KNOWLEDGE_FACTORY_HANDBOOK.md)** — `KFL` cards, `O(N)` GraphRAG `cns recall`, and cross-repo dependencies.
 - **[Security Model](../../SECURITY.md)** — Threat model, `Layer 0.5` Constitution, and `HUMAN_ONLY_ESCAPE_TOOLS`.
 - **[Storage-Agnostic Substrate SPI Handbook](STORAGE_SUBSTRATE_SPI_HANDBOOK.md)** — Tri-state `0|1|2|3` validation & Boundary Closure, scope-matched `@verifier` dispatch, scope-preserving escalation routing (`RedactedEscalation` or cleared-ancestor/`root_human` bypass), and multi-backend storage mounts.
-- **[Formal Verification Handbook](FORMAL_VERIFICATION_HANDBOOK.md)** — All 83 Lean 4 modules (`723` public / `903` total theorems) and 14 TLA+ models (`28` paired configs).
+- **[Formal Verification Handbook](FORMAL_VERIFICATION_HANDBOOK.md)** — All 95 Lean 4 modules (`795` public / `975` total theorems) and 15 TLA+ models (`30` paired configs).
 
 [↑ Back to Top](#table-of-contents)
