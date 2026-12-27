@@ -12886,6 +12886,92 @@ class _RepoContext:
         }
 
 
+def _read_archive_private_filtered(
+    repo_root: Path,
+    arc_id: str,
+    *,
+    limit: int,
+    offset: int,
+    keep_fn: Any,
+) -> dict[str, Any]:
+    """Read a private-filtered archive page respecting client ``limit``/``offset``.
+
+    Uses ``cns_board.read_archive(..., record_filter=keep_fn)`` when supported,
+    otherwise paginates with a bounded window (``min(max(limit * 2, 100), 250)``)
+    so the handler never overrides client limits to ``100_000``.
+    """
+    supports_record_filter = False
+    try:
+        param = inspect.signature(cns_board.read_archive).parameters.get("record_filter")
+        supports_record_filter = (
+            param is not None and param.kind is not inspect.Parameter.POSITIONAL_ONLY
+        )
+    except (TypeError, ValueError):
+        supports_record_filter = False
+
+    if supports_record_filter:
+        data = cns_board.read_archive(
+            repo_root,
+            arc_id,
+            limit=limit,
+            offset=offset,
+            record_filter=keep_fn,
+        )
+        if isinstance(data, dict):
+            raw_msgs = data.get("messages")
+            if isinstance(raw_msgs, list):
+                data = dict(data)
+                kept_page = [m for m in raw_msgs if keep_fn(m)]
+                data["messages"] = kept_page
+                data.setdefault("offset", offset)
+                data.setdefault("limit", limit)
+                if "has_more" not in data:
+                    try:
+                        total_val = int(data.get("total") or 0)
+                    except (TypeError, ValueError):
+                        total_val = len(kept_page)
+                    data["has_more"] = max(0, total_val - offset - limit) > 0
+        return data
+
+    window = min(max(limit * 2, 100), 250)
+    raw_offset = 0
+    archive_meta: Any = None
+    kept_total = 0
+    page_rev: list[Any] = []
+    while True:
+        chunk = cns_board.read_archive(repo_root, arc_id, limit=window, offset=raw_offset)
+        if not isinstance(chunk, dict):
+            return chunk
+        if archive_meta is None:
+            archive_meta = chunk.get("archive")
+        try:
+            raw_total = int(chunk.get("total") or 0)
+        except (TypeError, ValueError):
+            raw_total = 0
+        batch = chunk.get("messages")
+        if not isinstance(batch, list) or not batch:
+            break
+        for msg in reversed(batch):
+            if not keep_fn(msg):
+                continue
+            if kept_total >= offset and len(page_rev) < limit:
+                page_rev.append(msg)
+            kept_total += 1
+        raw_offset += len(batch)
+        if raw_offset >= raw_total:
+            break
+    page_rev.reverse()
+    start = max(0, kept_total - offset - limit)
+    return {
+        "archive": archive_meta,
+        "messages": page_rev,
+        "total": kept_total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": start > 0,
+    }
+
+
 def create_live_server(
     repo_root: Path | str,
     *,
@@ -15597,7 +15683,13 @@ def create_live_server(
                 )
                 try:
                     if eff_bin_excl or has_arc_blocked:
-                        data = cns_board.read_archive(ctx.repo_root, arc_id, limit=100_000, offset=0)
+                        data = _read_archive_private_filtered(
+                            ctx.repo_root,
+                            arc_id,
+                            limit=lim,
+                            offset=off,
+                            keep_fn=lambda m: not streams.is_board_record_private(m, scope),
+                        )
                     else:
                         data = cns_board.read_archive(ctx.repo_root, arc_id, limit=lim, offset=off)
                 except ValueError as exc:
@@ -15622,17 +15714,15 @@ def create_live_server(
                         return
                     data = dict(data)
                     data["archive"] = sanitized_arc
-                    raw_msgs = data.get("messages")
-                    if isinstance(raw_msgs, list):
-                        kept_all = [m for m in raw_msgs if not streams.is_board_record_private(m, scope)]
-                        total_pub = len(kept_all)
-                        start = max(0, total_pub - off - lim)
-                        end = max(0, total_pub - off)
-                        data["messages"] = kept_all[start:end]
-                        data["total"] = total_pub
-                        data["offset"] = off
-                        data["limit"] = lim
-                        data["has_more"] = start > 0
+                    if isinstance(data.get("messages"), list):
+                        data.setdefault("offset", off)
+                        data.setdefault("limit", lim)
+                        if "has_more" not in data:
+                            try:
+                                total_pub = int(data.get("total") or 0)
+                            except (TypeError, ValueError):
+                                total_pub = len(data["messages"])
+                            data["has_more"] = max(0, total_pub - off - lim) > 0
                 if isinstance(data, dict):
                     data = dict(data)
                     data["visible_scopes"] = sorted(req_viewer.visible)

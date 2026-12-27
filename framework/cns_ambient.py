@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import secrets
@@ -33,7 +34,11 @@ import cns_config
 AMBIENT_FILENAME = "ambient.json"
 DEFAULT_SESSION_TTL_SECONDS = 900
 DEFAULT_LEASE_TTL_SECONDS = 600
+DEFAULT_RESOLVED_CONFLICT_TTL_HOURS = 24.0
+AMBIENT_CONFLICT_ARCHIVE_SUBDIR: tuple[str, ...] = ("archive", "ambient-conflicts")
 MAX_RADAR_CHARS = 450
+
+_CONFLICT_NUM_RE = re.compile(r"^CONFLICT-(\d+)$")
 
 AMBIENT_CONFLICT_STATES: tuple[str, ...] = (
     "none",
@@ -194,7 +199,101 @@ def _load_ambient_unlocked(root: Path, bdir: Path, now: float) -> dict[str, Any]
     return doc
 
 
-def _prune_expired_unlocked(doc: dict[str, Any], now: float) -> None:
+def _resolve_resolved_conflict_ttl_seconds(repo_root: Path | None) -> float:
+    """Read ``ambient.resolved_conflict_ttl_hours`` from repo config with safe fallback."""
+    hours = DEFAULT_RESOLVED_CONFLICT_TTL_HOURS
+    if repo_root is not None:
+        try:
+            cfg = cns_config.load_repo_config(repo_root=repo_root)
+        except Exception:  # noqa: BLE001
+            cfg = {}
+        amb_cfg = cfg.get("ambient") if isinstance(cfg, dict) else None
+        if isinstance(amb_cfg, dict) and "resolved_conflict_ttl_hours" in amb_cfg:
+            raw_hours = amb_cfg.get("resolved_conflict_ttl_hours")
+            if not isinstance(raw_hours, bool) and raw_hours is not None:
+                try:
+                    parsed = float(raw_hours)
+                except (TypeError, ValueError):
+                    parsed = DEFAULT_RESOLVED_CONFLICT_TTL_HOURS
+                if math.isfinite(parsed) and parsed >= 0.0:
+                    hours = parsed
+    return hours * 3600.0
+
+
+def _conflict_resolved_ts(rec: dict[str, Any]) -> float | None:
+    """Extract a finite UTC timestamp for a resolved conflict record, or ``None`` if absent."""
+    raw_ts = rec.get("resolved_ts")
+    if raw_ts is not None and not isinstance(raw_ts, bool):
+        try:
+            val = float(raw_ts)
+            if math.isfinite(val) and val > 0.0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    for key in ("resolved_at", "updated_at", "created_ts", "created_at"):
+        raw = rec.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        if key == "created_ts":
+            try:
+                val = float(raw)
+                if math.isfinite(val) and val > 0.0:
+                    return val
+            except (TypeError, ValueError):
+                continue
+        else:
+            txt = str(raw).strip()
+            if not txt:
+                continue
+            try:
+                dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def _archive_resolved_conflicts_unlocked(
+    root: Path,
+    bdir: Path,
+    archived_entries: list[tuple[str, dict[str, Any]]],
+    now: float,
+) -> Path | None:
+    """Append pruned resolved conflicts to daily JSONL under ``.cns-board/archive/ambient-conflicts/``."""
+    if not archived_entries:
+        return None
+    if __package__:
+        from . import cns_storage as cs
+    else:  # pragma: no cover
+        import cns_storage as cs  # type: ignore[no-redef]
+    day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y%m%d")
+    _ = bdir
+    rel_key = f"{cns_board.BOARD_DIR_NAME}/{'/'.join(AMBIENT_CONFLICT_ARCHIVE_SUBDIR)}/conflicts-{day}.jsonl"
+    store = cs.StoreRegistry.for_repo(root).get_provider()
+    ref = cs.ObjRef(
+        backend=store.capabilities().backend_id,
+        mount=str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT),
+        logical_key=rel_key,
+    )
+    archived_at = _utc_iso(now)
+    for cid, rec in archived_entries:
+        payload = dict(rec)
+        payload.setdefault("conflict_id", cid)
+        payload["archived_at"] = archived_at
+        store.append_record(ref, payload, scope_id=cs.SCOPE_LOCAL_PRIVATE)
+    return root / rel_key
+
+
+def _prune_expired_unlocked(
+    doc: dict[str, Any],
+    now: float,
+    *,
+    repo_root: Path | None = None,
+    bdir: Path | None = None,
+    resolved_conflict_ttl_hours: float | None = None,
+) -> list[dict[str, Any]]:
     sessions = doc.get("sessions")
     if isinstance(sessions, dict):
         expired_sids = [
@@ -216,6 +315,47 @@ def _prune_expired_unlocked(doc: dict[str, Any], now: float) -> None:
         ]
         for sid in expired_lids:
             leases.pop(sid, None)
+
+    archived_records: list[dict[str, Any]] = []
+    conflicts = doc.get("conflicts")
+    if isinstance(conflicts, dict) and conflicts:
+        ttl_seconds: float | None = None
+        if resolved_conflict_ttl_hours is not None and not isinstance(resolved_conflict_ttl_hours, bool):
+            try:
+                parsed_h = float(resolved_conflict_ttl_hours)
+            except (TypeError, ValueError):
+                parsed_h = -1.0
+            if math.isfinite(parsed_h) and parsed_h >= 0.0:
+                ttl_seconds = parsed_h * 3600.0
+        if ttl_seconds is None:
+            ttl_seconds = _resolve_resolved_conflict_ttl_seconds(repo_root)
+
+        expired_cids: list[str] = []
+        for cid, rec in sorted(conflicts.items()):
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("status") or "").strip().lower() != "resolved":
+                continue
+            resolved_ts = _conflict_resolved_ts(rec)
+            if resolved_ts is None:
+                continue
+            if (now - resolved_ts) >= ttl_seconds:
+                expired_cids.append(cid)
+
+        if expired_cids:
+            entries = [(cid, dict(conflicts[cid])) for cid in expired_cids]
+            if repo_root is not None and bdir is not None:
+                # Persist archive records before popping so nothing is lost on write failure.
+                _archive_resolved_conflicts_unlocked(root=repo_root, bdir=bdir, archived_entries=entries, now=now)
+            cur_seq = max(1, int(doc.get("next_conflict_seq") or 1))
+            for cid, rec in entries:
+                conflicts.pop(cid, None)
+                archived_records.append(rec)
+                m = _CONFLICT_NUM_RE.match(cid)
+                if m:
+                    cur_seq = max(cur_seq, int(m.group(1)) + 1)
+            doc["next_conflict_seq"] = cur_seq
+    return archived_records
 
 
 def _save_ambient_unlocked(bdir: Path, doc: dict[str, Any], now: float) -> None:
@@ -457,7 +597,7 @@ def heartbeat_ambient_session(
     sid = str(session_id or "").strip()
     with cns_board.board_lock(root) as bdir:
         doc = _load_ambient_unlocked(root, bdir, now)
-        _prune_expired_unlocked(doc, now)
+        _prune_expired_unlocked(doc, now, repo_root=root, bdir=bdir)
         rec = _upsert_session_unlocked(
             doc,
             session_id=sid,
@@ -514,7 +654,7 @@ def acquire_ambient_lease(
 
     with cns_board.board_lock(root) as bdir:
         doc = _load_ambient_unlocked(root, bdir, now)
-        _prune_expired_unlocked(doc, now)
+        _prune_expired_unlocked(doc, now, repo_root=root, bdir=bdir)
         _upsert_session_unlocked(
             doc,
             session_id=sid,
@@ -806,7 +946,7 @@ def negotiate_ambient_conflict(
 
     with cns_board.board_lock(root) as bdir:
         doc = _load_ambient_unlocked(root, bdir, now)
-        _prune_expired_unlocked(doc, now)
+        _prune_expired_unlocked(doc, now, repo_root=root, bdir=bdir)
         conflicts = doc.get("conflicts") or {}
         conflict = conflicts.get(cid)
         if not isinstance(conflict, dict):
@@ -896,6 +1036,7 @@ def negotiate_ambient_conflict(
                     f"{latest_by_sid[s]['agent']}: {latest_by_sid[s]['proposal']}" for s in involved
                 )
                 conflict["resolved_at"] = _utc_iso(now)
+                conflict["resolved_ts"] = now
                 conflict["updated_at"] = _utc_iso(now)
                 auto_resolved = True
             else:
@@ -939,7 +1080,7 @@ def escalate_ambient_conflict(
 
     with cns_board.board_lock(root) as bdir:
         doc = _load_ambient_unlocked(root, bdir, now)
-        _prune_expired_unlocked(doc, now)
+        _prune_expired_unlocked(doc, now, repo_root=root, bdir=bdir)
         conflicts = doc.get("conflicts") or {}
         conflict = conflicts.get(cid)
         if not isinstance(conflict, dict):
@@ -1072,7 +1213,7 @@ def resolve_ambient_conflict(
 
     with cns_board.board_lock(root) as bdir:
         doc = _load_ambient_unlocked(root, bdir, now)
-        _prune_expired_unlocked(doc, now)
+        _prune_expired_unlocked(doc, now, repo_root=root, bdir=bdir)
         conflicts = doc.get("conflicts") or {}
         conflict = conflicts.get(cid)
         if not isinstance(conflict, dict):
@@ -1084,6 +1225,7 @@ def resolve_ambient_conflict(
         conflict["answered_by"] = clean_by
         conflict["answered_in_session"] = clean_ans_sid
         conflict["resolved_at"] = _utc_iso(now)
+        conflict["resolved_ts"] = now
         conflict["updated_at"] = _utc_iso(now)
         conflict_paths = list(conflict.get("paths") or [])
 
@@ -1320,7 +1462,11 @@ def get_ambient_status(
     bdir = cns_board.board_dir(root)
     now = time.time() if now_ts is None else float(now_ts)
     doc = _load_ambient_unlocked(root, bdir, now)
-    _prune_expired_unlocked(doc, now)
+    _prune_expired_unlocked(
+        doc,
+        now,
+        resolved_conflict_ttl_hours=_resolve_resolved_conflict_ttl_seconds(root) / 3600.0,
+    )
 
     try:
         active_presence = cns_board.list_presence(
@@ -1452,6 +1598,7 @@ __all__ = [
     "AMBIENT_CONFLICT_STATES",
     "AMBIENT_FILENAME",
     "DEFAULT_LEASE_TTL_SECONDS",
+    "DEFAULT_RESOLVED_CONFLICT_TTL_HOURS",
     "DEFAULT_SESSION_TTL_SECONDS",
     "MAX_RADAR_CHARS",
     "acquire_ambient_lease",
