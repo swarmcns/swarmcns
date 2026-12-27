@@ -19962,7 +19962,17 @@ def create_live_server(
                 resolved_arc = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
                 if resolved_arc is None:
                     return
-                req_viewer_arc, _ = resolved_arc
+                req_viewer_arc, req_excl_arc = resolved_arc
+                if req_excl_arc or not req_viewer_arc.can_see("local_private"):
+                    self._send_json(
+                        403,
+                        {
+                            "error": "forbidden_scope",
+                            "message": "Archiving the repo-wide board requires local_private viewer clearance.",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
                 body = self._read_json_body()
                 if body is None:
                     return
@@ -20004,8 +20014,15 @@ def create_live_server(
                             "expected_last_msg_id": expected_last_msg_id,
                         },
                     )
-                except cns_board.BoardArchiveConflictError as exc:
-                    self._send_json(409, {"error": "archive_conflict", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS)
+                except cns_board.BoardArchiveConflictError:
+                    self._send_json(
+                        409,
+                        {
+                            "error": "archive_conflict",
+                            "message": "Board changed since archive modal opened. Refresh the board and retry.",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 except cns_board.BoardPolicyError as exc:
                     err_txt = str(exc)
@@ -21136,6 +21153,16 @@ def create_live_server(
                     self._send_json(503, {"error": "worktree_module_unavailable"}, vary=_SCOPE_VARY_HEADERS)
                     return
                 confirm = body.get("confirm") is True
+                if confirm and (req_excl_wt or not req_viewer_wt.can_see("local_private")):
+                    self._send_json(
+                        403,
+                        {
+                            "error": "forbidden_scope",
+                            "message": "Deleting worktrees with confirm=true requires local_private viewer clearance.",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
                 try:
                     t_branch = _validate_safe_git_ref(body.get("target_branch"))
                 except ValueError as exc:
@@ -21202,20 +21229,7 @@ def create_live_server(
                                 )
                             )
                             if is_priv_rec:
-                                rec["path"] = "[private-worktree]"
-                                if "branch" in rec:
-                                    rec["branch"] = "[private-branch]"
-                                if "bound_card" in rec:
-                                    rec["bound_card"] = None
-                                if rec.get("reason"):
-                                    prefix = str(rec["reason"]).split(":", 1)[0]
-                                    if any(
-                                        tok and re.search(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])", prefix)
-                                        for tok in priv_ids
-                                    ):
-                                        rec["reason"] = "[private-reason]"
-                                    else:
-                                        rec["reason"] = prefix
+                                continue
                         out_list.append(rec)
                     return out_list
 

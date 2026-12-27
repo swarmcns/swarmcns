@@ -720,6 +720,7 @@
     progressMapColor: "status", // "status" | "actor"
     progressMapEpic: null, // null = auto (>80 cards -> open epics / live epic, else "all")
     progressMapAutoFollow: true,
+    progressMapAutoFollowMode: "default", // "default" | "latest"
     progressMapPrevScope: null, // prior multi-epic scope when zoomed into a single epic
     expandedOverviewEpics: {},
     upstreamUpdateOptIn: (() => {
@@ -6674,6 +6675,7 @@
   function resetRepoFocusState() {
     if (typeof clearApiEtagCache === "function") clearApiEtagCache();
     state.progressMapAutoFollow = true;
+    state.progressMapAutoFollowMode = "default";
     state.dagAutoFollow = true;
     state.epicsAutoFollow = true;
     state.progressMapEpic = null;
@@ -7315,7 +7317,11 @@
     );
     const activeEl = _HAS_DOCUMENT ? document.activeElement : null;
     const typingSearch = Boolean(activeEl && activeEl.id === "globalSearch");
-    if (options.silent && activeTabBefore === "overview" && (dlgOpen || typingSearch)) {
+    if (
+      options.silent &&
+      activeTabBefore === "overview" &&
+      (dlgOpen || typingSearch || isProgressMapDropdownFocused())
+    ) {
       const pmHost = _HAS_DOCUMENT ? document.getElementById("overviewProgressMapHost") : null;
       if (pmHost && !pmHost.innerHTML && typeof renderProgressMap === "function") {
         try {
@@ -8327,12 +8333,14 @@
         if (!n || typeof n !== "object") return false;
         const st = String(n.stage || "").trim().toUpperCase();
         const sid = String(n.stream_id || "").trim().toLowerCase();
+        const sk = String(n.stream_kind || "").trim().toLowerCase();
         const cid = String(n.id || "").trim().toUpperCase();
         return (
           st === "INB" ||
           sid === "inbox" ||
           sid === "triage" ||
           sid === "triage_inbox" ||
+          sk === "triage_inbox" ||
           n.quarantine === true ||
           cid.startsWith("INB-")
         );
@@ -8658,8 +8666,9 @@
     return activeIds;
   }
 
-  function pickDefaultProgressMapEpic(nodes, epics) {
+  function pickDefaultProgressMapEpic(nodes, epics, opts) {
     if (!Array.isArray(nodes) || !nodes.length) return "all";
+    const options = opts && typeof opts === "object" ? opts : {};
     const epicMeta = new Map((Array.isArray(epics) ? epics : []).map((e) => [e && e.id, e]));
     const nodesByEpic = new Map();
     nodes.forEach((n) => {
@@ -8670,12 +8679,21 @@
     const realNodes = nodes.filter((n) => n && !isNonEpicTriageStream(n.epic_id, nodesByEpic.get(n.epic_id), epicMeta.get(n.epic_id)));
     const poolNodes = realNodes.length ? realNodes : nodes;
     if (poolNodes.length <= 80) return "all";
+    const present = pickPresentEpic(poolNodes, epics, {
+      requireCards: true,
+      snapshot: options.snapshot,
+      worktreesData: options.worktreesData,
+      nowMs: options.nowMs,
+    });
+    if (present && present.mode === "active" && present.epicId && present.epicId !== "all") {
+      return present.epicId;
+    }
     const activeIds = getActiveEpicIdSet(poolNodes, epics);
     if (activeIds.size >= 2) {
       const activeNodeCount = poolNodes.filter((n) => activeIds.has(n && n.epic_id)).length;
       if (activeNodeCount > 0 && activeNodeCount <= 80) return "__active__";
     }
-    return pickPresentEpic(poolNodes, epics, { requireCards: true }).epicId;
+    return present.epicId;
   }
 
   function progressMapNodeColor(node, colorMode) {
@@ -9265,12 +9283,15 @@
       const barParts = [];
       const edgeParts = [];
       const allowEpicZoom = Boolean(options.allowEpicZoom && isMultiEpic);
+      const liveSwarmEpicSet = new Set(epicGroupMeta.filter((eg) => eg.isLiveSwarm).map((eg) => eg.ep));
+      const emittedLiveBadgeEpics = new Set();
       scheduled.forEach((row, idx) => {
         const ry = curY + idx * ROW_H;
         const n = row.node;
         const col = progressMapNodeColor(n, colorMode);
         const isPresent = idx === 0;
-        const isLiveSwarmRow = Boolean(row.isLiveAgent);
+        const isEpicLiveSwarm = liveSwarmEpicSet.has(n.epic_id);
+        const isLiveSwarmRow = Boolean(row.bucket !== "held" && (row.isLiveAgent || isEpicLiveSwarm));
         if (isPresent || allowEpicZoom || row.isLiveAgent || isLiveSwarmRow || idx % 2 === 1) {
           const rowFill = idx % 2 === 1 ? "var(--bg-elevated)" : "transparent";
           const rowOpacity = idx % 2 === 1 ? "0.55" : "1";
@@ -9286,16 +9307,30 @@
           ].filter(Boolean).join(" ");
           parts.push(`<rect ${rowAttrs} x="8" y="${ry}" width="${W - 16}" height="${ROW_H}" rx="4" fill="${rowFill}" opacity="${rowOpacity}" />`);
         }
+        const showLiveBadgeHere = (isEpicLiveSwarm || row.isLiveAgent) && !emittedLiveBadgeEpics.has(n.epic_id);
+        let badgeW = 0;
+        let badgeLbl = "";
+        if (showLiveBadgeHere) {
+          emittedLiveBadgeEpics.add(n.epic_id);
+          badgeLbl = t("overview.live_swarm_badge");
+          badgeW = Math.max(66, badgeLbl.length * 6.2 + 16);
+        }
         const gLblZoomAttr = allowEpicZoom ? ` class="pm-lane-label-zoomable" data-pm-zoom-epic="${esc(n.epic_id)}"` : "";
+        const labelCharsBudget = showLiveBadgeHere ? Math.max(12, Math.floor((LABEL_W - badgeW - 30) / 6.2)) : (isMultiEpic ? 36 : 27);
         if (isMultiEpic) {
           const prefixTxt = `${n.epic_id} · ${n.id}`;
-          const maxTitleLen = Math.max(8, 36 - prefixTxt.length);
-          const titleShort = n.title.length > maxTitleLen ? n.title.slice(0, maxTitleLen - 1) + "…" : n.title;
+          const maxTitleLen = Math.max(6, labelCharsBudget - prefixTxt.length);
+          const titleShort = n.title.length > maxTitleLen ? n.title.slice(0, Math.max(1, maxTitleLen - 1)) + "…" : n.title;
           parts.push(`<text${gLblZoomAttr} x="16" y="${ry + 19}" fill="var(--text-primary)" font-size="11" font-weight="600"><tspan font-family="var(--font-mono)" direction="ltr" unicode-bidi="isolate">${esc(prefixTxt)}</tspan><tspan fill="var(--text-secondary)"> · ${esc(titleShort)}</tspan></text>`);
         } else {
           const lblText = `${n.id} · ${n.title}`;
-          const lblShort = lblText.length > 27 ? lblText.slice(0, 26) + "…" : lblText;
+          const lblShort = lblText.length > labelCharsBudget ? lblText.slice(0, Math.max(1, labelCharsBudget - 1)) + "…" : lblText;
           parts.push(`<text x="16" y="${ry + 19}" fill="var(--text-primary)" font-size="11.5" font-weight="600">${esc(lblShort)}</text>`);
+        }
+        if (showLiveBadgeHere) {
+          const bxBadge = TRACK_X - badgeW - 10;
+          parts.push(`<rect class="pm-live-swarm-badge" data-pm-live-swarm-badge="true" x="${bxBadge.toFixed(1)}" y="${ry + 7}" width="${badgeW.toFixed(1)}" height="16" rx="8" fill="color-mix(in srgb, var(--claimed) 18%, var(--bg-surface))" stroke="var(--claimed)" stroke-width="1" pointer-events="none" />`);
+          parts.push(`<text class="pm-live-swarm-badge" x="${(bxBadge + badgeW / 2).toFixed(1)}" y="${ry + 18.5}" text-anchor="middle" fill="var(--claimed)" font-size="9.5" font-weight="700" pointer-events="none">${esc(badgeLbl)}</text>`);
         }
 
         const bx = timeToX(row.startMs);
@@ -9311,9 +9346,12 @@
         const actorAttr = displayAgent ? ` data-actor="${esc(displayAgent)}"` : "";
         barParts.push(`<g class="pm-node pm-gantt-item" data-pm-uid="${esc(n.uid)}"${actorAttr} tabindex="0" role="button" aria-label="${esc(tipText)}">`);
         if (row.isActive && row.isLiveAgent) {
+          const dotX = (clampedBx + clampedBw).toFixed(1);
+          const dotY = (by + BAR_H / 2).toFixed(1);
           barParts.push(`<rect class="pm-gantt-inflight" x="${clampedBx.toFixed(1)}" y="${by}" width="${clampedBw.toFixed(1)}" height="${BAR_H}" rx="5" fill="${col}" stroke="var(--claimed)" stroke-width="1.8" />`);
-          barParts.push(`<circle class="pm-live-ripple" cx="${(clampedBx + clampedBw).toFixed(1)}" cy="${(by + BAR_H / 2).toFixed(1)}" r="6" fill="none" stroke="${col}" stroke-width="2.2" />`);
-          barParts.push(`<circle class="pm-live-halo" cx="${(clampedBx + clampedBw).toFixed(1)}" cy="${(by + BAR_H / 2).toFixed(1)}" r="5.5" fill="${col}" stroke="#ffffff" stroke-width="1.6" />`);
+          barParts.push(`<circle class="pm-live-ripple" cx="${dotX}" cy="${dotY}" r="6" fill="none" stroke="${col}" stroke-width="2.2" />`);
+          barParts.push(`<circle class="pm-live-halo" cx="${dotX}" cy="${dotY}" r="5.5" fill="none" stroke="${col}" stroke-width="2.4" stroke-opacity="0.88" />`);
+          barParts.push(`<circle class="pm-live-dot" cx="${dotX}" cy="${dotY}" r="4.5" fill="${col}" stroke="#ffffff" stroke-width="1.6" />`);
         } else if (row.bucket === "held") {
           const heldFill = colorMode === "actor" ? col : "var(--warn)";
           barParts.push(`<rect class="pm-gantt-held" x="${clampedBx.toFixed(1)}" y="${by}" width="${clampedBw.toFixed(1)}" height="${BAR_H}" rx="5" fill="${heldFill}" fill-opacity="0.72" stroke="var(--warn)" stroke-width="1.4" stroke-dasharray="4 2" />`);
@@ -9414,9 +9452,16 @@
         const chipLbl = n.id.length > 13 ? n.id.slice(0, 12) + "…" : n.id;
         const tipText = `${n.id} (${n.epic_id}) — ${n.title} [${statusLabel(n.effective_status)}]${displayAgent ? " · " + displayAgent : ""} · ${t("progress_map.unscheduled_short")}`;
         const actorAttr = displayAgent ? ` data-actor="${esc(displayAgent)}"` : "";
-        parts.push(`<g class="pm-node pm-unscheduled-chip" data-pm-uid="${esc(n.uid)}"${actorAttr} tabindex="0" role="button" aria-label="${esc(tipText)}">`);
-        parts.push(`<rect x="${cx}" y="${cy}" width="${CHIP_W}" height="${CHIP_H}" rx="6" fill="var(--bg-surface)" stroke="${col}" stroke-width="1.5" />`);
-        parts.push(`<circle cx="${cx + 12}" cy="${cy + CHIP_H / 2}" r="4" fill="${col}" />`);
+        const uIsActive = progressMapStatusBucket(n) === "active";
+        const uIsLive = uIsActive && isCardActivelyExecutingByAgent(n, { snapshot: _snap, worktreesData: _wt, nowMs });
+        const chipCls = `pm-node pm-unscheduled-chip${uIsLive ? " pm-node-live" : ""}`;
+        parts.push(`<g class="${chipCls}" data-pm-uid="${esc(n.uid)}"${actorAttr}${uIsLive ? ` data-pm-active="true"` : ""} tabindex="0" role="button" aria-label="${esc(tipText)}">`);
+        parts.push(`<rect${uIsLive ? ` class="pm-gantt-inflight"` : ""} x="${cx}" y="${cy}" width="${CHIP_W}" height="${CHIP_H}" rx="6" fill="var(--bg-surface)" stroke="${col}" stroke-width="1.5" />`);
+        if (uIsLive) {
+          parts.push(`<circle class="pm-live-ripple" cx="${cx + 12}" cy="${cy + CHIP_H / 2}" r="5.5" fill="none" stroke="${col}" stroke-width="1.8" />`);
+          parts.push(`<circle class="pm-live-halo" cx="${cx + 12}" cy="${cy + CHIP_H / 2}" r="4.8" fill="none" stroke="${col}" stroke-width="2" stroke-opacity="0.88" />`);
+        }
+        parts.push(`<circle class="${uIsLive ? "pm-live-dot" : ""}" cx="${cx + 12}" cy="${cy + CHIP_H / 2}" r="4" fill="${col}" />`);
         parts.push(`<text x="${cx + 22}" y="${cy + 15.5}" fill="var(--text-primary)" font-size="10.5" font-weight="700" font-family="var(--font-mono)">${esc(chipLbl)}</text>`);
         parts.push(`</g>`);
       });
@@ -10189,18 +10234,30 @@
 
   let _pmEscBound = false;
 
+  function isProgressMapDropdownFocused(scopeEl) {
+    if (!_HAS_DOCUMENT || !document.activeElement) return false;
+    const active = document.activeElement;
+    if (active.id !== "pmEpicSel") return false;
+    if (scopeEl && typeof scopeEl.contains === "function") return scopeEl.contains(active);
+    const host = document.getElementById("overviewProgressMapHost");
+    return Boolean(host && host.contains(active));
+  }
+
+  function hasOpenNonDialogOverlay() {
+    if (!_HAS_DOCUMENT || !document.querySelector) return false;
+    return Boolean(
+      document.querySelector(
+        "dialog[open], #modulesDropdown:not([hidden]), .modules-dropdown:not([hidden]), #exportDropdown:not([hidden]), .export-dropdown:not([hidden]), .k-cols-menu:not([hidden]), #chatDrawer:not([hidden]), #recallDrawer:not([hidden])"
+      )
+    );
+  }
+
   function renderProgressMap(host, snap, helpers) {
     if (!host) return false;
     const s = snap || SNAP || {};
     const h = helpers || {};
     // Avoid wiping #pmEpicSel mid-interaction during background refreshes
-    if (
-      h.silent === true &&
-      _HAS_DOCUMENT &&
-      document.activeElement &&
-      document.activeElement.id === "pmEpicSel" &&
-      host.contains(document.activeElement)
-    ) {
+    if (h.silent === true && isProgressMapDropdownFocused(host)) {
       return true;
     }
     const inspectFn = typeof h.openItemInspector === "function" ? h.openItemInspector : openItemInspector;
@@ -10247,12 +10304,25 @@
 
     let selectedEpic = state.progressMapEpic;
     let autoScoped = false;
+    const autoDefaultEpic = pickDefaultProgressMapEpic(allNodes, epics, {
+      snapshot: s,
+      worktreesData: state.worktreesData,
+    });
     if (selectedEpic === null || !isValidScope(selectedEpic)) {
-      selectedEpic = pickDefaultProgressMapEpic(allNodes, epics);
+      selectedEpic = autoDefaultEpic;
       state.progressMapEpic = selectedEpic;
       state.progressMapAutoFollow = true;
+      state.progressMapAutoFollowMode = "default";
       autoScoped = allScopeNodes.length > 80 && selectedEpic !== "all";
     } else if (state.progressMapAutoFollow) {
+      const followed =
+        state.progressMapAutoFollowMode === "latest" && latestEpicId && isValidScope(latestEpicId)
+          ? latestEpicId
+          : autoDefaultEpic;
+      if (followed && isValidScope(followed) && followed !== selectedEpic) {
+        selectedEpic = followed;
+        state.progressMapEpic = selectedEpic;
+      }
       autoScoped = allScopeNodes.length > 80 && selectedEpic !== "all";
     }
 
@@ -10390,6 +10460,7 @@
     if (pmLatestBtn && latestEpicId && latestEpicId !== "all") {
       pmLatestBtn.addEventListener("click", () => {
         state.progressMapAutoFollow = true;
+        state.progressMapAutoFollowMode = "latest";
         state.progressMapPrevScope = null;
         state.progressMapEpic = latestEpicId;
         renderProgressMap(host, s, { ...h, silent: false });
@@ -10661,7 +10732,7 @@
           ? String(document.activeElement.tagName).toLowerCase()
           : "";
         if (activeTag === "input" || activeTag === "textarea" || activeTag === "select") return;
-        if (document.querySelector && document.querySelector("dialog[open]")) return;
+        if (hasOpenNonDialogOverlay()) return;
         const liveHost = document.getElementById("overviewProgressMapHost");
         if (!liveHost || liveHost.hidden) return;
         ev.preventDefault();
@@ -27581,10 +27652,14 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       : "hard_only";
     if (saveBtn) saveBtn.disabled = true;
     try {
-      const { res, data } = await apiPostJson(RUNTIME.settings_api, {
+      const payload = {
         scope: "repo",
         preflight: { mode, block_on: blockOn },
-      });
+      };
+      if (state.chatSettings && typeof state.chatSettings.repo_config_sha256 === "string") {
+        payload.expected_sha256 = state.chatSettings.repo_config_sha256;
+      }
+      const { res, data } = await apiPostJson(RUNTIME.settings_api, payload);
       if (!res || !res.ok || !data || data.ok === false) {
         const errMsg = (data && (data.message || data.error)) || t("settings.preflight_save_failed");
         if (statusEl) setPrivacyStatusMsg(statusEl, errMsg, "error");
@@ -27995,12 +28070,16 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const normBm = normalizeFinopsBillingMode(billingModeVal);
     if (selectEl) selectEl.disabled = true;
     try {
-      const { res, data } = await apiPostJson(RUNTIME.settings_api, {
+      const payload = {
         scope: "repo",
         finops: {
           billing_mode: normBm,
         },
-      });
+      };
+      if (state.chatSettings && typeof state.chatSettings.repo_config_sha256 === "string") {
+        payload.expected_sha256 = state.chatSettings.repo_config_sha256;
+      }
+      const { res, data } = await apiPostJson(RUNTIME.settings_api, payload);
       if (!res || !res.ok || !data || data.ok === false) {
         const errMsg = (data && (data.message || data.error)) || t("settings.finops_billing_mode_save_failed");
         if (selectEl) selectEl.value = getPersistedFinopsBillingMode();
@@ -28064,13 +28143,17 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const enabled = Boolean(enabledVal);
     if (saveBtn) saveBtn.disabled = true;
     try {
-      const { res, data } = await apiPostJson(RUNTIME.settings_api, {
+      const payload = {
         scope: "repo",
         finops: {
           auto_ingest_enabled: enabled,
           auto_ingest_cooldown_minutes: parsed,
         },
-      });
+      };
+      if (state.chatSettings && typeof state.chatSettings.repo_config_sha256 === "string") {
+        payload.expected_sha256 = state.chatSettings.repo_config_sha256;
+      }
+      const { res, data } = await apiPostJson(RUNTIME.settings_api, payload);
       if (!res || !res.ok || !data || data.ok === false) {
         const errMsg = (data && (data.message || data.error)) || t("settings.finops_auto_ingest_save_failed");
         if (statusEl) setPrivacyStatusMsg(statusEl, errMsg, "error");
@@ -29254,7 +29337,9 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
 
     let settingsFetchFailed = false;
     if (RUNTIME.settings_api) {
-      if (!options.preserveOpen || !state.chatSettings) {
+      const needsEnrichedSettings =
+        !state.chatSettings || typeof state.chatSettings.repo_config_sha256 !== "string";
+      if (!options.preserveOpen || needsEnrichedSettings) {
         try {
           const res = await fetch(RUNTIME.settings_api, { cache: "no-store" });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -31122,7 +31207,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         rebuildSnapIndex(SNAP);
         updateHeader();
         if (state.tab === "board") renderBoard();
-        else if (state.tab === "overview") renderOverview();
+        else if (state.tab === "overview" && !isProgressMapDropdownFocused()) renderOverview();
         else if (state.tab === "chronology") renderChronology();
       }
     } catch (e) {}
@@ -31197,7 +31282,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         syncQueueRevsFromSnapshot(SNAP);
         updateHeader();
         if (force || prevHash !== nextHash || ["board", "overview", "chronology"].includes(state.tab)) {
-          renderActiveTab();
+          if (!force && state.tab === "overview" && isProgressMapDropdownFocused()) {
+            // Preserve focused #pmEpicSel dropdown mid-interaction
+          } else {
+            renderActiveTab();
+          }
         }
       }
     } catch (e) {}
@@ -32553,7 +32642,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       state.doctorNoticeRepo = activeRepo;
       state.doctorNoticeData = (payload && payload.status === "ready" && payload.notice) ? payload.notice : null;
       state.doctorNoticePollAttempts = 0;
-      if (state.doctorNoticeData && state.tab === "overview") {
+      if (state.doctorNoticeData && state.tab === "overview" && !isProgressMapDropdownFocused()) {
         renderOverview();
       }
     } catch (_err) {

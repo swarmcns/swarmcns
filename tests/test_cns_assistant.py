@@ -422,7 +422,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "record_usage_events_batch",
         "v1.10.1",
         "epic.py find",
-        "116 FAQs",
+        "119 FAQs",
         "24` blueprints",
         "28` card templates",
         "13` optional specialist personas",

@@ -663,3 +663,178 @@ def test_14_locale_parity_and_app_js_wiring() -> None:
         timeout=20,
     )
     assert proc.returncode == 0, f"app.js syntax error:\n{proc.stderr}"
+
+
+def test_wave4a_ambient_priv06_and_mcp_bypass_blocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave 4a P0 #1: private paths and private epics are completely omitted from ambient status/radar and blocked on MCP resolve."""
+    repo = _make_repo(tmp_path, "amb_w4a")
+    priv_epic = repo / "specs" / "EPIC_002_PRV"
+    (priv_epic / "_cns" / "work").mkdir(parents=True)
+    (priv_epic / "_cns" / "EPIC.md").write_text(
+        "---\nid: EPIC_002_PRV\ntitle: Secret Epic\nprivate: true\nstatus: active\n---\n\n# Secret\n",
+        encoding="utf-8",
+    )
+    (priv_epic / "_cns" / "work" / "S1-99.md").write_text(
+        "---\nid: S1-99\ntitle: Secret Task\nstatus: todo\nstage: S1\n---\n\n# Secret Task\n",
+        encoding="utf-8",
+    )
+
+    pub_cid = _create_conflict(repo, "src/public_file.py")
+    priv_path_cid = _create_conflict(repo, "internal/private/secret_plan.md")
+    priv_epic_cid = _create_conflict(repo, "specs/EPIC_002_PRV/_cns/work/S1-99.md")
+
+    # Scope visibility checks
+    assert cns_ambient.is_conflict_visible_to_scope(repo, pub_cid, exclude_private=True) is True
+    assert cns_ambient.is_conflict_visible_to_scope(repo, priv_path_cid, exclude_private=True) is False
+    assert cns_ambient.is_conflict_visible_to_scope(repo, priv_epic_cid, exclude_private=True) is False
+
+    # get_ambient_status(exclude_private=True) completely omits invisible conflicts & radar text
+    st_pub = cns_ambient.get_ambient_status(repo, exclude_private=True)
+    visible_ids = {c["conflict_id"] for c in st_pub["conflicts"]}
+    assert pub_cid in visible_ids
+    assert priv_path_cid not in visible_ids
+    assert priv_epic_cid not in visible_ids
+    blob = json.dumps(st_pub)
+    assert "secret_plan" not in blob
+    assert "EPIC_002_PRV" not in blob
+    assert priv_path_cid not in st_pub["radar"]
+    assert priv_epic_cid not in st_pub["radar"]
+
+    # HTTP GET /api/ambient/status and POST /api/ambient/resolve enforce private-epic scope
+    srv = _make_unbound_server(repo, monkeypatch, writable=True, exclude_private=False)
+    try:
+        st_http, body_http, _ = _dispatch(
+            srv,
+            "GET",
+            "/api/ambient/status",
+            headers={"X-CNS-Scopes": "public"},
+        )
+        assert st_http == 200
+        http_ids = {c["conflict_id"] for c in body_http["conflicts"]}
+        assert http_ids == {pub_cid}
+        assert "EPIC_002_PRV" not in json.dumps(body_http)
+
+        st_res, body_res, _ = _dispatch(
+            srv,
+            "POST",
+            "/api/ambient/resolve",
+            body_json={"conflict_id": priv_epic_cid, "answer": "bypass"},
+            headers={"X-CNS-Scopes": "public"},
+            csrf=True,
+        )
+        assert st_res == 403
+        assert body_res["error"] == "forbidden"
+    finally:
+        srv.server_close()
+
+    # Sibling MCP _tool_ambient_conflict_resolve enforces scope visibility BEFORE mutation
+    import cns_mcp
+
+    mcp_srv = cns_mcp.EosMcpServer(repo, profile="cos")
+    with pytest.raises(cns_board.BoardPolicyError, match="outside your viewer scope"):
+        cns_mcp._tool_ambient_conflict_resolve(
+            mcp_srv,
+            {"conflict_id": priv_epic_cid, "answer": "mcp leak", "exclude_private": True},
+        )
+    with pytest.raises(cns_board.BoardPolicyError, match="outside your viewer scope"):
+        cns_mcp._tool_ambient_conflict_resolve(
+            mcp_srv,
+            {"conflict_id": priv_path_cid, "answer": "mcp leak", "exclude_private": True},
+        )
+    # Verify neither private conflict was resolved on disk
+    st_full = cns_ambient.get_ambient_status(repo, exclude_private=False)
+    for cid in (priv_epic_cid, priv_path_cid):
+        rec = next(c for c in st_full["conflicts"] if c["conflict_id"] == cid)
+        assert rec["status"] == "escalated"
+
+    # Multi-user MCP actor validation rejects spoofed answered_by
+    mu_repo = _make_repo(tmp_path, "amb_mcp_mu", multi_user=True, local_handle="bob", local_role="contributor")
+    mu_cid = _create_conflict(mu_repo, "src/mu_mcp.py")
+    mu_mcp = cns_mcp.EosMcpServer(mu_repo, profile="cos")
+    with pytest.raises(cns_board.BoardPolicyError, match="does not match local identity"):
+        cns_mcp._tool_ambient_conflict_resolve(
+            mu_mcp,
+            {"conflict_id": mu_cid, "answer": "spoof", "answered_by": "alice"},
+        )
+    mu_st = cns_ambient.get_ambient_status(mu_repo, exclude_private=False)
+    assert next(c for c in mu_st["conflicts"] if c["conflict_id"] == mu_cid)["status"] == "escalated"
+
+
+def test_wave4a_narrowed_viewer_archive_gc_and_cas_privacy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 4a P0 #2: narrowed viewers get 403 on repo-wide archive/gc confirm=true, and 409 omits cur_last_id."""
+    repo = _make_repo(tmp_path, "arc_priv_w4a")
+    m1 = cns_board.post_message(repo, from_agent="agent-a", message="public msg")
+    priv_dir = repo / "specs" / "EPIC_002_PRV" / "_cns" / "work"
+    priv_dir.mkdir(parents=True)
+    (repo / "specs" / "EPIC_002_PRV" / "_cns" / "EPIC.md").write_text(
+        "---\nid: EPIC_002_PRV\ntitle: Secret\nprivate: true\nstatus: active\n---\n",
+        encoding="utf-8",
+    )
+    m2 = cns_board.post_message(
+        repo,
+        from_agent="agent-a",
+        epic="EPIC_002_PRV",
+        message="private secret board entry",
+    )
+    srv = _make_unbound_server(repo, monkeypatch, writable=True, exclude_private=False)
+    try:
+        # Narrowed viewer cannot archive repo-wide board
+        st_arc, body_arc, _ = _dispatch(
+            srv,
+            "POST",
+            "/api/board/archive",
+            body_json={"confirm": True, "force": True, "expected_last_msg_id": m1["id"]},
+            headers={"X-CNS-Scopes": "public"},
+            csrf=True,
+        )
+        assert st_arc == 403
+        assert body_arc["error"] == "forbidden_scope"
+        assert len(cns_board.collect_board_snapshot(repo)["messages"]) == 2
+
+        # Narrowed viewer cannot run destructive worktrees gc (confirm=true)
+        st_gc, body_gc, _ = _dispatch(
+            srv,
+            "POST",
+            "/api/worktrees/gc",
+            body_json={"confirm": True},
+            headers={"X-CNS-Scopes": "public"},
+            csrf=True,
+        )
+        assert st_gc == 403
+        assert body_gc["error"] == "forbidden_scope"
+
+        # Full viewer 409 archive_conflict must NOT echo raw cur_last_id (m2["id"])
+        st_cas, body_cas, _ = _dispatch(
+            srv,
+            "POST",
+            "/api/board/archive",
+            body_json={"confirm": True, "force": True, "expected_last_msg_id": m1["id"]},
+            csrf=True,
+        )
+        assert st_cas == 409
+        assert body_cas["error"] == "archive_conflict"
+        assert m2["id"] not in body_cas["message"]
+        assert "current=" not in body_cas["message"]
+    finally:
+        srv.server_close()
+
+
+def test_wave4a_settings_cas_wired_on_all_repo_savers() -> None:
+    """Wave 4a P2 #10: sibling repo-config savers pass expected_sha256 and openSettingsModal fetches enriched settings."""
+    app_js = (FRAMEWORK / "site_assets" / "app.js").read_text(encoding="utf-8")
+    for fn_name in (
+        "function savePreflightSettingsRequest",
+        "function saveFinopsBillingModeRequest",
+        "function saveFinopsAutoIngestSettingsRequest",
+    ):
+        idx = app_js.index(fn_name)
+        chunk = app_js[idx : idx + 1400]
+        assert "payload.expected_sha256 = state.chatSettings.repo_config_sha256" in chunk, (
+            f"{fn_name} must pass expected_sha256 CAS guard"
+        )
+    om_idx = app_js.index("async function openSettingsModal()")
+    om_chunk = app_js[om_idx : om_idx + 900]
+    assert 'typeof state.chatSettings.repo_config_sha256 !== "string"' in om_chunk

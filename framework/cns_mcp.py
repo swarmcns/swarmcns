@@ -13319,9 +13319,20 @@ def _tool_ambient_conflict_resolve(server: "EosMcpServer", args: dict[str, Any])
     exclude_private, gate_verdict, _sec_ctx = _resolve_mcp_exclude_private(server, args)
     conflict_id = str(args.get("conflict_id") or "").strip()
     answer = str(args.get("answer") or "").strip()
-    answered_by = str(args.get("answered_by") or "owner").strip() or "owner"
+    requested_by = str(args.get("answered_by") or "").strip() or None
+    answered_by = _resolve_local_control_actor(server.repo_root, requested_by)
     session_id = str(args.get("session_id") or "").strip()
     create_decision = bool(args.get("create_decision", False))
+    if exclude_private:
+        vis = cns_ambient.is_conflict_visible_to_scope(
+            server.repo_root,
+            conflict_id,
+            exclude_private=True,
+        )
+        if vis is False:
+            raise cns_board.BoardPolicyError(
+                "Ambient conflict is outside your viewer scope."
+            )
     res = cns_ambient.resolve_ambient_conflict(
         server.repo_root,
         conflict_id=conflict_id,

@@ -134,10 +134,95 @@ def _is_private_path(raw_path: str) -> bool:
     return False
 
 
-def _filter_paths(paths: list[str], *, exclude_private: bool) -> list[str]:
+def _load_ambient_privacy_scope(root: Path) -> dict[str, Any]:
+    """Load effective private board/epic/stream scope; fail closed on errors."""
+    try:
+        import streams  # noqa: PLC0415
+
+        scope = streams.collect_private_board_scope(root)
+        return scope if isinstance(scope, dict) else {"fail_closed": True}
+    except Exception:  # noqa: BLE001 — fail closed on scope load errors
+        return {"fail_closed": True}
+
+
+def _is_path_private_for_scope(raw_path: str, priv_scope: dict[str, Any] | None = None) -> bool:
+    if _is_private_path(raw_path):
+        return True
+    if not priv_scope:
+        return False
+    if priv_scope.get("fail_closed"):
+        return True
+    try:
+        import streams  # noqa: PLC0415
+
+        if streams._path_matches_private_scope(raw_path, priv_scope):
+            return True
+    except Exception:  # noqa: BLE001 — fail closed on matcher errors
+        return True
+    return False
+
+
+def _text_matches_private_scope(text: str, priv_scope: dict[str, Any] | None) -> bool:
+    if not text or not priv_scope:
+        return False
+    tok_re = priv_scope.get("token_re")
+    if tok_re is not None and tok_re.search(text):
+        return True
+    for rel_p in priv_scope.get("priv_rel_paths") or ():
+        if rel_p and rel_p in text:
+            return True
+    return False
+
+
+def _is_conflict_dict_visible(
+    conflict: dict[str, Any],
+    *,
+    priv_scope: dict[str, Any] | None = None,
+) -> bool:
+    if priv_scope is not None and priv_scope.get("fail_closed"):
+        return False
+    raw_paths = list(conflict.get("paths") or [])
+    if any(_is_path_private_for_scope(str(p), priv_scope) for p in raw_paths):
+        return False
+    if priv_scope is not None:
+        try:
+            import streams  # noqa: PLC0415
+
+            if streams.is_board_record_private(conflict, priv_scope):
+                return False
+        except Exception:  # noqa: BLE001 — fail closed
+            return False
+        for tk in ("question", "answer", "reason", "summary", "title"):
+            if _text_matches_private_scope(str(conflict.get(tk) or ""), priv_scope):
+                return False
+        opts = conflict.get("options")
+        if isinstance(opts, list):
+            for opt in opts:
+                if _text_matches_private_scope(str(opt or ""), priv_scope):
+                    return False
+    proposals = conflict.get("proposals")
+    if isinstance(proposals, list):
+        for pr in proposals:
+            if isinstance(pr, dict):
+                rpaths = pr.get("resolved_paths")
+                if isinstance(rpaths, list) and any(
+                    _is_path_private_for_scope(str(p), priv_scope) for p in rpaths
+                ):
+                    return False
+                if _text_matches_private_scope(str(pr.get("proposal") or ""), priv_scope):
+                    return False
+    return True
+
+
+def _filter_paths(
+    paths: list[str],
+    *,
+    exclude_private: bool,
+    priv_scope: dict[str, Any] | None = None,
+) -> list[str]:
     if not exclude_private:
         return list(paths)
-    return [p for p in paths if not _is_private_path(p)]
+    return [p for p in paths if not _is_path_private_for_scope(p, priv_scope)]
 
 
 def _empty_ambient_doc(now: float) -> dict[str, Any]:
@@ -1347,17 +1432,8 @@ def is_conflict_visible_to_scope(
         return None
     if not exclude_private:
         return True
-    raw_paths = list(conflict.get("paths") or [])
-    if any(_is_private_path(str(p)) for p in raw_paths):
-        return False
-    proposals = conflict.get("proposals")
-    if isinstance(proposals, list):
-        for pr in proposals:
-            if isinstance(pr, dict):
-                rpaths = pr.get("resolved_paths")
-                if isinstance(rpaths, list) and any(_is_private_path(str(p)) for p in rpaths):
-                    return False
-    return True
+    priv_scope = _load_ambient_privacy_scope(root)
+    return _is_conflict_dict_visible(conflict, priv_scope=priv_scope)
 
 
 def _record_ambient_decision(
@@ -1558,6 +1634,7 @@ def get_ambient_status(
         active_presence = []
 
     active_leases_by_sid = doc.get("leases") if isinstance(doc.get("leases"), dict) else {}
+    priv_scope = _load_ambient_privacy_scope(root) if exclude_private else None
 
     sessions_out: list[dict[str, Any]] = []
     for _, rec in sorted((doc.get("sessions") or {}).items(), key=lambda kv: _session_sort_key(kv[1])):
@@ -1565,7 +1642,7 @@ def get_ambient_status(
         sid = str(item.get("session_id") or "").strip()
         agent = str(item.get("agent") or "").strip()
         raw_paths = list(item.get("paths") or [])
-        filtered = _filter_paths(raw_paths, exclude_private=exclude_private)
+        filtered = _filter_paths(raw_paths, exclude_private=exclude_private, priv_scope=priv_scope)
 
         lease_rec = active_leases_by_sid.get(sid)
         lease_raw_paths = (
@@ -1573,7 +1650,7 @@ def get_ambient_status(
             if isinstance(lease_rec, dict)
             else []
         )
-        lease_filtered = _filter_paths(lease_raw_paths, exclude_private=exclude_private)
+        lease_filtered = _filter_paths(lease_raw_paths, exclude_private=exclude_private, priv_scope=priv_scope)
         has_active_lease = bool(lease_raw_paths)
 
         item["has_private_paths"] = exclude_private and (
@@ -1620,7 +1697,7 @@ def get_ambient_status(
     for sid, rec in sorted((doc.get("leases") or {}).items()):
         item = copy.deepcopy(rec)
         raw_paths = list(item.get("paths") or [])
-        filtered = _filter_paths(raw_paths, exclude_private=exclude_private)
+        filtered = _filter_paths(raw_paths, exclude_private=exclude_private, priv_scope=priv_scope)
         item["has_private_paths"] = exclude_private and len(filtered) < len(raw_paths)
         item["paths"] = filtered
         leases_out.append(item)
@@ -1632,14 +1709,20 @@ def get_ambient_status(
 
     for cid in sorted(doc.get("conflicts") or {}):
         c = copy.deepcopy(doc["conflicts"][cid])
+        if exclude_private and not _is_conflict_dict_visible(c, priv_scope=priv_scope):
+            continue
         raw_c_paths = list(c.get("paths") or [])
-        filtered_c = _filter_paths(raw_c_paths, exclude_private=exclude_private)
+        filtered_c = _filter_paths(raw_c_paths, exclude_private=exclude_private, priv_scope=priv_scope)
         c["has_private_paths"] = exclude_private and len(filtered_c) < len(raw_c_paths)
         c["paths"] = filtered_c
         if exclude_private and isinstance(c.get("proposals"), list):
             for pr in c["proposals"]:
                 if isinstance(pr, dict) and isinstance(pr.get("resolved_paths"), list):
-                    pr["resolved_paths"] = _filter_paths(pr["resolved_paths"], exclude_private=True)
+                    pr["resolved_paths"] = _filter_paths(
+                        pr["resolved_paths"],
+                        exclude_private=True,
+                        priv_scope=priv_scope,
+                    )
         all_conflicts.append(c)
         st = str(c.get("status") or "").strip().lower()
         if st == "escalated":

@@ -1835,8 +1835,8 @@ It pairs with offline `outside_conflict` merge-resolution auditing (`cns merge-a
 SwarmCNS separates what is **verified today** from what is **on the roadmap**:
 
 - **SwarmCNS Core (`v2.10.1`, verified today):** Tested at **20–50 concurrent local OS processes** using `examples/advanced-test-lab/scale_sim.py --chaos`, maintaining `0` double-claims, `0` corrupted cards, and `0` lost board messages. Multi-shard CQRS scaling for **100 → 10,000 agents** in Core is on the **roadmap (planned, not yet benchmarked)**.
-- **SwarmCNS Hub (`v1.1.0` LIVE at `hub.swarmcns.ai`):** Verified with a `$0.00` Miniflare D1 Tier-B benchmark covering **1,000 agents, 100 swarms, 2,500 verified submissions across 8 rigs, and 1,000/1,000 counters across 16 shards** (`coalesce_ms: 95.44ms`, `keyset_plan` p95 `11.79ms`).
-- **SwarmCNS Hub (`v1.2.0`, verified locally prior to public rollout):** Verified with a Miniflare D1+R2 Tier-C benchmark featuring **batched 64-PR heats** (`245.7ms` ingest, `2` GitHub API calls vs. `256` — `128×` fewer calls) and **2-of-3 federated quorum** (`10` promotions, `5` conflicts, `181.1ms`).
+- **SwarmCNS Hub (`v1.1.0` LIVE at `hub.swarmcns.ai`):** Verified with a `$0.00` Miniflare D1 1,000-agent edge benchmark covering **1,000 agents, 100 swarms, 2,500 verified submissions across 8 rigs, and 1,000/1,000 counters across 16 shards** (`coalesce_ms: 95.44ms`, `keyset_plan` p95 `11.79ms`).
+- **SwarmCNS Hub (`v1.2.0`, verified locally prior to public rollout):** Verified with a Miniflare D1+R2 64-PR batched-heat benchmark (`245.7ms` ingest, `2` GitHub API calls vs. `256` — `128×` fewer calls) and **2-of-3 federated quorum** (`10` promotions, `5` conflicts, `181.1ms`).
 
 [↑ Back to Top](#table-of-contents)
 

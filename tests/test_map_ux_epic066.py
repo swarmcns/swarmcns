@@ -410,3 +410,181 @@ def test_s505_i18n_14_locales_open_epics_and_rtl() -> None:
                 assert ph in val, f"Missing placeholder {ph} in {code}.json[{key}]"
             if code != "en":
                 assert val != en_cat[key], f"Untranslated English fallback in {code}.json[{key}]"
+
+
+def test_wave4a_progress_map_autofollow_gantt_stream_kind_and_guards() -> None:
+    """Wave 4a P1 #6 / #22 P1.3, P2.5, P2.6, P2.7: autoFollow, Gantt parity, stream_kind, dropdown & Escape guards."""
+    script = r'''
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+function makeMockEl(tag, id) {
+  const attrs = {};
+  const listeners = {};
+  const el = {
+    tagName: String(tag || "div").toUpperCase(),
+    id: id || "",
+    hidden: false,
+    textContent: "",
+    value: "",
+    attrs,
+    children: [],
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    getAttribute: (k) => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+    appendChild: (ch) => { el.children.push(ch); return ch; },
+    addEventListener: (ev, fn) => {
+      if (!listeners[ev]) listeners[ev] = [];
+      listeners[ev].push(fn);
+    },
+    dispatchEvent: (evObj) => {
+      (listeners[evObj.type] || []).forEach((fn) => fn(evObj));
+    },
+    contains: (other) => other === el || Boolean(el._byId && Object.values(el._byId).includes(other)),
+    querySelector: (sel) => (el._byId && sel.startsWith("#") ? el._byId[sel.slice(1)] || null : null),
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 400 }),
+    scrollTo: () => {},
+  };
+  let htmlBuf = "";
+  Object.defineProperty(el, "innerHTML", {
+    get: () => htmlBuf,
+    set: (v) => {
+      htmlBuf = String(v);
+      el._byId = {};
+      for (const cid of ["pmEpicSel", "pmQuickLatest", "pmQuickOpen", "pmQuickHighest", "pmBackToOverviewBtn", "pmJumpNowBtn", "pmCanvasWrap", "pmSvg"]) {
+        if (htmlBuf.includes(`id="${cid}"`)) el._byId[cid] = makeMockEl("div", cid);
+      }
+    },
+  });
+  return el;
+}
+
+const host = makeMockEl("section", "overviewProgressMapHost");
+const byId = { overviewProgressMapHost: host };
+const docListeners = {};
+let openOverlay = false;
+const doc = {
+  body: makeMockEl("body", ""),
+  activeElement: null,
+  documentElement: makeMockEl("html", ""),
+  getElementById: (id) => byId[id] || null,
+  createElement: (tag) => makeMockEl(tag, ""),
+  querySelector: (sel) => (openOverlay && sel.includes("#modulesDropdown") ? makeMockEl("div", "modulesDropdown") : null),
+  querySelectorAll: () => [],
+  addEventListener: (ev, fn) => {
+    if (!docListeners[ev]) docListeners[ev] = [];
+    docListeners[ev].push(fn);
+  },
+  _dispatch: (evObj) => {
+    (docListeners[evObj.type] || []).forEach((fn) => fn(evObj));
+  },
+};
+
+const appSrc = fs.readFileSync("framework/site_assets/app.js", "utf8").replace(
+  /\n  if \(_HAS_DOCUMENT\) \{\n    init\(\);\n  \}\n/,
+  "\n  // init() skipped in unit VM\n"
+);
+const enCat = JSON.parse(fs.readFileSync("framework/site_assets/i18n/en.json", "utf8"));
+const sandbox = {
+  window: {
+    __EOS_I18N_EN__: enCat,
+    innerWidth: 1440,
+    innerHeight: 900,
+    matchMedia: () => ({ matches: false }),
+    addEventListener: () => {},
+  },
+  document: doc,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  HTMLDialogElement: { prototype: { closedBy: "any" } },
+  navigator: { language: "en-US", languages: ["en-US"] },
+  location: { hash: "", search: "", pathname: "/", origin: "http://127.0.0.1" },
+  Intl, URLSearchParams, Map, Set, Array, Object, Number, String, Boolean, Math, Date, RegExp, JSON, Error,
+  setTimeout: () => 0, clearTimeout: () => {}, requestAnimationFrame: (cb) => cb(),
+  module: { exports: {} },
+};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(appSrc, sandbox);
+const app = sandbox.module.exports;
+const renderFn = sandbox.window.__EOS_RENDER_PROGRESS_MAP__;
+
+// 1. Node-level stream_kind === "triage_inbox" recognized by isNonEpicTriageStream
+assert.strictEqual(
+  app.isNonEpicTriageStream("CUSTOM_STREAM_X", [{ id: "C-1", stage: "S1", stream_id: "custom", stream_kind: "triage_inbox" }], null),
+  true
+);
+
+// 2. Progressive hydration: small initial overview (<=80) -> large full snapshot (>80) auto-focuses live epic (NOT "all")
+const epics = [
+  { id: "EPIC_010_OLD", epic_num: 10, title: "Old", status: "active", updated_at: "2026-12-20T00:00:00Z" },
+  { id: "EPIC_020_LIVE", epic_num: 20, title: "Live", status: "active", updated_at: "2026-12-27T03:00:00Z" },
+];
+const smallItems = [
+  { uid: "EPIC_010_OLD/A-1", id: "A-1", epic_id: "EPIC_010_OLD", item_kind: "card", stage: "S1", title: "A1", status: "todo", effective_status: "ready", updated_at: "2026-12-20T00:00:00Z" },
+];
+const smallSnap = { meta: { repo_id: "big" }, epics, items: smallItems, board: { presence: [] }, progress_map: { nodes: smallItems, edges: [] } };
+app.state.progressMapEpic = null;
+app.state.progressMapAutoFollow = true;
+app.state.tab = "overview";
+renderFn(host, smallSnap, {});
+assert.strictEqual(app.state.progressMapEpic, "all");
+
+const bigItems = [
+  ...smallItems,
+  { uid: "EPIC_020_LIVE/L-1", id: "L-1", epic_id: "EPIC_020_LIVE", item_kind: "card", stage: "S1", title: "Live Card", status: "in_progress", effective_status: "claimed", claimed: true, claimed_by: "worker-1", started_at: "2026-12-27T03:00:00Z", updated_at: "2026-12-27T03:55:00Z" },
+];
+for (let i = 0; i < 90; i += 1) {
+  bigItems.push({ uid: `EPIC_010_OLD/D-${i}`, id: `D-${i}`, epic_id: "EPIC_010_OLD", item_kind: "card", stage: "S1", title: `D${i}`, status: "done", effective_status: "done", updated_at: "2026-12-19T00:00:00Z" });
+}
+const bigSnap = {
+  meta: { repo_id: "big" },
+  epics,
+  items: bigItems,
+  board: { presence: [{ agent: "worker-1", epic: "EPIC_020_LIVE", card: "L-1", is_active: true }] },
+  progress_map: { nodes: bigItems, edges: [] },
+};
+renderFn(host, bigSnap, {});
+assert.strictEqual(app.state.progressMapEpic, "EPIC_020_LIVE", "Hydration to >80 cards must auto-switch from 'all' to live epic");
+
+// 3. Gantt pulsing parity: live-swarm badge, stationary .pm-live-dot underneath hollow .pm-live-halo, unscheduled active pulse
+const unschedLive = {
+  uid: "EPIC_020_LIVE/U-1", id: "U-1", epic_id: "EPIC_020_LIVE", item_kind: "card", stage: "S1",
+  title: "Unsched Live", status: "in_progress", effective_status: "claimed", claimed: true, claimed_by: "worker-1",
+};
+const ganttSnap = {
+  meta: { repo_id: "big" },
+  epics,
+  items: [bigItems[1], unschedLive],
+  board: { presence: [{ agent: "worker-1", epic: "EPIC_020_LIVE", card: "L-1", is_active: true }, { agent: "worker-1", epic: "EPIC_020_LIVE", card: "U-1", is_active: true }] },
+  progress_map: { nodes: [bigItems[1], unschedLive], edges: [] },
+};
+const ganttSvg = app.buildGanttTimelineSvgString(app.buildProgressMapData(ganttSnap).nodes, [], { epics, snapshot: ganttSnap, nowMs: Date.parse("2026-12-27T04:00:00Z"), allowEpicZoom: false });
+assert(ganttSvg.includes('data-pm-live-swarm-badge="true"'), "Gantt must render .pm-live-swarm-badge for live-swarm epic");
+assert(ganttSvg.includes('class="pm-live-halo"') && ganttSvg.includes('fill="none"'), "Gantt .pm-live-halo must be a hollow ring");
+assert(ganttSvg.includes('class="pm-live-dot"'), "Gantt must render stationary solid .pm-live-dot underneath pulsing halo");
+assert(ganttSvg.includes('pm-unscheduled-chip pm-node-live'), "Gantt unscheduled active card must carry pm-node-live class");
+
+// 4. Escape guard: visible #modulesDropdown blocks Progress Map zoom-out
+app.state.progressMapPrevScope = "__active__";
+app.state.progressMapEpic = "EPIC_020_LIVE";
+openOverlay = true;
+doc._dispatch({ type: "keydown", key: "Escape", preventDefault: () => {} });
+assert.strictEqual(app.state.progressMapEpic, "EPIC_020_LIVE", "Escape must NOT zoom out Progress Map when #modulesDropdown is open");
+openOverlay = false;
+doc._dispatch({ type: "keydown", key: "Escape", preventDefault: () => {} });
+assert.strictEqual(app.state.progressMapEpic, "__active__", "Escape must zoom out when no overlay is open");
+
+// 5. All 4 background refresh paths guard #pmEpicSel dropdown focus
+for (const marker of [
+  'else if (state.tab === "overview" && !isProgressMapDropdownFocused()) renderOverview();',
+  "if (!force && state.tab === \"overview\" && isProgressMapDropdownFocused())",
+  "dlgOpen || typingSearch || isProgressMapDropdownFocused()",
+  'if (state.doctorNoticeData && state.tab === "overview" && !isProgressMapDropdownFocused())',
+]) {
+  assert(appSrc.includes(marker), `Missing background dropdown guard: ${marker}`);
+}
+
+console.log("WAVE4A_MAP_UX_OK");
+'''
+    out = _run_node(script)
+    assert "WAVE4A_MAP_UX_OK" in out

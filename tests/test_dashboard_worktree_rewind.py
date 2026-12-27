@@ -800,9 +800,13 @@ def test_attempts_api_surfaces_real_rewind_negative_memory_and_gc_skipped_redact
         gc_json = json.dumps(gc_data)
         assert "S1-88" not in gc_json
         assert str(wt_priv_branch.resolve()) not in gc_json
-        assert any(
-            s.get("path") == "[private-worktree]" and s.get("reason") == "active_card"
+        assert not any(
+            s.get("path") == "[private-worktree]"
             for s in gc_data["skipped"]
+        )
+        assert not any(
+            s.get("path") == "[private-worktree]"
+            for s in gc_data["eligible"]
         )
     finally:
         srv.server_close()
