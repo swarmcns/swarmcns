@@ -8,6 +8,8 @@
 
 #### Stream (no stream)
 
+- [S5-07](../work/S5-07.md) — README & Docs Overhaul: 1-to-10,000 Agent Scale Section, SwarmCNS Hub Section & Updated Scale Claims
+- [S5-08](../work/S5-08.md) — Hub Cloudflare $200/mo Budget Ceiling, $50/$100/$150/$200 Alerts, Soft-Then-Hard Guards & Urgent Inbox/Email Hook
 - [S1-01](../work/S1-01.md) — Wave 2: Board anti-flood critical quotas, quarantine/priority_overflow.jsonl & events.jsonl wakeup protection
 - [S1-03](../work/S1-03.md) — Tier-1 3-DB WAL pooled index, O_APPEND sharded card events, wave-boundary render and cns scale CLI
 
@@ -25,7 +27,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-10 cards: S1-03 (todo) → S1-04 (todo) → S2-01 (todo) → S2-03 (todo) → S3-02 (todo) → S3-03 (todo) → S4-01 (todo) → S5-01 (todo) → S5-02 (todo) → S5-04 (todo)
+11 cards: S1-03 (todo) → S1-04 (todo) → S2-01 (todo) → S2-03 (todo) → S3-02 (todo) → S3-03 (todo) → S4-01 (todo) → S5-01 (todo) → S5-02 (todo) → S5-04 (todo) → S5-09 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -61,6 +63,9 @@ graph TD
     S5_02["S5-02 · Wave 3 (v2.12.0): Cross-Pod Shared Cortex Delta Sync & Mult…"]:::todo
     S5_03["S5-03 · Wave 3 (v2.12.0): Companion Batched Merkle PR Heats (16-64x…"]:::todo
     S5_04["S5-04 · Wave 3 Multi-Container Multi-Pod E2E Proof, Adversarial Pol…"]:::todo
+    S5_07["S5-07 · README & Docs Overhaul: 1-to-10,000 Agent Scale Section, Sw…"]:::todo
+    S5_08["S5-08 · Hub Cloudflare $200/mo Budget Ceiling, $50/$100/$150/$200 A…"]:::todo
+    S5_09["S5-09 · Wave 4b Final Convergence: Post-Core-W2/W3 UI Reconciliatio…"]:::todo
   end
   S1_01 --> S1_02
   S1_03 --> S1_04
@@ -89,4 +94,7 @@ graph TD
   S5_01 --> S5_03
   S5_02 --> S5_04
   S5_03 --> S5_04
+  S5_04 --> S5_09
+  S5_07 --> S5_09
+  S5_08 --> S5_09
 ```
