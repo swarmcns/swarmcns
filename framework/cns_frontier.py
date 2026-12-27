@@ -34,7 +34,7 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 if __package__:
     from . import cns_board
@@ -104,6 +104,23 @@ EPISTEMIC_GLYPHS: dict[str, str] = {
     "agreement": "\u2248",  # ≈
     "claim": "",
 }
+
+EPISTEMIC_LATTICE_ORDER: tuple[str, ...] = (
+    "kernel",
+    "roundtrip",
+    "agreement",
+    "claim",
+)
+
+ROUNDTRIP_RECEIPT_SCHEMA: str = "cns.epistemic.roundtrip.v1"
+ROUNDTRIP_DIRECTIONS: tuple[str, ...] = (
+    "formal_to_natural_to_formal",
+    "natural_to_formal_to_natural",
+    "both",
+)
+MAX_ROUNDTRIP_RECEIPT_BYTES: int = 1_048_576
+_SHA256_PREFIXED_RE = re.compile(r"^(?:sha256:)?([0-9a-f]{64})$", re.IGNORECASE)
+_VERIFY_RECEIPT_PASS_STATUSES: frozenset[str] = frozenset({"PASS"})
 
 RELATION_TYPES: tuple[str, ...] = (
     "imports",
@@ -199,11 +216,522 @@ def normalize_epistemic_mark(raw: Any, *, default: str = "claim") -> str:
     return clean if clean in EPISTEMIC_RANK else default
 
 
+def epistemic_rank(mark: Any) -> int:
+    """Return integer rank on the 4-tier epistemic lattice (claim=0 .. kernel=3)."""
+    return EPISTEMIC_RANK[normalize_epistemic_mark(mark)]
+
+
+def epistemic_glyph(mark: Any) -> str:
+    """Return canonical visual glyph for a 4-tier epistemic mark."""
+    return EPISTEMIC_GLYPHS[normalize_epistemic_mark(mark)]
+
+
+def epistemic_at_least(mark: Any, minimum_mark: Any) -> bool:
+    """Return True iff ``mark >= minimum_mark`` on the epistemic lattice."""
+    return epistemic_rank(mark) >= epistemic_rank(minimum_mark)
+
+
 def strongest_epistemic_mark(mark_a: Any, mark_b: Any) -> str:
     """Monotone join on the 4-tier epistemic lattice (kernel > roundtrip > agreement > claim)."""
     a = normalize_epistemic_mark(mark_a)
     b = normalize_epistemic_mark(mark_b)
     return a if EPISTEMIC_RANK[a] >= EPISTEMIC_RANK[b] else b
+
+
+def weakest_epistemic_mark(mark_a: Any, mark_b: Any) -> str:
+    """Monotone meet on the 4-tier epistemic lattice (weakest link governs composite claims)."""
+    a = normalize_epistemic_mark(mark_a)
+    b = normalize_epistemic_mark(mark_b)
+    return a if EPISTEMIC_RANK[a] <= EPISTEMIC_RANK[b] else b
+
+
+def fold_strongest_epistemic_mark(marks: Iterable[Any]) -> str:
+    """Fold monotone join over ``marks`` (identity is ``claim``)."""
+    acc = "claim"
+    for m in marks:
+        acc = strongest_epistemic_mark(acc, m)
+    return acc
+
+
+def fold_weakest_epistemic_mark(marks: Iterable[Any]) -> str:
+    """Fold monotone meet over ``marks`` (empty iterable fails closed to ``claim``)."""
+    it = iter(marks)
+    try:
+        acc = normalize_epistemic_mark(next(it))
+    except StopIteration:
+        return "claim"
+    for m in it:
+        acc = weakest_epistemic_mark(acc, m)
+    return acc
+
+
+def can_promote_epistemic_mark(
+    current_mark: Any,
+    candidate_mark: Any,
+    *,
+    allow_downgrade: bool = False,
+) -> bool:
+    """Return True if moving ``current_mark -> candidate_mark`` respects lattice monotonicity."""
+    if allow_downgrade:
+        return True
+    return epistemic_rank(candidate_mark) >= epistemic_rank(current_mark)
+
+
+# ---------------------------------------------------------------------------
+# Epistemic receipt contracts: read-only kernel + blind cross-vendor round-trip
+# ---------------------------------------------------------------------------
+
+
+def _normalize_sha256_hex(raw: Any) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    m = _SHA256_PREFIXED_RE.fullmatch(s)
+    if not m:
+        return None
+    return m.group(1).lower()
+
+
+def normalize_vendor_family(raw: Any) -> str:
+    """Normalize a model name or vendor slug to a canonical family (``""`` if unknown).
+
+    Lazily delegates to ``cns_llm_router.resolve_model_family`` so SwarmCNS
+    cross-model vendor attribution stays consistent with zero ``sqlite3`` import.
+    """
+    if raw is None or isinstance(raw, bool):
+        return ""
+    clean = str(raw).strip()
+    if not clean:
+        return ""
+    try:
+        if __package__:
+            from . import cns_llm_router
+        else:  # pragma: no cover
+            import cns_llm_router  # type: ignore[no-redef]
+        fam = str(cns_llm_router.resolve_model_family(clean) or "").strip().lower()
+        return "" if fam in ("", "unknown") else fam
+    except Exception:  # noqa: BLE001 - safe fallback without hard import coupling
+        low = clean.lower()
+        for prefixes, fam in (
+            (("claude", "anthropic"), "anthropic_claude"),
+            (("gemini", "google", "neon", "hydrogen", "carbon", "helium"), "google_gemini"),
+            (("gpt", "openai", "codex", "o1", "o3", "o4"), "openai"),
+            (("grok", "xai"), "xai_grok"),
+        ):
+            if any(p in low for p in prefixes):
+                return fam
+        return ""
+
+
+def validate_roundtrip_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a blind cross-vendor round-trip receipt (``cns.epistemic.roundtrip.v1``).
+
+    Fail-closed contract:
+      - Grants ``roundtrip`` (``✓``) ONLY when schema matches, receipt is not
+        invalidated, ``blind is True``, both vendor families are known and
+        distinct, a deterministic verifier is named, equivalence is explicitly
+        verified, and any supplied SHA-256 digests are valid and consistent.
+      - Downgrades honestly to ``agreement`` (``≈``) when valid cross-vendor
+        models agree without meeting blind/deterministic round-trip requirements
+        (unless invalidated, hash-mismatched, or explicitly not equivalent).
+      - Otherwise returns ``claim``.
+    """
+    reasons: list[str] = []
+    if not isinstance(receipt, Mapping):
+        return {
+            "valid": False,
+            "epistemic_mark": "claim",
+            "epistemic_glyph": EPISTEMIC_GLYPHS["claim"],
+            "schema": "",
+            "direction": "",
+            "subject_id": "",
+            "translator_family": "",
+            "checker_family": "",
+            "blind": False,
+            "cross_vendor": False,
+            "deterministic_verifier": "",
+            "equivalence_verified": False,
+            "source_sha256": None,
+            "backtranslated_sha256": None,
+            "content_sha256": None,
+            "reasons": ["invalid_receipt_type"],
+        }
+
+    invalidated = receipt.get("invalidated") is True
+    if invalidated:
+        reasons.append("receipt_invalidated")
+
+    schema = str(receipt.get("schema") or "").strip()
+    if schema != ROUNDTRIP_RECEIPT_SCHEMA:
+        reasons.append("invalid_schema")
+
+    direction = str(receipt.get("direction") or "").strip().lower()
+    if direction not in ROUNDTRIP_DIRECTIONS:
+        reasons.append("invalid_direction")
+
+    subject_id = _sanitize_text(receipt.get("subject_id") or receipt.get("node_id") or "", max_chars=_SAFE_NODE_ID_MAX_CHARS)
+
+    raw_translator = receipt.get("translator_family") or receipt.get("translator_model") or ""
+    raw_checker = receipt.get("checker_family") or receipt.get("checker_model") or ""
+    translator_family = normalize_vendor_family(raw_translator)
+    checker_family = normalize_vendor_family(raw_checker)
+    if not translator_family:
+        reasons.append("unknown_translator_family")
+    if not checker_family:
+        reasons.append("unknown_checker_family")
+
+    cross_vendor = bool(translator_family and checker_family and translator_family != checker_family)
+    if translator_family and checker_family and translator_family == checker_family:
+        reasons.append("same_vendor_family")
+
+    blind = receipt.get("blind") is True
+    if not blind:
+        reasons.append("checker_not_blind")
+
+    det_verifier = _sanitize_text(receipt.get("deterministic_verifier") or "", max_chars=120)
+    if not det_verifier:
+        reasons.append("missing_deterministic_verifier")
+
+    raw_verdict = receipt.get("equivalence_verdict")
+    verdict_norm = str(raw_verdict).strip().lower() if raw_verdict is not None else ""
+    eq_flag = receipt.get("equivalence_verified")
+    explicit_fail = (verdict_norm in ("not_equivalent", "mismatch", "fail", "failed", "false", "rejected")) or (eq_flag is False)
+    equivalence_verified = (not explicit_fail) and (verdict_norm == "equivalent" or eq_flag is True)
+    if not equivalence_verified:
+        reasons.append("equivalence_not_equivalent" if explicit_fail else "equivalence_not_verified")
+
+    hash_mismatch = False
+    raw_src_sha = receipt.get("source_sha256")
+    raw_back_sha = receipt.get("backtranslated_sha256")
+    raw_content_sha = receipt.get("content_sha256")
+
+    source_sha256: str | None = None
+    if raw_src_sha is not None and str(raw_src_sha).strip() != "":
+        source_sha256 = _normalize_sha256_hex(raw_src_sha)
+        if source_sha256 is None:
+            reasons.append("invalid_source_sha256")
+
+    back_sha256: str | None = None
+    if raw_back_sha is not None and str(raw_back_sha).strip() != "":
+        back_sha256 = _normalize_sha256_hex(raw_back_sha)
+        if back_sha256 is None:
+            reasons.append("invalid_backtranslated_sha256")
+
+    if source_sha256 is not None and back_sha256 is not None and source_sha256 != back_sha256:
+        hash_mismatch = True
+        reasons.append("roundtrip_hash_mismatch")
+
+    content_sha256: str | None = None
+    if raw_content_sha is not None and str(raw_content_sha).strip() != "":
+        content_sha256 = _normalize_sha256_hex(raw_content_sha)
+        if content_sha256 is None:
+            reasons.append("invalid_content_sha256")
+    if content_sha256 is None:
+        content_sha256 = source_sha256
+
+    valid = len(reasons) == 0
+    if valid:
+        mark = "roundtrip"
+    elif (
+        not invalidated
+        and cross_vendor
+        and not explicit_fail
+        and not hash_mismatch
+        and "invalid_source_sha256" not in reasons
+        and "invalid_backtranslated_sha256" not in reasons
+        and "invalid_content_sha256" not in reasons
+        and "invalid_schema" not in reasons
+        and equivalence_verified
+    ):
+        # Cross-vendor models reached verified agreement, but lacked blind or deterministic round-trip proof.
+        mark = "agreement"
+    else:
+        mark = "claim"
+
+    return {
+        "valid": valid,
+        "epistemic_mark": mark,
+        "epistemic_glyph": EPISTEMIC_GLYPHS[mark],
+        "schema": schema,
+        "direction": direction,
+        "subject_id": subject_id,
+        "translator_family": translator_family,
+        "checker_family": checker_family,
+        "blind": blind,
+        "cross_vendor": cross_vendor,
+        "deterministic_verifier": det_verifier,
+        "equivalence_verified": equivalence_verified,
+        "source_sha256": source_sha256,
+        "backtranslated_sha256": back_sha256,
+        "content_sha256": content_sha256,
+        "reasons": reasons,
+    }
+
+
+def parse_roundtrip_receipt(source: Mapping[str, Any] | str | Path) -> dict[str, Any]:
+    """Parse and validate a round-trip receipt from a mapping, JSON string, or file path.
+
+    Refuses symlinks and files exceeding ``MAX_ROUNDTRIP_RECEIPT_BYTES``.
+    """
+    if isinstance(source, Mapping):
+        return validate_roundtrip_receipt(source)
+
+    if isinstance(source, Path):
+        if source.is_symlink():
+            out = validate_roundtrip_receipt({})
+            out["reasons"] = ["symlink_refused"]
+            return out
+        if not source.is_file():
+            out = validate_roundtrip_receipt({})
+            out["reasons"] = ["receipt_not_found"]
+            return out
+        try:
+            st = source.stat()
+            if st.st_size > MAX_ROUNDTRIP_RECEIPT_BYTES:
+                out = validate_roundtrip_receipt({})
+                out["reasons"] = ["receipt_too_large"]
+                return out
+            raw_text = cns_board._spi_read_text(
+                source.parent,
+                source,
+                max_bytes=MAX_ROUNDTRIP_RECEIPT_BYTES,
+            )
+        except OSError:
+            out = validate_roundtrip_receipt({})
+            out["reasons"] = ["receipt_read_error"]
+            return out
+        if raw_text is None:
+            out = validate_roundtrip_receipt({})
+            out["reasons"] = ["receipt_read_error"]
+            return out
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError:
+            out = validate_roundtrip_receipt({})
+            out["reasons"] = ["invalid_json"]
+            return out
+        return validate_roundtrip_receipt(parsed)
+
+    if isinstance(source, str):
+        try:
+            parsed = json.loads(source)
+        except json.JSONDecodeError:
+            out = validate_roundtrip_receipt({})
+            out["reasons"] = ["invalid_json"]
+            return out
+        return validate_roundtrip_receipt(parsed)
+
+    out = validate_roundtrip_receipt({})
+    out["reasons"] = ["invalid_receipt_type"]
+    return out
+
+
+def inspect_proof_verify_receipt(
+    receipt_path: Path | str,
+    *,
+    raw_ref: str | None = None,
+    recorded_hash: str | None = None,
+    expected_card_id: str | None = None,
+    expected_epic_name: str | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only inspection of a constitutional ``cns_proof`` verification receipt.
+
+    Delegates strictly read-only to ``cns_proof.parse_verify_receipt`` without
+    mutating ``cns_proof.py`` or repository state.
+    """
+    p = Path(receipt_path)
+    if p.is_symlink():
+        return {
+            "valid": False,
+            "epistemic_mark": "claim",
+            "epistemic_glyph": EPISTEMIC_GLYPHS["claim"],
+            "status": "INVALID",
+            "exit_code": None,
+            "hash_matches": False,
+            "receipt_schema": "",
+            "card_id": None,
+            "epic_name": None,
+            "sha256": None,
+            "owned_files_sha256": None,
+            "reasons": ["symlink_refused"],
+        }
+    try:
+        if __package__:
+            from . import cns_proof
+        else:  # pragma: no cover
+            import cns_proof  # type: ignore[no-redef]
+    except Exception:  # noqa: BLE001
+        return {
+            "valid": False,
+            "epistemic_mark": "claim",
+            "epistemic_glyph": EPISTEMIC_GLYPHS["claim"],
+            "status": "UNAVAILABLE",
+            "exit_code": None,
+            "hash_matches": False,
+            "receipt_schema": "",
+            "card_id": None,
+            "epic_name": None,
+            "sha256": None,
+            "owned_files_sha256": None,
+            "reasons": ["cns_proof_unavailable"],
+        }
+
+    parsed = cns_proof.parse_verify_receipt(
+        p,
+        raw_ref or p.name,
+        recorded_hash,
+        expected_card_id=expected_card_id,
+        expected_epic_name=expected_epic_name,
+        repo_root=repo_root,
+    )
+    if not isinstance(parsed, Mapping):
+        return {
+            "valid": False,
+            "epistemic_mark": "claim",
+            "epistemic_glyph": EPISTEMIC_GLYPHS["claim"],
+            "status": "INVALID",
+            "exit_code": None,
+            "hash_matches": False,
+            "receipt_schema": "",
+            "card_id": None,
+            "epic_name": None,
+            "sha256": None,
+            "owned_files_sha256": None,
+            "reasons": ["unparseable_verify_receipt"],
+        }
+
+    reasons: list[str] = []
+    if str(parsed.get("status") or "").upper() not in _VERIFY_RECEIPT_PASS_STATUSES:
+        reasons.append("status_not_pass")
+    if parsed.get("exit_code") != 0:
+        reasons.append("nonzero_exit_code")
+    if not parsed.get("hash_matches"):
+        reasons.append("hash_mismatch")
+    if parsed.get("card_matches") is False:
+        reasons.append("card_mismatch")
+    if parsed.get("epic_matches") is False:
+        reasons.append("epic_mismatch")
+    if str(parsed.get("holdout_gate") or "").upper() == "FAIL":
+        reasons.append("holdout_gate_failed")
+    if parsed.get("duration_invalid"):
+        reasons.append("duration_invalid")
+
+    is_valid = bool(parsed.get("valid")) and not reasons
+    mark = "kernel" if is_valid else "claim"
+    return {
+        "valid": is_valid,
+        "epistemic_mark": mark,
+        "epistemic_glyph": EPISTEMIC_GLYPHS[mark],
+        "status": str(parsed.get("status") or "UNKNOWN"),
+        "exit_code": parsed.get("exit_code"),
+        "hash_matches": bool(parsed.get("hash_matches")),
+        "receipt_schema": str(parsed.get("receipt_schema") or ""),
+        "card_id": parsed.get("card_id"),
+        "epic_name": parsed.get("epic_name"),
+        "sha256": parsed.get("sha256"),
+        "owned_files_sha256": parsed.get("owned_files_sha256"),
+        "reasons": reasons,
+    }
+
+
+def classify_epistemic_evidence(
+    *,
+    kernel_receipt: Mapping[str, Any] | Path | str | None = None,
+    verify_receipt: Mapping[str, Any] | Path | str | None = None,
+    roundtrip_receipt: Mapping[str, Any] | Path | str | None = None,
+    independent_models: Sequence[Any] | None = None,
+    peer_reviewed: bool = False,
+    invalidate_mark: bool = False,
+) -> dict[str, Any]:
+    """Compute the honest strongest epistemic mark backed by concrete evidence."""
+    if invalidate_mark:
+        return {
+            "epistemic_mark": "claim",
+            "epistemic_glyph": EPISTEMIC_GLYPHS["claim"],
+            "rank": 0,
+            "evidence_sources": [],
+            "reasons": ["mark_invalidated"],
+            "roundtrip_validation": None,
+            "kernel_validation": None,
+        }
+
+    mark = "claim"
+    sources: list[str] = []
+    reasons: list[str] = []
+    rt_val: dict[str, Any] | None = None
+    kv_val: dict[str, Any] | None = None
+
+    for label, cand in (("kernel_receipt", kernel_receipt), ("verify_receipt", verify_receipt)):
+        if cand is None:
+            continue
+        if isinstance(cand, (Path, str)):
+            res = inspect_proof_verify_receipt(cand)
+            kv_val = res
+            if res["valid"]:
+                mark = strongest_epistemic_mark(mark, "kernel")
+                sources.append(label)
+            else:
+                reasons.extend(res["reasons"])
+        elif isinstance(cand, Mapping):
+            kv_valid = bool(cand.get("valid"))
+            st_raw = cand.get("status")
+            st_ok = st_raw is None or str(st_raw).strip().upper() in _VERIFY_RECEIPT_PASS_STATUSES
+            ec_raw = cand.get("exit_code")
+            ec_ok = ec_raw is None or ec_raw == 0
+            hm_raw = cand.get("hash_matches")
+            hm_ok = hm_raw is None or hm_raw is True
+            if kv_valid and st_ok and ec_ok and hm_ok:
+                mark = strongest_epistemic_mark(mark, "kernel")
+                sources.append(label)
+                kv_val = {"valid": True, "epistemic_mark": "kernel", "reasons": []}
+            else:
+                k_reasons: list[str] = []
+                if not kv_valid:
+                    k_reasons.append("kernel_receipt_invalid")
+                if not st_ok:
+                    k_reasons.append("status_not_pass")
+                if not ec_ok:
+                    k_reasons.append("nonzero_exit_code")
+                if not hm_ok:
+                    k_reasons.append("hash_mismatch")
+                reasons.extend(k_reasons)
+                kv_val = {"valid": False, "epistemic_mark": "claim", "reasons": k_reasons}
+
+    if roundtrip_receipt is not None:
+        rt_val = parse_roundtrip_receipt(roundtrip_receipt)
+        if rt_val["epistemic_mark"] != "claim":
+            mark = strongest_epistemic_mark(mark, rt_val["epistemic_mark"])
+            sources.append("roundtrip_receipt" if rt_val["valid"] else "roundtrip_agreement")
+        if rt_val["reasons"]:
+            reasons.extend(rt_val["reasons"])
+
+    distinct_models = list(
+        dict.fromkeys(
+            _sanitize_text(m, 80).lower()
+            for m in (independent_models or ())
+            if str(m or "").strip()
+        )
+    )
+    if len(distinct_models) >= 2:
+        mark = strongest_epistemic_mark(mark, "agreement")
+        sources.append("independent_models")
+
+    if peer_reviewed:
+        mark = strongest_epistemic_mark(mark, "agreement")
+        sources.append("peer_reviewed")
+
+    return {
+        "epistemic_mark": mark,
+        "epistemic_glyph": EPISTEMIC_GLYPHS[mark],
+        "rank": EPISTEMIC_RANK[mark],
+        "evidence_sources": sources,
+        "reasons": reasons,
+        "roundtrip_validation": rt_val,
+        "kernel_validation": kv_val,
+    }
 
 
 def normalize_control_arm(raw: Any) -> str | None:
@@ -1264,6 +1792,18 @@ def _project_custom_streams(
         rec_races = max(0, int(rec.get("active_races") or 0)) if not isinstance(rec.get("active_races"), bool) else 0
         rec_mark = normalize_epistemic_mark(rec.get("epistemic_mark"))
         invalidate_mark = bool(rec.get("invalidate_mark"))
+        rec_meta = rec.get("meta") if isinstance(rec.get("meta"), Mapping) else None
+        if rec_meta is not None and not invalidate_mark:
+            if rec_mark == "roundtrip" and "roundtrip_receipt" in rec_meta:
+                rt_chk = parse_roundtrip_receipt(rec_meta["roundtrip_receipt"])
+                rec_mark = rt_chk["epistemic_mark"]
+            elif rec_mark == "kernel" and "verify_receipt" in rec_meta:
+                vr_cand = rec_meta["verify_receipt"]
+                if isinstance(vr_cand, Mapping) and vr_cand.get("valid") is False:
+                    rec_mark = "claim"
+                elif isinstance(vr_cand, Mapping):
+                    kv_chk = classify_epistemic_evidence(verify_receipt=vr_cand)
+                    rec_mark = kv_chk["epistemic_mark"]
 
         if nid not in target_map:
             att = _normalize_attempts(rec.get("attempts"))
@@ -1748,6 +2288,34 @@ def _epistemic_counts(nodes: Sequence[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
+def epistemic_summary(nodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute a complete 4-tier epistemic verification summary over ``nodes``."""
+    counts = {m: 0 for m in EPISTEMIC_MARKS}
+    marks: list[str] = []
+    solved_marks: list[str] = []
+    for n in nodes:
+        m = normalize_epistemic_mark(n.get("epistemic_mark"))
+        counts[m] = counts.get(m, 0) + 1
+        marks.append(m)
+        if str(n.get("state") or "").strip().lower() == "solved":
+            solved_marks.append(m)
+    total = len(marks)
+    verified = counts["roundtrip"] + counts["kernel"]
+    agg_or_higher = counts["agreement"] + verified
+    return {
+        "counts": counts,
+        "total": total,
+        "verified_count": verified,
+        "kernel_rate": round(counts["kernel"] / total, 4) if total else 0.0,
+        "verified_rate": round(verified / total, 4) if total else 0.0,
+        "agreement_or_higher_rate": round(agg_or_higher / total, 4) if total else 0.0,
+        "highest_mark": fold_strongest_epistemic_mark(marks),
+        "weakest_solved_mark": fold_weakest_epistemic_mark(solved_marks),
+        "lattice_order": list(EPISTEMIC_LATTICE_ORDER),
+        "glyphs": dict(EPISTEMIC_GLYPHS),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Internal collection & Public read APIs
 # ---------------------------------------------------------------------------
@@ -1934,6 +2502,10 @@ def _project_delivery_adapter(
                 state = "solved"
                 if _card_has_verified_receipt(meta):
                     mark = "kernel"
+                elif isinstance(meta.get("roundtrip_receipt"), Mapping):
+                    mark = validate_roundtrip_receipt(meta["roundtrip_receipt"])["epistemic_mark"]
+                    if mark == "claim" and _card_has_peer_review(meta):
+                        mark = "agreement"
                 elif _card_has_peer_review(meta):
                     mark = "agreement"
                 else:
@@ -2172,6 +2744,7 @@ def build_frontier(
         "gap_min_models": cfg["gap_min_models"],
         "counts": _state_counts(all_nodes),
         "epistemic_counts": _epistemic_counts(all_nodes),
+        "epistemic_summary": epistemic_summary(all_nodes),
         "attempt_honesty": compute_attempt_honesty(all_nodes),
         "control_arms": compute_control_arms(all_nodes),
         "sparkline": compute_sparkline(all_nodes, buckets=cfg["sparkline_buckets"]),
@@ -2248,6 +2821,7 @@ def build_lens(
         "builtin": safe_lens in BUILTIN_LENS_IDS,
         "counts": _state_counts(lnodes),
         "epistemic_counts": _epistemic_counts(lnodes),
+        "epistemic_summary": epistemic_summary(lnodes),
         "attempt_honesty": compute_attempt_honesty(lnodes),
         "control_arms": compute_control_arms(lnodes),
         "sparkline": compute_sparkline(lnodes, buckets=cfg["sparkline_buckets"]),

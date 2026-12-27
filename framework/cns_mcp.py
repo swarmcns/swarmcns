@@ -13537,6 +13537,107 @@ def _tool_strategy_digest(server: "EosMcpServer", args: dict[str, Any]) -> dict[
     return out
 
 
+def _tool_frontier_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+    """Read-only Unified Solution Frontier & Epistemic Verification status (PRIV-06 aware)."""
+    try:
+        import cns_frontier
+    except ImportError:  # pragma: no cover - package-relative fallback
+        try:
+            from . import cns_frontier  # type: ignore[no-redef]
+        except ImportError:
+            return {
+                "ok": False,
+                "error": "module_unavailable",
+                "message": "cns_frontier module is unavailable.",
+                "read_only": True,
+                "outcome_state": "failed",
+            }
+
+    sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    exclude_private, gate_verdict, _ = _resolve_mcp_exclude_private(server, args, sec_ctx)
+    cs = streams_mod._storage_spi()
+    if exclude_private:
+        try:
+            if eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE):
+                eff_viewer = eff_viewer.intersect_scopes(
+                    frozenset(s for s in eff_viewer.visible if s != cs.SCOPE_LOCAL_PRIVATE)
+                )
+        except Exception:  # noqa: BLE001 - fail closed
+            eff_viewer = cs.ViewerContext.public_only()
+
+    raw_lens = args.get("lens_id")
+    lens_id: str | None = None
+    if raw_lens is not None and str(raw_lens).strip() != "":
+        try:
+            lens_id = cns_frontier.validate_lens_id(raw_lens)
+        except cns_frontier.InvalidLensIdError as exc:
+            return {
+                "ok": False,
+                "error": "invalid_lens_id",
+                "message": str(exc),
+                "read_only": True,
+                "gate_verdict": gate_verdict,
+                "outcome_state": "refused",
+            }
+
+    gaps_only = bool(args.get("gaps_only", False))
+    include_nodes = bool(args.get("include_nodes", False))
+    state_filter = str(args.get("state") or "").strip().lower() or None
+    limit = max(1, min(int(args.get("limit") or 100), 500))
+    offset = max(0, int(args.get("offset") or 0))
+
+    try:
+        if lens_id is not None and (include_nodes or not gaps_only):
+            raw_res = cns_frontier.build_lens(
+                server.repo_root,
+                lens_id,
+                viewer=eff_viewer,
+                limit=limit,
+                offset=offset,
+                state=state_filter,
+            )
+        else:
+            raw_res = cns_frontier.build_frontier(
+                server.repo_root,
+                viewer=eff_viewer,
+                lens_id=lens_id,
+                gaps_only=gaps_only,
+            )
+    except cns_frontier.InvalidLensIdError as exc:
+        return {
+            "ok": False,
+            "error": "invalid_lens_id",
+            "message": str(exc),
+            "read_only": True,
+            "gate_verdict": gate_verdict,
+            "outcome_state": "refused",
+        }
+    except cns_frontier.LensNotFoundError as exc:
+        return {
+            "ok": False,
+            "error": "lens_not_found",
+            "message": str(exc),
+            "read_only": True,
+            "gate_verdict": gate_verdict,
+            "outcome_state": "refused",
+        }
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        **raw_res,
+        "read_only": True,
+        "gate_verdict": gate_verdict,
+        "outcome_state": "done",
+    }
+    out = _scrub_host_paths_obj(payload, server.repo_root)
+    if exclude_private:
+        priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
+        out = _scrub_private_obj_recursive(out, server.repo_root, priv_ids, priv_rels)
+    out["exclude_private"] = exclude_private
+    return out
+
+
 def _tool_upstream_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     exclude_private, gate_verdict, _sec_ctx = _resolve_mcp_exclude_private(server, args)
     include_clean = bool(args.get("include_clean", False))
@@ -14774,6 +14875,61 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                 }
             ),
             handler=_tool_upstream_status,
+        ),
+        McpToolSpec(
+            name="cns_frontier_status",
+            tier="read",
+            effect_class="read",
+            idempotent_hint=True,
+            open_world_hint=False,
+            description=(
+                "Inspect the Unified Solution Frontier summary or a paginated Mission Lens "
+                "with 4-tier epistemic verification marks (kernel > roundtrip > agreement > claim), "
+                "Gap Ledger, attempt-honesty counters, and strict PRIV-06 / ViewerContext scope filtering "
+                "(zero hidden/locked scope count leakage)."
+            ),
+            input_schema=_schema(
+                {
+                    "lens_id": {
+                        "type": "string",
+                        "description": "Optional Mission Lens ID (e.g. lean-proof, experiments-search, reasoning-dialectic, delivery, or custom lens).",
+                    },
+                    "gaps_only": {
+                        "type": "boolean",
+                        "description": "When true, return only Gap Ledger stuck nodes (default: false).",
+                    },
+                    "include_nodes": {
+                        "type": "boolean",
+                        "description": "When true with lens_id, include paginated nodes and edges (default: false when omitted; true automatically for lens_id unless gaps_only).",
+                    },
+                    "state": {
+                        "type": "string",
+                        "enum": ["solved", "testing", "ready", "backtracked", "stuck", "blocked"],
+                        "description": "Optional node state filter when inspecting a Mission Lens.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "description": "Maximum nodes per page when inspecting a Mission Lens (default: 100).",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Pagination offset when inspecting a Mission Lens (default: 0).",
+                    },
+                    "scopes": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional ScopeId filter (strictly intersected with caller clearance; never widens).",
+                    },
+                    "exclude_private": {
+                        "type": "boolean",
+                        "description": "Exclude private scopes/nodes (enforced true in readonly and multi_user modes).",
+                    },
+                }
+            ),
+            handler=_tool_frontier_status,
         ),
         # ---- Tier: inbox_intake (2 blind / creator-scoped intake tools) ----
         McpToolSpec(

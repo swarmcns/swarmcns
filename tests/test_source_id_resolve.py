@@ -572,7 +572,7 @@ def test_mcp_resolve_source_id_profiles_and_allowed_scopes(tmp_path: Path) -> No
     assert "cns_resolve_source_id" in cns_mcp.TOOL_REGISTRY
     assert "cns_resolve_source_id" not in cns_mcp.CORE_PROFILE_TOOLS
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
-    assert len(cns_mcp.TOOL_REGISTRY) == 90
+    assert len(cns_mcp.TOOL_REGISTRY) == 91
 
     spec = cns_mcp.TOOL_REGISTRY["cns_resolve_source_id"]
     assert spec.tier == "read"
@@ -644,13 +644,13 @@ def test_mcp_resolve_source_id_profiles_and_allowed_scopes(tmp_path: Path) -> No
         for prof in cns_mcp.VALID_MCP_PROFILES
     }
     assert counts == {
-        "readonly": 47,
-        "owner_readonly": 47,
+        "readonly": 48,
+        "owner_readonly": 48,
         "inbox_only": 2,
         "cloud_worker": 14,
         "core": 20,
-        "cos": 88,
-        "full": 90,
+        "cos": 89,
+        "full": 91,
     }
 
 

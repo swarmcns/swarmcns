@@ -328,7 +328,7 @@ def test_p0_2_mcp_tool_count_and_five_tools_enforce_allowed_scopes(tmp_path: Pat
         for p in ("readonly", "owner_readonly", "inbox_only", "core", "cos", "full")
     )
     assert profile_counts == (47, 47, 2, 20, 88, 90), profile_counts
-    assert len(cns_mcp.TOOL_REGISTRY) == 90
+    assert len(cns_mcp.TOOL_REGISTRY) == 91
     # Initialize git repo + linked worktree bound to mount:vault card and local_private card
     subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
