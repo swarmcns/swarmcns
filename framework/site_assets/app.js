@@ -653,6 +653,57 @@
     governanceData: null,
     governanceLoading: false,
     governanceError: "",
+    // EPIC_066 S2-04 Hyperscale UX state
+    hscEscapesData: null,
+    hscEscapesError: "",
+    hscQuarantineData: null,
+    hscQuarantineError: "",
+    hscTriageLoadedRepo: null,
+    hscTriageLoading: false,
+    hscScaleConfig: null,
+    hscScaleConfigRepo: null,
+    hscScaleConfigError: "",
+    hscKanbanViewMode: null, // null (auto >250 cards) | "board" | "hierarchy"
+    hscKanbanLevel: 0, // 0=Fleet/Domain | 1=Area/Squad | 2=Virtualized Cards
+    hscKanbanEpic: "",
+    hscKanbanGroup: "",
+    hscKanbanFilter: "all", // "all" | "needs_human" | "blocked" | "stale" | "racing"
+    hscKanbanItems: [],
+    hscKanbanCursor: null,
+    hscKanbanHasMore: false,
+    hscKanbanLoading: false,
+    hscKanbanScrollTop: 0,
+    hscBoardChannel: "global", // "global" | "epic" | "squad" | "cortex"
+    hscDigestData: null,
+    hscDigestError: "",
+    hscDigestLoadedRepo: null,
+    hscBoardRingPaused: false,
+    hscBoardNewEventsCount: 0,
+    hscBoardSeenMsgIds: new Set(),
+    hscBoardArchiveOffset: 0,
+    hscBoardArchiveHasMore: false,
+    hscArchiveDrawerMode: "", // "" | "events" | "conflicts"
+    hscArchiveDrawerItems: [],
+    hscArchiveDrawerOffset: 0,
+    hscArchiveDrawerHasMore: false,
+    hscArchiveDrawerError: "",
+    hscDagZoomCanvas: null, // null (auto >250) | true | false
+    hscKgZoomCanvas: null, // null (auto >250) | true | false
+    hscSemZoomLevel: { dag: 0, kg: 0, hebbian: 0 },
+    hscSemZoomMacroId: { dag: null, kg: null, hebbian: null },
+    hscSemZoomFocusId: { dag: null, kg: null, hebbian: null },
+    hscFrontierTab: "facts", // "facts" | "leases"
+    hscFrontierFactFilter: "all", // "all" | "PROVED" | "DEAD_END" | "NEEDED_LEMMA" | "STRATEGY_PIVOT"
+    hscCortexFactsData: null,
+    hscCortexFactsError: "",
+    hscCortexLeasesData: null,
+    hscCortexLeasesError: "",
+    hscMergeTrainTier: "main",
+    hscMergeTrainData: null,
+    hscMergeTrainError: "",
+    hscFrontierLoadedRepo: null,
+    hscFrontierLoading: false,
+    hscHebbianMicro: false,
     governanceRepo: null,
     flightRecorderData: null,
     flightRecorderLoading: false,
@@ -15105,6 +15156,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
             </span>
           </h2>
           <div id="boardRoomChannelsHost" class="room-channels-bar" role="toolbar" aria-label="${esc(t("board.room_channels_aria"))}"></div>
+          <div id="boardHscChannelHost"></div>
           ${
             RUNTIME.board_search_api || archiveSelectHtml
               ? `<div class="board-stream-controls">
@@ -15129,6 +15181,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
               .join("")}
           </div>
           <div class="board-msg-list">${msgCards}</div>
+          <div id="boardArchivePagerHost"></div>
           ${foldFooterHtml}
         </div>
 
@@ -15524,14 +15577,19 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           return;
         }
         try {
-          const res = await fetch(`${RUNTIME.board_archive_read_api}?id=${encodeURIComponent(chosen)}&limit=150`, { cache: "no-store" });
+          const res = await fetch(`${RUNTIME.board_archive_read_api}?id=${encodeURIComponent(chosen)}&limit=100&offset=0`, { cache: "no-store" });
           const data = await res.json();
           if (!res.ok) {
             showToast(data.message || t("board.archive_load_failed"), "error");
             state.boardArchiveSelected = "";
             state.boardArchiveData = null;
+            state.hscBoardArchiveOffset = 0;
+            state.hscBoardArchiveHasMore = false;
           } else {
             state.boardArchiveData = data;
+            const loadedMsgs = Array.isArray(data.messages) ? data.messages : [];
+            state.hscBoardArchiveOffset = loadedMsgs.length;
+            state.hscBoardArchiveHasMore = Boolean(data.has_more);
           }
         } catch (err) {
           showToast(t("board.archive_unreachable"), "error");
@@ -15588,6 +15646,18 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const roomHost = el.querySelector("#boardRoomChannelsHost");
     if (roomHost) {
       renderFactoryRoomChannelsDom(roomHost, roomChannelState, activeRoomChannel);
+    }
+    const hscBoardHost = el.querySelector("#boardHscChannelHost");
+    if (hscBoardHost) {
+      mountHscBoardDigestAndChannels(hscBoardHost);
+    }
+    const hscArchivePagerHost = el.querySelector("#boardArchivePagerHost");
+    if (hscArchivePagerHost) {
+      mountHscBoardArchivePager(hscArchivePagerHost);
+    }
+    const msgListContainer = el.querySelector(".board-msg-list");
+    if (msgListContainer) {
+      attachHscRingBufferControls(msgListContainer, activeMsgs);
     }
     el.querySelectorAll("[data-room-msg-idx]").forEach((bodyEl) => {
       const mid = bodyEl.getAttribute("data-room-msg-idx") || "";
@@ -16453,6 +16523,8 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       ${overviewChainsFollowonsPillHtml}
       ${renderNextBatchSummaryStripHtml(SNAP)}
       ${postUpgradePillHtml}
+      <section id="overviewHscTriageHost"></section>
+      <section id="overviewFrontierHost"></section>
       <section id="overviewProgressMapHost"></section>
       <section id="overviewActiveEpicsHost">${activeEpicsProgressHtml}</section>
       <section id="overviewWakeTriggersHost"></section>
@@ -16793,6 +16865,14 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const overviewStorageSpiHost = document.getElementById("overviewStorageSpiHost");
     if (overviewStorageSpiHost) {
       renderOverviewStorageSpiStrip(overviewStorageSpiHost, SNAP);
+    }
+    const overviewHscTriageHost = document.getElementById("overviewHscTriageHost");
+    if (overviewHscTriageHost) {
+      mountHscOperatorTriageStrip(overviewHscTriageHost);
+    }
+    const overviewFrontierHost = document.getElementById("overviewFrontierHost");
+    if (overviewFrontierHost) {
+      mountHscFrontierPanel(overviewFrontierHost);
     }
     applyCollapsiblePanes(el);
   }
@@ -17506,6 +17586,17 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         .filter((c) => c.items.length > 0 || c.defaultShow);
     }
 
+    const kAutoHierarchy = shouldAutoActivateHyperscaleKanban(allItems);
+    const kHierarchyActive = state.hscKanbanViewMode === "hierarchy" || (state.hscKanbanViewMode === null && kAutoHierarchy);
+    if (kHierarchyActive) {
+      renderHscVirtualizedKanbanHierarchy(el, {
+        allItems,
+        epics,
+        autoActivated: kAutoHierarchy,
+      });
+      return;
+    }
+
     const colPrefs = loadKanbanColumnPrefs(state.kanbanMode);
     const { orderedCols, visibleCols, hiddenCols } = applyKanbanColumnPrefs(cols, colPrefs);
     const orderedKeys = orderedCols.map((c) => c.key);
@@ -17600,6 +17691,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           </div>
           ${canCreateStream ? `<button type="button" class="btn btn-sm btn-primary" id="kNewStreamBtn" title="${esc(t("kanban.new_stream_full_title"))}">${esc(t("kanban.new_stream"))}</button>` : ""}
           ${RUNTIME.cards_lifecycle_api ? `<button type="button" class="btn btn-sm ${state.lifecycleOpen ? "is-active" : ""}" id="kLifecycleBtn" aria-expanded="${String(Boolean(state.lifecycleOpen))}">🗄 ${esc(t("lifecycle.bin_btn", { count: state.lifecycleLoaded ? ((state.lifecycleData.archived_count || 0) + (state.lifecycleData.trashed_count || 0)) : (((SNAP && SNAP.board && SNAP.board.card_lifecycle_counts && SNAP.board.card_lifecycle_counts.total) || 0)) }))}</button>` : ""}
+          <button type="button" class="btn btn-sm" id="kHscHierarchyToggleBtn">${esc(t("hsc.kanban.hierarchy_toggle"))}</button>
           <span class="pill">${esc(t("kanban.shown_count", { count: filtered.length }))}</span>
         </div>
       </div>
@@ -17783,6 +17875,14 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       state.kanbanCompact = e.target.checked;
       renderKanban();
     });
+    const kHierarchyBtn = document.getElementById("kHscHierarchyToggleBtn");
+    if (kHierarchyBtn) {
+      kHierarchyBtn.addEventListener("click", () => {
+        state.hscKanbanViewMode = "hierarchy";
+        state.hscKanbanLevel = 0;
+        renderKanban();
+      });
+    }
     el.querySelectorAll("[data-kqf]").forEach((btn) =>
       btn.addEventListener("click", () => {
         state.kanbanQuickFilter = btn.dataset.kqf;
@@ -18391,6 +18491,28 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       return true;
     });
 
+    const dagUseCanvas = state.hscDagZoomCanvas === true || (state.hscDagZoomCanvas === null && nodes.length > HSC_HYPERSCALE_THRESHOLD);
+    if (dagUseCanvas) {
+      renderHscSemanticZoomGraphPanel(el, {
+        graphKey: "dag",
+        nodes: nodes.map((n) => ({
+          id: n.uid,
+          label: n.id || n.title || n.uid,
+          epic_id: n.epic_id || "general",
+          stage: n.stage || (n.depth != null ? `D${n.depth}` : "general"),
+          status: n.effective_status || n.status || "",
+          kind: n.item_kind || "card",
+          openUid: n.uid,
+        })),
+        edges: edges.map((e) => ({ from: e.from, to: e.to, rel: e.rel || "depends_on" })),
+        onExitCanvas: () => {
+          state.hscDagZoomCanvas = false;
+          renderDag(targetEl);
+        },
+      });
+      return;
+    }
+
     const uniqueEpics = Array.from(new Set(nodes.map((n) => n.epic_id)));
     const useClusterLayout = state.dagEpic === "all" && uniqueEpics.length > 1 && state.dagLayout === "cluster";
 
@@ -18641,6 +18763,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           <button type="button" class="btn btn-sm" id="dagZoomIn" aria-label="${esc(t("graphs.zoom_in"))}" title="${esc(t("graphs.zoom_in"))} (+)">+</button>
           <button type="button" class="btn btn-sm" id="dagFit" title="${esc(t("graphs.fit_title"))}">${esc(t("graphs.fit_btn"))}</button>
           <button type="button" class="btn btn-sm" id="dagReset" title="${esc(t("graphs.reset_zoom"))} (1)">100%</button>
+          <button type="button" class="btn btn-sm" id="dagHscCanvasBtn">${esc(t("hsc.graph.zoom_canvas_btn"))}</button>
         </div>
       </div>
 
@@ -18701,6 +18824,13 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         state.dagEpic = "all";
         state.dagZoom = null;
         renderDag();
+      });
+    }
+    const dagHscCanvasBtn = document.getElementById("dagHscCanvasBtn");
+    if (dagHscCanvasBtn) {
+      dagHscCanvasBtn.addEventListener("click", () => {
+        state.hscDagZoomCanvas = true;
+        renderDag(targetEl);
       });
     }
     const dagQuickLatest = document.getElementById("dagQuickLatest");
@@ -19136,6 +19266,27 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     if (!el) return;
     const nodes = (SNAP.knowledge && SNAP.knowledge.nodes) || [];
     const edges = (SNAP.knowledge && SNAP.knowledge.edges) || [];
+    const kgUseCanvas = state.hscKgZoomCanvas === true || (state.hscKgZoomCanvas === null && nodes.length > HSC_HYPERSCALE_THRESHOLD);
+    if (kgUseCanvas) {
+      renderHscSemanticZoomGraphPanel(el, {
+        graphKey: "kg",
+        nodes: nodes.map((n) => ({
+          id: n.id,
+          label: n.label || n.id,
+          epic_id: n.epic_id || n.stream_id || "general",
+          stage: n.kind || "node",
+          status: n.status || "",
+          kind: n.kind || "node",
+          openUid: n.uid || null,
+        })),
+        edges: edges.map((e) => ({ from: e.from, to: e.to, rel: e.rel || "link" })),
+        onExitCanvas: () => {
+          state.hscKgZoomCanvas = false;
+          renderKnowledge(targetEl);
+        },
+      });
+      return;
+    }
     const streams = SNAP.streams || [];
     const kinds = Array.from(new Set(nodes.map((n) => n.kind))).sort();
     const q = (state.kgQuery || state.globalQuery || "").trim();
@@ -19402,7 +19553,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
             <input type="checkbox" id="kgStaleChk" ${state.kgStaleOnly ? "checked" : ""}> ${esc(t("graphs.kg_stale_only"))}
           </label>
         </div>
-        <span class="pill">${esc(t("graphs.nodes_edges_count", { nodes: matched.length, edges: edges.length }))}</span>
+        <span class="toolbar-group">
+          <button type="button" class="btn btn-sm" id="kgHscCanvasBtn">${esc(t("hsc.graph.zoom_canvas_btn"))}</button>
+          <span class="pill">${esc(t("graphs.nodes_edges_count", { nodes: matched.length, edges: edges.length }))}</span>
+        </span>
       </div>
 
       <div class="kg-layout">
@@ -19476,6 +19630,13 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       loadMoreBtn.addEventListener("click", () => {
         state.kgLimit += 150;
         renderKnowledge();
+      });
+    }
+    const kgHscCanvasBtn = document.getElementById("kgHscCanvasBtn");
+    if (kgHscCanvasBtn) {
+      kgHscCanvasBtn.addEventListener("click", () => {
+        state.hscKgZoomCanvas = true;
+        renderKnowledge(targetEl);
       });
     }
   }
@@ -21739,6 +21900,26 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const sub = computeHebbianSubgraph(data);
     const macro = viewMode === "macro" ? computeHebbianMacroGraph(data) : null;
     const insights = computeHebbianInsights(data);
+    if (state.hscHebbianMicro && data && Array.isArray(data.nodes)) {
+      renderHscSemanticZoomGraphPanel(el, {
+        graphKey: "hebbian",
+        nodes: data.nodes.map((n) => ({
+          id: n.id,
+          label: n.label || n.id,
+          epic_id: n.epic_id || "general",
+          stage: n.kind || "memory",
+          status: n.status || "",
+          kind: n.kind || "memory",
+          openUid: n.uid || null,
+        })),
+        edges: (Array.isArray(data.edges) ? data.edges : []).map((e) => ({ from: e.from, to: e.to, rel: e.rel || "link" })),
+        onExitCanvas: () => {
+          state.hscHebbianMicro = false;
+          renderHebbianGraph(el, { skipFetch: true });
+        },
+      });
+      return;
+    }
     const rawNodes = (data && Array.isArray(data.nodes)) ? data.nodes : [];
     const allNodeById = new Map(rawNodes.map((n) => [n.id, n]));
     const allEdgeByKey = new Map(((data && Array.isArray(data.edges)) ? data.edges : []).map((e) => [hebbianEdgeKey(e), e]));
@@ -22092,6 +22273,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
             <button type="button" class="btn btn-sm" id="hebFit" title="${esc(t("graphs.fit_title"))}">${esc(t("graphs.fit_btn"))}</button>
             <button type="button" class="btn btn-sm" id="hebRelayout">${esc(t("graphs.hebbian_reset_layout"))}</button>
             <button type="button" class="btn btn-sm" id="hebRefresh">${esc(t("graphs.hebbian_refresh_btn"))}</button>
+            <div class="segmented" role="group">
+              <button type="button" class="btn btn-sm" data-heb-semzoom="0" aria-pressed="${viewMode === "macro" && !state.hscHebbianMicro}">${esc(t("hsc.graph.zoom_macro"))}</button>
+              <button type="button" class="btn btn-sm" data-heb-semzoom="1" aria-pressed="${viewMode === "detail" && state.hebbianEpic !== "all" && !state.hscHebbianMicro}">${esc(t("hsc.graph.zoom_meso"))}</button>
+              <button type="button" class="btn btn-sm" data-heb-semzoom="2" aria-pressed="${Boolean(state.hscHebbianMicro)}">${esc(t("hsc.graph.zoom_micro"))}</button>
+            </div>
           </div>
         </div>
       </div>
@@ -22290,6 +22476,29 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         renderHebbianGraph(el, { skipFetch: true });
       });
     }
+    el.querySelectorAll("[data-heb-semzoom]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const z = Number(btn.getAttribute("data-heb-semzoom"));
+        if (z === 0) {
+          state.hscHebbianMicro = false;
+          state.hebbianViewMode = "macro";
+          state.hebbianEpic = "all";
+        } else if (z === 1) {
+          state.hscHebbianMicro = false;
+          state.hebbianViewMode = "detail";
+          if (state.hebbianEpic === "all" && epicsList.length > 0) {
+            state.hebbianEpic = epicsList[0];
+          }
+        } else {
+          state.hscHebbianMicro = true;
+          state.hscSemZoomLevel.hebbian = 2;
+          if (!state.hscSemZoomFocusId.hebbian && state.hebbianSelectedNodeId) {
+            state.hscSemZoomFocusId.hebbian = state.hebbianSelectedNodeId;
+          }
+        }
+        renderHebbianGraph(el, { skipFetch: true });
+      });
+    });
 
     const minWSlider = document.getElementById("hebMinWSlider");
     if (minWSlider) {
@@ -27984,6 +28193,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
 
     card.appendChild(form);
     hostEl.appendChild(card);
+
+    const wave2ScaleMount = makePrivacyEl("div", "hsc-wave2-scale-mount");
+    wave2ScaleMount.id = "settingsWave2ScaleMount";
+    hostEl.appendChild(wave2ScaleMount);
+    mountHscWave2ScaleSettings(wave2ScaleMount);
   }
 
   function _clampFinopsCooldown(rawVal, fallbackVal) {
@@ -35595,8 +35809,1689 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     }
   }
 
+  // =========================================================================
+  // EPIC_066_HSC S2-04 — Hyperscale Human Dashboard Visual UX
+  // Pure DOM builders (createElement / textContent / setAttribute only)
+  // =========================================================================
+  const HSC_HYPERSCALE_THRESHOLD = 250;
+  const HSC_AGENT_THRESHOLD = 20;
+  const HSC_VIRTUAL_ROW_HEIGHT = 58;
+  const HSC_VIRTUAL_WINDOW_SIZE = 30;
+  const HSC_BOARD_RING_BUFFER_MAX = 200;
+  const HSC_MACRO_MAX_NODES = 20;
+  const HSC_MICRO_MAX_NODES = 150;
+
+  function getHyperscaleApiBase() {
+    if (RUNTIME && typeof RUNTIME.board_archive_read_api === "string" && RUNTIME.board_archive_read_api.endsWith("/board/archive")) {
+      return RUNTIME.board_archive_read_api.slice(0, -"/board/archive".length);
+    }
+    if (RUNTIME && typeof RUNTIME.board_api === "string" && RUNTIME.board_api.endsWith("/board")) {
+      return RUNTIME.board_api.slice(0, -"/board".length);
+    }
+    if (RUNTIME && typeof RUNTIME.settings_api === "string" && RUNTIME.settings_api.endsWith("/settings")) {
+      return RUNTIME.settings_api.slice(0, -"/settings".length);
+    }
+    return "";
+  }
+
+  function _hscIsCardActive(it) {
+    if (!it || it.item_kind !== "card") return false;
+    const st = String(it.status || "").toLowerCase();
+    return st !== "done" && st !== "moved" && st !== "dropped" && st !== "deferred";
+  }
+
+  function shouldAutoActivateHyperscaleKanban(items) {
+    const list = Array.isArray(items) ? items : [];
+    let activeCount = 0;
+    for (let i = 0; i < list.length; i += 1) {
+      if (_hscIsCardActive(list[i])) {
+        activeCount += 1;
+        if (activeCount > HSC_HYPERSCALE_THRESHOLD) return true;
+      }
+    }
+    return false;
+  }
+
+  function isHyperscaleTier(snap) {
+    const s = snap || SNAP || {};
+    const activeAgents = s.board && Array.isArray(s.board.presence) ? s.board.presence.length : 0;
+    if (activeAgents > HSC_AGENT_THRESHOLD) return true;
+    return shouldAutoActivateHyperscaleKanban(s.items || []);
+  }
+
+  function computeVirtualWindowSlice(totalCount, scrollTop, rowHeight, windowSize) {
+    const total = Math.max(0, Number(totalCount) || 0);
+    const rh = Math.max(16, Number(rowHeight) || HSC_VIRTUAL_ROW_HEIGHT);
+    const winSize = Math.max(1, Math.min(HSC_VIRTUAL_WINDOW_SIZE, Number(windowSize) || HSC_VIRTUAL_WINDOW_SIZE));
+    const maxStart = Math.max(0, total - winSize);
+    const rawStart = Math.floor(Math.max(0, Number(scrollTop) || 0) / rh);
+    const startIdx = Math.min(maxStart, rawStart);
+    const endIdx = Math.min(total, startIdx + winSize);
+    return {
+      startIdx,
+      endIdx,
+      offsetTop: startIdx * rh,
+      totalHeight: total * rh,
+      renderedCount: endIdx - startIdx,
+    };
+  }
+
+  function computeKanbanHierarchyRollups(items, epics, filterKey) {
+    const list = Array.isArray(items) ? items : [];
+    const epicTitleMap = new Map();
+    (Array.isArray(epics) ? epics : []).forEach((ep) => {
+      if (ep && ep.id) epicTitleMap.set(String(ep.id), String(ep.title || ep.id));
+    });
+    const byEpic = new Map();
+    for (let i = 0; i < list.length; i += 1) {
+      const it = list[i];
+      if (!it || it.item_kind !== "card") continue;
+      if (filterKey === "needs_human" && !(it.awaiting || it.hold || it.human_wait_paused)) continue;
+      if (filterKey === "blocked" && it.effective_status !== "blocked") continue;
+      if (filterKey === "stale" && !it.stale && !it.stale_evidence) continue;
+      if (filterKey === "racing" && !(String(it.race_group || it.lane || "").toLowerCase().includes("race") || (Array.isArray(it.tags) && it.tags.some((tg) => String(tg).toLowerCase().includes("race"))))) continue;
+
+      const eid = String(it.epic_id || "general");
+      let bucket = byEpic.get(eid);
+      if (!bucket) {
+        bucket = {
+          epic_id: eid,
+          title: epicTitleMap.get(eid) || eid,
+          total: 0,
+          done: 0,
+          ready: 0,
+          blocked: 0,
+          activeAgents: new Set(),
+          groups: new Map(),
+        };
+        byEpic.set(eid, bucket);
+      }
+      bucket.total += 1;
+      const st = String(it.status || "").toLowerCase();
+      if (st === "done") bucket.done += 1;
+      if (it.effective_status === "ready") bucket.ready += 1;
+      if (it.effective_status === "blocked") bucket.blocked += 1;
+      if (it.claimed_by) bucket.activeAgents.add(String(it.claimed_by));
+
+      const grpKey = String(it.squad || it.stage || "general");
+      let grp = bucket.groups.get(grpKey);
+      if (!grp) {
+        grp = {
+          key: grpKey,
+          total: 0,
+          done: 0,
+          ready: 0,
+          blocked: 0,
+          activeAgents: new Set(),
+          cards: [],
+        };
+        bucket.groups.set(grpKey, grp);
+      }
+      grp.total += 1;
+      if (st === "done") grp.done += 1;
+      if (it.effective_status === "ready") grp.ready += 1;
+      if (it.effective_status === "blocked") grp.blocked += 1;
+      if (it.claimed_by) grp.activeAgents.add(String(it.claimed_by));
+      grp.cards.push(it);
+    }
+    const rollups = Array.from(byEpic.values()).map((b) => ({
+      epic_id: b.epic_id,
+      title: b.title,
+      total: b.total,
+      done: b.done,
+      ready: b.ready,
+      blocked: b.blocked,
+      agentCount: b.activeAgents.size,
+      pct: b.total > 0 ? Math.round((b.done / b.total) * 100) : 0,
+      groups: Array.from(b.groups.values()).map((g) => ({
+        key: g.key,
+        total: g.total,
+        done: g.done,
+        ready: g.ready,
+        blocked: g.blocked,
+        agentCount: g.activeAgents.size,
+        pct: g.total > 0 ? Math.round((g.done / g.total) * 100) : 0,
+        cards: g.cards,
+      })),
+    }));
+    rollups.sort((a, b) => b.blocked - a.blocked || b.agentCount - a.agentCount || b.total - a.total);
+    return rollups;
+  }
+
+  function applyRingBuffer(messages, maxRows) {
+    const list = Array.isArray(messages) ? messages : [];
+    const cap = Math.max(1, Number(maxRows) || HSC_BOARD_RING_BUFFER_MAX);
+    if (list.length <= cap) return list;
+    return list.slice(list.length - cap);
+  }
+
+  function computeSemanticZoomGraph(nodes, edges, opts) {
+    const allNodes = Array.isArray(nodes) ? nodes : [];
+    const allEdges = Array.isArray(edges) ? edges : [];
+    const o = opts && typeof opts === "object" ? opts : {};
+    const level = o.level === 2 ? 2 : o.level === 1 ? 1 : 0;
+
+    if (level === 0) {
+      // Zoom 0 (Macro): <= 20 super-nodes grouped by epic_id/domain with curved highway counts
+      const byDomain = new Map();
+      const nodeToDomain = new Map();
+      for (let i = 0; i < allNodes.length; i += 1) {
+        const n = allNodes[i];
+        const dom = String(n.epic_id || "general");
+        nodeToDomain.set(n.id, dom);
+        let b = byDomain.get(dom);
+        if (!b) {
+          b = { id: dom, label: dom, count: 0, blocked: 0, done: 0, level: 0, isCluster: true };
+          byDomain.set(dom, b);
+        }
+        b.count += 1;
+        if (String(n.status || "").toLowerCase() === "blocked") b.blocked += 1;
+        if (String(n.status || "").toLowerCase() === "done") b.done += 1;
+      }
+      const sorted = Array.from(byDomain.values()).sort((a, b) => b.blocked - a.blocked || b.count - a.count);
+      const superNodes = sorted.slice(0, HSC_MACRO_MAX_NODES - (sorted.length > HSC_MACRO_MAX_NODES ? 1 : 0));
+      const overflowMap = new Map();
+      if (sorted.length > HSC_MACRO_MAX_NODES) {
+        const rest = sorted.slice(HSC_MACRO_MAX_NODES - 1);
+        const agg = { id: "__other__", label: `+${rest.length} other`, count: 0, blocked: 0, done: 0, level: 0, isCluster: true };
+        rest.forEach((r) => {
+          agg.count += r.count;
+          agg.blocked += r.blocked;
+          agg.done += r.done;
+          overflowMap.set(r.id, "__other__");
+        });
+        superNodes.push(agg);
+      }
+      const superSet = new Set(superNodes.map((n) => n.id));
+      const edgeAgg = new Map();
+      for (let i = 0; i < allEdges.length; i += 1) {
+        const e = allEdges[i];
+        let u = nodeToDomain.get(e.from);
+        let v = nodeToDomain.get(e.to);
+        if (!u || !v) continue;
+        u = overflowMap.get(u) || u;
+        v = overflowMap.get(v) || v;
+        if (u === v || !superSet.has(u) || !superSet.has(v)) continue;
+        const ek = `${u}=>${v}`;
+        edgeAgg.set(ek, (edgeAgg.get(ek) || 0) + 1);
+      }
+      const superEdges = Array.from(edgeAgg.entries()).map(([k, w]) => {
+        const parts = k.split("=>");
+        return { from: parts[0], to: parts[1], weight: w };
+      });
+      return { level: 0, nodes: superNodes, edges: superEdges, totalNodes: allNodes.length, capped: sorted.length > HSC_MACRO_MAX_NODES };
+    }
+
+    if (level === 1) {
+      // Zoom 1 (Meso): stage/squad clusters inside selected macro domain
+      const macroId = o.macroId && o.macroId !== "__other__" ? String(o.macroId) : (allNodes[0] ? String(allNodes[0].epic_id || "general") : "general");
+      const scoped = allNodes.filter((n) => String(n.epic_id || "general") === macroId);
+      const byStage = new Map();
+      const nodeToStage = new Map();
+      scoped.forEach((n) => {
+        const st = String(n.stage || "general");
+        nodeToStage.set(n.id, st);
+        let b = byStage.get(st);
+        if (!b) {
+          b = { id: `${macroId}::${st}`, label: st, macroId, stage: st, count: 0, blocked: 0, done: 0, level: 1, isCluster: true };
+          byStage.set(st, b);
+        }
+        b.count += 1;
+        if (String(n.status || "").toLowerCase() === "blocked") b.blocked += 1;
+        if (String(n.status || "").toLowerCase() === "done") b.done += 1;
+      });
+      const stageNodes = Array.from(byStage.values()).slice(0, HSC_MICRO_MAX_NODES);
+      const stageSet = new Set(stageNodes.map((n) => n.id));
+      const edgeAgg = new Map();
+      allEdges.forEach((e) => {
+        const us = nodeToStage.get(e.from);
+        const vs = nodeToStage.get(e.to);
+        if (!us || !vs || us === vs) return;
+        const u = `${macroId}::${us}`;
+        const v = `${macroId}::${vs}`;
+        if (!stageSet.has(u) || !stageSet.has(v)) return;
+        const ek = `${u}=>${v}`;
+        edgeAgg.set(ek, (edgeAgg.get(ek) || 0) + 1);
+      });
+      const stageEdges = Array.from(edgeAgg.entries()).map(([k, w]) => {
+        const parts = k.split("=>");
+        return { from: parts[0], to: parts[1], weight: w };
+      });
+      return { level: 1, macroId, nodes: stageNodes, edges: stageEdges, totalNodes: scoped.length, capped: byStage.size > HSC_MICRO_MAX_NODES };
+    }
+
+    // Zoom 2 (Micro): strict k=2-hop neighborhood capped at <= 150 drawn nodes
+    const adj = new Map();
+    const byId = new Map();
+    allNodes.forEach((n) => {
+      byId.set(n.id, n);
+      adj.set(n.id, []);
+    });
+    allEdges.forEach((e) => {
+      if (byId.has(e.from) && byId.has(e.to)) {
+        adj.get(e.from).push(e.to);
+        adj.get(e.to).push(e.from);
+      }
+    });
+    let focusId = o.focusId && byId.has(o.focusId) ? o.focusId : (allNodes[0] ? allNodes[0].id : null);
+    const chosen = new Set();
+    if (focusId) {
+      const queue = [{ id: focusId, dist: 0 }];
+      chosen.add(focusId);
+      while (queue.length > 0 && chosen.size < HSC_MICRO_MAX_NODES) {
+        const cur = queue.shift();
+        if (cur.dist >= 2) continue;
+        const nbrs = adj.get(cur.id) || [];
+        for (let i = 0; i < nbrs.length && chosen.size < HSC_MICRO_MAX_NODES; i += 1) {
+          const nb = nbrs[i];
+          if (!chosen.has(nb)) {
+            chosen.add(nb);
+            queue.push({ id: nb, dist: cur.dist + 1 });
+          }
+        }
+      }
+    }
+    const microNodes = Array.from(chosen).map((id) => ({ ...byId.get(id), isFocus: id === focusId, level: 2, isCluster: false }));
+    const microEdges = allEdges.filter((e) => chosen.has(e.from) && chosen.has(e.to)).map((e) => ({ from: e.from, to: e.to, weight: 1, rel: e.rel }));
+    return {
+      level: 2,
+      focusId,
+      nodes: microNodes,
+      edges: microEdges,
+      totalNodes: allNodes.length,
+      capped: allNodes.length > microNodes.length,
+    };
+  }
+
+  function _hscOpenConfirmDialog(opts) {
+    const dlg = _HAS_DOCUMENT ? document.getElementById("hscConfirmDialog") : null;
+    if (!dlg || typeof dlg.showModal !== "function") {
+      return Promise.resolve(null);
+    }
+    const titleEl = document.getElementById("hscConfirmTitle");
+    const summaryEl = document.getElementById("hscConfirmSummary");
+    const errEl = document.getElementById("hscConfirmError");
+    const form = document.getElementById("hscConfirmForm");
+    const codeSel = document.getElementById("hscConfirmReasonCode");
+    const reasonInp = document.getElementById("hscConfirmReason");
+    const targetWrap = document.getElementById("hscConfirmTargetWrap");
+    const targetLbl = document.getElementById("hscConfirmTargetLabel");
+    const targetInp = document.getElementById("hscConfirmTargetInput");
+    const cancelBtn = document.getElementById("hscConfirmCancelBtn");
+    const requiredTarget = opts && opts.requireTarget ? String(opts.requireTarget) : "";
+
+    if (titleEl) titleEl.textContent = (opts && opts.title) || t("hsc.confirm.default_title");
+    if (summaryEl) summaryEl.textContent = (opts && opts.summary) || "";
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.hidden = true;
+    }
+    if (codeSel) codeSel.value = (opts && opts.defaultReasonCode) || "operator_approved";
+    if (reasonInp) reasonInp.value = "";
+    if (targetWrap && targetLbl && targetInp) {
+      targetWrap.hidden = !requiredTarget;
+      targetInp.value = "";
+      if (requiredTarget) {
+        targetLbl.textContent = t("hsc.confirm.target_label", { target: requiredTarget });
+      }
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const cleanup = () => {
+        if (form) form.removeEventListener("submit", onSubmit);
+        if (cancelBtn) cancelBtn.removeEventListener("click", onCancel);
+        dlg.removeEventListener("close", onClose);
+      };
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { if (dlg.open) dlg.close(); } catch (_e) {}
+        resolve(val);
+      };
+      const onCancel = () => finish(null);
+      const onClose = () => finish(null);
+      const onSubmit = (ev) => {
+        ev.preventDefault();
+        const reason = reasonInp ? String(reasonInp.value || "").trim() : "";
+        if (reason.length < 3 || reason.length > 500) {
+          if (errEl) {
+            errEl.textContent = t("hsc.confirm.reason_required");
+            errEl.hidden = false;
+          }
+          return;
+        }
+        if (requiredTarget && (!targetInp || String(targetInp.value || "").trim() !== requiredTarget)) {
+          if (errEl) {
+            errEl.textContent = t("hsc.confirm.target_mismatch", { target: requiredTarget });
+            errEl.hidden = false;
+          }
+          return;
+        }
+        finish({
+          reason_code: codeSel ? String(codeSel.value || "operator_approved") : "operator_approved",
+          reason,
+        });
+      };
+      if (form) form.addEventListener("submit", onSubmit);
+      if (cancelBtn) cancelBtn.addEventListener("click", onCancel);
+      dlg.addEventListener("close", onClose);
+      dlg.showModal();
+    });
+  }
+
+  async function _hscFetchJson(url) {
+    const res = await fetch(url, { cache: "no-store" });
+    let data = {};
+    try { data = await res.json(); } catch (_e) { data = {}; }
+    checkResponseBootAndCsrf(res, data);
+    return { ok: Boolean(res && res.ok), status: Number((res && res.status) || 0), data };
+  }
+
+  async function _hscPostJson(url, payload) {
+    try {
+      const out = await apiPostJson(url, payload);
+      const r = out && out.res ? out.res : null;
+      return {
+        ok: Boolean(r && r.ok),
+        status: Number((r && r.status) || 0),
+        data: (out && out.data) || {},
+      };
+    } catch (err) {
+      return { ok: false, status: 0, data: { error: String((err && err.message) || err) } };
+    }
+  }
+
+  async function loadHscTriageData(force) {
+    const base = getHyperscaleApiBase();
+    if (!base || typeof fetch !== "function") return;
+    const repoId = getActiveRepoId();
+    if (!force && (state.hscTriageLoading || state.hscTriageLoadedRepo === repoId)) return;
+    state.hscTriageLoading = true;
+    state.hscTriageLoadedRepo = repoId;
+    try {
+      const [escRes, qRes] = await Promise.all([
+        _hscFetchJson(`${base}/orchestrator/escapes`),
+        _hscFetchJson(`${base}/board/quarantine?status=quarantined`),
+      ]);
+      if (escRes.ok) {
+        state.hscEscapesData = escRes.data;
+        state.hscEscapesError = "";
+      } else if (escRes.status === 503) {
+        state.hscEscapesData = null;
+        state.hscEscapesError = "";
+      } else {
+        state.hscEscapesError = `${escRes.status}: ${escRes.data.message || escRes.data.error || "escapes_load_failed"}`;
+      }
+      if (qRes.ok) {
+        state.hscQuarantineData = qRes.data;
+        state.hscQuarantineError = "";
+      } else if (qRes.status === 503) {
+        state.hscQuarantineData = null;
+        state.hscQuarantineError = "";
+      } else {
+        state.hscQuarantineError = `${qRes.status}: ${qRes.data.message || qRes.data.error || "quarantine_load_failed"}`;
+      }
+    } catch (err) {
+      state.hscEscapesError = String((err && err.message) || err);
+    } finally {
+      state.hscTriageLoading = false;
+      const host = _HAS_DOCUMENT ? document.getElementById("overviewHscTriageHost") : null;
+      if (host && state.tab === "overview") renderHscOperatorTriageStrip(host);
+    }
+  }
+
+  function mountHscOperatorTriageStrip(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    renderHscOperatorTriageStrip(hostEl);
+    if (getHyperscaleApiBase() && state.hscTriageLoadedRepo !== getActiveRepoId() && !state.hscTriageLoading) {
+      void loadHscTriageData(false);
+    }
+  }
+
+  function renderHscOperatorTriageStrip(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    clearDomNode(hostEl);
+    const escapes = (state.hscEscapesData && Array.isArray(state.hscEscapesData.escapes)) ? state.hscEscapesData.escapes : [];
+    const redacted = (state.hscEscapesData && Array.isArray(state.hscEscapesData.redacted_escalations)) ? state.hscEscapesData.redacted_escalations : [];
+    const cas = (state.hscEscapesData && state.hscEscapesData.cas) || null;
+    const quarantine = (state.hscQuarantineData && Array.isArray(state.hscQuarantineData.items)) ? state.hscQuarantineData.items : [];
+    const hasErr = Boolean(state.hscEscapesError || state.hscQuarantineError);
+
+    // Keep Tier-0 completely clean and uncluttered when there are no exceptions or floods.
+    if (!escapes.length && !redacted.length && !quarantine.length && !hasErr) {
+      return;
+    }
+
+    const panel = makePrivacyEl("div", `panel hsc-triage-strip${escapes.length ? " has-escapes" : ""}`);
+    panel.id = "hscOperatorTriagePanel";
+
+    const head = makePrivacyEl("div", "hsc-strip-head");
+    const tw = makePrivacyEl("div", "hsc-strip-title-wrap");
+    tw.appendChild(makePrivacyEl("strong", "", t("hsc.triage.title")));
+    tw.appendChild(makePrivacyEl("div", "hsc-strip-sub", t("hsc.triage.subtitle")));
+    head.appendChild(tw);
+    const refreshBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.triage.refresh_btn"));
+    refreshBtn.type = "button";
+    refreshBtn.addEventListener("click", () => { void loadHscTriageData(true); });
+    head.appendChild(refreshBtn);
+    panel.appendChild(head);
+
+    if (state.hscEscapesError) {
+      const eBanner = makePrivacyEl("div", "hsc-error-banner", state.hscEscapesError);
+      eBanner.setAttribute("role", "alert");
+      panel.appendChild(eBanner);
+    }
+    if (state.hscQuarantineError) {
+      const qBanner = makePrivacyEl("div", "hsc-error-banner", state.hscQuarantineError);
+      qBanner.setAttribute("role", "alert");
+      panel.appendChild(qBanner);
+    }
+
+    if (escapes.length || redacted.length) {
+      const escBlock = makePrivacyEl("div", "hsc-section-block");
+      escBlock.appendChild(makePrivacyEl("div", "hsc-section-label", t("hsc.triage.escapes_heading", { count: escapes.length })));
+      if (redacted.length) {
+        escBlock.appendChild(makePrivacyEl("div", "hsc-strip-sub", t("hsc.triage.redacted_note", { count: redacted.length })));
+      }
+      const base = getHyperscaleApiBase();
+      const canAct = Boolean(RUNTIME && RUNTIME.writable && base && cas);
+      escapes.forEach((escItem) => {
+        const row = makePrivacyEl("div", "hsc-item-row is-escape");
+        const top = makePrivacyEl("div", "hsc-item-top");
+        const meta = makePrivacyEl("div", "hsc-item-meta");
+        meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(escItem.envelope_key || "")));
+        meta.appendChild(makePrivacyEl("span", "pill pill-danger", t("hsc.triage.affected_badge", { count: Number(escItem.affected_count || 1) })));
+        if (escItem.scope_id) meta.appendChild(makePrivacyEl("span", "pill", String(escItem.scope_id)));
+        top.appendChild(meta);
+
+        if (canAct) {
+          const acts = makePrivacyEl("div", "hsc-item-actions");
+          const approveBtn = makePrivacyEl("button", "btn btn-sm btn-primary", t("hsc.triage.approve_btn"));
+          approveBtn.type = "button";
+          approveBtn.addEventListener("click", async () => {
+            const conf = await _hscOpenConfirmDialog({
+              title: t("hsc.triage.approve_btn"),
+              summary: String(escItem.summary || escItem.envelope_key || ""),
+            });
+            if (!conf) return;
+            const res = await _hscPostJson(`${base}/orchestrator/escapes/decide`, {
+              envelope_key: String(escItem.envelope_key || ""),
+              decision: "approve",
+              actor_type: "human",
+              reason_code: conf.reason_code,
+              reason: conf.reason,
+              expected_scope_epoch: Number(cas.scope_epoch),
+              expected_visible_count: Number(cas.visible_count),
+              expected_sorted_ids_sha256: String(cas.sorted_ids_sha256 || ""),
+            });
+            if (res && res.status === 409) {
+              showToast(t("hsc.triage.cas_conflict"), "warn");
+              await loadHscTriageData(true);
+            } else if (res && res.ok) {
+              showToast(t("hsc.triage.action_done"), "ok");
+              await loadHscTriageData(true);
+            } else {
+              showToast(t("hsc.triage.action_failed", { error: String((res && res.data && (res.data.message || res.data.error)) || res.status || "error") }), "error");
+            }
+          });
+          const denyBtn = makePrivacyEl("button", "btn btn-sm btn-danger", t("hsc.triage.deny_btn"));
+          denyBtn.type = "button";
+          denyBtn.addEventListener("click", async () => {
+            const conf = await _hscOpenConfirmDialog({
+              title: t("hsc.triage.deny_btn"),
+              summary: String(escItem.summary || escItem.envelope_key || ""),
+            });
+            if (!conf) return;
+            const res = await _hscPostJson(`${base}/orchestrator/escapes/decide`, {
+              envelope_key: String(escItem.envelope_key || ""),
+              decision: "deny",
+              actor_type: "human",
+              reason_code: conf.reason_code,
+              reason: conf.reason,
+              expected_scope_epoch: Number(cas.scope_epoch),
+              expected_visible_count: Number(cas.visible_count),
+              expected_sorted_ids_sha256: String(cas.sorted_ids_sha256 || ""),
+            });
+            if (res && res.status === 409) {
+              showToast(t("hsc.triage.cas_conflict"), "warn");
+              await loadHscTriageData(true);
+            } else if (res && res.ok) {
+              showToast(t("hsc.triage.action_done"), "ok");
+              await loadHscTriageData(true);
+            } else {
+              showToast(t("hsc.triage.action_failed", { error: String((res && res.data && (res.data.message || res.data.error)) || res.status || "error") }), "error");
+            }
+          });
+          acts.appendChild(approveBtn);
+          acts.appendChild(denyBtn);
+          top.appendChild(acts);
+        }
+        row.appendChild(top);
+        row.appendChild(makePrivacyEl("div", "hsc-item-body", String(escItem.summary || escItem.action || escItem.envelope_key || "")));
+        const samples = Array.isArray(escItem.sample_refs) ? escItem.sample_refs : [];
+        if (samples.length) {
+          const det = makePrivacyEl("details", "hsc-samples-details");
+          det.appendChild(makePrivacyEl("summary", "", t("hsc.triage.samples_label")));
+          const sl = makePrivacyEl("div", "hsc-samples-list");
+          samples.slice(0, 10).forEach((sr) => sl.appendChild(makePrivacyEl("span", "pill pill-mono", String(sr))));
+          det.appendChild(sl);
+          row.appendChild(det);
+        }
+        escBlock.appendChild(row);
+      });
+      panel.appendChild(escBlock);
+    }
+
+    if (quarantine.length) {
+      const qBlock = makePrivacyEl("div", "hsc-section-block");
+      qBlock.appendChild(makePrivacyEl("div", "hsc-section-label", t("hsc.triage.quarantine_heading", { count: quarantine.length })));
+      const base = getHyperscaleApiBase();
+      const canAct = Boolean(RUNTIME && RUNTIME.writable && base);
+      quarantine.slice(0, 20).forEach((qi) => {
+        const row = makePrivacyEl("div", "hsc-item-row");
+        const top = makePrivacyEl("div", "hsc-item-top");
+        const meta = makePrivacyEl("div", "hsc-item-meta");
+        meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(qi.overflow_id || "")));
+        if (qi.from_agent || qi.sender_key) meta.appendChild(makePrivacyEl("span", "pill", String(qi.from_agent || qi.sender_key)));
+        top.appendChild(meta);
+        if (canAct) {
+          const acts = makePrivacyEl("div", "hsc-item-actions");
+          [
+            { action: "promote", label: t("hsc.triage.promote_btn"), cls: "btn btn-sm btn-primary" },
+            { action: "ack_dismiss", label: t("hsc.triage.dismiss_btn"), cls: "btn btn-sm" },
+            { action: "snooze_sender", label: t("hsc.triage.snooze_btn"), cls: "btn btn-sm btn-danger" },
+          ].forEach((def) => {
+            const b = makePrivacyEl("button", def.cls, def.label);
+            b.type = "button";
+            b.addEventListener("click", async () => {
+              const conf = await _hscOpenConfirmDialog({
+                title: def.label,
+                summary: String(qi.overflow_id || ""),
+              });
+              if (!conf) return;
+              const res = await _hscPostJson(`${base}/board/quarantine/triage`, {
+                overflow_id: String(qi.overflow_id || ""),
+                action: def.action,
+                reason: conf.reason,
+              });
+              if (res && res.ok) {
+                showToast(t("hsc.triage.action_done"), "ok");
+                await loadHscTriageData(true);
+              } else {
+                showToast(t("hsc.triage.action_failed", { error: String((res && res.data && (res.data.message || res.data.error)) || res.status || "error") }), "error");
+              }
+            });
+            acts.appendChild(b);
+          });
+          top.appendChild(acts);
+        }
+        row.appendChild(top);
+        const msgText = (qi.message && qi.message.message) ? qi.message.message : (qi.reason || qi.overflow_id || "");
+        row.appendChild(makePrivacyEl("div", "hsc-item-body", String(msgText)));
+        qBlock.appendChild(row);
+      });
+      panel.appendChild(qBlock);
+    }
+
+    hostEl.appendChild(panel);
+  }
+
+  // --- Wave 2 Scale / Tier Settings (Settings -> General) ---
+  async function loadHscWave2ScaleConfig(hostEl) {
+    const base = getHyperscaleApiBase();
+    if (!base || typeof fetch !== "function") return;
+    const repoId = getActiveRepoId();
+    state.hscScaleConfigRepo = repoId;
+    try {
+      const res = await _hscFetchJson(`${base}/admin/scale-config`);
+      if (res.ok) {
+        state.hscScaleConfig = res.data;
+        state.hscScaleConfigError = "";
+      } else {
+        state.hscScaleConfigError = `${res.status}: ${res.data.message || res.data.error || "scale_config_failed"}`;
+      }
+    } catch (err) {
+      state.hscScaleConfigError = String((err && err.message) || err);
+    }
+    const target = hostEl || (_HAS_DOCUMENT ? document.getElementById("settingsWave2ScaleMount") : null);
+    if (target) renderHscWave2ScaleSettings(target);
+  }
+
+  function mountHscWave2ScaleSettings(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    renderHscWave2ScaleSettings(hostEl);
+    if (getHyperscaleApiBase() && state.hscScaleConfigRepo !== getActiveRepoId()) {
+      void loadHscWave2ScaleConfig(hostEl);
+    }
+  }
+
+  function renderHscWave2ScaleSettings(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    clearDomNode(hostEl);
+    const base = getHyperscaleApiBase();
+    if (!base) return;
+    const cfg = state.hscScaleConfig || {};
+    const stCfg = cfg.storage || { mode: "git_plain", fsync_mode: "strict" };
+    const bdCfg = cfg.board || { mode: "flat", max_channel_messages: 500, max_unacked_critical_per_agent: 10 };
+    const lsCfg = cfg.leases || { default_ttl_seconds: 1800, auto_reclaim_enabled: false };
+    const hbCfg = cfg.hub || { cache_max_bytes: 52428800 };
+    const canSave = Boolean(RUNTIME && RUNTIME.writable && !RUNTIME.untrusted_forced_readonly);
+
+    const card = makePrivacyEl("div", "panel preflight-settings-card hsc-scale-card");
+    card.id = "hscWave2ScaleCard";
+    const head = makePrivacyEl("div", "streams-settings-head");
+    const tw = makePrivacyEl("div", "streams-settings-title-wrap");
+    tw.appendChild(makePrivacyEl("strong", "streams-settings-heading", t("hsc.scale.title")));
+    tw.appendChild(makePrivacyEl("div", "streams-settings-sub", t("hsc.scale.subtitle")));
+    head.appendChild(tw);
+    card.appendChild(head);
+
+    if (state.hscScaleConfigError) {
+      const e = makePrivacyEl("div", "hsc-error-banner", state.hscScaleConfigError);
+      e.setAttribute("role", "alert");
+      card.appendChild(e);
+    }
+
+    const form = makePrivacyEl("form", "inline-form");
+    const grid = makePrivacyEl("div", "preflight-settings-grid");
+
+    const mkSelect = (labelText, id, options, curVal) => {
+      const lbl = makePrivacyEl("label", "stream-settings-ctl");
+      lbl.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", labelText));
+      const sel = makePrivacyEl("select");
+      sel.id = id;
+      sel.disabled = !canSave;
+      options.forEach((ov) => {
+        const opt = makePrivacyEl("option", "", ov);
+        opt.value = ov;
+        if (String(curVal) === ov) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      lbl.appendChild(sel);
+      return { lbl, sel };
+    };
+    const mkNumber = (labelText, id, val, min, max) => {
+      const lbl = makePrivacyEl("label", "stream-settings-ctl");
+      lbl.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", labelText));
+      const inp = makePrivacyEl("input");
+      inp.type = "number";
+      inp.id = id;
+      inp.dir = "ltr";
+      inp.min = String(min);
+      inp.max = String(max);
+      inp.value = String(val);
+      inp.disabled = !canSave;
+      lbl.appendChild(inp);
+      return { lbl, inp };
+    };
+
+    const stMode = mkSelect(t("hsc.scale.storage_mode"), "hscStorageModeSel", ["git_plain", "git_indexed"], stCfg.mode || "git_plain");
+    const fsMode = mkSelect(t("hsc.scale.fsync_mode"), "hscFsyncModeSel", ["strict", "normal", "relaxed"], stCfg.fsync_mode || "strict");
+    const bdMode = mkSelect(t("hsc.scale.board_mode"), "hscBoardModeSel", ["flat", "sharded"], bdCfg.mode || "flat");
+    const maxCh = mkNumber(t("hsc.scale.max_channel_msgs"), "hscMaxChannelMsgsInp", bdCfg.max_channel_messages || 500, 10, 100000);
+    const maxCr = mkNumber(t("hsc.scale.max_unacked_crit"), "hscMaxUnackedCritInp", bdCfg.max_unacked_critical_per_agent || 10, 1, 1000);
+    const lTtl = mkNumber(t("hsc.scale.lease_ttl"), "hscLeaseTtlInp", lsCfg.default_ttl_seconds || 1800, 30, 86400);
+    const hCap = mkNumber(t("hsc.scale.hub_cache_bytes"), "hscHubCacheBytesInp", hbCfg.cache_max_bytes || 52428800, 0, 1073741824);
+
+    [stMode.lbl, fsMode.lbl, bdMode.lbl, maxCh.lbl, maxCr.lbl, lTtl.lbl, hCap.lbl].forEach((n) => grid.appendChild(n));
+    form.appendChild(grid);
+
+    const recLbl = makePrivacyEl("label", "checkbox-label");
+    const recChk = makePrivacyEl("input");
+    recChk.type = "checkbox";
+    recChk.id = "hscAutoReclaimChk";
+    recChk.checked = Boolean(lsCfg.auto_reclaim_enabled);
+    recChk.disabled = !canSave;
+    recLbl.appendChild(recChk);
+    recLbl.appendChild(makePrivacyEl("span", "", t("hsc.scale.auto_reclaim")));
+    form.appendChild(recLbl);
+
+    const actions = makePrivacyEl("div", "hsc-scale-actions");
+    const saveBtn = makePrivacyEl("button", "btn btn-primary btn-sm", t("hsc.scale.save_btn"));
+    saveBtn.type = "submit";
+    saveBtn.id = "hscScaleSaveBtn";
+    saveBtn.disabled = !canSave;
+    actions.appendChild(saveBtn);
+
+    [
+      { id: "hscScaleEnableIndexedBtn", action: "enable_indexed", label: t("hsc.scale.action_enable_indexed") },
+      { id: "hscScaleExportPlainBtn", action: "export_plain", label: t("hsc.scale.action_export_plain") },
+      { id: "hscScaleRebuildIndexBtn", action: "rebuild_index", label: t("hsc.scale.action_rebuild_index") },
+    ].forEach((act) => {
+      const b = makePrivacyEl("button", "btn btn-sm", act.label);
+      b.type = "button";
+      b.id = act.id;
+      b.disabled = !canSave;
+      b.addEventListener("click", async () => {
+        const conf = await _hscOpenConfirmDialog({
+          title: act.label,
+          summary: act.action,
+          requireTarget: act.action,
+        });
+        if (!conf) return;
+        const res = await _hscPostJson(`${base}/admin/scale/action`, {
+          action: act.action,
+          confirm: true,
+          reason: conf.reason,
+        });
+        if (res && res.ok) {
+          showToast(t("hsc.triage.action_done"), "ok");
+          await loadHscWave2ScaleConfig(hostEl);
+        } else {
+          showToast(t("hsc.triage.action_failed", { error: String((res && res.data && (res.data.message || res.data.error)) || res.status || "error") }), "error");
+        }
+      });
+      actions.appendChild(b);
+    });
+    form.appendChild(actions);
+
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const payload = {
+        expected_sha256: cfg.config_sha256 != null ? String(cfg.config_sha256) : "",
+        storage: { mode: stMode.sel.value, fsync_mode: fsMode.sel.value },
+        board: {
+          mode: bdMode.sel.value,
+          max_channel_messages: Number(maxCh.inp.value),
+          max_unacked_critical_per_agent: Number(maxCr.inp.value),
+        },
+        leases: {
+          default_ttl_seconds: Number(lTtl.inp.value),
+          auto_reclaim_enabled: Boolean(recChk.checked),
+        },
+        hub: { cache_max_bytes: Number(hCap.inp.value) },
+      };
+      const res = await _hscPostJson(`${base}/admin/scale-config`, payload);
+      if (res && res.status === 409) {
+        showToast(t("hsc.triage.cas_conflict"), "warn");
+        await loadHscWave2ScaleConfig(hostEl);
+      } else if (res && res.ok) {
+        state.hscScaleConfig = res.data;
+        state.hscScaleConfigError = "";
+        showToast(t("hsc.triage.action_done"), "ok");
+        renderHscWave2ScaleSettings(hostEl);
+      } else {
+        showToast(t("hsc.triage.action_failed", { error: String((res && res.data && (res.data.message || res.data.error)) || res.status || "error") }), "error");
+      }
+    });
+
+    card.appendChild(form);
+    hostEl.appendChild(card);
+  }
+
+  // --- Virtualized Kanban & 3-Level Hierarchy Semantic Zoom ---
+  async function _hscLoadServerItemsPage(append) {
+    const base = getHyperscaleApiBase();
+    if (!base || typeof fetch !== "function" || state.hscKanbanLoading) return;
+    state.hscKanbanLoading = true;
+    try {
+      const params = new URLSearchParams();
+      if (state.hscKanbanEpic) params.set("epic", state.hscKanbanEpic);
+      if (state.hscKanbanFilter === "blocked") params.set("status", "blocked");
+      if (append && state.hscKanbanCursor) params.set("cursor", state.hscKanbanCursor);
+      params.set("limit", "50");
+      const res = await _hscFetchJson(`${base}/items?${params.toString()}`);
+      if (res.ok && Array.isArray(res.data.items)) {
+        state.hscKanbanItems = append ? state.hscKanbanItems.concat(res.data.items) : res.data.items;
+        state.hscKanbanCursor = res.data.next_cursor || null;
+        state.hscKanbanHasMore = Boolean(res.data.has_more);
+      }
+    } catch (_e) {
+      // Fall back to snapshot items quietly when endpoint unavailable
+    } finally {
+      state.hscKanbanLoading = false;
+      if (state.tab === "kanban") renderKanban();
+    }
+  }
+
+  function renderHscVirtualizedKanbanHierarchy(el, opts) {
+    if (!el || !_HAS_DOCUMENT) return;
+    clearDomNode(el);
+    const allItems = opts && Array.isArray(opts.allItems) ? opts.allItems : [];
+    const epics = opts && Array.isArray(opts.epics) ? opts.epics : [];
+    const autoActivated = Boolean(opts && opts.autoActivated);
+    const wrap = makePrivacyEl("div", "hsc-hierarchy-wrap");
+    wrap.id = "hscKanbanHierarchyWrap";
+
+    const bar = makePrivacyEl("div", "hsc-hierarchy-bar");
+    const leftGrp = makePrivacyEl("div", "toolbar-group");
+    if (state.hscKanbanLevel > 0) {
+      const backBtn = makePrivacyEl("button", "btn btn-sm");
+      backBtn.type = "button";
+      const arr = makePrivacyEl("span", "hsc-back-arrow", "‹");
+      arr.setAttribute("aria-hidden", "true");
+      backBtn.appendChild(arr);
+      backBtn.appendChild(document.createTextNode(` ${t("hsc.kanban.back_btn")}`));
+      backBtn.addEventListener("click", () => {
+        if (state.hscKanbanLevel === 2) {
+          state.hscKanbanLevel = 1;
+          state.hscKanbanGroup = "";
+        } else {
+          state.hscKanbanLevel = 0;
+          state.hscKanbanEpic = "";
+        }
+        renderKanban();
+      });
+      leftGrp.appendChild(backBtn);
+    }
+    const levelTitle = state.hscKanbanLevel === 0
+      ? t("hsc.kanban.level0_title")
+      : state.hscKanbanLevel === 1
+      ? t("hsc.kanban.level1_title", { epic: state.hscKanbanEpic })
+      : t("hsc.kanban.level2_title", { epic: state.hscKanbanEpic, group: state.hscKanbanGroup });
+    leftGrp.appendChild(makePrivacyEl("strong", "", levelTitle));
+    if (autoActivated) {
+      leftGrp.appendChild(makePrivacyEl("span", "pill pill-claimed", t("hsc.kanban.auto_badge", { count: allItems.filter(_hscIsCardActive).length })));
+    }
+    bar.appendChild(leftGrp);
+
+    const rightGrp = makePrivacyEl("div", "toolbar-group");
+    [
+      { key: "all", label: t("common.all") },
+      { key: "needs_human", label: t("hsc.kanban.filter_needs_human") },
+      { key: "blocked", label: t("status.blocked") },
+      { key: "stale", label: t("hsc.kanban.filter_stale") },
+      { key: "racing", label: t("hsc.kanban.filter_racing") },
+    ].forEach((fk) => {
+      const fb = makePrivacyEl("button", "filter-chip", fk.label);
+      fb.type = "button";
+      fb.setAttribute("aria-pressed", state.hscKanbanFilter === fk.key ? "true" : "false");
+      fb.addEventListener("click", () => {
+        state.hscKanbanFilter = fk.key;
+        renderKanban();
+      });
+      rightGrp.appendChild(fb);
+    });
+    const toBoardBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.kanban.board_toggle"));
+    toBoardBtn.type = "button";
+    toBoardBtn.id = "kHscBoardToggleBtn";
+    toBoardBtn.addEventListener("click", () => {
+      state.hscKanbanViewMode = "board";
+      renderKanban();
+    });
+    rightGrp.appendChild(toBoardBtn);
+    bar.appendChild(rightGrp);
+    wrap.appendChild(bar);
+
+    const rollups = computeKanbanHierarchyRollups(allItems, epics, state.hscKanbanFilter);
+
+    if (state.hscKanbanLevel === 0) {
+      const grid = makePrivacyEl("div", "hsc-rollup-grid");
+      rollups.forEach((r) => {
+        const card = makePrivacyEl("button", "hsc-rollup-card");
+        card.type = "button";
+        card.appendChild(makePrivacyEl("strong", "", `${r.epic_id} — ${r.title}`));
+        const pb = makePrivacyEl("div", "progress-bar");
+        const pf = makePrivacyEl("div", "progress-fill");
+        pf.style.width = `${r.pct}%`;
+        pb.appendChild(pf);
+        card.appendChild(pb);
+        const stats = makePrivacyEl("div", "hsc-rollup-stats");
+        stats.appendChild(makePrivacyEl("span", "pill", `${r.done}/${r.total} (${r.pct}%)`));
+        stats.appendChild(makePrivacyEl("span", "pill pill-claimed", `${r.agentCount}`));
+        if (r.blocked > 0) stats.appendChild(makePrivacyEl("span", "pill pill-danger", `${r.blocked}`));
+        if (r.ready > 0) stats.appendChild(makePrivacyEl("span", "pill pill-ready", `${r.ready}`));
+        card.appendChild(stats);
+        card.addEventListener("click", () => {
+          state.hscKanbanEpic = r.epic_id;
+          state.hscKanbanLevel = 1;
+          renderKanban();
+        });
+        grid.appendChild(card);
+      });
+      wrap.appendChild(grid);
+    } else if (state.hscKanbanLevel === 1) {
+      const target = rollups.find((r) => r.epic_id === state.hscKanbanEpic);
+      const groups = target ? target.groups : [];
+      const grid = makePrivacyEl("div", "hsc-rollup-grid");
+      groups.forEach((g) => {
+        const card = makePrivacyEl("button", "hsc-rollup-card");
+        card.type = "button";
+        card.appendChild(makePrivacyEl("strong", "", g.key));
+        const pb = makePrivacyEl("div", "progress-bar");
+        const pf = makePrivacyEl("div", "progress-fill");
+        pf.style.width = `${g.pct}%`;
+        pb.appendChild(pf);
+        card.appendChild(pb);
+        const stats = makePrivacyEl("div", "hsc-rollup-stats");
+        stats.appendChild(makePrivacyEl("span", "pill", `${g.done}/${g.total} (${g.pct}%)`));
+        stats.appendChild(makePrivacyEl("span", "pill pill-claimed", `${g.agentCount}`));
+        if (g.blocked > 0) stats.appendChild(makePrivacyEl("span", "pill pill-danger", `${g.blocked}`));
+        card.appendChild(stats);
+        card.addEventListener("click", () => {
+          state.hscKanbanGroup = g.key;
+          state.hscKanbanLevel = 2;
+          state.hscKanbanScrollTop = 0;
+          state.hscKanbanItems = [];
+          state.hscKanbanCursor = null;
+          state.hscKanbanHasMore = false;
+          renderKanban();
+          if (getHyperscaleApiBase()) void _hscLoadServerItemsPage(false);
+        });
+        grid.appendChild(card);
+      });
+      wrap.appendChild(grid);
+    } else {
+      const target = rollups.find((r) => r.epic_id === state.hscKanbanEpic);
+      const grp = target ? target.groups.find((g) => g.key === state.hscKanbanGroup) : null;
+      const cards = state.hscKanbanItems.length ? state.hscKanbanItems : (grp ? grp.cards : []);
+
+      const viewport = makePrivacyEl("div", "hsc-virtual-viewport");
+      viewport.id = "hscVirtualViewport";
+      const spacer = makePrivacyEl("div", "hsc-virtual-spacer");
+      const winEl = makePrivacyEl("div", "hsc-virtual-window");
+      spacer.appendChild(winEl);
+      viewport.appendChild(spacer);
+
+      const renderSlice = (scrollTop) => {
+        const sl = computeVirtualWindowSlice(cards.length, scrollTop, HSC_VIRTUAL_ROW_HEIGHT, HSC_VIRTUAL_WINDOW_SIZE);
+        spacer.style.height = `${sl.totalHeight}px`;
+        winEl.style.top = `${sl.offsetTop}px`;
+        clearDomNode(winEl);
+        for (let i = sl.startIdx; i < sl.endIdx; i += 1) {
+          const it = cards[i];
+          const row = makePrivacyEl("button", "hsc-virtual-row");
+          row.type = "button";
+          const main = makePrivacyEl("div", "hsc-virtual-row-main");
+          main.appendChild(makePrivacyEl("div", "hsc-virtual-row-title", `${it.id || ""} ${it.title || ""}`.trim()));
+          const meta = makePrivacyEl("div", "hsc-item-meta");
+          if (it.stage) meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(it.stage)));
+          if (it.claimed_by) meta.appendChild(makePrivacyEl("span", "pill pill-claimed", String(it.claimed_by)));
+          main.appendChild(meta);
+          row.appendChild(main);
+          row.appendChild(makePrivacyEl("span", `pill ${pillClass(it.effective_status || it.status)}`, statusLabel(it.effective_status || it.status)));
+          row.addEventListener("click", () => { if (it.uid) openItemInspector(it.uid); });
+          winEl.appendChild(row);
+        }
+      };
+
+      renderSlice(state.hscKanbanScrollTop || 0);
+      viewport.addEventListener("scroll", () => {
+        state.hscKanbanScrollTop = viewport.scrollTop;
+        renderSlice(viewport.scrollTop);
+      });
+      wrap.appendChild(viewport);
+
+      if (state.hscKanbanHasMore) {
+        const moreBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.kanban.load_more_btn"));
+        moreBtn.type = "button";
+        moreBtn.id = "hscKanbanLoadMoreBtn";
+        moreBtn.addEventListener("click", () => { void _hscLoadServerItemsPage(true); });
+        wrap.appendChild(moreBtn);
+      }
+    }
+
+    el.appendChild(wrap);
+  }
+
+  // --- Paced Activity & Digest Stream + Archive Inspection ---
+  async function loadHscBoardDigest() {
+    const base = getHyperscaleApiBase();
+    if (!base || typeof fetch !== "function") return;
+    const ch = state.hscBoardChannel || "global";
+    const tier = ch === "epic" ? "epic" : ch === "squad" ? "squad" : "global";
+    try {
+      const res = await _hscFetchJson(`${base}/board/digest?tier=${encodeURIComponent(tier)}`);
+      if (res.ok) {
+        state.hscDigestData = res.data;
+        state.hscDigestError = "";
+      } else if (res.status === 503) {
+        state.hscDigestData = null;
+        state.hscDigestError = "";
+      } else {
+        state.hscDigestError = `${res.status}: ${res.data.message || res.data.error || "digest_failed"}`;
+      }
+    } catch (err) {
+      state.hscDigestError = String((err && err.message) || err);
+    }
+    const host = _HAS_DOCUMENT ? document.getElementById("boardHscChannelHost") : null;
+    if (host && state.tab === "board") renderHscBoardDigestAndChannels(host);
+  }
+
+  async function loadHscArchiveDrawer(mode, append) {
+    const base = getHyperscaleApiBase();
+    if (!base || typeof fetch !== "function") return;
+    const endpoint = mode === "conflicts" ? "/ambient/conflicts/archive" : "/board/events/archive";
+    const off = append ? Number(state.hscArchiveDrawerOffset || 0) : 0;
+    try {
+      const res = await _hscFetchJson(`${base}${endpoint}?limit=50&offset=${off}`);
+      if (res.ok) {
+        const key = mode === "conflicts" ? "conflicts" : "events";
+        const rows = Array.isArray(res.data[key]) ? res.data[key] : [];
+        state.hscArchiveDrawerMode = mode;
+        state.hscArchiveDrawerItems = append ? state.hscArchiveDrawerItems.concat(rows) : rows;
+        state.hscArchiveDrawerOffset = state.hscArchiveDrawerItems.length;
+        state.hscArchiveDrawerHasMore = Boolean(res.data.has_more);
+        state.hscArchiveDrawerError = "";
+      } else {
+        state.hscArchiveDrawerError = `${res.status}: ${res.data.message || res.data.error || "archive_failed"}`;
+      }
+    } catch (err) {
+      state.hscArchiveDrawerError = String((err && err.message) || err);
+    }
+    const host = _HAS_DOCUMENT ? document.getElementById("boardHscChannelHost") : null;
+    if (host && state.tab === "board") renderHscBoardDigestAndChannels(host);
+  }
+
+  function mountHscBoardDigestAndChannels(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    renderHscBoardDigestAndChannels(hostEl);
+  }
+
+  function renderHscBoardDigestAndChannels(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    clearDomNode(hostEl);
+
+    const bar = makePrivacyEl("div", "hsc-channel-bar");
+    [
+      { key: "global", label: t("hsc.board.channel_global") },
+      { key: "epic", label: t("hsc.board.channel_epic") },
+      { key: "squad", label: t("hsc.board.channel_squad") },
+      { key: "cortex", label: t("hsc.board.channel_cortex") },
+    ].forEach((ch) => {
+      const b = makePrivacyEl("button", "filter-chip", ch.label);
+      b.type = "button";
+      b.setAttribute("aria-pressed", state.hscBoardChannel === ch.key ? "true" : "false");
+      b.addEventListener("click", () => {
+        state.hscBoardChannel = ch.key;
+        renderHscBoardDigestAndChannels(hostEl);
+        if (ch.key === "cortex") {
+          void loadHscFrontierData(true);
+        } else if (getHyperscaleApiBase()) {
+          void loadHscBoardDigest();
+        }
+      });
+      bar.appendChild(b);
+    });
+
+    if (getHyperscaleApiBase()) {
+      const evArcBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.board.events_archive_btn"));
+      evArcBtn.type = "button";
+      evArcBtn.addEventListener("click", () => { void loadHscArchiveDrawer("events", false); });
+      const cfArcBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.board.conflicts_archive_btn"));
+      cfArcBtn.type = "button";
+      cfArcBtn.addEventListener("click", () => { void loadHscArchiveDrawer("conflicts", false); });
+      bar.appendChild(evArcBtn);
+      bar.appendChild(cfArcBtn);
+    }
+    hostEl.appendChild(bar);
+
+    if (state.hscDigestError) {
+      const eb = makePrivacyEl("div", "hsc-error-banner", state.hscDigestError);
+      eb.setAttribute("role", "alert");
+      hostEl.appendChild(eb);
+    }
+
+    if (state.hscBoardChannel === "cortex") {
+      const cfHost = makePrivacyEl("div", "hsc-digest-box");
+      renderHscFrontierPanel(cfHost, { compact: true });
+      hostEl.appendChild(cfHost);
+    } else if (state.hscDigestData) {
+      const box = makePrivacyEl("div", "hsc-digest-box");
+      box.appendChild(makePrivacyEl("strong", "", t("hsc.board.digest_heading")));
+      const crits = Array.isArray(state.hscDigestData.criticals) ? state.hscDigestData.criticals : [];
+      const blockers = Array.isArray(state.hscDigestData.blockers) ? state.hscDigestData.blockers : [];
+      const reds = Array.isArray(state.hscDigestData.redacted_escalations) ? state.hscDigestData.redacted_escalations : [];
+      if (!crits.length && !blockers.length && !reds.length) {
+        box.appendChild(makePrivacyEl("div", "hsc-strip-sub", t("hsc.board.no_digest_items")));
+      } else {
+        crits.forEach((c) => {
+          const row = makePrivacyEl("div", "hsc-item-row is-escape");
+          row.appendChild(makePrivacyEl("div", "hsc-item-body", `${c.from_agent || ""} (${c.count || 1}): ${c.summary || ""}`));
+          box.appendChild(row);
+        });
+        blockers.forEach((bl) => {
+          const row = makePrivacyEl("div", "hsc-item-row");
+          row.appendChild(makePrivacyEl("div", "hsc-item-body", `${bl.card || ""}: ${bl.summary || ""}`));
+          box.appendChild(row);
+        });
+        if (reds.length) {
+          box.appendChild(makePrivacyEl("div", "hsc-strip-sub", t("hsc.triage.redacted_note", { count: reds.length })));
+        }
+      }
+      hostEl.appendChild(box);
+    }
+
+    if (state.hscArchiveDrawerMode) {
+      const arcBox = makePrivacyEl("div", "hsc-archive-panel");
+      if (state.hscArchiveDrawerError) {
+        const eb = makePrivacyEl("div", "hsc-error-banner", state.hscArchiveDrawerError);
+        eb.setAttribute("role", "alert");
+        arcBox.appendChild(eb);
+      }
+      if (!state.hscArchiveDrawerItems.length) {
+        arcBox.appendChild(makePrivacyEl("div", "hsc-strip-sub", t("hsc.board.archive_empty")));
+      } else {
+        state.hscArchiveDrawerItems.slice(0, 100).forEach((rowItem) => {
+          const r = makePrivacyEl("div", "hsc-item-row");
+          const summary = rowItem.message || rowItem.summary || rowItem.question || rowItem.conflict_id || rowItem.id || "";
+          r.appendChild(makePrivacyEl("div", "hsc-item-body", String(summary)));
+          arcBox.appendChild(r);
+        });
+      }
+      if (state.hscArchiveDrawerHasMore) {
+        const olderBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.board.load_older_btn"));
+        olderBtn.type = "button";
+        olderBtn.addEventListener("click", () => { void loadHscArchiveDrawer(state.hscArchiveDrawerMode, true); });
+        arcBox.appendChild(olderBtn);
+      }
+      hostEl.appendChild(arcBox);
+    }
+  }
+
+  function mountHscBoardArchivePager(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    clearDomNode(hostEl);
+    if (!state.boardArchiveSelected || !state.hscBoardArchiveHasMore || !RUNTIME.board_archive_read_api) return;
+    const btn = makePrivacyEl("button", "btn btn-sm", t("hsc.board.load_older_btn"));
+    btn.type = "button";
+    btn.id = "boardArchiveLoadOlderBtn";
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await _hscFetchJson(`${RUNTIME.board_archive_read_api}?id=${encodeURIComponent(state.boardArchiveSelected)}&limit=100&offset=${Number(state.hscBoardArchiveOffset || 0)}`);
+        if (res.ok) {
+          const more = Array.isArray(res.data.messages) ? res.data.messages : [];
+          const existing = (state.boardArchiveData && Array.isArray(state.boardArchiveData.messages)) ? state.boardArchiveData.messages : [];
+          state.boardArchiveData = { ...res.data, messages: existing.concat(more) };
+          state.hscBoardArchiveOffset = existing.length + more.length;
+          state.hscBoardArchiveHasMore = Boolean(res.data.has_more);
+          renderBoard();
+        }
+      } catch (_e) {}
+    });
+    hostEl.appendChild(btn);
+  }
+
+  function attachHscRingBufferControls(msgListEl, activeMsgs) {
+    if (!msgListEl || !_HAS_DOCUMENT) return;
+    const msgs = Array.isArray(activeMsgs) ? activeMsgs : [];
+    const curIds = new Set(msgs.map((m) => String((m && m.id) || "")).filter(Boolean));
+    let newCount = 0;
+    if (state.hscBoardSeenMsgIds && state.hscBoardSeenMsgIds.size > 0) {
+      curIds.forEach((id) => {
+        if (!state.hscBoardSeenMsgIds.has(id)) newCount += 1;
+      });
+    }
+    if (state.hscBoardRingPaused && newCount > 0) {
+      state.hscBoardNewEventsCount = Number(state.hscBoardNewEventsCount || 0) + newCount;
+    } else {
+      state.hscBoardSeenMsgIds = curIds;
+    }
+
+    const parent = msgListEl.parentNode;
+    if (parent && state.hscBoardRingPaused && state.hscBoardNewEventsCount > 0) {
+      const chip = makePrivacyEl("button", "hsc-new-events-chip", t("hsc.board.new_events_chip", { count: state.hscBoardNewEventsCount }));
+      chip.type = "button";
+      chip.id = "boardNewEventsChip";
+      chip.addEventListener("click", () => {
+        state.hscBoardRingPaused = false;
+        state.hscBoardNewEventsCount = 0;
+        state.hscBoardSeenMsgIds = curIds;
+        msgListEl.scrollTop = 0;
+        renderBoard();
+      });
+      parent.insertBefore(chip, msgListEl);
+    }
+
+    // Apply visual ring-buffer cap (<= 200 DOM message cards)
+    const cards = msgListEl.querySelectorAll ? msgListEl.querySelectorAll(".board-msg-card") : [];
+    if (cards.length > HSC_BOARD_RING_BUFFER_MAX) {
+      for (let i = 0; i < cards.length - HSC_BOARD_RING_BUFFER_MAX; i += 1) {
+        if (cards[i] && typeof cards[i].remove === "function") cards[i].remove();
+      }
+    }
+
+    msgListEl.addEventListener("scroll", () => {
+      if (msgListEl.scrollTop > 40) {
+        state.hscBoardRingPaused = true;
+        msgListEl.setAttribute("data-ring-paused", t("hsc.board.ring_paused_hint"));
+      } else {
+        state.hscBoardRingPaused = false;
+        state.hscBoardNewEventsCount = 0;
+        state.hscBoardSeenMsgIds = curIds;
+      }
+    });
+  }
+
+  // --- Macro-to-Micro HiDPI <canvas> Semantic Zoom ---
+  function renderHscSemanticZoomGraphPanel(el, opts) {
+    if (!el || !_HAS_DOCUMENT) return;
+    clearDomNode(el);
+    const graphKey = String((opts && opts.graphKey) || "dag");
+    const rawNodes = Array.isArray(opts && opts.nodes) ? opts.nodes : [];
+    const rawEdges = Array.isArray(opts && opts.edges) ? opts.edges : [];
+    const curLevel = Number(state.hscSemZoomLevel[graphKey] || 0);
+    const curMacroId = state.hscSemZoomMacroId[graphKey] || null;
+    const curFocusId = state.hscSemZoomFocusId[graphKey] || null;
+    const sub = computeSemanticZoomGraph(rawNodes, rawEdges, {
+      level: curLevel,
+      macroId: curMacroId,
+      focusId: curFocusId,
+    });
+
+    const wrap = makePrivacyEl("div", "hsc-semzoom-wrap");
+    const tb = makePrivacyEl("div", "hsc-semzoom-toolbar");
+    const left = makePrivacyEl("div", "toolbar-group");
+    [
+      { lvl: 0, label: t("hsc.graph.zoom_macro") },
+      { lvl: 1, label: t("hsc.graph.zoom_meso") },
+      { lvl: 2, label: t("hsc.graph.zoom_micro") },
+    ].forEach((z) => {
+      const b = makePrivacyEl("button", "btn btn-sm", z.label);
+      b.type = "button";
+      b.setAttribute("aria-pressed", curLevel === z.lvl ? "true" : "false");
+      b.addEventListener("click", () => {
+        state.hscSemZoomLevel[graphKey] = z.lvl;
+        renderHscSemanticZoomGraphPanel(el, opts);
+      });
+      left.appendChild(b);
+    });
+    if (curLevel > 0) {
+      const back = makePrivacyEl("button", "btn btn-sm", t("hsc.kanban.back_btn"));
+      back.type = "button";
+      back.addEventListener("click", () => {
+        state.hscSemZoomLevel[graphKey] = Math.max(0, curLevel - 1);
+        renderHscSemanticZoomGraphPanel(el, opts);
+      });
+      left.appendChild(back);
+    }
+    tb.appendChild(left);
+
+    const right = makePrivacyEl("div", "toolbar-group");
+    right.appendChild(makePrivacyEl("span", "pill pill-mono", t("hsc.graph.zoom_cap_badge", { drawn: sub.nodes.length, total: rawNodes.length })));
+    if (opts && typeof opts.onExitCanvas === "function") {
+      const exitBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.graph.zoom_svg_btn"));
+      exitBtn.type = "button";
+      exitBtn.addEventListener("click", opts.onExitCanvas);
+      right.appendChild(exitBtn);
+    }
+    tb.appendChild(right);
+    wrap.appendChild(tb);
+
+    wrap.appendChild(makePrivacyEl("div", "hsc-strip-sub", t("hsc.graph.zoom_hint")));
+
+    const canvas = makePrivacyEl("canvas", "hsc-semzoom-canvas");
+    canvas.id = `hscSemZoomCanvas_${graphKey}`;
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", t("hsc.graph.zoom_canvas_btn"));
+    wrap.appendChild(canvas);
+    el.appendChild(wrap);
+
+    // HiDPI radial/layered layout + spatial hit-test list
+    const cssW = Math.max(640, (canvas.getBoundingClientRect ? canvas.getBoundingClientRect().width : 900) || 900);
+    const cssH = 540;
+    const dpr = (_HAS_WINDOW && Number(window.devicePixelRatio) > 0) ? Math.min(2, Number(window.devicePixelRatio)) : 1;
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+
+    const positions = new Map();
+    const nCount = sub.nodes.length || 1;
+    const cx = cssW / 2;
+    const cy = cssH / 2;
+    const radius = Math.min(cssW, cssH) * 0.36;
+    const hitBoxes = [];
+    sub.nodes.forEach((n, idx) => {
+      const angle = (idx / nCount) * Math.PI * 2 - Math.PI / 2;
+      const x = n.isFocus ? cx : cx + Math.cos(angle) * radius;
+      const y = n.isFocus ? cy : cy + Math.sin(angle) * radius;
+      const r = n.isCluster ? Math.max(20, Math.min(34, 18 + Math.log2(1 + (n.count || 1)) * 4)) : (n.isFocus ? 20 : 12);
+      positions.set(n.id, { x, y, r });
+      hitBoxes.push({ node: n, x, y, r: r + 6 });
+    });
+
+    const ctx2d = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+    if (ctx2d) {
+      ctx2d.scale(dpr, dpr);
+      const isDark = detectActiveThemeIsDark();
+      const edgeStroke = isDark ? "rgba(148,163,184,0.35)" : "rgba(100,116,139,0.32)";
+      const textFill = isDark ? "#f1f5f9" : "#0f172a";
+      const nodeFill = isDark ? "#1e293b" : "#f8fafc";
+      const strokeAccent = isDark ? "#60a5fa" : "#2563eb";
+      const strokeDanger = isDark ? "#f87171" : "#dc2626";
+
+      sub.edges.forEach((e) => {
+        const a = positions.get(e.from);
+        const b = positions.get(e.to);
+        if (!a || !b) return;
+        ctx2d.beginPath();
+        ctx2d.moveTo(a.x, a.y);
+        const mx = (a.x + b.x) / 2;
+        const my = (a.y + b.y) / 2 - 18;
+        ctx2d.quadraticCurveTo(mx, my, b.x, b.y);
+        ctx2d.strokeStyle = edgeStroke;
+        ctx2d.lineWidth = Math.min(5, 1 + Math.log2(1 + (e.weight || 1)));
+        ctx2d.stroke();
+      });
+
+      sub.nodes.forEach((n) => {
+        const p = positions.get(n.id);
+        if (!p) return;
+        ctx2d.beginPath();
+        ctx2d.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx2d.fillStyle = nodeFill;
+        ctx2d.fill();
+        ctx2d.lineWidth = n.isFocus ? 3 : 2;
+        ctx2d.strokeStyle = (n.blocked > 0 || String(n.status || "").toLowerCase() === "blocked") ? strokeDanger : strokeAccent;
+        ctx2d.stroke();
+        ctx2d.fillStyle = textFill;
+        ctx2d.font = "11px sans-serif";
+        ctx2d.textAlign = "center";
+        const lbl = n.isCluster ? `${String(n.label).slice(0, 14)} (${n.count})` : String(n.label || n.id).slice(0, 14);
+        ctx2d.fillText(lbl, p.x, p.y + p.r + 14);
+      });
+    }
+
+    canvas.addEventListener("click", (ev) => {
+      if (!canvas.getBoundingClientRect) return;
+      const rect = canvas.getBoundingClientRect();
+      const px = ev.clientX - rect.left;
+      const py = ev.clientY - rect.top;
+      for (let i = 0; i < hitBoxes.length; i += 1) {
+        const hb = hitBoxes[i];
+        const dx = px - hb.x;
+        const dy = py - hb.y;
+        if (dx * dx + dy * dy <= hb.r * hb.r) {
+          if (curLevel === 0) {
+            state.hscSemZoomMacroId[graphKey] = hb.node.id;
+            state.hscSemZoomLevel[graphKey] = 1;
+            renderHscSemanticZoomGraphPanel(el, opts);
+          } else if (curLevel === 1) {
+            const firstMatch = rawNodes.find((rn) => String(rn.epic_id || "general") === hb.node.macroId && String(rn.stage || "general") === hb.node.stage);
+            state.hscSemZoomFocusId[graphKey] = firstMatch ? firstMatch.id : null;
+            state.hscSemZoomLevel[graphKey] = 2;
+            renderHscSemanticZoomGraphPanel(el, opts);
+          } else if (hb.node.openUid) {
+            openItemInspector(hb.node.openUid);
+          }
+          break;
+        }
+      }
+    });
+  }
+
+  // --- Collective Frontier & Merge-Train Live Strip ---
+  async function loadHscFrontierData(force) {
+    const base = getHyperscaleApiBase();
+    if (!base || typeof fetch !== "function") return;
+    const repoId = getActiveRepoId();
+    if (!force && (state.hscFrontierLoading || state.hscFrontierLoadedRepo === repoId)) return;
+    state.hscFrontierLoading = true;
+    state.hscFrontierLoadedRepo = repoId;
+    try {
+      const [fRes, lRes, mRes] = await Promise.all([
+        _hscFetchJson(`${base}/cortex/facts?limit=50`),
+        _hscFetchJson(`${base}/cortex/leases?limit=50`),
+        _hscFetchJson(`${base}/merge-train/status?tier=${encodeURIComponent(state.hscMergeTrainTier || "main")}`),
+      ]);
+      if (fRes.ok) { state.hscCortexFactsData = fRes.data; state.hscCortexFactsError = ""; }
+      else if (fRes.status !== 503) state.hscCortexFactsError = `${fRes.status}: ${fRes.data.message || fRes.data.error || "facts_failed"}`;
+      if (lRes.ok) { state.hscCortexLeasesData = lRes.data; state.hscCortexLeasesError = ""; }
+      else if (lRes.status !== 503) state.hscCortexLeasesError = `${lRes.status}: ${lRes.data.message || lRes.data.error || "leases_failed"}`;
+      if (mRes.ok) { state.hscMergeTrainData = mRes.data; state.hscMergeTrainError = ""; }
+      else if (mRes.status !== 503) state.hscMergeTrainError = `${mRes.status}: ${mRes.data.message || mRes.data.error || "merge_train_failed"}`;
+    } catch (err) {
+      state.hscCortexFactsError = String((err && err.message) || err);
+    } finally {
+      state.hscFrontierLoading = false;
+      const ovHost = _HAS_DOCUMENT ? document.getElementById("overviewFrontierHost") : null;
+      if (ovHost && state.tab === "overview") renderHscFrontierPanel(ovHost, { compact: false });
+      const bHost = _HAS_DOCUMENT ? document.getElementById("boardHscChannelHost") : null;
+      if (bHost && state.tab === "board" && state.hscBoardChannel === "cortex") renderHscBoardDigestAndChannels(bHost);
+    }
+  }
+
+  function mountHscFrontierPanel(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    renderHscFrontierPanel(hostEl, { compact: false });
+    if (getHyperscaleApiBase() && state.hscFrontierLoadedRepo !== getActiveRepoId() && !state.hscFrontierLoading) {
+      void loadHscFrontierData(false);
+    }
+  }
+
+  function renderHscFrontierPanel(hostEl, opts) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    clearDomNode(hostEl);
+    const compact = Boolean(opts && opts.compact);
+    const facts = (state.hscCortexFactsData && Array.isArray(state.hscCortexFactsData.facts)) ? state.hscCortexFactsData.facts : [];
+    const leases = (state.hscCortexLeasesData && Array.isArray(state.hscCortexLeasesData.leases)) ? state.hscCortexLeasesData.leases : [];
+    const mt = state.hscMergeTrainData || null;
+    const mtHasActivity = Boolean(mt && (mt.paused || Number(mt.queue_length || 0) > 0 || Number(mt.landed_count || 0) > 0 || Number(mt.bounced_count || 0) > 0));
+    const hasErr = Boolean(state.hscCortexFactsError || state.hscCortexLeasesError || state.hscMergeTrainError);
+
+    if (!compact && !facts.length && !leases.length && !mtHasActivity && !hasErr) {
+      return;
+    }
+
+    const panel = makePrivacyEl("div", "panel hsc-frontier-panel");
+    panel.id = "hscFrontierPanel";
+    const head = makePrivacyEl("div", "hsc-strip-head");
+    const tw = makePrivacyEl("div", "hsc-strip-title-wrap");
+    tw.appendChild(makePrivacyEl("strong", "", t("hsc.frontier.title")));
+    tw.appendChild(makePrivacyEl("div", "hsc-strip-sub", t("hsc.frontier.subtitle")));
+    head.appendChild(tw);
+    const tabs = makePrivacyEl("div", "toolbar-group");
+    const fBtn = makePrivacyEl("button", "filter-chip", `${t("hsc.frontier.facts_tab")} (${facts.length})`);
+    fBtn.type = "button";
+    fBtn.setAttribute("aria-pressed", state.hscFrontierTab === "facts" ? "true" : "false");
+    fBtn.addEventListener("click", () => { state.hscFrontierTab = "facts"; renderHscFrontierPanel(hostEl, opts); });
+    const lBtn = makePrivacyEl("button", "filter-chip", `${t("hsc.frontier.leases_tab")} (${leases.length})`);
+    lBtn.type = "button";
+    lBtn.setAttribute("aria-pressed", state.hscFrontierTab === "leases" ? "true" : "false");
+    lBtn.addEventListener("click", () => { state.hscFrontierTab = "leases"; renderHscFrontierPanel(hostEl, opts); });
+    tabs.appendChild(fBtn);
+    tabs.appendChild(lBtn);
+    head.appendChild(tabs);
+    panel.appendChild(head);
+
+    [state.hscCortexFactsError, state.hscCortexLeasesError, state.hscMergeTrainError].forEach((msg) => {
+      if (!msg) return;
+      const eb = makePrivacyEl("div", "hsc-error-banner", msg);
+      eb.setAttribute("role", "alert");
+      panel.appendChild(eb);
+    });
+
+    const base = getHyperscaleApiBase();
+    const canWrite = Boolean(RUNTIME && RUNTIME.writable && base);
+
+    // Compact Merge-Train Pipeline Strip
+    if (mt) {
+      const strip = makePrivacyEl("div", `hsc-train-strip${mt.paused ? " is-paused" : ""}`);
+      const left = makePrivacyEl("div", "hsc-item-meta");
+      left.appendChild(makePrivacyEl("strong", "", t("hsc.train.title")));
+      left.appendChild(makePrivacyEl("span", "pill pill-mono", t("hsc.train.summary", {
+        tier: String(mt.tier || "main"),
+        size: Number(mt.batch_size || 0),
+        cap: Number(mt.batch_cap || 0),
+        queue: Number(mt.queue_length || 0),
+        landed: Number(mt.landed_count || 0),
+        bounced: Number(mt.bounced_count || 0),
+      })));
+      strip.appendChild(left);
+      if (canWrite) {
+        const acts = makePrivacyEl("div", "hsc-item-actions");
+        const pauseToggle = makePrivacyEl("button", "btn btn-sm", mt.paused ? t("hsc.train.resume_btn") : t("hsc.train.pause_btn"));
+        pauseToggle.type = "button";
+        pauseToggle.addEventListener("click", async () => {
+          const action = mt.paused ? "resume" : "pause";
+          const conf = await _hscOpenConfirmDialog({ title: pauseToggle.textContent, summary: `${mt.tier} (epoch ${mt.epoch})` });
+          if (!conf) return;
+          const res = await _hscPostJson(`${base}/merge-train/control`, {
+            action,
+            expected_epoch: Number(mt.epoch || 0),
+            reason: conf.reason,
+          });
+          if (res && res.status === 409) {
+            showToast(t("hsc.triage.cas_conflict"), "warn");
+            await loadHscFrontierData(true);
+          } else if (res && res.ok) {
+            showToast(t("hsc.triage.action_done"), "ok");
+            await loadHscFrontierData(true);
+          } else {
+            showToast(t("hsc.triage.action_failed", { error: String((res && res.data && (res.data.message || res.data.error)) || res.status || "error") }), "error");
+          }
+        });
+        const capInp = makePrivacyEl("input");
+        capInp.type = "number";
+        capInp.min = "1";
+        capInp.max = "32";
+        capInp.value = String(mt.batch_cap || 8);
+        capInp.style.width = "58px";
+        capInp.setAttribute("aria-label", t("hsc.train.cap_label"));
+        const capBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.train.cap_label"));
+        capBtn.type = "button";
+        capBtn.addEventListener("click", async () => {
+          const res = await _hscPostJson(`${base}/merge-train/control`, {
+            action: "set_batch_cap",
+            expected_epoch: Number(mt.epoch || 0),
+            batch_cap: Number(capInp.value),
+          });
+          if (res && res.status === 409) {
+            showToast(t("hsc.triage.cas_conflict"), "warn");
+            await loadHscFrontierData(true);
+          } else if (res && res.ok) {
+            showToast(t("hsc.triage.action_done"), "ok");
+            await loadHscFrontierData(true);
+          }
+        });
+        acts.appendChild(capInp);
+        acts.appendChild(capBtn);
+        acts.appendChild(pauseToggle);
+        strip.appendChild(acts);
+      }
+      panel.appendChild(strip);
+
+      const bounced = Array.isArray(mt.bounced) ? mt.bounced : [];
+      if (bounced.length && canWrite) {
+        bounced.slice(0, 5).forEach((br) => {
+          const brRow = makePrivacyEl("div", "hsc-item-row is-dead-end");
+          const brTop = makePrivacyEl("div", "hsc-item-top");
+          brTop.appendChild(makePrivacyEl("span", "pill pill-mono", String(br.branch || "")));
+          const brActs = makePrivacyEl("div", "hsc-item-actions");
+          [
+            { act: "retry_branch", label: t("hsc.train.retry_btn") },
+            { act: "skip_branch", label: t("hsc.train.skip_btn") },
+          ].forEach((bd) => {
+            const b = makePrivacyEl("button", "btn btn-sm", bd.label);
+            b.type = "button";
+            b.addEventListener("click", async () => {
+              const res = await _hscPostJson(`${base}/merge-train/control`, {
+                action: bd.act,
+                branch: String(br.branch || ""),
+                expected_epoch: Number(mt.epoch || 0),
+              });
+              if (res && res.ok) await loadHscFrontierData(true);
+              else if (res && res.status === 409) { showToast(t("hsc.triage.cas_conflict"), "warn"); await loadHscFrontierData(true); }
+            });
+            brActs.appendChild(b);
+          });
+          brTop.appendChild(brActs);
+          brRow.appendChild(brTop);
+          panel.appendChild(brRow);
+        });
+      }
+    }
+
+    if (state.hscFrontierTab === "facts") {
+      if (!facts.length) {
+        panel.appendChild(makePrivacyEl("div", "empty-state", t("hsc.frontier.empty_facts")));
+      } else {
+        const fBar = makePrivacyEl("div", "hsc-channel-bar");
+        ["all", "PROVED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT"].forEach((fk) => {
+          const fb = makePrivacyEl("button", "filter-chip", fk === "all" ? t("common.all") : fk);
+          fb.type = "button";
+          fb.setAttribute("aria-pressed", state.hscFrontierFactFilter === fk ? "true" : "false");
+          fb.addEventListener("click", () => { state.hscFrontierFactFilter = fk; renderHscFrontierPanel(hostEl, opts); });
+          fBar.appendChild(fb);
+        });
+        panel.appendChild(fBar);
+
+        const shownFacts = facts.filter((f) => state.hscFrontierFactFilter === "all" || String(f.fact_type || "").toUpperCase() === state.hscFrontierFactFilter);
+        shownFacts.slice(0, 25).forEach((f) => {
+          const ftype = String(f.fact_type || "").toUpperCase();
+          const cls = ftype === "PROVED" ? "is-proved" : ftype === "DEAD_END" ? "is-dead-end" : ftype === "NEEDED_LEMMA" ? "is-lemma" : ftype === "STRATEGY_PIVOT" ? "is-pivot" : "";
+          const row = makePrivacyEl("div", `hsc-item-row ${cls}`);
+          const top = makePrivacyEl("div", "hsc-item-top");
+          const meta = makePrivacyEl("div", "hsc-item-meta");
+          meta.appendChild(makePrivacyEl("span", "pill pill-mono", ftype || "FACT"));
+          if (f.fact_id) meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(f.fact_id)));
+          if (f.receipt_sha) meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(f.receipt_sha).slice(0, 10)));
+          top.appendChild(meta);
+          if (canWrite && ftype === "DEAD_END" && !f.invalidated) {
+            const invBtn = makePrivacyEl("button", "btn btn-sm btn-danger", t("hsc.frontier.invalidate_btn"));
+            invBtn.type = "button";
+            invBtn.addEventListener("click", async () => {
+              const conf = await _hscOpenConfirmDialog({ title: t("hsc.frontier.invalidate_btn"), summary: String(f.fact_id || "") });
+              if (!conf) return;
+              const res = await _hscPostJson(`${base}/cortex/dead-end/invalidate`, { fact_id: String(f.fact_id || ""), reason: conf.reason });
+              if (res && res.ok) { showToast(t("hsc.triage.action_done"), "ok"); await loadHscFrontierData(true); }
+            });
+            top.appendChild(invBtn);
+          }
+          row.appendChild(top);
+          row.appendChild(makePrivacyEl("div", "hsc-item-body", String(f.summary || f.statement || f.symbol || f.fact_id || "")));
+          panel.appendChild(row);
+        });
+      }
+    } else if (!leases.length) {
+      panel.appendChild(makePrivacyEl("div", "empty-state", t("hsc.frontier.empty_leases")));
+    } else {
+      const grid = makePrivacyEl("div", "hsc-race-grid");
+      leases.slice(0, 30).forEach((ls) => {
+        const row = makePrivacyEl("div", `hsc-item-row${String(ls.approach || "").startsWith("race:") ? " is-pivot" : ""}`);
+        const top = makePrivacyEl("div", "hsc-item-top");
+        const meta = makePrivacyEl("div", "hsc-item-meta");
+        meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(ls.lease_key || "")));
+        if (ls.approach) meta.appendChild(makePrivacyEl("span", "pill pill-claimed", String(ls.approach)));
+        if (ls.status) meta.appendChild(makePrivacyEl("span", "pill", String(ls.status)));
+        top.appendChild(meta);
+        if (canWrite) {
+          const recBtn = makePrivacyEl("button", "btn btn-sm btn-danger", t("hsc.frontier.reclaim_btn"));
+          recBtn.type = "button";
+          recBtn.addEventListener("click", async () => {
+            const conf = await _hscOpenConfirmDialog({ title: t("hsc.frontier.reclaim_btn"), summary: String(ls.lease_key || "") });
+            if (!conf) return;
+            const res = await _hscPostJson(`${base}/cortex/lease/reclaim`, {
+              lease_key: String(ls.lease_key || ""),
+              expected_epoch: Number(ls.claim_epoch != null ? ls.claim_epoch : (ls.epoch || 0)),
+              reason: conf.reason,
+            });
+            if (res && res.status === 409) { showToast(t("hsc.triage.cas_conflict"), "warn"); await loadHscFrontierData(true); }
+            else if (res && res.ok) { showToast(t("hsc.triage.action_done"), "ok"); await loadHscFrontierData(true); }
+          });
+          top.appendChild(recBtn);
+        }
+        row.appendChild(top);
+        if (ls.holder || ls.agent) {
+          row.appendChild(makePrivacyEl("div", "hsc-strip-sub", String(ls.holder || ls.agent)));
+        }
+        grid.appendChild(row);
+      });
+      panel.appendChild(grid);
+    }
+
+    hostEl.appendChild(panel);
+  }
+
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
+      HSC_HYPERSCALE_THRESHOLD,
+      HSC_VIRTUAL_WINDOW_SIZE,
+      HSC_BOARD_RING_BUFFER_MAX,
+      HSC_MACRO_MAX_NODES,
+      HSC_MICRO_MAX_NODES,
+      getHyperscaleApiBase,
+      shouldAutoActivateHyperscaleKanban,
+      computeVirtualWindowSlice,
+      computeKanbanHierarchyRollups,
+      applyRingBuffer,
+      computeSemanticZoomGraph,
+      renderHscOperatorTriageStrip,
+      renderHscFrontierPanel,
+      renderHscVirtualizedKanbanHierarchy,
+      renderHscBoardDigestAndChannels,
+      renderHscSemanticZoomGraphPanel,
       resolveTrustTier,
       isPathWithinRepoRoot,
       safeCursorFileUri,
