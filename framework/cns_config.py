@@ -3766,7 +3766,7 @@ def load_reclaim_config(cfg: dict[str, Any] | None) -> dict[str, Any]:
     }
     if not isinstance(cfg, dict):
         return defaults
-    if isinstance(cfg.get("storage"), dict) and str(cfg["storage"].get("mode") or "").strip() == "git_indexed":
+    if isinstance(cfg.get("storage"), dict) and str(cfg["storage"].get("mode") or "").strip() in ("git_indexed", "federated_refs"):
         defaults["auto_reclaim_enabled"] = True
     raw = cfg.get("reclaim")
     if not isinstance(raw, dict) or not raw:
@@ -3802,7 +3802,7 @@ def load_reclaim_config(cfg: dict[str, Any] | None) -> dict[str, Any]:
     out = dict(defaults)
     if "auto_reclaim_enabled" in raw and raw["auto_reclaim_enabled"] is not None:
         out["auto_reclaim_enabled"] = bool(raw["auto_reclaim_enabled"])
-    elif isinstance(cfg.get("storage"), dict) and str(cfg["storage"].get("mode") or "").strip() == "git_indexed":
+    elif isinstance(cfg.get("storage"), dict) and str(cfg["storage"].get("mode") or "").strip() in ("git_indexed", "federated_refs"):
         out["auto_reclaim_enabled"] = True
     if "idle_timeout_minutes" in raw:
         out["idle_timeout_minutes"] = _pos_int(raw["idle_timeout_minutes"], 60)
@@ -3989,6 +3989,7 @@ def load_orchestrator_config(cfg: dict[str, Any] | None) -> dict[str, Any]:
         escalation_target = "human"
 
     depth_raw = raw.get("max_escalation_depth", 3)
+    explicit_max_depth = "max_escalation_depth" in raw and raw.get("max_escalation_depth") is not None
     try:
         max_depth = max(1, int(depth_raw)) if depth_raw is not None and not isinstance(depth_raw, bool) else 3
     except (TypeError, ValueError):
@@ -4029,6 +4030,7 @@ def load_orchestrator_config(cfg: dict[str, Any] | None) -> dict[str, Any]:
         "parent_channel": str(raw.get("parent_channel") or "").strip() or None,
         "parent_agent_id": str(raw.get("parent_agent_id") or "").strip() or None,
         "max_escalation_depth": max_depth,
+        "explicit_max_escalation_depth": explicit_max_depth,
         "root_human_handle": str(raw.get("root_human_handle") or "").strip() or None,
         "default_ceiling": str(raw.get("default_ceiling") or "").strip().lower() or None,
         "authority_matrix": dict(raw.get("authority_matrix") or {}) if isinstance(raw.get("authority_matrix"), dict) else {},
@@ -7458,7 +7460,7 @@ def validate_leases_config(cfg: dict[str, Any] | None) -> list[str]:
     return errors
 
 
-VALID_STORAGE_MODES: tuple[str, ...] = ("git_plain", "git_indexed")
+VALID_STORAGE_MODES: tuple[str, ...] = ("git_plain", "git_indexed", "federated_refs")
 VALID_FSYNC_MODES: tuple[str, ...] = ("strict", "batch", "checkpoint")
 
 DEFAULT_LEASE_TTL_SECONDS: int = 1800
@@ -7575,7 +7577,7 @@ def validate_storage_config(cfg: Any) -> list[str]:
 def load_leases_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Parse optional ``leases:`` block with Tier-aware ``auto_reclaim_enabled`` default."""
     storage_mode = load_storage_config(cfg).get("mode", "git_plain")
-    tier_default_reclaim = storage_mode == "git_indexed"
+    tier_default_reclaim = storage_mode in ("git_indexed", "federated_refs")
     defaults: dict[str, Any] = {
         "remote_enabled": False,
         "require_remote_lease": False,

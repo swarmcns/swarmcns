@@ -388,11 +388,25 @@ def _save_state_unlocked(root: Path, tier: str, state: dict[str, Any]) -> None:
         state["history"] = state["history"][-200:]
     if isinstance(state.get("landed"), list) and len(state["landed"]) > 500:
         state["landed"] = state["landed"][-500:]
+    backing_scope = cns_storage.SCOPE_PUBLIC
+    for bucket in ("queue", "landed", "bounced", "skipped"):
+        entries = state.get(bucket)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            sc = str(entry.get("scope_id") or cns_storage.SCOPE_PUBLIC).strip()
+            if sc != cns_storage.SCOPE_PUBLIC:
+                backing_scope = cns_storage.SCOPE_LOCAL_PRIVATE
+                break
+        if backing_scope != cns_storage.SCOPE_PUBLIC:
+            break
     cns_board._spi_write_json(
         root,
         _state_path(root, tier),
         state,
-        scope_id=cns_storage.SCOPE_PUBLIC,
+        scope_id=backing_scope,
         indent=2,
     )
 
@@ -577,6 +591,7 @@ def enqueue_branch(
     verify_receipt_sha: str = "",
     scope_id: str | None = None,
     expected_sha: str | None = None,
+    owns_paths: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Enqueue a verified task branch into the speculative merge train queue."""
     eff_tier = _validate_tier(tier)
@@ -597,27 +612,73 @@ def enqueue_branch(
         if raw_scope
         else _resolve_entry_scope(root, {"epic": epic, "card_id": card_id})
     )
+    clean_receipt = str(verify_receipt_sha or "").strip()
+    clean_owns: list[str] | None = (
+        [str(p).strip() for p in owns_paths if str(p).strip()]
+        if owns_paths is not None
+        else None
+    )
     entry: dict[str, Any] = {
         "branch": safe_branch,
         "commit_oid": commit_oid,
         "card_id": str(card_id or "").strip(),
         "epic": str(epic or "").strip(),
         "agent": str(agent or "").strip(),
-        "verify_receipt_sha": str(verify_receipt_sha or "").strip(),
+        "verify_receipt_sha": clean_receipt,
         "scope_id": eff_scope,
         "enqueued_at": _utc_now_iso(),
         "retries": 0,
     }
+    if clean_owns is not None:
+        entry["owns_paths"] = clean_owns
 
     with cns_board._flock_path(_lock_path(root, eff_tier)):
         state = _load_state_unlocked(root, eff_tier)
         existing = [q for q in state["queue"] if q.get("branch") == safe_branch]
         if existing:
+            target = existing[0]
+            changed = False
+            if target.get("commit_oid") != commit_oid:
+                target["commit_oid"] = commit_oid
+                changed = True
+            if clean_receipt and target.get("verify_receipt_sha") != clean_receipt:
+                target["verify_receipt_sha"] = clean_receipt
+                changed = True
+            if clean_owns is not None and target.get("owns_paths") != clean_owns:
+                target["owns_paths"] = clean_owns
+                changed = True
+            merged_scope = (
+                _stricter_scope(str(target.get("scope_id") or "").strip() or None, eff_scope)
+                or eff_scope
+            )
+            if target.get("scope_id") != merged_scope:
+                target["scope_id"] = merged_scope
+                changed = True
+            if card_id and target.get("card_id") != str(card_id).strip():
+                target["card_id"] = str(card_id).strip()
+                changed = True
+            if epic and target.get("epic") != str(epic).strip():
+                target["epic"] = str(epic).strip()
+                changed = True
+            if agent and target.get("agent") != str(agent).strip():
+                target["agent"] = str(agent).strip()
+                changed = True
+            if changed:
+                target["refreshed_at"] = _utc_now_iso()
+                state["epoch"] += 1
+                _save_state_unlocked(root, eff_tier, state)
+                return {
+                    "ok": True,
+                    "status": "refreshed",
+                    "tier": eff_tier,
+                    "entry": dict(target),
+                    "epoch": state["epoch"],
+                }
             return {
                 "ok": True,
                 "status": "already_queued",
                 "tier": eff_tier,
-                "entry": existing[0],
+                "entry": dict(target),
                 "epoch": state["epoch"],
             }
         state["queue"].append(entry)
@@ -1212,6 +1273,7 @@ def promote_branch_to_tier(
     agent: str = "",
     verify_receipt_sha: str = "",
     scope_id: str | None = None,
+    owns_paths: Sequence[str] | None = None,
     verify_tree_fn: Callable[[Path, str, list[dict[str, Any]]], Any] | None = None,
     max_batch_size: int | None = None,
     audit_outside_conflict: bool = True,
@@ -1228,6 +1290,7 @@ def promote_branch_to_tier(
         agent=agent,
         verify_receipt_sha=verify_receipt_sha,
         scope_id=scope_id,
+        owns_paths=owns_paths,
     )
     run_res = run_merge_train(
         repo_root,

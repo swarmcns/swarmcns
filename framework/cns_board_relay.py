@@ -19,6 +19,7 @@ Implements ``cns_board.BoardTransport`` / ``cns_board.BoardTransportSPI``:
 
 from __future__ import annotations
 
+from collections import deque
 import hashlib
 import json
 import os
@@ -46,6 +47,8 @@ BOARD_BLOB_NAME = "board.json"
 DEFAULT_MAX_UNACKED_CRITICAL_PER_AGENT = 10
 DEFAULT_CAS_RETRIES = 6
 DEFAULT_GIT_TIMEOUT_S = 30.0
+MAX_DISPATCH_DEDUP_IDS = 2048
+MAX_OVERFLOW_HISTORY = 500
 CRITICAL_KINDS: frozenset[str] = frozenset({"directive", "escalation"})
 _SAFE_POD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _HEX_OID_RE = re.compile(r"^[0-9a-f]{40,64}$")
@@ -192,6 +195,36 @@ def _merge_dedup_messages(
 # ---------------------------------------------------------------------------
 
 
+def _message_dedup_key(message: Mapping[str, Any]) -> str:
+    mid = str(message.get("id") or "").strip()
+    if mid:
+        return f"id:{mid}"
+    return "sha:" + hashlib.sha256(
+        json.dumps(dict(message), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:24]
+
+
+class _BoundedDedupRing:
+    """Bounded FIFO set of recently dispatched message keys (max ``maxlen``)."""
+
+    def __init__(self, maxlen: int = MAX_DISPATCH_DEDUP_IDS) -> None:
+        self._maxlen = max(1, int(maxlen))
+        self._order: deque[str] = deque()
+        self._seen: set[str] = set()
+
+    def contains(self, key: str) -> bool:
+        return key in self._seen
+
+    def add(self, key: str) -> None:
+        if key in self._seen:
+            return
+        if len(self._order) >= self._maxlen:
+            oldest = self._order.popleft()
+            self._seen.discard(oldest)
+        self._order.append(key)
+        self._seen.add(key)
+
+
 class GitRefBoardTransport(cns_board.BoardTransport):
     """Git-ref CAS ``BoardTransport`` over ``refs/cns/board/pods/*`` and ``channels/*``."""
 
@@ -214,6 +247,7 @@ class GitRefBoardTransport(cns_board.BoardTransport):
                 or DEFAULT_MAX_UNACKED_CRITICAL_PER_AGENT
             ),
         )
+        self._dispatched_ids = _BoundedDedupRing(MAX_DISPATCH_DEDUP_IDS)
 
     def _read_ref(self, ref_name: str) -> tuple[str | None, dict[str, Any] | None]:
         rev = _run_git(
@@ -296,7 +330,7 @@ class GitRefBoardTransport(cns_board.BoardTransport):
             if ok:
                 return None
             time.sleep(min(0.02 * (2 ** attempt), 0.2) * (0.5 + random.random() * 0.5))
-        return None
+        raise RuntimeError("GitRefBoardTransport CAS retry budget exhausted")
 
     def on_message_posted(self, message: dict[str, Any]) -> None:
         if not isinstance(message, dict):
@@ -307,6 +341,9 @@ class GitRefBoardTransport(cns_board.BoardTransport):
 
     def on_channel_message_posted(self, channel: str, message: dict[str, Any]) -> None:
         if not isinstance(message, dict) or not _is_public_safe_record(message):
+            return None
+        dedup_key = _message_dedup_key(message)
+        if self._dispatched_ids.contains(dedup_key):
             return None
         clean_ch = str(channel or "global").strip() or "global"
         ref_name = _channel_ref(clean_ch)
@@ -340,9 +377,10 @@ class GitRefBoardTransport(cns_board.BoardTransport):
             payload["updated_at"] = time.time()
             ok, _err = self._write_ref_cas(ref_name, payload, old_oid)
             if ok:
+                self._dispatched_ids.add(dedup_key)
                 return None
             time.sleep(min(0.02 * (2 ** attempt), 0.2) * (0.5 + random.random() * 0.5))
-        return None
+        raise RuntimeError("GitRefBoardTransport CAS retry budget exhausted")
 
     def _list_refs(self, prefix: str) -> list[str]:
         proc = _run_git(
@@ -475,7 +513,22 @@ class HttpBoardRelayTransport(cns_board.BoardTransport):
         )
         self._allow_non_public = bool(cfg.get("allow_non_public", False))
         self._sent_per_sender_critical: dict[str, int] = {}
+        self._dispatched_ids = _BoundedDedupRing(MAX_DISPATCH_DEDUP_IDS)
         self.last_overflow: list[dict[str, Any]] = []
+
+    def reset_sender_critical_quota(self, sender: str | None = None) -> None:
+        """Reset unacked-critical quota counters for one sender or all senders."""
+        if sender is None:
+            self._sent_per_sender_critical.clear()
+        else:
+            self._sent_per_sender_critical.pop(str(sender).strip(), None)
+
+    def _record_overflow(self, items: Sequence[dict[str, Any]]) -> None:
+        if not items:
+            return
+        self.last_overflow.extend(items)
+        if len(self.last_overflow) > MAX_OVERFLOW_HISTORY:
+            self.last_overflow = self.last_overflow[-MAX_OVERFLOW_HISTORY:]
 
     @property
     def base_url(self) -> str:
@@ -525,24 +578,32 @@ class HttpBoardRelayTransport(cns_board.BoardTransport):
     def on_channel_message_posted(self, channel: str, message: dict[str, Any]) -> None:
         if not isinstance(message, dict) or not self._allowed_record(message):
             return None
+        dedup_key = _message_dedup_key(message)
+        if self._dispatched_ids.contains(dedup_key):
+            return None
         clean_ch = str(channel or "global").strip() or "global"
         msg = dict(message)
         msg.setdefault("channel", clean_ch)
         is_overflow = False
+        quota_sender: str | None = None
         if _is_pinned_critical(msg) and not _is_unconditional_pinner(msg):
             sender = str(msg.get("from") or msg.get("sender") or msg.get("agent") or "unknown").strip() or "unknown"
             count = self._sent_per_sender_critical.get(sender, 0)
             if count >= self._max_unacked_critical:
                 msg["overflow_reason"] = "priority_quota_exceeded"
                 is_overflow = True
-                self.last_overflow.append(dict(msg))
             else:
-                self._sent_per_sender_critical[sender] = count + 1
+                quota_sender = sender
         self._request(
             "POST",
             "v1/board/messages",
             {"channel": clean_ch, "message": msg, "overflow": is_overflow},
         )
+        self._dispatched_ids.add(dedup_key)
+        if is_overflow:
+            self._record_overflow([dict(msg)])
+        elif quota_sender is not None:
+            self._sent_per_sender_critical[quota_sender] = self._sent_per_sender_critical.get(quota_sender, 0) + 1
         return None
 
     def pull_remote(self) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
@@ -561,7 +622,7 @@ class HttpBoardRelayTransport(cns_board.BoardTransport):
             filtered, max_unacked_per_agent=self._max_unacked_critical
         )
         if overflow:
-            self.last_overflow.extend(overflow)
+            self._record_overflow(overflow)
         return presence, active
 
     def pull_channel_remote(self, channel: str, *, since_seq: int = 0) -> list[dict[str, Any]]:
@@ -582,7 +643,7 @@ class HttpBoardRelayTransport(cns_board.BoardTransport):
             filtered, max_unacked_per_agent=self._max_unacked_critical
         )
         if overflow:
-            self.last_overflow.extend(overflow)
+            self._record_overflow(overflow)
         return active
 
 
@@ -594,4 +655,6 @@ __all__ = [
     "GitRefBoardTransport",
     "HttpBoardRelayTransport",
     "HttpTransportFn",
+    "MAX_DISPATCH_DEDUP_IDS",
+    "MAX_OVERFLOW_HISTORY",
 ]

@@ -558,24 +558,150 @@ def _effective_pod_control(
     return {"effective_state": "active", "throttle_factor": 1.0, "source_scope": "none"}
 
 
+def _norm_scope_fail_closed(raw_scope: Any) -> str:
+    sc = str(raw_scope or cns_storage.SCOPE_PUBLIC).strip()
+    if not cns_storage.is_valid_scope_id(sc):
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    return sc
+
+
+def _normalize_control_entry(
+    raw: Mapping[str, Any] | None,
+    *,
+    force_kill_switch: bool = False,
+) -> dict[str, Any]:
+    """Emit normalized booleans alongside string state for UI/API schema consistency."""
+    out = dict(raw) if isinstance(raw, Mapping) else {}
+    raw_state = str(out.get("state") or "active").strip().lower()
+    if raw_state not in ("active", "paused", "throttled", "killed"):
+        raw_state = "active"
+    ks = bool(force_kill_switch or out.get("kill_switch") is True or raw_state == "killed")
+    eff_state = "killed" if force_kill_switch else raw_state
+    paused = bool(ks or eff_state == "paused")
+    throttled = bool(not paused and eff_state == "throttled")
+    if paused:
+        tf = 0.0
+    elif throttled:
+        raw_tf = out.get("throttle_factor")
+        tf = float(raw_tf) if isinstance(raw_tf, (int, float)) and not isinstance(raw_tf, bool) else 1.0
+    else:
+        tf = 1.0
+    out["state"] = eff_state
+    out["paused"] = paused
+    out["kill_switch"] = ks
+    out["throttled"] = throttled
+    out["throttle_factor"] = tf
+    return out
+
+
+def _compute_visibility_sets(
+    pods_map: Mapping[str, Any],
+    viewer: cns_storage.ViewerContext | None,
+) -> tuple[set[str], set[str], set[str]]:
+    hidden_pod_ids: set[str] = set()
+    visible_domains: set[str] = set()
+    hidden_domains: set[str] = set()
+    for pid, rec in pods_map.items():
+        if not isinstance(rec, Mapping):
+            continue
+        rec_scope = _norm_scope_fail_closed(rec.get("scope_id"))
+        dom = str(rec.get("domain") or "default")
+        if viewer is not None and not viewer.can_see(rec_scope):
+            hidden_pod_ids.add(str(pid))
+            hidden_domains.add(dom)
+        else:
+            visible_domains.add(dom)
+    return hidden_pod_ids, visible_domains, hidden_domains
+
+
+def _filter_control_view(
+    control_doc: Mapping[str, Any],
+    *,
+    hidden_pod_ids: set[str],
+    hidden_domains: set[str],
+    viewer: cns_storage.ViewerContext | None,
+    audit_limit: int = 50,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    ks_active = bool(control_doc.get("kill_switch_active"))
+    raw_global = control_doc.get("global") if isinstance(control_doc.get("global"), Mapping) else {}
+    g_raw_state = str(raw_global.get("state") or "active").strip().lower()
+    g_norm = _normalize_control_entry(raw_global, force_kill_switch=ks_active)
+    g_norm["kill_switch"] = ks_active
+    g_norm["paused"] = bool(ks_active or g_raw_state == "paused")
+    if not ks_active and g_raw_state not in ("paused", "killed", "throttled"):
+        g_norm["state"] = "active"
+        g_norm["throttled"] = False
+        g_norm["throttle_factor"] = 1.0
+
+    ctrl_pods = control_doc.get("pods") if isinstance(control_doc.get("pods"), Mapping) else {}
+    ctrl_domains = control_doc.get("domains") if isinstance(control_doc.get("domains"), Mapping) else {}
+    visible_ctrl_pods = {
+        str(k): _normalize_control_entry(v)
+        for k, v in ctrl_pods.items()
+        if isinstance(v, Mapping)
+        and str(k) not in hidden_pod_ids
+        and (viewer is None or viewer.can_see(_norm_scope_fail_closed(v.get("scope_id"))))
+    }
+    visible_ctrl_domains = {
+        str(k): _normalize_control_entry(v)
+        for k, v in ctrl_domains.items()
+        if isinstance(v, Mapping)
+        and (
+            viewer is None
+            or (
+                str(k) not in hidden_domains
+                and viewer.can_see(_norm_scope_fail_closed(v.get("scope_id")))
+            )
+        )
+    }
+    visible_audit = [
+        dict(entry)
+        for entry in (control_doc.get("audit_trail") or [])
+        if isinstance(entry, Mapping)
+        and (
+            viewer is None
+            or (
+                str(entry.get("target_id") or "") not in hidden_pod_ids
+                and not (
+                    str(entry.get("scope") or "") == "domain"
+                    and str(entry.get("target_id") or "") in hidden_domains
+                )
+                and viewer.can_see(_norm_scope_fail_closed(entry.get("scope_id")))
+            )
+        )
+    ]
+    if audit_limit > 0:
+        visible_audit = visible_audit[-audit_limit:]
+    return g_norm, visible_ctrl_domains, visible_ctrl_pods, visible_audit
+
+
 def register_pod_heartbeat(
     repo_root: Path | str,
     *,
     pod_id: str,
     domain: str = "default",
-    active_agents: int = 0,
-    max_agents_hint: int = 200,
+    active_agents: int | None = None,
+    max_agents_hint: int | None = None,
     cortex_sync_lag_s: float = 0.0,
     mirror_health: Mapping[str, Any] | None = None,
     status: str = "healthy",
     scope_id: str = "public",
 ) -> dict[str, Any]:
-    """Register or refresh a pod heartbeat in ``.cns-board/fleet/pods.json`` (zero artificial caps)."""
+    """Register or refresh a pod heartbeat in ``.cns-board/fleet/pods.json`` (zero artificial caps).
+
+    When ``active_agents``, ``max_agents_hint``, or ``mirror_health`` is ``None``
+    for an already-registered pod, the prior recorded value is preserved instead
+    of clobbering telemetry.
+    """
     safe_pod = _validate_safe_token(pod_id, label="pod_id")
     safe_domain = _validate_safe_token(domain, label="domain")
-    if isinstance(active_agents, bool) or not isinstance(active_agents, int) or active_agents < 0:
+    if active_agents is not None and (
+        isinstance(active_agents, bool) or not isinstance(active_agents, int) or active_agents < 0
+    ):
         raise ValueError(f"active_agents must be a non-negative integer, got {active_agents!r}")
-    if isinstance(max_agents_hint, bool) or not isinstance(max_agents_hint, int) or max_agents_hint < 1:
+    if max_agents_hint is not None and (
+        isinstance(max_agents_hint, bool) or not isinstance(max_agents_hint, int) or max_agents_hint < 1
+    ):
         raise ValueError(f"max_agents_hint must be a positive integer, got {max_agents_hint!r}")
     if isinstance(cortex_sync_lag_s, bool) or float(cortex_sync_lag_s) < 0.0:
         raise ValueError(f"cortex_sync_lag_s must be >= 0.0, got {cortex_sync_lag_s!r}")
@@ -586,22 +712,57 @@ def register_pod_heartbeat(
 
     root = _resolve_root(repo_root)
     now_iso = _utc_now_iso()
-    record: dict[str, Any] = {
-        "pod_id": safe_pod,
-        "domain": safe_domain,
-        "active_agents": int(active_agents),
-        "max_agents_hint": int(max_agents_hint),
-        "cortex_sync_lag_s": float(cortex_sync_lag_s),
-        "mirror_health": dict(mirror_health) if isinstance(mirror_health, Mapping) else None,
-        "status": clean_status,
-        "scope_id": norm_scope,
-        "last_heartbeat_at": now_iso,
-        "heartbeat_epoch": time.time(),
-    }
+    now_epoch = time.time()
 
     with cns_board._flock_path(_fleet_lock_path(root)):
         doc = _load_json_doc(root, _pods_path(root), _default_pods_doc)
         pods = dict(doc.get("pods") or {})
+        existing = pods.get(safe_pod) if isinstance(pods.get(safe_pod), Mapping) else None
+
+        if active_agents is not None:
+            eff_active_agents = int(active_agents)
+        elif (
+            existing is not None
+            and isinstance(existing.get("active_agents"), int)
+            and not isinstance(existing.get("active_agents"), bool)
+            and int(existing["active_agents"]) >= 0
+        ):
+            eff_active_agents = int(existing["active_agents"])
+        else:
+            eff_active_agents = 0
+
+        if max_agents_hint is not None:
+            eff_max_agents_hint = int(max_agents_hint)
+        elif (
+            existing is not None
+            and isinstance(existing.get("max_agents_hint"), int)
+            and not isinstance(existing.get("max_agents_hint"), bool)
+            and int(existing["max_agents_hint"]) >= 1
+        ):
+            eff_max_agents_hint = int(existing["max_agents_hint"])
+        else:
+            eff_max_agents_hint = 200
+
+        if isinstance(mirror_health, Mapping):
+            eff_mirror_health: dict[str, Any] | None = dict(mirror_health)
+        elif existing is not None and isinstance(existing.get("mirror_health"), Mapping):
+            eff_mirror_health = dict(existing["mirror_health"])
+        else:
+            eff_mirror_health = None
+
+        record: dict[str, Any] = {
+            "pod_id": safe_pod,
+            "domain": safe_domain,
+            "active_agents": eff_active_agents,
+            "max_agents_hint": eff_max_agents_hint,
+            "cortex_sync_lag_s": float(cortex_sync_lag_s),
+            "mirror_health": eff_mirror_health,
+            "status": clean_status,
+            "scope_id": norm_scope,
+            "last_heartbeat_at": now_iso,
+            "heartbeat_epoch": now_epoch,
+            "last_heartbeat_epoch": now_epoch,
+        }
         pods[safe_pod] = record
         doc["pods"] = pods
         doc["updated_at"] = now_iso
@@ -631,21 +792,22 @@ def list_fleet_pods(
     enabled = bool(mode == "federated_refs" or len(raw_pods) > 0)
 
     visible_pods: list[dict[str, Any]] = []
-    hidden_pod_ids: set[str] = set()
-    visible_domains: set[str] = set()
+    hidden_pod_ids, _visible_domains, hidden_domains = _compute_visibility_sets(raw_pods, viewer)
     for pid, rec in sorted(raw_pods.items()):
         if not isinstance(rec, Mapping):
             continue
-        rec_scope = str(rec.get("scope_id") or cns_storage.SCOPE_PUBLIC).strip()
-        if not cns_storage.is_valid_scope_id(rec_scope):
-            rec_scope = cns_storage.SCOPE_LOCAL_PRIVATE
-        if viewer is not None and not viewer.can_see(rec_scope):
-            hidden_pod_ids.add(str(pid))
+        if str(pid) in hidden_pod_ids:
             continue
+        rec_scope = _norm_scope_fail_closed(rec.get("scope_id"))
         dom = str(rec.get("domain") or "default")
-        visible_domains.add(dom)
         eff_ctrl = _effective_pod_control(str(pid), dom, control_doc)
         merged = dict(rec)
+        hb_ep = merged.get("last_heartbeat_epoch")
+        if hb_ep is None:
+            hb_ep = merged.get("heartbeat_epoch")
+        if hb_ep is not None:
+            merged["heartbeat_epoch"] = hb_ep
+            merged["last_heartbeat_epoch"] = hb_ep
         merged["scope_id"] = rec_scope
         merged["effective_state"] = eff_ctrl["effective_state"]
         merged["throttle_factor"] = eff_ctrl["throttle_factor"]
@@ -660,40 +822,21 @@ def list_fleet_pods(
         if isinstance(p.get("mirror_health"), Mapping) and p["mirror_health"].get("healthy") is False
     )
 
-    # Filter control map so non-visible pod IDs/audit entries never leak under PRIV-06.
-    ctrl_pods = control_doc.get("pods") if isinstance(control_doc.get("pods"), Mapping) else {}
-    ctrl_domains = control_doc.get("domains") if isinstance(control_doc.get("domains"), Mapping) else {}
-    visible_ctrl_pods = {
-        k: dict(v)
-        for k, v in ctrl_pods.items()
-        if isinstance(v, Mapping) and str(k) not in hidden_pod_ids and (
-            viewer is None or viewer.can_see(str(v.get("scope_id") or cns_storage.SCOPE_PUBLIC))
-        )
-    }
-    visible_ctrl_domains = {
-        k: dict(v)
-        for k, v in ctrl_domains.items()
-        if isinstance(v, Mapping) and (viewer is None or not hidden_pod_ids or str(k) in visible_domains)
-    }
-    visible_audit = [
-        dict(entry)
-        for entry in (control_doc.get("audit_trail") or [])
-        if isinstance(entry, Mapping) and (
-            viewer is None
-            or (
-                str(entry.get("target_id") or "") not in hidden_pod_ids
-                and viewer.can_see(str(entry.get("scope_id") or cns_storage.SCOPE_PUBLIC))
-            )
-        )
-    ]
+    g_norm, visible_ctrl_domains, visible_ctrl_pods, visible_audit = _filter_control_view(
+        control_doc,
+        hidden_pod_ids=hidden_pod_ids,
+        hidden_domains=hidden_domains,
+        viewer=viewer,
+        audit_limit=50,
+    )
 
     paused_scopes = 0
     if bool(control_doc.get("kill_switch_active")):
         paused_scopes += 1
-    elif isinstance(control_doc.get("global"), Mapping) and control_doc["global"].get("state") == "paused":
+    elif g_norm.get("state") in ("paused", "killed"):
         paused_scopes += 1
-    paused_scopes += sum(1 for v in visible_ctrl_domains.values() if v.get("state") == "paused")
-    paused_scopes += sum(1 for v in visible_ctrl_pods.values() if v.get("state") == "paused")
+    paused_scopes += sum(1 for v in visible_ctrl_domains.values() if v.get("state") in ("paused", "killed"))
+    paused_scopes += sum(1 for v in visible_ctrl_pods.values() if v.get("state") in ("paused", "killed"))
 
     return {
         "ok": True,
@@ -711,10 +854,10 @@ def list_fleet_pods(
             "epoch": int(control_doc.get("epoch") or 0),
             "kill_switch_active": bool(control_doc.get("kill_switch_active")),
             "kill_switch": control_doc.get("kill_switch"),
-            "global": dict(control_doc.get("global") or {"state": "active", "throttle_factor": 1.0}),
+            "global": g_norm,
             "domains": visible_ctrl_domains,
             "pods": visible_ctrl_pods,
-            "audit_trail": visible_audit[-50:],
+            "audit_trail": visible_audit,
             "updated_at": control_doc.get("updated_at"),
         },
     }
@@ -774,20 +917,42 @@ def control_fleet_pods(
     with cns_board._flock_path(_fleet_lock_path(root)):
         pods_doc = _load_json_doc(root, _pods_path(root), _default_pods_doc)
         pods_map = pods_doc.get("pods") if isinstance(pods_doc.get("pods"), Mapping) else {}
+        control_doc = _load_json_doc(root, _control_path(root), _default_control_doc)
         target_scope_id = cns_storage.SCOPE_PUBLIC
 
         if clean_scope == "pod":
             pod_rec = pods_map.get(clean_target)
+            ctrl_pods_existing = control_doc.get("pods") if isinstance(control_doc.get("pods"), Mapping) else {}
+            ctrl_pod_rec = ctrl_pods_existing.get(clean_target)
             if isinstance(pod_rec, Mapping):
-                target_scope_id = str(pod_rec.get("scope_id") or cns_storage.SCOPE_PUBLIC).strip()
-                if not cns_storage.is_valid_scope_id(target_scope_id):
-                    target_scope_id = cns_storage.SCOPE_LOCAL_PRIVATE
+                target_scope_id = _norm_scope_fail_closed(pod_rec.get("scope_id"))
+            elif isinstance(ctrl_pod_rec, Mapping):
+                target_scope_id = _norm_scope_fail_closed(ctrl_pod_rec.get("scope_id"))
             if viewer is not None and not viewer.can_see(target_scope_id):
                 raise PermissionError(
                     f"Viewer cannot control pod {clean_target!r} in scope {target_scope_id!r}"
                 )
+        elif clean_scope == "domain":
+            dom_scopes: list[str] = []
+            for rec in pods_map.values():
+                if not isinstance(rec, Mapping):
+                    continue
+                if str(rec.get("domain") or "default") == clean_target:
+                    dom_scopes.append(_norm_scope_fail_closed(rec.get("scope_id")))
+            ctrl_doms_existing = control_doc.get("domains") if isinstance(control_doc.get("domains"), Mapping) else {}
+            ctrl_dom_rec = ctrl_doms_existing.get(clean_target)
+            if isinstance(ctrl_dom_rec, Mapping):
+                dom_scopes.append(_norm_scope_fail_closed(ctrl_dom_rec.get("scope_id")))
+            for sc in dom_scopes:
+                if viewer is not None and not viewer.can_see(sc):
+                    raise PermissionError(
+                        f"Viewer cannot control domain {clean_target!r} containing scope {sc!r}"
+                    )
+            for sc in dom_scopes:
+                target_scope_id = (
+                    cns_merge_train._stricter_scope(target_scope_id, sc) or cns_storage.SCOPE_LOCAL_PRIVATE
+                )
 
-        control_doc = _load_json_doc(root, _control_path(root), _default_control_doc)
         now_iso = _utc_now_iso()
         new_epoch = int(control_doc.get("epoch") or 0) + 1
         control_doc["epoch"] = new_epoch
@@ -803,10 +968,23 @@ def control_fleet_pods(
                     "reason": str(reason or ""),
                     "confirm_token_sha256": hashlib.sha256(str(confirm_token).encode("utf-8")).hexdigest()[:16],
                 }
+                control_doc["global"] = {
+                    "state": "killed",
+                    "paused": True,
+                    "kill_switch": True,
+                    "throttled": False,
+                    "throttle_factor": 0.0,
+                    "updated_by": clean_actor,
+                    "updated_at": now_iso,
+                    "reason_code": clean_reason_code,
+                    "reason": str(reason or ""),
+                }
             else:
                 ks_entry: dict[str, Any] = {
                     "state": "killed",
+                    "paused": True,
                     "kill_switch": True,
+                    "throttled": False,
                     "throttle_factor": 0.0,
                     "updated_by": clean_actor,
                     "updated_at": now_iso,
@@ -831,10 +1009,28 @@ def control_fleet_pods(
                     "reason_code": clean_reason_code,
                     "reason": str(reason or ""),
                 }
+                cur_g = control_doc.get("global") if isinstance(control_doc.get("global"), Mapping) else {}
+                cur_g_state = str(cur_g.get("state") or "active").strip().lower()
+                if cur_g_state in ("paused", "killed") or bool(cur_g.get("kill_switch")) or bool(cur_g.get("paused")):
+                    control_doc["global"] = {
+                        "state": "active",
+                        "paused": False,
+                        "kill_switch": False,
+                        "throttled": False,
+                        "throttle_factor": 1.0,
+                        "updated_by": clean_actor,
+                        "updated_at": now_iso,
+                        "reason_code": clean_reason_code,
+                        "reason": str(reason or ""),
+                    }
+                else:
+                    control_doc["global"] = _normalize_control_entry(cur_g, force_kill_switch=False)
             else:
                 clr_entry: dict[str, Any] = {
                     "state": "active",
+                    "paused": False,
                     "kill_switch": False,
+                    "throttled": False,
                     "throttle_factor": 1.0,
                     "updated_by": clean_actor,
                     "updated_at": now_iso,
@@ -858,7 +1054,10 @@ def control_fleet_pods(
             }[clean_action]
             entry_payload: dict[str, Any] = {
                 "state": new_state,
-                "throttle_factor": eff_throttle if new_state == "throttled" else 1.0,
+                "paused": new_state == "paused",
+                "kill_switch": False,
+                "throttled": new_state == "throttled",
+                "throttle_factor": 0.0 if new_state == "paused" else (eff_throttle if new_state == "throttled" else 1.0),
                 "updated_by": clean_actor,
                 "updated_at": now_iso,
                 "reason_code": clean_reason_code,
@@ -894,15 +1093,22 @@ def control_fleet_pods(
             trail = trail[-DEFAULT_AUDIT_HISTORY_LIMIT:]
         control_doc["audit_trail"] = trail
 
-        backing_scope = (
-            cns_storage.SCOPE_LOCAL_PRIVATE
-            if any(
-                str(e.get("scope_id") or cns_storage.SCOPE_PUBLIC) != cns_storage.SCOPE_PUBLIC
-                for e in trail
-                if isinstance(e, Mapping)
-            )
-            else cns_storage.SCOPE_PUBLIC
+        has_non_public = any(
+            str(e.get("scope_id") or cns_storage.SCOPE_PUBLIC).strip() != cns_storage.SCOPE_PUBLIC
+            for e in trail
+            if isinstance(e, Mapping)
         )
+        if not has_non_public:
+            for section in ("domains", "pods"):
+                sec_map = control_doc.get(section)
+                if isinstance(sec_map, Mapping) and any(
+                    str(v.get("scope_id") or cns_storage.SCOPE_PUBLIC).strip() != cns_storage.SCOPE_PUBLIC
+                    for v in sec_map.values()
+                    if isinstance(v, Mapping)
+                ):
+                    has_non_public = True
+                    break
+        backing_scope = cns_storage.SCOPE_LOCAL_PRIVATE if has_non_public else cns_storage.SCOPE_PUBLIC
         cns_board._spi_write_json(
             root,
             _control_path(root),
@@ -910,6 +1116,15 @@ def control_fleet_pods(
             scope_id=backing_scope,
             indent=2,
         )
+
+    hidden_pod_ids, _visible_domains, hidden_domains = _compute_visibility_sets(pods_map, viewer)
+    g_norm, visible_ctrl_domains, visible_ctrl_pods, visible_audit = _filter_control_view(
+        control_doc,
+        hidden_pod_ids=hidden_pod_ids,
+        hidden_domains=hidden_domains,
+        viewer=viewer,
+        audit_limit=50,
+    )
 
     scoped_ks = bool(
         control_doc.get("kill_switch_active")
@@ -937,10 +1152,15 @@ def control_fleet_pods(
         )
     )
     eff_state_entry: dict[str, Any] = {
+        "state": (
+            "killed"
+            if scoped_ks
+            else ("paused" if eff_paused else ("throttled" if clean_action == "throttle" else "active"))
+        ),
         "paused": eff_paused,
         "kill_switch": scoped_ks,
-        "throttled": clean_action == "throttle",
-        "throttle_factor": eff_throttle if clean_action == "throttle" else 1.0,
+        "throttled": (not eff_paused and clean_action == "throttle"),
+        "throttle_factor": 0.0 if eff_paused else (eff_throttle if clean_action == "throttle" else 1.0),
         "updated_by": clean_actor,
         "updated_at": now_iso,
         "reason_code": clean_reason_code,
@@ -959,9 +1179,10 @@ def control_fleet_pods(
         "control": {
             "epoch": new_epoch,
             "kill_switch_active": bool(control_doc.get("kill_switch_active")),
-            "global": dict(control_doc.get("global") or {}),
-            "domains": dict(control_doc.get("domains") or {}),
-            "pods": dict(control_doc.get("pods") or {}),
+            "global": g_norm,
+            "domains": visible_ctrl_domains,
+            "pods": visible_ctrl_pods,
+            "audit_trail": visible_audit,
         },
     }
 

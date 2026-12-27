@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -49,6 +50,7 @@ LEASE_BLOB_NAME = "lease.json"
 MIN_LEASE_TTL_S = 60
 MAX_LEASE_TTL_S = 86_400
 DEFAULT_CAS_RETRIES = 6
+DEFAULT_CLOCK_SKEW_GRACE_S = 60
 DEFAULT_GIT_TIMEOUT_S = 30.0
 _ZERO_OID_SHA1 = "0" * 40
 _HEX_OID_RE = re.compile(r"^[0-9a-f]{40,64}$")
@@ -222,6 +224,23 @@ def _evaluate_fence(
 # ---------------------------------------------------------------------------
 
 
+def _extract_server_now_epoch(
+    body: Mapping[str, Any] | None,
+    rec_data: Mapping[str, Any] | None = None,
+) -> float | None:
+    """Extract a positive finite server-reported epoch timestamp when provided."""
+    for src in (body, rec_data):
+        if not isinstance(src, Mapping):
+            continue
+        for key in ("server_now_epoch", "now_epoch"):
+            val = src.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                fval = float(val)
+                if math.isfinite(fval) and fval > 0.0:
+                    return fval
+    return None
+
+
 class GitRefLeaseProvider:
     """Sharded Git-ref CAS :class:`cns_storage_leases.LeaseProvider` (zero artificial caps)."""
 
@@ -233,13 +252,17 @@ class GitRefLeaseProvider:
         git_bin: str | None = None,
         mount_id: str = cns_storage.DEFAULT_MOUNT,
         cas_retries: int = DEFAULT_CAS_RETRIES,
+        clock_skew_grace_s: int = DEFAULT_CLOCK_SKEW_GRACE_S,
     ) -> None:
         cns_storage.validate_mount_id(mount_id)
+        if isinstance(clock_skew_grace_s, bool) or not isinstance(clock_skew_grace_s, int) or clock_skew_grace_s < 0:
+            raise ValueError(f"clock_skew_grace_s must be a non-negative integer, got {clock_skew_grace_s!r}")
         self._mirror_path = Path(mirror_path).expanduser().resolve()
         self._repo_root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
         self._git_bin = git_bin
         self._mount_id = mount_id
         self._cas_retries = max(1, int(cas_retries))
+        self._clock_skew_grace_s = int(clock_skew_grace_s)
         self._caps = cns_storage_leases.LeaseCapabilities(
             supports_fencing_tokens=True,
             supports_ttl=True,
@@ -252,6 +275,15 @@ class GitRefLeaseProvider:
     @property
     def mirror_path(self) -> Path:
         return self._mirror_path
+
+    @property
+    def clock_skew_grace_s(self) -> int:
+        return self._clock_skew_grace_s
+
+    def _is_active_with_skew(self, rec: cns_storage_leases.LeaseRecord, now: float) -> bool:
+        if rec.status != "active" or rec.expires_at_epoch <= 0:
+            return False
+        return now < (rec.expires_at_epoch + float(self._clock_skew_grace_s))
 
     def capabilities(self) -> cns_storage_leases.LeaseCapabilities:
         return self._caps
@@ -266,19 +298,34 @@ class GitRefLeaseProvider:
             return None, None
         oid = rev_proc.stdout.decode("utf-8", errors="replace").strip()
         if not _HEX_OID_RE.match(oid):
-            return None, None
+            raise cns_storage_leases.LeaseError(
+                f"Corrupt lease ref {ref_name!r}: invalid commit OID {oid!r}",
+                code="corrupt_lease_blob",
+            )
         blob_proc = _run_git(
             self._mirror_path,
             ["show", f"{oid}:{LEASE_BLOB_NAME}"],
             git_bin=self._git_bin,
         )
         if blob_proc.returncode != 0:
-            return oid, None
+            err = blob_proc.stderr.decode("utf-8", errors="replace").strip()
+            raise cns_storage_leases.LeaseError(
+                f"Unreadable lease blob for {ref_name!r} at {oid}: {err or 'git show failed'}",
+                code="corrupt_lease_blob",
+            )
         try:
             parsed = json.loads(blob_proc.stdout.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            return oid, None
-        return oid, dict(parsed) if isinstance(parsed, dict) else None
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise cns_storage_leases.LeaseError(
+                f"Corrupt JSON lease blob for {ref_name!r} at {oid}: {exc}",
+                code="corrupt_lease_blob",
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise cns_storage_leases.LeaseError(
+                f"Corrupt lease blob for {ref_name!r} at {oid}: expected JSON object",
+                code="corrupt_lease_blob",
+            )
+        return oid, dict(parsed)
 
     def _write_ref_cas(
         self,
@@ -357,7 +404,7 @@ class GitRefLeaseProvider:
                 old_oid, payload = self._read_ref(ref_name)
                 now = time.time()
                 existing = _record_from_payload(res, payload, raw_ref=ref_name) if payload else None
-                if existing is not None and existing.is_active(now):
+                if existing is not None and self._is_active_with_skew(existing, now):
                     raise cns_storage_leases.LeaseConflictError(
                         f"Mutex {ref_name} held by {existing.holder}",
                         code="deny_active_lease_held",
@@ -460,7 +507,7 @@ class GitRefLeaseProvider:
                     code="deny_epoch_regression",
                 )
 
-            if existing is not None and existing.is_active(now):
+            if existing is not None and self._is_active_with_skew(existing, now):
                 raise cns_storage_leases.LeaseConflictError(
                     f"Lease {resource.uri} is actively held by {existing.holder!r}",
                     code="deny_active_lease_held",
@@ -504,46 +551,50 @@ class GitRefLeaseProvider:
         clean_holder = _validate_holder(holder)
         eff_ttl = _validate_ttl(ttl_s)
         ref_name = _lease_ref_for(resource)
-        old_oid, payload = self._read_ref(ref_name)
-        if payload is None or old_oid is None:
-            raise cns_storage_leases.LeaseConflictError(
-                f"Lease {resource.uri} does not exist",
-                code="deny_missing_lease",
+        last_err = ""
+        for attempt in range(self._cas_retries):
+            old_oid, payload = self._read_ref(ref_name)
+            if payload is None or old_oid is None:
+                raise cns_storage_leases.LeaseConflictError(
+                    f"Lease {resource.uri} does not exist",
+                    code="deny_missing_lease",
+                )
+            existing = _record_from_payload(resource, payload, raw_ref=ref_name)
+            now = time.time()
+            if existing.status == "revoked":
+                raise cns_storage_leases.LeaseConflictError(
+                    f"Lease {resource.uri} is revoked", code="deny_revoked_lease"
+                )
+            if not existing.is_active(now):
+                raise cns_storage_leases.LeaseConflictError(
+                    f"Lease {resource.uri} is expired or released", code="deny_invalid_or_expired_lease"
+                )
+            if existing.holder != clean_holder or int(existing.fencing_token) != int(fencing_token):
+                raise cns_storage_leases.LeaseConflictError(
+                    f"Lease {resource.uri} holder/token mismatch", code="deny_holder_or_token_mismatch"
+                )
+            rec = cns_storage_leases.LeaseRecord(
+                resource=resource,
+                holder=clean_holder,
+                fencing_token=existing.fencing_token,
+                status="active",
+                claim_epoch=existing.claim_epoch,
+                ttl_s=eff_ttl,
+                acquired_at_epoch=existing.acquired_at_epoch,
+                renewed_at_epoch=now,
+                expires_at_epoch=now + float(eff_ttl),
+                lease_id=existing.lease_id,
+                lock_kind="ttl_lease",
+                raw_ref=ref_name,
             )
-        existing = _record_from_payload(resource, payload, raw_ref=ref_name)
-        now = time.time()
-        if existing.status == "revoked":
-            raise cns_storage_leases.LeaseConflictError(
-                f"Lease {resource.uri} is revoked", code="deny_revoked_lease"
-            )
-        if not existing.is_active(now):
-            raise cns_storage_leases.LeaseConflictError(
-                f"Lease {resource.uri} is expired or released", code="deny_invalid_or_expired_lease"
-            )
-        if existing.holder != clean_holder or int(existing.fencing_token) != int(fencing_token):
-            raise cns_storage_leases.LeaseConflictError(
-                f"Lease {resource.uri} holder/token mismatch", code="deny_holder_or_token_mismatch"
-            )
-        rec = cns_storage_leases.LeaseRecord(
-            resource=resource,
-            holder=clean_holder,
-            fencing_token=existing.fencing_token,
-            status="active",
-            claim_epoch=existing.claim_epoch,
-            ttl_s=eff_ttl,
-            acquired_at_epoch=existing.acquired_at_epoch,
-            renewed_at_epoch=now,
-            expires_at_epoch=now + float(eff_ttl),
-            lease_id=existing.lease_id,
-            lock_kind="ttl_lease",
-            raw_ref=ref_name,
+            ok, _oid, err = self._write_ref_cas(ref_name, _record_to_payload(rec), old_oid)
+            if ok:
+                return rec
+            last_err = err
+            time.sleep(min(0.02 * (2 ** attempt), 0.2) * (0.5 + random.random() * 0.5))
+        raise cns_storage_leases.LeaseConflictError(
+            f"CAS conflict renewing lease {resource.uri}: {last_err}", code="deny_cas_conflict"
         )
-        ok, _oid, err = self._write_ref_cas(ref_name, _record_to_payload(rec), old_oid)
-        if not ok:
-            raise cns_storage_leases.LeaseConflictError(
-                f"CAS conflict renewing lease {resource.uri}: {err}", code="deny_cas_conflict"
-            )
-        return rec
 
     def release(
         self,
@@ -554,42 +605,46 @@ class GitRefLeaseProvider:
     ) -> cns_storage_leases.LeaseRecord:
         clean_holder = _validate_holder(holder)
         ref_name = _lease_ref_for(resource)
-        old_oid, payload = self._read_ref(ref_name)
-        if payload is None or old_oid is None:
-            raise cns_storage_leases.LeaseConflictError(
-                f"Lease {resource.uri} does not exist", code="deny_missing_lease"
+        last_err = ""
+        for attempt in range(self._cas_retries):
+            old_oid, payload = self._read_ref(ref_name)
+            if payload is None or old_oid is None:
+                raise cns_storage_leases.LeaseConflictError(
+                    f"Lease {resource.uri} does not exist", code="deny_missing_lease"
+                )
+            existing = _record_from_payload(resource, payload, raw_ref=ref_name)
+            if existing.status != "active":
+                raise cns_storage_leases.LeaseConflictError(
+                    f"Lease {resource.uri} is not active (status={existing.status})",
+                    code="deny_invalid_or_expired_lease",
+                )
+            if existing.holder != clean_holder or int(existing.fencing_token) != int(fencing_token):
+                raise cns_storage_leases.LeaseConflictError(
+                    f"Lease {resource.uri} holder/token mismatch", code="deny_holder_or_token_mismatch"
+                )
+            now = time.time()
+            rec = cns_storage_leases.LeaseRecord(
+                resource=resource,
+                holder=clean_holder,
+                fencing_token=existing.fencing_token,
+                status="released",
+                claim_epoch=existing.claim_epoch,
+                ttl_s=existing.ttl_s,
+                acquired_at_epoch=existing.acquired_at_epoch,
+                renewed_at_epoch=now,
+                expires_at_epoch=now,
+                lease_id=existing.lease_id,
+                lock_kind="ttl_lease",
+                raw_ref=ref_name,
             )
-        existing = _record_from_payload(resource, payload, raw_ref=ref_name)
-        if existing.status != "active":
-            raise cns_storage_leases.LeaseConflictError(
-                f"Lease {resource.uri} is not active (status={existing.status})",
-                code="deny_invalid_or_expired_lease",
-            )
-        if existing.holder != clean_holder or int(existing.fencing_token) != int(fencing_token):
-            raise cns_storage_leases.LeaseConflictError(
-                f"Lease {resource.uri} holder/token mismatch", code="deny_holder_or_token_mismatch"
-            )
-        now = time.time()
-        rec = cns_storage_leases.LeaseRecord(
-            resource=resource,
-            holder=clean_holder,
-            fencing_token=existing.fencing_token,
-            status="released",
-            claim_epoch=existing.claim_epoch,
-            ttl_s=existing.ttl_s,
-            acquired_at_epoch=existing.acquired_at_epoch,
-            renewed_at_epoch=now,
-            expires_at_epoch=now,
-            lease_id=existing.lease_id,
-            lock_kind="ttl_lease",
-            raw_ref=ref_name,
+            ok, _oid, err = self._write_ref_cas(ref_name, _record_to_payload(rec), old_oid)
+            if ok:
+                return rec
+            last_err = err
+            time.sleep(min(0.02 * (2 ** attempt), 0.2) * (0.5 + random.random() * 0.5))
+        raise cns_storage_leases.LeaseConflictError(
+            f"CAS conflict releasing lease {resource.uri}: {last_err}", code="deny_cas_conflict"
         )
-        ok, _oid, err = self._write_ref_cas(ref_name, _record_to_payload(rec), old_oid)
-        if not ok:
-            raise cns_storage_leases.LeaseConflictError(
-                f"CAS conflict releasing lease {resource.uri}: {err}", code="deny_cas_conflict"
-            )
-        return rec
 
     def inspect(self, resource: cns_storage.ObjRef) -> cns_storage_leases.LeaseRecord | None:
         ref_name = _lease_ref_for(resource)
@@ -622,35 +677,39 @@ class GitRefLeaseProvider:
             raise cns_storage_leases.LeaseError("actor must not be empty", code="invalid_actor")
 
         ref_name = _lease_ref_for(resource)
-        old_oid, payload = self._read_ref(ref_name)
-        if payload is None or old_oid is None:
-            raise cns_storage_leases.LeaseConflictError(
-                f"Lease {resource.uri} does not exist", code="deny_missing_lease"
+        last_err = ""
+        for attempt in range(self._cas_retries):
+            old_oid, payload = self._read_ref(ref_name)
+            if payload is None or old_oid is None:
+                raise cns_storage_leases.LeaseConflictError(
+                    f"Lease {resource.uri} does not exist", code="deny_missing_lease"
+                )
+            existing = _record_from_payload(resource, payload, raw_ref=ref_name)
+            now = time.time()
+            rec = cns_storage_leases.LeaseRecord(
+                resource=resource,
+                holder=existing.holder,
+                fencing_token=existing.fencing_token + 1,
+                status="revoked",
+                claim_epoch=existing.claim_epoch,
+                ttl_s=existing.ttl_s,
+                acquired_at_epoch=existing.acquired_at_epoch,
+                renewed_at_epoch=now,
+                expires_at_epoch=now,
+                lease_id=existing.lease_id,
+                revoked_by=clean_actor,
+                revoke_reason=clean_reason,
+                lock_kind="ttl_lease",
+                raw_ref=ref_name,
             )
-        existing = _record_from_payload(resource, payload, raw_ref=ref_name)
-        now = time.time()
-        rec = cns_storage_leases.LeaseRecord(
-            resource=resource,
-            holder=existing.holder,
-            fencing_token=existing.fencing_token + 1,
-            status="revoked",
-            claim_epoch=existing.claim_epoch,
-            ttl_s=existing.ttl_s,
-            acquired_at_epoch=existing.acquired_at_epoch,
-            renewed_at_epoch=now,
-            expires_at_epoch=now,
-            lease_id=existing.lease_id,
-            revoked_by=clean_actor,
-            revoke_reason=clean_reason,
-            lock_kind="ttl_lease",
-            raw_ref=ref_name,
+            ok, _oid, err = self._write_ref_cas(ref_name, _record_to_payload(rec), old_oid)
+            if ok:
+                return rec
+            last_err = err
+            time.sleep(min(0.02 * (2 ** attempt), 0.2) * (0.5 + random.random() * 0.5))
+        raise cns_storage_leases.LeaseConflictError(
+            f"CAS conflict revoking lease {resource.uri}: {last_err}", code="deny_cas_conflict"
         )
-        ok, _oid, err = self._write_ref_cas(ref_name, _record_to_payload(rec), old_oid)
-        if not ok:
-            raise cns_storage_leases.LeaseConflictError(
-                f"CAS conflict revoking lease {resource.uri}: {err}", code="deny_cas_conflict"
-            )
-        return rec
 
     def fence_check(
         self,
@@ -935,13 +994,72 @@ class HttpLeaseProvider:
         fencing_token: int,
         claim_epoch: int | None = None,
     ) -> cns_storage_leases.FenceVerdict:
-        rec = self.inspect(resource)
+        # Prefer server-authoritative /v1/leases/fence or server_now_epoch from /v1/leases/inspect.
+        status, body = self._request(
+            "POST",
+            "v1/leases/fence",
+            {
+                "resource_uri": resource.uri,
+                "holder": str(holder or "").strip(),
+                "fencing_token": int(fencing_token),
+                "claim_epoch": claim_epoch,
+            },
+        )
+        if status == 200 and isinstance(body, Mapping):
+            rec_data = body.get("lease") if isinstance(body.get("lease"), Mapping) else None
+            rec = _record_from_payload(resource, rec_data) if rec_data and rec_data.get("holder") else None
+            if isinstance(body.get("allowed"), bool):
+                return cns_storage_leases.FenceVerdict(
+                    allowed=bool(body["allowed"]),
+                    code=str(body.get("code") or ("allow_write" if body["allowed"] else "deny_fence")),
+                    reason=str(body.get("reason") or ""),
+                    resource=resource,
+                    holder=holder,
+                    fencing_token=int(fencing_token),
+                    current_token=rec.fencing_token if rec is not None else body.get("current_token"),
+                    claim_epoch=claim_epoch,
+                    lease=rec,
+                )
+            server_now = _extract_server_now_epoch(body, rec_data)
+            if rec is not None or server_now is not None:
+                return _evaluate_fence(
+                    resource,
+                    rec,
+                    holder=holder,
+                    fencing_token=fencing_token,
+                    claim_epoch=claim_epoch,
+                    now_epoch=server_now,
+                )
+        elif status not in (404, 405, 501):
+            self._handle_error(status, body, "fence")
+
+        q = urllib.parse.urlencode({"resource_uri": resource.uri})
+        istatus, ibody = self._request("GET", f"v1/leases/inspect?{q}", None)
+        if istatus == 404 or (isinstance(ibody, Mapping) and ibody.get("exists") is False):
+            return _evaluate_fence(
+                resource,
+                None,
+                holder=holder,
+                fencing_token=fencing_token,
+                claim_epoch=claim_epoch,
+                now_epoch=_extract_server_now_epoch(ibody if isinstance(ibody, Mapping) else None),
+            )
+        if istatus != 200:
+            self._handle_error(istatus, ibody, "inspect")
+        rec_data = ibody.get("lease") if isinstance(ibody.get("lease"), Mapping) else ibody
+        rec = (
+            _record_from_payload(resource, rec_data)
+            if isinstance(rec_data, Mapping) and rec_data.get("holder")
+            else None
+        )
+        server_now = _extract_server_now_epoch(ibody, rec_data if isinstance(rec_data, Mapping) else None)
         return _evaluate_fence(
             resource,
             rec,
             holder=holder,
             fencing_token=fencing_token,
             claim_epoch=claim_epoch,
+            now_epoch=server_now,
         )
 
 
@@ -1014,6 +1132,7 @@ def load_lease_provider(
 
 __all__ = [
     "DEFAULT_CAS_RETRIES",
+    "DEFAULT_CLOCK_SKEW_GRACE_S",
     "GitRefLeaseProvider",
     "HttpLeaseProvider",
     "HttpTransportFn",

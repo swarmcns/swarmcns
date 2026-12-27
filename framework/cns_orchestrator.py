@@ -755,20 +755,41 @@ def _effective_policy_impl(
         )
 
     # 2. Max escalation depth monotonic meet (smaller = stricter)
-    m_depth = _pos_int(master_raw.get("max_escalation_depth"), 3) if "max_escalation_depth" in master_raw else 3
-    p_depth = _pos_int(parent_raw.get("max_escalation_depth"), m_depth) if "max_escalation_depth" in parent_raw else m_depth
-    parent_depth_cap = min(m_depth, p_depth)
-    proj_depth = _pos_int(proj_orch.get("max_escalation_depth"), parent_depth_cap)
-    effective_depth = min(parent_depth_cap, proj_depth)
-    if proj_depth > parent_depth_cap:
-        clamps.append(
-            {
-                "field": "max_escalation_depth",
-                "requested": proj_depth,
-                "effective": effective_depth,
-                "reason": f"Clamped to Master/Parent max_escalation_depth={parent_depth_cap}",
-            }
-        )
+    m_explicit = "max_escalation_depth" in master_raw and master_raw.get("max_escalation_depth") is not None
+    if parent_meta is not None:
+        p_explicit = bool(parent_raw.get("max_escalation_depth_explicit"))
+    else:
+        p_explicit = "max_escalation_depth" in parent_raw and parent_raw.get("max_escalation_depth") is not None
+    m_depth = _pos_int(master_raw.get("max_escalation_depth"), 3) if m_explicit else None
+    p_depth = _pos_int(parent_raw.get("max_escalation_depth"), 3) if p_explicit else None
+    explicit_caps = [d for d in (m_depth, p_depth) if d is not None]
+    if explicit_caps:
+        parent_depth_cap = min(explicit_caps)
+        proj_depth = _pos_int(proj_orch.get("max_escalation_depth"), parent_depth_cap)
+        effective_depth = min(parent_depth_cap, proj_depth)
+        if proj_depth > parent_depth_cap:
+            clamps.append(
+                {
+                    "field": "max_escalation_depth",
+                    "requested": proj_depth,
+                    "effective": effective_depth,
+                    "reason": f"Clamped to Master/Parent max_escalation_depth={parent_depth_cap}",
+                }
+            )
+    else:
+        # Neither Master nor Parent explicitly sets max_escalation_depth:
+        # permit opt-in project depth up to 4 (5-tier S5-01 topology); default remains 3.
+        proj_depth = _pos_int(proj_orch.get("max_escalation_depth"), 3)
+        effective_depth = min(4, proj_depth)
+        if proj_depth > 4:
+            clamps.append(
+                {
+                    "field": "max_escalation_depth",
+                    "requested": proj_depth,
+                    "effective": effective_depth,
+                    "reason": "Clamped to default max_escalation_depth=4",
+                }
+            )
 
     # 3. Authority matrix monotonic meet
     matrix: dict[str, str] = dict(DEFAULT_AUTHORITY_MATRIX)
@@ -1206,6 +1227,7 @@ def _effective_policy_impl(
         "parent_channel": proj_orch.get("parent_channel"),
         "parent_agent_id": proj_orch.get("parent_agent_id"),
         "max_escalation_depth": effective_depth,
+        "max_escalation_depth_explicit": bool(explicit_caps or proj_orch.get("explicit_max_escalation_depth")),
         "root_human_handle": root_human,
         "authority_matrix": matrix,
         "circuit_breaker": cb,
