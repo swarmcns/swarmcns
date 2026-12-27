@@ -8,18 +8,18 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
+| S1 | 1 | 0 | 0 | 1 | 0 | 0 | 0 | 2 |
 | S2 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | S3 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | S4 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **9** | **0** | **0** | **0** | **0** | **0** | **0** | **9** |
+| **Total** | **8** | **0** | **0** | **1** | **0** | **0** | **0** | **9** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
 | 067_000_LNS_MASTER_ORCHESTRATION | 067_000_LNS_MASTER_ORCHESTRATION: 0 of 1 done | — | — | S4-01 |
-| 067_001_LNS_SOLUTION_FRONTIER_AND_EPISTEMIC_PROTOCOL | 067_001_LNS_SOLUTION_FRONTIER_AND_EPISTEMIC_PROTOCOL: 0 of 2 done | — | — | S1-01, S1-02 |
+| 067_001_LNS_SOLUTION_FRONTIER_AND_EPISTEMIC_PROTOCOL | 067_001_LNS_SOLUTION_FRONTIER_AND_EPISTEMIC_PROTOCOL: 1 of 2 done | — | — | S1-01, S1-02 |
 | 067_002_LNS_MISSION_LENSES_AND_PLUGIN_RENDERER_UX | 067_002_LNS_MISSION_LENSES_AND_PLUGIN_RENDERER_UX: 0 of 5 done | — | — | S2-01, S2-02, S2-03, S3-01, S3-02 |
 | 067_003_LNS_HUB_MISSION_LENSES_AND_WIDGET_SYNC | 067_003_LNS_HUB_MISSION_LENSES_AND_WIDGET_SYNC: 0 of 1 done | — | — | S3-03 |
 
@@ -29,7 +29,7 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Unified Solution Frontier Engine, Adapters & Automatic Gap Ledger | todo | — | — | — | — | — |
+| [S1-01](../work/S1-01.md) | Unified Solution Frontier Engine, Adapters & Automatic Gap Ledger | done | — | — | — | — | — |
 | [S1-02](../work/S1-02.md) | 4-Tier Epistemic Verification Marks & Read-Only Frontier MCP Tool | todo | — | — | — | — | S1-01 |
 
 ### S2

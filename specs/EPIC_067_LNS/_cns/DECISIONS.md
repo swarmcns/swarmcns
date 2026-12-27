@@ -33,3 +33,16 @@ Open questions for a person are not entries here: put them on the card they bloc
 - **standing:** true
 - **reviewed_by_owner:** yes
 - **source:** Project Owner chat directive (2026-12-27 02:14 ET) and `067_003_LNS_HUB_MISSION_LENSES_AND_WIDGET_SYNC.md`.
+
+## D-20261227-02 — Add lightweight delivery fallback adapter and frontier_mode for epic-building swarms
+
+- **date/time (ET):** 2026-12-27 11:19
+- **by:** Project Owner
+- **decision:** Add a 5th read-only `delivery` fallback adapter and explicit `frontier_mode` (`problem_solving` vs. `delivery`) plus `auto_show_mission_tab` boolean in `framework/cns_frontier.py`. On pure epic-building repos (no `lean`/`theory`/`experiments`/custom frontier stream), project verified card delivery, active races, rewinds, and stuck items onto the frontier while setting `auto_show_mission_tab: false` so local `cns ui` stays uncluttered by default (no duplicate of Overview/Progress Map) while CLI, `/api/frontier`, and Hub `open_build`/`bug_hunt`/`catalyst` views show real verified-delivery telemetry instead of zero nodes.
+- **verbatim:** "Yeah, add that, please. Steer it in."
+- **rationale:** Prevents empty zero-node frontier strips on Hub engineering swarms (`open_build`, `bug_hunt`, `catalyst`) without adding unnecessary Mission-tab clutter to local plain-engineering dashboards.
+- **supersedes:** []
+- **amends:** []
+- **standing:** false
+- **reviewed_by_owner:** yes
+- **source:** Project Owner chat directive (2026-12-27 11:19 ET) and `067_001_LNS_SOLUTION_FRONTIER_AND_EPISTEMIC_PROTOCOL.md`.

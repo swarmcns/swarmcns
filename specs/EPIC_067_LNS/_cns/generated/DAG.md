@@ -8,7 +8,8 @@
 
 #### Stream (no stream)
 
-- [S1-01](../work/S1-01.md) — Unified Solution Frontier Engine, Adapters & Automatic Gap Ledger
+- [S1-02](../work/S1-02.md) — 4-Tier Epistemic Verification Marks & Read-Only Frontier MCP Tool
+- [S2-01](../work/S2-01.md) — Dashboard View Plugin Renderer (Declarative JSON + Sandboxed Iframe) & Lean 4 #101
 
 ## In progress
 
@@ -24,7 +25,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-7 cards: S1-01 (todo) → S1-02 (todo) → S2-02 (todo) → S3-01 (todo) → S3-02 (todo) → S3-03 (todo) → S4-01 (todo)
+6 cards: S1-02 (todo) → S2-02 (todo) → S3-01 (todo) → S3-02 (todo) → S3-03 (todo) → S4-01 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -35,7 +36,6 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S1 [S1]
-    S1_01["S1-01 · Unified Solution Frontier Engine, Adapters & Automatic Gap…"]:::todo
     S1_02["S1-02 · 4-Tier Epistemic Verification Marks & Read-Only Frontier MC…"]:::todo
   end
   subgraph stage_S2 [S2]
@@ -51,8 +51,6 @@ graph TD
   subgraph stage_S4 [S4]
     S4_01["S4-01 · EPIC 067 Cross-Seam Audit, Cold @verifier Sign-Off & Releas…"]:::todo
   end
-  S1_01 --> S1_02
-  S1_01 --> S2_01
   S1_02 --> S2_02
   S2_01 --> S2_02
   S2_01 --> S2_03
