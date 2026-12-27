@@ -35,6 +35,7 @@ import os
 from pathlib import Path
 import re
 from typing import Any, Iterable, Mapping, Sequence
+from urllib.parse import urlsplit
 
 if __package__:
     from . import cns_board
@@ -147,6 +148,90 @@ MAX_NEGATIVE_MEMORY_ITEMS: int = 8
 _LENS_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _SAFE_NODE_ID_MAX_CHARS: int = 240
 _SAFE_CARD_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+# Hub Tier-1 Declarative Mission Lens Export contract (cns.hub.lens.v1)
+HUB_LENS_SCHEMA_VERSION: str = "cns.hub.lens.v1"
+HUB_LENS_MAX_BYTES: int = 512 * 1024
+HUB_LENS_MIN_BYTES: int = 512
+HUB_LENS_KINDS: tuple[str, ...] = (
+    "lean-proof",
+    "experiments-search",
+    "reasoning-dialectic",
+    "frontier",
+    "custom-declarative",
+)
+HUB_LENS_BLOCK_TYPES: tuple[str, ...] = (
+    "kpi_strip",
+    "frontier_sparkline",
+    "depth_histogram",
+    "solution_tree",
+    "trajectory_plot",
+    "epistemic_feed",
+    "gap_ledger",
+    "key_value_table",
+)
+HUB_LENS_HEADLINE_METRICS: tuple[str, ...] = (
+    "lemmas_proved",
+    "best_metric",
+    "resolved_questions",
+    "solved_count",
+    "cards_done",
+    "acceptance_rate",
+)
+HUB_LENS_FRONTIER_MODES: tuple[str, ...] = ("problem_solving", "delivery")
+HUB_LENS_TRAJECTORY_STATUSES: tuple[str, ...] = (
+    "keep",
+    "beam_keep",
+    "discard",
+    "backtracked",
+    "solved",
+    "testing",
+    "ready",
+    "stuck",
+    "blocked",
+)
+HUB_LENS_FEED_ACTS: tuple[str, ...] = (
+    "question",
+    "finding",
+    "lemma",
+    "refutation",
+    "synthesis",
+    "stuck",
+    "plan",
+    "answer",
+    "decision",
+    "claim",
+)
+HUB_LENS_FEED_STANCES: tuple[str, ...] = ("supports", "disputes")
+HUB_LENS_DEFAULT_MAX_NODES: int = 240
+HUB_LENS_DEFAULT_MAX_EDGES: int = 600
+HUB_LENS_DEFAULT_MAX_GAPS: int = 50
+HUB_LENS_DEFAULT_MAX_FEED: int = 80
+HUB_LENS_DEFAULT_MAX_TRAJECTORY: int = 200
+HUB_LENS_MAX_URL_CHARS: int = 512
+HUB_LENS_MANIFEST_MAX_BYTES: int = 16 * 1024
+
+_HTML_SCRIPT_STYLE_RE = re.compile(
+    r"<\s*(script|style)\b[^>]*>.*?</\s*\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_TAG_RE = re.compile(r"<[^>]*>")
+_HTML_UNCLOSED_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:script|style|iframe|object|embed|svg|img|link|meta|base|form|input|button|a|div|span|body|html)\b[^>\n]*",
+    re.IGNORECASE,
+)
+_DANGEROUS_SCHEME_RE = re.compile(r"\b(?:javascript|vbscript|data)\s*:", re.IGNORECASE)
+_INLINE_HANDLER_RE = re.compile(r"\bon[a-z]{2,24}\s*=", re.IGNORECASE)
+_FORBIDDEN_HUB_MARKUP_RE = re.compile(
+    r"(<\s*/?\s*(?:script|style|iframe|object|embed|svg|img)\b|\b(?:javascript|vbscript)\s*:|\bon[a-z]{2,24}\s*=)",
+    re.IGNORECASE,
+)
+_BIDI_CONTROL_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+_FORBIDDEN_HUB_EXPORT_KEYS: frozenset[str] = frozenset(
+    {"scope_id", "visible_scopes", "viewer_clearance_hash", "control_arms"}
+)
 
 
 class FrontierError(RuntimeError):
@@ -2863,3 +2948,955 @@ def frontier_disk_signature(repo_root: Path | str, *, lens_id: str | None = None
         except OSError:
             pass
     return "|".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Hub Tier-1 Declarative Mission Lens Export (cns.hub.lens.v1)
+# ---------------------------------------------------------------------------
+
+
+def _sanitize_hub_text(raw: Any, *, max_chars: int = MAX_ERROR_SIGNATURE_CHARS) -> str:
+    """Sanitize untrusted text for public Hub JSON: strip ANSI, BiDi, control, HTML/scripts."""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    text = str(raw)
+    try:
+        text = cns_security.sanitize_untrusted_text(text)
+    except Exception:  # noqa: BLE001
+        text = "".join(ch for ch in text if ch >= " " or ch in "\n\t")
+    text = _BIDI_CONTROL_RE.sub("", text)
+    text = _HTML_SCRIPT_STYLE_RE.sub("", text)
+    text = _HTML_TAG_RE.sub("", text)
+    text = _HTML_UNCLOSED_TAG_RE.sub("", text)
+    text = _DANGEROUS_SCHEME_RE.sub("", text)
+    text = _INLINE_HANDLER_RE.sub("", text)
+    text = " ".join(text.split())
+    if max_chars > 0 and len(text) > max_chars:
+        return text[: max(0, max_chars - 1)].rstrip() + "\u2026"
+    return text
+
+
+def _sanitize_hub_url(raw: Any) -> str:
+    """Allow strictly safe URLs matching cns-lens-widget.js ``safeUrl()`` (no creds, no JS/data)."""
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s or len(s) > HUB_LENS_MAX_URL_CHARS:
+        return ""
+    if _BIDI_CONTROL_RE.search(s) or "\r" in s or "\n" in s or "\t" in s:
+        return ""
+    if s.startswith(("#", "/")):
+        if s.startswith("//"):
+            return ""
+        return s
+    if s.startswith(("./", "../")):
+        return s
+    parsed = urlsplit(s)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return ""
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        return ""
+    return s
+
+
+def _safe_rel_path(raw: Any) -> str:
+    """Return a clean repo-relative path or ``""`` if absolute or containing traversal."""
+    s = _sanitize_hub_text(raw, max_chars=180).replace("\\", "/")
+    if not s or s.startswith("/") or ":" in s.split("/", 1)[0]:
+        return ""
+    parts = [p for p in s.split("/") if p]
+    if any(p == ".." for p in parts):
+        return ""
+    return "/".join(parts)
+
+
+def _json_byte_size(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _load_hub_lens_manifest_hints(root: Path) -> dict[str, str]:
+    """Read optional ``lens:`` hints from ``cns/hub.yaml`` (strictly read-only, fail-soft)."""
+    manifest_path = root / "cns" / "hub.yaml"
+    raw = cns_board._spi_read_text(root, manifest_path, max_bytes=HUB_LENS_MANIFEST_MAX_BYTES)
+    if not raw:
+        return {}
+    try:
+        if __package__:
+            from . import cns_hub
+        else:  # pragma: no cover
+            import cns_hub  # type: ignore[no-redef]
+        parsed, _schema_errs, _bidi_errs = cns_hub.parse_hub_manifest_text(raw)
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+    lens_cfg = parsed.get("lens")
+    if not isinstance(lens_cfg, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    raw_default = str(lens_cfg.get("default") or "").strip().lower()
+    if raw_default == "frontier":
+        out["default"] = "delivery"
+    elif raw_default and _LENS_ID_RE.fullmatch(raw_default) and ".." not in raw_default:
+        out["default"] = raw_default
+    raw_metric = str(lens_cfg.get("headline_metric") or "").strip().lower()
+    if raw_metric in HUB_LENS_HEADLINE_METRICS:
+        out["headline_metric"] = raw_metric
+    raw_label = _sanitize_hub_text(lens_cfg.get("headline_label") or "", max_chars=80)
+    if raw_label:
+        out["headline_label"] = raw_label
+    return out
+
+
+def _hub_lens_kind_for(lens_id: str) -> str:
+    if lens_id == "delivery":
+        return "frontier"
+    if lens_id in SPECIALIZED_LENS_IDS:
+        return lens_id
+    return "custom-declarative"
+
+
+def _hub_headline_defaults(lens_kind: str) -> tuple[str, str]:
+    if lens_kind == "lean-proof":
+        return ("lemmas_proved", "Kernel-Verified Lemmas")
+    if lens_kind == "experiments-search":
+        return ("best_metric", "Best Frontier Metric")
+    if lens_kind == "reasoning-dialectic":
+        return ("resolved_questions", "Resolved Questions")
+    if lens_kind == "frontier":
+        return ("cards_done", "Verified Cards Done")
+    return ("solved_count", "Solved Nodes")
+
+
+def _extract_safe_node_href(node: Mapping[str, Any]) -> str:
+    meta = node.get("meta")
+    if isinstance(meta, Mapping):
+        return _sanitize_hub_url(meta.get("href") or meta.get("url") or "")
+    return ""
+
+
+def _build_depth_histogram_bins(nodes: Sequence[Mapping[str, Any]]) -> list[dict[str, int]]:
+    by_depth: dict[int, dict[str, int]] = {}
+    for node in nodes:
+        d = max(0, int(node.get("depth") or 0))
+        bucket = by_depth.get(d)
+        if bucket is None:
+            bucket = {"depth": d}
+            for st in FRONTIER_STATES:
+                bucket[st] = 0
+            by_depth[d] = bucket
+        st_key = normalize_state(node.get("state"))
+        bucket[st_key] += 1
+    return [by_depth[d] for d in sorted(by_depth)]
+
+
+def _build_cumulative_sparkline(buckets: Sequence[Mapping[str, Any]]) -> list[int]:
+    if not buckets:
+        return []
+    out: list[int] = []
+    running = 0
+    for b in buckets:
+        running += int(b.get("solved") or 0)
+        out.append(running)
+    return out
+
+
+def _coerce_finite_float(raw: Any) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val != val or val in (float("inf"), float("-inf")):
+        return None
+    return val
+
+
+def _build_trajectory_block(nodes: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    ordered = sorted(
+        nodes,
+        key=lambda n: (
+            int((n.get("metric") or {}).get("wave") or n.get("depth") or 0)
+            if isinstance(n.get("metric"), Mapping)
+            and isinstance((n.get("metric") or {}).get("wave"), int)
+            and not isinstance((n.get("metric") or {}).get("wave"), bool)
+            else int(n.get("depth") or 0),
+            str(n.get("updated_at") or ""),
+            int(n.get("seq") or 0),
+            str(n.get("node_id") or ""),
+        ),
+    )
+    points: list[dict[str, Any]] = []
+    baseline_val: float | None = None
+    lower_is_better = True
+    for n in ordered:
+        metric = n.get("metric") if isinstance(n.get("metric"), Mapping) else None
+        meta = n.get("meta") if isinstance(n.get("meta"), Mapping) else None
+        cand_raw = None
+        if metric is not None:
+            cand_raw = metric.get("candidate_value")
+            if baseline_val is None:
+                baseline_val = _coerce_finite_float(metric.get("baseline_value"))
+            mdir = str(metric.get("metric_direction") or "").strip().lower()
+            if mdir in ("max", "higher", "up"):
+                lower_is_better = False
+        elif meta is not None:
+            cand_raw = meta.get("metric_value")
+            if baseline_val is None:
+                baseline_val = _coerce_finite_float(meta.get("baseline_value"))
+        val = _coerce_finite_float(cand_raw)
+        if val is None:
+            continue
+        raw_kd = str((metric or {}).get("keep_decision") or "").strip().lower()
+        if raw_kd in HUB_LENS_TRAJECTORY_STATUSES:
+            status = raw_kd
+        else:
+            st = normalize_state(n.get("state"))
+            status = st if st in HUB_LENS_TRAJECTORY_STATUSES else "keep"
+        pt: dict[str, Any] = {
+            "label": _sanitize_hub_text(n.get("title") or n.get("node_id"), max_chars=80),
+            "value": round(val, 6),
+            "status": status,
+            "epistemic_mark": normalize_epistemic_mark(n.get("epistemic_mark")),
+        }
+        href = _extract_safe_node_href(n)
+        if href:
+            pt["href"] = href
+        points.append(pt)
+    if not points:
+        return None
+    block: dict[str, Any] = {
+        "type": "trajectory_plot",
+        "title": "Optimization Trajectory",
+        "lower_is_better": lower_is_better,
+        "points": points[:HUB_LENS_DEFAULT_MAX_TRAJECTORY],
+    }
+    if baseline_val is not None:
+        block["baseline"] = round(baseline_val, 6)
+    return block
+
+
+def _build_epistemic_feed_block(
+    nodes: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    inbound_counts: dict[str, int] = defaultdict(int)
+    visible_ids = {str(n.get("node_id") or "") for n in nodes}
+    for n in nodes:
+        for rel in n.get("relations") or ():
+            tgt = str(rel.get("target") or "")
+            if tgt in visible_ids:
+                inbound_counts[tgt] += 1
+
+    entries: list[dict[str, Any]] = []
+    for n in nodes:
+        nid = str(n.get("node_id") or "")
+        meta = n.get("meta") if isinstance(n.get("meta"), Mapping) else {}
+        raw_kind = str(meta.get("act") or meta.get("kind") or "").strip().lower()
+        st = normalize_state(n.get("state"))
+        if raw_kind in HUB_LENS_FEED_ACTS:
+            act = raw_kind
+        elif st == "stuck":
+            act = "stuck"
+        elif st == "backtracked":
+            act = "refutation"
+        elif raw_kind == "theorem":
+            act = "lemma"
+        else:
+            act = "finding"
+
+        rels = list(n.get("relations") or ())
+        cites = list(dict.fromkeys(str(r.get("target") or "") for r in rels if r.get("target") in visible_ids))[:12]
+        rel_types = {str(r.get("type") or "") for r in rels}
+        stance = ""
+        if "refutes" in rel_types or "contradicts" in rel_types or st == "backtracked":
+            stance = "disputes"
+        elif "supports" in rel_types:
+            stance = "supports"
+
+        summary_src = (
+            meta.get("summary")
+            or n.get("error_signature")
+            or ((n.get("negative_memory") or [""])[-1] if n.get("negative_memory") else "")
+        )
+        entry: dict[str, Any] = {
+            "id": _sanitize_hub_text(nid, max_chars=_SAFE_NODE_ID_MAX_CHARS),
+            "act": act,
+            "epistemic_mark": normalize_epistemic_mark(n.get("epistemic_mark")),
+            "title": _sanitize_hub_text(n.get("title") or nid, max_chars=160),
+            "cited_by_count": inbound_counts.get(nid, 0),
+        }
+        summary = _sanitize_hub_text(summary_src, max_chars=240)
+        if summary:
+            entry["summary"] = summary
+        if stance:
+            entry["stance"] = stance
+        if cites:
+            entry["cites"] = [_sanitize_hub_text(c, max_chars=_SAFE_NODE_ID_MAX_CHARS) for c in cites]
+        created_at = _sanitize_hub_text(n.get("updated_at") or "", max_chars=40)
+        if created_at:
+            entry["created_at"] = created_at
+        href = _extract_safe_node_href(n)
+        if href:
+            entry["href"] = href
+        entries.append(entry)
+
+    if not entries:
+        return None
+    entries.sort(
+        key=lambda e: (
+            -int(e.get("cited_by_count") or 0),
+            str(e.get("created_at") or ""),
+            str(e.get("id") or ""),
+        )
+    )
+    return {
+        "type": "epistemic_feed",
+        "title": "Epistemic Reasoning Feed",
+        "entries": entries[:HUB_LENS_DEFAULT_MAX_FEED],
+    }
+
+
+def _node_export_priority(
+    node: Mapping[str, Any],
+    gap_ids: set[str],
+) -> tuple[int, int, int, int, int, str]:
+    nid = str(node.get("node_id") or "")
+    st = normalize_state(node.get("state"))
+    state_rank = {
+        "stuck": 0,
+        "backtracked": 1,
+        "testing": 2,
+        "blocked": 3,
+        "ready": 4,
+        "solved": 5,
+    }.get(st, 4)
+    meta = node.get("meta") if isinstance(node.get("meta"), Mapping) else {}
+    is_gap = 0 if nid in gap_ids else 1
+    is_goal = 0 if meta.get("is_goal") else 1
+    depth = -max(0, int(node.get("depth") or 0))
+    mark_rank = -epistemic_rank(node.get("epistemic_mark"))
+    return (is_gap, is_goal, state_rank, depth, mark_rank, nid)
+
+
+def _export_tree_node(node: Mapping[str, Any]) -> dict[str, Any]:
+    nid = _sanitize_hub_text(node.get("node_id"), max_chars=_SAFE_NODE_ID_MAX_CHARS)
+    att = node.get("attempts") if isinstance(node.get("attempts"), Mapping) else {}
+    out: dict[str, Any] = {
+        "node_id": nid,
+        "title": _sanitize_hub_text(node.get("title") or nid, max_chars=120),
+        "state": normalize_state(node.get("state")),
+        "epistemic_mark": normalize_epistemic_mark(node.get("epistemic_mark")),
+        "depth": max(0, int(node.get("depth") or 0)),
+        "race_count": max(0, int(att.get("active_races") or 0)),
+    }
+    err_sig = _sanitize_hub_text(node.get("error_signature") or "", max_chars=160)
+    if err_sig:
+        out["error_signature"] = err_sig
+    meta = node.get("meta") if isinstance(node.get("meta"), Mapping) else {}
+    rel_file = _safe_rel_path(meta.get("file"))
+    if rel_file:
+        out["file"] = rel_file
+    href = _extract_safe_node_href(node)
+    if href:
+        out["href"] = href
+    return out
+
+
+def _export_gap_item(gap: Mapping[str, Any], node_hrefs: Mapping[str, str]) -> dict[str, Any]:
+    nid = _sanitize_hub_text(gap.get("node_id"), max_chars=_SAFE_NODE_ID_MAX_CHARS)
+    item: dict[str, Any] = {
+        "node_id": nid,
+        "lens_id": _sanitize_hub_text(gap.get("lens_id"), max_chars=64),
+        "title": _sanitize_hub_text(gap.get("title") or nid, max_chars=140),
+        "epistemic_mark": "claim",
+        "attempt_count": max(0, int(gap.get("failed_attempts") or gap.get("total_attempts") or 0)),
+        "distinct_models": max(0, int(gap.get("distinct_models") or 0)),
+    }
+    err_sig = _sanitize_hub_text(gap.get("error_signature") or "", max_chars=200)
+    if err_sig:
+        item["error_signature"] = err_sig
+    href = _sanitize_hub_url(node_hrefs.get(str(gap.get("node_id") or ""), ""))
+    if href:
+        item["href"] = href
+    return item
+
+
+def _truncate_hub_string_fields(blocks: list[dict[str, Any]], max_chars: int) -> None:
+    """Shorten verbose text fields inside detail blocks without touching metadata invariants."""
+    for block in blocks:
+        btype = block.get("type")
+        if btype == "solution_tree":
+            for n in block.get("nodes") or ():
+                if "title" in n and len(n["title"]) > max_chars:
+                    n["title"] = n["title"][: max(1, max_chars - 1)].rstrip() + "\u2026"
+                if "error_signature" in n:
+                    if max_chars <= 32:
+                        n.pop("error_signature", None)
+                    elif len(n["error_signature"]) > max_chars:
+                        n["error_signature"] = n["error_signature"][: max_chars - 1].rstrip() + "\u2026"
+                if max_chars <= 24:
+                    n.pop("file", None)
+        elif btype == "epistemic_feed":
+            for e in block.get("entries") or ():
+                if "summary" in e:
+                    if max_chars <= 32:
+                        e.pop("summary", None)
+                    elif len(e["summary"]) > max_chars:
+                        e["summary"] = e["summary"][: max_chars - 1].rstrip() + "\u2026"
+                if "title" in e and len(e["title"]) > max_chars:
+                    e["title"] = e["title"][: max(1, max_chars - 1)].rstrip() + "\u2026"
+        elif btype == "gap_ledger":
+            for g in block.get("gaps") or ():
+                if "error_signature" in g:
+                    if max_chars <= 32:
+                        g.pop("error_signature", None)
+                    elif len(g["error_signature"]) > max_chars:
+                        g["error_signature"] = g["error_signature"][: max_chars - 1].rstrip() + "\u2026"
+
+
+def _subsample_trajectory_points(points: list[dict[str, Any]], target_len: int) -> list[dict[str, Any]]:
+    if len(points) <= target_len or target_len <= 0:
+        return points
+    if target_len == 1:
+        return [points[-1]]
+    if target_len == 2:
+        return [points[0], points[-1]]
+    step = (len(points) - 1) / (target_len - 1)
+    idxs = sorted({min(len(points) - 1, int(round(i * step))) for i in range(target_len)})
+    return [points[i] for i in idxs]
+
+
+def _enforce_hub_lens_size_budget(
+    payload: dict[str, Any],
+    *,
+    max_bytes: int,
+    dropped: dict[str, int],
+) -> None:
+    """Gracefully truncate lowest-priority non-gap details until UTF-8 JSON <= ``max_bytes``."""
+    if _json_byte_size(payload) <= max_bytes:
+        return
+
+    payload["truncated"] = True
+    payload["truncation"] = dropped
+    blocks: list[dict[str, Any]] = payload["blocks"]
+
+    def _find_block(btype: str) -> dict[str, Any] | None:
+        for b in blocks:
+            if b.get("type") == btype:
+                return b
+        return None
+
+    # Stage 1: shrink solution_tree edges while keeping nodes
+    tree = _find_block("solution_tree")
+    while tree is not None and _json_byte_size(payload) > max_bytes and tree.get("edges"):
+        edges = tree["edges"]
+        keep = max(0, len(edges) // 2)
+        dropped["edges_dropped"] += len(edges) - keep
+        tree["edges"] = edges[:keep]
+
+    # Stage 2: shrink solution_tree nodes (already sorted highest-priority first: gaps, goals, stuck...)
+    while tree is not None and _json_byte_size(payload) > max_bytes and tree.get("nodes"):
+        nodes = tree["nodes"]
+        keep = 0 if len(nodes) <= 2 else max(1, len(nodes) // 2)
+        dropped["nodes_dropped"] += len(nodes) - keep
+        tree["nodes"] = nodes[:keep]
+        kept_ids = {str(n.get("node_id") or "") for n in tree["nodes"]}
+        if tree.get("edges"):
+            before_e = len(tree["edges"])
+            tree["edges"] = [
+                e for e in tree["edges"] if e.get("from") in kept_ids and e.get("to") in kept_ids
+            ]
+            dropped["edges_dropped"] += before_e - len(tree["edges"])
+
+    # Stage 3: shrink epistemic_feed entries & shorten verbose text
+    feed = _find_block("epistemic_feed")
+    while feed is not None and _json_byte_size(payload) > max_bytes and feed.get("entries"):
+        entries = feed["entries"]
+        keep = 0 if len(entries) <= 2 else max(1, len(entries) // 2)
+        dropped["entries_dropped"] += len(entries) - keep
+        feed["entries"] = entries[:keep]
+
+    # Stage 4: subsample trajectory_plot points
+    traj = _find_block("trajectory_plot")
+    while traj is not None and _json_byte_size(payload) > max_bytes and len(traj.get("points") or ()) > 2:
+        pts = traj["points"]
+        keep = max(2, len(pts) // 2)
+        dropped["points_dropped"] += len(pts) - keep
+        traj["points"] = _subsample_trajectory_points(pts, keep)
+
+    # Stage 5: tighten string lengths
+    for cap in (80, 48, 24):
+        if _json_byte_size(payload) <= max_bytes:
+            return
+        _truncate_hub_string_fields(blocks, cap)
+
+    # Stage 6: trim gap_ledger detail rows if gaps alone exceed max_bytes (top-level gap_count stays exact)
+    gap_blk = _find_block("gap_ledger")
+    while gap_blk is not None and _json_byte_size(payload) > max_bytes and gap_blk.get("gaps"):
+        gaps = gap_blk["gaps"]
+        keep = 0 if len(gaps) <= 1 else max(1, len(gaps) // 2)
+        dropped["gaps_dropped"] += len(gaps) - keep
+        gap_blk["gaps"] = gaps[:keep]
+
+    # Stage 7: trim non-essential detail blocks down to minimal kpi_strip + metadata
+    for drop_type in ("key_value_table", "solution_tree", "epistemic_feed", "trajectory_plot", "depth_histogram", "frontier_sparkline", "gap_ledger"):
+        if _json_byte_size(payload) <= max_bytes:
+            return
+        blocks[:] = [b for b in blocks if b.get("type") != drop_type]
+
+    if _json_byte_size(payload) > max_bytes:
+        raise FrontierError(
+            f"Unable to fit hub-lens snapshot within max_bytes={max_bytes} "
+            f"(minimum size is {_json_byte_size(payload)} bytes)"
+        )
+
+
+def validate_hub_lens_snapshot(
+    payload: Mapping[str, Any],
+    *,
+    max_bytes: int = HUB_LENS_MAX_BYTES,
+) -> list[str]:
+    """Validate a ``cns.hub.lens.v1`` snapshot against schema, enum, privacy, URL, and size rules."""
+    errors: list[str] = []
+    if not isinstance(payload, Mapping):
+        return ["Snapshot must be a JSON object"]
+
+    if payload.get("schema_version") != HUB_LENS_SCHEMA_VERSION:
+        errors.append(f"schema_version must be {HUB_LENS_SCHEMA_VERSION!r}")
+
+    lens_id = str(payload.get("lens_id") or "")
+    if not lens_id or ".." in lens_id or not _LENS_ID_RE.fullmatch(lens_id):
+        errors.append(f"Invalid lens_id: {lens_id!r}")
+
+    lens_kind = payload.get("lens_kind")
+    if lens_kind not in HUB_LENS_KINDS:
+        errors.append(f"Invalid lens_kind: {lens_kind!r}")
+
+    frontier_mode = payload.get("frontier_mode")
+    if frontier_mode not in HUB_LENS_FRONTIER_MODES:
+        errors.append(f"Invalid frontier_mode: {frontier_mode!r}")
+
+    if payload.get("headline_metric") not in HUB_LENS_HEADLINE_METRICS:
+        errors.append(f"Invalid headline_metric: {payload.get('headline_metric')!r}")
+
+    for req_str in ("headline_label", "headline_value", "generated_at"):
+        if not isinstance(payload.get(req_str), str):
+            errors.append(f"{req_str} must be a string")
+
+    if not isinstance(payload.get("truncated"), bool):
+        errors.append("truncated must be a boolean")
+
+    if not isinstance(payload.get("gap_count"), int) or isinstance(payload.get("gap_count"), bool) or payload["gap_count"] < 0:
+        errors.append("gap_count must be a non-negative integer")
+
+    if not isinstance(payload.get("sparkline"), list):
+        errors.append("sparkline must be a list")
+    else:
+        for i, v in enumerate(payload["sparkline"]):
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                errors.append(f"sparkline[{i}] must be numeric")
+
+    ep_counts = payload.get("epistemic_counts")
+    if not isinstance(ep_counts, Mapping):
+        errors.append("epistemic_counts must be an object")
+    else:
+        for mk in EPISTEMIC_MARKS:
+            mv = ep_counts.get(mk)
+            if isinstance(mv, bool) or not isinstance(mv, int) or mv < 0:
+                errors.append(f"epistemic_counts.{mk} must be a non-negative integer")
+
+    blocks = payload.get("blocks")
+    if not isinstance(blocks, list):
+        errors.append("blocks must be a list")
+    else:
+        for idx, block in enumerate(blocks):
+            if not isinstance(block, Mapping):
+                errors.append(f"blocks[{idx}] must be an object")
+                continue
+            btype = block.get("type")
+            if btype not in HUB_LENS_BLOCK_TYPES:
+                errors.append(f"blocks[{idx}].type {btype!r} not in allowed primitives")
+                continue
+            if btype == "solution_tree":
+                for j, node in enumerate(block.get("nodes") or ()):
+                    if node.get("state") not in FRONTIER_STATES:
+                        errors.append(f"blocks[{idx}].nodes[{j}].state invalid: {node.get('state')!r}")
+                    if node.get("epistemic_mark") not in EPISTEMIC_MARKS:
+                        errors.append(
+                            f"blocks[{idx}].nodes[{j}].epistemic_mark invalid: {node.get('epistemic_mark')!r}"
+                        )
+            elif btype == "trajectory_plot":
+                for j, pt in enumerate(block.get("points") or ()):
+                    if pt.get("status") not in HUB_LENS_TRAJECTORY_STATUSES:
+                        errors.append(f"blocks[{idx}].points[{j}].status invalid: {pt.get('status')!r}")
+                    if pt.get("epistemic_mark") not in EPISTEMIC_MARKS:
+                        errors.append(
+                            f"blocks[{idx}].points[{j}].epistemic_mark invalid: {pt.get('epistemic_mark')!r}"
+                        )
+            elif btype == "epistemic_feed":
+                for j, ent in enumerate(block.get("entries") or ()):
+                    if ent.get("act") not in HUB_LENS_FEED_ACTS:
+                        errors.append(f"blocks[{idx}].entries[{j}].act invalid: {ent.get('act')!r}")
+                    if ent.get("epistemic_mark") not in EPISTEMIC_MARKS:
+                        errors.append(
+                            f"blocks[{idx}].entries[{j}].epistemic_mark invalid: {ent.get('epistemic_mark')!r}"
+                        )
+                    if "stance" in ent and ent["stance"] not in HUB_LENS_FEED_STANCES:
+                        errors.append(f"blocks[{idx}].entries[{j}].stance invalid: {ent.get('stance')!r}")
+            elif btype == "gap_ledger":
+                for j, gap in enumerate(block.get("gaps") or ()):
+                    if gap.get("epistemic_mark") not in EPISTEMIC_MARKS:
+                        errors.append(
+                            f"blocks[{idx}].gaps[{j}].epistemic_mark invalid: {gap.get('epistemic_mark')!r}"
+                        )
+
+    def _walk(obj: Any, path: str) -> None:
+        if isinstance(obj, Mapping):
+            for k, v in obj.items():
+                ks = str(k)
+                if ks in _FORBIDDEN_HUB_EXPORT_KEYS:
+                    errors.append(f"Forbidden key leaked at {path}.{ks}")
+                if ks == "href" and isinstance(v, str) and v and _sanitize_hub_url(v) != v:
+                    errors.append(f"Unsafe href URL at {path}.href: {v!r}")
+                _walk(v, f"{path}.{ks}")
+        elif isinstance(obj, list):
+            for i, item in enumerate(obj):
+                _walk(item, f"{path}[{i}]")
+        elif isinstance(obj, str):
+            if _BIDI_CONTROL_RE.search(obj):
+                errors.append(f"Forbidden control/BiDi char at {path}")
+            if _FORBIDDEN_HUB_MARKUP_RE.search(obj):
+                errors.append(f"Forbidden HTML/script markup at {path}")
+
+    _walk(payload, "$")
+
+    raw_size = _json_byte_size(payload)
+    if raw_size > max_bytes:
+        errors.append(f"Snapshot size {raw_size} exceeds max_bytes={max_bytes}")
+    return errors
+
+
+def export_hub_lens_snapshot(
+    repo_root: Path | str,
+    *,
+    lens_id: str | None = None,
+    max_bytes: int = HUB_LENS_MAX_BYTES,
+    config_path: Path | None = None,
+    registry: cns_storage.StoreRegistry | None = None,
+    extra_module_hooks: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Export a ``public``-only, sanitized ``cns.hub.lens.v1`` snapshot for SwarmCNS Hub.
+
+    Security guarantees:
+      - Unconditionally clamps to ``ViewerContext.for_static_export()`` (zero
+        ``local_private``, ``repo_private``, or custom ``mount:``/``tenant:`` data
+        or counts may ever enter the snapshot).
+      - Produces strictly Tier-1 Declarative JSON blocks compatible with
+        ``framework/site_assets/cns-lens-widget.js``.
+      - Enforces ``<= max_bytes`` (default ``512 KiB`` raw UTF-8 JSON) via
+        graceful lowest-priority truncation with ``truncated: true``.
+    """
+    eff_max_bytes = int(max_bytes)
+    if eff_max_bytes < HUB_LENS_MIN_BYTES or eff_max_bytes > HUB_LENS_MAX_BYTES:
+        raise FrontierError(
+            f"max_bytes must be between {HUB_LENS_MIN_BYTES} and {HUB_LENS_MAX_BYTES}, got {eff_max_bytes}"
+        )
+
+    root = _resolve_root(repo_root)
+    static_viewer = cns_storage.ViewerContext.for_static_export("hub_lens_export")
+    manifest_hints = _load_hub_lens_manifest_hints(root)
+
+    requested_lens: str | None = None
+    if lens_id is not None and str(lens_id).strip():
+        raw_req = str(lens_id).strip()
+        if raw_req.lower() == "frontier":
+            requested_lens = "delivery"
+        else:
+            requested_lens = validate_lens_id(raw_req)
+
+    nodes_by_lens, _dead_ends, _active_races, cfg, frontier_mode, _auto_show = _collect_all_lenses(
+        root,
+        viewer=static_viewer,
+        config_path=config_path,
+        registry=registry,
+        extra_module_hooks=extra_module_hooks,
+        lens_filter=requested_lens,
+    )
+
+    if requested_lens is not None:
+        selected_lens = requested_lens
+        if selected_lens not in nodes_by_lens and selected_lens not in BUILTIN_LENS_IDS:
+            raise LensNotFoundError(f"Public lens {selected_lens!r} not found")
+    else:
+        hint_default = manifest_hints.get("default")
+        if hint_default and (hint_default in nodes_by_lens or hint_default in BUILTIN_LENS_IDS):
+            selected_lens = hint_default
+        else:
+            selected_lens = ""
+            for cand in ("lean-proof", "experiments-search", "reasoning-dialectic"):
+                if cand in nodes_by_lens:
+                    selected_lens = cand
+                    break
+            if not selected_lens:
+                custom_lenses = sorted(lid for lid in nodes_by_lens if lid != "delivery")
+                selected_lens = custom_lenses[0] if custom_lenses else "delivery"
+
+    lens_kind = _hub_lens_kind_for(selected_lens)
+    if selected_lens == "delivery":
+        frontier_mode = "delivery"
+    elif lens_kind in ("lean-proof", "experiments-search", "reasoning-dialectic") or selected_lens in nodes_by_lens:
+        if selected_lens != "delivery":
+            frontier_mode = "problem_solving"
+
+    lnodes = list(nodes_by_lens.get(selected_lens, {}).values())
+    gap_ledger = promote_gap_ledger(
+        lnodes,
+        gap_threshold=cfg["gap_threshold"],
+        gap_min_models=cfg["gap_min_models"],
+    )
+    counts = _state_counts(lnodes)
+    ep_counts = _epistemic_counts(lnodes)
+    honesty = compute_attempt_honesty(lnodes)
+    raw_spark_buckets = compute_sparkline(lnodes, buckets=cfg["sparkline_buckets"])
+    sparkline_vals: list[int | float] = _build_cumulative_sparkline(raw_spark_buckets)
+
+    traj_block = _build_trajectory_block(lnodes) if lens_kind in ("experiments-search", "custom-declarative") else None
+    if lens_kind == "experiments-search" and traj_block and traj_block.get("points"):
+        pts = traj_block["points"]
+        lower_better = bool(traj_block.get("lower_is_better", True))
+        best_so_far = float(pts[0]["value"])
+        best_series: list[int | float] = []
+        for p in pts:
+            v = float(p["value"])
+            if (v < best_so_far) if lower_better else (v > best_so_far):
+                best_so_far = v
+            best_series.append(round(best_so_far, 4))
+        sparkline_vals = _subsample_trajectory_points(
+            [{"v": v} for v in best_series], cfg["sparkline_buckets"]
+        )
+        sparkline_vals = [d["v"] for d in sparkline_vals]  # type: ignore[index]
+
+    default_metric, default_label = _hub_headline_defaults(lens_kind)
+    headline_metric = manifest_hints.get("headline_metric") or default_metric
+    headline_label = manifest_hints.get("headline_label") or default_label
+    if headline_metric == "lemmas_proved":
+        headline_value = f"{ep_counts['kernel']}/{counts['total']}"
+    elif headline_metric == "best_metric" and traj_block and traj_block.get("points"):
+        pts = traj_block["points"]
+        lower_better = bool(traj_block.get("lower_is_better", True))
+        best_val = min(p["value"] for p in pts) if lower_better else max(p["value"] for p in pts)
+        headline_value = f"{best_val:g}"
+    elif headline_metric == "acceptance_rate":
+        headline_value = f"{honesty['acceptance_rate'] * 100:.1f}%"
+    else:
+        headline_value = f"{counts['solved']}/{counts['total']}"
+
+    # Build sanitized blocks tailored to lens_kind using strictly Tier-1 widget primitives
+    gap_ids = {str(g.get("node_id") or "") for g in gap_ledger}
+    node_hrefs = {str(n.get("node_id") or ""): _extract_safe_node_href(n) for n in lnodes}
+    ordered_nodes = sorted(lnodes, key=lambda n: _node_export_priority(n, gap_ids))
+    dropped: dict[str, int] = {
+        "nodes_dropped": 0,
+        "edges_dropped": 0,
+        "entries_dropped": 0,
+        "points_dropped": 0,
+        "gaps_dropped": 0,
+    }
+
+    capped_nodes = ordered_nodes[:HUB_LENS_DEFAULT_MAX_NODES]
+    dropped["nodes_dropped"] += max(0, len(ordered_nodes) - len(capped_nodes))
+    exported_nodes = [_export_tree_node(n) for n in capped_nodes]
+    kept_ids = {str(n.get("node_id") or "") for n in capped_nodes}
+    raw_kept_ids = {str(n.get("node_id") or "") for n in exported_nodes}
+    raw_edges: list[dict[str, str]] = []
+    seen_edges: set[tuple[str, str, str]] = set()
+    for n in capped_nodes:
+        src = _sanitize_hub_text(n.get("node_id"), max_chars=_SAFE_NODE_ID_MAX_CHARS)
+        if src not in raw_kept_ids:
+            continue
+        for rel in n.get("relations") or ():
+            raw_tgt = str(rel.get("target") or "")
+            if raw_tgt not in kept_ids:
+                continue
+            tgt = _sanitize_hub_text(raw_tgt, max_chars=_SAFE_NODE_ID_MAX_CHARS)
+            rtype = str(rel.get("type") or "depends_on")
+            ekey = (src, tgt, rtype)
+            if ekey in seen_edges:
+                continue
+            seen_edges.add(ekey)
+            raw_edges.append({"from": src, "to": tgt, "rel": rtype})
+    exported_edges = raw_edges[:HUB_LENS_DEFAULT_MAX_EDGES]
+    dropped["edges_dropped"] += max(0, len(raw_edges) - len(exported_edges))
+
+    exported_gaps = [_export_gap_item(g, node_hrefs) for g in gap_ledger[:HUB_LENS_DEFAULT_MAX_GAPS]]
+    dropped["gaps_dropped"] += max(0, len(gap_ledger) - len(exported_gaps))
+
+    honesty_str = f"{honesty['passed_attempts']} / {honesty['total_attempts']}"
+    blocks: list[dict[str, Any]] = [
+        {
+            "type": "kpi_strip",
+            "title": headline_label,
+            "items": [
+                {"label": "Solved", "value": counts["solved"], "tone": "solved"},
+                {"label": "Testing / Racing", "value": counts["testing"], "tone": "testing"},
+                {"label": "Stuck (Gap Ledger)", "value": len(gap_ledger), "tone": "stuck"},
+                {"label": "Backtracked", "value": counts["backtracked"], "tone": "backtracked"},
+                {"label": "Attempt Honesty", "value": honesty_str, "tone": "neutral"},
+            ],
+        },
+        {
+            "type": "frontier_sparkline",
+            "title": "Frontier Trajectory",
+            "tracks": [
+                {
+                    "label": selected_lens,
+                    "headline": f"{headline_value} {headline_label}",
+                    "points": sparkline_vals,
+                    "epistemic_mark": fold_strongest_epistemic_mark(
+                        n.get("epistemic_mark") for n in lnodes if n.get("state") == "solved"
+                    ),
+                }
+            ],
+        },
+    ]
+
+    if lens_kind in ("lean-proof", "frontier") or (lens_kind == "custom-declarative" and lnodes):
+        blocks.append(
+            {
+                "type": "depth_histogram",
+                "title": "Import-Depth Scrubber" if lens_kind == "lean-proof" else "Dependency Depth Distribution",
+                "bins": _build_depth_histogram_bins(lnodes),
+            }
+        )
+
+    if lens_kind in ("experiments-search", "custom-declarative") and traj_block is not None:
+        blocks.append(traj_block)
+
+    blocks.append(
+        {
+            "type": "solution_tree",
+            "title": "Proof-Search & Dependency Tree" if lens_kind == "lean-proof" else "Solution Dependency Tree",
+            "nodes": exported_nodes,
+            "edges": exported_edges,
+        }
+    )
+
+    if lens_kind in ("reasoning-dialectic", "custom-declarative"):
+        feed_block = _build_epistemic_feed_block(lnodes)
+        if feed_block is not None:
+            if len(lnodes) > HUB_LENS_DEFAULT_MAX_FEED:
+                dropped["entries_dropped"] += len(lnodes) - HUB_LENS_DEFAULT_MAX_FEED
+            blocks.append(feed_block)
+
+    blocks.append(
+        {
+            "type": "gap_ledger",
+            "title": "Gap Ledger",
+            "gaps": exported_gaps,
+        }
+    )
+
+    blocks.append(
+        {
+            "type": "key_value_table",
+            "title": "Snapshot Summary",
+            "columns": ["Key", "Value"],
+            "rows": [
+                {"key": "lens_kind", "value": lens_kind},
+                {"key": "frontier_mode", "value": frontier_mode},
+                {"key": "headline", "value": f"{headline_value} ({headline_label})"},
+                {"key": "kernel_verified", "value": str(ep_counts["kernel"])},
+                {"key": "roundtrip_verified", "value": str(ep_counts["roundtrip"])},
+                {"key": "cross_model_agreement", "value": str(ep_counts["agreement"])},
+                {"key": "claims", "value": str(ep_counts["claim"])},
+                {"key": "total_nodes", "value": str(counts["total"])},
+            ],
+        }
+    )
+
+    was_truncated = any(v > 0 for v in dropped.values())
+    payload: dict[str, Any] = {
+        "schema_version": HUB_LENS_SCHEMA_VERSION,
+        "generated_at": _utc_now_iso(),
+        "lens_id": selected_lens,
+        "lens_kind": lens_kind,
+        "frontier_mode": frontier_mode,
+        "headline_metric": headline_metric,
+        "headline_label": headline_label,
+        "headline_value": _sanitize_hub_text(headline_value, max_chars=64),
+        "sparkline": sparkline_vals,
+        "gap_count": len(gap_ledger),
+        "counts": counts,
+        "epistemic_counts": ep_counts,
+        "attempt_honesty": honesty,
+        "truncated": was_truncated,
+        "blocks": blocks,
+    }
+    if was_truncated:
+        payload["truncation"] = dropped
+
+    _enforce_hub_lens_size_budget(payload, max_bytes=eff_max_bytes, dropped=dropped)
+    errs = validate_hub_lens_snapshot(payload, max_bytes=eff_max_bytes)
+    if errs:
+        raise FrontierError(f"Generated hub-lens snapshot failed validation: {'; '.join(errs)}")
+    return payload
+
+
+def write_hub_lens_snapshot_file(
+    repo_root: Path | str,
+    output_path: Path | str,
+    snapshot: Mapping[str, Any],
+    *,
+    max_bytes: int = HUB_LENS_MAX_BYTES,
+) -> tuple[Path, int]:
+    """Validate and write a compact UTF-8 ``cns.hub.lens.v1`` snapshot via Storage SPI."""
+    errs = validate_hub_lens_snapshot(snapshot, max_bytes=max_bytes)
+    if errs:
+        raise FrontierError(f"Cannot write invalid hub-lens snapshot: {'; '.join(errs)}")
+    raw_bytes = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw_bytes) > max_bytes:
+        raise FrontierError(f"Snapshot size {len(raw_bytes)} exceeds max_bytes={max_bytes}")
+
+    out_path = Path(output_path).expanduser()
+    if out_path.is_symlink():
+        raise FrontierError(f"Refusing symlinked export output path: {out_path}")
+    resolved_out = out_path.resolve()
+    resolved_root = _resolve_root(repo_root).resolve()
+
+    try:
+        rel_key = resolved_out.relative_to(resolved_root).as_posix()
+    except ValueError:
+        rel_key = ""
+
+    if rel_key:
+        reg = cns_storage.StoreRegistry.for_repo(resolved_root)
+        prov = reg.get_provider(cns_storage.DEFAULT_MOUNT)
+        ref = cns_storage.ObjRef(
+            backend=prov.capabilities().backend_id,
+            mount=cns_storage.DEFAULT_MOUNT,
+            logical_key=rel_key,
+        )
+    else:
+        if __package__:
+            from . import cns_storage_git
+        else:  # pragma: no cover
+            import cns_storage_git  # type: ignore[no-redef]
+        if resolved_out.parent.is_symlink():
+            raise FrontierError(f"Refusing symlinked export output directory: {resolved_out.parent}")
+        resolved_out.parent.mkdir(parents=True, exist_ok=True)
+        prov = cns_storage_git.GitPlainStore(resolved_out.parent)
+        ref = cns_storage.ObjRef(
+            backend=prov.capabilities().backend_id,
+            mount=cns_storage.DEFAULT_MOUNT,
+            logical_key=resolved_out.name,
+        )
+
+    prov.write_cas(
+        ref,
+        raw_bytes,
+        expected_version=cns_storage.UNCONDITIONAL,
+        scope_id=cns_storage.SCOPE_PUBLIC,
+        mode=0o644,
+    )
+    return out_path, len(raw_bytes)

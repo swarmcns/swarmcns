@@ -24527,6 +24527,13 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     fr_em.add_argument("--active-races", dest="active_races", type=int, default=0, help="active racing attempts")
     fr_em.add_argument("--repo", type=Path, default=None, help="repository root")
     fr_em.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    fr_exp = fr_sub.add_parser("export", help="export a public-only, schema-validated declarative lens snapshot")
+    fr_exp.add_argument("--format", dest="export_format", default="hub-lens", choices=["hub-lens"], help="export schema format (default: hub-lens)")
+    fr_exp.add_argument("--lens", default=None, help="optional lens ID override (lean-proof, experiments-search, reasoning-dialectic, delivery/frontier, or custom)")
+    fr_exp.add_argument("--output", type=Path, default=None, help="optional output file path for compact UTF-8 JSON snapshot")
+    fr_exp.add_argument("--max-bytes", dest="max_bytes", type=int, default=512 * 1024, help="maximum raw UTF-8 JSON bytes (512..524288; default: 524288)")
+    fr_exp.add_argument("--repo", type=Path, default=None, help="repository root")
+    fr_exp.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     ctx_p = sub.add_parser("cortex", help="Shared Cortex Blackboard (PROVED/DEAD_END/NEEDED_LEMMA/STRATEGY_PIVOT) and semantic leases")
     ctx_sub = ctx_p.add_subparsers(dest="cortex_cmd", required=True)
@@ -28041,6 +28048,46 @@ def _main_bound(
                             f"failed={hon['failed_attempts']} discarded={hon['discarded_attempts']} "
                             f"gaps={len(res['gap_ledger'])}"
                         )
+                    return 0
+                if args.frontier_cmd == "export":
+                    snapshot = _cns_frontier.export_hub_lens_snapshot(
+                        fr_root,
+                        lens_id=args.lens,
+                        max_bytes=args.max_bytes,
+                    )
+                    raw_json = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+                    if args.output is not None:
+                        out_path, byte_len = _cns_frontier.write_hub_lens_snapshot_file(
+                            fr_root,
+                            args.output,
+                            snapshot,
+                            max_bytes=args.max_bytes,
+                        )
+                        if args.as_json:
+                            print(
+                                json.dumps(
+                                    {
+                                        "ok": True,
+                                        "format": args.export_format,
+                                        "output": str(out_path),
+                                        "bytes": byte_len,
+                                        "lens_id": snapshot["lens_id"],
+                                        "lens_kind": snapshot["lens_kind"],
+                                        "frontier_mode": snapshot["frontier_mode"],
+                                        "truncated": snapshot["truncated"],
+                                        "gap_count": snapshot["gap_count"],
+                                    },
+                                    indent=2,
+                                )
+                            )
+                        else:
+                            print(
+                                f"Exported {args.export_format} {snapshot['lens_id']} "
+                                f"({snapshot['lens_kind']}, mode={snapshot['frontier_mode']}, "
+                                f"{byte_len} bytes, truncated={snapshot['truncated']}) -> {out_path}"
+                            )
+                    else:
+                        print(raw_json)
                     return 0
                 ev = _cns_frontier.emit_frontier_event(
                     fr_root,
