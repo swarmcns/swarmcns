@@ -29998,12 +29998,20 @@ def _main_bound(
             rc_query = getattr(args, "query", None)
             if want_consolidate:
                 try:
+                    eff_cmode = str(getattr(args, "consolidate_mode", "extractive") or "extractive")
+                    eff_dry = bool(getattr(args, "dry_run", False))
+                    eff_sum = (
+                        _cns_recall.build_default_triage_model_summarizer(rc_repo, dry_run=eff_dry)
+                        if eff_cmode == "triage_model"
+                        else None
+                    )
                     c_res = _cns_recall.consolidate_observational_memory(
                         rc_repo,
                         scope_id=getattr(args, "consolidate_scope", None),
                         after_days=int(getattr(args, "after_days", 14) or 14),
-                        dry_run=bool(getattr(args, "dry_run", False)),
-                        mode=str(getattr(args, "consolidate_mode", "extractive") or "extractive"),
+                        dry_run=eff_dry,
+                        mode=eff_cmode,
+                        summarizer=eff_sum,
                         exclude_private=bool(getattr(args, "exclude_private", False)),
                         require_enabled=False,
                     )

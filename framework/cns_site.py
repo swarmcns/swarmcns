@@ -19979,11 +19979,21 @@ def create_live_server(
                     try:
                         raw_tok = a2a_mod.list_a2a_tokens(ctx.repo_root)
                         if isinstance(raw_tok, dict):
-                            tokens_list = list(raw_tok.get("tokens") or [])
+                            raw_list = list(raw_tok.get("tokens") or [])
                         elif isinstance(raw_tok, list):
-                            tokens_list = raw_tok
+                            raw_list = raw_tok
                         else:
-                            tokens_list = []
+                            raw_list = []
+                        tokens_list = []
+                        for tok_row in raw_list:
+                            if not isinstance(tok_row, dict):
+                                continue
+                            row_c = dict(tok_row)
+                            if isinstance(row_c.get("allowed_scopes"), list):
+                                row_c["allowed_scopes"] = [
+                                    str(s) for s in row_c["allowed_scopes"] if req_viewer.can_see(str(s))
+                                ]
+                            tokens_list.append(row_c)
                     except Exception:  # noqa: BLE001
                         tokens_list = []
                 scope_q = (qs.get("scope") or ["public"])[0].strip() or "public"

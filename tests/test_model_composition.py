@@ -561,3 +561,15 @@ def test_autopilot_step_class_route_opt_in_and_fail_closed(tmp_path: Path) -> No
     assert denied is not None
     assert denied["ok"] is False
     assert denied["gate_decision"] == "deny_model_composition:egress_violation"
+
+
+def test_non_local_meta_router_cannot_spoof_explicit_lab() -> None:
+    profile = copy.deepcopy(cns_models.COMPOSITION_PRESETS["balanced_multi_lab"])
+    profile["steps"]["blind_verify"] = {
+        "provider": "openrouter",
+        "model": "openrouter/auto",
+        "lab": "google",
+    }
+    with pytest.raises(cns_models.ModelCompositionError) as ei:
+        cns_models.validate_composition_profile(profile)
+    assert ei.value.code == "unknown_lab"

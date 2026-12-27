@@ -551,3 +551,111 @@ def test_rate_limiting_and_cli_subparsers(tmp_path: Path, capsys: pytest.Capture
     assert cns_a2a.cmd_a2a(args_tok_list, repo_root=repo) == 0
     out_list = json.loads(capsys.readouterr().out)
     assert out_list["ok"] is True and len(out_list["tokens"]) == 1
+
+
+def test_http_browser_csrf_content_type_and_socket_peer_guards(tmp_path: Path) -> None:
+    repo = _make_repo_with_epic(tmp_path)
+    tok = cns_a2a.create_a2a_token(repo, label="csrf", profile="readonly")
+    srv = cns_a2a.A2aServer(repo, profile="readonly")
+
+    # Cross-origin browser GET /.well-known/agent.json rejected
+    c_orig, _, _ = srv.handle_request("GET", "/.well-known/agent.json", headers={"Origin": "https://evil.example"})
+    assert c_orig == 403
+    c_null, _, _ = srv.handle_request("GET", "/.well-known/agent.json", headers={"Origin": "null"})
+    assert c_null == 403
+    c_sfs, _, _ = srv.handle_request("GET", "/.well-known/agent.json", headers={"Sec-Fetch-Site": "cross-site"})
+    assert c_sfs == 403
+
+    # POST /a2a with text/plain rejected with 415
+    c_ct, _, _ = srv.handle_request(
+        "POST",
+        "/a2a",
+        headers={"Authorization": f"Bearer {tok['token']}", "Content-Type": "text/plain"},
+        body=_rpc("tasks/send", {"skill": "triage_ready_cards"}),
+    )
+    assert c_ct == 415
+
+    # Socket traffic requires Host header and loopback peer IP
+    c_nohost, _, _ = srv.handle_request(
+        "GET", "/.well-known/agent.json", headers={}, from_http_socket=True, client_ip="127.0.0.1"
+    )
+    assert c_nohost == 403
+    c_peer, _, _ = srv.handle_request(
+        "GET", "/.well-known/agent.json", headers={"Host": "127.0.0.1:8768"}, from_http_socket=True, client_ip="10.0.0.5"
+    )
+    assert c_peer == 403
+
+
+def test_a2a_ask_approve_and_single_use_resume_e2e(tmp_path: Path) -> None:
+    repo = _make_repo_with_epic(tmp_path)
+    (repo / "cns" / "action_policy.yaml").write_text(
+        "version: '1'\ndefault_effect: deny\nrules:\n"
+        "  - id: ask-claim\n    effect: ask\n    tools: ['cns_claim']\n    effect_classes: ['write']\n",
+        encoding="utf-8",
+    )
+    tok = cns_a2a.create_a2a_token(repo, label="builder", profile="core", allowed_scopes=["public"])
+    srv = cns_a2a.A2aServer(repo, profile="core")
+    hdrs = {"Authorization": f"Bearer {tok['token']}", "Content-Type": "application/json"}
+
+    # 1. Initial claim triggers input-required and mints an apr_* request
+    c1, _, r1 = srv.handle_request(
+        "POST",
+        "/a2a",
+        headers=hdrs,
+        body=_rpc(
+            "tasks/send",
+            {
+                "skill": "claim_and_verify_card",
+                "arguments": {"card_id": "S1-01", "epic": "EPIC_001_PUB", "agent": "a2a-builder"},
+            },
+        ),
+    )
+    assert c1 == 200
+    assert r1["result"]["status"]["state"] == "input-required"
+    apr_id = r1["result"]["status"]["approval_request_id"]
+    assert apr_id.startswith("apr_")
+
+    # 2. Human approves -> single-use token succeeds end-to-end without double-consume burn
+    import cns_action_policy
+
+    ap = cns_action_policy.approve_action(repo, apr_id, approver="owner")
+    token_once = ap["approval_token"]
+    c2, _, r2 = srv.handle_request(
+        "POST",
+        "/a2a",
+        headers=hdrs,
+        body=_rpc(
+            "tasks/send",
+            {
+                "skill": "claim_and_verify_card",
+                "arguments": {
+                    "card_id": "S1-01",
+                    "epic": "EPIC_001_PUB",
+                    "agent": "a2a-builder",
+                    "_approval_token": token_once,
+                },
+            },
+        ),
+    )
+    assert c2 == 200
+    assert r2["result"]["status"]["state"] == "completed", r2
+
+    # 3. Replay with the same consumed single-use token is rejected
+    c3, _, r3 = srv.handle_request(
+        "POST",
+        "/a2a",
+        headers=hdrs,
+        body=_rpc(
+            "tasks/send",
+            {
+                "skill": "claim_and_verify_card",
+                "arguments": {
+                    "card_id": "S1-01",
+                    "epic": "EPIC_001_PUB",
+                    "agent": "a2a-builder",
+                    "_approval_token": token_once,
+                },
+            },
+        ),
+    )
+    assert c3 == 403 or r3.get("result", {}).get("status", {}).get("state") != "completed"

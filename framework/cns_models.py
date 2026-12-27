@@ -471,14 +471,16 @@ def _normalize_step_spec(
     base_url = str(raw_spec.get("base_url") or "").strip()
     derived_lab = resolve_model_lab(raw_spec)
     explicit_lab = _normalize_lab_alias(raw_spec.get("lab"))
+    is_local = is_local_model_spec(raw_spec)
     if explicit_lab and derived_lab != "unknown" and explicit_lab != derived_lab:
         raise ModelCompositionError(
             f"Composition step {step_class!r} declares lab={explicit_lab!r} which contradicts "
             f"derived lab={derived_lab!r} for {provider}/{model}",
             code="invalid_composition",
         )
-    eff_lab = derived_lab if derived_lab != "unknown" else (explicit_lab or "unknown")
-    is_local = is_local_model_spec(raw_spec)
+    # Only allow explicit lab fallback for local/self-hosted custom fine-tune weights;
+    # non-local meta-routers (e.g. openrouter/auto) MUST stay 'unknown' and fail closed.
+    eff_lab = derived_lab if derived_lab != "unknown" else (explicit_lab if (explicit_lab and is_local) else "unknown")
     is_zdr = is_zdr_compliant_spec(raw_spec, zdr_providers=zdr_providers)
     model_family = cns_llm_router.resolve_model_family(model, provider=provider)
     explicit_tier = raw_spec.get("tier") or raw_spec.get("cost_tier")

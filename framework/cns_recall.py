@@ -14945,6 +14945,78 @@ def _render_digest_for_scope(
     return text
 
 
+def build_default_triage_model_summarizer(
+    repo_root: Path | str,
+    *,
+    dry_run: bool = False,
+) -> Callable[[Sequence[Mapping[str, Any]], str], str]:
+    """Build the default per-scope ``triage_model`` summarizer hook for CLI ``--mode triage_model``.
+
+    Enforces per-scope egress constraints (``local_only`` / ``zdr_only``) via
+    ``cns_models.resolve_composition_plan(..., step_class='triage_and_format')``
+    BEFORE any LLM call, and avoids live network calls when ``dry_run=True``.
+    """
+    root = _resolve_repo_root(repo_root)
+
+    def _summarize(items: Sequence[Mapping[str, Any]], scope_id: str) -> str:
+        import cns_models as _cns_models  # noqa: PLC0415
+
+        try:
+            plan = _cns_models.resolve_composition_plan(
+                root,
+                scope_id=scope_id,
+                step_class="triage_and_format",
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise RecallError(
+                f"triage_model consolidation denied for scope {scope_id!r}: {exc}"
+            ) from exc
+
+        step = (plan.get("steps") or {}).get("triage_and_format") or {}
+        provider = str(step.get("provider") or "unknown")
+        model = str(step.get("model") or "unknown")
+        egress = str(plan.get("egress_policy") or "standard")
+
+        if dry_run:
+            lines = [
+                f"# Episodic Memory Digest (scope: {scope_id}, dry-run triage_model preview)",
+                f"- **Resolved triage_and_format model:** `{provider}/{model}` (egress: `{egress}`)",
+                "",
+            ]
+            for it in items:
+                sid = str(it.get("source_id") or "")
+                title = str(it.get("title") or sid)
+                lines.append(f"- [{sid}] {title}")
+            return "\n".join(lines) + "\n"
+
+        import cns_llm_router as _cns_llm_router  # noqa: PLC0415
+
+        bullets = "\n".join(
+            f"- [{it.get('source_id', '')}] {it.get('title', '')}: {str(it.get('summary') or '')[:240]}"
+            for it in items
+        )
+        res = _cns_llm_router.route_llm_call(
+            root,
+            surface="dashboard_chat",
+            system_prompt=(
+                f"Summarize these aged SwarmCNS observations for scope {scope_id} concisely in Markdown. "
+                "Preserve every [source_id] citation verbatim."
+            ),
+            prompt=bullets,
+            actor="cns-recall-consolidate",
+            stage="triage_and_format",
+        )
+        if not res.ok or res.downgraded_to_zero_cost or not (res.text or "").strip():
+            err_msg = res.error or res.status or "no_configured_triage_model_endpoint"
+            raise RecallError(
+                f"triage_model consolidation for scope {scope_id!r} ({provider}/{model}) failed: {err_msg}. "
+                "Configure a local/API model profile via `cns models profile` or use `--mode extractive`."
+            )
+        return str(res.text)
+
+    return _summarize
+
+
 def consolidate_observational_memory(
     repo_root: Path | str,
     *,

@@ -192,6 +192,7 @@ A2A_SKILL_SPECS: dict[str, dict[str, Any]] = {
                 "lane": {"type": "string", "description": "Optional lane filter."},
                 "stream": {"type": "string", "description": "Optional stream filter."},
                 "fit_local": {"type": "boolean", "description": "Filter by local device capacity."},
+                "exclude_private": {"type": "boolean", "description": "Exclude non-public records (always enforced for public-scoped tokens)."},
             },
             "additionalProperties": False,
         },
@@ -319,6 +320,7 @@ A2A_SKILL_SPECS: dict[str, dict[str, Any]] = {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50},
                 "reviewed_only": {"type": "boolean"},
                 "no_decay": {"type": "boolean"},
+                "exclude_private": {"type": "boolean", "description": "Exclude non-public records (always enforced for public-scoped tokens)."},
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -1265,16 +1267,20 @@ def _extract_mcp_tool_payload(mcp_result: Mapping[str, Any]) -> tuple[bool, dict
 def _detect_human_gate(payload: Mapping[str, Any]) -> dict[str, str] | None:
     """Detect ``ask_human`` / ``DEC-*`` / approval request gates inside a policy or tool payload."""
     verdict = str(payload.get("verdict") or "")
+    gate_decision = str(payload.get("gate_decision") or "")
     status = str(payload.get("status") or "")
     err = str(payload.get("error") or "")
+    err_type = str(payload.get("error_type") or "")
     needs_human = (
         bool(payload.get("needs_human"))
         or verdict == "ask_human"
-        or status in ("waiting_human", "input-required", "pending_approval")
-        or err in ("ApprovalRequired", "HumanDecisionRequired", "DecisionBlockedError")
+        or gate_decision == "ask_human"
+        or status in ("waiting_human", "input-required", "pending_approval", "approval_required")
+        or err in ("ApprovalRequired", "ActionApprovalRequired", "HumanDecisionRequired", "DecisionBlockedError")
+        or err_type in ("ActionApprovalRequired", "ApprovalRequired", "HumanDecisionRequired")
     )
     decision_id = str(payload.get("decision_id") or "").strip()
-    approval_request_id = str(payload.get("approval_request_id") or "").strip()
+    approval_request_id = str(payload.get("approval_request_id") or payload.get("request_id") or "").strip()
     if not decision_id or not approval_request_id:
         blob = json.dumps(payload, ensure_ascii=False, default=str)
         if not decision_id:
@@ -1423,14 +1429,14 @@ class A2aServer:
         host_fmt = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
         return f"http://{host_fmt}:{self.port}"
 
-    def _is_host_header_allowed(self, headers: Mapping[str, Any]) -> bool:
+    def _is_host_header_allowed(self, headers: Mapping[str, Any], *, require_host: bool = False) -> bool:
         raw_host = ""
         for k, v in headers.items():
             if str(k).lower() == "host":
                 raw_host = str(v or "")
                 break
         if not raw_host:
-            return True  # Allow direct in-process calls omitting Host header.
+            return not require_host  # Require Host on live HTTP sockets; allow omission in direct in-process tests.
         hostname = _extract_host_without_port(raw_host)
         if not hostname:
             return False
@@ -1439,6 +1445,30 @@ class A2aServer:
         if self.allow_non_loopback and hostname == self.host.lower():
             return True
         return hostname in self.allowed_hosts
+
+    def _check_browser_and_content_headers(
+        self,
+        headers: Mapping[str, Any],
+        *,
+        http_method: str,
+        require_json_ct: bool = False,
+    ) -> tuple[int, dict[str, Any]] | None:
+        norm = {str(k).strip().lower(): str(v or "").strip() for k, v in headers.items() if v is not None}
+        if "origin" in norm:
+            return (403, {"ok": False, "error": "forbidden_cross_origin", "reason": "Browser Origin header rejected."})
+        sfs = norm.get("sec-fetch-site", "").lower()
+        if sfs and sfs not in ("none", "same-origin"):
+            return (403, {"ok": False, "error": "forbidden_cross_site", "reason": f"Cross-site Sec-Fetch-Site rejected: {sfs!r}."})
+        if http_method == "POST":
+            raw_ct = norm.get("content-type", "")
+            if require_json_ct or raw_ct:
+                media_type = raw_ct.split(";", 1)[0].strip().lower()
+                if media_type != "application/json":
+                    return (
+                        415,
+                        _jsonrpc_error(None, -32600, "Unsupported Media Type: Content-Type must be application/json"),
+                    )
+        return None
 
     def _load_tasks_best_effort(self) -> None:
         target = _local_state_path(self.repo_root, A2A_TASKS_FILENAME, create_dir=False)
@@ -1487,6 +1517,8 @@ class A2aServer:
         *,
         headers: Mapping[str, Any] | None = None,
         body: bytes | str | None = None,
+        from_http_socket: bool = False,
+        client_ip: str | None = None,
     ) -> tuple[int, dict[str, str], dict[str, Any]]:
         """In-process HTTP request handler (sandbox-safe; requires zero socket binds).
 
@@ -1503,8 +1535,20 @@ class A2aServer:
             "X-Content-Type-Options": "nosniff",
         }
 
-        if not self._is_host_header_allowed(req_headers):
+        if from_http_socket and not self.allow_non_loopback and client_ip is not None:
+            if not is_loopback_bind_host(client_ip):
+                return (403, base_resp_headers, {"ok": False, "error": "forbidden_non_loopback_peer"})
+
+        if not self._is_host_header_allowed(req_headers, require_host=from_http_socket):
             return (403, base_resp_headers, {"ok": False, "error": "forbidden_host_header"})
+
+        hdr_err = self._check_browser_and_content_headers(
+            req_headers,
+            http_method=http_method,
+            require_json_ct=from_http_socket and route == "/a2a",
+        )
+        if hdr_err is not None:
+            return (hdr_err[0], base_resp_headers, hdr_err[1])
 
         # Public Agent Card endpoint: ZERO non-public/custom-mount scope names or counts.
         if route == "/.well-known/agent.json":
@@ -1715,22 +1759,36 @@ class A2aServer:
                 pre_decision,
             )
 
-        # 4. Evaluate declarative cns/action_policy.yaml (if present or hooks active).
+        # 4. Prepare final MCP arguments FIRST so policy pre-check and CnsMcpServer bind identical canonical args.
         approval_token = skill_args.get("_approval_token")
         clean_args = {k: v for k, v in skill_args.items() if k not in ("_approval_token", "scope_id")}
-        primary_scope = effective_scopes[0] if effective_scopes else "public"
-        target_resource = str(clean_args.get("card_id") or clean_args.get("epic") or clean_args.get("lens_id") or "")
+        exclude_priv = not ("local_private" in viewer.visible or "repo_private" in viewer.visible)
+        run_verify = bool(clean_args.pop("verify", False)) if skill_name == "claim_and_verify_card" else False
+        verify_strict = bool(clean_args.pop("verify_strict", False)) if skill_name == "claim_and_verify_card" else False
+
+        call_args = dict(clean_args)
+        if spec["mcp_tool"] == "cns_skeptic_audit":
+            call_args.pop("card_id", None)
+        if spec["mcp_tool"] in ("cns_ready", "cns_recall_related", "cns_verify_repo") and exclude_priv:
+            call_args["exclude_private"] = True
+
+        actor_id = f"a2a:{token_label}"
+        target_resource = cns_action_policy.infer_target_resource(call_args)
+        policy_scope_id = cns_action_policy.infer_scope_id(call_args, default="repo_private")
+
+        # Pre-check declarative cns/action_policy.yaml WITHOUT consuming the single-use token here;
+        # CnsMcpServer._handle_tools_call performs the single atomic consume_approval=True on dispatch.
         pol_res = cns_action_policy.evaluate_action_policy(
             self.repo_root,
-            actor=f"a2a:{token_label}",
+            actor=actor_id,
             profile=token_profile,
             tool=str(spec["mcp_tool"]),
             effect_class=str(spec["effect_class"]),
             target_resource=target_resource,
-            scope_id=primary_scope,
-            args=clean_args,
+            scope_id=policy_scope_id,
+            args=call_args,
             approval_token=str(approval_token) if approval_token is not None else None,
-            consume_approval=True,
+            consume_approval=False,
             is_human_only_escape=False,
         )
         pol_verdict = str(pol_res.get("verdict") or "")
@@ -1740,13 +1798,13 @@ class A2aServer:
                 try:
                     req_rec = cns_action_policy.request_action_approval(
                         self.repo_root,
-                        actor=f"a2a:{token_label}",
+                        actor=actor_id,
                         profile=token_profile,
                         tool=str(spec["mcp_tool"]),
                         effect_class=str(spec["effect_class"]),
                         target_resource=target_resource,
-                        scope_id=primary_scope,
-                        args=clean_args,
+                        scope_id=policy_scope_id,
+                        args=call_args,
                         reason="; ".join(str(r) for r in (pol_res.get("reasons") or ["Action requires human approval."])),
                         rule_ids=list((pol_res.get("matched_rules") or {}).get("ask") or []),
                     )
@@ -1813,28 +1871,23 @@ class A2aServer:
                 gate_dec,
             )
 
-        # 5. Dispatch through CnsMcpServer preserving owns_paths, claim_epoch, and ViewerContext.
-        exclude_priv = not ("local_private" in viewer.visible or "repo_private" in viewer.visible)
+        # 5. Dispatch through CnsMcpServer preserving owns_paths, claim_epoch, ViewerContext,
+        # and forwarding _approval_token for single atomic consume_approval=True.
         mcp_srv = cns_mcp.CnsMcpServer(
             self.repo_root,
             profile=token_profile,
             agent=f"a2a-{token_label}",
             allowed_scopes=viewer.visible,
             viewer=viewer,
-            caller_identity=f"a2a:{token_fp}",
+            caller_identity=actor_id,
             caller_label=token_label,
             is_http=True,
         )
-        run_verify = bool(clean_args.pop("verify", False)) if skill_name == "claim_and_verify_card" else False
-        verify_strict = bool(clean_args.pop("verify_strict", False)) if skill_name == "claim_and_verify_card" else False
+        dispatch_args = dict(call_args)
+        if approval_token is not None:
+            dispatch_args["_approval_token"] = str(approval_token)
 
-        call_args = dict(clean_args)
-        if spec["mcp_tool"] == "cns_skeptic_audit":
-            call_args.pop("card_id", None)
-        if spec["mcp_tool"] in ("cns_ready", "cns_recall_related", "cns_verify_repo") and exclude_priv:
-            call_args["exclude_private"] = True
-
-        mcp_res = mcp_srv._handle_tools_call({"name": spec["mcp_tool"], "arguments": call_args})
+        mcp_res = mcp_srv._handle_tools_call({"name": spec["mcp_tool"], "arguments": dispatch_args})
         is_err, tool_payload = _extract_mcp_tool_payload(mcp_res)
         tool_payload = _strip_private_keys_if_public_only(tool_payload, sorted(viewer.visible))
 
@@ -1975,11 +2028,14 @@ def _make_a2a_handler(a2a_server: A2aServer) -> type[http.server.BaseHTTPRequest
 
         def _dispatch(self, method: str, body: bytes | None) -> None:
             hdrs = {k: v for k, v in self.headers.items()}
+            peer_ip = str(self.client_address[0] if self.client_address else "")
             code, resp_headers, payload = a2a_server.handle_request(
                 method,
                 self.path,
                 headers=hdrs,
                 body=body,
+                from_http_socket=True,
+                client_ip=peer_ip,
             )
             encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
             self.send_response(code)
