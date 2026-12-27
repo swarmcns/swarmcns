@@ -1288,6 +1288,7 @@ def load_worktree_config(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "clone_mode": "standard",
         "seed_from": [],
         "allow_cow_fallback": True,
+        "allocate_ports": False,
         "port_start": DEFAULT_WORKTREE_PORT_START,
         "port_span": DEFAULT_WORKTREE_PORT_SPAN,
     }
@@ -1344,8 +1345,16 @@ def load_worktree_config(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             coerced_fb = _coerce_opt_bool(raw["allow_cow_fallback"])
             if coerced_fb is not None:
                 out["allow_cow_fallback"] = coerced_fb
+        if "allocate_ports" in raw and raw["allocate_ports"] is not None:
+            coerced_ap = _coerce_opt_bool(raw["allocate_ports"])
+            if coerced_ap is not None:
+                out["allocate_ports"] = coerced_ap
         _apply_worktree_port_overrides(out, raw)
     if isinstance(raw_plural, dict) and raw_plural:
+        if "allocate_ports" in raw_plural and raw_plural["allocate_ports"] is not None:
+            coerced_ap_p = _coerce_opt_bool(raw_plural["allocate_ports"])
+            if coerced_ap_p is not None:
+                out["allocate_ports"] = coerced_ap_p
         _apply_worktree_port_overrides(out, raw_plural)
     return out
 
@@ -1363,10 +1372,12 @@ def validate_worktrees_config(cfg: dict[str, Any] | None) -> list[str]:
         return ["worktrees must be a mapping"]
 
     errors: list[str] = []
-    known = {"port_start", "port_span", "max_race_slots"}
+    known = {"port_start", "port_span", "max_race_slots", "allocate_ports"}
     unknown = sorted(k for k in raw if str(k) not in known)
     if unknown:
         errors.append(f"worktrees has unknown key(s): {', '.join(str(k) for k in unknown)}")
+    if "allocate_ports" in raw and raw["allocate_ports"] is not None and not isinstance(raw["allocate_ports"], bool):
+        errors.append("worktrees.allocate_ports must be a boolean")
     errors.extend(_validate_worktree_port_fields(raw, "worktrees"))
     if "max_race_slots" in raw and raw["max_race_slots"] is not None:
         mrs = raw["max_race_slots"]
@@ -1397,13 +1408,14 @@ def validate_worktree_config(cfg: dict[str, Any] | None) -> list[str]:
             "clone_mode",
             "seed_from",
             "allow_cow_fallback",
+            "allocate_ports",
             "port_start",
             "port_span",
         }
         unknown = sorted(k for k in raw if str(k) not in known)
         if unknown:
             errors.append(f"worktree has unknown key(s): {', '.join(str(k) for k in unknown)}")
-        for bk in ("enabled", "squash_merge_check", "allow_cow_fallback"):
+        for bk in ("enabled", "squash_merge_check", "allow_cow_fallback", "allocate_ports"):
             if bk in raw and raw[bk] is not None and not isinstance(raw[bk], bool):
                 errors.append(f"worktree.{bk} must be a boolean")
         if "clone_mode" in raw and raw["clone_mode"] is not None:

@@ -23,7 +23,7 @@ updated: "2026-12-26"
 
 ## Scope
 
-Execute Owner-authorized live bugfix patches in /Users/nova/swarmcns-hub (v1.0.1) and /Users/nova/hub-evaluator (v1.0.1): (1) swarmcns-hub: OIDC shared-edge JWKS + separate negative-kid cache (stop 60s rotation DoS), moderation.ts treeData.truncated fail-closed check + UNIQUE abuse-report atomic batch + layerB.rationale public redaction, composite (oidc_repo_id, pr_number) NAT-safe rate limiter, authenticated provisional.ts refutation lookup, move R2 ARTIFACTS.put after D1 webhook_deliveries claim, drop duplicate recomputeUserCredBalances, add 5 missing D1 composite indexes + webhook_deliveries/sessions expiry purge cron; (2) hub-evaluator: add concurrency cancel-in-progress groups across stage1-eval.yml, stage2-report.yml, evaluate-pr.yml and pin immutable SHA instead of @main. Record verification receipts here.
+Execute Owner-authorized live bugfix patches in `swarmcns/swarmcns-hub` (v1.0.1) and `swarmcns/hub-evaluator` (v1.0.1): (1) swarmcns-hub: OIDC shared-edge JWKS + separate negative-kid cache (stop 60s rotation DoS), moderation.ts treeData.truncated fail-closed check + UNIQUE abuse-report atomic batch + layerB.rationale public redaction, composite (oidc_repo_id, pr_number) NAT-safe rate limiter, authenticated provisional.ts refutation lookup, move R2 ARTIFACTS.put after D1 webhook_deliveries claim, drop duplicate recomputeUserCredBalances, add 5 missing D1 composite indexes + webhook_deliveries/sessions expiry purge cron; (2) hub-evaluator: add concurrency cancel-in-progress groups across stage1-eval.yml, stage2-report.yml, evaluate-pr.yml and pin immutable SHA instead of @main. Record verification receipts here.
 
 ## Acceptance
 

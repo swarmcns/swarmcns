@@ -27716,7 +27716,7 @@ def _main_bound(
                         epic_txt = f" epic={entry['epic']}" if entry.get("epic") else ""
                         recips = entry.get("resolved_recipients") or []
                         if entry.get("offline_fallback"):
-                            recip_txt = " [offline-fallback -> @all]"
+                            recip_txt = f" [offline-fallback -> {entry['to']}]"
                         elif recips:
                             recip_txt = f" [live recipients: {', '.join('@' + r for r in recips)}]"
                         else:

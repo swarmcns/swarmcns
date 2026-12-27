@@ -32,7 +32,7 @@ Scale SwarmCNS, Local Dashboard, SwarmCNS Hub, and Hub Evaluator cleanly across 
 
 - Zero-overhead Tier 0 invariant: `storage.mode: git_plain` and `board.mode: flat` remain default for `1–20` agent repos (zero daemons, zero `sqlite3` startup imports, zero forced migration).
 - Design-before-build gate: Project Owner approved `D-20261226-01..07`; execution proceeds strictly Wave 1 (`BUG-01..03`) -> Wave 2 (`S1-01..S4-01`) -> Wave 3 (`S5-01..S5-04`), each ending with a mandatory Adversarial Bug/Gap/Seam/Improvement Polish Round, follow-on absorption, and next-wave `/swarm` handoff prompt.
-- Cross-repo boundary: Companion PRs in `/Users/nova/swarmcns-hub` and `/Users/nova/hub-evaluator` are Project-Owner-authorized (`D-20261226-06`, `D-20261226-07`) and execute inside their dedicated repo checkouts with receipts logged under `specs/EPIC_066_HSC/evidence/`.
+- Cross-repo boundary: Companion PRs in `swarmcns/swarmcns-hub` and `swarmcns/hub-evaluator` are Project-Owner-authorized (`D-20261226-06`, `D-20261226-07`) and execute inside their dedicated repo checkouts with receipts logged under `specs/EPIC_066_HSC/evidence/`.
 - `PRIV-06` noninterference: All sharded board channels, digests, and SQLite views must strictly partition by `scope_id` and obey `ShardedDigestScopeMatrix.lean`.
 - Follow `AGENTS.md` and `docs/RELEASE_PLAYBOOK.md` (Gates 0–6) before shipping `v2.11.0`.
 

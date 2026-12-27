@@ -567,13 +567,13 @@ def _find_priv06_hits(
     if repo_root is not None:
         try:
             policy = cns_privacy.load_privacy_policy(repo_root)
-            streams = cns_privacy._load_configured_streams(repo_root)  # noqa: SLF001
+            streams = cns_privacy._load_all_configured_streams(repo_root)  # noqa: SLF001
             priv_epics, pfx_id_re, pfx_num_re, exact_re = cns_privacy._priv06_epic_scope(  # noqa: SLF001
                 repo_root, streams, policy
             )
-            for ep in sorted(priv_epics):
-                if ep and re.search(rf"\b{re.escape(ep)}\b", text):
-                    hits.append(f"private_epic:{cns_privacy.private_ref_token(ep)}")
+            epic_idx = cns_privacy._get_priv06_epic_index(repo_root, priv_epics)  # noqa: SLF001
+            for ep in sorted(epic_idx.match_word_positions(text)):
+                hits.append(f"private_epic:{cns_privacy.private_ref_token(ep)}")
             for rx in (pfx_id_re, pfx_num_re, exact_re):
                 if rx is not None:
                     for m in rx.finditer(text):
