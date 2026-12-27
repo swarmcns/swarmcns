@@ -585,10 +585,52 @@ DEFAULT_PRICING_FALLBACK: dict[str, Any] = {
             "cache_read_per_1m": 0.125,
             "billing_mode": "api",
         },
+        "o1": {
+            "input_per_1m": 15.0,
+            "output_per_1m": 60.0,
+            "cache_read_per_1m": 7.50,
+            "billing_mode": "api",
+        },
         "o3": {
             "input_per_1m": 2.0,
             "output_per_1m": 8.0,
             "cache_read_per_1m": 0.50,
+            "billing_mode": "api",
+        },
+        "gemini-4-pro": {
+            "input_per_1m": 2.0,
+            "output_per_1m": 12.0,
+            "cache_read_per_1m": 0.20,
+            "billing_mode": "api",
+        },
+        "gemini-4-flash": {
+            "input_per_1m": 0.50,
+            "output_per_1m": 3.0,
+            "cache_read_per_1m": 0.05,
+            "billing_mode": "api",
+        },
+        "qwen3-235b-a22b": {
+            "input_per_1m": 0.20,
+            "output_per_1m": 0.60,
+            "cache_read_per_1m": 0.0,
+            "billing_mode": "api",
+        },
+        "qwen3-coder": {
+            "input_per_1m": 0.30,
+            "output_per_1m": 1.20,
+            "cache_read_per_1m": 0.0,
+            "billing_mode": "api",
+        },
+        "qwen3-max": {
+            "input_per_1m": 1.20,
+            "output_per_1m": 6.0,
+            "cache_read_per_1m": 0.0,
+            "billing_mode": "api",
+        },
+        "qwen2.5": {
+            "input_per_1m": 0.18,
+            "output_per_1m": 0.54,
+            "cache_read_per_1m": 0.0,
             "billing_mode": "api",
         },
         "gemini-2.5-pro": {

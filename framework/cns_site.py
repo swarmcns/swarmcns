@@ -9270,7 +9270,7 @@ def _run_policy_studio_action(ctx: _RepoContext, body: dict[str, Any], *, actor:
     if mode == "simulate":
         scenarios = body.get("scenarios") if isinstance(body.get("scenarios"), list) else [
             {"id": "read-only-status", "action": "read", "mutating": False, "path": "README.md"},
-            {"id": "constitution-edit", "action": "edit", "mutating": True, "path": "eos/constitution.yaml"},
+            {"id": "constitution-edit", "action": "edit", "mutating": True, "path": "cns/constitution.yaml"},
             {"id": "code-edit", "action": "edit", "mutating": True, "path": "src/app.py"},
         ]
         sim_res = mand_mod.simulate_policy(pol_dict, scenarios, repo_root=ctx.repo_root)
@@ -10689,7 +10689,7 @@ def _collect_streams_settings_payload(ctx: "_RepoContext", *, viewer: Any = None
         shared_rel = shared_cfg.resolve().relative_to(repo_root).as_posix()
     except ValueError:
         shared_rel = "cns/cns_repo_config.yaml"
-    default_local_rel = ".eos-local/cns_local_streams.yaml"
+    default_local_rel = ".cns-local/cns_local_streams.yaml"
 
     lock_info = _read_master_skeptic_lock_state(repo_root)
     scope = lock_info["scope"]
@@ -20086,7 +20086,11 @@ def create_live_server(
                 detected_purposes = list(ini_mod.detect_repo_purposes(ctx.repo_root))
                 active_purposes = configured_purposes or list(detected_purposes)
                 plan_preview = ini_mod.build_purpose_plan(active_purposes)
-                policy_exists = (ctx.repo_root / "cns" / "action_policy.yaml").is_file()
+                _ap_mod_rp = _lazy_import_framework_module("cns_action_policy")
+                if _ap_mod_rp is not None and hasattr(_ap_mod_rp, "action_policy_exists"):
+                    policy_exists = bool(_ap_mod_rp.action_policy_exists(ctx.repo_root))
+                else:
+                    policy_exists = (ctx.repo_root / "cns" / "action_policy.yaml").is_file()
                 self._send_json(
                     200,
                     {
@@ -20779,7 +20783,7 @@ def create_live_server(
                     try:
                         has_no_disk_idx = bool(fr_mod.viewer_has_no_disk_index_mount(ctx.repo_root, viewer=req_viewer))
                     except Exception:  # noqa: BLE001
-                        has_no_disk_idx = False
+                        has_no_disk_idx = True
                 asset_res = ext_mod.resolve_dashboard_plugin_asset(
                     route_path,
                     repo_root=ctx.repo_root,
@@ -21511,6 +21515,7 @@ def create_live_server(
                             human_origin_verified=True,
                             note=str(body.get("note") or body.get("reason") or ""),
                         )
+                        ctx.invalidate_cache()
                         self._send_json(200, {"ok": True, "action": "approved", **res}, cache_control="no-store")
                     else:
                         res = ap_mod.deny_action(
@@ -21519,6 +21524,7 @@ def create_live_server(
                             actor=actor_handle,
                             reason=str(body.get("reason") or body.get("note") or ""),
                         )
+                        ctx.invalidate_cache()
                         self._send_json(200, {"ok": True, "action": "denied", **res}, cache_control="no-store")
                 except ap_mod.ActionApprovalError as exc:
                     self._send_json(
@@ -21648,13 +21654,19 @@ def create_live_server(
                     )
                     return
                 ctx.invalidate_cache()
+                _ap_mod_post = _lazy_import_framework_module("cns_action_policy")
+                _post_pol_exists = (
+                    bool(_ap_mod_post.action_policy_exists(ctx.repo_root))
+                    if (_ap_mod_post is not None and hasattr(_ap_mod_post, "action_policy_exists"))
+                    else (ctx.repo_root / "cns" / "action_policy.yaml").is_file()
+                )
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "purposes": res.get("purposes") or [],
                         "purpose_plan": res.get("purpose_plan") or {},
-                        "action_policy_exists": (ctx.repo_root / "cns" / "action_policy.yaml").is_file(),
+                        "action_policy_exists": _post_pol_exists,
                     },
                     cache_control="no-store",
                 )

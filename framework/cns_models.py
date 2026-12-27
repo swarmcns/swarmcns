@@ -101,6 +101,12 @@ _FAMILY_TO_LAB: dict[str, str] = {
     "anthropic_claude": "anthropic",
     "openai": "openai",
     "xai_grok": "xai",
+    "deepseek": "deepseek",
+    "alibaba_qwen": "qwen",
+    "meta_llama": "meta",
+    "mistral": "mistral",
+    "microsoft_phi": "microsoft",
+    "cohere": "cohere",
 }
 
 _CANONICAL_LAB_ALIASES: dict[str, str] = {
@@ -304,7 +310,7 @@ def resolve_model_lab(raw_model_or_spec: Any, *, provider: str = "") -> str:
     else:
         raw_model = str(raw_model_or_spec or "").strip()
 
-    if raw_provider == "local" and raw_model.lower() in ("", "local", "cns-local", "builtin"):
+    if raw_provider == "local" and raw_model.lower() in ("", "local", "cns-local", "eos-local", "builtin"):
         return "local_builtin"
 
     fam = cns_llm_router.resolve_model_family(raw_model, provider=raw_provider)

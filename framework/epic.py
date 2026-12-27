@@ -22634,7 +22634,10 @@ def _handle_followon_cli(args: argparse.Namespace) -> int:
     return 2
 
 
-def _register_ambient_and_openapi_subparsers(sub: argparse._SubParsersAction[Any]) -> None:
+def _register_ambient_and_openapi_subparsers(
+    sub: argparse._SubParsersAction[Any],
+    _argv: list[str] | None = None,
+) -> None:
     amb_p = sub.add_parser("ambient", help="cross-chat ambient discovery, path leases, and single-spokesperson conflict arbitration")
     amb_sub = amb_p.add_subparsers(dest="ambient_cmd", required=True)
 
@@ -22753,9 +22756,16 @@ def _register_ambient_and_openapi_subparsers(sub: argparse._SubParsersAction[Any
     oa_call.add_argument("--repo", type=Path, default=None, help="repository root")
     oa_call.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
-    import cns_cred_gateway as _cns_cg_cli  # noqa: PLC0415
+    _oa_tok_set = set(_argv or ())
+    if _argv and "openapi" in _oa_tok_set:
+        import cns_cred_gateway as _cns_cg_cli  # noqa: PLC0415
 
-    _cns_cg_cli.register_cli_subparsers(oa_sub)
+        _cns_cg_cli.register_cli_subparsers(oa_sub)
+    elif not _argv or "-h" in _oa_tok_set or "--help" in _oa_tok_set:
+        oa_sub.add_parser(
+            "proxy",
+            help="run a loopback credential-isolated HTTP proxy enforcing action_policy.yaml",
+        )
 
 
 def _handle_ambient_cmd(args: argparse.Namespace, repo_root: Path) -> int:
@@ -26020,24 +26030,69 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     lp_ev.add_argument("--force", action="store_true", help="human override allowing iteration in non-Green budget zone")
     lp_ev.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
-    import cns_a2a as _cns_a2a_cli  # noqa: PLC0415
-    import cns_action_policy as _cns_ap_cli  # noqa: PLC0415
-    import cns_blind_review as _cns_br_cli  # noqa: PLC0415
     import cns_gc as _cns_gc_cli  # noqa: PLC0415
     import cns_housekeep as _cns_hk_cli  # noqa: PLC0415
-    import cns_lane_check as _cns_lc_cli  # noqa: PLC0415
     import cns_upstream as _cns_up_cli  # noqa: PLC0415
 
-    _cns_a2a_cli.register_cli_subparsers(sub)
-    _cns_ap_cli.register_cli_subparsers(sub)
-    _cns_br_cli.register_cli_subparsers(sub, common)
-    _cns_lc_cli.register_cli_subparsers(sub)
-    st_p = sub.add_parser("storage", help="Storage Substrate SPI operations (safe authoritative mount relocation)")
-    st_sub = st_p.add_subparsers(dest="storage_cmd", required=True)
-    import cns_storage_relocate as _cns_sr_cli  # noqa: PLC0415
+    _tok_set = set(_argv or ())
+    _want_help = "-h" in _tok_set or "--help" in _tok_set
 
-    _cns_sr_cli.register_cli_subparsers(st_sub)
-    if _argv and "pod" in _argv:
+    if _argv and "a2a" in _tok_set:
+        import cns_a2a as _cns_a2a_cli  # noqa: PLC0415
+
+        _cns_a2a_cli.register_cli_subparsers(sub)
+    elif _want_help or not _argv:
+        sub.add_parser(
+            "a2a",
+            parents=[common],
+            help="zero-dependency loopback-first A2A protocol bridge",
+        )
+    if _argv and "approve-action" in _tok_set:
+        import cns_action_policy as _cns_ap_cli  # noqa: PLC0415
+
+        _cns_ap_cli.register_cli_subparsers(sub)
+    elif _want_help or not _argv:
+        sub.add_parser(
+            "approve-action",
+            parents=[common],
+            help="list, approve (mint single-use token), or deny pending action policy requests",
+        )
+    if _argv and ("review-packet" in _tok_set or "verify-roundtrip" in _tok_set):
+        import cns_blind_review as _cns_br_cli  # noqa: PLC0415
+
+        _cns_br_cli.register_cli_subparsers(sub, common)
+    elif _want_help or not _argv:
+        sub.add_parser(
+            "review-packet",
+            parents=[common],
+            help="build a deterministic reasoning-stripped blind review packet",
+        )
+        sub.add_parser(
+            "verify-roundtrip",
+            help="verify a blind cross-vendor formal<->natural round-trip and emit cns.epistemic.roundtrip.v1 receipt",
+        )
+    if _argv and "lane-check" in _tok_set:
+        import cns_lane_check as _cns_lc_cli  # noqa: PLC0415
+
+        _cns_lc_cli.register_cli_subparsers(sub)
+    elif _want_help or not _argv:
+        sub.add_parser(
+            "lane-check",
+            parents=[common],
+            help="verify volunteer swarm lane isolation and subscription cap guards",
+        )
+    if _argv and "storage" in _tok_set:
+        st_p = sub.add_parser("storage", help="Storage Substrate SPI operations (safe authoritative mount relocation)")
+        st_sub = st_p.add_subparsers(dest="storage_cmd", required=True)
+        import cns_storage_relocate as _cns_sr_cli  # noqa: PLC0415
+
+        _cns_sr_cli.register_cli_subparsers(st_sub)
+    elif _want_help or not _argv:
+        sub.add_parser(
+            "storage",
+            help="Storage Substrate SPI operations (safe authoritative mount relocation)",
+        )
+    if _argv and "pod" in _tok_set:
         import cns_pods as _cns_pods_cli  # noqa: PLC0415
 
         _cns_pods_cli.register_cli_subparsers(sub)
@@ -26049,7 +26104,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     _cns_gc_cli.register_gc_subparser(sub)
     _cns_hk_cli.register_housekeep_subparser(sub)
     _cns_up_cli.register_upstream_subparser(sub)
-    _register_ambient_and_openapi_subparsers(sub)
+    _register_ambient_and_openapi_subparsers(sub, _argv=_argv)
     _register_chain_and_followon_subparsers(sub)
 
     # Allow enabled optional modules to register their own CLI subcommands dynamically.
@@ -26114,10 +26169,40 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
         "ready", "find", "search", "cards", "today", "ledger", "inventory",
         "validate", "stale", "agents", "join", "verify-repo", "xray",
         "audit-public", "replay", "check-pr", "merge-audit",
-        "lane-check", "review-packet", "verify-roundtrip",
+        "lane-check",
     }
     if cmd in read_only_top:
         return False
+    if cmd in ("review-packet", "verify-roundtrip"):
+        return getattr(args, "output_path", None) is not None
+    if cmd == "frontier":
+        fcmd = str(getattr(args, "frontier_cmd", "") or "")
+        if fcmd == "status":
+            return False
+        if fcmd == "export":
+            return getattr(args, "output", None) is not None
+        return True
+    if cmd == "a2a":
+        acmd = str(getattr(args, "a2a_cmd", "") or "")
+        if acmd == "card":
+            return False
+        if acmd == "token":
+            return str(getattr(args, "a2a_token_cmd", "") or "") != "list"
+        return True
+    if cmd == "approve-action":
+        return not bool(getattr(args, "list_requests", False))
+    if cmd == "models":
+        mcmd = str(getattr(args, "models_cmd", "") or "")
+        if mcmd in {"", "status"}:
+            return False
+        if mcmd == "preset":
+            pcmd = str(getattr(args, "models_preset_cmd", "") or "")
+            if pcmd == "list":
+                return False
+            if pcmd == "apply":
+                return not bool(getattr(args, "dry_run", False))
+            return True
+        return True
     if cmd == "hub":
         hcmd = str(getattr(args, "hub_cmd", "") or "")
         if hcmd == "init":
@@ -26162,7 +26247,11 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
     if cmd == "hints":
         return str(getattr(args, "hints_cmd", "") or "") not in {"list", "show"}
     if cmd == "recall":
-        return bool(getattr(args, "backfill_hebbian", False) or getattr(args, "rebuild", False))
+        return bool(
+            getattr(args, "backfill_hebbian", False)
+            or getattr(args, "rebuild", False)
+            or (bool(getattr(args, "consolidate", False)) and not bool(getattr(args, "dry_run", False)))
+        )
     if cmd == "ambient":
         return str(getattr(args, "ambient_cmd", "") or "") not in {"status", "list"}
     if cmd == "openapi":
