@@ -222,6 +222,87 @@ _SINGLETON_LOCK = threading.RLock()
 _SINGLETON_STORES: dict[tuple[Path, str], GitPlainStore] = {}
 _REPO_LOCKS: dict[Path, threading.RLock] = {}
 
+O_APPEND_MAX_LINE_BYTES: int = 4096
+VALID_FSYNC_MODES: tuple[str, ...] = ("strict", "batch", "checkpoint")
+_CARD_EVENT_SHARD_RE = re.compile(
+    r"(?:^|/)(?:_cns|_eos)/events/cards/[0-9a-f]{2}/[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$"
+)
+
+
+def is_card_event_shard_path(logical_key: str) -> bool:
+    """Return True for sharded card event JSONL logs eligible for POSIX ``O_APPEND``."""
+    return bool(_CARD_EVENT_SHARD_RE.search(str(logical_key or "").replace("\\", "/")))
+
+
+def fast_o_append_line(
+    target: Path,
+    line_bytes: bytes,
+    *,
+    mode: int | None = None,
+    fsync_mode: str = "strict",
+) -> tuple[os.stat_result, int]:
+    """Append a single ``<= 4 KiB`` JSONL line via POSIX ``O_APPEND`` without full-file rewrite.
+
+    Returns ``(post_stat, bytes_written)``. Respects ``fsync_mode``:
+      - ``"strict"``: calls ``os.fsync(fd)`` on every append.
+      - ``"batch"`` / ``"checkpoint"``: skips per-line ``fsync`` so high-churn event
+        logs avoid 2x fsync amplification; callers flush at wave/checkpoint boundaries.
+    """
+    if fsync_mode not in VALID_FSYNC_MODES:
+        raise ValueError(f"Invalid fsync_mode {fsync_mode!r}; expected one of {VALID_FSYNC_MODES}")
+    payload = line_bytes if line_bytes.endswith(b"\n") else line_bytes + b"\n"
+    if len(payload) > O_APPEND_MAX_LINE_BYTES:
+        raise ValueError(f"O_APPEND fast path requires <= {O_APPEND_MAX_LINE_BYTES} bytes, got {len(payload)}")
+    if target.is_symlink():
+        raise PathEscapeError(f"Refusing symlink target for O_APPEND: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    file_mode = 0o600 if mode == 0o600 else (mode if mode is not None else 0o644)
+    try:
+        fd = os.open(str(target), open_flags, file_mode)
+    except OSError as exc:
+        if getattr(exc, "errno", None) == errno.ELOOP:
+            raise PathEscapeError(f"Refusing symlink traversal for O_APPEND: {target}") from exc
+        raise StorageError(f"Failed to open {target} for O_APPEND: {exc}") from exc
+    try:
+        st_before = os.fstat(fd)
+        if not stat.S_ISREG(st_before.st_mode):
+            raise PathEscapeError(f"Refusing non-regular file for O_APPEND: {target}")
+        if mode is not None:
+            try:
+                os.fchmod(fd, mode)
+            except OSError:
+                pass
+        # O(1) tail-byte newline check only when file already has content
+        write_buf = payload
+        if st_before.st_size > 0:
+            try:
+                rfd = os.open(str(target), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    os.lseek(rfd, -1, os.SEEK_END)
+                    if os.read(rfd, 1) != b"\n":
+                        write_buf = b"\n" + payload
+                finally:
+                    os.close(rfd)
+            except OSError:
+                pass
+        written = os.write(fd, write_buf)
+        if written != len(write_buf):
+            # Finish short write defensively
+            view = memoryview(write_buf)[written:]
+            while view:
+                n = os.write(fd, view)
+                if n <= 0:
+                    raise StorageError(f"Short O_APPEND write stalled for {target}")
+                view = view[n:]
+                written += n
+        if fsync_mode == "strict":
+            os.fsync(fd)
+        post_st = os.fstat(fd)
+        return post_st, written
+    finally:
+        os.close(fd)
+
 
 def _import_atomic() -> Any:
     """Lazy-import ``_atomic`` only during mutations to keep read/startup paths yaml-free."""
@@ -663,8 +744,11 @@ class GitPlainStore:
         mount_id: str = DEFAULT_MOUNT,
         default_scope: ScopeId | None = None,
         scope_resolver: Callable[[ObjRef, Path], ScopeId] | None = None,
+        fsync_mode: str = "strict",
     ) -> None:
         validate_mount_id(mount_id)
+        if fsync_mode not in VALID_FSYNC_MODES:
+            raise ValueError(f"Invalid fsync_mode {fsync_mode!r}; expected one of {VALID_FSYNC_MODES}")
         if default_scope is None:
             eff_default_scope: ScopeId = (
                 SCOPE_PUBLIC if mount_id == DEFAULT_MOUNT else SCOPE_REPO_PRIVATE
@@ -675,6 +759,7 @@ class GitPlainStore:
         self._mount_id: str = mount_id
         self._default_scope: ScopeId = eff_default_scope
         self._scope_resolver = scope_resolver
+        self._fsync_mode: str = fsync_mode
         self._caps = StoreCapabilities(
             backend_id=DEFAULT_BACKEND,
             posix_path_backed=True,
@@ -2179,6 +2264,44 @@ class GitPlainStore:
                         idempotency_key=idempotency_key,
                         deduplicated=True,
                     )
+
+            # Fast POSIX O_APPEND path for <= 4 KiB sharded card event JSONL records
+            # (eliminates O(N^2) full-file rewrite and 2x fsync amplification).
+            if (
+                idempotency_key is None
+                and len(line_bytes) <= O_APPEND_MAX_LINE_BYTES
+                and line_bytes.count(b"\n") == 1
+                and is_card_event_shard_path(eff_ref.logical_key)
+            ):
+                eff_mode = 0o600 if eff_write_scope == SCOPE_LOCAL_PRIVATE else None
+                fsync_mode = str(getattr(self, "_fsync_mode", "strict"))
+                existed_fast = target.exists()
+                prev_scope_fast = (
+                    self._resolve_scope(eff_ref, target, b"") if existed_fast else None
+                )
+                defer_fast_scope = (
+                    existed_fast
+                    and prev_scope_fast is not None
+                    and _is_broadening_scope_change(prev_scope_fast, eff_write_scope)
+                )
+                if not defer_fast_scope and eff_write_scope != SCOPE_REPO_PRIVATE:
+                    self._record_scope_locked(eff_ref.logical_key, eff_write_scope, line_bytes)
+                post_st, _written = fast_o_append_line(
+                    target, line_bytes, mode=eff_mode, fsync_mode=fsync_mode
+                )
+                if defer_fast_scope:
+                    self._record_scope_locked(eff_ref.logical_key, eff_write_scope, line_bytes)
+                line_hash = hashlib.sha256(line_bytes).hexdigest()
+                new_ver = _compute_version_token(post_st, line_hash)
+                return AppendResult(
+                    ref=eff_ref,
+                    scope_id=eff_write_scope,
+                    seq=0,
+                    version_token=new_ver,
+                    content_hash=line_hash,
+                    idempotency_key=None,
+                    deduplicated=False,
+                )
 
             existing = b""
             if target.exists():

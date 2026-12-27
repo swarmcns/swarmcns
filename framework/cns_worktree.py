@@ -1405,13 +1405,34 @@ def _write_worktree_env_file(
     return env_path
 
 
+def _tier1_lineage_store(primary: Path) -> Any | None:
+    """Lazily open Tier-1 ``leases.sqlite`` store ONLY when ``storage.mode: git_indexed``."""
+    try:
+        if __package__:
+            from . import cns_scale
+        else:  # pragma: no cover
+            import cns_scale  # type: ignore[no-redef]
+        if not cns_scale.is_tier1_indexed(primary):
+            return None
+        return cns_scale._open_tier1_store(primary)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _remove_worktree_lineage_entry(primary: Path, wt_path: Path | str) -> bool:
-    """Remove ``wt_path`` from ``worktree_lineage.json`` under lock so its port range is freed."""
+    """Remove ``wt_path`` from ``worktree_lineage.json`` (and Tier-1 ``leases.sqlite`` if active)."""
     wt_key = str(_realpath_path(wt_path))
+    removed_sqlite = False
+    t1 = _tier1_lineage_store(primary)
+    if t1 is not None:
+        try:
+            removed_sqlite = bool(t1.delete_worktree_lineage(wt_key))
+        finally:
+            t1.close()
     with worktree_lineage_lock(primary):
         data = load_worktree_lineage(primary)
         if wt_key not in data["worktrees"]:
-            return False
+            return removed_sqlite
         del data["worktrees"][wt_key]
         _write_json_atomic(worktree_lineage_path(primary), data, mode=0o600)
         return True
@@ -2098,6 +2119,12 @@ def record_worktree_lineage(
         entry["read_only"] = bool(eff_ro)
         data["worktrees"][wt_key] = entry
         _write_json_atomic(worktree_lineage_path(primary), data, mode=0o600)
+    t1 = _tier1_lineage_store(primary)
+    if t1 is not None:
+        try:
+            t1.upsert_worktree_lineage(wt_key, entry)
+        finally:
+            t1.close()
     return {
         "base_commit": eff_base,
         "parent_branch": eff_parent,
@@ -2223,8 +2250,21 @@ def get_worktree_lineage(repo_root: Path | str, worktree_path: Path | str) -> di
     """Return recorded ``forked_from`` metadata for ``worktree_path``, or None if absent."""
     primary = resolve_primary_repo_root(repo_root)
     wt_resolved = _realpath_path(worktree_path)
+    wt_key = str(wt_resolved)
+    t1 = _tier1_lineage_store(primary)
+    if t1 is not None:
+        try:
+            rec_sql = t1.get_worktree_lineage(wt_key)
+            if isinstance(rec_sql, dict):
+                return {
+                    "base_commit": rec_sql.get("base_commit"),
+                    "parent_branch": rec_sql.get("parent_branch"),
+                    "card_uid": rec_sql.get("card_uid"),
+                }
+        finally:
+            t1.close()
     data = load_worktree_lineage(primary)
-    rec = data["worktrees"].get(str(wt_resolved))
+    rec = data["worktrees"].get(wt_key)
     if not isinstance(rec, dict):
         return None
     return {

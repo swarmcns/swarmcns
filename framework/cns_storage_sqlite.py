@@ -270,6 +270,55 @@ _STATE_SCHEMA_SQL: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_revision_blobs_mount_key
         ON revision_blobs(mount_id, logical_key, rev_seq)
     """,
+    """
+    CREATE TABLE IF NOT EXISTS card_index (
+        mount_id TEXT NOT NULL,
+        epic_id TEXT NOT NULL,
+        card_id TEXT NOT NULL,
+        card_uid TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        owner TEXT,
+        claim_epoch INTEGER NOT NULL DEFAULT 0,
+        priority TEXT NOT NULL DEFAULT '',
+        stage TEXT NOT NULL DEFAULT '',
+        owns_paths_json TEXT NOT NULL DEFAULT '[]',
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (mount_id, epic_id, card_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_card_index_status
+        ON card_index(mount_id, status, epic_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS card_edges (
+        mount_id TEXT NOT NULL,
+        epic_id TEXT NOT NULL,
+        from_card_id TEXT NOT NULL,
+        to_card_id TEXT NOT NULL,
+        edge_kind TEXT NOT NULL DEFAULT 'depends_on',
+        PRIMARY KEY (mount_id, epic_id, from_card_id, to_card_id, edge_kind)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS card_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        mount_id TEXT NOT NULL,
+        epic_id TEXT NOT NULL,
+        card_id TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_card_events_lookup
+        ON card_events(mount_id, epic_id, card_id, seq)
+    """,
 )
 
 _LEASES_SCHEMA_SQL: tuple[str, ...] = (
@@ -316,6 +365,74 @@ _LEASES_SCHEMA_SQL: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_cns_mutexes_lookup
         ON cns_mutexes(mount_id, scope, mutex_key, expires_at_epoch)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS path_trie_leases (
+        mount_id TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        namespace TEXT NOT NULL DEFAULT 'path',
+        pattern TEXT NOT NULL,
+        static_prefix TEXT NOT NULL DEFAULT '',
+        is_glob INTEGER NOT NULL DEFAULT 0,
+        is_wildcard INTEGER NOT NULL DEFAULT 0,
+        lease_mode TEXT NOT NULL DEFAULT 'exclusive',
+        holder TEXT,
+        card_uid TEXT NOT NULL,
+        claim_epoch INTEGER NOT NULL DEFAULT 0,
+        fencing_token INTEGER NOT NULL DEFAULT 0,
+        expires_at_epoch INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (mount_id, card_uid, pattern)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_path_trie_prefix
+        ON path_trie_leases(mount_id, namespace, static_prefix, is_wildcard, status)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_path_trie_expiry
+        ON path_trie_leases(mount_id, status, expires_at_epoch)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS worktree_lineage (
+        mount_id TEXT NOT NULL,
+        worktree_path TEXT NOT NULL,
+        card_uid TEXT,
+        base_commit TEXT,
+        parent_branch TEXT,
+        port_base INTEGER,
+        port_span INTEGER,
+        port_end INTEGER,
+        read_only INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (mount_id, worktree_path)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ambient_sessions (
+        mount_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        scope_id TEXT NOT NULL DEFAULT 'repo_private',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        expires_at_epoch INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (mount_id, session_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ambient_conflicts (
+        mount_id TEXT NOT NULL,
+        conflict_id TEXT NOT NULL,
+        scope_id TEXT NOT NULL DEFAULT 'repo_private',
+        status TEXT NOT NULL DEFAULT 'open',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        resolved_at_epoch INTEGER,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (mount_id, conflict_id)
+    )
     """,
 )
 
@@ -369,6 +486,64 @@ _BOARD_SCHEMA_SQL: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_board_messages_mount_scope_seq
         ON board_messages(mount_id, scope_id, seq)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS presence (
+        mount_id TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        agent_uid TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        last_seen_epoch INTEGER NOT NULL DEFAULT 0,
+        expires_at_epoch INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (mount_id, agent_uid)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_presence_expiry
+        ON presence(mount_id, expires_at_epoch)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS cursors (
+        mount_id TEXT NOT NULL,
+        agent_uid TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        last_seq INTEGER NOT NULL DEFAULT 0,
+        last_msg_id TEXT,
+        byte_offset INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (mount_id, agent_uid, channel)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS digests (
+        mount_id TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        since_seq INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (mount_id, scope_id, channel, since_seq)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS cortex_facts (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        mount_id TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        fact_type TEXT NOT NULL,
+        target_key TEXT NOT NULL,
+        approach_hash TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL,
+        verify_receipt_sha TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_cortex_facts_lookup
+        ON cortex_facts(mount_id, scope_id, fact_type, target_key)
     """,
 )
 
@@ -434,9 +609,17 @@ def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
     return any(tok in msg for tok in _BUSY_ERROR_SUBSTRINGS)
 
 
-def _run_with_retry(fn: Callable[[], Any], *, max_attempts: int = SQLITE_MAX_RETRY_ATTEMPTS) -> Any:
-    """Execute a short SQLite operation with bounded jittered retry on lock/busy contention."""
-    attempts = max(1, min(int(max_attempts), SQLITE_MAX_RETRY_ATTEMPTS))
+def _run_with_retry(
+    fn: Callable[[], Any],
+    *,
+    max_attempts: int = SQLITE_MAX_RETRY_ATTEMPTS,
+    retry_min_s: float = SQLITE_RETRY_MIN_S,
+    retry_max_s: float = SQLITE_RETRY_MAX_S,
+) -> Any:
+    """Execute a short SQLite operation with bounded jittered exponential backoff on lock/busy."""
+    attempts = max(1, min(int(max_attempts), 20))
+    lo = max(0.001, float(retry_min_s))
+    hi_cap = max(lo, float(retry_max_s))
     last_exc: sqlite3.OperationalError | None = None
     for idx in range(attempts):
         try:
@@ -447,7 +630,9 @@ def _run_with_retry(fn: Callable[[], Any], *, max_attempts: int = SQLITE_MAX_RET
             last_exc = exc
             if idx + 1 >= attempts:
                 break
-            time.sleep(random.uniform(SQLITE_RETRY_MIN_S, SQLITE_RETRY_MAX_S))
+            base = lo * (2 ** idx)
+            hi = min(hi_cap, max(lo, base))
+            time.sleep(random.uniform(lo * 0.5, hi))
     assert last_exc is not None
     raise StorageError(f"SQLite busy/locked after {attempts} bounded retries: {last_exc}") from last_exc
 
@@ -589,11 +774,30 @@ _INITIALIZED_DB_LOCK = threading.RLock()
 _INITIALIZED_DB_SIGNATURES: dict[Path, tuple[int, int]] = {}
 
 
+def _ensure_board_message_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently add Tier-1 ``channel`` and ``pinned`` columns to pre-existing ``board_messages`` tables."""
+    try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(board_messages)").fetchall()}
+    except sqlite3.Error:
+        return
+    if not cols:
+        return
+    if "channel" not in cols:
+        conn.execute("ALTER TABLE board_messages ADD COLUMN channel TEXT NOT NULL DEFAULT 'global'")
+    if "pinned" not in cols:
+        conn.execute("ALTER TABLE board_messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+
+
 def _open_hardened_db(
     db_path: Path,
     schema_sql: Sequence[str],
     *,
     force_init: bool = False,
+    busy_timeout_ms: int = SQLITE_BUSY_TIMEOUT_MS,
+    max_retry_attempts: int = SQLITE_MAX_RETRY_ATTEMPTS,
+    retry_min_s: float = SQLITE_RETRY_MIN_S,
+    retry_max_s: float = SQLITE_RETRY_MAX_S,
+    fsync_mode: str = "batch",
 ) -> sqlite3.Connection:
     """Open a hardened ``0o600`` WAL SQLite database with ``O_NOFOLLOW`` and no extensions."""
     if os.path.islink(str(db_path)) or db_path.is_symlink():
@@ -641,9 +845,10 @@ def _open_hardened_db(
     if os.path.islink(str(db_path)) or db_path.is_symlink():
         raise PathEscapeError(f"Refusing symlinked sqlite_local DB path: {db_path}")
 
+    eff_busy = max(500, int(busy_timeout_ms))
     conn = sqlite3.connect(
         str(db_path),
-        timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+        timeout=eff_busy / 1000.0,
         isolation_level=None,
         check_same_thread=False,
     )
@@ -652,16 +857,24 @@ def _open_hardened_db(
         conn.enable_load_extension(False)
 
     def _init() -> None:
-        conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS};")
+        conn.execute(f"PRAGMA busy_timeout={eff_busy};")
         conn.execute("PRAGMA foreign_keys=ON;")
         if need_init:
             conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
+            sync_pragma = "FULL" if fsync_mode == "strict" else "NORMAL"
+            conn.execute(f"PRAGMA synchronous={sync_pragma};")
             for stmt in schema_sql:
                 conn.execute(stmt)
+            if db_path.name == BOARD_DB_NAME:
+                _ensure_board_message_columns(conn)
 
     try:
-        _run_with_retry(_init)
+        _run_with_retry(
+            _init,
+            max_attempts=max_retry_attempts,
+            retry_min_s=retry_min_s,
+            retry_max_s=retry_max_s,
+        )
     except Exception:
         conn.close()
         raise
@@ -737,7 +950,7 @@ def _compute_mapping_diffstat(before: Mapping[str, Any], after: Mapping[str, Any
 
 
 class _DbHandle:
-    """Manages either a hardened disk WAL SQLite DB (per-call conn) or persistent ``:memory:`` DB."""
+    """Manages either a thread-local pooled WAL SQLite DB or persistent ``:memory:`` DB."""
 
     def __init__(
         self,
@@ -747,23 +960,94 @@ class _DbHandle:
         in_memory: bool,
         lazy_open: bool = False,
         dir_initializer: Callable[[], Path] | None = None,
+        busy_timeout_ms: int = SQLITE_BUSY_TIMEOUT_MS,
+        max_retry_attempts: int = SQLITE_MAX_RETRY_ATTEMPTS,
+        retry_min_s: float = SQLITE_RETRY_MIN_S,
+        retry_max_s: float = SQLITE_RETRY_MAX_S,
+        fsync_mode: str = "batch",
     ) -> None:
         self._db_path = db_path
         self._schema_sql = tuple(schema_sql)
         self._in_memory = bool(in_memory)
         self._lazy_open = bool(lazy_open)
         self._dir_initializer = dir_initializer
+        self._busy_timeout_ms = max(500, int(busy_timeout_ms))
+        self._max_retry_attempts = max(1, min(20, int(max_retry_attempts)))
+        self._retry_min_s = max(0.001, float(retry_min_s))
+        self._retry_max_s = max(self._retry_min_s, float(retry_max_s))
+        self._fsync_mode = fsync_mode if fsync_mode in ("strict", "batch", "checkpoint") else "batch"
         self._initialized = False
         self._lock = threading.RLock()
         self._mem_conn: sqlite3.Connection | None = None
+        # Thread-local WAL connection pool keyed by (pid, db_ino) to survive fork/replace cleanly
+        self._local = threading.local()
+        self._pooled_conns: list[sqlite3.Connection] = []
+        self._pool_lock = threading.Lock()
+        self._open_count: int = 0
         if self._in_memory:
             self._mem_conn = _open_memory_db(self._schema_sql)
+            if db_path is not None and db_path.name == BOARD_DB_NAME:
+                _ensure_board_message_columns(self._mem_conn)
             self._initialized = True
         elif not self._lazy_open:
             assert self._db_path is not None
-            conn = _open_hardened_db(self._db_path, self._schema_sql)
-            conn.close()
+            conn = _open_hardened_db(
+                self._db_path,
+                self._schema_sql,
+                busy_timeout_ms=self._busy_timeout_ms,
+                max_retry_attempts=self._max_retry_attempts,
+                retry_min_s=self._retry_min_s,
+                retry_max_s=self._retry_max_s,
+                fsync_mode=self._fsync_mode,
+            )
+            self._open_count += 1
+            self._register_thread_conn(self._db_path, conn)
             self._initialized = True
+
+    def _register_thread_conn(self, db_path: Path, conn: sqlite3.Connection) -> None:
+        try:
+            ino = os.lstat(db_path).st_ino
+        except OSError:
+            ino = -1
+        self._local.entry = (os.getpid(), ino, conn)
+        with self._pool_lock:
+            self._pooled_conns.append(conn)
+
+    def _get_pooled_conn(self, db_path: Path) -> sqlite3.Connection:
+        cur_pid = os.getpid()
+        entry = getattr(self._local, "entry", None)
+        if entry is not None:
+            e_pid, e_ino, e_conn = entry
+            if e_pid == cur_pid:
+                try:
+                    st = os.lstat(db_path)
+                    if stat.S_ISLNK(st.st_mode):
+                        raise PathEscapeError(f"Refusing symlinked sqlite_local DB path: {db_path}")
+                    if st.st_ino == e_ino:
+                        return e_conn
+                except FileNotFoundError:
+                    pass
+            try:
+                e_conn.close()
+            except Exception:
+                pass
+            with self._pool_lock:
+                if e_conn in self._pooled_conns:
+                    self._pooled_conns.remove(e_conn)
+            self._local.entry = None
+
+        conn = _open_hardened_db(
+            db_path,
+            self._schema_sql,
+            busy_timeout_ms=self._busy_timeout_ms,
+            max_retry_attempts=self._max_retry_attempts,
+            retry_min_s=self._retry_min_s,
+            retry_max_s=self._retry_max_s,
+            fsync_mode=self._fsync_mode,
+        )
+        self._open_count += 1
+        self._register_thread_conn(db_path, conn)
+        return conn
 
     def _ensure_ready(self) -> Path:
         with self._lock:
@@ -771,8 +1055,7 @@ class _DbHandle:
                 if self._dir_initializer is not None:
                     self._dir_initializer()
                 assert self._db_path is not None
-                conn = _open_hardened_db(self._db_path, self._schema_sql)
-                conn.close()
+                _ = self._get_pooled_conn(self._db_path)
                 self._initialized = True
             assert self._db_path is not None
             return self._db_path
@@ -781,22 +1064,32 @@ class _DbHandle:
     def db_path(self) -> Path | None:
         return self._db_path
 
+    @property
+    def open_count(self) -> int:
+        return self._open_count
+
     def run_read(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
         if self._in_memory:
             with self._lock:
                 assert self._mem_conn is not None
-                return _run_with_retry(lambda: fn(self._mem_conn))
+                return _run_with_retry(
+                    lambda: fn(self._mem_conn),
+                    max_attempts=self._max_retry_attempts,
+                    retry_min_s=self._retry_min_s,
+                    retry_max_s=self._retry_max_s,
+                )
         db_path = self._ensure_ready()
 
         def _exec() -> Any:
-            conn = _open_hardened_db(db_path, self._schema_sql)
-            try:
-                return fn(conn)
-            finally:
-                _harden_sidecars(db_path)
-                conn.close()
+            conn = self._get_pooled_conn(db_path)
+            return fn(conn)
 
-        return _run_with_retry(_exec)
+        return _run_with_retry(
+            _exec,
+            max_attempts=self._max_retry_attempts,
+            retry_min_s=self._retry_min_s,
+            retry_max_s=self._retry_max_s,
+        )
 
     def run_write(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
         """Execute ``fn(conn)`` inside a short ``BEGIN IMMEDIATE ... COMMIT`` transaction."""
@@ -818,29 +1111,36 @@ class _DbHandle:
                             pass
                         raise
 
-                return _run_with_retry(_exec_mem)
+                return _run_with_retry(
+                    _exec_mem,
+                    max_attempts=self._max_retry_attempts,
+                    retry_min_s=self._retry_min_s,
+                    retry_max_s=self._retry_max_s,
+                )
 
         db_path = self._ensure_ready()
 
         def _exec_disk() -> Any:
-            conn = _open_hardened_db(db_path, self._schema_sql)
+            conn = self._get_pooled_conn(db_path)
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    result = fn(conn)
-                    conn.execute("COMMIT")
-                    return result
-                except Exception:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                    raise
-            finally:
+                result = fn(conn)
+                conn.execute("COMMIT")
                 _harden_sidecars(db_path)
-                conn.close()
+                return result
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
 
-        return _run_with_retry(_exec_disk)
+        return _run_with_retry(
+            _exec_disk,
+            max_attempts=self._max_retry_attempts,
+            retry_min_s=self._retry_min_s,
+            retry_max_s=self._retry_max_s,
+        )
 
     def close(self) -> None:
         if self._in_memory:
@@ -848,6 +1148,16 @@ class _DbHandle:
                 if self._mem_conn is not None:
                     self._mem_conn.close()
                     self._mem_conn = None
+            return
+        with self._pool_lock:
+            conns = list(self._pooled_conns)
+            self._pooled_conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._local.entry = None
 
 
 class SqliteLocalStore:
@@ -871,6 +1181,11 @@ class SqliteLocalStore:
         in_memory: bool = False,
         max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
         lazy_open: bool = False,
+        busy_timeout_ms: int = SQLITE_BUSY_TIMEOUT_MS,
+        max_retry_attempts: int = SQLITE_MAX_RETRY_ATTEMPTS,
+        retry_min_s: float = SQLITE_RETRY_MIN_S,
+        retry_max_s: float = SQLITE_RETRY_MAX_S,
+        fsync_mode: str = "batch",
     ) -> None:
         validate_mount_id(mount_id)
         validate_scope_id(default_scope)
@@ -927,6 +1242,11 @@ class SqliteLocalStore:
             in_memory=self._in_memory,
             lazy_open=lazy_open,
             dir_initializer=dir_init_cb,
+            busy_timeout_ms=busy_timeout_ms,
+            max_retry_attempts=max_retry_attempts,
+            retry_min_s=retry_min_s,
+            retry_max_s=retry_max_s,
+            fsync_mode=fsync_mode,
         )
         self._leases_db = _DbHandle(
             db_path=leases_path,
@@ -934,6 +1254,11 @@ class SqliteLocalStore:
             in_memory=self._in_memory,
             lazy_open=lazy_open,
             dir_initializer=dir_init_cb,
+            busy_timeout_ms=busy_timeout_ms,
+            max_retry_attempts=max_retry_attempts,
+            retry_min_s=retry_min_s,
+            retry_max_s=retry_max_s,
+            fsync_mode=fsync_mode,
         )
         self._board_db = _DbHandle(
             db_path=board_path,
@@ -941,6 +1266,11 @@ class SqliteLocalStore:
             in_memory=self._in_memory,
             lazy_open=lazy_open,
             dir_initializer=dir_init_cb,
+            busy_timeout_ms=busy_timeout_ms,
+            max_retry_attempts=max_retry_attempts,
+            retry_min_s=retry_min_s,
+            retry_max_s=retry_max_s,
+            fsync_mode=fsync_mode,
         )
 
     @property
@@ -2257,6 +2587,549 @@ class SqliteLocalStore:
             }
             for r in self._board_db.run_read(_query)
         ]
+
+    # ------------------------------------------------------------------
+    # Tier-1 Hyperscale Index Helpers (066_001_HSC §3.1 & §5.5)
+    # ------------------------------------------------------------------
+
+    def upsert_card_index(
+        self,
+        *,
+        epic_id: str,
+        card_id: str,
+        card_uid: str,
+        scope_id: str = SCOPE_REPO_PRIVATE,
+        status: str = "todo",
+        owner: str | None = None,
+        claim_epoch: int = 0,
+        priority: str = "",
+        stage: str = "",
+        owns_paths: Sequence[str] = (),
+        depends_on: Sequence[str] = (),
+        meta: Mapping[str, Any] | None = None,
+    ) -> None:
+        now = _utc_now_iso()
+        owns_json = json.dumps(list(owns_paths), ensure_ascii=False)
+        deps_json = json.dumps(list(depends_on), ensure_ascii=False)
+        meta_json = json.dumps(dict(meta or {}), default=str, ensure_ascii=False)
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO card_index (
+                    mount_id, epic_id, card_id, card_uid, scope_id, status, owner,
+                    claim_epoch, priority, stage, owns_paths_json, depends_on_json,
+                    meta_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mount_id, epic_id, card_id) DO UPDATE SET
+                    card_uid=excluded.card_uid,
+                    scope_id=excluded.scope_id,
+                    status=excluded.status,
+                    owner=excluded.owner,
+                    claim_epoch=excluded.claim_epoch,
+                    priority=excluded.priority,
+                    stage=excluded.stage,
+                    owns_paths_json=excluded.owns_paths_json,
+                    depends_on_json=excluded.depends_on_json,
+                    meta_json=excluded.meta_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    self._mount_id, epic_id, card_id, card_uid, scope_id, status, owner,
+                    int(claim_epoch), priority, stage, owns_json, deps_json, meta_json, now,
+                ),
+            )
+
+        self._state_db.run_write(_tx)
+
+    def clear_card_index(self, *, epic_id: str | None = None) -> None:
+        def _tx(conn: sqlite3.Connection) -> None:
+            if epic_id is not None:
+                conn.execute("DELETE FROM card_index WHERE mount_id = ? AND epic_id = ?", (self._mount_id, epic_id))
+                conn.execute("DELETE FROM card_edges WHERE mount_id = ? AND epic_id = ?", (self._mount_id, epic_id))
+                conn.execute("DELETE FROM card_events WHERE mount_id = ? AND epic_id = ?", (self._mount_id, epic_id))
+            else:
+                conn.execute("DELETE FROM card_index WHERE mount_id = ?", (self._mount_id,))
+                conn.execute("DELETE FROM card_edges WHERE mount_id = ?", (self._mount_id,))
+                conn.execute("DELETE FROM card_events WHERE mount_id = ?", (self._mount_id,))
+
+        self._state_db.run_write(_tx)
+
+    def list_card_index(self, *, epic_id: str | None = None, status: str | None = None) -> list[dict[str, Any]]:
+        clauses = ["mount_id = ?"]
+        params: list[Any] = [self._mount_id]
+        if epic_id is not None:
+            clauses.append("epic_id = ?")
+            params.append(epic_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where_sql = " AND ".join(clauses)
+
+        def _query(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+            return conn.execute(
+                f"SELECT * FROM card_index WHERE {where_sql} ORDER BY epic_id ASC, card_id ASC",
+                tuple(params),
+            ).fetchall()
+
+        return [
+            {
+                "epic_id": str(r["epic_id"]),
+                "card_id": str(r["card_id"]),
+                "card_uid": str(r["card_uid"]),
+                "scope_id": str(r["scope_id"]),
+                "status": str(r["status"]),
+                "owner": r["owner"],
+                "claim_epoch": int(r["claim_epoch"]),
+                "priority": str(r["priority"]),
+                "stage": str(r["stage"]),
+                "owns_paths": json.loads(str(r["owns_paths_json"])),
+                "depends_on": json.loads(str(r["depends_on_json"])),
+                "meta": json.loads(str(r["meta_json"])),
+                "updated_at": str(r["updated_at"]),
+            }
+            for r in self._state_db.run_read(_query)
+        ]
+
+    def replace_card_edges(
+        self,
+        *,
+        epic_id: str,
+        from_card_id: str,
+        edges: Sequence[tuple[str, str]],
+    ) -> None:
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "DELETE FROM card_edges WHERE mount_id = ? AND epic_id = ? AND from_card_id = ?",
+                (self._mount_id, epic_id, from_card_id),
+            )
+            for to_id, kind in edges:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO card_edges (mount_id, epic_id, from_card_id, to_card_id, edge_kind)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (self._mount_id, epic_id, from_card_id, str(to_id), str(kind)),
+                )
+
+        self._state_db.run_write(_tx)
+
+    def append_card_event_index(
+        self,
+        *,
+        epic_id: str,
+        card_id: str,
+        scope_id: str = SCOPE_REPO_PRIVATE,
+        event_type: str = "transition",
+        payload: Mapping[str, Any],
+        created_at: str | None = None,
+    ) -> int:
+        ts = created_at or _utc_now_iso()
+        pj = json.dumps(dict(payload), default=str, ensure_ascii=False)
+
+        def _tx(conn: sqlite3.Connection) -> int:
+            cur = conn.execute(
+                """
+                INSERT INTO card_events (mount_id, epic_id, card_id, scope_id, event_type, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (self._mount_id, epic_id, card_id, scope_id, event_type, pj, ts),
+            )
+            return int(cur.lastrowid or 0)
+
+        return int(self._state_db.run_write(_tx))
+
+    def list_card_events_index(self, *, epic_id: str | None = None, card_id: str | None = None) -> list[dict[str, Any]]:
+        clauses = ["mount_id = ?"]
+        params: list[Any] = [self._mount_id]
+        if epic_id is not None:
+            clauses.append("epic_id = ?")
+            params.append(epic_id)
+        if card_id is not None:
+            clauses.append("card_id = ?")
+            params.append(card_id)
+        where_sql = " AND ".join(clauses)
+
+        def _query(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+            return conn.execute(
+                f"SELECT * FROM card_events WHERE {where_sql} ORDER BY seq ASC",
+                tuple(params),
+            ).fetchall()
+
+        return [
+            {
+                "seq": int(r["seq"]),
+                "epic_id": str(r["epic_id"]),
+                "card_id": str(r["card_id"]),
+                "scope_id": str(r["scope_id"]),
+                "event_type": str(r["event_type"]),
+                "payload": json.loads(str(r["payload_json"])),
+                "created_at": str(r["created_at"]),
+            }
+            for r in self._state_db.run_read(_query)
+        ]
+
+    def upsert_path_trie_lease(
+        self,
+        *,
+        pattern: str,
+        card_uid: str,
+        scope_id: str = SCOPE_REPO_PRIVATE,
+        holder: str | None = None,
+        claim_epoch: int = 0,
+        fencing_token: int = 0,
+        lease_mode: str = "exclusive",
+        expires_at_epoch: int = 0,
+        status: str = "active",
+    ) -> None:
+        if __package__:
+            from . import cns_path_trie
+        else:  # pragma: no cover
+            import cns_path_trie  # type: ignore[no-redef]
+        parsed = cns_path_trie.parse_lease_key(pattern)
+        now = _utc_now_iso()
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO path_trie_leases (
+                    mount_id, scope_id, namespace, pattern, static_prefix, is_glob,
+                    is_wildcard, lease_mode, holder, card_uid, claim_epoch,
+                    fencing_token, expires_at_epoch, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mount_id, card_uid, pattern) DO UPDATE SET
+                    scope_id=excluded.scope_id,
+                    namespace=excluded.namespace,
+                    static_prefix=excluded.static_prefix,
+                    is_glob=excluded.is_glob,
+                    is_wildcard=excluded.is_wildcard,
+                    lease_mode=excluded.lease_mode,
+                    holder=excluded.holder,
+                    claim_epoch=excluded.claim_epoch,
+                    fencing_token=excluded.fencing_token,
+                    expires_at_epoch=excluded.expires_at_epoch,
+                    status=excluded.status,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    self._mount_id, scope_id, parsed.namespace, parsed.normalized,
+                    parsed.static_prefix_str, 1 if parsed.is_glob else 0,
+                    1 if parsed.is_broad else 0, lease_mode, holder, card_uid,
+                    int(claim_epoch), int(fencing_token), int(expires_at_epoch), status, now,
+                ),
+            )
+
+        self._leases_db.run_write(_tx)
+
+    def remove_path_trie_lease(self, *, card_uid: str, pattern: str | None = None) -> None:
+        def _tx(conn: sqlite3.Connection) -> None:
+            if pattern is not None:
+                conn.execute(
+                    "DELETE FROM path_trie_leases WHERE mount_id = ? AND card_uid = ? AND pattern = ?",
+                    (self._mount_id, card_uid, pattern),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM path_trie_leases WHERE mount_id = ? AND card_uid = ?",
+                    (self._mount_id, card_uid),
+                )
+
+        self._leases_db.run_write(_tx)
+
+    def list_path_trie_leases(self, *, namespace: str | None = None, status: str = "active") -> list[dict[str, Any]]:
+        clauses = ["mount_id = ?", "status = ?"]
+        params: list[Any] = [self._mount_id, status]
+        if namespace is not None:
+            clauses.append("namespace = ?")
+            params.append(namespace)
+        where_sql = " AND ".join(clauses)
+
+        def _query(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+            return conn.execute(
+                f"SELECT * FROM path_trie_leases WHERE {where_sql} ORDER BY card_uid ASC, pattern ASC",
+                tuple(params),
+            ).fetchall()
+
+        return [dict(r) for r in self._leases_db.run_read(_query)]
+
+    def upsert_worktree_lineage(self, worktree_path: str, entry: Mapping[str, Any]) -> None:
+        now = _utc_now_iso()
+        pj = json.dumps(dict(entry), default=str, ensure_ascii=False)
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO worktree_lineage (
+                    mount_id, worktree_path, card_uid, base_commit, parent_branch,
+                    port_base, port_span, port_end, read_only, payload_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mount_id, worktree_path) DO UPDATE SET
+                    card_uid=excluded.card_uid,
+                    base_commit=excluded.base_commit,
+                    parent_branch=excluded.parent_branch,
+                    port_base=excluded.port_base,
+                    port_span=excluded.port_span,
+                    port_end=excluded.port_end,
+                    read_only=excluded.read_only,
+                    payload_json=excluded.payload_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    self._mount_id, worktree_path, entry.get("card_uid"),
+                    entry.get("base_commit"), entry.get("parent_branch"),
+                    entry.get("port_base"), entry.get("port_span"), entry.get("port_end"),
+                    1 if entry.get("read_only") else 0, pj, now,
+                ),
+            )
+
+        self._leases_db.run_write(_tx)
+
+    def get_worktree_lineage(self, worktree_path: str) -> dict[str, Any] | None:
+        def _query(conn: sqlite3.Connection) -> sqlite3.Row | None:
+            return conn.execute(
+                "SELECT * FROM worktree_lineage WHERE mount_id = ? AND worktree_path = ?",
+                (self._mount_id, worktree_path),
+            ).fetchone()
+
+        row = self._leases_db.run_read(_query)
+        if row is None:
+            return None
+        return json.loads(str(row["payload_json"]))
+
+    def delete_worktree_lineage(self, worktree_path: str) -> bool:
+        def _tx(conn: sqlite3.Connection) -> bool:
+            cur = conn.execute(
+                "DELETE FROM worktree_lineage WHERE mount_id = ? AND worktree_path = ?",
+                (self._mount_id, worktree_path),
+            )
+            return int(cur.rowcount or 0) > 0
+
+        return bool(self._leases_db.run_write(_tx))
+
+    def list_worktree_lineage(self) -> dict[str, dict[str, Any]]:
+        def _query(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+            return conn.execute(
+                "SELECT worktree_path, payload_json FROM worktree_lineage WHERE mount_id = ?",
+                (self._mount_id,),
+            ).fetchall()
+
+        return {
+            str(r["worktree_path"]): json.loads(str(r["payload_json"]))
+            for r in self._leases_db.run_read(_query)
+        }
+
+    def upsert_presence(
+        self,
+        *,
+        agent_uid: str,
+        scope_id: str = SCOPE_REPO_PRIVATE,
+        status: str = "active",
+        payload: Mapping[str, Any] | None = None,
+        last_seen_epoch: int | None = None,
+        ttl_s: int = 1800,
+    ) -> None:
+        now_s = int(time.time()) if last_seen_epoch is None or last_seen_epoch <= 0 else int(last_seen_epoch)
+        exp_s = now_s + max(1, int(ttl_s))
+        pj = json.dumps(dict(payload or {}), default=str, ensure_ascii=False)
+        now_iso = _utc_now_iso()
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO presence (mount_id, scope_id, agent_uid, status, payload_json, last_seen_epoch, expires_at_epoch, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mount_id, agent_uid) DO UPDATE SET
+                    scope_id=excluded.scope_id,
+                    status=excluded.status,
+                    payload_json=excluded.payload_json,
+                    last_seen_epoch=excluded.last_seen_epoch,
+                    expires_at_epoch=excluded.expires_at_epoch,
+                    updated_at=excluded.updated_at
+                """,
+                (self._mount_id, scope_id, agent_uid, status, pj, now_s, exp_s, now_iso),
+            )
+
+        self._board_db.run_write(_tx)
+
+    def list_presence(self, *, active_only: bool = False) -> list[dict[str, Any]]:
+        now_s = int(time.time())
+
+        def _query(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+            if active_only:
+                return conn.execute(
+                    "SELECT * FROM presence WHERE mount_id = ? AND expires_at_epoch >= ? ORDER BY agent_uid ASC",
+                    (self._mount_id, now_s),
+                ).fetchall()
+            return conn.execute(
+                "SELECT * FROM presence WHERE mount_id = ? ORDER BY agent_uid ASC",
+                (self._mount_id,),
+            ).fetchall()
+
+        return [
+            {
+                "agent_uid": str(r["agent_uid"]),
+                "scope_id": str(r["scope_id"]),
+                "status": str(r["status"]),
+                "payload": json.loads(str(r["payload_json"])),
+                "last_seen_epoch": int(r["last_seen_epoch"]),
+                "expires_at_epoch": int(r["expires_at_epoch"]),
+            }
+            for r in self._board_db.run_read(_query)
+        ]
+
+    def set_cursor(
+        self,
+        *,
+        agent_uid: str,
+        channel: str,
+        last_seq: int = 0,
+        last_msg_id: str | None = None,
+        byte_offset: int = 0,
+    ) -> None:
+        now = _utc_now_iso()
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO cursors (mount_id, agent_uid, channel, last_seq, last_msg_id, byte_offset, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mount_id, agent_uid, channel) DO UPDATE SET
+                    last_seq=excluded.last_seq,
+                    last_msg_id=excluded.last_msg_id,
+                    byte_offset=excluded.byte_offset,
+                    updated_at=excluded.updated_at
+                """,
+                (self._mount_id, agent_uid, channel, int(last_seq), last_msg_id, int(byte_offset), now),
+            )
+
+        self._board_db.run_write(_tx)
+
+    def get_cursor(self, *, agent_uid: str, channel: str) -> dict[str, Any] | None:
+        def _query(conn: sqlite3.Connection) -> sqlite3.Row | None:
+            return conn.execute(
+                "SELECT * FROM cursors WHERE mount_id = ? AND agent_uid = ? AND channel = ?",
+                (self._mount_id, agent_uid, channel),
+            ).fetchone()
+
+        r = self._board_db.run_read(_query)
+        return dict(r) if r is not None else None
+
+    def upsert_digest(
+        self,
+        *,
+        scope_id: str,
+        channel: str,
+        since_seq: int,
+        payload: Mapping[str, Any],
+    ) -> str:
+        raw = _canonical_json_bytes(payload)
+        h = _sha256_hex(raw)
+        now = _utc_now_iso()
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO digests (mount_id, scope_id, channel, since_seq, payload_json, content_hash, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mount_id, scope_id, channel, since_seq) DO UPDATE SET
+                    payload_json=excluded.payload_json,
+                    content_hash=excluded.content_hash,
+                    created_at=excluded.created_at
+                """,
+                (self._mount_id, scope_id, channel, int(since_seq), raw.decode("utf-8"), h, now),
+            )
+
+        self._board_db.run_write(_tx)
+        return h
+
+    def append_cortex_fact(
+        self,
+        *,
+        scope_id: str = SCOPE_REPO_PRIVATE,
+        fact_type: str,
+        target_key: str,
+        payload: Mapping[str, Any],
+        approach_hash: str = "",
+        verify_receipt_sha: str = "",
+    ) -> int:
+        if fact_type not in ("PROVED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT"):
+            raise ValueError(f"Invalid cortex fact_type: {fact_type!r}")
+        now = _utc_now_iso()
+        pj = json.dumps(dict(payload), default=str, ensure_ascii=False)
+
+        def _tx(conn: sqlite3.Connection) -> int:
+            cur = conn.execute(
+                """
+                INSERT INTO cortex_facts (
+                    mount_id, scope_id, fact_type, target_key, approach_hash,
+                    payload_json, verify_receipt_sha, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (self._mount_id, scope_id, fact_type, target_key, approach_hash, pj, verify_receipt_sha, now),
+            )
+            return int(cur.lastrowid or 0)
+
+        return int(self._board_db.run_write(_tx))
+
+    def query_cortex_facts(
+        self,
+        *,
+        fact_type: str | None = None,
+        target_key: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses = ["mount_id = ?"]
+        params: list[Any] = [self._mount_id]
+        if fact_type is not None:
+            clauses.append("fact_type = ?")
+            params.append(fact_type)
+        if target_key is not None:
+            clauses.append("target_key = ?")
+            params.append(target_key)
+        where_sql = " AND ".join(clauses)
+        params.append(max(1, int(limit)))
+
+        def _query(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+            return conn.execute(
+                f"SELECT * FROM cortex_facts WHERE {where_sql} ORDER BY seq DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+
+        return [
+            {
+                "seq": int(r["seq"]),
+                "scope_id": str(r["scope_id"]),
+                "fact_type": str(r["fact_type"]),
+                "target_key": str(r["target_key"]),
+                "approach_hash": str(r["approach_hash"]),
+                "payload": json.loads(str(r["payload_json"])),
+                "verify_receipt_sha": str(r["verify_receipt_sha"]),
+                "created_at": str(r["created_at"]),
+            }
+            for r in self._board_db.run_read(_query)
+        ]
+
+    def tier1_counts(self) -> dict[str, int]:
+        """Return compact row counts across the 3 Tier-1 index databases."""
+        def _count(db: _DbHandle, table: str) -> int:
+            def _q(conn: sqlite3.Connection) -> int:
+                row = conn.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE mount_id = ?", (self._mount_id,)
+                ).fetchone()
+                return int(row[0]) if row else 0
+            return int(db.run_read(_q))
+
+        return {
+            "cards": _count(self._state_db, "card_index"),
+            "card_edges": _count(self._state_db, "card_edges"),
+            "card_events": _count(self._state_db, "card_events"),
+            "path_trie_leases": _count(self._leases_db, "path_trie_leases"),
+            "worktree_lineage": _count(self._leases_db, "worktree_lineage"),
+            "presence": _count(self._board_db, "presence"),
+            "cursors": _count(self._board_db, "cursors"),
+            "digests": _count(self._board_db, "digests"),
+            "cortex_facts": _count(self._board_db, "cortex_facts"),
+        }
 
 
 def expected_version_mismatch(expected: ExpectedVersion, actual: str) -> bool:

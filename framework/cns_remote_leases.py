@@ -731,10 +731,32 @@ def _check_lease_priv06_allowed(
         )
 
 
-def _cas_backoff_delay(attempt_index: int) -> float:
-    base = CAS_RETRY_MIN_DELAY_SECONDS * (2 ** max(0, attempt_index))
-    hi = min(CAS_RETRY_MAX_DELAY_SECONDS, max(CAS_RETRY_MIN_DELAY_SECONDS, base))
-    return random.uniform(CAS_RETRY_MIN_DELAY_SECONDS, hi)
+def _resolve_cas_retry_policy(cfg: Mapping[str, Any] | None = None) -> tuple[int, float, float]:
+    """Resolve ``(max_retries, min_delay_s, max_delay_s)`` from ``cns_config`` with safe fallback."""
+    if cns_config is not None and hasattr(cns_config, "load_leases_config"):
+        try:
+            lcfg = cns_config.load_leases_config(cfg)
+            max_r = int(lcfg.get("cas_max_retries", CAS_MAX_RETRIES))
+            min_d = float(lcfg.get("cas_retry_min_delay_seconds", CAS_RETRY_MIN_DELAY_SECONDS))
+            max_d = float(lcfg.get("cas_retry_max_delay_seconds", CAS_RETRY_MAX_DELAY_SECONDS))
+            return max(0, max_r), max(0.01, min_d), max(min_d, max_d)
+        except Exception:  # noqa: BLE001
+            pass
+    return CAS_MAX_RETRIES, CAS_RETRY_MIN_DELAY_SECONDS, CAS_RETRY_MAX_DELAY_SECONDS
+
+
+def _cas_backoff_delay(
+    attempt_index: int,
+    *,
+    min_delay: float | None = None,
+    max_delay: float | None = None,
+) -> float:
+    lo = CAS_RETRY_MIN_DELAY_SECONDS if min_delay is None else max(0.005, float(min_delay))
+    hi_cap = CAS_RETRY_MAX_DELAY_SECONDS if max_delay is None else max(lo, float(max_delay))
+    base = lo * (2 ** max(0, attempt_index))
+    # Adaptive full-jitter exponential backoff scaled for 100-1,000 contenders
+    hi = min(hi_cap, max(lo, base))
+    return random.uniform(lo * 0.5, hi)
 
 
 def _cache_ref_for(ref: str) -> str:
@@ -2467,7 +2489,8 @@ def acquire_remote_lease(
     commit_oid = ""
     expected_oid = ""
 
-    for attempt in range(1 + CAS_MAX_RETRIES):
+    cas_max_retries, cas_min_delay, cas_max_delay = _resolve_cas_retry_policy(cfg)
+    for attempt in range(1 + cas_max_retries):
         try:
             read_ref, expected_oid, is_legacy = _resolve_remote_lease_ref(
                 resolved_root, clean_remote, clean_epic, clean_card, timeout=eff_timeout
@@ -2598,8 +2621,8 @@ def acquire_remote_lease(
             if exc.code != "cas_conflict":
                 raise
             last_conflict = exc
-            if attempt < CAS_MAX_RETRIES:
-                time.sleep(_cas_backoff_delay(attempt))
+            if attempt < cas_max_retries:
+                time.sleep(_cas_backoff_delay(attempt, min_delay=cas_min_delay, max_delay=cas_max_delay))
                 continue
             raise
 
@@ -2733,7 +2756,8 @@ def renew_remote_lease(
     if not enabled:
         return _disabled_response(op="renew", epic_id=clean_epic, card_id=clean_card, ref=ref, remote=clean_remote)
 
-    for attempt in range(1 + CAS_MAX_RETRIES):
+    cas_max_retries, cas_min_delay, cas_max_delay = _resolve_cas_retry_policy(cfg)
+    for attempt in range(1 + cas_max_retries):
         ref, expected_oid, _is_legacy = _resolve_remote_lease_ref(
             resolved_root, clean_remote, clean_epic, clean_card
         )
@@ -2818,9 +2842,9 @@ def renew_remote_lease(
             )
             break
         except LeaseConflictError as exc:
-            if exc.code != "cas_conflict" or attempt >= CAS_MAX_RETRIES:
+            if exc.code != "cas_conflict" or attempt >= cas_max_retries:
                 raise
-            time.sleep(_cas_backoff_delay(attempt))
+            time.sleep(_cas_backoff_delay(attempt, min_delay=cas_min_delay, max_delay=cas_max_delay))
 
     _cache_acquired_lease(
         resolved_root,
@@ -2875,7 +2899,8 @@ def release_remote_lease(
     if not enabled:
         return _disabled_response(op="release", epic_id=clean_epic, card_id=clean_card, ref=ref, remote=clean_remote)
 
-    for attempt in range(1 + CAS_MAX_RETRIES):
+    cas_max_retries, cas_min_delay, cas_max_delay = _resolve_cas_retry_policy(cfg)
+    for attempt in range(1 + cas_max_retries):
         try:
             ref, expected_oid, _is_legacy = _resolve_remote_lease_ref(
                 resolved_root, clean_remote, clean_epic, clean_card
@@ -2981,9 +3006,9 @@ def release_remote_lease(
             )
             raise
         except LeaseConflictError as exc:
-            if exc.code != "cas_conflict" or attempt >= CAS_MAX_RETRIES:
+            if exc.code != "cas_conflict" or attempt >= cas_max_retries:
                 raise
-            time.sleep(_cas_backoff_delay(attempt))
+            time.sleep(_cas_backoff_delay(attempt, min_delay=cas_min_delay, max_delay=cas_max_delay))
 
     _drop_cached_lease(resolved_root, clean_epic, clean_card)
 
@@ -3038,7 +3063,8 @@ def revoke_remote_lease(
     if not enabled:
         return _disabled_response(op="revoke", epic_id=clean_epic, card_id=clean_card, ref=ref, remote=clean_remote)
 
-    for attempt in range(1 + CAS_MAX_RETRIES):
+    cas_max_retries, cas_min_delay, cas_max_delay = _resolve_cas_retry_policy(cfg)
+    for attempt in range(1 + cas_max_retries):
         ref, expected_oid, _is_legacy = _resolve_remote_lease_ref(
             resolved_root, clean_remote, clean_epic, clean_card
         )
@@ -3097,9 +3123,9 @@ def revoke_remote_lease(
             )
             break
         except LeaseConflictError as exc:
-            if exc.code != "cas_conflict" or attempt >= CAS_MAX_RETRIES:
+            if exc.code != "cas_conflict" or attempt >= cas_max_retries:
                 raise
-            time.sleep(_cas_backoff_delay(attempt))
+            time.sleep(_cas_backoff_delay(attempt, min_delay=cas_min_delay, max_delay=cas_max_delay))
 
     _drop_cached_lease(resolved_root, clean_epic, clean_card)
 

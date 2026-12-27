@@ -815,8 +815,31 @@ def overlapping_refs(
     """Return deduplicated ref/pattern entries from ``refs_a`` overlapping ``refs_b`` within equal mounts."""
     norm_a = normalize_owns_refs(refs_a, default_backend=default_backend, default_mount=default_mount)
     norm_b = normalize_owns_refs(refs_b, default_backend=default_backend, default_mount=default_mount)
+    if not norm_a or not norm_b:
+        return []
     hits: list[ObjRef | ScopedRefPattern] = []
     seen: set[tuple[str, str, str]] = set()
+    if len(norm_a) + len(norm_b) > 8:
+        eff_ci = bool(case_insensitive) if case_insensitive is not None else False
+        trie = build_lease_trie(norm_b, case_insensitive=eff_ci)
+        by_key: dict[tuple[str, str, str], ObjRef | ScopedRefPattern] = {
+            (rb.backend, rb.mount, rb.logical_key): rb for rb in norm_b
+        }
+        for ra in norm_a:
+            key_str = ra.logical_key
+            cand_hits = trie.overlaps(key_str, backend=ra.backend, mount=ra.mount)
+            if not cand_hits:
+                continue
+            for hit in cand_hits:
+                raw_rb_key = (hit.entry.key.backend, hit.entry.key.mount, hit.entry.meta.get("orig_key", hit.entry.key.raw))
+                rb_obj = by_key.get(raw_rb_key)
+                if rb_obj is not None and refs_overlap(ra, rb_obj, case_insensitive=case_insensitive):
+                    key = (ra.backend, ra.mount, key_str)
+                    if key not in seen:
+                        seen.add(key)
+                        hits.append(ra)
+                    break
+        return hits
     for ra in norm_a:
         if any(refs_overlap(ra, rb, case_insensitive=case_insensitive) for rb in norm_b):
             key = (ra.backend, ra.mount, ra.logical_key)
@@ -824,6 +847,30 @@ def overlapping_refs(
                 seen.add(key)
                 hits.append(ra)
     return hits
+
+
+def build_lease_trie(
+    refs: Sequence[ObjRef | ScopedRefPattern | str],
+    *,
+    default_backend: str = DEFAULT_BACKEND,
+    default_mount: str = DEFAULT_MOUNT,
+    case_insensitive: bool = False,
+) -> Any:
+    """Build a :class:`cns_path_trie.PathRadixTrie` over normalized lease refs/patterns."""
+    if __package__:
+        from . import cns_path_trie
+    else:  # pragma: no cover - direct framework/ import path
+        import cns_path_trie  # type: ignore[no-redef]
+
+    trie = cns_path_trie.PathRadixTrie(case_insensitive=case_insensitive)
+    for item in normalize_owns_refs(refs, default_backend=default_backend, default_mount=default_mount):
+        trie.insert(
+            item.logical_key,
+            backend=item.backend,
+            mount=item.mount,
+            meta={"orig_key": item.logical_key},
+        )
+    return trie
 
 
 # ---------------------------------------------------------------------------

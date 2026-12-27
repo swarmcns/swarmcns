@@ -5600,6 +5600,10 @@ def validate(
             rep.errors.extend(cns_config.validate_skills_catalog_config(repo_cfg))
         if "leases" in repo_cfg and repo_cfg.get("leases") is not None:
             rep.errors.extend(cns_config.validate_leases_config(repo_cfg))
+        if "storage" in repo_cfg and repo_cfg.get("storage") is not None:
+            rep.errors.extend(cns_config.validate_storage_config(repo_cfg))
+        if "merge_audit" in repo_cfg and repo_cfg.get("merge_audit") is not None:
+            rep.errors.extend(cns_config.validate_merge_audit_config(repo_cfg))
         if "plan_gate" in repo_cfg and repo_cfg.get("plan_gate") is not None:
             rep.errors.extend(cns_config.validate_plan_gate_config(repo_cfg))
         if "qa_gate" in repo_cfg and repo_cfg.get("qa_gate") is not None:
@@ -8358,7 +8362,25 @@ def _paths_overlap(a: str, b: str) -> bool:
 
 
 def _find_path_overlaps(paths_a: list[str], paths_b: list[str]) -> list[tuple[str, str]]:
-    hits: list[tuple[str, str]] = []
+    if not paths_a or not paths_b:
+        return []
+    if len(paths_a) + len(paths_b) > 8:
+        import cns_path_trie as _cns_path_trie  # noqa: PLC0415
+
+        trie = _cns_path_trie.PathRadixTrie()
+        for b in paths_b:
+            trie.insert(b)
+        hits: list[tuple[str, str]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for a in paths_a:
+            for th in trie.overlaps(a):
+                b = th.entry.key.raw
+                pair = (a, b)
+                if pair not in seen_pairs and _paths_overlap(a, b):
+                    seen_pairs.add(pair)
+                    hits.append(pair)
+        return hits
+    hits = []
     for a in paths_a:
         for b in paths_b:
             if _paths_overlap(a, b):
@@ -10470,15 +10492,47 @@ def claim_card(
                                     f"WARN: {card_id} overlaps an active restricted claim (details redacted for privacy/scope)."
                                 )
 
-                        for other_id, other in sorted(all_cards.items()):
-                            if other_id == card_id or other.error or not is_card_claimed(other):
-                                continue
-                            other_holder = claimed_by(other) or "another agent"
-                            if other_holder == clean_agent:
-                                continue
-                            other_owns = _normalize_owned_paths(other.lst("owns_paths"))
-                            if not other_owns:
-                                continue
+                        # Use Segment Radix Trie pre-filter when active claims scale up
+                        # to avoid O(N^2 * P^2) overlap scans while preserving exact semantics.
+                        _candidate_others: list[tuple[str, Card, str, list[str]]] = []
+                        if len(all_cards) > 8 and effective_owns:
+                            import cns_path_trie as _cns_pt_claim  # noqa: PLC0415
+
+                            _claim_trie = _cns_pt_claim.PathRadixTrie()
+                            _other_map: dict[str, tuple[Card, str, list[str]]] = {}
+                            for _oid, _oth in all_cards.items():
+                                if _oid == card_id or _oth.error or not is_card_claimed(_oth):
+                                    continue
+                                _oh = claimed_by(_oth) or "another agent"
+                                if _oh == clean_agent:
+                                    continue
+                                _oo = _normalize_owned_paths(_oth.lst("owns_paths"))
+                                if not _oo:
+                                    continue
+                                _other_map[_oid] = (_oth, _oh, _oo)
+                                for _op in _oo:
+                                    _claim_trie.insert(_op, owner=_oid)
+                            _hit_oids: set[str] = set()
+                            for _ep in effective_owns:
+                                for _th in _claim_trie.overlaps(_ep):
+                                    if _th.entry.owner:
+                                        _hit_oids.add(_th.entry.owner)
+                            for _oid in sorted(_hit_oids):
+                                _oth, _oh, _oo = _other_map[_oid]
+                                _candidate_others.append((_oid, _oth, _oh, _oo))
+                        else:
+                            for _oid, _oth in sorted(all_cards.items()):
+                                if _oid == card_id or _oth.error or not is_card_claimed(_oth):
+                                    continue
+                                _oh = claimed_by(_oth) or "another agent"
+                                if _oh == clean_agent:
+                                    continue
+                                _oo = _normalize_owned_paths(_oth.lst("owns_paths"))
+                                if not _oo:
+                                    continue
+                                _candidate_others.append((_oid, _oth, _oh, _oo))
+
+                        for other_id, other, other_holder, other_owns in _candidate_others:
                             _ov_info = _eos_board.classify_path_overlaps(
                                 effective_owns,
                                 other_owns,
@@ -11066,6 +11120,14 @@ def claim_card(
         by_agent=clean_agent,
         trigger="claim",
     )
+    _emit_tier1_transition_and_hint_best_effort(
+        board_root,
+        target_epic,
+        card_id,
+        event_type="claim",
+        actor=clean_agent,
+        repo_cfg=repo_cfg,
+    )
     return updated_path
 
 
@@ -11642,7 +11704,91 @@ def release_card(
         by_agent=rel_agent or "coordinator",
         trigger="release",
     )
+    _emit_tier1_transition_and_hint_best_effort(
+        board_root,
+        target_epic,
+        card_id,
+        event_type="release",
+        actor=rel_agent or "",
+        repo_cfg=repo_cfg,
+    )
     return updated_path
+
+
+def _emit_tier1_transition_and_hint_best_effort(
+    board_root: Path,
+    epic: Epic,
+    card_id: str,
+    *,
+    event_type: str,
+    actor: str,
+    repo_cfg: dict[str, Any] | None = None,
+) -> None:
+    """Best-effort Tier-1 O_APPEND card event + 3-DB index update and non-blocking Tier-1 hint.
+
+    Zero ``sqlite3`` import overhead when ``storage.mode`` is ``git_plain``.
+    """
+    try:
+        eff_cfg = repo_cfg if isinstance(repo_cfg, dict) else _effective_repo_config(board_root)
+        scfg = cns_config.load_storage_config(eff_cfg)
+        mode = str(scfg.get("mode", "git_plain"))
+        if mode == "git_indexed":
+            import cns_scale as _cns_scale  # noqa: PLC0415
+
+            c_path = epic.work / f"{card_id}.md"
+            if c_path.is_file():
+                card = parse_card(c_path)
+                if not card.error:
+                    scope_id = _resolve_scope_from_front_matter(card.meta, fallback_scope="repo_private", is_priv=False)
+                    if scope_id not in ("public", "repo_private", "local_private"):
+                        scope_id = "repo_private"
+                    _cns_scale.index_card_transition(
+                        board_root,
+                        epic.root,
+                        epic_id=epic.name,
+                        card_id=card_id,
+                        scope_id=scope_id,
+                        status=str(card.status or "todo"),
+                        owner=claimed_by(card) or None,
+                        claim_epoch=card_claim_epoch(card),
+                        priority=str(card.opt("priority") or ""),
+                        stage=str(card.opt("stage") or ""),
+                        owns_paths=_normalize_owned_paths(card.lst("owns_paths")),
+                        depends_on=card.lst("depends_on"),
+                        meta=dict(card.meta),
+                        event_type=event_type,
+                        event_payload={"actor": actor, "event": event_type},
+                        cfg=eff_cfg,
+                    )
+        else:
+            # Pure stat/count hint check (zero sqlite3 import)
+            card_count = 0
+            try:
+                card_count = sum(1 for _ in epic.work.glob("*.md"))
+            except OSError:
+                pass
+            wt_count = 0
+            wt_root = board_root / ".cns-worktrees"
+            if wt_root.is_dir():
+                try:
+                    wt_count = sum(1 for p in wt_root.iterdir() if p.is_dir())
+                except OSError:
+                    pass
+            if card_count > int(scfg.get("hint_cards_threshold", 250)) or wt_count > int(
+                scfg.get("hint_worktrees_threshold", 20)
+            ):
+                import cns_scale as _cns_scale  # noqa: PLC0415
+
+                hint = _cns_scale.should_emit_tier1_hint(
+                    board_root,
+                    active_worktrees=wt_count,
+                    card_count=card_count,
+                    cfg=eff_cfg,
+                )
+                if hint:
+                    print(hint, file=sys.stderr)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _parse_card_timestamp(raw: str | None) -> datetime | None:
@@ -13540,6 +13686,54 @@ def rewind_card(
     }
 
 
+def _backup_dirty_worktree_ref_best_effort(
+    repo_root: Path,
+    epic_name: str,
+    card_id: str,
+    claim_epoch: int,
+    worktree_path: str | None,
+) -> str | None:
+    """Create a recovery ref under ``refs/cns-backups/*`` before resetting a dirty worktree."""
+    if not worktree_path:
+        return None
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        return None
+    try:
+        st_proc = subprocess.run(
+            ["git", "-C", str(wt), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if st_proc.returncode != 0 or not st_proc.stdout.strip():
+            return None
+        safe_epic = re.sub(r"[^A-Za-z0-9._-]", "_", str(epic_name))
+        safe_card = re.sub(r"[^A-Za-z0-9._-]", "_", str(card_id))
+        ref_name = f"refs/cns-backups/{safe_epic}/{safe_card}-e{int(claim_epoch)}"
+        head_proc = subprocess.run(
+            ["git", "-C", str(wt), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if head_proc.returncode == 0 and head_proc.stdout.strip():
+            sha = head_proc.stdout.strip()
+            subprocess.run(
+                ["git", "-C", str(repo_root), "update-ref", ref_name, sha],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            return ref_name
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def sweep_stale_claims(
     epic: Epic,
     *,
@@ -13547,13 +13741,21 @@ def sweep_stale_claims(
     dry_run: bool = False,
     by_handle: str = "auto-reclaim",
     now: datetime | None = None,
+    shard_size: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Inspect active claimed cards for stalls/long-locks and reclaim stalled ones when ``dry_run=False``."""
+    """Assess claimed card liveness OUTSIDE ``epic_lock`` and reclaim expired leases in bounded shards.
+
+    Preserves narrow CAS semantics (verifying ``claim_epoch`` before reclaiming each
+    card) and writes a ``refs/cns-backups/*`` recovery ref before resetting any dirty
+    worktree.
+    """
     import cns_board as _eos_board
 
     target_epic = resolve_shared_epic_for_claim(epic)
     board_root = Path(repo_root).expanduser().resolve() if repo_root is not None else (target_epic.repo_root or target_epic.root)
     repo_cfg = _effective_repo_config(board_root)
+    leases_cfg = cns_config.load_leases_config(repo_cfg)
+    eff_shard = max(1, int(shard_size if shard_size is not None else leases_cfg.get("reclaim_shard_size", 16)))
 
     try:
         pres_map = {
@@ -13564,45 +13766,75 @@ def sweep_stale_claims(
     except Exception:  # noqa: BLE001
         pres_map = {}
 
+    # 1. Brief snapshot read under epic_lock — release lock immediately before liveness I/O.
     with epic_lock(target_epic):
         all_cards, _ = load_cards(target_epic)
-        assessments: list[dict[str, Any]] = []
-        for cid in sorted(all_cards):
-            card = all_cards[cid]
-            if card.error or not is_card_claimed(card):
-                continue
-            assessments.append(
-                assess_card_liveness(
-                    target_epic,
-                    card,
-                    repo_root=board_root,
-                    cfg=repo_cfg,
-                    now=now,
-                    all_cards=all_cards,
-                    presence_by_agent=pres_map,
-                )
+        claimed_snapshot: list[tuple[str, Card, int]] = [
+            (cid, all_cards[cid], card_claim_epoch(all_cards[cid]))
+            for cid in sorted(all_cards)
+            if not all_cards[cid].error and is_card_claimed(all_cards[cid])
+        ]
+
+    # 2. Evaluate liveness strictly OUTSIDE epic_lock so active claims are never blocked.
+    assessments: list[dict[str, Any]] = []
+    epoch_by_card: dict[str, int] = {}
+    wt_by_card: dict[str, str | None] = {}
+    for cid, card, snap_epoch in claimed_snapshot:
+        epoch_by_card[cid] = snap_epoch
+        wt_by_card[cid] = card.opt("worktree")
+        assessments.append(
+            assess_card_liveness(
+                target_epic,
+                card,
+                repo_root=board_root,
+                cfg=repo_cfg,
+                now=now,
+                all_cards=all_cards,
+                presence_by_agent=pres_map,
             )
+        )
 
     if dry_run:
         return assessments
 
+    # 3. Reclaim expired leases in bounded shards via narrow CAS (claim_epoch check).
+    stalled = [info for info in assessments if info.get("stalled")]
     reclaimed: list[dict[str, Any]] = []
-    for info in assessments:
-        if not info.get("stalled"):
-            continue
-        try:
-            res = reclaim_card(
-                target_epic,
-                str(info["card_id"]),
-                by_handle=by_handle,
-                reason=str(info.get("reason") or "auto-reclaim stale lock"),
-                force=False,
-                repo_root=board_root,
-                now=now,
-            )
-            reclaimed.append(res)
-        except CnsError:
-            continue
+    for start_idx in range(0, len(stalled), eff_shard):
+        shard = stalled[start_idx : start_idx + eff_shard]
+        for info in shard:
+            cid = str(info["card_id"])
+            expected_epoch = epoch_by_card.get(cid, 0)
+            # Narrow CAS pre-check so concurrent renewals/re-claims skip cleanly
+            cur_path = target_epic.work / f"{cid}.md"
+            if cur_path.is_file():
+                cur_card = parse_card(cur_path)
+                if cur_card.error or not is_card_claimed(cur_card) or card_claim_epoch(cur_card) != expected_epoch:
+                    continue
+            backup_ref = None
+            if info.get("status") == "stalled_dirty":
+                backup_ref = _backup_dirty_worktree_ref_best_effort(
+                    board_root,
+                    target_epic.name,
+                    cid,
+                    expected_epoch,
+                    wt_by_card.get(cid),
+                )
+            try:
+                res = reclaim_card(
+                    target_epic,
+                    cid,
+                    by_handle=by_handle,
+                    reason=str(info.get("reason") or "auto-reclaim stale lock"),
+                    force=False,
+                    repo_root=board_root,
+                    now=now,
+                )
+                if backup_ref and isinstance(res, dict):
+                    res["backup_ref"] = backup_ref
+                reclaimed.append(res)
+            except CnsError:
+                continue
     return reclaimed
 
 
@@ -17143,8 +17375,19 @@ def render_epic(
     *,
     cards: dict[str, Card] | None = None,
     follow: dict[str, str | None] | None = None,
+    force: bool = False,
 ) -> list[str]:
-    """Write the generated files and the STATE.md auto section (the `render` command); returns the report lines."""
+    """Write the generated files and the STATE.md auto section (the `render` command); returns the report lines.
+
+    In Tier-1 ``storage.mode: git_indexed`` mode, skips global ``LEDGER.md`` / ``DAG.md`` /
+    ``STATE.md`` rewrites unless ``force=True`` (wave-boundary rendering at ``checkpoint``,
+    ``cns render --force``, or ``cns scale export-plain``).
+    """
+    if not force:
+        repo_root = epic.repo_root or find_repo_root(epic.root) or epic.root
+        scfg = cns_config.load_storage_config(_effective_repo_config(repo_root))
+        if scfg.get("mode") == "git_indexed":
+            return ["deferred render (storage.mode=git_indexed; pass --force or run `cns checkpoint` / `cns scale export-plain`)"]
     lines: list[str] = []
     if cards is None:
         cards, _ = load_cards(epic)
@@ -17293,7 +17536,10 @@ def _run_checkpoint_unlocked(epic: Epic, now: datetime) -> tuple[int, list[str]]
     follow = moved_follow(epic, work_cards({k: c for k, c in cards.items() if not c.error}))
     render_sig = inspect.signature(render_epic).parameters
     if "cards" in render_sig and "follow" in render_sig:
-        render_lines = render_epic(epic, cards=cards, follow=follow)
+        if "force" in render_sig:
+            render_lines = render_epic(epic, cards=cards, follow=follow, force=True)
+        else:
+            render_lines = render_epic(epic, cards=cards, follow=follow)
     else:
         render_lines = render_epic(epic)
     lines.extend(f"render: {line}" for line in render_lines)
@@ -22758,7 +23004,8 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     v.add_argument("--allow-incomplete-scopes", dest="allow_incomplete_scopes", action="store_true", help="allow exit 0 when locked boundary closure is crossed (never overrides FAIL/ERROR)")
     v.add_argument("--include-locked-artifact-count", dest="include_locked_artifact_count", action="store_true", help="local admin/debug opt-in to emit locked_skipped_artifacts integer in Coverage")
     v.add_argument("--json", dest="as_json", action="store_true", help="emit structured JSON verdict and Coverage")
-    sub.add_parser("render", parents=[common], help="write generated/LEDGER.md and generated/DAG.md, then the STATE.md auto section")
+    rnd_p = sub.add_parser("render", parents=[common], help="write generated/LEDGER.md and generated/DAG.md, then the STATE.md auto section")
+    rnd_p.add_argument("--force", action="store_true", help="materialize LEDGER.md, DAG.md, and STATE.md even in Tier-1 git_indexed mode")
     sub.add_parser("checkpoint", parents=[common],
                    help="render, validate --strict, stamp STATE.md 'Last checkpoint' (only after both succeed), STATE.md freshness, stale in_progress cards, and cross-epic stale evidence scan (never deletes or applies anything)")
 
@@ -24109,6 +24356,30 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     exp_p.add_argument("--include-private", dest="include_private", action="store_true", help="include private/local_private entries (refuses tracked/unignored Git destinations)")
     exp_p.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     exp_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
+    scl_p = sub.add_parser("scale", help="manage opt-in Tier-1 git_indexed storage, export-plain, and status")
+    scl_sub = scl_p.add_subparsers(dest="scale_cmd", required=True)
+    scl_en = scl_sub.add_parser("enable", help="enable Tier-1 git_indexed 3-DB WAL storage index")
+    scl_en.add_argument("--tier", default="git_indexed", choices=["git_indexed"], help="storage tier (git_indexed)")
+    scl_en.add_argument("--fsync-mode", dest="fsync_mode", choices=["strict", "batch", "checkpoint"], default=None, help="O_APPEND event fsync mode")
+    scl_en.add_argument("--force", action="store_true", help="rebuild index even if already enabled")
+    scl_en.add_argument("--repo", type=Path, default=None, help="repository root")
+    scl_en.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    scl_ep = scl_sub.add_parser("export-plain", help="materialize canonical LEDGER.md, DAG.md, and STATE.md (optionally reverting to git_plain)")
+    scl_ep.add_argument("--revert-mode", dest="revert_mode", action="store_true", help="also switch storage.mode back to git_plain")
+    scl_ep.add_argument("--epic", dest="scale_epic", action="append", default=None, help="optional epic filter (repeatable)")
+    scl_ep.add_argument("--repo", type=Path, default=None, help="repository root")
+    scl_ep.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    scl_st = scl_sub.add_parser("status", help="show active storage tier, fsync_mode, DB sizes, counts, and scale hints")
+    scl_st.add_argument("--repo", type=Path, default=None, help="repository root")
+    scl_st.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
+    idx_p = sub.add_parser("index", help="manage rebuildable local Tier-1 3-DB WAL index")
+    idx_sub = idx_p.add_subparsers(dest="index_cmd", required=True)
+    idx_rb = idx_sub.add_parser("rebuild", help="deterministically rebuild state.sqlite, leases.sqlite, and board.sqlite from Git files")
+    idx_rb.add_argument("--epic", dest="index_epic", action="append", default=None, help="optional epic filter (repeatable)")
+    idx_rb.add_argument("--repo", type=Path, default=None, help="repository root")
+    idx_rb.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     wt_p = sub.add_parser("worktree", help="manage isolated git worktrees, IDE auto-bind, release checks, and safe GC")
     wt_sub = wt_p.add_subparsers(dest="worktree_cmd", required=True)
@@ -27457,6 +27728,42 @@ def _main_bound(
                     as_json=bool(getattr(args, "as_json", False)),
                 )
             )
+        if args.cmd == "scale":
+            import cns_scale as _cns_scale  # noqa: PLC0415
+
+            scl_root = (
+                Path(args.repo).expanduser().resolve()
+                if getattr(args, "repo", None) is not None
+                else _resolve_cli_repo_root(None)
+            )
+            if args.scale_cmd == "enable":
+                res = _cns_scale.enable_tier1(
+                    scl_root,
+                    tier=args.tier,
+                    fsync_mode=args.fsync_mode,
+                    force=bool(args.force),
+                )
+            elif args.scale_cmd == "export-plain":
+                res = _cns_scale.export_plain(
+                    scl_root,
+                    revert_mode=bool(args.revert_mode),
+                    epics=args.scale_epic,
+                )
+            else:
+                res = _cns_scale.scale_status(scl_root)
+            print(json.dumps(res, indent=2))
+            return 0
+        if args.cmd == "index":
+            import cns_scale as _cns_scale  # noqa: PLC0415
+
+            idx_root = (
+                Path(args.repo).expanduser().resolve()
+                if getattr(args, "repo", None) is not None
+                else _resolve_cli_repo_root(None)
+            )
+            res = _cns_scale.rebuild_index(idx_root, epics=args.index_epic)
+            print(json.dumps(res, indent=2))
+            return 0
         if args.cmd == "export":
             import cns_dagr_export as _cns_dagr_export  # noqa: PLC0415
 
@@ -33004,7 +33311,7 @@ def _main_bound(
             )
             return v_final_exit if v_final_exit != 0 else rc_print
         if args.cmd == "render":
-            for line in render_epic(shared_epic):
+            for line in render_epic(shared_epic, force=bool(getattr(args, "force", False))):
                 print(line)
             return 0
         if args.cmd == "checkpoint":

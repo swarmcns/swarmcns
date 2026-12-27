@@ -3766,6 +3766,8 @@ def load_reclaim_config(cfg: dict[str, Any] | None) -> dict[str, Any]:
     }
     if not isinstance(cfg, dict):
         return defaults
+    if isinstance(cfg.get("storage"), dict) and str(cfg["storage"].get("mode") or "").strip() == "git_indexed":
+        defaults["auto_reclaim_enabled"] = True
     raw = cfg.get("reclaim")
     if not isinstance(raw, dict) or not raw:
         return defaults
@@ -3800,6 +3802,8 @@ def load_reclaim_config(cfg: dict[str, Any] | None) -> dict[str, Any]:
     out = dict(defaults)
     if "auto_reclaim_enabled" in raw and raw["auto_reclaim_enabled"] is not None:
         out["auto_reclaim_enabled"] = bool(raw["auto_reclaim_enabled"])
+    elif isinstance(cfg.get("storage"), dict) and str(cfg["storage"].get("mode") or "").strip() == "git_indexed":
+        out["auto_reclaim_enabled"] = True
     if "idle_timeout_minutes" in raw:
         out["idle_timeout_minutes"] = _pos_int(raw["idle_timeout_minutes"], 60)
     if "blocking_timeout_minutes" in raw:
@@ -7380,6 +7384,7 @@ def validate_leases_config(cfg: dict[str, Any] | None) -> list[str]:
         "require_remote_lease",
         "remote",
         "ttl_seconds",
+        "default_ttl_seconds",
         "fail_open_when_offline",
         "auto_acquire_on_claim",
         "auto_sync_board",
@@ -7387,6 +7392,11 @@ def validate_leases_config(cfg: dict[str, Any] | None) -> list[str]:
         "read_only_fallback",
         "timeout_seconds",
         "skew_grace_seconds",
+        "auto_reclaim_enabled",
+        "reclaim_shard_size",
+        "cas_max_retries",
+        "cas_retry_min_delay_seconds",
+        "cas_retry_max_delay_seconds",
     }
     unknown = sorted(str(k) for k in raw if str(k) not in known)
     if unknown:
@@ -7398,6 +7408,7 @@ def validate_leases_config(cfg: dict[str, Any] | None) -> list[str]:
         "auto_acquire_on_claim",
         "auto_sync_board",
         "read_only_fallback",
+        "auto_reclaim_enabled",
     ):
         if bk in raw and raw[bk] is not None and not isinstance(raw[bk], bool):
             errors.append(f"leases.{bk} must be a boolean")
@@ -7405,7 +7416,7 @@ def validate_leases_config(cfg: dict[str, Any] | None) -> list[str]:
         rem = raw["remote"]
         if not isinstance(rem, str) or not _SAFE_LEASE_REMOTE_RE.fullmatch(rem.strip()) or rem.strip() != rem or ".." in rem:
             errors.append(f"leases.remote {rem!r} must be a valid Git remote name")
-    for tk in ("ttl_seconds", "cloud_ttl_seconds"):
+    for tk in ("ttl_seconds", "default_ttl_seconds", "cloud_ttl_seconds"):
         if tk in raw and raw[tk] is not None:
             ttl = raw[tk]
             if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 60 or ttl > 86400:
@@ -7418,6 +7429,230 @@ def validate_leases_config(cfg: dict[str, Any] | None) -> list[str]:
         sg = raw["skew_grace_seconds"]
         if isinstance(sg, bool) or not isinstance(sg, int) or sg < 0 or sg > 3600:
             errors.append("leases.skew_grace_seconds must be an integer between 0 and 3600")
+    if "reclaim_shard_size" in raw and raw["reclaim_shard_size"] is not None:
+        rs = raw["reclaim_shard_size"]
+        if isinstance(rs, bool) or not isinstance(rs, int) or rs < 1 or rs > 256:
+            errors.append("leases.reclaim_shard_size must be an integer between 1 and 256")
+    if "cas_max_retries" in raw and raw["cas_max_retries"] is not None:
+        cmr = raw["cas_max_retries"]
+        if isinstance(cmr, bool) or not isinstance(cmr, int) or cmr < 0 or cmr > 30:
+            errors.append("leases.cas_max_retries must be an integer between 0 and 30")
+    for dk, lo, hi in (
+        ("cas_retry_min_delay_seconds", 0.01, 10.0),
+        ("cas_retry_max_delay_seconds", 0.01, 60.0),
+    ):
+        if dk in raw and raw[dk] is not None:
+            dv = raw[dk]
+            if isinstance(dv, bool) or not isinstance(dv, (int, float)) or not math.isfinite(float(dv)) or float(dv) < lo or float(dv) > hi:
+                errors.append(f"leases.{dk} must be a number between {lo} and {hi}")
+    min_d = raw.get("cas_retry_min_delay_seconds")
+    max_d = raw.get("cas_retry_max_delay_seconds")
+    if (
+        isinstance(min_d, (int, float))
+        and not isinstance(min_d, bool)
+        and isinstance(max_d, (int, float))
+        and not isinstance(max_d, bool)
+        and float(max_d) < float(min_d)
+    ):
+        errors.append("leases.cas_retry_max_delay_seconds must be >= leases.cas_retry_min_delay_seconds")
+    return errors
+
+
+VALID_STORAGE_MODES: tuple[str, ...] = ("git_plain", "git_indexed")
+VALID_FSYNC_MODES: tuple[str, ...] = ("strict", "batch", "checkpoint")
+
+DEFAULT_LEASE_TTL_SECONDS: int = 1800
+DEFAULT_CAS_MAX_RETRIES: int = 3
+DEFAULT_CAS_RETRY_MIN_DELAY_SECONDS: float = 0.1
+DEFAULT_CAS_RETRY_MAX_DELAY_SECONDS: float = 0.8
+DEFAULT_MAX_RANGE_COMMITS: int = 500
+
+
+def load_storage_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Parse optional ``storage:`` block with zero-overhead Tier-0 defaults."""
+    defaults: dict[str, Any] = {
+        "mode": "git_plain",
+        "fsync_mode": "strict",
+        "sqlite_max_retry_attempts": 4,
+        "sqlite_retry_min_ms": 25,
+        "sqlite_retry_max_ms": 150,
+        "sqlite_busy_timeout_ms": 5000,
+        "hint_worktrees_threshold": 20,
+        "hint_cards_threshold": 250,
+        "hint_lock_wait_ms": 500,
+    }
+    if not isinstance(cfg, Mapping):
+        return defaults
+    raw = cfg.get("storage")
+    if not isinstance(raw, Mapping) or not raw:
+        return defaults
+    out = dict(defaults)
+    mode = raw.get("mode")
+    if isinstance(mode, str) and mode.strip() in VALID_STORAGE_MODES:
+        out["mode"] = mode.strip()
+    fsync_mode = raw.get("fsync_mode")
+    if isinstance(fsync_mode, str) and fsync_mode.strip() in VALID_FSYNC_MODES:
+        out["fsync_mode"] = fsync_mode.strip()
+    for ik, lo, hi in (
+        ("sqlite_max_retry_attempts", 1, 20),
+        ("sqlite_retry_min_ms", 1, 1000),
+        ("sqlite_retry_max_ms", 1, 10000),
+        ("sqlite_busy_timeout_ms", 500, 60000),
+        ("hint_worktrees_threshold", 1, 100000),
+        ("hint_cards_threshold", 1, 1000000),
+        ("hint_lock_wait_ms", 1, 60000),
+    ):
+        val = raw.get(ik)
+        if isinstance(val, int) and not isinstance(val, bool) and lo <= val <= hi:
+            out[ik] = val
+    if int(out["sqlite_retry_max_ms"]) < int(out["sqlite_retry_min_ms"]):
+        out["sqlite_retry_max_ms"] = int(out["sqlite_retry_min_ms"])
+    return out
+
+
+def validate_storage_config(cfg: Any) -> list[str]:
+    """Validate optional ``storage:`` block strictly (mode, fsync_mode, retry tuning)."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    raw = cfg.get("storage")
+    if raw is None or raw == {}:
+        return []
+    if not isinstance(raw, dict):
+        return ["storage must be a mapping"]
+
+    errors: list[str] = []
+    known = {
+        "mode",
+        "fsync_mode",
+        "sqlite_max_retry_attempts",
+        "sqlite_retry_min_ms",
+        "sqlite_retry_max_ms",
+        "sqlite_busy_timeout_ms",
+        "hint_worktrees_threshold",
+        "hint_cards_threshold",
+        "hint_lock_wait_ms",
+        "mounts",
+    }
+    unknown = sorted(str(k) for k in raw if str(k) not in known)
+    if unknown:
+        errors.append(f"storage has unknown key(s): {', '.join(unknown)}")
+    if "mode" in raw and raw["mode"] is not None:
+        mode = raw["mode"]
+        if not isinstance(mode, str) or mode.strip() not in VALID_STORAGE_MODES:
+            errors.append(f"storage.mode must be one of {', '.join(VALID_STORAGE_MODES)}")
+    if "fsync_mode" in raw and raw["fsync_mode"] is not None:
+        fm = raw["fsync_mode"]
+        if not isinstance(fm, str) or fm.strip() not in VALID_FSYNC_MODES:
+            errors.append(f"storage.fsync_mode must be one of {', '.join(VALID_FSYNC_MODES)}")
+    for ik, lo, hi in (
+        ("sqlite_max_retry_attempts", 1, 20),
+        ("sqlite_retry_min_ms", 1, 1000),
+        ("sqlite_retry_max_ms", 1, 10000),
+        ("sqlite_busy_timeout_ms", 500, 60000),
+        ("hint_worktrees_threshold", 1, 100000),
+        ("hint_cards_threshold", 1, 1000000),
+        ("hint_lock_wait_ms", 1, 60000),
+    ):
+        if ik in raw and raw[ik] is not None:
+            val = raw[ik]
+            if isinstance(val, bool) or not isinstance(val, int) or val < lo or val > hi:
+                errors.append(f"storage.{ik} must be an integer between {lo} and {hi}")
+    rmin = raw.get("sqlite_retry_min_ms")
+    rmax = raw.get("sqlite_retry_max_ms")
+    if (
+        isinstance(rmin, int)
+        and not isinstance(rmin, bool)
+        and isinstance(rmax, int)
+        and not isinstance(rmax, bool)
+        and rmax < rmin
+    ):
+        errors.append("storage.sqlite_retry_max_ms must be >= storage.sqlite_retry_min_ms")
+    return errors
+
+
+def load_leases_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Parse optional ``leases:`` block with Tier-aware ``auto_reclaim_enabled`` default."""
+    storage_mode = load_storage_config(cfg).get("mode", "git_plain")
+    tier_default_reclaim = storage_mode == "git_indexed"
+    defaults: dict[str, Any] = {
+        "remote_enabled": False,
+        "require_remote_lease": False,
+        "default_ttl_seconds": DEFAULT_LEASE_TTL_SECONDS,
+        "auto_reclaim_enabled": tier_default_reclaim,
+        "reclaim_shard_size": 16,
+        "cas_max_retries": DEFAULT_CAS_MAX_RETRIES,
+        "cas_retry_min_delay_seconds": DEFAULT_CAS_RETRY_MIN_DELAY_SECONDS,
+        "cas_retry_max_delay_seconds": DEFAULT_CAS_RETRY_MAX_DELAY_SECONDS,
+    }
+    if not isinstance(cfg, Mapping):
+        return defaults
+    raw = cfg.get("leases")
+    if not isinstance(raw, Mapping) or not raw:
+        return defaults
+    out = dict(defaults)
+    if isinstance(raw.get("remote_enabled"), bool):
+        out["remote_enabled"] = raw["remote_enabled"]
+        if raw["remote_enabled"] and "auto_reclaim_enabled" not in raw:
+            out["auto_reclaim_enabled"] = True
+    if isinstance(raw.get("require_remote_lease"), bool):
+        out["require_remote_lease"] = raw["require_remote_lease"]
+    if isinstance(raw.get("auto_reclaim_enabled"), bool):
+        out["auto_reclaim_enabled"] = raw["auto_reclaim_enabled"]
+    ttl_raw = raw.get("default_ttl_seconds", raw.get("ttl_seconds"))
+    if isinstance(ttl_raw, int) and not isinstance(ttl_raw, bool) and 60 <= ttl_raw <= 86400:
+        out["default_ttl_seconds"] = ttl_raw
+    rs = raw.get("reclaim_shard_size")
+    if isinstance(rs, int) and not isinstance(rs, bool) and 1 <= rs <= 256:
+        out["reclaim_shard_size"] = rs
+    cmr = raw.get("cas_max_retries")
+    if isinstance(cmr, int) and not isinstance(cmr, bool) and 0 <= cmr <= 30:
+        out["cas_max_retries"] = cmr
+    cmin = raw.get("cas_retry_min_delay_seconds")
+    if isinstance(cmin, (int, float)) and not isinstance(cmin, bool) and 0.01 <= float(cmin) <= 10.0:
+        out["cas_retry_min_delay_seconds"] = float(cmin)
+    cmax = raw.get("cas_retry_max_delay_seconds")
+    if isinstance(cmax, (int, float)) and not isinstance(cmax, bool) and 0.01 <= float(cmax) <= 60.0:
+        out["cas_retry_max_delay_seconds"] = max(float(out["cas_retry_min_delay_seconds"]), float(cmax))
+    return out
+
+
+def load_merge_audit_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Parse optional ``merge_audit:`` settings (including ``max_range_commits``)."""
+    defaults: dict[str, Any] = {"max_range_commits": DEFAULT_MAX_RANGE_COMMITS}
+    if not isinstance(cfg, Mapping):
+        return defaults
+    raw = cfg.get("merge_audit")
+    if not isinstance(raw, Mapping) or not raw:
+        return defaults
+    out = dict(defaults)
+    mrc = raw.get("max_range_commits")
+    if isinstance(mrc, int) and not isinstance(mrc, bool) and 1 <= mrc <= 50000:
+        out["max_range_commits"] = mrc
+    return out
+
+
+def validate_merge_audit_config(cfg: Any) -> list[str]:
+    """Validate optional ``merge_audit:`` block."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    raw = cfg.get("merge_audit")
+    if raw is None or raw == {}:
+        return []
+    if not isinstance(raw, dict):
+        return ["merge_audit must be a mapping"]
+    errors: list[str] = []
+    known = {"max_range_commits"}
+    unknown = sorted(str(k) for k in raw if str(k) not in known)
+    if unknown:
+        errors.append(f"merge_audit has unknown key(s): {', '.join(unknown)}")
+    if "max_range_commits" in raw and raw["max_range_commits"] is not None:
+        mrc = raw["max_range_commits"]
+        if isinstance(mrc, bool) or not isinstance(mrc, int) or mrc < 1 or mrc > 50000:
+            errors.append("merge_audit.max_range_commits must be an integer between 1 and 50000")
     return errors
 
 

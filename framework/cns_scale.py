@@ -1,0 +1,701 @@
+"""Tier-1 Scale Controller (``git_indexed`` 3-DB WAL Index + O_APPEND Card Events).
+
+Zero-overhead invariant:
+  - Importing this module does **NOT** import ``sqlite3``.
+  - ``is_tier1_indexed()`` and ``should_emit_tier1_hint()`` are pure config/stat
+    checks safe to call on Tier-0 ``git_plain`` repos.
+  - ``cns_storage_sqlite`` is imported lazily ONLY when ``storage.mode: git_indexed``
+    is active or an operator explicitly invokes ``enable_tier1`` / ``rebuild_index`` /
+    ``scale_status``.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+try:
+    import cns_config  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_config  # type: ignore[no-redef]
+
+
+TIER1_DIR_NAME = "tier1"
+TIER1_MOUNT_ID = "tier1_index"
+DEFAULT_HINT_WORKTREES = 20
+DEFAULT_HINT_CARDS = 250
+DEFAULT_HINT_LOCK_WAIT_MS = 500.0
+DEFAULT_CARD_EVENT_MAX_LINE_BYTES = 4096
+
+_HINT_EMITTED_KEYS: set[str] = set()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def card_event_bucket(card_id: str) -> str:
+    """Return deterministic 2-hex-char shard bucket for a card ID."""
+    digest = hashlib.sha256(str(card_id or "").encode("utf-8")).hexdigest()
+    return digest[:2]
+
+
+def card_event_log_relpath(epic_meta_rel: str, card_id: str) -> str:
+    """Return canonical sharded event log relative path for ``card_id``."""
+    base = str(epic_meta_rel or "_cns").strip("/")
+    safe_id = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(card_id or "card"))
+    return f"{base}/events/cards/{card_event_bucket(safe_id)}/{safe_id}.jsonl"
+
+
+def _tier1_db_dir(repo_root: Path) -> Path:
+    local_dir = cns_config.resolve_repo_state_dir(repo_root, ".cns-local", for_write=True)
+    return local_dir / TIER1_DIR_NAME
+
+
+def _effective_cfg(repo_root: Path, cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    if isinstance(cfg, Mapping):
+        return dict(cfg)
+    cfg_path = cns_config.resolve_repo_config_file(repo_root)
+    if cfg_path is not None:
+        try:
+            loaded = cns_config.load_repo_config(path=cfg_path)
+            if isinstance(loaded, dict):
+                return loaded
+        except Exception:  # noqa: BLE001
+            pass
+    return {}
+
+
+def is_tier1_indexed(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None) -> bool:
+    """Return True iff ``storage.mode`` is ``git_indexed`` (zero ``sqlite3`` import)."""
+    root = Path(repo_root).expanduser().resolve()
+    eff = _effective_cfg(root, cfg)
+    scfg = cns_config.load_storage_config(eff)
+    return scfg.get("mode") == "git_indexed"
+
+
+def should_emit_tier1_hint(
+    repo_root: Path | str,
+    *,
+    active_worktrees: int = 0,
+    card_count: int = 0,
+    lock_wait_ms: float = 0.0,
+    cfg: Mapping[str, Any] | None = None,
+    once_per_process: bool = True,
+) -> str | None:
+    """Return a single non-blocking Tier-1 hint when scale thresholds are exceeded."""
+    root = Path(repo_root).expanduser().resolve()
+    eff = _effective_cfg(root, cfg)
+    scfg = cns_config.load_storage_config(eff)
+    if scfg.get("mode") != "git_plain":
+        return None
+    wt_thr = int(scfg.get("hint_worktrees_threshold", DEFAULT_HINT_WORKTREES))
+    card_thr = int(scfg.get("hint_cards_threshold", DEFAULT_HINT_CARDS))
+    wait_thr = float(scfg.get("hint_lock_wait_ms", DEFAULT_HINT_LOCK_WAIT_MS))
+
+    reasons: list[str] = []
+    if active_worktrees > wt_thr:
+        reasons.append(f"{active_worktrees} active worktrees (>{wt_thr})")
+    if card_count > card_thr:
+        reasons.append(f"{card_count} cards (>{card_thr})")
+    if lock_wait_ms > wait_thr:
+        reasons.append(f"{lock_wait_ms:.0f}ms lock wait (>{wait_thr:.0f}ms)")
+    if not reasons:
+        return None
+
+    dedup_key = f"{root}"
+    if once_per_process:
+        if dedup_key in _HINT_EMITTED_KEYS:
+            return None
+        _HINT_EMITTED_KEYS.add(dedup_key)
+
+    return (
+        f"HINT: Detected {', '.join(reasons)}. Consider opting into Tier-1 indexed storage "
+        "via `cns scale enable --tier git_indexed` (zero overhead to revert via "
+        "`cns scale export-plain`)."
+    )
+
+
+def _open_tier1_store(repo_root: Path, *, cfg: Mapping[str, Any] | None = None) -> Any:
+    """Lazily open the Tier-1 3-DB WAL ``SqliteLocalStore`` under ``.cns-local/tier1/``."""
+    if __package__:
+        from . import cns_storage_sqlite
+    else:  # pragma: no cover - direct framework/ import path
+        import cns_storage_sqlite  # type: ignore[no-redef]
+
+    eff = _effective_cfg(repo_root, cfg)
+    scfg = cns_config.load_storage_config(eff)
+    db_dir = _tier1_db_dir(repo_root)
+    return cns_storage_sqlite.SqliteLocalStore(
+        mount_id=TIER1_MOUNT_ID,
+        repo_root=repo_root,
+        db_dir=db_dir,
+        default_scope="repo_private",
+        max_retry_attempts=int(scfg.get("sqlite_max_retry_attempts", 4)),
+        retry_min_s=float(scfg.get("sqlite_retry_min_ms", 25)) / 1000.0,
+        retry_max_s=float(scfg.get("sqlite_retry_max_ms", 150)) / 1000.0,
+        busy_timeout_ms=int(scfg.get("sqlite_busy_timeout_ms", 5000)),
+        fsync_mode=str(scfg.get("fsync_mode", "strict")),
+    )
+
+
+def append_card_event_o_append(
+    epic_root: Path | str,
+    card_id: str,
+    event: Mapping[str, Any],
+    *,
+    fsync_mode: str = "strict",
+) -> Path:
+    """Append a compact (<= 4 KiB) single-line JSONL event using POSIX ``O_APPEND``."""
+    ep_root = Path(epic_root).expanduser().resolve()
+    meta_dir = cns_config.resolve_epic_meta_dir(ep_root)
+    rel = card_event_log_relpath(meta_dir.name, card_id)
+    target = ep_root / rel
+
+    payload_obj = dict(event)
+    payload_obj.setdefault("card_id", str(card_id))
+    payload_obj.setdefault("ts", _utc_now_iso())
+    line = (json.dumps(payload_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+    if len(line) > DEFAULT_CARD_EVENT_MAX_LINE_BYTES:
+        raise ValueError(
+            f"Card event line exceeds {DEFAULT_CARD_EVENT_MAX_LINE_BYTES} bytes ({len(line)} bytes) for {card_id}"
+        )
+
+    if __package__:
+        from . import cns_storage_git
+    else:  # pragma: no cover - direct framework/ import path
+        import cns_storage_git  # type: ignore[no-redef]
+
+    cns_storage_git.fast_o_append_line(target, line, fsync_mode=fsync_mode)
+    return target
+
+
+def _spi_read_text(repo_root: Path, path: Path) -> str | None:
+    """Read a repo-confined UTF-8 text artifact through ``GitPlainStore`` (zero raw file IO)."""
+    if __package__:
+        from . import cns_storage, cns_storage_git
+    else:  # pragma: no cover - direct framework/ import path
+        import cns_storage  # type: ignore[no-redef]
+        import cns_storage_git  # type: ignore[no-redef]
+
+    try:
+        rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        return None
+    store = cns_storage_git.get_git_plain_store(repo_root)
+    ref = cns_storage.ObjRef(cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT, rel)
+    viewer = cns_storage.ViewerContext(
+        viewer_id="cns_scale",
+        visible=frozenset(
+            {
+                cns_storage.SCOPE_PUBLIC,
+                cns_storage.SCOPE_REPO_PRIVATE,
+                cns_storage.SCOPE_LOCAL_PRIVATE,
+            }
+        ),
+    )
+    try:
+        res = store.read(ref, viewer=viewer)
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(res, cns_storage.Readable):
+        raw = res.content
+        return raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    return None
+
+
+def _spi_write_text(repo_root: Path, path: Path, text: str) -> None:
+    """Write a repo-confined UTF-8 text artifact through ``GitPlainStore.write_cas()``."""
+    if __package__:
+        from . import cns_storage, cns_storage_git
+    else:  # pragma: no cover - direct framework/ import path
+        import cns_storage  # type: ignore[no-redef]
+        import cns_storage_git  # type: ignore[no-redef]
+
+    rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
+    store = cns_storage_git.get_git_plain_store(repo_root)
+    ref = cns_storage.ObjRef(cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT, rel)
+    store.write_cas(
+        ref,
+        text,
+        expected_version=cns_storage.UNCONDITIONAL,
+        scope_id=cns_storage.SCOPE_REPO_PRIVATE,
+    )
+
+
+def _update_repo_config_storage(
+    repo_root: Path,
+    *,
+    mode: str,
+    fsync_mode: str | None = None,
+) -> Path:
+    """Safely update ``storage.mode`` (and optional ``storage.fsync_mode``) in repo config YAML."""
+    import yaml
+
+    cfg_path = cns_config.resolve_repo_config_file(repo_root)
+    if cfg_path is None:
+        cfg_path = repo_root / "cns" / "cns_repo_config.yaml"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        data: dict[str, Any] = {}
+    else:
+        raw_text = _spi_read_text(repo_root, cfg_path) or ""
+        loaded = cns_config.yaml_safe_load(raw_text) if raw_text.strip() else {}
+        data = dict(loaded) if isinstance(loaded, dict) else {}
+
+    storage = dict(data.get("storage")) if isinstance(data.get("storage"), dict) else {}
+    storage["mode"] = mode
+    if fsync_mode is not None:
+        storage["fsync_mode"] = fsync_mode
+    data["storage"] = storage
+
+    # Validate before persisting
+    errs = cns_config.validate_storage_config(data)
+    if errs:
+        raise ValueError(f"Invalid storage config update: {'; '.join(errs)}")
+
+    _spi_write_text(
+        repo_root,
+        cfg_path,
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+    )
+    return cfg_path
+
+
+def _discover_epic_dirs(repo_root: Path, *, epics: Sequence[str] | None = None) -> list[Path]:
+    """Discover epic directories containing ``_cns/EPIC.md`` or ``_eos/EPIC.md``."""
+    filter_set = {str(e).strip() for e in (epics or []) if str(e).strip()}
+    specs_root = repo_root / "specs"
+    candidates: list[Path] = []
+    if specs_root.is_dir():
+        for entry in sorted(specs_root.iterdir()):
+            if not entry.is_dir():
+                continue
+            if filter_set and entry.name not in filter_set:
+                continue
+            meta_dir = cns_config.resolve_epic_meta_dir(entry)
+            if (meta_dir / "EPIC.md").is_file():
+                candidates.append(entry)
+    return candidates
+
+
+def _parse_front_matter_minimal(text: str) -> dict[str, Any]:
+    """Parse YAML front matter from a canonical card Markdown file."""
+    if not text.startswith("---"):
+        return {}
+    end = text.find("\n---", 3)
+    if end == -1:
+        return {}
+    raw = text[3:end].strip()
+    if not raw:
+        return {}
+    try:
+        loaded = cns_config.yaml_safe_load(raw)
+        return dict(loaded) if isinstance(loaded, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _infer_card_scope(meta: Mapping[str, Any]) -> str:
+    raw_scope = str(meta.get("scope_id") or "").strip()
+    if raw_scope in ("public", "repo_private", "local_private"):
+        return raw_scope
+    if bool(meta.get("local_private")) or bool(meta.get("private")):
+        return "local_private"
+    return "repo_private"
+
+
+def _parse_iso_epoch(raw: Any) -> int:
+    text = str(raw or "").strip()
+    if not text:
+        return 0
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except ValueError:
+        return 0
+
+
+def _count_active_worktrees(repo_root: Path) -> int:
+    wt_root = repo_root / ".cns-worktrees"
+    if not wt_root.is_dir():
+        return 0
+    try:
+        return sum(1 for p in wt_root.iterdir() if p.is_dir())
+    except OSError:
+        return 0
+
+
+def rebuild_index(
+    repo_root: Path | str,
+    *,
+    epics: Sequence[str] | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Rebuild the 3-DB WAL Tier-1 index deterministically from Git files + board logs."""
+    root = Path(repo_root).expanduser().resolve()
+    store = _open_tier1_store(root, cfg=cfg)
+    cards_indexed = 0
+    edges_indexed = 0
+    events_indexed = 0
+    leases_indexed = 0
+    presence_indexed = 0
+    epics_seen: list[str] = []
+
+    try:
+        epic_dirs = _discover_epic_dirs(root, epics=epics)
+        if not epics:
+            store.clear_card_index()
+        for ep_dir in epic_dirs:
+            ep_id = ep_dir.name
+            epics_seen.append(ep_id)
+            meta_dir = cns_config.resolve_epic_meta_dir(ep_dir)
+            work_dir = meta_dir / "work"
+            if epics:
+                store.clear_card_index(epic_id=ep_id)
+            if work_dir.is_dir():
+                for md_path in sorted(work_dir.glob("*.md")):
+                    if md_path.is_symlink():
+                        continue
+                    text = _spi_read_text(root, md_path)
+                    if text is None:
+                        continue
+                    fm = _parse_front_matter_minimal(text)
+                    card_id = str(fm.get("id") or md_path.stem).strip()
+                    card_uid = f"{ep_id}/{card_id}"
+                    scope_id = _infer_card_scope(fm)
+                    status = str(fm.get("status") or "todo").strip().lower()
+                    owner = str(fm.get("owner") or "").strip() or None
+                    claim_epoch = fm.get("claim_epoch")
+                    epoch_int = int(claim_epoch) if isinstance(claim_epoch, int) and not isinstance(claim_epoch, bool) else 0
+                    owns_raw = fm.get("owns_paths")
+                    owns = [str(p).strip() for p in owns_raw if str(p).strip()] if isinstance(owns_raw, list) else []
+                    deps_raw = fm.get("depends_on")
+                    deps = [str(d).strip() for d in deps_raw if str(d).strip()] if isinstance(deps_raw, list) else []
+
+                    store.upsert_card_index(
+                        epic_id=ep_id,
+                        card_id=card_id,
+                        card_uid=card_uid,
+                        scope_id=scope_id,
+                        status=status,
+                        owner=owner,
+                        claim_epoch=epoch_int,
+                        priority=str(fm.get("priority") or ""),
+                        stage=str(fm.get("stage") or ""),
+                        owns_paths=owns,
+                        depends_on=deps,
+                        meta=fm,
+                    )
+                    cards_indexed += 1
+
+                    if deps:
+                        store.replace_card_edges(
+                            epic_id=ep_id,
+                            from_card_id=card_id,
+                            edges=[(d, "depends_on") for d in deps],
+                        )
+                        edges_indexed += len(deps)
+
+                    if status == "in_progress" and owner and owns:
+                        for pat in owns:
+                            store.upsert_path_trie_lease(
+                                pattern=pat,
+                                scope_id=scope_id,
+                                holder=owner,
+                                card_uid=card_uid,
+                                claim_epoch=epoch_int,
+                                lease_mode="exclusive",
+                                status="active",
+                            )
+                            leases_indexed += 1
+
+            # Replay sharded card event logs
+            ev_root = meta_dir / "events" / "cards"
+            if ev_root.is_dir():
+                for ev_file in sorted(ev_root.rglob("*.jsonl")):
+                    if ev_file.is_symlink():
+                        continue
+                    raw_text = _spi_read_text(root, ev_file)
+                    if raw_text is None:
+                        continue
+                    raw_lines = raw_text.splitlines()
+                    for raw_line in raw_lines:
+                        s = raw_line.strip()
+                        if not s:
+                            continue
+                        try:
+                            ev = json.loads(s)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        cid = str(ev.get("card_id") or ev_file.stem)
+                        ev_scope = str(ev.get("scope_id") or "repo_private")
+                        if ev_scope not in ("public", "repo_private", "local_private"):
+                            ev_scope = "repo_private"
+                        store.append_card_event_index(
+                            epic_id=ep_id,
+                            card_id=cid,
+                            scope_id=ev_scope,
+                            event_type=str(ev.get("event") or ev.get("event_type") or "transition"),
+                            payload=ev,
+                            created_at=str(ev.get("ts") or _utc_now_iso()),
+                        )
+                        events_indexed += 1
+
+        # Rehydrate presence.json into board.sqlite when present
+        board_dir = cns_config.resolve_repo_state_dir(root, ".cns-board", for_write=False)
+        pres_file = board_dir / "presence.json"
+        if pres_file.is_file() and not pres_file.is_symlink():
+            try:
+                raw_pres = _spi_read_text(root, pres_file)
+                pres_data = json.loads(raw_pres) if raw_pres is not None else {}
+                agents = pres_data.get("agents") if isinstance(pres_data, dict) else pres_data
+                if isinstance(agents, dict):
+                    for agent_id, rec in agents.items():
+                        if isinstance(rec, dict):
+                            store.upsert_presence(
+                                agent_uid=str(agent_id),
+                                scope_id="repo_private",
+                                status=str(rec.get("status") or "active"),
+                                payload=rec,
+                                last_seen_epoch=_parse_iso_epoch(rec.get("last_seen") or rec.get("ts")),
+                            )
+                            presence_indexed += 1
+                elif isinstance(agents, list):
+                    for rec in agents:
+                        if isinstance(rec, dict) and rec.get("agent"):
+                            store.upsert_presence(
+                                agent_uid=str(rec["agent"]),
+                                scope_id="repo_private",
+                                status=str(rec.get("status") or "active"),
+                                payload=rec,
+                                last_seen_epoch=_parse_iso_epoch(rec.get("last_seen") or rec.get("ts")),
+                            )
+                            presence_indexed += 1
+            except (OSError, json.JSONDecodeError):
+                pass
+    finally:
+        store.close()
+
+    return {
+        "ok": True,
+        "db_dir": str(_tier1_db_dir(root)),
+        "epics": epics_seen,
+        "cards_indexed": cards_indexed,
+        "edges_indexed": edges_indexed,
+        "events_indexed": events_indexed,
+        "leases_indexed": leases_indexed,
+        "presence_indexed": presence_indexed,
+    }
+
+
+def enable_tier1(
+    repo_root: Path | str,
+    *,
+    tier: str = "git_indexed",
+    fsync_mode: str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Opt into Tier-1 ``git_indexed`` storage and build the 3-DB WAL index."""
+    clean_tier = str(tier or "git_indexed").strip()
+    if clean_tier != "git_indexed":
+        raise ValueError(f"Unsupported storage tier {tier!r}; expected 'git_indexed'")
+    if fsync_mode is not None and fsync_mode not in cns_config.VALID_FSYNC_MODES:
+        raise ValueError(
+            f"Invalid fsync_mode {fsync_mode!r}; expected one of {cns_config.VALID_FSYNC_MODES}"
+        )
+
+    root = Path(repo_root).expanduser().resolve()
+    cfg_path = _update_repo_config_storage(root, mode="git_indexed", fsync_mode=fsync_mode)
+    rebuild_res = rebuild_index(root)
+    return {
+        "ok": True,
+        "mode": "git_indexed",
+        "fsync_mode": fsync_mode or cns_config.load_storage_config(_effective_cfg(root)).get("fsync_mode", "strict"),
+        "config_path": str(cfg_path),
+        "rebuild": rebuild_res,
+    }
+
+
+def export_plain(
+    repo_root: Path | str,
+    *,
+    revert_mode: bool = False,
+    epics: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Materialize canonical ``LEDGER.md``, ``DAG.md``, and ``STATE.md`` across epics."""
+    if __package__:
+        from . import epic as _epic_mod
+    else:  # pragma: no cover - direct framework/ import path
+        import epic as _epic_mod  # type: ignore[no-redef]
+
+    root = Path(repo_root).expanduser().resolve()
+    epic_dirs = _discover_epic_dirs(root, epics=epics)
+    rendered: dict[str, list[str]] = {}
+    for ep_dir in epic_dirs:
+        ep = _epic_mod.load_epic(ep_dir)
+        with _epic_mod.epic_lock(ep):
+            rendered[ep.name] = _epic_mod.render_epic(ep, force=True)
+
+    reverted_cfg: str | None = None
+    if revert_mode:
+        reverted_cfg = str(_update_repo_config_storage(root, mode="git_plain"))
+
+    return {
+        "ok": True,
+        "rendered_epics": sorted(rendered.keys()),
+        "rendered_lines": rendered,
+        "reverted_to_git_plain": bool(revert_mode),
+        "config_path": reverted_cfg,
+    }
+
+
+def index_card_transition(
+    repo_root: Path | str,
+    epic_root: Path | str,
+    *,
+    epic_id: str,
+    card_id: str,
+    scope_id: str,
+    status: str,
+    owner: str | None = None,
+    claim_epoch: int = 0,
+    priority: str = "",
+    stage: str = "",
+    owns_paths: Sequence[str] = (),
+    depends_on: Sequence[str] = (),
+    meta: Mapping[str, Any] | None = None,
+    event_type: str = "transition",
+    event_payload: Mapping[str, Any] | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Append sharded ``O_APPEND`` card event and update Tier-1 3-DB index when active."""
+    root = Path(repo_root).expanduser().resolve()
+    eff = _effective_cfg(root, cfg)
+    scfg = cns_config.load_storage_config(eff)
+    if scfg.get("mode") != "git_indexed":
+        return None
+
+    ev_body = dict(event_payload or {})
+    ev_body.setdefault("event", event_type)
+    ev_body.setdefault("epic_id", epic_id)
+    ev_body.setdefault("card_id", card_id)
+    ev_body.setdefault("scope_id", scope_id)
+    ev_body.setdefault("status", status)
+    ev_body.setdefault("owner", owner)
+    ev_body.setdefault("claim_epoch", int(claim_epoch))
+    ev_path = append_card_event_o_append(
+        epic_root,
+        card_id,
+        ev_body,
+        fsync_mode=str(scfg.get("fsync_mode", "strict")),
+    )
+
+    store = _open_tier1_store(root, cfg=eff)
+    try:
+        card_uid = f"{epic_id}/{card_id}"
+        store.upsert_card_index(
+            epic_id=epic_id,
+            card_id=card_id,
+            card_uid=card_uid,
+            scope_id=scope_id,
+            status=status,
+            owner=owner,
+            claim_epoch=int(claim_epoch),
+            priority=priority,
+            stage=stage,
+            owns_paths=list(owns_paths),
+            depends_on=list(depends_on),
+            meta=meta or {},
+        )
+        store.append_card_event_index(
+            epic_id=epic_id,
+            card_id=card_id,
+            scope_id=scope_id,
+            event_type=event_type,
+            payload=ev_body,
+            created_at=str(ev_body.get("ts") or _utc_now_iso()),
+        )
+        if status == "in_progress" and owner and owns_paths:
+            for pat in owns_paths:
+                store.upsert_path_trie_lease(
+                    pattern=str(pat),
+                    scope_id=scope_id,
+                    holder=str(owner),
+                    card_uid=card_uid,
+                    claim_epoch=int(claim_epoch),
+                    lease_mode="exclusive",
+                    status="active",
+                )
+        elif status != "in_progress":
+            store.remove_path_trie_lease(card_uid=card_uid)
+    finally:
+        store.close()
+
+    return {"event_path": str(ev_path), "indexed": True}
+
+
+def scale_status(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Report active storage mode, fsync mode, DB file sizes, counts, and Tier-1 hint."""
+    root = Path(repo_root).expanduser().resolve()
+    eff = _effective_cfg(root, cfg)
+    scfg = cns_config.load_storage_config(eff)
+    mode = str(scfg.get("mode", "git_plain"))
+    db_dir = _tier1_db_dir(root)
+    db_sizes: dict[str, int] = {}
+    for name in ("state.sqlite", "leases.sqlite", "board.sqlite"):
+        p = db_dir / name
+        if p.is_file():
+            try:
+                db_sizes[name] = p.stat().st_size
+            except OSError:
+                pass
+
+    epic_dirs = _discover_epic_dirs(root)
+    total_cards = 0
+    for ep_dir in epic_dirs:
+        work_dir = cns_config.resolve_epic_meta_dir(ep_dir) / "work"
+        if work_dir.is_dir():
+            total_cards += sum(1 for _ in work_dir.glob("*.md"))
+
+    active_wt = _count_active_worktrees(root)
+    hint = should_emit_tier1_hint(
+        root,
+        active_worktrees=active_wt,
+        card_count=total_cards,
+        cfg=eff,
+        once_per_process=False,
+    )
+
+    counts: dict[str, int] = {}
+    if mode == "git_indexed" or db_sizes:
+        try:
+            store = _open_tier1_store(root, cfg=eff)
+            try:
+                counts = store.tier1_counts()
+            finally:
+                store.close()
+        except Exception:  # noqa: BLE001
+            counts = {}
+
+    return {
+        "repo_root": str(root),
+        "storage_mode": mode,
+        "fsync_mode": str(scfg.get("fsync_mode", "strict")),
+        "tier1_db_dir": str(db_dir),
+        "db_sizes_bytes": db_sizes,
+        "active_worktrees": active_wt,
+        "total_cards": total_cards,
+        "epic_count": len(epic_dirs),
+        "indexed_counts": counts,
+        "hint": hint,
+    }

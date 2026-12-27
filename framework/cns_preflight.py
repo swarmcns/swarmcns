@@ -90,6 +90,7 @@ WARNING_CODES: tuple[str, ...] = (
     "SHARED_ADDITIVE_OVERLAP",
     "READS_OWNS_OVERLAP",
     "UPSTREAM_UNVERIFIED_PREREQ",
+    "BROAD_GLOB_WARN",
 )
 
 _DONE_STATUSES: frozenset[str] = frozenset({"done", "complete", "completed", "shipped"})
@@ -1657,7 +1658,15 @@ def run_preflight_check(
         if color.get(uid, 0) == 0:
             _dfs_cycle(uid)
 
-    # 5c. OWNS_PATHS_COLLISION (batch vs batch AND batch vs active in_progress)
+    # 5c. OWNS_PATHS_COLLISION (Segment Radix Trie indexed: batch vs batch AND batch vs active in_progress)
+    try:
+        if __package__:
+            from . import cns_path_trie as _cns_path_trie
+        else:  # pragma: no cover
+            import cns_path_trie as _cns_path_trie  # type: ignore[no-redef]
+    except ImportError:
+        _cns_path_trie = None  # type: ignore[assignment]
+
     in_progress_others = [
         c
         for c in cards_by_uid.values()
@@ -1665,6 +1674,31 @@ def run_preflight_check(
         and c["uid"] not in target_uid_set
         and c["epic_status"] not in _EPIC_DONE_STATUSES
     ]
+
+    # Broad glob warning when active_agents >= 20
+    try:
+        active_pres_count = len(cns_board.list_presence(root, include_inactive=False))
+    except Exception:  # noqa: BLE001
+        active_pres_count = 0
+    active_agents_est = max(active_pres_count, len(in_progress_others) + len(selected_cards))
+    if _cns_path_trie is not None and active_agents_est >= 20:
+        for sc in selected_cards:
+            broad_pats = [p for p in sc["owns_paths"] if _cns_path_trie.is_broad_glob(p)]
+            if broad_pats:
+                warnings.append(
+                    {
+                        "code": "BROAD_GLOB_WARN",
+                        "severity": "warn",
+                        "target": sc["uid"],
+                        "message": _scrub_diagnostic_text(
+                            f"{sc['uid']} declares broad glob(s) {', '.join(broad_pats)} with {active_agents_est} active agents; "
+                            "narrow owns_paths or obtain Area-Lead confirmation.",
+                            root,
+                            private_tokens_for_scrub,
+                            exclude_private=exclude_private,
+                        ),
+                    }
+                )
 
     def _check_pair_owns(card_a: dict[str, Any], card_b: dict[str, Any], *, vs_active: bool) -> None:
         if not card_a["owns_paths"] or not card_b["owns_paths"]:
@@ -1674,18 +1708,36 @@ def run_preflight_check(
             shared_for_pair |= _validate_shared_additive_patterns(card_b["shared_additive_paths"])
         hard_paths: list[str] = []
         additive_paths: list[str] = []
-        for pa in card_a["owns_paths"]:
+        if _cns_path_trie is not None and (len(card_a["owns_paths"]) + len(card_b["owns_paths"]) > 6):
+            trie_b = _cns_path_trie.PathRadixTrie()
             for pb in card_b["owns_paths"]:
-                if cns_board.paths_overlap(pa, pb):
-                    if _path_covered_by_shared_additive(pa, shared_for_pair) and _path_covered_by_shared_additive(
-                        pb, shared_for_pair
-                    ):
-                        if pa not in additive_paths:
-                            additive_paths.append(pa)
-                    else:
-                        pair_label = pa if pa == pb else f"{pa} <-> {pb}"
-                        if pair_label not in hard_paths:
-                            hard_paths.append(pair_label)
+                trie_b.insert(pb, owner=card_b["uid"])
+            for pa in card_a["owns_paths"]:
+                for hit in trie_b.overlaps(pa):
+                    pb = hit.entry.key.raw
+                    if cns_board.paths_overlap(pa, pb):
+                        if _path_covered_by_shared_additive(pa, shared_for_pair) and _path_covered_by_shared_additive(
+                            pb, shared_for_pair
+                        ):
+                            if pa not in additive_paths:
+                                additive_paths.append(pa)
+                        else:
+                            pair_label = pa if pa == pb else f"{pa} <-> {pb}"
+                            if pair_label not in hard_paths:
+                                hard_paths.append(pair_label)
+        else:
+            for pa in card_a["owns_paths"]:
+                for pb in card_b["owns_paths"]:
+                    if cns_board.paths_overlap(pa, pb):
+                        if _path_covered_by_shared_additive(pa, shared_for_pair) and _path_covered_by_shared_additive(
+                            pb, shared_for_pair
+                        ):
+                            if pa not in additive_paths:
+                                additive_paths.append(pa)
+                        else:
+                            pair_label = pa if pa == pb else f"{pa} <-> {pb}"
+                            if pair_label not in hard_paths:
+                                hard_paths.append(pair_label)
         if hard_paths:
             ctx = "active in_progress card" if vs_active else "selected card"
             hard_blockers.append(
@@ -1716,11 +1768,41 @@ def run_preflight_check(
                 }
             )
 
-    for i in range(len(selected_cards)):
-        for j in range(i + 1, len(selected_cards)):
-            _check_pair_owns(selected_cards[i], selected_cards[j], vs_active=False)
+    if _cns_path_trie is not None and (len(selected_cards) + len(in_progress_others) > 4):
+        active_trie = _cns_path_trie.PathRadixTrie()
+        active_by_uid: dict[str, dict[str, Any]] = {}
         for active_other in in_progress_others:
-            _check_pair_owns(selected_cards[i], active_other, vs_active=True)
+            active_by_uid[active_other["uid"]] = active_other
+            for pb in active_other["owns_paths"]:
+                active_trie.insert(pb, owner=active_other["uid"])
+        for i, card_a in enumerate(selected_cards):
+            matched_active_uids: set[str] = set()
+            for pa in card_a["owns_paths"]:
+                for hit in active_trie.overlaps(pa):
+                    if hit.entry.owner:
+                        matched_active_uids.add(hit.entry.owner)
+            for uid_b in sorted(matched_active_uids):
+                _check_pair_owns(card_a, active_by_uid[uid_b], vs_active=True)
+        # Batch vs batch indexed incrementally via trie
+        batch_trie = _cns_path_trie.PathRadixTrie()
+        batch_by_uid: dict[str, dict[str, Any]] = {}
+        for card_b in selected_cards:
+            matched_batch_uids: set[str] = set()
+            for pb in card_b["owns_paths"]:
+                for hit in batch_trie.overlaps(pb):
+                    if hit.entry.owner:
+                        matched_batch_uids.add(hit.entry.owner)
+            for uid_a in sorted(matched_batch_uids):
+                _check_pair_owns(batch_by_uid[uid_a], card_b, vs_active=False)
+            batch_by_uid[card_b["uid"]] = card_b
+            for pb in card_b["owns_paths"]:
+                batch_trie.insert(pb, owner=card_b["uid"])
+    else:
+        for i in range(len(selected_cards)):
+            for j in range(i + 1, len(selected_cards)):
+                _check_pair_owns(selected_cards[i], selected_cards[j], vs_active=False)
+            for active_other in in_progress_others:
+                _check_pair_owns(selected_cards[i], active_other, vs_active=True)
 
     # 5d. Soft Warnings: CROSS_EPIC_MIX, OUT_OF_SEQUENCE_EPIC, FAST_FILED_OR_THIN_AC, UNVETTED_DRAFT
     distinct_epics = sorted({c["epic_id"] for c in selected_cards})
