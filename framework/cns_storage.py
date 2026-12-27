@@ -36,6 +36,7 @@ import re
 import stat
 import threading
 from typing import (
+    AbstractSet,
     Any,
     Callable,
     Iterable,
@@ -1894,6 +1895,262 @@ def validate_single_authoritative_mount_per_epic(
     return (auth_backend, auth_mount)
 
 
+# ---------------------------------------------------------------------------
+# Neutral Read-Only Materialized Projection Sink SPI (API v1.2)
+# ---------------------------------------------------------------------------
+
+PROJECTION_SINK_REQUIRED_METHODS: tuple[str, ...] = (
+    "capabilities",
+    "upsert_projection",
+    "remove_projection",
+    "rebuild_projection",
+)
+
+PROJECTION_FORBIDDEN_WRITE_METHODS: frozenset[str] = frozenset(
+    {
+        "write_cas",
+        "append_record",
+        "write_blob",
+        "transition_bucket",
+        "purge_trashed_only",
+        "delete",
+        "unlink",
+    }
+)
+
+DEFAULT_ALLOWED_NON_CONTENT_METADATA_FIELDS: frozenset[str] = frozenset(
+    {
+        "epic_id",
+        "card_id",
+        "card_uid",
+        "scope_id",
+        "status",
+        "owner",
+        "claim_epoch",
+        "priority",
+        "stage",
+        "depends_on",
+        "updated_at",
+        "event_type",
+        "ts",
+        "content_hash",
+        "version_token",
+        "bucket",
+    }
+)
+
+FORBIDDEN_CONTENT_METADATA_FIELDS: frozenset[str] = frozenset(
+    {
+        "title",
+        "body",
+        "content",
+        "description",
+        "notes",
+        "summary",
+        "reason",
+        "details",
+        "prompt",
+        "entry_text",
+        "text",
+        "raw",
+        "secret",
+        "token",
+        "password",
+        "payload",
+        "meta",
+        "data",
+        "owns_paths",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ProjectionSinkCapabilities:
+    """Capability descriptor for a strict single-SoT read-only :class:`ProjectionSinkProvider`.
+
+    Projection sinks are materialized read-only views (e.g., search indexes,
+    analytics replicas, dashboards) and can NEVER accept authoritative writes
+    or bypass ``ScopeLattice`` / ``allow_plaintext_disk_index=False`` gates.
+    """
+
+    sink_id: str
+    read_only: bool = True
+    supports_incremental: bool = True
+    supports_rebuild: bool = True
+    allowed_scopes: tuple[ScopeId, ...] = (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE)
+    metadata_only: bool = False
+    metadata_allowlist: tuple[str, ...] = ()
+    authoritative_writes: bool = False
+
+    def __post_init__(self) -> None:
+        validate_backend_id(self.sink_id)
+        if not self.read_only or self.authoritative_writes:
+            raise ScopeViolationError(
+                f"ProjectionSink {self.sink_id!r} must be strictly read-only "
+                "(read_only=True, authoritative_writes=False); split-brain dual-writes are forbidden."
+            )
+        norm_scopes = tuple(validate_scope_id(s) for s in self.allowed_scopes)
+        if not norm_scopes:
+            raise ScopeViolationError(
+                f"ProjectionSink {self.sink_id!r} must declare at least one allowed ScopeId."
+            )
+        object.__setattr__(self, "allowed_scopes", norm_scopes)
+        if self.metadata_allowlist:
+            clean_allow = validate_projection_metadata_allowlist(self.metadata_allowlist)
+            object.__setattr__(self, "metadata_allowlist", clean_allow)
+
+
+@runtime_checkable
+class ProjectionSinkProvider(Protocol):
+    """Neutral read-only materialized projection sink contract (single-SoT safe)."""
+
+    def capabilities(self) -> ProjectionSinkCapabilities: ...
+
+    def upsert_projection(
+        self,
+        record: Mapping[str, Any],
+        *,
+        scope_id: ScopeId,
+        source_ref: ObjRef | None = None,
+        metadata_only: bool = False,
+    ) -> dict[str, Any]: ...
+
+    def remove_projection(
+        self,
+        entity_id: str,
+        *,
+        scope_id: ScopeId,
+    ) -> dict[str, Any]: ...
+
+    def rebuild_projection(
+        self,
+        records: Sequence[Mapping[str, Any]],
+        *,
+        scope_id: ScopeId,
+        metadata_only: bool = False,
+    ) -> dict[str, Any]: ...
+
+
+def validate_projection_metadata_allowlist(
+    allowlist: Sequence[str] | None,
+    *,
+    allowed_fields: AbstractSet[str] = DEFAULT_ALLOWED_NON_CONTENT_METADATA_FIELDS,
+) -> tuple[str, ...]:
+    """Validate an explicit non-content metadata projection field allowlist (fail-closed)."""
+    if allowlist is None:
+        raise ScopeViolationError(
+            "Non-content metadata projection allowlist is required when allow_plaintext_disk_index=False."
+        )
+    if isinstance(allowlist, (str, bytes)):
+        raise ScopeViolationError("metadata_allowlist must be a sequence of field names, not a string.")
+    seen: list[str] = []
+    for raw in allowlist:
+        if not isinstance(raw, str):
+            raise ScopeViolationError(f"Invalid metadata allowlist entry {raw!r}; expected string.")
+        field_name = raw.strip()
+        if not field_name:
+            raise ScopeViolationError("Metadata allowlist entries must be non-empty strings.")
+        if field_name in FORBIDDEN_CONTENT_METADATA_FIELDS:
+            raise ScopeViolationError(
+                f"Metadata allowlist field {field_name!r} is forbidden because it may carry plaintext content."
+            )
+        if field_name not in allowed_fields:
+            raise ScopeViolationError(
+                f"Metadata allowlist field {field_name!r} is not in the approved non-content metadata set."
+            )
+        if field_name not in seen:
+            seen.append(field_name)
+    if not seen:
+        raise ScopeViolationError("Metadata projection allowlist must declare at least one approved field.")
+    return tuple(seen)
+
+
+def filter_projection_record_metadata(
+    record: Mapping[str, Any],
+    allowlist: Sequence[str],
+) -> dict[str, Any]:
+    """Return a copy of ``record`` containing ONLY validated non-content allowlisted fields."""
+    clean_allow = validate_projection_metadata_allowlist(allowlist)
+    return {k: copy.deepcopy(record[k]) for k in clean_allow if k in record}
+
+
+def assert_projection_sink_read_only(
+    sink: Any,
+    *,
+    operation: str = "write",
+) -> None:
+    """Refuse authoritative write-back or dual-write capabilities on a projection sink."""
+    if sink is None:
+        raise ScopeViolationError("Projection sink cannot be None.")
+    for forbidden in PROJECTION_FORBIDDEN_WRITE_METHODS:
+        if callable(getattr(sink, forbidden, None)):
+            raise ScopeViolationError(
+                f"Projection sink exposes forbidden authoritative write method {forbidden!r}; "
+                "projection sinks must be strictly read-only single-SoT views."
+            )
+    caps_fn = getattr(sink, "capabilities", None)
+    if not callable(caps_fn):
+        raise ScopeViolationError(f"Projection sink missing capabilities() for {operation}.")
+    caps = caps_fn()
+    if not isinstance(caps, ProjectionSinkCapabilities):
+        raise ScopeViolationError(
+            f"Projection sink capabilities() must return ProjectionSinkCapabilities, got {type(caps).__name__}."
+        )
+    if not caps.read_only or caps.authoritative_writes:
+        raise ScopeViolationError(
+            f"Projection sink {caps.sink_id!r} refuses {operation}: authoritative writes are forbidden."
+        )
+
+
+def check_projection_sink_admissibility(
+    *,
+    sink_caps: ProjectionSinkCapabilities,
+    record_scope: ScopeId,
+    source_allow_plaintext_disk_index: bool = True,
+    manifest_metadata_allowlist: Sequence[str] | None = None,
+    lattice: ScopeLattice = DEFAULT_SCOPE_LATTICE,
+    is_write_back: bool = False,
+) -> tuple[bool, str, tuple[str, ...]]:
+    """Enforce single-SoT read-only, ``ScopeLattice``, and ``allow_plaintext_disk_index=False`` rules.
+
+    Returns ``(allowed, verdict, effective_metadata_allowlist)``.
+    When ``verdict == "allow_metadata_only"``, callers MUST filter records through
+    :func:`filter_projection_record_metadata` with ``effective_metadata_allowlist``.
+    """
+    if is_write_back or not sink_caps.read_only or sink_caps.authoritative_writes:
+        return (False, "deny_projection_write_back", ())
+
+    rec_scope = validate_scope_id(record_scope)
+    if not any(rec_scope == s or lattice.leq(rec_scope, s) for s in sink_caps.allowed_scopes):
+        return (False, "deny_scope_lattice", ())
+
+    eff_allow_raw: Sequence[str] | None = None
+    if manifest_metadata_allowlist is not None:
+        eff_allow_raw = manifest_metadata_allowlist
+    elif sink_caps.metadata_allowlist:
+        eff_allow_raw = sink_caps.metadata_allowlist
+
+    if not source_allow_plaintext_disk_index:
+        if eff_allow_raw is None:
+            return (False, "deny_plaintext_projection_disallowed", ())
+        try:
+            validated_allow = validate_projection_metadata_allowlist(eff_allow_raw)
+        except ScopeViolationError:
+            return (False, "deny_plaintext_projection_disallowed", ())
+        return (True, "allow_metadata_only", validated_allow)
+
+    if sink_caps.metadata_only:
+        if eff_allow_raw is None:
+            return (False, "deny_metadata_allowlist_missing", ())
+        try:
+            validated_allow = validate_projection_metadata_allowlist(eff_allow_raw)
+        except ScopeViolationError:
+            return (False, "deny_metadata_allowlist_invalid", ())
+        return (True, "allow_metadata_only", validated_allow)
+
+    return (True, "allow_full_projection", ())
+
+
 __all__ = [
     "AppendResult",
     "ArtifactEntry",
@@ -1905,11 +2162,13 @@ __all__ = [
     "CNS_URI_SCHEME",
     "CORE_SCOPE_TIERS",
     "CREATE_IF_ABSENT",
+    "DEFAULT_ALLOWED_NON_CONTENT_METADATA_FIELDS",
     "DEFAULT_BACKEND",
     "DEFAULT_MAX_ARTIFACT_BYTES",
     "DEFAULT_MOUNT",
     "DEFAULT_SCOPE_LATTICE",
     "ExpectedVersion",
+    "FORBIDDEN_CONTENT_METADATA_FIELDS",
     "InvalidObjRefError",
     "Locked",
     "MULTI_SCOPE_VISIBILITY_OPS",
@@ -1919,8 +2178,12 @@ __all__ = [
     "MountNotFoundError",
     "MountRegistration",
     "ObjRef",
+    "PROJECTION_FORBIDDEN_WRITE_METHODS",
+    "PROJECTION_SINK_REQUIRED_METHODS",
     "PURGE_ALLOWED_GATE_VERDICT",
     "PathEscapeError",
+    "ProjectionSinkCapabilities",
+    "ProjectionSinkProvider",
     "ReadResult",
     "Readable",
     "Redacted",
@@ -1939,8 +2202,11 @@ __all__ = [
     "VersionConflictError",
     "ViewerContext",
     "WriteResult",
+    "assert_projection_sink_read_only",
+    "check_projection_sink_admissibility",
     "compute_viewer_clearance_hash",
     "evaluate_multi_scope_visibility_gate",
+    "filter_projection_record_metadata",
     "from_uri",
     "is_valid_scope_id",
     "normalize_scope_id",
@@ -1951,6 +2217,7 @@ __all__ = [
     "validate_backend_id",
     "validate_logical_key",
     "validate_mount_id",
+    "validate_projection_metadata_allowlist",
     "validate_purge_trashed_only",
     "validate_scope_id",
     "validate_single_authoritative_mount_per_epic",

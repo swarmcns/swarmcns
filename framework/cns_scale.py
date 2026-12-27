@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 from typing import Any, Mapping, Sequence
 
 try:
@@ -117,6 +118,85 @@ def should_emit_tier1_hint(
         f"HINT: Detected {', '.join(reasons)}. Consider opting into Tier-1 indexed storage "
         "via `cns scale enable --tier git_indexed` (zero overhead to revert via "
         "`cns scale export-plain`)."
+    )
+
+
+def _loaded_ext_module_if_active(cfg: Mapping[str, Any]) -> Any | None:
+    """Return ``cns_extensions`` ONLY when configured or already loaded with active projection sinks.
+
+    Guarantees ZERO ``cns_extensions`` / ``importlib.metadata`` / ``sqlite3`` overhead on Tier-0 repos.
+    """
+    ext_cfg = cfg.get("extensions") if isinstance(cfg, Mapping) else None
+    storage_cfg = cfg.get("storage") if isinstance(cfg, Mapping) else None
+    cfg_requests_sinks = bool(
+        (isinstance(storage_cfg, Mapping) and storage_cfg.get("projection_sinks"))
+        or (isinstance(ext_cfg, Mapping) and ext_cfg.get("enabled") is True and ext_cfg.get("projection_sinks"))
+    )
+    loaded = sys.modules.get("cns_extensions") or sys.modules.get(f"{__package__}.cns_extensions" if __package__ else "")
+    if loaded is None and not cfg_requests_sinks:
+        return None
+    if loaded is None:
+        if __package__:
+            from . import cns_extensions as loaded
+        else:  # pragma: no cover - direct framework/ import path
+            import cns_extensions as loaded  # type: ignore[no-redef]
+    try:
+        if not loaded.has_projection_sinks():
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    return loaded
+
+
+def _projection_policy_from_cfg(cfg: Mapping[str, Any], *, mount_id: str | None = None) -> tuple[bool, Sequence[str] | None]:
+    """Resolve ``(allow_plaintext_disk_index, manifest_metadata_allowlist)`` fail-closed."""
+    storage_cfg = cfg.get("storage") if isinstance(cfg, Mapping) else None
+    if not isinstance(storage_cfg, Mapping):
+        return (True, None)
+    allow_plain = bool(storage_cfg.get("allow_plaintext_disk_index", True))
+    raw_allowlist = storage_cfg.get("projection_metadata_allowlist")
+    if mount_id and isinstance(storage_cfg.get("mounts"), Mapping):
+        mspec = storage_cfg["mounts"].get(mount_id)
+        if isinstance(mspec, Mapping):
+            if "allow_plaintext_disk_index" in mspec:
+                allow_plain = allow_plain and bool(mspec.get("allow_plaintext_disk_index"))
+            if mspec.get("projection_metadata_allowlist") is not None:
+                raw_allowlist = mspec.get("projection_metadata_allowlist")
+    return (allow_plain, raw_allowlist)
+
+
+def dispatch_projection_sync(
+    repo_root: Path | str,
+    op: str,
+    *,
+    scope_id: str,
+    entity_id: str = "",
+    record: Mapping[str, Any] | None = None,
+    records: Sequence[Mapping[str, Any]] | None = None,
+    source_ref: Any = None,
+    mount_id: str | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Dispatch an incremental or rebuild read-only projection notification ONLY when configured."""
+    root = Path(repo_root).expanduser().resolve()
+    eff = _effective_cfg(root, cfg)
+    ext_mod = _loaded_ext_module_if_active(eff)
+    if ext_mod is None:
+        return None
+    allow_plain, meta_allowlist = _projection_policy_from_cfg(eff, mount_id=mount_id)
+    event: dict[str, Any] = {
+        "op": op,
+        "scope_id": scope_id,
+        "entity_id": entity_id,
+        "record": dict(record or {}),
+        "records": [dict(r) for r in (records or ())],
+        "source_ref": source_ref,
+    }
+    return ext_mod.dispatch_projection_event(
+        event,
+        repo_root=root,
+        source_allow_plaintext_disk_index=allow_plain,
+        manifest_metadata_allowlist=meta_allowlist,
     )
 
 
@@ -404,7 +484,10 @@ def rebuild_index(
 ) -> dict[str, Any]:
     """Rebuild the 3-DB WAL Tier-1 index deterministically from Git files + board logs."""
     root = Path(repo_root).expanduser().resolve()
-    store = _open_tier1_store(root, cfg=cfg)
+    eff = _effective_cfg(root, cfg)
+    ext_mod = _loaded_ext_module_if_active(eff)
+    proj_records_by_scope: dict[str, list[dict[str, Any]]] | None = {} if ext_mod is not None else None
+    store = _open_tier1_store(root, cfg=eff)
     cards_indexed = 0
     edges_indexed = 0
     events_indexed = 0
@@ -467,6 +550,22 @@ def rebuild_index(
                         meta=fm,
                     )
                     cards_indexed += 1
+                    if proj_records_by_scope is not None:
+                        proj_records_by_scope.setdefault(scope_id, []).append(
+                            {
+                                "epic_id": ep_id,
+                                "card_id": card_id,
+                                "card_uid": card_uid,
+                                "scope_id": scope_id,
+                                "status": status,
+                                "owner": owner,
+                                "claim_epoch": epoch_int,
+                                "priority": str(fm.get("priority") or ""),
+                                "stage": str(fm.get("stage") or ""),
+                                "depends_on": deps,
+                                "title": str(fm.get("title") or ""),
+                            }
+                        )
 
                     if deps:
                         store.replace_card_edges(
@@ -560,7 +659,20 @@ def rebuild_index(
     finally:
         store.close()
 
-    return {
+    proj_results: list[dict[str, Any]] = []
+    if ext_mod is not None and proj_records_by_scope is not None:
+        for sc_id, sc_records in sorted(proj_records_by_scope.items()):
+            res = dispatch_projection_sync(
+                root,
+                "rebuild",
+                scope_id=sc_id,
+                records=sc_records,
+                cfg=eff,
+            )
+            if res is not None:
+                proj_results.append(res)
+
+    out: dict[str, Any] = {
         "ok": True,
         "db_dir": str(_tier1_db_dir(root)),
         "epics": epics_seen,
@@ -570,6 +682,9 @@ def rebuild_index(
         "leases_indexed": leases_indexed,
         "presence_indexed": presence_indexed,
     }
+    if proj_results:
+        out["projections"] = proj_results
+    return out
 
 
 def enable_tier1(
@@ -715,7 +830,31 @@ def index_card_transition(
     finally:
         store.close()
 
-    return {"event_path": str(ev_path), "indexed": True}
+    proj_res = dispatch_projection_sync(
+        root,
+        "upsert",
+        scope_id=scope_id,
+        entity_id=f"{epic_id}/{card_id}",
+        record={
+            "epic_id": epic_id,
+            "card_id": card_id,
+            "card_uid": f"{epic_id}/{card_id}",
+            "scope_id": scope_id,
+            "status": status,
+            "owner": owner,
+            "claim_epoch": int(claim_epoch),
+            "priority": priority,
+            "stage": stage,
+            "depends_on": list(depends_on),
+            "title": str((meta or {}).get("title") or ""),
+            "event_type": event_type,
+        },
+        cfg=eff,
+    )
+    out: dict[str, Any] = {"event_path": str(ev_path), "indexed": True}
+    if proj_res is not None:
+        out["projection"] = proj_res
+    return out
 
 
 def scale_status(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
