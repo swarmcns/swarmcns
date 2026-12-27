@@ -20,17 +20,8 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-1 cards: S3-10 (deferred)
+_No open cards._
 
 ## Graph (open cards only; done and dropped cards omitted)
 
-```mermaid
-graph TD
-  classDef todo fill:#ffffff,stroke:#888888
-  classDef in_progress fill:#dbeafe,stroke:#1d4ed8
-  classDef blocked fill:#fee2e2,stroke:#b91c1c
-  classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S3 [S3]
-    S3_10["S3-10 · Harden .cns-board for 100+ agent swarms (priority-preservin…"]:::deferred
-  end
-```
+_No open cards._

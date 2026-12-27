@@ -8,22 +8,22 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 5 | 0 | 0 | 3 | 0 | 0 | 0 | 8 |
-| S2 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
-| S3 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| S4 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
+| S1 | 0 | 0 | 0 | 8 | 0 | 0 | 0 | 8 |
+| S2 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
+| S3 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
+| S4 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
 | S5 | 7 | 0 | 0 | 2 | 0 | 0 | 0 | 9 |
 | BUG | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
-| **Total** | **20** | **0** | **0** | **7** | **0** | **0** | **0** | **27** |
+| **Total** | **7** | **0** | **0** | **20** | **0** | **0** | **0** | **27** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 066_000_HSC_MASTER_ORCHESTRATION | 066_000_HSC_MASTER_ORCHESTRATION: 1 of 5 done | — | — | S4-01, S5-04, S5-07, S5-09, BUG-03 |
-| 066_001_HSC_CORE_BOARD_STORAGE_AND_MERGE_TRAINS | 066_001_HSC_CORE_BOARD_STORAGE_AND_MERGE_TRAINS: 1 of 9 done | — | — | S1-01, S1-02, S1-03, S1-04, S1-05, S2-01, S5-01, S5-02, BUG-01 |
-| 066_002_HSC_HUB_DASHBOARD_AND_EVALUATOR_SCALE | 066_002_HSC_HUB_DASHBOARD_AND_EVALUATOR_SCALE: 3 of 11 done | — | — | S2-02, S2-04, S3-02, S3-03, S5-02, S5-03, S5-05, S5-06, S5-07, S5-08, BUG-02 |
-| 066_003_HSC_ZERO_LLM_SIM_AND_FORMAL_PROOFS | 066_003_HSC_ZERO_LLM_SIM_AND_FORMAL_PROOFS: 0 of 2 done | — | — | S2-03, S3-01 |
+| 066_000_HSC_MASTER_ORCHESTRATION | 066_000_HSC_MASTER_ORCHESTRATION: 2 of 5 done | — | — | S4-01, S5-04, S5-07, S5-09, BUG-03 |
+| 066_001_HSC_CORE_BOARD_STORAGE_AND_MERGE_TRAINS | 066_001_HSC_CORE_BOARD_STORAGE_AND_MERGE_TRAINS: 7 of 9 done | — | — | S1-01, S1-02, S1-03, S1-04, S1-05, S2-01, S5-01, S5-02, BUG-01 |
+| 066_002_HSC_HUB_DASHBOARD_AND_EVALUATOR_SCALE | 066_002_HSC_HUB_DASHBOARD_AND_EVALUATOR_SCALE: 7 of 11 done | — | — | S2-02, S2-04, S3-02, S3-03, S5-02, S5-03, S5-05, S5-06, S5-07, S5-08, BUG-02 |
+| 066_003_HSC_ZERO_LLM_SIM_AND_FORMAL_PROOFS | 066_003_HSC_ZERO_LLM_SIM_AND_FORMAL_PROOFS: 2 of 2 done | — | — | S2-03, S3-01 |
 | 066_004_HSC_ADMIN_UI_AND_OPERATOR_CONTROL_PLANE_CRUCIBLE | 066_004_HSC_ADMIN_UI_AND_OPERATOR_CONTROL_PLANE_CRUCIBLE: 1 of 1 done | — | — | S5-06 |
 
 ## Cards
@@ -35,34 +35,34 @@
 | [BUG-01](../work/BUG-01.md) | Wave 1 (v2.10.1): SwarmCNS core live bugfix & hardening patch | done | — | — | — | — | — |
 | [BUG-02](../work/BUG-02.md) | Wave 1 (v1.0.1): Companion swarmcns-hub & hub-evaluator live scale and security bugfix patch | done | — | — | — | — | — |
 | [BUG-03](../work/BUG-03.md) | Wave 1 Adversarial Polish Round, v2.10.1 Gate 1-6 Release & Wave 2 /swarm Handoff | done | — | — | — | — | BUG-01, BUG-02 |
-| [S1-01](../work/S1-01.md) | Wave 2: Board anti-flood critical quotas, quarantine/priority_overflow.jsonl & events.jsonl wakeup protection | todo | — | — | — | — | BUG-03 |
-| [S1-02](../work/S1-02.md) | Sharded topic channels, $0 PRIV-06 cns board digest and log_k(N) coordination tree with Root Escape coalescing | todo | — | — | — | — | S1-01 |
-| [S1-03](../work/S1-03.md) | Tier-1 3-DB WAL pooled index, O_APPEND sharded card events, wave-boundary render and cns scale CLI | todo | — | — | — | — | BUG-03 |
-| [S1-04](../work/S1-04.md) | Segment Radix Trie path leases, out-of-lock TTL reaper, lazy worktree ports, adaptive CAS jitter and privacy token-set | todo | — | — | — | — | S1-03 |
-| [S1-05](../work/S1-05.md) | Shared Cortex Blackboard (PROVED/DEAD_END/NEEDED_LEMMA), semantic symbol leases & Hebbian recall sync | todo | — | — | — | — | S1-02, S1-04 |
+| [S1-01](../work/S1-01.md) | Wave 2: Board anti-flood critical quotas, quarantine/priority_overflow.jsonl & events.jsonl wakeup protection | done | — | — | — | — | BUG-03 |
+| [S1-02](../work/S1-02.md) | Sharded topic channels, $0 PRIV-06 cns board digest and log_k(N) coordination tree with Root Escape coalescing | done | — | — | — | — | S1-01 |
+| [S1-03](../work/S1-03.md) | Tier-1 3-DB WAL pooled index, O_APPEND sharded card events, wave-boundary render and cns scale CLI | done | — | — | — | — | BUG-03 |
+| [S1-04](../work/S1-04.md) | Segment Radix Trie path leases, out-of-lock TTL reaper, lazy worktree ports, adaptive CAS jitter and privacy token-set | done | — | — | — | — | S1-03 |
+| [S1-05](../work/S1-05.md) | Shared Cortex Blackboard (PROVED/DEAD_END/NEEDED_LEMMA), semantic symbol leases & Hebbian recall sync | done | — | — | — | — | S1-02, S1-04 |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | Single-host speculative cns merge-train with O(log B) bisection and Tier-2 LeaseProvider/BoardTransport SPIs | todo | — | — | — | — | S1-04 |
-| [S2-02](../work/S2-02.md) | Paginated SQLite-backed Dashboard API, /api/board/archive limit fix and cns_hub_client cursor/LRU cache | todo | — | — | — | — | S1-02, S1-03 |
-| [S2-03](../work/S2-03.md) | Formal verification: Lean 4 #96-#100 decision matrices and TLA+ #16-#18 models with IndInv lemmas | todo | — | — | — | — | S1-02, S1-04, S2-01 |
-| [S2-04](../work/S2-04.md) | Hyperscale Human Dashboard Visual UX (Virtualized Kanban, Exception Cockpit, Semantic Zoom Canvas & Frontier) | todo | — | — | — | — | S2-01, S2-02, S1-05 |
+| [S2-01](../work/S2-01.md) | Single-host speculative cns merge-train with O(log B) bisection and Tier-2 LeaseProvider/BoardTransport SPIs | done | — | — | — | — | S1-04 |
+| [S2-02](../work/S2-02.md) | Paginated SQLite-backed Dashboard API, /api/board/archive limit fix and cns_hub_client cursor/LRU cache | done | — | — | — | — | S1-02, S1-03 |
+| [S2-03](../work/S2-03.md) | Formal verification: Lean 4 #96-#100 decision matrices and TLA+ #16-#18 models with IndInv lemmas | done | — | — | — | — | S1-02, S1-04, S2-01 |
+| [S2-04](../work/S2-04.md) | Hyperscale Human Dashboard Visual UX (Virtualized Kanban, Exception Cockpit, Semantic Zoom Canvas & Frontier) | done | — | — | — | — | S2-01, S2-02, S1-05 |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | $0.00 3-tier cns sim-scale harness (100 / 1,000 / 10,000 agents) and chaos crash/collision fuzzing | todo | — | — | — | — | S2-01, S2-02, S2-03 |
-| [S3-02](../work/S3-02.md) | Companion repo swarmcns-hub scale hardening ($5-$12/mo D1 sharded counters, Queue split, OIDC and moderation) | todo | — | — | — | — | S2-03 |
-| [S3-03](../work/S3-03.md) | Companion repo hub-evaluator PR-storm hardening (concurrency cancel, SHA pinning, fast smoke gate) | todo | — | — | — | — | S3-02 |
+| [S3-01](../work/S3-01.md) | $0.00 3-tier cns sim-scale harness (100 / 1,000 / 10,000 agents) and chaos crash/collision fuzzing | done | — | — | — | — | S2-01, S2-02, S2-03 |
+| [S3-02](../work/S3-02.md) | Companion repo swarmcns-hub scale hardening ($5-$12/mo D1 sharded counters, Queue split, OIDC and moderation) | done | — | — | — | — | S2-03 |
+| [S3-03](../work/S3-03.md) | Companion repo hub-evaluator PR-storm hardening (concurrency cancel, SHA pinning, fast smoke gate) | done | — | — | — | — | S3-02 |
 
 ### S4
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S4-01](../work/S4-01.md) | Wave 2 Adversarial Polish Round, Handbook #52 / 14-Locale UI Sync, v2.11.0 Gate 1-6 Release & Wave 3 Handoff | todo | — | — | — | — | S3-01, S3-02, S3-03, S2-04 |
+| [S4-01](../work/S4-01.md) | Wave 2 Adversarial Polish Round, Handbook #52 / 14-Locale UI Sync, v2.11.0 Gate 1-6 Release & Wave 3 Handoff | done | — | — | — | — | S3-01, S3-02, S3-03, S2-04 |
 
 ### S5
 

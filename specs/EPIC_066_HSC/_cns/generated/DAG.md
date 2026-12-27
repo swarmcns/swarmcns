@@ -10,8 +10,7 @@
 
 - [S5-07](../work/S5-07.md) — README & Docs Overhaul: 1-to-10,000 Agent Scale Section, SwarmCNS Hub Section & Updated Scale Claims
 - [S5-08](../work/S5-08.md) — Hub Cloudflare $200/mo Budget Ceiling, $50/$100/$150/$200 Alerts, Soft-Then-Hard Guards & Urgent Inbox/Email Hook
-- [S1-01](../work/S1-01.md) — Wave 2: Board anti-flood critical quotas, quarantine/priority_overflow.jsonl & events.jsonl wakeup protection
-- [S1-03](../work/S1-03.md) — Tier-1 3-DB WAL pooled index, O_APPEND sharded card events, wave-boundary render and cns scale CLI
+- [S5-01](../work/S5-01.md) — Wave 3 (v2.12.0): Tier-2 Multi-Pod Execution Engine (reftable mirrors, tiered merge trains, depth=4, remote relays)
 
 ## In progress
 
@@ -27,7 +26,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-11 cards: S1-03 (todo) → S1-04 (todo) → S2-01 (todo) → S2-03 (todo) → S3-02 (todo) → S3-03 (todo) → S4-01 (todo) → S5-01 (todo) → S5-02 (todo) → S5-04 (todo) → S5-09 (todo)
+4 cards: S5-01 (todo) → S5-02 (todo) → S5-04 (todo) → S5-09 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -37,27 +36,6 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    S1_01["S1-01 · Wave 2: Board anti-flood critical quotas, quarantine/priori…"]:::todo
-    S1_02["S1-02 · Sharded topic channels, $0 PRIV-06 cns board digest and log…"]:::todo
-    S1_03["S1-03 · Tier-1 3-DB WAL pooled index, O_APPEND sharded card events,…"]:::todo
-    S1_04["S1-04 · Segment Radix Trie path leases, out-of-lock TTL reaper, laz…"]:::todo
-    S1_05["S1-05 · Shared Cortex Blackboard (PROVED/DEAD_END/NEEDED_LEMMA), se…"]:::todo
-  end
-  subgraph stage_S2 [S2]
-    S2_01["S2-01 · Single-host speculative cns merge-train with O(log B) bisec…"]:::todo
-    S2_02["S2-02 · Paginated SQLite-backed Dashboard API, /api/board/archive l…"]:::todo
-    S2_03["S2-03 · Formal verification: Lean 4 #96-#100 decision matrices and…"]:::todo
-    S2_04["S2-04 · Hyperscale Human Dashboard Visual UX (Virtualized Kanban, E…"]:::todo
-  end
-  subgraph stage_S3 [S3]
-    S3_01["S3-01 · $0.00 3-tier cns sim-scale harness (100 / 1,000 / 10,000 ag…"]:::todo
-    S3_02["S3-02 · Companion repo swarmcns-hub scale hardening ($5-$12/mo D1 s…"]:::todo
-    S3_03["S3-03 · Companion repo hub-evaluator PR-storm hardening (concurrenc…"]:::todo
-  end
-  subgraph stage_S4 [S4]
-    S4_01["S4-01 · Wave 2 Adversarial Polish Round, Handbook #52 / 14-Locale U…"]:::todo
-  end
   subgraph stage_S5 [S5]
     S5_01["S5-01 · Wave 3 (v2.12.0): Tier-2 Multi-Pod Execution Engine (reftab…"]:::todo
     S5_02["S5-02 · Wave 3 (v2.12.0): Cross-Pod Shared Cortex Delta Sync & Mult…"]:::todo
@@ -67,29 +45,6 @@ graph TD
     S5_08["S5-08 · Hub Cloudflare $200/mo Budget Ceiling, $50/$100/$150/$200 A…"]:::todo
     S5_09["S5-09 · Wave 4b Final Convergence: Post-Core-W2/W3 UI Reconciliatio…"]:::todo
   end
-  S1_01 --> S1_02
-  S1_03 --> S1_04
-  S1_02 --> S1_05
-  S1_04 --> S1_05
-  S1_04 --> S2_01
-  S1_02 --> S2_02
-  S1_03 --> S2_02
-  S1_02 --> S2_03
-  S1_04 --> S2_03
-  S2_01 --> S2_03
-  S1_05 --> S2_04
-  S2_01 --> S2_04
-  S2_02 --> S2_04
-  S2_01 --> S3_01
-  S2_02 --> S3_01
-  S2_03 --> S3_01
-  S2_03 --> S3_02
-  S3_02 --> S3_03
-  S2_04 --> S4_01
-  S3_01 --> S4_01
-  S3_02 --> S4_01
-  S3_03 --> S4_01
-  S4_01 --> S5_01
   S5_01 --> S5_02
   S5_01 --> S5_03
   S5_02 --> S5_04

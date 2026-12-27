@@ -10,9 +10,9 @@
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 5 |
 | S2 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 7 |
-| S3 | 0 | 0 | 0 | 9 | 1 | 0 | 0 | 10 |
+| S3 | 0 | 0 | 0 | 10 | 0 | 0 | 0 | 10 |
 | S4 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
-| **Total** | **0** | **0** | **0** | **24** | **1** | **0** | **0** | **25** |
+| **Total** | **0** | **0** | **0** | **25** | **0** | **0** | **0** | **25** |
 
 ## Spec coverage
 
@@ -60,7 +60,7 @@
 | [S3-07](../work/S3-07.md) | Add GitLab CI & Bitbucket Pipelines Verified by SwarmCNS PR Proof templates | done | — | — | — | — | — |
 | [S3-08](../work/S3-08.md) | Wave 3.5 Private Sim Lab & Zero-Placeholder Cleanup | done | coordinator | — | — | — | S3-04 |
 | [S3-09](../work/S3-09.md) | Multi-Leaderboard (Global/Domain/Per-Swarm/Rigs), Public /status & Owner /admin Pulse UI | done | coordinator | — | — | — | S3-08 |
-| [S3-10](../work/S3-10.md) | Harden .cns-board for 100+ agent swarms (priority-preserving rollover, per-epic digests, hierarchical fan-in) | deferred | — | — | — | — | — |
+| [S3-10](../work/S3-10.md) | Harden .cns-board for 100+ agent swarms (priority-preserving rollover, per-epic digests, hierarchical fan-in) | done | — | — | — | — | — |
 
 ### S4
 

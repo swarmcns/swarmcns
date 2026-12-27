@@ -1,0 +1,24 @@
+EOS Verification Receipt (v2.10.1)
+Card: S3-03
+Epic: EPIC_066_HSC
+Agent: coordinator-cw2
+Git HEAD: 5592320e9d8113356412ea87d173e02aec401a91
+Owned Files SHA-256: sha256:0f098c65934804f24f2dbc713e5972abab46dac0d0f7ab3b27e85149fbb546dc
+Writer Tool: antigravity
+Command: /usr/bin/python3 -c 'from pathlib import Path; t=Path('"'"'specs/EPIC_066_HSC/evidence/evaluator_scale_receipt.md'"'"').read_text(); assert '"'"'v1.1.0'"'"' in t and '"'"'PASS'"'"' in t; print('"'"'S3-03 receipt verified'"'"')'
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-27T07:20:08Z
+Finished (UTC): 2026-12-27T07:20:08Z
+Duration (s): 0.053
+Receipt Schema: v2
+Claim Epoch: 1
+Command Argv JSON: ["/usr/bin/python3", "-c", "from pathlib import Path; t=Path('specs/EPIC_066_HSC/evidence/evaluator_scale_receipt.md').read_text(); assert 'v1.1.0' in t and 'PASS' in t; print('S3-03 receipt verified')"]
+Parsed Test Summary: no-test-summary (exit=0, stdout_lines=1)
+Holdout Gate: NONE
+
+--- STDOUT ---
+S3-03 receipt verified
+
+--- STDERR ---
+
