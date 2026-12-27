@@ -4,11 +4,7 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [S5-07](../work/S5-07.md) — README & Docs Overhaul: 1-to-10,000 Agent Scale Section, SwarmCNS Hub Section & Updated Scale Claims
+_None._
 
 ## In progress
 
@@ -24,19 +20,8 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-2 cards: S5-07 (todo) → S5-09 (todo)
+_No open cards._
 
 ## Graph (open cards only; done and dropped cards omitted)
 
-```mermaid
-graph TD
-  classDef todo fill:#ffffff,stroke:#888888
-  classDef in_progress fill:#dbeafe,stroke:#1d4ed8
-  classDef blocked fill:#fee2e2,stroke:#b91c1c
-  classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S5 [S5]
-    S5_07["S5-07 · README & Docs Overhaul: 1-to-10,000 Agent Scale Section, Sw…"]:::todo
-    S5_09["S5-09 · Wave 4b Final Convergence: Post-Core-W2/W3 UI Reconciliatio…"]:::todo
-  end
-  S5_07 --> S5_09
-```
+_No open cards._
