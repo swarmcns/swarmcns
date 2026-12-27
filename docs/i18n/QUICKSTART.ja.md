@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 3e5f7ba36791234d8171d64f4998200c92f1b9d99b88637ca53041f59aa5f4aa -->
+<!-- cns-i18n-source-sha256: eddae41904eb6270ff358c20d244b4d342874ee562e78685b51006e58d071fe0 -->
 # SwarmCNS™ クイックスタート（2分で完了 — `v2.12.0`）
 
 > [!TIP]
@@ -66,7 +66,7 @@ Set up this repo to use SwarmCNS by reading and following https://raw.githubuser
 | ドメインモジュール（`--with-module <name>`） | 複数指定可能なオプトインモジュール：`autopilot`、`experiments`、`github_bridge`、`lean`、`ops`、`releases`、`theory`、`trackers` | 特化型の Autopilot ディスパッチ、研究、GitHub Issues/PR 同期、Jira/Linear/Trello/Notion/CRM/Sentry/CI ワーキングセット、証明、リリース、運用ワークフロー |
 | グローバルトラスト CLI（`scripts/install_global.py`） | 読み取り専用 `~/.cns/trusted/` + `~/.cns/bin/cns` ランチャー | マルチリポジトリ・ポートフォリオモードおよび外部リポジトリのゼロトラスト検証 |
 | PyPI CLI パッケージ（`pip install swarmcns`） | ゼロトラスト・インポート分離を備えた `PATH` 上のスタンドアロン `cns` および `cns-mcp`（デフォルトはコンパクトな `core` 20 ツールプロファイル；`--profile cos` または `full` を指定可能）コマンド | 即座に使える CLI、MCP サーバー（`uvx` / `cns-mcp`）、`$0` `cns sim-lab`、Hermes / MCP レジストリクライアント |
-| IDE プラグインバンドル（`scripts/install_plugin.py`） | Antigravity プラグイン（`~/.gemini/config/plugins/cns/`）または Claude/Cursor/Codex/OpenCode/Cline/Roo/Zed/Goose/Amp スニペット（`--target all --upgrade` で導入済み IDE を一括更新） | 1 コマンド MCP（`cos` `83` ツール / `core` `20` ツール）、`17` 個のネイティブ `/cns*` スラッシュコマンド（`/cns-autopilot`、`/cns-panel`、`/cns-flow`、`/cns-govern` を追加）＋ `18` 個のスキル＆軽量ポインタルール |
+| IDE プラグインバンドル（`scripts/install_plugin.py`） | Antigravity プラグイン（`~/.gemini/config/plugins/cns/`）または Claude/Cursor/Codex/OpenCode/Cline/Roo/Zed/Goose/Amp スニペット（`--target all --upgrade` で導入済み IDE を一括更新） | 1 コマンド MCP（`cos` `88` ツール / `core` `20` ツール）、`17` 個のネイティブ `/cns*` スラッシュコマンド（`/cns-autopilot`、`/cns-panel`、`/cns-flow`、`/cns-govern` を追加）＋ `18` 個のスキル＆軽量ポインタルール |
 
 ```sh
 # 1. デフォルトの Thin-Repo 初期化（<80 行、ベンダー Python ゼロ、自動 refs/cns/* 同期）

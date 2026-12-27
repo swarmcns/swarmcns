@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 3e5f7ba36791234d8171d64f4998200c92f1b9d99b88637ca53041f59aa5f4aa -->
+<!-- cns-i18n-source-sha256: eddae41904eb6270ff358c20d244b4d342874ee562e78685b51006e58d071fe0 -->
 
 # Início rápido do SwarmCNS™ (2 minutos — `v2.12.0`)
 
@@ -70,7 +70,7 @@ Toda instalação copia o **runtime completo do SwarmCNS** (`cns/`), regras de a
 | Módulos de domínio (`--with-module <name>`) | Módulos opt-in repetíveis: `autopilot`, `experiments`, `github_bridge`, `lean`, `ops`, `releases`, `theory`, `trackers` | Fluxos especializados de pesquisa, sincronização de GitHub Issues/PRs, conjuntos de trabalho do Jira/Linear/Trello/Notion/CRM/Sentry/CI, provas, releases ou operações |
 | CLI Global Confiável (`scripts/install_global.py`) | `~/.cns/trusted/` somente leitura + lançador `~/.cns/bin/cns` | Modo Portfólio Multi-Repositório e verificação zero-trust de repositórios externos |
 | Pacote CLI no PyPI (`pip install swarmcns`) | Comandos independentes `cns` e `cns-mcp` (adotando o perfil compacto `core` de 20 ferramentas por padrão; passe `--profile cos` ou `full`) no `PATH` com isolamento de importação zero-trust | CLI instantânea, servidor MCP (`uvx` / `cns-mcp`), `$0` `cns sim-lab` e clientes Hermes / Registro MCP |
-| Pacote de Plugin de IDE (`scripts/install_plugin.py`) | Plugin do Antigravity (`~/.gemini/config/plugins/cns/`) ou snippets do Claude/Cursor/Codex/OpenCode/Cline/Roo/Zed/Goose/Amp (`--target all --upgrade` atualiza IDEs instaladas) | MCP em 1 comando (`cos` `86` ferramentas / `core` `20` ferramentas), `17` comandos slash nativos `/cns*` (adicionando `/cns-autopilot`, `/cns-panel`, `/cns-flow`, `/cns-govern`) + `18` skills e regra-ponteiro enxuta |
+| Pacote de Plugin de IDE (`scripts/install_plugin.py`) | Plugin do Antigravity (`~/.gemini/config/plugins/cns/`) ou snippets do Claude/Cursor/Codex/OpenCode/Cline/Roo/Zed/Goose/Amp (`--target all --upgrade` atualiza IDEs instaladas) | MCP em 1 comando (`cos` `88` ferramentas / `core` `20` ferramentas), `17` comandos slash nativos `/cns*` (adicionando `/cns-autopilot`, `/cns-panel`, `/cns-flow`, `/cns-govern`) + `18` skills e regra-ponteiro enxuta |
 
 ```sh
 # 1. Init Thin-Repo padrão (<80 linhas, zero Python embutido, sync refs/cns/* automático)

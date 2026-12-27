@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 3e5f7ba36791234d8171d64f4998200c92f1b9d99b88637ca53041f59aa5f4aa -->
+<!-- cns-i18n-source-sha256: eddae41904eb6270ff358c20d244b4d342874ee562e78685b51006e58d071fe0 -->
 
 # SwarmCNS™-Schnellstart (2 Minuten — `v2.12.0`)
 
@@ -70,7 +70,7 @@ Jede Installation kopiert die **vollständige SwarmCNS-Laufzeitumgebung** (`cns/
 | Domain-Module (`--with-module <name>`) | Wiederholbare Opt-in-Module: `autopilot`, `experiments`, `github_bridge`, `lean`, `ops`, `releases`, `theory`, `trackers` | Spezialisierte Forschungs-, GitHub-Issues/PR-Sync-, Jira/Linear/Trello/Notion/CRM/Sentry/CI-Working-Set-, Beweis-, Release- oder Ops-Workflows |
 | Globale vertrauenswürdige CLI (`scripts/install_global.py`) | Schreibgeschütztes `~/.cns/trusted/` + `~/.cns/bin/cns`-Launcher | Multi-Repo-Portfolio-Modus & Zero-Trust-Verifikation externer Repos |
 | PyPI-CLI-Paket (`pip install swarmcns`) | Eigenständige Befehle `cns` und `cns-mcp` (standardmäßig mit dem kompakten 20-Tool-Profil `core`; übergebe `--profile cos` oder `full`) im `PATH` mit Zero-Trust-Importisolation | Sofortige CLI, MCP-Server (`uvx` / `cns-mcp`), `$0` `cns sim-lab` sowie Hermes- / MCP-Registry-Clients |
-| IDE-Plugin-Bundle (`scripts/install_plugin.py`) | Antigravity-Plugin (`~/.gemini/config/plugins/cns/`) oder Claude-/Cursor-/Codex-/OpenCode-/Cline-/Roo-/Zed-/Goose-/Amp-Snippets (`--target all --upgrade` aktualisiert installierte IDEs) | 1-Befehl-MCP (`cos` `86` Tools / `core` `20` Tools), `17` native `/cns*`-Slash-Befehle (inkl. `/cns-autopilot`, `/cns-panel`, `/cns-flow`, `/cns-govern`) + `18` Skills & schlanke Verweisregel |
+| IDE-Plugin-Bundle (`scripts/install_plugin.py`) | Antigravity-Plugin (`~/.gemini/config/plugins/cns/`) oder Claude-/Cursor-/Codex-/OpenCode-/Cline-/Roo-/Zed-/Goose-/Amp-Snippets (`--target all --upgrade` aktualisiert installierte IDEs) | 1-Befehl-MCP (`cos` `88` Tools / `core` `20` Tools), `17` native `/cns*`-Slash-Befehle (inkl. `/cns-autopilot`, `/cns-panel`, `/cns-flow`, `/cns-govern`) + `18` Skills & schlanke Verweisregel |
 
 ```sh
 # 1. Standard-Thin-Repo-Init (<80 Zeilen, null eingebettetes Python, Auto-refs/cns/*-Sync)
