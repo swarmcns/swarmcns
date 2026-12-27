@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: eddae41904eb6270ff358c20d244b4d342874ee562e78685b51006e58d071fe0 -->
-# SwarmCNS™ 빠른 시작 (2분 — `v2.12.0`)
+<!-- cns-i18n-source-sha256: 004722f11130acca05f27938d49a376b980699298f527a7e92d52205f7bbe255 -->
+# SwarmCNS™ 빠른 시작 (2분 — `v2.13.0`)
 
 > [!TIP]
 > **🌐 프론트 도어 언어 (8개):** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 **한국어** · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS(CNS)는 AI 에이전트 스웜을 위한 중앙 신경계입니다 — 에이전트를 위한 CMS와 같습니다.**
 > **어느 IDE나 채팅에서든 *"card this in your CNS"*라고 말하거나 `cns` / `scns` / `swarmcns`를 실행하세요(`cns ui`로 라이브 대시보드 실행).**
 
-**이미 비용을 지불하고 있는 AI 코딩 에이전트를 2분 이내에 초강력하게 업그레이드하세요 — 클라우드 서버도, 데이터베이스도, 필수 API 키도 필요 없습니다.** 여러분의 코딩 모델과 IDE가 **두뇌**라면, **SwarmCNS(CNS)**(`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`)는 저장소 내부의 순수 Git 파일로 이들을 연결하여 채팅, IDE, 클라우드 샌드박스, 머신 전반에 흩어진 고립된 에이전트들에게 공유 메모리, `$0` 로컬 반사 신경, 충돌 방지 조율, 안전 항상성(safety homeostasis)을 부여합니다 — 인공 상한 없이 `1`개에서 `10,000+`개 에이전트까지 점진적으로 확장됩니다. **기본값은 Thin Repo(`<80`줄, 벤더링 Python 제로) — `cns init`으로 시작하고(에어갭 저장소는 `--vendor` 추가), 두 번째 노트북에서는 동의 우선·제로-diff `cns join`으로 합류하세요. 교차 모델 검증(`Writer != Auditor`), Tier 1/2 확장(`cns scale` / `federated_refs`), 페르소나, 팀, 조합형 워크플로, 패널, 게이트 및 모델 라우팅은 필요할 때만 선택(opt-in)해 추가하세요.** 이 가이드는 번들 쇼케이스를 처음 체험해 보는 평가자와 SwarmCNS의 워크플로를 설정하려는 엔지니어 모두를 위한 문서입니다(`v2.12.0` 릴리스 노트는 [CHANGELOG.md](../../CHANGELOG.md#2120--2026-12-27), [하이퍼스케일 스웜 핸드북](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md), [SwarmCNS Hub](https://hub.swarmcns.ai) 및 [SwarmCNS Hub 핸드북](../../docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md), 그리고 [워크트리 레이스 및 Herdr 핸드북](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) 참고).
+**이미 비용을 지불하고 있는 AI 코딩 에이전트를 2분 이내에 초강력하게 업그레이드하세요 — 클라우드 서버도, 데이터베이스도, 필수 API 키도 필요 없습니다.** 여러분의 코딩 모델과 IDE가 **두뇌**라면, **SwarmCNS(CNS)**(`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`)는 저장소 내부의 순수 Git 파일로 이들을 연결하여 채팅, IDE, 클라우드 샌드박스, 머신 전반에 흩어진 고립된 에이전트들에게 공유 메모리, `$0` 로컬 반사 신경, 충돌 방지 조율, 안전 항상성(safety homeostasis)을 부여합니다 — 인공 상한 없이 `1`개에서 `10,000+`개 에이전트까지 점진적으로 확장됩니다. **기본값은 Thin Repo(`<80`줄, 벤더링 Python 제로) — `cns init`으로 시작하고(에어갭 저장소는 `--vendor` 추가), 두 번째 노트북에서는 동의 우선·제로-diff `cns join`으로 합류하세요. 교차 모델 검증(`Writer != Auditor`), Tier 1/2 확장(`cns scale` / `federated_refs`), 페르소나, 팀, 조합형 워크플로, 패널, 게이트 및 모델 라우팅은 필요할 때만 선택(opt-in)해 추가하세요.** 이 가이드는 번들 쇼케이스를 처음 체험해 보는 평가자와 SwarmCNS의 워크플로를 설정하려는 엔지니어 모두를 위한 문서입니다(`v2.13.0` 릴리스 노트는 [CHANGELOG.md](../../CHANGELOG.md#2130--2026-12-27), [미션 렌즈 및 뷰 플러그인 핸드북](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md), [블라인드 리뷰 및 액션 정책 핸드북](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md), [A2A 및 범용 에이전트 상호운용성 핸드북](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md), 그리고 [하이퍼스케일 스웜 핸드북](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md) 참고).
 
 > **사전 요구 사항:** 프로젝트가 macOS 또는 Linux 환경에서 **Python 3.10+** 및 `PyYAML`을 실행하는 **Git 저장소**(`git init`)여야 합니다.
 >
@@ -33,13 +33,13 @@
 
 ### 내 저장소에서 위험 부담 없이 드라이런 해보기 *(100% 되돌릴 수 있음)*
 
-저장소를 격리된 형제 폴더(`../<repo>-eos-trial`)로 복제한 뒤, 해당 체험 사본 내부에 완전한 `cns/` 런타임과 저장소 로컬 에이전트 규칙을 연결하고 *여러분의 실제 코드베이스*에서 라이브 대시보드를 실행합니다. **원본 저장소, `main` 브랜치 또는 전역 IDE 파일은 절대 수정하지 않습니다**(전체 플레이북: **[instructions/DRY_RUN_PROMPT.md](../../instructions/DRY_RUN_PROMPT.md)**):
+저장소를 격리된 형제 폴더(`../<repo>-cns-trial`)로 복제한 뒤, 해당 체험 사본 내부에 완전한 `cns/` 런타임과 저장소 로컬 에이전트 규칙을 연결하고 *여러분의 실제 코드베이스*에서 라이브 대시보드를 실행합니다. **원본 저장소, `main` 브랜치 또는 전역 IDE 파일은 절대 수정하지 않습니다**(전체 플레이북: **[instructions/DRY_RUN_PROMPT.md](../../instructions/DRY_RUN_PROMPT.md)**):
 
 ```markdown
 Do a zero-risk, reversible SwarmCNS dry run on this repo by reading and following https://raw.githubusercontent.com/swarmcns/swarmcns/main/instructions/DRY_RUN_PROMPT.md (or `instructions/DRY_RUN_PROMPT.md` in my local SwarmCNS checkout).
 ```
 
-탐색을 마친 뒤에는 한 단계로 체험판 설정을 실제 저장소에 승격하거나, `../<repo>-eos-trial` 폴더를 삭제해 흔적을 전혀 남기지 않을 수 있습니다.
+탐색을 마친 뒤에는 한 단계로 체험판 설정을 실제 저장소에 승격하거나, `../<repo>-cns-trial` 폴더를 삭제해 흔적을 전혀 남기지 않을 수 있습니다.
 
 ### 저장소에 설치하기 *(신규 저장소, 기존 저장소 또는 업그레이드)*
 
@@ -66,13 +66,14 @@ Set up this repo to use SwarmCNS by reading and following https://raw.githubuser
 | 도메인 모듈 (`--with-module <name>`) | 반복 지정 가능한 선택 모듈: `autopilot`, `experiments`, `github_bridge`, `lean`, `ops`, `releases`, `theory`, `trackers` | 특화된 Autopilot 디스패치, 연구, GitHub Issues/PR 동기화, Jira/Linear/Trello/Notion/CRM/Sentry/CI 작업 세트, 증명, 릴리스 또는 운영 워크플로 |
 | 전역 신뢰 CLI (`scripts/install_global.py`) | 읽기 전용 `~/.cns/trusted/` + `~/.cns/bin/cns` 런처 | 멀티 저장소 포트폴리오 모드 및 외부 저장소 제로 트러스트 검증 |
 | PyPI CLI 패키지 (`pip install swarmcns`) | 제로 트러스트 임포트 격리를 갖춘 `PATH` 상의 독립형 `cns` 및 `cns-mcp` (컴팩트 `core` 20개 도구 프로필 기본값; `--profile cos` 또는 `full` 전달 가능) 명령 | 즉시 실행 가능한 CLI, MCP 서버(`uvx` / `cns-mcp`), `$0` `cns sim-lab` 및 Hermes / MCP Registry 클라이언트 |
-| IDE 플러그인 번들 (`scripts/install_plugin.py`) | Antigravity 플러그인(`~/.gemini/config/plugins/cns/`) 또는 Claude/Cursor/Codex/OpenCode/Cline/Roo/Zed/Goose/Amp 스니펫(`--target all --upgrade`로 설치된 IDE 일괄 갱신) | 1-명령 MCP(`cos` `88`개 도구 / `core` `20`개 도구), `17`개 네이티브 `/cns*` 슬래시 명령(`/cns-autopilot`, `/cns-panel`, `/cns-flow`, `/cns-govern` 추가) + `18`개 스킬 및 경량 포인터 규칙 |
+| IDE 플러그인 번들 (`scripts/install_plugin.py`) | Antigravity 플러그인(`~/.gemini/config/plugins/cns/`), 무의존성 네이티브 OpenCode TS 훅(`plugins/cns.ts`), 또는 Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp 스니펫(`--target all --upgrade`로 설치된 IDE 일괄 갱신) | 1-명령 MCP(`cos` `89`개 도구 / `core` `20`개 도구 / `full` `91`개 도구), 수명 주기 카드 가드 및 라이브 보드 훅(Antigravity, Claude Code, OpenCode), `17`개 네이티브 `/cns*` 슬래시 명령 + `18`개 스킬 및 경량 포인터 규칙 |
 
 ```sh
-# 1. 기본 Thin-Repo 초기화 (<80줄, 벤더링 Python 제로, 자동 refs/cns/* 동기화)
+# 1. 기본 Thin-Repo 초기화 (<80줄, 벤더링 Python 제로; --purpose 또는 --wizard로 모듈 및 렌즈 맞춤 설정)
 pip install swarmcns
 cns init --dry-run
 cns init --repo .
+cns init --purpose coding,lean --dry-run
 
 # 2. 첫 에픽과 카드 생성 (Thin Repo에서 샘플 에픽은 --with-starter로 선택)
 cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "Core App"
@@ -327,8 +328,8 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 | **`readonly`** | `47`개 도구 | 상태, `PRIV-06` 안전 클라우드 브리프(`cns_cloud_brief`), 에픽 간 프리플라이트 정합성(`cns_preflight_check`), 다음 배치 트리아지(`cns_next_batch`), 백그라운드 체인 상태(`cns_chain_status`), 후속 원장(`cns_followon_list`), 로컬 전략 다이제스트(`cns_strategy_digest`), 앰비언트 피어 상태(`cns_ambient_status`), OpenAPI 스펙 목록(`cns_openapi_list`), 업스트림 드리프트 레이더(`cns_upstream_status`), 원콜 Autopilot 다이제스트(`cns_autopilot_report`), 준비 대기열, 카드 읽기, `O(N)` GraphRAG 메모리 검색(`cns_recall_related`), 백로그 정리·일괄 미리보기 및 자가 하우스키핑 드라이런 계획(`cns_backlog_hygiene`, `cns_bulk_preview`, `cns_housekeep_plan`), 워크트리 레이스 및 병합 감사 상태(`cns_worktree_race_status`, `cns_merge_audit`), 페르소나/팀/워크플로 점검(`cns_personas_catalog`, `cns_teams_list`, `cns_workflows_list`, `cns_workflow_plan`), 모델 라우터 및 스킬 카탈로그 상태(`cns_models_status`, `cns_skills_catalog_search`), 교차 저장소 상태(`cns_cross_repo_status`), `L0..L4` 점검(`cns_mandate_check_change`), Autopilot/반응 트리/스킬 상태, PR 증명 게이트(`cns_check_pr_proof`), 연결된 워크트리 점검, FinOps 리더보드, 더티 워크트리 Diff, 검색, 보드 스냅샷, 신뢰/사용량 점검, 규칙/센티널/오케스트레이터 틱, 웹훅 상태, PII가 마스킹된 `cns_ops_due` 및 프라이버시 필터링된 `8`개의 `cns://` 리소스. |
 | **`owner_readonly`** | `47`개 도구 | 동일한 `47`개 읽기 전용 도구에 더해 루프백 HTTP MCP(`cns mcp serve --transport http`, 토큰별 `allowed_scopes`)를 통한 원격 개인 비서용 소유자 승인 프라이빗 스트림 읽기 접근을 제공합니다. |
 | **`inbox_only`** | `2`개 도구 | 블라인드 수신(`cns_intake_add`) 및 작성자 한정 해결 종료(`cns_intake_resolve`, `inbox_intake` 계층) — 외부 이메일 브리지, `support@swarmcns.ai` 백오피스, Google Workspace Gemini, 소셜/Slack/Discord 봇 전용이며 모든 `read`, `cos_write`, `execution_claim` 및 `resources/list` 접근을 거부합니다. |
-| **`cos`** *(플러그인 프리셋)* | `88`개 도구 | 격리 수신 및 종료(`cns_intake_add`, `cns_intake_resolve`), 후속 작업 생성 및 트리아지(`cns_followon_add`, `cns_followon_resolve`), 카드 상태 전환(`cns_card_status`), 앰비언트 충돌 어디서나 해결(`cns_ambient_conflict_resolve`), 거버넌스 OpenAPI 호출(`cns_openapi_call`), 격리된 외부 스킬 제안(`cns_skills_propose_external`), 카드/버그/코멘트, 원자적 백로그 승격(`cns_promote_card`), 선택적 `$0` 자가 하우스키핑(`cns_housekeep_run`), 워크트리 GC(`cns_worktree_gc`), 초기화 전 보관 되감기(`cns_rewind_card`), 가역적 카드 보관함/휴지통(`cns_card_archive`/`unarchive`/`trash`/`restore`), `<= 5s` 전역 킬 스위치(`cns_kill_switch_trigger`), 정책 제안, `DEC-*` 해결, `wait-human`, `$0` 회신 초안 및 이메일 작업, 소유자 수신함 지시, 보드 게시, 일시정지/재개, 센티널, 충돌 조정, 회의론자 QA 및 체크포인트 추가. |
-| **`full`** | `90`개 도구 | `cns_claim`과 `cns_release` 추가; 형식화된 `effect_class` 및 `outcome_state` 메타데이터와 함께 모든 안전·헌법·할당량 게이트를 적용하며, `HUMAN_ONLY_ESCAPE_TOOLS`는 `7`개 프로필 모두에서 거부됩니다. |
+| **`cos`** *(플러그인 프리셋)* | `89`개 도구 | 격리 수신 및 종료(`cns_intake_add`, `cns_intake_resolve`), 후속 작업 생성 및 트리아지(`cns_followon_add`, `cns_followon_resolve`), 카드 상태 전환(`cns_card_status`), 앰비언트 충돌 어디서나 해결(`cns_ambient_conflict_resolve`), 거버넌스 OpenAPI 호출(`cns_openapi_call`), 격리된 외부 스킬 제안(`cns_skills_propose_external`), 카드/버그/코멘트, 원자적 백로그 승격(`cns_promote_card`), 선택적 `$0` 자가 하우스키핑(`cns_housekeep_run`), 워크트리 GC(`cns_worktree_gc`), 초기화 전 보관 되감기(`cns_rewind_card`), 가역적 카드 보관함/휴지통(`cns_card_archive`/`unarchive`/`trash`/`restore`), `<= 5s` 전역 킬 스위치(`cns_kill_switch_trigger`), 정책 제안, `DEC-*` 해결, `wait-human`, `$0` 회신 초안 및 이메일 작업, 소유자 수신함 지시, 보드 게시, 일시정지/재개, 센티널, 충돌 조정, 회의론자 QA 및 체크포인트 추가. |
+| **`full`** | `91`개 도구 | `cns_claim`과 `cns_release` 추가; 형식화된 `effect_class` 및 `outcome_state` 메타데이터와 함께 모든 안전·헌법·할당량 게이트를 적용하며, `HUMAN_ONLY_ESCAPE_TOOLS`는 `7`개 프로필 모두에서 거부됩니다. |
 | **`cloud_worker`** | `14`개 도구 | 원격 클라우드 워커용 최소 권한 HTTP MCP 프로필(`cns_cloud_brief` 포함 읽기 `10`개 + gitignore 영역 협업/텔레메트리 쓰기 `4`개; 호스트 워크트리 변경 불가, `local_private` 무조건 거부, 필수 만료 시간 및 카드 연동 자동 폐기). |
 
 - **엄격한 비-Autopilot 제로-택스(Zero-Tax) 기본값 + 선택적 거버넌스:** `/cns-govern` 또는 `cns/mandates.yaml`로 활성화하기 전까지 SwarmCNS는 거버넌스 부담이나 `DOC-19` 알림을 전혀 발생시키지 않습니다(활성화 시 에이전트 불변 `Layer 0.5` 기본 SwarmCNS AI 헌법, 9개 위임 템플릿, 8개 단조 다이얼 및 인과적 의사결정 롤백이 적용됨). [자율 프로젝트 수명 주기 핸드북](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)을 참조하세요.
@@ -358,7 +359,7 @@ python3 framework/epic.py personas catalog
 python3 framework/epic.py methodology list --json
 
 # 2. 일회성 멀티 IDE 충돌 실험실, 6-프로세스 메타스웜 시뮬레이터, $0.00 3티어 cns sim-scale (100 -> 1,000 -> 10,000 + 카오스), 또는 고급 테스트 랩 실행
-python3 examples/collision-lab/create_lab.py --output /tmp/eos-collision-lab
+python3 examples/collision-lab/create_lab.py --output /tmp/cns-collision-lab
 python3 examples/collision-lab/metaswarm_sim.py --coordinators 6 --rounds 30 --json
 python3 examples/advanced-test-lab/run_lab.py --bench all --mode deterministic --json
 cns sim-scale --tier all --chaos --seed 42
@@ -390,7 +391,7 @@ python3 framework/epic.py panel formats --json
 python3 framework/epic.py workflow list
 ```
 
-**다음 단계:** [FAQ](../../docs/FAQ.md)(`119`문)를 살펴보거나, [52개 운영 핸드북](../../docs/handbooks/README.md)([하이퍼스케일 스웜 및 셀프호스팅 확장](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md), [SwarmCNS Hub 및 스웜 듀얼](../../docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md), [워크트리 레이스 및 Herdr](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md), [Thin-Repo 및 스웜 합류](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md), [스토리지 비의존 Substrate SPI](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md), [업스트림 드리프트 레이더 및 자동 유지보수](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md), [외부 봇 및 자동화 스트림](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md), [워크플로, 팀, 페르소나 및 변증법 패널](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md), [품질 게이트, 원격 리스 및 포크 모드](../../docs/handbooks/QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md), [브레이크스루 발굴 및 변증법 패널](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md), [모델 라우팅 및 API 키](../../docs/handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md), [자율 프로젝트 수명 주기](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md), [커뮤니티 및 지원 제어 평면](../../docs/handbooks/COMMUNITY_SUPPORT_CONTROL_PLANE_HANDBOOK.md), [백그라운드 서비스 및 자동 시작](../../docs/handbooks/BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md), [Git 네이티브 지식 팩토리](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md), [수신함 트리아지 및 이메일 브리지](../../docs/handbooks/INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md), [핫 패스 프로파일링 및 가속](../../docs/handbooks/HOT_PATH_PROFILING_AND_SPEEDUP_HANDBOOK.md), [엄격한 설계(`/cns-design`)](../../docs/handbooks/RIGOROUS_DESIGN_METHODOLOGY_HANDBOOK.md), [SRE 및 인시던트 운영](../../docs/handbooks/SRE_AND_INCIDENT_OPS_HANDBOOK.md), [Autopilot, 반응 트리, 스킬 및 ACP](../../docs/handbooks/AUTOPILOT_REFLEX_AND_ACP_HANDBOOK.md), [하이브리드 리콜, `wake_on:` 트리거, 베이크오프 및 Sim-Lab](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md), [PR 증명 패킷 및 신뢰](../../docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md), [교차 모델 검증 및 Skeptic](../../docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md), [워크트리 및 `cns rewind`](../../docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md), [터미널 제어실 및 FinOps](../../docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md), [파워 워크플로 (`v1.5.0`)](../../docs/handbooks/POWER_WORKFLOWS_HANDBOOK.md), [트래커 및 CRM 브리지](../../docs/handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md), [CRM 및 비즈니스 운영](../../docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md), [자율 봇 플릿 및 기업 운영](../../docs/handbooks/AUTONOMOUS_BOT_FLEET_COMPANY_OPS_HANDBOOK.md) 포함)을 탐색하거나, [에이전트 터미널 권한](../../docs/AGENT_PERMISSIONS.md), [보안 모델](../../SECURITY.md)(비공개 지원: `support@swarmcns.ai`), [아키텍처 가이드](../../docs/ARCHITECTURE.md)를 검토해 보세요. 대시보드 UI는 **`3,168`개 키 × `14`개 언어**(아랍어 및 히브리어 RTL 포함)를 제공합니다. 선택적으로 `cns upstream init`(기본 비활성)을 활성화하면 노이즈 없이 외부 CLI, MCP 사양 및 SDK 어댑터를 감시할 수 있습니다.
+**다음 단계:** [FAQ](../../docs/FAQ.md)(`119`문)를 살펴보거나, [55개 운영 핸드북](../../docs/handbooks/README.md)([미션 렌즈 및 뷰 플러그인](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md), [블라인드 리뷰 및 액션 정책](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md), [A2A 및 범용 에이전트 상호운용성](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md), [하이퍼스케일 스웜 및 셀프호스팅 확장](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md), [SwarmCNS Hub 및 스웜 듀얼](../../docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md), [워크트리 레이스 및 Herdr](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md), [Thin-Repo 및 스웜 합류](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md), [스토리지 비의존 Substrate SPI](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md), [업스트림 드리프트 레이더 및 자동 유지보수](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md), [외부 봇 및 자동화 스트림](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md), [워크플로, 팀, 페르소나 및 변증법 패널](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md), [품질 게이트, 원격 리스 및 포크 모드](../../docs/handbooks/QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md), [브레이크스루 발굴 및 변증법 패널](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md), [모델 라우팅 및 API 키](../../docs/handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md), [자율 프로젝트 수명 주기](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md), [커뮤니티 및 지원 제어 평면](../../docs/handbooks/COMMUNITY_SUPPORT_CONTROL_PLANE_HANDBOOK.md), [백그라운드 서비스 및 자동 시작](../../docs/handbooks/BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md), [Git 네이티브 지식 팩토리](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md), [수신함 트리아지 및 이메일 브리지](../../docs/handbooks/INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md), [핫 패스 프로파일링 및 가속](../../docs/handbooks/HOT_PATH_PROFILING_AND_SPEEDUP_HANDBOOK.md), [엄격한 설계(`/cns-design`)](../../docs/handbooks/RIGOROUS_DESIGN_METHODOLOGY_HANDBOOK.md), [SRE 및 인시던트 운영](../../docs/handbooks/SRE_AND_INCIDENT_OPS_HANDBOOK.md), [Autopilot, 반응 트리, 스킬 및 ACP](../../docs/handbooks/AUTOPILOT_REFLEX_AND_ACP_HANDBOOK.md), [하이브리드 리콜, `wake_on:` 트리거, 베이크오프 및 Sim-Lab](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md), [PR 증명 패킷 및 신뢰](../../docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md), [교차 모델 검증 및 Skeptic](../../docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md), [워크트리 및 `cns rewind`](../../docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md), [터미널 제어실 및 FinOps](../../docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md), [파워 워크플로 (`v1.5.0`)](../../docs/handbooks/POWER_WORKFLOWS_HANDBOOK.md), [트래커 및 CRM 브리지](../../docs/handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md), [CRM 및 비즈니스 운영](../../docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md), [자율 봇 플릿 및 기업 운영](../../docs/handbooks/AUTONOMOUS_BOT_FLEET_COMPANY_OPS_HANDBOOK.md) 포함)을 탐색하거나, [에이전트 터미널 권한](../../docs/AGENT_PERMISSIONS.md), [보안 모델](../../SECURITY.md)(비공개 지원: `support@swarmcns.ai`), [아키텍처 가이드](../../docs/ARCHITECTURE.md)를 검토해 보세요. 대시보드 UI는 **`3,589`개 키 × `14`개 언어**(아랍어 및 히브리어 RTL 포함)를 제공합니다. 선택적으로 `cns upstream init`(기본 비활성)을 활성화하면 노이즈 없이 외부 CLI, MCP 사양 및 SDK 어댑터를 감시할 수 있습니다.
 
 [↑ 맨 위로](#목차)
 
@@ -665,6 +666,14 @@ python3 cns/epic.py showcase build --epic specs/EPIC_001_APP --images-dir docs/i
 python3 cns/epic.py upstream init --dry-run
 python3 cns/epic.py upstream status --json
 python3 cns/epic.py upstream check --dry-run --json
+
+# 미션 렌즈, 블라인드 리뷰, 액션 정책, A2A 브리지, 멀티랩 조합, 재배치 및 Pod 계획 (v2.13.0)
+cns frontier status --gaps
+cns approve-action --list
+cns lane-check --json
+cns models --compose --json
+cns storage relocate EPIC_001_APP --to-mount pod-1 --dry-run
+cns pod plan --agents 1500
 ```
 
 [↑ 맨 위로](#목차)
