@@ -1,0 +1,1647 @@
+"""Declarative Default-Deny Action Policy Gate & Single-Use Cryptographic Approval Tokens.
+
+Pure Python 3.9+ stdlib + PyYAML (with ``cns_yaml_fallback`` fallback).
+100% offline: zero network imports, zero ``eval``/``exec``/``subprocess``.
+
+Provides:
+  1. Pure finite-domain gate evaluators matching Lean 4 proofs exactly:
+     - ``evaluate_action_policy_gate`` (#102 ``ActionPolicyGateMatrix.lean``)
+     - ``evaluate_single_use_approval_gate`` (#103 ``SingleUseApprovalGateMatrix.lean``)
+  2. Cedar-inspired default-deny ``cns/action_policy.yaml`` loader & evaluator
+     (``permit`` / ``forbid`` / ``ask`` over ``actor``, ``profile``, ``tool``,
+     ``effect_class``, ``target_resource``, and ``scope_id``).
+     - ``forbid`` strictly dominates ``permit``, ``ask``, and approvals.
+     - ``ask`` strictly dominates ``permit`` and requires a valid single-use token.
+     - Unmatched actions fail closed to ``deny_default`` when policy is present.
+     - Zero overhead and ``allow`` when ``cns/action_policy.yaml`` is absent
+       (unless a plugin hook or constitutional/escape gate denies).
+  3. Single-use cryptographic approval tokens stored in ``0o600``
+     ``.cns-local/action_approvals.json`` (gitignored), bound to exact canonical
+     ``args_sha256`` + full envelope ``binding_sha256`` + short TTL (default 5 min,
+     max 30 min), with atomic exclusive ``flock`` consume-once semantics.
+     Raw bearer tokens are returned ONCE on approval; only SHA-256 hashes are stored.
+  4. Storage/Plugin SPI helper (``authorize_plugin_action``) consuming
+     ``cns_extensions.run_action_policy_hooks`` so external ``swarmcns.plugins``
+     storage/auth plugins can gate privileged actions under the same policy.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fnmatch
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator, Mapping, Sequence
+
+try:
+    import yaml
+except ModuleNotFoundError:  # pragma: no cover - fallback when PyYAML absent
+    try:
+        import cns_yaml_fallback as yaml  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_yaml_fallback as yaml  # type: ignore[no-redef]
+
+try:
+    from _atomic import acquire_pidlock
+except ImportError:  # pragma: no cover - package-relative fallback
+    from ._atomic import acquire_pidlock
+
+try:
+    import cns_storage
+    import cns_storage_git
+except ImportError:  # pragma: no cover - package-relative fallback
+    try:
+        from . import cns_storage  # type: ignore[no-redef]
+        from . import cns_storage_git  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover - standalone fallback
+        cns_storage = None  # type: ignore[assignment]
+        cns_storage_git = None  # type: ignore[assignment]
+
+try:
+    import cns_config
+except ImportError:  # pragma: no cover - package-relative fallback
+    try:
+        from . import cns_config  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover - standalone fallback
+        cns_config = None  # type: ignore[assignment]
+
+try:
+    import cns_extensions
+except ImportError:  # pragma: no cover - package-relative fallback
+    try:
+        from . import cns_extensions  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover - standalone fallback
+        cns_extensions = None  # type: ignore[assignment]
+
+
+# ---------------------------------------------------------------------------
+# Constants & Exceptions
+# ---------------------------------------------------------------------------
+
+ACTION_POLICY_FILENAME: str = "action_policy.yaml"
+ACTION_POLICY_SCHEMA_VERSION: str = "1"
+ACTION_APPROVALS_FILENAME: str = "action_approvals.json"
+ACTION_APPROVALS_LOCK_FILENAME: str = ".action_approvals.lock"
+APPROVAL_TOKEN_ARG_KEY: str = "_approval_token"
+
+DEFAULT_APPROVAL_TTL_SECONDS: int = 300   # 5 minutes
+MAX_APPROVAL_TTL_SECONDS: int = 1800      # 30 minutes
+MIN_APPROVAL_TTL_SECONDS: int = 10
+DEFAULT_PENDING_REQUEST_TTL_SECONDS: int = 3600  # 1 hour window before unapproved request expires
+
+EFFECT_CLASSES: tuple[str, ...] = ("read", "write", "destructive")
+POLICY_EFFECTS: tuple[str, ...] = ("permit", "forbid", "ask")
+
+_EFFECT_CLASS_ALIASES: dict[str, str] = {
+    "read": "read",
+    "write": "write",
+    "change": "write",
+    "send": "write",
+    "spend": "write",
+    "external_outbound": "write",
+    "mutate": "write",
+    "destructive": "destructive",
+    "irreversible": "destructive",
+    "delete": "destructive",
+    "purge": "destructive",
+}
+
+ACTION_POLICY_GATE_VERDICTS: tuple[str, ...] = (
+    "deny_escape_tool",
+    "deny_constitution",
+    "deny_forbid",
+    "deny_default",
+    "ask_human",
+    "allow_with_approval",
+    "allow",
+)
+
+SINGLE_USE_APPROVAL_GATE_VERDICTS: tuple[str, ...] = (
+    "deny_missing",
+    "deny_untrusted_origin",
+    "deny_revoked",
+    "deny_args_mismatch",
+    "deny_expired",
+    "deny_replayed",
+    "deny_lock_contention",
+    "allow_consume_once",
+)
+
+_ALLOWED_POLICY_TOP_KEYS: frozenset[str] = frozenset(
+    {"version", "default_effect", "rules", "description", "metadata"}
+)
+_ALLOWED_RULE_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "effect",
+        "actor",
+        "actors",
+        "profile",
+        "profiles",
+        "tool",
+        "tools",
+        "effect_class",
+        "effect_classes",
+        "target_resource",
+        "target_resources",
+        "scope",
+        "scopes",
+        "scope_id",
+        "scope_ids",
+        "reason",
+        "description",
+        "when",
+    }
+)
+_ALLOWED_WHEN_KEYS: frozenset[str] = frozenset(
+    {
+        "actor",
+        "actors",
+        "profile",
+        "profiles",
+        "tool",
+        "tools",
+        "effect_class",
+        "effect_classes",
+        "target_resource",
+        "target_resources",
+        "scope",
+        "scopes",
+        "scope_id",
+        "scope_ids",
+    }
+)
+
+_PROCESS_LOCK = threading.RLock()
+_APPROVALS_LOCK_TIMEOUT_SECONDS: float = 10.0
+_APPROVALS_LOCK_RETRY_SECONDS: float = 0.005
+_SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "authorization",
+    "bearer",
+    "credential",
+    "private_key",
+)
+
+
+class ActionPolicyError(PermissionError):
+    """Raised when an action policy is invalid or denies an action."""
+
+
+class ActionApprovalRequiredError(ActionPolicyError):
+    """Raised when policy evaluates to ``ask`` and no valid approval token was supplied."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        request_id: str,
+        args_sha256: str,
+        tool: str,
+        effect_class: str,
+        target_resource: str = "",
+        scope_id: str = "",
+        rule_ids: Sequence[str] = (),
+        reason: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.request_id = request_id
+        self.args_sha256 = args_sha256
+        self.tool = tool
+        self.effect_class = effect_class
+        self.target_resource = target_resource
+        self.scope_id = scope_id
+        self.rule_ids = list(rule_ids)
+        self.reason = reason
+
+
+class ActionApprovalError(ActionPolicyError):
+    """Raised when an approval token or approval lifecycle operation fails verification."""
+
+    def __init__(self, message: str, *, verdict: str = "deny_missing", request_id: str = "") -> None:
+        super().__init__(message)
+        self.verdict = verdict
+        self.request_id = request_id
+
+
+# ---------------------------------------------------------------------------
+# Pure Finite-Domain Gate Evaluators (Lean 4 #102 & #103 Parity)
+# ---------------------------------------------------------------------------
+
+
+def evaluate_action_policy_gate(
+    is_human_only_escape: bool,
+    violates_constitution_or_priv: bool,
+    policy_present: bool,
+    forbid_matched: bool,
+    ask_matched: bool,
+    permit_matched: bool,
+    has_valid_approval: bool,
+) -> str:
+    """Pure 128-state (2^7) finite-domain decision function for Declarative Action Policy.
+
+    Mirrors ``formal/lean/CnsFormal/ActionPolicyGateMatrix.lean`` (#102) exactly.
+
+    Precedence (fail-closed):
+      1. ``is_human_only_escape`` -> ``"deny_escape_tool"``
+      2. ``violates_constitution_or_priv`` -> ``"deny_constitution"``
+      3. ``not policy_present`` -> ``"allow"`` (zero-overhead default workflow)
+      4. ``forbid_matched`` -> ``"deny_forbid"`` (dominates permit, ask, approval)
+      5. ``ask_matched`` -> ``"allow_with_approval"`` if ``has_valid_approval`` else ``"ask_human"``
+      6. ``permit_matched`` -> ``"allow"``
+      7. otherwise -> ``"deny_default"``
+    """
+    if bool(is_human_only_escape):
+        return "deny_escape_tool"
+    if bool(violates_constitution_or_priv):
+        return "deny_constitution"
+    if not bool(policy_present):
+        return "allow"
+    if bool(forbid_matched):
+        return "deny_forbid"
+    if bool(ask_matched):
+        return "allow_with_approval" if bool(has_valid_approval) else "ask_human"
+    if bool(permit_matched):
+        return "allow"
+    return "deny_default"
+
+
+def evaluate_single_use_approval_gate(
+    token_exists: bool,
+    human_origin_verified: bool,
+    is_revoked_or_denied: bool,
+    args_hash_matched: bool,
+    is_unexpired: bool,
+    already_consumed: bool,
+    atomic_lock_acquired: bool,
+) -> str:
+    """Pure 128-state (2^7) finite-domain decision function for Single-Use Approval Tokens.
+
+    Mirrors ``formal/lean/CnsFormal/SingleUseApprovalGateMatrix.lean`` (#103) exactly.
+
+    Returns ``"allow_consume_once"`` iff ALL 7 safety preconditions hold simultaneously.
+    """
+    if not bool(token_exists):
+        return "deny_missing"
+    if not bool(human_origin_verified):
+        return "deny_untrusted_origin"
+    if bool(is_revoked_or_denied):
+        return "deny_revoked"
+    if not bool(args_hash_matched):
+        return "deny_args_mismatch"
+    if not bool(is_unexpired):
+        return "deny_expired"
+    if bool(already_consumed):
+        return "deny_replayed"
+    if not bool(atomic_lock_acquired):
+        return "deny_lock_contention"
+    return "allow_consume_once"
+
+
+# ---------------------------------------------------------------------------
+# Normalization & Canonical Hashing
+# ---------------------------------------------------------------------------
+
+
+def _now_ts(now: float | None = None) -> float:
+    return float(time.time() if now is None else now)
+
+
+def _iso_from_ts(ts: float) -> str:
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def normalize_effect_class(raw: Any) -> str:
+    """Normalize an effect class (including MCP aliases) to ``read`` | ``write`` | ``destructive``."""
+    clean = str(raw or "").strip().lower()
+    if clean in _EFFECT_CLASS_ALIASES:
+        return _EFFECT_CLASS_ALIASES[clean]
+    if not clean:
+        return "write"
+    raise ActionPolicyError(
+        f"Invalid effect_class {raw!r}; expected one of {', '.join(EFFECT_CLASSES)} "
+        f"(or MCP aliases {', '.join(sorted(_EFFECT_CLASS_ALIASES))})."
+    )
+
+
+def _strip_reserved_token_arg(args: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not args:
+        return {}
+    return {str(k): v for k, v in args.items() if str(k) != APPROVAL_TOKEN_ARG_KEY}
+
+
+def canonical_args_json(args: Mapping[str, Any] | None) -> str:
+    """Return canonical deterministic JSON representation of action arguments."""
+    cleaned = _strip_reserved_token_arg(args)
+    return json.dumps(cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def compute_args_sha256(args: Mapping[str, Any] | None) -> str:
+    """Compute SHA-256 hex digest of exact canonical action arguments (excluding ``_approval_token``)."""
+    payload = canonical_args_json(args).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def compute_binding_sha256(
+    *,
+    repo_id: str,
+    actor: str,
+    profile: str,
+    tool: str,
+    effect_class: str,
+    target_resource: str,
+    scope_id: str,
+    args_sha256: str,
+) -> str:
+    """Compute SHA-256 digest binding an approval token to its full action envelope."""
+    envelope = {
+        "repo_id": str(repo_id or "").strip(),
+        "actor": str(actor or "").strip(),
+        "profile": str(profile or "").strip(),
+        "tool": str(tool or "").strip(),
+        "effect_class": normalize_effect_class(effect_class),
+        "target_resource": str(target_resource or "").strip(),
+        "scope_id": str(scope_id or "").strip(),
+        "args_sha256": str(args_sha256 or "").strip().lower(),
+    }
+    raw = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _redact_args_preview(obj: Any, *, _depth: int = 0) -> Any:
+    """Return a bounded, secret-redacted preview of arguments for human review records."""
+    if _depth > 4:
+        return "<truncated>"
+    if isinstance(obj, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in list(obj.items())[:32]:
+            ks = str(k)
+            if ks == APPROVAL_TOKEN_ARG_KEY:
+                continue
+            low = ks.lower()
+            if any(m in low for m in _SENSITIVE_KEY_MARKERS):
+                out[ks] = "<redacted>"
+            else:
+                out[ks] = _redact_args_preview(v, _depth=_depth + 1)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [_redact_args_preview(x, _depth=_depth + 1) for x in list(obj)[:20]]
+    if isinstance(obj, str) and len(obj) > 256:
+        return obj[:253] + "..."
+    return obj
+
+
+def _token_digest(raw_token: str) -> str:
+    return hashlib.sha256(str(raw_token).encode("utf-8")).hexdigest()
+
+
+def _resolve_repo_id(repo_root: Path | str) -> str:
+    try:
+        return str(Path(repo_root).expanduser().resolve())
+    except OSError:
+        return str(repo_root)
+
+
+def infer_target_resource(args: Mapping[str, Any] | None) -> str:
+    """Best-effort deterministic extraction of target resource identifier from tool arguments."""
+    if not isinstance(args, Mapping):
+        return ""
+    for key in ("target_resource", "url", "endpoint", "path", "file", "to", "recipient", "branch", "tag", "repo", "epic", "card", "target"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def infer_scope_id(args: Mapping[str, Any] | None, *, default: str = "repo_private") -> str:
+    """Best-effort extraction of ``scope_id`` from tool arguments."""
+    if isinstance(args, Mapping):
+        for key in ("scope_id", "scope"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        if args.get("private") is True:
+            return "local_private"
+    return default
+
+
+# ---------------------------------------------------------------------------
+# Path Resolution & Locking Helpers
+# ---------------------------------------------------------------------------
+
+
+def resolve_action_policy_path(repo_root: Path | str) -> Path:
+    """Resolve ``cns/action_policy.yaml`` (with legacy ``eos/`` dual-read)."""
+    root = Path(repo_root).expanduser().resolve()
+    if cns_config is not None and hasattr(cns_config, "resolve_runtime_file"):
+        return Path(cns_config.resolve_runtime_file(root, ACTION_POLICY_FILENAME))
+    cand_new = root / "cns" / ACTION_POLICY_FILENAME
+    if cand_new.exists():
+        return cand_new
+    cand_old = root / "eos" / ACTION_POLICY_FILENAME
+    if cand_old.exists():
+        return cand_old
+    return cand_new
+
+
+def action_policy_exists(repo_root: Path | str) -> bool:
+    """Fast O(1) check returning True iff ``cns/action_policy.yaml`` exists."""
+    return resolve_action_policy_path(repo_root).is_file()
+
+
+def _resolve_local_state_dir(repo_root: Path | str) -> Path:
+    root = Path(repo_root).expanduser().resolve()
+    if cns_config is not None and hasattr(cns_config, "resolve_repo_state_dir"):
+        return Path(cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local", for_write=True))
+    return root / ".cns-local"
+
+
+def resolve_approvals_store_path(repo_root: Path | str) -> Path:
+    """Return path to ``0o600`` ``.cns-local/action_approvals.json``."""
+    return _resolve_local_state_dir(repo_root) / ACTION_APPROVALS_FILENAME
+
+
+def resolve_approvals_lock_path(repo_root: Path | str) -> Path:
+    """Return path to sibling flock file ``.cns-local/.action_approvals.lock``."""
+    return _resolve_local_state_dir(repo_root) / ACTION_APPROVALS_LOCK_FILENAME
+
+
+def _storage_store(repo_root: Path | str) -> Any:
+    root = Path(repo_root).expanduser().resolve()
+    if cns_storage_git is None or cns_storage is None:
+        raise ActionPolicyError("SwarmCNS Storage SPI (cns_storage / cns_storage_git) is unavailable.")
+    return cns_storage_git.GitPlainStore(root)
+
+
+def _storage_ref(repo_root: Path | str, target: Path) -> Any:
+    root = Path(repo_root).expanduser().resolve()
+    rel = target.resolve().relative_to(root).as_posix()
+    return cns_storage.ObjRef(
+        backend=cns_storage.DEFAULT_BACKEND,
+        mount=cns_storage.DEFAULT_MOUNT,
+        logical_key=rel,
+    )
+
+
+@contextlib.contextmanager
+def _approvals_flock(repo_root: Path | str) -> Iterator[bool]:
+    """Acquire process + POSIX exclusive ``flock`` over the approvals ledger.
+
+    Uses ``_atomic.acquire_pidlock`` (``O_NOFOLLOW``, mode ``0o600``) with bounded
+    blocking retry so concurrent workers serialize cleanly without raw IO calls.
+    """
+    lock_path = resolve_approvals_lock_path(repo_root)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _PROCESS_LOCK:
+        deadline = time.monotonic() + _APPROVALS_LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                with acquire_pidlock(lock_path, mode=0o600):
+                    yield True
+                    return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(_APPROVALS_LOCK_RETRY_SECONDS)
+
+
+def _read_approvals_ledger(repo_root: Path | str, store_path: Path) -> tuple[dict[str, Any], Any]:
+    if not store_path.exists():
+        return (
+            {"version": ACTION_POLICY_SCHEMA_VERSION, "requests": {}},
+            cns_storage.CREATE_IF_ABSENT if cns_storage is not None else None,
+        )
+    try:
+        store = _storage_store(repo_root)
+        ref = _storage_ref(repo_root, store_path)
+        viewer = cns_storage.ViewerContext.local_cli()
+        res = store.read(ref, viewer=viewer)
+        if not isinstance(res, cns_storage.Readable):
+            raise ActionApprovalError(
+                f"Cannot read action approvals ledger at {store_path}: access denied.",
+                verdict="deny_missing",
+            )
+        raw = res.content.decode("utf-8") if isinstance(res.content, bytes) else str(res.content)
+        data = json.loads(raw) if raw.strip() else {}
+        expected_version = res.version_token
+    except ActionApprovalError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ActionApprovalError(
+            f"Corrupted action approvals ledger at {store_path}: {exc}",
+            verdict="deny_missing",
+        ) from exc
+    if not isinstance(data, dict):
+        raise ActionApprovalError(
+            f"Invalid action approvals ledger root at {store_path}: expected JSON object.",
+            verdict="deny_missing",
+        )
+    reqs = data.get("requests")
+    if reqs is None:
+        reqs = {}
+    if not isinstance(reqs, dict):
+        raise ActionApprovalError(
+            f"Invalid action approvals ledger 'requests' field at {store_path}: expected JSON object.",
+            verdict="deny_missing",
+        )
+    return (
+        {"version": str(data.get("version") or ACTION_POLICY_SCHEMA_VERSION), "requests": reqs},
+        expected_version,
+    )
+
+
+def _write_approvals_ledger(
+    repo_root: Path | str,
+    store_path: Path,
+    ledger: dict[str, Any],
+    *,
+    expected_version: Any = None,
+) -> None:
+    store_path.parent.mkdir(parents=True, exist_ok=True)
+    store = _storage_store(repo_root)
+    ref = _storage_ref(repo_root, store_path)
+    payload = (json.dumps(ledger, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    eff_ver = cns_storage.UNCONDITIONAL if expected_version is None else expected_version
+    store.write_cas(
+        ref,
+        payload,
+        expected_version=eff_ver,
+        scope_id="local_private",
+        mode=0o600,
+    )
+    if os.name != "nt":
+        try:
+            os.chmod(store_path, 0o600)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Action Policy Parsing & Rule Matching
+# ---------------------------------------------------------------------------
+
+
+def _as_pattern_list(raw: Any, *, field_name: str, rule_id: str, normalize_effect: bool = False) -> tuple[str, ...]:
+    if raw is None:
+        return ("*",)
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        raise ActionPolicyError(
+            f"Action policy rule {rule_id!r} field {field_name!r} must be a string or list of strings."
+        )
+    out: list[str] = []
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ActionPolicyError(
+                f"Action policy rule {rule_id!r} field {field_name!r} contains non-string or empty entry {item!r}."
+            )
+        val = item.strip()
+        if normalize_effect and val != "*":
+            val = normalize_effect_class(val)
+        out.append(val)
+    return tuple(out)
+
+
+def _merge_selector(
+    rule: Mapping[str, Any],
+    when: Mapping[str, Any],
+    singular: str,
+    plural: str,
+    *,
+    rule_id: str,
+    extra_keys: tuple[str, ...] = (),
+    normalize_effect: bool = False,
+) -> tuple[str, ...]:
+    candidates = [singular, plural, *extra_keys]
+    raw = None
+    found = False
+    for src in (rule, when):
+        for k in candidates:
+            if k in src:
+                if found:
+                    raise ActionPolicyError(
+                        f"Action policy rule {rule_id!r} specifies duplicate selector keys for {plural!r}."
+                    )
+                raw = src[k]
+                found = True
+    if not found:
+        return ("*",)
+    return _as_pattern_list(raw, field_name=plural, rule_id=rule_id, normalize_effect=normalize_effect)
+
+
+def validate_and_normalize_policy(raw_policy: Any, *, source: str = ACTION_POLICY_FILENAME) -> dict[str, Any]:
+    """Validate and normalize a parsed ``cns/action_policy.yaml`` mapping (default-deny enforced)."""
+    if not isinstance(raw_policy, Mapping):
+        raise ActionPolicyError(f"{source}: root must be a YAML mapping.")
+    unknown_top = set(raw_policy.keys()) - _ALLOWED_POLICY_TOP_KEYS
+    if unknown_top:
+        raise ActionPolicyError(
+            f"{source}: unknown top-level key(s) {sorted(unknown_top)}."
+        )
+    default_effect = str(raw_policy.get("default_effect", "deny") or "deny").strip().lower()
+    if default_effect != "deny":
+        raise ActionPolicyError(
+            f"{source}: default_effect must be 'deny' (got {default_effect!r}); "
+            "action policy is strictly default-deny."
+        )
+    raw_rules = raw_policy.get("rules", [])
+    if raw_rules is None:
+        raw_rules = []
+    if not isinstance(raw_rules, list):
+        raise ActionPolicyError(f"{source}: 'rules' must be a list.")
+
+    normalized_rules: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(raw_rules):
+        if not isinstance(entry, Mapping):
+            raise ActionPolicyError(f"{source}: rule #{idx} must be a mapping.")
+        unknown_keys = set(entry.keys()) - _ALLOWED_RULE_KEYS
+        if unknown_keys:
+            raise ActionPolicyError(
+                f"{source}: rule #{idx} has unknown key(s) {sorted(unknown_keys)}."
+            )
+        rule_id = str(entry.get("id") or f"rule-{idx + 1}").strip()
+        if not rule_id:
+            raise ActionPolicyError(f"{source}: rule #{idx} has empty 'id'.")
+        if rule_id in seen_ids:
+            raise ActionPolicyError(f"{source}: duplicate rule id {rule_id!r}.")
+        seen_ids.add(rule_id)
+
+        effect = str(entry.get("effect") or "").strip().lower()
+        if effect not in POLICY_EFFECTS:
+            raise ActionPolicyError(
+                f"{source}: rule {rule_id!r} has invalid effect {effect!r}; "
+                f"expected one of {', '.join(POLICY_EFFECTS)}."
+            )
+
+        when = entry.get("when") or {}
+        if not isinstance(when, Mapping):
+            raise ActionPolicyError(f"{source}: rule {rule_id!r} 'when' must be a mapping.")
+        unknown_when = set(when.keys()) - _ALLOWED_WHEN_KEYS
+        if unknown_when:
+            raise ActionPolicyError(
+                f"{source}: rule {rule_id!r} 'when' has unknown key(s) {sorted(unknown_when)}."
+            )
+
+        normalized_rules.append(
+            {
+                "id": rule_id,
+                "effect": effect,
+                "actors": _merge_selector(entry, when, "actor", "actors", rule_id=rule_id),
+                "profiles": _merge_selector(entry, when, "profile", "profiles", rule_id=rule_id),
+                "tools": _merge_selector(entry, when, "tool", "tools", rule_id=rule_id),
+                "effect_classes": _merge_selector(
+                    entry,
+                    when,
+                    "effect_class",
+                    "effect_classes",
+                    rule_id=rule_id,
+                    normalize_effect=True,
+                ),
+                "target_resources": _merge_selector(
+                    entry, when, "target_resource", "target_resources", rule_id=rule_id
+                ),
+                "scopes": _merge_selector(
+                    entry,
+                    when,
+                    "scope",
+                    "scopes",
+                    rule_id=rule_id,
+                    extra_keys=("scope_id", "scope_ids"),
+                ),
+                "reason": str(entry.get("reason") or entry.get("description") or "").strip(),
+            }
+        )
+
+    return {
+        "version": str(raw_policy.get("version") or ACTION_POLICY_SCHEMA_VERSION),
+        "default_effect": "deny",
+        "rules": normalized_rules,
+    }
+
+
+def load_action_policy(repo_root: Path | str) -> dict[str, Any] | None:
+    """Load and validate ``cns/action_policy.yaml``; return ``None`` if absent.
+
+    Raises :class:`ActionPolicyError` on malformed YAML or invalid policy structure (fail closed).
+    """
+    path = resolve_action_policy_path(repo_root)
+    if not path.is_file():
+        return None
+    try:
+        store = _storage_store(repo_root)
+        ref = _storage_ref(repo_root, path)
+        res = store.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+        if not isinstance(res, cns_storage.Readable):
+            raise ActionPolicyError(f"Action policy {path} is not readable through Storage SPI.")
+        raw_text = res.content.decode("utf-8") if isinstance(res.content, bytes) else str(res.content)
+        parsed = yaml.safe_load(raw_text)
+    except ActionPolicyError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ActionPolicyError(f"Failed to parse action policy {path}: {exc}") from exc
+    if parsed is None:
+        raise ActionPolicyError(f"Action policy {path} is empty; expected a YAML mapping.")
+    return validate_and_normalize_policy(parsed, source=str(path))
+
+
+def _matches_any(patterns: Sequence[str], value: str) -> bool:
+    if not patterns:
+        return False
+    for pat in patterns:
+        if pat == "*" or fnmatch.fnmatchcase(value, pat):
+            return True
+    return False
+
+
+def _rule_matches(
+    rule: Mapping[str, Any],
+    *,
+    actor: str,
+    profile: str,
+    tool: str,
+    effect_class: str,
+    target_resource: str,
+    scope_id: str,
+) -> bool:
+    return (
+        _matches_any(rule["actors"], actor)
+        and _matches_any(rule["profiles"], profile)
+        and _matches_any(rule["tools"], tool)
+        and _matches_any(rule["effect_classes"], effect_class)
+        and _matches_any(rule["target_resources"], target_resource)
+        and _matches_any(rule["scopes"], scope_id)
+    )
+
+
+def _is_known_escape_tool(tool: str) -> bool:
+    if cns_extensions is not None and hasattr(cns_extensions, "_is_human_only_escape_name"):
+        try:
+            return bool(cns_extensions._is_human_only_escape_name(tool))
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Single-Use Approval Token Lifecycle
+# ---------------------------------------------------------------------------
+
+
+def _validate_ttl_seconds(ttl_seconds: int | float) -> int:
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)):
+        raise ValueError(f"ttl_seconds must be a number, got {type(ttl_seconds).__name__}.")
+    ttl_int = int(ttl_seconds)
+    if ttl_int < MIN_APPROVAL_TTL_SECONDS or ttl_int > MAX_APPROVAL_TTL_SECONDS:
+        raise ValueError(
+            f"ttl_seconds={ttl_int} out of allowed bounds "
+            f"[{MIN_APPROVAL_TTL_SECONDS}, {MAX_APPROVAL_TTL_SECONDS}] seconds."
+        )
+    return ttl_int
+
+
+def _sanitize_approval_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a public/review-safe copy of an approval record (never exposes token hashes)."""
+    return {
+        "request_id": str(record.get("request_id") or ""),
+        "status": str(record.get("status") or ""),
+        "actor": str(record.get("actor") or ""),
+        "profile": str(record.get("profile") or ""),
+        "tool": str(record.get("tool") or ""),
+        "effect_class": str(record.get("effect_class") or ""),
+        "target_resource": str(record.get("target_resource") or ""),
+        "scope_id": str(record.get("scope_id") or ""),
+        "args_sha256": str(record.get("args_sha256") or ""),
+        "binding_sha256": str(record.get("binding_sha256") or ""),
+        "args_preview": record.get("args_preview") or {},
+        "rule_ids": list(record.get("rule_ids") or ()),
+        "reason": str(record.get("reason") or ""),
+        "ttl_seconds": int(record.get("ttl_seconds") or DEFAULT_APPROVAL_TTL_SECONDS),
+        "created_at": str(record.get("created_at") or ""),
+        "request_expires_at": record.get("request_expires_at"),
+        "approved_at": record.get("approved_at"),
+        "approver": record.get("approver"),
+        "human_origin_verified": bool(record.get("human_origin_verified", False)),
+        "expires_at": record.get("expires_at"),
+        "consumed_at": record.get("consumed_at"),
+        "consumed_by": record.get("consumed_by"),
+        "denied_at": record.get("denied_at"),
+        "denied_by": record.get("denied_by"),
+        "denial_reason": record.get("denial_reason"),
+    }
+
+
+def request_action_approval(
+    repo_root: Path | str,
+    *,
+    actor: str,
+    profile: str,
+    tool: str,
+    effect_class: str,
+    target_resource: str = "",
+    scope_id: str = "repo_private",
+    args: Mapping[str, Any] | None = None,
+    reason: str = "",
+    rule_ids: Sequence[str] = (),
+    ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
+    force_new: bool = False,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Create (or reuse an active pending) approval request bound to exact canonical ``args_sha256``."""
+    eff_ttl = _validate_ttl_seconds(ttl_seconds)
+    norm_effect = normalize_effect_class(effect_class)
+    repo_id = _resolve_repo_id(repo_root)
+    clean_actor = str(actor or "").strip()
+    clean_profile = str(profile or "").strip()
+    clean_tool = str(tool or "").strip()
+    clean_target = str(target_resource or "").strip()
+    clean_scope = str(scope_id or "").strip() or "repo_private"
+    args_sha = compute_args_sha256(args)
+    binding_sha = compute_binding_sha256(
+        repo_id=repo_id,
+        actor=clean_actor,
+        profile=clean_profile,
+        tool=clean_tool,
+        effect_class=norm_effect,
+        target_resource=clean_target,
+        scope_id=clean_scope,
+        args_sha256=args_sha,
+    )
+    now_val = _now_ts(now)
+    store_path = resolve_approvals_store_path(repo_root)
+
+    with _approvals_flock(repo_root) as lock_ok:
+        if not lock_ok:
+            raise ActionApprovalError(
+                "Could not acquire exclusive lock on action approvals ledger.",
+                verdict="deny_lock_contention",
+            )
+        ledger, exp_ver = _read_approvals_ledger(repo_root, store_path)
+        reqs = ledger["requests"]
+        if not force_new:
+            for existing in reqs.values():
+                if (
+                    isinstance(existing, Mapping)
+                    and existing.get("status") == "pending"
+                    and existing.get("binding_sha256") == binding_sha
+                    and float(existing.get("request_expires_ts") or 0.0) > now_val
+                ):
+                    return _sanitize_approval_record(existing)
+
+        request_id = f"apr_{secrets.token_hex(8)}"
+        while request_id in reqs:
+            request_id = f"apr_{secrets.token_hex(8)}"
+        req_expires_ts = now_val + float(max(eff_ttl, DEFAULT_PENDING_REQUEST_TTL_SECONDS))
+        record = {
+            "request_id": request_id,
+            "status": "pending",
+            "repo_id": repo_id,
+            "actor": clean_actor,
+            "profile": clean_profile,
+            "tool": clean_tool,
+            "effect_class": norm_effect,
+            "target_resource": clean_target,
+            "scope_id": clean_scope,
+            "args_sha256": args_sha,
+            "binding_sha256": binding_sha,
+            "args_preview": _redact_args_preview(_strip_reserved_token_arg(args)),
+            "rule_ids": [str(r) for r in rule_ids if str(r).strip()],
+            "reason": str(reason or "").strip(),
+            "ttl_seconds": eff_ttl,
+            "created_ts": now_val,
+            "created_at": _iso_from_ts(now_val),
+            "request_expires_ts": req_expires_ts,
+            "request_expires_at": _iso_from_ts(req_expires_ts),
+            "token_sha256": None,
+            "human_origin_verified": False,
+            "approver": None,
+            "approved_ts": None,
+            "approved_at": None,
+            "expires_ts": None,
+            "expires_at": None,
+            "note": "",
+            "consumed_ts": None,
+            "consumed_at": None,
+            "consumed_by": None,
+            "denied_ts": None,
+            "denied_at": None,
+            "denied_by": None,
+            "denial_reason": None,
+        }
+        reqs[request_id] = record
+        _write_approvals_ledger(repo_root, store_path, ledger, expected_version=exp_ver)
+        return _sanitize_approval_record(record)
+
+
+def approve_action(
+    repo_root: Path | str,
+    request_id: str,
+    *,
+    approver: str = "human-owner",
+    ttl_seconds: int | None = None,
+    human_origin_verified: bool = True,
+    note: str = "",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Approve a pending request and mint a single-use cryptographic approval token.
+
+    The raw ``approval_token`` is returned **once** in this response; only its
+    SHA-256 digest is persisted in ``0o600`` ``.cns-local/action_approvals.json``.
+    """
+    clean_req_id = str(request_id or "").strip()
+    clean_approver = str(approver or "").strip()
+    if not clean_req_id:
+        raise ActionApprovalError("request_id must be a non-empty string.", verdict="deny_missing")
+    if not clean_approver:
+        raise ActionApprovalError("approver must be a non-empty string.", verdict="deny_untrusted_origin", request_id=clean_req_id)
+
+    now_val = _now_ts(now)
+    store_path = resolve_approvals_store_path(repo_root)
+
+    with _approvals_flock(repo_root) as lock_ok:
+        if not lock_ok:
+            raise ActionApprovalError(
+                "Could not acquire exclusive lock on action approvals ledger.",
+                verdict="deny_lock_contention",
+                request_id=clean_req_id,
+            )
+        ledger, exp_ver = _read_approvals_ledger(repo_root, store_path)
+        record = ledger["requests"].get(clean_req_id)
+        if not isinstance(record, dict):
+            raise ActionApprovalError(
+                f"Approval request {clean_req_id!r} not found.",
+                verdict="deny_missing",
+                request_id=clean_req_id,
+            )
+        status = str(record.get("status") or "")
+        if status == "consumed":
+            raise ActionApprovalError(
+                f"Approval request {clean_req_id!r} was already consumed and cannot be re-approved.",
+                verdict="deny_replayed",
+                request_id=clean_req_id,
+            )
+        if status == "denied":
+            raise ActionApprovalError(
+                f"Approval request {clean_req_id!r} was denied/revoked and cannot be approved.",
+                verdict="deny_revoked",
+                request_id=clean_req_id,
+            )
+        if status == "approved":
+            raise ActionApprovalError(
+                f"Approval request {clean_req_id!r} is already approved; create a new request if needed.",
+                verdict="deny_replayed",
+                request_id=clean_req_id,
+            )
+        if status != "pending":
+            raise ActionApprovalError(
+                f"Approval request {clean_req_id!r} has invalid status {status!r}.",
+                verdict="deny_missing",
+                request_id=clean_req_id,
+            )
+        if float(record.get("request_expires_ts") or 0.0) <= now_val:
+            raise ActionApprovalError(
+                f"Approval request {clean_req_id!r} expired before approval.",
+                verdict="deny_expired",
+                request_id=clean_req_id,
+            )
+
+        eff_ttl = _validate_ttl_seconds(
+            record.get("ttl_seconds", DEFAULT_APPROVAL_TTL_SECONDS) if ttl_seconds is None else ttl_seconds
+        )
+        raw_token = f"cnsapr_{secrets.token_urlsafe(32)}"
+        expires_ts = now_val + float(eff_ttl)
+        record["status"] = "approved"
+        record["token_sha256"] = _token_digest(raw_token)
+        record["approver"] = clean_approver
+        record["human_origin_verified"] = bool(human_origin_verified)
+        record["note"] = str(note or "").strip()
+        record["ttl_seconds"] = eff_ttl
+        record["approved_ts"] = now_val
+        record["approved_at"] = _iso_from_ts(now_val)
+        record["expires_ts"] = expires_ts
+        record["expires_at"] = _iso_from_ts(expires_ts)
+        _write_approvals_ledger(repo_root, store_path, ledger, expected_version=exp_ver)
+
+        out = _sanitize_approval_record(record)
+        out["approval_token"] = raw_token
+        return out
+
+
+def deny_action(
+    repo_root: Path | str,
+    request_id: str,
+    *,
+    actor: str = "human-owner",
+    reason: str = "",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Deny a pending request or immediately revoke an unused approved token."""
+    clean_req_id = str(request_id or "").strip()
+    if not clean_req_id:
+        raise ActionApprovalError("request_id must be a non-empty string.", verdict="deny_missing")
+    now_val = _now_ts(now)
+    store_path = resolve_approvals_store_path(repo_root)
+
+    with _approvals_flock(repo_root) as lock_ok:
+        if not lock_ok:
+            raise ActionApprovalError(
+                "Could not acquire exclusive lock on action approvals ledger.",
+                verdict="deny_lock_contention",
+                request_id=clean_req_id,
+            )
+        ledger, exp_ver = _read_approvals_ledger(repo_root, store_path)
+        record = ledger["requests"].get(clean_req_id)
+        if not isinstance(record, dict):
+            raise ActionApprovalError(
+                f"Approval request {clean_req_id!r} not found.",
+                verdict="deny_missing",
+                request_id=clean_req_id,
+            )
+        if record.get("status") == "consumed":
+            raise ActionApprovalError(
+                f"Approval request {clean_req_id!r} was already consumed and cannot be denied.",
+                verdict="deny_replayed",
+                request_id=clean_req_id,
+            )
+        record["status"] = "denied"
+        record["denied_ts"] = now_val
+        record["denied_at"] = _iso_from_ts(now_val)
+        record["denied_by"] = str(actor or "human-owner").strip()
+        record["denial_reason"] = str(reason or "").strip()
+        _write_approvals_ledger(repo_root, store_path, ledger, expected_version=exp_ver)
+        return _sanitize_approval_record(record)
+
+
+def list_pending_approvals(
+    repo_root: Path | str,
+    *,
+    include_all: bool = False,
+    statuses: Sequence[str] | None = None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """List approval requests from ``.cns-local/action_approvals.json`` without exposing token hashes."""
+    store_path = resolve_approvals_store_path(repo_root)
+    if not store_path.exists():
+        return []
+    now_val = _now_ts(now)
+    with _approvals_flock(repo_root) as lock_ok:
+        if not lock_ok:
+            raise ActionApprovalError(
+                "Could not acquire exclusive lock on action approvals ledger.",
+                verdict="deny_lock_contention",
+            )
+        ledger, _exp_ver = _read_approvals_ledger(repo_root, store_path)
+        items: list[dict[str, Any]] = []
+        allowed_statuses = {str(s).strip().lower() for s in statuses} if statuses is not None else None
+        for rec in ledger["requests"].values():
+            if not isinstance(rec, Mapping):
+                continue
+            status = str(rec.get("status") or "")
+            if allowed_statuses is not None:
+                if status not in allowed_statuses:
+                    continue
+            elif not include_all:
+                if status != "pending":
+                    continue
+                if float(rec.get("request_expires_ts") or 0.0) <= now_val:
+                    continue
+            sanitized = _sanitize_approval_record(rec)
+            if status == "approved" and rec.get("expires_ts") is not None:
+                sanitized["is_expired"] = float(rec.get("expires_ts") or 0.0) <= now_val
+            elif status == "pending" and rec.get("request_expires_ts") is not None:
+                sanitized["is_expired"] = float(rec.get("request_expires_ts") or 0.0) <= now_val
+            else:
+                sanitized["is_expired"] = False
+            items.append(sanitized)
+        items.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+        return items
+
+
+def _find_token_record_const_time(reqs: Mapping[str, Any], token_hash: str) -> dict[str, Any] | None:
+    """Locate a record matching ``token_hash`` without early-exit timing leaks."""
+    matched: dict[str, Any] | None = None
+    for rec in reqs.values():
+        if not isinstance(rec, dict):
+            continue
+        stored = rec.get("token_sha256")
+        if isinstance(stored, str) and hmac.compare_digest(stored, token_hash):
+            matched = rec
+    return matched
+
+
+def _evaluate_token_record(
+    record: dict[str, Any] | None,
+    *,
+    expected_args_sha256: str,
+    expected_binding_sha256: str,
+    now_val: float,
+    atomic_lock_acquired: bool,
+) -> str:
+    if record is None:
+        return evaluate_single_use_approval_gate(False, False, False, False, False, False, atomic_lock_acquired)
+    status = str(record.get("status") or "")
+    human_origin = bool(record.get("human_origin_verified") is True)
+    revoked = status == "denied"
+    stored_args_sha = str(record.get("args_sha256") or "")
+    stored_binding_sha = str(record.get("binding_sha256") or "")
+    args_matched = bool(
+        hmac.compare_digest(stored_args_sha, expected_args_sha256)
+        and hmac.compare_digest(stored_binding_sha, expected_binding_sha256)
+    )
+    expires_ts = record.get("expires_ts")
+    unexpired = bool(isinstance(expires_ts, (int, float)) and float(expires_ts) > now_val)
+    already_consumed = status == "consumed"
+    return evaluate_single_use_approval_gate(
+        token_exists=True,
+        human_origin_verified=human_origin,
+        is_revoked_or_denied=revoked,
+        args_hash_matched=args_matched,
+        is_unexpired=unexpired,
+        already_consumed=already_consumed,
+        atomic_lock_acquired=atomic_lock_acquired,
+    )
+
+
+_APPROVAL_VERDICT_MESSAGES: dict[str, str] = {
+    "deny_missing": "Approval token does not exist.",
+    "deny_untrusted_origin": "Approval token lacks verified human origin.",
+    "deny_revoked": "Approval token was denied or revoked.",
+    "deny_args_mismatch": "Approval token does not match the exact canonical action arguments or envelope.",
+    "deny_expired": "Approval token has expired.",
+    "deny_replayed": "Approval token has already been consumed (single-use enforcement).",
+    "deny_lock_contention": "Could not acquire exclusive lock to consume approval token.",
+}
+
+
+def consume_single_use_approval(
+    repo_root: Path | str,
+    token: str,
+    *,
+    actor: str,
+    profile: str,
+    tool: str,
+    effect_class: str,
+    target_resource: str = "",
+    scope_id: str = "repo_private",
+    args: Mapping[str, Any] | None = None,
+    consume: bool = True,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Validate and (when ``consume=True``) atomically consume a single-use approval token.
+
+    Protected by exclusive POSIX ``flock`` + atomic ``0o600`` ledger replacement so
+    concurrent workers racing on the same token produce at most one ``allow_consume_once``
+    and all subsequent callers receive ``deny_replayed``.
+    """
+    clean_token = str(token or "").strip()
+    norm_effect = normalize_effect_class(effect_class)
+    repo_id = _resolve_repo_id(repo_root)
+    args_sha = compute_args_sha256(args)
+    binding_sha = compute_binding_sha256(
+        repo_id=repo_id,
+        actor=actor,
+        profile=profile,
+        tool=tool,
+        effect_class=norm_effect,
+        target_resource=target_resource,
+        scope_id=scope_id,
+        args_sha256=args_sha,
+    )
+    if not clean_token:
+        verdict = evaluate_single_use_approval_gate(False, False, False, False, False, False, False)
+        return {
+            "allowed": False,
+            "verdict": verdict,
+            "request_id": "",
+            "args_sha256": args_sha,
+            "reason": _APPROVAL_VERDICT_MESSAGES[verdict],
+        }
+
+    token_hash = _token_digest(clean_token)
+    now_val = _now_ts(now)
+    store_path = resolve_approvals_store_path(repo_root)
+
+    with _approvals_flock(repo_root) as lock_ok:
+        if not lock_ok:
+            verdict = "deny_lock_contention"
+            return {
+                "allowed": False,
+                "verdict": verdict,
+                "request_id": "",
+                "args_sha256": args_sha,
+                "reason": _APPROVAL_VERDICT_MESSAGES[verdict],
+            }
+        if not store_path.exists():
+            verdict = evaluate_single_use_approval_gate(False, False, False, False, False, False, lock_ok)
+            return {
+                "allowed": False,
+                "verdict": verdict,
+                "request_id": "",
+                "args_sha256": args_sha,
+                "reason": _APPROVAL_VERDICT_MESSAGES[verdict],
+            }
+        ledger, exp_ver = _read_approvals_ledger(repo_root, store_path)
+        record = _find_token_record_const_time(ledger["requests"], token_hash)
+        verdict = _evaluate_token_record(
+            record,
+            expected_args_sha256=args_sha,
+            expected_binding_sha256=binding_sha,
+            now_val=now_val,
+            atomic_lock_acquired=bool(lock_ok),
+        )
+        req_id = str(record.get("request_id") or "") if record is not None else ""
+        if verdict != "allow_consume_once":
+            return {
+                "allowed": False,
+                "verdict": verdict,
+                "request_id": req_id,
+                "args_sha256": args_sha,
+                "reason": _APPROVAL_VERDICT_MESSAGES.get(verdict, f"Approval denied ({verdict})."),
+            }
+        assert record is not None
+        if consume:
+            record["status"] = "consumed"
+            record["consumed_ts"] = now_val
+            record["consumed_at"] = _iso_from_ts(now_val)
+            record["consumed_by"] = str(actor or "").strip()
+            _write_approvals_ledger(repo_root, store_path, ledger, expected_version=exp_ver)
+        return {
+            "allowed": True,
+            "verdict": verdict,
+            "request_id": req_id,
+            "args_sha256": args_sha,
+            "consumed": bool(consume),
+            "approver": record.get("approver"),
+            "expires_at": record.get("expires_at"),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Policy Evaluation (Core + Plugin Hooks + Optional Approval Consumption)
+# ---------------------------------------------------------------------------
+
+
+def evaluate_action_policy(
+    repo_root: Path | str,
+    *,
+    actor: str,
+    profile: str,
+    tool: str,
+    effect_class: str,
+    target_resource: str = "",
+    scope_id: str = "repo_private",
+    args: Mapping[str, Any] | None = None,
+    approval_token: str | None = None,
+    consume_approval: bool = False,
+    is_human_only_escape: bool = False,
+    violates_constitution_or_priv: bool = False,
+    policy_data: Mapping[str, Any] | None = None,
+    run_hooks: bool = True,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate declarative ``cns/action_policy.yaml`` + monotonic plugin hooks + approval tokens.
+
+    Zero-overhead fast path: when ``policy_data`` is ``None``, ``cns/action_policy.yaml``
+    is absent, and no action-policy extension hooks are registered, returns ``allow``
+    without touching the filesystem beyond a single ``is_file()`` check (escape and
+    constitutional denials still apply).
+    """
+    clean_actor = str(actor or "").strip()
+    clean_profile = str(profile or "").strip()
+    clean_tool = str(tool or "").strip()
+    norm_effect = normalize_effect_class(effect_class)
+    clean_target = str(target_resource or "").strip()
+    clean_scope = str(scope_id or "").strip() or "repo_private"
+    eff_escape = bool(is_human_only_escape) or _is_known_escape_tool(clean_tool)
+    eff_const = bool(violates_constitution_or_priv)
+
+    hooks_active = bool(
+        run_hooks
+        and cns_extensions is not None
+        and hasattr(cns_extensions, "has_action_policy_hooks")
+        and cns_extensions.has_action_policy_hooks()
+    )
+
+    if policy_data is None and not action_policy_exists(repo_root) and not hooks_active:
+        verdict = evaluate_action_policy_gate(
+            is_human_only_escape=eff_escape,
+            violates_constitution_or_priv=eff_const,
+            policy_present=False,
+            forbid_matched=False,
+            ask_matched=False,
+            permit_matched=False,
+            has_valid_approval=False,
+        )
+        return {
+            "allowed": verdict in ("allow", "allow_with_approval"),
+            "verdict": verdict,
+            "decision": "forbid" if not verdict.startswith("allow") else "permit",
+            "policy_present": False,
+            "actor": clean_actor,
+            "profile": clean_profile,
+            "tool": clean_tool,
+            "effect_class": norm_effect,
+            "target_resource": clean_target,
+            "scope_id": clean_scope,
+            "args_sha256": compute_args_sha256(args),
+            "matched_rules": {"forbid": [], "ask": [], "permit": []},
+            "approval_verdict": None,
+            "approval_request_id": "",
+            "reasons": (
+                ["Human-only escape tool is unconditionally forbidden."]
+                if verdict == "deny_escape_tool"
+                else (["Action violates Layer 0.5 Constitution or PRIV-06."] if verdict == "deny_constitution" else [])
+            ),
+            "extension_hooks": [],
+        }
+
+    if policy_data is not None:
+        policy = validate_and_normalize_policy(policy_data, source="<inline>")
+        policy_present = True
+    else:
+        policy = load_action_policy(repo_root)
+        policy_present = policy is not None
+
+    args_sha = compute_args_sha256(args)
+    repo_id = _resolve_repo_id(repo_root)
+    binding_sha = compute_binding_sha256(
+        repo_id=repo_id,
+        actor=clean_actor,
+        profile=clean_profile,
+        tool=clean_tool,
+        effect_class=norm_effect,
+        target_resource=clean_target,
+        scope_id=clean_scope,
+        args_sha256=args_sha,
+    )
+
+    forbid_ids: list[str] = []
+    ask_ids: list[str] = []
+    permit_ids: list[str] = []
+    reasons: list[str] = []
+
+    if policy is not None:
+        for rule in policy["rules"]:
+            if _rule_matches(
+                rule,
+                actor=clean_actor,
+                profile=clean_profile,
+                tool=clean_tool,
+                effect_class=norm_effect,
+                target_resource=clean_target,
+                scope_id=clean_scope,
+            ):
+                eff = rule["effect"]
+                if eff == "forbid":
+                    forbid_ids.append(rule["id"])
+                elif eff == "ask":
+                    ask_ids.append(rule["id"])
+                else:
+                    permit_ids.append(rule["id"])
+                if rule.get("reason"):
+                    reasons.append(f"{rule['id']}: {rule['reason']}")
+
+    hook_diagnostics: list[dict[str, Any]] = []
+    if hooks_active and cns_extensions is not None and hasattr(cns_extensions, "run_action_policy_hooks"):
+        base_effect = (
+            "forbid"
+            if (eff_escape or eff_const or forbid_ids or (policy_present and not ask_ids and not permit_ids))
+            else ("ask" if ask_ids else "permit")
+        )
+        hook_ctx = {
+            "repo_root": str(repo_root),
+            "repo_id": repo_id,
+            "actor": clean_actor,
+            "profile": clean_profile,
+            "tool": clean_tool,
+            "effect_class": norm_effect,
+            "target_resource": clean_target,
+            "scope_id": clean_scope,
+            "args_sha256": args_sha,
+            "binding_sha256": binding_sha,
+            "policy_present": policy_present,
+        }
+        hook_out = cns_extensions.run_action_policy_hooks(
+            {
+                "effect": base_effect,
+                "forbid_matched": bool(forbid_ids),
+                "ask_matched": bool(ask_ids),
+                "permit_matched": bool(permit_ids),
+                "is_human_only_escape": eff_escape,
+                "violates_constitution_or_priv": eff_const,
+                "reasons": list(reasons),
+            },
+            context=hook_ctx,
+            repo_root=repo_root,
+            actor_handle=clean_actor or None,
+        )
+        hook_diagnostics = list(hook_out.get("extension_hooks") or ())
+        if hook_out.get("violates_constitution_or_priv"):
+            eff_const = True
+        if hook_out.get("forbid_matched") or hook_out.get("effect") == "forbid":
+            if not forbid_ids:
+                forbid_ids.append("plugin_forbid")
+            policy_present = True
+        elif hook_out.get("ask_matched") or hook_out.get("effect") == "ask":
+            if not ask_ids:
+                ask_ids.append("plugin_ask")
+            policy_present = True
+        reasons = list(hook_out.get("reasons") or reasons)
+
+    forbid_matched = bool(forbid_ids)
+    ask_matched = bool(ask_ids)
+    permit_matched = bool(permit_ids)
+
+    approval_verdict: str | None = None
+    approval_request_id = ""
+    has_valid_approval = False
+
+    if (
+        not eff_escape
+        and not eff_const
+        and policy_present
+        and not forbid_matched
+        and ask_matched
+        and approval_token is not None
+    ):
+        ap_res = consume_single_use_approval(
+            repo_root,
+            str(approval_token),
+            actor=clean_actor,
+            profile=clean_profile,
+            tool=clean_tool,
+            effect_class=norm_effect,
+            target_resource=clean_target,
+            scope_id=clean_scope,
+            args=args,
+            consume=bool(consume_approval),
+            now=now,
+        )
+        approval_verdict = str(ap_res["verdict"])
+        approval_request_id = str(ap_res.get("request_id") or "")
+        has_valid_approval = bool(ap_res["allowed"])
+        if not has_valid_approval and ap_res.get("reason"):
+            reasons.append(str(ap_res["reason"]))
+
+    verdict = evaluate_action_policy_gate(
+        is_human_only_escape=eff_escape,
+        violates_constitution_or_priv=eff_const,
+        policy_present=policy_present,
+        forbid_matched=forbid_matched,
+        ask_matched=ask_matched,
+        permit_matched=permit_matched,
+        has_valid_approval=has_valid_approval,
+    )
+
+    if verdict == "deny_default" and not reasons:
+        reasons.append(f"No permit rule matched {clean_tool!r} ({norm_effect}); default-deny enforced.")
+    elif verdict == "deny_escape_tool" and not reasons:
+        reasons.append("Human-only escape tool is unconditionally forbidden.")
+    elif verdict == "deny_constitution" and not reasons:
+        reasons.append("Action violates Layer 0.5 Constitution or PRIV-06.")
+    elif verdict == "deny_forbid" and not reasons:
+        reasons.append(f"Explicit forbid rule(s) matched: {', '.join(forbid_ids)}.")
+    elif verdict == "ask_human" and not reasons:
+        reasons.append(f"Approval required by rule(s): {', '.join(ask_ids)}.")
+
+    if verdict in ("allow", "allow_with_approval"):
+        decision_label = "permit"
+    elif verdict == "ask_human":
+        decision_label = "ask"
+    else:
+        decision_label = "forbid"
+
+    return {
+        "allowed": verdict in ("allow", "allow_with_approval"),
+        "verdict": verdict,
+        "decision": decision_label,
+        "policy_present": policy_present,
+        "actor": clean_actor,
+        "profile": clean_profile,
+        "tool": clean_tool,
+        "effect_class": norm_effect,
+        "target_resource": clean_target,
+        "scope_id": clean_scope,
+        "args_sha256": args_sha,
+        "binding_sha256": binding_sha,
+        "matched_rules": {"forbid": forbid_ids, "ask": ask_ids, "permit": permit_ids},
+        "approval_verdict": approval_verdict,
+        "approval_request_id": approval_request_id,
+        "reasons": reasons,
+        "extension_hooks": hook_diagnostics,
+    }
+
+
+def authorize_plugin_action(
+    repo_root: Path | str,
+    *,
+    plugin_id: str,
+    action: str,
+    effect_class: str = "write",
+    target_resource: str = "",
+    scope_id: str = "repo_private",
+    actor: str | None = None,
+    profile: str = "plugin",
+    args: Mapping[str, Any] | None = None,
+    approval_token: str | None = None,
+    consume_approval: bool = True,
+    create_request_if_ask: bool = True,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Gate a privileged external ``swarmcns.plugins`` storage/auth action through ``action_policy.yaml``.
+
+    Normalizes the tool name to ``plugin:<plugin_id>:<action>`` and enforces exact
+    policy evaluation, plugin action-policy hooks, and single-use approval tokens.
+    """
+    clean_pid = str(plugin_id or "").strip()
+    clean_action = str(action or "").strip()
+    if not clean_pid or not clean_action:
+        raise ActionPolicyError("plugin_id and action must be non-empty strings.")
+    tool_name = f"plugin:{clean_pid}:{clean_action}"
+    eff_actor = str(actor or f"plugin:{clean_pid}").strip()
+    res = evaluate_action_policy(
+        repo_root,
+        actor=eff_actor,
+        profile=profile,
+        tool=tool_name,
+        effect_class=effect_class,
+        target_resource=target_resource,
+        scope_id=scope_id,
+        args=args,
+        approval_token=approval_token,
+        consume_approval=consume_approval,
+        now=now,
+    )
+    if not res["allowed"] and res["verdict"] == "ask_human" and create_request_if_ask and approval_token is None:
+        req = request_action_approval(
+            repo_root,
+            actor=eff_actor,
+            profile=profile,
+            tool=tool_name,
+            effect_class=effect_class,
+            target_resource=target_resource,
+            scope_id=scope_id,
+            args=args,
+            reason="; ".join(res["reasons"]),
+            rule_ids=res["matched_rules"]["ask"],
+            now=now,
+        )
+        res["approval_request_id"] = req["request_id"]
+        res["approval_request"] = req
+    return res
+
+
+__all__ = [
+    "ACTION_APPROVALS_FILENAME",
+    "ACTION_APPROVALS_LOCK_FILENAME",
+    "ACTION_POLICY_FILENAME",
+    "ACTION_POLICY_GATE_VERDICTS",
+    "ACTION_POLICY_SCHEMA_VERSION",
+    "APPROVAL_TOKEN_ARG_KEY",
+    "ActionApprovalError",
+    "ActionApprovalRequiredError",
+    "ActionPolicyError",
+    "DEFAULT_APPROVAL_TTL_SECONDS",
+    "EFFECT_CLASSES",
+    "MAX_APPROVAL_TTL_SECONDS",
+    "MIN_APPROVAL_TTL_SECONDS",
+    "POLICY_EFFECTS",
+    "SINGLE_USE_APPROVAL_GATE_VERDICTS",
+    "action_policy_exists",
+    "approve_action",
+    "authorize_plugin_action",
+    "canonical_args_json",
+    "compute_args_sha256",
+    "compute_binding_sha256",
+    "consume_single_use_approval",
+    "deny_action",
+    "evaluate_action_policy",
+    "evaluate_action_policy_gate",
+    "evaluate_single_use_approval_gate",
+    "infer_scope_id",
+    "infer_target_resource",
+    "list_pending_approvals",
+    "load_action_policy",
+    "normalize_effect_class",
+    "request_action_approval",
+    "resolve_action_policy_path",
+    "resolve_approvals_lock_path",
+    "resolve_approvals_store_path",
+    "validate_and_normalize_policy",
+]

@@ -234,6 +234,14 @@ except ImportError:  # pragma: no cover - package-relative fallback
     except ImportError:  # pragma: no cover - standalone fallback
         cns_extensions = None  # type: ignore[assignment]
 
+try:
+    import cns_action_policy
+except ImportError:  # pragma: no cover - package-relative fallback
+    try:
+        from . import cns_action_policy  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover - standalone fallback
+        cns_action_policy = None  # type: ignore[assignment]
+
 
 VALID_MCP_PROFILES: tuple[str, ...] = (
     "readonly",
@@ -346,6 +354,9 @@ _MCP_REFUSAL_ERROR_TYPES: frozenset[str] = frozenset(
         "CrossRepoError",
         "OpenAPIGateDeniedError",
         "OpenAPISecurityError",
+        "ActionPolicyDeniedError",
+        "ActionApprovalRequired",
+        "ActionApprovalError",
         "PermissionError",
     }
 )
@@ -16818,6 +16829,17 @@ class CnsMcpServer:
         arguments = params.get("arguments")
         if arguments is None:
             arguments = {}
+        raw_approval_token: str | None = None
+        if isinstance(arguments, dict) and "_approval_token" in arguments:
+            arguments = dict(arguments)
+            tok_candidate = arguments.pop("_approval_token")
+            if not isinstance(tok_candidate, str) or not tok_candidate.strip():
+                return self._error_tool_result(
+                    "InvalidArgumentsError",
+                    "Argument '_approval_token' must be a non-empty string.",
+                    extra={"tool": clean_name},
+                )
+            raw_approval_token = tok_candidate.strip()
         eff_schema = self._effective_tool_schema(spec)
         repo_param_name = self._repo_override_param_name(spec)
         val_errors = _validate_tool_arguments(eff_schema, arguments)
@@ -16933,6 +16955,99 @@ class CnsMcpServer:
                     "; ".join(val_errors),
                     extra={"tool": clean_name, "errors": val_errors},
                 )
+
+            if cns_action_policy is not None and (
+                cns_action_policy.action_policy_exists(target_server.repo_root)
+                or (
+                    cns_extensions is not None
+                    and hasattr(cns_extensions, "has_action_policy_hooks")
+                    and cns_extensions.has_action_policy_hooks()
+                )
+            ):
+                ap_actor = target_server.caller_identity or target_server.agent
+                ap_target = cns_action_policy.infer_target_resource(handler_args)
+                ap_scope = cns_action_policy.infer_scope_id(handler_args, default="repo_private")
+                try:
+                    ap_decision = cns_action_policy.evaluate_action_policy(
+                        target_server.repo_root,
+                        actor=ap_actor,
+                        profile=target_server.profile,
+                        tool=clean_name,
+                        effect_class=spec.effect_class,
+                        target_resource=ap_target,
+                        scope_id=ap_scope,
+                        args=handler_args,
+                        approval_token=raw_approval_token,
+                        consume_approval=True,
+                    )
+                except cns_action_policy.ActionPolicyError as exc:
+                    return target_server._error_tool_result(
+                        "ActionPolicyDeniedError",
+                        str(exc),
+                        extra={
+                            "tool": clean_name,
+                            "profile": target_server.profile,
+                            "gate_decision": "deny_invalid_policy",
+                        },
+                    )
+                if not ap_decision["allowed"]:
+                    if ap_decision["verdict"] == "ask_human":
+                        if raw_approval_token is not None:
+                            return target_server._error_tool_result(
+                                "ActionApprovalError",
+                                "; ".join(ap_decision["reasons"]) or "Approval token rejected.",
+                                extra={
+                                    "tool": clean_name,
+                                    "profile": target_server.profile,
+                                    "approval_verdict": ap_decision.get("approval_verdict"),
+                                    "request_id": ap_decision.get("approval_request_id") or "",
+                                    "args_sha256": ap_decision["args_sha256"],
+                                    "gate_decision": "ask_human",
+                                },
+                            )
+                        req = cns_action_policy.request_action_approval(
+                            target_server.repo_root,
+                            actor=ap_actor,
+                            profile=target_server.profile,
+                            tool=clean_name,
+                            effect_class=spec.effect_class,
+                            target_resource=ap_target,
+                            scope_id=ap_scope,
+                            args=handler_args,
+                            reason="; ".join(ap_decision["reasons"]),
+                            rule_ids=ap_decision["matched_rules"]["ask"],
+                        )
+                        return target_server._error_tool_result(
+                            "ActionApprovalRequired",
+                            f"Action {clean_name!r} requires single-use human approval (request_id={req['request_id']}).",
+                            extra={
+                                "status": "approval_required",
+                                "tool": clean_name,
+                                "profile": target_server.profile,
+                                "effect_class": ap_decision["effect_class"],
+                                "target_resource": ap_target,
+                                "scope_id": ap_scope,
+                                "request_id": req["request_id"],
+                                "args_sha256": req["args_sha256"],
+                                "matched_rules": ap_decision["matched_rules"]["ask"],
+                                "gate_decision": "ask_human",
+                                "remediation": f"Approve with `cns approve-action {req['request_id']}` and retry with _approval_token.",
+                            },
+                        )
+                    return target_server._error_tool_result(
+                        "ActionPolicyDeniedError",
+                        "; ".join(ap_decision["reasons"]) or f"Action {clean_name!r} denied by action_policy.yaml.",
+                        extra={
+                            "tool": clean_name,
+                            "profile": target_server.profile,
+                            "effect_class": ap_decision["effect_class"],
+                            "target_resource": ap_target,
+                            "scope_id": ap_scope,
+                            "args_sha256": ap_decision["args_sha256"],
+                            "matched_rules": ap_decision["matched_rules"],
+                            "gate_decision": ap_decision["verdict"],
+                        },
+                    )
 
             try:
                 result = target_server._run_silently(lambda: spec.handler(target_server, handler_args))
