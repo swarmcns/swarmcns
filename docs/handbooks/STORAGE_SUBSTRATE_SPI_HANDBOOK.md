@@ -281,7 +281,7 @@ When a mount runs on a non-Git backend such as `sqlite_local`, operations requir
 - [Architecture](../ARCHITECTURE.md) — Core storage ownership, locking, and SPI boundaries
 - [Platform Architecture Map](../PLATFORM_ARCHITECTURE_MAP.md) — Complete module and subsystem inventory
 - [CLI Reference](../CLI_REFERENCE.md) — Full CLI flag and MCP profile tables
-- [Chief of Staff MCP Handbook](CHIEF_OF_STAFF_MCP_HANDBOOK.md) — `87` MCP tools, profiles, and HTTP MCP `allowed_scopes`
+- [Chief of Staff MCP Handbook](CHIEF_OF_STAFF_MCP_HANDBOOK.md) — `90` MCP tools, profiles, and HTTP MCP `allowed_scopes`
 - [Autonomous Project Lifecycle Handbook](AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md) — Autopilot v2, escalation routing, and Policy Studio
 - [Security Model](../../SECURITY.md) — Threat model, `PRIV-06` lattice, and trust boundaries
 - [Verification](../VERIFICATION.md) — `83` Lean 4 modules (`903` theorems) and `14` TLA+ models (`28` paired configs)

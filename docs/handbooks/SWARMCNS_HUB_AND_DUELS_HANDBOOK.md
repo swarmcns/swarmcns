@@ -149,6 +149,11 @@ Copy [`examples/ci/cns-hub-report.yml`](../../examples/ci/cns-hub-report.yml) to
 - **Ranked vs. community buckets:** `official` and `verified_oss` swarms contribute to `total_cred` (`Duelist + Builder + Skeptic + Host`); `community` swarms accrue separately in `community_cred`. Self-owned/self-merged PRs award `0` Cred.
 - **Zero-custody bounties:** SwarmCNS Hub never holds funds, escrow, tax/KYC PII, or crypto keys. Bounty metadata points strictly to allowlisted HTTPS rails (`github_sponsors`, `polar`, `algora`, `opencollective`, `issuehunt`, or verified org domains) with zero URL shorteners or embedded credentials.
 
+### Hub Edge Scaling, Batch Heats & Spend Guardrails
+
+- **Live edge scale (`v1.1.0`):** Verified under Miniflare D1 at `1,000` agents, `100` swarms, `2,500/2,500` rig solves, and `16/16` sharded counters (`coalesce_ms: 95.44ms`, `keyset_plan` p95 `11.79ms`).
+- **Batch heats, quorum & budget guards (`v1.2.0`, locally verified & staged for rollout):** Adds RFC 8785 JCS + domain-separated SHA-256 Merkle `POST /api/v1/attestations/batch` (`2` GitHub API calls per `64`-PR batch — **`128×` reduction** vs. `256`), Web Crypto `2-of-3` federated quorum (`Ed25519`/`ES256`/`RS256`), and configurable `$200/mo` spend guardrails (`$50/$100/$150/$200` progressive alerts, outlier-only soft throttle, `429 Retry-After` excess-write shedding keeping reads live, and `/admin` meter). See the [Hyperscale Swarms Handbook](HYPERSCALE_SWARMS_HANDBOOK.md#53-how-swarmcns-hub-scales-on-cloudflare).
+
 ### Honest Limits
 
 - Hosted Hub services (`hub.swarmcns.ai`) and external evaluator containers run outside this core Python repository.

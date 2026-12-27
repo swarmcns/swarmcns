@@ -2,7 +2,7 @@
 
 Visual walkthrough of the zero-CDN, 14-language local **SwarmCNS™ Dashboard** (`cns ui` / `epic.py site serve`). *All screenshots below come from the bundled synthetic **Demo Project** ([`examples/showcase-demo/`](../examples/showcase-demo/) — 16 epics, 152 cards, 38 decisions, and 353 Knowledge Graph nodes across 947 edges). Nothing in `examples/` is ever copied into your repo.*
 
-- **14-Language Localization & Full RTL:** Switch the Dashboard between English, Spanish, French, German, Portuguese, Japanese, Simplified & Traditional Chinese, Arabic (RTL), Korean, Hindi, Italian, Dutch, and Hebrew (RTL) (`2,944` UI keys × `14` locales) from **Settings** across writable, read-only, and offline static builds — including localized `<cns-progress-map>` public embed widgets.
+- **14-Language Localization & Full RTL:** Switch the Dashboard between English, Spanish, French, German, Portuguese, Japanese, Simplified & Traditional Chinese, Arabic (RTL), Korean, Hindi, Italian, Dutch, and Hebrew (RTL) (`3,168` UI keys × `14` locales) from **Settings** across writable, read-only, and offline static builds — including localized `<cns-progress-map>` public embed widgets.
 - **Multi-Monitor Pop-Out & Dock-Back Tabs:** Click **`↗ Pop Out`** beside **Collapse All** to float any active tab (including **Modules**) into its own slim window with **`↙ Dock Back`** and live cross-window synchronization for themes, languages, and card or board updates.
 
 Launch the full interactive showcase locally in one command (see **[Demo Project & Collision Lab Handbook](handbooks/DEMO_AND_COLLISION_LAB_HANDBOOK.md)**):
@@ -28,7 +28,7 @@ python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766
 11. [Opt-In Autopilot v2 & Kill Switch](#opt-in-autopilot-v2--kill-switch)
 12. [Human Inbox & Message Reader Tray](#human-inbox--message-reader-tray)
 13. [Team Governance, Supply-Chain Trust & Hardware/Budget Caps](#team-governance-supply-chain-trust--hardwarebudget-caps)
-14. [Settings, Stream Governance, Upstream Drift Radar & Optional Model Routing (`cns models`)](#settings-stream-governance-upstream-drift-radar--optional-model-routing-cns-models)
+14. [Settings, Runtime & Scale, Stream Governance, Upstream Drift Radar & Optional Model Routing (`cns models`)](#settings-runtime--scale-stream-governance-upstream-drift-radar--optional-model-routing-cns-models)
 15. [Instant `⌘K` / `Ctrl+K` Command Palette](#instant-k--ctrlk-command-palette)
 16. [Live Multi-Swarm Metaswarm Negotiation](#live-multi-swarm-metaswarm-negotiation)
 
@@ -36,7 +36,7 @@ python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766
 
 ## Overview & 3-Mode Live Progress Map
 
-Overview displays the 3-mode Live Progress Map, active-epic KPIs, the Next-Batch summary strip, a compact **Storage Substrate** strip (`git_plain`, `companion_git`, `sqlite_local`, or `swarmcns.plugins` mount status and tri-state coverage badge), and a compact **Upstream Drift Radar** card summarizing opt-in upstream watches (`Clean`, `Actionable`, or `Disabled (Opt-In)` with a quick **Configure Radar** link into Settings). Single-pass snapshot indexing, a private `0o600` warm-start disk cache (`.cns-local/dashboard_snapshot_cache.json`), non-blocking startup pre-warm, and `ETag`/`304` tab caching keep loads fast on large multi-epic repositories; the **FinOps** tab adds an **`All` / `7d` / `30d`** date-window selector, a **`billing_mode` toggle (`API Equiv` / `Subscription`)** synchronized with Settings (`finops.billing_mode`), and a compact **Unattributed Breakdown** strip (multi-card swarm coordination, swarm workers, non-card chats, and unverified/in-progress cards alongside the last import timestamp).
+Overview displays the refreshed `v2.12.0` 3-mode **Live Progress Map** (Subway Map, Completion Grid, and Gantt Timeline across Status & Agent modes with dual-wave live pulsing, active-epic first-load defaults, single-click Open Epics, and click-to-focus zoom with Back/Zoom Out), active-epic KPIs, the Next-Batch summary strip, an **Exception-First Triage Strip** and **Collective Frontier & Merge-Train Live Strip** on indexed Tier-1+ repos, a compact **Storage Substrate** strip (`git_plain`, `git_indexed`, `federated_refs`, `companion_git`, `sqlite_local`, or `swarmcns.plugins` mount status and tri-state coverage badge), and a compact **Upstream Drift Radar** card summarizing opt-in upstream watches (`Clean`, `Actionable`, or `Disabled (Opt-In)` with a quick **Configure Radar** link into Settings). On Tier-2 `federated_refs` repositories, Overview also displays the **Multi-Pod Fleet Heatmap** (side-by-side color-coded pod cards with load bars, sync-lag badges, `reftable`/`files` mirror indicators, and scoped controls — strictly hidden on Tier 0/1 repos). Single-pass snapshot indexing, a private `0o600` warm-start disk cache (`.cns-local/dashboard_snapshot_cache.json`), non-blocking startup pre-warm, and `ETag`/`304` tab caching keep loads fast on large multi-epic repositories; the **FinOps** tab adds an **`All` / `7d` / `30d`** date-window selector, a **`billing_mode` toggle (`API Equiv` / `Subscription`)** synchronized with Settings (`finops.billing_mode`), and a compact **Unattributed Breakdown** strip (multi-card swarm coordination, swarm workers, non-card chats, and unverified/in-progress cards alongside the last import timestamp).
 
 ![SwarmCNS Dashboard Overview — Dark Mode](images/dashboard-overview.png)
 
@@ -70,6 +70,8 @@ Overview displays the 3-mode Live Progress Map, active-epic KPIs, the Next-Batch
 ---
 
 ## Kanban Board & Universal Card Actions
+
+On large indexed repositories (`git_indexed` / `federated_refs`), Kanban automatically enables **Virtualized Kanban** rendering and **3-level Hierarchy Zoom** alongside a **Paced Digest & 200-row Ring Buffer** on Board & Swarms so hundreds of active cards remain responsive without DOM bloat.
 
 ![SwarmCNS Dashboard Kanban](images/dashboard-kanban.png)
 
@@ -118,7 +120,7 @@ Open **Graphs → Hebbian Memory** (live server only, backed by read-only privac
 - **Distinct Lenses, Edge Limit & Relation Filters:** Switch between **Semantic + Cross-Epic** (reserving space for cross-epic semantic links), **Hot Trails** (live agent recall prioritized over backfill seeds with an **All reinforced | Live only** switch), and **Full + Code Overlap**. Tune density with the **Edge limit** selector (`250`, `500`, `1000`, `2000`, or `All`), toggle 5 relation filter pills, and read disambiguated `E062/S1-01` labels everywhere.
 - **Pop-Open Key / Legend, Theme Parity & Macro Controls:** Click **Key / Legend** (closed by default so it never covers the canvas) for a mode-aware visual key explaining Macro super-nodes, highway lanes, and Detail shapes/rings. **Cross-epic only** and **Edge limit** now apply cleanly in Macro View with deterministic collision separation and crisp `light-dark()` color resolution across System, Dark, and Light themes.
 - **3 Operator Insights Panels & Accessibility:** Scan **Load-Bearing Decisions & Specs**, **Cross-Epic Code Hotspots** (click to highlight touching cards), and **Live Agent Recall vs Backfill** right in the sidebar. Enter a non-mutating recall query (`?reinforce=0`), navigate nodes with keyboard shortcuts (`[`/`]`/Arrows, `Enter`, `Backspace`, `0/+/-/Escape`) and live ARIA announcements, and export cleanly to PNG.
-- **Sub-500ms Progressive Loading & Worktree Races Panel:** Live `cns ui` serves a lightweight App Shell with immutable asset caching and a compact `/api/overview.json` bootstrap payload while hydrating secondary tabs in the background with localized loading skeletons. Open **Worktrees** on Overview or Board to inspect active and recent races, disjoint port ranges (`port_base-port_end`), read-only badges, and verification statuses (`GET /api/worktrees/races`, localized across all 14 languages).
+- **Sub-500ms Progressive Loading, Macro-to-Micro Zoom & Worktree Races Panel:** Live `cns ui` serves a lightweight App Shell with immutable asset caching and a compact `/api/overview.json` bootstrap payload while hydrating secondary tabs in the background with localized loading skeletons. On indexed Tier-1+ repos, the HiDPI Canvas supports smooth **Macro-to-Micro Zoom**. Open **Worktrees** on Overview or Board to inspect active and recent races, disjoint port ranges (`port_base-port_end`), read-only badges, and verification statuses (`GET /api/worktrees/races`, localized across all 14 languages).
 
 [↑ Back to Top](#table-of-contents)
 
@@ -188,9 +190,9 @@ From **Identity & Team Governance**, the Team Leader can issue 10-minute single-
 
 ---
 
-## Settings, Stream Governance, Upstream Drift Radar & Optional Model Routing (`cns models`)
+## Settings, Runtime & Scale, Stream Governance, Upstream Drift Radar & Optional Model Routing (`cns models`)
 
-Use SwarmCNS's built-in `$0` offline local mode, or configure optional per-task routing across Ollama, LM Studio (with 1-click model detection), OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, xAI / Grok, Groq, Mistral, or a Custom OpenAI-Compatible endpoint (`12` presets) using environment variable names only — never raw API keys ([Model Routing & API Keys Handbook](handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md) · [User Guide](USER_GUIDE.md)). Manage per-stream prefixes (`card_id_prefix`) and Quality Checks (`skeptic_policy`) in **Settings → Streams**, and inspect or operate opt-in dependency/protocol watches in **Settings → Upstream Drift Radar** (**Refresh Status**, **Run Dry-Run Check**, and 1-click **Acknowledge** across all `14` RTL-safe UI locales and `2,765` keys; see [Upstream Drift Radar Handbook](handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)).
+Use SwarmCNS's built-in `$0` offline local mode, or configure optional per-task routing across Ollama, LM Studio (with 1-click model detection), OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, xAI / Grok, Groq, Mistral, or a Custom OpenAI-Compatible endpoint (`12` presets) using environment variable names only — never raw API keys ([Model Routing & API Keys Handbook](handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md) · [User Guide](USER_GUIDE.md)). Configure progressive scaling in **Settings → General → Runtime & Scale** (selecting `git_plain`, `git_indexed`, or `federated_refs` storage mode and `strict` / `batch` / `checkpoint` `fsync_mode` tuning; see [Hyperscale Swarms Handbook](handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)). Manage per-stream prefixes (`card_id_prefix`) and Quality Checks (`skeptic_policy`) in **Settings → Streams**, and inspect or operate opt-in dependency/protocol watches in **Settings → Upstream Drift Radar** (**Refresh Status**, **Run Dry-Run Check**, and 1-click **Acknowledge** across all `14` RTL-safe UI locales and `3,168` keys; see [Upstream Drift Radar Handbook](handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)).
 
 ![SwarmCNS Dashboard Settings and Model Configuration](images/dashboard-settings.png)
 

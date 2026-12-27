@@ -71,9 +71,16 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
-## Unreleased — Hyperscale Core Verification (`cns sim-scale` `$0.00` Receipt)
+## v2.12.0 verification (Hyperscale Core Tiers 0–2, Multi-Pod E2E, Shared Cortex, Speculative Merge Train, 100 Lean 4 / 18 TLA+, Live Progress Map UX & Wave 4b UI Reconciliation)
 
-Generated `2026-12-27T06:56:15Z` (seed `42`, cost **`$0.00`**, zero LLM calls, zero network/TCP binds, total wall time **`49.85s`**, verdict **`PASS`**):
+Verified 2026-12-27 on macOS (`Python 3.9–3.12`, Colima Docker `29.5.2` / `git 2.47.3`) across all Hyperscale Core, Multi-Pod, Admin/Map UX, and companion Hub/Evaluator verification gates:
+
+- **Formal Verification & Static Ratchets:**
+  - **Lean 4 (`lake --dir formal/lean build`, Lean 4 v4.37.1):** **PASS** (`205/205` jobs; **`100` Lean 4 modules**, **`834` public / `194` private / `1,028` total theorems**, `0 sorry`, `0 axiom`, zero Mathlib); `scripts/export_cns_tables_to_lean.py --check` **PASS** (`0` drift; gates `#96–#100` wired to live callers).
+  - **TLA+ / TLC (`scripts/run_tlc.py --jar /tmp/tla2tools.jar --workers auto`):** **PASS** (**`38/38` runner-verified configs**: `18` Fixed PASS + `18` Buggy FAIL + `2` `*_IndInv.cfg` inductive-step PASS; sound liveness without `SYMMETRY` on `CnsPriorityBoardRollover.tla`).
+  - **Static AST, Privacy, Brand & 14-Locale i18n Ratchets:** `scripts/check_cns_invariants.py` **PASS** (`0` violations across AST, lock-order, HTTP-gate, privacy, brand-token, **`3,168` UI keys × `14` locales + RTL**, and front-door checks); `node --check framework/site_assets/app.js` **PASS**.
+- **`$0.00` Three-Tier Scale Simulation (`cns sim-scale --tier all --chaos --seed 42`):**
+  - Generated `2026-12-27T06:56:15Z` (seed `42`, cost **`$0.00`**, zero LLM calls, zero network/TCP binds, total wall time **`49.85s`**, verdict **`PASS`**):
 
 | Plane | Verdict | Agents | Wall (s) | Target (s) | Key Metrics |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -98,7 +105,13 @@ Generated `2026-12-27T06:56:15Z` (seed `42`, cost **`$0.00`**, zero LLM calls, z
 | `1,000` | `1,055` | `0.0509` | `1.128` | `0.054` | `82` | `0` |
 | `10,000` | `10,504` | `0.4804` | `12.122` | `0.053` | `87` | `0` |
 
-**Formal Inventory Snapshot:** `100` Lean 4 modules (`834` public / `194` private / `1,028` total theorems, `0 sorry`, `0 axiom`), `18` TLA+ models (`36` paired Fixed+Buggy configs + `2` `*_IndInv.cfg` inductive-step configs = `38` runner-verified configs; `39` `.cfg` files incl. standalone `CnsAmbientConflictArbiter.cfg`).
+**Multi-Pod Container E2E, Companion Edge Scale & Wave 4b Real-Browser UI Reconciliation:**
+
+- **3-Container Multi-Pod Docker E2E (`pod-alpha`, `pod-beta`, `pod-gamma`, `git version 2.47.3`):** **PASS** — `init_pod_mirror(..., prefer_reftable=True)` (`ref_format: "reftable"`, `loose_ref_count: 0`, `commit_graph_ok: true`, `midx_ok: true`), cross-container `GitRefLeaseProvider` CAS fencing (`fencing_token: 1 -> 2`), cross-pod Shared Cortex sync (`0.768s` lag, `race:2` auto-superseded, `cortex_priv_leak: false`), `GitRefBoardTransport` (`board_priv_leak: false`), tiered `Squad -> Area -> main` merge train (`O(log B)` bisect), and fleet registry (`3` pods, `355` agents).
+- **Companion Hub & Evaluator (`v1.2.0`, locally verified; `v1.1.0` LIVE):** `swarmcns/swarmcns-hub` (`npm run lint:invariants` `45` files `0` violations, `npm run typecheck` `0` errors, **`144/144`** Miniflare D1+R2 tests PASS, `wrangler deploy --dry-run` PASS across `production`/`staging`/`preview`, `64`-PR Merkle batch ingest `245.7ms` using `2` GitHub API calls vs. `256` = **`128×` reduction**, `2-of-3` federated quorum `10` promotions / `5` conflicts, `$200/mo` spend ceiling & `/admin` meter); `swarmcns/hub-evaluator` (**`101/101`** pytest PASS).
+- **Wave 4b Real-Browser UI Reconciliation (Demo Project + Tier-2 Multi-Pod synthetic fixture):** **PASS** — Live Progress Map (Subway, Grid, Gantt, Status & Agent modes, single-click Open Epics, click-to-focus zoom, dual-wave pulsing), Hyperscale UX (Exception-First Triage Strip, Virtualized Kanban, Multi-Pod Fleet Heatmap hidden on Tier 0/1 and rendered on Tier 2), and Settings → General → Runtime & Scale (`fsync_mode` = `strict`/`batch`/`checkpoint`, `storage_mode` incl. `federated_refs`); **`0` JS console errors**, **`0` HTTP 4xx/5xx**, **Auto-Refresh 6s stability PASS**, **Light / Dark / Arabic RTL (`<html dir="rtl" lang="ar">`) / Mobile `390×844` PASS**.
+- **Cold Cross-Model `@verifier`:** Core Wave 2 (`5592320e`), Core Wave 3 (`4107bfba`), Hub `v1.2.0` (`383d47a`), and Evaluator `v1.2.0` (`124973dd`) — **`VERDICT: PASS (P0: 0 | P1: 0 | P2: 0)`**.
+- **Formal Inventory Snapshot:** `100` Lean 4 modules (`834` public / `194` private / `1,028` total theorems, `0 sorry`, `0 axiom`), `18` TLA+ models (`36` paired Fixed+Buggy configs + `2` `*_IndInv.cfg` inductive-step configs = `38` runner-verified configs; `39` `.cfg` files incl. standalone `CnsAmbientConflictArbiter.cfg`).
 
 ---
 

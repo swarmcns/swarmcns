@@ -246,9 +246,9 @@ Never transcribe a policy table into Lean by hand. Instead, follow a four-step p
 3. **Prove invariants with `decide`:** Finite `inductive` enums (`deriving DecidableEq, Repr, BEq`) let Lean's kernel check every case exhaustively with zero hand-written proof scripts.
 4. **Gate CI on `--check` + `lake build`:** Any edit to a Python policy gate without regenerating and recompiling Lean fails `--check` immediately.
 
-#### Current Verification Scale (`95` Lean 4 Modules / `795` Public Theorems)
+#### Current Verification Scale (`100` Lean 4 Modules / `834` Public Theorems)
 
-SwarmCNS currently verifies **`795` public machine-checked theorems** (`180` private, `975` total theorems, `0 sorry`, `0 axiom`, zero Mathlib; `lake --dir formal/lean build` compiles cleanly) across **`95` Lean 4 modules** in `formal/lean/CnsFormal/` (see the complete 95-module catalog in [Verification Record — Formal Inventory](../VERIFICATION.md#formal-proof--benchmark-inventory)). The modules below illustrate the auto-export pattern:
+SwarmCNS currently verifies **`834` public machine-checked theorems** (`194` private, `1,028` total theorems, `0 sorry`, `0 axiom`, zero Mathlib; `lake --dir formal/lean build` compiles cleanly) across **`100` Lean 4 modules** in `formal/lean/CnsFormal/` (see the complete 100-module catalog in [Verification Record — Formal Inventory](../VERIFICATION.md#formal-proof--benchmark-inventory)). The modules below illustrate the auto-export pattern:
 
 | Module | Public Theorems | Finite Space | Python Source / Scope | Key Invariants Proven |
 | :--- | :--- | :--- | :--- | :--- |
@@ -288,9 +288,9 @@ Unit tests rarely hit the exact 2-microsecond interleaving where Thread A reads 
 1. **Honest Lock Granularity (`Models:` header):** Declare `\* Models: <repo-relative source files>` at the top of every `.tla` module, and split actions at the *real* lock boundaries in your code. In [`formal/tla/CnsClaimReorder.tla`](../../formal/tla/CnsClaimReorder.tla), claiming a card releases `epic_lock` before acquiring `board_lock`—the model reflects that two-phase boundary explicitly instead of pretending the whole operation is atomic.
 2. **Mandatory Negative `*_Buggy*.cfg` Counterexample:** Every passing `*_Fixed.cfg` spec **must** be paired with at least one `*_Buggy*.cfg` configuration that flips a race toggle (for example, `AllowBuggyRace = TRUE`) and **fails TLC by violating a real invariant**. If the buggy config passes, your invariant or model is vacuous.
 
-#### Current SwarmCNS TLA+ Coverage (`15` Models / `30` Paired Configs)
+#### Current SwarmCNS TLA+ Coverage (`18` Models / `38` Runner-Verified Configs)
 
-Alongside the four foundational models below, SwarmCNS verifies `CnsWorktreeRewind.tla`, `CnsAutopilotKillSwitch.tla`, `CnsStaleLockRace.tla`, `CnsAutopilotSelfHealLoop.tla`, `CnsPolicyEpochDecisionBlock.tla`, `CnsRemoteCasLease.tla`, `CnsSwarmAutopilotBridge.tla`, `CnsAmbientConflictArbiter.tla`, `CnsChainFollowOnLifecycle.tla`, `CnsMultiMountLeaseFencing.tla`, and `CnsHubCredLedger.tla` (`30/30` paired Fixed+Buggy configs PASS; see the full TLA+ inventory in [Verification Record — Formal Inventory](../VERIFICATION.md#formal-proof--benchmark-inventory)):
+Alongside the four foundational models below, SwarmCNS verifies `CnsWorktreeRewind.tla`, `CnsAutopilotKillSwitch.tla`, `CnsStaleLockRace.tla`, `CnsAutopilotSelfHealLoop.tla`, `CnsPolicyEpochDecisionBlock.tla`, `CnsRemoteCasLease.tla` (incl. `*_IndInv.cfg`), `CnsSwarmAutopilotBridge.tla`, `CnsAmbientConflictArbiter.tla`, `CnsChainFollowOnLifecycle.tla`, `CnsMultiMountLeaseFencing.tla`, `CnsHubCredLedger.tla`, `CnsPriorityBoardRollover.tla` (incl. `*_IndInv.cfg`), `CnsMergeTrainBisect.tla`, and `CnsShardedCounterCoalesce.tla` (`38/38` runner-verified configs PASS: `18` Fixed + `18` Buggy + `2` `*_IndInv.cfg`; see the full TLA+ inventory in [Verification Record — Formal Inventory](../VERIFICATION.md#formal-proof--benchmark-inventory)):
 
 | Model | `Models:` Source Files | `*_Fixed.cfg` Result | `*_Buggy.cfg` Counterexample |
 | :--- | :--- | :--- | :--- |

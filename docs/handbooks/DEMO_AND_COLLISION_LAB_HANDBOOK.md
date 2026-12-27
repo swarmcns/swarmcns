@@ -1,6 +1,6 @@
 # Demo Project, Collision Lab, and Advanced Test Lab Handbook: Explore and Stress-Test SwarmCNS™
 
-Explore SwarmCNS on a realistic 16-epic project, stress-test its anti-collision locks with concurrent OS processes and live AI chats, and verify Autopilot safety profiles, Dialectical Panels, and verified 20–50 local OS-process chaos scaling in a disposable repo—without touching any of your own repositories. This hands-on handbook guides first-time users, team leads, and platform engineers through the **16-Epic Demo Project**, the **Multi-Agent Collision Lab**, and the **Advanced Test Lab**. *(Note: Core 100→10,000-agent sharding/CQRS is on the roadmap; SwarmCNS Hub `v1.1.0` separately carries a live 1,000-agent Miniflare D1 edge benchmark.)*
+Explore SwarmCNS on a realistic 16-epic project, stress-test its anti-collision locks with concurrent OS processes and live AI chats, and verify Autopilot safety profiles, Dialectical Panels, and verified 20–50 local OS-process chaos scaling in a disposable repo—without touching any of your own repositories. This hands-on handbook guides first-time users, team leads, and platform engineers through the **16-Epic Demo Project**, the **Multi-Agent Collision Lab**, and the **Advanced Test Lab**. *(For progressive 1 → 10,000+ agent scaling and `$0.00` `cns sim-scale` Tier A/B/C benchmarks, see the [Hyperscale Swarms Handbook](HYPERSCALE_SWARMS_HANDBOOK.md).)*
 
 *(Nothing under `examples/` is ever copied into consumer repositories by [`scripts/install.py`](../../scripts/install.py).)*
 
@@ -23,7 +23,7 @@ SwarmCNS ships three self-contained playgrounds inside its repository:
 
 - **The 16-Epic Demo Project** ([`examples/showcase-demo/`](../../examples/showcase-demo/README.md)): A 100% synthetic, multi-stream project containing **16 epics**, **152 cards**, **38 append-only decisions**, **4 streams**, and **353 Knowledge Graph nodes across 947 edges**.
 - **The Multi-Agent Collision Lab** ([`examples/collision-lab/`](../../examples/collision-lab/README.md)): A generator that creates a fresh, disposable Git repository with standard shipped agent instructions, a small Python codebase, a 7-card epic, and automated multi-process race harnesses.
-- **The Advanced Test Lab** ([`examples/advanced-test-lab/`](../../examples/advanced-test-lab/README.md)): A clean-room verification lab that runs **7+1 Autopilot and Orchestration suites** in under 60 seconds at `$0` (plus hard-capped `--mode live` bake-offs) alongside a **20–50 Local OS-Process Scale Simulation & Chaos Harness** (`scale_sim.py`). *(Core 100→10,000-agent sharding/CQRS is planned on the roadmap; SwarmCNS Hub `v1.1.0` is live with a verified 1,000-agent Miniflare D1 edge benchmark.)*
+- **The Advanced Test Lab** ([`examples/advanced-test-lab/`](../../examples/advanced-test-lab/README.md)): A clean-room verification lab that runs **7+1 Autopilot and Orchestration suites** in under 60 seconds at `$0` (plus hard-capped `--mode live` bake-offs) alongside a **20–50 Local OS-Process Scale Simulation & Chaos Harness** (`scale_sim.py`). *(For 100 → 1,000 → 10,000+ agent scaling via `git_indexed` / `federated_refs` and `$0.00` `cns sim-scale`, see the [Hyperscale Swarms Handbook](HYPERSCALE_SWARMS_HANDBOOK.md).)*
 
 ### What Problem It Solves
 
@@ -316,7 +316,7 @@ Because `/tmp/eos-collision-lab` lives in a throwaway directory outside your rea
 4. **Plane 4 — `.cns-board/` Message & Presence Storm:** Verifies high-throughput board writes, rollover archiving, and monotonic `ack` with `0` lost or corrupted messages.
 5. **Plane 5 — Seeded Chaos Fault Injection (`--chaos`):** Tests secret-redacted `cns diff` in dirty linked worktrees, `cns rewind` Negative Memory recovery, stale `.git/index.lock` detection, and final `epic.py validate --strict` integrity.
 
-Verified invariants across 20-process and 50-process `--chaos` runs: **`0` double-claims, `0` corrupted cards, and `0` lost `.cns-board/` messages**. *(Core 100→10,000-agent sharding/CQRS scaling is planned on the roadmap and not yet benchmarked. Separately, **SwarmCNS Hub `v1.1.0`** at [hub.swarmcns.ai](https://hub.swarmcns.ai) is live with a verified 1,000-agent Miniflare D1 edge benchmark, and Hub `v1.2.0` carries local 64-PR batched-heat and 2-of-3 federated quorum receipts.)*
+Verified invariants across 20-process and 50-process `--chaos` runs: **`0` double-claims, `0` corrupted cards, and `0` lost `.cns-board/` messages**. *(For **100 → 1,000 → 10,000+** progressive scaling — Tier-1 `git_indexed` 3-DB WAL, Tier-2 `federated_refs` multi-pod bare mirrors, `$0.00` `cns sim-scale`, and 3-container Git `2.47.3` `reftable` Docker E2E — see the [Hyperscale Swarms Handbook](HYPERSCALE_SWARMS_HANDBOOK.md). Separately, **SwarmCNS Hub `v1.1.0`** at [hub.swarmcns.ai](https://hub.swarmcns.ai) is live with a verified 1,000-agent Miniflare D1 edge benchmark, and Hub `v1.2.0` carries local 64-PR batched-heat, 2-of-3 federated quorum, and `$200/mo` spend-guard receipts.)*
 
 ### Collision Lab Repository Anatomy
 
