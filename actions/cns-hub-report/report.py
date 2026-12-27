@@ -13,9 +13,11 @@ import argparse
 import base64
 import gzip
 import hashlib
+import hmac
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import stat
@@ -49,6 +51,15 @@ PROOF_JSON_LEGACY = "eos-proof-packet.json"
 EVAL_JSON_NAME = "cns-hub-eval.json"
 ATTESTATION_FILENAME = "cns-hub-attestation.json"
 ENVELOPE_GZIP_FILENAME = "cns-hub-attestation.json.gz"
+BATCH_ATTESTATION_FILENAME = "cns-hub-batch-attestation.json"
+BATCH_ENVELOPE_GZIP_FILENAME = "cns-hub-batch-attestation.json.gz"
+BATCH_HEAT_SCHEMA_VERSION = 1
+BATCH_HEAT_KIND = "batch_heat_attestation"
+MIN_HEAT_BATCH_SIZE = 1
+MAX_HEAT_BATCH_SIZE = 64
+BATCH_LEAF_DOMAIN_PREFIX = b"\x00"
+BATCH_NODE_DOMAIN_PREFIX = b"\x01"
+VALID_EVAL_MODES: frozenset[str] = frozenset({"fast_gate", "full_bracket"})
 
 DEFAULT_PROTECTED_PREFIXES: tuple[str, ...] = (
     ".github/",
@@ -106,6 +117,37 @@ VALID_LEAN_AUDIT_FLAGS: tuple[str, ...] = (
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_BATCH_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_BATCH_SWARM_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?$")
+_BATCH_ENTRY_KEYS: tuple[str, ...] = (
+    "pr_number",
+    "commit_sha",
+    "author_github_id",
+    "submission_id",
+    "eval_sha256",
+    "metric_value",
+    "passed",
+    "weight_class",
+    "eval_mode",
+    "replay_sha256",
+)
+_BATCH_REQUIRED_ENVELOPE_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "kind",
+        "swarm_slug",
+        "heat_id",
+        "epoch_pack_id",
+        "merkle_root",
+        "manifest_sha256",
+        "entry_count",
+        "entries",
+        "proofs",
+    }
+)
+_BATCH_PROOF_KEYS: frozenset[str] = frozenset(
+    {"index", "pr_number", "commit_sha", "submission_id", "leaf_hash", "proof"}
+)
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _BIDI_TAG_RE = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
 _CTRL_INLINE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -727,7 +769,518 @@ def project_eval_payload_v1(raw_eval: Mapping[str, Any] | None) -> dict[str, Any
 
     tel_trust = strip_bidi_and_control(str(raw_eval.get("telemetry_trust") or "none"))
     out["telemetry_trust"] = tel_trust if tel_trust in VALID_TELEMETRY_TRUST else "none"
+
+    if "eval_mode" in raw_eval and raw_eval.get("eval_mode") is not None:
+        raw_mode = raw_eval.get("eval_mode")
+        if not isinstance(raw_mode, str):
+            raise ReporterError("eval.eval_mode must be a string.", code="invalid_eval_payload")
+        eval_mode = strip_bidi_and_control(raw_mode).lower()
+        if eval_mode not in VALID_EVAL_MODES:
+            raise ReporterError(f"Unsupported eval_mode: {eval_mode!r}", code="invalid_eval_payload")
+        out["eval_mode"] = eval_mode
+
+    if "ranked_eligible" in raw_eval and raw_eval.get("ranked_eligible") is not None:
+        raw_ranked = raw_eval.get("ranked_eligible")
+        if not isinstance(raw_ranked, bool):
+            raise ReporterError("eval.ranked_eligible must be a boolean.", code="invalid_eval_payload")
+        out["ranked_eligible"] = raw_ranked
+
     return out
+
+
+def assert_ranked_attestation_eligible(payload: Mapping[str, Any]) -> None:
+    """Fail closed if a payload marks itself as ``fast_gate`` or ``ranked_eligible=False``."""
+    if not isinstance(payload, Mapping):
+        return
+    candidates: list[tuple[str, Mapping[str, Any]]] = [("top-level", payload)]
+    eval_obj = payload.get("eval")
+    if isinstance(eval_obj, Mapping):
+        candidates.append(("eval", eval_obj))
+    for scope, obj in candidates:
+        raw_mode = obj.get("eval_mode")
+        if isinstance(raw_mode, str) and strip_bidi_and_control(raw_mode).lower() == "fast_gate":
+            raise ReporterError(
+                f"Refusing ranked attestation for {scope} eval_mode='fast_gate'.",
+                code="fast_gate_not_ranked_eligible",
+            )
+        if obj.get("ranked_eligible") is False:
+            raise ReporterError(
+                f"Refusing ranked attestation when {scope} ranked_eligible is false.",
+                code="fast_gate_not_ranked_eligible",
+            )
+
+
+_BATCH_MAX_SAFE_INTEGER = (1 << 53) - 1
+
+
+def _format_es_number(value: float) -> str:
+    """Format a finite IEEE-754 float identically to ES2015 Number::toString / RFC 8785."""
+    if not math.isfinite(value):
+        raise ReporterError("Non-finite float in canonical JSON.", code="invalid_batch_manifest")
+    if value == 0.0:
+        return "0"
+    sign = "-" if value < 0 else ""
+    abs_val = abs(value)
+
+    text = repr(abs_val)
+    if "e" in text or "E" in text:
+        mantissa, exp_part = text.lower().split("e", 1)
+        exp_int = int(exp_part)
+    else:
+        mantissa = text
+        exp_int = 0
+
+    if "." in mantissa:
+        int_part, frac_part = mantissa.split(".", 1)
+        digits = int_part + frac_part
+        frac_len = len(frac_part)
+    else:
+        digits = mantissa
+        frac_len = 0
+
+    digits = digits.lstrip("0")
+    if not digits:
+        return "0"
+    scale = exp_int - frac_len
+    trimmed = digits.rstrip("0")
+    scale += len(digits) - len(trimmed)
+    digits = trimmed
+    k = len(digits)
+    n = scale + k
+
+    if k <= n <= 21:
+        return f"{sign}{digits}{'0' * (n - k)}"
+    if 0 < n <= 21:
+        return f"{sign}{digits[:n]}.{digits[n:]}"
+    if -6 < n <= 0:
+        return f"{sign}0.{'0' * (-n)}{digits}"
+    exp = n - 1
+    exp_sign = "+" if exp >= 0 else "-"
+    if k == 1:
+        return f"{sign}{digits}e{exp_sign}{abs(exp)}"
+    return f"{sign}{digits[0]}.{digits[1:]}e{exp_sign}{abs(exp)}"
+
+
+def _format_canonical_json(obj: Any) -> str:
+    if obj is None:
+        return "null"
+    if isinstance(obj, bool):
+        return "true" if obj else "false"
+    if isinstance(obj, int):
+        if abs(obj) > _BATCH_MAX_SAFE_INTEGER:
+            try:
+                fval = float(obj)
+            except OverflowError as exc:
+                raise ReporterError("Integer exceeds IEEE-754 finite range in canonical JSON.", code="invalid_batch_manifest") from exc
+            return _format_es_number(fval)
+        return str(obj)
+    if isinstance(obj, float):
+        return _format_es_number(obj)
+    if isinstance(obj, str):
+        return json.dumps(obj, ensure_ascii=True)
+    if isinstance(obj, (list, tuple)):
+        return "[" + ",".join(_format_canonical_json(item) for item in obj) + "]"
+    if isinstance(obj, Mapping):
+        items = sorted(((str(k), v) for k, v in obj.items()), key=lambda kv: kv[0])
+        return "{" + ",".join(f"{json.dumps(k, ensure_ascii=True)}:{_format_canonical_json(v)}" for k, v in items) + "}"
+    raise ReporterError(f"Unsupported value type in canonical JSON: {type(obj).__name__}", code="invalid_batch_manifest")
+
+
+def _batch_canonical_json_bytes(obj: Any) -> bytes:
+    """Serialize ``obj`` deterministically as compact ASCII JSON bytes with RFC 8785 floats."""
+    return _format_canonical_json(obj).encode("utf-8")
+
+
+def _batch_require_positive_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ReporterError(f"{field_name} must be a positive integer.", code="invalid_batch_manifest")
+    return int(value)
+
+
+def _batch_require_hex(value: Any, field_name: str, pattern: re.Pattern[str], length: int) -> str:
+    if not isinstance(value, str):
+        raise ReporterError(
+            f"{field_name} must be a {length}-char lowercase hex string.",
+            code="invalid_batch_manifest",
+        )
+    norm = value.strip().lower()
+    if not pattern.fullmatch(norm):
+        raise ReporterError(
+            f"{field_name} must be a {length}-char lowercase hex string.",
+            code="invalid_batch_manifest",
+        )
+    return norm
+
+
+def _batch_require_token(value: Any, field_name: str, max_len: int = 128) -> str:
+    if not isinstance(value, str):
+        raise ReporterError(f"{field_name} must be a non-empty string.", code="invalid_batch_manifest")
+    norm = value.strip()
+    if not norm or len(norm) > max_len or not _BATCH_SAFE_TOKEN_RE.fullmatch(norm):
+        raise ReporterError(
+            f"{field_name} contains invalid characters or exceeds {max_len} chars.",
+            code="invalid_batch_manifest",
+        )
+    return norm
+
+
+def _batch_require_swarm_slug(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ReporterError("swarm_slug must be a non-empty string.", code="invalid_batch_manifest")
+    norm = value.strip()
+    if not norm or len(norm) > 128 or ".." in norm or not _BATCH_SWARM_SLUG_RE.fullmatch(norm):
+        raise ReporterError(
+            "swarm_slug must match owner/repo without '..' or invalid characters.",
+            code="invalid_batch_manifest",
+        )
+    return norm
+
+
+def _batch_require_finite_metric(value: Any) -> int | float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ReporterError("metric_value must be a finite int or float.", code="invalid_batch_manifest")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ReporterError("metric_value must be finite (no NaN/Inf).", code="invalid_batch_manifest")
+        if value == 0.0:
+            return 0
+        if value.is_integer() and abs(value) <= _BATCH_MAX_SAFE_INTEGER:
+            return int(value)
+    return value
+
+
+def _batch_hash_leaf(entry_dict: Mapping[str, Any]) -> str:
+    return hashlib.sha256(BATCH_LEAF_DOMAIN_PREFIX + _batch_canonical_json_bytes(dict(entry_dict))).hexdigest()
+
+
+def _batch_hash_node(left_hex: str, right_hex: str) -> str:
+    left_norm = _batch_require_hex(left_hex, "left_hash", _HEX64_RE, 64)
+    right_norm = _batch_require_hex(right_hex, "right_hash", _HEX64_RE, 64)
+    return hashlib.sha256(
+        BATCH_NODE_DOMAIN_PREFIX + bytes.fromhex(left_norm) + bytes.fromhex(right_norm)
+    ).hexdigest()
+
+
+def _batch_compute_merkle_tree(leaf_hashes: Sequence[str]) -> tuple[str, list[list[dict[str, str]]]]:
+    """Build a binary Merkle tree with odd-node promotion (no self-duplication)."""
+    if not leaf_hashes:
+        raise ReporterError("Cannot build Merkle tree from empty leaf list.", code="invalid_batch_manifest")
+    level = [_batch_require_hex(h, f"leaf_hashes[{idx}]", _HEX64_RE, 64) for idx, h in enumerate(leaf_hashes)]
+    proofs: list[list[dict[str, str]]] = [[] for _ in range(len(level))]
+    groups: list[list[int]] = [[i] for i in range(len(level))]
+    while len(level) > 1:
+        next_level: list[str] = []
+        next_groups: list[list[int]] = []
+        for i in range(0, len(level), 2):
+            if i + 1 < len(level):
+                left_h = level[i]
+                right_h = level[i + 1]
+                for leaf_idx in groups[i]:
+                    proofs[leaf_idx].append({"position": "right", "hash": right_h})
+                for leaf_idx in groups[i + 1]:
+                    proofs[leaf_idx].append({"position": "left", "hash": left_h})
+                next_level.append(_batch_hash_node(left_h, right_h))
+                next_groups.append(groups[i] + groups[i + 1])
+            else:
+                next_level.append(level[i])
+                next_groups.append(groups[i])
+        level = next_level
+        groups = next_groups
+    return level[0], proofs
+
+
+def _batch_verify_merkle_proof(
+    leaf_hash_hex: str,
+    proof: Sequence[Mapping[str, Any]],
+    expected_root_hex: str,
+) -> bool:
+    try:
+        current = _batch_require_hex(leaf_hash_hex, "leaf_hash_hex", _HEX64_RE, 64)
+        expected = _batch_require_hex(expected_root_hex, "expected_root_hex", _HEX64_RE, 64)
+    except ReporterError:
+        return False
+    if not isinstance(proof, Sequence) or isinstance(proof, (str, bytes)):
+        return False
+    for step in proof:
+        if not isinstance(step, Mapping) or set(step.keys()) != {"position", "hash"}:
+            return False
+        position = step.get("position")
+        sibling = step.get("hash")
+        if position not in ("left", "right"):
+            return False
+        try:
+            sibling_norm = _batch_require_hex(sibling, "sibling_hash", _HEX64_RE, 64)
+        except ReporterError:
+            return False
+        if position == "left":
+            current = _batch_hash_node(sibling_norm, current)
+        else:
+            current = _batch_hash_node(current, sibling_norm)
+    return hmac.compare_digest(current, expected)
+
+
+def _batch_compute_manifest_sha256(
+    *,
+    swarm_slug: str,
+    heat_id: str,
+    epoch_pack_id: str,
+    merkle_root: str,
+    entry_dicts: Sequence[Mapping[str, Any]],
+) -> str:
+    manifest_core = {
+        "schema_version": BATCH_HEAT_SCHEMA_VERSION,
+        "kind": BATCH_HEAT_KIND,
+        "swarm_slug": swarm_slug,
+        "heat_id": heat_id,
+        "epoch_pack_id": epoch_pack_id,
+        "merkle_root": merkle_root,
+        "entry_count": len(entry_dicts),
+        "entries": list(entry_dicts),
+    }
+    return hashlib.sha256(_batch_canonical_json_bytes(manifest_core)).hexdigest()
+
+
+def _batch_normalize_entry(raw: Any, idx: int) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ReporterError(f"entries[{idx}]: entry must be a JSON object.", code="invalid_batch_manifest")
+    assert_ranked_attestation_eligible(raw)
+    extra = set(raw.keys()) - set(_BATCH_ENTRY_KEYS)
+    if extra:
+        raise ReporterError(
+            f"entries[{idx}]: unexpected keys {sorted(extra)}.",
+            code="invalid_batch_manifest",
+        )
+    required = set(_BATCH_ENTRY_KEYS) - {"replay_sha256"}
+    missing = required - set(raw.keys())
+    if missing:
+        raise ReporterError(
+            f"entries[{idx}]: missing required keys {sorted(missing)}.",
+            code="invalid_batch_manifest",
+        )
+    raw_mode = raw["eval_mode"]
+    if not isinstance(raw_mode, str) or raw_mode.strip() not in VALID_EVAL_MODES:
+        raise ReporterError(
+            f"entries[{idx}]: eval_mode must be one of {sorted(VALID_EVAL_MODES)}, got {raw_mode!r}.",
+            code="invalid_batch_manifest",
+        )
+    mode_norm = raw_mode.strip()
+    if mode_norm != "full_bracket":
+        raise ReporterError(
+            f"entries[{idx}]: ranked batch heat envelope requires eval_mode='full_bracket', got {mode_norm!r}.",
+            code="fast_gate_not_ranked_eligible",
+        )
+    passed = raw["passed"]
+    if not isinstance(passed, bool):
+        raise ReporterError(f"entries[{idx}]: passed must be a boolean.", code="invalid_batch_manifest")
+    raw_replay = raw.get("replay_sha256")
+    if raw_replay is None or (isinstance(raw_replay, str) and not raw_replay.strip()):
+        replay_norm: str | None = None
+    else:
+        replay_norm = _batch_require_hex(raw_replay, f"entries[{idx}].replay_sha256", _HEX64_RE, 64)
+    weight_class = _batch_require_token(raw["weight_class"], f"entries[{idx}].weight_class", 64)
+    if weight_class not in VALID_WEIGHT_CLASSES:
+        raise ReporterError(
+            f"entries[{idx}]: weight_class must be one of {sorted(VALID_WEIGHT_CLASSES)}, got {weight_class!r}.",
+            code="invalid_batch_manifest",
+        )
+    canonical = {
+        "pr_number": _batch_require_positive_int(raw["pr_number"], f"entries[{idx}].pr_number"),
+        "commit_sha": _batch_require_hex(raw["commit_sha"], f"entries[{idx}].commit_sha", _HEX40_RE, 40),
+        "author_github_id": _batch_require_positive_int(
+            raw["author_github_id"], f"entries[{idx}].author_github_id"
+        ),
+        "submission_id": _batch_require_token(raw["submission_id"], f"entries[{idx}].submission_id", 128),
+        "eval_sha256": _batch_require_hex(raw["eval_sha256"], f"entries[{idx}].eval_sha256", _HEX64_RE, 64),
+        "metric_value": _batch_require_finite_metric(raw["metric_value"]),
+        "passed": passed,
+        "weight_class": weight_class,
+        "eval_mode": mode_norm,
+        "replay_sha256": replay_norm,
+    }
+    if dict(raw) != canonical or type(raw["metric_value"]) is not type(canonical["metric_value"]):
+        raise ReporterError(
+            f"entries[{idx}]: entry is not in canonical form.",
+            code="invalid_batch_manifest",
+        )
+    return canonical
+
+
+def validate_batch_manifest_for_post(manifest: Mapping[str, Any]) -> tuple[dict[str, Any], bytes, str]:
+    """Validate and scrub a Tier-1 batch heat Merkle manifest for ``POST /api/v1/attestations/batch``."""
+    if not isinstance(manifest, Mapping):
+        raise ReporterError("Batch manifest must be a JSON object.", code="invalid_batch_manifest")
+
+    assert_ranked_attestation_eligible(manifest)
+    raw_entries_pre = manifest.get("entries")
+    if isinstance(raw_entries_pre, list):
+        for pre_entry in raw_entries_pre:
+            if isinstance(pre_entry, Mapping):
+                assert_ranked_attestation_eligible(pre_entry)
+
+    missing = _BATCH_REQUIRED_ENVELOPE_KEYS - set(manifest.keys())
+    if missing:
+        raise ReporterError(
+            f"Batch manifest missing required keys: {sorted(missing)}.",
+            code="invalid_batch_manifest",
+        )
+    extra = set(manifest.keys()) - _BATCH_REQUIRED_ENVELOPE_KEYS
+    if extra:
+        raise ReporterError(
+            f"Batch manifest contains unexpected keys: {sorted(extra)}.",
+            code="invalid_batch_manifest",
+        )
+
+    if manifest["schema_version"] != BATCH_HEAT_SCHEMA_VERSION or isinstance(manifest["schema_version"], bool):
+        raise ReporterError(
+            f"Batch manifest schema_version must be {BATCH_HEAT_SCHEMA_VERSION}.",
+            code="invalid_batch_manifest",
+        )
+    if manifest["kind"] != BATCH_HEAT_KIND:
+        raise ReporterError(
+            f"Batch manifest kind must be {BATCH_HEAT_KIND!r}.",
+            code="invalid_batch_manifest",
+        )
+
+    swarm_slug = _batch_require_swarm_slug(manifest["swarm_slug"])
+    heat_id = _batch_require_token(manifest["heat_id"], "heat_id", 128)
+    epoch_pack_id = _batch_require_token(manifest["epoch_pack_id"], "epoch_pack_id", 64)
+    claimed_root = _batch_require_hex(manifest["merkle_root"], "merkle_root", _HEX64_RE, 64)
+    claimed_manifest = _batch_require_hex(manifest["manifest_sha256"], "manifest_sha256", _HEX64_RE, 64)
+
+    raw_entries = manifest["entries"]
+    raw_proofs = manifest["proofs"]
+    entry_count = manifest["entry_count"]
+    if isinstance(entry_count, bool) or not isinstance(entry_count, int):
+        raise ReporterError("Batch manifest entry_count must be an integer.", code="invalid_batch_manifest")
+    if not isinstance(raw_entries, list) or not isinstance(raw_proofs, list):
+        raise ReporterError("Batch manifest entries and proofs must be JSON arrays.", code="invalid_batch_manifest")
+    if entry_count != len(raw_entries) or entry_count != len(raw_proofs):
+        raise ReporterError(
+            f"Batch manifest entry_count mismatch (entry_count={entry_count}, entries={len(raw_entries)}, proofs={len(raw_proofs)}).",
+            code="invalid_batch_manifest",
+        )
+    if entry_count < MIN_HEAT_BATCH_SIZE or entry_count > MAX_HEAT_BATCH_SIZE:
+        raise ReporterError(
+            f"Batch manifest entry_count {entry_count} outside allowed bounds [{MIN_HEAT_BATCH_SIZE}, {MAX_HEAT_BATCH_SIZE}].",
+            code="invalid_batch_manifest",
+        )
+
+    canonical_entries: list[dict[str, Any]] = []
+    seen_pr_commit: set[tuple[int, str]] = set()
+    seen_submission_ids: set[str] = set()
+    prev_sort_key: tuple[int, str, str] | None = None
+    for idx, raw_entry in enumerate(raw_entries):
+        entry = _batch_normalize_entry(raw_entry, idx)
+        dedupe_key = (entry["pr_number"], entry["commit_sha"])
+        if dedupe_key in seen_pr_commit:
+            raise ReporterError(
+                f"entries[{idx}]: duplicate (pr_number, commit_sha): {dedupe_key}.",
+                code="invalid_batch_manifest",
+            )
+        if entry["submission_id"] in seen_submission_ids:
+            raise ReporterError(
+                f"entries[{idx}]: duplicate submission_id: {entry['submission_id']!r}.",
+                code="invalid_batch_manifest",
+            )
+        seen_pr_commit.add(dedupe_key)
+        seen_submission_ids.add(entry["submission_id"])
+        sort_key = (entry["pr_number"], entry["commit_sha"], entry["submission_id"])
+        if prev_sort_key is not None and sort_key <= prev_sort_key:
+            raise ReporterError(
+                f"entries[{idx}]: entries must be strictly sorted by (pr_number, commit_sha, submission_id).",
+                code="invalid_batch_manifest",
+            )
+        prev_sort_key = sort_key
+        canonical_entries.append(entry)
+
+    leaf_hashes = [_batch_hash_leaf(d) for d in canonical_entries]
+    computed_root, computed_proofs = _batch_compute_merkle_tree(leaf_hashes)
+    if not hmac.compare_digest(computed_root, claimed_root):
+        raise ReporterError(
+            f"Batch manifest merkle_root mismatch (expected {computed_root}, got {claimed_root}).",
+            code="batch_merkle_mismatch",
+        )
+
+    computed_manifest = _batch_compute_manifest_sha256(
+        swarm_slug=swarm_slug,
+        heat_id=heat_id,
+        epoch_pack_id=epoch_pack_id,
+        merkle_root=claimed_root,
+        entry_dicts=canonical_entries,
+    )
+    if not hmac.compare_digest(computed_manifest, claimed_manifest):
+        raise ReporterError(
+            f"Batch manifest manifest_sha256 mismatch (expected {computed_manifest}, got {claimed_manifest}).",
+            code="batch_manifest_digest_mismatch",
+        )
+
+    for idx, (entry, proof_rec) in enumerate(zip(canonical_entries, raw_proofs)):
+        if not isinstance(proof_rec, Mapping) or set(proof_rec.keys()) != _BATCH_PROOF_KEYS:
+            raise ReporterError(f"proofs[{idx}]: invalid proof record schema.", code="invalid_batch_manifest")
+        if proof_rec["index"] != idx or isinstance(proof_rec["index"], bool):
+            raise ReporterError(f"proofs[{idx}]: index mismatch.", code="batch_merkle_mismatch")
+        if proof_rec["pr_number"] != entry["pr_number"] or proof_rec["commit_sha"] != entry["commit_sha"]:
+            raise ReporterError(f"proofs[{idx}]: pr_number/commit_sha mismatch.", code="batch_merkle_mismatch")
+        if proof_rec["submission_id"] != entry["submission_id"]:
+            raise ReporterError(f"proofs[{idx}]: submission_id mismatch.", code="batch_merkle_mismatch")
+        if not isinstance(proof_rec["leaf_hash"], str) or not hmac.compare_digest(
+            proof_rec["leaf_hash"], leaf_hashes[idx]
+        ):
+            raise ReporterError(f"proofs[{idx}]: leaf_hash mismatch.", code="batch_merkle_mismatch")
+        if proof_rec["proof"] != computed_proofs[idx]:
+            raise ReporterError(
+                f"proofs[{idx}]: proof path does not match canonical Merkle tree.",
+                code="batch_merkle_mismatch",
+            )
+        if not _batch_verify_merkle_proof(proof_rec["leaf_hash"], proof_rec["proof"], claimed_root):
+            raise ReporterError(f"proofs[{idx}]: merkle proof verification failed.", code="batch_merkle_mismatch")
+
+    clean_manifest = scrub_and_validate_payload(
+        {
+            "schema_version": BATCH_HEAT_SCHEMA_VERSION,
+            "kind": BATCH_HEAT_KIND,
+            "swarm_slug": swarm_slug,
+            "heat_id": heat_id,
+            "epoch_pack_id": epoch_pack_id,
+            "merkle_root": claimed_root,
+            "manifest_sha256": claimed_manifest,
+            "entry_count": entry_count,
+            "entries": canonical_entries,
+            "proofs": raw_proofs,
+        }
+    )
+    raw_bytes = _batch_canonical_json_bytes(clean_manifest)
+    if len(raw_bytes) > MAX_RAW_ENVELOPE_BYTES:
+        raise ReporterError(
+            f"Canonical batch manifest exceeds {MAX_RAW_ENVELOPE_BYTES} raw bytes.",
+            code="envelope_raw_too_large",
+        )
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    return (clean_manifest, raw_bytes, digest)
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ReporterError(f"Non-finite JSON constant in batch manifest: {value!r}.", code="invalid_batch_manifest")
+
+
+def _load_batch_manifest_file(path_str: str) -> dict[str, Any]:
+    path = Path(str(path_str or "").strip())
+    if not path_str or not path.is_file() or path.is_symlink():
+        raise ReporterError(f"Batch manifest file not found or symlinked: {path}", code="missing_batch_manifest")
+    with path.open("rb") as fh:
+        raw = fh.read(MAX_RAW_ENVELOPE_BYTES + 1)
+    if len(raw) > MAX_RAW_ENVELOPE_BYTES:
+        raise ReporterError(
+            f"Batch manifest exceeds {MAX_RAW_ENVELOPE_BYTES} raw bytes.",
+            code="envelope_raw_too_large",
+        )
+    try:
+        parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReporterError(f"Invalid JSON in batch manifest {path}.", code="invalid_batch_manifest") from exc
+    if not isinstance(parsed, dict):
+        raise ReporterError("Batch manifest must be a JSON object.", code="invalid_batch_manifest")
+    return parsed
 
 
 def extract_submission_comment_meta(pr_body: str) -> dict[str, Any]:
@@ -1052,6 +1605,7 @@ def build_canonical_attestation(
                 code="invalid_replay_payload",
             )
         envelope["replay"] = dict(replay_payload)
+    assert_ranked_attestation_eligible(envelope)
     clean_envelope = scrub_and_validate_payload(envelope)
     raw_bytes = json.dumps(clean_envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     if len(raw_bytes) > MAX_RAW_ENVELOPE_BYTES:
@@ -1229,6 +1783,27 @@ def _staging_key_headers(
     return {HUB_STAGING_KEY_HEADER: val} if val else {}
 
 
+def _decompress_and_cap_envelope(
+    gz_bytes: bytes,
+    *,
+    max_raw_bytes: int = MAX_RAW_ENVELOPE_BYTES,
+) -> bytes:
+    """Safely decompress a gzipped envelope up to ``max_raw_bytes``."""
+    if len(gz_bytes) > MAX_GZIP_ENVELOPE_BYTES:
+        raise ReporterError("Gzipped envelope exceeds 256 KiB cap.", code="envelope_gzip_too_large")
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(gz_bytes), mode="rb") as gzf:
+            raw = gzf.read(max_raw_bytes + 1)
+    except (OSError, EOFError, gzip.BadGzipFile) as exc:
+        raise ReporterError("Invalid gzipped attestation envelope.", code="invalid_envelope_gzip") from exc
+    if len(raw) > max_raw_bytes:
+        raise ReporterError(
+            f"Attestation raw payload exceeds {max_raw_bytes} bytes.",
+            code="envelope_raw_too_large",
+        )
+    return raw
+
+
 def post_attestation(
     hub_url: str,
     gz_bytes: bytes,
@@ -1240,9 +1815,53 @@ def post_attestation(
 ) -> tuple[int, dict[str, Any]]:
     """POST gzipped canonical attestation envelope with OIDC JWT to Hub."""
     base_url, _ = normalize_hub_url(hub_url, allow_local=allow_local)
-    if len(gz_bytes) > MAX_GZIP_ENVELOPE_BYTES:
-        raise ReporterError("Gzipped envelope exceeds 256 KiB cap.", code="envelope_gzip_too_large")
+    raw_bytes = _decompress_and_cap_envelope(gz_bytes)
+    try:
+        decoded = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReporterError("Invalid JSON in gzipped attestation envelope.", code="invalid_envelope") from exc
+    if not isinstance(decoded, Mapping):
+        raise ReporterError("Attestation envelope must be a JSON object.", code="invalid_envelope")
+    assert_ranked_attestation_eligible(decoded)
     endpoint = f"{base_url}/api/v1/attestations"
+    headers = {
+        "Authorization": f"Bearer {oidc_jwt}",
+        "Content-Type": "application/json",
+        "Content-Encoding": "gzip",
+        **_staging_key_headers(staging_key=staging_key, env=env),
+    }
+    status, body, _ = _http_json(
+        endpoint,
+        method="POST",
+        headers=headers,
+        body=gz_bytes,
+        timeout=20,
+        allow_local=allow_local,
+    )
+    return (status, body)
+
+
+def post_batch_attestation(
+    hub_url: str,
+    gz_bytes: bytes,
+    oidc_jwt: str,
+    *,
+    allow_local: bool = False,
+    staging_key: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """POST gzipped canonical batch heat attestation manifest with OIDC JWT to Hub."""
+    base_url, _ = normalize_hub_url(hub_url, allow_local=allow_local)
+    raw_bytes = _decompress_and_cap_envelope(gz_bytes)
+    try:
+        decoded = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReporterError(
+            "Invalid JSON in gzipped batch attestation envelope.",
+            code="invalid_batch_manifest",
+        ) from exc
+    validate_batch_manifest_for_post(decoded)
+    endpoint = f"{base_url}/api/v1/attestations/batch"
     headers = {
         "Authorization": f"Bearer {oidc_jwt}",
         "Content-Type": "application/json",
@@ -1445,10 +2064,14 @@ def _fetch_blob_sha(api_base: str, rel_path: str, ref: str, *, headers: Mapping[
 
 
 def _set_output(name: str, value: str) -> None:
+    name_s = str(name)
+    val_s = str(value)
+    if any(ch in name_s for ch in ("\r", "\n", "\x00")) or any(ch in val_s for ch in ("\r", "\n", "\x00")):
+        raise ReporterError("Refusing newline or NUL character in GITHUB_OUTPUT.", code="invalid_output_value")
     gh_out = os.environ.get("GITHUB_OUTPUT")
     if gh_out:
         with open(gh_out, "a", encoding="utf-8") as fh:
-            fh.write(f"{name}={value}\n")
+            fh.write(f"{name_s}={val_s}\n")
 
 
 def _parse_event_payload() -> dict[str, Any]:
@@ -1461,7 +2084,95 @@ def _parse_event_payload() -> dict[str, Any]:
     raise ReporterError("Missing GITHUB_EVENT_PATH / GH_EVENT_JSON.", code="missing_event_payload")
 
 
+def _do_prepare_batch(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_manifest = _load_batch_manifest_file(args.batch_manifest)
+    clean_manifest, raw_bytes, digest = validate_batch_manifest_for_post(raw_manifest)
+    gz_bytes = gzip_and_cap_envelope(raw_bytes)
+
+    att_path = out_dir / BATCH_ATTESTATION_FILENAME
+    gz_path = out_dir / BATCH_ENVELOPE_GZIP_FILENAME
+    ctx_path = out_dir / "cns-hub-batch-context.json"
+    att_path.write_bytes(raw_bytes)
+    gz_path.write_bytes(gz_bytes)
+    ctx_path.write_text(
+        json.dumps(
+            {
+                "mode": "batch",
+                "swarm_slug": clean_manifest["swarm_slug"],
+                "heat_id": clean_manifest["heat_id"],
+                "epoch_pack_id": clean_manifest["epoch_pack_id"],
+                "entry_count": clean_manifest["entry_count"],
+                "merkle_root": clean_manifest["merkle_root"],
+                "manifest_sha256": clean_manifest["manifest_sha256"],
+                "attestation_sha256": digest,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    _set_output("attestation-path", str(att_path))
+    _set_output("attestation-sha256", digest)
+    _set_output("manifest-sha256", clean_manifest["manifest_sha256"])
+    _set_output("envelope-path", str(gz_path))
+    print(
+        f"Prepared {att_path.name} "
+        f"(sha256={digest}, manifest_sha256={clean_manifest['manifest_sha256']}, "
+        f"entries={clean_manifest['entry_count']}, raw={len(raw_bytes)}B, gz={len(gz_bytes)}B)"
+    )
+    return 0
+
+
+def _do_submit_batch(args: argparse.Namespace) -> int:
+    hub_url, hub_origin = resolve_hub_url(args.hub_url, allow_local=args.allow_local_hub)
+    audience = resolve_oidc_audience(args.oidc_audience, hub_origin=hub_origin)
+    raw_manifest = _load_batch_manifest_file(args.batch_manifest)
+    clean_manifest, raw_bytes, digest = validate_batch_manifest_for_post(raw_manifest)
+    out_dir = Path(args.out_dir).resolve()
+    prepared_path = out_dir / BATCH_ATTESTATION_FILENAME
+    if prepared_path.is_file():
+        prepared_digest = hashlib.sha256(prepared_path.read_bytes()).hexdigest()
+        if not hmac.compare_digest(prepared_digest, digest):
+            raise ReporterError(
+                "Prepared batch attestation does not match --batch-manifest digest.",
+                code="batch_manifest_digest_mismatch",
+            )
+    gz_bytes = gzip_and_cap_envelope(raw_bytes)
+
+    http_status = 0
+    manifest_sha256 = clean_manifest["manifest_sha256"]
+    if args.dry_run:
+        print(
+            f"DRY RUN: would POST {len(gz_bytes)}B gzipped batch attestation "
+            f"(entries={clean_manifest['entry_count']}, manifest_sha256={manifest_sha256}) "
+            f"to {hub_url}/api/v1/attestations/batch (aud={audience})"
+        )
+    else:
+        oidc_jwt = mint_oidc_jwt(audience, allow_local=args.allow_local_hub)
+        http_status, resp_body = post_batch_attestation(
+            hub_url,
+            gz_bytes,
+            oidc_jwt,
+            allow_local=args.allow_local_hub,
+        )
+        if http_status < 200 or http_status >= 300:
+            raise ReporterError(
+                f"Hub batch attestation POST failed (HTTP {http_status}): "
+                f"{strip_bidi_and_control(str(resp_body.get('error') or resp_body.get('message') or ''))[:160]}",
+                code="hub_post_failed",
+            )
+        print(f"Posted batch attestation to Hub (HTTP {http_status}, manifest_sha256={manifest_sha256}).")
+    _set_output("http-status", str(http_status))
+    _set_output("manifest-sha256", manifest_sha256)
+    _set_output("auto-merge-result", "skipped:batch_mode")
+    return 0
+
+
 def _do_prepare(args: argparse.Namespace) -> int:
+    if str(getattr(args, "batch_manifest", "") or "").strip():
+        return _do_prepare_batch(args)
     repo = str(args.repo or os.environ.get("GITHUB_REPOSITORY") or "").strip()
     token = str(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
     if not repo or not token:
@@ -1614,6 +2325,8 @@ def _do_prepare(args: argparse.Namespace) -> int:
         )
     proof_v1 = project_proof_packet_v1(raw_packet)
     eval_v1 = project_eval_payload_v1(raw_eval)
+    if eval_v1 is not None:
+        assert_ranked_attestation_eligible({"eval": eval_v1})
     replay_payload = (
         raw_eval.get("replay")
         if isinstance(raw_eval, Mapping) and isinstance(raw_eval.get("replay"), Mapping)
@@ -1671,6 +2384,8 @@ def _do_prepare(args: argparse.Namespace) -> int:
 
 
 def _do_submit(args: argparse.Namespace) -> int:
+    if str(getattr(args, "batch_manifest", "") or "").strip():
+        return _do_submit_batch(args)
     hub_url, hub_origin = resolve_hub_url(args.hub_url, allow_local=args.allow_local_hub)
     audience = resolve_oidc_audience(args.oidc_audience, hub_origin=hub_origin)
     out_dir = Path(args.out_dir).resolve()
@@ -1681,6 +2396,7 @@ def _do_submit(args: argparse.Namespace) -> int:
 
     raw_bytes = att_path.read_bytes()
     envelope = json.loads(raw_bytes.decode("utf-8"))
+    assert_ranked_attestation_eligible(envelope)
     ctx = json.loads(ctx_path.read_text(encoding="utf-8"))
     gz_bytes = gzip_and_cap_envelope(raw_bytes)
 
@@ -1783,6 +2499,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--author-slot-prefix", default="bots/u")
     parser.add_argument("--trusted-skeptic-source", default="")
     parser.add_argument("--protected-paths", default="")
+    parser.add_argument("--batch-manifest", default="")
     parser.add_argument("--dry-run", action="store_true")
     return parser
 

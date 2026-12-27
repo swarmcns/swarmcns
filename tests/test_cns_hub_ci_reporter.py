@@ -983,3 +983,645 @@ def test_project_eval_payload_preserves_lean_and_empirical_audits() -> None:
     assert emp_proj["empirical_audit"]["blind_reseed_count"] == 3
     assert len(emp_proj["empirical_audit"]["reseed_digests"]) == 3
     assert emp_proj["empirical_audit"]["skeptic_families"] == ["claude", "gpt"]
+
+
+def _build_local_batch_manifest(rep: Any, entries: list[dict[str, Any]], *, swarm_slug: str = "acme/demo-duel", heat_id: str = "heat-001", epoch_pack_id: str = "E01") -> dict[str, Any]:
+    sorted_entries = sorted(entries, key=lambda e: (e["pr_number"], e["commit_sha"], e["submission_id"]))
+    leaves = [rep._batch_hash_leaf(e) for e in sorted_entries]
+    root, raw_proofs = rep._batch_compute_merkle_tree(leaves)
+    manifest_sha = rep._batch_compute_manifest_sha256(
+        swarm_slug=swarm_slug,
+        heat_id=heat_id,
+        epoch_pack_id=epoch_pack_id,
+        merkle_root=root,
+        entry_dicts=sorted_entries,
+    )
+    proof_records = [
+        {
+            "index": idx,
+            "pr_number": e["pr_number"],
+            "commit_sha": e["commit_sha"],
+            "submission_id": e["submission_id"],
+            "leaf_hash": leaves[idx],
+            "proof": raw_proofs[idx],
+        }
+        for idx, e in enumerate(sorted_entries)
+    ]
+    return {
+        "schema_version": 1,
+        "kind": "batch_heat_attestation",
+        "swarm_slug": swarm_slug,
+        "heat_id": heat_id,
+        "epoch_pack_id": epoch_pack_id,
+        "merkle_root": root,
+        "manifest_sha256": manifest_sha,
+        "entry_count": len(sorted_entries),
+        "entries": sorted_entries,
+        "proofs": proof_records,
+    }
+
+
+def _sample_batch_entry(idx: int, *, eval_mode: str = "full_bracket", metric_value: int | float = 0.75, replay_sha256: str | None = None) -> dict[str, Any]:
+    return {
+        "pr_number": 100 + idx,
+        "commit_sha": f"{idx:040x}",
+        "author_github_id": 1000 + idx,
+        "submission_id": f"sub-{idx:03d}",
+        "eval_sha256": f"{(idx + 1):064x}",
+        "metric_value": metric_value,
+        "passed": True,
+        "weight_class": "open",
+        "eval_mode": eval_mode,
+        "replay_sha256": replay_sha256,
+    }
+
+
+def test_project_eval_payload_preserves_and_validates_eval_mode_and_ranked_eligible() -> None:
+    rep = _load_reporter()
+
+    full_proj = rep.project_eval_payload_v1(
+        {
+            "verification_oracle": "deterministic_sandbox",
+            "metric_name": "score",
+            "metric_value": 1.25,
+            "metric_direction": "maximize",
+            "passed": True,
+            "eval_mode": "full_bracket",
+            "ranked_eligible": True,
+        }
+    )
+    assert full_proj["eval_mode"] == "full_bracket"
+    assert full_proj["ranked_eligible"] is True
+
+    fast_proj = rep.project_eval_payload_v1(
+        {
+            "verification_oracle": "deterministic_sandbox",
+            "metric_name": "score",
+            "metric_value": 1.25,
+            "metric_direction": "maximize",
+            "passed": True,
+            "eval_mode": "FAST_GATE",
+            "ranked_eligible": False,
+        }
+    )
+    assert fast_proj["eval_mode"] == "fast_gate"
+    assert fast_proj["ranked_eligible"] is False
+
+    absent_proj = rep.project_eval_payload_v1(
+        {
+            "verification_oracle": "deterministic_sandbox",
+            "metric_name": "score",
+            "metric_value": 1.0,
+            "metric_direction": "maximize",
+            "passed": True,
+        }
+    )
+    assert "eval_mode" not in absent_proj
+    assert "ranked_eligible" not in absent_proj
+
+    for bad_mode in ("smoke", "", 123, True):
+        with pytest.raises(rep.ReporterError) as exc_info:
+            rep.project_eval_payload_v1({"passed": True, "eval_mode": bad_mode})
+        assert exc_info.value.code == "invalid_eval_payload"
+
+    for bad_ranked in ("true", "false", 1, 0):
+        with pytest.raises(rep.ReporterError) as exc_info:
+            rep.project_eval_payload_v1({"passed": True, "ranked_eligible": bad_ranked})
+        assert exc_info.value.code == "invalid_eval_payload"
+
+
+def test_fast_gate_and_ranked_eligible_false_fail_closed_before_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rep = _load_reporter()
+
+    # 1. assert_ranked_attestation_eligible rejects top-level and nested eval flags
+    for bad_payload in (
+        {"eval_mode": "fast_gate"},
+        {"eval_mode": "  FAST_GATE  "},
+        {"ranked_eligible": False},
+        {"eval": {"eval_mode": "fast_gate"}},
+        {"eval": {"ranked_eligible": False}},
+    ):
+        with pytest.raises(rep.ReporterError) as exc_info:
+            rep.assert_ranked_attestation_eligible(bad_payload)
+        assert exc_info.value.code == "fast_gate_not_ranked_eligible"
+
+    # 2. build_canonical_attestation rejects fast_gate and ranked_eligible=False
+    for bad_eval in (
+        {"passed": True, "eval_mode": "fast_gate"},
+        {"passed": True, "ranked_eligible": False},
+        {"passed": True, "eval_mode": "full_bracket", "ranked_eligible": False},
+    ):
+        with pytest.raises(rep.ReporterError) as exc_info:
+            _sample_envelope(rep, eval_obj=bad_eval)
+        assert exc_info.value.code == "fast_gate_not_ranked_eligible"
+
+    # 3. post_attestation rejects BEFORE opening any HTTP socket
+    opened = {"count": 0}
+
+    def _forbid_opener(*_args: Any, **_kw: Any) -> Any:
+        opened["count"] += 1
+        raise AssertionError("HTTP opener must not be called for non-ranked attestation")
+
+    monkeypatch.setattr(rep.urllib.request, "build_opener", _forbid_opener)
+    for bad_env in (
+        {"eval_mode": "fast_gate"},
+        {"ranked_eligible": False},
+        {"eval": {"eval_mode": "fast_gate", "passed": True}},
+        {"eval": {"ranked_eligible": False, "passed": True}},
+    ):
+        gz = rep.gzip_and_cap_envelope(json.dumps(bad_env).encode("utf-8"))
+        with pytest.raises(rep.ReporterError) as exc_info:
+            rep.post_attestation("http://127.0.0.1:8787", gz, "jwt", allow_local=True)
+        assert exc_info.value.code == "fast_gate_not_ranked_eligible"
+    assert opened["count"] == 0
+
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.post_attestation("http://127.0.0.1:8787", b"not-gzip", "jwt", allow_local=True)
+    assert exc_info.value.code == "invalid_envelope_gzip"
+
+    # 4. _do_submit rejects tampered prepared attestation even on --dry-run
+    out_dir = tmp_path / "submit_fast"
+    out_dir.mkdir()
+    (out_dir / rep.ATTESTATION_FILENAME).write_text(
+        json.dumps({"eval": {"eval_mode": "fast_gate", "passed": True}}),
+        encoding="utf-8",
+    )
+    (out_dir / "cns-hub-context.json").write_text(json.dumps({"repo": "acme/demo"}), encoding="utf-8")
+    ns_sub = rep._build_parser().parse_args(
+        ["submit", "--out-dir", str(out_dir), "--hub-url", "http://127.0.0.1:8787", "--allow-local-hub", "--dry-run"]
+    )
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep._do_submit(ns_sub)
+    assert exc_info.value.code == "fast_gate_not_ranked_eligible"
+
+    # 5. _do_prepare rejects fast_gate cns-hub-eval.json before writing attestation
+    event_file = tmp_path / "event.json"
+    event_file.write_text(
+        json.dumps(
+            {
+                "repository": {"id": 777, "default_branch": "main"},
+                "workflow_run": {
+                    "id": 9001,
+                    "run_attempt": 1,
+                    "event": "pull_request",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "path": ".github/workflows/cns-hub-eval.yml@refs/heads/main",
+                    "head_sha": HEAD_SHA,
+                    "pull_requests": [{"number": 42, "head": {"sha": HEAD_SHA}}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_file))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "acme/demo-duel")
+    monkeypatch.setenv("GITHUB_RUN_ID", "9002")
+    monkeypatch.setenv("GH_TOKEN", "fake-token")
+    eval_zip = _make_zip(
+        {
+            "cns-proof-packet.json": json.dumps(_sample_packet()).encode("utf-8"),
+            "cns-hub-eval.json": json.dumps(
+                {
+                    "verification_oracle": "deterministic_sandbox",
+                    "metric_name": "score",
+                    "metric_value": 1.0,
+                    "metric_direction": "maximize",
+                    "passed": True,
+                    "eval_mode": "fast_gate",
+                    "ranked_eligible": False,
+                }
+            ).encode("utf-8"),
+        }
+    )
+    monkeypatch.setattr(rep, "_download_github_artifact_zip", lambda *_a, **_kw: eval_zip)
+    monkeypatch.setattr(
+        rep,
+        "_http_json",
+        lambda url, **_kw: (
+            (200, {"artifacts": [{"name": "cns-proof-packet", "expired": False, "archive_download_url": "https://api.github.com/repos/acme/demo-duel/actions/artifacts/1/zip"}]}, {})
+            if "/actions/runs/9001/artifacts" in url
+            else (200, {"number": 42, "state": "open", "base": {"ref": "main", "sha": BASE_SHA}, "head": {"sha": HEAD_SHA}, "user": {"id": 12345, "login": "alice"}}, {})
+            if url.endswith("/pulls/42")
+            else (200, {"_items": [{"filename": "bots/u12345/bot.py", "status": "added"}]}, {})
+        ),
+    )
+    out_prep = tmp_path / "prep_fast"
+    ns_prep = rep._build_parser().parse_args(["prepare", "--out-dir", str(out_prep)])
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep._do_prepare(ns_prep)
+    assert exc_info.value.code == "fast_gate_not_ranked_eligible"
+    assert not (out_prep / rep.ATTESTATION_FILENAME).exists()
+
+
+def test_batch_manifest_byte_for_byte_parity_with_hub_evaluator() -> None:
+    rep = _load_reporter()
+    hub_eval_dir = (
+        Path(os.environ["HUB_EVALUATOR_DIR"])
+        if os.environ.get("HUB_EVALUATOR_DIR")
+        else (ROOT.parent / "hub-evaluator")
+    )
+    ref_path = hub_eval_dir / "runners" / "batch_heat" / "manifest.py"
+    if not ref_path.is_file():
+        pytest.skip("hub-evaluator manifest.py not present in this checkout")
+    spec = importlib.util.spec_from_file_location("hub_eval_batch_manifest", str(ref_path))
+    assert spec and spec.loader
+    ref_mod = importlib.util.module_from_spec(spec)
+    sys.modules["hub_eval_batch_manifest"] = ref_mod
+    spec.loader.exec_module(ref_mod)
+
+    for count in (1, 2, 3, 5, 64):
+        entries = [
+            _sample_batch_entry(
+                i,
+                metric_value=(i if i % 2 == 0 else i + 0.25),
+                replay_sha256=(f"{(i + 10):064x}" if i % 3 == 0 else None),
+            )
+            for i in range(1, count + 1)
+        ]
+        # Pass unsorted entries to builder; builder sorts deterministically
+        env = ref_mod.build_batch_heat_envelope(
+            swarm_slug="acme/demo-duel",
+            heat_id=f"heat-{count:02d}",
+            epoch_pack_id="E01",
+            entries=list(reversed(entries)),
+        )
+        ok, errs = ref_mod.verify_batch_heat_envelope(env)
+        assert ok, errs
+        clean, raw_bytes, digest = rep.validate_batch_manifest_for_post(env)
+        ref_bytes = ref_mod.canonical_json_bytes(env)
+        assert raw_bytes == ref_bytes
+        assert clean["manifest_sha256"] == env["manifest_sha256"]
+        assert digest == hashlib.sha256(ref_bytes).hexdigest()
+
+    # Odd-node promotion: [A, B, C] root != [A, B, C, C] root
+    three = [_sample_batch_entry(i) for i in (1, 2, 3)]
+    four_dup = three + [{**_sample_batch_entry(3), "pr_number": 103, "commit_sha": f"{3:040x}"}]
+    l3 = [rep._batch_hash_leaf(e) for e in three]
+    l4 = [rep._batch_hash_leaf(e) for e in four_dup]
+    r3, _ = rep._batch_compute_merkle_tree(l3)
+    r4, _ = rep._batch_compute_merkle_tree(l4)
+    assert r3 != r4
+
+
+def test_batch_manifest_rejects_invalid_merkle_duplicates_cap_and_fast_gate(tmp_path: Path) -> None:
+    rep = _load_reporter()
+    base_entries = [_sample_batch_entry(1), _sample_batch_entry(2), _sample_batch_entry(3)]
+    valid = _build_local_batch_manifest(rep, base_entries)
+    clean, _raw, _digest = rep.validate_batch_manifest_for_post(valid)
+    assert clean["entry_count"] == 3
+
+    # Empty batch rejected
+    empty_env = {**valid, "entry_count": 0, "entries": [], "proofs": []}
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post(empty_env)
+    assert exc_info.value.code == "invalid_batch_manifest"
+
+    # Cap > 64 rejected
+    too_many = [_sample_batch_entry(i) for i in range(1, 66)]
+    over_env = _build_local_batch_manifest(rep, too_many)
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post(over_env)
+    assert exc_info.value.code == "invalid_batch_manifest"
+
+    # Duplicate (pr_number, commit_sha) rejected
+    dup_pc = [_sample_batch_entry(1), {**_sample_batch_entry(2), "pr_number": 101, "commit_sha": f"{1:040x}"}]
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post(_build_local_batch_manifest(rep, dup_pc))
+    assert exc_info.value.code == "invalid_batch_manifest"
+
+    # Duplicate submission_id rejected
+    dup_sid = [_sample_batch_entry(1), {**_sample_batch_entry(2), "submission_id": "sub-001"}]
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post(_build_local_batch_manifest(rep, dup_sid))
+    assert exc_info.value.code == "invalid_batch_manifest"
+
+    # Unsorted entries rejected
+    unsorted = {**valid, "entries": list(reversed(valid["entries"]))}
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post(unsorted)
+    assert exc_info.value.code == "invalid_batch_manifest"
+
+    # fast_gate entry and ranked_eligible=False rejected fail-closed
+    fg_entries = [_sample_batch_entry(1, eval_mode="fast_gate")]
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post(_build_local_batch_manifest(rep, fg_entries))
+    assert exc_info.value.code == "fast_gate_not_ranked_eligible"
+
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post({**valid, "ranked_eligible": False})
+    assert exc_info.value.code == "fast_gate_not_ranked_eligible"
+
+    re_false_entries = [{**_sample_batch_entry(1), "ranked_eligible": False}]
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post(_build_local_batch_manifest(rep, re_false_entries))
+    assert exc_info.value.code == "fast_gate_not_ranked_eligible"
+
+    # Tampered merkle_root rejected
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post({**valid, "merkle_root": "0" * 64})
+    assert exc_info.value.code == "batch_merkle_mismatch"
+
+    # Tampered manifest_sha256 rejected
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post({**valid, "manifest_sha256": "f" * 64})
+    assert exc_info.value.code == "batch_manifest_digest_mismatch"
+
+    # Tampered proof path rejected
+    bad_proofs = [dict(p) for p in valid["proofs"]]
+    bad_proofs[0]["proof"] = [{"position": "right", "hash": "1" * 64}]
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post({**valid, "proofs": bad_proofs})
+    assert exc_info.value.code == "batch_merkle_mismatch"
+
+    # Tampered entry metric_value rejected
+    tampered_entries = [dict(e) for e in valid["entries"]]
+    tampered_entries[0]["metric_value"] = 999.5
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post({**valid, "entries": tampered_entries})
+    assert exc_info.value.code == "batch_merkle_mismatch"
+
+    # Non-canonical metric_value (1.0 float instead of 1 int) rejected
+    nc_entries = [{**_sample_batch_entry(1, metric_value=1)}]
+    nc_env = _build_local_batch_manifest(rep, nc_entries)
+    nc_env["entries"][0]["metric_value"] = 1.0
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post(nc_env)
+    assert exc_info.value.code == "invalid_batch_manifest"
+
+    # Unexpected extra key rejected
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post({**valid, "extra": "nope"})
+    assert exc_info.value.code == "invalid_batch_manifest"
+
+    # PRIV-06 / legacy token inside heat_id rejected by scrub_and_validate_payload
+    priv_env = _build_local_batch_manifest(rep, base_entries, heat_id="eos_local_heat")
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post(priv_env)
+    assert exc_info.value.code == "legacy_token_in_v1_payload"
+
+    # Non-finite JSON constant rejected when loading file
+    bad_file = tmp_path / "nan.json"
+    bad_file.write_text('{"schema_version": 1, "x": NaN}', encoding="utf-8")
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep._load_batch_manifest_file(str(bad_file))
+    assert exc_info.value.code == "invalid_batch_manifest"
+
+
+def test_batch_manifest_cli_prepare_submit_run_and_http_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rep = _load_reporter()
+    manifest = _build_local_batch_manifest(rep, [_sample_batch_entry(1), _sample_batch_entry(2), _sample_batch_entry(3)])
+    manifest_file = tmp_path / "batch.json"
+    manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+
+    gh_out = tmp_path / "github_output.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(gh_out))
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+
+    # 1. prepare --batch-manifest writes canonical json + .gz + outputs
+    out_dir = tmp_path / "batch_out"
+    rc = rep.main(["prepare", "--batch-manifest", str(manifest_file), "--out-dir", str(out_dir)])
+    assert rc == 0
+    att_file = out_dir / rep.BATCH_ATTESTATION_FILENAME
+    gz_file = out_dir / rep.BATCH_ENVELOPE_GZIP_FILENAME
+    assert att_file.is_file() and gz_file.is_file()
+    raw_bytes = att_file.read_bytes()
+    att_sha = hashlib.sha256(raw_bytes).hexdigest()
+    outputs = dict(ln.split("=", 1) for ln in gh_out.read_text(encoding="utf-8").splitlines() if "=" in ln)
+    assert outputs["attestation-path"] == str(att_file)
+    assert outputs["attestation-sha256"] == att_sha
+    assert outputs["manifest-sha256"] == manifest["manifest_sha256"]
+    assert outputs["envelope-path"] == str(gz_file)
+
+    # 2. submit --batch-manifest --dry-run succeeds without OIDC/HTTP
+    rc_dry = rep.main(
+        [
+            "submit",
+            "--batch-manifest",
+            str(manifest_file),
+            "--out-dir",
+            str(out_dir),
+            "--hub-url",
+            "http://127.0.0.1:8787",
+            "--allow-local-hub",
+            "--dry-run",
+        ]
+    )
+    assert rc_dry == 0
+
+    # 3. submit detects tampered prepared file
+    saved = att_file.read_bytes()
+    att_file.write_bytes(saved + b" ")
+    ns_tamper = rep._build_parser().parse_args(
+        ["submit", "--batch-manifest", str(manifest_file), "--out-dir", str(out_dir), "--hub-url", "http://127.0.0.1:8787", "--allow-local-hub", "--dry-run"]
+    )
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep._do_submit(ns_tamper)
+    assert exc_info.value.code == "batch_manifest_digest_mismatch"
+    att_file.write_bytes(saved)
+
+    # 4. run --batch-manifest mints OIDC JWT and POSTs gzipped envelope to /api/v1/attestations/batch
+    captured: dict[str, Any] = {}
+
+    class _FakeResp:
+        def __init__(self, status: int, payload: bytes) -> None:
+            self.status = status
+            self._buf = io.BytesIO(payload)
+            self.headers: dict[str, str] = {}
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class _FakeOpener:
+        def open(self, req: Any, timeout: int = 20) -> _FakeResp:
+            _ = timeout
+            url = str(req.full_url)
+            hdrs = {k.lower(): v for k, v in req.header_items()}
+            if req.get_method() == "GET" and "/oidc?" in url:
+                return _FakeResp(200, json.dumps({"value": "batch-oidc-jwt"}).encode("utf-8"))
+            if req.get_method() == "POST" and url.endswith("/api/v1/attestations/batch"):
+                captured["url"] = url
+                captured["headers"] = hdrs
+                captured["body"] = bytes(req.data or b"")
+                return _FakeResp(201, b'{"status":"accepted","entries":3}')
+            raise AssertionError(f"Unexpected call: {req.get_method()} {url}")
+
+    monkeypatch.setattr(rep.urllib.request, "build_opener", lambda *_handlers: _FakeOpener())
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "http://127.0.0.1:8787/oidc")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "req-tok")
+    monkeypatch.setenv("CNS_HUB_STAGING_KEY", "stg-batch-key")
+    run_out = tmp_path / "batch_run"
+    rc_run = rep.main(
+        [
+            "run",
+            "--batch-manifest",
+            str(manifest_file),
+            "--out-dir",
+            str(run_out),
+            "--hub-url",
+            "http://127.0.0.1:8787",
+            "--allow-local-hub",
+        ]
+    )
+    assert rc_run == 0
+    assert captured["url"] == "http://127.0.0.1:8787/api/v1/attestations/batch"
+    assert captured["headers"]["authorization"] == "Bearer batch-oidc-jwt"
+    assert captured["headers"]["content-encoding"] == "gzip"
+    assert captured["headers"]["content-type"] == "application/json"
+    assert captured["headers"]["x-hub-staging-key"] == "stg-batch-key"
+    posted = json.loads(gzip.decompress(captured["body"]).decode("utf-8"))
+    assert posted["manifest_sha256"] == manifest["manifest_sha256"]
+    assert posted["entry_count"] == 3
+
+    # 5. post_batch_attestation fails closed before HTTP on tampered/fast_gate payload
+    bad_gz = rep.gzip_and_cap_envelope(json.dumps({**manifest, "merkle_root": "0" * 64}).encode("utf-8"))
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.post_batch_attestation("http://127.0.0.1:8787", bad_gz, "jwt", allow_local=True)
+    assert exc_info.value.code == "batch_merkle_mismatch"
+
+
+def test_action_yml_batch_manifest_wiring_and_single_pr_preservation() -> None:
+    doc = yaml.safe_load(REPORTER_ACTION.read_text(encoding="utf-8"))
+    assert doc["inputs"]["batch-manifest"]["default"] == ""
+    assert (
+        doc["outputs"]["manifest-sha256"]["value"]
+        == "${{ steps.run_prepare.outputs.manifest-sha256 || steps.run_submit.outputs.manifest-sha256 }}"
+    )
+
+    prep_step = next(s for s in doc["runs"]["steps"] if s.get("id") == "run_prepare")
+    submit_step = next(s for s in doc["runs"]["steps"] if s.get("id") == "run_submit")
+    assert prep_step["env"]["BATCH_MANIFEST"] == "${{ inputs.batch-manifest }}"
+    assert 'if [ -n "$BATCH_MANIFEST" ]; then ARGS+=(--batch-manifest "$BATCH_MANIFEST"); fi' in prep_step["run"]
+    assert submit_step["env"]["BATCH_MANIFEST"] == "${{ inputs.batch-manifest }}"
+    assert 'if [ -n "$BATCH_MANIFEST" ]; then ARGS+=(--batch-manifest "$BATCH_MANIFEST"); fi' in submit_step["run"]
+
+    attest_steps = [
+        s for s in doc["runs"]["steps"] if str(s.get("uses") or "").startswith("actions/attest-build-provenance@")
+    ]
+    assert len(attest_steps) == 2
+    single_step = next(s for s in attest_steps if "subject-path" in (s.get("with") or {}))
+    batch_step = next(s for s in attest_steps if "subject-digest" in (s.get("with") or {}))
+
+    assert "inputs.batch-manifest == ''" in single_step["if"]
+    assert single_step["with"]["subject-path"] == "${{ steps.run_prepare.outputs.attestation-path }}"
+    assert "inputs.batch-manifest != ''" in batch_step["if"]
+    assert batch_step["with"]["subject-digest"] == "sha256:${{ steps.run_prepare.outputs.manifest-sha256 }}"
+    assert batch_step["with"]["subject-name"] == "cns-hub-batch-attestation.json"
+    assert single_step["uses"] == batch_step["uses"]
+
+
+def test_rfc8785_float_canonical_json_and_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rep = _load_reporter()
+
+    cases: list[tuple[float, str]] = [
+        (0.0, "0"),
+        (-0.0, "0"),
+        (1000.0, "1000"),
+        (-42.75, "-42.75"),
+        (0.00005, "0.00005"),
+        (1e-5, "0.00001"),
+        (1e-6, "0.000001"),
+        (1e-7, "1e-7"),
+        (1.23e-7, "1.23e-7"),
+        (1e20, "100000000000000000000"),
+        (1.2345678901234567e20, "123456789012345670000"),
+        (1e21, "1e+21"),
+        (1.23e21, "1.23e+21"),
+    ]
+    for val, expected in cases:
+        assert rep._format_es_number(val) == expected
+        assert rep._batch_canonical_json_bytes({"m": val}).decode("utf-8") == f'{{"m":{expected}}}'
+    # Integers beyond MAX_SAFE_INTEGER also encode identically to ES2015 Number::toString
+    assert rep._batch_canonical_json_bytes({"m": 10**21}).decode("utf-8") == '{"m":1e+21}'
+    assert rep._batch_canonical_json_bytes({"m": 123456789012345673728}).decode("utf-8") == '{"m":123456789012345670000}'
+
+    # _batch_require_finite_metric keeps integral floats > MAX_SAFE_INTEGER as float
+    assert isinstance(rep._batch_require_finite_metric(1.2345678901234567e20), float)
+    assert isinstance(rep._batch_require_finite_metric(1e21), float)
+    assert type(rep._batch_require_finite_metric(float(9007199254740991))) is int
+
+    # Live cross-check against Node.js JSON.stringify when available on PATH
+    import shutil
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        js_vals = [v for v, _ in cases]
+        node_out = subprocess.check_output(
+            [node_bin, "-e", "const xs = JSON.parse(process.argv[1]); console.log(JSON.stringify(xs.map(x => JSON.stringify({m:x}))));", json.dumps(js_vals)],
+            text=True,
+        )
+        js_serialized = json.loads(node_out)
+        for (val, _expected), js_str in zip(cases, js_serialized):
+            # JSON.parse converts -0.0 to 0 in argv, which also serializes as "0"
+            assert rep._batch_canonical_json_bytes({"m": val}).decode("utf-8") == js_str
+
+    # Cross-repo manifest.py envelope round-trip for 1e21 and 1.2345678901234567e20
+    hub_eval_dir = (
+        Path(os.environ["HUB_EVALUATOR_DIR"])
+        if os.environ.get("HUB_EVALUATOR_DIR")
+        else (ROOT.parent / "hub-evaluator")
+    )
+    ref_path = hub_eval_dir / "runners" / "batch_heat" / "manifest.py"
+    if ref_path.is_file():
+        spec = importlib.util.spec_from_file_location("hub_eval_batch_manifest_p1", str(ref_path))
+        assert spec and spec.loader
+        ref_mod = importlib.util.module_from_spec(spec)
+        sys.modules["hub_eval_batch_manifest_p1"] = ref_mod
+        spec.loader.exec_module(ref_mod)
+        large_entries = [
+            _sample_batch_entry(1, metric_value=1.2345678901234567e20),
+            _sample_batch_entry(2, metric_value=1e21),
+        ]
+        large_env = ref_mod.build_batch_heat_envelope(
+            swarm_slug="acme/demo-duel",
+            heat_id="heat-large-floats",
+            epoch_pack_id="E01",
+            entries=large_entries,
+        )
+        ok, errs = ref_mod.verify_batch_heat_envelope(large_env)
+        assert ok, errs
+        clean_large, raw_large, digest_large = rep.validate_batch_manifest_for_post(large_env)
+        assert raw_large == ref_mod.canonical_json_bytes(large_env)
+        assert b'"metric_value":123456789012345670000' in raw_large
+        assert b'"metric_value":1e+21' in raw_large
+        assert clean_large["manifest_sha256"] == large_env["manifest_sha256"]
+        assert digest_large == hashlib.sha256(raw_large).hexdigest()
+
+    # _set_output rejects \r, \n, \x00 in name or value
+    gh_out = tmp_path / "out.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(gh_out))
+    for bad_name, bad_val in (
+        ("a\nb", "ok"),
+        ("a\rb", "ok"),
+        ("a\x00b", "ok"),
+        ("ok", "line1\ninjected=true"),
+        ("ok", "val\r"),
+        ("ok", "val\x00"),
+    ):
+        with pytest.raises(rep.ReporterError) as exc_info:
+            rep._set_output(bad_name, bad_val)
+        assert exc_info.value.code == "invalid_output_value"
+    assert not gh_out.exists()
+
+    # Batch manifest rejects invalid weight_class and accepts all VALID_WEIGHT_CLASSES
+    for wc in sorted(rep.VALID_WEIGHT_CLASSES):
+        entry = {**_sample_batch_entry(1, metric_value=0.00005), "weight_class": wc}
+        clean, raw_bytes, _digest = rep.validate_batch_manifest_for_post(_build_local_batch_manifest(rep, [entry]))
+        assert clean["entries"][0]["weight_class"] == wc
+        assert b'"metric_value":0.00005' in raw_bytes
+
+    bad_wc_entry = {**_sample_batch_entry(1), "weight_class": "bogus_class"}
+    with pytest.raises(rep.ReporterError) as exc_info:
+        rep.validate_batch_manifest_for_post(_build_local_batch_manifest(rep, [bad_wc_entry]))
+    assert exc_info.value.code == "invalid_batch_manifest"

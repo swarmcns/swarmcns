@@ -59,6 +59,10 @@ inputs:
     description: "Directory for cns-hub-attestation.json and temporary state"
     required: false
     default: ""
+  batch-manifest:
+    description: "Optional path to a Tier-1 batch heat Merkle manifest JSON for POST /api/v1/attestations/batch"
+    required: false
+    default: ""
   attest:
     description: "Sign cns-hub-attestation.json with actions/attest-build-provenance during mode=run"
     required: false
@@ -79,6 +83,9 @@ outputs:
   attestation-sha256:
     description: "SHA-256 hex digest of canonical cns-hub-attestation.json"
     value: ${{ steps.run_prepare.outputs.attestation-sha256 }}
+  manifest-sha256:
+    description: "SHA-256 hex digest of verified batch heat manifest (when batch-manifest is set)"
+    value: ${{ steps.run_prepare.outputs.manifest-sha256 || steps.run_submit.outputs.manifest-sha256 }}
   envelope-path:
     description: "Path to gzipped attestation envelope"
     value: ${{ steps.run_prepare.outputs.envelope-path }}
@@ -124,6 +131,7 @@ runs:
         AUTHOR_SLOT_PREFIX: ${{ inputs.author-slot-prefix }}
         TRUSTED_SKEPTIC_SOURCE: ${{ inputs.trusted-skeptic-source }}
         PROTECTED_PATHS: ${{ inputs.protected-paths }}
+        BATCH_MANIFEST: ${{ inputs.batch-manifest }}
         OUT_DIR: ${{ inputs.out-dir }}
         DRY_RUN: ${{ inputs.dry-run }}
         REPORTER_SCRIPT: ${{ github.action_path }}/report.py
@@ -143,13 +151,21 @@ runs:
         if [ -n "$EXPECTED_STAGE1_WORKFLOW_SHA" ]; then ARGS+=(--expected-stage1-workflow-sha "$EXPECTED_STAGE1_WORKFLOW_SHA"); fi
         if [ -n "$TRUSTED_SKEPTIC_SOURCE" ]; then ARGS+=(--trusted-skeptic-source "$TRUSTED_SKEPTIC_SOURCE"); fi
         if [ -n "$PROTECTED_PATHS" ]; then ARGS+=(--protected-paths "$PROTECTED_PATHS"); fi
+        if [ -n "$BATCH_MANIFEST" ]; then ARGS+=(--batch-manifest "$BATCH_MANIFEST"); fi
         python3 "$REPORTER_SCRIPT" "${ARGS[@]}"
 
     - name: Sign canonical attestation provenance
-      if: inputs.mode == 'run' && inputs.attest == 'true' && inputs.dry-run != 'true' && steps.run_prepare.outputs.attestation-path != ''
+      if: inputs.mode == 'run' && inputs.attest == 'true' && inputs.dry-run != 'true' && inputs.batch-manifest == '' && steps.run_prepare.outputs.attestation-path != ''
       uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
       with:
         subject-path: ${{ steps.run_prepare.outputs.attestation-path }}
+
+    - name: Sign canonical batch manifest provenance
+      if: inputs.mode == 'run' && inputs.attest == 'true' && inputs.dry-run != 'true' && inputs.batch-manifest != '' && steps.run_prepare.outputs.manifest-sha256 != ''
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-digest: sha256:${{ steps.run_prepare.outputs.manifest-sha256 }}
+        subject-name: cns-hub-batch-attestation.json
 
     - name: Submit OIDC attestation and evaluate CAS auto-merge
       id: run_submit
@@ -164,6 +180,7 @@ runs:
         AUTO_MERGE_MODE: ${{ inputs.auto-merge-mode }}
         AUTHOR_SLOT_PREFIX: ${{ inputs.author-slot-prefix }}
         TRUSTED_SKEPTIC_SOURCE: ${{ inputs.trusted-skeptic-source }}
+        BATCH_MANIFEST: ${{ inputs.batch-manifest }}
         OUT_DIR: ${{ inputs.out-dir }}
         DRY_RUN: ${{ inputs.dry-run }}
         REPORTER_SCRIPT: ${{ github.action_path }}/report.py
@@ -180,5 +197,6 @@ runs:
         if [ -n "$HUB_URL" ]; then ARGS+=(--hub-url "$HUB_URL"); fi
         if [ -n "$OIDC_AUDIENCE" ]; then ARGS+=(--oidc-audience "$OIDC_AUDIENCE"); fi
         if [ -n "$TRUSTED_SKEPTIC_SOURCE" ]; then ARGS+=(--trusted-skeptic-source "$TRUSTED_SKEPTIC_SOURCE"); fi
+        if [ -n "$BATCH_MANIFEST" ]; then ARGS+=(--batch-manifest "$BATCH_MANIFEST"); fi
         if [ "$DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
         python3 "$REPORTER_SCRIPT" "${ARGS[@]}"
