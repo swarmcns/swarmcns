@@ -1102,3 +1102,43 @@ def test_archive_events_chunk_uses_scope_public_and_raises_on_cas_exhaustion(
         with pytest.raises(cns_board.BoardPolicyError, match="CAS retries"):
             cns_board._archive_events_chunk_unlocked(bdir, sample_events_2)
     assert len(recorded_scopes) == 8
+
+
+def test_merge_messages_never_resurrects_already_archived_pinned_critical(tmp_path: Path) -> None:
+    """Already-archived critical messages must never resurrect from a stale peer, while brand-new concurrent criticals behind watermark still enter active lane."""
+    repo = _init_git_repo(tmp_path / "no_resurrect_pinned")
+    esc = cns_board.post_message(
+        repo,
+        from_agent="coord-1",
+        to="@owner",
+        kind="escalation",
+        priority="critical",
+        message="Archived critical",
+    )
+    cns_board.ack_messages(repo, agent="owner", up_to_id=esc["id"])
+    arc = cns_board.archive_board(repo, reason="Clean slate", archived_by="owner")
+    assert arc["ok"] is True
+    watermark = cns_board.get_archive_watermark(repo)
+    assert watermark
+
+    # Stale peer re-pushes the already-archived escalation AND a brand-new unarchived critical at the same timestamp
+    stale_archived = dict(esc)
+    brand_new_crit = {
+        "id": "MSG-20261226-000001-newcrt",
+        "ts": watermark,
+        "from_agent": "peer-2",
+        "to": "@all",
+        "kind": "escalation",
+        "priority": "critical",
+        "needs_human": True,
+        "message": "Brand-new unarchived critical behind watermark",
+    }
+    merged = cns_board._merge_messages(
+        [],
+        [stale_archived, brand_new_crit],
+        repo_root=repo,
+        archive_watermark_ts=watermark,
+    )
+    merged_ids = [m["id"] for m in merged]
+    assert esc["id"] not in merged_ids
+    assert brand_new_crit["id"] in merged_ids

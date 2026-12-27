@@ -9496,41 +9496,53 @@ def _sanitize_url_in_error(text: str) -> str:
     return re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@", r"\1", str(text or ""))
 
 
-def _archive_older_remote_messages_unlocked(bdir: Path, older_msgs: list[dict[str, Any]]) -> int:
+def _load_archived_message_ids_unlocked(bdir: Path) -> set[str]:
+    """Return the set of message IDs already persisted under ``.cns-board/archive/``."""
+    adir = _archive_dir(bdir)
+    seen_ids: set[str] = set()
+    if not adir.is_dir():
+        return seen_ids
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    _reg = cns_storage.StoreRegistry.for_repo(bdir.parent)
+    _prov = _reg.get_provider(cns_storage.DEFAULT_MOUNT)
+    _viewer = cns_storage.ViewerContext.local_cli()
+    for p in adir.rglob("board-*.jsonl"):
+        try:
+            _raw_bytes, _ = _prov.read_local_path_bounded(p, viewer=_viewer)
+            for line in _raw_bytes.decode("utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict) and obj.get("id"):
+                        seen_ids.add(str(obj["id"]))
+                except json.JSONDecodeError:
+                    continue
+        except Exception:  # noqa: BLE001
+            continue
+    return seen_ids
+
+
+def _archive_older_remote_messages_unlocked(
+    bdir: Path,
+    older_msgs: list[dict[str, Any]],
+    *,
+    seen_ids: set[str] | None = None,
+) -> int:
     """Append incoming remote messages older than watermark to `.cns-board/archive/` (deduped by id)."""
     if not older_msgs:
         return 0
-    adir = _archive_dir(bdir)
-    seen_ids: set[str] = set()
-    if adir.is_dir():
-        try:
-            import cns_storage  # type: ignore[import-not-found]
-        except ImportError:  # pragma: no cover
-            from . import cns_storage  # type: ignore[no-redef]
-        _reg = cns_storage.StoreRegistry.for_repo(bdir.parent)
-        _prov = _reg.get_provider(cns_storage.DEFAULT_MOUNT)
-        _viewer = cns_storage.ViewerContext.local_cli()
-        for p in adir.rglob("board-*.jsonl"):
-            try:
-                _raw_bytes, _ = _prov.read_local_path_bounded(p, viewer=_viewer)
-                for line in _raw_bytes.decode("utf-8", errors="replace").splitlines():
-                    s = line.strip()
-                    if not s:
-                        continue
-                    try:
-                        obj = json.loads(s)
-                        if isinstance(obj, dict) and obj.get("id"):
-                            seen_ids.add(str(obj["id"]))
-                    except json.JSONDecodeError:
-                        continue
-            except Exception:  # noqa: BLE001
-                continue
+    known_ids = set(seen_ids) if seen_ids is not None else _load_archived_message_ids_unlocked(bdir)
     fresh: list[dict[str, Any]] = []
     for m in older_msgs:
         mid = str(m.get("id") or "")
-        if not mid or mid in seen_ids:
+        if not mid or mid in known_ids:
             continue
-        seen_ids.add(mid)
+        known_ids.add(mid)
         fresh.append(m)
     if not fresh:
         return 0
@@ -10171,6 +10183,7 @@ def _merge_messages(
         )
 
     older_than_watermark: list[dict[str, Any]] = []
+    archived_ids_cache: set[str] | None = None
     for m in remote:
         mid = str(m.get("id") or "")
         if not mid or mid in by_id:
@@ -10233,6 +10246,11 @@ def _merge_messages(
             if (wm_dt is not None and m_dt is not None and m_dt <= wm_dt) or (
                 (wm_dt is None or m_dt is None) and m_ts and m_ts <= eff_watermark
             ):
+                if bdir is not None:
+                    if archived_ids_cache is None:
+                        archived_ids_cache = _load_archived_message_ids_unlocked(bdir)
+                    if mid in archived_ids_cache:
+                        continue
                 if not _is_pinned_critical_message(
                     san,
                     0,
@@ -10269,7 +10287,9 @@ def _merge_messages(
         kept_eph_rev = kept_eph_rev[-MAX_BOARD_MESSAGES:]
 
     if older_than_watermark and bdir is not None:
-        _archive_older_remote_messages_unlocked(bdir, older_than_watermark)
+        _archive_older_remote_messages_unlocked(
+            bdir, older_than_watermark, seen_ids=archived_ids_cache
+        )
     if overflow_pairs and bdir is not None:
         overflow_pairs.sort(key=lambda pair: pair[0])
         _write_archive_chunk_unlocked(
