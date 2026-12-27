@@ -3148,6 +3148,9 @@
     if (typeof hebbianThemeRedraw === "function") {
       try { hebbianThemeRedraw(); } catch (_e) {}
     }
+    if (_HAS_WINDOW && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+      try { window.dispatchEvent(new CustomEvent("cns-theme-change")); } catch (_e2) {}
+    }
   }
 
   function applyTheme(mode, persist, opts) {

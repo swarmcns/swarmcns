@@ -228,7 +228,8 @@
     ".cns-ml-search-form{display:flex;flex-wrap:wrap;align-items:center;gap:6px;flex:1;justify-content:flex-end;min-width:200px;}",
     ".cns-ml-search-input{border:1px solid var(--border-strong,#cbd5e1);background:var(--bg-elevated,#f8fafc);color:var(--text-primary,#0f172a);border-radius:6px;padding:4px 9px;font-size:12px;min-width:160px;max-width:280px;flex:1;}",
     ".cns-ml-cluster-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:8px;margin-top:8px;}",
-    ".cns-ml-cluster-card{display:flex;flex-direction:column;align-items:flex-start;gap:4px;text-align:start;background:var(--bg-elevated,#f8fafc);border:1px solid var(--border,#dce3ee);border-radius:8px;padding:9px 10px;color:inherit;cursor:pointer;font-size:12px;}",
+    ".cns-ml-cluster-card{display:flex;flex-direction:column;align-items:flex-start;gap:4px;text-align:start;background:var(--bg-elevated,#f8fafc);border:1px solid var(--border,#dce3ee);border-radius:8px;padding:9px 10px;color:inherit;cursor:pointer;font-size:12px;min-width:0;overflow:hidden;}",
+    ".cns-ml-cluster-card strong{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;}",
     ".cns-ml-cluster-card:hover,.cns-ml-cluster-card:focus-visible,.cns-ml-cluster-card.is-active{border-color:var(--accent,#2563eb);background:var(--accent-soft,#e8f0fe);outline:none;}",
     ".cns-ml-cluster-bar{display:flex;width:100%;height:5px;border-radius:999px;overflow:hidden;background:var(--bg-subtle,#eef2f7);}",
     ".cns-ml-cluster-bar span{height:100%;display:block;}",
@@ -924,8 +925,8 @@
     var count = nodes.length;
     var cfg = opts || {};
     var cellSize = num(cfg.cellSize, SPATIAL_CELL_SIZE);
-    var colGap = num(cfg.colGap, count > 2000 ? 64 : 112);
-    var rowGap = num(cfg.rowGap, count > 2000 ? 12 : 24);
+    var colGap = num(cfg.colGap, count > 2000 ? 64 : (count <= 60 ? 188 : 128));
+    var rowGap = num(cfg.rowGap, count > 2000 ? 12 : (count <= 60 ? 32 : 24));
     var padX = 48;
     var padY = 36;
 
@@ -1281,8 +1282,9 @@
 
     // 4. Crisp labels when zoomed in or node count is compact
     if (layout.count <= 45 || zoom >= 1.55) {
-      ctx.fillStyle = view.labelColor || (isDark ? "#e2e8f0" : "#1e293b");
-      ctx.font = "11px sans-serif";
+      ctx.fillStyle = view.labelColor || (isDark ? "#e2e8f0" : "#0f172a");
+      ctx.font = "500 11px sans-serif";
+      ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       var labelsDrawn = 0;
       for (var li = 0; li < layout.count && labelsDrawn < 120; li++) {
@@ -1290,10 +1292,11 @@
         var ly = layout.ys[li];
         if (lx < visMinX || lx > visMaxX || ly < visMinY || ly > visMaxY) continue;
         var lNode = layout.nodes[li];
-        var title = sanitizeText((lNode && (lNode.title || lNode.node_id)) || "").slice(0, 26);
+        var rawTitle = sanitizeText((lNode && (lNode.title || lNode.node_id)) || "");
+        var title = rawTitle.length > 24 ? (rawTitle.slice(0, 23) + "\u2026") : rawTitle;
         if (title) {
           ctx.globalAlpha = lineage && !lineage.nodeSet.has(li) ? 0.35 : 1;
-          ctx.fillText(title, lx + layout.radii[li] + 4, ly);
+          ctx.fillText(title, lx + layout.radii[li] + 6, ly);
           labelsDrawn += 1;
         }
       }
@@ -1843,6 +1846,12 @@
 
     function detectDarkTheme() {
       try {
+        var meta = doc && typeof doc.querySelector === "function"
+          ? doc.querySelector('meta[name="color-scheme"]')
+          : null;
+        var mc = meta ? String(meta.getAttribute("content") || meta.content || "").trim().toLowerCase() : "";
+        if (mc === "light") return false;
+        if (mc === "dark") return true;
         var de = doc && doc.documentElement;
         if (de && (de.getAttribute("data-theme") === "dark" || (de.classList && de.classList.contains("dark")))) return true;
         if (de && de.getAttribute("data-theme") === "light") return false;
@@ -1851,6 +1860,12 @@
         }
       } catch (_tErr) {}
       return false;
+    }
+
+    if (rootScope && typeof rootScope.addEventListener === "function") {
+      rootScope.addEventListener("cns-theme-change", function () {
+        repaintCanvas();
+      });
     }
 
     function fitViewToLayout() {

@@ -748,8 +748,20 @@
 
       var isDark = false;
       try {
-        var de = doc && doc.documentElement;
-        isDark = Boolean(de && (de.getAttribute("data-theme") === "dark" || (de.classList && de.classList.contains("dark"))));
+        var meta = doc && typeof doc.querySelector === "function"
+          ? doc.querySelector('meta[name="color-scheme"]')
+          : null;
+        var mc = meta ? String(meta.getAttribute("content") || meta.content || "").trim().toLowerCase() : "";
+        if (mc === "light") isDark = false;
+        else if (mc === "dark") isDark = true;
+        else {
+          var de = doc && doc.documentElement;
+          if (de && (de.getAttribute("data-theme") === "dark" || (de.classList && de.classList.contains("dark")))) isDark = true;
+          else if (de && de.getAttribute("data-theme") === "light") isDark = false;
+          else if (rootScope && typeof rootScope.matchMedia === "function") {
+            isDark = Boolean(rootScope.matchMedia("(prefers-color-scheme: dark)").matches);
+          }
+        }
       } catch (_tErr) {
         isDark = false;
       }
