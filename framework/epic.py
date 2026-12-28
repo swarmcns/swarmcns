@@ -27071,12 +27071,9 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
     if cmd == "storage":
         return bool(getattr(args, "apply", False))
     if cmd == "pod":
-        pcmd = str(getattr(args, "pod_cmd", "") or "")
-        if pcmd in {"plan", "doctor"}:
-            return False
-        if pcmd in {"bootstrap", "drain", "rebalance"}:
-            return bool(getattr(args, "apply", False))
-        return False
+        import cns_pods as _cns_pods_mut  # noqa: PLC0415
+
+        return bool(_cns_pods_mut.is_pod_subcommand_mutating(args))
     if cmd == "epic":
         ecmd = str(getattr(args, "epic_cmd", "") or "")
         if ecmd == "split":
