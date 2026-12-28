@@ -13004,6 +13004,414 @@ dialog.rewind-dialog {
   text-align: left;
 }
 
+/* Generic Declarative Extension Admin Workspace (only rendered when a trusted plugin registers placement="top_level") */
+.ext-admin-root {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.ext-admin-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ext-admin-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.ext-admin-subtitle,
+.ext-admin-section-intro,
+.ext-admin-dialog-desc {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.ext-admin-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ext-admin-subtabs {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  overflow-x: auto;
+  scroll-snap-type: inline proximity;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 2px;
+}
+
+.ext-admin-subtab {
+  position: relative;
+  flex: none;
+  scroll-snap-align: start;
+  background: transparent;
+  border: none;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+}
+
+.ext-admin-subtab:hover {
+  color: var(--text-primary);
+  background: var(--bg-subtle);
+}
+
+.ext-admin-subtab[aria-selected="true"] {
+  color: var(--accent);
+}
+
+.ext-admin-subtab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -2px;
+  border-block-end: 3px solid var(--accent);
+}
+
+.ext-admin-subtab-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.ext-admin-section-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ext-admin-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  box-shadow: var(--shadow-sm);
+}
+
+.ext-admin-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.ext-admin-card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.ext-admin-help-disclosure {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ext-admin-help-disclosure summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.ext-admin-help-disclosure p {
+  margin: 6px 0 0;
+  max-width: 60ch;
+  line-height: 1.45;
+}
+
+.ext-admin-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+}
+
+.ext-admin-kpi {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+}
+
+.ext-admin-kpi-label {
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.ext-admin-kpi-val {
+  margin-top: 4px;
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.ext-admin-kpi.is-ok .ext-admin-kpi-val { color: var(--ok); }
+.ext-admin-kpi.is-warn .ext-admin-kpi-val { color: var(--warn); }
+.ext-admin-kpi.is-danger .ext-admin-kpi-val { color: var(--danger); }
+.ext-admin-kpi.is-accent .ext-admin-kpi-val { color: var(--accent); }
+
+.ext-admin-kpi-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ext-admin-banner {
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 13px;
+}
+
+.ext-admin-banner.is-ok { border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+.ext-admin-banner.is-warn { border-color: color-mix(in srgb, var(--warn) 50%, var(--border)); }
+.ext-admin-banner.is-danger { border-color: color-mix(in srgb, var(--danger) 50%, var(--border)); }
+.ext-admin-banner-body { margin: 4px 0 0; color: var(--text-secondary); }
+
+.ext-admin-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.ext-admin-pill.is-ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+.ext-admin-pill.is-warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+.ext-admin-pill.is-danger { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+.ext-admin-pill.is-accent { background: var(--accent-soft); color: var(--accent); }
+
+.ext-admin-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ext-admin-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.ext-admin-check-main { flex: 1; min-width: 0; font-size: 13px; }
+.ext-admin-check-detail { font-size: 12px; color: var(--text-secondary); margin-top: 2px; }
+
+.ext-admin-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ext-admin-table-tools { margin-bottom: 10px; }
+
+.ext-admin-table-wrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
+}
+
+.ext-admin-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 13px;
+}
+
+.ext-admin-table th,
+.ext-admin-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: start;
+  vertical-align: middle;
+}
+
+.ext-admin-table thead th {
+  position: sticky;
+  inset-block-start: 0;
+  background: var(--bg-elevated);
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-secondary);
+  z-index: 1;
+}
+
+.ext-admin-mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.ext-admin-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ext-admin-empty,
+.ext-admin-loading {
+  color: var(--text-secondary);
+  font-size: 13px;
+  padding: 12px 4px;
+}
+
+@container (width < 600px) {
+  .ext-admin-responsive-table,
+  .ext-admin-responsive-table thead,
+  .ext-admin-responsive-table tbody,
+  .ext-admin-responsive-table tr,
+  .ext-admin-responsive-table th,
+  .ext-admin-responsive-table td {
+    display: block;
+  }
+
+  .ext-admin-responsive-table thead {
+    display: none;
+  }
+
+  .ext-admin-responsive-table tr {
+    margin-block-end: 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 8px;
+    background: var(--bg-elevated);
+  }
+
+  .ext-admin-responsive-table th,
+  .ext-admin-responsive-table td {
+    border-bottom: none;
+    padding: 4px 2px;
+  }
+
+  .ext-admin-responsive-table td::before {
+    content: attr(data-label) ": ";
+    font-weight: 650;
+    color: var(--text-secondary);
+  }
+}
+
+dialog.ext-admin-dialog:modal {
+  overscroll-behavior: contain;
+  max-width: min(600px, calc(100vw - 24px));
+  width: 100%;
+}
+
+dialog.ext-admin-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.ext-admin-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ext-admin-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.ext-admin-field-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.ext-admin-field-label {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ext-admin-field-help {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ext-admin-input {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.ext-admin-search {
+  max-width: 320px;
+}
+
+.ext-admin-confirm-box {
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border));
+  background: color-mix(in srgb, var(--danger) 6%, var(--bg-elevated));
+}
+
+.ext-admin-dialog-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.ext-admin-result-box {
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 12px;
+}
+
+.ext-admin-result-box.is-ok { border-color: color-mix(in srgb, var(--ok) 50%, var(--border)); }
+.ext-admin-result-box.is-danger { border-color: color-mix(in srgb, var(--danger) 50%, var(--border)); }
+
+.ext-admin-pre {
+  margin: 6px 0 0;
+  max-height: 220px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 
 
 

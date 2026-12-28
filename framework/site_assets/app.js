@@ -7190,6 +7190,7 @@
     syncMissionTab();
     syncBoardTab();
     syncFinopsTab();
+    syncTopLevelExtensionTabs();
     renderReadonlyModeBanner();
     renderWhatsNewBanner();
     renderRegistrationBanner();
@@ -7250,8 +7251,777 @@
     return merged;
   }
 
+  function getTopLevelExtensionTabs() {
+    return getExtensionTabs().filter((tab) => (
+      String(tab.placement || "mission").toLowerCase() === "top_level"
+      && String(tab.kind || "declarative").toLowerCase() === "declarative"
+      && tab.allowed !== false
+    ));
+  }
+
+  function getMissionExtensionTabs() {
+    return getExtensionTabs().filter((tab) => String(tab.placement || "mission").toLowerCase() !== "top_level");
+  }
+
+  function syncTopLevelExtensionTabs() {
+    if (!_HAS_DOCUMENT) return;
+    const topTabs = getTopLevelExtensionTabs();
+    const validIds = new Set(topTabs.map((t) => `ext-${String(t.id || "").toLowerCase()}`));
+    document.querySelectorAll(".tab-btn[data-ext-top-tab='true']").forEach((btn) => {
+      if (!validIds.has(btn.dataset.tab)) btn.remove();
+    });
+    document.querySelectorAll(".tab-panel[data-ext-top-panel='true']").forEach((panel) => {
+      const pid = panel.id.startsWith("panel-") ? panel.id.slice("panel-".length) : "";
+      if (!validIds.has(pid)) panel.remove();
+    });
+    if (!topTabs.length) return;
+
+    let btnAnchor = document.getElementById("tab-finops")
+      || document.getElementById("tab-chronology")
+      || document.getElementById("tab-audit");
+    let panelAnchor = document.getElementById("panel-finops")
+      || document.getElementById("panel-chronology")
+      || document.getElementById("panel-audit");
+
+    for (const tab of topTabs) {
+      const tid = String(tab.id || "").toLowerCase();
+      const tabKey = `ext-${tid}`;
+      let btn = document.getElementById(`tab-${tabKey}`);
+      if (!btn && btnAnchor && typeof btnAnchor.insertAdjacentElement === "function") {
+        btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tab-btn";
+        btn.setAttribute("role", "tab");
+        btn.id = `tab-${tabKey}`;
+        btn.dataset.tab = tabKey;
+        btn.dataset.extTopTab = "true";
+        btn.setAttribute("aria-controls", `panel-${tabKey}`);
+        btn.addEventListener("click", () => setTab(tabKey));
+        btnAnchor.insertAdjacentElement("afterend", btn);
+      }
+      if (btn) {
+        btn.setAttribute("aria-selected", String(state.tab === tabKey));
+        _clearEl(btn);
+        const lbl = document.createElement("span");
+        lbl.textContent = String(tab.label || tab.id);
+        btn.appendChild(lbl);
+        if (typeof tab.badge_count === "number" && Number.isFinite(tab.badge_count)) {
+          const badge = document.createElement("span");
+          badge.className = "tab-count";
+          badge.textContent = String(tab.badge_count);
+          btn.appendChild(document.createTextNode(" "));
+          btn.appendChild(badge);
+        }
+        if (tab.description) btn.title = String(tab.description);
+        btnAnchor = btn;
+      }
+
+      let panel = document.getElementById(`panel-${tabKey}`);
+      if (!panel && panelAnchor && typeof panelAnchor.insertAdjacentElement === "function") {
+        panel = document.createElement("section");
+        panel.id = `panel-${tabKey}`;
+        panel.className = state.tab === tabKey ? "tab-panel active" : "tab-panel";
+        panel.setAttribute("role", "tabpanel");
+        panel.setAttribute("aria-labelledby", `tab-${tabKey}`);
+        panel.dataset.extTopPanel = "true";
+        panelAnchor.insertAdjacentElement("afterend", panel);
+      }
+      if (panel) panelAnchor = panel;
+    }
+  }
+
+  function _openDeclarativeAdminActionDialog(actionSpec, onCompleted) {
+    if (!_HAS_DOCUMENT || !actionSpec || typeof actionSpec !== "object") return;
+    const endpoint = String(actionSpec.endpoint || "").trim();
+    const dryRunEndpoint = String(actionSpec.dry_run_endpoint || "").trim();
+    if (!_isSafePluginEndpoint(endpoint, false)) {
+      if (typeof showToast === "function") showToast("Invalid plugin action endpoint.", "error");
+      return;
+    }
+    if (dryRunEndpoint && !_isSafePluginEndpoint(dryRunEndpoint, false)) {
+      if (typeof showToast === "function") showToast("Invalid plugin dry-run endpoint.", "error");
+      return;
+    }
+
+    const prevDialog = document.getElementById("extAdminActionDialog");
+    if (prevDialog) prevDialog.remove();
+
+    const dlg = document.createElement("dialog");
+    dlg.id = "extAdminActionDialog";
+    dlg.className = "inspector-dialog ext-admin-dialog";
+    const isDestructive = Boolean(actionSpec.destructive);
+    dlg.setAttribute("closedby", isDestructive ? "closerequest" : "any");
+    dlg.setAttribute("aria-labelledby", "extAdminDialogTitle");
+
+    const hdr = document.createElement("div");
+    hdr.className = "inspector-header";
+    const titleWrap = document.createElement("div");
+    const h1 = document.createElement("h1");
+    h1.id = "extAdminDialogTitle";
+    h1.className = "inspector-title";
+    h1.textContent = String(actionSpec.title || actionSpec.label || "Action");
+    titleWrap.appendChild(h1);
+    if (actionSpec.description) {
+      const desc = document.createElement("p");
+      desc.className = "ext-admin-dialog-desc";
+      desc.textContent = String(actionSpec.description);
+      titleWrap.appendChild(desc);
+    }
+    hdr.appendChild(titleWrap);
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn btn-sm btn-quiet";
+    closeBtn.textContent = "Close";
+    closeBtn.addEventListener("click", () => dlg.close("cancel"));
+    hdr.appendChild(closeBtn);
+    dlg.appendChild(hdr);
+
+    const body = document.createElement("div");
+    body.className = "inspector-body ext-admin-dialog-body";
+
+    const isWritable = Boolean(RUNTIME && RUNTIME.writable);
+    if (!isWritable) {
+      const roBanner = document.createElement("div");
+      roBanner.className = "ext-admin-banner is-warn";
+      roBanner.textContent = "This Dashboard is currently running in read-only mode. Start the server in writable mode to run administrative actions.";
+      body.appendChild(roBanner);
+    }
+
+    const form = document.createElement("form");
+    form.className = "ext-admin-form";
+    form.noValidate = false;
+    const fields = Array.isArray(actionSpec.fields) ? actionSpec.fields : [];
+    const fieldInputs = new Map();
+
+    for (const f of fields) {
+      if (!f || typeof f !== "object" || !f.name) continue;
+      const fname = String(f.name);
+      const ftype = String(f.type || "text").toLowerCase();
+      const row = document.createElement("label");
+      row.className = ftype === "checkbox" ? "ext-admin-field ext-admin-field-check" : "ext-admin-field";
+      const lbl = document.createElement("span");
+      lbl.className = "ext-admin-field-label";
+      lbl.textContent = String(f.label || fname) + (f.required ? " *" : "");
+
+      let inputEl;
+      if (ftype === "select") {
+        inputEl = document.createElement("select");
+        inputEl.className = "ext-admin-input";
+        const opts = Array.isArray(f.options) ? f.options : [];
+        for (const opt of opts) {
+          const o = document.createElement("option");
+          if (opt && typeof opt === "object") {
+            o.value = String(opt.value ?? "");
+            o.textContent = String(opt.label ?? opt.value ?? "");
+          } else {
+            o.value = String(opt ?? "");
+            o.textContent = String(opt ?? "");
+          }
+          if (f.default !== undefined && String(f.default) === o.value) o.selected = true;
+          inputEl.appendChild(o);
+        }
+      } else if (ftype === "textarea") {
+        inputEl = document.createElement("textarea");
+        inputEl.className = "ext-admin-input ext-admin-textarea";
+        inputEl.rows = Number(f.rows) || 3;
+        if (f.default !== undefined) inputEl.value = String(f.default);
+      } else if (ftype === "checkbox") {
+        inputEl = document.createElement("input");
+        inputEl.type = "checkbox";
+        inputEl.checked = Boolean(f.default);
+      } else {
+        inputEl = document.createElement("input");
+        inputEl.type = ["text", "number", "password"].includes(ftype) ? ftype : "text";
+        inputEl.className = "ext-admin-input";
+        inputEl.autocomplete = "off";
+        if (f.default !== undefined && f.default !== null) inputEl.value = String(f.default);
+      }
+      if (f.placeholder && ftype !== "checkbox" && ftype !== "select") inputEl.placeholder = String(f.placeholder);
+      if (f.required && ftype !== "checkbox") inputEl.required = true;
+      if (f.readonly) inputEl.readOnly = true;
+
+      if (ftype === "checkbox") {
+        row.appendChild(inputEl);
+        row.appendChild(lbl);
+      } else {
+        row.appendChild(lbl);
+        row.appendChild(inputEl);
+      }
+      if (f.help) {
+        const helpEl = document.createElement("span");
+        helpEl.className = "ext-admin-field-help";
+        helpEl.textContent = String(f.help);
+        row.appendChild(helpEl);
+      }
+      form.appendChild(row);
+      fieldInputs.set(fname, { el: inputEl, type: ftype });
+    }
+
+    let confirmInput = null;
+    const confirmToken = String(actionSpec.confirm_text || "").trim();
+    if (confirmToken) {
+      const cRow = document.createElement("label");
+      cRow.className = "ext-admin-field ext-admin-confirm-box";
+      const cLbl = document.createElement("span");
+      cLbl.className = "ext-admin-field-label";
+      cLbl.textContent = `Type "${confirmToken}" to confirm this action`;
+      confirmInput = document.createElement("input");
+      confirmInput.type = "text";
+      confirmInput.className = "ext-admin-input";
+      confirmInput.autocomplete = "off";
+      confirmInput.placeholder = confirmToken;
+      cRow.appendChild(cLbl);
+      cRow.appendChild(confirmInput);
+      form.appendChild(cRow);
+    }
+
+    const resultBox = document.createElement("div");
+    resultBox.className = "ext-admin-result-box";
+    resultBox.hidden = true;
+    form.appendChild(resultBox);
+
+    const footer = document.createElement("div");
+    footer.className = "ext-admin-dialog-footer";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn btn-quiet";
+    cancelBtn.textContent = "Cancel";
+    if (isDestructive) cancelBtn.autofocus = true;
+    cancelBtn.addEventListener("click", () => dlg.close("cancel"));
+    footer.appendChild(cancelBtn);
+
+    const collectPayload = (isDry) => {
+      const payload = Object.assign({}, actionSpec.static_payload && typeof actionSpec.static_payload === "object" ? actionSpec.static_payload : {});
+      for (const [k, info] of fieldInputs.entries()) {
+        if (info.type === "checkbox") payload[k] = Boolean(info.el.checked);
+        else if (info.type === "number") payload[k] = info.el.value === "" ? null : Number(info.el.value);
+        else payload[k] = info.el.value;
+      }
+      if (isDry) payload.dry_run = true;
+      return payload;
+    };
+
+    const showResult = (ok, data, prefix) => {
+      resultBox.hidden = false;
+      resultBox.className = ok ? "ext-admin-result-box is-ok" : "ext-admin-result-box is-danger";
+      _clearEl(resultBox);
+      const heading = document.createElement("strong");
+      heading.textContent = prefix || (ok ? "Completed" : "Blocked / Error");
+      resultBox.appendChild(heading);
+      const pre = document.createElement("pre");
+      pre.className = "ext-admin-pre";
+      pre.textContent = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+      resultBox.appendChild(pre);
+    };
+
+    let dryRunPassed = !dryRunEndpoint;
+    const submitBtn = document.createElement("button");
+    submitBtn.type = "submit";
+    submitBtn.className = isDestructive ? "btn btn-danger" : "btn btn-primary";
+    submitBtn.textContent = String(actionSpec.submit_label || actionSpec.label || "Apply");
+
+    const syncSubmitEnabled = () => {
+      const confirmOk = !confirmToken || (confirmInput && confirmInput.value.trim() === confirmToken);
+      submitBtn.disabled = !isWritable || !confirmOk || !dryRunPassed;
+    };
+
+    if (dryRunEndpoint) {
+      const previewBtn = document.createElement("button");
+      previewBtn.type = "button";
+      previewBtn.className = "btn";
+      previewBtn.textContent = "Run Dry-Run Preview";
+      previewBtn.disabled = !isWritable;
+      previewBtn.addEventListener("click", async () => {
+        if (!form.reportValidity()) return;
+        previewBtn.disabled = true;
+        try {
+          const { res, data } = await apiPostJson(dryRunEndpoint, collectPayload(true), { silentSync: true });
+          const ok = Boolean(res && res.ok && data && data.ok !== false);
+          dryRunPassed = ok;
+          showResult(ok, data, ok ? "Dry-Run Preview Passed — Ready to Apply" : "Dry-Run Preview Blocked");
+          syncSubmitEnabled();
+        } catch (err) {
+          dryRunPassed = false;
+          showResult(false, String(err && err.message ? err.message : err), "Dry-Run Request Failed");
+          syncSubmitEnabled();
+        } finally {
+          previewBtn.disabled = !isWritable;
+        }
+      });
+      footer.appendChild(previewBtn);
+    }
+
+    if (confirmInput) confirmInput.addEventListener("input", syncSubmitEnabled);
+    syncSubmitEnabled();
+    footer.appendChild(submitBtn);
+    form.appendChild(footer);
+
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (submitBtn.disabled || !form.reportValidity()) return;
+      submitBtn.disabled = true;
+      try {
+        const { res, data } = await apiPostJson(endpoint, collectPayload(false));
+        const ok = Boolean(res && res.ok && data && data.ok !== false);
+        showResult(ok, data, ok ? "Action Succeeded" : "Action Failed");
+        if (ok) {
+          if (typeof showToast === "function") showToast(String(data.message || actionSpec.success_message || "Action completed."), "success");
+          if (typeof onCompleted === "function") onCompleted(data);
+        } else {
+          if (typeof showToast === "function") showToast(String((data && (data.error || data.message)) || "Action failed."), "error");
+        }
+      } catch (err) {
+        showResult(false, String(err && err.message ? err.message : err), "Request Error");
+      } finally {
+        syncSubmitEnabled();
+      }
+    });
+
+    body.appendChild(form);
+    dlg.appendChild(body);
+    dlg.addEventListener("close", () => {
+      dlg.returnValue = "";
+      dlg.remove();
+    });
+    if (!("closedBy" in HTMLDialogElement.prototype) && !isDestructive) {
+      let pressedOutside = false;
+      const outside = (e) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      dlg.addEventListener("pointerdown", (e) => { pressedOutside = outside(e); });
+      dlg.addEventListener("pointerup", (e) => { if (pressedOutside && outside(e)) dlg.close("cancel"); });
+    }
+    document.body.appendChild(dlg);
+    dlg.showModal();
+  }
+
+  function _renderDeclarativeAdminBlock(container, block, onRefresh) {
+    if (!block || typeof block !== "object") return;
+    const btype = String(block.type || "").toLowerCase();
+    const card = document.createElement("section");
+    card.className = "ext-admin-card";
+
+    if (block.title || block.help) {
+      const head = document.createElement("div");
+      head.className = "ext-admin-card-head";
+      if (block.title) {
+        const h3 = document.createElement("h3");
+        h3.className = "ext-admin-card-title";
+        h3.textContent = String(block.title);
+        head.appendChild(h3);
+      }
+      if (block.help) {
+        const det = document.createElement("details");
+        det.className = "ext-admin-help-disclosure";
+        const sum = document.createElement("summary");
+        sum.textContent = "? Explain";
+        const p = document.createElement("p");
+        p.textContent = String(block.help);
+        det.appendChild(sum);
+        det.appendChild(p);
+        head.appendChild(det);
+      }
+      card.appendChild(head);
+    }
+
+    if (btype === "alert_banner") {
+      const tone = String(block.tone || "info").toLowerCase();
+      card.className = `ext-admin-banner is-${["ok", "warn", "danger", "info"].includes(tone) ? tone : "info"}`;
+      if (block.body) {
+        const p = document.createElement("p");
+        p.className = "ext-admin-banner-body";
+        p.textContent = String(block.body);
+        card.appendChild(p);
+      }
+      container.appendChild(card);
+      return;
+    }
+
+    if (btype === "kpi_strip") {
+      const grid = document.createElement("div");
+      grid.className = "ext-admin-kpi-grid";
+      const items = Array.isArray(block.items) ? block.items : [];
+      for (const it of items) {
+        if (!it || typeof it !== "object") continue;
+        const kpi = document.createElement("div");
+        const tone = String(it.tone || "default").toLowerCase();
+        kpi.className = `ext-admin-kpi is-${["ok", "warn", "danger", "accent"].includes(tone) ? tone : "default"}`;
+        const lbl = document.createElement("div");
+        lbl.className = "ext-admin-kpi-label";
+        lbl.textContent = String(it.label || "");
+        const val = document.createElement("div");
+        val.className = "ext-admin-kpi-val";
+        val.textContent = String(it.value ?? "—");
+        kpi.appendChild(lbl);
+        kpi.appendChild(val);
+        if (it.sub) {
+          const sub = document.createElement("div");
+          sub.className = "ext-admin-kpi-sub";
+          sub.textContent = String(it.sub);
+          kpi.appendChild(sub);
+        }
+        grid.appendChild(kpi);
+      }
+      card.appendChild(grid);
+      container.appendChild(card);
+      return;
+    }
+
+    if (btype === "action_bar") {
+      const bar = document.createElement("div");
+      bar.className = "ext-admin-action-bar";
+      const actions = Array.isArray(block.actions) ? block.actions : [];
+      for (const act of actions) {
+        if (!act || typeof act !== "object") continue;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        const variant = String(act.variant || (act.destructive ? "danger" : "secondary")).toLowerCase();
+        btn.className = variant === "primary" ? "btn btn-primary" : variant === "danger" ? "btn btn-danger" : "btn";
+        btn.textContent = String(act.label || "Run");
+        if (act.description) btn.title = String(act.description);
+        btn.addEventListener("click", () => _openDeclarativeAdminActionDialog(act, onRefresh));
+        bar.appendChild(btn);
+      }
+      card.appendChild(bar);
+      container.appendChild(card);
+      return;
+    }
+
+    if (btype === "checklist") {
+      const list = document.createElement("div");
+      list.className = "ext-admin-checklist";
+      const items = Array.isArray(block.items) ? block.items : [];
+      for (const it of items) {
+        if (!it || typeof it !== "object") continue;
+        const row = document.createElement("div");
+        row.className = "ext-admin-check-row";
+        const st = String(it.status || "info").toLowerCase();
+        const badge = document.createElement("span");
+        badge.className = `ext-admin-pill is-${["pass", "ok"].includes(st) ? "ok" : ["fail", "block", "danger"].includes(st) ? "danger" : ["warn", "pending"].includes(st) ? "warn" : "info"}`;
+        badge.textContent = String(it.status || "INFO").toUpperCase();
+        const main = document.createElement("div");
+        main.className = "ext-admin-check-main";
+        const strong = document.createElement("strong");
+        strong.textContent = String(it.label || "");
+        main.appendChild(strong);
+        if (it.detail) {
+          const det = document.createElement("div");
+          det.className = "ext-admin-check-detail";
+          det.textContent = String(it.detail);
+          main.appendChild(det);
+        }
+        row.appendChild(badge);
+        row.appendChild(main);
+        list.appendChild(row);
+      }
+      card.appendChild(list);
+      container.appendChild(card);
+      return;
+    }
+
+    if (btype === "key_value_table") {
+      const wrap = document.createElement("div");
+      wrap.className = "ext-admin-table-wrap";
+      wrap.tabIndex = 0;
+      wrap.setAttribute("role", "region");
+      wrap.setAttribute("aria-label", String(block.title || "Details"));
+      const tbl = document.createElement("table");
+      tbl.className = "ext-admin-table";
+      const tbody = document.createElement("tbody");
+      const rows = Array.isArray(block.rows) ? block.rows : [];
+      if (!rows.length) {
+        const empty = document.createElement("p");
+        empty.className = "ext-admin-empty";
+        empty.textContent = String(block.empty_text || "No entries available.");
+        card.appendChild(empty);
+      } else {
+        for (const r of rows) {
+          if (!r || typeof r !== "object") continue;
+          const tr = document.createElement("tr");
+          const th = document.createElement("th");
+          th.scope = "row";
+          th.textContent = String(r.key || "");
+          const td = document.createElement("td");
+          if (r.mono) td.className = "ext-admin-mono";
+          td.textContent = String(r.value ?? "—");
+          tr.appendChild(th);
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+        }
+        tbl.appendChild(tbody);
+        wrap.appendChild(tbl);
+        card.appendChild(wrap);
+      }
+      container.appendChild(card);
+      return;
+    }
+
+    if (btype === "data_table") {
+      const cols = Array.isArray(block.columns) ? block.columns : [];
+      const rows = Array.isArray(block.rows) ? block.rows : [];
+      let filterText = "";
+      if (block.searchable && rows.length > 0) {
+        const sWrap = document.createElement("div");
+        sWrap.className = "ext-admin-table-tools";
+        const inp = document.createElement("input");
+        inp.type = "search";
+        inp.className = "ext-admin-input ext-admin-search";
+        inp.placeholder = String(block.search_placeholder || "Filter rows…");
+        inp.setAttribute("aria-label", String(block.search_placeholder || "Filter rows"));
+        sWrap.appendChild(inp);
+        card.appendChild(sWrap);
+        inp.addEventListener("input", () => {
+          filterText = inp.value.trim().toLowerCase();
+          renderTableBody();
+        });
+      }
+
+      const wrap = document.createElement("div");
+      wrap.className = "ext-admin-table-wrap";
+      wrap.tabIndex = 0;
+      wrap.setAttribute("role", "region");
+      wrap.setAttribute("aria-label", String(block.title || "Data table"));
+      const tbl = document.createElement("table");
+      tbl.className = "ext-admin-table ext-admin-responsive-table";
+      const hasRowActions = rows.some((r) => r && Array.isArray(r.actions) && r.actions.length > 0);
+      const thead = document.createElement("thead");
+      const headTr = document.createElement("tr");
+      cols.forEach((col, idx) => {
+        const th = document.createElement("th");
+        th.scope = "col";
+        th.textContent = String(col.label || col.key || "");
+        headTr.appendChild(th);
+        tbl.style.setProperty(`--label-${idx + 1}`, JSON.stringify(String(col.label || col.key || "")));
+      });
+      if (hasRowActions) {
+        const th = document.createElement("th");
+        th.scope = "col";
+        th.textContent = "Actions";
+        headTr.appendChild(th);
+        tbl.style.setProperty(`--label-${cols.length + 1}`, JSON.stringify("Actions"));
+      }
+      thead.appendChild(headTr);
+      tbl.appendChild(thead);
+      const tbody = document.createElement("tbody");
+      tbl.appendChild(tbody);
+
+      const renderTableBody = () => {
+        _clearEl(tbody);
+        const filtered = filterText
+          ? rows.filter((r) => cols.some((c) => String((r && r[c.key]) ?? "").toLowerCase().includes(filterText)))
+          : rows;
+        if (!filtered.length) {
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = Math.max(1, cols.length + (hasRowActions ? 1 : 0));
+          td.className = "ext-admin-empty";
+          td.textContent = String(block.empty_text || "No matching rows.");
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+        for (const r of filtered) {
+          const tr = document.createElement("tr");
+          cols.forEach((col, idx) => {
+            const cellEl = idx === 0 ? document.createElement("th") : document.createElement("td");
+            if (idx === 0) cellEl.scope = "row";
+            cellEl.dataset.label = String(col.label || col.key || "");
+            const rawVal = r && r[col.key] !== undefined && r[col.key] !== null ? r[col.key] : "—";
+            if (col.badge) {
+              const toneMap = col.tone_map && typeof col.tone_map === "object" ? col.tone_map : {};
+              const tone = String(toneMap[String(rawVal)] || toneMap[String(rawVal).toLowerCase()] || "info").toLowerCase();
+              const sp = document.createElement("span");
+              sp.className = `ext-admin-pill is-${["ok", "warn", "danger", "accent", "info"].includes(tone) ? tone : "info"}`;
+              sp.textContent = String(rawVal);
+              cellEl.appendChild(sp);
+            } else {
+              if (col.mono) cellEl.className = "ext-admin-mono";
+              cellEl.textContent = String(rawVal);
+            }
+            tr.appendChild(cellEl);
+          });
+          if (hasRowActions) {
+            const tdAct = document.createElement("td");
+            tdAct.className = "ext-admin-row-actions";
+            tdAct.dataset.label = "Actions";
+            const rActs = r && Array.isArray(r.actions) ? r.actions : [];
+            for (const act of rActs) {
+              const b = document.createElement("button");
+              b.type = "button";
+              b.className = act.destructive ? "btn btn-sm btn-danger" : "btn btn-sm";
+              b.textContent = String(act.label || "Action");
+              b.addEventListener("click", () => _openDeclarativeAdminActionDialog(act, onRefresh));
+              tdAct.appendChild(b);
+            }
+            tr.appendChild(tdAct);
+          }
+          tbody.appendChild(tr);
+        }
+      };
+
+      renderTableBody();
+      wrap.appendChild(tbl);
+      card.appendChild(wrap);
+      container.appendChild(card);
+    }
+  }
+
+  function _renderTopLevelExtensionTab(panelEl, tab) {
+    if (!panelEl || !tab) return;
+    const dataUrl = String(tab.data_url || "").trim();
+    if (!_isSafePluginEndpoint(dataUrl, false)) {
+      _clearEl(panelEl);
+      const err = document.createElement("div");
+      err.className = "ext-admin-banner is-danger";
+      err.textContent = "Plugin tab data endpoint is invalid or not allowlisted under /api/ext/.";
+      panelEl.appendChild(err);
+      return;
+    }
+
+    const tabId = String(tab.id || "").toLowerCase();
+    state.extAdminActiveSection = state.extAdminActiveSection || {};
+
+    const renderPayload = (payload) => {
+      _clearEl(panelEl);
+      if (String(tab.ui_schema || "lens").toLowerCase() !== "admin_console") {
+        const widget = _HAS_WINDOW && window.CnsLensWidget ? window.CnsLensWidget : null;
+        if (widget) {
+          widget.renderDeclarativeLens(panelEl, payload, {
+            dir: document.documentElement.dir || "ltr",
+            labels: _missionWidgetLabels(),
+            writable: Boolean(RUNTIME && RUNTIME.writable),
+          });
+        }
+        return;
+      }
+
+      const root = document.createElement("div");
+      root.className = "ext-admin-root";
+
+      const hdr = document.createElement("div");
+      hdr.className = "ext-admin-header";
+      const hdrLeft = document.createElement("div");
+      const h2 = document.createElement("h2");
+      h2.className = "ext-admin-title";
+      h2.textContent = String((payload && payload.title) || tab.label || tab.id);
+      hdrLeft.appendChild(h2);
+      if (payload && payload.subtitle) {
+        const sub = document.createElement("p");
+        sub.className = "ext-admin-subtitle";
+        sub.textContent = String(payload.subtitle);
+        hdrLeft.appendChild(sub);
+      }
+      hdr.appendChild(hdrLeft);
+
+      const hdrRight = document.createElement("div");
+      hdrRight.className = "ext-admin-header-actions";
+      if (payload && Array.isArray(payload.status_badges)) {
+        for (const sb of payload.status_badges) {
+          const sp = document.createElement("span");
+          const tone = String((sb && sb.tone) || "info").toLowerCase();
+          sp.className = `ext-admin-pill is-${["ok", "warn", "danger", "accent", "info"].includes(tone) ? tone : "info"}`;
+          sp.textContent = String((sb && sb.label) || "");
+          hdrRight.appendChild(sp);
+        }
+      }
+      const refBtn = document.createElement("button");
+      refBtn.type = "button";
+      refBtn.className = "btn btn-sm";
+      refBtn.textContent = "↻ Refresh";
+      refBtn.addEventListener("click", () => loadAndRender());
+      hdrRight.appendChild(refBtn);
+      hdr.appendChild(hdrRight);
+      root.appendChild(hdr);
+
+      const sections = payload && Array.isArray(payload.sections) ? payload.sections : [];
+      if (!sections.length) {
+        const empty = document.createElement("div");
+        empty.className = "ext-admin-banner is-info";
+        empty.textContent = "No sections configured for this extension panel.";
+        root.appendChild(empty);
+        panelEl.appendChild(root);
+        return;
+      }
+
+      const activeSecId = state.extAdminActiveSection[tabId] && sections.some((s) => s.id === state.extAdminActiveSection[tabId])
+        ? state.extAdminActiveSection[tabId]
+        : sections[0].id;
+      state.extAdminActiveSection[tabId] = activeSecId;
+
+      const subNav = document.createElement("div");
+      subNav.className = "ext-admin-subtabs";
+      subNav.setAttribute("role", "tablist");
+      subNav.setAttribute("aria-label", `${String(tab.label || tab.id)} sections`);
+
+      for (const sec of sections) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ext-admin-subtab";
+        btn.setAttribute("role", "tab");
+        const isSel = sec.id === activeSecId;
+        btn.setAttribute("aria-selected", String(isSel));
+        btn.textContent = String(sec.label || sec.id);
+        if (typeof sec.badge === "number" || (typeof sec.badge === "string" && sec.badge)) {
+          const b = document.createElement("span");
+          b.className = "ext-admin-subtab-badge";
+          b.textContent = String(sec.badge);
+          btn.appendChild(document.createTextNode(" "));
+          btn.appendChild(b);
+        }
+        btn.addEventListener("click", () => {
+          state.extAdminActiveSection[tabId] = sec.id;
+          renderPayload(payload);
+        });
+        subNav.appendChild(btn);
+      }
+      root.appendChild(subNav);
+
+      const activeSec = sections.find((s) => s.id === activeSecId) || sections[0];
+      const secBody = document.createElement("div");
+      secBody.className = "ext-admin-section-body";
+      secBody.setAttribute("role", "tabpanel");
+      if (activeSec.description) {
+        const intro = document.createElement("p");
+        intro.className = "ext-admin-section-intro";
+        intro.textContent = String(activeSec.description);
+        secBody.appendChild(intro);
+      }
+      const blocks = Array.isArray(activeSec.blocks) ? activeSec.blocks : [];
+      for (const blk of blocks) {
+        _renderDeclarativeAdminBlock(secBody, blk, () => loadAndRender());
+      }
+      root.appendChild(secBody);
+      panelEl.appendChild(root);
+    };
+
+    const loadAndRender = () => {
+      _clearEl(panelEl);
+      const loading = document.createElement("div");
+      loading.className = "ext-admin-loading";
+      loading.textContent = `Loading ${String(tab.label || tab.id)}…`;
+      panelEl.appendChild(loading);
+      fetch(dataUrl, { credentials: "same-origin" })
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json();
+        })
+        .then((data) => renderPayload(data))
+        .catch((err) => {
+          _clearEl(panelEl);
+          const errBox = document.createElement("div");
+          errBox.className = "ext-admin-banner is-danger";
+          errBox.textContent = `Failed to load ${String(tab.label || tab.id)}: ${err && err.message ? err.message : "unknown error"}`;
+          panelEl.appendChild(errBox);
+        });
+    };
+
+    loadAndRender();
+  }
+
   function shouldShowMissionTab() {
-    if (getExtensionTabs().length > 0) return true;
+    if (getMissionExtensionTabs().length > 0) return true;
     const fd = state.frontierData;
     if (fd && typeof fd === "object") {
       if (fd.auto_show_mission_tab === true || fd.frontier_mode === "problem_solving") return true;
@@ -7800,7 +8570,7 @@
       seenKeys.add(key);
       choices.push({ key, label: lid, kind: "lens", lensId: lid });
     }
-    const extTabs = getExtensionTabs();
+    const extTabs = getMissionExtensionTabs();
     for (const tab of extTabs) {
       const key = `ext:${String(tab.id || "").toLowerCase()}`;
       if (seenKeys.has(key)) continue;
@@ -7976,6 +8746,9 @@
     if (enabledMods.length > 0) valid.push("module");
     if (shouldShowMissionTab()) valid.push("mission");
     if (hasBoardTab()) valid.push("board");
+    for (const extTab of getTopLevelExtensionTabs()) {
+      valid.push(`ext-${String(extTab.id || "").toLowerCase()}`);
+    }
     if (!valid.includes(rawTab)) rawTab = "overview";
     if (rawTab === "module" && (!state.activeModule || !enabledMods.includes(state.activeModule))) {
       state.activeModule = enabledMods[0] || null;
@@ -8370,6 +9143,11 @@
     else if (state.tab === "finops") renderFinops();
     else if (state.tab === "module") renderModulePanel(state.activeModule);
     else if (state.tab === "board" && hasBoardTab()) renderBoard();
+    else if (state.tab && state.tab.startsWith("ext-")) {
+      const extId = state.tab.slice("ext-".length);
+      const extTab = getTopLevelExtensionTabs().find((t) => String(t.id || "").toLowerCase() === extId);
+      if (extTab && activePanelEl) _renderTopLevelExtensionTab(activePanelEl, extTab);
+    }
     applyCollapsiblePanes(activePanelEl);
   }
 

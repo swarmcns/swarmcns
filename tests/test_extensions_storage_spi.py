@@ -1030,3 +1030,61 @@ def test_p2_2_run_validate_provider_hooks_preserves_and_protects_coverage(tmp_pa
     assert statuses["weaken_cov"] == "rejected_security_override"
     assert statuses["delete_cov"] == "rejected_security_override"
     assert statuses["echo_cov"] == "ok"
+
+
+def test_top_level_declarative_admin_dashboard_tab_gating(tmp_path: Path) -> None:
+    """Trusted declarative plugins may opt into placement='top_level' + ui_schema='admin_console';
+    sandboxed_iframe and in_repo_origin tabs stay gated and cannot promote to top_level."""
+    repo = _init_repo(tmp_path, "top_level_tab_repo")
+    cns_extensions.clear_registered_extensions()
+
+    class _AdminTabPlugin:
+        name = "ops_console"
+        api_version = "1.2"
+
+        def register_dashboard_tabs(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "ops_admin",
+                    "label": "Ops Console",
+                    "kind": "declarative",
+                    "placement": "top_level",
+                    "ui_schema": "admin_console",
+                    "badge_count": 3,
+                    "description": "Generic declarative extension administration panel.",
+                    "data_url": "/api/ext/ops_console/overview",
+                },
+                {
+                    "id": "unsafe_iframe_top",
+                    "label": "Unsafe Iframe",
+                    "kind": "sandboxed_iframe",
+                    "placement": "top_level",
+                    "ui_schema": "admin_console",
+                    "asset_url": "/api/ext/ops_console/asset/app.html",
+                },
+                {
+                    "id": "in_repo_top",
+                    "label": "In Repo",
+                    "kind": "declarative",
+                    "placement": "top_level",
+                    "ui_schema": "admin_console",
+                    "in_repo_origin": True,
+                    "data_url": "/api/ext/ops_console/overview",
+                },
+            ]
+
+    try:
+        cns_extensions.register_extension(_AdminTabPlugin())
+        tabs = cns_extensions.collect_dashboard_tabs(repo_root=repo)
+        by_id = {t["id"]: t for t in tabs}
+        assert by_id["ops_admin"]["allowed"] is True
+        assert by_id["ops_admin"]["placement"] == "top_level"
+        assert by_id["ops_admin"]["ui_schema"] == "admin_console"
+        assert by_id["ops_admin"]["badge_count"] == 3
+        assert by_id["unsafe_iframe_top"]["placement"] == "mission"
+        assert by_id["unsafe_iframe_top"]["ui_schema"] == "lens"
+        assert by_id["in_repo_top"]["allowed"] is False
+        assert by_id["in_repo_top"]["placement"] == "mission"
+        assert by_id["in_repo_top"]["ui_schema"] == "lens"
+    finally:
+        cns_extensions.clear_registered_extensions()

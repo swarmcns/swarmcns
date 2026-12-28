@@ -2349,10 +2349,34 @@ def collect_dashboard_tabs(
             safe_asset = _safe_plugin_asset_url(item.get("asset_url"))
             if raw_kind == "sandboxed_iframe" and not safe_asset and verdict == "allow_sandboxed_iframe":
                 verdict = "deny_invalid_kind"
+            raw_placement = str(item.get("placement") or "mission").strip().lower()
+            placement = (
+                "top_level"
+                if raw_placement == "top_level" and raw_kind == "declarative" and verdict == "allow_declarative"
+                else "mission"
+            )
+            raw_ui_schema = str(item.get("ui_schema") or "lens").strip().lower()
+            ui_schema = (
+                "admin_console"
+                if raw_ui_schema == "admin_console" and raw_kind == "declarative" and verdict == "allow_declarative"
+                else "lens"
+            )
+            raw_badge = item.get("badge_count")
+            badge_count = (
+                int(raw_badge)
+                if isinstance(raw_badge, int) and not isinstance(raw_badge, bool) and raw_badge >= 0
+                else None
+            )
             tab_entry["id"] = tab_id
             tab_entry["label"] = label
             tab_entry["extension"] = rec.name
             tab_entry["kind"] = raw_kind if raw_kind in VALID_LENS_RENDER_KINDS else "invalid"
+            tab_entry["placement"] = placement
+            tab_entry["ui_schema"] = ui_schema
+            if badge_count is not None:
+                tab_entry["badge_count"] = badge_count
+            if item.get("description"):
+                tab_entry["description"] = str(item.get("description")).strip()[:280]
             tab_entry["data_url"] = safe_data
             tab_entry["asset_url"] = safe_asset
             tab_entry["sandbox"] = SANDBOXED_IFRAME_ATTR
