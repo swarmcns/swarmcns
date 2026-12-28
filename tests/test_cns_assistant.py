@@ -369,7 +369,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "sentry",
         "epic.py promote",
         "DOC-01`..`DOC-24",
-        "`47` readonly / `47` owner_readonly / `2` inbox_only / `14` cloud_worker / `20` core / `88` cos / `90` full",
+        "`48` readonly / `48` owner_readonly / `2` inbox_only / `7` primitives / `14` cloud_worker / `20` core / `89` cos / `91` full",
         "100 Lean 4",
         "834",
         "1,028",
@@ -666,7 +666,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "How do the core MCP profile, cns-mcp, and cns_extensions SPI work?",
         writable=False,
     )
-    for tok in ("CORE_PROFILE_TOOLS", "20", "47/47/2/14/20/88/90", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
+    for tok in ("CORE_PROFILE_TOOLS", "PRIMITIVES_PROFILE_TOOLS", "20", "7", "48/48/2/7/14/20/89/91", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
         assert tok.lower() in res_core_ext["reply"].lower(), f"Missing {tok!r}: {res_core_ext['reply']}"
 
     res_housekeep = cns_control.handle_chat_message(
@@ -681,7 +681,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "576",
         "cns_housekeep_plan",
         "cns_housekeep_run",
-        "47/47/2/14/20/88/90",
+        "48/48/2/7/14/20/89/91",
     ):
         assert tok.lower() in res_housekeep["reply"].lower(), f"Missing {tok!r}: {res_housekeep['reply']}"
 
@@ -757,7 +757,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "52 operational handbooks",
         "`100` Lean 4",
         "`3,168`",
-        "47/47/2/14/20/88/90",
+        "48/48/2/7/14/20/89/91",
     ):
         assert tok.lower() in res_upstream["reply"].lower(), f"Missing {tok!r}: {res_upstream['reply']}"
 
@@ -776,7 +776,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "ViewerContext",
         "RecallShardProvider",
         "cns_resolve_source_id",
-        "47/47/2/14/20/88/90",
+        "48/48/2/7/14/20/89/91",
         "0=PASS | 1=FAIL | 2=ERROR | 3=INCOMPLETE",
         "blocked_no_cleared_verifier",
         "RedactedEscalation",
@@ -804,7 +804,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "cloud_setup.sh",
         "cloud_worker",
         "cns_cloud_brief",
-        "47/47/2/14/20/88/90",
+        "48/48/2/7/14/20/89/91",
         "DOC-24",
         "CloudWorkerTokenGateMatrix.lean",
         "CloudDispatchGateMatrix.lean",
@@ -961,7 +961,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
     res_formal = cns_control.handle_chat_message(
         repo, snap, "How many Lean 4 modules and TLA+ models does SwarmCNS have?", writable=False
     )
-    for tok in ("107", "912", "1,106", "LensPluginGateMatrix", "PodLifecycleGateMatrix", "0 sorry", "19", "40/40", "CnsSingleUseApproval.tla", "IndInv", "91", "48/48/2/14/20/89/91", "55", "119", "3,589"):
+    for tok in ("107", "912", "1,106", "LensPluginGateMatrix", "PodLifecycleGateMatrix", "0 sorry", "19", "40/40", "CnsSingleUseApproval.tla", "IndInv", "91", "48/48/2/7/14/20/89/91", "55", "119", "3,589"):
         assert tok in res_formal["reply"], f"Formal counts reply missing {tok!r}: {res_formal['reply']}"
 
     # Mission Lenses, Solution Frontier, View Plugins & Handbook #53
@@ -985,7 +985,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
             "sandboxed_iframe",
             "allow_view_plugins",
             "LensPluginGateMatrix.lean",
-            "48/48/2/14/20/89/91",
+            "48/48/2/7/14/20/89/91",
             "3,589",
             "MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md",
         ):

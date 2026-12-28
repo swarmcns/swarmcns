@@ -228,25 +228,28 @@ Run SwarmCNS's read-only board and queue commands via the Global Trusted CLI aga
 
 #### (b) Built-In SwarmCNS MCP Server (`stdio` or Loopback Streamable-HTTP)
 
-Start SwarmCNS's zero-dependency MCP server locally on your machine with `--profile owner_readonly` or `--profile readonly` (`47` read-only tools, zero writes) while keeping mutations and card claims approval-gated — or use the compact **`core`** profile (`20` tools, the default for `cns-mcp` / `cns mcp serve` when `--profile` is omitted) alongside `cloud_worker` (`14` scoped remote-worker tools), `inbox_only` (`2`), `cos` (`88`), and `full` (`90`). For cloud assistants such as Grok Bot or Mode B remote cloud agents that connect over HTTPS, run the built-in loopback Streamable-HTTP transport behind a zero-open-port tunnel (for example, Cloudflare Tunnel) rather than exposing a port publicly:
+Start SwarmCNS's zero-dependency MCP server locally on your machine with `--profile owner_readonly` or `--profile readonly` (`48` read-only tools, zero writes) while keeping mutations and card claims approval-gated — or use the compact **`core`** profile (`20` tools, the default for `cns-mcp` / `cns mcp serve` when `--profile` is omitted) alongside `primitives` (`7` low-ceremony `C0` frontier-lead tools), `cloud_worker` (`14` scoped remote-worker tools), `inbox_only` (`2`), `cos` (`89`), and `full` (`91`). For cloud assistants such as Grok Bot or Mode B remote cloud agents that connect over HTTPS, run the built-in loopback Streamable-HTTP transport behind a zero-open-port tunnel (for example, Cloudflare Tunnel) rather than exposing a port publicly:
 
 ```sh
-# Start the local read-only MCP stdio server on your workstation (47 read-only tools)
+# Start the local read-only MCP stdio server on your workstation (48 read-only tools)
 ~/.cns/bin/cns --repo <path-to-repo> mcp serve --profile owner_readonly
 
 # Or start the compact default core MCP profile (20 tools: 8 read, 2 intake, 8 CoS write, 2 claim/release)
 ~/.cns/bin/cns --repo <path-to-repo> mcp serve --profile core
 
+# Or start the low-ceremony primitives MCP profile for C0 frontier leads (7 tools)
+~/.cns/bin/cns --repo <path-to-repo> mcp serve --profile primitives
+
 # Or start the loopback-only Streamable-HTTP MCP server for a zero-open-port HTTPS tunnel (e.g. Cloudflare Tunnel)
 ~/.cns/bin/cns --repo <path-to-repo> mcp serve --transport http --port 8766 --profile owner_readonly
 ```
 
-Both `--profile readonly` and `--profile owner_readonly` expose all `47` read-only SwarmCNS tools (zero writes), whereas `--profile cloud_worker` narrows remote cloud workers to `14` allowlisted tools (`10` read + `4` gitignored coordination/telemetry writes; zero host worktree mutations, mandatory TTL `60s..24h`, `local_private` unconditionally denied) and `--profile core` narrows local sessions to `20` core tools (`8` read, `2` intake [`cns_intake_add`, `cns_intake_resolve`], `8` CoS write, and `2` execution claim/release tools; `HUMAN_ONLY_ESCAPE_TOOLS` stay blocked across every profile). The loopback HTTP server (`--transport http`) binds strictly to `127.0.0.1` / `::1` / `localhost`, enforces SHA-256 hashed bearer tokens stored in `0o600` `.cns-local/mcp_http_tokens.json` with monotonic ceiling clamping (`cloud_worker <= core <= cos <= full`), rate-limits per token (`60 req/min` default; `30 req/min` and `256 KB` body on `cloud_worker`), and records an audit log in `0o600` `.cns-local/mcp_http_audit.jsonl`:
+Both `--profile readonly` and `--profile owner_readonly` expose all `48` read-only SwarmCNS tools (zero writes), whereas `--profile primitives` exposes `7` low-ceremony tools for `C0` frontier leads (`cns_claim`, `cns_release`, `cns_frontier_status`, `cns_recall_related`, `cns_check_pr_proof`, `cns_request_human_permission`, `cns_usage_record`), `--profile cloud_worker` narrows remote cloud workers to `14` allowlisted tools (`10` read + `4` gitignored coordination/telemetry writes; zero host worktree mutations, mandatory TTL `60s..24h`, `local_private` unconditionally denied), and `--profile core` narrows local sessions to `20` core tools (`8` read, `2` intake [`cns_intake_add`, `cns_intake_resolve`], `8` CoS write, and `2` execution claim/release tools; `HUMAN_ONLY_ESCAPE_TOOLS` stay blocked across every profile). The loopback HTTP server (`--transport http`) binds strictly to `127.0.0.1` / `::1` / `localhost`, enforces SHA-256 hashed bearer tokens stored in `0o600` `.cns-local/mcp_http_tokens.json` with monotonic ceiling clamping (`cloud_worker <= core <= cos <= full` and `primitives <= full`), rate-limits per token (`60 req/min` default; `30 req/min` and `256 KB` body on `cloud_worker`), and records an audit log in `0o600` `.cns-local/mcp_http_audit.jsonl`:
 
-| Tool Category | Exposed Read-Only Tools (`readonly` / `owner_readonly`, `47` Total) |
+| Tool Category | Exposed Read-Only Tools (`readonly` / `owner_readonly`, `48` Total) |
 | :--- | :--- |
 | **Epics, Cards, Search & Freshness (7)** | `cns_overview`, `cns_ready`, `cns_card_read`, `cns_cloud_brief`, `cns_search`, `cns_recall_related`, `cns_resolve_source_id` |
-| **Board, Ambient, Chains & Follow-Ons (8)** | `cns_board_snapshot`, `cns_ambient_status`, `cns_chain_status`, `cns_followon_list`, `cns_sentinel_check`, `cns_orchestrator_tick`, `cns_autopilot_status`, `cns_autopilot_report` |
+| **Board, Frontier, Ambient, Chains & Follow-Ons (9)** | `cns_board_snapshot`, `cns_frontier_status`, `cns_ambient_status`, `cns_chain_status`, `cns_followon_list`, `cns_sentinel_check`, `cns_orchestrator_tick`, `cns_autopilot_status`, `cns_autopilot_report` |
 | **Triage, Hygiene, Catalogs & Strategy (12)** | `cns_next_batch`, `cns_backlog_hygiene`, `cns_bulk_preview`, `cns_housekeep_plan`, `cns_strategy_digest`, `cns_personas_catalog`, `cns_teams_list`, `cns_workflows_list`, `cns_workflow_plan`, `cns_reflex_status`, `cns_skills_status`, `cns_skills_catalog_search` |
 | **Worktrees, Races, Proofs, Models & FinOps (9)** | `cns_list_worktrees`, `cns_worktree_status`, `cns_worktree_race_status`, `cns_merge_audit`, `cns_get_card_dirty_diff`, `cns_check_pr_proof`, `cns_models_status`, `cns_finops_leaderboard`, `cns_usage_show` |
 | **Security, Trust, Governance & Cross-Repo (6)** | `cns_verify_repo`, `cns_trust_status`, `cns_cross_repo_status`, `cns_mandate_check_change`, `cns_notify_status`, `cns_upstream_status` |

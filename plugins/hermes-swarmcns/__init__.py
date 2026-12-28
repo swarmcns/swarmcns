@@ -15,7 +15,16 @@ from typing import Any
 PLUGIN_NAME = "cns"
 PLUGIN_VERSION = "2.13.0"
 DEFAULT_COMMAND = "cns"
-VALID_PROFILES: tuple[str, ...] = ("core", "cloud_worker", "readonly", "owner_readonly", "inbox_only", "cos", "full")
+VALID_PROFILES: tuple[str, ...] = (
+    "core",
+    "primitives",
+    "cloud_worker",
+    "readonly",
+    "owner_readonly",
+    "inbox_only",
+    "cos",
+    "full",
+)
 
 
 def resolve_mcp_command() -> str:

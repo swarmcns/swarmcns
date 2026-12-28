@@ -8666,6 +8666,7 @@ VALID_MCP_PROFILES: tuple[str, ...] = (
     "readonly",
     "owner_readonly",
     "inbox_only",
+    "primitives",
     "cloud_worker",
     "core",
     "cos",

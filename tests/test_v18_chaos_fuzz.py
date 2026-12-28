@@ -142,7 +142,7 @@ def test_lean_41_modules_and_5_new_matrices_plus_20_state_mcp_live_parity() -> N
         mcp_txt,
         flags=re.MULTILINE,
     )
-    assert len(mcp_arms) == 35
+    assert len(mcp_arms) == 40
     mcp_map = {(p, t): d for p, t, d in mcp_arms}
     for prof in cns_mcp.VALID_MCP_PROFILES:
         for tier in cns_mcp.VALID_MCP_TOOL_TIERS:

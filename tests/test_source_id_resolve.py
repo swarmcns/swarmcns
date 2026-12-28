@@ -647,6 +647,7 @@ def test_mcp_resolve_source_id_profiles_and_allowed_scopes(tmp_path: Path) -> No
         "readonly": 48,
         "owner_readonly": 48,
         "inbox_only": 2,
+        "primitives": 7,
         "cloud_worker": 14,
         "core": 20,
         "cos": 89,

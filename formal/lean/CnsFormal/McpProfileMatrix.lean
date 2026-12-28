@@ -9,6 +9,7 @@ inductive McpProfile where
   | readonly
   | owner_readonly
   | inbox_only
+  | primitives
   | cloud_worker
   | core
   | cos
@@ -30,7 +31,7 @@ inductive McpGateDecision where
   deriving DecidableEq, Repr, BEq
 
 /-- MCP tool gate decision table exported directly from
-    `cns_mcp.evaluate_mcp_tool_gate` (all 35 finite states). -/
+    `cns_mcp.evaluate_mcp_tool_gate` (all 40 finite states). -/
 def evaluateMcpToolGate : McpProfile → McpToolTier → McpGateDecision
   | McpProfile.readonly, McpToolTier.read => McpGateDecision.allow
   | McpProfile.readonly, McpToolTier.inbox_intake => McpGateDecision.deny_profile
@@ -47,6 +48,11 @@ def evaluateMcpToolGate : McpProfile → McpToolTier → McpGateDecision
   | McpProfile.inbox_only, McpToolTier.cos_write => McpGateDecision.deny_profile
   | McpProfile.inbox_only, McpToolTier.execution_claim => McpGateDecision.deny_profile
   | McpProfile.inbox_only, McpToolTier.human_only_escape => McpGateDecision.deny_human_only
+  | McpProfile.primitives, McpToolTier.read => McpGateDecision.allow
+  | McpProfile.primitives, McpToolTier.inbox_intake => McpGateDecision.deny_profile
+  | McpProfile.primitives, McpToolTier.cos_write => McpGateDecision.allow
+  | McpProfile.primitives, McpToolTier.execution_claim => McpGateDecision.allow
+  | McpProfile.primitives, McpToolTier.human_only_escape => McpGateDecision.deny_human_only
   | McpProfile.cloud_worker, McpToolTier.read => McpGateDecision.allow
   | McpProfile.cloud_worker, McpToolTier.inbox_intake => McpGateDecision.deny_profile
   | McpProfile.cloud_worker, McpToolTier.cos_write => McpGateDecision.allow

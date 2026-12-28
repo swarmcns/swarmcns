@@ -20,21 +20,24 @@ profiles:
   core:
     tools: 20
     description: "Compact default cns-mcp profile (8 read, 2 intake, 8 CoS write, 2 claim/release)."
+  primitives:
+    tools: 7
+    description: "Low-ceremony C0 frontier-lead profile (cns_claim, cns_release, cns_frontier_status, cns_recall_related, cns_check_pr_proof, cns_request_human_permission, cns_usage_record)."
   cloud_worker:
     tools: 14
     description: "Least-privilege remote cloud worker profile (10 read incl. cns_cloud_brief, 4 gitignored coordination/telemetry writes)."
   readonly:
-    tools: 47
-    description: "Read-only portfolio, epic, board, cloud brief, chain status, follow-on ledger, strategy digest, upstream drift radar status, source_id freshness resolution, ambient, OpenAPI spec, recall, worktree, worktree race status, merge audit, FinOps, autopilot, housekeep plan, reflex, skills, mandates, decisions, personas, teams, workflows, and doctor inspection."
+    tools: 48
+    description: "Read-only portfolio, epic, board, frontier status, cloud brief, chain status, follow-on ledger, strategy digest, upstream drift radar status, source_id freshness resolution, ambient, OpenAPI spec, recall, worktree, worktree race status, merge audit, FinOps, autopilot, housekeep plan, reflex, skills, mandates, decisions, personas, teams, workflows, and doctor inspection."
   owner_readonly:
-    tools: 47
-    description: "Owner read-only surface (same 47 read-only inspection tools without mutations)."
+    tools: 48
+    description: "Owner read-only surface (same 48 read-only inspection tools without mutations)."
   inbox_only:
     tools: 2
     description: "Blind intake drop and creator-scoped resolve profile (cns_intake_add + cns_intake_resolve; zero read or execution access)."
   cos:
-    tools: 88
-    description: "Chief of Staff triage, cloud brief, intake, carding, board steering, source_id freshness resolution, follow-on ledger triage, ambient conflict arbitration, governed OpenAPI calls, rewind, worktree GC, opt-in self-housekeeping, kill-switch, mandates, decisions, and verification."
+    tools: 89
+    description: "Chief of Staff triage, frontier status, cloud brief, intake, carding, board steering, source_id freshness resolution, follow-on ledger triage, ambient conflict arbitration, governed OpenAPI calls, rewind, worktree GC, opt-in self-housekeeping, kill-switch, mandates, decisions, and verification."
   full:
-    tools: 90
+    tools: 91
     description: "Full local operator surface; human-only constitutional security escapes excluded."

@@ -492,6 +492,7 @@ def test_mcp_owner_readonly_counts_human_wait_tool_and_purge_lock(tmp_path: Path
         "readonly": 48,
         "owner_readonly": 48,
         "inbox_only": 2,
+        "primitives": len(cns_mcp.PRIMITIVES_PROFILE_TOOLS),
         "cloud_worker": len(cns_mcp.CLOUD_WORKER_PROFILE_TOOLS),
         "core": len(cns_mcp.CORE_PROFILE_TOOLS),
         "cos": 89,

@@ -67,6 +67,7 @@ VALID_MCP_HTTP_PROFILES: tuple[str, ...] = (
     "readonly",
     "owner_readonly",
     "inbox_only",
+    "primitives",
     "cloud_worker",
     "cos",
     "full",
@@ -238,15 +239,19 @@ def evaluate_cloud_worker_token_gate(
 def profile_leq(token_profile: str, server_profile: str) -> bool:
     """Monotonic ceiling clamping for MCP HTTP bearer tokens.
 
-    Allows ``cloud_worker <= core <= cos <= full`` while always dispatching
-    strictly at ``token_profile`` (never widening). Isolated profiles
-    (``readonly``, ``owner_readonly``, ``inbox_only``) continue to require
-    exact equality to preserve existing least-privilege boundaries.
+    Allows ``cloud_worker <= core <= cos <= full`` and ``primitives <= full``
+    while always dispatching strictly at ``token_profile`` (never widening, and
+    never allowing ``primitives`` to bypass ``cos``'s ``execution_claim`` ban
+    or ``core``'s 20-tool subset). Isolated profiles (``readonly``,
+    ``owner_readonly``, ``inbox_only``) continue to require exact equality to
+    preserve existing least-privilege boundaries.
     """
     if token_profile not in VALID_MCP_HTTP_PROFILES or server_profile not in VALID_MCP_HTTP_PROFILES:
         return False
     if token_profile == server_profile:
         return True
+    if token_profile == "primitives":
+        return server_profile == "full"
     if token_profile in _MCP_HTTP_CEILING_CHAIN and server_profile in _MCP_HTTP_CEILING_CHAIN:
         return _MCP_HTTP_CEILING_CHAIN[token_profile] <= _MCP_HTTP_CEILING_CHAIN[server_profile]
     return False

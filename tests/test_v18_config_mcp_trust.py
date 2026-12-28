@@ -263,7 +263,16 @@ def test_load_and_validate_release_playbook_config_clamping(
 
 
 def test_mcp_tool_gate_20_state_matrix_exhaustive() -> None:
-    assert cns_mcp.VALID_MCP_PROFILES == ("readonly", "owner_readonly", "inbox_only", "cloud_worker", "core", "cos", "full")
+    assert cns_mcp.VALID_MCP_PROFILES == (
+        "readonly",
+        "owner_readonly",
+        "inbox_only",
+        "primitives",
+        "cloud_worker",
+        "core",
+        "cos",
+        "full",
+    )
     assert cns_mcp.VALID_MCP_TOOL_TIERS == (
         "read",
         "inbox_intake",
@@ -288,6 +297,11 @@ def test_mcp_tool_gate_20_state_matrix_exhaustive() -> None:
         ("inbox_only", "cos_write"): "deny_profile",
         ("inbox_only", "execution_claim"): "deny_profile",
         ("inbox_only", "human_only_escape"): "deny_human_only",
+        ("primitives", "read"): "allow",
+        ("primitives", "inbox_intake"): "deny_profile",
+        ("primitives", "cos_write"): "allow",
+        ("primitives", "execution_claim"): "allow",
+        ("primitives", "human_only_escape"): "deny_human_only",
         ("cloud_worker", "read"): "allow",
         ("cloud_worker", "inbox_intake"): "deny_profile",
         ("cloud_worker", "cos_write"): "allow",
@@ -309,7 +323,7 @@ def test_mcp_tool_gate_20_state_matrix_exhaustive() -> None:
         ("full", "execution_claim"): "allow",
         ("full", "human_only_escape"): "deny_human_only",
     }
-    assert len(expected_matrix) == 35
+    assert len(expected_matrix) == 40
     for (profile, tier), decision in expected_matrix.items():
         assert cns_mcp.evaluate_mcp_tool_gate(profile, tier) == decision
 

@@ -205,11 +205,13 @@ def test_v190_mcp_profile_matrix_exact_counts_and_boundaries(tmp_path: Path) -> 
         "readonly": 48,
         "owner_readonly": 48,
         "inbox_only": 2,
+        "primitives": len(cns_mcp.PRIMITIVES_PROFILE_TOOLS),
         "cloud_worker": len(cns_mcp.CLOUD_WORKER_PROFILE_TOOLS),
         "core": len(cns_mcp.CORE_PROFILE_TOOLS),
         "cos": 89,
         "full": 91,
     }
+    assert len(cns_mcp.PRIMITIVES_PROFILE_TOOLS) == 7
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
     assert len(cns_mcp.CLOUD_WORKER_PROFILE_TOOLS) == 14
     assert "cns_cloud_brief" not in cns_mcp.CORE_PROFILE_TOOLS

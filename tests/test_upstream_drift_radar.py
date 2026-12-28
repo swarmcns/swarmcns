@@ -1081,6 +1081,7 @@ def test_mcp_cns_upstream_status_and_cns_next_surfacing(tmp_path: Path, monkeypa
         "readonly": 48,
         "owner_readonly": 48,
         "inbox_only": 2,
+        "primitives": 7,
         "cloud_worker": 14,
         "core": 20,
         "cos": 89,

@@ -247,6 +247,7 @@ VALID_MCP_PROFILES: tuple[str, ...] = (
     "readonly",
     "owner_readonly",
     "inbox_only",
+    "primitives",
     "cloud_worker",
     "core",
     "cos",
@@ -255,6 +256,21 @@ VALID_MCP_PROFILES: tuple[str, ...] = (
 if VALID_MCP_PROFILES != cns_config.VALID_MCP_PROFILES:  # pragma: no cover
     raise RuntimeError("VALID_MCP_PROFILES out of sync with cns_config.VALID_MCP_PROFILES")
 DEFAULT_MCP_PROFILE: str = cns_config.DEFAULT_MCP_PROFILE
+PRIMITIVES_PROFILE_TOOLS: frozenset[str] = frozenset(
+    {
+        # Execution claim & release (2 — zero-trust claim/release + optional recall/followons)
+        "cns_claim",
+        "cns_release",
+        # Epistemic/Cortex/Frontier status & Context query/recall (2)
+        "cns_frontier_status",
+        "cns_recall_related",
+        # Verification & convergence/proof check (1)
+        "cns_check_pr_proof",
+        # Human escalation & Usage/FinOps telemetry (2)
+        "cns_request_human_permission",
+        "cns_usage_record",
+    }
+)
 CLOUD_WORKER_PROFILE_TOOLS: frozenset[str] = frozenset(
     {
         # Read (10 — viewer-scoped + epic/card-bound)
@@ -791,7 +807,7 @@ _HEADER_LENGTH_RE = re.compile(r"^content-length\s*:\s*(\d+)\s*$", re.IGNORECASE
 
 
 def evaluate_mcp_tool_gate(profile: str, tool_tier: str) -> str:
-    """Pure 35-state finite decision function for MCP profile least-privilege enforcement.
+    """Pure 40-state finite decision function for MCP profile least-privilege enforcement.
 
     Exported into Lean 4 (``CnsFormal/McpProfileMatrix.lean``) by
     ``scripts/export_cns_tables_to_lean.py``.
@@ -800,13 +816,16 @@ def evaluate_mcp_tool_gate(profile: str, tool_tier: str) -> str:
       - ``human_only_escape`` is ALWAYS ``"deny_human_only"`` across every profile.
       - ``inbox_only`` is strictly blind write-only: ``"allow"`` ONLY for ``inbox_intake``,
         ``"deny_profile"`` for ``read``, ``cos_write``, and ``execution_claim``.
+      - ``primitives`` allows ``read``, ``cos_write``, and ``execution_claim`` (filtered
+        in Python to the strict 7-tool ``PRIMITIVES_PROFILE_TOOLS`` allowlist) and denies
+        ``inbox_intake`` and ``human_only_escape``.
       - ``cloud_worker`` allows ``read`` and ``cos_write`` (filtered in Python to the
         strict 14-tool ``CLOUD_WORKER_PROFILE_TOOLS`` allowlist) and denies
         ``inbox_intake``, ``execution_claim``, and ``human_only_escape``.
-      - ``read`` is ``"allow"`` for ``readonly``, ``owner_readonly``, ``cloud_worker``, ``core``, ``cos``, and ``full``.
-      - ``inbox_intake`` is ``"allow"`` for ``inbox_only``, ``core``, ``cos``, and ``full``; ``"deny_profile"`` for ``readonly``, ``owner_readonly``, and ``cloud_worker``.
-      - ``cos_write`` is ``"allow"`` for ``cloud_worker``, ``core``, ``cos``, and ``full``; ``"deny_profile"`` for ``readonly``, ``owner_readonly``, and ``inbox_only``.
-      - ``execution_claim`` is ``"allow"`` for ``core`` and ``full`` (filtered to ``CORE_PROFILE_TOOLS`` under ``core``), ``"deny_profile"`` for ``readonly``, ``owner_readonly``, ``inbox_only``, ``cloud_worker``, and ``cos``.
+      - ``read`` is ``"allow"`` for ``readonly``, ``owner_readonly``, ``primitives``, ``cloud_worker``, ``core``, ``cos``, and ``full``.
+      - ``inbox_intake`` is ``"allow"`` for ``inbox_only``, ``core``, ``cos``, and ``full``; ``"deny_profile"`` for ``readonly``, ``owner_readonly``, ``primitives``, and ``cloud_worker``.
+      - ``cos_write`` is ``"allow"`` for ``primitives``, ``cloud_worker``, ``core``, ``cos``, and ``full``; ``"deny_profile"`` for ``readonly``, ``owner_readonly``, and ``inbox_only``.
+      - ``execution_claim`` is ``"allow"`` for ``primitives``, ``core``, and ``full`` (filtered to ``PRIMITIVES_PROFILE_TOOLS`` under ``primitives`` and ``CORE_PROFILE_TOOLS`` under ``core``), ``"deny_profile"`` for ``readonly``, ``owner_readonly``, ``inbox_only``, ``cloud_worker``, and ``cos``.
     """
     if profile not in VALID_MCP_PROFILES:
         raise ValueError(f"Invalid MCP profile: {profile!r}")
@@ -817,6 +836,8 @@ def evaluate_mcp_tool_gate(profile: str, tool_tier: str) -> str:
         return "deny_human_only"
     if profile == "inbox_only":
         return "allow" if tool_tier == "inbox_intake" else "deny_profile"
+    if profile == "primitives":
+        return "allow" if tool_tier in ("read", "cos_write", "execution_claim") else "deny_profile"
     if profile == "cloud_worker":
         return "allow" if tool_tier in ("read", "cos_write") else "deny_profile"
     if tool_tier == "read":
@@ -3143,7 +3164,7 @@ def _profile_allows_scoped_nonpublic(server: "CnsMcpServer") -> bool:
     explicitly set (and ``local_private`` is still unconditionally stripped per
     ``D-20261220-06``).
     """
-    if server.profile in ("owner_readonly", "core", "cos", "full"):
+    if server.profile in ("owner_readonly", "primitives", "core", "cos", "full"):
         return True
     if server.profile == "cloud_worker":
         return getattr(server, "allowed_scopes", None) is not None
@@ -16641,6 +16662,8 @@ class CnsMcpServer:
         decision = evaluate_mcp_tool_gate(self.profile, spec.tier)
         if decision != "allow":
             return (False, decision)
+        if self.profile == "primitives" and spec.name not in PRIMITIVES_PROFILE_TOOLS:
+            return (False, "deny_profile")
         if self.profile == "core" and spec.name not in CORE_PROFILE_TOOLS:
             return (False, "deny_profile")
         if self.profile == "cloud_worker" and spec.name not in CLOUD_WORKER_PROFILE_TOOLS:
@@ -17739,6 +17762,7 @@ __all__ = [
     "MCP_RESOURCE_GATE_VERDICTS",
     "McpClientSpec",
     "McpToolSpec",
+    "PRIMITIVES_PROFILE_TOOLS",
     "SUPPORTED_PROTOCOL_VERSIONS",
     "TOOL_REGISTRY",
     "VALID_MCP_CLIENTS",
