@@ -41,8 +41,9 @@ GUARD_SCRIPT = ROOT / "plugins" / "antigravity-swarmcns" / "hooks" / "cns_card_g
 # Shared CI runners (especially 3-vCPU macOS VMs under pytest -n auto) add
 # transient scheduling jitter, so widen ceilings and HTTP client timeouts in CI
 # while keeping strict local limits and ensuring release.wait always exceeds them.
+FAST_SECONDS = 8.0
 _IS_CI = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
-FAST_SECONDS = 25.0 if _IS_CI else 8.0
+_EFFECTIVE_FAST_SECONDS = 25.0 if _IS_CI else FAST_SECONDS
 _HTTP_TIMEOUT_SECONDS = 45.0 if _IS_CI else 15.0
 _DOCTOR_BLOCK_WAIT_SECONDS = 60.0 if _IS_CI else 30.0
 SYNTHETIC_EPICS = 40
@@ -97,7 +98,7 @@ def test_check_privacy_many_epics_is_fast_and_scope_does_not_leak(tmp_path: Path
     report = cns_privacy.check_privacy(repo)
     elapsed = time.monotonic() - t0
     assert report["cards_checked"] >= SYNTHETIC_EPICS
-    assert elapsed < FAST_SECONDS, f"check_privacy took {elapsed:.2f}s for {SYNTHETIC_EPICS} epics"
+    assert elapsed < _EFFECTIVE_FAST_SECONDS, f"check_privacy took {elapsed:.2f}s for {SYNTHETIC_EPICS} epics"
     # Memoization is scoped to a single audit pass and never outlives it.
     assert cns_privacy._scan_cache() is None
 
@@ -173,19 +174,19 @@ def test_site_get_root_and_notice_endpoint_never_block_on_doctor(
     try:
         status, body, elapsed = _get_json(port, "/")
         assert status == 200
-        assert elapsed < FAST_SECONDS, f"GET / took {elapsed:.2f}s while doctor scan was stuck"
+        assert elapsed < _EFFECTIVE_FAST_SECONDS, f"GET / took {elapsed:.2f}s while doctor scan was stuck"
         assert calls == [], "GET / must not trigger the post-upgrade scan synchronously"
 
         status, snap, elapsed = _get_json(port, "/api/snapshot.json")
         assert status == 200
-        assert elapsed < FAST_SECONDS, f"GET /api/snapshot.json took {elapsed:.2f}s while doctor scan was stuck"
+        assert elapsed < _EFFECTIVE_FAST_SECONDS, f"GET /api/snapshot.json took {elapsed:.2f}s while doctor scan was stuck"
         assert calls == [], "GET /api/snapshot.json must not trigger the post-upgrade scan synchronously"
         assert snap["meta"]["post_upgrade_notice"] is None
         assert snap["meta"]["post_upgrade_notice_deferred"] is True
 
         status, pending, elapsed = _get_json(port, "/api/doctor/notice")
         assert status == 200
-        assert elapsed < FAST_SECONDS
+        assert elapsed < _EFFECTIVE_FAST_SECONDS
         assert pending["status"] == "pending"
         assert pending["notice"] is None
 
@@ -274,7 +275,7 @@ def test_doctor_ack_is_fast_and_skips_full_scan(
     rc = epic_mod.main(["doctor", "--ack", "--json", "--repo", str(repo)])
     elapsed = time.monotonic() - t0
     assert rc == 0
-    assert elapsed < FAST_SECONDS, f"doctor --ack took {elapsed:.2f}s"
+    assert elapsed < _EFFECTIVE_FAST_SECONDS, f"doctor --ack took {elapsed:.2f}s"
     out = json.loads(capsys.readouterr().out)
     assert out["fast_ack"] is True
     assert out["acknowledged"]["reason"] == "cli_ack"
