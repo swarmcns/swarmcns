@@ -34,27 +34,43 @@ from __future__ import annotations
 import argparse
 from collections import Counter, deque
 from datetime import datetime, timezone
+import hashlib
 import os
 import json
 import math
 from pathlib import Path
 import re
+import time
 from typing import Any, Mapping, Sequence
 
 if __package__:
+    from . import cns_board
     from . import cns_config
+    from . import cns_cortex
     from . import cns_multipod
     from . import cns_path_trie
     from . import cns_privacy
+    from . import cns_remote_lease_provider
     from . import cns_storage
     from . import cns_storage_relocate
 else:  # pragma: no cover - direct framework/ import path
+    import cns_board  # type: ignore[no-redef]
     import cns_config  # type: ignore[no-redef]
+    import cns_cortex  # type: ignore[no-redef]
     import cns_multipod  # type: ignore[no-redef]
     import cns_path_trie  # type: ignore[no-redef]
     import cns_privacy  # type: ignore[no-redef]
+    import cns_remote_lease_provider  # type: ignore[no-redef]
     import cns_storage  # type: ignore[no-redef]
     import cns_storage_relocate  # type: ignore[no-redef]
+
+StalePodEpochError = cns_multipod.StalePodEpochError
+PodCheckpointPrivacyError = cns_multipod.PodCheckpointPrivacyError
+current_pod_epoch = cns_multipod.current_pod_epoch
+fence_pod_epoch = cns_multipod.fence_pod_epoch
+install_pod_eviction_handler = cns_multipod.install_pod_eviction_handler
+uninstall_pod_eviction_handler = cns_multipod.uninstall_pod_eviction_handler
+flush_pod_checkpoint_on_eviction = cns_multipod.flush_pod_checkpoint_on_eviction
 
 
 POD_LIFECYCLE_GATE_DECISIONS: tuple[str, ...] = (
@@ -68,6 +84,27 @@ POD_LIFECYCLE_GATE_DECISIONS: tuple[str, ...] = (
     "deny_destructive_cleanup",
     "allow_lifecycle_op",
 )
+
+POD_CHECKPOINT_FAILOVER_GATE_DECISIONS: tuple[str, ...] = (
+    "deny_policy_pin_tampered",
+    "deny_pod_still_live_within_grace",
+    "deny_pod_epoch_not_fenced",
+    "deny_checkpoint_unverified_or_corrupt",
+    "deny_priv06_scope_or_clearance_violation",
+    "deny_target_pod_unhealthy",
+    "deny_split_epic_rebind",
+    "deny_orphan_leases_unreaped",
+    "deny_destructive_cleanup",
+    "allow_pod_failover",
+)
+
+POD_WRITE_FENCE_DECISIONS: tuple[str, ...] = (
+    "deny_stale_pod_epoch",
+    "allow_current_pod_epoch",
+)
+
+UNTRUSTED_CLOUD_WORKER_TAG: str = "<untrusted_cloud_worker>"
+_UNTRUSTED_CLOSE_TAG_RE = re.compile(r"<\s*/\s*untrusted_cloud_worker\s*>", re.IGNORECASE)
 
 TIER0_MAX_AGENTS: int = 20
 TIER1_MAX_AGENTS: int = 1000
@@ -131,6 +168,53 @@ def evaluate_pod_lifecycle_gate(
     if not bool(no_destructive_cleanup):
         return "deny_destructive_cleanup"
     return "allow_lifecycle_op"
+
+
+def evaluate_pod_checkpoint_failover_gate(
+    privacy_pin_valid: bool,
+    ttl_and_skew_grace_elapsed_or_evicted: bool,
+    pod_epoch_fenced_cas: bool,
+    carrier_checkpoint_verified: bool,
+    scope_and_clearance_valid: bool,
+    target_pod_healthy: bool,
+    single_mount_rebind_unique: bool,
+    orphan_leases_reaped_at_fenced_epoch: bool,
+    no_destructive_cleanup: bool,
+) -> str:
+    """Pure 512-state (2^9 -> 10 outcomes) finite gate mirroring ``PodCheckpointFailoverGateMatrix.lean`` (#112) 1:1."""
+    if not bool(privacy_pin_valid):
+        return "deny_policy_pin_tampered"
+    if not bool(ttl_and_skew_grace_elapsed_or_evicted):
+        return "deny_pod_still_live_within_grace"
+    if not bool(pod_epoch_fenced_cas):
+        return "deny_pod_epoch_not_fenced"
+    if not bool(carrier_checkpoint_verified):
+        return "deny_checkpoint_unverified_or_corrupt"
+    if not bool(scope_and_clearance_valid):
+        return "deny_priv06_scope_or_clearance_violation"
+    if not bool(target_pod_healthy):
+        return "deny_target_pod_unhealthy"
+    if not bool(single_mount_rebind_unique):
+        return "deny_split_epic_rebind"
+    if not bool(orphan_leases_reaped_at_fenced_epoch):
+        return "deny_orphan_leases_unreaped"
+    if not bool(no_destructive_cleanup):
+        return "deny_destructive_cleanup"
+    return "allow_pod_failover"
+
+
+def evaluate_pod_epoch_write_fence(writer_epoch: int, current_epoch: int) -> str:
+    """Pure monotonic ``pod_epoch`` write fence matching ``PodCheckpointFailoverGateMatrix.lean`` (#112)."""
+    if (
+        not isinstance(writer_epoch, bool)
+        and not isinstance(current_epoch, bool)
+        and isinstance(writer_epoch, int)
+        and isinstance(current_epoch, int)
+        and writer_epoch >= 0
+        and writer_epoch == current_epoch
+    ):
+        return "allow_current_pod_epoch"
+    return "deny_stale_pod_epoch"
 
 
 def _admin_viewer() -> cns_storage.ViewerContext:
@@ -2279,7 +2363,1009 @@ def register_cli_subparsers(
     r_mode.add_argument("--apply", action="store_true", default=False)
     p_reb.add_argument("--json", dest="as_json", action="store_true", default=False)
 
+    p_ckpt = pod_sub.add_parser(
+        "checkpoint",
+        parents=parents,
+        help="stream PRIV-06-gated incremental pod checkpoint (or SIGTERM eviction flush) to shared carrier",
+    )
+    p_ckpt.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    p_ckpt.add_argument("pod_id", help="pod_id to checkpoint")
+    p_ckpt.add_argument("--carrier", dest="carrier_path", type=Path, default=None, help="shared bare Git carrier mirror path")
+    p_ckpt.add_argument("--scope", dest="scope_id", default="public", help="PRIV-06 checkpoint scope (default: public)")
+    p_ckpt.add_argument("--pod-epoch", dest="pod_epoch", type=int, default=None, help="explicit writer pod_epoch to validate")
+    p_ckpt.add_argument("--evict", action="store_true", default=False, help="immediate SIGTERM preemption flush + signed SIGTERM_EVICTED beacon")
+    p_ckpt.add_argument("--bundle-out", dest="bundle_out", type=Path, default=None, help="optional portable deterministic tar.gz+SHA256 backup path")
+    p_ckpt.add_argument("--cipher", dest="bundle_cipher", default="none", help="optional cns_replica bundle cipher (none, stdlib-aead, age)")
+    p_ckpt.add_argument("--public-remote", dest="is_public_remote", action="store_true", default=False, help="enforce public-remote PRIV-06 posture checks")
+    p_ckpt.add_argument("--json", dest="as_json", action="store_true", default=False)
+
+    p_rec = pod_sub.add_parser(
+        "recover",
+        parents=parents,
+        help="4-phase zero-loss pod failover: fence pod_epoch, hydrate carrier checkpoint, reap orphan leases, rebind 1:1 & hot-resume",
+    )
+    p_rec.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    p_rec.add_argument("pod_id", help="evicted, frozen, or disk-wiped pod_id to recover")
+    p_rec.add_argument("--to-pod", required=True, help="healthy survivor/replacement pod_id (or 'default')")
+    p_rec.add_argument("--carrier", dest="carrier_path", type=Path, default=None, help="shared bare Git carrier mirror path")
+    p_rec.add_argument("--scope", dest="scope_id", default="public", help="PRIV-06 checkpoint scope (default: public)")
+    p_rec.add_argument("--from-bundle", dest="from_bundle", type=Path, default=None, help="restore from portable --bundle-out archive")
+    rec_mode = p_rec.add_mutually_exclusive_group()
+    rec_mode.add_argument("--dry-run", action="store_true", default=False)
+    rec_mode.add_argument("--apply", action="store_true", default=False)
+    p_rec.add_argument("--json", dest="as_json", action="store_true", default=False)
+
     return pod_p
+
+
+def _resolve_pod_carrier_path(
+    root: Path,
+    cfg: Mapping[str, Any],
+    pod_id: str,
+    carrier_override: Path | str | None = None,
+) -> Path:
+    if carrier_override is not None and str(carrier_override).strip():
+        cand = Path(carrier_override).expanduser()
+        return cand.resolve() if cand.is_absolute() else (root / cand).resolve()
+    cfg_pods = _configured_pods_map(cfg)
+    spec = cfg_pods.get(pod_id) or {}
+    if str(spec.get("mirror_path") or "").strip():
+        mp, _rel = _resolve_confined_repo_subdir(root, str(spec["mirror_path"]).strip(), label=f"mirror_path({pod_id})")
+        return mp
+    mirror_root_abs, _mrel = _default_mirror_root(root, cfg, None)
+    return (mirror_root_abs / f"{pod_id}.git").resolve()
+
+
+def _pod_trust_profile(cfg: Mapping[str, Any], pod_id: str) -> dict[str, Any]:
+    """Return external participant trust & ``allowed_scopes`` quarantine profile for ``pod_id``."""
+    cfg_pods = _configured_pods_map(cfg)
+    spec = cfg_pods.get(pod_id) or {}
+    trust_tier = str(spec.get("trust_tier") or "trusted").strip().lower()
+    untrusted = bool(
+        spec.get("untrusted_participant")
+        or spec.get("external_participant")
+        or trust_tier in ("external_participant", "untrusted_cloud_worker", "untrusted", "external")
+    )
+    raw_allowed = spec.get("allowed_scopes")
+    if isinstance(raw_allowed, (list, tuple, set)):
+        parsed_scopes = [
+            cns_storage.normalize_scope_id(str(s))
+            for s in raw_allowed
+            if str(s).strip() and cns_storage.is_valid_scope_id(str(s).strip())
+        ]
+    else:
+        parsed_scopes = [cns_storage.SCOPE_PUBLIC] if untrusted else [
+            cns_storage.SCOPE_PUBLIC,
+            cns_storage.SCOPE_REPO_PRIVATE,
+            cns_storage.SCOPE_LOCAL_PRIVATE,
+        ]
+    if untrusted:
+        # Untrusted external participant pods can NEVER hold local_private clearance (PRIV-06).
+        parsed_scopes = [s for s in parsed_scopes if s != cns_storage.SCOPE_LOCAL_PRIVATE] or [
+            cns_storage.SCOPE_PUBLIC
+        ]
+    return {
+        "pod_id": pod_id,
+        "untrusted": untrusted,
+        "trust_tier": "external_participant" if untrusted else trust_tier,
+        "allowed_scopes": sorted(set(parsed_scopes)),
+        "fence_tag": UNTRUSTED_CLOUD_WORKER_TAG if untrusted else None,
+        "promote_requires_deterministic_verify": untrusted,
+    }
+
+
+def _fence_untrusted_cloud_worker(text: str, *, pod_id: str, pod_epoch: int) -> str:
+    clean = str(text or "")
+    clean = _UNTRUSTED_CLOSE_TAG_RE.sub("<\\/untrusted_cloud_worker>", clean)
+    clean = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", clean).strip()
+    return (
+        f'<untrusted_cloud_worker pod_id="{pod_id}" pod_epoch="{pod_epoch}">'
+        f"{clean}"
+        f"</untrusted_cloud_worker>"
+    )
+
+
+def pod_checkpoint(
+    repo_root: Path | str,
+    pod_id: str,
+    *,
+    carrier_path: Path | str | None = None,
+    scope_id: str = "public",
+    pod_epoch: int | None = None,
+    evict: bool = False,
+    live_worktrees: Sequence[Path | str] | None = None,
+    active_goals: Sequence[str] | None = None,
+    epic_ids: Sequence[str] | None = None,
+    inflight_steps: Sequence[Mapping[str, Any]] | None = None,
+    bundle_out: Path | str | None = None,
+    bundle_cipher: str = "none",
+    bundle_passphrase: str | bytes | None = None,
+    signing_secret: str | bytes | None = None,
+    is_public_remote: bool = False,
+    now_ts: float | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> dict[str, Any]:
+    """Stream an incremental PRIV-06-gated checkpoint (or immediate ``SIGTERM`` eviction flush) for ``pod_id``."""
+    root = Path(repo_root).expanduser().resolve()
+    eff_viewer = viewer or _admin_viewer()
+    pin_ok, pin_msg = _check_privacy_pin_or_deny(root)
+    if not pin_ok:
+        return {
+            "ok": False,
+            "decision": "deny_policy_pin_tampered",
+            "error": "deny_policy_pin_tampered",
+            "message": pin_msg,
+        }
+
+    safe_pod = _validate_pod_id(pod_id)
+    _cfg_rel, cfg_data, _cfg_ver = _read_repo_config_spi(root, viewer=eff_viewer)
+    carrier = _resolve_pod_carrier_path(root, cfg_data, safe_pod, carrier_path)
+    if not cns_multipod._is_git_dir_or_repo(carrier) and _repo_has_git_head(root):
+        cns_multipod.init_pod_mirror(carrier, root, prefer_reftable=True)
+
+    if evict:
+        return cns_multipod.flush_pod_checkpoint_on_eviction(
+            root,
+            pod_id=safe_pod,
+            carrier_path=carrier,
+            scope_id=scope_id,
+            pod_epoch=pod_epoch,
+            live_worktrees=live_worktrees,
+            active_goals=active_goals,
+            epic_ids=epic_ids,
+            inflight_steps=inflight_steps,
+            bundle_out=bundle_out,
+            bundle_cipher=bundle_cipher,
+            bundle_passphrase=bundle_passphrase,
+            signing_secret=signing_secret,
+            is_public_remote=is_public_remote,
+            now_ts=now_ts,
+        )
+    return cns_multipod.push_pod_checkpoint(
+        root,
+        pod_id=safe_pod,
+        carrier_path=carrier,
+        scope_id=scope_id,
+        pod_epoch=pod_epoch,
+        live_worktrees=live_worktrees,
+        active_goals=active_goals,
+        epic_ids=epic_ids,
+        inflight_steps=inflight_steps,
+        bundle_out=bundle_out,
+        bundle_cipher=bundle_cipher,
+        bundle_passphrase=bundle_passphrase,
+        is_public_remote=is_public_remote,
+    )
+
+
+def _check_target_pod_healthy(
+    root: Path,
+    cfg_data: Mapping[str, Any],
+    dst_pod: str,
+    fleet_by_pod: Mapping[str, Mapping[str, Any]],
+) -> tuple[bool, str]:
+    if dst_pod == cns_storage.DEFAULT_MOUNT:
+        return True, ""
+    storage_mounts = (
+        cfg_data.get("storage", {}).get("mounts", {})
+        if isinstance(cfg_data.get("storage"), Mapping)
+        and isinstance(cfg_data.get("storage", {}).get("mounts"), Mapping)
+        else {}
+    )
+    cfg_pods = _configured_pods_map(cfg_data)
+    if dst_pod not in storage_mounts and dst_pod not in cfg_pods:
+        return False, f"Target pod {dst_pod!r} is not configured in storage.mounts or pods.pods."
+
+    f_rec = fleet_by_pod.get(dst_pod) or {}
+    f_status = str(f_rec.get("liveness_state") or f_rec.get("status") or "healthy").strip().lower()
+    if f_status in ("dead_fenced", "offline", "killed", "evicting", "suspect"):
+        return False, f"Target pod {dst_pod!r} is not healthy (status={f_status!r})."
+
+    spec = cfg_pods.get(dst_pod) or {}
+    mspec = storage_mounts.get(dst_pod) if isinstance(storage_mounts.get(dst_pod), Mapping) else {}
+    mirror_str = str(spec.get("mirror_path") or "").strip()
+    if mirror_str:
+        try:
+            mp, _ = _resolve_confined_repo_subdir(root, mirror_str, label=f"mirror_path({dst_pod})")
+        except ValueError as exc:
+            return False, str(exc)
+        if not mp.is_dir() or not bool(cns_multipod.check_mirror_health(mp).get("healthy")):
+            return False, f"Target pod {dst_pod!r} bare mirror is missing or unhealthy."
+
+    mount_str = str(spec.get("mount_path") or mspec.get("path") or "").strip()
+    if mount_str:
+        try:
+            m_abs, _ = _resolve_confined_repo_subdir(root, mount_str, label=f"mount_path({dst_pod})")
+        except ValueError as exc:
+            return False, str(exc)
+        if not m_abs.is_dir():
+            return False, f"Target pod {dst_pod!r} mount directory is missing."
+    return True, ""
+
+
+def pod_recover(
+    repo_root: Path | str,
+    pod_id: str,
+    *,
+    to_pod: str,
+    carrier_path: Path | str | None = None,
+    scope_id: str = "public",
+    from_bundle: Path | str | None = None,
+    bundle_passphrase: str | bytes | None = None,
+    expected_bundle_sha256: str | None = None,
+    signing_secret: str | bytes | None = None,
+    now_ts: float | None = None,
+    apply: bool = False,
+    destructive_cleanup: bool = False,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> dict[str, Any]:
+    """Execute 4-phase zero-loss pod failover gated by 512-state ``evaluate_pod_checkpoint_failover_gate`` (#112).
+
+    Phases (when ``apply=True``):
+      0. Atomically bump monotonic ``pod_epoch (E -> E + 1)`` via CAS on the shared carrier.
+      1. Hydrate verified carrier checkpoint artifacts, ``depth 2..12`` ``cortex_subtasks``,
+         Shared Cortex deltas, and ``refs/cns/live/*`` step commits even after total local disk wipe.
+      2. Reap ``epoch_E``-bound orphan TTL/mutex leases on the carrier.
+      3. Atomically rebind orphaned epics ``1:1`` onto ``to_pod`` (preserving #107 single-mount uniqueness).
+      4. Emit hot-step resume descriptors (``step-k`` OIDs), log half-finished steps to Negative Memory,
+         and keep untrusted external participant pods quarantined under ``<untrusted_cloud_worker>`` + ``allowed_scopes``.
+    """
+    root = Path(repo_root).expanduser().resolve()
+    eff_viewer = viewer or _admin_viewer()
+    eff_now = float(now_ts) if now_ts is not None else time.time()
+
+    # Invariant 1: Human privacy pin valid
+    pin_ok, pin_msg = _check_privacy_pin_or_deny(root)
+    if not pin_ok:
+        verdict = evaluate_pod_checkpoint_failover_gate(False, True, True, True, True, True, True, True, True)
+        return {
+            "ok": False,
+            "applied": False,
+            "dry_run": not apply,
+            "decision": verdict,
+            "error": verdict,
+            "message": pin_msg,
+        }
+
+    # Invariant 9: Zero autonomous deletions
+    if destructive_cleanup:
+        verdict = evaluate_pod_checkpoint_failover_gate(True, True, True, True, True, True, True, True, False)
+        return {
+            "ok": False,
+            "applied": False,
+            "dry_run": not apply,
+            "decision": verdict,
+            "error": verdict,
+            "message": "Autonomous destructive cleanup of dead pod directories or mirrors is forbidden.",
+        }
+
+    try:
+        src_pod = _validate_pod_id(pod_id)
+        dst_pod = _validate_pod_id(to_pod)
+    except ValueError as exc:
+        verdict = evaluate_pod_checkpoint_failover_gate(True, True, True, True, True, False, True, True, True)
+        return {
+            "ok": False,
+            "applied": False,
+            "dry_run": not apply,
+            "decision": verdict,
+            "error": verdict,
+            "message": str(exc),
+        }
+
+    if src_pod == dst_pod or src_pod == cns_storage.DEFAULT_MOUNT:
+        verdict = evaluate_pod_checkpoint_failover_gate(True, True, True, True, True, False, True, True, True)
+        return {
+            "ok": False,
+            "applied": False,
+            "dry_run": not apply,
+            "decision": verdict,
+            "error": verdict,
+            "message": f"Cannot fail over {src_pod!r} onto {dst_pod!r}.",
+        }
+
+    cfg_rel, cfg_data, _cfg_ver = _read_repo_config_spi(root, viewer=eff_viewer)
+    carrier = _resolve_pod_carrier_path(root, cfg_data, src_pod, carrier_path)
+
+    fleet_by_pod: dict[str, dict[str, Any]] = {}
+    try:
+        fleet_doc = cns_multipod.list_fleet_pods(root, viewer=_admin_viewer())
+        for p_item in fleet_doc.get("pods") or ():
+            if isinstance(p_item, Mapping) and p_item.get("pod_id"):
+                fleet_by_pod[str(p_item["pod_id"])] = dict(p_item)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Invariant 2: TTL + skew_grace elapsed OR signed SIGTERM_EVICTED beacon OR already dead_fenced
+    failover_cfg = cns_multipod.load_pod_failover_config(root, cfg=cfg_data, pod_id=src_pod)
+    beacon = (
+        cns_multipod.read_pod_eviction_beacon(
+            src_pod,
+            carrier_path=carrier,
+            repo_root=root,
+            signing_secret=signing_secret,
+        )
+        if cns_multipod._is_git_dir_or_repo(carrier)
+        else None
+    )
+    beacon_verified = bool(beacon and beacon.get("verified"))
+    epoch_state = cns_multipod.inspect_pod_epoch_state(
+        src_pod,
+        carrier_path=carrier,
+        repo_root=root,
+    )
+    src_fleet_rec = dict(fleet_by_pod.get(src_pod) or {})
+    if epoch_state.get("liveness_state") == "dead_fenced":
+        src_fleet_rec["liveness_state"] = "dead_fenced"
+    liveness = cns_multipod.evaluate_pod_liveness(
+        src_fleet_rec if src_fleet_rec else {"last_heartbeat_epoch": 0.0},
+        now_ts=eff_now,
+        failover_cfg=failover_cfg,
+        eviction_beacon_verified=beacon_verified,
+    )
+    ttl_or_evicted_ok = bool(liveness["ttl_and_skew_grace_elapsed_or_evicted"])
+    if not ttl_or_evicted_ok:
+        verdict = evaluate_pod_checkpoint_failover_gate(True, False, True, True, True, True, True, True, True)
+        return {
+            "ok": False,
+            "applied": False,
+            "dry_run": not apply,
+            "decision": verdict,
+            "error": verdict,
+            "liveness": liveness,
+            "message": (
+                f"Pod {src_pod!r} is still live within TTL + {failover_cfg['skew_grace_seconds']}s skew grace "
+                f"(elapsed={liveness['elapsed_s']}s < {liveness['fence_deadline_s']}s, state={liveness['liveness_state']!r})."
+            ),
+        }
+
+    # Invariant 4: Carrier checkpoint verified (SHA-256 manifest, subtasks, Cortex deltas, artifacts & step OIDs)
+    ckpt_res = cns_multipod.read_and_verify_pod_checkpoint(
+        pod_id=src_pod,
+        carrier_path=carrier,
+        scope_id=scope_id,
+        from_bundle=from_bundle,
+        bundle_passphrase=bundle_passphrase,
+        expected_bundle_sha256=expected_bundle_sha256,
+    )
+    if not ckpt_res.get("verified"):
+        verdict = evaluate_pod_checkpoint_failover_gate(True, True, True, False, True, True, True, True, True)
+        return {
+            "ok": False,
+            "applied": False,
+            "dry_run": not apply,
+            "decision": verdict,
+            "error": verdict,
+            "message": str(ckpt_res.get("error") or "Carrier checkpoint missing or SHA-256 verification failed."),
+        }
+
+    manifest = dict(ckpt_res["manifest"])
+    ckpt_scope = cns_storage.normalize_scope_id(str(manifest.get("scope_id") or scope_id))
+
+    # Invariant 6: Target survivor/replacement pod healthy
+    target_ok, target_err = _check_target_pod_healthy(root, cfg_data, dst_pod, fleet_by_pod)
+    if not target_ok:
+        verdict = evaluate_pod_checkpoint_failover_gate(True, True, True, True, True, False, True, True, True)
+        return {
+            "ok": False,
+            "applied": False,
+            "dry_run": not apply,
+            "decision": verdict,
+            "error": verdict,
+            "message": target_err,
+        }
+
+    # Invariant 5: PRIV-06 scope & `<untrusted_cloud_worker>` allowed_scopes clearance
+    src_trust = _pod_trust_profile(cfg_data, src_pod)
+    dst_trust = _pod_trust_profile(cfg_data, dst_pod)
+    storage_mounts = (
+        cfg_data.get("storage", {}).get("mounts", {})
+        if isinstance(cfg_data.get("storage"), Mapping)
+        and isinstance(cfg_data.get("storage", {}).get("mounts"), Mapping)
+        else {}
+    )
+    repo_default_scope = _repo_default_scope(root)[0]
+    dst_mspec = storage_mounts.get(dst_pod) if isinstance(storage_mounts.get(dst_pod), Mapping) else {}
+    dst_mount_scope = cns_storage.normalize_scope_id(
+        str(dst_mspec.get("default_scope") or repo_default_scope)
+    )
+    lattice = cns_storage.ScopeLattice()
+
+    scope_ok = bool(eff_viewer.can_see(ckpt_scope))
+    scope_err = ""
+    if not scope_ok:
+        scope_err = f"Viewer {eff_viewer.viewer_id!r} lacks clearance for checkpoint scope {ckpt_scope!r}."
+    elif dst_trust["untrusted"] and ckpt_scope not in dst_trust["allowed_scopes"]:
+        scope_ok = False
+        scope_err = (
+            f"Untrusted external participant pod {dst_pod!r} cannot receive scope {ckpt_scope!r} "
+            f"(allowed_scopes={dst_trust['allowed_scopes']})."
+        )
+    elif ckpt_scope != dst_mount_scope and not lattice.leq(ckpt_scope, dst_mount_scope):
+        # Never widen a stricter checkpoint scope (e.g. local_private / repo_private) onto a more public mount!
+        scope_ok = False
+        scope_err = (
+            f"PRIV-06 forbids widening checkpoint scope {ckpt_scope!r} onto target mount {dst_pod!r} "
+            f"with default_scope={dst_mount_scope!r}."
+        )
+    if scope_ok:
+        for art in ckpt_res.get("artifacts") or ():
+            art_sc = cns_storage.normalize_scope_id(str(art.get("scope_id") or ckpt_scope))
+            if not eff_viewer.can_see(art_sc) or (
+                dst_trust["untrusted"] and art_sc not in dst_trust["allowed_scopes"]
+            ) or (art_sc != dst_mount_scope and not lattice.leq(art_sc, dst_mount_scope)):
+                scope_ok = False
+                scope_err = f"PRIV-06 scope mismatch on artifact {art.get('logical_key')!r} ({art_sc!r})."
+                break
+
+    if not scope_ok:
+        verdict = evaluate_pod_checkpoint_failover_gate(True, True, True, True, False, True, True, True, True)
+        return {
+            "ok": False,
+            "applied": False,
+            "dry_run": not apply,
+            "decision": verdict,
+            "error": verdict,
+            "message": scope_err,
+        }
+
+    # Invariant 7: Single-mount rebind uniqueness (#107 parity)
+    bindings, existing_splits = _epic_mount_bindings(cfg_data)
+    src_mspec = storage_mounts.get(src_pod) if isinstance(storage_mounts.get(src_pod), Mapping) else {}
+    bound_epics = [str(e).strip() for e in (src_mspec.get("epics") or ()) if str(e).strip()]
+    ckpt_epics = sorted({str(a["epic_id"]) for a in (ckpt_res.get("artifacts") or ()) if a.get("epic_id")})
+    epics_to_recover = sorted(set(bound_epics) | set(ckpt_epics))
+
+    other_mount_conflict = [
+        eid
+        for eid in epics_to_recover
+        for mid in bindings.get(eid, ())
+        if mid not in (src_pod, dst_pod)
+    ]
+    if existing_splits or other_mount_conflict:
+        verdict = evaluate_pod_checkpoint_failover_gate(True, True, True, True, True, True, False, True, True)
+        return {
+            "ok": False,
+            "applied": False,
+            "dry_run": not apply,
+            "decision": verdict,
+            "error": verdict,
+            "message": (
+                f"Single-mount uniqueness violation (#107): split/conflicting epic bindings "
+                f"{sorted(set(existing_splits) | set(other_mount_conflict))}."
+            ),
+        }
+
+    if not apply:
+        verdict = evaluate_pod_checkpoint_failover_gate(True, True, True, True, True, True, True, True, True)
+        return {
+            "ok": True,
+            "applied": False,
+            "dry_run": True,
+            "decision": verdict,
+            "source_pod": src_pod,
+            "target_pod": dst_pod,
+            "epics_to_recover": epics_to_recover,
+            "checkpoint_seq": int(manifest.get("checkpoint_seq") or 0),
+            "manifest_sha256": str(manifest.get("manifest_sha256") or ""),
+            "live_steps_count": len(ckpt_res.get("live_steps") or []),
+            "subtasks_count": len(ckpt_res.get("subtasks") or []),
+            "liveness": liveness,
+        }
+
+    # -----------------------------------------------------------------------
+    # Step 0 — Atomic Monotonic `pod_epoch` CAS Fencing (`E -> E + 1`)
+    # -----------------------------------------------------------------------
+    if epoch_state.get("liveness_state") == "dead_fenced" and int(epoch_state.get("fenced_epoch") or 0) >= 1:
+        fenced_epoch = int(epoch_state["fenced_epoch"])
+        new_pod_epoch = int(epoch_state["pod_epoch"])
+        fence_receipt: dict[str, Any] = {
+            "ok": True,
+            "pod_id": src_pod,
+            "fenced_epoch": fenced_epoch,
+            "new_pod_epoch": new_pod_epoch,
+            "already_fenced": True,
+        }
+    else:
+        fence_reason = "sigterm_evicted_beacon" if beacon_verified else "ttl_and_skew_grace_elapsed"
+        fence_receipt = cns_multipod.fence_pod_epoch(
+            root,
+            pod_id=src_pod,
+            carrier_path=carrier,
+            reason=fence_reason,
+            actor="cns-pod-recover",
+            eviction_beacon=beacon if beacon_verified else None,
+            liveness_state="dead_fenced",
+        )
+        if not fence_receipt.get("ok"):
+            verdict = evaluate_pod_checkpoint_failover_gate(True, True, False, True, True, True, True, True, True)
+            return {
+                "ok": False,
+                "applied": False,
+                "dry_run": False,
+                "decision": verdict,
+                "error": verdict,
+                "message": str(fence_receipt.get("reason") or "Failed atomic pod_epoch CAS fencing."),
+            }
+        fenced_epoch = int(fence_receipt["fenced_epoch"])
+        new_pod_epoch = int(fence_receipt["new_pod_epoch"])
+
+    # -----------------------------------------------------------------------
+    # Phase 1 — Hydrate Carrier Checkpoint + `cortex_subtasks` + Cortex Deltas
+    #           (Works even after 100% local mount & SQLite disk wipe!)
+    # -----------------------------------------------------------------------
+    registry = cns_storage.StoreRegistry.for_repo(root)
+    dst_store = registry.get_provider(dst_pod)
+    dst_caps = dst_store.capabilities()
+    hydrated_artifacts: list[dict[str, Any]] = []
+
+    for art in ckpt_res.get("artifacts") or ():
+        lkey = str(art["logical_key"])
+        raw_b = bytes(art["raw_bytes"])
+        art_sc = cns_storage.normalize_scope_id(str(art.get("scope_id") or ckpt_scope))
+        target_ref = cns_storage.ObjRef(
+            backend=dst_caps.backend_id,
+            mount=dst_pod,
+            logical_key=lkey,
+        )
+        dst_store.write_cas(
+            target_ref,
+            raw_b,
+            expected_version=cns_storage.UNCONDITIONAL,
+            scope_id=art_sc,
+        )
+        read_back = dst_store.read(target_ref, viewer=eff_viewer)
+        if not isinstance(read_back, cns_storage.Readable) or (
+            hashlib.sha256(read_back.as_bytes()).hexdigest() != str(art["sha256"])
+        ):
+            verdict = evaluate_pod_checkpoint_failover_gate(True, True, True, False, True, True, True, True, True)
+            return {
+                "ok": False,
+                "applied": False,
+                "dry_run": False,
+                "decision": verdict,
+                "error": verdict,
+                "message": f"Post-hydration SHA-256 parity mismatch on {lkey!r}.",
+            }
+        hydrated_artifacts.append(
+            {
+                "epic_id": art.get("epic_id"),
+                "logical_key": lkey,
+                "sha256": art["sha256"],
+                "size_bytes": len(raw_b),
+            }
+        )
+
+    subtask_hydration = cns_multipod.hydrate_cortex_subtasks_from_checkpoint(
+        root,
+        ckpt_res.get("subtasks") or [],
+        allowed_scope=ckpt_scope,
+        cfg=cfg_data,
+    )
+
+    existing_fact_ids = {
+        str(f.get("fact_id") or "")
+        for f in (cns_cortex.list_cortex_facts(root, viewer=eff_viewer, limit=1000).get("facts") or ())
+        if isinstance(f, Mapping)
+    }
+    hydrated_facts_count = 0
+    for frec in ckpt_res.get("cortex_facts") or ():
+        if not isinstance(frec, Mapping):
+            continue
+        fid = str(frec.get("fact_id") or "")
+        if fid and fid in existing_fact_ids:
+            continue
+        ftype = str(frec.get("fact_type") or "").strip().upper()
+        tkey = str(frec.get("target_key") or "").strip()
+        if ftype not in cns_cortex.VALID_FACT_TYPES or not tkey:
+            continue
+        f_sc = cns_storage.normalize_scope_id(str(frec.get("scope_id") or ckpt_scope))
+        rcpt_sha = str(frec.get("verify_receipt_sha") or "").strip()
+        if rcpt_sha and cns_multipod._is_git_dir_or_repo(carrier):
+            sha_hex = cns_cortex._normalize_sha256_hex(rcpt_sha)
+            if sha_hex:
+                r_ref = f"refs/cns/cortex-receipts/{cns_multipod._scope_hash_16(f_sc)}/{sha_hex}"
+                show_r = cns_multipod._run_git_bytes(carrier, ["show", r_ref])
+                if show_r.returncode == 0 and show_r.stdout:
+                    cns_cortex.cache_verified_cortex_receipt_bytes(root, show_r.stdout, sha_hex, scope_id=f_sc)
+        try:
+            cns_cortex.publish_fact(
+                root,
+                fact_type=ftype,
+                target_key=tkey,
+                payload=dict(frec.get("payload") or {}) if isinstance(frec.get("payload"), Mapping) else {},
+                scope_id=f_sc,
+                approach_hash=str(frec.get("approach_hash") or ""),
+                verify_receipt_sha=rcpt_sha,
+                author=str(frec.get("author") or f"recovered:{src_pod}"),
+                viewer=eff_viewer,
+                post_board_message=False,
+            )
+            hydrated_facts_count += 1
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Fetch zero-checkout live step commits/trees into root & target pod mirror so step-k OIDs are local.
+    live_steps = list(ckpt_res.get("live_steps") or [])
+    if live_steps and cns_multipod._is_git_dir_or_repo(carrier):
+        refspecs = [f"+{ls['live_ref']}:{ls['live_ref']}" for ls in live_steps if ls.get("live_ref")]
+        if refspecs:
+            if carrier != root and cns_multipod._is_git_dir_or_repo(root):
+                cns_multipod._run_git_bytes(root, ["fetch", str(carrier), *refspecs])
+            cfg_pods_map = _configured_pods_map(cfg_data)
+            dst_mirror_rel = str((cfg_pods_map.get(dst_pod) or {}).get("mirror_path") or "").strip()
+            if dst_mirror_rel:
+                try:
+                    dst_mp, _ = _resolve_confined_repo_subdir(root, dst_mirror_rel, label=f"mirror_path({dst_pod})")
+                    if dst_mp != carrier and cns_multipod._is_git_dir_or_repo(dst_mp):
+                        cns_multipod._run_git_bytes(dst_mp, ["fetch", str(carrier), *refspecs])
+                except ValueError:
+                    pass
+
+    # -----------------------------------------------------------------------
+    # Phase 2 — Reap `epoch_E`-Bound Orphan Leases
+    # -----------------------------------------------------------------------
+    reaped_leases_total = 0
+    reaped_lease_refs: list[str] = []
+    try:
+        if cns_multipod._is_git_dir_or_repo(carrier):
+            reap_c = cns_remote_lease_provider.reap_fenced_pod_leases(
+                carrier,
+                src_pod,
+                fenced_epoch=fenced_epoch,
+                repo_root=root,
+            )
+            reaped_leases_total += int(reap_c["reaped_count"])
+            reaped_lease_refs.extend(reap_c["reaped_refs"])
+        if carrier != root and cns_multipod._is_git_dir_or_repo(root):
+            reap_r = cns_remote_lease_provider.reap_fenced_pod_leases(
+                root,
+                src_pod,
+                fenced_epoch=fenced_epoch,
+                repo_root=root,
+            )
+            for rf in reap_r["reaped_refs"]:
+                if rf not in reaped_lease_refs:
+                    reaped_lease_refs.append(rf)
+            reaped_leases_total = len(reaped_lease_refs)
+    except Exception as exc:  # noqa: BLE001
+        verdict = evaluate_pod_checkpoint_failover_gate(True, True, True, True, True, True, True, False, True)
+        return {
+            "ok": False,
+            "applied": False,
+            "dry_run": False,
+            "decision": verdict,
+            "error": verdict,
+            "message": f"Failed reaping epoch-{fenced_epoch} orphan leases for {src_pod!r}: {exc}",
+        }
+
+    # -----------------------------------------------------------------------
+    # Phase 3 — Atomic `1:1` Orphaned Epic Rebind onto Survivor / Replacement Pod
+    # -----------------------------------------------------------------------
+    cfg_rel, fresh_cfg, fresh_ver = _read_repo_config_spi(root, viewer=eff_viewer)
+    fresh_storage = dict(fresh_cfg.get("storage")) if isinstance(fresh_cfg.get("storage"), dict) else {}
+    fresh_mounts = dict(fresh_storage.get("mounts")) if isinstance(fresh_storage.get("mounts"), dict) else {}
+
+    if src_pod in fresh_mounts and isinstance(fresh_mounts[src_pod], Mapping):
+        src_m_copy = dict(fresh_mounts[src_pod])
+        src_m_copy["epics"] = [
+            str(e).strip()
+            for e in (src_m_copy.get("epics") or ())
+            if str(e).strip() and str(e).strip() not in epics_to_recover
+        ]
+        fresh_mounts[src_pod] = src_m_copy
+
+    if dst_pod != cns_storage.DEFAULT_MOUNT and dst_pod in fresh_mounts and isinstance(fresh_mounts[dst_pod], Mapping):
+        dst_m_copy = dict(fresh_mounts[dst_pod])
+        cur_dst_epics = [str(e).strip() for e in (dst_m_copy.get("epics") or ()) if str(e).strip()]
+        dst_m_copy["epics"] = sorted(set(cur_dst_epics) | set(epics_to_recover))
+        fresh_mounts[dst_pod] = dst_m_copy
+
+    fresh_storage["mounts"] = fresh_mounts
+    fresh_pods_blk = dict(fresh_cfg.get("pods")) if isinstance(fresh_cfg.get("pods"), dict) else {}
+    fresh_pods_map = dict(fresh_pods_blk.get("pods")) if isinstance(fresh_pods_blk.get("pods"), dict) else {}
+    if src_pod in fresh_pods_map and isinstance(fresh_pods_map[src_pod], Mapping):
+        src_p_copy = dict(fresh_pods_map[src_pod])
+        src_p_copy["status"] = "recovered"
+        fresh_pods_map[src_pod] = src_p_copy
+        fresh_pods_blk["pods"] = fresh_pods_map
+
+    fresh_cfg["storage"] = fresh_storage
+    if fresh_pods_blk:
+        fresh_cfg["pods"] = fresh_pods_blk
+
+    _post_bindings, post_splits = _epic_mount_bindings(fresh_cfg)
+    if post_splits:
+        verdict = evaluate_pod_checkpoint_failover_gate(True, True, True, True, True, True, False, True, True)
+        return {
+            "ok": False,
+            "applied": False,
+            "dry_run": False,
+            "decision": verdict,
+            "error": verdict,
+            "message": f"Rebind produced split epic assignment: {post_splits}",
+        }
+
+    _write_repo_config_spi(root, cfg_rel, fresh_cfg, expected_version=fresh_ver)
+
+    cns_multipod.control_fleet_pods(
+        root,
+        scope="pod",
+        action="pause",
+        actor="cns-pod-recover",
+        target_id=src_pod,
+        reason_code="pod_recovered_failover",
+        reason=f"Fenced epoch {fenced_epoch} and failed over {len(epics_to_recover)} epic(s) to {dst_pod}",
+        viewer=eff_viewer,
+    )
+    cns_multipod.mark_pod_epoch_recovered(
+        root,
+        pod_id=src_pod,
+        recovered_to_pod=dst_pod,
+        fenced_epoch=fenced_epoch,
+        carrier_path=carrier,
+    )
+
+    # -----------------------------------------------------------------------
+    # Phase 4 — Hot-Step Resume Descriptors (`step-k` OIDs), Negative Memory
+    #           for Half-Finished Steps, & `<untrusted_cloud_worker>` Quarantine
+    # -----------------------------------------------------------------------
+    is_quarantined = bool(src_trust["untrusted"] or dst_trust["untrusted"])
+    eff_allowed_scopes = (
+        dst_trust["allowed_scopes"]
+        if dst_trust["untrusted"]
+        else (src_trust["allowed_scopes"] if src_trust["untrusted"] else [ckpt_scope])
+    )
+
+    subtasks_by_goal: dict[str, list[dict[str, Any]]] = {}
+    for st_row in ckpt_res.get("subtasks") or ():
+        if isinstance(st_row, Mapping):
+            subtasks_by_goal.setdefault(str(st_row.get("goal_id") or ""), []).append(dict(st_row))
+
+    negative_memory_logged: list[dict[str, Any]] = []
+    inflight_candidates: list[dict[str, Any]] = [
+        dict(x) for x in (manifest.get("inflight_steps") or ()) if isinstance(x, Mapping)
+    ]
+    for ls in live_steps:
+        if isinstance(ls.get("inflight_step"), Mapping):
+            inf_copy = dict(ls["inflight_step"])
+            inf_copy.setdefault("card_id", ls.get("card_id") or "")
+            inf_copy.setdefault("epic_id", ls.get("epic_id") or "")
+            inf_copy.setdefault("goal_id", ls.get("goal_id") or "")
+            inflight_candidates.append(inf_copy)
+    for gid, st_items in sorted(subtasks_by_goal.items()):
+        for st_item in st_items:
+            if str(st_item.get("status") or "").lower() == "in_progress" and not str(
+                st_item.get("verify_receipt_sha") or ""
+            ).strip():
+                inflight_candidates.append(
+                    {
+                        "goal_id": gid,
+                        "subtask_id": st_item.get("subtask_id"),
+                        "step_index": st_item.get("wave", 0),
+                        "summary": f"Half-finished unverified subtask {st_item.get('subtask_id')} interrupted on {src_pod}@epoch_{fenced_epoch}",
+                    }
+                )
+
+    for inf in inflight_candidates:
+        raw_summary = str(
+            inf.get("summary")
+            or f"Half-finished step {inf.get('step_index')} interrupted during pod {src_pod}@epoch_{fenced_epoch} preemption/crash"
+        )[:240]
+        safe_note = (
+            _fence_untrusted_cloud_worker(raw_summary, pod_id=src_pod, pod_epoch=fenced_epoch)
+            if is_quarantined
+            else raw_summary
+        )
+        t_key = str(
+            inf.get("target_key")
+            or (f"subgoal:{inf['subtask_id']}" if inf.get("subtask_id") else "")
+            or (f"card:{inf['card_id']}" if inf.get("card_id") else "")
+            or (f"goal:{inf['goal_id']}" if inf.get("goal_id") else "")
+            or f"pod:{src_pod}:interrupted"
+        )
+        nm_entry = {
+            "target_key": t_key,
+            "step_index": inf.get("step_index"),
+            "fenced_pod_id": src_pod,
+            "fenced_epoch": fenced_epoch,
+            "summary": safe_note,
+            "quarantined": is_quarantined,
+        }
+        try:
+            pub_nm = cns_cortex.publish_fact(
+                root,
+                fact_type="DEAD_END",
+                target_key=t_key,
+                payload={
+                    "reason": "pod_failover_interrupted_half_step",
+                    "summary": safe_note,
+                    "fenced_pod_id": src_pod,
+                    "fenced_epoch": fenced_epoch,
+                    "step_index": inf.get("step_index"),
+                },
+                scope_id=ckpt_scope,
+                author=f"pod-recover:{dst_pod}",
+                viewer=eff_viewer,
+                post_board_message=False,
+            )
+            nm_entry["fact_id"] = (pub_nm.get("fact") or {}).get("fact_id")
+        except Exception:  # noqa: BLE001
+            pass
+        negative_memory_logged.append(nm_entry)
+
+    # Group live steps by (epic_id, card_id/goal_id, live_ref) selecting latest verified step-k OID
+    latest_step_by_key: dict[str, dict[str, Any]] = {}
+    for ls in live_steps:
+        k_id = str(ls.get("card_id") or ls.get("goal_id") or ls.get("live_ref") or "default")
+        prev_ls = latest_step_by_key.get(k_id)
+        if prev_ls is None or int(ls.get("step_index") or 0) >= int(prev_ls.get("step_index") or 0):
+            latest_step_by_key[k_id] = ls
+
+    hot_resume_descriptors: list[dict[str, Any]] = []
+    seen_goals: set[str] = set()
+    for k_id, ls in sorted(latest_step_by_key.items()):
+        gid = str(ls.get("goal_id") or ls.get("card_id") or k_id)
+        seen_goals.add(gid)
+        g_subtasks = subtasks_by_goal.get(gid, [])
+        completed_st = sorted(
+            str(s["subtask_id"]) for s in g_subtasks if str(s.get("status") or "").lower() == "verified"
+        )
+        pending_st = sorted(
+            str(s["subtask_id"]) for s in g_subtasks if str(s.get("status") or "").lower() != "verified"
+        )
+        raw_ctx = f"Resume from verified step-{ls['step_index']} ({ls['commit_oid'][:12]})"
+        hot_resume_descriptors.append(
+            {
+                "key": k_id,
+                "epic_id": str(ls.get("epic_id") or (epics_to_recover[0] if epics_to_recover else "")),
+                "card_id": str(ls.get("card_id") or ""),
+                "goal_id": gid,
+                "source_pod": src_pod,
+                "fenced_epoch": fenced_epoch,
+                "target_pod": dst_pod,
+                "new_pod_epoch": new_pod_epoch,
+                "resume_step_index": int(ls["step_index"]),
+                "resume_commit_oid": str(ls["commit_oid"]),
+                "resume_tree_oid": str(ls["tree_oid"]),
+                "live_ref": str(ls["live_ref"]),
+                "completed_subtask_ids": completed_st,
+                "pending_subtask_ids": pending_st,
+                "quarantined": is_quarantined,
+                "fence_tag": UNTRUSTED_CLOUD_WORKER_TAG if is_quarantined else None,
+                "allowed_scopes": eff_allowed_scopes,
+                "promote_requires_deterministic_verify": is_quarantined,
+                "resume_context": (
+                    _fence_untrusted_cloud_worker(raw_ctx, pod_id=src_pod, pod_epoch=fenced_epoch)
+                    if is_quarantined
+                    else raw_ctx
+                ),
+            }
+        )
+
+    for gid, g_subtasks in sorted(subtasks_by_goal.items()):
+        if gid in seen_goals:
+            continue
+        completed_st = sorted(
+            str(s["subtask_id"]) for s in g_subtasks if str(s.get("status") or "").lower() == "verified"
+        )
+        pending_st = sorted(
+            str(s["subtask_id"]) for s in g_subtasks if str(s.get("status") or "").lower() != "verified"
+        )
+        raw_ctx = f"Resume goal {gid} ({len(completed_st)} verified / {len(pending_st)} pending subtasks)"
+        hot_resume_descriptors.append(
+            {
+                "key": gid,
+                "epic_id": epics_to_recover[0] if epics_to_recover else "",
+                "card_id": gid,
+                "goal_id": gid,
+                "source_pod": src_pod,
+                "fenced_epoch": fenced_epoch,
+                "target_pod": dst_pod,
+                "new_pod_epoch": new_pod_epoch,
+                "resume_step_index": len(completed_st),
+                "resume_commit_oid": "",
+                "resume_tree_oid": "",
+                "live_ref": "",
+                "completed_subtask_ids": completed_st,
+                "pending_subtask_ids": pending_st,
+                "quarantined": is_quarantined,
+                "fence_tag": UNTRUSTED_CLOUD_WORKER_TAG if is_quarantined else None,
+                "allowed_scopes": eff_allowed_scopes,
+                "promote_requires_deterministic_verify": is_quarantined,
+                "resume_context": (
+                    _fence_untrusted_cloud_worker(raw_ctx, pod_id=src_pod, pod_epoch=fenced_epoch)
+                    if is_quarantined
+                    else raw_ctx
+                ),
+            }
+        )
+
+    final_verdict = evaluate_pod_checkpoint_failover_gate(True, True, True, True, True, True, True, True, True)
+    return {
+        "ok": True,
+        "applied": True,
+        "dry_run": False,
+        "decision": final_verdict,
+        "source_pod": src_pod,
+        "target_pod": dst_pod,
+        "fenced_epoch": fenced_epoch,
+        "new_pod_epoch": new_pod_epoch,
+        "fence": fence_receipt,
+        "phases": {
+            "phase1_hydrate": {
+                "checkpoint_seq": int(manifest.get("checkpoint_seq") or 0),
+                "manifest_sha256": str(manifest.get("manifest_sha256") or ""),
+                "hydrated_artifacts_count": len(hydrated_artifacts),
+                "hydrated_subtasks_count": int(subtask_hydration["hydrated_count"]),
+                "hydrated_cortex_facts_count": hydrated_facts_count,
+                "hydrated_live_steps_count": len(live_steps),
+            },
+            "phase2_reap_orphan_leases": {
+                "fenced_epoch": fenced_epoch,
+                "reaped_count": reaped_leases_total,
+                "reaped_refs": reaped_lease_refs,
+            },
+            "phase3_rebind_epics": {
+                "rebound_epics": epics_to_recover,
+                "from_pod": src_pod,
+                "to_pod": dst_pod,
+                "single_mount_unique": True,
+            },
+            "phase4_hot_resume": {
+                "descriptors_count": len(hot_resume_descriptors),
+                "negative_memory_count": len(negative_memory_logged),
+                "quarantined": is_quarantined,
+                "allowed_scopes": eff_allowed_scopes,
+            },
+        },
+        "rebound_epics": epics_to_recover,
+        "reaped_leases_count": reaped_leases_total,
+        "hot_resume_descriptors": hot_resume_descriptors,
+        "negative_memory_logged": negative_memory_logged,
+    }
+
+
+def is_pod_subcommand_mutating(args: argparse.Namespace) -> bool:
+    """Classify mutating ``cns pod`` subcommands (helper for ``epic.py:_is_cli_command_mutating``)."""
+    pcmd = str(getattr(args, "pod_cmd", "") or "")
+    if pcmd in {"plan", "doctor"}:
+        return False
+    if pcmd == "checkpoint":
+        return True
+    if pcmd in {"bootstrap", "drain", "rebalance", "recover"}:
+        return bool(getattr(args, "apply", False)) and not bool(getattr(args, "dry_run", False))
+    return False
+
+
+def cmd_pod_checkpoint(args: argparse.Namespace, *, repo_root: Path | None = None) -> dict[str, Any]:
+    """CLI handler helper for ``cns pod checkpoint``."""
+    eff_root = Path(getattr(args, "repo", None) or repo_root or Path.cwd())
+    return pod_checkpoint(
+        eff_root,
+        str(getattr(args, "pod_id")),
+        carrier_path=getattr(args, "carrier_path", None),
+        scope_id=str(getattr(args, "scope_id", "public")),
+        pod_epoch=getattr(args, "pod_epoch", None),
+        evict=bool(getattr(args, "evict", False)),
+        bundle_out=getattr(args, "bundle_out", None),
+        bundle_cipher=str(getattr(args, "bundle_cipher", "none")),
+        is_public_remote=bool(getattr(args, "is_public_remote", False)),
+    )
+
+
+def cmd_pod_recover(args: argparse.Namespace, *, repo_root: Path | None = None) -> dict[str, Any]:
+    """CLI handler helper for ``cns pod recover``."""
+    eff_root = Path(getattr(args, "repo", None) or repo_root or Path.cwd())
+    return pod_recover(
+        eff_root,
+        str(getattr(args, "pod_id")),
+        to_pod=str(getattr(args, "to_pod")),
+        carrier_path=getattr(args, "carrier_path", None),
+        scope_id=str(getattr(args, "scope_id", "public")),
+        from_bundle=getattr(args, "from_bundle", None),
+        apply=bool(getattr(args, "apply", False)),
+    )
 
 
 def cmd_pod(args: argparse.Namespace, *, repo_root: Path | None = None) -> int:
@@ -2327,6 +3413,18 @@ def cmd_pod(args: argparse.Namespace, *, repo_root: Path | None = None) -> int:
             strategy=str(getattr(args, "strategy", DEFAULT_STRATEGY)),
             apply=bool(getattr(args, "apply", False)),
         )
+    elif subcmd == "checkpoint":
+        try:
+            res = cmd_pod_checkpoint(args, repo_root=eff_root)
+        except (StalePodEpochError, PodCheckpointPrivacyError) as exc:
+            res = {
+                "ok": False,
+                "decision": getattr(exc, "code", getattr(exc, "decision", "deny_checkpoint")),
+                "error": type(exc).__name__,
+                "message": str(exc),
+            }
+    elif subcmd == "recover":
+        res = cmd_pod_recover(args, repo_root=eff_root)
     else:
         return 2
 
@@ -2360,16 +3458,33 @@ __all__ = [
     "DEFAULT_MIRROR_SUBDIR",
     "DEFAULT_MOUNTS_SUBDIR",
     "DEFAULT_STRATEGY",
+    "POD_CHECKPOINT_FAILOVER_GATE_DECISIONS",
     "POD_LIFECYCLE_GATE_DECISIONS",
+    "POD_WRITE_FENCE_DECISIONS",
+    "PodCheckpointPrivacyError",
+    "StalePodEpochError",
     "TIER0_MAX_AGENTS",
     "TIER1_MAX_AGENTS",
+    "UNTRUSTED_CLOUD_WORKER_TAG",
     "bootstrap_pods",
     "cmd_pod",
+    "cmd_pod_checkpoint",
+    "cmd_pod_recover",
+    "current_pod_epoch",
     "discover_epics_profile",
     "doctor_pods",
     "drain_pod",
+    "evaluate_pod_checkpoint_failover_gate",
+    "evaluate_pod_epoch_write_fence",
     "evaluate_pod_lifecycle_gate",
+    "fence_pod_epoch",
+    "flush_pod_checkpoint_on_eviction",
+    "install_pod_eviction_handler",
+    "is_pod_subcommand_mutating",
     "plan_pods",
+    "pod_checkpoint",
+    "pod_recover",
     "rebalance_pods",
     "register_cli_subparsers",
+    "uninstall_pod_eviction_handler",
 ]

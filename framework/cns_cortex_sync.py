@@ -41,11 +41,15 @@ import urllib.parse
 if __package__:
     from . import cns_board
     from . import cns_cortex
+    from . import cns_multipod
     from . import cns_storage
 else:  # pragma: no cover - direct framework/ import path
     import cns_board  # type: ignore[no-redef]
     import cns_cortex  # type: ignore[no-redef]
+    import cns_multipod  # type: ignore[no-redef]
     import cns_storage  # type: ignore[no-redef]
+
+StalePodEpochError = cns_multipod.StalePodEpochError
 
 
 CORTEX_REF_PREFIX: str = "refs/cns/cortex"
@@ -287,6 +291,7 @@ def _serialize_fact_for_sync(
     fact: Mapping[str, Any],
     *,
     pod_id: str,
+    pod_epoch: int | None = None,
 ) -> dict[str, Any]:
     raw_type = str(fact.get("fact_type") or "").strip().upper()
     if raw_type not in cns_cortex.VALID_FACT_TYPES:
@@ -322,6 +327,10 @@ def _serialize_fact_for_sync(
         "payload": payload,
         "created_at": str(fact.get("created_at") or _utc_now_iso()),
     }
+    if pod_epoch is not None:
+        rec["origin_pod_epoch"] = int(pod_epoch)
+    elif fact.get("origin_pod_epoch") is not None:
+        rec["origin_pod_epoch"] = int(fact["origin_pod_epoch"])
     encoded = json.dumps(rec, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(encoded) > cns_cortex.MAX_FACT_BYTES:
         raise ValueError(
@@ -720,6 +729,7 @@ class GitRefCortexSync:
         mirror_path: Path | str,
         *,
         pod_id: str = "pod-local",
+        pod_epoch: int | None = None,
         squad_id: str | None = None,
         writer_index: int | None = None,
         max_writers_per_ref: int = MAX_WRITERS_PER_SQUAD_REF,
@@ -741,6 +751,17 @@ class GitRefCortexSync:
             self.squad_id = None
         self.coalesce_window_ms = max(0.0, float(coalesce_window_ms))
         self.git_bin = _resolve_git_bin(git_bin)
+        if pod_epoch is not None:
+            if isinstance(pod_epoch, bool) or not isinstance(pod_epoch, int) or pod_epoch < 1:
+                raise ValueError(f"pod_epoch must be a positive integer, got {pod_epoch!r}")
+            self.pod_epoch: int = int(pod_epoch)
+        else:
+            self.pod_epoch = cns_multipod.current_pod_epoch(
+                self.pod_id,
+                carrier_path=self.mirror_path,
+                repo_root=self.repo_root,
+                git_bin=self.git_bin,
+            )
 
     def _target_ref_for_scope(self, scope_id: str, *, squad_override: str | None = None) -> str:
         sh = _scope_hash(scope_id)
@@ -863,9 +884,22 @@ class GitRefCortexSync:
         )
         return bool(cached.get("valid"))
 
-    def push_facts(self, facts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    def push_facts(
+        self,
+        facts: Sequence[Mapping[str, Any]],
+        *,
+        pod_epoch: int | None = None,
+    ) -> dict[str, Any]:
         """Push non-``local_private`` facts (and verified receipt blobs) to ``refs/cns/cortex*``."""
         _ensure_bare_mirror(self.mirror_path, self.git_bin)
+        eff_epoch = cns_multipod.assert_pod_epoch_current(
+            self.pod_id,
+            pod_epoch if pod_epoch is not None else self.pod_epoch,
+            carrier_path=self.mirror_path,
+            repo_root=self.repo_root,
+            surface="cortex_git_push",
+            git_bin=self.git_bin,
+        )
         by_ref: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         skipped_private = 0
         receipt_refs_written = 0
@@ -880,7 +914,7 @@ class GitRefCortexSync:
             if _is_local_private_scope(scope):
                 skipped_private += 1
                 continue
-            norm = _serialize_fact_for_sync(raw_fact, pod_id=self.pod_id)
+            norm = _serialize_fact_for_sync(raw_fact, pod_id=self.pod_id, pod_epoch=eff_epoch)
             fact_squad = raw_fact.get("squad_id")
             if fact_squad is None and raw_fact.get("writer_index") is not None:
                 fact_squad = squad_id_for_writer(
@@ -912,6 +946,14 @@ class GitRefCortexSync:
         pushed = 0
         refs_written: list[dict[str, Any]] = []
         if by_ref:
+            cns_multipod.assert_pod_epoch_current(
+                self.pod_id,
+                eff_epoch,
+                carrier_path=self.mirror_path,
+                repo_root=self.repo_root,
+                surface="cortex_git_push:coalesce",
+                git_bin=self.git_bin,
+            )
             coalescer = _get_mirror_coalescer(self.mirror_path)
             res_map = coalescer.submit(
                 self.git_bin,
@@ -927,6 +969,7 @@ class GitRefCortexSync:
         return {
             "ok": True,
             "pod_id": self.pod_id,
+            "pod_epoch": eff_epoch,
             "squad_id": self.squad_id,
             "pushed": pushed,
             "receipt_refs_written": receipt_refs_written,
@@ -1026,12 +1069,13 @@ class GitRefCortexSync:
         repo_root: Path | str,
         *,
         viewer: cns_storage.ViewerContext | None = None,
+        pod_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Export local visible non-``local_private`` facts into the shared Git mirror."""
         eff_root = _resolve_root(repo_root)
         eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
         facts = _iter_all_cortex_facts(eff_root, viewer=eff_viewer)
-        push_res = self.push_facts(facts)
+        push_res = self.push_facts(facts, pod_epoch=pod_epoch)
         return {
             "ok": True,
             "pod_id": self.pod_id,
@@ -1094,6 +1138,8 @@ class HttpCortexDeltaSync:
         base_url: str,
         *,
         pod_id: str = "pod-local",
+        pod_epoch: int | None = None,
+        carrier_path: Path | str | None = None,
         allowed_hosts: Sequence[str] | None = None,
         transport: HttpTransport | None = None,
         allow_insecure_http: bool = False,
@@ -1102,6 +1148,17 @@ class HttpCortexDeltaSync:
     ) -> None:
         self.repo_root = _resolve_root(repo_root)
         self.pod_id = _sanitize_pod_id(pod_id)
+        self.carrier_path = Path(carrier_path).expanduser().resolve() if carrier_path is not None else None
+        if pod_epoch is not None:
+            if isinstance(pod_epoch, bool) or not isinstance(pod_epoch, int) or pod_epoch < 1:
+                raise ValueError(f"pod_epoch must be a positive integer, got {pod_epoch!r}")
+            self.pod_epoch: int = int(pod_epoch)
+        else:
+            self.pod_epoch = cns_multipod.current_pod_epoch(
+                self.pod_id,
+                carrier_path=self.carrier_path,
+                repo_root=self.repo_root,
+            )
         self.allowed_hosts = frozenset(
             str(h or "").strip().lower().rstrip(".")
             for h in (allowed_hosts or ())
@@ -1126,10 +1183,12 @@ class HttpCortexDeltaSync:
             )
         )
 
-    def _headers(self, *, json_body: bool = False) -> dict[str, str]:
+    def _headers(self, *, json_body: bool = False, pod_epoch: int | None = None) -> dict[str, str]:
+        eff_ep = int(pod_epoch) if pod_epoch is not None else self.pod_epoch
         hdrs: dict[str, str] = {
             "Accept": "application/json",
             "X-CNS-Pod-ID": self.pod_id,
+            "X-CNS-Pod-Epoch": str(eff_ep),
         }
         if json_body:
             hdrs["Content-Type"] = "application/json"
@@ -1137,8 +1196,20 @@ class HttpCortexDeltaSync:
             hdrs["Authorization"] = f"Bearer {self._auth_token}"
         return hdrs
 
-    def push_facts(self, facts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    def push_facts(
+        self,
+        facts: Sequence[Mapping[str, Any]],
+        *,
+        pod_epoch: int | None = None,
+    ) -> dict[str, Any]:
         """Push non-``local_private`` facts to the configured HTTP/R2 delta mirror."""
+        eff_epoch = cns_multipod.assert_pod_epoch_current(
+            self.pod_id,
+            pod_epoch if pod_epoch is not None else self.pod_epoch,
+            carrier_path=self.carrier_path,
+            repo_root=self.repo_root,
+            surface="cortex_http_push",
+        )
         outbound: list[dict[str, Any]] = []
         skipped_private = 0
         for raw_fact in facts:
@@ -1151,7 +1222,7 @@ class HttpCortexDeltaSync:
             if _is_local_private_scope(scope):
                 skipped_private += 1
                 continue
-            norm_item = _serialize_fact_for_sync(raw_fact, pod_id=self.pod_id)
+            norm_item = _serialize_fact_for_sync(raw_fact, pod_id=self.pod_id, pod_epoch=eff_epoch)
             rcpt_sha = str(norm_item.get("verify_receipt_sha") or "").strip()
             raw_inline_blob = raw_fact.get("verify_receipt_blob")
             if isinstance(raw_inline_blob, str) and raw_inline_blob and rcpt_sha:
@@ -1181,12 +1252,13 @@ class HttpCortexDeltaSync:
             return {
                 "ok": True,
                 "pod_id": self.pod_id,
+                "pod_epoch": eff_epoch,
                 "pushed": 0,
                 "skipped_private": skipped_private,
             }
         url = f"{self.base_url}/v1/cortex/facts"
         body = json.dumps(
-            {"pod_id": self.pod_id, "facts": outbound},
+            {"pod_id": self.pod_id, "pod_epoch": eff_epoch, "facts": outbound},
             sort_keys=True,
             ensure_ascii=False,
             separators=(",", ":"),
@@ -1194,9 +1266,26 @@ class HttpCortexDeltaSync:
         status, _hdrs, resp_bytes = self._transport(
             "POST",
             url,
-            self._headers(json_body=True),
+            self._headers(json_body=True, pod_epoch=eff_epoch),
             body,
         )
+        if int(status) in (403, 409) and resp_bytes:
+            try:
+                err_obj = json.loads(resp_bytes.decode("utf-8", errors="replace"))
+            except ValueError:
+                err_obj = {}
+            if isinstance(err_obj, Mapping) and str(err_obj.get("code") or "") in (
+                "deny_stale_pod_epoch",
+                "stale_pod_epoch",
+            ):
+                raise StalePodEpochError(
+                    str(err_obj.get("error") or f"HTTP {status} stale pod_epoch"),
+                    pod_id=self.pod_id,
+                    writer_epoch=eff_epoch,
+                    current_epoch=err_obj.get("current_epoch"),
+                    surface="cortex_http_push",
+                    details=err_obj,
+                )
         if not (200 <= int(status) < 300):
             raise CortexSyncError(
                 f"HTTP Cortex push failed with status {status}: "
@@ -1214,6 +1303,7 @@ class HttpCortexDeltaSync:
         return {
             "ok": True,
             "pod_id": self.pod_id,
+            "pod_epoch": eff_epoch,
             "pushed": pushed_count,
             "skipped_private": skipped_private,
         }
@@ -1311,12 +1401,13 @@ class HttpCortexDeltaSync:
         repo_root: Path | str,
         *,
         viewer: cns_storage.ViewerContext | None = None,
+        pod_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Export local visible non-``local_private`` facts to the HTTP/R2 delta mirror."""
         eff_root = _resolve_root(repo_root)
         eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
         facts = _iter_all_cortex_facts(eff_root, viewer=eff_viewer)
-        push_res = self.push_facts(facts)
+        push_res = self.push_facts(facts, pod_epoch=pod_epoch)
         return {
             "ok": True,
             "pod_id": self.pod_id,
@@ -1534,6 +1625,8 @@ def sync_cortex_wave(
     post_board_message: bool = False,
     active_agents: int | None = None,
     mirror_health: Mapping[str, Any] | None = None,
+    pod_epoch: int | None = None,
+    carrier_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run one cross-pod Shared Cortex sync wave into local Cortex & Hebbian recall."""
     clean_pod = _sanitize_pod_id(pod_id)
@@ -1543,6 +1636,19 @@ def sync_cortex_wave(
             "Refusing to run cross-pod Cortex sync wave on local_private scope (PRIV-06)"
         )
     root = _resolve_root(repo_root)
+    eff_carrier = (
+        Path(carrier_path).expanduser().resolve()
+        if carrier_path is not None
+        else getattr(sync_adapter, "mirror_path", getattr(sync_adapter, "carrier_path", None))
+    )
+    eff_epoch = pod_epoch if pod_epoch is not None else getattr(sync_adapter, "pod_epoch", None)
+    verified_epoch = cns_multipod.assert_pod_epoch_current(
+        clean_pod,
+        eff_epoch,
+        carrier_path=eff_carrier,
+        repo_root=root,
+        surface="sync_cortex_wave",
+    )
     eff_viewer = (
         viewer
         if viewer is not None
@@ -1733,19 +1839,23 @@ def sync_cortex_wave(
     cursor_state["last_lag_s"] = sync_lag_s
     _save_cursor_state(root, cursor_state, scope_id=eff_scope)
 
-    hb_res = _record_pod_heartbeat(
+    hb_res = cns_multipod.register_pod_heartbeat(
         root,
         pod_id=clean_pod,
         domain=domain,
         active_agents=active_agents,
-        cortex_sync_lag_s=sync_lag_s,
+        cortex_sync_lag_s=round(float(sync_lag_s), 3),
         mirror_health=mirror_health,
+        status="healthy",
         scope_id=eff_scope,
+        pod_epoch=verified_epoch,
+        carrier_path=eff_carrier,
     )
 
     return {
         "ok": True,
         "pod_id": clean_pod,
+        "pod_epoch": verified_epoch,
         "scope_id": eff_scope,
         "pushed": pushed,
         "pulled": len(remote_facts),
