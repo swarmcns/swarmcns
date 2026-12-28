@@ -13009,6 +13009,7 @@ dialog.rewind-dialog {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  padding-bottom: 72px;
 }
 
 .ext-admin-header {
@@ -13096,6 +13097,14 @@ dialog.rewind-dialog {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.ext-admin-section-intro-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
 }
 
 .ext-admin-card {
@@ -13254,6 +13263,8 @@ dialog.rewind-dialog {
   border-bottom: 1px solid var(--border);
   text-align: start;
   vertical-align: middle;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .ext-admin-table thead th {
@@ -13319,6 +13330,26 @@ dialog.rewind-dialog {
     content: attr(data-label) ": ";
     font-weight: 650;
     color: var(--text-secondary);
+  }
+
+  .ext-admin-kv-table,
+  .ext-admin-kv-table tbody,
+  .ext-admin-kv-table tr,
+  .ext-admin-kv-table th,
+  .ext-admin-kv-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .ext-admin-kv-table tr {
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .ext-admin-kv-table th,
+  .ext-admin-kv-table td {
+    border-bottom: none;
+    padding: 2px 0;
   }
 }
 

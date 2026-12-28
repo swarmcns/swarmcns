@@ -7359,12 +7359,13 @@
     const h1 = document.createElement("h1");
     h1.id = "extAdminDialogTitle";
     h1.className = "inspector-title";
-    h1.textContent = String(actionSpec.title || actionSpec.label || "Action");
+    h1.textContent = String(actionSpec.confirm_title || actionSpec.title || actionSpec.label || "Action");
     titleWrap.appendChild(h1);
-    if (actionSpec.description) {
+    const descText = actionSpec.confirm_message || actionSpec.description || actionSpec.explain || "";
+    if (descText) {
       const desc = document.createElement("p");
       desc.className = "ext-admin-dialog-desc";
-      desc.textContent = String(actionSpec.description);
+      desc.textContent = String(descText);
       titleWrap.appendChild(desc);
     }
     hdr.appendChild(titleWrap);
@@ -7492,13 +7493,19 @@
     footer.appendChild(cancelBtn);
 
     const collectPayload = (isDry) => {
-      const payload = Object.assign({}, actionSpec.static_payload && typeof actionSpec.static_payload === "object" ? actionSpec.static_payload : {});
+      const base = (actionSpec.static_payload && typeof actionSpec.static_payload === "object")
+        ? actionSpec.static_payload
+        : ((actionSpec.payload && typeof actionSpec.payload === "object") ? actionSpec.payload : {});
+      const payload = Object.assign({}, base);
       for (const [k, info] of fieldInputs.entries()) {
         if (info.type === "checkbox") payload[k] = Boolean(info.el.checked);
         else if (info.type === "number") payload[k] = info.el.value === "" ? null : Number(info.el.value);
         else payload[k] = info.el.value;
       }
-      if (isDry) payload.dry_run = true;
+      if (confirmInput && confirmToken) {
+        payload.confirm_text = confirmInput.value.trim();
+      }
+      payload.dry_run = Boolean(isDry);
       return payload;
     };
 
@@ -7537,9 +7544,10 @@
         previewBtn.disabled = true;
         try {
           const { res, data } = await apiPostJson(dryRunEndpoint, collectPayload(true), { silentSync: true });
-          const ok = Boolean(res && res.ok && data && data.ok !== false);
+          const hasBlockers = Boolean(data && Array.isArray(data.blockers) && data.blockers.length > 0);
+          const ok = Boolean(res && res.ok && data && data.ok !== false && !hasBlockers);
           dryRunPassed = ok;
-          showResult(ok, data, ok ? "Dry-Run Preview Passed — Ready to Apply" : "Dry-Run Preview Blocked");
+          showResult(ok, data, ok ? "Dry-Run Preview Passed — Ready to Apply" : "Dry-Run Preview Blocked — Preconditions Not Met");
           syncSubmitEnabled();
         } catch (err) {
           dryRunPassed = false;
@@ -7603,7 +7611,8 @@
     const card = document.createElement("section");
     card.className = "ext-admin-card";
 
-    if (block.title || block.help) {
+    const blockHelp = block.help || block.explain || "";
+    if (block.title || blockHelp) {
       const head = document.createElement("div");
       head.className = "ext-admin-card-head";
       if (block.title) {
@@ -7612,13 +7621,13 @@
         h3.textContent = String(block.title);
         head.appendChild(h3);
       }
-      if (block.help) {
+      if (blockHelp) {
         const det = document.createElement("details");
         det.className = "ext-admin-help-disclosure";
         const sum = document.createElement("summary");
         sum.textContent = "? Explain";
         const p = document.createElement("p");
-        p.textContent = String(block.help);
+        p.textContent = String(blockHelp);
         det.appendChild(sum);
         det.appendChild(p);
         head.appendChild(det);
@@ -7626,13 +7635,14 @@
       card.appendChild(head);
     }
 
-    if (btype === "alert_banner") {
+    if (btype === "alert_banner" || btype === "banner") {
       const tone = String(block.tone || "info").toLowerCase();
       card.className = `ext-admin-banner is-${["ok", "warn", "danger", "info"].includes(tone) ? tone : "info"}`;
-      if (block.body) {
+      const bannerText = block.body || block.message || "";
+      if (bannerText) {
         const p = document.createElement("p");
         p.className = "ext-admin-banner-body";
-        p.textContent = String(block.body);
+        p.textContent = String(bannerText);
         card.appendChild(p);
       }
       container.appendChild(card);
@@ -7721,20 +7731,20 @@
       return;
     }
 
-    if (btype === "key_value_table") {
+    if (btype === "key_value_table" || btype === "key_value") {
       const wrap = document.createElement("div");
       wrap.className = "ext-admin-table-wrap";
       wrap.tabIndex = 0;
       wrap.setAttribute("role", "region");
       wrap.setAttribute("aria-label", String(block.title || "Details"));
       const tbl = document.createElement("table");
-      tbl.className = "ext-admin-table";
+      tbl.className = "ext-admin-table ext-admin-kv-table";
       const tbody = document.createElement("tbody");
       const rows = Array.isArray(block.rows) ? block.rows : [];
       if (!rows.length) {
         const empty = document.createElement("p");
         empty.className = "ext-admin-empty";
-        empty.textContent = String(block.empty_text || "No entries available.");
+        empty.textContent = String(block.empty_text || block.empty_message || "No entries available.");
         card.appendChild(empty);
       } else {
         for (const r of rows) {
@@ -7759,7 +7769,22 @@
     }
 
     if (btype === "data_table") {
-      const cols = Array.isArray(block.columns) ? block.columns : [];
+      const rawCols = Array.isArray(block.columns) ? block.columns : [];
+      const cols = rawCols.map((c) => {
+        if (typeof c === "string") {
+          return { key: c, label: c, badge: ["Status", "State", "Decision"].includes(c), mono: false };
+        }
+        if (c && typeof c === "object") {
+          return {
+            key: String(c.key || c.label || ""),
+            label: String(c.label || c.key || ""),
+            badge: Boolean(c.badge),
+            mono: Boolean(c.mono),
+            tone_map: c.tone_map,
+          };
+        }
+        return { key: "", label: "", badge: false, mono: false };
+      });
       const rows = Array.isArray(block.rows) ? block.rows : [];
       let filterText = "";
       if (block.searchable && rows.length > 0) {
@@ -7817,7 +7842,7 @@
           const td = document.createElement("td");
           td.colSpan = Math.max(1, cols.length + (hasRowActions ? 1 : 0));
           td.className = "ext-admin-empty";
-          td.textContent = String(block.empty_text || "No matching rows.");
+          td.textContent = String(block.empty_text || block.empty_message || "No matching rows.");
           tr.appendChild(td);
           tbody.appendChild(tr);
           return;
@@ -7828,10 +7853,10 @@
             const cellEl = idx === 0 ? document.createElement("th") : document.createElement("td");
             if (idx === 0) cellEl.scope = "row";
             cellEl.dataset.label = String(col.label || col.key || "");
-            const rawVal = r && r[col.key] !== undefined && r[col.key] !== null ? r[col.key] : "—";
+            const rawVal = r && r[col.key] !== undefined && r[col.key] !== null && r[col.key] !== "" ? r[col.key] : "—";
             if (col.badge) {
               const toneMap = col.tone_map && typeof col.tone_map === "object" ? col.tone_map : {};
-              const tone = String(toneMap[String(rawVal)] || toneMap[String(rawVal).toLowerCase()] || "info").toLowerCase();
+              const tone = String(toneMap[String(rawVal)] || toneMap[String(rawVal).toLowerCase()] || (r && r._tone) || "info").toLowerCase();
               const sp = document.createElement("span");
               sp.className = `ext-admin-pill is-${["ok", "warn", "danger", "accent", "info"].includes(tone) ? tone : "info"}`;
               sp.textContent = String(rawVal);
@@ -7922,7 +7947,9 @@
           const sp = document.createElement("span");
           const tone = String((sb && sb.tone) || "info").toLowerCase();
           sp.className = `ext-admin-pill is-${["ok", "warn", "danger", "accent", "info"].includes(tone) ? tone : "info"}`;
-          sp.textContent = String((sb && sb.label) || "");
+          const sbLabel = String((sb && sb.label) || "");
+          const hasVal = sb && sb.value !== undefined && sb.value !== null && String(sb.value) !== "";
+          sp.textContent = hasVal ? (sbLabel ? `${sbLabel}: ${sb.value}` : String(sb.value)) : sbLabel;
           hdrRight.appendChild(sp);
         }
       }
@@ -7962,7 +7989,7 @@
         btn.setAttribute("role", "tab");
         const isSel = sec.id === activeSecId;
         btn.setAttribute("aria-selected", String(isSel));
-        btn.textContent = String(sec.label || sec.id);
+        btn.textContent = String(sec.title || sec.label || sec.id);
         if (typeof sec.badge === "number" || (typeof sec.badge === "string" && sec.badge)) {
           const b = document.createElement("span");
           b.className = "ext-admin-subtab-badge";
@@ -7982,11 +8009,28 @@
       const secBody = document.createElement("div");
       secBody.className = "ext-admin-section-body";
       secBody.setAttribute("role", "tabpanel");
-      if (activeSec.description) {
-        const intro = document.createElement("p");
-        intro.className = "ext-admin-section-intro";
-        intro.textContent = String(activeSec.description);
-        secBody.appendChild(intro);
+      const secHelp = activeSec.help || activeSec.explain || "";
+      if (activeSec.description || secHelp) {
+        const introRow = document.createElement("div");
+        introRow.className = "ext-admin-section-intro-row";
+        if (activeSec.description) {
+          const intro = document.createElement("p");
+          intro.className = "ext-admin-section-intro";
+          intro.textContent = String(activeSec.description);
+          introRow.appendChild(intro);
+        }
+        if (secHelp) {
+          const det = document.createElement("details");
+          det.className = "ext-admin-help-disclosure";
+          const sum = document.createElement("summary");
+          sum.textContent = "? Explain";
+          const p = document.createElement("p");
+          p.textContent = String(secHelp);
+          det.appendChild(sum);
+          det.appendChild(p);
+          introRow.appendChild(det);
+        }
+        secBody.appendChild(introRow);
       }
       const blocks = Array.isArray(activeSec.blocks) ? activeSec.blocks : [];
       for (const blk of blocks) {
