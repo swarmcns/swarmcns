@@ -210,6 +210,22 @@ def test_parse_version_semver_calver_and_prereleases() -> None:
     assert cns_upstream.parse_version("pkg@1.2.3").core == (1, 2, 3)
     assert cns_upstream.parse_version("@scope/pkg@2.4.0").core == (2, 4, 0)
     assert cns_upstream.parse_version("release-1.5.0").core == (1, 5, 0)
+    assert cns_upstream.parse_version("rust-v0.180.0").core == (0, 180, 0)
+    assert cns_upstream.parse_version("schema-v1.39.1").core == (1, 39, 1)
+    rust_pre = cns_upstream.parse_version("rust-v0.181.0-alpha.34")
+    assert rust_pre is not None and rust_pre.core == (0, 181, 0) and rust_pre.is_prerelease is True
+    schema_pre = cns_upstream.parse_version("schema-v2.0.0-beta.9")
+    assert schema_pre is not None and schema_pre.core == (2, 0, 0) and schema_pre.is_prerelease is True
+
+    # Cross-scheme SemVer vs CalVer must never falsely compare as up_to_date
+    mixed = cns_upstream.evaluate_actionability(
+        latest_version="v1.26.1",
+        last_audited_version="2025-03-26",
+        version_scheme="auto",
+        filter_mode="major_minor",
+    )
+    assert mixed["status"] == "actionable_drift"
+    assert mixed["actionable"] is True
 
     pre = cns_upstream.parse_version("v2.0.0-rc.1")
     rel = cns_upstream.parse_version("2.0.0")

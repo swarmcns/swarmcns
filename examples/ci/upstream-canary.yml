@@ -132,8 +132,22 @@ jobs:
           print("\n".join(lines))
 
           fail_on_drift = os.environ.get("FAIL_ON_DRIFT", "false").strip().lower() == "true"
+          checked = int(data.get("checked", 0) or 0)
+          errors = int(data.get("errors", 0) or 0)
+          error_rows = [r for r in results if r.get("status") == "error"]
+          for row in error_rows:
+              wid = row.get("id", "unknown")
+              err_msg = str(row.get("error") or row.get("reason") or "upstream check error").replace("\n", " ")
+              print(f"::warning title=Upstream watch error ({wid})::{err_msg}")
+
           if proc.returncode != 0:
-              sys.exit(proc.returncode)
+              if not fail_on_drift and errors > 0 and checked > errors:
+                  print(
+                      f"::warning title=Partial upstream feed errors::{errors} of {checked} upstream watch(es) errored "
+                      "(treating as warning because fail_on_drift=false)."
+                  )
+              else:
+                  sys.exit(proc.returncode)
           if fail_on_drift and int(data.get("actionable", 0) or 0) > 0:
               print(f"ERROR: fail_on_drift=true and {data.get('actionable')} actionable drift item(s) detected.", file=sys.stderr)
               sys.exit(2)

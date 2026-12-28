@@ -38,7 +38,13 @@ GUARD_SCRIPT = ROOT / "plugins" / "antigravity-swarmcns" / "hooks" / "cns_card_g
 
 # Generous wall-clock ceilings: the pre-fix code needed ~50s (privacy) / ~2min (notice)
 # for 100 epics, so a ceiling of seconds still catches any O(N^2) regression.
-FAST_SECONDS = 8.0
+# Shared CI runners (especially 3-vCPU macOS VMs under pytest -n auto) add
+# transient scheduling jitter, so widen ceilings and HTTP client timeouts in CI
+# while keeping strict local limits and ensuring release.wait always exceeds them.
+_IS_CI = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
+FAST_SECONDS = 25.0 if _IS_CI else 8.0
+_HTTP_TIMEOUT_SECONDS = 45.0 if _IS_CI else 15.0
+_DOCTOR_BLOCK_WAIT_SECONDS = 60.0 if _IS_CI else 30.0
 SYNTHETIC_EPICS = 40
 
 
@@ -134,8 +140,8 @@ def test_priv06_result_unchanged_by_memoization(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _get_json(port: int, path: str) -> tuple[int, Any, float]:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+def _get_json(port: int, path: str, *, timeout: float = _HTTP_TIMEOUT_SECONDS) -> tuple[int, Any, float]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     t0 = time.monotonic()
     conn.request("GET", path)
     resp = conn.getresponse()
@@ -155,7 +161,7 @@ def test_site_get_root_and_notice_endpoint_never_block_on_doctor(
 
     def _slow_check(repo_root: Any, **kwargs: Any) -> Any:
         calls.append(str(repo_root))
-        assert release.wait(timeout=30), "test never released the slow doctor scan"
+        assert release.wait(timeout=_DOCTOR_BLOCK_WAIT_SECONDS), "test never released the slow doctor scan"
         return real_check(repo_root, **kwargs)
 
     monkeypatch.setattr(cns_doctor, "check_post_upgrade_notice", _slow_check)
@@ -172,7 +178,8 @@ def test_site_get_root_and_notice_endpoint_never_block_on_doctor(
 
         status, snap, elapsed = _get_json(port, "/api/snapshot.json")
         assert status == 200
-        assert elapsed < FAST_SECONDS
+        assert elapsed < FAST_SECONDS, f"GET /api/snapshot.json took {elapsed:.2f}s while doctor scan was stuck"
+        assert calls == [], "GET /api/snapshot.json must not trigger the post-upgrade scan synchronously"
         assert snap["meta"]["post_upgrade_notice"] is None
         assert snap["meta"]["post_upgrade_notice_deferred"] is True
 

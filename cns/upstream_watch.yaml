@@ -20,8 +20,8 @@ upstream_watch:
 
     - id: openai-codex
       display_name: "OpenAI Codex CLI"
-      source_type: github_releases_atom
-      url: "https://github.com/openai/codex/releases.atom"
+      source_type: npm_registry
+      url: "https://registry.npmjs.org/@openai/codex/latest"
       version_scheme: semver
       filter_mode: major_minor
       severity: P2
@@ -105,8 +105,7 @@ upstream_watch:
       display_name: "Agent Client Protocol (ACP) Spec"
       source_type: github_releases_atom
       url: "https://github.com/agentclientprotocol/agent-client-protocol/releases.atom"
-      last_audited_version: "2025-03-26"
-      version_scheme: calver
+      version_scheme: semver
       filter_mode: major_minor
       severity: P1
       owned_adapters:

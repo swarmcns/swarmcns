@@ -974,8 +974,9 @@ def _strip_version_prefix(raw: str) -> str:
         tail = s.rsplit("@", 1)[-1].strip()
         if tail and any(ch.isdigit() for ch in tail):
             s = tail
-    # Strip common tag prefixes like "release-1.2.3", "ver-1.2.3", "v1.2.3"
+    # Strip common tag prefixes like "release-1.2.3", "ver-1.2.3", "rust-v0.180.0", "schema-v1.39.1", "v1.2.3"
     s = re.sub(r"^(?:release|rel|version|ver)[-_.:/ ]+", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^[A-Za-z][A-Za-z0-9._-]*[-_/]v(?=\d)", "", s)
     if s.lower().startswith("v") and len(s) > 1 and s[1].isdigit():
         s = s[1:]
     # Strip ISO timestamp suffix on CalVer like "2025-06-18T12:00:00Z"
@@ -1160,7 +1161,11 @@ def evaluate_actionability(
             "matched_signals": signals,
         }
 
-    if audited_parsed is not None and latest_parsed <= audited_parsed:
+    if (
+        audited_parsed is not None
+        and latest_parsed.scheme == audited_parsed.scheme
+        and latest_parsed <= audited_parsed
+    ):
         return {
             "status": "checked_clean",
             "actionable": False,
@@ -1171,7 +1176,7 @@ def evaluate_actionability(
         }
 
     # Determine bump_kind
-    if audited_parsed is None:
+    if audited_parsed is None or latest_parsed.scheme != audited_parsed.scheme:
         bump_kind = "minor"
     elif latest_parsed.scheme == "calver" or audited_parsed.scheme == "calver":
         l_core = latest_parsed.core

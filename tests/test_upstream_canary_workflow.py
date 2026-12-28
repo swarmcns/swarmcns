@@ -167,6 +167,12 @@ def test_canary_workflows_security_sha_pins_and_matrix(rel_path: str) -> None:
     assert "upstream" in drift_runs and "check" in drift_runs and "--json" in drift_runs
     assert "--card" not in drift_runs, f"{rel_path}: canary drift job must stay read-only (never --card)"
     assert "GITHUB_STEP_SUMMARY" in drift_runs
+    assert "Partial upstream feed errors" in drift_runs, (
+        f"{rel_path}: partial transient feed errors should warn instead of failing when fail_on_drift=false"
+    )
+    assert "checked > errors" in drift_runs, (
+        f"{rel_path}: total outage (checked == errors) must still fail loudly"
+    )
 
     sdk_job = jobs["sdk-canary"]
     strategy = sdk_job.get("strategy") or {}
@@ -269,8 +275,9 @@ def test_swarmcns_dogfood_manifest_loads_and_passes_boundaries(monkeypatch: pyte
     by_id = {w["id"]: w for w in watches}
     assert by_id["mcp-spec"]["last_audited_version"] == "2025-06-18"
     assert by_id["mcp-spec"]["version_scheme"] == "calver"
-    assert by_id["acp-spec"]["last_audited_version"] == "2025-03-26"
-    assert by_id["acp-spec"]["version_scheme"] == "calver"
+    assert by_id["acp-spec"]["version_scheme"] == "semver"
+    assert by_id["openai-codex"]["source_type"] == "npm_registry"
+    assert by_id["openai-codex"]["url"] == "https://registry.npmjs.org/@openai/codex/latest"
 
     for w in watches:
         cleaned_url, ips = cns_upstream.validate_upstream_url(w["url"], resolve_dns=False)
