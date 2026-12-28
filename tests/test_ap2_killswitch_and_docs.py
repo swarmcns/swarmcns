@@ -372,7 +372,7 @@ def test_docs_faq_and_handbooks_counts_and_brand_sync() -> None:
     faq = (ROOT / "docs" / "FAQ.md").read_text(encoding="utf-8")
     assert "(`/cns`, `/cns-status`" in faq
     assert "(`/eos`" not in faq
-    assert "48/48/2/14/20/89/91" in faq
+    assert "48/48/2/7/14/20/89/91" in faq
     assert "`91` typed tools" in faq
     assert "`86` offline tools" in faq
     assert "examples/advanced-test-lab/run_lab.py" in faq
@@ -397,7 +397,7 @@ def test_docs_faq_and_handbooks_counts_and_brand_sync() -> None:
     for legacy in ("eos acp serve", "eos mcp serve", "[eos reflex]", "[eos kill-switch]", "All 15 bundled", "`63` total"):
         assert legacy not in ap_hb, f"Stale token {legacy!r} in AUTOPILOT_REFLEX_AND_ACP_HANDBOOK.md"
     assert "All 18 bundled SwarmCNS skills" in ap_hb
-    assert "48/48/2/14/20/89/91" in ap_hb
+    assert "48/48/2/7/14/20/89/91" in ap_hb
     assert "--unpause-board" in ap_hb
 
     ide_hb = (ROOT / "docs" / "handbooks" / "IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md").read_text(encoding="utf-8")
@@ -408,7 +408,7 @@ def test_docs_faq_and_handbooks_counts_and_brand_sync() -> None:
     apl_hb = (ROOT / "docs" / "handbooks" / "AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md").read_text(encoding="utf-8")
     assert "eos mandate simulate" not in apl_hb
     assert "D-20261213-04" in apl_hb
-    assert "107 Lean 4 modules" in apl_hb and "`912` public" in apl_hb
+    assert "112 Lean 4 modules" in apl_hb and "`977` public" in apl_hb
 
 
 def test_assistant_knowledge_and_chat_cover_autonomy_levels_test_lab_and_envelope(tmp_path: Path) -> None:

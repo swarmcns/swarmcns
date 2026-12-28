@@ -68,10 +68,14 @@ try:
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_security
 
-try:
-    import cns_site
-except ImportError:  # pragma: no cover - package-relative fallback
-    from . import cns_site
+
+def _load_cns_site() -> Any:
+    """Lazy loader for ``cns_site`` to keep ``cns_rewind`` / ``autopilot`` startup fast."""
+    try:
+        import cns_site as _mod  # noqa: PLC0415
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_site as _mod  # noqa: PLC0415
+    return _mod
 
 
 REWIND_GATE_DECISIONS: tuple[str, ...] = (
@@ -1005,7 +1009,7 @@ def format_negative_memory_entry(
         f"{clean_reason} | {files_part}{diffstat_part}"
     )
 
-    violations = cns_site.check_public_secret_hygiene(entry, repo_root=repo_root)
+    violations = _load_cns_site().check_public_secret_hygiene(entry, repo_root=repo_root)
     if violations:
         return f"- **Epoch {ep}** (`{cat}`): [REDACTED — see local .eos-local/attempts/ for details]"
     return entry

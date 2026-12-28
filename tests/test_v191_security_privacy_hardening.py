@@ -399,12 +399,15 @@ def test_sec02_mcp_privacy_and_multi_user_isolation_gates(tmp_path: Path) -> Non
 def test_sec03_acp_clamp_mode_fail_closed_private_target_and_ready(tmp_path: Path) -> None:
     repo, _pub_ep, _priv_ep = _setup_public_and_private_repo(tmp_path)
 
-    # 1. inbox_only NEVER escalates to readonly / owner_readonly / cos / full
-    for srv_mode in ("inbox_only", "readonly", "owner_readonly", "cos", "full"):
+    # 1. inbox_only NEVER escalates to readonly / owner_readonly / cos / full;
+    #    write-capable supersets (core / cos / full) narrow to inbox_only, while read-only modes stay read-only (P4-01)
+    for srv_mode in ("inbox_only", "core", "cos", "full"):
         assert cns_acp._clamp_session_mode(srv_mode, "inbox_only") == "inbox_only"
+    for ro_mode in ("readonly", "owner_readonly"):
+        assert cns_acp._clamp_session_mode(ro_mode, "inbox_only") == ro_mode
     assert cns_acp._clamp_session_mode("inbox_only", "full") == "inbox_only"
 
-    acp = cns_acp.AcpServer(repo, mode="readonly", exclude_private=False)
+    acp = cns_acp.AcpServer(repo, mode="cos", exclude_private=False)
     sess = acp.handle_message(
         {"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"sessionId": "s-inbox", "mode": "inbox_only"}}
     )["result"]

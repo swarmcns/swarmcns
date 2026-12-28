@@ -3886,19 +3886,28 @@ def _priv06_epic_scope(
     public_card_ids: set[str] = set()
     private_prefixes_raw: set[str] = set(cns_config.private_exclusive_prefixes(repo_root=root))
     public_prefixes_set: set[str] = set(cns_config.all_stages(repo_root=root, include_local=False))
+    repo_pub_custom_prefixes: tuple[str, ...] = cns_config.custom_card_id_prefixes(
+        repo_root=root,
+        include_local=False,
+    )
+    repo_priv_custom_prefixes: tuple[str, ...] | None = None
     for ep_dir in _discover_epic_dirs_for_privacy(root, configured_streams, eff_policy):
         is_priv_ep = is_epic_in_private_stream(root, ep_dir, policy=eff_policy, configured_streams=configured_streams)
-        ep_prefixes = cns_config.custom_card_id_prefixes(
-            repo_root=root,
-            include_local=is_priv_ep,
-            epic_root=ep_dir,
+        ep_local_prefixes = cns_config._extract_prefixes_from_mapping(
+            cns_config._read_epic_front_matter(ep_dir)
         )
         if is_priv_ep:
+            if repo_priv_custom_prefixes is None:
+                repo_priv_custom_prefixes = cns_config.custom_card_id_prefixes(
+                    repo_root=root,
+                    include_local=True,
+                )
             m = re.match(r"^(EPIC_\d+_[A-Z0-9]{3})", ep_dir.name)
             if m:
                 private_epic_ids.add(ep_dir.name)
                 private_epic_ids.add(m.group(1))
-            private_prefixes_raw.update(ep_prefixes)
+            private_prefixes_raw.update(repo_priv_custom_prefixes)
+            private_prefixes_raw.update(ep_local_prefixes)
             ep_card_ids = _epic_work_card_ids(ep_dir, read_front_matter=True)
             if _priv06_is_triage_inbox_epic(ep_dir, root, configured_streams):
                 # Ship-to-Notify writes opaque ``promoted_from: INB-...`` backlinks on promoted public cards;
@@ -3906,7 +3915,8 @@ def _priv06_epic_scope(
                 ep_card_ids = {cid for cid in ep_card_ids if not cid.upper().startswith("INB-")}
             private_card_ids.update(ep_card_ids)
         else:
-            public_prefixes_set.update(ep_prefixes)
+            public_prefixes_set.update(repo_pub_custom_prefixes)
+            public_prefixes_set.update(ep_local_prefixes)
             public_card_ids.update(_epic_work_card_ids(ep_dir, read_front_matter=False))
     private_exclusive_prefixes = sorted(private_prefixes_raw - public_prefixes_set)
     priv_pfx_id_re = (

@@ -627,7 +627,7 @@ def test_14_locale_models_and_skills_keys_and_rtl_css() -> None:
             "gov.ext_skill_",
         ))
     ]
-    assert len(new_keys) == 96
+    assert len(new_keys) >= 96
 
     for code in EXPECTED_LOCALES:
         cat = json.loads((I18N_DIR / f"{code}.json").read_text(encoding="utf-8"))

@@ -222,11 +222,13 @@ def test_acp_owner_readonly_and_inbox_only_modes_no_keyerror(tmp_path: Path) -> 
     assert s_oro["result"]["mode"] == "owner_readonly"
     assert s_oro["result"]["privacy_gate_verdict"] == "allow_private_local"
 
-    # Cannot escalate owner_readonly -> cos; requesting narrower inbox_only stays inbox_only (SEC-03)
+    # Cannot escalate owner_readonly -> cos or write-capable inbox_only (subset-monotonic P4-01); narrows to readonly
     s_clamp_cos = oro.handle_message({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {"mode": "cos"}})
     assert s_clamp_cos["result"]["mode"] == "owner_readonly"
     s_clamp_inb = oro.handle_message({"jsonrpc": "2.0", "id": 4, "method": "session/new", "params": {"mode": "inbox_only"}})
-    assert s_clamp_inb["result"]["mode"] == "inbox_only"
+    assert s_clamp_inb["result"]["mode"] == "owner_readonly"
+    s_clamp_ro = oro.handle_message({"jsonrpc": "2.0", "id": 5, "method": "session/new", "params": {"mode": "readonly"}})
+    assert s_clamp_ro["result"]["mode"] == "readonly"
 
     # inbox_only server boots cleanly, denies resources, allows cns_intake_add and creator-scoped cns_intake_resolve only
     inb = cns_acp.AcpServer(repo, mode="inbox_only")

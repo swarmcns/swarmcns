@@ -844,7 +844,12 @@ def _safe_load_yaml_dict(
         return {}, [f"Refused symlinked {label} at {path.name}"]
     eff_root = repo_root if repo_root is not None else path.parent
     if not path.is_file():
-        eff_store = store if store is not None else cs.StoreRegistry.for_repo(eff_root).get_provider()
+        try:
+            eff_store = store if store is not None else cs.StoreRegistry.for_repo(eff_root).get_provider()
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            raise
+        except (OSError, cs.StorageError) as exc:
+            return {}, [f"Failed to read {label}: {exc}"]
         if not bool(eff_store.capabilities().posix_path_backed):
             try:
                 raw_text = _spi_read_text(path, repo_root=eff_root, store=eff_store, viewer=viewer)

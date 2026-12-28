@@ -246,9 +246,9 @@ Never transcribe a policy table into Lean by hand. Instead, follow a four-step p
 3. **Prove invariants with `decide`:** Finite `inductive` enums (`deriving DecidableEq, Repr, BEq`) let Lean's kernel check every case exhaustively with zero hand-written proof scripts.
 4. **Gate CI on `--check` + `lake build`:** Any edit to a Python policy gate without regenerating and recompiling Lean fails `--check` immediately.
 
-#### Current Verification Scale (`107` Lean 4 Modules / `912` Public Theorems · `19` TLA+ Models / `40` Configs)
+#### Current Verification Scale (`112` Lean 4 Modules / `977` Public Theorems · `22` TLA+ Models / `49` Configs)
 
-SwarmCNS currently verifies **`912` public machine-checked theorems** (`194` private, `1,106` total theorems, `0 sorry`, `0 axiom`, zero Mathlib; `lake --dir formal/lean build` compiles cleanly) across **`107` Lean 4 modules** in `formal/lean/CnsFormal/`, plus **`19` TLA+ / TLC concurrency models** (`40` runner-verified configs: `19` Fixed + `19` Buggy + `2` `*_IndInv.cfg`, adding `CnsSingleUseApproval.tla`; see the complete catalog in [Verification Record — Formal Inventory](../VERIFICATION.md#formal-proof--benchmark-inventory)). The modules below illustrate the auto-export pattern:
+SwarmCNS currently verifies **`977` public machine-checked theorems** (`204` private, `1,181` total theorems, `0 sorry`, `0 axiom`, zero Mathlib; `lake --dir formal/lean build` compiles cleanly) across **`112` Lean 4 modules** in `formal/lean/CnsFormal/`, plus **`22` TLA+ / TLC concurrency models** (`49` runner-verified configs: `22` Fixed + `22` Buggy + `5` `*_IndInv.cfg`, adding `CnsFalsificationPercolation.tla`, `CnsEpicSplitAndSurge.tla`, and `CnsPodFailoverFencing.tla`; see the complete catalog in [Verification Record — Formal Inventory](../VERIFICATION.md#formal-proof--benchmark-inventory)). The modules below illustrate the auto-export pattern:
 
 | Module | Public Theorems | Finite Space | Python Source / Scope | Key Invariants Proven |
 | :--- | :--- | :--- | :--- | :--- |

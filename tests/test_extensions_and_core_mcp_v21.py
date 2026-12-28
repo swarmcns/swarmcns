@@ -520,11 +520,15 @@ def test_swarmcns_pkg_main_mcp_defaults_to_core_and_preserves_explicit_profile(
 
 
 def test_acp_clamp_session_mode_respects_core_boundary() -> None:
-    assert cns_acp._clamp_session_mode("core", "readonly") == "readonly"
-    assert cns_acp._clamp_session_mode("core", "owner_readonly") == "owner_readonly"
+    # Subset-monotonicity (P4-01): core (20 tools, 8 read) cannot escalate to readonly/owner_readonly (48 read tools)
+    assert cns_acp._clamp_session_mode("core", "readonly") == "core"
+    assert cns_acp._clamp_session_mode("core", "owner_readonly") == "core"
     assert cns_acp._clamp_session_mode("core", "inbox_only") == "inbox_only"
+    # primitives includes 4 tools not in core, so core cannot escalate to primitives, while full narrows cleanly
+    assert cns_acp._clamp_session_mode("core", "primitives") == "core"
+    assert cns_acp._clamp_session_mode("full", "primitives") == "primitives"
     assert cns_acp._clamp_session_mode("core", "core") == "core"
-    # Never escalate from core (19 tools) to cos (67 tools) or full (69 tools)
+    # Never escalate from core (20 tools) to cos (89 tools) or full (91 tools)
     assert cns_acp._clamp_session_mode("core", "cos") == "core"
     assert cns_acp._clamp_session_mode("core", "full") == "core"
     # Never escalate from cos (no execution_claim) to core (has cns_claim/cns_release)

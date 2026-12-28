@@ -224,7 +224,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "cns_skills_propose_external",
         "openWorldHint",
         "structuredContent",
-        "RL-01`..`RL-11",
+        "RL-01`..`RL-12",
         "DestructiveGuardGateMatrix.lean",
         "framework/cns_guard.py",
         "framework/cns_service.py",

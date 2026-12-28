@@ -1951,6 +1951,21 @@ class GitPlainStore:
     ) -> ReadResult:
         return self._read_internal(ref, viewer=viewer, max_bytes=max_bytes, as_blob=False)
 
+    def read_bootstrap_config_text(self, logical_key: str, *, max_bytes: int = 2 * 1024 * 1024) -> str:
+        """Read a repo-confined bootstrap config file without loading scope sidecars.
+
+        Preserves strict symlink/escape confinement and size caps while isolating
+        ``StoreRegistry.for_repo()`` construction from corrupt or symlinked
+        ``.cns-local/storage_scopes_default.json`` sidecars so normal SPI reads and
+        sidecar loaders fail closed at their intended boundaries.
+        """
+        ref = ObjRef(backend=DEFAULT_BACKEND, mount=self.mount_id, logical_key=logical_key)
+        eff_ref, target, _legacy_path = self._resolve_confined(ref, for_write=False)
+        if not target.exists():
+            raise ArtifactNotFoundError(f"Bootstrap config not found: {eff_ref.uri}")
+        raw_bytes, _st = _read_regular_nofollow(target, max_bytes=max_bytes, ref_uri=eff_ref.uri)
+        return raw_bytes.decode("utf-8")
+
     def stat(self, ref: ObjRef, *, viewer: ViewerContext) -> StatResult:
         eff_ref, target, legacy_path = self._resolve_confined(ref, for_write=False)
         if not target.exists():

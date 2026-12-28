@@ -4,16 +4,11 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [S1-01](../work/S1-01.md) — Sub-50ms epic.py Lazy-Import CLI Startup Speedup & <50s Local Advanced Test Lab Restoration
-- [S1-02](../work/S1-02.md) — PRIV-06 & Storage Projection Seam Hardening (allow_plaintext_disk_index, Per-Scope Cortex next_seq & Pod Scope Clamping)
+_None._
 
 ## In progress
 
-_None._
+- [S5-04](../work/S5-04.md) — Cold Cross-Model @verifier (0 P0/P1/P2), Pre-Push README/Gates Audit & SwarmCNS v2.14.0 Release Playbook Gates 0-6
 
 ## Blocked
 
@@ -25,7 +20,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-11 cards: S1-02 (todo) → S1-03 (todo) → S2-03 (todo) → S3-01 (todo) → S3-02 (todo) → S3-04 (todo) → S4-01 (todo) → S4-02 (todo) → S5-01 (todo) → S5-03 (todo) → S5-04 (todo)
+1 cards: S5-04 (in_progress)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -35,59 +30,7 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    S1_01["S1-01 · Sub-50ms epic.py Lazy-Import CLI Startup Speedup & <50s Loc…"]:::todo
-    S1_02["S1-02 · PRIV-06 & Storage Projection Seam Hardening (allow_plaintex…"]:::todo
-    S1_03["S1-03 · Receipt-Gated race:<K> Roll-Up Supersession, Rank-Monotonic…"]:::todo
-    S1_04["S1-04 · Cross-Epic moved_follow Readiness, Qualified <EPIC>/<CARD>…"]:::todo
-  end
-  subgraph stage_S2 [S2]
-    S2_01["S2-01 · Model-Agnostic Declarative effort Routing, De-Hardcoded Thi…"]:::todo
-    S2_02["S2-02 · Low-Ceremony primitives=7 MCP Profile & Atomic Repository-W…"]:::todo
-    S2_03["S2-03 · Shipped Rule & Skill Unhobbling Diet, RL-12 (--audit-bloat…"]:::todo
-  end
-  subgraph stage_S3 [S3]
-    S3_01["S3-01 · Safe Multi-Mount cns epic split, DAG-Wavefront cns pod plan…"]:::todo
-    S3_02["S3-02 · Zero-Config Ephemeral Runtime Tier 0-1-2 Auto-Scaling, Hybr…"]:::todo
-    S3_03["S3-03 · Lean 4 Statement-First NEEDED_LEMMA Anti-Vacuity Admission,…"]:::todo
-    S3_04["S3-04 · Cloud & Global Multi-Pod Continuous Checkpointing, SIGTERM…"]:::todo
-  end
-  subgraph stage_S4 [S4]
-    S4_01["S4-01 · Zero-Back-Edge Query + Scoped Notify (<=240B), Opaque Shado…"]:::todo
-    S4_02["S4-02 · Closed-Loop Priority Score S(c), Targeted Startup Memory, E…"]:::todo
-  end
   subgraph stage_S5 [S5]
-    S5_01["S5-01 · $0.00 End-to-End autopilot_lean4_proof_campaign, Pod-Evicti…"]:::todo
-    S5_02["S5-02 · Dashboard Adaptive Orchestration & Pod Failover Admin UI, 1…"]:::todo
-    S5_03["S5-03 · Heavy-Duty 4-Plane Multi-Epic Cross-Seam Bug Hunt (EPIC_045…"]:::todo
-    S5_04["S5-04 · Cold Cross-Model @verifier (0 P0/P1/P2), Pre-Push README/Ga…"]:::todo
+    S5_04["S5-04 · Cold Cross-Model @verifier (0 P0/P1/P2), Pre-Push README/Ga…"]:::in_progress
   end
-  S1_02 --> S1_03
-  S1_01 --> S1_04
-  S1_01 --> S2_01
-  S1_01 --> S2_02
-  S1_03 --> S2_03
-  S1_04 --> S2_03
-  S2_02 --> S2_03
-  S1_02 --> S3_01
-  S1_04 --> S3_01
-  S2_03 --> S3_01
-  S1_03 --> S3_02
-  S3_01 --> S3_02
-  S1_03 --> S3_03
-  S1_04 --> S3_03
-  S3_02 --> S3_04
-  S3_02 --> S4_01
-  S3_04 --> S4_01
-  S2_01 --> S4_02
-  S3_02 --> S4_02
-  S4_01 --> S4_02
-  S3_03 --> S5_01
-  S3_04 --> S5_01
-  S4_02 --> S5_01
-  S2_03 --> S5_02
-  S4_02 --> S5_02
-  S5_01 --> S5_03
-  S5_02 --> S5_03
-  S5_03 --> S5_04
 ```

@@ -2467,31 +2467,66 @@ def _resolve_authoritative_record_scope(
     if eff_ep:
         try:
             reg = cs.StoreRegistry.for_repo(repo_root)
-            cli_viewer = cs.ViewerContext.local_cli()
             cand_keys: list[str] = []
             if eff_cid:
                 cand_keys.extend(
                     [
                         f"specs/{eff_ep}/_cns/work/{eff_cid}.md",
                         f"specs/{eff_ep}/_eos/work/{eff_cid}.md",
+                        f"{eff_ep}/_cns/work/{eff_cid}.md",
+                        f"{eff_ep}/_eos/work/{eff_cid}.md",
                     ]
                 )
-            cand_keys.extend([f"specs/{eff_ep}/_cns/EPIC.md", f"specs/{eff_ep}/_eos/EPIC.md"])
+            cand_keys.extend(
+                [
+                    f"specs/{eff_ep}/_cns/EPIC.md",
+                    f"specs/{eff_ep}/_eos/EPIC.md",
+                    f"{eff_ep}/_cns/EPIC.md",
+                    f"{eff_ep}/_eos/EPIC.md",
+                    f".cns-local/private/{eff_ep}/_cns/EPIC.md",
+                    f".cns-local/private/{eff_ep}/_eos/EPIC.md",
+                    f".eos-local/private/{eff_ep}/_cns/EPIC.md",
+                    f".eos-local/private/{eff_ep}/_eos/EPIC.md",
+                ]
+            )
             for mid in reg.list_mounts():
-                prov = reg.get_provider(mid)
+                m_reg = reg.get_mount(mid)
+                prov = m_reg.provider
                 b_id = prov.capabilities().backend_id
+                m_scope = str(getattr(m_reg, "default_scope", cs.SCOPE_PUBLIC) or cs.SCOPE_PUBLIC)
+                probe_scopes = frozenset({cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE, cs.SCOPE_LOCAL_PRIVATE, m_scope})
+                probe_viewer = cs.ViewerContext.create(viewer_id="internal-scope-probe", visible=probe_scopes)
                 for lkey in cand_keys:
-                    st = prov.stat(cs.ObjRef(b_id, mid, lkey), viewer=cli_viewer)
+                    st = prov.stat(cs.ObjRef(b_id, mid, lkey), viewer=probe_viewer)
                     if isinstance(st, cs.ArtifactMeta) and cs.is_valid_scope_id(st.scope_id):
                         found_sc = cs.normalize_scope_id(st.scope_id)
                         if found_sc == cs.SCOPE_PUBLIC and (is_private is True or legacy_priv):
-                            found_sc = cs.SCOPE_LOCAL_PRIVATE
+                            # Generic is_private=True on a public-mount artifact: let viewer/anchor rules decide
+                            return "", True
                         return found_sc, bool(is_private) or legacy_priv or (found_sc != cs.SCOPE_PUBLIC)
+                # Also handle mount-bound epics or mounts whose EPIC.md is absent (work-only discovery)
+                if eff_ep in (getattr(m_reg, "epics", ()) or ()):
+                    found_sc = cs.normalize_scope_id(m_scope) if cs.is_valid_scope_id(m_scope) else ""
+                    if found_sc == cs.SCOPE_PUBLIC and (is_private is True or legacy_priv):
+                        return "", True
+                    return found_sc, bool(is_private) or legacy_priv or (bool(found_sc) and found_sc != cs.SCOPE_PUBLIC)
+                for list_pref in (f"specs/{eff_ep}/", f"{eff_ep}/"):
+                    listed = prov.list(list_pref, viewer=probe_viewer, limit=1)
+                    if listed.items:
+                        item_sc = str(getattr(listed.items[0], "scope_id", m_scope) or m_scope)
+                        found_sc = cs.normalize_scope_id(item_sc) if cs.is_valid_scope_id(item_sc) else ""
+                        if found_sc == cs.SCOPE_PUBLIC and (is_private is True or legacy_priv):
+                            return "", True
+                        return found_sc, bool(is_private) or legacy_priv or (bool(found_sc) and found_sc != cs.SCOPE_PUBLIC)
         except Exception:  # noqa: BLE001
             pass
 
-    if is_private is True or legacy_priv:
+    if is_private is None:
         return cs.SCOPE_LOCAL_PRIVATE, True
+    if is_private is True or legacy_priv:
+        # Preserve generic is_private=True without fabricating an explicit local_private scope_id
+        # that would trigger cross-boundary _SCOPE_CONFLICT against mount-scoped anchors.
+        return "", True
     if is_private is False:
         return cs.SCOPE_PUBLIC, False
     return cs.SCOPE_LOCAL_PRIVATE, True
@@ -2699,7 +2734,7 @@ class ResultsLedger:
                 "cost_usd": clean_cost,
                 "attempt_epoch": clean_epoch,
                 "is_private": bool(eff_is_private),
-                "scope_id": eff_scope_id,
+                **({"scope_id": eff_scope_id} if eff_scope_id else {}),
                 "tags": clean_tags[:16],
                 "recorded_at": scrub_secrets(timestamp).strip()[:40] if timestamp else _utc_iso(),
             }

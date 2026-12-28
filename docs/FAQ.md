@@ -335,7 +335,7 @@ python3 scripts/check_cns_invariants.py
 python3 scripts/export_cns_tables_to_lean.py --check
 lake -d formal/lean build
 
-# 4. TLA+ / TLC concurrency model checker (19 models / 40 configs: 19 Fixed PASS + 19 Buggy FAIL + 2 IndInv PASS)
+# 4. TLA+ / TLC concurrency model checker (22 models / 49 configs: 22 Fixed PASS + 22 Buggy FAIL + 5 IndInv PASS)
 python3 scripts/run_tlc.py --require-tlc --jar /path/to/tla2tools.jar --workers auto
 
 # 5. 6-process OS Metaswarm collision simulator + 50-epic / 1,500-card scale benchmark
@@ -1580,10 +1580,10 @@ cns doctor --fix
 
 ### 105. How does the compact 20-tool core MCP profile work?
 
-To minimize LLM context-window overhead while keeping full Chief of Staff capabilities available on demand, SwarmCNS exposes **7 MCP profiles** (`core`, `cloud_worker`, `readonly`, `owner_readonly`, `inbox_only`, `cos`, `full`):
+To minimize LLM context-window overhead while keeping full Chief of Staff capabilities available on demand, SwarmCNS exposes **8 MCP profiles** (`core`, `primitives`, `cloud_worker`, `readonly`, `owner_readonly`, `inbox_only`, `cos`, `full`):
 
-- **Compact `core` Default (20 Tools):** Running the MCP server without `--profile` loads the 20 highest-signal tools (`CORE_PROFILE_TOOLS` in `framework/cns_mcp.py`: `8` read, `2` intake [`cns_intake_add`, `cns_intake_resolve`], `8` CoS write [`cns_card_status`, `cns_card_archive`], `2` claim/release), cutting schema token footprint dramatically for everyday agent sessions.
-- **Full Profile Selection:** Switch to the Chief of Staff surface (`88` tools), unrestricted `full` (`90` tools), scoped `cloud_worker` (`14` tools), blind/creator-scoped `inbox_only` (`2` tools), or read-only modes (`47` tools) when needed:
+- **Compact `core` Default (`20` Tools) & Ultra-Lean `primitives` (`7` Tools):** Running the MCP server without `--profile` loads the 20 highest-signal tools (`CORE_PROFILE_TOOLS` in `framework/cns_mcp.py`: `8` read, `2` intake [`cns_intake_add`, `cns_intake_resolve`], `8` CoS write [`cns_card_status`, `cns_card_archive`], `2` claim/release), or pass `--profile primitives` (`7` tools) for minimal schema token overhead on frontier models.
+- **Full Profile Selection:** Switch to the Chief of Staff surface (`89` tools), unrestricted `full` (`91` tools), scoped `cloud_worker` (`14` tools), blind/creator-scoped `inbox_only` (`2` tools), or read-only modes (`48` tools) when needed:
 
 ```bash
 cns-mcp

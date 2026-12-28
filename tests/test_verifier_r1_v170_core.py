@@ -742,7 +742,15 @@ def test_r1_p1_11_privacy_cross_filtering_across_ledger_skills_reflex_and_snapsh
         source_card_uid="EPIC_999_PRV/S1-99",
         is_private=False,
     )
-    cns_skills.admit_skill(repo, obs_priv["observation_id"], verify_receipt_ok=True, bakeoff_delta=0.2, local_only=True)
+    cns_skills.admit_skill(
+        repo,
+        obs_priv["observation_id"],
+        verify_receipt_ok=True,
+        bakeoff_delta=0.2,
+        verify_receipt_path=ev_priv_dir / "verify-S1-99.log",
+        bakeoff_report_path=bo_priv,
+        local_only=True,
+    )
     assert cns_skills.list_observations(repo, exclude_private=True) == []
     assert cns_skills.list_admitted_skills(repo, exclude_private=True) == []
     ver_pub = cns_skills.verify_admitted_skills(repo, exclude_private=True)

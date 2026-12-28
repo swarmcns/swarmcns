@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import sys
@@ -1014,6 +1015,8 @@ def test_v191_consuming_repo_lean_tla_scoping_and_human_directed_claim_envelope(
         obs_lean["observation_id"],
         verify_receipt_ok=True,
         bakeoff_delta=0.15,
+        verify_receipt_path=ep_dir / "evidence" / "verify-S1-01.log",
+        bakeoff_report_path=bo_p,
         local_only=True,
     )
     assert adm_lean["status"] == "admitted"

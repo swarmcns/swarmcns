@@ -203,7 +203,7 @@ Marks form a strict monotonic lattice (`kernel` > `roundtrip` > `agreement` > `c
 | **HTTP Summary** | `GET /api/frontier` | Read-only, `ViewerContext`-filtered, `ETag`/`304` cached (bypasses disk cache / emits `no-store` for non-disk-indexed mounts) |
 | **HTTP Lens** | `GET /api/lens/<lens_id>` | Paginated/windowed lens payload for built-in or registered plugin lenses |
 | **HTTP Static Assets** | `GET /assets/cns-lens-widget.js`, `/assets/lens_lean.js`, `/assets/lens_exp_dialectic.js` | Content-hashed immutable packaged assets with zero CDN URLs and zero HTML injection sinks |
-| **MCP Tool** | `cns_frontier_status` | Read-only tool available in `readonly`, `owner_readonly`, `cos`, and `full` (`91` total tools: `48/48/2/14/20/89/91`; default `core` stays compact at `20`) |
+| **MCP Tool** | `cns_frontier_status` | Read-only tool available in `readonly`, `owner_readonly`, `cos`, and `full` (`91` total tools: `48/48/2/7/14/20/89/91`; default `core` stays compact at `20`, `primitives` at `7`) |
 
 Complete `cns frontier emit` flags:
 

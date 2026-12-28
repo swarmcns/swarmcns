@@ -1676,22 +1676,22 @@ class StoreRegistry:
             return None
         try:
             gp_store = factory(root)
-            cfg_ref = ObjRef(backend=DEFAULT_BACKEND, mount=DEFAULT_MOUNT, logical_key=cfg_rel)
-            read_res = gp_store.read(cfg_ref, viewer=ViewerContext.local_cli())
+            if hasattr(gp_store, "read_bootstrap_config_text"):
+                raw_text = gp_store.read_bootstrap_config_text(cfg_rel)
+            else:
+                cfg_ref = ObjRef(backend=DEFAULT_BACKEND, mount=DEFAULT_MOUNT, logical_key=cfg_rel)
+                read_res = gp_store.read(cfg_ref, viewer=ViewerContext.local_cli())
+                if not isinstance(read_res, Readable):
+                    raise StorageError(
+                        f"Repository storage config {cfg_path} is not readable ({type(read_res).__name__})"
+                    )
+                raw_text = read_res.as_text()
         except ArtifactNotFoundError:
             return None
         except StorageError:
             raise
         except Exception as exc:  # noqa: BLE001
             raise StorageError(f"Failed reading repository storage config {cfg_path}: {exc}") from exc
-        if not isinstance(read_res, Readable):
-            raise StorageError(
-                f"Repository storage config {cfg_path} is not readable ({type(read_res).__name__})"
-            )
-        try:
-            raw_text = read_res.as_text()
-        except Exception as exc:  # noqa: BLE001
-            raise StorageError(f"Failed decoding repository storage config {cfg_path}: {exc}") from exc
         if not storage_or_ext_re.search(raw_text):
             if not has_symlink:
                 with _LAZY_STORAGE_CFG_LOCK:

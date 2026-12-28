@@ -28837,7 +28837,7 @@ def _main_bound(
                     all_eps = [resolve_shared_epic(ep) for ep in _iter_repo_epics_for_board(repo_root)]
                     sc_epics = [
                         ep for ep in all_eps
-                        if str(getattr(ep, "status", "active") or "active").strip().lower() not in ("complete", "archived")
+                        if (_epic_declared_status(ep) or "active") not in ("complete", "completed", "archived")
                     ]
                 val_errs = 0
                 val_warns = 0

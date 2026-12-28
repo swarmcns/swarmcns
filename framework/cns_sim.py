@@ -1213,11 +1213,54 @@ def _scenario_autopilot_safety_cycle(
         target_paths=["app/feature_e.py"],
         trust_tier="local_self",
     )
+    sim_store = cns_storage_git.GitPlainStore(repo_dir)
+    rcpt_rel = ".cns-local/receipts/verify-sim-skill.log"
+    rcpt_path = repo_dir / rcpt_rel
+    rcpt_body = (
+        "SwarmCNS Verification Receipt (v2.14.0)\n"
+        "Card: SIM-01\n"
+        "Status: PASS\n"
+        "Exit Code: 0\n"
+        "Duration: 0.12s\n"
+        "Command: python3 -m pytest -q\n"
+    )
+    sim_store.write_cas(
+        cns_storage.ObjRef(cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT, rcpt_rel),
+        rcpt_body.encode("utf-8"),
+        expected_version=cns_storage.UNCONDITIONAL,
+        scope_id="local_private",
+    )
+    rcpt_sha = hashlib.sha256(rcpt_body.encode("utf-8")).hexdigest()
+    bo_rel = ".cns-local/bakeoffs/sim-skill-bakeoff.json"
+    bo_path = repo_dir / bo_rel
+    bo_body = (
+        json.dumps(
+            {
+                "bakeoff_id": "BO-SIM-01",
+                "winner": "safe-feature-e-skill",
+                "bakeoff_delta": 0.15,
+                "improved": True,
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    sim_store.write_cas(
+        cns_storage.ObjRef(cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT, bo_rel),
+        bo_body.encode("utf-8"),
+        expected_version=cns_storage.UNCONDITIONAL,
+        scope_id="local_private",
+    )
+    bo_sha = hashlib.sha256(bo_body.encode("utf-8")).hexdigest()
     admitted = cns_skills.admit_skill(
         repo_dir,
         good_obs["observation_id"],
         verify_receipt_ok=True,
         bakeoff_delta=0.15,
+        verify_receipt_path=rcpt_path,
+        verify_receipt_sha=rcpt_sha,
+        bakeoff_report_path=bo_path,
+        bakeoff_report_sha=bo_sha,
         local_only=True,
         admitted_by="sim-operator",
     )
@@ -4265,10 +4308,19 @@ def run_sim_lab(
 
     had_home = "HOME" in os.environ
     old_home = os.environ.get("HOME")
+    had_elan_home = "ELAN_HOME" in os.environ
+    old_elan_home = os.environ.get("ELAN_HOME")
     _reset_runtime_caches()
     scenarios_out: list[dict[str, Any]] = []
 
     try:
+        if not had_elan_home and old_home:
+            _existing_elan = Path(old_home) / ".elan"
+            try:
+                if _existing_elan.is_dir():
+                    os.environ["ELAN_HOME"] = str(_existing_elan)
+            except OSError:
+                pass
         os.environ["HOME"] = str(sim_home)
         if only_multi_silo:
             plan = [
@@ -4519,6 +4571,10 @@ def run_sim_lab(
             os.environ["HOME"] = old_home
         else:
             os.environ.pop("HOME", None)
+        if had_elan_home and old_elan_home is not None:
+            os.environ["ELAN_HOME"] = old_elan_home
+        else:
+            os.environ.pop("ELAN_HOME", None)
         if tmp_obj is not None:
             tmp_obj.cleanup()
 

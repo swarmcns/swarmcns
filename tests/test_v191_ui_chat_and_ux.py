@@ -156,9 +156,21 @@ def test_cns_control_openai_compat_headers_reasoning_and_providers(monkeypatch: 
             assert last["headers"].get("user-agent", "").startswith("EOS/")
             assert last["timeout"] >= 60
 
-        # Reasoning model (o3-mini, gpt-5) uses max_completion_tokens and omits temperature
+        # Declarative reasoning capability traits use max_completion_tokens and omit temperature/response_format
         txt_r, err_r = cns_control._call_openai_compat_provider(
-            {"provider": "openai", "model": "o3-mini", "base_url": "https://api.openai.com/v1", "api_key_env": "OPENAI_API_KEY", "requires_key": True},
+            {
+                "provider": "openai",
+                "model": "o3-mini",
+                "base_url": "https://api.openai.com/v1",
+                "api_key_env": "OPENAI_API_KEY",
+                "requires_key": True,
+                "max_tokens_param": "max_completion_tokens",
+                "omit_max_tokens_by_default": False,
+                "max_tokens": 32768,
+                "supports_temperature": False,
+                "supports_json_mode": False,
+                "effort": "medium",
+            },
             "{}",
             "analyze",
             [],
@@ -189,7 +201,7 @@ def test_cns_control_gemini_quoting_thinking_budget_and_http_errors(monkeypatch:
 
     with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
         txt, err = cns_control._call_gemini_provider(
-            {"provider": "gemini", "model": "models/gemini-2.5-flash"},
+            {"provider": "gemini", "model": "models/gemini-2.5-flash", "effort": "medium"},
             "{}",
             "status?",
             [{"role": "assistant", "text": "stale"}, {"role": "user", "text": "q1"}, {"role": "user", "text": "q2"}],
@@ -200,7 +212,8 @@ def test_cns_control_gemini_quoting_thinking_budget_and_http_errors(monkeypatch:
         assert req_rec["headers"].get("user-agent", "").startswith("EOS/")
         gen_cfg = req_rec["body"]["generationConfig"]
         assert gen_cfg["maxOutputTokens"] >= 16384
-        assert gen_cfg.get("thinkingConfig", {}).get("thinkingBudget") == 2048
+        # Declarative effort routing replaces legacy hardcoded thinkingBudget=2048
+        assert gen_cfg.get("thinkingConfig", {}).get("thinkingLevel") in ("MEDIUM", "medium") or gen_cfg.get("thinkingConfig", {}).get("thinkingBudget", 0) > 0
         # Role alternation merges consecutive user turns while preserving fenced prior assistant turn
         roles = [c["role"] for c in req_rec["body"]["contents"]]
         assert roles == ["model", "user"]

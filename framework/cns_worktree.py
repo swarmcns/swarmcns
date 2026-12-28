@@ -328,33 +328,96 @@ def _resolve_git_rev_parse_path(base: Path, raw_out: str) -> Path | None:
     return _realpath_path(cand)
 
 
+_GIT_ENV_OVERRIDES: tuple[str, ...] = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
+_GIT_REV_PARSE_CACHE_LOCK = threading.Lock()
+_GIT_REV_PARSE_CACHE: dict[tuple[str, int, int, int], tuple[Path | None, Path | None, Path | None]] = {}
+_GIT_REV_PARSE_CACHE_MAX = 256
+
+
+def _has_git_env_override() -> bool:
+    return any(os.environ.get(k) for k in _GIT_ENV_OVERRIDES)
+
+
+def _fast_git_dir_paths(
+    marker_root: Path | None,
+) -> tuple[Path, Path] | None:
+    """Return ``(real_git_dir, real_parent)`` without spawning ``git`` for a standard ``.git/`` dir."""
+    if marker_root is None or _has_git_env_override():
+        return None
+    git_entry = marker_root / ".git"
+    try:
+        if git_entry.is_symlink() or not git_entry.is_dir():
+            return None
+        if not (git_entry / "HEAD").is_file():
+            return None
+    except OSError:
+        return None
+    real_git_dir = _realpath_path(git_entry)
+    real_parent = _realpath_path(real_git_dir.parent)
+    return (real_git_dir, real_parent)
+
+
+def _cached_rev_parse_triplet(
+    base: Path,
+    marker_root: Path | None,
+) -> tuple[Path | None, Path | None, Path | None]:
+    """Run ``git rev-parse --git-dir --git-common-dir --show-toplevel`` with lstat-keyed caching."""
+    cache_key: tuple[str, int, int, int] | None = None
+    if marker_root is not None and not _has_git_env_override():
+        try:
+            st = os.lstat(marker_root / ".git")
+            cache_key = (str(marker_root), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            cache_key = None
+    if cache_key is not None:
+        with _GIT_REV_PARSE_CACHE_LOCK:
+            hit = _GIT_REV_PARSE_CACHE.get(cache_key)
+        if hit is not None:
+            return hit
+
+    proc = _run_git(base, ["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"])
+    if proc.returncode != 0:
+        return (None, None, None)
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return (None, None, None)
+    git_dir = _resolve_git_rev_parse_path(base, lines[0])
+    common_dir = _resolve_git_rev_parse_path(base, lines[1]) if len(lines) >= 2 else None
+    top_dir = _resolve_git_rev_parse_path(base, lines[2]) if len(lines) >= 3 else None
+    result = (git_dir, common_dir, top_dir)
+    if cache_key is not None and git_dir is not None:
+        with _GIT_REV_PARSE_CACHE_LOCK:
+            if len(_GIT_REV_PARSE_CACHE) >= _GIT_REV_PARSE_CACHE_MAX:
+                _GIT_REV_PARSE_CACHE.clear()
+            _GIT_REV_PARSE_CACHE[cache_key] = result
+    return result
+
+
 def resolve_git_dir(path: Path | str) -> Path | None:
     """Resolve the git admin directory for ``path`` (handling ``.git`` file vs. directory)."""
     base = _coerce_existing_dir(path)
     if not base.is_dir():
         return None
-    has_git, _marker_root, home_resolved = _find_git_boundary_or_workspace_root(base)
+    has_git, marker_root, home_resolved = _find_git_boundary_or_workspace_root(base)
     if not has_git:
         return None
-    proc = _run_git(base, ["rev-parse", "--git-dir", "--git-common-dir"])
-    if proc.returncode != 0:
-        return None
-    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-    if not lines:
-        return None
-    git_dir = _resolve_git_rev_parse_path(base, lines[0])
+    fast = _fast_git_dir_paths(marker_root)
+    if fast is not None:
+        git_dir, git_parent = fast
+        if git_dir.name == ".git" and _is_uninitialized_home(git_parent, home_resolved):
+            return None
+        return git_dir
+    git_dir, common_dir, _top_dir = _cached_rev_parse_triplet(base, marker_root)
     if git_dir is None:
         return None
     if git_dir.name == ".git" and _is_uninitialized_home(git_dir.parent, home_resolved):
         return None
-    if len(lines) >= 2:
-        common_dir = _resolve_git_rev_parse_path(base, lines[1])
-        if (
-            common_dir is not None
-            and common_dir.name == ".git"
-            and _is_uninitialized_home(common_dir.parent, home_resolved)
-        ):
-            return None
+    if (
+        common_dir is not None
+        and common_dir.name == ".git"
+        and _is_uninitialized_home(common_dir.parent, home_resolved)
+    ):
+        return None
     return git_dir
 
 
@@ -429,17 +492,19 @@ def resolve_git_common_dir(path: Path | str) -> Path | None:
     base = _coerce_existing_dir(path)
     if not base.is_dir():
         return None
-    has_git, _marker_root, home_resolved = _find_git_boundary_or_workspace_root(base)
+    has_git, marker_root, home_resolved = _find_git_boundary_or_workspace_root(base)
     if not has_git:
         return None
-    proc = _run_git(base, ["rev-parse", "--git-common-dir"])
-    if proc.returncode != 0:
+    fast = _fast_git_dir_paths(marker_root)
+    if fast is not None:
+        common_dir, git_parent = fast
+        if common_dir.name == ".git" and _is_uninitialized_home(git_parent, home_resolved):
+            return None
+        return common_dir
+    _git_dir, common_dir, _top_dir = _cached_rev_parse_triplet(base, marker_root)
+    if common_dir is None:
         return None
-    lines = [ln.strip() for ln in proc.stdout.split("\n") if ln.strip()]
-    if not lines:
-        return None
-    common_dir = _resolve_git_rev_parse_path(base, lines[0])
-    if common_dir is not None and common_dir.name == ".git" and _is_uninitialized_home(common_dir.parent, home_resolved):
+    if common_dir.name == ".git" and _is_uninitialized_home(common_dir.parent, home_resolved):
         return None
     return common_dir
 
@@ -452,14 +517,13 @@ def resolve_primary_repo_root(path: Path | str) -> Path:
     has_git, marker_root, home_resolved = _find_git_boundary_or_workspace_root(base)
     if not has_git:
         return marker_root if marker_root is not None else base
-    proc = _run_git(base, ["rev-parse", "--git-common-dir", "--show-toplevel"])
-    if proc.returncode != 0:
-        return base
-    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-    if not lines:
-        return base
-    common_dir = _resolve_git_rev_parse_path(base, lines[0])
-    top_dir = _resolve_git_rev_parse_path(base, lines[1]) if len(lines) >= 2 else None
+    fast = _fast_git_dir_paths(marker_root)
+    if fast is not None:
+        _git_dir, common_parent = fast
+        if _is_uninitialized_home(common_parent, home_resolved):
+            return marker_root if marker_root is not None else base
+        return common_parent
+    _git_dir, common_dir, top_dir = _cached_rev_parse_triplet(base, marker_root)
     if common_dir is not None and common_dir.name == ".git":
         common_parent = _realpath_path(common_dir.parent)
         if _is_uninitialized_home(common_parent, home_resolved):

@@ -373,8 +373,9 @@ def _spi_read_json(
     eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
     clean_key = str(rel_key or "").replace("\\", "/").lstrip("/")
     reg = cns_storage.StoreRegistry.for_repo(repo_root)
-    ref = cns_storage.ObjRef(cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT, clean_key)
-    provider = reg.provider_for(ref)
+    provider = reg.get_provider(cns_storage.DEFAULT_MOUNT)
+    backend_id = provider.capabilities().backend_id
+    ref = cns_storage.ObjRef(backend_id, cns_storage.DEFAULT_MOUNT, clean_key)
     used_container_unwrap = False
     try:
         res = provider.read(ref, viewer=eff_viewer)
