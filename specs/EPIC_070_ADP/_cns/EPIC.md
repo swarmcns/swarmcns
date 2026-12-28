@@ -1,7 +1,7 @@
 ---
 id: EPIC_070_ADP
 title: "Adaptive Intelligence, Closed-Loop Learning & Self-Optimizing Hyperscale Orchestration (v2.14.0)"
-status: active
+status: complete
 scope: "Deliver SwarmCNS v2.14.0 end-to-end: sub-50ms CLI lazy-loading, 10 pre-existing soundness/privacy/CoW seam fixes, model-agnostic effort & harness unhobbling (primitives=7 MCP, RL-12, ship-check), safe cns epic split, zero-config Tier 0-2 auto-scaling, hybrid depth-12 cortex_subtasks & Split-Before-Surge, Zero-Back-Edge Query+Scoped Notify, epistemic AND-OR falsification percolation, empirical ceremony calibration & anti-gaming Thompson bandits, Impossibility Dossiers, Lean 4 #108-#111 + TLA+ #20-#21, /bin/zsh Lean-Autopilot & 10k-agent Sim-Lab, 4-plane cross-seam bug hunt, 14-locale Admin/Docs/Handbook #56, and Release Gates 0-6."
 supersedes: []
 superseded_by: []

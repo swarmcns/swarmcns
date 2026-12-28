@@ -8,7 +8,7 @@ _None._
 
 ## In progress
 
-- [S5-04](../work/S5-04.md) — Cold Cross-Model @verifier (0 P0/P1/P2), Pre-Push README/Gates Audit & SwarmCNS v2.14.0 Release Playbook Gates 0-6
+_None._
 
 ## Blocked
 
@@ -20,17 +20,8 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-1 cards: S5-04 (in_progress)
+_No open cards._
 
 ## Graph (open cards only; done and dropped cards omitted)
 
-```mermaid
-graph TD
-  classDef todo fill:#ffffff,stroke:#888888
-  classDef in_progress fill:#dbeafe,stroke:#1d4ed8
-  classDef blocked fill:#fee2e2,stroke:#b91c1c
-  classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S5 [S5]
-    S5_04["S5-04 · Cold Cross-Model @verifier (0 P0/P1/P2), Pre-Push README/Ga…"]:::in_progress
-  end
-```
+_No open cards._

@@ -12,15 +12,15 @@
 | S2 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
 | S3 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
 | S4 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
-| S5 | 0 | 1 | 0 | 5 | 0 | 0 | 0 | 6 |
-| **Total** | **0** | **1** | **0** | **18** | **0** | **0** | **0** | **19** |
+| S5 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 6 |
+| **Total** | **0** | **0** | **0** | **19** | **0** | **0** | **0** | **19** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 070_000_ADP_MASTER_ORCHESTRATION | 070_000_ADP_MASTER_ORCHESTRATION: 4 of 5 done | — | — | S1-01, S3-04, S5-02, S5-03, S5-04 |
-| 070_001_ADP_SELF_OPTIMIZING_ORCHESTRATION_CRUCIBLE | 070_001_ADP_SELF_OPTIMIZING_ORCHESTRATION_CRUCIBLE: 16 of 17 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S3-01, S3-02, S3-03, S3-04, S4-01, S4-02, S5-01, S5-02, S5-03, S5-04 |
+| 070_000_ADP_MASTER_ORCHESTRATION | 070_000_ADP_MASTER_ORCHESTRATION: 5 of 5 done | — | — | S1-01, S3-04, S5-02, S5-03, S5-04 |
+| 070_001_ADP_SELF_OPTIMIZING_ORCHESTRATION_CRUCIBLE | 070_001_ADP_SELF_OPTIMIZING_ORCHESTRATION_CRUCIBLE: 17 of 17 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S3-01, S3-02, S3-03, S3-04, S4-01, S4-02, S5-01, S5-02, S5-03, S5-04 |
 
 ## Cards
 
@@ -64,6 +64,6 @@
 | [S5-01](../work/S5-01.md) | $0.00 End-to-End autopilot_lean4_proof_campaign, Pod-Eviction/Disk-Wipe Chaos Sim-Lab & 10,000-Agent cns sim-scale --adaptive --chaos Proof Suite | done | — | — | — | — | S3-03, S3-04, S4-02 |
 | [S5-02](../work/S5-02.md) | Dashboard Adaptive Orchestration & Pod Failover Admin UI, 14-Locale + RTL Sync, README.md & 14 Front-Door Refresh, CNS_ASSISTANT_KNOWLEDGE / $0 Chat Assistant, Handbook #56, Screenshots & Showcase Deck | done | — | — | — | — | S2-03, S4-02 |
 | [S5-03](../work/S5-03.md) | Heavy-Duty 4-Plane Multi-Epic Cross-Seam Bug Hunt (EPIC_045-EPIC_070) & Defect-Class Remediation | done | — | — | — | — | S5-01, S5-02 |
-| [S5-04](../work/S5-04.md) | Cold Cross-Model @verifier (0 P0/P1/P2), Pre-Push README/Gates Audit & SwarmCNS v2.14.0 Release Playbook Gates 0-6 | in_progress | — | — | — | — | S5-03 |
+| [S5-04](../work/S5-04.md) | Cold Cross-Model @verifier (0 P0/P1/P2), Pre-Push README/Gates Audit & SwarmCNS v2.14.0 Release Playbook Gates 0-6 | done | — | — | — | — | S5-03 |
 | [S5-05](../work/S5-05.md) | Encrypted S3/R2 Off-Host Replica & Checkpoint Sync (cns replica sync) | done | — | — | — | — | — |
 | [S5-06](../work/S5-06.md) | 1-Command Auto-Detect IDE MCP Setup (cns mcp setup) | done | — | — | — | — | — |
