@@ -289,6 +289,44 @@ cns recall --consolidate --dry-run --json
 cns recall --consolidate --after-days 14 --scope public --json
 ```
 
+### Adaptive Orchestration, IDE MCP Setup, Epic Split, Pod Failover & Encrypted Replica Sync (`v2.14.0`)
+
+```sh
+# 1-command non-destructive IDE MCP wiring (default --dry-run; supports primitives 7-tool profile)
+cns mcp setup --ide all --profile primitives --dry-run
+cns mcp setup --ide all --profile primitives --apply
+
+# Prompt-bloat linters (RL-12a/b/c + skill active body budget) & unified pre-ship gate
+cns check-rules --audit-bloat --include-shipped --strict
+cns skills context-bill --audit-bloat --strict
+cns ship-check --strict --audit-bloat
+
+# Safe multi-mount epic splitting (dry-run by default; zero deletions)
+cns epic split EPIC_001_APP --into 2 --target-mounts pod-1 pod-2 --dry-run
+cns epic split EPIC_001_APP --into 2 --target-mounts pod-1 pod-2 --apply
+
+# Cloud pod incremental/SIGTERM-eviction checkpointing & 4-phase zero-loss failover
+cns pod checkpoint pod-1 --carrier /path/to/carrier.git --scope public --evict
+cns pod recover pod-1 --to-pod pod-2 --carrier /path/to/carrier.git --dry-run
+cns pod recover pod-1 --to-pod pod-2 --carrier /path/to/carrier.git --apply
+
+# Client-side encrypted S3/R2 off-host replica sync & non-destructive restore
+cns replica status --json
+cns replica sync --bundle-out ./backup.cnsrep --cipher stdlib-aead --dry-run
+cns replica sync --target s3://my-bucket/cns-backups --endpoint https://account.r2.cloudflarestorage.com --cipher stdlib-aead --include-local-checkpoints
+cns replica restore --from ./backup.cnsrep --target-dir ./restored-repo --restore-local-checkpoints
+
+# Zero-Back-Edge Shared Cortex pull queries & epistemic falsification invalidation
+cns cortex query changed-since --since-seq 0 --scope public --json
+cns cortex query who-owns --target symbol:solve_main --scope public --json
+cns cortex query cold-scopes --idle-seconds 300 --scope public --json
+cns cortex invalidate DEAD-001 --actor verifier-1 --overturn-rank 3 --reason "Counter-proof verified" --receipt-sha sha256:...
+
+# $0.00 adaptive Sim-Lab (6 scenarios incl. Lean 4 proof campaign) & 10,000-agent adaptive scale sim
+cns sim-lab --suite adaptive --json
+cns sim-scale --tier c --adaptive --chaos --json
+```
+
 [↑ Back to Top](#table-of-contents)
 
 ---

@@ -26,10 +26,10 @@ def _git(repo: Path, *args: str) -> None:
 
 def test_assistant_knowledge_contains_v130_surfaces() -> None:
     """CNS_ASSISTANT_KNOWLEDGE.md stays synchronized with CNS_VERSION and v2.3.3 capabilities."""
-    assert CNS_VERSION == "2.13.0"
+    assert CNS_VERSION == "2.14.0"
     knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     for needle in (
-        f"**SwarmCNS Version:** `{CNS_VERSION}`",
+        "**SwarmCNS Version:** `2.14.0`",
         "Fair Source (`FSL-1.1-Apache-2.0`)",
         "AGPL-3.0-only",
         "check_receipt_integrity()",
@@ -46,13 +46,38 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "epic.py intake",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "107 Lean 4 modules with `912` public theorems",
-        "1,106` total theorems",
-        "19 TLA+ / TLC concurrency models",
-        "40/40 verified configs",
+        "112 Lean 4 modules with `977` public theorems",
+        "1,181` total theorems",
+        "22 TLA+ / TLC concurrency models",
+        "49/49 verified configs",
         "119` Q&A",
-        "55` step-by-step operational handbooks",
+        "56` step-by-step operational handbooks",
         "3,589` keys",
+        "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md",
+        "framework/cns_adaptive.py",
+        "framework/cns_epic_split.py",
+        "framework/cns_replica.py",
+        "48/48/2/7/14/20/89/91",
+        "cns mcp setup",
+        "cns epic split",
+        "cns pod recover",
+        "cns replica status|sync|restore",
+        "cns cortex query",
+        "cns cortex invalidate",
+        "cns ship-check",
+        "RL-12a",
+        "STALE_CONTRACT",
+        "SUSPECT_HOLD",
+        "Impossibility & Goal-Reframing Dossier",
+        "EpicSplitGateMatrix.lean",
+        "FalsificationPercolationGateMatrix.lean",
+        "DynamicSurgeCeremonyGateMatrix.lean",
+        "PodCheckpointFailoverGateMatrix.lean",
+        "CnsFalsificationPercolation.tla",
+        "CnsEpicSplitAndSurge.tla",
+        "CnsPodFailoverFencing.tla",
+        "sim-lab --suite adaptive",
+        "65536",
         "EXTENSION_API_VERSION = \"1.2\"",
         "register_projection_sinks",
         "MountRelocationGateMatrix.lean",
@@ -961,7 +986,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
     res_formal = cns_control.handle_chat_message(
         repo, snap, "How many Lean 4 modules and TLA+ models does SwarmCNS have?", writable=False
     )
-    for tok in ("107", "912", "1,106", "LensPluginGateMatrix", "PodLifecycleGateMatrix", "0 sorry", "19", "40/40", "CnsSingleUseApproval.tla", "IndInv", "91", "48/48/2/7/14/20/89/91", "55", "119", "3,589"):
+    for tok in ("112", "977", "1,181", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "0 sorry", "22", "49/49", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "91", "48/48/2/7/14/20/89/91", "56", "119", "3,589"):
         assert tok in res_formal["reply"], f"Formal counts reply missing {tok!r}: {res_formal['reply']}"
 
     # Mission Lenses, Solution Frontier, View Plugins & Handbook #53
@@ -1003,3 +1028,29 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
         assert res_new["provider"] == "local"
         for tok in expected_tokens:
             assert tok in res_new["reply"], f"Reply for {prompt!r} missing {tok!r}: {res_new['reply']}"
+
+
+def test_assistant_v214_adaptive_and_handbook_56(tmp_path: Path) -> None:
+    """$0 Chat Assistant answers v2.14.0 adaptive, replica, mcp setup, epic split, pod failover, cortex & bloat queries."""
+    repo = tmp_path / "assistant_v214_repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    install_mod.install(repo)
+    snap = streams_mod.collect_repo_snapshot(repo, epic_mod=epic_mod)
+
+    for prompt, expected_tokens in (
+        ("How does cns replica sync with stdlib-aead work?", ("cns replica", "stdlib-aead", "PRIV-06")),
+        ("How do I run cns mcp setup with the primitives profile?", ("cns mcp setup", "primitives", "48/48/2/7/14/20/89/91")),
+        ("How does cns epic split work across mounts?", ("cns epic split", "EpicSplitGateMatrix", "CnsEpicSplitAndSurge.tla")),
+        ("How do cns pod checkpoint and cns pod recover fence pod_epoch?", ("cns pod checkpoint", "cns pod recover", "pod_epoch", "PodCheckpointFailoverGateMatrix")),
+        ("How do cns cortex query, cns cortex invalidate, and STALE_CONTRACT work?", ("cns cortex query", "cns cortex invalidate", "STALE_CONTRACT", "SUSPECT_HOLD")),
+        ("How do RL-12 bloat checks and cns ship-check work?", ("RL-12", "cns ship-check", "audit-bloat")),
+        ("How do declarative effort, headroom floor, ceremony_level, and the Impossibility Dossier work?", ("65536", "ceremony_level", "Impossibility & Goal-Reframing Dossier", "Thompson")),
+        ("How do I run cns sim-lab --suite adaptive and where is Handbook #56?", ("sim-lab --suite adaptive", "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md", "112", "22")),
+    ):
+        res = cns_control.handle_chat_message(repo, snap, prompt, writable=False)
+        assert res["provider"] == "local"
+        for tok in expected_tokens:
+            assert tok in res["reply"], f"v2.14.0 reply for {prompt!r} missing {tok!r}: {res['reply']}"

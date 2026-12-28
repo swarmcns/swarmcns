@@ -417,14 +417,14 @@ Teams needing millisecond cross-host sync (over Redis, NATS, or an internal HTTP
 }
 ```
 
-### Team, Volunteer & Action Governance (`v2.13.0`)
+### Team, Volunteer, Pod Resilience & Action Governance (`v2.14.0`)
 
 For distributed teams and external volunteers, pair multi-user sync with four optional guardrails:
 
 - **Volunteer compute caps & workspace isolation:** Cap donated subscription share and probe host isolation before joining via `cns join --share <pct> --check-lane` and `cns lane-check` backed by `~/.cns/volunteer_limits.yaml`.
 - **Default-deny action policy & single-use approvals:** Gate sensitive tool calls with `cns/action_policy.yaml` and approve or deny pending requests via `cns approve-action` or **Dashboard → Audit & Rules → Pending Action Approvals** ([Blind Review & Action Policy Handbook](BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md)).
 - **Loopback credential gateway:** Keep outbound API secrets out of agent environments using `cns openapi proxy --bind 127.0.0.1 --port 8769 --allow-host <host>` with `0o600` `.cns-local/vault/` storage.
-- **Multi-pod fleet administration:** Partition large multi-team fleets across bare mirrors and safely drain or rebalance epics using `cns pod plan|bootstrap|doctor|drain|rebalance` ([Hyperscale Swarms Handbook](HYPERSCALE_SWARMS_HANDBOOK.md)).
+- **Multi-pod fleet administration & failover:** Partition large multi-team fleets across bare mirrors, split oversized epics safely (`cns epic split`), stream eviction checkpoints (`cns pod checkpoint --evict`), recover preempted or disk-wiped pods atomically with monotonic `pod_epoch` fencing (`cns pod recover`), and sync encrypted off-host S3/R2 backups (`cns replica sync|restore`) — see [Hyperscale Swarms Handbook](HYPERSCALE_SWARMS_HANDBOOK.md) and [Adaptive Orchestration & Metacognition Handbook](ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md).
 
 ### Cross-User Rule and Naming Alignment (4-Layer Precedence)
 
