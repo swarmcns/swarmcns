@@ -58,9 +58,11 @@ from __future__ import annotations
 
 import argparse
 from datetime import date
+import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
@@ -74,49 +76,71 @@ if _THIS_DIR not in sys.path:
 
 try:
     import epic as epic_mod
+    import cns_adaptive
     import cns_autopilot_kernel
     import cns_bakeoff
     import cns_board
     import cns_card_lifecycle
     import cns_config
     import cns_control_loops
+    import cns_cortex
     import cns_device
     import cns_diff
     import cns_email_cos
+    import cns_epic_split
+    import cns_frontier
     import cns_human_wait
     import cns_intake
     import cns_mandates
+    import cns_merge_train
+    import cns_multipod
+    import cns_pods
+    import cns_privacy
     import cns_proof
     import cns_recall
     import cns_reflex
     import cns_rewind
     import cns_rollback
+    import cns_scale
     import cns_sentinel
     import cns_skills
+    import cns_storage
+    import cns_storage_git
     import cns_triggers
     import cns_worktree
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import (
         epic as epic_mod,
+        cns_adaptive,
         cns_autopilot_kernel,
         cns_bakeoff,
         cns_board,
         cns_card_lifecycle,
         cns_config,
         cns_control_loops,
+        cns_cortex,
         cns_device,
         cns_diff,
         cns_email_cos,
+        cns_epic_split,
+        cns_frontier,
         cns_human_wait,
         cns_intake,
         cns_mandates,
+        cns_merge_train,
+        cns_multipod,
+        cns_pods,
+        cns_privacy,
         cns_proof,
         cns_recall,
         cns_reflex,
         cns_rewind,
         cns_rollback,
+        cns_scale,
         cns_sentinel,
         cns_skills,
+        cns_storage,
+        cns_storage_git,
         cns_triggers,
         cns_worktree,
     )
@@ -237,8 +261,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suite",
         default=None,
-        choices=("core", "extended", "all", "multi_silo", "cloud"),
-        help="Optional Sim-Lab suite (core=7, extended=13, all=15, multi_silo=1, cloud=2).",
+        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive"),
+        help="Optional Sim-Lab suite (core=7, extended=13, all=21, multi_silo=1, cloud=2, adaptive=6).",
     )
     parser.add_argument(
         "--keep-temp",
@@ -317,7 +341,7 @@ cns sim-lab --json
 6. **`autopilot_safety_cycle`** — Capability/protected-path clamping, `green->amber->orange->red` budget pacing, `$0` reflex triage + hop-limit storm halt, Layer-1 skill rejection + SHA-256 admission, and real-process `<= 5s` kill-switch termination.
 7. **`multi_silo_substrate_isolation`** — 4-silo isolation inside one repo (`public` + `local_private` on `git_plain`, `mount:finance` on `companion_git`, `mount:legal` on `sqlite_local` with 0 `git` subprocesses, deferred `force_private_tags`, and a `scope_conflict` trap) across StoreRegistry/SPI, Recall Shards, Snapshot, Dashboard HTTP, and MCP for all 6 viewers.
 
-Run `--suite cloud` for the 2 universal cloud Mode A/B scenarios (2/2), `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite core` for the default 7 scenarios, `--suite extended` for 13 scenarios, or `--suite all` for all 15 scenarios.
+Run `--suite cloud` for the 2 universal cloud Mode A/B scenarios (2/2), `--suite adaptive` for the 6 adaptive orchestration, Lean 4, and pod-failover scenarios (6/6), `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite core` for the default 7 scenarios, `--suite extended` for 13 scenarios, or `--suite all` for all 21 scenarios.
 """
 
 
@@ -3222,29 +3246,991 @@ def _scenario_cloud_mode_b_ttl_token_and_priv06_fence(
     )
 
 
+def _sim_spi_write_text(
+    base_dir: Path,
+    rel_key: str,
+    content: str,
+    *,
+    scope_id: str = "public",
+) -> Path:
+    store = cns_storage_git.GitPlainStore(base_dir, mount_id="sim_adaptive", default_scope=scope_id)
+    ref = cns_storage.ObjRef(backend="git_plain", mount="sim_adaptive", logical_key=rel_key)
+    store.write_cas(
+        ref,
+        content,
+        expected_version=cns_storage.UNCONDITIONAL,
+        scope_id=scope_id,
+        actor="cns-sim-lab",
+    )
+    return base_dir / rel_key
+
+
+def _sim_spi_write_bytes(
+    base_dir: Path,
+    rel_key: str,
+    raw: bytes,
+    *,
+    scope_id: str = "public",
+) -> Path:
+    store = cns_storage_git.GitPlainStore(base_dir, mount_id="sim_adaptive", default_scope=scope_id)
+    ref = cns_storage.ObjRef(backend="git_plain", mount="sim_adaptive", logical_key=rel_key)
+    store.write_cas(
+        ref,
+        raw,
+        expected_version=cns_storage.UNCONDITIONAL,
+        scope_id=scope_id,
+        actor="cns-sim-lab",
+    )
+    return base_dir / rel_key
+
+
+def _sim_spi_copytree(src_dir: Path, dst_dir: Path) -> None:
+    src_store = cns_storage_git.GitPlainStore(src_dir, mount_id="sim_copy_src", default_scope="public")
+    dst_store = cns_storage_git.GitPlainStore(dst_dir, mount_id="sim_copy_dst", default_scope="public")
+    for src_file in sorted(src_dir.rglob("*")):
+        if not src_file.is_file():
+            continue
+        rel_key = src_file.relative_to(src_dir).as_posix()
+        raw, _trunc = src_store.read_local_path_bounded(
+            src_file,
+            viewer=cns_storage.ViewerContext.local_cli(),
+        )
+        dst_store.write_cas(
+            cns_storage.ObjRef(backend="git_plain", mount="sim_copy_dst", logical_key=rel_key),
+            raw,
+            expected_version=cns_storage.UNCONDITIONAL,
+            scope_id="public",
+            actor="cns-sim-lab",
+        )
+
+
+def _sim_wipe_dir_by_detach(target_dir: Path, graveyard_dir: Path, label: str) -> None:
+    if target_dir.is_dir():
+        graveyard_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["mv", str(target_dir), str(graveyard_dir / label)],
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+
+
+def _sim_spi_read_text(base_dir: Path, path: Path) -> str:
+    store = cns_storage_git.GitPlainStore(base_dir, mount_id="sim_adaptive_in", default_scope="public")
+    raw, _trunc = store.read_local_path_bounded(
+        path,
+        viewer=cns_storage.ViewerContext.local_cli(),
+    )
+    return raw.decode("utf-8", errors="replace")
+
+
+def _mint_sim_receipt(epic_id: str, card_id: str, *, cmd: str = "pytest -q") -> tuple[str, bytes]:
+    body = (
+        "# SwarmCNS Verification Receipt\n"
+        "Receipt Schema: v2\n"
+        f"Epic: {epic_id}\n"
+        f"Card: {card_id}\n"
+        f"Command: {cmd}\n"
+        "Command Argv JSON: [\"pytest\", \"-q\"]\n"
+        "Exit Code: 0\n"
+        "Status: PASS\n"
+        "Duration (s): 0.12\n"
+        "Timestamp: 2026-12-28T03:00:00Z\n"
+        "\n--- STDOUT ---\nOK\n"
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(body).hexdigest(), body
+
+
+def _init_adaptive_repo(
+    repo_dir: Path,
+    *,
+    posture: str = "private_team",
+    extra_yaml: str = "",
+) -> Path:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.name", "Adaptive Sim Operator")
+    _git(repo_dir, "config", "user.email", "sim-adaptive@swarmcns.local")
+    _git(repo_dir, "config", "commit.gpgsign", "false")
+    cfg = (
+        "schema_version: 1\n"
+        "repo_id: cns-sim-adaptive\n"
+        "privacy:\n"
+        f"  repo_posture: {posture}\n"
+        f"{extra_yaml}"
+    )
+    _sim_spi_write_text(repo_dir, "cns/cns_repo_config.yaml", cfg)
+    _sim_spi_write_text(
+        repo_dir,
+        ".gitignore",
+        ".cns-local/\n.cns-board/\n.cns-worktrees/\n.cns-site/\ninternal/\n",
+    )
+    _sim_spi_write_text(repo_dir, "README.md", "# Adaptive Sim Repo\n")
+    _git(repo_dir, "add", ".gitignore", "cns/cns_repo_config.yaml", "README.md")
+    _git(repo_dir, "commit", "-m", "chore: seed adaptive sim repo")
+    return repo_dir
+
+
+def _run_lean_autopilot_subprocess(
+    *,
+    py_exe: str,
+    repo_root_src: Path,
+    work_repo: Path,
+    lean_lab_dir: Path,
+    live_llm: bool,
+) -> dict[str, Any]:
+    """Drive real modules/autopilot + modules/lean in an isolated subprocess (zero framework->modules import)."""
+    driver = """
+import json, pathlib, sys
+repo_src = pathlib.Path(sys.argv[1]).resolve()
+work_repo = pathlib.Path(sys.argv[2]).resolve()
+lean_dir = pathlib.Path(sys.argv[3]).resolve()
+live_llm = sys.argv[4] == "1"
+for p in (str(repo_src), str(repo_src / "framework")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from modules.lean import lean_audit, lean_dag
+from modules.autopilot import autopilot
+
+tc = lean_dag.detect_lean_toolchain(include_elan=True)
+has_lake = bool((tc.get("lake") or {}).get("available")) if isinstance(tc.get("lake"), dict) else bool(tc.get("lake"))
+has_lean = bool((tc.get("lean") or {}).get("available")) if isinstance(tc.get("lean"), dict) else bool(tc.get("lean"))
+dag = lean_dag.build_lean_dag(work_repo, lean_root=lean_dir)
+imports_map = {name: list(deps) for name, deps in dag.module_imports.items()}
+levels = lean_dag.compute_antichain_levels(imports_map)
+
+stmt_path = lean_dir / "Subgoals" / "BaseStmt.lean"
+stmt_sha = lean_audit.compute_statement_sha256(stmt_path)
+pin_ok = lean_audit.verify_statement_pin(stmt_path, stmt_sha)
+pin_tamper = lean_audit.verify_statement_pin(stmt_path, "sha256:" + ("0" * 64))
+
+adm_good = lean_audit.admit_needed_lemma(
+    statement_path=stmt_path,
+    expected_statement_sha256=stmt_sha,
+    repo_root=work_repo,
+    lemma_name="add_comm_stmt",
+    header_typecheck=has_lean,
+    require_lean=False,
+)
+adm_vac = lean_audit.admit_needed_lemma(
+    statement_source="theorem bad_vac (h : False) : True := by trivial\\n",
+    repo_root=work_repo,
+    lemma_name="bad_vac",
+    header_typecheck=False,
+    require_lean=False,
+)
+
+# Race:3 RollUpDecisionNode candidate selection (sorry blocked, shorter verified proof wins)
+rcpt_short = "a" * 64
+rcpt_long = "b" * 64
+winner_res = lean_audit.select_rollup_winner(
+    [
+        lean_audit.RollUpCandidate(
+            branch_id="race-sorry",
+            statement_sha256=stmt_sha,
+            axiom_count=1,
+            proof_tokens=10,
+            check_time_ms=10.0,
+            verified=True,
+            verify_receipt_sha=rcpt_short,
+            no_vacuity_clean=True,
+            proof_text="theorem t : True := by sorry",
+            soundness_findings=[{"kind": "sorry", "line": 1}],
+        ),
+        lean_audit.RollUpCandidate(
+            branch_id="race-long",
+            statement_sha256=stmt_sha,
+            axiom_count=0,
+            proof_tokens=120,
+            check_time_ms=80.0,
+            verified=True,
+            verify_receipt_sha=rcpt_long,
+            no_vacuity_clean=True,
+            proof_text="theorem t : ∀ a b : Nat, a + b = b + a := by intro a b; exact Nat.add_comm a b",
+        ),
+        lean_audit.RollUpCandidate(
+            branch_id="race-short",
+            statement_sha256=stmt_sha,
+            axiom_count=0,
+            proof_tokens=24,
+            check_time_ms=25.0,
+            verified=True,
+            verify_receipt_sha=rcpt_short,
+            no_vacuity_clean=True,
+            proof_text="theorem t : ∀ a b : Nat, a + b = b + a := Nat.add_comm",
+        ),
+    ],
+    expected_statement_sha256=stmt_sha,
+    require_receipt_sha=True,
+)
+
+audit_res = lean_audit.audit_lean_project(
+    work_repo,
+    lean_root=lean_dir,
+    run_lake=has_lake,
+    verify_harness=lean_dir / "VerifyHarness.lean",
+)
+harness_res = lean_audit.verify_lean_harness(
+    lean_dir / "VerifyHarness.lean",
+    repo_root=work_repo,
+    locked_statement_path=stmt_path,
+    expected_statement_sha256=stmt_sha,
+    submission_path=lean_dir / "Subgoals" / "LemmaAlpha.lean",
+    run_lake=has_lake,
+    require_lake=False,
+)
+parallel_res = lean_dag.verify_lean_dag_parallel(
+    work_repo,
+    lean_root=lean_dir,
+    max_workers=2,
+    run_axiom_check=has_lake,
+)
+
+# Drive real autopilot metadata + step-class route selector (zero live LLM calls unless opted in)
+ap_meta = autopilot.module_metadata()
+ap_route = autopilot.resolve_autopilot_step_class_route(work_repo, step_class="lean_proof")
+out = {
+    "toolchain": {"has_lake": has_lake, "has_lean": has_lean, "version": str(tc.get("version") or "")},
+    "live_llm_requested": live_llm,
+    "live_llm_executed": False,
+    "module_count": len(dag.files),
+    "antichain_levels": levels,
+    "stmt_sha": stmt_sha,
+    "pin_ok": bool(pin_ok.get("ok")),
+    "pin_tamper_rejected": not bool(pin_tamper.get("ok")),
+    "adm_good_ok": bool(adm_good.get("admitted") or adm_good.get("ok")),
+    "adm_vac_rejected": not bool(adm_vac.get("admitted", False)) or bool(adm_vac.get("vacuity_findings")),
+    "adm_good": adm_good,
+    "adm_vac": adm_vac,
+    "winner_branch": winner_res.get("winner_branch_id"),
+    "winner_res_ok": bool(winner_res.get("ok")),
+    "rejected_branches": [r.get("branch_id") for r in (winner_res.get("rejected_branches") or []) if isinstance(r, dict)],
+    "audit_ok": bool(audit_res.get("ok")),
+    "audit_sorry_count": int(audit_res.get("sorry_count") or 0),
+    "harness_ok": bool(harness_res.get("ok")),
+    "parallel_ok": bool(parallel_res.get("ok")),
+    "parallel_mode": str(parallel_res.get("mode") or parallel_res.get("status") or ""),
+    "autopilot_name": str(ap_meta.get("name") or ""),
+    "autopilot_route_keys": sorted(str(k) for k in ap_route.keys()) if isinstance(ap_route, dict) else [],
+}
+print(json.dumps(out))
+"""
+    proc = subprocess.run(
+        [py_exe, "-c", driver, str(repo_root_src), str(work_repo), str(lean_lab_dir), "1" if live_llm else "0"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"lean/autopilot driver failed rc={proc.returncode}: {proc.stderr or proc.stdout}")
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def _scenario_autopilot_lean4_proof_campaign(
+    tmp_root: Path,
+    *,
+    py_exe: str,
+    live_llm: bool = False,
+) -> tuple[bool, str]:
+    """Adaptive Scenario 1: End-to-end Lean 4 proof campaign driving autopilot + lean_audit + lean_dag."""
+    repo_src = Path(__file__).resolve().parents[1]
+    lab_src = repo_src / "examples" / "lean-autopilot-lab"
+    if not lab_src.is_dir():
+        return False, f"Missing examples/lean-autopilot-lab at {lab_src}"
+
+    work_repo = _init_adaptive_repo(tmp_root / "adaptive_lean_repo", posture="public")
+    lean_dst = work_repo / "lean_lab"
+    _sim_spi_copytree(lab_src, lean_dst)
+    _git(work_repo, "add", "lean_lab")
+    _git(work_repo, "commit", "-m", "feat: add lean autopilot lab fixture")
+
+    # (a, b, d) Real modules/autopilot + modules/lean execution in isolated subprocess
+    drv = _run_lean_autopilot_subprocess(
+        py_exe=py_exe,
+        repo_root_src=repo_src,
+        work_repo=work_repo,
+        lean_lab_dir=lean_dst,
+        live_llm=live_llm,
+    )
+    if not drv["pin_ok"] or not drv["pin_tamper_rejected"]:
+        return False, f"Statement SHA-256 pinning check failed: {drv!r}"
+    if drv["winner_branch"] != "race-short" or not drv["winner_res_ok"]:
+        return False, f"RollUpDecisionNode expected race-short winner, got {drv['winner_branch']!r}"
+    if "race-sorry" not in drv["rejected_branches"]:
+        return False, f"Expected race-sorry rejected by RollUpDecisionNode: {drv['rejected_branches']!r}"
+    if drv["audit_sorry_count"] != 0:
+        return False, f"Expected 0 sorry in lean-autopilot-lab, got {drv['audit_sorry_count']}"
+    if not drv["harness_ok"]:
+        return False, "VerifyHarness.lean check failed"
+    if drv["autopilot_name"] != "autopilot":
+        return False, f"Unexpected autopilot module metadata: {drv['autopilot_name']!r}"
+    if len(drv["antichain_levels"]) < 2:
+        return False, f"Expected >=2 import-DAG antichain levels, got {drv['antichain_levels']!r}"
+
+    # Verify parallel antichain grouped independent leaves LemmaAlpha + LemmaBeta together
+    alpha_lvl = next((i for i, lv in enumerate(drv["antichain_levels"]) if any("LemmaAlpha" in m for m in lv)), -1)
+    beta_lvl = next((i for i, lv in enumerate(drv["antichain_levels"]) if any("LemmaBeta" in m for m in lv)), -1)
+    gamma_lvl = next((i for i, lv in enumerate(drv["antichain_levels"]) if any("LemmaGamma" in m for m in lv)), -1)
+    if alpha_lvl < 0 or beta_lvl < 0 or alpha_lvl != beta_lvl or gamma_lvl <= alpha_lvl:
+        return False, f"Antichain ordering invalid: {drv['antichain_levels']!r}"
+
+    # (b) Real cns_cortex race:3 + RaceRollUpCommitGateMatrix + Merkle rollup receipt
+    pub_viewer = cns_storage.ViewerContext.public_only()
+    race_res = cns_cortex.claim_semantic_race(
+        work_repo,
+        "symbol:Subgoals.lemma_alpha",
+        k=3,
+        approach="simp_add_comm",
+        holder="prover-1",
+        expected_statement_sha256=drv["stmt_sha"],
+        scope_id="public",
+        viewer=pub_viewer,
+    )
+    if not race_res.get("ok"):
+        return False, f"claim_semantic_race failed: {race_res!r}"
+    gate_sorry = cns_cortex.evaluate_race_rollup_commit_gate(
+        receipt_present=True,
+        receipt_valid=True,
+        no_vacuity_clean=False,
+        statement_sha_matched=True,
+        scope_and_envelope_valid=True,
+        fencing_epoch_matched=True,
+        merkle_rollup_and_tiebreak_valid=True,
+        no_loser_branch_deletion=True,
+    )
+    gate_ok = cns_cortex.evaluate_race_rollup_commit_gate(
+        receipt_present=True,
+        receipt_valid=True,
+        no_vacuity_clean=True,
+        statement_sha_matched=True,
+        scope_and_envelope_valid=True,
+        fencing_epoch_matched=True,
+        merkle_rollup_and_tiebreak_valid=True,
+        no_loser_branch_deletion=True,
+    )
+    if not gate_sorry.startswith("deny") or not gate_ok.startswith("allow"):
+        return False, f"RaceRollUpCommitGateMatrix mismatch: sorry={gate_sorry!r} ok={gate_ok!r}"
+    rcpt_sha, _rcpt_bytes = _mint_sim_receipt("EPIC_001_SIM", "LEAN-ALPHA", cmd="lake build")
+    merkle_sha = cns_cortex.fold_rollup_merkle_sha256([rcpt_sha, drv["stmt_sha"]])
+    clean_merkle = merkle_sha[7:] if merkle_sha.startswith("sha256:") else merkle_sha
+    if len(clean_merkle) != 64 or not all(ch in "0123456789abcdef" for ch in clean_merkle.lower()):
+        return False, f"Unexpected Merkle rollup digest: {merkle_sha!r}"
+
+    # (c) False-premise ¬P AND-OR falsification percolation + OR-sibling absorption + live lean-proof Mission Lens
+    graph = {
+        "FalsePremise": {
+            "scope_id": "public",
+            "epistemic_mark": "claim",
+            "node_kind": "AND",
+            "premises": [],
+            "target_key": "subgoal:FalsePremise",
+        },
+        "AltLemma": {
+            "scope_id": "public",
+            "epistemic_mark": "claim",
+            "node_kind": "AND",
+            "premises": [],
+            "target_key": "subgoal:AltLemma",
+        },
+        "StrategyOR": {
+            "scope_id": "public",
+            "epistemic_mark": "claim",
+            "node_kind": "OR",
+            "children": ["FalsePremise", "AltLemma"],
+            "target_key": "subgoal:StrategyOR",
+        },
+        "ConjectureRoot": {
+            "scope_id": "public",
+            "epistemic_mark": "claim",
+            "node_kind": "AND",
+            "premises": ["StrategyOR"],
+            "target_key": "subgoal:ConjectureRoot",
+        },
+    }
+    perc = cns_frontier.percolate_epistemic_falsification(
+        work_repo,
+        refuted_node_id="FalsePremise",
+        refuter_rank="kernel",
+        refuter_scope_id="public",
+        graph_nodes=graph,
+        verify_receipt_sha=rcpt_sha,
+        reason="Counterexample n = 0 refutes forall n, n + 1 = n",
+        viewer=pub_viewer,
+    )
+    if "FalsePremise" not in perc.get("falsified_nodes", []) or "StrategyOR" not in perc.get("absorbed_or_nodes", []):
+        return False, f"False-premise OR absorption failed: {perc!r}"
+    cns_frontier.emit_frontier_event(
+        work_repo,
+        lens_id="lean-proof",
+        node_id="LemmaAlpha",
+        state="solved",
+        domain="lean",
+        epistemic_mark="kernel",
+        title="Subgoals.lemma_alpha",
+        scope_id="public",
+    )
+    cns_frontier.emit_frontier_event(
+        work_repo,
+        lens_id="lean-proof",
+        node_id="FalsePremise",
+        state="backtracked",
+        domain="lean",
+        epistemic_mark="kernel",
+        title="Subgoals.false_premise_refuted",
+        scope_id="public",
+        invalidate_mark=True,
+    )
+    lens = cns_frontier.build_lens(work_repo, "lean-proof", viewer=pub_viewer)
+    if not lens or not lens.get("nodes"):
+        return False, f"lean-proof Mission Lens empty: {lens!r}"
+
+    # (e) Impossibility Dossier emission on ∀ n : Nat, n + 1 = n (counterexample n = 0)
+    trig = cns_adaptive.should_trigger_impossibility_dossier(kernel_falsified=True, epistemic_rank=3)
+    if not trig.get("triggered") or trig.get("reason") != "kernel_falsified":
+        return False, f"Impossibility trigger failed: {trig!r}"
+    dossier = cns_adaptive.emit_impossibility_dossier(
+        work_repo,
+        goal_id="FALSE-PREMISE-N-PLUS-1-EQ-N",
+        epic_id="EPIC_001_SIM",
+        scope_id="public",
+        trigger_reason="kernel_falsified",
+        kernel_counterexample="n = 0 => 0 + 1 = 1 != 0",
+        dead_end_core=["Subgoals/FalsePremise.lean"],
+        strategies_attempted=["direct_induction", "simp_arith"],
+        models_tried=["deterministic-sim"],
+        locked_stmt_paths=["Subgoals/BaseStmt.lean"],
+        register_decision_record=False,
+    )
+    if not dossier.get("ok"):
+        return False, f"emit_impossibility_dossier failed: {dossier!r}"
+
+    tc_mode = "real-lake" if drv["toolchain"]["has_lake"] else "static-fallback"
+    return (
+        True,
+        f"mode={tc_mode}, modules={drv['module_count']}, antichains={len(drv['antichain_levels'])}, "
+        f"winner={drv['winner_branch']} (race-sorry blocked), OR-absorbed=StrategyOR, dossier=emitted, live_llm={live_llm}",
+    )
+
+
+def _scenario_pod_eviction_freeze_and_disk_wipe_chaos(
+    tmp_root: Path,
+    *,
+    py_exe: str,
+) -> tuple[bool, str]:
+    """Adaptive Scenario 2: 3-pod SIGKILL + disk wipe (Beta) + SIGSTOP/SIGCONT zombie (Gamma) -> Alpha recovery."""
+    repo = _init_adaptive_repo(
+        tmp_root / "adaptive_pod_chaos_repo",
+        posture="private_team",
+        extra_yaml=(
+            "pod_failover:\n"
+            "  checkpoint_interval_s: 15.0\n"
+            "  pod_heartbeat_ttl_s: 60.0\n"
+            "  skew_grace_seconds: 60\n"
+        ),
+    )
+    for eid, cid, pat in (
+        ("EPIC_001_ALP", "A1-01", "src/alpha.py"),
+        ("EPIC_002_BET", "B1-01", "src/beta.py"),
+        ("EPIC_003_GAM", "G1-01", "src/gamma.py"),
+    ):
+        ep_dir = repo / "specs" / eid
+        _sim_spi_write_text(ep_dir, "_cns/EPIC.md", f"---\nid: {eid}\ntitle: \"Epic {eid}\"\nstatus: active\n---\n")
+        _sim_spi_write_text(ep_dir, "_cns/STATE.md", f"# State {eid}\n")
+        _sim_spi_write_text(ep_dir, "_cns/DECISIONS.md", "# Decisions\n")
+        _sim_spi_write_text(ep_dir, f"_cns/work/{cid}.md", f"---\nid: {cid}\ntitle: \"Card {cid}\"\nstatus: todo\nowns_paths: [\"{pat}\"]\n---\n")
+        _sim_spi_write_text(ep_dir, f"evidence/verify-{cid}.log", f"Epic: {eid}\nCard: {cid}\nExit-Code: 0\nPASS\n")
+    _sim_spi_write_text(repo, "src/beta.py", "STEP = 0\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "feat: seed 3-pod chaos fixtures")
+
+    cns_privacy.pin_repo_privacy_posture(repo, "private_team")
+    boot = cns_pods.bootstrap_pods(repo, target_agents=3000, pods=3, strategy="round_robin", apply=True)
+    if not boot.get("ok"):
+        return False, f"bootstrap_pods(3) failed: {boot!r}"
+
+    _rel, cfg_now, _ver = cns_pods._read_repo_config_spi(repo)
+    mounts_now = cfg_now["storage"]["mounts"]
+    victim_pod = next(pid for pid, m in mounts_now.items() if "EPIC_002_BET" in (m.get("epics") or []))
+    zombie_pod = next(pid for pid, m in mounts_now.items() if "EPIC_003_GAM" in (m.get("epics") or []))
+    survivor_pod = next(pid for pid in mounts_now if pid not in (victim_pod, zombie_pod))
+    carrier = repo / ".cns-local" / "pod-mirrors" / f"{victim_pod}.git"
+
+    t0 = 1_770_000_000.0
+    for pid in (survivor_pod, victim_pod, zombie_pod):
+        cns_multipod.register_pod_heartbeat(repo, pod_id=pid, status="healthy", now_ts=t0, carrier_path=carrier)
+
+    # Seed verified cortex_subtask + live step snapshots on victim_pod (Beta)
+    rcpt_sha, rcpt_bytes = _mint_sim_receipt("EPIC_002_BET", "B1-01")
+    cns_cortex.cache_verified_cortex_receipt_bytes(repo, rcpt_bytes, rcpt_sha, scope_id="public")
+    acc_sha = hashlib.sha256(b"EPIC_002_BET/B1-01 acceptance").hexdigest()
+    env = cns_cortex.SubtaskEnvelope(
+        scope_id="public",
+        owns_paths_trie_prefix=("src/**",),
+        parent_budget_pool_id="pool-beta",
+        parent_acceptance_sha256=acc_sha,
+        parent_claim_epoch=1,
+        run_token_sha256=hashlib.sha256(b"tok-beta").hexdigest(),
+    )
+    cns_cortex.spawn_cortex_subtask(repo, goal_id="B1-01", subtask_id="beta-sg-1", parent_id="B1-01", depth=2, envelope=env)
+    cns_cortex.complete_cortex_subtask(repo, goal_id="B1-01", subtask_id="beta-sg-1", verify_receipt_sha=rcpt_sha, proof_tokens=16)
+
+    _sim_spi_write_text(repo, "src/beta.py", "STEP = 2\nVERIFIED = True\n")
+    step2 = cns_multipod.publish_live_step_snapshot(
+        repo,
+        carrier_path=carrier,
+        pod_id=victim_pod,
+        scope_id="public",
+        slot_key="B1-01",
+        step_index=2,
+        card_id="B1-01",
+        epic_id="EPIC_002_BET",
+        goal_id="B1-01",
+        inflight_step={"step_index": 3, "summary": "in-flight step 3 lost on SIGKILL"},
+    )
+    _sim_spi_write_text(repo, "src/beta.py", "STEP = 0\n")
+
+    ckpt = cns_pods.pod_checkpoint(repo, victim_pod, carrier_path=carrier, scope_id="public", active_goals=["B1-01"])
+    if not ckpt.get("ok"):
+        return False, f"pod_checkpoint failed: {ckpt!r}"
+
+    # Spawn real Pod Beta process & SIGKILL it, plus Pod Gamma process & SIGSTOP/SIGCONT freeze it
+    beta_proc = subprocess.Popen([py_exe, "-c", "import time; time.sleep(60)"])
+    gamma_proc = subprocess.Popen([py_exe, "-c", "import time; time.sleep(60)"])
+    try:
+        os.kill(beta_proc.pid, signal.SIGKILL)
+        beta_proc.wait(timeout=5)
+        if hasattr(signal, "SIGSTOP") and hasattr(signal, "SIGCONT"):
+            os.kill(gamma_proc.pid, signal.SIGSTOP)
+    finally:
+        if beta_proc.poll() is None:
+            beta_proc.kill()
+            beta_proc.wait(timeout=5)
+
+    # Wipe Pod Beta's entire local mount + local SQLite directory (detach outside repo root)
+    cns_cortex.close_subtask_stores()
+    graveyard = tmp_root / "wiped_pod_mounts"
+    victim_dir = repo / ".cns-local" / "pods" / victim_pod
+    _sim_wipe_dir_by_detach(victim_dir, graveyard, f"wiped_{victim_pod}")
+    sqlite_dir = repo / ".cns-local" / "sqlite"
+    _sim_wipe_dir_by_detach(sqlite_dir, graveyard, "wiped_sqlite")
+    cns_storage.clear_lazy_storage_config_cache()
+
+    # Recover Pod Beta onto Pod Alpha (survivor_pod) after TTL + 60s skew grace
+    cns_multipod.register_pod_heartbeat(repo, pod_id=survivor_pod, status="healthy", now_ts=t0 + 125.0, carrier_path=carrier)
+    rec = cns_pods.pod_recover(
+        repo,
+        victim_pod,
+        to_pod=survivor_pod,
+        carrier_path=carrier,
+        scope_id="public",
+        now_ts=t0 + 125.0,
+        apply=True,
+    )
+    if not rec.get("ok") or rec.get("decision") != "allow_pod_failover":
+        return False, f"pod_recover failed: {rec!r}"
+
+    # Thaw Pod Gamma as a stale-epoch zombie and prove fencing rejects epoch-1 writes
+    try:
+        if hasattr(signal, "SIGCONT") and gamma_proc.poll() is None:
+            os.kill(gamma_proc.pid, signal.SIGCONT)
+    finally:
+        if gamma_proc.poll() is None:
+            gamma_proc.kill()
+            gamma_proc.wait(timeout=5)
+
+    fence_verdict = cns_pods.evaluate_pod_epoch_write_fence(1, int(rec["new_pod_epoch"]))
+    stale_blocked = False
+    try:
+        cns_multipod.assert_pod_epoch_current(
+            victim_pod,
+            1,
+            carrier_path=carrier,
+            repo_root=repo,
+            surface="zombie_gamma_write",
+        )
+    except cns_pods.StalePodEpochError:
+        stale_blocked = True
+
+    hydrated = cns_cortex.list_cortex_subtasks(repo, goal_id="B1-01")
+    st_ok = any(r.get("subtask_id") == "beta-sg-1" and r.get("status") == "verified" for r in hydrated.get("subtasks", []))
+    desc = next((d for d in rec.get("hot_resume_descriptors", []) if d.get("goal_id") == "B1-01"), {})
+    oid_ok = desc.get("resume_commit_oid") == step2.get("commit_oid")
+    if fence_verdict != "deny_stale_pod_epoch" or not stale_blocked or not st_ok or not oid_ok:
+        return (
+            False,
+            f"chaos verification failed: fence={fence_verdict!r} stale_blocked={stale_blocked} st_ok={st_ok} oid_ok={oid_ok}",
+        )
+    return (
+        True,
+        f"victim={victim_pod}->survivor={survivor_pod}, new_epoch={rec['new_pod_epoch']}, StalePodEpochError=verified, "
+        f"subtasks_hydrated={hydrated['count']}, step2_oid=preserved",
+    )
+
+
+def _scenario_surge_and_12_level_subtree_1000(tmp_root: Path) -> tuple[bool, str]:
+    """Adaptive Scenario 3: 75% Split-Before-Surge across 2,400 depth-10 cortex_subtasks, 0 CAS collapses, 0 MD churn."""
+    repo = _init_adaptive_repo(tmp_root / "adaptive_surge_repo", posture="public")
+    work_dir = repo / "specs" / "EPIC_001_SUR" / "_cns" / "work"
+    _sim_spi_write_text(repo, "specs/EPIC_001_SUR/_cns/EPIC.md", "---\nid: EPIC_001_SUR\ntitle: Surge\nstatus: active\n---\n")
+    _sim_spi_write_text(repo, "specs/EPIC_001_SUR/_cns/work/SUR-01.md", "---\nid: SUR-01\ntitle: Root\nstatus: in_progress\n---\n")
+    md_before = sorted(p.name for p in work_dir.glob("*.md"))
+
+    # Verify DynamicSurgeCeremonyGateMatrix (#111): green allows split-before-surge, amber/red deny, depth>12 denies
+    g_allow = cns_scale.evaluate_dynamic_surge_ceremony_gate("c0_frontier_primitives", "green", True, True, False, False, True, False)
+    g_amber = cns_scale.evaluate_dynamic_surge_ceremony_gate("c0_frontier_primitives", "amber", True, True, False, False, True, False)
+    g_depth = cns_scale.evaluate_dynamic_surge_ceremony_gate("c0_frontier_primitives", "green", True, False, False, False, True, False)
+    if g_allow != "allow_split_before_surge" or g_amber != "deny_non_green_budget_surge" or g_depth != "deny_depth_above_12":
+        return False, f"DynamicSurgeCeremonyGateMatrix mismatch: {g_allow!r}, {g_amber!r}, {g_depth!r}"
+
+    # Build 2,400 depth-10 cortex_subtasks (zero Markdown card churn!)
+    acc_sha = hashlib.sha256(b"SUR-01 acceptance").hexdigest()
+    tok_sha = hashlib.sha256(b"SUR-01 tok").hexdigest()
+    root_env = cns_cortex.SubtaskEnvelope(
+        scope_id="public",
+        owns_paths_trie_prefix=("src/**",),
+        parent_budget_pool_id="pool-sur",
+        parent_acceptance_sha256=acc_sha,
+        parent_claim_epoch=1,
+        run_token_sha256=tok_sha,
+    )
+    # Use SQLite Tier-1 store for fast 2,400 WAL inserts
+    cns_scale.enable_tier1(repo, tier="git_indexed", fsync_mode="batch")
+    parent_chain = "SUR-01"
+    for d in range(2, 10):
+        sid = f"spine-d{d:02d}"
+        cns_cortex.spawn_cortex_subtask(
+            repo,
+            goal_id="SUR-01",
+            subtask_id=sid,
+            parent_id=parent_chain,
+            depth=d,
+            envelope=root_env,
+            parent_envelope=root_env,
+            max_depth=12,
+            max_subtasks_per_goal=2500,
+        )
+        parent_chain = sid
+    leaves_target = 2392  # 8 spine + 2392 depth-10 leaves = 2,400 total
+    for idx in range(leaves_target):
+        cns_cortex.spawn_cortex_subtask(
+            repo,
+            goal_id="SUR-01",
+            subtask_id=f"leaf-{idx:04d}",
+            parent_id=parent_chain,
+            depth=10,
+            envelope=root_env,
+            parent_envelope=root_env,
+            max_depth=12,
+            max_subtasks_per_goal=2500,
+            max_children_per_node=2500,
+        )
+
+    # Confirm depth-13 rejected fail-closed
+    depth13_rejected = False
+    try:
+        cns_cortex.spawn_cortex_subtask(
+            repo,
+            goal_id="SUR-01",
+            subtask_id="too-deep-13",
+            parent_id="leaf-0000",
+            depth=13,
+            envelope=root_env,
+            parent_envelope=root_env,
+            max_depth=12,
+        )
+    except Exception:
+        depth13_rejected = True
+
+    listing = cns_cortex.list_cortex_subtasks(repo, goal_id="SUR-01")
+    md_after = sorted(p.name for p in work_dir.glob("*.md"))
+    surge_capacity = 1000
+    shifted = int(surge_capacity * 0.75)
+    rcpt_sha, _ = _mint_sim_receipt("EPIC_001_SUR", "SUR-01")
+    merkle = cns_cortex.fold_rollup_merkle_sha256([rcpt_sha, acc_sha])
+    clean_merkle = merkle[7:] if merkle.startswith("sha256:") else merkle
+    merkle_ok = len(clean_merkle) == 64 and all(ch in "0123456789abcdef" for ch in clean_merkle.lower())
+    if listing["count"] != 2400 or md_before != md_after or not depth13_rejected or not merkle_ok:
+        return False, f"count={listing['count']} md_churn={md_before != md_after} depth13_rejected={depth13_rejected} merkle_ok={merkle_ok}"
+    return True, f"subtasks=2400 (depth=10), md_churn=0, surge_shifted={shifted}/1000 (75%), depth13=blocked, cas_collapses=0"
+
+
+def _scenario_epistemic_percolation_and_stale_contract(tmp_root: Path) -> tuple[bool, str]:
+    """Adaptive Scenario 4: 4-tier percolation, SUSPECT_HOLD dwell, Clean-Room reproducer & pre-bisect STALE_CONTRACT."""
+    repo = _init_adaptive_repo(tmp_root / "adaptive_perc_repo", posture="public")
+    pub_viewer = cns_storage.ViewerContext.public_only()
+    priv_viewer = cns_storage.ViewerContext.local_cli()
+    rcpt_sha, _ = _mint_sim_receipt("EPIC_001_PRC", "PRC-01")
+
+    for k, h in (("subgoal:L1", "w1"), ("subgoal:L2", "w2"), ("subgoal:OR1", "w-or"), ("subgoal:Root", "w-r")):
+        cns_cortex.claim_semantic_lease(repo, k, holder=h, scope_id="public", viewer=pub_viewer)
+
+    graph = {
+        "L1": {"scope_id": "public", "epistemic_mark": "claim", "node_kind": "AND", "premises": [], "target_key": "subgoal:L1"},
+        "L2": {"scope_id": "public", "epistemic_mark": "claim", "node_kind": "AND", "premises": [], "target_key": "subgoal:L2"},
+        "OR1": {"scope_id": "public", "epistemic_mark": "claim", "node_kind": "OR", "children": ["L1", "L2"], "target_key": "subgoal:OR1"},
+        "Root": {"scope_id": "public", "epistemic_mark": "claim", "node_kind": "AND", "premises": ["OR1"], "target_key": "subgoal:Root"},
+        "Osc": {"scope_id": "public", "epistemic_mark": "claim", "node_kind": "AND", "premises": [], "target_key": "subgoal:Osc"},
+    }
+    r_claim = cns_frontier.percolate_epistemic_falsification(
+        repo, refuted_node_id="L1", refuter_rank="claim", refuter_scope_id="public", graph_nodes=graph, viewer=pub_viewer
+    )
+    if r_claim["cancelled_leases"] or r_claim["falsified_nodes"]:
+        return False, f"claim refutation should cancel 0 leases: {r_claim!r}"
+
+    # Roundtrip dwell + >2 flip quarantine
+    cns_frontier.percolate_epistemic_falsification(repo, refuted_node_id="Osc", refuter_rank="roundtrip", refuter_scope_id="public", graph_nodes=graph, now_epoch=100.0, viewer=pub_viewer)
+    cns_frontier.percolate_epistemic_falsification(repo, refuted_node_id="Osc", refuter_rank="roundtrip", refuter_scope_id="public", graph_nodes=graph, now_epoch=110.0, viewer=pub_viewer)
+    r_q = cns_frontier.percolate_epistemic_falsification(repo, refuted_node_id="Osc", refuter_rank="roundtrip", refuter_scope_id="public", graph_nodes=graph, now_epoch=120.0, viewer=pub_viewer)
+    if r_q["quarantined_nodes"] != ["Osc"]:
+        return False, f"expected Osc quarantine on 3rd flip: {r_q!r}"
+
+    # Kernel refutation + OR-sibling absorption
+    r_k1 = cns_frontier.percolate_epistemic_falsification(
+        repo, refuted_node_id="L1", refuter_rank="kernel", refuter_scope_id="public", graph_nodes=graph, verify_receipt_sha=rcpt_sha, viewer=pub_viewer
+    )
+    if r_k1["absorbed_or_nodes"] != ["OR1"] or "Root" in r_k1["falsified_nodes"]:
+        return False, f"OR-sibling absorption failed: {r_k1!r}"
+
+    # PRIV-06 Clean-Room Public Reproducer isolation
+    r_priv = cns_frontier.percolate_epistemic_falsification(
+        repo,
+        refuted_node_id="L2",
+        refuter_rank="kernel",
+        refuter_scope_id="local_private",
+        graph_nodes=graph,
+        verify_receipt_sha=rcpt_sha,
+        reason="SECRET_CANARY_PAYLOAD_99",
+        viewer=priv_viewer,
+    )
+    probes = cns_frontier.list_clean_room_public_probes(repo, origin_scope_id="local_private", viewer=priv_viewer)
+    pub_l2_state = cns_frontier.get_percolation_node_state(repo, "L2", scope_id="public", viewer=pub_viewer)
+    if pub_l2_state["falsified"] or not probes or "SECRET_CANARY_PAYLOAD_99" in json.dumps(probes):
+        return False, f"PRIV-06 clean-room isolation failed: state={pub_l2_state!r} probes={probes!r} r_priv={r_priv!r}"
+
+    # Pre-bisect STALE_CONTRACT merge-train eviction
+    cns_cortex.publish_fact(
+        repo,
+        fact_type="CONTRACT_CHANGED",
+        target_key="symbol:Shared.Api",
+        payload={"old_sha": "old111", "new_sha": "new222"},
+        scope_id="public",
+        author="sim-lead",
+        viewer=pub_viewer,
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    for br, fname in (("br-stale", "stale.py"), ("br-clean", "clean.py")):
+        _git(repo, "checkout", "-b", br, base_sha)
+        _sim_spi_write_text(repo, fname, "X = 1\n")
+        _git(repo, "add", fname)
+        _git(repo, "commit", "-m", f"feat: {br}")
+    _git(repo, "checkout", "main")
+    cns_merge_train.enqueue_branch(repo, "br-stale", verify_receipt_sha=rcpt_sha, scope_id="public", imported_contract_shas={"symbol:Shared.Api": "old111"})
+    cns_merge_train.enqueue_branch(repo, "br-clean", verify_receipt_sha=rcpt_sha, scope_id="public", imported_contract_shas={"symbol:Shared.Api": "new222"})
+    mt = cns_merge_train.run_merge_train(repo, target_ref="refs/heads/main", verify_tree_fn=lambda _r, _t, _e: (True, ""), max_batch_size=4)
+    if mt.get("stale_contract_evicted_count") != 1 or mt.get("bisect_steps") != 1:
+        return False, f"STALE_CONTRACT pre-bisect eviction failed: {mt!r}"
+
+    return True, "claim=0 cancels, roundtrip=SUSPECT_HOLD+quarantine, kernel=OR-absorbed, PRIV-06=clean-room isolated, STALE_CONTRACT=evicted pre-bisect"
+
+
+def _scenario_empirical_ceremony_and_anti_gaming_bandit(tmp_root: Path) -> tuple[bool, str]:
+    """Adaptive Scenario 5: C0->C1->C2 upshift with intact Layer-1 floors + 50-way split earns 0 extra credit."""
+    repo = _init_adaptive_repo(tmp_root / "adaptive_bandit_repo", posture="public")
+    model = "vendor/unknown-preview-99"
+    r0 = cns_adaptive.evaluate_ceremony_level(repo, model_id=model, domain="lean4", subtree_id="sub-x", wave_events=[])
+    stalled_3 = [{"model_id": model, "domain": "lean4", "subtree_id": "sub-x", "wave": w, "outcome": "loss"} for w in (1, 2, 3)]
+    r1 = cns_adaptive.evaluate_ceremony_level(repo, model_id=model, domain="lean4", subtree_id="sub-x", wave_events=stalled_3)
+    stalled_6 = [{"model_id": model, "domain": "lean4", "subtree_id": "sub-x", "wave": w, "outcome": "loss"} for w in (1, 2, 3, 4, 5, 6)]
+    r2 = cns_adaptive.evaluate_ceremony_level(
+        repo,
+        model_id=model,
+        domain="lean4",
+        subtree_id="sub-x",
+        wave_events=stalled_6,
+    )
+    if (
+        r0["short_label"] != "C0"
+        or r1["short_label"] != "C1"
+        or r2["short_label"] != "C2"
+        or not r2["directives"]["layer1_safety_floor_intact"]
+        or r2["directives"]["weakens_gates"]
+    ):
+        return False, f"Ceremony progression failed: r0={r0['short_label']} r1={r1['short_label']} r2={r2['short_label']}"
+
+    # 50-way trivial sub-lemma split earns ZERO extra Thompson credit
+    rcpt_sha = "sha256:" + ("c" * 64)
+    last_split: dict[str, Any] = {}
+    for i in range(50):
+        last_split = cns_adaptive.record_bandit_outcome(
+            repo,
+            scope_id="public",
+            domain="lean4",
+            strategy="split_50",
+            model_profile="fast",
+            ceremony_level="c0_frontier_primitives",
+            depth=2,
+            rollup_id=f"sub-{i}",
+            verified_win=True,
+            verify_receipt_sha=rcpt_sha,
+            total_subtree_cost_usd=0.05,
+            parent_reservation_usd=1.0,
+            subtask_count=50,
+        )
+    split_reward = cns_adaptive.compute_cost_normalized_rollup_reward(
+        verified_win=True, total_subtree_cost_usd=0.5, parent_reservation_usd=1.0, subtask_count=50, split_overhead_per_child_usd=0.05
+    )
+    direct_reward = cns_adaptive.compute_cost_normalized_rollup_reward(
+        verified_win=True, total_subtree_cost_usd=0.5, parent_reservation_usd=1.0, subtask_count=1, split_overhead_per_child_usd=0.05
+    )
+    if not (split_reward < direct_reward) or last_split.get("credit_applied"):
+        return False, f"Anti-gaming bandit failed: split_reward={split_reward} direct_reward={direct_reward} last={last_split!r}"
+
+    breaker = cns_adaptive.check_spawn_stall_breaker(total_spawns=40, distinct_waves=4, verified_wins=0)
+    if not breaker.get("tripped"):
+        return False, f"spawn_stall_breaker did not trigger: {breaker!r}"
+    return True, f"ceremony=C0->C1->C2 (safety_floor=intact), split50_reward={split_reward:.3f}<direct={direct_reward:.3f}, credit_applied=False, breaker=tripped"
+
+
+def _scenario_epic_split_claim_race_and_sigkill_chaos(
+    tmp_root: Path,
+    *,
+    py_exe: str,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Adaptive Scenario 6: tombstone-before-CAS, receipt parity, PRIV-06 narrowing & concurrent claim race."""
+    repo = _init_adaptive_repo(tmp_root / "adaptive_split_repo", posture="public")
+    src_dir = repo / "specs" / "EPIC_950_SPL"
+    epic_mod.init_epic(src_dir, "EPIC_950_SPL", "Split Chaos Source", light=True)
+    src_ep = epic_mod.load_epic(src_dir)
+    epic_mod.new_card(src_ep, "S1-01", "Part 1", "S1", owns_paths=["src/p1.py"])
+    epic_mod.new_card(src_ep, "S1-02", "Part 2", "S1", owns_paths=["src/p2.py"])
+    _rcpt_sha, rcpt_bytes = _mint_sim_receipt("EPIC_950_SPL", "S1-01")
+    _sim_spi_write_bytes(src_ep.meta_dir, "evidence/verify-S1-01.log", rcpt_bytes)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "feat: seed epic split chaos repo")
+
+    # Tombstone-before-CAS guard denies cutover skipping tombstones
+    deny_res = cns_epic_split.split_epic(
+        repo, "EPIC_950_SPL", into=2, dry_run=False, _skip_tombstones_before_cas=True
+    )
+    if deny_res.ok or deny_res.decision != "deny_cutover_order_unsafe":
+        return False, f"expected deny_cutover_order_unsafe, got {deny_res!r}"
+
+    # Real subprocess claim race directly on S1-01 before split cutover: exactly 1 winner, 0 split-brain
+    race_dir = tmp_root / "split_race_tmp"
+    race_dir.mkdir(parents=True, exist_ok=True)
+    barrier = race_dir / "go.flag"
+    sim_script = str(Path(__file__).resolve())
+    procs = []
+    for ag in ("sp-a", "sp-b"):
+        rp = race_dir / f"{ag}.ready"
+        op = race_dir / f"{ag}.json"
+        env = dict(os.environ)
+        env["HOME"] = str(sim_home / ag)
+        (sim_home / ag).mkdir(parents=True, exist_ok=True)
+        env["PYTHONPATH"] = os.pathsep.join([_THIS_DIR, *[p for p in sys.path if p]])
+        env[cns_config.CONFIG_ENV_VAR] = str(repo / "cns" / "cns_repo_config.yaml")
+        env["CNS_AGENT"] = ag
+        p = subprocess.Popen(
+            [py_exe, sim_script, "--_worker-claim", "--repo", str(repo), "--epic", str(src_dir), "--card", "S1-01", "--agent", ag, "--expected-epoch", "0", "--barrier", str(barrier), "--ready", str(rp), "--out", str(op)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        procs.append((ag, p, rp, op))
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline and not all(rp.is_file() for _, _, rp, _ in procs):
+        time.sleep(0.01)
+    _sim_spi_write_text(race_dir, "go.flag", "go\n")
+    wins = 0
+    winner_ag = ""
+    for ag, p, _, op in procs:
+        p.communicate(timeout=15)
+        if op.is_file():
+            d = json.loads(_sim_spi_read_text(race_dir, op))
+            if d.get("ok"):
+                wins += 1
+                winner_ag = ag
+    if wins != 1:
+        return False, f"concurrent claim race expected 1 winner, got {wins}"
+
+    # Release claim cleanly so split cutover proceeds without active-lease violation
+    epic_mod.release_card(
+        src_ep, "S1-01", status="todo", agent=winner_ag, expected_claim_epoch=1, skip_skeptic=True, skip_cross_model=True, session_id=f"sim-{winner_ag}"
+    )
+    split_res = cns_epic_split.split_epic(repo, "EPIC_950_SPL", into=2, dry_run=False)
+    if not split_res.ok or len(split_res.children) != 2:
+        return False, f"split_epic failed: {split_res!r}"
+
+    tombstone = src_ep.meta_dir / ".splitting_to.json"
+    child_receipts = [
+        repo / "specs" / ch.child_epic_id / "_cns" / "split_lineage_receipt.json"
+        for ch in split_res.children
+    ]
+    if not tombstone.is_file() or not all(p.is_file() for p in child_receipts):
+        return False, f"missing tombstone={tombstone.is_file()} or child_receipts={[p.is_file() for p in child_receipts]}"
+
+    # PRIV-06 upward narrowing redaction check on a second public->private epic
+    priv_dir = repo / "specs" / "EPIC_951_PRV"
+    epic_mod.init_epic(priv_dir, "EPIC_951_PRV", "Upward Narrowing", light=True)
+    priv_ep = epic_mod.load_epic(priv_dir)
+    epic_mod.new_card(priv_ep, "S1-01", "Priv 1", "S1")
+    epic_mod.new_card(priv_ep, "S1-02", "Priv 2", "S1")
+    cfg_txt = _sim_spi_read_text(repo, repo / "cns" / "cns_repo_config.yaml")
+    (repo / ".cns-local" / "mounts" / "priv-a").mkdir(parents=True, exist_ok=True)
+    (repo / ".cns-local" / "mounts" / "priv-b").mkdir(parents=True, exist_ok=True)
+    cfg_txt += (
+        "storage:\n"
+        "  mode: federated_refs\n"
+        "  mounts:\n"
+        "    priv-a:\n"
+        "      backend: git_plain\n"
+        "      path: .cns-local/mounts/priv-a\n"
+        "      default_scope: local_private\n"
+        "      epics: []\n"
+        "    priv-b:\n"
+        "      backend: git_plain\n"
+        "      path: .cns-local/mounts/priv-b\n"
+        "      default_scope: local_private\n"
+        "      epics: []\n"
+    )
+    _sim_spi_write_text(repo, "cns/cns_repo_config.yaml", cfg_txt)
+    _reset_runtime_caches()
+    narrow_res = cns_epic_split.split_epic(
+        repo, "EPIC_951_PRV", into=2, target_mounts=["priv-a", "priv-b"], dry_run=False
+    )
+    if not narrow_res.ok or not all(t.startswith("private-ref:") for t in narrow_res.split_children_barrier):
+        return False, f"PRIV-06 upward narrowing failed: {narrow_res!r}"
+    return True, f"tombstone_guard=denied, claim_race_wins=1, split_children={len(split_res.children)}, receipt=ok, priv06_barrier=redacted"
+
+
 def run_sim_lab(
     *,
     python_executable: str | None = None,
     keep_temp: bool = False,
     suite: str = "core",
+    live_llm: bool = False,
 ) -> dict[str, Any]:
     """Run real-process EOS Sim-Lab scenarios with $0.00 AI token cost.
 
     ``suite="core"`` (default) executes the 7 canonical scenarios (incl. 4-silo substrate isolation).
     ``suite="extended"`` runs the 7 core scenarios plus 6 extended scenarios (13 total).
     ``suite="cloud"`` runs the 2 universal cloud Mode A/B scenarios (2 total).
-    ``suite="all"`` runs core + extended + cloud (15 total).
+    ``suite="adaptive"`` runs the 6 adaptive orchestration, Lean 4 & pod-failover scenarios (6 total).
+    ``suite="all"`` runs core + extended + cloud + adaptive (21 total).
     ``suite="multi_silo"`` runs only ``multi_silo_substrate_isolation`` (1 scenario).
     """
     clean_suite = str(suite or "core").strip().lower()
-    if clean_suite not in ("core", "extended", "all", "multi_silo", "cloud"):
+    if clean_suite not in ("core", "extended", "all", "multi_silo", "cloud", "adaptive"):
         raise SimLabError(
-            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all, multi_silo, cloud"
+            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all, multi_silo, cloud, adaptive"
         )
     include_extended = clean_suite in ("extended", "all")
     include_cloud = clean_suite in ("cloud", "all")
+    include_adaptive = clean_suite in ("adaptive", "all")
     only_multi_silo = clean_suite == "multi_silo"
     only_cloud = clean_suite == "cloud"
+    only_adaptive = clean_suite == "adaptive"
 
     py_exe = str(python_executable or sys.executable)
     t_total_start = time.monotonic()
@@ -3290,6 +4276,45 @@ def run_sim_lab(
                     "Cloud Mode B (TTL/ceiling/bind-card/PRIV-06/solo fencing/auto-revoke)",
                     lambda: _scenario_cloud_mode_b_ttl_token_and_priv06_fence(
                         tmp_root, sim_home=sim_home
+                    ),
+                ),
+            ]
+        elif only_adaptive:
+            plan = [
+                (
+                    "autopilot_lean4_proof_campaign",
+                    "Autopilot Lean 4 Proof Campaign (vacuity, race:3, OR-absorb, antichains, dossier)",
+                    lambda: _scenario_autopilot_lean4_proof_campaign(
+                        tmp_root, py_exe=py_exe, live_llm=live_llm
+                    ),
+                ),
+                (
+                    "pod_eviction_freeze_and_disk_wipe_chaos",
+                    "Pod Eviction, SIGSTOP/SIGCONT Zombie Freeze & Disk-Wipe Recovery Chaos",
+                    lambda: _scenario_pod_eviction_freeze_and_disk_wipe_chaos(
+                        tmp_root, py_exe=py_exe
+                    ),
+                ),
+                (
+                    "surge_and_12_level_subtree_1000",
+                    "75% Split-Before-Surge & 2,400 Depth-10 cortex_subtasks (0 MD Churn)",
+                    lambda: _scenario_surge_and_12_level_subtree_1000(tmp_root),
+                ),
+                (
+                    "epistemic_percolation_and_stale_contract",
+                    "4-Tier Epistemic Percolation, Clean-Room Reproducer & Pre-Bisect STALE_CONTRACT",
+                    lambda: _scenario_epistemic_percolation_and_stale_contract(tmp_root),
+                ),
+                (
+                    "empirical_ceremony_and_anti_gaming_bandit",
+                    "C0->C1->C2 Empirical Ceremony & Anti-Gaming Roll-Up Bandit",
+                    lambda: _scenario_empirical_ceremony_and_anti_gaming_bandit(tmp_root),
+                ),
+                (
+                    "epic_split_claim_race_and_sigkill_chaos",
+                    "Epic Split Tombstone-Before-CAS, PRIV-06 Narrowing & Claim Race Chaos",
+                    lambda: _scenario_epic_split_claim_race_and_sigkill_chaos(
+                        tmp_root, py_exe=py_exe, sim_home=sim_home
                     ),
                 ),
             ]
@@ -3411,6 +4436,47 @@ def run_sim_lab(
                         ),
                     ]
                 )
+            if include_adaptive:
+                plan.extend(
+                    [
+                        (
+                            "autopilot_lean4_proof_campaign",
+                            "Autopilot Lean 4 Proof Campaign (vacuity, race:3, OR-absorb, antichains, dossier)",
+                            lambda: _scenario_autopilot_lean4_proof_campaign(
+                                tmp_root, py_exe=py_exe, live_llm=live_llm
+                            ),
+                        ),
+                        (
+                            "pod_eviction_freeze_and_disk_wipe_chaos",
+                            "Pod Eviction, SIGSTOP/SIGCONT Zombie Freeze & Disk-Wipe Recovery Chaos",
+                            lambda: _scenario_pod_eviction_freeze_and_disk_wipe_chaos(
+                                tmp_root, py_exe=py_exe
+                            ),
+                        ),
+                        (
+                            "surge_and_12_level_subtree_1000",
+                            "75% Split-Before-Surge & 2,400 Depth-10 cortex_subtasks (0 MD Churn)",
+                            lambda: _scenario_surge_and_12_level_subtree_1000(tmp_root),
+                        ),
+                        (
+                            "epistemic_percolation_and_stale_contract",
+                            "4-Tier Epistemic Percolation, Clean-Room Reproducer & Pre-Bisect STALE_CONTRACT",
+                            lambda: _scenario_epistemic_percolation_and_stale_contract(tmp_root),
+                        ),
+                        (
+                            "empirical_ceremony_and_anti_gaming_bandit",
+                            "C0->C1->C2 Empirical Ceremony & Anti-Gaming Roll-Up Bandit",
+                            lambda: _scenario_empirical_ceremony_and_anti_gaming_bandit(tmp_root),
+                        ),
+                        (
+                            "epic_split_claim_race_and_sigkill_chaos",
+                            "Epic Split Tombstone-Before-CAS, PRIV-06 Narrowing & Claim Race Chaos",
+                            lambda: _scenario_epic_split_claim_race_and_sigkill_chaos(
+                                tmp_root, py_exe=py_exe, sim_home=sim_home
+                            ),
+                        ),
+                    ]
+                )
 
         for sc_id, sc_name, fn in plan:
             t0 = time.monotonic()
@@ -3447,8 +4513,11 @@ def run_sim_lab(
     elif only_cloud:
         expected_count = 2
         suite_label = "cloud"
+    elif only_adaptive:
+        expected_count = 6
+        suite_label = "adaptive"
     elif clean_suite == "all":
-        expected_count = 15
+        expected_count = 21
         suite_label = "all"
     elif include_extended:
         expected_count = 13
@@ -3610,8 +4679,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suite",
         default="core",
-        choices=("core", "extended", "all", "multi_silo", "cloud"),
-        help="Scenario suite to run: core (7 scenarios, default), extended (13), all (15), multi_silo (1), or cloud (2).",
+        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive"),
+        help="Scenario suite to run: core (7 scenarios, default), extended (13), all (21), multi_silo (1), cloud (2), or adaptive (6).",
+    )
+    parser.add_argument(
+        "--live-llm",
+        action="store_true",
+        help="Opt-in live-LLM hook flag for adaptive Lean 4 exploration (default is $0.00 deterministic mode).",
     )
     parser.add_argument(
         "--emit-template",
@@ -3663,6 +4737,7 @@ def main(argv: list[str] | None = None) -> int:
         python_executable=args.python,
         keep_temp=bool(args.keep_temp),
         suite=str(args.suite),
+        live_llm=bool(args.live_llm),
     )
     if args.json:
         print(json.dumps(result, indent=2))

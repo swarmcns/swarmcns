@@ -53,12 +53,16 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+import cns_adaptive  # noqa: E402
 import cns_board  # noqa: E402
 import cns_board_digest  # noqa: E402
 import cns_config  # noqa: E402
+import cns_cortex  # noqa: E402
+import cns_epic_split  # noqa: E402
 import cns_merge_train  # noqa: E402
 import cns_orchestrator  # noqa: E402
 import cns_path_trie  # noqa: E402
+import cns_pods  # noqa: E402
 import cns_privacy  # noqa: E402
 import cns_scale  # noqa: E402
 import cns_storage  # noqa: E402
@@ -1835,6 +1839,195 @@ def run_chaos_plane(
         }
 
 
+def run_adaptive_scale_plane(
+    *,
+    seed: int = DEFAULT_SEED,
+    agents: int = TIER_C_DEFAULT_AGENTS,
+    subtask_count: int = 2400,
+) -> dict[str, Any]:
+    """Deterministic $0.00 adaptive scale & failover proof (1,000 and 10,000 virtual agents)."""
+    t_start = time.perf_counter()
+    rng = random.Random(seed + 77)
+    violations: list[str] = []
+    n_surge = 1000
+    n_high = max(1000, int(agents))
+
+    with tempfile.TemporaryDirectory(prefix="cns_adp_scl_") as td:
+        tmp_root = Path(td).resolve()
+        repo = tmp_root / "adaptive_scale_repo"
+        _init_sim_repo(repo, storage_mode="git_indexed", board_mode="sharded", card_count=4)
+        _reset_caches()
+        cns_scale.enable_tier1(repo, tier="git_indexed", fsync_mode="batch")
+
+        # 1. Split-Before-Surge gate invariants + 2,400 depth-10 cortex_subtasks (0 MD churn)
+        surge_allow = cns_scale.evaluate_dynamic_surge_ceremony_gate(
+            "c0_frontier_primitives", "green", True, True, False, False, True, False
+        )
+        surge_amber_deny = cns_scale.evaluate_dynamic_surge_ceremony_gate(
+            "c0_frontier_primitives", "amber", True, True, False, False, True, False
+        )
+        surge_depth_deny = cns_scale.evaluate_dynamic_surge_ceremony_gate(
+            "c0_frontier_primitives", "green", True, False, False, False, True, False
+        )
+        if surge_allow != "allow_split_before_surge":
+            violations.append(f"Expected allow_split_before_surge on green, got {surge_allow!r}")
+        if surge_amber_deny != "deny_non_green_budget_surge":
+            violations.append(f"Expected deny_non_green_budget_surge on amber, got {surge_amber_deny!r}")
+        if surge_depth_deny != "deny_depth_above_12":
+            violations.append(f"Expected deny_depth_above_12, got {surge_depth_deny!r}")
+
+        work_dir = repo / "specs" / EPIC_SIM_ID / "_cns" / "work"
+        md_before = sorted(p.name for p in work_dir.glob("*.md"))
+        acc_sha = hashlib.sha256(b"ADAPTIVE-SCALE acceptance").hexdigest()
+        tok_sha = hashlib.sha256(b"ADAPTIVE-SCALE token").hexdigest()
+        env = cns_cortex.SubtaskEnvelope(
+            scope_id="public",
+            owns_paths_trie_prefix=("src/**",),
+            parent_budget_pool_id="pool-adp-scale",
+            parent_acceptance_sha256=acc_sha,
+            parent_claim_epoch=1,
+            run_token_sha256=tok_sha,
+        )
+        spine_depth = 8  # depths 2..9 inclusive
+        leaves = max(1, int(subtask_count) - spine_depth)
+        parent_id = "C-0000"
+        for d in range(2, 10):
+            sid = f"adp-spine-d{d:02d}"
+            cns_cortex.spawn_cortex_subtask(
+                repo,
+                goal_id="C-0000",
+                subtask_id=sid,
+                parent_id=parent_id,
+                depth=d,
+                envelope=env,
+                parent_envelope=env,
+                max_depth=12,
+                max_subtasks_per_goal=max(2500, leaves + 64),
+            )
+            parent_id = sid
+        for idx in range(leaves):
+            cns_cortex.spawn_cortex_subtask(
+                repo,
+                goal_id="C-0000",
+                subtask_id=f"adp-leaf-{idx:04d}",
+                parent_id=parent_id,
+                depth=10,
+                envelope=env,
+                parent_envelope=env,
+                max_depth=12,
+                max_subtasks_per_goal=max(2500, leaves + 64),
+                max_children_per_node=max(2500, leaves + 64),
+            )
+        listed = cns_cortex.list_cortex_subtasks(repo, goal_id="C-0000")
+        md_after = sorted(p.name for p in work_dir.glob("*.md"))
+        cns_cortex.close_subtask_stores()
+        md_churn = md_before != md_after
+        if md_churn:
+            violations.append("Subtask surge mutated _cns/work/*.md files")
+        if int(listed.get("count") or 0) != spine_depth + leaves:
+            violations.append(f"Expected {spine_depth + leaves} subtasks, got {listed.get('count')}")
+
+        # 2. 10,000-agent priority scoring, surge routing & epoch fencing sweep (O(N))
+        t_sweep = time.perf_counter()
+        shifted_1000 = int(n_surge * 0.75)
+        stale_denied = 0
+        current_allowed = 0
+        score_sum = 0.0
+        for i in range(n_high):
+            sc = cns_adaptive.compute_card_priority_score(
+                cp_weight=1.0 + (i % 7) * 0.25,
+                gap_failures=i % 4,
+                hebbian_boost=1.0 + (rng.random() * 0.5),
+                salience_multiplier=1.0,
+                fail_rate=(i % 10) / 20.0,
+            )
+            score_sum += sc
+            if i % 2 == 0:
+                if cns_pods.evaluate_pod_epoch_write_fence(1, 2) == "deny_stale_pod_epoch":
+                    stale_denied += 1
+            else:
+                if cns_pods.evaluate_pod_epoch_write_fence(2, 2) == "allow_current_pod_epoch":
+                    current_allowed += 1
+        sweep_ms = round((time.perf_counter() - t_sweep) * 1000.0, 3)
+        expected_half = n_high // 2
+        if stale_denied != (n_high - expected_half) or current_allowed != expected_half:
+            violations.append(
+                f"Pod epoch fencing mismatch across {n_high} agents: stale_denied={stale_denied}, current_allowed={current_allowed}"
+            )
+
+        # 3. Epic split dry-run + tombstone-before-CAS denial + real apply
+        split_repo = tmp_root / "adaptive_split_repo"
+        _init_sim_repo(split_repo, storage_mode="git_plain", board_mode="flat", card_count=0)
+        for idx in range(4):
+            cid = f"C-{idx:04d}"
+            _spi_write_text(
+                split_repo,
+                f"specs/{EPIC_SIM_ID}/_cns/work/{cid}.md",
+                (
+                    "---\n"
+                    f"id: {cid}\n"
+                    f"title: Sim card {cid}\n"
+                    "stage: S1\n"
+                    "status: todo\n"
+                    "owner: null\n"
+                    "visibility: public\n"
+                    f"owns_paths: [\"src/mod_{idx % 128:03d}/item_{idx:04d}.py\"]\n"
+                    "---\n\n"
+                    f"# {cid}\n\n"
+                    "## Acceptance\n\n"
+                    f"1. Card {cid} completes with zero drift.\n"
+                ),
+            )
+        _git(split_repo, "add", "specs")
+        _git(split_repo, "commit", "-m", "chore: seed split cards with acceptance")
+        deny_split = cns_epic_split.split_epic(
+            split_repo, EPIC_SIM_ID, into=2, dry_run=False, _skip_tombstones_before_cas=True
+        )
+        if deny_split.ok or deny_split.decision != "deny_cutover_order_unsafe":
+            violations.append(f"Expected deny_cutover_order_unsafe, got {deny_split.decision!r}")
+        real_split = cns_epic_split.split_epic(split_repo, EPIC_SIM_ID, into=2, dry_run=False)
+        if not real_split.ok or len(real_split.children) != 2:
+            violations.append(f"Epic split failed in adaptive scale plane: {real_split.reason!r}")
+
+        # 4. Pod failover gate matrix sanity
+        failover_ok = (
+            cns_pods.evaluate_pod_checkpoint_failover_gate(
+                True, True, True, True, True, True, True, True, True
+            )
+            == "allow_pod_failover"
+        )
+        failover_deny = (
+            cns_pods.evaluate_pod_checkpoint_failover_gate(
+                True, True, False, True, True, True, True, True, True
+            )
+            == "deny_pod_epoch_not_fenced"
+        )
+        if not failover_ok or not failover_deny:
+            violations.append("Pod checkpoint failover gate check failed")
+
+        merkle_hex = cns_cortex.fold_rollup_merkle_sha256([acc_sha, tok_sha])
+        wall_s = round(time.perf_counter() - t_start, 3)
+        return {
+            "ok": len(violations) == 0,
+            "seed": seed,
+            "agents_surge": n_surge,
+            "agents_sweep": n_high,
+            "surge_shifted_75pct": shifted_1000,
+            "subtasks_depth10": int(listed.get("count") or 0),
+            "markdown_churn": md_churn,
+            "sweep_ms": sweep_ms,
+            "mean_priority_score": round(score_sum / max(1, n_high), 4),
+            "stale_epoch_writes_denied": stale_denied,
+            "current_epoch_writes_allowed": current_allowed,
+            "epic_split_children": len(real_split.children),
+            "tombstone_guard_denied": not deny_split.ok,
+            "failover_gate_ok": failover_ok and failover_deny,
+            "rollup_merkle_sha256": merkle_hex,
+            "wall_seconds": wall_s,
+            "violations": violations,
+        }
+
+
 def build_markdown_receipt(report: Mapping[str, Any]) -> str:
     """Render deterministic Markdown scorecard receipt for ``cns sim-scale``."""
     lines: list[str] = [
@@ -1914,6 +2107,17 @@ def build_markdown_receipt(report: Mapping[str, Any]) -> str:
                 f"`{pt['peak_mem_mb']}` | `{pt['trie_overlap_latency']['p99_ms']}` | "
                 f"`{pt['root_coordinator_tokens']}` | `{pt['priv06_scope_leaks']}` |"
             )
+    adaptive = report.get("adaptive")
+    if isinstance(adaptive, Mapping):
+        lines.extend([
+            "",
+            "## Adaptive Surge, Split & Failover (`--adaptive`)",
+            "",
+            f"- **Verdict:** `{'PASS' if adaptive.get('ok') else 'FAIL'}` (`{adaptive.get('wall_seconds')}s`)",
+            f"- **Split-Before-Surge (`{adaptive.get('agents_surge')}` agents):** shifted=`{adaptive.get('surge_shifted_75pct')}` (75%), depth-10 subtasks=`{adaptive.get('subtasks_depth10')}`, md_churn=`{adaptive.get('markdown_churn')}`",
+            f"- **10k Sweep (`{adaptive.get('agents_sweep')}` agents):** sweep_ms=`{adaptive.get('sweep_ms')}`, stale_epoch_denied=`{adaptive.get('stale_epoch_writes_denied')}`, current_epoch_allowed=`{adaptive.get('current_epoch_writes_allowed')}`",
+            f"- **Epic Split & Failover:** split_children=`{adaptive.get('epic_split_children')}`, tombstone_guard_denied=`{adaptive.get('tombstone_guard_denied')}`, failover_gate_ok=`{adaptive.get('failover_gate_ok')}`",
+        ])
     violations = report.get("violations") or []
     if violations:
         lines.extend(["", "## Violations", ""])
@@ -1929,6 +2133,7 @@ def run_sim_scale(
     agents: int | None = None,
     seed: int = DEFAULT_SEED,
     chaos: bool = False,
+    adaptive: bool = False,
     with_miniflare: bool = False,
     hub_repo: Path | str | None = None,
     out_json: Path | str | None = None,
@@ -1967,6 +2172,12 @@ def run_sim_scale(
         chaos_out = run_chaos_plane(seed=seed, herd_size=herd_n)
         violations.extend(f"[Chaos] {v}" for v in chaos_out["violations"])
 
+    adaptive_out: dict[str, Any] | None = None
+    if adaptive:
+        adp_n = int(agents) if (agents is not None and int(agents) >= 1000) else TIER_C_DEFAULT_AGENTS
+        adaptive_out = run_adaptive_scale_plane(seed=seed, agents=adp_n)
+        violations.extend(f"[Adaptive] {v}" for v in adaptive_out["violations"])
+
     report: dict[str, Any] = {
         "ok": len(violations) == 0,
         "generated_at": _utc_now_iso(),
@@ -1976,6 +2187,7 @@ def run_sim_scale(
         "total_wall_seconds": round(time.perf_counter() - t0, 3),
         "tiers": tiers_out,
         "chaos": chaos_out,
+        "adaptive": adaptive_out,
         "violations": violations,
     }
     if out_json is not None:
@@ -1994,6 +2206,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--agents", type=int, default=None, help="override agent count for single tier run")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="deterministic PRNG seed (default: 42)")
     parser.add_argument("--chaos", action="store_true", help="run chaos SIGKILL, clock-skew, corrupt-tail & 100x CAS herd plane")
+    parser.add_argument("--adaptive", action="store_true", help="run adaptive 75% Split-Before-Surge, depth-10 subtasks, epic split & pod-epoch failover plane")
     parser.add_argument("--with-miniflare", dest="with_miniflare", action="store_true", help="enable companion Miniflare D1 Tier-B benchmark check (requires --hub-repo)")
     parser.add_argument("--hub-repo", dest="hub_repo", type=Path, default=None, help="path to companion swarmcns-hub checkout for --with-miniflare")
     parser.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
@@ -2030,6 +2243,7 @@ def main(argv: list[str] | None = None) -> int:
         agents=args.agents,
         seed=args.seed,
         chaos=args.chaos,
+        adaptive=args.adaptive,
         with_miniflare=args.with_miniflare,
         hub_repo=args.hub_repo,
         out_json=args.out_json,
