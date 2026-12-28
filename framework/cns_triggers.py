@@ -530,10 +530,24 @@ def _discover_epic_dirs(
     _walk(root_res, allow_eos_local=False)
 
     priv_root = str(policy.get("private_storage_root") or cns_privacy.DEFAULT_PRIVATE_STORAGE_ROOT)
-    for rel_extra in (".cns-local/streams", ".eos-local/streams", priv_root):
+    for rel_extra in (".cns-local/streams", ".eos-local/streams", ".cns-local/pods", ".eos-local/pods", priv_root):
         raw_extra = root_res / rel_extra
         if not raw_extra.is_symlink() and raw_extra.is_dir():
             _walk(raw_extra, allow_eos_local=True)
+
+    try:
+        rcfg = cns_config.load_repo_config(repo_root=root_res)
+        scfg = rcfg.get("storage") if isinstance(rcfg.get("storage"), dict) else {}
+        mcfg = scfg.get("mounts") if isinstance(scfg.get("mounts"), dict) else {}
+        for mspec in mcfg.values():
+            if isinstance(mspec, dict) and isinstance(mspec.get("path"), str):
+                mp_rel = mspec["path"].strip().replace("\\", "/").strip("/")
+                if mp_rel and not mp_rel.startswith("/") and ".." not in Path(mp_rel).parts:
+                    raw_mp = root_res / mp_rel
+                    if not raw_mp.is_symlink() and raw_mp.is_dir():
+                        _walk(raw_mp, allow_eos_local=True)
+    except Exception:  # noqa: BLE001
+        pass
 
     for stream in configured_streams:
         for rel_p in cns_privacy._stream_paths(stream, root_res):
@@ -593,6 +607,44 @@ def _read_epic_cards(
     return cards
 
 
+class _EpicStatusesEntry(dict):
+    """`{card_id: status}` mapping carrying optional `split_children` barrier and `moved_to` metadata."""
+
+    def __init__(
+        self,
+        statuses: dict[str, str] | None = None,
+        *,
+        split_children: tuple[str, ...] = (),
+        moved_to: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(statuses or {})
+        self.split_children: tuple[str, ...] = tuple(split_children)
+        self.moved_to: dict[str, str] = dict(moved_to or {})
+
+
+def _read_epic_split_children(
+    ep_dir: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+    repo_root: Path | None = None,
+) -> tuple[str, ...]:
+    ep_md = cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md"
+    if not ep_md.is_file() or ep_md.is_symlink():
+        return ()
+    fm = _split_front_matter(ep_md, store=store, viewer=viewer, repo_root=repo_root)
+    raw_sc = fm.get("split_children")
+    if not isinstance(raw_sc, list):
+        return ()
+    return tuple(str(x).strip() for x in raw_sc if isinstance(x, str) and str(x).strip())
+
+
+def _is_relocated_tombstone_dir(ep_dir: Path) -> bool:
+    meta_dir = cns_config.resolve_epic_meta_dir(ep_dir)
+    tomb = meta_dir / "relocated_to.json"
+    return tomb.is_file() and not tomb.is_symlink()
+
+
 def _scan_non_posix_epics(
     store: Any,
     viewer: Any,
@@ -623,6 +675,7 @@ def _scan_non_posix_epics(
     scanned_epics: list[tuple[Path, str, list[dict[str, Any]]]] = []
     for ep_name in sorted(set(ep_card_refs) | set(ep_md_refs)):
         ep_id = ep_name
+        split_children_non_posix: tuple[str, ...] = ()
         if ep_name in ep_md_refs:
             try:
                 fm_ep = _split_front_matter(ep_md_refs[ep_name], store=store, viewer=viewer)
@@ -631,8 +684,14 @@ def _scan_non_posix_epics(
             raw_id = fm_ep.get("id")
             if isinstance(raw_id, str) and raw_id.strip():
                 ep_id = raw_id.strip()
+            raw_sc = fm_ep.get("split_children")
+            if isinstance(raw_sc, list):
+                split_children_non_posix = tuple(
+                    str(x).strip() for x in raw_sc if isinstance(x, str) and str(x).strip()
+                )
         cards: list[dict[str, Any]] = []
         statuses: dict[str, str] = {}
+        moved_map: dict[str, str] = {}
         for cref in sorted(ep_card_refs.get(ep_name, ()), key=lambda r: r.logical_key):
             try:
                 fm = _split_front_matter(cref, store=store, viewer=viewer)
@@ -647,24 +706,69 @@ def _scan_non_posix_epics(
             cards.append(meta)
             cid = str(meta.get("id") or "").strip()
             if cid:
-                statuses[cid] = str(meta.get("status") or "").strip().lower()
-        epics_index[ep_id] = statuses
+                st_val = str(meta.get("status") or "").strip().lower()
+                statuses[cid] = st_val
+                if st_val == "moved" and isinstance(meta.get("moved_to"), str) and meta["moved_to"].strip():
+                    moved_map[cid] = meta["moved_to"].strip()
+        entry_obj = _EpicStatusesEntry(
+            statuses,
+            split_children=split_children_non_posix,
+            moved_to=moved_map,
+        )
+        epics_index[ep_id] = entry_obj
         if ep_name != ep_id:
-            epics_index.setdefault(ep_name, statuses)
+            epics_index.setdefault(ep_name, entry_obj)
         scanned_epics.append((Path("specs") / ep_name, ep_id, cards))
     return epics_index, scanned_epics
 
 
+def _resolve_epic_index_entry(epics_index: dict[str, Any], target_epic: str) -> tuple[str | None, Any]:
+    if not epics_index or not target_epic:
+        return (None, None)
+    if target_epic in epics_index:
+        return (target_epic, epics_index[target_epic])
+    if target_epic.startswith("private-ref:"):
+        for key, val in sorted(epics_index.items()):
+            if isinstance(key, str) and cns_privacy.private_ref_token(key) == target_epic:
+                return (key, val)
+        return (None, None)
+    for key, val in epics_index.items():
+        if isinstance(key, str) and key.rstrip("/").endswith("/" + target_epic):
+            return (key, val)
+    return (None, None)
+
+
+def _extract_epic_split_children(epics_index: dict[str, Any], target_epic: str) -> tuple[str, ...]:
+    _key, entry = _resolve_epic_index_entry(epics_index, target_epic)
+    if entry is None:
+        return ()
+    if isinstance(entry, _EpicStatusesEntry):
+        return entry.split_children
+    if isinstance(entry, dict) and isinstance(entry.get("split_children"), (list, tuple)):
+        return tuple(str(x).strip() for x in entry["split_children"] if isinstance(x, str) and str(x).strip())
+    return ()
+
+
+def _extract_epic_moved_map(epics_index: dict[str, Any], target_epic: str) -> dict[str, str]:
+    _key, entry = _resolve_epic_index_entry(epics_index, target_epic)
+    if entry is None:
+        return {}
+    if isinstance(entry, _EpicStatusesEntry):
+        return entry.moved_to
+    if isinstance(entry, dict) and isinstance(entry.get("moved_to"), dict):
+        return {str(k): str(v) for k, v in entry["moved_to"].items() if isinstance(k, str) and isinstance(v, str)}
+    raw_cards = entry.get("cards") if isinstance(entry, dict) and isinstance(entry.get("cards"), dict) else entry
+    out: dict[str, str] = {}
+    if isinstance(raw_cards, dict):
+        for cid, cval in raw_cards.items():
+            if isinstance(cid, str) and isinstance(cval, dict) and isinstance(cval.get("moved_to"), str):
+                out[cid] = cval["moved_to"].strip()
+    return out
+
+
 def _extract_epic_card_statuses(epics_index: dict[str, Any], target_epic: str) -> dict[str, str] | None:
     """Normalize a caller-supplied or auto-built ``epics_index`` entry into ``{card_id: status}``."""
-    if not epics_index or not target_epic:
-        return None
-    entry = epics_index.get(target_epic)
-    if entry is None:
-        for key, val in epics_index.items():
-            if isinstance(key, str) and key.rstrip("/").endswith("/" + target_epic):
-                entry = val
-                break
+    _resolved_key, entry = _resolve_epic_index_entry(epics_index, target_epic)
     if entry is None or not isinstance(entry, dict):
         return None
 
@@ -674,7 +778,7 @@ def _extract_epic_card_statuses(epics_index: dict[str, Any], target_epic: str) -
 
     statuses: dict[str, str] = {}
     for cid, cval in raw_cards.items():
-        if not isinstance(cid, str):
+        if not isinstance(cid, str) or cid in ("split_children", "moved_to"):
             continue
         if isinstance(cval, str):
             statuses[cid] = cval.strip().lower()
@@ -695,10 +799,10 @@ def _build_epics_index(
     """Build ``{epic_id: {card_id: status}}`` across discovered repo epics."""
     cs = _storage_spi()
     root_res = repo_root.expanduser().resolve()
-    store = store if store is not None else cs.StoreRegistry.for_repo(root_res).get_provider()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root_res).get_provider()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    if not _is_posix_store(store):
-        idx, _ = _scan_non_posix_epics(store, eff_viewer, exclude_private=exclude_private)
+    if not _is_posix_store(eff_store):
+        idx, _ = _scan_non_posix_epics(eff_store, eff_viewer, exclude_private=exclude_private)
         return idx
     policy = cns_privacy.load_privacy_policy(root_res)
     configured_streams = cns_privacy._load_all_configured_streams(root_res)
@@ -706,14 +810,24 @@ def _build_epics_index(
 
     index: dict[str, dict[str, str]] = {}
     for ep_dir in epic_dirs:
-        if exclude_private and cns_privacy.is_epic_in_private_stream(root_res, ep_dir):
+        if _is_relocated_tombstone_dir(ep_dir):
             continue
+        if exclude_private and (
+            cns_config._is_private_epic_root(ep_dir, repo_root=root_res)
+            or cns_privacy.is_epic_in_private_stream(root_res, ep_dir)
+        ):
+            continue
+        per_ep_store = store
         try:
-            eid = _epic_id_for_dir(ep_dir, store=store, viewer=eff_viewer, repo_root=root_res)
+            eid = _epic_id_for_dir(ep_dir, store=per_ep_store, viewer=eff_viewer, repo_root=root_res)
+            split_children = _read_epic_split_children(
+                ep_dir, store=per_ep_store, viewer=eff_viewer, repo_root=root_res
+            )
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
             continue
         statuses: dict[str, str] = {}
-        for meta in _read_epic_cards(ep_dir, store=store, viewer=eff_viewer, repo_root=root_res):
+        moved_map: dict[str, str] = {}
+        for meta in _read_epic_cards(ep_dir, store=per_ep_store, viewer=eff_viewer, repo_root=root_res):
             if exclude_private and cns_privacy.card_matches_private_policy(
                 card_meta=meta,
                 policy=policy,
@@ -722,10 +836,14 @@ def _build_epics_index(
                 continue
             cid = str(meta.get("id") or "").strip()
             if cid:
-                statuses[cid] = str(meta.get("status") or "").strip().lower()
-        index[eid] = statuses
+                st_val = str(meta.get("status") or "").strip().lower()
+                statuses[cid] = st_val
+                if st_val == "moved" and isinstance(meta.get("moved_to"), str) and meta["moved_to"].strip():
+                    moved_map[cid] = meta["moved_to"].strip()
+        entry_obj = _EpicStatusesEntry(statuses, split_children=split_children, moved_to=moved_map)
+        index[eid] = entry_obj
         if ep_dir.name != eid:
-            index.setdefault(ep_dir.name, statuses)
+            index.setdefault(ep_dir.name, entry_obj)
     return index
 
 
@@ -734,6 +852,85 @@ def _is_card_waiting(status: str, hold: bool) -> bool:
     if clean in CLOSED_CARD_STATUSES:
         return False
     return clean == "deferred" or bool(hold)
+
+
+def _evaluate_epic_complete_with_split_barriers(
+    target_epic: str,
+    epics_index: dict[str, Any],
+    *,
+    _visited: frozenset[str] = frozenset(),
+) -> tuple[bool, str]:
+    """Evaluate `epic_complete` honoring recursive `split_children` barriers (fail-closed)."""
+    if len(_visited) >= 16:
+        return (False, f"epic_complete {target_epic} (split_children barrier depth exceeded)")
+    resolved_key, _entry = _resolve_epic_index_entry(epics_index, target_epic)
+    canon_key = resolved_key or target_epic
+    if canon_key in _visited:
+        return (False, f"epic_complete {target_epic} (split_children barrier cycle)")
+    statuses = _extract_epic_card_statuses(epics_index, target_epic)
+    if not statuses:
+        disp = "redacted/unavailable" if target_epic.startswith("private-ref:") else "not found or empty"
+        return (False, f"epic_complete {target_epic} ({disp})")
+    closed_count = sum(1 for st in statuses.values() if st in CLOSED_CARD_STATUSES)
+    total = len(statuses)
+    own_met = total >= 1 and closed_count == total
+    split_children = _extract_epic_split_children(epics_index, target_epic)
+    if not split_children:
+        return (own_met, f"epic_complete {target_epic} ({closed_count}/{total} closed)")
+    if not own_met:
+        return (
+            False,
+            f"epic_complete {target_epic} ({closed_count}/{total} closed; split_children barrier active)",
+        )
+
+    next_visited = _visited | {canon_key}
+    done_children = 0
+    for child_ref in split_children:
+        ch_met, _ch_detail = _evaluate_epic_complete_with_split_barriers(
+            child_ref,
+            epics_index,
+            _visited=next_visited,
+        )
+        if ch_met:
+            done_children += 1
+    all_children_met = done_children == len(split_children)
+    return (
+        all_children_met,
+        f"epic_complete {target_epic} ({closed_count}/{total} closed; split_children {done_children}/{len(split_children)} complete)",
+    )
+
+
+def _evaluate_card_done_following_moves(
+    target_epic: str,
+    target_card: str,
+    epics_index: dict[str, Any],
+) -> tuple[bool, str]:
+    cur_epic, cur_card = target_epic, target_card
+    for _hop in range(6):
+        statuses = _extract_epic_card_statuses(epics_index, cur_epic)
+        st = (statuses or {}).get(cur_card, "")
+        if st != "moved":
+            return (st == "done", st or "missing")
+        moved_map = _extract_epic_moved_map(epics_index, cur_epic)
+        nxt = moved_map.get(cur_card, "")
+        if not nxt or "/" not in nxt or nxt.startswith("private-ref:"):
+            if nxt.startswith("private-ref:"):
+                # Attempt resolution across visible epics only if a visible card matches the token.
+                matched_pair: tuple[str, str] | None = None
+                for cand_ep in sorted(epics_index.keys()):
+                    cand_statuses = _extract_epic_card_statuses(epics_index, cand_ep) or {}
+                    for cand_cid in sorted(cand_statuses.keys()):
+                        if cns_privacy.private_ref_token(f"{cand_ep}/{cand_cid}") == nxt:
+                            matched_pair = (cand_ep, cand_cid)
+                            break
+                    if matched_pair is not None:
+                        break
+                if matched_pair is not None:
+                    cur_epic, cur_card = matched_pair
+                    continue
+            return (False, "moved")
+        cur_epic, cur_card = nxt.split("/", 1)
+    return (False, "moved")
 
 
 def _evaluate_single_condition(
@@ -755,14 +952,7 @@ def _evaluate_single_condition(
         return False, f"date {target_d.isoformat()} (today {eff_today.isoformat()})"
 
     if key == "epic_complete":
-        target_epic = str(target)
-        statuses = _extract_epic_card_statuses(epics_index, target_epic)
-        if not statuses:
-            return False, f"epic_complete {target_epic} (not found or empty)"
-        closed_count = sum(1 for st in statuses.values() if st in CLOSED_CARD_STATUSES)
-        total = len(statuses)
-        met = total >= 1 and closed_count == total
-        return met, f"epic_complete {target_epic} ({closed_count}/{total} closed)"
+        return _evaluate_epic_complete_with_split_barriers(str(target), epics_index)
 
     if key == "card_done":
         ref = str(target)
@@ -770,10 +960,8 @@ def _evaluate_single_condition(
             target_epic, target_card = ref.split("/", 1)
         else:
             target_epic, target_card = epic_id, ref
-        statuses = _extract_epic_card_statuses(epics_index, target_epic)
-        target_st = (statuses or {}).get(target_card, "")
-        met = target_st == "done"
-        return met, f"card_done {ref} ({target_st or 'missing'})"
+        met, target_st = _evaluate_card_done_following_moves(target_epic, target_card, epics_index)
+        return met, f"card_done {ref} ({target_st})"
 
     if key == "git_tag":
         tag = str(target)
@@ -1021,15 +1209,24 @@ def scan_repo_wake_triggers(
         )
 
         for ep_dir in all_epic_dirs:
-            if exclude_private and cns_privacy.is_epic_in_private_stream(resolved_root, ep_dir):
+            if _is_relocated_tombstone_dir(ep_dir):
+                continue
+            if exclude_private and (
+                cns_config._is_private_epic_root(ep_dir, repo_root=resolved_root)
+                or cns_privacy.is_epic_in_private_stream(resolved_root, ep_dir)
+            ):
                 continue
             try:
-                eid = _epic_id_for_dir(ep_dir, store=store, viewer=eff_viewer, repo_root=resolved_root)
+                eid = _epic_id_for_dir(ep_dir, store=None, viewer=eff_viewer, repo_root=resolved_root)
+                ep_split_children = _read_epic_split_children(
+                    ep_dir, store=None, viewer=eff_viewer, repo_root=resolved_root
+                )
             except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
                 continue
-            cards = _read_epic_cards(ep_dir, store=store, viewer=eff_viewer, repo_root=resolved_root)
+            cards = _read_epic_cards(ep_dir, store=None, viewer=eff_viewer, repo_root=resolved_root)
             visible_cards = []
             statuses: dict[str, str] = {}
+            moved_map: dict[str, str] = {}
             for meta in cards:
                 if exclude_private and cns_privacy.card_matches_private_policy(
                     card_meta=meta,
@@ -1040,11 +1237,15 @@ def scan_repo_wake_triggers(
                 visible_cards.append(meta)
                 cid = str(meta.get("id") or "").strip()
                 if cid:
-                    statuses[cid] = str(meta.get("status") or "").strip().lower()
+                    st_val = str(meta.get("status") or "").strip().lower()
+                    statuses[cid] = st_val
+                    if st_val == "moved" and isinstance(meta.get("moved_to"), str) and meta["moved_to"].strip():
+                        moved_map[cid] = meta["moved_to"].strip()
 
-            epics_index[eid] = statuses
+            entry_obj = _EpicStatusesEntry(statuses, split_children=ep_split_children, moved_to=moved_map)
+            epics_index[eid] = entry_obj
             if ep_dir.name != eid:
-                epics_index.setdefault(ep_dir.name, statuses)
+                epics_index.setdefault(ep_dir.name, entry_obj)
 
             if epic_filter and not _epic_matches_filter(ep_dir, eid, epic_filter, resolved_root):
                 continue

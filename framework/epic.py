@@ -163,6 +163,7 @@ VALID_VISIBILITIES: tuple[str, ...] = (
 
 CARD_ID_RE = cns_config.card_id_re(include_modules=False)
 _INB_CARD_ID_RE = re.compile(r"^INB-\d{8}-\d{3,}$")
+_PRIVATE_REF_TOKEN_RE = re.compile(r"^private-ref:[0-9a-f]{8}$")
 D_ID_RE = re.compile(r"^D-\d{8}-\d{2,}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?$")
 _NEUTRAL_REPO_NAME_RE = re.compile(r"^[^/\\:~\x00-\x1f][^/\\:\x00-\x1f]{0,127}$")
@@ -2555,14 +2556,19 @@ def _resolve_epic_store_binding(
     reg = cs.StoreRegistry.for_repo(eff_root_res)
     if not reg.epic_bindings():
         return None
+    ep_root_res = epic.root.expanduser().resolve()
     try:
-        ep_rel = epic.root.expanduser().resolve().relative_to(eff_root_res).as_posix().strip("/")
+        ep_rel = ep_root_res.relative_to(eff_root_res).as_posix().strip("/")
     except ValueError:
         ep_rel = epic.name
     bound_mount = reg.mount_for_epic(epic.name) or reg.mount_for_logical_key(ep_rel)
     if not bound_mount or bound_mount == cs.DEFAULT_MOUNT or not reg.has_mount(bound_mount):
         return None
     m_reg = reg.get_mount(bound_mount)
+    if m_reg.root_path is not None:
+        m_root_res = Path(m_reg.root_path).expanduser().resolve()
+        if m_root_res != eff_root_res and ep_root_res.is_relative_to(m_root_res):
+            ep_rel = ep_root_res.relative_to(m_root_res).as_posix().strip("/")
     visible = frozenset(cs.CORE_SCOPE_TIERS) | frozenset({m_reg.default_scope})
     def_viewer = cs.ViewerContext.create("local_cli", visible=visible)
     return reg, m_reg.provider, bound_mount, ep_rel, def_viewer
@@ -5307,31 +5313,78 @@ def open_upstream(cards: dict[str, Card], roots: list[str]) -> set[str]:
 @functools.lru_cache(maxsize=256)
 def _find_epic_folder_cached(repo_root_str: str, epic_id: str) -> str | None:
     repo_root = Path(repo_root_str)
+    bound_found: list[Path] = []
+    extra_mount_bases: list[Path] = []
+    try:
+        rcfg = _effective_repo_config(repo_root)
+        scfg = rcfg.get("storage") if isinstance(rcfg.get("storage"), dict) else {}
+        mcfg = scfg.get("mounts") if isinstance(scfg.get("mounts"), dict) else {}
+        for mspec in mcfg.values():
+            if not isinstance(mspec, dict) or not isinstance(mspec.get("path"), str):
+                continue
+            mp_raw = mspec["path"].strip()
+            if not mp_raw:
+                continue
+            mp = Path(mp_raw) if Path(mp_raw).is_absolute() else (repo_root / mp_raw)
+            if not mp.is_dir():
+                continue
+            m_bases = (mp / "specs", mp / "internal" / "specs", mp / "internal" / "private", mp / "internal" / "founder-private")
+            ep_list = [str(x).strip() for x in (mspec.get("epics") or []) if str(x).strip()]
+            is_bound = epic_id in ep_list
+            for mb in m_bases:
+                if not mb.is_dir():
+                    continue
+                if is_bound:
+                    for pattern in ("EPIC_*", "*/EPIC_*", "*/*/EPIC_*"):
+                        for p in mb.glob(pattern):
+                            if p.is_dir() and (p.name == epic_id or p.name.startswith(epic_id + "_")):
+                                bound_found.append(p)
+                else:
+                    extra_mount_bases.append(mb)
+    except Exception:  # noqa: BLE001
+        pass
+
+    if bound_found:
+        bound_found.sort(key=lambda p: (not cns_config.has_epic_meta_dir(p), str(p)))
+        return str(bound_found[0])
+
     found: list[Path] = []
-    for base in (repo_root / "specs", repo_root / "internal" / "specs", repo_root / "internal" / "founder-private"):
+    for base in (
+        repo_root / "specs",
+        repo_root / "internal" / "specs",
+        repo_root / "internal" / "private",
+        repo_root / "internal" / "founder-private",
+        *extra_mount_bases,
+    ):
         if not base.is_dir():
             continue
         for pattern in ("EPIC_*", "*/EPIC_*", "*/*/EPIC_*"):
             for p in base.glob(pattern):
                 if p.is_dir() and (p.name == epic_id or p.name.startswith(epic_id + "_")):
                     found.append(p)
-    found.sort(key=lambda p: (not cns_config.has_epic_meta_dir(p), str(p)))
+    found.sort(
+        key=lambda p: (
+            (cns_config.resolve_epic_meta_dir(p) / "relocated_to.json").is_file(),
+            not cns_config.has_epic_meta_dir(p),
+            str(p),
+        )
+    )
     return str(found[0]) if found else None
 
 
 def find_epic_folder(repo_root: Path | None, epic_id: str) -> Path | None:
-    """The folder of epic `epic_id` under specs/, internal/specs/, or internal/founder-private/ (one that has `_eos/` first), or None."""
+    """The folder of epic `epic_id` under specs/, internal/*, or bound storage.mounts (one that has `_cns/`/`_eos/` first), or None."""
     if repo_root is None:
         return None
-    cached = _find_epic_folder_cached(str(repo_root.resolve()), epic_id)
+    rr_str = str(repo_root.resolve())
+    cached = _find_epic_folder_cached(rr_str, epic_id)
     if cached is not None:
         cand = Path(cached)
-        if cand.is_dir():
+        if cand.is_dir() and not (cns_config.resolve_epic_meta_dir(cand) / "relocated_to.json").is_file():
             return cand
-        _find_epic_folder_cached.cache_clear()
-        cached = _find_epic_folder_cached(str(repo_root.resolve()), epic_id)
-        return Path(cached) if cached is not None else None
-    return None
+    _find_epic_folder_cached.cache_clear()
+    cached = _find_epic_folder_cached(rr_str, epic_id)
+    return Path(cached) if cached is not None else None
 
 
 @dataclass
@@ -5339,6 +5392,86 @@ class MovedTarget:
     status: str | None  # status of the card the move leads to (following further moves), None when unreadable
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+
+
+def _resolve_redacted_private_moved_to(
+    src_check_epic: Epic,
+    origin_epic_name: str,
+    origin_card_id: str,
+    redacted_token: str,
+    *,
+    repo_root: Path,
+    viewer: Any,
+    hops: int,
+) -> MovedTarget:
+    """Resolve a PRIV-06 `private-ref:<sha8>` moved stub strictly for cleared viewers (fail-closed)."""
+    if viewer is None:
+        if not _is_private_epic_context(src_check_epic, repo_root):
+            return MovedTarget(None)
+    else:
+        can_see = getattr(viewer, "can_see", None)
+        if not callable(can_see):
+            return MovedTarget(None)
+        try:
+            if not bool(can_see("local_private")) and not bool(can_see("repo_private")):
+                return MovedTarget(None)
+        except Exception:  # noqa: BLE001
+            return MovedTarget(None)
+
+    search_bases: list[Path] = [
+        repo_root / "specs",
+        repo_root / "internal" / "private",
+        repo_root / "internal" / "founder-private",
+        repo_root / "internal" / "specs",
+    ]
+    try:
+        rcfg = _effective_repo_config(repo_root)
+        mcfg = ((rcfg.get("storage") or {}).get("mounts") or {}) if isinstance(rcfg.get("storage"), dict) else {}
+        if isinstance(mcfg, dict):
+            for mspec in mcfg.values():
+                if isinstance(mspec, dict) and isinstance(mspec.get("path"), str) and mspec["path"].strip():
+                    mp = Path(mspec["path"].strip())
+                    mp_abs = mp if mp.is_absolute() else (repo_root / mp)
+                    search_bases.append(mp_abs / "specs")
+    except Exception:  # noqa: BLE001
+        pass
+
+    expected_pf = f"{origin_epic_name}/{origin_card_id}"
+    for base in search_bases:
+        if not base.is_dir():
+            continue
+        for pat in ("EPIC_*", "*/EPIC_*", "*/*/EPIC_*"):
+            for cand_ep_dir in sorted(base.glob(pat)):
+                if not cand_ep_dir.is_dir() or cand_ep_dir.is_symlink():
+                    continue
+                cand_ep_id = cns_config.epic_display_name(cand_ep_dir)
+                meta_dir = cns_config.resolve_epic_meta_dir(cand_ep_dir)
+                work_dir = meta_dir / "work"
+                if not work_dir.is_dir():
+                    continue
+                for cf in sorted(work_dir.glob("*.md")):
+                    cand_cid = cf.stem
+                    if cns_privacy.private_ref_token(f"{cand_ep_id}/{cand_cid}") != redacted_token:
+                        continue
+                    tc = parse_card(cf, viewer=viewer)
+                    if tc.error or not _target_scope_visible_to_source(
+                        src_check_epic, cand_ep_dir, tc, repo_root=repo_root, viewer=viewer
+                    ):
+                        return MovedTarget(None)
+                    if (tc.opt("promoted_from") or "").strip() and (tc.opt("promoted_from") or "").strip() != expected_pf:
+                        continue
+                    if tc.status == "moved":
+                        return resolve_moved_to(
+                            Epic(cand_ep_dir),
+                            tc.opt("moved_to"),
+                            f"{origin_card_id} -> {redacted_token}",
+                            hops + 1,
+                            viewer=viewer,
+                            origin_epic=src_check_epic,
+                            repo_root=repo_root,
+                        )
+                    return MovedTarget(tc.status)
+    return MovedTarget(None)
 
 
 def resolve_moved_to(
@@ -5356,6 +5489,19 @@ def resolve_moved_to(
         return MovedTarget(None, [f"{label}: status moved needs 'moved_to: <EPIC_ID>/<card id>'"])
     src_check_epic = origin_epic if origin_epic is not None else epic
     rr = repo_root or epic.repo_root or epic.root
+    if hops >= MAX_MOVED_HOPS:
+        return MovedTarget(None, [f"{label}: moved_to chain is longer than {MAX_MOVED_HOPS} hops (a loop?)"])
+    if _PRIVATE_REF_TOKEN_RE.match(moved_to.strip()):
+        origin_cid = label.split(" -> ", 1)[0].strip()
+        return _resolve_redacted_private_moved_to(
+            src_check_epic,
+            epic.name,
+            origin_cid,
+            moved_to.strip(),
+            repo_root=rr,
+            viewer=viewer,
+            hops=hops,
+        )
     is_priv = _is_private_epic_context(epic, rr)
     m = _effective_moved_to_re(rr, include_local=is_priv, epic_root=epic.root).match(moved_to)
     if not m:
@@ -5363,8 +5509,6 @@ def resolve_moved_to(
     target_epic, target_card = m.group(1), m.group(2)
     if target_epic == epic.name:
         return MovedTarget(None, [f"{label}: moved_to {moved_to!r} points at this same epic; a move goes to another epic"])
-    if hops >= MAX_MOVED_HOPS:
-        return MovedTarget(None, [f"{label}: moved_to chain is longer than {MAX_MOVED_HOPS} hops (a loop?)"])
     folder = find_epic_folder(repo_root or epic.repo_root, target_epic)
     if folder is None:
         return MovedTarget(None, warnings=[f"{label}: target epic {target_epic} was not found under specs/; the move cannot be verified"])
@@ -5489,7 +5633,7 @@ def validate_card_schema(card: Card, *, repo_root: Path | None = None) -> list[s
             errs.append(f"{name}: '{dk}' must be 'YYYY-MM-DD' (optionally ' HH:MM') or null")
     if meta.get("status") == "moved":
         mt = meta.get("moved_to")
-        if not isinstance(mt, str) or not eff_moved_re.match(mt):
+        if not isinstance(mt, str) or (not eff_moved_re.match(mt) and not _PRIVATE_REF_TOKEN_RE.match(mt.strip())):
             errs.append(f"{name}: status moved needs 'moved_to: <EPIC_ID>/<card id>' (for example EPIC_901_DPF/S2-04)")
     elif meta.get("moved_to") not in (None, ""):
         errs.append(f"{name}: 'moved_to' is only for status moved (status is {meta.get('status')!r}); remove it or set status moved")
@@ -5982,7 +6126,10 @@ def validate(
             )
             for ww in wo_warns:
                 rep.warnings.append(f"{c.id}: {ww}")
-        if c.status == "moved" and _effective_moved_to_re(rr_val, include_local=is_priv_val, epic_root=epic.root).match(c.opt("moved_to") or ""):
+        if c.status == "moved" and (
+            _effective_moved_to_re(rr_val, include_local=is_priv_val, epic_root=epic.root).match(c.opt("moved_to") or "")
+            or _PRIVATE_REF_TOKEN_RE.match((c.opt("moved_to") or "").strip())
+        ):
             mt = resolve_moved_to(epic, c.opt("moved_to"), c.id, viewer=viewer)
             rep.errors.extend(mt.errors)
             rep.warnings.extend(mt.warnings)
@@ -6388,6 +6535,16 @@ def check_epic_front_matter(epic: Epic) -> list[str]:
         errs.append("EPIC.md: an active epic needs a tracked_by entry (for example '_eos/STATE.md')")
     if status == "superseded" and not (isinstance(raw_superseded_by, list) and raw_superseded_by):
         errs.append("EPIC.md: status superseded needs a non-empty superseded_by")
+    if "split_children" in meta and meta["split_children"] is not None:
+        raw_sc = meta["split_children"]
+        if not isinstance(raw_sc, list) or not all(
+            isinstance(x, str)
+            and x.strip()
+            and x.strip() != epic.name
+            and (EPIC_ID_RE.match(x.strip()) or _PRIVATE_REF_TOKEN_RE.match(x.strip()))
+            for x in raw_sc
+        ):
+            errs.append("EPIC.md: front matter 'split_children' must be a list of child EPIC_IDs or private-ref:<sha8> tokens")
     if "team" in meta and meta["team"] is not None:
         raw_team = meta["team"]
         if not isinstance(raw_team, str) or not raw_team.strip():
@@ -7783,6 +7940,20 @@ def _set_status_unlocked(epic: Epic, card_id: str, status: str, note: str, moved
                          blind_packet_sha256: str | None = None,
                          viewer: Any = None) -> Path:
     """Internal implementation of ``set_status`` — caller MUST hold ``epic_lock(epic)``."""
+    raw_split_journal = _epic_meta_read_text(epic, ".splitting_to.json")
+    if raw_split_journal:
+        try:
+            split_jdoc = json.loads(raw_split_journal)
+        except Exception:  # noqa: BLE001
+            split_jdoc = {"state": "splitting", "read_only": True}
+        if isinstance(split_jdoc, dict) and (
+            bool(split_jdoc.get("read_only"))
+            or str(split_jdoc.get("state") or "").strip().lower() in ("splitting", "quiesced")
+        ):
+            raise CnsError(
+                f"Epic {epic.name} is read-only during atomic split (.splitting_to.json active); "
+                "retry against the target child epic once cutover finishes."
+            )
     if status not in STATUSES:
         raise CnsError(f"status {status!r} not in {', '.join(STATUSES)}")
     if not note.strip():
@@ -7842,7 +8013,10 @@ def _set_status_unlocked(epic: Epic, card_id: str, status: str, note: str, moved
         target = moved_to or card.opt("moved_to")
         rr_mv = epic.repo_root or epic.root
         is_priv_mv = _is_private_epic_context(epic, rr_mv)
-        if not target or not _effective_moved_to_re(rr_mv, include_local=is_priv_mv, epic_root=epic.root).match(target):
+        if not target or (
+            not _effective_moved_to_re(rr_mv, include_local=is_priv_mv, epic_root=epic.root).match(target)
+            and not _PRIVATE_REF_TOKEN_RE.match(target.strip())
+        ):
             raise CnsError("status moved needs --moved-to <EPIC_ID>/<card id> (for example EPIC_901_DPF/S2-04)")
         moved_to = target
     elif moved_to:
@@ -26696,6 +26870,15 @@ def build_parser(
             "pod",
             help="Hyperscale pod topology planner, auto-provisioner, doctor, drain, and rebalance",
         )
+    if _full_parser or (_argv and "epic" in _tok_set):
+        import cns_epic_split as _cns_es_cli  # noqa: PLC0415
+
+        _cns_es_cli.register_cli_subparsers(sub)
+    else:
+        sub.add_parser(
+            "epic",
+            help="Safe multi-mount epic lifecycle operations (cns epic split)",
+        )
     if _full_parser or (_argv and "gc" in _tok_set):
         import cns_gc as _cns_gc_cli  # noqa: PLC0415
 
@@ -26840,6 +27023,11 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
             return False
         if pcmd in {"bootstrap", "drain", "rebalance"}:
             return bool(getattr(args, "apply", False))
+        return False
+    if cmd == "epic":
+        ecmd = str(getattr(args, "epic_cmd", "") or "")
+        if ecmd == "split":
+            return bool(getattr(args, "apply", False)) and not bool(getattr(args, "dry_run", False))
         return False
     if cmd == "worktree":
         wcmd = str(getattr(args, "worktree_cmd", "") or "")
@@ -27449,6 +27637,10 @@ def _main_bound(
             import cns_pods as _cns_pods  # noqa: PLC0415
 
             return int(_cns_pods.cmd_pod(args, repo_root=cli_repo_root))
+        if args.cmd == "epic":
+            import cns_epic_split as _cns_es  # noqa: PLC0415
+
+            return int(_cns_es.cmd_epic(args, repo_root=cli_repo_root))
         if args.cmd == "hub":
             return _handle_hub_cmd(args, cli_repo_root)
         if args.cmd == "join":

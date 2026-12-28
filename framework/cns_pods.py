@@ -32,6 +32,7 @@ Capabilities:
 from __future__ import annotations
 
 import argparse
+from collections import Counter, deque
 from datetime import datetime, timezone
 import os
 import json
@@ -43,12 +44,14 @@ from typing import Any, Mapping, Sequence
 if __package__:
     from . import cns_config
     from . import cns_multipod
+    from . import cns_path_trie
     from . import cns_privacy
     from . import cns_storage
     from . import cns_storage_relocate
 else:  # pragma: no cover - direct framework/ import path
     import cns_config  # type: ignore[no-redef]
     import cns_multipod  # type: ignore[no-redef]
+    import cns_path_trie  # type: ignore[no-redef]
     import cns_privacy  # type: ignore[no-redef]
     import cns_storage  # type: ignore[no-redef]
     import cns_storage_relocate  # type: ignore[no-redef]
@@ -69,10 +72,14 @@ POD_LIFECYCLE_GATE_DECISIONS: tuple[str, ...] = (
 TIER0_MAX_AGENTS: int = 20
 TIER1_MAX_AGENTS: int = 1000
 DEFAULT_MAX_AGENTS_PER_POD: int = 200
+EPIC_SPLIT_CARD_CEILING: int = 500
+EPIC_SPLIT_POD_FACTOR: float = 1.5
 DEFAULT_STRATEGY: str = "balanced"
 DEFAULT_MIRROR_SUBDIR: str = ".cns-local/pod-mirrors"
 DEFAULT_MOUNTS_SUBDIR: str = ".cns-local/pods"
 _SAFE_POD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_EPIC_REF_PREFIX_RE = re.compile(r"^(EPIC_\d+_[A-Z0-9]{3})(?:/(.+))?$")
+_CLOSED_CARD_STATUSES: frozenset[str] = frozenset({"done", "dropped", "moved"})
 _SCOPE_RANK: dict[str, int] = {"public": 0, "repo_private": 1, "local_private": 2}
 
 
@@ -311,10 +318,13 @@ def _parse_front_matter(text: str) -> dict[str, Any]:
 
 
 def _normalize_path_pattern(raw: str) -> str:
-    s = str(raw or "").replace("\\", "/").strip().lstrip("./")
-    while s.endswith("/*") or s.endswith("/**"):
-        s = s.rsplit("/", 1)[0]
-    return s.rstrip("/")
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    lk = cns_path_trie.parse_lease_key(s)
+    if not lk.segments:
+        return ""
+    return lk.normalized
 
 
 def _paths_overlap(a: str, b: str) -> bool:
@@ -322,7 +332,9 @@ def _paths_overlap(a: str, b: str) -> bool:
     pb = _normalize_path_pattern(b)
     if not pa or not pb:
         return False
-    return pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")
+    trie = cns_path_trie.PathRadixTrie()
+    trie.insert(pa, owner="a")
+    return trie.has_overlap(pb, exclude_owner="a")
 
 
 def _stricter_scope_hint(a: str, b: str) -> str:
@@ -483,8 +495,13 @@ def discover_epics_profile(
             continue
 
         card_count = 0
+        open_card_count = 0
         active_claims = 0
         owns_paths: set[str] = set()
+        upstream_epics: set[str] = set()
+        intra_open_deps: dict[str, list[str]] = {}
+        open_card_ids: set[str] = set()
+        moved_targets_by_card: dict[str, str] = {}
         scope_hint = (
             _stricter_scope_hint(m_reg.default_scope, "local_private")
             if (mount_id != cns_storage.DEFAULT_MOUNT and ep_is_priv)
@@ -505,6 +522,12 @@ def discover_epics_profile(
                         if not eff_viewer.can_see(ep_fm_scope):
                             epic_visible = False
                             break
+                        raw_ep_deps = fm.get("depends_on")
+                        if isinstance(raw_ep_deps, list):
+                            for ed in raw_ep_deps:
+                                m_ed = _EPIC_REF_PREFIX_RE.match(str(ed).strip())
+                                if m_ed and m_ed.group(1) != ep_id:
+                                    upstream_epics.add(m_ed.group(1))
                     else:
                         epic_visible = False
                         break
@@ -525,8 +548,17 @@ def discover_epics_profile(
             if not eff_viewer.can_see(card_scope):
                 continue
             card_count += 1
+            cid = str(fm.get("id") or Path(key).stem).strip()
             scope_hint = _stricter_scope_hint(scope_hint, card_scope)
             st = str(fm.get("status") or "").strip().lower()
+            if st not in _CLOSED_CARD_STATUSES:
+                open_card_count += 1
+                if cid:
+                    open_card_ids.add(cid)
+            elif st == "moved" and isinstance(fm.get("moved_to"), str):
+                m_mv = _EPIC_REF_PREFIX_RE.match(fm["moved_to"].strip())
+                if m_mv and m_mv.group(1) != ep_id and cid:
+                    moved_targets_by_card[cid] = m_mv.group(1)
             if st == "in_progress" and str(fm.get("owner") or fm.get("agent") or "").strip():
                 active_claims += 1
             raw_owns = fm.get("owns_paths")
@@ -539,9 +571,76 @@ def discover_epics_profile(
                 norm = _normalize_path_pattern(raw_owns)
                 if norm:
                     owns_paths.add(norm)
+            for sym_key in ("target_symbols", "symbols"):
+                raw_syms = fm.get(sym_key)
+                if isinstance(raw_syms, list):
+                    for sym in raw_syms:
+                        s_clean = str(sym).strip()
+                        if s_clean:
+                            tok = s_clean if s_clean.startswith("symbol:") else f"symbol:{s_clean}"
+                            norm_sym = _normalize_path_pattern(tok)
+                            if norm_sym:
+                                owns_paths.add(norm_sym)
+
+            # Extract inter-epic and intra-epic DAG edges (`depends_on` + `wake_on`).
+            raw_deps = fm.get("depends_on")
+            local_deps: list[str] = []
+            if isinstance(raw_deps, list):
+                for dep_item in raw_deps:
+                    ds = str(dep_item).strip()
+                    if not ds:
+                        continue
+                    m_dep = _EPIC_REF_PREFIX_RE.match(ds)
+                    if m_dep:
+                        dep_ep = m_dep.group(1)
+                        if dep_ep != ep_id:
+                            if st not in _CLOSED_CARD_STATUSES:
+                                upstream_epics.add(dep_ep)
+                        elif m_dep.group(2):
+                            local_deps.append(m_dep.group(2))
+                    else:
+                        local_deps.append(ds)
+            if cid and st not in _CLOSED_CARD_STATUSES:
+                intra_open_deps[cid] = local_deps
+
+            raw_wo = fm.get("wake_on")
+            if isinstance(raw_wo, Mapping) and st not in _CLOSED_CARD_STATUSES:
+                wo_ep = str(raw_wo.get("epic_complete") or "").strip()
+                if wo_ep and wo_ep != ep_id:
+                    upstream_epics.add(wo_ep)
+                wo_cd = str(raw_wo.get("card_done") or "").strip()
+                if "/" in wo_cd:
+                    m_wcd = _EPIC_REF_PREFIX_RE.match(wo_cd)
+                    if m_wcd and m_wcd.group(1) != ep_id:
+                        upstream_epics.add(m_wcd.group(1))
+
+        for _cid, ldeps in intra_open_deps.items():
+            for ld in ldeps:
+                if ld in moved_targets_by_card:
+                    upstream_epics.add(moved_targets_by_card[ld])
 
         if not epic_visible or not eff_viewer.can_see(scope_hint):
             continue
+
+        # Compute intra-epic critical chain depth across open cards (memoized, cycle-safe).
+        depth_memo: dict[str, int] = {}
+        visiting: set[str] = set()
+
+        def _card_depth(c_node: str) -> int:
+            if c_node in depth_memo:
+                return depth_memo[c_node]
+            if c_node in visiting:
+                return 1
+            visiting.add(c_node)
+            best_d = 0
+            for p_node in intra_open_deps.get(c_node, ()):
+                if p_node in open_card_ids and p_node != c_node:
+                    best_d = max(best_d, _card_depth(p_node))
+            visiting.discard(c_node)
+            depth_memo[c_node] = 1 + best_d
+            return depth_memo[c_node]
+
+        intra_critical_depth = max((_card_depth(c_node) for c_node in sorted(open_card_ids)), default=max(1, min(card_count, 1)))
 
         profiles.append(
             {
@@ -549,6 +648,9 @@ def discover_epics_profile(
                 "prefix": prefix,
                 "current_mount": mount_id,
                 "card_count": card_count,
+                "open_card_count": open_card_count,
+                "intra_critical_depth": intra_critical_depth,
+                "upstream_epics": sorted(upstream_epics),
                 "active_claims": active_claims,
                 "owns_paths": sorted(owns_paths),
                 "scope_hint": scope_hint,
@@ -581,12 +683,168 @@ def _recommend_tier(
 
 
 def _overlap_score(paths_a: Sequence[str], paths_b: Sequence[str]) -> int:
+    if not paths_a or not paths_b:
+        return 0
+    trie = cns_path_trie.PathRadixTrie()
+    for pb in paths_b:
+        norm_b = _normalize_path_pattern(pb)
+        if norm_b:
+            trie.insert(norm_b, owner="b")
     hits = 0
     for pa in paths_a:
-        for pb in paths_b:
-            if _paths_overlap(pa, pb):
-                hits += 1
+        norm_a = _normalize_path_pattern(pa)
+        if norm_a:
+            hits += len(trie.overlaps(norm_a, exclude_owner="a"))
     return hits
+
+
+def _compute_epic_dag_wavefronts(
+    profiles: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, int], set[tuple[str, str]], set[tuple[str, str]]]:
+    """Compute `(wavefront_by_epic, all_dag_edges, zero_slack_edges)` over inter-epic dependencies."""
+    epic_ids = [str(p["epic_id"]) for p in profiles]
+    id_set = set(epic_ids)
+    weights: dict[str, int] = {
+        str(p["epic_id"]): max(1, int(p.get("intra_critical_depth") or p.get("card_count") or 1))
+        for p in profiles
+    }
+    preds: dict[str, set[str]] = {eid: set() for eid in epic_ids}
+    succs: dict[str, set[str]] = {eid: set() for eid in epic_ids}
+    all_edges: set[tuple[str, str]] = set()
+
+    for p in profiles:
+        v = str(p["epic_id"])
+        for raw_u in p.get("upstream_epics") or ():
+            u = str(raw_u).strip()
+            if u in id_set and u != v:
+                preds[v].add(u)
+                succs[u].add(v)
+                all_edges.add((u, v))
+
+    in_deg = {eid: len(preds[eid]) for eid in epic_ids}
+    q = deque(sorted(eid for eid, deg in in_deg.items() if deg == 0))
+    topo: list[str] = []
+    placed: set[str] = set()
+    while len(placed) < len(epic_ids):
+        if not q:
+            # Break any hypothetical cycle deterministically by picking smallest remaining epic_id.
+            fallback = min(eid for eid in epic_ids if eid not in placed)
+            q.append(fallback)
+        while q:
+            u = q.popleft()
+            if u in placed:
+                continue
+            placed.add(u)
+            topo.append(u)
+            for v in sorted(succs[u]):
+                if v in placed:
+                    continue
+                in_deg[v] -= 1
+                if in_deg[v] <= 0:
+                    q.append(v)
+
+    pos_in_topo = {eid: idx for idx, eid in enumerate(topo)}
+    dag_edges = {(u, v) for (u, v) in all_edges if pos_in_topo[u] < pos_in_topo[v]}
+    dag_preds: dict[str, list[str]] = {eid: [] for eid in epic_ids}
+    dag_succs: dict[str, list[str]] = {eid: [] for eid in epic_ids}
+    for u, v in sorted(dag_edges):
+        dag_preds[v].append(u)
+        dag_succs[u].append(v)
+
+    wavefront: dict[str, int] = {}
+    earliest_start: dict[str, int] = {}
+    earliest_finish: dict[str, int] = {}
+    for u in topo:
+        if not dag_preds[u]:
+            wavefront[u] = 0
+            earliest_start[u] = 0
+        else:
+            wavefront[u] = 1 + max(wavefront[p] for p in dag_preds[u])
+            earliest_start[u] = max(earliest_finish[p] for p in dag_preds[u])
+        earliest_finish[u] = earliest_start[u] + weights[u]
+
+    # Compute weakly connected DAG components so each component has its own critical horizon `comp_cmax`.
+    comp_id: dict[str, int] = {}
+    comp_cmax: dict[int, int] = {}
+    cid_seq = 0
+    for start in topo:
+        if start in comp_id:
+            continue
+        cid_seq += 1
+        bfs = deque([start])
+        comp_nodes: list[str] = []
+        comp_id[start] = cid_seq
+        while bfs:
+            cur = bfs.popleft()
+            comp_nodes.append(cur)
+            for nbr in (*dag_preds[cur], *dag_succs[cur]):
+                if nbr not in comp_id:
+                    comp_id[nbr] = cid_seq
+                    bfs.append(nbr)
+        comp_cmax[cid_seq] = max(earliest_finish[n] for n in comp_nodes)
+
+    latest_start: dict[str, int] = {}
+    latest_finish: dict[str, int] = {}
+    for u in reversed(topo):
+        if not dag_succs[u]:
+            latest_finish[u] = comp_cmax[comp_id[u]]
+        else:
+            latest_finish[u] = min(latest_start[c] for c in dag_succs[u])
+        latest_start[u] = latest_finish[u] - weights[u]
+
+    zero_slack_edges: set[tuple[str, str]] = set()
+    for u, v in dag_edges:
+        handoff_slack = earliest_start[v] - earliest_finish[u]
+        total_edge_slack = latest_start[v] - earliest_finish[u]
+        if handoff_slack == 0 and total_edge_slack == 0:
+            zero_slack_edges.add((u, v))
+
+    return wavefront, dag_edges, zero_slack_edges
+
+
+def _compute_recommended_splits(
+    profiles: Sequence[Mapping[str, Any]],
+    *,
+    max_agents_per_pod: int,
+    pod_ids: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Emit `recommended_splits` when a single epic exceeds `1.5 * max_agents_per_pod` or `500` cards."""
+    pod_threshold = EPIC_SPLIT_POD_FACTOR * float(max(1, max_agents_per_pod))
+    eff_threshold = min(float(EPIC_SPLIT_CARD_CEILING), pod_threshold)
+    shard_target = min(EPIC_SPLIT_CARD_CEILING, max(1, max_agents_per_pod))
+    recommendations: list[dict[str, Any]] = []
+
+    for prof in sorted(profiles, key=lambda p: (-int(p.get("card_count") or 0), str(p["epic_id"]))):
+        eid = str(prof["epic_id"])
+        cards_n = int(prof.get("card_count") or 0)
+        over_pod = cards_n > pod_threshold
+        over_500 = cards_n > EPIC_SPLIT_CARD_CEILING
+        if not (over_pod or over_500):
+            continue
+        into_k = max(2, math.ceil(cards_n / float(max(1, shard_target))))
+        reasons: list[str] = []
+        if over_pod:
+            reasons.append(f"exceeds_1.5x_max_agents_per_pod ({cards_n} > {int(pod_threshold)})")
+        if over_500:
+            reasons.append(f"exceeds_500_cards ({cards_n} > {EPIC_SPLIT_CARD_CEILING})")
+        suggested_mounts = (
+            [pod_ids[i % len(pod_ids)] for i in range(into_k)]
+            if pod_ids
+            else [str(prof.get("current_mount") or cns_storage.DEFAULT_MOUNT)] * into_k
+        )
+        mounts_flag = f" --target-mounts {' '.join(suggested_mounts)}" if pod_ids else ""
+        recommendations.append(
+            {
+                "epic_id": eid,
+                "card_count": cards_n,
+                "recommended_into": into_k,
+                "threshold_cards": int(math.floor(eff_threshold)),
+                "reasons": reasons,
+                "target_mounts": suggested_mounts,
+                "cli_command": f"cns epic split {eid} --into {into_k}{mounts_flag} --dry-run",
+            }
+        )
+    return recommendations
 
 
 def _partition_epics_to_pods(
@@ -595,8 +853,16 @@ def _partition_epics_to_pods(
     *,
     strategy: str = DEFAULT_STRATEGY,
     default_scope: str = "repo_private",
+    wavefronts: Mapping[str, int] | None = None,
+    dag_edges: set[tuple[str, str]] | None = None,
+    zero_slack_edges: set[tuple[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Deterministically assign each epic to exactly one pod minimizing cross-pod ``owns_paths`` overlap."""
+    """Deterministically assign each epic to 1 pod using `PathRadixTrie` (`path:*` + `symbol:*`) & DAG wavefronts.
+
+    Co-locates overlapping `owns_paths` and zero-slack sequential producer->consumer
+    chains while anti-colocating independent same-wavefront parallel siblings across
+    distinct pods.
+    """
     eff_default_scope = str(default_scope or "repo_private")
     if eff_default_scope not in ("public", "repo_private", "local_private"):
         eff_default_scope = "repo_private"
@@ -604,10 +870,12 @@ def _partition_epics_to_pods(
         pid: {
             "pod_id": pid,
             "epics": [],
+            "epics_set": set(),
             "card_count": 0,
             "scope_hint": "public",
             "owns_paths": set(),
-            "owns_paths_count": 0,
+            "trie": cns_path_trie.PathRadixTrie(),
+            "wavefront_epics": {},
         }
         for pid in pod_ids
     }
@@ -624,24 +892,52 @@ def _partition_epics_to_pods(
         ]
         return out_empty, 0
 
-    total_cards = sum(max(1, int(p.get("card_count") or 0)) for p in profiles)
-    target_per_pod = total_cards / max(1, len(pod_ids))
-
-    # Build overlap degree so tightly coupled epics are placed first.
     idx_list = list(profiles)
+    if wavefronts is None or dag_edges is None or zero_slack_edges is None:
+        wf_map, eff_dag_edges, eff_zero_slack = _compute_epic_dag_wavefronts(idx_list)
+    else:
+        wf_map, eff_dag_edges, eff_zero_slack = dict(wavefronts), set(dag_edges), set(zero_slack_edges)
+
+    # Build global PathRadixTrie (`path:*` + `symbol:*`) once in O(total_patterns * depth).
+    global_trie = cns_path_trie.PathRadixTrie()
+    for p in idx_list:
+        eid = str(p["epic_id"])
+        for pat in p.get("owns_paths") or ():
+            if pat:
+                global_trie.insert(str(pat), owner=eid)
+
+    overlap_neighbors: dict[str, Counter[str]] = {}
     overlap_degree: dict[str, int] = {}
     for p in idx_list:
         eid = str(p["epic_id"])
-        deg = 0
-        for q in idx_list:
-            if str(q["epic_id"]) == eid:
+        nbrs: Counter[str] = Counter()
+        for pat in p.get("owns_paths") or ():
+            if not pat:
                 continue
-            deg += _overlap_score(p.get("owns_paths") or (), q.get("owns_paths") or ())
-        overlap_degree[eid] = deg
+            for hit in global_trie.overlaps(str(pat), exclude_owner=eid):
+                if hit.entry.owner:
+                    nbrs[hit.entry.owner] += 1
+        overlap_neighbors[eid] = nbrs
+        overlap_degree[eid] = sum(nbrs.values())
 
+    zero_slack_neighbors: dict[str, set[str]] = {str(p["epic_id"]): set() for p in idx_list}
+    related_dag_neighbors: dict[str, set[str]] = {str(p["epic_id"]): set() for p in idx_list}
+    for u, v in eff_dag_edges:
+        related_dag_neighbors.setdefault(u, set()).add(v)
+        related_dag_neighbors.setdefault(v, set()).add(u)
+    for u, v in eff_zero_slack:
+        zero_slack_neighbors.setdefault(u, set()).add(v)
+        zero_slack_neighbors.setdefault(v, set()).add(u)
+
+    total_cards = sum(max(1, int(p.get("card_count") or 0)) for p in idx_list)
+    target_per_pod = total_cards / max(1, len(pod_ids))
+
+    # Place epics in wavefront order, prioritizing tight zero-slack chains & high trie overlap degree.
     ordered = sorted(
         idx_list,
         key=lambda p: (
+            wf_map.get(str(p["epic_id"]), 0),
+            -len(zero_slack_neighbors.get(str(p["epic_id"]), ())),
             -overlap_degree.get(str(p["epic_id"]), 0),
             -int(p.get("card_count") or 0),
             str(p["epic_id"]),
@@ -650,8 +946,9 @@ def _partition_epics_to_pods(
 
     for idx, prof in enumerate(ordered):
         eid = str(prof["epic_id"])
+        wf = wf_map.get(eid, 0)
         weight = max(1, int(prof.get("card_count") or 0))
-        paths = list(prof.get("owns_paths") or ())
+        paths = [str(x) for x in (prof.get("owns_paths") or ()) if x]
         ep_scope = str(prof.get("scope_hint") or "repo_private")
 
         if strategy == "round_robin" or len(pod_ids) == 1:
@@ -659,21 +956,50 @@ def _partition_epics_to_pods(
         else:
             best_pid = pod_ids[0]
             best_score: tuple[float, int, str] | None = None
+            ep_ov_nbrs = overlap_neighbors.get(eid, Counter())
+            ep_zs_nbrs = zero_slack_neighbors.get(eid, set())
+            ep_dag_nbrs = related_dag_neighbors.get(eid, set())
+
             for pid in pod_ids:
                 b = buckets[pid]
-                same_pod_hits = _overlap_score(paths, sorted(b["owns_paths"]))
+                pod_trie: cns_path_trie.PathRadixTrie = b["trie"]
+                same_pod_hits = sum(len(pod_trie.overlaps(pat, exclude_owner=eid)) for pat in paths)
+                placed_on_pod: set[str] = b["epics_set"]
+                zero_slack_coloc = sum(1 for nbr in ep_zs_nbrs if nbr in placed_on_pod)
+                same_wf_on_pod: list[str] = b["wavefront_epics"].get(wf) or []
+                independent_same_wf = sum(
+                    1
+                    for sib in same_wf_on_pod
+                    if ep_ov_nbrs.get(sib, 0) == 0 and sib not in ep_dag_nbrs
+                )
                 projected_load = int(b["card_count"]) + weight
                 load_penalty = projected_load / max(1.0, target_per_pod)
-                # Heavily reward colocating overlapping owns_paths while keeping load balanced.
+
                 if strategy == "owns_paths":
-                    score_val = load_penalty - (same_pod_hits * 10.0)
+                    score_val = (
+                        load_penalty
+                        - (same_pod_hits * 10.0)
+                        - (zero_slack_coloc * 3.0)
+                        + (independent_same_wf * 0.75)
+                    )
                 elif strategy == "epic":
-                    score_val = float(len(b["epics"])) + (load_penalty * 0.25)
+                    score_val = (
+                        float(len(b["epics"]))
+                        + (load_penalty * 0.25)
+                        - (zero_slack_coloc * 1.5)
+                        + (independent_same_wf * 0.5)
+                    )
                 else:  # "balanced" / "domain"
-                    # Balance card load smoothly while keeping overlapping epics together
-                    # unless a pod would become heavily skewed (> 2x average).
-                    skew_bonus = 2.0 if projected_load <= (2.0 * target_per_pod + 1.0) else 0.25
-                    score_val = load_penalty - (same_pod_hits * skew_bonus)
+                    skew_ok = projected_load <= (2.25 * target_per_pod + 1.0)
+                    skew_bonus = 2.5 if skew_ok else 0.25
+                    chain_bonus = 3.5 if skew_ok else 0.5
+                    anti_coloc_penalty = 1.75
+                    score_val = (
+                        load_penalty
+                        - (same_pod_hits * skew_bonus)
+                        - (zero_slack_coloc * chain_bonus)
+                        + (independent_same_wf * anti_coloc_penalty)
+                    )
                 cand = (score_val, len(b["epics"]), pid)
                 if best_score is None or cand < best_score:
                     best_score = cand
@@ -682,24 +1008,28 @@ def _partition_epics_to_pods(
 
         target = buckets[chosen]
         target["epics"].append(eid)
+        target["epics_set"].add(eid)
         target["card_count"] = int(target["card_count"]) + int(prof.get("card_count") or 0)
         target["owns_paths"].update(paths)
+        for pat in paths:
+            target["trie"].insert(pat, owner=eid)
+        target["wavefront_epics"].setdefault(wf, []).append(eid)
         target["scope_hint"] = _stricter_scope_hint(str(target["scope_hint"]), ep_scope)
 
-    # Compute residual cross-pod overlapping epic pairs.
+    # Compute residual cross-pod overlapping epic pairs in O(nonzero overlap pairs) from trie neighbors.
     epic_to_pod: dict[str, str] = {}
     for pid, b in buckets.items():
         for eid in b["epics"]:
             epic_to_pod[eid] = pid
-    cross_pairs = 0
-    for i in range(len(idx_list)):
-        for j in range(i + 1, len(idx_list)):
-            ei = str(idx_list[i]["epic_id"])
-            ej = str(idx_list[j]["epic_id"])
-            if epic_to_pod.get(ei) == epic_to_pod.get(ej):
+    seen_cross_pairs: set[tuple[str, str]] = set()
+    for eid, nbrs in overlap_neighbors.items():
+        p_i = epic_to_pod.get(eid)
+        for other_eid, hits_n in nbrs.items():
+            if hits_n <= 0 or epic_to_pod.get(other_eid) == p_i:
                 continue
-            if _overlap_score(idx_list[i].get("owns_paths") or (), idx_list[j].get("owns_paths") or ()) > 0:
-                cross_pairs += 1
+            pair = (eid, other_eid) if eid < other_eid else (other_eid, eid)
+            seen_cross_pairs.add(pair)
+    cross_pairs = len(seen_cross_pairs)
 
     assignments: list[dict[str, Any]] = []
     for pid in pod_ids:
@@ -711,6 +1041,7 @@ def _partition_epics_to_pods(
                 "card_count": int(b["card_count"]),
                 "scope_hint": str(b["scope_hint"]) if b["epics"] else eff_default_scope,
                 "owns_paths_count": len(b["owns_paths"]),
+                "wavefronts": sorted({wf_map.get(eid, 0) for eid in b["epics"]}),
             }
         )
     return assignments, cross_pairs
@@ -813,14 +1144,29 @@ def plan_pods(
     )
     profiles = discover_epics_profile(root, viewer=eff_viewer)
     repo_default_scope = _repo_default_scope(root)[0]
+    wf_map, dag_edges, zero_slack_edges = _compute_epic_dag_wavefronts(profiles)
+    recommended_splits = _compute_recommended_splits(
+        profiles,
+        max_agents_per_pod=eff_max_per_pod,
+        pod_ids=pod_ids,
+    )
     assignments, cross_pairs = (
-        _partition_epics_to_pods(profiles, pod_ids, strategy=eff_strategy, default_scope=repo_default_scope)
+        _partition_epics_to_pods(
+            profiles,
+            pod_ids,
+            strategy=eff_strategy,
+            default_scope=repo_default_scope,
+            wavefronts=wf_map,
+            dag_edges=dag_edges,
+            zero_slack_edges=zero_slack_edges,
+        )
         if pod_ids
         else ([], 0)
     )
 
     total_epics = len(profiles)
     total_cards = sum(int(p.get("card_count") or 0) for p in profiles)
+    wavefront_count = (max(wf_map.values()) + 1) if wf_map else 0
     if rec_tier == 0:
         summary = f"Tier 0 (git_plain): {eff_agents} agent(s) run comfortably on plain Markdown with zero overhead."
     elif rec_tier == 1:
@@ -828,8 +1174,11 @@ def plan_pods(
     else:
         summary = (
             f"Tier 2 (federated_refs): {eff_agents} agent(s) partitioned across {rec_pods} pod(s) "
-            f"({total_epics} epic(s), {total_cards} card(s), {cross_pairs} cross-pod overlap pair(s))."
+            f"({total_epics} epic(s), {total_cards} card(s), {wavefront_count} DAG wavefront(s), "
+            f"{cross_pairs} cross-pod overlap pair(s))."
         )
+    if recommended_splits:
+        summary += f" Recommended epic split(s): {len(recommended_splits)}."
 
     cli_commands = {
         "plan": f"cns pod plan --agents {eff_agents}" + (f" --pods {pods}" if pods else ""),
@@ -852,6 +1201,10 @@ def plan_pods(
             "strategy": eff_strategy,
             "mirror_root": eff_mirror_rel,
             "cross_pod_overlap_pairs": cross_pairs,
+            "wavefront_count": wavefront_count,
+            "epic_wavefronts": wf_map,
+            "zero_slack_chain_edges": [[u, v] for u, v in sorted(zero_slack_edges)],
+            "recommended_splits": recommended_splits,
             "tiers": list(topo.get("tiers") or []),
             "assignments": assignments,
             "cli_commands": cli_commands,
