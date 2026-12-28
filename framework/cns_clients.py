@@ -14,7 +14,6 @@ import os
 import re
 import stat
 import sys
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -941,39 +940,67 @@ def _merge_json_mcp_config(
     return new_text, new_text != existing_text
 
 
-def _atomic_write_config(dest: Path, content: bytes, *, mode: int) -> None:
-    """Write ``content`` atomically with fsync and exact POSIX permissions."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_raw = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
-    tmp_path = Path(tmp_raw)
+def _spi_read_bytes(base_root: Path, rel_path: str, *, max_bytes: int = 16 * 1024 * 1024) -> bytes:
+    """Read a confined regular file via ``GitPlainStore.read_local_path_bounded`` (zero raw IO)."""
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(content)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, dest)
-    except BaseException:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
-        raise
+        import cns_storage as _cns_storage  # noqa: PLC0415
+        import cns_storage_git as _cns_storage_git  # noqa: PLC0415
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cns_storage  # type: ignore[no-redef]  # noqa: PLC0415
+        from . import cns_storage_git as _cns_storage_git  # type: ignore[no-redef]  # noqa: PLC0415
+
+    store = _cns_storage_git.GitPlainStore(base_root)
+    viewer = _cns_storage.ViewerContext.for_static_export(viewer_id="cns_mcp_setup")
+    data, truncated = store.read_local_path_bounded(
+        base_root.joinpath(*Path(rel_path).parts),
+        viewer=viewer,
+        max_bytes=max_bytes,
+    )
+    if truncated:
+        raise ValueError(f"Refusing to modify config larger than {max_bytes} bytes: {rel_path}")
+    return data
 
 
-def _create_timestamped_backup(dest: Path) -> Path:
-    """Create a timestamped ``0o600`` ``.bak`` backup alongside ``dest`` without deleting anything."""
+def _spi_write_bytes(base_root: Path, rel_path: str, content: bytes, *, mode: int) -> None:
+    """Write ``content`` atomically via ``GitPlainStore.write_cas`` (zero raw IO, fsync + mode)."""
+    try:
+        import cns_storage as _cns_storage  # noqa: PLC0415
+        import cns_storage_git as _cns_storage_git  # noqa: PLC0415
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cns_storage  # type: ignore[no-redef]  # noqa: PLC0415
+        from . import cns_storage_git as _cns_storage_git  # type: ignore[no-redef]  # noqa: PLC0415
+
+    norm_rel = Path(rel_path).as_posix().lstrip("/")
+    store = _cns_storage_git.GitPlainStore(base_root)
+    ref = _cns_storage.ObjRef(
+        backend=_cns_storage.DEFAULT_BACKEND,
+        mount=_cns_storage.DEFAULT_MOUNT,
+        logical_key=norm_rel,
+    )
+    store.write_cas(
+        ref,
+        content,
+        expected_version=_cns_storage.UNCONDITIONAL,
+        scope_id=_cns_storage.SCOPE_PUBLIC,
+        mode=mode,
+    )
+
+
+def _create_timestamped_backup(base_root: Path, rel_path: str, raw: bytes) -> Path:
+    """Create a timestamped ``0o600`` ``.bak`` backup alongside ``rel_path`` without deleting anything."""
+    dest = base_root.joinpath(*Path(rel_path).parts)
+    rel_parent = Path(rel_path).parent
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    cand = dest.parent / f"{dest.name}.{stamp}.bak"
+    bak_name = f"{dest.name}.{stamp}.bak"
+    bak_rel = (rel_parent / bak_name).as_posix() if str(rel_parent) != "." else bak_name
+    cand = base_root.joinpath(*Path(bak_rel).parts)
     counter = 1
     while cand.exists() or cand.is_symlink():
-        cand = dest.parent / f"{dest.name}.{stamp}_{counter}.bak"
+        bak_name = f"{dest.name}.{stamp}_{counter}.bak"
+        bak_rel = (rel_parent / bak_name).as_posix() if str(rel_parent) != "." else bak_name
+        cand = base_root.joinpath(*Path(bak_rel).parts)
         counter += 1
-    raw = dest.read_bytes()
-    _atomic_write_config(cand, raw, mode=0o600)
+    _spi_write_bytes(base_root, bak_rel, raw, mode=0o600)
     return cand
 
 
@@ -1104,7 +1131,8 @@ def setup_mcp_clients(
             dest = _check_confined_no_symlink(base_root, rel_path)
             item["config_path"] = str(dest)
             exists = dest.is_file()
-            existing_text = dest.read_text(encoding="utf-8") if exists else ""
+            raw_existing = _spi_read_bytes(base_root, rel_path) if exists else b""
+            existing_text = raw_existing.decode("utf-8") if exists else ""
 
             entry, rendered_block = _build_mcp_setup_entry(
                 spec,
@@ -1135,7 +1163,7 @@ def setup_mcp_clients(
                     summary[item["status"]] += 1
                 else:
                     if exists:
-                        backup = _create_timestamped_backup(dest)
+                        backup = _create_timestamped_backup(base_root, rel_path, raw_existing)
                         item["backup_path"] = str(backup)
                         try:
                             existing_mode = stat.S_IMODE(dest.stat().st_mode)
@@ -1146,7 +1174,7 @@ def setup_mcp_clients(
                             write_mode = 0o600
                     else:
                         write_mode = 0o600 if norm_scope == "user" else 0o644
-                    _atomic_write_config(dest, new_text.encode("utf-8"), mode=write_mode)
+                    _spi_write_bytes(base_root, rel_path, new_text.encode("utf-8"), mode=write_mode)
                     item["status"] = "updated" if exists else "created"
                     summary[item["status"]] += 1
         except (OSError, ValueError) as exc:
