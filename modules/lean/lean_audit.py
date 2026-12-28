@@ -18,11 +18,14 @@ Implements `EPIC_010_LEN` (`S1-02`):
 
 from __future__ import annotations
 
+import hashlib
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -675,7 +678,7 @@ def check_axioms_with_lake(
     for raw_g in raw_goals:
         if "\r" in raw_g or "\n" in raw_g:
             return {
-                "available": bool(shutil.which("lake")),
+                "available": bool(lean_dag.detect_lean_executable("lake")),
                 "checked": False,
                 "ok": False,
                 "reason": f"Invalid goal theorem identifier {raw_g!r} (contains newline/CR)",
@@ -684,7 +687,7 @@ def check_axioms_with_lake(
         g = raw_g.strip()
         if not _is_valid_lean_qual_ident(g):
             return {
-                "available": bool(shutil.which("lake")),
+                "available": bool(lean_dag.detect_lean_executable("lake")),
                 "checked": False,
                 "ok": False,
                 "reason": f"Invalid goal theorem identifier {g!r} (must match Lean qualified identifier syntax)",
@@ -699,7 +702,7 @@ def check_axioms_with_lake(
             s_m = str(raw_m)
             if "\r" in s_m or "\n" in s_m:
                 return {
-                    "available": bool(shutil.which("lake")),
+                    "available": bool(lean_dag.detect_lean_executable("lake")),
                     "checked": False,
                     "ok": False,
                     "reason": f"Invalid import identifier {s_m!r} (contains newline/CR)",
@@ -710,7 +713,7 @@ def check_axioms_with_lake(
                 continue
             if not _is_valid_lean_qual_ident(m):
                 return {
-                    "available": bool(shutil.which("lake")),
+                    "available": bool(lean_dag.detect_lean_executable("lake")),
                     "checked": False,
                     "ok": False,
                     "reason": f"Invalid import identifier {m!r} (must match Lean qualified identifier syntax)",
@@ -725,7 +728,7 @@ def check_axioms_with_lake(
         cns_trust._scan_lean_traps(l_root, lake_critical, lake_warnings)
     if lake_critical:
         return {
-            "available": bool(shutil.which("lake")),
+            "available": bool(lean_dag.detect_lean_executable("lake")),
             "checked": False,
             "ok": False,
             "reason": f"Refused to invoke lake due to critical Lakefile security trap(s): {'; '.join(lake_critical)}",
@@ -733,13 +736,13 @@ def check_axioms_with_lake(
             "goals": {},
         }
 
-    lake_bin = shutil.which("lake")
+    lake_bin = lean_dag.detect_lean_executable("lake")
     if not lake_bin:
         return {
             "available": False,
             "checked": False,
             "ok": True,
-            "reason": "lake binary not found in PATH (static soundness checks ran instead)",
+            "reason": "lake binary not found in PATH or ~/.elan/bin (static soundness checks ran instead)",
             "goals": {},
         }
 
@@ -1201,7 +1204,7 @@ def verify_lean_harness(
             "statement_sha256_ok": False,
             "metaprog_clean": False,
             "lake_checked": False,
-            "lake_available": bool(shutil.which("lake")),
+            "lake_available": bool(lean_dag.detect_lean_executable("lake")),
             "findings": [
                 {
                     "file": str(h_path),
@@ -1348,8 +1351,8 @@ def verify_lean_harness(
                 }
             )
 
-    lake_bin = shutil.which("lake")
-    lean4checker_bin = shutil.which("lean4checker")
+    lake_bin = lean_dag.detect_lean_executable("lake")
+    lean4checker_bin = lean_dag.detect_lean_executable("lean4checker")
     lake_checked = False
     lake_ok = True
     lake_output = ""
@@ -1807,19 +1810,724 @@ def evaluate_lean_proof_audit_gate(
     return "accept"
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def compute_statement_sha256(
+    source: Path | str,
+    *,
+    is_file: bool | None = None,
+) -> str:
+    """Compute lowercase 64-char SHA-256 hex digest for a ``*Stmt.lean`` file or statement text."""
+    if is_file is True or isinstance(source, Path):
+        fp = Path(source).expanduser().resolve()
+        if not fp.is_file():
+            raise FileNotFoundError(f"Statement file not found: {fp}")
+        return _sha256_file_hex(fp)
+    if is_file is False:
+        return hashlib.sha256(str(source).encode("utf-8")).hexdigest()
+    raw = str(source)
+    if "\n" not in raw and "\r" not in raw:
+        cand = Path(raw).expanduser()
+        if cand.is_file():
+            return _sha256_file_hex(cand.resolve())
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def verify_statement_pin(
+    statement_path: Path | str,
+    expected_statement_sha256: str,
+) -> dict[str, Any]:
+    """Check a locked ``*Stmt.lean`` file against its pinned ``statement_sha256``."""
+    sp = Path(statement_path).expanduser().resolve()
+    exp = str(expected_statement_sha256 or "").strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(exp):
+        return {
+            "ok": False,
+            "path": str(sp),
+            "actual_sha256": None,
+            "expected_sha256": exp,
+            "drifted": True,
+            "reason": f"Malformed expected_statement_sha256: {expected_statement_sha256!r}",
+        }
+    if not sp.is_file():
+        return {
+            "ok": False,
+            "path": str(sp),
+            "actual_sha256": None,
+            "expected_sha256": exp,
+            "drifted": True,
+            "reason": f"Statement file not found: {sp}",
+        }
+    actual = _sha256_file_hex(sp).lower()
+    ok = actual == exp
+    return {
+        "ok": ok,
+        "path": str(sp),
+        "actual_sha256": actual,
+        "expected_sha256": exp,
+        "drifted": not ok,
+        "reason": "" if ok else f"statement_sha256 drift detected (actual={actual}, expected={exp})",
+    }
+
+
+def _build_header_typecheck_snippet(finfo: lean_dag.LeanFileInfo) -> str:
+    """Build an ephemeral stdin snippet that typechecks bare theorem/lemma headers without ``sorry``."""
+    lines: list[str] = []
+    for imp in finfo.imports:
+        if _is_valid_lean_qual_ident(imp):
+            lines.append(f"import {imp}")
+    if any(not d.body for d in finfo.decls if d.kind in ("theorem", "lemma")):
+        idx = 0
+        for d in finfo.decls:
+            if d.kind not in ("theorem", "lemma"):
+                continue
+            if d.body:
+                lines.append(f"{d.signature} := {d.body}")
+                continue
+            colon_idx = _find_top_level_colon(d.signature)
+            if colon_idx < 0:
+                lines.append(d.signature)
+                continue
+            head = d.signature[:colon_idx].strip()
+            ret_type = d.signature[colon_idx + 1 :].strip()
+            # Replace leading theorem/lemma header with a Prop-checking def (zero sorry/axiom)
+            m_hdr = re.match(
+                r"^(?:(?:private|protected|noncomputable|unsafe|partial|scoped|local)\s+)*"
+                r"(?:theorem|lemma)\s+(?:«[^»]+»|[A-Za-z0-9_'.?!\u0370-\u03ff\u1f00-\u1fff]+)"
+                r"(\s*\.\{[^}]*\})?(.*)$",
+                head,
+            )
+            if m_hdr:
+                univ = m_hdr.group(1) or ""
+                binders = (m_hdr.group(2) or "").strip()
+                lines.append(f"def _cns_stmt_check_{idx}{univ} {binders} : Prop := {ret_type}".replace("  ", " "))
+                idx += 1
+            else:
+                lines.append(d.signature)
+        return "\n".join(lines) + "\n"
+    return finfo.raw_text
+
+
+def admit_needed_lemma(
+    statement_source: str | None = None,
+    *,
+    statement_path: Path | str | None = None,
+    expected_statement_sha256: str | None = None,
+    repo_root: Path | str | None = None,
+    lemma_name: str | None = None,
+    header_typecheck: bool = True,
+    require_lean: bool = False,
+    allow_tactic_dirs: tuple[str, ...] | list[str] | None = None,
+    strict_metaprog: bool = True,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Statement-first ``NEEDED_LEMMA`` admission gate.
+
+    Rejects vacuous goals (``False -> P``, ``Empty -> P``, trivial ``True``, contradictory
+    hypotheses, conclusion == hypothesis, unsatisfiable ``Nat`` bounds), soundness escapes
+    (``sorry``, ``admit``, ``axiom``, ``native_decide``, untrusted metaprogramming),
+    statement SHA-256 drift against locked ``*Stmt.lean`` pins, and optional header
+    typecheck failures when ``lake``/``lean`` is installed.
+    """
+    findings: list[dict[str, Any]] = []
+    if statement_path is None and statement_source is None:
+        return {
+            "ok": False,
+            "admitted": False,
+            "lemma_name": lemma_name,
+            "file": "",
+            "locked": False,
+            "statement_sha256": "",
+            "expected_statement_sha256": expected_statement_sha256,
+            "statement_sha256_ok": False,
+            "drifted": False,
+            "decls": [],
+            "soundness_findings": [],
+            "vacuity_findings": [],
+            "unused_premises": [],
+            "toolchain_available": False,
+            "typecheck_tool": None,
+            "typecheck_checked": False,
+            "typecheck_ok": False,
+            "typecheck_output": "",
+            "findings": [
+                {
+                    "file": "",
+                    "rule": "missing_statement_input",
+                    "severity": "error",
+                    "message": "Provide either statement_source or statement_path",
+                }
+            ],
+        }
+
+    root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+    raw_text = ""
+    stmt_sha = ""
+    rel = "<needed_lemma>.lean"
+    mod_name = "NeededLemmaStmt"
+    is_locked = True
+    if statement_path is not None:
+        sp = Path(statement_path).expanduser().resolve()
+        if not sp.is_file():
+            return {
+                "ok": False,
+                "admitted": False,
+                "lemma_name": lemma_name,
+                "file": str(sp),
+                "locked": False,
+                "statement_sha256": "",
+                "expected_statement_sha256": expected_statement_sha256,
+                "statement_sha256_ok": False,
+                "drifted": False,
+                "decls": [],
+                "soundness_findings": [],
+                "vacuity_findings": [],
+                "unused_premises": [],
+                "toolchain_available": False,
+                "typecheck_tool": None,
+                "typecheck_checked": False,
+                "typecheck_ok": False,
+                "typecheck_output": "",
+                "findings": [
+                    {
+                        "file": str(sp),
+                        "rule": "missing_statement_file",
+                        "severity": "error",
+                        "message": f"Statement file not found: {sp}",
+                    }
+                ],
+            }
+        raw_bytes = _read_file_bytes(sp)
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        stmt_sha = hashlib.sha256(raw_bytes).hexdigest()
+        mod_name = sp.stem
+        if root is not None:
+            try:
+                rel = sp.relative_to(root).as_posix()
+            except ValueError:
+                rel = sp.name
+            is_locked = lean_dag.is_locked_lean_path(rel, lean_dag.configured_locked_patterns(root))
+        else:
+            rel = sp.name
+            is_locked = lean_dag.is_locked_lean_path(rel)
+    else:
+        raw_text = str(statement_source or "")
+        stmt_sha = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+
+    stmt_sha_ok = True
+    drifted = False
+    exp_norm: str | None = None
+    if expected_statement_sha256 is not None:
+        exp_norm = str(expected_statement_sha256).strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(exp_norm) or stmt_sha.lower() != exp_norm:
+            stmt_sha_ok = False
+            drifted = True
+            findings.append(
+                {
+                    "file": rel,
+                    "rule": "statement_sha256_mismatch",
+                    "severity": "error",
+                    "message": (
+                        f"{rel}: statement_sha256 mismatch (actual={stmt_sha}, expected={exp_norm})"
+                    ),
+                }
+            )
+
+    finfo = lean_dag.parse_lean_source(raw_text, file_path=rel, module_name=mod_name, locked=is_locked)
+    thm_decls = [d for d in finfo.decls if d.kind in ("theorem", "lemma")]
+    if not thm_decls:
+        findings.append(
+            {
+                "file": rel,
+                "rule": "missing_lemma_declaration",
+                "severity": "error",
+                "message": f"{rel}: NEEDED_LEMMA must declare at least one `theorem` or `lemma`",
+            }
+        )
+    elif lemma_name:
+        if not any(d.qualname == lemma_name or d.name == lemma_name for d in thm_decls):
+            findings.append(
+                {
+                    "file": rel,
+                    "rule": "lemma_name_not_found",
+                    "severity": "error",
+                    "message": f"{rel}: declared theorem/lemma `{lemma_name}` not found",
+                }
+            )
+
+    soundness_findings = scan_lean_soundness(
+        finfo,
+        allow_tactic_dirs=allow_tactic_dirs,
+        strict_metaprog=strict_metaprog,
+    )
+    findings.extend(soundness_findings)
+
+    vac_res = scan_vacuity(finfo)
+    # Fail closed: every vacuity finding rejects NEEDED_LEMMA admission at birth
+    vacuity_findings = [
+        {**v, "severity": "error"} for v in vac_res["vacuity"]
+    ]
+    findings.extend(vacuity_findings)
+
+    # Also detect trivial Prop alias definitions (`def target : Prop := True` / `False -> ...`)
+    for d in finfo.decls:
+        if d.kind in ("def", "abbrev") and d.body:
+            sig_norm = _normalize_expr(d.signature)
+            if sig_norm.endswith(": Prop") or sig_norm.endswith(":Prop"):
+                body_norm = _normalize_expr(d.body)
+                if body_norm == "True":
+                    hit = {
+                        "file": d.file,
+                        "line": d.line,
+                        "decl": d.qualname,
+                        "rule": "trivial_true_goal",
+                        "severity": "error",
+                        "message": f"{d.file}:{d.line}: `{d.qualname}` defines trivial `Prop := True`",
+                    }
+                    vacuity_findings.append(hit)
+                    findings.append(hit)
+                elif body_norm.startswith(("False →", "Empty →", "PEmpty →")):
+                    hit = {
+                        "file": d.file,
+                        "line": d.line,
+                        "decl": d.qualname,
+                        "rule": "vacuous_false_premise",
+                        "severity": "error",
+                        "message": f"{d.file}:{d.line}: `{d.qualname}` defines vacuous implication from uninhabited premise",
+                    }
+                    vacuity_findings.append(hit)
+                    findings.append(hit)
+
+    toolchain = lean_dag.detect_lean_toolchain()
+    toolchain_avail = bool(toolchain["lake"]["available"] or toolchain["lean"]["available"])
+    typecheck_tool: str | None = None
+    typecheck_checked = False
+    typecheck_ok = True
+    typecheck_output = ""
+
+    if header_typecheck and not findings:
+        l_root = lean_dag.detect_lean_root(root) if root is not None else None
+        lake_critical: list[str] = []
+        lake_warnings: list[str] = []
+        if root is not None:
+            cns_trust._scan_lean_traps(root, lake_critical, lake_warnings)
+        if l_root is not None and root is not None and l_root != root and not l_root.is_relative_to(root):
+            cns_trust._scan_lean_traps(l_root, lake_critical, lake_warnings)
+        if lake_critical:
+            typecheck_ok = False
+            findings.append(
+                {
+                    "file": rel,
+                    "rule": "lakefile_rce_trap",
+                    "severity": "error",
+                    "message": f"Refused to invoke Lean toolchain due to Lakefile trap(s): {'; '.join(lake_critical)}",
+                }
+            )
+        else:
+            has_lakefile = l_root is not None and (
+                (l_root / "lakefile.lean").is_file() or (l_root / "lakefile.toml").is_file()
+            )
+            cmd: list[str] | None = None
+            if toolchain["lake"]["available"] and has_lakefile:
+                cmd = [str(toolchain["lake"]["path"]), "env", "lean", "--stdin"]
+                typecheck_tool = "lake"
+            elif toolchain["lean"]["available"]:
+                cmd = [str(toolchain["lean"]["path"]), "--stdin"]
+                typecheck_tool = "lean"
+            elif toolchain["lake"]["available"]:
+                cmd = [str(toolchain["lake"]["path"]), "env", "lean", "--stdin"]
+                typecheck_tool = "lake"
+
+            if cmd is None:
+                if require_lean:
+                    typecheck_ok = False
+                    findings.append(
+                        {
+                            "file": rel,
+                            "rule": "lean_unavailable",
+                            "severity": "error",
+                            "message": "lake/lean binary required for NEEDED_LEMMA header typecheck but not found in PATH or ~/.elan/bin",
+                        }
+                    )
+            else:
+                typecheck_checked = True
+                snippet = _build_header_typecheck_snippet(finfo)
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        input=snippet,
+                        cwd=str(l_root) if l_root is not None else None,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        check=False,
+                    )
+                    typecheck_output = "\n".join(p for p in (proc.stdout, proc.stderr) if p).strip()
+                    if proc.returncode != 0:
+                        typecheck_ok = False
+                        findings.append(
+                            {
+                                "file": rel,
+                                "rule": "header_typecheck_failed",
+                                "severity": "error",
+                                "message": f"{rel}: header typecheck failed (rc={proc.returncode}): {typecheck_output[:400]}",
+                            }
+                        )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    typecheck_ok = False
+                    findings.append(
+                        {
+                            "file": rel,
+                            "rule": "header_typecheck_error",
+                            "severity": "error",
+                            "message": f"{rel}: header typecheck invocation failed: {exc}",
+                        }
+                    )
+
+    admitted = (not findings) and stmt_sha_ok and typecheck_ok
+    return {
+        "ok": admitted,
+        "admitted": admitted,
+        "lemma_name": lemma_name or (thm_decls[0].qualname if thm_decls else None),
+        "file": rel,
+        "locked": is_locked,
+        "statement_sha256": stmt_sha,
+        "expected_statement_sha256": exp_norm,
+        "statement_sha256_ok": stmt_sha_ok,
+        "drifted": drifted,
+        "decls": [d.qualname for d in finfo.decls],
+        "soundness_findings": soundness_findings,
+        "vacuity_findings": vacuity_findings,
+        "unused_premises": vac_res["unused_premises"],
+        "toolchain_available": toolchain_avail,
+        "typecheck_tool": typecheck_tool,
+        "typecheck_checked": typecheck_checked,
+        "typecheck_ok": typecheck_ok,
+        "typecheck_output": typecheck_output,
+        "findings": findings,
+    }
+
+
+def _count_lean_proof_tokens(proof_text: str) -> int:
+    """Count non-whitespace tokens in comment/string-stripped Lean proof text."""
+    stripped = lean_dag.strip_lean_comments_and_strings(proof_text)
+    return len(re.findall(r"[A-Za-z0-9_'.?!\u0370-\u03ff\u1f00-\u1fff]+|[^\sA-Za-z0-9_'.?!\u0370-\u03ff\u1f00-\u1fff]", stripped))
+
+
+@dataclass
+class RollUpCandidate:
+    """Candidate proof branch evaluated by ``RollUpDecisionNode``."""
+
+    branch_id: str
+    statement_sha256: str
+    axiom_count: int = 0
+    proof_tokens: int | None = None
+    check_time_ms: float | None = None
+    verified: bool = False
+    verify_receipt_sha: str = ""
+    harness_ok: bool | None = None
+    no_vacuity_clean: bool = True
+    vacuity_count: int = 0
+    soundness_findings: list[dict[str, Any]] = field(default_factory=list)
+    axioms: list[str] = field(default_factory=list)
+    proof_text: str = ""
+    helper_lemmas: list[dict[str, Any] | str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_obj(cls, obj: RollUpCandidate | dict[str, Any]) -> RollUpCandidate:
+        if isinstance(obj, RollUpCandidate):
+            return obj
+        if not isinstance(obj, dict):
+            raise TypeError(f"Expected RollUpCandidate or dict, got {type(obj).__name__}")
+        axioms_raw = obj.get("axioms")
+        axioms_list = [str(a).strip() for a in axioms_raw if str(a).strip()] if isinstance(axioms_raw, (list, tuple, set)) else []
+        if "axiom_count" in obj and obj["axiom_count"] is not None:
+            ax_count = obj["axiom_count"]
+        else:
+            ax_count = len(axioms_list)
+        verified_flag = obj.get("verified")
+        if verified_flag is None:
+            verified_flag = obj.get("receipt_verified", False)
+        return cls(
+            branch_id=str(obj.get("branch_id") or "").strip(),
+            statement_sha256=str(obj.get("statement_sha256") or "").strip(),
+            axiom_count=ax_count,  # type: ignore[arg-type]
+            proof_tokens=obj.get("proof_tokens"),
+            check_time_ms=obj.get("check_time_ms"),
+            verified=bool(verified_flag),
+            verify_receipt_sha=str(obj.get("verify_receipt_sha") or "").strip(),
+            harness_ok=obj.get("harness_ok"),
+            no_vacuity_clean=bool(obj.get("no_vacuity_clean", True)),
+            vacuity_count=obj.get("vacuity_count", 0),
+            soundness_findings=list(obj.get("soundness_findings") or []),
+            axioms=axioms_list,
+            proof_text=str(obj.get("proof_text") or ""),
+            helper_lemmas=list(obj.get("helper_lemmas") or []),
+            metadata=dict(obj.get("metadata") or {}),
+        )
+
+
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _is_nonneg_number(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(float(val))
+        and float(val) >= 0.0
+    )
+
+
+def select_rollup_winner(
+    candidates: list[RollUpCandidate | dict[str, Any]],
+    *,
+    expected_statement_sha256: str | None = None,
+    require_receipt_sha: bool = True,
+) -> dict[str, Any]:
+    """``RollUpDecisionNode`` deterministic proof-compression tie-break & helper retention.
+
+    Selects ``argmin(axiom_count, proof_tokens, check_time_ms, branch_id)`` strictly over
+    sound, receipt-verified, zero-vacuity candidates matching ``expected_statement_sha256``.
+    Never deletes superseded branches and retains verified helper lemmas from superseded
+    racing branches for Cortex reuse (``retained_helper_lemmas``).
+    """
+    exp_sha: str | None = None
+    if expected_statement_sha256 is not None:
+        exp_sha = str(expected_statement_sha256).strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(exp_sha):
+            return {
+                "ok": False,
+                "decision": "deny_statement_sha_drift",
+                "winner": None,
+                "winner_branch_id": None,
+                "tie_break_key": None,
+                "eligible_branches": [],
+                "superseded_branches": [],
+                "rejected_branches": [],
+                "retained_branches": [],
+                "retained_helper_lemmas": [],
+                "expected_statement_sha256": exp_sha,
+                "error": f"Malformed expected_statement_sha256: {expected_statement_sha256!r}",
+            }
+
+    normalized = [RollUpCandidate.from_obj(c) for c in candidates]
+    eligible: list[tuple[tuple[int, int, float, str], RollUpCandidate, int, float, int]] = []
+    rejected: list[dict[str, Any]] = []
+    eligible_ids: set[str] = set()
+    retained_branch_ids: list[str] = [c.branch_id for c in normalized if c.branch_id]
+
+    for cand in normalized:
+        reasons: list[str] = []
+        if not cand.branch_id:
+            reasons.append("missing_branch_id")
+        if not cand.verified:
+            reasons.append("unverified_branch")
+        if require_receipt_sha and not _SHA256_HEX_RE.fullmatch(cand.verify_receipt_sha.lower()):
+            reasons.append("missing_or_invalid_verify_receipt_sha")
+        if cand.harness_ok is False:
+            reasons.append("verify_harness_failed")
+        if (not cand.no_vacuity_clean) or (isinstance(cand.vacuity_count, int) and not isinstance(cand.vacuity_count, bool) and cand.vacuity_count > 0):
+            reasons.append("vacuous_proof")
+        if cand.soundness_findings:
+            reasons.append("soundness_findings_present")
+        non_std_axioms = [a for a in cand.axioms if a not in STANDARD_AXIOMS]
+        if non_std_axioms:
+            reasons.append(f"non_standard_axioms:{','.join(sorted(set(non_std_axioms)))}")
+
+        cand_sha = cand.statement_sha256.lower()
+        if exp_sha is not None:
+            if not _SHA256_HEX_RE.fullmatch(cand_sha) or cand_sha != exp_sha:
+                reasons.append("statement_sha_drift")
+        elif cand_sha and not _SHA256_HEX_RE.fullmatch(cand_sha):
+            reasons.append("invalid_statement_sha256")
+
+        if not _is_nonneg_int(cand.axiom_count):
+            reasons.append("invalid_axiom_count")
+            ax_count = 0
+        else:
+            ax_count = max(int(cand.axiom_count), len(cand.axioms))
+
+        if cand.proof_tokens is not None:
+            if not _is_nonneg_int(cand.proof_tokens):
+                reasons.append("invalid_proof_tokens")
+                p_tokens = 0
+            else:
+                p_tokens = int(cand.proof_tokens)
+        elif cand.proof_text:
+            p_tokens = _count_lean_proof_tokens(cand.proof_text)
+        else:
+            reasons.append("missing_proof_tokens")
+            p_tokens = 0
+
+        if not _is_nonneg_number(cand.check_time_ms):
+            reasons.append("invalid_check_time_ms")
+            c_ms = 0.0
+        else:
+            c_ms = float(cand.check_time_ms)  # type: ignore[arg-type]
+
+        if reasons:
+            rejected.append({"branch_id": cand.branch_id, "reasons": reasons})
+            continue
+
+        key = (ax_count, p_tokens, c_ms, cand.branch_id)
+        eligible.append((key, cand, ax_count, c_ms, p_tokens))
+        eligible_ids.add(cand.branch_id)
+
+    # Check statement_sha256 consensus when no explicit expected_statement_sha256 was pinned
+    if exp_sha is None and eligible:
+        distinct_shas = sorted({c.statement_sha256.lower() for _k, c, _a, _t, _p in eligible if c.statement_sha256})
+        if len(distinct_shas) > 1:
+            return {
+                "ok": False,
+                "decision": "deny_statement_sha_drift",
+                "winner": None,
+                "winner_branch_id": None,
+                "tie_break_key": None,
+                "eligible_branches": [],
+                "superseded_branches": [],
+                "rejected_branches": rejected,
+                "retained_branches": retained_branch_ids,
+                "retained_helper_lemmas": [],
+                "expected_statement_sha256": None,
+                "error": f"Eligible candidates disagree on statement_sha256: {distinct_shas}",
+            }
+
+    if not eligible:
+        return {
+            "ok": False,
+            "decision": "deny_no_eligible_candidate",
+            "winner": None,
+            "winner_branch_id": None,
+            "tie_break_key": None,
+            "eligible_branches": [],
+            "superseded_branches": [],
+            "rejected_branches": rejected,
+            "retained_branches": retained_branch_ids,
+            "retained_helper_lemmas": [],
+            "expected_statement_sha256": exp_sha,
+        }
+
+    eligible.sort(key=lambda item: item[0])
+    win_key, win_cand, win_ax, win_ms, win_tokens = eligible[0]
+    superseded_ids = [item[1].branch_id for item in eligible[1:]]
+
+    def _serialize_cand(c: RollUpCandidate, ax: int, toks: int, ms: float) -> dict[str, Any]:
+        return {
+            "branch_id": c.branch_id,
+            "statement_sha256": c.statement_sha256.lower(),
+            "verify_receipt_sha": c.verify_receipt_sha.lower() if c.verify_receipt_sha else "",
+            "axiom_count": ax,
+            "proof_tokens": toks,
+            "check_time_ms": ms,
+            "axioms": list(c.axioms),
+            "metadata": dict(c.metadata),
+        }
+
+    # Retain proved helper lemmas from superseded racing branches (and individually verified
+    # helpers from rejected branches) without ever retaining unverified/vacuous lemmas.
+    best_helpers: dict[str, tuple[tuple[int, int, float, str], dict[str, Any]]] = {}
+    for cand in normalized:
+        if cand.branch_id == win_cand.branch_id:
+            continue
+        parent_eligible = cand.branch_id in eligible_ids
+        for raw_h in cand.helper_lemmas:
+            if isinstance(raw_h, str):
+                if not parent_eligible:
+                    continue
+                h_name = raw_h.strip()
+                if not h_name:
+                    continue
+                h_entry: dict[str, Any] = {
+                    "name": h_name,
+                    "statement_sha256": "",
+                    "verify_receipt_sha": cand.verify_receipt_sha.lower(),
+                    "axiom_count": 0,
+                    "proof_tokens": 0,
+                    "check_time_ms": 0.0,
+                    "source_branch_id": cand.branch_id,
+                    "cortex_fact_type": "PROVED",
+                }
+                dedup_key = h_name
+                h_rank = (0, 0, 0.0, cand.branch_id)
+            elif isinstance(raw_h, dict):
+                h_name = str(raw_h.get("name") or "").strip()
+                if not h_name:
+                    continue
+                h_verified = raw_h.get("verified", parent_eligible)
+                h_sound = raw_h.get("soundness_clean", True)
+                h_vac_clean = raw_h.get("vacuity_clean", True)
+                h_rsha = str(raw_h.get("verify_receipt_sha") or (cand.verify_receipt_sha if parent_eligible else "")).strip().lower()
+                h_axioms = [str(a).strip() for a in (raw_h.get("axioms") or []) if str(a).strip()]
+                if any(a not in STANDARD_AXIOMS for a in h_axioms):
+                    continue
+                if (not h_verified) or (not h_sound) or (not h_vac_clean):
+                    continue
+                if require_receipt_sha and not _SHA256_HEX_RE.fullmatch(h_rsha):
+                    continue
+                h_stmt_sha = str(raw_h.get("statement_sha256") or "").strip().lower()
+                h_ax = int(raw_h.get("axiom_count", len(h_axioms))) if _is_nonneg_int(raw_h.get("axiom_count", len(h_axioms))) else len(h_axioms)
+                h_tok = int(raw_h.get("proof_tokens", 0)) if _is_nonneg_int(raw_h.get("proof_tokens", 0)) else 0
+                h_ms = float(raw_h.get("check_time_ms", 0.0)) if _is_nonneg_number(raw_h.get("check_time_ms", 0.0)) else 0.0
+                h_entry = {
+                    "name": h_name,
+                    "statement_sha256": h_stmt_sha,
+                    "verify_receipt_sha": h_rsha,
+                    "axiom_count": h_ax,
+                    "proof_tokens": h_tok,
+                    "check_time_ms": h_ms,
+                    "axioms": h_axioms,
+                    "source_branch_id": cand.branch_id,
+                    "cortex_fact_type": "PROVED",
+                }
+                dedup_key = h_stmt_sha or h_name
+                h_rank = (h_ax, h_tok, h_ms, cand.branch_id)
+            else:
+                continue
+
+            prev = best_helpers.get(dedup_key)
+            if prev is None or h_rank < prev[0]:
+                best_helpers[dedup_key] = (h_rank, h_entry)
+
+    retained_helpers = [best_helpers[k][1] for k in sorted(best_helpers)]
+    return {
+        "ok": True,
+        "decision": "allow_commit_and_supersede",
+        "winner": _serialize_cand(win_cand, win_ax, win_tokens, win_ms),
+        "winner_branch_id": win_cand.branch_id,
+        "tie_break_key": [win_key[0], win_key[1], win_key[2], win_key[3]],
+        "eligible_branches": [
+            _serialize_cand(c, ax, toks, ms) for _k, c, ax, ms, toks in eligible
+        ],
+        "superseded_branches": superseded_ids,
+        "rejected_branches": rejected,
+        "retained_branches": retained_branch_ids,
+        "retained_helper_lemmas": retained_helpers,
+        "expected_statement_sha256": exp_sha,
+    }
+
+
 __all__ = [
     "DEFAULT_ALLOW_TACTIC_DIRS",
     "STANDARD_AXIOMS",
     "VALID_LEAN_AUDIT_DECISIONS",
     "VALID_LEAN_AXIOM_CLASSES",
     "VALID_LEAN_METAPROG_FLAGS",
+    "RollUpCandidate",
+    "admit_needed_lemma",
     "audit_lean_file",
     "audit_lean_project",
     "check_axioms_with_lake",
+    "compute_statement_sha256",
     "detect_dirty_locked_lean_paths",
     "evaluate_lean_proof_audit_gate",
     "prune_dead_branches",
     "scan_lean_soundness",
     "scan_vacuity",
+    "select_rollup_winner",
     "verify_lean_harness",
+    "verify_statement_pin",
 ]

@@ -15,11 +15,15 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import shutil
+import subprocess
 import sys
+import time
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Iterable
 
 _HERE = Path(__file__).resolve().parent
 for _cand in (_HERE.parent.parent, _HERE.parent.parent / "framework"):
@@ -1440,6 +1444,551 @@ def sync_lean_cards(
     }
 
 
+def _elan_bin_candidates() -> list[Path]:
+    """Return candidate ``elan`` bin directories without hardcoding user-specific paths."""
+    cands: list[Path] = []
+    elan_home = str(os.environ.get("ELAN_HOME") or "").strip()
+    if elan_home:
+        cands.append(Path(elan_home).expanduser() / "bin")
+    home_elan = Path.home() / ".elan" / "bin"
+    if home_elan not in cands:
+        cands.append(home_elan)
+    return cands
+
+
+def detect_lean_executable(name: str, *, include_elan: bool = True) -> str | None:
+    """Resolve a Lean toolchain executable across ``PATH`` and ``~/.elan/bin`` (or ``$ELAN_HOME/bin``).
+
+    Uses ``shutil.which`` for candidate checks so tests monkeypatching ``shutil.which``
+    keep full deterministic control.
+    """
+    clean = str(name or "").strip()
+    if not clean:
+        return None
+    found = shutil.which(clean)
+    if found:
+        return found
+    if include_elan:
+        exe_name = clean
+        if os.name == "nt" and not exe_name.lower().endswith(".exe"):
+            exe_name = f"{exe_name}.exe"
+        for bin_dir in _elan_bin_candidates():
+            cand = bin_dir / exe_name
+            hit = shutil.which(str(cand))
+            if hit:
+                return hit
+    return None
+
+
+def detect_lean_toolchain(*, include_elan: bool = True) -> dict[str, Any]:
+    """Detect ``lake``, ``lean``, and ``lean4checker`` across ``PATH`` and ``~/.elan/bin``."""
+    def _probe(exe: str) -> dict[str, Any]:
+        in_path = shutil.which(exe)
+        if in_path:
+            return {"available": True, "path": in_path, "source": "path"}
+        if include_elan:
+            in_elan = detect_lean_executable(exe, include_elan=True)
+            if in_elan:
+                return {"available": True, "path": in_elan, "source": "elan"}
+        return {"available": False, "path": None, "source": None}
+
+    lake_info = _probe("lake")
+    lean_info = _probe("lean")
+    checker_info = _probe("lean4checker")
+    elan_bin_found: str | None = None
+    for cand in _elan_bin_candidates():
+        try:
+            if cand.is_dir():
+                elan_bin_found = str(cand)
+                break
+        except OSError:
+            continue
+    return {
+        "available": bool(lake_info["available"] and lean_info["available"]),
+        "lake": lake_info,
+        "lean": lean_info,
+        "lean4checker": checker_info,
+        "elan_bin": elan_bin_found,
+    }
+
+
+def compute_antichain_levels(module_imports: dict[str, list[str]]) -> list[list[str]]:
+    """Decompose an acyclic module import graph into parallelizable topological antichain levels.
+
+    Dependencies appear in strictly earlier levels than dependents, so every module within
+    a given level is mutually independent and safe to verify concurrently. Raises
+    ``LeanDagCycleError`` (fail-closed) when any import cycle or self-loop is present.
+    """
+    adj: dict[str, list[str]] = {
+        m: [d for d in deps if d in module_imports]
+        for m, deps in module_imports.items()
+    }
+    cycles = _find_cycles(adj)
+    if cycles:
+        raise LeanDagCycleError("module import", cycles)
+
+    if not adj:
+        return []
+
+    memo: dict[str, int] = {}
+
+    def _level(mod: str) -> int:
+        if mod in memo:
+            return memo[mod]
+        deps = adj.get(mod, ())
+        lvl = 0 if not deps else (1 + max(_level(d) for d in deps))
+        memo[mod] = lvl
+        return lvl
+
+    buckets: dict[int, list[str]] = defaultdict(list)
+    for mod in sorted(adj):
+        buckets[_level(mod)].append(mod)
+    return [sorted(buckets[k]) for k in sorted(buckets)]
+
+
+def compute_forward_cone(
+    dag_or_imports: LeanProjectDAG | dict[str, list[str]],
+    changed_modules: Iterable[str],
+) -> list[str]:
+    """Compute incremental forward cone ``Reach+(G_mod, delta_F)`` of modules impacted by changes.
+
+    Accepts either a ``LeanProjectDAG`` (allowing module names or repo/lean-root relative
+    ``.lean`` paths in ``changed_modules``) or a raw ``module_imports`` dict.
+    """
+    if isinstance(dag_or_imports, LeanProjectDAG):
+        module_imports = dag_or_imports.module_imports
+        file_to_mod: dict[str, str] = {}
+        lean_root = Path(dag_or_imports.lean_root)
+        repo_root = Path(dag_or_imports.repo_root)
+        for mod, rel_path in dag_or_imports.module_to_file.items():
+            norm_rel = _normalize_rel(rel_path)
+            file_to_mod[norm_rel] = mod
+            try:
+                lr_rel = (repo_root / norm_rel).resolve().relative_to(lean_root.resolve()).as_posix()
+                file_to_mod[_normalize_rel(lr_rel)] = mod
+            except (OSError, ValueError):
+                pass
+    else:
+        module_imports = dag_or_imports
+        file_to_mod = {}
+
+    reverse_adj: dict[str, list[str]] = defaultdict(list)
+    for mod, deps in module_imports.items():
+        for dep in deps:
+            if dep in module_imports:
+                reverse_adj[dep].append(mod)
+
+    visited: set[str] = set()
+    q: deque[str] = deque()
+    for raw in changed_modules:
+        tok = str(raw or "").strip()
+        if not tok:
+            continue
+        resolved: str | None = None
+        if tok in module_imports:
+            resolved = tok
+        else:
+            norm_tok = _normalize_rel(tok)
+            if norm_tok in file_to_mod:
+                resolved = file_to_mod[norm_tok]
+            elif norm_tok.endswith(".lean"):
+                stem_mod = norm_tok[:-5].replace("/", ".")
+                if stem_mod in module_imports:
+                    resolved = stem_mod
+        if resolved and resolved not in visited:
+            visited.add(resolved)
+            q.append(resolved)
+
+    while q:
+        cur = q.popleft()
+        for consumer in reverse_adj.get(cur, ()):
+            if consumer not in visited:
+                visited.add(consumer)
+                q.append(consumer)
+
+    return sorted(visited)
+
+
+def seed_cow_lake_cache(
+    src_lake_build: Path | str,
+    dst_lake_build: Path | str,
+    *,
+    allow_fallback: bool = True,
+) -> dict[str, Any]:
+    """Seed a target ``.lake/build`` directory via single-shot recursive CoW clone.
+
+    Reuses ``cns_worktree._audit_cow_directory`` and ``cns_worktree._cow_copy_directory``
+    when available, refusing symlinks/escapes and never mutating an existing target.
+    """
+    src = Path(src_lake_build).expanduser().resolve()
+    dst = Path(dst_lake_build).expanduser()
+    if dst.exists():
+        return {"ok": True, "seeded": False, "mode": "existing", "src": str(src), "dst": str(dst)}
+    if not src.is_dir():
+        return {
+            "ok": False,
+            "seeded": False,
+            "mode": "missing_source",
+            "src": str(src),
+            "dst": str(dst),
+            "reason": f"Warm .lake/build cache not found: {src}",
+        }
+
+    try:
+        import cns_worktree  # noqa: PLC0415
+    except ImportError:
+        cns_worktree = None  # type: ignore[assignment]
+
+    if cns_worktree is not None and hasattr(cns_worktree, "_audit_cow_directory") and hasattr(cns_worktree, "_cow_copy_directory"):
+        audit = cns_worktree._audit_cow_directory(src, src, src)
+        if audit.get("has_dirty") or audit.get("blocked_secrets"):
+            return {
+                "ok": False,
+                "seeded": False,
+                "mode": "audit_rejected",
+                "src": str(src),
+                "dst": str(dst),
+                "reason": "Warm .lake/build cache failed symlink/secret hygiene audit",
+                "skipped": list(audit.get("skipped") or []),
+            }
+        mode, copied_ok = cns_worktree._cow_copy_directory(src, dst, allow_fallback=allow_fallback)
+        return {
+            "ok": bool(copied_ok),
+            "seeded": bool(copied_ok),
+            "mode": mode,
+            "src": str(src),
+            "dst": str(dst),
+        }
+
+    # Minimal stdlib fallback when cns_worktree is unavailable
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        dp = Path(dirpath)
+        if dp.is_symlink():
+            return {"ok": False, "seeded": False, "mode": "audit_rejected", "src": str(src), "dst": str(dst), "reason": "symlink in warm cache"}
+        for name in [*dirnames, *filenames]:
+            p = dp / name
+            if p.is_symlink():
+                return {"ok": False, "seeded": False, "mode": "audit_rejected", "src": str(src), "dst": str(dst), "reason": f"symlink in warm cache: {p.name}"}
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["cp", "-cR", "--", str(src), str(dst)] if sys.platform == "darwin" else [
+        "cp", "-a", "--reflink=auto" if allow_fallback else "--reflink=always", "--", str(src), str(dst),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, shell=False, timeout=120.0)
+        if proc.returncode == 0:
+            return {"ok": True, "seeded": True, "mode": "cow", "src": str(src), "dst": str(dst)}
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if allow_fallback:
+        shutil.copytree(src, dst, symlinks=False, dirs_exist_ok=True)
+        return {"ok": True, "seeded": True, "mode": "fallback", "src": str(src), "dst": str(dst)}
+    return {"ok": False, "seeded": False, "mode": "failed", "src": str(src), "dst": str(dst)}
+
+
+def verify_lean_dag_parallel(
+    repo_root: Path | str,
+    *,
+    lean_root: Path | str | None = None,
+    changed_modules: Iterable[str] | None = None,
+    goal_theorems: list[str] | None = None,
+    max_workers: int = 4,
+    warm_lake_build: Path | str | None = None,
+    allow_cow_fallback: bool = True,
+    run_axiom_check: bool = True,
+    run_lean4checker: bool = False,
+    timeout: int = 60,
+) -> dict[str, Any]:
+    """Verify a Lean 4 project concurrently across topological import-DAG antichain levels.
+
+    Features:
+    - Computes strict antichain levels from ``LeanProjectDAG.module_imports`` (fail-closed on cycles).
+    - Restricts work to the incremental forward cone ``Reach+(G_mod, delta_F)`` when
+      ``changed_modules`` is supplied.
+    - Seeds ``.lake/build`` via recursive CoW clone when ``warm_lake_build`` is supplied.
+    - Auto-detects ``lake``, ``lean``, and ``lean4checker`` across ``PATH`` and ``~/.elan/bin``.
+    - Refuses to execute ``lake`` / ``lean4checker`` if ``cns_trust._scan_lean_traps`` flags a trap.
+    - Runs batched ``#print axioms`` and optional ``lean4checker --fresh`` checks at roll-up roots.
+    """
+    t0 = time.monotonic()
+    root = Path(repo_root).expanduser().resolve()
+    l_root = detect_lean_root(root, Path(lean_root) if lean_root is not None else None)
+    lean_cfg = _load_lean_config(root)
+    eff_goals = [
+        str(g).strip()
+        for g in (goal_theorems if goal_theorems is not None else (lean_cfg.get("goal_theorems") or []))
+        if str(g).strip()
+    ]
+
+    dag = build_lean_dag(root, lean_root=l_root)
+    if dag.module_cycles:
+        return {
+            "ok": False,
+            "available": False,
+            "checked": False,
+            "repo_root": str(root),
+            "lean_root": str(l_root),
+            "module_cycles": dag.module_cycles,
+            "levels": [],
+            "levels_planned": [],
+            "forward_cone": [],
+            "error": f"Lean module import DAG contains cycle(s): {dag.module_cycles}",
+        }
+
+    all_levels = compute_antichain_levels(dag.module_imports)
+    forward_cone: list[str] | None = None
+    if changed_modules is not None:
+        forward_cone = compute_forward_cone(dag, changed_modules)
+        cone_set = set(forward_cone)
+        levels_to_verify = [[m for m in lvl if m in cone_set] for lvl in all_levels]
+        levels_to_verify = [lvl for lvl in levels_to_verify if lvl]
+    else:
+        levels_to_verify = [list(lvl) for lvl in all_levels if lvl]
+
+    cow_cache: dict[str, Any] | None = None
+    if warm_lake_build is not None:
+        dst_build = l_root / ".lake" / "build"
+        cow_cache = seed_cow_lake_cache(warm_lake_build, dst_build, allow_fallback=allow_cow_fallback)
+
+    toolchain = detect_lean_toolchain()
+    lake_bin = toolchain["lake"]["path"]
+    checker_bin = toolchain["lean4checker"]["path"]
+
+    if cow_cache is not None and not cow_cache.get("ok"):
+        return {
+            "ok": False,
+            "available": bool(lake_bin),
+            "checked": False,
+            "repo_root": str(root),
+            "lean_root": str(l_root),
+            "toolchain": toolchain,
+            "cow_cache": cow_cache,
+            "module_cycles": [],
+            "levels": all_levels,
+            "levels_planned": levels_to_verify,
+            "forward_cone": forward_cone if forward_cone is not None else sorted(dag.module_imports),
+            "error": str(cow_cache.get("reason") or "Failed to seed warm .lake/build cache"),
+        }
+
+    # Fail closed on Lakefile RCE traps before invoking lake or lean4checker
+    import cns_trust  # noqa: PLC0415
+
+    lake_critical: list[str] = []
+    lake_warnings: list[str] = []
+    cns_trust._scan_lean_traps(root, lake_critical, lake_warnings)
+    if l_root != root and not l_root.is_relative_to(root):
+        cns_trust._scan_lean_traps(l_root, lake_critical, lake_warnings)
+    if lake_critical:
+        return {
+            "ok": False,
+            "available": bool(lake_bin),
+            "checked": False,
+            "repo_root": str(root),
+            "lean_root": str(l_root),
+            "toolchain": toolchain,
+            "cow_cache": cow_cache,
+            "module_cycles": [],
+            "levels": all_levels,
+            "levels_planned": levels_to_verify,
+            "forward_cone": forward_cone if forward_cone is not None else sorted(dag.module_imports),
+            "critical_findings": lake_critical,
+            "error": f"Refused to invoke lake due to critical Lakefile security trap(s): {'; '.join(lake_critical)}",
+        }
+
+    if not lake_bin:
+        return {
+            "ok": True,
+            "available": False,
+            "checked": False,
+            "repo_root": str(root),
+            "lean_root": str(l_root),
+            "toolchain": toolchain,
+            "cow_cache": cow_cache,
+            "module_cycles": [],
+            "levels": all_levels,
+            "levels_planned": levels_to_verify,
+            "forward_cone": forward_cone if forward_cone is not None else sorted(dag.module_imports),
+            "level_results": [],
+            "module_results": {},
+            "skipped_levels": [],
+            "max_parallel_width": max((len(lvl) for lvl in levels_to_verify), default=0),
+            "reason": "lake binary not found in PATH or ~/.elan/bin",
+        }
+
+    eff_workers = max(1, int(max_workers or 1))
+    module_results: dict[str, dict[str, Any]] = {}
+    level_results: list[dict[str, Any]] = []
+    skipped_levels: list[list[str]] = []
+    build_ok = True
+
+    def _build_one(mod_name: str) -> dict[str, Any]:
+        if not _QUAL_IDENT_RE.fullmatch(mod_name):
+            return {
+                "module": mod_name,
+                "ok": False,
+                "returncode": -1,
+                "duration_ms": 0.0,
+                "output": f"Invalid Lean module identifier: {mod_name!r}",
+            }
+        mt0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                [lake_bin, "build", mod_name],
+                cwd=str(l_root),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            dur_ms = round((time.monotonic() - mt0) * 1000.0, 2)
+            out = "\n".join(p for p in (proc.stdout, proc.stderr) if p).strip()
+            return {
+                "module": mod_name,
+                "ok": proc.returncode == 0,
+                "returncode": proc.returncode,
+                "duration_ms": dur_ms,
+                "output": out,
+            }
+        except (OSError, subprocess.SubprocessError) as exc:
+            dur_ms = round((time.monotonic() - mt0) * 1000.0, 2)
+            return {
+                "module": mod_name,
+                "ok": False,
+                "returncode": -1,
+                "duration_ms": dur_ms,
+                "output": str(exc),
+            }
+
+    max_observed_width = 0
+    for lvl_idx, lvl in enumerate(levels_to_verify):
+        if not build_ok:
+            skipped_levels.append(list(lvl))
+            continue
+        lvl_t0 = time.monotonic()
+        width = min(eff_workers, len(lvl))
+        max_observed_width = max(max_observed_width, width)
+        lvl_res_map: dict[str, dict[str, Any]] = {}
+        if width == 1:
+            for mod_name in lvl:
+                res = _build_one(mod_name)
+                lvl_res_map[mod_name] = res
+        else:
+            with ThreadPoolExecutor(max_workers=width) as pool:
+                fut_map = {pool.submit(_build_one, mod_name): mod_name for mod_name in lvl}
+                for fut in as_completed(fut_map):
+                    mod_name = fut_map[fut]
+                    lvl_res_map[mod_name] = fut.result()
+
+        lvl_ok = all(r["ok"] for r in lvl_res_map.values())
+        failed_mods = sorted(m for m, r in lvl_res_map.items() if not r["ok"])
+        module_results.update(lvl_res_map)
+        level_results.append(
+            {
+                "level": lvl_idx,
+                "modules": list(lvl),
+                "parallel_width": width,
+                "ok": lvl_ok,
+                "failed_modules": failed_mods,
+                "duration_ms": round((time.monotonic() - lvl_t0) * 1000.0, 2),
+            }
+        )
+        if not lvl_ok:
+            build_ok = False
+
+    # Identify roll-up root modules (goal modules when provided, else sinks of planned DAG)
+    rollup_roots: list[str] = []
+    if eff_goals:
+        resolved_goals, _missing = resolve_goal_theorems(dag, eff_goals)
+        for qn in resolved_goals:
+            mod = dag.decls[qn].module
+            if mod and mod not in rollup_roots:
+                rollup_roots.append(mod)
+    else:
+        resolved_goals = []
+        imported_by_any: set[str] = set()
+        for _m, deps in dag.module_imports.items():
+            imported_by_any.update(deps)
+        planned_set = {m for lvl in levels_to_verify for m in lvl}
+        rollup_roots = sorted(m for m in planned_set if m not in imported_by_any)
+
+    axiom_report: dict[str, Any] | None = None
+    axioms_ok = True
+    if build_ok and run_axiom_check and resolved_goals:
+        import lean_audit  # noqa: PLC0415
+
+        axiom_report = lean_audit.check_axioms_with_lake(
+            root,
+            resolved_goals,
+            lean_root=l_root,
+            timeout=timeout,
+        )
+        axioms_ok = bool(axiom_report.get("ok", True))
+
+    checker_report: dict[str, Any] | None = None
+    checker_ok = True
+    if build_ok and run_lean4checker:
+        if not checker_bin:
+            checker_report = {
+                "available": False,
+                "checked": False,
+                "ok": True,
+                "roots": rollup_roots,
+                "reason": "lean4checker binary not found in PATH or ~/.elan/bin",
+            }
+        else:
+            root_results: dict[str, dict[str, Any]] = {}
+            for r_mod in rollup_roots:
+                if not _QUAL_IDENT_RE.fullmatch(r_mod):
+                    checker_ok = False
+                    root_results[r_mod] = {"ok": False, "returncode": -1, "output": f"Invalid module name: {r_mod!r}"}
+                    continue
+                try:
+                    c_proc = subprocess.run(
+                        [checker_bin, "--fresh", r_mod],
+                        cwd=str(l_root),
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        check=False,
+                    )
+                    c_out = "\n".join(p for p in (c_proc.stdout, c_proc.stderr) if p).strip()
+                    r_ok = c_proc.returncode == 0
+                    if not r_ok:
+                        checker_ok = False
+                    root_results[r_mod] = {"ok": r_ok, "returncode": c_proc.returncode, "output": c_out}
+                except (OSError, subprocess.SubprocessError) as exc:
+                    checker_ok = False
+                    root_results[r_mod] = {"ok": False, "returncode": -1, "output": str(exc)}
+            checker_report = {
+                "available": True,
+                "checked": True,
+                "ok": checker_ok,
+                "roots": rollup_roots,
+                "results": root_results,
+            }
+
+    return {
+        "ok": build_ok and axioms_ok and checker_ok,
+        "available": True,
+        "checked": True,
+        "repo_root": str(root),
+        "lean_root": str(l_root),
+        "toolchain": toolchain,
+        "cow_cache": cow_cache,
+        "module_cycles": [],
+        "levels": all_levels,
+        "levels_planned": levels_to_verify,
+        "forward_cone": forward_cone if forward_cone is not None else sorted(dag.module_imports),
+        "level_results": level_results,
+        "module_results": module_results,
+        "skipped_levels": skipped_levels,
+        "rollup_roots": rollup_roots,
+        "max_parallel_width": max_observed_width,
+        "axiom_check": axiom_report,
+        "lean4checker": checker_report,
+        "duration_ms": round((time.monotonic() - t0) * 1000.0, 2),
+    }
+
+
 __all__ = [
     "DEFAULT_LOCKED_PATH_PATTERNS",
     "LeanDagCycleError",
@@ -1451,12 +2000,18 @@ __all__ = [
     "LeanSyncError",
     "backward_reachable_decls",
     "build_lean_dag",
+    "compute_antichain_levels",
+    "compute_forward_cone",
     "configured_locked_patterns",
+    "detect_lean_executable",
     "detect_lean_root",
+    "detect_lean_toolchain",
     "is_locked_lean_path",
     "parse_lean_source",
     "resolve_goal_theorems",
+    "seed_cow_lake_cache",
     "strip_lean_comments",
     "strip_lean_comments_and_strings",
     "sync_lean_cards",
+    "verify_lean_dag_parallel",
 ]
