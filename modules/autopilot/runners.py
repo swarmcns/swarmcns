@@ -120,6 +120,52 @@ SAFE_PERSONA_MODEL_ENV_KEYS: frozenset[str] = frozenset(
         "CNS_MODEL_FAMILY",
     }
 )
+SAFE_WORKER_ENVELOPE_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "CNS_ATTEMPT_TIMEOUT_SECONDS",
+        "CNS_CAMPAIGN_ELAPSED_SECONDS",
+        "CNS_CAMPAIGN_WALL_CAP_SECONDS",
+        "CNS_SPEND_BAND",
+    }
+)
+# Never expose per-turn token countdowns or cross-scope global spend to worker children.
+_FORBIDDEN_WORKER_ENVELOPE_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "CNS_REMAINING_TOKENS",
+        "CNS_TOKENS_REMAINING",
+        "CNS_TOKEN_COUNTDOWN",
+        "CNS_TOKENS_LEFT",
+        "CNS_TOKEN_BUDGET_REMAINING",
+        "CNS_SPENT_USD_24H",
+        "CNS_GLOBAL_SPENT_USD",
+        "CNS_GLOBAL_SPENT_USD_24H",
+        "SPENT_USD_24H",
+    }
+)
+
+
+def normalize_worker_spend_band(spend_band: str | None) -> str:
+    """Clamp spend band to worker-facing ``green`` | ``yellow`` | ``red`` (fail-closed)."""
+    raw = str(spend_band or "").strip().lower()
+    if raw == "green":
+        return "green"
+    if raw in ("yellow", "amber", "orange"):
+        return "yellow"
+    return "red"
+
+
+def _format_wall_clock_env_value(raw: float | int | None) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    if val == int(val):
+        return str(int(val))
+    return f"{val:.1f}"
 
 _RUNNER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -288,6 +334,10 @@ def build_runner_env(
     worktree_path: Path | str | None = None,
     run_token: str | None = None,
     llm_proxy_env: Mapping[str, str] | None = None,
+    attempt_timeout_seconds: float | int | None = None,
+    campaign_elapsed_seconds: float | int | None = None,
+    campaign_wall_cap_seconds: float | int | None = None,
+    spend_band: str | None = None,
     diagnostics: list[dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Build a strictly credential-scrubbed child environment for Autopilot runners.
@@ -348,10 +398,30 @@ def build_runner_env(
             key = str(raw_key or "").strip()
             if not key or is_forbidden_env_key(key):
                 continue
+            if key.upper() in _FORBIDDEN_WORKER_ENVELOPE_ENV_KEYS:
+                continue
             val_str = str(raw_val)
             if key in SAFE_PERSONA_MODEL_ENV_KEYS:
                 val_str = cns_autopilot_kernel.scrub_secrets(val_str).replace("\x00", "").strip()
+            elif key == "CNS_SPEND_BAND":
+                val_str = normalize_worker_spend_band(val_str)
+            elif key in SAFE_WORKER_ENVELOPE_ENV_KEYS:
+                fmt_val = _format_wall_clock_env_value(val_str)
+                if fmt_val is None:
+                    continue
+                val_str = fmt_val
             env[key] = val_str
+
+    for env_key, raw_val in (
+        ("CNS_ATTEMPT_TIMEOUT_SECONDS", attempt_timeout_seconds),
+        ("CNS_CAMPAIGN_ELAPSED_SECONDS", campaign_elapsed_seconds),
+        ("CNS_CAMPAIGN_WALL_CAP_SECONDS", campaign_wall_cap_seconds),
+    ):
+        fmt_val = _format_wall_clock_env_value(raw_val)
+        if fmt_val is not None:
+            env[env_key] = fmt_val
+    if spend_band is not None:
+        env["CNS_SPEND_BAND"] = normalize_worker_spend_band(spend_band)
 
     if llm_proxy_env:
         for raw_key, raw_val in llm_proxy_env.items():
@@ -1082,12 +1152,14 @@ __all__ = [
     "SAFE_EOS_INTERNAL_ENV_KEYS",
     "SAFE_PERSONA_MODEL_ENV_KEYS",
     "SAFE_PROXY_URL_ENV_KEYS",
+    "SAFE_WORKER_ENVELOPE_ENV_KEYS",
     "build_runner_env",
     "builtin_runners",
     "is_forbidden_env_key",
     "launch_runner",
     "list_runners",
     "load_runner_registry",
+    "normalize_worker_spend_band",
     "parse_runner_cost_usd",
     "preset_runners",
     "resolve_runner",

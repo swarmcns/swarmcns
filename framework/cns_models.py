@@ -510,6 +510,11 @@ def _normalize_step_spec(
         normalized["base_url"] = base_url
     if "api_key_env" in raw_spec and raw_spec.get("api_key_env"):
         normalized["api_key_env"] = str(raw_spec["api_key_env"]).strip()
+    if "effort" in raw_spec and raw_spec.get("effort") not in (None, ""):
+        normalized["effort"] = cns_llm_router.normalize_effort(raw_spec.get("effort"))
+    cap_traits = cns_llm_router._normalize_capability_traits(raw_spec)
+    for ck, cv in cap_traits.items():
+        normalized[ck] = list(cv) if isinstance(cv, tuple) else cv
     return normalized
 
 
@@ -969,6 +974,56 @@ def is_composition_configured(repo_config: Mapping[str, Any] | None) -> bool:
     return isinstance(comp_cfg, Mapping) and bool(comp_cfg)
 
 
+def resolve_step_capabilities(
+    step_spec: Mapping[str, Any],
+    *,
+    repo_config: Mapping[str, Any] | None = None,
+    catalog_cache: Mapping[str, Any] | None = None,
+    repo_root: Path | str | None = None,
+    warn_on_fallback: bool = True,
+) -> dict[str, Any]:
+    """Resolve declarative model capability traits for a composition step (zero version regexes)."""
+    models_cfg = (repo_config or {}).get("models") if isinstance(repo_config, Mapping) else None
+    caps_cfg = models_cfg.get("capabilities") if isinstance(models_cfg, Mapping) and isinstance(models_cfg.get("capabilities"), Mapping) else None
+    return cns_llm_router.resolve_model_capabilities(
+        str(step_spec.get("model") or "").strip(),
+        provider=str(step_spec.get("provider") or "").strip().lower(),
+        profile=step_spec,
+        capabilities_config=caps_cfg,
+        catalog_cache=catalog_cache,
+        repo_root=repo_root,
+        warn_on_fallback=warn_on_fallback,
+    )
+
+
+def resolve_step_effort(
+    step_spec: Mapping[str, Any],
+    *,
+    repo_config: Mapping[str, Any] | None = None,
+    default_effort: str | None = None,
+) -> str:
+    """Resolve declarative reasoning ``effort`` (``low|medium|high|max``) for a composition step."""
+    raw_effort = step_spec.get("effort")
+    if raw_effort in (None, "") and isinstance(repo_config, Mapping):
+        models_cfg = repo_config.get("models")
+        if isinstance(models_cfg, Mapping):
+            comp_cfg = models_cfg.get("composition")
+            step_cls = str(step_spec.get("step_class") or "").strip()
+            if isinstance(comp_cfg, Mapping):
+                eff_map = comp_cfg.get("default_effort_by_step")
+                if isinstance(eff_map, Mapping) and step_cls and eff_map.get(step_cls) not in (None, ""):
+                    raw_effort = eff_map[step_cls]
+                elif comp_cfg.get("default_effort") not in (None, ""):
+                    raw_effort = comp_cfg["default_effort"]
+            if raw_effort in (None, "") and models_cfg.get("default_effort") not in (None, ""):
+                raw_effort = models_cfg["default_effort"]
+    return cns_llm_router.normalize_effort(
+        raw_effort,
+        allow_empty=False,
+        default_fallback=default_effort,
+    )
+
+
 def format_composition_plan_text(plan: Mapping[str, Any]) -> str:
     """Render concise human-readable text for ``cns models --compose``."""
     lines = [
@@ -1016,5 +1071,7 @@ __all__ = [
     "resolve_composition_plan",
     "resolve_model_lab",
     "resolve_scope_egress_policy",
+    "resolve_step_capabilities",
+    "resolve_step_effort",
     "validate_composition_profile",
 ]

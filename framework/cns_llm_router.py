@@ -31,6 +31,7 @@ import http.server
 import inspect
 import ipaddress
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -104,8 +105,141 @@ SAFE_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 SAFE_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
-_REASONING_MODEL_RE = re.compile(r"^(?:o[134](?:$|[-._:])|gpt-[56](?:$|[-._:]))")
-_GEMINI_THINKING_MODEL_RE = re.compile(r"(?:gemini-2\.5|gemini-[3-9]|thinking)")
+_LOGGER = logging.getLogger(__name__)
+
+# Declarative effort levels & capability fallbacks (zero hardcoded model-version regexes).
+EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "max")
+DEFAULT_EFFORT_FALLBACK: str = "medium"
+EFFORT_THINKING_BUDGET_RATIO_FALLBACK: dict[str, float] = {
+    "low": 0.125,
+    "medium": 0.30,
+    "high": 0.50,
+    "max": 0.75,
+}
+VALID_EFFORT_WIRE_FORMATS: tuple[str, ...] = (
+    "none",
+    "gemini_thinking",
+    "gemini_thinking_level",
+    "anthropic_thinking",
+    "anthropic_adaptive",
+    "openai_reasoning_effort",
+    "openrouter_reasoning",
+)
+VALID_MAX_TOKENS_PARAMS: tuple[str, ...] = (
+    "max_tokens",
+    "max_completion_tokens",
+    "maxOutputTokens",
+)
+VALID_CEREMONY_HINTS: tuple[str, ...] = ("C0", "C1", "C2")
+
+_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK: dict[str, Any] = {
+    "supports_effort": True,
+    "supports_thinking_budget": False,
+    "effort_wire_format": "openai_reasoning_effort",
+    "max_tokens_param": "max_tokens",
+    "supports_temperature": True,
+    "supports_json_mode": True,
+    "default_ceremony_hint": "C1",
+    "context_limit": 32768,
+    "effort_levels": EFFORT_LEVELS,
+}
+
+# Used ONLY when central config/Settings and dynamic catalog cache have no entry for a model.
+PROVIDER_CAPABILITIES_FALLBACK: dict[str, dict[str, Any]] = {
+    "local": {
+        "supports_effort": False,
+        "supports_thinking_budget": False,
+        "effort_wire_format": "none",
+        "max_tokens_param": "max_tokens",
+        "supports_temperature": True,
+        "supports_json_mode": False,
+        "default_ceremony_hint": "C0",
+        "context_limit": 0,
+        "effort_levels": (),
+    },
+    "gemini": {
+        "supports_effort": True,
+        "supports_thinking_budget": True,
+        "effort_wire_format": "gemini_thinking",
+        "max_tokens_param": "maxOutputTokens",
+        "supports_temperature": True,
+        "supports_json_mode": True,
+        "default_ceremony_hint": "C0",
+        "context_limit": 1000000,
+        "effort_levels": EFFORT_LEVELS,
+    },
+    "anthropic": {
+        "supports_effort": True,
+        "supports_thinking_budget": True,
+        "effort_wire_format": "anthropic_thinking",
+        "max_tokens_param": "max_tokens",
+        "supports_temperature": True,
+        "supports_json_mode": False,
+        "default_ceremony_hint": "C0",
+        "context_limit": 200000,
+        "effort_levels": EFFORT_LEVELS,
+    },
+    "openai": {
+        "supports_effort": True,
+        "supports_thinking_budget": False,
+        "effort_wire_format": "openai_reasoning_effort",
+        "max_tokens_param": "max_tokens",
+        "supports_temperature": True,
+        "supports_json_mode": True,
+        "default_ceremony_hint": "C0",
+        "context_limit": 128000,
+        "effort_levels": EFFORT_LEVELS,
+    },
+    "openrouter": {
+        "supports_effort": True,
+        "supports_thinking_budget": False,
+        "effort_wire_format": "openrouter_reasoning",
+        "max_tokens_param": "max_tokens",
+        "supports_temperature": True,
+        "supports_json_mode": True,
+        "default_ceremony_hint": "C0",
+        "context_limit": 128000,
+        "effort_levels": EFFORT_LEVELS,
+    },
+    "ollama": dict(_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK),
+    "lmstudio": dict(_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK),
+    "deepseek": {
+        **_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK,
+        "default_ceremony_hint": "C0",
+        "context_limit": 128000,
+    },
+    "xai": {
+        **_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK,
+        "default_ceremony_hint": "C0",
+        "context_limit": 128000,
+    },
+    "groq": {
+        **_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK,
+        "context_limit": 128000,
+    },
+    "mistral": {
+        **_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK,
+        "context_limit": 128000,
+    },
+    "openai_compat": dict(_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK),
+}
+
+_CAPABILITY_TRAIT_KEYS: tuple[str, ...] = (
+    "supports_effort",
+    "supports_thinking_budget",
+    "supports_thinking_level",
+    "effort_wire_format",
+    "max_tokens_param",
+    "supports_temperature",
+    "supports_json_mode",
+    "effort_levels",
+    "effort_map",
+    "thinking_budget",
+    "thinking_budget_ratios",
+    "default_ceremony_hint",
+    "context_limit",
+)
+
 _FRONTIER_MODEL_RE = re.compile(
     r"(?:^|[-._/:])(?:opus|gpt-5(?:\.\d+)?|gpt-6(?:\.\d+)?|o1|o3|o4|gemini-2\.5-pro|gemini-[34](?:\.\d+)?-pro|gemini-4-neon|gemini-4-carbon|deepseek-r1|deepseek-reasoner|qwen3-max|qwen3-235b|mistral-large|grok-3|grok-4)(?:$|[-._/:])"
 )
@@ -1073,6 +1207,504 @@ def models_config_path(repo_root: Path | str) -> Path:
     return _repo_local_dir(repo_root) / "models.json"
 
 
+def model_catalog_cache_path(repo_root: Path | str) -> Path:
+    """Return the primary repo's gitignored ``.cns-local/model_catalog.json`` dynamic discovery cache path."""
+    return _repo_local_dir(repo_root) / "model_catalog.json"
+
+
+def normalize_effort(
+    raw_effort: Any,
+    *,
+    allow_empty: bool = True,
+    default_fallback: str | None = None,
+) -> str:
+    """Normalize a declarative reasoning ``effort`` level (``low|medium|high|max``)."""
+    if raw_effort is None or (isinstance(raw_effort, str) and not raw_effort.strip()):
+        if default_fallback is not None:
+            fb = str(default_fallback).strip().lower()
+            if fb in EFFORT_LEVELS:
+                _LOGGER.warning(
+                    "Model effort unconfigured; using DEFAULT_EFFORT_FALLBACK=%r",
+                    fb,
+                )
+                return fb
+        if allow_empty:
+            return ""
+        _LOGGER.warning(
+            "Model effort unconfigured; using DEFAULT_EFFORT_FALLBACK=%r",
+            DEFAULT_EFFORT_FALLBACK,
+        )
+        return DEFAULT_EFFORT_FALLBACK
+    if not isinstance(raw_effort, str):
+        raise LlmRouterConfigError(
+            f"Invalid effort value {raw_effort!r}; expected one of {', '.join(EFFORT_LEVELS)}",
+            code="invalid_effort",
+        )
+    clean = raw_effort.strip().lower()
+    if clean not in EFFORT_LEVELS:
+        raise LlmRouterConfigError(
+            f"Unknown effort level {raw_effort!r}; expected one of {', '.join(EFFORT_LEVELS)}",
+            code="invalid_effort",
+        )
+    return clean
+
+
+def _normalize_capability_traits(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Validate and normalize declarative model capability traits (zero secrets)."""
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for bk in ("supports_effort", "supports_thinking_budget", "supports_thinking_level", "supports_temperature", "supports_json_mode"):
+        if bk in raw and raw[bk] is not None:
+            out[bk] = bool(raw[bk])
+    if raw.get("effort_wire_format") is not None and str(raw.get("effort_wire_format")).strip():
+        wf = str(raw["effort_wire_format"]).strip().lower()
+        if wf not in VALID_EFFORT_WIRE_FORMATS:
+            raise LlmRouterConfigError(
+                f"Invalid effort_wire_format {wf!r}; expected one of {', '.join(VALID_EFFORT_WIRE_FORMATS)}",
+                code="invalid_capability",
+            )
+        out["effort_wire_format"] = wf
+    if raw.get("max_tokens_param") is not None and str(raw.get("max_tokens_param")).strip():
+        mtp = str(raw["max_tokens_param"]).strip()
+        if mtp not in VALID_MAX_TOKENS_PARAMS:
+            raise LlmRouterConfigError(
+                f"Invalid max_tokens_param {mtp!r}; expected one of {', '.join(VALID_MAX_TOKENS_PARAMS)}",
+                code="invalid_capability",
+            )
+        out["max_tokens_param"] = mtp
+    if raw.get("default_ceremony_hint") is not None and str(raw.get("default_ceremony_hint")).strip():
+        ch = str(raw["default_ceremony_hint"]).strip().upper()
+        if ch not in VALID_CEREMONY_HINTS:
+            raise LlmRouterConfigError(
+                f"Invalid default_ceremony_hint {ch!r}; expected one of {', '.join(VALID_CEREMONY_HINTS)}",
+                code="invalid_capability",
+            )
+        out["default_ceremony_hint"] = ch
+    if raw.get("context_limit") not in (None, "") and not isinstance(raw.get("context_limit"), bool):
+        try:
+            ctx_lim = int(raw["context_limit"])
+            if ctx_lim >= 0:
+                out["context_limit"] = ctx_lim
+        except (TypeError, ValueError):
+            pass
+    if raw.get("thinking_budget") not in (None, "") and not isinstance(raw.get("thinking_budget"), bool):
+        try:
+            tb = int(raw["thinking_budget"])
+            if tb > 0:
+                out["thinking_budget"] = tb
+        except (TypeError, ValueError):
+            pass
+    if isinstance(raw.get("effort_levels"), (list, tuple)):
+        levels = tuple(
+            dict.fromkeys(
+                str(x).strip().lower()
+                for x in raw["effort_levels"]
+                if str(x).strip().lower() in EFFORT_LEVELS
+            )
+        )
+        out["effort_levels"] = levels
+    if isinstance(raw.get("effort_map"), Mapping):
+        emap: dict[str, str] = {}
+        for k, v in raw["effort_map"].items():
+            ck = str(k or "").strip().lower()
+            cv = str(v or "").strip()
+            if ck in EFFORT_LEVELS and cv:
+                emap[ck] = cv
+        if emap:
+            out["effort_map"] = emap
+    if isinstance(raw.get("thinking_budget_ratios"), Mapping):
+        rmap: dict[str, float] = {}
+        for k, v in raw["thinking_budget_ratios"].items():
+            ck = str(k or "").strip().lower()
+            if ck in EFFORT_LEVELS and not isinstance(v, bool):
+                try:
+                    fv = float(v)
+                    if math.isfinite(fv) and 0.0 < fv < 1.0:
+                        rmap[ck] = round(fv, 4)
+                except (TypeError, ValueError):
+                    pass
+        if rmap:
+            out["thinking_budget_ratios"] = rmap
+    return out
+
+
+def _load_catalog_cache_safe(repo_root: Path | str | None) -> dict[str, Any]:
+    """Read dynamic model catalog cache from ``.cns-local/model_catalog.json`` (empty dict if absent)."""
+    if not repo_root:
+        return {}
+    try:
+        path = model_catalog_cache_path(repo_root)
+        if not path.exists() or path.is_symlink() or not path.is_file():
+            return {}
+        data = _read_json_mapping_safe(path)
+        models = data.get("models")
+        return dict(models) if isinstance(models, Mapping) else {}
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning("Failed to read dynamic model catalog cache: %s", exc)
+        return {}
+
+
+def _extract_discovered_model_traits(provider: str, entry: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Parse one provider ``/models`` entry into canonical ``(model_id, traits)``."""
+    prov = str(provider or "").strip().lower()
+    raw_id = str(entry.get("id") or entry.get("name") or "").strip()
+    if not raw_id:
+        return None
+    if prov == "gemini" and raw_id.startswith("models/"):
+        raw_id = raw_id[len("models/") :]
+    traits: dict[str, Any] = {}
+    ctx = entry.get("context_length") or entry.get("context_window") or entry.get("inputTokenLimit")
+    if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+        traits["context_limit"] = ctx
+    # OpenRouter / OpenAI-compat supported_parameters discovery
+    sup_params = entry.get("supported_parameters")
+    if isinstance(sup_params, (list, tuple)):
+        pset = {str(p).strip().lower() for p in sup_params if str(p).strip()}
+        if "reasoning" in pset or "include_reasoning" in pset or "reasoning_effort" in pset:
+            traits["supports_effort"] = True
+        if "temperature" in pset:
+            traits["supports_temperature"] = True
+        elif pset:
+            traits["supports_temperature"] = False
+        if "response_format" in pset:
+            traits["supports_json_mode"] = True
+    # Gemini API thinking flag discovery
+    if prov == "gemini":
+        if "thinking" in entry:
+            traits["supports_thinking_budget"] = bool(entry.get("thinking"))
+            traits["supports_effort"] = bool(entry.get("thinking"))
+        traits["max_tokens_param"] = "maxOutputTokens"
+        traits["effort_wire_format"] = "gemini_thinking"
+    # Anthropic / OpenAI / OpenRouter explicit capability hints if returned by gateway
+    if isinstance(entry.get("capabilities"), Mapping):
+        for k, v in _normalize_capability_traits(entry["capabilities"]).items():
+            traits[k] = v
+    elif isinstance(entry.get("supports_effort"), bool):
+        traits["supports_effort"] = entry["supports_effort"]
+    if entry.get("effort_levels") and isinstance(entry.get("effort_levels"), (list, tuple)):
+        norm_lvls = _normalize_capability_traits({"effort_levels": entry["effort_levels"]})
+        if "effort_levels" in norm_lvls:
+            traits["effort_levels"] = norm_lvls["effort_levels"]
+    if not traits:
+        return None
+    return raw_id, traits
+
+
+def discover_model_capabilities(
+    repo_root: Path | str,
+    *,
+    provider: str = "openrouter",
+    base_url: str = "",
+    api_key_env: str = "",
+    timeout_seconds: int = 15,
+    resolve_dns: bool = True,
+    persist: bool = True,
+) -> dict[str, Any]:
+    """Fetch and cache dynamic model capabilities from a provider ``/models`` endpoint.
+
+    Uses the existing SSRF guard, redirect blocker, and bounded response reader.
+    Logs a ``WARNING`` and returns ``source='offline_fallback'`` when offline or unreachable.
+    """
+    prov = str(provider or "").strip().lower()
+    spec = PROVIDER_MAP.get(prov)
+    if spec is None or prov == "local":
+        _LOGGER.warning(
+            "Dynamic model capability discovery unavailable for provider %r; using PROVIDER_CAPABILITIES_FALLBACK",
+            prov,
+        )
+        return {"ok": False, "source": "offline_fallback", "provider": prov, "models": {}, "error": "provider_not_discoverable"}
+    eff_base = str(base_url or spec.get("default_base_url") or "").rstrip("/")
+    if not eff_base:
+        _LOGGER.warning(
+            "No base_url for capability discovery on provider %r; using PROVIDER_CAPABILITIES_FALLBACK",
+            prov,
+        )
+        return {"ok": False, "source": "offline_fallback", "provider": prov, "models": {}, "error": "missing_base_url"}
+
+    try:
+        safe_base = validate_outbound_llm_url(
+            eff_base,
+            provider=prov,
+            allow_loopback_http=False,
+            resolve_dns=resolve_dns,
+        )
+    except LlmRouterError as exc:
+        _LOGGER.warning(
+            "Capability discovery URL rejected for %s (%s); using PROVIDER_CAPABILITIES_FALLBACK",
+            prov,
+            exc,
+        )
+        return {"ok": False, "source": "offline_fallback", "provider": prov, "models": {}, "error": str(exc)}
+
+    url = f"{safe_base}/models"
+    env_var = str(api_key_env or spec.get("default_api_key_env") or "").strip()
+    api_key = os.environ.get(env_var, "").strip() if env_var else ""
+    headers: dict[str, str] = {"Accept": "application/json", "User-Agent": f"CNS/{CNS_VERSION}"}
+    if prov == "anthropic":
+        if api_key:
+            headers["x-api-key"] = api_key
+        headers["anthropic-version"] = "2023-06-01"
+    elif prov == "gemini":
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+    elif api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    is_loopback = (urllib.parse.urlsplit(url).hostname or "").lower() in LOOPBACK_HOSTS
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    opener = _build_llm_opener(is_loopback=is_loopback)
+    eff_timeout = max(2, min(60, int(timeout_seconds or 15)))
+    try:
+        with opener.open(req, timeout=eff_timeout) as resp:
+            raw_bytes = _read_bounded_response(resp)
+        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning(
+            "Dynamic model catalog discovery offline/failed for %s (%s); falling back to PROVIDER_CAPABILITIES_FALLBACK",
+            prov,
+            exc,
+        )
+        return {"ok": False, "source": "offline_fallback", "provider": prov, "models": {}, "error": str(exc)}
+
+    raw_items: list[Any] = []
+    if isinstance(payload, Mapping):
+        if isinstance(payload.get("data"), list):
+            raw_items = payload["data"]
+        elif isinstance(payload.get("models"), list):
+            raw_items = payload["models"]
+    discovered: dict[str, dict[str, Any]] = {}
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        parsed = _extract_discovered_model_traits(prov, item)
+        if parsed is None:
+            continue
+        model_id, traits = parsed
+        discovered[f"{prov}/{model_id}"] = traits
+        discovered[model_id] = traits
+
+    if persist and discovered:
+        primary_root = _resolve_primary_repo_root(repo_root)
+        cache_path = model_catalog_cache_path(primary_root)
+        with models_lock(primary_root):
+            existing_doc = _read_json_mapping_safe(cache_path) if cache_path.exists() else {}
+            merged_models = dict(existing_doc.get("models") or {}) if isinstance(existing_doc.get("models"), Mapping) else {}
+            merged_models.update(discovered)
+            _write_json_0600(
+                cache_path,
+                {
+                    "version": 1,
+                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "provider": prov,
+                    "models": merged_models,
+                },
+            )
+
+    return {
+        "ok": True,
+        "source": "catalog",
+        "provider": prov,
+        "count": len(discovered),
+        "models": discovered,
+    }
+
+
+def resolve_model_capabilities(
+    model: str,
+    *,
+    provider: str = "",
+    profile: Mapping[str, Any] | None = None,
+    capabilities_config: Mapping[str, Any] | None = None,
+    catalog_cache: Mapping[str, Any] | None = None,
+    repo_root: Path | str | None = None,
+    warn_on_fallback: bool = True,
+) -> dict[str, Any]:
+    """Resolve declarative model capability traits with ZERO model-version regexes.
+
+    Resolution order:
+    1. Dynamic catalog cache (``catalog_cache`` or ``.cns-local/model_catalog.json``)
+    2. Central config / Settings ``capabilities`` mapping (``provider/model``, ``model``, ``provider``)
+    3. Named ``PROVIDER_CAPABILITIES_FALLBACK`` (logs ``WARNING`` when neither catalog nor config matches)
+    4. Explicit per-profile trait overrides (highest priority)
+    """
+    prov = str(provider or (profile or {}).get("provider") or "openai_compat").strip().lower()
+    raw_model = str(model or (profile or {}).get("model") or "").strip()
+    bare_model = raw_model.rsplit("/", 1)[-1].strip() if "/" in raw_model else raw_model
+    lookup_keys = [k for k in dict.fromkeys((f"{prov}/{raw_model}" if raw_model else "", raw_model, bare_model)) if k]
+
+    # Always start with a clean copy of the provider fallback as structural base.
+    fb_base = copy.deepcopy(PROVIDER_CAPABILITIES_FALLBACK.get(prov, PROVIDER_CAPABILITIES_FALLBACK["openai_compat"]))
+    merged: dict[str, Any] = dict(fb_base)
+    sources: list[str] = []
+    matched_model_entry = False
+
+    # 1. Dynamic catalog cache
+    eff_catalog = catalog_cache if catalog_cache is not None else (_load_catalog_cache_safe(repo_root) if repo_root else {})
+    if isinstance(eff_catalog, Mapping):
+        for key in lookup_keys:
+            if isinstance(eff_catalog.get(key), Mapping):
+                merged.update(_normalize_capability_traits(eff_catalog[key]))
+                sources.append("catalog")
+                matched_model_entry = True
+                break
+
+    # 2. Central declarative capabilities config (cns_repo_config.yaml / models.json)
+    if isinstance(capabilities_config, Mapping):
+        # Provider-level default first, then exact model override
+        prov_cfg = capabilities_config.get(prov)
+        if isinstance(prov_cfg, Mapping):
+            merged.update(_normalize_capability_traits(prov_cfg))
+            sources.append("config_provider")
+            matched_model_entry = True
+        for key in reversed(lookup_keys):
+            if isinstance(capabilities_config.get(key), Mapping):
+                merged.update(_normalize_capability_traits(capabilities_config[key]))
+                sources.append("config")
+                matched_model_entry = True
+
+    # 3. Profile-level explicit capability traits (highest priority)
+    prof_traits = _normalize_capability_traits(profile)
+    if prof_traits:
+        merged.update(prof_traits)
+        sources.append("profile")
+        if any(k in prof_traits for k in ("supports_effort", "supports_thinking_budget", "effort_wire_format", "max_tokens_param")):
+            matched_model_entry = True
+
+    fallback_used = not matched_model_entry
+    if fallback_used and warn_on_fallback and prov != "local":
+        _LOGGER.warning(
+            "Using PROVIDER_CAPABILITIES_FALLBACK for %s/%s (no catalog or central config capability entry)",
+            prov,
+            raw_model or "<default>",
+        )
+    if fallback_used:
+        sources.append("fallback")
+
+    merged["provider"] = prov
+    merged["model"] = raw_model
+    merged["source"] = "+".join(dict.fromkeys(sources)) if sources else "fallback"
+    merged["fallback_used"] = fallback_used
+    return merged
+
+
+def _compute_thinking_budget(
+    eff_max_tok: int,
+    effort: str,
+    *,
+    explicit_budget: int | None = None,
+    ratios: Mapping[str, float] | None = None,
+    min_budget: int = 128,
+) -> int | None:
+    """Compute a dynamic thinking budget proportional to ``eff_max_tok`` and ``effort``.
+
+    Never applies a hardcoded ``2048`` cap; keeps budget strictly below ``eff_max_tok``
+    so visible output tokens are never starved.
+    """
+    if eff_max_tok <= min_budget:
+        return None
+    if explicit_budget is not None and explicit_budget > 0:
+        return max(min_budget, min(int(explicit_budget), eff_max_tok - 1))
+    norm_eff = normalize_effort(effort, allow_empty=True)
+    if not norm_eff:
+        return None
+    ratio_src = ratios if isinstance(ratios, Mapping) and ratios else EFFORT_THINKING_BUDGET_RATIO_FALLBACK
+    ratio = float(ratio_src.get(norm_eff, EFFORT_THINKING_BUDGET_RATIO_FALLBACK[norm_eff]))
+    computed = int(round(eff_max_tok * ratio))
+    return max(min_budget, min(computed, eff_max_tok - 1))
+
+
+def apply_effort_to_payload(
+    payload: dict[str, Any],
+    *,
+    provider: str,
+    kind: str,
+    capabilities: Mapping[str, Any],
+    eff_max_tok: int,
+    effort: str = "",
+    temperature: float | None = 0.2,
+    response_format_json: bool = False,
+) -> dict[str, Any]:
+    """Apply declarative capability traits and ``effort`` level to a provider wire payload."""
+    prov = str(provider or "").strip().lower()
+    norm_effort = normalize_effort(effort, allow_empty=True)
+    allowed_levels = capabilities.get("effort_levels")
+    if norm_effort and isinstance(allowed_levels, (list, tuple)) and allowed_levels and norm_effort not in allowed_levels:
+        norm_effort = str(allowed_levels[-1])
+    effort_map = capabilities.get("effort_map") if isinstance(capabilities.get("effort_map"), Mapping) else {}
+    mapped_effort = str(effort_map.get(norm_effort) or norm_effort) if norm_effort else ""
+    wire_fmt = str(capabilities.get("effort_wire_format") or "none").strip().lower()
+    explicit_budget = capabilities.get("thinking_budget")
+    ratios = capabilities.get("thinking_budget_ratios") if isinstance(capabilities.get("thinking_budget_ratios"), Mapping) else None
+    supports_temp = bool(capabilities.get("supports_temperature", True))
+    supports_json = bool(capabilities.get("supports_json_mode", False))
+
+    if kind == "gemini":
+        gen_cfg = payload
+        gen_cfg["maxOutputTokens"] = eff_max_tok
+        if supports_temp and temperature is not None:
+            gen_cfg["temperature"] = temperature
+        if response_format_json:
+            gen_cfg["responseMimeType"] = "application/json"
+        if wire_fmt == "gemini_thinking_level" or bool(capabilities.get("supports_thinking_level")):
+            if mapped_effort:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": mapped_effort.upper()}
+        elif bool(capabilities.get("supports_thinking_budget")) and (norm_effort or explicit_budget is not None):
+            budget = _compute_thinking_budget(
+                eff_max_tok,
+                norm_effort or DEFAULT_EFFORT_FALLBACK,
+                explicit_budget=explicit_budget,
+                ratios=ratios,
+                min_budget=128,
+            )
+            if budget is not None:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": budget}
+        return gen_cfg
+
+    if kind == "anthropic":
+        payload["max_tokens"] = eff_max_tok
+        if supports_temp and temperature is not None:
+            payload["temperature"] = temperature
+        if wire_fmt == "anthropic_adaptive" and mapped_effort:
+            payload["thinking"] = {"type": "adaptive"}
+            payload["output_config"] = {"effort": mapped_effort}
+            payload.pop("temperature", None)
+        elif (bool(capabilities.get("supports_thinking_budget")) or bool(capabilities.get("supports_effort"))) and (
+            norm_effort or explicit_budget is not None
+        ):
+            budget = _compute_thinking_budget(
+                eff_max_tok,
+                norm_effort or DEFAULT_EFFORT_FALLBACK,
+                explicit_budget=explicit_budget,
+                ratios=ratios,
+                min_budget=1024,
+            )
+            if budget is not None and budget < eff_max_tok:
+                payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                # Anthropic Messages API rejects non-default temperature when thinking is enabled.
+                payload.pop("temperature", None)
+            elif mapped_effort:
+                payload["output_config"] = {"effort": mapped_effort}
+        return payload
+
+    # OpenAI-compatible (OpenAI, OpenRouter, Ollama, LM Studio, DeepSeek, xAI, Groq, Mistral, custom)
+    max_tok_param = str(capabilities.get("max_tokens_param") or "max_tokens").strip()
+    if max_tok_param == "max_completion_tokens":
+        payload["max_completion_tokens"] = eff_max_tok
+    else:
+        payload["max_tokens"] = eff_max_tok
+    if supports_temp and temperature is not None and max_tok_param != "max_completion_tokens":
+        payload["temperature"] = temperature
+    if response_format_json and supports_json and prov in ("openrouter", "openai") and max_tok_param != "max_completion_tokens":
+        payload["response_format"] = {"type": "json_object"}
+    if mapped_effort and bool(capabilities.get("supports_effort")):
+        if wire_fmt == "openrouter_reasoning" or (prov == "openrouter" and wire_fmt != "none"):
+            payload["reasoning"] = {"effort": mapped_effort}
+        elif wire_fmt == "openai_reasoning_effort":
+            payload["reasoning_effort"] = mapped_effort
+    return payload
+
+
 def _models_lock_path(repo_root: Path | str) -> Path:
     return _repo_local_dir(repo_root) / "models.lock"
 
@@ -1268,6 +1900,11 @@ def sanitize_profile(name: str, raw: Mapping[str, Any], *, resolve_dns: bool = F
     }
     if max_tokens is not None:
         out["max_tokens"] = max_tokens
+    if "effort" in raw and raw.get("effort") not in (None, ""):
+        out["effort"] = normalize_effort(raw.get("effort"))
+    cap_traits = _normalize_capability_traits(raw)
+    for ck, cv in cap_traits.items():
+        out[ck] = cv
     return out
 
 
@@ -1414,6 +2051,7 @@ def load_effective_models_config(
         s: {"profile": "local_default", "fallbacks": []} for s in TASK_SURFACES
     }
     caps = _normalize_caps({})
+    capabilities: dict[str, dict[str, Any]] = {}
     allow_escalation = False
     active_preset = "local_only"
     source = "default"
@@ -1432,6 +2070,10 @@ def load_effective_models_config(
                 surfaces[sname] = {"profile": prof_ref, "fallbacks": fbs[: MAX_FALLBACK_HOPS - 1]}
         if isinstance(gm.get("caps"), Mapping):
             caps = _normalize_caps(gm["caps"])
+        if isinstance(gm.get("capabilities"), Mapping):
+            for ckey, cval in gm["capabilities"].items():
+                if isinstance(cval, Mapping):
+                    capabilities[str(ckey).strip()] = _normalize_capability_traits(cval)
         if "allow_fallback_cost_escalation" in gm:
             allow_escalation = bool(gm["allow_fallback_cost_escalation"])
         if gm.get("active_preset"):
@@ -1476,6 +2118,10 @@ def load_effective_models_config(
                     surfaces[sname] = {"profile": prof_ref, "fallbacks": fbs[: MAX_FALLBACK_HOPS - 1]}
         if isinstance(repo_models_raw.get("caps"), Mapping):
             caps = _normalize_caps(repo_models_raw["caps"])
+        if isinstance(repo_models_raw.get("capabilities"), Mapping):
+            for ckey, cval in repo_models_raw["capabilities"].items():
+                if isinstance(cval, Mapping):
+                    capabilities[str(ckey).strip()] = _normalize_capability_traits(cval)
         if "allow_fallback_cost_escalation" in repo_models_raw:
             allow_escalation = bool(repo_models_raw["allow_fallback_cost_escalation"])
         if repo_models_raw.get("active_preset"):
@@ -1552,6 +2198,7 @@ def load_effective_models_config(
         "profiles": profiles,
         "surfaces": surfaces,
         "caps": caps,
+        "capabilities": capabilities,
         "providers": PROVIDER_CATALOG,
         "selected_surface": eff_surface,
         "selected_profile": selected_profile_name,
@@ -1675,6 +2322,7 @@ def save_models_config(
             "profiles": dict(current.get("profiles") or _default_models_doc()["profiles"]),
             "surfaces": dict(current.get("surfaces") or _default_models_doc()["surfaces"]),
             "caps": dict(current.get("caps") or _default_models_doc()["caps"]),
+            "capabilities": dict(current.get("capabilities") or {}) if isinstance(current.get("capabilities"), Mapping) else {},
         }
 
         if payload.get("preset"):
@@ -1711,6 +2359,12 @@ def save_models_config(
                 }
                 if "max_tokens" in sanitized:
                     stored["max_tokens"] = sanitized["max_tokens"]
+                if "effort" in sanitized:
+                    stored["effort"] = sanitized["effort"]
+                for ck in _CAPABILITY_TRAIT_KEYS:
+                    if ck in sanitized:
+                        val = sanitized[ck]
+                        stored[ck] = list(val) if isinstance(val, tuple) else val
                 new_profiles[sanitized["name"]] = stored
             doc["profiles"] = new_profiles
 
@@ -1758,6 +2412,27 @@ def save_models_config(
 
         if "caps" in payload:
             doc["caps"] = _normalize_caps(payload["caps"])
+
+        if "capabilities" in payload:
+            raw_capabilities = payload["capabilities"]
+            if not isinstance(raw_capabilities, Mapping):
+                raise LlmRouterConfigError("'capabilities' must be an object", code="invalid_capability")
+            new_caps_map = dict(doc.get("capabilities") or {}) if merge else {}
+            for ckey, cval in raw_capabilities.items():
+                clean_ckey = str(ckey or "").strip()
+                if not clean_ckey:
+                    continue
+                if cval is None:
+                    new_caps_map.pop(clean_ckey, None)
+                    continue
+                if not isinstance(cval, Mapping):
+                    raise LlmRouterConfigError(
+                        f"Capability entry {clean_ckey!r} must be an object",
+                        code="invalid_capability",
+                    )
+                norm = _normalize_capability_traits(cval)
+                new_caps_map[clean_ckey] = {k: (list(v) if isinstance(v, tuple) else v) for k, v in norm.items()}
+            doc["capabilities"] = new_caps_map
 
         # Re-validate all existing surfaces point to valid profiles
         for sname in TASK_SURFACES:
@@ -2064,9 +2739,28 @@ def _emit_deduplicated_cap_breach_alert(
 # ---------------------------------------------------------------------------
 
 
-def _is_openai_reasoning_model(model: str) -> bool:
-    bare = str(model or "").strip().rsplit("/", 1)[-1].lower()
-    return bool(_REASONING_MODEL_RE.match(bare))
+def _is_openai_reasoning_model(
+    model: str,
+    *,
+    capabilities: Mapping[str, Any] | None = None,
+    provider: str = "openai",
+    profile: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when declarative capability traits specify ``max_completion_tokens``.
+
+    Uses zero hardcoded model-version regexes.
+    """
+    caps = (
+        capabilities
+        if capabilities is not None
+        else resolve_model_capabilities(
+            model,
+            provider=provider,
+            profile=profile,
+            warn_on_fallback=False,
+        )
+    )
+    return str(caps.get("max_tokens_param") or "max_tokens").strip() == "max_completion_tokens"
 
 
 def _normalize_alternating_turns(
@@ -2120,6 +2814,10 @@ def _dispatch_provider_http(
     max_tokens: int,
     temperature: float = 0.2,
     response_format_json: bool = False,
+    effort: str | None = None,
+    capabilities_config: Mapping[str, Any] | None = None,
+    catalog_cache: Mapping[str, Any] | None = None,
+    repo_root: Path | str | None = None,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     resolve_dns: bool = True,
 ) -> dict[str, Any]:
@@ -2153,6 +2851,16 @@ def _dispatch_provider_http(
 
     eff_timeout = max(5, min(180, int(profile.get("timeout_seconds") or timeout_seconds)))
     eff_max_tok = max(64, min(int(profile.get("max_tokens") or max_tokens), max_tokens))
+    eff_effort = normalize_effort(effort if effort is not None else profile.get("effort"), allow_empty=True)
+    model_caps = resolve_model_capabilities(
+        model,
+        provider=provider,
+        profile=profile,
+        capabilities_config=capabilities_config,
+        catalog_cache=catalog_cache,
+        repo_root=repo_root,
+        warn_on_fallback=True,
+    )
 
     if kind == "anthropic":
         messages = _normalize_alternating_turns(turns, require_leading_user=True)
@@ -2160,9 +2868,17 @@ def _dispatch_provider_http(
             "model": model,
             "system": system_prompt,
             "messages": messages,
-            "max_tokens": eff_max_tok,
-            "temperature": temperature,
         }
+        apply_effort_to_payload(
+            payload,
+            provider=provider,
+            kind="anthropic",
+            capabilities=model_caps,
+            eff_max_tok=eff_max_tok,
+            effort=eff_effort,
+            temperature=temperature,
+            response_format_json=response_format_json,
+        )
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -2235,14 +2951,17 @@ def _dispatch_provider_http(
             }
             for t in alt_turns
         ]
-        gen_cfg: dict[str, Any] = {
-            "maxOutputTokens": eff_max_tok,
-            "temperature": temperature,
-        }
-        if response_format_json:
-            gen_cfg["responseMimeType"] = "application/json"
-        if _GEMINI_THINKING_MODEL_RE.search(model.lower()):
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 2048}
+        gen_cfg: dict[str, Any] = {}
+        apply_effort_to_payload(
+            gen_cfg,
+            provider=provider,
+            kind="gemini",
+            capabilities=model_caps,
+            eff_max_tok=eff_max_tok,
+            effort=eff_effort,
+            temperature=temperature,
+            response_format_json=response_format_json,
+        )
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
@@ -2335,14 +3054,16 @@ def _dispatch_provider_http(
         "model": model,
         "messages": messages,
     }
-    if _is_openai_reasoning_model(model):
-        payload["max_completion_tokens"] = eff_max_tok
-    else:
-        payload["temperature"] = temperature
-        payload["max_tokens"] = eff_max_tok
-
-    if response_format_json and provider in ("openrouter", "openai") and not _is_openai_reasoning_model(model):
-        payload["response_format"] = {"type": "json_object"}
+    apply_effort_to_payload(
+        payload,
+        provider=provider,
+        kind="openai_compat",
+        capabilities=model_caps,
+        eff_max_tok=eff_max_tok,
+        effort=eff_effort,
+        temperature=temperature,
+        response_format_json=response_format_json,
+    )
 
     if provider == "openrouter" and str(profile.get("data_collection") or "").strip().lower() == "deny":
         payload["provider"] = {"data_collection": "deny"}
@@ -2527,6 +3248,7 @@ def route_llm_call(
     max_tokens: int | None = None,
     temperature: float = 0.2,
     response_format_json: bool = False,
+    effort: str | None = None,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     session_id: str = "",
     actor: str = "",
@@ -2746,6 +3468,9 @@ def route_llm_call(
             max_tokens=budget_eval["effective_max_tokens_per_call"],
             temperature=temperature,
             response_format_json=response_format_json,
+            effort=effort,
+            capabilities_config=cfg.get("capabilities"),
+            repo_root=primary_root,
             timeout_seconds=timeout_seconds,
             resolve_dns=resolve_dns,
         )
@@ -3499,31 +4224,43 @@ __all__ = [
     "CIRCUIT_BREAKER_THRESHOLD",
     "COST_TIERS",
     "COST_TIER_RANK",
+    "DEFAULT_EFFORT_FALLBACK",
     "DEFAULT_MAX_TOKENS_PER_CALL",
     "DEFAULT_SETTINGS",
     "DEFAULT_TIMEOUT_SECONDS",
+    "EFFORT_LEVELS",
+    "EFFORT_THINKING_BUDGET_RATIO_FALLBACK",
     "LOOPBACK_HOSTS",
     "MAX_FALLBACK_HOPS",
     "MAX_RESPONSE_BYTES",
     "MODEL_ROUTING_BUDGET_GATE_DECISIONS",
+    "PROVIDER_CAPABILITIES_FALLBACK",
     "PROVIDER_CATALOG",
     "PROVIDER_MAP",
     "RESERVED_TASK_SURFACES",
     "SAFE_ENV_VAR_RE",
     "SAFE_PROFILE_NAME_RE",
     "TASK_SURFACES",
+    "VALID_CEREMONY_HINTS",
+    "VALID_EFFORT_WIRE_FORMATS",
+    "VALID_MAX_TOKENS_PARAMS",
     "LlmResult",
     "LlmRouterConfigError",
     "LlmRouterError",
     "LlmRouterSSRFError",
     "LoopbackLlmProxy",
+    "apply_effort_to_payload",
     "apply_preset_config",
+    "discover_model_capabilities",
     "evaluate_model_routing_budget_gate",
     "infer_cost_tier",
     "load_effective_models_config",
+    "model_catalog_cache_path",
     "models_config_path",
     "models_lock",
+    "normalize_effort",
     "reset_circuit_breakers",
+    "resolve_model_capabilities",
     "resolve_model_family",
     "route_llm_call",
     "sanitize_profile",

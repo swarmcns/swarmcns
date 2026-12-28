@@ -1332,6 +1332,49 @@ def classify_spend_band(
     return "green"
 
 
+def normalize_worker_spend_band(spend_band: str | None) -> str:
+    """Clamp internal spend band to worker-facing ``green`` | ``yellow`` | ``red`` (fail-closed)."""
+    raw = str(spend_band or "").strip().lower()
+    if raw == "green":
+        return "green"
+    if raw in ("yellow", "amber", "orange"):
+        return "yellow"
+    return "red"
+
+
+def build_worker_envelope(
+    *,
+    attempt_timeout_seconds: float | int | None = None,
+    campaign_elapsed_seconds: float | int | None = None,
+    campaign_wall_cap_seconds: float | int | None = None,
+    spend_band: str | None = None,
+    scoped_spend_band: str | None = None,
+) -> dict[str, str]:
+    """Build factual worker-local wall-clock env vars and scope-clamped ``CNS_SPEND_BAND``.
+
+    Never emits per-turn token countdowns or cross-scope global ``spent_usd_24h``.
+    """
+    env: dict[str, str] = {}
+    for env_key, raw_val in (
+        ("CNS_ATTEMPT_TIMEOUT_SECONDS", attempt_timeout_seconds),
+        ("CNS_CAMPAIGN_ELAPSED_SECONDS", campaign_elapsed_seconds),
+        ("CNS_CAMPAIGN_WALL_CAP_SECONDS", campaign_wall_cap_seconds),
+    ):
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        try:
+            fval = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(fval) or fval < 0.0:
+            continue
+        env[env_key] = str(int(fval)) if fval == int(fval) else f"{fval:.1f}"
+    eff_band = scoped_spend_band if scoped_spend_band is not None else spend_band
+    if eff_band is not None:
+        env["CNS_SPEND_BAND"] = normalize_worker_spend_band(eff_band)
+    return env
+
+
 def _import_eos_intake() -> Any:
     try:
         import cns_intake as _mod  # type: ignore[import-not-found]
@@ -3043,6 +3086,13 @@ class StartupContextMiddleware:
         recall_hints: Sequence[Mapping[str, Any] | str] = (),
         exclude_private: bool | None = None,
         trust_tier: str = "verified_peer",
+        attempt_timeout_seconds: float | int | None = None,
+        campaign_elapsed_seconds: float | int | None = None,
+        campaign_wall_cap_seconds: float | int | None = None,
+        spend_band: str | None = None,
+        scoped_spend_band: str | None = None,
+        enable_cognitive_panel: bool = False,
+        l_meta_plateau: bool = False,
     ) -> dict[str, Any]:
         """Build a bounded, privacy-filtered, fenced startup context packet."""
         eff_exclude_private = self.exclude_private if exclude_private is None else bool(exclude_private)
@@ -3326,42 +3376,8 @@ class StartupContextMiddleware:
             "blocked_reason": None,
         }
         if not (eff_exclude_private and short_card.get("is_private")):
-            try:
-                try:
-                    import cns_methodologies as _eos_methodologies  # type: ignore[import-not-found]
-                except ImportError:
-                    from . import cns_methodologies as _eos_methodologies  # type: ignore[no-redef]
-                query_parts = [
-                    str(short_card.get("id") or short_card.get("card_id") or ""),
-                    str(short_card.get("title") or ""),
-                    str(short_epic.get("title") or ""),
-                ]
-                q_str = " ".join(p for p in query_parts if p and p != "[redacted]").strip()
-                has_meta_signal = bool(
-                    card_meta_for_meth
-                    and (
-                        total_neg_count > 0
-                        or card_meta_for_meth.get("tags")
-                        or str(card_meta_for_meth.get("status") or "").strip().lower() == "blocked"
-                        or str(card_meta_for_meth.get("kind") or "").strip().lower() == "spike"
-                    )
-                )
-                if q_str or has_meta_signal:
-                    meth_recs = _eos_methodologies.recommend_methodologies(
-                        self.repo_root,
-                        q_str,
-                        card_meta=card_meta_for_meth,
-                        limit=3,
-                        include_user_homes=None,
-                    )
-                    meth_fmt = _eos_methodologies.format_methodology_recommendations(meth_recs)
-                    if meth_fmt:
-                        lines.append("")
-                        lines.append("## Recommended Methodologies ($0)")
-                        lines.append(meth_fmt)
-            except Exception:  # noqa: BLE001
-                meth_recs = []
-
+            # Gate corporate org-chart / cognitive-panel triggers OFF in default L_exec.
+            # Fire only when explicitly opted in or when L_meta plateau telemetry trips.
             try:
                 try:
                     import cns_config as _eos_config_mod  # type: ignore[import-not-found]
@@ -3369,130 +3385,211 @@ class StartupContextMiddleware:
                     from . import cns_config as _eos_config_mod  # type: ignore[no-redef]
                 rc_for_trig = _eos_config_mod.load_repo_config(repo_root=self.repo_root)
                 ap_for_trig = _eos_config_mod.load_autopilot_config(rc_for_trig)
+                raw_ap_cfg = rc_for_trig.get("autopilot") if isinstance(rc_for_trig, Mapping) else {}
+                raw_cm_cfg = (
+                    raw_ap_cfg.get("cognitive_methodologies")
+                    if isinstance(raw_ap_cfg, Mapping) and isinstance(raw_ap_cfg.get("cognitive_methodologies"), Mapping)
+                    else {}
+                )
                 cm_mode = str((ap_for_trig.get("cognitive_methodologies") or {}).get("mode") or "recommend_only")
+            except Exception:  # noqa: BLE001
+                _eos_config_mod = None  # type: ignore[assignment]
+                rc_for_trig = {}
+                raw_cm_cfg = {}
+                cm_mode = "recommend_only"
 
-                detected_zone: str | None = None
+            explicit_panel_opt_in = bool(
+                enable_cognitive_panel
+                or (isinstance(active_card, Mapping) and active_card.get("enable_cognitive_panel"))
+                or (isinstance(active_epic, Mapping) and active_epic.get("enable_cognitive_panel"))
+                or raw_cm_cfg.get("enabled_in_l_exec") is True
+                or cm_mode == "auto_spawn"
+            )
+            plateau_tripped = bool(
+                l_meta_plateau
+                or (isinstance(active_card, Mapping) and active_card.get("l_meta_plateau"))
+                or (isinstance(active_epic, Mapping) and active_epic.get("l_meta_plateau"))
+            )
+            if cm_mode == "off":
+                cog_trigger["mode"] = "off"
+                cog_trigger["blocked_reason"] = "mode_off"
+            elif not (explicit_panel_opt_in or plateau_tripped):
+                cog_trigger["mode"] = cm_mode
+                cog_trigger["blocked_reason"] = "gated_off_in_l_exec"
+            else:
                 try:
                     try:
-                        import cns_device as _eos_device_mod  # type: ignore[import-not-found]
+                        import cns_methodologies as _eos_methodologies  # type: ignore[import-not-found]
                     except ImportError:
-                        from . import cns_device as _eos_device_mod  # type: ignore[no-redef]
-                    band_info = _eos_device_mod.get_current_budget_band(
-                        self.repo_root, repo_config=rc_for_trig
-                    )
-                    if isinstance(band_info, Mapping):
-                        if bool(band_info.get("kill_switch_active")) or bool(band_info.get("hard_cap_breached")):
-                            detected_zone = "red"
-                        else:
-                            raw_band = str(band_info.get("spend_band") or "").strip().lower()
-                            if raw_band:
-                                detected_zone = raw_band
-                except Exception:  # noqa: BLE001
-                    detected_zone = None
-
-                if detected_zone is not None:
-                    eff_budget_zone = detected_zone
-                elif cm_mode == "auto_spawn":
-                    eff_budget_zone = "red"
-                else:
-                    eff_budget_zone = "green"
-
-                existing_panels: int | None = None
-                existing_bts: int | None = None
-                existing_designs: int | None = None
-                if isinstance(active_epic, Mapping):
-                    for pk in ("existing_panels_in_epic", "panel_count", "panels_count"):
-                        pv = active_epic.get(pk)
-                        if isinstance(pv, int) and not isinstance(pv, bool) and pv >= 0:
-                            existing_panels = pv
-                            break
-                    for bk in ("existing_breakthroughs_in_epic", "breakthrough_count", "breakthroughs_count"):
-                        bv = active_epic.get(bk)
-                        if isinstance(bv, int) and not isinstance(bv, bool) and bv >= 0:
-                            existing_bts = bv
-                            break
-                    for dk in ("existing_designs_in_epic", "design_count", "designs_count"):
-                        dv = active_epic.get(dk)
-                        if isinstance(dv, int) and not isinstance(dv, bool) and dv >= 0:
-                            existing_designs = dv
-                            break
-                    if existing_panels is None or existing_bts is None or existing_designs is None:
-                        ep_dir_val = active_epic.get("epic_dir") or active_epic.get("path")
-                        if ep_dir_val:
-                            disk_p, disk_b, disk_d = _count_cognitive_cards_on_disk(self.repo_root, ep_dir_val)
-                            if existing_panels is None:
-                                existing_panels = disk_p
-                            if existing_bts is None:
-                                existing_bts = disk_b
-                            if existing_designs is None:
-                                existing_designs = disk_d
-                existing_panels = 0 if existing_panels is None else existing_panels
-                existing_bts = 0 if existing_bts is None else existing_bts
-                existing_designs = 0 if existing_designs is None else existing_designs
-
-                cog_trigger = _eos_config_mod.evaluate_cognitive_methodology_trigger(
-                    self.repo_root,
-                    card_meta=card_meta_for_meth,
-                    negative_memory_count=total_neg_count,
-                    budget_zone=eff_budget_zone,
-                    existing_panels_in_epic=existing_panels,
-                    existing_breakthroughs_in_epic=existing_bts,
-                    existing_designs_in_epic=existing_designs,
-                    config=rc_for_trig,
-                )
-                if (
-                    cog_trigger.get("mode") != "off"
-                    and (cog_trigger.get("should_recommend") or cog_trigger.get("should_auto_spawn"))
-                ):
-                    bp_slug = str(cog_trigger.get("recommended_blueprint") or "").strip()
-                    if bp_slug:
-                        raw_ep_path = str(
-                            (active_epic.get("path") or active_epic.get("epic_dir") or "")
-                            if isinstance(active_epic, Mapping)
-                            else ""
-                        ).strip()
-                        epic_arg = ""
-                        if raw_ep_path and raw_ep_path != "[redacted]":
-                            try:
-                                ep_p = Path(raw_ep_path).expanduser()
-                                if ep_p.is_absolute():
-                                    try:
-                                        epic_arg = ep_p.resolve().relative_to(self.repo_root).as_posix()
-                                    except ValueError:
-                                        epic_arg = ep_p.as_posix()
-                                else:
-                                    epic_arg = ep_p.as_posix()
-                                    while epic_arg.startswith("./"):
-                                        epic_arg = epic_arg[2:]
-                            except Exception:  # noqa: BLE001
-                                epic_arg = raw_ep_path
-                        if not epic_arg:
-                            raw_ep_id = str(short_epic.get("id") or short_epic.get("epic_id") or "").strip()
-                            if raw_ep_id and raw_ep_id != "[redacted]":
-                                epic_arg = raw_ep_id if "/" in raw_ep_id else f"specs/{raw_ep_id}"
-                            else:
-                                epic_arg = "<EPIC_DIR>"
-                        action_lbl = "auto_spawn" if cog_trigger.get("should_auto_spawn") else "recommend_only"
-                        reasons_txt = ", ".join(
-                            str(r) for r in (cog_trigger.get("trigger_reasons") or ()) if str(r).strip()
+                        from . import cns_methodologies as _eos_methodologies  # type: ignore[no-redef]
+                    query_parts = [
+                        str(short_card.get("id") or short_card.get("card_id") or ""),
+                        str(short_card.get("title") or ""),
+                        str(short_epic.get("title") or ""),
+                    ]
+                    q_str = " ".join(p for p in query_parts if p and p != "[redacted]").strip()
+                    has_meta_signal = bool(
+                        card_meta_for_meth
+                        and (
+                            total_neg_count > 0
+                            or card_meta_for_meth.get("tags")
+                            or str(card_meta_for_meth.get("status") or "").strip().lower() == "blocked"
+                            or str(card_meta_for_meth.get("kind") or "").strip().lower() == "spike"
                         )
-                        meta_line = f"- Mode: {cog_trigger['mode']} ({action_lbl}) | Blueprint: {bp_slug}"
-                        if reasons_txt:
-                            meta_line += f" | Triggers: {reasons_txt}"
-                        if cog_trigger.get("blocked_reason"):
-                            meta_line += f" | Blocked: {cog_trigger['blocked_reason']}"
-                        lines.append("")
-                        lines.append("## Cognitive Methodology Trigger ($0)")
-                        lines.append(meta_line)
-                        lines.append("```sh")
-                        lines.append(f"python3 eos/epic.py blueprint apply {bp_slug} --epic {epic_arg}")
-                        if bp_slug == "dialectical-panel":
-                            lines.append("# or invoke /cns-panel directly in chat")
-                        lines.append("```")
-            except Exception:  # noqa: BLE001
-                pass
+                    )
+                    if q_str or has_meta_signal:
+                        meth_recs = _eos_methodologies.recommend_methodologies(
+                            self.repo_root,
+                            q_str,
+                            card_meta=card_meta_for_meth,
+                            limit=3,
+                            include_user_homes=None,
+                        )
+                        meth_fmt = _eos_methodologies.format_methodology_recommendations(meth_recs)
+                        if meth_fmt:
+                            lines.append("")
+                            lines.append("## Recommended Methodologies ($0)")
+                            lines.append(meth_fmt)
+                except Exception:  # noqa: BLE001
+                    meth_recs = []
+
+                if _eos_config_mod is not None:
+                    try:
+                        detected_zone: str | None = None
+                        try:
+                            try:
+                                import cns_device as _eos_device_mod  # type: ignore[import-not-found]
+                            except ImportError:
+                                from . import cns_device as _eos_device_mod  # type: ignore[no-redef]
+                            band_info = _eos_device_mod.get_current_budget_band(
+                                self.repo_root, repo_config=rc_for_trig
+                            )
+                            if isinstance(band_info, Mapping):
+                                if bool(band_info.get("kill_switch_active")) or bool(band_info.get("hard_cap_breached")):
+                                    detected_zone = "red"
+                                else:
+                                    raw_band = str(band_info.get("spend_band") or "").strip().lower()
+                                    if raw_band:
+                                        detected_zone = raw_band
+                        except Exception:  # noqa: BLE001
+                            detected_zone = None
+
+                        if detected_zone is not None:
+                            eff_budget_zone = detected_zone
+                        elif cm_mode == "auto_spawn":
+                            eff_budget_zone = "red"
+                        else:
+                            eff_budget_zone = "green"
+
+                        existing_panels: int | None = None
+                        existing_bts: int | None = None
+                        existing_designs: int | None = None
+                        if isinstance(active_epic, Mapping):
+                            for pk in ("existing_panels_in_epic", "panel_count", "panels_count"):
+                                pv = active_epic.get(pk)
+                                if isinstance(pv, int) and not isinstance(pv, bool) and pv >= 0:
+                                    existing_panels = pv
+                                    break
+                            for bk in ("existing_breakthroughs_in_epic", "breakthrough_count", "breakthroughs_count"):
+                                bv = active_epic.get(bk)
+                                if isinstance(bv, int) and not isinstance(bv, bool) and bv >= 0:
+                                    existing_bts = bv
+                                    break
+                            for dk in ("existing_designs_in_epic", "design_count", "designs_count"):
+                                dv = active_epic.get(dk)
+                                if isinstance(dv, int) and not isinstance(dv, bool) and dv >= 0:
+                                    existing_designs = dv
+                                    break
+                            if existing_panels is None or existing_bts is None or existing_designs is None:
+                                ep_dir_val = active_epic.get("epic_dir") or active_epic.get("path")
+                                if ep_dir_val:
+                                    disk_p, disk_b, disk_d = _count_cognitive_cards_on_disk(self.repo_root, ep_dir_val)
+                                    if existing_panels is None:
+                                        existing_panels = disk_p
+                                    if existing_bts is None:
+                                        existing_bts = disk_b
+                                    if existing_designs is None:
+                                        existing_designs = disk_d
+                        existing_panels = 0 if existing_panels is None else existing_panels
+                        existing_bts = 0 if existing_bts is None else existing_bts
+                        existing_designs = 0 if existing_designs is None else existing_designs
+
+                        cog_trigger = _eos_config_mod.evaluate_cognitive_methodology_trigger(
+                            self.repo_root,
+                            card_meta=card_meta_for_meth,
+                            negative_memory_count=total_neg_count,
+                            budget_zone=eff_budget_zone,
+                            existing_panels_in_epic=existing_panels,
+                            existing_breakthroughs_in_epic=existing_bts,
+                            existing_designs_in_epic=existing_designs,
+                            config=rc_for_trig,
+                        )
+                        if (
+                            cog_trigger.get("mode") != "off"
+                            and (cog_trigger.get("should_recommend") or cog_trigger.get("should_auto_spawn"))
+                        ):
+                            bp_slug = str(cog_trigger.get("recommended_blueprint") or "").strip()
+                            if bp_slug:
+                                raw_ep_path = str(
+                                    (active_epic.get("path") or active_epic.get("epic_dir") or "")
+                                    if isinstance(active_epic, Mapping)
+                                    else ""
+                                ).strip()
+                                epic_arg = ""
+                                if raw_ep_path and raw_ep_path != "[redacted]":
+                                    try:
+                                        ep_p = Path(raw_ep_path).expanduser()
+                                        if ep_p.is_absolute():
+                                            try:
+                                                epic_arg = ep_p.resolve().relative_to(self.repo_root).as_posix()
+                                            except ValueError:
+                                                epic_arg = ep_p.as_posix()
+                                        else:
+                                            epic_arg = ep_p.as_posix()
+                                            while epic_arg.startswith("./"):
+                                                epic_arg = epic_arg[2:]
+                                    except Exception:  # noqa: BLE001
+                                        epic_arg = raw_ep_path
+                                if not epic_arg:
+                                    raw_ep_id = str(short_epic.get("id") or short_epic.get("epic_id") or "").strip()
+                                    if raw_ep_id and raw_ep_id != "[redacted]":
+                                        epic_arg = raw_ep_id if "/" in raw_ep_id else f"specs/{raw_ep_id}"
+                                    else:
+                                        epic_arg = "<EPIC_DIR>"
+                                action_lbl = "auto_spawn" if cog_trigger.get("should_auto_spawn") else "recommend_only"
+                                reasons_txt = ", ".join(
+                                    str(r) for r in (cog_trigger.get("trigger_reasons") or ()) if str(r).strip()
+                                )
+                                meta_line = f"- Mode: {cog_trigger['mode']} ({action_lbl}) | Blueprint: {bp_slug}"
+                                if reasons_txt:
+                                    meta_line += f" | Triggers: {reasons_txt}"
+                                if cog_trigger.get("blocked_reason"):
+                                    meta_line += f" | Blocked: {cog_trigger['blocked_reason']}"
+                                lines.append("")
+                                lines.append("## Cognitive Methodology Trigger ($0)")
+                                lines.append(meta_line)
+                                lines.append("```sh")
+                                lines.append(f"cns blueprint apply {bp_slug} --epic {epic_arg}")
+                                if bp_slug == "dialectical-panel":
+                                    lines.append("# or invoke /cns-panel directly in chat")
+                                lines.append("```")
+                    except Exception:  # noqa: BLE001
+                        pass
         else:
             cog_trigger["blocked_reason"] = "private_card_redacted"
+
+        worker_envelope = build_worker_envelope(
+            attempt_timeout_seconds=attempt_timeout_seconds,
+            campaign_elapsed_seconds=campaign_elapsed_seconds,
+            campaign_wall_cap_seconds=campaign_wall_cap_seconds,
+            spend_band=spend_band,
+            scoped_spend_band=scoped_spend_band,
+        )
+        if worker_envelope:
+            lines.append("")
+            lines.append("## Worker Wall-Clock Envelope")
+            for k, v in worker_envelope.items():
+                lines.append(f"- {k}={v}")
 
         repo_map_block = ""
         if cns_security is not None and not (eff_exclude_private and short_card.get("is_private")):
@@ -3525,6 +3622,7 @@ class StartupContextMiddleware:
             },
             "methodology_recommendations": meth_recs[:3],
             "cognitive_methodology_trigger": cog_trigger,
+            "worker_envelope": worker_envelope,
             "repo_map": repo_map_block,
             "rendered_prompt": rendered,
             "exclude_private": eff_exclude_private,
@@ -7581,12 +7679,18 @@ def render_autopilot_status_markdown(
 
     budget = report_or_record.get("budget") if isinstance(report_or_record.get("budget"), Mapping) else {}
     band = _clean(budget.get("spend_band") or "green")
-    spent_24h = float(budget.get("spent_usd_24h", budget.get("spent_usd", 0.0)) or 0.0)
+    budget_redacted = bool(budget.get("redacted")) or exclude_private
+    raw_spent_24h = budget.get("spent_usd_24h", budget.get("spent_usd"))
     cap_24h = budget.get("cap_usd_24h", budget.get("cap_usd"))
-    cap_str = f"${float(cap_24h):.2f}" if cap_24h is not None else "unlimited"
-    sess_cost = float(budget.get("session_cost_usd") or 0.0)
-    sess_cap = budget.get("session_cap_usd")
-    sess_str = f"; ${sess_cost:.2f} / ${float(sess_cap):.2f} session" if sess_cap is not None else (f"; ${sess_cost:.2f} session" if sess_cost > 0 else "")
+    if budget_redacted or raw_spent_24h is None:
+        budget_summary_str = f"`{normalize_worker_spend_band(band)}`"
+    else:
+        spent_24h = float(raw_spent_24h or 0.0)
+        cap_str = f"${float(cap_24h):.2f}" if cap_24h is not None else "unlimited"
+        sess_cost = float(budget.get("session_cost_usd") or 0.0)
+        sess_cap = budget.get("session_cap_usd")
+        sess_str = f"; ${sess_cost:.2f} / ${float(sess_cap):.2f} session" if sess_cap is not None else (f"; ${sess_cost:.2f} session" if sess_cost > 0 else "")
+        budget_summary_str = f"`{band}` (${spent_24h:.2f} / {cap_str} daily{sess_str})"
 
     prog = report_or_record.get("progress")
     if not isinstance(prog, Mapping):
@@ -7618,7 +7722,7 @@ def render_autopilot_status_markdown(
         "",
         f"- **State:** `{state}` ({tier_desc})",
         f"- **Updated:** {ts_utc} (`trigger: {trigger}`, `run_id: {run_id}`)",
-        f"- **Runner / Profile:** `{runner}` / `{profile}` · **Budget:** `{band}` (${spent_24h:.2f} / {cap_str} daily{sess_str})",
+        f"- **Runner / Profile:** `{runner}` / `{profile}` · **Budget:** {budget_summary_str}",
         "",
         "## Progress Since Last Report",
         f"- Completed this window: {win_done} card(s) · Session total: {sess_done} done, {held_cnt} held/blocked, {ready_cnt} ready",
@@ -10039,7 +10143,9 @@ __all__ = [
     "check_card_quarantine",
     "clamp_capability_profile",
     "clamp_profile_for_persona",
+    "build_worker_envelope",
     "classify_spend_band",
+    "normalize_worker_spend_band",
     "clear_card_quarantine",
     "compute_diff_and_inverse_hashes",
     "compute_failure_signature",
