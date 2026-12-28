@@ -23383,7 +23383,12 @@ def _extract_cli_target_cmd(argv: list[str] | None) -> str | None:
     return None
 
 
-def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None = None) -> argparse.ArgumentParser:
+def build_parser(
+    *,
+    _pre_repo_root: Path | None = None,
+    _argv: list[str] | None = None,
+    _skip_ext_scan: bool = False,
+) -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--epic", required=True, help="epic folder or ID (e.g. specs/EPIC_002_AEX_... or bare EPIC_002_AEX)")
     p = _EosArgumentParser(
@@ -26468,22 +26473,24 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
                     reg(sub, common)
         except cns_config.SwarmCNSConfigError:
             pass
-        # Allow trusted Core-as-Dependency extensions (`cns_extensions` entry points) to register CLI subcommands.
-        if not _should_skip_extension_cli_scan(_argv, sub.choices, _pre_repo_root):
-            try:
-                import cns_extensions as _cns_ext_cli  # noqa: PLC0415
+    # Allow trusted Core-as-Dependency extensions (`cns_extensions` entry points) to register CLI subcommands.
+    _ext_scanned = False
+    if (not _skip_ext_scan) and not _should_skip_extension_cli_scan(_argv, sub.choices, _pre_repo_root):
+        _ext_scanned = True
+        try:
+            import cns_extensions as _cns_ext_cli  # noqa: PLC0415
 
-                if _cns_ext_cli.has_installed_extensions():
-                    _cns_ext_cli.invoke_cli_hooks(
-                        sub,
-                        {"common": common, "repo_root": _pre_repo_root},
-                        repo_root=_pre_repo_root,
-                        reserved_commands=set(sub.choices.keys()),
-                    )
-            except (ImportError, OSError, cns_config.SwarmCNSConfigError):
-                pass
+            if _cns_ext_cli.has_installed_extensions():
+                _cns_ext_cli.invoke_cli_hooks(
+                    sub,
+                    {"common": common, "repo_root": _pre_repo_root},
+                    repo_root=_pre_repo_root,
+                    reserved_commands=set(sub.choices.keys()),
+                )
+        except (ImportError, OSError, cns_config.SwarmCNSConfigError):
+            pass
     if _use_filtered and _target_cmd not in _real_sub.choices:
-        return build_parser(_pre_repo_root=_pre_repo_root, _argv=None)
+        return build_parser(_pre_repo_root=_pre_repo_root, _argv=None, _skip_ext_scan=_ext_scanned)
     return p
 
 
