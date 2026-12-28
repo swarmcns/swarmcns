@@ -24939,8 +24939,26 @@ def build_parser(
     cr.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     cr.add_argument("--strict", action="store_true", help="exit 1 on warnings as well as errors")
     cr.add_argument("--include-global", dest="include_global", action="store_true", help="also scan personal global IDE rule files (~/.gemini, ~/.claude, ~/.codex, ~/.cursor)")
+    cr.add_argument("--include-shipped", dest="include_shipped", action="store_true", help="also scan shipped instructions/*.md files for bloat/RL-12 hygiene")
+    cr.add_argument("--audit-bloat", dest="audit_bloat", action="store_true", help="enable RL-12 prompt-bloat checks (urgency boosters, review/thinking rituals, token countdowns)")
     cr.add_argument("--extra-file", dest="extra_files", action="append", default=[], help="additional rule file to scan (repeatable)")
     cr.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
+    sc_p = sub.add_parser(
+        "ship-check",
+        help="run all 7 strict pre-push verification gates in one deterministic CLI call",
+    )
+    sc_p.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    sc_p.add_argument("--epic", type=Path, default=None, help="optional single epic directory to validate/check")
+    sc_p.add_argument("--base", default=None, help="optional git base ref forwarded to check-pr")
+    sc_p.add_argument("--head", default=None, help="optional git head ref forwarded to check-pr")
+    sc_p.add_argument("--cards", default=None, help="optional comma-separated card IDs forwarded to check-pr")
+    sc_p.add_argument("--agent", default="coordinator", help="agent handle for unread board directive check (default: coordinator)")
+    sc_p.add_argument("--strict", action="store_true", help="fail on warnings, stale/backlog issues, shipped drift, or unread directives")
+    sc_p.add_argument("--audit-bloat", dest="audit_bloat", action="store_true", help="forward --audit-bloat to check-rules gate")
+    sc_p.add_argument("--include-shipped", dest="include_shipped", action="store_true", help="forward --include-shipped to check-rules gate")
+    sc_p.add_argument("--include-global", dest="include_global", action="store_true", help="forward --include-global to check-rules gate")
+    sc_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     doc = sub.add_parser(
         "doctor",
@@ -25751,6 +25769,8 @@ def build_parser(
     sk_cb.add_argument("--include-user-homes", dest="include_user_homes", action="store_true", help="also scan user home skill directories")
     sk_cb.add_argument("--max-skill-bytes", dest="max_skill_bytes", type=int, default=1024, help="per-skill frontmatter byte budget (default: 1024)")
     sk_cb.add_argument("--max-total-bytes", dest="max_total_bytes", type=int, default=16384, help="total passive frontmatter byte budget (default: 16384)")
+    sk_cb.add_argument("--audit-bloat", dest="audit_bloat", action="store_true", help="audit active body_bytes limits, SHA-256 mirror drift, and bloat scores")
+    sk_cb.add_argument("--max-body-bytes", dest="max_body_bytes", type=int, default=8192, help="per-skill active body byte budget for --audit-bloat (default: 8192)")
     sk_cb.add_argument("--strict", action="store_true", help="exit 1 if any skill or total exceeds budget")
     sk_cb.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     sk_cb.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
@@ -26769,7 +26789,7 @@ def _prescan_repo_root(argv: list[str] | None) -> Path | None:
 def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
     cmd = str(getattr(args, "cmd", "") or "")
     read_only_top = {
-        "top", "next", "check-rules", "check-privacy", "diff", "preflight",
+        "top", "next", "check-rules", "check-privacy", "ship-check", "diff", "preflight",
         "ready", "find", "search", "cards", "today", "ledger", "inventory",
         "validate", "stale", "agents", "join", "verify-repo", "xray",
         "audit-public", "replay", "check-pr", "merge-audit",
@@ -28344,6 +28364,8 @@ def _main_bound(
                 repo_root,
                 include_global=bool(args.include_global),
                 extra_files=list(args.extra_files or []),
+                audit_bloat=bool(getattr(args, "audit_bloat", False)),
+                include_shipped=bool(getattr(args, "include_shipped", False)),
             )
             if args.as_json:
                 print(json.dumps(report, indent=2))
@@ -28352,6 +28374,250 @@ def _main_bound(
             if args.strict:
                 return 0 if report["strict_ok"] else 1
             return 0 if report["ok"] else 1
+        if args.cmd == "ship-check":
+            import cns_backlog as _sc_backlog  # noqa: PLC0415
+            import cns_board as _sc_board  # noqa: PLC0415
+            import cns_gc as _sc_gc  # noqa: PLC0415
+            import cns_proof as _sc_proof  # noqa: PLC0415
+            import cns_rules_lint as _sc_rules_lint  # noqa: PLC0415
+            import streams as _sc_streams  # noqa: PLC0415
+
+            repo_root = _resolve_cli_repo_root(getattr(args, "repo", None))
+            sc_strict = bool(getattr(args, "strict", False))
+            sc_agent = str(getattr(args, "agent", "coordinator") or "coordinator").strip() or "coordinator"
+            sc_epic_arg = getattr(args, "epic", None)
+            sc_gates: list[dict[str, Any]] = []
+
+            def _record_gate(
+                name: str,
+                ok: bool,
+                summary: str,
+                *,
+                error_count: int = 0,
+                warning_count: int = 0,
+                details: dict[str, Any] | None = None,
+            ) -> None:
+                sc_gates.append(
+                    {
+                        "name": name,
+                        "ok": bool(ok),
+                        "exit_code": 0 if ok else 1,
+                        "summary": summary,
+                        "error_count": int(error_count),
+                        "warning_count": int(warning_count),
+                        "details": details or {},
+                    }
+                )
+
+            # Gate 1: check-pr
+            try:
+                sc_cards = [p.strip() for p in str(getattr(args, "cards", "") or "").split(",") if p.strip()] or None
+                pr_res = _sc_proof.run_pr_proof_check(
+                    repo_root,
+                    epic_path=sc_epic_arg,
+                    card_ids=sc_cards,
+                    auto_discover=(sc_cards is None),
+                    base=getattr(args, "base", None),
+                    head=getattr(args, "head", None),
+                    strict=sc_strict,
+                )
+                pr_rc = int(pr_res.get("exit_code", 0))
+                pr_errs = len(pr_res.get("errors") or []) if isinstance(pr_res.get("errors"), list) else (0 if pr_rc == 0 else 1)
+                pr_warns = len(pr_res.get("warnings") or []) if isinstance(pr_res.get("warnings"), list) else 0
+                _record_gate(
+                    "check-pr",
+                    pr_rc == 0,
+                    f"exit_code={pr_rc} errors={pr_errs} warnings={pr_warns}",
+                    error_count=pr_errs,
+                    warning_count=pr_warns,
+                    details={"exit_code": pr_rc},
+                )
+            except Exception as exc:  # noqa: BLE001
+                _record_gate("check-pr", False, f"error: {exc}", error_count=1)
+
+            # Gate 2: stale (--check-backlog)
+            try:
+                resolved_cfg = cns_config.resolve_repo_config_file(repo_root)
+                stale_warns: list[dict[str, Any]] = []
+                stale_items = _sc_streams.scan_repo_stale_evidence(
+                    repo_root,
+                    config_path=resolved_cfg,
+                    strict=sc_strict,
+                    warnings_out=stale_warns,
+                    epic_mod=sys.modules[__name__],
+                )
+                bl_rep = _sc_backlog.audit_backlog_reconciliation(
+                    repo_root,
+                    strict=sc_strict,
+                    include_shipped_overlap=True,
+                    epic_mod=sys.modules[__name__],
+                )
+                bl_errs = list(bl_rep.get("errors") or [])
+                bl_warns = list(bl_rep.get("warnings") or [])
+                stale_err_cnt = len(stale_items) + len(bl_errs)
+                stale_warn_cnt = len(stale_warns) + len(bl_warns)
+                stale_ok = stale_err_cnt == 0 and (not sc_strict or stale_warn_cnt == 0)
+                _record_gate(
+                    "stale",
+                    stale_ok,
+                    f"stale={len(stale_items)} backlog_errors={len(bl_errs)} warnings={stale_warn_cnt}",
+                    error_count=stale_err_cnt,
+                    warning_count=stale_warn_cnt,
+                    details={
+                        "stale_count": len(stale_items),
+                        "backlog_error_count": len(bl_errs),
+                        "backlog_warning_count": len(bl_warns),
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001
+                _record_gate("stale", False, f"error: {exc}", error_count=1)
+
+            # Gate 3: gc --shipped --dry-run
+            try:
+                gc_rep = _sc_gc.scan_shipped_drift(repo_root, epic_mod=sys.modules[__name__])
+                gc_items = list(gc_rep.get("items") or [])
+                gc_clean = bool(gc_rep.get("clean", len(gc_items) == 0))
+                gc_ok = gc_clean if sc_strict else True
+                _record_gate(
+                    "gc",
+                    gc_ok,
+                    f"clean={gc_clean} drift_items={len(gc_items)}",
+                    error_count=(len(gc_items) if sc_strict else 0),
+                    warning_count=(0 if sc_strict else len(gc_items)),
+                    details={"clean": gc_clean, "counts": dict(gc_rep.get("counts") or {})},
+                )
+            except Exception as exc:  # noqa: BLE001
+                _record_gate("gc", False, f"error: {exc}", error_count=1)
+
+            # Gate 4: check-privacy
+            try:
+                priv_rep = cns_privacy.check_privacy(repo_root, strict=sc_strict)
+                priv_ok = bool(priv_rep.get("ok"))
+                priv_counts = priv_rep.get("counts") if isinstance(priv_rep.get("counts"), dict) else {}
+                priv_errs = int(priv_counts.get("errors", 0 if priv_ok else 1))
+                priv_warns = int(priv_counts.get("warnings", 0))
+                _record_gate(
+                    "check-privacy",
+                    priv_ok,
+                    f"ok={priv_ok} errors={priv_errs} warnings={priv_warns}",
+                    error_count=priv_errs,
+                    warning_count=priv_warns,
+                    details={"counts": dict(priv_counts)},
+                )
+            except Exception as exc:  # noqa: BLE001
+                _record_gate("check-privacy", False, f"error: {exc}", error_count=1)
+
+            # Gate 5: validate across active epics (or single --epic)
+            try:
+                if sc_epic_arg is not None:
+                    sc_epics = [resolve_shared_epic(load_epic(sc_epic_arg, repo_root=repo_root))]
+                else:
+                    all_eps = [resolve_shared_epic(ep) for ep in _iter_repo_epics_for_board(repo_root)]
+                    sc_epics = [
+                        ep for ep in all_eps
+                        if str(getattr(ep, "status", "active") or "active").strip().lower() not in ("complete", "archived")
+                    ]
+                val_errs = 0
+                val_warns = 0
+                failed_epics: list[str] = []
+                for ep_obj in sc_epics:
+                    ep_rep = validate(ep_obj, strict=sc_strict)
+                    if ep_rep.errors:
+                        val_errs += len(ep_rep.errors)
+                        failed_epics.append(str(ep_obj.name))
+                    if ep_rep.warnings:
+                        val_warns += len(ep_rep.warnings)
+                val_ok = val_errs == 0
+                _record_gate(
+                    "validate",
+                    val_ok,
+                    f"epics={len(sc_epics)} errors={val_errs} warnings={val_warns}",
+                    error_count=val_errs,
+                    warning_count=val_warns,
+                    details={"epics_checked": len(sc_epics), "failed_epics": failed_epics},
+                )
+            except Exception as exc:  # noqa: BLE001
+                _record_gate("validate", False, f"error: {exc}", error_count=1)
+
+            # Gate 6: check-rules
+            try:
+                rules_rep = _sc_rules_lint.lint_repo_rules(
+                    repo_root,
+                    include_global=bool(getattr(args, "include_global", False)),
+                    audit_bloat=bool(getattr(args, "audit_bloat", False)),
+                    include_shipped=bool(getattr(args, "include_shipped", False)),
+                )
+                r_counts = rules_rep.get("counts") or {}
+                r_errs = int(r_counts.get("errors", 0))
+                r_warns = int(r_counts.get("warnings", 0))
+                r_ok = bool(rules_rep.get("strict_ok")) if sc_strict else bool(rules_rep.get("ok"))
+                _record_gate(
+                    "check-rules",
+                    r_ok,
+                    f"errors={r_errs} warnings={r_warns} scanned={len(rules_rep.get('scanned_files') or [])}",
+                    error_count=r_errs,
+                    warning_count=r_warns,
+                    details={"counts": dict(r_counts)},
+                )
+            except Exception as exc:  # noqa: BLE001
+                _record_gate("check-rules", False, f"error: {exc}", error_count=1)
+
+            # Gate 7: unread board directives
+            try:
+                brd_res = _sc_board.read_messages_with_meta(
+                    repo_root,
+                    for_agent=sc_agent,
+                    unread_only=True,
+                    limit=50,
+                )
+                unread_msgs = list(brd_res.get("messages") or [])
+                unread_directives = [
+                    m for m in unread_msgs
+                    if str(m.get("kind") or "").lower() == "directive"
+                    or str(m.get("priority") or "").lower() in ("high", "critical")
+                ]
+                brd_ok = (len(unread_directives) == 0) if sc_strict else True
+                _record_gate(
+                    "board",
+                    brd_ok,
+                    f"unread_total={len(unread_msgs)} unread_directives={len(unread_directives)}",
+                    error_count=(len(unread_directives) if sc_strict else 0),
+                    warning_count=(0 if sc_strict else len(unread_directives)),
+                    details={
+                        "agent": sc_agent,
+                        "unread_total": len(unread_msgs),
+                        "unread_directives": len(unread_directives),
+                        "directive_ids": [str(m.get("id") or "") for m in unread_directives[:20]],
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001
+                _record_gate("board", False, f"error: {exc}", error_count=1)
+
+            passed_cnt = sum(1 for g in sc_gates if g["ok"])
+            failed_cnt = len(sc_gates) - passed_cnt
+            sc_payload = {
+                "ok": failed_cnt == 0,
+                "strict": sc_strict,
+                "repo_root": str(repo_root),
+                "agent": sc_agent,
+                "gate_count": len(sc_gates),
+                "passed_count": passed_cnt,
+                "failed_count": failed_cnt,
+                "gates": sc_gates,
+            }
+            if args.as_json:
+                print(json.dumps(sc_payload, indent=2))
+            else:
+                status_word = "PASS" if sc_payload["ok"] else "FAIL"
+                print(
+                    f"SwarmCNS ship-check ({status_word}) — "
+                    f"{passed_cnt}/{len(sc_gates)} gate(s) passed "
+                    f"(strict={sc_strict}, agent={sc_agent})"
+                )
+                for g in sc_gates:
+                    tag = "PASS" if g["ok"] else "FAIL"
+                    print(f"  [{tag}] {g['name']:14s} {g['summary']}")
+            return 0 if sc_payload["ok"] else 1
         if args.cmd == "doctor":
             import cns_doctor as _eos_doctor
 
@@ -31456,21 +31722,43 @@ def _main_bound(
                     include_user_homes=bool(args.include_user_homes),
                     max_skill_bytes=int(args.max_skill_bytes),
                     max_total_bytes=int(args.max_total_bytes),
+                    audit_bloat=bool(getattr(args, "audit_bloat", False)),
+                    max_body_bytes=int(getattr(args, "max_body_bytes", 8192)),
                 )
                 if args.as_json:
                     print(json.dumps(cb_res, indent=2))
                 else:
+                    bloat_suffix = (
+                        f" over_body={cb_res['over_body_budget_count']}"
+                        f" mirror_drift={cb_res['mirror_drift_count']}"
+                        f" bloat_warnings={cb_res['bloat_warning_count']}"
+                        f" dedup_savings_bytes={cb_res['dedup_savings_bytes']}"
+                        if getattr(args, "audit_bloat", False)
+                        else ""
+                    )
                     print(
                         f"skills context-bill ({repo_root}): skills={cb_res['skill_count']} "
                         f"frontmatter_bytes={cb_res['total_frontmatter_bytes']}/{cb_res['max_total_bytes']} "
                         f"est_tokens={cb_res['total_estimated_tokens']} "
                         f"over_budget={cb_res['over_budget_count']} budget_ok={cb_res['budget_ok']}"
+                        f"{bloat_suffix}"
                     )
                     for item in cb_res.get("over_budget_skills") or []:
                         print(
                             f"  OVER BUDGET: {item['name']} ({item['frontmatter_bytes']}B > {item['budget_bytes']}B) [{item['path']}]",
                             file=sys.stderr,
                         )
+                    if getattr(args, "audit_bloat", False):
+                        for item in cb_res.get("over_body_budget_skills") or []:
+                            print(
+                                f"  BODY OVER BUDGET: {item['name']} ({item['body_bytes']}B > {item['body_budget_bytes']}B, score={item['bloat_score']}) [{item['path']}]",
+                                file=sys.stderr,
+                            )
+                        for grp in cb_res.get("mirror_drift") or []:
+                            print(
+                                f"  MIRROR DRIFT: {grp['name']} ({len(grp['sha256s'])} distinct hashes across {', '.join(grp['paths'])})",
+                                file=sys.stderr,
+                            )
                 return 1 if (args.strict and not cb_res["budget_ok"]) else 0
             if args.skills_cmd == "catalog":
                 if args.catalog_cmd == "list":

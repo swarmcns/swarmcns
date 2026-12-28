@@ -1,39 +1,25 @@
 ---
 name: cns-ship
-description: Run full SwarmCNS pre-push verification gate — check-pr, stale, check-privacy, validate, check-rules, unread board directives, and clean git status.
+description: Run the 1-call SwarmCNS pre-push gate (ship-check --strict --json) and verify clean git and worktree state.
 license: Apache-2.0
 ---
 
 # /cns-ship — Pre-Push Verification Gate
 
-Run every mandatory SwarmCNS pre-push gate and verify clean Git state before pushing or tagging.
-
-## 1. Run Strict SwarmCNS Gates (All Must Exit `0`)
+Run all 7 strict SwarmCNS pre-push gates in a single deterministic CLI call:
 
 ```sh
-python3 cns/epic.py check-pr --strict
-python3 cns/epic.py stale --strict --check-backlog
-python3 cns/epic.py gc --shipped --dry-run --strict
-python3 cns/epic.py check-privacy --strict
-python3 cns/epic.py validate --strict --epic <EPIC_DIR>
-python3 cns/epic.py check-rules --strict
-python3 cns/epic.py board read --for coordinator --unread
+python3 cns/epic.py ship-check --strict --json
 ```
-*(Substitute `framework/epic.py` inside the SwarmCNS source repo, or `~/.cns/bin/cns --repo <path> ...` for external/`multi_user` repos. If `--epic` is omitted on `validate` or multiple epics are active, validate each active epic.)*
+*(Substitute `framework/epic.py` inside the SwarmCNS source repo, or `~/.cns/bin/cns --repo <path>` for external or `multi_user` repos. Add `--audit-bloat --include-shipped` when auditing shipped instruction hygiene.)*
 
-## 2. Verify Clean Git & Worktree Hygiene
+Gates verified: `check-pr`, `stale --check-backlog`, `gc --shipped --dry-run`, `check-privacy`, `validate` (active epics), `check-rules`, and unread coordinator `board` directives. If shipped epics or cards remain open, close them cleanly via `python3 cns/epic.py gc --shipped --apply` (never deletes files).
+
+## Verify Clean Git & Worktree Hygiene
 
 ```sh
 git status
-git ls-files
 python3 cns/epic.py worktree list
 ```
-Confirm:
-- Zero untracked secrets, private cards, or `.cns-local/` files in `git ls-files`.
-- Zero unmerged worktrees or uncommitted edits left behind.
-- Zero unaddressed high-priority `.cns-board/` directives.
-- Zero unclosed shipped epics, release-gate cards, or linked shipped cards (run `python3 cns/epic.py gc --shipped --apply` if needed; never deletes files).
 
-## 3. Report Readiness
-
-Output a concise PASS/FAIL summary table for each gate and stop if any gate fails.
+Confirm zero untracked secrets or `.cns-local/` files, zero unmerged worktrees, and zero unhandled directives. Output a concise PASS/FAIL summary table and stop if any gate fails.

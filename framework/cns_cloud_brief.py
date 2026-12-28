@@ -660,13 +660,13 @@ def _render_cloud_brief_markdown(
             verify_cmd,
             "```",
             "",
-            "## Mandatory Cloud PR & Proof Rules (Card-Only / No-STATE-Mutation Mode)",
+            "## Cloud PR & Proof Rules (Card-Only / No-STATE-Mutation Mode)",
             f"1. **Branch:** Work on `{branch}` (epoch-suffixed to avoid orphan retry collisions).",
-            f"2. **PR Title & Commit Subject:** Prefix BOTH with uppercase **`{pr_title_rule}`** (e.g. `{pr_title_rule} {title[:60]}`).",
-            "3. **Strict File Boundaries:** Commit **ONLY** your `owns_paths`, "
+            f"2. **PR Title & Commit Subject:** Prefix both with `{pr_title_rule}` (e.g. `{pr_title_rule} {title[:60]}`).",
+            "3. **File Boundaries:** Commit only your `owns_paths`, "
             f"`specs/{epic_id}/_cns/work/{card_id}.md`, and `specs/{epic_id}/evidence/verify-{card_id}.log`.",
-            "4. **FORBIDDEN Commands Inside Cloud Branches:** Do **NOT** run `cns state`, `cns render`, or `cns checkpoint` "
-            "(the coordinator updates shared state post-merge to guarantee zero merge conflicts across parallel PRs).",
+            "4. **Disallowed commands inside cloud branches:** Do not run `cns state`, `cns render`, or `cns checkpoint` "
+            "(the coordinator updates shared state post-merge to avoid merge conflicts across parallel PRs).",
             "5. **Verification Receipt:** Run the verification command above and record the receipt on your branch.",
             "6. **Attribution Flags:** Pass explicit "
             f"`--session-tool {session_tool}` and "
@@ -677,9 +677,9 @@ def _render_cloud_brief_markdown(
     if require_cross_model:
         lines.extend(
             [
-                "7. **Cross-Model Review Required (`require_cross_model: true`):** Open a **Draft PR**, keep card "
-                "`status: in_progress`, and do **NOT** self-sign auditor review. An independent cross-model auditor "
-                "must run `cns release --status done --skeptic-by <auditor> --auditor-model-family <distinct_family>`.",
+                "7. **Cross-Model Review Required (`require_cross_model: true`):** Open a Draft PR, keep card "
+                "`status: in_progress`, and do not self-sign auditor review. An independent cross-model auditor "
+                "runs `cns release --status done --skeptic-by <auditor> --auditor-model-family <distinct_family>`.",
             ]
         )
     else:

@@ -21,7 +21,7 @@ We just installed SwarmCNS (`cns/epic.py`) into this existing Git repository and
 
 Follow this exact 3-phase process and STOP after Phase 2 to get my approval before creating any SwarmCNS epics, cards, or config edits:
 
-### Phase 1 — Read-Only Discovery & Inventory (DO NOT EDIT ANY FILES YET)
+### Phase 1 — Read-Only Discovery & Inventory (No Edits Yet)
 1. Confirm this directory is a Git repository (`git status`) and check `cns/epic.py` and `cns/CNS_AGENT_RULES.md` exist.
 2. Scan the repository for existing planning, design, and tracking artifacts — whatever this repo calls them:
    - Existing specs, PRDs, RFCs, ADRs, design docs (`docs/`, `design/`, `rfcs/`, `specs/`, `adr/`, `notes/`)

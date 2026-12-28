@@ -4444,6 +4444,12 @@ def _expand_home_skill_dirs() -> list[tuple[Path, Path]]:
     return out
 
 
+DEFAULT_MAX_SKILL_BODY_BYTES = 8192
+_SKILL_BOOSTER_RE = re.compile(
+    r"\b(?:IMPORTANT|CRITICAL|MANDATORY|FORBIDDEN|MUST|NEVER|ABSOLUTELY|URGENT|NON-NEGOTIABLE|DO\s+NOT|STOP\s+IMMEDIATELY)\b"
+)
+
+
 def audit_skills_context_bill(
     repo_root: Path | str,
     *,
@@ -4451,15 +4457,21 @@ def audit_skills_context_bill(
     max_skill_bytes: int = DEFAULT_MAX_SKILL_FRONTMATTER_BYTES,
     max_total_bytes: int = DEFAULT_MAX_SKILLS_CONTEXT_TOTAL_BYTES,
     skill_roots: Sequence[Path | str] | None = None,
+    audit_bloat: bool = False,
+    max_body_bytes: int = DEFAULT_MAX_SKILL_BODY_BYTES,
 ) -> dict[str, Any]:
     """Measure exact passive frontmatter byte and estimated token footprint across skills.
 
     Audits shipped EOS workflow skills, repo-local skills, optional user-home
     skills (when ``include_user_homes=True``), and any explicit ``skill_roots``,
-    flagging per-skill and total context-bill budget overruns.
+    flagging per-skill and total context-bill budget overruns. When
+    ``audit_bloat=True``, also enforces active ``body_bytes`` limits, detects
+    SHA-256 mirror drift across ``.agents/skills/`` and ``plugins/*/skills/``,
+    and emits per-skill bloat scores.
     """
     eff_max_skill = max(1, int(max_skill_bytes))
     eff_max_total = max(1, int(max_total_bytes))
+    eff_max_body = max(1, int(max_body_bytes))
     raw_root = Path(repo_root).expanduser()
     resolved_root = raw_root.resolve()
 
@@ -4536,9 +4548,20 @@ def audit_skills_context_bill(
             continue
         m = _CONTEXT_BILL_FRONTMATTER_RE.match(raw_text)
         fm_raw = m.group(1) if m else ""
+        body_raw = raw_text[m.end():] if m else raw_text
         fm_bytes = len(fm_raw.encode("utf-8"))
+        body_bytes = len(body_raw.encode("utf-8"))
         est_tokens = math.ceil(fm_bytes / 4) if fm_bytes > 0 else 0
-        file_bytes = len(raw_text.encode("utf-8"))
+        raw_bytes = raw_text.encode("utf-8")
+        file_bytes = len(raw_bytes)
+        file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        booster_hits = len(_SKILL_BOOSTER_RE.findall(body_raw))
+        bloat_score = round(
+            (body_bytes / eff_max_body) * 50.0
+            + (fm_bytes / eff_max_skill) * 30.0
+            + min(20.0, booster_hits * 4.0),
+            1,
+        )
 
         fm_meta: dict[str, Any] = {}
         if fm_raw and cns_config is not None:
@@ -4561,6 +4584,7 @@ def audit_skills_context_bill(
             disp_path = str(path)
 
         over_skill = fm_bytes > eff_max_skill
+        over_body = body_bytes > eff_max_body
         total_fm_bytes += fm_bytes
         total_tokens += est_tokens
         total_file_bytes += file_bytes
@@ -4572,6 +4596,12 @@ def audit_skills_context_bill(
                 "source": source_label,
                 "frontmatter_bytes": fm_bytes,
                 "description_bytes": desc_bytes,
+                "body_bytes": body_bytes,
+                "body_budget_bytes": eff_max_body,
+                "body_over_budget": over_body,
+                "booster_count": booster_hits,
+                "bloat_score": bloat_score,
+                "sha256": file_sha256,
                 "estimated_tokens": est_tokens,
                 "total_file_bytes": file_bytes,
                 "over_budget": over_skill,
@@ -4581,23 +4611,98 @@ def audit_skills_context_bill(
 
     entries.sort(key=lambda item: (-int(item["frontmatter_bytes"]), str(item["path"])))
     over_budget_skills = [e for e in entries if e["over_budget"]]
+    over_body_skills = [e for e in entries if e["body_over_budget"]]
     over_total = total_fm_bytes > eff_max_total
+
+    # Mirror deduplication & SHA-256 drift detection across SKILL.md mirrors
+    # in .agents/skills/ and plugins/*/skills/.
+    mirror_buckets: dict[str, list[dict[str, Any]]] = {}
+    for e in entries:
+        p_norm = str(e["path"]).replace("\\", "/")
+        if not p_norm.endswith("/SKILL.md"):
+            continue
+        if p_norm.startswith(".agents/skills/") or (
+            p_norm.startswith("plugins/") and "/skills/" in p_norm
+        ):
+            mirror_buckets.setdefault(str(e["name"]), []).append(e)
+
+    mirror_groups: list[dict[str, Any]] = []
+    mirror_drift: list[dict[str, Any]] = []
+    dedup_savings_bytes = 0
+    for s_name in sorted(mirror_buckets):
+        grp = sorted(mirror_buckets[s_name], key=lambda item: str(item["path"]))
+        if len(grp) < 2:
+            continue
+        unique_shas = sorted({str(item["sha256"]) for item in grp})
+        in_sync = len(unique_shas) == 1
+        if in_sync:
+            dedup_savings_bytes += sum(int(item["total_file_bytes"]) for item in grp[1:])
+        info = {
+            "name": s_name,
+            "count": len(grp),
+            "in_sync": in_sync,
+            "sha256s": unique_shas,
+            "paths": [str(item["path"]) for item in grp],
+        }
+        mirror_groups.append(info)
+        if not in_sync:
+            mirror_drift.append(info)
+
+    bloat_warnings: list[dict[str, Any]] = []
+    for e in over_body_skills:
+        bloat_warnings.append(
+            {
+                "code": "SKILL-BODY-OVER-BUDGET",
+                "name": e["name"],
+                "path": e["path"],
+                "body_bytes": e["body_bytes"],
+                "max_body_bytes": eff_max_body,
+                "bloat_score": e["bloat_score"],
+            }
+        )
+    for grp in mirror_drift:
+        bloat_warnings.append(
+            {
+                "code": "SKILL-MIRROR-DRIFT",
+                "name": grp["name"],
+                "paths": grp["paths"],
+                "sha256s": grp["sha256s"],
+            }
+        )
+
+    bloat_ok = len(bloat_warnings) == 0
     budget_ok = (not over_total) and (len(over_budget_skills) == 0)
+    if audit_bloat:
+        budget_ok = budget_ok and bloat_ok
+
+    unique_skill_names = sorted({str(e["name"]) for e in entries})
 
     return {
         "ok": budget_ok,
         "budget_ok": budget_ok,
+        "bloat_ok": bloat_ok,
+        "audit_bloat": bool(audit_bloat),
         "repo_root": str(resolved_root),
         "include_user_homes": bool(include_user_homes),
         "skill_count": len(entries),
+        "unique_skill_count": len(unique_skill_names),
         "total_frontmatter_bytes": total_fm_bytes,
         "total_estimated_tokens": total_tokens,
         "total_file_bytes": total_file_bytes,
+        "dedup_savings_bytes": dedup_savings_bytes,
         "max_skill_bytes": eff_max_skill,
         "max_total_bytes": eff_max_total,
+        "max_body_bytes": eff_max_body,
         "over_total_budget": over_total,
         "over_budget_count": len(over_budget_skills),
         "over_budget_skills": over_budget_skills,
+        "over_body_budget_count": len(over_body_skills),
+        "over_body_budget_skills": over_body_skills,
+        "mirror_groups": mirror_groups,
+        "mirror_drift_count": len(mirror_drift),
+        "mirror_drift": mirror_drift,
+        "bloat_warning_count": len(bloat_warnings),
+        "bloat_warnings": bloat_warnings,
         "skills": entries,
     }
 
@@ -4614,6 +4719,7 @@ __all__ = [
     "DEFAULT_MAX_EXTERNAL_SKILL_FM_BYTES",
     "DEFAULT_MAX_EXTERNAL_SKILL_PROPOSALS",
     "DEFAULT_MAX_OBSERVATIONS",
+    "DEFAULT_MAX_SKILL_BODY_BYTES",
     "DEFAULT_MAX_SKILLS_CONTEXT_TOTAL_BYTES",
     "DEFAULT_MAX_SKILL_FRONTMATTER_BYTES",
     "EXTERNAL_SKILL_ACTOR_KINDS",

@@ -32,6 +32,8 @@ except ImportError:  # pragma: no cover - package-relative fallback
 
 MAX_RULE_FILE_BYTES = 512 * 1024
 ALWAYS_ON_BUDGET_WARN_CHARS = 12_000
+RL12_BOOSTER_COUNT_THRESHOLD = 5
+RL12_BOOSTER_DENSITY_PER_1000 = 3.0
 
 REPO_RULE_FILES: tuple[str, ...] = (
     "AGENTS.md",
@@ -198,6 +200,40 @@ _RL10_EXPLANATORY_RE = re.compile(
     re.IGNORECASE,
 )
 
+# RL-12: Unhobbling / prompt-efficiency bloat checks (enabled via audit_bloat=True).
+_RL12_BOOSTER_RE = re.compile(
+    r"\b(?:IMPORTANT|CRITICAL|MANDATORY|FORBIDDEN|MUST|NEVER|ABSOLUTELY|URGENT|NON-NEGOTIABLE|DO\s+NOT|STOP\s+IMMEDIATELY)\b"
+)
+_RL12_META_EXEMPT_RE = re.compile(
+    r"(?:RL-12|anti[- ]?pattern|illustrative|example\s+(?:of|violation|rule)|"
+    r"NEVER\s+copy\s+legacy|Brand\s+Continuity\s+&\s+Historical\s+Records|"
+    r"(?:IMPORTANT|CRITICAL|MANDATORY|FORBIDDEN)\s*/\s*(?:IMPORTANT|CRITICAL|MANDATORY|FORBIDDEN))",
+    re.IGNORECASE,
+)
+_RL12B_RITUAL_RE = re.compile(
+    r"(?:"
+    r"(?:wrap|put|place|emit|output|include)\s+(?:all\s+)?(?:your\s+)?(?:reasoning|thoughts?|analysis)\s+"
+    r"(?:in|inside|within)\s+[`'\"]?<\s*(?:thinking|thought|scratchpad|chain[_ -]?of[_ -]?thought|reasoning)\s*>"
+    r"|<\s*(?:thinking|chain[_ -]?of[_ -]?thought)\s*>\s*.*?</\s*(?:thinking|chain[_ -]?of[_ -]?thought)\s*>"
+    r"|(?:re-?read|double[- ]check|self[- ]?review|self[- ]?audit)\s+(?:every|each)\s+"
+    r"(?:file|line|answer|response|step|edit|tool\s+call)\s+(?:twice|three\s+times|before\s+(?:every|each)\s+tool\s+call)"
+    r"|(?:run|perform)\s+(?:a\s+)?(?:second|extra|mandatory|full)\s+(?:llm\s+)?(?:self[- ]?)?(?:review|audit|critique)\s+"
+    r"(?:after|before)\s+(?:every|each)\s+(?:step|edit|line|tool\s+call|file\s+change)"
+    r")",
+    re.IGNORECASE,
+)
+_RL12C_TOKEN_COUNTDOWN_RE = re.compile(
+    r"(?:"
+    r"(?:print|output|emit|report|include|prepend|append|track|count\s+down)\s+(?:your\s+)?"
+    r"(?:remaining\s+tokens?|token\s+(?:budget|countdown)|tokens?\s+(?:left|remaining))"
+    r"(?:\s+(?:on|in|at|every|each|per)\s+(?:turn|message|reply|response|step))?"
+    r"|\[tokens?\s+(?:remaining|left)\s*:"
+    r"|you\s+(?:only\s+)?have\s+\d[\d,]*\s+tokens?\s+(?:left|remaining)"
+    r"|(?:stay\s+under|do\s+not\s+exceed)\s+\d[\d,]*\s+tokens?\s+per\s+turn"
+    r")",
+    re.IGNORECASE,
+)
+
 
 def _resolve_lint_push_policy(repo_root: Path | None, push_policy: str | None = None) -> str:
     if push_policy is not None:
@@ -331,6 +367,109 @@ def _excerpt(line: str, limit: int = 120) -> str:
     return clean if len(clean) <= limit else clean[: limit - 3] + "..."
 
 
+def _discover_shipped_rule_files(repo_root: Path) -> list[Path]:
+    """Return tracked ``instructions/*.md`` files for ``--include-shipped`` auditing."""
+    instr_dir = repo_root / "instructions"
+    if not instr_dir.is_dir() or instr_dir.is_symlink():
+        return []
+    out: list[Path] = []
+    for p in sorted(instr_dir.glob("*.md")):
+        if _is_safe_regular_file(p, repo_root):
+            out.append(p)
+    return out
+
+
+def _lint_rl12_bloat(
+    text: str,
+    *,
+    display_path: str,
+    is_global: bool,
+    findings: list[RuleLintFinding],
+) -> None:
+    """Emit RL-12a/b/c warnings for urgency boosters, review/thinking rituals, and token countdowns."""
+    layer = "L4_personal" if is_global else "L3_repo_contract"
+    booster_hits: list[tuple[int, str, str]] = []
+    word_count = 0
+
+    for lineno, line in _iter_non_fenced_lines(text):
+        if not line.strip():
+            continue
+        word_count += len(line.split())
+        if _RL12_META_EXEMPT_RE.search(line):
+            continue
+        prohibitive = bool(_PROHIBITIVE_RE.search(line))
+
+        for match in _RL12_BOOSTER_RE.finditer(line):
+            # Ignore inline backtick-quoted CLI/code references.
+            prefix = line[: match.start()]
+            if prefix.count("`") % 2 == 1:
+                continue
+            booster_hits.append((lineno, match.group(0), line))
+
+        if not prohibitive and _RL12B_RITUAL_RE.search(line):
+            findings.append(
+                RuleLintFinding(
+                    code="RL-12b",
+                    severity="warning",
+                    layer=layer,
+                    file=display_path,
+                    line=lineno,
+                    excerpt=_excerpt(line),
+                    summary="Redundant per-step review or thinking-tag ritual adds token and latency tax.",
+                    recommendation=(
+                        "Rely on deterministic verification commands and roll-up/milestone review gates "
+                        "instead of mandating per-step self-review or explicit thinking-tag wrappers."
+                    ),
+                )
+            )
+
+        if not prohibitive and _RL12C_TOKEN_COUNTDOWN_RE.search(line):
+            findings.append(
+                RuleLintFinding(
+                    code="RL-12c",
+                    severity="warning",
+                    layer=layer,
+                    file=display_path,
+                    line=lineno,
+                    excerpt=_excerpt(line),
+                    summary="Per-turn token countdown instruction induces premature truncation and panic behavior.",
+                    recommendation=(
+                        "Remove visible per-turn token countdowns. Expose factual wall-clock timeout env vars "
+                        "or coarse spend bands outside turn-level prose instead."
+                    ),
+                )
+            )
+
+    booster_count = len(booster_hits)
+    density = (booster_count * 1000.0 / word_count) if word_count > 0 else 0.0
+    if booster_count >= RL12_BOOSTER_COUNT_THRESHOLD or (
+        booster_count >= 2 and density > RL12_BOOSTER_DENSITY_PER_1000
+    ):
+        first_line, first_tok, first_text = booster_hits[0]
+        findings.append(
+            RuleLintFinding(
+                code="RL-12a",
+                severity="warning",
+                layer=layer,
+                file=display_path,
+                line=first_line,
+                excerpt=(
+                    f"{booster_count} uppercase booster(s) across {word_count} words "
+                    f"({density:.1f}/1000w; e.g. {first_tok!r}): {_excerpt(first_text, 72)}"
+                ),
+                summary=(
+                    f"Urgency-booster density exceeds RL-12a limits "
+                    f"(>= {RL12_BOOSTER_COUNT_THRESHOLD} total or > {RL12_BOOSTER_DENSITY_PER_1000:.0f}/1000 words)."
+                ),
+                recommendation=(
+                    "Rewrite uppercase shouting (IMPORTANT/CRITICAL/MANDATORY/FORBIDDEN/MUST/NEVER) "
+                    "as crisp declarative invariants; reserve mechanical enforcement for hooks/validators "
+                    "and API effort settings."
+                ),
+            )
+        )
+
+
 def _lint_rule_text_into(
     text: str,
     *,
@@ -338,12 +477,24 @@ def _lint_rule_text_into(
     is_global: bool,
     findings: list[RuleLintFinding],
     push_policy: str = "no_push",
+    audit_bloat: bool = False,
+    bloat_only: bool = False,
 ) -> tuple[bool, int]:
     """Scan instruction/rule text in memory. Returns (mentions_eos, char_count)."""
     mentions_eos = bool(_EOS_WIRING_CUE_RE.search(text))
     char_count = len(text)
     file_has_eos_boundary = bool(_EOS_BOUNDARY_CUE_RE.search(text))
     file_name = Path(display_path).name
+
+    if audit_bloat:
+        _lint_rl12_bloat(
+            text,
+            display_path=display_path,
+            is_global=is_global,
+            findings=findings,
+        )
+    if bloat_only:
+        return mentions_eos, char_count
 
     # RL-08: Always-on context budget check (skip files explicitly marked on-demand in frontmatter)
     has_on_demand_fm = False
@@ -586,6 +737,8 @@ def _lint_single_file(
     is_global: bool,
     findings: list[RuleLintFinding],
     push_policy: str = "no_push",
+    audit_bloat: bool = False,
+    bloat_only: bool = False,
 ) -> tuple[bool, int]:
     """Scan one instruction/rule file. Returns (mentions_eos, char_count)."""
     try:
@@ -598,6 +751,8 @@ def _lint_single_file(
         is_global=is_global,
         findings=findings,
         push_policy=push_policy,
+        audit_bloat=audit_bloat,
+        bloat_only=bloat_only,
     )
 
 
@@ -607,6 +762,7 @@ def lint_rule_text(
     display_path: str = "AGENTS.md",
     is_global: bool = False,
     push_policy: str | None = None,
+    audit_bloat: bool = False,
 ) -> dict[str, Any]:
     """Run in-memory rule-conflict checks on proposed instruction text without touching disk."""
     eff_push_policy = _resolve_lint_push_policy(None, push_policy)
@@ -617,6 +773,7 @@ def lint_rule_text(
         is_global=is_global,
         findings=findings,
         push_policy=eff_push_policy,
+        audit_bloat=audit_bloat,
     )
     errors = [f for f in findings if f.severity == "error"]
     warnings = [f for f in findings if f.severity == "warning"]
@@ -771,6 +928,8 @@ def lint_repo_rules(
     global_home: Path | None = None,
     extra_files: list[Path | str] | None = None,
     push_policy: str | None = None,
+    audit_bloat: bool = False,
+    include_shipped: bool = False,
 ) -> dict[str, Any]:
     """Run read-only heuristic rule-conflict and naming-hygiene checks on ``repo_root``."""
     root = Path(repo_root).expanduser().resolve()
@@ -789,9 +948,28 @@ def lint_repo_rules(
             is_global=False,
             findings=findings,
             push_policy=eff_push_policy,
+            audit_bloat=audit_bloat,
         )
         if mentions_eos:
             any_repo_mentions_eos = True
+
+    if include_shipped:
+        seen_resolved = {p.resolve() for p in repo_files}
+        for sp in _discover_shipped_rule_files(root):
+            if sp.resolve() in seen_resolved:
+                continue
+            rel = sp.relative_to(root).as_posix()
+            scanned_files.append(rel)
+            is_ref_doc = sp.name in _SKIP_EOS_SHIPPED_BASENAMES
+            _lint_single_file(
+                sp,
+                display_path=rel,
+                is_global=False,
+                findings=findings,
+                push_policy=eff_push_policy,
+                audit_bloat=True,
+                bloat_only=is_ref_doc,
+            )
 
     skipped_global_paths: list[str] = []
     if include_global:
@@ -804,6 +982,7 @@ def lint_repo_rules(
                 is_global=True,
                 findings=findings,
                 push_policy=eff_push_policy,
+                audit_bloat=audit_bloat,
             )
         for skipped_desc in skipped_global_paths:
             findings.append(
@@ -836,6 +1015,7 @@ def lint_repo_rules(
                 is_global=False,
                 findings=findings,
                 push_policy=eff_push_policy,
+                audit_bloat=audit_bloat,
             )
             if mentions_eos:
                 any_repo_mentions_eos = True
@@ -932,6 +1112,8 @@ def format_lint_report(report: dict[str, Any]) -> str:
 __all__ = [
     "ALWAYS_ON_BUDGET_WARN_CHARS",
     "REPO_RULE_FILES",
+    "RL12_BOOSTER_COUNT_THRESHOLD",
+    "RL12_BOOSTER_DENSITY_PER_1000",
     "RuleLintFinding",
     "format_lint_report",
     "lint_repo_rules",

@@ -20,17 +20,17 @@ Do a zero-risk, reversible SwarmCNS dry run on this repo by reading and followin
 
 You are running a **100% reversible SwarmCNS dry run** on the user's current repository inside an isolated trial clone (`../<repo>-eos-trial`) so the user can experience SwarmCNS live on their own codebase with zero risk to their real repository or global IDE settings.
 
-### Hard Safety Guardrails (NEVER Violate During a Dry Run)
-- **DO NOT edit any file inside the user's original repository directory.**
-- **DO NOT edit any global user/IDE files outside the trial clone** (no edits to `~/.cns/`, `~/.gemini/`, `~/.claude/`, `~/.cursor/`, `~/.codex/`, and do **not** run `scripts/install_global.py` during the dry run).
-- **DO NOT run `git push` or mutate any remote** from the trial clone.
+### Hard Safety Guardrails (Apply Throughout the Dry Run)
+- Do not edit any file inside the user's original repository directory.
+- Do not edit any global user/IDE files outside the trial clone (no edits to `~/.cns/`, `~/.gemini/`, `~/.claude/`, `~/.cursor/`, `~/.codex/`, and do not run `scripts/install_global.py` during the dry run).
+- Do not run `git push` or mutate any remote from the trial clone.
 - **DO wire real repo-local agent rules inside the trial clone** (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/cns.mdc` wrapped in `<!-- cns:start --> ... <!-- cns:end -->`) so SwarmCNS actually works end-to-end if the user opens the trial folder in their IDE.
 
 ### Step 0 — Read SwarmCNS Documentation First
 1. Locate the user's local SwarmCNS checkout (for example, `../swarmcns` or a path the user provides). If SwarmCNS is not cloned locally yet, ask the user where to clone `https://github.com/swarmcns/swarmcns.git` before running `git clone`.
 2. Read SwarmCNS's `README.md`, `QUICKSTART.md`, `docs/INSTALLATION.md`, `instructions/CNS_AGENT_RULES.md`, and `instructions/ADOPT_EXISTING_REPO_PROMPT.md`.
 
-### Phase 1 — Read-Only Inspection & Conflict Audit (On Original Repo — DO NOT EDIT ANYTHING)
+### Phase 1 — Read-Only Inspection & Conflict Audit (Original Repo — Read-Only)
 1. Confirm the original directory is a Git repository (`git status`) and note its repo name `<repo>` and current branch.
 2. Check whether the repo is large enough that a sibling clone (`git clone --local . ../<repo>-eos-trial`) would be slow or oversized; if so, offer an isolated local `git worktree` / `eos-trial` branch alternative instead, otherwise default to the sibling clone `../<repo>-eos-trial`.
 3. Scan the original repo (read-only) for existing code, `README.md`, `ROADMAP.md`, `TODO.md`, PRDs/RFCs/ADRs, and existing agent instructions (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/`, `opencode.md`, `.clinerules`, `.roo/rules/`, `.windsurfrules`, `.gemini/`). Note that `cns init --dry-run` performs the same safe read-only X-Ray without scanning source `TODO`s unless `--scan-todos` is explicitly passed.
