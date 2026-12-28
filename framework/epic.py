@@ -25582,10 +25582,10 @@ def build_parser(
     fr_exp.add_argument("--repo", type=Path, default=None, help="repository root")
     fr_exp.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
-    ctx_p = sub.add_parser("cortex", help="Shared Cortex Blackboard (PROVED/DEAD_END/NEEDED_LEMMA/STRATEGY_PIVOT) and semantic leases")
+    ctx_p = sub.add_parser("cortex", help="Shared Cortex Blackboard (PROVED/DEAD_END/NEEDED_LEMMA/STRATEGY_PIVOT/FALSIFIED/CONTRACT_CHANGED) and semantic leases")
     ctx_sub = ctx_p.add_subparsers(dest="cortex_cmd", required=True)
     ctx_pub = ctx_sub.add_parser("publish", help="publish a compact verified fact to the Shared Cortex Blackboard")
-    ctx_pub.add_argument("fact_type", choices=["PROVED", "LANDED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT"], help="fact type")
+    ctx_pub.add_argument("fact_type", choices=["PROVED", "LANDED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT", "FALSIFIED", "CONTRACT_CHANGED"], help="fact type")
     ctx_pub.add_argument("target_key", help="target symbol/subgoal/module key")
     ctx_pub.add_argument("--summary", default="", help="compact summary or signature")
     ctx_pub.add_argument("--payload-json", dest="payload_json", default=None, help="optional JSON object payload")
@@ -25597,7 +25597,7 @@ def build_parser(
     ctx_pub.add_argument("--repo", type=Path, default=None, help="repository root")
     ctx_pub.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     ctx_ls = ctx_sub.add_parser("list", help="list Shared Cortex facts")
-    ctx_ls.add_argument("--kind", default=None, choices=["PROVED", "LANDED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT"], help="optional fact type filter")
+    ctx_ls.add_argument("--kind", default=None, choices=["PROVED", "LANDED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT", "FALSIFIED", "CONTRACT_CHANGED"], help="optional fact type filter")
     ctx_ls.add_argument("--limit", type=int, default=100, help="max facts to return")
     ctx_ls.add_argument("--cursor", default=None, help="pagination seq cursor")
     ctx_ls.add_argument("--repo", type=Path, default=None, help="repository root")
@@ -25628,6 +25628,16 @@ def build_parser(
     ctx_rq.add_argument("--limit", type=int, default=12, help="max items per bucket")
     ctx_rq.add_argument("--repo", type=Path, default=None, help="repository root")
     ctx_rq.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    ctx_qr = ctx_sub.add_parser("query", help="Zero-Back-Edge pull query (changed-since, who-owns, cold-scopes)")
+    ctx_qr.add_argument("mode", choices=["changed-since", "who-owns", "cold-scopes"], help="pull query mode")
+    ctx_qr.add_argument("--target", "--key", dest="target_key", default="", help="target symbol/subgoal key (for who-owns/changed-since)")
+    ctx_qr.add_argument("--since-seq", dest="since_seq", type=int, default=0, help="sequence cursor for changed-since")
+    ctx_qr.add_argument("--since-notify-seq", dest="since_notify_seq", type=int, default=0, help="notification sequence cursor")
+    ctx_qr.add_argument("--idle-seconds", "--window-seconds", dest="idle_seconds", type=int, default=None, help="idle threshold for cold-scopes")
+    ctx_qr.add_argument("--scope", dest="scope_id", default=None, help="PRIV-06 scope_id filter")
+    ctx_qr.add_argument("--limit", type=int, default=200, help="max results to return")
+    ctx_qr.add_argument("--repo", type=Path, default=None, help="repository root")
+    ctx_qr.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     mt_p = sub.add_parser("merge-train", help="single-host speculative merge train with O(log B) binary bisection")
     mt_sub = mt_p.add_subparsers(dest="merge_train_cmd", required=True)
@@ -27074,6 +27084,8 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
         import cns_pods as _cns_pods_mut  # noqa: PLC0415
 
         return bool(_cns_pods_mut.is_pod_subcommand_mutating(args))
+    if cmd == "cortex":
+        return str(getattr(args, "cortex_cmd", "") or "") not in {"list", "recall", "query"}
     if cmd == "epic":
         ecmd = str(getattr(args, "epic_cmd", "") or "")
         if ecmd == "split":
@@ -29743,6 +29755,17 @@ def _main_bound(
                         file_path=args.file_path,
                         scope_id=args.scope_id,
                         ttl_seconds=args.ttl_seconds,
+                    )
+                elif args.cortex_cmd == "query":
+                    res = _cns_cortex.cortex_query(
+                        cx_root,
+                        args.mode,
+                        target_key=args.target_key,
+                        since_seq=args.since_seq,
+                        since_notify_seq=args.since_notify_seq,
+                        idle_seconds=args.idle_seconds,
+                        scope_id=args.scope_id,
+                        limit=args.limit,
                     )
                 else:
                     res = _cns_cortex.query_cortex_for_recall(
