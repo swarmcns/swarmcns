@@ -361,14 +361,14 @@ def test_handbook_55_comparison_and_knowledge_sync() -> None:
         "Multi-Lab Model Composition",
         "Observational Memory Consolidation",
         "9 zero-core-dep starter adapters",
-        "All 55 Handbooks",
+        "All 56 Handbooks",
     ):
         assert term in cmp_text, f"Missing {term!r} in COMPARISON_MATRIX.md"
 
     # Assistant knowledge synced
     kb_text = KNOWLEDGE_PATH.read_text(encoding="utf-8")
     for term in (
-        "55` operational handbooks",
+        "56` operational handbooks",
         "A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md",
         "cns a2a serve|card|token",
         "cns models --compose",
