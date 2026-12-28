@@ -104,7 +104,7 @@ Agent harnesses are the **workers** that read code, call LLMs, and edit files. S
 | **Cross-Session Memory** | Git-native `DECISIONS.md`, `STATE.md`, `O(N)` GraphRAG `cns recall`, HiDPI Hebbian Memory Graph, `cns rewind` | Shared task lists + local JSON mailboxes + `CLAUDE.md` | `AGENTS.md` + task/worktree state | IDE rules/indexing + thread history | Tree-sitter repo map + Git commits | Session memory + harness state |
 | **Parallel Best-of-N Worktree Racing** | **Built-in** (**Worktree Race Mode** with disjoint ports, read-only verifier, atomic CAS land & Herdr pack) | Manual worktrees / teams | Manual worktrees | Parallel cloud agents | Single working tree | Single loop |
 | **Cross-Model `Writer != Auditor`** | **Mechanical & CI-enforced** (`cns_proof` + `master_policy.yaml`) | Same-family by default | Same-family by default | Manual model switching | Manual | Manual / prompt-based |
-| **Local Dashboard & FinOps** | 14-language RTL Dashboard (`3,589` keys) + Live Progress Map + Multi-Pod Fleet Heatmap + `cns top` + FinOps ledger | Terminal / IDE UI | CLI / Codex App UI | Cursor IDE / Web UI | Terminal | Terminal |
+| **Local Dashboard & FinOps** | 14-language RTL Dashboard (`3,656` keys) + Live Progress Map + Multi-Pod Fleet Heatmap + `cns top` + FinOps ledger | Terminal / IDE UI | CLI / Codex App UI | Cursor IDE / Web UI | Terminal | Terminal |
 
 [↑ Back to Top](#table-of-contents)
 

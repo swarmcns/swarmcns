@@ -52,7 +52,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "49/49 verified configs",
         "119` Q&A",
         "56` step-by-step operational handbooks",
-        "3,589` keys",
+        "3,656` keys",
         "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md",
         "framework/cns_adaptive.py",
         "framework/cns_epic_split.py",
@@ -979,14 +979,14 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
     res_pm = cns_control.handle_chat_message(
         repo, snap, "What changed in the Live Progress Map?", writable=False
     )
-    for tok in ("Subway Map", "Completion Grid", "Gantt Timeline", "live pulsing", "Open Epics", "click-to-focus zoom", "3,589"):
+    for tok in ("Subway Map", "Completion Grid", "Gantt Timeline", "live pulsing", "Open Epics", "click-to-focus zoom", "3,656"):
         assert tok in res_pm["reply"], f"Progress Map reply missing {tok!r}: {res_pm['reply']}"
 
     # Formal proof counts query
     res_formal = cns_control.handle_chat_message(
         repo, snap, "How many Lean 4 modules and TLA+ models does SwarmCNS have?", writable=False
     )
-    for tok in ("112", "977", "1,181", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "0 sorry", "22", "49/49", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "91", "48/48/2/7/14/20/89/91", "56", "119", "3,589"):
+    for tok in ("112", "977", "1,181", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "0 sorry", "22", "49/49", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "91", "48/48/2/7/14/20/89/91", "56", "119", "3,656"):
         assert tok in res_formal["reply"], f"Formal counts reply missing {tok!r}: {res_formal['reply']}"
 
     # Mission Lenses, Solution Frontier, View Plugins & Handbook #53
@@ -1011,7 +1011,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
             "allow_view_plugins",
             "LensPluginGateMatrix.lean",
             "48/48/2/7/14/20/89/91",
-            "3,589",
+            "3,656",
             "MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md",
         ):
             assert tok in res_ml["reply"], f"Mission Lens reply for {prompt!r} missing {tok!r}: {res_ml['reply']}"
