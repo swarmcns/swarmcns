@@ -51,16 +51,13 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
-import csv
 import fnmatch
 import functools
 import hashlib
-import inspect
 import json
 import math
 import os
 import re
-import socket
 import stat
 import subprocess
 import sys
@@ -91,13 +88,45 @@ if __name__ == "__main__":
 
 from _atomic import atomic_write_json, atomic_write_text
 import cns_config
-import cns_device
-import cns_privacy
-import cns_sandbox
-import cns_security
-import cns_trust
-import cns_worktree
 from cns_version import CNS_VERSION
+
+
+class _LazyModuleProxy:
+    """Defer importing optional/heavy modules until first attribute access."""
+
+    __slots__ = ("_mod_name",)
+
+    def __init__(self, mod_name: str) -> None:
+        object.__setattr__(self, "_mod_name", mod_name)
+
+    def _load(self) -> Any:
+        import importlib  # noqa: PLC0415
+
+        mod_name = object.__getattribute__(self, "_mod_name")
+        mod = importlib.import_module(mod_name)
+        globals()[mod_name] = mod
+        return mod
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._load(), item)
+
+    def __setattr__(self, item: str, value: Any) -> None:
+        setattr(self._load(), item, value)
+
+    def __repr__(self) -> str:
+        mod_name = object.__getattribute__(self, "_mod_name")
+        return f"<_LazyModuleProxy {mod_name!r}>"
+
+
+csv: Any = _LazyModuleProxy("csv")
+inspect: Any = _LazyModuleProxy("inspect")
+socket: Any = _LazyModuleProxy("socket")
+cns_device: Any = _LazyModuleProxy("cns_device")
+cns_privacy: Any = _LazyModuleProxy("cns_privacy")
+cns_sandbox: Any = _LazyModuleProxy("cns_sandbox")
+cns_security: Any = _LazyModuleProxy("cns_security")
+cns_trust: Any = _LazyModuleProxy("cns_trust")
+cns_worktree: Any = _LazyModuleProxy("cns_worktree")
 
 ET = ZoneInfo("America/New_York")
 
@@ -124,7 +153,13 @@ STAGES = tuple(cns_config.CORE_STAGES)
 LEDGER_STAGES = cns_config.CORE_LEDGER_STAGES
 CARD_KINDS = ("task", "bug", "chore", "spike")
 SEVERITIES = ("P0", "P1", "P2", "P3")
-VALID_VISIBILITIES = cns_privacy.VALID_VISIBILITIES
+VALID_VISIBILITIES: tuple[str, ...] = (
+    "public",
+    "repo_private",
+    "tracked",
+    "local_private",
+    "private",
+)
 
 CARD_ID_RE = cns_config.card_id_re(include_modules=False)
 _INB_CARD_ID_RE = re.compile(r"^INB-\d{8}-\d{3,}$")
@@ -1865,21 +1900,12 @@ def _is_valid_stage(stage: Any, eff_stages: tuple[str, ...]) -> bool:
     return stage in eff_stages or bool(_NUMERIC_STAGE_RE.match(stage))
 
 
-def _effective_stages(
-    repo_root: Path | None = None,
-    *,
-    include_local: bool = False,
-    epic_root: Path | None = None,
-) -> tuple[str, ...]:
-    try:
-        return cns_config.all_stages(repo_root=repo_root, include_local=include_local, epic_root=epic_root)
-    except Exception:
-        return STAGES
-
-
 _REPO_CONFIG_CACHE_LOCK = threading.RLock()
 _REPO_CONFIG_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], dict[str, Any]]] = {}
 _LEDGER_STAGES_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], frozenset[str]]] = {}
+_EFFECTIVE_STAGES_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], tuple[str, ...]]] = {}
+_EFFECTIVE_CARD_ID_RE_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], re.Pattern[str]]] = {}
+_EFFECTIVE_MOVED_TO_RE_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], re.Pattern[str]]] = {}
 
 
 def clear_repo_config_cache() -> None:
@@ -1887,6 +1913,30 @@ def clear_repo_config_cache() -> None:
     with _REPO_CONFIG_CACHE_LOCK:
         _REPO_CONFIG_CACHE.clear()
         _LEDGER_STAGES_CACHE.clear()
+        _EFFECTIVE_STAGES_CACHE.clear()
+        _EFFECTIVE_CARD_ID_RE_CACHE.clear()
+        _EFFECTIVE_MOVED_TO_RE_CACHE.clear()
+
+
+def _effective_stages(
+    repo_root: Path | None = None,
+    *,
+    include_local: bool = False,
+    epic_root: Path | None = None,
+) -> tuple[str, ...]:
+    key, sig = _repo_config_cache_key_and_sig(repo_root)
+    ckey = (key, bool(include_local), str(epic_root) if epic_root is not None else "")
+    with _REPO_CONFIG_CACHE_LOCK:
+        hit = _EFFECTIVE_STAGES_CACHE.get(ckey)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+    try:
+        stages = cns_config.all_stages(repo_root=repo_root, include_local=include_local, epic_root=epic_root)
+    except Exception:
+        return STAGES
+    with _REPO_CONFIG_CACHE_LOCK:
+        _EFFECTIVE_STAGES_CACHE[ckey] = (sig, stages)
+    return stages
 
 
 def _repo_config_cache_key_and_sig(repo_root: Path | None) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
@@ -1935,6 +1985,9 @@ def _repo_config_cache_key_and_sig(repo_root: Path | None) -> tuple[tuple[Any, .
         id(cns_config.all_stages),
         id(cns_config.all_ledger_stages),
         id(cns_config.module_extra_ledger_stages),
+        id(cns_config.card_id_re),
+        id(cns_config.moved_to_re),
+        id(cns_config.custom_card_id_prefixes),
     )
     key = (rr_str, env_cfg, fn_sig)
     return key, tuple(sig_parts)
@@ -1984,10 +2037,19 @@ def _effective_card_id_re(
     include_local: bool = False,
     epic_root: Path | None = None,
 ) -> re.Pattern[str]:
+    key, sig = _repo_config_cache_key_and_sig(repo_root)
+    ckey = (key, bool(include_local), str(epic_root) if epic_root is not None else "")
+    with _REPO_CONFIG_CACHE_LOCK:
+        hit = _EFFECTIVE_CARD_ID_RE_CACHE.get(ckey)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
     try:
-        return cns_config.card_id_re(repo_root=repo_root, include_local=include_local, epic_root=epic_root)
+        pat = cns_config.card_id_re(repo_root=repo_root, include_local=include_local, epic_root=epic_root)
     except Exception:
         return CARD_ID_RE
+    with _REPO_CONFIG_CACHE_LOCK:
+        _EFFECTIVE_CARD_ID_RE_CACHE[ckey] = (sig, pat)
+    return pat
 
 
 def _effective_moved_to_re(
@@ -1996,10 +2058,19 @@ def _effective_moved_to_re(
     include_local: bool = False,
     epic_root: Path | None = None,
 ) -> re.Pattern[str]:
+    key, sig = _repo_config_cache_key_and_sig(repo_root)
+    ckey = (key, bool(include_local), str(epic_root) if epic_root is not None else "")
+    with _REPO_CONFIG_CACHE_LOCK:
+        hit = _EFFECTIVE_MOVED_TO_RE_CACHE.get(ckey)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
     try:
-        return cns_config.moved_to_re(repo_root=repo_root, include_local=include_local, epic_root=epic_root)
+        pat = cns_config.moved_to_re(repo_root=repo_root, include_local=include_local, epic_root=epic_root)
     except Exception:
         return MOVED_TO_RE
+    with _REPO_CONFIG_CACHE_LOCK:
+        _EFFECTIVE_MOVED_TO_RE_CACHE[ckey] = (sig, pat)
+    return pat
 
 
 def card_sort_key(card_id: str, stage: str | None = None, *, repo_root: Path | None = None) -> tuple[Any, ...]:
@@ -23246,6 +23317,72 @@ def _should_skip_extension_cli_scan(
     return True
 
 
+class _NullParser:
+    """No-op argparse stand-in used to skip building uninvoked subparsers on CLI fast-path."""
+
+    __slots__ = ()
+
+    def add_argument(self, *args: Any, **kwargs: Any) -> Any:
+        return self
+
+    def add_subparsers(self, *args: Any, **kwargs: Any) -> "_NullParser":
+        return self
+
+    def add_parser(self, *args: Any, **kwargs: Any) -> "_NullParser":
+        return self
+
+    def add_mutually_exclusive_group(self, *args: Any, **kwargs: Any) -> "_NullParser":
+        return self
+
+    def add_argument_group(self, *args: Any, **kwargs: Any) -> "_NullParser":
+        return self
+
+    def set_defaults(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_NULL_PARSER = _NullParser()
+
+
+class _FilteredSubParsers:
+    """Proxy around argparse subparsers that instantiates only the invoked command."""
+
+    def __init__(self, real_sub: Any, target_cmd: str) -> None:
+        self._real = real_sub
+        self._target = target_cmd
+
+    @property
+    def choices(self) -> Any:
+        return self._real.choices
+
+    def add_parser(self, name: str, **kwargs: Any) -> Any:
+        aliases = kwargs.get("aliases") or ()
+        if name == self._target or self._target in aliases:
+            return self._real.add_parser(name, **kwargs)
+        return _NULL_PARSER
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._real, attr)
+
+
+def _extract_cli_target_cmd(argv: list[str] | None) -> str | None:
+    if not argv:
+        return None
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--repo":
+            idx += 2
+            continue
+        if tok.startswith("--repo="):
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            return None
+        return tok
+    return None
+
+
 def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None = None) -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--epic", required=True, help="epic folder or ID (e.g. specs/EPIC_002_AEX_... or bare EPIC_002_AEX)")
@@ -23257,12 +23394,17 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     )
     p.add_argument("--version", action="version", version=f"SwarmCNS {CNS_VERSION}")
     p.add_argument("--repo", dest="top_repo", type=Path, default=None, help="optional repository root (usable before subcommand, e.g. `cns --repo <path> <cmd>`)")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    _real_sub = p.add_subparsers(dest="cmd", required=True)
     _full_parser = _argv is None
     _tok_set = set(_argv or ())
     _want_help = "-h" in _tok_set or "--help" in _tok_set
+    _target_cmd = _extract_cli_target_cmd(_argv) if _argv is not None else None
+    _use_filtered = _target_cmd is not None
+    sub: Any = _FilteredSubParsers(_real_sub, _target_cmd) if _use_filtered else _real_sub
 
     def _add_repo_init_flags(sp: argparse.ArgumentParser) -> None:
+        if isinstance(sp, _NullParser):
+            return
         sp.add_argument("--repo", type=Path, default=None, help="target repository root (defaults to current working directory)")
         sp.add_argument("--dry-run", dest="dry_run", action="store_true", help="preview 10-second repo X-Ray and planned changes without writing files")
         sp.add_argument("--yes", "-y", action="store_true", help="apply onboarding non-interactively")
@@ -26318,27 +26460,30 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     _register_chain_and_followon_subparsers(sub)
 
     # Allow enabled optional modules to register their own CLI subcommands dynamically.
-    try:
-        for _mod_name, _mod in cns_config.module_hooks_by_name(repo_root=_pre_repo_root):
-            reg = getattr(_mod, "register_cli", None)
-            if callable(reg):
-                reg(sub, common)
-    except cns_config.SwarmCNSConfigError:
-        pass
-    # Allow trusted Core-as-Dependency extensions (`cns_extensions` entry points) to register CLI subcommands.
-    if not _should_skip_extension_cli_scan(_argv, sub.choices, _pre_repo_root):
+    if (not _use_filtered) or (_target_cmd not in _real_sub.choices):
         try:
-            import cns_extensions as _cns_ext_cli  # noqa: PLC0415
-
-            if _cns_ext_cli.has_installed_extensions():
-                _cns_ext_cli.invoke_cli_hooks(
-                    sub,
-                    {"common": common, "repo_root": _pre_repo_root},
-                    repo_root=_pre_repo_root,
-                    reserved_commands=set(sub.choices.keys()),
-                )
-        except (ImportError, OSError, cns_config.SwarmCNSConfigError):
+            for _mod_name, _mod in cns_config.module_hooks_by_name(repo_root=_pre_repo_root):
+                reg = getattr(_mod, "register_cli", None)
+                if callable(reg):
+                    reg(sub, common)
+        except cns_config.SwarmCNSConfigError:
             pass
+        # Allow trusted Core-as-Dependency extensions (`cns_extensions` entry points) to register CLI subcommands.
+        if not _should_skip_extension_cli_scan(_argv, sub.choices, _pre_repo_root):
+            try:
+                import cns_extensions as _cns_ext_cli  # noqa: PLC0415
+
+                if _cns_ext_cli.has_installed_extensions():
+                    _cns_ext_cli.invoke_cli_hooks(
+                        sub,
+                        {"common": common, "repo_root": _pre_repo_root},
+                        repo_root=_pre_repo_root,
+                        reserved_commands=set(sub.choices.keys()),
+                    )
+            except (ImportError, OSError, cns_config.SwarmCNSConfigError):
+                pass
+    if _use_filtered and _target_cmd not in _real_sub.choices:
+        return build_parser(_pre_repo_root=_pre_repo_root, _argv=None)
     return p
 
 
