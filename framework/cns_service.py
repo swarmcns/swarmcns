@@ -54,15 +54,9 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from .cns_version import CNS_VERSION
 
 try:
-    from cns_mcp import VALID_MCP_PROFILES as _CANONICAL_MCP_PROFILES
+    from cns_config import VALID_MCP_PROFILES as _CANONICAL_MCP_PROFILES
 except ImportError:  # pragma: no cover - package-relative fallback
-    try:
-        from .cns_mcp import VALID_MCP_PROFILES as _CANONICAL_MCP_PROFILES
-    except ImportError:  # pragma: no cover - lightweight config-only fallback
-        try:
-            from cns_config import VALID_MCP_PROFILES as _CANONICAL_MCP_PROFILES
-        except ImportError:
-            from .cns_config import VALID_MCP_PROFILES as _CANONICAL_MCP_PROFILES
+    from .cns_config import VALID_MCP_PROFILES as _CANONICAL_MCP_PROFILES
 
 
 VALID_SERVICE_OSES: tuple[str, ...] = ("macos", "linux", "windows")

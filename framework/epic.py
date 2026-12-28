@@ -2515,8 +2515,10 @@ class Epic:
     def repo_root(self) -> Path | None:
         return find_repo_root(self.root)
 
-    def display(self, path: Path) -> str:
+    def display(self, path: Path | None) -> str:
         """Path relative to the root of the repo that contains it (stable across worktrees), else absolute."""
+        if path is None:
+            return "<non-posix>"
         p = path.resolve()
         rr = find_repo_root(p.parent)
         if rr is None:
@@ -4136,6 +4138,39 @@ def _resolve_cross_epic_dep(
     if hops >= MAX_MOVED_HOPS:
         return MovedTarget(None, [f"cross-epic dependency chain {dep!r} exceeded {MAX_MOVED_HOPS} hops (a loop?)"])
     folder = find_epic_folder(rr, target_epic)
+    if folder is None and rr is not None:
+        try:
+            import cns_storage as _cns_st_dep  # noqa: PLC0415
+
+            _reg_dep = _cns_st_dep.StoreRegistry.for_repo(rr)
+            _mnt_dep = _reg_dep.mount_for_epic(target_epic)
+            if _mnt_dep is not None and not _mnt_dep.capabilities.posix_path_backed:
+                _dep_viewer = viewer if viewer is not None else _cns_st_dep.ViewerContext.local_cli()
+                _card_key = f"specs/{target_epic}/_cns/work/{target_card_id}.md"
+                _ref = _cns_st_dep.ObjRef(backend=_mnt_dep.backend, mount=_mnt_dep.mount_id, logical_key=_card_key)
+                _rec = _mnt_dep.read(_ref, viewer=_dep_viewer)
+                _m_scope = str(_rec.scope_id or _mnt_dep.default_scope or "public")
+                _src_scope = "local_private" if src_is_priv else "public"
+                if _cns_st_dep.DEFAULT_SCOPE_LATTICE.leq(_m_scope, _src_scope) or (
+                    viewer is not None and hasattr(viewer, "can_see") and bool(viewer.can_see(_m_scope))
+                ):
+                    _raw_txt = _rec.payload.decode("utf-8", errors="replace")
+                    _meta_d, _body_d, _err_d = parse_front_matter(_raw_txt)
+                    if not _err_d and isinstance(_meta_d, dict):
+                        _st_d = str(_meta_d.get("status") or "").strip()
+                        if _st_d == "moved":
+                            return resolve_moved_to(
+                                src_epic or Epic(rr),
+                                str(_meta_d.get("moved_to") or ""),
+                                f"{dep}",
+                                hops + 1,
+                                viewer=viewer,
+                                origin_epic=src_epic,
+                                repo_root=rr,
+                            )
+                        return MovedTarget(_st_d or None)
+        except Exception:  # noqa: BLE001
+            pass
     if folder is None:
         return MovedTarget(None, warnings=[f"target epic {target_epic} was not found under specs/; dependency {dep!r} cannot be verified"])
     if not _target_scope_visible_to_source(src_epic, folder, None, repo_root=rr, viewer=viewer):
@@ -6335,6 +6370,8 @@ def validate(
             rep.errors.extend(cns_config.validate_storage_config(repo_cfg))
         if "pods" in repo_cfg and repo_cfg.get("pods") is not None:
             rep.errors.extend(cns_config.validate_pods_config(repo_cfg))
+        if hasattr(cns_config, "validate_v214_repo_config_sections"):
+            rep.errors.extend(cns_config.validate_v214_repo_config_sections(repo_cfg))
         if "merge_audit" in repo_cfg and repo_cfg.get("merge_audit") is not None:
             rep.errors.extend(cns_config.validate_merge_audit_config(repo_cfg))
         if "plan_gate" in repo_cfg and repo_cfg.get("plan_gate") is not None:
@@ -7372,6 +7409,16 @@ def new_card(epic: Epic, card_id: str, title: str, stage: str, stream: str | Non
         return ep_obj.root
 
     repo_root = _resolve_card_repo_root(epic)
+    split_journal = epic.eos / ".splitting_to.json"
+    if split_journal.is_symlink() or split_journal.is_file():
+        if split_journal.is_symlink():
+            raise CnsError(f"Refusing to create card in {epic.name}: symlinked .splitting_to.json split journal")
+        try:
+            _sj_doc = json.loads(split_journal.read_text(encoding="utf-8"))
+        except Exception as _sj_exc:  # noqa: BLE001
+            raise CnsError(f"Refusing to create card in {epic.name}: unreadable .splitting_to.json ({_sj_exc})") from _sj_exc
+        if isinstance(_sj_doc, dict) and bool(_sj_doc.get("read_only", False)):
+            raise CnsError(f"Refusing to create card in {epic.name}: epic is read-only during active split (.splitting_to.json)")
     eff_cfg = _effective_repo_config(repo_root)
     if created_by is not None and str(created_by).strip():
         resolved_created_by = str(created_by).strip()
@@ -12561,8 +12608,11 @@ def _emit_tier1_transition_and_hint_best_effort(
         eff_cfg = repo_cfg if isinstance(repo_cfg, dict) else _effective_repo_config(board_root)
         scfg = cns_config.load_storage_config(eff_cfg)
         mode = str(scfg.get("mode", "git_plain"))
-        if mode == "git_indexed":
-            import cns_scale as _cns_scale  # noqa: PLC0415
+        import cns_scale as _cns_scale_chk  # noqa: PLC0415
+
+        _tier1_active = mode == "git_indexed" or _cns_scale_chk.is_tier1_indexed(board_root, cfg=eff_cfg)
+        if _tier1_active:
+            _cns_scale = _cns_scale_chk
 
             c_path = epic.work / f"{card_id}.md"
             if c_path.is_file():
@@ -12603,19 +12653,11 @@ def _emit_tier1_transition_and_hint_best_effort(
                 card_count = sum(1 for _ in epic.work.glob("*.md"))
             except OSError:
                 pass
-            wt_count = 0
-            wt_root = board_root / ".cns-worktrees"
-            if wt_root.is_dir():
-                try:
-                    wt_count = sum(1 for p in wt_root.iterdir() if p.is_dir())
-                except OSError:
-                    pass
+            wt_count = _cns_scale_chk._count_active_worktrees(board_root)
             if card_count > int(scfg.get("hint_cards_threshold", 250)) or wt_count > int(
                 scfg.get("hint_worktrees_threshold", 20)
             ):
-                import cns_scale as _cns_scale  # noqa: PLC0415
-
-                hint = _cns_scale.should_emit_tier1_hint(
+                hint = _cns_scale_chk.should_emit_tier1_hint(
                     board_root,
                     active_worktrees=wt_count,
                     card_count=card_count,
@@ -18327,8 +18369,11 @@ def render_epic(
     """
     if not force:
         repo_root = epic.repo_root or find_repo_root(epic.root) or epic.root
-        scfg = cns_config.load_storage_config(_effective_repo_config(repo_root))
-        if scfg.get("mode") == "git_indexed":
+        eff_cfg = _effective_repo_config(repo_root)
+        scfg = cns_config.load_storage_config(eff_cfg)
+        import cns_scale as _cns_scale_rnd  # noqa: PLC0415
+
+        if scfg.get("mode") == "git_indexed" or _cns_scale_rnd.is_tier1_indexed(repo_root, cfg=eff_cfg):
             return ["deferred render (storage.mode=git_indexed; pass --force or run `cns checkpoint` / `cns scale export-plain`)"]
     lines: list[str] = []
     if cards is None:
@@ -25585,7 +25630,7 @@ def build_parser(
     ctx_p = sub.add_parser("cortex", help="Shared Cortex Blackboard (PROVED/DEAD_END/NEEDED_LEMMA/STRATEGY_PIVOT/FALSIFIED/CONTRACT_CHANGED) and semantic leases")
     ctx_sub = ctx_p.add_subparsers(dest="cortex_cmd", required=True)
     ctx_pub = ctx_sub.add_parser("publish", help="publish a compact verified fact to the Shared Cortex Blackboard")
-    ctx_pub.add_argument("fact_type", choices=["PROVED", "LANDED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT", "FALSIFIED", "CONTRACT_CHANGED"], help="fact type")
+    ctx_pub.add_argument("fact_type", choices=["PROVED", "LANDED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT", "FALSIFIED", "CONTRACT_CHANGED", "ETA_CONFIDENCE"], help="fact type")
     ctx_pub.add_argument("target_key", help="target symbol/subgoal/module key")
     ctx_pub.add_argument("--summary", default="", help="compact summary or signature")
     ctx_pub.add_argument("--payload-json", dest="payload_json", default=None, help="optional JSON object payload")
@@ -25597,7 +25642,7 @@ def build_parser(
     ctx_pub.add_argument("--repo", type=Path, default=None, help="repository root")
     ctx_pub.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     ctx_ls = ctx_sub.add_parser("list", help="list Shared Cortex facts")
-    ctx_ls.add_argument("--kind", default=None, choices=["PROVED", "LANDED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT", "FALSIFIED", "CONTRACT_CHANGED"], help="optional fact type filter")
+    ctx_ls.add_argument("--kind", default=None, choices=["PROVED", "LANDED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT", "FALSIFIED", "CONTRACT_CHANGED", "ETA_CONFIDENCE"], help="optional fact type filter")
     ctx_ls.add_argument("--limit", type=int, default=100, help="max facts to return")
     ctx_ls.add_argument("--cursor", default=None, help="pagination seq cursor")
     ctx_ls.add_argument("--repo", type=Path, default=None, help="repository root")
@@ -25630,7 +25675,8 @@ def build_parser(
     ctx_rq.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     ctx_qr = ctx_sub.add_parser("query", help="Zero-Back-Edge pull query (changed-since, who-owns, cold-scopes)")
     ctx_qr.add_argument("mode", choices=["changed-since", "who-owns", "cold-scopes"], help="pull query mode")
-    ctx_qr.add_argument("--target", "--key", dest="target_key", default="", help="target symbol/subgoal key (for who-owns/changed-since)")
+    ctx_qr.add_argument("--target", dest="target_key", default="", help="target symbol/subgoal key (for who-owns/changed-since)")
+    ctx_qr.add_argument("--key", dest="query_keys", action="append", default=None, help="repeatable target key filter")
     ctx_qr.add_argument("--since-seq", dest="since_seq", type=int, default=0, help="sequence cursor for changed-since")
     ctx_qr.add_argument("--since-notify-seq", dest="since_notify_seq", type=int, default=0, help="notification sequence cursor")
     ctx_qr.add_argument("--idle-seconds", "--window-seconds", dest="idle_seconds", type=int, default=None, help="idle threshold for cold-scopes")
@@ -25638,6 +25684,15 @@ def build_parser(
     ctx_qr.add_argument("--limit", type=int, default=200, help="max results to return")
     ctx_qr.add_argument("--repo", type=Path, default=None, help="repository root")
     ctx_qr.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    ctx_inv = ctx_sub.add_parser("invalidate", help="invalidate a DEAD_END fact with epistemic rank & receipt parity")
+    ctx_inv.add_argument("fact_id", help="DEAD_END fact ID to overturn")
+    ctx_inv.add_argument("--actor", required=True, help="actor handle")
+    ctx_inv.add_argument("--reason", default="", help="invalidation reason")
+    ctx_inv.add_argument("--overturn-rank", dest="overturn_rank", type=int, default=None, help="epistemic rank of overturning evidence (0..3)")
+    ctx_inv.add_argument("--receipt-sha", dest="receipt_sha", default="", help="verification receipt SHA-256")
+    ctx_inv.add_argument("--receipt-path", dest="receipt_path", default="", help="verification receipt path")
+    ctx_inv.add_argument("--repo", type=Path, default=None, help="repository root")
+    ctx_inv.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     mt_p = sub.add_parser("merge-train", help="single-host speculative merge train with O(log B) binary bisection")
     mt_sub = mt_p.add_subparsers(dest="merge_train_cmd", required=True)
@@ -25649,6 +25704,8 @@ def build_parser(
     mt_enq.add_argument("--agent", default="", help="optional agent handle")
     mt_enq.add_argument("--receipt-sha", dest="receipt_sha", default="", help="optional verify receipt SHA-256")
     mt_enq.add_argument("--scope", dest="scope_id", default="", help="optional PRIV-06 scope_id (e.g. local_private, tenant:*)")
+    mt_enq.add_argument("--owns-paths", dest="owns_paths", default="", help="comma-separated owned paths for disjoint batch scaling")
+    mt_enq.add_argument("--imported-contract-shas", dest="imported_contract_shas", default=None, help="JSON object mapping imported symbol keys to pinned SHA-256s")
     mt_enq.add_argument("--repo", type=Path, default=None, help="repository root")
     mt_enq.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     mt_run = mt_sub.add_parser("run", help="run one speculative merge-train batch with O(log B) bisection and atomic CAS")
@@ -25668,7 +25725,7 @@ def build_parser(
     mt_ctl.add_argument("--actor", required=True, help="operator/agent actor ID")
     mt_ctl.add_argument("--tier", default="main", choices=["squad", "area", "main"], help="merge train tier")
     mt_ctl.add_argument("--branch", default=None, help="branch name for retry_branch / skip_branch")
-    mt_ctl.add_argument("--batch-cap", dest="batch_cap", type=int, default=None, help="new batch cap (1..32) for set_batch_cap")
+    mt_ctl.add_argument("--batch-cap", dest="batch_cap", type=int, default=None, help="new batch cap (1..128) for set_batch_cap")
     mt_ctl.add_argument("--reason", default="", help="operator reason")
     mt_ctl.add_argument("--repo", type=Path, default=None, help="repository root")
     mt_ctl.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
@@ -29759,15 +29816,30 @@ def _main_bound(
                         ttl_seconds=args.ttl_seconds,
                     )
                 elif args.cortex_cmd == "query":
+                    _q_keys = list(getattr(args, "query_keys", None) or [])
+                    _t_key = str(getattr(args, "target_key", "") or "")
+                    if not _t_key and len(_q_keys) == 1:
+                        _t_key = _q_keys[0]
                     res = _cns_cortex.cortex_query(
                         cx_root,
                         args.mode,
-                        target_key=args.target_key,
+                        target_key=_t_key,
+                        keys=_q_keys or None,
                         since_seq=args.since_seq,
                         since_notify_seq=args.since_notify_seq,
                         idle_seconds=args.idle_seconds,
                         scope_id=args.scope_id,
                         limit=args.limit,
+                    )
+                elif args.cortex_cmd == "invalidate":
+                    res = _cns_cortex.invalidate_dead_end(
+                        cx_root,
+                        args.fact_id,
+                        actor=args.actor,
+                        reason=args.reason,
+                        overturn_rank=getattr(args, "overturn_rank", None),
+                        verify_receipt_sha=getattr(args, "receipt_sha", "") or "",
+                        verify_receipt_path=getattr(args, "receipt_path", "") or "",
                     )
                 else:
                     res = _cns_cortex.query_cortex_for_recall(
@@ -29790,6 +29862,9 @@ def _main_bound(
             )
             try:
                 if args.merge_train_cmd == "enqueue":
+                    _mt_owns = [p.strip() for p in str(getattr(args, "owns_paths", "") or "").split(",") if p.strip()]
+                    _mt_shas_raw = getattr(args, "imported_contract_shas", None)
+                    _mt_shas = json.loads(_mt_shas_raw) if _mt_shas_raw else None
                     res = _cns_mt.enqueue_branch(
                         mt_root,
                         args.branch,
@@ -29799,6 +29874,8 @@ def _main_bound(
                         agent=args.agent,
                         verify_receipt_sha=args.receipt_sha,
                         scope_id=getattr(args, "scope_id", "") or None,
+                        owns_paths=_mt_owns or None,
+                        imported_contract_shas=_mt_shas,
                     )
                 elif args.merge_train_cmd == "run":
                     res = _cns_mt.run_merge_train(

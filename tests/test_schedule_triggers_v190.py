@@ -322,8 +322,11 @@ def test_atomic_0600_state_persistence_and_symlink_guards(tmp_path: Path) -> Non
     assert res["due"] is True
     assert res["recorded"] is True
 
-    state_file = repo / ".eos-local" / "schedule_state.json"
-    lock_file = repo / ".eos-local" / "schedule_state.lock"
+    import cns_config as _cns_cfg
+
+    state_dir = _cns_cfg.resolve_repo_state_dir(repo, ".cns-local", ".eos-local")
+    state_file = state_dir / "schedule_state.json"
+    lock_file = state_dir / "schedule_state.lock"
     assert state_file.is_file()
     assert lock_file.is_file()
     if os.name != "nt":

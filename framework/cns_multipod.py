@@ -4732,7 +4732,7 @@ def hydrate_cortex_subtasks_from_checkpoint(
                             wave, verify_receipt_sha, axiom_count, proof_tokens, check_time_ms,
                             payload_json, created_at, updated_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(mount_id, goal_id, subtask_id) DO UPDATE SET
+                        ON CONFLICT(mount_id, goal_id, parent_claim_epoch, subtask_id) DO UPDATE SET
                             status = excluded.status,
                             verify_receipt_sha = excluded.verify_receipt_sha,
                             axiom_count = excluded.axiom_count,

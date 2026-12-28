@@ -3995,19 +3995,21 @@ def _scenario_epistemic_percolation_and_stale_contract(tmp_root: Path) -> tuple[
     if r_claim["cancelled_leases"] or r_claim["falsified_nodes"]:
         return False, f"claim refutation should cancel 0 leases: {r_claim!r}"
 
-    # Roundtrip dwell + >2 flip quarantine
+    # Roundtrip dwell + >2 genuine polarity-flip quarantine (P4-05)
     cns_frontier.percolate_epistemic_falsification(repo, refuted_node_id="Osc", refuter_rank="roundtrip", refuter_scope_id="public", graph_nodes=graph, now_epoch=100.0, viewer=pub_viewer)
+    cns_frontier.affirm_or_clear_suspect_hold(repo, node_id="Osc", scope_id="public", now_epoch=105.0, viewer=pub_viewer)
     cns_frontier.percolate_epistemic_falsification(repo, refuted_node_id="Osc", refuter_rank="roundtrip", refuter_scope_id="public", graph_nodes=graph, now_epoch=110.0, viewer=pub_viewer)
+    cns_frontier.affirm_or_clear_suspect_hold(repo, node_id="Osc", scope_id="public", now_epoch=115.0, viewer=pub_viewer)
     r_q = cns_frontier.percolate_epistemic_falsification(repo, refuted_node_id="Osc", refuter_rank="roundtrip", refuter_scope_id="public", graph_nodes=graph, now_epoch=120.0, viewer=pub_viewer)
     if r_q["quarantined_nodes"] != ["Osc"]:
         return False, f"expected Osc quarantine on 3rd flip: {r_q!r}"
 
-    # Kernel refutation + OR-sibling absorption
+    # Kernel refutation + OR-sibling absorption + leaf lease retargeting (P4-04)
     r_k1 = cns_frontier.percolate_epistemic_falsification(
         repo, refuted_node_id="L1", refuter_rank="kernel", refuter_scope_id="public", graph_nodes=graph, verify_receipt_sha=rcpt_sha, viewer=pub_viewer
     )
-    if r_k1["absorbed_or_nodes"] != ["OR1"] or "Root" in r_k1["falsified_nodes"]:
-        return False, f"OR-sibling absorption failed: {r_k1!r}"
+    if r_k1["absorbed_or_nodes"] != ["OR1"] or "Root" in r_k1["falsified_nodes"] or not r_k1.get("retargeted_leases"):
+        return False, f"OR-sibling absorption/retargeting failed: {r_k1!r}"
 
     # PRIV-06 Clean-Room Public Reproducer isolation
     r_priv = cns_frontier.percolate_epistemic_falsification(
