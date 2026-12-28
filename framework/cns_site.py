@@ -3146,6 +3146,8 @@ def render_site_html(
         "followons_promote_api": f"{prefix}/followons/promote" if is_write else None,
         "frontier_api": f"{prefix}/frontier" if is_live else None,
         "lens_api": f"{prefix}/lens" if is_live else None,
+        "adaptive_status_api": f"{prefix}/adaptive/status" if is_live else None,
+        "pods_recover_api": f"{prefix}/pods/recover" if is_write else None,
         "extension_tabs": _collect_extension_tabs_for_repo(meta.get("repo_root") or None) if is_live else [],
         "i18n_api": f"{prefix}/i18n" if is_live else None,
         "registration_banner_dismissed": eff_reg_banner_dismissed,
@@ -8459,120 +8461,33 @@ def _reject_raw_secret_fields(obj: Any, router_mod: Any) -> None:
         router_mod._validate_api_key_env(obj.get("api_key_env"))
 
 
-def _save_global_models_config(ctx: _RepoContext, body: dict[str, Any], router_mod: Any) -> None:
-    """Validate and persist global models routing under ~/.eos/settings.json['models'] (0o600)."""
-    global_path = router_mod._global_settings_path()
-    global_raw = router_mod._read_json_mapping_safe(global_path) if global_path.exists() else {}
-    existing_models = global_raw.get("models")
-    merge = bool(body.get("merge", True))
-    if merge and isinstance(existing_models, dict):
-        current = dict(existing_models)
-    else:
-        current = router_mod._default_models_doc()
-
-    doc: dict[str, Any] = {
-        "version": 1,
-        "active_preset": str(current.get("active_preset") or "local_only"),
-        "allow_fallback_cost_escalation": bool(current.get("allow_fallback_cost_escalation", False)),
-        "profiles": dict(current.get("profiles") or router_mod._default_models_doc()["profiles"]),
-        "surfaces": dict(current.get("surfaces") or router_mod._default_models_doc()["surfaces"]),
-        "caps": dict(current.get("caps") or router_mod._default_models_doc()["caps"]),
-    }
-
-    if body.get("preset"):
-        doc = router_mod.apply_preset_config(str(body["preset"]), doc)
-    if "allow_fallback_cost_escalation" in body:
-        doc["allow_fallback_cost_escalation"] = bool(body["allow_fallback_cost_escalation"])
-    if "active_preset" in body and body["active_preset"]:
-        doc["active_preset"] = str(body["active_preset"]).strip()[:64]
-
-    if "profiles" in body:
-        raw_profiles = body["profiles"]
-        if not isinstance(raw_profiles, dict):
-            raise router_mod.LlmRouterConfigError("'profiles' must be an object", code="invalid_profiles")
-        new_profiles = (
-            dict(doc["profiles"])
-            if merge
-            else {"local_default": router_mod._default_models_doc()["profiles"]["local_default"]}
-        )
+def _normalize_models_effort_payload(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize UI/API 'none' effort sentinel to '' before router validation."""
+    out = dict(body)
+    if isinstance(out.get("default_effort"), str) and out["default_effort"].strip().lower() == "none":
+        out["default_effort"] = ""
+    raw_profiles = out.get("profiles")
+    if isinstance(raw_profiles, Mapping):
+        norm_profiles: dict[str, Any] = {}
         for pname, pcfg in raw_profiles.items():
-            if pcfg is None:
-                if str(pname) != "local_default":
-                    new_profiles.pop(str(pname), None)
-                continue
-            sanitized = router_mod.sanitize_profile(str(pname), pcfg)
-            stored: dict[str, Any] = {
-                "provider": sanitized["provider"],
-                "model": sanitized["model"],
-                "base_url": sanitized["base_url"],
-                "api_key_env": sanitized["api_key_env"],
-                "cost_tier": sanitized["cost_tier"],
-                "allow_card_override": sanitized["allow_card_override"],
-                "data_collection": sanitized["data_collection"],
-                "timeout_seconds": sanitized["timeout_seconds"],
-                "enabled": sanitized["enabled"],
-            }
-            if "max_tokens" in sanitized:
-                stored["max_tokens"] = sanitized["max_tokens"]
-            new_profiles[sanitized["name"]] = stored
-        doc["profiles"] = new_profiles
+            if isinstance(pcfg, Mapping) and isinstance(pcfg.get("effort"), str) and pcfg["effort"].strip().lower() == "none":
+                pc_copy = dict(pcfg)
+                pc_copy["effort"] = ""
+                norm_profiles[str(pname)] = pc_copy
+            else:
+                norm_profiles[str(pname)] = pcfg
+        out["profiles"] = norm_profiles
+    return out
 
-    if "surfaces" in body:
-        raw_surfaces = body["surfaces"]
-        if not isinstance(raw_surfaces, dict):
-            raise router_mod.LlmRouterConfigError("'surfaces' must be an object", code="invalid_surfaces")
-        for sname, scfg in raw_surfaces.items():
-            if sname not in router_mod.TASK_SURFACES:
-                if sname in router_mod.RESERVED_TASK_SURFACES:
-                    raise router_mod.LlmRouterConfigError(
-                        f"Surface {sname!r} is reserved for v1.10.0 Companion Node",
-                        code="reserved_surface",
-                    )
-                raise router_mod.LlmRouterConfigError(f"Unknown task surface {sname!r}", code="invalid_surface")
-            if not isinstance(scfg, dict):
-                raise router_mod.LlmRouterConfigError(f"Surface {sname!r} config must be an object", code="invalid_surface")
-            prof_ref = str(scfg.get("profile") or "local_default").strip()
-            if prof_ref not in doc["profiles"]:
-                raise router_mod.LlmRouterConfigError(
-                    f"Surface {sname!r} references unknown profile {prof_ref!r}",
-                    code="unknown_profile",
-                )
-            raw_fbs = scfg.get("fallbacks") or []
-            if not isinstance(raw_fbs, (list, tuple)):
-                raise router_mod.LlmRouterConfigError(f"Surface {sname!r} fallbacks must be a list", code="invalid_fallbacks")
-            clean_fbs: list[str] = []
-            for fb in raw_fbs:
-                fb_name = str(fb or "").strip()
-                if not fb_name or fb_name == prof_ref:
-                    continue
-                if fb_name not in doc["profiles"]:
-                    raise router_mod.LlmRouterConfigError(
-                        f"Surface {sname!r} fallback references unknown profile {fb_name!r}",
-                        code="unknown_profile",
-                    )
-                if fb_name not in clean_fbs:
-                    clean_fbs.append(fb_name)
-            if len(clean_fbs) > router_mod.MAX_FALLBACK_HOPS - 1:
-                raise router_mod.LlmRouterConfigError(
-                    f"Surface {sname!r} allows at most {router_mod.MAX_FALLBACK_HOPS - 1} fallbacks",
-                    code="too_many_fallbacks",
-                )
-            doc["surfaces"][sname] = {"profile": prof_ref, "fallbacks": clean_fbs}
 
-    if "caps" in body:
-        doc["caps"] = router_mod._normalize_caps(body["caps"])
-
-    for sname in router_mod.TASK_SURFACES:
-        scfg = doc["surfaces"].get(sname) or {"profile": "local_default", "fallbacks": []}
-        if scfg.get("profile") not in doc["profiles"]:
-            scfg["profile"] = "local_default"
-        scfg["fallbacks"] = [
-            fb for fb in (scfg.get("fallbacks") or []) if fb in doc["profiles"]
-        ][: router_mod.MAX_FALLBACK_HOPS - 1]
-        doc["surfaces"][sname] = scfg
-
-    global_raw["models"] = doc
-    router_mod._write_json_0600(global_path, global_raw)
+def _save_global_models_config(ctx: _RepoContext, body: dict[str, Any], router_mod: Any) -> None:
+    """Validate and persist global models routing under ~/.cns/settings.json['models'] (0o600)."""
+    norm_body = _normalize_models_effort_payload(body)
+    router_mod.save_global_models_config(
+        norm_body,
+        merge=bool(norm_body.get("merge", True)),
+        repo_root=ctx.repo_root,
+    )
 
 
 def _collect_models_config_payload(ctx: _RepoContext, *, surface: str | None = None) -> dict[str, Any]:
@@ -8958,6 +8873,52 @@ def _enrich_settings_payload(payload: dict[str, Any], *, repo_root: Path | str |
         else 24.0
     )
     amb_cfg_out: dict[str, Any] = {"resolved_conflict_ttl_hours": default_amb_ttl}
+    adp_mod_enr = _lazy_import_framework_module("cns_adaptive")
+    pods_mod_enr = _lazy_import_framework_module("cns_pods")
+    mpod_mod_enr = _lazy_import_framework_module("cns_multipod")
+    mt_mod_enr = _lazy_import_framework_module("cns_merge_train")
+    cs_mod_enr = _lazy_import_framework_module("cns_cortex_sync")
+    fr_mod_enr = _lazy_import_framework_module("cns_frontier")
+    adaptive_cfg_out: dict[str, Any] = (
+        copy.deepcopy(adp_mod_enr.DEFAULT_ADAPTIVE_CONFIG_FALLBACK)
+        if (adp_mod_enr is not None and hasattr(adp_mod_enr, "DEFAULT_ADAPTIVE_CONFIG_FALLBACK"))
+        else {"enabled": True, "ceremony": {"level": "auto"}}
+    )
+    scale_cfg_out: dict[str, Any] = cns_config.load_scale_config({})
+    pods_cfg_out: dict[str, Any] = {
+        "max_agents_per_pod": 200,
+        "subpod_target_agents": 150,
+        "checkpoint_interval_s": 30.0,
+        "checkpoint_min_interval_s": 5.0,
+        "checkpoint_max_interval_s": 60.0,
+        "pod_heartbeat_ttl_s": 90.0,
+        "checkpoint_every_steps": 1,
+        "lease_ttl_s": 300.0,
+    }
+    merge_train_cfg_out: dict[str, Any] = {
+        "batch_cap": 8,
+        "disjoint_batch_cap": 128,
+        "max_batch_cap": 128,
+        "initial_batch_size": 4,
+        "stale_contract_preflight": True,
+    }
+    cortex_cfg_out: dict[str, Any] = {
+        "notify_max_bytes": 65536,
+        "notify_debounce_ms": 250,
+        "cold_scope_idle_seconds": 900.0,
+        "max_subtasks_per_goal": 256,
+        "max_subtask_depth": 12,
+        "max_children_per_node": 16,
+        "spawn_stall_breaker_threshold": 6,
+        "lease_ttl_seconds": 900,
+    }
+    cortex_sync_cfg_out: dict[str, Any] = {}
+    percolation_cfg_out: dict[str, Any] = {
+        "base_dwell_seconds": 60.0,
+        "oscillation_window_seconds": 600.0,
+        "max_flips_before_quarantine": 3,
+    }
+    replica_cfg_out: dict[str, Any] = {}
     cfg_sha256 = ""
     if repo_root is not None:
         try:
@@ -8998,6 +8959,54 @@ def _enrich_settings_payload(payload: dict[str, Any], *, repo_root: Path | str |
                         amb_cfg_out["resolved_conflict_ttl_hours"] = parsed_ttl
                 except (TypeError, ValueError):
                     pass
+            if adp_mod_enr is not None and hasattr(adp_mod_enr, "load_adaptive_config"):
+                adaptive_cfg_out = dict(
+                    adp_mod_enr.load_adaptive_config(rr, repo_config=cfg_dict, warn_on_fallback=False)
+                )
+            elif isinstance(cfg_dict.get("adaptive"), dict):
+                adaptive_cfg_out = _deep_merge_config_dict(adaptive_cfg_out, cfg_dict["adaptive"])
+            scale_cfg_out = cns_config.load_scale_config(cfg_dict)
+            if pods_mod_enr is not None and hasattr(pods_mod_enr, "load_pod_planner_config"):
+                pl_loaded = pods_mod_enr.load_pod_planner_config(rr, cfg=cfg_dict)
+                pods_cfg_out["max_agents_per_pod"] = int(pl_loaded.get("max_agents_per_pod", 200))
+            if mpod_mod_enr is not None and hasattr(mpod_mod_enr, "load_pod_failover_config"):
+                fo_loaded = mpod_mod_enr.load_pod_failover_config(rr, cfg=cfg_dict)
+                for fk in ("checkpoint_interval_s", "checkpoint_min_interval_s", "checkpoint_max_interval_s", "pod_heartbeat_ttl_s"):
+                    if fk in fo_loaded:
+                        pods_cfg_out[fk] = fo_loaded[fk]
+            if isinstance(cfg_dict.get("pods"), dict):
+                for pk, pv in cfg_dict["pods"].items():
+                    if pv is not None:
+                        pods_cfg_out[str(pk)] = pv
+            if mt_mod_enr is not None and hasattr(mt_mod_enr, "load_merge_train_config"):
+                mt_loaded = dict(mt_mod_enr.load_merge_train_config(rr, cfg=cfg_dict, warn_on_fallback=False))
+                mt_loaded.pop("used_fallback", None)
+                merge_train_cfg_out.update(mt_loaded)
+            elif isinstance(cfg_dict.get("merge_train"), dict):
+                merge_train_cfg_out.update(cfg_dict["merge_train"])
+            if isinstance(cfg_dict.get("cortex"), dict):
+                for ck, cv in cfg_dict["cortex"].items():
+                    if cv is not None:
+                        cortex_cfg_out[str(ck)] = cv
+            if cs_mod_enr is not None and hasattr(cs_mod_enr, "load_cortex_sync_config"):
+                cs_loaded = dict(cs_mod_enr.load_cortex_sync_config(rr, cfg=cfg_dict))
+                cs_loaded.pop("used_fallback", None)
+                cortex_sync_cfg_out = cs_loaded
+            elif isinstance(cfg_dict.get("cortex_sync"), dict):
+                cortex_sync_cfg_out = dict(cfg_dict["cortex_sync"])
+            if fr_mod_enr is not None and hasattr(fr_mod_enr, "load_percolation_config"):
+                pr_loaded = dict(fr_mod_enr.load_percolation_config(rr, cfg=cfg_dict, warn_on_fallback=False))
+                pr_loaded.pop("used_fallback", None)
+                percolation_cfg_out.update(pr_loaded)
+            elif isinstance(cfg_dict.get("percolation"), dict):
+                percolation_cfg_out.update(cfg_dict["percolation"])
+            if isinstance(cfg_dict.get("replica"), dict):
+                forbidden_rep = getattr(cns_config, "_FORBIDDEN_REPLICA_SECRET_KEYS", frozenset())
+                replica_cfg_out = {
+                    str(rk): (cns_secret_patterns.redact_secrets(rv) if isinstance(rv, str) else rv)
+                    for rk, rv in cfg_dict["replica"].items()
+                    if str(rk).strip().lower() not in forbidden_rep
+                }
         except Exception:  # noqa: BLE001
             pf_cfg = {"mode": "light", "block_on": "hard_only"}
             finops_cfg = {
@@ -9023,8 +9032,638 @@ def _enrich_settings_payload(payload: dict[str, Any], *, repo_root: Path | str |
     out["finops_billing_mode"] = eff_bm
     out["worktrees"] = wt_cfg_out
     out["ambient"] = amb_cfg_out
+    out["adaptive"] = adaptive_cfg_out
+    out["pods"] = pods_cfg_out
+    out["scale"] = scale_cfg_out
+    out["merge_train"] = merge_train_cfg_out
+    out["cortex"] = cortex_cfg_out
+    out["cortex_sync"] = cortex_sync_cfg_out
+    out["percolation"] = percolation_cfg_out
+    out["replica"] = replica_cfg_out
     out["repo_config_sha256"] = cfg_sha256
     return out
+
+
+_V214_SETTINGS_SECTION_KEYS: tuple[str, ...] = (
+    "adaptive",
+    "pods",
+    "pod_failover",
+    "pod_checkpoint",
+    "scale",
+    "merge_train",
+    "cortex",
+    "cortex_sync",
+    "percolation",
+    "replica",
+)
+
+
+def _deep_merge_config_dict(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+    """Recursively merge ``override`` onto ``base`` without mutating inputs."""
+    merged: dict[str, Any] = dict(base)
+    for k, v in override.items():
+        ks = str(k)
+        existing = merged.get(ks)
+        if isinstance(existing, Mapping) and isinstance(v, Mapping):
+            merged[ks] = _deep_merge_config_dict(existing, v)
+        else:
+            merged[ks] = copy.deepcopy(v)
+    return merged
+
+
+def _normalize_adaptive_ceremony_alias(raw_adaptive: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize shorthand ceremony level aliases ('0'..'2' -> 'c0'..'c2') before schema validation."""
+    out = _deep_merge_config_dict({}, raw_adaptive)
+    cer = out.get("ceremony")
+    if isinstance(cer, dict) and "level" in cer and cer["level"] is not None:
+        lv = cer["level"]
+        if not isinstance(lv, bool) and isinstance(lv, int) and lv in (0, 1, 2):
+            cer["level"] = f"c{lv}"
+        elif isinstance(lv, str) and lv.strip() in ("0", "1", "2"):
+            cer["level"] = f"c{lv.strip()}"
+    return out
+
+
+def _validate_v214_settings_body_sections(
+    body: Mapping[str, Any],
+) -> tuple[dict[str, dict[str, Any]], tuple[str, str] | None]:
+    """Validate optional v2.14.0 repository config sections in ``POST /api/settings``."""
+    validators = {
+        "adaptive": cns_config.validate_adaptive_config,
+        "pods": cns_config.validate_pods_config,
+        "pod_failover": cns_config.validate_pod_failover_config,
+        "pod_checkpoint": cns_config.validate_pod_failover_config,
+        "scale": cns_config.validate_scale_config,
+        "merge_train": cns_config.validate_merge_train_config,
+        "cortex": cns_config.validate_cortex_config,
+        "cortex_sync": cns_config.validate_cortex_sync_config,
+        "percolation": cns_config.validate_percolation_config,
+        "replica": cns_config.validate_replica_config,
+    }
+    updates: dict[str, dict[str, Any]] = {}
+    for sec in _V214_SETTINGS_SECTION_KEYS:
+        if sec not in body or body.get(sec) is None:
+            continue
+        raw_sec = body.get(sec)
+        if not isinstance(raw_sec, dict):
+            return {}, (f"invalid_{sec}_settings", f"{sec} must be a mapping")
+        norm_sec = _normalize_adaptive_ceremony_alias(raw_sec) if sec == "adaptive" else dict(raw_sec)
+        errs = validators[sec]({sec: norm_sec})
+        if errs:
+            return {}, (f"invalid_{sec}_settings", "; ".join(errs))
+        updates[sec] = norm_sec
+    return updates, None
+
+
+def _collect_frontier_percolation_summary(
+    ctx: _RepoContext,
+    *,
+    viewer: Any,
+    fr_mod: Any,
+) -> dict[str, Any]:
+    """Collect ``PRIV-06`` viewer-filtered percolation badges summary across frontier scopes and merge-train."""
+    counts = {"contested": 0, "suspect_hold": 0, "stale_contract": 0, "falsified": 0}
+    nodes_out: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    root = ctx.repo_root
+    eff_v, eff_excl = ctx._resolve_eff_viewer(viewer)
+    st_mod = getattr(fr_mod, "cns_storage", None)
+    scope_pub = getattr(st_mod, "SCOPE_PUBLIC", "public")
+    scope_lp = getattr(st_mod, "SCOPE_LOCAL_PRIVATE", "local_private")
+    try:
+        scopes_dir = fr_mod._frontier_dir(root) / "scopes"
+        locked_scopes: set[str] = set()
+        if hasattr(fr_mod, "_collect_locked_scopes"):
+            locked_scopes = set(fr_mod._collect_locked_scopes(root) or ())
+        if scopes_dir.is_dir() and not scopes_dir.is_symlink():
+            for sc_dir in sorted(scopes_dir.iterdir()):
+                if not sc_dir.is_dir() or sc_dir.is_symlink():
+                    continue
+                pfile = sc_dir / "percolation_state.json"
+                if not pfile.is_file() or pfile.is_symlink():
+                    continue
+                raw_txt = cns_board._spi_read_text(root, pfile)
+                if not raw_txt:
+                    continue
+                parsed_p = json.loads(raw_txt)
+                if not isinstance(parsed_p, Mapping) or not isinstance(parsed_p.get("nodes"), Mapping):
+                    continue
+                doc_scope = fr_mod._normalize_scope_fail_closed(
+                    parsed_p.get("scope_id"),
+                    default=scope_lp,
+                )
+                if fr_mod._percolation_scope_hash(doc_scope) != sc_dir.name:
+                    continue
+                if eff_excl and doc_scope != scope_pub:
+                    continue
+                if not fr_mod._scope_allowed(doc_scope, eff_v, locked_scopes):
+                    continue
+                for raw_nid, pstate in sorted(parsed_p["nodes"].items()):
+                    if not isinstance(pstate, Mapping):
+                        continue
+                    nid = str(raw_nid or "").strip()
+                    if not nid:
+                        continue
+                    badges: list[str] = []
+                    if bool(pstate.get("falsified")):
+                        badges.append("FALSIFIED")
+                        counts["falsified"] += 1
+                    if bool(pstate.get("suspect_hold")):
+                        badges.append("SUSPECT_HOLD")
+                        counts["suspect_hold"] += 1
+                    if bool(pstate.get("contested")):
+                        badges.append("CONTESTED")
+                        counts["contested"] += 1
+                    if str(pstate.get("eviction_code") or "").upper() == "STALE_CONTRACT" or bool(pstate.get("stale_contract")):
+                        badges.append("STALE_CONTRACT")
+                        counts["stale_contract"] += 1
+                    if not badges:
+                        continue
+                    seen_keys.add(nid)
+                    nodes_out.append(
+                        {
+                            "node_id": nid,
+                            "scope_id": doc_scope,
+                            "badges": badges,
+                            "invalidation_epoch": int(pstate.get("invalidation_epoch") or 0),
+                            "quarantined": bool(pstate.get("quarantined")),
+                            "active_or_sibling": str(pstate.get("active_or_sibling") or ""),
+                            "updated_at": str(pstate.get("updated_at") or parsed_p.get("updated_at") or ""),
+                        }
+                    )
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        mt_mod = _lazy_import_framework_module("cns_merge_train")
+        if mt_mod is not None and hasattr(mt_mod, "get_merge_train_status"):
+            mt_stat = mt_mod.get_merge_train_status(root, viewer=eff_v, exclude_private=bool(eff_excl))
+            for br in (mt_stat.get("bounced") or ()):
+                if not isinstance(br, Mapping):
+                    continue
+                ev_code = str(br.get("eviction_code") or "").upper()
+                hz_type = str(br.get("hazard_type") or "").upper()
+                diag = str(br.get("diagnostic") or br.get("reason") or "")
+                badges_mt: list[str] = []
+                if ev_code == "STALE_CONTRACT" or "STALE_CONTRACT" in diag:
+                    badges_mt.append("STALE_CONTRACT")
+                    counts["stale_contract"] += 1
+                if hz_type == "FALSIFIED" or ev_code == "FALSIFIED":
+                    badges_mt.append("FALSIFIED")
+                    counts["falsified"] += 1
+                if badges_mt:
+                    b_key = str(br.get("card_id") or br.get("branch") or "").strip()
+                    if b_key and b_key not in seen_keys:
+                        seen_keys.add(b_key)
+                        nodes_out.append(
+                            {
+                                "node_id": b_key,
+                                "branch": str(br.get("branch") or ""),
+                                "scope_id": str(br.get("scope_id") or "public"),
+                                "badges": badges_mt,
+                                "invalidation_epoch": int(mt_stat.get("epoch") or 0),
+                                "quarantined": False,
+                                "active_or_sibling": "",
+                                "updated_at": str(br.get("bounced_at") or br.get("updated_at") or ""),
+                            }
+                        )
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {"counts": counts, "nodes": nodes_out[:100]}
+
+
+def _collect_adaptive_status_payload(
+    ctx: _RepoContext,
+    *,
+    viewer: Any = None,
+) -> dict[str, Any]:
+    """Build ``GET /api/adaptive/status`` strictly filtered for ``viewer`` under ``PRIV-06``."""
+    repo_root = ctx.repo_root
+    eff_v, eff_bin_excl = ctx._resolve_eff_viewer(viewer)
+    excl_priv = bool(eff_bin_excl)
+    priv_scope = _collect_autopilot_private_scope(repo_root, ctx.epic_mod, viewer=eff_v)
+    priv_epics, priv_rels, priv_card_uids, priv_only_cids = priv_scope
+    has_blocked = bool(excl_priv or priv_epics or priv_rels or priv_card_uids or priv_only_cids)
+
+    repo_cfg = cns_config.load_repo_config(ctx.config_path, repo_root=repo_root)
+    adp_mod = _lazy_import_framework_module("cns_adaptive")
+    scale_mod = _lazy_import_framework_module("cns_scale")
+    pods_mod = _lazy_import_framework_module("cns_pods")
+    mpod_mod = _lazy_import_framework_module("cns_multipod")
+    mand_mod = _load_eos_mandates()
+    router_mod = _load_eos_llm_router()
+
+    adp_cfg: dict[str, Any] = (
+        dict(adp_mod.load_adaptive_config(repo_root, repo_config=repo_cfg, warn_on_fallback=False))
+        if (adp_mod is not None and hasattr(adp_mod, "load_adaptive_config"))
+        else {"enabled": True, "ceremony": {"level": "auto"}}
+    )
+    cer_cfg = adp_cfg.get("ceremony") if isinstance(adp_cfg.get("ceremony"), Mapping) else {}
+    configured_ceremony = str(cer_cfg.get("level") or "auto").strip().lower()
+
+    default_effort = ""
+    default_max_tokens = 65536
+    if router_mod is not None:
+        try:
+            m_stat = router_mod.summarize_models_status(repo_root)
+            default_effort = str(m_stat.get("default_effort") or "")
+            default_max_tokens = int(m_stat.get("default_max_tokens_per_call") or 65536)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 1. Runtime ceremony state & arms (PRIV-06 filtered)
+    ceremony_arms: list[dict[str, Any]] = []
+    runtime_ceremony_level = (
+        "c0_frontier_primitives"
+        if configured_ceremony == "auto"
+        else (
+            scale_mod.normalize_ceremony_level(configured_ceremony)
+            if (scale_mod is not None and hasattr(scale_mod, "normalize_ceremony_level"))
+            else configured_ceremony
+        )
+    )
+    if adp_mod is not None and hasattr(adp_mod, "_spi_read_json") and not excl_priv and eff_v.can_see("local_private"):
+        try:
+            cer_doc = adp_mod._spi_read_json(
+                repo_root,
+                adp_mod.CEREMONY_STATE_REL_PATH,
+                {"schema_version": 1, "arms": {}},
+                viewer=eff_v,
+            )
+            raw_arms = cer_doc.get("arms") if isinstance(cer_doc, Mapping) else {}
+            if isinstance(raw_arms, Mapping):
+                for akey, aval in sorted(raw_arms.items()):
+                    if not isinstance(aval, Mapping):
+                        continue
+                    sub_id = str(aval.get("subtree_id") or "root")
+                    if _is_autopilot_record_private(
+                        {"epic": sub_id, "card_id": sub_id},
+                        priv_epics,
+                        priv_rels,
+                        priv_card_uids,
+                        priv_only_cids,
+                        viewer=eff_v,
+                    ):
+                        continue
+                    lvl_str = str(aval.get("level") or runtime_ceremony_level)
+                    ceremony_arms.append(
+                        {
+                            "arm_key": str(akey),
+                            "model_id": str(aval.get("model_id") or "unknown"),
+                            "domain": str(aval.get("domain") or "general"),
+                            "subtree_id": sub_id,
+                            "level": lvl_str,
+                            "consecutive_stalled_waves": int(aval.get("consecutive_stalled_waves") or 0),
+                            "churn_ratio": float(aval.get("churn_ratio") or 0.0),
+                            "velocity_2w": float(aval.get("velocity_2w") or 0.0),
+                            "updated_at": str(aval.get("updated_at") or ""),
+                        }
+                    )
+                if configured_ceremony == "auto" and ceremony_arms:
+                    root_arm = next((a for a in ceremony_arms if a["subtree_id"] == "root"), ceremony_arms[-1])
+                    runtime_ceremony_level = str(root_arm.get("level") or runtime_ceremony_level)
+        except Exception:  # noqa: BLE001
+            pass
+
+    short_map = {
+        "c0": "C0",
+        "c1": "C1",
+        "c2": "C2",
+        "c0_frontier_primitives": "C0",
+        "c1_guided_dag": "C1",
+        "c2_structured_scaffold": "C2",
+    }
+    runtime_short = short_map.get(runtime_ceremony_level.lower(), runtime_ceremony_level.upper())
+
+    # 2. Scale tier & scale_runtime.json overlay (paths scrubbed under exclude_private)
+    scale_out: dict[str, Any] = {
+        "effective_tier": 0,
+        "effective_mode": "git_plain",
+        "auto_scale": True,
+        "pinned": False,
+        "last_transition_reason": "",
+        "updated_at": "",
+    }
+    if scale_mod is not None:
+        try:
+            eff_tier = int(scale_mod.effective_scale_tier(repo_root, cfg=repo_cfg))
+            eff_mode = str(scale_mod.effective_storage_mode(repo_root, cfg=repo_cfg))
+            sc_cfg = cns_config.load_scale_config(repo_cfg)
+            rt_state = scale_mod.load_scale_runtime_state(repo_root) if hasattr(scale_mod, "load_scale_runtime_state") else {}
+            if not isinstance(rt_state, Mapping):
+                rt_state = {}
+            scale_out = {
+                "effective_tier": eff_tier,
+                "effective_mode": eff_mode,
+                "auto_scale": bool(sc_cfg.get("auto_scale", True)),
+                "pinned": bool(sc_cfg.get("pinned", False)),
+                "max_tier": int(sc_cfg.get("max_tier", 2)),
+                "runtime_tier": int(rt_state.get("active_tier", eff_tier)),
+                "last_transition_reason": cns_secret_patterns.redact_secrets(
+                    str(rt_state.get("last_transition_reason") or rt_state.get("reason") or "")
+                ),
+                "updated_at": str(rt_state.get("updated_at") or ""),
+            }
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 3. Pod liveness, epochs & checkpoint cadence
+    pods_list: list[dict[str, Any]] = []
+    pods_healthy = True
+    checkpoint_interval_s = 30.0
+    max_agents_per_pod = 200
+    if mpod_mod is not None and hasattr(mpod_mod, "load_pod_failover_config"):
+        try:
+            fo_cfg = mpod_mod.load_pod_failover_config(repo_root, cfg=repo_cfg)
+            checkpoint_interval_s = float(fo_cfg.get("checkpoint_interval_s", 30.0))
+        except Exception:  # noqa: BLE001
+            pass
+    if pods_mod is not None and hasattr(pods_mod, "load_pod_planner_config"):
+        try:
+            pl_cfg = pods_mod.load_pod_planner_config(repo_root, cfg=repo_cfg)
+            max_agents_per_pod = int(pl_cfg.get("max_agents_per_pod", 200))
+        except Exception:  # noqa: BLE001
+            pass
+    if pods_mod is not None and hasattr(pods_mod, "doctor_pods"):
+        try:
+            doc_pods = pods_mod.doctor_pods(repo_root, viewer=eff_v)
+            pods_healthy = bool(doc_pods.get("ok", True))
+            seen_pod_ids: set[str] = set()
+            for p_entry in (doc_pods.get("pods") or ()):
+                if not isinstance(p_entry, Mapping):
+                    continue
+                pid = str(p_entry.get("pod_id") or p_entry.get("mount_id") or "").strip()
+                if not pid or pid in seen_pod_ids:
+                    continue
+                seen_pod_ids.add(pid)
+                ep_info: dict[str, Any] = {"pod_epoch": 1, "fenced_epoch": 0, "liveness_state": "healthy", "updated_at": ""}
+                if mpod_mod is not None and hasattr(mpod_mod, "inspect_pod_epoch_state"):
+                    try:
+                        ep_info = mpod_mod.inspect_pod_epoch_state(pid, repo_root=repo_root)
+                    except Exception:  # noqa: BLE001
+                        pass
+                assigned_epics = [
+                    str(ep)
+                    for ep in (p_entry.get("epics") or p_entry.get("assigned_epics") or ())
+                    if str(ep).strip() and str(ep).strip() not in priv_epics
+                ]
+                pods_list.append(
+                    {
+                        "pod_id": pid,
+                        "pod_epoch": int(ep_info.get("pod_epoch") or 1),
+                        "fenced_epoch": int(ep_info.get("fenced_epoch") or 0),
+                        "liveness_state": str(ep_info.get("liveness_state") or "healthy"),
+                        "healthy": bool(p_entry.get("ok", True)) and str(ep_info.get("liveness_state") or "healthy") not in ("dead_fenced", "evicted"),
+                        "assigned_epics": assigned_epics,
+                        "updated_at": str(ep_info.get("updated_at") or ""),
+                    }
+                )
+        except Exception:  # noqa: BLE001
+            pass
+    if mpod_mod is not None and hasattr(mpod_mod, "list_fleet_pods"):
+        try:
+            fleet_res = mpod_mod.list_fleet_pods(repo_root, viewer=eff_v)
+            known_ids = {p["pod_id"] for p in pods_list}
+            for fp in (fleet_res.get("pods") or ()):
+                if not isinstance(fp, Mapping):
+                    continue
+                pid = str(fp.get("pod_id") or "").strip()
+                if not pid or pid in known_ids:
+                    continue
+                known_ids.add(pid)
+                ep_info = (
+                    mpod_mod.inspect_pod_epoch_state(pid, repo_root=repo_root)
+                    if hasattr(mpod_mod, "inspect_pod_epoch_state")
+                    else {}
+                )
+                liveness = str(ep_info.get("liveness_state") or fp.get("liveness_state") or fp.get("status") or "healthy")
+                pods_list.append(
+                    {
+                        "pod_id": pid,
+                        "pod_epoch": int(ep_info.get("pod_epoch") or fp.get("pod_epoch") or 1),
+                        "fenced_epoch": int(ep_info.get("fenced_epoch") or fp.get("fenced_epoch") or 0),
+                        "liveness_state": liveness,
+                        "healthy": liveness not in ("dead_fenced", "evicted", "dead"),
+                        "assigned_epics": [
+                            str(ep)
+                            for ep in (fp.get("epics") or ())
+                            if str(ep).strip() and str(ep).strip() not in priv_epics
+                        ],
+                        "updated_at": str(ep_info.get("updated_at") or fp.get("updated_at") or ""),
+                    }
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 4. Impossibility Dossiers & DEC-REFRAME-* decisions (strictly PRIV-06 scope-filtered)
+    st_mod_adp = getattr(adp_mod, "cns_storage", None) if adp_mod is not None else None
+    scope_pub_adp = getattr(st_mod_adp, "SCOPE_PUBLIC", "public")
+    scope_lp_adp = getattr(st_mod_adp, "SCOPE_LOCAL_PRIVATE", "local_private")
+    dossiers_by_key: dict[str, dict[str, Any]] = {}
+    if adp_mod is not None and hasattr(adp_mod, "_spi_read_json") and st_mod_adp is not None:
+        local_dir = cns_config.resolve_repo_state_dir(repo_root, ".cns-local", ".eos-local")
+        dos_dir = local_dir / "dossiers"
+        if dos_dir.is_dir() and not dos_dir.is_symlink():
+            try:
+                dos_files = sorted(dos_dir.glob("*.json"))
+            except OSError:
+                dos_files = []
+            for df in dos_files[:100]:
+                if not df.is_file() or df.is_symlink():
+                    continue
+                rel_df = f"{adp_mod.DOSSIERS_DIR_REL_PATH}/{df.name}"
+                raw_dos = adp_mod._spi_read_json(
+                    repo_root,
+                    rel_df,
+                    None,
+                    viewer=st_mod_adp.ViewerContext.local_cli(),
+                )
+                if not isinstance(raw_dos, dict):
+                    continue
+                dos_scope = adp_mod._normalize_scope(
+                    raw_dos.get("scope_id"),
+                    default=scope_lp_adp,
+                )
+                if excl_priv and dos_scope != scope_pub_adp:
+                    continue
+                if not eff_v.can_see(dos_scope):
+                    continue
+                if _is_autopilot_record_private(
+                    raw_dos, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=eff_v
+                ):
+                    continue
+                clean_dos = {
+                    "dossier_id": str(raw_dos.get("dossier_id") or df.stem),
+                    "decision_id": str(raw_dos.get("decision_id") or ""),
+                    "goal_id": str(raw_dos.get("goal_id") or ""),
+                    "epic_id": str(raw_dos.get("epic_id") or ""),
+                    "scope_id": dos_scope,
+                    "status": str(raw_dos.get("status") or "paused_awaiting_human"),
+                    "status_reason": str(raw_dos.get("status_reason") or ""),
+                    "trigger_reason": str(raw_dos.get("trigger_reason") or ""),
+                    "reframe_generation": int(raw_dos.get("reframe_generation") or 0),
+                    "max_reframe_generations": int(raw_dos.get("max_reframe_generations") or 2),
+                    "reframe_options": [
+                        {
+                            "id": str(opt.get("id") or ""),
+                            "label": str(opt.get("label") or ""),
+                            "description": str(opt.get("description") or ""),
+                        }
+                        for opt in (raw_dos.get("reframe_options") or ())[:3]
+                        if isinstance(opt, Mapping)
+                    ],
+                    "retried_as": [str(x) for x in (raw_dos.get("retried_as") or ()) if str(x).strip()],
+                    "created_at": str(raw_dos.get("created_at") or ""),
+                }
+                clean_dos = _sanitize_governance_payload_for_privacy(clean_dos, repo_root, exclude_private=excl_priv)
+                if has_blocked:
+                    clean_dos = _scrub_blocked_refs_in_payload(
+                        clean_dos, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+                    )
+                d_key = clean_dos["decision_id"] or clean_dos["dossier_id"]
+                dossiers_by_key[d_key] = clean_dos
+
+    if mand_mod is not None and hasattr(mand_mod, "list_decisions"):
+        try:
+            all_decs = mand_mod.list_decisions(repo_root)
+        except Exception:  # noqa: BLE001
+            all_decs = []
+        for dec in all_decs:
+            if not isinstance(dec, dict):
+                continue
+            dec_id = str(dec.get("id") or dec.get("decision_id") or "").strip()
+            dom = str(dec.get("domain") or "").strip().lower()
+            if not (dec_id.startswith("DEC-REFRAME-") or dom == "goal_reframing"):
+                continue
+            dec_scope = str(dec.get("scope_id") or "").strip()
+            if dec_scope:
+                if excl_priv and dec_scope != scope_pub_adp:
+                    continue
+                if not eff_v.can_see(dec_scope):
+                    continue
+            elif excl_priv and not dec.get("epic"):
+                # Unscoped decision without a public epic fails closed for public-only viewers.
+                continue
+            if _is_autopilot_record_private(
+                dec, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=eff_v
+            ):
+                continue
+            clean_dec = _sanitize_governance_payload_for_privacy(dec, repo_root, exclude_private=excl_priv)
+            if has_blocked:
+                clean_dec = _scrub_blocked_refs_in_payload(
+                    clean_dec, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+                )
+            if dec_id in dossiers_by_key:
+                dossiers_by_key[dec_id]["decision_status"] = str(clean_dec.get("status") or "pending")
+            else:
+                dossiers_by_key[dec_id] = {
+                    "dossier_id": "",
+                    "decision_id": dec_id,
+                    "goal_id": str(clean_dec.get("title") or dec_id),
+                    "epic_id": str(clean_dec.get("epic") or ""),
+                    "scope_id": dec_scope or "public",
+                    "status": str(clean_dec.get("status") or "pending"),
+                    "decision_status": str(clean_dec.get("status") or "pending"),
+                    "status_reason": str(clean_dec.get("summary") or ""),
+                    "trigger_reason": "goal_reframing",
+                    "reframe_generation": 0,
+                    "max_reframe_generations": 2,
+                    "reframe_options": [
+                        {
+                            "id": str(opt.get("id") or f"opt_{idx + 1}"),
+                            "label": str(opt.get("label") or opt.get("title") or ""),
+                            "description": str(opt.get("description") or ""),
+                        }
+                        for idx, opt in enumerate((clean_dec.get("options") or ())[:3])
+                        if isinstance(opt, Mapping)
+                    ],
+                    "retried_as": [],
+                    "created_at": str(clean_dec.get("created_at") or clean_dec.get("updated_at") or ""),
+                }
+
+    # 5. Bandit arm summary (scope-partitioned & filtered by load_bandit_posteriors)
+    bandit_arms_out: list[dict[str, Any]] = []
+    bandit_contexts_cnt = 0
+    if adp_mod is not None and hasattr(adp_mod, "load_bandit_posteriors") and st_mod_adp is not None:
+        try:
+            b_viewer = eff_v
+            if excl_priv:
+                b_viewer = st_mod_adp.ViewerContext.public_only(viewer_id=eff_v.viewer_id)
+            b_doc = adp_mod.load_bandit_posteriors(repo_root, viewer=b_viewer)
+            b_ctxs = b_doc.get("contexts") if isinstance(b_doc.get("contexts"), Mapping) else {}
+            bandit_contexts_cnt = len(b_ctxs)
+            for ctx_k, arms_map in sorted(b_ctxs.items()):
+                if not isinstance(arms_map, Mapping):
+                    continue
+                ctx_scope = str(ctx_k).split("|", 1)[0]
+                if excl_priv and ctx_scope != scope_pub_adp:
+                    continue
+                for arm_k, a_rec in sorted(arms_map.items()):
+                    if not isinstance(a_rec, Mapping):
+                        continue
+                    alpha = float(a_rec.get("alpha") or 1.0)
+                    beta = float(a_rec.get("beta") or 1.0)
+                    denom = max(1e-9, alpha + beta)
+                    arm_parts = str(arm_k).split("::")
+                    strat_val = str(a_rec.get("strategy") or (arm_parts[0] if len(arm_parts) >= 1 else ""))
+                    prof_val = str(a_rec.get("model_profile") or (arm_parts[1] if len(arm_parts) >= 2 else ""))
+                    cer_val = str(a_rec.get("ceremony_level") or (arm_parts[2] if len(arm_parts) >= 3 else ""))
+                    bandit_arms_out.append(
+                        {
+                            "context_key": str(ctx_k),
+                            "scope_id": ctx_scope,
+                            "arm_key": str(arm_k),
+                            "strategy": strat_val,
+                            "model_profile": prof_val,
+                            "ceremony_level": cer_val,
+                            "alpha": round(alpha, 4),
+                            "beta": round(beta, 4),
+                            "posterior_mean": round(alpha / denom, 4),
+                            "pulls": int(a_rec.get("pulls") or 0),
+                        }
+                    )
+            bandit_arms_out.sort(key=lambda x: (-x["posterior_mean"], -x["pulls"], x["arm_key"]))
+        except Exception:  # noqa: BLE001
+            pass
+
+    dossiers_sorted = sorted(
+        dossiers_by_key.values(),
+        key=lambda d: (str(d.get("created_at") or ""), str(d.get("decision_id") or d.get("dossier_id") or "")),
+        reverse=True,
+    )
+
+    return {
+        "ok": True,
+        "adaptive_enabled": bool(adp_cfg.get("enabled", True)),
+        "ceremony": {
+            "configured_level": configured_ceremony,
+            "runtime_level": runtime_ceremony_level,
+            "short_label": runtime_short,
+            "arms_count": len(ceremony_arms),
+            "arms": ceremony_arms[:25],
+        },
+        "default_effort": default_effort,
+        "default_max_tokens_per_call": default_max_tokens,
+        "scale": scale_out,
+        "pods": {
+            "healthy": pods_healthy,
+            "checkpoint_interval_s": checkpoint_interval_s,
+            "max_agents_per_pod": max_agents_per_pod,
+            "count": len(pods_list),
+            "items": pods_list,
+        },
+        "impossibility_dossiers": dossiers_sorted[:50],
+        "bandit": {
+            "contexts_count": bandit_contexts_cnt,
+            "arms_count": len(bandit_arms_out),
+            "arms": bandit_arms_out[:25],
+        },
+        "writable": bool(ctx.writable),
+        "can_recover_pods": bool(ctx.writable and not excl_priv and eff_v.can_see("local_private")),
+        "visible_scopes": sorted(eff_v.visible),
+        "viewer_clearance_hash": eff_v.viewer_clearance_hash,
+    }
 
 
 def _apply_policy_wizard_prompt(
@@ -13780,6 +14419,34 @@ def _decode_item_cursor(cursor: str | None) -> tuple[str | None, str | None]:
 
 def _lazy_import_framework_module(name: str) -> Any | None:
     """Lazy-import an allowlisted sibling framework module without startup overhead."""
+    if name == "cns_adaptive":
+        try:
+            if __package__:
+                from . import cns_adaptive as _adp_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _adp_mod
+        except ImportError:
+            pass
+        try:
+            import cns_adaptive as _adp_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _adp_mod2
+        except ImportError:
+            return None
+    if name == "cns_scale":
+        try:
+            if __package__:
+                from . import cns_scale as _sc_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _sc_mod
+        except ImportError:
+            pass
+        try:
+            import cns_scale as _sc_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _sc_mod2
+        except ImportError:
+            return None
     if name == "cns_cortex":
         try:
             if __package__:
@@ -19734,6 +20401,11 @@ def create_live_server(
                                 gap_limit=gap_lim_q,
                                 config_path=ctx.config_path,
                             ),
+                            "percolation_summary": _collect_frontier_percolation_summary(
+                                ctx,
+                                viewer=req_viewer,
+                                fr_mod=fr_mod,
+                            ),
                         },
                     )
                 except fr_mod.InvalidLensIdError as exc:
@@ -20105,6 +20777,28 @@ def create_live_server(
                         "plan": plan_preview,
                         "action_policy_exists": policy_exists,
                     },
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+            if route_path == "/api/adaptive/status":
+                req_repo_adp = (qs.get("repo") or [""])[0].strip()
+                target_ctx_adp = ctx
+                if req_repo_adp and not repo_scoped:
+                    found_ctx_adp = repo_registry.get(req_repo_adp)
+                    if found_ctx_adp is None:
+                        self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo_adp}, head_only=head_only)
+                        return
+                    target_ctx_adp = found_ctx_adp
+                resolved_adp = self._resolve_request_viewer_or_400(target_ctx_adp, qs, head_only=head_only)
+                if resolved_adp is None:
+                    return
+                req_viewer_adp, _req_excl_adp = resolved_adp
+                payload_adp = _collect_adaptive_status_payload(target_ctx_adp, viewer=req_viewer_adp)
+                self._send_json(
+                    200,
+                    payload_adp,
                     head_only=head_only,
                     vary=_SCOPE_VARY_HEADERS,
                     cache_control="no-store",
@@ -21758,6 +22452,135 @@ def create_live_server(
                 )
                 return
 
+            if route_path == "/api/pods/recover":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "recover hyperscale pod")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs_pr = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_pr = self._resolve_request_viewer_or_400(ctx, qs_pr)
+                if resolved_pr is None:
+                    return
+                req_viewer_pr, req_excl_pr = resolved_pr
+                if req_excl_pr or not req_viewer_pr.can_see("local_private"):
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "privacy_denied",
+                            "message": "Pod recovery requires local owner clearance.",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                repo_cfg_pr = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root)
+                team_cfg_pr = cns_config.load_team_config(repo_cfg_pr)
+                local_ident_pr, actor_handle_pr = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                if team_cfg_pr.get("mode") == "multi_user" and str(local_ident_pr.get("role") or "").lower() != "leader":
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "leader_required",
+                            "message": f"Leader role required to trigger pod failover recovery (actor={actor_handle_pr}).",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                pods_mod = _lazy_import_framework_module("cns_pods")
+                if pods_mod is None or not hasattr(pods_mod, "pod_recover"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "pods_unavailable"},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                if bool(body.get("destructive_cleanup", False)):
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "deny_destructive_cleanup",
+                            "message": "Autonomous destructive cleanup of dead pod directories or mirrors is forbidden.",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                src_pod = str(body.get("pod_id") or "").strip()
+                dst_pod = str(body.get("to_pod") or "").strip()
+                if not src_pod or not dst_pod:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "missing_pod_ids",
+                            "message": "Both 'pod_id' (source pod) and 'to_pod' (target pod) are required.",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                carrier_p: Path | None = None
+                from_bundle_p: Path | None = None
+                try:
+                    raw_carrier = body.get("carrier_path")
+                    if raw_carrier is not None and str(raw_carrier).strip():
+                        if not isinstance(raw_carrier, str):
+                            raise ValueError("carrier_path must be a repo-relative string")
+                        carrier_p = pods_mod._resolve_confined_repo_subdir(
+                            ctx.repo_root, raw_carrier, label="carrier_path"
+                        )
+                    raw_bundle = body.get("from_bundle")
+                    if raw_bundle is not None and str(raw_bundle).strip():
+                        if not isinstance(raw_bundle, str):
+                            raise ValueError("from_bundle must be a repo-relative string")
+                        from_bundle_p = pods_mod._resolve_confined_repo_subdir(
+                            ctx.repo_root, raw_bundle, label="from_bundle"
+                        )
+                except ValueError as exc:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_pod_recover_path", "message": str(exc)},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                scope_arg = str(body.get("scope_id") or "public").strip() or "public"
+                apply_flag = bool(body.get("apply", False))
+                rec_res = pods_mod.pod_recover(
+                    ctx.repo_root,
+                    src_pod,
+                    to_pod=dst_pod,
+                    carrier_path=carrier_p,
+                    scope_id=scope_arg,
+                    from_bundle=from_bundle_p,
+                    expected_bundle_sha256=(
+                        str(body["expected_bundle_sha256"]).strip()
+                        if body.get("expected_bundle_sha256")
+                        else None
+                    ),
+                    apply=apply_flag,
+                    destructive_cleanup=False,
+                    viewer=req_viewer_pr,
+                )
+                if rec_res.get("applied"):
+                    ctx.invalidate_cache()
+                self._send_json(
+                    200 if rec_res.get("ok") else 400,
+                    rec_res,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+
             if route_path == "/api/check-updates":
                 if not ctx.writable:
                     self._send_readonly_error(ctx, "check for upstream updates")
@@ -22079,17 +22902,15 @@ def create_live_server(
                 body = self._read_json_body()
                 if body is None:
                     return
-                scope = str(body.get("scope") or "global").strip().lower()
-                if scope == "global":
-                    if _is_global_settings_blocked(ctx):
-                        self._send_json(
-                            403,
-                            {
-                                "error": "global_settings_blocked",
-                                "message": "Global ~/.cns/settings.json writes are blocked from joined or untrusted repository contexts; use scope='repo'.",
-                            },
-                        )
-                        return
+                raw_scope_val = body.get("scope")
+                explicit_scope = isinstance(raw_scope_val, str) and bool(raw_scope_val.strip())
+                scope = str(raw_scope_val).strip().lower() if explicit_scope else "global"
+
+                v214_updates, v214_err = _validate_v214_settings_body_sections(body)
+                if v214_err is not None:
+                    self._send_json(400, {"error": v214_err[0], "message": v214_err[1]})
+                    return
+
                 pf_in: dict[str, Any] | None = None
                 if "preflight" in body and body.get("preflight") is not None:
                     if not isinstance(body.get("preflight"), dict):
@@ -22176,20 +22997,37 @@ def create_live_server(
                     "worktrees",
                     "ambient",
                     "expected_sha256",
+                    *_V214_SETTINGS_SECTION_KEYS,
                 }
-                has_repo_cfg_updates = any(x is not None for x in (pf_in, finops_in, wt_in, amb_in))
-                if scope == "global" and has_repo_cfg_updates:
-                    self._send_json(
-                        400,
-                        {
-                            "error": "scope_mismatch",
-                            "message": "Repository settings (preflight, finops, worktrees, ambient) require scope='repo'.",
-                        },
-                    )
-                    return
-
+                has_repo_cfg_updates = bool(v214_updates) or any(x is not None for x in (pf_in, finops_in, wt_in, amb_in))
                 body_for_chat = {k: v for k, v in body.items() if k not in _repo_cfg_post_keys}
                 has_chat_updates = any(k not in ("scope",) for k in body_for_chat)
+
+                if not explicit_scope and has_repo_cfg_updates and not has_chat_updates:
+                    scope = "repo"
+
+                if scope == "global":
+                    if _is_global_settings_blocked(ctx):
+                        self._send_json(
+                            403,
+                            {
+                                "error": "global_settings_blocked",
+                                "message": "Global ~/.cns/settings.json writes are blocked from joined or untrusted repository contexts; use scope='repo'.",
+                            },
+                        )
+                        return
+                    if has_repo_cfg_updates:
+                        self._send_json(
+                            400,
+                            {
+                                "error": "scope_mismatch",
+                                "message": (
+                                    "Repository settings (preflight, finops, worktrees, ambient, adaptive, pods, "
+                                    "scale, merge_train, cortex, percolation, replica) require scope='repo'."
+                                ),
+                            },
+                        )
+                        return
 
                 # Enforce multi_user leader RBAC before any repo config writes.
                 if has_repo_cfg_updates:
@@ -22278,6 +23116,33 @@ def create_live_server(
                                 self._send_json(400, {"error": "invalid_ambient_settings", "message": "; ".join(amb_merge_errs)})
                                 return
                             cur_cfg["ambient"] = merged_amb
+                        if v214_updates:
+                            section_validators = {
+                                "adaptive": cns_config.validate_adaptive_config,
+                                "pods": cns_config.validate_pods_config,
+                                "pod_failover": cns_config.validate_pod_failover_config,
+                                "pod_checkpoint": cns_config.validate_pod_failover_config,
+                                "scale": cns_config.validate_scale_config,
+                                "merge_train": cns_config.validate_merge_train_config,
+                                "cortex": cns_config.validate_cortex_config,
+                                "cortex_sync": cns_config.validate_cortex_sync_config,
+                                "percolation": cns_config.validate_percolation_config,
+                                "replica": cns_config.validate_replica_config,
+                            }
+                            for sec_key, sec_patch in v214_updates.items():
+                                prev_sec = cur_cfg.get(sec_key) if isinstance(cur_cfg.get(sec_key), dict) else {}
+                                merged_sec = _deep_merge_config_dict(prev_sec, sec_patch)
+                                sec_errs = section_validators[sec_key]({sec_key: merged_sec})
+                                if sec_errs:
+                                    self._send_json(
+                                        400,
+                                        {
+                                            "error": f"invalid_{sec_key}_settings",
+                                            "message": "; ".join(sec_errs),
+                                        },
+                                    )
+                                    return
+                                cur_cfg[sec_key] = merged_sec
                         cns_config._atomic_write_yaml_mapping(cfg_p, cur_cfg)
                         cns_config._CONFIG = None
                         cns_config._REPO_CONFIG_CACHE.clear()
@@ -22336,10 +23201,11 @@ def create_live_server(
                             if mpath.exists() or mpath.parent.exists():
                                 router_mod._write_json_0600(mpath, {})
                     else:
+                        norm_models_body = _normalize_models_effort_payload(body)
                         router_mod.save_models_config(
                             ctx.repo_root,
-                            body,
-                            merge=bool(body.get("merge", True)),
+                            norm_models_body,
+                            merge=bool(norm_models_body.get("merge", True)),
                         )
                     payload = _collect_models_config_payload(ctx)
                 except router_mod.LlmRouterError as exc:
@@ -26189,12 +27055,88 @@ def create_live_server(
                 if not fact_id:
                     self._send_json(400, {"ok": False, "error": "missing_fact_id"}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                     return
+                raw_overturn_rank = body.get("overturn_rank")
+                if isinstance(raw_overturn_rank, bool):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_request", "message": "overturn_rank cannot be a boolean"},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                if raw_overturn_rank is not None and not isinstance(raw_overturn_rank, (int, str)):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_request", "message": "overturn_rank must be an integer or rank name"},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                overturn_rank_arg: int | str | None = (
+                    raw_overturn_rank.strip() or None
+                    if isinstance(raw_overturn_rank, str)
+                    else raw_overturn_rank
+                )
+                raw_vr_sha = body.get("verify_receipt_sha")
+                if raw_vr_sha is not None and not isinstance(raw_vr_sha, str):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_request", "message": "verify_receipt_sha must be a string"},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                vr_sha_arg = str(raw_vr_sha or "").strip()
+                raw_vr_path = body.get("verify_receipt_path")
+                if raw_vr_path is not None and not isinstance(raw_vr_path, str):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_request", "message": "verify_receipt_path must be a string"},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                vr_path_arg = raw_vr_path.strip() or None if isinstance(raw_vr_path, str) else None
+                raw_rt_rcpt = body.get("roundtrip_receipt")
+                if raw_rt_rcpt is not None and not isinstance(raw_rt_rcpt, (dict, str)):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_request", "message": "roundtrip_receipt must be an object or string"},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                rt_rcpt_arg = (raw_rt_rcpt.strip() or None) if isinstance(raw_rt_rcpt, str) else raw_rt_rcpt
+                raw_indep = body.get("independent_models")
+                indep_models_arg: list[str] | None = None
+                if raw_indep is not None:
+                    if isinstance(raw_indep, str):
+                        indep_models_arg = [m.strip() for m in raw_indep.split(",") if m.strip()]
+                    elif isinstance(raw_indep, (list, tuple)) and all(isinstance(m, str) for m in raw_indep):
+                        indep_models_arg = [m.strip() for m in raw_indep if m.strip()]
+                    else:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "error": "invalid_request",
+                                "message": "independent_models must be a list of model strings",
+                            },
+                            vary=_SCOPE_VARY_HEADERS,
+                            cache_control="no-store",
+                        )
+                        return
                 try:
                     ci_res = cortex_mod.invalidate_dead_end(
                         ctx.repo_root,
                         fact_id,
                         actor=actor_handle_ci,
                         reason=str(body.get("reason") or ""),
+                        overturn_rank=overturn_rank_arg,
+                        verify_receipt_sha=vr_sha_arg,
+                        verify_receipt_path=vr_path_arg,
+                        roundtrip_receipt=rt_rcpt_arg,
+                        independent_models=indep_models_arg,
                         viewer=req_viewer_ci,
                     )
                 except PermissionError as exc:

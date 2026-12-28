@@ -571,6 +571,13 @@
     frontierLoading: false,
     frontierError: "",
     frontierProbed: false,
+    adaptiveStatusData: null,
+    adaptiveStatusLoading: false,
+    adaptiveStatusRepo: null,
+    adaptiveRecoverFrom: "",
+    adaptiveRecoverTo: "",
+    adaptiveRecoverRunning: false,
+    adaptiveRecoverResult: null,
     missionActiveLens: null,
     missionLensCache: {},
     doctorNoticeData: null,
@@ -7483,6 +7490,185 @@
       });
   }
 
+  function extractPercolationBadges(item, frontierData) {
+    const out = [];
+    const pushUnique = (code) => {
+      if (code && !out.includes(code)) out.push(code);
+    };
+    if (!item || typeof item !== "object") return out;
+
+    if (Array.isArray(item.badges)) {
+      item.badges.forEach((b) => {
+        const up = String(b || "").trim().toUpperCase();
+        if (["CONTESTED", "SUSPECT_HOLD", "STALE_CONTRACT", "FALSIFIED"].includes(up)) pushUnique(up);
+      });
+    }
+
+    const ftype = String(item.fact_type || "").trim().toUpperCase();
+    const evCode = String(item.eviction_code || "").trim().toUpperCase();
+    const hzType = String(item.hazard_type || "").trim().toUpperCase();
+    const pStatus = String(item.percolation_status || item.status || "").trim().toUpperCase();
+    const diagText = String(item.diagnostic || item.reason || item.error_signature || "").toUpperCase();
+
+    if (ftype === "FALSIFIED" || hzType === "FALSIFIED" || evCode === "FALSIFIED" || pStatus === "FALSIFIED" || item.falsified === true) {
+      pushUnique("FALSIFIED");
+    }
+    if (evCode === "STALE_CONTRACT" || pStatus === "STALE_CONTRACT" || item.stale_contract === true || diagText.includes("STALE_CONTRACT")) {
+      pushUnique("STALE_CONTRACT");
+    }
+    if (pStatus === "SUSPECT_HOLD" || item.suspect_hold === true) {
+      pushUnique("SUSPECT_HOLD");
+    }
+    if (pStatus === "CONTESTED" || item.contested === true) {
+      pushUnique("CONTESTED");
+    }
+
+    const meta = item.meta && typeof item.meta === "object" ? item.meta : null;
+    if (meta) {
+      if (meta.falsified === true) pushUnique("FALSIFIED");
+      if (meta.stale_contract === true) pushUnique("STALE_CONTRACT");
+      if (meta.suspect_hold === true) pushUnique("SUSPECT_HOLD");
+      if (meta.contested === true) pushUnique("CONTESTED");
+      const mp = meta.percolation && typeof meta.percolation === "object" ? meta.percolation : null;
+      if (mp) {
+        if (mp.falsified === true || String(mp.status || "").toUpperCase() === "FALSIFIED") pushUnique("FALSIFIED");
+        if (mp.stale_contract === true || String(mp.eviction_code || "").toUpperCase() === "STALE_CONTRACT") pushUnique("STALE_CONTRACT");
+        if (mp.suspect_hold === true || String(mp.status || "").toUpperCase() === "SUSPECT_HOLD") pushUnique("SUSPECT_HOLD");
+        if (mp.contested === true || String(mp.status || "").toUpperCase() === "CONTESTED") pushUnique("CONTESTED");
+      }
+    }
+
+    const fd = frontierData && typeof frontierData === "object" ? frontierData : state.frontierData;
+    const pSum = fd && fd.percolation_summary && Array.isArray(fd.percolation_summary.nodes)
+      ? fd.percolation_summary.nodes
+      : [];
+    if (pSum.length) {
+      const candidateIds = [
+        item.node_id,
+        item.target_key,
+        item.lease_key,
+        item.record_key,
+        item.symbol,
+        item.card_id,
+        item.branch,
+      ]
+        .map((v) => String(v || "").trim())
+        .filter(Boolean);
+      if (candidateIds.length) {
+        pSum.forEach((pn) => {
+          const pnId = String((pn && pn.node_id) || "").trim();
+          if (!pnId) return;
+          const matched = candidateIds.some((cid) => cid === pnId || cid.endsWith(`:${pnId}`) || pnId.endsWith(`:${cid}`));
+          if (matched && Array.isArray(pn.badges)) {
+            pn.badges.forEach((b) => {
+              const up = String(b || "").trim().toUpperCase();
+              if (["CONTESTED", "SUSPECT_HOLD", "STALE_CONTRACT", "FALSIFIED"].includes(up)) pushUnique(up);
+            });
+          }
+        });
+      }
+    }
+    return out;
+  }
+
+  function getPercolationBadgeMeta(code) {
+    const up = String(code || "").trim().toUpperCase();
+    if (up === "FALSIFIED") {
+      return {
+        code: "FALSIFIED",
+        cls: "percolation-badge is-falsified",
+        label: t("percolation.badge_falsified"),
+        tip: t("percolation.badge_falsified_tip"),
+      };
+    }
+    if (up === "STALE_CONTRACT") {
+      return {
+        code: "STALE_CONTRACT",
+        cls: "percolation-badge is-stale-contract",
+        label: t("percolation.badge_stale_contract"),
+        tip: t("percolation.badge_stale_contract_tip"),
+      };
+    }
+    if (up === "SUSPECT_HOLD") {
+      return {
+        code: "SUSPECT_HOLD",
+        cls: "percolation-badge is-suspect-hold",
+        label: t("percolation.badge_suspect_hold"),
+        tip: t("percolation.badge_suspect_hold_tip"),
+      };
+    }
+    return {
+      code: "CONTESTED",
+      cls: "percolation-badge is-contested",
+      label: t("percolation.badge_contested"),
+      tip: t("percolation.badge_contested_tip"),
+    };
+  }
+
+  function renderPercolationBadges(containerEl, item, frontierData) {
+    if (!containerEl || !_HAS_DOCUMENT) return 0;
+    const codes = extractPercolationBadges(item, frontierData);
+    codes.forEach((code) => {
+      const bm = getPercolationBadgeMeta(code);
+      const pill = makePrivacyEl("span", bm.cls, bm.label);
+      pill.dataset.percolationBadge = bm.code;
+      pill.title = bm.tip;
+      containerEl.appendChild(pill);
+    });
+    return codes.length;
+  }
+
+  function renderFrontierPercolationStrip(hostEl, rawItems, frontierData) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    const items = Array.isArray(rawItems) ? rawItems : [];
+    const alerted = [];
+    const seenIds = new Set();
+    items.forEach((it) => {
+      if (!it || typeof it !== "object") return;
+      const codes = extractPercolationBadges(it, frontierData);
+      if (!codes.length) return;
+      const nid = String(it.node_id || it.target_key || it.branch || it.title || "").trim();
+      if (!nid || seenIds.has(nid)) return;
+      seenIds.add(nid);
+      alerted.push({ id: nid, title: String(it.title || nid), codes });
+    });
+    if (!alerted.length) return;
+
+    const strip = makePrivacyEl("div", "percolation-strip");
+    strip.dataset.percolationStrip = "true";
+    const head = makePrivacyEl("div", "percolation-strip-head");
+    head.appendChild(makePrivacyEl("strong", "", t("percolation.strip_title")));
+    const countsWrap = makePrivacyEl("div", "adaptive-badges-row");
+    ["FALSIFIED", "STALE_CONTRACT", "SUSPECT_HOLD", "CONTESTED"].forEach((code) => {
+      const cnt = alerted.filter((a) => a.codes.includes(code)).length;
+      if (cnt > 0) {
+        const bm = getPercolationBadgeMeta(code);
+        const cBadge = makePrivacyEl("span", bm.cls, `${bm.label} (${formatLocalizedNumber(cnt)})`);
+        cBadge.title = bm.tip;
+        countsWrap.appendChild(cBadge);
+      }
+    });
+    head.appendChild(countsWrap);
+    strip.appendChild(head);
+
+    const list = makePrivacyEl("div", "percolation-nodes-list");
+    alerted.slice(0, 20).forEach((entry) => {
+      const chip = makePrivacyEl("div", "percolation-node-chip");
+      const idEl = setPrivacyLtrAttrs(makePrivacyEl("code", "pill-mono adaptive-ltr-chip", entry.id));
+      chip.appendChild(idEl);
+      entry.codes.forEach((code) => {
+        const bm = getPercolationBadgeMeta(code);
+        const bEl = makePrivacyEl("span", bm.cls, bm.label);
+        bEl.dataset.percolationBadge = bm.code;
+        bEl.title = bm.tip;
+        chip.appendChild(bEl);
+      });
+      list.appendChild(chip);
+    });
+    strip.appendChild(list);
+    hostEl.appendChild(strip);
+  }
+
   function _renderBuiltinLensDeclarative(host, lensId) {
     const widget = _HAS_WINDOW && window.CnsLensWidget ? window.CnsLensWidget : null;
     if (!widget || !RUNTIME || !RUNTIME.lens_api) return;
@@ -7490,6 +7676,9 @@
     const renderPayload = (payload) => {
       _clearEl(host);
       const nodes = Array.isArray(payload.nodes) ? payload.nodes : [];
+      renderFrontierPercolationStrip(host, nodes, state.frontierData);
+      const widgetHost = document.createElement("div");
+      host.appendChild(widgetHost);
       const depthMap = new Map();
       for (const n of nodes) {
         const d = Math.max(0, Math.floor(Number(n.depth || 0)));
@@ -7499,11 +7688,18 @@
         if (Object.prototype.hasOwnProperty.call(bin, st)) bin[st] += 1;
       }
       const bins = Array.from(depthMap.values()).sort((a, b) => a.depth - b.depth);
+      const decoratedNodes = nodes.map((n) => {
+        const codes = extractPercolationBadges(n, state.frontierData);
+        if (!codes.length) return n;
+        const badgePrefix = codes.map((c) => `[${getPercolationBadgeMeta(c).label}]`).join(" ");
+        const baseTitle = String(n.title || n.node_id || "");
+        return { ...n, title: baseTitle.startsWith("[") ? baseTitle : `${badgePrefix} ${baseTitle}` };
+      });
       const blocks = [];
       if (bins.length) blocks.push({ type: "depth_histogram", bins, title: t("mission.depth_title") });
-      if (nodes.length) blocks.push({ type: "solution_tree", nodes, edges: Array.isArray(payload.edges) ? payload.edges : [], title: t("mission.tree_title") });
+      if (decoratedNodes.length) blocks.push({ type: "solution_tree", nodes: decoratedNodes, edges: Array.isArray(payload.edges) ? payload.edges : [], title: t("mission.tree_title") });
       blocks.push({ type: "gap_ledger", gaps: Array.isArray(payload.gap_ledger) ? payload.gap_ledger : [] });
-      widget.renderDeclarativeLens(host, { title: lensId, blocks }, {
+      widget.renderDeclarativeLens(widgetHost, { title: lensId, blocks }, {
         dir: document.documentElement.dir || "ltr",
         labels: _missionWidgetLabels(),
         writable: Boolean(RUNTIME && RUNTIME.writable),
@@ -7577,6 +7773,12 @@
       loadDiv.className = "mission-subtitle";
       loadDiv.textContent = t("mission.loading");
       stripHost.appendChild(loadDiv);
+    }
+    if (state.frontierData) {
+      const percNodes = (state.frontierData.percolation_summary && Array.isArray(state.frontierData.percolation_summary.nodes))
+        ? state.frontierData.percolation_summary.nodes
+        : [];
+      renderFrontierPercolationStrip(stripHost, percNodes, state.frontierData);
     }
     wrap.appendChild(stripHost);
 
@@ -30026,24 +30228,61 @@ cns board search "SummaryRecord"</code></pre>
       ok: true,
       source: s.source || "default",
       active_preset: "local_only",
+      default_effort: "",
+      default_max_tokens_per_call: 65536,
       allow_fallback_cost_escalation: false,
       profiles,
       surfaces,
-      caps: { max_usd_per_day: null, max_usd_per_card: null, max_tokens_per_call: 16384 },
+      capabilities: {},
+      caps: { max_usd_per_day: null, max_usd_per_card: null, max_tokens_per_call: 65536 },
       providers: (s && Array.isArray(s.providers)) ? s.providers : [],
       env_presence: (s && typeof s.env_presence === "object" && s.env_presence) ? s.env_presence : {},
       global_scope_allowed: true,
     };
   }
 
+  const MODEL_CAPABILITY_TRAIT_KEYS = [
+    "supports_effort",
+    "supports_thinking_budget",
+    "supports_thinking_level",
+    "effort_wire_format",
+    "wire_format",
+    "max_tokens_param",
+    "max_tokens_field",
+    "supports_temperature",
+    "supports_json_mode",
+    "effort_levels",
+    "effort_map",
+    "thinking_budget",
+    "max_thinking_tokens",
+    "min_thinking_budget",
+    "thinking_budget_ratios",
+    "default_ceremony_hint",
+    "context_limit",
+    "max_output_tokens",
+    "min_response_tokens",
+    "omit_max_tokens_by_default",
+  ];
+
+  function getModelsEffortLabel(val) {
+    const clean = String(val || "").trim().toLowerCase();
+    if (clean === "low") return t("settings.models_effort_low");
+    if (clean === "medium") return t("settings.models_effort_medium");
+    if (clean === "high") return t("settings.models_effort_high");
+    if (clean === "max") return t("settings.models_effort_max");
+    if (clean === "none") return t("settings.models_effort_none");
+    return t("settings.models_effort_inherit");
+  }
+
   function buildModelsDraftFromData(data) {
     const src = data && typeof data === "object" ? data : resolveModelsFallbackFromSettings();
+    const defaultMaxTok = Number(src.default_max_tokens_per_call) > 0 ? Number(src.default_max_tokens_per_call) : 65536;
     const rawProfiles = (src.profiles && typeof src.profiles === "object") ? src.profiles : {};
     const profiles = {};
     Object.keys(rawProfiles).forEach((pname) => {
       const p = rawProfiles[pname];
       if (!p || typeof p !== "object") return;
-      profiles[pname] = {
+      const entry = {
         name: String(p.name || pname),
         provider: String(p.provider || "local"),
         model: String(p.model || "cns-local"),
@@ -30052,6 +30291,7 @@ cns board search "SummaryRecord"</code></pre>
         requires_key: Boolean(p.requires_key),
         api_key_present: Boolean(p.api_key_present),
         cost_tier: String(p.cost_tier || "zero"),
+        effort: String(p.effort || "").trim().toLowerCase(),
         allow_card_override: p.allow_card_override !== false,
         data_collection: String(p.data_collection || ""),
         enabled: p.enabled !== false,
@@ -30059,6 +30299,18 @@ cns board search "SummaryRecord"</code></pre>
         circuit_closed: p.circuit_closed !== false,
         circuit_retry_after_seconds: Number(p.circuit_retry_after_seconds || 0),
       };
+      if (p.timeout_seconds != null && Number.isFinite(Number(p.timeout_seconds))) {
+        entry.timeout_seconds = Number(p.timeout_seconds);
+      }
+      if (p.max_tokens != null && Number.isFinite(Number(p.max_tokens))) {
+        entry.max_tokens = Number(p.max_tokens);
+      }
+      MODEL_CAPABILITY_TRAIT_KEYS.forEach((tk) => {
+        if (Object.prototype.hasOwnProperty.call(p, tk) && p[tk] !== undefined) {
+          entry[tk] = JSON.parse(JSON.stringify(p[tk]));
+        }
+      });
+      profiles[pname] = entry;
     });
     if (!profiles.local_default) {
       profiles.local_default = resolveModelsFallbackFromSettings().profiles.local_default;
@@ -30074,15 +30326,21 @@ cns board search "SummaryRecord"</code></pre>
       surfaces[sname] = { profile: profRef, fallbacks: fbs };
     });
     const rawCaps = (src.caps && typeof src.caps === "object") ? src.caps : {};
+    const rawCapabilities = (src.capabilities && typeof src.capabilities === "object")
+      ? JSON.parse(JSON.stringify(src.capabilities))
+      : {};
     return {
       active_preset: String(src.active_preset || "local_only"),
+      default_effort: String(src.default_effort || "").trim().toLowerCase(),
+      default_max_tokens_per_call: defaultMaxTok,
       allow_fallback_cost_escalation: Boolean(src.allow_fallback_cost_escalation),
       profiles,
       surfaces,
+      capabilities: rawCapabilities,
       caps: {
         max_usd_per_day: rawCaps.max_usd_per_day != null && rawCaps.max_usd_per_day !== "" ? Number(rawCaps.max_usd_per_day) : null,
         max_usd_per_card: rawCaps.max_usd_per_card != null && rawCaps.max_usd_per_card !== "" ? Number(rawCaps.max_usd_per_card) : null,
-        max_tokens_per_call: Number(rawCaps.max_tokens_per_call || 16384),
+        max_tokens_per_call: Number(rawCaps.max_tokens_per_call || defaultMaxTok),
       },
       scope: "repo",
     };
@@ -30404,6 +30662,24 @@ cns board search "SummaryRecord"</code></pre>
       tierLbl.appendChild(tierSel);
       grid.appendChild(tierLbl);
 
+      // Reasoning Effort
+      const effLbl = makePrivacyEl("label", "models-ctl", t("settings.models_effort_label"));
+      const effSel = makePrivacyEl("select");
+      effSel.dataset.profileEffort = pname;
+      effSel.disabled = !canWrite || pname === "local_default";
+      ["", "none", "low", "medium", "high", "max"].forEach((effVal) => {
+        const opt = makePrivacyEl("option", "", getModelsEffortLabel(effVal));
+        opt.value = effVal;
+        const curEff = String(prof.effort || "").trim().toLowerCase();
+        if (effVal === curEff) opt.selected = true;
+        effSel.appendChild(opt);
+      });
+      effSel.addEventListener("change", () => {
+        prof.effort = effSel.value === "none" ? "" : effSel.value;
+      });
+      effLbl.appendChild(effSel);
+      grid.appendChild(effLbl);
+
       // Env Key
       const envLbl = makePrivacyEl("label", "models-ctl", t("settings.api_key_env_label"));
       const envIn = setPrivacyLtrAttrs(makePrivacyEl("input"));
@@ -30702,20 +30978,40 @@ cns board search "SummaryRecord"</code></pre>
     cCapLbl.appendChild(cCapIn);
     capsGrid.appendChild(cCapLbl);
 
+    const defaultMaxTokCap = Number(draft.default_max_tokens_per_call || data.default_max_tokens_per_call) > 0
+      ? Number(draft.default_max_tokens_per_call || data.default_max_tokens_per_call)
+      : 65536;
     const mTokLbl = makePrivacyEl("label", "models-ctl", t("settings.models_max_tokens_label"));
     const mTokIn = setPrivacyLtrAttrs(makePrivacyEl("input"));
     mTokIn.type = "number";
     mTokIn.id = "modelsAdvMaxTokens";
     mTokIn.min = "256";
     mTokIn.step = "256";
-    mTokIn.value = String(draft.caps.max_tokens_per_call || 16384);
+    mTokIn.value = String(draft.caps.max_tokens_per_call || defaultMaxTokCap);
     mTokIn.disabled = !canWrite;
     mTokIn.addEventListener("input", () => {
       const n = parseInt(mTokIn.value, 10);
-      draft.caps.max_tokens_per_call = Number.isFinite(n) && n > 0 ? n : 16384;
+      draft.caps.max_tokens_per_call = Number.isFinite(n) && n > 0 ? n : defaultMaxTokCap;
     });
     mTokLbl.appendChild(mTokIn);
     capsGrid.appendChild(mTokLbl);
+
+    const defEffLbl = makePrivacyEl("label", "models-ctl", t("settings.models_default_effort_label"));
+    const defEffSel = makePrivacyEl("select");
+    defEffSel.id = "modelsAdvDefaultEffort";
+    defEffSel.disabled = !canWrite;
+    ["none", "low", "medium", "high", "max"].forEach((effVal) => {
+      const opt = makePrivacyEl("option", "", getModelsEffortLabel(effVal));
+      opt.value = effVal === "none" ? "" : effVal;
+      const curDefEff = String(draft.default_effort || "").trim().toLowerCase();
+      if ((effVal === "none" && !curDefEff) || effVal === curDefEff) opt.selected = true;
+      defEffSel.appendChild(opt);
+    });
+    defEffSel.addEventListener("change", () => {
+      draft.default_effort = defEffSel.value;
+    });
+    defEffLbl.appendChild(defEffSel);
+    capsGrid.appendChild(defEffLbl);
 
     const scopeLbl = makePrivacyEl("label", "models-ctl", t("settings.save_scope_label"));
     const scopeSel = makePrivacyEl("select");
@@ -30750,26 +31046,44 @@ cns board search "SummaryRecord"</code></pre>
       const cleanProfiles = {};
       Object.keys(draft.profiles).forEach((pn) => {
         const p = draft.profiles[pn];
-        cleanProfiles[pn] = {
+        const cleanProf = {
           provider: p.provider,
           model: p.model,
           base_url: p.base_url,
           api_key_env: p.api_key_env,
           cost_tier: p.cost_tier,
+          effort: p.effort === "none" ? "" : String(p.effort || ""),
           allow_card_override: Boolean(p.allow_card_override),
           data_collection: p.data_collection || "",
           enabled: p.enabled !== false,
         };
+        if (p.timeout_seconds != null && Number.isFinite(Number(p.timeout_seconds))) {
+          cleanProf.timeout_seconds = Number(p.timeout_seconds);
+        }
+        if (p.max_tokens != null && Number.isFinite(Number(p.max_tokens))) {
+          cleanProf.max_tokens = Number(p.max_tokens);
+        }
+        MODEL_CAPABILITY_TRAIT_KEYS.forEach((tk) => {
+          if (Object.prototype.hasOwnProperty.call(p, tk) && p[tk] !== undefined) {
+            cleanProf[tk] = p[tk];
+          }
+        });
+        cleanProfiles[pn] = cleanProf;
       });
-      const res = await saveModelsConfigRequest({
+      const savePayload = {
         merge: false,
         scope: (draft.scope === "global" && globalAllowed) ? "global" : "repo",
         active_preset: draft.active_preset || "custom",
+        default_effort: draft.default_effort === "none" ? "" : String(draft.default_effort || ""),
         allow_fallback_cost_escalation: Boolean(draft.allow_fallback_cost_escalation),
         profiles: cleanProfiles,
         surfaces: draft.surfaces,
         caps: draft.caps,
-      });
+      };
+      if (draft.capabilities && typeof draft.capabilities === "object" && Object.keys(draft.capabilities).length > 0) {
+        savePayload.capabilities = draft.capabilities;
+      }
+      const res = await saveModelsConfigRequest(savePayload);
       if (res) {
         showToast(t("settings.models_adv_saved_toast", { preset: res.active_preset || "custom" }), "ok");
         renderModelsAdvancedSection(hostEl);
@@ -32363,6 +32677,521 @@ cns board search "SummaryRecord"</code></pre>
     hostEl.appendChild(card);
   }
 
+  // --- Settings: Adaptive Orchestration, Ceremony & Pod Recovery ---
+  function getAdaptiveStatusEndpoint() {
+    if (RUNTIME && typeof RUNTIME.adaptive_status_api === "string" && RUNTIME.adaptive_status_api) {
+      return RUNTIME.adaptive_status_api;
+    }
+    return `${getPrivacyApiPrefix()}/adaptive/status`;
+  }
+
+  function getPodsRecoverEndpoint() {
+    if (RUNTIME && typeof RUNTIME.pods_recover_api === "string" && RUNTIME.pods_recover_api) {
+      return RUNTIME.pods_recover_api;
+    }
+    return `${getPrivacyApiPrefix()}/pods/recover`;
+  }
+
+  function normalizeUiCeremonyOption(raw) {
+    const clean = String(raw == null ? "auto" : raw).trim().toLowerCase();
+    if (clean === "0" || clean === "c0" || clean === "c0_frontier_primitives") return "c0";
+    if (clean === "1" || clean === "c1" || clean === "c1_guided_dag") return "c1";
+    if (clean === "2" || clean === "c2" || clean === "c2_structured_scaffold") return "c2";
+    return "auto";
+  }
+
+  async function fetchAdaptiveStatus(opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    if (!isLivePrivacyApiAvailable()) {
+      state.adaptiveStatusData = null;
+      return null;
+    }
+    state.adaptiveStatusLoading = true;
+    try {
+      const res = await fetch(getAdaptiveStatusEndpoint(), { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      state.adaptiveStatusData = data && typeof data === "object" ? data : null;
+      state.adaptiveStatusRepo = getActiveRepoId();
+    } catch (_err) {
+      if (!options.silent) {
+        showToast(t("settings.server_unreachable"), "warn");
+      }
+    } finally {
+      state.adaptiveStatusLoading = false;
+    }
+    const host = _HAS_DOCUMENT ? document.getElementById("settingsAdaptiveOrchestrationMount") : null;
+    if (host) renderAdaptiveOrchestrationSection(host);
+    return state.adaptiveStatusData;
+  }
+
+  async function saveAdaptiveSettingsRequest(ceremonyVal, defaultEffortVal, maxAgentsPerPodVal, checkpointIntervalVal, statusEl, saveBtn) {
+    if (!RUNTIME || !RUNTIME.writable || !RUNTIME.settings_api || RUNTIME.untrusted_forced_readonly) {
+      return;
+    }
+    if (saveBtn) saveBtn.disabled = true;
+    setPrivacyStatusMsg(statusEl, t("settings.adaptive_saving"), "");
+    try {
+      const payload = {
+        scope: "repo",
+        adaptive: {
+          ceremony: {
+            level: normalizeUiCeremonyOption(ceremonyVal),
+          },
+        },
+        pods: {
+          max_agents_per_pod: Math.max(1, parseInt(String(maxAgentsPerPodVal || "200"), 10) || 200),
+          checkpoint_interval_s: Math.max(0.5, Number(checkpointIntervalVal) || 30),
+        },
+      };
+      if (state.chatSettings && typeof state.chatSettings.repo_config_sha256 === "string" && state.chatSettings.repo_config_sha256) {
+        payload.expected_sha256 = state.chatSettings.repo_config_sha256;
+      }
+      const { res, data } = await apiPostJson(RUNTIME.settings_api, payload);
+      if (res.status === 409) {
+        showToast((data && data.message) || t("settings.adaptive_save_failed"), "warn");
+        await openSettingsModal({ preserveOpen: true });
+        return;
+      }
+      if (!res.ok || !data || data.ok === false) {
+        const msg = (data && (data.message || data.error)) || t("settings.adaptive_save_failed");
+        setPrivacyStatusMsg(statusEl, msg, "error");
+        showToast(msg, "error");
+        return;
+      }
+      if (data.settings) {
+        state.chatSettings = data.settings;
+      }
+      if (RUNTIME.models_config_api) {
+        const normEff = defaultEffortVal === "none" ? "" : String(defaultEffortVal || "").trim().toLowerCase();
+        await saveModelsConfigRequest({
+          merge: true,
+          scope: "repo",
+          default_effort: normEff,
+        });
+      }
+      broadcastSyncEvent("data-mutated", { url: RUNTIME.settings_api });
+      await fetchAdaptiveStatus({ silent: true });
+      setPrivacyStatusMsg(statusEl, t("settings.adaptive_saved_ok"), "ok");
+      showToast(t("settings.adaptive_saved_ok"), "ok");
+    } catch (_err) {
+      setPrivacyStatusMsg(statusEl, t("settings.adaptive_save_failed"), "error");
+      showToast(t("settings.adaptive_save_failed"), "error");
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  async function runPodRecoverRequest(fromPod, toPod, applyFlag, statusEl) {
+    if (!RUNTIME || !RUNTIME.writable || RUNTIME.untrusted_forced_readonly) return;
+    const src = String(fromPod || "").trim();
+    const dst = String(toPod || "").trim();
+    if (!src || !dst) {
+      setPrivacyStatusMsg(statusEl, t("settings.adaptive_recover_missing_pods"), "error");
+      showToast(t("settings.adaptive_recover_missing_pods"), "warn");
+      return;
+    }
+    state.adaptiveRecoverRunning = true;
+    setPrivacyStatusMsg(statusEl, t("settings.adaptive_recover_running"), "");
+    try {
+      const { res, data } = await apiPostJson(getPodsRecoverEndpoint(), {
+        pod_id: src,
+        to_pod: dst,
+        apply: Boolean(applyFlag),
+      });
+      state.adaptiveRecoverResult = data || null;
+      if (!res.ok || !data || data.ok === false) {
+        const errTxt = String((data && (data.message || data.decision || data.error)) || `HTTP ${res.status}`);
+        const msg = t("settings.adaptive_recover_failed", { error: errTxt });
+        setPrivacyStatusMsg(statusEl, msg, "error");
+        showToast(msg, "error");
+        return;
+      }
+      const decisionCode = String(data.decision || "allow_pod_failover");
+      const okMsg = applyFlag
+        ? t("settings.adaptive_recover_applied_ok", { from: src, to: dst, decision: decisionCode })
+        : t("settings.adaptive_recover_dry_ok", { from: src, to: dst, decision: decisionCode });
+      setPrivacyStatusMsg(statusEl, okMsg, "ok");
+      showToast(okMsg, "ok");
+      if (applyFlag) {
+        broadcastSyncEvent("data-mutated", { url: getPodsRecoverEndpoint() });
+        await fetchAdaptiveStatus({ silent: true });
+      }
+    } catch (_err) {
+      const msg = t("settings.adaptive_recover_failed", { error: t("settings.server_unreachable") });
+      setPrivacyStatusMsg(statusEl, msg, "error");
+      showToast(msg, "error");
+    } finally {
+      state.adaptiveRecoverRunning = false;
+    }
+  }
+
+  function renderAdaptiveOrchestrationSection(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    clearDomNode(hostEl);
+
+    const canSave = Boolean(RUNTIME && RUNTIME.writable && RUNTIME.settings_api && !RUNTIME.untrusted_forced_readonly);
+    const s = state.chatSettings && typeof state.chatSettings === "object" ? state.chatSettings : {};
+    const adpCfg = s.adaptive && typeof s.adaptive === "object" ? s.adaptive : {};
+    const cerCfg = adpCfg.ceremony && typeof adpCfg.ceremony === "object" ? adpCfg.ceremony : {};
+    const podsCfg = s.pods && typeof s.pods === "object" ? s.pods : {};
+    const adpStat = state.adaptiveStatusData && typeof state.adaptiveStatusData === "object" ? state.adaptiveStatusData : null;
+
+    const configuredCeremony = normalizeUiCeremonyOption(
+      (adpStat && adpStat.ceremony && adpStat.ceremony.configured_level) || cerCfg.level || "auto"
+    );
+    const runtimeCeremonyShort = String(
+      (adpStat && adpStat.ceremony && adpStat.ceremony.short_label)
+      || (configuredCeremony === "auto" ? "C0" : configuredCeremony.toUpperCase())
+    );
+    const scaleStat = (adpStat && adpStat.scale && typeof adpStat.scale === "object")
+      ? adpStat.scale
+      : { effective_tier: 0, effective_mode: "git_plain", auto_scale: true, pinned: false };
+    const banditStat = (adpStat && adpStat.bandit && typeof adpStat.bandit === "object")
+      ? adpStat.bandit
+      : { contexts_count: 0, arms_count: 0, arms: [] };
+    const podsStat = (adpStat && adpStat.pods && typeof adpStat.pods === "object")
+      ? adpStat.pods
+      : { healthy: true, checkpoint_interval_s: 30, max_agents_per_pod: 200, items: [] };
+    const dossiers = (adpStat && Array.isArray(adpStat.impossibility_dossiers))
+      ? adpStat.impossibility_dossiers
+      : [];
+    const curDefaultEffort = String(
+      (state.modelsConfigData && state.modelsConfigData.default_effort)
+      || (adpStat && adpStat.default_effort)
+      || ""
+    ).trim().toLowerCase();
+
+    const card = makePrivacyEl("div", "panel preflight-settings-card adaptive-settings-card");
+    card.id = "settingsAdaptiveOrchestrationCard";
+
+    const head = makePrivacyEl("div", "streams-settings-head");
+    const titleWrap = makePrivacyEl("div", "streams-settings-title-wrap");
+    titleWrap.appendChild(makePrivacyEl("strong", "streams-settings-heading", t("settings.adaptive_title")));
+    titleWrap.appendChild(makePrivacyEl("div", "streams-settings-sub", t("settings.adaptive_subtitle")));
+    head.appendChild(titleWrap);
+    card.appendChild(head);
+
+    // Live runtime badges (Scale Tier 0/1/2, Runtime Ceremony, Bandit Arms)
+    const badgesRow = makePrivacyEl("div", "adaptive-badges-row");
+    badgesRow.id = "settingsAdaptiveBadgesRow";
+    const tierBadge = makePrivacyEl(
+      "span",
+      "pill pill-ready",
+      t("settings.adaptive_tier_badge", {
+        tier: String(scaleStat.effective_tier != null ? scaleStat.effective_tier : 0),
+        mode: String(scaleStat.effective_mode || "git_plain"),
+      })
+    );
+    tierBadge.id = "settingsAdaptiveTierBadge";
+    badgesRow.appendChild(tierBadge);
+    badgesRow.appendChild(
+      makePrivacyEl(
+        "span",
+        "pill",
+        scaleStat.pinned ? t("settings.adaptive_tier_pinned") : t("settings.adaptive_tier_auto")
+      )
+    );
+    const cerBadge = makePrivacyEl(
+      "span",
+      "pill pill-mono",
+      t("settings.adaptive_ceremony_badge", { level: runtimeCeremonyShort })
+    );
+    cerBadge.id = "settingsAdaptiveCeremonyBadge";
+    badgesRow.appendChild(cerBadge);
+    badgesRow.appendChild(
+      makePrivacyEl(
+        "span",
+        "pill",
+        t("settings.adaptive_bandit_badge", {
+          arms: formatLocalizedNumber(Number(banditStat.arms_count || 0)),
+          contexts: formatLocalizedNumber(Number(banditStat.contexts_count || 0)),
+        })
+      )
+    );
+    card.appendChild(badgesRow);
+
+    // Form controls: Ceremony Level, Default Effort, Max Agents per Pod, Pod Checkpoint Interval
+    const form = makePrivacyEl("form", "inline-form");
+    form.id = "settingsAdaptiveOrchestrationForm";
+    const grid = makePrivacyEl("div", "preflight-settings-grid");
+
+    const cerField = makePrivacyEl("label", "stream-settings-ctl");
+    cerField.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", t("settings.adaptive_ceremony_label")));
+    const cerSel = makePrivacyEl("select");
+    cerSel.id = "settingsAdaptiveCeremonySelect";
+    cerSel.disabled = !canSave;
+    [
+      ["auto", t("settings.adaptive_ceremony_opt_auto")],
+      ["c0", t("settings.adaptive_ceremony_opt_c0")],
+      ["c1", t("settings.adaptive_ceremony_opt_c1")],
+      ["c2", t("settings.adaptive_ceremony_opt_c2")],
+    ].forEach(([val, lbl]) => {
+      const opt = makePrivacyEl("option", "", lbl);
+      opt.value = val;
+      if (val === configuredCeremony) opt.selected = true;
+      cerSel.appendChild(opt);
+    });
+    cerField.appendChild(cerSel);
+    grid.appendChild(cerField);
+
+    const effField = makePrivacyEl("label", "stream-settings-ctl");
+    effField.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", t("settings.models_default_effort_label")));
+    const effSel = makePrivacyEl("select");
+    effSel.id = "settingsAdaptiveDefaultEffortSelect";
+    effSel.disabled = !canSave;
+    ["none", "low", "medium", "high", "max"].forEach((ev) => {
+      const opt = makePrivacyEl("option", "", getModelsEffortLabel(ev));
+      opt.value = ev === "none" ? "" : ev;
+      if ((ev === "none" && !curDefaultEffort) || ev === curDefaultEffort) opt.selected = true;
+      effSel.appendChild(opt);
+    });
+    effField.appendChild(effSel);
+    grid.appendChild(effField);
+
+    const maxAgField = makePrivacyEl("label", "stream-settings-ctl");
+    maxAgField.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", t("settings.adaptive_pod_max_agents_label")));
+    const maxAgInp = setPrivacyLtrAttrs(makePrivacyEl("input"));
+    maxAgInp.type = "number";
+    maxAgInp.id = "settingsAdaptivePodMaxAgents";
+    maxAgInp.min = "1";
+    maxAgInp.max = "2000";
+    maxAgInp.step = "1";
+    maxAgInp.value = String(podsCfg.max_agents_per_pod || podsStat.max_agents_per_pod || 200);
+    maxAgInp.disabled = !canSave;
+    maxAgField.appendChild(maxAgInp);
+    grid.appendChild(maxAgField);
+
+    const ckptField = makePrivacyEl("label", "stream-settings-ctl");
+    ckptField.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", t("settings.adaptive_pod_checkpoint_s_label")));
+    const ckptInp = setPrivacyLtrAttrs(makePrivacyEl("input"));
+    ckptInp.type = "number";
+    ckptInp.id = "settingsAdaptivePodCheckpointS";
+    ckptInp.min = "0.5";
+    ckptInp.max = "86400";
+    ckptInp.step = "0.5";
+    ckptInp.value = String(podsCfg.checkpoint_interval_s || podsStat.checkpoint_interval_s || 30);
+    ckptInp.disabled = !canSave;
+    ckptField.appendChild(ckptInp);
+    grid.appendChild(ckptField);
+
+    form.appendChild(grid);
+
+    if (!canSave) {
+      form.appendChild(makePrivacyEl("div", "privacy-readonly-hint", t("settings.adaptive_readonly_hint")));
+    }
+
+    const actions = makePrivacyEl("div", "preflight-settings-actions");
+    const statusEl = makePrivacyEl("span", "privacy-status-msg", "");
+    statusEl.id = "settingsAdaptiveStatusMsg";
+    statusEl.setAttribute("aria-live", "polite");
+    statusEl.hidden = true;
+    actions.appendChild(statusEl);
+
+    const saveBtn = makePrivacyEl("button", "btn btn-primary btn-sm", t("settings.adaptive_save_btn"));
+    saveBtn.type = "submit";
+    saveBtn.id = "settingsAdaptiveSaveBtn";
+    saveBtn.disabled = !canSave;
+    actions.appendChild(saveBtn);
+    form.appendChild(actions);
+
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      void saveAdaptiveSettingsRequest(
+        cerSel.value,
+        effSel.value,
+        maxAgInp.value,
+        ckptInp.value,
+        statusEl,
+        saveBtn
+      );
+    });
+    card.appendChild(form);
+
+    // Subpanel 1: Pod Checkpointing & 1-Click Dry-Run / Failover Recovery
+    const podsSub = makePrivacyEl("div", "adaptive-subpanel");
+    podsSub.id = "settingsAdaptivePodsSubpanel";
+    podsSub.appendChild(makePrivacyEl("div", "adaptive-subpanel-heading", t("settings.adaptive_pods_heading")));
+    const podItems = Array.isArray(podsStat.items) ? podsStat.items : [];
+    if (!podItems.length) {
+      podsSub.appendChild(makePrivacyEl("div", "streams-settings-sub", t("settings.adaptive_pods_empty")));
+    } else {
+      const pGrid = makePrivacyEl("div", "adaptive-pods-grid");
+      podItems.forEach((p) => {
+        const pChip = makePrivacyEl("div", "adaptive-pod-chip");
+        const pHead = makePrivacyEl("div", "adaptive-pod-chip-head");
+        const pIdEl = setPrivacyLtrAttrs(makePrivacyEl("code", "pill pill-mono adaptive-ltr-chip", String(p.pod_id || "")));
+        pHead.appendChild(pIdEl);
+        const liveness = String(p.liveness_state || "healthy");
+        pHead.appendChild(makePrivacyEl("span", `pill ${p.healthy !== false ? "pill-ready" : "pill-danger"}`, liveness));
+        pChip.appendChild(pHead);
+        const epicsCount = Array.isArray(p.assigned_epics) ? p.assigned_epics.length : 0;
+        pChip.appendChild(
+          makePrivacyEl(
+            "div",
+            "streams-settings-sub",
+            t("settings.adaptive_pod_epoch_meta", {
+              epoch: formatLocalizedNumber(Number(p.pod_epoch || 1)),
+              state: liveness,
+              epics: formatLocalizedNumber(epicsCount),
+            })
+          )
+        );
+        pGrid.appendChild(pChip);
+      });
+      podsSub.appendChild(pGrid);
+    }
+
+    const recRow = makePrivacyEl("div", "adaptive-recover-row");
+    const fromField = makePrivacyEl("label", "stream-settings-ctl");
+    fromField.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", t("settings.adaptive_recover_from_label")));
+    const fromInp = setPrivacyLtrAttrs(makePrivacyEl("input"));
+    fromInp.type = "text";
+    fromInp.id = "settingsPodRecoverFromInput";
+    fromInp.placeholder = t("settings.adaptive_recover_from_placeholder");
+    if (!state.adaptiveRecoverFrom && podItems.length >= 1) {
+      const nonDef = podItems.find((p) => p.pod_id && p.pod_id !== "default");
+      if (nonDef) state.adaptiveRecoverFrom = String(nonDef.pod_id);
+    }
+    fromInp.value = state.adaptiveRecoverFrom || "";
+    fromInp.disabled = !canSave;
+    fromInp.addEventListener("input", () => {
+      state.adaptiveRecoverFrom = fromInp.value;
+    });
+    fromField.appendChild(fromInp);
+    recRow.appendChild(fromField);
+
+    const toField = makePrivacyEl("label", "stream-settings-ctl");
+    toField.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", t("settings.adaptive_recover_to_label")));
+    const toInp = setPrivacyLtrAttrs(makePrivacyEl("input"));
+    toInp.type = "text";
+    toInp.id = "settingsPodRecoverToInput";
+    toInp.placeholder = t("settings.adaptive_recover_to_placeholder");
+    if (!state.adaptiveRecoverTo && podItems.length >= 2) {
+      const alt = podItems.find((p) => p.pod_id && p.pod_id !== state.adaptiveRecoverFrom);
+      if (alt) state.adaptiveRecoverTo = String(alt.pod_id);
+    }
+    toInp.value = state.adaptiveRecoverTo || "";
+    toInp.disabled = !canSave;
+    toInp.addEventListener("input", () => {
+      state.adaptiveRecoverTo = toInp.value;
+    });
+    toField.appendChild(toInp);
+    recRow.appendChild(toField);
+
+    const recStatusEl = makePrivacyEl("span", "privacy-status-msg", "");
+    recStatusEl.id = "settingsPodRecoverStatus";
+    recStatusEl.setAttribute("aria-live", "polite");
+    recStatusEl.hidden = true;
+
+    const dryBtn = makePrivacyEl("button", "btn btn-sm", t("settings.adaptive_recover_dry_run_btn"));
+    dryBtn.type = "button";
+    dryBtn.id = "settingsPodRecoverDryRunBtn";
+    dryBtn.disabled = !canSave || Boolean(state.adaptiveRecoverRunning);
+    dryBtn.addEventListener("click", () => {
+      void runPodRecoverRequest(fromInp.value, toInp.value, false, recStatusEl);
+    });
+    recRow.appendChild(dryBtn);
+
+    const applyRecBtn = makePrivacyEl("button", "btn btn-sm btn-danger", t("settings.adaptive_recover_apply_btn"));
+    applyRecBtn.type = "button";
+    applyRecBtn.id = "settingsPodRecoverApplyBtn";
+    applyRecBtn.disabled = !canSave || Boolean(state.adaptiveRecoverRunning);
+    applyRecBtn.addEventListener("click", () => {
+      void runPodRecoverRequest(fromInp.value, toInp.value, true, recStatusEl);
+    });
+    recRow.appendChild(applyRecBtn);
+    podsSub.appendChild(recRow);
+    podsSub.appendChild(recStatusEl);
+    card.appendChild(podsSub);
+
+    // Subpanel 2: Impossibility & Goal-Reframing Dossiers (DEC-REFRAME-*)
+    const dosSub = makePrivacyEl("div", "adaptive-subpanel");
+    dosSub.id = "settingsAdaptiveDossiersSubpanel";
+    dosSub.appendChild(makePrivacyEl("div", "adaptive-subpanel-heading", t("settings.adaptive_dossiers_heading")));
+    if (!dossiers.length) {
+      dosSub.appendChild(makePrivacyEl("div", "streams-settings-sub", t("settings.adaptive_dossiers_empty")));
+    } else {
+      const dosList = makePrivacyEl("div", "adaptive-dossiers-list");
+      dossiers.slice(0, 12).forEach((dos) => {
+        const dCard = makePrivacyEl("div", "adaptive-dossier-card");
+        const dHead = makePrivacyEl("div", "adaptive-dossier-head");
+        const dMeta = makePrivacyEl("div", "adaptive-dossier-meta");
+        const decId = String(dos.decision_id || dos.dossier_id || "DEC-REFRAME");
+        dMeta.appendChild(setPrivacyLtrAttrs(makePrivacyEl("code", "pill pill-mono adaptive-ltr-chip", decId)));
+        if (dos.goal_id) {
+          dMeta.appendChild(makePrivacyEl("strong", "", String(dos.goal_id)));
+        }
+        const rawSt = String(dos.decision_status || dos.status || "").toLowerCase();
+        const stLabel = (rawSt === "resolved" || rawSt === "closed")
+          ? t("settings.adaptive_status_resolved")
+          : rawSt === "backtracked"
+          ? t("settings.adaptive_status_backtracked")
+          : t("settings.adaptive_status_awaiting_human");
+        const stCls = (rawSt === "resolved" || rawSt === "closed")
+          ? "pill pill-ready"
+          : rawSt === "backtracked"
+          ? "pill"
+          : "pill pill-held";
+        dMeta.appendChild(makePrivacyEl("span", stCls, stLabel));
+        dMeta.appendChild(
+          makePrivacyEl(
+            "span",
+            "pill pill-mono",
+            t("settings.adaptive_dossier_gen", {
+              gen: String(dos.reframe_generation != null ? dos.reframe_generation : 0),
+              max: String(dos.max_reframe_generations != null ? dos.max_reframe_generations : 2),
+            })
+          )
+        );
+        dHead.appendChild(dMeta);
+        const openGovBtn = makePrivacyEl("button", "btn btn-sm", t("settings.adaptive_dossier_open_gov_btn"));
+        openGovBtn.type = "button";
+        openGovBtn.addEventListener("click", () => {
+          if (inspectorDialog && inspectorDialog.open) inspectorDialog.close();
+          state.auditSubView = "governance";
+          setTab("audit");
+        });
+        dHead.appendChild(openGovBtn);
+        dCard.appendChild(dHead);
+
+        if (dos.status_reason || dos.trigger_reason) {
+          dCard.appendChild(
+            makePrivacyEl(
+              "div",
+              "streams-settings-sub",
+              [dos.trigger_reason, dos.status_reason].filter(Boolean).join(" — ")
+            )
+          );
+        }
+        const opts = Array.isArray(dos.reframe_options) ? dos.reframe_options : [];
+        if (opts.length) {
+          const optsRow = makePrivacyEl("div", "adaptive-dossier-opts");
+          opts.forEach((op) => {
+            const txt = [op.label, op.description].filter(Boolean).join(": ");
+            if (txt) optsRow.appendChild(makePrivacyEl("span", "adaptive-dossier-opt", txt));
+          });
+          dCard.appendChild(optsRow);
+        }
+        dosList.appendChild(dCard);
+      });
+      dosSub.appendChild(dosList);
+    }
+    card.appendChild(dosSub);
+
+    hostEl.appendChild(card);
+  }
+
+  function mountAdaptiveOrchestrationPanel(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    renderAdaptiveOrchestrationSection(hostEl);
+    if (!isLivePrivacyApiAvailable()) return;
+    const activeRepo = getActiveRepoId();
+    if (!state.adaptiveStatusLoading && (state.adaptiveStatusRepo !== activeRepo || !state.adaptiveStatusData)) {
+      void fetchAdaptiveStatus({ silent: true });
+    }
+  }
+
   function mountPodsWizardPanel(hostEl) {
     if (!hostEl || !_HAS_DOCUMENT) return;
     renderPodsWizardPanel(hostEl);
@@ -32472,6 +33301,13 @@ cns board search "SummaryRecord"</code></pre>
       }
     } else {
       state.cloudStatusData = null;
+    }
+    if (isLivePrivacyApiAvailable()) {
+      if (!options.preserveOpen || !state.adaptiveStatusData) {
+        await fetchAdaptiveStatus({ silent: true });
+      }
+    } else {
+      state.adaptiveStatusData = null;
     }
     if (isLivePrivacyApiAvailable()) {
       if (!options.preserveOpen || !state.a2aCompositionData) {
@@ -32742,6 +33578,7 @@ cns board search "SummaryRecord"</code></pre>
           <button type="button" id="settingsShowWhatsNewBtn" class="btn btn-sm">${esc(t("whats_new.show_btn"))}</button>
         </div>
         <div id="settingsPreflightMount"></div>
+        <div id="settingsAdaptiveOrchestrationMount"></div>
         <div id="settingsRuntimeScaleMount"></div>
         <div id="settingsFinopsAutoIngestMount"></div>
         <div id="settingsShippedGcMount"></div>
@@ -32799,6 +33636,10 @@ cns board search "SummaryRecord"</code></pre>
     const preflightHost = document.getElementById("settingsPreflightMount");
     if (preflightHost) {
       renderPreflightSettingsSection(preflightHost);
+    }
+    const adaptiveHost = document.getElementById("settingsAdaptiveOrchestrationMount");
+    if (adaptiveHost) {
+      mountAdaptiveOrchestrationPanel(adaptiveHost);
     }
     const runtimeScaleHost = document.getElementById("settingsRuntimeScaleMount");
     if (runtimeScaleHost) {
@@ -39066,9 +39907,14 @@ cns board search "SummaryRecord"</code></pre>
     const targetInp = document.getElementById("hscConfirmTargetInput");
     const throttleWrap = document.getElementById("hscConfirmThrottleWrap");
     const throttleInp = document.getElementById("hscConfirmThrottleInput");
+    const overturnWrap = document.getElementById("hscConfirmOverturnWrap");
+    const overturnRankSel = document.getElementById("hscConfirmOverturnRank");
+    const verifyShaInp = document.getElementById("hscConfirmVerifyReceiptSha");
+    const indepModelsInp = document.getElementById("hscConfirmIndependentModels");
     const cancelBtn = document.getElementById("hscConfirmCancelBtn");
     const requiredTarget = opts && opts.requireTarget ? String(opts.requireTarget) : "";
     const showThrottle = Boolean(opts && opts.showThrottleInput);
+    const showOverturn = Boolean(opts && opts.showOverturnFields);
 
     if (titleEl) titleEl.textContent = (opts && opts.title) || t("hsc.confirm.default_title");
     if (summaryEl) summaryEl.textContent = (opts && opts.summary) || "";
@@ -39088,6 +39934,12 @@ cns board search "SummaryRecord"</code></pre>
     if (throttleWrap && throttleInp) {
       throttleWrap.hidden = !showThrottle;
       throttleInp.value = String((opts && opts.defaultThrottleFactor != null) ? opts.defaultThrottleFactor : "0.5");
+    }
+    if (overturnWrap) {
+      overturnWrap.hidden = !showOverturn;
+      if (overturnRankSel) overturnRankSel.value = "";
+      if (verifyShaInp) verifyShaInp.value = "";
+      if (indepModelsInp) indepModelsInp.value = "";
     }
 
     return new Promise((resolve) => {
@@ -39140,6 +39992,16 @@ cns board search "SummaryRecord"</code></pre>
           reason,
         };
         if (showThrottle && throttleVal != null) out.throttle_factor = throttleVal;
+        if (showOverturn) {
+          const rankVal = overturnRankSel ? String(overturnRankSel.value || "").trim() : "";
+          if (rankVal !== "") out.overturn_rank = Number.isFinite(Number(rankVal)) ? Number(rankVal) : rankVal;
+          const shaVal = verifyShaInp ? String(verifyShaInp.value || "").trim() : "";
+          if (shaVal) out.verify_receipt_sha = shaVal;
+          const modelsVal = indepModelsInp ? String(indepModelsInp.value || "").trim() : "";
+          if (modelsVal) {
+            out.independent_models = modelsVal.split(",").map((m) => m.trim()).filter(Boolean);
+          }
+        }
         finish(out);
       };
       if (form) form.addEventListener("submit", onSubmit);
@@ -40329,7 +41191,7 @@ cns board search "SummaryRecord"</code></pre>
         const capInp = makePrivacyEl("input");
         capInp.type = "number";
         capInp.min = "1";
-        capInp.max = "32";
+        capInp.max = "128";
         capInp.value = String(mt.batch_cap || 8);
         capInp.style.width = "58px";
         capInp.setAttribute("aria-label", t("hsc.train.cap_label"));
@@ -40372,6 +41234,7 @@ cns board search "SummaryRecord"</code></pre>
           const qMeta = makePrivacyEl("div", "hsc-item-meta");
           qMeta.appendChild(makePrivacyEl("span", "pill pill-mono", String(qr.branch || "")));
           if (qr.card_id) qMeta.appendChild(makePrivacyEl("span", "pill pill-mono", String(qr.card_id)));
+          renderPercolationBadges(qMeta, qr, state.frontierData);
           qTop.appendChild(qMeta);
           const qActs = makePrivacyEl("div", "hsc-item-actions");
           const skipQBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.train.skip_btn"));
@@ -40410,7 +41273,10 @@ cns board search "SummaryRecord"</code></pre>
         bounced.slice(0, 5).forEach((br) => {
           const brRow = makePrivacyEl("div", "hsc-item-row is-dead-end");
           const brTop = makePrivacyEl("div", "hsc-item-top");
-          brTop.appendChild(makePrivacyEl("span", "pill pill-mono", String(br.branch || "")));
+          const brMeta = makePrivacyEl("div", "hsc-item-meta");
+          brMeta.appendChild(makePrivacyEl("span", "pill pill-mono", String(br.branch || "")));
+          renderPercolationBadges(brMeta, br, state.frontierData);
+          brTop.appendChild(brMeta);
           const brActs = makePrivacyEl("div", "hsc-item-actions");
           [
             { act: "retry_branch", label: t("hsc.train.retry_btn") },
@@ -40454,7 +41320,7 @@ cns board search "SummaryRecord"</code></pre>
         panel.appendChild(makePrivacyEl("div", "empty-state", t("hsc.frontier.empty_facts")));
       } else {
         const fBar = makePrivacyEl("div", "hsc-channel-bar");
-        ["all", "PROVED", "LANDED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT"].forEach((fk) => {
+        ["all", "PROVED", "LANDED", "DEAD_END", "FALSIFIED", "CONTRACT_CHANGED", "NEEDED_LEMMA", "STRATEGY_PIVOT"].forEach((fk) => {
           const fb = makePrivacyEl("button", "filter-chip", fk === "all" ? t("common.all") : fk);
           fb.type = "button";
           fb.setAttribute("aria-pressed", state.hscFrontierFactFilter === fk ? "true" : "false");
@@ -40466,11 +41332,12 @@ cns board search "SummaryRecord"</code></pre>
         const shownFacts = facts.filter((f) => state.hscFrontierFactFilter === "all" || String(f.fact_type || "").toUpperCase() === state.hscFrontierFactFilter);
         shownFacts.slice(0, 25).forEach((f) => {
           const ftype = String(f.fact_type || "").toUpperCase();
-          const cls = (ftype === "PROVED" || ftype === "LANDED") ? "is-proved" : ftype === "DEAD_END" ? "is-dead-end" : ftype === "NEEDED_LEMMA" ? "is-lemma" : ftype === "STRATEGY_PIVOT" ? "is-pivot" : "";
+          const cls = (ftype === "PROVED" || ftype === "LANDED") ? "is-proved" : (ftype === "DEAD_END" || ftype === "FALSIFIED") ? "is-dead-end" : ftype === "NEEDED_LEMMA" ? "is-lemma" : (ftype === "STRATEGY_PIVOT" || ftype === "CONTRACT_CHANGED") ? "is-pivot" : "";
           const row = makePrivacyEl("div", `hsc-item-row ${cls}`);
           const top = makePrivacyEl("div", "hsc-item-top");
           const meta = makePrivacyEl("div", "hsc-item-meta");
           meta.appendChild(makePrivacyEl("span", "pill pill-mono", ftype || "FACT"));
+          renderPercolationBadges(meta, f, state.frontierData);
           if (f.fact_id) meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(f.fact_id)));
           const receiptSha = f.verify_receipt_sha || f.receipt_sha || "";
           if (receiptSha) meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(receiptSha).slice(0, 10)));
@@ -40479,9 +41346,19 @@ cns board search "SummaryRecord"</code></pre>
             const invBtn = makePrivacyEl("button", "btn btn-sm btn-danger", t("hsc.frontier.invalidate_btn"));
             invBtn.type = "button";
             invBtn.addEventListener("click", async () => {
-              const conf = await _hscOpenConfirmDialog({ title: t("hsc.frontier.invalidate_btn"), summary: String(f.fact_id || "") });
+              const conf = await _hscOpenConfirmDialog({
+                title: t("hsc.frontier.invalidate_btn"),
+                summary: String(f.fact_id || ""),
+                showOverturnFields: true,
+              });
               if (!conf) return;
-              const res = await _hscPostJson(`${base}/cortex/dead-end/invalidate`, { fact_id: String(f.fact_id || ""), reason: conf.reason });
+              const invPayload = { fact_id: String(f.fact_id || ""), reason: conf.reason };
+              if (conf.overturn_rank !== undefined) invPayload.overturn_rank = conf.overturn_rank;
+              if (conf.verify_receipt_sha) invPayload.verify_receipt_sha = conf.verify_receipt_sha;
+              if (Array.isArray(conf.independent_models) && conf.independent_models.length) {
+                invPayload.independent_models = conf.independent_models;
+              }
+              const res = await _hscPostJson(`${base}/cortex/dead-end/invalidate`, invPayload);
               if (res && res.ok) {
                 state.hscCortexFactsError = "";
                 showToast(t("hsc.triage.action_done"), "ok");
@@ -40513,6 +41390,7 @@ cns board search "SummaryRecord"</code></pre>
         meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(ls.lease_key || "")));
         if (ls.approach) meta.appendChild(makePrivacyEl("span", "pill pill-claimed", String(ls.approach)));
         if (ls.status) meta.appendChild(makePrivacyEl("span", "pill", String(ls.status)));
+        renderPercolationBadges(meta, ls, state.frontierData);
         top.appendChild(meta);
         if (canWrite) {
           const recBtn = makePrivacyEl("button", "btn btn-sm btn-danger", t("hsc.frontier.reclaim_btn"));

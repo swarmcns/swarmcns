@@ -12788,6 +12788,222 @@ dialog.rewind-dialog {
   text-align: left;
 }
 
+/* --- v2.14.0 Adaptive Orchestration, Pod Recovery & Percolation Badges --- */
+
+.adaptive-settings-card {
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+}
+
+.adaptive-badges-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.adaptive-subpanel {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.adaptive-subpanel-heading {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.adaptive-pods-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+}
+
+.adaptive-pod-chip {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  background: var(--surface-2, var(--bg-elevated));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.adaptive-pod-chip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.adaptive-recover-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.adaptive-recover-row .stream-settings-ctl {
+  min-width: 150px;
+  flex: 1 1 150px;
+}
+
+.adaptive-dossiers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.adaptive-dossier-card {
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: 7px;
+  padding: 8px 10px;
+  background: var(--surface-2, var(--bg-elevated));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.adaptive-dossier-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.adaptive-dossier-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.adaptive-dossier-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.adaptive-dossier-opt {
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface, transparent);
+  color: var(--text-secondary);
+}
+
+.percolation-strip {
+  margin-block: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid color-mix(in srgb, var(--danger, #dc2626) 65%, var(--accent));
+  border-radius: 8px;
+  background: var(--surface-2, var(--bg-elevated));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.percolation-strip-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.percolation-nodes-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.percolation-node-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface, transparent);
+  font-size: 12px;
+}
+
+.percolation-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.percolation-badge.is-contested {
+  color: #b45309;
+  background: color-mix(in srgb, #f59e0b 16%, transparent);
+  border-color: color-mix(in srgb, #f59e0b 45%, var(--border));
+}
+
+[data-theme="dark"] .percolation-badge.is-contested {
+  color: #fcd34d;
+}
+
+.percolation-badge.is-suspect-hold {
+  color: #c2410c;
+  background: color-mix(in srgb, #ea580c 16%, transparent);
+  border-color: color-mix(in srgb, #ea580c 45%, var(--border));
+}
+
+[data-theme="dark"] .percolation-badge.is-suspect-hold {
+  color: #fdba74;
+}
+
+.percolation-badge.is-stale-contract {
+  color: #6d28d9;
+  background: color-mix(in srgb, #7c3aed 15%, transparent);
+  border-color: color-mix(in srgb, #7c3aed 45%, var(--border));
+}
+
+[data-theme="dark"] .percolation-badge.is-stale-contract {
+  color: #c4b5fd;
+}
+
+.percolation-badge.is-falsified {
+  color: var(--danger, #dc2626);
+  background: color-mix(in srgb, var(--danger, #dc2626) 15%, transparent);
+  border-color: color-mix(in srgb, var(--danger, #dc2626) 48%, var(--border));
+}
+
+.hsc-overturn-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+[dir="rtl"] .adaptive-settings-card,
+[dir="rtl"] .percolation-strip {
+  text-align: right;
+}
+
+[dir="rtl"] .adaptive-ltr-chip {
+  direction: ltr;
+  unicode-bidi: isolate;
+  text-align: left;
+}
+
 
 
 

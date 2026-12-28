@@ -549,6 +549,26 @@
           <span class="stream-settings-ctl-label" data-i18n="hsc.fleet.throttle_factor_label">Throttle factor (0.1–1.0)</span>
           <input id="hscConfirmThrottleInput" name="throttle_factor" type="number" min="0.1" max="1.0" step="0.1" value="0.5" dir="ltr">
         </label>
+        <div id="hscConfirmOverturnWrap" class="hsc-overturn-wrap" hidden>
+          <label class="stream-settings-ctl">
+            <span class="stream-settings-ctl-label" data-i18n="hsc.confirm.overturn_rank_label">Overturn Epistemic Rank (optional)</span>
+            <select id="hscConfirmOverturnRank" name="overturn_rank">
+              <option value="" data-i18n="hsc.confirm.overturn_rank_auto">Auto (infer from receipt or models)</option>
+              <option value="0" data-i18n="hsc.confirm.overturn_rank_0">Rank 0 — Claim</option>
+              <option value="1" data-i18n="hsc.confirm.overturn_rank_1">Rank 1 — Multi-model agreement</option>
+              <option value="2" data-i18n="hsc.confirm.overturn_rank_2">Rank 2 — Round-trip receipt</option>
+              <option value="3" data-i18n="hsc.confirm.overturn_rank_3">Rank 3 — Verified kernel/test receipt</option>
+            </select>
+          </label>
+          <label class="stream-settings-ctl">
+            <span class="stream-settings-ctl-label" data-i18n="hsc.confirm.verify_receipt_sha_label">Verified Receipt SHA-256 (required for Rank 3 overturns)</span>
+            <input id="hscConfirmVerifyReceiptSha" name="verify_receipt_sha" type="text" dir="ltr" autocomplete="off" data-i18n-placeholder="hsc.confirm.verify_receipt_sha_placeholder" placeholder="sha256:…">
+          </label>
+          <label class="stream-settings-ctl">
+            <span class="stream-settings-ctl-label" data-i18n="hsc.confirm.independent_models_label">Independent Confirming Models (comma-separated, for Rank 1)</span>
+            <input id="hscConfirmIndependentModels" name="independent_models" type="text" dir="ltr" autocomplete="off" data-i18n-placeholder="hsc.confirm.independent_models_placeholder" placeholder="gemini-4-neon, claude-opus-4">
+          </label>
+        </div>
         <div class="trash-purge-actions">
           <button type="button" class="btn btn-sm" id="hscConfirmCancelBtn" data-i18n="common.cancel">Cancel</button>
           <button type="submit" class="btn btn-sm btn-primary" id="hscConfirmSubmitBtn" data-i18n="hsc.confirm.submit_btn">Confirm</button>

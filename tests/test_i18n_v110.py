@@ -952,3 +952,43 @@ def test_install_global_py_packages_14_locales_and_official_manifest(
         actual_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
         assert actual_sha == expected_sha
         assert file_sha256[rel] == actual_sha
+
+
+def test_v214_adaptive_orchestration_and_percolation_14_locale_rtl_parity() -> None:
+    v214_keys = (
+        "hsc.confirm.independent_models_label",
+        "hsc.confirm.overturn_rank_label",
+        "hsc.confirm.verify_receipt_sha_label",
+        "percolation.badge_contested",
+        "percolation.badge_falsified",
+        "percolation.badge_stale_contract",
+        "percolation.badge_suspect_hold",
+        "percolation.strip_title",
+        "settings.adaptive_ceremony_label",
+        "settings.adaptive_dossiers_heading",
+        "settings.adaptive_pods_heading",
+        "settings.adaptive_recover_apply_btn",
+        "settings.adaptive_recover_dry_run_btn",
+        "settings.adaptive_save_btn",
+        "settings.adaptive_tier_badge",
+        "settings.adaptive_title",
+        "settings.models_default_effort_label",
+        "settings.models_effort_label",
+    )
+    en_cat = json.loads((I18N_DIR / "en.json").read_text(encoding="utf-8"))
+    for k in v214_keys:
+        assert k in en_cat and en_cat[k].strip(), f"Missing v2.14.0 key {k} in en.json"
+
+    for code in EXPECTED_LOCALES:
+        if code == "en":
+            continue
+        loc_cat = json.loads((I18N_DIR / f"{code}.json").read_text(encoding="utf-8"))
+        untranslated = [k for k in v214_keys if loc_cat.get(k) == en_cat[k]]
+        assert untranslated == [], f"{code}.json left v2.14.0 UI keys untranslated in English: {untranslated}"
+
+    css_text = (ASSETS_DIR / "styles.css").read_text(encoding="utf-8")
+    assert '[dir="rtl"] .adaptive-settings-card' in css_text
+    assert '[dir="rtl"] .adaptive-ltr-chip' in css_text
+    assert ".percolation-badge.is-falsified" in css_text
+    assert ".percolation-badge.is-stale-contract" in css_text
+
