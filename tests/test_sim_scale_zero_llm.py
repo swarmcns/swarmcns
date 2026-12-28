@@ -65,6 +65,20 @@ def test_tier_a_small_real_subprocesses() -> None:
     assert res["rogue_flood_quarantined"] >= 5
 
 
+def test_tier_a_ci_p99_and_wall_headroom(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify CI runner headroom applies under CI=true while strict local limits stay enforced."""
+    assert cns_sim_scale.TIER_A_P99_CLAIM_MS_LIMIT == 50.0
+    assert cns_sim_scale.TIER_A_P99_CLAIM_MS_LIMIT_CI >= 250.0
+    monkeypatch.delenv("CI", raising=False)
+    r_local = cns_sim_scale.run_tier_a(agents=4, seed=42)
+    assert r_local["ok"], r_local["violations"]
+    assert r_local["target_wall_seconds"] == cns_sim_scale.TIER_A_TARGET_WALL_S
+    monkeypatch.setenv("CI", "true")
+    r_ci = cns_sim_scale.run_tier_a(agents=4, seed=42)
+    assert r_ci["ok"], r_ci["violations"]
+    assert r_ci["target_wall_seconds"] == cns_sim_scale.TIER_A_TARGET_WALL_S_CI
+
+
 def test_tier_b_small_hybrid_pool() -> None:
     res = cns_sim_scale.run_tier_b(agents=40, seed=42, with_miniflare=True)
     assert res["ok"], res["violations"]

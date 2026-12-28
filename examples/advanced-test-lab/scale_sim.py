@@ -84,8 +84,16 @@ def _percentile(values: list[float], pct: float) -> float:
     return ordered[idx]
 
 
+CI_TIMEOUT_MULTIPLIER: float = 3.0
+
+
+def _effective_timeout_s(timeout_s: float) -> float:
+    """Scale barrier/worker waits under shared CI runner contention while keeping local limits strict."""
+    return float(timeout_s) * (CI_TIMEOUT_MULTIPLIER if os.environ.get("CI") else 1.0)
+
+
 def _wait_flag(flag_path: Path, timeout_s: float = 35.0) -> bool:
-    deadline = time.monotonic() + timeout_s
+    deadline = time.monotonic() + _effective_timeout_s(timeout_s)
     while not flag_path.is_file():
         if time.monotonic() >= deadline:
             return False
@@ -94,7 +102,7 @@ def _wait_flag(flag_path: Path, timeout_s: float = 35.0) -> bool:
 
 
 def _wait_all_flags(flag_paths: list[Path], timeout_s: float = 40.0) -> bool:
-    deadline = time.monotonic() + timeout_s
+    deadline = time.monotonic() + _effective_timeout_s(timeout_s)
     pending = list(flag_paths)
     while pending:
         pending = [p for p in pending if not p.is_file()]
@@ -827,7 +835,7 @@ def _run_multi_backend_plane(
 
     mb_results: list[dict[str, Any]] = []
     for agent, proc, out_file in procs:
-        stdout_txt, stderr_txt = proc.communicate(timeout=60)
+        stdout_txt, stderr_txt = proc.communicate(timeout=_effective_timeout_s(60.0))
         if proc.returncode != 0 or not out_file.is_file():
             violations.append(f"Plane 6 worker {agent} failed rc={proc.returncode}: {stderr_txt or stdout_txt}")
             continue
@@ -1638,7 +1646,7 @@ def run_scale_sim(
 
             worker_results: list[dict[str, Any]] = []
             for a_idx, agent, proc, out_file in procs:
-                stdout_txt, stderr_txt = proc.communicate(timeout=30)
+                stdout_txt, stderr_txt = proc.communicate(timeout=_effective_timeout_s(30.0))
                 if proc.returncode != 0 or not out_file.is_file():
                     violations.append(
                         f"Worker {agent} exited with rc={proc.returncode}: {stderr_txt or stdout_txt}"

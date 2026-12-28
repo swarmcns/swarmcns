@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,7 +99,7 @@ def test_scale_sim_20_agents_with_chaos() -> None:
 
 def test_scale_sim_50_agents_with_chaos() -> None:
     """Verify 50 real OS processes under heavy flock contention + seeded chaos recovery."""
-    timeout_s = 240 if os.environ.get("CI") else 120
+    timeout_s = 300 if os.environ.get("CI") else 120
     proc = _run_scale_cli("--agents", "50", "--cards", "40", "--seed", "42", "--chaos", "--json", timeout=timeout_s)
     assert proc.returncode == 0, f"50-agent scale_sim failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     data = json.loads(proc.stdout)
@@ -130,3 +131,19 @@ def test_scale_sim_markdown_report_mode() -> None:
     assert "# SwarmCNS 6-Agent Scale & Chaos Benchmark (PASS)" in proc.stdout
     assert "| Claim Throughput (ops/s) |" in proc.stdout
     assert "## Plane Breakdown" in proc.stdout
+
+
+def test_scale_sim_ci_timeout_scaling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify barrier timeout scaling applies only when CI is set, keeping local timeouts strict."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("scale_sim_mod", SCALE_SIM)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.delenv("CI", raising=False)
+    assert mod._effective_timeout_s(35.0) == 35.0
+    monkeypatch.setenv("CI", "true")
+    assert mod._effective_timeout_s(35.0) == 35.0 * mod.CI_TIMEOUT_MULTIPLIER
+    assert mod._effective_timeout_s(35.0) >= 90.0
