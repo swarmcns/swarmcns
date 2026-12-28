@@ -461,7 +461,9 @@ def test_startup_context_middleware_propagates_negative_memory_to_recommend_and_
     )
 
     mw = cns_autopilot_kernel.StartupContextMiddleware(repo, max_long_term_hints=6, max_total_chars=8000)
-    pkt = mw.build_context(
+
+    # Default L_exec gates corporate/panel triggers OFF unless explicitly opted in or L_meta plateau trips
+    pkt_default = mw.build_context(
         active_card={
             "id": "S1-01",
             "uid": "EPIC_001_CM/S1-01",
@@ -473,6 +475,24 @@ def test_startup_context_middleware_propagates_negative_memory_to_recommend_and_
         active_epic={"id": "EPIC_001_CM", "title": "Cognitive Methodologies"},
         ledger=ledger,
     )
+    assert pkt_default["cognitive_methodology_trigger"]["blocked_reason"] == "gated_off_in_l_exec"
+    assert pkt_default["cognitive_methodology_trigger"]["should_recommend"] is False
+    assert "## Cognitive Methodology Trigger ($0)" not in pkt_default["rendered_prompt"]
+
+    # When L_meta plateau telemetry trips, breakthrough trigger fires with canonical `cns blueprint apply`
+    pkt = mw.build_context(
+        active_card={
+            "id": "S1-01",
+            "uid": "EPIC_001_CM/S1-01",
+            "epic_id": "EPIC_001_CM",
+            "title": "Fix distributed lock contention",
+            "status": "in_progress",
+            "scope": "Resolve contention cleanly",
+        },
+        active_epic={"id": "EPIC_001_CM", "title": "Cognitive Methodologies"},
+        ledger=ledger,
+        l_meta_plateau=True,
+    )
 
     rec_ids = [r["id"] for r in pkt["methodology_recommendations"]]
     assert "blueprint:breakthrough-discovery" in rec_ids, rec_ids
@@ -483,9 +503,9 @@ def test_startup_context_middleware_propagates_negative_memory_to_recommend_and_
     assert trig["should_auto_spawn"] is False
     assert trig["recommended_blueprint"] == "breakthrough-discovery"
     assert "## Cognitive Methodology Trigger ($0)" in pkt["rendered_prompt"]
-    assert "epic.py blueprint apply breakthrough-discovery --epic specs/EPIC_001_CM" in pkt["rendered_prompt"]
+    assert "cns blueprint apply breakthrough-discovery --epic specs/EPIC_001_CM" in pkt["rendered_prompt"]
 
-    # Panel-tagged card surfaces /cns-panel & dialectical-panel trigger hint
+    # Panel-tagged card surfaces /cns-panel & dialectical-panel trigger hint when explicitly opted in
     pkt_panel = mw.build_context(
         active_card={
             "id": "S1-02",
@@ -497,12 +517,13 @@ def test_startup_context_middleware_propagates_negative_memory_to_recommend_and_
         },
         active_epic={"id": "EPIC_001_CM", "title": "Cognitive Methodologies"},
         ledger=cns_autopilot_kernel.ResultsLedger(repo),
+        enable_cognitive_panel=True,
     )
     trig_p = pkt_panel["cognitive_methodology_trigger"]
     assert trig_p["should_recommend"] is True
     assert trig_p["recommended_blueprint"] == "dialectical-panel"
     assert "## Cognitive Methodology Trigger ($0)" in pkt_panel["rendered_prompt"]
-    assert "epic.py blueprint apply dialectical-panel --epic specs/EPIC_001_CM" in pkt_panel["rendered_prompt"]
+    assert "cns blueprint apply dialectical-panel --epic specs/EPIC_001_CM" in pkt_panel["rendered_prompt"]
     assert "/cns-panel" in pkt_panel["rendered_prompt"]
 
     # When mode is off, trigger stays silent and prompt omits the trigger block

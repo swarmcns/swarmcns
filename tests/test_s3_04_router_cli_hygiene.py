@@ -91,13 +91,18 @@ def test_infer_cost_tier_2026_models(model: str, provider: str, expected_tier: s
 
 
 def test_reasoning_and_gemini_thinking_regexes_and_pricing_entries() -> None:
-    assert cns_llm_router._is_openai_reasoning_model("openai/o3:free") is True
-    assert cns_llm_router._is_openai_reasoning_model("openai/gpt-5.4:thinking") is True
-    assert cns_llm_router._is_openai_reasoning_model("o1:nitro") is True
+    # v2.14.0 (S2-01): Zero hardcoded model-version regexes; reasoning/thinking use declarative capability traits.
+    assert not hasattr(cns_llm_router, "_GEMINI_THINKING_MODEL_RE")
+    assert not hasattr(cns_llm_router, "_REASONING_MODEL_RE")
+    assert cns_llm_router._is_openai_reasoning_model(
+        "openai/o3:free",
+        capabilities={"max_tokens_param": "max_completion_tokens"},
+    ) is True
     assert cns_llm_router._is_openai_reasoning_model("gpt-4.1-mini") is False
-    assert cns_llm_router._GEMINI_THINKING_MODEL_RE.search("gemini-4-pro") is not None
-    assert cns_llm_router._GEMINI_THINKING_MODEL_RE.search("gemini-4-neon") is not None
-    assert cns_llm_router._GEMINI_THINKING_MODEL_RE.search("gemini-5-pro") is not None
+    gem_caps = cns_llm_router.resolve_model_capabilities("gemini-5-pro", provider="gemini", warn_on_fallback=False)
+    assert gem_caps["supports_effort"] is True
+    assert gem_caps["supports_thinking_budget"] is True
+    assert gem_caps["max_tokens_param"] == "maxOutputTokens"
 
     models_pricing = cns_finops.DEFAULT_PRICING_FALLBACK["models"]
     for key in (
@@ -167,6 +172,8 @@ def test_dispatch_provider_http_does_not_clamp_max_tokens_to_4096(monkeypatch: p
         "base_url": "https://openrouter.ai/api/v1",
         "api_key_env": "CNS_TEST_OPENAI_KEY",
         "max_tokens": 16384,
+        "max_tokens_param": "max_completion_tokens",
+        "supports_temperature": False,
     }
     res_r = cns_llm_router._dispatch_provider_http(
         reas_prof, system_prompt="sys", turns=[{"role": "user", "content": "hi"}], max_tokens=16384, resolve_dns=False
