@@ -244,8 +244,14 @@ def _leases_path(root: Path) -> Path:
     return _cortex_dir(root) / "semantic_leases.json"
 
 
-def _state_meta_path(root: Path) -> Path:
-    return _cortex_dir(root) / "meta.json"
+def _state_meta_path(root: Path, scope_id: str | None = None) -> Path:
+    """Return scope-partitioned ``meta.json`` path (legacy root path for ``public``)."""
+    if scope_id is None:
+        return _cortex_dir(root) / "meta.json"
+    norm = _normalize_scope(scope_id)
+    if norm == cns_storage.SCOPE_PUBLIC:
+        return _cortex_dir(root) / "meta.json"
+    return _cortex_dir(root) / "scopes" / _scope_hash(norm) / "meta.json"
 
 
 def _tier1_db_dir(root: Path) -> Path:
@@ -269,17 +275,33 @@ def _should_use_sqlite(root: Path, *, force: bool = False) -> bool:
     return (db_dir / "board.sqlite").is_file() or (db_dir / "leases.sqlite").is_file()
 
 
-def _open_sqlite_store(root: Path) -> Any | None:
+def _open_sqlite_store(
+    root: Path,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+    mount_id: str | None = None,
+) -> Any | None:
     """Lazy-import ``cns_storage_sqlite`` so Tier-0 git_plain avoids ``sqlite3`` import."""
     try:
         if __package__:
+            from . import cns_scale
             from . import cns_storage_sqlite
         else:  # pragma: no cover
+            import cns_scale  # type: ignore[no-redef]
             import cns_storage_sqlite  # type: ignore[no-redef]
+        eff_cfg = cns_scale._effective_cfg(root, cfg)
+        allow_plain, _meta_allowlist = cns_scale._projection_policy_from_cfg(
+            eff_cfg,
+            mount_id=mount_id or cns_scale.TIER1_MOUNT_ID,
+        )
+        in_memory = not allow_plain
+        db_dir = None if in_memory else _tier1_db_dir(root)
         return cns_storage_sqlite.SqliteLocalStore(
-            mount_id="tier1_index",
+            mount_id=cns_scale.TIER1_MOUNT_ID,
             repo_root=root,
-            db_dir=_tier1_db_dir(root),
+            db_dir=db_dir,
+            allow_plaintext_disk_index=allow_plain,
+            in_memory=in_memory,
         )
     except Exception:  # noqa: BLE001
         return None
@@ -361,23 +383,54 @@ def _discover_scope_files(root: Path, filename: str) -> list[tuple[str, Path]]:
     return results
 
 
-def _next_fact_seq_unlocked(root: Path) -> int:
-    meta = _load_json_dict(root, _state_meta_path(root), {"next_seq": 1})
-    seq = max(1, int(meta.get("next_seq") or 1))
+def _next_fact_seq_unlocked(
+    root: Path,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+) -> int:
+    """Return the next monotonic sequence ID partitioned strictly per scope hash.
+
+    ``public`` continues to use legacy ``cortex/meta.json`` ``next_seq`` for
+    backward compatibility. Non-public scopes store their counters inside
+    ``cortex/scopes/<scope_hash>/meta.json`` so private fact volume never
+    touches or leaks into ``public`` sequence IDs or timestamps.
+    """
+    norm_scope = _normalize_scope(scope_id)
+    meta_path = _state_meta_path(root, norm_scope)
+    meta = _load_json_dict(root, meta_path, {})
+    if "next_seq" in meta and meta.get("next_seq") is not None:
+        seq = max(1, int(meta.get("next_seq") or 1))
+    else:
+        # Seed past any pre-existing records in this scope's log (never reuse seq).
+        existing_max = 0
+        for rec in _load_jsonl_records(root, _facts_path(root, norm_scope)):
+            try:
+                existing_max = max(existing_max, int(rec.get("seq") or 0))
+            except (TypeError, ValueError):
+                continue
+        seq = existing_max + 1
     meta["next_seq"] = seq + 1
     meta["updated_at"] = _utc_now_iso()
-    cns_board._spi_write_json(
-        root,
-        _state_meta_path(root),
-        meta,
-        scope_id=cns_storage.SCOPE_PUBLIC,
-        indent=None,
-    )
+    write_kwargs: dict[str, Any] = {"scope_id": norm_scope, "indent": None}
+    if norm_scope != cns_storage.SCOPE_PUBLIC:
+        write_kwargs["mode"] = 0o600
+    cns_board._spi_write_json(root, meta_path, meta, **write_kwargs)
     return seq
 
 
-def _build_fact_id(seq: int, fact_type: str, target_key: str) -> str:
-    digest = hashlib.sha256(f"{seq}|{fact_type}|{target_key}".encode("utf-8")).hexdigest()[:10]
+def _build_fact_id(
+    seq: int,
+    fact_type: str,
+    target_key: str,
+    *,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+) -> str:
+    norm_scope = _normalize_scope(scope_id)
+    seed = (
+        f"{seq}|{fact_type}|{target_key}"
+        if norm_scope == cns_storage.SCOPE_PUBLIC
+        else f"{norm_scope}|{seq}|{fact_type}|{target_key}"
+    )
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:10]
     return f"CTX-{seq:06d}-{digest}"
 
 
@@ -423,6 +476,9 @@ def _sync_lease_to_sqlite(root: Path, lease: Mapping[str, Any], *, use_sqlite: b
     if store is None:
         return
     try:
+        allow_plain = bool(getattr(store.capabilities(), "allow_plaintext_disk_index", True))
+        if not allow_plain:
+            return
         store.upsert_path_trie_lease(
             pattern=str(lease["lease_key"]),
             card_uid=str(lease.get("card_uid") or lease.get("card_id") or lease["holder"]),
@@ -450,6 +506,9 @@ def _sync_fact_to_sqlite(root: Path, fact: Mapping[str, Any], *, use_sqlite: boo
     if store is None:
         return
     try:
+        allow_plain = bool(getattr(store.capabilities(), "allow_plaintext_disk_index", True))
+        if not allow_plain and not bool(getattr(store, "in_memory", False)):
+            return
         raw_type = str(fact["fact_type"]).upper()
         # board.sqlite::cortex_facts CHECK accepts PROVED|DEAD_END|NEEDED_LEMMA|STRATEGY_PIVOT.
         db_type = "PROVED" if raw_type == "LANDED" else raw_type
@@ -457,10 +516,18 @@ def _sync_fact_to_sqlite(root: Path, fact: Mapping[str, Any], *, use_sqlite: boo
         db_payload["fact_id"] = str(fact["fact_id"])
         db_payload["event_kind"] = raw_type
         db_payload["seq"] = int(fact["seq"])
-        store.insert_cortex_fact(
+        if not allow_plain:
+            db_payload = cns_storage.filter_projection_record_metadata(
+                db_payload,
+                sorted(cns_storage.DEFAULT_ALLOWED_NON_CONTENT_METADATA_FIELDS),
+            )
+        append_fn = getattr(store, "append_cortex_fact", None) or getattr(store, "insert_cortex_fact", None)
+        if not callable(append_fn):
+            return
+        append_fn(
             scope_id=_normalize_scope(fact.get("scope_id"), default=cns_storage.SCOPE_PUBLIC),
             fact_type=db_type,
-            target_key=str(fact["target_key"]),
+            target_key=str(fact["target_key"]) if allow_plain else "",
             approach_hash=str(fact.get("approach_hash") or ""),
             payload=db_payload,
             verify_receipt_sha=str(fact.get("verify_receipt_sha") or ""),
@@ -778,8 +845,8 @@ def publish_fact(
 
     superseded_leases: list[dict[str, Any]] = []
     with cns_board._flock_path(_cortex_lock_path(root)):
-        seq = _next_fact_seq_unlocked(root)
-        fact_id = _build_fact_id(seq, clean_type, clean_target)
+        seq = _next_fact_seq_unlocked(root, scope_id=norm_scope)
+        fact_id = _build_fact_id(seq, clean_type, clean_target, scope_id=norm_scope)
         fact: dict[str, Any] = {
             "seq": seq,
             "fact_id": fact_id,

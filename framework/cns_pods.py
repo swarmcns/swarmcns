@@ -217,8 +217,18 @@ def _read_repo_config_spi(
             rel = "cns/cns_repo_config.yaml"
     else:
         rel = "cns/cns_repo_config.yaml"
-    registry = cns_storage.StoreRegistry.for_repo(repo_root)
-    store = registry.get_provider(cns_storage.DEFAULT_MOUNT)
+    try:
+        registry = cns_storage.StoreRegistry.for_repo(repo_root)
+        store = registry.get_provider(cns_storage.DEFAULT_MOUNT)
+    except cns_storage.StorageError:
+        # When storage.mounts contains a split epic binding, read repo config directly
+        # from the default git_plain store so diagnostic callers (e.g. doctor_pods)
+        # do not crash or leak hidden-scope epic IDs in exception text.
+        if __package__:
+            from . import cns_storage_git as _csg
+        else:  # pragma: no cover - direct framework/ import path
+            import cns_storage_git as _csg  # type: ignore[no-redef]
+        store = _csg.get_git_plain_store(repo_root)
     caps = store.capabilities()
     ref = cns_storage.ObjRef(backend=caps.backend_id, mount=cns_storage.DEFAULT_MOUNT, logical_key=rel)
     try:
@@ -258,8 +268,18 @@ def _write_repo_config_spi(
     if errs:
         raise ValueError(f"Repository config failed validation: {'; '.join(errs)}")
 
-    registry = cns_storage.StoreRegistry.for_repo(repo_root)
-    store = registry.get_provider(cns_storage.DEFAULT_MOUNT)
+    try:
+        registry = cns_storage.StoreRegistry.for_repo(repo_root)
+        store = registry.get_provider(cns_storage.DEFAULT_MOUNT)
+    except cns_storage.StorageError:
+        # When storage.mounts contains a split epic binding, read repo config directly
+        # from the default git_plain store so diagnostic callers (e.g. doctor_pods)
+        # do not crash or leak hidden-scope epic IDs in exception text.
+        if __package__:
+            from . import cns_storage_git as _csg
+        else:  # pragma: no cover - direct framework/ import path
+            import cns_storage_git as _csg  # type: ignore[no-redef]
+        store = _csg.get_git_plain_store(repo_root)
     caps = store.capabilities()
     ref = cns_storage.ObjRef(backend=caps.backend_id, mount=cns_storage.DEFAULT_MOUNT, logical_key=cfg_rel)
     payload = yaml.safe_dump(dict(cfg_data), sort_keys=False, allow_unicode=True)
@@ -1102,6 +1122,7 @@ def bootstrap_pods(
                     "ref_format": str(mirror_info.get("ref_format") or "files"),
                     "mirror_ok": bool(mirror_info.get("ok")),
                     "upgrade_hint": str(mirror_info.get("upgrade_hint") or ""),
+                    "scope_hint": scope_hint,
                 }
             )
 
@@ -1195,6 +1216,13 @@ def bootstrap_pods(
     if int(plan["recommended_tier"]) >= 2:
         for idx, created in enumerate(pods_created):
             pid = created["pod_id"]
+            hb_scope = str(
+                created.get("scope_hint")
+                or (pods_entries.get(pid) or {}).get("scope_hint")
+                or repo_default_scope
+            )
+            if hb_scope not in ("public", "repo_private", "local_private"):
+                hb_scope = repo_default_scope
             mh = cns_multipod.check_mirror_health(created["mirror_path"]) if has_git_head else None
             cns_multipod.register_pod_heartbeat(
                 root,
@@ -1204,7 +1232,7 @@ def bootstrap_pods(
                 max_agents_hint=int(plan["max_agents_per_pod"]),
                 mirror_health=mh,
                 status="healthy",
-                scope_id="public",
+                scope_id=hb_scope,
             )
 
     doc_report = doctor_pods(root, viewer=eff_viewer)
@@ -1224,6 +1252,108 @@ def bootstrap_pods(
         "failed_relocations": failed_relocations,
         "doctor": doc_report,
     }
+
+
+def _visible_split_epics_for_doctor(
+    root: Path,
+    cfg: Mapping[str, Any],
+    bindings: Mapping[str, Sequence[str]],
+    split_epics_all: Sequence[str],
+    eff_viewer: cns_storage.ViewerContext,
+) -> tuple[set[str], list[str]]:
+    """Compute ``(visible_epic_ids, visible_split_epics)`` safely when config has split bindings."""
+    storage_cfg = cfg.get("storage") if isinstance(cfg.get("storage"), Mapping) else {}
+    raw_mounts = storage_cfg.get("mounts") if isinstance(storage_cfg.get("mounts"), Mapping) else {}
+    split_set = set(split_epics_all)
+
+    # Build a diagnostic copy of cfg without duplicate epic bindings so StoreRegistry opens cleanly.
+    dedup_mounts: dict[str, Any] = {}
+    for mid, mspec in raw_mounts.items():
+        if isinstance(mspec, Mapping):
+            copy_m = dict(mspec)
+            copy_m["epics"] = [
+                str(e).strip()
+                for e in (mspec.get("epics") or [])
+                if str(e).strip() and str(e).strip() not in split_set
+            ]
+            dedup_mounts[str(mid)] = copy_m
+    dedup_cfg = dict(cfg)
+    dedup_storage = dict(storage_cfg)
+    dedup_storage["mounts"] = dedup_mounts
+    dedup_cfg["storage"] = dedup_storage
+
+    registry = cns_storage.StoreRegistry.for_repo(root, config=dedup_cfg)
+    repo_default_scope = _repo_default_scope(root)[0]
+    visible_epic_ids: set[str] = set()
+
+    # Non-split epics visible to viewer on default or bound mounts.
+    specs_dir = root / "specs"
+    if specs_dir.is_dir():
+        for entry in sorted(specs_dir.iterdir()):
+            if not entry.is_dir() or entry.name in split_set:
+                continue
+            meta_dir = cns_config.resolve_epic_meta_dir(entry)
+            if (meta_dir / "EPIC.md").is_file() or (meta_dir / "work").is_dir():
+                default_store = registry.get_provider(cns_storage.DEFAULT_MOUNT)
+                try:
+                    entries = default_store.list_refs(f"specs/{entry.name}", viewer=eff_viewer, recursive=True)
+                except Exception:  # noqa: BLE001
+                    entries = []
+                if entries:
+                    visible_epic_ids.add(entry.name)
+    for mid, mspec in dedup_mounts.items():
+        if not registry.has_mount(mid):
+            continue
+        m_reg = registry.get_mount(mid)
+        if mid != cns_storage.DEFAULT_MOUNT and not eff_viewer.can_see(m_reg.default_scope):
+            continue
+        for eid in mspec.get("epics") or []:
+            try:
+                entries = m_reg.provider.list_refs(f"specs/{eid}", viewer=eff_viewer, recursive=True)
+            except Exception:  # noqa: BLE001
+                entries = []
+            if entries:
+                visible_epic_ids.add(str(eid))
+
+    # For split epics, inspect each bound mount strictly gated by ViewerContext.
+    visible_splits: list[str] = []
+    for eid in split_epics_all:
+        seen_by_viewer = False
+        for mid in bindings.get(eid, ()):
+            if not registry.has_mount(mid):
+                continue
+            m_reg = registry.get_mount(mid)
+            if mid != cns_storage.DEFAULT_MOUNT and not eff_viewer.can_see(m_reg.default_scope):
+                continue
+            try:
+                entries = m_reg.provider.list_refs(f"specs/{eid}", viewer=eff_viewer, recursive=True)
+            except Exception:  # noqa: BLE001
+                entries = []
+            if not entries:
+                continue
+            eff_scope = m_reg.default_scope if mid != cns_storage.DEFAULT_MOUNT else repo_default_scope
+            for ent in entries:
+                lkey = str(getattr(ent.ref, "logical_key", "") or "")
+                parts = lkey.split("/")
+                if len(parts) == 4 and parts[2] in ("_cns", "_eos") and parts[3] == "EPIC.md":
+                    try:
+                        res = m_reg.provider.read(ent.ref, viewer=eff_viewer)
+                        if isinstance(res, cns_storage.Readable):
+                            fm = _parse_front_matter(res.as_text())
+                            ep_sc = str(fm.get("scope_id") or "").strip()
+                            if ep_sc:
+                                eff_scope = _stricter_scope_hint(eff_scope, ep_sc)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
+            if eff_viewer.can_see(eff_scope):
+                seen_by_viewer = True
+                break
+        if seen_by_viewer:
+            visible_epic_ids.add(eid)
+            visible_splits.append(eid)
+
+    return visible_epic_ids, visible_splits
 
 
 def doctor_pods(
@@ -1246,9 +1376,14 @@ def doctor_pods(
     )
     cfg_pods = _configured_pods_map(cfg)
     _bindings, split_epics_all = _epic_mount_bindings(cfg)
-    visible_profiles = discover_epics_profile(root, viewer=eff_viewer)
-    visible_epic_ids = {str(p["epic_id"]) for p in visible_profiles}
-    split_epics = [eid for eid in split_epics_all if eid in visible_epic_ids]
+    if split_epics_all:
+        visible_epic_ids, split_epics = _visible_split_epics_for_doctor(
+            root, cfg, _bindings, split_epics_all, eff_viewer
+        )
+    else:
+        visible_profiles = discover_epics_profile(root, viewer=eff_viewer)
+        visible_epic_ids = {str(p["epic_id"]) for p in visible_profiles}
+        split_epics = []
 
     fleet_state_by_pod: dict[str, dict[str, Any]] = {}
     try:
@@ -1259,17 +1394,31 @@ def doctor_pods(
     except Exception:  # noqa: BLE001
         pass
 
+    hidden_split_visible = False
+    if split_epics_all and not split_epics and eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE):
+        all_bound_scopes_visible = True
+        for eid in split_epics_all:
+            for mid in _bindings.get(eid, ()):
+                mspec = storage_mounts.get(mid) if isinstance(storage_mounts.get(mid), Mapping) else {}
+                mscope = str(mspec.get("default_scope") or "").strip()
+                if mscope and not eff_viewer.can_see(mscope):
+                    all_bound_scopes_visible = False
+                    break
+            if not all_bound_scopes_visible:
+                break
+        hidden_split_visible = all_bound_scopes_visible
+
     warnings: list[str] = []
     if not pin_ok:
         warnings.append(f"Privacy pin check failed: {pin_msg}")
     if split_epics:
         warnings.append(f"Split epic binding(s) detected across multiple mounts: {', '.join(split_epics)}")
-    elif split_epics_all:
+    elif hidden_split_visible:
         warnings.append("Split epic binding(s) detected across multiple mounts.")
 
     all_pod_ids = sorted(set(cfg_pods.keys()) | set(fleet_state_by_pod.keys()))
     pods_out: list[dict[str, Any]] = []
-    overall_healthy = bool(pin_ok and not split_epics_all)
+    overall_healthy = bool(pin_ok and not split_epics and not hidden_split_visible)
 
     for pid in all_pod_ids:
         spec = cfg_pods.get(pid) or {}

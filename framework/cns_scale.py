@@ -200,7 +200,38 @@ def dispatch_projection_sync(
     )
 
 
-def _open_tier1_store(repo_root: Path, *, cfg: Mapping[str, Any] | None = None) -> Any:
+def _effective_non_content_allowlist(
+    raw_allowlist: Sequence[str] | None,
+) -> tuple[str, ...]:
+    """Return validated non-content metadata allowlist (fail-closed)."""
+    if __package__:
+        from . import cns_storage as _cns_storage
+    else:  # pragma: no cover - direct framework/ import path
+        import cns_storage as _cns_storage  # type: ignore[no-redef]
+    if raw_allowlist is not None:
+        return _cns_storage.validate_projection_metadata_allowlist(raw_allowlist)
+    return tuple(sorted(_cns_storage.DEFAULT_ALLOWED_NON_CONTENT_METADATA_FIELDS))
+
+
+def _filter_non_content_metadata(
+    record: Mapping[str, Any] | None,
+    allowlist: Sequence[str] | None,
+) -> dict[str, Any]:
+    """Strip ``record`` strictly to validated non-content allowlisted metadata fields."""
+    if __package__:
+        from . import cns_storage as _cns_storage
+    else:  # pragma: no cover - direct framework/ import path
+        import cns_storage as _cns_storage  # type: ignore[no-redef]
+    eff_allow = _effective_non_content_allowlist(allowlist)
+    return _cns_storage.filter_projection_record_metadata(dict(record or {}), eff_allow)
+
+
+def _open_tier1_store(
+    repo_root: Path,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+    mount_id: str | None = None,
+) -> Any:
     """Lazily open the Tier-1 3-DB WAL ``SqliteLocalStore`` under ``.cns-local/tier1/``."""
     if __package__:
         from . import cns_storage_sqlite
@@ -209,12 +240,16 @@ def _open_tier1_store(repo_root: Path, *, cfg: Mapping[str, Any] | None = None) 
 
     eff = _effective_cfg(repo_root, cfg)
     scfg = cns_config.load_storage_config(eff)
-    db_dir = _tier1_db_dir(repo_root)
+    allow_plain, _meta_allowlist = _projection_policy_from_cfg(eff, mount_id=mount_id or TIER1_MOUNT_ID)
+    in_memory = not allow_plain
+    db_dir = None if in_memory else _tier1_db_dir(repo_root)
     return cns_storage_sqlite.SqliteLocalStore(
         mount_id=TIER1_MOUNT_ID,
         repo_root=repo_root,
         db_dir=db_dir,
         default_scope="repo_private",
+        allow_plaintext_disk_index=allow_plain,
+        in_memory=in_memory,
         max_retry_attempts=int(scfg.get("sqlite_max_retry_attempts", 4)),
         retry_min_s=float(scfg.get("sqlite_retry_min_ms", 25)) / 1000.0,
         retry_max_s=float(scfg.get("sqlite_retry_max_ms", 150)) / 1000.0,
@@ -524,6 +559,7 @@ def rebuild_index(
     eff = _effective_cfg(root, cfg)
     ext_mod = _loaded_ext_module_if_active(eff)
     proj_records_by_scope: dict[str, list[dict[str, Any]]] | None = {} if ext_mod is not None else None
+    proj_restricted_mount_by_scope: dict[str, str] = {}
     store = _open_tier1_store(root, cfg=eff)
     cards_indexed = 0
     edges_indexed = 0
@@ -531,6 +567,7 @@ def rebuild_index(
     leases_indexed = 0
     presence_indexed = 0
     epics_seen: list[str] = []
+    store_is_in_memory = bool(getattr(store, "in_memory", False))
 
     if __package__:
         from . import cns_storage as _cns_storage
@@ -657,6 +694,13 @@ def rebuild_index(
             mount_def_scope = (
                 str(mreg.default_scope) if mount_id != _cns_storage.DEFAULT_MOUNT else None
             )
+            mount_allow_plain, mount_meta_allowlist = _projection_policy_from_cfg(eff, mount_id=mount_id)
+            try:
+                mreg_caps = mreg.provider.capabilities()
+            except Exception:  # noqa: BLE001
+                mreg_caps = None
+            if mreg_caps is not None and not bool(getattr(mreg_caps, "allow_plaintext_disk_index", True)):
+                mount_allow_plain = False
             card_scope_map: dict[str, str] = {}
             if epics:
                 store.clear_card_index(epic_id=ep_id)
@@ -689,6 +733,13 @@ def rebuild_index(
                 deps_raw = fm.get("depends_on")
                 deps = [str(d).strip() for d in deps_raw if str(d).strip()] if isinstance(deps_raw, list) else []
 
+                if mount_allow_plain:
+                    owns_to_store: list[str] = owns
+                    meta_to_store: dict[str, Any] = fm
+                else:
+                    owns_to_store = []
+                    meta_to_store = _filter_non_content_metadata(fm, mount_meta_allowlist)
+
                 store.upsert_card_index(
                     epic_id=ep_id,
                     card_id=card_id,
@@ -699,27 +750,29 @@ def rebuild_index(
                     claim_epoch=epoch_int,
                     priority=str(fm.get("priority") or ""),
                     stage=str(fm.get("stage") or ""),
-                    owns_paths=owns,
+                    owns_paths=owns_to_store,
                     depends_on=deps,
-                    meta=fm,
+                    meta=meta_to_store,
                 )
                 cards_indexed += 1
                 if proj_records_by_scope is not None:
-                    proj_records_by_scope.setdefault(scope_id, []).append(
-                        {
-                            "epic_id": ep_id,
-                            "card_id": card_id,
-                            "card_uid": card_uid,
-                            "scope_id": scope_id,
-                            "status": status,
-                            "owner": owner,
-                            "claim_epoch": epoch_int,
-                            "priority": str(fm.get("priority") or ""),
-                            "stage": str(fm.get("stage") or ""),
-                            "depends_on": deps,
-                            "title": str(fm.get("title") or ""),
-                        }
-                    )
+                    proj_rec: dict[str, Any] = {
+                        "epic_id": ep_id,
+                        "card_id": card_id,
+                        "card_uid": card_uid,
+                        "scope_id": scope_id,
+                        "status": status,
+                        "owner": owner,
+                        "claim_epoch": epoch_int,
+                        "priority": str(fm.get("priority") or ""),
+                        "stage": str(fm.get("stage") or ""),
+                        "depends_on": deps,
+                    }
+                    if mount_allow_plain:
+                        proj_rec["title"] = str(fm.get("title") or "")
+                    else:
+                        proj_restricted_mount_by_scope.setdefault(scope_id, mount_id)
+                    proj_records_by_scope.setdefault(scope_id, []).append(proj_rec)
 
                 if deps:
                     store.replace_card_edges(
@@ -729,7 +782,7 @@ def rebuild_index(
                     )
                     edges_indexed += len(deps)
 
-                if status == "in_progress" and owner and owns:
+                if mount_allow_plain and status == "in_progress" and owner and owns:
                     for pat in owns:
                         store.upsert_path_trie_lease(
                             pattern=pat,
@@ -777,12 +830,15 @@ def rebuild_index(
                         ev_scope = raw_ev_scope if _is_valid_scope_token(raw_ev_scope) else "local_private"
                     else:
                         ev_scope = card_scope_map.get(cid, ev_fallback)
+                    ev_payload_to_store = (
+                        ev if mount_allow_plain else _filter_non_content_metadata(ev, mount_meta_allowlist)
+                    )
                     store.append_card_event_index(
                         epic_id=ep_id,
                         card_id=cid,
                         scope_id=ev_scope,
                         event_type=str(ev.get("event") or ev.get("event_type") or "transition"),
-                        payload=ev,
+                        payload=ev_payload_to_store,
                         created_at=str(ev.get("ts") or _utc_now_iso()),
                     )
                     events_indexed += 1
@@ -830,6 +886,7 @@ def rebuild_index(
                 "rebuild",
                 scope_id=sc_id,
                 records=sc_records,
+                mount_id=proj_restricted_mount_by_scope.get(sc_id),
                 cfg=eff,
             )
             if res is not None:
@@ -837,7 +894,8 @@ def rebuild_index(
 
     out: dict[str, Any] = {
         "ok": True,
-        "db_dir": str(_tier1_db_dir(root)),
+        "db_dir": ":memory:" if store_is_in_memory else str(_tier1_db_dir(root)),
+        "in_memory": store_is_in_memory,
         "epics": epics_seen,
         "cards_indexed": cards_indexed,
         "edges_indexed": edges_indexed,
@@ -952,7 +1010,27 @@ def index_card_transition(
         fsync_mode=str(scfg.get("fsync_mode", "strict")),
     )
 
-    store = _open_tier1_store(root, cfg=eff)
+    target_mount_id: str | None = None
+    try:
+        if __package__:
+            from . import cns_storage as _cs
+        else:  # pragma: no cover - direct framework/ import path
+            import cns_storage as _cs  # type: ignore[no-redef]
+        target_mount_id = _cs.StoreRegistry.for_repo(root).mount_for_epic(epic_id)
+    except Exception:  # noqa: BLE001
+        target_mount_id = None
+
+    allow_plain, meta_allowlist = _projection_policy_from_cfg(eff, mount_id=target_mount_id)
+    if allow_plain:
+        owns_to_store: Sequence[str] = list(owns_paths)
+        meta_to_store: Mapping[str, Any] = meta or {}
+        ev_to_store: Mapping[str, Any] = ev_body
+    else:
+        owns_to_store = ()
+        meta_to_store = _filter_non_content_metadata(meta, meta_allowlist)
+        ev_to_store = _filter_non_content_metadata(ev_body, meta_allowlist)
+
+    store = _open_tier1_store(root, cfg=eff, mount_id=target_mount_id)
     try:
         card_uid = f"{epic_id}/{card_id}"
         store.upsert_card_index(
@@ -965,19 +1043,19 @@ def index_card_transition(
             claim_epoch=int(claim_epoch),
             priority=priority,
             stage=stage,
-            owns_paths=list(owns_paths),
+            owns_paths=owns_to_store,
             depends_on=list(depends_on),
-            meta=meta or {},
+            meta=meta_to_store,
         )
         store.append_card_event_index(
             epic_id=epic_id,
             card_id=card_id,
             scope_id=scope_id,
             event_type=event_type,
-            payload=ev_body,
+            payload=ev_to_store,
             created_at=str(ev_body.get("ts") or _utc_now_iso()),
         )
-        if status == "in_progress" and owner and owns_paths:
+        if allow_plain and status == "in_progress" and owner and owns_paths:
             for pat in owns_paths:
                 store.upsert_path_trie_lease(
                     pattern=str(pat),
@@ -993,25 +1071,29 @@ def index_card_transition(
     finally:
         store.close()
 
+    proj_rec: dict[str, Any] = {
+        "epic_id": epic_id,
+        "card_id": card_id,
+        "card_uid": f"{epic_id}/{card_id}",
+        "scope_id": scope_id,
+        "status": status,
+        "owner": owner,
+        "claim_epoch": int(claim_epoch),
+        "priority": priority,
+        "stage": stage,
+        "depends_on": list(depends_on),
+        "event_type": event_type,
+    }
+    if allow_plain:
+        proj_rec["title"] = str((meta or {}).get("title") or "")
+
     proj_res = dispatch_projection_sync(
         root,
         "upsert",
         scope_id=scope_id,
         entity_id=f"{epic_id}/{card_id}",
-        record={
-            "epic_id": epic_id,
-            "card_id": card_id,
-            "card_uid": f"{epic_id}/{card_id}",
-            "scope_id": scope_id,
-            "status": status,
-            "owner": owner,
-            "claim_epoch": int(claim_epoch),
-            "priority": priority,
-            "stage": stage,
-            "depends_on": list(depends_on),
-            "title": str((meta or {}).get("title") or ""),
-            "event_type": event_type,
-        },
+        record=proj_rec,
+        mount_id=target_mount_id,
         cfg=eff,
     )
     out: dict[str, Any] = {"event_path": str(ev_path), "indexed": True}
@@ -1026,15 +1108,17 @@ def scale_status(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None)
     eff = _effective_cfg(root, cfg)
     scfg = cns_config.load_storage_config(eff)
     mode = str(scfg.get("mode", "git_plain"))
-    db_dir = _tier1_db_dir(root)
+    allow_plain, _meta_allowlist = _projection_policy_from_cfg(eff, mount_id=TIER1_MOUNT_ID)
+    db_dir = _tier1_db_dir(root) if allow_plain else None
     db_sizes: dict[str, int] = {}
-    for name in ("state.sqlite", "leases.sqlite", "board.sqlite"):
-        p = db_dir / name
-        if p.is_file():
-            try:
-                db_sizes[name] = p.stat().st_size
-            except OSError:
-                pass
+    if db_dir is not None:
+        for name in ("state.sqlite", "leases.sqlite", "board.sqlite"):
+            p = db_dir / name
+            if p.is_file():
+                try:
+                    db_sizes[name] = p.stat().st_size
+                except OSError:
+                    pass
 
     epic_dirs = _discover_epic_dirs(root)
     total_cards = 0
@@ -1067,7 +1151,7 @@ def scale_status(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None)
         "repo_root": str(root),
         "storage_mode": mode,
         "fsync_mode": str(scfg.get("fsync_mode", "strict")),
-        "tier1_db_dir": str(db_dir),
+        "tier1_db_dir": ":memory:" if db_dir is None else str(db_dir),
         "db_sizes_bytes": db_sizes,
         "active_worktrees": active_wt,
         "total_cards": total_cards,
