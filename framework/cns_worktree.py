@@ -2738,6 +2738,303 @@ def _cow_copy_regular_file(
     return ("failed", False)
 
 
+def _cow_copy_directory(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    allow_fallback: bool,
+) -> tuple[str, bool]:
+    """Clone a symlink-free, secret-scrubbed directory in a single recursive OS CoW call.
+
+    Uses ``cp -cR`` (APFS ``clonefile``) on macOS and ``cp -a --reflink=auto``
+    (or ``--reflink=always`` when ``allow_fallback=False``) on Linux.
+    ``dst_dir`` must NOT already exist when invoking this helper.
+    """
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        cmd = ["cp", "-cR", "--", str(src_dir), str(dst_dir)]
+    else:
+        reflink_flag = "--reflink=auto" if allow_fallback else "--reflink=always"
+        cmd = ["cp", "-a", reflink_flag, "--", str(src_dir), str(dst_dir)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            shell=False,
+            timeout=120.0,
+        )
+        if proc.returncode == 0:
+            return ("cow", True)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if allow_fallback:
+        shutil.copytree(src_dir, dst_dir, symlinks=False, dirs_exist_ok=True)
+        return ("fallback", True)
+    return ("failed", False)
+
+
+def _audit_cow_directory(
+    src_base: Path,
+    src_entry: Path,
+    resolved_src_root: Path,
+) -> dict[str, Any]:
+    """Audit a directory tree once for symlinks, secrets, escapes, and stat digest."""
+    hasher = hashlib.sha256()
+    eligible_files = 0
+    has_dirty = False
+    skipped: list[dict[str, str]] = []
+    blocked_secrets: list[str] = []
+    skipped_any = False
+
+    for dirpath, dirnames, filenames in os.walk(src_entry, followlinks=False):
+        dp = Path(dirpath)
+        if dp.is_symlink() or not _realpath_path(dp).is_relative_to(resolved_src_root):
+            has_dirty = True
+            skipped_any = True
+            dirnames[:] = []
+            continue
+
+        dirnames.sort()
+        filenames.sort()
+        rel_dp = dp.relative_to(src_entry).as_posix()
+        hasher.update(f"D:{rel_dp}\n".encode("utf-8", errors="surrogateescape"))
+
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dpath = dp / dname
+            sub_rel = dpath.relative_to(src_base).as_posix()
+            if dpath.is_symlink():
+                skipped.append({"entry": sub_rel, "reason": "symlink"})
+                has_dirty = True
+                skipped_any = True
+                continue
+            if _is_secret_or_env_relpath(sub_rel, include_env_variants=True):
+                skipped.append({"entry": sub_rel, "reason": "secret_or_env_blocked"})
+                blocked_secrets.append(sub_rel)
+                has_dirty = True
+                skipped_any = True
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            src_file = dp / fname
+            file_rel = src_file.relative_to(src_base).as_posix()
+            try:
+                fst = os.lstat(src_file)
+            except OSError:
+                skipped.append({"entry": file_rel, "reason": "missing"})
+                has_dirty = True
+                skipped_any = True
+                continue
+            if stat.S_ISLNK(fst.st_mode):
+                skipped.append({"entry": file_rel, "reason": "symlink"})
+                has_dirty = True
+                skipped_any = True
+                continue
+            if not stat.S_ISREG(fst.st_mode):
+                skipped.append({"entry": file_rel, "reason": "non_regular"})
+                has_dirty = True
+                skipped_any = True
+                continue
+            if _is_secret_or_env_relpath(file_rel, include_env_variants=True):
+                skipped.append({"entry": file_rel, "reason": "secret_or_env_blocked"})
+                blocked_secrets.append(file_rel)
+                has_dirty = True
+                skipped_any = True
+                continue
+            if not _realpath_path(src_file).is_relative_to(resolved_src_root):
+                skipped.append({"entry": file_rel, "reason": "symlink_escape"})
+                has_dirty = True
+                skipped_any = True
+                continue
+            eligible_files += 1
+            rel_f = src_file.relative_to(src_entry).as_posix()
+            hasher.update(
+                f"F:{rel_f}:{fst.st_size}:{fst.st_mtime_ns}\n".encode(
+                    "utf-8", errors="surrogateescape"
+                )
+            )
+
+    return {
+        "eligible_files": eligible_files,
+        "has_dirty": has_dirty,
+        "skipped": skipped,
+        "blocked_secrets": blocked_secrets,
+        "skipped_any": skipped_any,
+        "snapshot_digest": hasher.hexdigest(),
+    }
+
+
+def _resolve_safe_warm_cache_root(
+    src_base: Path,
+    warm_cache_dir: Path | str | None,
+) -> Path:
+    """Resolve and confine the warm-cache directory without following symlinks."""
+    if warm_cache_dir is not None:
+        base = Path(warm_cache_dir).expanduser()
+        if base.is_symlink():
+            raise WorktreeError(f"Refusing symlinked warm_cache_dir: {base}")
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+    cns_local = src_base / ".cns-local"
+    if cns_local.is_symlink():
+        raise WorktreeError(f"Refusing symlinked .cns-local directory: {cns_local}")
+    wc_root = cns_local / "warm-cache"
+    if wc_root.is_symlink():
+        raise WorktreeError(f"Refusing symlinked warm-cache directory: {wc_root}")
+    wc_root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(wc_root, 0o700)
+    except OSError:
+        pass
+    return wc_root
+
+
+def _ensure_scrubbed_warm_cache_snapshot(
+    src_base: Path,
+    src_entry: Path,
+    rel: str,
+    audit: dict[str, Any],
+    *,
+    resolved_src_root: Path,
+    warm_cache_dir: Path | str | None,
+    allow_fallback: bool,
+) -> tuple[Path | None, bool, bool, int, int]:
+    """Ensure a symlink-free, secret-scrubbed warm-cache snapshot exists for ``src_entry``.
+
+    Returns ``(snapshot_dir_or_none, cache_hit, built_now, scrub_cow_files, scrub_fallback_files)``.
+    """
+    wc_root = _resolve_safe_warm_cache_root(src_base, warm_cache_dir)
+    digest16 = str(audit["snapshot_digest"])[:16]
+    rel_key = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:8]
+    snap_bundle = wc_root / f"{digest16}-{rel_key}"
+    snap_dir = snap_bundle / "tree"
+    manifest_path = snap_bundle / "manifest.json"
+
+    if (
+        not snap_bundle.is_symlink()
+        and not snap_dir.is_symlink()
+        and not manifest_path.is_symlink()
+        and snap_dir.is_dir()
+        and manifest_path.is_file()
+    ):
+        try:
+            meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(meta, dict)
+                and meta.get("snapshot_digest") == audit["snapshot_digest"]
+                and meta.get("rel") == rel
+                and meta.get("scrubbed") is True
+            ):
+                return snap_dir, True, False, 0, 0
+        except (OSError, ValueError, TypeError):
+            pass
+
+    if snap_bundle.is_symlink():
+        raise WorktreeError(f"Refusing symlinked warm-cache snapshot: {snap_bundle}")
+    snap_bundle.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(snap_bundle, 0o700)
+    except OSError:
+        pass
+    stage_dir = snap_bundle / f".stage-{os.getpid()}-{int(time.time() * 1000)}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    scrub_cow = 0
+    scrub_fb = 0
+    for dirpath, dirnames, filenames in os.walk(src_entry, followlinks=False):
+        dp = Path(dirpath)
+        if dp.is_symlink() or not _realpath_path(dp).is_relative_to(resolved_src_root):
+            dirnames[:] = []
+            continue
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not (dp / d).is_symlink()
+            and not _is_secret_or_env_relpath(
+                (dp / d).relative_to(src_base).as_posix(),
+                include_env_variants=True,
+            )
+        ]
+        rel_sub = dp.relative_to(src_entry)
+        dst_sub = stage_dir / rel_sub
+        dst_sub.mkdir(parents=True, exist_ok=True)
+        for fname in filenames:
+            src_file = dp / fname
+            file_rel = src_file.relative_to(src_base).as_posix()
+            try:
+                fst = os.lstat(src_file)
+            except OSError:
+                continue
+            if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                continue
+            if _is_secret_or_env_relpath(file_rel, include_env_variants=True):
+                continue
+            if not _realpath_path(src_file).is_relative_to(resolved_src_root):
+                continue
+            mode_used, ok_copy = _cow_copy_regular_file(
+                src_file, dst_sub / fname, allow_fallback=allow_fallback
+            )
+            if not ok_copy:
+                return None, False, False, scrub_cow, scrub_fb
+            if mode_used == "cow":
+                scrub_cow += 1
+            else:
+                scrub_fb += 1
+
+    if not snap_dir.exists():
+        os.replace(stage_dir, snap_dir)
+    manifest_payload = {
+        "snapshot_digest": audit["snapshot_digest"],
+        "rel": rel,
+        "scrubbed": True,
+        "eligible_files": audit["eligible_files"],
+        "blocked_secrets": audit["blocked_secrets"],
+    }
+    manifest_tmp = snap_bundle / f".manifest-{os.getpid()}.tmp"
+    manifest_tmp.write_text(json.dumps(manifest_payload, indent=2, sort_keys=True), encoding="utf-8")
+    try:
+        os.chmod(manifest_tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(manifest_tmp, manifest_path)
+    return snap_dir, False, True, scrub_cow, scrub_fb
+
+
+def _merge_cloned_dir_no_overwrite(
+    cloned_src: Path,
+    dst_entry: Path,
+    src_base: Path,
+    rel: str,
+) -> tuple[bool, int, list[dict[str, str]]]:
+    """Move non-existing entries from a single-shot cloned staging dir into ``dst_entry``."""
+    moved_any = False
+    skipped_items: list[dict[str, str]] = []
+    moved_count = 0
+    for dirpath, dirnames, filenames in os.walk(cloned_src, followlinks=False):
+        dp = Path(dirpath)
+        rel_sub = dp.relative_to(cloned_src)
+        target_dir = dst_entry / rel_sub
+        if target_dir.is_symlink():
+            dirnames[:] = []
+            continue
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for fname in filenames:
+            sfile = dp / fname
+            dfile = target_dir / fname
+            file_rel = f"{rel}/{(rel_sub / fname).as_posix()}" if str(rel_sub) != "." else f"{rel}/{fname}"
+            if dfile.exists() or dfile.is_symlink():
+                skipped_items.append({"entry": file_rel, "reason": "exists"})
+                continue
+            os.replace(sfile, dfile)
+            moved_count += 1
+            moved_any = True
+    return moved_any, moved_count, skipped_items
+
+
 def seed_worktree_cow(
     src_root: Path | str,
     dst_worktree: Path | str,
@@ -2746,10 +3043,16 @@ def seed_worktree_cow(
     clone_mode: str = "standard",
     repo_trusted: bool = True,
     allow_fallback: bool = True,
+    warm_cache_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Safely seed non-secret directories/files into a linked worktree via OS copy-on-write.
+    """Safely seed non-secret directories/files into a linked worktree via single-shot OS CoW.
 
     100% no-op unless ``clone_mode == "cow"`` and ``seed_paths`` is non-empty.
+    Clean directories are cloned directly via a single recursive OS CoW call
+    (``cp -cR`` on macOS / ``cp -a --reflink=auto`` on Linux). Directories
+    containing symlinks, non-regular entries, or secret/env paths are scrubbed
+    once into a symlink-free warm-cache snapshot under ``.cns-local/warm-cache/``
+    (or ``warm_cache_dir``) and then cloned in a single recursive CoW call.
     """
     eff_mode = str(clone_mode or "standard").strip().lower() or "standard"
     raw_entries = list(seed_paths) if seed_paths is not None else []
@@ -3009,6 +3312,9 @@ def seed_worktree_cow(
     blocked_secrets: list[str] = []
     cow_files = 0
     fallback_files = 0
+    cow_dir_calls = 0
+    warm_cache_hits = 0
+    warm_cache_builds = 0
 
     for rel, src_entry, dst_entry in entry_pairs:
         try:
@@ -3064,72 +3370,140 @@ def seed_worktree_cow(
             skipped.append({"entry": rel, "reason": "non_regular"})
             continue
 
-        copied_any = False
-        skipped_any = False
-        for dirpath, dirnames, filenames in os.walk(src_entry, followlinks=False):
-            dp = Path(dirpath)
-            if dp.is_symlink() or not _realpath_path(dp).is_relative_to(resolved_src_root):
-                dirnames[:] = []
-                continue
+        audit = _audit_cow_directory(src_base, src_entry, resolved_src_root)
+        skipped.extend(audit["skipped"])
+        blocked_secrets.extend(audit["blocked_secrets"])
+        eligible_files = int(audit["eligible_files"])
+        skipped_any = bool(audit["skipped_any"])
 
-            kept_dirs: list[str] = []
-            for dname in dirnames:
-                dpath = dp / dname
-                sub_rel = dpath.relative_to(src_base).as_posix()
-                if dpath.is_symlink():
-                    skipped.append({"entry": sub_rel, "reason": "symlink"})
-                    skipped_any = True
-                    continue
-                if _is_secret_or_env_relpath(sub_rel, include_env_variants=True):
-                    skipped.append({"entry": sub_rel, "reason": "secret_or_env_blocked"})
-                    blocked_secrets.append(sub_rel)
-                    skipped_any = True
-                    continue
-                kept_dirs.append(dname)
-            dirnames[:] = kept_dirs
+        if eligible_files == 0:
+            if not skipped_any and not dst_entry.exists():
+                dst_entry.mkdir(parents=True, exist_ok=True)
+            if skipped_any:
+                skipped.append({"entry": rel, "reason": "no_eligible_files"})
+            continue
 
-            rel_sub = dp.relative_to(src_entry)
-            dst_dir = dst_entry / rel_sub
-            if dst_dir.is_symlink():
-                continue
-            dst_dir.mkdir(parents=True, exist_ok=True)
-
-            for fname in filenames:
-                src_file = dp / fname
-                file_rel = src_file.relative_to(src_base).as_posix()
-                try:
-                    fst = os.lstat(src_file)
-                except OSError:
-                    skipped.append({"entry": file_rel, "reason": "missing"})
-                    skipped_any = True
-                    continue
-                if stat.S_ISLNK(fst.st_mode):
-                    skipped.append({"entry": file_rel, "reason": "symlink"})
-                    skipped_any = True
-                    continue
-                if not stat.S_ISREG(fst.st_mode):
-                    skipped.append({"entry": file_rel, "reason": "non_regular"})
-                    skipped_any = True
-                    continue
-                if _is_secret_or_env_relpath(file_rel, include_env_variants=True):
-                    skipped.append({"entry": file_rel, "reason": "secret_or_env_blocked"})
-                    blocked_secrets.append(file_rel)
-                    skipped_any = True
-                    continue
-                if not _realpath_path(src_file).is_relative_to(resolved_src_root):
-                    skipped.append({"entry": file_rel, "reason": "symlink_escape"})
-                    skipped_any = True
-                    continue
-
-                dst_file = dst_dir / fname
-                if dst_file.exists() or dst_file.is_symlink():
-                    skipped.append({"entry": file_rel, "reason": "exists"})
-                    skipped_any = True
-                    continue
-
-                mode_used, ok_copy = _cow_copy_regular_file(
-                    src_file, dst_file, allow_fallback=bool(allow_fallback)
+        clone_source = src_entry
+        if audit["has_dirty"]:
+            try:
+                snap_dir, cache_hit, built_now, _scrub_cow, scrub_fb = _ensure_scrubbed_warm_cache_snapshot(
+                    src_base,
+                    src_entry,
+                    rel,
+                    audit,
+                    resolved_src_root=resolved_src_root,
+                    warm_cache_dir=warm_cache_dir,
+                    allow_fallback=bool(allow_fallback),
                 )
+            except WorktreeError as exc:
+                gate = evaluate_worktree_cow_seed_gate(
+                    cow_opted_in=True,
+                    repo_trusted_or_local_seed=True,
+                    paths_lexical_safe=True,
+                    no_symlink_escape=False,
+                    no_secret_or_env_match=True,
+                    no_active_git_op=True,
+                    cow_copy_succeeded=False,
+                    allow_safe_copy_fallback=bool(allow_fallback),
+                )
+                return {
+                    "ok": False,
+                    "decision": gate["decision"],
+                    "allow": gate["allow"],
+                    "clone_mode": eff_mode,
+                    "error": str(exc),
+                    "seeded": seeded,
+                    "skipped": skipped,
+                    "blocked_secrets": blocked_secrets,
+                    "cow_files": cow_files,
+                    "fallback_files": fallback_files,
+                    "cow_dir_calls": cow_dir_calls,
+                    "warm_cache_hits": warm_cache_hits,
+                    "warm_cache_builds": warm_cache_builds,
+                    "active_git_op": None,
+                }
+            if snap_dir is None:
+                gate = evaluate_worktree_cow_seed_gate(
+                    cow_opted_in=True,
+                    repo_trusted_or_local_seed=True,
+                    paths_lexical_safe=True,
+                    no_symlink_escape=True,
+                    no_secret_or_env_match=True,
+                    no_active_git_op=True,
+                    cow_copy_succeeded=False,
+                    allow_safe_copy_fallback=False,
+                )
+                return {
+                    "ok": False,
+                    "decision": gate["decision"],
+                    "allow": gate["allow"],
+                    "clone_mode": eff_mode,
+                    "error": f"COW warm-cache snapshot failed for {rel!r} with fallback disabled",
+                    "seeded": seeded,
+                    "skipped": skipped,
+                    "blocked_secrets": blocked_secrets,
+                    "cow_files": cow_files,
+                    "fallback_files": fallback_files,
+                    "cow_dir_calls": cow_dir_calls,
+                    "warm_cache_hits": warm_cache_hits,
+                    "warm_cache_builds": warm_cache_builds,
+                    "active_git_op": None,
+                }
+            if cache_hit:
+                warm_cache_hits += 1
+            if built_now:
+                warm_cache_builds += 1
+            if scrub_fb > 0:
+                fallback_files += scrub_fb
+            clone_source = snap_dir
+
+        if not dst_entry.exists():
+            mode_used, ok_copy = _cow_copy_directory(
+                clone_source, dst_entry, allow_fallback=bool(allow_fallback)
+            )
+            cow_dir_calls += 1
+            if not ok_copy:
+                gate = evaluate_worktree_cow_seed_gate(
+                    cow_opted_in=True,
+                    repo_trusted_or_local_seed=True,
+                    paths_lexical_safe=True,
+                    no_symlink_escape=True,
+                    no_secret_or_env_match=True,
+                    no_active_git_op=True,
+                    cow_copy_succeeded=False,
+                    allow_safe_copy_fallback=False,
+                )
+                return {
+                    "ok": False,
+                    "decision": gate["decision"],
+                    "allow": gate["allow"],
+                    "clone_mode": eff_mode,
+                    "error": f"COW directory clone failed for {rel!r} with fallback disabled",
+                    "seeded": seeded,
+                    "skipped": skipped,
+                    "blocked_secrets": blocked_secrets,
+                    "cow_files": cow_files,
+                    "fallback_files": fallback_files,
+                    "cow_dir_calls": cow_dir_calls,
+                    "warm_cache_hits": warm_cache_hits,
+                    "warm_cache_builds": warm_cache_builds,
+                    "active_git_op": None,
+                }
+            if mode_used == "cow":
+                cow_files += eligible_files
+            else:
+                fallback_files += eligible_files
+            copied_any = True
+        else:
+            with tempfile.TemporaryDirectory(
+                prefix=".cns-cow-stage-",
+                dir=str(dst_entry.parent),
+            ) as tmp_stage:
+                staged_dst = Path(tmp_stage) / "tree"
+                mode_used, ok_copy = _cow_copy_directory(
+                    clone_source, staged_dst, allow_fallback=bool(allow_fallback)
+                )
+                cow_dir_calls += 1
                 if not ok_copy:
                     gate = evaluate_worktree_cow_seed_gate(
                         cow_opted_in=True,
@@ -3146,19 +3520,27 @@ def seed_worktree_cow(
                         "decision": gate["decision"],
                         "allow": gate["allow"],
                         "clone_mode": eff_mode,
-                        "error": f"COW copy failed for {file_rel!r} with fallback disabled",
+                        "error": f"COW directory clone failed for {rel!r} with fallback disabled",
                         "seeded": seeded,
                         "skipped": skipped,
                         "blocked_secrets": blocked_secrets,
                         "cow_files": cow_files,
                         "fallback_files": fallback_files,
+                        "cow_dir_calls": cow_dir_calls,
+                        "warm_cache_hits": warm_cache_hits,
+                        "warm_cache_builds": warm_cache_builds,
                         "active_git_op": None,
                     }
+                copied_any, moved_count, merge_skipped = _merge_cloned_dir_no_overwrite(
+                    staged_dst, dst_entry, src_base, rel
+                )
+                if merge_skipped:
+                    skipped.extend(merge_skipped)
+                    skipped_any = True
                 if mode_used == "cow":
-                    cow_files += 1
+                    cow_files += moved_count
                 else:
-                    fallback_files += 1
-                copied_any = True
+                    fallback_files += moved_count
 
         if copied_any:
             seeded.append(rel)
@@ -3186,6 +3568,9 @@ def seed_worktree_cow(
         "blocked_secrets": blocked_secrets,
         "cow_files": cow_files,
         "fallback_files": fallback_files,
+        "cow_dir_calls": cow_dir_calls,
+        "warm_cache_hits": warm_cache_hits,
+        "warm_cache_builds": warm_cache_builds,
         "active_git_op": None,
     }
 

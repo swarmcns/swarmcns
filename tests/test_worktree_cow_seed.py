@@ -214,8 +214,11 @@ def test_cow_seed_cp_invocation_and_fallback_behavior(
         if isinstance(cmd, list) and cmd and cmd[0] == "cp":
             seen_cmds.append(cmd)
             assert kwargs.get("shell") is False
-            # Actually copy using real cp or shutil so dst exists
-            Path(cmd[-1]).write_bytes(Path(cmd[-2]).read_bytes())
+            src_p, dst_p = Path(cmd[-2]), Path(cmd[-1])
+            if src_p.is_dir():
+                cns_worktree.shutil.copytree(src_p, dst_p, symlinks=False, dirs_exist_ok=True)
+            else:
+                dst_p.write_bytes(src_p.read_bytes())
             return subprocess.CompletedProcess(cmd, 0, "", "")
         return real_run(cmd, **kwargs)
 
@@ -225,11 +228,13 @@ def test_cow_seed_cp_invocation_and_fallback_behavior(
     assert res_cow["decision"] == "allow_cow_cloned"
     assert res_cow["cow_files"] == 1
     assert res_cow["fallback_files"] == 0
+    assert res_cow["cow_dir_calls"] == 1
+    assert len(seen_cmds) == 1
     assert seen_cmds and "--" in seen_cmds[0]
     if sys.platform == "darwin":
-        assert seen_cmds[0][:3] == ["cp", "-c", "--"]
+        assert seen_cmds[0][:3] == ["cp", "-cR", "--"]
     else:
-        assert seen_cmds[0][:3] == ["cp", "--reflink=always", "--"]
+        assert seen_cmds[0][:4] == ["cp", "-a", "--reflink=auto", "--"]
 
     # Simulate unsupported COW filesystem (cp exits non-zero) -> fallback when allow_fallback=True
     (wt / "dist" / "bundle.js").unlink()

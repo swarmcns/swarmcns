@@ -6916,7 +6916,7 @@ def _collect_autopilot_dry_run_payload(
                 if not _viewer_can_see_scope(_eff_v, ep_scope):
                     continue
                 cards, _ = ctx.epic_mod.load_cards(ep, viewer=_eff_v)
-                for rc in ctx.epic_mod.ready_cards(cards, repo_root=ctx.repo_root):
+                for rc in ctx.epic_mod.ready_cards(cards, repo_root=ctx.repo_root, epic=ep, viewer=_eff_v):
                     if str(getattr(rc, "read_state", "readable") or "readable") in ("locked", "redacted"):
                         continue
                     rc_meta = getattr(rc, "meta", None) if isinstance(getattr(rc, "meta", None), dict) else {}

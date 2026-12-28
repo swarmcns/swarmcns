@@ -912,6 +912,226 @@ def classify_blast_radius(
     }
 
 
+def _split_origin_ref(raw: str | None) -> tuple[str, str] | None:
+    """Parse ``<EPIC_ID>/<CARD_ID>`` into ``(epic_id, card_id)`` or return None."""
+    if not raw or not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if "/" not in val:
+        return None
+    parts = val.split("/")
+    if len(parts) != 2:
+        return None
+    ep_id, cid = parts[0].strip(), parts[1].strip()
+    if not ep_id or not cid:
+        return None
+    if not re.fullmatch(r"EPIC_\d+_[A-Z0-9]{3}", ep_id):
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", cid):
+        return None
+    return ep_id, cid
+
+
+def _resolve_verified_origin_lineage(
+    *,
+    receipt_path: Path,
+    actual_hash: str | None,
+    parsed_epic: str | None,
+    parsed_card: str | None,
+    expected_epic_name: str,
+    expected_card_id: str | None,
+    repo_root: Path | None,
+    promoted_from: str | None = None,
+    allowed_origin_epics: Sequence[str] | None = None,
+) -> tuple[bool, str | None, str | None, str | None]:
+    """Verify moved/split origin-epic lineage without mutating immutable receipt bytes.
+
+    Returns ``(verified, source, origin_epic, origin_card)``.
+    Fail-closed: only accepts origin epics proven by either:
+      1. Reciprocal on-disk ``promoted_from`` <-> ``status: moved`` + ``moved_to`` links
+         respecting ``PRIV-06`` (a public target never launders a private origin receipt).
+      2. A non-symlink ``split_lineage_receipt.json`` record linking the origin epic/card
+         to the target epic/card (and matching ``actual_hash`` whenever hashes are recorded).
+      3. An explicit caller-supplied ``allowed_origin_epics`` allowlist when matching the
+         parsed epic and verified card binding.
+    """
+    if not parsed_epic or parsed_epic == expected_epic_name:
+        return False, None, None, None
+
+    epic_mod = _epic_mod()
+    eff_root = repo_root
+    if eff_root is None:
+        try:
+            eff_root = epic_mod.find_repo_root(receipt_path)
+        except Exception:
+            eff_root = None
+
+    target_folder = epic_mod.find_epic_folder(eff_root, expected_epic_name) if eff_root is not None else None
+    target_is_priv = False
+    if target_folder is not None:
+        try:
+            target_is_priv = bool(epic_mod._is_private_epic_context(epic_mod.Epic(target_folder), eff_root))
+        except Exception:
+            target_is_priv = False
+
+    def _origin_priv_allowed(origin_folder: Path | None, origin_card_obj: Any = None) -> bool:
+        if origin_folder is None:
+            return True
+        try:
+            origin_priv = bool(epic_mod._is_private_card_or_epic_target(origin_folder, origin_card_obj, eff_root))
+        except Exception:
+            return False
+        # PRIV-06: never launder a private origin receipt into a public target card.
+        if origin_priv and not target_is_priv:
+            return False
+        return True
+
+    # 1. Check split_lineage_receipt.json (in target meta dir, target evidence dir, or receipt parent)
+    lineage_candidates: list[Path] = []
+    if target_folder is not None:
+        try:
+            t_meta = epic_mod.cns_config.resolve_epic_meta_dir(target_folder)
+            lineage_candidates.append(t_meta / "split_lineage_receipt.json")
+            lineage_candidates.append(t_meta / "evidence" / "split_lineage_receipt.json")
+        except Exception:
+            pass
+        lineage_candidates.append(target_folder / "evidence" / "split_lineage_receipt.json")
+    lineage_candidates.append(receipt_path.parent / "split_lineage_receipt.json")
+
+    seen_lineage_paths: set[str] = set()
+    for lp in lineage_candidates:
+        try:
+            key_s = str(lp)
+            if key_s in seen_lineage_paths:
+                continue
+            seen_lineage_paths.add(key_s)
+            if lp.is_symlink() or not lp.is_file():
+                continue
+            data = json.loads(lp.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        # Validate origin -> target link and optional recorded receipt SHA-256
+        entries: list[dict[str, Any]] = []
+        raw_src_ep = str(data.get("source_epic") or data.get("origin_epic") or "").strip()
+        raw_dst_ep = str(data.get("target_epic") or "").strip()
+        children = data.get("children")
+        if isinstance(children, list):
+            for ch in children:
+                if isinstance(ch, dict):
+                    entries.append(ch)
+        cards_map = data.get("cards")
+        if isinstance(cards_map, list):
+            for cm in cards_map:
+                if isinstance(cm, dict):
+                    entries.append(cm)
+        if not entries and raw_src_ep:
+            entries.append(data)
+
+        for ent in entries:
+            ent_src_ep = str(ent.get("source_epic") or ent.get("origin_epic") or raw_src_ep).strip()
+            ent_dst_ep = str(ent.get("target_epic") or raw_dst_ep).strip()
+            ent_src_card = str(ent.get("source_card") or ent.get("origin_card") or "").strip() or None
+            ent_dst_card = str(ent.get("target_card") or ent.get("card_id") or "").strip() or None
+            if ent_src_ep != parsed_epic:
+                continue
+            if ent_dst_ep and ent_dst_ep != expected_epic_name:
+                continue
+            if ent_dst_card and expected_card_id and ent_dst_card != expected_card_id:
+                continue
+            if ent_src_card and parsed_card and ent_src_card != parsed_card:
+                continue
+            if not ent_src_card and expected_card_id and parsed_card and parsed_card != expected_card_id:
+                continue
+            # If the lineage manifest pins receipt hashes, enforce exact SHA-256 match.
+            rec_hashes = ent.get("evidence_hashes") if isinstance(ent.get("evidence_hashes"), dict) else data.get("evidence_hashes")
+            ent_sha = str(ent.get("receipt_sha256") or "").strip()
+            if ent_sha and (not actual_hash or ent_sha != actual_hash):
+                continue
+            if isinstance(rec_hashes, dict):
+                rname = receipt_path.name
+                matched_pinned = None
+                for hk, hv in rec_hashes.items():
+                    if str(hk).endswith(rname):
+                        matched_pinned = str(hv).strip()
+                        break
+                if matched_pinned and (not actual_hash or matched_pinned != actual_hash):
+                    continue
+            orig_folder = epic_mod.find_epic_folder(eff_root, ent_src_ep) if eff_root is not None else None
+            if not _origin_priv_allowed(orig_folder, None):
+                continue
+            return True, "split_lineage_receipt", ent_src_ep, (ent_src_card or parsed_card)
+
+    # 2. Check reciprocal promoted_from <-> moved_to links
+    pf_raw = promoted_from
+    if not pf_raw and target_folder is not None and expected_card_id:
+        try:
+            t_meta = epic_mod.cns_config.resolve_epic_meta_dir(target_folder)
+            t_card_path = t_meta / "work" / f"{expected_card_id}.md"
+            if t_card_path.is_file() and not t_card_path.is_symlink():
+                t_card = epic_mod.parse_card(t_card_path)
+                if not t_card.error:
+                    pf_raw = t_card.opt("promoted_from")
+        except Exception:
+            pf_raw = None
+
+    pf_pair = _split_origin_ref(pf_raw)
+    if pf_pair is not None and eff_root is not None:
+        pf_epic, pf_card = pf_pair
+        # Follow up to MAX_MOVED_HOPS backwards via promoted_from chain if needed
+        cur_origin_ep = pf_epic
+        cur_origin_card = pf_card
+        cur_target_ref = f"{expected_epic_name}/{expected_card_id}" if expected_card_id else None
+        visited: set[tuple[str, str]] = set()
+        for _hop in range(getattr(epic_mod, "MAX_MOVED_HOPS", 5)):
+            if (cur_origin_ep, cur_origin_card) in visited:
+                break
+            visited.add((cur_origin_ep, cur_origin_card))
+            orig_folder = epic_mod.find_epic_folder(eff_root, cur_origin_ep)
+            if orig_folder is None:
+                break
+            try:
+                o_meta = epic_mod.cns_config.resolve_epic_meta_dir(orig_folder)
+                o_card_path = o_meta / "work" / f"{cur_origin_card}.md"
+                if not o_card_path.is_file() or o_card_path.is_symlink():
+                    break
+                o_card = epic_mod.parse_card(o_card_path)
+            except Exception:
+                break
+            if o_card.error:
+                break
+            if not _origin_priv_allowed(orig_folder, o_card):
+                break
+            # Require reciprocal stub: origin must be status: moved pointing to current target!
+            if o_card.status != "moved":
+                break
+            o_moved_to = (o_card.opt("moved_to") or "").strip()
+            if cur_target_ref is not None:
+                if o_moved_to != cur_target_ref:
+                    break
+            elif not o_moved_to.startswith(f"{expected_epic_name}/"):
+                break
+            if cur_origin_ep == parsed_epic and (parsed_card is None or parsed_card == cur_origin_card):
+                return True, "promoted_from_reciprocal", cur_origin_ep, cur_origin_card
+            # Walk further up promoted_from chain if origin itself was promoted
+            next_pf = _split_origin_ref(o_card.opt("promoted_from"))
+            if next_pf is None:
+                break
+            cur_target_ref = f"{cur_origin_ep}/{cur_origin_card}"
+            cur_origin_ep, cur_origin_card = next_pf
+
+    # 3. Explicit caller-provided allowlist (only when card id matches expected or no expected card id)
+    if allowed_origin_epics:
+        allowed_set = {str(x).strip() for x in allowed_origin_epics if str(x or "").strip()}
+        if parsed_epic in allowed_set and (expected_card_id is None or parsed_card == expected_card_id):
+            orig_folder = epic_mod.find_epic_folder(eff_root, parsed_epic) if eff_root is not None else None
+            if _origin_priv_allowed(orig_folder, None):
+                return True, "allowed_origin_epics", parsed_epic, parsed_card
+
+    return False, None, None, None
+
+
 def parse_verify_receipt(
     receipt_path: Path,
     raw_ref: str,
@@ -920,6 +1140,8 @@ def parse_verify_receipt(
     expected_card_id: str | None = None,
     expected_epic_name: str | None = None,
     repo_root: Path | None = None,
+    promoted_from: str | None = None,
+    allowed_origin_epics: Sequence[str] | None = None,
 ) -> dict[str, Any] | None:
     """Parse an EOS verification receipt log (v1 or v2) and verify binding, PASS/0, and SHA-256."""
     if not receipt_path.is_file():
@@ -1001,13 +1223,36 @@ def parse_verify_receipt(
         actual_hash = None
 
     hash_matches = bool(recorded_hash and actual_hash and recorded_hash == actual_hash)
+    lineage_verified = False
+    lineage_source: str | None = None
+    origin_epic: str | None = None
+    origin_card: str | None = None
+    if expected_epic_name is not None and parsed_epic and parsed_epic != expected_epic_name:
+        lineage_verified, lineage_source, origin_epic, origin_card = _resolve_verified_origin_lineage(
+            receipt_path=receipt_path,
+            actual_hash=actual_hash,
+            parsed_epic=parsed_epic,
+            parsed_card=parsed_card,
+            expected_epic_name=expected_epic_name,
+            expected_card_id=expected_card_id,
+            repo_root=repo_root,
+            promoted_from=promoted_from,
+            allowed_origin_epics=allowed_origin_epics,
+        )
+
     card_matches: bool | None = (
-        bool(parsed_card and parsed_card == expected_card_id)
+        bool(
+            parsed_card
+            and (
+                parsed_card == expected_card_id
+                or (lineage_verified and origin_card and parsed_card == origin_card)
+            )
+        )
         if expected_card_id is not None
         else None
     )
     epic_matches: bool | None = (
-        bool(parsed_epic and parsed_epic == expected_epic_name)
+        bool(parsed_epic and (parsed_epic == expected_epic_name or lineage_verified))
         if expected_epic_name is not None
         else None
     )
@@ -1032,6 +1277,10 @@ def parse_verify_receipt(
         "epic_name": parsed_epic,
         "card_matches": card_matches,
         "epic_matches": epic_matches,
+        "lineage_verified": lineage_verified,
+        "lineage_source": lineage_source,
+        "origin_epic": origin_epic if lineage_verified else None,
+        "origin_card": origin_card if lineage_verified else None,
         "agent": agent_m.group(1).strip() if agent_m else None,
         "claim_epoch": claim_epoch,
         "status": status,
@@ -2304,6 +2553,7 @@ def check_receipt_integrity(
             expected_card_id=card.id,
             expected_epic_name=(epic_obj.name if epic_obj is not None else None),
             repo_root=root,
+            promoted_from=card.opt("promoted_from"),
         )
         if rec is None:
             continue
@@ -6707,6 +6957,7 @@ def compute_proof_readiness_snapshot(
                     expected_card_id=c.id,
                     expected_epic_name=ep.name,
                     repo_root=root,
+                    promoted_from=c.opt("promoted_from"),
                 )
                 if rec is not None:
                     recs.append(rec)

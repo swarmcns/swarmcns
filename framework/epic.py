@@ -4003,14 +4003,202 @@ def find_cycles(cards: dict[str, Card]) -> list[list[str]]:
     return cycles
 
 
-def dep_done(cards: dict[str, Card], dep: str, follow: dict[str, str | None] | None = None) -> bool:
-    """True when `dep` is a card here that is done, or a moved card whose target (via `follow`) is done."""
+def _epic_from_cards(cards: dict[str, Card], repo_root: Path | None = None) -> "Epic | None":
+    """Infer the owning Epic from card file paths under ``<epic>/( _cns | _eos )/work/<id>.md``."""
+    for c in cards.values():
+        p = getattr(c, "path", None)
+        if p is None:
+            continue
+        cp = Path(p)
+        if cp.parent.name == "work" and cp.parent.parent.name in ("_cns", "_eos"):
+            ep_root = cp.parent.parent.parent
+            if ep_root.is_dir():
+                return Epic(ep_root)
+    return None
+
+
+def _is_private_card_or_epic_target(
+    target_folder: Path,
+    target_card: Card | None,
+    repo_root: Path | None,
+) -> bool:
+    """Return True when a cross-epic target epic or card carries private visibility/scope."""
+    rr = repo_root or find_repo_root(target_folder) or target_folder
+    try:
+        if cns_config._is_private_epic_root(target_folder, repo_root=rr):
+            return True
+    except Exception:  # noqa: BLE001 — fail closed
+        return True
+    if target_card is not None:
+        meta = getattr(target_card, "meta", None) if isinstance(getattr(target_card, "meta", None), dict) else {}
+        vis = str(target_card.opt("visibility") or "").strip().lower()
+        stream = str(target_card.opt("stream") or "").strip().lower()
+        if vis in ("private", "local_private", "repo_private") or stream == "private":
+            return True
+        if meta.get("private") is True or meta.get("is_private") is True or meta.get("local_private") is True:
+            return True
+    try:
+        import cns_privacy as _cns_priv  # noqa: PLC0415
+
+        if _cns_priv.is_epic_in_private_stream(rr, target_folder):
+            return True
+        if target_card is not None and isinstance(getattr(target_card, "meta", None), dict):
+            if _cns_priv.card_matches_private_policy(card_meta=target_card.meta, repo_root=rr):
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _target_scope_visible_to_source(
+    src_epic: "Epic | None",
+    target_folder: Path,
+    target_card: Card | None,
+    *,
+    repo_root: Path | None = None,
+    viewer: Any = None,
+) -> bool:
+    """Enforce PRIV-06 non-interference when resolving cross-epic move/dep targets.
+
+    A private target's status MUST never leak into a public epic's readiness resolution
+    or to an uncleared ``viewer``.
+    """
+    if target_card is not None:
+        rs = str(getattr(target_card, "read_state", "readable") or "readable")
+        if rs in ("locked", "redacted"):
+            return False
+    rr = repo_root or (src_epic.repo_root if src_epic is not None else None) or find_repo_root(target_folder)
+    target_is_priv = _is_private_card_or_epic_target(target_folder, target_card, rr)
+    if target_is_priv:
+        if viewer is not None:
+            can_see = getattr(viewer, "can_see", None)
+            if callable(can_see):
+                vis = str(target_card.opt("visibility") or "").strip().lower() if target_card is not None else ""
+                req_scope = "local_private"
+                if vis == "repo_private":
+                    req_scope = "repo_private"
+                elif target_card is not None:
+                    sc = str(target_card.opt("scope_id") or "").strip()
+                    if sc and sc != "public":
+                        req_scope = sc
+                try:
+                    if not bool(can_see(req_scope)):
+                        return False
+                except Exception:  # noqa: BLE001 — fail closed
+                    return False
+            else:
+                return False
+        else:
+            src_is_priv = _is_private_epic_context(src_epic, rr) if src_epic is not None else False
+            if not src_is_priv:
+                return False
+    return True
+
+
+def _split_qualified_dep(
+    dep: str,
+    *,
+    repo_root: Path | None = None,
+    include_local: bool = False,
+    epic_root: Path | None = None,
+) -> tuple[str, str] | None:
+    """Parse a qualified ``<EPIC_ID>/<card id>`` dependency reference, or return None."""
+    if not isinstance(dep, str) or "/" not in dep:
+        return None
+    m = _effective_moved_to_re(repo_root, include_local=include_local, epic_root=epic_root).match(dep.strip())
+    if not m:
+        return None
+    return m.group(1), m.group(2)
+
+
+def _resolve_cross_epic_dep(
+    src_epic: "Epic | None",
+    dep: str,
+    *,
+    repo_root: Path | None = None,
+    viewer: Any = None,
+    hops: int = 0,
+) -> "MovedTarget":
+    """Resolve a qualified ``<EPIC_ID>/<card id>`` cross-epic dependency under PRIV-06."""
+    rr = repo_root or (src_epic.repo_root if src_epic is not None else None)
+    src_root = src_epic.root if src_epic is not None else None
+    src_is_priv = _is_private_epic_context(src_epic, rr) if src_epic is not None else False
+    parsed = _split_qualified_dep(dep, repo_root=rr, include_local=src_is_priv, epic_root=src_root)
+    if parsed is None:
+        return MovedTarget(None, [f"qualified dependency {dep!r} is not '<EPIC_ID>/<card id>'"])
+    target_epic, target_card_id = parsed
+    if hops >= MAX_MOVED_HOPS:
+        return MovedTarget(None, [f"cross-epic dependency chain {dep!r} exceeded {MAX_MOVED_HOPS} hops (a loop?)"])
+    folder = find_epic_folder(rr, target_epic)
+    if folder is None:
+        return MovedTarget(None, warnings=[f"target epic {target_epic} was not found under specs/; dependency {dep!r} cannot be verified"])
+    if not _target_scope_visible_to_source(src_epic, folder, None, repo_root=rr, viewer=viewer):
+        return MovedTarget(None, warnings=[f"target epic {target_epic} was not found under specs/; dependency {dep!r} cannot be verified"])
+    if not cns_config.has_epic_meta_dir(folder):
+        return MovedTarget(None, warnings=[f"target epic {target_epic} has no _cns/ or _eos/; dependency {dep!r} cannot be verified"])
+    meta_dir = cns_config.resolve_epic_meta_dir(folder)
+    path = meta_dir / "work" / f"{target_card_id}.md"
+    if not path.is_file():
+        return MovedTarget(None, [f"qualified dependency {dep!r}: no card {target_card_id} in {target_epic}'s {meta_dir.name}/work/"])
+    tc = parse_card(path, viewer=viewer)
+    if not _target_scope_visible_to_source(src_epic, folder, tc, repo_root=rr, viewer=viewer):
+        return MovedTarget(None, warnings=[f"target epic {target_epic} was not found under specs/; dependency {dep!r} cannot be verified"])
+    if tc.error:
+        return MovedTarget(None, [f"qualified dependency {dep!r}: target card is unreadable ({tc.error})"])
+    if tc.status == "moved":
+        return resolve_moved_to(
+            Epic(folder),
+            tc.opt("moved_to"),
+            f"{dep}",
+            hops + 1,
+            viewer=viewer,
+            origin_epic=src_epic,
+            repo_root=rr,
+        )
+    return MovedTarget(tc.status)
+
+
+def dep_done(
+    cards: dict[str, Card],
+    dep: str,
+    follow: dict[str, str | None] | None = None,
+    *,
+    repo_root: Path | None = None,
+    epic: "Epic | None" = None,
+    viewer: Any = None,
+) -> bool:
+    """True when ``dep`` is done locally, a moved card whose target (via ``follow``) is done, or a qualified ``<EPIC>/<CARD>`` ref that is done."""
     c = cards.get(dep)
-    if c is None:
+    if c is not None:
+        if c.status == "moved":
+            return (follow or {}).get(dep) == "done"
+        return c.status == "done"
+    if "/" not in str(dep or ""):
         return False
-    if c.status == "moved":
-        return (follow or {}).get(dep) == "done"
-    return c.status == "done"
+    if follow is not None and dep in follow:
+        return follow.get(dep) == "done"
+    src_epic = epic if epic is not None else _epic_from_cards(cards, repo_root=repo_root)
+    eff_rr = repo_root or (src_epic.repo_root if src_epic is not None else None)
+    if eff_rr is None:
+        return False
+    src_is_priv = _is_private_epic_context(src_epic, eff_rr) if src_epic is not None else False
+    parsed = _split_qualified_dep(
+        dep,
+        repo_root=eff_rr,
+        include_local=src_is_priv,
+        epic_root=(src_epic.root if src_epic is not None else None),
+    )
+    if parsed is None:
+        return False
+    target_epic, target_card = parsed
+    if src_epic is not None and target_epic == src_epic.name:
+        local_c = cards.get(target_card)
+        if local_c is None:
+            return False
+        if local_c.status == "moved":
+            return (follow or {}).get(target_card) == "done"
+        return local_c.status == "done"
+    return _resolve_cross_epic_dep(src_epic, dep, repo_root=eff_rr, viewer=viewer).status == "done"
 
 
 def is_card_claimed(card: Card) -> bool:
@@ -4982,6 +5170,8 @@ def ready_cards(
     device_profile: dict[str, Any] | None = None,
     repo_root: Path | None = None,
     include_awaiting: bool = False,
+    epic: "Epic | None" = None,
+    viewer: Any = None,
 ) -> list[Card]:
     """Todo cards whose dependencies are all done, not held, not awaiting, not decision-blocked, and not quarantined; sorted by unified queue comparator."""
     out: list[Card] = []
@@ -4990,6 +5180,19 @@ def ready_cards(
     mandates_cache: dict[str, tuple[Path, dict[str, Any] | None, Exception | None, dict[str, Any] | None, Exception | None]] = {}
     rr_by_dir: dict[Path, Path | None] = {}
     ledger_by_rr: dict[Path | None, frozenset[str] | set[str]] = {}
+    eff_epic = epic
+    eff_follow: dict[str, str | None] | None = follow
+    if eff_follow is None:
+        has_moved_dep = any(
+            c.status == "todo"
+            and any((d in cards and cards[d].status == "moved") for d in c.deps)
+            for c in cards.values()
+        )
+        if has_moved_dep:
+            if eff_epic is None:
+                eff_epic = _epic_from_cards(cards, repo_root=repo_root)
+            if eff_epic is not None:
+                eff_follow = moved_follow(eff_epic, cards, viewer=viewer, repo_root=repo_root)
     for c in cards.values():
         if c.status != "todo":
             continue
@@ -5014,7 +5217,17 @@ def ready_cards(
         )
         if q_decision != "allow_dispatch":
             continue
-        if not all(dep_done(cards, d, follow) for d in c.deps):
+        if not all(
+            dep_done(
+                cards,
+                d,
+                eff_follow,
+                repo_root=c_rr,
+                epic=eff_epic,
+                viewer=viewer,
+            )
+            for d in c.deps
+        ):
             continue
         ep_root = c.path.parent.parent if getattr(c, "path", None) else None
         try:
@@ -5135,11 +5348,14 @@ def resolve_moved_to(
     hops: int = 0,
     *,
     viewer: Any = None,
+    origin_epic: "Epic | None" = None,
+    repo_root: Path | None = None,
 ) -> MovedTarget:
     """Resolve `moved_to`. A target epic without `_eos/` (or not found) is a warning; a missing card is an error."""
     if not moved_to:
         return MovedTarget(None, [f"{label}: status moved needs 'moved_to: <EPIC_ID>/<card id>'"])
-    rr = epic.repo_root or epic.root
+    src_check_epic = origin_epic if origin_epic is not None else epic
+    rr = repo_root or epic.repo_root or epic.root
     is_priv = _is_private_epic_context(epic, rr)
     m = _effective_moved_to_re(rr, include_local=is_priv, epic_root=epic.root).match(moved_to)
     if not m:
@@ -5149,8 +5365,10 @@ def resolve_moved_to(
         return MovedTarget(None, [f"{label}: moved_to {moved_to!r} points at this same epic; a move goes to another epic"])
     if hops >= MAX_MOVED_HOPS:
         return MovedTarget(None, [f"{label}: moved_to chain is longer than {MAX_MOVED_HOPS} hops (a loop?)"])
-    folder = find_epic_folder(epic.repo_root, target_epic)
+    folder = find_epic_folder(repo_root or epic.repo_root, target_epic)
     if folder is None:
+        return MovedTarget(None, warnings=[f"{label}: target epic {target_epic} was not found under specs/; the move cannot be verified"])
+    if not _target_scope_visible_to_source(src_check_epic, folder, None, repo_root=rr, viewer=viewer):
         return MovedTarget(None, warnings=[f"{label}: target epic {target_epic} was not found under specs/; the move cannot be verified"])
     if not cns_config.has_epic_meta_dir(folder):
         return MovedTarget(None, warnings=[f"{label}: target epic {target_epic} has no _cns/ or _eos/ (it predates SwarmCNS or is not bootstrapped); the move cannot be verified"])
@@ -5159,12 +5377,20 @@ def resolve_moved_to(
     if not path.is_file():
         return MovedTarget(None, [f"{label}: moved_to {moved_to!r}: no card {target_card} in {target_epic}'s {meta_dir.name}/work/"])
     tc = parse_card(path, viewer=viewer)
-    if viewer is not None and str(getattr(tc, "read_state", "readable") or "readable") in ("locked", "redacted"):
+    if not _target_scope_visible_to_source(src_check_epic, folder, tc, repo_root=rr, viewer=viewer):
         return MovedTarget(None, warnings=[f"{label}: target epic {target_epic} was not found under specs/; the move cannot be verified"])
     if tc.error:
         return MovedTarget(None, [f"{label}: moved_to {moved_to!r}: target card is unreadable ({tc.error})"])
     if tc.status == "moved":
-        return resolve_moved_to(Epic(folder), tc.opt("moved_to"), f"{label} -> {moved_to}", hops + 1, viewer=viewer)
+        return resolve_moved_to(
+            Epic(folder),
+            tc.opt("moved_to"),
+            f"{label} -> {moved_to}",
+            hops + 1,
+            viewer=viewer,
+            origin_epic=src_check_epic,
+            repo_root=rr,
+        )
     return MovedTarget(tc.status)
 
 
@@ -5173,10 +5399,11 @@ def moved_follow(
     cards: dict[str, Card],
     *,
     viewer: Any = None,
+    repo_root: Path | None = None,
 ) -> dict[str, str | None]:
     """For each moved card, the status of the card it moved to (None when it cannot be read)."""
     return {
-        c.id: resolve_moved_to(epic, c.opt("moved_to"), c.id, viewer=viewer).status
+        c.id: resolve_moved_to(epic, c.opt("moved_to"), c.id, viewer=viewer, repo_root=repo_root).status
         for c in cards.values()
         if c.status == "moved" and not c.error
     }
@@ -5766,7 +5993,22 @@ def validate(
             if d == c.id:
                 rep.errors.append(f"{c.id}: depends on itself")
             elif d not in cards:
-                rep.errors.append(f"{c.id}: depends_on {d!r} does not exist")
+                qparsed = _split_qualified_dep(
+                    d,
+                    repo_root=rr_val,
+                    include_local=is_priv_val,
+                    epic_root=epic.root,
+                )
+                if qparsed is not None:
+                    qmt = _resolve_cross_epic_dep(epic, d, repo_root=rr_val, viewer=viewer)
+                    rep.errors.extend(f"{c.id}: {e}" for e in qmt.errors)
+                    rep.warnings.extend(f"{c.id}: {w}" for w in qmt.warnings)
+                    if qmt.status is not None and c.status == "done" and qmt.status in OPEN_STATUSES and d not in c.body:
+                        rep.errors.append(
+                            f"{c.id}: is done but depends on cross-epic card {d} ({qmt.status}, open); add a note naming {d} in the card body or fix the status"
+                        )
+                else:
+                    rep.errors.append(f"{c.id}: depends_on {d!r} does not exist")
             elif cards[d].status == "dropped" and c.is_open:
                 rep.warnings.append(f"{c.id}: depends on dropped card {d}; repoint or remove the dependency")
             elif cards[d].status == "moved":

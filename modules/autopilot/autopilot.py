@@ -57,6 +57,7 @@ import cns_followon  # noqa: E402
 import cns_llm_router  # noqa: E402
 import cns_mandates  # noqa: E402
 import cns_models  # noqa: E402
+import cns_path_trie  # noqa: E402
 import cns_privacy  # noqa: E402
 import cns_proof  # noqa: E402
 import cns_reflex  # noqa: E402
@@ -919,6 +920,18 @@ def _resolve_card_scope_for_autopilot(
     return is_priv_card, c_scope
 
 
+def _card_lease_keys_for_trie(card: epic_mod.Card) -> list[str]:
+    """Collect path and semantic lease keys (``path:*``, ``symbol:*``, ``subgoal:*``, ``approach:*``) for a card."""
+    keys: list[str] = [str(p).strip() for p in card.lst("owns_paths") if str(p).strip()]
+    known_pfx = ("path:", "symbol:", "subgoal:", "approach:")
+    for raw_sym in card.lst("target_symbols"):
+        sym = str(raw_sym).strip()
+        if not sym:
+            continue
+        keys.append(sym if sym.startswith(known_pfx) else f"symbol:{sym}")
+    return keys
+
+
 def _select_ready_candidates(
     epics: Sequence[epic_mod.Epic],
     *,
@@ -937,7 +950,7 @@ def _select_ready_candidates(
         repo_root=repo_root,
     )
     selected: list[tuple[epic_mod.Epic, epic_mod.Card, bool]] = []
-    claimed_paths: list[str] = []
+    claimed_trie = cns_path_trie.PathRadixTrie(case_insensitive=(sys.platform == "darwin"))
 
     for ep in epics:
         ep_is_lp, ep_scope = _resolve_epic_scope_for_autopilot(
@@ -965,9 +978,11 @@ def _select_ready_candidates(
             if str(getattr(c, "read_state", "readable") or "readable") in ("locked", "redacted"):
                 continue
             if epic_mod.is_card_claimed(c):
-                claimed_paths.extend(c.lst("owns_paths"))
+                owner_tag = f"{ep.name}/{c.id}"
+                for lk in _card_lease_keys_for_trie(c):
+                    claimed_trie.insert(lk, owner=owner_tag)
 
-        for card in epic_mod.ready_cards(cards, repo_root=repo_root):
+        for card in epic_mod.ready_cards(cards, repo_root=repo_root, epic=ep, viewer=eff_viewer):
             if str(getattr(card, "read_state", "readable") or "readable") in ("locked", "redacted"):
                 continue
             if card_filter and card.id != card_filter:
@@ -1020,12 +1035,14 @@ def _select_ready_candidates(
                 if is_pq:
                     continue
 
-            owns = card.lst("owns_paths")
-            if owns and claimed_paths and cns_board.find_path_overlaps(owns, claimed_paths):
+            lease_keys = _card_lease_keys_for_trie(card)
+            if lease_keys and len(claimed_trie) and any(claimed_trie.has_overlap(lk) for lk in lease_keys):
                 continue
 
             selected.append((ep, card, is_priv_card))
-            claimed_paths.extend(owns)
+            owner_tag = f"{ep.name}/{card.id}"
+            for lk in lease_keys:
+                claimed_trie.insert(lk, owner=owner_tag)
             if len(selected) >= max_count:
                 return selected
 
@@ -1541,8 +1558,12 @@ def _check_diff_in_scope(
                     return False, f"readonly_persona_edited_code:{p}"
     norm_owns = cns_board.normalize_owned_paths(list(owns_paths or []))
     if norm_owns:
+        owns_trie = cns_path_trie.build_trie(
+            norm_owns,
+            case_insensitive=(sys.platform == "darwin"),
+        )
         for p in changed_paths:
-            if not cns_board.find_path_overlaps([p], norm_owns):
+            if not owns_trie.has_overlap(p):
                 return False, f"out_of_scope_diff:{p}"
     return True, ""
 
@@ -4866,7 +4887,7 @@ def _dispatch_epic_impl(
                         q_cards, _ = epic_mod.load_cards(q_ep, viewer=eff_viewer_dispatch)
                     except Exception:
                         continue
-                    for q_card in epic_mod.ready_cards(q_cards, repo_root=primary_root):
+                    for q_card in epic_mod.ready_cards(q_cards, repo_root=primary_root, epic=q_ep, viewer=eff_viewer_dispatch):
                         if str(getattr(q_card, "read_state", "readable") or "readable") in ("locked", "redacted"):
                             continue
                         q_is_priv, q_c_scope = _resolve_card_scope_for_autopilot(
