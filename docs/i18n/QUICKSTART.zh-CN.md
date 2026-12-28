@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 68c986c495e82d83d67a35167f564bc0782137d7387c8d43169a5886870e2f8f -->
-# SwarmCNS™ 快速开始（2 分钟上手 — `v2.13.0`）
+<!-- cns-i18n-source-sha256: 39948363c9a0e6f5c662c48531ae109d0418ee38bc04e5aadf916099d5014553 -->
+# SwarmCNS™ 快速开始（2 分钟上手 — `v2.14.0`）
 
 > [!TIP]
 > **🌐 入口语言（8 种）：** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 **简体中文** · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS（CNS）是 AI 智能体集群的中枢神经系统 —— 就像面向智能体的 CMS。**
 > **在任意 IDE 或对话中说一句 *“card this in your CNS”*，或运行 `cns` / `scns` / `swarmcns`（`cns ui` 启动实时仪表盘）。**
 
-**在两分钟内为你在用的 AI 编程智能体全面赋能——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）则在你的仓库内部通过纯 Git 文件将它们连接起来，为跨对话、跨 IDE、跨云沙盒、跨机器的孤立智能体赋予共享记忆、`$0` 本地反射机制、防碰撞协同以及安全稳态——无人工上限地从 `1` 渐进扩展至 `10,000+` 个智能体。**默认采用 Thin Repo（`<80` 行、零内置 Python）——从 `cns init` 起步（离线仓库可加 `--vendor`），在第二台笔记本上通过同意优先的零改动 `cns join` 加入，仅在需要时按需开启跨模型验证（`Writer != Auditor`）、Tier 1/2 扩展（`cns scale` / `federated_refs`）、专家人格（Personas）、团队、可组合工作流、辩证小组（Panels）、门控与模型路由。** 本指南同时适用于先体验内置演示项目的首次评估者，以及准备配置 SwarmCNS 任意工作流的工程师（`v2.13.0` 发布说明见 [CHANGELOG.md](../../CHANGELOG.md#2130--2026-12-27)、[任务透镜与视图插件手册](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md)、[盲审与操作策略手册](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md)、[A2A 与通用智能体互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md)，以及[超大规模蜂群手册](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)）。
+**在两分钟内为你在用的 AI 编程智能体全面赋能——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）则在你的仓库内部通过纯 Git 文件将它们连接起来，为跨对话、跨 IDE、跨云沙盒、跨机器的孤立智能体赋予共享记忆、`$0` 本地反射机制、防碰撞协同以及安全稳态——无人工上限地从 `1` 渐进扩展至 `10,000+` 个智能体。**默认采用 Thin Repo（`<80` 行、零内置 Python）——从 `cns init` 起步（离线仓库可加 `--vendor`），在第二台笔记本上通过同意优先的零改动 `cns join` 加入，仅在需要时按需开启跨模型验证（`Writer != Auditor`）、Tier 1/2 扩展（`cns scale` / `federated_refs`）、专家人格（Personas）、团队、可组合工作流、辩证小组（Panels）、门控与模型路由。** 本指南同时适用于先体验内置演示项目的首次评估者，以及准备配置 SwarmCNS 任意工作流的工程师（`v2.14.0` 发布说明见 [CHANGELOG.md](../../CHANGELOG.md#2140--2026-12-28)、[自适应编排与元认知手册](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md)、[任务透镜与视图插件手册](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md)、[盲审与操作策略手册](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md)、[A2A 与通用智能体互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md)，以及[超大规模蜂群手册](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)）。
 
 > **前置条件：** 你的项目必须是一个运行在 macOS 或 Linux 上、配备 **Python 3.10+** 与 `PyYAML` 的 **Git 仓库**（`git init`）。
 >
@@ -330,7 +330,8 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 | **`owner_readonly`** | `48` 个工具 | 同样的 `48` 个只读工具，外加仓库所有者授权的私有流只读权限，供远程个人助理通过环回 HTTP MCP（`cns mcp serve --transport http`，支持按令牌 `allowed_scopes`）访问。 |
 | **`inbox_only`** | `2` 个工具 | 盲投递工具 `cns_intake_add` 与仅限创建者本人结单的 `cns_intake_resolve`（`inbox_intake` 层级），用于外部邮件桥接、`support@swarmcns.ai` 私有后台、Google Workspace Gemini 与社交/Slack/Discord 机器人；拒绝一切 `read`、`cos_write`、`execution_claim` 与 `resources/list` 访问。 |
 | **`cos`** *(插件预设)* | `89` 个工具 | 在只读基础上增加隔离投递与结单（`cns_intake_add`、`cns_intake_resolve`）、后续任务创建与分诊（`cns_followon_add`、`cns_followon_resolve`）、卡片状态变更（`cns_card_status`）、环境冲突随处解答（`cns_ambient_conflict_resolve`）、受治理 OpenAPI 调用（`cns_openapi_call`）、隔离外部技能提案（`cns_skills_propose_external`）、卡片/缺陷/评论、原子化积压项晋升（`cns_promote_card`）、可选 `$0` 自我管家清理（`cns_housekeep_run`）、工作树 GC（`cns_worktree_gc`）、重置前归档回溯（`cns_rewind_card`）、可逆归档与回收站（`cns_card_archive`/`unarchive`/`trash`/`restore`）、`<= 5s` 全局急停开关（`cns_kill_switch_trigger`）、策略提案、`DEC-*` 决议、`wait-human`、`$0` 回复草稿与邮件操作、负责人收件箱指示、消息板发帖、暂停/恢复、哨兵设置、冲突裁决、怀疑者 QA 与检查点。 |
-| **`full`** | `91` 个工具 | 增加 `cns_claim` 与 `cns_release`；提供类型化 `effect_class` 与 `outcome_state` 元数据，强制执行所有安全、宪法与配额门控，并在全部 `7` 个配置文件中严格禁止 `HUMAN_ONLY_ESCAPE_TOOLS`。 |
+| **`primitives`** | `7` 个工具 | 面向自主负责人的精简配置，包含 7 个核心循环工具（`cns_claim`、`cns_release`、`cns_frontier_status`、`cns_recall_related`、`cns_check_pr_proof`、`cns_request_human_permission`、`cns_usage_record`）。 |
+| **`full`** | `91` 个工具 | 增加 `cns_claim` 与 `cns_release`；提供类型化 `effect_class` 与 `outcome_state` 元数据，强制执行所有安全、宪法与配额门控，并在全部 `8` 个配置文件中严格禁止 `HUMAN_ONLY_ESCAPE_TOOLS`。 |
 
 - **严格非 Autopilot 零税默认 + 可选治理模式：** 在使用 `/cns-govern` 或配置 `cns/mandates.yaml` 主动开启前，SwarmCNS 不增加任何治理开销或 `DOC-19` 告警提示（开启后由智能体不可变的 `Layer 0.5` 默认 SwarmCNS AI 宪法、9 个授权模板、8 个单调调节旋钮与因果决策回滚提供保障）。参见[自主项目生命周期手册](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)。
 
@@ -344,7 +345,7 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 
 ### 指南 7 — 演示项目、高级测试实验室与 30 秒碰撞实验室
 
-探索包含 16 个 Epic 的**演示项目（Demo Project）**，查看内置卡片模板与循环蓝图，运行 `$0.00` **三层 `cns sim-scale`**（`100` 操作系统进程 → `1,000` 虚拟智能体 → `10,000` 斜率扫描 + `--chaos`）与 8 套件**高级测试实验室（Advanced Test Lab）**（[examples/advanced-test-lab/](../../examples/advanced-test-lab/README.md)），在 30 秒**碰撞实验室（Collision Lab）**中压测跨 IDE 协同，或在本地运行 SwarmCNS 的静态 AST 与形式化验证检查（`100` 个 Lean 4 模块 / `18` 个 TLA+ 模型 / `38` 组 TLC 配置）（[验证报告](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
+探索包含 16 个 Epic 的**演示项目（Demo Project）**，查看内置卡片模板与循环蓝图，运行 `$0.00` **三层 `cns sim-scale`**（`100` 操作系统进程 → `1,000` 虚拟智能体 → `10,000` 斜率扫描 + `--chaos`）与 8 套件**高级测试实验室（Advanced Test Lab）**（[examples/advanced-test-lab/](../../examples/advanced-test-lab/README.md)），在 30 秒**碰撞实验室（Collision Lab）**中压测跨 IDE 协同，或在本地运行 SwarmCNS 的静态 AST 与形式化验证检查（`112` 个 Lean 4 模块 / `22` 个 TLA+ 模型 / `49` 组 TLC 配置）（[验证报告](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
 
 ```sh
 # 1. 游览包含 16 个 Epic 的演示项目（Demo Project），并查看 28 个卡片模板 / 9 个治理授权模板 / 24 个循环蓝图（19 个工程 + 5 个垂直领域）/ 4 个起始工作流 / 5 个团队 / 13 个可选人格
@@ -391,7 +392,7 @@ python3 framework/epic.py panel formats --json
 python3 framework/epic.py workflow list
 ```
 
-**下一步：** 浏览[常见问题（FAQ）](../../docs/FAQ.md)（`119` 问），探索 [55 本操作手册](../../docs/handbooks/README.md)（包括[任务透镜与视图插件](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md)、[盲审与操作策略](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md)、[A2A 与通用智能体互操作](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md)、[超大规模蜂群与自托管扩展](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)、[SwarmCNS Hub 与蜂群对决](../../docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md)、[工作树竞赛与 Herdr](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md)、[Thin-Repo 与蜂群加入](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)、[存储无关基底 SPI](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)、[上游漂移雷达与自动维护](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)、[外部 Bot 与自动化流](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md)、[工作流、团队、人格与辩证小组](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md)、[质量门控、远程租约与 Fork 模式](../../docs/handbooks/QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md)、[突破性发现与辩证小组](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md)、[模型路由与 API 密钥](../../docs/handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md)、[自主项目生命周期](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)、[社区与支持控制平面](../../docs/handbooks/COMMUNITY_SUPPORT_CONTROL_PLANE_HANDBOOK.md)、[后台服务与自动启动](../../docs/handbooks/BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md)、[Git 原生知识工厂](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md)、[收件箱分诊与双模式邮件桥接](../../docs/handbooks/INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md)、[热点性能分析与加速](../../docs/handbooks/HOT_PATH_PROFILING_AND_SPEEDUP_HANDBOOK.md)、[严谨设计（`/cns-design`）](../../docs/handbooks/RIGOROUS_DESIGN_METHODOLOGY_HANDBOOK.md)、[SRE 与事件运维](../../docs/handbooks/SRE_AND_INCIDENT_OPS_HANDBOOK.md)、[Autopilot、反应树、技能与 ACP](../../docs/handbooks/AUTOPILOT_REFLEX_AND_ACP_HANDBOOK.md)、[混合召回、`wake_on:` 触发器、对比评测与 Sim-Lab](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md)、[PR 证明包与信任](../../docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md)、[跨模型验证与怀疑者](../../docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md)、[工作树与 `cns rewind`](../../docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md)、[终端控制室与 FinOps](../../docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md)、[高阶工作流（`v1.5.0`）](../../docs/handbooks/POWER_WORKFLOWS_HANDBOOK.md)、[追踪器与 CRM 桥接](../../docs/handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md)、[CRM 与业务运营](../../docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md)以及[自主 Bot 舰队与公司运营](../../docs/handbooks/AUTONOMOUS_BOT_FLEET_COMPANY_OPS_HANDBOOK.md)），或查阅[智能体终端权限](../../docs/AGENT_PERMISSIONS.md)、[安全模型](../../SECURITY.md)（私有支持邮箱：`support@swarmcns.ai`）与[架构指南](../../docs/ARCHITECTURE.md)。仪表盘 UI 内置 **`3,589` 条词条 × `14` 种语言**（含阿拉伯语与希伯来语 RTL）。亦可按需启用 `cns upstream init`（默认关闭），零噪音监测外部 CLI、MCP 规范与 SDK 适配器。
+**下一步：** 浏览[常见问题（FAQ）](../../docs/FAQ.md)（`119` 问），探索 [56 本操作手册](../../docs/handbooks/README.md)（包括[自适应编排与元认知](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md)、[任务透镜与视图插件](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md)、[盲审与操作策略](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md)、[A2A 与通用智能体互操作](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md)、[超大规模蜂群与自托管扩展](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)、[SwarmCNS Hub 与蜂群对决](../../docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md)、[工作树竞赛与 Herdr](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md)、[Thin-Repo 与蜂群加入](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)、[存储无关基底 SPI](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)、[上游漂移雷达与自动维护](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)、[外部 Bot 与自动化流](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md)、[工作流、团队、人格与辩证小组](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md)、[质量门控、远程租约与 Fork 模式](../../docs/handbooks/QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md)、[突破性发现与辩证小组](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md)、[模型路由与 API 密钥](../../docs/handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md)、[自主项目生命周期](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)、[社区与支持控制平面](../../docs/handbooks/COMMUNITY_SUPPORT_CONTROL_PLANE_HANDBOOK.md)、[后台服务与自动启动](../../docs/handbooks/BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md)、[Git 原生知识工厂](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md)、[收件箱分诊与双模式邮件桥接](../../docs/handbooks/INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md)、[热点性能分析与加速](../../docs/handbooks/HOT_PATH_PROFILING_AND_SPEEDUP_HANDBOOK.md)、[严谨设计（`/cns-design`）](../../docs/handbooks/RIGOROUS_DESIGN_METHODOLOGY_HANDBOOK.md)、[SRE 与事件运维](../../docs/handbooks/SRE_AND_INCIDENT_OPS_HANDBOOK.md)、[Autopilot、反应树、技能与 ACP](../../docs/handbooks/AUTOPILOT_REFLEX_AND_ACP_HANDBOOK.md)、[混合召回、`wake_on:` 触发器、对比评测与 Sim-Lab](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md)、[PR 证明包与信任](../../docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md)、[跨模型验证与怀疑者](../../docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md)、[工作树与 `cns rewind`](../../docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md)、[终端控制室与 FinOps](../../docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md)、[高阶工作流（`v1.5.0`）](../../docs/handbooks/POWER_WORKFLOWS_HANDBOOK.md)、[追踪器与 CRM 桥接](../../docs/handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md)、[CRM 与业务运营](../../docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md)以及[自主 Bot 舰队与公司运营](../../docs/handbooks/AUTONOMOUS_BOT_FLEET_COMPANY_OPS_HANDBOOK.md)），或查阅[智能体终端权限](../../docs/AGENT_PERMISSIONS.md)、[安全模型](../../SECURITY.md)（私有支持邮箱：`support@swarmcns.ai`）与[架构指南](../../docs/ARCHITECTURE.md)。仪表盘 UI 内置 **`3,589` 条词条 × `14` 种语言**（含阿拉伯语与希伯来语 RTL）。亦可按需启用 `cns upstream init`（默认关闭），零噪音监测外部 CLI、MCP 规范与 SDK 适配器。
 
 [↑ 返回顶部](#目录)
 
@@ -666,6 +667,16 @@ python3 cns/epic.py showcase build --epic specs/EPIC_001_APP --images-dir docs/i
 python3 cns/epic.py upstream init --dry-run
 python3 cns/epic.py upstream status --json
 python3 cns/epic.py upstream check --dry-run --json
+
+# 自适应智能、1 命令 MCP 配置、Epic 拆分、Pod 恢复、加密副本与 ship-check（v2.14.0）
+cns mcp setup --dry-run
+cns ship-check --audit-bloat
+cns epic split specs/EPIC_001_APP --into 2 --dry-run
+cns pod checkpoint pod-1
+cns pod recover pod-1 --to-pod pod-2 --dry-run
+cns replica status
+cns sim-lab --suite adaptive --json
+cns sim-scale --tier c --adaptive --chaos
 
 # 任务透镜、盲审、操作策略、A2A 桥接、多实验室组合、迁移与 Pod 规划（v2.13.0）
 cns frontier status --gaps

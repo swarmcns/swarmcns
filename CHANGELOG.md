@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.14.0 — 2026-12-28
+
+### Added
+- **Adaptive Intelligence, Model-Agnostic Effort & Headroom Routing:**
+  - Replaced rigid model-version rules with declarative `effort` controls and automatic max-output-token and response-headroom floors (`65,536` default), so new reasoning and frontier models work smoothly out of the box without truncated responses or hand-tuned configs.
+  - Added the compact **`primitives` MCP profile (`7` tools)** for low-ceremony autonomous leads alongside `core` (`20`), `cloud_worker` (`14`), `readonly` (`48`), `owner_readonly` (`48`), `inbox_only` (`2`), `cos` (`89`), and `full` (`91`) — **`8` profiles, `91` total tools**.
+  - Added 1-command IDE onboarding via `cns mcp setup`, which auto-detects installed AI IDEs and previews non-destructive MCP wiring in dry-run mode before applying.
+  - Added rule and skill bloat linting (`RL-12`) plus consolidated `cns ship-check` (`--audit-bloat`, `--include-shipped`, `--include-global`, `--strict`) to catch bloated instruction files and pre-release drift early.
+- **Elastic Epic Splitting, Tier Auto-Scaling & Split-Before-Surge (`framework/cns_epic_split.py`, `framework/cns_scale.py`):**
+  - Added safe `cns epic split` (dry-run by default) to partition oversized epics into `K` distinct single-mount child epics with tombstone-before-CAS fencing so concurrent claims cannot split-brain across a moved card.
+  - Added bidirectional Tier `0 <-> 1 <-> 2` auto-scaling hints and hybrid `depth 2..12` `cortex_subtasks` with **Split-Before-Surge**, letting swarms grow smoothly from solo work to `10,000+` agents without blowing out context windows or lock contention.
+- **Cloud Pod Continuous Checkpointing, Zombie Fencing & Encrypted Off-Host Replica Sync (`framework/cns_pods.py`, `framework/cns_replica.py`):**
+  - Added continuous cloud pod checkpointing (`cns pod checkpoint`), monotonic `pod_epoch` zombie fencing, and zero-loss failover recovery (`cns pod recover`), protecting long-running swarms from spot evictions and disk wipes.
+  - Added encrypted off-host replica backup and non-destructive restore (`cns replica status|sync|restore`) supporting S3 and Cloudflare R2-compatible endpoints so operational state survives host loss without exposing plaintext private records.
+- **Zero-Back-Edge Cortex Coordination, Merge-Train Contract Eviction & AND-OR Percolation:**
+  - Added Zero-Back-Edge `cns cortex query` and Scoped Notify (`push_shadow`, `push_notify`, `push_checkpoint`) so downstream workers stay synchronized without polling loops or private-scope leaks.
+  - Added pre-bisect `STALE_CONTRACT` eviction in speculative merge trains so stale branches are bounced before wasting bisection cycles, plus AND-OR epistemic falsification percolation that propagates disproved premises safely under strict `PRIV-06` isolation.
+- **Closed-Loop Self-Optimizing Orchestration, Parallel Lean 4 DAG & `$0.00` Adaptive Sim-Lab (`framework/cns_adaptive.py`, `modules/lean/lean_dag.py`):**
+  - Added closed-loop readiness priority scoring `S(c)` combining critical path, gap ledger, Hebbian boost, results salience, and stall penalty, plus `<= 1,200`-token `<untrusted_*>`-fenced startup packets.
+  - Added empirical `C0 <-> C2` ceremony calibration (starting unrecognized models optimistic at `C0`, upshifting after stalled rounds, and downshifting on sustained velocity while preserving Layer-1 safety floors), anti-gaming scope-partitioned Thompson/UCB bandits (`0o600`), a `spawn_stall_breaker` fuse (`>32` spawns / `0` verified wins), and the mandate-gated **Impossibility & Goal-Reframing Dossier**.
+  - Added parallel Lean 4 DAG verification and the **`$0.00` adaptive Sim-Lab** (`cns sim-lab --suite adaptive`, `6/6` deterministic scenarios including real `lake` kernel checks, plus `cns sim-scale --tier c --adaptive --chaos` verified to `10,000` agents with CPU slope `0.778` and memory slope `0.905`).
+- **Expanded Formal Verification, Handbook `#56` & Docs Sync:**
+  - Reached **`112` Lean 4 proof modules** (`977` public / `204` private / `1,181` total theorems, `0 sorry`, `0 axiom`, zero Mathlib) and **`22` TLA+ concurrency models** (`49/49` runner-verified TLC configs including `5` `*_IndInv.cfg` inductive-step checks), adding **Handbook `#56`** (`docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md`) and refreshing all 14 front-door translations and version manifests.
+
+### Fixed
+- **Cross-Seam Hardening Across Storage, Privacy, Orchestration & Verification:** Remediated all cross-seam `P0`/`P1`/`P2` findings across storage splitting, pod failover fencing, replica encryption, trust boundaries, credential gateway routing, adaptive config validation, merge-train eviction, Cortex subtask keys, and Lean DAG verification — verified with zero drift in `export_cns_tables_to_lean.py --check` and strict Storage SPI raw-IO compliance.
+
 ## 2.13.0 — 2026-12-27
 
 ### Added

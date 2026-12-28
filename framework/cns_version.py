@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-CNS_VERSION = "2.13.0"
+CNS_VERSION = "2.14.0"
 EOS_VERSION = CNS_VERSION
 
 CNS_WHATS_NEW: dict[str, Any] = {
     "version": CNS_VERSION,
-    "headline": "Mission Lenses, Blind Review & Action Policy, A2A Interop, Safe Mount Relocation, Purpose Wizard & Hyperscale Pod Automation",
+    "headline": "Adaptive Intelligence, Self-Optimizing Orchestration, Cloud Pod Auto-Recovery, Encrypted Replica Sync & 1-Command MCP Setup",
     "highlights": [
-        "Mission Lenses & Dashboard View Plugins (cns frontier + Mission tab): live Frontier Strip, Import-Depth Scrubber, hyperscale 17M-line windowed Proof-Search Tree, Experiments/Dialectical views, Epistemic Marks, zero-DOM-sink cns-lens-widget.js, and Sandbox-isolated Tier-1/Tier-2 view plugins (register_dashboard_tabs).",
-        "Blind Review, Default-Deny Action Policy & Zero-Secret Gateway: reasoning-stripped cns review-packet --blind, cross-vendor cns verify-roundtrip, single-use flock-atomic cns approve-action tokens, loopback credential-isolated cns openapi proxy, volunteer lane caps (cns lane-check), and Dashboard Pending Action Approvals.",
-        "A2A Protocol Bridge, Multi-Lab Composition, Safe Mount Relocation, Purpose Wizard & Hyperscale Pod Automation: loopback cns a2a serve, cross-lab cns models --compose, per-scope cns recall --consolidate, 9 zero-dep framework adapters, cns storage relocate + ProjectionSinkProvider v1.2, cns init --purpose/--wizard, cns pod plan|bootstrap|doctor|drain|rebalance, Adversarial Critic-Synthesizer (arXiv:2612.11008), 107 Lean 4 modules (912 public theorems), 19 TLA+ models (40/40 configs), 91 MCP tools, 55 handbooks, and 3,589 UI keys x 14 locales + RTL.",
+        "Adaptive Intelligence & Low-Ceremony Start: model-agnostic effort & max-tokens headroom routing (65,536 default floor), compact 7-tool primitives MCP profile, 1-command IDE wiring (cns mcp setup), and RL-12 rule/skill bloat linters with cns ship-check.",
+        "Elastic Pod Scaling, Auto-Recovery & Encrypted Off-Host Backup: safe cns epic split with tombstone fencing, Tier 0/1/2 auto-scaling & Split-Before-Surge hybrid subtrees, cloud pod checkpointing with pod_epoch zombie fencing (cns pod recover), and encrypted S3/R2 replica sync (cns replica).",
+        "Self-Optimizing Swarm Coordination & Formal Proofs: Zero-Back-Edge Cortex query/notify, pre-bisect STALE_CONTRACT merge-train eviction, AND-OR epistemic percolation, closed-loop S(c) priority & C0-C2 ceremony calibration, anti-gaming Thompson bandits, Impossibility Dossier, parallel Lean 4 DAG verification, $0.00 adaptive Sim-Lab, 112 Lean 4 modules (977 public / 1,181 total theorems), 22 TLA+ models (49 configs), and Handbook #56.",
     ],
     "release_url": f"https://github.com/swarmcns/swarmcns/releases/tag/v{CNS_VERSION}",
 }

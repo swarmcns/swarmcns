@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 0ba6e0172efc3b5ec7c77ef6986a3a0387cf07df0eef902bd9ce8db0c067ab07 -->
+<!-- cns-i18n-source-sha256: dbd8c3823433b2528900fc5bc92ad37df68859a8cfe1d0f1ceeace3e6a33b58c -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 在任意 AI 智能体中说一句 *“card this in your CNS”* —— **SwarmCNS™ (`CNS`)**（`pip install swarmcns`，CLI：`cns` / `swarmcns`）使用纯 Git 文件将你已在付费使用的 AI 智能体和编程工具跨对话、跨 IDE、跨设备、跨团队连接起来——适用于软件工程、科学研究、商业运营、CRM 与知识管理。你的模型和 IDE 是**大脑**；SwarmCNS 是连接它们的**中枢神经系统**——赋予智能体共享**记忆**、实时**协同**、`$0` **安全护栏**以及按需启用的 **Autopilot 编排**，零云服务器、零数据库、零强制 API 密钥。
 
-[快速开始](QUICKSTART.zh-CN.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [安装与插件](../../docs/INSTALLATION.md) · [CLI 参考](../../docs/CLI_REFERENCE.md) · [仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [对比矩阵](../../docs/COMPARISON_MATRIX.md) · [操作手册（55 篇指南）](../../docs/handbooks/README.md) · [常见问题（119 问）](../../docs/FAQ.md) · [安全模型](../../SECURITY.md) · [验证报告](../../docs/VERIFICATION.md)
+[快速开始](QUICKSTART.zh-CN.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [安装与插件](../../docs/INSTALLATION.md) · [CLI 参考](../../docs/CLI_REFERENCE.md) · [仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [对比矩阵](../../docs/COMPARISON_MATRIX.md) · [操作手册（56 篇指南）](../../docs/handbooks/README.md) · [常见问题（119 问）](../../docs/FAQ.md) · [安全模型](../../SECURITY.md) · [验证报告](../../docs/VERIFICATION.md)
 
 **在 X 上关注我们：** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star、登记与支持：** **[GitHub Star](https://github.com/swarmcns/swarmcns)** · **[探索 Hub](https://hub.swarmcns.ai)** · **[♥ 赞助](https://github.com/sponsors/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)**（[公告 Atom](https://updates.swarmcns.ai/feed.atom) · [发布 Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions)）
 
@@ -29,7 +29,7 @@
 
 ## 实时仪表盘与视觉导览
 
-启动本地、零 CDN 的仪表盘（`cns ui`，或运行 `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` 体验内置**演示项目**）——全新 **`v2.13.0` 任务透镜（Mission Lenses）**、**赫布记忆图**、**待审批操作**以及**实时进度图**（**地铁图**、**网格**与**甘特图**视图），并配合**仓库用途**、**扩缩容与 Pod** 以及 **A2A / 组合**控制项，完整覆盖 **14 种语言**（`3,589` 条词条，含阿拉伯语与希伯来语 RTL）：
+启动本地、零 CDN 的仪表盘（`cns ui`，或运行 `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` 体验内置**演示项目**）——全新 **`v2.14.0` 自适应编排与 Pod 恢复**、**任务透镜（Mission Lenses）**、**赫布记忆图**、**待审批操作**以及**实时进度图**（**地铁图**、**网格**与**甘特图**视图），并配合**仓库用途**、**扩缩容与 Pod** 以及 **A2A / 组合**控制项，完整覆盖 **14 种语言**（含阿拉伯语与希伯来语 RTL）：
 
 ![SwarmCNS 实时仪表盘概览](../../docs/images/dashboard-overview.png)
 
@@ -89,7 +89,7 @@ Claude Code、Codex、Antigravity 和 Cursor 内置的智能体集群都是临�
 - **零遗漏后续台账与多流后台链：** 不再让后续任务和待定决策淹没在聊天记录里。SwarmCNS 会自动在对话、仪表盘、MCP 和 Autopilot 中捕获并追踪持久化的后续事项（`cns followon`），并让单一编排器运行顺序化的多流后台任务链（`cns chain`），无需人工反复催促（[自主项目生命周期手册](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md) · [项目编排器手册](../../docs/handbooks/PROGRAM_ORCHESTRATOR_HANDBOOK.md)）。
 - **宪法级 Autopilot、可组合工作流、团队与辩证评审组（按需启用）：** 个人编码时使用零仪式感的轻量 Git 卡片，仅在需要时开启自主编排。平滑升级到受边界约束的多波次 Autopilot（自愈重试循环、花费上限、`$0` 自动维护与人类拥有的 AI 宪法），并可搭配纯 YAML 可复用工作流、含人类席位的专家团队以及多轮辩证评审组来打破高难度设计或调试僵局（[工作流、团队与评审组手册](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md) · [突破性发现手册](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md)）。
 - **可插拔存储后端与多隔离域安全：** 默认从零配置的纯 Git Markdown 起步，也可在团队需要严格数据边界时接入外部伴随仓库、本地 SQLite 数据库或自定义存储插件。公开路线图、创始人私有笔记和部门数据隔离域可在同一个工作区中共存——CLI、仪表盘、搜索和 MCP 全链路自动执行可见性隔离，确保受限数据绝不外泄（[存储基底指南](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)）。
-- **数学验证护栏与 `$0.00` 规模仿真：** 多数智能体工具依赖提示词来维持安全，SwarmCNS 则通过机械机制强制保障安全。关键锁、隐私边界、动作策略、轮转配额与预算停机均由 **107 个 Lean 4 证明模块**（`912` 条公开 / `1,106` 条总定理，`0 sorry`）、**19 个 TLA+ 并发模型**（`40` 组 TLC 配置）以及内置的 **`$0.00` `cns sim-scale`** 套件（经 `100 → 1,000 → 10,000` 智能体与混沌模糊测试验证）提供支撑（[验证与证明](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
+- **数学验证护栏与 `$0.00` 规模仿真：** 多数智能体工具依赖提示词来维持安全，SwarmCNS 则通过机械机制强制保障安全。关键锁、隐私边界、动作策略、轮转配额、Pod 故障切换与预算停机均由 **112 个 Lean 4 证明模块**（`977` 条公开 / `1,181` 条总定理，`0 sorry`）、**22 个 TLA+ 并发模型**（`49` 组 TLC 配置）以及内置的 **`$0.00` `cns sim-scale`** 套件（经 `100 → 1,000 → 10,000` 智能体与混沌模糊测试验证）提供支撑（[验证与证明](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
 - **实证级 FinOps、角色栈擂台赛与零噪声上游漂移雷达：** 用数据而不是直觉判断哪个模型真正物有所值。按每张已验证卡片的真实成本对比模型（含提示词缓存命中率与返工追踪），开展面对面的角色栈擂台赛（`cns bakeoff`），在 12 家 LLM 供应商之间按硬性美元上限路由任务，并按需开启低噪声监控以感知 CLI、协议或 SDK 的破坏性变更（`cns upstream`）（[控制台与 FinOps 手册](../../docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md) · [上游漂移雷达手册](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)）。
 - **不止于编码——公司运营、知识库、机器人车队与科研集群：** SwarmCNS 同样适用于非代码仓库。在隔离流中运行 CRM 管道、邮件与客服分诊、社交/社区监控、个人或公司知识库，以及默认演练模式的 OpenAPI 工具——或启用可选模块来运行 Lean 4 定理证明集群、AutoResearch 实验棘轮与结构化理论追踪（[外部机器人手册](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md) · [CRM 与商业运营手册](../../docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md) · [实验与 AutoResearch 手册](../../docs/handbooks/EXPERIMENTS_AND_AUTORESEARCH_HANDBOOK.md)）。
 - **14 语言离线仪表盘、终端控制台与原生 MCP/ACP：** 在高速、零 CDN 的本地仪表盘（支持 14 种语言，含阿拉伯语与希伯来语 RTL；提供看板、地铁图、知识图谱与实时节点冲突解决器）或终端控制台（`cns top`）中总览整个车队，并通过最小权限 MCP 与 ACP 连接任意 IDE 或智能体框架（[仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)）。
@@ -205,21 +205,23 @@ cns ui
 
 | 能力 | SwarmCNS 带来的价值 | 深入了解 |
 | :--- | :--- | :--- |
-| **形式化验证与压力测试** | **107 个 Lean 4 证明模块**（`912` 条公开 / `1,106` 条总定理，`0 sorry`，`0 axiom`）、**19 个 TLA+ 并发模型**（`40` 组 TLC 配置，含 `IndInv`）、`<1s` 静态安全棘轮、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` 智能体 + `4/4` 混沌），以及在线 3 容器 Git 2.47.3 `reftable` Docker 端到端测试。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **原生 MCP、ACP 与 A2A 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`7` 套最小权限配置下的 `91` 个工具**（精简 `20` 工具默认值，新增受限 `14` 工具云工作节点配置）、`16` 套 IDE/客户端预设、**`9` 个零依赖智能体框架适配器**、原生 `cns acp serve` 以及回环 **`cns a2a serve`** JSON-RPC 2.0 桥接器。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 与通用互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
-| **官方 IDE 插件与安全升级** | 在 **10 大 IDE 生态**中无冲突安装，内置原生 `/cns*` 斜杠命令、按需技能（`0` 常驻上下文膨胀），以及 `<5s` 非破坏性 `--upgrade`。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 插件手册](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
+| **形式化验证与压力测试** | **112 个 Lean 4 证明模块**（`977` 条公开 / `1,181` 条总定理，`0 sorry`，`0 axiom`）、**22 个 TLA+ 并发模型**（`49` 组 TLC 配置，含 `IndInv`）、`<1s` 静态安全棘轮、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` 智能体 + 自适应混沌），以及在线 3 容器 Git 2.47.3 `reftable` Docker 端到端测试。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **原生 MCP、ACP 与 A2A 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`8` 套最小权限配置下的 `91` 个工具**（精简 `20` 工具默认值、`7` 工具 `primitives` 精简配置、`14` 工具云工作节点配置）、1 命令 `cns mcp setup`、`16` 套 IDE/客户端预设、**`9` 个零依赖智能体框架适配器**、原生 `cns acp serve` 以及回环 **`cns a2a serve`** JSON-RPC 2.0 桥接器。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 与通用互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
+| **官方 IDE 插件与安全升级** | 在 **10 大 IDE 生态**中无冲突安装，内置原生 `/cns*` 斜杠命令、按需技能（`0` 常驻上下文膨胀）、`cns ship-check` 膨胀检测以及 `<5s` 非破坏性 `--upgrade`。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 插件手册](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **本地 GraphRAG 召回与高速搜索** | 本地 `0o600` 权限 SQLite FTS5 + 2 跳图召回（`cns recall`）与即时卡片检索（`cns find`），在公开与私有工作区之间执行严格的隐私分区。 | [知识工厂手册](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [召回手册](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
-| **可组合模块、蓝图与存储后端** | 零依赖核心（`PyYAML` + Python 标准库）、可插拔 Git/SQLite/插件存储后端、`8` 个可选领域模块（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、可复用 YAML 蓝图与 **55 篇操作手册**。 | [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [55 篇手册](../../docs/handbooks/README.md) |
+| **可组合模块、蓝图与存储后端** | 零依赖核心（`PyYAML` + Python 标准库）、可插拔 Git/SQLite/插件存储后端、加密 S3/R2 副本同步（`cns replica`）、`8` 个可选领域模块（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、可复用 YAML 蓝图与 **56 篇操作手册**。 | [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [56 篇手册](../../docs/handbooks/README.md) |
 
 ---
 
-## `v2.13.0` 更新亮点
+## `v2.14.0` 更新亮点
 
-- **任务透镜（Mission Lenses）、仪表盘视图插件与认知标记（`v2.13.0`）：** 新增**解前沿引擎（Solution Frontier Engine）**（`cns frontier`，第 91 个 MCP 工具），支持自动激活**交付**、**Lean 4**、**实验**、**辩证推理**与**自定义**透镜；提供支持 1700 万行窗口化渲染、缩放/平移与多节点实时脉冲的证明搜索树、认知标记（`kernel`/`roundtrip`/`agreement`/`claim`）以及沙盒隔离的仪表盘视图插件（`register_dashboard_tabs()`）（[任务透镜手册](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md) · [`CHANGELOG.md#2130--2026-12-27`](../../CHANGELOG.md#2130--2026-12-27)）。
-- **盲审、默认拒绝动作策略与零密钥网关（`v2.13.0`）：** 交付剥离推理过程的 `cns review-packet --blind`、跨厂商 `cns verify-roundtrip`、带一次性 `flock` 原子 `cns approve-action` 令牌的默认拒绝 `cns/action_policy.yaml`（以及仪表盘**待审批操作**）、回环凭据隔离的 `cns openapi proxy`（`0o600 .cns-local/vault/`）与志愿者泳道上限（`cns lane-check`）（[盲审与动作策略手册](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md) · [`CHANGELOG.md#2130--2026-12-27`](../../CHANGELOG.md#2130--2026-12-27)）。
-- **A2A 桥接、多实验室组合、安全挂载迁移、用途向导与 Pod 自动化（`v2.13.0`）：** 新增回环 `cns a2a serve`、跨实验室 `cns models --compose`、按作用域 `cns recall --consolidate`、`9` 个零依赖框架适配器、四阶段 `cns storage relocate` + `ProjectionSinkProvider` v1.2、交互式 `cns init --purpose/--wizard` 与**设置 → 仓库用途**、`cns pod plan|bootstrap|doctor|drain|rebalance` 与**设置 → 扩缩容与 Pod**、对抗式评论-综合工作流（`arXiv:2612.11008`），以及 **`107` 个 Lean 4 模块**（`912` 条公开定理）、**`19` 个 TLA+ 模型**（`40/40` 配置）、**`91` 个 MCP 工具**、**`55` 篇手册**与 **`3,589` 条 UI 词条 × `14` 种语言 + RTL**（[A2A 与通用互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) · [`CHANGELOG.md#2130--2026-12-27`](../../CHANGELOG.md#2130--2026-12-27)）。
+- **自适应智能与 1 命令 MCP 配置（`v2.14.0`）：** 与模型无关的 `effort` 控制与自动输出余量下限可防止新推理模型截断响应，精简的 `7` 工具 `primitives` 配置减少不必要流程，`cns mcp setup` 可用一条默认 dry-run 命令自动接入已安装的 AI IDE，`cns ship-check` 可在发布前发现规则膨胀（[自适应编排手册](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)）。
+- **自我优化编排与安全 Epic 拆分（`v2.14.0`）：** 闭环优先级评分、仅在停滞时升级结构的经验式流程校准、反作弊强盗算法与不可能性档案（Impossibility Dossier）让自主蜂群保持聚焦；同时 `cns epic split`、Tier `0/1/2` 自动扩缩容与 Split-Before-Surge 避免大型积压冲突（[自适应编排手册](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)）。
+- **云端 Pod 自动恢复与加密副本同步（`v2.14.0`）：** 带僵尸纪元隔离的连续 Pod 检查点（`cns pod recover`）保护长周期蜂群免受云端驱逐，加密 S3/R2 副本同步（`cns replica`）实现异地备份，零回边 Cortex 查询与二分前契约驱逐消除无效 CI 循环，**`112` 个 Lean 4 模块**（`977` 条公开定理）、**`22` 个 TLA+ 模型**（`49/49` 配置）、**`56` 篇手册**与 **`$0.00` 自适应 Sim-Lab** 验证每一道边界（[自适应编排手册](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)）。
 
 ### 近期发布
+
+- **任务透镜、盲审、动作策略、A2A 桥接与 Pod 自动化（`v2.13.0`）：** 新增解前沿引擎与任务透镜（`cns frontier`）、剥离推理的盲审、带一次性审批令牌的默认拒绝 `cns/action_policy.yaml`、回环凭据网关、回环 A2A 桥接、跨实验室模型组合、四阶段 `cns storage relocate`、用途向导与 Pod 生命周期自动化（[任务透镜手册](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md) · [盲审与动作策略手册](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md) · [`CHANGELOG.md#2130--2026-12-27`](../../CHANGELOG.md#2130--2026-12-27)）。
 
 - **超大规模核心（`1 → 10,000+` 智能体）、共享皮层、投机式合并列车与 Hub `v1.2.0`（`v2.12.0`）：** 交付 `11` 个超大规模模块，在保持 Tier 0（`git_plain`）零开销的同时解锁 Tier 1（`git_indexed`、池化 3-DB WAL、分段基数树租约、共享皮层黑板、`O(log B)` `cns merge-train`）与 Tier 2（`federated_refs`、多 Pod `reftable` 镜像、集群热力图），经在线 3 容器 Git 2.47.3 Docker E2E 与 `$0.00` `cns sim-scale` 验证，并配合 Hub `v1.2.0` 64-PR Merkle 轮次（API 调用削减 `128×`）、2-of-3 法定人数与 `$200/月` 支出护栏（[超大规模蜂群手册](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md) · [`CHANGELOG.md#2120--2026-12-27`](../../CHANGELOG.md#2120--2026-12-27)）。
 
@@ -276,7 +278,7 @@ cns upstream status
 
 SwarmCNS 诞生于跨 Cursor、Claude Code、Codex 和 Antigravity 编写约 **1500 万行智能体代码**的实战之中——随后使用 SwarmCNS 自身来协调针对其代码库的多 IDE 超级蜂群。该项目由 **Nova Spivack** 创建并维护，由以下工具协同构建：
 
-1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.13.0` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
+1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.14.0` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
 2. **Claude Code** — 跨 IDE 协同开发、可选 Theory & Reasoning 模块贡献与多会话测试。
 3. **Codex** — 跨 IDE 协同测试、CLI 打磨与代码审查。
 4. **Grok Build（原 Cursor）** — 跨 IDE 协同测试、工作区集成与界面迭代。
