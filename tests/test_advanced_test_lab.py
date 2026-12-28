@@ -108,7 +108,7 @@ def test_bench_all_deterministic_under_60s_and_scorecard(tmp_path: Path) -> None
     )
     assert sc["passed"] is True, json.dumps(sc, indent=2)
     assert sc["total_cost_usd"] == 0.0
-    max_wall = 240.0 if (os.environ.get("CI") or os.environ.get("PYTEST_XDIST_WORKER")) else 90.0
+    max_wall = 240.0 if (os.environ.get("CI") or os.environ.get("PYTEST_XDIST_WORKER")) else 60.0
     assert sc["total_wall_seconds"] < max_wall
     assert sc["suites_total"] == 8  # 7 suites + cross_seam_autopilot_orchestration
     assert sc["suites_passed"] == 8
@@ -144,3 +144,83 @@ def test_live_mode_enforces_hard_stopping_bounds(tmp_path: Path) -> None:
     err_payload = json.loads(proc.stdout)
     assert err_payload["ok"] is False
     assert "budget-cap-usd" in err_payload["error"]
+
+
+def test_epic_lazy_imports_deferred_on_import_and_version() -> None:
+    """import epic, build_parser(['status']), and epic.py --version defer heavy modules & SQLite."""
+    deferred = (
+        "cns_factory",
+        "cns_reflex",
+        "cns_autopilot_kernel",
+        "cns_intake",
+        "cns_service",
+        "cns_email_cos",
+        "cns_board",
+        "cns_clients",
+        "cns_webhooks",
+        "cns_gc",
+        "cns_housekeep",
+        "cns_upstream",
+        "cns_extensions",
+        "urllib.request",
+        "urllib.error",
+        "sqlite3",
+    )
+    framework_dir = ROOT / "framework"
+    probe_import = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                f"import sys; sys.path.insert(0, {str(framework_dir)!r}); "
+                "import epic; "
+                "epic.build_parser(_argv=['status']); "
+                f"loaded = [m for m in {deferred!r} if m in sys.modules]; "
+                "assert not loaded, f'Eagerly imported on import/status parser: {loaded}'"
+            ),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe_import.returncode == 0, probe_import.stderr or probe_import.stdout
+
+    probe_ver = subprocess.run(
+        [sys.executable, "-X", "importtime", str(framework_dir / "epic.py"), "--version"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe_ver.returncode == 0, probe_ver.stderr or probe_ver.stdout
+    assert probe_ver.stdout.startswith("SwarmCNS "), probe_ver.stdout
+    imported_names = {
+        line.split("|")[-1].strip()
+        for line in probe_ver.stderr.splitlines()
+        if line.startswith("import time:") and "|" in line
+    }
+    eager = sorted(m for m in deferred if m in imported_names)
+    assert not eager, f"Eagerly imported on --version: {eager}"
+
+    # Backward-compatible lazy access preserves QuarantinedCardError MRO.
+    probe_mro = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                f"import sys; sys.path.insert(0, {str(framework_dir)!r}); "
+                "import epic, cns_intake; "
+                "err = epic.QuarantinedCardError('INB-20261227-001'); "
+                "assert isinstance(err, epic.CnsError); "
+                "assert isinstance(err, cns_intake.IntakeQuarantineError); "
+                "assert type(err).__name__ == 'QuarantinedCardError'; "
+                "assert epic.cns_factory.__name__ == 'cns_factory'"
+            ),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe_mro.returncode == 0, probe_mro.stderr or probe_mro.stdout
