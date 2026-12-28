@@ -638,3 +638,92 @@ def test_startup_context_gates_panel_off_in_l_exec_and_emits_canonical_cli(
     )
     assert pkt_off["cognitive_methodology_trigger"]["blocked_reason"] == "mode_off"
     assert pkt_off["cognitive_methodology_trigger"]["should_recommend"] is False
+
+
+# ---------------------------------------------------------------------------
+# 6. Model-max output defaults & guaranteed visible-response headroom floor
+# ---------------------------------------------------------------------------
+
+
+def test_max_output_tokens_default_and_min_response_headroom_floor() -> None:
+    assert cns_llm_router.DEFAULT_MAX_TOKENS_PER_CALL == 65536
+    assert cns_llm_router.DEFAULT_MIN_RESPONSE_TOKENS == 4096
+
+    # 1. Explicit thinking_budget under tight hard cap never leaves <25%/floor for visible answer
+    b_tight = cns_llm_router._compute_thinking_budget(
+        8192,
+        "max",
+        explicit_budget=8190,
+        min_budget=128,
+    )
+    assert b_tight is not None
+    assert 8192 - b_tight >= 2048  # guaranteed 25% visible output headroom
+
+    # Tiny max_tokens (e.g. ping=64 or 512) skips thinkingBudget cleanly instead of starving response
+    assert cns_llm_router._compute_thinking_budget(64, "high", min_budget=128) is None
+    assert cns_llm_router._compute_thinking_budget(1024, "high", min_budget=1024) is None
+
+    # 2. Auto-raises eff_max_tok up to model max_output_tokens when explicit thinking_budget
+    # would crowd out visible response headroom and caller did not pin a tighter cap
+    gem_cfg: dict[str, object] = {}
+    cns_llm_router.apply_effort_to_payload(
+        gem_cfg,
+        provider="gemini",
+        kind="gemini",
+        capabilities={
+            "supports_effort": True,
+            "supports_thinking_budget": True,
+            "effort_wire_format": "gemini_thinking",
+            "thinking_budget": 16000,
+            "max_output_tokens": 65536,
+        },
+        eff_max_tok=16384,
+        effort="max",
+        explicit_max_tokens=False,
+    )
+    assert gem_cfg["maxOutputTokens"] == 20096
+    assert gem_cfg["thinkingConfig"] == {"thinkingBudget": 16000}
+
+    # 3. omit_max_tokens_by_default omits maxOutputTokens/max_tokens when uncapped (non-Anthropic)
+    uncapped: dict[str, object] = {}
+    cns_llm_router.apply_effort_to_payload(
+        uncapped,
+        provider="gemini",
+        kind="gemini",
+        capabilities={
+            "supports_effort": True,
+            "effort_wire_format": "gemini_thinking_level",
+            "supports_thinking_level": True,
+            "omit_max_tokens_by_default": True,
+        },
+        eff_max_tok=65536,
+        effort="high",
+        explicit_max_tokens=False,
+    )
+    assert "maxOutputTokens" not in uncapped
+    assert uncapped["thinkingConfig"] == {"thinkingLevel": "HIGH"}
+
+    # Anthropic always keeps max_tokens on the wire even when omit_max_tokens_by_default=True
+    anth: dict[str, object] = {}
+    cns_llm_router.apply_effort_to_payload(
+        anth,
+        provider="anthropic",
+        kind="anthropic",
+        capabilities={
+            "supports_effort": True,
+            "effort_wire_format": "anthropic_adaptive",
+            "omit_max_tokens_by_default": True,
+        },
+        eff_max_tok=64000,
+        effort="high",
+        explicit_max_tokens=False,
+    )
+    assert anth["max_tokens"] == 64000
+
+    # 4. /models discovery captures outputTokenLimit / max_output_tokens
+    _, gem_traits = cns_llm_router._extract_discovered_model_traits(
+        "gemini",
+        {"name": "models/gemini-future-ultra", "inputTokenLimit": 2000000, "outputTokenLimit": 65536, "thinking": True},
+    )
+    assert gem_traits["max_output_tokens"] == 65536
+

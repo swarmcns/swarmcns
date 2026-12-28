@@ -99,7 +99,9 @@ MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB hard response cap
 CIRCUIT_BREAKER_THRESHOLD = 3
 CIRCUIT_BREAKER_COOLDOWNS: tuple[int, ...] = (60, 180, 600)
 DEFAULT_TIMEOUT_SECONDS = 60
-DEFAULT_MAX_TOKENS_PER_CALL = 16384
+DEFAULT_MAX_TOKENS_PER_CALL = 65536
+DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK = 65536
+DEFAULT_MIN_RESPONSE_TOKENS = 4096
 
 SAFE_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 SAFE_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -141,6 +143,7 @@ _OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK: dict[str, Any] = {
     "supports_json_mode": True,
     "default_ceremony_hint": "C1",
     "context_limit": 32768,
+    "max_output_tokens": 32768,
     "effort_levels": EFFORT_LEVELS,
 }
 
@@ -155,6 +158,7 @@ PROVIDER_CAPABILITIES_FALLBACK: dict[str, dict[str, Any]] = {
         "supports_json_mode": False,
         "default_ceremony_hint": "C0",
         "context_limit": 0,
+        "max_output_tokens": 0,
         "effort_levels": (),
     },
     "gemini": {
@@ -166,6 +170,7 @@ PROVIDER_CAPABILITIES_FALLBACK: dict[str, dict[str, Any]] = {
         "supports_json_mode": True,
         "default_ceremony_hint": "C0",
         "context_limit": 1000000,
+        "max_output_tokens": 65536,
         "effort_levels": EFFORT_LEVELS,
     },
     "anthropic": {
@@ -177,6 +182,7 @@ PROVIDER_CAPABILITIES_FALLBACK: dict[str, dict[str, Any]] = {
         "supports_json_mode": False,
         "default_ceremony_hint": "C0",
         "context_limit": 200000,
+        "max_output_tokens": 64000,
         "effort_levels": EFFORT_LEVELS,
     },
     "openai": {
@@ -188,6 +194,7 @@ PROVIDER_CAPABILITIES_FALLBACK: dict[str, dict[str, Any]] = {
         "supports_json_mode": True,
         "default_ceremony_hint": "C0",
         "context_limit": 128000,
+        "max_output_tokens": 65536,
         "effort_levels": EFFORT_LEVELS,
     },
     "openrouter": {
@@ -199,6 +206,7 @@ PROVIDER_CAPABILITIES_FALLBACK: dict[str, dict[str, Any]] = {
         "supports_json_mode": True,
         "default_ceremony_hint": "C0",
         "context_limit": 128000,
+        "max_output_tokens": 65536,
         "effort_levels": EFFORT_LEVELS,
     },
     "ollama": dict(_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK),
@@ -238,6 +246,9 @@ _CAPABILITY_TRAIT_KEYS: tuple[str, ...] = (
     "thinking_budget_ratios",
     "default_ceremony_hint",
     "context_limit",
+    "max_output_tokens",
+    "min_response_tokens",
+    "omit_max_tokens_by_default",
 )
 
 _FRONTIER_MODEL_RE = re.compile(
@@ -1254,7 +1265,14 @@ def _normalize_capability_traits(raw: Mapping[str, Any] | None) -> dict[str, Any
     if not isinstance(raw, Mapping):
         return {}
     out: dict[str, Any] = {}
-    for bk in ("supports_effort", "supports_thinking_budget", "supports_thinking_level", "supports_temperature", "supports_json_mode"):
+    for bk in (
+        "supports_effort",
+        "supports_thinking_budget",
+        "supports_thinking_level",
+        "supports_temperature",
+        "supports_json_mode",
+        "omit_max_tokens_by_default",
+    ):
         if bk in raw and raw[bk] is not None:
             out[bk] = bool(raw[bk])
     if raw.get("effort_wire_format") is not None and str(raw.get("effort_wire_format")).strip():
@@ -1288,6 +1306,14 @@ def _normalize_capability_traits(raw: Mapping[str, Any] | None) -> dict[str, Any
                 out["context_limit"] = ctx_lim
         except (TypeError, ValueError):
             pass
+    for int_key in ("max_output_tokens", "min_response_tokens"):
+        if raw.get(int_key) not in (None, "") and not isinstance(raw.get(int_key), bool):
+            try:
+                iv = int(raw[int_key])
+                if iv > 0:
+                    out[int_key] = iv
+            except (TypeError, ValueError):
+                pass
     if raw.get("thinking_budget") not in (None, "") and not isinstance(raw.get("thinking_budget"), bool):
         try:
             tb = int(raw["thinking_budget"])
@@ -1357,6 +1383,15 @@ def _extract_discovered_model_traits(provider: str, entry: Mapping[str, Any]) ->
     ctx = entry.get("context_length") or entry.get("context_window") or entry.get("inputTokenLimit")
     if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
         traits["context_limit"] = ctx
+    top_prov = entry.get("top_provider") if isinstance(entry.get("top_provider"), Mapping) else {}
+    max_out = (
+        entry.get("outputTokenLimit")
+        or entry.get("max_output_tokens")
+        or entry.get("max_completion_tokens")
+        or top_prov.get("max_completion_tokens")
+    )
+    if isinstance(max_out, int) and not isinstance(max_out, bool) and max_out > 0:
+        traits["max_output_tokens"] = max_out
     # OpenRouter / OpenAI-compat supported_parameters discovery
     sup_params = entry.get("supported_parameters")
     if isinstance(sup_params, (list, tuple)):
@@ -1588,6 +1623,15 @@ def resolve_model_capabilities(
     return merged
 
 
+def _resolve_min_response_tokens(eff_max_tok: int, min_response_tokens: int | None = None) -> int:
+    """Return guaranteed visible-response token headroom so thinking never starves output."""
+    if eff_max_tok <= 0:
+        return 0
+    if min_response_tokens is not None and min_response_tokens > 0:
+        return min(int(min_response_tokens), max(64, eff_max_tok // 2))
+    return min(DEFAULT_MIN_RESPONSE_TOKENS, max(256, int(round(eff_max_tok * 0.25))))
+
+
 def _compute_thinking_budget(
     eff_max_tok: int,
     effort: str,
@@ -1595,23 +1639,27 @@ def _compute_thinking_budget(
     explicit_budget: int | None = None,
     ratios: Mapping[str, float] | None = None,
     min_budget: int = 128,
+    min_response_tokens: int | None = None,
 ) -> int | None:
     """Compute a dynamic thinking budget proportional to ``eff_max_tok`` and ``effort``.
 
-    Never applies a hardcoded ``2048`` cap; keeps budget strictly below ``eff_max_tok``
-    so visible output tokens are never starved.
+    Never applies a hardcoded ``2048`` cap and always reserves at least
+    ``_resolve_min_response_tokens(eff_max_tok, min_response_tokens)`` visible output tokens
+    so thinking budgets can never starve the final response.
     """
-    if eff_max_tok <= min_budget:
+    resp_floor = _resolve_min_response_tokens(eff_max_tok, min_response_tokens)
+    max_allowed_thinking = eff_max_tok - resp_floor
+    if max_allowed_thinking < min_budget:
         return None
     if explicit_budget is not None and explicit_budget > 0:
-        return max(min_budget, min(int(explicit_budget), eff_max_tok - 1))
+        return max(min_budget, min(int(explicit_budget), max_allowed_thinking))
     norm_eff = normalize_effort(effort, allow_empty=True)
     if not norm_eff:
         return None
     ratio_src = ratios if isinstance(ratios, Mapping) and ratios else EFFORT_THINKING_BUDGET_RATIO_FALLBACK
     ratio = float(ratio_src.get(norm_eff, EFFORT_THINKING_BUDGET_RATIO_FALLBACK[norm_eff]))
     computed = int(round(eff_max_tok * ratio))
-    return max(min_budget, min(computed, eff_max_tok - 1))
+    return max(min_budget, min(computed, max_allowed_thinking))
 
 
 def apply_effort_to_payload(
@@ -1624,6 +1672,7 @@ def apply_effort_to_payload(
     effort: str = "",
     temperature: float | None = 0.2,
     response_format_json: bool = False,
+    explicit_max_tokens: bool = False,
 ) -> dict[str, Any]:
     """Apply declarative capability traits and ``effort`` level to a provider wire payload."""
     prov = str(provider or "").strip().lower()
@@ -1638,10 +1687,30 @@ def apply_effort_to_payload(
     ratios = capabilities.get("thinking_budget_ratios") if isinstance(capabilities.get("thinking_budget_ratios"), Mapping) else None
     supports_temp = bool(capabilities.get("supports_temperature", True))
     supports_json = bool(capabilities.get("supports_json_mode", False))
+    min_resp_cfg = capabilities.get("min_response_tokens")
+    min_resp_arg = int(min_resp_cfg) if isinstance(min_resp_cfg, int) and not isinstance(min_resp_cfg, bool) and min_resp_cfg > 0 else None
+    model_max_out = int(capabilities.get("max_output_tokens") or 0)
+    omit_max_tok = bool(capabilities.get("omit_max_tokens_by_default", False)) and not explicit_max_tokens
+
+    # If an explicit thinking_budget would crowd out visible response headroom and the caller
+    # did not force a tighter hard max_tokens cap, expand eff_max_tok up to model_max_out.
+    if (
+        not explicit_max_tokens
+        and explicit_budget is not None
+        and isinstance(explicit_budget, int)
+        and not isinstance(explicit_budget, bool)
+        and explicit_budget > 0
+    ):
+        desired_floor = min_resp_arg if min_resp_arg is not None else DEFAULT_MIN_RESPONSE_TOKENS
+        needed = explicit_budget + desired_floor
+        if eff_max_tok < needed:
+            ceiling = model_max_out if model_max_out > 0 else max(DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK, needed)
+            eff_max_tok = min(ceiling, needed)
 
     if kind == "gemini":
         gen_cfg = payload
-        gen_cfg["maxOutputTokens"] = eff_max_tok
+        if not omit_max_tok:
+            gen_cfg["maxOutputTokens"] = eff_max_tok
         if supports_temp and temperature is not None:
             gen_cfg["temperature"] = temperature
         if response_format_json:
@@ -1656,12 +1725,14 @@ def apply_effort_to_payload(
                 explicit_budget=explicit_budget,
                 ratios=ratios,
                 min_budget=128,
+                min_response_tokens=min_resp_arg,
             )
             if budget is not None:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": budget}
         return gen_cfg
 
     if kind == "anthropic":
+        # Anthropic Messages API always requires max_tokens on the wire.
         payload["max_tokens"] = eff_max_tok
         if supports_temp and temperature is not None:
             payload["temperature"] = temperature
@@ -1678,6 +1749,7 @@ def apply_effort_to_payload(
                 explicit_budget=explicit_budget,
                 ratios=ratios,
                 min_budget=1024,
+                min_response_tokens=min_resp_arg,
             )
             if budget is not None and budget < eff_max_tok:
                 payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
@@ -1689,10 +1761,11 @@ def apply_effort_to_payload(
 
     # OpenAI-compatible (OpenAI, OpenRouter, Ollama, LM Studio, DeepSeek, xAI, Groq, Mistral, custom)
     max_tok_param = str(capabilities.get("max_tokens_param") or "max_tokens").strip()
-    if max_tok_param == "max_completion_tokens":
-        payload["max_completion_tokens"] = eff_max_tok
-    else:
-        payload["max_tokens"] = eff_max_tok
+    if not omit_max_tok:
+        if max_tok_param == "max_completion_tokens":
+            payload["max_completion_tokens"] = eff_max_tok
+        else:
+            payload["max_tokens"] = eff_max_tok
     if supports_temp and temperature is not None and max_tok_param != "max_completion_tokens":
         payload["temperature"] = temperature
     if response_format_json and supports_json and prov in ("openrouter", "openai") and max_tok_param != "max_completion_tokens":
@@ -2850,7 +2923,6 @@ def _dispatch_provider_http(
         }
 
     eff_timeout = max(5, min(180, int(profile.get("timeout_seconds") or timeout_seconds)))
-    eff_max_tok = max(64, min(int(profile.get("max_tokens") or max_tokens), max_tokens))
     eff_effort = normalize_effort(effort if effort is not None else profile.get("effort"), allow_empty=True)
     model_caps = resolve_model_capabilities(
         model,
@@ -2861,6 +2933,15 @@ def _dispatch_provider_http(
         repo_root=repo_root,
         warn_on_fallback=True,
     )
+    prof_max_tok = profile.get("max_tokens")
+    model_max_out = int(model_caps.get("max_output_tokens") or 0)
+    explicit_max_tokens = bool(prof_max_tok) or (max_tokens < DEFAULT_MAX_TOKENS_PER_CALL)
+    if prof_max_tok:
+        eff_max_tok = max(64, min(int(prof_max_tok), max_tokens))
+    elif model_max_out > 0 and max_tokens >= DEFAULT_MAX_TOKENS_PER_CALL:
+        eff_max_tok = max(64, min(model_max_out, max_tokens))
+    else:
+        eff_max_tok = max(64, max_tokens)
 
     if kind == "anthropic":
         messages = _normalize_alternating_turns(turns, require_leading_user=True)
@@ -2878,6 +2959,7 @@ def _dispatch_provider_http(
             effort=eff_effort,
             temperature=temperature,
             response_format_json=response_format_json,
+            explicit_max_tokens=explicit_max_tokens,
         )
         headers = {
             "Content-Type": "application/json",
@@ -2961,6 +3043,7 @@ def _dispatch_provider_http(
             effort=eff_effort,
             temperature=temperature,
             response_format_json=response_format_json,
+            explicit_max_tokens=explicit_max_tokens,
         )
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -3063,6 +3146,7 @@ def _dispatch_provider_http(
         effort=eff_effort,
         temperature=temperature,
         response_format_json=response_format_json,
+        explicit_max_tokens=explicit_max_tokens,
     )
 
     if provider == "openrouter" and str(profile.get("data_collection") or "").strip().lower() == "deny":
@@ -4225,7 +4309,9 @@ __all__ = [
     "COST_TIERS",
     "COST_TIER_RANK",
     "DEFAULT_EFFORT_FALLBACK",
+    "DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK",
     "DEFAULT_MAX_TOKENS_PER_CALL",
+    "DEFAULT_MIN_RESPONSE_TOKENS",
     "DEFAULT_SETTINGS",
     "DEFAULT_TIMEOUT_SECONDS",
     "EFFORT_LEVELS",
