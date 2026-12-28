@@ -421,11 +421,13 @@ def test_sim_lab_cloud_suite_cli_and_all_inclusion() -> None:
 
     all_res = cns_sim.run_sim_lab(suite="all")
     assert all_res["suite"] == "all"
-    assert all_res["total_count"] == 15
+    assert all_res["total_count"] == 21
     assert all_res["token_cost_usd"] == 0.0
     ids = {sc["id"] for sc in all_res["scenarios"]}
     assert "cloud_mode_a_airgapped_cas_and_pr_proof" in ids
     assert "cloud_mode_b_ttl_token_and_priv06_fence" in ids
+    assert "autopilot_lean4_proof_campaign" in ids
+    assert "pod_eviction_freeze_and_disk_wipe_chaos" in ids
 
 
 def test_cloud_template_and_security_invariants() -> None:

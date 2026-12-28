@@ -3291,6 +3291,8 @@ def _sim_spi_copytree(src_dir: Path, dst_dir: Path) -> None:
         if not src_file.is_file():
             continue
         rel_key = src_file.relative_to(src_dir).as_posix()
+        if rel_key.startswith(".lake/") or rel_key == "lake-manifest.json":
+            continue
         raw, _trunc = src_store.read_local_path_bounded(
             src_file,
             viewer=cns_storage.ViewerContext.local_cli(),
@@ -3464,6 +3466,20 @@ winner_res = lean_audit.select_rollup_winner(
     expected_statement_sha256=stmt_sha,
     require_receipt_sha=True,
 )
+
+_lake_exe = lean_dag.detect_lean_executable("lake")
+if has_lake and _lake_exe:
+    import subprocess as _sp  # noqa: PLC0415
+    _lb = _sp.run(
+        [str(_lake_exe), "build"],
+        cwd=str(lean_dir),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    if _lb.returncode != 0:
+        raise RuntimeError(f"lake build failed in {lean_dir}: {_lb.stderr or _lb.stdout}")
 
 audit_res = lean_audit.audit_lean_project(
     work_repo,

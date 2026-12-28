@@ -20,5 +20,6 @@ lean_lib Subgoals where
     `Subgoals.FalsePremise
   ]
 
+@[default_target]
 lean_lib VerifyHarness where
   roots := #[`VerifyHarness]

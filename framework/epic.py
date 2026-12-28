@@ -25862,7 +25862,8 @@ def build_parser(
     bo_run.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     sim_p = sub.add_parser("sim-lab", help="run the $0 real-process Sim-Lab scenarios or emit a portable CI template")
-    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all", "multi_silo", "cloud"), help="scenario suite: core (7 scenarios), extended/all, multi_silo, or cloud")
+    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive"), help="scenario suite: core (7), extended, all (21), multi_silo, cloud, or adaptive (6)")
+    sim_p.add_argument("--live-llm", dest="live_llm", action="store_true", help="opt-in live LLM hook for adaptive Lean proof campaign (default: $0.00 deterministic)")
     sim_p.add_argument("--emit-template", dest="emit_template", type=Path, default=None, help="write a portable $0 Sim-Lab template into <dir>")
     sim_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
@@ -25871,6 +25872,7 @@ def build_parser(
     sim_scl_p.add_argument("--agents", type=int, default=None, help="override agent count for a single tier run")
     sim_scl_p.add_argument("--seed", type=int, default=42, help="deterministic PRNG seed (default: 42)")
     sim_scl_p.add_argument("--chaos", action="store_true", help="enable SIGKILL, clock-skew, corrupt-tail, and 100x CAS herd chaos plane")
+    sim_scl_p.add_argument("--adaptive", action="store_true", help="enable v2.14.0 Split-Before-Surge, depth-10 subtasks, epic-split & pod failover scale plane")
     sim_scl_p.add_argument("--with-miniflare", dest="with_miniflare", action="store_true", help="include companion Miniflare D1 driver receipt reference")
     sim_scl_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     sim_scl_p.add_argument("--out-json", dest="out_json", type=Path, default=None, help="write JSON receipt to PATH")
@@ -31741,7 +31743,12 @@ def _main_bound(
                         print(f"emitted Sim-Lab template to {sim_res.get('dest_dir') or args.emit_template}")
                     return 0
                 eff_suite = str(getattr(args, "suite", "core") or "core")
-                sim_res = _eos_sim.run_sim_lab() if eff_suite == "core" else _eos_sim.run_sim_lab(suite=eff_suite)
+                eff_live_llm = bool(getattr(args, "live_llm", False))
+                sim_res = (
+                    _eos_sim.run_sim_lab()
+                    if eff_suite == "core" and not eff_live_llm
+                    else _eos_sim.run_sim_lab(suite=eff_suite, live_llm=eff_live_llm)
+                )
             except (ValueError, OSError) as exc:
                 raise CnsError(str(exc)) from exc
             if args.as_json:
@@ -31757,6 +31764,7 @@ def _main_bound(
                 agents=args.agents,
                 seed=int(args.seed),
                 chaos=bool(args.chaos),
+                adaptive=bool(getattr(args, "adaptive", False)),
                 with_miniflare=bool(args.with_miniflare),
                 out_json=args.out_json,
                 out_md=args.out_md,

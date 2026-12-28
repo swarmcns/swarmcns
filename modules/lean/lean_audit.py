@@ -1360,15 +1360,25 @@ def verify_lean_harness(
     axiom_check: dict[str, Any] | None = None
     axioms_ok: bool | None = None
 
+    lake_root = root
+    for cand in (h_path.parent, *h_path.parent.parents):
+        if (cand / "lakefile.lean").is_file() or (cand / "lakefile.toml").is_file():
+            lake_root = cand
+            break
+        if cand == root:
+            break
+
     if run_lake:
         lake_critical: list[str] = []
         lake_warnings: list[str] = []
         cns_trust._scan_lean_traps(root, lake_critical, lake_warnings)
+        if lake_root != root:
+            cns_trust._scan_lean_traps(lake_root, lake_critical, lake_warnings)
         if lake_critical:
             lake_ok = False
             findings.append(
                 {
-                    "file": str(root),
+                    "file": str(lake_root),
                     "rule": "lakefile_rce_trap",
                     "severity": "error",
                     "message": f"Refused to invoke lake due to Lakefile trap(s): {'; '.join(lake_critical)}",
@@ -1390,7 +1400,7 @@ def verify_lean_harness(
             try:
                 proc = subprocess.run(
                     [lake_bin, "env", "lean", str(h_path)],
-                    cwd=str(root),
+                    cwd=str(lake_root),
                     capture_output=True,
                     text=True,
                     timeout=timeout,
@@ -1421,7 +1431,7 @@ def verify_lean_harness(
                 try:
                     c_proc = subprocess.run(
                         [lean4checker_bin, "--fresh", h_path.stem],
-                        cwd=str(root),
+                        cwd=str(lake_root),
                         capture_output=True,
                         text=True,
                         timeout=timeout,
@@ -1460,7 +1470,7 @@ def verify_lean_harness(
                     if m_thm:
                         harness_goals = [m_thm.group(1)]
                 axiom_check = check_axioms_with_lake(
-                    root,
+                    lake_root,
                     harness_goals,
                     imports=[h_path.stem] if harness_goals else None,
                     timeout=timeout,
