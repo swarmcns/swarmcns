@@ -3093,6 +3093,11 @@ class StartupContextMiddleware:
         scoped_spend_band: str | None = None,
         enable_cognitive_panel: bool = False,
         l_meta_plateau: bool = False,
+        target_symbols: Sequence[str] = (),
+        last_failure_signature: str = "",
+        max_targeted_tokens: int = 1200,
+        adaptive_config: Mapping[str, Any] | None = None,
+        include_targeted_packet: bool = True,
     ) -> dict[str, Any]:
         """Build a bounded, privacy-filtered, fenced startup context packet."""
         eff_exclude_private = self.exclude_private if exclude_private is None else bool(exclude_private)
@@ -3608,6 +3613,36 @@ class StartupContextMiddleware:
                 lines.append("## Repository Map (Reference Only)")
                 lines.append(repo_map_block)
 
+        targeted_packet: dict[str, Any] | None = None
+        if include_targeted_packet and not (eff_exclude_private and short_card.get("is_private")):
+            try:
+                if __package__:
+                    from . import cns_adaptive as _cns_adaptive
+                else:
+                    import cns_adaptive as _cns_adaptive  # type: ignore[no-redef]
+                t_syms = list(target_symbols or ())
+                if not t_syms and isinstance(active_card, Mapping) and isinstance(active_card.get("target_symbols"), (list, tuple)):
+                    t_syms = [str(s) for s in active_card["target_symbols"] if str(s).strip()]
+                fail_sig = str(last_failure_signature or "").strip()
+                if not fail_sig and isinstance(active_card, Mapping):
+                    fail_sig = str(active_card.get("last_failure_signature") or "").strip()
+                targeted_packet = _cns_adaptive.build_targeted_startup_packet(
+                    self.repo_root,
+                    active_card=active_card,
+                    active_epic=active_epic,
+                    owns_paths=short_card.get("owns_paths") or (),
+                    target_symbols=t_syms,
+                    last_failure_signature=fail_sig,
+                    exclude_private=eff_exclude_private,
+                    max_tokens=min(1200, max(64, int(max_targeted_tokens))),
+                    config=adaptive_config,
+                )
+                if targeted_packet.get("rendered"):
+                    lines.append("")
+                    lines.append(str(targeted_packet["rendered"]))
+            except Exception:  # noqa: BLE001
+                targeted_packet = None
+
         rendered = "\n".join(lines)
         if len(rendered) > self.max_total_chars:
             rendered = rendered[: max(0, self.max_total_chars - 15)] + "\n...[truncated]"
@@ -3623,6 +3658,7 @@ class StartupContextMiddleware:
             "methodology_recommendations": meth_recs[:3],
             "cognitive_methodology_trigger": cog_trigger,
             "worker_envelope": worker_envelope,
+            "targeted_startup_packet": targeted_packet,
             "repo_map": repo_map_block,
             "rendered_prompt": rendered,
             "exclude_private": eff_exclude_private,
@@ -10052,6 +10088,32 @@ def reset_autopilot_fuse(
         return doc
 
 
+def select_ready_cards(
+    candidates: Sequence[Any],
+    *,
+    repo_root: Path | str | None = None,
+    signals: Mapping[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
+    model_id: str = "",
+    exclude_private: bool = False,
+    card_key_fn: Any = None,
+) -> list[Any]:
+    """Re-rank ready card candidates via ``cns_adaptive.select_ready_cards`` with FIFO tie-breaking."""
+    if __package__:
+        from . import cns_adaptive as _cns_adaptive
+    else:
+        import cns_adaptive as _cns_adaptive  # type: ignore[no-redef]
+    return _cns_adaptive.select_ready_cards(
+        candidates,
+        repo_root=repo_root,
+        signals=signals,
+        config=config,
+        model_id=model_id,
+        exclude_private=exclude_private,
+        card_key_fn=card_key_fn,
+    )
+
+
 __all__ = [
     "AUTOPILOT_CAPABILITY_GATE_DECISIONS",
     "AUTOPILOT_DISPATCH_GATE_DECISIONS",
@@ -10194,6 +10256,7 @@ __all__ = [
     "save_capability_profile",
     "scrub_obj_secrets",
     "scrub_secrets",
+    "select_ready_cards",
     "tombstone_results_ledger",
     "tracked_autopilot_status_md_path",
     "transition_journal_phase",

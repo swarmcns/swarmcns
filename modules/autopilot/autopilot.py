@@ -45,6 +45,7 @@ for _cand in (_HERE.parent.parent, _HERE.parent.parent / "framework"):
             sys.path.insert(0, str(_cand))
         break
 
+import cns_adaptive  # noqa: E402
 import cns_autopilot_kernel  # noqa: E402
 import cns_backlog  # noqa: E402
 import cns_blueprints  # noqa: E402
@@ -952,7 +953,8 @@ def _select_ready_candidates(
         default_exclude_private=bool(exclude_private),
         repo_root=repo_root,
     )
-    selected: list[tuple[epic_mod.Epic, epic_mod.Card, bool]] = []
+    eligible: list[tuple[epic_mod.Epic, epic_mod.Card, bool]] = []
+    deps_by_uid: dict[str, list[str]] = {}
     claimed_trie = cns_path_trie.PathRadixTrie(case_insensitive=(sys.platform == "darwin"))
 
     for ep in epics:
@@ -980,6 +982,13 @@ def _select_ready_candidates(
         for c in cards.values():
             if str(getattr(c, "read_state", "readable") or "readable") in ("locked", "redacted"):
                 continue
+            c_uid = f"{ep.name}/{c.id}"
+            c_deps = [
+                d if "/" in d else f"{ep.name}/{d}"
+                for d in (c.lst("depends_on") or ())
+                if str(d).strip()
+            ]
+            deps_by_uid[c_uid] = c_deps
             if epic_mod.is_card_claimed(c):
                 owner_tag = f"{ep.name}/{c.id}"
                 for lk in _card_lease_keys_for_trie(c):
@@ -1038,18 +1047,67 @@ def _select_ready_candidates(
                 if is_pq:
                     continue
 
-            lease_keys = _card_lease_keys_for_trie(card)
-            if lease_keys and len(claimed_trie) and any(claimed_trie.has_overlap(lk) for lk in lease_keys):
-                continue
+            eligible.append((ep, card, is_priv_card))
 
-            selected.append((ep, card, is_priv_card))
-            owner_tag = f"{ep.name}/{card.id}"
-            for lk in lease_keys:
-                claimed_trie.insert(lk, owner=owner_tag)
-            if len(selected) >= max_count:
-                return selected
+    # Closed-loop S(c) priority re-ranking (preserves deterministic FIFO order on ties or when disabled).
+    if len(eligible) > 1:
+        adaptive_cfg = cns_adaptive.load_adaptive_config(repo_root, warn_on_fallback=False)
+        if bool(adaptive_cfg.get("enabled", True)):
+            ledger_entries: list[dict[str, Any]] = []
+            try:
+                ledger_entries = cns_autopilot_kernel.ResultsLedger(repo_root).list_entries(
+                    limit=200,
+                    exclude_private=exclude_private,
+                )
+            except Exception:  # noqa: BLE001
+                ledger_entries = []
+            signals = cns_adaptive.collect_adaptive_priority_signals(
+                repo_root,
+                dependencies=deps_by_uid,
+                ledger_entries=ledger_entries,
+                exclude_private=exclude_private,
+            )
+            eligible = cns_adaptive.select_ready_cards(
+                eligible,
+                repo_root=repo_root,
+                signals=signals,
+                config=adaptive_cfg,
+                exclude_private=exclude_private,
+            )
+
+    selected: list[tuple[epic_mod.Epic, epic_mod.Card, bool]] = []
+    for ep, card, is_priv_card in eligible:
+        lease_keys = _card_lease_keys_for_trie(card)
+        if lease_keys and len(claimed_trie) and any(claimed_trie.has_overlap(lk) for lk in lease_keys):
+            continue
+        selected.append((ep, card, is_priv_card))
+        owner_tag = f"{ep.name}/{card.id}"
+        for lk in lease_keys:
+            claimed_trie.insert(lk, owner=owner_tag)
+        if len(selected) >= max_count:
+            return selected
 
     return selected
+
+
+def select_ready_cards(
+    candidates: Sequence[Any],
+    *,
+    repo_root: Path | str | None = None,
+    signals: Mapping[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
+    model_id: str = "",
+    exclude_private: bool = False,
+) -> list[Any]:
+    """Public closed-loop ``S(c)`` ready-card ranking entrypoint (FIFO tie-break)."""
+    return cns_adaptive.select_ready_cards(
+        candidates,
+        repo_root=repo_root,
+        signals=signals,
+        config=config,
+        model_id=model_id,
+        exclude_private=exclude_private,
+    )
 
 
 def _allow_cloud_runners_enabled(
@@ -1128,6 +1186,10 @@ def _build_runner_invocation(
     run_token: str | None = None,
     extra_env: Mapping[str, str] | None = None,
     llm_proxy_env: Mapping[str, str] | None = None,
+    attempt_timeout_seconds: float | int | None = None,
+    campaign_elapsed_seconds: float | int | None = None,
+    campaign_wall_cap_seconds: float | int | None = None,
+    spend_band: str | None = None,
 ) -> tuple[tuple[str, ...], dict[str, str], str | None, tuple[int, ...]]:
     prefix_list = list(spec.command)
     stdin_text: str | None = None
@@ -1156,6 +1218,10 @@ def _build_runner_invocation(
         worktree_path=worktree_path,
         run_token=run_token,
         llm_proxy_env=llm_proxy_env,
+        attempt_timeout_seconds=attempt_timeout_seconds,
+        campaign_elapsed_seconds=campaign_elapsed_seconds,
+        campaign_wall_cap_seconds=campaign_wall_cap_seconds,
+        spend_band=spend_band,
     )
     return clean_argv, env, stdin_text, prompt_arg_indices
 
@@ -2678,6 +2744,8 @@ def _execute_claimed_card_worker(
     lease_ttl_seconds: int | None = None,
     lease_require_remote: bool = False,
     llm_proxy_enabled: bool | None = None,
+    campaign_start_monotonic: float | None = None,
+    campaign_wall_cap_seconds: float | None = None,
     llm_proxy_config: Mapping[str, Any] | None = None,
     _from_multi_wave: bool = False,
     _reporting_once: bool | None = None,
@@ -3001,11 +3069,28 @@ def _execute_claimed_card_worker(
     )
     active_epic_ctx = _build_active_epic_context(primary_root, ep)
 
+    eff_attempt_timeout_env = min(float(timeout_seconds), float(runner_spec.timeout_seconds))
+    eff_campaign_elapsed_env = (
+        max(0.0, time.monotonic() - float(campaign_start_monotonic))
+        if campaign_start_monotonic is not None
+        else 0.0
+    )
+    eff_card_scope = str(card.opt("visibility") or ("local_private" if is_private else "public"))
+    eff_scoped_spend_band = cns_adaptive.compute_scoped_spend_band(
+        budget_state,
+        card_scope=eff_card_scope,
+        is_private=is_private,
+    )
+
     startup_ctx = ctx_mw.build_context(
         active_card=active_card_ctx,
         active_epic=active_epic_ctx,
         ledger=ledger,
         exclude_private=exclude_private,
+        attempt_timeout_seconds=eff_attempt_timeout_env,
+        campaign_elapsed_seconds=eff_campaign_elapsed_env,
+        campaign_wall_cap_seconds=campaign_wall_cap_seconds,
+        scoped_spend_band=eff_scoped_spend_band,
     )
     auto_spawn_info = _maybe_auto_spawn_cognitive_workflow(
         primary_root=primary_root,
@@ -3128,6 +3213,10 @@ def _execute_claimed_card_worker(
         worktree_path=worktree_path,
         run_token=eff_run_token,
         extra_env=extra_persona_model_env,
+        attempt_timeout_seconds=eff_attempt_timeout_env,
+        campaign_elapsed_seconds=eff_campaign_elapsed_env,
+        campaign_wall_cap_seconds=campaign_wall_cap_seconds,
+        spend_band=eff_scoped_spend_band,
     )
 
     before_dec = chain.run_hook(
@@ -3308,6 +3397,11 @@ def _execute_claimed_card_worker(
             attempt_prompt = effective_base_prompt
             if extra_retry_prompt and not is_cloud_runner:
                 attempt_prompt = attempt_prompt + "\n\n## Self-Heal Feedback\n" + extra_retry_prompt
+            live_campaign_elapsed = (
+                max(0.0, time.monotonic() - float(campaign_start_monotonic))
+                if campaign_start_monotonic is not None
+                else 0.0
+            )
             attempt_argv, attempt_env, attempt_stdin, attempt_prompt_idx = _build_runner_invocation(
                 runner_spec,
                 attempt_prompt,
@@ -3317,6 +3411,10 @@ def _execute_claimed_card_worker(
                 run_token=eff_run_token,
                 extra_env=extra_persona_model_env,
                 llm_proxy_env=active_proxy_env,
+                attempt_timeout_seconds=eff_timeout,
+                campaign_elapsed_seconds=live_campaign_elapsed,
+                campaign_wall_cap_seconds=campaign_wall_cap_seconds,
+                spend_band=eff_scoped_spend_band,
             )
             attempt_env["CNS_SELF_HEAL_ATTEMPT"] = str(retries_used)
 
@@ -6025,6 +6123,8 @@ def _dispatch_epic_impl(
         "repeat_output_window_seconds": repeat_output_window_seconds,
         "llm_proxy_enabled": llm_proxy_enabled,
         "llm_proxy_config": llm_proxy_config,
+        "campaign_start_monotonic": float(sess.get("session_start_monotonic") or time.monotonic()),
+        "campaign_wall_cap_seconds": (float(max_wall_minutes) * 60.0) if max_wall_minutes is not None else None,
     }
 
     def _run_claimed_job(job: dict[str, Any]) -> dict[str, Any]:
@@ -8066,6 +8166,7 @@ __all__ = [
     "reconcile_autopilot_crash_journal",
     "register_cli",
     "run_autopilot_scale_and_surge_tick",
+    "select_ready_cards",
     "site_snapshot",
     "tombstone_results_ledger",
     "validate",

@@ -308,6 +308,43 @@ def run_post_kill_quiet_check(
     }
 
 
+def check_spawn_stall_breaker(
+    total_spawns: int,
+    distinct_waves: int,
+    verified_wins: int,
+    *,
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate the ``spawn_stall_breaker`` fuse via ``cns_adaptive`` (``>32`` spawns / ``0`` wins)."""
+    try:
+        import cns_adaptive as _cns_adaptive
+        return _cns_adaptive.check_spawn_stall_breaker(
+            total_spawns,
+            distinct_waves,
+            verified_wins,
+            config=config,
+        )
+    except ImportError:
+        spawns = max(0, int(total_spawns))
+        waves = max(0, int(distinct_waves))
+        wins = max(0, int(verified_wins))
+        tripped = spawns > 32 and waves >= 2 and wins == 0
+        return {
+            "tripped": tripped,
+            "gate_decision": "freeze_spawn_stall_breaker" if tripped else "allow_spawn",
+            "reason": (
+                f"spawn_stall_breaker tripped: {spawns} spawns (>32) across {waves} waves with 0 verified wins"
+                if tripped
+                else ""
+            ),
+            "total_spawns": spawns,
+            "max_spawns": 32,
+            "distinct_waves": waves,
+            "min_waves": 2,
+            "verified_wins": wins,
+        }
+
+
 def run_with_watchdog(
     argv: Sequence[str],
     *,
@@ -330,6 +367,7 @@ def run_with_watchdog(
     idle_timeout_seconds: float = DEFAULT_IDLE_TIMEOUT_SECONDS,
     repeat_output_threshold: int = DEFAULT_REPEAT_OUTPUT_THRESHOLD,
     repeat_output_window_seconds: float = DEFAULT_REPEAT_OUTPUT_WINDOW_SECONDS,
+    spawn_stall_probe_fn: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Run ``argv`` in a dedicated session/pgid under deterministic watchdog supervision.
 
@@ -520,6 +558,20 @@ def run_with_watchdog(
                 halt_reason = reason
                 break
 
+        if spawn_stall_probe_fn is not None:
+            try:
+                sb_raw = spawn_stall_probe_fn()
+            except Exception as exc:  # noqa: BLE001 — fail-closed on stall probe failure
+                sb_raw = {"tripped": True, "reason": f"spawn_stall_probe_error:{exc}"}
+            if isinstance(sb_raw, Mapping) and bool(sb_raw.get("tripped")):
+                halted = True
+                halt_reason = "spawn_stall_breaker"
+                break
+            if isinstance(sb_raw, bool) and sb_raw:
+                halted = True
+                halt_reason = "spawn_stall_breaker"
+                break
+
         now = time.monotonic()
         if eff_repeat_threshold > 0:
             with stall_lock:
@@ -636,6 +688,7 @@ __all__ = [
     "DEFAULT_REPEAT_OUTPUT_THRESHOLD",
     "DEFAULT_REPEAT_OUTPUT_WINDOW_SECONDS",
     "MIN_GRACE_SECONDS",
+    "check_spawn_stall_breaker",
     "run_post_kill_quiet_check",
     "run_with_watchdog",
     "sweep_descendants_by_run_token",
