@@ -37,12 +37,14 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+import dataclasses
 from datetime import datetime, timezone
 import gzip
 import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -50,16 +52,23 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 from typing import Any
 
 if __package__:
     from . import cns_config
+    from . import cns_privacy
+    from . import cns_secret_patterns
     from . import cns_storage
     from . import cns_storage_git
 else:  # pragma: no cover - direct framework/ import path
     import cns_config  # type: ignore[no-redef]
+    import cns_privacy  # type: ignore[no-redef]
+    import cns_secret_patterns  # type: ignore[no-redef]
     import cns_storage  # type: ignore[no-redef]
     import cns_storage_git  # type: ignore[no-redef]
+
+_LOGGER = logging.getLogger(__name__)
 
 
 SCHEMA_VERSION: int = 1
@@ -70,9 +79,15 @@ GIT_BUNDLE_FILENAME: str = "repo.bundle"
 AEAD_MAGIC: bytes = b"CNSREP1\n"
 AEAD_VERSION: int = 1
 AEAD_CIPHER_ID: int = 1
-DEFAULT_PBKDF2_ITERATIONS: int = 210_000
+DEFAULT_PBKDF2_ITERATIONS_FALLBACK: int = 210_000
+DEFAULT_PBKDF2_ITERATIONS: int = DEFAULT_PBKDF2_ITERATIONS_FALLBACK
 MIN_PBKDF2_ITERATIONS: int = 1_000
 MAX_PBKDF2_ITERATIONS: int = 2_000_000
+DEFAULT_GIT_TIMEOUT_S_FALLBACK: int = 120
+DEFAULT_AGE_TIMEOUT_S_FALLBACK: int = 60
+DEFAULT_S3_MAX_RETRIES_FALLBACK: int = 3
+DEFAULT_S3_RETRY_BACKOFF_S_FALLBACK: float = 0.25
+_RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})
 AEAD_SALT_LEN: int = 16
 AEAD_NONCE_LEN: int = 16
 AEAD_TAG_LEN: int = 32
@@ -89,14 +104,15 @@ DEFAULT_SECRET_KEY_ENV: str = "AWS_SECRET_ACCESS_KEY"
 DEFAULT_SESSION_TOKEN_ENV: str = "AWS_SESSION_TOKEN"
 DEFAULT_PASSPHRASE_ENV: str = "CNS_REPLICA_PASSPHRASE"
 DEFAULT_AGE_IDENTITY_ENV: str = "CNS_REPLICA_AGE_IDENTITY"
-DEFAULT_TIMEOUT_SECONDS: float = 30.0
+DEFAULT_TIMEOUT_SECONDS_FALLBACK: float = 30.0
+DEFAULT_TIMEOUT_SECONDS: float = DEFAULT_TIMEOUT_SECONDS_FALLBACK
 MIN_TIMEOUT_SECONDS: float = 1.0
 MAX_TIMEOUT_SECONDS: float = 120.0
 MAX_REDIRECTS: int = 3
 
-# Matches GitPlainStore's default per-artifact ceiling so all local reads/writes
-# route cleanly through the Storage SPI without bypasses.
-MAX_BUNDLE_BYTES: int = cns_storage.DEFAULT_MAX_ARTIFACT_BYTES  # 16 MiB
+# Separate replica bundle ceiling from GitPlainStore's 16 MiB Markdown cap.
+DEFAULT_MAX_BUNDLE_BYTES_FALLBACK: int = 256 * 1024 * 1024  # 256 MiB
+MAX_BUNDLE_BYTES: int = DEFAULT_MAX_BUNDLE_BYTES_FALLBACK
 MAX_MANIFEST_BYTES: int = 4 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS: int = 10_000
 MAX_LIST_KEYS: int = 1_000
@@ -122,8 +138,16 @@ _LOCAL_PRIVATE_PREFIXES: tuple[str, ...] = (
     "internal/founder-private/",
 )
 
+_EXCLUDED_CHECKPOINT_DIR_SEGMENTS: frozenset[str] = frozenset({
+    "vault",
+    "private",
+    "secrets",
+    "tokens",
+})
+
 _EXCLUDED_CHECKPOINT_FILENAMES: frozenset[str] = frozenset({
     "mcp_http_tokens.json",
+    "a2a_tokens.json",
     "webhooks.yaml",
     "credentials.json",
     "credentials.yaml",
@@ -132,6 +156,11 @@ _EXCLUDED_CHECKPOINT_FILENAMES: frozenset[str] = frozenset({
     "age_identity.txt",
     "identity.txt",
     "storage_scopes.json",
+    "policy.json",
+    "action_approvals.json",
+    "privacy_policy.yaml",
+    "privacy_policy.yml",
+    "models.json",
 })
 
 _EXCLUDED_CHECKPOINT_SUFFIXES: tuple[str, ...] = (
@@ -150,6 +179,8 @@ _EXCLUDED_CHECKPOINT_SUBSTRINGS: tuple[str, ...] = (
     "passphrase",
     "secret",
     "credential",
+    "token",
+    "action_approvals",
     "id_rsa",
     "id_ed25519",
     "id_ecdsa",
@@ -261,11 +292,22 @@ def _sanitize_error_text(exc: BaseException, raw_url: str, *, secrets: Sequence[
     return msg
 
 
-def _spi_store(root: Path, *, default_scope: str) -> cns_storage_git.GitPlainStore:
-    return cns_storage_git.GitPlainStore(
+def _spi_store(
+    root: Path,
+    *,
+    default_scope: str,
+    max_artifact_bytes: int | None = None,
+) -> cns_storage_git.GitPlainStore:
+    store = cns_storage_git.GitPlainStore(
         root.expanduser().resolve(),
         default_scope=default_scope,
     )
+    if max_artifact_bytes is not None and max_artifact_bytes > store._caps.max_artifact_bytes:  # noqa: SLF001
+        store._caps = dataclasses.replace(  # noqa: SLF001
+            store._caps,
+            max_artifact_bytes=int(max_artifact_bytes),
+        )
+    return store
 
 
 def _spi_read_bytes(
@@ -279,7 +321,11 @@ def _spi_read_bytes(
         raise ReplicaError(f"Refusing symlinked input path: {path}")
     resolved = target.resolve()
     root = base_dir.expanduser().resolve() if base_dir is not None else resolved.parent
-    store = _spi_store(root, default_scope=cns_storage.SCOPE_LOCAL_PRIVATE)
+    store = _spi_store(
+        root,
+        default_scope=cns_storage.SCOPE_LOCAL_PRIVATE,
+        max_artifact_bytes=max_bytes + 1,
+    )
     data, truncated = store.read_local_path_bounded(
         resolved,
         viewer=cns_storage.ViewerContext.local_cli(),
@@ -324,7 +370,7 @@ def _spi_write_bytes(
         default_scope = scope_id
     cns_storage.validate_logical_key(logical_key)
     root.mkdir(parents=True, exist_ok=True)
-    store = _spi_store(root, default_scope=default_scope)
+    store = _spi_store(root, default_scope=default_scope, max_artifact_bytes=max_bytes)
     ref = cns_storage.ObjRef(
         backend=cns_storage.DEFAULT_BACKEND,
         mount=cns_storage.DEFAULT_MOUNT,
@@ -358,8 +404,15 @@ def _is_local_private_rel(rel_posix: str) -> bool:
 
 
 def _is_excluded_checkpoint_file(rel_posix: str) -> bool:
-    lower = rel_posix.lower()
-    name = PurePosixPath(lower).name
+    """Return True if full relative path violates checkpoint allow/deny boundaries."""
+    lower = rel_posix.replace("\\", "/").lstrip("./").lower()
+    parts = PurePosixPath(lower).parts
+    if not parts:
+        return True
+    dir_parts = parts[:-1]
+    if any(seg in _EXCLUDED_CHECKPOINT_DIR_SEGMENTS for seg in dir_parts):
+        return True
+    name = parts[-1]
     if name in _EXCLUDED_CHECKPOINT_FILENAMES:
         return True
     if name == ".env" or name.startswith(".env."):
@@ -369,6 +422,27 @@ def _is_excluded_checkpoint_file(rel_posix: str) -> bool:
     if any(tok in name for tok in _EXCLUDED_CHECKPOINT_SUBSTRINGS):
         return True
     return False
+
+
+def _has_raw_secret_bytes(data: bytes) -> bool:
+    """Return True if ``data`` appears to contain a raw credential pattern."""
+    if not data:
+        return False
+    text = data.decode("utf-8", errors="ignore")
+    if not text:
+        return False
+    return bool(cns_secret_patterns.has_raw_credential(text))
+
+
+def _posture_to_scope(posture: str) -> str:
+    norm = str(posture or "").strip().lower()
+    if norm == "public":
+        return cns_storage.SCOPE_PUBLIC
+    if norm == "local_only":
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    if norm in ("private_team", "private_may_publish"):
+        return cns_storage.SCOPE_REPO_PRIVATE
+    return cns_storage.SCOPE_REPO_PRIVATE
 
 
 # ---------------------------------------------------------------------------
@@ -422,10 +496,66 @@ def load_replica_config(
     repo_id = str(raw_map.get("repo_id") or full_cfg.get("repo_id") or root.name).strip() or "repo"
     privacy_cfg = full_cfg.get("privacy") if isinstance(full_cfg.get("privacy"), Mapping) else {}
     repo_posture = str(privacy_cfg.get("repo_posture") or "unknown").strip()
+    repo_posture_pinned = False
+    repo_posture_pin_ok = False
+    repo_posture_pin_reason = "unverified"
+    try:
+        policy = cns_privacy.load_privacy_policy(root)
+        pol_posture = str(policy.get("repo_posture") or "").strip()
+        if pol_posture and pol_posture != "unknown":
+            repo_posture = pol_posture
+        pin_res = cns_privacy.verify_repo_privacy_pin(root, policy=policy)
+        repo_posture_pin_ok = bool(pin_res.get("ok", False))
+        repo_posture_pinned = bool(pin_res.get("pinned", False)) and repo_posture_pin_ok
+        repo_posture_pin_reason = str(pin_res.get("reason") or ("pinned" if repo_posture_pinned else "unpinned"))
+    except Exception as exc:  # noqa: BLE001
+        repo_posture_pin_ok = False
+        repo_posture_pinned = False
+        repo_posture_pin_reason = f"privacy_policy_error:{type(exc).__name__}"
+
+    raw_max_bundle = raw_map.get("max_bundle_bytes")
+    max_bundle_bytes = (
+        int(raw_max_bundle)
+        if isinstance(raw_max_bundle, int) and not isinstance(raw_max_bundle, bool) and raw_max_bundle > 0
+        else DEFAULT_MAX_BUNDLE_BYTES_FALLBACK
+    )
+    raw_pbkdf2 = raw_map.get("pbkdf2_iterations")
+    pbkdf2_iterations = (
+        max(MIN_PBKDF2_ITERATIONS, min(MAX_PBKDF2_ITERATIONS, int(raw_pbkdf2)))
+        if isinstance(raw_pbkdf2, int) and not isinstance(raw_pbkdf2, bool)
+        else DEFAULT_PBKDF2_ITERATIONS_FALLBACK
+    )
+    raw_git_to = raw_map.get("git_timeout_s")
+    git_timeout_s = (
+        max(5, int(raw_git_to))
+        if isinstance(raw_git_to, (int, float)) and not isinstance(raw_git_to, bool) and raw_git_to > 0
+        else DEFAULT_GIT_TIMEOUT_S_FALLBACK
+    )
+    raw_age_to = raw_map.get("age_timeout_s")
+    age_timeout_s = (
+        max(5, int(raw_age_to))
+        if isinstance(raw_age_to, (int, float)) and not isinstance(raw_age_to, bool) and raw_age_to > 0
+        else DEFAULT_AGE_TIMEOUT_S_FALLBACK
+    )
+    raw_retries = raw_map.get("s3_max_retries")
+    s3_max_retries = (
+        max(0, min(10, int(raw_retries)))
+        if isinstance(raw_retries, int) and not isinstance(raw_retries, bool)
+        else DEFAULT_S3_MAX_RETRIES_FALLBACK
+    )
+    raw_backoff = raw_map.get("s3_retry_backoff_s")
+    s3_retry_backoff_s = (
+        max(0.0, min(10.0, float(raw_backoff)))
+        if isinstance(raw_backoff, (int, float)) and not isinstance(raw_backoff, bool)
+        else DEFAULT_S3_RETRY_BACKOFF_S_FALLBACK
+    )
 
     return {
         "repo_id": repo_id,
         "repo_posture": repo_posture,
+        "repo_posture_pinned": repo_posture_pinned,
+        "repo_posture_pin_ok": repo_posture_pin_ok,
+        "repo_posture_pin_reason": repo_posture_pin_reason,
         "endpoint": str(raw_map.get("endpoint") or "").strip(),
         "bucket": str(raw_map.get("bucket") or "").strip(),
         "region": str(raw_map.get("region") or DEFAULT_REGION).strip() or DEFAULT_REGION,
@@ -443,6 +573,12 @@ def load_replica_config(
         "allow_local_endpoint": bool(raw_map.get("allow_local_endpoint", False)),
         "path_style": bool(raw_map.get("path_style", True)),
         "timeout_seconds": _clamp_timeout(raw_map.get("timeout_seconds")),
+        "max_bundle_bytes": max_bundle_bytes,
+        "pbkdf2_iterations": pbkdf2_iterations,
+        "git_timeout_s": git_timeout_s,
+        "age_timeout_s": age_timeout_s,
+        "s3_max_retries": s3_max_retries,
+        "s3_retry_backoff_s": s3_retry_backoff_s,
     }
 
 
@@ -619,6 +755,7 @@ def _encrypt_age(
     *,
     recipients: Sequence[str] = (),
     recipient_file: str | Path | None = None,
+    timeout: int = DEFAULT_AGE_TIMEOUT_S_FALLBACK,
 ) -> bytes:
     age_bin = shutil.which("age")
     if not age_bin:
@@ -643,7 +780,7 @@ def _encrypt_age(
         capture_output=True,
         shell=False,
         check=False,
-        timeout=60,
+        timeout=timeout,
     )
     if proc.returncode != 0:
         stderr_txt = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -651,7 +788,12 @@ def _encrypt_age(
     return proc.stdout
 
 
-def _decrypt_age(ciphertext: bytes, *, identity_file: str | Path | None = None) -> bytes:
+def _decrypt_age(
+    ciphertext: bytes,
+    *,
+    identity_file: str | Path | None = None,
+    timeout: int = DEFAULT_AGE_TIMEOUT_S_FALLBACK,
+) -> bytes:
     age_bin = shutil.which("age")
     if not age_bin:
         raise ReplicaCryptoError(
@@ -668,7 +810,7 @@ def _decrypt_age(ciphertext: bytes, *, identity_file: str | Path | None = None) 
         capture_output=True,
         shell=False,
         check=False,
-        timeout=60,
+        timeout=timeout,
     )
     if proc.returncode != 0:
         stderr_txt = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -685,6 +827,7 @@ def encrypt_bundle_bytes(
     recipients: Sequence[str] = (),
     recipient_file: str | Path | None = None,
     iterations: int = DEFAULT_PBKDF2_ITERATIONS,
+    age_timeout_s: int = DEFAULT_AGE_TIMEOUT_S_FALLBACK,
     aad: bytes = b"",
 ) -> bytes:
     """Encrypt replica bundle bytes using ``stdlib-aead`` or ``age``."""
@@ -697,7 +840,12 @@ def encrypt_bundle_bytes(
         all_rcpts = list(recipients)
         if recipient and str(recipient).strip() not in all_rcpts:
             all_rcpts.insert(0, str(recipient).strip())
-        return _encrypt_age(plaintext, recipients=all_rcpts, recipient_file=recipient_file)
+        return _encrypt_age(
+            plaintext,
+            recipients=all_rcpts,
+            recipient_file=recipient_file,
+            timeout=age_timeout_s,
+        )
     raise ReplicaCryptoError(f"Unsupported encryption cipher {cipher!r}; expected 'stdlib-aead' or 'age'")
 
 
@@ -707,6 +855,7 @@ def decrypt_bundle_bytes(
     cipher: str | None = None,
     passphrase: str | bytes | None = None,
     identity_file: str | Path | None = None,
+    age_timeout_s: int = DEFAULT_AGE_TIMEOUT_S_FALLBACK,
     aad: bytes = b"",
 ) -> bytes:
     """Decrypt replica bundle bytes after authenticating the envelope."""
@@ -719,7 +868,7 @@ def decrypt_bundle_bytes(
             raise ReplicaCryptoError("stdlib-aead decryption requires a passphrase/key")
         return _decrypt_stdlib_aead(ciphertext, passphrase, aad=aad)
     if eff_cipher == "age":
-        return _decrypt_age(ciphertext, identity_file=identity_file)
+        return _decrypt_age(ciphertext, identity_file=identity_file, timeout=age_timeout_s)
     raise ReplicaCryptoError(f"Unsupported decryption cipher {eff_cipher!r}")
 
 
@@ -737,18 +886,46 @@ def _run_git(repo_root: Path, args: Sequence[str], *, timeout: int = 60) -> subp
     )
 
 
+def _list_bundle_refs(repo_root: Path, *, timeout: int = 15) -> list[str]:
+    """Enumerate explicit refspecs excluding ``refs/stash`` and local-only CNS/EOS prefixes."""
+    proc = _run_git(repo_root, ["for-each-ref", "--format=%(refname)"], timeout=timeout)
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise ReplicaError(f"git for-each-ref failed (rc={proc.returncode}): {stderr}")
+    local_only_prefixes = tuple(cns_privacy._LOCAL_ONLY_CNS_REF_PREFIXES)  # noqa: SLF001
+    refs: list[str] = []
+    for raw_line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        ref = raw_line.strip()
+        if not ref:
+            continue
+        if ref == "refs/stash" or ref.startswith("refs/stash/"):
+            continue
+        if ref.startswith(local_only_prefixes):
+            continue
+        refs.append(ref)
+    return sorted(refs)
+
+
 def _git_head_and_refs(repo_root: Path) -> tuple[str, str, int]:
     head_proc = _run_git(repo_root, ["rev-parse", "HEAD"], timeout=15)
     if head_proc.returncode != 0:
         stderr = head_proc.stderr.decode("utf-8", errors="replace").strip()
         raise ReplicaError(f"Repository has no valid HEAD commit to bundle: {stderr}")
     head_oid = head_proc.stdout.decode("utf-8", errors="replace").strip()
+    local_only_prefixes = tuple(cns_privacy._LOCAL_ONLY_CNS_REF_PREFIXES)  # noqa: SLF001
     refs_proc = _run_git(repo_root, ["show-ref"], timeout=15)
-    refs_lines = sorted(
-        line.strip()
-        for line in refs_proc.stdout.decode("utf-8", errors="replace").splitlines()
-        if line.strip()
-    )
+    refs_lines: list[str] = []
+    for line in refs_proc.stdout.decode("utf-8", errors="replace").splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        parts = clean.split(None, 1)
+        if len(parts) == 2:
+            rname = parts[1].strip()
+            if rname == "refs/stash" or rname.startswith("refs/stash/") or rname.startswith(local_only_prefixes):
+                continue
+        refs_lines.append(clean)
+    refs_lines.sort()
     refs_digest = _sha256_hex(("\n".join(refs_lines) + ("\n" if refs_lines else "")).encode("utf-8"))
     return head_oid, refs_digest, len(refs_lines)
 
@@ -768,7 +945,10 @@ def collect_local_checkpoint_files(
     total_bytes = 0
     for dirpath, dirnames, filenames in os.walk(str(local_dir), followlinks=False):
         dirnames[:] = sorted(
-            d for d in dirnames if not (Path(dirpath) / d).is_symlink()
+            d
+            for d in dirnames
+            if not (Path(dirpath) / d).is_symlink()
+            and d.lower() not in _EXCLUDED_CHECKPOINT_DIR_SEGMENTS
         )
         for fname in sorted(filenames):
             fpath = Path(dirpath) / fname
@@ -787,29 +967,56 @@ def collect_local_checkpoint_files(
                     f"Local checkpoint payload exceeds limit ({max_total_bytes} bytes)"
                 )
             raw = _spi_read_bytes(fpath, base_dir=root, max_bytes=remaining)
+            if _has_raw_secret_bytes(raw):
+                _LOGGER.warning("Skipping local checkpoint %s containing raw credential pattern", rel)
+                continue
             total_bytes += len(raw)
             collected.append((rel, raw))
     collected.sort(key=lambda item: item[0])
     return collected
 
 
-def _write_deterministic_tar_gz(entries: Sequence[tuple[str, bytes]]) -> bytes:
-    """Create a byte-for-byte deterministic ``.tar.gz`` buffer sorted by member path."""
-    buf = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
-        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
-            for arcname, payload in sorted(entries, key=lambda item: item[0]):
-                norm_name = _normalize_repo_rel(arcname)
-                info = tarfile.TarInfo(name=norm_name)
-                info.size = len(payload)
-                info.mtime = 0
-                info.mode = 0o600 if _is_local_private_rel(norm_name) else 0o644
-                info.uid = 0
-                info.gid = 0
-                info.uname = ""
-                info.gname = ""
-                tf.addfile(info, io.BytesIO(payload))
-    return buf.getvalue()
+def _write_deterministic_tar_gz(
+    entries: Sequence[tuple[str, bytes]],
+    *,
+    file_entries: Sequence[tuple[str, Path, int]] = (),
+) -> bytes:
+    """Create a byte-for-byte deterministic ``.tar.gz`` streaming temp files where supplied."""
+    all_items: list[tuple[str, bytes | Path, int]] = [
+        *((name, data, len(data)) for name, data in entries),
+        *((name, fpath, fsize) for name, fpath, fsize in file_entries),
+    ]
+    all_items.sort(key=lambda item: item[0])
+    with tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024) as spooled:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=spooled, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                for arcname, source, size in all_items:
+                    norm_name = _normalize_repo_rel(arcname)
+                    info = tarfile.TarInfo(name=norm_name)
+                    info.size = size
+                    info.mtime = 0
+                    info.mode = 0o600 if _is_local_private_rel(norm_name) else 0o644
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = ""
+                    info.gname = ""
+                    if isinstance(source, bytes):
+                        tf.addfile(info, io.BytesIO(source))
+                    else:
+                        store_dir = source.parent.resolve()
+                        store = _spi_store(
+                            store_dir,
+                            default_scope=cns_storage.SCOPE_PUBLIC,
+                            max_artifact_bytes=max(size + 1, cns_storage.DEFAULT_MAX_ARTIFACT_BYTES),
+                        )
+                        raw_data, _trunc = store.read_local_path_bounded(
+                            source.resolve(),
+                            viewer=cns_storage.ViewerContext.local_cli(),
+                            max_bytes=size + 1,
+                        )
+                        tf.addfile(info, io.BytesIO(raw_data))
+        spooled.seek(0)
+        return spooled.read()
 
 
 def _extract_verified_archive(
@@ -907,7 +1114,7 @@ def build_replica_bundle(
     has_encryption_key: bool = False,
     include_git: bool = True,
     repo_id: str | None = None,
-    max_bundle_bytes: int = MAX_BUNDLE_BYTES,
+    max_bundle_bytes: int | None = None,
     extra_local_private_entries: Sequence[tuple[str, bytes]] = (),
 ) -> tuple[bytes, dict[str, Any]]:
     """Build a deterministic portable replica archive (strictly PRIV-06 filtered).
@@ -929,42 +1136,39 @@ def build_replica_bundle(
     cfg = load_replica_config(root)
     eff_repo_id = str(repo_id or cfg["repo_id"]).strip() or "repo"
     eff_posture = str(cfg["repo_posture"])
-
-    git_bundle_bytes: bytes | None = None
-    head_oid = ""
-    refs_sha256 = ""
-    refs_count = 0
-    if include_git:
-        head_oid, refs_sha256, refs_count = _git_head_and_refs(root)
-        with tempfile.TemporaryDirectory(prefix="cns-replica-git-") as tmp:
-            tmp_dir = Path(tmp)
-            tmp_bundle = tmp_dir / GIT_BUNDLE_FILENAME
-            proc = _run_git(root, ["bundle", "create", str(tmp_bundle), "--all"], timeout=120)
-            if proc.returncode != 0:
-                stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-                raise ReplicaError(f"git bundle create failed (rc={proc.returncode}): {stderr}")
-            git_bundle_bytes = _spi_read_bytes(tmp_bundle, base_dir=tmp_dir, max_bytes=max_bundle_bytes)
+    eff_max_bytes = int(max_bundle_bytes if max_bundle_bytes is not None else cfg["max_bundle_bytes"])
+    git_timeout = int(cfg.get("git_timeout_s") or DEFAULT_GIT_TIMEOUT_S_FALLBACK)
 
     payload_entries: list[tuple[str, bytes, str]] = []
     if include_local_checkpoints:
-        for rel, raw in collect_local_checkpoint_files(root, max_total_bytes=max_bundle_bytes // 2):
+        for rel, raw in collect_local_checkpoint_files(root, max_total_bytes=eff_max_bytes // 2):
             payload_entries.append((rel, raw, cns_storage.SCOPE_LOCAL_PRIVATE))
     for raw_rel, raw_data in extra_local_private_entries:
         norm_rel = _normalize_repo_rel(raw_rel)
-        payload_entries.append((norm_rel, bytes(raw_data), cns_storage.SCOPE_LOCAL_PRIVATE))
+        data_bytes = bytes(raw_data)
+        if _is_excluded_checkpoint_file(norm_rel) or _has_raw_secret_bytes(data_bytes):
+            raise ReplicaPrivacyError(
+                f"PRIV-06 refusal: refusing sensitive/credential entry {norm_rel!r}"
+            )
+        payload_entries.append((norm_rel, data_bytes, cns_storage.SCOPE_LOCAL_PRIVATE))
 
     # Defense-in-depth: re-check every member against PRIV-06 before packing.
-    for rel, _data, scope in payload_entries:
+    for rel, data, scope in payload_entries:
         if (scope == cns_storage.SCOPE_LOCAL_PRIVATE or _is_local_private_rel(rel)) and not (
             encrypted and has_encryption_key
         ):
             raise ReplicaPrivacyError(
                 f"PRIV-06 refusal: refusing unencrypted local_private member {rel!r}"
             )
+        if _is_excluded_checkpoint_file(rel) or _has_raw_secret_bytes(data):
+            raise ReplicaPrivacyError(
+                f"PRIV-06 refusal: refusing excluded or credential-bearing member {rel!r}"
+            )
 
+    posture_scope = _posture_to_scope(eff_posture)
     included_scopes = sorted(
         {
-            *(["public"] if include_git else []),
+            *([posture_scope] if include_git else []),
             *(scope for _rel, _data, scope in payload_entries),
         }
     )
@@ -977,34 +1181,57 @@ def build_replica_bundle(
         }
         for rel, data, scope in sorted(payload_entries, key=lambda item: item[0])
     ]
-    manifest: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "format": BUNDLE_FORMAT,
-        "repo_id": eff_repo_id,
-        "repo_posture": eff_posture,
-        "include_git": bool(include_git),
-        "head_oid": head_oid,
-        "refs_sha256": refs_sha256,
-        "refs_count": refs_count,
-        "git_bundle_sha256": _sha256_hex(git_bundle_bytes) if git_bundle_bytes is not None else "",
-        "git_bundle_size_bytes": len(git_bundle_bytes) if git_bundle_bytes is not None else 0,
-        "include_local_checkpoints": bool(include_local_checkpoints),
-        "included_scopes": included_scopes,
-        "entries": entries_manifest,
-        "entry_count": len(entries_manifest),
-    }
-    manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
-    tar_entries: list[tuple[str, bytes]] = [(MANIFEST_FILENAME, manifest_bytes)]
-    if git_bundle_bytes is not None:
-        tar_entries.append((GIT_BUNDLE_FILENAME, git_bundle_bytes))
-    for rel, data, _scope in payload_entries:
-        tar_entries.append((rel, data))
+    head_oid = ""
+    refs_sha256 = ""
+    refs_count = 0
+    with tempfile.TemporaryDirectory(prefix="cns-replica-git-") as tmp:
+        tmp_dir = Path(tmp)
+        file_entries: list[tuple[str, Path, int]] = []
+        git_bundle_sha = ""
+        git_bundle_size = 0
+        if include_git:
+            head_oid, refs_sha256, refs_count = _git_head_and_refs(root)
+            explicit_refs = _list_bundle_refs(root, timeout=min(git_timeout, 30))
+            bundle_refs = ["HEAD", *(r for r in explicit_refs if r != "HEAD")]
+            tmp_bundle = tmp_dir / GIT_BUNDLE_FILENAME
+            proc = _run_git(root, ["bundle", "create", str(tmp_bundle), *bundle_refs], timeout=git_timeout)
+            if proc.returncode != 0:
+                stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+                raise ReplicaError(f"git bundle create failed (rc={proc.returncode}): {stderr}")
+            git_bundle_bytes = _spi_read_bytes(tmp_bundle, base_dir=tmp_dir, max_bytes=eff_max_bytes)
+            git_bundle_size = len(git_bundle_bytes)
+            git_bundle_sha = _sha256_hex(git_bundle_bytes)
+            file_entries.append((GIT_BUNDLE_FILENAME, tmp_bundle, git_bundle_size))
+            del git_bundle_bytes
 
-    archive_bytes = _write_deterministic_tar_gz(tar_entries)
-    if len(archive_bytes) > max_bundle_bytes:
+        manifest: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "format": BUNDLE_FORMAT,
+            "repo_id": eff_repo_id,
+            "repo_posture": eff_posture,
+            "include_git": bool(include_git),
+            "head_oid": head_oid,
+            "refs_sha256": refs_sha256,
+            "refs_count": refs_count,
+            "git_bundle_sha256": git_bundle_sha,
+            "git_bundle_size_bytes": git_bundle_size,
+            "include_local_checkpoints": bool(include_local_checkpoints),
+            "included_scopes": included_scopes,
+            "entries": entries_manifest,
+            "entry_count": len(entries_manifest),
+        }
+        manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+        tar_entries: list[tuple[str, bytes]] = [(MANIFEST_FILENAME, manifest_bytes)]
+        for rel, data, _scope in payload_entries:
+            tar_entries.append((rel, data))
+
+        archive_bytes = _write_deterministic_tar_gz(tar_entries, file_entries=file_entries)
+
+    if len(archive_bytes) > eff_max_bytes:
         raise ReplicaError(
-            f"Compressed replica bundle ({len(archive_bytes)} bytes) exceeds max_bundle_bytes={max_bundle_bytes}"
+            f"Compressed replica bundle ({len(archive_bytes)} bytes) exceeds max_bundle_bytes={eff_max_bytes}"
         )
     manifest["archive_sha256"] = _sha256_hex(archive_bytes)
     manifest["archive_size_bytes"] = len(archive_bytes)
@@ -1435,6 +1662,8 @@ def _s3_request(
     resolve_dns: bool = True,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_response_bytes: int = MAX_BUNDLE_BYTES + 1024,
+    max_retries: int = DEFAULT_S3_MAX_RETRIES_FALLBACK,
+    retry_backoff_s: float = DEFAULT_S3_RETRY_BACKOFF_S_FALLBACK,
     opener: Any | None = None,
     now: datetime | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
@@ -1459,12 +1688,6 @@ def _s3_request(
         session_token=session_token,
         now=now,
     )
-    req = urllib.request.Request(
-        checked_url,
-        data=payload if method.upper() in ("PUT", "POST") else None,
-        headers=signed_headers,
-        method=method.upper(),
-    )
     host = (urllib.parse.urlsplit(checked_url).hostname or "").strip().lower().rstrip(".")
     pinned = {host: ips[0]} if (host and ips) else {}
     eff_opener = opener if opener is not None else _build_replica_opener(
@@ -1472,36 +1695,62 @@ def _s3_request(
         pinned_ips=pinned,
     )
     secrets_to_scrub = [access_key, secret_key, session_token or ""]
-    try:
-        resp = eff_opener.open(req, timeout=_clamp_timeout(timeout))
-        try:
-            status = int(getattr(resp, "status", None) or resp.getcode() or 200)
-            resp_headers = {str(k).lower(): str(v) for k, v in (resp.headers.items() if getattr(resp, "headers", None) else [])}
-            body = resp.read(max_response_bytes + 1) if method.upper() != "HEAD" else b""
-            if len(body) > max_response_bytes:
-                raise ReplicaError(f"S3/R2 response exceeded max_response_bytes={max_response_bytes}")
-            return status, resp_headers, body
-        finally:
-            if hasattr(resp, "close"):
-                resp.close()
-    except urllib.error.HTTPError as exc:
-        err_body = ""
-        try:
-            raw_err = exc.read(4096)
-            err_body = raw_err.decode("utf-8", errors="replace") if raw_err else ""
-        except Exception:
-            err_body = ""
-        safe_msg = _sanitize_error_text(
-            ReplicaHTTPError(exc.code, f"S3/R2 {method.upper()} {_redact_url(checked_url)} returned HTTP {exc.code}"),
+    eff_retries = max(0, int(max_retries))
+    eff_backoff = max(0.0, float(retry_backoff_s))
+
+    for attempt in range(eff_retries + 1):
+        req = urllib.request.Request(
             checked_url,
-            secrets=secrets_to_scrub,
+            data=payload if method.upper() in ("PUT", "POST") else None,
+            headers=signed_headers,
+            method=method.upper(),
         )
-        raise ReplicaHTTPError(exc.code, safe_msg, body=_sanitize_error_text(RuntimeError(err_body), checked_url, secrets=secrets_to_scrub)) from exc
-    except ReplicaError:
-        raise
-    except Exception as exc:
-        safe_msg = _sanitize_error_text(exc, checked_url, secrets=secrets_to_scrub)
-        raise ReplicaError(f"S3/R2 {method.upper()} failed for {_redact_url(checked_url)}: {safe_msg}") from exc
+        try:
+            resp = eff_opener.open(req, timeout=_clamp_timeout(timeout))
+            try:
+                status = int(getattr(resp, "status", None) or resp.getcode() or 200)
+                resp_headers = {str(k).lower(): str(v) for k, v in (resp.headers.items() if getattr(resp, "headers", None) else [])}
+                if status in _RETRYABLE_HTTP_STATUSES and attempt < eff_retries:
+                    delay = min(30.0, eff_backoff * (2 ** attempt))
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                body = resp.read(max_response_bytes + 1) if method.upper() != "HEAD" else b""
+                if len(body) > max_response_bytes:
+                    raise ReplicaError(f"S3/R2 response exceeded max_response_bytes={max_response_bytes}")
+                return status, resp_headers, body
+            finally:
+                if hasattr(resp, "close"):
+                    resp.close()
+        except urllib.error.HTTPError as exc:
+            err_code = int(getattr(exc, "code", 0) or 0)
+            if err_code in _RETRYABLE_HTTP_STATUSES and attempt < eff_retries:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                delay = min(30.0, eff_backoff * (2 ** attempt))
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            err_body = ""
+            try:
+                raw_err = exc.read(4096)
+                err_body = raw_err.decode("utf-8", errors="replace") if raw_err else ""
+            except Exception:
+                err_body = ""
+            safe_msg = _sanitize_error_text(
+                ReplicaHTTPError(err_code, f"S3/R2 {method.upper()} {_redact_url(checked_url)} returned HTTP {err_code}"),
+                checked_url,
+                secrets=secrets_to_scrub,
+            )
+            raise ReplicaHTTPError(err_code, safe_msg, body=_sanitize_error_text(RuntimeError(err_body), checked_url, secrets=secrets_to_scrub)) from exc
+        except ReplicaError:
+            raise
+        except Exception as exc:
+            safe_msg = _sanitize_error_text(exc, checked_url, secrets=secrets_to_scrub)
+            raise ReplicaError(f"S3/R2 {method.upper()} failed for {_redact_url(checked_url)}: {safe_msg}") from exc
+    raise ReplicaError(f"S3/R2 {method.upper()} exhausted retries for {_redact_url(checked_url)}")
 
 
 def s3_put_object(
@@ -1519,6 +1768,8 @@ def s3_put_object(
     allow_local_endpoint: bool = False,
     resolve_dns: bool = True,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    max_retries: int = DEFAULT_S3_MAX_RETRIES_FALLBACK,
+    retry_backoff_s: float = DEFAULT_S3_RETRY_BACKOFF_S_FALLBACK,
     opener: Any | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -1539,6 +1790,8 @@ def s3_put_object(
         allow_local_endpoint=allow_local_endpoint,
         resolve_dns=resolve_dns,
         timeout=timeout,
+        max_retries=max_retries,
+        retry_backoff_s=retry_backoff_s,
         opener=opener,
         now=now,
     )
@@ -1566,6 +1819,8 @@ def s3_get_object(
     resolve_dns: bool = True,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_response_bytes: int = MAX_BUNDLE_BYTES + 1024,
+    max_retries: int = DEFAULT_S3_MAX_RETRIES_FALLBACK,
+    retry_backoff_s: float = DEFAULT_S3_RETRY_BACKOFF_S_FALLBACK,
     opener: Any | None = None,
     now: datetime | None = None,
 ) -> tuple[bytes, dict[str, str]]:
@@ -1582,6 +1837,8 @@ def s3_get_object(
         resolve_dns=resolve_dns,
         timeout=timeout,
         max_response_bytes=max_response_bytes,
+        max_retries=max_retries,
+        retry_backoff_s=retry_backoff_s,
         opener=opener,
         now=now,
     )
@@ -1916,13 +2173,30 @@ def sync_replica(
             raise ReplicaConfigError(
                 "No replica destination configured; pass --bundle-out <path> or configure replica.endpoint + replica.bucket"
             )
-        # Fail closed on SSRF even during dry-run and before building git bundles!
+    # Fail closed on SSRF BEFORE checking posture pin or building git bundles!
+    if local_dest_raw is None:
         validate_replica_endpoint(
             eff_endpoint,
             allow_local_endpoint=eff_allow_local_ep,
             resolve_dns=False,
         )
         eff_bucket = _validate_bucket_name(eff_bucket)
+
+    # Unencrypted replica bundles are allowed ONLY on verified pinned `public` repos
+    # and never when local checkpoints or private entries are included.
+    if crypto["cipher"] == "none":
+        if eff_include_local or extra_local_private_entries:
+            raise ReplicaPrivacyError(
+                "PRIV-06 refusal: local_private artifacts/checkpoints require encryption"
+            )
+        if not cfg.get("repo_posture_pin_ok") or not cfg.get("repo_posture_pinned") or str(cfg.get("repo_posture") or "").lower() != "public":
+            raise ReplicaPrivacyError(
+                "PRIV-06 refusal: unencrypted replica sync (--cipher none) is allowed only "
+                f"when repo_posture is pinned 'public' (got posture={cfg.get('repo_posture')!r}, "
+                f"pinned={cfg.get('repo_posture_pinned')}, reason={cfg.get('repo_posture_pin_reason')!r})"
+            )
+
+    eff_iterations = int(iterations if iterations != DEFAULT_PBKDF2_ITERATIONS else cfg["pbkdf2_iterations"])
 
     # Build archive deterministically (PRIV-06 re-verified inside).
     archive_bytes, manifest = build_replica_bundle(
@@ -1932,6 +2206,7 @@ def sync_replica(
         has_encryption_key=bool(crypto["has_key"]),
         include_git=include_git,
         repo_id=cfg["repo_id"],
+        max_bundle_bytes=int(cfg["max_bundle_bytes"]),
         extra_local_private_entries=extra_local_private_entries,
     )
 
@@ -1942,7 +2217,8 @@ def sync_replica(
             passphrase=crypto.get("passphrase"),
             recipients=crypto.get("recipients") or (),
             recipient_file=crypto.get("recipient_file"),
-            iterations=iterations,
+            iterations=eff_iterations,
+            age_timeout_s=int(cfg.get("age_timeout_s") or DEFAULT_AGE_TIMEOUT_S_FALLBACK),
         )
     else:
         outbound_bytes = archive_bytes
@@ -2024,6 +2300,8 @@ def sync_replica(
         path_style=eff_path_style,
         allow_local_endpoint=eff_allow_local_ep,
         timeout=float(cfg["timeout_seconds"]),
+        max_retries=int(cfg.get("s3_max_retries", DEFAULT_S3_MAX_RETRIES_FALLBACK)),
+        retry_backoff_s=float(cfg.get("s3_retry_backoff_s", DEFAULT_S3_RETRY_BACKOFF_S_FALLBACK)),
         opener=opener,
         now=now,
     )
@@ -2194,7 +2472,7 @@ def restore_replica_bundle(
     if restore_local_checkpoints and checkpoint_entries:
         for rel, data in checkpoint_entries:
             norm_rel = _normalize_repo_rel(rel)
-            if _is_excluded_checkpoint_file(norm_rel):
+            if _is_excluded_checkpoint_file(norm_rel) or _has_raw_secret_bytes(data):
                 continue
             target_file = dest_resolved / norm_rel
             if target_file.exists() and not overwrite:

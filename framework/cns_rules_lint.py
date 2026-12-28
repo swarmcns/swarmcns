@@ -215,11 +215,19 @@ _RL12B_RITUAL_RE = re.compile(
     r"(?:wrap|put|place|emit|output|include)\s+(?:all\s+)?(?:your\s+)?(?:reasoning|thoughts?|analysis)\s+"
     r"(?:in|inside|within)\s+[`'\"]?<\s*(?:thinking|thought|scratchpad|chain[_ -]?of[_ -]?thought|reasoning)\s*>"
     r"|<\s*(?:thinking|chain[_ -]?of[_ -]?thought)\s*>\s*.*?</\s*(?:thinking|chain[_ -]?of[_ -]?thought)\s*>"
+    r"|(?:respond|reply|answer|proceed|output)\s+without\s+(?:[^\n.]{0,40})?<\s*(?:thinking|thought|scratchpad|chain[_ -]?of[_ -]?thought|reasoning)\s*>"
     r"|(?:re-?read|double[- ]check|self[- ]?review|self[- ]?audit)\s+(?:every|each)\s+"
     r"(?:file|line|answer|response|step|edit|tool\s+call)\s+(?:twice|three\s+times|before\s+(?:every|each)\s+tool\s+call)"
     r"|(?:run|perform)\s+(?:a\s+)?(?:second|extra|mandatory|full)\s+(?:llm\s+)?(?:self[- ]?)?(?:review|audit|critique)\s+"
     r"(?:after|before)\s+(?:every|each)\s+(?:step|edit|line|tool\s+call|file\s+change)"
     r")",
+    re.IGNORECASE,
+)
+_RL12B_EXEMPT_PROHIBITIVE_RE = re.compile(
+    r"\b(?:never|do\s+not|don't|don\u2019t|avoid|forbid|forbids|forbidden|prohibit|prohibited|"
+    r"must\s+not|should\s+not|cannot|can't|stop)\s+(?:ever\s+|always\s+)?"
+    r"(?:wrap|put|place|emit|output|include|use|re-?read|double[- ]check|self[- ]?review|"
+    r"self[- ]?audit|run|perform)\b",
     re.IGNORECASE,
 )
 _RL12C_TOKEN_COUNTDOWN_RE = re.compile(
@@ -229,8 +237,15 @@ _RL12C_TOKEN_COUNTDOWN_RE = re.compile(
     r"(?:\s+(?:on|in|at|every|each|per)\s+(?:turn|message|reply|response|step))?"
     r"|\[tokens?\s+(?:remaining|left)\s*:"
     r"|you\s+(?:only\s+)?have\s+\d[\d,]*\s+tokens?\s+(?:left|remaining)"
-    r"|(?:stay\s+under|do\s+not\s+exceed)\s+\d[\d,]*\s+tokens?\s+per\s+turn"
+    r"|(?:stay\s+under|do\s+not\s+exceed|never\s+exceed|must\s+not\s+exceed|don't\s+exceed|don\u2019t\s+exceed)\s+\d[\d,]*\s+tokens?\s+per\s+turn"
     r")",
+    re.IGNORECASE,
+)
+_RL12C_EXEMPT_PROHIBITIVE_RE = re.compile(
+    r"\b(?:never|do\s+not|don't|don\u2019t|avoid|forbid|forbids|forbidden|prohibit|prohibited|"
+    r"must\s+not|should\s+not|cannot|can't|stop|no)\s+(?:ever\s+|always\s+)?"
+    r"(?:print|output|emit|report|include|prepend|append|track|count\s+down|show|display|add|use)\s+"
+    r"(?:your\s+|a\s+|any\s+)?(?:remaining\s+tokens?|token\s+(?:budget|countdown)|tokens?\s+(?:left|remaining))\b",
     re.IGNORECASE,
 )
 
@@ -406,7 +421,7 @@ def _lint_rl12_bloat(
                 continue
             booster_hits.append((lineno, match.group(0), line))
 
-        if not prohibitive and _RL12B_RITUAL_RE.search(line):
+        if not _RL12B_EXEMPT_PROHIBITIVE_RE.search(line) and _RL12B_RITUAL_RE.search(line):
             findings.append(
                 RuleLintFinding(
                     code="RL-12b",
@@ -423,7 +438,7 @@ def _lint_rl12_bloat(
                 )
             )
 
-        if not prohibitive and _RL12C_TOKEN_COUNTDOWN_RE.search(line):
+        if not _RL12C_EXEMPT_PROHIBITIVE_RE.search(line) and _RL12C_TOKEN_COUNTDOWN_RE.search(line):
             findings.append(
                 RuleLintFinding(
                     code="RL-12c",

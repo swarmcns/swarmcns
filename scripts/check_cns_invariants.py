@@ -4257,6 +4257,7 @@ _V190_SANCTIONED_NETWORK_FILES: frozenset[str] = frozenset({
     "framework/cns_chat_store.py",
     "framework/cns_llm_router.py",
     "framework/cns_hub_client.py",
+    "framework/cns_replica.py",
     "framework/epic.py",
 })
 _V190_HOSTNAME_ONLY_SOCKET_FILES: frozenset[str] = frozenset({
@@ -7099,6 +7100,81 @@ def check_v2100_hub_invariants(
                 )
 
 
+def check_v214_plane2_cross_seam_ratchets(
+    errors: list[str],
+    *,
+    ast_cache: dict[pathlib.Path, ast.Module] | None = None,
+) -> None:
+    """Enforce Plane 2 cross-seam parity ratchets (MCP profiles, repo MCP candidates, refs/cns/*)."""
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    fw_dir = repo_root / "framework"
+    fw_str = str(fw_dir)
+    if fw_str not in sys.path:
+        sys.path.insert(0, fw_str)
+
+    # 1. MCP HTTP service profile parity (P2-09 / P4-09).
+    try:
+        import cns_mcp  # type: ignore[import-not-found]
+        import cns_service  # type: ignore[import-not-found]
+
+        if tuple(cns_service.VALID_MCP_HTTP_PROFILES) != tuple(cns_mcp.VALID_MCP_PROFILES):
+            errors.append(
+                f"Plane 2 MCP profile drift: cns_service.VALID_MCP_HTTP_PROFILES="
+                f"{cns_service.VALID_MCP_HTTP_PROFILES!r} != cns_mcp.VALID_MCP_PROFILES="
+                f"{cns_mcp.VALID_MCP_PROFILES!r}"
+            )
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"Plane 2 MCP profile parity check failed to import modules: {exc}")
+
+    # 2. Repo MCP config candidate coverage (P2-07).
+    try:
+        import cns_clients  # type: ignore[import-not-found]
+        import cns_trust  # type: ignore[import-not-found]
+
+        client_repo_paths = {
+            spec.repo_config_rel for spec in cns_clients._MCP_SETUP_SPECS.values()  # noqa: SLF001
+            if spec.config_format == "json"
+        }
+        client_repo_paths.update(cns_clients.REPO_MCP_CONFIG_CANDIDATES)
+        missing_mcp_paths = sorted(client_repo_paths - set(cns_trust.REPO_MCP_CONFIG_CANDIDATES))
+        if missing_mcp_paths:
+            errors.append(
+                f"Plane 2 MCP trust drift: cns_trust.REPO_MCP_CONFIG_CANDIDATES omits "
+                f"{missing_mcp_paths}"
+            )
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"Plane 2 MCP config parity check failed to import modules: {exc}")
+
+    # 3. refs/cns/<ns> namespace registration parity (P2-04).
+    try:
+        import cns_privacy  # type: ignore[import-not-found]
+
+        known_ns: set[str] = set()
+        for ns in cns_privacy._PUSHABLE_CARRIER_REF_NAMESPACES:  # noqa: SLF001
+            if ns.startswith("refs/cns/"):
+                known_ns.add(ns[len("refs/cns/") :].split("/", 1)[0])
+        for pfx in cns_privacy._LOCAL_ONLY_CNS_REF_PREFIXES:  # noqa: SLF001
+            if pfx.startswith("refs/cns/"):
+                known_ns.add(pfx[len("refs/cns/") :].split("/", 1)[0])
+        ref_pat = re.compile(r"refs/cns/([a-zA-Z0-9_-]+)")
+        found_ns: set[str] = set()
+        for py_path in sorted(fw_dir.glob("cns_*.py")):
+            if not py_path.is_file():
+                continue
+            txt = py_path.read_text(encoding="utf-8", errors="ignore")
+            for m in ref_pat.finditer(txt):
+                found_ns.add(m.group(1))
+        unregistered_ns = sorted(found_ns - known_ns)
+        if unregistered_ns:
+            errors.append(
+                f"Plane 2 refs/cns/* registration drift: unregistered namespace(s) "
+                f"{unregistered_ns} missing from cns_privacy._PUSHABLE_CARRIER_REF_NAMESPACES "
+                "or _LOCAL_ONLY_CNS_REF_PREFIXES"
+            )
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"Plane 2 refs/cns/* parity check failed: {exc}")
+
+
 def main() -> int:
     errors: list[str] = []
     ast_cache: dict[pathlib.Path, ast.Module] = {}
@@ -7154,6 +7230,7 @@ def main() -> int:
     check_v271_plugin_dual_read_ratchet(errors, ast_cache=ast_cache)
     check_v280_security_consent_and_formal_ratchets(errors, ast_cache=ast_cache)
     check_v2100_hub_invariants(errors, ast_cache=ast_cache)
+    check_v214_plane2_cross_seam_ratchets(errors, ast_cache=ast_cache)
     check_no_hardcoded_cns_version_fallbacks(errors, ast_cache=ast_cache)
     check_v1100_release_doc_and_formal_guards(errors)
     check_cns_brand_token_ratchet(errors)

@@ -4471,7 +4471,8 @@ _GIT_BLOB_TIMEOUT_S = 300
 _GIT_ZERO_SHA_RE = re.compile(r"^0{40,64}$")
 _CARD_BLOB_RE = re.compile(r"(?:^|/)_(?:cns|eos)/work/[^/]+\.md$")
 _CARRIER_JSON_BLOB_RE = re.compile(
-    r"(?:^|/)(?:lease\.json|presence\.json|messages\.jsonl|reservations\.json)$",
+    r"(?:^|/)(?:lease\.json|presence\.json|messages\.jsonl|reservations\.json|"
+    r"manifest\.json|subtasks\.jsonl|cortex_deltas\.jsonl|pod_epoch\.json|eviction_beacon\.json)$",
     re.IGNORECASE,
 )
 _CARRIER_REF_PREFIXES: tuple[str, ...] = ("refs/cns/", "refs/eos/")
@@ -4480,10 +4481,28 @@ _PUSHABLE_CARRIER_REF_NAMESPACES: tuple[str, ...] = (
     "refs/cns/board",
     "refs/cns/users",
     "refs/cns/control",
+    "refs/cns/live",
+    "refs/cns/notify",
+    "refs/cns/cortex",
+    "refs/cns/cortex-receipts",
+    "refs/cns/checkpoints",
+    "refs/cns/pod-epochs",
+    "refs/cns/pod-evictions",
+    "refs/cns/pods",
+    "refs/cns/train",
     "refs/eos/leases",
     "refs/eos/board",
     "refs/eos/users",
     "refs/eos/control",
+    "refs/eos/live",
+    "refs/eos/notify",
+    "refs/eos/cortex",
+    "refs/eos/cortex-receipts",
+    "refs/eos/checkpoints",
+    "refs/eos/pod-epochs",
+    "refs/eos/pod-evictions",
+    "refs/eos/pods",
+    "refs/eos/train",
 )
 _LOCAL_ONLY_CNS_REF_PREFIXES: tuple[str, ...] = (
     "refs/cns/pre-claim/",
@@ -4889,10 +4908,15 @@ def _blob_content_findings(
             details = dict(p6.get("details") or {})
             details.update({"source": source, "blob_sha": sha[:12]})
             out.append({**p6, "details": details})
-    elif _CARRIER_JSON_BLOB_RE.search(rel) and not path_flagged and not synthetic:
+    elif (
+        _CARRIER_JSON_BLOB_RE.search(rel)
+        or rel.startswith("<ref:refs/cns/")
+        or rel.startswith("<ref:refs/eos/")
+    ) and not path_flagged and not synthetic:
         parsed_records: list[Any] = []
         has_inbox_leak = "<untrusted_intake_notice" in text.lower()
-        if suffix == ".jsonl":
+        is_ref_blob = rel.startswith("<ref:refs/")
+        if suffix == ".jsonl" or (is_ref_blob and "\n" in text.strip()):
             for raw_ln in text.splitlines():
                 s_ln = raw_ln.strip()
                 if not s_ln:
@@ -5065,6 +5089,11 @@ def _collect_local_carrier_refs_and_entries(
         if not _is_pushable_carrier_ref(ref_name) or ref_name.startswith(_LOCAL_ONLY_CNS_REF_PREFIXES):
             continue
         refs.append((ref_name, oid))
+        type_proc = _run_git(root, ["cat-file", "-t", oid], timeout=10)
+        obj_type = type_proc.stdout.decode("ascii", errors="replace").strip() if type_proc.returncode == 0 else ""
+        if obj_type == "blob":
+            tree_sources.append((f"carrier ref {ref_name}", [(oid, f"<ref:{ref_name}>")]))
+            continue
         ls_proc = _run_git(root, ["ls-tree", "-r", "-z", oid], timeout=15)
         if ls_proc.returncode != 0 or not ls_proc.stdout:
             continue
@@ -5203,7 +5232,10 @@ def check_git_blobs(
                 while rel.startswith("./"):
                     rel = rel[2:]
                 if not rel:
-                    continue
+                    if source.startswith("pushed range "):
+                        rel = f"<ref:{source[len('pushed range '):]}>"
+                    else:
+                        continue
                 bucket = paths_by_sha.setdefault(sha, [])
                 if rel not in bucket:
                     bucket.append(rel)

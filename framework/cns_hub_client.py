@@ -65,12 +65,16 @@ HUB_STAGING_KEY_ENV_VAR: str = "CNS_HUB_STAGING_KEY"
 HUB_STAGING_KEY_HEADER: str = "X-Hub-Staging-Key"
 HUB_USER_CONFIG_FILENAME: str = "hub.yaml"
 HUB_CACHE_DIRNAME: str = "hub_cache"
-DEFAULT_TIMEOUT_SECONDS: float = 10.0
+DEFAULT_TIMEOUT_SECONDS_FALLBACK: float = 10.0
+DEFAULT_TIMEOUT_SECONDS: float = DEFAULT_TIMEOUT_SECONDS_FALLBACK
 MIN_TIMEOUT_SECONDS: float = 0.5
 MAX_TIMEOUT_SECONDS: float = 30.0
-MAX_RESPONSE_BYTES: int = 1024 * 1024  # 1 MiB hard cap
-DEFAULT_CACHE_TTL_SECONDS: int = 300
-DEFAULT_CACHE_MAX_BYTES: int = 50 * 1024 * 1024  # 50 MiB LRU cap for ~/.cns/hub_cache/
+MAX_RESPONSE_BYTES_FALLBACK: int = 1024 * 1024  # 1 MiB hard cap
+MAX_RESPONSE_BYTES: int = MAX_RESPONSE_BYTES_FALLBACK
+DEFAULT_CACHE_TTL_SECONDS_FALLBACK: int = 300
+DEFAULT_CACHE_TTL_SECONDS: int = DEFAULT_CACHE_TTL_SECONDS_FALLBACK
+DEFAULT_CACHE_MAX_BYTES_FALLBACK: int = 50 * 1024 * 1024  # 50 MiB LRU cap for ~/.cns/hub_cache/
+DEFAULT_CACHE_MAX_BYTES: int = DEFAULT_CACHE_MAX_BYTES_FALLBACK
 MAX_REDIRECTS: int = 3
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -454,6 +458,53 @@ def _cache_entry_path(cdir: Path, key: str) -> Path:
     return cdir / f"{digest}.json"
 
 
+def load_hub_runtime_config(repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Resolve ``hub.*`` tunables from repo config and ``~/.cns/hub.yaml`` with ``*_FALLBACK`` defaults."""
+    timeout_seconds = DEFAULT_TIMEOUT_SECONDS_FALLBACK
+    cache_ttl_seconds = DEFAULT_CACHE_TTL_SECONDS_FALLBACK
+    cache_max_bytes = DEFAULT_CACHE_MAX_BYTES_FALLBACK
+    max_response_bytes = MAX_RESPONSE_BYTES_FALLBACK
+
+    sources: list[Mapping[str, Any]] = []
+    try:
+        ucfg = load_user_hub_config()
+        if isinstance(ucfg, Mapping):
+            sources.append(ucfg)
+            if isinstance(ucfg.get("hub"), Mapping):
+                sources.append(ucfg["hub"])
+    except Exception:  # noqa: BLE001
+        pass
+    if repo_root is not None:
+        try:
+            cfg_path = cns_config.resolve_repo_config_file(Path(repo_root).expanduser().resolve())
+            if cfg_path is not None:
+                rcfg = cns_config.load_repo_config(path=cfg_path)
+                if isinstance(rcfg, Mapping) and isinstance(rcfg.get("hub"), Mapping):
+                    sources.append(rcfg["hub"])
+        except Exception:  # noqa: BLE001
+            pass
+
+    for sec in sources:
+        if "timeout_seconds" in sec and sec.get("timeout_seconds") is not None:
+            timeout_seconds = _clamp_timeout(sec.get("timeout_seconds"))
+        raw_ttl = sec.get("cache_ttl_seconds")
+        if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) and raw_ttl >= 0:
+            cache_ttl_seconds = int(raw_ttl)
+        raw_max_cache = sec.get("cache_max_bytes")
+        if isinstance(raw_max_cache, int) and not isinstance(raw_max_cache, bool) and raw_max_cache >= 0:
+            cache_max_bytes = int(raw_max_cache)
+        raw_max_resp = sec.get("max_response_bytes")
+        if isinstance(raw_max_resp, int) and not isinstance(raw_max_resp, bool) and raw_max_resp > 0:
+            max_response_bytes = int(raw_max_resp)
+
+    return {
+        "timeout_seconds": timeout_seconds,
+        "cache_ttl_seconds": cache_ttl_seconds,
+        "cache_max_bytes": cache_max_bytes,
+        "max_response_bytes": max_response_bytes,
+    }
+
+
 def _resolve_cache_max_bytes(
     *,
     override: int | None = None,
@@ -465,28 +516,7 @@ def _resolve_cache_max_bytes(
             return max(0, int(override))
         except (TypeError, ValueError):
             pass
-    if repo_root is not None:
-        try:
-            cfg_path = cns_config.resolve_repo_config_file(Path(repo_root).expanduser().resolve())
-            if cfg_path is not None:
-                rcfg = cns_config.load_repo_config(path=cfg_path)
-                hub_sec = rcfg.get("hub") if isinstance(rcfg, Mapping) else None
-                if isinstance(hub_sec, Mapping):
-                    raw_val = hub_sec.get("cache_max_bytes")
-                    if isinstance(raw_val, int) and not isinstance(raw_val, bool) and raw_val >= 0:
-                        return int(raw_val)
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        ucfg = load_user_hub_config()
-        raw_user = ucfg.get("cache_max_bytes")
-        if raw_user is None and isinstance(ucfg.get("hub"), Mapping):
-            raw_user = ucfg["hub"].get("cache_max_bytes")
-        if isinstance(raw_user, int) and not isinstance(raw_user, bool) and raw_user >= 0:
-            return int(raw_user)
-    except Exception:  # noqa: BLE001
-        pass
-    return DEFAULT_CACHE_MAX_BYTES
+    return int(load_hub_runtime_config(repo_root=repo_root)["cache_max_bytes"])
 
 
 def _spi_evict_cache_entry(path: Path, *, root: Path) -> None:
@@ -937,9 +967,10 @@ class HubClient:
         *,
         hub_url: str | None = None,
         allow_local_hub: bool = False,
-        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
-        cache_ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS,
+        timeout_seconds: float | None = None,
+        cache_ttl_seconds: int | None = None,
         cache_max_bytes: int | None = None,
+        max_response_bytes: int | None = None,
         use_cache: bool = True,
         opener: Any = None,
         ssl_context: ssl.SSLContext | None = None,
@@ -952,12 +983,20 @@ class HubClient:
             allow_local_hub=self.allow_local_hub,
         )
         self.origin = hub_origin_from_base_url(self.base_url)
-        self.timeout_seconds = _clamp_timeout(timeout_seconds)
-        self.cache_ttl_seconds = max(0, int(cache_ttl_seconds))
+        self._repo_root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+        hub_cfg = load_hub_runtime_config(repo_root=self._repo_root)
+        self.timeout_seconds = _clamp_timeout(
+            hub_cfg["timeout_seconds"] if timeout_seconds is None else timeout_seconds
+        )
+        eff_ttl = hub_cfg["cache_ttl_seconds"] if cache_ttl_seconds is None else cache_ttl_seconds
+        self.cache_ttl_seconds = max(0, int(eff_ttl))
+        self.max_response_bytes = max(
+            1,
+            int(hub_cfg["max_response_bytes"] if max_response_bytes is None else max_response_bytes),
+        )
         self.use_cache = bool(use_cache)
         self._opener = opener
         self._ssl_context = ssl_context
-        self._repo_root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
         self.cache_max_bytes = _resolve_cache_max_bytes(override=cache_max_bytes, repo_root=self._repo_root)
         self._staging_key = staging_key
 
@@ -1034,10 +1073,10 @@ class HubClient:
                 if status is None and hasattr(resp, "getcode"):
                     status = resp.getcode()
                 status_int = int(status) if status is not None else 200
-                raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
-                if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                raw_bytes = resp.read(self.max_response_bytes + 1)
+                if len(raw_bytes) > self.max_response_bytes:
                     raise HubClientError(
-                        f"Hub response exceeded {MAX_RESPONSE_BYTES} byte limit"
+                        f"Hub response exceeded {self.max_response_bytes} byte limit"
                     )
                 if status_int < 200 or status_int >= 300:
                     raise HubHTTPError(status_int, f"Hub returned HTTP {status_int}")

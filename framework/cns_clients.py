@@ -45,6 +45,25 @@ VALID_MCP_CLIENTS: tuple[str, ...] = (
     "gemini-cli",
 )
 
+# Canonical repo-relative MCP config paths shared with cns_trust.verify_repo().
+REPO_MCP_CONFIG_CANDIDATES: tuple[str, ...] = (
+    ".mcp.json",
+    ".cursor/mcp.json",
+    ".gemini/settings.json",
+    ".gemini/config/mcp_config.json",
+    ".claude/settings.json",
+    ".vscode/mcp.json",
+    ".windsurf/mcp_config.json",
+    "opencode.json",
+    "opencode.jsonc",
+    ".opencode/opencode.json",
+    ".opencode/opencode.jsonc",
+    ".roo/mcp.json",
+    ".cline/mcp.json",
+    ".zed/settings.json",
+    ".amp/settings.json",
+)
+
 
 class MarkerRuleError(ValueError):
     """Raised when an instruction file contains malformed, unpaired, or nested SwarmCNS markers."""
@@ -903,14 +922,96 @@ def _merge_codex_toml_mcp_config(
     return new_text, new_text != existing_text
 
 
+def _strip_jsonc_comments(text: str) -> str:
+    """Strip ``//`` line and ``/* ... */`` block comments outside JSON string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_jsonc_trailing_commas(text: str) -> str:
+    """Remove trailing commas before ``}`` or ``]`` outside JSON string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in ("}", "]"):
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _parse_jsonc(text: str) -> Any:
+    """Parse JSON or JSONC (comments + trailing commas)."""
+    cleaned = _strip_jsonc_trailing_commas(_strip_jsonc_comments(text))
+    return json.loads(cleaned)
+
+
 def _merge_json_mcp_config(
     existing_text: str,
     wrapper_path: tuple[str, ...],
     entry: dict[str, Any],
 ) -> tuple[str, bool]:
-    """Non-destructively insert or update only ``wrapper_path`` (``swarmcns``) in a JSON MCP config."""
+    """Non-destructively insert or update only ``wrapper_path`` (``swarmcns``) in a JSON/JSONC MCP config."""
     if existing_text.strip():
-        data = json.loads(existing_text)
+        data = _parse_jsonc(existing_text)
         if not isinstance(data, dict):
             raise ValueError("Existing MCP config root must be a JSON object.")
     else:
@@ -1218,6 +1319,7 @@ __all__ = [
     "MarkerRuleError",
     "MCP_SETUP_IDES",
     "MCP_SETUP_PROFILES",
+    "REPO_MCP_CONFIG_CANDIDATES",
     "VALID_MARKER_STATES",
     "VALID_MCP_CLIENTS",
     "apply_marker_rule",

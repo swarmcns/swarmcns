@@ -53,13 +53,24 @@ try:
 except ImportError:  # pragma: no cover - package-relative fallback
     from .cns_version import CNS_VERSION
 
+try:
+    from cns_mcp import VALID_MCP_PROFILES as _CANONICAL_MCP_PROFILES
+except ImportError:  # pragma: no cover - package-relative fallback
+    try:
+        from .cns_mcp import VALID_MCP_PROFILES as _CANONICAL_MCP_PROFILES
+    except ImportError:  # pragma: no cover - lightweight config-only fallback
+        try:
+            from cns_config import VALID_MCP_PROFILES as _CANONICAL_MCP_PROFILES
+        except ImportError:
+            from .cns_config import VALID_MCP_PROFILES as _CANONICAL_MCP_PROFILES
+
 
 VALID_SERVICE_OSES: tuple[str, ...] = ("macos", "linux", "windows")
 VALID_SERVICES: tuple[str, ...] = ("watcher", "reflex", "dashboard", "mcp_http", "chain")
 DEFAULT_ONBOARD_SERVICES: tuple[str, ...] = ("watcher", "reflex", "dashboard")
 LONG_RUNNING_SERVICES: frozenset[str] = frozenset({"dashboard", "mcp_http"})
 PERIODIC_SERVICES: frozenset[str] = frozenset({"watcher", "reflex", "chain"})
-VALID_MCP_HTTP_PROFILES: tuple[str, ...] = ("readonly", "owner_readonly", "inbox_only", "cos", "full")
+VALID_MCP_HTTP_PROFILES: tuple[str, ...] = tuple(_CANONICAL_MCP_PROFILES)
 LOOPBACK_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 
 SERVICE_ALIASES: dict[str, str] = {

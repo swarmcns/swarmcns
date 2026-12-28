@@ -27,20 +27,27 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import http.server
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import stat
 import threading
 import time
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 import urllib.parse
+
+try:
+    from _atomic import acquire_pidlock  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - package-relative fallback
+    from ._atomic import acquire_pidlock  # type: ignore[no-redef]
 
 try:
     import cns_action_policy  # type: ignore[import-not-found]
@@ -82,6 +89,14 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_llm_router = None  # type: ignore[assignment]
 
 try:
+    import cns_privacy  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - package-relative fallback
+    try:
+        from . import cns_privacy  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover
+        cns_privacy = None  # type: ignore[assignment]
+
+try:
     import cns_remote_transport  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_remote_transport  # type: ignore[no-redef]
@@ -115,20 +130,30 @@ CRED_GATEWAY_VERDICTS: tuple[str, ...] = (
     "allow_inject_and_forward",
 )
 
+_LOGGER = logging.getLogger(__name__)
+
 LOOPBACK_BIND_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 LOOPBACK_CLIENT_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 DEFAULT_GATEWAY_HOST: str = "127.0.0.1"
-DEFAULT_GATEWAY_PORT: int = 8787
+DEFAULT_GATEWAY_PORT_FALLBACK: int = 8787
+DEFAULT_GATEWAY_PORT: int = DEFAULT_GATEWAY_PORT_FALLBACK
 GATEWAY_URL_ENV: str = "CNS_CRED_GATEWAY_URL"
 GATEWAY_SESSION_TOKEN_HEADER: str = "X-CNS-Gateway-Session"
 
 VAULT_DIRNAME: str = "vault"
 AUDIT_FILENAME: str = "cred_gateway_audit.jsonl"
+AUDIT_LOCK_FILENAME: str = ".cred_gateway_audit.lock"
+_AUDIT_LOCK_TIMEOUT_SECONDS: float = 10.0
+_AUDIT_LOCK_RETRY_SECONDS: float = 0.02
+_AUDIT_CAS_MAX_RETRIES: int = 8
+_AUDIT_PROCESS_LOCK = threading.RLock()
 MAX_AUDIT_ENTRIES: int = 500
 MAX_REDIRECTS: int = 3
 MAX_PROXY_REQUEST_BYTES: int = 1024 * 1024  # 1 MiB
-DEFAULT_MAX_RESPONSE_BYTES: int = 256 * 1024  # 256 KiB
-DEFAULT_TIMEOUT_SECONDS: float = 15.0
+DEFAULT_MAX_RESPONSE_BYTES_FALLBACK: int = 256 * 1024  # 256 KiB
+DEFAULT_MAX_RESPONSE_BYTES: int = DEFAULT_MAX_RESPONSE_BYTES_FALLBACK
+DEFAULT_TIMEOUT_SECONDS_FALLBACK: float = 15.0
+DEFAULT_TIMEOUT_SECONDS: float = DEFAULT_TIMEOUT_SECONDS_FALLBACK
 
 _SUPPORTED_METHODS: frozenset[str] = frozenset(
     {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}
@@ -871,6 +896,94 @@ def resolve_credential(
     }
 
 
+@contextlib.contextmanager
+def _audit_flock(repo_root: Path) -> Iterator[bool]:
+    """Acquire process + exclusive POSIX ``flock`` over the gateway audit ledger."""
+    lock_path = _resolve_local_state_dir(repo_root) / AUDIT_LOCK_FILENAME
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    _assert_not_symlink_chain(lock_path, repo_root=_resolve_state_root(repo_root), label=AUDIT_LOCK_FILENAME)
+    with _AUDIT_PROCESS_LOCK:
+        deadline = time.monotonic() + _AUDIT_LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                with acquire_pidlock(lock_path, mode=0o600):
+                    yield True
+                    return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(_AUDIT_LOCK_RETRY_SECONDS)
+
+
+def load_gateway_config(repo_root: Path | str) -> dict[str, Any]:
+    """Load optional ``credential_gateway:`` tunables from ``cns_repo_config.yaml`` with ``*_FALLBACK`` defaults."""
+    cfg: dict[str, Any] = {
+        "port": DEFAULT_GATEWAY_PORT_FALLBACK,
+        "timeout_seconds": DEFAULT_TIMEOUT_SECONDS_FALLBACK,
+        "max_response_bytes": DEFAULT_MAX_RESPONSE_BYTES_FALLBACK,
+        "allowed_hosts": (),
+    }
+    if cns_config is None:
+        return cfg
+    try:
+        root = _resolve_repo_root(repo_root)
+        repo_cfg = cns_config.load_repo_config(repo_root=root)
+        sec = repo_cfg.get("credential_gateway") if isinstance(repo_cfg, Mapping) else None
+        if not isinstance(sec, Mapping):
+            return cfg
+        raw_port = sec.get("port")
+        if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535:
+            cfg["port"] = int(raw_port)
+        raw_to = sec.get("timeout_seconds")
+        if isinstance(raw_to, (int, float)) and not isinstance(raw_to, bool) and raw_to > 0:
+            cfg["timeout_seconds"] = float(raw_to)
+        raw_max_resp = sec.get("max_response_bytes")
+        if isinstance(raw_max_resp, int) and not isinstance(raw_max_resp, bool) and raw_max_resp > 0:
+            cfg["max_response_bytes"] = int(raw_max_resp)
+        raw_hosts = sec.get("allowed_hosts")
+        if isinstance(raw_hosts, (list, tuple)):
+            cfg["allowed_hosts"] = tuple(str(h).strip() for h in raw_hosts if str(h).strip())
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning("Using credential_gateway *_FALLBACK defaults: %s", exc)
+    return cfg
+
+
+def _posture_scope_floor(repo_root: Path) -> str:
+    """Derive fail-closed minimum scope floor from repo privacy posture."""
+    posture = "unknown"
+    if cns_privacy is not None:
+        try:
+            pol = cns_privacy.load_privacy_policy(repo_root)
+            posture = str(pol.get("repo_posture") or "unknown").strip().lower()
+        except Exception:  # noqa: BLE001
+            return cns_storage.SCOPE_REPO_PRIVATE
+    if posture == "public":
+        return cns_storage.SCOPE_PUBLIC
+    if posture == "local_only":
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    if posture in ("private_team", "private_may_publish"):
+        return cns_storage.SCOPE_REPO_PRIVATE
+    return cns_storage.SCOPE_REPO_PRIVATE
+
+
+def _clamp_scope_to_floor(caller_scope: str, floor_scope: str) -> str:
+    """Clamp ``caller_scope`` upward so callers can only narrow scope, never broaden it."""
+    lattice = cns_storage.DEFAULT_SCOPE_LATTICE
+    try:
+        eff_caller = cns_storage.validate_scope_id(caller_scope)
+    except Exception:  # noqa: BLE001
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    try:
+        eff_floor = cns_storage.validate_scope_id(floor_scope)
+    except Exception:  # noqa: BLE001
+        eff_floor = cns_storage.SCOPE_LOCAL_PRIVATE
+    lub = lattice.least_upper_bound(eff_caller, eff_floor)
+    if lub is None:
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    return str(lub)
+
+
 def _append_gateway_audit(
     repo_root: Path,
     entry: Mapping[str, Any],
@@ -895,27 +1008,43 @@ def _append_gateway_audit(
 
     store = _storage_store(repo_root)
     ref = _storage_ref(repo_root, audit_path)
-    existing_lines: list[str] = []
-    expected_ver = cns_storage.CREATE_IF_ABSENT
-    if audit_path.exists():
-        res = store.read(ref, viewer=cns_storage.ViewerContext.local_cli())
-        if isinstance(res, cns_storage.Readable):
-            text = res.content.decode("utf-8") if isinstance(res.content, bytes) else str(res.content)
-            existing_lines = [ln for ln in text.splitlines() if ln.strip()]
-            expected_ver = res.version_token
-        else:
-            expected_ver = cns_storage.UNCONDITIONAL
-    existing_lines.append(raw_line)
-    if len(existing_lines) > MAX_AUDIT_ENTRIES:
-        existing_lines = existing_lines[-MAX_AUDIT_ENTRIES:]
-    payload = ("\n".join(existing_lines) + "\n").encode("utf-8")
-    store.write_cas(
-        ref,
-        payload,
-        expected_version=expected_ver,
-        scope_id="local_private",
-        mode=0o600,
-    )
+    with _audit_flock(repo_root) as locked:
+        if not locked:
+            raise CredentialGatewayError("Timed out acquiring gateway audit lock.", verdict="deny_action_policy")
+        last_exc: Exception | None = None
+        for attempt in range(_AUDIT_CAS_MAX_RETRIES):
+            existing_lines: list[str] = []
+            expected_ver: Any = cns_storage.CREATE_IF_ABSENT
+            if audit_path.exists():
+                res = store.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+                if isinstance(res, cns_storage.Readable):
+                    text = res.content.decode("utf-8") if isinstance(res.content, bytes) else str(res.content)
+                    existing_lines = [ln for ln in text.splitlines() if ln.strip()]
+                    expected_ver = res.version_token
+                else:
+                    expected_ver = cns_storage.UNCONDITIONAL
+            existing_lines.append(raw_line)
+            if len(existing_lines) > MAX_AUDIT_ENTRIES:
+                existing_lines = existing_lines[-MAX_AUDIT_ENTRIES:]
+            payload = ("\n".join(existing_lines) + "\n").encode("utf-8")
+            try:
+                store.write_cas(
+                    ref,
+                    payload,
+                    expected_version=expected_ver,
+                    scope_id="local_private",
+                    mode=0o600,
+                )
+                last_exc = None
+                break
+            except cns_storage.VersionConflictError as exc:
+                last_exc = exc
+                time.sleep(0.01 * (attempt + 1))
+        if last_exc is not None:
+            raise CredentialGatewayError(
+                f"Gateway audit ledger CAS contention after {_AUDIT_CAS_MAX_RETRIES} retries: {last_exc}",
+                verdict="deny_action_policy",
+            ) from last_exc
     if os.name != "nt":
         try:
             os.chmod(str(audit_path), 0o600)
@@ -1065,25 +1194,30 @@ class CredentialGateway:
         repo_root: Path | str,
         *,
         bind_host: str = DEFAULT_GATEWAY_HOST,
-        bind_port: int = DEFAULT_GATEWAY_PORT,
-        allowed_hosts: Iterable[str] = (),
+        bind_port: int | None = None,
+        allowed_hosts: Iterable[str] | None = None,
         allow_loopback_http: bool = False,
         resolve_dns: bool = True,
-        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
-        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        timeout_seconds: float | None = None,
+        max_response_bytes: int | None = None,
         max_redirects: int = MAX_REDIRECTS,
         session_token: str | None = None,
         transport_fn: Callable[..., Mapping[str, Any]] | None = None,
         create_approval_requests: bool = True,
     ) -> None:
         self.repo_root = _resolve_repo_root(repo_root)
+        gw_cfg = load_gateway_config(self.repo_root)
+        eff_port = gw_cfg["port"] if bind_port is None else bind_port
+        eff_hosts = gw_cfg["allowed_hosts"] if allowed_hosts is None else allowed_hosts
+        eff_timeout = gw_cfg["timeout_seconds"] if timeout_seconds is None else timeout_seconds
+        eff_max_resp = gw_cfg["max_response_bytes"] if max_response_bytes is None else max_response_bytes
         # Hard-refuse non-loopback bind addresses on construction!
-        self.bind_host, self.bind_port = validate_loopback_bind_address(bind_host, bind_port)
-        self.allowed_hosts: frozenset[str] = normalize_allowed_hosts(allowed_hosts)
+        self.bind_host, self.bind_port = validate_loopback_bind_address(bind_host, eff_port)
+        self.allowed_hosts: frozenset[str] = normalize_allowed_hosts(eff_hosts)
         self.allow_loopback_http = bool(allow_loopback_http)
         self.resolve_dns = bool(resolve_dns)
-        self.timeout_seconds = float(timeout_seconds)
-        self.max_response_bytes = int(max_response_bytes)
+        self.timeout_seconds = float(eff_timeout)
+        self.max_response_bytes = int(eff_max_resp)
         self.max_redirects = max(0, min(int(max_redirects), 5))
         self._session_token = str(session_token).strip() if session_token else None
         self._transport_fn = transport_fn
@@ -1189,7 +1323,39 @@ class CredentialGateway:
                 actor=actor,
                 tool=tool,
             )
-        scope_id = str(payload.get("scope_id") or "repo_private").strip() or "repo_private"
+        caller_scope_id = str(payload.get("scope_id") or "repo_private").strip() or "repo_private"
+        scope_floor = _posture_scope_floor(self.repo_root)
+        raw_cred_peek = str(payload.get("credential_ref") or "").strip()
+        vault_allowed_scopes: tuple[str, ...] | None = None
+        if raw_cred_peek and _SAFE_CRED_REF_RE.fullmatch(raw_cred_peek):
+            try:
+                peek = read_vault_credential(self.repo_root, raw_cred_peek)
+                if isinstance(peek, Mapping) and isinstance(peek.get("metadata"), Mapping):
+                    meta = peek["metadata"]
+                    raw_min_scope = meta.get("min_scope")
+                    if isinstance(raw_min_scope, str) and raw_min_scope.strip():
+                        scope_floor = _clamp_scope_to_floor(scope_floor, raw_min_scope.strip())
+                    raw_allowed = meta.get("allowed_scopes")
+                    if isinstance(raw_allowed, (list, tuple)):
+                        cleaned_allowed = tuple(
+                            str(s).strip() for s in raw_allowed if isinstance(s, str) and s.strip()
+                        )
+                        if cleaned_allowed:
+                            vault_allowed_scopes = cleaned_allowed
+            except CredentialGatewayCustodyError:
+                pass
+        scope_id = _clamp_scope_to_floor(caller_scope_id, scope_floor)
+        if vault_allowed_scopes is not None and scope_id not in vault_allowed_scopes:
+            return self._build_deny_response(
+                verdict="deny_action_policy",
+                reason=f"Effective scope {scope_id!r} is not permitted for credential {raw_cred_peek!r}.",
+                status_code=403,
+                url=raw_url,
+                method=method,
+                actor=actor,
+                tool=tool,
+                effect_class=effect_class,
+            )
 
         auth_scheme = str(payload.get("auth_scheme") or "none").strip().lower()
         if auth_scheme not in _AUTH_SCHEMES:
@@ -1574,97 +1740,98 @@ class CredentialGateway:
             outbound_headers[auth_header] = f"{auth_prefix}{secret_val}" if auth_prefix else secret_val
 
         # 5. Forward with strict manual redirect validation (zero credential leak on redirect)
+        # Stateless outbound HTTP hops run without holding self._lock so slow upstreams
+        # do not stall concurrent ThreadingHTTPServer workers.
         cur_url = cleaned_url
         cur_method = method
         cur_body = body_bytes
         cur_headers = dict(outbound_headers)
         t0 = time.monotonic()
 
-        with self._lock:
-            resp: dict[str, Any] = {}
-            for hop in range(self.max_redirects + 1):
-                try:
-                    if self._transport_fn is not None:
-                        raw_resp = self._transport_fn(
-                            url=cur_url,
-                            method=cur_method,
-                            headers=dict(cur_headers),
-                            body=cur_body,
-                            json_body=json_body if hop == 0 else None,
-                            timeout=cns_remote_transport._clamp_timeout(self.timeout_seconds),
-                        )
-                        if not isinstance(raw_resp, Mapping):
-                            raise CredentialGatewayError("transport_fn returned non-mapping.", verdict="deny_ssrf_host")
-                        resp = _normalize_transport_response(
-                            raw_resp,
-                            max_response_bytes=self.max_response_bytes,
-                            url=cur_url,
-                            secrets=secrets_tuple,
-                        )
-                    else:
-                        resp = _dispatch_single_hop_real(
-                            cur_url,
-                            method=cur_method,
-                            headers=cur_headers,
-                            body_bytes=cur_body,
-                            timeout_seconds=self.timeout_seconds,
-                            max_response_bytes=self.max_response_bytes,
-                            allowed_hosts=self.allowed_hosts,
-                            allow_loopback_http=self.allow_loopback_http,
-                            resolve_dns=self.resolve_dns,
-                            secrets=secrets_tuple,
-                        )
-                except CredentialGatewayError as exc:
-                    return self._build_deny_response(
-                        verdict=exc.verdict,
-                        reason=str(exc),
-                        status_code=502,
+        resp: dict[str, Any] = {}
+        for hop in range(self.max_redirects + 1):
+            try:
+                if self._transport_fn is not None:
+                    raw_resp = self._transport_fn(
                         url=cur_url,
                         method=cur_method,
-                        actor=actor,
-                        tool=tool,
-                        effect_class=effect_class,
+                        headers=dict(cur_headers),
+                        body=cur_body,
+                        json_body=json_body if hop == 0 else None,
+                        timeout=cns_remote_transport._clamp_timeout(self.timeout_seconds),
+                    )
+                    if not isinstance(raw_resp, Mapping):
+                        raise CredentialGatewayError("transport_fn returned non-mapping.", verdict="deny_ssrf_host")
+                    resp = _normalize_transport_response(
+                        raw_resp,
+                        max_response_bytes=self.max_response_bytes,
+                        url=cur_url,
                         secrets=secrets_tuple,
                     )
-
-                status_code = int(resp.get("status", 200))
-                if status_code not in _REDIRECT_STATUSES:
-                    break
-
-                location = str((resp.get("headers") or {}).get("location") or "").strip()
-                next_url, r_host_ok, r_scheme_ok = validate_redirect_url(
-                    location,
-                    base_url=cur_url,
-                    allowed_hosts=self.allowed_hosts,
-                    allow_loopback_http=self.allow_loopback_http,
-                    resolve_dns=eff_resolve_dns,
+                else:
+                    resp = _dispatch_single_hop_real(
+                        cur_url,
+                        method=cur_method,
+                        headers=cur_headers,
+                        body_bytes=cur_body,
+                        timeout_seconds=self.timeout_seconds,
+                        max_response_bytes=self.max_response_bytes,
+                        allowed_hosts=self.allowed_hosts,
+                        allow_loopback_http=self.allow_loopback_http,
+                        resolve_dns=self.resolve_dns,
+                        secrets=secrets_tuple,
+                    )
+            except CredentialGatewayError as exc:
+                return self._build_deny_response(
+                    verdict=exc.verdict,
+                    reason=str(exc),
+                    status_code=502,
+                    url=cur_url,
+                    method=cur_method,
+                    actor=actor,
+                    tool=tool,
+                    effect_class=effect_class,
+                    secrets=secrets_tuple,
                 )
-                if not location or not r_host_ok or not r_scheme_ok or hop >= self.max_redirects:
-                    rd_verdict = evaluate_credential_gateway_gate(True, True, True, False, True, True, True, True)
-                    return self._build_deny_response(
-                        verdict=rd_verdict,
-                        reason=(
-                            f"Blocked unsafe or excessive redirect ({status_code}) to "
-                            f"{_sanitize_url_for_log(next_url or location, secrets=secrets_tuple)}"
-                        ),
-                        status_code=403,
-                        url=cur_url,
-                        method=cur_method,
-                        actor=actor,
-                        tool=tool,
-                        effect_class=effect_class,
-                        secrets=secrets_tuple,
-                    )
 
-                # Never forward injected credentials across a cross-origin redirect
-                if not _same_origin(cur_url, next_url):
-                    cur_headers.pop(auth_header, None)
-                    cur_headers.pop("Authorization", None)
-                    cur_headers.pop("authorization", None)
-                if status_code == 303 or (status_code in (301, 302) and cur_method == "POST"):
-                    cur_method = "GET"
-                    cur_body = None
-                cur_url = next_url
+            status_code = int(resp.get("status", 200))
+            if status_code not in _REDIRECT_STATUSES:
+                break
+
+            location = str((resp.get("headers") or {}).get("location") or "").strip()
+            next_url, r_host_ok, r_scheme_ok = validate_redirect_url(
+                location,
+                base_url=cur_url,
+                allowed_hosts=self.allowed_hosts,
+                allow_loopback_http=self.allow_loopback_http,
+                resolve_dns=eff_resolve_dns,
+            )
+            if not location or not r_host_ok or not r_scheme_ok or hop >= self.max_redirects:
+                rd_verdict = evaluate_credential_gateway_gate(True, True, True, False, True, True, True, True)
+                return self._build_deny_response(
+                    verdict=rd_verdict,
+                    reason=(
+                        f"Blocked unsafe or excessive redirect ({status_code}) to "
+                        f"{_sanitize_url_for_log(next_url or location, secrets=secrets_tuple)}"
+                    ),
+                    status_code=403,
+                    url=cur_url,
+                    method=cur_method,
+                    actor=actor,
+                    tool=tool,
+                    effect_class=effect_class,
+                    secrets=secrets_tuple,
+                )
+
+            # Never forward injected credentials across a cross-origin redirect
+            if not _same_origin(cur_url, next_url):
+                cur_headers.pop(auth_header, None)
+                cur_headers.pop("Authorization", None)
+                cur_headers.pop("authorization", None)
+            if status_code == 303 or (status_code in (301, 302) and cur_method == "POST"):
+                cur_method = "GET"
+                cur_body = None
+            cur_url = next_url
 
         # 6. Scrub upstream response body, headers, and URL of all secret variants
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 3)

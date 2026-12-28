@@ -153,6 +153,9 @@ CORE_REQUIRED_EOS_FILES: tuple[str, ...] = (
     "cns_mcp.py",
     "cns_site.py",
     "cns_control.py",
+    "cns_adaptive.py",
+    "cns_epic_split.py",
+    "cns_replica.py",
     "cns_doctor.py",
     "cns_version.py",
     "cns_webhooks.py",
@@ -236,21 +239,31 @@ INSTRUCTION_CANDIDATES: tuple[str, ...] = (
     ".rules",
 )
 
-REPO_MCP_CONFIG_CANDIDATES: tuple[str, ...] = (
-    ".mcp.json",
-    ".cursor/mcp.json",
-    ".gemini/settings.json",
-    ".claude/settings.json",
-    ".vscode/mcp.json",
-    "opencode.json",
-    "opencode.jsonc",
-    ".opencode/opencode.json",
-    ".opencode/opencode.jsonc",
-    ".roo/mcp.json",
-    ".cline/mcp.json",
-    ".zed/settings.json",
-    ".amp/settings.json",
-)
+try:
+    from cns_clients import REPO_MCP_CONFIG_CANDIDATES as _CANONICAL_REPO_MCP_CONFIG_CANDIDATES
+except ImportError:  # pragma: no cover - package-relative fallback
+    try:
+        from .cns_clients import REPO_MCP_CONFIG_CANDIDATES as _CANONICAL_REPO_MCP_CONFIG_CANDIDATES
+    except ImportError:  # pragma: no cover - standalone fallback
+        _CANONICAL_REPO_MCP_CONFIG_CANDIDATES = (
+            ".mcp.json",
+            ".cursor/mcp.json",
+            ".gemini/settings.json",
+            ".gemini/config/mcp_config.json",
+            ".claude/settings.json",
+            ".vscode/mcp.json",
+            ".windsurf/mcp_config.json",
+            "opencode.json",
+            "opencode.jsonc",
+            ".opencode/opencode.json",
+            ".opencode/opencode.jsonc",
+            ".roo/mcp.json",
+            ".cline/mcp.json",
+            ".zed/settings.json",
+            ".amp/settings.json",
+        )
+
+REPO_MCP_CONFIG_CANDIDATES: tuple[str, ...] = _CANONICAL_REPO_MCP_CONFIG_CANDIDATES
 
 _RULE_OVERRIDE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -928,18 +941,47 @@ def _toml_mcp_servers_are_safe_remote(txt: str) -> bool:
     return True
 
 
+def _is_safe_remote_opencode_mcp_entry(server_name: str, entry: Any) -> bool:
+    """Return True iff an OpenCode ``mcp.*`` entry is a pure HTTPS cns/swarmcns remote server."""
+    if server_name not in _SAFE_REMOTE_MCP_SERVER_NAMES or not isinstance(entry, dict):
+        return False
+    forbidden_keys = {"command", "cmd", "args", "env", "cwd", "shell"}
+    for key in entry:
+        if str(key).strip().lower() in forbidden_keys:
+            return False
+    if str(entry.get("type") or "").strip().lower() != "remote":
+        return False
+    if "enabled" in entry and not isinstance(entry.get("enabled"), bool):
+        return False
+    if not _is_safe_https_mcp_url(entry.get("url")):
+        return False
+    if not _is_safe_env_only_headers(entry.get("headers")):
+        return False
+    return True
+
+
 def _json_mcp_config_is_safe_remote(mcp_rel: str, parsed: dict[str, Any]) -> bool:
     """Return True iff a JSON MCP config defines only pure HTTPS cns/swarmcns remote entries."""
     # Only exempt standard MCP server containers; never exempt hooks/plugins/customTools/context_servers.
     allowed_container_keys = {"mcpServers"}
+    is_opencode = mcp_rel in ("opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc")
     found_any = False
     for k, v in _walk_json_kv(parsed):
         if k in ("command", "cmd") and v:
             return False
         if mcp_rel == ".vscode/mcp.json" and k == "servers" and isinstance(v, dict) and v:
             return False
-        if mcp_rel in ("opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc") and k in ("mcp", "plugin", "plugins") and v:
+        if is_opencode and k in ("plugin", "plugins") and v:
             return False
+        if is_opencode and k == "mcp":
+            if not isinstance(v, dict):
+                return False
+            if v:
+                found_any = True
+                for srv_name, srv_cfg in v.items():
+                    if not _is_safe_remote_opencode_mcp_entry(str(srv_name), srv_cfg):
+                        return False
+            continue
         if mcp_rel == ".zed/settings.json" and k in ("context_servers", "agent_servers") and isinstance(v, dict) and v:
             return False
         if mcp_rel == ".amp/settings.json" and k == "amp.mcpServers" and isinstance(v, dict) and v:
