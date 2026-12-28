@@ -966,49 +966,196 @@ def _resolve_verified_origin_lineage(
         except Exception:
             eff_root = None
 
+    if __package__:
+        from . import cns_privacy as _cpriv_pf
+        from . import cns_storage as _cs_pf
+        from . import cns_storage_git as _cs_git_pf
+    else:  # pragma: no cover
+        import cns_privacy as _cpriv_pf  # type: ignore[no-redef]
+        import cns_storage as _cs_pf  # type: ignore[no-redef]
+        import cns_storage_git as _cs_git_pf  # type: ignore[no-redef]
+
+    reg_pf: Any = None
+    lineage_viewer = _cs_pf.ViewerContext.local_cli()
+    repo_default_scope = _cs_pf.SCOPE_PUBLIC
+    if eff_root is not None:
+        try:
+            eff_root_res = Path(eff_root).expanduser().resolve()
+            reg_pf = _cs_pf.StoreRegistry.for_repo(eff_root_res)
+            vis_scopes = set(_cs_pf.CORE_SCOPE_TIERS)
+            for _mid in reg_pf.list_mounts():
+                try:
+                    vis_scopes.add(reg_pf.get_mount(_mid).default_scope)
+                except Exception:
+                    pass
+            lineage_viewer = _cs_pf.ViewerContext.create("cns_proof_lineage", visible=frozenset(vis_scopes))
+            pol_pf = _cpriv_pf.load_privacy_policy(eff_root_res)
+            if str(pol_pf.get("repo_posture") or "").strip().lower() != "public":
+                repo_default_scope = _cs_pf.SCOPE_REPO_PRIVATE
+        except Exception:
+            reg_pf = None
+
+    def _scope_from_fm_dict(fm: Mapping[str, Any] | None, floor_scope: str) -> str:
+        cur = _cs_pf.normalize_scope_id(floor_scope)
+        if not isinstance(fm, Mapping):
+            return cur
+        raw_sc = str(fm.get("scope_id") or "").strip()
+        if raw_sc and _cs_pf.is_valid_scope_id(raw_sc):
+            lub = _cs_pf.DEFAULT_SCOPE_LATTICE.least_upper_bound(cur, raw_sc)
+            cur = lub if lub is not None else _cs_pf.SCOPE_LOCAL_PRIVATE
+        raw_vis = fm.get("visibility")
+        if raw_vis is True or fm.get("private") is True or fm.get("local_private") is True:
+            return _cs_pf.SCOPE_LOCAL_PRIVATE
+        if isinstance(raw_vis, str) and raw_vis.strip():
+            v_low = raw_vis.strip().lower()
+            if v_low in ("private", "local_private"):
+                return _cs_pf.SCOPE_LOCAL_PRIVATE
+            if v_low in ("repo_private", "tracked") and cur == _cs_pf.SCOPE_PUBLIC:
+                cur = _cs_pf.SCOPE_REPO_PRIVATE
+            elif _cs_pf.is_valid_scope_id(raw_vis.strip()):
+                lub2 = _cs_pf.DEFAULT_SCOPE_LATTICE.least_upper_bound(cur, raw_vis.strip())
+                cur = lub2 if lub2 is not None else _cs_pf.SCOPE_LOCAL_PRIVATE
+        return cur
+
+    def _infer_epic_and_card_scope(
+        ep_name: str,
+        ep_folder: Path | None,
+        card_obj: Any = None,
+        card_fm: Mapping[str, Any] | None = None,
+    ) -> str:
+        sc = repo_default_scope
+        if reg_pf is not None and ep_name:
+            b_mid = reg_pf.mount_for_epic(ep_name)
+            if b_mid and reg_pf.has_mount(b_mid):
+                try:
+                    m_sc = reg_pf.get_mount(b_mid).default_scope
+                    if b_mid != _cs_pf.DEFAULT_MOUNT or m_sc != _cs_pf.SCOPE_PUBLIC:
+                        sc = m_sc
+                except Exception:
+                    sc = _cs_pf.SCOPE_LOCAL_PRIVATE
+        if ep_folder is not None and eff_root is not None:
+            try:
+                if bool(epic_mod._is_private_card_or_epic_target(ep_folder, card_obj, eff_root)):
+                    sc = _cs_pf.SCOPE_LOCAL_PRIVATE
+            except Exception:
+                sc = _cs_pf.SCOPE_LOCAL_PRIVATE
+        eff_fm: Mapping[str, Any] | None = card_fm
+        if eff_fm is None and card_obj is not None and isinstance(getattr(card_obj, "meta", None), Mapping):
+            eff_fm = card_obj.meta
+        return _scope_from_fm_dict(eff_fm, sc)
+
+    def _spi_read_epic_rel_text(ep_name: str, ep_folder: Path | None, rel_under_epic: str) -> str | None:
+        clean_rel = rel_under_epic.lstrip("/")
+        if reg_pf is not None and eff_root is not None:
+            eff_root_res = Path(eff_root).expanduser().resolve()
+            mid = reg_pf.mount_for_epic(ep_name) or _cs_pf.DEFAULT_MOUNT
+            if reg_pf.has_mount(mid):
+                try:
+                    m_reg = reg_pf.get_mount(mid)
+                    store = m_reg.provider
+                    backend_id = store.capabilities().backend_id
+                    prefixes: list[str] = [f"specs/{ep_name}"]
+                    if ep_folder is not None:
+                        try:
+                            ep_res = ep_folder.expanduser().resolve()
+                            if m_reg.root_path is not None and ep_res.is_relative_to(m_reg.root_path.expanduser().resolve()):
+                                rel_p = ep_res.relative_to(m_reg.root_path.expanduser().resolve()).as_posix().strip("/")
+                                if rel_p and rel_p not in prefixes:
+                                    prefixes.insert(0, rel_p)
+                            elif ep_res.is_relative_to(eff_root_res):
+                                rel_p = ep_res.relative_to(eff_root_res).as_posix().strip("/")
+                                if rel_p and rel_p not in prefixes:
+                                    prefixes.insert(0, rel_p)
+                        except Exception:
+                            pass
+                    for pfx in prefixes:
+                        ref = _cs_pf.ObjRef(backend=backend_id, mount=mid, logical_key=f"{pfx}/{clean_rel}")
+                        try:
+                            res = store.read(ref, viewer=lineage_viewer)
+                        except _cs_pf.ArtifactNotFoundError:
+                            continue
+                        if isinstance(res, _cs_pf.Readable):
+                            return res.as_text()
+                except Exception:
+                    pass
+        if ep_folder is not None:
+            cand_p = ep_folder / clean_rel
+            try:
+                if cand_p.is_file() and not cand_p.is_symlink():
+                    p_store = _cs_git_pf.GitPlainStore(cand_p.parent)
+                    p_res = p_store.read(
+                        _cs_pf.ObjRef(_cs_pf.DEFAULT_BACKEND, _cs_pf.DEFAULT_MOUNT, cand_p.name),
+                        viewer=_cs_pf.ViewerContext.local_cli(),
+                    )
+                    if isinstance(p_res, _cs_pf.Readable):
+                        return p_res.as_text()
+            except Exception:
+                return None
+        return None
+
+    def _spi_read_local_file_text(file_path: Path) -> str | None:
+        try:
+            if file_path.is_symlink() or not file_path.is_file():
+                return None
+            f_store = _cs_git_pf.GitPlainStore(file_path.parent)
+            f_res = f_store.read(
+                _cs_pf.ObjRef(_cs_pf.DEFAULT_BACKEND, _cs_pf.DEFAULT_MOUNT, file_path.name),
+                viewer=_cs_pf.ViewerContext.local_cli(),
+            )
+            if isinstance(f_res, _cs_pf.Readable):
+                return f_res.as_text()
+        except Exception:
+            return None
+        return None
+
     target_folder = epic_mod.find_epic_folder(eff_root, expected_epic_name) if eff_root is not None else None
-    target_is_priv = False
-    if target_folder is not None:
-        try:
-            target_is_priv = bool(epic_mod._is_private_epic_context(epic_mod.Epic(target_folder), eff_root))
-        except Exception:
-            target_is_priv = False
+    target_scope = _infer_epic_and_card_scope(expected_epic_name, target_folder)
 
-    def _origin_priv_allowed(origin_folder: Path | None, origin_card_obj: Any = None) -> bool:
-        if origin_folder is None:
-            return True
-        try:
-            origin_priv = bool(epic_mod._is_private_card_or_epic_target(origin_folder, origin_card_obj, eff_root))
-        except Exception:
-            return False
-        # PRIV-06: never launder a private origin receipt into a public target card.
-        if origin_priv and not target_is_priv:
-            return False
-        return True
+    def _origin_priv_allowed(
+        orig_ep_name: str,
+        origin_folder: Path | None,
+        origin_card_obj: Any = None,
+        origin_card_fm: Mapping[str, Any] | None = None,
+    ) -> bool:
+        orig_scope = _infer_epic_and_card_scope(
+            orig_ep_name,
+            origin_folder,
+            card_obj=origin_card_obj,
+            card_fm=origin_card_fm,
+        )
+        # PRIV-06: never launder a stricter/incomparable origin receipt into a broader target card.
+        return _cs_pf.DEFAULT_SCOPE_LATTICE.leq(orig_scope, target_scope)
 
-    # 1. Check split_lineage_receipt.json (in target meta dir, target evidence dir, or receipt parent)
-    lineage_candidates: list[Path] = []
-    if target_folder is not None:
-        try:
-            t_meta = epic_mod.cns_config.resolve_epic_meta_dir(target_folder)
-            lineage_candidates.append(t_meta / "split_lineage_receipt.json")
-            lineage_candidates.append(t_meta / "evidence" / "split_lineage_receipt.json")
-        except Exception:
-            pass
-        lineage_candidates.append(target_folder / "evidence" / "split_lineage_receipt.json")
-    lineage_candidates.append(receipt_path.parent / "split_lineage_receipt.json")
+    # 1. Check split_lineage_receipt.json via Storage SPI (works across git_plain, companion_git, & sqlite_local)
+    raw_lineage_texts: list[str] = []
+    seen_lineage_keys: set[str] = set()
+    for rel_cand in (
+        "_cns/split_lineage_receipt.json",
+        "_eos/split_lineage_receipt.json",
+        "_cns/evidence/split_lineage_receipt.json",
+        "_eos/evidence/split_lineage_receipt.json",
+        "evidence/split_lineage_receipt.json",
+    ):
+        spi_k = f"spi:{expected_epic_name}:{rel_cand}"
+        if spi_k in seen_lineage_keys:
+            continue
+        seen_lineage_keys.add(spi_k)
+        txt_l = _spi_read_epic_rel_text(expected_epic_name, target_folder, rel_cand)
+        if txt_l is not None:
+            raw_lineage_texts.append(txt_l)
 
-    seen_lineage_paths: set[str] = set()
-    for lp in lineage_candidates:
+    sibling_lp = receipt_path.parent / "split_lineage_receipt.json"
+    sib_key = f"path:{sibling_lp}"
+    if sib_key not in seen_lineage_keys:
+        seen_lineage_keys.add(sib_key)
+        sib_txt = _spi_read_local_file_text(sibling_lp)
+        if sib_txt is not None:
+            raw_lineage_texts.append(sib_txt)
+
+    for raw_lin in raw_lineage_texts:
         try:
-            key_s = str(lp)
-            if key_s in seen_lineage_paths:
-                continue
-            seen_lineage_paths.add(key_s)
-            if lp.is_symlink() or not lp.is_file():
-                continue
-            data = json.loads(lp.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
+            data = json.loads(raw_lin)
+        except (ValueError, TypeError):
             continue
         if not isinstance(data, dict):
             continue
@@ -1047,7 +1194,7 @@ def _resolve_verified_origin_lineage(
             # If the lineage manifest pins receipt hashes, enforce exact SHA-256 match.
             rec_hashes = ent.get("evidence_hashes") if isinstance(ent.get("evidence_hashes"), dict) else data.get("evidence_hashes")
             ent_sha = str(ent.get("receipt_sha256") or "").strip()
-            if ent_sha and (not actual_hash or ent_sha != actual_hash):
+            if ent_sha and (not actual_hash or _norm_sha256_prefixed(ent_sha, epic_mod) != _norm_sha256_prefixed(actual_hash, epic_mod)):
                 continue
             if isinstance(rec_hashes, dict):
                 rname = receipt_path.name
@@ -1056,25 +1203,54 @@ def _resolve_verified_origin_lineage(
                     if str(hk).endswith(rname):
                         matched_pinned = str(hv).strip()
                         break
-                if matched_pinned and (not actual_hash or matched_pinned != actual_hash):
+                if matched_pinned and (
+                    not actual_hash
+                    or _norm_sha256_prefixed(matched_pinned, epic_mod) != _norm_sha256_prefixed(actual_hash, epic_mod)
+                ):
                     continue
             orig_folder = epic_mod.find_epic_folder(eff_root, ent_src_ep) if eff_root is not None else None
-            if not _origin_priv_allowed(orig_folder, None):
+            if not _origin_priv_allowed(ent_src_ep, orig_folder, None):
                 continue
             return True, "split_lineage_receipt", ent_src_ep, (ent_src_card or parsed_card)
 
-    # 2. Check reciprocal promoted_from <-> moved_to links
+    def _load_card_status_and_meta(ep_name: str, ep_folder: Path | None, card_id: str) -> tuple[str | None, dict[str, Any], Any]:
+        if ep_folder is not None:
+            try:
+                m_dir = epic_mod.cns_config.resolve_epic_meta_dir(ep_folder)
+                c_path = m_dir / "work" / f"{card_id}.md"
+                if c_path.is_file() and not c_path.is_symlink():
+                    c_obj = epic_mod.parse_card(c_path)
+                    if not c_obj.error:
+                        fm_d = dict(c_obj.meta) if isinstance(getattr(c_obj, "meta", None), Mapping) else {}
+                        return str(c_obj.status or "").strip().lower(), fm_d, c_obj
+            except Exception:
+                pass
+        for m_seg in ("_cns", "_eos"):
+            c_txt = _spi_read_epic_rel_text(ep_name, ep_folder, f"{m_seg}/work/{card_id}.md")
+            if c_txt is None:
+                continue
+            try:
+                fm_raw, _b, _ln = epic_mod.split_front_matter(c_txt)
+                loaded_fm = epic_mod.cns_config.yaml_safe_load(fm_raw or "") or {}
+                if isinstance(loaded_fm, Mapping):
+                    fm_d = dict(loaded_fm)
+                    return str(fm_d.get("status") or "").strip().lower(), fm_d, None
+            except Exception:
+                continue
+        return None, {}, None
+
+    # 2. Check reciprocal promoted_from <-> moved_to links (including PRIV-06 narrowed private-ref:<sha8>)
     pf_raw = promoted_from
-    if not pf_raw and target_folder is not None and expected_card_id:
-        try:
-            t_meta = epic_mod.cns_config.resolve_epic_meta_dir(target_folder)
-            t_card_path = t_meta / "work" / f"{expected_card_id}.md"
-            if t_card_path.is_file() and not t_card_path.is_symlink():
-                t_card = epic_mod.parse_card(t_card_path)
-                if not t_card.error:
-                    pf_raw = t_card.opt("promoted_from")
-        except Exception:
-            pf_raw = None
+    cur_target_fm: dict[str, Any] = {}
+    if expected_card_id:
+        _t_st, cur_target_fm, _t_obj = _load_card_status_and_meta(expected_epic_name, target_folder, expected_card_id)
+        if not pf_raw and cur_target_fm.get("promoted_from"):
+            pf_raw = str(cur_target_fm["promoted_from"]).strip()
+    cur_target_scope = _infer_epic_and_card_scope(
+        expected_epic_name,
+        target_folder,
+        card_fm=cur_target_fm or None,
+    )
 
     pf_pair = _split_origin_ref(pf_raw)
     if pf_pair is not None and eff_root is not None:
@@ -1082,6 +1258,7 @@ def _resolve_verified_origin_lineage(
         # Follow up to MAX_MOVED_HOPS backwards via promoted_from chain if needed
         cur_origin_ep = pf_epic
         cur_origin_card = pf_card
+        cur_target_ep = expected_epic_name
         cur_target_ref = f"{expected_epic_name}/{expected_card_id}" if expected_card_id else None
         visited: set[tuple[str, str]] = set()
         for _hop in range(getattr(epic_mod, "MAX_MOVED_HOPS", 5)):
@@ -1089,36 +1266,49 @@ def _resolve_verified_origin_lineage(
                 break
             visited.add((cur_origin_ep, cur_origin_card))
             orig_folder = epic_mod.find_epic_folder(eff_root, cur_origin_ep)
-            if orig_folder is None:
+            o_status, o_fm, o_card_obj = _load_card_status_and_meta(cur_origin_ep, orig_folder, cur_origin_card)
+            if o_status is None:
                 break
-            try:
-                o_meta = epic_mod.cns_config.resolve_epic_meta_dir(orig_folder)
-                o_card_path = o_meta / "work" / f"{cur_origin_card}.md"
-                if not o_card_path.is_file() or o_card_path.is_symlink():
-                    break
-                o_card = epic_mod.parse_card(o_card_path)
-            except Exception:
+            if not _origin_priv_allowed(cur_origin_ep, orig_folder, o_card_obj, o_fm):
                 break
-            if o_card.error:
+            # Require reciprocal stub: origin must be status: moved pointing to current target (or narrowed private-ref:<sha8>)!
+            if o_status != "moved":
                 break
-            if not _origin_priv_allowed(orig_folder, o_card):
-                break
-            # Require reciprocal stub: origin must be status: moved pointing to current target!
-            if o_card.status != "moved":
-                break
-            o_moved_to = (o_card.opt("moved_to") or "").strip()
+            o_moved_to = str(o_fm.get("moved_to") or "").strip()
+            orig_scope = _infer_epic_and_card_scope(
+                cur_origin_ep,
+                orig_folder,
+                card_obj=o_card_obj,
+                card_fm=o_fm,
+            )
+            scope_narrows = not _cs_pf.DEFAULT_SCOPE_LATTICE.leq(cur_target_scope, orig_scope)
             if cur_target_ref is not None:
-                if o_moved_to != cur_target_ref:
+                accepted_targets = {cur_target_ref}
+                if scope_narrows:
+                    accepted_targets.add(_cpriv_pf.private_ref_token(cur_target_ref))
+                if o_moved_to not in accepted_targets:
                     break
-            elif not o_moved_to.startswith(f"{expected_epic_name}/"):
-                break
+            else:
+                direct_prefix_ok = o_moved_to.startswith(f"{cur_target_ep}/")
+                redacted_ok = False
+                if scope_narrows:
+                    cand_tokens = {_cpriv_pf.private_ref_token(cur_target_ep)}
+                    if parsed_card:
+                        cand_tokens.add(_cpriv_pf.private_ref_token(f"{cur_target_ep}/{parsed_card}"))
+                    if cur_origin_card:
+                        cand_tokens.add(_cpriv_pf.private_ref_token(f"{cur_target_ep}/{cur_origin_card}"))
+                    redacted_ok = o_moved_to in cand_tokens
+                if not (direct_prefix_ok or redacted_ok):
+                    break
             if cur_origin_ep == parsed_epic and (parsed_card is None or parsed_card == cur_origin_card):
                 return True, "promoted_from_reciprocal", cur_origin_ep, cur_origin_card
             # Walk further up promoted_from chain if origin itself was promoted
-            next_pf = _split_origin_ref(o_card.opt("promoted_from"))
+            next_pf = _split_origin_ref(str(o_fm.get("promoted_from") or "").strip() or None)
             if next_pf is None:
                 break
+            cur_target_ep = cur_origin_ep
             cur_target_ref = f"{cur_origin_ep}/{cur_origin_card}"
+            cur_target_scope = orig_scope
             cur_origin_ep, cur_origin_card = next_pf
 
     # 3. Explicit caller-provided allowlist (only when card id matches expected or no expected card id)
@@ -1126,7 +1316,7 @@ def _resolve_verified_origin_lineage(
         allowed_set = {str(x).strip() for x in allowed_origin_epics if str(x or "").strip()}
         if parsed_epic in allowed_set and (expected_card_id is None or parsed_card == expected_card_id):
             orig_folder = epic_mod.find_epic_folder(eff_root, parsed_epic) if eff_root is not None else None
-            if _origin_priv_allowed(orig_folder, None):
+            if _origin_priv_allowed(parsed_epic, orig_folder, None):
                 return True, "allowed_origin_epics", parsed_epic, parsed_card
 
     return False, None, None, None

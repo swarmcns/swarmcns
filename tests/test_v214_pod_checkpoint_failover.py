@@ -992,8 +992,16 @@ def test_untrusted_external_participant_pod_failover_quarantine_and_priv06_denia
     # Now attempt failing over a repo_private checkpoint FROM pod-1 ONTO untrusted pod-2 (allowed_scopes=["public"]) -> DENIED!
     carrier_p1 = repo / ".cns-local" / "pod-mirrors" / "pod-1.git"
     cns_pods.pod_checkpoint(repo, "pod-1", carrier_path=carrier_p1, scope_id="repo_private")
-    # Re-activate pod-2 as healthy untrusted target and let pod-1 expire past TTL + 60s
-    cns_multipod.register_pod_heartbeat(repo, pod_id="pod-2", status="healthy", now_ts=t0 + 300.0, carrier_path=carrier_p1)
+    # Re-activate pod-2 via explicit monotonic epoch bump (`2 -> 3`) and let pod-1 expire past TTL + 60s
+    react_p2 = cns_multipod.reactivate_pod_epoch(repo, pod_id="pod-2", carrier_path=carrier_p1)
+    cns_multipod.register_pod_heartbeat(
+        repo,
+        pod_id="pod-2",
+        pod_epoch=int(react_p2["new_pod_epoch"]),
+        status="healthy",
+        now_ts=t0 + 300.0,
+        carrier_path=carrier_p1,
+    )
     denied_priv = cns_pods.pod_recover(
         repo,
         "pod-1",

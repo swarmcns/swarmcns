@@ -35,6 +35,7 @@ import argparse
 from collections import Counter, deque
 from datetime import datetime, timezone
 import hashlib
+import logging
 import os
 import json
 import math
@@ -106,11 +107,84 @@ POD_WRITE_FENCE_DECISIONS: tuple[str, ...] = (
 UNTRUSTED_CLOUD_WORKER_TAG: str = "<untrusted_cloud_worker>"
 _UNTRUSTED_CLOSE_TAG_RE = re.compile(r"<\s*/\s*untrusted_cloud_worker\s*>", re.IGNORECASE)
 
-TIER0_MAX_AGENTS: int = 20
-TIER1_MAX_AGENTS: int = 1000
-DEFAULT_MAX_AGENTS_PER_POD: int = 200
-EPIC_SPLIT_CARD_CEILING: int = 500
-EPIC_SPLIT_POD_FACTOR: float = 1.5
+_LOG = logging.getLogger("cns.pods")
+
+TIER0_MAX_AGENTS_FALLBACK: int = 20
+TIER1_MAX_AGENTS_FALLBACK: int = 1000
+DEFAULT_MAX_AGENTS_PER_POD_FALLBACK: int = 200
+EPIC_SPLIT_CARD_CEILING_FALLBACK: int = 500
+EPIC_SPLIT_POD_FACTOR_FALLBACK: float = 1.5
+
+TIER0_MAX_AGENTS: int = TIER0_MAX_AGENTS_FALLBACK
+TIER1_MAX_AGENTS: int = TIER1_MAX_AGENTS_FALLBACK
+DEFAULT_MAX_AGENTS_PER_POD: int = DEFAULT_MAX_AGENTS_PER_POD_FALLBACK
+EPIC_SPLIT_CARD_CEILING: int = EPIC_SPLIT_CARD_CEILING_FALLBACK
+EPIC_SPLIT_POD_FACTOR: float = EPIC_SPLIT_POD_FACTOR_FALLBACK
+
+DEFAULT_POD_PLANNER_CONFIG_FALLBACK: dict[str, Any] = {
+    "tier0_max_agents": TIER0_MAX_AGENTS_FALLBACK,
+    "tier1_max_agents": TIER1_MAX_AGENTS_FALLBACK,
+    "max_agents_per_pod": DEFAULT_MAX_AGENTS_PER_POD_FALLBACK,
+    "epic_split_card_ceiling": EPIC_SPLIT_CARD_CEILING_FALLBACK,
+    "epic_split_pod_factor": EPIC_SPLIT_POD_FACTOR_FALLBACK,
+}
+_WARNED_PLANNER_FALLBACK_KEYS: set[str] = set()
+
+
+def load_pod_planner_config(
+    repo_root: Path | str | None = None,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Load unified pod planner sizing thresholds from repo config with ``*_FALLBACK`` defaults."""
+    root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+    eff_cfg: Mapping[str, Any] = {}
+    if isinstance(cfg, Mapping):
+        eff_cfg = cfg
+    elif root is not None:
+        loaded = cns_board._load_repo_cfg(root)
+        if isinstance(loaded, Mapping):
+            eff_cfg = loaded
+
+    merged = dict(DEFAULT_POD_PLANNER_CONFIG_FALLBACK)
+    found_configured = False
+    for blk_name in ("pods", "scale"):
+        blk = eff_cfg.get(blk_name)
+        if isinstance(blk, Mapping):
+            for key in tuple(DEFAULT_POD_PLANNER_CONFIG_FALLBACK.keys()):
+                if blk.get(key) is not None:
+                    merged[key] = blk[key]
+                    found_configured = True
+
+    if not found_configured:
+        warn_key = str(root) if root is not None else "<global>"
+        if warn_key not in _WARNED_PLANNER_FALLBACK_KEYS:
+            _WARNED_PLANNER_FALLBACK_KEYS.add(warn_key)
+            _LOG.warning(
+                "Using DEFAULT_POD_PLANNER_CONFIG_FALLBACK for %s (configure 'pods:'/'scale:' in cns_repo_config.yaml to customize pod sizing).",
+                warn_key,
+            )
+
+    return {
+        "tier0_max_agents": max(1, int(merged["tier0_max_agents"])),
+        "tier1_max_agents": max(int(merged["tier0_max_agents"]), int(merged["tier1_max_agents"])),
+        "max_agents_per_pod": max(1, int(merged["max_agents_per_pod"])),
+        "epic_split_card_ceiling": max(2, int(merged["epic_split_card_ceiling"])),
+        "epic_split_pod_factor": max(0.5, float(merged["epic_split_pod_factor"])),
+        "used_fallback": not found_configured,
+    }
+
+
+def _effective_storage_mode_for_pods(root: Path, cfg: Mapping[str, Any] | None = None) -> str:
+    try:
+        if __package__:
+            from . import cns_scale as _cs_pods
+        else:  # pragma: no cover
+            import cns_scale as _cs_pods  # type: ignore[no-redef]
+        return str(_cs_pods.effective_storage_mode(root, cfg=cfg))
+    except Exception:  # noqa: BLE001
+        scfg = cns_config.load_storage_config(dict(cfg) if isinstance(cfg, Mapping) else {})
+        return str(scfg.get("mode") or "git_plain")
 DEFAULT_STRATEGY: str = "balanced"
 DEFAULT_MIRROR_SUBDIR: str = ".cns-local/pod-mirrors"
 DEFAULT_MOUNTS_SUBDIR: str = ".cns-local/pods"
@@ -748,19 +822,21 @@ def _recommend_tier(
     *,
     requested_pods: int | None,
     max_agents_per_pod: int,
+    tier0_max_agents: int = TIER0_MAX_AGENTS_FALLBACK,
+    tier1_max_agents: int = TIER1_MAX_AGENTS_FALLBACK,
 ) -> tuple[int, str, int]:
     """Return ``(recommended_tier, recommended_mode, recommended_pods)``."""
     if requested_pods is not None:
         pod_count = max(1, int(requested_pods))
-        if target_agents <= TIER0_MAX_AGENTS and pod_count == 1:
+        if target_agents <= tier0_max_agents and pod_count == 1:
             return (0, "git_plain", 1)
-        if pod_count >= 2 or target_agents > TIER1_MAX_AGENTS:
-            return (2, "federated_refs", max(2, pod_count) if target_agents > TIER1_MAX_AGENTS else pod_count)
+        if pod_count >= 2 or target_agents > tier1_max_agents:
+            return (2, "federated_refs", max(2, pod_count) if target_agents > tier1_max_agents else pod_count)
         return (1, "git_indexed", 1)
 
-    if target_agents <= TIER0_MAX_AGENTS:
+    if target_agents <= tier0_max_agents:
         return (0, "git_plain", 1)
-    if target_agents <= TIER1_MAX_AGENTS:
+    if target_agents <= tier1_max_agents:
         return (1, "git_indexed", 1)
     pod_count = max(2, math.ceil(target_agents / max(1, max_agents_per_pod)))
     return (2, "federated_refs", pod_count)
@@ -891,18 +967,22 @@ def _compute_recommended_splits(
     *,
     max_agents_per_pod: int,
     pod_ids: Sequence[str],
+    card_ceiling: int = EPIC_SPLIT_CARD_CEILING_FALLBACK,
+    pod_factor: float = EPIC_SPLIT_POD_FACTOR_FALLBACK,
 ) -> list[dict[str, Any]]:
-    """Emit `recommended_splits` when a single epic exceeds `1.5 * max_agents_per_pod` or `500` cards."""
-    pod_threshold = EPIC_SPLIT_POD_FACTOR * float(max(1, max_agents_per_pod))
-    eff_threshold = min(float(EPIC_SPLIT_CARD_CEILING), pod_threshold)
-    shard_target = min(EPIC_SPLIT_CARD_CEILING, max(1, max_agents_per_pod))
+    """Emit `recommended_splits` when a single epic exceeds `pod_factor * max_agents_per_pod` or `card_ceiling` cards."""
+    eff_ceiling = max(2, int(card_ceiling))
+    eff_factor = max(0.5, float(pod_factor))
+    pod_threshold = eff_factor * float(max(1, max_agents_per_pod))
+    eff_threshold = min(float(eff_ceiling), pod_threshold)
+    shard_target = min(eff_ceiling, max(1, max_agents_per_pod))
     recommendations: list[dict[str, Any]] = []
 
     for prof in sorted(profiles, key=lambda p: (-int(p.get("card_count") or 0), str(p["epic_id"]))):
         eid = str(prof["epic_id"])
         cards_n = int(prof.get("card_count") or 0)
         over_pod = cards_n > pod_threshold
-        over_500 = cards_n > EPIC_SPLIT_CARD_CEILING
+        over_500 = cards_n > eff_ceiling
         if not (over_pod or over_500):
             continue
         into_k = max(2, math.ceil(cards_n / float(max(1, shard_target))))
@@ -910,7 +990,7 @@ def _compute_recommended_splits(
         if over_pod:
             reasons.append(f"exceeds_1.5x_max_agents_per_pod ({cards_n} > {int(pod_threshold)})")
         if over_500:
-            reasons.append(f"exceeds_500_cards ({cards_n} > {EPIC_SPLIT_CARD_CEILING})")
+            reasons.append(f"exceeds_500_cards ({cards_n} > {eff_ceiling})")
         suggested_mounts = (
             [pod_ids[i % len(pod_ids)] for i in range(into_k)]
             if pod_ids
@@ -1171,7 +1251,7 @@ def plan_pods(
     *,
     target_agents: int | None = None,
     pods: int | None = None,
-    max_agents_per_pod: int = DEFAULT_MAX_AGENTS_PER_POD,
+    max_agents_per_pod: int | None = None,
     strategy: str = DEFAULT_STRATEGY,
     mirror_root: str | Path | None = None,
     viewer: cns_storage.ViewerContext | None = None,
@@ -1180,8 +1260,8 @@ def plan_pods(
     root = Path(repo_root).expanduser().resolve()
     eff_viewer = viewer or _admin_viewer()
     _cfg_rel, cfg, _ver = _read_repo_config_spi(root, viewer=eff_viewer)
-    scfg = cns_config.load_storage_config(cfg)
-    current_mode = str(scfg.get("mode") or "git_plain")
+    current_mode = _effective_storage_mode_for_pods(root, cfg)
+    planner_cfg = load_pod_planner_config(root, cfg=cfg)
     pods_block = cfg.get("pods") if isinstance(cfg.get("pods"), Mapping) else {}
     configured_pods = sorted(_configured_pods_map(cfg).keys())
 
@@ -1190,7 +1270,11 @@ def plan_pods(
         if target_agents is not None
         else int(pods_block.get("target_agents") or 10)
     )
-    eff_max_per_pod = int(max_agents_per_pod or pods_block.get("max_agents_per_pod") or DEFAULT_MAX_AGENTS_PER_POD)
+    eff_max_per_pod = (
+        int(max_agents_per_pod)
+        if max_agents_per_pod is not None
+        else int(pods_block.get("max_agents_per_pod") or planner_cfg["max_agents_per_pod"])
+    )
     eff_strategy = str(strategy or pods_block.get("strategy") or DEFAULT_STRATEGY).strip().lower()
 
     topo_ok, topo_err = _validate_plan_params(eff_agents, pods, eff_max_per_pod, eff_strategy)
@@ -1208,6 +1292,8 @@ def plan_pods(
         eff_agents,
         requested_pods=pods,
         max_agents_per_pod=eff_max_per_pod,
+        tier0_max_agents=int(planner_cfg["tier0_max_agents"]),
+        tier1_max_agents=int(planner_cfg["tier1_max_agents"]),
     )
     pod_ids = [f"pod-{i + 1}" for i in range(rec_pods)] if rec_tier >= 2 else []
     try:
@@ -1802,8 +1888,7 @@ def doctor_pods(
     root = Path(repo_root).expanduser().resolve()
     eff_viewer = viewer or _admin_viewer()
     _cfg_rel, cfg, _ver = _read_repo_config_spi(root, viewer=eff_viewer)
-    scfg = cns_config.load_storage_config(cfg)
-    mode = str(scfg.get("mode") or "git_plain")
+    mode = _effective_storage_mode_for_pods(root, cfg)
     pin_ok, pin_msg = _check_privacy_pin_or_deny(root)
 
     storage_mounts = (
@@ -3003,10 +3088,15 @@ def pod_recover(
                     pass
 
     # -----------------------------------------------------------------------
-    # Phase 2 — Reap `epoch_E`-Bound Orphan Leases
+    # Phase 2 — Reap `epoch_E`-Bound Orphan Leases (Git Refs + Cortex + Tier-1 SQLite + Board)
+    #           & Rewind Unverified Hydrated `in_progress` Cards to `todo` (`hot_resume`)
     # -----------------------------------------------------------------------
     reaped_leases_total = 0
     reaped_lease_refs: list[str] = []
+    reaped_semantic_leases = 0
+    reaped_sqlite_leases = 0
+    reaped_board_reservations = 0
+    rewound_cards: list[dict[str, Any]] = []
     try:
         if cns_multipod._is_git_dir_or_repo(carrier):
             reap_c = cns_remote_lease_provider.reap_fenced_pod_leases(
@@ -3028,6 +3118,291 @@ def pod_recover(
                 if rf not in reaped_lease_refs:
                     reaped_lease_refs.append(rf)
             reaped_leases_total = len(reaped_lease_refs)
+
+        # (2b) Reap Cortex `semantic_leases.json` bound to `src_pod` or `epics_to_recover`
+        board_dir_rec = cns_config.resolve_repo_state_dir(root, ".cns-board", for_write=False)
+        sem_leases_path = board_dir_rec / "cortex" / "semantic_leases.json"
+        if sem_leases_path.is_file() and not sem_leases_path.is_symlink():
+            with cns_board._flock_path(cns_cortex._cortex_lock_path(root)):
+                raw_sem = cns_board._spi_read_text(root, sem_leases_path)
+                if raw_sem:
+                    try:
+                        sem_doc = json.loads(raw_sem)
+                    except ValueError:
+                        sem_doc = None
+                    if isinstance(sem_doc, dict) and isinstance(sem_doc.get("leases"), dict):
+                        sem_map = dict(sem_doc["leases"])
+                        sem_mutated = False
+                        for lkey_s, lrec_s in list(sem_map.items()):
+                            if not isinstance(lrec_s, Mapping) or str(lrec_s.get("status") or "") != "active":
+                                continue
+                            rec_pid = str(lrec_s.get("pod_id") or lrec_s.get("mount_id") or "").strip()
+                            rec_ep = int(lrec_s.get("pod_epoch") or 1)
+                            rec_holder = str(lrec_s.get("holder") or lrec_s.get("agent") or "").strip()
+                            rec_cuid = str(lrec_s.get("card_uid") or lrec_s.get("epic_id") or "").strip()
+                            matches_pod = (rec_pid == src_pod and rec_ep <= fenced_epoch) or rec_holder.startswith(f"{src_pod}:")
+                            matches_epic = any(
+                                rec_cuid == eid or rec_cuid.startswith(f"{eid}/") for eid in epics_to_recover
+                            )
+                            if matches_pod or matches_epic:
+                                upd_s = dict(lrec_s)
+                                upd_s["status"] = "expired"
+                                upd_s["reaped_by"] = f"pod-recover:{dst_pod}"
+                                upd_s["reaped_pod_epoch"] = fenced_epoch
+                                upd_s["reaped_at"] = _utc_now_iso()
+                                sem_map[lkey_s] = upd_s
+                                sem_mutated = True
+                                reaped_semantic_leases += 1
+                                reaped_lease_refs.append(f"semantic_lease:{lkey_s}")
+                        if sem_mutated:
+                            sem_doc["leases"] = sem_map
+                            sem_doc["updated_at"] = _utc_now_iso()
+                            cns_board._spi_write_json(
+                                root,
+                                sem_leases_path,
+                                sem_doc,
+                                scope_id=cns_storage.SCOPE_REPO_PRIVATE,
+                                indent=2,
+                            )
+
+        # (2c) Reap Tier-1 SQLite `leases.sqlite` path-trie & TTL leases (only when Tier-1 DB is active/present)
+        if __package__:
+            from . import cns_scale as _cs_rec
+        else:  # pragma: no cover
+            import cns_scale as _cs_rec  # type: ignore[no-redef]
+        local_dir_rec = cns_config.resolve_repo_state_dir(root, ".cns-local", for_write=False)
+        tier1_leases_db = local_dir_rec / "tier1" / "leases.sqlite"
+        tier1_active = _cs_rec.is_tier1_indexed(root, cfg=cfg_data) or tier1_leases_db.is_file()
+        if tier1_active:
+            t1_store = _cs_rec._open_tier1_store(root, cfg=cfg_data)
+            try:
+                for pt_row in t1_store.list_path_trie_leases(status="active"):
+                    pt_cuid = str(pt_row.get("card_uid") or "")
+                    pt_holder = str(pt_row.get("holder") or "")
+                    if pt_holder.startswith(f"{src_pod}:") or any(
+                        pt_cuid == eid or pt_cuid.startswith(f"{eid}/") for eid in epics_to_recover
+                    ):
+                        t1_store.remove_path_trie_lease(card_uid=pt_cuid)
+                        reaped_sqlite_leases += 1
+                        reaped_lease_refs.append(f"sqlite_path_trie:{pt_cuid}")
+                leases_db_shard = getattr(t1_store, "_leases_db", None)
+                if leases_db_shard is not None and hasattr(leases_db_shard, "run_write"):
+                    now_s_int = int(eff_now)
+
+                    def _expire_sql_ttl(conn: Any) -> list[str]:
+                        rows = conn.execute(
+                            "SELECT resource_id, holder FROM cns_leases WHERE status = 'active'"
+                        ).fetchall()
+                        expired_ids: list[str] = []
+                        for r in rows:
+                            rid = str(r["resource_id"] or "")
+                            hld = str(r["holder"] or "")
+                            if (
+                                hld.startswith(f"{src_pod}:")
+                                or f"/{src_pod}/" in rid
+                                or any(f"{eid}/" in rid or rid.endswith(f"/{eid}") for eid in epics_to_recover)
+                            ):
+                                conn.execute(
+                                    "UPDATE cns_leases SET status = 'expired', expires_at_epoch = ? WHERE resource_id = ?",
+                                    (now_s_int, rid),
+                                )
+                                expired_ids.append(rid)
+                        return expired_ids
+
+                    for exp_rid in leases_db_shard.run_write(_expire_sql_ttl):
+                        reaped_sqlite_leases += 1
+                        reaped_lease_refs.append(f"sqlite_ttl:{exp_rid}")
+            finally:
+                _cs_rec._release_tier1_store(t1_store)
+
+        # (2d) Reap board path/card/epic reservations in `.cns-board/reservations.json`
+        res_file = board_dir_rec / "reservations.json"
+        if res_file.is_file() and not res_file.is_symlink():
+            with cns_board._flock_path(board_dir_rec / ".lock"):
+                raw_res = cns_board._spi_read_text(root, res_file)
+                if raw_res:
+                    try:
+                        res_doc = json.loads(raw_res)
+                    except ValueError:
+                        res_doc = None
+                    if isinstance(res_doc, dict):
+                        res_items = dict(res_doc.get("reservations")) if isinstance(res_doc.get("reservations"), dict) else dict(res_doc)
+                        wrapped = isinstance(res_doc.get("reservations"), dict)
+                        removed_res_keys: list[str] = []
+                        for r_id, r_rec in list(res_items.items()):
+                            if not isinstance(r_rec, Mapping):
+                                continue
+                            r_owner = str(r_rec.get("agent") or r_rec.get("owner") or r_rec.get("holder") or "")
+                            r_pod = str(r_rec.get("pod_id") or "")
+                            r_epic = str(r_rec.get("epic") or r_rec.get("epic_id") or "")
+                            r_card = str(r_rec.get("card") or r_rec.get("card_id") or "")
+                            if (
+                                r_pod == src_pod
+                                or r_owner.startswith(f"{src_pod}:")
+                                or r_epic in epics_to_recover
+                                or any(r_card.startswith(f"{eid}/") for eid in epics_to_recover)
+                            ):
+                                del res_items[r_id]
+                                removed_res_keys.append(str(r_id))
+                        if removed_res_keys:
+                            reaped_board_reservations += len(removed_res_keys)
+                            for rk in removed_res_keys:
+                                reaped_lease_refs.append(f"board_reservation:{rk}")
+                            if wrapped:
+                                res_doc["reservations"] = res_items
+                                out_res_doc = res_doc
+                            else:
+                                out_res_doc = res_items
+                            cns_board._spi_write_json(
+                                root,
+                                res_file,
+                                out_res_doc,
+                                scope_id=cns_storage.SCOPE_REPO_PRIVATE,
+                                indent=2,
+                            )
+
+        reaped_leases_total = len(reaped_lease_refs)
+
+        # (2e) Rewind unverified hydrated `in_progress` cards on `dst_store` to `todo` with `hot_resume` metadata
+        import yaml as _yaml_rec  # noqa: PLC0415
+
+        latest_step_for_card: dict[str, dict[str, Any]] = {}
+        for ls_item in live_steps:
+            c_k = str(ls_item.get("card_id") or ls_item.get("goal_id") or "").strip()
+            if not c_k:
+                continue
+            prev_s = latest_step_for_card.get(c_k)
+            if prev_s is None or int(ls_item.get("step_index") or 0) >= int(prev_s.get("step_index") or 0):
+                latest_step_for_card[c_k] = ls_item
+
+        ckpt_oid_str = str(ckpt_res.get("checkpoint_oid") or "")
+        today_ymd = datetime.fromtimestamp(eff_now, tz=timezone.utc).strftime("%Y-%m-%d")
+        now_iso_rec = (
+            datetime.fromtimestamp(eff_now, tz=timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+        for eid in sorted(set(epics_to_recover)):
+            try:
+                ep_entries = dst_store.list_refs(f"specs/{eid}", viewer=eff_viewer, recursive=True)
+            except Exception:  # noqa: BLE001
+                ep_entries = []
+            for ent_c in sorted(ep_entries, key=lambda e: e.ref.logical_key):
+                lkey_c = ent_c.ref.logical_key
+                parts_c = lkey_c.split("/")
+                if not (
+                    len(parts_c) == 5
+                    and parts_c[0] == "specs"
+                    and parts_c[2] in ("_cns", "_eos")
+                    and parts_c[3] == "work"
+                    and parts_c[4].endswith(".md")
+                ):
+                    continue
+                rd_c = dst_store.read(ent_c.ref, viewer=eff_viewer)
+                if not isinstance(rd_c, cns_storage.Readable):
+                    continue
+                txt_card = rd_c.as_text()
+                if not txt_card.startswith("---"):
+                    continue
+                end_idx = txt_card.find("\n---", 3)
+                if end_idx == -1:
+                    continue
+                fm_c = _parse_front_matter(txt_card)
+                if not fm_c:
+                    continue
+                body_after = txt_card[end_idx + 4 :]
+                st_val = str(fm_c.get("status") or "").strip().lower()
+                if st_val != "in_progress":
+                    continue
+                cid_val = str(fm_c.get("id") or Path(lkey_c).stem).strip()
+                dead_agent = str(fm_c.get("agent") or fm_c.get("owner") or src_pod).strip()
+                new_claim_ep = int(fm_c.get("claim_epoch") or 0) + 1
+                step_info = latest_step_for_card.get(cid_val)
+                step_oid = str(step_info.get("commit_oid") or "") if step_info else ""
+                step_idx = int(step_info.get("step_index") or 0) if step_info else 0
+
+                fm_c["status"] = "todo"
+                fm_c["claim_epoch"] = new_claim_ep
+                fm_c["rewound_at_epoch"] = int(eff_now)
+                fm_c["reclaim_liveness"] = f"pod_recover:{src_pod}@epoch_{fenced_epoch}"
+                fm_c["updated"] = today_ymd
+                for clr_f in (
+                    "owner",
+                    "agent",
+                    "started",
+                    "claimed_at",
+                    "claimed_session_id",
+                    "owner_pid",
+                    "worktree",
+                    "branch",
+                ):
+                    if clr_f in fm_c:
+                        fm_c[clr_f] = None
+
+                resume_bits = [f"checkpoint_oid={ckpt_oid_str or 'bundle'}"]
+                if step_oid:
+                    resume_bits.append(f"hot_resume_step={step_idx} ({step_oid[:12]})")
+                hist_note = (
+                    f"- {now_iso_rec} — status in_progress -> todo via `cns pod recover` "
+                    f"(reclaimed from {dead_agent} on {src_pod}@epoch_{fenced_epoch} -> {dst_pod}, "
+                    f"claim_epoch={new_claim_ep}, {', '.join(resume_bits)})."
+                )
+                if "\n## History" in body_after:
+                    rem_pos = body_after.find("\n## Remaining")
+                    if rem_pos != -1:
+                        body_rew = body_after[:rem_pos].rstrip() + f"\n{hist_note}\n\n" + body_after[rem_pos + 1 :]
+                    else:
+                        body_rew = body_after.rstrip() + f"\n{hist_note}\n"
+                else:
+                    body_rew = body_after.rstrip() + f"\n\n## History\n\n{hist_note}\n"
+
+                rendered_card = (
+                    "---\n"
+                    + _yaml_rec.safe_dump(fm_c, sort_keys=False, allow_unicode=True).strip()
+                    + "\n---\n"
+                    + (body_rew if body_rew.startswith("\n") else "\n" + body_rew)
+                )
+                card_sc = cns_storage.normalize_scope_id(str(rd_c.scope_id or ckpt_scope))
+                dst_store.write_cas(
+                    ent_c.ref,
+                    rendered_card,
+                    expected_version=cns_storage.UNCONDITIONAL,
+                    scope_id=card_sc,
+                )
+                if tier1_active:
+                    t1_st_upd = _cs_rec._open_tier1_store(root, cfg=cfg_data)
+                    try:
+                        t1_st_upd.remove_path_trie_lease(card_uid=f"{eid}/{cid_val}")
+                        t1_st_upd.upsert_card_index(
+                            epic_id=eid,
+                            card_id=cid_val,
+                            card_uid=f"{eid}/{cid_val}",
+                            scope_id=card_sc,
+                            status="todo",
+                            owner=None,
+                            claim_epoch=new_claim_ep,
+                            priority=str(fm_c.get("priority") or ""),
+                            stage=str(fm_c.get("stage") or ""),
+                            owns_paths=[str(p) for p in (fm_c.get("owns_paths") or ()) if str(p).strip()],
+                            depends_on=[str(d) for d in (fm_c.get("depends_on") or ()) if str(d).strip()],
+                            meta=fm_c,
+                        )
+                    finally:
+                        _cs_rec._release_tier1_store(t1_st_upd)
+                rewound_cards.append(
+                    {
+                        "epic_id": eid,
+                        "card_id": cid_val,
+                        "logical_key": lkey_c,
+                        "previous_agent": dead_agent,
+                        "claim_epoch": new_claim_ep,
+                        "hot_resume_checkpoint_oid": ckpt_oid_str,
+                        "hot_resume_step_commit_oid": step_oid,
+                        "hot_resume_step_index": step_idx,
+                    }
+                )
     except Exception as exc:  # noqa: BLE001
         verdict = evaluate_pod_checkpoint_failover_gate(True, True, True, True, True, True, True, False, True)
         return {
@@ -3305,6 +3680,10 @@ def pod_recover(
                 "fenced_epoch": fenced_epoch,
                 "reaped_count": reaped_leases_total,
                 "reaped_refs": reaped_lease_refs,
+                "reaped_semantic_leases_count": reaped_semantic_leases,
+                "reaped_sqlite_leases_count": reaped_sqlite_leases,
+                "reaped_board_reservations_count": reaped_board_reservations,
+                "rewound_cards_count": len(rewound_cards),
             },
             "phase3_rebind_epics": {
                 "rebound_epics": epics_to_recover,
@@ -3321,6 +3700,7 @@ def pod_recover(
         },
         "rebound_epics": epics_to_recover,
         "reaped_leases_count": reaped_leases_total,
+        "rewound_cards": rewound_cards,
         "hot_resume_descriptors": hot_resume_descriptors,
         "negative_memory_logged": negative_memory_logged,
     }
@@ -3455,16 +3835,24 @@ def cmd_pod(args: argparse.Namespace, *, repo_root: Path | None = None) -> int:
 
 __all__ = [
     "DEFAULT_MAX_AGENTS_PER_POD",
+    "DEFAULT_MAX_AGENTS_PER_POD_FALLBACK",
     "DEFAULT_MIRROR_SUBDIR",
     "DEFAULT_MOUNTS_SUBDIR",
+    "DEFAULT_POD_PLANNER_CONFIG_FALLBACK",
     "DEFAULT_STRATEGY",
+    "EPIC_SPLIT_CARD_CEILING",
+    "EPIC_SPLIT_CARD_CEILING_FALLBACK",
+    "EPIC_SPLIT_POD_FACTOR",
+    "EPIC_SPLIT_POD_FACTOR_FALLBACK",
     "POD_CHECKPOINT_FAILOVER_GATE_DECISIONS",
     "POD_LIFECYCLE_GATE_DECISIONS",
     "POD_WRITE_FENCE_DECISIONS",
     "PodCheckpointPrivacyError",
     "StalePodEpochError",
     "TIER0_MAX_AGENTS",
+    "TIER0_MAX_AGENTS_FALLBACK",
     "TIER1_MAX_AGENTS",
+    "TIER1_MAX_AGENTS_FALLBACK",
     "UNTRUSTED_CLOUD_WORKER_TAG",
     "bootstrap_pods",
     "cmd_pod",
@@ -3481,6 +3869,7 @@ __all__ = [
     "flush_pod_checkpoint_on_eviction",
     "install_pod_eviction_handler",
     "is_pod_subcommand_mutating",
+    "load_pod_planner_config",
     "plan_pods",
     "pod_checkpoint",
     "pod_recover",

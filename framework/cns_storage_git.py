@@ -74,6 +74,8 @@ if __package__:
         _dual_read_meta_key,
         extract_epic_meta_prefix,
         is_relocation_control_key,
+        is_split_control_key,
+        is_split_engine_write_allowed,
         is_valid_scope_id,
         normalize_scope_id,
         parse_obj_ref,
@@ -116,6 +118,8 @@ else:  # pragma: no cover - direct framework/ import path
         _dual_read_meta_key,
         extract_epic_meta_prefix,
         is_relocation_control_key,
+        is_split_control_key,
+        is_split_engine_write_allowed,
         is_valid_scope_id,
         normalize_scope_id,
         parse_obj_ref,
@@ -2116,7 +2120,6 @@ class GitPlainStore:
         mode: int | None = None,
         actor: str = "",
     ) -> WriteResult:
-        del actor
         validated_scope = validate_scope_id(scope_id)
         payload = _encode_content(content)
         if len(payload) > self._caps.max_artifact_bytes:
@@ -2126,7 +2129,7 @@ class GitPlainStore:
 
         with self._mount_mutex():
             eff_ref, target, _legacy = self._resolve_confined(ref, for_write=True)
-            self._assert_prefix_not_relocated_locked(eff_ref.logical_key)
+            self._assert_prefix_not_relocated_locked(eff_ref.logical_key, actor=actor)
             eff_write_scope = _clamp_local_private_override(eff_ref.logical_key, validated_scope)
             existed = target.exists()
             prev_version: str | None = None
@@ -2230,18 +2233,25 @@ class GitPlainStore:
                 local_path=target,
             )
 
-    def _assert_prefix_not_relocated_locked(self, logical_key: str) -> None:
-        """Fail closed when writing to a prefix locked by ``relocated_to.json`` or read-only ``.relocating_to.json``."""
-        if is_relocation_control_key(logical_key):
+    def _assert_prefix_not_relocated_locked(
+        self,
+        logical_key: str,
+        *,
+        actor: str = "",
+        allow_relocated_tombstone: bool = False,
+    ) -> None:
+        """Fail closed when writing to a prefix locked by ``relocated_to.json``, ``.relocating_to.json``, or active ``.splitting_to.json``."""
+        if is_relocation_control_key(logical_key) or is_split_control_key(logical_key):
             return
         extracted = extract_epic_meta_prefix(logical_key)
         if extracted is None:
             return
         epic_prefix, _meta_seg = extracted
         base_dir = (self._repo_root / epic_prefix) if epic_prefix else self._repo_root
+        split_bypass = is_split_engine_write_allowed(self._mount_id, epic_prefix, actor=actor)
         for meta_dir in ("_cns", "_eos"):
             tomb = base_dir / meta_dir / "relocated_to.json"
-            if tomb.is_file() and not tomb.is_symlink():
+            if not allow_relocated_tombstone and tomb.is_file() and not tomb.is_symlink():
                 raise StorageError(
                     f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} has been relocated "
                     f"(tombstone present at {meta_dir}/relocated_to.json); writes must target the authoritative mount."
@@ -2254,11 +2264,12 @@ class GitPlainStore:
                     )
                     raw_m = json.loads(raw_bytes.decode("utf-8"))
                     if isinstance(raw_m, dict) and raw_m.get("read_only") is True:
-                        raise StorageError(
-                            f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} is read-only "
-                            f"(relocating_to={raw_m.get('relocating_to') or raw_m.get('relocated_to')!r}); "
-                            "writes are blocked until cutover completes."
-                        )
+                        if not (allow_relocated_tombstone and raw_m.get("state") == "relocated"):
+                            raise StorageError(
+                                f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} is read-only "
+                                f"(relocating_to={raw_m.get('relocating_to') or raw_m.get('relocated_to')!r}); "
+                                "writes are blocked until cutover completes."
+                            )
                 except StorageError:
                     raise
                 except Exception:  # noqa: BLE001
@@ -2266,6 +2277,31 @@ class GitPlainStore:
                         f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} has an unreadable relocation lock "
                         f"({meta_dir}/.relocating_to.json); failing closed."
                     )
+            if not split_bypass:
+                split_j = base_dir / meta_dir / ".splitting_to.json"
+                if split_j.is_symlink():
+                    raise StorageError(
+                        f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} has a symlinked split journal "
+                        f"({meta_dir}/.splitting_to.json); failing closed."
+                    )
+                if split_j.is_file():
+                    try:
+                        raw_s_bytes, _sst = _read_regular_nofollow(
+                            split_j, max_bytes=65536, ref_uri=f"cns://git_plain/{self._mount_id}/{meta_dir}/.splitting_to.json"
+                        )
+                        raw_s = json.loads(raw_s_bytes.decode("utf-8"))
+                        if isinstance(raw_s, dict) and raw_s.get("read_only") is True:
+                            raise StorageError(
+                                f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} is read-only during active epic split "
+                                f"(.splitting_to.json state={raw_s.get('state')!r}); writes are blocked until split cutover completes."
+                            )
+                    except StorageError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        raise StorageError(
+                            f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} has an unreadable split lock "
+                            f"({meta_dir}/.splitting_to.json); failing closed."
+                        )
 
     def append_record(
         self,
@@ -2440,6 +2476,14 @@ class GitPlainStore:
         with self._mount_mutex():
             eff_src, src_path, _src_legacy = self._resolve_confined(src_ref, for_write=False)
             eff_dst, dst_path, _dst_legacy = self._resolve_confined(dst_ref, for_write=True)
+            is_reloc_archive_move = (
+                updated_content is None
+                and eff_dst.logical_key.startswith(".cns-local/relocated_archive/")
+            )
+            self._assert_prefix_not_relocated_locked(
+                eff_src.logical_key,
+                allow_relocated_tombstone=is_reloc_archive_move,
+            )
             self._assert_prefix_not_relocated_locked(eff_dst.logical_key)
             if src_path == dst_path:
                 raise StorageError(f"Source and destination resolve to the same artifact: {eff_src.uri}")

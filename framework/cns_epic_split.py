@@ -54,7 +54,9 @@ if __package__:
         StorageError,
         StoreRegistry,
         UNCONDITIONAL,
+        VersionConflictError,
         ViewerContext,
+        allow_split_engine_writes,
         is_valid_scope_id,
         validate_mount_id,
         validate_single_authoritative_mount_per_epic,
@@ -90,7 +92,9 @@ else:  # pragma: no cover - direct framework/ import path
         StorageError,
         StoreRegistry,
         UNCONDITIONAL,
+        VersionConflictError,
         ViewerContext,
+        allow_split_engine_writes,
         is_valid_scope_id,
         validate_mount_id,
         validate_single_authoritative_mount_per_epic,
@@ -944,7 +948,14 @@ def split_epic(
 ) -> EpicSplitResult:
     """Safely split `epic_or_stream` into `into` distinct single-mount child epics (`#108`, `#21`)."""
     root = Path(repo_root).expanduser().resolve()
+    viewer_explicit = viewer is not None
     eff_viewer = viewer or _admin_viewer()
+
+    def _display_ref_for_reason(raw_ref: str, *, owner_scope: str, target_scope: str) -> str:
+        if not _scope_leq(target_scope, owner_scope):
+            if not (viewer_explicit and eff_viewer.can_see(target_scope)):
+                return cns_privacy.private_ref_token(raw_ref)
+        return raw_ref
 
     if _allow_destructive_cleanup:
         verdict = evaluate_epic_split_gate(True, True, True, True, True, True, True, True, True, False)
@@ -1340,8 +1351,10 @@ def split_epic(
                     active_blockers.append(f"corrupt_journal:{ckey}")
                     continue
                 jstate = str(jdoc.get("state") or "").strip().lower()
-                if ctrl_name == SPLITTING_JOURNAL_FILENAME and jstate in ("splitting", "quiesced"):
-                    active_blockers.append(f"active_split_journal:{ckey} (state={jstate})")
+                if ctrl_name == SPLITTING_JOURNAL_FILENAME and (
+                    jstate in ("splitting", "quiesced") or bool(jdoc.get("read_only"))
+                ):
+                    active_blockers.append(f"active_split_journal:{ckey} (state={jstate or 'splitting'})")
                 elif ctrl_name == RELOCATING_MARKER_FILENAME and bool(jdoc.get("read_only")):
                     active_blockers.append(f"active_relocation_marker:{ckey} (state={jstate})")
 
@@ -1466,6 +1479,11 @@ def split_epic(
             card_sc = _scope_from_meta(fm_c, default_scope=src_scope)
             if not _scope_leq(card_sc, child_to_scope[child_id]):
                 verdict = evaluate_epic_split_gate(False, True, True, True, True, True, True, True, True, True)
+                disp_child = _display_ref_for_reason(
+                    child_id,
+                    owner_scope=src_scope,
+                    target_scope=child_to_scope[child_id],
+                )
                 return EpicSplitResult(
                     ok=False,
                     decision=verdict,
@@ -1478,7 +1496,7 @@ def split_epic(
                     into=into,
                     lock_order=lock_order_labels,
                     reason=(
-                        f"Card {cid!r} (scope={card_sc!r}) cannot move into less-strict child {child_id!r} "
+                        f"Card {cid!r} (scope={card_sc!r}) cannot move into less-strict child {disp_child!r} "
                         f"(scope={child_to_scope[child_id]!r})."
                     ),
                 )
@@ -1554,9 +1572,14 @@ def split_epic(
                             tgt_ep = moving_card_to_child[local_target]
                             tgt_sc = child_to_scope[tgt_ep]
                             if not _scope_leq(tgt_sc, owner_scope):
+                                disp_dep_tgt = _display_ref_for_reason(
+                                    f"{tgt_ep}/{local_target}",
+                                    owner_scope=owner_scope,
+                                    target_scope=tgt_sc,
+                                )
                                 dag_errors.append(
                                     f"Cross-scope dependency leak: {q_self} (scope={owner_scope}) depends on "
-                                    f"{tgt_ep}/{local_target} (stricter scope={tgt_sc})."
+                                    f"{disp_dep_tgt} (stricter scope={tgt_sc})."
                                 )
                             rew_d = local_target if tgt_ep == owner_epic_id else f"{tgt_ep}/{local_target}"
                             if rew_d != ds:
@@ -1591,9 +1614,14 @@ def split_epic(
                         tgt_ep = moving_card_to_child[cd_local]
                         tgt_sc = child_to_scope[tgt_ep]
                         if not _scope_leq(tgt_sc, owner_scope):
+                            disp_wake_tgt = _display_ref_for_reason(
+                                f"{tgt_ep}/{cd_local}",
+                                owner_scope=owner_scope,
+                                target_scope=tgt_sc,
+                            )
                             dag_errors.append(
                                 f"Cross-scope wake_on.card_done leak: {q_self} (scope={owner_scope}) references "
-                                f"{tgt_ep}/{cd_local} (stricter scope={tgt_sc})."
+                                f"{disp_wake_tgt} (stricter scope={tgt_sc})."
                             )
                         rew_cd = cd_local if tgt_ep == owner_epic_id else f"{tgt_ep}/{cd_local}"
                         if rew_cd != cd_raw:
@@ -1648,7 +1676,14 @@ def split_epic(
 
         cycles = _detect_dag_cycles(dag_edges)
         if cycles:
-            dag_errors.append("Dependency cycle introduced across split cut: " + " -> ".join(cycles[0]))
+            safe_cycle_nodes: list[str] = []
+            for cnode in cycles[0]:
+                node_ep = cnode.split("/", 1)[0] if "/" in cnode else ""
+                node_sc = child_to_scope.get(node_ep, src_scope)
+                safe_cycle_nodes.append(
+                    _display_ref_for_reason(cnode, owner_scope=src_scope, target_scope=node_sc)
+                )
+            dag_errors.append("Dependency cycle introduced across split cut: " + " -> ".join(safe_cycle_nodes))
 
         # Build `split_children` barrier for `E_src` (Invariant 6 + Invariant 7 PRIV-06 redaction).
         split_children_barrier: list[str] = []
@@ -1721,12 +1756,22 @@ def split_epic(
                 )
                 rendered_stub = _dump_markdown_with_front_matter(stub_fm, stub_body)
                 if narrowed and child_id in rendered_stub:
-                    priv06_leaks.append(f"Stub {src_epic_id}/{cid} leaked stricter child ID {child_id!r}")
+                    disp_leak_child = _display_ref_for_reason(
+                        child_id,
+                        owner_scope=src_scope,
+                        target_scope=child_to_scope[child_id],
+                    )
+                    priv06_leaks.append(f"Stub {src_epic_id}/{cid} leaked stricter child ID {disp_leak_child!r}")
                 source_stubs[cid] = (stub_fm, stub_body, rendered_stub)
 
         for child_id, b_tok in zip(child_ids, split_children_barrier):
             if child_narrowed[child_id] and child_id in b_tok:
-                priv06_leaks.append(f"split_children barrier on {src_epic_id!r} leaked stricter child ID {child_id!r}")
+                disp_bar_child = _display_ref_for_reason(
+                    child_id,
+                    owner_scope=src_scope,
+                    target_scope=child_to_scope[child_id],
+                )
+                priv06_leaks.append(f"split_children barrier on {src_epic_id!r} leaked stricter child ID {disp_bar_child!r}")
 
         if priv06_leaks:
             verdict = evaluate_epic_split_gate(True, True, True, True, True, True, False, True, True, True)
@@ -2121,20 +2166,17 @@ def split_epic(
         # ------------------------------------------------------------------
         # Phase 3: TOMBSTONES_BEFORE_CAS — Write `status: moved` stubs + `split_children` barrier on `E_src`
         # ------------------------------------------------------------------
-        for cid, (_stub_fm, _stub_body, rendered_stub) in sorted(source_stubs.items()):
-            ckey = all_cards_key[cid]
-            cref = ObjRef(backend=src_caps.backend_id, mount=src_mount, logical_key=ckey)
-            src_store.write_cas(cref, rendered_stub, expected_version=UNCONDITIONAL, scope_id=src_scope)
-
-        for cid, (st_fm_rew, st_body_rew) in sorted(rewritten_staying_cards.items()):
-            ckey = all_cards_key[cid]
-            cref = ObjRef(backend=src_caps.backend_id, mount=src_mount, logical_key=ckey)
-            src_store.write_cas(
-                cref,
-                _dump_markdown_with_front_matter(st_fm_rew, st_body_rew),
-                expected_version=UNCONDITIONAL,
-                scope_id=src_scope,
-            )
+        target_ep_md_key = src_epic_md_key or f"{src_meta_rel}/EPIC.md"
+        pre_phase3_card_texts: dict[str, str] = {
+            all_cards_key[cid]: payloads[all_cards_key[cid]].decode("utf-8", errors="replace")
+            for cid in (set(source_stubs) | set(rewritten_staying_cards))
+            if all_cards_key.get(cid) in payloads
+        }
+        pre_phase3_epic_md_text: str | None = (
+            payloads[target_ep_md_key].decode("utf-8", errors="replace")
+            if target_ep_md_key in payloads
+            else None
+        )
 
         updated_src_ep_fm = dict(src_epic_fm)
         updated_src_ep_fm.setdefault("id", src_epic_id)
@@ -2153,13 +2195,37 @@ def split_epic(
             if b_tok not in existing_sc:
                 existing_sc.append(b_tok)
         updated_src_ep_fm["split_children"] = existing_sc
-        target_ep_md_key = src_epic_md_key or f"{src_meta_rel}/EPIC.md"
-        src_store.write_cas(
-            ObjRef(backend=src_caps.backend_id, mount=src_mount, logical_key=target_ep_md_key),
-            _dump_markdown_with_front_matter(updated_src_ep_fm, src_epic_body),
-            expected_version=UNCONDITIONAL,
-            scope_id=src_scope,
-        )
+
+        with allow_split_engine_writes(src_mount, src_prefix):
+            for cid, (_stub_fm, _stub_body, rendered_stub) in sorted(source_stubs.items()):
+                ckey = all_cards_key[cid]
+                cref = ObjRef(backend=src_caps.backend_id, mount=src_mount, logical_key=ckey)
+                src_store.write_cas(
+                    cref,
+                    rendered_stub,
+                    expected_version=UNCONDITIONAL,
+                    scope_id=src_scope,
+                    actor="cns_epic_split",
+                )
+
+            for cid, (st_fm_rew, st_body_rew) in sorted(rewritten_staying_cards.items()):
+                ckey = all_cards_key[cid]
+                cref = ObjRef(backend=src_caps.backend_id, mount=src_mount, logical_key=ckey)
+                src_store.write_cas(
+                    cref,
+                    _dump_markdown_with_front_matter(st_fm_rew, st_body_rew),
+                    expected_version=UNCONDITIONAL,
+                    scope_id=src_scope,
+                    actor="cns_epic_split",
+                )
+
+            src_store.write_cas(
+                ObjRef(backend=src_caps.backend_id, mount=src_mount, logical_key=target_ep_md_key),
+                _dump_markdown_with_front_matter(updated_src_ep_fm, src_epic_body),
+                expected_version=UNCONDITIONAL,
+                scope_id=src_scope,
+                actor="cns_epic_split",
+            )
         phases_completed.append("TOMBSTONES_BEFORE_CAS")
 
         # ------------------------------------------------------------------
@@ -2176,25 +2242,101 @@ def split_epic(
         if any(tm != DEFAULT_MOUNT for _c, tm, _b in child_mount_triples):
             import yaml  # noqa: PLC0415
 
-            updated_cfg = _update_config_for_split_children(cfg_data, child_mount_triples)
-            cfg_ref = ObjRef(
-                backend=default_store.capabilities().backend_id,
-                mount=DEFAULT_MOUNT,
-                logical_key=cfg_rel,
-            )
-            cfg_yaml = yaml.safe_dump(updated_cfg, sort_keys=False, allow_unicode=True)
-            exp_cfg_ver: Any = cfg_ver if cfg_ver else UNCONDITIONAL
-            default_store.write_cas(
-                cfg_ref,
-                cfg_yaml,
-                expected_version=exp_cfg_ver,
-                scope_id=SCOPE_PUBLIC,
-            )
-            if __package__:
-                from . import cns_storage as _cs_mod
-            else:  # pragma: no cover
-                import cns_storage as _cs_mod  # type: ignore[no-redef]
-            _cs_mod.clear_lazy_storage_config_cache()
+            try:
+                updated_cfg = _update_config_for_split_children(cfg_data, child_mount_triples)
+                cfg_ref = ObjRef(
+                    backend=default_store.capabilities().backend_id,
+                    mount=DEFAULT_MOUNT,
+                    logical_key=cfg_rel,
+                )
+                cfg_yaml = yaml.safe_dump(updated_cfg, sort_keys=False, allow_unicode=True)
+                exp_cfg_ver: Any = cfg_ver if cfg_ver else UNCONDITIONAL
+                default_store.write_cas(
+                    cfg_ref,
+                    cfg_yaml,
+                    expected_version=exp_cfg_ver,
+                    scope_id=SCOPE_PUBLIC,
+                )
+                if __package__:
+                    from . import cns_storage as _cs_mod
+                else:  # pragma: no cover
+                    import cns_storage as _cs_mod  # type: ignore[no-redef]
+                _cs_mod.clear_lazy_storage_config_cache()
+            except (VersionConflictError, StorageError) as exc:
+                with allow_split_engine_writes(src_mount, src_prefix):
+                    for ckey, orig_text in sorted(pre_phase3_card_texts.items()):
+                        src_store.write_cas(
+                            ObjRef(backend=src_caps.backend_id, mount=src_mount, logical_key=ckey),
+                            orig_text,
+                            expected_version=UNCONDITIONAL,
+                            scope_id=src_scope,
+                            actor="cns_epic_split",
+                        )
+                    if pre_phase3_epic_md_text is not None:
+                        src_store.write_cas(
+                            ObjRef(backend=src_caps.backend_id, mount=src_mount, logical_key=target_ep_md_key),
+                            pre_phase3_epic_md_text,
+                            expected_version=UNCONDITIONAL,
+                            scope_id=src_scope,
+                            actor="cns_epic_split",
+                        )
+                    else:
+                        rollback_ep_fm = dict(updated_src_ep_fm)
+                        rollback_ep_fm["split_children"] = [
+                            str(x).strip()
+                            for x in (src_epic_fm.get("split_children") or [])
+                            if str(x).strip()
+                        ]
+                        src_store.write_cas(
+                            ObjRef(backend=src_caps.backend_id, mount=src_mount, logical_key=target_ep_md_key),
+                            _dump_markdown_with_front_matter(rollback_ep_fm, src_epic_body),
+                            expected_version=UNCONDITIONAL,
+                            scope_id=src_scope,
+                            actor="cns_epic_split",
+                        )
+                src_store.write_cas(
+                    journal_ref,
+                    json.dumps(
+                        {
+                            "schema": "cns.splitting_to.v1",
+                            "state": "aborted_config_cas_conflict",
+                            "read_only": False,
+                            "source_epic": src_epic_id,
+                            "source_mount": src_mount,
+                            "into": into,
+                            "children": journal_children_public_safe,
+                            "started_at": journal_started_at,
+                            "aborted_at": _utc_now_iso(),
+                            "reason": "Rolled back Phase 3 source tombstones after Phase 4 config CAS failure.",
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n",
+                    expected_version=UNCONDITIONAL,
+                    scope_id=src_scope,
+                    actor="cns_epic_split",
+                )
+                verdict = evaluate_epic_split_gate(True, True, True, True, True, True, True, True, False, True)
+                return EpicSplitResult(
+                    ok=False,
+                    decision=verdict,
+                    dry_run=False,
+                    applied=False,
+                    source_epic_id=src_epic_id,
+                    source_prefix=src_prefix,
+                    source_mount=src_mount,
+                    source_scope=src_scope,
+                    into=into,
+                    lock_order=lock_order_labels,
+                    phases_completed=tuple(p for p in phases_completed if p != "TOMBSTONES_BEFORE_CAS"),
+                    journal_ref=journal_ref.uri,
+                    config_path=cfg_rel,
+                    reason=(
+                        f"Config CAS conflict during ATOMIC_CONFIG_CAS ({exc}); "
+                        "rolled back Phase 3 tombstones and cleared read_only split lock."
+                    ),
+                )
         phases_completed.append("ATOMIC_CONFIG_CAS")
 
         # Finalize `.splitting_to.json` journal to `committed` (`read_only: False`).

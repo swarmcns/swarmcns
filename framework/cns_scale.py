@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 from typing import Any, Mapping, Sequence
 
@@ -421,13 +422,39 @@ def _filter_non_content_metadata(
     return _cns_storage.filter_projection_record_metadata(dict(record or {}), eff_allow)
 
 
+_IN_MEMORY_TIER1_POOL: dict[tuple[str, str], Any] = {}
+_IN_MEMORY_TIER1_LOCK = threading.Lock()
+_IN_MEMORY_TIER1_POOL_MAX = 32
+
+
+def clear_in_memory_tier1_pool(repo_root: Path | str | None = None) -> None:
+    """Close and evict pooled ``:memory:`` Tier-1 stores (for ``allow_plaintext_disk_index=False`` repos)."""
+    target_real = os.path.realpath(os.path.expanduser(os.fspath(repo_root))) if repo_root is not None else None
+    to_close: list[Any] = []
+    with _IN_MEMORY_TIER1_LOCK:
+        for key in list(_IN_MEMORY_TIER1_POOL.keys()):
+            if target_real is None or key[0] == target_real:
+                to_close.append(_IN_MEMORY_TIER1_POOL.pop(key))
+    for st in to_close:
+        try:
+            st.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _release_tier1_store(store: Any) -> None:
+    """Release a Tier-1 store handle without destroying pooled ``:memory:`` indices."""
+    if not bool(getattr(store, "_pooled_in_memory", False)):
+        store.close()
+
+
 def _open_tier1_store(
     repo_root: Path,
     *,
     cfg: Mapping[str, Any] | None = None,
     mount_id: str | None = None,
 ) -> Any:
-    """Lazily open the Tier-1 3-DB WAL ``SqliteLocalStore`` under ``.cns-local/tier1/``."""
+    """Lazily open the Tier-1 3-DB WAL ``SqliteLocalStore`` under ``.cns-local/tier1/`` (or pooled ``:memory:``)."""
     if __package__:
         from . import cns_storage_sqlite
     else:  # pragma: no cover - direct framework/ import path
@@ -435,16 +462,47 @@ def _open_tier1_store(
 
     eff = _effective_cfg(repo_root, cfg)
     scfg = cns_config.load_storage_config(eff)
-    allow_plain, _meta_allowlist = _projection_policy_from_cfg(eff, mount_id=mount_id or TIER1_MOUNT_ID)
+    eff_mid = mount_id or TIER1_MOUNT_ID
+    allow_plain, _meta_allowlist = _projection_policy_from_cfg(eff, mount_id=eff_mid)
     in_memory = not allow_plain
-    db_dir = None if in_memory else _tier1_db_dir(repo_root)
+    if in_memory:
+        pool_key = (os.path.realpath(os.path.expanduser(os.fspath(repo_root))), str(eff_mid))
+        with _IN_MEMORY_TIER1_LOCK:
+            existing = _IN_MEMORY_TIER1_POOL.get(pool_key)
+            if existing is not None:
+                return existing
+            if len(_IN_MEMORY_TIER1_POOL) >= _IN_MEMORY_TIER1_POOL_MAX:
+                oldest_key, oldest_st = next(iter(_IN_MEMORY_TIER1_POOL.items()))
+                del _IN_MEMORY_TIER1_POOL[oldest_key]
+                try:
+                    oldest_st.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            mem_store = cns_storage_sqlite.SqliteLocalStore(
+                mount_id=TIER1_MOUNT_ID,
+                repo_root=repo_root,
+                db_dir=None,
+                default_scope="repo_private",
+                allow_plaintext_disk_index=False,
+                in_memory=True,
+                max_retry_attempts=int(scfg.get("sqlite_max_retry_attempts", 4)),
+                retry_min_s=float(scfg.get("sqlite_retry_min_ms", 25)) / 1000.0,
+                retry_max_s=float(scfg.get("sqlite_retry_max_ms", 150)) / 1000.0,
+                busy_timeout_ms=int(scfg.get("sqlite_busy_timeout_ms", 5000)),
+                fsync_mode=str(scfg.get("fsync_mode", "strict")),
+            )
+            setattr(mem_store, "_pooled_in_memory", True)
+            _IN_MEMORY_TIER1_POOL[pool_key] = mem_store
+            return mem_store
+
+    db_dir = _tier1_db_dir(repo_root)
     return cns_storage_sqlite.SqliteLocalStore(
         mount_id=TIER1_MOUNT_ID,
         repo_root=repo_root,
         db_dir=db_dir,
         default_scope="repo_private",
         allow_plaintext_disk_index=allow_plain,
-        in_memory=in_memory,
+        in_memory=False,
         max_retry_attempts=int(scfg.get("sqlite_max_retry_attempts", 4)),
         retry_min_s=float(scfg.get("sqlite_retry_min_ms", 25)) / 1000.0,
         retry_max_s=float(scfg.get("sqlite_retry_max_ms", 150)) / 1000.0,
@@ -742,13 +800,99 @@ def _parse_iso_epoch(raw: Any) -> int:
 
 
 def _count_active_worktrees(repo_root: Path) -> int:
+    """Count active linked worktrees via ``.git/worktrees``, ``worktree_lineage.json``, and ``.cns-worktrees`` (O(W), 0 subprocesses)."""
+    root_real = os.path.realpath(os.path.expanduser(os.fspath(repo_root)))
+    active_paths: set[str] = set()
+    seen_git_wt_names: set[str] = set()
+    extra_git_wt_entries: set[str] = set()
+
+    def _record_dir(cand: Path) -> None:
+        try:
+            if not cand.is_dir():
+                return
+            creal = os.path.realpath(os.fspath(cand))
+        except OSError:
+            return
+        if creal != root_real:
+            active_paths.add(creal)
+            seen_git_wt_names.add(cand.name)
+            seen_git_wt_names.add(Path(creal).name)
+
+    # 1. In-repo .cns-worktrees/* directories
     wt_root = repo_root / ".cns-worktrees"
-    if not wt_root.is_dir():
-        return 0
-    try:
-        return sum(1 for p in wt_root.iterdir() if p.is_dir())
-    except OSError:
-        return 0
+    if wt_root.is_dir():
+        try:
+            for p in wt_root.iterdir():
+                _record_dir(p)
+        except OSError:
+            pass
+
+    # 2. Sibling/managed worktrees recorded in .cns-local/worktree_lineage.json (or .eos-local/)
+    local_dir = cns_config.resolve_repo_state_dir(repo_root, ".cns-local", for_write=False)
+    lineage_file = local_dir / "worktree_lineage.json"
+    if lineage_file.is_file() and not lineage_file.is_symlink():
+        raw_lin = _spi_read_text(repo_root, lineage_file)
+        if raw_lin:
+            try:
+                lin_doc = json.loads(raw_lin)
+                wt_map = lin_doc.get("worktrees") if isinstance(lin_doc, Mapping) else None
+                if isinstance(wt_map, Mapping):
+                    for raw_key, rec in wt_map.items():
+                        p_str = ""
+                        if isinstance(rec, Mapping) and rec.get("path"):
+                            p_str = str(rec["path"]).strip()
+                        elif isinstance(raw_key, str):
+                            p_str = raw_key.strip()
+                        if p_str:
+                            _record_dir(Path(p_str))
+            except (ValueError, TypeError):
+                pass
+
+    # 3. Linked Git worktrees registered under <git_common_dir>/worktrees/*
+    dot_git = repo_root / ".git"
+    git_common_dir: Path | None = None
+    if dot_git.is_dir() and not dot_git.is_symlink():
+        git_common_dir = dot_git
+    elif dot_git.is_file() and not dot_git.is_symlink():
+        raw_git_ptr = _spi_read_text(repo_root, dot_git) or ""
+        for ln in raw_git_ptr.splitlines():
+            if ln.lower().startswith("gitdir:"):
+                raw_gd = ln.split(":", 1)[1].strip()
+                gd_path = Path(raw_gd) if Path(raw_gd).is_absolute() else (repo_root / raw_gd)
+                try:
+                    gd_res = gd_path.resolve()
+                except OSError:
+                    gd_res = None
+                if gd_res is not None:
+                    if gd_res.parent.name == "worktrees":
+                        git_common_dir = gd_res.parent.parent
+                    else:
+                        git_common_dir = gd_res
+                break
+
+    if git_common_dir is not None:
+        git_wt_dir = git_common_dir / "worktrees"
+        if git_wt_dir.is_dir() and not git_wt_dir.is_symlink():
+            try:
+                for entry in git_wt_dir.iterdir():
+                    if not entry.is_dir() or entry.is_symlink():
+                        continue
+                    if not (entry / "gitdir").is_file():
+                        continue
+                    if entry.name in seen_git_wt_names:
+                        continue
+                    matched_disk = False
+                    for sib_cand in (repo_root.parent / entry.name, wt_root / entry.name):
+                        if sib_cand.is_dir():
+                            _record_dir(sib_cand)
+                            matched_disk = True
+                            break
+                    if not matched_disk:
+                        extra_git_wt_entries.add(entry.name)
+            except OSError:
+                pass
+
+    return len(active_paths) + len(extra_git_wt_entries)
 
 
 def rebuild_index(
@@ -1079,7 +1223,7 @@ def rebuild_index(
             except (OSError, json.JSONDecodeError):
                 pass
     finally:
-        store.close()
+        _release_tier1_store(store)
 
     proj_results: list[dict[str, Any]] = []
     if ext_mod is not None and proj_records_by_scope is not None:
@@ -1161,6 +1305,7 @@ def export_plain(
 
     reverted_cfg: str | None = None
     if revert_mode:
+        clear_in_memory_tier1_pool(root)
         reverted_cfg = str(_update_repo_config_storage(root, mode="git_plain"))
         if _scale_runtime_path(root, for_write=False).is_file():
             rt_state = load_scale_runtime_state(root)
@@ -1280,7 +1425,7 @@ def index_card_transition(
         elif status != "in_progress":
             store.remove_path_trie_lease(card_uid=card_uid)
     finally:
-        store.close()
+        _release_tier1_store(store)
 
     proj_rec: dict[str, Any] = {
         "epic_id": epic_id,
@@ -1357,7 +1502,7 @@ def scale_status(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None)
             try:
                 counts = store.tier1_counts()
             finally:
-                store.close()
+                _release_tier1_store(store)
         except Exception:  # noqa: BLE001
             counts = {}
 
@@ -1756,6 +1901,7 @@ def auto_scale_tick(
                     reasons = [f"below_0.4x_for_{dwell_elapsed:.0f}s_and_0_active_leases"]
                     state["below_demote_since_ts"] = None
                     state["tier0_agents_high_ticks"] = 0
+                    clear_in_memory_tier1_pool(root)
                     exp_res = export_plain(root, revert_mode=False)
                     side_effects["export_plain"] = {
                         "rendered_epics": list(exp_res.get("rendered_epics") or []),

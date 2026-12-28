@@ -45,6 +45,7 @@ if __package__:
     from . import cns_config
     from .cns_storage import (
         ArtifactEntry,
+        ArtifactNotFoundError,
         ArtifactStoreProvider,
         DEFAULT_BACKEND,
         DEFAULT_MOUNT,
@@ -78,6 +79,7 @@ else:  # pragma: no cover - direct framework/ import path
     import cns_config  # type: ignore[no-redef]
     from cns_storage import (  # type: ignore[no-redef]
         ArtifactEntry,
+        ArtifactNotFoundError,
         ArtifactStoreProvider,
         DEFAULT_BACKEND,
         DEFAULT_MOUNT,
@@ -837,6 +839,31 @@ def relocate_mount(
             source_backend=src_caps.backend_id,
             source_mount=src_mount,
         )
+        for mdir in ("_cns", "_eos"):
+            split_key = f"{prefix}/{mdir}/.splitting_to.json" if prefix else f"{mdir}/.splitting_to.json"
+            split_ref = ObjRef(backend=src_caps.backend_id, mount=src_mount, logical_key=split_key)
+            try:
+                split_res = src_store.read(split_ref, viewer=eff_viewer)
+            except ArtifactNotFoundError:
+                continue
+            except Exception:  # noqa: BLE001
+                active_leases.append(f"corrupt_split_journal:{split_key}")
+                continue
+            if not isinstance(split_res, Readable):
+                active_leases.append(f"locked_split_journal:{split_key}")
+                continue
+            try:
+                split_doc = json.loads(split_res.as_text())
+            except Exception:  # noqa: BLE001
+                active_leases.append(f"corrupt_split_journal:{split_key}")
+                continue
+            if isinstance(split_doc, Mapping):
+                s_state = str(split_doc.get("state") or "").strip().lower()
+                if split_doc.get("read_only") is True or s_state in ("splitting", "quiesced"):
+                    active_leases.append(f"split_journal:{split_key} (state={s_state or 'splitting'})")
+            else:
+                active_leases.append(f"corrupt_split_journal:{split_key}")
+        active_leases = sorted(set(active_leases))
         if active_leases:
             verdict = evaluate_mount_relocation_gate(True, True, True, False, False, False, False, True)
             return RelocationResult(
@@ -850,7 +877,7 @@ def relocate_mount(
                 target_mount=tgt_mount,
                 target_backend=tgt_caps.backend_id,
                 active_leases=tuple(active_leases),
-                reason=f"Source mount {src_mount!r} has {len(active_leases)} active claim(s)/lease(s); release or revoke before relocating.",
+                reason=f"Source mount {src_mount!r} has {len(active_leases)} active claim(s)/lease(s)/split journal(s); release or complete before relocating.",
             )
 
         if not dry_run:

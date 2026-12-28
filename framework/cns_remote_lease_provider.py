@@ -1437,21 +1437,81 @@ class HttpLeaseProvider:
         holder: str,
         fencing_token: int,
         claim_epoch: int | None = None,
+        pod_id: str | None = None,
+        pod_epoch: int | None = None,
     ) -> cns_storage_leases.FenceVerdict:
+        def _deny_stale_epoch(
+            exc: StalePodEpochError,
+            rec_obj: cns_storage_leases.LeaseRecord | None = None,
+            cur_tok: int | None = None,
+        ) -> cns_storage_leases.FenceVerdict:
+            return cns_storage_leases.FenceVerdict(
+                allowed=False,
+                code="deny_stale_pod_epoch",
+                reason=str(exc),
+                resource=resource,
+                holder=holder,
+                fencing_token=int(fencing_token),
+                current_token=(rec_obj.fencing_token if rec_obj is not None else cur_tok),
+                claim_epoch=claim_epoch,
+                lease=rec_obj,
+            )
+
+        def _assert_stored_lease_epoch(rec_map: Mapping[str, Any] | None) -> None:
+            if not isinstance(rec_map, Mapping):
+                return
+            rec_pod = str(rec_map.get("pod_id") or "").strip() or None
+            rec_pod_ep = rec_map.get("pod_epoch")
+            if (
+                rec_pod is not None
+                and isinstance(rec_pod_ep, int)
+                and not isinstance(rec_pod_ep, bool)
+                and (self._carrier_path is not None or self._repo_root is not None)
+            ):
+                cns_multipod.assert_pod_epoch_current(
+                    rec_pod,
+                    int(rec_pod_ep),
+                    carrier_path=self._carrier_path,
+                    repo_root=self._repo_root,
+                    surface="http_lease_fence_check:stored_epoch",
+                )
+
+        try:
+            eff_pod, eff_pod_ep = self._verify_writer_pod_epoch(
+                pod_id=pod_id,
+                pod_epoch=pod_epoch,
+                holder=holder,
+                surface="http_lease_fence_check",
+            )
+        except StalePodEpochError as exc:
+            return _deny_stale_epoch(exc)
+
         # Prefer server-authoritative /v1/leases/fence or server_now_epoch from /v1/leases/inspect.
+        req_payload: dict[str, Any] = {
+            "resource_uri": resource.uri,
+            "holder": str(holder or "").strip(),
+            "fencing_token": int(fencing_token),
+            "claim_epoch": claim_epoch,
+        }
+        if eff_pod is not None:
+            req_payload["pod_id"] = eff_pod
+        if eff_pod_ep is not None:
+            req_payload["pod_epoch"] = eff_pod_ep
+
         status, body = self._request(
             "POST",
             "v1/leases/fence",
-            {
-                "resource_uri": resource.uri,
-                "holder": str(holder or "").strip(),
-                "fencing_token": int(fencing_token),
-                "claim_epoch": claim_epoch,
-            },
+            req_payload,
+            pod_id=eff_pod,
+            pod_epoch=eff_pod_ep,
         )
         if status == 200 and isinstance(body, Mapping):
             rec_data = body.get("lease") if isinstance(body.get("lease"), Mapping) else None
             rec = _record_from_payload(resource, rec_data) if rec_data and rec_data.get("holder") else None
+            try:
+                _assert_stored_lease_epoch(rec_data)
+            except StalePodEpochError as exc:
+                return _deny_stale_epoch(exc, rec, body.get("current_token"))
             if isinstance(body.get("allowed"), bool):
                 return cns_storage_leases.FenceVerdict(
                     allowed=bool(body["allowed"]),
@@ -1475,10 +1535,19 @@ class HttpLeaseProvider:
                     now_epoch=server_now,
                 )
         elif status not in (404, 405, 501):
-            self._handle_error(status, body, "fence")
+            try:
+                self._handle_error(status, body, "fence")
+            except StalePodEpochError as exc:
+                return _deny_stale_epoch(exc)
 
         q = urllib.parse.urlencode({"resource_uri": resource.uri})
-        istatus, ibody = self._request("GET", f"v1/leases/inspect?{q}", None)
+        istatus, ibody = self._request(
+            "GET",
+            f"v1/leases/inspect?{q}",
+            None,
+            pod_id=eff_pod,
+            pod_epoch=eff_pod_ep,
+        )
         if istatus == 404 or (isinstance(ibody, Mapping) and ibody.get("exists") is False):
             return _evaluate_fence(
                 resource,
@@ -1489,13 +1558,20 @@ class HttpLeaseProvider:
                 now_epoch=_extract_server_now_epoch(ibody if isinstance(ibody, Mapping) else None),
             )
         if istatus != 200:
-            self._handle_error(istatus, ibody, "inspect")
+            try:
+                self._handle_error(istatus, ibody, "inspect")
+            except StalePodEpochError as exc:
+                return _deny_stale_epoch(exc)
         rec_data = ibody.get("lease") if isinstance(ibody.get("lease"), Mapping) else ibody
         rec = (
             _record_from_payload(resource, rec_data)
             if isinstance(rec_data, Mapping) and rec_data.get("holder")
             else None
         )
+        try:
+            _assert_stored_lease_epoch(rec_data if isinstance(rec_data, Mapping) else None)
+        except StalePodEpochError as exc:
+            return _deny_stale_epoch(exc, rec)
         server_now = _extract_server_now_epoch(ibody, rec_data if isinstance(rec_data, Mapping) else None)
         return _evaluate_fence(
             resource,

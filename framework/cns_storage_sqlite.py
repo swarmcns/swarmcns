@@ -83,6 +83,8 @@ if __package__:
         _check_confined_lexical_path,
         extract_epic_meta_prefix,
         is_relocation_control_key,
+        is_split_control_key,
+        is_split_engine_write_allowed,
         validate_backend_id,
         validate_mount_id,
         validate_purge_trashed_only,
@@ -140,6 +142,8 @@ else:  # pragma: no cover - direct framework/ import path
         _check_confined_lexical_path,
         extract_epic_meta_prefix,
         is_relocation_control_key,
+        is_split_control_key,
+        is_split_engine_write_allowed,
         validate_backend_id,
         validate_mount_id,
         validate_purge_trashed_only,
@@ -1726,9 +1730,16 @@ class SqliteLocalStore:
             )
         return entries
 
-    def _assert_prefix_not_relocated_tx(self, conn: sqlite3.Connection, logical_key: str) -> None:
-        """Fail closed inside a SQLite write transaction when a prefix is tombstoned or read-only relocating."""
-        if is_relocation_control_key(logical_key):
+    def _assert_prefix_not_relocated_tx(
+        self,
+        conn: sqlite3.Connection,
+        logical_key: str,
+        *,
+        actor: str = "",
+        allow_relocated_tombstone: bool = False,
+    ) -> None:
+        """Fail closed inside a SQLite write transaction when a prefix is tombstoned, relocating, or actively splitting."""
+        if is_relocation_control_key(logical_key) or is_split_control_key(logical_key):
             return
         extracted = extract_epic_meta_prefix(logical_key)
         if extracted is None:
@@ -1744,7 +1755,7 @@ class SqliteLocalStore:
             """,
             (self._mount_id, tomb_keys[0], tomb_keys[1]),
         ).fetchone()
-        if tomb_row is not None:
+        if not allow_relocated_tombstone and tomb_row is not None:
             raise StorageError(
                 f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} has been relocated "
                 f"(tombstone present at {tomb_row['logical_key']}); writes must target the authoritative mount."
@@ -1762,17 +1773,42 @@ class SqliteLocalStore:
             try:
                 raw_m = json.loads(bytes(reloc_row["content"]).decode("utf-8"))
                 if isinstance(raw_m, dict) and raw_m.get("read_only") is True:
-                    raise StorageError(
-                        f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} is read-only "
-                        f"(relocating_to={raw_m.get('relocating_to') or raw_m.get('relocated_to')!r}); "
-                        "writes are blocked."
-                    )
+                    if not (allow_relocated_tombstone and raw_m.get("state") == "relocated"):
+                        raise StorageError(
+                            f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} is read-only "
+                            f"(relocating_to={raw_m.get('relocating_to') or raw_m.get('relocated_to')!r}); "
+                            "writes are blocked."
+                        )
             except StorageError:
                 raise
             except Exception:  # noqa: BLE001
                 raise StorageError(
                     f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} has an unreadable relocation lock; failing closed."
                 )
+        if not is_split_engine_write_allowed(self._mount_id, epic_prefix, actor=actor):
+            split_keys = (f"{prefix_head}_cns/.splitting_to.json", f"{prefix_head}_eos/.splitting_to.json")
+            split_row = conn.execute(
+                """
+                SELECT logical_key, content FROM artifacts
+                WHERE mount_id = ? AND bucket = 'active' AND logical_key IN (?, ?)
+                LIMIT 1
+                """,
+                (self._mount_id, split_keys[0], split_keys[1]),
+            ).fetchone()
+            if split_row is not None:
+                try:
+                    raw_s = json.loads(bytes(split_row["content"]).decode("utf-8"))
+                    if isinstance(raw_s, dict) and raw_s.get("read_only") is True:
+                        raise StorageError(
+                            f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} is read-only during active epic split "
+                            f"(.splitting_to.json state={raw_s.get('state')!r}); writes are blocked until split cutover completes."
+                        )
+                except StorageError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    raise StorageError(
+                        f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} has an unreadable split lock; failing closed."
+                    )
 
     def write_cas(
         self,
@@ -1812,7 +1848,7 @@ class SqliteLocalStore:
         )
 
         def _tx(conn: sqlite3.Connection) -> WriteResult:
-            self._assert_prefix_not_relocated_tx(conn, ref.logical_key)
+            self._assert_prefix_not_relocated_tx(conn, ref.logical_key, actor=actor)
             existing = conn.execute(
                 "SELECT version_seq, version_token, bucket FROM artifacts WHERE mount_id = ? AND logical_key = ?",
                 (self._mount_id, ref.logical_key),
@@ -2095,6 +2131,15 @@ class SqliteLocalStore:
         now_iso = _utc_now_iso()
 
         def _tx(conn: sqlite3.Connection) -> WriteResult:
+            is_reloc_archive_move = (
+                updated_content is None
+                and dst_ref.logical_key.startswith(".cns-local/relocated_archive/")
+            )
+            self._assert_prefix_not_relocated_tx(
+                conn,
+                src_ref.logical_key,
+                allow_relocated_tombstone=is_reloc_archive_move,
+            )
             self._assert_prefix_not_relocated_tx(conn, dst_ref.logical_key)
             src_row = conn.execute(
                 "SELECT * FROM artifacts WHERE mount_id = ? AND logical_key = ?",

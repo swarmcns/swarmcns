@@ -577,9 +577,16 @@ def _fleet_lock_path(root: Path) -> Path:
 
 
 def _storage_mode(root: Path) -> str:
-    cfg = cns_board._load_repo_cfg(root)
-    scfg = cns_config.load_storage_config(cfg if isinstance(cfg, dict) else {})
-    return str(scfg.get("mode") or "git_plain")
+    try:
+        if __package__:
+            from . import cns_scale as _cns_scale_mode
+        else:  # pragma: no cover
+            import cns_scale as _cns_scale_mode  # type: ignore[no-redef]
+        return str(_cns_scale_mode.effective_storage_mode(root))
+    except Exception:  # noqa: BLE001
+        cfg = cns_board._load_repo_cfg(root)
+        scfg = cns_config.load_storage_config(cfg if isinstance(cfg, dict) else {})
+        return str(scfg.get("mode") or "git_plain")
 
 
 def _default_pods_doc() -> dict[str, Any]:
@@ -866,7 +873,7 @@ def register_pod_heartbeat(
         ):
             eff_max_agents_hint = int(existing["max_agents_hint"])
         else:
-            eff_max_agents_hint = 200
+            eff_max_agents_hint = int(load_pod_surge_config(root)["max_agents_per_pod"])
 
         if isinstance(mirror_health, Mapping):
             eff_mirror_health: dict[str, Any] | None = dict(mirror_health)
@@ -1675,16 +1682,106 @@ def simulate_multipod_topology(
 # ---------------------------------------------------------------------------
 
 SURGE_STATE_FILENAME: str = "surge_state.json"
-SURGE_ETA_PROBABILITY_THRESHOLD: float = 0.01
-SURGE_RECOVERY_ETA_PROBABILITY: float = 0.05
-SURGE_MIN_CONSECUTIVE_TICKS: int = 3
-SURGE_MIN_DWELL_SECONDS: float = 120.0
-MAX_SURGE_FLEET_FRACTION: float = 0.75
-MAX_SURGE_RAMP_FRACTION_PER_TICK: float = 0.25
-MIN_NON_SURGE_RESERVE_FRACTION: float = 0.20
-DEFAULT_MAX_AGENTS_PER_POD: int = 150
-DEFAULT_SUBPOD_TARGET_AGENTS: int = 150
-MAX_WRITERS_PER_SQUAD_CORTEX_REF: int = 16
+SURGE_ETA_PROBABILITY_THRESHOLD_FALLBACK: float = 0.01
+SURGE_RECOVERY_ETA_PROBABILITY_FALLBACK: float = 0.05
+SURGE_MIN_CONSECUTIVE_TICKS_FALLBACK: int = 3
+SURGE_MIN_DWELL_SECONDS_FALLBACK: float = 120.0
+MAX_SURGE_FLEET_FRACTION_FALLBACK: float = 0.75
+MAX_SURGE_RAMP_FRACTION_PER_TICK_FALLBACK: float = 0.25
+MIN_NON_SURGE_RESERVE_FRACTION_FALLBACK: float = 0.20
+DEFAULT_MAX_AGENTS_PER_POD_FALLBACK: int = 200
+DEFAULT_SUBPOD_TARGET_AGENTS_FALLBACK: int = 150
+MAX_WRITERS_PER_SQUAD_CORTEX_REF_FALLBACK: int = 16
+
+SURGE_ETA_PROBABILITY_THRESHOLD: float = SURGE_ETA_PROBABILITY_THRESHOLD_FALLBACK
+SURGE_RECOVERY_ETA_PROBABILITY: float = SURGE_RECOVERY_ETA_PROBABILITY_FALLBACK
+SURGE_MIN_CONSECUTIVE_TICKS: int = SURGE_MIN_CONSECUTIVE_TICKS_FALLBACK
+SURGE_MIN_DWELL_SECONDS: float = SURGE_MIN_DWELL_SECONDS_FALLBACK
+MAX_SURGE_FLEET_FRACTION: float = MAX_SURGE_FLEET_FRACTION_FALLBACK
+MAX_SURGE_RAMP_FRACTION_PER_TICK: float = MAX_SURGE_RAMP_FRACTION_PER_TICK_FALLBACK
+MIN_NON_SURGE_RESERVE_FRACTION: float = MIN_NON_SURGE_RESERVE_FRACTION_FALLBACK
+DEFAULT_MAX_AGENTS_PER_POD: int = DEFAULT_MAX_AGENTS_PER_POD_FALLBACK
+DEFAULT_SUBPOD_TARGET_AGENTS: int = DEFAULT_SUBPOD_TARGET_AGENTS_FALLBACK
+MAX_WRITERS_PER_SQUAD_CORTEX_REF: int = MAX_WRITERS_PER_SQUAD_CORTEX_REF_FALLBACK
+
+DEFAULT_POD_SURGE_CONFIG_FALLBACK: dict[str, Any] = {
+    "eta_probability_threshold": SURGE_ETA_PROBABILITY_THRESHOLD_FALLBACK,
+    "recovery_eta_probability": SURGE_RECOVERY_ETA_PROBABILITY_FALLBACK,
+    "min_consecutive_ticks": SURGE_MIN_CONSECUTIVE_TICKS_FALLBACK,
+    "min_dwell_seconds": SURGE_MIN_DWELL_SECONDS_FALLBACK,
+    "max_surge_fleet_fraction": MAX_SURGE_FLEET_FRACTION_FALLBACK,
+    "max_surge_ramp_fraction_per_tick": MAX_SURGE_RAMP_FRACTION_PER_TICK_FALLBACK,
+    "min_non_surge_reserve_fraction": MIN_NON_SURGE_RESERVE_FRACTION_FALLBACK,
+    "max_agents_per_pod": DEFAULT_MAX_AGENTS_PER_POD_FALLBACK,
+    "subpod_target_agents": DEFAULT_SUBPOD_TARGET_AGENTS_FALLBACK,
+    "max_writers_per_squad_ref": MAX_WRITERS_PER_SQUAD_CORTEX_REF_FALLBACK,
+}
+_WARNED_SURGE_FALLBACK_KEYS: set[str] = set()
+
+
+def load_pod_surge_config(
+    repo_root: Path | str | None = None,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Load unified pod sizing & Split-Before-Surge parameters from repo config with ``*_FALLBACK`` defaults."""
+    root = _resolve_root(repo_root) if repo_root is not None else None
+    eff_cfg: Mapping[str, Any] = {}
+    if isinstance(cfg, Mapping):
+        eff_cfg = cfg
+    elif root is not None:
+        loaded = cns_board._load_repo_cfg(root)
+        if isinstance(loaded, Mapping):
+            eff_cfg = loaded
+
+    merged = dict(DEFAULT_POD_SURGE_CONFIG_FALLBACK)
+    found_configured = False
+
+    pods_blk = eff_cfg.get("pods")
+    if isinstance(pods_blk, Mapping):
+        if pods_blk.get("max_agents_per_pod") is not None:
+            merged["max_agents_per_pod"] = int(pods_blk["max_agents_per_pod"])
+            found_configured = True
+        if pods_blk.get("subpod_target_agents") is not None:
+            merged["subpod_target_agents"] = int(pods_blk["subpod_target_agents"])
+            found_configured = True
+
+    for blk_name in ("scale", "surge"):
+        blk = eff_cfg.get(blk_name)
+        if isinstance(blk, Mapping):
+            for key in tuple(DEFAULT_POD_SURGE_CONFIG_FALLBACK.keys()):
+                if blk.get(key) is not None:
+                    merged[key] = blk[key]
+                    found_configured = True
+            surge_sub = blk.get("surge") if blk_name == "scale" else None
+            if isinstance(surge_sub, Mapping):
+                for key in tuple(DEFAULT_POD_SURGE_CONFIG_FALLBACK.keys()):
+                    if surge_sub.get(key) is not None:
+                        merged[key] = surge_sub[key]
+                        found_configured = True
+
+    if not found_configured:
+        warn_key = str(root) if root is not None else "<global>"
+        if warn_key not in _WARNED_SURGE_FALLBACK_KEYS:
+            _WARNED_SURGE_FALLBACK_KEYS.add(warn_key)
+            _LOG.warning(
+                "Using DEFAULT_POD_SURGE_CONFIG_FALLBACK for %s (configure 'pods:'/'scale:' in cns_repo_config.yaml to customize pod/surge thresholds).",
+                warn_key,
+            )
+
+    return {
+        "eta_probability_threshold": max(1e-6, min(0.5, float(merged["eta_probability_threshold"]))),
+        "recovery_eta_probability": max(1e-6, min(0.99, float(merged["recovery_eta_probability"]))),
+        "min_consecutive_ticks": max(1, int(merged["min_consecutive_ticks"])),
+        "min_dwell_seconds": max(0.0, float(merged["min_dwell_seconds"])),
+        "max_surge_fleet_fraction": max(0.05, min(0.95, float(merged["max_surge_fleet_fraction"]))),
+        "max_surge_ramp_fraction_per_tick": max(0.01, min(1.0, float(merged["max_surge_ramp_fraction_per_tick"]))),
+        "min_non_surge_reserve_fraction": max(0.05, min(0.95, float(merged["min_non_surge_reserve_fraction"]))),
+        "max_agents_per_pod": max(1, int(merged["max_agents_per_pod"])),
+        "subpod_target_agents": max(1, int(merged["subpod_target_agents"])),
+        "max_writers_per_squad_ref": max(1, int(merged["max_writers_per_squad_ref"])),
+        "used_fallback": not found_configured,
+    }
 
 
 def normal_cdf(z: float) -> float:
@@ -1854,19 +1951,25 @@ def compute_critical_node_eta_probability(
 def plan_split_before_surge_shards(
     surge_workers: int,
     *,
-    max_agents_per_pod: int = DEFAULT_MAX_AGENTS_PER_POD,
-    subpod_target_agents: int = DEFAULT_SUBPOD_TARGET_AGENTS,
-    max_writers_per_squad_ref: int = MAX_WRITERS_PER_SQUAD_CORTEX_REF,
+    max_agents_per_pod: int | None = None,
+    subpod_target_agents: int | None = None,
+    max_writers_per_squad_ref: int | None = None,
     scope_id: str = "public",
     base_pod_prefix: str = "vpod-surge",
     repo_root: Path | str | None = None,
     materialize_mirrors: bool = False,
 ) -> dict[str, Any]:
-    """Shard ``W_surge`` across ``ceil(W_surge / 150)`` virtual ``reftable`` sub-pods & per-squad Cortex refs (``<= 16`` writers/ref)."""
+    """Shard ``W_surge`` across ``ceil(W_surge / subpod_target_agents)`` virtual ``reftable`` sub-pods & per-squad Cortex refs."""
+    surge_cfg = load_pod_surge_config(repo_root) if (
+        max_agents_per_pod is None or subpod_target_agents is None or max_writers_per_squad_ref is None
+    ) else DEFAULT_POD_SURGE_CONFIG_FALLBACK
+    eff_max_pod = int(surge_cfg["max_agents_per_pod"]) if max_agents_per_pod is None else int(max_agents_per_pod)
+    eff_subpod = int(surge_cfg["subpod_target_agents"]) if subpod_target_agents is None else int(subpod_target_agents)
+    eff_writers = int(surge_cfg["max_writers_per_squad_ref"]) if max_writers_per_squad_ref is None else int(max_writers_per_squad_ref)
     w_surge = max(0, int(surge_workers))
-    pod_cap = max(1, int(max_agents_per_pod))
-    shard_div = max(1, int(subpod_target_agents))
-    squad_cap = max(1, min(MAX_WRITERS_PER_SQUAD_CORTEX_REF, int(max_writers_per_squad_ref)))
+    pod_cap = max(1, eff_max_pod)
+    shard_div = max(1, eff_subpod)
+    squad_cap = max(1, min(MAX_WRITERS_PER_SQUAD_CORTEX_REF_FALLBACK, eff_writers))
     norm_scope = cns_storage.normalize_scope_id(scope_id)
     scope_hash = hashlib.sha256(norm_scope.encode("utf-8")).hexdigest()[:16]
     safe_prefix = _validate_safe_token(base_pod_prefix, label="base_pod_prefix")
@@ -1998,13 +2101,13 @@ def evaluate_split_before_surge_tick(
     impossibility_triggered: bool = False,
     autonomous_reframe_mandate: bool = False,
     subtree_stall_detected: bool = False,
-    max_surge_fraction: float = MAX_SURGE_FLEET_FRACTION,
-    max_ramp_per_tick: float = MAX_SURGE_RAMP_FRACTION_PER_TICK,
-    min_reserve_fraction: float = MIN_NON_SURGE_RESERVE_FRACTION,
-    min_consecutive_ticks: int = SURGE_MIN_CONSECUTIVE_TICKS,
-    min_dwell_seconds: float = SURGE_MIN_DWELL_SECONDS,
-    max_agents_per_pod: int = DEFAULT_MAX_AGENTS_PER_POD,
-    subpod_target_agents: int = DEFAULT_SUBPOD_TARGET_AGENTS,
+    max_surge_fraction: float | None = None,
+    max_ramp_per_tick: float | None = None,
+    min_reserve_fraction: float | None = None,
+    min_consecutive_ticks: int | None = None,
+    min_dwell_seconds: float | None = None,
+    max_agents_per_pod: int | None = None,
+    subpod_target_agents: int | None = None,
     scope_id: str = "public",
     materialize_mirrors: bool = False,
     viewer: cns_storage.ViewerContext | None = None,
@@ -2027,6 +2130,21 @@ def evaluate_split_before_surge_tick(
     eff_now = float(now_ts) if now_ts is not None else time.time()
     root = _resolve_root(repo_root)
     norm_scope = cns_storage.normalize_scope_id(scope_id)
+    surge_cfg = load_pod_surge_config(root)
+    if max_surge_fraction is None:
+        max_surge_fraction = float(surge_cfg["max_surge_fleet_fraction"])
+    if max_ramp_per_tick is None:
+        max_ramp_per_tick = float(surge_cfg["max_surge_ramp_fraction_per_tick"])
+    if min_reserve_fraction is None:
+        min_reserve_fraction = float(surge_cfg["min_non_surge_reserve_fraction"])
+    if min_consecutive_ticks is None:
+        min_consecutive_ticks = int(surge_cfg["min_consecutive_ticks"])
+    if min_dwell_seconds is None:
+        min_dwell_seconds = float(surge_cfg["min_dwell_seconds"])
+    if max_agents_per_pod is None:
+        max_agents_per_pod = int(surge_cfg["max_agents_per_pod"])
+    if subpod_target_agents is None:
+        subpod_target_agents = int(surge_cfg["subpod_target_agents"])
 
     evaluated_nodes: list[dict[str, Any]] = []
     for nm in node_metrics:
@@ -2510,15 +2628,49 @@ def assert_pod_epoch_current(
     surface: str = "carrier_write",
     git_bin: str | None = None,
 ) -> int:
-    """Verify ``writer_epoch == current_pod_epoch(pod_id)``; raise :class:`StalePodEpochError` on mismatch."""
+    """Verify pod liveness and ``writer_epoch == current_pod_epoch(pod_id)``; raise :class:`StalePodEpochError` fail-closed."""
     safe_pod = _validate_safe_token(pod_id, label="pod_id")
-    cur_epoch = current_pod_epoch(
+    ep_state = inspect_pod_epoch_state(
         safe_pod,
         carrier_path=carrier_path,
         repo_root=repo_root,
         git_bin=git_bin,
     )
+    cur_epoch = int(ep_state["pod_epoch"])
+    liveness_st = str(ep_state.get("liveness_state") or "healthy").strip().lower()
+    if liveness_st in ("dead_fenced", "recovered"):
+        raise StalePodEpochError(
+            f"Fenced/recovered pod {safe_pod!r} (liveness_state={liveness_st!r}, current_pod_epoch={cur_epoch}) "
+            f"rejected on {surface}; explicit epoch bump / re-bootstrap required",
+            pod_id=safe_pod,
+            writer_epoch=(int(writer_epoch) if isinstance(writer_epoch, int) and not isinstance(writer_epoch, bool) else None),
+            current_epoch=cur_epoch,
+            surface=surface,
+            details={
+                "pod_id": safe_pod,
+                "writer_epoch": writer_epoch,
+                "current_epoch": cur_epoch,
+                "liveness_state": liveness_st,
+                "surface": surface,
+            },
+        )
     if writer_epoch is None:
+        if cur_epoch > 1:
+            raise StalePodEpochError(
+                f"Unversioned pod write (pod_epoch=None) rejected on {surface} for pod {safe_pod!r}: "
+                f"current_pod_epoch={cur_epoch} > 1 requires explicit pod_epoch",
+                pod_id=safe_pod,
+                writer_epoch=None,
+                current_epoch=cur_epoch,
+                surface=surface,
+                details={
+                    "pod_id": safe_pod,
+                    "writer_epoch": None,
+                    "current_epoch": cur_epoch,
+                    "liveness_state": liveness_st,
+                    "surface": surface,
+                },
+            )
         return cur_epoch
     if isinstance(writer_epoch, bool) or not isinstance(writer_epoch, int) or writer_epoch < 1:
         raise StalePodEpochError(
@@ -2540,6 +2692,7 @@ def assert_pod_epoch_current(
                 "pod_id": safe_pod,
                 "writer_epoch": int(writer_epoch),
                 "current_epoch": cur_epoch,
+                "liveness_state": liveness_st,
                 "surface": surface,
             },
         )
@@ -2784,6 +2937,29 @@ def mark_pod_epoch_recovered(
     }
 
 
+def reactivate_pod_epoch(
+    repo_root: Path | str | None = None,
+    *,
+    pod_id: str,
+    carrier_path: Path | str | None = None,
+    expected_epoch: int | None = None,
+    reason: str = "explicit_rebootstrap",
+    actor: str = "operator",
+    git_bin: str | None = None,
+) -> dict[str, Any]:
+    """Explicitly re-bootstrap a ``dead_fenced``/``recovered`` pod by bumping monotonic ``pod_epoch (E -> E + 1)`` to ``healthy``."""
+    return fence_pod_epoch(
+        repo_root,
+        pod_id=pod_id,
+        carrier_path=carrier_path,
+        expected_epoch=expected_epoch,
+        reason=reason,
+        actor=actor,
+        liveness_state="healthy",
+        git_bin=git_bin,
+    )
+
+
 def _resolve_beacon_signing_key(
     repo_root: Path | None,
     explicit_secret: str | bytes | None = None,
@@ -2816,7 +2992,7 @@ def _resolve_beacon_signing_key(
             mode=0o600,
         )
         return bytes.fromhex(fresh_hex)
-    return b"cns-default-ephemeral-pod-beacon-key"
+    return b"cns-shadow-default-key"
 
 
 def _canonical_beacon_signing_bytes(beacon: Mapping[str, Any]) -> bytes:
@@ -3083,10 +3259,112 @@ def _scan_bytes_for_secrets(raw_bytes: bytes) -> bool:
     else:  # pragma: no cover
         import cns_secret_patterns as _csp  # type: ignore[no-redef]
     text = raw_bytes.decode("utf-8", errors="replace")
+    has_cred_fn = getattr(_csp, "has_raw_credential", None)
+    if callable(has_cred_fn) and bool(has_cred_fn(text)):
+        return True
     for _label, pat in _csp.SECRET_PATTERNS:
         if pat.search(text):
             return True
     return False
+
+
+def _scan_bytes_for_secrets_or_priv06(
+    repo_root: Path | None,
+    raw_bytes: bytes,
+    *,
+    target_scope: str = "public",
+) -> bool:
+    """Return True if ``raw_bytes`` contains raw credentials or a PRIV-06 private reference leak."""
+    if not raw_bytes:
+        return False
+    if _scan_bytes_for_secrets(raw_bytes):
+        return True
+    if repo_root is not None and str(target_scope or "").strip() == cns_storage.SCOPE_PUBLIC:
+        try:
+            if __package__:
+                from . import cns_privacy as _cpriv_scan
+            else:  # pragma: no cover
+                import cns_privacy as _cpriv_scan  # type: ignore[no-redef]
+            text = raw_bytes.decode("utf-8", errors="replace")
+            hits = _cpriv_scan.check_priv06_references(repo_root, body=text)
+            if hits:
+                return True
+        except Exception:  # noqa: BLE001
+            return True
+    return False
+
+
+def _is_excluded_private_checkpoint_key(logical_key: str) -> bool:
+    """Return True for ``OWNER_INBOX.md`` and local-private back-office paths excluded from shared checkpoints."""
+    norm = str(logical_key or "").replace("\\", "/").strip("/")
+    if not norm:
+        return True
+    parts = norm.split("/")
+    base = parts[-1]
+    if base == "OWNER_INBOX.md" or base.startswith(".env"):
+        return True
+    if norm.startswith((".cns-local/", ".eos-local/", ".cns-board/", ".eos-board/", "internal/private/", "internal/founder-private/")):
+        return True
+    return any(seg in (".cns-local", ".eos-local", "vault") for seg in parts)
+
+
+def _batch_write_git_blobs(
+    carrier: Path,
+    payloads: Sequence[bytes],
+    *,
+    git_bin: str | None = None,
+) -> list[str]:
+    """Write ``payloads`` into ``carrier`` Git object DB in ``O(1)`` subprocesses (0 raw file IO)."""
+    if not payloads:
+        return []
+    unique_payloads: list[bytes] = []
+    digest_to_idx: dict[bytes, int] = {}
+    payload_indices: list[int] = []
+    for raw in payloads:
+        b = bytes(raw)
+        dg = hashlib.sha256(b).digest()
+        idx = digest_to_idx.get(dg)
+        if idx is None:
+            idx = len(unique_payloads)
+            digest_to_idx[dg] = idx
+            unique_payloads.append(b)
+        payload_indices.append(idx)
+
+    unique_oids: list[str] = []
+    if len(unique_payloads) > 1:
+        stream_chunks: list[bytes] = []
+        for i, b in enumerate(unique_payloads, start=1):
+            stream_chunks.append(f"blob\nmark :{i}\ndata {len(b)}\n".encode("ascii"))
+            stream_chunks.append(b)
+            stream_chunks.append(b"\n")
+        for i in range(1, len(unique_payloads) + 1):
+            stream_chunks.append(f"get-mark :{i}\n".encode("ascii"))
+        stream_chunks.append(b"done\n")
+        fi_proc = _run_git_bytes(
+            carrier,
+            ["fast-import", "--quiet", "--cat-blob-fd=1"],
+            git_bin=git_bin,
+            input_bytes=b"".join(stream_chunks),
+        )
+        if fi_proc.returncode == 0:
+            cand_oids = [
+                ln.strip()
+                for ln in fi_proc.stdout.decode("utf-8", errors="replace").splitlines()
+                if _HEX_OID_RE.match(ln.strip())
+            ]
+            if len(cand_oids) == len(unique_payloads):
+                unique_oids = cand_oids
+
+    if not unique_oids:
+        for b in unique_payloads:
+            hp = _run_git_bytes(carrier, ["hash-object", "-w", "--stdin"], git_bin=git_bin, input_bytes=b)
+            if hp.returncode != 0:
+                raise RuntimeError(
+                    f"git hash-object failed on carrier: {hp.stderr.decode('utf-8', errors='replace').strip()}"
+                )
+            unique_oids.append(hp.stdout.decode("utf-8", errors="replace").strip())
+
+    return [unique_oids[idx] for idx in payload_indices]
 
 
 def evaluate_checkpoint_privacy_gate(
@@ -3172,37 +3450,120 @@ def publish_live_step_snapshot(
         git_bin=git_bin,
     )
 
-    gate_dec = evaluate_checkpoint_privacy_gate(
-        "push_shadow",
-        repo_root=root,
+    if __package__:
+        from . import cns_privacy as _cpriv_live
+    else:  # pragma: no cover
+        import cns_privacy as _cpriv_live  # type: ignore[no-redef]
+
+    beacon_key = _resolve_beacon_signing_key(root)
+    pre_route = _cpriv_live.route_shadow_ref_sync(
+        root,
+        op="push_shadow",
         scope_id=norm_scope,
+        pod_id=safe_pod,
+        slot_key=slot_key,
+        hmac_secret=beacon_key,
+        has_secret_or_priv06=False,
         is_public_remote=is_public_remote,
     )
-    if gate_dec != "allow_push_shadow":
+    if not pre_route.get("push_allowed"):
         raise PodCheckpointPrivacyError(
-            f"PRIV-06 blocked live shadow ref publish for scope={norm_scope!r}: {gate_dec}",
-            decision=gate_dec,
+            f"PRIV-06 blocked live shadow ref publish for scope={norm_scope!r}: {pre_route['decision']}",
+            decision=str(pre_route["decision"]),
             scope_id=norm_scope,
         )
 
-    beacon_key = _resolve_beacon_signing_key(root)
-    slot_hmac_16 = hmac.new(
-        beacon_key,
-        f"{safe_pod}|{norm_scope}|{slot_key}".encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()[:16]
-    sh = _scope_hash_16(norm_scope)
-    live_ref = f"{POD_LIVE_STEP_REF_PREFIX}/{sh}/{safe_pod}/{slot_hmac_16}"
+    live_ref = str(pre_route["ref_name"])
+    slot_hmac_16 = str(pre_route["hmac_slot_16"])
+    sh = str(pre_route["scope_hash"])
+    head_rev = _run_git_bytes(work_dir, ["rev-parse", "--verify", "--quiet", "HEAD"], git_bin=git_bin)
+    head_oid = head_rev.stdout.decode("utf-8", errors="replace").strip() if head_rev.returncode == 0 else ""
+
+    inflight_bytes = (
+        json.dumps(dict(inflight_step), sort_keys=True, ensure_ascii=False).encode("utf-8")
+        if isinstance(inflight_step, Mapping)
+        else b""
+    )
+    live_has_leak = _scan_bytes_for_secrets_or_priv06(root, inflight_bytes, target_scope=norm_scope)
 
     # Zero-checkout tree capture using an isolated temporary GIT_INDEX_FILE (never touches HEAD or user index).
     with tempfile.TemporaryDirectory(prefix="cns_live_idx_") as tmp_idx_dir:
         idx_env = {"GIT_INDEX_FILE": str(Path(tmp_idx_dir) / "index")}
-        _run_git_bytes(work_dir, ["read-tree", "HEAD"], git_bin=git_bin, extra_env=idx_env)
+        if _HEX_OID_RE.match(head_oid):
+            _run_git_bytes(work_dir, ["read-tree", "HEAD"], git_bin=git_bin, extra_env=idx_env)
         add_proc = _run_git_bytes(work_dir, ["add", "-A"], git_bin=git_bin, extra_env=idx_env)
         if add_proc.returncode != 0:
             raise RuntimeError(
                 f"git add -A in temporary index failed: {add_proc.stderr.decode('utf-8', errors='replace').strip()}"
             )
+        # Strip local-private / OWNER_INBOX / .env paths from temporary index before scanning or writing tree.
+        _run_git_bytes(
+            work_dir,
+            [
+                "rm",
+                "--cached",
+                "-r",
+                "--ignore-unmatch",
+                "--",
+                ".cns-local",
+                ".eos-local",
+                ".cns-board",
+                ".eos-board",
+                "internal/private",
+                "internal/founder-private",
+                ":(glob)**/OWNER_INBOX.md",
+                ":(glob)**/.env",
+                ":(glob)**/.env.*",
+            ],
+            git_bin=git_bin,
+            extra_env=idx_env,
+        )
+        if not live_has_leak:
+            changed_oids: list[str] = []
+            if _HEX_OID_RE.match(head_oid):
+                diff_p = _run_git_bytes(
+                    work_dir,
+                    ["diff-index", "--cached", "--diff-filter=AM", "HEAD"],
+                    git_bin=git_bin,
+                    extra_env=idx_env,
+                )
+                if diff_p.returncode == 0:
+                    for dline in diff_p.stdout.decode("utf-8", errors="replace").splitlines():
+                        meta_part = dline.split("\t", 1)[0].split()
+                        if len(meta_part) >= 4 and _HEX_OID_RE.match(meta_part[3]):
+                            changed_oids.append(meta_part[3])
+            else:
+                ls_p = _run_git_bytes(work_dir, ["ls-files", "-s"], git_bin=git_bin, extra_env=idx_env)
+                if ls_p.returncode == 0:
+                    for lline in ls_p.stdout.decode("utf-8", errors="replace").splitlines():
+                        lparts = lline.split()
+                        if len(lparts) >= 2 and _HEX_OID_RE.match(lparts[1]):
+                            changed_oids.append(lparts[1])
+            if changed_oids:
+                batch_in = ("\n".join(dict.fromkeys(changed_oids)) + "\n").encode("ascii")
+                cat_p = _run_git_bytes(work_dir, ["cat-file", "--batch"], git_bin=git_bin, input_bytes=batch_in)
+                if cat_p.returncode == 0 and _scan_bytes_for_secrets_or_priv06(
+                    root, cat_p.stdout, target_scope=norm_scope
+                ):
+                    live_has_leak = True
+
+        if live_has_leak:
+            post_route = _cpriv_live.route_shadow_ref_sync(
+                root,
+                op="push_shadow",
+                scope_id=norm_scope,
+                pod_id=safe_pod,
+                slot_key=slot_key,
+                hmac_secret=beacon_key,
+                has_secret_or_priv06=True,
+                is_public_remote=is_public_remote,
+            )
+            raise PodCheckpointPrivacyError(
+                f"PRIV-06 / secret-hygiene gate blocked live shadow snapshot: {post_route['decision']}",
+                decision=str(post_route["decision"]),
+                scope_id=norm_scope,
+            )
+
         wt_proc = _run_git_bytes(work_dir, ["write-tree"], git_bin=git_bin, extra_env=idx_env)
         if wt_proc.returncode != 0:
             raise RuntimeError(
@@ -3212,8 +3573,6 @@ def publish_live_step_snapshot(
 
     prev_rev = _run_git_bytes(work_dir, ["rev-parse", "--verify", "--quiet", f"{live_ref}^{{commit}}"], git_bin=git_bin)
     prev_oid = prev_rev.stdout.decode("utf-8", errors="replace").strip() if prev_rev.returncode == 0 else ""
-    head_rev = _run_git_bytes(work_dir, ["rev-parse", "--verify", "--quiet", "HEAD"], git_bin=git_bin)
-    head_oid = head_rev.stdout.decode("utf-8", errors="replace").strip() if head_rev.returncode == 0 else ""
 
     meta_trailer = {
         "pod_id": safe_pod,
@@ -3324,6 +3683,8 @@ def _collect_pod_checkpoint_components(
     live_worktrees: Sequence[Path | str] | None = None,
     active_goals: Sequence[str] | None = None,
     epic_ids: Sequence[str] | None = None,
+    since_fact_seq: int = 0,
+    prev_cortex_facts: Sequence[Mapping[str, Any]] | None = None,
     git_bin: str | None = None,
 ) -> dict[str, Any]:
     """Gather PRIV-06-filtered live step OIDs, ``cortex_subtasks`` (`depth 2..12`), Cortex deltas, and `_cns/` + `verify-*.log` blobs."""
@@ -3412,8 +3773,18 @@ def _collect_pod_checkpoint_components(
             subtasks_rows.append(dict(row))
     subtasks_rows.sort(key=lambda r: (str(r["goal_id"]), int(r["depth"]), str(r["subtask_id"])))
 
-    # (b2) Collect Shared Cortex fact deltas + push verified receipt refs to carrier
-    cortex_facts: list[dict[str, Any]] = []
+    # (b2) Collect Shared Cortex fact deltas respecting incremental `since_fact_seq` watermark + batched receipt blobs
+    facts_by_key: dict[tuple[int, str], dict[str, Any]] = {}
+    for prev_f in prev_cortex_facts or ():
+        if isinstance(prev_f, Mapping):
+            p_seq = int(prev_f.get("seq") or 0)
+            p_fid = str(prev_f.get("fact_id") or "")
+            facts_by_key[(p_seq, p_fid)] = dict(prev_f)
+
+    new_receipt_payloads: list[bytes] = []
+    new_receipt_refs: list[str] = []
+    incremental_new_facts = 0
+    max_fact_seq = int(since_fact_seq)
     cursor: str | None = None
     seen_c: set[str] = set()
     while True:
@@ -3427,7 +3798,14 @@ def _collect_pod_checkpoint_components(
             ):
                 skipped_private += 1
                 continue
+            f_seq = int(frec.get("seq") or 0)
+            f_id = str(frec.get("fact_id") or "")
+            if f_seq > max_fact_seq:
+                max_fact_seq = f_seq
+            if prev_cortex_facts is not None and f_seq <= since_fact_seq and (f_seq, f_id) in facts_by_key:
+                continue
             item = dict(frec)
+            incremental_new_facts += 1
             rcpt_sha = str(item.get("verify_receipt_sha") or "").strip()
             if rcpt_sha:
                 rcpt_bytes = _cx.read_verified_cortex_receipt_bytes(
@@ -3439,19 +3817,35 @@ def _collect_pod_checkpoint_components(
                 if rcpt_bytes is not None:
                     sha_hex = _cx._normalize_sha256_hex(rcpt_sha)
                     if sha_hex:
-                        r_ref = f"refs/cns/cortex-receipts/{_scope_hash_16(f_sc)}/{sha_hex}"
-                        hp = _run_git_bytes(carrier, ["hash-object", "-w", "--stdin"], git_bin=git_bin, input_bytes=rcpt_bytes)
-                        if hp.returncode == 0:
-                            r_oid = hp.stdout.decode("utf-8", errors="replace").strip()
-                            if _HEX_OID_RE.match(r_oid):
-                                _run_git_bytes(carrier, ["update-ref", r_ref, r_oid], git_bin=git_bin)
-            cortex_facts.append(item)
+                        new_receipt_refs.append(f"refs/cns/cortex-receipts/{_scope_hash_16(f_sc)}/{sha_hex}")
+                        new_receipt_payloads.append(rcpt_bytes)
+            facts_by_key[(f_seq, f_id)] = item
         nc = page.get("next_cursor")
         if not page.get("has_more") or not nc or str(nc) in seen_c:
             break
         seen_c.add(str(nc))
         cursor = str(nc)
-    cortex_facts.sort(key=lambda r: (int(r.get("seq") or 0), str(r.get("fact_id") or "")))
+
+    if new_receipt_payloads:
+        rcpt_oids = _batch_write_git_blobs(carrier, new_receipt_payloads, git_bin=git_bin)
+        if len(new_receipt_refs) == 1:
+            if _HEX_OID_RE.match(rcpt_oids[0]):
+                _run_git_bytes(carrier, ["update-ref", new_receipt_refs[0], rcpt_oids[0]], git_bin=git_bin)
+        else:
+            stdin_cmds = "".join(
+                f"update {r_ref} {r_oid}\n"
+                for r_ref, r_oid in zip(new_receipt_refs, rcpt_oids)
+                if _HEX_OID_RE.match(r_oid)
+            )
+            if stdin_cmds:
+                _run_git_bytes(
+                    carrier,
+                    ["update-ref", "--stdin"],
+                    git_bin=git_bin,
+                    input_bytes=stdin_cmds.encode("utf-8"),
+                )
+
+    cortex_facts = [facts_by_key[k] for k in sorted(facts_by_key.keys())]
 
     # (c) Collect active card `_cns/` + `verify-*.log` artifacts for epics bound to `pod_id`
     registry = cns_storage.StoreRegistry.for_repo(root)
@@ -3473,7 +3867,7 @@ def _collect_pod_checkpoint_components(
             ]
         elif mount_id == cns_storage.DEFAULT_MOUNT:
             try:
-                for ent in m_reg.provider.list_refs("specs", viewer=scope_viewer, recursive=False):
+                for ent in m_reg.provider.list_refs("specs", viewer=scope_viewer, recursive=True):
                     parts = ent.ref.logical_key.split("/")
                     if len(parts) >= 2 and parts[1].startswith("EPIC_"):
                         target_epics.append(parts[1])
@@ -3493,6 +3887,9 @@ def _collect_pod_checkpoint_components(
             is_verify_log = "/evidence/verify-" in lkey and lkey.endswith(".log")
             if not (is_cns_meta or is_verify_log):
                 continue
+            if _is_excluded_private_checkpoint_key(lkey):
+                skipped_private += 1
+                continue
             ent_scope = cns_storage.normalize_scope_id(str(ent.scope_id or m_reg.default_scope))
             if ent_scope == cns_storage.SCOPE_LOCAL_PRIVATE or (
                 ent_scope != norm_scope and not lattice.leq(ent_scope, norm_scope)
@@ -3503,6 +3900,38 @@ def _collect_pod_checkpoint_components(
             if not isinstance(res, cns_storage.Readable):
                 continue
             raw_b = res.as_bytes()
+            if "/work/" in lkey and lkey.endswith(".md"):
+                txt_c = raw_b.decode("utf-8", errors="replace")
+                if txt_c.startswith("---"):
+                    end_fm = txt_c.find("\n---", 3)
+                    if end_fm != -1:
+                        try:
+                            fm_c = cns_config.yaml_safe_load(txt_c[3:end_fm]) or {}
+                            if isinstance(fm_c, Mapping):
+                                raw_v = fm_c.get("visibility")
+                                v_str = "private" if raw_v is True else str(raw_v or "").strip().lower()
+                                raw_sc = str(fm_c.get("scope_id") or "").strip()
+                                if (
+                                    fm_c.get("private") is True
+                                    or fm_c.get("local_private") is True
+                                    or v_str in ("private", "local_private")
+                                    or raw_sc == cns_storage.SCOPE_LOCAL_PRIVATE
+                                ):
+                                    skipped_private += 1
+                                    continue
+                                if v_str in ("repo_private", "tracked") and ent_scope == cns_storage.SCOPE_PUBLIC:
+                                    ent_scope = cns_storage.SCOPE_REPO_PRIVATE
+                                elif raw_sc and cns_storage.is_valid_scope_id(raw_sc):
+                                    lub_c = lattice.least_upper_bound(ent_scope, raw_sc)
+                                    ent_scope = lub_c if lub_c is not None else cns_storage.SCOPE_LOCAL_PRIVATE
+                                if ent_scope == cns_storage.SCOPE_LOCAL_PRIVATE or (
+                                    ent_scope != norm_scope and not lattice.leq(ent_scope, norm_scope)
+                                ):
+                                    skipped_private += 1
+                                    continue
+                        except Exception:  # noqa: BLE001
+                            skipped_private += 1
+                            continue
             sha_hex = hashlib.sha256(raw_b).hexdigest()
             artifacts.append(
                 {
@@ -3519,6 +3948,8 @@ def _collect_pod_checkpoint_components(
         "live_steps": live_steps,
         "subtasks": subtasks_rows,
         "cortex_facts": cortex_facts,
+        "last_fact_seq": max_fact_seq,
+        "incremental_new_facts_count": incremental_new_facts,
         "artifacts": artifacts,
         "skipped_private": skipped_private,
     }
@@ -3825,6 +4256,42 @@ def push_pod_checkpoint(
             scope_id=norm_scope,
         )
 
+    sh = _scope_hash_16(norm_scope)
+    ckpt_ref = f"{POD_CHECKPOINT_REF_PREFIX}/{sh}/{safe_pod}"
+    prev_ckpt_oid, prev_ckpt_manifest = _read_carrier_json_ref(
+        carrier,
+        ckpt_ref,
+        POD_CHECKPOINT_MANIFEST_NAME,
+        git_bin=git_bin,
+    )
+    prev_last_fact_seq = int(prev_ckpt_manifest.get("last_fact_seq") or 0) if prev_ckpt_manifest else 0
+    prev_cortex_facts: list[dict[str, Any]] | None = None
+    prev_artifact_blobs: dict[str, tuple[str, str]] = {}
+    if prev_ckpt_oid and prev_ckpt_manifest:
+        for prev_art in prev_ckpt_manifest.get("artifacts") or ():
+            if isinstance(prev_art, Mapping):
+                p_lk = str(prev_art.get("logical_key") or "")
+                p_sha = str(prev_art.get("sha256") or "")
+                p_boid = str(prev_art.get("blob_oid") or "")
+                if p_lk and p_sha and _HEX_OID_RE.match(p_boid):
+                    prev_artifact_blobs[p_lk] = (p_sha, p_boid)
+        if prev_last_fact_seq > 0:
+            prev_cx_show = _run_git_bytes(
+                carrier,
+                ["show", f"{prev_ckpt_oid}:{POD_CHECKPOINT_CORTEX_NAME}"],
+                git_bin=git_bin,
+            )
+            if prev_cx_show.returncode == 0:
+                try:
+                    prev_cortex_facts = [
+                        json.loads(ln)
+                        for ln in prev_cx_show.stdout.decode("utf-8").splitlines()
+                        if ln.strip()
+                    ]
+                except ValueError:
+                    prev_cortex_facts = None
+                    prev_last_fact_seq = 0
+
     collected = _collect_pod_checkpoint_components(
         root,
         pod_id=safe_pod,
@@ -3833,6 +4300,8 @@ def push_pod_checkpoint(
         live_worktrees=live_worktrees,
         active_goals=active_goals,
         epic_ids=epic_ids,
+        since_fact_seq=prev_last_fact_seq,
+        prev_cortex_facts=prev_cortex_facts,
         git_bin=git_bin,
     )
 
@@ -3850,8 +4319,21 @@ def push_pod_checkpoint(
         )
         + ("\n" if collected["cortex_facts"] else "")
     ).encode("utf-8")
+    inflight_all_bytes = (
+        json.dumps([dict(x) for x in (inflight_steps or ()) if isinstance(x, Mapping)], sort_keys=True, ensure_ascii=False).encode("utf-8")
+        if inflight_steps
+        else b""
+    )
 
-    has_secret = _scan_bytes_for_secrets(subtasks_bytes) or _scan_bytes_for_secrets(cortex_bytes)
+    has_secret = (
+        _scan_bytes_for_secrets_or_priv06(root, subtasks_bytes, target_scope=norm_scope)
+        or _scan_bytes_for_secrets_or_priv06(root, cortex_bytes, target_scope=norm_scope)
+        or _scan_bytes_for_secrets_or_priv06(root, inflight_all_bytes, target_scope=norm_scope)
+        or any(
+            _scan_bytes_for_secrets_or_priv06(root, bytes(art["raw_bytes"]), target_scope=norm_scope)
+            for art in collected["artifacts"]
+        )
+    )
     post_gate = evaluate_checkpoint_privacy_gate(
         "push_checkpoint",
         repo_root=root,
@@ -3867,25 +4349,29 @@ def push_pod_checkpoint(
             scope_id=norm_scope,
         )
 
-    sh = _scope_hash_16(norm_scope)
-    ckpt_ref = f"{POD_CHECKPOINT_REF_PREFIX}/{sh}/{safe_pod}"
+    # Batch-write new/changed blobs into carrier object database (reusing unchanged artifact blob OIDs)
+    blobs_to_write: list[bytes] = [subtasks_bytes, cortex_bytes]
+    art_write_indices: dict[int, int] = {}
+    reused_art_oids: dict[int, str] = {}
+    for idx, art in enumerate(collected["artifacts"]):
+        prev_hit = prev_artifact_blobs.get(str(art["logical_key"]))
+        if prev_hit is not None and prev_hit[0] == str(art["sha256"]):
+            reused_art_oids[idx] = prev_hit[1]
+        else:
+            art_write_indices[idx] = len(blobs_to_write)
+            blobs_to_write.append(bytes(art["raw_bytes"]))
 
-    # Write blobs into carrier object database
+    written_oids = _batch_write_git_blobs(carrier, blobs_to_write, git_bin=git_bin)
+    subtasks_oid = written_oids[0]
+    cortex_oid = written_oids[1]
+
     def _hash_blob(data: bytes) -> str:
-        hp = _run_git_bytes(carrier, ["hash-object", "-w", "--stdin"], git_bin=git_bin, input_bytes=data)
-        if hp.returncode != 0:
-            raise RuntimeError(
-                f"git hash-object failed on carrier: {hp.stderr.decode('utf-8', errors='replace').strip()}"
-            )
-        return hp.stdout.decode("utf-8", errors="replace").strip()
-
-    subtasks_oid = _hash_blob(subtasks_bytes)
-    cortex_oid = _hash_blob(cortex_bytes)
+        return _batch_write_git_blobs(carrier, [data], git_bin=git_bin)[0]
 
     artifact_manifest_entries: list[dict[str, Any]] = []
     artifact_tree_lines: list[str] = []
     for idx, art in enumerate(collected["artifacts"]):
-        b_oid = _hash_blob(bytes(art["raw_bytes"]))
+        b_oid = reused_art_oids[idx] if idx in reused_art_oids else written_oids[art_write_indices[idx]]
         slot_name = f"{idx:06d}_{art['sha256'][:16]}"
         artifact_tree_lines.append(f"100644 blob {b_oid}\t{slot_name}")
         artifact_manifest_entries.append(
@@ -3954,6 +4440,8 @@ def push_pod_checkpoint(
             "subtasks_sha256": hashlib.sha256(subtasks_bytes).hexdigest(),
             "cortex_facts_count": len(collected["cortex_facts"]),
             "cortex_facts_sha256": hashlib.sha256(cortex_bytes).hexdigest(),
+            "last_fact_seq": int(collected.get("last_fact_seq") or 0),
+            "incremental_new_facts_count": int(collected.get("incremental_new_facts_count") or 0),
             "artifacts_count": len(artifact_manifest_entries),
             "artifacts": artifact_manifest_entries,
             "skipped_private": int(collected["skipped_private"]),
@@ -4043,6 +4531,8 @@ def push_pod_checkpoint(
         "live_steps_count": len(collected["live_steps"]),
         "subtasks_count": len(collected["subtasks"]),
         "cortex_facts_count": len(collected["cortex_facts"]),
+        "last_fact_seq": int(collected.get("last_fact_seq") or 0),
+        "incremental_new_facts_count": int(collected.get("incremental_new_facts_count") or 0),
         "artifacts_count": len(artifact_manifest_entries),
         "skipped_private": int(collected["skipped_private"]),
         "bundle": bundle_receipt,
@@ -4591,9 +5081,12 @@ __all__ = [
     "CONTROL_FILENAME",
     "DEFAULT_LOOSE_REF_HEALTH_THRESHOLD",
     "DEFAULT_MAX_AGENTS_PER_POD",
+    "DEFAULT_MAX_AGENTS_PER_POD_FALLBACK",
     "DEFAULT_POD_FAILOVER_CONFIG_FALLBACK",
+    "DEFAULT_POD_SURGE_CONFIG_FALLBACK",
     "DEFAULT_SKEW_GRACE_SECONDS",
     "DEFAULT_SUBPOD_TARGET_AGENTS",
+    "DEFAULT_SUBPOD_TARGET_AGENTS_FALLBACK",
     "FLEET_DIR_NAME",
     "MAX_SURGE_FLEET_FRACTION",
     "MAX_SURGE_RAMP_FRACTION_PER_TICK",
@@ -4639,6 +5132,7 @@ __all__ = [
     "install_pod_eviction_handler",
     "list_fleet_pods",
     "load_pod_failover_config",
+    "load_pod_surge_config",
     "maintain_mirror_indexes",
     "mark_pod_epoch_recovered",
     "mint_pod_eviction_beacon",
@@ -4647,6 +5141,7 @@ __all__ = [
     "plan_split_before_surge_shards",
     "publish_live_step_snapshot",
     "push_pod_checkpoint",
+    "reactivate_pod_epoch",
     "read_and_verify_pod_checkpoint",
     "read_pod_eviction_beacon",
     "register_pod_heartbeat",

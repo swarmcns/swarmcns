@@ -58,6 +58,82 @@ BACKLOG_PROMOTION_GATE_VERDICTS: tuple[str, ...] = (
 _PROMOTABLE_STATUSES: frozenset[str] = frozenset({"deferred", "todo"})
 
 _IDE_ID_RE = re.compile(r"\b(IDE-\d+(?:-[A-Za-z0-9]+)?)\b")
+_PRIVATE_REF_TOKEN_RE = re.compile(r"^private-ref:[0-9a-f]{8}$")
+
+
+def _safe_card_display(ep: Any, card: Any) -> str:
+    """Return stable display path or ``ObjRef.uri`` fallback for non-POSIX (``sqlite_local``) cards."""
+    c_path = getattr(card, "path", None)
+    if c_path is not None:
+        return str(ep.display(c_path))
+    c_ref = getattr(card, "ref", None)
+    if c_ref is not None and getattr(c_ref, "uri", None):
+        return str(c_ref.uri)
+    return f"{getattr(ep, 'name', 'EPIC')}/{getattr(card, 'id', 'CARD')}"
+
+
+def _scope_narrows(src_scope: str, dst_scope: str) -> bool:
+    """Return True when ``dst_scope`` is strictly narrower than or incomparable with ``src_scope`` in ``ScopeLattice``."""
+    try:
+        import cns_storage as _cs_lat
+    except ImportError:  # pragma: no cover
+        from . import cns_storage as _cs_lat  # type: ignore[no-redef]
+    s_norm = _cs_lat.normalize_scope_id("local_private" if src_scope == "_scope_conflict" else src_scope)
+    d_norm = _cs_lat.normalize_scope_id("local_private" if dst_scope == "_scope_conflict" else dst_scope)
+    return not _cs_lat.DEFAULT_SCOPE_LATTICE.leq(d_norm, s_norm)
+
+
+def _epic_has_active_split_journal(repo_root: Path, ep_obj: Any) -> bool:
+    """Return True if ``ep_obj`` carries an active/unreadable ``.splitting_to.json`` lock."""
+    try:
+        import cns_storage as _cs_sp
+    except ImportError:  # pragma: no cover
+        from . import cns_storage as _cs_sp  # type: ignore[no-redef]
+    try:
+        reg = _cs_sp.StoreRegistry.for_repo(repo_root)
+        mid = reg.mount_for_epic(str(ep_obj.name)) or _cs_sp.DEFAULT_MOUNT
+        if not reg.has_mount(mid):
+            return False
+        m_reg = reg.get_mount(mid)
+        store = m_reg.provider
+        backend_id = store.capabilities().backend_id
+        viewer = _cs_sp.ViewerContext.create(
+            "cns_backlog_split_check",
+            visible=frozenset(_cs_sp.CORE_SCOPE_TIERS) | {m_reg.default_scope},
+        )
+        prefixes: list[str] = [f"specs/{ep_obj.name}"]
+        try:
+            ep_res = Path(ep_obj.root).expanduser().resolve()
+            if m_reg.root_path is not None and ep_res.is_relative_to(Path(m_reg.root_path).expanduser().resolve()):
+                rel_p = ep_res.relative_to(Path(m_reg.root_path).expanduser().resolve()).as_posix().strip("/")
+                if rel_p and rel_p not in prefixes:
+                    prefixes.insert(0, rel_p)
+            elif ep_res.is_relative_to(repo_root.expanduser().resolve()):
+                rel_p = ep_res.relative_to(repo_root.expanduser().resolve()).as_posix().strip("/")
+                if rel_p and rel_p not in prefixes:
+                    prefixes.insert(0, rel_p)
+        except Exception:
+            pass
+        for pfx in prefixes:
+            for mdir in ("_cns", "_eos"):
+                key = f"{pfx}/{mdir}/.splitting_to.json" if pfx else f"{mdir}/.splitting_to.json"
+                try:
+                    res = store.read(_cs_sp.ObjRef(backend_id, mid, key), viewer=viewer)
+                except _cs_sp.ArtifactNotFoundError:
+                    continue
+                except Exception:
+                    return True
+                if not isinstance(res, _cs_sp.Readable):
+                    return True
+                doc = json.loads(res.as_text())
+                if not isinstance(doc, dict):
+                    return True
+                st = str(doc.get("state") or "").strip().lower()
+                if doc.get("read_only") is True or st in ("splitting", "quiesced"):
+                    return True
+    except Exception:
+        return True
+    return False
 _CARD_REF_IN_PROSE_RE = re.compile(r"\b(?:EPIC_\d+_[A-Z0-9]{3}/)?(IDE-\d+(?:-[A-Za-z0-9]+)?)\b")
 _WORD_RE = re.compile(r"[a-z0-9]{4,}")
 
@@ -424,6 +500,7 @@ def _discover_all_epics(repo_root: Path, epic_mod: Any) -> list[Any]:
     root = Path(repo_root).expanduser().resolve()
     epics: list[Any] = []
     seen: set[Path] = set()
+    seen_names: set[str] = set()
     meta_dir = next(
         (cand for cand in (root / "_cns", root / "_eos") if (cand / "EPIC.md").is_file() and (cand / "work").is_dir()),
         None,
@@ -432,6 +509,7 @@ def _discover_all_epics(repo_root: Path, epic_mod: Any) -> list[Any]:
         try:
             ep = epic_mod.load_epic(root)
             seen.add(ep.root.resolve())
+            seen_names.add(ep.name)
             epics.append(ep)
         except Exception:
             pass
@@ -439,7 +517,31 @@ def _discover_all_epics(repo_root: Path, epic_mod: Any) -> list[Any]:
         res = ep.root.resolve()
         if res not in seen:
             seen.add(res)
+            seen_names.add(ep.name)
             epics.append(ep)
+    try:
+        try:
+            import cns_storage as _cs_disc
+        except ImportError:  # pragma: no cover
+            from . import cns_storage as _cs_disc  # type: ignore[no-redef]
+        reg_disc = _cs_disc.StoreRegistry.for_repo(root)
+        for bound_ep_id, bound_mid in reg_disc.epic_bindings().items():
+            if bound_ep_id in seen_names or bound_mid == _cs_disc.DEFAULT_MOUNT or not reg_disc.has_mount(bound_mid):
+                continue
+            m_reg = reg_disc.get_mount(bound_mid)
+            cand_dir = (
+                (Path(m_reg.root_path) / "specs" / bound_ep_id)
+                if (m_reg.root_path is not None and (Path(m_reg.root_path) / "specs" / bound_ep_id).is_dir())
+                else (root / "specs" / bound_ep_id)
+            )
+            try:
+                ep_b = epic_mod.load_epic(cand_dir, repo_root=root)
+            except Exception:
+                ep_b = epic_mod.Epic(cand_dir)
+            seen_names.add(ep_b.name)
+            epics.append(ep_b)
+    except Exception:
+        pass
     return sorted(epics, key=lambda e: (e.name, str(e.root)))
 
 
@@ -608,6 +710,12 @@ def promote_card(
         raise em.CnsError(
             f"Cannot promote {clean_src_id} within the same epic {src_ep.name}; --to-epic must be a different epic"
         )
+    for checked_ep in (src_ep, dest_ep):
+        if _epic_has_active_split_journal(root, checked_ep):
+            raise em.CnsError(
+                f"Epic {checked_ep.name} is read-only during an active epic split (.splitting_to.json); "
+                "complete or roll back the split before promoting cards."
+            )
 
     eff_stages = em._effective_stages(root)
     eff_cid_re = em._effective_card_id_re(root)
@@ -940,12 +1048,39 @@ def promote_card(
     }
 
 
+def _read_epic_md_text_spi(epic: Any, epic_mod: Any) -> str | None:
+    read_fn = getattr(epic_mod, "_epic_meta_read_text", None)
+    if callable(read_fn):
+        try:
+            txt = read_fn(epic, "EPIC.md")
+            if txt is not None:
+                return str(txt)
+        except Exception:
+            pass
+    try:
+        try:
+            import cns_storage as _cs_em
+            import cns_storage_git as _cs_git_em
+        except ImportError:  # pragma: no cover
+            from . import cns_storage as _cs_em  # type: ignore[no-redef]
+            from . import cns_storage_git as _cs_git_em  # type: ignore[no-redef]
+        epic_md = epic.eos / "EPIC.md"
+        if epic_md.is_file() and not epic_md.is_symlink():
+            st = _cs_git_em.GitPlainStore(epic_md.parent)
+            res = st.read(_cs_em.ObjRef(_cs_em.DEFAULT_BACKEND, _cs_em.DEFAULT_MOUNT, "EPIC.md"), viewer=_cs_em.ViewerContext.local_cli())
+            if isinstance(res, _cs_em.Readable):
+                return res.as_text()
+    except Exception:
+        return None
+    return None
+
+
 def _read_epic_status(epic: Any, epic_mod: Any) -> str:
-    epic_md = epic.eos / "EPIC.md"
-    if not epic_md.is_file():
+    raw = _read_epic_md_text_spi(epic, epic_mod)
+    if not raw:
         return ""
     try:
-        fm_text, _body, _n = epic_mod.split_front_matter(epic_md.read_text(encoding="utf-8", errors="replace"))
+        fm_text, _body, _n = epic_mod.split_front_matter(raw)
         meta = cns_config.yaml_safe_load(fm_text or "") or {}
         if isinstance(meta, dict):
             return str(meta.get("status") or "").strip().lower()
@@ -1380,6 +1515,18 @@ def _resolve_epic_effective_scope(
             )
             if mnt_floor:
                 ep_scope = _cs_git_bl._clamp_boundary_scope(ep_scope, mnt_floor)
+        if repo_res is not None:
+            try:
+                import cns_storage as _cs_reg_bl
+            except ImportError:  # pragma: no cover
+                from . import cns_storage as _cs_reg_bl  # type: ignore[no-redef]
+            reg_bl = _cs_reg_bl.StoreRegistry.for_repo(repo_res)
+            bound_mid = reg_bl.mount_for_epic(str(epic.name))
+            if bound_mid and bound_mid != _cs_reg_bl.DEFAULT_MOUNT and reg_bl.has_mount(bound_mid):
+                bm_scope = reg_bl.get_mount(bound_mid).default_scope
+                ep_scope = _cs_git_bl._clamp_boundary_scope(
+                    ep_scope, _cs_git_bl.normalize_scope_id(bm_scope)
+                )
         if eff_sidecar_map and repo_res is not None:
             sc_floor = _sidecar_epic_scope_floor_strict(
                 epic,
@@ -1662,7 +1809,7 @@ def _scan_overlap_partition(
             findings.append({
                 "code": "warn_shipped_backlog_overlap",
                 "verdict": "warn_shipped_backlog_overlap",
-                "path": dep_ep.display(d_card.path),
+                "path": _safe_card_display(dep_ep, d_card),
                 "uid": d_uid,
                 "card_id": d_card.id,
                 "title": d_card.title,
@@ -1878,7 +2025,36 @@ def validate_epic_promotion_links(
 
     all_epics = _discover_all_epics(eff_root, em)
     epics_by_id = {ep.name: ep for ep in all_epics}
-    has_other_epics = any(ep.root.resolve() != epic.root.resolve() for ep in all_epics)
+    epics_by_id.setdefault(epic.name, epic)
+    has_other_epics = any(ep.name != epic.name or ep.root.resolve() != epic.root.resolve() for ep in all_epics)
+
+    policy_vl = cns_privacy.load_privacy_policy(eff_root)
+    streams_vl = cns_privacy._load_all_configured_streams(eff_root)
+    epic_scope_cache: dict[str, str] = {}
+
+    def _epic_scope_for(ep_obj: Any) -> str:
+        if ep_obj.name in epic_scope_cache:
+            return epic_scope_cache[ep_obj.name]
+        ep_m = _read_epic_meta_dict(ep_obj, em)
+        _is_p, ep_sc = _resolve_epic_effective_scope(
+            ep_obj,
+            ep_m,
+            repo_root=eff_root,
+            policy=policy_vl,
+            configured_streams=streams_vl,
+        )
+        epic_scope_cache[ep_obj.name] = ep_sc
+        return ep_sc
+
+    def _card_scope_for(ep_obj: Any, card_obj: Any) -> str:
+        ep_sc = _epic_scope_for(ep_obj)
+        return _resolve_card_effective_scope(
+            ep_obj,
+            card_obj,
+            ep_sc,
+            repo_root=eff_root,
+            policy=policy_vl,
+        )
 
     cards_cache: dict[str, dict[str, Any]] = {epic.name: cards}
 
@@ -1894,8 +2070,23 @@ def validate_epic_promotion_links(
                 except Exception:
                     ep_obj = None
         if ep_obj is None:
+            try:
+                try:
+                    import cns_storage as _cs_vl
+                except ImportError:  # pragma: no cover
+                    from . import cns_storage as _cs_vl  # type: ignore[no-redef]
+                reg_vl = _cs_vl.StoreRegistry.for_repo(eff_root)
+                b_mid = reg_vl.mount_for_epic(epic_id)
+                if b_mid and reg_vl.has_mount(b_mid):
+                    ep_obj = em.Epic(eff_root / "specs" / epic_id)
+            except Exception:
+                ep_obj = None
+        if ep_obj is None:
             return None
+        epics_by_id[epic_id] = ep_obj
         loaded, _ = em.load_cards(ep_obj)
+        if not loaded and epic_id not in {e.name for e in all_epics}:
+            return None
         cards_cache[epic_id] = loaded
         return loaded
 
@@ -1903,6 +2094,7 @@ def validate_epic_promotion_links(
         if c.error:
             continue
         uid = f"{epic.name}/{c.id}"
+        c_scope = _card_scope_for(epic, c)
         pf = c.opt("promoted_from")
         if pf:
             m = eff_moved_re.match(pf)
@@ -1936,16 +2128,50 @@ def validate_epic_promotion_links(
                     f"{c.id}: promoted_from {pf!r} has unclosed source card {pf} (status={src_card.status!r}; "
                     f"expected status: moved with moved_to: {uid}) (error_unclosed_promoted_source)"
                 )
-            elif src_card.status != "moved" or src_card.opt("moved_to") != uid:
-                errors.append(
-                    f"{c.id}: promoted_from {pf!r} disagrees with source card {pf} "
-                    f"(status={src_card.status!r}, moved_to={src_card.opt('moved_to')!r}; expected moved_to={uid!r}) "
-                    f"(error_mismatched_promotion_link)"
-                )
+            else:
+                src_ep_obj = epics_by_id.get(src_epic_id, epic)
+                src_scope = _card_scope_for(src_ep_obj, src_card)
+                src_mt = (src_card.opt("moved_to") or "").strip()
+                accepted_mts = {uid}
+                if _scope_narrows(src_scope, c_scope):
+                    accepted_mts.add(cns_privacy.private_ref_token(uid))
+                if src_card.status != "moved" or src_mt not in accepted_mts:
+                    errors.append(
+                        f"{c.id}: promoted_from {pf!r} disagrees with source card {pf} "
+                        f"(status={src_card.status!r}, moved_to={src_card.opt('moved_to')!r}; expected moved_to={uid!r}) "
+                        f"(error_mismatched_promotion_link)"
+                    )
 
         if c.status == "moved":
             mt = c.opt("moved_to")
-            if mt and eff_moved_re.match(mt):
+            if mt and _PRIVATE_REF_TOKEN_RE.match(mt.strip()):
+                tok = mt.strip()
+                for cand_ep in all_epics:
+                    if cand_ep.name == epic.name:
+                        continue
+                    cand_cards = _load_epic_cards(cand_ep.name)
+                    if not cand_cards:
+                        continue
+                    for cand_cid, cand_card in cand_cards.items():
+                        if cand_card.error:
+                            continue
+                        cand_uid = f"{cand_ep.name}/{cand_cid}"
+                        if cns_privacy.private_ref_token(cand_uid) != tok:
+                            continue
+                        cand_scope = _card_scope_for(cand_ep, cand_card)
+                        if not _scope_narrows(c_scope, cand_scope):
+                            errors.append(
+                                f"{c.id}: moved_to {mt!r} uses redacted private-ref token for non-narrowed target "
+                                f"(error_mismatched_promotion_link)"
+                            )
+                        else:
+                            dest_pf = cand_card.opt("promoted_from")
+                            if dest_pf and dest_pf not in (uid, c.id):
+                                errors.append(
+                                    f"{c.id}: moved_to {mt!r} conflicts with target card promoted_from value "
+                                    f"(expected {uid!r}) (error_mismatched_promotion_link)"
+                                )
+            elif mt and eff_moved_re.match(mt):
                 m_mt = eff_moved_re.match(mt)
                 assert m_mt is not None
                 dest_epic_id, dest_card_id = m_mt.group(1), m_mt.group(2)
@@ -2013,6 +2239,8 @@ def audit_backlog_reconciliation(
     cards_by_epic: dict[str, dict[str, Any]] = {}
     cards_by_uid: dict[str, tuple[Any, Any]] = {}
     cards_by_id: dict[str, list[tuple[Any, Any]]] = {}
+    card_scope_by_uid: dict[str, str] = {}
+    hidden_by_viewer_count = 0
 
     for ep in raw_epics:
         ep_meta = _read_epic_meta_dict(ep, em)
@@ -2029,6 +2257,7 @@ def audit_backlog_reconciliation(
             sidecar_failed=bl_sidecar_failed,
         )
         if not _viewer_can_see_scope(eff_viewer, ep_scope_id):
+            hidden_by_viewer_count += 1
             continue
         epics.append(ep)
         epic_status_by_id[ep.name] = _read_epic_status(ep, em)
@@ -2036,7 +2265,9 @@ def audit_backlog_reconciliation(
         filtered_cards: dict[str, Any] = {}
         for cid, c in cards.items():
             if getattr(c, "read_state", "readable") in ("locked", "redacted"):
+                hidden_by_viewer_count += 1
                 continue
+            c_scope_id = ep_scope_id
             if not c.error:
                 c_scope_id = _resolve_card_effective_scope(
                     ep,
@@ -2049,14 +2280,40 @@ def audit_backlog_reconciliation(
                     sidecar_failed=bl_sidecar_failed,
                 )
                 if not _viewer_can_see_scope(eff_viewer, c_scope_id):
+                    hidden_by_viewer_count += 1
                     continue
             filtered_cards[cid] = c
             if c.error:
                 continue
             uid = f"{ep.name}/{c.id}"
             cards_by_uid[uid] = (ep, c)
+            card_scope_by_uid[uid] = c_scope_id
             cards_by_id.setdefault(c.id, []).append((ep, c))
         cards_by_epic[ep.name] = filtered_cards
+
+    viewer_has_unseen_scopes = bool(
+        hidden_by_viewer_count > 0
+        or exclude_private
+        or not (
+            _viewer_can_see_scope(eff_viewer, "repo_private")
+            and _viewer_can_see_scope(eff_viewer, "local_private")
+        )
+    )
+    if not viewer_has_unseen_scopes:
+        try:
+            import cns_storage as _cs_chk_bl
+
+            reg_chk = _cs_chk_bl.StoreRegistry.for_repo(root)
+            for _m in reg_chk.list_mounts():
+                if not _viewer_can_see_scope(eff_viewer, reg_chk.get_mount(_m).default_scope):
+                    viewer_has_unseen_scopes = True
+                    break
+        except Exception:
+            pass
+
+    visible_by_priv_token: dict[str, str] = {
+        cns_privacy.private_ref_token(u): u for u in cards_by_uid
+    }
 
     hard_errors: list[dict[str, Any]] = []
 
@@ -2065,7 +2322,7 @@ def audit_backlog_reconciliation(
             if c.error:
                 continue
             uid = f"{ep.name}/{c.id}"
-            rel_path = ep.display(c.path)
+            rel_path = _safe_card_display(ep, c)
 
             # 1. Check promoted_from backlinks (accept bare INB-YYYYMMDD-NNN Ship-to-Notify intake tokens)
             pf = c.opt("promoted_from")
@@ -2107,7 +2364,7 @@ def audit_backlog_reconciliation(
                     else:
                         src_ep, src_card = cards_by_uid[src_uid]
                         src_is_open = src_card.status in em.OPEN_STATUSES
-                        src_mt = src_card.opt("moved_to")
+                        src_mt = (src_card.opt("moved_to") or "").strip()
                         dest_complete = epic_status_by_id.get(ep.name) == "complete"
                         dest_is_priv_split = (
                             (
@@ -2118,7 +2375,15 @@ def audit_backlog_reconciliation(
                             and not src_mt
                             and src_card.status in ("done", "dropped")
                         )
-                        links_match = (src_card.status == "moved" and src_mt == uid) or dest_is_priv_split
+                        src_sc = card_scope_by_uid.get(src_uid, "public")
+                        dst_sc = card_scope_by_uid.get(uid, "public")
+                        narrowed_tok_ok = (
+                            _scope_narrows(src_sc, dst_sc)
+                            and src_mt == cns_privacy.private_ref_token(uid)
+                        )
+                        links_match = (
+                            src_card.status == "moved" and (src_mt == uid or narrowed_tok_ok)
+                        ) or dest_is_priv_split
                         verdict = evaluate_backlog_promotion_gate(
                             src_is_open=src_is_open,
                             has_moved_to=bool(src_mt) or dest_is_priv_split,
@@ -2131,7 +2396,7 @@ def audit_backlog_reconciliation(
                             hard_errors.append({
                                 "code": verdict,
                                 "verdict": verdict,
-                                "path": src_ep.display(src_card.path),
+                                "path": _safe_card_display(src_ep, src_card),
                                 "uid": src_uid,
                                 "src_uid": src_uid,
                                 "dest_uid": uid,
@@ -2163,6 +2428,62 @@ def audit_backlog_reconciliation(
             # 2. Check moved_to forward links (tolerating pre-S1-04 destination cards without promoted_from)
             mt = c.opt("moved_to")
             if mt:
+                clean_mt = mt.strip()
+                if _PRIVATE_REF_TOKEN_RE.match(clean_mt):
+                    if c.status != "moved":
+                        hard_errors.append({
+                            "code": "error_mismatched_promotion_link",
+                            "verdict": "error_mismatched_promotion_link",
+                            "path": rel_path,
+                            "uid": uid,
+                            "moved_to": mt,
+                            "summary": f"{uid}: sets moved_to {mt!r} while status is {c.status!r} (expected 'moved').",
+                            "recommendation": f"Set status to 'moved' or remove moved_to on {uid}.",
+                        })
+                    elif clean_mt in visible_by_priv_token:
+                        matched_dest_uid = visible_by_priv_token[clean_mt]
+                        src_sc = card_scope_by_uid.get(uid, "public")
+                        dst_sc = card_scope_by_uid.get(matched_dest_uid, "local_private")
+                        if not _scope_narrows(src_sc, dst_sc):
+                            hard_errors.append({
+                                "code": "error_mismatched_promotion_link",
+                                "verdict": "error_mismatched_promotion_link",
+                                "path": rel_path,
+                                "uid": uid,
+                                "moved_to": mt,
+                                "summary": (
+                                    f"{uid}: moved_to {mt!r} uses redacted private-ref token for non-narrowed target."
+                                ),
+                                "recommendation": f"Use direct '<EPIC_ID>/<CARD_ID>' moved_to when scope does not narrow.",
+                            })
+                        else:
+                            _dest_ep_r, dest_card_r = cards_by_uid[matched_dest_uid]
+                            dest_pf_r = dest_card_r.opt("promoted_from")
+                            if dest_pf_r and dest_pf_r not in (uid, c.id):
+                                hard_errors.append({
+                                    "code": "error_mismatched_promotion_link",
+                                    "verdict": "error_mismatched_promotion_link",
+                                    "path": rel_path,
+                                    "uid": uid,
+                                    "src_uid": uid,
+                                    "moved_to": mt,
+                                    "summary": (
+                                        f"{uid} has moved_to {mt!r}, but narrowed target card has conflicting promoted_from."
+                                    ),
+                                    "recommendation": f"Align moved_to on {uid} and promoted_from on target card.",
+                                })
+                    elif not viewer_has_unseen_scopes:
+                        hard_errors.append({
+                            "code": "error_mismatched_promotion_link",
+                            "verdict": "error_mismatched_promotion_link",
+                            "path": rel_path,
+                            "uid": uid,
+                            "moved_to": mt,
+                            "summary": f"{uid}: moved_to {mt!r} does not match any narrowed card in repository.",
+                            "recommendation": f"Fix moved_to on {uid} to reference an existing narrowed target card.",
+                        })
+                    continue
+
                 m_mt = eff_moved_re.match(mt)
                 if not m_mt:
                     hard_errors.append({
@@ -2470,11 +2791,11 @@ def classify_next_batch_tier(
 
 
 def _read_epic_meta_dict(epic: Any, epic_mod: Any) -> dict[str, Any]:
-    epic_md = epic.eos / "EPIC.md"
-    if not epic_md.is_file() or epic_md.is_symlink():
+    raw = _read_epic_md_text_spi(epic, epic_mod)
+    if not raw:
         return {}
     try:
-        fm_text, _body, _n = epic_mod.split_front_matter(epic_md.read_text(encoding="utf-8", errors="replace"))
+        fm_text, _body, _n = epic_mod.split_front_matter(raw)
         meta = cns_config.yaml_safe_load(fm_text or "") or {}
         return dict(meta) if isinstance(meta, dict) else {}
     except Exception:

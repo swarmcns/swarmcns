@@ -26,6 +26,8 @@ Provides:
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 from dataclasses import dataclass, field
 import copy
 import functools
@@ -40,6 +42,7 @@ from typing import (
     Any,
     Callable,
     Iterable,
+    Iterator,
     Literal,
     Mapping,
     Protocol,
@@ -1084,6 +1087,12 @@ class MountRegistration:
 
 
 _RELOCATION_CONTROL_NAMES: frozenset[str] = frozenset({".relocating_to.json", "relocated_to.json"})
+_SPLIT_CONTROL_NAMES: frozenset[str] = frozenset({".splitting_to.json"})
+_SPLIT_ENGINE_ACTORS: frozenset[str] = frozenset({"cns_epic_split"})
+_SPLIT_ENGINE_WRITE_BYPASS: contextvars.ContextVar[frozenset[tuple[str, str]]] = contextvars.ContextVar(
+    "cns_split_engine_write_bypass",
+    default=frozenset(),
+)
 
 
 def extract_epic_meta_prefix(logical_key: str) -> tuple[str, str] | None:
@@ -1108,6 +1117,43 @@ def is_relocation_control_key(logical_key: str) -> bool:
     if len(parts) < 2:
         return False
     return parts[-2] in ("_cns", "_eos") and parts[-1] in _RELOCATION_CONTROL_NAMES
+
+
+def is_split_control_key(logical_key: str) -> bool:
+    """Return True strictly for ``.splitting_to.json`` crash-safe split journal keys inside ``_cns/`` or ``_eos/``."""
+    norm = str(logical_key or "").replace("\\", "/").strip("/")
+    parts = norm.split("/")
+    if len(parts) < 2:
+        return False
+    return parts[-2] in ("_cns", "_eos") and parts[-1] in _SPLIT_CONTROL_NAMES
+
+
+@contextlib.contextmanager
+def allow_split_engine_writes(mount_id: str, epic_prefix: str) -> Iterator[None]:
+    """Temporarily authorize ``cns_epic_split`` tombstone/rollback writes under an active ``.splitting_to.json`` lock."""
+    clean_mount = str(mount_id or "").strip()
+    clean_prefix = str(epic_prefix or "").replace("\\", "/").strip("/")
+    current = _SPLIT_ENGINE_WRITE_BYPASS.get()
+    token = _SPLIT_ENGINE_WRITE_BYPASS.set(current | {(clean_mount, clean_prefix)})
+    try:
+        yield
+    finally:
+        _SPLIT_ENGINE_WRITE_BYPASS.reset(token)
+
+
+def is_split_engine_write_allowed(
+    mount_id: str,
+    epic_prefix: str,
+    *,
+    actor: str = "",
+) -> bool:
+    """Return True when the active execution context or explicit ``actor`` is the split cutover engine."""
+    if str(actor or "").strip() in _SPLIT_ENGINE_ACTORS:
+        return True
+    clean_mount = str(mount_id or "").strip()
+    clean_prefix = str(epic_prefix or "").replace("\\", "/").strip("/")
+    allowed = _SPLIT_ENGINE_WRITE_BYPASS.get()
+    return (clean_mount, clean_prefix) in allowed or ("*", clean_prefix) in allowed
 
 
 class _ClassOrInstanceMethod:
@@ -1297,11 +1343,42 @@ class StoreRegistry:
             Path(repo_root).expanduser().resolve() if repo_root is not None else None
         )
         self._mounts: dict[str, MountRegistration] = {}
+        self._lazy_mounts: dict[
+            str,
+            tuple[Callable[[], tuple[ArtifactStoreProvider, Path | None, ScopeId]], Path | None, str, ScopeId, tuple[str, ...]],
+        ] = {}
+        self._lazy_lock = threading.RLock()
         self._epic_to_mount: dict[str, str] = {}
 
     @property
     def repo_root(self) -> Path | None:
         return self._repo_root
+
+    def _register_lazy_mount(
+        self,
+        mount_id: str,
+        builder: Callable[[], tuple[ArtifactStoreProvider, Path | None, ScopeId]],
+        *,
+        hint_root_path: Path | None,
+        backend_id: str,
+        default_scope: ScopeId,
+        epics: Iterable[str] = (),
+    ) -> None:
+        validate_mount_id(mount_id)
+        validate_scope_id(default_scope)
+        if mount_id in self._mounts or mount_id in self._lazy_mounts:
+            raise StorageError(f"Mount {mount_id!r} is already registered")
+        clean_epics = tuple(sorted({str(e).strip() for e in (epics or ()) if str(e).strip()}))
+        for ep_id in clean_epics:
+            prev_owner = self._epic_to_mount.get(ep_id)
+            if prev_owner is not None and prev_owner != mount_id:
+                raise StorageError(
+                    f"Single-authoritative-mount violation: epic {ep_id!r} is bound to both "
+                    f"{prev_owner!r} and {mount_id!r}"
+                )
+        self._lazy_mounts[mount_id] = (builder, hint_root_path, backend_id, default_scope, clean_epics)
+        for ep_id in clean_epics:
+            self._epic_to_mount[ep_id] = mount_id
 
     def register_mount(
         self,
@@ -1319,7 +1396,7 @@ class StoreRegistry:
         caps = provider.capabilities()
         if not isinstance(caps, StoreCapabilities):
             raise TypeError("provider.capabilities() must return StoreCapabilities")
-        if mount_id in self._mounts and not replace:
+        if (mount_id in self._mounts or mount_id in self._lazy_mounts) and not replace:
             raise StorageError(f"Mount {mount_id!r} is already registered")
 
         resolved_root: Path | None = None
@@ -1340,10 +1417,16 @@ class StoreRegistry:
                     f"{prev_owner!r} and {mount_id!r}"
                 )
 
-        if replace and mount_id in self._mounts:
-            for prev_ep in self._mounts[mount_id].epics:
-                if self._epic_to_mount.get(prev_ep) == mount_id:
-                    del self._epic_to_mount[prev_ep]
+        if replace:
+            if mount_id in self._mounts:
+                for prev_ep in self._mounts[mount_id].epics:
+                    if self._epic_to_mount.get(prev_ep) == mount_id:
+                        del self._epic_to_mount[prev_ep]
+            if mount_id in self._lazy_mounts:
+                for prev_ep in self._lazy_mounts[mount_id][4]:
+                    if self._epic_to_mount.get(prev_ep) == mount_id:
+                        del self._epic_to_mount[prev_ep]
+                del self._lazy_mounts[mount_id]
 
         reg = MountRegistration(
             mount_id=mount_id,
@@ -1394,17 +1477,36 @@ class StoreRegistry:
         return None
 
     def has_mount(self, mount_id: str) -> bool:
-        return mount_id in self._mounts
+        return mount_id in self._mounts or mount_id in self._lazy_mounts
 
     def list_mounts(self) -> tuple[str, ...]:
         """Return registered mount IDs in canonical lexicographic order."""
-        return tuple(sorted(self._mounts))
+        return tuple(sorted(set(self._mounts) | set(self._lazy_mounts)))
 
     def get_mount(self, mount_id: str = DEFAULT_MOUNT) -> MountRegistration:
         reg = self._mounts.get(mount_id)
-        if reg is None:
-            raise MountNotFoundError(f"Mount {mount_id!r} is not registered")
-        return reg
+        if reg is not None:
+            return reg
+        with self._lazy_lock:
+            reg = self._mounts.get(mount_id)
+            if reg is not None:
+                return reg
+            lazy_spec = self._lazy_mounts.get(mount_id)
+            if lazy_spec is None:
+                raise MountNotFoundError(f"Mount {mount_id!r} is not registered")
+            builder, _hint_root, _backend_id, _def_scope, clean_epics = lazy_spec
+            store, m_root, m_scope = builder()
+            resolved_root = Path(m_root).expanduser().resolve() if (store.capabilities().posix_path_backed and m_root is not None) else None
+            reg = MountRegistration(
+                mount_id=mount_id,
+                provider=store,
+                root_path=resolved_root,
+                default_scope=m_scope,
+                epics=clean_epics,
+            )
+            self._mounts[mount_id] = reg
+            del self._lazy_mounts[mount_id]
+            return reg
 
     def get_provider(self, mount_id: str = DEFAULT_MOUNT) -> ArtifactStoreProvider:
         return self.get_mount(mount_id).provider
@@ -1426,12 +1528,87 @@ class StoreRegistry:
 
     @classmethod
     def _lazy_load_repo_storage_config(cls, root: Path) -> Mapping[str, Any] | None:
-        """Lazily read local ``cns_repo_config.yaml`` only if it declares ``storage:`` or ``extensions:``.
+        """Lazily read local ``cns_repo_config.yaml`` (or ``PORTABLE_EOS_CONFIG``) only if it declares ``storage:`` or ``extensions:``.
 
         Preserves zero ``yaml``/``sqlite3``/``cns_extensions``/``entry_points()`` overhead on
         default ``git_plain`` repositories. Uses a bounded stat-keyed cache invalidated on any
-        candidate ``lstat`` change (mode/symlink/inode/size/mtime_ns) and never caches errors.
+        candidate ``lstat`` change (mode/symlink/inode/size/mtime_ns), fails closed with
+        :class:`StorageError` on unexpected read/parse errors, and never caches errors.
         """
+        raw_env_override = ""
+        has_config_env = any(
+            k.endswith(("_CNS_CONFIG", "_EOS_CONFIG")) and os.environ.get(k, "").strip()
+            for k in os.environ
+        )
+        if has_config_env:
+            try:
+                if __package__:
+                    from . import cns_config as _env_cfg_mod
+                else:
+                    import cns_config as _env_cfg_mod  # type: ignore[no-redef]
+                for env_name in (
+                    getattr(_env_cfg_mod, "CONFIG_ENV_VAR", ""),
+                    getattr(_env_cfg_mod, "LEGACY_CONFIG_ENV_VAR", ""),
+                    "PORTABLE_CNS_CONFIG",
+                    "PORTABLE_EOS_CONFIG",
+                ):
+                    if env_name and os.environ.get(env_name, "").strip():
+                        raw_env_override = os.environ[env_name].strip()
+                        break
+            except ImportError:
+                raw_env_override = (
+                    os.environ.get("PORTABLE_CNS_CONFIG", "").strip()
+                    or os.environ.get("PORTABLE_EOS_CONFIG", "").strip()
+                )
+
+        storage_or_ext_re = re.compile(
+            r'(?:^\s*|[{\[,]\s*)["\']?(?:storage|extensions)["\']?\s*:',
+            re.MULTILINE,
+        )
+
+        if raw_env_override:
+            env_path = Path(raw_env_override).expanduser()
+            if not env_path.is_absolute():
+                env_path = Path.cwd() / env_path
+            try:
+                env_st = os.lstat(os.fspath(env_path))
+            except FileNotFoundError as exc:
+                raise StorageError(f"Configured PORTABLE/CNS config file does not exist: {env_path}") from exc
+            except OSError as exc:
+                raise StorageError(f"Failed stating configured PORTABLE/CNS config {env_path}: {exc}") from exc
+            if stat.S_ISLNK(env_st.st_mode) or not stat.S_ISREG(env_st.st_mode):
+                raise StorageError(f"Configured PORTABLE/CNS config must be a regular non-symlink file: {env_path}")
+            try:
+                if __package__:
+                    from . import cns_storage_git as _gp_env_mod
+                else:
+                    import cns_storage_git as _gp_env_mod  # type: ignore[no-redef]
+                env_store = _gp_env_mod.GitPlainStore(env_path.parent)
+                env_res = env_store.read(
+                    ObjRef(backend=DEFAULT_BACKEND, mount=DEFAULT_MOUNT, logical_key=env_path.name),
+                    viewer=ViewerContext.local_cli(),
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise StorageError(f"Failed reading configured PORTABLE/CNS config {env_path}: {exc}") from exc
+            if not isinstance(env_res, Readable):
+                raise StorageError(f"Configured PORTABLE/CNS config {env_path} is not readable ({type(env_res).__name__})")
+            env_text = env_res.as_text()
+            if not storage_or_ext_re.search(env_text):
+                return None
+            try:
+                if __package__:
+                    from . import cns_config as _cfg_mod_env
+                else:
+                    import cns_config as _cfg_mod_env  # type: ignore[no-redef]
+                parsed_env = _cfg_mod_env.yaml_safe_load(env_text)
+            except Exception as exc:  # noqa: BLE001
+                raise StorageError(f"Failed parsing storage config from {env_path}: {exc}") from exc
+            if parsed_env is None:
+                return None
+            if not isinstance(parsed_env, Mapping):
+                raise StorageError(f"Repository config {env_path} must be a YAML/JSON mapping")
+            return dict(parsed_env)
+
         candidates = (
             "cns/cns_repo_config.yaml",
             "eos/cns_repo_config.yaml",
@@ -1453,14 +1630,17 @@ class StoreRegistry:
             cand_str = os.path.join(root_str, rel)
             try:
                 st = os.lstat(cand_str)
-            except OSError:
+            except FileNotFoundError:
                 sig_items.append((rel, None))
                 continue
+            except OSError as exc:
+                raise StorageError(f"Failed stating repository config candidate {cand_str}: {exc}") from exc
             sig_items.append((rel, (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns)))
             if stat.S_ISLNK(st.st_mode):
-                has_symlink = True
-                continue
-            if cfg_rel is None and stat.S_ISREG(st.st_mode):
+                raise StorageError(f"Repository config file must not be a symlink: {cand_str}")
+            if not stat.S_ISREG(st.st_mode):
+                raise StorageError(f"Repository config candidate is not a regular file: {cand_str}")
+            if cfg_rel is None:
                 cfg_rel = rel
                 cfg_path = root / rel
         if cfg_rel is None or cfg_path is None:
@@ -1498,12 +1678,21 @@ class StoreRegistry:
             gp_store = factory(root)
             cfg_ref = ObjRef(backend=DEFAULT_BACKEND, mount=DEFAULT_MOUNT, logical_key=cfg_rel)
             read_res = gp_store.read(cfg_ref, viewer=ViewerContext.local_cli())
-            if not isinstance(read_res, Readable):
-                return None
-            raw_text = read_res.as_text()
-        except Exception:  # noqa: BLE001
+        except ArtifactNotFoundError:
             return None
-        if not re.search(r"^(?:storage|extensions)\s*:", raw_text, re.MULTILINE):
+        except StorageError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise StorageError(f"Failed reading repository storage config {cfg_path}: {exc}") from exc
+        if not isinstance(read_res, Readable):
+            raise StorageError(
+                f"Repository storage config {cfg_path} is not readable ({type(read_res).__name__})"
+            )
+        try:
+            raw_text = read_res.as_text()
+        except Exception as exc:  # noqa: BLE001
+            raise StorageError(f"Failed decoding repository storage config {cfg_path}: {exc}") from exc
+        if not storage_or_ext_re.search(raw_text):
             if not has_symlink:
                 with _LAZY_STORAGE_CFG_LOCK:
                     if len(_LAZY_STORAGE_CFG_CACHE) >= _LAZY_STORAGE_CFG_MAX:
@@ -1515,10 +1704,12 @@ class StoreRegistry:
                 from . import cns_config as _cfg_mod
             else:
                 import cns_config as _cfg_mod  # type: ignore[no-redef]
-            loaded = _cfg_mod.load_repo_config(cfg_path, repo_root=root)
+            loaded = _cfg_mod.yaml_safe_load(raw_text)
         except Exception as exc:  # noqa: BLE001
             raise StorageError(f"Failed to load storage config from {cfg_path}: {exc}") from exc
-        result = loaded if isinstance(loaded, Mapping) else None
+        if loaded is not None and not isinstance(loaded, Mapping):
+            raise StorageError(f"Repository storage config {cfg_path} must be a YAML/JSON mapping")
+        result = dict(loaded) if isinstance(loaded, Mapping) else None
         if not has_symlink:
             with _LAZY_STORAGE_CFG_LOCK:
                 if len(_LAZY_STORAGE_CFG_CACHE) >= _LAZY_STORAGE_CFG_MAX:
@@ -1685,13 +1876,21 @@ class StoreRegistry:
                         from . import cns_storage_companion_git as companion_mod
                     else:
                         import cns_storage_companion_git as companion_mod  # type: ignore[no-redef]
-                store = companion_mod.CompanionGitStore(
-                    mount_path,
-                    mount_id=mid,
-                    primary_repo_root=root,
-                    default_scope=m_scope,
-                    allow_plaintext_disk_index=allow_disk_idx,
-                )
+                if allow_disk_idx and hasattr(companion_mod, "get_companion_git_store"):
+                    store = companion_mod.get_companion_git_store(
+                        mount_path,
+                        mount_id=mid,
+                        primary_repo_root=root,
+                        default_scope=m_scope,
+                    )
+                else:
+                    store = companion_mod.CompanionGitStore(
+                        mount_path,
+                        mount_id=mid,
+                        primary_repo_root=root,
+                        default_scope=m_scope,
+                        allow_plaintext_disk_index=allow_disk_idx,
+                    )
                 return store, store.mount_root, m_scope
             if backend_name == "sqlite_local":
                 raw_db_dir = mspec.get("db_dir")
@@ -1820,11 +2019,29 @@ class StoreRegistry:
             if mid == DEFAULT_MOUNT:
                 raise StorageError(f"storage.mounts cannot override reserved mount_id {DEFAULT_MOUNT!r}")
             backend = str(mspec.get("backend") or "companion_git").strip()
-            store, m_root, m_scope = _build_configured_store(backend, mid, mspec)
             raw_epics = mspec.get("epics")
             bound_epics: tuple[str, ...] = ()
             if isinstance(raw_epics, Sequence) and not isinstance(raw_epics, (str, bytes)):
                 bound_epics = tuple(str(x).strip() for x in raw_epics if str(x).strip())
+            if backend == "companion_git":
+                raw_cpath = mspec.get("path")
+                if not isinstance(raw_cpath, str) or not raw_cpath.strip():
+                    raise StorageError(f"companion_git mount {mid!r} requires a non-empty 'path'")
+                hint_cpath = Path(raw_cpath.strip()).expanduser()
+                if not hint_cpath.is_absolute():
+                    hint_cpath = root / hint_cpath
+                c_scope = validate_scope_id(mspec.get("default_scope") or SCOPE_REPO_PRIVATE)
+                mspec_copy = dict(mspec)
+                registry._register_lazy_mount(
+                    mid,
+                    lambda _b=backend, _m=mid, _s=mspec_copy: _build_configured_store(_b, _m, _s),
+                    hint_root_path=hint_cpath,
+                    backend_id="companion_git",
+                    default_scope=c_scope,
+                    epics=bound_epics,
+                )
+                continue
+            store, m_root, m_scope = _build_configured_store(backend, mid, mspec)
             registry.register_mount(
                 mid,
                 store,
@@ -1870,6 +2087,16 @@ class StoreRegistry:
                     posix_candidates.append(
                         (-len(m_root_res.parts), 0 if mid != DEFAULT_MOUNT else 1, mid, m_reg.root_path, m_caps.backend_id)
                     )
+                for mid, (_builder, hint_root, lazy_backend, _lscope, _lepics) in list(self_or_none._lazy_mounts.items()):
+                    if hint_root is None:
+                        continue
+                    try:
+                        m_root_res = hint_root.expanduser().resolve()
+                    except OSError:
+                        continue
+                    posix_candidates.append(
+                        (-len(m_root_res.parts), 0 if mid != DEFAULT_MOUNT else 1, mid, hint_root, lazy_backend)
+                    )
                 posix_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
                 for _depth, _prio, mid, m_root, m_backend in posix_candidates:
                     matched = False
@@ -1881,9 +2108,10 @@ class StoreRegistry:
                         except ValueError:
                             continue
                     if matched:
+                        resolved_m = self_or_none.get_mount(mid)
                         mount = mid
-                        base_root = m_root
-                        backend = m_backend
+                        base_root = resolved_m.root_path if resolved_m.root_path is not None else m_root
+                        backend = resolved_m.provider.capabilities().backend_id
                         break
             if backend is None:
                 if self_or_none.has_mount(mount):
@@ -2308,12 +2536,17 @@ __all__ = [
     "VersionConflictError",
     "ViewerContext",
     "WriteResult",
+    "allow_split_engine_writes",
     "assert_projection_sink_read_only",
     "check_projection_sink_admissibility",
     "compute_viewer_clearance_hash",
     "evaluate_multi_scope_visibility_gate",
+    "extract_epic_meta_prefix",
     "filter_projection_record_metadata",
     "from_uri",
+    "is_relocation_control_key",
+    "is_split_control_key",
+    "is_split_engine_write_allowed",
     "is_valid_scope_id",
     "normalize_scope_id",
     "parse_obj_ref",

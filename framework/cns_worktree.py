@@ -262,8 +262,21 @@ def _realpath_path(path: Path | str) -> Path:
 
 
 def _read_utf8_text(path: Path) -> str:
-    """Read UTF-8 text from ``path`` with replacement decoding."""
-    return path.read_text(encoding="utf-8", errors="replace")
+    """Read UTF-8 text from ``path`` via Storage SPI ``GitPlainStore`` (zero raw file IO)."""
+    if __package__:
+        from . import cns_storage as _cs_wt
+        from . import cns_storage_git as _cs_git_wt
+    else:  # pragma: no cover
+        import cns_storage as _cs_wt  # type: ignore[no-redef]
+        import cns_storage_git as _cs_git_wt  # type: ignore[no-redef]
+    p_obj = Path(path)
+    store = _cs_git_wt.GitPlainStore(p_obj.parent)
+    ref = _cs_wt.ObjRef(_cs_wt.DEFAULT_BACKEND, _cs_wt.DEFAULT_MOUNT, p_obj.name)
+    res = store.read(ref, viewer=_cs_wt.ViewerContext.local_cli())
+    if not isinstance(res, _cs_wt.Readable):
+        raise OSError(f"Artifact is not readable: {p_obj}")
+    raw = res.content
+    return raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
 
 
 def _run_git(
@@ -767,16 +780,16 @@ def check_git_index_lock_preflight(
         warning = (
             f"Stale Git index.lock detected at {lock_path} "
             f"(age {age_seconds:.0f}s >= {stale_threshold:.0f}s). "
-            "Verify no git process is running, then run `python3 eos/epic.py doctor --fix-stale-locks`."
+            "Verify no git process is running, then run `cns doctor --fix-stale-locks`."
         )
-        recommendation = "Verify no git writer is running, then run `python3 eos/epic.py doctor --fix-stale-locks`."
+        recommendation = "Verify no git writer is running, then run `cns doctor --fix-stale-locks`."
     else:
         warning = (
             f"Active or recent Git index.lock detected at {lock_path} "
             f"(age {age_seconds:.1f}s < {stale_threshold:.0f}s). "
             "Wait for the concurrent git command to finish before retrying."
         )
-        recommendation = "Wait for the active git operation to complete, or run `python3 eos/epic.py doctor` after 120s."
+        recommendation = "Wait for the active git operation to complete, or run `cns doctor` after 120s."
 
     return {
         "ok": False,
@@ -2607,7 +2620,7 @@ def sync_worktree_env_allowlist(
     if not _realpath_path(allowlist_file).is_relative_to(_realpath_path(cns_local)):
         raise WorktreeError(f"worktree_env_allowlist resolves outside {cns_local.name}: {allowlist_file}")
 
-    raw_text = allowlist_file.read_text(encoding="utf-8")
+    raw_text = _read_utf8_text(allowlist_file)
     validated_entries: list[tuple[str, Path, Path]] = []
     seen: set[str] = set()
     for line in raw_text.splitlines():
@@ -2922,7 +2935,7 @@ def _ensure_scrubbed_warm_cache_snapshot(
         and manifest_path.is_file()
     ):
         try:
-            meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+            meta = json.loads(_read_utf8_text(manifest_path))
             if (
                 isinstance(meta, dict)
                 and meta.get("snapshot_digest") == audit["snapshot_digest"]
@@ -2940,68 +2953,74 @@ def _ensure_scrubbed_warm_cache_snapshot(
         os.chmod(snap_bundle, 0o700)
     except OSError:
         pass
-    stage_dir = snap_bundle / f".stage-{os.getpid()}-{int(time.time() * 1000)}"
+    stage_dir = (snap_bundle / f".stage-{os.getpid()}-{time.time_ns()}").resolve()
     stage_dir.mkdir(parents=True, exist_ok=True)
 
     scrub_cow = 0
     scrub_fb = 0
-    for dirpath, dirnames, filenames in os.walk(src_entry, followlinks=False):
-        dp = Path(dirpath)
-        if dp.is_symlink() or not _realpath_path(dp).is_relative_to(resolved_src_root):
-            dirnames[:] = []
-            continue
-        dirnames[:] = [
-            d
-            for d in dirnames
-            if not (dp / d).is_symlink()
-            and not _is_secret_or_env_relpath(
-                (dp / d).relative_to(src_base).as_posix(),
-                include_env_variants=True,
-            )
-        ]
-        rel_sub = dp.relative_to(src_entry)
-        dst_sub = stage_dir / rel_sub
-        dst_sub.mkdir(parents=True, exist_ok=True)
-        for fname in filenames:
-            src_file = dp / fname
-            file_rel = src_file.relative_to(src_base).as_posix()
-            try:
-                fst = os.lstat(src_file)
-            except OSError:
-                continue
-            if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
-                continue
-            if _is_secret_or_env_relpath(file_rel, include_env_variants=True):
-                continue
-            if not _realpath_path(src_file).is_relative_to(resolved_src_root):
-                continue
-            mode_used, ok_copy = _cow_copy_regular_file(
-                src_file, dst_sub / fname, allow_fallback=allow_fallback
-            )
-            if not ok_copy:
-                return None, False, False, scrub_cow, scrub_fb
-            if mode_used == "cow":
-                scrub_cow += 1
-            else:
-                scrub_fb += 1
-
-    if not snap_dir.exists():
-        os.replace(stage_dir, snap_dir)
-    manifest_payload = {
-        "snapshot_digest": audit["snapshot_digest"],
-        "rel": rel,
-        "scrubbed": True,
-        "eligible_files": audit["eligible_files"],
-        "blocked_secrets": audit["blocked_secrets"],
-    }
-    manifest_tmp = snap_bundle / f".manifest-{os.getpid()}.tmp"
-    manifest_tmp.write_text(json.dumps(manifest_payload, indent=2, sort_keys=True), encoding="utf-8")
     try:
-        os.chmod(manifest_tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(manifest_tmp, manifest_path)
-    return snap_dir, False, True, scrub_cow, scrub_fb
+        for dirpath, dirnames, filenames in os.walk(src_entry, followlinks=False):
+            dp = Path(dirpath)
+            if dp.is_symlink() or not _realpath_path(dp).is_relative_to(resolved_src_root):
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if not (dp / d).is_symlink()
+                and not _is_secret_or_env_relpath(
+                    (dp / d).relative_to(src_base).as_posix(),
+                    include_env_variants=True,
+                )
+            ]
+            rel_sub = dp.relative_to(src_entry)
+            dst_sub = stage_dir / rel_sub
+            dst_sub.mkdir(parents=True, exist_ok=True)
+            for fname in filenames:
+                src_file = dp / fname
+                file_rel = src_file.relative_to(src_base).as_posix()
+                try:
+                    fst = os.lstat(src_file)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                    continue
+                if _is_secret_or_env_relpath(file_rel, include_env_variants=True):
+                    continue
+                if not _realpath_path(src_file).is_relative_to(resolved_src_root):
+                    continue
+                mode_used, ok_copy = _cow_copy_regular_file(
+                    src_file, dst_sub / fname, allow_fallback=allow_fallback
+                )
+                if not ok_copy:
+                    return None, False, False, scrub_cow, scrub_fb
+                if mode_used == "cow":
+                    scrub_cow += 1
+                else:
+                    scrub_fb += 1
+
+        if not snap_dir.exists():
+            try:
+                os.replace(stage_dir, snap_dir)
+            except OSError:
+                if not snap_dir.is_dir():
+                    raise
+        manifest_payload = {
+            "snapshot_digest": audit["snapshot_digest"],
+            "rel": rel,
+            "scrubbed": True,
+            "eligible_files": audit["eligible_files"],
+            "blocked_secrets": audit["blocked_secrets"],
+        }
+        _write_json_atomic(manifest_path, manifest_payload, mode=0o600)
+        return snap_dir, False, True, scrub_cow, scrub_fb
+    finally:
+        if (
+            stage_dir.exists()
+            and not stage_dir.is_symlink()
+            and stage_dir.parent == snap_bundle.resolve()
+        ):
+            shutil.rmtree(str(stage_dir), ignore_errors=True)
 
 
 def _merge_cloned_dir_no_overwrite(
