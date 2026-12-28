@@ -1527,21 +1527,548 @@ def simulate_multipod_topology(
     }
 
 
+# ---------------------------------------------------------------------------
+# 5. <1%-ETA Critical-Path Split-Before-Surge & Per-Squad Cortex Ref Sharding
+# ---------------------------------------------------------------------------
+
+SURGE_STATE_FILENAME: str = "surge_state.json"
+SURGE_ETA_PROBABILITY_THRESHOLD: float = 0.01
+SURGE_RECOVERY_ETA_PROBABILITY: float = 0.05
+SURGE_MIN_CONSECUTIVE_TICKS: int = 3
+SURGE_MIN_DWELL_SECONDS: float = 120.0
+MAX_SURGE_FLEET_FRACTION: float = 0.75
+MAX_SURGE_RAMP_FRACTION_PER_TICK: float = 0.25
+MIN_NON_SURGE_RESERVE_FRACTION: float = 0.20
+DEFAULT_MAX_AGENTS_PER_POD: int = 150
+DEFAULT_SUBPOD_TARGET_AGENTS: int = 150
+MAX_WRITERS_PER_SQUAD_CORTEX_REF: int = 16
+
+
+def normal_cdf(z: float) -> float:
+    """Exact standard normal cumulative distribution function ``Phi(z)`` via ``math.erf``."""
+    zf = float(z)
+    if math.isnan(zf):
+        return 0.0
+    if zf <= -38.0:
+        return 0.0
+    if zf >= 38.0:
+        return 1.0
+    return 0.5 * (1.0 + math.erf(zf / math.sqrt(2.0)))
+
+
+def _surge_state_path(root: Path) -> Path:
+    return _fleet_dir(root) / SURGE_STATE_FILENAME
+
+
+def _default_surge_state() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "active_surge_node": None,
+        "current_surge_workers": 0,
+        "nodes": {},
+        "virtual_subpods": [],
+        "updated_at": _utc_now_iso(),
+    }
+
+
+def compute_critical_node_eta_probability(
+    *,
+    node_id: str = "critical-root",
+    time_remaining_s: float,
+    remaining_subgoals: int = 0,
+    mu_rem_s: float | None = None,
+    sigma_rem_s: float | None = None,
+    rolling_velocity_per_s: float | None = None,
+    step_durations_s: Sequence[float] | None = None,
+    rewind_count: int = 0,
+    slack_s: float = 0.0,
+    eta_facts: Sequence[Mapping[str, Any]] | None = None,
+    repo_root: Path | str | None = None,
+    target_key: str | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> dict[str, Any]:
+    """Compute critical-path on-time probability ``P(on_time | v) = Phi((T_rem - mu_rem) / sigma_rem)``.
+
+    Combines rolling subgoal velocity / step durations, rewind penalties, and structured
+    ``ETA_CONFIDENCE`` Shared Cortex facts.
+    """
+    t_rem = float(time_remaining_s)
+    rem_sg = max(0, int(remaining_subgoals))
+    rewinds = max(0, int(rewind_count))
+
+    collected_facts: list[Mapping[str, Any]] = list(eta_facts or ())
+    if repo_root is not None and not collected_facts:
+        try:
+            if __package__:
+                from . import cns_cortex as _cx
+            else:  # pragma: no cover
+                import cns_cortex as _cx  # type: ignore[no-redef]
+            eff_tk = str(target_key or node_id).strip()
+            listed = _cx.list_cortex_facts(repo_root, kind="ETA_CONFIDENCE", viewer=viewer, limit=50)
+            for rec in listed.get("facts") or ():
+                if not isinstance(rec, Mapping):
+                    continue
+                rtk = str(rec.get("target_key") or "").strip()
+                if not eff_tk or rtk == eff_tk or rtk.endswith(f":{eff_tk}"):
+                    collected_facts.append(rec)
+        except Exception:  # noqa: BLE001
+            collected_facts = []
+
+    if mu_rem_s is None and rem_sg == 0 and not collected_facts:
+        return {
+            "node_id": str(node_id),
+            "p_on_time": 1.0 if t_rem >= 0.0 else 0.0,
+            "z_score": 38.0 if t_rem >= 0.0 else -38.0,
+            "time_remaining_s": t_rem,
+            "mu_rem_s": 0.0,
+            "sigma_rem_s": 1e-6,
+            "slack_s": float(slack_s),
+            "eta_facts_used": 0,
+            "is_zero_slack": float(slack_s) <= 0.0,
+            "is_critical_below_1pct": bool(float(slack_s) <= 0.0 and t_rem < 0.0),
+        }
+
+    # 1. Base velocity / step-duration estimator
+    if mu_rem_s is not None:
+        base_mu = max(0.0, float(mu_rem_s))
+    elif step_durations_s:
+        clean_durs = [max(1e-3, float(d)) for d in step_durations_s if float(d) > 0.0]
+        mean_step = (sum(clean_durs) / len(clean_durs)) if clean_durs else 60.0
+        eff_rem = max(1, rem_sg)
+        base_mu = eff_rem * mean_step * (1.0 + 0.15 * rewinds)
+    elif rolling_velocity_per_s is not None and float(rolling_velocity_per_s) > 0.0:
+        eff_rem = max(1, rem_sg)
+        base_mu = (eff_rem / float(rolling_velocity_per_s)) * (1.0 + 0.15 * rewinds)
+    else:
+        eff_rem = max(1, rem_sg)
+        base_mu = eff_rem * 60.0 * (1.0 + 0.15 * rewinds)
+
+    if sigma_rem_s is not None:
+        base_sigma = max(1e-6, float(sigma_rem_s))
+    elif step_durations_s and len(step_durations_s) >= 2:
+        clean_durs = [max(1e-3, float(d)) for d in step_durations_s if float(d) > 0.0]
+        m = sum(clean_durs) / len(clean_durs)
+        var = sum((x - m) ** 2 for x in clean_durs) / max(1, len(clean_durs) - 1)
+        step_sd = max(0.15 * m, math.sqrt(var))
+        base_sigma = math.sqrt(max(1, rem_sg)) * step_sd * (1.0 + 0.20 * rewinds)
+    else:
+        base_sigma = max(1e-3, 0.25 * max(1.0, base_mu) * (1.0 + 0.20 * rewinds))
+
+    # 2. Inverse-variance / confidence fusion with structured worker ETA_CONFIDENCE facts
+    prec_sum = 1.0 / (base_sigma**2)
+    weighted_mu = base_mu * prec_sum
+    facts_used = 0
+
+    for f in collected_facts:
+        payload = f.get("payload") if isinstance(f.get("payload"), Mapping) else f
+        if not isinstance(payload, Mapping):
+            continue
+        raw_est = payload.get("mu_rem_s", payload.get("estimated_remaining_s"))
+        if raw_est is None or isinstance(raw_est, bool):
+            continue
+        try:
+            f_mu = max(0.0, float(raw_est))
+        except (TypeError, ValueError):
+            continue
+        raw_conf = payload.get("confidence", 0.7)
+        try:
+            conf = max(0.05, min(1.0, float(raw_conf)))
+        except (TypeError, ValueError):
+            conf = 0.7
+        raw_sig = payload.get("sigma_rem_s")
+        if raw_sig is not None and not isinstance(raw_sig, bool):
+            try:
+                f_sigma = max(1e-3, float(raw_sig))
+            except (TypeError, ValueError):
+                f_sigma = max(1.0, 0.30 * max(1.0, f_mu) / conf)
+        else:
+            f_sigma = max(1.0, 0.30 * max(1.0, f_mu) / conf)
+        f_prec = conf / (f_sigma**2)
+        prec_sum += f_prec
+        weighted_mu += f_mu * f_prec
+        facts_used += 1
+
+    eff_mu = weighted_mu / prec_sum
+    eff_sigma = max(1e-6, math.sqrt(1.0 / prec_sum))
+    z_score = (t_rem - eff_mu) / eff_sigma
+    p_on_time = normal_cdf(z_score)
+    zero_slack = float(slack_s) <= 0.0
+
+    return {
+        "node_id": str(node_id),
+        "p_on_time": p_on_time,
+        "z_score": z_score,
+        "time_remaining_s": t_rem,
+        "mu_rem_s": eff_mu,
+        "sigma_rem_s": eff_sigma,
+        "slack_s": float(slack_s),
+        "eta_facts_used": facts_used,
+        "is_zero_slack": zero_slack,
+        "is_critical_below_1pct": bool(zero_slack and p_on_time < SURGE_ETA_PROBABILITY_THRESHOLD),
+    }
+
+
+def plan_split_before_surge_shards(
+    surge_workers: int,
+    *,
+    max_agents_per_pod: int = DEFAULT_MAX_AGENTS_PER_POD,
+    subpod_target_agents: int = DEFAULT_SUBPOD_TARGET_AGENTS,
+    max_writers_per_squad_ref: int = MAX_WRITERS_PER_SQUAD_CORTEX_REF,
+    scope_id: str = "public",
+    base_pod_prefix: str = "vpod-surge",
+    repo_root: Path | str | None = None,
+    materialize_mirrors: bool = False,
+) -> dict[str, Any]:
+    """Shard ``W_surge`` across ``ceil(W_surge / 150)`` virtual ``reftable`` sub-pods & per-squad Cortex refs (``<= 16`` writers/ref)."""
+    w_surge = max(0, int(surge_workers))
+    pod_cap = max(1, int(max_agents_per_pod))
+    shard_div = max(1, int(subpod_target_agents))
+    squad_cap = max(1, min(MAX_WRITERS_PER_SQUAD_CORTEX_REF, int(max_writers_per_squad_ref)))
+    norm_scope = cns_storage.normalize_scope_id(scope_id)
+    scope_hash = hashlib.sha256(norm_scope.encode("utf-8")).hexdigest()[:16]
+    safe_prefix = _validate_safe_token(base_pod_prefix, label="base_pod_prefix")
+
+    if w_surge == 0:
+        return {
+            "ok": True,
+            "surge_workers": 0,
+            "split_before_surge": False,
+            "subpod_count": 0,
+            "total_squad_refs": 0,
+            "max_writers_per_ref": 0,
+            "virtual_subpods": [],
+            "worker_assignments": [],
+        }
+
+    split_needed = w_surge > pod_cap
+    subpod_count = math.ceil(w_surge / shard_div) if split_needed else 1
+
+    allow_plain = True
+    resolved_root: Path | None = None
+    if repo_root is not None:
+        resolved_root = _resolve_root(repo_root)
+        try:
+            if __package__:
+                from . import cns_scale as _cs
+            else:  # pragma: no cover
+                import cns_scale as _cs  # type: ignore[no-redef]
+            eff_cfg = _cs._effective_cfg(resolved_root)
+            allow_plain = _cs._all_mounts_allow_plaintext(eff_cfg)
+        except Exception:  # noqa: BLE001
+            allow_plain = True
+
+    virtual_subpods: list[dict[str, Any]] = []
+    worker_assignments: list[dict[str, Any]] = []
+    total_squad_refs = 0
+    max_observed_writers = 0
+    global_worker_cursor = 0
+
+    for idx in range(subpod_count):
+        # Balanced partition across subpod_count so every subpod stays <= shard_div (<= 150) when split.
+        remaining_workers = w_surge - global_worker_cursor
+        remaining_pods = subpod_count - idx
+        pod_workers = math.ceil(remaining_workers / remaining_pods)
+        subpod_id = f"{safe_prefix}-{idx:03d}" if split_needed else safe_prefix
+
+        squad_count = math.ceil(pod_workers / squad_cap)
+        squads: list[dict[str, Any]] = []
+        pod_local_cursor = 0
+        for sq_idx in range(squad_count):
+            rem_sq_workers = pod_workers - pod_local_cursor
+            rem_squads = squad_count - sq_idx
+            sq_workers = math.ceil(rem_sq_workers / rem_squads)
+            squad_id = f"squad-{sq_idx:03d}"
+            cortex_ref = f"refs/cns/cortex/{scope_hash}/{subpod_id}/{squad_id}"
+            w_start = global_worker_cursor + pod_local_cursor
+            w_end = w_start + sq_workers
+            squads.append(
+                {
+                    "squad_id": squad_id,
+                    "writer_count": sq_workers,
+                    "writer_start": w_start,
+                    "writer_end": w_end,
+                    "cortex_ref": cortex_ref,
+                }
+            )
+            for w_idx in range(w_start, w_end):
+                worker_assignments.append(
+                    {
+                        "worker_index": w_idx,
+                        "subpod_id": subpod_id,
+                        "squad_id": squad_id,
+                        "cortex_ref": cortex_ref,
+                    }
+                )
+            max_observed_writers = max(max_observed_writers, sq_workers)
+            pod_local_cursor += sq_workers
+            total_squad_refs += 1
+
+        mirror_meta: dict[str, Any] | None = None
+        if materialize_mirrors and resolved_root is not None and allow_plain and (resolved_root / ".git").exists():
+            vmirror_dir = (
+                cns_config.resolve_repo_state_dir(resolved_root, ".cns-local", for_write=True)
+                / "pods"
+                / "virtual_mirrors"
+                / f"{subpod_id}.git"
+            )
+            init_res = init_pod_mirror(vmirror_dir, resolved_root, prefer_reftable=True)
+            mirror_meta = {
+                "mirror_path": str(vmirror_dir),
+                "ref_format": str(init_res.get("ref_format") or "files"),
+                "preferred_ref_format": "reftable",
+            }
+
+        virtual_subpods.append(
+            {
+                "subpod_id": subpod_id,
+                "assigned_workers": pod_workers,
+                "preferred_ref_format": "reftable",
+                "squad_count": squad_count,
+                "squads": squads,
+                "mirror": mirror_meta,
+            }
+        )
+        global_worker_cursor += pod_workers
+
+    return {
+        "ok": True,
+        "surge_workers": w_surge,
+        "split_before_surge": split_needed,
+        "subpod_count": subpod_count,
+        "total_squad_refs": total_squad_refs,
+        "max_writers_per_ref": max_observed_writers,
+        "virtual_subpods": virtual_subpods,
+        "worker_assignments": worker_assignments,
+    }
+
+
+def evaluate_split_before_surge_tick(
+    repo_root: Path | str,
+    *,
+    total_fleet_workers: int,
+    node_metrics: Sequence[Mapping[str, Any]],
+    now_ts: float | None = None,
+    spend_band: str = "green",
+    ceremony_level: str = "c0_frontier_primitives",
+    mechanical_gates_valid: bool = True,
+    depth_within_ceiling_12: bool = True,
+    impossibility_triggered: bool = False,
+    autonomous_reframe_mandate: bool = False,
+    subtree_stall_detected: bool = False,
+    max_surge_fraction: float = MAX_SURGE_FLEET_FRACTION,
+    max_ramp_per_tick: float = MAX_SURGE_RAMP_FRACTION_PER_TICK,
+    min_reserve_fraction: float = MIN_NON_SURGE_RESERVE_FRACTION,
+    min_consecutive_ticks: int = SURGE_MIN_CONSECUTIVE_TICKS,
+    min_dwell_seconds: float = SURGE_MIN_DWELL_SECONDS,
+    max_agents_per_pod: int = DEFAULT_MAX_AGENTS_PER_POD,
+    subpod_target_agents: int = DEFAULT_SUBPOD_TARGET_AGENTS,
+    scope_id: str = "public",
+    materialize_mirrors: bool = False,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> dict[str, Any]:
+    """Run one ``<1%``-ETA critical-path Split-Before-Surge controller tick gated by Lean #111.
+
+    Enforces:
+      - ``P(on_time | v*) < 0.01`` across ``>= 3`` consecutive ticks and ``>= 120s`` dwell.
+      - ``<= 75%`` fleet surge cap, ``<= 25%/tick`` ramp rate, and ``>= 20%`` non-surge starvation reserve.
+      - ``evaluate_dynamic_surge_ceremony_gate`` (#111) blocking surge on any non-green budget band.
+      - Split-Before-Surge sharding across ``ceil(W_surge / 150)`` virtual ``reftable`` sub-pods
+        and per-squad Cortex refs (``<= 16`` writers/ref) when ``W_surge > max_agents_per_pod``.
+    """
+    if __package__:
+        from . import cns_scale as _cns_scale
+    else:  # pragma: no cover
+        import cns_scale as _cns_scale  # type: ignore[no-redef]
+
+    fleet_n = max(0, int(total_fleet_workers))
+    eff_now = float(now_ts) if now_ts is not None else time.time()
+    root = _resolve_root(repo_root)
+    norm_scope = cns_storage.normalize_scope_id(scope_id)
+
+    evaluated_nodes: list[dict[str, Any]] = []
+    for nm in node_metrics:
+        eta = compute_critical_node_eta_probability(
+            node_id=str(nm.get("node_id") or "node"),
+            time_remaining_s=float(nm.get("time_remaining_s", 0.0)),
+            remaining_subgoals=int(nm.get("remaining_subgoals", 0)),
+            mu_rem_s=float(nm["mu_rem_s"]) if nm.get("mu_rem_s") is not None else None,
+            sigma_rem_s=float(nm["sigma_rem_s"]) if nm.get("sigma_rem_s") is not None else None,
+            rolling_velocity_per_s=(
+                float(nm["rolling_velocity_per_s"])
+                if nm.get("rolling_velocity_per_s") is not None
+                else None
+            ),
+            step_durations_s=nm.get("step_durations_s"),
+            rewind_count=int(nm.get("rewind_count", 0)),
+            slack_s=float(nm.get("slack_s", 0.0)),
+            eta_facts=nm.get("eta_facts"),
+            repo_root=root,
+            target_key=str(nm.get("target_key") or nm.get("node_id") or ""),
+            viewer=viewer,
+        )
+        evaluated_nodes.append(eta)
+
+    with cns_board._flock_path(_fleet_lock_path(root)):
+        state = _load_json_doc(root, _surge_state_path(root), _default_surge_state)
+        nodes_state: dict[str, dict[str, Any]] = dict(state.get("nodes") or {})
+        prev_surge_workers = max(0, int(state.get("current_surge_workers") or 0))
+
+        bottleneck: dict[str, Any] | None = None
+        dwell_ready = False
+
+        for eta in evaluated_nodes:
+            nid = eta["node_id"]
+            nrec = dict(nodes_state.get(nid) or {"consecutive_ticks": 0, "critical_since_ts": None})
+            if eta["is_critical_below_1pct"]:
+                nrec["consecutive_ticks"] = int(nrec.get("consecutive_ticks") or 0) + 1
+                if nrec.get("critical_since_ts") is None:
+                    nrec["critical_since_ts"] = eff_now
+            else:
+                nrec["consecutive_ticks"] = 0
+                nrec["critical_since_ts"] = None
+            nrec["last_p_on_time"] = eta["p_on_time"]
+            nodes_state[nid] = nrec
+
+        critical_candidates = [e for e in evaluated_nodes if e["is_critical_below_1pct"]]
+        if critical_candidates:
+            critical_candidates.sort(key=lambda e: (float(e["p_on_time"]), str(e["node_id"])))
+            bottleneck = critical_candidates[0]
+            brec = nodes_state[bottleneck["node_id"]]
+            bticks = int(brec.get("consecutive_ticks") or 0)
+            bsince = brec.get("critical_since_ts")
+            bdwell = max(0.0, eff_now - float(bsince)) if bsince is not None else 0.0
+            dwell_ready = bticks >= max(1, int(min_consecutive_ticks)) and bdwell >= max(
+                0.0, float(min_dwell_seconds)
+            )
+        else:
+            bticks = 0
+            bdwell = 0.0
+
+        min_reserve_workers = int(math.ceil(fleet_n * max(0.0, min(1.0, float(min_reserve_fraction)))))
+        max_surge_cap = min(
+            int(math.floor(fleet_n * max(0.0, min(1.0, float(max_surge_fraction))))),
+            max(0, fleet_n - min_reserve_workers),
+        )
+        ramp_step = max(1, int(math.floor(fleet_n * max(0.01, min(1.0, float(max_ramp_per_tick)))))) if fleet_n > 0 else 0
+
+        surge_triggered = bool(bottleneck is not None and dwell_ready and max_surge_cap > 0)
+        gate_decision = _cns_scale.evaluate_dynamic_surge_ceremony_gate(
+            ceremony_level=ceremony_level,
+            spend_band=spend_band,
+            mechanical_gates_valid=mechanical_gates_valid,
+            depth_within_ceiling_12=depth_within_ceiling_12,
+            impossibility_triggered=impossibility_triggered,
+            autonomous_reframe_mandate=autonomous_reframe_mandate,
+            surge_triggered=surge_triggered,
+            subtree_stall_detected=subtree_stall_detected,
+        )
+
+        if gate_decision == "allow_split_before_surge":
+            new_surge_workers = min(max_surge_cap, prev_surge_workers + ramp_step)
+            active_node_id = bottleneck["node_id"] if bottleneck is not None else None
+        elif bottleneck is not None and not dwell_ready:
+            # Hold prior level while dwelling toward trigger without surging prematurely.
+            new_surge_workers = min(max_surge_cap, prev_surge_workers)
+            active_node_id = state.get("active_surge_node")
+        elif gate_decision in (
+            "deny_non_green_budget_surge",
+            "deny_mechanical_floor_violation",
+            "deny_depth_above_12",
+            "emit_dossier_hold_for_human",
+        ):
+            new_surge_workers = 0
+            active_node_id = None
+        else:
+            # Bottleneck recovered or absent: ramp down smoothly.
+            all_recovered = all(
+                float(e["p_on_time"]) >= SURGE_RECOVERY_ETA_PROBABILITY or not e["is_zero_slack"]
+                for e in evaluated_nodes
+            )
+            if all_recovered or not evaluated_nodes:
+                new_surge_workers = max(0, prev_surge_workers - ramp_step)
+            else:
+                new_surge_workers = min(max_surge_cap, prev_surge_workers)
+            active_node_id = state.get("active_surge_node") if new_surge_workers > 0 else None
+
+        non_surge_workers = max(0, fleet_n - new_surge_workers)
+        shard_plan = plan_split_before_surge_shards(
+            new_surge_workers,
+            max_agents_per_pod=max_agents_per_pod,
+            subpod_target_agents=subpod_target_agents,
+            scope_id=norm_scope,
+            repo_root=root,
+            materialize_mirrors=materialize_mirrors,
+        )
+
+        state["nodes"] = nodes_state
+        state["active_surge_node"] = active_node_id
+        state["current_surge_workers"] = new_surge_workers
+        state["virtual_subpods"] = shard_plan["virtual_subpods"]
+        state["updated_at"] = _utc_now_iso()
+        cns_board._spi_write_json(
+            root,
+            _surge_state_path(root),
+            state,
+            scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+            indent=2,
+            mode=0o600,
+        )
+
+    return {
+        "ok": True,
+        "gate_decision": gate_decision,
+        "surge_active": new_surge_workers > 0 and gate_decision == "allow_split_before_surge",
+        "bottleneck_node": bottleneck["node_id"] if bottleneck is not None else active_node_id,
+        "bottleneck_p_on_time": bottleneck["p_on_time"] if bottleneck is not None else None,
+        "consecutive_critical_ticks": bticks,
+        "dwell_elapsed_s": round(bdwell, 3),
+        "dwell_ready": dwell_ready,
+        "total_fleet_workers": fleet_n,
+        "previous_surge_workers": prev_surge_workers,
+        "surge_workers": new_surge_workers,
+        "non_surge_reserve_workers": non_surge_workers,
+        "max_surge_cap": max_surge_cap,
+        "min_reserve_required": min_reserve_workers,
+        "ramp_step": ramp_step,
+        "split_before_surge": shard_plan["split_before_surge"],
+        "subpod_count": shard_plan["subpod_count"],
+        "total_squad_refs": shard_plan["total_squad_refs"],
+        "max_writers_per_ref": shard_plan["max_writers_per_ref"],
+        "virtual_subpods": shard_plan["virtual_subpods"],
+        "worker_assignments": shard_plan["worker_assignments"],
+        "evaluated_nodes": evaluated_nodes,
+    }
+
+
 __all__ = [
     "CONTROL_FILENAME",
     "DEFAULT_LOOSE_REF_HEALTH_THRESHOLD",
+    "DEFAULT_MAX_AGENTS_PER_POD",
+    "DEFAULT_SUBPOD_TARGET_AGENTS",
     "FLEET_DIR_NAME",
+    "MAX_SURGE_FLEET_FRACTION",
+    "MAX_SURGE_RAMP_FRACTION_PER_TICK",
+    "MAX_WRITERS_PER_SQUAD_CORTEX_REF",
+    "MIN_NON_SURGE_RESERVE_FRACTION",
     "PODS_FILENAME",
+    "SURGE_ETA_PROBABILITY_THRESHOLD",
+    "SURGE_MIN_CONSECUTIVE_TICKS",
+    "SURGE_MIN_DWELL_SECONDS",
+    "SURGE_STATE_FILENAME",
     "TIER_SPECS",
     "VALID_CONTROL_ACTIONS",
     "VALID_CONTROL_SCOPES",
     "VALID_POD_STATUSES",
     "check_mirror_health",
+    "compute_critical_node_eta_probability",
     "control_fleet_pods",
+    "evaluate_split_before_surge_tick",
     "init_pod_mirror",
     "list_fleet_pods",
     "maintain_mirror_indexes",
+    "normal_cdf",
     "plan_multipod_topology",
+    "plan_split_before_surge_shards",
     "register_pod_heartbeat",
     "run_tiered_merge_train",
     "simulate_multipod_topology",

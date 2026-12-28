@@ -711,6 +711,231 @@ class PathRadixTrie:
                 out.append((raw_label, hit))
         return out
 
+    def contains_narrower(
+        self,
+        child_pattern: str | LeaseKey,
+        *,
+        backend: str = DEFAULT_BACKEND,
+        mount: str = DEFAULT_MOUNT,
+    ) -> bool:
+        """Return True iff ``child_pattern`` is strictly contained within (narrower or equal to) an entry in this trie in ``O(depth)``."""
+        ck = self._make_key(child_pattern, backend=backend, mount=mount)
+        if not ck.segments or ".." in ck.segments:
+            return False
+        scope = ck.scope_key
+
+        # 1. Check broad wildcard_root entries for this (backend, mount, namespace)
+        wlist = self._wildcard_roots.get(scope)
+        if wlist:
+            for e in wlist:
+                if is_key_contained_in(ck, e.key, case_insensitive=self._case_insensitive):
+                    return True
+
+        # 2. Walk exact-path trie along child's static_prefix (any ancestor/equal exact entry contains child)
+        root = self._roots.get(scope)
+        if root is not None:
+            walk_segs = ck.static_prefix if ck.is_glob else ck.segments
+            node = root
+            if node.entries:
+                for e in node.entries:
+                    if is_key_contained_in(ck, e.key, case_insensitive=self._case_insensitive):
+                        return True
+            for seg in walk_segs:
+                child_node = node.children.get(seg)
+                if child_node is None:
+                    break
+                node = child_node
+                if node.entries:
+                    for e in node.entries:
+                        if is_key_contained_in(ck, e.key, case_insensitive=self._case_insensitive):
+                            return True
+
+        # 3. Check static-prefix glob buckets along ancestor prefixes of child's static_prefix
+        buckets = self._glob_buckets.get(scope)
+        if buckets:
+            for k in range(len(ck.static_prefix) + 1):
+                blist = buckets.get(ck.static_prefix[:k])
+                if not blist:
+                    continue
+                for e in blist:
+                    if is_key_contained_in(ck, e.key, case_insensitive=self._case_insensitive):
+                        return True
+
+        return False
+
+    def check_narrowing(
+        self,
+        child_patterns: Sequence[str | LeaseKey],
+        *,
+        backend: str = DEFAULT_BACKEND,
+        mount: str = DEFAULT_MOUNT,
+    ) -> tuple[bool, list[str]]:
+        """Verify every pattern in ``child_patterns`` narrows or equals an envelope entry in this trie."""
+        if not child_patterns:
+            return (False, ["<empty_child_owns_paths>"])
+        if self._count == 0:
+            return (
+                False,
+                [p.raw if isinstance(p, LeaseKey) else str(p) for p in child_patterns],
+            )
+        violations: list[str] = []
+        for pat in child_patterns:
+            raw_label = pat.raw if isinstance(pat, LeaseKey) else str(pat)
+            if not str(raw_label).strip():
+                violations.append("<empty_pattern>")
+                continue
+            if not self.contains_narrower(pat, backend=backend, mount=mount):
+                violations.append(raw_label)
+        return (len(violations) == 0, violations)
+
+
+def _segment_glob_is_subset(child_seg: str, parent_seg: str) -> bool:
+    """Return True when single-segment pattern ``child_seg`` denotes a subset of ``parent_seg``."""
+    if child_seg == "**":
+        return parent_seg == "**"
+    if parent_seg in ("*", "**"):
+        return True
+    if child_seg == parent_seg:
+        return True
+    if not _has_glob(parent_seg):
+        return child_seg == parent_seg
+    if not _has_glob(child_seg):
+        return fnmatch.fnmatchcase(child_seg, parent_seg)
+    # Sound inclusion for single-'*' prefix/suffix segment globs (e.g. test_auth_*.py <= test_*.py)
+    if (
+        parent_seg.count("*") == 1
+        and "?" not in parent_seg
+        and "[" not in parent_seg
+        and "[" not in child_seg
+        and "*" in child_seg
+        and "?" not in child_seg
+    ):
+        p_pfx, p_sfx = parent_seg.split("*", 1)
+        c_pfx = child_seg.split("*", 1)[0]
+        c_sfx = child_seg.rsplit("*", 1)[-1]
+        if (
+            c_pfx.startswith(p_pfx)
+            and c_sfx.endswith(p_sfx)
+            and (len(p_pfx) + len(p_sfx)) <= len(child_seg.replace("*", ""))
+        ):
+            return True
+    return False
+
+
+def _glob_segments_subset(
+    child_segs: tuple[str, ...],
+    parent_segs: tuple[str, ...],
+) -> bool:
+    """Sound segment-tuple inclusion test ``L(child_segs) <= L(parent_segs)``."""
+    memo: dict[tuple[int, int], bool] = {}
+    cn = len(child_segs)
+    pn = len(parent_segs)
+
+    def _dp(ci: int, pi: int) -> bool:
+        state = (ci, pi)
+        if state in memo:
+            return memo[state]
+        if pi == pn:
+            res = ci == cn
+            memo[state] = res
+            return res
+        pseg = parent_segs[pi]
+        if pseg == "**":
+            # Parent '**' can match zero child segments OR consume any single child segment (including child '**').
+            res = _dp(ci, pi + 1) or (ci < cn and _dp(ci + 1, pi))
+            memo[state] = res
+            return res
+        if ci == cn:
+            memo[state] = False
+            return False
+        cseg = child_segs[ci]
+        if cseg == "**":
+            # Non-'**' parent segment cannot absorb unbounded child '**'.
+            memo[state] = False
+            return False
+        res = _segment_glob_is_subset(cseg, pseg) and _dp(ci + 1, pi + 1)
+        memo[state] = res
+        return res
+
+    return _dp(0, 0)
+
+
+def is_key_contained_in(
+    child: str | LeaseKey,
+    parent: str | LeaseKey,
+    *,
+    default_backend: str = DEFAULT_BACKEND,
+    default_mount: str = DEFAULT_MOUNT,
+    case_insensitive: bool = False,
+) -> bool:
+    """Return True iff ``child`` only narrows (never widens) ``parent`` within the same mount & namespace."""
+    ck = (
+        child
+        if isinstance(child, LeaseKey)
+        else parse_lease_key(
+            child,
+            default_backend=default_backend,
+            default_mount=default_mount,
+            case_insensitive=case_insensitive,
+        )
+    )
+    pk = (
+        parent
+        if isinstance(parent, LeaseKey)
+        else parse_lease_key(
+            parent,
+            default_backend=default_backend,
+            default_mount=default_mount,
+            case_insensitive=case_insensitive,
+        )
+    )
+    if ck.scope_key != pk.scope_key:
+        return False
+    if not ck.segments or not pk.segments:
+        return False
+    if ".." in ck.segments or ".." in pk.segments:
+        return False
+
+    if not pk.is_glob:
+        # Exact directory, file, symbol, or subgoal prefix: child must share all parent segments as prefix.
+        target_segs = ck.static_prefix if ck.is_glob else ck.segments
+        return len(target_segs) >= len(pk.segments) and target_segs[: len(pk.segments)] == pk.segments
+
+    if pk.segments == ("**",):
+        return True
+
+    if pk.segments[-1] == "**" and not any(_has_glob(s) for s in pk.segments[:-1]):
+        pfx = pk.segments[:-1]
+        target_segs = ck.static_prefix if ck.is_glob else ck.segments
+        return len(target_segs) >= len(pfx) and target_segs[: len(pfx)] == pfx
+
+    if not ck.is_glob:
+        return _glob_matches_exact(pk, ck)
+
+    return _glob_segments_subset(ck.segments, pk.segments)
+
+
+def check_prefix_narrowing(
+    child_patterns: Sequence[str | LeaseKey],
+    parent_patterns: Sequence[str | LeaseKey],
+    *,
+    default_backend: str = DEFAULT_BACKEND,
+    default_mount: str = DEFAULT_MOUNT,
+    case_insensitive: bool = False,
+) -> tuple[bool, list[str]]:
+    """Verify non-widening prefix containment of ``child_patterns`` inside ``parent_patterns`` via :class:`PathRadixTrie`."""
+    trie = PathRadixTrie(case_insensitive=case_insensitive)
+    for p in parent_patterns:
+        raw_p = p.raw if isinstance(p, LeaseKey) else str(p)
+        if not raw_p.strip():
+            continue
+        trie.insert(p, backend=default_backend, mount=default_mount)
+    return trie.check_narrowing(
+        child_patterns,
+        backend=default_backend,
+        mount=default_mount,
+    )
+
 
 def build_trie(
     items: Iterable[tuple[str, str | None] | str],

@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any, Mapping, Sequence
 
 try:
@@ -27,12 +28,147 @@ except ImportError:  # pragma: no cover - package-relative fallback
 
 TIER1_DIR_NAME = "tier1"
 TIER1_MOUNT_ID = "tier1_index"
+SCALE_RUNTIME_FILENAME = "scale_runtime.json"
 DEFAULT_HINT_WORKTREES = 20
 DEFAULT_HINT_CARDS = 250
 DEFAULT_HINT_LOCK_WAIT_MS = 500.0
 DEFAULT_CARD_EVENT_MAX_LINE_BYTES = 4096
 
+# Zero-Config Ephemeral Runtime Auto-Scaling Thresholds (070_001_ADP §2)
+TIER0_TO_1_AGENTS_THRESHOLD = 12
+TIER0_TO_1_AGENTS_CONSECUTIVE_TICKS = 2
+TIER0_TO_1_WORKTREES_THRESHOLD = 16
+TIER0_TO_1_CARDS_THRESHOLD = 250
+TIER0_TO_1_P95_LOCK_MS_THRESHOLD = 250.0
+
+TIER1_TO_2_AGENTS_THRESHOLD = 120
+TIER1_TO_2_SQLITE_BUSY_PCT_THRESHOLD = 8.0
+TIER1_TO_2_CAS_RETRIES_PER_MIN_THRESHOLD = 15.0
+TIER1_TO_2_TRAIN_DEPTH_THRESHOLD = 64
+
+DEMOTE_HYSTERESIS_FACTOR = 0.4
+DEMOTE_DWELL_SECONDS = 900.0
+
+TIER_TO_STORAGE_MODE: dict[int, str] = {
+    0: "git_plain",
+    1: "git_indexed",
+    2: "federated_refs",
+}
+STORAGE_MODE_TO_TIER: dict[str, int] = {
+    "git_plain": 0,
+    "git_indexed": 1,
+    "federated_refs": 2,
+}
+
+# DynamicSurgeCeremonyGateMatrix.lean (#111): 3 x 3 x 2^6 = 576 states -> 8 outcomes
+CEREMONY_LEVELS: tuple[str, ...] = (
+    "c0_frontier_primitives",
+    "c1_guided_dag",
+    "c2_structured_scaffold",
+)
+SURGE_SPEND_BANDS: tuple[str, ...] = (
+    "green",
+    "amber",
+    "red",
+)
+DYNAMIC_SURGE_CEREMONY_GATE_DECISIONS: tuple[str, ...] = (
+    "deny_mechanical_floor_violation",
+    "deny_depth_above_12",
+    "emit_dossier_hold_for_human",
+    "allow_autonomous_reframe",
+    "deny_non_green_budget_surge",
+    "allow_split_before_surge",
+    "allow_ceremony_upshift",
+    "allow_steady_dispatch",
+)
+
+_CEREMONY_ALIASES: dict[str, str] = {
+    "c0": "c0_frontier_primitives",
+    "c0_frontier_primitives": "c0_frontier_primitives",
+    "frontier_primitives": "c0_frontier_primitives",
+    "c1": "c1_guided_dag",
+    "c1_guided_dag": "c1_guided_dag",
+    "guided_dag": "c1_guided_dag",
+    "c2": "c2_structured_scaffold",
+    "c2_structured_scaffold": "c2_structured_scaffold",
+    "structured_scaffold": "c2_structured_scaffold",
+}
+
+_SPEND_BAND_ALIASES: dict[str, str] = {
+    "green": "green",
+    "amber": "amber",
+    "orange": "amber",
+    "red": "red",
+    "unknown": "red",
+}
+
 _HINT_EMITTED_KEYS: set[str] = set()
+
+
+def normalize_ceremony_level(ceremony_level: str) -> str:
+    """Normalize a ceremony level identifier to one of ``CEREMONY_LEVELS``."""
+    raw = str(ceremony_level or "").strip().lower()
+    norm = _CEREMONY_ALIASES.get(raw)
+    if norm is None:
+        raise ValueError(
+            f"Invalid ceremony_level {ceremony_level!r}; expected one of {', '.join(CEREMONY_LEVELS)}"
+        )
+    return norm
+
+
+def normalize_surge_spend_band(spend_band: str) -> str:
+    """Normalize a spend band identifier to one of ``SURGE_SPEND_BANDS``."""
+    raw = str(spend_band or "").strip().lower()
+    norm = _SPEND_BAND_ALIASES.get(raw)
+    if norm is None:
+        raise ValueError(
+            f"Invalid spend_band {spend_band!r}; expected one of {', '.join(SURGE_SPEND_BANDS)}"
+        )
+    return norm
+
+
+def evaluate_dynamic_surge_ceremony_gate(
+    ceremony_level: str,
+    spend_band: str,
+    mechanical_gates_valid: bool,
+    depth_within_ceiling_12: bool,
+    impossibility_triggered: bool,
+    autonomous_reframe_mandate: bool,
+    surge_triggered: bool,
+    subtree_stall_detected: bool,
+) -> str:
+    """Pure 576-state (3 x 3 x 2^6 -> 8 outcomes) finite gate mirroring ``DynamicSurgeCeremonyGateMatrix.lean`` (#111).
+
+    Invariants proved across all 576 states:
+      1. ``asymmetric_ceremony_never_lowers_mechanical_gates``: ceremony levels modulate
+         prompt/decomposition upshifts only and never flip any denied state into an allowed state.
+      2. ``depth_above_12_blocked``: ``depth_within_ceiling_12=False`` is always denied.
+      3. ``hold_for_human_emits_dossier_without_auto_reframe``: ``impossibility_triggered=True``
+         under ``autonomous_reframe_mandate=False`` (``hold_for_human`` / ``draft_only``) emits
+         the Impossibility & Goal-Reframing Dossier and holds without autonomous reframing.
+      4. ``non_green_budget_blocks_surge``: ``spend_band != 'green'`` blocks fleet surge
+         reallocation and autonomous sibling reframing unconditionally.
+    """
+    norm_ceremony = normalize_ceremony_level(ceremony_level)
+    norm_band = normalize_surge_spend_band(spend_band)
+
+    if not bool(mechanical_gates_valid):
+        return "deny_mechanical_floor_violation"
+    if not bool(depth_within_ceiling_12):
+        return "deny_depth_above_12"
+    if bool(impossibility_triggered):
+        if bool(autonomous_reframe_mandate) and norm_band == "green":
+            return "allow_autonomous_reframe"
+        return "emit_dossier_hold_for_human"
+    if bool(surge_triggered):
+        if norm_band == "green":
+            return "allow_split_before_surge"
+        return "deny_non_green_budget_surge"
+    if norm_band == "red":
+        return "deny_non_green_budget_surge"
+    if bool(subtree_stall_detected) and norm_ceremony != "c2_structured_scaffold":
+        return "allow_ceremony_upshift"
+    return "allow_steady_dispatch"
 
 
 def _utc_now_iso() -> str:
@@ -71,12 +207,71 @@ def _effective_cfg(repo_root: Path, cfg: Mapping[str, Any] | None = None) -> dic
     return {}
 
 
-def is_tier1_indexed(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None) -> bool:
-    """Return True iff ``storage.mode`` is ``git_indexed`` (zero ``sqlite3`` import)."""
+def _scale_runtime_path(repo_root: Path, *, for_write: bool = False) -> Path:
+    local_dir = cns_config.resolve_repo_state_dir(repo_root, ".cns-local", for_write=for_write)
+    return local_dir / SCALE_RUNTIME_FILENAME
+
+
+def _is_storage_mode_pinned(cfg: Mapping[str, Any] | None) -> bool:
+    """Return True only when ``storage.mode`` is explicitly pinned in repository config."""
+    if not isinstance(cfg, Mapping):
+        return False
+    raw_storage = cfg.get("storage")
+    if not isinstance(raw_storage, Mapping):
+        return False
+    if raw_storage.get("auto_scale") is True or raw_storage.get("pinned") is False:
+        return False
+    if raw_storage.get("pinned") is True or raw_storage.get("auto_scale") is False:
+        return True
+    raw_mode = raw_storage.get("mode")
+    if isinstance(raw_mode, str) and raw_mode.strip() in STORAGE_MODE_TO_TIER:
+        return True
+    return False
+
+
+def _read_runtime_overlay_fast(repo_root: Path) -> dict[str, Any] | None:
+    """Fast stat-guarded read of ``.cns-local/scale_runtime.json`` (0 bytes read when absent)."""
+    rpath = _scale_runtime_path(repo_root, for_write=False)
+    if not rpath.is_file() or rpath.is_symlink():
+        return None
+    raw = _spi_read_text(repo_root, rpath)
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        return dict(parsed) if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def effective_storage_mode(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None) -> str:
+    """Resolve effective storage mode honoring unpinned ``.cns-local/scale_runtime.json`` overlay."""
     root = Path(repo_root).expanduser().resolve()
     eff = _effective_cfg(root, cfg)
     scfg = cns_config.load_storage_config(eff)
-    return scfg.get("mode") == "git_indexed"
+    cfg_mode = str(scfg.get("mode", "git_plain"))
+    if _is_storage_mode_pinned(eff):
+        return cfg_mode
+    overlay = _read_runtime_overlay_fast(root)
+    if overlay is not None:
+        ov_mode = str(overlay.get("mode") or "").strip()
+        if ov_mode in STORAGE_MODE_TO_TIER:
+            return ov_mode
+        raw_tier = overlay.get("tier")
+        if isinstance(raw_tier, int) and not isinstance(raw_tier, bool) and raw_tier in TIER_TO_STORAGE_MODE:
+            return TIER_TO_STORAGE_MODE[raw_tier]
+    return cfg_mode
+
+
+def effective_scale_tier(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None) -> int:
+    """Return effective integer scale tier (``0``, ``1``, or ``2``) without importing ``sqlite3``."""
+    mode = effective_storage_mode(repo_root, cfg=cfg)
+    return STORAGE_MODE_TO_TIER.get(mode, 0)
+
+
+def is_tier1_indexed(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None) -> bool:
+    """Return True iff effective storage mode is ``git_indexed`` or ``federated_refs`` (zero ``sqlite3`` import)."""
+    return effective_storage_mode(repo_root, cfg=cfg) in ("git_indexed", "federated_refs")
 
 
 def should_emit_tier1_hint(
@@ -92,7 +287,7 @@ def should_emit_tier1_hint(
     root = Path(repo_root).expanduser().resolve()
     eff = _effective_cfg(root, cfg)
     scfg = cns_config.load_storage_config(eff)
-    if scfg.get("mode") != "git_plain":
+    if effective_storage_mode(root, cfg=eff) != "git_plain":
         return None
     wt_thr = int(scfg.get("hint_worktrees_threshold", DEFAULT_HINT_WORKTREES))
     card_thr = int(scfg.get("hint_cards_threshold", DEFAULT_HINT_CARDS))
@@ -323,7 +518,14 @@ def _spi_read_text(repo_root: Path, path: Path) -> str | None:
     return None
 
 
-def _spi_write_text(repo_root: Path, path: Path, text: str) -> None:
+def _spi_write_text(
+    repo_root: Path,
+    path: Path,
+    text: str,
+    *,
+    scope_id: str | None = None,
+    mode: int | None = None,
+) -> None:
     """Write a repo-confined UTF-8 text artifact through ``GitPlainStore.write_cas()``."""
     if __package__:
         from . import cns_storage, cns_storage_git
@@ -334,12 +536,13 @@ def _spi_write_text(repo_root: Path, path: Path, text: str) -> None:
     rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
     store = cns_storage_git.get_git_plain_store(repo_root)
     ref = cns_storage.ObjRef(cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT, rel)
-    store.write_cas(
-        ref,
-        text,
-        expected_version=cns_storage.UNCONDITIONAL,
-        scope_id=cns_storage.SCOPE_REPO_PRIVATE,
-    )
+    write_kwargs: dict[str, Any] = {
+        "expected_version": cns_storage.UNCONDITIONAL,
+        "scope_id": scope_id or cns_storage.SCOPE_REPO_PRIVATE,
+    }
+    if mode is not None:
+        write_kwargs["mode"] = int(mode)
+    store.write_cas(ref, text, **write_kwargs)
 
 
 def _update_repo_config_storage(
@@ -959,6 +1162,14 @@ def export_plain(
     reverted_cfg: str | None = None
     if revert_mode:
         reverted_cfg = str(_update_repo_config_storage(root, mode="git_plain"))
+        if _scale_runtime_path(root, for_write=False).is_file():
+            rt_state = load_scale_runtime_state(root)
+            rt_state["tier"] = 0
+            rt_state["mode"] = "git_plain"
+            rt_state["tier0_agents_high_ticks"] = 0
+            rt_state["below_demote_since_ts"] = None
+            rt_state["virtual_pods"] = {}
+            save_scale_runtime_state(root, rt_state)
 
     return {
         "ok": True,
@@ -992,7 +1203,7 @@ def index_card_transition(
     root = Path(repo_root).expanduser().resolve()
     eff = _effective_cfg(root, cfg)
     scfg = cns_config.load_storage_config(eff)
-    if scfg.get("mode") != "git_indexed":
+    if effective_storage_mode(root, cfg=eff) not in ("git_indexed", "federated_refs"):
         return None
 
     ev_body = dict(event_payload or {})
@@ -1107,7 +1318,10 @@ def scale_status(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None)
     root = Path(repo_root).expanduser().resolve()
     eff = _effective_cfg(root, cfg)
     scfg = cns_config.load_storage_config(eff)
-    mode = str(scfg.get("mode", "git_plain"))
+    configured_mode = str(scfg.get("mode", "git_plain"))
+    mode = effective_storage_mode(root, cfg=eff)
+    tier = STORAGE_MODE_TO_TIER.get(mode, 0)
+    overlay = _read_runtime_overlay_fast(root)
     allow_plain, _meta_allowlist = _projection_policy_from_cfg(eff, mount_id=TIER1_MOUNT_ID)
     db_dir = _tier1_db_dir(root) if allow_plain else None
     db_sizes: dict[str, int] = {}
@@ -1137,7 +1351,7 @@ def scale_status(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None)
     )
 
     counts: dict[str, int] = {}
-    if mode == "git_indexed":
+    if mode in ("git_indexed", "federated_refs"):
         try:
             store = _open_tier1_store(root, cfg=eff)
             try:
@@ -1150,6 +1364,9 @@ def scale_status(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None)
     return {
         "repo_root": str(root),
         "storage_mode": mode,
+        "configured_storage_mode": configured_mode,
+        "runtime_tier": tier,
+        "runtime_overlay_active": bool(overlay is not None and not _is_storage_mode_pinned(eff)),
         "fsync_mode": str(scfg.get("fsync_mode", "strict")),
         "tier1_db_dir": ":memory:" if db_dir is None else str(db_dir),
         "db_sizes_bytes": db_sizes,
@@ -1159,3 +1376,475 @@ def scale_status(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None)
         "indexed_counts": counts,
         "hint": hint,
     }
+
+
+def _default_scale_runtime_state(*, allow_plain: bool = True) -> dict[str, Any]:
+    return {
+        "version": 1,
+        "tier": 0,
+        "mode": "git_plain",
+        "tier0_agents_high_ticks": 0,
+        "below_demote_since_ts": None,
+        "allow_plaintext_disk_index": bool(allow_plain),
+        "in_memory_index": not bool(allow_plain),
+        "virtual_pods": {},
+        "history": [],
+        "updated_at": _utc_now_iso(),
+    }
+
+
+def load_scale_runtime_state(
+    repo_root: Path | str,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Load gitignored ``.cns-local/scale_runtime.json`` overlay state (or clean Tier-0 default)."""
+    root = Path(repo_root).expanduser().resolve()
+    eff = _effective_cfg(root, cfg)
+    allow_plain, _ = _projection_policy_from_cfg(eff, mount_id=TIER1_MOUNT_ID)
+    state = _default_scale_runtime_state(allow_plain=allow_plain)
+    loaded = _read_runtime_overlay_fast(root)
+    if loaded is not None:
+        state.update(loaded)
+    tier_val = state.get("tier")
+    if not isinstance(tier_val, int) or isinstance(tier_val, bool) or tier_val not in TIER_TO_STORAGE_MODE:
+        mode_val = str(state.get("mode") or "git_plain").strip()
+        state["tier"] = STORAGE_MODE_TO_TIER.get(mode_val, 0)
+    state["mode"] = TIER_TO_STORAGE_MODE[int(state["tier"])]
+    if not isinstance(state.get("virtual_pods"), dict):
+        state["virtual_pods"] = {}
+    if not isinstance(state.get("history"), list):
+        state["history"] = []
+    return state
+
+
+def save_scale_runtime_state(
+    repo_root: Path | str,
+    state: Mapping[str, Any],
+) -> Path:
+    """Persist ``.cns-local/scale_runtime.json`` with strict ``0o600`` mode and zero tracked-file mutations."""
+    if __package__:
+        from . import cns_storage as _cns_storage
+    else:  # pragma: no cover - direct framework/ import path
+        import cns_storage as _cns_storage  # type: ignore[no-redef]
+
+    root = Path(repo_root).expanduser().resolve()
+    rpath = _scale_runtime_path(root, for_write=True)
+    doc = dict(state)
+    tier_int = int(doc.get("tier") or 0)
+    if tier_int not in TIER_TO_STORAGE_MODE:
+        raise ValueError(f"Invalid runtime scale tier {tier_int!r}; expected 0, 1, or 2")
+    doc["version"] = 1
+    doc["tier"] = tier_int
+    doc["mode"] = TIER_TO_STORAGE_MODE[tier_int]
+    hist = list(doc.get("history") or [])
+    if len(hist) > 50:
+        doc["history"] = hist[-50:]
+    doc["updated_at"] = _utc_now_iso()
+    payload_text = json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    _spi_write_text(
+        root,
+        rpath,
+        payload_text,
+        scope_id=_cns_storage.SCOPE_LOCAL_PRIVATE,
+        mode=0o600,
+    )
+    return rpath
+
+
+def _all_mounts_allow_plaintext(cfg: Mapping[str, Any]) -> bool:
+    allow_top, _ = _projection_policy_from_cfg(cfg, mount_id=TIER1_MOUNT_ID)
+    if not allow_top:
+        return False
+    storage_cfg = cfg.get("storage") if isinstance(cfg, Mapping) else None
+    mounts_cfg = storage_cfg.get("mounts") if isinstance(storage_cfg, Mapping) else None
+    if isinstance(mounts_cfg, Mapping):
+        for mspec in mounts_cfg.values():
+            if isinstance(mspec, Mapping) and mspec.get("allow_plaintext_disk_index") is False:
+                return False
+    return True
+
+
+def _count_on_disk_active_leases(
+    root: Path,
+    *,
+    runtime_state: Mapping[str, Any],
+    non_default_pods_only: bool = False,
+) -> int:
+    """Inspect active card claims, semantic leases, and runtime virtual pods when caller omits lease counts."""
+    now_ep = int(time.time())
+    count = 0
+
+    # 1. Runtime virtual pod active leases
+    vpods = runtime_state.get("virtual_pods")
+    if isinstance(vpods, Mapping):
+        for pid, pinfo in vpods.items():
+            if not isinstance(pinfo, Mapping):
+                continue
+            if non_default_pods_only and str(pid) == "default":
+                continue
+            p_leases = pinfo.get("active_leases", 0)
+            if isinstance(p_leases, int) and not isinstance(p_leases, bool) and p_leases > 0:
+                count += p_leases
+
+    # 2. Cortex semantic leases (.cns-board/cortex/semantic_leases.json)
+    board_dir = cns_config.resolve_repo_state_dir(root, ".cns-board", for_write=False)
+    sem_path = board_dir / "cortex" / "semantic_leases.json"
+    if sem_path.is_file() and not sem_path.is_symlink():
+        raw = _spi_read_text(root, sem_path)
+        if raw:
+            try:
+                doc = json.loads(raw)
+                leases = doc.get("leases") if isinstance(doc, Mapping) else None
+                if isinstance(leases, Mapping):
+                    for rec in leases.values():
+                        if not isinstance(rec, Mapping) or str(rec.get("status") or "") != "active":
+                            continue
+                        exp = int(rec.get("expires_at_epoch") or 0)
+                        if exp > 0 and exp <= now_ep:
+                            continue
+                        pod_tag = str(rec.get("pod_id") or "default")
+                        if non_default_pods_only and pod_tag == "default":
+                            continue
+                        count += 1
+            except (ValueError, TypeError):
+                pass
+
+    if non_default_pods_only:
+        return count
+
+    # 3. Active in_progress card claims across discovered epics
+    for ep_dir in _discover_epic_dirs(root):
+        work_dir = cns_config.resolve_epic_meta_dir(ep_dir) / "work"
+        if not work_dir.is_dir():
+            continue
+        for cpath in sorted(work_dir.glob("*.md")):
+            if cpath.is_symlink():
+                continue
+            txt = _spi_read_text(root, cpath)
+            if not txt:
+                continue
+            fm = _parse_front_matter_minimal(txt)
+            st = str(fm.get("status") or "").strip().lower()
+            has_holder = bool(str(fm.get("agent") or fm.get("owner") or "").strip())
+            if st == "in_progress" and has_holder:
+                count += 1
+    return count
+
+
+def _resolve_scale_thresholds(cfg: Mapping[str, Any]) -> dict[str, float]:
+    raw_scale = cfg.get("scale") if isinstance(cfg, Mapping) and isinstance(cfg.get("scale"), Mapping) else {}
+    return {
+        "t01_agents": float(raw_scale.get("tier0_to_1_agents", TIER0_TO_1_AGENTS_THRESHOLD)),
+        "t01_agents_ticks": float(
+            raw_scale.get("tier0_to_1_agents_consecutive_ticks", TIER0_TO_1_AGENTS_CONSECUTIVE_TICKS)
+        ),
+        "t01_worktrees": float(raw_scale.get("tier0_to_1_worktrees", TIER0_TO_1_WORKTREES_THRESHOLD)),
+        "t01_cards": float(raw_scale.get("tier0_to_1_cards", TIER0_TO_1_CARDS_THRESHOLD)),
+        "t01_p95_lock_ms": float(raw_scale.get("tier0_to_1_p95_lock_ms", TIER0_TO_1_P95_LOCK_MS_THRESHOLD)),
+        "t12_agents": float(raw_scale.get("tier1_to_2_agents", TIER1_TO_2_AGENTS_THRESHOLD)),
+        "t12_sqlite_busy_pct": float(
+            raw_scale.get("tier1_to_2_sqlite_busy_pct", TIER1_TO_2_SQLITE_BUSY_PCT_THRESHOLD)
+        ),
+        "t12_cas_retries_per_min": float(
+            raw_scale.get("tier1_to_2_cas_retries_per_min", TIER1_TO_2_CAS_RETRIES_PER_MIN_THRESHOLD)
+        ),
+        "t12_train_depth": float(raw_scale.get("tier1_to_2_train_depth", TIER1_TO_2_TRAIN_DEPTH_THRESHOLD)),
+        "demote_factor": float(raw_scale.get("demote_hysteresis_factor", DEMOTE_HYSTERESIS_FACTOR)),
+        "demote_dwell_s": float(raw_scale.get("demote_dwell_seconds", DEMOTE_DWELL_SECONDS)),
+    }
+
+
+def _bootstrap_ephemeral_tier2_mirror(
+    root: Path,
+    *,
+    allow_plain: bool,
+) -> dict[str, Any]:
+    """Initialize an ephemeral ``.cns-local/pods/mirrors/default.git`` bare mirror when permitted."""
+    if not allow_plain:
+        return {
+            "pod_id": "default",
+            "ephemeral": True,
+            "in_memory_only": True,
+            "mirror_path": None,
+            "active_leases": 0,
+        }
+    mirror_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", for_write=True) / "pods" / "mirrors" / "default.git"
+    has_git = (root / ".git").exists()
+    if not has_git:
+        return {
+            "pod_id": "default",
+            "ephemeral": True,
+            "in_memory_only": False,
+            "mirror_path": str(mirror_dir),
+            "active_leases": 0,
+        }
+    try:
+        if __package__:
+            from . import cns_multipod as _mp
+        else:  # pragma: no cover
+            import cns_multipod as _mp  # type: ignore[no-redef]
+        m_info = _mp.init_pod_mirror(mirror_dir, root, prefer_reftable=True)
+        return {
+            "pod_id": "default",
+            "ephemeral": True,
+            "in_memory_only": False,
+            "mirror_path": str(mirror_dir),
+            "ref_format": str(m_info.get("ref_format") or "files"),
+            "active_leases": 0,
+        }
+    except Exception:  # noqa: BLE001
+        return {
+            "pod_id": "default",
+            "ephemeral": True,
+            "in_memory_only": False,
+            "mirror_path": str(mirror_dir),
+            "active_leases": 0,
+        }
+
+
+def auto_scale_tick(
+    repo_root: Path | str,
+    *,
+    agents: int = 0,
+    worktrees: int | None = None,
+    cards: int | None = None,
+    p95_lock_ms: float = 0.0,
+    sqlite_busy_pct: float = 0.0,
+    cas_retries_per_min: float = 0.0,
+    train_depth: int = 0,
+    active_leases: int | None = None,
+    non_default_pod_leases: int | None = None,
+    now_ts: float | None = None,
+    cfg: Mapping[str, Any] | None = None,
+    persist_config: bool = False,
+) -> dict[str, Any]:
+    """Evaluate one Zero-Config Tier ``0 <-> 1 <-> 2`` auto-scaling tick via ``.cns-local/scale_runtime.json``.
+
+    Guarantees:
+      - Zero mutations to tracked ``cns/cns_repo_config.yaml`` unless ``persist_config=True``.
+      - Forwards ``allow_plaintext_disk_index`` on every promotion (binding ``:memory:`` with
+        zero ``.sqlite`` files on disk when ``allow_plaintext_disk_index: false``).
+      - Enforces ``< 0.4x`` threshold hysteresis across ``>= 15m`` (``900s``) + ``0`` active
+        leases before demoting ``Tier 2 -> 1`` (draining non-default pods) or ``Tier 1 -> 0``
+        (materializing plain Markdown views).
+    """
+    root = Path(repo_root).expanduser().resolve()
+    eff = _effective_cfg(root, cfg)
+    eff_now = float(now_ts) if now_ts is not None else time.time()
+
+    if _is_storage_mode_pinned(eff) and not persist_config:
+        pinned_mode = str(cns_config.load_storage_config(eff).get("mode", "git_plain"))
+        pinned_tier = STORAGE_MODE_TO_TIER.get(pinned_mode, 0)
+        return {
+            "ok": True,
+            "pinned": True,
+            "transition": "none",
+            "previous_tier": pinned_tier,
+            "tier": pinned_tier,
+            "mode": pinned_mode,
+            "reasons": ["storage_mode_pinned_in_config"],
+            "runtime_path": None,
+        }
+
+    allow_plain, _meta_allowlist = _projection_policy_from_cfg(eff, mount_id=TIER1_MOUNT_ID)
+    all_mounts_plain = _all_mounts_allow_plaintext(eff)
+    thr = _resolve_scale_thresholds(eff)
+
+    eff_worktrees = int(worktrees) if worktrees is not None else _count_active_worktrees(root)
+    if cards is not None:
+        eff_cards = int(cards)
+    else:
+        eff_cards = 0
+        for ep_dir in _discover_epic_dirs(root):
+            wdir = cns_config.resolve_epic_meta_dir(ep_dir) / "work"
+            if wdir.is_dir():
+                eff_cards += sum(1 for _ in wdir.glob("*.md"))
+
+    state = load_scale_runtime_state(root, cfg=eff)
+    prev_tier = int(state.get("tier") or 0)
+    cur_tier = prev_tier
+    transition = "none"
+    reasons: list[str] = []
+    side_effects: dict[str, Any] = {}
+
+    state["allow_plaintext_disk_index"] = bool(allow_plain and all_mounts_plain)
+    state["in_memory_index"] = not bool(allow_plain)
+
+    # Track consecutive ticks where agents > 12 for Tier 0 -> 1 promotion.
+    if int(agents) > int(thr["t01_agents"]):
+        high_ticks = int(state.get("tier0_agents_high_ticks") or 0) + 1
+    else:
+        high_ticks = 0
+    state["tier0_agents_high_ticks"] = high_ticks
+
+    def _t01_promote_reasons() -> list[str]:
+        r: list[str] = []
+        if high_ticks >= int(thr["t01_agents_ticks"]):
+            r.append(f"agents={int(agents)}>{int(thr['t01_agents'])}_for_{high_ticks}_ticks")
+        if eff_worktrees > int(thr["t01_worktrees"]):
+            r.append(f"worktrees={eff_worktrees}>{int(thr['t01_worktrees'])}")
+        if eff_cards > int(thr["t01_cards"]):
+            r.append(f"cards={eff_cards}>{int(thr['t01_cards'])}")
+        if float(p95_lock_ms) > float(thr["t01_p95_lock_ms"]):
+            r.append(f"p95_lock_ms={float(p95_lock_ms):.1f}>{thr['t01_p95_lock_ms']:.1f}")
+        return r
+
+    def _t12_promote_reasons() -> list[str]:
+        r: list[str] = []
+        if int(agents) > int(thr["t12_agents"]):
+            r.append(f"agents={int(agents)}>{int(thr['t12_agents'])}")
+        if float(sqlite_busy_pct) > float(thr["t12_sqlite_busy_pct"]):
+            r.append(f"sqlite_busy_pct={float(sqlite_busy_pct):.2f}>{thr['t12_sqlite_busy_pct']:.2f}")
+        if float(cas_retries_per_min) > float(thr["t12_cas_retries_per_min"]):
+            r.append(f"cas_retries_per_min={float(cas_retries_per_min):.2f}>{thr['t12_cas_retries_per_min']:.2f}")
+        if int(train_depth) > int(thr["t12_train_depth"]):
+            r.append(f"train_depth={int(train_depth)}>{int(thr['t12_train_depth'])}")
+        return r
+
+    factor = float(thr["demote_factor"])
+    dwell_req = float(thr["demote_dwell_s"])
+
+    if prev_tier == 0:
+        p01 = _t01_promote_reasons()
+        if p01:
+            cur_tier = 1
+            transition = "promote_0_to_1"
+            reasons = p01
+            state["below_demote_since_ts"] = None
+            rebuild_res = rebuild_index(root, cfg=eff)
+            side_effects["rebuild_index"] = {
+                "in_memory": bool(rebuild_res.get("in_memory")),
+                "cards_indexed": int(rebuild_res.get("cards_indexed") or 0),
+                "db_dir": rebuild_res.get("db_dir"),
+            }
+    elif prev_tier == 1:
+        p12 = _t12_promote_reasons()
+        if p12:
+            cur_tier = 2
+            transition = "promote_1_to_2"
+            reasons = p12
+            state["below_demote_since_ts"] = None
+            vpods = dict(state.get("virtual_pods") or {})
+            vpods["default"] = _bootstrap_ephemeral_tier2_mirror(
+                root,
+                allow_plain=bool(allow_plain and all_mounts_plain),
+            )
+            state["virtual_pods"] = vpods
+            side_effects["pod_mirror"] = dict(vpods["default"])
+        else:
+            below_t10 = (
+                float(agents) < (factor * thr["t01_agents"])
+                and float(eff_worktrees) < (factor * thr["t01_worktrees"])
+                and float(eff_cards) < (factor * thr["t01_cards"])
+                and float(p95_lock_ms) < (factor * thr["t01_p95_lock_ms"])
+            )
+            if below_t10:
+                since = state.get("below_demote_since_ts")
+                if since is None:
+                    since = eff_now
+                    state["below_demote_since_ts"] = since
+                dwell_elapsed = max(0.0, eff_now - float(since))
+                eff_leases = (
+                    int(active_leases)
+                    if active_leases is not None
+                    else _count_on_disk_active_leases(root, runtime_state=state, non_default_pods_only=False)
+                )
+                if dwell_elapsed >= dwell_req and eff_leases == 0:
+                    cur_tier = 0
+                    transition = "demote_1_to_0"
+                    reasons = [f"below_0.4x_for_{dwell_elapsed:.0f}s_and_0_active_leases"]
+                    state["below_demote_since_ts"] = None
+                    state["tier0_agents_high_ticks"] = 0
+                    exp_res = export_plain(root, revert_mode=False)
+                    side_effects["export_plain"] = {
+                        "rendered_epics": list(exp_res.get("rendered_epics") or []),
+                    }
+                else:
+                    reasons = [
+                        f"demote_hold(dwell={dwell_elapsed:.0f}/{dwell_req:.0f}s,active_leases={eff_leases})"
+                    ]
+            else:
+                state["below_demote_since_ts"] = None
+    elif prev_tier == 2:
+        below_t21 = (
+            float(agents) < (factor * thr["t12_agents"])
+            and float(sqlite_busy_pct) < (factor * thr["t12_sqlite_busy_pct"])
+            and float(cas_retries_per_min) < (factor * thr["t12_cas_retries_per_min"])
+            and float(train_depth) < (factor * thr["t12_train_depth"])
+        )
+        if below_t21:
+            since = state.get("below_demote_since_ts")
+            if since is None:
+                since = eff_now
+                state["below_demote_since_ts"] = since
+            dwell_elapsed = max(0.0, eff_now - float(since))
+            if non_default_pod_leases is not None:
+                eff_nd_leases = int(non_default_pod_leases)
+            elif active_leases is not None:
+                eff_nd_leases = int(active_leases)
+            else:
+                eff_nd_leases = _count_on_disk_active_leases(
+                    root,
+                    runtime_state=state,
+                    non_default_pods_only=True,
+                )
+            if dwell_elapsed >= dwell_req and eff_nd_leases == 0:
+                cur_tier = 1
+                transition = "demote_2_to_1"
+                reasons = [f"below_0.4x_for_{dwell_elapsed:.0f}s_and_0_non_default_pod_leases"]
+                state["below_demote_since_ts"] = None
+                vpods = dict(state.get("virtual_pods") or {})
+                drained_pods = sorted(pid for pid in vpods if pid != "default")
+                kept_vpods = {"default": vpods["default"]} if "default" in vpods else {}
+                state["virtual_pods"] = kept_vpods
+                side_effects["drained_virtual_pods"] = drained_pods
+            else:
+                reasons = [
+                    f"demote_hold(dwell={dwell_elapsed:.0f}/{dwell_req:.0f}s,non_default_pod_leases={eff_nd_leases})"
+                ]
+        else:
+            state["below_demote_since_ts"] = None
+
+    state["tier"] = cur_tier
+    state["mode"] = TIER_TO_STORAGE_MODE[cur_tier]
+    if transition != "none":
+        hist = list(state.get("history") or [])
+        hist.append(
+            {
+                "ts": _utc_now_iso(),
+                "epoch_s": round(eff_now, 3),
+                "transition": transition,
+                "from_tier": prev_tier,
+                "to_tier": cur_tier,
+                "mode": state["mode"],
+                "reasons": list(reasons),
+                "allow_plaintext_disk_index": state["allow_plaintext_disk_index"],
+            }
+        )
+        state["history"] = hist[-50:]
+
+    rpath = save_scale_runtime_state(root, state)
+    persisted_cfg_path: str | None = None
+    if persist_config and transition != "none":
+        persisted_cfg_path = str(_update_repo_config_storage(root, mode=state["mode"]))
+
+    return {
+        "ok": True,
+        "pinned": False,
+        "transition": transition,
+        "previous_tier": prev_tier,
+        "tier": cur_tier,
+        "mode": state["mode"],
+        "reasons": reasons,
+        "allow_plaintext_disk_index": bool(state["allow_plaintext_disk_index"]),
+        "in_memory_index": bool(state["in_memory_index"]),
+        "below_demote_since_ts": state.get("below_demote_since_ts"),
+        "tier0_agents_high_ticks": int(state.get("tier0_agents_high_ticks") or 0),
+        "runtime_path": str(rpath),
+        "persisted_config_path": persisted_cfg_path,
+        "side_effects": side_effects,
+    }
+
+
+evaluate_runtime_auto_scale_tick = auto_scale_tick

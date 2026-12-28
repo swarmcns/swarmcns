@@ -33,6 +33,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 import urllib.parse
@@ -57,6 +58,8 @@ MAX_SEEN_FACT_IDS: int = 10_000
 MAX_HTTP_RESPONSE_BYTES: int = 16 * 1024 * 1024
 MAX_SYNC_RECEIPT_BYTES: int = 256 * 1024
 MAX_CAS_RETRIES: int = 5
+MAX_WRITERS_PER_SQUAD_REF: int = 16
+DEFAULT_COALESCE_WINDOW_MS: float = 250.0
 ZERO_OID: str = "0" * 40
 
 _SCOPE_LATTICE = cns_storage.ScopeLattice()
@@ -379,8 +382,335 @@ def _ensure_bare_mirror(mirror_path: Path, git_bin: str) -> None:
     raise CortexSyncError(f"Git mirror repository does not exist at {mirror_path}")
 
 
+def squad_id_for_writer(
+    writer_index: int,
+    *,
+    max_writers_per_ref: int = MAX_WRITERS_PER_SQUAD_REF,
+) -> str:
+    """Assign deterministic squad shard ID (``<= 16`` writers/ref) for a worker index."""
+    if isinstance(writer_index, bool) or not isinstance(writer_index, int) or writer_index < 0:
+        raise ValueError(f"writer_index must be a non-negative integer, got {writer_index!r}")
+    cap = max(1, min(MAX_WRITERS_PER_SQUAD_REF, int(max_writers_per_ref)))
+    return f"squad-{writer_index // cap:03d}"
+
+
+class _MirrorMicroBatchCoalescer:
+    """1-writer ``250ms`` micro-batch coalescer preventing CAS collapse across ``refs/cns/cortex/*``.
+
+    Serializes all ref mutations on a bare mirror through a single active writer thread
+    (plus an inter-process ``flock`` on ``cns-cortex-coalescer.lock``), coalescing concurrent
+    arrivals per ref in memory and committing multi-squad ref updates in one atomic
+    ``git update-ref --stdin`` transaction.
+    """
+
+    def __init__(self, mirror_path: Path) -> None:
+        self.mirror_path = mirror_path
+        self._cond = threading.Condition()
+        self._leader_active = False
+        self._next_ticket = 1
+        self._flushed_ticket = 0
+        self._last_flush_mono = 0.0
+        # ref_name -> list of (ticket, records)
+        self._pending: dict[str, list[tuple[int, list[dict[str, Any]]]]] = {}
+        # ticket -> (result_by_ref, error)
+        self._results: dict[int, tuple[dict[str, dict[str, Any]], BaseException | None]] = {}
+        # ref_name -> (oid, merged_by_id)
+        self._known_ref_state: dict[str, tuple[str, dict[str, dict[str, Any]]]] = {}
+        self.batches_flushed = 0
+        self.requests_submitted = 0
+        self.requests_coalesced = 0
+        self.cas_retries = 0
+        self.cas_collapses = 0
+
+    def stats(self) -> dict[str, Any]:
+        with self._cond:
+            return {
+                "mirror_path": str(self.mirror_path),
+                "batches_flushed": self.batches_flushed,
+                "requests_submitted": self.requests_submitted,
+                "requests_coalesced": self.requests_coalesced,
+                "cas_retries": self.cas_retries,
+                "cas_collapses": self.cas_collapses,
+            }
+
+    def _list_current_ref_oids(self, git_bin: str) -> dict[str, str]:
+        fp = _run_git(
+            git_bin,
+            self.mirror_path,
+            ["for-each-ref", "--format=%(refname) %(objectname)", f"{CORTEX_REF_PREFIX}/"],
+        )
+        if fp.returncode != 0:
+            return {}
+        out: dict[str, str] = {}
+        for line in fp.stdout.decode("utf-8", errors="replace").splitlines():
+            parts = line.strip().split()
+            if len(parts) == 2 and _HEX_OID_RE.match(parts[1]):
+                out[parts[0]] = parts[1]
+        return out
+
+    def _read_blob_records(self, git_bin: str, oid: str) -> list[dict[str, Any]]:
+        if not oid or oid == ZERO_OID:
+            return []
+        proc = _run_git(git_bin, self.mirror_path, ["cat-file", "-p", oid])
+        if proc.returncode != 0:
+            raise CortexSyncError(
+                f"Failed to read cortex blob {oid}: "
+                f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+        out: list[dict[str, Any]] = []
+        for raw_line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+            s = raw_line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+        return out
+
+    def _flush_batch_locked_io(
+        self,
+        git_bin: str,
+        batch_pending: dict[str, list[tuple[int, list[dict[str, Any]]]]],
+        batch_tickets: set[int],
+    ) -> dict[int, dict[str, dict[str, Any]]]:
+        lock_file = self.mirror_path / "cns-cortex-coalescer.lock"
+        with cns_board._flock_path(lock_file):
+            for attempt in range(MAX_CAS_RETRIES):
+                live_oids = self._list_current_ref_oids(git_bin)
+                stdin_cmds: list[str] = ["start"]
+                has_updates = False
+                staged_cache: dict[str, tuple[str, dict[str, dict[str, Any]]]] = {}
+                per_ticket_out: dict[int, dict[str, dict[str, Any]]] = {t: {} for t in batch_tickets}
+
+                for ref_name in sorted(batch_pending.keys()):
+                    submissions = batch_pending[ref_name]
+                    old_oid = live_oids.get(ref_name, ZERO_OID)
+                    cached = self._known_ref_state.get(ref_name)
+                    if cached is not None and cached[0] == old_oid:
+                        merged_by_id = dict(cached[1])
+                    elif old_oid == ZERO_OID:
+                        merged_by_id = {}
+                    else:
+                        merged_by_id = {
+                            str(r["fact_id"]): dict(r)
+                            for r in self._read_blob_records(git_bin, old_oid)
+                            if r.get("fact_id")
+                        }
+
+                    added_by_ticket: dict[int, int] = {}
+                    total_batch_added = 0
+                    for ticket, recs in submissions:
+                        added_by_ticket.setdefault(ticket, 0)
+                        for rec in recs:
+                            rid = str(rec.get("fact_id") or "")
+                            if not rid:
+                                continue
+                            if rid not in merged_by_id:
+                                added_by_ticket[ticket] += 1
+                                total_batch_added += 1
+                            merged_by_id[rid] = dict(rec)
+
+                    if total_batch_added == 0 and old_oid != ZERO_OID:
+                        staged_cache[ref_name] = (old_oid, merged_by_id)
+                        for ticket, _recs in submissions:
+                            per_ticket_out[ticket][ref_name] = {
+                                "ref_name": ref_name,
+                                "oid": old_oid,
+                                "added": 0,
+                                "batch_added": 0,
+                                "coalesced_writers": len(submissions),
+                                "total_facts": len(merged_by_id),
+                            }
+                        continue
+
+                    ordered = sorted(
+                        merged_by_id.values(),
+                        key=lambda r: (
+                            int(r.get("origin_seq") or r.get("seq") or 0),
+                            str(r.get("fact_id") or ""),
+                        ),
+                    )
+                    blob = (
+                        "\n".join(
+                            json.dumps(r, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                            for r in ordered
+                        )
+                        + ("\n" if ordered else "")
+                    ).encode("utf-8")
+                    hp = _run_git(
+                        git_bin,
+                        self.mirror_path,
+                        ["hash-object", "-w", "--stdin"],
+                        input_bytes=blob,
+                    )
+                    if hp.returncode != 0:
+                        raise CortexSyncError(
+                            f"git hash-object failed: {hp.stderr.decode('utf-8', errors='replace').strip()}"
+                        )
+                    new_oid = hp.stdout.decode("utf-8", errors="replace").strip()
+                    if not _HEX_OID_RE.match(new_oid):
+                        raise CortexSyncError(f"Invalid OID from git hash-object: {new_oid!r}")
+
+                    stdin_cmds.append(f"update {ref_name} {new_oid} {old_oid}")
+                    has_updates = True
+                    staged_cache[ref_name] = (new_oid, merged_by_id)
+                    for ticket, _recs in submissions:
+                        per_ticket_out[ticket][ref_name] = {
+                            "ref_name": ref_name,
+                            "oid": new_oid,
+                            "added": added_by_ticket.get(ticket, 0),
+                            "batch_added": total_batch_added,
+                            "coalesced_writers": len(submissions),
+                            "total_facts": len(ordered),
+                            "bytes": len(blob),
+                        }
+
+                if not has_updates:
+                    self._known_ref_state.update(staged_cache)
+                    return per_ticket_out
+
+                stdin_cmds.append("commit")
+                tx_bytes = ("\n".join(stdin_cmds) + "\n").encode("utf-8")
+                up = _run_git(
+                    git_bin,
+                    self.mirror_path,
+                    ["update-ref", "--stdin"],
+                    input_bytes=tx_bytes,
+                )
+                if up.returncode == 0:
+                    self._known_ref_state.update(staged_cache)
+                    return per_ticket_out
+
+                with self._cond:
+                    self.cas_retries += 1
+                self._known_ref_state.clear()
+                if attempt + 1 < MAX_CAS_RETRIES:
+                    time.sleep(0.01 * (2**attempt))
+
+            with self._cond:
+                self.cas_collapses += 1
+            raise CortexSyncError(
+                f"CAS conflict updating {sorted(batch_pending.keys())} after {MAX_CAS_RETRIES} retries"
+            )
+
+    def submit(
+        self,
+        git_bin: str,
+        ref_updates: Mapping[str, Sequence[Mapping[str, Any]]],
+        *,
+        window_ms: float = DEFAULT_COALESCE_WINDOW_MS,
+    ) -> dict[str, dict[str, Any]]:
+        norm_updates = {
+            str(rname): [dict(rec) for rec in recs]
+            for rname, recs in ref_updates.items()
+        }
+        if not norm_updates:
+            return {}
+
+        eff_win_s = max(0.0, min(1.0, float(window_ms) / 1000.0))
+
+        with self._cond:
+            my_ticket = self._next_ticket
+            self._next_ticket += 1
+            self.requests_submitted += 1
+            for rname, recs in norm_updates.items():
+                self._pending.setdefault(rname, []).append((my_ticket, recs))
+
+            if self._leader_active:
+                while self._flushed_ticket < my_ticket:
+                    self._cond.wait()
+                res_map, err = self._results.pop(my_ticket, ({}, None))
+                if err is not None:
+                    raise err
+                return res_map
+
+            self._leader_active = True
+
+        # Single-writer leader loop: drains all arriving micro-batches sequentially.
+        while True:
+            with self._cond:
+                pending_tickets = sum(len(v) for v in self._pending.values())
+                recent_burst = (
+                    self._last_flush_mono > 0.0
+                    and (time.monotonic() - self._last_flush_mono) < eff_win_s
+                )
+            if eff_win_s > 0.0 and (pending_tickets > 1 or recent_burst):
+                # Micro-batch dwell slice capped cleanly within the 250ms window so concurrent bursts coalesce.
+                dwell_s = min(eff_win_s, 0.020)
+                time.sleep(dwell_s)
+
+            with self._cond:
+                batch_pending = dict(self._pending)
+                self._pending.clear()
+                batch_max_ticket = self._next_ticket - 1
+                batch_tickets: set[int] = {
+                    t for items in batch_pending.values() for (t, _r) in items
+                }
+                if len(batch_tickets) > 1:
+                    self.requests_coalesced += len(batch_tickets) - 1
+
+            batch_err: BaseException | None = None
+            per_ticket_out: dict[int, dict[str, dict[str, Any]]] = {}
+            if batch_tickets:
+                try:
+                    per_ticket_out = self._flush_batch_locked_io(
+                        git_bin,
+                        batch_pending,
+                        batch_tickets,
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    batch_err = exc
+
+            with self._cond:
+                if batch_tickets:
+                    self.batches_flushed += 1
+                self._last_flush_mono = time.monotonic()
+                for t in batch_tickets:
+                    self._results[t] = (per_ticket_out.get(t, {}), batch_err)
+                self._flushed_ticket = max(self._flushed_ticket, batch_max_ticket)
+                self._cond.notify_all()
+                if not self._pending:
+                    self._leader_active = False
+                    break
+
+        with self._cond:
+            my_res, my_err = self._results.pop(my_ticket, ({}, None))
+        if my_err is not None:
+            raise my_err
+        return my_res
+
+
+_MIRROR_COALESCERS_LOCK = threading.Lock()
+_MIRROR_COALESCERS: dict[str, _MirrorMicroBatchCoalescer] = {}
+
+
+def _get_mirror_coalescer(mirror_path: Path) -> _MirrorMicroBatchCoalescer:
+    key = str(mirror_path.resolve())
+    with _MIRROR_COALESCERS_LOCK:
+        inst = _MIRROR_COALESCERS.get(key)
+        if inst is None:
+            inst = _MirrorMicroBatchCoalescer(mirror_path.resolve())
+            _MIRROR_COALESCERS[key] = inst
+        return inst
+
+
+def get_mirror_coalescer_stats(mirror_path: Path | str) -> dict[str, Any]:
+    """Return 1-writer micro-batch coalescer telemetry for ``mirror_path``."""
+    mp = Path(mirror_path).expanduser().resolve()
+    return _get_mirror_coalescer(mp).stats()
+
+
+def reset_mirror_coalescers() -> None:
+    """Clear in-memory mirror coalescer instances (for isolated test fixtures)."""
+    with _MIRROR_COALESCERS_LOCK:
+        _MIRROR_COALESCERS.clear()
+
+
 class GitRefCortexSync:
-    """Cross-pod Shared Cortex Delta Sync over ``refs/cns/cortex/<scope_hash>/<pod_id>``."""
+    """Cross-pod Shared Cortex Delta Sync over ``refs/cns/cortex/<scope_hash>/<pod_id>[/<squad_id>]``."""
 
     supports_per_pod_cursor: bool = True
 
@@ -390,12 +720,38 @@ class GitRefCortexSync:
         mirror_path: Path | str,
         *,
         pod_id: str = "pod-local",
+        squad_id: str | None = None,
+        writer_index: int | None = None,
+        max_writers_per_ref: int = MAX_WRITERS_PER_SQUAD_REF,
+        coalesce_window_ms: float = DEFAULT_COALESCE_WINDOW_MS,
         git_bin: str | None = None,
     ) -> None:
         self.repo_root = _resolve_root(repo_root)
         self.mirror_path = Path(mirror_path).expanduser().resolve()
         self.pod_id = _sanitize_pod_id(pod_id)
+        self.max_writers_per_ref = max(1, min(MAX_WRITERS_PER_SQUAD_REF, int(max_writers_per_ref)))
+        if squad_id is not None and str(squad_id).strip():
+            self.squad_id: str | None = _sanitize_pod_id(str(squad_id))
+        elif writer_index is not None:
+            self.squad_id = squad_id_for_writer(
+                writer_index,
+                max_writers_per_ref=self.max_writers_per_ref,
+            )
+        else:
+            self.squad_id = None
+        self.coalesce_window_ms = max(0.0, float(coalesce_window_ms))
         self.git_bin = _resolve_git_bin(git_bin)
+
+    def _target_ref_for_scope(self, scope_id: str, *, squad_override: str | None = None) -> str:
+        sh = _scope_hash(scope_id)
+        eff_squad = (
+            _sanitize_pod_id(squad_override)
+            if (squad_override is not None and str(squad_override).strip())
+            else self.squad_id
+        )
+        if eff_squad:
+            return f"{CORTEX_REF_PREFIX}/{sh}/{self.pod_id}/{eff_squad}"
+        return f"{CORTEX_REF_PREFIX}/{sh}/{self.pod_id}"
 
     def _read_ref_oid(self, ref_name: str) -> str:
         proc = _run_git(
@@ -435,75 +791,13 @@ class GitRefCortexSync:
         ref_name: str,
         new_records: Sequence[Mapping[str, Any]],
     ) -> dict[str, Any]:
-        for attempt in range(MAX_CAS_RETRIES):
-            old_oid = self._read_ref_oid(ref_name)
-            existing = self._read_ref_records(old_oid)
-            merged_by_id: dict[str, dict[str, Any]] = {}
-            for rec in existing:
-                rid = str(rec.get("fact_id") or "")
-                if rid:
-                    merged_by_id[rid] = dict(rec)
-            added = 0
-            for rec in new_records:
-                rid = str(rec.get("fact_id") or "")
-                if not rid:
-                    continue
-                if rid not in merged_by_id:
-                    added += 1
-                merged_by_id[rid] = dict(rec)
-            if added == 0 and old_oid != ZERO_OID:
-                return {
-                    "ref_name": ref_name,
-                    "oid": old_oid,
-                    "added": 0,
-                    "total_facts": len(merged_by_id),
-                }
-            ordered = sorted(
-                merged_by_id.values(),
-                key=lambda r: (
-                    int(r.get("origin_seq") or r.get("seq") or 0),
-                    str(r.get("fact_id") or ""),
-                ),
-            )
-            blob = (
-                "\n".join(
-                    json.dumps(r, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-                    for r in ordered
-                )
-                + ("\n" if ordered else "")
-            ).encode("utf-8")
-            hp = _run_git(
-                self.git_bin,
-                self.mirror_path,
-                ["hash-object", "-w", "--stdin"],
-                input_bytes=blob,
-            )
-            if hp.returncode != 0:
-                raise CortexSyncError(
-                    f"git hash-object failed: {hp.stderr.decode('utf-8', errors='replace').strip()}"
-                )
-            new_oid = hp.stdout.decode("utf-8", errors="replace").strip()
-            if not _HEX_OID_RE.match(new_oid):
-                raise CortexSyncError(f"Invalid OID from git hash-object: {new_oid!r}")
-            # Atomic 3-arg update-ref CAS (old_oid=ZERO_OID asserts ref does not exist yet).
-            up = _run_git(
-                self.git_bin,
-                self.mirror_path,
-                ["update-ref", ref_name, new_oid, old_oid],
-            )
-            if up.returncode == 0:
-                return {
-                    "ref_name": ref_name,
-                    "oid": new_oid,
-                    "added": added,
-                    "total_facts": len(ordered),
-                    "bytes": len(blob),
-                }
-            if attempt + 1 < MAX_CAS_RETRIES:
-                time.sleep(0.01 * (2**attempt))
-        raise CortexSyncError(
-            f"CAS conflict updating {ref_name} after {MAX_CAS_RETRIES} retries"
+        coalescer = _get_mirror_coalescer(self.mirror_path)
+        res_map = coalescer.submit(
+            self.git_bin,
+            {ref_name: list(new_records)},
+            window_ms=self.coalesce_window_ms,
         )
+        return res_map[ref_name]
 
     def _write_receipt_ref(
         self,
@@ -519,25 +813,27 @@ class GitRefCortexSync:
         if not cns_cortex._parse_and_validate_receipt_bytes(raw_bytes, sha_hex).get("valid"):
             return None
         ref_name = f"{CORTEX_RECEIPT_REF_PREFIX}/{_scope_hash(scope_id)}/{sha_hex}"
-        if self._read_ref_oid(ref_name) != ZERO_OID:
-            return ref_name
-        hp = _run_git(
-            self.git_bin,
-            self.mirror_path,
-            ["hash-object", "-w", "--stdin"],
-            input_bytes=raw_bytes,
-        )
-        if hp.returncode != 0:
-            return None
-        new_oid = hp.stdout.decode("utf-8", errors="replace").strip()
-        if not _HEX_OID_RE.match(new_oid):
-            return None
-        up = _run_git(
-            self.git_bin,
-            self.mirror_path,
-            ["update-ref", ref_name, new_oid],
-        )
-        return ref_name if up.returncode == 0 else None
+        lock_file = self.mirror_path / "cns-cortex-coalescer.lock"
+        with cns_board._flock_path(lock_file):
+            if self._read_ref_oid(ref_name) != ZERO_OID:
+                return ref_name
+            hp = _run_git(
+                self.git_bin,
+                self.mirror_path,
+                ["hash-object", "-w", "--stdin"],
+                input_bytes=raw_bytes,
+            )
+            if hp.returncode != 0:
+                return None
+            new_oid = hp.stdout.decode("utf-8", errors="replace").strip()
+            if not _HEX_OID_RE.match(new_oid):
+                return None
+            up = _run_git(
+                self.git_bin,
+                self.mirror_path,
+                ["update-ref", ref_name, new_oid],
+            )
+            return ref_name if up.returncode == 0 else None
 
     def _hydrate_receipt_from_mirror(
         self,
@@ -570,7 +866,7 @@ class GitRefCortexSync:
     def push_facts(self, facts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         """Push non-``local_private`` facts (and verified receipt blobs) to ``refs/cns/cortex*``."""
         _ensure_bare_mirror(self.mirror_path, self.git_bin)
-        by_scope: dict[str, list[dict[str, Any]]] = {}
+        by_ref: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         skipped_private = 0
         receipt_refs_written = 0
         for raw_fact in facts:
@@ -585,7 +881,19 @@ class GitRefCortexSync:
                 skipped_private += 1
                 continue
             norm = _serialize_fact_for_sync(raw_fact, pod_id=self.pod_id)
-            by_scope.setdefault(scope, []).append(norm)
+            fact_squad = raw_fact.get("squad_id")
+            if fact_squad is None and raw_fact.get("writer_index") is not None:
+                fact_squad = squad_id_for_writer(
+                    int(raw_fact["writer_index"]),
+                    max_writers_per_ref=self.max_writers_per_ref,
+                )
+            ref_name = self._target_ref_for_scope(
+                scope,
+                squad_override=str(fact_squad) if fact_squad is not None else None,
+            )
+            if ref_name not in by_ref:
+                by_ref[ref_name] = (scope, [])
+            by_ref[ref_name][1].append(norm)
             rcpt_sha = str(norm.get("verify_receipt_sha") or "").strip()
             if rcpt_sha:
                 scope_viewer = cns_storage.ViewerContext.create(
@@ -603,15 +911,23 @@ class GitRefCortexSync:
 
         pushed = 0
         refs_written: list[dict[str, Any]] = []
-        for scope, recs in sorted(by_scope.items()):
-            ref_name = f"{CORTEX_REF_PREFIX}/{_scope_hash(scope)}/{self.pod_id}"
-            info = self._write_ref_records_cas(ref_name, recs)
-            info["scope_id"] = scope
-            refs_written.append(info)
-            pushed += int(info.get("added") or 0)
+        if by_ref:
+            coalescer = _get_mirror_coalescer(self.mirror_path)
+            res_map = coalescer.submit(
+                self.git_bin,
+                {rname: recs for rname, (_sc, recs) in by_ref.items()},
+                window_ms=self.coalesce_window_ms,
+            )
+            for ref_name in sorted(by_ref.keys()):
+                scope = by_ref[ref_name][0]
+                info = dict(res_map[ref_name])
+                info["scope_id"] = scope
+                refs_written.append(info)
+                pushed += int(info.get("added") or 0)
         return {
             "ok": True,
             "pod_id": self.pod_id,
+            "squad_id": self.squad_id,
             "pushed": pushed,
             "receipt_refs_written": receipt_refs_written,
             "skipped_private": skipped_private,
@@ -627,7 +943,7 @@ class GitRefCortexSync:
         pod_cursors: Mapping[str, int] | None = None,
         exclude_pod: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Pull incremental Cortex deltas from all sibling pods in the given scope."""
+        """Pull incremental Cortex deltas from all sibling pods (including per-squad shards) in the given scope."""
         _ensure_bare_mirror(self.mirror_path, self.git_bin)
         eff_scope = _normalize_scope(scope_id) if scope_id else cns_storage.SCOPE_PUBLIC
         if _is_local_private_scope(eff_scope):
@@ -656,12 +972,16 @@ class GitRefCortexSync:
             if len(parts) != 2:
                 continue
             ref_name, oid = parts
-            ref_pod = ref_name.rsplit("/", 1)[-1]
-            if exclude_pod and ref_pod == exclude_pod:
+            shard_key = ref_name[len(prefix) :] if ref_name.startswith(prefix) else ref_name.rsplit("/", 1)[-1]
+            ref_pod = shard_key.split("/", 1)[0]
+            if exclude_pod and (exclude_pod == ref_pod or exclude_pod == shard_key):
                 continue
             pod_min = min_seq
-            if pod_cursors and ref_pod in pod_cursors:
-                pod_min = max(pod_min, int(pod_cursors.get(ref_pod) or 0))
+            if pod_cursors:
+                if shard_key in pod_cursors:
+                    pod_min = max(pod_min, int(pod_cursors.get(shard_key) or 0))
+                elif shard_key == ref_pod and ref_pod in pod_cursors:
+                    pod_min = max(pod_min, int(pod_cursors.get(ref_pod) or 0))
             for rec in self._read_ref_records(oid):
                 rec_scope = _normalize_scope(
                     rec.get("scope_id"),
@@ -673,17 +993,18 @@ class GitRefCortexSync:
                 if rec_scope != eff_scope and not _SCOPE_LATTICE.leq(rec_scope, eff_scope):
                     continue
                 rec_origin = str(rec.get("origin_pod_id") or ref_pod)
-                if exclude_pod and rec_origin == exclude_pod:
+                if exclude_pod and (rec_origin == exclude_pod or shard_key == exclude_pod):
                     continue
                 rec_seq = int(rec.get("origin_seq") or rec.get("seq") or 0)
                 if rec_seq <= pod_min:
                     continue
-                rec_key = f"{rec_origin}:{rec.get('fact_id') or rec_seq}"
+                rec_key = f"{shard_key}:{rec_origin}:{rec.get('fact_id') or rec_seq}"
                 if rec_key in seen_ids:
                     continue
                 seen_ids.add(rec_key)
                 item = dict(rec)
                 item["origin_pod_id"] = rec_origin
+                item["origin_shard_id"] = shard_key
                 item["origin_seq"] = rec_seq
                 rcpt_sha = str(item.get("verify_receipt_sha") or "").strip()
                 if rcpt_sha:
@@ -1312,6 +1633,7 @@ def sync_cortex_wave(
             skipped_private_in += 1
             continue
         origin_pod = str(rfact.get("origin_pod_id") or "remote").strip()
+        origin_shard = str(rfact.get("origin_shard_id") or origin_pod).strip()
         if origin_pod == clean_pod:
             skipped_duplicate += 1
             continue
@@ -1319,7 +1641,9 @@ def sync_cortex_wave(
         id_key = _fact_identity_key(rfact)
         if id_key and id_key in seen_set:
             skipped_duplicate += 1
-            if origin_seq > last_seq_by_pod.get(origin_pod, 0):
+            if origin_seq > last_seq_by_pod.get(origin_shard, 0):
+                last_seq_by_pod[origin_shard] = origin_seq
+            if origin_shard == origin_pod and origin_seq > last_seq_by_pod.get(origin_pod, 0):
                 last_seq_by_pod[origin_pod] = origin_seq
             last_seq = max(last_seq, origin_seq)
             continue
@@ -1392,7 +1716,9 @@ def sync_cortex_wave(
         if id_key:
             seen_set.add(id_key)
             seen_list.append(id_key)
-        if origin_seq > last_seq_by_pod.get(origin_pod, 0):
+        if origin_seq > last_seq_by_pod.get(origin_shard, 0):
+            last_seq_by_pod[origin_shard] = origin_seq
+        if origin_shard == origin_pod and origin_seq > last_seq_by_pod.get(origin_pod, 0):
             last_seq_by_pod[origin_pod] = origin_seq
         last_seq = max(last_seq, origin_seq)
         superseded_leases.extend(list(pub_res.get("superseded_leases") or []))

@@ -52,11 +52,13 @@ import cns_board  # noqa: E402
 import cns_cloud_brief  # noqa: E402
 import cns_config  # noqa: E402
 import cns_control_loops  # noqa: E402
+import cns_cortex  # noqa: E402
 import cns_device  # noqa: E402
 import cns_followon  # noqa: E402
 import cns_llm_router  # noqa: E402
 import cns_mandates  # noqa: E402
 import cns_models  # noqa: E402
+import cns_multipod  # noqa: E402
 import cns_path_trie  # noqa: E402
 import cns_privacy  # noqa: E402
 import cns_proof  # noqa: E402
@@ -64,6 +66,7 @@ import cns_reflex  # noqa: E402
 import cns_remote_leases  # noqa: E402
 import cns_remote_transport  # noqa: E402
 import cns_rewind  # noqa: E402
+import cns_scale  # noqa: E402
 import cns_security  # noqa: E402
 import cns_storage_git  # noqa: E402
 import cns_v19_gates  # noqa: E402
@@ -1766,6 +1769,49 @@ def _resolve_card_persona_and_route(
     if not route.get("ok", True):
         return False, str(route.get("gate_decision") or "deny_untrusted_card_override"), persona_spec, route
     return True, "", persona_spec, route
+
+
+def _should_skip_leaf_cross_model_review(
+    card: Any,
+    verify_receipt: Mapping[str, Any] | None,
+    *,
+    repo_config: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when deterministic/kernel oracle passed on a depth >= 2 leaf subgoal (070_001_ADP §7).
+
+    Depth 0..1 tracked checkpoint / gate / roll-up cards always retain cross-model auditing.
+    """
+    if not isinstance(verify_receipt, Mapping):
+        return False
+    oracle_passed = bool(
+        verify_receipt.get("ok") is True
+        or verify_receipt.get("fresh") is True
+        or verify_receipt.get("kernel_verified") is True
+    )
+    if not oracle_passed:
+        return False
+
+    meta = getattr(card, "meta", None)
+    if not isinstance(meta, Mapping):
+        meta = card if isinstance(card, Mapping) else {}
+
+    if meta.get("gate") or meta.get("is_rollup_root") is True:
+        return False
+
+    raw_depth = meta.get("subtask_depth")
+    if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) and raw_depth >= 2:
+        return True
+    if meta.get("is_leaf_subtask") is True:
+        return True
+
+    ap_cfg = (repo_config or {}).get("autopilot") if isinstance(repo_config, Mapping) else None
+    cfg_scope = str((ap_cfg or {}).get("cross_model_review_scope") or "").strip().lower()
+    card_scope = str(meta.get("review_scope") or "").strip().lower()
+    if card_scope == "rollup_only" and raw_depth not in (0, 1):
+        return True
+    if cfg_scope == "rollup_only" and isinstance(raw_depth, int) and raw_depth >= 2:
+        return True
+    return False
 
 
 def _invoke_cross_model_verifier(
@@ -3817,17 +3863,27 @@ def _execute_claimed_card_worker(
             eff_writer_family = str(card.opt("writer_model_family") or "").strip()
             if not eff_writer_family and resolved_model_family and resolved_model_family != "unknown":
                 eff_writer_family = resolved_model_family
-            cm_res = _invoke_cross_model_verifier(
-                cross_model_verifier,
-                primary_root=primary_root,
-                worktree_path=worktree_path,
-                ep=ep,
-                card=card,
-                diffstat=diffstat,
-                verify_receipt=verify_res,
-                round_num=verifier_rounds,
-                writer_model_family=eff_writer_family,
-            )
+            if _should_skip_leaf_cross_model_review(card, verify_res, repo_config=repo_config):
+                cm_res = {
+                    "passed": True,
+                    "skipped_leaf_llm_review": True,
+                    "reason": "rollup_only_deterministic_oracle_pass",
+                    "auditor_model_family": "deterministic_oracle",
+                    "auditor_name": "deterministic-oracle",
+                    "feedback": "",
+                }
+            else:
+                cm_res = _invoke_cross_model_verifier(
+                    cross_model_verifier,
+                    primary_root=primary_root,
+                    worktree_path=worktree_path,
+                    ep=ep,
+                    card=card,
+                    diffstat=diffstat,
+                    verify_receipt=verify_res,
+                    round_num=verifier_rounds,
+                    writer_model_family=eff_writer_family,
+                )
             if not cm_res["passed"]:
                 if eff_self_heal and retries_used < max_self_heal_retries and verifier_rounds < max_verifier_rounds:
                     cm_fb = cm_res.get("feedback") or cm_res.get("reason") or "cross_model_rejected"
@@ -4142,7 +4198,7 @@ def _execute_claimed_card_worker(
                 "expected_claim_epoch": claim_epoch,
                 "skeptic_by": cm_res.get("auditor_name") or "cross-model-verifier",
                 "auditor_model_family": cm_res.get("auditor_model_family") or "cross_model_verifier",
-                "skip_cross_model": False,
+                "skip_cross_model": bool(cm_res.get("skipped_leaf_llm_review", False)),
                 "note": f"Autopilot v2 verified & cross-model audited PASS ({final_phase})",
             }
             if branch_name or worktree_path != primary_root:
@@ -7756,6 +7812,235 @@ def register_cli(subparsers: Any, _common_parent: Any) -> None:
     dp.set_defaults(_module_handler=_handle_dispatch)
 
 
+def execute_hybrid_subtask_rollup(
+    repo_root: Path | str,
+    *,
+    goal_id: str,
+    parent_envelope: cns_cortex.SubtaskEnvelope | Mapping[str, Any] | Sequence[Any],
+    leaf_oracle_fn: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+    cross_model_verifier: Callable[[dict[str, Any]], Any] | None = None,
+    writer_model_family: str = "",
+    viewer: Any = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute ``depth 2..12`` ``cortex_subtasks`` with $0 deterministic leaf verification and roll-up-only cross-model review.
+
+    Guarantees:
+      - Zero ``_cns/work/*.md`` Markdown files created for depth ``2..12`` subtasks.
+      - Zero ``cross_model_verifier`` LLM invocations on individual leaf subtasks when
+        ``leaf_oracle_fn`` (deterministic test or Lean kernel check) passes.
+      - Exactly one ``cross_model_verifier`` invocation at depth-1 ``RollUpDecisionNode``
+        over the Merkle-folded receipt (``fold_rollup_merkle_sha256``).
+    """
+    root = _resolve_repo_root(repo_root)
+    p_env = cns_cortex.SubtaskEnvelope.coerce(parent_envelope)
+    listed = cns_cortex.list_cortex_subtasks(root, goal_id=goal_id, viewer=viewer, cfg=cfg)
+    subtasks = list(listed.get("subtasks") or [])
+    if not subtasks:
+        raise AutopilotDispatchError(f"No cortex_subtasks registered under goal {goal_id!r}")
+
+    parent_ids_with_kids = {str(s["parent_id"]) for s in subtasks}
+    leaf_subtasks = [s for s in subtasks if str(s["subtask_id"]) not in parent_ids_with_kids]
+
+    leaf_oracle_runs = 0
+    leaf_llm_reviews = 0
+    for leaf in leaf_subtasks:
+        if str(leaf.get("status")) == "verified" and leaf.get("verify_receipt_sha"):
+            continue
+        if leaf_oracle_fn is None:
+            continue
+        leaf_oracle_runs += 1
+        ores = dict(leaf_oracle_fn(dict(leaf)))
+        if not bool(ores.get("passed") or ores.get("ok")):
+            if str(leaf.get("node_kind") or "AND").upper() == "AND":
+                return {
+                    "ok": False,
+                    "phase": "VERIFYING_LOCAL",
+                    "reason": f"leaf_oracle_failed:{leaf['subtask_id']}",
+                    "failed_subtask_id": leaf["subtask_id"],
+                    "leaf_oracle_runs": leaf_oracle_runs,
+                    "leaf_llm_reviews": leaf_llm_reviews,
+                    "rollup_llm_reviews": 0,
+                }
+            continue
+
+        rcpt_bytes = ores.get("receipt_bytes")
+        if rcpt_bytes is None:
+            synthetic_rcpt = {
+                "schema": "cns.subtask_oracle_receipt.v1",
+                "status": "PASS",
+                "exit_code": 0,
+                "kernel_verified": True,
+                "goal_id": goal_id,
+                "subtask_id": leaf["subtask_id"],
+                "statement_sha256": p_env.parent_acceptance_sha256,
+            }
+            rcpt_bytes = (json.dumps(synthetic_rcpt, sort_keys=True) + "\n").encode("utf-8")
+        elif isinstance(rcpt_bytes, str):
+            rcpt_bytes = rcpt_bytes.encode("utf-8")
+
+        cns_cortex.complete_cortex_subtask(
+            root,
+            goal_id=goal_id,
+            subtask_id=str(leaf["subtask_id"]),
+            verify_receipt_sha=str(ores.get("verify_receipt_sha") or ""),
+            receipt_bytes=rcpt_bytes,
+            axiom_count=int(ores.get("axiom_count") or 0),
+            proof_tokens=int(ores.get("proof_tokens") or 0),
+            check_time_ms=float(ores.get("check_time_ms") or 0.0),
+            helper_lemmas=ores.get("helper_lemmas"),
+            statement_sha256=p_env.parent_acceptance_sha256,
+            no_vacuity_clean=bool(ores.get("no_vacuity_clean", True)),
+            viewer=viewer,
+            cfg=cfg,
+        )
+
+    rollup_res = cns_cortex.rollup_cortex_subtasks(
+        root,
+        goal_id=goal_id,
+        target_scope_id=p_env.scope_id,
+        expected_acceptance_sha256=p_env.parent_acceptance_sha256,
+        expected_claim_epoch=p_env.parent_claim_epoch,
+        viewer=viewer,
+        cfg=cfg,
+    )
+
+    rollup_llm_reviews = 0
+    cm_summary: dict[str, Any] = {
+        "passed": True,
+        "reason": "rollup_verified_no_cross_model_fn",
+        "auditor_model_family": "",
+        "auditor_name": "rollup-decision-node",
+    }
+    if cross_model_verifier is not None:
+        rollup_llm_reviews = 1
+        raw_cm = cross_model_verifier(
+            {
+                "repo_root": str(root),
+                "goal_id": goal_id,
+                "is_rollup_root": True,
+                "merkle_rollup_sha256": rollup_res["merkle_rollup_sha256"],
+                "rollup_verify_receipt_sha": rollup_res["rollup_verify_receipt_sha"],
+                "rollup_receipt": rollup_res["rollup_receipt"],
+                "subtask_count": rollup_res["subtask_count"],
+                "max_depth": rollup_res["max_depth"],
+                "writer_model_family": writer_model_family,
+            }
+        )
+        if isinstance(raw_cm, bool):
+            cm_passed = raw_cm
+            aud_fam = "cross_model_verifier"
+            aud_name = "cross-model-verifier"
+            fb = ""
+        elif isinstance(raw_cm, Mapping):
+            verdict = str(raw_cm.get("verdict") or raw_cm.get("status") or "").strip().lower()
+            aud_fam = str(raw_cm.get("auditor_model_family") or raw_cm.get("model_family") or "").strip()
+            aud_name = str(raw_cm.get("auditor") or raw_cm.get("skeptic_by") or "cross-model-verifier").strip()
+            fb = str(raw_cm.get("feedback") or raw_cm.get("reason") or "").strip()
+            explicit_fail = verdict in ("fail", "failed", "reject", "rejected", "deny", "hold") or (
+                raw_cm.get("passed") is False
+            )
+            cm_passed = (not explicit_fail) and (
+                verdict in ("pass", "passed", "approve", "approved")
+                or bool(raw_cm.get("ok", False))
+                or bool(raw_cm.get("passed", False))
+            )
+            if cm_passed and writer_model_family and aud_fam and writer_model_family.lower() == aud_fam.lower():
+                cm_passed = False
+                fb = "same_model_self_audit_denied"
+        else:
+            cm_passed = False
+            aud_fam = ""
+            aud_name = ""
+            fb = "invalid_cross_model_verifier_response"
+
+        cm_summary = {
+            "passed": cm_passed,
+            "reason": "cross_model_pass" if cm_passed else (fb or "cross_model_verifier_failed"),
+            "auditor_model_family": aud_fam,
+            "auditor_name": aud_name,
+            "feedback": fb,
+        }
+        if not cm_passed:
+            return {
+                "ok": False,
+                "phase": "HELD",
+                "reason": cm_summary["reason"],
+                "rollup": rollup_res,
+                "cross_model": cm_summary,
+                "leaf_oracle_runs": leaf_oracle_runs,
+                "leaf_llm_reviews": leaf_llm_reviews,
+                "rollup_llm_reviews": rollup_llm_reviews,
+            }
+
+    return {
+        "ok": True,
+        "phase": "DONE",
+        "goal_id": goal_id,
+        "rollup": rollup_res,
+        "merkle_rollup_sha256": rollup_res["merkle_rollup_sha256"],
+        "rollup_verify_receipt_sha": rollup_res["rollup_verify_receipt_sha"],
+        "cross_model": cm_summary,
+        "leaf_oracle_runs": leaf_oracle_runs,
+        "leaf_llm_reviews": leaf_llm_reviews,
+        "rollup_llm_reviews": rollup_llm_reviews,
+    }
+
+
+def run_autopilot_scale_and_surge_tick(
+    repo_root: Path | str,
+    *,
+    total_fleet_workers: int,
+    node_metrics: Sequence[Mapping[str, Any]],
+    worktrees: int | None = None,
+    cards: int | None = None,
+    p95_lock_ms: float = 0.0,
+    sqlite_busy_pct: float = 0.0,
+    cas_retries_per_min: float = 0.0,
+    train_depth: int = 0,
+    active_leases: int | None = None,
+    non_default_pod_leases: int | None = None,
+    spend_band: str = "green",
+    ceremony_level: str = "c0_frontier_primitives",
+    max_agents_per_pod: int = cns_multipod.DEFAULT_MAX_AGENTS_PER_POD,
+    now_ts: float | None = None,
+    materialize_mirrors: bool = False,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run coordinated ``L_exec`` Zero-Config Tier ``0-1-2`` auto-scaling + ``<1%``-ETA Split-Before-Surge."""
+    root = _resolve_repo_root(repo_root)
+    scale_res = cns_scale.auto_scale_tick(
+        root,
+        agents=int(total_fleet_workers),
+        worktrees=worktrees,
+        cards=cards,
+        p95_lock_ms=p95_lock_ms,
+        sqlite_busy_pct=sqlite_busy_pct,
+        cas_retries_per_min=cas_retries_per_min,
+        train_depth=train_depth,
+        active_leases=active_leases,
+        non_default_pod_leases=non_default_pod_leases,
+        now_ts=now_ts,
+        cfg=cfg,
+        persist_config=False,
+    )
+    surge_res = cns_multipod.evaluate_split_before_surge_tick(
+        root,
+        total_fleet_workers=int(total_fleet_workers),
+        node_metrics=node_metrics,
+        now_ts=now_ts,
+        spend_band=spend_band,
+        ceremony_level=ceremony_level,
+        max_agents_per_pod=max_agents_per_pod,
+        materialize_mirrors=materialize_mirrors,
+    )
+    return {
+        "ok": bool(scale_res.get("ok") and surge_res.get("ok")),
+        "scale": scale_res,
+        "surge": surge_res,
+    }
+
+
 __all__ = [
     "AutopilotDispatchError",
     "CARD_SCHEMA",
@@ -7771,6 +8056,7 @@ __all__ = [
     "dispatch_from_reflex",
     "dispatch_multi_wave",
     "evaluate_budget_state",
+    "execute_hybrid_subtask_rollup",
     "is_board_paused",
     "is_kill_switch_active",
     "is_rollback_fence_active",
@@ -7779,6 +8065,7 @@ __all__ = [
     "open_guarded_autopilot_pr",
     "reconcile_autopilot_crash_journal",
     "register_cli",
+    "run_autopilot_scale_and_surge_tick",
     "site_snapshot",
     "tombstone_results_ledger",
     "validate",

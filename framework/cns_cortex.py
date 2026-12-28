@@ -33,12 +33,15 @@ Core capabilities:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 from pathlib import Path
 import re
 import subprocess
+import threading
 import time
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
@@ -60,6 +63,7 @@ VALID_FACT_TYPES: tuple[str, ...] = (
     "DEAD_END",
     "NEEDED_LEMMA",
     "STRATEGY_PIVOT",
+    "ETA_CONFIDENCE",
 )
 PROVED_FACT_TYPES: frozenset[str] = frozenset({"PROVED", "LANDED"})
 SEMANTIC_NAMESPACES: frozenset[str] = frozenset({"symbol", "subgoal", "approach"})
@@ -69,6 +73,18 @@ DEFAULT_RECALL_MAX_TOKENS: int = 4000
 DEFAULT_SEMANTIC_LEASE_TTL_S: int = 1800
 CORTEX_DIR_NAME: str = "cortex"
 CORTEX_REF_PREFIX: str = "refs/cns/cortex"
+
+# Hybrid Two-Tier depth 2..12 Ephemeral cortex_subtasks (070_001_ADP §3.3, §4)
+MIN_SUBTASK_DEPTH: int = 2
+DEFAULT_MAX_SUBTASK_DEPTH: int = 10
+HARD_MAX_SUBTASK_DEPTH: int = 12
+MAX_SUBTASKS_PER_GOAL: int = 2500
+DEFAULT_MAX_CHILDREN_PER_NODE: int = 16
+SPAWN_STALL_BREAKER_THRESHOLD: int = 32
+VALID_SUBTASK_NODE_KINDS: frozenset[str] = frozenset({"AND", "OR", "RACE"})
+VALID_SUBTASK_STATUSES: frozenset[str] = frozenset(
+    {"todo", "in_progress", "verified", "superseded", "falsified"}
+)
 
 EPISTEMIC_RANK: dict[str, int] = {
     "claim": 0,
@@ -578,7 +594,11 @@ def _sync_fact_to_sqlite(root: Path, fact: Mapping[str, Any], *, use_sqlite: boo
             return
         raw_type = str(fact["fact_type"]).upper()
         # board.sqlite::cortex_facts CHECK accepts PROVED|DEAD_END|NEEDED_LEMMA|STRATEGY_PIVOT.
-        db_type = "PROVED" if raw_type == "LANDED" else raw_type
+        db_type = (
+            "PROVED"
+            if raw_type == "LANDED"
+            else ("STRATEGY_PIVOT" if raw_type == "ETA_CONFIDENCE" else raw_type)
+        )
         db_payload = dict(fact.get("payload") or {})
         db_payload["fact_id"] = str(fact["fact_id"])
         db_payload["event_kind"] = raw_type
@@ -1490,6 +1510,10 @@ def _evaluate_rollup_gate_for_fact_unlocked(
                     merkle_rollup_and_tiebreak_valid = False
             except ValueError:
                 merkle_rollup_and_tiebreak_valid = False
+    elif norm_payload.get("rollup_merkle_root_sha256") is not None:
+        norm_root_merkle = _normalize_sha256_hex(norm_payload.get("rollup_merkle_root_sha256"))
+        if norm_root_merkle is None:
+            merkle_rollup_and_tiebreak_valid = False
 
     no_loser_branch_deletion = not bool(
         norm_payload.get("delete_loser_branches", False)
@@ -2638,3 +2662,1206 @@ class LocalGitRefCortexSync:
             else sorted(eff_viewer.visible)[0]
         )
         return export_cortex_git_ref(repo_root, scope_id=scope, viewer=eff_viewer)
+
+
+# ---------------------------------------------------------------------------
+# Hybrid Two-Tier depth 2..12 Ephemeral cortex_subtasks & 6-Tuple Envelope
+# ---------------------------------------------------------------------------
+
+
+class CortexEnvelopeViolationError(CortexPermissionError):
+    """Raised when a child subtask attempts to widen its inherited 6-tuple envelope."""
+
+    status_code: int = 403
+
+
+class CortexSubtaskLimitError(CortexError):
+    """Raised when subtask depth (>12), goal count (>2500), fanout, or stall breaker trips."""
+
+    status_code: int = 400
+
+    def __init__(self, message: str, *, gate_decision: str = "") -> None:
+        super().__init__(message)
+        self.gate_decision = gate_decision
+
+
+def _hash_run_token(raw_token: str) -> str:
+    clean = str(raw_token or "").strip()
+    if not clean:
+        raise CortexEnvelopeViolationError("CNS_RUN_TOKEN in 6-tuple subtask envelope must be non-empty")
+    if clean.startswith("token_sha256:"):
+        hex_part = clean.split(":", 1)[1].strip().lower()
+        if len(hex_part) == 64 and all(ch in "0123456789abcdef" for ch in hex_part):
+            return hex_part
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()
+
+
+def _normalize_owns_prefix_tuple(raw_owns: Any) -> tuple[str, ...]:
+    if isinstance(raw_owns, str):
+        items = [raw_owns] if raw_owns.strip() else []
+    elif isinstance(raw_owns, (list, tuple, set, frozenset)):
+        items = [str(x).strip() for x in raw_owns if str(x).strip()]
+    else:
+        items = []
+    if not items:
+        raise CortexEnvelopeViolationError(
+            "owns_paths_trie_prefix in 6-tuple subtask envelope must be non-empty"
+        )
+    normalized: list[str] = []
+    for item in items:
+        parsed = cns_path_trie.parse_lease_key(item)
+        if not parsed.segments or ".." in parsed.segments:
+            raise CortexEnvelopeViolationError(
+                f"Invalid or escaping pattern in owns_paths_trie_prefix: {item!r}"
+            )
+        if parsed.normalized not in normalized:
+            normalized.append(parsed.normalized)
+    return tuple(normalized)
+
+
+@dataclass(frozen=True)
+class SubtaskEnvelope:
+    """Non-widening 6-tuple security envelope inherited across ``depth 2..12`` ``cortex_subtasks``.
+
+    Components:
+      1. ``scope_id`` — ``PRIV-06`` scope obeying ``ScopeLattice.leq(parent, child)``.
+      2. ``owns_paths_trie_prefix`` — non-empty path/semantic prefixes validated via :class:`PathRadixTrie`.
+      3. ``parent_budget_pool_id`` — immutable depth-1 budget reservation pool identifier.
+      4. ``parent_acceptance_sha256`` — immutable 64-hex SHA-256 of depth-1 acceptance/statement.
+      5. ``parent_claim_epoch`` — immutable positive fencing epoch of the depth-1 checkpoint claim.
+      6. ``run_token_sha256`` — SHA-256 digest of ``CNS_RUN_TOKEN`` (zero plaintext token storage on disk).
+    """
+
+    scope_id: str
+    owns_paths_trie_prefix: tuple[str, ...]
+    parent_budget_pool_id: str
+    parent_acceptance_sha256: str
+    parent_claim_epoch: int
+    run_token_sha256: str
+
+    @classmethod
+    def coerce(cls, obj: SubtaskEnvelope | Mapping[str, Any] | Sequence[Any]) -> SubtaskEnvelope:
+        if isinstance(obj, cls):
+            return obj
+        if isinstance(obj, Mapping):
+            raw_scope = str(obj.get("scope_id") or "").strip()
+            if not raw_scope or not cns_storage.is_valid_scope_id(raw_scope):
+                raise CortexEnvelopeViolationError(f"Invalid scope_id in 6-tuple envelope: {raw_scope!r}")
+            owns = _normalize_owns_prefix_tuple(
+                obj.get("owns_paths_trie_prefix")
+                if obj.get("owns_paths_trie_prefix") is not None
+                else obj.get("owns_paths")
+            )
+            pool_id = str(obj.get("parent_budget_pool_id") or "").strip()
+            if not pool_id:
+                raise CortexEnvelopeViolationError("parent_budget_pool_id is required in 6-tuple envelope")
+            acc_sha = _normalize_sha256_hex(obj.get("parent_acceptance_sha256"))
+            if acc_sha is None:
+                raise CortexEnvelopeViolationError(
+                    f"Invalid parent_acceptance_sha256 in 6-tuple envelope: {obj.get('parent_acceptance_sha256')!r}"
+                )
+            raw_ep = obj.get("parent_claim_epoch")
+            if isinstance(raw_ep, bool) or not isinstance(raw_ep, int) or raw_ep < 1:
+                raise CortexEnvelopeViolationError(
+                    f"Invalid parent_claim_epoch in 6-tuple envelope: {raw_ep!r}"
+                )
+            raw_tok_hash = str(obj.get("run_token_sha256") or "").strip().lower()
+            if len(raw_tok_hash) == 64 and all(c in "0123456789abcdef" for c in raw_tok_hash):
+                tok_sha = raw_tok_hash
+            else:
+                raw_tok = (
+                    obj.get("CNS_RUN_TOKEN")
+                    if obj.get("CNS_RUN_TOKEN") is not None
+                    else obj.get("cns_run_token", obj.get("run_token"))
+                )
+                tok_sha = _hash_run_token(str(raw_tok or ""))
+            return cls(
+                scope_id=cns_storage.normalize_scope_id(raw_scope),
+                owns_paths_trie_prefix=owns,
+                parent_budget_pool_id=pool_id,
+                parent_acceptance_sha256=acc_sha,
+                parent_claim_epoch=int(raw_ep),
+                run_token_sha256=tok_sha,
+            )
+        if isinstance(obj, (tuple, list)) and len(obj) == 6:
+            return cls.coerce(
+                {
+                    "scope_id": obj[0],
+                    "owns_paths_trie_prefix": obj[1],
+                    "parent_budget_pool_id": obj[2],
+                    "parent_acceptance_sha256": obj[3],
+                    "parent_claim_epoch": obj[4],
+                    "CNS_RUN_TOKEN": obj[5],
+                }
+            )
+        raise CortexEnvelopeViolationError(
+            f"Expected SubtaskEnvelope, dict, or 6-tuple, got {type(obj).__name__}"
+        )
+
+    def as_tuple(self) -> tuple[str, tuple[str, ...], str, str, int, str]:
+        return (
+            self.scope_id,
+            self.owns_paths_trie_prefix,
+            self.parent_budget_pool_id,
+            self.parent_acceptance_sha256,
+            self.parent_claim_epoch,
+            f"token_sha256:{self.run_token_sha256}",
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scope_id": self.scope_id,
+            "owns_paths_trie_prefix": list(self.owns_paths_trie_prefix),
+            "parent_budget_pool_id": self.parent_budget_pool_id,
+            "parent_acceptance_sha256": self.parent_acceptance_sha256,
+            "parent_claim_epoch": self.parent_claim_epoch,
+            "run_token_sha256": self.run_token_sha256,
+        }
+
+
+def validate_subtask_envelope_narrowing(
+    parent_envelope: SubtaskEnvelope | Mapping[str, Any] | Sequence[Any],
+    child_envelope: SubtaskEnvelope | Mapping[str, Any] | Sequence[Any],
+) -> SubtaskEnvelope:
+    """Enforce monotonic non-widening across all 6 components of ``SubtaskEnvelope``."""
+    p_env = SubtaskEnvelope.coerce(parent_envelope)
+    c_env = SubtaskEnvelope.coerce(child_envelope)
+
+    # 1. scope_id obeys ScopeLattice.leq(parent, child): child can never widen visibility
+    #    (e.g. local_private -> public or tenant:a -> tenant:b is forbidden).
+    if c_env.scope_id != p_env.scope_id and not _SCOPE_LATTICE.leq(p_env.scope_id, c_env.scope_id):
+        raise CortexEnvelopeViolationError(
+            f"Subtask scope widening denied (PRIV-06): parent={p_env.scope_id!r} -> child={c_env.scope_id!r}"
+        )
+
+    # 2. owns_paths_trie_prefix can only narrow, never widen (validated via PathRadixTrie).
+    narrow_ok, violations = cns_path_trie.check_prefix_narrowing(
+        c_env.owns_paths_trie_prefix,
+        p_env.owns_paths_trie_prefix,
+    )
+    if not narrow_ok:
+        raise CortexEnvelopeViolationError(
+            f"Subtask owns_paths_trie_prefix widening denied: {violations} outside parent {list(p_env.owns_paths_trie_prefix)}"
+        )
+
+    # 3. parent_budget_pool_id invariant
+    if c_env.parent_budget_pool_id != p_env.parent_budget_pool_id:
+        raise CortexEnvelopeViolationError(
+            f"Subtask parent_budget_pool_id drift denied: {c_env.parent_budget_pool_id!r} != {p_env.parent_budget_pool_id!r}"
+        )
+
+    # 4. parent_acceptance_sha256 invariant
+    if c_env.parent_acceptance_sha256 != p_env.parent_acceptance_sha256:
+        raise CortexEnvelopeViolationError(
+            f"Subtask parent_acceptance_sha256 drift denied: {c_env.parent_acceptance_sha256!r} != {p_env.parent_acceptance_sha256!r}"
+        )
+
+    # 5. parent_claim_epoch invariant
+    if c_env.parent_claim_epoch != p_env.parent_claim_epoch:
+        raise CortexEnvelopeViolationError(
+            f"Subtask parent_claim_epoch mismatch denied: {c_env.parent_claim_epoch} != {p_env.parent_claim_epoch}"
+        )
+
+    # 6. CNS_RUN_TOKEN constant-time digest match
+    if not hmac.compare_digest(c_env.run_token_sha256, p_env.run_token_sha256):
+        raise CortexEnvelopeViolationError("Subtask CNS_RUN_TOKEN mismatch denied")
+
+    return c_env
+
+
+_CORTEX_SUBTASKS_SCHEMA_SQL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS cortex_subtasks (
+        mount_id TEXT NOT NULL,
+        goal_id TEXT NOT NULL,
+        subtask_id TEXT NOT NULL,
+        subtask_key TEXT NOT NULL,
+        parent_id TEXT NOT NULL,
+        depth INTEGER NOT NULL,
+        node_kind TEXT NOT NULL DEFAULT 'AND',
+        status TEXT NOT NULL DEFAULT 'todo',
+        scope_id TEXT NOT NULL,
+        owns_paths_json TEXT NOT NULL,
+        parent_budget_pool_id TEXT NOT NULL,
+        parent_acceptance_sha256 TEXT NOT NULL,
+        parent_claim_epoch INTEGER NOT NULL,
+        run_token_sha256 TEXT NOT NULL,
+        wave INTEGER NOT NULL DEFAULT 0,
+        verify_receipt_sha TEXT NOT NULL DEFAULT '',
+        axiom_count INTEGER NOT NULL DEFAULT 0,
+        proof_tokens INTEGER NOT NULL DEFAULT 0,
+        check_time_ms REAL NOT NULL DEFAULT 0.0,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (mount_id, goal_id, subtask_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_cortex_subtasks_goal
+        ON cortex_subtasks(mount_id, goal_id, depth, parent_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_cortex_subtasks_scope
+        ON cortex_subtasks(mount_id, scope_id, goal_id)
+    """,
+)
+
+_SUBTASK_POOL_LOCK = threading.RLock()
+_SUBTASK_SQLITE_POOL: dict[str, tuple[int, Any]] = {}
+_SUBTASK_JSONL_INDEX: dict[str, tuple[tuple[int, int], dict[tuple[str, str], dict[str, Any]]]] = {}
+
+
+def close_subtask_stores() -> None:
+    """Close pooled subtask SQLite handles and clear in-memory JSONL tail indexes."""
+    with _SUBTASK_POOL_LOCK:
+        for _key, (_ino, store) in list(_SUBTASK_SQLITE_POOL.items()):
+            try:
+                store.close()
+            except Exception:  # noqa: BLE001
+                pass
+        _SUBTASK_SQLITE_POOL.clear()
+        _SUBTASK_JSONL_INDEX.clear()
+
+
+def _subtask_allow_plaintext_sqlite(root: Path, *, cfg: Mapping[str, Any] | None = None) -> bool:
+    if __package__:
+        from . import cns_scale
+    else:  # pragma: no cover
+        import cns_scale  # type: ignore[no-redef]
+    eff_cfg = cns_scale._effective_cfg(root, cfg)
+    return cns_scale._all_mounts_allow_plaintext(eff_cfg)
+
+
+def _get_subtask_sqlite_store(root: Path, *, cfg: Mapping[str, Any] | None = None) -> Any:
+    """Return a WAL ``SqliteLocalStore`` initialized with ``board.sqlite::cortex_subtasks``."""
+    if __package__:
+        from . import cns_scale
+        from . import cns_storage_sqlite
+    else:  # pragma: no cover
+        import cns_scale  # type: ignore[no-redef]
+        import cns_storage_sqlite  # type: ignore[no-redef]
+
+    db_dir = _tier1_db_dir(root)
+    board_db_path = db_dir / "board.sqlite"
+    key = str(root.resolve())
+
+    with _SUBTASK_POOL_LOCK:
+        cached = _SUBTASK_SQLITE_POOL.get(key)
+        if cached is not None:
+            cached_ino, cached_store = cached
+            try:
+                st = board_db_path.stat()
+                if st.st_ino == cached_ino:
+                    return cached_store
+            except OSError:
+                pass
+            try:
+                cached_store.close()
+            except Exception:  # noqa: BLE001
+                pass
+            _SUBTASK_SQLITE_POOL.pop(key, None)
+
+        eff_cfg = cns_scale._effective_cfg(root, cfg)
+        del eff_cfg
+        store = cns_storage_sqlite.SqliteLocalStore(
+            mount_id=cns_scale.TIER1_MOUNT_ID,
+            repo_root=root,
+            db_dir=db_dir,
+            allow_plaintext_disk_index=True,
+            in_memory=False,
+            fsync_mode="batch",
+        )
+
+        def _init_table(conn: Any) -> None:
+            for stmt in _CORTEX_SUBTASKS_SCHEMA_SQL:
+                conn.execute(stmt)
+
+        store._board_db.run_write(_init_table)
+        cur_ino = board_db_path.stat().st_ino if board_db_path.is_file() else 0
+        _SUBTASK_SQLITE_POOL[key] = (cur_ino, store)
+        return store
+
+
+def _subtasks_jsonl_path(root: Path, scope_id: str) -> Path:
+    norm = _normalize_scope(scope_id)
+    return _cortex_dir(root) / "scopes" / _scope_hash(norm) / "subtasks.jsonl"
+
+
+def _load_subtasks_jsonl_scope_unlocked(root: Path, scope_id: str) -> dict[tuple[str, str], dict[str, Any]]:
+    path = _subtasks_jsonl_path(root, scope_id)
+    cache_key = str(path)
+    if not path.is_file() or path.is_symlink():
+        _SUBTASK_JSONL_INDEX.pop(cache_key, None)
+        return {}
+    st = path.stat()
+    sig = (st.st_mtime_ns, st.st_size)
+    cached = _SUBTASK_JSONL_INDEX.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+
+    records: dict[tuple[str, str], dict[str, Any]] = {}
+    for rec in _load_jsonl_records(root, path):
+        gid = str(rec.get("goal_id") or "").strip()
+        sid = str(rec.get("subtask_id") or "").strip()
+        if gid and sid:
+            records[(gid, sid)] = rec
+    _SUBTASK_JSONL_INDEX[cache_key] = (sig, records)
+    return records
+
+
+def _append_subtask_jsonl_unlocked(root: Path, scope_id: str, record: dict[str, Any]) -> None:
+    if __package__:
+        from . import cns_storage_git
+    else:  # pragma: no cover
+        import cns_storage_git  # type: ignore[no-redef]
+
+    norm_scope = _normalize_scope(scope_id)
+    path = _subtasks_jsonl_path(root, norm_scope)
+    existing = dict(_load_subtasks_jsonl_scope_unlocked(root, norm_scope))
+    line_bytes = (
+        json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+    post_st, _written = cns_storage_git.fast_o_append_line(
+        path,
+        line_bytes,
+        fsync_mode="batch",
+        mode=0o600,
+    )
+    existing[(str(record["goal_id"]), str(record["subtask_id"]))] = dict(record)
+    _SUBTASK_JSONL_INDEX[str(path)] = ((post_st.st_mtime_ns, post_st.st_size), existing)
+
+
+def _load_all_subtasks_for_goal_unlocked(
+    root: Path,
+    goal_id: str,
+    *,
+    use_sqlite_backend: bool,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    if use_sqlite_backend:
+        store = _get_subtask_sqlite_store(root, cfg=cfg)
+        mount_id = store.mount_id
+
+        def _q(conn: Any) -> list[Any]:
+            return conn.execute(
+                """
+                SELECT * FROM cortex_subtasks
+                WHERE mount_id = ? AND goal_id = ?
+                ORDER BY depth ASC, subtask_id ASC
+                """,
+                (mount_id, goal_id),
+            ).fetchall()
+
+        rows = store._board_db.run_read(_q)
+        return {str(r["subtask_id"]): _sqlite_row_to_subtask_dict(r) for r in rows}
+
+    merged: dict[str, dict[str, Any]] = {}
+    scopes_dir = _cortex_dir(root) / "scopes"
+    if scopes_dir.is_dir() and not scopes_dir.is_symlink():
+        for child in sorted(scopes_dir.iterdir()):
+            if not child.is_dir() or child.is_symlink():
+                continue
+            cand = child / "subtasks.jsonl"
+            if not cand.is_file() or cand.is_symlink():
+                continue
+            cache_key = str(cand)
+            st = cand.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+            cached = _SUBTASK_JSONL_INDEX.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                by_pair = cached[1]
+            else:
+                by_pair = {}
+                for rec in _load_jsonl_records(root, cand):
+                    g = str(rec.get("goal_id") or "").strip()
+                    s = str(rec.get("subtask_id") or "").strip()
+                    if g and s:
+                        by_pair[(g, s)] = rec
+                _SUBTASK_JSONL_INDEX[cache_key] = (sig, by_pair)
+            for (g, s), rec in by_pair.items():
+                if g == goal_id:
+                    merged[s] = dict(rec)
+    return merged
+
+
+def _sqlite_row_to_subtask_dict(row: Any) -> dict[str, Any]:
+    owns_list = json.loads(str(row["owns_paths_json"] or "[]"))
+    payload_dict = json.loads(str(row["payload_json"] or "{}"))
+    return {
+        "goal_id": str(row["goal_id"]),
+        "subtask_id": str(row["subtask_id"]),
+        "subtask_key": str(row["subtask_key"]),
+        "parent_id": str(row["parent_id"]),
+        "depth": int(row["depth"]),
+        "node_kind": str(row["node_kind"]),
+        "status": str(row["status"]),
+        "scope_id": str(row["scope_id"]),
+        "owns_paths_trie_prefix": list(owns_list),
+        "parent_budget_pool_id": str(row["parent_budget_pool_id"]),
+        "parent_acceptance_sha256": str(row["parent_acceptance_sha256"]),
+        "parent_claim_epoch": int(row["parent_claim_epoch"]),
+        "run_token_sha256": str(row["run_token_sha256"]),
+        "wave": int(row["wave"]),
+        "verify_receipt_sha": str(row["verify_receipt_sha"] or ""),
+        "axiom_count": int(row["axiom_count"]),
+        "proof_tokens": int(row["proof_tokens"]),
+        "check_time_ms": float(row["check_time_ms"]),
+        "payload": payload_dict,
+        "created_at": str(row["created_at"]),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+def _normalize_subtask_key(subtask_id_or_key: str) -> tuple[str, str]:
+    raw = str(subtask_id_or_key or "").strip()
+    if not raw:
+        raise ValueError("subtask_id / subtask_key is required")
+    if raw.startswith("subgoal:"):
+        subtask_id = raw[len("subgoal:") :].strip()
+    else:
+        subtask_id = raw
+    if not subtask_id:
+        raise ValueError(f"Invalid empty subgoal identifier: {subtask_id_or_key!r}")
+    parsed = _validate_semantic_key(f"subgoal:{subtask_id}")
+    return subtask_id, parsed.normalized
+
+
+def spawn_cortex_subtask(
+    repo_root: Path | str,
+    *,
+    goal_id: str,
+    subtask_id: str,
+    parent_id: str,
+    depth: int,
+    envelope: SubtaskEnvelope | Mapping[str, Any] | Sequence[Any],
+    parent_envelope: SubtaskEnvelope | Mapping[str, Any] | Sequence[Any] | None = None,
+    node_kind: str = "AND",
+    wave: int = 0,
+    payload: Mapping[str, Any] | None = None,
+    max_depth: int = HARD_MAX_SUBTASK_DEPTH,
+    max_subtasks_per_goal: int = MAX_SUBTASKS_PER_GOAL,
+    max_children_per_node: int | None = None,
+    check_spawn_stall_breaker: bool = False,
+    stall_breaker_max_spawns: int = SPAWN_STALL_BREAKER_THRESHOLD,
+    ceremony_level: str = "c0_frontier_primitives",
+    spend_band: str = "green",
+    viewer: cns_storage.ViewerContext | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Spawn a ``depth 2..12`` ephemeral ``subgoal:*`` row in Cortex SQLite (or JSONL fallback).
+
+    Decoupled from static YAML ``6/40`` blueprint caps, creates **zero** ``_cns/work/*.md``
+    files, and mechanically enforces the non-widening 6-tuple ``SubtaskEnvelope``.
+    """
+    if __package__:
+        from . import cns_scale
+    else:  # pragma: no cover
+        import cns_scale  # type: ignore[no-redef]
+
+    clean_goal = str(goal_id or "").strip()
+    if not clean_goal:
+        raise ValueError("goal_id is required")
+    clean_parent = str(parent_id or "").strip()
+    if not clean_parent:
+        raise ValueError("parent_id is required")
+    norm_subtask_id, norm_subtask_key = _normalize_subtask_key(subtask_id)
+
+    if isinstance(depth, bool) or not isinstance(depth, int):
+        raise ValueError(f"depth must be an integer in 2..12, got {depth!r}")
+    if depth < MIN_SUBTASK_DEPTH:
+        raise ValueError(
+            f"depth {depth} < {MIN_SUBTASK_DEPTH}: depth 0..1 are tracked _cns/work/<ID>.md checkpoint cards"
+        )
+
+    eff_max_depth = min(HARD_MAX_SUBTASK_DEPTH, int(max_depth))
+    depth_ok = depth <= eff_max_depth and depth <= HARD_MAX_SUBTASK_DEPTH
+    gate_dec = cns_scale.evaluate_dynamic_surge_ceremony_gate(
+        ceremony_level=ceremony_level,
+        spend_band=spend_band,
+        mechanical_gates_valid=True,
+        depth_within_ceiling_12=depth_ok,
+        impossibility_triggered=False,
+        autonomous_reframe_mandate=False,
+        surge_triggered=False,
+        subtree_stall_detected=False,
+    )
+    if not depth_ok or gate_dec == "deny_depth_above_12":
+        raise CortexSubtaskLimitError(
+            f"Subtask depth {depth} exceeds allowed ceiling {eff_max_depth} (hard ceiling {HARD_MAX_SUBTASK_DEPTH})",
+            gate_decision="deny_depth_above_12",
+        )
+    if gate_dec == "deny_non_green_budget_surge":
+        raise CortexSubtaskLimitError(
+            f"Subtask spawn blocked by red spend_band ({gate_dec})",
+            gate_decision=gate_dec,
+        )
+
+    clean_kind = str(node_kind or "AND").strip().upper()
+    if clean_kind not in VALID_SUBTASK_NODE_KINDS:
+        raise ValueError(f"Invalid node_kind {node_kind!r}; expected one of {sorted(VALID_SUBTASK_NODE_KINDS)}")
+
+    child_env = SubtaskEnvelope.coerce(envelope)
+    eff_viewer = _effective_viewer(viewer)
+    if not eff_viewer.can_see(child_env.scope_id):
+        raise CortexPermissionError(
+            f"Viewer {eff_viewer.viewer_id!r} lacks clearance to spawn subtask in scope {child_env.scope_id!r}"
+        )
+
+    if parent_envelope is not None:
+        validate_subtask_envelope_narrowing(parent_envelope, child_env)
+
+    root = _resolve_root(repo_root)
+    use_sqlite_backend = _subtask_allow_plaintext_sqlite(root, cfg=cfg)
+    eff_goal_cap = max(1, min(MAX_SUBTASKS_PER_GOAL, int(max_subtasks_per_goal)))
+    now_iso = _utc_now_iso()
+
+    with cns_board._flock_path(_cortex_lock_path(root)):
+        parent_lookup_id = (
+            clean_parent[len("subgoal:") :].strip()
+            if clean_parent.startswith("subgoal:")
+            else clean_parent
+        )
+
+        if use_sqlite_backend:
+            store = _get_subtask_sqlite_store(root, cfg=cfg)
+            mount_id = store.mount_id
+
+            def _preflight_sql(conn: Any) -> tuple[bool, int, dict[str, Any] | None, int, int, int]:
+                dup_row = conn.execute(
+                    "SELECT 1 FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ? AND subtask_id = ?",
+                    (mount_id, clean_goal, norm_subtask_id),
+                ).fetchone()
+                total_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ?",
+                        (mount_id, clean_goal),
+                    ).fetchone()["c"]
+                )
+                p_dict: dict[str, Any] | None = None
+                if depth > MIN_SUBTASK_DEPTH:
+                    prow = conn.execute(
+                        "SELECT * FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ? AND subtask_id = ?",
+                        (mount_id, clean_goal, parent_lookup_id),
+                    ).fetchone()
+                    if prow is not None:
+                        p_dict = _sqlite_row_to_subtask_dict(prow)
+                sib_cnt = 0
+                if max_children_per_node is not None:
+                    sib_cnt = int(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ? AND parent_id IN (?, ?)",
+                            (mount_id, clean_goal, clean_parent, parent_lookup_id),
+                        ).fetchone()["c"]
+                    )
+                distinct_waves_cnt = 0
+                verified_cnt = 0
+                if check_spawn_stall_breaker:
+                    sb_row = conn.execute(
+                        """
+                        SELECT
+                            COUNT(DISTINCT wave) AS wcnt,
+                            COALESCE(SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END), 0) AS vcnt,
+                            MAX(CASE WHEN wave = ? THEN 1 ELSE 0 END) AS has_cur_wave
+                        FROM cortex_subtasks
+                        WHERE mount_id = ? AND goal_id = ?
+                        """,
+                        (int(wave), mount_id, clean_goal),
+                    ).fetchone()
+                    distinct_waves_cnt = int(sb_row["wcnt"] or 0) + (
+                        0 if int(sb_row["has_cur_wave"] or 0) else 1
+                    )
+                    verified_cnt = int(sb_row["vcnt"] or 0)
+                return (dup_row is not None, total_cnt, p_dict, sib_cnt, distinct_waves_cnt, verified_cnt)
+
+            is_dup, total_existing, parent_row, sibling_count, distinct_waves_count, verified_wins = (
+                store._board_db.run_read(_preflight_sql)
+            )
+        else:
+            existing_all = _load_all_subtasks_for_goal_unlocked(
+                root,
+                clean_goal,
+                use_sqlite_backend=False,
+                cfg=cfg,
+            )
+            is_dup = norm_subtask_id in existing_all
+            total_existing = len(existing_all)
+            parent_row = existing_all.get(parent_lookup_id) if depth > MIN_SUBTASK_DEPTH else None
+            sibling_count = (
+                sum(
+                    1
+                    for r in existing_all.values()
+                    if str(r.get("parent_id")) in (clean_parent, parent_lookup_id)
+                )
+                if max_children_per_node is not None
+                else 0
+            )
+            if check_spawn_stall_breaker:
+                verified_wins = sum(1 for r in existing_all.values() if r.get("status") == "verified")
+                distinct_waves_count = len(
+                    {int(r.get("wave") or 0) for r in existing_all.values()} | {int(wave)}
+                )
+            else:
+                verified_wins = 0
+                distinct_waves_count = 0
+
+        if is_dup:
+            raise CortexLeaseConflictError(
+                f"Duplicate cortex_subtask {norm_subtask_id!r} under goal {clean_goal!r}",
+                lease_key=norm_subtask_key,
+            )
+
+        if total_existing >= eff_goal_cap:
+            raise CortexSubtaskLimitError(
+                f"Goal {clean_goal!r} reached max_subtasks_per_goal ceiling ({eff_goal_cap})",
+                gate_decision="deny_subtask_count_exceeded",
+            )
+
+        if depth > MIN_SUBTASK_DEPTH:
+            if parent_row is None:
+                raise CortexNotFoundError(
+                    f"Parent subtask {clean_parent!r} not found under goal {clean_goal!r} for depth-{depth} child"
+                )
+            if int(parent_row["depth"]) != depth - 1:
+                raise ValueError(
+                    f"Parent subtask {clean_parent!r} has depth {parent_row['depth']}, expected {depth - 1}"
+                )
+            stored_parent_env = SubtaskEnvelope.coerce(parent_row)
+            validate_subtask_envelope_narrowing(stored_parent_env, child_env)
+
+        if max_children_per_node is not None:
+            fanout_cap = max(1, int(max_children_per_node))
+            if sibling_count >= fanout_cap:
+                raise CortexSubtaskLimitError(
+                    f"Parent {clean_parent!r} reached max_children_per_node ({fanout_cap})",
+                    gate_decision="deny_max_children_exceeded",
+                )
+
+        if check_spawn_stall_breaker:
+            if total_existing >= int(stall_breaker_max_spawns) and distinct_waves_count >= 2 and verified_wins == 0:
+                raise CortexSubtaskLimitError(
+                    f"spawn_stall_breaker tripped on {clean_goal!r}: {total_existing} spawns across "
+                    f"{distinct_waves_count} waves with 0 verified completions",
+                    gate_decision="freeze_spawn_stall_breaker",
+                )
+
+        rec: dict[str, Any] = {
+            "goal_id": clean_goal,
+            "subtask_id": norm_subtask_id,
+            "subtask_key": norm_subtask_key,
+            "parent_id": parent_lookup_id if depth > MIN_SUBTASK_DEPTH else clean_parent,
+            "depth": depth,
+            "node_kind": clean_kind,
+            "status": "todo",
+            "scope_id": child_env.scope_id,
+            "owns_paths_trie_prefix": list(child_env.owns_paths_trie_prefix),
+            "parent_budget_pool_id": child_env.parent_budget_pool_id,
+            "parent_acceptance_sha256": child_env.parent_acceptance_sha256,
+            "parent_claim_epoch": child_env.parent_claim_epoch,
+            "run_token_sha256": child_env.run_token_sha256,
+            "wave": int(wave),
+            "verify_receipt_sha": "",
+            "axiom_count": 0,
+            "proof_tokens": 0,
+            "check_time_ms": 0.0,
+            "payload": dict(payload or {}),
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+
+        if use_sqlite_backend:
+            store = _get_subtask_sqlite_store(root, cfg=cfg)
+            mount_id = store.mount_id
+            owns_json = json.dumps(rec["owns_paths_trie_prefix"], ensure_ascii=False, separators=(",", ":"))
+            payload_json = json.dumps(rec["payload"], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+            def _insert(conn: Any) -> None:
+                conn.execute(
+                    """
+                    INSERT INTO cortex_subtasks (
+                        mount_id, goal_id, subtask_id, subtask_key, parent_id, depth,
+                        node_kind, status, scope_id, owns_paths_json, parent_budget_pool_id,
+                        parent_acceptance_sha256, parent_claim_epoch, run_token_sha256,
+                        wave, verify_receipt_sha, axiom_count, proof_tokens, check_time_ms,
+                        payload_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mount_id,
+                        rec["goal_id"],
+                        rec["subtask_id"],
+                        rec["subtask_key"],
+                        rec["parent_id"],
+                        rec["depth"],
+                        rec["node_kind"],
+                        rec["status"],
+                        rec["scope_id"],
+                        owns_json,
+                        rec["parent_budget_pool_id"],
+                        rec["parent_acceptance_sha256"],
+                        rec["parent_claim_epoch"],
+                        rec["run_token_sha256"],
+                        rec["wave"],
+                        rec["verify_receipt_sha"],
+                        rec["axiom_count"],
+                        rec["proof_tokens"],
+                        rec["check_time_ms"],
+                        payload_json,
+                        rec["created_at"],
+                        rec["updated_at"],
+                    ),
+                )
+
+            store._board_db.run_write(_insert)
+        else:
+            _append_subtask_jsonl_unlocked(root, child_env.scope_id, rec)
+
+    return {
+        "ok": True,
+        "backend": "sqlite" if use_sqlite_backend else "jsonl_fallback",
+        "gate_decision": gate_dec,
+        "subtask": rec,
+    }
+
+
+def complete_cortex_subtask(
+    repo_root: Path | str,
+    *,
+    goal_id: str,
+    subtask_id: str,
+    verify_receipt_sha: str = "",
+    receipt_path: Path | str | None = None,
+    receipt_bytes: bytes | None = None,
+    axiom_count: int = 0,
+    proof_tokens: int = 0,
+    check_time_ms: float = 0.0,
+    helper_lemmas: Sequence[Any] | None = None,
+    statement_sha256: str | None = None,
+    no_vacuity_clean: bool = True,
+    viewer: cns_storage.ViewerContext | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Mark an ephemeral ``cortex_subtask`` ``verified`` strictly upon cryptographic receipt validation."""
+    clean_goal = str(goal_id or "").strip()
+    norm_subtask_id, _norm_key = _normalize_subtask_key(subtask_id)
+    root = _resolve_root(repo_root)
+    eff_viewer = _effective_viewer(viewer)
+    use_sqlite_backend = _subtask_allow_plaintext_sqlite(root, cfg=cfg)
+
+    with cns_board._flock_path(_cortex_lock_path(root)):
+        if use_sqlite_backend:
+            store = _get_subtask_sqlite_store(root, cfg=cfg)
+            mount_id = store.mount_id
+
+            def _get_one(conn: Any) -> Any:
+                return conn.execute(
+                    "SELECT * FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ? AND subtask_id = ?",
+                    (mount_id, clean_goal, norm_subtask_id),
+                ).fetchone()
+
+            one_row = store._board_db.run_read(_get_one)
+            rec = _sqlite_row_to_subtask_dict(one_row) if one_row is not None else None
+        else:
+            existing_all = _load_all_subtasks_for_goal_unlocked(
+                root,
+                clean_goal,
+                use_sqlite_backend=False,
+                cfg=cfg,
+            )
+            rec = existing_all.get(norm_subtask_id)
+        if rec is None:
+            raise CortexNotFoundError(
+                f"cortex_subtask {norm_subtask_id!r} not found under goal {clean_goal!r}"
+            )
+        rec_scope = _normalize_scope(rec.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+        if not eff_viewer.can_see(rec_scope):
+            raise CortexPermissionError(
+                f"Viewer {eff_viewer.viewer_id!r} lacks clearance for subtask {norm_subtask_id!r}"
+            )
+
+        if receipt_bytes is not None:
+            eff_sha = str(verify_receipt_sha or "").strip() or hashlib.sha256(receipt_bytes).hexdigest()
+            rcpt_check = cache_verified_cortex_receipt_bytes(
+                root,
+                receipt_bytes,
+                eff_sha,
+                scope_id=rec_scope,
+            )
+        else:
+            rcpt_check = verify_cortex_receipt(
+                root,
+                verify_receipt_sha,
+                scope_id=rec_scope,
+                receipt_path=receipt_path,
+                viewer=eff_viewer,
+            )
+
+        if not rcpt_check.get("valid"):
+            raise CortexError(
+                f"Refusing unverified subtask completion on {norm_subtask_id!r}: {rcpt_check.get('reason')}"
+            )
+        if not no_vacuity_clean or not rcpt_check.get("no_vacuity_clean", True):
+            raise CortexError(f"Refusing vacuous subtask completion on {norm_subtask_id!r}")
+
+        pinned_acc_sha = str(rec["parent_acceptance_sha256"])
+        if statement_sha256 is not None:
+            norm_stmt = _normalize_sha256_hex(statement_sha256)
+            if norm_stmt != pinned_acc_sha:
+                raise CortexError(
+                    f"Statement/acceptance SHA-256 drift on {norm_subtask_id!r}: {norm_stmt!r} != {pinned_acc_sha!r}"
+                )
+
+        norm_rcpt_sha = str(rcpt_check.get("normalized_sha") or f"sha256:{rcpt_check['sha256']}")
+        updated = dict(rec)
+        updated["status"] = "verified"
+        updated["verify_receipt_sha"] = norm_rcpt_sha
+        updated["axiom_count"] = max(0, int(axiom_count))
+        updated["proof_tokens"] = max(0, int(proof_tokens))
+        updated["check_time_ms"] = max(0.0, float(check_time_ms))
+        payload_dict = dict(updated.get("payload") or {})
+        if helper_lemmas is not None:
+            payload_dict["helper_lemmas"] = list(helper_lemmas)
+        updated["payload"] = payload_dict
+        updated["updated_at"] = _utc_now_iso()
+
+        if use_sqlite_backend:
+            store = _get_subtask_sqlite_store(root, cfg=cfg)
+            mount_id = store.mount_id
+            payload_json = json.dumps(payload_dict, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+            def _upd(conn: Any) -> None:
+                conn.execute(
+                    """
+                    UPDATE cortex_subtasks
+                    SET status = ?, verify_receipt_sha = ?, axiom_count = ?,
+                        proof_tokens = ?, check_time_ms = ?, payload_json = ?, updated_at = ?
+                    WHERE mount_id = ? AND goal_id = ? AND subtask_id = ?
+                    """,
+                    (
+                        updated["status"],
+                        updated["verify_receipt_sha"],
+                        updated["axiom_count"],
+                        updated["proof_tokens"],
+                        updated["check_time_ms"],
+                        payload_json,
+                        updated["updated_at"],
+                        mount_id,
+                        clean_goal,
+                        norm_subtask_id,
+                    ),
+                )
+
+            store._board_db.run_write(_upd)
+        else:
+            _append_subtask_jsonl_unlocked(root, rec_scope, updated)
+
+    return {
+        "ok": True,
+        "subtask": updated,
+        "verify_receipt_sha": norm_rcpt_sha,
+    }
+
+
+def list_cortex_subtasks(
+    repo_root: Path | str,
+    *,
+    goal_id: str,
+    parent_id: str | None = None,
+    status: str | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """List ``cortex_subtasks`` for ``goal_id`` strictly filtered by ``PRIV-06`` ``ViewerContext``."""
+    clean_goal = str(goal_id or "").strip()
+    if not clean_goal:
+        raise ValueError("goal_id is required")
+    root = _resolve_root(repo_root)
+    eff_viewer = _effective_viewer(viewer)
+    use_sqlite_backend = _subtask_allow_plaintext_sqlite(root, cfg=cfg)
+    clean_parent = (
+        (parent_id[len("subgoal:") :].strip() if parent_id.startswith("subgoal:") else parent_id.strip())
+        if isinstance(parent_id, str) and parent_id.strip()
+        else None
+    )
+    clean_status = str(status).strip().lower() if status else None
+
+    with cns_board._flock_path(_cortex_lock_path(root)):
+        all_rows = _load_all_subtasks_for_goal_unlocked(
+            root,
+            clean_goal,
+            use_sqlite_backend=use_sqlite_backend,
+            cfg=cfg,
+        )
+
+    visible: list[dict[str, Any]] = []
+    for rec in all_rows.values():
+        rec_scope = _normalize_scope(rec.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+        if not eff_viewer.can_see(rec_scope):
+            continue
+        if clean_parent is not None and str(rec.get("parent_id")) != clean_parent:
+            continue
+        if clean_status is not None and str(rec.get("status") or "").lower() != clean_status:
+            continue
+        visible.append(dict(rec))
+
+    visible.sort(key=lambda r: (int(r["depth"]), str(r["subtask_id"])))
+    return {
+        "ok": True,
+        "goal_id": clean_goal,
+        "backend": "sqlite" if use_sqlite_backend else "jsonl_fallback",
+        "count": len(visible),
+        "subtasks": visible,
+    }
+
+
+def rollup_cortex_subtasks(
+    repo_root: Path | str,
+    *,
+    goal_id: str,
+    target_scope_id: str | None = None,
+    expected_acceptance_sha256: str | None = None,
+    expected_claim_epoch: int | None = None,
+    publish_rollup_fact: bool = True,
+    author: str = "rollup-decision-node",
+    viewer: cns_storage.ViewerContext | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a ``depth 2..12`` ``cortex_subtasks`` tree via ``RollUpDecisionNode`` and mint a Merkle-folded depth-1 receipt.
+
+    - ``AND`` nodes require all children resolved.
+    - ``OR`` / ``RACE`` nodes select ``argmin(axiom_count, proof_tokens, check_time_ms, subtask_id)``
+      across verified children while non-destructively retaining ``helper_lemmas`` from superseded branches.
+    - Evaluates ``evaluate_race_rollup_commit_gate`` (#110) across all 8 booleans before committing.
+    """
+    clean_goal = str(goal_id or "").strip()
+    if not clean_goal:
+        raise ValueError("goal_id is required")
+    root = _resolve_root(repo_root)
+    eff_viewer = _effective_viewer(viewer)
+    use_sqlite_backend = _subtask_allow_plaintext_sqlite(root, cfg=cfg)
+
+    with cns_board._flock_path(_cortex_lock_path(root)):
+        all_rows = _load_all_subtasks_for_goal_unlocked(
+            root,
+            clean_goal,
+            use_sqlite_backend=use_sqlite_backend,
+            cfg=cfg,
+        )
+
+    if not all_rows:
+        raise CortexNotFoundError(f"No cortex_subtasks found for goal {clean_goal!r}")
+
+    # Enforce PRIV-06 visibility & target scope flow (never roll a private child into a public parent).
+    scopes_seen: set[str] = set()
+    for rec in all_rows.values():
+        sc = _normalize_scope(rec.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+        if not eff_viewer.can_see(sc):
+            raise CortexPermissionError(
+                f"Viewer {eff_viewer.viewer_id!r} lacks clearance to roll up subtask {rec['subtask_id']!r} in scope {sc!r}"
+            )
+        scopes_seen.add(sc)
+
+    if target_scope_id is not None:
+        eff_target_scope = _normalize_scope(target_scope_id)
+    elif len(scopes_seen) == 1:
+        eff_target_scope = next(iter(scopes_seen))
+    elif cns_storage.SCOPE_LOCAL_PRIVATE in scopes_seen:
+        eff_target_scope = cns_storage.SCOPE_LOCAL_PRIVATE
+    elif cns_storage.SCOPE_REPO_PRIVATE in scopes_seen:
+        eff_target_scope = cns_storage.SCOPE_REPO_PRIVATE
+    else:
+        eff_target_scope = sorted(scopes_seen)[0]
+
+    scope_flow_ok = all(
+        sc == eff_target_scope or _SCOPE_LATTICE.leq(sc, eff_target_scope)
+        for sc in scopes_seen
+    )
+    if not scope_flow_ok:
+        gate = evaluate_race_rollup_commit_gate(True, True, True, True, False, True, True, True)
+        raise CortexPermissionError(
+            f"PRIV-06 scope violation rolling up {sorted(scopes_seen)} into {eff_target_scope!r} ({gate})"
+        )
+
+    children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    depth2_roots: list[dict[str, Any]] = []
+    acc_shas: set[str] = set()
+    epochs_seen: set[int] = set()
+    max_depth_seen = 0
+
+    for rec in sorted(all_rows.values(), key=lambda r: (int(r["depth"]), str(r["subtask_id"]))):
+        d = int(rec["depth"])
+        max_depth_seen = max(max_depth_seen, d)
+        acc_shas.add(str(rec["parent_acceptance_sha256"]))
+        epochs_seen.add(int(rec["parent_claim_epoch"]))
+        if d == MIN_SUBTASK_DEPTH:
+            depth2_roots.append(rec)
+        else:
+            children_by_parent.setdefault(str(rec["parent_id"]), []).append(rec)
+
+    if not depth2_roots:
+        raise CortexError(f"Subtask tree for {clean_goal!r} has no depth-2 entry roots")
+
+    stmt_sha_ok = len(acc_shas) == 1
+    pinned_acc_sha = next(iter(acc_shas)) if len(acc_shas) == 1 else ""
+    if expected_acceptance_sha256 is not None:
+        if _normalize_sha256_hex(expected_acceptance_sha256) != pinned_acc_sha:
+            stmt_sha_ok = False
+
+    epoch_ok = len(epochs_seen) == 1
+    if expected_claim_epoch is not None and (not epoch_ok or next(iter(epochs_seen)) != int(expected_claim_epoch)):
+        epoch_ok = False
+
+    retained_helper_lemmas: list[Any] = []
+    superseded_subtasks: list[str] = []
+
+    def _resolve_node(node: dict[str, Any]) -> tuple[bool, list[str], tuple[int, int, float, str]]:
+        sid = str(node["subtask_id"])
+        kids = children_by_parent.get(sid, [])
+        own_verified = str(node.get("status")) == "verified" and bool(node.get("verify_receipt_sha"))
+        own_key = (
+            int(node.get("axiom_count") or 0),
+            int(node.get("proof_tokens") or 0),
+            float(node.get("check_time_ms") or 0.0),
+            sid,
+        )
+
+        if not kids:
+            if not own_verified:
+                return False, [], own_key
+            return True, [str(node["verify_receipt_sha"])], own_key
+
+        kind = str(node.get("node_kind") or "AND").upper()
+        resolved_kids: list[tuple[tuple[int, int, float, str], dict[str, Any], list[str]]] = []
+        for k in kids:
+            k_ok, k_shas, k_metric = _resolve_node(k)
+            if k_ok:
+                resolved_kids.append((k_metric, k, k_shas))
+            elif kind == "AND":
+                return False, [], own_key
+
+        if not resolved_kids:
+            return False, [], own_key
+
+        if kind in ("OR", "RACE"):
+            resolved_kids.sort(key=lambda item: item[0])
+            win_metric, _win_kid, win_shas = resolved_kids[0]
+            for _m, loser_kid, _shas in resolved_kids[1:]:
+                superseded_subtasks.append(str(loser_kid["subtask_id"]))
+                l_helpers = (loser_kid.get("payload") or {}).get("helper_lemmas") or []
+                for h in l_helpers:
+                    if h not in retained_helper_lemmas:
+                        retained_helper_lemmas.append(h)
+            out_shas = list(win_shas)
+            if own_verified:
+                out_shas.append(str(node["verify_receipt_sha"]))
+            return True, out_shas, win_metric
+
+        # AND-node: require every child resolved, aggregate metrics & receipt digests deterministically.
+        agg_shas: list[str] = []
+        tot_ax = 0
+        tot_tok = 0
+        tot_ms = 0.0
+        for km, _k, k_shas in resolved_kids:
+            agg_shas.extend(k_shas)
+            tot_ax += km[0]
+            tot_tok += km[1]
+            tot_ms += km[2]
+        if own_verified:
+            agg_shas.append(str(node["verify_receipt_sha"]))
+        return True, agg_shas, (tot_ax, tot_tok, tot_ms, sid)
+
+    collected_receipt_shas: list[str] = []
+    all_roots_ok = True
+    for rnode in depth2_roots:
+        r_ok, r_shas, _rmetric = _resolve_node(rnode)
+        if not r_ok:
+            all_roots_ok = False
+            break
+        collected_receipt_shas.extend(r_shas)
+
+    merkle_sha = fold_rollup_merkle_sha256(collected_receipt_shas) if (all_roots_ok and collected_receipt_shas) else ""
+    gate_dec = evaluate_race_rollup_commit_gate(
+        receipt_present=bool(collected_receipt_shas),
+        receipt_valid=bool(all_roots_ok and collected_receipt_shas),
+        no_vacuity_clean=True,
+        statement_sha_matched=stmt_sha_ok,
+        scope_and_envelope_valid=scope_flow_ok,
+        fencing_epoch_matched=epoch_ok,
+        merkle_rollup_and_tiebreak_valid=bool(merkle_sha),
+        no_loser_branch_deletion=True,
+    )
+    if gate_dec != "allow_commit_and_supersede":
+        raise CortexError(f"RollUpDecisionNode commit gate denied for {clean_goal!r}: {gate_dec}")
+
+    rollup_receipt_obj: dict[str, Any] = {
+        "schema": "cns.rollup_decision_receipt.v1",
+        "status": "PASS",
+        "exit_code": 0,
+        "kernel_verified": True,
+        "holdout_gate": "NONE",
+        "goal_id": clean_goal,
+        "scope_id": eff_target_scope,
+        "statement_sha256": pinned_acc_sha,
+        "merkle_rollup_sha256": merkle_sha,
+        "child_receipt_shas": collected_receipt_shas,
+        "subtask_count": len(all_rows),
+        "max_depth": max_depth_seen,
+        "superseded_subtasks": superseded_subtasks,
+        "retained_helper_lemmas": retained_helper_lemmas,
+        "created_at": _utc_now_iso(),
+    }
+    rollup_bytes = (
+        json.dumps(rollup_receipt_obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+    rollup_sha_hex = hashlib.sha256(rollup_bytes).hexdigest()
+    cached = cache_verified_cortex_receipt_bytes(
+        root,
+        rollup_bytes,
+        rollup_sha_hex,
+        scope_id=eff_target_scope,
+    )
+    norm_rollup_sha = str(cached.get("normalized_sha") or f"sha256:{rollup_sha_hex}")
+
+    pub_info: dict[str, Any] | None = None
+    if publish_rollup_fact:
+        target_key = clean_goal if clean_goal.startswith(("subgoal:", "symbol:")) else f"subgoal:{clean_goal}"
+        fact_payload: dict[str, Any] = {
+            "goal_id": clean_goal,
+            "statement_sha256": pinned_acc_sha,
+            "subtask_count": len(all_rows),
+            "verified_leaf_receipt_count": len(collected_receipt_shas),
+            "max_depth": max_depth_seen,
+            "retained_helper_lemmas": retained_helper_lemmas[:16],
+        }
+        if len(collected_receipt_shas) <= 32:
+            fact_payload["merkle_rollup_sha256"] = merkle_sha
+            fact_payload["child_receipt_shas"] = collected_receipt_shas
+        else:
+            fact_payload["rollup_merkle_root_sha256"] = merkle_sha
+        pub_info = publish_fact(
+            root,
+            fact_type="PROVED",
+            target_key=target_key,
+            payload=fact_payload,
+            scope_id=eff_target_scope,
+            verify_receipt_sha=norm_rollup_sha,
+            author=author,
+            viewer=eff_viewer,
+            post_board_message=False,
+        )
+
+    return {
+        "ok": True,
+        "goal_id": clean_goal,
+        "scope_id": eff_target_scope,
+        "gate_decision": gate_dec,
+        "merkle_rollup_sha256": merkle_sha,
+        "rollup_verify_receipt_sha": norm_rollup_sha,
+        "rollup_receipt": rollup_receipt_obj,
+        "subtask_count": len(all_rows),
+        "verified_leaf_receipt_count": len(collected_receipt_shas),
+        "max_depth": max_depth_seen,
+        "superseded_subtasks": superseded_subtasks,
+        "retained_helper_lemmas": retained_helper_lemmas,
+        "published_fact": pub_info.get("fact") if isinstance(pub_info, Mapping) else None,
+    }
