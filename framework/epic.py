@@ -26950,6 +26950,15 @@ def build_parser(
             "upstream",
             help="opt-in $0 upstream ecosystem drift radar (init|check|ack|status|sweep)",
         )
+    if _full_parser or (_argv and "replica" in _tok_set):
+        import cns_replica as _cns_rep_cli  # noqa: PLC0415
+
+        _cns_rep_cli.register_replica_subparser(sub)
+    elif _want_help or not _argv:
+        sub.add_parser(
+            "replica",
+            help="client-side encrypted S3/R2 off-host replica & portable checkpoint bundle sync (status|sync|restore)",
+        )
     _register_ambient_and_openapi_subparsers(sub, _argv=_argv)
     _register_chain_and_followon_subparsers(sub)
 
@@ -27817,6 +27826,10 @@ def _main_bound(
             import cns_upstream as _cns_up  # noqa: PLC0415
 
             return int(_cns_up.cmd_upstream(args, epic_mod=sys.modules[__name__]))
+        if args.cmd == "replica":
+            import cns_replica as _cns_rep  # noqa: PLC0415
+
+            return int(_cns_rep.cmd_replica(args))
         if args.cmd == "init-epic":
             written = init_epic(args.epic, args.id, args.title, args.light, args.scope, team=getattr(args, "team", None))
             root = Path(args.epic).expanduser().resolve()

@@ -390,6 +390,7 @@ def run_deterministic(
     startup_pkt = ctx_mw.build_context(
         active_card={"id": "S1-12", "title": "breakthrough-discovery derivation", "persona": "scientist", "persona_can_edit_code": False},
         active_epic={"id": EPIC_ID},
+        l_meta_plateau=True,
     )
 
     checks = [
