@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -152,7 +153,38 @@ def test_race_k_allows_distinct_approaches_and_emits_card_superseded_on_proved(t
             repo, "subgoal:SG-42", k=2, approach="probabilistic", holder="pod-c", card_id="R-3", viewer=pub_viewer
         )
 
-    # First verified PROVED marks sibling superseded and emits card_superseded wakeup.
+    # Unverified PROVED claim (empty verify_receipt_sha) must NEVER supersede racing siblings.
+    unver = cns_cortex.publish_fact(
+        repo,
+        fact_type="PROVED",
+        target_key="subgoal:SG-42",
+        payload={"signature": "theorem sg42 : True", "holder": "pod-a"},
+        holder="pod-a",
+        winner_approach="approach:spectral",
+        verify_receipt_sha="",
+        viewer=pub_viewer,
+        post_board_message=False,
+    )
+    assert unver["ok"] is True
+    assert unver["superseded_wakeups"] == []
+
+    # First verified PROVED (backed by on-disk PASS receipt) marks sibling superseded and emits wakeup.
+    rcpt_path = repo / "specs" / "EPIC_001_TST" / "evidence" / "verify-R-1.log"
+    rcpt_path.parent.mkdir(parents=True, exist_ok=True)
+    rcpt_bytes = (
+        "SwarmCNS Verification Receipt (v2.14.0)\n"
+        "Card: R-1\n"
+        "Epic: EPIC_001_TST\n"
+        "Command: pytest -q\n"
+        "Status: PASS\n"
+        "Exit Code: 0\n"
+        "Duration (s): 0.25\n"
+        "Holdout Gate: NONE\n"
+        "\n--- STDOUT ---\n1 passed\n"
+    ).encode("utf-8")
+    rcpt_path.write_bytes(rcpt_bytes)
+    rcpt_sha = "sha256:" + hashlib.sha256(rcpt_bytes).hexdigest()
+
     pub = cns_cortex.publish_fact(
         repo,
         fact_type="PROVED",
@@ -160,6 +192,7 @@ def test_race_k_allows_distinct_approaches_and_emits_card_superseded_on_proved(t
         payload={"signature": "theorem sg42 : True", "holder": "pod-a"},
         holder="pod-a",
         winner_approach="approach:spectral",
+        verify_receipt_sha=rcpt_sha,
         viewer=pub_viewer,
         post_board_message=False,
     )

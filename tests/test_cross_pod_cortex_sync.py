@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import http.server
 import io
@@ -242,14 +243,30 @@ def test_pod_a_to_pod_b_proved_and_dead_end_sync_plus_recall_and_race_cancel(tmp
     )
     assert race_claim["ok"] is True
 
-    # Pod A proves subgoal:Erdos.42 and records a DEAD_END on subgoal:Erdos.99.
+    # Pod A proves subgoal:Erdos.42 (with a real on-disk PASS receipt) and records a DEAD_END on subgoal:Erdos.99.
+    rcpt_a = pod_a / "specs" / "EPIC_001_MTH" / "evidence" / "verify-S5-A1.log"
+    rcpt_a.parent.mkdir(parents=True, exist_ok=True)
+    rcpt_a_bytes = (
+        "SwarmCNS Verification Receipt (v2.14.0)\n"
+        "Card: S5-A1\n"
+        "Epic: EPIC_001_MTH\n"
+        "Command: lake build\n"
+        "Status: PASS\n"
+        "Exit Code: 0\n"
+        "Duration (s): 1.12\n"
+        "Holdout Gate: NONE\n"
+        "\n--- STDOUT ---\nBuild completed successfully.\n"
+    ).encode("utf-8")
+    rcpt_a.write_bytes(rcpt_a_bytes)
+    rcpt_a_sha = "sha256:" + hashlib.sha256(rcpt_a_bytes).hexdigest()
+
     cns_cortex.publish_fact(
         pod_a,
         fact_type="PROVED",
         target_key="subgoal:Erdos.42",
         payload={"signature": "theorem erdos42 : True", "summary": "Closed via elementary bound"},
         scope_id="public",
-        verify_receipt_sha="sha256:" + "b" * 64,
+        verify_receipt_sha=rcpt_a_sha,
         author="pod-a-prover",
         holder="pod-a-prover",
         viewer=pub_viewer,

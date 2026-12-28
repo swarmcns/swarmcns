@@ -345,8 +345,42 @@ def test_mcp_reflex_status_dry_run_and_privacy(tmp_path: Path) -> None:
     assert is_err is False and cos_res["exclude_private"] is False
 
 
+def _seed_on_disk_skill_evidence(repo: Path) -> None:
+    ev_dir = repo / "specs" / "EPIC_001_PUB" / "evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    (ev_dir / "verify-S1-01.log").write_text(
+        "SwarmCNS Verification Receipt (v2.14.0)\n"
+        "Card: S1-01\nEpic: EPIC_001_PUB\nCommand: pytest -q\n"
+        "Status: PASS\nExit Code: 0\nDuration (s): 0.12\nHoldout Gate: NONE\n"
+        "\n--- STDOUT ---\n1 passed\n",
+        encoding="utf-8",
+    )
+    local_root = repo / ".eos-local" if (repo / ".eos-local").exists() else repo / ".cns-local"
+    bdir = local_root / "bakeoffs"
+    bdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(local_root, 0o700)
+    os.chmod(bdir, 0o700)
+    bo_p = bdir / "bo-seed.json"
+    bo_p.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "bakeoff_id": "bo-seed",
+                "winner": "stack_a",
+                "bakeoff_delta": 0.25,
+                "stack_a": {"verify": {"passed": True}, "protected_rejected": False},
+                "stack_b": {"verify": {"passed": True}, "protected_rejected": False},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(bo_p, 0o600)
+
+
 def test_mcp_skills_status_fencing_privacy_and_tamper(tmp_path: Path) -> None:
     repo, _, _ = _create_repo(tmp_path, name="mcp_skills")
+    _seed_on_disk_skill_evidence(repo)
 
     obs_pub = cns_skills.record_observation(
         repo,
@@ -510,6 +544,7 @@ def test_doctor_doc17_comprehensive_checks(tmp_path: Path) -> None:
     perm_repo, _, _ = _create_repo(tmp_path, name="doc17_perms")
     local_dir = perm_repo / ".eos-local"
     local_dir.mkdir(parents=True, exist_ok=True)
+    _seed_on_disk_skill_evidence(perm_repo)
     obs = cns_skills.record_observation(perm_repo, "Check app/core.py", name="perm-skill", target_paths=["app/core.py"])
     cns_skills.admit_skill(perm_repo, obs["observation_id"], verify_receipt_ok=True, bakeoff_delta=0.1, local_only=True)
     cns_autopilot_kernel.ResultsLedger(perm_repo).record_outcome("win", card_uid="EPIC_001_PUB/S1-01", summary="ok")
@@ -528,6 +563,7 @@ def test_doctor_doc17_comprehensive_checks(tmp_path: Path) -> None:
 
     # 4. Tampered admitted_skills.json SHA-256 -> error
     tamp_repo, _, _ = _create_repo(tmp_path, name="doc17_tamper")
+    _seed_on_disk_skill_evidence(tamp_repo)
     obs2 = cns_skills.record_observation(tamp_repo, "Check app/core.py cleanly.", name="tamper-target", target_paths=["app/core.py"])
     cns_skills.admit_skill(tamp_repo, obs2["observation_id"], verify_receipt_ok=True, bakeoff_delta=0.2, local_only=True)
     sk_path = cns_skills.admitted_skills_path(tamp_repo)

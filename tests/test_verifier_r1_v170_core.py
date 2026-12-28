@@ -707,6 +707,33 @@ def test_r1_p1_11_privacy_cross_filtering_across_ledger_skills_reflex_and_snapsh
     assert loaded_pub["total_losses"] == 0
     assert "LEAK_PRIV_LEDGER" not in json.dumps(ledger.summarize(exclude_private=True))
 
+    ev_priv_dir = repo / ".eos-local" / "private" / "EPIC_999_PRV" / "evidence"
+    ev_priv_dir.mkdir(parents=True, exist_ok=True)
+    (ev_priv_dir / "verify-S1-99.log").write_text(
+        "SwarmCNS Verification Receipt (v2.14.0)\n"
+        "Card: S1-99\nEpic: EPIC_999_PRV\nCommand: pytest -q\n"
+        "Status: PASS\nExit Code: 0\nDuration (s): 0.10\nHoldout Gate: NONE\n"
+        "\n--- STDOUT ---\n1 passed\n",
+        encoding="utf-8",
+    )
+    bo_priv_dir = repo / ".eos-local" / "bakeoffs"
+    bo_priv_dir.mkdir(parents=True, exist_ok=True)
+    bo_priv = bo_priv_dir / "bo-priv-99.json"
+    bo_priv.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "bakeoff_id": "bo-priv-99",
+                "winner": "stack_a",
+                "bakeoff_delta": 0.2,
+                "stack_a": {"verify": {"passed": True}, "protected_rejected": False},
+                "stack_b": {"verify": {"passed": True}, "protected_rejected": False},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(bo_priv, 0o600)
     obs_priv = cns_skills.record_observation(
         repo,
         "Private observation content.",

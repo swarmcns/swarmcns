@@ -1518,6 +1518,498 @@ def _is_bakeoff_improved(bakeoff_delta: float | int | None) -> tuple[bool, float
     return (val > 0.0, round(val, 6))
 
 
+_SKILL_SHA256_PREFIXED_RE = re.compile(r"^(?:sha256:)?([0-9a-f]{64})$", re.IGNORECASE)
+_SKILL_RECEIPT_STATUS_RE = re.compile(r"(?im)^status\s*:\s*([A-Za-z0-9_-]+)\s*$")
+_SKILL_RECEIPT_EXIT_RE = re.compile(r"(?im)^exit\s+code\s*:\s*(-?\d+)\s*$")
+_SKILL_RECEIPT_HOLDOUT_RE = re.compile(r"(?im)^holdout\s+gate\s*:\s*([A-Za-z0-9_-]+)\s*$")
+_SKILL_RECEIPT_DURATION_RE = re.compile(r"(?im)^duration\s*\(s\)\s*:\s*([^\r\n]+)$")
+_MAX_SKILL_RECEIPT_BYTES: int = 4 * 1024 * 1024
+
+
+def _normalize_skill_sha256_hex(raw: Any) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    m = _SKILL_SHA256_PREFIXED_RE.fullmatch(text)
+    return m.group(1).lower() if m else None
+
+
+def _read_confined_repo_bytes_spi(
+    root: Path,
+    candidate: Path,
+    *,
+    max_bytes: int = _MAX_SKILL_RECEIPT_BYTES,
+) -> tuple[bytes, str] | None:
+    """Confine ``candidate`` inside ``root`` (refusing symlinks) and read bytes via Storage SPI."""
+    try:
+        root_res = root.resolve()
+    except OSError:
+        return None
+    if os.path.islink(str(candidate)) or candidate.is_symlink():
+        return None
+    try:
+        rel_check = candidate.relative_to(root)
+        cur = root
+        for part in rel_check.parts:
+            cur = cur / part
+            if os.path.islink(str(cur)) or cur.is_symlink():
+                return None
+    except ValueError:
+        try:
+            cand_pre = candidate.resolve()
+            rel_pre = cand_pre.relative_to(root_res)
+        except (OSError, ValueError):
+            return None
+        cur = root_res
+        for part in rel_pre.parts:
+            cur = cur / part
+            if os.path.islink(str(cur)) or cur.is_symlink():
+                return None
+    try:
+        cand_res = candidate.resolve()
+        rel_posix = cand_res.relative_to(root_res).as_posix()
+        st = cand_res.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+    except (OSError, ValueError):
+        return None
+
+    try:
+        import cns_storage as _cs_mod  # type: ignore[import-not-found]
+        import cns_storage_git as _cs_git_mod  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        try:
+            from . import cns_storage as _cs_mod  # type: ignore[no-redef]
+            from . import cns_storage_git as _cs_git_mod  # type: ignore[no-redef]
+        except ImportError:  # pragma: no cover
+            return None
+
+    try:
+        git_store = _cs_git_mod.GitPlainStore(root_res)
+        ref = _cs_mod.ObjRef(
+            backend=git_store.capabilities().backend_id,
+            mount=_cs_mod.DEFAULT_MOUNT,
+            logical_key=rel_posix,
+        )
+        raw_bytes = _cs_mod.unwrap_readable(
+            git_store.read_blob(ref, viewer=_cs_mod.ViewerContext.local_cli())
+        ).as_bytes()
+        if len(raw_bytes) > max_bytes:
+            return None
+        return (raw_bytes, rel_posix)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _validate_skill_verify_receipt_bytes(raw_bytes: bytes) -> tuple[bool, str, str]:
+    """Return ``(ok, sha256_hex, receipt_id_hint)`` iff ``raw_bytes`` is a passing verification receipt."""
+    if not raw_bytes or len(raw_bytes) > _MAX_SKILL_RECEIPT_BYTES:
+        return (False, "", "")
+    sha_hex = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return (False, sha_hex, "")
+
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            return (False, sha_hex, "")
+        if not isinstance(obj, dict) or obj.get("valid") is False:
+            return (False, sha_hex, "")
+        st_str = str(obj.get("status") or "").strip().upper()
+        passed_flag = obj.get("passed") is True or obj.get("kernel_verified") is True
+        status_ok = (st_str == "PASS") if st_str else bool(passed_flag)
+        has_marker = bool(
+            st_str
+            or "exit_code" in obj
+            or "kernel_verified" in obj
+            or "receipt_id" in obj
+            or str(obj.get("schema") or "").startswith("cns.")
+        )
+        raw_exit = obj.get("exit_code", 0 if passed_flag else None)
+        exit_ok = not isinstance(raw_exit, bool) and raw_exit == 0
+        holdout_ok = str(obj.get("holdout_gate") or "").strip().upper() != "FAIL"
+        rid = str(obj.get("receipt_id") or obj.get("verify_receipt_id") or "").strip()
+        if has_marker and status_ok and exit_ok and holdout_ok:
+            return (True, sha_hex, rid)
+        return (False, sha_hex, rid)
+
+    header = text.split("\n--- STDOUT ---\n", 1)[0]
+    has_banner = stripped.startswith("EOS Verification Receipt") or stripped.startswith(
+        "SwarmCNS Verification Receipt"
+    )
+    sm = _SKILL_RECEIPT_STATUS_RE.search(header)
+    em = _SKILL_RECEIPT_EXIT_RE.search(header)
+    if not (sm and em and (has_banner or "Card:" in header or "Command:" in header)):
+        return (False, sha_hex, "")
+    if sm.group(1).strip().upper() != "PASS":
+        return (False, sha_hex, "")
+    try:
+        if int(em.group(1)) != 0:
+            return (False, sha_hex, "")
+    except ValueError:
+        return (False, sha_hex, "")
+    hm = _SKILL_RECEIPT_HOLDOUT_RE.search(header)
+    if hm and hm.group(1).strip().upper() == "FAIL":
+        return (False, sha_hex, "")
+    dm = _SKILL_RECEIPT_DURATION_RE.search(header)
+    if dm:
+        try:
+            dval = float(dm.group(1).strip())
+            if not math.isfinite(dval) or dval < 0.0:
+                return (False, sha_hex, "")
+        except ValueError:
+            return (False, sha_hex, "")
+    return (True, sha_hex, "")
+
+
+def _iter_skill_receipt_candidates(root: Path, epic_hint: str = "") -> list[Path]:
+    out: list[Path] = []
+    seen: set[Path] = set()
+
+    def _collect(d: Path) -> None:
+        if os.path.islink(str(d)) or d.is_symlink() or not d.is_dir():
+            return
+        try:
+            children = sorted(d.iterdir())
+        except OSError:
+            return
+        for child in children:
+            if os.path.islink(str(child)) or child.is_symlink() or not child.is_file():
+                continue
+            if child.suffix.lower() in (".log", ".json", ".receipt", ".txt") and child not in seen:
+                seen.add(child)
+                out.append(child)
+
+    if epic_hint:
+        clean_ep = Path(epic_hint).name
+        _collect(root / "specs" / clean_ep / "evidence")
+        _collect(root / "specs" / clean_ep / "_cns" / "evidence")
+        _collect(root / "specs" / clean_ep / "_eos" / "evidence")
+
+    for rel in (
+        ".cns-local/receipts",
+        ".eos-local/receipts",
+        ".cns-local/evidence",
+        ".eos-local/evidence",
+        "_cns/evidence",
+        "_eos/evidence",
+    ):
+        _collect(root / rel)
+
+    specs_dir = root / "specs"
+    if specs_dir.is_dir() and not specs_dir.is_symlink():
+        try:
+            d1_list = sorted(specs_dir.iterdir())
+        except OSError:
+            d1_list = []
+        for d1 in d1_list:
+            if d1.is_symlink() or not d1.is_dir():
+                continue
+            _collect(d1 / "evidence")
+            _collect(d1 / "_cns" / "evidence")
+            _collect(d1 / "_eos" / "evidence")
+            try:
+                d2_list = sorted(d1.iterdir())
+            except OSError:
+                d2_list = []
+            for d2 in d2_list:
+                if not d2.is_symlink() and d2.is_dir():
+                    _collect(d2 / "evidence")
+
+    for local_name in (".cns-local", ".eos-local"):
+        for sub in ("streams", "private"):
+            sdir = root / local_name / sub
+            if not sdir.is_dir() or sdir.is_symlink():
+                continue
+            try:
+                s_items = sorted(sdir.iterdir())
+            except OSError:
+                s_items = []
+            for si in s_items:
+                if si.is_symlink() or not si.is_dir():
+                    continue
+                _collect(si / "evidence")
+                try:
+                    g_items = sorted(si.iterdir())
+                except OSError:
+                    g_items = []
+                for gi in g_items:
+                    if not gi.is_symlink() and gi.is_dir():
+                        _collect(gi / "evidence")
+    return out
+
+
+def _verify_on_disk_skill_receipt(
+    root: Path,
+    *,
+    obs_entry: Mapping[str, Any],
+    verify_receipt_id: str,
+    verify_receipt_sha: str,
+    verify_receipt_path: Path | str | None,
+    require_on_disk: bool,
+) -> dict[str, Any]:
+    clean_id = str(verify_receipt_id or "").strip()
+    clean_sha_raw = str(verify_receipt_sha or "").strip()
+    has_explicit_ref = bool(
+        clean_id
+        or clean_sha_raw
+        or (verify_receipt_path is not None and str(verify_receipt_path).strip())
+    )
+    if not require_on_disk and not has_explicit_ref:
+        return {"ok": True, "verified_on_disk": False, "sha256": "", "relpath": "", "receipt_id": ""}
+
+    expected_sha: str | None = None
+    if clean_sha_raw:
+        expected_sha = _normalize_skill_sha256_hex(clean_sha_raw)
+        if expected_sha is None:
+            return {"ok": False, "reason": "malformed_verify_receipt_sha"}
+
+    id_as_sha = _normalize_skill_sha256_hex(clean_id) if clean_id else None
+    if id_as_sha is not None and expected_sha is None:
+        expected_sha = id_as_sha
+
+    if verify_receipt_path is not None and str(verify_receipt_path).strip():
+        raw_p = str(verify_receipt_path).strip()
+        if "\x00" in raw_p:
+            return {"ok": False, "reason": "invalid_verify_receipt_path"}
+        cand_p = Path(raw_p)
+        if not cand_p.is_absolute():
+            cand_p = root / cand_p
+        loaded = _read_confined_repo_bytes_spi(root, cand_p)
+        if loaded is None:
+            return {"ok": False, "reason": "verify_receipt_path_not_found_or_unsafe"}
+        raw_bytes, rel_posix = loaded
+        ok_rcpt, actual_sha, rid_hint = _validate_skill_verify_receipt_bytes(raw_bytes)
+        if not ok_rcpt:
+            return {"ok": False, "reason": "verify_receipt_not_passing"}
+        if expected_sha is not None and actual_sha != expected_sha:
+            return {"ok": False, "reason": "verify_receipt_sha256_mismatch"}
+        if clean_id and id_as_sha is None:
+            if clean_id not in (rel_posix, cand_p.name, cand_p.stem, rid_hint):
+                return {"ok": False, "reason": "verify_receipt_id_mismatch"}
+        return {
+            "ok": True,
+            "verified_on_disk": True,
+            "sha256": actual_sha,
+            "relpath": rel_posix,
+            "receipt_id": clean_id or rid_hint or cand_p.stem,
+        }
+
+    # Check if clean_id is itself a relative path inside root.
+    if clean_id and "/" in clean_id and "\x00" not in clean_id:
+        cand_rel = root / clean_id
+        loaded = _read_confined_repo_bytes_spi(root, cand_rel)
+        if loaded is not None:
+            raw_bytes, rel_posix = loaded
+            ok_rcpt, actual_sha, rid_hint = _validate_skill_verify_receipt_bytes(raw_bytes)
+            if ok_rcpt and (expected_sha is None or actual_sha == expected_sha):
+                return {
+                    "ok": True,
+                    "verified_on_disk": True,
+                    "sha256": actual_sha,
+                    "relpath": rel_posix,
+                    "receipt_id": clean_id,
+                }
+        return {"ok": False, "reason": "verify_receipt_id_path_invalid"}
+
+    epic_hint = str(obs_entry.get("epic_id") or "").strip()
+    src_uid = str(obs_entry.get("source_card_uid") or "").strip()
+    if not epic_hint and "/" in src_uid:
+        epic_hint = src_uid.split("/", 1)[0].strip()
+
+    for cand in _iter_skill_receipt_candidates(root, epic_hint=epic_hint):
+        loaded = _read_confined_repo_bytes_spi(root, cand)
+        if loaded is None:
+            continue
+        raw_bytes, rel_posix = loaded
+        ok_rcpt, actual_sha, rid_hint = _validate_skill_verify_receipt_bytes(raw_bytes)
+        if not ok_rcpt:
+            continue
+        if expected_sha is not None and actual_sha != expected_sha:
+            continue
+        if clean_id and id_as_sha is None:
+            if clean_id not in (rel_posix, cand.name, cand.stem, rid_hint, f"verify-{clean_id}"):
+                continue
+        return {
+            "ok": True,
+            "verified_on_disk": True,
+            "sha256": actual_sha,
+            "relpath": rel_posix,
+            "receipt_id": clean_id or rid_hint or cand.stem,
+        }
+
+    return {"ok": False, "reason": "missing_on_disk_verify_receipt"}
+
+
+def _validate_skill_bakeoff_bytes(raw_bytes: bytes) -> tuple[bool, str, str, float | None]:
+    """Return ``(ok, sha256_hex, bakeoff_id, parsed_delta)`` iff ``raw_bytes`` is a winning bake-off report."""
+    if not raw_bytes or len(raw_bytes) > _MAX_SKILL_RECEIPT_BYTES:
+        return (False, "", "", None)
+    sha_hex = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        obj = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return (False, sha_hex, "", None)
+    if not isinstance(obj, dict) or obj.get("valid") is False:
+        return (False, sha_hex, "", None)
+
+    bid = str(obj.get("bakeoff_id") or obj.get("bakeoff_report_id") or obj.get("report_id") or "").strip()
+    winner = str(obj.get("winner") or "").strip().lower()
+    if winner in ("none", "tie", "baseline"):
+        return (False, sha_hex, bid, None)
+    if obj.get("improved") is False or obj.get("bakeoff_improved") is False:
+        return (False, sha_hex, bid, None)
+
+    # 1. Full cns_bakeoff compare/run report JSON (stack_a vs stack_b).
+    if winner in ("stack_a", "stack_b") and isinstance(obj.get(winner), Mapping):
+        win_grade = obj[winner]
+        ver_block = win_grade.get("verify") if isinstance(win_grade.get("verify"), Mapping) else {}
+        if ver_block.get("passed") is True and not bool(win_grade.get("protected_rejected")):
+            raw_d = obj.get("bakeoff_delta", obj.get("delta"))
+            ok_d, clean_d = _is_bakeoff_improved(raw_d) if raw_d is not None else (True, None)
+            if raw_d is not None and not ok_d:
+                return (False, sha_hex, bid, None)
+            return (True, sha_hex, bid, clean_d)
+        return (False, sha_hex, bid, None)
+
+    # 2. Compact structured bake-off improvement receipt JSON.
+    raw_delta = obj.get("bakeoff_delta", obj.get("delta"))
+    ok_delta, clean_delta = _is_bakeoff_improved(raw_delta)
+    if ok_delta and (bid or winner or obj.get("improved") is True or obj.get("bakeoff_improved") is True):
+        return (True, sha_hex, bid, clean_delta)
+
+    return (False, sha_hex, bid, None)
+
+
+def _iter_skill_bakeoff_candidates(root: Path) -> list[Path]:
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for local_name in (".cns-local", ".eos-local"):
+        bdir = root / local_name / "bakeoffs"
+        if os.path.islink(str(bdir)) or bdir.is_symlink() or not bdir.is_dir():
+            continue
+        try:
+            items = sorted(bdir.iterdir())
+        except OSError:
+            continue
+        for child in items:
+            if os.path.islink(str(child)) or child.is_symlink() or not child.is_file():
+                continue
+            if child.suffix.lower() == ".json" and child not in seen:
+                seen.add(child)
+                out.append(child)
+    return out
+
+
+def _verify_on_disk_bakeoff_report(
+    root: Path,
+    *,
+    bakeoff_report_id: str,
+    bakeoff_report_sha: str,
+    bakeoff_report_path: Path | str | None,
+    require_on_disk: bool,
+) -> dict[str, Any]:
+    clean_id = str(bakeoff_report_id or "").strip()
+    clean_sha_raw = str(bakeoff_report_sha or "").strip()
+    has_explicit_ref = bool(
+        clean_id
+        or clean_sha_raw
+        or (bakeoff_report_path is not None and str(bakeoff_report_path).strip())
+    )
+    if not require_on_disk and not has_explicit_ref:
+        return {
+            "ok": True,
+            "verified_on_disk": False,
+            "sha256": "",
+            "relpath": "",
+            "report_id": "",
+            "report_delta": None,
+        }
+
+    expected_sha: str | None = None
+    if clean_sha_raw:
+        expected_sha = _normalize_skill_sha256_hex(clean_sha_raw)
+        if expected_sha is None:
+            return {"ok": False, "reason": "malformed_bakeoff_report_sha"}
+
+    id_as_sha = _normalize_skill_sha256_hex(clean_id) if clean_id else None
+    if id_as_sha is not None and expected_sha is None:
+        expected_sha = id_as_sha
+
+    if bakeoff_report_path is not None and str(bakeoff_report_path).strip():
+        raw_p = str(bakeoff_report_path).strip()
+        if "\x00" in raw_p:
+            return {"ok": False, "reason": "invalid_bakeoff_report_path"}
+        cand_p = Path(raw_p)
+        if not cand_p.is_absolute():
+            cand_p = root / cand_p
+        loaded = _read_confined_repo_bytes_spi(root, cand_p)
+        if loaded is None:
+            return {"ok": False, "reason": "bakeoff_report_path_not_found_or_unsafe"}
+        raw_bytes, rel_posix = loaded
+        ok_bo, actual_sha, bid_hint, rep_delta = _validate_skill_bakeoff_bytes(raw_bytes)
+        if not ok_bo:
+            return {"ok": False, "reason": "bakeoff_report_not_improving"}
+        if expected_sha is not None and actual_sha != expected_sha:
+            return {"ok": False, "reason": "bakeoff_report_sha256_mismatch"}
+        if clean_id and id_as_sha is None:
+            if clean_id not in (rel_posix, cand_p.name, cand_p.stem, bid_hint):
+                return {"ok": False, "reason": "bakeoff_report_id_mismatch"}
+        return {
+            "ok": True,
+            "verified_on_disk": True,
+            "sha256": actual_sha,
+            "relpath": rel_posix,
+            "report_id": clean_id or bid_hint or cand_p.stem,
+            "report_delta": rep_delta,
+        }
+
+    if clean_id and "/" in clean_id and "\x00" not in clean_id:
+        cand_rel = root / clean_id
+        loaded = _read_confined_repo_bytes_spi(root, cand_rel)
+        if loaded is not None:
+            raw_bytes, rel_posix = loaded
+            ok_bo, actual_sha, bid_hint, rep_delta = _validate_skill_bakeoff_bytes(raw_bytes)
+            if ok_bo and (expected_sha is None or actual_sha == expected_sha):
+                return {
+                    "ok": True,
+                    "verified_on_disk": True,
+                    "sha256": actual_sha,
+                    "relpath": rel_posix,
+                    "report_id": clean_id,
+                    "report_delta": rep_delta,
+                }
+        return {"ok": False, "reason": "bakeoff_report_id_path_invalid"}
+
+    for cand in _iter_skill_bakeoff_candidates(root):
+        loaded = _read_confined_repo_bytes_spi(root, cand)
+        if loaded is None:
+            continue
+        raw_bytes, rel_posix = loaded
+        ok_bo, actual_sha, bid_hint, rep_delta = _validate_skill_bakeoff_bytes(raw_bytes)
+        if not ok_bo:
+            continue
+        if expected_sha is not None and actual_sha != expected_sha:
+            continue
+        if clean_id and id_as_sha is None:
+            if clean_id not in (rel_posix, cand.name, cand.stem, bid_hint):
+                continue
+        return {
+            "ok": True,
+            "verified_on_disk": True,
+            "sha256": actual_sha,
+            "relpath": rel_posix,
+            "report_id": clean_id or bid_hint or cand.stem,
+            "report_delta": rep_delta,
+        }
+
+    return {"ok": False, "reason": "missing_on_disk_bakeoff_report"}
+
+
 def admit_skill(
     repo_root: Path | str,
     observation_id: str,
@@ -1528,7 +2020,11 @@ def admit_skill(
     local_only: bool = True,
     admitted_by: str = "",
     verify_receipt_id: str = "",
+    verify_receipt_sha: str = "",
+    verify_receipt_path: Path | str | None = None,
     bakeoff_report_id: str = "",
+    bakeoff_report_sha: str = "",
+    bakeoff_report_path: Path | str | None = None,
     max_entries: int = DEFAULT_MAX_ADMITTED_SKILLS,
     timestamp: str | None = None,
 ) -> dict[str, Any]:
@@ -1536,8 +2032,8 @@ def admit_skill(
 
     Enforces:
       - Live ``scan_skill_content()`` check (BiDi/traps & Layer-1/policy immutability)
-      - Verified ``epic.py verify`` receipt (``verify_receipt_ok=True``)
-      - Positive bake-off improvement proof (``bakeoff_delta > 0``)
+      - Verified on-disk ``epic.py verify`` receipt + SHA-256 verification
+      - Verified on-disk positive bake-off improvement report + SHA-256 verification
       - Canonical SHA-256 pinning
       - Human approval or explicit ``local_only=True`` via ``evaluate_admitted_skill_gate()``
     """
@@ -1584,8 +2080,42 @@ def admit_skill(
         content_sha256 = hashlib.sha256(norm_content.encode("utf-8")).hexdigest()
         sha256_pinned = bool(norm_content) and bool(_SHA256_HEX_RE.fullmatch(sha256_digest))
 
-        has_verify = isinstance(verify_receipt_ok, bool) and verify_receipt_ok
-        bakeoff_improved, clean_delta = _is_bakeoff_improved(bakeoff_delta)
+        require_on_disk = not bool(human_approved)
+        caller_verify_ok = isinstance(verify_receipt_ok, bool) and verify_receipt_ok
+        rcpt_verify = (
+            _verify_on_disk_skill_receipt(
+                root,
+                obs_entry=obs_entry,
+                verify_receipt_id=verify_receipt_id,
+                verify_receipt_sha=verify_receipt_sha,
+                verify_receipt_path=verify_receipt_path,
+                require_on_disk=require_on_disk,
+            )
+            if caller_verify_ok
+            else {"ok": False, "verified_on_disk": False, "sha256": "", "relpath": "", "receipt_id": ""}
+        )
+        has_verify = bool(caller_verify_ok and rcpt_verify.get("ok"))
+
+        caller_bakeoff_ok, clean_delta = _is_bakeoff_improved(bakeoff_delta)
+        bakeoff_verify = (
+            _verify_on_disk_bakeoff_report(
+                root,
+                bakeoff_report_id=bakeoff_report_id,
+                bakeoff_report_sha=bakeoff_report_sha,
+                bakeoff_report_path=bakeoff_report_path,
+                require_on_disk=require_on_disk,
+            )
+            if caller_bakeoff_ok
+            else {
+                "ok": False,
+                "verified_on_disk": False,
+                "sha256": "",
+                "relpath": "",
+                "report_id": "",
+                "report_delta": None,
+            }
+        )
+        bakeoff_improved = bool(caller_bakeoff_ok and bakeoff_verify.get("ok"))
         human_or_local = bool(human_approved) or bool(local_only)
 
         allowed, reason = evaluate_admitted_skill_gate(
@@ -1613,6 +2143,13 @@ def admit_skill(
         skill_id = f"SKL-{seq:04d}"
         now_iso = _sanitize_untrusted(timestamp).strip()[:40] if timestamp else _utc_iso()
 
+        resolved_rcpt_id = _sanitize_untrusted(
+            verify_receipt_id or str(rcpt_verify.get("receipt_id") or "")
+        ).strip()[:128]
+        resolved_bo_id = _sanitize_untrusted(
+            bakeoff_report_id or str(bakeoff_verify.get("report_id") or "")
+        ).strip()[:128]
+
         admitted_entry: dict[str, Any] = {
             "seq": seq,
             "skill_id": skill_id,
@@ -1625,10 +2162,14 @@ def admit_skill(
             "sha256": sha256_digest,
             "content_sha256": content_sha256,
             "has_verify_receipt": True,
-            "verify_receipt_id": _sanitize_untrusted(verify_receipt_id).strip()[:128],
+            "verify_receipt_id": resolved_rcpt_id,
+            "verify_receipt_sha256": str(rcpt_verify.get("sha256") or ""),
+            "verify_receipt_relpath": str(rcpt_verify.get("relpath") or ""),
             "bakeoff_delta": clean_delta,
             "bakeoff_improved": True,
-            "bakeoff_report_id": _sanitize_untrusted(bakeoff_report_id).strip()[:128],
+            "bakeoff_report_id": resolved_bo_id,
+            "bakeoff_report_sha256": str(bakeoff_verify.get("sha256") or ""),
+            "bakeoff_report_relpath": str(bakeoff_verify.get("relpath") or ""),
             "human_approved": bool(human_approved),
             "local_only": bool(local_only),
             "is_private": bool(_is_private_record(obs_entry)),
@@ -1856,6 +2397,41 @@ def verify_admitted_skills(
             has_verify = entry.get("has_verify_receipt") is True
             bakeoff_ok, _ = _is_bakeoff_improved(entry.get("bakeoff_delta"))
             human_or_local = bool(entry.get("human_approved")) or bool(entry.get("local_only"))
+
+            rec_rcpt_sha = str(entry.get("verify_receipt_sha256") or "").strip()
+            rec_rcpt_rel = str(entry.get("verify_receipt_relpath") or "").strip()
+            if rec_rcpt_sha or rec_rcpt_rel:
+                if not _SHA256_HEX_RE.fullmatch(rec_rcpt_sha) or not rec_rcpt_rel:
+                    reasons.append("verify_receipt_sha256_mismatch")
+                    has_verify = False
+                else:
+                    loaded_r = _read_confined_repo_bytes_spi(root, root / rec_rcpt_rel)
+                    if loaded_r is None:
+                        reasons.append("verify_receipt_missing_or_unsafe")
+                        has_verify = False
+                    else:
+                        ok_r, act_r_sha, _ = _validate_skill_verify_receipt_bytes(loaded_r[0])
+                        if not ok_r or act_r_sha != rec_rcpt_sha:
+                            reasons.append("verify_receipt_sha256_mismatch")
+                            has_verify = False
+
+            rec_bo_sha = str(entry.get("bakeoff_report_sha256") or "").strip()
+            rec_bo_rel = str(entry.get("bakeoff_report_relpath") or "").strip()
+            if rec_bo_sha or rec_bo_rel:
+                if not _SHA256_HEX_RE.fullmatch(rec_bo_sha) or not rec_bo_rel:
+                    reasons.append("bakeoff_report_sha256_mismatch")
+                    bakeoff_ok = False
+                else:
+                    loaded_b = _read_confined_repo_bytes_spi(root, root / rec_bo_rel)
+                    if loaded_b is None:
+                        reasons.append("bakeoff_report_missing_or_unsafe")
+                        bakeoff_ok = False
+                    else:
+                        ok_b, act_b_sha, _, _ = _validate_skill_bakeoff_bytes(loaded_b[0])
+                        if not ok_b or act_b_sha != rec_bo_sha:
+                            reasons.append("bakeoff_report_sha256_mismatch")
+                            bakeoff_ok = False
+
             gate_ok, gate_reason = evaluate_admitted_skill_gate(
                 has_verify_receipt=has_verify,
                 bakeoff_improved=bakeoff_ok,

@@ -64,15 +64,82 @@ VALID_FACT_TYPES: tuple[str, ...] = (
 PROVED_FACT_TYPES: frozenset[str] = frozenset({"PROVED", "LANDED"})
 SEMANTIC_NAMESPACES: frozenset[str] = frozenset({"symbol", "subgoal", "approach"})
 MAX_FACT_BYTES: int = 4096
+MAX_RECEIPT_VERIFY_BYTES: int = 4 * 1024 * 1024
 DEFAULT_RECALL_MAX_TOKENS: int = 4000
 DEFAULT_SEMANTIC_LEASE_TTL_S: int = 1800
 CORTEX_DIR_NAME: str = "cortex"
 CORTEX_REF_PREFIX: str = "refs/cns/cortex"
 
+EPISTEMIC_RANK: dict[str, int] = {
+    "claim": 0,
+    "agreement": 1,
+    "roundtrip": 2,
+    "kernel": 3,
+}
+
+RACE_ROLLUP_COMMIT_GATE_DECISIONS: tuple[str, ...] = (
+    "deny_unverified_fact",
+    "deny_vacuous_proof",
+    "deny_statement_sha_drift",
+    "deny_scope_or_envelope_violation",
+    "deny_stale_epoch",
+    "deny_rollup_merkle_or_tiebreak",
+    "deny_loser_branch_deletion",
+    "allow_commit_and_supersede",
+)
+
 _SCOPE_LATTICE = cns_storage.ScopeLattice()
 _RACE_MODE_RE = re.compile(r"^race:(\d+)$")
 _TOKEN_RE = re.compile(r"[a-z0-9_-]{2,}")
 _HEX_OID_RE = re.compile(r"^[0-9a-f]{40,64}$")
+_SHA256_PREFIXED_RE = re.compile(r"^(?:sha256:)?([0-9a-f]{64})$", re.IGNORECASE)
+_RECEIPT_STATUS_RE = re.compile(r"(?im)^status\s*:\s*([A-Za-z0-9_-]+)\s*$")
+_RECEIPT_EXIT_RE = re.compile(r"(?im)^exit\s+code\s*:\s*(-?\d+)\s*$")
+_RECEIPT_HOLDOUT_RE = re.compile(r"(?im)^holdout\s+gate\s*:\s*([A-Za-z0-9_-]+)\s*$")
+_RECEIPT_DURATION_RE = re.compile(r"(?im)^duration\s*\(s\)\s*:\s*([^\r\n]+)$")
+_RECEIPT_VACUOUS_RE = re.compile(r"(?im)^(?:vacuous|has\s+sorry)\s*:\s*(true|yes|1)\s*$")
+_RECEIPT_STMT_SHA_RE = re.compile(
+    r"(?im)^statement\s+sha-?256\s*:\s*(?:sha256:)?([0-9a-f]{64})\s*$"
+)
+
+
+def evaluate_race_rollup_commit_gate(
+    receipt_present: bool,
+    receipt_valid: bool,
+    no_vacuity_clean: bool,
+    statement_sha_matched: bool,
+    scope_and_envelope_valid: bool,
+    fencing_epoch_matched: bool,
+    merkle_rollup_and_tiebreak_valid: bool,
+    no_loser_branch_deletion: bool,
+) -> str:
+    """Pure 256-state (2^8 -> 8 outcomes) finite gate mirroring ``RaceRollUpCommitGateMatrix.lean`` (#110).
+
+    Positional boolean parameters match ``RaceRollUpCommitGateMatrix.lean`` 1:1:
+      1. ``receipt_present`` — non-empty ``verify_receipt_sha`` attached.
+      2. ``receipt_valid`` — on-disk/mirror receipt exists, hashes to ``verify_receipt_sha``, and passed.
+      3. ``no_vacuity_clean`` — zero vacuous/incomplete proof markers on fact or receipt.
+      4. ``statement_sha_matched`` — pinned ``statement_sha256`` / ``acceptance_sha256`` matches without drift.
+      5. ``scope_and_envelope_valid`` — ``PRIV-06`` ``ScopeLattice.leq`` and non-widening subtask envelope hold.
+      6. ``fencing_epoch_matched`` — winner's ``claim_epoch`` / ``pod_epoch`` matches active fencing state.
+      7. ``merkle_rollup_and_tiebreak_valid`` — Merkle-folded child receipt digest and deterministic tie-break hold.
+      8. ``no_loser_branch_deletion`` — superseded racing sibling branches/lemmas are retained non-destructively.
+    """
+    if not bool(receipt_present) or not bool(receipt_valid):
+        return "deny_unverified_fact"
+    if not bool(no_vacuity_clean):
+        return "deny_vacuous_proof"
+    if not bool(statement_sha_matched):
+        return "deny_statement_sha_drift"
+    if not bool(scope_and_envelope_valid):
+        return "deny_scope_or_envelope_violation"
+    if not bool(fencing_epoch_matched):
+        return "deny_stale_epoch"
+    if not bool(merkle_rollup_and_tiebreak_valid):
+        return "deny_rollup_merkle_or_tiebreak"
+    if not bool(no_loser_branch_deletion):
+        return "deny_loser_branch_deletion"
+    return "allow_commit_and_supersede"
 
 
 class CortexError(RuntimeError):
@@ -684,7 +751,7 @@ def _emit_superseded_wakeups(
     *,
     fact: Mapping[str, Any],
     superseded_leases: Sequence[Mapping[str, Any]],
-    post_board_message: bool = True,
+    post_board_message: bool = False,
 ) -> list[dict[str, Any]]:
     """Persist ``card_superseded`` wakeup records and notify racing sibling agents."""
     wakeups: list[dict[str, Any]] = []
@@ -737,6 +804,708 @@ def _emit_superseded_wakeups(
                 pass
         wakeups.append(wakeup)
     return wakeups
+
+
+def _normalize_sha256_hex(raw: Any) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    m = _SHA256_PREFIXED_RE.fullmatch(text)
+    return m.group(1).lower() if m else None
+
+
+def fold_rollup_merkle_sha256(child_receipt_shas: Sequence[str]) -> str:
+    """Deterministic Merkle-fold SHA-256 over child verification receipt digests."""
+    cleaned: list[str] = []
+    for item in child_receipt_shas:
+        norm = _normalize_sha256_hex(item)
+        if norm is None:
+            raise ValueError(f"Invalid child receipt SHA-256 in roll-up fold: {item!r}")
+        cleaned.append(norm)
+    joined = "\n".join(cleaned).encode("utf-8")
+    return hashlib.sha256(joined).hexdigest()
+
+
+def _receipt_cache_path(root: Path, scope_id: str, sha256_hex: str) -> Path:
+    norm_scope = _normalize_scope(scope_id)
+    return _cortex_dir(root) / "receipts" / _scope_hash(norm_scope) / f"{sha256_hex}.json"
+
+
+def _is_confined_nonsymlink_file(
+    root: Path,
+    candidate: Path,
+    *,
+    max_bytes: int = MAX_RECEIPT_VERIFY_BYTES,
+) -> Path | None:
+    try:
+        root_res = root.resolve()
+    except OSError:
+        return None
+    if candidate.is_symlink():
+        return None
+    try:
+        rel_check = candidate.relative_to(root)
+        cur = root
+        for part in rel_check.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+    except ValueError:
+        try:
+            cand_res_pre = candidate.resolve()
+            rel_res = cand_res_pre.relative_to(root_res)
+        except (OSError, ValueError):
+            return None
+        cur = root_res
+        for part in rel_res.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+    try:
+        cand_res = candidate.resolve()
+        if not cand_res.is_relative_to(root_res):
+            return None
+        if not cand_res.is_file():
+            return None
+        st = cand_res.stat()
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+        return cand_res
+    except OSError:
+        return None
+
+
+def _spi_read_confined_bytes(
+    root: Path,
+    candidate: Path,
+    *,
+    max_bytes: int = MAX_RECEIPT_VERIFY_BYTES,
+) -> bytes | None:
+    safe_path = _is_confined_nonsymlink_file(root, candidate, max_bytes=max_bytes)
+    if safe_path is None:
+        return None
+    try:
+        cs_mod, prov = cns_board._spi_provider(root)
+        ref = cns_board._spi_obj_ref(cs_mod, prov, root, safe_path)
+        blob = cs_mod.unwrap_readable(
+            prov.read_blob(ref, viewer=cs_mod.ViewerContext.local_cli())
+        ).as_bytes()
+        if len(blob) > max_bytes:
+            return None
+        return blob
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _parse_and_validate_receipt_bytes(
+    raw_bytes: bytes,
+    expected_hex64: str,
+) -> dict[str, Any]:
+    """Cryptographically verify receipt SHA-256 and parse passing receipt semantics."""
+    if not raw_bytes or len(raw_bytes) > MAX_RECEIPT_VERIFY_BYTES:
+        return {
+            "valid": False,
+            "reason": "receipt_empty_or_too_large",
+            "no_vacuity_clean": False,
+            "statement_sha256": None,
+        }
+    actual_hex = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_hex != expected_hex64:
+        return {
+            "valid": False,
+            "reason": "receipt_sha256_mismatch",
+            "actual_sha256": actual_hex,
+            "no_vacuity_clean": False,
+            "statement_sha256": None,
+        }
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return {
+            "valid": False,
+            "reason": "receipt_not_utf8",
+            "no_vacuity_clean": False,
+            "statement_sha256": None,
+        }
+
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            return {
+                "valid": False,
+                "reason": "invalid_receipt_json",
+                "no_vacuity_clean": False,
+                "statement_sha256": None,
+            }
+        if not isinstance(obj, dict):
+            return {
+                "valid": False,
+                "reason": "receipt_json_not_object",
+                "no_vacuity_clean": False,
+                "statement_sha256": None,
+            }
+        if obj.get("valid") is False:
+            return {
+                "valid": False,
+                "reason": "receipt_marked_invalid",
+                "no_vacuity_clean": False,
+                "statement_sha256": None,
+            }
+        st_str = str(obj.get("status") or "").strip().upper()
+        passed_flag = obj.get("passed") is True or obj.get("kernel_verified") is True
+        if st_str:
+            status_ok = st_str == "PASS"
+        else:
+            status_ok = bool(passed_flag)
+        has_receipt_marker = bool(
+            st_str
+            or "exit_code" in obj
+            or "kernel_verified" in obj
+            or str(obj.get("schema") or "").startswith("cns.")
+        )
+        raw_exit = obj.get("exit_code", 0 if passed_flag else None)
+        exit_ok = not isinstance(raw_exit, bool) and raw_exit == 0
+        holdout_ok = str(obj.get("holdout_gate") or "").strip().upper() != "FAIL"
+        vac_bad = bool(
+            obj.get("vacuous")
+            or obj.get("has_sorry")
+            or obj.get("unapproved_axioms")
+            or obj.get("scan_vacuity_passed") is False
+        )
+        stmt_sha = _normalize_sha256_hex(obj.get("statement_sha256"))
+        if not (has_receipt_marker and status_ok and exit_ok and holdout_ok):
+            return {
+                "valid": False,
+                "reason": "receipt_json_not_passing",
+                "no_vacuity_clean": not vac_bad,
+                "statement_sha256": stmt_sha,
+            }
+        return {
+            "valid": True,
+            "reason": "ok",
+            "sha256": expected_hex64,
+            "no_vacuity_clean": not vac_bad,
+            "statement_sha256": stmt_sha,
+        }
+
+    # Constitutional SwarmCNS / EOS Verification Receipt log format (headers before STDOUT).
+    header_text = text.split("\n--- STDOUT ---\n", 1)[0]
+    has_banner = stripped.startswith("EOS Verification Receipt") or stripped.startswith(
+        "SwarmCNS Verification Receipt"
+    )
+    status_m = _RECEIPT_STATUS_RE.search(header_text)
+    exit_m = _RECEIPT_EXIT_RE.search(header_text)
+    if not (status_m and exit_m and (has_banner or "Card:" in header_text or "Command:" in header_text)):
+        return {
+            "valid": False,
+            "reason": "unrecognized_receipt_format",
+            "no_vacuity_clean": False,
+            "statement_sha256": None,
+        }
+    status_val = status_m.group(1).strip().upper()
+    try:
+        exit_val = int(exit_m.group(1))
+    except ValueError:
+        exit_val = -1
+    holdout_m = _RECEIPT_HOLDOUT_RE.search(header_text)
+    holdout_val = holdout_m.group(1).strip().upper() if holdout_m else "NONE"
+    dur_m = _RECEIPT_DURATION_RE.search(header_text)
+    dur_ok = True
+    if dur_m:
+        try:
+            dval = float(dur_m.group(1).strip())
+            import math as _math
+
+            dur_ok = _math.isfinite(dval) and dval >= 0.0
+        except ValueError:
+            dur_ok = False
+    vac_bad = bool(_RECEIPT_VACUOUS_RE.search(header_text))
+    stmt_m = _RECEIPT_STMT_SHA_RE.search(header_text)
+    stmt_sha = stmt_m.group(1).lower() if stmt_m else None
+    if status_val != "PASS" or exit_val != 0 or holdout_val == "FAIL" or not dur_ok:
+        return {
+            "valid": False,
+            "reason": "receipt_status_not_pass",
+            "no_vacuity_clean": not vac_bad,
+            "statement_sha256": stmt_sha,
+        }
+    return {
+        "valid": True,
+        "reason": "ok",
+        "sha256": expected_hex64,
+        "no_vacuity_clean": not vac_bad,
+        "statement_sha256": stmt_sha,
+    }
+
+
+def _path_is_private_evidence(root: Path, candidate: Path) -> bool:
+    try:
+        rel = candidate.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return True
+    parts = rel.split("/")
+    if parts and parts[0] in (".cns-local", ".eos-local"):
+        if len(parts) >= 2 and parts[1] in ("private", "streams"):
+            return True
+    if "/private/" in f"/{rel}/":
+        return True
+    return False
+
+
+def _iter_candidate_receipt_files(root: Path) -> list[Path]:
+    out: list[Path] = []
+    seen: set[Path] = set()
+
+    def _collect_dir(d: Path) -> None:
+        if d.is_symlink() or not d.is_dir():
+            return
+        try:
+            entries = sorted(d.iterdir())
+        except OSError:
+            return
+        for child in entries:
+            if child.is_symlink() or not child.is_file():
+                continue
+            if child.suffix.lower() in (".log", ".json", ".receipt", ".txt"):
+                if child not in seen:
+                    seen.add(child)
+                    out.append(child)
+
+    for rel_dir in (
+        "_cns/evidence",
+        "_eos/evidence",
+        ".cns-local/receipts",
+        ".eos-local/receipts",
+        ".cns-local/evidence",
+        ".eos-local/evidence",
+    ):
+        _collect_dir(root / rel_dir)
+
+    specs_dir = root / "specs"
+    if specs_dir.is_dir() and not specs_dir.is_symlink():
+        try:
+            lvl1 = sorted(specs_dir.iterdir())
+        except OSError:
+            lvl1 = []
+        for d1 in lvl1:
+            if d1.is_symlink() or not d1.is_dir():
+                continue
+            _collect_dir(d1 / "evidence")
+            _collect_dir(d1 / "_cns" / "evidence")
+            _collect_dir(d1 / "_eos" / "evidence")
+            try:
+                lvl2 = sorted(d1.iterdir())
+            except OSError:
+                lvl2 = []
+            for d2 in lvl2:
+                if d2.is_symlink() or not d2.is_dir():
+                    continue
+                _collect_dir(d2 / "evidence")
+                _collect_dir(d2 / "_cns" / "evidence")
+
+    for local_name in (".cns-local", ".eos-local"):
+        for sub in ("streams", "private"):
+            sroot = root / local_name / sub
+            if not sroot.is_dir() or sroot.is_symlink():
+                continue
+            try:
+                schildren = sorted(sroot.iterdir())
+            except OSError:
+                schildren = []
+            for sc in schildren:
+                if sc.is_symlink() or not sc.is_dir():
+                    continue
+                _collect_dir(sc / "evidence")
+                try:
+                    grandchildren = sorted(sc.iterdir())
+                except OSError:
+                    grandchildren = []
+                for gc in grandchildren:
+                    if not gc.is_symlink() and gc.is_dir():
+                        _collect_dir(gc / "evidence")
+    return out
+
+
+def cache_verified_cortex_receipt_bytes(
+    repo_root: Path | str,
+    raw_bytes: bytes,
+    verify_receipt_sha: str,
+    *,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+) -> dict[str, Any]:
+    """Validate receipt bytes against ``verify_receipt_sha`` and persist to scope-partitioned cache."""
+    root = _resolve_root(repo_root)
+    norm_scope = _normalize_scope(scope_id)
+    expected_hex = _normalize_sha256_hex(verify_receipt_sha)
+    if expected_hex is None:
+        return {"valid": False, "reason": "malformed_sha256"}
+    parsed = _parse_and_validate_receipt_bytes(raw_bytes, expected_hex)
+    if not parsed.get("valid"):
+        return parsed
+    cache_path = _receipt_cache_path(root, norm_scope, expected_hex)
+    doc = {
+        "version": 1,
+        "scope_id": norm_scope,
+        "sha256": expected_hex,
+        "raw_text": raw_bytes.decode("utf-8"),
+        "cached_at": _utc_now_iso(),
+    }
+    write_kwargs: dict[str, Any] = {"scope_id": norm_scope, "indent": 2}
+    if norm_scope != cns_storage.SCOPE_PUBLIC:
+        write_kwargs["mode"] = 0o600
+    cns_board._spi_write_json(root, cache_path, doc, **write_kwargs)
+    return {
+        **parsed,
+        "present": True,
+        "normalized_sha": f"sha256:{expected_hex}",
+        "sha256_hex": expected_hex,
+        "scope_id": norm_scope,
+    }
+
+
+def _read_cached_receipt_bytes(
+    root: Path,
+    target_scope: str,
+    expected_hex: str,
+    *,
+    viewer: cns_storage.ViewerContext,
+) -> bytes | None:
+    receipts_root = _cortex_dir(root) / "receipts"
+    candidate_scopes = [target_scope]
+    if target_scope != cns_storage.SCOPE_PUBLIC:
+        candidate_scopes.append(cns_storage.SCOPE_PUBLIC)
+    if target_scope == cns_storage.SCOPE_LOCAL_PRIVATE:
+        candidate_scopes.append(cns_storage.SCOPE_REPO_PRIVATE)
+
+    seen_hashes: set[str] = set()
+    for cand_scope in candidate_scopes:
+        if not viewer.can_see(cand_scope):
+            continue
+        if cand_scope != target_scope and not _SCOPE_LATTICE.leq(cand_scope, target_scope):
+            continue
+        sh = _scope_hash(cand_scope)
+        if sh in seen_hashes:
+            continue
+        seen_hashes.add(sh)
+        cpath = receipts_root / sh / f"{expected_hex}.json"
+        if _is_confined_nonsymlink_file(root, cpath) is None:
+            continue
+        raw = cns_board._spi_read_text(root, cpath, max_bytes=MAX_RECEIPT_VERIFY_BYTES + 4096)
+        if not raw:
+            continue
+        try:
+            doc = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        doc_scope = _normalize_scope(doc.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+        if not _scope_visible_to_viewer(doc_scope, viewer, target_scope=target_scope):
+            continue
+        raw_text = doc.get("raw_text")
+        if not isinstance(raw_text, str):
+            continue
+        raw_bytes = raw_text.encode("utf-8")
+        if _parse_and_validate_receipt_bytes(raw_bytes, expected_hex).get("valid"):
+            return raw_bytes
+    return None
+
+
+def verify_cortex_receipt(
+    repo_root: Path | str,
+    verify_receipt_sha: str,
+    *,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+    receipt_path: Path | str | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> dict[str, Any]:
+    """Verify an on-disk or mirror-cached receipt against ``verify_receipt_sha`` under ``PRIV-06``."""
+    root = _resolve_root(repo_root)
+    norm_scope = _normalize_scope(scope_id)
+    eff_viewer = _effective_viewer(viewer)
+    clean_sha = str(verify_receipt_sha or "").strip()
+
+    if not clean_sha and receipt_path is None:
+        return {
+            "present": False,
+            "valid": False,
+            "reason": "missing_verify_receipt_sha",
+            "no_vacuity_clean": True,
+            "statement_sha256": None,
+            "normalized_sha": "",
+        }
+
+    expected_hex = _normalize_sha256_hex(clean_sha) if clean_sha else None
+    if clean_sha and expected_hex is None:
+        return {
+            "present": True,
+            "valid": False,
+            "reason": "malformed_verify_receipt_sha",
+            "no_vacuity_clean": False,
+            "statement_sha256": None,
+            "normalized_sha": "",
+        }
+
+    # 1. Explicit receipt_path (fail-closed if supplied and invalid/escaped/mismatched).
+    if receipt_path is not None and str(receipt_path).strip():
+        raw_rp = str(receipt_path).strip()
+        if "\x00" in raw_rp:
+            return {
+                "present": True,
+                "valid": False,
+                "reason": "invalid_receipt_path",
+                "no_vacuity_clean": False,
+                "statement_sha256": None,
+                "normalized_sha": "",
+            }
+        rp = Path(raw_rp)
+        if not rp.is_absolute():
+            rp = root / rp
+        if _path_is_private_evidence(root, rp) and norm_scope != cns_storage.SCOPE_LOCAL_PRIVATE:
+            return {
+                "present": True,
+                "valid": False,
+                "reason": "private_receipt_scope_violation",
+                "no_vacuity_clean": False,
+                "statement_sha256": None,
+                "normalized_sha": "",
+            }
+        raw_bytes = _spi_read_confined_bytes(root, rp)
+        if raw_bytes is None:
+            return {
+                "present": True,
+                "valid": False,
+                "reason": "receipt_path_not_found_or_unsafe",
+                "no_vacuity_clean": False,
+                "statement_sha256": None,
+                "normalized_sha": "",
+            }
+        eff_hex = expected_hex or hashlib.sha256(raw_bytes).hexdigest()
+        parsed = _parse_and_validate_receipt_bytes(raw_bytes, eff_hex)
+        if not parsed.get("valid"):
+            return {
+                **parsed,
+                "present": True,
+                "normalized_sha": "",
+            }
+        return cache_verified_cortex_receipt_bytes(
+            root,
+            raw_bytes,
+            eff_hex,
+            scope_id=norm_scope,
+        )
+
+    assert expected_hex is not None
+    # 2. Scope-visible Cortex receipt cache (local or synced from mirror).
+    cached_bytes = _read_cached_receipt_bytes(
+        root,
+        norm_scope,
+        expected_hex,
+        viewer=eff_viewer,
+    )
+    if cached_bytes is not None:
+        parsed = _parse_and_validate_receipt_bytes(cached_bytes, expected_hex)
+        if parsed.get("valid"):
+            return {
+                **parsed,
+                "present": True,
+                "normalized_sha": f"sha256:{expected_hex}",
+                "sha256_hex": expected_hex,
+                "scope_id": norm_scope,
+            }
+
+    # 3. Repo-confined evidence directories matching expected_hex.
+    for cand in _iter_candidate_receipt_files(root):
+        if _path_is_private_evidence(root, cand) and norm_scope != cns_storage.SCOPE_LOCAL_PRIVATE:
+            continue
+        raw_bytes = _spi_read_confined_bytes(root, cand)
+        if raw_bytes is None:
+            continue
+        if hashlib.sha256(raw_bytes).hexdigest() != expected_hex:
+            continue
+        parsed = _parse_and_validate_receipt_bytes(raw_bytes, expected_hex)
+        if parsed.get("valid"):
+            return cache_verified_cortex_receipt_bytes(
+                root,
+                raw_bytes,
+                expected_hex,
+                scope_id=norm_scope,
+            )
+
+    return {
+        "present": True,
+        "valid": False,
+        "reason": "receipt_not_found_on_disk_or_mirror",
+        "no_vacuity_clean": False,
+        "statement_sha256": None,
+        "normalized_sha": "",
+    }
+
+
+def read_verified_cortex_receipt_bytes(
+    repo_root: Path | str,
+    verify_receipt_sha: str,
+    *,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> bytes | None:
+    """Return verified raw receipt bytes iff present, hash-matched, passing, and scope-exportable."""
+    root = _resolve_root(repo_root)
+    norm_scope = _normalize_scope(scope_id)
+    if norm_scope == cns_storage.SCOPE_LOCAL_PRIVATE:
+        return None
+    eff_viewer = _effective_viewer(viewer)
+    if not eff_viewer.can_see(norm_scope):
+        return None
+    expected_hex = _normalize_sha256_hex(verify_receipt_sha)
+    if expected_hex is None:
+        return None
+    ver = verify_cortex_receipt(
+        root,
+        expected_hex,
+        scope_id=norm_scope,
+        viewer=eff_viewer,
+    )
+    if not ver.get("valid"):
+        return None
+    return _read_cached_receipt_bytes(root, norm_scope, expected_hex, viewer=eff_viewer)
+
+
+def _evaluate_rollup_gate_for_fact_unlocked(
+    root: Path,
+    *,
+    target_key: str,
+    scope_id: str,
+    winner_holder: str | None,
+    winner_approach: str | None,
+    norm_payload: Mapping[str, Any],
+    receipt_check: Mapping[str, Any],
+    now_epoch: int,
+) -> str:
+    """Compute all 8 boolean inputs and evaluate ``evaluate_race_rollup_commit_gate`` (#110)."""
+    receipt_present = bool(receipt_check.get("present"))
+    receipt_valid = bool(receipt_check.get("valid"))
+
+    payload_vacuous = bool(
+        norm_payload.get("vacuous")
+        or norm_payload.get("has_sorry")
+        or norm_payload.get("axiom_violation")
+        or norm_payload.get("scan_vacuity_passed") is False
+    )
+    no_vacuity_clean = (not payload_vacuous) and bool(receipt_check.get("no_vacuity_clean", True))
+
+    doc = _load_leases_doc_unlocked(root)
+    leases: dict[str, dict[str, Any]] = doc["leases"]
+    norm_target = cns_path_trie.parse_lease_key(target_key)
+    trie = cns_path_trie.PathRadixTrie()
+    for lkey, rec in leases.items():
+        if str(rec.get("status") or "active") != "active":
+            continue
+        exp = int(rec.get("expires_at_epoch") or 0)
+        if exp > 0 and exp <= now_epoch:
+            continue
+        parent_key = str(rec.get("parent_target_key") or "")
+        trie.insert(lkey, owner=str(rec.get("holder") or ""), meta={"record_key": lkey})
+        if parent_key:
+            trie.insert(parent_key, owner=str(rec.get("holder") or ""), meta={"record_key": lkey})
+
+    hits = trie.overlaps(norm_target)
+    matched_keys = {str(h.entry.meta.get("record_key") or "") for h in hits}
+    matched_keys.discard("")
+
+    expected_stmt_shas: set[str] = set()
+    raw_exp_stmt = norm_payload.get("expected_statement_sha256")
+    if raw_exp_stmt is not None and str(raw_exp_stmt).strip():
+        norm_exp = _normalize_sha256_hex(raw_exp_stmt)
+        expected_stmt_shas.add(norm_exp or "__invalid_expected_stmt_sha__")
+
+    scope_and_envelope_valid = norm_payload.get("envelope_valid", True) is not False
+    fencing_epoch_matched = norm_payload.get("fencing_epoch_matched", True) is not False
+    claimed_epoch_raw = norm_payload.get("claim_epoch")
+    winner_lease_rec: dict[str, Any] | None = None
+
+    for rkey in sorted(matched_keys):
+        rec = leases.get(rkey)
+        if not isinstance(rec, dict) or str(rec.get("status") or "") != "active":
+            continue
+        rec_scope = _normalize_scope(rec.get("scope_id"), default=cns_storage.SCOPE_PUBLIC)
+        rec_holder = str(rec.get("holder") or "")
+        rec_approach = str(rec.get("approach") or "")
+        is_winner = (
+            bool(winner_holder)
+            and rec_holder == winner_holder
+            and (not winner_approach or rec_approach == winner_approach)
+        )
+        if is_winner:
+            winner_lease_rec = rec
+            if rec_scope != scope_id and not _SCOPE_LATTICE.leq(scope_id, rec_scope):
+                scope_and_envelope_valid = False
+        lease_stmt = str(rec.get("expected_statement_sha256") or "").strip()
+        if lease_stmt and (rec_scope == scope_id or _SCOPE_LATTICE.leq(scope_id, rec_scope)):
+            norm_ls = _normalize_sha256_hex(lease_stmt)
+            expected_stmt_shas.add(norm_ls or "__invalid_lease_stmt_sha__")
+
+    if claimed_epoch_raw is not None:
+        if isinstance(claimed_epoch_raw, bool):
+            fencing_epoch_matched = False
+        else:
+            try:
+                claimed_ep = int(claimed_epoch_raw)
+            except (TypeError, ValueError):
+                fencing_epoch_matched = False
+            else:
+                if claimed_ep < 1:
+                    fencing_epoch_matched = False
+                elif winner_lease_rec is not None and int(winner_lease_rec.get("claim_epoch") or 0) != claimed_ep:
+                    fencing_epoch_matched = False
+
+    statement_sha_matched = norm_payload.get("statement_sha_matched", True) is not False
+    if expected_stmt_shas:
+        if len(expected_stmt_shas) > 1 or any(s.startswith("__invalid") for s in expected_stmt_shas):
+            statement_sha_matched = False
+        else:
+            pinned_stmt = next(iter(expected_stmt_shas))
+            actual_stmt = _normalize_sha256_hex(
+                norm_payload.get("statement_sha256") or receipt_check.get("statement_sha256")
+            )
+            if actual_stmt != pinned_stmt:
+                statement_sha_matched = False
+
+    merkle_rollup_and_tiebreak_valid = (
+        norm_payload.get("tiebreak_valid", True) is not False
+        and norm_payload.get("merkle_rollup_valid", True) is not False
+    )
+    raw_merkle = norm_payload.get("merkle_rollup_sha256")
+    raw_children = norm_payload.get("child_receipt_shas")
+    if raw_merkle is not None or raw_children is not None:
+        norm_merkle = _normalize_sha256_hex(raw_merkle)
+        if norm_merkle is None or not isinstance(raw_children, (list, tuple)) or not raw_children:
+            merkle_rollup_and_tiebreak_valid = False
+        else:
+            try:
+                folded = fold_rollup_merkle_sha256([str(x) for x in raw_children])
+                if folded != norm_merkle:
+                    merkle_rollup_and_tiebreak_valid = False
+            except ValueError:
+                merkle_rollup_and_tiebreak_valid = False
+
+    no_loser_branch_deletion = not bool(
+        norm_payload.get("delete_loser_branches", False)
+        or norm_payload.get("request_delete_loser_branches", False)
+    )
+
+    return evaluate_race_rollup_commit_gate(
+        receipt_present,
+        receipt_valid,
+        no_vacuity_clean,
+        statement_sha_matched,
+        scope_and_envelope_valid,
+        fencing_epoch_matched,
+        merkle_rollup_and_tiebreak_valid,
+        no_loser_branch_deletion,
+    )
 
 
 def _supersede_racing_siblings_unlocked(
@@ -814,13 +1583,14 @@ def publish_fact(
     scope_id: str = cns_storage.SCOPE_PUBLIC,
     approach_hash: str = "",
     verify_receipt_sha: str = "",
+    receipt_path: Path | str | None = None,
     author: str = "",
     holder: str | None = None,
     winner_approach: str | None = None,
     viewer: cns_storage.ViewerContext | None = None,
     use_sqlite: bool = False,
     export_ref: bool = False,
-    post_board_message: bool = True,
+    post_board_message: bool = False,
 ) -> dict[str, Any]:
     """Publish a compact verified fact to the Shared Cortex Blackboard."""
     clean_type = str(fact_type or "").strip().upper()
@@ -843,7 +1613,33 @@ def publish_fact(
     if holder and "holder" not in norm_payload:
         norm_payload["holder"] = str(holder)
 
+    clean_receipt_sha = str(verify_receipt_sha or "").strip()
+    eff_receipt_path = receipt_path
+    if eff_receipt_path is None:
+        raw_p_rcpt = norm_payload.get("verify_receipt_path") or norm_payload.get("receipt_path")
+        if isinstance(raw_p_rcpt, str) and raw_p_rcpt.strip():
+            eff_receipt_path = raw_p_rcpt.strip()
+
+    receipt_check: dict[str, Any] = {
+        "present": bool(clean_receipt_sha or eff_receipt_path),
+        "valid": False,
+        "no_vacuity_clean": True,
+        "statement_sha256": None,
+        "normalized_sha": "",
+    }
+    if clean_type in PROVED_FACT_TYPES or clean_receipt_sha or eff_receipt_path is not None:
+        receipt_check = verify_cortex_receipt(
+            root,
+            clean_receipt_sha,
+            scope_id=norm_scope,
+            receipt_path=eff_receipt_path,
+            viewer=eff_viewer,
+        )
+        if not clean_receipt_sha and receipt_check.get("valid") and receipt_check.get("normalized_sha"):
+            clean_receipt_sha = str(receipt_check["normalized_sha"])
+
     superseded_leases: list[dict[str, Any]] = []
+    rollup_gate_decision: str | None = None
     with cns_board._flock_path(_cortex_lock_path(root)):
         seq = _next_fact_seq_unlocked(root, scope_id=norm_scope)
         fact_id = _build_fact_id(seq, clean_type, clean_target, scope_id=norm_scope)
@@ -855,7 +1651,7 @@ def publish_fact(
             "approach_hash": str(approach_hash or "").strip(),
             "scope_id": norm_scope,
             "author": str(author or holder or "").strip(),
-            "verify_receipt_sha": str(verify_receipt_sha or "").strip(),
+            "verify_receipt_sha": clean_receipt_sha,
             "payload": norm_payload,
             "created_at": _utc_now_iso(),
         }
@@ -872,15 +1668,28 @@ def publish_fact(
             scope_id=norm_scope,
         )
         if clean_type in PROVED_FACT_TYPES:
-            superseded_leases = _supersede_racing_siblings_unlocked(
+            now_ep = _now_epoch()
+            winner_id = str(holder or author or "").strip() or None
+            rollup_gate_decision = _evaluate_rollup_gate_for_fact_unlocked(
                 root,
                 target_key=clean_target,
                 scope_id=norm_scope,
-                winner_holder=str(holder or author or "").strip() or None,
+                winner_holder=winner_id,
                 winner_approach=winner_approach,
-                fact_id=fact_id,
-                now_epoch=_now_epoch(),
+                norm_payload=norm_payload,
+                receipt_check=receipt_check,
+                now_epoch=now_ep,
             )
+            if rollup_gate_decision == "allow_commit_and_supersede":
+                superseded_leases = _supersede_racing_siblings_unlocked(
+                    root,
+                    target_key=clean_target,
+                    scope_id=norm_scope,
+                    winner_holder=winner_id,
+                    winner_approach=winner_approach,
+                    fact_id=fact_id,
+                    now_epoch=now_ep,
+                )
 
     _sync_fact_to_sqlite(root, fact, use_sqlite=use_sqlite)
     for sle in superseded_leases:
@@ -903,6 +1712,8 @@ def publish_fact(
         "ok": True,
         "fact": fact,
         "fact_bytes": len(encoded),
+        "receipt_verified": bool(receipt_check.get("valid")),
+        "rollup_gate_decision": rollup_gate_decision,
         "superseded_leases": superseded_leases,
         "superseded_wakeups": wakeups,
         "git_ref": ref_info,
@@ -975,15 +1786,75 @@ def list_cortex_facts(
     }
 
 
+def _parse_epistemic_rank_value(raw: Any) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid epistemic rank {raw!r}; expected 0..3 or mark name")
+    if isinstance(raw, int):
+        if 0 <= raw <= 3:
+            return raw
+        raise ValueError(f"Invalid integer epistemic rank {raw!r}; expected 0..3")
+    clean = str(raw or "").strip().lower()
+    if clean in EPISTEMIC_RANK:
+        return EPISTEMIC_RANK[clean]
+    if clean in ("0", "1", "2", "3"):
+        return int(clean)
+    raise ValueError(
+        f"Invalid epistemic rank {raw!r}; expected one of {', '.join(EPISTEMIC_RANK)} or 0..3"
+    )
+
+
+def _infer_dead_end_original_rank_and_parity(
+    root: Path,
+    fact: Mapping[str, Any],
+    *,
+    scope_id: str,
+    viewer: cns_storage.ViewerContext,
+) -> tuple[int, bool]:
+    """Return ``(original_rank, original_requires_verified_receipt)`` failing closed high."""
+    rank = 0
+    payload = fact.get("payload") if isinstance(fact.get("payload"), Mapping) else {}
+    for src in (fact, payload):
+        for key in ("epistemic_rank", "rank", "epistemic_mark"):
+            val = src.get(key)
+            if val is None or (isinstance(val, str) and not val.strip()):
+                continue
+            try:
+                rank = max(rank, _parse_epistemic_rank_value(val))
+            except ValueError:
+                rank = 3
+    raw_sha = str(fact.get("verify_receipt_sha") or "").strip()
+    raw_path = payload.get("verify_receipt_path") or payload.get("receipt_path")
+    has_receipt_claim = bool(raw_sha or (isinstance(raw_path, str) and raw_path.strip()))
+    if has_receipt_claim:
+        ver = verify_cortex_receipt(
+            root,
+            raw_sha,
+            scope_id=scope_id,
+            receipt_path=raw_path if isinstance(raw_path, str) else None,
+            viewer=viewer,
+        )
+        if ver.get("valid"):
+            rank = max(rank, 3)
+        else:
+            rank = max(rank, 3)
+    requires_receipt = bool(has_receipt_claim or rank >= 2)
+    return rank, requires_receipt
+
+
 def invalidate_dead_end(
     repo_root: Path | str,
     fact_id: str,
     *,
     actor: str,
     reason: str,
+    overturn_rank: int | str | None = None,
+    verify_receipt_sha: str = "",
+    verify_receipt_path: Path | str | None = None,
+    roundtrip_receipt: Mapping[str, Any] | Path | str | None = None,
+    independent_models: Sequence[str] | None = None,
     viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
-    """Non-destructively invalidate a ``DEAD_END`` fact (append-only tombstone)."""
+    """Non-destructively invalidate a ``DEAD_END`` fact enforcing ``rank(overturn) >= rank(original)`` and receipt parity."""
     clean_fid = str(fact_id or "").strip()
     clean_actor = str(actor or "").strip()
     clean_reason = str(reason or "").strip()
@@ -1019,11 +1890,117 @@ def invalidate_dead_end(
             f"Fact {clean_fid!r} has type {found.get('fact_type')!r}; only DEAD_END facts can be invalidated"
         )
 
+    original_rank, original_requires_receipt = _infer_dead_end_original_rank_and_parity(
+        root,
+        found,
+        scope_id=found_scope,
+        viewer=eff_viewer,
+    )
+
+    proven_rank = 0
+    overturn_receipt_verified = False
+    resolved_receipt_sha = ""
+
+    distinct_models = {
+        str(m or "").strip().lower()
+        for m in (independent_models or ())
+        if str(m or "").strip()
+    }
+    if len(distinct_models) >= 2:
+        proven_rank = max(proven_rank, 1)
+
+    if roundtrip_receipt is not None:
+        rt_target: Mapping[str, Any] | Path | str = roundtrip_receipt
+        if isinstance(roundtrip_receipt, (Path, str)) and not str(roundtrip_receipt).lstrip().startswith("{"):
+            rt_cand = Path(roundtrip_receipt)
+            if not rt_cand.is_absolute():
+                rt_cand = root / rt_cand
+            if _path_is_private_evidence(root, rt_cand) and found_scope != cns_storage.SCOPE_LOCAL_PRIVATE:
+                raise CortexPermissionError(
+                    "Refusing private roundtrip receipt for non-local_private DEAD_END overturn"
+                )
+            rt_bytes = _spi_read_confined_bytes(root, rt_cand)
+            if rt_bytes is None:
+                raise CortexError("Roundtrip receipt path not found or unsafe for DEAD_END overturn")
+            rt_sha_hex = hashlib.sha256(rt_bytes).hexdigest()
+            rt_target = rt_bytes.decode("utf-8", errors="replace")
+        else:
+            rt_encoded = (
+                json.dumps(roundtrip_receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                if isinstance(roundtrip_receipt, Mapping)
+                else str(roundtrip_receipt).encode("utf-8")
+            )
+            rt_sha_hex = hashlib.sha256(rt_encoded).hexdigest()
+
+        try:
+            if __package__:
+                from . import cns_frontier
+            else:  # pragma: no cover
+                import cns_frontier  # type: ignore[no-redef]
+            rt_val = cns_frontier.parse_roundtrip_receipt(rt_target)
+        except Exception as exc:  # noqa: BLE001
+            raise CortexError(f"Failed to validate roundtrip receipt: {exc}") from exc
+        if not rt_val.get("valid") or rt_val.get("epistemic_mark") != "roundtrip":
+            raise CortexError(
+                f"Invalid or unverified roundtrip receipt on DEAD_END overturn: {rt_val.get('reasons')}"
+            )
+        proven_rank = max(proven_rank, 2)
+        overturn_receipt_verified = True
+        resolved_receipt_sha = f"sha256:{rt_sha_hex}"
+
+    clean_overturn_sha = str(verify_receipt_sha or "").strip()
+    if clean_overturn_sha or verify_receipt_path is not None:
+        rcpt_check = verify_cortex_receipt(
+            root,
+            clean_overturn_sha,
+            scope_id=found_scope,
+            receipt_path=verify_receipt_path,
+            viewer=eff_viewer,
+        )
+        if not rcpt_check.get("valid"):
+            raise CortexError(
+                f"Unverified or invalid receipt on DEAD_END overturn ({clean_fid}): {rcpt_check.get('reason')}"
+            )
+        proven_rank = max(proven_rank, 3)
+        overturn_receipt_verified = True
+        resolved_receipt_sha = str(rcpt_check.get("normalized_sha") or "")
+
+    if overturn_rank is not None:
+        req_rank = _parse_epistemic_rank_value(overturn_rank)
+        if req_rank >= 2 and proven_rank < req_rank:
+            raise CortexError(
+                f"Unverified DEAD_END overturn on {clean_fid!r}: requested rank {req_rank} "
+                f"exceeds verified evidence rank {proven_rank}"
+            )
+        if req_rank == 1 and proven_rank < 1:
+            raise CortexError(
+                f"Unverified DEAD_END overturn on {clean_fid!r}: agreement rank (1) requires "
+                "at least 2 independent models or a verified receipt"
+            )
+        eff_overturn_rank = req_rank
+    else:
+        eff_overturn_rank = proven_rank
+
+    if eff_overturn_rank < original_rank:
+        raise CortexError(
+            f"Refusing lower-rank DEAD_END overturn on {clean_fid!r}: "
+            f"rank(overturn)={eff_overturn_rank} < rank(original)={original_rank}"
+        )
+    if original_requires_receipt and not overturn_receipt_verified:
+        raise CortexError(
+            f"Refusing unverified DEAD_END overturn on {clean_fid!r}: "
+            "original DEAD_END requires verified on-disk receipt parity"
+        )
+
     tombstone = {
         "fact_id": clean_fid,
         "scope_id": found_scope,
         "actor": clean_actor,
         "reason": clean_reason,
+        "original_rank": original_rank,
+        "overturn_rank": eff_overturn_rank,
+        "verify_receipt_sha": resolved_receipt_sha,
+        "receipt_verified": overturn_receipt_verified,
         "created_at": _utc_now_iso(),
     }
     with cns_board._flock_path(_cortex_lock_path(root)):
@@ -1051,6 +2028,7 @@ def claim_semantic_lease(
     lease_mode: str = "exclusive",
     approach: str = "",
     parent_target_key: str = "",
+    expected_statement_sha256: str = "",
     scope_id: str = cns_storage.SCOPE_PUBLIC,
     ttl_seconds: int = DEFAULT_SEMANTIC_LEASE_TTL_S,
     worktree_path: str | None = None,
@@ -1198,6 +2176,11 @@ def claim_semantic_lease(
                     conflicts=conflicts,
                 )
 
+        clean_stmt_sha = str(expected_statement_sha256 or "").strip()
+        if clean_stmt_sha and _normalize_sha256_hex(clean_stmt_sha) is None:
+            raise ValueError(
+                f"Invalid expected_statement_sha256 {expected_statement_sha256!r}; expected 64-char hex SHA-256"
+            )
         prev = leases.get(record_key) or {}
         next_epoch = int(prev.get("claim_epoch") or 0) + 1
         lease_rec: dict[str, Any] = {
@@ -1206,6 +2189,7 @@ def claim_semantic_lease(
             "namespace": parsed.namespace,
             "static_prefix": parsed.static_prefix_str,
             "parent_target_key": norm_parent,
+            "expected_statement_sha256": _normalize_sha256_hex(clean_stmt_sha) or "",
             "approach": clean_approach,
             "lease_mode": f"race:{race_k}" if race_k is not None else "exclusive",
             "holder": clean_holder,
@@ -1238,6 +2222,7 @@ def claim_semantic_race(
     holder: str,
     card_id: str = "",
     file_path: str = "",
+    expected_statement_sha256: str = "",
     scope_id: str = cns_storage.SCOPE_PUBLIC,
     ttl_seconds: int = DEFAULT_SEMANTIC_LEASE_TTL_S,
     viewer: cns_storage.ViewerContext | None = None,
@@ -1262,6 +2247,7 @@ def claim_semantic_race(
         lease_mode=f"race:{eff_k}",
         approach=norm_approach,
         parent_target_key=target_key,
+        expected_statement_sha256=expected_statement_sha256,
         scope_id=scope_id,
         ttl_seconds=ttl_seconds,
         viewer=viewer,

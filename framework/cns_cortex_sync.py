@@ -48,12 +48,14 @@ else:  # pragma: no cover - direct framework/ import path
 
 
 CORTEX_REF_PREFIX: str = "refs/cns/cortex"
+CORTEX_RECEIPT_REF_PREFIX: str = "refs/cns/cortex-receipts"
 FLEET_DIR_NAME: str = "fleet"
 FLEET_PODS_FILENAME: str = "pods.json"
 SYNC_CURSOR_FILENAME: str = "sync_cursors.json"
 MAX_DELTA_LIMIT: int = 5000
 MAX_SEEN_FACT_IDS: int = 10_000
 MAX_HTTP_RESPONSE_BYTES: int = 16 * 1024 * 1024
+MAX_SYNC_RECEIPT_BYTES: int = 256 * 1024
 MAX_CAS_RETRIES: int = 5
 ZERO_OID: str = "0" * 40
 
@@ -503,11 +505,74 @@ class GitRefCortexSync:
             f"CAS conflict updating {ref_name} after {MAX_CAS_RETRIES} retries"
         )
 
+    def _write_receipt_ref(
+        self,
+        scope_id: str,
+        verify_receipt_sha: str,
+        raw_bytes: bytes,
+    ) -> str | None:
+        if _is_local_private_scope(scope_id):
+            return None
+        sha_hex = cns_cortex._normalize_sha256_hex(verify_receipt_sha)
+        if sha_hex is None or not raw_bytes or len(raw_bytes) > MAX_SYNC_RECEIPT_BYTES:
+            return None
+        if not cns_cortex._parse_and_validate_receipt_bytes(raw_bytes, sha_hex).get("valid"):
+            return None
+        ref_name = f"{CORTEX_RECEIPT_REF_PREFIX}/{_scope_hash(scope_id)}/{sha_hex}"
+        if self._read_ref_oid(ref_name) != ZERO_OID:
+            return ref_name
+        hp = _run_git(
+            self.git_bin,
+            self.mirror_path,
+            ["hash-object", "-w", "--stdin"],
+            input_bytes=raw_bytes,
+        )
+        if hp.returncode != 0:
+            return None
+        new_oid = hp.stdout.decode("utf-8", errors="replace").strip()
+        if not _HEX_OID_RE.match(new_oid):
+            return None
+        up = _run_git(
+            self.git_bin,
+            self.mirror_path,
+            ["update-ref", ref_name, new_oid],
+        )
+        return ref_name if up.returncode == 0 else None
+
+    def _hydrate_receipt_from_mirror(
+        self,
+        scope_id: str,
+        verify_receipt_sha: str,
+    ) -> bool:
+        if _is_local_private_scope(scope_id):
+            return False
+        sha_hex = cns_cortex._normalize_sha256_hex(verify_receipt_sha)
+        if sha_hex is None:
+            return False
+        ref_name = f"{CORTEX_RECEIPT_REF_PREFIX}/{_scope_hash(scope_id)}/{sha_hex}"
+        oid = self._read_ref_oid(ref_name)
+        if not oid or oid == ZERO_OID:
+            return False
+        proc = _run_git(self.git_bin, self.mirror_path, ["cat-file", "-p", oid])
+        if proc.returncode != 0:
+            return False
+        blob_bytes = proc.stdout
+        if not blob_bytes or len(blob_bytes) > MAX_SYNC_RECEIPT_BYTES:
+            return False
+        cached = cns_cortex.cache_verified_cortex_receipt_bytes(
+            self.repo_root,
+            blob_bytes,
+            sha_hex,
+            scope_id=scope_id,
+        )
+        return bool(cached.get("valid"))
+
     def push_facts(self, facts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-        """Push non-``local_private`` facts to ``refs/cns/cortex/<scope_hash>/<pod_id>``."""
+        """Push non-``local_private`` facts (and verified receipt blobs) to ``refs/cns/cortex*``."""
         _ensure_bare_mirror(self.mirror_path, self.git_bin)
         by_scope: dict[str, list[dict[str, Any]]] = {}
         skipped_private = 0
+        receipt_refs_written = 0
         for raw_fact in facts:
             if not isinstance(raw_fact, Mapping):
                 continue
@@ -521,6 +586,20 @@ class GitRefCortexSync:
                 continue
             norm = _serialize_fact_for_sync(raw_fact, pod_id=self.pod_id)
             by_scope.setdefault(scope, []).append(norm)
+            rcpt_sha = str(norm.get("verify_receipt_sha") or "").strip()
+            if rcpt_sha:
+                scope_viewer = cns_storage.ViewerContext.create(
+                    f"cortex-push:{self.pod_id}",
+                    visible=frozenset({scope, cns_storage.SCOPE_PUBLIC}),
+                )
+                rcpt_bytes = cns_cortex.read_verified_cortex_receipt_bytes(
+                    self.repo_root,
+                    rcpt_sha,
+                    scope_id=scope,
+                    viewer=scope_viewer,
+                )
+                if rcpt_bytes is not None and self._write_receipt_ref(scope, rcpt_sha, rcpt_bytes):
+                    receipt_refs_written += 1
 
         pushed = 0
         refs_written: list[dict[str, Any]] = []
@@ -534,6 +613,7 @@ class GitRefCortexSync:
             "ok": True,
             "pod_id": self.pod_id,
             "pushed": pushed,
+            "receipt_refs_written": receipt_refs_written,
             "skipped_private": skipped_private,
             "refs": refs_written,
         }
@@ -605,6 +685,10 @@ class GitRefCortexSync:
                 item = dict(rec)
                 item["origin_pod_id"] = rec_origin
                 item["origin_seq"] = rec_seq
+                rcpt_sha = str(item.get("verify_receipt_sha") or "").strip()
+                if rcpt_sha:
+                    if not self._hydrate_receipt_from_mirror(rec_scope, rcpt_sha) and rec_scope != eff_scope:
+                        self._hydrate_receipt_from_mirror(eff_scope, rcpt_sha)
                 rows.append(item)
 
         rows.sort(
@@ -746,7 +830,32 @@ class HttpCortexDeltaSync:
             if _is_local_private_scope(scope):
                 skipped_private += 1
                 continue
-            outbound.append(_serialize_fact_for_sync(raw_fact, pod_id=self.pod_id))
+            norm_item = _serialize_fact_for_sync(raw_fact, pod_id=self.pod_id)
+            rcpt_sha = str(norm_item.get("verify_receipt_sha") or "").strip()
+            raw_inline_blob = raw_fact.get("verify_receipt_blob")
+            if isinstance(raw_inline_blob, str) and raw_inline_blob and rcpt_sha:
+                sha_hex = cns_cortex._normalize_sha256_hex(rcpt_sha)
+                blob_bytes = raw_inline_blob.encode("utf-8")
+                if (
+                    sha_hex is not None
+                    and len(blob_bytes) <= MAX_SYNC_RECEIPT_BYTES
+                    and cns_cortex._parse_and_validate_receipt_bytes(blob_bytes, sha_hex).get("valid")
+                ):
+                    norm_item["verify_receipt_blob"] = raw_inline_blob
+            elif rcpt_sha:
+                scope_viewer = cns_storage.ViewerContext.create(
+                    f"http-cortex-push:{self.pod_id}",
+                    visible=frozenset({scope, cns_storage.SCOPE_PUBLIC}),
+                )
+                rcpt_bytes = cns_cortex.read_verified_cortex_receipt_bytes(
+                    self.repo_root,
+                    rcpt_sha,
+                    scope_id=scope,
+                    viewer=scope_viewer,
+                )
+                if rcpt_bytes is not None and len(rcpt_bytes) <= MAX_SYNC_RECEIPT_BYTES:
+                    norm_item["verify_receipt_blob"] = rcpt_bytes.decode("utf-8")
+            outbound.append(norm_item)
         if not outbound:
             return {
                 "ok": True,
@@ -851,6 +960,17 @@ class HttpCortexDeltaSync:
             if rec_seq <= min_seq:
                 continue
             item = dict(raw_rec)
+            raw_blob = item.pop("verify_receipt_blob", None)
+            rcpt_sha = str(item.get("verify_receipt_sha") or "").strip()
+            if isinstance(raw_blob, str) and raw_blob and rcpt_sha:
+                blob_bytes = raw_blob.encode("utf-8")
+                if len(blob_bytes) <= MAX_SYNC_RECEIPT_BYTES:
+                    cns_cortex.cache_verified_cortex_receipt_bytes(
+                        self.repo_root,
+                        blob_bytes,
+                        rcpt_sha,
+                        scope_id=rec_scope,
+                    )
             item["scope_id"] = rec_scope
             item["origin_seq"] = rec_seq
             item["origin_pod_id"] = str(raw_rec.get("origin_pod_id") or "remote")
@@ -1090,7 +1210,7 @@ def sync_cortex_wave(
     viewer: cns_storage.ViewerContext | None = None,
     max_pull: int = 500,
     export_local: bool = True,
-    post_board_message: bool = True,
+    post_board_message: bool = False,
     active_agents: int | None = None,
     mirror_health: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1243,6 +1363,18 @@ def sync_cortex_wave(
                 "synced_at": _utc_now_iso(),
             }
 
+        rcpt_sha_in = str(rfact.get("verify_receipt_sha") or "").strip()
+        raw_inline_rcpt = rfact.get("verify_receipt_blob")
+        if isinstance(raw_inline_rcpt, str) and raw_inline_rcpt and rcpt_sha_in:
+            rcpt_bytes_in = raw_inline_rcpt.encode("utf-8")
+            if len(rcpt_bytes_in) <= MAX_SYNC_RECEIPT_BYTES:
+                cns_cortex.cache_verified_cortex_receipt_bytes(
+                    root,
+                    rcpt_bytes_in,
+                    rcpt_sha_in,
+                    scope_id=eff_scope,
+                )
+
         pub_res = cns_cortex.publish_fact(
             root,
             fact_type=ftype,
@@ -1250,7 +1382,7 @@ def sync_cortex_wave(
             payload=merged_payload,
             scope_id=eff_scope,
             approach_hash=str(rfact.get("approach_hash") or ""),
-            verify_receipt_sha=str(rfact.get("verify_receipt_sha") or ""),
+            verify_receipt_sha=rcpt_sha_in,
             author=remote_holder,
             holder=remote_holder,
             viewer=eff_viewer,

@@ -581,7 +581,34 @@ def test_cli_skills_observe_admit_list_verify_revoke(tmp_path: Path) -> None:
     assert deny_proc.returncode == 1
     assert "deny_missing_verify_receipt" in deny_proc.stderr
 
-    # 3. Happy-path admission
+    # 3. Happy-path admission (backed by real on-disk verify receipt & bakeoff report)
+    ev_dir = repo / "specs" / "EPIC_001_CLI" / "evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    (ev_dir / "rcpt-cli-1.log").write_text(
+        "SwarmCNS Verification Receipt (v2.14.0)\n"
+        "Card: S1-01\nEpic: EPIC_001_CLI\nCommand: pytest -q\n"
+        "Status: PASS\nExit Code: 0\nDuration (s): 0.15\nHoldout Gate: NONE\n"
+        "\n--- STDOUT ---\n1 passed\n",
+        encoding="utf-8",
+    )
+    bo_dir = repo / ".cns-local" / "bakeoffs"
+    bo_dir.mkdir(parents=True, exist_ok=True)
+    bo_file = bo_dir / "bake-cli-1.json"
+    bo_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "bakeoff_id": "bake-cli-1",
+                "winner": "stack_a",
+                "bakeoff_delta": 0.25,
+                "stack_a": {"verify": {"passed": True}, "protected_rejected": False},
+                "stack_b": {"verify": {"passed": True}, "protected_rejected": False},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(bo_file, 0o600)
     adm_proc = _run_epic_cli(
         repo,
         [

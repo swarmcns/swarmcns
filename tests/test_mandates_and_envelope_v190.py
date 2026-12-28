@@ -976,6 +976,32 @@ def test_v191_consuming_repo_lean_tla_scoping_and_human_directed_claim_envelope(
     assert cns_skills._scan_target_paths_layer1(["formal/lean/MyProof.lean"]) != []
 
     # Full consuming-repo cns_skills lifecycle (record -> admit -> verify -> index) on formal/lean/**
+    (ep_dir / "evidence").mkdir(parents=True, exist_ok=True)
+    (ep_dir / "evidence" / "verify-S1-01.log").write_text(
+        "SwarmCNS Verification Receipt (v2.14.0)\n"
+        "Card: S1-01\nEpic: EPIC_001_DEV\nCommand: lake build\n"
+        "Status: PASS\nExit Code: 0\nDuration (s): 0.30\nHoldout Gate: NONE\n"
+        "\n--- STDOUT ---\nok\n",
+        encoding="utf-8",
+    )
+    bo_dir = consuming_repo / ".cns-local" / "bakeoffs"
+    bo_dir.mkdir(parents=True, exist_ok=True)
+    bo_p = bo_dir / "bo-lean-1.json"
+    bo_p.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "bakeoff_id": "bo-lean-1",
+                "winner": "stack_a",
+                "bakeoff_delta": 0.15,
+                "stack_a": {"verify": {"passed": True}, "protected_rejected": False},
+                "stack_b": {"verify": {"passed": True}, "protected_rejected": False},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(bo_p, 0o600)
     obs_lean = cns_skills.record_observation(
         consuming_repo,
         "Prefer simp only over bare simp in formal/lean proofs.",
