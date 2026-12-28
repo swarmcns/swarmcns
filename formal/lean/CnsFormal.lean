@@ -105,3 +105,8 @@ import CnsFormal.CredentialGatewayGateMatrix
 import CnsFormal.A2aProfileGateMatrix
 import CnsFormal.MountRelocationGateMatrix
 import CnsFormal.PodLifecycleGateMatrix
+import CnsFormal.EpicSplitGateMatrix
+import CnsFormal.FalsificationPercolationGateMatrix
+import CnsFormal.RaceRollUpCommitGateMatrix
+import CnsFormal.DynamicSurgeCeremonyGateMatrix
+import CnsFormal.PodCheckpointFailoverGateMatrix

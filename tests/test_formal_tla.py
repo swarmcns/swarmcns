@@ -268,6 +268,15 @@ def test_run_tlc_discover_and_list() -> None:
         "CnsShardedCounterCoalesce_Fixed.cfg": "pass",
         "CnsSingleUseApproval_Buggy.cfg": "fail",
         "CnsSingleUseApproval_Fixed.cfg": "pass",
+        "CnsEpicSplitAndSurge_Buggy.cfg": "fail",
+        "CnsEpicSplitAndSurge_Fixed.cfg": "pass",
+        "CnsEpicSplitAndSurge_IndInv.cfg": "pass",
+        "CnsFalsificationPercolation_Buggy.cfg": "fail",
+        "CnsFalsificationPercolation_Fixed.cfg": "pass",
+        "CnsFalsificationPercolation_IndInv.cfg": "pass",
+        "CnsPodFailoverFencing_Buggy.cfg": "fail",
+        "CnsPodFailoverFencing_Fixed.cfg": "pass",
+        "CnsPodFailoverFencing_IndInv.cfg": "pass",
     }
 
     assert "CnsMultiMountLeaseFencing" in run_tlc.KNOWN_TLA_MODULES
@@ -276,7 +285,10 @@ def test_run_tlc_discover_and_list() -> None:
     assert "CnsMergeTrainBisect" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsShardedCounterCoalesce" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsSingleUseApproval" in run_tlc.KNOWN_TLA_MODULES
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 19
+    assert "CnsFalsificationPercolation" in run_tlc.KNOWN_TLA_MODULES
+    assert "CnsEpicSplitAndSurge" in run_tlc.KNOWN_TLA_MODULES
+    assert "CnsPodFailoverFencing" in run_tlc.KNOWN_TLA_MODULES
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 22
 
     proc = subprocess.run(
         [sys.executable, str(RUN_TLC), "--list", "--json"],
@@ -288,7 +300,7 @@ def test_run_tlc_discover_and_list() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 40
+    assert len(payload["configs"]) == 49
 
 
 def test_tla_indinv_symmetry_and_liveness_declarations() -> None:

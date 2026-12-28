@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import logging
 from pathlib import Path
 import re
 import subprocess
@@ -64,8 +65,11 @@ VALID_FACT_TYPES: tuple[str, ...] = (
     "NEEDED_LEMMA",
     "STRATEGY_PIVOT",
     "ETA_CONFIDENCE",
+    "FALSIFIED",
+    "CONTRACT_CHANGED",
 )
 PROVED_FACT_TYPES: frozenset[str] = frozenset({"PROVED", "LANDED"})
+NOTIFY_TRIGGER_FACT_TYPES: frozenset[str] = frozenset({"FALSIFIED", "CONTRACT_CHANGED"})
 SEMANTIC_NAMESPACES: frozenset[str] = frozenset({"symbol", "subgoal", "approach"})
 MAX_FACT_BYTES: int = 4096
 MAX_RECEIPT_VERIFY_BYTES: int = 4 * 1024 * 1024
@@ -73,6 +77,28 @@ DEFAULT_RECALL_MAX_TOKENS: int = 4000
 DEFAULT_SEMANTIC_LEASE_TTL_S: int = 1800
 CORTEX_DIR_NAME: str = "cortex"
 CORTEX_REF_PREFIX: str = "refs/cns/cortex"
+SCOPED_NOTIFY_REF_PREFIX: str = "refs/cns/notify"
+
+# Zero-Back-Edge Query + Scoped Notify (070_001_ADP §4.4)
+MAX_SCOPED_NOTIFY_BYTES_FALLBACK: int = 240
+MAX_SCOPED_NOTIFY_BYTES: int = MAX_SCOPED_NOTIFY_BYTES_FALLBACK
+DEFAULT_NOTIFY_DEBOUNCE_MS_FALLBACK: int = 500
+DEFAULT_COLD_SCOPE_IDLE_SECONDS_FALLBACK: int = 900
+ALLOWED_SCOPED_NOTIFY_KEYS: frozenset[str] = frozenset(
+    {"ev", "key", "old_sha8", "new_sha8", "rank", "epoch", "ts", "seq"}
+)
+VALID_CORTEX_QUERY_MODES: tuple[str, ...] = (
+    "changed-since",
+    "who-owns",
+    "cold-scopes",
+)
+DEFAULT_CORTEX_NOTIFY_CONFIG_FALLBACK: dict[str, Any] = {
+    "notify_max_bytes": MAX_SCOPED_NOTIFY_BYTES_FALLBACK,
+    "notify_debounce_ms": DEFAULT_NOTIFY_DEBOUNCE_MS_FALLBACK,
+    "cold_scope_idle_seconds": DEFAULT_COLD_SCOPE_IDLE_SECONDS_FALLBACK,
+}
+_WARNED_CORTEX_CONFIG_FALLBACK_ROOTS: set[str] = set()
+_LOG = logging.getLogger(__name__)
 
 # Hybrid Two-Tier depth 2..12 Ephemeral cortex_subtasks (070_001_ADP §3.3, §4)
 MIN_SUBTASK_DEPTH: int = 2
@@ -594,11 +620,14 @@ def _sync_fact_to_sqlite(root: Path, fact: Mapping[str, Any], *, use_sqlite: boo
             return
         raw_type = str(fact["fact_type"]).upper()
         # board.sqlite::cortex_facts CHECK accepts PROVED|DEAD_END|NEEDED_LEMMA|STRATEGY_PIVOT.
-        db_type = (
-            "PROVED"
-            if raw_type == "LANDED"
-            else ("STRATEGY_PIVOT" if raw_type == "ETA_CONFIDENCE" else raw_type)
-        )
+        if raw_type == "LANDED":
+            db_type = "PROVED"
+        elif raw_type == "FALSIFIED":
+            db_type = "DEAD_END"
+        elif raw_type in ("ETA_CONFIDENCE", "CONTRACT_CHANGED"):
+            db_type = "STRATEGY_PIVOT"
+        else:
+            db_type = raw_type
         db_payload = dict(fact.get("payload") or {})
         db_payload["fact_id"] = str(fact["fact_id"])
         db_payload["event_kind"] = raw_type
@@ -1664,9 +1693,24 @@ def publish_fact(
 
     superseded_leases: list[dict[str, Any]] = []
     rollup_gate_decision: str | None = None
+    scoped_notify_delta: dict[str, Any] | None = None
     with cns_board._flock_path(_cortex_lock_path(root)):
         seq = _next_fact_seq_unlocked(root, scope_id=norm_scope)
         fact_id = _build_fact_id(seq, clean_type, clean_target, scope_id=norm_scope)
+        if clean_type == "FALSIFIED":
+            if receipt_check.get("valid"):
+                norm_payload["receipt_verified"] = True
+                norm_payload["rank"] = 3
+                norm_payload["epistemic_mark"] = "kernel"
+            elif clean_receipt_sha:
+                # Fail-closed when an invalid/forged verify_receipt_sha was supplied.
+                norm_payload["receipt_verified"] = False
+                norm_payload["rank"] = min(
+                    2,
+                    int(norm_payload.get("rank") or 0)
+                    if isinstance(norm_payload.get("rank"), int) and not isinstance(norm_payload.get("rank"), bool)
+                    else 0,
+                )
         fact: dict[str, Any] = {
             "seq": seq,
             "fact_id": fact_id,
@@ -1691,6 +1735,40 @@ def publish_fact(
             fact,
             scope_id=norm_scope,
         )
+        if clean_type in NOTIFY_TRIGGER_FACT_TYPES:
+            raw_old_sha = str(
+                norm_payload.get("old_sha")
+                or norm_payload.get("old_contract_sha")
+                or norm_payload.get("old_sha8")
+                or ""
+            )
+            raw_new_sha = str(
+                norm_payload.get("new_sha")
+                or norm_payload.get("new_contract_sha")
+                or norm_payload.get("contract_sha")
+                or norm_payload.get("new_sha8")
+                or clean_receipt_sha.replace("sha256:", "")
+            )
+            raw_rank_val = norm_payload.get("rank", norm_payload.get("epistemic_mark", 3 if receipt_check.get("valid") else 0))
+            try:
+                eff_notify_rank = _parse_epistemic_rank_value(raw_rank_val)
+            except ValueError:
+                eff_notify_rank = 3 if receipt_check.get("valid") else 0
+            raw_ep_val = norm_payload.get("invalidation_epoch", norm_payload.get("epoch", seq))
+            try:
+                eff_notify_epoch = max(1, int(raw_ep_val))
+            except (TypeError, ValueError):
+                eff_notify_epoch = seq
+            scoped_notify_delta = _append_scoped_notify_unlocked(
+                root,
+                scope_id=norm_scope,
+                ev=clean_type,
+                key=clean_target,
+                old_sha=raw_old_sha,
+                new_sha=raw_new_sha,
+                rank=eff_notify_rank,
+                epoch=eff_notify_epoch,
+            )
         if clean_type in PROVED_FACT_TYPES:
             now_ep = _now_epoch()
             winner_id = str(holder or author or "").strip() or None
@@ -1740,6 +1818,7 @@ def publish_fact(
         "rollup_gate_decision": rollup_gate_decision,
         "superseded_leases": superseded_leases,
         "superseded_wakeups": wakeups,
+        "scoped_notify": scoped_notify_delta,
         "git_ref": ref_info,
     }
 
@@ -2489,15 +2568,15 @@ def query_cortex_for_recall(
                 continue
             s = _score(str(rec.get("target_key") or ""), rec.get("payload") or {})
             if q_tokens or t_keys:
-                if s <= 0.0 and ftype != "STRATEGY_PIVOT":
+                if s <= 0.0 and ftype not in ("STRATEGY_PIVOT", "CONTRACT_CHANGED"):
                     continue
             if ftype in PROVED_FACT_TYPES:
                 proved.append((s, rec))
-            elif ftype == "DEAD_END":
+            elif ftype in ("DEAD_END", "FALSIFIED"):
                 dead_ends.append((s, rec))
             elif ftype == "NEEDED_LEMMA":
                 needed.append((s, rec))
-            elif ftype == "STRATEGY_PIVOT":
+            elif ftype in ("STRATEGY_PIVOT", "CONTRACT_CHANGED"):
                 pivots.append((s, rec))
 
     now_ep = _now_epoch()
@@ -3865,3 +3944,1086 @@ def rollup_cortex_subtasks(
         "retained_helper_lemmas": retained_helper_lemmas,
         "published_fact": pub_info.get("fact") if isinstance(pub_info, Mapping) else None,
     }
+
+
+# ---------------------------------------------------------------------------
+# Zero-Back-Edge Reverse-Dependency Tries, Scoped Notify (<=240B) & Pull Query
+# ---------------------------------------------------------------------------
+
+
+def load_cortex_notify_config(
+    repo_root: Path | str,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Load declarative ``cortex:`` query/notify settings from ``cns_repo_config.yaml``."""
+    root = _resolve_root(repo_root)
+    eff_cfg: Mapping[str, Any] = cfg if isinstance(cfg, Mapping) else {}
+    if not eff_cfg:
+        try:
+            if __package__:
+                from . import cns_config as _ccfg
+            else:  # pragma: no cover
+                import cns_config as _ccfg  # type: ignore[no-redef]
+            cfg_file = _ccfg.resolve_repo_config_file(root)
+            if cfg_file is not None and cfg_file.is_file() and not cfg_file.is_symlink():
+                loaded = _ccfg.load_repo_config(cfg_file, repo_root=root)
+                if isinstance(loaded, Mapping):
+                    eff_cfg = loaded
+        except Exception:  # noqa: BLE001
+            eff_cfg = {}
+
+    raw_cortex = eff_cfg.get("cortex") if isinstance(eff_cfg, Mapping) else None
+    used_fallback = not isinstance(raw_cortex, Mapping)
+    if used_fallback:
+        key = str(root)
+        if key not in _WARNED_CORTEX_CONFIG_FALLBACK_ROOTS:
+            _WARNED_CORTEX_CONFIG_FALLBACK_ROOTS.add(key)
+            _LOG.warning(
+                "Using DEFAULT_CORTEX_NOTIFY_CONFIG_FALLBACK for %s (configure 'cortex:' in cns_repo_config.yaml)",
+                root,
+            )
+        src: Mapping[str, Any] = DEFAULT_CORTEX_NOTIFY_CONFIG_FALLBACK
+    else:
+        src = raw_cortex  # type: ignore[assignment]
+
+    max_b = max(
+        96,
+        min(
+            MAX_SCOPED_NOTIFY_BYTES_FALLBACK,
+            int(src.get("notify_max_bytes", MAX_SCOPED_NOTIFY_BYTES_FALLBACK)),
+        ),
+    )
+    debounce_ms = max(
+        0,
+        int(src.get("notify_debounce_ms", DEFAULT_NOTIFY_DEBOUNCE_MS_FALLBACK)),
+    )
+    cold_idle_s = max(
+        1,
+        int(src.get("cold_scope_idle_seconds", DEFAULT_COLD_SCOPE_IDLE_SECONDS_FALLBACK)),
+    )
+    return {
+        "notify_max_bytes": max_b,
+        "notify_debounce_ms": debounce_ms,
+        "cold_scope_idle_seconds": cold_idle_s,
+        "used_fallback": used_fallback,
+    }
+
+
+def _subscriptions_path(root: Path, subscriber_scope_id: str) -> Path:
+    norm = _normalize_scope(subscriber_scope_id)
+    return _cortex_dir(root) / "scopes" / _scope_hash(norm) / "subscriptions.json"
+
+
+def _notify_deltas_path(root: Path, emitter_scope_id: str) -> Path:
+    norm = _normalize_scope(emitter_scope_id)
+    return _cortex_dir(root) / "scopes" / _scope_hash(norm) / "notify_deltas.jsonl"
+
+
+def _notify_cursor_path(root: Path, subscriber_scope_id: str) -> Path:
+    norm = _normalize_scope(subscriber_scope_id)
+    return _cortex_dir(root) / "scopes" / _scope_hash(norm) / "notify_cursor.json"
+
+
+def _holder_notifications_path(root: Path, subscriber_scope_id: str) -> Path:
+    norm = _normalize_scope(subscriber_scope_id)
+    return _cortex_dir(root) / "scopes" / _scope_hash(norm) / "holder_notifications.jsonl"
+
+
+def _normalize_subscription_key(raw_key: str) -> str:
+    clean = str(raw_key or "").strip()
+    if not clean:
+        raise ValueError("Subscription key must be non-empty")
+    parsed = cns_path_trie.parse_lease_key(clean)
+    if not parsed.segments or ".." in parsed.segments:
+        raise ValueError(f"Invalid subscription key: {raw_key!r}")
+    return parsed.normalized
+
+
+def _load_scope_subscriptions_unlocked(root: Path, scope_id: str) -> dict[str, Any]:
+    norm = _normalize_scope(scope_id)
+    doc = _load_json_dict(
+        root,
+        _subscriptions_path(root, norm),
+        {"version": 1, "scope_id": norm, "subscriptions": {}},
+    )
+    if not isinstance(doc.get("subscriptions"), dict):
+        doc["subscriptions"] = {}
+    doc["scope_id"] = norm
+    return doc
+
+
+def _save_scope_subscriptions_unlocked(root: Path, scope_id: str, doc: dict[str, Any]) -> None:
+    norm = _normalize_scope(scope_id)
+    doc["scope_id"] = norm
+    doc["updated_at"] = _utc_now_iso()
+    write_kw: dict[str, Any] = {"scope_id": norm, "indent": 2}
+    if norm != cns_storage.SCOPE_PUBLIC:
+        write_kw["mode"] = 0o600
+    cns_board._spi_write_json(root, _subscriptions_path(root, norm), doc, **write_kw)
+
+
+def register_reverse_dependency(
+    repo_root: Path | str,
+    *,
+    holder: str,
+    imported_keys: Sequence[str],
+    subscriber_scope_id: str = cns_storage.SCOPE_PUBLIC,
+    imported_scope_id: str | None = None,
+    card_id: str = "",
+    branch: str = "",
+    contract_shas: Mapping[str, str] | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> dict[str, Any]:
+    """Register reverse dependencies strictly in ``trie[scope_hash(subscriber_scope_id)]`` (Zero-Back-Edge).
+
+    A ``local_private`` branch importing a ``public`` symbol records that subscription ONLY in
+    ``cortex/scopes/<scope_hash('local_private')>/subscriptions.json`` — never touching ``public``.
+    Conversely, a ``public`` branch attempting to import a ``local_private`` symbol is denied fail-closed.
+    """
+    clean_holder = str(holder or "").strip()
+    if not clean_holder:
+        raise ValueError("holder is required")
+    norm_sub_scope = _normalize_scope(subscriber_scope_id)
+    eff_viewer = _effective_viewer(viewer)
+    if not eff_viewer.can_see(norm_sub_scope):
+        raise CortexPermissionError(
+            f"Viewer {eff_viewer.viewer_id!r} lacks clearance for subscriber scope {norm_sub_scope!r}"
+        )
+    if imported_scope_id is not None and str(imported_scope_id).strip():
+        norm_imp_scope = _normalize_scope(imported_scope_id)
+        if norm_imp_scope != norm_sub_scope and not _SCOPE_LATTICE.leq(norm_imp_scope, norm_sub_scope):
+            raise CortexPermissionError(
+                f"PRIV-06 violation: scope {norm_sub_scope!r} cannot subscribe to stricter/incomparable scope {norm_imp_scope!r}"
+            )
+
+    norm_keys = sorted({_normalize_subscription_key(k) for k in imported_keys if str(k).strip()})
+    if not norm_keys:
+        raise ValueError("imported_keys must contain at least one valid path/symbol/subgoal key")
+
+    norm_shas: dict[str, str] = {}
+    for k, sha in (contract_shas or {}).items():
+        if str(k).strip() and str(sha).strip():
+            norm_shas[_normalize_subscription_key(k)] = str(sha).strip().lower().replace("sha256:", "")
+
+    root = _resolve_root(repo_root)
+    sub_id = f"{clean_holder}|{str(branch or card_id or 'default').strip()}"
+    with cns_board._flock_path(_cortex_lock_path(root)):
+        doc = _load_scope_subscriptions_unlocked(root, norm_sub_scope)
+        prev = doc["subscriptions"].get(sub_id) or {}
+        merged_keys = sorted(set(prev.get("imported_keys") or ()) | set(norm_keys))
+        merged_shas = dict(prev.get("contract_shas") or {})
+        merged_shas.update(norm_shas)
+        entry = {
+            "subscription_id": sub_id,
+            "holder": clean_holder,
+            "card_id": str(card_id or prev.get("card_id") or "").strip(),
+            "branch": str(branch or prev.get("branch") or "").strip(),
+            "scope_id": norm_sub_scope,
+            "scope_hash": _scope_hash(norm_sub_scope),
+            "imported_keys": merged_keys,
+            "contract_shas": merged_shas,
+            "updated_at": _utc_now_iso(),
+        }
+        doc["subscriptions"][sub_id] = entry
+        _save_scope_subscriptions_unlocked(root, norm_sub_scope, doc)
+
+    return {
+        "ok": True,
+        "scope_id": norm_sub_scope,
+        "scope_hash": _scope_hash(norm_sub_scope),
+        "subscription": entry,
+    }
+
+
+def build_scope_reverse_dependency_trie(
+    repo_root: Path | str,
+    *,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> cns_path_trie.PathRadixTrie:
+    """Build ``trie[scope_hash]`` strictly from ``scope_id``'s own subscription table (0 back-edges)."""
+    root = _resolve_root(repo_root)
+    norm_scope = _normalize_scope(scope_id)
+    eff_viewer = _effective_viewer(viewer)
+    if not eff_viewer.can_see(norm_scope):
+        raise CortexPermissionError(
+            f"Viewer {eff_viewer.viewer_id!r} lacks clearance to read subscription trie for {norm_scope!r}"
+        )
+    doc = _load_scope_subscriptions_unlocked(root, norm_scope)
+    trie = cns_path_trie.PathRadixTrie()
+    for sub_id, rec in sorted((doc.get("subscriptions") or {}).items()):
+        if not isinstance(rec, Mapping):
+            continue
+        holder = str(rec.get("holder") or "")
+        if not holder:
+            continue
+        for key in rec.get("imported_keys") or ():
+            trie.insert(
+                str(key),
+                owner=holder,
+                meta={
+                    "subscription_id": sub_id,
+                    "holder": holder,
+                    "card_id": str(rec.get("card_id") or ""),
+                    "branch": str(rec.get("branch") or ""),
+                    "scope_id": norm_scope,
+                },
+            )
+    return trie
+
+
+def list_scope_reverse_dependencies(
+    repo_root: Path | str,
+    *,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> dict[str, Any]:
+    """List reverse-dependency subscriptions registered strictly inside ``scope_id``."""
+    root = _resolve_root(repo_root)
+    norm_scope = _normalize_scope(scope_id)
+    eff_viewer = _effective_viewer(viewer)
+    if not eff_viewer.can_see(norm_scope):
+        raise CortexPermissionError(
+            f"Viewer {eff_viewer.viewer_id!r} lacks clearance for scope {norm_scope!r}"
+        )
+    doc = _load_scope_subscriptions_unlocked(root, norm_scope)
+    subs = [
+        dict(v)
+        for _k, v in sorted((doc.get("subscriptions") or {}).items())
+        if isinstance(v, Mapping)
+    ]
+    return {
+        "ok": True,
+        "scope_id": norm_scope,
+        "scope_hash": _scope_hash(norm_scope),
+        "subscriber_count": len(subs),
+        "subscriptions": subs,
+    }
+
+
+def _clean_sha8(raw: Any) -> str:
+    clean = str(raw or "").strip().lower()
+    if clean.startswith("sha256:"):
+        clean = clean[len("sha256:") :]
+    clean = re.sub(r"[^0-9a-z_-]", "", clean)
+    return clean[:8]
+
+
+def validate_scoped_notify_delta(
+    delta: Mapping[str, Any],
+    *,
+    max_bytes: int = MAX_SCOPED_NOTIFY_BYTES,
+) -> bytes:
+    """Enforce zero-prose structured ``Scoped Notify`` schema and ``<= 240B`` hard wire budget."""
+    if not isinstance(delta, Mapping):
+        raise ValueError("Scoped Notify delta must be a mapping")
+    unknown = set(delta.keys()) - ALLOWED_SCOPED_NOTIFY_KEYS
+    if unknown:
+        raise ValueError(
+            f"Scoped Notify forbids prose or non-schema fields: {sorted(unknown)}"
+        )
+    for req_k in ("ev", "key", "old_sha8", "new_sha8", "rank", "epoch", "ts"):
+        if req_k not in delta:
+            raise ValueError(f"Scoped Notify missing required field {req_k!r}")
+    ev = str(delta["ev"]).strip()
+    if not ev or re.search(r"\s", ev) or len(ev) > 24:
+        raise ValueError(f"Scoped Notify 'ev' must be a compact event token, got {delta['ev']!r}")
+    key = str(delta["key"]).strip()
+    if not key or "\n" in key or "\r" in key or " " in key:
+        raise ValueError(f"Scoped Notify 'key' must be a zero-prose key token, got {delta['key']!r}")
+    rank = delta["rank"]
+    if isinstance(rank, bool) or not isinstance(rank, int) or not (0 <= rank <= 3):
+        raise ValueError(f"Scoped Notify 'rank' must be int in 0..3, got {rank!r}")
+    epoch = delta["epoch"]
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+        raise ValueError(f"Scoped Notify 'epoch' must be non-negative int, got {epoch!r}")
+    ts = delta["ts"]
+    if isinstance(ts, bool) or not isinstance(ts, int) or ts < 0:
+        raise ValueError(f"Scoped Notify 'ts' must be non-negative epoch seconds, got {ts!r}")
+    encoded = json.dumps(dict(delta), sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > int(max_bytes):
+        raise ValueError(
+            f"Scoped Notify delta exceeds {max_bytes}B hard wire ceiling ({len(encoded)}B)"
+        )
+    return encoded
+
+
+def build_scoped_notify_delta(
+    ev: str,
+    key: str,
+    *,
+    old_sha: str = "",
+    new_sha: str = "",
+    rank: int | str = 3,
+    epoch: int = 1,
+    ts: int | None = None,
+    seq: int | None = None,
+    extra_fields: Mapping[str, Any] | None = None,
+    max_bytes: int = MAX_SCOPED_NOTIFY_BYTES,
+) -> dict[str, Any]:
+    """Construct a validated ``<= 240B`` zero-prose ``Scoped Notify`` JSON object."""
+    if extra_fields:
+        raise ValueError(
+            f"Scoped Notify forbids prose or extra fields: {sorted(extra_fields.keys())}"
+        )
+    clean_ev = str(ev or "").strip().upper()
+    if not clean_ev or re.search(r"\s", clean_ev):
+        raise ValueError(f"Invalid Scoped Notify event code: {ev!r}")
+    raw_key = str(key or "").strip()
+    if not raw_key or "\n" in raw_key or "\r" in raw_key or " " in raw_key:
+        raise ValueError(f"Scoped Notify key must be a single zero-prose token, got {key!r}")
+    norm_key = _normalize_subscription_key(raw_key)
+    eff_rank = _parse_epistemic_rank_value(rank)
+    eff_epoch = max(0, int(epoch))
+    eff_ts = int(ts) if ts is not None else _now_epoch()
+
+    delta: dict[str, Any] = {
+        "ev": clean_ev[:24],
+        "key": norm_key,
+        "old_sha8": _clean_sha8(old_sha),
+        "new_sha8": _clean_sha8(new_sha),
+        "rank": eff_rank,
+        "epoch": eff_epoch,
+        "ts": eff_ts,
+    }
+    if seq is not None:
+        delta["seq"] = max(1, int(seq))
+
+    # Deterministically compact overlong deep keys so total UTF-8 wire bytes stay <= max_bytes.
+    raw_bytes = json.dumps(delta, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw_bytes) > int(max_bytes):
+        key_hash8 = hashlib.sha256(norm_key.encode("utf-8")).hexdigest()[:8]
+        ns_prefix = norm_key.split(":", 1)[0] + ":" if ":" in norm_key else "path:"
+        body_full = norm_key[len(ns_prefix) :]
+        over = len(raw_bytes) - int(max_bytes)
+        keep_budget = max(0, len(body_full) - over - 10)
+        while True:
+            body_tail = body_full[:keep_budget].rstrip("/")
+            delta["key"] = f"{ns_prefix}{body_tail}~{key_hash8}"
+            raw_bytes = json.dumps(delta, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if len(raw_bytes) <= int(max_bytes) or keep_budget == 0:
+                break
+            keep_budget = max(0, keep_budget - max(1, len(raw_bytes) - int(max_bytes)))
+
+    validate_scoped_notify_delta(delta, max_bytes=max_bytes)
+    return delta
+
+
+def _next_notify_seq_unlocked(root: Path, scope_id: str) -> int:
+    norm_scope = _normalize_scope(scope_id)
+    meta_path = _state_meta_path(root, norm_scope)
+    meta = _load_json_dict(root, meta_path, {})
+    if "next_notify_seq" in meta and meta.get("next_notify_seq") is not None:
+        nseq = max(1, int(meta.get("next_notify_seq") or 1))
+    else:
+        existing_max = 0
+        for rec in _load_jsonl_records(root, _notify_deltas_path(root, norm_scope)):
+            try:
+                existing_max = max(existing_max, int(rec.get("seq") or 0))
+            except (TypeError, ValueError):
+                continue
+        nseq = existing_max + 1
+    meta["next_notify_seq"] = nseq + 1
+    meta["updated_at"] = _utc_now_iso()
+    write_kw: dict[str, Any] = {"scope_id": norm_scope, "indent": None}
+    if norm_scope != cns_storage.SCOPE_PUBLIC:
+        write_kw["mode"] = 0o600
+    cns_board._spi_write_json(root, meta_path, meta, **write_kw)
+    return nseq
+
+
+def _append_scoped_notify_unlocked(
+    root: Path,
+    *,
+    scope_id: str,
+    ev: str,
+    key: str,
+    old_sha: str = "",
+    new_sha: str = "",
+    rank: int | str = 3,
+    epoch: int = 1,
+    ts: int | None = None,
+    max_bytes: int = MAX_SCOPED_NOTIFY_BYTES,
+) -> dict[str, Any]:
+    norm_scope = _normalize_scope(scope_id)
+    nseq = _next_notify_seq_unlocked(root, norm_scope)
+    delta = build_scoped_notify_delta(
+        ev,
+        key,
+        old_sha=old_sha,
+        new_sha=new_sha,
+        rank=rank,
+        epoch=epoch,
+        ts=ts,
+        seq=nseq,
+        max_bytes=max_bytes,
+    )
+    cns_board._spi_append_jsonl(
+        root,
+        _notify_deltas_path(root, norm_scope),
+        delta,
+        scope_id=norm_scope,
+    )
+    return delta
+
+
+def emit_scoped_notify(
+    repo_root: Path | str,
+    *,
+    ev: str,
+    key: str,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+    old_sha: str = "",
+    new_sha: str = "",
+    rank: int | str = 3,
+    epoch: int = 1,
+    ts: int | None = None,
+    extra_fields: Mapping[str, Any] | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Append a ``<= 240B`` zero-prose ``Scoped Notify`` delta strictly to ``scope_id``'s own notify log."""
+    if extra_fields:
+        raise ValueError(
+            f"Scoped Notify forbids prose or extra fields: {sorted(extra_fields.keys())}"
+        )
+    root = _resolve_root(repo_root)
+    norm_scope = _normalize_scope(scope_id)
+    eff_viewer = _effective_viewer(viewer)
+    if not eff_viewer.can_see(norm_scope):
+        raise CortexPermissionError(
+            f"Viewer {eff_viewer.viewer_id!r} lacks clearance to emit Scoped Notify in {norm_scope!r}"
+        )
+    ncfg = load_cortex_notify_config(root, cfg=cfg)
+    with cns_board._flock_path(_cortex_lock_path(root)):
+        delta = _append_scoped_notify_unlocked(
+            root,
+            scope_id=norm_scope,
+            ev=ev,
+            key=key,
+            old_sha=old_sha,
+            new_sha=new_sha,
+            rank=rank,
+            epoch=epoch,
+            ts=ts,
+            max_bytes=int(ncfg["notify_max_bytes"]),
+        )
+    wire = validate_scoped_notify_delta(delta, max_bytes=int(ncfg["notify_max_bytes"]))
+    return {
+        "ok": True,
+        "scope_id": norm_scope,
+        "scope_hash": _scope_hash(norm_scope),
+        "delta": delta,
+        "wire_bytes": len(wire),
+    }
+
+
+def list_scoped_notify_deltas(
+    repo_root: Path | str,
+    *,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+    since_seq: int = 0,
+    viewer: cns_storage.ViewerContext | None = None,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    """Read ``<= 240B`` notify deltas from ``scope_id``'s own notify log under ``PRIV-06``."""
+    root = _resolve_root(repo_root)
+    norm_scope = _normalize_scope(scope_id)
+    eff_viewer = _effective_viewer(viewer)
+    if not eff_viewer.can_see(norm_scope):
+        raise CortexPermissionError(
+            f"Viewer {eff_viewer.viewer_id!r} lacks clearance to read notify deltas for {norm_scope!r}"
+        )
+    min_seq = max(0, int(since_seq))
+    eff_limit = max(1, min(5000, int(limit)))
+    rows = [
+        dict(r)
+        for r in _load_jsonl_records(root, _notify_deltas_path(root, norm_scope))
+        if int(r.get("seq") or 0) > min_seq
+    ]
+    rows.sort(key=lambda r: int(r.get("seq") or 0))
+    return rows[:eff_limit]
+
+
+def _discover_known_scopes_for_viewer(
+    root: Path,
+    viewer: cns_storage.ViewerContext,
+) -> list[str]:
+    """Return all distinct scopes visible to ``viewer`` that have local Cortex artifacts."""
+    found: set[str] = set()
+    if viewer.can_see(cns_storage.SCOPE_PUBLIC):
+        if (_cortex_dir(root) / "facts.jsonl").is_file() or (
+            _notify_deltas_path(root, cns_storage.SCOPE_PUBLIC).is_file()
+        ) or (_subscriptions_path(root, cns_storage.SCOPE_PUBLIC).is_file()):
+            found.add(cns_storage.SCOPE_PUBLIC)
+
+    # Map known viewer-visible scopes to their deterministic scope_hash directories.
+    hash_to_scope = {_scope_hash(sc): sc for sc in viewer.visible}
+    scopes_dir = _cortex_dir(root) / "scopes"
+    if scopes_dir.is_dir() and not scopes_dir.is_symlink():
+        for child in sorted(scopes_dir.iterdir()):
+            if not child.is_dir() or child.is_symlink():
+                continue
+            sc = hash_to_scope.get(child.name)
+            if sc is not None and viewer.can_see(sc):
+                found.add(sc)
+
+    leases_doc = _load_leases_doc_unlocked(root)
+    for rec in (leases_doc.get("leases") or {}).values():
+        if not isinstance(rec, Mapping):
+            continue
+        rec_sc = _normalize_scope(rec.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+        if viewer.can_see(rec_sc):
+            found.add(rec_sc)
+    return sorted(found)
+
+
+def poll_scoped_notifications(
+    repo_root: Path | str,
+    *,
+    subscriber_scope_id: str = cns_storage.SCOPE_PUBLIC,
+    viewer: cns_storage.ViewerContext | None = None,
+    now_ms: int | float | None = None,
+    debounce_ms: int | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Pull visible ``ScopeLattice.leq`` notify logs and deliver debounced (``500ms``) local wakeups.
+
+    Zero-Back-Edge guarantee:
+      - Reads ``trie[scope_hash(subscriber_scope_id)]`` and active leases strictly in ``subscriber_scope_id``.
+      - Pulls emitter deltas only from scopes ``S_emit`` with ``ScopeLattice.leq(S_emit, subscriber_scope_id)``.
+      - Writes cursors and delivered holder wakeups ONLY inside ``subscriber_scope_id``'s directory.
+      - Never mutates ``S_emit`` (e.g. ``public``) when ``local_private`` subscribers poll!
+    """
+    root = _resolve_root(repo_root)
+    norm_sub_scope = _normalize_scope(subscriber_scope_id)
+    eff_viewer = _effective_viewer(viewer)
+    if not eff_viewer.can_see(norm_sub_scope):
+        raise CortexPermissionError(
+            f"Viewer {eff_viewer.viewer_id!r} lacks clearance to poll notifications for {norm_sub_scope!r}"
+        )
+    ncfg = load_cortex_notify_config(root, cfg=cfg)
+    eff_debounce_ms = (
+        max(0, int(debounce_ms))
+        if debounce_ms is not None
+        else int(ncfg["notify_debounce_ms"])
+    )
+    eff_max_bytes = int(ncfg["notify_max_bytes"])
+    cur_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000.0)
+    now_ep = max(0, cur_ms // 1000)
+
+    deliveries: list[dict[str, Any]] = []
+    with cns_board._flock_path(_cortex_lock_path(root)):
+        # Build subscriber scope trie: explicit reverse-dependency subscriptions + active semantic leases.
+        sub_doc = _load_scope_subscriptions_unlocked(root, norm_sub_scope)
+        trie = cns_path_trie.PathRadixTrie()
+        for sub_id, rec in sorted((sub_doc.get("subscriptions") or {}).items()):
+            if not isinstance(rec, Mapping):
+                continue
+            holder = str(rec.get("holder") or "").strip()
+            if not holder:
+                continue
+            for key in rec.get("imported_keys") or ():
+                trie.insert(str(key), owner=holder, meta={"holder": holder, "subscription_id": sub_id})
+
+        leases_doc = _load_leases_doc_unlocked(root)
+        for _lkey, lrec in sorted((leases_doc.get("leases") or {}).items()):
+            if not isinstance(lrec, Mapping) or str(lrec.get("status") or "") != "active":
+                continue
+            exp = int(lrec.get("expires_at_epoch") or 0)
+            if exp > 0 and exp <= now_ep:
+                continue
+            l_sc = _normalize_scope(lrec.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+            if l_sc != norm_sub_scope:
+                continue
+            holder = str(lrec.get("holder") or "").strip()
+            if not holder:
+                continue
+            trie.insert(str(lrec["lease_key"]), owner=holder, meta={"holder": holder})
+            if lrec.get("parent_target_key"):
+                trie.insert(str(lrec["parent_target_key"]), owner=holder, meta={"holder": holder})
+
+        cursor_path = _notify_cursor_path(root, norm_sub_scope)
+        cursor_doc = _load_json_dict(
+            root,
+            cursor_path,
+            {
+                "version": 1,
+                "scope_id": norm_sub_scope,
+                "cursors_by_emitter_hash": {},
+                "last_notified_ms_by_holder": {},
+                "buffered_by_holder": {},
+            },
+        )
+        cursors_map: dict[str, int] = {
+            str(k): int(v or 0)
+            for k, v in (cursor_doc.get("cursors_by_emitter_hash") or {}).items()
+        }
+        last_ms_map: dict[str, int] = {
+            str(k): int(v)
+            for k, v in (cursor_doc.get("last_notified_ms_by_holder") or {}).items()
+        }
+        buffered_map: dict[str, list[dict[str, Any]]] = {
+            str(k): [dict(x) for x in v if isinstance(x, Mapping)]
+            for k, v in (cursor_doc.get("buffered_by_holder") or {}).items()
+            if isinstance(v, list)
+        }
+
+        emitter_scopes = [
+            sc
+            for sc in _discover_known_scopes_for_viewer(root, eff_viewer)
+            if sc == norm_sub_scope or _SCOPE_LATTICE.leq(sc, norm_sub_scope)
+        ]
+
+        for emit_sc in emitter_scopes:
+            emit_hash = _scope_hash(emit_sc)
+            last_seq = cursors_map.get(emit_hash, 0)
+            max_seen = last_seq
+            for rec in _load_jsonl_records(root, _notify_deltas_path(root, emit_sc)):
+                rseq = int(rec.get("seq") or 0)
+                if rseq <= last_seq:
+                    continue
+                max_seen = max(max_seen, rseq)
+                rkey = str(rec.get("key") or "").strip()
+                if not rkey:
+                    continue
+                try:
+                    parsed_key = cns_path_trie.parse_lease_key(rkey.split("~", 1)[0])
+                except ValueError:
+                    continue
+                matched_holders = sorted(
+                    {
+                        str(hit.entry.owner)
+                        for hit in trie.overlaps(parsed_key)
+                        if str(hit.entry.owner).strip()
+                    }
+                )
+                for h in matched_holders:
+                    buffered_map.setdefault(h, []).append(dict(rec))
+            cursors_map[emit_hash] = max_seen
+
+        # Flush per-holder buffers whose 500ms debounce window is open.
+        for holder in sorted(list(buffered_map.keys())):
+            pending = buffered_map.get(holder) or []
+            if not pending:
+                buffered_map.pop(holder, None)
+                continue
+            prev_ms = last_ms_map.get(holder)
+            if prev_ms is not None and eff_debounce_ms > 0 and (cur_ms - prev_ms) < eff_debounce_ms:
+                # Hold in per-holder buffer until the 500ms cooldown elapses.
+                continue
+
+            latest = pending[-1]
+            max_rank = max(int(d.get("rank") or 0) for d in pending)
+            max_epoch = max(int(d.get("epoch") or 0) for d in pending)
+            wire_delta = build_scoped_notify_delta(
+                str(latest.get("ev") or "CONTRACT_CHANGED"),
+                str(latest.get("key") or "path:unknown"),
+                old_sha=str(pending[0].get("old_sha8") or ""),
+                new_sha=str(latest.get("new_sha8") or ""),
+                rank=max_rank,
+                epoch=max_epoch,
+                ts=int(latest.get("ts") or now_ep),
+                max_bytes=eff_max_bytes,
+            )
+            wire_bytes = validate_scoped_notify_delta(wire_delta, max_bytes=eff_max_bytes)
+            delivery_rec = {
+                "holder": holder,
+                "scope_id": norm_sub_scope,
+                "coalesced_count": len(pending),
+                "keys": list(dict.fromkeys(str(d.get("key") or "") for d in pending)),
+                "wire_delta": wire_delta,
+                "wire_bytes": len(wire_bytes),
+                "delivered_at_ms": cur_ms,
+            }
+            cns_board._spi_append_jsonl(
+                root,
+                _holder_notifications_path(root, norm_sub_scope),
+                delivery_rec,
+                scope_id=norm_sub_scope,
+            )
+            deliveries.append(delivery_rec)
+            last_ms_map[holder] = cur_ms
+            buffered_map.pop(holder, None)
+
+        cursor_doc["cursors_by_emitter_hash"] = cursors_map
+        cursor_doc["last_notified_ms_by_holder"] = last_ms_map
+        cursor_doc["buffered_by_holder"] = buffered_map
+        cursor_doc["updated_at"] = _utc_now_iso()
+        write_kw: dict[str, Any] = {"scope_id": norm_sub_scope, "indent": 2}
+        if norm_sub_scope != cns_storage.SCOPE_PUBLIC:
+            write_kw["mode"] = 0o600
+        cns_board._spi_write_json(root, cursor_path, cursor_doc, **write_kw)
+
+    return {
+        "ok": True,
+        "subscriber_scope_id": norm_sub_scope,
+        "debounce_ms": eff_debounce_ms,
+        "delivered_count": len(deliveries),
+        "deliveries": deliveries,
+        "buffered_holders": sorted(buffered_map.keys()),
+    }
+
+
+def retarget_or_cancel_leases_for_percolation(
+    repo_root: Path | str,
+    *,
+    target_key: str,
+    scope_id: str,
+    retarget_to_key: str | None = None,
+    invalidation_epoch: int = 1,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> dict[str, Any]:
+    """Cancel or retarget active semantic leases in ``scope_id`` upon authorized percolation."""
+    root = _resolve_root(repo_root)
+    norm_scope = _normalize_scope(scope_id)
+    eff_viewer = _effective_viewer(viewer)
+    if not eff_viewer.can_see(norm_scope):
+        raise CortexPermissionError(
+            f"Viewer {eff_viewer.viewer_id!r} lacks clearance to modify leases in {norm_scope!r}"
+        )
+    parsed_target = cns_path_trie.parse_lease_key(target_key)
+    now_ep = _now_epoch()
+    affected: list[dict[str, Any]] = []
+
+    with cns_board._flock_path(_cortex_lock_path(root)):
+        doc = _load_leases_doc_unlocked(root)
+        leases: dict[str, dict[str, Any]] = doc["leases"]
+        trie = cns_path_trie.PathRadixTrie()
+        for rkey, rec in leases.items():
+            if not isinstance(rec, dict) or str(rec.get("status") or "") != "active":
+                continue
+            exp = int(rec.get("expires_at_epoch") or 0)
+            if exp > 0 and exp <= now_ep:
+                continue
+            rec_sc = _normalize_scope(rec.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+            if rec_sc != norm_scope:
+                continue
+            trie.insert(str(rec["lease_key"]), owner=str(rec.get("holder") or ""), meta={"record_key": rkey})
+            if rec.get("parent_target_key"):
+                trie.insert(str(rec["parent_target_key"]), owner=str(rec.get("holder") or ""), meta={"record_key": rkey})
+
+        hit_rkeys = sorted({str(h.entry.meta.get("record_key") or "") for h in trie.overlaps(parsed_target)} - {""})
+        changed = False
+        for rkey in hit_rkeys:
+            rec = leases.get(rkey)
+            if not isinstance(rec, dict) or str(rec.get("status") or "") != "active":
+                continue
+            rec["claim_epoch"] = int(rec.get("claim_epoch") or 1) + 1
+            rec["fencing_token"] = rec["claim_epoch"]
+            rec["invalidation_epoch"] = max(1, int(invalidation_epoch))
+            if retarget_to_key:
+                rec["status"] = "retargeted"
+                rec["retargeted_to_key"] = str(retarget_to_key)
+            else:
+                rec["status"] = "falsified_cancelled"
+            rec["updated_at"] = _utc_now_iso()
+            affected.append(dict(rec))
+            changed = True
+
+        if changed:
+            _save_leases_doc_unlocked(root, doc)
+
+    for item in affected:
+        _sync_lease_to_sqlite(root, item, use_sqlite=False)
+    return {
+        "ok": True,
+        "scope_id": norm_scope,
+        "affected_count": len(affected),
+        "affected_leases": affected,
+    }
+
+
+def query_changed_since(
+    repo_root: Path | str,
+    *,
+    since_seq: int = 0,
+    since_notify_seq: int = 0,
+    since_ts: int | None = None,
+    scope_id: str | None = None,
+    keys: Sequence[str] | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Pull-based ``cns cortex query changed-since`` helper obeying Zero-Back-Edge ``PRIV-06``."""
+    root = _resolve_root(repo_root)
+    eff_viewer = _effective_viewer(viewer)
+    target_scope = _normalize_scope(scope_id) if scope_id else None
+    if target_scope is not None and not eff_viewer.can_see(target_scope):
+        raise CortexPermissionError(
+            f"Viewer {eff_viewer.viewer_id!r} lacks clearance for scope {target_scope!r}"
+        )
+    min_seq = max(0, int(since_seq))
+    min_nseq = max(0, int(since_notify_seq))
+    eff_limit = max(1, min(1000, int(limit)))
+
+    filter_trie: cns_path_trie.PathRadixTrie | None = None
+    if keys:
+        filter_trie = cns_path_trie.PathRadixTrie()
+        for k in keys:
+            if str(k).strip():
+                filter_trie.insert(_normalize_subscription_key(k), owner="query")
+
+    def _matches_keys(raw_k: str) -> bool:
+        if filter_trie is None:
+            return True
+        try:
+            pk = cns_path_trie.parse_lease_key(raw_k.split("~", 1)[0])
+        except ValueError:
+            return False
+        return len(filter_trie.overlaps(pk)) > 0
+
+    invalidations = _load_invalidations_map(root, eff_viewer)
+    facts_out: list[dict[str, Any]] = []
+    for _hint, path in _discover_scope_files(root, "facts.jsonl"):
+        for rec in _load_jsonl_records(root, path):
+            rec_sc = _normalize_scope(rec.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+            if not _scope_visible_to_viewer(rec_sc, eff_viewer, target_scope=target_scope):
+                continue
+            if int(rec.get("seq") or 0) <= min_seq:
+                continue
+            if not _matches_keys(str(rec.get("target_key") or "")):
+                continue
+            fid = str(rec.get("fact_id") or "")
+            item = dict(rec)
+            item["invalidated"] = fid in invalidations
+            facts_out.append(item)
+
+    facts_out.sort(key=lambda r: (int(r.get("seq") or 0), str(r.get("fact_id") or "")))
+
+    notify_out: list[dict[str, Any]] = []
+    for sc in _discover_known_scopes_for_viewer(root, eff_viewer):
+        if not _scope_visible_to_viewer(sc, eff_viewer, target_scope=target_scope):
+            continue
+        for rec in _load_jsonl_records(root, _notify_deltas_path(root, sc)):
+            if int(rec.get("seq") or 0) <= min_nseq:
+                continue
+            if since_ts is not None and int(rec.get("ts") or 0) < int(since_ts):
+                continue
+            if not _matches_keys(str(rec.get("key") or "")):
+                continue
+            notify_out.append(dict(rec))
+
+    notify_out.sort(key=lambda r: (int(r.get("ts") or 0), int(r.get("seq") or 0)))
+
+    return {
+        "ok": True,
+        "mode": "changed-since",
+        "scope_id": target_scope,
+        "facts": facts_out[:eff_limit],
+        "notify_deltas": notify_out[:eff_limit],
+        "fact_count": min(len(facts_out), eff_limit),
+        "notify_count": min(len(notify_out), eff_limit),
+    }
+
+
+def query_who_owns(
+    repo_root: Path | str,
+    target_key: str,
+    *,
+    scope_id: str | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> dict[str, Any]:
+    """Pull-based ``cns cortex query who-owns`` helper strictly clamped to visible scopes (0 back-edges)."""
+    root = _resolve_root(repo_root)
+    eff_viewer = _effective_viewer(viewer)
+    target_scope = _normalize_scope(scope_id) if scope_id else None
+    if target_scope is not None and not eff_viewer.can_see(target_scope):
+        raise CortexPermissionError(
+            f"Viewer {eff_viewer.viewer_id!r} lacks clearance for scope {target_scope!r}"
+        )
+    parsed_key = cns_path_trie.parse_lease_key(_normalize_subscription_key(target_key))
+    now_ep = _now_epoch()
+
+    owners: list[dict[str, Any]] = []
+    leases_doc = _load_leases_doc_unlocked(root)
+    lease_trie = cns_path_trie.PathRadixTrie()
+    active_map: dict[str, dict[str, Any]] = {}
+    for rkey, rec in sorted((leases_doc.get("leases") or {}).items()):
+        if not isinstance(rec, dict) or str(rec.get("status") or "") != "active":
+            continue
+        exp = int(rec.get("expires_at_epoch") or 0)
+        if exp > 0 and exp <= now_ep:
+            continue
+        rec_sc = _normalize_scope(rec.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+        if not _scope_visible_to_viewer(rec_sc, eff_viewer, target_scope=target_scope):
+            continue
+        active_map[rkey] = rec
+        lease_trie.insert(str(rec["lease_key"]), owner=str(rec.get("holder") or ""), meta={"record_key": rkey})
+        if rec.get("parent_target_key"):
+            lease_trie.insert(str(rec["parent_target_key"]), owner=str(rec.get("holder") or ""), meta={"record_key": rkey})
+
+    matched_rkeys = sorted({str(h.entry.meta.get("record_key") or "") for h in lease_trie.overlaps(parsed_key)} - {""})
+    for rkey in matched_rkeys:
+        rec = active_map[rkey]
+        owners.append(
+            {
+                "holder": str(rec.get("holder") or ""),
+                "lease_key": str(rec.get("lease_key") or ""),
+                "lease_mode": str(rec.get("lease_mode") or "exclusive"),
+                "card_id": str(rec.get("card_id") or ""),
+                "scope_id": str(rec.get("scope_id") or cns_storage.SCOPE_PUBLIC),
+                "claim_epoch": int(rec.get("claim_epoch") or 1),
+            }
+        )
+
+    subscribers: list[dict[str, Any]] = []
+    for sc in _discover_known_scopes_for_viewer(root, eff_viewer):
+        if not _scope_visible_to_viewer(sc, eff_viewer, target_scope=target_scope):
+            continue
+        sc_trie = build_scope_reverse_dependency_trie(root, scope_id=sc, viewer=eff_viewer)
+        seen_subs: set[str] = set()
+        for hit in sc_trie.overlaps(parsed_key):
+            sid = str(hit.entry.meta.get("subscription_id") or "")
+            if sid and sid not in seen_subs:
+                seen_subs.add(sid)
+                subscribers.append(
+                    {
+                        "holder": str(hit.entry.meta.get("holder") or ""),
+                        "card_id": str(hit.entry.meta.get("card_id") or ""),
+                        "branch": str(hit.entry.meta.get("branch") or ""),
+                        "scope_id": sc,
+                    }
+                )
+
+    return {
+        "ok": True,
+        "mode": "who-owns",
+        "target_key": parsed_key.normalized,
+        "scope_id": target_scope,
+        "owners": owners,
+        "owner_count": len(owners),
+        "subscribers": subscribers,
+        "subscriber_count": len(subscribers),
+    }
+
+
+def query_cold_scopes(
+    repo_root: Path | str,
+    *,
+    idle_seconds: int | None = None,
+    now_epoch: int | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Pull-based ``cns cortex query cold-scopes`` helper strictly filtered by ``ViewerContext``."""
+    root = _resolve_root(repo_root)
+    eff_viewer = _effective_viewer(viewer)
+    ncfg = load_cortex_notify_config(root, cfg=cfg)
+    eff_idle = (
+        max(1, int(idle_seconds))
+        if idle_seconds is not None
+        else int(ncfg["cold_scope_idle_seconds"])
+    )
+    cur_ep = int(now_epoch) if now_epoch is not None else _now_epoch()
+
+    known_scopes = _discover_known_scopes_for_viewer(root, eff_viewer)
+    if eff_viewer.can_see(cns_storage.SCOPE_PUBLIC) and cns_storage.SCOPE_PUBLIC not in known_scopes:
+        known_scopes = [cns_storage.SCOPE_PUBLIC, *known_scopes]
+
+    leases_doc = _load_leases_doc_unlocked(root)
+    active_by_scope: dict[str, int] = {}
+    for rec in (leases_doc.get("leases") or {}).values():
+        if not isinstance(rec, Mapping) or str(rec.get("status") or "") != "active":
+            continue
+        exp = int(rec.get("expires_at_epoch") or 0)
+        if exp > 0 and exp <= cur_ep:
+            continue
+        rec_sc = _normalize_scope(rec.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+        if not eff_viewer.can_see(rec_sc):
+            continue
+        active_by_scope[rec_sc] = active_by_scope.get(rec_sc, 0) + 1
+
+    cold_scopes: list[dict[str, Any]] = []
+    hot_scopes: list[dict[str, Any]] = []
+    for sc in sorted(set(known_scopes)):
+        if not eff_viewer.can_see(sc):
+            continue
+        active_cnt = active_by_scope.get(sc, 0)
+        latest_ts = 0
+        for rec in _load_jsonl_records(root, _notify_deltas_path(root, sc)):
+            latest_ts = max(latest_ts, int(rec.get("ts") or 0))
+        for rec in _load_jsonl_records(root, _facts_path(root, sc)):
+            raw_iso = str(rec.get("created_at") or "").strip()
+            if raw_iso.endswith("Z"):
+                raw_iso = raw_iso[:-1] + "+00:00"
+            if raw_iso:
+                try:
+                    dt = datetime.fromisoformat(raw_iso)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    latest_ts = max(latest_ts, int(dt.timestamp()))
+                except ValueError:
+                    pass
+        is_cold = (active_cnt == 0) and (latest_ts == 0 or (cur_ep - latest_ts) >= eff_idle)
+        info = {
+            "scope_id": sc,
+            "scope_hash": _scope_hash(sc),
+            "active_leases": active_cnt,
+            "last_activity_epoch": latest_ts,
+            "idle_for_seconds": (cur_ep - latest_ts) if latest_ts > 0 else None,
+            "cold": is_cold,
+        }
+        if is_cold:
+            cold_scopes.append(info)
+        else:
+            hot_scopes.append(info)
+
+    return {
+        "ok": True,
+        "mode": "cold-scopes",
+        "idle_seconds": eff_idle,
+        "cold_scopes": cold_scopes,
+        "hot_scopes": hot_scopes,
+        "cold_count": len(cold_scopes),
+    }
+
+
+def cortex_query(
+    repo_root: Path | str,
+    mode: str,
+    *,
+    target_key: str = "",
+    since_seq: int = 0,
+    since_notify_seq: int = 0,
+    since_ts: int | None = None,
+    idle_seconds: int | None = None,
+    now_epoch: int | None = None,
+    scope_id: str | None = None,
+    keys: Sequence[str] | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    limit: int = 200,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Unified pull dispatcher for ``cns cortex query {changed-since,who-owns,cold-scopes}``."""
+    clean_mode = str(mode or "").strip().lower().replace("_", "-")
+    if clean_mode == "changed-since":
+        return query_changed_since(
+            repo_root,
+            since_seq=since_seq,
+            since_notify_seq=since_notify_seq,
+            since_ts=since_ts,
+            scope_id=scope_id,
+            keys=keys,
+            viewer=viewer,
+            limit=limit,
+        )
+    if clean_mode == "who-owns":
+        return query_who_owns(
+            repo_root,
+            target_key,
+            scope_id=scope_id,
+            viewer=viewer,
+        )
+    if clean_mode == "cold-scopes":
+        return query_cold_scopes(
+            repo_root,
+            idle_seconds=idle_seconds,
+            now_epoch=now_epoch,
+            viewer=viewer,
+            cfg=cfg,
+        )
+    raise ValueError(
+        f"Invalid cortex query mode {mode!r}; expected one of {', '.join(VALID_CORTEX_QUERY_MODES)}"
+    )

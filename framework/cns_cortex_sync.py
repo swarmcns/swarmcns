@@ -54,6 +54,7 @@ StalePodEpochError = cns_multipod.StalePodEpochError
 
 CORTEX_REF_PREFIX: str = "refs/cns/cortex"
 CORTEX_RECEIPT_REF_PREFIX: str = "refs/cns/cortex-receipts"
+SCOPED_NOTIFY_REF_PREFIX: str = "refs/cns/notify"
 FLEET_DIR_NAME: str = "fleet"
 FLEET_PODS_FILENAME: str = "pods.json"
 SYNC_CURSOR_FILENAME: str = "sync_cursors.json"
@@ -1083,6 +1084,157 @@ class GitRefCortexSync:
             "inspected": len(facts),
             **push_res,
         }
+
+    def push_scoped_notifications(
+        self,
+        deltas: Sequence[Mapping[str, Any]],
+        *,
+        scope_id: str = cns_storage.SCOPE_PUBLIC,
+        is_public_remote: bool = False,
+        remote_push_writable: bool = True,
+        repo_security_ok: bool = True,
+        pod_epoch: int | None = None,
+    ) -> dict[str, Any]:
+        """Push ``<= 240B`` zero-prose ``Scoped Notify`` deltas to ``refs/cns/notify/<scope_hash>/<pod_id>``."""
+        if __package__:
+            from . import cns_privacy as _cpriv
+        else:  # pragma: no cover
+            import cns_privacy as _cpriv  # type: ignore[no-redef]
+
+        _ensure_bare_mirror(self.mirror_path, self.git_bin)
+        eff_epoch = cns_multipod.assert_pod_epoch_current(
+            self.pod_id,
+            pod_epoch if pod_epoch is not None else self.pod_epoch,
+            carrier_path=self.mirror_path,
+            repo_root=self.repo_root,
+            surface="cortex_notify_push",
+            git_bin=self.git_bin,
+        )
+        norm_scope = _normalize_scope(scope_id)
+        route = _cpriv.route_shadow_ref_sync(
+            self.repo_root,
+            op="push_notify",
+            scope_id=norm_scope,
+            pod_id=self.pod_id,
+            remote_push_writable=remote_push_writable,
+            repo_security_ok=repo_security_ok,
+            is_public_remote=is_public_remote,
+        )
+        if route["decision"] != "allow_push_notify":
+            return {
+                "ok": True,
+                "pod_id": self.pod_id,
+                "pod_epoch": eff_epoch,
+                "scope_id": norm_scope,
+                "decision": route["decision"],
+                "pushed": 0,
+                "skipped_private": len(deltas) if route["decision"] == "skip_local_only_private" else 0,
+                "ref_name": route["ref_name"],
+            }
+
+        validated_lines: list[bytes] = []
+        validated_objs: list[dict[str, Any]] = []
+        for raw_d in deltas:
+            if not isinstance(raw_d, Mapping):
+                continue
+            wire_bytes = cns_cortex.validate_scoped_notify_delta(raw_d)
+            validated_lines.append(wire_bytes)
+            validated_objs.append(dict(raw_d))
+
+        ref_name = route["ref_name"]
+        lock_file = self.mirror_path / "cns-cortex-coalescer.lock"
+        with cns_board._flock_path(lock_file):
+            old_oid = self._read_ref_oid(ref_name)
+            existing_by_key: dict[tuple[int, str, str], dict[str, Any]] = {}
+            if old_oid != ZERO_OID:
+                for ex in self._read_ref_records(old_oid):
+                    k = (int(ex.get("seq") or 0), str(ex.get("ev") or ""), str(ex.get("key") or ""))
+                    existing_by_key[k] = ex
+            added = 0
+            for obj in validated_objs:
+                k = (int(obj.get("seq") or 0), str(obj.get("ev") or ""), str(obj.get("key") or ""))
+                if k not in existing_by_key:
+                    added += 1
+                existing_by_key[k] = obj
+            if added == 0 and old_oid != ZERO_OID:
+                return {
+                    "ok": True,
+                    "pod_id": self.pod_id,
+                    "pod_epoch": eff_epoch,
+                    "scope_id": norm_scope,
+                    "decision": route["decision"],
+                    "pushed": 0,
+                    "skipped_private": 0,
+                    "ref_name": ref_name,
+                    "oid": old_oid,
+                }
+            ordered = sorted(existing_by_key.values(), key=lambda r: (int(r.get("seq") or 0), int(r.get("ts") or 0)))
+            blob = (
+                b"\n".join(cns_cortex.validate_scoped_notify_delta(r) for r in ordered)
+                + (b"\n" if ordered else b"")
+            )
+            hp = _run_git(self.git_bin, self.mirror_path, ["hash-object", "-w", "--stdin"], input_bytes=blob)
+            if hp.returncode != 0:
+                raise CortexSyncError(
+                    f"git hash-object failed on notify ref: {hp.stderr.decode('utf-8', errors='replace').strip()}"
+                )
+            new_oid = hp.stdout.decode("utf-8", errors="replace").strip()
+            up = _run_git(self.git_bin, self.mirror_path, ["update-ref", ref_name, new_oid, old_oid])
+            if up.returncode != 0:
+                raise CortexSyncError(
+                    f"git update-ref {ref_name} failed: {up.stderr.decode('utf-8', errors='replace').strip()}"
+                )
+        return {
+            "ok": True,
+            "pod_id": self.pod_id,
+            "pod_epoch": eff_epoch,
+            "scope_id": norm_scope,
+            "decision": route["decision"],
+            "pushed": added,
+            "skipped_private": 0,
+            "ref_name": ref_name,
+            "oid": new_oid,
+        }
+
+    def pull_scoped_notifications(
+        self,
+        *,
+        scope_id: str = cns_storage.SCOPE_PUBLIC,
+        exclude_pod: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Pull ``<= 240B`` zero-prose ``Scoped Notify`` deltas from sibling pods in ``scope_id``."""
+        _ensure_bare_mirror(self.mirror_path, self.git_bin)
+        norm_scope = _normalize_scope(scope_id)
+        if _is_local_private_scope(norm_scope):
+            raise CortexSyncSecurityError(
+                "Refusing to pull local_private Scoped Notify deltas from shared Git mirror (PRIV-06)"
+            )
+        prefix = f"{SCOPED_NOTIFY_REF_PREFIX}/{_scope_hash(norm_scope)}/"
+        fp = _run_git(
+            self.git_bin,
+            self.mirror_path,
+            ["for-each-ref", "--format=%(refname) %(objectname)", prefix],
+        )
+        if fp.returncode != 0:
+            return []
+        rows: list[dict[str, Any]] = []
+        for line in fp.stdout.decode("utf-8", errors="replace").splitlines():
+            parts = line.strip().split()
+            if len(parts) != 2:
+                continue
+            ref_name, oid = parts
+            ref_pod = ref_name[len(prefix) :].split("/", 1)[0]
+            if exclude_pod and ref_pod == exclude_pod:
+                continue
+            for rec in self._read_ref_records(oid):
+                try:
+                    cns_cortex.validate_scoped_notify_delta(rec)
+                except ValueError:
+                    continue
+                rows.append(dict(rec))
+        rows.sort(key=lambda r: (int(r.get("ts") or 0), int(r.get("seq") or 0)))
+        return rows[: max(1, min(MAX_DELTA_LIMIT, int(limit)))]
 
 
 def _default_http_transport(

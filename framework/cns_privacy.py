@@ -23,6 +23,7 @@ from __future__ import annotations
 import fnmatch
 import contextlib
 import hashlib
+import hmac
 import inspect
 import json
 import logging
@@ -129,6 +130,15 @@ REF_SYNC_OPS: tuple[str, ...] = (
     "push_board",
 )
 
+EXTENDED_REF_SYNC_OPS: tuple[str, ...] = (
+    "pull",
+    "push_lease",
+    "push_board",
+    "push_shadow",
+    "push_notify",
+    "push_checkpoint",
+)
+
 REF_SYNC_SCOPES: tuple[str, ...] = (
     "public",
     "repo_private",
@@ -144,6 +154,27 @@ REF_SYNC_DECISIONS: tuple[str, ...] = (
     "deny_unverified_repo",
     "deny_secret_or_priv06",
 )
+
+EXTENDED_REF_SYNC_DECISIONS: tuple[str, ...] = (
+    "allow_pull",
+    "allow_push_lease",
+    "allow_push_board",
+    "allow_push_shadow",
+    "allow_push_notify",
+    "allow_push_checkpoint",
+    "skip_local_only_private",
+    "degrade_read_only_local",
+    "deny_unverified_repo",
+    "deny_secret_or_priv06",
+)
+
+LIVE_SHADOW_REF_PREFIX: str = "refs/cns/live"
+SCOPED_NOTIFY_REF_PREFIX: str = "refs/cns/notify"
+CHECKPOINT_REF_PREFIX: str = "refs/cns/checkpoints"
+_OPAQUE_SHADOW_REF_RE = re.compile(
+    r"^refs/cns/live/([0-9a-f]{16})/([A-Za-z0-9][A-Za-z0-9._-]{0,63})/([0-9a-f]{16})$"
+)
+_SAFE_POD_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 _LOCAL_PRIVATE_ONLY_CATEGORIES: frozenset[str] = frozenset(
     {
@@ -408,9 +439,11 @@ def evaluate_ref_sync_privacy_gate(
     has_secret_or_priv06: bool,
     remote_push_writable: bool,
 ) -> str:
-    """Pure 144-state finite decision gate for ``refs/cns/*`` pull/push privacy & fork safety.
+    """Pure finite decision gate for ``refs/cns/*`` pull/push privacy & fork safety.
 
-    Deterministic 144-state truth table (3 x 2 x 3 x 2 x 2 x 2 -> 7 outcomes),
+    Covers both the base 144-state v2.8.0 matrix (``pull``, ``push_lease``,
+    ``push_board`` -> 7 outcomes) and the extended 288-state v2.14.0 matrix
+    (adding ``push_shadow``, ``push_notify``, ``push_checkpoint`` -> 10 outcomes),
     exported directly to Lean 4 in ``CnsFormal/RefSyncPrivacyGateMatrix.lean``.
 
     Precedence (fail-closed):
@@ -420,9 +453,10 @@ def evaluate_ref_sync_privacy_gate(
          ``posture_allows_repo_private``) -> ``"skip_local_only_private"`` (PRIV-06).
       4. ``has_secret_or_priv06`` -> ``"deny_secret_or_priv06"`` (PRIV-06 / PRIV-08).
       5. ``not remote_push_writable`` -> ``"degrade_read_only_local"`` (fork safety).
-      6. ``"allow_push_lease"`` / ``"allow_push_board"``.
+      6. ``"allow_push_lease"`` / ``"allow_push_board"`` / ``"allow_push_shadow"`` /
+         ``"allow_push_notify"`` / ``"allow_push_checkpoint"``.
     """
-    if op not in REF_SYNC_OPS:
+    if op not in EXTENDED_REF_SYNC_OPS:
         raise ValueError(f"Invalid ref sync op: {op!r}")
     if scope not in REF_SYNC_SCOPES:
         raise ValueError(f"Invalid ref sync scope: {scope!r}")
@@ -437,7 +471,149 @@ def evaluate_ref_sync_privacy_gate(
         return "deny_secret_or_priv06"
     if not bool(remote_push_writable):
         return "degrade_read_only_local"
-    return "allow_push_lease" if op == "push_lease" else "allow_push_board"
+    if op == "push_lease":
+        return "allow_push_lease"
+    if op == "push_board":
+        return "allow_push_board"
+    if op == "push_shadow":
+        return "allow_push_shadow"
+    if op == "push_notify":
+        return "allow_push_notify"
+    return "allow_push_checkpoint"
+
+
+def compute_opaque_shadow_ref(
+    scope_id: str,
+    pod_id: str,
+    slot_key: str,
+    *,
+    hmac_secret: bytes | str,
+) -> dict[str, str]:
+    """Compute an opaque live shadow ref ``refs/cns/live/<scope_hash>/<pod_id>/<hmac_slot_16>``.
+
+    Embeds zero plaintext scope IDs, card IDs, branch names, or private symbols in the ref name.
+    """
+    clean_scope = str(scope_id or "").strip()
+    if not clean_scope:
+        raise ValueError("scope_id must be non-empty")
+    clean_pod = str(pod_id or "").strip()
+    if not _SAFE_POD_TOKEN_RE.fullmatch(clean_pod):
+        raise ValueError(f"Invalid pod_id for shadow ref: {pod_id!r}")
+    clean_slot = str(slot_key or "").strip()
+    if not clean_slot:
+        raise ValueError("slot_key must be non-empty")
+    secret_bytes = (
+        hmac_secret.encode("utf-8")
+        if isinstance(hmac_secret, str)
+        else bytes(hmac_secret)
+    )
+    if not secret_bytes:
+        raise ValueError("hmac_secret must be non-empty")
+
+    scope_hash_16 = hashlib.sha256(clean_scope.encode("utf-8")).hexdigest()[:16]
+    hmac_slot_16 = hmac.new(
+        secret_bytes,
+        f"{clean_pod}|{clean_scope}|{clean_slot}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+    ref_name = f"{LIVE_SHADOW_REF_PREFIX}/{scope_hash_16}/{clean_pod}/{hmac_slot_16}"
+    return {
+        "ref_name": ref_name,
+        "scope_hash": scope_hash_16,
+        "pod_id": clean_pod,
+        "hmac_slot_16": hmac_slot_16,
+    }
+
+
+def validate_opaque_shadow_ref_name(ref_name: str) -> bool:
+    """Return True iff ``ref_name`` matches ``refs/cns/live/<16-hex>/<pod_id>/<16-hex>``."""
+    return bool(_OPAQUE_SHADOW_REF_RE.fullmatch(str(ref_name or "").strip()))
+
+
+def route_shadow_ref_sync(
+    repo_root: Path | str,
+    *,
+    op: str = "push_shadow",
+    scope_id: str = "public",
+    pod_id: str = "pod-local",
+    slot_key: str = "default",
+    hmac_secret: bytes | str = b"cns-shadow-default-key",
+    has_secret_or_priv06: bool = False,
+    remote_push_writable: bool = True,
+    repo_security_ok: bool = True,
+    is_public_remote: bool = False,
+    policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate extended ``RefSyncPrivacyGateMatrix`` routing for shadow, notify, and checkpoint refs."""
+    clean_op = str(op or "").strip()
+    if clean_op not in EXTENDED_REF_SYNC_OPS:
+        raise ValueError(f"Unsupported ref sync op: {op!r}")
+
+    clean_scope = str(scope_id or "").strip()
+    if not clean_scope:
+        raise ValueError("scope_id must be non-empty")
+
+    if clean_scope in REF_SYNC_SCOPES:
+        mapped_scope = clean_scope
+    else:
+        # Custom isolated tenant/mount/stream scopes clamp fail-closed to local_private on public remotes.
+        mapped_scope = "local_private" if is_public_remote else "repo_private"
+
+    root = Path(repo_root).expanduser().resolve()
+    eff_policy = policy if isinstance(policy, dict) else load_privacy_policy(root)
+    posture = str(eff_policy.get("repo_posture") or "private_may_publish").strip().lower()
+    posture_allows_repo_private = bool(
+        (not is_public_remote) and posture in ("private_team", "local_only")
+    )
+
+    decision = evaluate_ref_sync_privacy_gate(
+        clean_op,
+        bool(repo_security_ok),
+        mapped_scope,
+        posture_allows_repo_private,
+        bool(has_secret_or_priv06),
+        bool(remote_push_writable),
+    )
+
+    scope_hash_16 = hashlib.sha256(clean_scope.encode("utf-8")).hexdigest()[:16]
+    clean_pod = str(pod_id or "").strip()
+    if not _SAFE_POD_TOKEN_RE.fullmatch(clean_pod):
+        raise ValueError(f"Invalid pod_id: {pod_id!r}")
+
+    ref_meta: dict[str, str] = {"scope_hash": scope_hash_16, "pod_id": clean_pod}
+    if clean_op == "push_shadow":
+        ref_meta = compute_opaque_shadow_ref(
+            clean_scope,
+            clean_pod,
+            slot_key,
+            hmac_secret=hmac_secret,
+        )
+    elif clean_op == "push_notify":
+        ref_meta["ref_name"] = f"{SCOPED_NOTIFY_REF_PREFIX}/{scope_hash_16}/{clean_pod}"
+    elif clean_op == "push_checkpoint":
+        ref_meta["ref_name"] = f"{CHECKPOINT_REF_PREFIX}/{scope_hash_16}/{clean_pod}"
+    else:
+        ref_meta["ref_name"] = ""
+
+    push_allowed = decision in (
+        "allow_push_lease",
+        "allow_push_board",
+        "allow_push_shadow",
+        "allow_push_notify",
+        "allow_push_checkpoint",
+    )
+    return {
+        "ok": True,
+        "op": clean_op,
+        "scope_id": clean_scope,
+        "mapped_scope": mapped_scope,
+        "repo_posture": posture,
+        "posture_allows_repo_private": posture_allows_repo_private,
+        "decision": decision,
+        "allowed": bool(decision == "allow_pull" if clean_op == "pull" else push_allowed),
+        "push_allowed": push_allowed,
+        **ref_meta,
+    }
 
 
 def normalize_visibility(val: Any) -> str:
@@ -6478,9 +6654,13 @@ def evaluate_privacy_gate_with_plugins(
 
 
 __all__ = [
+    "CHECKPOINT_REF_PREFIX",
     "DEFAULT_FORCE_PRIVATE_CATEGORIES",
     "DEFAULT_FORCE_PRIVATE_TAGS",
     "DEFAULT_PRIVATE_STORAGE_ROOT",
+    "EXTENDED_REF_SYNC_DECISIONS",
+    "EXTENDED_REF_SYNC_OPS",
+    "LIVE_SHADOW_REF_PREFIX",
     "PRIVACY_GATE_DECISIONS",
     "PRIVACY_HOOK_END",
     "PRIVACY_HOOK_START",
@@ -6488,6 +6668,7 @@ __all__ = [
     "REF_SYNC_DECISIONS",
     "REF_SYNC_OPS",
     "REF_SYNC_SCOPES",
+    "SCOPED_NOTIFY_REF_PREFIX",
     "SCOPED_PRIVATE_DEPARTMENTS",
     "STORAGE_TIERS",
     "VALID_REPO_POSTURES",
@@ -6502,6 +6683,7 @@ __all__ = [
     "check_priv06_references",
     "check_privacy",
     "classify_content_privacy",
+    "compute_opaque_shadow_ref",
     "compute_privacy_policy_sha256",
     "enforce_card_write_privacy",
     "evaluate_card_privacy_gate",
@@ -6524,5 +6706,7 @@ __all__ = [
     "pin_repo_privacy_posture",
     "resolve_repo_posture",
     "revoke_privacy_exception",
+    "route_shadow_ref_sync",
+    "validate_opaque_shadow_ref_name",
     "verify_repo_privacy_pin",
 ]

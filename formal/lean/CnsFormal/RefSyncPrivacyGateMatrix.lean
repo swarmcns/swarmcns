@@ -299,4 +299,495 @@ theorem push_allowed_iff_all_preconditions
   cases op <;> cases repoSecurityOk <;> cases scope <;>
     cases postureAllowsRepoPrivate <;> cases hasSecretOrPriv06 <;> cases remotePushWritable <;> decide
 
+-- ---------------------------------------------------------------------------
+-- Extended 288-State Ref Sync Gate (push_shadow, push_notify, push_checkpoint)
+-- ---------------------------------------------------------------------------
+
+inductive ExtendedRefSyncOp where
+  | pull
+  | push_lease
+  | push_board
+  | push_shadow
+  | push_notify
+  | push_checkpoint
+  deriving DecidableEq, Repr, BEq
+
+inductive ExtendedRefSyncDecision where
+  | allow_pull
+  | allow_push_lease
+  | allow_push_board
+  | allow_push_shadow
+  | allow_push_notify
+  | allow_push_checkpoint
+  | skip_local_only_private
+  | degrade_read_only_local
+  | deny_unverified_repo
+  | deny_secret_or_priv06
+  deriving DecidableEq, Repr, BEq
+
+def isExtendedPushAllowed : ExtendedRefSyncDecision → Bool
+  | ExtendedRefSyncDecision.allow_push_lease => true
+  | ExtendedRefSyncDecision.allow_push_board => true
+  | ExtendedRefSyncDecision.allow_push_shadow => true
+  | ExtendedRefSyncDecision.allow_push_notify => true
+  | ExtendedRefSyncDecision.allow_push_checkpoint => true
+  | _ => false
+
+def allowDecisionForExtendedPush : ExtendedRefSyncOp → ExtendedRefSyncDecision
+  | ExtendedRefSyncOp.pull => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.push_lease => ExtendedRefSyncDecision.allow_push_lease
+  | ExtendedRefSyncOp.push_board => ExtendedRefSyncDecision.allow_push_board
+  | ExtendedRefSyncOp.push_shadow => ExtendedRefSyncDecision.allow_push_shadow
+  | ExtendedRefSyncOp.push_notify => ExtendedRefSyncDecision.allow_push_notify
+  | ExtendedRefSyncOp.push_checkpoint => ExtendedRefSyncDecision.allow_push_checkpoint
+
+def evalExtendedRefSyncPrivacyGateModel
+    (op : ExtendedRefSyncOp) (repoSecurityOk : Bool) (scope : RefSyncScope)
+    (postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable : Bool) : ExtendedRefSyncDecision :=
+  if !repoSecurityOk then ExtendedRefSyncDecision.deny_unverified_repo
+  else match op with
+    | ExtendedRefSyncOp.pull => ExtendedRefSyncDecision.allow_pull
+    | _ =>
+        if scope == RefSyncScope.scope_local_private ||
+           (scope == RefSyncScope.scope_repo_private && !postureAllowsRepoPrivate) then
+          ExtendedRefSyncDecision.skip_local_only_private
+        else if hasSecretOrPriv06 then ExtendedRefSyncDecision.deny_secret_or_priv06
+        else if !remotePushWritable then ExtendedRefSyncDecision.degrade_read_only_local
+        else allowDecisionForExtendedPush op
+
+/-- 288-state Extended Ref Sync Privacy Gate (`pull`, `push_lease`, `push_board`,
+    `push_shadow`, `push_notify`, `push_checkpoint`) exported directly from
+    `cns_privacy.evaluate_ref_sync_privacy_gate`. -/
+def evaluateExtendedRefSyncPrivacyGate :
+    ExtendedRefSyncOp → Bool → RefSyncScope → Bool → Bool → Bool → ExtendedRefSyncDecision
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_public, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_public, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_public, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_public, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_public, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_public, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_public, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_public, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_repo_private, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_repo_private, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_repo_private, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_repo_private, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_repo_private, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_repo_private, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_repo_private, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_repo_private, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_local_private, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_local_private, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_local_private, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_local_private, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_local_private, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_local_private, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_local_private, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, false, RefSyncScope.scope_local_private, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_public, false, false, false => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_public, false, false, true => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_public, false, true, false => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_public, false, true, true => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_public, true, false, false => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_public, true, false, true => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_public, true, true, false => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_public, true, true, true => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_repo_private, false, false, false => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_repo_private, false, false, true => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_repo_private, false, true, false => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_repo_private, false, true, true => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_repo_private, true, false, false => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_repo_private, true, false, true => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_repo_private, true, true, false => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_repo_private, true, true, true => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_local_private, false, false, false => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_local_private, false, false, true => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_local_private, false, true, false => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_local_private, false, true, true => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_local_private, true, false, false => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_local_private, true, false, true => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_local_private, true, true, false => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.pull, true, RefSyncScope.scope_local_private, true, true, true => ExtendedRefSyncDecision.allow_pull
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_public, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_public, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_public, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_public, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_public, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_public, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_public, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_public, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_repo_private, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_repo_private, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_repo_private, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_repo_private, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_repo_private, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_repo_private, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_repo_private, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_repo_private, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_local_private, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_local_private, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_local_private, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_local_private, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_local_private, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_local_private, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_local_private, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, false, RefSyncScope.scope_local_private, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_public, false, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_public, false, false, true => ExtendedRefSyncDecision.allow_push_lease
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_public, false, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_public, false, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_public, true, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_public, true, false, true => ExtendedRefSyncDecision.allow_push_lease
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_public, true, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_public, true, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_repo_private, false, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_repo_private, false, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_repo_private, false, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_repo_private, false, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_repo_private, true, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_repo_private, true, false, true => ExtendedRefSyncDecision.allow_push_lease
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_repo_private, true, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_repo_private, true, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_local_private, false, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_local_private, false, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_local_private, false, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_local_private, false, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_local_private, true, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_local_private, true, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_local_private, true, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_lease, true, RefSyncScope.scope_local_private, true, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_public, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_public, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_public, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_public, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_public, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_public, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_public, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_public, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_repo_private, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_repo_private, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_repo_private, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_repo_private, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_repo_private, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_repo_private, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_repo_private, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_repo_private, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_local_private, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_local_private, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_local_private, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_local_private, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_local_private, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_local_private, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_local_private, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, false, RefSyncScope.scope_local_private, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_public, false, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_public, false, false, true => ExtendedRefSyncDecision.allow_push_board
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_public, false, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_public, false, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_public, true, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_public, true, false, true => ExtendedRefSyncDecision.allow_push_board
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_public, true, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_public, true, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_repo_private, false, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_repo_private, false, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_repo_private, false, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_repo_private, false, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_repo_private, true, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_repo_private, true, false, true => ExtendedRefSyncDecision.allow_push_board
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_repo_private, true, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_repo_private, true, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_local_private, false, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_local_private, false, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_local_private, false, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_local_private, false, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_local_private, true, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_local_private, true, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_local_private, true, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_board, true, RefSyncScope.scope_local_private, true, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_public, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_public, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_public, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_public, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_public, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_public, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_public, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_public, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_repo_private, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_repo_private, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_repo_private, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_repo_private, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_repo_private, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_repo_private, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_repo_private, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_repo_private, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_local_private, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_local_private, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_local_private, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_local_private, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_local_private, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_local_private, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_local_private, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, false, RefSyncScope.scope_local_private, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_public, false, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_public, false, false, true => ExtendedRefSyncDecision.allow_push_shadow
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_public, false, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_public, false, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_public, true, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_public, true, false, true => ExtendedRefSyncDecision.allow_push_shadow
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_public, true, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_public, true, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_repo_private, false, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_repo_private, false, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_repo_private, false, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_repo_private, false, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_repo_private, true, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_repo_private, true, false, true => ExtendedRefSyncDecision.allow_push_shadow
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_repo_private, true, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_repo_private, true, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_local_private, false, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_local_private, false, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_local_private, false, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_local_private, false, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_local_private, true, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_local_private, true, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_local_private, true, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_shadow, true, RefSyncScope.scope_local_private, true, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_public, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_public, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_public, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_public, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_public, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_public, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_public, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_public, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_repo_private, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_repo_private, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_repo_private, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_repo_private, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_repo_private, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_repo_private, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_repo_private, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_repo_private, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_local_private, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_local_private, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_local_private, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_local_private, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_local_private, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_local_private, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_local_private, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, false, RefSyncScope.scope_local_private, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_public, false, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_public, false, false, true => ExtendedRefSyncDecision.allow_push_notify
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_public, false, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_public, false, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_public, true, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_public, true, false, true => ExtendedRefSyncDecision.allow_push_notify
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_public, true, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_public, true, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_repo_private, false, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_repo_private, false, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_repo_private, false, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_repo_private, false, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_repo_private, true, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_repo_private, true, false, true => ExtendedRefSyncDecision.allow_push_notify
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_repo_private, true, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_repo_private, true, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_local_private, false, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_local_private, false, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_local_private, false, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_local_private, false, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_local_private, true, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_local_private, true, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_local_private, true, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_notify, true, RefSyncScope.scope_local_private, true, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_public, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_public, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_public, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_public, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_public, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_public, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_public, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_public, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_repo_private, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_repo_private, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_repo_private, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_repo_private, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_repo_private, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_repo_private, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_repo_private, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_repo_private, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_local_private, false, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_local_private, false, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_local_private, false, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_local_private, false, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_local_private, true, false, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_local_private, true, false, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_local_private, true, true, false => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, false, RefSyncScope.scope_local_private, true, true, true => ExtendedRefSyncDecision.deny_unverified_repo
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_public, false, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_public, false, false, true => ExtendedRefSyncDecision.allow_push_checkpoint
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_public, false, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_public, false, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_public, true, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_public, true, false, true => ExtendedRefSyncDecision.allow_push_checkpoint
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_public, true, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_public, true, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_repo_private, false, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_repo_private, false, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_repo_private, false, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_repo_private, false, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_repo_private, true, false, false => ExtendedRefSyncDecision.degrade_read_only_local
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_repo_private, true, false, true => ExtendedRefSyncDecision.allow_push_checkpoint
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_repo_private, true, true, false => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_repo_private, true, true, true => ExtendedRefSyncDecision.deny_secret_or_priv06
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_local_private, false, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_local_private, false, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_local_private, false, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_local_private, false, true, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_local_private, true, false, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_local_private, true, false, true => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_local_private, true, true, false => ExtendedRefSyncDecision.skip_local_only_private
+  | ExtendedRefSyncOp.push_checkpoint, true, RefSyncScope.scope_local_private, true, true, true => ExtendedRefSyncDecision.skip_local_only_private
+
+private theorem extended_table_eq_model_pull
+    (repoSecurityOk : Bool) (scope : RefSyncScope)
+    (postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable : Bool) :
+    evaluateExtendedRefSyncPrivacyGate ExtendedRefSyncOp.pull repoSecurityOk scope
+      postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable =
+      evalExtendedRefSyncPrivacyGateModel ExtendedRefSyncOp.pull repoSecurityOk scope
+        postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable := by
+  cases repoSecurityOk <;> cases scope <;>
+    cases postureAllowsRepoPrivate <;> cases hasSecretOrPriv06 <;> cases remotePushWritable <;> rfl
+
+private theorem extended_table_eq_model_push_lease
+    (repoSecurityOk : Bool) (scope : RefSyncScope)
+    (postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable : Bool) :
+    evaluateExtendedRefSyncPrivacyGate ExtendedRefSyncOp.push_lease repoSecurityOk scope
+      postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable =
+      evalExtendedRefSyncPrivacyGateModel ExtendedRefSyncOp.push_lease repoSecurityOk scope
+        postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable := by
+  cases repoSecurityOk <;> cases scope <;>
+    cases postureAllowsRepoPrivate <;> cases hasSecretOrPriv06 <;> cases remotePushWritable <;> rfl
+
+private theorem extended_table_eq_model_push_board
+    (repoSecurityOk : Bool) (scope : RefSyncScope)
+    (postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable : Bool) :
+    evaluateExtendedRefSyncPrivacyGate ExtendedRefSyncOp.push_board repoSecurityOk scope
+      postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable =
+      evalExtendedRefSyncPrivacyGateModel ExtendedRefSyncOp.push_board repoSecurityOk scope
+        postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable := by
+  cases repoSecurityOk <;> cases scope <;>
+    cases postureAllowsRepoPrivate <;> cases hasSecretOrPriv06 <;> cases remotePushWritable <;> rfl
+
+private theorem extended_table_eq_model_push_shadow
+    (repoSecurityOk : Bool) (scope : RefSyncScope)
+    (postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable : Bool) :
+    evaluateExtendedRefSyncPrivacyGate ExtendedRefSyncOp.push_shadow repoSecurityOk scope
+      postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable =
+      evalExtendedRefSyncPrivacyGateModel ExtendedRefSyncOp.push_shadow repoSecurityOk scope
+        postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable := by
+  cases repoSecurityOk <;> cases scope <;>
+    cases postureAllowsRepoPrivate <;> cases hasSecretOrPriv06 <;> cases remotePushWritable <;> rfl
+
+private theorem extended_table_eq_model_push_notify
+    (repoSecurityOk : Bool) (scope : RefSyncScope)
+    (postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable : Bool) :
+    evaluateExtendedRefSyncPrivacyGate ExtendedRefSyncOp.push_notify repoSecurityOk scope
+      postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable =
+      evalExtendedRefSyncPrivacyGateModel ExtendedRefSyncOp.push_notify repoSecurityOk scope
+        postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable := by
+  cases repoSecurityOk <;> cases scope <;>
+    cases postureAllowsRepoPrivate <;> cases hasSecretOrPriv06 <;> cases remotePushWritable <;> rfl
+
+private theorem extended_table_eq_model_push_checkpoint
+    (repoSecurityOk : Bool) (scope : RefSyncScope)
+    (postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable : Bool) :
+    evaluateExtendedRefSyncPrivacyGate ExtendedRefSyncOp.push_checkpoint repoSecurityOk scope
+      postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable =
+      evalExtendedRefSyncPrivacyGateModel ExtendedRefSyncOp.push_checkpoint repoSecurityOk scope
+        postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable := by
+  cases repoSecurityOk <;> cases scope <;>
+    cases postureAllowsRepoPrivate <;> cases hasSecretOrPriv06 <;> cases remotePushWritable <;> rfl
+
+theorem extended_table_matches_model
+    (op : ExtendedRefSyncOp) (repoSecurityOk : Bool) (scope : RefSyncScope)
+    (postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable : Bool) :
+    evaluateExtendedRefSyncPrivacyGate op repoSecurityOk scope
+      postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable =
+      evalExtendedRefSyncPrivacyGateModel op repoSecurityOk scope
+        postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable := by
+  cases op
+  · exact extended_table_eq_model_pull repoSecurityOk scope postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable
+  · exact extended_table_eq_model_push_lease repoSecurityOk scope postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable
+  · exact extended_table_eq_model_push_board repoSecurityOk scope postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable
+  · exact extended_table_eq_model_push_shadow repoSecurityOk scope postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable
+  · exact extended_table_eq_model_push_notify repoSecurityOk scope postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable
+  · exact extended_table_eq_model_push_checkpoint repoSecurityOk scope postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable
+
+/-- Unverified repositories always fail closed across shadow, notify, and checkpoint ref sync. -/
+theorem extended_unverified_repo_always_denied
+    (op : ExtendedRefSyncOp) (scope : RefSyncScope)
+    (postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable : Bool) :
+    evaluateExtendedRefSyncPrivacyGate op false scope postureAllowsRepoPrivate
+      hasSecretOrPriv06 remotePushWritable = ExtendedRefSyncDecision.deny_unverified_repo := by
+  rw [extended_table_matches_model]
+  rfl
+
+/-- `local_private` artifacts never push shadow, notify, checkpoint, lease, or board refs (PRIV-06). -/
+theorem extended_local_private_never_pushes
+    (op : ExtendedRefSyncOp) (repoSecurityOk postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable : Bool) :
+    isExtendedPushAllowed (evaluateExtendedRefSyncPrivacyGate op repoSecurityOk
+      RefSyncScope.scope_local_private postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable) = false := by
+  rw [extended_table_matches_model]
+  cases op <;> cases repoSecurityOk <;> rfl
+
+/-- Verified `local_private` shadow, notify, and checkpoint pushes always skip local-only. -/
+theorem extended_shadow_notify_checkpoint_priv06_isolated
+    (postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable : Bool) :
+    evaluateExtendedRefSyncPrivacyGate ExtendedRefSyncOp.push_shadow true RefSyncScope.scope_local_private
+      postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable = ExtendedRefSyncDecision.skip_local_only_private ∧
+    evaluateExtendedRefSyncPrivacyGate ExtendedRefSyncOp.push_notify true RefSyncScope.scope_local_private
+      postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable = ExtendedRefSyncDecision.skip_local_only_private ∧
+    evaluateExtendedRefSyncPrivacyGate ExtendedRefSyncOp.push_checkpoint true RefSyncScope.scope_local_private
+      postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable = ExtendedRefSyncDecision.skip_local_only_private := by
+  repeat rw [extended_table_matches_model]
+  exact ⟨rfl, rfl, rfl⟩
+
+/-- Raw secrets or PRIV-06 hits unconditionally block every extended ref push operation. -/
+theorem extended_secret_or_priv06_always_blocks_push
+    (op : ExtendedRefSyncOp) (repoSecurityOk : Bool) (scope : RefSyncScope)
+    (postureAllowsRepoPrivate remotePushWritable : Bool) :
+    isExtendedPushAllowed (evaluateExtendedRefSyncPrivacyGate op repoSecurityOk scope
+      postureAllowsRepoPrivate true remotePushWritable) = false := by
+  rw [extended_table_matches_model]
+  cases op <;> cases repoSecurityOk <;> cases scope <;> cases postureAllowsRepoPrivate <;> rfl
+
+/-- Read-only fork remotes degrade shadow, notify, and checkpoint pushes to local read-only. -/
+theorem extended_read_only_remote_degrades_all_pushes
+    (postureAllowsRepoPrivate : Bool) :
+    evaluateExtendedRefSyncPrivacyGate ExtendedRefSyncOp.push_shadow true RefSyncScope.scope_public
+      postureAllowsRepoPrivate false false = ExtendedRefSyncDecision.degrade_read_only_local ∧
+    evaluateExtendedRefSyncPrivacyGate ExtendedRefSyncOp.push_notify true RefSyncScope.scope_public
+      postureAllowsRepoPrivate false false = ExtendedRefSyncDecision.degrade_read_only_local ∧
+    evaluateExtendedRefSyncPrivacyGate ExtendedRefSyncOp.push_checkpoint true RefSyncScope.scope_public
+      postureAllowsRepoPrivate false false = ExtendedRefSyncDecision.degrade_read_only_local := by
+  repeat rw [extended_table_matches_model]
+  exact ⟨rfl, rfl, rfl⟩
+
+/-- Extended remote push is allowed iff non-pull op, repo verified, scope allowed, secret-clean, and writable. -/
+theorem extended_push_allowed_iff_all_preconditions
+    (op : ExtendedRefSyncOp) (repoSecurityOk : Bool) (scope : RefSyncScope)
+    (postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable : Bool) :
+    isExtendedPushAllowed (evaluateExtendedRefSyncPrivacyGate op repoSecurityOk scope
+      postureAllowsRepoPrivate hasSecretOrPriv06 remotePushWritable) = true ↔
+      (op ≠ ExtendedRefSyncOp.pull ∧
+       repoSecurityOk = true ∧
+       (scope = RefSyncScope.scope_public ∨
+        (scope = RefSyncScope.scope_repo_private ∧ postureAllowsRepoPrivate = true)) ∧
+       hasSecretOrPriv06 = false ∧
+       remotePushWritable = true) := by
+  rw [extended_table_matches_model]
+  cases op <;> cases repoSecurityOk <;> cases scope <;>
+    cases postureAllowsRepoPrivate <;> cases hasSecretOrPriv06 <;> cases remotePushWritable <;> decide
+
 end CnsFormal.RefSyncPrivacyGateMatrix
