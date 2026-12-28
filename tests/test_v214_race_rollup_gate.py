@@ -877,6 +877,7 @@ def test_admit_skill_requires_verified_on_disk_receipt_and_bakeoff_hashes(tmp_pa
             verify_receipt_ok=True,
             bakeoff_delta=0.20,
             local_only=True,
+            verify_receipt_sha=ok_rcpt_sha,
         )
     assert e_no_bo.value.reason == "deny_no_bakeoff_improvement"
 
@@ -889,6 +890,8 @@ def test_admit_skill_requires_verified_on_disk_receipt_and_bakeoff_hashes(tmp_pa
             verify_receipt_ok=True,
             bakeoff_delta=0.20,
             local_only=True,
+            verify_receipt_sha=ok_rcpt_sha,
+            bakeoff_report_id="bo-tie",
         )
     assert e_tie_bo.value.reason == "deny_no_bakeoff_improvement"
 

@@ -376,7 +376,14 @@ def test_admit_requires_verify_bakeoff_and_approval_or_local(tmp_path: Path) -> 
     # Non-improving / invalid bake-off deltas
     for bad_delta in (0, 0.0, -0.05, None, float("nan"), float("inf"), True):
         with pytest.raises(cns_skills.SkillsGateDeniedError) as e_bake:
-            cns_skills.admit_skill(repo, obs_id, verify_receipt_ok=True, bakeoff_delta=bad_delta)  # type: ignore[arg-type]
+            cns_skills.admit_skill(
+                repo,
+                obs_id,
+                verify_receipt_ok=True,
+                bakeoff_delta=bad_delta,  # type: ignore[arg-type]
+                verify_receipt_id="rcpt-101",
+                bakeoff_report_id="bake-101",
+            )
         assert e_bake.value.reason == "deny_no_bakeoff_improvement"
 
     # Not local_only and not human_approved
@@ -388,6 +395,8 @@ def test_admit_requires_verify_bakeoff_and_approval_or_local(tmp_path: Path) -> 
             bakeoff_delta=0.12,
             human_approved=False,
             local_only=False,
+            verify_receipt_id="rcpt-101",
+            bakeoff_report_id="bake-101",
         )
     assert e_human.value.reason == "deny_requires_human_approval"
 
@@ -448,7 +457,14 @@ def test_verify_healthy_empty_repo_and_tamper_detection(tmp_path: Path) -> None:
     repo.mkdir()
     _seed_skill_receipt_and_bakeoff(repo)
     obs = cns_skills.record_observation(repo, "Always validate JSON schema types.", name="json-check")
-    cns_skills.admit_skill(repo, obs["observation_id"], verify_receipt_ok=True, bakeoff_delta=0.2)
+    cns_skills.admit_skill(
+        repo,
+        obs["observation_id"],
+        verify_receipt_ok=True,
+        bakeoff_delta=0.2,
+        verify_receipt_id="rcpt-101",
+        bakeoff_report_id="bake-101",
+    )
 
     skills_path = cns_skills.admitted_skills_path(repo)
     raw_doc = json.loads(skills_path.read_text(encoding="utf-8"))
@@ -514,10 +530,20 @@ def test_revoke_and_exclude_private_filtering(tmp_path: Path) -> None:
     )
 
     pub_skill = cns_skills.admit_skill(
-        repo, pub_obs["observation_id"], verify_receipt_ok=True, bakeoff_delta=0.1
+        repo,
+        pub_obs["observation_id"],
+        verify_receipt_ok=True,
+        bakeoff_delta=0.1,
+        verify_receipt_id="rcpt-101",
+        bakeoff_report_id="bake-101",
     )
     priv_skill = cns_skills.admit_skill(
-        repo, priv_obs["observation_id"], verify_receipt_ok=True, bakeoff_delta=0.2
+        repo,
+        priv_obs["observation_id"],
+        verify_receipt_ok=True,
+        bakeoff_delta=0.2,
+        verify_receipt_id="rcpt-101",
+        bakeoff_report_id="bake-101",
     )
 
     # exclude_private=True must hide private entries from status, observations, and admitted list
@@ -589,6 +615,8 @@ def test_pure_stdlib_fallback_without_optional_siblings(
         obs["observation_id"],
         verify_receipt_ok=True,
         bakeoff_delta=0.05,
+        verify_receipt_id="rcpt-101",
+        bakeoff_report_id="bake-101",
     )
     assert admitted["status"] == "admitted"
     assert cns_skills.verify_admitted_skills(repo)["ok"] is True

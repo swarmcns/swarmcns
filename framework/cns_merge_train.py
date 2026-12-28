@@ -92,30 +92,34 @@ def load_merge_train_config(
     repo_root: Path | str,
     *,
     cfg: Mapping[str, Any] | None = None,
+    warn_on_fallback: bool = True,
 ) -> dict[str, Any]:
-    """Load declarative ``merge_train:`` settings from ``cns_repo_config.yaml``, logging ``WARNING`` on fallback."""
+    """Load declarative ``merge_train:`` settings from ``cns_repo_config.yaml``."""
     root = cns_board.resolve_primary_repo_root(repo_root)
+    has_valid_repo_cfg = isinstance(cfg, Mapping) and bool(cfg)
     eff_cfg: Mapping[str, Any] = cfg if isinstance(cfg, Mapping) else {}
     if not eff_cfg:
         cfg_file = cns_config.resolve_repo_config_file(root)
         if cfg_file is not None and cfg_file.is_file() and not cfg_file.is_symlink():
             try:
                 loaded = cns_config.load_repo_config(cfg_file, repo_root=root)
-                if isinstance(loaded, Mapping):
+                if isinstance(loaded, Mapping) and loaded:
                     eff_cfg = loaded
+                    has_valid_repo_cfg = True
             except Exception:  # noqa: BLE001
                 eff_cfg = {}
 
     raw_mt = eff_cfg.get("merge_train") if isinstance(eff_cfg, Mapping) else None
     used_fallback = not isinstance(raw_mt, Mapping)
     if used_fallback:
-        key = str(root)
-        if key not in _WARNED_MERGE_TRAIN_FALLBACK_ROOTS:
-            _WARNED_MERGE_TRAIN_FALLBACK_ROOTS.add(key)
-            _LOG.warning(
-                "Using DEFAULT_MERGE_TRAIN_CONFIG_FALLBACK for %s (configure 'merge_train:' in cns_repo_config.yaml)",
-                root,
-            )
+        if warn_on_fallback and not has_valid_repo_cfg:
+            key = str(root)
+            if key not in _WARNED_MERGE_TRAIN_FALLBACK_ROOTS:
+                _WARNED_MERGE_TRAIN_FALLBACK_ROOTS.add(key)
+                _LOG.warning(
+                    "Using DEFAULT_MERGE_TRAIN_CONFIG_FALLBACK for %s (configure 'merge_train:' in cns_repo_config.yaml)",
+                    root,
+                )
         src: Mapping[str, Any] = DEFAULT_MERGE_TRAIN_CONFIG_FALLBACK
     else:
         src = raw_mt  # type: ignore[assignment]
@@ -137,7 +141,7 @@ def load_merge_train_config(
     )
     init_size = max(
         MIN_BATCH_CAP,
-        min(std_cap, int(src.get("initial_batch_size", DEFAULT_BATCH_SIZE_FALLBACK))),
+        min(max_cap, int(src.get("initial_batch_size", DEFAULT_BATCH_SIZE_FALLBACK))),
     )
     stale_preflight = src.get("stale_contract_preflight", True) is not False
     return {
@@ -518,14 +522,20 @@ def _lock_path(root: Path, tier: str) -> Path:
     return _train_dir(root) / f"{tier}.lock"
 
 
-def _default_state(tier: str) -> dict[str, Any]:
+def _default_state(tier: str, *, mt_cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    init_cap = int(mt_cfg["batch_cap"]) if isinstance(mt_cfg, Mapping) and "batch_cap" in mt_cfg else DEFAULT_BATCH_CAP
+    init_size = (
+        int(mt_cfg["initial_batch_size"])
+        if isinstance(mt_cfg, Mapping) and "initial_batch_size" in mt_cfg
+        else min(init_cap, DEFAULT_BATCH_SIZE)
+    )
     return {
         "version": 1,
         "tier": tier,
         "epoch": 0,
         "paused": False,
-        "batch_size": DEFAULT_BATCH_SIZE,
-        "batch_cap": DEFAULT_BATCH_CAP,
+        "batch_size": init_size,
+        "batch_cap": init_cap,
         "queue": [],
         "landed": [],
         "bounced": [],
@@ -536,23 +546,35 @@ def _default_state(tier: str) -> dict[str, Any]:
     }
 
 
-def _load_state_unlocked(root: Path, tier: str) -> dict[str, Any]:
+def _load_state_unlocked(
+    root: Path,
+    tier: str,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    mt_cfg = load_merge_train_config(root, cfg=cfg, warn_on_fallback=False)
+    max_cap = max(MIN_BATCH_CAP, min(MAX_BATCH_CAP, int(mt_cfg.get("max_batch_cap", MAX_BATCH_CAP))))
     raw = cns_board._spi_read_text(root, _state_path(root, tier))
     if not raw:
-        return _default_state(tier)
+        return _default_state(tier, mt_cfg=mt_cfg)
     try:
         parsed = json.loads(raw)
         if isinstance(parsed, dict):
-            state = _default_state(tier)
+            state = _default_state(tier, mt_cfg=mt_cfg)
             state.update(parsed)
             state["tier"] = tier
             state["epoch"] = int(state.get("epoch") or 0)
-            state["batch_cap"] = max(MIN_BATCH_CAP, min(MAX_BATCH_CAP, int(state.get("batch_cap") or DEFAULT_BATCH_CAP)))
-            state["batch_size"] = max(MIN_BATCH_CAP, min(state["batch_cap"], int(state.get("batch_size") or DEFAULT_BATCH_SIZE)))
+            raw_cap = parsed.get("batch_cap")
+            eff_cap = int(raw_cap) if raw_cap is not None else int(mt_cfg["batch_cap"])
+            state["batch_cap"] = max(MIN_BATCH_CAP, min(max_cap, eff_cap))
+            raw_bsize = parsed.get("batch_size")
+            eff_bsize = int(raw_bsize) if raw_bsize is not None else int(mt_cfg["initial_batch_size"])
+            # Preserve disjoint batch_size (64..128) across reloads by clamping to max_cap, not batch_cap.
+            state["batch_size"] = max(MIN_BATCH_CAP, min(max_cap, eff_bsize))
             return state
     except ValueError:
         pass
-    return _default_state(tier)
+    return _default_state(tier, mt_cfg=mt_cfg)
 
 
 def _save_state_unlocked(root: Path, tier: str, state: dict[str, Any]) -> None:
@@ -616,6 +638,33 @@ def _resolve_commit_oid(root: Path, ref_or_sha: str) -> tuple[str | None, str]:
     if not _HEX_OID_RE.match(oid):
         return None, f"invalid commit OID for {safe}: {oid!r}"
     return oid, ""
+
+
+def _resolve_commit_oids_batch(root: Path, refs: Sequence[str]) -> dict[str, str]:
+    """Batch-resolve branch/ref commit OIDs via one ``git rev-parse`` subprocess when possible."""
+    clean_refs: list[str] = []
+    seen: set[str] = set()
+    for r in refs:
+        try:
+            sr = _validate_ref_name(r, label="git ref")
+        except ValueError:
+            continue
+        if sr not in seen:
+            seen.add(sr)
+            clean_refs.append(sr)
+    if not clean_refs:
+        return {}
+    proc = _run_git(root, ["rev-parse", *(f"{sr}^{{commit}}" for sr in clean_refs)])
+    if proc.returncode == 0:
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        if len(lines) == len(clean_refs) and all(_HEX_OID_RE.match(ln) for ln in lines):
+            return dict(zip(clean_refs, lines))
+    out: dict[str, str] = {}
+    for sr in clean_refs:
+        oid, _err = _resolve_commit_oid(root, sr)
+        if oid is not None:
+            out[sr] = oid
+    return out
 
 
 def _speculative_merge_two(
@@ -902,21 +951,50 @@ def get_merge_train_status(
     git_check = cns_merge_audit.check_git_merge_tree_supported(root)
     eff_viewer = _default_merge_train_viewer(viewer)
 
-    def _visible(entries: Sequence[Any]) -> list[dict[str, Any]]:
+    scope_memo: dict[tuple[str, str, str], str] = {}
+
+    def _entry_scope_cached(item: Mapping[str, Any]) -> str:
+        raw_sc = str(item.get("scope_id") or "").strip()
+        ep = str(item.get("epic") or "").strip()
+        cid = str(item.get("card_id") or "").strip()
+        if not ep and raw_sc and cns_storage.is_valid_scope_id(raw_sc):
+            return raw_sc
+        mkey = (raw_sc, ep, cid)
+        cached_sc = scope_memo.get(mkey)
+        if cached_sc is not None:
+            return cached_sc
+        resolved_sc = _resolve_entry_scope(root, item, viewer=viewer)
+        scope_memo[mkey] = resolved_sc
+        return resolved_sc
+
+    def _visible_all(entries: Sequence[Any]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for item in entries:
             if not isinstance(item, dict):
                 continue
-            item_scope = _resolve_entry_scope(root, item, viewer=viewer)
-            if not eff_viewer.can_see(item_scope):
-                continue
-            out.append(dict(item))
+            if eff_viewer.can_see(_entry_scope_cached(item)):
+                out.append(dict(item))
         return out
 
-    vis_queue = _visible(state.get("queue") or [])
-    vis_landed = _visible(state.get("landed") or [])
-    vis_bounced = _visible(state.get("bounced") or [])
-    vis_skipped = _visible(state.get("skipped") or [])
+    def _visible_tail_and_count(entries: Sequence[Any], *, tail_limit: int = 20) -> tuple[int, list[dict[str, Any]]]:
+        """Filter from the tail so recent slices avoid materializing/copying 500 historical dicts."""
+        tail_rev: list[dict[str, Any]] = []
+        total_vis = 0
+        for item in reversed(entries):
+            if not isinstance(item, dict):
+                continue
+            if not eff_viewer.can_see(_entry_scope_cached(item)):
+                continue
+            total_vis += 1
+            if len(tail_rev) < tail_limit:
+                tail_rev.append(dict(item))
+        tail_rev.reverse()
+        return total_vis, tail_rev
+
+    vis_queue = _visible_all(state.get("queue") or [])
+    landed_count, vis_landed_tail = _visible_tail_and_count(state.get("landed") or [], tail_limit=20)
+    bounced_count, vis_bounced_tail = _visible_tail_and_count(state.get("bounced") or [], tail_limit=20)
+    skipped_count, _ = _visible_tail_and_count(state.get("skipped") or [], tail_limit=0)
     return {
         "ok": True,
         "tier": eff_tier,
@@ -926,11 +1004,11 @@ def get_merge_train_status(
         "batch_cap": int(state["batch_cap"]),
         "queue_length": len(vis_queue),
         "queue": vis_queue,
-        "landed_count": len(vis_landed),
-        "landed": vis_landed[-20:],
-        "bounced_count": len(vis_bounced),
-        "bounced": vis_bounced[-20:],
-        "skipped_count": len(vis_skipped),
+        "landed_count": landed_count,
+        "landed": vis_landed_tail,
+        "bounced_count": bounced_count,
+        "bounced": vis_bounced_tail,
+        "skipped_count": skipped_count,
         "last_run": state.get("last_run"),
         "git_merge_tree_supported": bool(git_check.get("supported")),
         "git_version": str(git_check.get("version_str") or ""),
@@ -947,6 +1025,9 @@ def control_merge_train(
     tier: str = "main",
     branch: str | None = None,
     batch_cap: int | None = None,
+    imported_contract_shas: Mapping[str, str] | Sequence[str] | None = None,
+    owns_paths: Sequence[str] | None = None,
+    verify_receipt_sha: str | None = None,
     reason: str = "",
     viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
@@ -1007,23 +1088,41 @@ def control_merge_train(
             item = bounced.pop(match_idx)
             state["bounced"] = bounced
             commit_oid, err = _resolve_commit_oid(root, clean_branch)
+            prev_oid = str(item.get("commit_oid") or "")
+            eff_oid = commit_oid or prev_oid
+            if err and not eff_oid:
+                raise MergeTrainError(f"Cannot retry branch {clean_branch!r}: {err}")
+            eff_receipt = (
+                str(verify_receipt_sha).strip()
+                if verify_receipt_sha is not None
+                else str(item.get("verify_receipt_sha") or "")
+            )
             requeue: dict[str, Any] = {
                 "branch": clean_branch,
-                "commit_oid": commit_oid or str(item.get("commit_oid") or ""),
+                "commit_oid": eff_oid,
                 "card_id": str(item.get("card_id") or ""),
                 "epic": str(item.get("epic") or ""),
                 "agent": str(item.get("agent") or ""),
-                "verify_receipt_sha": str(item.get("verify_receipt_sha") or ""),
+                "verify_receipt_sha": eff_receipt,
                 "scope_id": target_scope,
                 "enqueued_at": _utc_now_iso(),
                 "retries": int(item.get("retries") or 0) + 1,
             }
-            if item.get("owns_paths") is not None:
+            if owns_paths is not None:
+                requeue["owns_paths"] = [str(p).strip() for p in owns_paths if str(p).strip()]
+            elif item.get("owns_paths") is not None:
                 requeue["owns_paths"] = list(item["owns_paths"])
-            if item.get("imported_contract_shas") is not None:
+
+            if imported_contract_shas is not None:
+                norm_pins = _normalize_imported_contract_shas(imported_contract_shas)
+                if norm_pins:
+                    requeue["imported_contract_shas"] = norm_pins
+                detail["contract_pins_refreshed"] = True
+            elif eff_oid != prev_oid:
+                detail["stale_contract_pins_cleared"] = bool(item.get("imported_contract_shas"))
+            elif item.get("imported_contract_shas") is not None:
                 requeue["imported_contract_shas"] = dict(item["imported_contract_shas"])
-            if err and not requeue["commit_oid"]:
-                raise MergeTrainError(f"Cannot retry branch {clean_branch!r}: {err}")
+
             state["queue"].append(requeue)
             detail["branch"] = clean_branch
         elif clean_action == "skip_branch":
@@ -1094,14 +1193,23 @@ def _try_speculative_batch(
     batch: list[dict[str, Any]],
     *,
     verify_tree_fn: Callable[[Path, str, list[dict[str, Any]]], Any] | None,
+    prefix_cache: dict[tuple[str, tuple[str, ...]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Attempt to merge ``batch`` sequentially in memory and verify the final combined tree."""
     curr_commit = base_commit
     curr_tree = ""
+    oid_chain: list[str] = []
     for entry in batch:
         b_name = str(entry["branch"])
         b_oid = str(entry["commit_oid"])
-        mres = _speculative_merge_two(root, curr_commit, b_oid, b_name)
+        oid_chain.append(b_oid)
+        ckey = (base_commit, tuple(oid_chain))
+        if prefix_cache is not None and ckey in prefix_cache:
+            mres = prefix_cache[ckey]
+        else:
+            mres = _speculative_merge_two(root, curr_commit, b_oid, b_name)
+            if prefix_cache is not None:
+                prefix_cache[ckey] = mres
         if not mres["ok"]:
             return {
                 "ok": False,
@@ -1184,7 +1292,7 @@ def _collect_landed_contract_hazards(
     *,
     entry_scopes: set[str],
 ) -> dict[str, dict[str, list[dict[str, Any]]]]:
-    """Load visible ``CONTRACT_CHANGED`` and ``FALSIFIED(rank=3)`` facts per scope for ``O(B * |I|)`` preflight."""
+    """Load visible ``CONTRACT_CHANGED`` (folded to latest ``seq`` per ``(scope, key)``) and ``FALSIFIED(rank=3)`` facts."""
     if not entry_scopes:
         return {}
     try:
@@ -1195,20 +1303,27 @@ def _collect_landed_contract_hazards(
     except Exception:  # noqa: BLE001
         return {}
 
-    hazards_by_fact_scope: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    falsified_by_scope_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    latest_contract_by_scope_key: dict[tuple[str, str], dict[str, Any]] = {}
+    historical_old_shas_by_scope_key: dict[tuple[str, str], set[str]] = {}
     probe_scopes = set(entry_scopes) | {cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE}
     viewer = cns_storage.ViewerContext.create(
         viewer_id="merge_train_stale_contract_preflight",
         visible=frozenset(probe_scopes),
     )
 
-    for ftype in ("CONTRACT_CHANGED", "FALSIFIED"):
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    while True:
         try:
-            listed = cns_cortex.list_cortex_facts(root, kind=ftype, viewer=viewer, limit=1000)
+            listed = cns_cortex.list_cortex_facts(root, viewer=viewer, limit=1000, cursor=cursor)
         except Exception:  # noqa: BLE001
-            continue
+            break
         for rec in listed.get("facts") or ():
             if not isinstance(rec, Mapping) or rec.get("invalidated"):
+                continue
+            ftype = str(rec.get("fact_type") or "").strip().upper()
+            if ftype not in ("CONTRACT_CHANGED", "FALSIFIED"):
                 continue
             f_sc = cns_storage.normalize_scope_id(
                 str(rec.get("scope_id") or cns_storage.SCOPE_LOCAL_PRIVATE)
@@ -1227,7 +1342,6 @@ def _collect_landed_contract_hazards(
                     ver = cns_cortex.verify_cortex_receipt(root, rcpt_sha, scope_id=f_sc, viewer=viewer)
                     is_rank3 = bool(ver.get("valid"))
                 if not is_rank3:
-                    # Lower-rank CONTESTED / SUSPECT_HOLD refutations never evict merge-train branches!
                     continue
 
             tkey_raw = str(rec.get("target_key") or "").strip()
@@ -1246,17 +1360,55 @@ def _collect_landed_contract_hazards(
                 or payload.get("contract_sha")
                 or payload.get("new_sha8")
             )
-            hazards_by_fact_scope.setdefault(f_sc, {}).setdefault(norm_tkey, []).append(
-                {
-                    "fact_id": str(rec.get("fact_id") or ""),
-                    "fact_type": ftype,
-                    "scope_id": f_sc,
-                    "target_key": norm_tkey,
-                    "old_sha": old_sha,
-                    "new_sha": new_sha,
-                    "seq": int(rec.get("seq") or 0),
-                }
-            )
+            rec_seq = int(rec.get("seq") or 0)
+            rec_fid = str(rec.get("fact_id") or "")
+            skey = (f_sc, norm_tkey)
+            if ftype == "FALSIFIED":
+                falsified_by_scope_key.setdefault(skey, []).append(
+                    {
+                        "fact_id": rec_fid,
+                        "fact_type": ftype,
+                        "scope_id": f_sc,
+                        "target_key": norm_tkey,
+                        "old_sha": old_sha,
+                        "new_sha": new_sha,
+                        "seq": rec_seq,
+                    }
+                )
+            else:
+                if old_sha:
+                    historical_old_shas_by_scope_key.setdefault(skey, set()).add(old_sha)
+                prev_latest = latest_contract_by_scope_key.get(skey)
+                if prev_latest is None or (rec_seq, rec_fid) >= (int(prev_latest["seq"]), str(prev_latest["fact_id"])):
+                    latest_contract_by_scope_key[skey] = {
+                        "fact_id": rec_fid,
+                        "fact_type": "CONTRACT_CHANGED",
+                        "scope_id": f_sc,
+                        "target_key": norm_tkey,
+                        "old_sha": old_sha,
+                        "new_sha": new_sha,
+                        "seq": rec_seq,
+                    }
+
+        has_more = bool(listed.get("has_more"))
+        next_cursor = listed.get("next_cursor")
+        if not has_more or next_cursor is None:
+            break
+        nc_str = str(next_cursor).strip()
+        if not nc_str or nc_str in seen_cursors:
+            break
+        seen_cursors.add(nc_str)
+        cursor = nc_str
+
+    hazards_by_fact_scope: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for (f_sc, norm_tkey), f_list in falsified_by_scope_key.items():
+        hazards_by_fact_scope.setdefault(f_sc, {}).setdefault(norm_tkey, []).extend(f_list)
+    for (f_sc, norm_tkey), latest_cc in latest_contract_by_scope_key.items():
+        cc_rec = dict(latest_cc)
+        cc_rec["historical_old_shas"] = sorted(
+            historical_old_shas_by_scope_key.get((f_sc, norm_tkey), set())
+        )
+        hazards_by_fact_scope.setdefault(f_sc, {}).setdefault(norm_tkey, []).append(cc_rec)
     return hazards_by_fact_scope
 
 
@@ -1288,11 +1440,15 @@ def _check_entry_stale_contracts(
                     )
                 else:
                     h_new = haz["new_sha"]
-                    h_old = haz["old_sha"]
+                    hist_olds = haz.get("historical_old_shas") or ([haz["old_sha"]] if haz.get("old_sha") else [])
                     is_stale = False
-                    if h_new and not (h_new.startswith(pinned_sha) or pinned_sha.startswith(h_new)):
-                        is_stale = True
-                    elif h_old and (h_old.startswith(pinned_sha) or pinned_sha.startswith(h_old)):
+                    if h_new:
+                        if not (h_new.startswith(pinned_sha) or pinned_sha.startswith(h_new)):
+                            is_stale = True
+                    elif any(
+                        ho and (ho.startswith(pinned_sha) or pinned_sha.startswith(ho))
+                        for ho in hist_olds
+                    ):
                         is_stale = True
                     if is_stale:
                         hits.append(
@@ -1329,7 +1485,7 @@ def run_merge_train(
     eff_tier = _validate_tier(tier)
     safe_target = _validate_ref_name(target_ref, label="target_ref")
     root = _resolve_root(repo_root)
-    mt_cfg = load_merge_train_config(root, cfg=cfg)
+    mt_cfg = load_merge_train_config(root, cfg=cfg, warn_on_fallback=False)
     eff_stale_preflight = (
         bool(stale_contract_preflight)
         if stale_contract_preflight is not None
@@ -1351,12 +1507,13 @@ def run_merge_train(
 
     landed_entries: list[dict[str, Any]] = []
     bounced_entries: list[dict[str, Any]] = []
+    bisect_bounced_entries: list[dict[str, Any]] = []
     stale_evicted_entries: list[dict[str, Any]] = []
     summary: dict[str, Any] = {}
     final_epoch = 0
 
     with cns_board._flock_path(_lock_path(root, eff_tier)):
-        state = _load_state_unlocked(root, eff_tier)
+        state = _load_state_unlocked(root, eff_tier, cfg=cfg)
         if state["paused"]:
             return {
                 "ok": True,
@@ -1386,21 +1543,31 @@ def run_merge_train(
         probe_len = min(
             len(queue),
             disjoint_cap,
-            int(max_batch_size) if max_batch_size is not None else disjoint_cap,
+            int(max_batch_size) if max_batch_size is not None else int(state["batch_size"]),
         )
-        is_disjoint_prefix = probe_len > 0 and batch_paths_are_trie_disjoint(queue[:probe_len])
+        disjoint_probe_len = min(
+            len(queue),
+            disjoint_cap,
+            int(max_batch_size) if max_batch_size is not None else max(probe_len, min(disjoint_cap, int(state["batch_size"]) * 2)),
+        )
+        is_disjoint_prefix = disjoint_probe_len > 0 and batch_paths_are_trie_disjoint(queue[:disjoint_probe_len])
         effective_cap = disjoint_cap if is_disjoint_prefix else std_cap
         if max_batch_size is not None:
             eff_b = min(effective_cap, int(max_batch_size))
-        elif is_disjoint_prefix and len(queue) > int(state["batch_size"]):
-            eff_b = min(effective_cap, len(queue))
         else:
             eff_b = min(effective_cap, int(state["batch_size"]))
         eff_b = max(MIN_BATCH_CAP, eff_b)
         batch = queue[:eff_b]
         remaining_queue = queue[eff_b:]
 
-        base_oid, base_err = _resolve_commit_oid(root, safe_target)
+        resolved_oids = _resolve_commit_oids_batch(
+            root,
+            [safe_target, *(str(e.get("branch") or "") for e in batch)],
+        )
+        base_oid = resolved_oids.get(safe_target)
+        base_err = ""
+        if base_oid is None:
+            base_oid, base_err = _resolve_commit_oid(root, safe_target)
         if base_oid is None:
             return {
                 "ok": False,
@@ -1423,17 +1590,18 @@ def run_merge_train(
             state["epoch"] = int(state["epoch"]) + 1
             _save_state_unlocked(root, eff_tier, state)
 
-        # Pre-bisect O(B * |I|) STALE_CONTRACT hazard index (before any git merge-tree / bisect call).
         hazards_by_scope: dict[str, dict[str, list[dict[str, Any]]]] = {}
         if eff_stale_preflight and any(e.get("imported_contract_shas") for e in batch):
             batch_scopes = {_resolve_entry_scope(root, e) for e in batch}
             hazards_by_scope = _collect_landed_contract_hazards(root, entry_scopes=batch_scopes)
 
-        # Pre-filter: validate STALE_CONTRACT, verify_receipt_sha (Lean #98), and outside_conflict before batching.
         clean_candidates: list[dict[str, Any]] = []
         for entry in batch:
             b_name = str(entry["branch"])
-            b_oid, r_err = _resolve_commit_oid(root, b_name)
+            b_oid = resolved_oids.get(b_name)
+            r_err = ""
+            if b_oid is None:
+                b_oid, r_err = _resolve_commit_oid(root, b_name)
             if b_oid is None:
                 pending_branches.discard(b_name)
                 b_rec = {
@@ -1516,6 +1684,7 @@ def run_merge_train(
             clean_candidates.append(entry)
 
         curr_base_oid = base_oid
+        prefix_merge_cache: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
 
         def _bisect_and_land(entries: list[dict[str, Any]]) -> None:
             nonlocal curr_base_oid, bisect_steps
@@ -1527,6 +1696,7 @@ def run_merge_train(
                 curr_base_oid,
                 entries,
                 verify_tree_fn=verify_tree_fn,
+                prefix_cache=prefix_merge_cache,
             )
             merge_ok = bool(res["ok"]) or str(res.get("failure_kind")) == "verify_failed"
             ci_ok = bool(res["ok"]) or str(res.get("failure_kind")) != "verify_failed"
@@ -1589,6 +1759,7 @@ def run_merge_train(
                     "bounced_at": _utc_now_iso(),
                 }
                 bounced_entries.append(b_rec)
+                bisect_bounced_entries.append(b_rec)
                 state.setdefault("bounced", []).append(b_rec)
                 return
             # Deterministic O(log B) binary bisection.
@@ -1599,17 +1770,31 @@ def run_merge_train(
         if clean_candidates:
             _bisect_and_land(clean_candidates)
 
-        all_clean = len(bounced_entries) == 0
-        ran_full = len(batch) >= eff_b
-        next_b = _next_adaptive_batch_size(
-            max(int(state["batch_size"]), len(landed_entries) if is_disjoint_prefix else int(state["batch_size"])),
-            batch_cap=effective_cap,
-            all_clean=all_clean,
-            ran_full_batch=ran_full,
-            disjoint_trie=is_disjoint_prefix,
-        )
+        if clean_candidates:
+            all_clean = len(bisect_bounced_entries) == 0
+            ran_full = len(batch) >= eff_b
+            next_b = _next_adaptive_batch_size(
+                int(state["batch_size"]),
+                batch_cap=effective_cap,
+                all_clean=all_clean,
+                ran_full_batch=ran_full,
+                disjoint_trie=is_disjoint_prefix,
+            )
+        elif stale_evicted_entries and len(bounced_entries) == len(stale_evicted_entries):
+            all_clean = True
+            next_b = min(effective_cap, int(state["batch_size"]))
+        else:
+            all_clean = False
+            next_b = _next_adaptive_batch_size(
+                int(state["batch_size"]),
+                batch_cap=effective_cap,
+                all_clean=False,
+                ran_full_batch=False,
+                disjoint_trie=is_disjoint_prefix,
+            )
         state["queue"] = remaining_queue
-        state["batch_size"] = min(int(state["batch_cap"]), next_b) if not is_disjoint_prefix else next_b
+        max_cfg_cap = int(mt_cfg.get("max_batch_cap", MAX_BATCH_CAP))
+        state["batch_size"] = min(max_cfg_cap, next_b) if is_disjoint_prefix else min(int(state["batch_cap"]), next_b)
         state["epoch"] = int(state["epoch"]) + 1
         summary = {
             "status": "landed" if (landed_entries and not bounced_entries) else ("partial" if landed_entries else "bounced"),

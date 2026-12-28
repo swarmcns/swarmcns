@@ -59,13 +59,33 @@ FLEET_DIR_NAME: str = "fleet"
 FLEET_PODS_FILENAME: str = "pods.json"
 SYNC_CURSOR_FILENAME: str = "sync_cursors.json"
 MAX_DELTA_LIMIT: int = 5000
+DEFAULT_PULL_LIMIT_FALLBACK: int = 500
 MAX_SEEN_FACT_IDS: int = 10_000
 MAX_HTTP_RESPONSE_BYTES: int = 16 * 1024 * 1024
+DEFAULT_MAX_BATCH_BYTES_FALLBACK: int = 512 * 1024
 MAX_SYNC_RECEIPT_BYTES: int = 256 * 1024
 MAX_CAS_RETRIES: int = 5
 MAX_WRITERS_PER_SQUAD_REF: int = 16
 DEFAULT_COALESCE_WINDOW_MS: float = 250.0
+DEFAULT_CURSOR_TTL_SECONDS_FALLBACK: int = 900
+DEFAULT_HTTP_TIMEOUT_S_FALLBACK: float = 15.0
 ZERO_OID: str = "0" * 40
+
+DEFAULT_CORTEX_SYNC_CONFIG_FALLBACK: dict[str, Any] = {
+    "max_pull_records": DEFAULT_PULL_LIMIT_FALLBACK,
+    "max_delta_limit": MAX_DELTA_LIMIT,
+    "max_batch_bytes": DEFAULT_MAX_BATCH_BYTES_FALLBACK,
+    "max_receipt_bytes": MAX_SYNC_RECEIPT_BYTES,
+    "coalesce_window_ms": DEFAULT_COALESCE_WINDOW_MS,
+    "max_writers_per_ref": MAX_WRITERS_PER_SQUAD_REF,
+    "cursor_ttl_seconds": DEFAULT_CURSOR_TTL_SECONDS_FALLBACK,
+    "timeout_seconds": DEFAULT_HTTP_TIMEOUT_S_FALLBACK,
+    "allowed_hosts": [],
+}
+
+_PRIV06_STATIC_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private_storage_path", re.compile(r"(?:^|[\s\"'`(/])(?:\.(?:cns|eos)-local/(?:private|streams)/|internal/(?:founder-)?private/)", re.IGNORECASE)),
+)
 
 _SCOPE_LATTICE = cns_storage.ScopeLattice()
 _HEX_OID_RE = re.compile(r"^[0-9a-f]{40,64}$")
@@ -274,6 +294,137 @@ def _validate_relay_url(
 def _is_local_private_scope(scope_id: str | None) -> bool:
     norm = _normalize_scope(scope_id, default=cns_storage.SCOPE_LOCAL_PRIVATE)
     return norm == cns_storage.SCOPE_LOCAL_PRIVATE
+
+
+def load_cortex_sync_config(
+    repo_root: Path | str | None = None,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Load declarative ``cortex_sync:`` config from ``cns_repo_config.yaml`` with validated defaults."""
+    if __package__:
+        from . import cns_config as _ccfg
+    else:  # pragma: no cover
+        import cns_config as _ccfg  # type: ignore[no-redef]
+
+    eff_cfg: Mapping[str, Any] = cfg if isinstance(cfg, Mapping) else {}
+    if not eff_cfg and repo_root is not None:
+        root = _resolve_root(repo_root)
+        cfg_file = _ccfg.resolve_repo_config_file(root)
+        if cfg_file is not None and cfg_file.is_file() and not cfg_file.is_symlink():
+            loaded = _ccfg.load_repo_config(cfg_file, repo_root=root)
+            if isinstance(loaded, Mapping):
+                eff_cfg = loaded
+
+    raw_cs = eff_cfg.get("cortex_sync") if isinstance(eff_cfg, Mapping) else None
+    used_fallback = not isinstance(raw_cs, Mapping)
+    src: Mapping[str, Any] = raw_cs if isinstance(raw_cs, Mapping) else DEFAULT_CORTEX_SYNC_CONFIG_FALLBACK
+
+    max_delta = max(1, min(MAX_DELTA_LIMIT, int(src.get("max_delta_limit", MAX_DELTA_LIMIT))))
+    max_pull = max(1, min(max_delta, int(src.get("max_pull_records", src.get("max_records", DEFAULT_PULL_LIMIT_FALLBACK)))))
+    max_batch_b = max(4096, min(MAX_HTTP_RESPONSE_BYTES, int(src.get("max_batch_bytes", src.get("max_payload_bytes", DEFAULT_MAX_BATCH_BYTES_FALLBACK)))))
+    max_rcpt_b = max(1024, min(MAX_HTTP_RESPONSE_BYTES, int(src.get("max_receipt_bytes", MAX_SYNC_RECEIPT_BYTES))))
+    coalesce_ms = max(0.0, min(5000.0, float(src.get("coalesce_window_ms", DEFAULT_COALESCE_WINDOW_MS))))
+    max_writers = max(1, min(MAX_WRITERS_PER_SQUAD_REF, int(src.get("max_writers_per_ref", MAX_WRITERS_PER_SQUAD_REF))))
+    cursor_ttl = max(1, int(src.get("cursor_ttl_seconds", src.get("ttl_seconds", DEFAULT_CURSOR_TTL_SECONDS_FALLBACK))))
+    timeout_s = max(1.0, min(300.0, float(src.get("timeout_seconds", DEFAULT_HTTP_TIMEOUT_S_FALLBACK))))
+    raw_hosts = src.get("allowed_hosts")
+    hosts = (
+        [str(h).strip().lower().rstrip(".") for h in raw_hosts if str(h).strip()]
+        if isinstance(raw_hosts, (list, tuple))
+        else []
+    )
+    return {
+        "max_pull_records": max_pull,
+        "max_delta_limit": max_delta,
+        "max_batch_bytes": max_batch_b,
+        "max_receipt_bytes": max_rcpt_b,
+        "coalesce_window_ms": coalesce_ms,
+        "max_writers_per_ref": max_writers,
+        "cursor_ttl_seconds": cursor_ttl,
+        "timeout_seconds": timeout_s,
+        "allowed_hosts": hosts,
+        "used_fallback": used_fallback,
+    }
+
+
+def scan_payload_safety(
+    payload: Any,
+    *,
+    target_scope: str = cns_storage.SCOPE_PUBLIC,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Scan an outbound/inbound Cortex sync payload for credentials and repo-configured ``PRIV-06`` leaks.
+
+    When ``target_scope == "public"`` and ``repo_root`` is supplied, runs
+    ``cns_privacy.check_priv06_references`` against all repo-configured ``local_private``
+    streams, private epic IDs, custom card prefixes, exact private card IDs, and custom
+    ``private_storage_root`` in addition to static path/credential checks.
+    """
+    norm_scope = _normalize_scope(target_scope, default=cns_storage.SCOPE_PUBLIC)
+    violations: list[dict[str, Any]] = []
+
+    if _is_local_private_scope(norm_scope):
+        violations.append({"code": "PRIV-06", "reason": "local_private_scope_cannot_sync"})
+        return {
+            "ok": False,
+            "clean": False,
+            "target_scope": norm_scope,
+            "violations": violations,
+        }
+
+    if isinstance(payload, Mapping) and _is_local_private_scope(
+        str(payload.get("scope_id") or norm_scope)
+    ):
+        violations.append({"code": "PRIV-06", "reason": "local_private_record_in_sync_payload"})
+
+    text = (
+        payload
+        if isinstance(payload, str)
+        else json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    )
+
+    try:
+        if __package__:
+            from . import cns_secret_patterns as _csp
+        else:  # pragma: no cover
+            import cns_secret_patterns as _csp  # type: ignore[no-redef]
+        if _csp.has_raw_credential(text):
+            violations.append({"code": "SECRET", "reason": "raw_credential_detected"})
+    except Exception:  # noqa: BLE001
+        pass
+
+    if norm_scope == cns_storage.SCOPE_PUBLIC:
+        for label, pat in _PRIV06_STATIC_LEAK_PATTERNS:
+            if pat.search(text):
+                violations.append({"code": "PRIV-06", "reason": label})
+        if repo_root is not None:
+            if __package__:
+                from . import cns_privacy as _cpriv
+            else:  # pragma: no cover
+                import cns_privacy as _cpriv  # type: ignore[no-redef]
+            root = _resolve_root(repo_root)
+            priv_hits = _cpriv.check_priv06_references(
+                root,
+                meta={},
+                body=text,
+                redact_findings=True,
+            )
+            for hit in priv_hits:
+                violations.append(
+                    {
+                        "code": "PRIV-06",
+                        "reason": str(hit.get("message") or hit.get("label") or "priv06_private_reference"),
+                        "detail": dict(hit) if isinstance(hit, Mapping) else {"hit": str(hit)},
+                    }
+                )
+
+    return {
+        "ok": len(violations) == 0,
+        "clean": len(violations) == 0,
+        "target_scope": norm_scope,
+        "violations": violations,
+    }
 
 
 def _fact_identity_key(fact: Mapping[str, Any]) -> str:
@@ -733,14 +884,21 @@ class GitRefCortexSync:
         pod_epoch: int | None = None,
         squad_id: str | None = None,
         writer_index: int | None = None,
-        max_writers_per_ref: int = MAX_WRITERS_PER_SQUAD_REF,
-        coalesce_window_ms: float = DEFAULT_COALESCE_WINDOW_MS,
+        max_writers_per_ref: int | None = None,
+        coalesce_window_ms: float | None = None,
         git_bin: str | None = None,
     ) -> None:
         self.repo_root = _resolve_root(repo_root)
+        cs_cfg = load_cortex_sync_config(self.repo_root)
+        self.sync_config = cs_cfg
         self.mirror_path = Path(mirror_path).expanduser().resolve()
         self.pod_id = _sanitize_pod_id(pod_id)
-        self.max_writers_per_ref = max(1, min(MAX_WRITERS_PER_SQUAD_REF, int(max_writers_per_ref)))
+        eff_writers = (
+            int(max_writers_per_ref)
+            if max_writers_per_ref is not None
+            else int(cs_cfg["max_writers_per_ref"])
+        )
+        self.max_writers_per_ref = max(1, min(MAX_WRITERS_PER_SQUAD_REF, eff_writers))
         if squad_id is not None and str(squad_id).strip():
             self.squad_id: str | None = _sanitize_pod_id(str(squad_id))
         elif writer_index is not None:
@@ -750,7 +908,12 @@ class GitRefCortexSync:
             )
         else:
             self.squad_id = None
-        self.coalesce_window_ms = max(0.0, float(coalesce_window_ms))
+        eff_win = (
+            float(coalesce_window_ms)
+            if coalesce_window_ms is not None
+            else float(cs_cfg["coalesce_window_ms"])
+        )
+        self.coalesce_window_ms = max(0.0, eff_win)
         self.git_bin = _resolve_git_bin(git_bin)
         if pod_epoch is not None:
             if isinstance(pod_epoch, bool) or not isinstance(pod_epoch, int) or pod_epoch < 1:
@@ -916,6 +1079,12 @@ class GitRefCortexSync:
                 skipped_private += 1
                 continue
             norm = _serialize_fact_for_sync(raw_fact, pod_id=self.pod_id, pod_epoch=eff_epoch)
+            safety = scan_payload_safety(norm, target_scope=scope, repo_root=self.repo_root)
+            if not safety["ok"]:
+                raise CortexSyncSecurityError(
+                    f"Refusing to push Cortex fact {norm.get('fact_id')!r} to scope {scope!r}: "
+                    f"{safety['violations'][0]['reason']}"
+                )
             fact_squad = raw_fact.get("squad_id")
             if fact_squad is None and raw_fact.get("writer_index") is not None:
                 fact_squad = squad_id_for_writer(
@@ -1296,9 +1465,11 @@ class HttpCortexDeltaSync:
         transport: HttpTransport | None = None,
         allow_insecure_http: bool = False,
         auth_token: str | None = None,
-        timeout_s: float = 15.0,
+        timeout_s: float | None = None,
     ) -> None:
         self.repo_root = _resolve_root(repo_root)
+        cs_cfg = load_cortex_sync_config(self.repo_root)
+        self.sync_config = cs_cfg
         self.pod_id = _sanitize_pod_id(pod_id)
         self.carrier_path = Path(carrier_path).expanduser().resolve() if carrier_path is not None else None
         if pod_epoch is not None:
@@ -1311,9 +1482,10 @@ class HttpCortexDeltaSync:
                 carrier_path=self.carrier_path,
                 repo_root=self.repo_root,
             )
+        eff_hosts = allowed_hosts if allowed_hosts is not None else cs_cfg["allowed_hosts"]
         self.allowed_hosts = frozenset(
             str(h or "").strip().lower().rstrip(".")
-            for h in (allowed_hosts or ())
+            for h in (eff_hosts or ())
             if str(h or "").strip()
         )
         self.base_url = _validate_relay_url(
@@ -1323,7 +1495,8 @@ class HttpCortexDeltaSync:
         )
         self.allow_insecure_http = bool(allow_insecure_http)
         self._auth_token = str(auth_token or "").strip() or None
-        self._timeout_s = max(1.0, float(timeout_s))
+        eff_timeout = float(timeout_s) if timeout_s is not None else float(cs_cfg["timeout_seconds"])
+        self._timeout_s = max(1.0, eff_timeout)
         self._transport: HttpTransport = transport or (
             lambda m, u, h, b: _default_http_transport(
                 m,
@@ -1375,6 +1548,12 @@ class HttpCortexDeltaSync:
                 skipped_private += 1
                 continue
             norm_item = _serialize_fact_for_sync(raw_fact, pod_id=self.pod_id, pod_epoch=eff_epoch)
+            safety = scan_payload_safety(norm_item, target_scope=scope, repo_root=self.repo_root)
+            if not safety["ok"]:
+                raise CortexSyncSecurityError(
+                    f"Refusing to push Cortex fact {norm_item.get('fact_id')!r} over HTTP to scope {scope!r}: "
+                    f"{safety['violations'][0]['reason']}"
+                )
             rcpt_sha = str(norm_item.get("verify_receipt_sha") or "").strip()
             raw_inline_blob = raw_fact.get("verify_receipt_blob")
             if isinstance(raw_inline_blob, str) and raw_inline_blob and rcpt_sha:
@@ -1772,7 +1951,7 @@ def sync_cortex_wave(
     scope_id: str = cns_storage.SCOPE_PUBLIC,
     domain: str = "default",
     viewer: cns_storage.ViewerContext | None = None,
-    max_pull: int = 500,
+    max_pull: int | None = None,
     export_local: bool = True,
     post_board_message: bool = False,
     active_agents: int | None = None,
@@ -1788,6 +1967,8 @@ def sync_cortex_wave(
             "Refusing to run cross-pod Cortex sync wave on local_private scope (PRIV-06)"
         )
     root = _resolve_root(repo_root)
+    cs_cfg = load_cortex_sync_config(root)
+    eff_max_pull = int(max_pull) if max_pull is not None else int(cs_cfg["max_pull_records"])
     eff_carrier = (
         Path(carrier_path).expanduser().resolve()
         if carrier_path is not None
@@ -1851,6 +2032,10 @@ def sync_cortex_wave(
             norm_out = dict(rec)
             norm_out["origin_pod_id"] = clean_pod
             norm_out["origin_seq"] = seq
+            if not scan_payload_safety(norm_out, target_scope=eff_scope, repo_root=root)["ok"]:
+                skipped_private_out += 1
+                max_local_seq = max(max_local_seq, seq)
+                continue
             local_new.append(norm_out)
             max_local_seq = max(max_local_seq, seq)
         if local_new:
@@ -1866,7 +2051,7 @@ def sync_cortex_wave(
         scope_id=eff_scope,
         since_seq=last_seq,
         pod_cursors=last_seq_by_pod,
-        limit=max_pull,
+        limit=eff_max_pull,
         pod_id=clean_pod,
     )
 

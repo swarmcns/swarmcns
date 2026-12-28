@@ -1523,7 +1523,103 @@ _SKILL_RECEIPT_STATUS_RE = re.compile(r"(?im)^status\s*:\s*([A-Za-z0-9_-]+)\s*$"
 _SKILL_RECEIPT_EXIT_RE = re.compile(r"(?im)^exit\s+code\s*:\s*(-?\d+)\s*$")
 _SKILL_RECEIPT_HOLDOUT_RE = re.compile(r"(?im)^holdout\s+gate\s*:\s*([A-Za-z0-9_-]+)\s*$")
 _SKILL_RECEIPT_DURATION_RE = re.compile(r"(?im)^duration\s*\(s\)\s*:\s*([^\r\n]+)$")
+_SKILL_RECEIPT_CARD_RE = re.compile(r"(?im)^card\s*:\s*([^\r\n]+)$")
+_SKILL_RECEIPT_EPIC_RE = re.compile(r"(?im)^epic\s*:\s*([^\r\n]+)$")
 _MAX_SKILL_RECEIPT_BYTES: int = 4 * 1024 * 1024
+_UNSET_BINDING_TOKENS: frozenset[str] = frozenset({"", "none", "n/a", "-", "null", "unknown"})
+
+
+def _extract_obs_card_epic(obs_entry: Mapping[str, Any] | None) -> tuple[str, str]:
+    if not isinstance(obs_entry, Mapping):
+        return ("", "")
+    obs_epic = str(obs_entry.get("epic_id") or "").strip()
+    obs_card = str(obs_entry.get("card_id") or "").strip()
+    src_uid = str(obs_entry.get("source_card_uid") or "").strip()
+    if src_uid:
+        if "/" in src_uid:
+            ep_part, card_part = src_uid.split("/", 1)
+            if not obs_epic:
+                obs_epic = ep_part.strip()
+            if not obs_card:
+                obs_card = card_part.strip()
+        elif not obs_card:
+            obs_card = src_uid
+    if obs_epic.lower() in _UNSET_BINDING_TOKENS:
+        obs_epic = ""
+    if obs_card.lower() in _UNSET_BINDING_TOKENS:
+        obs_card = ""
+    return (obs_epic, obs_card)
+
+
+def _skill_receipt_matches_obs_entry(raw_bytes: bytes, obs_entry: Mapping[str, Any] | None) -> bool:
+    obs_epic, obs_card = _extract_obs_card_epic(obs_entry)
+    if not obs_epic and not obs_card:
+        return True
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    rcpt_epic = ""
+    rcpt_card = ""
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            return False
+        if isinstance(obj, Mapping):
+            rcpt_epic = str(obj.get("epic_id") or obj.get("epic_name") or obj.get("epic") or "").strip()
+            rcpt_card = str(obj.get("card_id") or obj.get("card") or obj.get("source_card_uid") or "").strip()
+    else:
+        header = text.split("\n--- STDOUT ---\n", 1)[0]
+        cm = _SKILL_RECEIPT_CARD_RE.search(header)
+        em = _SKILL_RECEIPT_EPIC_RE.search(header)
+        if cm:
+            rcpt_card = cm.group(1).strip()
+        if em:
+            rcpt_epic = em.group(1).strip()
+    if "/" in rcpt_card:
+        ep_part, card_part = rcpt_card.split("/", 1)
+        if not rcpt_epic:
+            rcpt_epic = ep_part.strip()
+        rcpt_card = card_part.strip()
+    if rcpt_epic.lower() in _UNSET_BINDING_TOKENS:
+        rcpt_epic = ""
+    if rcpt_card.lower() in _UNSET_BINDING_TOKENS:
+        rcpt_card = ""
+    if obs_epic and rcpt_epic and rcpt_epic != obs_epic:
+        return False
+    if obs_card and rcpt_card and rcpt_card != obs_card:
+        return False
+    return True
+
+
+def _skill_bakeoff_matches_obs_entry(raw_bytes: bytes, obs_entry: Mapping[str, Any] | None) -> bool:
+    obs_epic, obs_card = _extract_obs_card_epic(obs_entry)
+    if not obs_epic and not obs_card:
+        return True
+    try:
+        obj = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(obj, Mapping):
+        return False
+    bo_epic = str(obj.get("epic_id") or obj.get("epic_name") or obj.get("epic") or "").strip()
+    bo_card = str(obj.get("source_card_uid") or obj.get("card_id") or obj.get("card") or "").strip()
+    if "/" in bo_card:
+        ep_part, card_part = bo_card.split("/", 1)
+        if not bo_epic:
+            bo_epic = ep_part.strip()
+        bo_card = card_part.strip()
+    if bo_epic.lower() in _UNSET_BINDING_TOKENS:
+        bo_epic = ""
+    if bo_card.lower() in _UNSET_BINDING_TOKENS:
+        bo_card = ""
+    if obs_epic and bo_epic and bo_epic != obs_epic:
+        return False
+    if obs_card and bo_card and bo_card != obs_card:
+        return False
+    return True
 
 
 def _normalize_skill_sha256_hex(raw: Any) -> str | None:
@@ -1759,7 +1855,9 @@ def _verify_on_disk_skill_receipt(
         or clean_sha_raw
         or (verify_receipt_path is not None and str(verify_receipt_path).strip())
     )
-    if not require_on_disk and not has_explicit_ref:
+    if not has_explicit_ref:
+        if require_on_disk:
+            return {"ok": False, "reason": "missing_explicit_verify_receipt_ref"}
         return {"ok": True, "verified_on_disk": False, "sha256": "", "relpath": "", "receipt_id": ""}
 
     expected_sha: str | None = None
@@ -1791,6 +1889,8 @@ def _verify_on_disk_skill_receipt(
         if clean_id and id_as_sha is None:
             if clean_id not in (rel_posix, cand_p.name, cand_p.stem, rid_hint):
                 return {"ok": False, "reason": "verify_receipt_id_mismatch"}
+        if not _skill_receipt_matches_obs_entry(raw_bytes, obs_entry):
+            return {"ok": False, "reason": "verify_receipt_card_or_epic_mismatch"}
         return {
             "ok": True,
             "verified_on_disk": True,
@@ -1807,6 +1907,8 @@ def _verify_on_disk_skill_receipt(
             raw_bytes, rel_posix = loaded
             ok_rcpt, actual_sha, rid_hint = _validate_skill_verify_receipt_bytes(raw_bytes)
             if ok_rcpt and (expected_sha is None or actual_sha == expected_sha):
+                if not _skill_receipt_matches_obs_entry(raw_bytes, obs_entry):
+                    return {"ok": False, "reason": "verify_receipt_card_or_epic_mismatch"}
                 return {
                     "ok": True,
                     "verified_on_disk": True,
@@ -1821,6 +1923,7 @@ def _verify_on_disk_skill_receipt(
     if not epic_hint and "/" in src_uid:
         epic_hint = src_uid.split("/", 1)[0].strip()
 
+    saw_card_mismatch = False
     for cand in _iter_skill_receipt_candidates(root, epic_hint=epic_hint):
         loaded = _read_confined_repo_bytes_spi(root, cand)
         if loaded is None:
@@ -1834,6 +1937,9 @@ def _verify_on_disk_skill_receipt(
         if clean_id and id_as_sha is None:
             if clean_id not in (rel_posix, cand.name, cand.stem, rid_hint, f"verify-{clean_id}"):
                 continue
+        if not _skill_receipt_matches_obs_entry(raw_bytes, obs_entry):
+            saw_card_mismatch = True
+            continue
         return {
             "ok": True,
             "verified_on_disk": True,
@@ -1842,6 +1948,8 @@ def _verify_on_disk_skill_receipt(
             "receipt_id": clean_id or rid_hint or cand.stem,
         }
 
+    if saw_card_mismatch:
+        return {"ok": False, "reason": "verify_receipt_card_or_epic_mismatch"}
     return {"ok": False, "reason": "missing_on_disk_verify_receipt"}
 
 
@@ -1908,6 +2016,7 @@ def _iter_skill_bakeoff_candidates(root: Path) -> list[Path]:
 def _verify_on_disk_bakeoff_report(
     root: Path,
     *,
+    obs_entry: Mapping[str, Any] | None = None,
     bakeoff_report_id: str,
     bakeoff_report_sha: str,
     bakeoff_report_path: Path | str | None,
@@ -1920,7 +2029,9 @@ def _verify_on_disk_bakeoff_report(
         or clean_sha_raw
         or (bakeoff_report_path is not None and str(bakeoff_report_path).strip())
     )
-    if not require_on_disk and not has_explicit_ref:
+    if not has_explicit_ref:
+        if require_on_disk:
+            return {"ok": False, "reason": "missing_explicit_bakeoff_report_ref"}
         return {
             "ok": True,
             "verified_on_disk": False,
@@ -1959,6 +2070,8 @@ def _verify_on_disk_bakeoff_report(
         if clean_id and id_as_sha is None:
             if clean_id not in (rel_posix, cand_p.name, cand_p.stem, bid_hint):
                 return {"ok": False, "reason": "bakeoff_report_id_mismatch"}
+        if not _skill_bakeoff_matches_obs_entry(raw_bytes, obs_entry):
+            return {"ok": False, "reason": "bakeoff_report_card_or_epic_mismatch"}
         return {
             "ok": True,
             "verified_on_disk": True,
@@ -1975,6 +2088,8 @@ def _verify_on_disk_bakeoff_report(
             raw_bytes, rel_posix = loaded
             ok_bo, actual_sha, bid_hint, rep_delta = _validate_skill_bakeoff_bytes(raw_bytes)
             if ok_bo and (expected_sha is None or actual_sha == expected_sha):
+                if not _skill_bakeoff_matches_obs_entry(raw_bytes, obs_entry):
+                    return {"ok": False, "reason": "bakeoff_report_card_or_epic_mismatch"}
                 return {
                     "ok": True,
                     "verified_on_disk": True,
@@ -1985,6 +2100,7 @@ def _verify_on_disk_bakeoff_report(
                 }
         return {"ok": False, "reason": "bakeoff_report_id_path_invalid"}
 
+    saw_card_mismatch = False
     for cand in _iter_skill_bakeoff_candidates(root):
         loaded = _read_confined_repo_bytes_spi(root, cand)
         if loaded is None:
@@ -1998,6 +2114,9 @@ def _verify_on_disk_bakeoff_report(
         if clean_id and id_as_sha is None:
             if clean_id not in (rel_posix, cand.name, cand.stem, bid_hint):
                 continue
+        if not _skill_bakeoff_matches_obs_entry(raw_bytes, obs_entry):
+            saw_card_mismatch = True
+            continue
         return {
             "ok": True,
             "verified_on_disk": True,
@@ -2007,6 +2126,8 @@ def _verify_on_disk_bakeoff_report(
             "report_delta": rep_delta,
         }
 
+    if saw_card_mismatch:
+        return {"ok": False, "reason": "bakeoff_report_card_or_epic_mismatch"}
     return {"ok": False, "reason": "missing_on_disk_bakeoff_report"}
 
 
@@ -2100,6 +2221,7 @@ def admit_skill(
         bakeoff_verify = (
             _verify_on_disk_bakeoff_report(
                 root,
+                obs_entry=obs_entry,
                 bakeoff_report_id=bakeoff_report_id,
                 bakeoff_report_sha=bakeoff_report_sha,
                 bakeoff_report_path=bakeoff_report_path,
@@ -4445,9 +4567,23 @@ def _expand_home_skill_dirs() -> list[tuple[Path, Path]]:
 
 
 DEFAULT_MAX_SKILL_BODY_BYTES = 8192
+DEFAULT_MAX_SKILL_BOOSTERS = 5
 _SKILL_BOOSTER_RE = re.compile(
     r"\b(?:IMPORTANT|CRITICAL|MANDATORY|FORBIDDEN|MUST|NEVER|ABSOLUTELY|URGENT|NON-NEGOTIABLE|DO\s+NOT|STOP\s+IMMEDIATELY)\b"
 )
+_SKILL_FENCED_CODE_RE = re.compile(r"```[A-Za-z0-9_-]*\n(.*?)```", re.DOTALL)
+_SKILL_CLI_SUBCOMMAND_RE = re.compile(
+    r"(?:epic\.py|\bcns)\s+(?:--repo\s+\S+\s+)?([a-z][a-z0-9-]+)"
+)
+
+
+def _extract_skill_cli_subcommands(body_text: str, *, code_blocks_only: bool = True) -> set[str]:
+    if code_blocks_only:
+        blocks = _SKILL_FENCED_CODE_RE.findall(body_text)
+        src = "\n".join(blocks)
+    else:
+        src = body_text
+    return set(_SKILL_CLI_SUBCOMMAND_RE.findall(src))
 
 
 def audit_skills_context_bill(
@@ -4459,19 +4595,23 @@ def audit_skills_context_bill(
     skill_roots: Sequence[Path | str] | None = None,
     audit_bloat: bool = False,
     max_body_bytes: int = DEFAULT_MAX_SKILL_BODY_BYTES,
+    max_boosters: int = DEFAULT_MAX_SKILL_BOOSTERS,
 ) -> dict[str, Any]:
     """Measure exact passive frontmatter byte and estimated token footprint across skills.
 
     Audits shipped EOS workflow skills, repo-local skills, optional user-home
     skills (when ``include_user_homes=True``), and any explicit ``skill_roots``,
     flagging per-skill and total context-bill budget overruns. When
-    ``audit_bloat=True``, also enforces active ``body_bytes`` limits, detects
-    SHA-256 mirror drift across ``.agents/skills/`` and ``plugins/*/skills/``,
+    ``audit_bloat=True``, also enforces active ``body_bytes`` and ``booster_count``
+    limits, detects SHA-256 mirror drift across ``.agents/skills/``,
+    ``plugins/*/skills/``, and ``commands/cns-*.md``, detects CLI subcommand
+    workflow drift between ``commands/cns-*.md`` and ``skills/cns-*/SKILL.md``,
     and emits per-skill bloat scores.
     """
     eff_max_skill = max(1, int(max_skill_bytes))
     eff_max_total = max(1, int(max_total_bytes))
     eff_max_body = max(1, int(max_body_bytes))
+    eff_max_boosters = max(0, int(max_boosters))
     raw_root = Path(repo_root).expanduser()
     resolved_root = raw_root.resolve()
 
@@ -4537,6 +4677,7 @@ def audit_skills_context_bill(
             _add_file(p, lbl)
 
     entries: list[dict[str, Any]] = []
+    body_by_path: dict[str, str] = {}
     total_fm_bytes = 0
     total_tokens = 0
     total_file_bytes = 0
@@ -4585,9 +4726,11 @@ def audit_skills_context_bill(
 
         over_skill = fm_bytes > eff_max_skill
         over_body = body_bytes > eff_max_body
+        over_boosters = booster_hits > eff_max_boosters
         total_fm_bytes += fm_bytes
         total_tokens += est_tokens
         total_file_bytes += file_bytes
+        body_by_path[disp_path] = body_raw
 
         entries.append(
             {
@@ -4600,6 +4743,8 @@ def audit_skills_context_bill(
                 "body_budget_bytes": eff_max_body,
                 "body_over_budget": over_body,
                 "booster_count": booster_hits,
+                "booster_budget": eff_max_boosters,
+                "booster_over_budget": over_boosters,
                 "bloat_score": bloat_score,
                 "sha256": file_sha256,
                 "estimated_tokens": est_tokens,
@@ -4612,22 +4757,29 @@ def audit_skills_context_bill(
     entries.sort(key=lambda item: (-int(item["frontmatter_bytes"]), str(item["path"])))
     over_budget_skills = [e for e in entries if e["over_budget"]]
     over_body_skills = [e for e in entries if e["body_over_budget"]]
+    over_booster_skills = [e for e in entries if e["booster_over_budget"]]
     over_total = total_fm_bytes > eff_max_total
 
     # Mirror deduplication & SHA-256 drift detection across SKILL.md mirrors
-    # in .agents/skills/ and plugins/*/skills/.
+    # in .agents/skills/ and plugins/*/skills/, plus commands/cns-*.md mirrors
+    # and command-vs-skill CLI workflow drift.
     mirror_buckets: dict[str, list[dict[str, Any]]] = {}
+    command_buckets: dict[str, list[dict[str, Any]]] = {}
     for e in entries:
         p_norm = str(e["path"]).replace("\\", "/")
-        if not p_norm.endswith("/SKILL.md"):
-            continue
-        if p_norm.startswith(".agents/skills/") or (
-            p_norm.startswith("plugins/") and "/skills/" in p_norm
-        ):
-            mirror_buckets.setdefault(str(e["name"]), []).append(e)
+        if p_norm.endswith("/SKILL.md"):
+            if p_norm.startswith(".agents/skills/") or (
+                p_norm.startswith("plugins/") and "/skills/" in p_norm
+            ) or "/skills/cns-" in p_norm:
+                mirror_buckets.setdefault(str(e["name"]), []).append(e)
+        elif "/commands/" in f"/{p_norm}" and p_norm.endswith(".md"):
+            cmd_stem = Path(p_norm).stem
+            if cmd_stem.startswith(("cns-", "eos-")):
+                command_buckets.setdefault(cmd_stem, []).append(e)
 
     mirror_groups: list[dict[str, Any]] = []
     mirror_drift: list[dict[str, Any]] = []
+    command_drift: list[dict[str, Any]] = []
     dedup_savings_bytes = 0
     for s_name in sorted(mirror_buckets):
         grp = sorted(mirror_buckets[s_name], key=lambda item: str(item["path"]))
@@ -4648,6 +4800,49 @@ def audit_skills_context_bill(
         if not in_sync:
             mirror_drift.append(info)
 
+    for c_name in sorted(command_buckets):
+        c_grp = sorted(command_buckets[c_name], key=lambda item: str(item["path"]))
+        if len(c_grp) >= 2:
+            c_shas = sorted({str(item["sha256"]) for item in c_grp})
+            c_sync = len(c_shas) == 1
+            if c_sync:
+                dedup_savings_bytes += sum(int(item["total_file_bytes"]) for item in c_grp[1:])
+            c_info = {
+                "name": f"commands/{c_name}",
+                "count": len(c_grp),
+                "in_sync": c_sync,
+                "sha256s": c_shas,
+                "paths": [str(item["path"]) for item in c_grp],
+            }
+            mirror_groups.append(c_info)
+            if not c_sync:
+                mirror_drift.append(c_info)
+
+        s_grp = mirror_buckets.get(c_name)
+        if not s_grp:
+            continue
+        canonical_skill = sorted(s_grp, key=lambda item: str(item["path"]))[0]
+        s_body = body_by_path.get(str(canonical_skill["path"]), "")
+        s_code_cmds = _extract_skill_cli_subcommands(s_body, code_blocks_only=True)
+        s_all_cmds = s_code_cmds | _extract_skill_cli_subcommands(s_body, code_blocks_only=False)
+        for c_entry in c_grp:
+            c_body = body_by_path.get(str(c_entry["path"]), "")
+            c_code_cmds = _extract_skill_cli_subcommands(c_body, code_blocks_only=True)
+            obsolete_cmds = sorted(c_code_cmds - s_all_cmds)
+            missing_ship_check = ("ship-check" in s_code_cmds) and ("ship-check" not in c_code_cmds)
+            if len(obsolete_cmds) >= 2 or missing_ship_check:
+                drift_item = {
+                    "name": c_name,
+                    "command_path": str(c_entry["path"]),
+                    "skill_path": str(canonical_skill["path"]),
+                    "paths": [str(c_entry["path"]), str(canonical_skill["path"])],
+                    "sha256s": sorted({str(c_entry["sha256"]), str(canonical_skill["sha256"])}),
+                    "obsolete_command_subcommands": obsolete_cmds,
+                    "missing_skill_subcommands": ["ship-check"] if missing_ship_check else [],
+                }
+                command_drift.append(drift_item)
+                mirror_drift.append(drift_item)
+
     bloat_warnings: list[dict[str, Any]] = []
     for e in over_body_skills:
         bloat_warnings.append(
@@ -4660,15 +4855,37 @@ def audit_skills_context_bill(
                 "bloat_score": e["bloat_score"],
             }
         )
-    for grp in mirror_drift:
+    for e in over_booster_skills:
         bloat_warnings.append(
             {
-                "code": "SKILL-MIRROR-DRIFT",
-                "name": grp["name"],
-                "paths": grp["paths"],
-                "sha256s": grp["sha256s"],
+                "code": "SKILL-BOOSTER-BLOAT",
+                "name": e["name"],
+                "path": e["path"],
+                "booster_count": e["booster_count"],
+                "max_boosters": eff_max_boosters,
+                "bloat_score": e["bloat_score"],
             }
         )
+    for grp in mirror_drift:
+        if "command_path" in grp:
+            bloat_warnings.append(
+                {
+                    "code": "SKILL-COMMAND-DRIFT",
+                    "name": grp["name"],
+                    "paths": grp["paths"],
+                    "obsolete_command_subcommands": grp["obsolete_command_subcommands"],
+                    "missing_skill_subcommands": grp["missing_skill_subcommands"],
+                }
+            )
+        else:
+            bloat_warnings.append(
+                {
+                    "code": "SKILL-MIRROR-DRIFT",
+                    "name": grp["name"],
+                    "paths": grp["paths"],
+                    "sha256s": grp["sha256s"],
+                }
+            )
 
     bloat_ok = len(bloat_warnings) == 0
     budget_ok = (not over_total) and (len(over_budget_skills) == 0)
@@ -4693,14 +4910,19 @@ def audit_skills_context_bill(
         "max_skill_bytes": eff_max_skill,
         "max_total_bytes": eff_max_total,
         "max_body_bytes": eff_max_body,
+        "max_boosters": eff_max_boosters,
         "over_total_budget": over_total,
         "over_budget_count": len(over_budget_skills),
         "over_budget_skills": over_budget_skills,
         "over_body_budget_count": len(over_body_skills),
         "over_body_budget_skills": over_body_skills,
+        "over_booster_budget_count": len(over_booster_skills),
+        "over_booster_budget_skills": over_booster_skills,
         "mirror_groups": mirror_groups,
         "mirror_drift_count": len(mirror_drift),
         "mirror_drift": mirror_drift,
+        "command_drift_count": len(command_drift),
+        "command_drift": command_drift,
         "bloat_warning_count": len(bloat_warnings),
         "bloat_warnings": bloat_warnings,
         "skills": entries,

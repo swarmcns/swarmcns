@@ -695,6 +695,17 @@ def test_merge_train_pre_bisect_stale_contract_eviction_and_priv06_isolation(tmp
 
 
 def test_merge_train_disjoint_trie_scales_batch_cap_above_64(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    # Bare repo without cns_repo_config.yaml logs DEFAULT_MERGE_TRAIN_CONFIG_FALLBACK once;
+    # valid repo config without optional 'merge_train:' suppresses spurious warning spam (P4-12).
+    bare_repo = tmp_path / "mt_bare"
+    bare_repo.mkdir()
+    cns_merge_train._WARNED_MERGE_TRAIN_FALLBACK_ROOTS.clear()
+    with caplog.at_level("WARNING"):
+        fb_bare = cns_merge_train.load_merge_train_config(bare_repo)
+    assert fb_bare["used_fallback"] is True
+    assert any("DEFAULT_MERGE_TRAIN_CONFIG_FALLBACK" in r.message for r in caplog.records)
+
+    caplog.clear()
     unconf_repo = _init_repo(tmp_path / "mt_unconf")
     cns_merge_train._WARNED_MERGE_TRAIN_FALLBACK_ROOTS.clear()
     with caplog.at_level("WARNING"):
@@ -702,7 +713,7 @@ def test_merge_train_disjoint_trie_scales_batch_cap_above_64(tmp_path: Path, cap
     assert fb["used_fallback"] is True
     assert fb["batch_cap"] == 32
     assert fb["disjoint_batch_cap"] == 64
-    assert any("DEFAULT_MERGE_TRAIN_CONFIG_FALLBACK" in r.message for r in caplog.records)
+    assert not any("DEFAULT_MERGE_TRAIN_CONFIG_FALLBACK" in r.message for r in caplog.records)
 
     repo = _init_repo(
         tmp_path / "mt_disjoint_72",
@@ -711,7 +722,7 @@ def test_merge_train_disjoint_trie_scales_batch_cap_above_64(tmp_path: Path, cap
                 "batch_cap": 32,
                 "disjoint_batch_cap": 96,
                 "max_batch_cap": 128,
-                "initial_batch_size": 4,
+                "initial_batch_size": 96,
             }
         },
     )
@@ -824,7 +835,8 @@ def test_epistemic_and_or_percolation_dwell_quarantine_or_absorption_and_clean_r
     }
     assert leases_after_claim["subgoal:Leaf.A"] == "active"
 
-    # 2. Roundtrip refutation on Osc.Node enters exponential SUSPECT_HOLD (60s, 120s), then >2 flips quarantines!
+    # 2. Roundtrip refutation on Osc.Node enters exponential SUSPECT_HOLD (60s, 120s) on genuine polarity flips,
+    # preserves dwell on idempotent re-deliveries, and quarantines on >2 polarity flips!
     r_hold1 = cns_frontier.percolate_epistemic_falsification(
         repo,
         refuted_node_id="Osc.Node",
@@ -837,6 +849,22 @@ def test_epistemic_and_or_percolation_dwell_quarantine_or_absorption_and_clean_r
     assert r_hold1["suspect_hold_nodes"] == ["Osc.Node"]
     assert r_hold1["events"][0]["dwell_seconds"] == 60.0
 
+    # Idempotent re-delivery while already in suspect_hold preserves dwell & flip count
+    r_hold1_dup = cns_frontier.percolate_epistemic_falsification(
+        repo,
+        refuted_node_id="Osc.Node",
+        refuter_rank="roundtrip",
+        refuter_scope_id="public",
+        graph_nodes=graph,
+        now_epoch=1005.0,
+        viewer=pub_viewer,
+    )
+    assert r_hold1_dup["events"][0]["dwell_seconds"] == 60.0
+
+    cns_frontier.affirm_or_clear_suspect_hold(
+        repo, "Osc.Node", scope_id="public", now_epoch=1008.0, viewer=pub_viewer
+    )
+
     r_hold2 = cns_frontier.percolate_epistemic_falsification(
         repo,
         refuted_node_id="Osc.Node",
@@ -848,6 +876,10 @@ def test_epistemic_and_or_percolation_dwell_quarantine_or_absorption_and_clean_r
     )
     assert r_hold2["suspect_hold_nodes"] == ["Osc.Node"]
     assert r_hold2["events"][0]["dwell_seconds"] == 120.0
+
+    cns_frontier.affirm_or_clear_suspect_hold(
+        repo, "Osc.Node", scope_id="public", now_epoch=1015.0, viewer=pub_viewer
+    )
 
     r_quar = cns_frontier.percolate_epistemic_falsification(
         repo,

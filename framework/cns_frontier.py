@@ -2902,6 +2902,165 @@ def _project_delivery_adapter(
     return nodes_by_id, visible_races
 
 
+def _enrich_with_percolation_state(
+    root: Path,
+    nodes_by_lens: dict[str, dict[str, dict[str, Any]]],
+    dead_ends: list[dict[str, Any]],
+    *,
+    viewer: cns_storage.ViewerContext,
+    locked_scopes: set[str],
+    allow_synthesize: bool = True,
+) -> None:
+    """Overlay per-scope ``percolation_state.json`` onto visible frontier nodes under strict ``PRIV-06``."""
+    scopes_dir = _frontier_dir(root) / "scopes"
+    if not scopes_dir.is_dir() or scopes_dir.is_symlink():
+        return
+    try:
+        sc_dirs = sorted(scopes_dir.iterdir())
+    except OSError:
+        return
+
+    all_nodes_by_id: dict[str, dict[str, Any]] = {}
+    nodes_by_target_hint: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for lmap in nodes_by_lens.values():
+        for nid, node in lmap.items():
+            all_nodes_by_id[nid] = node
+            if ":" in nid:
+                bare = nid.split(":", 1)[1]
+                nodes_by_target_hint[bare].append(node)
+                if bare.startswith("subgoal:"):
+                    nodes_by_target_hint[bare.split(":", 1)[1]].append(node)
+
+    existing_dead_end_ids = {str(d.get("node_id") or "") for d in dead_ends}
+
+    for sc_dir in sc_dirs:
+        if not sc_dir.is_dir() or sc_dir.is_symlink():
+            continue
+        pfile = sc_dir / "percolation_state.json"
+        if not pfile.is_file() or pfile.is_symlink():
+            continue
+        raw = cns_board._spi_read_text(root, pfile)
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed, Mapping) or not isinstance(parsed.get("nodes"), Mapping):
+            continue
+        doc_scope = _normalize_scope_fail_closed(
+            parsed.get("scope_id"),
+            default=cns_storage.SCOPE_LOCAL_PRIVATE,
+        )
+        if _percolation_scope_hash(doc_scope) != sc_dir.name:
+            continue
+        if not _scope_allowed(doc_scope, viewer, locked_scopes):
+            continue
+
+        for raw_nid, pstate in parsed["nodes"].items():
+            if not isinstance(pstate, Mapping):
+                continue
+            nid = str(raw_nid or "").strip()
+            if not nid:
+                continue
+            is_contested = bool(pstate.get("contested"))
+            is_suspect_hold = bool(pstate.get("suspect_hold"))
+            is_quarantined = bool(pstate.get("quarantined"))
+            is_falsified = bool(pstate.get("falsified"))
+            has_absorbed = bool(pstate.get("absorbed_failures"))
+            if not (is_contested or is_suspect_hold or is_quarantined or is_falsified or has_absorbed):
+                continue
+
+            matched = (
+                all_nodes_by_id.get(nid)
+                or all_nodes_by_id.get(f"lean:{nid}")
+                or all_nodes_by_id.get(f"cortex:{nid}")
+                or all_nodes_by_id.get(f"cortex:subgoal:{nid}")
+                or all_nodes_by_id.get(f"theory:{nid}")
+                or all_nodes_by_id.get(f"exp:{nid}")
+                or all_nodes_by_id.get(f"delivery:{nid}")
+            )
+            if matched is None and nid in nodes_by_target_hint:
+                matched = nodes_by_target_hint[nid][0]
+            if matched is None:
+                if not allow_synthesize:
+                    continue
+                synth_state = (
+                    "backtracked"
+                    if is_falsified
+                    else ("stuck" if is_quarantined else ("blocked" if is_suspect_hold else "testing"))
+                )
+                synth_mark = normalize_epistemic_mark(
+                    pstate.get("falsified_by_rank") or pstate.get("contested_by_rank") or "claim"
+                )
+                att = _empty_attempts()
+                if is_falsified:
+                    att["total"] = 1
+                    att["failed"] = 1
+                    att["discarded"] = 1
+                matched = _make_node(
+                    node_id=nid,
+                    lens_id="reasoning-dialectic",
+                    domain="theory",
+                    state=synth_state,
+                    epistemic_mark=synth_mark,
+                    title=nid,
+                    scope_id=doc_scope,
+                    source="percolation_state",
+                    attempts=att,
+                    updated_at=str(pstate.get("updated_at") or parsed.get("updated_at") or ""),
+                )
+                nodes_by_lens.setdefault("reasoning-dialectic", {})[nid] = matched
+                all_nodes_by_id[nid] = matched
+
+            if not _scope_allowed(matched["scope_id"], viewer, locked_scopes):
+                continue
+
+            p_summary = {
+                "status": str(pstate.get("status") or "active"),
+                "contested": is_contested,
+                "suspect_hold": is_suspect_hold,
+                "quarantined": is_quarantined,
+                "falsified": is_falsified,
+                "pause_new_spawns": bool(pstate.get("pause_new_spawns")),
+                "invalidation_epoch": int(pstate.get("invalidation_epoch") or 0),
+                "flip_count_window": int(pstate.get("flip_count_window") or 0),
+                "suspect_hold_until_epoch": float(pstate.get("suspect_hold_until_epoch") or 0.0),
+            }
+            if pstate.get("active_or_sibling"):
+                p_summary["active_or_sibling"] = str(pstate["active_or_sibling"])
+            meta_dict = matched.setdefault("meta", {})
+            meta_dict["percolation"] = p_summary
+            if is_contested:
+                meta_dict["contested"] = True
+            if is_suspect_hold:
+                meta_dict["suspect_hold"] = True
+            if is_quarantined:
+                meta_dict["quarantined"] = True
+
+            if is_falsified:
+                matched["state"] = "backtracked"
+                f_mark = normalize_epistemic_mark(pstate.get("falsified_by_rank") or matched["epistemic_mark"])
+                matched["epistemic_mark"] = strongest_epistemic_mark(matched["epistemic_mark"], f_mark)
+                matched["epistemic_glyph"] = EPISTEMIC_GLYPHS[matched["epistemic_mark"]]
+                if matched["node_id"] not in existing_dead_end_ids:
+                    existing_dead_end_ids.add(matched["node_id"])
+                    dead_ends.append(
+                        {
+                            "node_id": matched["node_id"],
+                            "target_key": nid,
+                            "summary": f"falsified (epoch {p_summary['invalidation_epoch']})",
+                            "scope_id": doc_scope,
+                            "author": "percolation-engine",
+                            "created_at": str(pstate.get("updated_at") or ""),
+                        }
+                    )
+            elif is_quarantined:
+                matched["state"] = "stuck"
+            elif is_suspect_hold and matched["state"] != "solved":
+                matched["state"] = "blocked"
+
+
 def _collect_all_lenses(
     root: Path,
     *,
@@ -2964,6 +3123,14 @@ def _collect_all_lenses(
     dead_ends, active_races = _enrich_with_cortex(
         root, nodes_by_lens, viewer=viewer, locked_scopes=locked_scopes
     )
+    _enrich_with_percolation_state(
+        root,
+        nodes_by_lens,
+        dead_ends,
+        viewer=viewer,
+        locked_scopes=locked_scopes,
+        allow_synthesize=(lens_filter in (None, "reasoning-dialectic")),
+    )
 
     has_specialized = any(
         bool(lmap) for lid, lmap in nodes_by_lens.items() if lid != "delivery"
@@ -2981,6 +3148,14 @@ def _collect_all_lenses(
         )
         if delivery_nodes:
             nodes_by_lens["delivery"] = delivery_nodes
+            _enrich_with_percolation_state(
+                root,
+                nodes_by_lens,
+                dead_ends,
+                viewer=viewer,
+                locked_scopes=locked_scopes,
+                allow_synthesize=False,
+            )
         active_races.extend(wt_races)
 
     _enrich_with_rewind_attempts(root, nodes_by_lens, viewer=viewer, locked_scopes=locked_scopes)
@@ -3882,26 +4057,79 @@ def build_lens(
 
 
 def frontier_disk_signature(repo_root: Path | str, *, lens_id: str | None = None) -> str:
-    """Compute a fast stat-only signature over frontier, cortex, and attempts files for ETag caching."""
+    """Compute a fast stat-only signature over frontier, cortex, percolation, SQLite WAL, and attempts files for ETag caching."""
     root = _resolve_root(repo_root)
+    fdir = _frontier_dir(root)
+    cdir = cns_board.board_dir(root) / "cortex"
+    local_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
     parts: list[str] = []
-    for label, target in (
-        ("frontier", _frontier_dir(root)),
-        ("cortex", cns_board.board_dir(root) / "cortex"),
-        ("attempts", cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local") / "attempts"),
-        ("specs", root / "specs"),
-    ):
+
+    def _append_stat(label: str, target: Path, *, include_missing: bool = False) -> None:
         try:
             st = os.lstat(str(target))
             parts.append(f"{label}:{st.st_mtime_ns}:{st.st_size}")
         except OSError:
-            parts.append(f"{label}:0:0")
+            if include_missing:
+                parts.append(f"{label}:0:0")
+
+    for label, target in (
+        ("frontier", fdir),
+        ("cortex", cdir),
+        ("attempts", local_dir / "attempts"),
+        ("specs", root / "specs"),
+    ):
+        _append_stat(label, target, include_missing=True)
+
+    _append_stat("f/meta", fdir / "meta.json")
     for lid, fpath in _discover_stream_files(root, lens_id):
+        _append_stat(f"s/{lid}/{fpath.parent.name}", fpath)
+
+    f_scopes = fdir / "scopes"
+    if f_scopes.is_dir() and not f_scopes.is_symlink():
         try:
-            st = os.lstat(str(fpath))
-            parts.append(f"s/{lid}:{st.st_mtime_ns}:{st.st_size}")
+            sc_dirs = sorted(f_scopes.iterdir())
         except OSError:
-            pass
+            sc_dirs = []
+        for sc_dir in sc_dirs:
+            if not sc_dir.is_dir() or sc_dir.is_symlink():
+                continue
+            for fname in ("percolation_state.json", "clean_room_probes.jsonl", "clean_room_probes.1.jsonl"):
+                _append_stat(f"fp/{sc_dir.name}/{fname}", sc_dir / fname)
+
+    for cname in (
+        "meta.json",
+        "facts.jsonl",
+        "invalidations.jsonl",
+        "semantic_leases.json",
+        "subtasks.jsonl",
+        "reverse_deps.json",
+        "notify_deltas.jsonl",
+    ):
+        _append_stat(f"c/{cname}", cdir / cname)
+
+    c_scopes = cdir / "scopes"
+    if c_scopes.is_dir() and not c_scopes.is_symlink():
+        try:
+            csc_dirs = sorted(c_scopes.iterdir())
+        except OSError:
+            csc_dirs = []
+        for csc_dir in csc_dirs:
+            if not csc_dir.is_dir() or csc_dir.is_symlink():
+                continue
+            try:
+                children = sorted(csc_dir.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                if child.is_symlink() or not child.is_file():
+                    continue
+                _append_stat(f"cs/{csc_dir.name}/{child.name}", child)
+
+    tier1_dir = local_dir / "tier1"
+    if tier1_dir.is_dir() and not tier1_dir.is_symlink():
+        for tname in ("board.sqlite", "board.sqlite-wal", "board.sqlite-shm"):
+            _append_stat(f"t1/{tname}", tier1_dir / tname)
+
     return "|".join(parts)
 
 
@@ -4889,6 +5117,8 @@ FALSIFICATION_PERCOLATION_DECISIONS: tuple[str, ...] = (
 DEFAULT_SUSPECT_HOLD_BASE_DWELL_S_FALLBACK: float = 60.0
 DEFAULT_OSCILLATION_WINDOW_S_FALLBACK: float = 1800.0
 DEFAULT_MAX_FLIPS_BEFORE_QUARANTINE_FALLBACK: int = 2
+MAX_CLEAN_ROOM_PROBES_ENTRIES: int = 2_000
+MAX_CLEAN_ROOM_PROBES_BYTES: int = 4 * 1024 * 1024
 DEFAULT_PERCOLATION_CONFIG_FALLBACK: dict[str, Any] = {
     "base_dwell_seconds": DEFAULT_SUSPECT_HOLD_BASE_DWELL_S_FALLBACK,
     "oscillation_window_seconds": DEFAULT_OSCILLATION_WINDOW_S_FALLBACK,
@@ -4972,6 +5202,7 @@ def load_percolation_config(
     repo_root: Path | str,
     *,
     cfg: Mapping[str, Any] | None = None,
+    warn_on_fallback: bool = True,
 ) -> dict[str, Any]:
     """Load declarative ``percolation:`` config from ``cns_repo_config.yaml``, logging ``WARNING`` on fallback."""
     root = _resolve_root(repo_root)
@@ -4986,16 +5217,18 @@ def load_percolation_config(
             except Exception:  # noqa: BLE001
                 eff_cfg = {}
 
+    has_valid_repo_cfg = bool(eff_cfg)
     raw_perc = eff_cfg.get("percolation") if isinstance(eff_cfg, Mapping) else None
     used_fallback = not isinstance(raw_perc, Mapping)
     if used_fallback:
-        key = str(root)
-        if key not in _WARNED_PERCOLATION_FALLBACK_ROOTS:
-            _WARNED_PERCOLATION_FALLBACK_ROOTS.add(key)
-            _LOG.warning(
-                "Using DEFAULT_PERCOLATION_CONFIG_FALLBACK for %s (configure 'percolation:' in cns_repo_config.yaml)",
-                root,
-            )
+        if warn_on_fallback and not has_valid_repo_cfg:
+            key = str(root)
+            if key not in _WARNED_PERCOLATION_FALLBACK_ROOTS:
+                _WARNED_PERCOLATION_FALLBACK_ROOTS.add(key)
+                _LOG.warning(
+                    "Using DEFAULT_PERCOLATION_CONFIG_FALLBACK for %s (configure 'percolation:' in cns_repo_config.yaml)",
+                    root,
+                )
         src: Mapping[str, Any] = DEFAULT_PERCOLATION_CONFIG_FALLBACK
     else:
         src = raw_perc  # type: ignore[assignment]
@@ -5124,11 +5357,64 @@ def get_percolation_node_state(
     return dict(rec)
 
 
+def _spi_write_raw_text(root: Path, path: Path, text: str, *, scope_id: str) -> None:
+    norm = cns_storage.normalize_scope_id(scope_id)
+    _cs_mod, prov = cns_board._spi_provider(root)
+    ref = cns_board._spi_obj_ref(_cs_mod, prov, root, path)
+    mode = 0o644 if norm == cns_storage.SCOPE_PUBLIC else 0o600
+    prov.write_cas(
+        ref,
+        text.encode("utf-8"),
+        expected_version=cns_storage.UNCONDITIONAL,
+        scope_id=norm,
+        mode=mode,
+    )
+
+
+def _append_clean_room_probe_unlocked(
+    root: Path,
+    scope_id: str,
+    record: Mapping[str, Any],
+    *,
+    max_entries: int = MAX_CLEAN_ROOM_PROBES_ENTRIES,
+    max_bytes: int = MAX_CLEAN_ROOM_PROBES_BYTES,
+) -> None:
+    """Append a Clean-Room probe record with bounded ``.1.jsonl`` rotation via Storage SPI."""
+    norm = cns_storage.normalize_scope_id(scope_id)
+    target = _clean_room_probes_path(root, norm)
+    if target.is_symlink() or target.parent.is_symlink():
+        raise FrontierError(f"Refusing symlinked clean-room probes path: {target}")
+    eff_max_entries = max(1, int(max_entries))
+    eff_max_bytes = max(512, int(max_bytes))
+    line = json.dumps(dict(record), ensure_ascii=False, separators=(",", ":")) + "\n"
+    line_bytes = len(line.encode("utf-8"))
+
+    raw_existing = cns_board._spi_read_text(root, target)
+    if raw_existing:
+        existing_bytes = len(raw_existing.encode("utf-8"))
+        existing_lines = sum(1 for ln in raw_existing.splitlines() if ln.strip())
+        if existing_lines >= eff_max_entries or (existing_bytes + line_bytes) > eff_max_bytes:
+            backup = target.with_name("clean_room_probes.1.jsonl")
+            if backup.is_symlink():
+                raise FrontierError(f"Refusing symlinked clean-room probes rotation path: {backup}")
+            _spi_write_raw_text(
+                root,
+                backup,
+                raw_existing if raw_existing.endswith("\n") else (raw_existing + "\n"),
+                scope_id=norm,
+            )
+            _spi_write_raw_text(root, target, line, scope_id=norm)
+            return
+
+    cns_board._spi_append_jsonl(root, target, dict(record), scope_id=norm)
+
+
 def list_clean_room_public_probes(
     repo_root: Path | str,
     *,
     origin_scope_id: str = cns_storage.SCOPE_LOCAL_PRIVATE,
     viewer: cns_storage.ViewerContext | None = None,
+    include_rotated: bool = False,
 ) -> list[dict[str, Any]]:
     """List Clean-Room Public Reproducer Probes queued inside ``origin_scope_id`` (invisible to ``public``)."""
     root = _resolve_root(repo_root)
@@ -5136,21 +5422,87 @@ def list_clean_room_public_probes(
     eff_viewer = _effective_viewer(viewer)
     if not eff_viewer.can_see(norm_scope):
         return []
-    raw = cns_board._spi_read_text(root, _clean_room_probes_path(root, norm_scope))
-    if not raw:
-        return []
+    active_path = _clean_room_probes_path(root, norm_scope)
+    paths = [active_path.with_name("clean_room_probes.1.jsonl"), active_path] if include_rotated else [active_path]
     out: list[dict[str, Any]] = []
-    for line in raw.splitlines():
-        s = line.strip()
-        if not s:
+    for p in paths:
+        raw = cns_board._spi_read_text(root, p)
+        if not raw:
             continue
-        try:
-            obj = json.loads(s)
-            if isinstance(obj, dict):
-                out.append(obj)
-        except json.JSONDecodeError:
-            continue
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    out.append(obj)
+            except json.JSONDecodeError:
+                continue
     return out
+
+
+def affirm_or_clear_suspect_hold(
+    repo_root: Path | str,
+    node_id: str,
+    *,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+    reason: str = "",
+    author: str = "percolation-engine",
+    now_epoch: float | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Affirm a node and clear ``suspect_hold`` / ``falsified`` / ``contested`` back to ``active`` under ``PRIV-06``.
+
+    Preserves ``flip_timestamps`` within the active oscillation window and monotonic
+    ``invalidation_epoch`` so repeated ``active -> refuted -> affirmed -> refuted``
+    polarity oscillations still trip ``quarantine_premise_oscillation``.
+    """
+    root = _resolve_root(repo_root)
+    norm_scope = cns_storage.normalize_scope_id(scope_id)
+    eff_viewer = _effective_viewer(viewer)
+    if not eff_viewer.can_see(norm_scope):
+        raise PermissionError(
+            f"Viewer {eff_viewer.viewer_id!r} lacks clearance to affirm node in scope {norm_scope!r}"
+        )
+    clean_nid = str(node_id or "").strip()
+    if not clean_nid:
+        raise ValueError("node_id is required")
+    perc_cfg = load_percolation_config(root, cfg=cfg)
+    now_ts = float(now_epoch) if now_epoch is not None else float(time.time())
+    win_s = float(perc_cfg["oscillation_window_seconds"])
+
+    with cns_board._flock_path(_percolation_lock_path(root)):
+        doc = _load_percolation_scope_doc_unlocked(root, norm_scope)
+        prev = dict((doc.get("nodes") or {}).get(clean_nid) or {})
+        raw_flips = [
+            float(ts_val)
+            for ts_val in (prev.get("flip_timestamps") or [])
+            if (now_ts - float(ts_val)) <= win_s
+        ]
+        was_quarantined = bool(prev.get("quarantined"))
+        updated: dict[str, Any] = {
+            "node_id": clean_nid,
+            "scope_id": norm_scope,
+            "status": "premise_oscillation_quarantine" if was_quarantined else "active",
+            "contested": False,
+            "suspect_hold": False,
+            "quarantined": was_quarantined,
+            "falsified": False,
+            "pause_new_spawns": was_quarantined,
+            "invalidation_epoch": int(prev.get("invalidation_epoch") or 0),
+            "flip_timestamps": raw_flips,
+            "flip_count_window": len(raw_flips),
+            "suspect_hold_until_epoch": 0.0,
+            "dwell_seconds": 0.0,
+            "affirmed_by": _sanitize_text(author, max_chars=80),
+            "affirmed_reason": _sanitize_text(reason, max_chars=200),
+            "updated_at": _utc_now_iso(),
+        }
+        doc.setdefault("nodes", {})[clean_nid] = updated
+        _save_percolation_scope_doc_unlocked(root, norm_scope, doc)
+    return dict(updated)
 
 
 def percolate_epistemic_falsification(
@@ -5282,6 +5634,49 @@ def percolate_epistemic_falsification(
             st = (sdoc.get("nodes") or {}).get(nid) or {}
             return not bool(st.get("falsified") or st.get("quarantined"))
 
+        def _find_retargetable_or_sibling_for_child(
+            child_id: str,
+            child_scope: str,
+            active_rank_mark: str,
+        ) -> str | None:
+            """Return a viable OR sibling ``S`` safe for ``child_scope`` workers (``ScopeLattice.leq(scope(S), child_scope)``)."""
+            if halt_active or EPISTEMIC_RANK[active_rank_mark] < 2:
+                return None
+            for or_cid in consumers_of.get(child_id, ()):
+                or_spec = nodes_spec.get(or_cid)
+                if or_spec is None or or_spec["node_kind"] != "or_node":
+                    continue
+                or_scope = or_spec["scope_id"]
+                if child_scope != or_scope and not _PERCOLATION_SCOPE_LATTICE.leq(child_scope, or_scope):
+                    continue
+                if EPISTEMIC_RANK[active_rank_mark] < EPISTEMIC_RANK[or_spec["epistemic_mark"]]:
+                    continue
+                or_doc = _get_scope_doc(or_scope)
+                or_st = (or_doc.get("nodes") or {}).get(or_cid) or {}
+                if bool(or_st.get("falsified") or or_st.get("quarantined")):
+                    continue
+                for sib in or_spec["deps"]:
+                    if sib == child_id or not _node_is_viable(sib, or_scope):
+                        continue
+                    sib_spec = nodes_spec.get(sib)
+                    if sib_spec is None:
+                        continue
+                    sib_scope = sib_spec["scope_id"]
+                    if sib_scope == child_scope or _PERCOLATION_SCOPE_LATTICE.leq(sib_scope, child_scope):
+                        return sib
+            return None
+
+        retargeted_lease_keys: set[tuple[str, str]] = set()
+
+        def _record_retargeted_leases(items: Sequence[Mapping[str, Any]]) -> None:
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                dedup_k = (str(item.get("lease_id") or ""), str(item.get("scope_id") or ""))
+                if dedup_k not in retargeted_lease_keys:
+                    retargeted_lease_keys.add(dedup_k)
+                    retargeted_leases.append(dict(item))
+
         # BFS percolation queue of (source_scope, active_rank_mark, target_node_id, source_child_id)
         queue: deque[tuple[str, str, str, str | None]] = deque(
             [(norm_ref_scope, r_mark, clean_root_id, None)]
@@ -5342,7 +5737,16 @@ def percolate_epistemic_falsification(
                     for ts_val in (tstate.get("flip_timestamps") or [])
                     if (now_ts - float(ts_val)) <= win_s
                 ]
-                if record_flip and EPISTEMIC_RANK[cur_rank_mark] >= 2 and failed_child_id is None:
+                prev_suspect_hold = bool(tstate.get("suspect_hold"))
+                was_already_neg = bool(
+                    prev_suspect_hold or tstate.get("falsified") or tstate.get("quarantined")
+                )
+                if (
+                    record_flip
+                    and EPISTEMIC_RANK[cur_rank_mark] >= 2
+                    and failed_child_id is None
+                    and not was_already_neg
+                ):
                     raw_flips.append(now_ts)
                 flip_count = len(raw_flips)
                 flip_tripped = bool(tstate.get("quarantined")) or (
@@ -5353,7 +5757,7 @@ def percolate_epistemic_falsification(
                 if dwell_elapsed_override is not None:
                     dwell_elapsed = bool(dwell_elapsed_override)
                 elif EPISTEMIC_RANK[cur_rank_mark] == 2:
-                    if not bool(tstate.get("suspect_hold")):
+                    if not prev_suspect_hold:
                         dwell_elapsed = False
                     else:
                         dwell_elapsed = now_ts >= hold_until
@@ -5364,6 +5768,8 @@ def percolate_epistemic_falsification(
                 tstate = {}
                 raw_flips = []
                 flip_count = 0
+                prev_suspect_hold = False
+                hold_until = 0.0
 
             decision = evaluate_falsification_percolation_gate(
                 cur_rank_mark,
@@ -5387,12 +5793,7 @@ def percolate_epistemic_falsification(
                     "escalation": "DEC_REQUIRED" if queue_human_dec_on_clean_room else "CLEAN_ROOM_PROBE",
                     "created_at": _utc_now_iso(),
                 }
-                cns_board._spi_append_jsonl(
-                    root,
-                    _clean_room_probes_path(root, src_scope),
-                    probe_rec,
-                    scope_id=src_scope,
-                )
+                _append_clean_room_probe_unlocked(root, src_scope, probe_rec)
                 clean_room_probes.append(probe_rec)
                 events.append({"node_id": target_id, "decision": decision, "scope_id": src_scope})
                 continue
@@ -5432,10 +5833,21 @@ def percolate_epistemic_falsification(
                 continue
 
             if decision == "enter_suspect_hold_dwell":
-                dwell_s = compute_suspect_hold_dwell_seconds(
-                    max(1, flip_count),
-                    base_dwell_seconds=float(perc_cfg["base_dwell_seconds"]),
-                )
+                if prev_suspect_hold and hold_until > now_ts:
+                    dwell_s = float(
+                        tstate.get("dwell_seconds")
+                        or compute_suspect_hold_dwell_seconds(
+                            max(1, flip_count),
+                            base_dwell_seconds=float(perc_cfg["base_dwell_seconds"]),
+                        )
+                    )
+                    eff_hold_until = hold_until
+                else:
+                    dwell_s = compute_suspect_hold_dwell_seconds(
+                        max(1, flip_count),
+                        base_dwell_seconds=float(perc_cfg["base_dwell_seconds"]),
+                    )
+                    eff_hold_until = now_ts + dwell_s
                 tstate["suspect_hold"] = True
                 tstate["status"] = "suspect_hold"
                 tstate["pause_new_spawns"] = True
@@ -5443,7 +5855,7 @@ def percolate_epistemic_falsification(
                 tstate["flip_timestamps"] = raw_flips
                 tstate["flip_count_window"] = max(1, flip_count)
                 tstate["dwell_seconds"] = dwell_s
-                tstate["suspect_hold_until_epoch"] = now_ts + dwell_s
+                tstate["suspect_hold_until_epoch"] = eff_hold_until
                 tstate["updated_at"] = _utc_now_iso()
                 tdoc["nodes"][target_id] = tstate
                 dirty_scopes.add(t_scope)
@@ -5459,7 +5871,15 @@ def percolate_epistemic_falsification(
                 continue
 
             if decision == "absorb_or_sibling":
-                retarget_to = viable_siblings[0]
+                failed_spec = (nodes_spec.get(failed_child_id) or {}) if failed_child_id else {}
+                failed_scope = str(failed_spec.get("scope_id") or t_scope)
+                safe_retarget_sib: str | None = None
+                for cand_sib in viable_siblings:
+                    cand_sc = str((nodes_spec.get(cand_sib) or {}).get("scope_id") or or_scope if False else (nodes_spec.get(cand_sib) or {}).get("scope_id") or t_scope)
+                    if cand_sc == failed_scope or _PERCOLATION_SCOPE_LATTICE.leq(cand_sc, failed_scope):
+                        safe_retarget_sib = cand_sib
+                        break
+                retarget_to = safe_retarget_sib or viable_siblings[0]
                 tstate["absorbed_failures"] = list(
                     dict.fromkeys([*(tstate.get("absorbed_failures") or []), *( [failed_child_id] if failed_child_id else [] )])
                 )
@@ -5468,18 +5888,17 @@ def percolate_epistemic_falsification(
                 tdoc["nodes"][target_id] = tstate
                 dirty_scopes.add(t_scope)
                 absorbed_or_nodes.append(target_id)
-                if failed_child_id:
-                    failed_spec = nodes_spec.get(failed_child_id) or {}
-                    retarget_spec = nodes_spec.get(retarget_to) or {}
+                if failed_child_id and safe_retarget_sib is not None:
+                    retarget_spec = nodes_spec.get(safe_retarget_sib) or {}
                     rt_res = cns_cortex.retarget_or_cancel_leases_for_percolation(
                         root,
                         target_key=str(failed_spec.get("target_key") or failed_child_id),
-                        scope_id=t_scope,
-                        retarget_to_key=str(retarget_spec.get("target_key") or retarget_to),
+                        scope_id=failed_scope,
+                        retarget_to_key=str(retarget_spec.get("target_key") or safe_retarget_sib),
                         invalidation_epoch=int(tstate.get("invalidation_epoch") or 0) + 1,
                         viewer=eff_viewer,
                     )
-                    retargeted_leases.extend(rt_res.get("affected_leases") or [])
+                    _record_retargeted_leases(rt_res.get("affected_leases") or [])
                 events.append(
                     {
                         "node_id": target_id,
@@ -5505,15 +5924,30 @@ def percolate_epistemic_falsification(
             dirty_scopes.add(t_scope)
             falsified_nodes.append(target_id)
 
-            cancel_res = cns_cortex.retarget_or_cancel_leases_for_percolation(
-                root,
-                target_key=t_key,
-                scope_id=t_scope,
-                retarget_to_key=None,
-                invalidation_epoch=new_inv_epoch,
-                viewer=eff_viewer,
+            retarget_sib_id = _find_retargetable_or_sibling_for_child(
+                target_id, t_scope, cur_rank_mark
             )
-            cancelled_leases.extend(cancel_res.get("affected_leases") or [])
+            if retarget_sib_id is not None:
+                retarget_sib_key = str((nodes_spec.get(retarget_sib_id) or {}).get("target_key") or retarget_sib_id)
+                rt_leaf_res = cns_cortex.retarget_or_cancel_leases_for_percolation(
+                    root,
+                    target_key=t_key,
+                    scope_id=t_scope,
+                    retarget_to_key=retarget_sib_key,
+                    invalidation_epoch=new_inv_epoch,
+                    viewer=eff_viewer,
+                )
+                _record_retargeted_leases(rt_leaf_res.get("affected_leases") or [])
+            else:
+                cancel_res = cns_cortex.retarget_or_cancel_leases_for_percolation(
+                    root,
+                    target_key=t_key,
+                    scope_id=t_scope,
+                    retarget_to_key=None,
+                    invalidation_epoch=new_inv_epoch,
+                    viewer=eff_viewer,
+                )
+                cancelled_leases.extend(cancel_res.get("affected_leases") or [])
 
             pub_res = cns_cortex.publish_fact(
                 root,

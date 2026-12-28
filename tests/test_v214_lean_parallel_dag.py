@@ -614,8 +614,7 @@ def test_verify_lean_dag_parallel_concurrency_ordering_and_rollup_checks(
 
     events_lock = threading.Lock()
     events: list[tuple[str, str]] = []
-    # Barrier forces Proofs.L1 and Proofs.L2 to truly overlap inside the ThreadPoolExecutor!
-    l1_l2_barrier = threading.Barrier(2, timeout=5.0)
+    wave_invocations: list[list[str]] = []
     checker_calls: list[list[str]] = []
 
     real_run = subprocess.run
@@ -625,15 +624,16 @@ def test_verify_lean_dag_parallel_concurrency_ordering_and_rollup_checks(
         if exe == "cp":
             return real_run(cmd, **kwargs)
         if exe == str(elan_lake) and cmd[1] == "build":
-            mod = cmd[2]
+            mods = list(cmd[2:])
             with events_lock:
-                events.append(("start", mod))
-            if mod in ("Proofs.L1", "Proofs.L2"):
-                l1_l2_barrier.wait()
+                wave_invocations.append(mods)
+                for mod in mods:
+                    events.append(("start", mod))
             time.sleep(0.01)
             with events_lock:
-                events.append(("done", mod))
-            return SimpleNamespace(returncode=0, stdout=f"Built {mod}\n", stderr="")
+                for mod in mods:
+                    events.append(("done", mod))
+            return SimpleNamespace(returncode=0, stdout=f"Built {' '.join(mods)}\n", stderr="")
         if exe == str(elan_lake) and cmd[1:4] == ["env", "lean", "--stdin"]:
             return SimpleNamespace(
                 returncode=0,
@@ -665,6 +665,11 @@ def test_verify_lean_dag_parallel_concurrency_ordering_and_rollup_checks(
     assert res["axiom_check"]["ok"] is True
     assert res["lean4checker"]["ok"] is True
     assert checker_calls == [[str(elan_checker), "--fresh", "Assembly"]]
+    assert wave_invocations == [
+        ["BaseDefs", "Proofs.Iso"],
+        ["Proofs.L1", "Proofs.L2"],
+        ["Assembly"],
+    ]
 
     # Strict topological level ordering: BaseDefs done before L1/L2 start; L1/L2 done before Assembly starts
     done_idx = {m: i for i, (ev, m) in enumerate(events) if ev == "done"}
@@ -689,7 +694,7 @@ def test_verify_lean_dag_parallel_forward_cone_and_failure_skip(
 
     def _ok_run(cmd, **kwargs):
         if cmd[0] == str(elan_lake) and cmd[1] == "build":
-            built.append(cmd[2])
+            built.extend(cmd[2:])
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", _ok_run)
@@ -706,9 +711,9 @@ def test_verify_lean_dag_parallel_forward_cone_and_failure_skip(
     built.clear()
 
     def _fail_base(cmd, **kwargs):
-        mod = cmd[2]
-        built.append(mod)
-        rc = 1 if mod == "BaseDefs" else 0
+        mods = list(cmd[2:])
+        built.extend(mods)
+        rc = 1 if "BaseDefs" in mods else 0
         return SimpleNamespace(returncode=rc, stdout="", stderr="boom" if rc else "")
 
     monkeypatch.setattr(subprocess, "run", _fail_base)

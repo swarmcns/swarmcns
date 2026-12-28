@@ -7487,6 +7487,8 @@ def load_storage_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "mode": "git_plain",
         "fsync_mode": "strict",
+        "auto_scale": True,
+        "pinned": False,
         "sqlite_max_retry_attempts": 4,
         "sqlite_retry_min_ms": 25,
         "sqlite_retry_max_ms": 150,
@@ -7507,6 +7509,10 @@ def load_storage_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
     fsync_mode = raw.get("fsync_mode")
     if isinstance(fsync_mode, str) and fsync_mode.strip() in VALID_FSYNC_MODES:
         out["fsync_mode"] = fsync_mode.strip()
+    if isinstance(raw.get("auto_scale"), bool):
+        out["auto_scale"] = raw["auto_scale"]
+    if isinstance(raw.get("pinned"), bool):
+        out["pinned"] = raw["pinned"]
     for ik, lo, hi in (
         ("sqlite_max_retry_attempts", 1, 20),
         ("sqlite_retry_min_ms", 1, 1000),
@@ -7525,7 +7531,7 @@ def load_storage_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
 
 
 def validate_storage_config(cfg: Any) -> list[str]:
-    """Validate optional ``storage:`` block strictly (mode, fsync_mode, retry tuning)."""
+    """Validate optional ``storage:`` block strictly (mode, fsync_mode, auto_scale, pinned, retry tuning)."""
     if cfg is None:
         return []
     if not isinstance(cfg, dict):
@@ -7540,6 +7546,8 @@ def validate_storage_config(cfg: Any) -> list[str]:
     known = {
         "mode",
         "fsync_mode",
+        "auto_scale",
+        "pinned",
         "sqlite_max_retry_attempts",
         "sqlite_retry_min_ms",
         "sqlite_retry_max_ms",
@@ -7566,6 +7574,9 @@ def validate_storage_config(cfg: Any) -> list[str]:
         fm = raw["fsync_mode"]
         if not isinstance(fm, str) or fm.strip() not in VALID_FSYNC_MODES:
             errors.append(f"storage.fsync_mode must be one of {', '.join(VALID_FSYNC_MODES)}")
+    for bk in ("auto_scale", "pinned", "allow_plaintext_disk_index"):
+        if bk in raw and raw[bk] is not None and not isinstance(raw[bk], bool):
+            errors.append(f"storage.{bk} must be a boolean")
     for ik, lo, hi in (
         ("sqlite_max_retry_attempts", 1, 20),
         ("sqlite_retry_min_ms", 1, 1000),
@@ -7605,10 +7616,102 @@ VALID_POD_TOPOLOGIES: tuple[str, ...] = (
     "tiered_5",
     "federated",
 )
+POD_FAILOVER_KEYS: frozenset[str] = frozenset(
+    {
+        "checkpoint_interval_s",
+        "checkpoint_min_interval_s",
+        "checkpoint_max_interval_s",
+        "pod_heartbeat_ttl_s",
+        "skew_grace_seconds",
+        "eviction_flush_timeout_s",
+        "cas_max_retries",
+    }
+)
+POD_SUBMAPPING_EXTRA_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "pod_id",
+        "domain",
+        "role",
+        "mirror_path",
+        "mirror_root",
+        "max_agents",
+        "max_agents_per_pod",
+        "target_agents",
+        "enabled",
+        "strategy",
+        "topology",
+        "epics",
+        "owns_paths",
+    }
+)
+
+
+def _validate_pod_failover_fields(raw: Mapping[str, Any], prefix: str) -> list[str]:
+    errors: list[str] = []
+    float_bounds = (
+        ("checkpoint_interval_s", 0.1, 86400.0),
+        ("checkpoint_min_interval_s", 0.1, 86400.0),
+        ("checkpoint_max_interval_s", 0.1, 86400.0),
+        ("pod_heartbeat_ttl_s", 1.0, 86400.0),
+        ("skew_grace_seconds", 0.0, 86400.0),
+        ("eviction_flush_timeout_s", 0.1, 3600.0),
+    )
+    for fk, lo, hi in float_bounds:
+        if fk in raw and raw[fk] is not None:
+            fv = raw[fk]
+            if (
+                isinstance(fv, bool)
+                or not isinstance(fv, (int, float))
+                or not math.isfinite(float(fv))
+                or float(fv) < lo
+                or float(fv) > hi
+            ):
+                errors.append(f"{prefix}.{fk} must be a finite number between {lo} and {hi}")
+    if "cas_max_retries" in raw and raw["cas_max_retries"] is not None:
+        cmr = raw["cas_max_retries"]
+        if isinstance(cmr, bool) or not isinstance(cmr, int) or cmr < 0 or cmr > 100:
+            errors.append(f"{prefix}.cas_max_retries must be an integer between 0 and 100")
+    cmin = raw.get("checkpoint_min_interval_s")
+    cmax = raw.get("checkpoint_max_interval_s")
+    if (
+        isinstance(cmin, (int, float))
+        and not isinstance(cmin, bool)
+        and isinstance(cmax, (int, float))
+        and not isinstance(cmax, bool)
+        and float(cmax) < float(cmin)
+    ):
+        errors.append(
+            f"{prefix}.checkpoint_max_interval_s must be >= {prefix}.checkpoint_min_interval_s"
+        )
+    return errors
+
+
+def _validate_single_pod_submapping(spec: Mapping[str, Any], prefix: str) -> list[str]:
+    errors: list[str] = []
+    if "enabled" in spec and spec["enabled"] is not None and not isinstance(spec["enabled"], bool):
+        errors.append(f"{prefix}.enabled must be a boolean")
+    for ik in ("max_agents", "max_agents_per_pod", "target_agents"):
+        if ik in spec and spec[ik] is not None:
+            iv = spec[ik]
+            if isinstance(iv, bool) or not isinstance(iv, int) or iv < 1:
+                errors.append(f"{prefix}.{ik} must be a positive integer")
+    for sk in ("mirror_path", "mirror_root", "domain", "role", "mount_id", "mount_path", "ref_format", "scope_hint", "status"):
+        if sk in spec and spec[sk] is not None:
+            sv = spec[sk]
+            if not isinstance(sv, str) or not sv.strip():
+                errors.append(f"{prefix}.{sk} must be a non-empty string")
+    for lk in ("epics", "owns_paths"):
+        if lk in spec and spec[lk] is not None:
+            lv = spec[lk]
+            if not isinstance(lv, list) or not all(isinstance(x, str) and x.strip() for x in lv):
+                errors.append(f"{prefix}.{lk} must be a list of non-empty strings")
+    errors.extend(_validate_pod_failover_fields(spec, prefix))
+    return errors
 
 
 def validate_pods_config(cfg: Any) -> list[str]:
-    """Validate optional top-level ``pods:`` block strictly."""
+    """Validate optional top-level ``pods:`` block strictly (including failover keys & per-pod sub-mappings)."""
     if cfg is None:
         return []
     if not isinstance(cfg, dict):
@@ -7625,13 +7728,29 @@ def validate_pods_config(cfg: Any) -> list[str]:
         "strategy",
         "target_agents",
         "max_agents_per_pod",
+        "subpod_target_agents",
+        "min_cards_per_pod",
+        "max_pods",
+        "target_agents_per_pod",
+        "lease_ttl_s",
+        "checkpoint_every_steps",
         "mirror_root",
         "topology",
         "pods",
+        *POD_FAILOVER_KEYS,
     }
-    unknown = sorted(str(k) for k in raw if str(k) not in known)
+    unknown: list[str] = []
+    direct_pod_submappings: list[tuple[str, Mapping[str, Any]]] = []
+    for k, v in raw.items():
+        ks = str(k)
+        if ks in known:
+            continue
+        if isinstance(v, Mapping) and ".." not in ks and _STORAGE_MOUNT_ID_RE.fullmatch(ks):
+            direct_pod_submappings.append((ks, v))
+        else:
+            unknown.append(ks)
     if unknown:
-        errors.append(f"pods has unknown key(s): {', '.join(unknown)}")
+        errors.append(f"pods has unknown key(s): {', '.join(sorted(unknown))}")
     if "enabled" in raw and raw["enabled"] is not None and not isinstance(raw["enabled"], bool):
         errors.append("pods.enabled must be a boolean")
     if "strategy" in raw and raw["strategy"] is not None:
@@ -7642,15 +7761,30 @@ def validate_pods_config(cfg: Any) -> list[str]:
         topo = raw["topology"]
         if not isinstance(topo, str) or topo.strip().lower() not in VALID_POD_TOPOLOGIES:
             errors.append(f"pods.topology must be one of {', '.join(VALID_POD_TOPOLOGIES)}")
-    for ik in ("target_agents", "max_agents_per_pod"):
+    for ik in (
+        "target_agents",
+        "max_agents_per_pod",
+        "subpod_target_agents",
+        "min_cards_per_pod",
+        "max_pods",
+        "target_agents_per_pod",
+        "checkpoint_every_steps",
+    ):
         if ik in raw and raw[ik] is not None:
             val = raw[ik]
             if isinstance(val, bool) or not isinstance(val, int) or val < 1:
                 errors.append(f"pods.{ik} must be a positive integer")
+    if "lease_ttl_s" in raw and raw["lease_ttl_s"] is not None:
+        ltv = raw["lease_ttl_s"]
+        if isinstance(ltv, bool) or not isinstance(ltv, (int, float)) or not math.isfinite(float(ltv)) or float(ltv) < 1.0:
+            errors.append("pods.lease_ttl_s must be a positive finite number")
     if "mirror_root" in raw and raw["mirror_root"] is not None:
         mr = raw["mirror_root"]
         if not isinstance(mr, str) or not mr.strip():
             errors.append("pods.mirror_root must be a non-empty string")
+    errors.extend(_validate_pod_failover_fields(raw, "pods"))
+    for pid, pspec in sorted(direct_pod_submappings, key=lambda item: item[0]):
+        errors.extend(_validate_single_pod_submapping(pspec, f"pods.{pid}"))
     if "pods" in raw and raw["pods"] is not None:
         plist = raw["pods"]
         if isinstance(plist, dict):
@@ -7660,6 +7794,8 @@ def validate_pods_config(cfg: Any) -> list[str]:
                     errors.append(f"pods.pods has invalid pod id: {pid!r}")
                 if spec is not None and not isinstance(spec, dict):
                     errors.append(f"pods.pods.{clean or pid} must be a mapping")
+                elif isinstance(spec, dict):
+                    errors.extend(_validate_single_pod_submapping(spec, f"pods.pods.{clean or pid}"))
         elif isinstance(plist, list):
             for idx, item in enumerate(plist):
                 if isinstance(item, str):
@@ -7670,6 +7806,7 @@ def validate_pods_config(cfg: Any) -> list[str]:
                     pid = str(item.get("id") or item.get("pod_id") or "").strip()
                     if not pid or ".." in pid or not _STORAGE_MOUNT_ID_RE.fullmatch(pid):
                         errors.append(f"pods.pods[{idx}] must include a valid 'id' or 'pod_id'")
+                    errors.extend(_validate_single_pod_submapping(item, f"pods.pods[{idx}]"))
                 else:
                     errors.append(f"pods.pods[{idx}] must be a string or mapping")
         else:
@@ -8903,3 +9040,915 @@ def load_storage_mounts_config(
         raise SwarmCNSConfigError("storage.mounts must be a mapping or list of mappings")
 
     return dict(sorted(parsed.items()))
+
+
+# ---------------------------------------------------------------------------
+# v2.14.0 Declarative Scale, Failover, Adaptive, Cortex, Train, Replica,
+# Credential Gateway & Models Config Validation (P1-05, P4-12)
+# ---------------------------------------------------------------------------
+
+_SAFE_CONFIG_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
+_SAFE_CONFIG_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$")
+VALID_MODEL_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "max")
+VALID_MODEL_EFFORT_WIRE_FORMATS: tuple[str, ...] = (
+    "none",
+    "gemini_thinking",
+    "gemini_thinking_level",
+    "anthropic_thinking",
+    "anthropic_adaptive",
+    "openai_reasoning_effort",
+    "openrouter_reasoning",
+)
+VALID_MODEL_MAX_TOKENS_PARAMS: tuple[str, ...] = (
+    "max_tokens",
+    "max_completion_tokens",
+    "maxOutputTokens",
+)
+VALID_MODEL_CEREMONY_HINTS: tuple[str, ...] = ("C0", "C1", "C2")
+VALID_REPLICA_CIPHERS: tuple[str, ...] = ("stdlib-aead", "age", "none")
+VALID_CRED_GATEWAY_BIND_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
+_FORBIDDEN_REPLICA_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "access_key",
+        "secret_key",
+        "aws_secret_access_key",
+        "aws_access_key_id",
+        "session_token",
+        "passphrase",
+        "password",
+        "private_key",
+        "age_identity",
+        "identity_key",
+    }
+)
+_FORBIDDEN_MODELS_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "api_key",
+        "secret_key",
+        "token",
+        "bearer_token",
+        "password",
+        "openrouter_api_key",
+        "openai_api_key",
+        "anthropic_api_key",
+        "gemini_api_key",
+    }
+)
+
+
+def _validate_safe_allowed_hosts(raw_hosts: Any, field_name: str) -> list[str]:
+    if not isinstance(raw_hosts, list):
+        return [f"{field_name} must be a list of hostname strings"]
+    errors: list[str] = []
+    for idx, item in enumerate(raw_hosts):
+        if not isinstance(item, str) or not item.strip():
+            errors.append(f"{field_name}[{idx}] must be a non-empty hostname string")
+            continue
+        clean = item.strip().rstrip(".")
+        if clean.startswith("[") and clean.endswith("]"):
+            clean = clean[1:-1].strip()
+        if (
+            not clean
+            or "*" in clean
+            or "://" in clean
+            or "/" in clean
+            or "@" in clean
+            or any(ord(ch) < 0x20 or ch.isspace() for ch in clean)
+            or not _SAFE_CONFIG_HOST_RE.fullmatch(clean)
+        ):
+            errors.append(
+                f"{field_name}[{idx}] {item!r} is invalid (wildcards, URLs, paths, and credentials are forbidden)"
+            )
+    return errors
+
+
+def load_scale_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Parse optional ``scale:`` configuration block with Tier-0 defaults."""
+    defaults: dict[str, Any] = {
+        "auto_scale": True,
+        "pinned": False,
+        "max_tier": 2,
+        "tier0_to_1_agents": 12,
+        "tier0_to_1_agents_consecutive_ticks": 2,
+        "tier0_to_1_worktrees": 16,
+        "tier0_to_1_cards": 250,
+        "tier0_to_1_p95_lock_ms": 250.0,
+        "tier1_to_2_agents": 120,
+        "tier1_to_2_sqlite_busy_pct": 8.0,
+        "tier1_to_2_cas_retries_per_min": 15.0,
+        "tier1_to_2_train_depth": 64,
+        "demote_hysteresis_factor": 0.4,
+        "demote_dwell_seconds": 900.0,
+    }
+    if not isinstance(cfg, Mapping):
+        return defaults
+    raw = cfg.get("scale")
+    if not isinstance(raw, Mapping) or not raw:
+        return defaults
+    out = dict(defaults)
+    for bk in ("auto_scale", "pinned"):
+        if isinstance(raw.get(bk), bool):
+            out[bk] = raw[bk]
+    if isinstance(raw.get("max_tier"), int) and not isinstance(raw.get("max_tier"), bool) and 0 <= raw["max_tier"] <= 2:
+        out["max_tier"] = raw["max_tier"]
+    for ik in (
+        "tier0_to_1_agents",
+        "tier0_to_1_agents_consecutive_ticks",
+        "tier0_to_1_worktrees",
+        "tier0_to_1_cards",
+        "tier1_to_2_agents",
+        "tier1_to_2_train_depth",
+    ):
+        iv = raw.get(ik)
+        if isinstance(iv, int) and not isinstance(iv, bool) and iv >= 1:
+            out[ik] = iv
+    for fk, lo, hi in (
+        ("tier0_to_1_p95_lock_ms", 1.0, 600000.0),
+        ("tier1_to_2_sqlite_busy_pct", 0.01, 100.0),
+        ("tier1_to_2_cas_retries_per_min", 0.01, 100000.0),
+        ("demote_hysteresis_factor", 0.01, 0.99),
+        ("demote_dwell_seconds", 0.0, 604800.0),
+    ):
+        fv = raw.get(fk)
+        if isinstance(fv, (int, float)) and not isinstance(fv, bool) and math.isfinite(float(fv)) and lo <= float(fv) <= hi:
+            out[fk] = float(fv)
+    return out
+
+
+def validate_scale_config(cfg: Any) -> list[str]:
+    """Validate optional ``scale:`` block in ``cns_repo_config.yaml``."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    raw = cfg.get("scale")
+    if raw is None or raw == {}:
+        return []
+    if not isinstance(raw, dict):
+        return ["scale must be a mapping"]
+    errors: list[str] = []
+    known = {
+        "auto_scale",
+        "pinned",
+        "max_tier",
+        "tier0_to_1_agents",
+        "tier0_to_1_agents_consecutive_ticks",
+        "tier0_to_1_worktrees",
+        "tier0_to_1_cards",
+        "tier0_to_1_p95_lock_ms",
+        "tier1_to_2_agents",
+        "tier1_to_2_sqlite_busy_pct",
+        "tier1_to_2_cas_retries_per_min",
+        "tier1_to_2_train_depth",
+        "demote_hysteresis_factor",
+        "demote_dwell_seconds",
+    }
+    unknown = sorted(str(k) for k in raw if str(k) not in known)
+    if unknown:
+        errors.append(f"scale has unknown key(s): {', '.join(unknown)}")
+    for bk in ("auto_scale", "pinned"):
+        if bk in raw and raw[bk] is not None and not isinstance(raw[bk], bool):
+            errors.append(f"scale.{bk} must be a boolean")
+    if "max_tier" in raw and raw["max_tier"] is not None:
+        mt = raw["max_tier"]
+        if isinstance(mt, bool) or not isinstance(mt, int) or mt < 0 or mt > 2:
+            errors.append("scale.max_tier must be an integer in [0, 2]")
+    for ik in (
+        "tier0_to_1_agents",
+        "tier0_to_1_agents_consecutive_ticks",
+        "tier0_to_1_worktrees",
+        "tier0_to_1_cards",
+        "tier1_to_2_agents",
+        "tier1_to_2_train_depth",
+    ):
+        if ik in raw and raw[ik] is not None:
+            iv = raw[ik]
+            if isinstance(iv, bool) or not isinstance(iv, int) or iv < 1:
+                errors.append(f"scale.{ik} must be a positive integer")
+    for fk, lo, hi in (
+        ("tier0_to_1_p95_lock_ms", 1.0, 600000.0),
+        ("tier1_to_2_sqlite_busy_pct", 0.01, 100.0),
+        ("tier1_to_2_cas_retries_per_min", 0.01, 100000.0),
+        ("demote_hysteresis_factor", 0.01, 0.99),
+        ("demote_dwell_seconds", 0.0, 604800.0),
+    ):
+        if fk in raw and raw[fk] is not None:
+            fv = raw[fk]
+            if isinstance(fv, bool) or not isinstance(fv, (int, float)) or not math.isfinite(float(fv)) or float(fv) < lo or float(fv) > hi:
+                errors.append(f"scale.{fk} must be a finite number between {lo} and {hi}")
+    return errors
+
+
+def validate_pod_failover_config(cfg: Any) -> list[str]:
+    """Validate optional ``pod_failover:`` and ``pod_checkpoint:`` blocks in ``cns_repo_config.yaml``."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    errors: list[str] = []
+    for block_name in ("pod_failover", "pod_checkpoint"):
+        raw = cfg.get(block_name)
+        if raw is None or raw == {}:
+            continue
+        if not isinstance(raw, dict):
+            errors.append(f"{block_name} must be a mapping")
+            continue
+        unknown = sorted(str(k) for k in raw if str(k) not in POD_FAILOVER_KEYS)
+        if unknown:
+            errors.append(f"{block_name} has unknown key(s): {', '.join(unknown)}")
+        errors.extend(_validate_pod_failover_fields(raw, block_name))
+    return errors
+
+
+def validate_adaptive_config(cfg: Any) -> list[str]:
+    """Validate optional ``adaptive:`` block in ``cns_repo_config.yaml`` (including hard safety floors)."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    raw = cfg.get("adaptive")
+    if raw is None or raw == {}:
+        return []
+    if not isinstance(raw, dict):
+        return ["adaptive must be a mapping"]
+
+    errors: list[str] = []
+    known = {
+        "enabled",
+        "weights",
+        "startup_context",
+        "ceremony",
+        "bandit",
+        "stall_breaker",
+        "dossier",
+        "impossibility",
+        "model_traits",
+    }
+    unknown = sorted(str(k) for k in raw if str(k) not in known)
+    if unknown:
+        errors.append(f"adaptive has unknown key(s): {', '.join(unknown)}")
+    if "enabled" in raw and raw["enabled"] is not None and not isinstance(raw["enabled"], bool):
+        errors.append("adaptive.enabled must be a boolean")
+    if "impossibility" in raw and raw["impossibility"] is not None and not isinstance(raw["impossibility"], dict):
+        errors.append("adaptive.impossibility must be a mapping")
+    if "model_traits" in raw and raw["model_traits"] is not None:
+        mt_map = raw["model_traits"]
+        if not isinstance(mt_map, dict):
+            errors.append("adaptive.model_traits must be a mapping")
+        else:
+            for mk, mspec in mt_map.items():
+                if not str(mk or "").strip():
+                    errors.append("adaptive.model_traits keys must be non-empty strings")
+                    continue
+                errors.extend(_validate_model_capability_entry(mspec, f"adaptive.model_traits[{str(mk).strip()!r}]"))
+
+    if "weights" in raw and raw["weights"] is not None:
+        w = raw["weights"]
+        if not isinstance(w, dict):
+            errors.append("adaptive.weights must be a mapping")
+        else:
+            w_known = {"w_crit", "w_gap", "w_heb", "w_stall", "w_salience"}
+            w_unk = sorted(str(k) for k in w if str(k) not in w_known)
+            if w_unk:
+                errors.append(f"adaptive.weights has unknown key(s): {', '.join(w_unk)}")
+            for wk in w_known:
+                if wk in w and w[wk] is not None:
+                    wv = w[wk]
+                    if isinstance(wv, bool) or not isinstance(wv, (int, float)) or not math.isfinite(float(wv)) or float(wv) < 0.0:
+                        errors.append(f"adaptive.weights.{wk} must be a non-negative finite number")
+
+    if "startup_context" in raw and raw["startup_context"] is not None:
+        sc = raw["startup_context"]
+        if not isinstance(sc, dict):
+            errors.append("adaptive.startup_context must be a mapping")
+        else:
+            sc_known = {"max_tokens", "chars_per_token", "max_dead_ends", "max_proved", "max_skills", "max_obs_items"}
+            sc_unk = sorted(str(k) for k in sc if str(k) not in sc_known)
+            if sc_unk:
+                errors.append(f"adaptive.startup_context has unknown key(s): {', '.join(sc_unk)}")
+            if "max_tokens" in sc and sc["max_tokens"] is not None:
+                mt = sc["max_tokens"]
+                if isinstance(mt, bool) or not isinstance(mt, int) or mt < 64 or mt > 1200:
+                    errors.append("adaptive.startup_context.max_tokens must be an integer between 64 and 1200")
+            if "chars_per_token" in sc and sc["chars_per_token"] is not None:
+                cpt = sc["chars_per_token"]
+                if isinstance(cpt, bool) or not isinstance(cpt, int) or cpt < 1 or cpt > 8:
+                    errors.append("adaptive.startup_context.chars_per_token must be an integer between 1 and 8")
+            for ik in ("max_dead_ends", "max_proved", "max_skills", "max_obs_items"):
+                if ik in sc and sc[ik] is not None:
+                    iv = sc[ik]
+                    if isinstance(iv, bool) or not isinstance(iv, int) or iv < 0 or iv > 64:
+                        errors.append(f"adaptive.startup_context.{ik} must be an integer between 0 and 64")
+
+    if "ceremony" in raw and raw["ceremony"] is not None:
+        cer = raw["ceremony"]
+        if not isinstance(cer, dict):
+            errors.append("adaptive.ceremony must be a mapping")
+        else:
+            c_known = {
+                "level",
+                "window_waves",
+                "stall_waves_threshold",
+                "churn_ratio_threshold",
+                "negative_memory_threshold",
+                "downshift_velocity_threshold",
+                "downshift_window_multiplier",
+            }
+            c_unk = sorted(str(k) for k in cer if str(k) not in c_known)
+            if c_unk:
+                errors.append(f"adaptive.ceremony has unknown key(s): {', '.join(c_unk)}")
+            if "level" in cer and cer["level"] is not None:
+                lv = cer["level"]
+                valid_lvls = ("auto", "c0", "c1", "c2", "c0_frontier_primitives", "c1_guided_dag", "c2_structured_scaffold")
+                if not isinstance(lv, str) or lv.strip().lower() not in valid_lvls:
+                    errors.append(f"adaptive.ceremony.level must be one of {', '.join(valid_lvls)}")
+            for ik in ("window_waves", "stall_waves_threshold", "negative_memory_threshold", "downshift_window_multiplier"):
+                if ik in cer and cer[ik] is not None:
+                    iv = cer[ik]
+                    if isinstance(iv, bool) or not isinstance(iv, int) or iv < 1:
+                        errors.append(f"adaptive.ceremony.{ik} must be a positive integer")
+            for fk in ("churn_ratio_threshold", "downshift_velocity_threshold"):
+                if fk in cer and cer[fk] is not None:
+                    fv = cer[fk]
+                    if isinstance(fv, bool) or not isinstance(fv, (int, float)) or not math.isfinite(float(fv)) or float(fv) < 0.0 or float(fv) > 1.0:
+                        errors.append(f"adaptive.ceremony.{fk} must be a number in [0.0, 1.0]")
+
+    if "bandit" in raw and raw["bandit"] is not None:
+        b = raw["bandit"]
+        if not isinstance(b, dict):
+            errors.append("adaptive.bandit must be a mapping")
+        else:
+            b_known = {
+                "discount_gamma",
+                "prior_kappa",
+                "epsilon_floor",
+                "impossibility_theta_threshold",
+                "impossibility_prob_threshold",
+                "impossibility_min_families",
+                "impossibility_min_escalations",
+                "max_reframe_generations",
+                "min_alpha",
+                "min_beta",
+            }
+            b_unk = sorted(str(k) for k in b if str(k) not in b_known)
+            if b_unk:
+                errors.append(f"adaptive.bandit has unknown key(s): {', '.join(b_unk)}")
+            if "epsilon_floor" in b and b["epsilon_floor"] is not None:
+                ef = b["epsilon_floor"]
+                if isinstance(ef, bool) or not isinstance(ef, (int, float)) or not math.isfinite(float(ef)) or float(ef) < 0.10 or float(ef) > 1.0:
+                    errors.append("adaptive.bandit.epsilon_floor must be a number in [0.10, 1.0]")
+            if "max_reframe_generations" in b and b["max_reframe_generations"] is not None:
+                mrg = b["max_reframe_generations"]
+                if isinstance(mrg, bool) or not isinstance(mrg, int) or mrg < 0 or mrg > 2:
+                    errors.append("adaptive.bandit.max_reframe_generations must be an integer in [0, 2]")
+            if "discount_gamma" in b and b["discount_gamma"] is not None:
+                dg = b["discount_gamma"]
+                if isinstance(dg, bool) or not isinstance(dg, (int, float)) or not math.isfinite(float(dg)) or float(dg) <= 0.0 or float(dg) > 1.0:
+                    errors.append("adaptive.bandit.discount_gamma must be a number in (0.0, 1.0]")
+
+    if "stall_breaker" in raw and raw["stall_breaker"] is not None:
+        sb = raw["stall_breaker"]
+        if not isinstance(sb, dict):
+            errors.append("adaptive.stall_breaker must be a mapping")
+        else:
+            sb_known = {"max_spawns", "min_waves", "max_depth", "max_children_per_node", "max_emergent_cards_per_goal"}
+            sb_unk = sorted(str(k) for k in sb if str(k) not in sb_known)
+            if sb_unk:
+                errors.append(f"adaptive.stall_breaker has unknown key(s): {', '.join(sb_unk)}")
+            if "max_depth" in sb and sb["max_depth"] is not None:
+                md = sb["max_depth"]
+                if isinstance(md, bool) or not isinstance(md, int) or md < 1 or md > 12:
+                    errors.append("adaptive.stall_breaker.max_depth must be an integer in [1, 12]")
+            for ik in ("max_spawns", "min_waves", "max_children_per_node", "max_emergent_cards_per_goal"):
+                if ik in sb and sb[ik] is not None:
+                    iv = sb[ik]
+                    if isinstance(iv, bool) or not isinstance(iv, int) or iv < 1:
+                        errors.append(f"adaptive.stall_breaker.{ik} must be a positive integer")
+
+    if "dossier" in raw and raw["dossier"] is not None:
+        dos = raw["dossier"]
+        if not isinstance(dos, dict):
+            errors.append("adaptive.dossier must be a mapping")
+        else:
+            d_known = {"default_mandate", "allow_autonomous_reframing", "max_dossiers"}
+            d_unk = sorted(str(k) for k in dos if str(k) not in d_known)
+            if d_unk:
+                errors.append(f"adaptive.dossier has unknown key(s): {', '.join(d_unk)}")
+            if "allow_autonomous_reframing" in dos and dos["allow_autonomous_reframing"] is not None:
+                if not isinstance(dos["allow_autonomous_reframing"], bool):
+                    errors.append("adaptive.dossier.allow_autonomous_reframing must be a boolean")
+            if "default_mandate" in dos and dos["default_mandate"] is not None:
+                dm = dos["default_mandate"]
+                valid_mandates = ("hold_for_human", "draft_only", "autonomous_reframe", "autonomous_breakthrough")
+                if not isinstance(dm, str) or dm.strip().lower() not in valid_mandates:
+                    errors.append(f"adaptive.dossier.default_mandate must be one of {', '.join(valid_mandates)}")
+    return errors
+
+
+def validate_merge_train_config(cfg: Any) -> list[str]:
+    """Validate optional ``merge_train:`` block in ``cns_repo_config.yaml``."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    raw = cfg.get("merge_train")
+    if raw is None or raw == {}:
+        return []
+    if not isinstance(raw, dict):
+        return ["merge_train must be a mapping"]
+
+    errors: list[str] = []
+    known = {"batch_cap", "disjoint_batch_cap", "max_batch_cap", "initial_batch_size", "stale_contract_preflight"}
+    unknown = sorted(str(k) for k in raw if str(k) not in known)
+    if unknown:
+        errors.append(f"merge_train has unknown key(s): {', '.join(unknown)}")
+    for ik in ("batch_cap", "disjoint_batch_cap", "max_batch_cap", "initial_batch_size"):
+        if ik in raw and raw[ik] is not None:
+            iv = raw[ik]
+            if isinstance(iv, bool) or not isinstance(iv, int) or iv < 1 or iv > 128:
+                errors.append(f"merge_train.{ik} must be an integer between 1 and 128")
+    if "stale_contract_preflight" in raw and raw["stale_contract_preflight"] is not None:
+        if not isinstance(raw["stale_contract_preflight"], bool):
+            errors.append("merge_train.stale_contract_preflight must be a boolean")
+    max_c = raw.get("max_batch_cap")
+    if isinstance(max_c, int) and not isinstance(max_c, bool):
+        for ck in ("batch_cap", "disjoint_batch_cap"):
+            cv = raw.get(ck)
+            if isinstance(cv, int) and not isinstance(cv, bool) and cv > max_c:
+                errors.append(f"merge_train.{ck} ({cv}) must be <= merge_train.max_batch_cap ({max_c})")
+    return errors
+
+
+def validate_cortex_config(cfg: Any) -> list[str]:
+    """Validate optional ``cortex:`` block in ``cns_repo_config.yaml``."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    raw = cfg.get("cortex")
+    if raw is None or raw == {}:
+        return []
+    if not isinstance(raw, dict):
+        return ["cortex must be a mapping"]
+
+    errors: list[str] = []
+    known = {
+        "notify_max_bytes",
+        "notify_debounce_ms",
+        "cold_scope_idle_seconds",
+        "max_subtasks_per_goal",
+        "max_subtask_depth",
+        "max_children_per_node",
+        "spawn_stall_breaker_threshold",
+        "lease_ttl_seconds",
+    }
+    unknown = sorted(str(k) for k in raw if str(k) not in known)
+    if unknown:
+        errors.append(f"cortex has unknown key(s): {', '.join(unknown)}")
+    for ik, lo, hi in (
+        ("notify_max_bytes", 1024, 67108864),
+        ("notify_debounce_ms", 0, 60000),
+        ("max_subtasks_per_goal", 1, 100000),
+        ("max_subtask_depth", 1, 12),
+        ("max_children_per_node", 1, 1024),
+        ("spawn_stall_breaker_threshold", 1, 10000),
+        ("lease_ttl_seconds", 10, 86400),
+    ):
+        if ik in raw and raw[ik] is not None:
+            iv = raw[ik]
+            if isinstance(iv, bool) or not isinstance(iv, int) or iv < lo or iv > hi:
+                errors.append(f"cortex.{ik} must be an integer between {lo} and {hi}")
+    if "cold_scope_idle_seconds" in raw and raw["cold_scope_idle_seconds"] is not None:
+        cv = raw["cold_scope_idle_seconds"]
+        if isinstance(cv, bool) or not isinstance(cv, (int, float)) or not math.isfinite(float(cv)) or float(cv) < 60.0:
+            errors.append("cortex.cold_scope_idle_seconds must be a finite number >= 60")
+    return errors
+
+
+def validate_cortex_sync_config(cfg: Any) -> list[str]:
+    """Validate optional ``cortex_sync:`` block in ``cns_repo_config.yaml``."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    raw = cfg.get("cortex_sync")
+    if raw is None or raw == {}:
+        return []
+    if not isinstance(raw, dict):
+        return ["cortex_sync must be a mapping"]
+
+    errors: list[str] = []
+    known = {
+        "max_pull_records",
+        "max_records",
+        "max_delta_limit",
+        "max_batch_bytes",
+        "max_payload_bytes",
+        "max_receipt_bytes",
+        "coalesce_window_ms",
+        "max_writers_per_ref",
+        "cursor_ttl_seconds",
+        "ttl_seconds",
+        "timeout_seconds",
+        "allowed_hosts",
+    }
+    unknown = sorted(str(k) for k in raw if str(k) not in known)
+    if unknown:
+        errors.append(f"cortex_sync has unknown key(s): {', '.join(unknown)}")
+    for ik, lo, hi in (
+        ("max_pull_records", 1, 10000),
+        ("max_records", 1, 10000),
+        ("max_delta_limit", 1, 10000),
+        ("max_batch_bytes", 1024, 16777216),
+        ("max_payload_bytes", 1024, 16777216),
+        ("max_receipt_bytes", 1024, 16777216),
+        ("coalesce_window_ms", 0, 60000),
+        ("max_writers_per_ref", 1, 1024),
+        ("cursor_ttl_seconds", 60, 2592000),
+        ("ttl_seconds", 60, 2592000),
+    ):
+        if ik in raw and raw[ik] is not None:
+            iv = raw[ik]
+            if isinstance(iv, bool) or not isinstance(iv, int) or iv < lo or iv > hi:
+                errors.append(f"cortex_sync.{ik} must be an integer between {lo} and {hi}")
+    if "timeout_seconds" in raw and raw["timeout_seconds"] is not None:
+        tv = raw["timeout_seconds"]
+        if isinstance(tv, bool) or not isinstance(tv, (int, float)) or not math.isfinite(float(tv)) or float(tv) < 1.0 or float(tv) > 120.0:
+            errors.append("cortex_sync.timeout_seconds must be a finite number between 1 and 120")
+    if "allowed_hosts" in raw and raw["allowed_hosts"] is not None:
+        errors.extend(_validate_safe_allowed_hosts(raw["allowed_hosts"], "cortex_sync.allowed_hosts"))
+    return errors
+
+
+def validate_percolation_config(cfg: Any) -> list[str]:
+    """Validate optional ``percolation:`` block in ``cns_repo_config.yaml``."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    raw = cfg.get("percolation")
+    if raw is None or raw == {}:
+        return []
+    if not isinstance(raw, dict):
+        return ["percolation must be a mapping"]
+
+    errors: list[str] = []
+    known = {"base_dwell_seconds", "oscillation_window_seconds", "max_flips_before_quarantine"}
+    unknown = sorted(str(k) for k in raw if str(k) not in known)
+    if unknown:
+        errors.append(f"percolation has unknown key(s): {', '.join(unknown)}")
+    for fk, lo in (("base_dwell_seconds", 0.001), ("oscillation_window_seconds", 1.0)):
+        if fk in raw and raw[fk] is not None:
+            fv = raw[fk]
+            if isinstance(fv, bool) or not isinstance(fv, (int, float)) or not math.isfinite(float(fv)) or float(fv) < lo:
+                errors.append(f"percolation.{fk} must be a finite number >= {lo}")
+    if "max_flips_before_quarantine" in raw and raw["max_flips_before_quarantine"] is not None:
+        mf = raw["max_flips_before_quarantine"]
+        if isinstance(mf, bool) or not isinstance(mf, int) or mf < 1 or mf > 100:
+            errors.append("percolation.max_flips_before_quarantine must be an integer between 1 and 100")
+    return errors
+
+
+def validate_replica_config(cfg: Any) -> list[str]:
+    """Validate optional ``replica:`` block in ``cns_repo_config.yaml`` (rejecting raw secrets)."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    raw = cfg.get("replica")
+    if raw is None or raw == {}:
+        return []
+    if not isinstance(raw, dict):
+        return ["replica must be a mapping"]
+
+    errors: list[str] = []
+    for key in sorted(str(k) for k in raw):
+        if key.strip().lower() in _FORBIDDEN_REPLICA_SECRET_KEYS:
+            errors.append(
+                f"replica.{key} is forbidden in tracked cns_repo_config.yaml; use *_env environment variable references instead"
+            )
+    known = {
+        "repo_id",
+        "endpoint",
+        "bucket",
+        "region",
+        "prefix",
+        "cipher",
+        "access_key_env",
+        "secret_key_env",
+        "session_token_env",
+        "passphrase_env",
+        "age_recipient",
+        "age_recipients",
+        "age_recipient_file",
+        "age_identity_file",
+        "age_identity_env",
+        "include_local_checkpoints",
+        "allow_local_endpoint",
+        "path_style",
+        "timeout_seconds",
+        "pbkdf2_iterations",
+        "max_bundle_bytes",
+        "git_timeout_s",
+        "age_timeout_s",
+        "s3_max_retries",
+        "s3_retry_backoff_s",
+    }
+    unknown = sorted(
+        str(k)
+        for k in raw
+        if str(k) not in known and str(k).strip().lower() not in _FORBIDDEN_REPLICA_SECRET_KEYS
+    )
+    if unknown:
+        errors.append(f"replica has unknown key(s): {', '.join(unknown)}")
+    if "cipher" in raw and raw["cipher"] is not None:
+        ciph = raw["cipher"]
+        if not isinstance(ciph, str) or ciph.strip().lower() not in VALID_REPLICA_CIPHERS:
+            errors.append(f"replica.cipher must be one of {', '.join(VALID_REPLICA_CIPHERS)}")
+    for env_k in ("access_key_env", "secret_key_env", "session_token_env", "passphrase_env", "age_identity_env"):
+        if env_k in raw and raw[env_k] is not None:
+            ev = raw[env_k]
+            if not isinstance(ev, str) or not _SAFE_CONFIG_ENV_VAR_RE.fullmatch(ev.strip()):
+                errors.append(f"replica.{env_k} must be a valid uppercase environment variable name")
+    for bk in ("include_local_checkpoints", "allow_local_endpoint", "path_style"):
+        if bk in raw and raw[bk] is not None and not isinstance(raw[bk], bool):
+            errors.append(f"replica.{bk} must be a boolean")
+    if "age_recipients" in raw and raw["age_recipients"] is not None:
+        ar = raw["age_recipients"]
+        if not isinstance(ar, list) or not all(isinstance(x, str) and x.strip() for x in ar):
+            errors.append("replica.age_recipients must be a list of non-empty strings")
+    for sk in ("repo_id", "endpoint", "bucket", "region", "prefix", "age_recipient", "age_recipient_file", "age_identity_file"):
+        if sk in raw and raw[sk] is not None and not isinstance(raw[sk], str):
+            errors.append(f"replica.{sk} must be a string")
+    for fk, lo, hi in (
+        ("timeout_seconds", 1.0, 120.0),
+        ("git_timeout_s", 1.0, 600.0),
+        ("age_timeout_s", 1.0, 300.0),
+        ("s3_retry_backoff_s", 0.01, 60.0),
+    ):
+        if fk in raw and raw[fk] is not None:
+            fv = raw[fk]
+            if isinstance(fv, bool) or not isinstance(fv, (int, float)) or not math.isfinite(float(fv)) or float(fv) < lo or float(fv) > hi:
+                errors.append(f"replica.{fk} must be a finite number between {lo} and {hi}")
+    for ik, lo_i, hi_i in (
+        ("pbkdf2_iterations", 1000, 2000000),
+        ("max_bundle_bytes", 1024, 1073741824),
+        ("s3_max_retries", 0, 10),
+    ):
+        if ik in raw and raw[ik] is not None:
+            iv = raw[ik]
+            if isinstance(iv, bool) or not isinstance(iv, int) or iv < lo_i or iv > hi_i:
+                errors.append(f"replica.{ik} must be an integer between {lo_i} and {hi_i}")
+    return errors
+
+
+def validate_credential_gateway_config(cfg: Any) -> list[str]:
+    """Validate optional ``credential_gateway:`` block in ``cns_repo_config.yaml``."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    raw = cfg.get("credential_gateway")
+    if raw is None or raw == {}:
+        return []
+    if not isinstance(raw, dict):
+        return ["credential_gateway must be a mapping"]
+
+    errors: list[str] = []
+    known = {
+        "enabled",
+        "bind_host",
+        "port",
+        "timeout_seconds",
+        "max_response_bytes",
+        "max_redirects",
+        "allowed_hosts",
+    }
+    unknown = sorted(str(k) for k in raw if str(k) not in known)
+    if unknown:
+        errors.append(f"credential_gateway has unknown key(s): {', '.join(unknown)}")
+    if "enabled" in raw and raw["enabled"] is not None and not isinstance(raw["enabled"], bool):
+        errors.append("credential_gateway.enabled must be a boolean")
+    if "bind_host" in raw and raw["bind_host"] is not None:
+        bh = raw["bind_host"]
+        if not isinstance(bh, str) or bh.strip() not in VALID_CRED_GATEWAY_BIND_HOSTS:
+            errors.append("credential_gateway.bind_host must be '127.0.0.1' or '::1'")
+    if "port" in raw and raw["port"] is not None:
+        pt = raw["port"]
+        if isinstance(pt, bool) or not isinstance(pt, int) or pt < 1024 or pt > 65535:
+            errors.append("credential_gateway.port must be an integer between 1024 and 65535")
+    if "timeout_seconds" in raw and raw["timeout_seconds"] is not None:
+        tv = raw["timeout_seconds"]
+        if isinstance(tv, bool) or not isinstance(tv, (int, float)) or not math.isfinite(float(tv)) or float(tv) < 0.5 or float(tv) > 120.0:
+            errors.append("credential_gateway.timeout_seconds must be a finite number between 0.5 and 120")
+    if "max_response_bytes" in raw and raw["max_response_bytes"] is not None:
+        mrb = raw["max_response_bytes"]
+        if isinstance(mrb, bool) or not isinstance(mrb, int) or mrb < 1024 or mrb > 16777216:
+            errors.append("credential_gateway.max_response_bytes must be an integer between 1024 and 16777216")
+    if "max_redirects" in raw and raw["max_redirects"] is not None:
+        mr = raw["max_redirects"]
+        if isinstance(mr, bool) or not isinstance(mr, int) or mr < 0 or mr > 10:
+            errors.append("credential_gateway.max_redirects must be an integer between 0 and 10")
+    if "allowed_hosts" in raw and raw["allowed_hosts"] is not None:
+        errors.extend(_validate_safe_allowed_hosts(raw["allowed_hosts"], "credential_gateway.allowed_hosts"))
+    return errors
+
+
+def _validate_model_capability_entry(entry: Any, prefix: str) -> list[str]:
+    if not isinstance(entry, dict):
+        return [f"{prefix} must be a mapping"]
+    errors: list[str] = []
+    bool_keys = {
+        "supports_effort",
+        "supports_thinking_budget",
+        "supports_thinking_level",
+        "supports_temperature",
+        "supports_json_mode",
+        "omit_max_tokens_by_default",
+    }
+    known = bool_keys | {
+        "effort_wire_format",
+        "wire_format",
+        "max_tokens_param",
+        "max_tokens_field",
+        "default_ceremony_hint",
+        "cost_tier",
+        "context_limit",
+        "max_output_tokens",
+        "min_response_tokens",
+        "thinking_budget",
+        "max_thinking_tokens",
+        "min_thinking_budget",
+        "effort_levels",
+        "effort_map",
+        "thinking_budget_ratios",
+    }
+    unknown = sorted(str(k) for k in entry if str(k) not in known)
+    if unknown:
+        errors.append(f"{prefix} has unknown key(s): {', '.join(unknown)}")
+    for bk in bool_keys:
+        if bk in entry and entry[bk] is not None and not isinstance(entry[bk], bool):
+            errors.append(f"{prefix}.{bk} must be a boolean")
+    for wf_k in ("effort_wire_format", "wire_format"):
+        if wf_k in entry and entry[wf_k] is not None:
+            wf = entry[wf_k]
+            if not isinstance(wf, str) or wf.strip().lower() not in VALID_MODEL_EFFORT_WIRE_FORMATS:
+                errors.append(
+                    f"{prefix}.{wf_k} must be one of {', '.join(VALID_MODEL_EFFORT_WIRE_FORMATS)}"
+                )
+    for mtp_k in ("max_tokens_param", "max_tokens_field"):
+        if mtp_k in entry and entry[mtp_k] is not None:
+            mtp = entry[mtp_k]
+            if not isinstance(mtp, str) or mtp.strip() not in VALID_MODEL_MAX_TOKENS_PARAMS:
+                errors.append(
+                    f"{prefix}.{mtp_k} must be one of {', '.join(VALID_MODEL_MAX_TOKENS_PARAMS)}"
+                )
+    if "cost_tier" in entry and entry["cost_tier"] is not None:
+        ct = entry["cost_tier"]
+        if not isinstance(ct, str) or ct.strip().lower() not in ("zero", "low", "standard", "frontier"):
+            errors.append(f"{prefix}.cost_tier must be one of zero, low, standard, frontier")
+    if "default_ceremony_hint" in entry and entry["default_ceremony_hint"] is not None:
+        ch = entry["default_ceremony_hint"]
+        if not isinstance(ch, str) or ch.strip().upper() not in VALID_MODEL_CEREMONY_HINTS:
+            errors.append(
+                f"{prefix}.default_ceremony_hint must be one of {', '.join(VALID_MODEL_CEREMONY_HINTS)}"
+            )
+    if "context_limit" in entry and entry["context_limit"] is not None:
+        cl = entry["context_limit"]
+        if isinstance(cl, bool) or not isinstance(cl, int) or cl < 0:
+            errors.append(f"{prefix}.context_limit must be a non-negative integer")
+    for ik in ("max_output_tokens", "min_response_tokens", "thinking_budget", "max_thinking_tokens", "min_thinking_budget"):
+        if ik in entry and entry[ik] is not None:
+            iv = entry[ik]
+            if isinstance(iv, bool) or not isinstance(iv, int) or iv < 1:
+                errors.append(f"{prefix}.{ik} must be a positive integer")
+    if "effort_levels" in entry and entry["effort_levels"] is not None:
+        els = entry["effort_levels"]
+        if not isinstance(els, list) or not all(
+            isinstance(x, str) and x.strip().lower() in VALID_MODEL_EFFORT_LEVELS for x in els
+        ):
+            errors.append(
+                f"{prefix}.effort_levels must be a list of {', '.join(VALID_MODEL_EFFORT_LEVELS)}"
+            )
+    if "effort_map" in entry and entry["effort_map"] is not None:
+        em = entry["effort_map"]
+        if not isinstance(em, dict):
+            errors.append(f"{prefix}.effort_map must be a mapping")
+        else:
+            for k, v in em.items():
+                if str(k).strip().lower() not in VALID_MODEL_EFFORT_LEVELS or not isinstance(v, str) or not v.strip():
+                    errors.append(f"{prefix}.effort_map entries must map valid effort levels to non-empty strings")
+                    break
+    if "thinking_budget_ratios" in entry and entry["thinking_budget_ratios"] is not None:
+        tbr = entry["thinking_budget_ratios"]
+        if not isinstance(tbr, dict):
+            errors.append(f"{prefix}.thinking_budget_ratios must be a mapping")
+        else:
+            for k, v in tbr.items():
+                if (
+                    str(k).strip().lower() not in VALID_MODEL_EFFORT_LEVELS
+                    or isinstance(v, bool)
+                    or not isinstance(v, (int, float))
+                    or not math.isfinite(float(v))
+                    or not (0.0 < float(v) < 1.0)
+                ):
+                    errors.append(
+                        f"{prefix}.thinking_budget_ratios entries must map valid effort levels to numbers in (0.0, 1.0)"
+                    )
+                    break
+    return errors
+
+
+def validate_models_config(cfg: Any) -> list[str]:
+    """Validate optional ``models:`` block in ``cns_repo_config.yaml`` (``default_effort``, ``capabilities``, zero secrets)."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    raw = cfg.get("models")
+    if raw is None or raw == {}:
+        return []
+    if not isinstance(raw, dict):
+        return ["models must be a mapping"]
+
+    errors: list[str] = []
+    for k in sorted(str(key) for key in raw):
+        if k.strip().lower() in _FORBIDDEN_MODELS_SECRET_KEYS:
+            errors.append(
+                f"models.{k} is forbidden in tracked cns_repo_config.yaml; store only *_env names or .cns-local/models.json"
+            )
+    known = {
+        "default_effort",
+        "default_max_tokens_per_call",
+        "capabilities",
+        "default_profile",
+        "profiles",
+        "surfaces",
+        "composition",
+        "zdr_providers",
+        "scope_egress",
+        "budget",
+    }
+    unknown = sorted(
+        str(k)
+        for k in raw
+        if str(k) not in known and str(k).strip().lower() not in _FORBIDDEN_MODELS_SECRET_KEYS
+    )
+    if unknown:
+        errors.append(f"models has unknown key(s): {', '.join(unknown)}")
+    if "default_effort" in raw and raw["default_effort"] is not None:
+        de = raw["default_effort"]
+        if not isinstance(de, str) or de.strip().lower() not in VALID_MODEL_EFFORT_LEVELS:
+            errors.append(f"models.default_effort must be one of {', '.join(VALID_MODEL_EFFORT_LEVELS)}")
+    if "default_max_tokens_per_call" in raw and raw["default_max_tokens_per_call"] is not None:
+        dmt = raw["default_max_tokens_per_call"]
+        if isinstance(dmt, bool) or not isinstance(dmt, int) or dmt < 64:
+            errors.append("models.default_max_tokens_per_call must be an integer >= 64")
+    if "default_profile" in raw and raw["default_profile"] is not None:
+        dp = raw["default_profile"]
+        if not isinstance(dp, str) or not dp.strip():
+            errors.append("models.default_profile must be a non-empty string")
+    if "capabilities" in raw and raw["capabilities"] is not None:
+        caps = raw["capabilities"]
+        if not isinstance(caps, dict):
+            errors.append("models.capabilities must be a mapping")
+        else:
+            for model_key, spec in caps.items():
+                mk = str(model_key or "").strip()
+                if not mk:
+                    errors.append("models.capabilities keys must be non-empty strings")
+                    continue
+                errors.extend(_validate_model_capability_entry(spec, f"models.capabilities[{mk!r}]"))
+    for map_k in ("profiles", "surfaces", "composition", "scope_egress", "budget"):
+        if map_k in raw and raw[map_k] is not None and not isinstance(raw[map_k], dict):
+            errors.append(f"models.{map_k} must be a mapping")
+    if "zdr_providers" in raw and raw["zdr_providers"] is not None:
+        zp = raw["zdr_providers"]
+        if not isinstance(zp, list) or not all(isinstance(x, str) and x.strip() for x in zp):
+            errors.append("models.zdr_providers must be a list of non-empty provider strings")
+    return errors
+
+
+def validate_v214_repo_config_sections(cfg: Any) -> list[str]:
+    """Run all v2.14.0 declarative config validators on ``cfg``."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    errors: list[str] = []
+    for validator in (
+        validate_storage_config,
+        validate_pods_config,
+        validate_scale_config,
+        validate_pod_failover_config,
+        validate_adaptive_config,
+        validate_merge_train_config,
+        validate_cortex_config,
+        validate_cortex_sync_config,
+        validate_percolation_config,
+        validate_replica_config,
+        validate_credential_gateway_config,
+        validate_models_config,
+    ):
+        errors.extend(validator(cfg))
+    return errors

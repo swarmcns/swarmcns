@@ -518,7 +518,9 @@ def _next_fact_seq_unlocked(
                 continue
         seq = existing_max + 1
     meta["next_seq"] = seq + 1
-    meta["updated_at"] = _utc_now_iso()
+    now_iso = _utc_now_iso()
+    meta["updated_at"] = now_iso
+    meta["last_activity_epoch"] = max(int(meta.get("last_activity_epoch") or 0), _now_epoch())
     write_kwargs: dict[str, Any] = {"scope_id": norm_scope, "indent": None}
     if norm_scope != cns_storage.SCOPE_PUBLIC:
         write_kwargs["mode"] = 0o600
@@ -2973,26 +2975,28 @@ _CORTEX_SUBTASKS_SCHEMA_SQL: tuple[str, ...] = (
         payload_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        PRIMARY KEY (mount_id, goal_id, subtask_id)
+        PRIMARY KEY (mount_id, goal_id, parent_claim_epoch, subtask_id)
     )
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_cortex_subtasks_goal
-        ON cortex_subtasks(mount_id, goal_id, depth, parent_id)
+        ON cortex_subtasks(mount_id, goal_id, parent_claim_epoch, depth, parent_id)
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_cortex_subtasks_scope
-        ON cortex_subtasks(mount_id, scope_id, goal_id)
+        ON cortex_subtasks(mount_id, scope_id, goal_id, parent_claim_epoch)
     """,
 )
 
 _SUBTASK_POOL_LOCK = threading.RLock()
 _SUBTASK_SQLITE_POOL: dict[str, tuple[int, Any]] = {}
-_SUBTASK_JSONL_INDEX: dict[str, tuple[tuple[int, int], dict[tuple[str, str], dict[str, Any]]]] = {}
+_SUBTASK_JSONL_INDEX: dict[str, tuple[tuple[int, int], dict[tuple[str, int, str], dict[str, Any]]]] = {}
+_SCOPE_SUB_TRIE_CACHE: dict[tuple[str, str], tuple[tuple[int, int], cns_path_trie.PathRadixTrie]] = {}
+_NOTIFY_DELTAS_TAIL_CACHE: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
 
 
 def close_subtask_stores() -> None:
-    """Close pooled subtask SQLite handles and clear in-memory JSONL tail indexes."""
+    """Close pooled subtask SQLite handles and clear in-memory JSONL/trie caches."""
     with _SUBTASK_POOL_LOCK:
         for _key, (_ino, store) in list(_SUBTASK_SQLITE_POOL.items()):
             try:
@@ -3001,15 +3005,57 @@ def close_subtask_stores() -> None:
                 pass
         _SUBTASK_SQLITE_POOL.clear()
         _SUBTASK_JSONL_INDEX.clear()
+        _SCOPE_SUB_TRIE_CACHE.clear()
+        _NOTIFY_DELTAS_TAIL_CACHE.clear()
 
 
-def _subtask_allow_plaintext_sqlite(root: Path, *, cfg: Mapping[str, Any] | None = None) -> bool:
+def _scope_allows_plaintext_disk_index(
+    eff_cfg: Mapping[str, Any],
+    *,
+    scope_id: str | None = None,
+) -> bool:
+    if __package__:
+        from . import cns_scale
+    else:  # pragma: no cover
+        import cns_scale  # type: ignore[no-redef]
+    if not cns_scale._all_mounts_allow_plaintext(eff_cfg):
+        return False
+    allow_top, _ = cns_scale._projection_policy_from_cfg(eff_cfg)
+    if not allow_top:
+        return False
+    if scope_id:
+        storage_cfg = eff_cfg.get("storage") if isinstance(eff_cfg, Mapping) else None
+        raw_mounts = storage_cfg.get("mounts") if isinstance(storage_cfg, Mapping) else None
+        if isinstance(raw_mounts, Mapping):
+            for _mid, mspec in raw_mounts.items():
+                if isinstance(mspec, Mapping) and mspec.get("default_scope") == scope_id:
+                    if mspec.get("allow_plaintext_disk_index") is False or mspec.get("in_memory") is True:
+                        return False
+    return True
+
+
+def _subtask_allow_plaintext_sqlite(
+    root: Path,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+    scope_id: str | None = None,
+    for_write: bool = True,
+) -> bool:
     if __package__:
         from . import cns_scale
     else:  # pragma: no cover
         import cns_scale  # type: ignore[no-redef]
     eff_cfg = cns_scale._effective_cfg(root, cfg)
-    return cns_scale._all_mounts_allow_plaintext(eff_cfg)
+    if not _scope_allows_plaintext_disk_index(eff_cfg, scope_id=scope_id):
+        return False
+    board_db = _tier1_db_dir(root) / "board.sqlite"
+    tier1_active = cns_scale.is_tier1_indexed(root, cfg=eff_cfg)
+    if cns_scale._is_storage_mode_pinned(eff_cfg) and not tier1_active:
+        # Pinned Tier-0 git_plain repos never create or write .cns-local/tier1/*.sqlite.
+        return False
+    if not for_write and not tier1_active and not board_db.is_file():
+        return False
+    return True
 
 
 def _get_subtask_sqlite_store(root: Path, *, cfg: Mapping[str, Any] | None = None) -> Any:
@@ -3021,6 +3067,12 @@ def _get_subtask_sqlite_store(root: Path, *, cfg: Mapping[str, Any] | None = Non
         import cns_scale  # type: ignore[no-redef]
         import cns_storage_sqlite  # type: ignore[no-redef]
 
+    eff_cfg = cns_scale._effective_cfg(root, cfg)
+    allow_plain = _scope_allows_plaintext_disk_index(eff_cfg)
+    if not allow_plain:
+        raise CortexPermissionError(
+            "Plaintext disk SQLite index is disabled by storage.allow_plaintext_disk_index=false"
+        )
     db_dir = _tier1_db_dir(root)
     board_db_path = db_dir / "board.sqlite"
     key = str(root.resolve())
@@ -3041,18 +3093,43 @@ def _get_subtask_sqlite_store(root: Path, *, cfg: Mapping[str, Any] | None = Non
                 pass
             _SUBTASK_SQLITE_POOL.pop(key, None)
 
-        eff_cfg = cns_scale._effective_cfg(root, cfg)
-        del eff_cfg
         store = cns_storage_sqlite.SqliteLocalStore(
             mount_id=cns_scale.TIER1_MOUNT_ID,
             repo_root=root,
             db_dir=db_dir,
-            allow_plaintext_disk_index=True,
+            allow_plaintext_disk_index=allow_plain,
             in_memory=False,
             fsync_mode="batch",
         )
 
         def _init_table(conn: Any) -> None:
+            cols = conn.execute("PRAGMA table_info(cortex_subtasks)").fetchall()
+            if cols:
+                pk_cols = [str(c["name"]) for c in cols if int(c["pk"] or 0) > 0]
+                if "parent_claim_epoch" not in pk_cols:
+                    conn.execute("ALTER TABLE cortex_subtasks RENAME TO _cortex_subtasks_v1")
+                    for stmt in _CORTEX_SUBTASKS_SCHEMA_SQL:
+                        conn.execute(stmt)
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO cortex_subtasks (
+                            mount_id, goal_id, subtask_id, subtask_key, parent_id, depth,
+                            node_kind, status, scope_id, owns_paths_json, parent_budget_pool_id,
+                            parent_acceptance_sha256, parent_claim_epoch, run_token_sha256,
+                            wave, verify_receipt_sha, axiom_count, proof_tokens, check_time_ms,
+                            payload_json, created_at, updated_at
+                        )
+                        SELECT
+                            mount_id, goal_id, subtask_id, subtask_key, parent_id, depth,
+                            node_kind, status, scope_id, owns_paths_json, parent_budget_pool_id,
+                            parent_acceptance_sha256, parent_claim_epoch, run_token_sha256,
+                            wave, verify_receipt_sha, axiom_count, proof_tokens, check_time_ms,
+                            payload_json, created_at, updated_at
+                        FROM _cortex_subtasks_v1
+                        """
+                    )
+                    conn.execute("DROP TABLE _cortex_subtasks_v1")
+                    return
             for stmt in _CORTEX_SUBTASKS_SCHEMA_SQL:
                 conn.execute(stmt)
 
@@ -3067,7 +3144,7 @@ def _subtasks_jsonl_path(root: Path, scope_id: str) -> Path:
     return _cortex_dir(root) / "scopes" / _scope_hash(norm) / "subtasks.jsonl"
 
 
-def _load_subtasks_jsonl_scope_unlocked(root: Path, scope_id: str) -> dict[tuple[str, str], dict[str, Any]]:
+def _load_subtasks_jsonl_scope_unlocked(root: Path, scope_id: str) -> dict[tuple[str, int, str], dict[str, Any]]:
     path = _subtasks_jsonl_path(root, scope_id)
     cache_key = str(path)
     if not path.is_file() or path.is_symlink():
@@ -3079,12 +3156,16 @@ def _load_subtasks_jsonl_scope_unlocked(root: Path, scope_id: str) -> dict[tuple
     if cached is not None and cached[0] == sig:
         return cached[1]
 
-    records: dict[tuple[str, str], dict[str, Any]] = {}
+    records: dict[tuple[str, int, str], dict[str, Any]] = {}
     for rec in _load_jsonl_records(root, path):
         gid = str(rec.get("goal_id") or "").strip()
         sid = str(rec.get("subtask_id") or "").strip()
+        ep = int(rec.get("parent_claim_epoch") or 1)
         if gid and sid:
-            records[(gid, sid)] = rec
+            if rec.get("status") == "expired_epoch":
+                records.pop((gid, ep, sid), None)
+            else:
+                records[(gid, ep, sid)] = rec
     _SUBTASK_JSONL_INDEX[cache_key] = (sig, records)
     return records
 
@@ -3107,7 +3188,11 @@ def _append_subtask_jsonl_unlocked(root: Path, scope_id: str, record: dict[str, 
         fsync_mode="batch",
         mode=0o600,
     )
-    existing[(str(record["goal_id"]), str(record["subtask_id"]))] = dict(record)
+    triple = (str(record["goal_id"]), int(record.get("parent_claim_epoch") or 1), str(record["subtask_id"]))
+    if record.get("status") == "expired_epoch":
+        existing.pop(triple, None)
+    else:
+        existing[triple] = dict(record)
     _SUBTASK_JSONL_INDEX[str(path)] = ((post_st.st_mtime_ns, post_st.st_size), existing)
 
 
@@ -3116,51 +3201,84 @@ def _load_all_subtasks_for_goal_unlocked(
     goal_id: str,
     *,
     use_sqlite_backend: bool,
+    claim_epoch: int | None = None,
+    active_epoch_only: bool = True,
     cfg: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
+    all_epoch_rows: list[dict[str, Any]] = []
     if use_sqlite_backend:
         store = _get_subtask_sqlite_store(root, cfg=cfg)
         mount_id = store.mount_id
 
         def _q(conn: Any) -> list[Any]:
+            if claim_epoch is not None:
+                return conn.execute(
+                    """
+                    SELECT * FROM cortex_subtasks
+                    WHERE mount_id = ? AND goal_id = ? AND parent_claim_epoch = ? AND status != 'expired_epoch'
+                    ORDER BY depth ASC, subtask_id ASC
+                    """,
+                    (mount_id, goal_id, int(claim_epoch)),
+                ).fetchall()
             return conn.execute(
                 """
                 SELECT * FROM cortex_subtasks
-                WHERE mount_id = ? AND goal_id = ?
-                ORDER BY depth ASC, subtask_id ASC
+                WHERE mount_id = ? AND goal_id = ? AND status != 'expired_epoch'
+                ORDER BY parent_claim_epoch ASC, depth ASC, subtask_id ASC
                 """,
                 (mount_id, goal_id),
             ).fetchall()
 
         rows = store._board_db.run_read(_q)
-        return {str(r["subtask_id"]): _sqlite_row_to_subtask_dict(r) for r in rows}
+        all_epoch_rows = [_sqlite_row_to_subtask_dict(r) for r in rows]
+    else:
+        scopes_dir = _cortex_dir(root) / "scopes"
+        if scopes_dir.is_dir() and not scopes_dir.is_symlink():
+            for child in sorted(scopes_dir.iterdir()):
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                cand = child / "subtasks.jsonl"
+                if not cand.is_file() or cand.is_symlink():
+                    continue
+                cache_key = str(cand)
+                st = cand.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+                cached = _SUBTASK_JSONL_INDEX.get(cache_key)
+                if cached is not None and cached[0] == sig:
+                    by_triple = cached[1]
+                else:
+                    by_triple = {}
+                    for rec in _load_jsonl_records(root, cand):
+                        g = str(rec.get("goal_id") or "").strip()
+                        s = str(rec.get("subtask_id") or "").strip()
+                        ep = int(rec.get("parent_claim_epoch") or 1)
+                        if g and s:
+                            if rec.get("status") == "expired_epoch":
+                                by_triple.pop((g, ep, s), None)
+                            else:
+                                by_triple[(g, ep, s)] = rec
+                    _SUBTASK_JSONL_INDEX[cache_key] = (sig, by_triple)
+                for (g, ep, _s), rec in by_triple.items():
+                    if g != goal_id:
+                        continue
+                    if claim_epoch is not None and ep != int(claim_epoch):
+                        continue
+                    all_epoch_rows.append(dict(rec))
 
+    if not all_epoch_rows:
+        return {}
+    if claim_epoch is not None:
+        return {str(r["subtask_id"]): r for r in all_epoch_rows}
+    if active_epoch_only:
+        max_ep = max(int(r.get("parent_claim_epoch") or 1) for r in all_epoch_rows)
+        return {
+            str(r["subtask_id"]): r
+            for r in all_epoch_rows
+            if int(r.get("parent_claim_epoch") or 1) == max_ep
+        }
     merged: dict[str, dict[str, Any]] = {}
-    scopes_dir = _cortex_dir(root) / "scopes"
-    if scopes_dir.is_dir() and not scopes_dir.is_symlink():
-        for child in sorted(scopes_dir.iterdir()):
-            if not child.is_dir() or child.is_symlink():
-                continue
-            cand = child / "subtasks.jsonl"
-            if not cand.is_file() or cand.is_symlink():
-                continue
-            cache_key = str(cand)
-            st = cand.stat()
-            sig = (st.st_mtime_ns, st.st_size)
-            cached = _SUBTASK_JSONL_INDEX.get(cache_key)
-            if cached is not None and cached[0] == sig:
-                by_pair = cached[1]
-            else:
-                by_pair = {}
-                for rec in _load_jsonl_records(root, cand):
-                    g = str(rec.get("goal_id") or "").strip()
-                    s = str(rec.get("subtask_id") or "").strip()
-                    if g and s:
-                        by_pair[(g, s)] = rec
-                _SUBTASK_JSONL_INDEX[cache_key] = (sig, by_pair)
-            for (g, s), rec in by_pair.items():
-                if g == goal_id:
-                    merged[s] = dict(rec)
+    for r in sorted(all_epoch_rows, key=lambda x: (int(x.get("parent_claim_epoch") or 1), int(x["depth"]), str(x["subtask_id"]))):
+        merged[f"{int(r.get('parent_claim_epoch') or 1)}:{r['subtask_id']}"] = r
     return merged
 
 
@@ -3291,9 +3409,15 @@ def spawn_cortex_subtask(
         validate_subtask_envelope_narrowing(parent_envelope, child_env)
 
     root = _resolve_root(repo_root)
-    use_sqlite_backend = _subtask_allow_plaintext_sqlite(root, cfg=cfg)
+    use_sqlite_backend = _subtask_allow_plaintext_sqlite(
+        root,
+        cfg=cfg,
+        scope_id=child_env.scope_id,
+        for_write=True,
+    )
     eff_goal_cap = max(1, min(MAX_SUBTASKS_PER_GOAL, int(max_subtasks_per_goal)))
     now_iso = _utc_now_iso()
+    active_ep = int(child_env.parent_claim_epoch)
 
     with cns_board._flock_path(_cortex_lock_path(root)):
         parent_lookup_id = (
@@ -3306,22 +3430,27 @@ def spawn_cortex_subtask(
             store = _get_subtask_sqlite_store(root, cfg=cfg)
             mount_id = store.mount_id
 
-            def _preflight_sql(conn: Any) -> tuple[bool, int, dict[str, Any] | None, int, int, int]:
+            def _preflight_sql(conn: Any) -> tuple[bool, int, dict[str, Any] | None, int, int, int, int]:
+                max_ep_row = conn.execute(
+                    "SELECT COALESCE(MAX(parent_claim_epoch), 0) AS mep FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ? AND status != 'expired_epoch'",
+                    (mount_id, clean_goal),
+                ).fetchone()
+                max_seen_ep = int(max_ep_row["mep"] or 0)
                 dup_row = conn.execute(
-                    "SELECT 1 FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ? AND subtask_id = ?",
-                    (mount_id, clean_goal, norm_subtask_id),
+                    "SELECT 1 FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ? AND parent_claim_epoch = ? AND subtask_id = ? AND status != 'expired_epoch'",
+                    (mount_id, clean_goal, active_ep, norm_subtask_id),
                 ).fetchone()
                 total_cnt = int(
                     conn.execute(
-                        "SELECT COUNT(*) AS c FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ?",
-                        (mount_id, clean_goal),
+                        "SELECT COUNT(*) AS c FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ? AND parent_claim_epoch = ? AND status != 'expired_epoch'",
+                        (mount_id, clean_goal, active_ep),
                     ).fetchone()["c"]
                 )
                 p_dict: dict[str, Any] | None = None
                 if depth > MIN_SUBTASK_DEPTH:
                     prow = conn.execute(
-                        "SELECT * FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ? AND subtask_id = ?",
-                        (mount_id, clean_goal, parent_lookup_id),
+                        "SELECT * FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ? AND parent_claim_epoch = ? AND subtask_id = ? AND status != 'expired_epoch'",
+                        (mount_id, clean_goal, active_ep, parent_lookup_id),
                     ).fetchone()
                     if prow is not None:
                         p_dict = _sqlite_row_to_subtask_dict(prow)
@@ -3329,8 +3458,8 @@ def spawn_cortex_subtask(
                 if max_children_per_node is not None:
                     sib_cnt = int(
                         conn.execute(
-                            "SELECT COUNT(*) AS c FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ? AND parent_id IN (?, ?)",
-                            (mount_id, clean_goal, clean_parent, parent_lookup_id),
+                            "SELECT COUNT(*) AS c FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ? AND parent_claim_epoch = ? AND parent_id IN (?, ?) AND status != 'expired_epoch'",
+                            (mount_id, clean_goal, active_ep, clean_parent, parent_lookup_id),
                         ).fetchone()["c"]
                     )
                 distinct_waves_cnt = 0
@@ -3343,26 +3472,51 @@ def spawn_cortex_subtask(
                             COALESCE(SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END), 0) AS vcnt,
                             MAX(CASE WHEN wave = ? THEN 1 ELSE 0 END) AS has_cur_wave
                         FROM cortex_subtasks
-                        WHERE mount_id = ? AND goal_id = ?
+                        WHERE mount_id = ? AND goal_id = ? AND parent_claim_epoch = ? AND status != 'expired_epoch'
                         """,
-                        (int(wave), mount_id, clean_goal),
+                        (int(wave), mount_id, clean_goal, active_ep),
                     ).fetchone()
                     distinct_waves_cnt = int(sb_row["wcnt"] or 0) + (
                         0 if int(sb_row["has_cur_wave"] or 0) else 1
                     )
                     verified_cnt = int(sb_row["vcnt"] or 0)
-                return (dup_row is not None, total_cnt, p_dict, sib_cnt, distinct_waves_cnt, verified_cnt)
+                return (
+                    dup_row is not None,
+                    total_cnt,
+                    p_dict,
+                    sib_cnt,
+                    distinct_waves_cnt,
+                    verified_cnt,
+                    max_seen_ep,
+                )
 
-            is_dup, total_existing, parent_row, sibling_count, distinct_waves_count, verified_wins = (
-                store._board_db.run_read(_preflight_sql)
-            )
+            (
+                is_dup,
+                total_existing,
+                parent_row,
+                sibling_count,
+                distinct_waves_count,
+                verified_wins,
+                max_seen_epoch,
+            ) = store._board_db.run_read(_preflight_sql)
         else:
-            existing_all = _load_all_subtasks_for_goal_unlocked(
+            all_epochs_map = _load_all_subtasks_for_goal_unlocked(
                 root,
                 clean_goal,
                 use_sqlite_backend=False,
+                claim_epoch=None,
+                active_epoch_only=False,
                 cfg=cfg,
             )
+            max_seen_epoch = max(
+                (int(r.get("parent_claim_epoch") or 1) for r in all_epochs_map.values()),
+                default=0,
+            )
+            existing_all = {
+                str(r["subtask_id"]): r
+                for r in all_epochs_map.values()
+                if int(r.get("parent_claim_epoch") or 1) == active_ep
+            }
             is_dup = norm_subtask_id in existing_all
             total_existing = len(existing_all)
             parent_row = existing_all.get(parent_lookup_id) if depth > MIN_SUBTASK_DEPTH else None
@@ -3384,9 +3538,14 @@ def spawn_cortex_subtask(
                 verified_wins = 0
                 distinct_waves_count = 0
 
+        if max_seen_epoch > active_ep:
+            raise CortexEnvelopeViolationError(
+                f"Stale subtask parent_claim_epoch {active_ep} < active epoch {max_seen_epoch} on goal {clean_goal!r}"
+            )
+
         if is_dup:
             raise CortexLeaseConflictError(
-                f"Duplicate cortex_subtask {norm_subtask_id!r} under goal {clean_goal!r}",
+                f"Duplicate cortex_subtask {norm_subtask_id!r} under goal {clean_goal!r} (epoch={active_ep})",
                 lease_key=norm_subtask_key,
             )
 
@@ -3417,9 +3576,20 @@ def spawn_cortex_subtask(
                 )
 
         if check_spawn_stall_breaker:
-            if total_existing >= int(stall_breaker_max_spawns) and distinct_waves_count >= 2 and verified_wins == 0:
+            if __package__:
+                from . import cns_adaptive
+            else:  # pragma: no cover
+                import cns_adaptive  # type: ignore[no-redef]
+            projected_spawns = total_existing + 1
+            sb_res = cns_adaptive.check_spawn_stall_breaker(
+                total_spawns=projected_spawns,
+                distinct_waves=distinct_waves_count,
+                verified_wins=verified_wins,
+                config={"stall_breaker": {"max_spawns": int(stall_breaker_max_spawns), "min_waves": 2}},
+            )
+            if sb_res["tripped"]:
                 raise CortexSubtaskLimitError(
-                    f"spawn_stall_breaker tripped on {clean_goal!r}: {total_existing} spawns across "
+                    f"spawn_stall_breaker tripped on {clean_goal!r}: {projected_spawns} spawns (>{int(stall_breaker_max_spawns)}) across "
                     f"{distinct_waves_count} waves with 0 verified completions",
                     gate_decision="freeze_spawn_stall_breaker",
                 )
@@ -3503,11 +3673,66 @@ def spawn_cortex_subtask(
     }
 
 
+def expire_stale_subtask_epochs(
+    repo_root: Path | str,
+    *,
+    goal_id: str,
+    active_claim_epoch: int,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Fence/expire ``cortex_subtasks`` rows with ``parent_claim_epoch < active_claim_epoch``."""
+    clean_goal = str(goal_id or "").strip()
+    if not clean_goal:
+        raise ValueError("goal_id is required")
+    min_ep = int(active_claim_epoch)
+    root = _resolve_root(repo_root)
+    use_sqlite_backend = _subtask_allow_plaintext_sqlite(root, cfg=cfg, for_write=False)
+    expired = 0
+    now_iso = _utc_now_iso()
+
+    with cns_board._flock_path(_cortex_lock_path(root)):
+        if use_sqlite_backend:
+            store = _get_subtask_sqlite_store(root, cfg=cfg)
+            mount_id = store.mount_id
+
+            def _exp_sql(conn: Any) -> int:
+                cur = conn.execute(
+                    """
+                    UPDATE cortex_subtasks
+                    SET status = 'expired_epoch', updated_at = ?
+                    WHERE mount_id = ? AND goal_id = ? AND parent_claim_epoch < ? AND status != 'expired_epoch'
+                    """,
+                    (now_iso, mount_id, clean_goal, min_ep),
+                )
+                return int(cur.rowcount or 0)
+
+            expired += store._board_db.run_write(_exp_sql)
+
+        all_jsonl = _load_all_subtasks_for_goal_unlocked(
+            root,
+            clean_goal,
+            use_sqlite_backend=False,
+            claim_epoch=None,
+            active_epoch_only=False,
+            cfg=cfg,
+        )
+        for rec in all_jsonl.values():
+            if int(rec.get("parent_claim_epoch") or 1) < min_ep:
+                tomb = dict(rec)
+                tomb["status"] = "expired_epoch"
+                tomb["updated_at"] = now_iso
+                _append_subtask_jsonl_unlocked(root, str(rec.get("scope_id") or cns_storage.SCOPE_PUBLIC), tomb)
+                expired += 1
+
+    return {"ok": True, "goal_id": clean_goal, "active_claim_epoch": min_ep, "expired_count": expired}
+
+
 def complete_cortex_subtask(
     repo_root: Path | str,
     *,
     goal_id: str,
     subtask_id: str,
+    claim_epoch: int | None = None,
     verify_receipt_sha: str = "",
     receipt_path: Path | str | None = None,
     receipt_bytes: bytes | None = None,
@@ -3525,29 +3750,31 @@ def complete_cortex_subtask(
     norm_subtask_id, _norm_key = _normalize_subtask_key(subtask_id)
     root = _resolve_root(repo_root)
     eff_viewer = _effective_viewer(viewer)
-    use_sqlite_backend = _subtask_allow_plaintext_sqlite(root, cfg=cfg)
+    use_sqlite_backend = _subtask_allow_plaintext_sqlite(root, cfg=cfg, for_write=False)
 
     with cns_board._flock_path(_cortex_lock_path(root)):
-        if use_sqlite_backend:
-            store = _get_subtask_sqlite_store(root, cfg=cfg)
-            mount_id = store.mount_id
-
-            def _get_one(conn: Any) -> Any:
-                return conn.execute(
-                    "SELECT * FROM cortex_subtasks WHERE mount_id = ? AND goal_id = ? AND subtask_id = ?",
-                    (mount_id, clean_goal, norm_subtask_id),
-                ).fetchone()
-
-            one_row = store._board_db.run_read(_get_one)
-            rec = _sqlite_row_to_subtask_dict(one_row) if one_row is not None else None
-        else:
-            existing_all = _load_all_subtasks_for_goal_unlocked(
+        existing_all = _load_all_subtasks_for_goal_unlocked(
+            root,
+            clean_goal,
+            use_sqlite_backend=use_sqlite_backend,
+            claim_epoch=int(claim_epoch) if claim_epoch is not None else None,
+            active_epoch_only=True,
+            cfg=cfg,
+        )
+        rec = existing_all.get(norm_subtask_id)
+        if rec is None and use_sqlite_backend:
+            # Also check JSONL fallback in case subtask was spawned under non-SQLite scope policy.
+            jsonl_all = _load_all_subtasks_for_goal_unlocked(
                 root,
                 clean_goal,
                 use_sqlite_backend=False,
+                claim_epoch=int(claim_epoch) if claim_epoch is not None else None,
+                active_epoch_only=True,
                 cfg=cfg,
             )
-            rec = existing_all.get(norm_subtask_id)
+            if norm_subtask_id in jsonl_all:
+                rec = jsonl_all[norm_subtask_id]
+                use_sqlite_backend = False
         if rec is None:
             raise CortexNotFoundError(
                 f"cortex_subtask {norm_subtask_id!r} not found under goal {clean_goal!r}"
@@ -3607,6 +3834,7 @@ def complete_cortex_subtask(
             store = _get_subtask_sqlite_store(root, cfg=cfg)
             mount_id = store.mount_id
             payload_json = json.dumps(payload_dict, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            rec_ep = int(updated["parent_claim_epoch"])
 
             def _upd(conn: Any) -> None:
                 conn.execute(
@@ -3614,7 +3842,7 @@ def complete_cortex_subtask(
                     UPDATE cortex_subtasks
                     SET status = ?, verify_receipt_sha = ?, axiom_count = ?,
                         proof_tokens = ?, check_time_ms = ?, payload_json = ?, updated_at = ?
-                    WHERE mount_id = ? AND goal_id = ? AND subtask_id = ?
+                    WHERE mount_id = ? AND goal_id = ? AND parent_claim_epoch = ? AND subtask_id = ?
                     """,
                     (
                         updated["status"],
@@ -3626,6 +3854,7 @@ def complete_cortex_subtask(
                         updated["updated_at"],
                         mount_id,
                         clean_goal,
+                        rec_ep,
                         norm_subtask_id,
                     ),
                 )
@@ -3647,6 +3876,8 @@ def list_cortex_subtasks(
     goal_id: str,
     parent_id: str | None = None,
     status: str | None = None,
+    claim_epoch: int | None = None,
+    include_stale_epochs: bool = False,
     viewer: cns_storage.ViewerContext | None = None,
     cfg: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -3656,7 +3887,7 @@ def list_cortex_subtasks(
         raise ValueError("goal_id is required")
     root = _resolve_root(repo_root)
     eff_viewer = _effective_viewer(viewer)
-    use_sqlite_backend = _subtask_allow_plaintext_sqlite(root, cfg=cfg)
+    use_sqlite_backend = _subtask_allow_plaintext_sqlite(root, cfg=cfg, for_write=False)
     clean_parent = (
         (parent_id[len("subgoal:") :].strip() if parent_id.startswith("subgoal:") else parent_id.strip())
         if isinstance(parent_id, str) and parent_id.strip()
@@ -3669,8 +3900,22 @@ def list_cortex_subtasks(
             root,
             clean_goal,
             use_sqlite_backend=use_sqlite_backend,
+            claim_epoch=int(claim_epoch) if claim_epoch is not None else None,
+            active_epoch_only=not bool(include_stale_epochs),
             cfg=cfg,
         )
+        if not all_rows and use_sqlite_backend:
+            jsonl_rows = _load_all_subtasks_for_goal_unlocked(
+                root,
+                clean_goal,
+                use_sqlite_backend=False,
+                claim_epoch=int(claim_epoch) if claim_epoch is not None else None,
+                active_epoch_only=not bool(include_stale_epochs),
+                cfg=cfg,
+            )
+            if jsonl_rows:
+                all_rows = jsonl_rows
+                use_sqlite_backend = False
 
     visible: list[dict[str, Any]] = []
     for rec in all_rows.values():
@@ -3717,15 +3962,24 @@ def rollup_cortex_subtasks(
         raise ValueError("goal_id is required")
     root = _resolve_root(repo_root)
     eff_viewer = _effective_viewer(viewer)
-    use_sqlite_backend = _subtask_allow_plaintext_sqlite(root, cfg=cfg)
+    use_sqlite_backend = _subtask_allow_plaintext_sqlite(root, cfg=cfg, for_write=False)
 
     with cns_board._flock_path(_cortex_lock_path(root)):
         all_rows = _load_all_subtasks_for_goal_unlocked(
             root,
             clean_goal,
             use_sqlite_backend=use_sqlite_backend,
+            active_epoch_only=True,
             cfg=cfg,
         )
+        if not all_rows and use_sqlite_backend:
+            all_rows = _load_all_subtasks_for_goal_unlocked(
+                root,
+                clean_goal,
+                use_sqlite_backend=False,
+                active_epoch_only=True,
+                cfg=cfg,
+            )
 
     if not all_rows:
         raise CortexNotFoundError(f"No cortex_subtasks found for goal {clean_goal!r}")
@@ -3955,9 +4209,11 @@ def load_cortex_notify_config(
     repo_root: Path | str,
     *,
     cfg: Mapping[str, Any] | None = None,
+    warn_on_fallback: bool = True,
 ) -> dict[str, Any]:
     """Load declarative ``cortex:`` query/notify settings from ``cns_repo_config.yaml``."""
     root = _resolve_root(repo_root)
+    has_valid_repo_cfg = isinstance(cfg, Mapping) and bool(cfg)
     eff_cfg: Mapping[str, Any] = cfg if isinstance(cfg, Mapping) else {}
     if not eff_cfg:
         try:
@@ -3968,21 +4224,23 @@ def load_cortex_notify_config(
             cfg_file = _ccfg.resolve_repo_config_file(root)
             if cfg_file is not None and cfg_file.is_file() and not cfg_file.is_symlink():
                 loaded = _ccfg.load_repo_config(cfg_file, repo_root=root)
-                if isinstance(loaded, Mapping):
+                if isinstance(loaded, Mapping) and loaded:
                     eff_cfg = loaded
+                    has_valid_repo_cfg = True
         except Exception:  # noqa: BLE001
             eff_cfg = {}
 
     raw_cortex = eff_cfg.get("cortex") if isinstance(eff_cfg, Mapping) else None
     used_fallback = not isinstance(raw_cortex, Mapping)
     if used_fallback:
-        key = str(root)
-        if key not in _WARNED_CORTEX_CONFIG_FALLBACK_ROOTS:
-            _WARNED_CORTEX_CONFIG_FALLBACK_ROOTS.add(key)
-            _LOG.warning(
-                "Using DEFAULT_CORTEX_NOTIFY_CONFIG_FALLBACK for %s (configure 'cortex:' in cns_repo_config.yaml)",
-                root,
-            )
+        if warn_on_fallback and not has_valid_repo_cfg:
+            key = str(root)
+            if key not in _WARNED_CORTEX_CONFIG_FALLBACK_ROOTS:
+                _WARNED_CORTEX_CONFIG_FALLBACK_ROOTS.add(key)
+                _LOG.warning(
+                    "Using DEFAULT_CORTEX_NOTIFY_CONFIG_FALLBACK for %s (configure 'cortex:' in cns_repo_config.yaml)",
+                    root,
+                )
         src: Mapping[str, Any] = DEFAULT_CORTEX_NOTIFY_CONFIG_FALLBACK
     else:
         src = raw_cortex  # type: ignore[assignment]
@@ -4061,6 +4319,202 @@ def _save_scope_subscriptions_unlocked(root: Path, scope_id: str, doc: dict[str,
     if norm != cns_storage.SCOPE_PUBLIC:
         write_kw["mode"] = 0o600
     cns_board._spi_write_json(root, _subscriptions_path(root, norm), doc, **write_kw)
+    _SCOPE_SUB_TRIE_CACHE.pop((str(root.resolve()), norm), None)
+
+
+def _parse_iso_epoch_safe(raw: Any) -> int:
+    s = str(raw or "").strip()
+    if not s:
+        return 0
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except ValueError:
+        return 0
+
+
+def unregister_reverse_dependency(
+    repo_root: Path | str,
+    *,
+    holder: str = "",
+    card_id: str = "",
+    branch: str = "",
+    subscription_id: str = "",
+    imported_keys: Sequence[str] | None = None,
+    subscriber_scope_id: str = cns_storage.SCOPE_PUBLIC,
+    ttl_seconds: int | None = None,
+    now_epoch: int | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> dict[str, Any]:
+    """Deregister or TTL-prune reverse-dependency subscriptions inside ``subscriber_scope_id`` (0 back-edges)."""
+    norm_sub_scope = _normalize_scope(subscriber_scope_id)
+    eff_viewer = _effective_viewer(viewer)
+    if not eff_viewer.can_see(norm_sub_scope):
+        raise CortexPermissionError(
+            f"Viewer {eff_viewer.viewer_id!r} lacks clearance for subscriber scope {norm_sub_scope!r}"
+        )
+    clean_holder = str(holder or "").strip()
+    clean_card = str(card_id or "").strip()
+    clean_branch = str(branch or "").strip()
+    clean_sub_id = str(subscription_id or "").strip()
+    norm_remove_keys = (
+        {_normalize_subscription_key(k) for k in imported_keys if str(k).strip()}
+        if imported_keys is not None
+        else None
+    )
+    if not any((clean_holder, clean_card, clean_branch, clean_sub_id, ttl_seconds is not None)):
+        raise ValueError(
+            "unregister_reverse_dependency requires at least one of holder, card_id, branch, subscription_id, or ttl_seconds"
+        )
+    cur_ep = int(now_epoch) if now_epoch is not None else _now_epoch()
+    root = _resolve_root(repo_root)
+    removed_ids: list[str] = []
+    updated_ids: list[str] = []
+
+    with cns_board._flock_path(_cortex_lock_path(root)):
+        doc = _load_scope_subscriptions_unlocked(root, norm_sub_scope)
+        subs: dict[str, Any] = dict(doc.get("subscriptions") or {})
+        changed = False
+        for sid, rec in list(subs.items()):
+            if not isinstance(rec, Mapping):
+                subs.pop(sid, None)
+                changed = True
+                continue
+            ttl_expired = False
+            if ttl_seconds is not None:
+                upd_ep = _parse_iso_epoch_safe(rec.get("updated_at"))
+                if upd_ep > 0 and (cur_ep - upd_ep) >= max(1, int(ttl_seconds)):
+                    ttl_expired = True
+            has_selector = bool(clean_holder or clean_card or clean_branch or clean_sub_id)
+            selector_match = has_selector and (
+                (not clean_sub_id or sid == clean_sub_id)
+                and (not clean_holder or str(rec.get("holder") or "") == clean_holder)
+                and (not clean_card or str(rec.get("card_id") or "") == clean_card)
+                and (not clean_branch or str(rec.get("branch") or "") == clean_branch)
+            )
+            if ttl_expired or (selector_match and norm_remove_keys is None):
+                subs.pop(sid, None)
+                removed_ids.append(sid)
+                changed = True
+            elif selector_match and norm_remove_keys is not None:
+                rem_keys = sorted(set(rec.get("imported_keys") or ()) - norm_remove_keys)
+                if not rem_keys:
+                    subs.pop(sid, None)
+                    removed_ids.append(sid)
+                    changed = True
+                elif rem_keys != list(rec.get("imported_keys") or ()):
+                    new_rec = dict(rec)
+                    new_rec["imported_keys"] = rem_keys
+                    shas_map = dict(new_rec.get("contract_shas") or {})
+                    for rk in norm_remove_keys:
+                        shas_map.pop(rk, None)
+                    new_rec["contract_shas"] = shas_map
+                    new_rec["updated_at"] = _utc_now_iso()
+                    subs[sid] = new_rec
+                    updated_ids.append(sid)
+                    changed = True
+        if changed:
+            doc["subscriptions"] = subs
+            _save_scope_subscriptions_unlocked(root, norm_sub_scope, doc)
+
+    return {
+        "ok": True,
+        "scope_id": norm_sub_scope,
+        "removed_count": len(removed_ids),
+        "removed_subscription_ids": removed_ids,
+        "updated_subscription_ids": updated_ids,
+    }
+
+
+def _get_cached_scope_subscription_trie_unlocked(
+    root: Path,
+    norm_scope: str,
+) -> cns_path_trie.PathRadixTrie:
+    """Stat-cached per-scope subscription ``PathRadixTrie`` keyed by ``(mtime_ns, size)``."""
+    sub_path = _subscriptions_path(root, norm_scope)
+    cache_key = (str(root.resolve()), norm_scope)
+    try:
+        st = sub_path.stat() if sub_path.is_file() and not sub_path.is_symlink() else None
+    except OSError:
+        st = None
+    sig = (int(st.st_mtime_ns), int(st.st_size)) if st is not None else (0, 0)
+    cached = _SCOPE_SUB_TRIE_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+
+    doc = _load_scope_subscriptions_unlocked(root, norm_scope)
+    trie = cns_path_trie.PathRadixTrie()
+    for sub_id, rec in sorted((doc.get("subscriptions") or {}).items()):
+        if not isinstance(rec, Mapping):
+            continue
+        holder = str(rec.get("holder") or "").strip()
+        if not holder:
+            continue
+        for key in rec.get("imported_keys") or ():
+            trie.insert(
+                str(key),
+                owner=holder,
+                meta={
+                    "subscription_id": sub_id,
+                    "holder": holder,
+                    "card_id": str(rec.get("card_id") or ""),
+                    "branch": str(rec.get("branch") or ""),
+                    "scope_id": norm_scope,
+                },
+            )
+    _SCOPE_SUB_TRIE_CACHE[cache_key] = (sig, trie)
+    return trie
+
+
+def _load_notify_deltas_incremental_unlocked(
+    root: Path,
+    emit_sc: str,
+    *,
+    since_seq: int = 0,
+) -> list[dict[str, Any]]:
+    """Stat- and byte-offset-cached incremental reader for ``notify_deltas.jsonl`` (0 raw IO)."""
+    path = _notify_deltas_path(root, emit_sc)
+    cache_key = str(path)
+    try:
+        st = path.stat() if path.is_file() and not path.is_symlink() else None
+    except OSError:
+        st = None
+    if st is None:
+        _NOTIFY_DELTAS_TAIL_CACHE.pop(cache_key, None)
+        return []
+    cur_mtime, cur_size = int(st.st_mtime_ns), int(st.st_size)
+    cached = _NOTIFY_DELTAS_TAIL_CACHE.get(cache_key)
+    if cached is not None and cached[0] == cur_mtime and cached[1] == cur_size:
+        all_recs = cached[2]
+    elif cached is not None and cur_size > cached[1]:
+        prev_size = cached[1]
+        all_recs = list(cached[2])
+        raw_text = cns_board._spi_read_text(root, path) or ""
+        raw_bytes = raw_text.encode("utf-8")
+        tail_bytes = raw_bytes[prev_size:] if len(raw_bytes) >= prev_size else raw_bytes
+        if len(raw_bytes) < prev_size:
+            all_recs = []
+        for line in tail_bytes.decode("utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    all_recs.append(obj)
+            except json.JSONDecodeError:
+                continue
+        _NOTIFY_DELTAS_TAIL_CACHE[cache_key] = (cur_mtime, len(raw_bytes), all_recs)
+    else:
+        all_recs = [dict(r) for r in _load_jsonl_records(root, path)]
+        _NOTIFY_DELTAS_TAIL_CACHE[cache_key] = (cur_mtime, cur_size, all_recs)
+    if since_seq <= 0:
+        return all_recs
+    return [r for r in all_recs if int(r.get("seq") or 0) > since_seq]
 
 
 def register_reverse_dependency(
@@ -4150,27 +4604,7 @@ def build_scope_reverse_dependency_trie(
         raise CortexPermissionError(
             f"Viewer {eff_viewer.viewer_id!r} lacks clearance to read subscription trie for {norm_scope!r}"
         )
-    doc = _load_scope_subscriptions_unlocked(root, norm_scope)
-    trie = cns_path_trie.PathRadixTrie()
-    for sub_id, rec in sorted((doc.get("subscriptions") or {}).items()):
-        if not isinstance(rec, Mapping):
-            continue
-        holder = str(rec.get("holder") or "")
-        if not holder:
-            continue
-        for key in rec.get("imported_keys") or ():
-            trie.insert(
-                str(key),
-                owner=holder,
-                meta={
-                    "subscription_id": sub_id,
-                    "holder": holder,
-                    "card_id": str(rec.get("card_id") or ""),
-                    "branch": str(rec.get("branch") or ""),
-                    "scope_id": norm_scope,
-                },
-            )
-    return trie
+    return _get_cached_scope_subscription_trie_unlocked(root, norm_scope)
 
 
 def list_scope_reverse_dependencies(
@@ -4310,7 +4744,7 @@ def build_scoped_notify_delta(
     return delta
 
 
-def _next_notify_seq_unlocked(root: Path, scope_id: str) -> int:
+def _next_notify_seq_unlocked(root: Path, scope_id: str, *, activity_ts: int | None = None) -> int:
     norm_scope = _normalize_scope(scope_id)
     meta_path = _state_meta_path(root, norm_scope)
     meta = _load_json_dict(root, meta_path, {})
@@ -4326,6 +4760,8 @@ def _next_notify_seq_unlocked(root: Path, scope_id: str) -> int:
         nseq = existing_max + 1
     meta["next_notify_seq"] = nseq + 1
     meta["updated_at"] = _utc_now_iso()
+    eff_act = int(activity_ts) if activity_ts is not None else _now_epoch()
+    meta["last_activity_epoch"] = max(int(meta.get("last_activity_epoch") or 0), eff_act)
     write_kw: dict[str, Any] = {"scope_id": norm_scope, "indent": None}
     if norm_scope != cns_storage.SCOPE_PUBLIC:
         write_kw["mode"] = 0o600
@@ -4347,7 +4783,7 @@ def _append_scoped_notify_unlocked(
     max_bytes: int = MAX_SCOPED_NOTIFY_BYTES,
 ) -> dict[str, Any]:
     norm_scope = _normalize_scope(scope_id)
-    nseq = _next_notify_seq_unlocked(root, norm_scope)
+    nseq = _next_notify_seq_unlocked(root, norm_scope, activity_ts=ts)
     delta = build_scoped_notify_delta(
         ev,
         key,
@@ -4514,20 +4950,12 @@ def poll_scoped_notifications(
     now_ep = max(0, cur_ms // 1000)
 
     deliveries: list[dict[str, Any]] = []
+    key_deliveries: list[dict[str, Any]] = []
     with cns_board._flock_path(_cortex_lock_path(root)):
-        # Build subscriber scope trie: explicit reverse-dependency subscriptions + active semantic leases.
-        sub_doc = _load_scope_subscriptions_unlocked(root, norm_sub_scope)
-        trie = cns_path_trie.PathRadixTrie()
-        for sub_id, rec in sorted((sub_doc.get("subscriptions") or {}).items()):
-            if not isinstance(rec, Mapping):
-                continue
-            holder = str(rec.get("holder") or "").strip()
-            if not holder:
-                continue
-            for key in rec.get("imported_keys") or ():
-                trie.insert(str(key), owner=holder, meta={"holder": holder, "subscription_id": sub_id})
-
+        # Reuse stat-cached subscriber scope trie + overlay active semantic leases if any exist.
+        sub_trie = _get_cached_scope_subscription_trie_unlocked(root, norm_sub_scope)
         leases_doc = _load_leases_doc_unlocked(root)
+        active_scope_leases: list[tuple[str, dict[str, Any]]] = []
         for _lkey, lrec in sorted((leases_doc.get("leases") or {}).items()):
             if not isinstance(lrec, Mapping) or str(lrec.get("status") or "") != "active":
                 continue
@@ -4537,14 +4965,30 @@ def poll_scoped_notifications(
             l_sc = _normalize_scope(lrec.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
             if l_sc != norm_sub_scope:
                 continue
-            holder = str(lrec.get("holder") or "").strip()
-            if not holder:
-                continue
-            trie.insert(str(lrec["lease_key"]), owner=holder, meta={"holder": holder})
-            if lrec.get("parent_target_key"):
-                trie.insert(str(lrec["parent_target_key"]), owner=holder, meta={"holder": holder})
+            holder_val = str(lrec.get("holder") or "").strip()
+            if holder_val:
+                active_scope_leases.append((holder_val, lrec))
+
+        if not active_scope_leases:
+            trie = sub_trie
+        else:
+            sub_doc = _load_scope_subscriptions_unlocked(root, norm_sub_scope)
+            trie = cns_path_trie.PathRadixTrie()
+            for sub_id, rec in sorted((sub_doc.get("subscriptions") or {}).items()):
+                if not isinstance(rec, Mapping):
+                    continue
+                holder_val = str(rec.get("holder") or "").strip()
+                if not holder_val:
+                    continue
+                for key in rec.get("imported_keys") or ():
+                    trie.insert(str(key), owner=holder_val, meta={"holder": holder_val, "subscription_id": sub_id})
+            for holder_val, lrec in active_scope_leases:
+                trie.insert(str(lrec["lease_key"]), owner=holder_val, meta={"holder": holder_val})
+                if lrec.get("parent_target_key"):
+                    trie.insert(str(lrec["parent_target_key"]), owner=holder_val, meta={"holder": holder_val})
 
         cursor_path = _notify_cursor_path(root, norm_sub_scope)
+        cursor_exists = cursor_path.is_file() and not cursor_path.is_symlink()
         cursor_doc = _load_json_dict(
             root,
             cursor_path,
@@ -4556,19 +5000,22 @@ def poll_scoped_notifications(
                 "buffered_by_holder": {},
             },
         )
-        cursors_map: dict[str, int] = {
+        orig_cursors_map: dict[str, int] = {
             str(k): int(v or 0)
             for k, v in (cursor_doc.get("cursors_by_emitter_hash") or {}).items()
         }
-        last_ms_map: dict[str, int] = {
+        orig_last_ms_map: dict[str, int] = {
             str(k): int(v)
             for k, v in (cursor_doc.get("last_notified_ms_by_holder") or {}).items()
         }
-        buffered_map: dict[str, list[dict[str, Any]]] = {
+        orig_buffered_map: dict[str, list[dict[str, Any]]] = {
             str(k): [dict(x) for x in v if isinstance(x, Mapping)]
             for k, v in (cursor_doc.get("buffered_by_holder") or {}).items()
             if isinstance(v, list)
         }
+        cursors_map = dict(orig_cursors_map)
+        last_ms_map = dict(orig_last_ms_map)
+        buffered_map = {k: list(v) for k, v in orig_buffered_map.items()}
 
         emitter_scopes = [
             sc
@@ -4580,7 +5027,7 @@ def poll_scoped_notifications(
             emit_hash = _scope_hash(emit_sc)
             last_seq = cursors_map.get(emit_hash, 0)
             max_seen = last_seq
-            for rec in _load_jsonl_records(root, _notify_deltas_path(root, emit_sc)):
+            for rec in _load_notify_deltas_incremental_unlocked(root, emit_sc, since_seq=last_seq):
                 rseq = int(rec.get("seq") or 0)
                 if rseq <= last_seq:
                     continue
@@ -4601,9 +5048,11 @@ def poll_scoped_notifications(
                 )
                 for h in matched_holders:
                     buffered_map.setdefault(h, []).append(dict(rec))
-            cursors_map[emit_hash] = max_seen
+            if max_seen > last_seq:
+                cursors_map[emit_hash] = max_seen
 
-        # Flush per-holder buffers whose 500ms debounce window is open.
+        # Flush per-holder buffers whose debounce window is open, coalescing strictly per (holder, key)
+        # so old_sha8 and new_sha8 are NEVER mixed across distinct keys!
         for holder in sorted(list(buffered_map.keys())):
             pending = buffered_map.get(holder) or []
             if not pending:
@@ -4611,30 +5060,58 @@ def poll_scoped_notifications(
                 continue
             prev_ms = last_ms_map.get(holder)
             if prev_ms is not None and eff_debounce_ms > 0 and (cur_ms - prev_ms) < eff_debounce_ms:
-                # Hold in per-holder buffer until the 500ms cooldown elapses.
+                # Hold in per-holder buffer until the debounce cooldown elapses.
                 continue
 
-            latest = pending[-1]
-            max_rank = max(int(d.get("rank") or 0) for d in pending)
-            max_epoch = max(int(d.get("epoch") or 0) for d in pending)
-            wire_delta = build_scoped_notify_delta(
-                str(latest.get("ev") or "CONTRACT_CHANGED"),
-                str(latest.get("key") or "path:unknown"),
-                old_sha=str(pending[0].get("old_sha8") or ""),
-                new_sha=str(latest.get("new_sha8") or ""),
-                rank=max_rank,
-                epoch=max_epoch,
-                ts=int(latest.get("ts") or now_ep),
-                max_bytes=eff_max_bytes,
-            )
-            wire_bytes = validate_scoped_notify_delta(wire_delta, max_bytes=eff_max_bytes)
+            by_key_pending: dict[str, list[dict[str, Any]]] = {}
+            for d_item in pending:
+                k_raw = str(d_item.get("key") or "path:unknown").strip() or "path:unknown"
+                by_key_pending.setdefault(k_raw, []).append(d_item)
+
+            per_key_wires: list[dict[str, Any]] = []
+            per_key_wire_map: dict[str, dict[str, Any]] = {}
+            max_wire_len = 0
+            for k_name, k_deltas in by_key_pending.items():
+                k_first = k_deltas[0]
+                k_latest = k_deltas[-1]
+                k_rank = max(int(d.get("rank") or 0) for d in k_deltas)
+                k_epoch = max(int(d.get("epoch") or 0) for d in k_deltas)
+                kwire = build_scoped_notify_delta(
+                    str(k_latest.get("ev") or "CONTRACT_CHANGED"),
+                    k_name,
+                    old_sha=str(k_first.get("old_sha8") or ""),
+                    new_sha=str(k_latest.get("new_sha8") or ""),
+                    rank=k_rank,
+                    epoch=k_epoch,
+                    ts=int(k_latest.get("ts") or now_ep),
+                    max_bytes=eff_max_bytes,
+                )
+                kwire_bytes = validate_scoped_notify_delta(kwire, max_bytes=eff_max_bytes)
+                max_wire_len = max(max_wire_len, len(kwire_bytes))
+                per_key_wires.append(kwire)
+                per_key_wire_map[kwire["key"]] = kwire
+                key_deliveries.append(
+                    {
+                        "holder": holder,
+                        "key": kwire["key"],
+                        "scope_id": norm_sub_scope,
+                        "coalesced_count": len(k_deltas),
+                        "wire_delta": kwire,
+                        "wire_bytes": len(kwire_bytes),
+                        "delivered_at_ms": cur_ms,
+                    }
+                )
+
+            primary_wire = per_key_wires[-1]
             delivery_rec = {
                 "holder": holder,
                 "scope_id": norm_sub_scope,
                 "coalesced_count": len(pending),
-                "keys": list(dict.fromkeys(str(d.get("key") or "") for d in pending)),
-                "wire_delta": wire_delta,
-                "wire_bytes": len(wire_bytes),
+                "keys": list(by_key_pending.keys()),
+                "wire_delta": primary_wire,
+                "wire_deltas": per_key_wires,
+                "wire_deltas_by_key": per_key_wire_map,
+                "wire_bytes": max_wire_len,
                 "delivered_at_ms": cur_ms,
             }
             cns_board._spi_append_jsonl(
@@ -4647,21 +5124,36 @@ def poll_scoped_notifications(
             last_ms_map[holder] = cur_ms
             buffered_map.pop(holder, None)
 
-        cursor_doc["cursors_by_emitter_hash"] = cursors_map
-        cursor_doc["last_notified_ms_by_holder"] = last_ms_map
-        cursor_doc["buffered_by_holder"] = buffered_map
-        cursor_doc["updated_at"] = _utc_now_iso()
-        write_kw: dict[str, Any] = {"scope_id": norm_sub_scope, "indent": 2}
-        if norm_sub_scope != cns_storage.SCOPE_PUBLIC:
-            write_kw["mode"] = 0o600
-        cns_board._spi_write_json(root, cursor_path, cursor_doc, **write_kw)
+        # Prune stale last_notified_ms_by_holder entries older than 2 * debounce_ms when unbuffered.
+        if eff_debounce_ms > 0:
+            prune_cutoff = cur_ms - (2 * eff_debounce_ms)
+            for h_key in list(last_ms_map.keys()):
+                if h_key not in buffered_map and last_ms_map[h_key] < prune_cutoff:
+                    last_ms_map.pop(h_key, None)
+
+        cursor_changed = (
+            cursors_map != orig_cursors_map
+            or last_ms_map != orig_last_ms_map
+            or buffered_map != orig_buffered_map
+        )
+        if cursor_changed or (not cursor_exists and (cursors_map or last_ms_map or buffered_map)):
+            cursor_doc["cursors_by_emitter_hash"] = cursors_map
+            cursor_doc["last_notified_ms_by_holder"] = last_ms_map
+            cursor_doc["buffered_by_holder"] = buffered_map
+            cursor_doc["updated_at"] = _utc_now_iso()
+            write_kw: dict[str, Any] = {"scope_id": norm_sub_scope, "indent": 2}
+            if norm_sub_scope != cns_storage.SCOPE_PUBLIC:
+                write_kw["mode"] = 0o600
+            cns_board._spi_write_json(root, cursor_path, cursor_doc, **write_kw)
 
     return {
         "ok": True,
         "subscriber_scope_id": norm_sub_scope,
         "debounce_ms": eff_debounce_ms,
         "delivered_count": len(deliveries),
+        "delivered_key_count": len(key_deliveries),
         "deliveries": deliveries,
+        "key_deliveries": key_deliveries,
         "buffered_holders": sorted(buffered_map.keys()),
     }
 
@@ -4941,21 +5433,16 @@ def query_cold_scopes(
         if not eff_viewer.can_see(sc):
             continue
         active_cnt = active_by_scope.get(sc, 0)
-        latest_ts = 0
-        for rec in _load_jsonl_records(root, _notify_deltas_path(root, sc)):
-            latest_ts = max(latest_ts, int(rec.get("ts") or 0))
-        for rec in _load_jsonl_records(root, _facts_path(root, sc)):
-            raw_iso = str(rec.get("created_at") or "").strip()
-            if raw_iso.endswith("Z"):
-                raw_iso = raw_iso[:-1] + "+00:00"
-            if raw_iso:
-                try:
-                    dt = datetime.fromisoformat(raw_iso)
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    latest_ts = max(latest_ts, int(dt.timestamp()))
-                except ValueError:
-                    pass
+        meta_doc = _load_json_dict(root, _state_meta_path(root, sc), {})
+        latest_ts = max(
+            int(meta_doc.get("last_activity_epoch") or 0),
+            _parse_iso_epoch_safe(meta_doc.get("updated_at")),
+        )
+        if latest_ts == 0:
+            for rec in _load_notify_deltas_incremental_unlocked(root, sc):
+                latest_ts = max(latest_ts, int(rec.get("ts") or 0))
+            for rec in _load_jsonl_records(root, _facts_path(root, sc)):
+                latest_ts = max(latest_ts, _parse_iso_epoch_safe(rec.get("created_at")))
         is_cold = (active_cnt == 0) and (latest_ts == 0 or (cur_ep - latest_ts) >= eff_idle)
         info = {
             "scope_id": sc,
@@ -4999,13 +5486,18 @@ def cortex_query(
     """Unified pull dispatcher for ``cns cortex query {changed-since,who-owns,cold-scopes}``."""
     clean_mode = str(mode or "").strip().lower().replace("_", "-")
     if clean_mode == "changed-since":
+        eff_keys: Sequence[str] | None = (
+            [str(target_key).strip()]
+            if (not keys and str(target_key or "").strip())
+            else keys
+        )
         return query_changed_since(
             repo_root,
             since_seq=since_seq,
             since_notify_seq=since_notify_seq,
             since_ts=since_ts,
             scope_id=scope_id,
-            keys=keys,
+            keys=eff_keys,
             viewer=viewer,
             limit=limit,
         )

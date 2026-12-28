@@ -69,14 +69,17 @@ SUPPORTED_ACP_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-03-26", "2024-11-05")
 DEFAULT_ACP_PROTOCOL_VERSION: str = "2025-03-26"
 
 VALID_ACP_MODES: tuple[str, ...] = cns_mcp.VALID_MCP_PROFILES
+_ACP_PRIVATE_OPT_IN_MODES: frozenset[str] = frozenset(
+    {"owner_readonly", "primitives", "core", "cos", "full"}
+)
 ACP_MODE_RANKS: dict[str, int] = {
     "inbox_only": 0,
     "readonly": 0,
     "cloud_worker": 0,
     "primitives": 1,
     "owner_readonly": 1,
-    "cos": 2,
-    "core": 3,
+    "core": 2,
+    "cos": 3,
     "full": 4,
 }
 
@@ -147,21 +150,58 @@ def _validate_mode(mode: Any, *, field_name: str = "mode") -> str:
     return mode
 
 
+def _mode_allows_resources(mode: str) -> bool:
+    return mode in VALID_ACP_MODES and mode != "inbox_only"
+
+
+def _mode_allows_private_opt_in(mode: str) -> bool:
+    return mode in _ACP_PRIVATE_OPT_IN_MODES
+
+
+def _builtin_permitted_tool_names(mode: str) -> frozenset[str]:
+    """Return exact built-in MCP tool names permitted under ``mode``."""
+    _validate_mode(mode, field_name="mode")
+    allowed: set[str] = set()
+    for name, spec in cns_mcp.TOOL_REGISTRY.items():
+        if cns_mcp.evaluate_mcp_tool_gate(mode, spec.tier) != "allow":
+            continue
+        if mode == "primitives" and name not in cns_mcp.PRIMITIVES_PROFILE_TOOLS:
+            continue
+        if mode == "core" and name not in cns_mcp.CORE_PROFILE_TOOLS:
+            continue
+        if mode == "cloud_worker" and name not in cns_mcp.CLOUD_WORKER_PROFILE_TOOLS:
+            continue
+        allowed.add(name)
+    return frozenset(allowed)
+
+
+def acp_mode_leq(requested_mode: str, server_mode: str) -> bool:
+    """Subset-monotonic profile order: tools, resources, and privacy ceiling never escalate.
+
+    Mirrors ``cns_mcp_http.profile_leq`` privacy/profile boundaries while allowing safe
+    read-only/intake narrowing (e.g. ``full/cos/owner_readonly -> readonly``,
+    ``full/cos/core -> inbox_only``, ``full/cos -> cloud_worker``, ``full -> primitives/core/cos``)
+    strictly when ``perm_tools(req) <= perm_tools(server)``, ``resources(req) <= resources(server)``,
+    and ``allows_private_opt_in(req) <= allows_private_opt_in(server)``.
+    """
+    if requested_mode not in VALID_ACP_MODES or server_mode not in VALID_ACP_MODES:
+        return False
+    if requested_mode == server_mode:
+        return True
+    if not (_builtin_permitted_tool_names(requested_mode) <= _builtin_permitted_tool_names(server_mode)):
+        return False
+    if _mode_allows_resources(requested_mode) and not _mode_allows_resources(server_mode):
+        return False
+    if _mode_allows_private_opt_in(requested_mode) and not _mode_allows_private_opt_in(server_mode):
+        return False
+    return True
+
+
 def _clamp_session_mode(server_mode: str, requested_mode: str) -> str:
     """Clamp requested mode monotonically so a session can never exceed server_mode."""
-    if server_mode == "inbox_only":
-        return "inbox_only"
-    if requested_mode == "inbox_only":
-        return "inbox_only"
-    if server_mode == "primitives":
-        return "primitives"
-    if requested_mode == "primitives":
-        return "primitives" if server_mode == "full" else server_mode
-    if server_mode == "core" and requested_mode not in ("inbox_only", "readonly", "owner_readonly", "core"):
-        return "core"
-    if ACP_MODE_RANKS[requested_mode] <= ACP_MODE_RANKS[server_mode]:
-        return requested_mode
-    return server_mode
+    _validate_mode(server_mode, field_name="server_mode")
+    _validate_mode(requested_mode, field_name="requested_mode")
+    return requested_mode if acp_mode_leq(requested_mode, server_mode) else server_mode
 
 
 def _compute_effective_exclude_private(
@@ -174,12 +214,12 @@ def _compute_effective_exclude_private(
 ) -> tuple[bool, str]:
     """Compute effective ``exclude_private`` strictly via ``cns_mcp.evaluate_mcp_resource_gate``.
 
-    Cannot weaken ``server_exclude_private=True`` and cannot opt in under ``readonly`` or
-    ``multi_user`` modes.
+    Cannot weaken ``server_exclude_private=True`` and cannot opt in under ``readonly``,
+    ``inbox_only``, ``cloud_worker``, or ``multi_user`` modes.
     """
     combined_req = bool(server_exclude_private) or bool(requested_exclude_private)
     verdict = cns_mcp.evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(mode in ("owner_readonly", "primitives", "core", "cos", "full")),
+        profile_allows_private_opt_in=_mode_allows_private_opt_in(mode),
         is_multi_user=bool(is_multi_user),
         is_private_stream=bool(is_private_stream),
         exclude_private_requested=combined_req,
@@ -982,7 +1022,7 @@ class AcpServer:
         }
 
     def _handle_eos_tools_list(self, params: dict[str, Any]) -> dict[str, Any]:
-        sess, eff_mode, base_exclude, _mcp_srv = self._resolve_context(params, session_required=False)
+        sess, eff_mode, base_exclude, mcp_srv = self._resolve_context(params, session_required=False)
         if sess is not None and sess.is_cancelled():
             return {
                 "tools": [],
@@ -992,24 +1032,16 @@ class AcpServer:
                 "effect_class": "read",
             }
 
+        eff_registry = mcp_srv._effective_tool_registry()
         tools_out: list[dict[str, Any]] = []
-        for spec in cns_mcp.TOOL_REGISTRY.values():
-            decision = cns_mcp.evaluate_mcp_tool_gate(eff_mode, spec.tier)
-            if decision == "allow":
-                tools_out.append(
-                    {
-                        "name": spec.name,
-                        "description": spec.description,
-                        "inputSchema": spec.input_schema,
-                        "tier": spec.tier,
-                        "effect_class": spec.effect_class,
-                        "annotations": {
-                            "effect_class": spec.effect_class,
-                            "readOnlyHint": spec.effect_class == "read",
-                            "destructiveHint": spec.effect_class == "irreversible",
-                        },
-                    }
-                )
+        for item in mcp_srv._permitted_tools():
+            tname = str(item.get("name") or "")
+            spec = eff_registry.get(tname)
+            entry = dict(item)
+            if spec is not None:
+                entry.setdefault("tier", spec.tier)
+                entry.setdefault("effect_class", spec.effect_class)
+            tools_out.append(entry)
         return {
             "tools": tools_out,
             "mode": eff_mode,
@@ -1046,15 +1078,16 @@ class AcpServer:
                 },
             )
 
-        spec = cns_mcp.TOOL_REGISTRY.get(clean_name)
+        eff_registry = mcp_srv._effective_tool_registry()
+        spec = eff_registry.get(clean_name)
         if spec is None:
             raise _AcpJsonRpcError(
                 ACP_ERROR_INVALID_PARAMS,
                 f"Unknown EOS tool: {clean_name!r}",
             )
 
-        decision = cns_mcp.evaluate_mcp_tool_gate(eff_mode, spec.tier)
-        if decision != "allow":
+        permitted, decision = mcp_srv._is_tool_permitted(spec)
+        if not permitted:
             raise _AcpJsonRpcError(
                 ACP_ERROR_POLICY_REFUSAL,
                 f"Policy refusal: tool {clean_name!r} (tier={spec.tier}) is not permitted under mode {eff_mode!r} ({decision})",
@@ -1276,29 +1309,63 @@ class AcpServer:
 
         try:
             if action == "status":
-                ov_args: dict[str, Any] = {"exclude_private": eff_exclude}
-                if isinstance(action_params.get("epic"), str) and action_params["epic"].strip():
-                    ov_args["epic"] = action_params["epic"].strip()
-                ov_res = self._call_tool_core(
-                    sess=sess,
-                    eff_mode=sess.mode,
-                    base_exclude=eff_exclude,
-                    mcp_srv=sess.mcp_server,
-                    tool_name="cns_overview",
-                    arguments=ov_args,
-                )
+                eff_reg = sess.mcp_server._effective_tool_registry()
+                ov_spec = eff_reg.get("cns_overview")
+                use_overview = ov_spec is not None and sess.mcp_server._is_tool_permitted(ov_spec)[0]
+                if use_overview:
+                    ov_args: dict[str, Any] = {"exclude_private": eff_exclude}
+                    if isinstance(action_params.get("epic"), str) and action_params["epic"].strip():
+                        ov_args["epic"] = action_params["epic"].strip()
+                    ov_res = self._call_tool_core(
+                        sess=sess,
+                        eff_mode=sess.mode,
+                        base_exclude=eff_exclude,
+                        mcp_srv=sess.mcp_server,
+                        tool_name="cns_overview",
+                        arguments=ov_args,
+                    )
+                else:
+                    fr_args: dict[str, Any] = {"exclude_private": eff_exclude}
+                    if isinstance(action_params.get("lens_id"), str) and action_params["lens_id"].strip():
+                        fr_args["lens_id"] = action_params["lens_id"].strip()
+                    ov_res = self._call_tool_core(
+                        sess=sess,
+                        eff_mode=sess.mode,
+                        base_exclude=eff_exclude,
+                        mcp_srv=sess.mcp_server,
+                        tool_name="cns_frontier_status",
+                        arguments=fr_args,
+                    )
                 if ov_res.get("outcome_state") == "cancelled":
                     return self._cancelled_response(session_id=sess.session_id, action=action)
-                tr_res = self._call_tool_core(
-                    sess=sess,
-                    eff_mode=sess.mode,
-                    base_exclude=eff_exclude,
-                    mcp_srv=sess.mcp_server,
-                    tool_name="cns_trust_status",
-                    arguments={},
-                )
-                if tr_res.get("outcome_state") == "cancelled":
-                    return self._cancelled_response(session_id=sess.session_id, action=action)
+
+                trust_data: Any = None
+                tr_spec = eff_reg.get("cns_trust_status")
+                vr_spec = eff_reg.get("cns_verify_repo")
+                if tr_spec is not None and sess.mcp_server._is_tool_permitted(tr_spec)[0]:
+                    tr_res = self._call_tool_core(
+                        sess=sess,
+                        eff_mode=sess.mode,
+                        base_exclude=eff_exclude,
+                        mcp_srv=sess.mcp_server,
+                        tool_name="cns_trust_status",
+                        arguments={},
+                    )
+                    if tr_res.get("outcome_state") == "cancelled":
+                        return self._cancelled_response(session_id=sess.session_id, action=action)
+                    trust_data = tr_res.get("data")
+                elif vr_spec is not None and sess.mcp_server._is_tool_permitted(vr_spec)[0]:
+                    vr_res = self._call_tool_core(
+                        sess=sess,
+                        eff_mode=sess.mode,
+                        base_exclude=eff_exclude,
+                        mcp_srv=sess.mcp_server,
+                        tool_name="cns_verify_repo",
+                        arguments={},
+                    )
+                    if vr_res.get("outcome_state") == "cancelled":
+                        return self._cancelled_response(session_id=sess.session_id, action=action)
+                    trust_data = vr_res.get("data")
                 meth_recs: list[dict[str, Any]] = []
                 ctrl_route: dict[str, Any] | None = None
                 try:
@@ -1331,7 +1398,8 @@ class AcpServer:
                     ctrl_route = None
                 payload = {
                     "overview": ov_res.get("data"),
-                    "trust": tr_res.get("data"),
+                    "frontier": ov_res.get("data") if not use_overview else None,
+                    "trust": trust_data,
                     "mode": sess.mode,
                     "exclude_private": eff_exclude,
                     "methodology_recommendations": meth_recs[:3],
@@ -1339,19 +1407,36 @@ class AcpServer:
                     "outcome_state": "done",
                 }
             elif action == "overview":
-                ov_args = {"exclude_private": eff_exclude}
-                if isinstance(action_params.get("epic"), str) and action_params["epic"].strip():
-                    ov_args["epic"] = action_params["epic"].strip()
-                if isinstance(action_params.get("lite"), bool):
-                    ov_args["lite"] = action_params["lite"]
-                tool_res = self._call_tool_core(
-                    sess=sess,
-                    eff_mode=sess.mode,
-                    base_exclude=eff_exclude,
-                    mcp_srv=sess.mcp_server,
-                    tool_name="cns_overview",
-                    arguments=ov_args,
-                )
+                eff_reg = sess.mcp_server._effective_tool_registry()
+                ov_spec = eff_reg.get("cns_overview")
+                if ov_spec is not None and sess.mcp_server._is_tool_permitted(ov_spec)[0]:
+                    ov_args = {"exclude_private": eff_exclude}
+                    if isinstance(action_params.get("epic"), str) and action_params["epic"].strip():
+                        ov_args["epic"] = action_params["epic"].strip()
+                    if isinstance(action_params.get("lite"), bool):
+                        ov_args["lite"] = action_params["lite"]
+                    tool_res = self._call_tool_core(
+                        sess=sess,
+                        eff_mode=sess.mode,
+                        base_exclude=eff_exclude,
+                        mcp_srv=sess.mcp_server,
+                        tool_name="cns_overview",
+                        arguments=ov_args,
+                    )
+                else:
+                    fr_args = {"exclude_private": eff_exclude}
+                    if isinstance(action_params.get("lens_id"), str) and action_params["lens_id"].strip():
+                        fr_args["lens_id"] = action_params["lens_id"].strip()
+                    if isinstance(action_params.get("gaps_only"), bool):
+                        fr_args["gaps_only"] = action_params["gaps_only"]
+                    tool_res = self._call_tool_core(
+                        sess=sess,
+                        eff_mode=sess.mode,
+                        base_exclude=eff_exclude,
+                        mcp_srv=sess.mcp_server,
+                        tool_name="cns_frontier_status",
+                        arguments=fr_args,
+                    )
                 if tool_res.get("outcome_state") == "cancelled":
                     return self._cancelled_response(session_id=sess.session_id, action=action)
                 payload = tool_res.get("data")
@@ -1606,13 +1691,13 @@ class AcpServer:
                 result = self._handle_session_prompt(params)
             elif method == "session/cancel":
                 result = self._handle_session_cancel(params)
-            elif method == "eos/resources/list":
+            elif method in ("cns/resources/list", "eos/resources/list"):
                 result = self._handle_eos_resources_list(params)
-            elif method == "eos/resources/read":
+            elif method in ("cns/resources/read", "eos/resources/read"):
                 result = self._handle_eos_resources_read(params)
-            elif method == "eos/tools/list":
+            elif method in ("cns/tools/list", "eos/tools/list"):
                 result = self._handle_eos_tools_list(params)
-            elif method == "eos/tools/call":
+            elif method in ("cns/tools/call", "eos/tools/call"):
                 result = self._handle_eos_tools_call(params)
             else:
                 raise _AcpJsonRpcError(
@@ -1930,8 +2015,10 @@ __all__ = [
     "VALID_ACP_OUTCOME_STATES",
     "VALID_ACP_PROMPT_ACTIONS",
     "VALID_ACP_STOP_REASONS",
+    "_clamp_session_mode",
     "_read_next_jsonrpc_message",
     "_write_json_line",
+    "acp_mode_leq",
     "format_content_length_frame",
     "serve_stdio",
 ]

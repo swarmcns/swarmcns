@@ -536,7 +536,7 @@ def test_primitives_http_and_acp_monotonic_clamping_never_widen_cos_or_core(tmp_
     assert "primitives" in cns_acp.VALID_ACP_MODES
     assert "primitives" in cns_acp.ACP_MODE_RANKS
     assert cns_acp._clamp_session_mode("primitives", "primitives") == "primitives"
-    assert cns_acp._clamp_session_mode("primitives", "inbox_only") == "inbox_only"
+    assert cns_acp._clamp_session_mode("primitives", "inbox_only") == "primitives"
     for broader in ("readonly", "owner_readonly", "cloud_worker", "core", "cos", "full"):
         assert cns_acp._clamp_session_mode("primitives", broader) == "primitives"
     assert cns_acp._clamp_session_mode("full", "primitives") == "primitives"

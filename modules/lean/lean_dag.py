@@ -1546,28 +1546,52 @@ def compute_antichain_levels(module_imports: dict[str, list[str]]) -> list[list[
     return [sorted(buckets[k]) for k in sorted(buckets)]
 
 
+_LEAN_BUILD_CONFIG_BASENAMES: frozenset[str] = frozenset(
+    {"lakefile.lean", "lakefile.toml", "lean-toolchain", "lake-manifest.json"}
+)
+
+
+def _is_lean_build_config_path(raw_tok: str) -> bool:
+    norm = _normalize_rel(raw_tok)
+    base = Path(norm).name.lower()
+    return base in _LEAN_BUILD_CONFIG_BASENAMES or base.startswith("lakefile.")
+
+
 def compute_forward_cone(
     dag_or_imports: LeanProjectDAG | dict[str, list[str]],
     changed_modules: Iterable[str],
 ) -> list[str]:
     """Compute incremental forward cone ``Reach+(G_mod, delta_F)`` of modules impacted by changes.
 
-    Accepts either a ``LeanProjectDAG`` (allowing module names or repo/lean-root relative
-    ``.lean`` paths in ``changed_modules``) or a raw ``module_imports`` dict.
+    Accepts either a ``LeanProjectDAG`` (allowing module names or absolute/repo/lean-root
+    relative ``.lean`` paths in ``changed_modules``) or a raw ``module_imports`` dict.
+    Falls back fail-safely to the full module set whenever ``lakefile.*`` / ``lean-toolchain``
+    / ``lake-manifest.json`` changes or when a ``.lean`` / module entry cannot be mapped.
     """
+    lean_root_res: Path | None = None
+    repo_root_res: Path | None = None
     if isinstance(dag_or_imports, LeanProjectDAG):
         module_imports = dag_or_imports.module_imports
         file_to_mod: dict[str, str] = {}
         lean_root = Path(dag_or_imports.lean_root)
         repo_root = Path(dag_or_imports.repo_root)
+        try:
+            lean_root_res = lean_root.expanduser().resolve()
+        except OSError:
+            lean_root_res = None
+        try:
+            repo_root_res = repo_root.expanduser().resolve()
+        except OSError:
+            repo_root_res = None
         for mod, rel_path in dag_or_imports.module_to_file.items():
             norm_rel = _normalize_rel(rel_path)
             file_to_mod[norm_rel] = mod
-            try:
-                lr_rel = (repo_root / norm_rel).resolve().relative_to(lean_root.resolve()).as_posix()
-                file_to_mod[_normalize_rel(lr_rel)] = mod
-            except (OSError, ValueError):
-                pass
+            if repo_root_res is not None and lean_root_res is not None:
+                try:
+                    lr_rel = (repo_root_res / norm_rel).resolve().relative_to(lean_root_res).as_posix()
+                    file_to_mod[_normalize_rel(lr_rel)] = mod
+                except (OSError, ValueError):
+                    pass
     else:
         module_imports = dag_or_imports
         file_to_mod = {}
@@ -1580,24 +1604,61 @@ def compute_forward_cone(
 
     visited: set[str] = set()
     q: deque[str] = deque()
+    saw_non_empty = False
     for raw in changed_modules:
         tok = str(raw or "").strip()
         if not tok:
             continue
+        saw_non_empty = True
+        if _is_lean_build_config_path(tok):
+            return sorted(module_imports.keys())
+
+        candidate_rels: list[str] = []
+        raw_path = Path(tok).expanduser()
+        if raw_path.is_absolute():
+            try:
+                abs_res = raw_path.resolve()
+            except OSError:
+                abs_res = raw_path
+            for base_res in (lean_root_res, repo_root_res):
+                if base_res is not None:
+                    try:
+                        rel_str = _normalize_rel(abs_res.relative_to(base_res).as_posix())
+                        if rel_str and rel_str not in candidate_rels:
+                            candidate_rels.append(rel_str)
+                    except ValueError:
+                        pass
+            if any(_is_lean_build_config_path(r) for r in candidate_rels):
+                return sorted(module_imports.keys())
+        else:
+            candidate_rels.append(_normalize_rel(tok))
+
         resolved: str | None = None
         if tok in module_imports:
             resolved = tok
         else:
-            norm_tok = _normalize_rel(tok)
-            if norm_tok in file_to_mod:
-                resolved = file_to_mod[norm_tok]
-            elif norm_tok.endswith(".lean"):
-                stem_mod = norm_tok[:-5].replace("/", ".")
-                if stem_mod in module_imports:
-                    resolved = stem_mod
-        if resolved and resolved not in visited:
+            for norm_tok in candidate_rels:
+                if norm_tok in file_to_mod:
+                    resolved = file_to_mod[norm_tok]
+                    break
+                if norm_tok.endswith(".lean"):
+                    stem_mod = norm_tok[:-5].replace("/", ".")
+                    if stem_mod in module_imports:
+                        resolved = stem_mod
+                        break
+
+        if resolved is None:
+            is_lean_input = tok.endswith(".lean") or bool(_QUAL_IDENT_RE.fullmatch(tok))
+            if is_lean_input:
+                return sorted(module_imports.keys())
+            continue
+
+        if resolved not in visited:
             visited.add(resolved)
             q.append(resolved)
+
+    if saw_non_empty and not visited:
+        return sorted(module_imports.keys())
 
     while q:
         cur = q.popleft()
@@ -1618,19 +1679,44 @@ def seed_cow_lake_cache(
     """Seed a target ``.lake/build`` directory via single-shot recursive CoW clone.
 
     Reuses ``cns_worktree._audit_cow_directory`` and ``cns_worktree._cow_copy_directory``
-    when available, refusing symlinks/escapes and never mutating an existing target.
+    when available, refusing symlinks/escapes before ``.resolve()`` and never mutating
+    an existing target.
     """
-    src = Path(src_lake_build).expanduser().resolve()
-    dst = Path(dst_lake_build).expanduser()
-    if dst.exists():
-        return {"ok": True, "seeded": False, "mode": "existing", "src": str(src), "dst": str(dst)}
+    raw_src = Path(src_lake_build).expanduser()
+    raw_dst = Path(dst_lake_build).expanduser()
+    if os.path.islink(str(raw_src)) or raw_src.is_symlink():
+        return {
+            "ok": False,
+            "seeded": False,
+            "mode": "audit_rejected",
+            "src": str(raw_src),
+            "dst": str(raw_dst),
+            "reason": f"Refusing symlinked warm .lake/build cache source: {raw_src}",
+        }
+    if (
+        os.path.islink(str(raw_dst))
+        or raw_dst.is_symlink()
+        or os.path.islink(str(raw_dst.parent))
+        or raw_dst.parent.is_symlink()
+    ):
+        return {
+            "ok": False,
+            "seeded": False,
+            "mode": "audit_rejected",
+            "src": str(raw_src),
+            "dst": str(raw_dst),
+            "reason": f"Refusing symlinked target .lake/build path: {raw_dst}",
+        }
+    if raw_dst.exists():
+        return {"ok": True, "seeded": False, "mode": "existing", "src": str(raw_src), "dst": str(raw_dst)}
+    src = raw_src.resolve()
     if not src.is_dir():
         return {
             "ok": False,
             "seeded": False,
             "mode": "missing_source",
             "src": str(src),
-            "dst": str(dst),
+            "dst": str(raw_dst),
             "reason": f"Warm .lake/build cache not found: {src}",
         }
 
@@ -1647,42 +1733,53 @@ def seed_cow_lake_cache(
                 "seeded": False,
                 "mode": "audit_rejected",
                 "src": str(src),
-                "dst": str(dst),
+                "dst": str(raw_dst),
                 "reason": "Warm .lake/build cache failed symlink/secret hygiene audit",
                 "skipped": list(audit.get("skipped") or []),
             }
-        mode, copied_ok = cns_worktree._cow_copy_directory(src, dst, allow_fallback=allow_fallback)
+        mode, copied_ok = cns_worktree._cow_copy_directory(src, raw_dst, allow_fallback=allow_fallback)
         return {
             "ok": bool(copied_ok),
             "seeded": bool(copied_ok),
             "mode": mode,
             "src": str(src),
-            "dst": str(dst),
+            "dst": str(raw_dst),
         }
 
-    # Minimal stdlib fallback when cns_worktree is unavailable
+    # Minimal stdlib fallback when cns_worktree is unavailable (zero shutil raw file IO)
     for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
         dp = Path(dirpath)
         if dp.is_symlink():
-            return {"ok": False, "seeded": False, "mode": "audit_rejected", "src": str(src), "dst": str(dst), "reason": "symlink in warm cache"}
+            return {"ok": False, "seeded": False, "mode": "audit_rejected", "src": str(src), "dst": str(raw_dst), "reason": "symlink in warm cache"}
         for name in [*dirnames, *filenames]:
             p = dp / name
             if p.is_symlink():
-                return {"ok": False, "seeded": False, "mode": "audit_rejected", "src": str(src), "dst": str(dst), "reason": f"symlink in warm cache: {p.name}"}
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["cp", "-cR", "--", str(src), str(dst)] if sys.platform == "darwin" else [
-        "cp", "-a", "--reflink=auto" if allow_fallback else "--reflink=always", "--", str(src), str(dst),
+                return {"ok": False, "seeded": False, "mode": "audit_rejected", "src": str(src), "dst": str(raw_dst), "reason": f"symlink in warm cache: {p.name}"}
+    raw_dst.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["cp", "-cR", "--", str(src), str(raw_dst)] if sys.platform == "darwin" else [
+        "cp", "-a", "--reflink=auto" if allow_fallback else "--reflink=always", "--", str(src), str(raw_dst),
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, shell=False, timeout=120.0)
         if proc.returncode == 0:
-            return {"ok": True, "seeded": True, "mode": "cow", "src": str(src), "dst": str(dst)}
+            return {"ok": True, "seeded": True, "mode": "cow", "src": str(src), "dst": str(raw_dst)}
     except (OSError, subprocess.SubprocessError):
         pass
     if allow_fallback:
-        shutil.copytree(src, dst, symlinks=False, dirs_exist_ok=True)
-        return {"ok": True, "seeded": True, "mode": "fallback", "src": str(src), "dst": str(dst)}
-    return {"ok": False, "seeded": False, "mode": "failed", "src": str(src), "dst": str(dst)}
+        try:
+            fb_proc = subprocess.run(
+                ["cp", "-R", "--", str(src), str(raw_dst)],
+                capture_output=True,
+                text=True,
+                check=False,
+                shell=False,
+                timeout=120.0,
+            )
+            if fb_proc.returncode == 0:
+                return {"ok": True, "seeded": True, "mode": "fallback", "src": str(src), "dst": str(raw_dst)}
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {"ok": False, "seeded": False, "mode": "failed", "src": str(src), "dst": str(raw_dst)}
 
 
 def verify_lean_dag_parallel(
@@ -1820,19 +1917,25 @@ def verify_lean_dag_parallel(
     skipped_levels: list[list[str]] = []
     build_ok = True
 
-    def _build_one(mod_name: str) -> dict[str, Any]:
-        if not _QUAL_IDENT_RE.fullmatch(mod_name):
-            return {
-                "module": mod_name,
-                "ok": False,
-                "returncode": -1,
-                "duration_ms": 0.0,
-                "output": f"Invalid Lean module identifier: {mod_name!r}",
+    def _build_wave_batched(wave_mods: Sequence[str]) -> tuple[bool, dict[str, dict[str, Any]], float]:
+        invalid_mods = [m for m in wave_mods if not _QUAL_IDENT_RE.fullmatch(m)]
+        if invalid_mods:
+            res_map = {
+                m: {
+                    "module": m,
+                    "ok": m not in invalid_mods,
+                    "returncode": -1 if m in invalid_mods else 0,
+                    "duration_ms": 0.0,
+                    "output": f"Invalid Lean module identifier: {m!r}" if m in invalid_mods else "",
+                }
+                for m in wave_mods
             }
+            return (False, res_map, 0.0)
+
         mt0 = time.monotonic()
         try:
             proc = subprocess.run(
-                [lake_bin, "build", mod_name],
+                [lake_bin, "build", *wave_mods],
                 cwd=str(l_root),
                 capture_output=True,
                 text=True,
@@ -1841,44 +1944,41 @@ def verify_lean_dag_parallel(
             )
             dur_ms = round((time.monotonic() - mt0) * 1000.0, 2)
             out = "\n".join(p for p in (proc.stdout, proc.stderr) if p).strip()
-            return {
-                "module": mod_name,
-                "ok": proc.returncode == 0,
-                "returncode": proc.returncode,
-                "duration_ms": dur_ms,
-                "output": out,
+            wave_ok = proc.returncode == 0
+            res_map = {
+                m: {
+                    "module": m,
+                    "ok": wave_ok,
+                    "returncode": proc.returncode,
+                    "duration_ms": dur_ms,
+                    "output": out,
+                }
+                for m in wave_mods
             }
+            return (wave_ok, res_map, dur_ms)
         except (OSError, subprocess.SubprocessError) as exc:
             dur_ms = round((time.monotonic() - mt0) * 1000.0, 2)
-            return {
-                "module": mod_name,
-                "ok": False,
-                "returncode": -1,
-                "duration_ms": dur_ms,
-                "output": str(exc),
+            err_str = str(exc)
+            res_map = {
+                m: {
+                    "module": m,
+                    "ok": False,
+                    "returncode": -1,
+                    "duration_ms": dur_ms,
+                    "output": err_str,
+                }
+                for m in wave_mods
             }
+            return (False, res_map, dur_ms)
 
     max_observed_width = 0
     for lvl_idx, lvl in enumerate(levels_to_verify):
         if not build_ok:
             skipped_levels.append(list(lvl))
             continue
-        lvl_t0 = time.monotonic()
         width = min(eff_workers, len(lvl))
         max_observed_width = max(max_observed_width, width)
-        lvl_res_map: dict[str, dict[str, Any]] = {}
-        if width == 1:
-            for mod_name in lvl:
-                res = _build_one(mod_name)
-                lvl_res_map[mod_name] = res
-        else:
-            with ThreadPoolExecutor(max_workers=width) as pool:
-                fut_map = {pool.submit(_build_one, mod_name): mod_name for mod_name in lvl}
-                for fut in as_completed(fut_map):
-                    mod_name = fut_map[fut]
-                    lvl_res_map[mod_name] = fut.result()
-
-        lvl_ok = all(r["ok"] for r in lvl_res_map.values())
+        lvl_ok, lvl_res_map, dur_ms = _build_wave_batched(lvl)
         failed_mods = sorted(m for m, r in lvl_res_map.items() if not r["ok"])
         module_results.update(lvl_res_map)
         level_results.append(
@@ -1886,9 +1986,10 @@ def verify_lean_dag_parallel(
                 "level": lvl_idx,
                 "modules": list(lvl),
                 "parallel_width": width,
+                "batched": True,
                 "ok": lvl_ok,
                 "failed_modules": failed_mods,
-                "duration_ms": round((time.monotonic() - lvl_t0) * 1000.0, 2),
+                "duration_ms": dur_ms,
             }
         )
         if not lvl_ok:
