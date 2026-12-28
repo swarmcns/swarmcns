@@ -103,6 +103,16 @@ DEFAULT_MAX_TOKENS_PER_CALL = 65536
 DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK = 65536
 DEFAULT_MIN_RESPONSE_TOKENS = 4096
 
+SURFACE_MIN_RESPONSE_TOKENS_FALLBACK: dict[str, int] = {
+    "dashboard_chat": 4096,
+    "email_cos": 2048,
+    "inbox_triage": 1024,
+    "autopilot_reflex": 1536,
+    "headless_worker": 8192,
+    "cross_model_verifier": 4096,
+    "summarizer_and_digest": 4096,
+}
+
 SAFE_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 SAFE_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -186,16 +196,18 @@ PROVIDER_CAPABILITIES_FALLBACK: dict[str, dict[str, Any]] = {
         "effort_levels": EFFORT_LEVELS,
     },
     "openai": {
-        "supports_effort": True,
+        "supports_effort": False,
         "supports_thinking_budget": False,
-        "effort_wire_format": "openai_reasoning_effort",
+        "effort_wire_format": "none",
         "max_tokens_param": "max_tokens",
+        "omit_max_tokens_by_default": True,
         "supports_temperature": True,
         "supports_json_mode": True,
         "default_ceremony_hint": "C0",
         "context_limit": 128000,
-        "max_output_tokens": 65536,
-        "effort_levels": EFFORT_LEVELS,
+        "max_output_tokens": 32768,
+        "effort_levels": ("low", "medium", "high"),
+        "effort_map": {"max": "high"},
     },
     "openrouter": {
         "supports_effort": True,
@@ -251,13 +263,59 @@ _CAPABILITY_TRAIT_KEYS: tuple[str, ...] = (
     "omit_max_tokens_by_default",
 )
 
-_FRONTIER_MODEL_RE = re.compile(
-    r"(?:^|[-._/:])(?:opus|gpt-5(?:\.\d+)?|gpt-6(?:\.\d+)?|o1|o3|o4|gemini-2\.5-pro|gemini-[34](?:\.\d+)?-pro|gemini-4-neon|gemini-4-carbon|deepseek-r1|deepseek-reasoner|qwen3-max|qwen3-235b|mistral-large|grok-3|grok-4)(?:$|[-._/:])"
+OPENAI_REASONING_CAPABILITIES_FALLBACK: dict[str, Any] = {
+    "supports_effort": True,
+    "supports_thinking_budget": False,
+    "effort_wire_format": "openai_reasoning_effort",
+    "max_tokens_param": "max_completion_tokens",
+    "omit_max_tokens_by_default": True,
+    "supports_temperature": False,
+    "supports_json_mode": True,
+    "default_ceremony_hint": "C0",
+    "context_limit": 200000,
+    "max_output_tokens": 65536,
+    "effort_levels": ("low", "medium", "high"),
+    "effort_map": {"max": "high"},
+}
+
+_DISCOVERED_WIRE_TRAITS_LOCK = threading.Lock()
+_DISCOVERED_WIRE_TRAITS: dict[str, dict[str, Any]] = {}
+
+_LOW_COST_TIER_TOKENS: frozenset[str] = frozenset(
+    {
+        "mini",
+        "flash",
+        "haiku",
+        "nano",
+        "small",
+        "lite",
+        "fast",
+        "hydrogen",
+        "spark",
+        "chat",
+        "8b",
+        "7b",
+        "14b",
+    }
 )
-_LOW_COST_MODEL_RE = re.compile(
-    r"(?:^|[-._/:])(?:mini|flash|haiku|nano|small|lite|fast|gemini-4-hydrogen|8b|7b|14b)(?:$|[-._/:])"
+_STANDARD_TIER_TOKENS: frozenset[str] = frozenset({"sonnet"})
+_FRONTIER_TIER_TOKENS: frozenset[str] = frozenset(
+    {
+        "opus",
+        "pro",
+        "ultra",
+        "neon",
+        "carbon",
+        "max",
+        "reasoner",
+        "r1",
+        "large",
+        "235b",
+        "405b",
+        "671b",
+    }
 )
-_BUDGET_OPEN_WEIGHTS_RE = re.compile(r"(?:^|[-._/:])(?:deepseek|groq|llama|qwen)")
+_BUDGET_OPEN_WEIGHTS_VENDORS: frozenset[str] = frozenset({"deepseek", "groq", "llama", "qwen"})
 
 _BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
     {
@@ -785,16 +843,48 @@ def infer_cost_tier(
     if prov in ("ollama", "lmstudio"):
         return "zero"
     low_m = str(model or "").strip().lower()
-    # Evaluate explicit low-cost tier markers (e.g., -mini, -nano, -flash, -haiku, -lite, -fast,
-    # gemini-4-hydrogen) before frontier family tokens so gpt-5-mini / o4-mini stay in "low",
-    # then check _FRONTIER_MODEL_RE before budget open-weight vendors so deepseek-r1 / qwen3-max
-    # stay in "frontier" rather than being silently downgraded to "low".
-    if low_m and _LOW_COST_MODEL_RE.search(low_m):
-        return "low"
-    if low_m and _FRONTIER_MODEL_RE.search(low_m):
-        return "frontier"
-    if low_m and _BUDGET_OPEN_WEIGHTS_RE.search(low_m):
-        return "low"
+    if low_m:
+        bare_m = low_m
+        if bare_m.startswith("openrouter:"):
+            bare_m = bare_m[len("openrouter:") :].strip()
+        elif bare_m.startswith("openrouter/"):
+            bare_m = bare_m[len("openrouter/") :].strip()
+        tokens = [t for t in re.split(r"[/:\s._-]+", bare_m) if t]
+        # Economy tier markers (-mini, -nano, -flash, -haiku, -lite, -fast, hydrogen) win over
+        # flagship family tokens so *-mini stays in "low".
+        if any(t in _LOW_COST_TIER_TOKENS for t in tokens if t != "chat"):
+            return "low"
+        if any(t in _FRONTIER_TIER_TOKENS for t in tokens):
+            return "frontier"
+        if any(t in _STANDARD_TIER_TOKENS for t in tokens):
+            return "standard"
+        if "chat" in tokens and any(t.startswith(tuple(_BUDGET_OPEN_WEIGHTS_VENDORS)) for t in tokens):
+            return "low"
+        # Consult declarative central FinOps pricing catalog (zero version regexes).
+        try:
+            if __package__:
+                from . import cns_finops as _cns_finops
+            else:
+                import cns_finops as _cns_finops  # type: ignore[no-redef]
+            p_models = (_cns_finops.DEFAULT_PRICING_FALLBACK or {}).get("models") or {}
+            cand_keys = [bare_m, bare_m.rsplit("/", 1)[-1]]
+            rate_entry = next((p_models[k] for k in cand_keys if k in p_models and isinstance(p_models[k], Mapping)), None)
+            if rate_entry is None:
+                leaf = cand_keys[-1]
+                for pk, pv in p_models.items():
+                    if isinstance(pv, Mapping) and (leaf == pk or leaf.startswith(pk + "-")):
+                        rate_entry = pv
+                        break
+            if isinstance(rate_entry, Mapping):
+                out_1m = float(rate_entry.get("output_per_1m") or 0.0)
+                if out_1m >= 12.0:
+                    return "frontier"
+                if 0.0 < out_1m <= 2.5:
+                    return "low"
+        except Exception:  # noqa: BLE001
+            pass
+        if any(t.startswith(tuple(_BUDGET_OPEN_WEIGHTS_VENDORS)) for t in tokens):
+            return "low"
     spec = PROVIDER_MAP.get(prov)
     if spec and spec.get("cost_tier") in COST_TIER_RANK:
         return str(spec["cost_tier"])
@@ -1568,14 +1658,47 @@ def resolve_model_capabilities(
     bare_model = raw_model.rsplit("/", 1)[-1].strip() if "/" in raw_model else raw_model
     lookup_keys = [k for k in dict.fromkeys((f"{prov}/{raw_model}" if raw_model else "", raw_model, bare_model)) if k]
 
-    # Always start with a clean copy of the provider fallback as structural base.
-    fb_base = copy.deepcopy(PROVIDER_CAPABILITIES_FALLBACK.get(prov, PROVIDER_CAPABILITIES_FALLBACK["openai_compat"]))
+    # 1. Dynamic catalog cache + runtime wire-probe cache
+    eff_catalog = catalog_cache if catalog_cache is not None else (_load_catalog_cache_safe(repo_root) if repo_root else {})
+    with _DISCOVERED_WIRE_TRAITS_LOCK:
+        probed_traits = next((dict(_DISCOVERED_WIRE_TRAITS[k]) for k in lookup_keys if k in _DISCOVERED_WIRE_TRAITS), None)
+
+    def _declares_openai_reasoning(src_map: Mapping[str, Any] | None) -> bool:
+        if not isinstance(src_map, Mapping):
+            return False
+        return bool(
+            str(src_map.get("max_tokens_param") or "").strip() == "max_completion_tokens"
+            or str(src_map.get("effort_wire_format") or "").strip().lower() == "openai_reasoning_effort"
+            or src_map.get("supports_effort") is True
+            or str(src_map.get("effort") or "").strip()
+        )
+
+    cat_match = next(
+        (eff_catalog[k] for k in lookup_keys if isinstance(eff_catalog, Mapping) and isinstance(eff_catalog.get(k), Mapping)),
+        None,
+    )
+    cfg_prov_match = capabilities_config.get(prov) if isinstance(capabilities_config, Mapping) and isinstance(capabilities_config.get(prov), Mapping) else None
+    cfg_model_match = next(
+        (capabilities_config[k] for k in lookup_keys if isinstance(capabilities_config, Mapping) and isinstance(capabilities_config.get(k), Mapping)),
+        None,
+    )
+
+    # Separate OpenAI reasoning vs. non-reasoning structural defaults without version regexes.
+    if prov == "openai" and any(
+        _declares_openai_reasoning(m) for m in (probed_traits, cat_match, cfg_prov_match, cfg_model_match, profile)
+    ):
+        fb_base = copy.deepcopy(OPENAI_REASONING_CAPABILITIES_FALLBACK)
+    else:
+        fb_base = copy.deepcopy(PROVIDER_CAPABILITIES_FALLBACK.get(prov, PROVIDER_CAPABILITIES_FALLBACK["openai_compat"]))
     merged: dict[str, Any] = dict(fb_base)
     sources: list[str] = []
     matched_model_entry = False
 
-    # 1. Dynamic catalog cache
-    eff_catalog = catalog_cache if catalog_cache is not None else (_load_catalog_cache_safe(repo_root) if repo_root else {})
+    if probed_traits:
+        merged.update(_normalize_capability_traits(probed_traits))
+        sources.append("wire_probe")
+        matched_model_entry = True
+
     if isinstance(eff_catalog, Mapping):
         for key in lookup_keys:
             if isinstance(eff_catalog.get(key), Mapping):
@@ -1755,8 +1878,6 @@ def apply_effort_to_payload(
                 payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
                 # Anthropic Messages API rejects non-default temperature when thinking is enabled.
                 payload.pop("temperature", None)
-            elif mapped_effort:
-                payload["output_config"] = {"effort": mapped_effort}
         return payload
 
     # OpenAI-compatible (OpenAI, OpenRouter, Ollama, LM Studio, DeepSeek, xAI, Groq, Mistral, custom)
@@ -1774,7 +1895,8 @@ def apply_effort_to_payload(
         if wire_fmt == "openrouter_reasoning" or (prov == "openrouter" and wire_fmt != "none"):
             payload["reasoning"] = {"effort": mapped_effort}
         elif wire_fmt == "openai_reasoning_effort":
-            payload["reasoning_effort"] = mapped_effort
+            oai_eff = "high" if (mapped_effort == "max" and "max" not in effort_map) else mapped_effort
+            payload["reasoning_effort"] = oai_eff
     return payload
 
 
@@ -2125,9 +2247,48 @@ def load_effective_models_config(
     }
     caps = _normalize_caps({})
     capabilities: dict[str, dict[str, Any]] = {}
+    default_effort = ""
     allow_escalation = False
     active_preset = "local_only"
     source = "default"
+
+    # Layer 1.5: repo-tracked declarative cns_repo_config.yaml (adaptive.model_traits & models.capabilities / default_effort)
+    try:
+        if __package__:
+            from . import cns_config as _repo_cfg_mod
+        else:
+            import cns_config as _repo_cfg_mod  # type: ignore[no-redef]
+        repo_yaml_cfg = _repo_cfg_mod.load_repo_config(repo_root=primary_root)
+    except Exception:  # noqa: BLE001
+        repo_yaml_cfg = {}
+    if isinstance(repo_yaml_cfg, Mapping):
+        raw_adaptive_yaml = repo_yaml_cfg.get("adaptive")
+        if isinstance(raw_adaptive_yaml, Mapping) and isinstance(raw_adaptive_yaml.get("model_traits"), Mapping):
+            for ckey, cval in raw_adaptive_yaml["model_traits"].items():
+                clean_ckey = str(ckey or "").strip()
+                if clean_ckey and isinstance(cval, Mapping):
+                    capabilities[clean_ckey] = {
+                        **capabilities.get(clean_ckey, {}),
+                        **_normalize_capability_traits(cval),
+                    }
+        raw_models_yaml = repo_yaml_cfg.get("models")
+        if isinstance(raw_models_yaml, Mapping):
+            if isinstance(raw_models_yaml.get("capabilities"), Mapping):
+                for ckey, cval in raw_models_yaml["capabilities"].items():
+                    clean_ckey = str(ckey or "").strip()
+                    if clean_ckey and isinstance(cval, Mapping):
+                        capabilities[clean_ckey] = {
+                            **capabilities.get(clean_ckey, {}),
+                            **_normalize_capability_traits(cval),
+                        }
+            raw_def_eff = raw_models_yaml.get("default_effort")
+            if raw_def_eff is None and isinstance(raw_models_yaml.get("composition"), Mapping):
+                raw_def_eff = raw_models_yaml["composition"].get("default_effort")
+            if raw_def_eff not in (None, ""):
+                try:
+                    default_effort = normalize_effort(raw_def_eff, allow_empty=True)
+                except LlmRouterConfigError:
+                    pass
 
     # Layer 2: ~/.eos/settings.json (optional models sub-doc; legacy flat keys apply ONLY when "models" is absent)
     has_global_models = isinstance(global_raw.get("models"), Mapping)
@@ -2145,8 +2306,14 @@ def load_effective_models_config(
             caps = _normalize_caps(gm["caps"])
         if isinstance(gm.get("capabilities"), Mapping):
             for ckey, cval in gm["capabilities"].items():
-                if isinstance(cval, Mapping):
-                    capabilities[str(ckey).strip()] = _normalize_capability_traits(cval)
+                clean_ckey = str(ckey or "").strip()
+                if clean_ckey and isinstance(cval, Mapping):
+                    capabilities[clean_ckey] = {
+                        **capabilities.get(clean_ckey, {}),
+                        **_normalize_capability_traits(cval),
+                    }
+        if gm.get("default_effort") not in (None, ""):
+            default_effort = normalize_effort(gm.get("default_effort"), allow_empty=True)
         if "allow_fallback_cost_escalation" in gm:
             allow_escalation = bool(gm["allow_fallback_cost_escalation"])
         if gm.get("active_preset"):
@@ -2193,8 +2360,14 @@ def load_effective_models_config(
             caps = _normalize_caps(repo_models_raw["caps"])
         if isinstance(repo_models_raw.get("capabilities"), Mapping):
             for ckey, cval in repo_models_raw["capabilities"].items():
-                if isinstance(cval, Mapping):
-                    capabilities[str(ckey).strip()] = _normalize_capability_traits(cval)
+                clean_ckey = str(ckey or "").strip()
+                if clean_ckey and isinstance(cval, Mapping):
+                    capabilities[clean_ckey] = {
+                        **capabilities.get(clean_ckey, {}),
+                        **_normalize_capability_traits(cval),
+                    }
+        if repo_models_raw.get("default_effort") not in (None, ""):
+            default_effort = normalize_effort(repo_models_raw.get("default_effort"), allow_empty=True)
         if "allow_fallback_cost_escalation" in repo_models_raw:
             allow_escalation = bool(repo_models_raw["allow_fallback_cost_escalation"])
         if repo_models_raw.get("active_preset"):
@@ -2272,6 +2445,7 @@ def load_effective_models_config(
         "surfaces": surfaces,
         "caps": caps,
         "capabilities": capabilities,
+        "default_effort": default_effort,
         "providers": PROVIDER_CATALOG,
         "selected_surface": eff_surface,
         "selected_profile": selected_profile_name,
@@ -2370,6 +2544,191 @@ def apply_preset_config(preset_name: str, existing: Mapping[str, Any] | None = N
     )
 
 
+def build_updated_models_doc(
+    current: Mapping[str, Any] | None,
+    payload: Mapping[str, Any],
+    *,
+    merge: bool = True,
+    existing_before_replace: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build and validate a normalized ``models`` document preserving ``effort`` & capability traits.
+
+    Shared by repo-scoped :func:`save_models_config` and global-scoped
+    :func:`save_global_models_config` so profile ``effort``, ``max_tokens``,
+    ``timeout_seconds``, ``_CAPABILITY_TRAIT_KEYS``, ``default_effort``, and
+    top-level ``capabilities`` round-trip identically across scopes.
+    """
+    if not isinstance(payload, Mapping):
+        raise LlmRouterConfigError("models config payload must be an object", code="invalid_payload")
+
+    prior = dict(existing_before_replace or current or {})
+    prior_profiles = prior.get("profiles") if isinstance(prior.get("profiles"), Mapping) else {}
+    base_src = dict(current) if (merge and isinstance(current, Mapping) and current) else _default_models_doc()
+
+    doc: dict[str, Any] = {
+        "version": 1,
+        "active_preset": str(base_src.get("active_preset") or "local_only"),
+        "allow_fallback_cost_escalation": bool(base_src.get("allow_fallback_cost_escalation", False)),
+        "profiles": dict(base_src.get("profiles") or _default_models_doc()["profiles"]),
+        "surfaces": dict(base_src.get("surfaces") or _default_models_doc()["surfaces"]),
+        "caps": dict(base_src.get("caps") or _default_models_doc()["caps"]),
+        "capabilities": (
+            dict(base_src.get("capabilities") or {})
+            if isinstance(base_src.get("capabilities"), Mapping)
+            else (
+                dict(prior.get("capabilities") or {})
+                if ("capabilities" not in payload and isinstance(prior.get("capabilities"), Mapping))
+                else {}
+            )
+        ),
+    }
+    if base_src.get("default_effort") not in (None, ""):
+        doc["default_effort"] = normalize_effort(base_src.get("default_effort"), allow_empty=True)
+    elif "default_effort" not in payload and prior.get("default_effort") not in (None, ""):
+        doc["default_effort"] = normalize_effort(prior.get("default_effort"), allow_empty=True)
+
+    if payload.get("preset"):
+        doc = apply_preset_config(str(payload["preset"]), doc)
+
+    if "allow_fallback_cost_escalation" in payload:
+        doc["allow_fallback_cost_escalation"] = bool(payload["allow_fallback_cost_escalation"])
+
+    if "active_preset" in payload and payload["active_preset"]:
+        doc["active_preset"] = str(payload["active_preset"]).strip()[:64]
+
+    if "default_effort" in payload:
+        eff_def = normalize_effort(payload.get("default_effort"), allow_empty=True)
+        if eff_def:
+            doc["default_effort"] = eff_def
+        else:
+            doc.pop("default_effort", None)
+
+    if "profiles" in payload:
+        raw_profiles = payload["profiles"]
+        if not isinstance(raw_profiles, Mapping):
+            raise LlmRouterConfigError("'profiles' must be an object", code="invalid_profiles")
+        new_profiles = dict(doc["profiles"]) if merge else {"local_default": _default_models_doc()["profiles"]["local_default"]}
+        for pname, pcfg in raw_profiles.items():
+            if pcfg is None:
+                if str(pname) != "local_default":
+                    new_profiles.pop(str(pname), None)
+                continue
+            if not isinstance(pcfg, Mapping):
+                raise LlmRouterConfigError(f"Profile {pname!r} must be an object", code="invalid_profile")
+            # Preserve existing effort/max_tokens/capability traits when partial UI projections omit them,
+            # unless the caller explicitly sets effort="" or null to clear them or changes model/provider.
+            merged_pcfg = dict(pcfg)
+            prev_prof = prior_profiles.get(str(pname)) if isinstance(prior_profiles, Mapping) else None
+            if isinstance(prev_prof, Mapping):
+                same_target = (
+                    str(pcfg.get("provider") or prev_prof.get("provider") or "").strip().lower()
+                    == str(prev_prof.get("provider") or "").strip().lower()
+                    and str(pcfg.get("model") or prev_prof.get("model") or "").strip()
+                    == str(prev_prof.get("model") or "").strip()
+                )
+                if same_target:
+                    for preserve_key in ("effort", "max_tokens", "timeout_seconds", *_CAPABILITY_TRAIT_KEYS):
+                        if preserve_key not in merged_pcfg and preserve_key in prev_prof:
+                            merged_pcfg[preserve_key] = prev_prof[preserve_key]
+            sanitized = sanitize_profile(str(pname), merged_pcfg)
+            stored: dict[str, Any] = {
+                "provider": sanitized["provider"],
+                "model": sanitized["model"],
+                "base_url": sanitized["base_url"],
+                "api_key_env": sanitized["api_key_env"],
+                "cost_tier": sanitized["cost_tier"],
+                "allow_card_override": sanitized["allow_card_override"],
+                "data_collection": sanitized["data_collection"],
+                "timeout_seconds": sanitized["timeout_seconds"],
+                "enabled": sanitized["enabled"],
+            }
+            if "max_tokens" in sanitized:
+                stored["max_tokens"] = sanitized["max_tokens"]
+            if "effort" in sanitized:
+                stored["effort"] = sanitized["effort"]
+            for ck in _CAPABILITY_TRAIT_KEYS:
+                if ck in sanitized:
+                    val = sanitized[ck]
+                    stored[ck] = list(val) if isinstance(val, tuple) else val
+            new_profiles[sanitized["name"]] = stored
+        doc["profiles"] = new_profiles
+
+    if "surfaces" in payload:
+        raw_surfaces = payload["surfaces"]
+        if not isinstance(raw_surfaces, Mapping):
+            raise LlmRouterConfigError("'surfaces' must be an object", code="invalid_surfaces")
+        for sname, scfg in raw_surfaces.items():
+            if sname not in TASK_SURFACES:
+                if sname in RESERVED_TASK_SURFACES:
+                    raise LlmRouterConfigError(
+                        f"Surface {sname!r} is reserved for v1.10.0 Companion Node",
+                        code="reserved_surface",
+                    )
+                raise LlmRouterConfigError(f"Unknown task surface {sname!r}", code="invalid_surface")
+            if not isinstance(scfg, Mapping):
+                raise LlmRouterConfigError(f"Surface {sname!r} config must be an object", code="invalid_surface")
+            prof_ref = str(scfg.get("profile") or "local_default").strip()
+            if prof_ref not in doc["profiles"]:
+                raise LlmRouterConfigError(
+                    f"Surface {sname!r} references unknown profile {prof_ref!r}",
+                    code="unknown_profile",
+                )
+            raw_fbs = scfg.get("fallbacks") or []
+            if not isinstance(raw_fbs, (list, tuple)):
+                raise LlmRouterConfigError(f"Surface {sname!r} fallbacks must be a list", code="invalid_fallbacks")
+            clean_fbs: list[str] = []
+            for fb in raw_fbs:
+                fb_name = str(fb or "").strip()
+                if not fb_name or fb_name == prof_ref:
+                    continue
+                if fb_name not in doc["profiles"]:
+                    raise LlmRouterConfigError(
+                        f"Surface {sname!r} fallback references unknown profile {fb_name!r}",
+                        code="unknown_profile",
+                    )
+                if fb_name not in clean_fbs:
+                    clean_fbs.append(fb_name)
+            if len(clean_fbs) > MAX_FALLBACK_HOPS - 1:
+                raise LlmRouterConfigError(
+                    f"Surface {sname!r} allows at most {MAX_FALLBACK_HOPS - 1} fallbacks ({MAX_FALLBACK_HOPS} total hops)",
+                    code="too_many_fallbacks",
+                )
+            doc["surfaces"][sname] = {"profile": prof_ref, "fallbacks": clean_fbs}
+
+    if "caps" in payload:
+        doc["caps"] = _normalize_caps(payload["caps"])
+
+    if "capabilities" in payload:
+        raw_capabilities = payload["capabilities"]
+        if not isinstance(raw_capabilities, Mapping):
+            raise LlmRouterConfigError("'capabilities' must be an object", code="invalid_capability")
+        new_caps_map = dict(doc.get("capabilities") or {}) if merge else {}
+        for ckey, cval in raw_capabilities.items():
+            clean_ckey = str(ckey or "").strip()
+            if not clean_ckey:
+                continue
+            if cval is None:
+                new_caps_map.pop(clean_ckey, None)
+                continue
+            if not isinstance(cval, Mapping):
+                raise LlmRouterConfigError(
+                    f"Capability entry {clean_ckey!r} must be an object",
+                    code="invalid_capability",
+                )
+            norm = _normalize_capability_traits(cval)
+            new_caps_map[clean_ckey] = {k: (list(v) if isinstance(v, tuple) else v) for k, v in norm.items()}
+        doc["capabilities"] = new_caps_map
+
+    for sname in TASK_SURFACES:
+        scfg = doc["surfaces"].get(sname) or {"profile": "local_default", "fallbacks": []}
+        if scfg.get("profile") not in doc["profiles"]:
+            scfg["profile"] = "local_default"
+        scfg["fallbacks"] = [fb for fb in (scfg.get("fallbacks") or []) if fb in doc["profiles"]][: MAX_FALLBACK_HOPS - 1]
+        doc["surfaces"][sname] = scfg
+
+    return doc
+
+
 def save_models_config(
     repo_root: Path | str,
     payload: Mapping[str, Any],
@@ -2383,141 +2742,44 @@ def save_models_config(
     target = models_config_path(primary_root)
 
     with models_lock(primary_root):
-        if merge and target.exists():
-            current = _read_json_mapping_safe(target)
-        else:
-            current = _default_models_doc()
-
-        doc: dict[str, Any] = {
-            "version": 1,
-            "active_preset": str(current.get("active_preset") or "local_only"),
-            "allow_fallback_cost_escalation": bool(current.get("allow_fallback_cost_escalation", False)),
-            "profiles": dict(current.get("profiles") or _default_models_doc()["profiles"]),
-            "surfaces": dict(current.get("surfaces") or _default_models_doc()["surfaces"]),
-            "caps": dict(current.get("caps") or _default_models_doc()["caps"]),
-            "capabilities": dict(current.get("capabilities") or {}) if isinstance(current.get("capabilities"), Mapping) else {},
-        }
-
-        if payload.get("preset"):
-            doc = apply_preset_config(str(payload["preset"]), doc)
-
-        if "allow_fallback_cost_escalation" in payload:
-            doc["allow_fallback_cost_escalation"] = bool(payload["allow_fallback_cost_escalation"])
-
-        if "active_preset" in payload and payload["active_preset"]:
-            doc["active_preset"] = str(payload["active_preset"]).strip()[:64]
-
-        if "profiles" in payload:
-            raw_profiles = payload["profiles"]
-            if not isinstance(raw_profiles, Mapping):
-                raise LlmRouterConfigError("'profiles' must be an object", code="invalid_profiles")
-            new_profiles = dict(doc["profiles"]) if merge else {"local_default": _default_models_doc()["profiles"]["local_default"]}
-            for pname, pcfg in raw_profiles.items():
-                if pcfg is None:
-                    if str(pname) != "local_default":
-                        new_profiles.pop(str(pname), None)
-                    continue
-                sanitized = sanitize_profile(str(pname), pcfg)
-                # Persist minimal clean config without transient api_key_present state
-                stored = {
-                    "provider": sanitized["provider"],
-                    "model": sanitized["model"],
-                    "base_url": sanitized["base_url"],
-                    "api_key_env": sanitized["api_key_env"],
-                    "cost_tier": sanitized["cost_tier"],
-                    "allow_card_override": sanitized["allow_card_override"],
-                    "data_collection": sanitized["data_collection"],
-                    "timeout_seconds": sanitized["timeout_seconds"],
-                    "enabled": sanitized["enabled"],
-                }
-                if "max_tokens" in sanitized:
-                    stored["max_tokens"] = sanitized["max_tokens"]
-                if "effort" in sanitized:
-                    stored["effort"] = sanitized["effort"]
-                for ck in _CAPABILITY_TRAIT_KEYS:
-                    if ck in sanitized:
-                        val = sanitized[ck]
-                        stored[ck] = list(val) if isinstance(val, tuple) else val
-                new_profiles[sanitized["name"]] = stored
-            doc["profiles"] = new_profiles
-
-        if "surfaces" in payload:
-            raw_surfaces = payload["surfaces"]
-            if not isinstance(raw_surfaces, Mapping):
-                raise LlmRouterConfigError("'surfaces' must be an object", code="invalid_surfaces")
-            for sname, scfg in raw_surfaces.items():
-                if sname not in TASK_SURFACES:
-                    if sname in RESERVED_TASK_SURFACES:
-                        raise LlmRouterConfigError(
-                            f"Surface {sname!r} is reserved for v1.10.0 Companion Node",
-                            code="reserved_surface",
-                        )
-                    raise LlmRouterConfigError(f"Unknown task surface {sname!r}", code="invalid_surface")
-                if not isinstance(scfg, Mapping):
-                    raise LlmRouterConfigError(f"Surface {sname!r} config must be an object", code="invalid_surface")
-                prof_ref = str(scfg.get("profile") or "local_default").strip()
-                if prof_ref not in doc["profiles"]:
-                    raise LlmRouterConfigError(
-                        f"Surface {sname!r} references unknown profile {prof_ref!r}",
-                        code="unknown_profile",
-                    )
-                raw_fbs = scfg.get("fallbacks") or []
-                if not isinstance(raw_fbs, (list, tuple)):
-                    raise LlmRouterConfigError(f"Surface {sname!r} fallbacks must be a list", code="invalid_fallbacks")
-                clean_fbs: list[str] = []
-                for fb in raw_fbs:
-                    fb_name = str(fb or "").strip()
-                    if not fb_name or fb_name == prof_ref:
-                        continue
-                    if fb_name not in doc["profiles"]:
-                        raise LlmRouterConfigError(
-                            f"Surface {sname!r} fallback references unknown profile {fb_name!r}",
-                            code="unknown_profile",
-                        )
-                    if fb_name not in clean_fbs:
-                        clean_fbs.append(fb_name)
-                if len(clean_fbs) > MAX_FALLBACK_HOPS - 1:
-                    raise LlmRouterConfigError(
-                        f"Surface {sname!r} allows at most {MAX_FALLBACK_HOPS - 1} fallbacks ({MAX_FALLBACK_HOPS} total hops)",
-                        code="too_many_fallbacks",
-                    )
-                doc["surfaces"][sname] = {"profile": prof_ref, "fallbacks": clean_fbs}
-
-        if "caps" in payload:
-            doc["caps"] = _normalize_caps(payload["caps"])
-
-        if "capabilities" in payload:
-            raw_capabilities = payload["capabilities"]
-            if not isinstance(raw_capabilities, Mapping):
-                raise LlmRouterConfigError("'capabilities' must be an object", code="invalid_capability")
-            new_caps_map = dict(doc.get("capabilities") or {}) if merge else {}
-            for ckey, cval in raw_capabilities.items():
-                clean_ckey = str(ckey or "").strip()
-                if not clean_ckey:
-                    continue
-                if cval is None:
-                    new_caps_map.pop(clean_ckey, None)
-                    continue
-                if not isinstance(cval, Mapping):
-                    raise LlmRouterConfigError(
-                        f"Capability entry {clean_ckey!r} must be an object",
-                        code="invalid_capability",
-                    )
-                norm = _normalize_capability_traits(cval)
-                new_caps_map[clean_ckey] = {k: (list(v) if isinstance(v, tuple) else v) for k, v in norm.items()}
-            doc["capabilities"] = new_caps_map
-
-        # Re-validate all existing surfaces point to valid profiles
-        for sname in TASK_SURFACES:
-            scfg = doc["surfaces"].get(sname) or {"profile": "local_default", "fallbacks": []}
-            if scfg.get("profile") not in doc["profiles"]:
-                scfg["profile"] = "local_default"
-            scfg["fallbacks"] = [fb for fb in (scfg.get("fallbacks") or []) if fb in doc["profiles"]][: MAX_FALLBACK_HOPS - 1]
-            doc["surfaces"][sname] = scfg
-
+        existing_on_disk = _read_json_mapping_safe(target) if target.exists() else {}
+        current = existing_on_disk if (merge and existing_on_disk) else _default_models_doc()
+        doc = build_updated_models_doc(
+            current,
+            payload,
+            merge=merge,
+            existing_before_replace=existing_on_disk,
+        )
         _write_json_0600(target, doc)
 
     return load_effective_models_config(primary_root)
+
+
+def save_global_models_config(
+    payload: Mapping[str, Any],
+    *,
+    merge: bool = True,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Validate and atomically save the ``models`` block in ``~/.cns/settings.json`` (``0o600``)."""
+    if not isinstance(payload, Mapping):
+        raise LlmRouterConfigError("models config payload must be an object", code="invalid_payload")
+    global_path = _global_settings_path()
+    global_raw = _read_json_mapping_safe(global_path) if global_path.exists() else {}
+    existing_models = global_raw.get("models") if isinstance(global_raw.get("models"), Mapping) else {}
+    current = dict(existing_models) if (merge and existing_models) else _default_models_doc()
+    doc = build_updated_models_doc(
+        current,
+        payload,
+        merge=merge,
+        existing_before_replace=existing_models,
+    )
+    updated_global = dict(global_raw)
+    updated_global["models"] = doc
+    _write_json_0600(global_path, updated_global)
+    if repo_root is not None:
+        return load_effective_models_config(repo_root)
+    return doc
 
 
 # ---------------------------------------------------------------------------
@@ -2885,6 +3147,7 @@ def _dispatch_provider_http(
     system_prompt: str,
     turns: Sequence[Mapping[str, str]],
     max_tokens: int,
+    min_response_tokens: int | None = None,
     temperature: float = 0.2,
     response_format_json: bool = False,
     effort: str | None = None,
@@ -2933,6 +3196,9 @@ def _dispatch_provider_http(
         repo_root=repo_root,
         warn_on_fallback=True,
     )
+    if min_response_tokens is not None and min_response_tokens > 0 and "min_response_tokens" not in model_caps:
+        model_caps = {**model_caps, "min_response_tokens": int(min_response_tokens)}
+    eff_min_resp = int(model_caps.get("min_response_tokens") or 0)
     prof_max_tok = profile.get("max_tokens")
     model_max_out = int(model_caps.get("max_output_tokens") or 0)
     explicit_max_tokens = bool(prof_max_tok) or (max_tokens < DEFAULT_MAX_TOKENS_PER_CALL)
@@ -2942,6 +3208,19 @@ def _dispatch_provider_http(
         eff_max_tok = max(64, min(model_max_out, max_tokens))
     else:
         eff_max_tok = max(64, max_tokens)
+
+    # Guarantee visible-response headroom on thinking-capable models when caller provides min_response_tokens
+    # and profile did not hard-pin a smaller max_tokens ceiling.
+    is_thinking_capable = bool(
+        model_caps.get("supports_effort")
+        or model_caps.get("supports_thinking_budget")
+        or model_caps.get("supports_thinking_level")
+    )
+    if eff_min_resp > 0 and not prof_max_tok and is_thinking_capable:
+        needed_total = max(eff_min_resp * 4, eff_min_resp + 2048, 4096)
+        hard_ceiling = model_max_out if model_max_out > 0 else DEFAULT_MAX_TOKENS_PER_CALL
+        if eff_max_tok < needed_total:
+            eff_max_tok = min(hard_ceiling, needed_total)
 
     if kind == "anthropic":
         messages = _normalize_alternating_turns(turns, require_leading_user=True)
@@ -3167,6 +3446,37 @@ def _dispatch_provider_http(
     data, http_status, err_code, err_msg = _send_http_json(
         url, payload, headers, provider=provider, timeout_seconds=eff_timeout, resolve_dns=resolve_dns
     )
+    # 1-hop version-regex-free wire-compatibility probe for OpenAI reasoning vs non-reasoning models
+    if data is None and http_status == 400 and provider in ("openai", "openai_compat") and model:
+        low_err = str(err_msg or "").lower()
+        retry_caps: dict[str, Any] | None = None
+        discovered_patch: dict[str, Any] | None = None
+        if "max_completion_tokens" in low_err or ("temperature" in low_err and "unsupported" in low_err):
+            retry_caps = {**model_caps, **OPENAI_REASONING_CAPABILITIES_FALLBACK}
+            discovered_patch = dict(OPENAI_REASONING_CAPABILITIES_FALLBACK)
+        elif "reasoning_effort" in low_err and ("unrecognized" in low_err or "unsupported" in low_err or "unknown" in low_err):
+            retry_caps = {**model_caps, "supports_effort": False, "effort_wire_format": "none"}
+            discovered_patch = {"supports_effort": False, "effort_wire_format": "none"}
+        if retry_caps is not None:
+            retry_payload: dict[str, Any] = {"model": model, "messages": messages}
+            apply_effort_to_payload(
+                retry_payload,
+                provider=provider,
+                kind="openai_compat",
+                capabilities=retry_caps,
+                eff_max_tok=eff_max_tok,
+                effort=eff_effort,
+                temperature=temperature,
+                response_format_json=response_format_json,
+                explicit_max_tokens=explicit_max_tokens,
+            )
+            data, http_status, err_code, err_msg = _send_http_json(
+                url, retry_payload, headers, provider=provider, timeout_seconds=eff_timeout, resolve_dns=resolve_dns
+            )
+            if data is not None and discovered_patch is not None:
+                with _DISCOVERED_WIRE_TRAITS_LOCK:
+                    _DISCOVERED_WIRE_TRAITS[f"{provider}/{model}"] = discovered_patch
+                    _DISCOVERED_WIRE_TRAITS[model] = discovered_patch
     if data is None:
         circ = err_code == "transport_error" or http_status == 429 or (http_status is not None and 500 <= http_status < 600)
         return {
@@ -3330,6 +3640,7 @@ def route_llm_call(
     writer_model_family: str = "",
     profile_override: str | None = None,
     max_tokens: int | None = None,
+    min_response_tokens: int | None = None,
     temperature: float = 0.2,
     response_format_json: bool = False,
     effort: str | None = None,
@@ -3544,15 +3855,22 @@ def route_llm_call(
                 hops_attempted=hops_attempted,
             )
 
+        eff_call_effort = effort if effort is not None else (prof.get("effort") or cfg.get("default_effort") or None)
+        eff_min_resp_tok = (
+            int(min_response_tokens)
+            if min_response_tokens is not None and min_response_tokens > 0
+            else SURFACE_MIN_RESPONSE_TOKENS_FALLBACK.get(eff_surface)
+        )
         t0 = time.monotonic()
         call_out = _dispatch_provider_http(
             prof,
             system_prompt=system_prompt,
             turns=eff_turns,
             max_tokens=budget_eval["effective_max_tokens_per_call"],
+            min_response_tokens=eff_min_resp_tok,
             temperature=temperature,
             response_format_json=response_format_json,
-            effort=effort,
+            effort=eff_call_effort,
             capabilities_config=cfg.get("capabilities"),
             repo_root=primary_root,
             timeout_seconds=timeout_seconds,
@@ -3712,10 +4030,10 @@ def test_model_connection(
 ) -> dict[str, Any]:
     """Run a 1-click connection/SSRF/auth check for a profile without echoing raw secrets."""
     primary_root = _resolve_primary_repo_root(repo_root)
+    cfg = load_effective_models_config(primary_root, surface=surface)
     if profile_config is not None:
         prof = sanitize_profile(profile_name or "preview", profile_config, resolve_dns=False)
     else:
-        cfg = load_effective_models_config(primary_root, surface=surface)
         target_name = str(profile_name or cfg["selected_profile"] or "local_default").strip()
         if target_name not in cfg["profiles"]:
             return {
@@ -3745,14 +4063,19 @@ def test_model_connection(
             "latency_ms": 0,
         }
 
+    ping_max_tokens = max(1024, int(prof.get("max_tokens") or 1024))
     t0 = time.monotonic()
     out = _dispatch_provider_http(
         prof,
         system_prompt="Reply with OK.",
         turns=[{"role": "user", "content": "ping"}],
-        max_tokens=64,
+        max_tokens=ping_max_tokens,
+        min_response_tokens=256,
         temperature=0.0,
         response_format_json=False,
+        effort="low",
+        capabilities_config=cfg.get("capabilities"),
+        repo_root=primary_root,
         timeout_seconds=timeout_seconds,
         resolve_dns=resolve_dns,
     )
@@ -3786,7 +4109,7 @@ def summarize_models_status(
     safe_profiles: dict[str, dict[str, Any]] = {}
     for pname, pcfg in cfg["profiles"].items():
         closed, retry_after = _is_circuit_closed(primary_root, pname, now_ts=now_ts)
-        safe_profiles[pname] = {
+        p_entry: dict[str, Any] = {
             "name": pcfg["name"],
             "provider": pcfg["provider"],
             "provider_label": pcfg["provider_label"],
@@ -3799,11 +4122,27 @@ def summarize_models_status(
             "cost_tier": pcfg["cost_tier"],
             "allow_card_override": pcfg["allow_card_override"],
             "data_collection": pcfg["data_collection"],
+            "timeout_seconds": pcfg["timeout_seconds"],
+            "max_tokens": pcfg.get("max_tokens"),
+            "effort": pcfg.get("effort", ""),
             "model_family": pcfg["model_family"],
             "enabled": pcfg["enabled"],
             "circuit_closed": closed,
             "circuit_retry_after_seconds": retry_after,
         }
+        for ck in _CAPABILITY_TRAIT_KEYS:
+            if ck in pcfg:
+                val = pcfg[ck]
+                p_entry[ck] = list(val) if isinstance(val, tuple) else val
+        safe_profiles[pname] = p_entry
+
+    safe_capabilities: dict[str, dict[str, Any]] = {}
+    for ckey, cval in (cfg.get("capabilities") or {}).items():
+        if isinstance(cval, Mapping):
+            safe_capabilities[str(ckey)] = {
+                tk: (list(tv) if isinstance(tv, tuple) else tv)
+                for tk, tv in cval.items()
+            }
 
     return {
         "ok": True,
@@ -3812,12 +4151,15 @@ def summarize_models_status(
         "models_config_exists": Path(cfg["models_config_path"]).is_file(),
         "source": cfg["source"],
         "active_preset": cfg["active_preset"],
+        "default_effort": cfg.get("default_effort", ""),
+        "default_max_tokens_per_call": DEFAULT_MAX_TOKENS_PER_CALL,
         "allow_fallback_cost_escalation": cfg["allow_fallback_cost_escalation"],
         "task_surfaces": list(TASK_SURFACES),
         "reserved_surfaces": list(RESERVED_TASK_SURFACES),
         "surfaces": cfg["surfaces"],
         "profiles": safe_profiles,
         "caps": cfg["caps"],
+        "capabilities": safe_capabilities,
         "budget": budget_eval,
         "selected_surface": cfg["selected_surface"],
         "selected_profile": cfg["selected_profile"],
@@ -4143,11 +4485,66 @@ class LoopbackLlmProxy:
                     req_model = str(parsed_json.get("model") or "")
                     if self.max_tokens is not None:
                         mutated = False
+                        is_gemini_req = (
+                            self.provider == "gemini"
+                            or ":generateContent" in raw_path
+                            or ":streamGenerateContent" in raw_path
+                            or isinstance(parsed_json.get("generationConfig"), dict)
+                        )
+                        is_anthropic_req = self.provider == "anthropic" or "/messages" in raw_path
                         for tok_key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
                             raw_mt = parsed_json.get(tok_key)
                             if isinstance(raw_mt, int) and not isinstance(raw_mt, bool) and raw_mt > self.max_tokens:
                                 parsed_json[tok_key] = self.max_tokens
                                 mutated = True
+                        if is_gemini_req:
+                            gen_cfg = parsed_json.get("generationConfig")
+                            if not isinstance(gen_cfg, dict):
+                                gen_cfg = {}
+                                parsed_json["generationConfig"] = gen_cfg
+                                mutated = True
+                            raw_g_mt = gen_cfg.get("maxOutputTokens")
+                            if not (isinstance(raw_g_mt, int) and not isinstance(raw_g_mt, bool)) or raw_g_mt > self.max_tokens:
+                                gen_cfg["maxOutputTokens"] = self.max_tokens
+                                mutated = True
+                            eff_g_mt = int(gen_cfg["maxOutputTokens"])
+                            t_cfg = gen_cfg.get("thinkingConfig")
+                            if isinstance(t_cfg, dict) and isinstance(t_cfg.get("thinkingBudget"), int) and not isinstance(t_cfg.get("thinkingBudget"), bool):
+                                raw_tb = int(t_cfg["thinkingBudget"])
+                                if eff_g_mt <= 128:
+                                    t_cfg.pop("thinkingBudget", None)
+                                    if not t_cfg:
+                                        gen_cfg.pop("thinkingConfig", None)
+                                    mutated = True
+                                elif raw_tb >= eff_g_mt:
+                                    t_cfg["thinkingBudget"] = max(128, eff_g_mt - max(64, eff_g_mt // 4))
+                                    if t_cfg["thinkingBudget"] >= eff_g_mt:
+                                        t_cfg["thinkingBudget"] = eff_g_mt - 1
+                                    mutated = True
+                        elif is_anthropic_req:
+                            raw_a_mt = parsed_json.get("max_tokens")
+                            if not (isinstance(raw_a_mt, int) and not isinstance(raw_a_mt, bool)) or raw_a_mt > self.max_tokens:
+                                parsed_json["max_tokens"] = self.max_tokens
+                                mutated = True
+                            eff_a_mt = int(parsed_json["max_tokens"])
+                            th_obj = parsed_json.get("thinking")
+                            if isinstance(th_obj, dict) and isinstance(th_obj.get("budget_tokens"), int) and not isinstance(th_obj.get("budget_tokens"), bool):
+                                raw_bt = int(th_obj["budget_tokens"])
+                                if eff_a_mt <= 1024:
+                                    parsed_json.pop("thinking", None)
+                                    mutated = True
+                                elif raw_bt >= eff_a_mt:
+                                    clamped_bt = max(1024, eff_a_mt - max(64, eff_a_mt // 4))
+                                    if clamped_bt >= eff_a_mt:
+                                        clamped_bt = eff_a_mt - 1
+                                    th_obj["budget_tokens"] = clamped_bt
+                                    mutated = True
+                        elif method == "POST" and not any(k in parsed_json for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")):
+                            if "reasoning_effort" in parsed_json:
+                                parsed_json["max_completion_tokens"] = self.max_tokens
+                            else:
+                                parsed_json["max_tokens"] = self.max_tokens
+                            mutated = True
                         if mutated:
                             eff_body = json.dumps(parsed_json, ensure_ascii=False).encode("utf-8")
             except (json.JSONDecodeError, UnicodeDecodeError):
@@ -4320,12 +4717,14 @@ __all__ = [
     "MAX_FALLBACK_HOPS",
     "MAX_RESPONSE_BYTES",
     "MODEL_ROUTING_BUDGET_GATE_DECISIONS",
+    "OPENAI_REASONING_CAPABILITIES_FALLBACK",
     "PROVIDER_CAPABILITIES_FALLBACK",
     "PROVIDER_CATALOG",
     "PROVIDER_MAP",
     "RESERVED_TASK_SURFACES",
     "SAFE_ENV_VAR_RE",
     "SAFE_PROFILE_NAME_RE",
+    "SURFACE_MIN_RESPONSE_TOKENS_FALLBACK",
     "TASK_SURFACES",
     "VALID_CEREMONY_HINTS",
     "VALID_EFFORT_WIRE_FORMATS",
@@ -4337,6 +4736,7 @@ __all__ = [
     "LoopbackLlmProxy",
     "apply_effort_to_payload",
     "apply_preset_config",
+    "build_updated_models_doc",
     "discover_model_capabilities",
     "evaluate_model_routing_budget_gate",
     "infer_cost_tier",
@@ -4350,6 +4750,7 @@ __all__ = [
     "resolve_model_family",
     "route_llm_call",
     "sanitize_profile",
+    "save_global_models_config",
     "save_models_config",
     "summarize_models_status",
     "test_model_connection",

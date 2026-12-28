@@ -1643,7 +1643,7 @@ def classify_with_llm_router(
             card_meta=None,
             is_quarantined=True,
             profile_override=profile_override,
-            max_tokens=512,
+            min_response_tokens=1024,
             temperature=0.0,
             response_format_json=True,
             actor="cns-intake-router",

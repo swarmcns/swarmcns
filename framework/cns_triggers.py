@@ -530,7 +530,15 @@ def _discover_epic_dirs(
     _walk(root_res, allow_eos_local=False)
 
     priv_root = str(policy.get("private_storage_root") or cns_privacy.DEFAULT_PRIVATE_STORAGE_ROOT)
-    for rel_extra in (".cns-local/streams", ".eos-local/streams", ".cns-local/pods", ".eos-local/pods", priv_root):
+    for rel_extra in (
+        ".cns-local/private",
+        ".eos-local/private",
+        ".cns-local/streams",
+        ".eos-local/streams",
+        ".cns-local/pods",
+        ".eos-local/pods",
+        priv_root,
+    ):
         raw_extra = root_res / rel_extra
         if not raw_extra.is_symlink() and raw_extra.is_dir():
             _walk(raw_extra, allow_eos_local=True)
@@ -622,6 +630,27 @@ class _EpicStatusesEntry(dict):
         self.moved_to: dict[str, str] = dict(moved_to or {})
 
 
+class _ZeroKnowledgeBarrierEntry:
+    """Zero-knowledge completion barrier summary for upward privacy splits (`private-ref:<sha8>`).
+
+    Stores strictly `all_closed: bool`, opaque `split_children` tokens, and opaque
+    `card_done_tokens: dict[str, bool]` — never private epic IDs, private card IDs, or card counts.
+    """
+
+    __slots__ = ("all_closed", "split_children", "card_done_tokens")
+
+    def __init__(
+        self,
+        *,
+        all_closed: bool,
+        split_children: tuple[str, ...] = (),
+        card_done_tokens: dict[str, bool] | None = None,
+    ) -> None:
+        self.all_closed = bool(all_closed)
+        self.split_children: tuple[str, ...] = tuple(split_children)
+        self.card_done_tokens: dict[str, bool] = dict(card_done_tokens or {})
+
+
 def _read_epic_split_children(
     ep_dir: Path,
     *,
@@ -651,34 +680,37 @@ def _scan_non_posix_epics(
     *,
     exclude_private: bool,
     epic_filter: str | None = None,
-) -> tuple[dict[str, dict[str, str]], list[tuple[Path, str, list[dict[str, Any]]]]]:
+) -> tuple[dict[str, Any], list[tuple[Path, str, list[dict[str, Any]]]]]:
     """Enumerate epics and cards directly from a non-POSIX ``ArtifactStoreProvider``."""
     cs = _storage_spi()
     entries = store.list_refs("specs", viewer=viewer, recursive=True)
     ep_card_refs: dict[str, list[Any]] = {}
-    ep_md_refs: dict[str, Any] = {}
+    ep_priv_card_refs: dict[str, list[Any]] = {}
+    ep_md_refs: dict[str, tuple[Any, str]] = {}
     for entry in entries:
         key = entry.ref.logical_key
         parts = key.split("/")
         if len(parts) >= 4 and parts[0] == "specs" and parts[2] in ("_cns", "_eos"):
             ep_name = parts[1]
-            if epic_filter and not (ep_name == epic_filter or ep_name.startswith(epic_filter + "_")):
-                continue
             if parts[3] == "EPIC.md" and len(parts) == 4:
-                ep_md_refs[ep_name] = entry.ref
+                ep_md_refs[ep_name] = (entry.ref, str(entry.scope_id))
             elif parts[3] == "work" and len(parts) == 5 and parts[4].endswith(".md"):
                 if exclude_private and entry.scope_id != cs.SCOPE_PUBLIC:
+                    ep_priv_card_refs.setdefault(ep_name, []).append(entry.ref)
                     continue
                 ep_card_refs.setdefault(ep_name, []).append(entry.ref)
 
-    epics_index: dict[str, dict[str, str]] = {}
+    epics_index: dict[str, Any] = {}
     scanned_epics: list[tuple[Path, str, list[dict[str, Any]]]] = []
-    for ep_name in sorted(set(ep_card_refs) | set(ep_md_refs)):
+    all_ep_names = sorted(set(ep_card_refs) | set(ep_priv_card_refs) | set(ep_md_refs))
+    for ep_name in all_ep_names:
         ep_id = ep_name
+        ep_md_scope = cs.SCOPE_PUBLIC
         split_children_non_posix: tuple[str, ...] = ()
         if ep_name in ep_md_refs:
+            md_ref, ep_md_scope = ep_md_refs[ep_name]
             try:
-                fm_ep = _split_front_matter(ep_md_refs[ep_name], store=store, viewer=viewer)
+                fm_ep = _split_front_matter(md_ref, store=store, viewer=viewer)
             except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
                 continue
             raw_id = fm_ep.get("id")
@@ -689,6 +721,47 @@ def _scan_non_posix_epics(
                 split_children_non_posix = tuple(
                     str(x).strip() for x in raw_sc if isinstance(x, str) and str(x).strip()
                 )
+        is_priv_ep = exclude_private and (
+            ep_md_scope != cs.SCOPE_PUBLIC or (ep_name in ep_priv_card_refs and ep_name not in ep_card_refs)
+        )
+        if is_priv_ep:
+            priv_refs = sorted(
+                list(ep_priv_card_refs.get(ep_name, ())) + list(ep_card_refs.get(ep_name, ())),
+                key=lambda r: r.logical_key,
+            )
+            p_total = 0
+            p_closed = 0
+            zk_cards: dict[str, bool] = {}
+            for cref in priv_refs:
+                try:
+                    fm = _split_front_matter(cref, store=store, viewer=viewer)
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                    continue
+                if not fm:
+                    continue
+                cid = str(fm.get("id") or Path(cref.logical_key).stem).strip()
+                if not cid:
+                    continue
+                st_val = str(fm.get("status") or "").strip().lower()
+                p_total += 1
+                if st_val in CLOSED_CARD_STATUSES:
+                    p_closed += 1
+                for ep_alias in {ep_id, ep_name}:
+                    zk_cards[cns_privacy.private_ref_token(f"{ep_alias}/{cid}")] = st_val == "done"
+            zk_sc = tuple(
+                x if x.startswith("private-ref:") else cns_privacy.private_ref_token(x)
+                for x in split_children_non_posix
+            )
+            zk_entry = _ZeroKnowledgeBarrierEntry(
+                all_closed=(p_total >= 1 and p_closed == p_total),
+                split_children=zk_sc,
+                card_done_tokens=zk_cards,
+            )
+            epics_index[cns_privacy.private_ref_token(ep_id)] = zk_entry
+            if ep_name != ep_id:
+                epics_index.setdefault(cns_privacy.private_ref_token(ep_name), zk_entry)
+            continue
+
         cards: list[dict[str, Any]] = []
         statuses: dict[str, str] = {}
         moved_map: dict[str, str] = {}
@@ -718,6 +791,12 @@ def _scan_non_posix_epics(
         epics_index[ep_id] = entry_obj
         if ep_name != ep_id:
             epics_index.setdefault(ep_name, entry_obj)
+        if epic_filter and not (
+            ep_name == epic_filter
+            or ep_id == epic_filter
+            or ep_name.startswith(epic_filter + "_")
+        ):
+            continue
         scanned_epics.append((Path("specs") / ep_name, ep_id, cards))
     return epics_index, scanned_epics
 
@@ -742,7 +821,7 @@ def _extract_epic_split_children(epics_index: dict[str, Any], target_epic: str) 
     _key, entry = _resolve_epic_index_entry(epics_index, target_epic)
     if entry is None:
         return ()
-    if isinstance(entry, _EpicStatusesEntry):
+    if isinstance(entry, (_EpicStatusesEntry, _ZeroKnowledgeBarrierEntry)):
         return entry.split_children
     if isinstance(entry, dict) and isinstance(entry.get("split_children"), (list, tuple)):
         return tuple(str(x).strip() for x in entry["split_children"] if isinstance(x, str) and str(x).strip())
@@ -789,62 +868,181 @@ def _extract_epic_card_statuses(epics_index: dict[str, Any], target_epic: str) -
     return statuses
 
 
+def _collect_multi_mount_epics(
+    root_res: Path,
+    *,
+    exclude_private: bool,
+    store: Any = None,
+    viewer: Any = None,
+    epic_filter: str | None = None,
+) -> tuple[dict[str, Any], list[tuple[Path, str, list[dict[str, Any]]]]]:
+    """Scan epics across all ``StoreRegistry.for_repo(root)`` mounts with zero-knowledge private barriers."""
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    if store is not None:
+        if not _is_posix_store(store):
+            return _scan_non_posix_epics(store, eff_viewer, exclude_private=exclude_private, epic_filter=epic_filter)
+        providers_to_scan: list[tuple[str, Any, Path | None]] = [(cs.DEFAULT_MOUNT, store, root_res)]
+    else:
+        reg = cs.StoreRegistry.for_repo(root_res)
+        providers_to_scan = [
+            (mid, reg.get_provider(mid), reg.get_mount_root(mid))
+            for mid in reg.list_mounts()
+        ]
+
+    policy = cns_privacy.load_privacy_policy(root_res)
+    configured_streams = cns_privacy._load_all_configured_streams(root_res)
+    index: dict[str, Any] = {}
+    scanned_epics: list[tuple[Path, str, list[dict[str, Any]]]] = []
+    seen_posix_dirs: set[Path] = set()
+
+    for _mid, m_store, m_root in providers_to_scan:
+        if not _is_posix_store(m_store):
+            np_idx, np_scanned = _scan_non_posix_epics(
+                m_store,
+                eff_viewer,
+                exclude_private=exclude_private,
+                epic_filter=epic_filter,
+            )
+            for k, v in np_idx.items():
+                index.setdefault(k, v)
+            scanned_epics.extend(np_scanned)
+            continue
+
+        scan_root = (m_root or root_res).expanduser().resolve()
+        if scan_root == root_res:
+            epic_dirs = _discover_epic_dirs(root_res, configured_streams, policy, epic_filter=epic_filter)
+        else:
+            epic_dirs = _discover_epic_dirs(scan_root, [], {}, epic_filter=epic_filter)
+
+        per_ep_store = store if store is not None else (m_store if scan_root != root_res else None)
+        mount_min_scope = str(getattr(m_store, "min_scope", None) or getattr(m_store, "default_scope", None) or cs.SCOPE_PUBLIC)
+
+        for ep_dir in epic_dirs:
+            ep_res = ep_dir.resolve()
+            if ep_res in seen_posix_dirs or _is_relocated_tombstone_dir(ep_dir):
+                continue
+            seen_posix_dirs.add(ep_res)
+
+            is_priv_ep = bool(
+                mount_min_scope != cs.SCOPE_PUBLIC
+                or (
+                    scan_root == root_res
+                    and (
+                        cns_config._is_private_epic_root(ep_dir, repo_root=root_res)
+                        or cns_privacy.is_epic_in_private_stream(root_res, ep_dir)
+                    )
+                )
+            )
+            try:
+                eid = _epic_id_for_dir(ep_dir, store=per_ep_store, viewer=eff_viewer, repo_root=scan_root)
+                ep_split_children = _read_epic_split_children(
+                    ep_dir, store=per_ep_store, viewer=eff_viewer, repo_root=scan_root
+                )
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                continue
+
+            cards = _read_epic_cards(ep_dir, store=per_ep_store, viewer=eff_viewer, repo_root=scan_root)
+            if not is_priv_ep:
+                # Also inspect EPIC.md visibility frontmatter if present
+                ep_md = cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md"
+                if ep_md.is_file() and not ep_md.is_symlink():
+                    try:
+                        ep_fm = _split_front_matter(ep_md, store=per_ep_store, viewer=eff_viewer, repo_root=scan_root)
+                        ep_vis = str(ep_fm.get("visibility") or ep_fm.get("scope_id") or "").strip().lower()
+                        if ep_vis in ("private", "local_private", "repo_private") or (ep_vis and ep_vis != "public"):
+                            is_priv_ep = True
+                    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                        continue
+
+            if exclude_private and is_priv_ep:
+                # Record strictly a zero-knowledge barrier boolean under `private-ref:<sha8>` when viewer had read clearance.
+                p_total = 0
+                p_closed = 0
+                zk_cards: dict[str, bool] = {}
+                for meta in cards:
+                    cid = str(meta.get("id") or "").strip()
+                    if not cid:
+                        continue
+                    st_val = str(meta.get("status") or "").strip().lower()
+                    p_total += 1
+                    if st_val in CLOSED_CARD_STATUSES:
+                        p_closed += 1
+                    for ep_alias in {eid, ep_dir.name}:
+                        zk_cards[cns_privacy.private_ref_token(f"{ep_alias}/{cid}")] = st_val == "done"
+                zk_sc = tuple(
+                    x if x.startswith("private-ref:") else cns_privacy.private_ref_token(x)
+                    for x in ep_split_children
+                )
+                zk_entry = _ZeroKnowledgeBarrierEntry(
+                    all_closed=(p_total >= 1 and p_closed == p_total),
+                    split_children=zk_sc,
+                    card_done_tokens=zk_cards,
+                )
+                index[cns_privacy.private_ref_token(eid)] = zk_entry
+                if ep_dir.name != eid:
+                    index.setdefault(cns_privacy.private_ref_token(ep_dir.name), zk_entry)
+                continue
+
+            visible_cards: list[dict[str, Any]] = []
+            statuses: dict[str, str] = {}
+            moved_map: dict[str, str] = {}
+            zk_priv_cards: dict[str, bool] = {}
+            for meta in cards:
+                cid = str(meta.get("id") or "").strip()
+                st_val = str(meta.get("status") or "").strip().lower()
+                if exclude_private and cns_privacy.card_matches_private_policy(
+                    card_meta=meta,
+                    policy=policy,
+                    repo_root=root_res,
+                ):
+                    if cid:
+                        for ep_alias in {eid, ep_dir.name}:
+                            zk_priv_cards[cns_privacy.private_ref_token(f"{ep_alias}/{cid}")] = st_val == "done"
+                    continue
+                visible_cards.append(meta)
+                if cid:
+                    statuses[cid] = st_val
+                    if st_val == "moved" and isinstance(meta.get("moved_to"), str) and meta["moved_to"].strip():
+                        moved_map[cid] = meta["moved_to"].strip()
+
+            entry_obj = _EpicStatusesEntry(statuses, split_children=ep_split_children, moved_to=moved_map)
+            index[eid] = entry_obj
+            if ep_dir.name != eid:
+                index.setdefault(ep_dir.name, entry_obj)
+            if zk_priv_cards:
+                zk_holder = index.get("__zk_cards__")
+                if isinstance(zk_holder, _ZeroKnowledgeBarrierEntry):
+                    zk_holder.card_done_tokens.update(zk_priv_cards)
+                else:
+                    index["__zk_cards__"] = _ZeroKnowledgeBarrierEntry(
+                        all_closed=False,
+                        card_done_tokens=zk_priv_cards,
+                    )
+
+            if epic_filter and not _epic_matches_filter(ep_dir, eid, epic_filter, scan_root):
+                continue
+            scanned_epics.append((ep_dir, eid, visible_cards))
+
+    return index, scanned_epics
+
+
 def _build_epics_index(
     repo_root: Path,
     *,
     exclude_private: bool = False,
     store: Any = None,
     viewer: Any = None,
-) -> dict[str, dict[str, str]]:
-    """Build ``{epic_id: {card_id: status}}`` across discovered repo epics."""
-    cs = _storage_spi()
+) -> dict[str, Any]:
+    """Build ``{epic_id: {card_id: status}}`` across all registered ``StoreRegistry`` mounts."""
     root_res = repo_root.expanduser().resolve()
-    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root_res).get_provider()
-    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    if not _is_posix_store(eff_store):
-        idx, _ = _scan_non_posix_epics(eff_store, eff_viewer, exclude_private=exclude_private)
-        return idx
-    policy = cns_privacy.load_privacy_policy(root_res)
-    configured_streams = cns_privacy._load_all_configured_streams(root_res)
-    epic_dirs = _discover_epic_dirs(root_res, configured_streams, policy)
-
-    index: dict[str, dict[str, str]] = {}
-    for ep_dir in epic_dirs:
-        if _is_relocated_tombstone_dir(ep_dir):
-            continue
-        if exclude_private and (
-            cns_config._is_private_epic_root(ep_dir, repo_root=root_res)
-            or cns_privacy.is_epic_in_private_stream(root_res, ep_dir)
-        ):
-            continue
-        per_ep_store = store
-        try:
-            eid = _epic_id_for_dir(ep_dir, store=per_ep_store, viewer=eff_viewer, repo_root=root_res)
-            split_children = _read_epic_split_children(
-                ep_dir, store=per_ep_store, viewer=eff_viewer, repo_root=root_res
-            )
-        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-            continue
-        statuses: dict[str, str] = {}
-        moved_map: dict[str, str] = {}
-        for meta in _read_epic_cards(ep_dir, store=per_ep_store, viewer=eff_viewer, repo_root=root_res):
-            if exclude_private and cns_privacy.card_matches_private_policy(
-                card_meta=meta,
-                policy=policy,
-                repo_root=root_res,
-            ):
-                continue
-            cid = str(meta.get("id") or "").strip()
-            if cid:
-                st_val = str(meta.get("status") or "").strip().lower()
-                statuses[cid] = st_val
-                if st_val == "moved" and isinstance(meta.get("moved_to"), str) and meta["moved_to"].strip():
-                    moved_map[cid] = meta["moved_to"].strip()
-        entry_obj = _EpicStatusesEntry(statuses, split_children=split_children, moved_to=moved_map)
-        index[eid] = entry_obj
-        if ep_dir.name != eid:
-            index.setdefault(ep_dir.name, entry_obj)
-    return index
+    idx, _ = _collect_multi_mount_epics(
+        root_res,
+        exclude_private=exclude_private,
+        store=store,
+        viewer=viewer,
+    )
+    return idx
 
 
 def _is_card_waiting(status: str, hold: bool) -> bool:
@@ -863,10 +1061,34 @@ def _evaluate_epic_complete_with_split_barriers(
     """Evaluate `epic_complete` honoring recursive `split_children` barriers (fail-closed)."""
     if len(_visited) >= 16:
         return (False, f"epic_complete {target_epic} (split_children barrier depth exceeded)")
-    resolved_key, _entry = _resolve_epic_index_entry(epics_index, target_epic)
+    resolved_key, raw_entry = _resolve_epic_index_entry(epics_index, target_epic)
     canon_key = resolved_key or target_epic
     if canon_key in _visited:
         return (False, f"epic_complete {target_epic} (split_children barrier cycle)")
+
+    if isinstance(raw_entry, _ZeroKnowledgeBarrierEntry):
+        own_met = bool(raw_entry.all_closed)
+        split_children = raw_entry.split_children
+        if not split_children:
+            return (own_met, f"epic_complete {target_epic} ({'closed' if own_met else 'open'})")
+        if not own_met:
+            return (False, f"epic_complete {target_epic} (open; split_children barrier active)")
+        next_visited = _visited | {canon_key}
+        done_children = 0
+        for child_ref in split_children:
+            ch_met, _ch_detail = _evaluate_epic_complete_with_split_barriers(
+                child_ref,
+                epics_index,
+                _visited=next_visited,
+            )
+            if ch_met:
+                done_children += 1
+        all_children_met = done_children == len(split_children)
+        return (
+            all_children_met,
+            f"epic_complete {target_epic} ({'closed' if all_children_met else 'split_children barrier active'})",
+        )
+
     statuses = _extract_epic_card_statuses(epics_index, target_epic)
     if not statuses:
         disp = "redacted/unavailable" if target_epic.startswith("private-ref:") else "not found or empty"
@@ -915,9 +1137,14 @@ def _evaluate_card_done_following_moves(
         nxt = moved_map.get(cur_card, "")
         if not nxt or "/" not in nxt or nxt.startswith("private-ref:"):
             if nxt.startswith("private-ref:"):
-                # Attempt resolution across visible epics only if a visible card matches the token.
+                # 1. Check zero-knowledge private card completion tokens first (zero private ID leak).
+                for cand_val in epics_index.values():
+                    if isinstance(cand_val, _ZeroKnowledgeBarrierEntry) and nxt in cand_val.card_done_tokens:
+                        is_done = bool(cand_val.card_done_tokens[nxt])
+                        return (is_done, "done" if is_done else "moved")
+                # 2. Attempt resolution across visible epics only if a visible card matches the token.
                 matched_pair: tuple[str, str] | None = None
-                for cand_ep in sorted(epics_index.keys()):
+                for cand_ep in sorted(k for k in epics_index.keys() if isinstance(k, str) and not k.startswith("__")):
                     cand_statuses = _extract_epic_card_statuses(epics_index, cand_ep) or {}
                     for cand_cid in sorted(cand_statuses.keys()):
                         if cns_privacy.private_ref_token(f"{cand_ep}/{cand_cid}") == nxt:
@@ -983,6 +1210,7 @@ def evaluate_wake_on(
     epics_index: dict[str, Any] | None = None,
     git_tags: set[str] | None = None,
     today: date | None = None,
+    exclude_private: bool | None = None,
     store: Any = None,
     viewer: Any = None,
 ) -> dict[str, Any]:
@@ -1051,9 +1279,15 @@ def evaluate_wake_on(
 
     eff_epics_index = epics_index
     if eff_epics_index is None and any(k in wake_on for k in ("epic_complete", "card_done")):
+        cs = _storage_spi()
+        eff_exclude_priv = (
+            bool(exclude_private)
+            if exclude_private is not None
+            else bool(viewer is not None and getattr(viewer, "visible", set()).issubset({cs.SCOPE_PUBLIC}))
+        )
         eff_epics_index = _build_epics_index(
             resolved_root,
-            exclude_private=False,
+            exclude_private=eff_exclude_priv,
             store=store,
             viewer=viewer,
         )
@@ -1178,85 +1412,23 @@ def scan_repo_wake_triggers(
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     resolved_root = Path(repo_root).expanduser().resolve()
-    store = store if store is not None else cs.StoreRegistry.for_repo(resolved_root).get_provider()
     eff_today = today if today is not None else _local_today()
 
-    epics_index: dict[str, dict[str, str]] = {}
-    scanned_epics: list[tuple[Path, str, list[dict[str, Any]]]] = []
+    epics_index, scanned_epics = _collect_multi_mount_epics(
+        resolved_root,
+        exclude_private=exclude_private,
+        store=store,
+        viewer=eff_viewer,
+        epic_filter=epic_filter,
+    )
     needs_git_tags = False
+    for _ep_dir, _eid, visible_cards in scanned_epics:
+        for meta in visible_cards:
+            wo = meta.get("wake_on")
+            if isinstance(wo, dict) and "git_tag" in wo:
+                needs_git_tags = True
 
-    if not _is_posix_store(store):
-        epics_index, scanned_epics = _scan_non_posix_epics(
-            store,
-            eff_viewer,
-            exclude_private=exclude_private,
-            epic_filter=epic_filter,
-        )
-        for _ep_dir, _eid, visible_cards in scanned_epics:
-            for meta in visible_cards:
-                wo = meta.get("wake_on")
-                if isinstance(wo, dict) and "git_tag" in wo:
-                    needs_git_tags = True
-    else:
-        policy = cns_privacy.load_privacy_policy(resolved_root)
-        configured_streams = cns_privacy._load_all_configured_streams(resolved_root)
-
-        all_epic_dirs = _discover_epic_dirs(
-            resolved_root,
-            configured_streams,
-            policy,
-            epic_filter=epic_filter,
-        )
-
-        for ep_dir in all_epic_dirs:
-            if _is_relocated_tombstone_dir(ep_dir):
-                continue
-            if exclude_private and (
-                cns_config._is_private_epic_root(ep_dir, repo_root=resolved_root)
-                or cns_privacy.is_epic_in_private_stream(resolved_root, ep_dir)
-            ):
-                continue
-            try:
-                eid = _epic_id_for_dir(ep_dir, store=None, viewer=eff_viewer, repo_root=resolved_root)
-                ep_split_children = _read_epic_split_children(
-                    ep_dir, store=None, viewer=eff_viewer, repo_root=resolved_root
-                )
-            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                continue
-            cards = _read_epic_cards(ep_dir, store=None, viewer=eff_viewer, repo_root=resolved_root)
-            visible_cards = []
-            statuses: dict[str, str] = {}
-            moved_map: dict[str, str] = {}
-            for meta in cards:
-                if exclude_private and cns_privacy.card_matches_private_policy(
-                    card_meta=meta,
-                    policy=policy,
-                    repo_root=resolved_root,
-                ):
-                    continue
-                visible_cards.append(meta)
-                cid = str(meta.get("id") or "").strip()
-                if cid:
-                    st_val = str(meta.get("status") or "").strip().lower()
-                    statuses[cid] = st_val
-                    if st_val == "moved" and isinstance(meta.get("moved_to"), str) and meta["moved_to"].strip():
-                        moved_map[cid] = meta["moved_to"].strip()
-
-            entry_obj = _EpicStatusesEntry(statuses, split_children=ep_split_children, moved_to=moved_map)
-            epics_index[eid] = entry_obj
-            if ep_dir.name != eid:
-                epics_index.setdefault(ep_dir.name, entry_obj)
-
-            if epic_filter and not _epic_matches_filter(ep_dir, eid, epic_filter, resolved_root):
-                continue
-
-            scanned_epics.append((ep_dir, eid, visible_cards))
-            for meta in visible_cards:
-                wo = meta.get("wake_on")
-                if isinstance(wo, dict) and "git_tag" in wo:
-                    needs_git_tags = True
-
-    eff_store_scan = store if store is not None else _storage_spi().StoreRegistry.for_repo(resolved_root).get_provider()
+    eff_store_scan = store if store is not None else cs.StoreRegistry.for_repo(resolved_root).get_provider()
     can_git_tags = needs_git_tags and bool(eff_store_scan.capabilities().supports_git_history)
     git_tags = _list_git_tags(resolved_root) if can_git_tags else set()
 
@@ -1280,6 +1452,7 @@ def scan_repo_wake_triggers(
                 epics_index=epics_index,
                 git_tags=git_tags,
                 today=eff_today,
+                exclude_private=exclude_private,
                 store=store,
                 viewer=eff_viewer,
             )
@@ -1327,8 +1500,10 @@ def scan_repo_wake_triggers(
 # Strict 5-Field UTC Cron Parser & Coalescing Schedule Evaluator (v1.9.0)
 # ---------------------------------------------------------------------------
 
-SCHEDULE_STATE_REL_PATH = ".eos-local/schedule_state.json"
-SCHEDULE_LOCK_REL_PATH = ".eos-local/schedule_state.lock"
+SCHEDULE_STATE_REL_PATH = ".cns-local/schedule_state.json"
+SCHEDULE_LOCK_REL_PATH = ".cns-local/schedule_state.lock"
+_LEGACY_SCHEDULE_STATE_REL_PATH = ".eos-local/schedule_state.json"
+_LEGACY_SCHEDULE_LOCK_REL_PATH = ".eos-local/schedule_state.lock"
 SCHEDULE_STATE_SCHEMA_VERSION = 1
 MIN_SCHEDULE_CADENCE_SECONDS = 60
 
@@ -1900,6 +2075,32 @@ def _inproc_schedule_lock_for(path: Path) -> threading.Lock:
         return lock
 
 
+def _resolve_schedule_rel_paths(
+    root: Path,
+    *,
+    is_posix: bool,
+    for_write: bool,
+) -> tuple[str, str]:
+    """Resolve `.cns-local` schedule state/lock relative paths with `.eos-local` dual-read fallback."""
+    if SCHEDULE_STATE_REL_PATH != ".cns-local/schedule_state.json" or SCHEDULE_LOCK_REL_PATH != ".cns-local/schedule_state.lock":
+        return (SCHEDULE_STATE_REL_PATH, SCHEDULE_LOCK_REL_PATH)
+    if not is_posix:
+        return (SCHEDULE_STATE_REL_PATH, SCHEDULE_LOCK_REL_PATH)
+    state_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
+    try:
+        rel_dir = state_dir.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        rel_dir = state_dir.name
+    primary_state = f"{rel_dir}/schedule_state.json"
+    primary_lock = f"{rel_dir}/schedule_state.lock"
+    if not for_write and primary_state != _LEGACY_SCHEDULE_STATE_REL_PATH:
+        prim_p = root / primary_state
+        leg_p = root / _LEGACY_SCHEDULE_STATE_REL_PATH
+        if not prim_p.exists() and not prim_p.is_symlink() and (leg_p.exists() or leg_p.is_symlink()):
+            return (_LEGACY_SCHEDULE_STATE_REL_PATH, _LEGACY_SCHEDULE_LOCK_REL_PATH)
+    return (primary_state, primary_lock)
+
+
 @contextlib.contextmanager
 def _schedule_state_lock(
     root: Path,
@@ -1911,10 +2112,11 @@ def _schedule_state_lock(
     cs = _storage_spi()
     store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     is_posix = _is_posix_store(store)
+    _state_rel, lock_rel = _resolve_schedule_rel_paths(root, is_posix=is_posix, for_write=True)
     if is_posix:
-        lock_path = _assert_safe_schedule_path(root, SCHEDULE_LOCK_REL_PATH, create_dir=True)
+        lock_path = _assert_safe_schedule_path(root, lock_rel, create_dir=True)
     else:
-        lock_path = root / SCHEDULE_LOCK_REL_PATH
+        lock_path = root / lock_rel
     inproc = _inproc_schedule_lock_for(lock_path)
     with inproc:
         eff_leases = leases
@@ -1968,8 +2170,9 @@ def _load_schedule_state(
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     is_posix = _is_posix_store(store)
+    state_rel, _lock_rel = _resolve_schedule_rel_paths(root, is_posix=is_posix, for_write=False)
     if is_posix:
-        state_path = _assert_safe_schedule_path(root, SCHEDULE_STATE_REL_PATH, create_dir=False)
+        state_path = _assert_safe_schedule_path(root, state_rel, create_dir=False)
         if not state_path.exists():
             return _default_schedule_state()
         if os.name != "nt":
@@ -1982,16 +2185,26 @@ def _load_schedule_state(
                     f"Unsafe permissions 0o{st_mode:03o} on {state_path}; expected 0o600"
                 )
         provider, ref = _resolve_store_and_ref(state_path, store=store, repo_root=root, for_write=False)
-    else:
-        state_path = root / SCHEDULE_STATE_REL_PATH
-        provider, ref = _resolve_store_and_ref(SCHEDULE_STATE_REL_PATH, store=store, repo_root=root, for_write=False)
-
-    try:
         read_res = provider.read(ref, viewer=eff_viewer)
-    except cs.ArtifactNotFoundError:
-        return _default_schedule_state()
-    except OSError as exc:
-        raise ScheduleStateError(f"Failed to read {state_path}: {exc}") from exc
+    else:
+        state_path = root / state_rel
+        provider, ref = _resolve_store_and_ref(state_rel, store=store, repo_root=root, for_write=False)
+        try:
+            read_res = provider.read(ref, viewer=eff_viewer)
+        except cs.ArtifactNotFoundError:
+            if state_rel != _LEGACY_SCHEDULE_STATE_REL_PATH:
+                leg_provider, leg_ref = _resolve_store_and_ref(
+                    _LEGACY_SCHEDULE_STATE_REL_PATH, store=store, repo_root=root, for_write=False
+                )
+                try:
+                    read_res = leg_provider.read(leg_ref, viewer=eff_viewer)
+                    state_path = root / _LEGACY_SCHEDULE_STATE_REL_PATH
+                except cs.ArtifactNotFoundError:
+                    return _default_schedule_state()
+            else:
+                return _default_schedule_state()
+        except OSError as exc:
+            raise ScheduleStateError(f"Failed to read {state_path}: {exc}") from exc
     readable = cs.unwrap_readable(read_res)
     raw_text = readable.as_text()
     if not raw_text.strip():
@@ -2035,12 +2248,13 @@ def _atomic_write_schedule_state(
     cs = _storage_spi()
     store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     is_posix = _is_posix_store(store)
+    state_rel, _lock_rel = _resolve_schedule_rel_paths(root, is_posix=is_posix, for_write=True)
     if is_posix:
-        state_path = _assert_safe_schedule_path(root, SCHEDULE_STATE_REL_PATH, create_dir=True)
+        state_path = _assert_safe_schedule_path(root, state_rel, create_dir=True)
         target_key: Path | str = state_path
     else:
-        state_path = root / SCHEDULE_STATE_REL_PATH
-        target_key = SCHEDULE_STATE_REL_PATH
+        state_path = root / state_rel
+        target_key = state_rel
     serialized = json.dumps(state, indent=2, ensure_ascii=False) + "\n"
     provider, ref = _resolve_store_and_ref(target_key, store=store, repo_root=root, for_write=True)
     res = provider.write_cas(

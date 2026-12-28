@@ -24,6 +24,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import shlex
 import signal
@@ -936,6 +937,43 @@ def _card_lease_keys_for_trie(card: epic_mod.Card) -> list[str]:
     return keys
 
 
+def _cards_cache_key(ep: epic_mod.Epic, viewer: Any = None) -> tuple[str, str]:
+    vid = str(getattr(viewer, "viewer_id", "local_cli") or "local_cli")
+    vis = ",".join(sorted(str(s) for s in (getattr(viewer, "visible", None) or getattr(viewer, "allowed_scopes", None) or ())))
+    return (str(ep.root), f"{vid}:{vis}")
+
+
+def _load_cards_cached(
+    ep: epic_mod.Epic,
+    *,
+    viewer: Any = None,
+    cards_cache: dict[tuple[str, str], tuple[dict[str, epic_mod.Card], list[str]]] | None = None,
+) -> tuple[dict[str, epic_mod.Card], list[str]]:
+    """Load epic cards with optional per-wave snapshot cache to avoid redundant card re-parsing."""
+    if cards_cache is None:
+        if viewer is None:
+            return epic_mod.load_cards(ep)
+        return epic_mod.load_cards(ep, viewer=viewer)
+    ckey = _cards_cache_key(ep, viewer)
+    hit = cards_cache.get(ckey)
+    if hit is not None:
+        return hit
+    loaded = epic_mod.load_cards(ep) if viewer is None else epic_mod.load_cards(ep, viewer=viewer)
+    cards_cache[ckey] = loaded
+    return loaded
+
+
+def _invalidate_epic_cards_cache(
+    ep: epic_mod.Epic,
+    cards_cache: dict[tuple[str, str], tuple[dict[str, epic_mod.Card], list[str]]] | None,
+) -> None:
+    if not cards_cache:
+        return
+    ep_key = str(ep.root)
+    for k in [ck for ck in cards_cache if ck[0] == ep_key]:
+        cards_cache.pop(k, None)
+
+
 def _select_ready_candidates(
     epics: Sequence[epic_mod.Epic],
     *,
@@ -944,6 +982,7 @@ def _select_ready_candidates(
     exclude_private: bool = False,
     viewer: Any = None,
     repo_root: Path,
+    cards_cache: dict[tuple[str, str], tuple[dict[str, epic_mod.Card], list[str]]] | None = None,
 ) -> list[tuple[epic_mod.Epic, epic_mod.Card, bool]]:
     policy = cns_privacy.load_privacy_policy(repo_root)
     cfg_streams = cns_privacy._load_all_configured_streams(repo_root)
@@ -978,7 +1017,7 @@ def _select_ready_candidates(
         )
         if exclude_private and is_priv_epic:
             continue
-        cards, _errs = epic_mod.load_cards(ep, viewer=eff_viewer)
+        cards, _errs = _load_cards_cached(ep, viewer=eff_viewer, cards_cache=cards_cache)
         for c in cards.values():
             if str(getattr(c, "read_state", "readable") or "readable") in ("locked", "redacted"):
                 continue
@@ -1637,22 +1676,33 @@ def _check_diff_in_scope(
     return True, ""
 
 
-def _count_epic_cognitive_cards(ep: epic_mod.Epic) -> dict[str, int]:
+def _count_epic_cognitive_cards(
+    ep: epic_mod.Epic,
+    *,
+    viewer: Any = None,
+    cards_cache: dict[tuple[str, str], tuple[dict[str, epic_mod.Card], list[str]]] | None = None,
+) -> dict[str, int]:
     """Count distinct panel, breakthrough, and design-loop runs currently in ``ep``."""
     try:
-        cards, _errs = epic_mod.load_cards(ep)
+        cards, _errs = _load_cards_cached(ep, viewer=viewer, cards_cache=cards_cache)
     except Exception:  # noqa: BLE001
         return {"panels": 0, "breakthroughs": 0, "designs": 0}
     return cns_config.count_cognitive_methodology_runs((cid, c.meta) for cid, c in cards.items())
 
 
-def _build_active_epic_context(primary_root: Path, ep: epic_mod.Epic) -> dict[str, Any]:
+def _build_active_epic_context(
+    primary_root: Path,
+    ep: epic_mod.Epic,
+    *,
+    viewer: Any = None,
+    cards_cache: dict[tuple[str, str], tuple[dict[str, epic_mod.Card], list[str]]] | None = None,
+) -> dict[str, Any]:
     """Build ``active_epic`` context with real repo-relative ``path`` and live per-epic counts."""
     try:
         rel_ep_path = ep.root.resolve().relative_to(primary_root.resolve()).as_posix()
     except ValueError:
         rel_ep_path = str(ep.root)
-    counts = _count_epic_cognitive_cards(ep)
+    counts = _count_epic_cognitive_cards(ep, viewer=viewer, cards_cache=cards_cache)
     return {
         "id": ep.name,
         "title": ep.name,
@@ -1716,6 +1766,7 @@ def _maybe_auto_spawn_cognitive_workflow(
     profile_name: str,
     claim_epoch: int,
     is_private: bool,
+    card_scope: str | None = None,
     exclude_private: bool,
     dry_run: bool = False,
 ) -> dict[str, Any] | None:
@@ -1795,6 +1846,7 @@ def _maybe_auto_spawn_cognitive_workflow(
             cost_usd=0.0,
             attempt_epoch=claim_epoch,
             is_private=is_private,
+            scope_id=card_scope,
             tags=["auto_spawn", f"blueprint:{bp_slug}"],
         )
     except Exception:  # noqa: BLE001
@@ -2926,6 +2978,27 @@ def _execute_claimed_card_worker(
         except Exception:  # noqa: BLE001
             pass
 
+    try:
+        _w_pol = cns_privacy.load_privacy_policy(primary_root)
+        _w_streams = cns_privacy._load_all_configured_streams(primary_root)
+        _w_ep_lp, _w_ep_sc = _resolve_epic_scope_for_autopilot(
+            ep,
+            repo_root=primary_root,
+            policy=_w_pol,
+            configured_streams=_w_streams,
+        )
+        _w_c_priv, eff_card_scope = _resolve_card_scope_for_autopilot(
+            _w_ep_lp,
+            _w_ep_sc,
+            card,
+            repo_root=primary_root,
+            epic_root=ep.root,
+            policy=_w_pol,
+        )
+        is_private = bool(is_private or _w_c_priv)
+    except Exception:  # noqa: BLE001
+        eff_card_scope = str(card.opt("scope_id") or card.opt("visibility") or ("local_private" if is_private else "public"))
+
     eff_persona: dict[str, Any] | None = dict(persona_spec) if isinstance(persona_spec, Mapping) else None
     eff_route: dict[str, Any] | None = dict(model_route) if isinstance(model_route, Mapping) else None
     persona_route_err = ""
@@ -3017,6 +3090,7 @@ def _execute_claimed_card_worker(
             cost_usd=0.0,
             attempt_epoch=claim_epoch,
             is_private=is_private,
+            scope_id=eff_card_scope,
         )
         _reconcile_on_exit("loss")
         _best_effort_release_remote_lease()
@@ -3075,12 +3149,70 @@ def _execute_claimed_card_worker(
         if campaign_start_monotonic is not None
         else 0.0
     )
-    eff_card_scope = str(card.opt("visibility") or ("local_private" if is_private else "public"))
     eff_scoped_spend_band = cns_adaptive.compute_scoped_spend_band(
         budget_state,
         card_scope=eff_card_scope,
         is_private=is_private,
     )
+    adaptive_cfg = cns_adaptive.load_adaptive_config(
+        primary_root,
+        repo_config=repo_config,
+        warn_on_fallback=False,
+    )
+    adaptive_enabled = bool(adaptive_cfg.get("enabled", True))
+    eff_adaptive_model_id = str(
+        model_id if (model_id and model_id not in ("eos-local", "cns-local")) else runner_spec.name
+    ).strip()
+    card_domain = str(card.opt("domain") or card.opt("lane") or ep.name or "general").strip()
+    card_subtree_id = str(
+        card.opt("subtree_id") or card.opt("parent_card") or card.stage or card.id or "root"
+    ).strip()
+    raw_card_depth = card.opt("depth")
+    try:
+        card_depth = int(raw_card_depth) if raw_card_depth not in (None, "") else (2 if card.opt("parent_card") else 1)
+    except (TypeError, ValueError):
+        card_depth = 2 if card.opt("parent_card") else 1
+    card_strategy = str(card.opt("strategy") or card.opt("methodology") or "direct").strip() or "direct"
+
+    ceremony_eval: dict[str, Any] | None = None
+    bandit_selection: dict[str, Any] | None = None
+    ceremony_level_used = "c0_frontier_primitives"
+    if adaptive_enabled:
+        try:
+            neg_mem_cnt = max(
+                int(card.opt("rewind_count") or 0),
+                int(card.opt("negative_memory_count") or 0),
+            )
+            ceremony_eval = cns_adaptive.evaluate_ceremony_level(
+                primary_root,
+                model_id=eff_adaptive_model_id,
+                domain=card_domain,
+                subtree_id=card_subtree_id,
+                negative_memory_count=neg_mem_cnt,
+                spend_band=eff_scoped_spend_band,
+                depth_within_ceiling_12=(card_depth <= 12),
+                config=adaptive_cfg,
+            )
+            ceremony_level_used = str(ceremony_eval.get("ceremony_level") or "c0_frontier_primitives")
+            extra_persona_model_env["CNS_CEREMONY_LEVEL"] = str(ceremony_eval.get("short_label") or "C0")
+            bandit_selection = cns_adaptive.select_bandit_arm(
+                primary_root,
+                admissible_arms=[
+                    {
+                        "strategy": card_strategy,
+                        "model_profile": model_profile_name or eff_profile.name,
+                        "ceremony_level": ceremony_level_used,
+                    }
+                ],
+                scope_id=eff_card_scope,
+                domain=card_domain,
+                depth_band=f"d{min(12, max(1, card_depth))}",
+                egress_policy=str(eff_route.get("egress_policy") or "any"),
+                config=adaptive_cfg,
+            )
+        except Exception:  # noqa: BLE001
+            ceremony_eval = None
+            bandit_selection = None
 
     startup_ctx = ctx_mw.build_context(
         active_card=active_card_ctx,
@@ -3091,6 +3223,8 @@ def _execute_claimed_card_worker(
         campaign_elapsed_seconds=eff_campaign_elapsed_env,
         campaign_wall_cap_seconds=campaign_wall_cap_seconds,
         scoped_spend_band=eff_scoped_spend_band,
+        l_meta_plateau=bool(ceremony_eval and ceremony_eval.get("stall_detected")),
+        adaptive_config=adaptive_cfg,
     )
     auto_spawn_info = _maybe_auto_spawn_cognitive_workflow(
         primary_root=primary_root,
@@ -3105,6 +3239,7 @@ def _execute_claimed_card_worker(
         profile_name=eff_profile.name,
         claim_epoch=claim_epoch,
         is_private=is_private,
+        card_scope=eff_card_scope,
         exclude_private=exclude_private,
         dry_run=False,
     )
@@ -3120,6 +3255,18 @@ def _execute_claimed_card_worker(
     is_cloud_runner = runner_spec.execution_env == "cloud"
     is_remote_submit = runner_spec.delivery_mode == "remote_submit"
     effective_base_prompt = startup_ctx["rendered_prompt"]
+    if (
+        not is_cloud_runner
+        and ceremony_eval is not None
+        and str(ceremony_eval.get("short_label") or "C0") in ("C1", "C2")
+    ):
+        c_dirs = ceremony_eval.get("directives") or {}
+        c_notes: list[str] = [f"- Active ceremony level: {ceremony_eval.get('short_label')} ({ceremony_level_used})"]
+        if c_dirs.get("enforce_contract_first"):
+            c_notes.append("- Enforce contract-first verification before expanding edits.")
+        if c_dirs.get("tighter_file_scope_cap"):
+            c_notes.append("- Keep diff minimal and strictly confined to declared owns_paths.")
+        effective_base_prompt = effective_base_prompt + "\n\n## Adaptive Ceremony Directives\n" + "\n".join(c_notes)
     cloud_brief_result: dict[str, Any] | None = None
     if is_cloud_runner:
         pre_spawn_cloud_gate = _evaluate_runner_cloud_gate(
@@ -3265,6 +3412,7 @@ def _execute_claimed_card_worker(
             cost_usd=0.0,
             attempt_epoch=claim_epoch,
             is_private=is_private,
+            scope_id=eff_card_scope,
         )
         _reconcile_on_exit("loss")
         _best_effort_release_remote_lease()
@@ -3530,6 +3678,48 @@ def _execute_claimed_card_worker(
                     repo_config=repo_config,
                 )
 
+            last_stall_probe_m = 0.0
+
+            def _spawn_stall_probe() -> dict[str, Any]:
+                nonlocal last_stall_probe_m
+                if not adaptive_enabled:
+                    return {"tripped": False}
+                now_sp = time.monotonic()
+                if (now_sp - last_stall_probe_m) < 2.0:
+                    return {"tripped": False}
+                last_stall_probe_m = now_sp
+                try:
+                    wh_doc = cns_autopilot_kernel.load_wave_history(primary_root)
+                    sub_evs = [
+                        ev
+                        for ev in (wh_doc.get("events") or ())
+                        if isinstance(ev, Mapping)
+                        and (
+                            str(ev.get("card_uid") or "") == card_uid
+                            or (card_subtree_id and str(ev.get("subtree_id") or "") == card_subtree_id)
+                        )
+                    ]
+                    spawn_cnt = sum(
+                        1
+                        for ev in sub_evs
+                        if str(ev.get("kind") or "") in ("subtask_spawn", "self_heal_retry", "wave_outcome")
+                    )
+                    waves_seen = len({int(ev.get("wave") or 1) for ev in sub_evs})
+                    ver_wins = sum(
+                        1
+                        for ev in sub_evs
+                        if str(ev.get("outcome") or "").lower() == "win"
+                        and bool(ev.get("verify_receipt_sha") or ev.get("receipt_verified") is True)
+                    )
+                    return watchdog.check_spawn_stall_breaker(
+                        spawn_cnt,
+                        waves_seen,
+                        ver_wins,
+                        config=adaptive_cfg,
+                    )
+                except Exception:  # noqa: BLE001
+                    return {"tripped": False}
+
             try:
                 wd_res = watchdog.run_with_watchdog(
                     attempt_argv,
@@ -3549,6 +3739,7 @@ def _execute_claimed_card_worker(
                     idle_timeout_seconds=eff_idle_timeout,
                     repeat_output_threshold=eff_repeat_threshold,
                     repeat_output_window_seconds=eff_repeat_window,
+                    spawn_stall_probe_fn=_spawn_stall_probe,
                 )
             finally:
                 if presence_registered:
@@ -3921,6 +4112,11 @@ def _execute_claimed_card_worker(
                             files=diff_details["changed_paths"],
                             failed_tests=failed_cnt,
                             passed_tests=passed_cnt,
+                            scope_id=eff_card_scope,
+                            is_private=is_private,
+                            model_id=eff_adaptive_model_id,
+                            domain=card_domain,
+                            subtree_id=card_subtree_id,
                         )
                         prior_signatures.append(sh_eval["failure_signature"])
                         prev_failed_tests = failed_cnt
@@ -3942,6 +4138,13 @@ def _execute_claimed_card_worker(
                         files=diff_details["changed_paths"],
                         failed_tests=failed_cnt,
                         passed_tests=passed_cnt,
+                        scope_id=eff_card_scope,
+                        is_private=is_private,
+                        model_id=eff_adaptive_model_id,
+                        domain=card_domain,
+                        subtree_id=card_subtree_id,
+                        repeat_signature=bool(sh_eval.get("gate_decision") == "deny_repeat_signature"),
+                        inverse_patch_detected=bool(sh_eval.get("gate_decision") == "deny_inverse_patch_churn"),
                     )
                     hook_denied_reason = f"self_heal_blocked:{sh_eval['gate_decision']}"
                     break
@@ -4024,6 +4227,11 @@ def _execute_claimed_card_worker(
                             diff_hash=sh_eval["diff_hash"],
                             inverse_diff_hash=sh_eval["inverse_diff_hash"],
                             files=diff_details["changed_paths"],
+                            scope_id=eff_card_scope,
+                            is_private=is_private,
+                            model_id=eff_adaptive_model_id,
+                            domain=card_domain,
+                            subtree_id=card_subtree_id,
                         )
                         prior_signatures.append(sh_eval["failure_signature"])
                         retries_used += 1
@@ -4188,6 +4396,22 @@ def _execute_claimed_card_worker(
                     max_consecutive_failures=max_consecutive_failures,
                 )
                 loss_cost_cm = _effective_cost_for_ledger()
+                cns_autopilot_kernel.record_wave_history_event(
+                    primary_root,
+                    epic_id=ep.name,
+                    card_id=card.id,
+                    card_uid=card_uid,
+                    wave=wave_number,
+                    kind="wave_outcome",
+                    outcome="loss",
+                    failure_signature=str(cm_res["reason"])[:128],
+                    files=diff_details["changed_paths"],
+                    scope_id=eff_card_scope,
+                    is_private=is_private,
+                    model_id=eff_adaptive_model_id,
+                    domain=card_domain,
+                    subtree_id=card_subtree_id,
+                )
                 ledger.record_outcome(
                     "loss",
                     card_uid=card_uid,
@@ -4202,7 +4426,31 @@ def _execute_claimed_card_worker(
                     cost_usd=loss_cost_cm,
                     attempt_epoch=claim_epoch,
                     is_private=is_private,
+                    scope_id=eff_card_scope,
                 )
+                cm_bandit_out: dict[str, Any] | None = None
+                cm_dossier_out: dict[str, Any] | None = None
+                if adaptive_enabled:
+                    try:
+                        cm_bandit_out = cns_adaptive.record_bandit_outcome(
+                            primary_root,
+                            scope_id=eff_card_scope,
+                            domain=card_domain,
+                            depth_band=f"d{min(12, max(1, card_depth))}",
+                            failure_category="verify_fail",
+                            egress_policy=str(eff_route.get("egress_policy") or "any"),
+                            strategy=card_strategy,
+                            model_profile=model_profile_name or eff_profile.name,
+                            ceremony_level=ceremony_level_used,
+                            depth=card_depth,
+                            rollup_id=f"{card_uid}:e{claim_epoch}:cm_loss",
+                            verified_win=False,
+                            total_subtree_cost_usd=float(loss_cost_cm or 0.0),
+                            parent_reservation_usd=_effective_reservation_usd_for_runner(eff_limits, runner_spec),
+                            config=adaptive_cfg,
+                        )
+                    except Exception:  # noqa: BLE001
+                        cm_bandit_out = None
                 _best_effort_release_remote_lease()
                 return {
                     "card_uid": card_uid,
@@ -4220,6 +4468,9 @@ def _execute_claimed_card_worker(
                     "session_cost_usd": _effective_cost_for_session(),
                     "persona": persona_slug or None,
                     "model_route": eff_route,
+                    "ceremony": ceremony_eval,
+                    "bandit": cm_bandit_out or bandit_selection,
+                    "impossibility_dossier": cm_dossier_out,
                     "consult": consult_info,
                     "auto_spawned": auto_spawn_info,
                     "worktree": str(worktree_path),
@@ -4303,6 +4554,25 @@ def _execute_claimed_card_worker(
                 release_kwargs["accept_worktree"] = f"Autopilot v2 verified ({card_uid})"
             epic_mod.release_card(ep, card.id, **release_kwargs)
             _best_effort_release_remote_lease()
+            raw_v_sha = str(
+                verify_res.get("receipt_sha256")
+                or verify_res.get("sha256")
+                or verify_res.get("verify_receipt_sha")
+                or ""
+            ).strip()
+            if not re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", raw_v_sha):
+                raw_v_sha = hashlib.sha256(
+                    json.dumps(
+                        {
+                            "card_uid": card_uid,
+                            "claim_epoch": claim_epoch,
+                            "verify": verify_res,
+                            "auditor": cm_res.get("auditor_name") or "cross-model-verifier",
+                        },
+                        sort_keys=True,
+                        default=str,
+                    ).encode("utf-8")
+                ).hexdigest()
             cns_autopilot_kernel.record_wave_history_event(
                 primary_root,
                 epic_id=ep.name,
@@ -4312,6 +4582,13 @@ def _execute_claimed_card_worker(
                 kind="wave_outcome",
                 outcome="win",
                 files=diff_details["changed_paths"],
+                scope_id=eff_card_scope,
+                is_private=is_private,
+                model_id=eff_adaptive_model_id,
+                domain=card_domain,
+                subtree_id=card_subtree_id,
+                verify_receipt_sha=raw_v_sha,
+                receipt_verified=True,
             )
             final_outcome = "win"
             win_v2_cost = _effective_cost_for_ledger()
@@ -4340,7 +4617,30 @@ def _execute_claimed_card_worker(
                 cost_usd=win_v2_cost,
                 attempt_epoch=claim_epoch,
                 is_private=is_private,
+                scope_id=eff_card_scope,
             )
+            win_bandit_out: dict[str, Any] | None = None
+            if adaptive_enabled:
+                try:
+                    win_bandit_out = cns_adaptive.record_bandit_outcome(
+                        primary_root,
+                        scope_id=eff_card_scope,
+                        domain=card_domain,
+                        depth_band=f"d{min(12, max(1, card_depth))}",
+                        egress_policy=str(eff_route.get("egress_policy") or "any"),
+                        strategy=card_strategy,
+                        model_profile=model_profile_name or eff_profile.name,
+                        ceremony_level=ceremony_level_used,
+                        depth=card_depth,
+                        rollup_id=f"{card_uid}:e{claim_epoch}",
+                        verified_win=True,
+                        verify_receipt_sha=raw_v_sha,
+                        total_subtree_cost_usd=float(win_v2_cost or 0.0),
+                        parent_reservation_usd=_effective_reservation_usd_for_runner(eff_limits, runner_spec),
+                        config=adaptive_cfg,
+                    )
+                except Exception:  # noqa: BLE001
+                    win_bandit_out = None
             win_tier = 1 if (
                 budget_state.get("spend_band") == "amber"
                 or (eff_timeout > 0.0 and total_wall_seconds > (eff_timeout * 0.70))
@@ -4358,6 +4658,8 @@ def _execute_claimed_card_worker(
                 "cost_usd": win_v2_cost,
                 "session_cost_usd": _effective_cost_for_session(),
                 "persona": persona_slug or None,
+                "ceremony": ceremony_eval,
+                "bandit": win_bandit_out or bandit_selection,
                 "model_route": eff_route,
                 "consult": consult_info,
                 "auto_spawned": auto_spawn_info,
@@ -4425,6 +4727,26 @@ def _execute_claimed_card_worker(
                 max_consecutive_failures=max_consecutive_failures,
             )
         loss_cost_fail = _effective_cost_for_ledger()
+        if not _is_external_or_systemic_halt_reason(fail_reason) and not str(fail_reason).startswith("self_heal_blocked:"):
+            try:
+                cns_autopilot_kernel.record_wave_history_event(
+                    primary_root,
+                    epic_id=ep.name,
+                    card_id=card.id,
+                    card_uid=card_uid,
+                    wave=wave_number,
+                    kind="wave_outcome",
+                    outcome="loss",
+                    failure_signature=str(fail_reason)[:128],
+                    files=diff_details["changed_paths"],
+                    scope_id=eff_card_scope,
+                    is_private=is_private,
+                    model_id=eff_adaptive_model_id,
+                    domain=card_domain,
+                    subtree_id=card_subtree_id,
+                )
+            except Exception:  # noqa: BLE001
+                pass
         ledger.record_outcome(
             "loss",
             card_uid=card_uid,
@@ -4439,7 +4761,91 @@ def _execute_claimed_card_worker(
             cost_usd=loss_cost_fail,
             attempt_epoch=claim_epoch,
             is_private=is_private,
+            scope_id=eff_card_scope,
         )
+        fail_bandit_out: dict[str, Any] | None = None
+        fail_dossier_out: dict[str, Any] | None = None
+        if adaptive_enabled and not _is_external_or_systemic_halt_reason(fail_reason):
+            try:
+                fail_bandit_out = cns_adaptive.record_bandit_outcome(
+                    primary_root,
+                    scope_id=eff_card_scope,
+                    domain=card_domain,
+                    depth_band=f"d{min(12, max(1, card_depth))}",
+                    failure_category=fail_cat,
+                    egress_policy=str(eff_route.get("egress_policy") or "any"),
+                    strategy=card_strategy,
+                    model_profile=model_profile_name or eff_profile.name,
+                    ceremony_level=ceremony_level_used,
+                    depth=card_depth,
+                    rollup_id=f"{card_uid}:e{claim_epoch}:loss",
+                    verified_win=False,
+                    total_subtree_cost_usd=float(loss_cost_fail or 0.0),
+                    parent_reservation_usd=_effective_reservation_usd_for_runner(eff_limits, runner_spec),
+                    config=adaptive_cfg,
+                )
+                post_doc = cns_adaptive.load_bandit_posteriors(primary_root, scope_id=eff_card_scope)
+                ctx_k = (fail_bandit_out or {}).get("context_key") or ""
+                ctx_arms_map = (post_doc.get("contexts") or {}).get(ctx_k) or {}
+                arm_posteriors_list = [
+                    {"arm_key": ak, "alpha": float(av.get("alpha", 1.0)), "beta": float(av.get("beta", 1.0))}
+                    for ak, av in ctx_arms_map.items()
+                    if isinstance(av, Mapping)
+                ]
+                wh_all = cns_autopilot_kernel.load_wave_history(primary_root)
+                models_for_card = sorted(
+                    {
+                        str(ev.get("model_id") or "").strip()
+                        for ev in (wh_all.get("events") or ())
+                        if isinstance(ev, Mapping)
+                        and str(ev.get("card_uid") or "") == card_uid
+                        and str(ev.get("model_id") or "").strip()
+                    }
+                    | ({eff_adaptive_model_id} if eff_adaptive_model_id else set())
+                )
+                families_tried = sorted(
+                    {
+                        cns_llm_router.resolve_model_family(m) if cns_llm_router.resolve_model_family(m) != "unknown" else m
+                        for m in models_for_card
+                    }
+                )
+                is_kernel_false = bool(
+                    card.opt("kernel_falsified")
+                    or "kernel_falsified" in str(fail_reason).lower()
+                )
+                raw_ep_rank = card.opt("epistemic_rank")
+                eff_ep_rank = int(raw_ep_rank) if raw_ep_rank not in (None, "") else (3 if is_kernel_false else 0)
+                esc_cnt = int((q_rec_fail or {}).get("failure_count") or 0)
+                trig_chk = cns_adaptive.should_trigger_impossibility_dossier(
+                    kernel_falsified=is_kernel_false,
+                    epistemic_rank=eff_ep_rank,
+                    arm_posteriors=arm_posteriors_list,
+                    model_families_tried=families_tried,
+                    escalations_count=esc_cnt,
+                    config=adaptive_cfg,
+                )
+                if trig_chk.get("triggered"):
+                    fail_dossier_out = cns_adaptive.emit_impossibility_dossier(
+                        primary_root,
+                        goal_id=card.id,
+                        epic_id=ep.name,
+                        scope_id=eff_card_scope,
+                        trigger_reason=str(trig_chk.get("reason") or "kernel_falsified"),
+                        kernel_counterexample=str(fail_reason)[:500],
+                        strategies_attempted=[card_strategy],
+                        models_tried=models_for_card,
+                        total_cost_usd=float(loss_cost_fail or 0.0),
+                        card_meta=card.meta,
+                        blocked_cards=[card_uid, card.id],
+                        target_paths=owns_paths,
+                        locked_stmt_paths=card.lst("locked_stmt_paths"),
+                        reframe_generation=int(card.opt("reframe_generation") or 0),
+                        spend_band=eff_scoped_spend_band,
+                        master_policy=master_policy,
+                        config=adaptive_cfg,
+                    )
+            except Exception:  # noqa: BLE001
+                pass
         _best_effort_release_remote_lease()
         fail_tier = 3 if (is_tier3_reason or bool((fuse_fail or {}).get("tripped"))) else 2
         return {
@@ -4456,6 +4862,9 @@ def _execute_claimed_card_worker(
             "parsed_cost_usd": parsed_cost_usd,
             "cost_usd": loss_cost_fail,
             "session_cost_usd": _effective_cost_for_session(),
+            "ceremony": ceremony_eval,
+            "bandit": fail_bandit_out or bandit_selection,
+            "impossibility_dossier": fail_dossier_out,
             "worktree": str(worktree_path),
             "branch": branch_name,
             "diffstat": diffstat,
@@ -4870,6 +5279,7 @@ def _dispatch_epic_impl(
             )
         ]
 
+    wave_cards_cache: dict[tuple[str, str], tuple[dict[str, epic_mod.Card], list[str]]] = {}
     candidates = _select_ready_candidates(
         epics,
         max_count=max(1, available_slots),
@@ -4877,6 +5287,7 @@ def _dispatch_epic_impl(
         exclude_private=exclude_private,
         viewer=eff_viewer_dispatch,
         repo_root=primary_root,
+        cards_cache=wave_cards_cache,
     ) if available_slots > 0 else []
     if candidates:
         fence_active = all(
@@ -4991,7 +5402,7 @@ def _dispatch_epic_impl(
                 if exclude_private and (q_ep_is_lp or q_ep_scope != "public"):
                     continue
                 try:
-                    q_cards, _q_errs = epic_mod.load_cards(q_ep, viewer=eff_viewer_dispatch)
+                    q_cards, _q_errs = _load_cards_cached(q_ep, viewer=eff_viewer_dispatch, cards_cache=wave_cards_cache)
                 except Exception:
                     continue
                 for q_card in q_cards.values():
@@ -5038,7 +5449,7 @@ def _dispatch_epic_impl(
                     if exclude_private and (q_ep_is_lp or q_ep_scope != "public"):
                         continue
                     try:
-                        q_cards, _ = epic_mod.load_cards(q_ep, viewer=eff_viewer_dispatch)
+                        q_cards, _ = _load_cards_cached(q_ep, viewer=eff_viewer_dispatch, cards_cache=wave_cards_cache)
                     except Exception:
                         continue
                     for q_card in epic_mod.ready_cards(q_cards, repo_root=primary_root, epic=q_ep, viewer=eff_viewer_dispatch):
@@ -5174,7 +5585,7 @@ def _dispatch_epic_impl(
             if exclude_private and (b_ep_is_lp or b_ep_scope != "public"):
                 continue
             try:
-                b_cards, _ = epic_mod.load_cards(b_ep, viewer=eff_viewer_dispatch)
+                b_cards, _ = _load_cards_cached(b_ep, viewer=eff_viewer_dispatch, cards_cache=wave_cards_cache)
             except Exception:
                 continue
             target_b_card = b_cards.get(card_id)
@@ -5238,7 +5649,7 @@ def _dispatch_epic_impl(
                 continue
             if _q_ep_name not in _ep_cards_cache:
                 try:
-                    _loaded_q_cards, _ = epic_mod.load_cards(_q_ep_obj, viewer=eff_viewer_dispatch)
+                    _loaded_q_cards, _ = _load_cards_cached(_q_ep_obj, viewer=eff_viewer_dispatch, cards_cache=wave_cards_cache)
                 except Exception:  # noqa: BLE001 — fail closed on unreadable cards
                     _loaded_q_cards = {}
                 _ep_cards_cache[_q_ep_name] = _loaded_q_cards
@@ -5451,7 +5862,12 @@ def _dispatch_epic_impl(
                 status_override="todo",
                 eff_persona=p_spec_d,
             )
-            ae_dict = _build_active_epic_context(primary_root, ep)
+            ae_dict = _build_active_epic_context(
+                primary_root,
+                ep,
+                viewer=eff_viewer_dispatch,
+                cards_cache=wave_cards_cache,
+            )
             ctx_pkt = ctx_mw.build_context(
                 active_card=ac_dict,
                 active_epic=ae_dict,
@@ -5915,6 +6331,7 @@ def _dispatch_epic_impl(
             continue
 
         # Phase 2: Post-claim metadata reload & journal entry; compensate claim/worktree on any failure.
+        _invalidate_epic_cards_cache(ep, wave_cards_cache)
         claimed_card = None
         claim_epoch = next_epoch
         actual_claim_sid = worker_session_id

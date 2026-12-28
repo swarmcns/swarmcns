@@ -38,8 +38,10 @@ import hashlib
 import json
 import logging
 import math
+import os
 import random
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -47,12 +49,13 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 try:
-    from . import cns_config, cns_scale, cns_storage, cns_storage_git
+    from . import cns_config, cns_scale, cns_storage, cns_storage_git, cns_storage_leases
 except ImportError:  # pragma: no cover - direct framework/ import path
     import cns_config  # type: ignore[no-redef]
     import cns_scale  # type: ignore[no-redef]
     import cns_storage  # type: ignore[no-redef]
     import cns_storage_git  # type: ignore[no-redef]
+    import cns_storage_leases  # type: ignore[no-redef]
 
 
 _LOGGER = logging.getLogger("cns_adaptive")
@@ -70,6 +73,17 @@ HARD_MAX_STARTUP_TOKENS: int = 1200
 HARD_MIN_EPSILON_FLOOR: float = 0.10
 HARD_MAX_REFRAME_GENERATIONS: int = 2
 HARD_MAX_SUBTREE_DEPTH: int = 12
+
+MAX_CEREMONY_ARMS: int = 512
+MAX_BANDIT_CONTEXTS: int = 256
+MAX_BANDIT_ARMS_PER_CONTEXT: int = 64
+MAX_DOMAIN_PRIORS: int = 128
+
+_ADAPTIVE_INPROC_LOCKS_GUARD = threading.Lock()
+_ADAPTIVE_INPROC_LOCKS: dict[str, threading.RLock] = {}
+
+_ADMITTED_SKILLS_CACHE_LOCK = threading.Lock()
+_ADMITTED_SKILLS_CACHE: dict[tuple[str, bool], tuple[tuple[Any, ...], dict[str, Any], list[dict[str, Any]]]] = {}
 
 DEFAULT_ADAPTIVE_CONFIG_FALLBACK: dict[str, Any] = {
     "enabled": True,
@@ -239,22 +253,141 @@ def _storage_viewer(viewer: cns_storage.ViewerContext | None, *, exclude_private
     return cns_storage.ViewerContext.local_cli()
 
 
+def _normalize_scope(raw_scope: str | None, *, default: str = cns_storage.SCOPE_LOCAL_PRIVATE) -> str:
+    raw = str(raw_scope or "").strip().lower()
+    if not raw:
+        return default
+    if cns_storage.is_valid_scope_id(raw):
+        return raw
+    return cns_storage.SCOPE_LOCAL_PRIVATE
+
+
+def _is_legacy_record_private(rec: Mapping[str, Any], repo_root: Path | None = None) -> bool:
+    """Cross-check legacy record privacy flags and repo stream/card privacy policy."""
+    raw_priv = rec.get("is_private")
+    if raw_priv is True or (isinstance(raw_priv, str) and raw_priv.strip().lower() in ("true", "yes", "1")) or (
+        isinstance(raw_priv, int) and not isinstance(raw_priv, bool) and raw_priv == 1
+    ):
+        return True
+    vis = str(rec.get("visibility") or "").strip().lower()
+    if vis in ("private", "local_private", "repo_private"):
+        return True
+    try:
+        if __package__:
+            from . import cns_autopilot_kernel as _kernel
+        else:
+            import cns_autopilot_kernel as _kernel  # type: ignore[no-redef]
+        priv_epics, priv_uids = _kernel._collect_private_epic_scope(repo_root) if repo_root is not None else (set(), set())
+        return bool(
+            _kernel._is_private_record(
+                rec,
+                private_epic_ids=priv_epics,
+                private_card_uids=priv_uids,
+                repo_root=repo_root,
+            )
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _resolve_record_scope_fail_closed(
+    rec: Mapping[str, Any],
+    *,
+    repo_root: Path | None = None,
+) -> str:
+    """Resolve authoritative record scope; fail-closed to ``SCOPE_LOCAL_PRIVATE`` when ``scope_id`` is absent."""
+    raw_sc = str(rec.get("scope_id") or "").strip().lower()
+    if not raw_sc:
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    norm = _normalize_scope(raw_sc, default=cns_storage.SCOPE_LOCAL_PRIVATE)
+    if norm == cns_storage.SCOPE_PUBLIC and _is_legacy_record_private(rec, repo_root=repo_root):
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    return norm
+
+
+def _filter_multi_scope_container_doc(
+    doc: Any,
+    *,
+    viewer: cns_storage.ViewerContext,
+    repo_root: Path,
+) -> Any:
+    """Filter multi-scope `.cns-local/*` JSON containers strictly to records visible to `viewer`."""
+    if isinstance(doc, list):
+        return [
+            item
+            for item in doc
+            if isinstance(item, Mapping)
+            and _scope_visible(_resolve_record_scope_fail_closed(item, repo_root=repo_root), viewer)
+        ]
+    if not isinstance(doc, Mapping):
+        return doc
+    # Single-scope observational memory shard carries top-level `scope_id`
+    if "scope_id" in doc and ("retained" in doc or "digest_markdown" in doc):
+        doc_sc = _resolve_record_scope_fail_closed(doc, repo_root=repo_root)
+        return dict(doc) if _scope_visible(doc_sc, viewer) else None
+    out = dict(doc)
+    if isinstance(out.get("events"), list):
+        out["events"] = [
+            e
+            for e in out["events"]
+            if isinstance(e, Mapping)
+            and _scope_visible(_resolve_record_scope_fail_closed(e, repo_root=repo_root), viewer)
+        ]
+    if isinstance(out.get("gaps"), list):
+        out["gaps"] = [
+            g
+            for g in out["gaps"]
+            if isinstance(g, Mapping)
+            and _scope_visible(_resolve_record_scope_fail_closed(g, repo_root=repo_root), viewer)
+        ]
+    if isinstance(out.get("contexts"), Mapping):
+        out["contexts"] = {
+            str(k): copy.deepcopy(v)
+            for k, v in out["contexts"].items()
+            if _scope_visible(_normalize_scope(str(k).split("|", 1)[0], default=cns_storage.SCOPE_LOCAL_PRIVATE), viewer)
+        }
+    if isinstance(out.get("domain_priors"), Mapping):
+        out["domain_priors"] = {
+            str(k): copy.deepcopy(v)
+            for k, v in out["domain_priors"].items()
+            if _scope_visible(_normalize_scope(str(k).split("|", 1)[0], default=cns_storage.SCOPE_LOCAL_PRIVATE), viewer)
+        }
+    if isinstance(out.get("credited_rollups"), list):
+        out["credited_rollups"] = [
+            k
+            for k in out["credited_rollups"]
+            if _scope_visible(_normalize_scope(str(k).split("::", 1)[0], default=cns_storage.SCOPE_LOCAL_PRIVATE), viewer)
+        ]
+    return out
+
+
 def _spi_read_json(
     repo_root: Path,
     rel_key: str,
     default: Any,
     *,
     viewer: cns_storage.ViewerContext | None = None,
+    allow_scoped_container_filter: bool = False,
 ) -> Any:
-    """Read a repo-confined JSON artifact strictly via ``cns_storage`` SPI."""
+    """Read a repo-confined JSON artifact strictly via ``cns_storage`` SPI respecting ``viewer``."""
     eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
     clean_key = str(rel_key or "").replace("\\", "/").lstrip("/")
     reg = cns_storage.StoreRegistry.for_repo(repo_root)
     ref = cns_storage.ObjRef(cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT, clean_key)
     provider = reg.provider_for(ref)
+    used_container_unwrap = False
     try:
         res = provider.read(ref, viewer=eff_viewer)
+        if (
+            not isinstance(res, cns_storage.Readable)
+            and allow_scoped_container_filter
+            and clean_key.startswith((".cns-local/", ".eos-local/"))
+        ):
+            res = provider.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+            used_container_unwrap = True
     except FileNotFoundError:
+        return copy.deepcopy(default)
+    except cns_storage.ArtifactNotFoundError:
         return copy.deepcopy(default)
     except cns_storage.ArtifactLockedError:
         return copy.deepcopy(default)
@@ -267,10 +400,107 @@ def _spi_read_json(
     if not raw_bytes:
         return copy.deepcopy(default)
     try:
-        return json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
     except json.JSONDecodeError as exc:
         _LOGGER.warning("cns_adaptive invalid JSON in %s: %s", clean_key, exc)
         return copy.deepcopy(default)
+    if used_container_unwrap or allow_scoped_container_filter:
+        filtered = _filter_multi_scope_container_doc(parsed, viewer=eff_viewer, repo_root=repo_root)
+        return copy.deepcopy(default) if filtered is None else filtered
+    return parsed
+
+
+def _adaptive_inproc_lock(lock_key: str) -> threading.RLock:
+    with _ADAPTIVE_INPROC_LOCKS_GUARD:
+        lk = _ADAPTIVE_INPROC_LOCKS.get(lock_key)
+        if lk is None:
+            lk = threading.RLock()
+            _ADAPTIVE_INPROC_LOCKS[lock_key] = lk
+        return lk
+
+
+def _evict_lru_mapping(
+    items: dict[str, Any],
+    max_size: int,
+    *,
+    ts_fn: Callable[[Any], str] | None = None,
+) -> dict[str, Any]:
+    if len(items) <= max_size:
+        return items
+    key_fn = ts_fn or (lambda v: str(v.get("updated_at") or "") if isinstance(v, Mapping) else "")
+    ordered = sorted(items.items(), key=lambda kv: (key_fn(kv[1]), kv[0]))
+    keep = ordered[-max_size:]
+    return {k: v for k, v in keep}
+
+
+def _spi_update_json_0600_cas(
+    repo_root: Path,
+    rel_key: str,
+    lock_name: str,
+    default_factory: Callable[[], dict[str, Any]],
+    mutator_fn: Callable[[dict[str, Any]], tuple[dict[str, Any] | None, Any]],
+    *,
+    scope_id: str = cns_storage.SCOPE_LOCAL_PRIVATE,
+    max_retries: int = 8,
+) -> Any:
+    """Perform a non-nested mutex-guarded + CAS-retried atomic ``0o600`` JSON read-modify-write."""
+    clean_key = str(rel_key or "").replace("\\", "/").lstrip("/")
+    store = cns_storage_git.get_git_plain_store(repo_root)
+    ref = cns_storage.ObjRef(cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT, clean_key)
+    lease_prov = (
+        store.lease_provider()
+        if callable(getattr(store, "lease_provider", None))
+        else cns_storage_leases.GitPlainLeaseProvider(repo_root)
+    )
+    mount_id = str(getattr(store, "mount_id", None) or cns_storage.DEFAULT_MOUNT)
+    mutex_key = f"cns_adaptive:{lock_name}:{repo_root}"
+    norm_sc = cns_storage.normalize_scope_id(scope_id)
+
+    with _adaptive_inproc_lock(mutex_key):
+        with lease_prov.acquire_mutex(mount_id, "guard", key=mutex_key):
+            last_conflict: Exception | None = None
+            for _attempt in range(max(1, int(max_retries))):
+                expected_ver: Any = cns_storage.CREATE_IF_ABSENT
+                doc = default_factory()
+                try:
+                    read_res = store.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+                    if isinstance(read_res, cns_storage.Readable):
+                        expected_ver = read_res.version_token or cns_storage.UNCONDITIONAL
+                        raw_b = (
+                            read_res.content
+                            if isinstance(read_res.content, (bytes, bytearray))
+                            else str(read_res.content).encode("utf-8")
+                        )
+                        if raw_b:
+                            try:
+                                loaded = json.loads(raw_b.decode("utf-8", errors="replace"))
+                                if isinstance(loaded, dict):
+                                    doc = loaded
+                            except json.JSONDecodeError:
+                                doc = default_factory()
+                except (FileNotFoundError, cns_storage.ArtifactNotFoundError):
+                    expected_ver = cns_storage.CREATE_IF_ABSENT
+                    doc = default_factory()
+
+                new_doc, result = mutator_fn(copy.deepcopy(doc))
+                if new_doc is None:
+                    return result
+                text = json.dumps(new_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+                try:
+                    store.write_cas(
+                        ref,
+                        text,
+                        expected_version=expected_ver,
+                        scope_id=norm_sc,
+                        mode=0o600,
+                    )
+                    return result
+                except cns_storage.VersionConflictError as exc:
+                    last_conflict = exc
+                    continue
+            if last_conflict is not None:
+                raise last_conflict
+            return None
 
 
 def _spi_write_json_0600(
@@ -303,15 +533,6 @@ def _deep_merge(base: dict[str, Any], override: Mapping[str, Any]) -> dict[str, 
         else:
             out[k] = copy.deepcopy(v)
     return out
-
-
-def _normalize_scope(raw_scope: str | None, *, default: str = cns_storage.SCOPE_LOCAL_PRIVATE) -> str:
-    raw = str(raw_scope or "").strip().lower()
-    if not raw:
-        return default
-    if cns_storage.is_valid_scope_id(raw):
-        return raw
-    return cns_storage.SCOPE_LOCAL_PRIVATE
 
 
 def _scope_visible(scope_id: str, viewer: cns_storage.ViewerContext) -> bool:
@@ -478,8 +699,65 @@ def load_adaptive_config(
 
 
 def reset_fallback_warning_cache() -> None:
-    """Clear the per-repo fallback warning deduplication set (useful in tests)."""
+    """Clear the per-repo fallback warning deduplication set and startup caches (useful in tests)."""
     _WARNED_FALLBACK_KEYS.clear()
+    clear_startup_caches()
+
+
+def clear_startup_caches() -> None:
+    """Clear stat-keyed admitted-skills startup caches."""
+    with _ADMITTED_SKILLS_CACHE_LOCK:
+        _ADMITTED_SKILLS_CACHE.clear()
+
+
+def _verify_and_list_admitted_skills_cached(
+    repo_root: Path,
+    *,
+    exclude_private: bool = False,
+    limit: int = 32,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Stat-keyed cache over ``cns_skills.verify_admitted_skills`` + ``list_admitted_skills``."""
+    if __package__:
+        from . import cns_skills
+    else:
+        import cns_skills  # type: ignore[no-redef]
+
+    cand_paths: list[Path] = []
+    try:
+        cand_paths.append(cns_skills.admitted_skills_path(repo_root))
+    except Exception:  # noqa: BLE001
+        cand_paths.append(repo_root / ".cns-local" / "admitted_skills.json")
+    cand_paths.append(repo_root / ".eos-local" / "admitted_skills.json")
+
+    stat_sig_parts: list[Any] = [int(limit)]
+    has_symlink = False
+    for cp in cand_paths:
+        try:
+            if os.path.islink(str(cp)) or os.path.islink(str(cp.parent)):
+                has_symlink = True
+                break
+            st = os.lstat(str(cp))
+            stat_sig_parts.append((str(cp), st.st_mtime_ns, st.st_size, st.st_ino, st.st_mode))
+        except OSError:
+            stat_sig_parts.append((str(cp), None))
+
+    stat_sig = tuple(stat_sig_parts)
+    cache_key = (str(repo_root), bool(exclude_private))
+    if not has_symlink:
+        with _ADMITTED_SKILLS_CACHE_LOCK:
+            hit = _ADMITTED_SKILLS_CACHE.get(cache_key)
+            if hit is not None and hit[0] == stat_sig:
+                return copy.deepcopy(hit[1]), copy.deepcopy(hit[2])
+
+    ver = cns_skills.verify_admitted_skills(repo_root, exclude_private=exclude_private)
+    listed = cns_skills.list_admitted_skills(repo_root, exclude_private=exclude_private, limit=limit)
+    if not has_symlink and bool(ver.get("ok", False)):
+        with _ADMITTED_SKILLS_CACHE_LOCK:
+            if len(_ADMITTED_SKILLS_CACHE) >= 32 and cache_key not in _ADMITTED_SKILLS_CACHE:
+                oldest_k = next(iter(_ADMITTED_SKILLS_CACHE))
+                _ADMITTED_SKILLS_CACHE.pop(oldest_k, None)
+            _ADMITTED_SKILLS_CACHE[cache_key] = (stat_sig, copy.deepcopy(ver), copy.deepcopy(listed))
+    return ver, listed
 
 
 # ---------------------------------------------------------------------------
@@ -636,15 +914,32 @@ def collect_adaptive_priority_signals(
     gap_counts: dict[str, int] = {}
     eff_gaps: Sequence[Mapping[str, Any]] = gap_entries if gap_entries is not None else ()
     if gap_entries is None:
-        raw_gl = _spi_read_json(root, ".cns-local/gap_ledger.json", None, viewer=cns_storage.ViewerContext.local_cli())
+        raw_gl = _spi_read_json(
+            root,
+            ".cns-local/gap_ledger.json",
+            None,
+            viewer=eff_viewer,
+            allow_scoped_container_filter=True,
+        )
         if isinstance(raw_gl, Mapping) and isinstance(raw_gl.get("gaps"), list):
             eff_gaps = raw_gl["gaps"]
         elif isinstance(raw_gl, list):
             eff_gaps = raw_gl
+        if not eff_gaps:
+            try:
+                if __package__:
+                    from . import cns_frontier as _cns_frontier
+                else:
+                    import cns_frontier as _cns_frontier  # type: ignore[no-redef]
+                live_fr = _cns_frontier.build_frontier(root, viewer=eff_viewer, gaps_only=True)
+                if isinstance(live_fr, Mapping) and isinstance(live_fr.get("gap_ledger"), list):
+                    eff_gaps = live_fr["gap_ledger"]
+            except Exception:  # noqa: BLE001
+                eff_gaps = ()
     for g in eff_gaps:
         if not isinstance(g, Mapping):
             continue
-        g_scope = _normalize_scope(g.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+        g_scope = _resolve_record_scope_fail_closed(g, repo_root=root)
         if not _scope_visible(g_scope, eff_viewer):
             continue
         nid = str(g.get("node_id") or g.get("card_uid") or g.get("card_id") or "").strip()
@@ -664,7 +959,7 @@ def collect_adaptive_priority_signals(
             e
             for e in ledger_entries
             if isinstance(e, Mapping)
-            and _scope_visible(_normalize_scope(e.get("scope_id"), default=cns_storage.SCOPE_PUBLIC if not e.get("is_private") else cns_storage.SCOPE_LOCAL_PRIVATE), eff_viewer)
+            and _scope_visible(_resolve_record_scope_fail_closed(e, repo_root=root), eff_viewer)
         ]
         eff_salience = _derive_ledger_salience_map(filtered_entries)
 
@@ -672,17 +967,48 @@ def collect_adaptive_priority_signals(
     if hebbian_boosts is not None:
         for k, v in hebbian_boosts.items():
             eff_heb[str(k)] = max(1.0, min(2.0, float(v)))
+    else:
+        try:
+            if __package__:
+                from . import cns_recall as _cns_recall
+            else:
+                import cns_recall as _cns_recall  # type: ignore[no-redef]
+            live_heb = _cns_recall.collect_card_hebbian_boosts(
+                root,
+                exclude_private=exclude_private,
+                viewer=eff_viewer,
+            )
+            for k, v in live_heb.items():
+                eff_heb[str(k)] = max(1.0, min(2.0, float(v)))
+        except Exception:  # noqa: BLE001
+            pass
 
     fail_rates: dict[str, float] = {}
-    eff_events: Sequence[Mapping[str, Any]] = wave_events if wave_events is not None else ()
-    if not eff_events:
-        wh = _spi_read_json(root, ".cns-local/wave_history.json", {"events": []}, viewer=cns_storage.ViewerContext.local_cli())
+    eff_events: Sequence[Mapping[str, Any]]
+    if wave_events is not None:
+        eff_events = [
+            e
+            for e in wave_events
+            if isinstance(e, Mapping)
+            and _scope_visible(_resolve_record_scope_fail_closed(e, repo_root=root), eff_viewer)
+        ]
+    else:
+        wh = _spi_read_json(
+            root,
+            ".cns-local/wave_history.json",
+            {"events": []},
+            viewer=eff_viewer,
+            allow_scoped_container_filter=True,
+        )
         if isinstance(wh, Mapping) and isinstance(wh.get("events"), list):
             eff_events = [
-                e for e in wh["events"]
+                e
+                for e in wh["events"]
                 if isinstance(e, Mapping)
-                and _scope_visible(_normalize_scope(e.get("scope_id"), default=cns_storage.SCOPE_PUBLIC if not e.get("is_private") else cns_storage.SCOPE_LOCAL_PRIVATE), eff_viewer)
+                and _scope_visible(_resolve_record_scope_fail_closed(e, repo_root=root), eff_viewer)
             ]
+        else:
+            eff_events = ()
     tally: dict[str, list[int]] = {}
     target_model = str(model_id or "").strip()
     for ev in eff_events:
@@ -852,9 +1178,13 @@ def _load_obs_memory_items(
             continue
         sc_hash = hashlib.sha256(sc.encode("utf-8")).hexdigest()[:24]
         rel_key = f"{OBSERVATIONAL_DIGEST_PREFIX}/{sc_hash}.json"
-        # .cns-local/ is classified local_private at the container level by GitPlainStore;
-        # read locally via local_cli() and enforce strict per-document scope_id equality.
-        doc = _spi_read_json(repo_root, rel_key, None, viewer=cns_storage.ViewerContext.local_cli())
+        doc = _spi_read_json(
+            repo_root,
+            rel_key,
+            None,
+            viewer=viewer,
+            allow_scoped_container_filter=True,
+        )
         if not isinstance(doc, Mapping):
             continue
         doc_scope = _normalize_scope(doc.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
@@ -893,6 +1223,7 @@ def build_targeted_startup_packet(
     exclude_private: bool = False,
     viewer: cns_storage.ViewerContext | None = None,
     max_tokens: int | None = None,
+    max_chars: int | None = None,
     config: Mapping[str, Any] | None = None,
     cortex_recall: Mapping[str, Any] | None = None,
     admitted_skills: Sequence[Mapping[str, Any]] | None = None,
@@ -910,9 +1241,14 @@ def build_targeted_startup_packet(
     sc_cfg = eff_cfg.get("startup_context") if isinstance(eff_cfg.get("startup_context"), Mapping) else DEFAULT_ADAPTIVE_CONFIG_FALLBACK["startup_context"]
 
     cfg_max_tok = int(sc_cfg.get("max_tokens", HARD_MAX_STARTUP_TOKENS))
-    eff_max_tokens = HARD_MAX_STARTUP_TOKENS if max_tokens is None else int(max_tokens)
-    eff_max_tokens = max(64, min(HARD_MAX_STARTUP_TOKENS, min(eff_max_tokens, cfg_max_tok)))
     cpt = max(1, int(sc_cfg.get("chars_per_token", 4)))
+    raw_req_tokens = HARD_MAX_STARTUP_TOKENS if max_tokens is None else int(max_tokens)
+    if max_chars is not None:
+        eff_max_chars_cap = max(0, min(HARD_MAX_STARTUP_TOKENS * cpt, int(max_chars), cfg_max_tok * cpt))
+        eff_max_tokens = min(HARD_MAX_STARTUP_TOKENS, cfg_max_tok, max(0, raw_req_tokens), eff_max_chars_cap // cpt)
+    else:
+        eff_max_tokens = max(64, min(HARD_MAX_STARTUP_TOKENS, min(raw_req_tokens, cfg_max_tok)))
+        eff_max_chars_cap = eff_max_tokens * cpt
     eff_viewer = _storage_viewer(viewer, exclude_private=exclude_private)
 
     eff_paths: list[str] = list(owns_paths or ())
@@ -1004,22 +1340,26 @@ def build_targeted_startup_packet(
             verified_skills.append({**dict(sk), "_match_score": ms})
     else:
         try:
-            if __package__:
-                from . import cns_skills
-            else:
-                import cns_skills  # type: ignore[no-redef]
-            ver = cns_skills.verify_admitted_skills(root, exclude_private=exclude_private)
+            ver, listed_skills = _verify_and_list_admitted_skills_cached(
+                root,
+                exclude_private=exclude_private,
+                limit=32,
+            )
             verified_ids = {str(sid) for sid in (ver.get("verified_ids") or ())}
             for t in ver.get("tampered") or ():
                 if isinstance(t, Mapping) and t.get("skill_id"):
                     dropped_tampered.append(str(t["skill_id"]))
-            for sk in cns_skills.list_admitted_skills(root, exclude_private=exclude_private, limit=32):
+            for sk in listed_skills:
                 sid = str(sk.get("skill_id") or "")
                 if sid not in verified_ids:
                     continue
-                sk_scope = _normalize_scope(
-                    sk.get("scope_id"),
-                    default=(cns_storage.SCOPE_LOCAL_PRIVATE if sk.get("is_private") else cns_storage.SCOPE_PUBLIC),
+                sk_scope = _resolve_record_scope_fail_closed(
+                    {
+                        **dict(sk),
+                        "scope_id": sk.get("scope_id")
+                        or (cns_storage.SCOPE_LOCAL_PRIVATE if sk.get("is_private") else cns_storage.SCOPE_PUBLIC),
+                    },
+                    repo_root=root,
                 )
                 if not _scope_visible(sk_scope, eff_viewer):
                     continue
@@ -1084,29 +1424,32 @@ def build_targeted_startup_packet(
     kept_skills: list[dict[str, Any]] = []
     kept_obs: list[dict[str, Any]] = []
     used_tokens = estimate_tokens(header, chars_per_token=cpt)
+    used_chars = len(header)
+    max_chars_hard = min(eff_max_chars_cap, eff_max_tokens * cpt)
     truncated = False
 
-    for kind, fenced_block, meta in blocks:
-        cost = estimate_tokens("\n" + fenced_block, chars_per_token=cpt)
-        if used_tokens + cost > eff_max_tokens:
-            truncated = True
-            continue
-        kept_lines.append(fenced_block)
-        used_tokens += cost
-        if kind == "dead_end":
-            kept_dead.append(meta)
-        elif kind == "proved":
-            kept_proved.append(meta)
-        elif kind == "skill":
-            kept_skills.append(meta)
-        elif kind == "obs":
-            kept_obs.append(meta)
+    if max_chars_hard <= len(header) or eff_max_tokens <= used_tokens:
+        truncated = bool(blocks)
+    else:
+        for kind, fenced_block, meta in blocks:
+            cost = estimate_tokens("\n" + fenced_block, chars_per_token=cpt)
+            next_chars = used_chars + 1 + len(fenced_block)
+            if used_tokens + cost > eff_max_tokens or next_chars > max_chars_hard:
+                truncated = True
+                continue
+            kept_lines.append(fenced_block)
+            used_tokens += cost
+            used_chars = next_chars
+            if kind == "dead_end":
+                kept_dead.append(meta)
+            elif kind == "proved":
+                kept_proved.append(meta)
+            elif kind == "skill":
+                kept_skills.append(meta)
+            elif kind == "obs":
+                kept_obs.append(meta)
 
     rendered = "\n".join(kept_lines) if len(kept_lines) > 1 else ""
-    max_chars_hard = eff_max_tokens * cpt
-    if len(rendered) > max_chars_hard:
-        rendered = rendered[:max_chars_hard]
-        truncated = True
     est_tokens = estimate_tokens(rendered, chars_per_token=cpt)
 
     return {
@@ -1143,6 +1486,17 @@ def build_ceremony_scaffolding_directives(ceremony_level: str) -> dict[str, Any]
     return {"ceremony_level": norm, **copy.deepcopy(_CEREMONY_SCAFFOLD_DIRECTIVES[norm])}
 
 
+def _is_verified_wave_win(ev: Mapping[str, Any]) -> bool:
+    """Return True strictly when a wave event is a win backed by an explicit verification receipt."""
+    outcome = str(ev.get("outcome") or "").strip().lower()
+    if outcome not in ("win", "success", "pass", "passed", "done"):
+        return False
+    raw_sha = str(ev.get("verify_receipt_sha") or "").strip()
+    if raw_sha and _SHA256_RE.fullmatch(raw_sha):
+        return True
+    return ev.get("receipt_verified") is True
+
+
 def evaluate_ceremony_level(
     repo_root: Path | str,
     *,
@@ -1156,6 +1510,7 @@ def evaluate_ceremony_level(
     mechanical_gates_valid: bool = True,
     depth_within_ceiling_12: bool = True,
     persist: bool = True,
+    viewer: cns_storage.ViewerContext | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Empirically calibrate ``C0 <-> C2`` ceremony per ``(model_id, domain, subtree_id)``.
@@ -1178,7 +1533,13 @@ def evaluate_ceremony_level(
     down_vel_thr = float(cer_cfg.get("downshift_velocity_threshold", 0.60))
     down_window = window_w * max(1, int(cer_cfg.get("downshift_window_multiplier", 2)))
 
-    state_doc = _spi_read_json(root, CEREMONY_STATE_REL_PATH, {"schema_version": 1, "arms": {}})
+    eff_viewer = _storage_viewer(viewer)
+    state_doc = _spi_read_json(
+        root,
+        CEREMONY_STATE_REL_PATH,
+        {"schema_version": 1, "arms": {}},
+        viewer=cns_storage.ViewerContext.local_cli(),
+    )
     if not isinstance(state_doc, dict) or not isinstance(state_doc.get("arms"), dict):
         state_doc = {"schema_version": 1, "arms": {}}
     arm_key = _ceremony_arm_key(model_id, domain, subtree_id)
@@ -1195,7 +1556,13 @@ def evaluate_ceremony_level(
     if wave_events is not None:
         src_events: Sequence[Mapping[str, Any]] = wave_events
     else:
-        wh = _spi_read_json(root, ".cns-local/wave_history.json", {"events": []})
+        wh = _spi_read_json(
+            root,
+            ".cns-local/wave_history.json",
+            {"events": []},
+            viewer=eff_viewer,
+            allow_scoped_container_filter=True,
+        )
         src_events = wh.get("events") if isinstance(wh, Mapping) and isinstance(wh.get("events"), list) else ()
 
     norm_model = str(model_id or "").strip().lower()
@@ -1225,11 +1592,7 @@ def evaluate_ceremony_level(
     consecutive_stalled = 0
     for w_num in reversed(ordered_waves):
         w_evs = waves_map[w_num]
-        has_verified_win = any(
-            str(e.get("outcome") or "").strip().lower() in ("win", "success", "pass", "passed", "done")
-            and bool(e.get("verify_receipt_sha") or e.get("receipt_verified", True))
-            for e in w_evs
-        )
+        has_verified_win = any(_is_verified_wave_win(e) for e in w_evs)
         if has_verified_win:
             break
         consecutive_stalled += 1
@@ -1244,12 +1607,7 @@ def evaluate_ceremony_level(
     churn_ratio = (churn_count / float(len(recent_w))) if recent_w else 0.0
     neg_count = max(0, int(negative_memory_count or 0))
 
-    wins_2w = sum(
-        1
-        for e in recent_2w
-        if str(e.get("outcome") or "").strip().lower() in ("win", "success", "pass", "passed", "done")
-        and bool(e.get("verify_receipt_sha") or e.get("receipt_verified", True))
-    )
+    wins_2w = sum(1 for e in recent_2w if _is_verified_wave_win(e))
     velocity_2w = (wins_2w / float(len(recent_2w))) if recent_2w else 0.0
 
     stall_detected = bool(
@@ -1288,7 +1646,8 @@ def evaluate_ceremony_level(
             transition = f"downshift:{_CEREMONY_SHORT_LABEL[cur_level]}->{_CEREMONY_SHORT_LABEL[next_level]}"
 
     if persist and mechanical_gates_valid and depth_within_ceiling_12:
-        state_doc["arms"][arm_key] = {
+        max_cer_arms = max(16, int(cer_cfg.get("max_arms", MAX_CEREMONY_ARMS)))
+        arm_payload = {
             "model_id": str(model_id or "unknown"),
             "domain": str(domain or "general"),
             "subtree_id": str(subtree_id or "root"),
@@ -1298,7 +1657,22 @@ def evaluate_ceremony_level(
             "velocity_2w": round(velocity_2w, 4),
             "updated_at": _utc_iso(),
         }
-        _spi_write_json_0600(root, CEREMONY_STATE_REL_PATH, state_doc)
+
+        def _mutate_ceremony(cur_doc: dict[str, Any]) -> tuple[dict[str, Any] | None, None]:
+            if not isinstance(cur_doc.get("arms"), dict):
+                cur_doc = {"schema_version": 1, "arms": {}}
+            arms_map = dict(cur_doc["arms"])
+            arms_map[arm_key] = arm_payload
+            cur_doc["arms"] = _evict_lru_mapping(arms_map, max_cer_arms)
+            return cur_doc, None
+
+        _spi_update_json_0600_cas(
+            root,
+            CEREMONY_STATE_REL_PATH,
+            "ceremony_state",
+            lambda: {"schema_version": 1, "arms": {}},
+            _mutate_ceremony,
+        )
 
     return {
         "ok": bool(mechanical_gates_valid and depth_within_ceiling_12),
@@ -1372,9 +1746,13 @@ def load_bandit_posteriors(
     """Load scope-partitioned empirical-Bayes bandit posteriors from ``.cns-local/bandit_posteriors.json``."""
     root = _resolve_root(repo_root)
     eff_viewer = _storage_viewer(viewer)
-    # .cns-local/bandit_posteriors.json is container-scoped local_private; read via local_cli()
-    # and strictly partition both contexts and domain_priors by their embedded scope_id.
-    doc = _spi_read_json(root, BANDIT_POSTERIORS_REL_PATH, _empty_bandit_doc(), viewer=cns_storage.ViewerContext.local_cli())
+    doc = _spi_read_json(
+        root,
+        BANDIT_POSTERIORS_REL_PATH,
+        _empty_bandit_doc(),
+        viewer=eff_viewer,
+        allow_scoped_container_filter=True,
+    )
     if not isinstance(doc, dict):
         return _empty_bandit_doc()
     raw_contexts = doc.get("contexts") if isinstance(doc.get("contexts"), Mapping) else {}
@@ -1478,29 +1856,13 @@ def record_bandit_outcome(
             "extra_credit": 0.0,
         }
 
-    doc = _spi_read_json(root, BANDIT_POSTERIORS_REL_PATH, _empty_bandit_doc())
-    if not isinstance(doc, dict):
-        doc = _empty_bandit_doc()
-    doc.setdefault("contexts", {})
-    doc.setdefault("domain_priors", {})
-    doc.setdefault("credited_rollups", [])
-
-    dedup_key = ""
-    if rollup_id:
-        dedup_key = f"{_normalize_scope(scope_id)}::{rollup_id}::{clean_sha.lower()}"
-        if dedup_key in doc["credited_rollups"]:
-            return {
-                "ok": False,
-                "accepted": False,
-                "reason": "duplicate_rollup_already_credited",
-                "reward": 0.0,
-                "extra_credit": 0.0,
-            }
-
     gamma = max(0.5, min(1.0, float(b_cfg.get("discount_gamma", 0.95))))
     kappa = max(0.0, float(b_cfg.get("prior_kappa", 4.0)))
     min_a = max(0.1, float(b_cfg.get("min_alpha", 1.0)))
     min_b = max(0.1, float(b_cfg.get("min_beta", 1.0)))
+    max_contexts = max(16, int(b_cfg.get("max_contexts", MAX_BANDIT_CONTEXTS)))
+    max_arms_per_ctx = max(8, int(b_cfg.get("max_arms_per_context", MAX_BANDIT_ARMS_PER_CONTEXT)))
+    max_dom_priors = max(16, int(b_cfg.get("max_domain_priors", MAX_DOMAIN_PRIORS)))
 
     reward = compute_cost_normalized_rollup_reward(
         verified_win=bool(verified_win),
@@ -1519,64 +1881,107 @@ def record_bandit_outcome(
         egress_policy=egress_policy,
     )
     arm_key = _bandit_arm_key(strategy, model_profile, ceremony_level)
-
-    # Hierarchical empirical-Bayes cold-start from parent domain prior
     dom_key = f"{norm_scope}|{_SAFE_ID_RE.sub('_', str(domain or 'general').strip().lower()).strip('_') or 'general'}"
-    dom_prior = dict(doc["domain_priors"].get(dom_key) or {"alpha": min_a, "beta": min_b, "n": 0})
-    d_total = max(1e-6, float(dom_prior.get("alpha", min_a)) + float(dom_prior.get("beta", min_b)))
-    prior_mean = float(dom_prior.get("alpha", min_a)) / d_total
-    init_alpha = max(min_a, kappa * prior_mean) if kappa > 0 else min_a
-    init_beta = max(min_b, kappa * (1.0 - prior_mean)) if kappa > 0 else min_b
+    dedup_key = f"{norm_scope}::{rollup_id}::{clean_sha.lower()}" if rollup_id else ""
+    now_iso = _utc_iso()
 
-    ctx_arms = doc["contexts"].setdefault(ctx_key, {})
-    cur = dict(
-        ctx_arms.get(arm_key)
-        or {
-            "alpha": init_alpha,
-            "beta": init_beta,
-            "pulls": 0,
-            "wins": 0,
-            "total_cost_usd": 0.0,
-            "total_reward": 0.0,
+    def _mutate_bandit(cur_doc: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        if not isinstance(cur_doc, dict):
+            cur_doc = _empty_bandit_doc()
+        contexts_map = dict(cur_doc.get("contexts") if isinstance(cur_doc.get("contexts"), Mapping) else {})
+        priors_map = dict(cur_doc.get("domain_priors") if isinstance(cur_doc.get("domain_priors"), Mapping) else {})
+        credited_list = list(cur_doc.get("credited_rollups") if isinstance(cur_doc.get("credited_rollups"), list) else [])
+
+        if dedup_key and dedup_key in credited_list:
+            return None, {
+                "ok": False,
+                "accepted": False,
+                "reason": "duplicate_rollup_already_credited",
+                "reward": 0.0,
+                "extra_credit": 0.0,
+            }
+
+        dom_prior = dict(priors_map.get(dom_key) or {"alpha": min_a, "beta": min_b, "n": 0})
+        d_total = max(1e-6, float(dom_prior.get("alpha", min_a)) + float(dom_prior.get("beta", min_b)))
+        prior_mean = float(dom_prior.get("alpha", min_a)) / d_total
+        init_alpha = max(min_a, kappa * prior_mean) if kappa > 0 else min_a
+        init_beta = max(min_b, kappa * (1.0 - prior_mean)) if kappa > 0 else min_b
+
+        ctx_arms = dict(contexts_map.get(ctx_key) if isinstance(contexts_map.get(ctx_key), Mapping) else {})
+        cur = dict(
+            ctx_arms.get(arm_key)
+            or {
+                "alpha": init_alpha,
+                "beta": init_beta,
+                "pulls": 0,
+                "wins": 0,
+                "total_cost_usd": 0.0,
+                "total_reward": 0.0,
+            }
+        )
+
+        new_alpha = round(max(min_a, gamma * float(cur["alpha"]) + reward), 6)
+        new_beta = round(max(min_b, gamma * float(cur["beta"]) + penalty), 6)
+        cur["alpha"] = new_alpha
+        cur["beta"] = new_beta
+        cur["pulls"] = int(cur.get("pulls") or 0) + 1
+        cur["wins"] = int(cur.get("wins") or 0) + (1 if verified_win else 0)
+        cur["total_cost_usd"] = round(float(cur.get("total_cost_usd") or 0.0) + max(0.0, float(total_subtree_cost_usd)), 6)
+        cur["total_reward"] = round(float(cur.get("total_reward") or 0.0) + reward, 6)
+        cur["last_receipt_sha"] = clean_sha
+        cur["updated_at"] = now_iso
+        ctx_arms[arm_key] = cur
+        contexts_map[ctx_key] = _evict_lru_mapping(ctx_arms, max_arms_per_ctx)
+
+        contexts_map = _evict_lru_mapping(
+            contexts_map,
+            max_contexts,
+            ts_fn=lambda arm_dict: max(
+                (str(v.get("updated_at") or "") for v in arm_dict.values() if isinstance(v, Mapping)),
+                default="",
+            )
+            if isinstance(arm_dict, Mapping)
+            else "",
+        )
+
+        dom_prior["alpha"] = round(max(min_a, gamma * float(dom_prior.get("alpha", min_a)) + reward), 6)
+        dom_prior["beta"] = round(max(min_b, gamma * float(dom_prior.get("beta", min_b)) + penalty), 6)
+        dom_prior["n"] = int(dom_prior.get("n") or 0) + 1
+        dom_prior["updated_at"] = now_iso
+        priors_map[dom_key] = dom_prior
+        priors_map = _evict_lru_mapping(priors_map, max_dom_priors)
+
+        if dedup_key:
+            credited_list.append(dedup_key)
+            credited_list = credited_list[-2000:]
+
+        out_doc = {
+            "schema_version": int(cur_doc.get("schema_version") or 1),
+            "contexts": contexts_map,
+            "domain_priors": priors_map,
+            "credited_rollups": credited_list,
         }
+        return out_doc, {
+            "ok": True,
+            "accepted": True,
+            "context_key": ctx_key,
+            "arm_key": arm_key,
+            "reward": reward,
+            "penalty": penalty,
+            "alpha": new_alpha,
+            "beta": new_beta,
+            "pulls": cur["pulls"],
+            "wins": cur["wins"],
+        }
+
+    return _spi_update_json_0600_cas(
+        root,
+        BANDIT_POSTERIORS_REL_PATH,
+        "bandit_posteriors",
+        _empty_bandit_doc,
+        _mutate_bandit,
+        scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
     )
-
-    new_alpha = round(max(min_a, gamma * float(cur["alpha"]) + reward), 6)
-    new_beta = round(max(min_b, gamma * float(cur["beta"]) + penalty), 6)
-    cur["alpha"] = new_alpha
-    cur["beta"] = new_beta
-    cur["pulls"] = int(cur.get("pulls") or 0) + 1
-    cur["wins"] = int(cur.get("wins") or 0) + (1 if verified_win else 0)
-    cur["total_cost_usd"] = round(float(cur.get("total_cost_usd") or 0.0) + max(0.0, float(total_subtree_cost_usd)), 6)
-    cur["total_reward"] = round(float(cur.get("total_reward") or 0.0) + reward, 6)
-    cur["last_receipt_sha"] = clean_sha
-    cur["updated_at"] = _utc_iso()
-    ctx_arms[arm_key] = cur
-
-    # Update scope-partitioned domain prior (prevents cross-scope leakage)
-    dom_prior["alpha"] = round(max(min_a, gamma * float(dom_prior.get("alpha", min_a)) + reward), 6)
-    dom_prior["beta"] = round(max(min_b, gamma * float(dom_prior.get("beta", min_b)) + penalty), 6)
-    dom_prior["n"] = int(dom_prior.get("n") or 0) + 1
-    doc["domain_priors"][dom_key] = dom_prior
-
-    if dedup_key:
-        doc["credited_rollups"].append(dedup_key)
-        doc["credited_rollups"] = doc["credited_rollups"][-2000:]
-
-    _spi_write_json_0600(root, BANDIT_POSTERIORS_REL_PATH, doc, scope_id=cns_storage.SCOPE_LOCAL_PRIVATE)
-
-    return {
-        "ok": True,
-        "accepted": True,
-        "context_key": ctx_key,
-        "arm_key": arm_key,
-        "reward": reward,
-        "penalty": penalty,
-        "alpha": new_alpha,
-        "beta": new_beta,
-        "pulls": cur["pulls"],
-        "wins": cur["wins"],
-    }
 
 
 def select_bandit_arm(
@@ -1799,11 +2204,16 @@ def emit_impossibility_dossier(
     mandate_verdict: str | None = None,
     allow_autonomous_reframing: bool | None = None,
     l0_constitution_locked: bool = True,
+    goal_l0_locked: bool = False,
+    card_meta: Mapping[str, Any] | None = None,
+    blocked_cards: Sequence[str] = (),
+    target_paths: Sequence[str] = (),
     locked_stmt_paths: Sequence[str] = (),
     reframe_generation: int = 0,
     spend_band: str = "green",
     proposed_reframes: Sequence[Mapping[str, str]] | None = None,
     register_decision_record: bool = True,
+    master_policy: Mapping[str, Any] | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Emit a mandate-gated Impossibility & Goal-Reframing Dossier.
@@ -1827,7 +2237,73 @@ def emit_impossibility_dossier(
     max_gen = max(0, min(HARD_MAX_REFRAME_GENERATIONS, int(b_cfg.get("max_reframe_generations", HARD_MAX_REFRAME_GENERATIONS))))
     eff_mandate = str(mandate_verdict if mandate_verdict is not None else d_cfg.get("default_mandate", "hold_for_human")).strip().lower()
     eff_auto_flag = bool(allow_autonomous_reframing if allow_autonomous_reframing is not None else d_cfg.get("allow_autonomous_reframing", False))
-    eff_auto_allowed = bool(eff_mandate == "allow" and eff_auto_flag and int(reframe_generation) < max_gen)
+
+    # Clamp autonomous reframing against live cns_mandates (freeze, cooloff, L0 governance, and target-goal L0 lock).
+    mandate_clamp_reason = ""
+    eff_goal_l0_locked = bool(goal_l0_locked)
+    if isinstance(card_meta, Mapping):
+        if (
+            bool(card_meta.get("l0_locked"))
+            or bool(card_meta.get("immutable_goal"))
+            or bool(card_meta.get("constitution_locked_goal"))
+            or bool(card_meta.get("human_only"))
+            or str(card_meta.get("tier") or card_meta.get("governance_tier") or "").strip().upper() == "L0"
+        ):
+            eff_goal_l0_locked = True
+
+    try:
+        if __package__:
+            from . import cns_mandates as _cns_mandates
+        else:
+            import cns_mandates as _cns_mandates  # type: ignore[no-redef]
+        if _cns_mandates.is_autopilot_frozen(root):
+            mandate_clamp_reason = "autopilot_frozen"
+        elif bool(_cns_mandates.get_cooloff_state(root).get("cooloff_active")):
+            mandate_clamp_reason = "cooloff_active"
+        else:
+            gov = _cns_mandates.load_effective_governance(
+                root,
+                master_policy=dict(master_policy) if isinstance(master_policy, Mapping) else None,
+            )
+            if bool(gov.get("fail_closed")) or bool(gov.get("all_human")):
+                mandate_clamp_reason = "governance_fail_closed"
+            elif bool(gov.get("configured")) and str(gov.get("self_improvement_tier") or "").strip().upper() == "L0":
+                mandate_clamp_reason = "l0_self_improvement_tier"
+            if isinstance(master_policy, Mapping):
+                mp_adp = master_policy.get("adaptive") if isinstance(master_policy.get("adaptive"), Mapping) else {}
+                mp_dos = mp_adp.get("dossier") if isinstance(mp_adp.get("dossier"), Mapping) else (
+                    master_policy.get("dossier") if isinstance(master_policy.get("dossier"), Mapping) else {}
+                )
+                if mp_dos.get("allow_autonomous_reframing") is False:
+                    mandate_clamp_reason = mandate_clamp_reason or "master_policy_forbids_autonomous_reframing"
+                mp_def_mandate = str(mp_dos.get("default_mandate") or "").strip().lower()
+                if mp_def_mandate and mp_def_mandate != "allow":
+                    eff_mandate = mp_def_mandate
+                    mandate_clamp_reason = mandate_clamp_reason or "master_policy_mandate_hold"
+                if str(master_policy.get("self_improvement_tier") or "").strip().upper() == "L0":
+                    mandate_clamp_reason = mandate_clamp_reason or "l0_self_improvement_tier"
+            const_immut = {
+                str(p).replace("\\", "/").strip("/")
+                for p in (gov.get("constitutional_immutable_paths") or ())
+                if str(p).strip()
+            }
+            for tp in target_paths or ():
+                norm_tp = str(tp or "").replace("\\", "/").strip("/")
+                if norm_tp and any(norm_tp == cp or norm_tp.startswith(cp + "/") for cp in const_immut):
+                    eff_goal_l0_locked = True
+                    break
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning("cns_adaptive failing closed on mandate clamp check: %s", exc)
+        mandate_clamp_reason = "governance_check_error"
+
+    if eff_goal_l0_locked:
+        mandate_clamp_reason = "target_goal_l0_locked"
+
+    if mandate_clamp_reason:
+        eff_mandate = "hold_for_human"
+        eff_auto_allowed = False
+    else:
+        eff_auto_allowed = bool(eff_mandate == "allow" and eff_auto_flag and int(reframe_generation) < max_gen)
 
     gate_decision = cns_scale.evaluate_dynamic_surge_ceremony_gate(
         ceremony_level="c2_structured_scaffold",
@@ -1859,11 +2335,30 @@ def emit_impossibility_dossier(
             if dopt["id"] not in seen_ids:
                 options.append(dopt)
 
+    clean_epic = _scrub_text(epic_id).strip()[:64]
+    eff_blocked_cards: list[str] = []
+    for bc in [
+        f"{clean_epic}/{clean_goal}" if (clean_epic and "/" not in clean_goal) else clean_goal,
+        clean_goal,
+        *list(blocked_cards or ()),
+    ]:
+        cbc = _scrub_text(str(bc or "")).strip()[:128]
+        if cbc and cbc not in eff_blocked_cards:
+            eff_blocked_cards.append(cbc)
+
+    eff_target_paths: list[str] = []
+    for raw_tp in [*list(target_paths or ()), *list(locked_stmt_paths or ())]:
+        ctp = _scrub_text(str(raw_tp or "")).replace("\\", "/").strip()[:160]
+        if not ctp or ctp.startswith(("/", "~")) or "*" in ctp or "?" in ctp:
+            continue
+        if ctp not in eff_target_paths:
+            eff_target_paths.append(ctp)
+
     dossier: dict[str, Any] = {
         "schema_version": 1,
         "dossier_id": dossier_id,
         "goal_id": clean_goal,
-        "epic_id": _scrub_text(epic_id).strip()[:64],
+        "epic_id": clean_epic,
         "scope_id": _normalize_scope(scope_id),
         "created_at": _utc_iso(),
         "trigger_reason": _scrub_text(trigger_reason).strip()[:64] or "kernel_falsified",
@@ -1877,6 +2372,9 @@ def emit_impossibility_dossier(
         "reframe_generation": int(reframe_generation),
         "max_reframe_generations": max_gen,
         "l0_constitution_locked": bool(l0_constitution_locked),
+        "goal_l0_locked": bool(eff_goal_l0_locked),
+        "blocked_cards": eff_blocked_cards,
+        "target_paths": eff_target_paths,
         "locked_stmt_paths": [str(p) for p in locked_stmt_paths if str(p).strip()],
         "reframe_options": options[:3],
     }
@@ -1915,11 +2413,12 @@ def emit_impossibility_dossier(
     else:
         action = "paused_awaiting_human"
         root_status = "paused_awaiting_human"
-        root_status_reason = (
-            "reframe_generation_cap_reached"
-            if (eff_mandate == "allow" and eff_auto_flag and int(reframe_generation) >= max_gen)
-            else "mandate_requires_human"
-        )
+        if mandate_clamp_reason:
+            root_status_reason = mandate_clamp_reason
+        elif eff_mandate == "allow" and eff_auto_flag and int(reframe_generation) >= max_gen:
+            root_status_reason = "reframe_generation_cap_reached"
+        else:
+            root_status_reason = "mandate_requires_human"
         decision_id = f"DEC-REFRAME-{short_hash.upper()}"
         dossier["status"] = root_status
         dossier["status_reason"] = root_status_reason
@@ -1936,9 +2435,11 @@ def emit_impossibility_dossier(
                     root,
                     decision_id,
                     title=f"Impossibility Dossier: {clean_goal}",
-                    epic=str(epic_id or ""),
+                    epic=clean_epic,
                     owner_agent="cns_adaptive",
                     actor_type="agent",
+                    target_paths=eff_target_paths,
+                    blocked_cards=eff_blocked_cards,
                     domain="goal_reframing",
                     summary=f"{trigger_reason}: {dossier['kernel_counterexample'][:200]}",
                     options=options[:3],
@@ -1980,6 +2481,7 @@ __all__ = [
     "build_ceremony_scaffolding_directives",
     "build_targeted_startup_packet",
     "check_spawn_stall_breaker",
+    "clear_startup_caches",
     "collect_adaptive_priority_signals",
     "compute_card_priority_score",
     "compute_cost_normalized_rollup_reward",

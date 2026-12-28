@@ -6068,6 +6068,7 @@ def evaluate_reflex_llm_hook(
     res = _eos_llm_router.route_llm_call(
         repo_root,
         surface="autopilot_reflex",
+        min_response_tokens=1536,
         system_prompt="Evaluate the EOS reflex trigger concisely without mutating policy or bypassing gates.",
         prompt=prompt or "Summarize current reflex wake state.",
         card_meta=card_meta,

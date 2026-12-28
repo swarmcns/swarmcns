@@ -2425,6 +2425,78 @@ def _sanitize_diffstat(diffstat: Mapping[str, Any] | None) -> dict[str, int]:
     return out
 
 
+def _resolve_authoritative_record_scope(
+    repo_root: Path,
+    *,
+    scope_id: str | None = None,
+    is_private: bool | None = None,
+    epic_id: str = "",
+    card_id: str = "",
+    card_uid: str = "",
+) -> tuple[str, bool]:
+    """Resolve authoritative Storage SPI ``(scope_id, is_private)`` for ledger/wave records (fail-closed)."""
+    cs = _storage_spi()
+    priv_epics, priv_uids = _collect_private_epic_scope(repo_root)
+    probe_rec: dict[str, Any] = {
+        "epic_id": epic_id,
+        "card_id": card_id,
+        "card_uid": card_uid or (f"{epic_id}/{card_id}" if epic_id and card_id else ""),
+        "is_private": bool(is_private),
+    }
+    legacy_priv = _is_private_record(
+        probe_rec,
+        private_epic_ids=priv_epics,
+        private_card_uids=priv_uids,
+        repo_root=repo_root,
+    )
+
+    raw_sc = str(scope_id or "").strip().lower()
+    if raw_sc and cs.is_valid_scope_id(raw_sc):
+        norm_sc = cs.normalize_scope_id(raw_sc)
+        if norm_sc == cs.SCOPE_PUBLIC and (is_private is True or legacy_priv):
+            norm_sc = cs.SCOPE_LOCAL_PRIVATE
+        return norm_sc, bool(is_private) or legacy_priv or (norm_sc != cs.SCOPE_PUBLIC)
+
+    # Probe Storage SPI mounts if epic/card exists in repo so repo_private and mount:* scopes are preserved
+    eff_ep = str(epic_id or "").strip()
+    eff_cid = str(card_id or "").strip()
+    if (not eff_ep or not eff_cid) and "/" in str(card_uid or ""):
+        u_ep, u_cid = str(card_uid).split("/", 1)
+        eff_ep = eff_ep or u_ep.strip()
+        eff_cid = eff_cid or u_cid.strip()
+    if eff_ep:
+        try:
+            reg = cs.StoreRegistry.for_repo(repo_root)
+            cli_viewer = cs.ViewerContext.local_cli()
+            cand_keys: list[str] = []
+            if eff_cid:
+                cand_keys.extend(
+                    [
+                        f"specs/{eff_ep}/_cns/work/{eff_cid}.md",
+                        f"specs/{eff_ep}/_eos/work/{eff_cid}.md",
+                    ]
+                )
+            cand_keys.extend([f"specs/{eff_ep}/_cns/EPIC.md", f"specs/{eff_ep}/_eos/EPIC.md"])
+            for mid in reg.list_mounts():
+                prov = reg.get_provider(mid)
+                b_id = prov.capabilities().backend_id
+                for lkey in cand_keys:
+                    st = prov.stat(cs.ObjRef(b_id, mid, lkey), viewer=cli_viewer)
+                    if isinstance(st, cs.ArtifactMeta) and cs.is_valid_scope_id(st.scope_id):
+                        found_sc = cs.normalize_scope_id(st.scope_id)
+                        if found_sc == cs.SCOPE_PUBLIC and (is_private is True or legacy_priv):
+                            found_sc = cs.SCOPE_LOCAL_PRIVATE
+                        return found_sc, bool(is_private) or legacy_priv or (found_sc != cs.SCOPE_PUBLIC)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if is_private is True or legacy_priv:
+        return cs.SCOPE_LOCAL_PRIVATE, True
+    if is_private is False:
+        return cs.SCOPE_PUBLIC, False
+    return cs.SCOPE_LOCAL_PRIVATE, True
+
+
 class ResultsLedger:
     """Symmetric Positive + Negative durable outcome ledger under ``.eos-local/results_ledger.json``."""
 
@@ -2559,11 +2631,20 @@ class ResultsLedger:
         cost_usd: float | None = None,
         attempt_epoch: int | None = None,
         is_private: bool = False,
+        scope_id: str | None = None,
         tags: Sequence[str] = (),
         timestamp: str | None = None,
     ) -> dict[str, Any]:
         """Record a verified ``win`` or failed/rewound ``loss`` entry atomically at ``0o600``."""
         norm_outcome = _normalize_outcome(outcome)
+        eff_scope_id, eff_is_private = _resolve_authoritative_record_scope(
+            self.repo_root,
+            scope_id=scope_id,
+            is_private=is_private,
+            epic_id=epic_id,
+            card_id=card_id,
+            card_uid=card_uid,
+        )
         clean_tags: list[str] = []
         for t in tags or ():
             ct = scrub_secrets(str(t or "")).strip()[:64]
@@ -2617,7 +2698,8 @@ class ResultsLedger:
                 "duration_seconds": clean_dur,
                 "cost_usd": clean_cost,
                 "attempt_epoch": clean_epoch,
-                "is_private": bool(is_private),
+                "is_private": bool(eff_is_private),
+                "scope_id": eff_scope_id,
                 "tags": clean_tags[:16],
                 "recorded_at": scrub_secrets(timestamp).strip()[:40] if timestamp else _utc_iso(),
             }
@@ -3055,6 +3137,49 @@ def _count_cognitive_cards_on_disk(repo_root: Path, epic_dir_val: Any) -> tuple[
     return (counts["panels"], counts["breakthroughs"], counts["designs"])
 
 
+_BALANCED_UNTRUSTED_BLOCK_RE = re.compile(
+    r"<(untrusted_[A-Za-z0-9_:-]+)\b[^>]*>.*?</\1>",
+    re.DOTALL | re.IGNORECASE,
+)
+_ANY_UNTRUSTED_OPEN_RE = re.compile(r"<untrusted_[A-Za-z0-9_:-]*\b[^>]*>", re.IGNORECASE)
+
+
+def _truncate_preserving_untrusted_fences(
+    text: str,
+    max_chars: int,
+    *,
+    marker: str = "\n...[truncated]",
+) -> tuple[str, bool]:
+    """Truncate ``text`` to ``<= max_chars`` strictly at whole ``<untrusted_*>...</untrusted_*>`` boundaries."""
+    if len(text) <= max_chars:
+        return text, False
+    eff_marker = marker if max_chars > len(marker) else ""
+    budget = max(0, max_chars - len(eff_marker))
+    cut_pos = budget
+
+    for m in _BALANCED_UNTRUSTED_BLOCK_RE.finditer(text):
+        start, end = m.span()
+        if start < cut_pos < end:
+            cut_pos = start
+            break
+
+    prefix = text[:cut_pos]
+    # Defensive guard: if any unclosed <untrusted_*> opening tag remains in prefix after all balanced blocks,
+    # rewind cut_pos before that opening tag so an unclosed fence can never reach a prompt.
+    stripped_balanced = _BALANCED_UNTRUSTED_BLOCK_RE.sub(lambda mm: " " * (mm.end() - mm.start()), prefix)
+    unclosed = _ANY_UNTRUSTED_OPEN_RE.search(stripped_balanced)
+    if unclosed is not None:
+        cut_pos = min(cut_pos, unclosed.start())
+        prefix = text[:cut_pos]
+
+    cleaned = prefix.rstrip()
+    if eff_marker:
+        if not cleaned:
+            return eff_marker.lstrip()[:max_chars], True
+        return (cleaned + eff_marker)[:max_chars], True
+    return cleaned[:max_chars], True
+
+
 class StartupContextMiddleware:
     """Strictly decouples short-term active card context from bounded,
     ``<untrusted_*>``-fenced, ``exclude_private``-filtered long-term memory hints.
@@ -3076,6 +3201,65 @@ class StartupContextMiddleware:
         self.max_hint_chars = max(40, int(max_hint_chars))
         self.max_total_chars = max(512, int(max_total_chars))
         self.exclude_private = bool(exclude_private)
+        self._cache_lock = threading.Lock()
+        self._repo_config_cache: tuple[tuple[Any, ...], dict[str, Any]] | None = None
+        self._repo_map_cache: dict[tuple[Any, ...], str] = {}
+
+    def _repo_config_stat_sig(self) -> tuple[Any, ...]:
+        sigs: list[Any] = []
+        for rel in ("cns/cns_repo_config.yaml", "eos/cns_repo_config.yaml", "cns_repo_config.yaml"):
+            p = self.repo_root / rel
+            try:
+                st = os.lstat(str(p))
+                sigs.append((rel, st.st_mtime_ns, st.st_size, st.st_ino))
+            except OSError:
+                sigs.append((rel, None))
+        return tuple(sigs)
+
+    def _get_cached_repo_config(self) -> dict[str, Any]:
+        sig = self._repo_config_stat_sig()
+        with self._cache_lock:
+            if self._repo_config_cache is not None and self._repo_config_cache[0] == sig:
+                return copy.deepcopy(self._repo_config_cache[1])
+        loaded = _load_repo_config_safe(self.repo_root)
+        with self._cache_lock:
+            self._repo_config_cache = (sig, copy.deepcopy(loaded))
+        return loaded
+
+    def _get_cached_repo_map(
+        self,
+        *,
+        owns_paths: Sequence[str],
+        max_chars: int,
+        max_lines: int = 40,
+        trust_tier: str = "local_self",
+    ) -> str:
+        if cns_security is None or max_chars <= 80:
+            return ""
+        git_sig: Any = None
+        for g_rel in (".git/HEAD", ".git/index"):
+            gp = self.repo_root / g_rel
+            try:
+                gst = os.lstat(str(gp))
+                git_sig = (git_sig, gst.st_mtime_ns, gst.st_size)
+            except OSError:
+                pass
+        key = (tuple(str(p) for p in owns_paths), int(max_chars), int(max_lines), str(trust_tier), git_sig)
+        with self._cache_lock:
+            if key in self._repo_map_cache:
+                return self._repo_map_cache[key]
+        block = cns_security.format_repo_map_brief_block(
+            self.repo_root,
+            owns_paths=owns_paths,
+            max_chars=max_chars,
+            max_lines=max_lines,
+            trust_tier=trust_tier,
+        )
+        with self._cache_lock:
+            if len(self._repo_map_cache) >= 64 and key not in self._repo_map_cache:
+                self._repo_map_cache.pop(next(iter(self._repo_map_cache)), None)
+            self._repo_map_cache[key] = block
+        return block
 
     def build_context(
         self,
@@ -3163,7 +3347,7 @@ class StartupContextMiddleware:
                     has_p_edit = "persona_can_edit_code" in active_card
                     p_can_edit = bool(active_card.get("persona_can_edit_code", True))
                     if not p_guidance or not p_role or not has_p_edit:
-                        rc_for_ctx = _load_repo_config_safe(self.repo_root)
+                        rc_for_ctx = self._get_cached_repo_config()
                         p_ok, p_spec, _ = resolve_persona_spec(p_slug, rc_for_ctx)
                         if p_ok and p_spec is not None:
                             if not p_guidance:
@@ -3388,7 +3572,7 @@ class StartupContextMiddleware:
                     import cns_config as _eos_config_mod  # type: ignore[import-not-found]
                 except ImportError:
                     from . import cns_config as _eos_config_mod  # type: ignore[no-redef]
-                rc_for_trig = _eos_config_mod.load_repo_config(repo_root=self.repo_root)
+                rc_for_trig = self._get_cached_repo_config()
                 ap_for_trig = _eos_config_mod.load_autopilot_config(rc_for_trig)
                 raw_ap_cfg = rc_for_trig.get("autopilot") if isinstance(rc_for_trig, Mapping) else {}
                 raw_cm_cfg = (
@@ -3596,25 +3780,40 @@ class StartupContextMiddleware:
             for k, v in worker_envelope.items():
                 lines.append(f"- {k}={v}")
 
+        want_targeted = bool(include_targeted_packet and not (eff_exclude_private and short_card.get("is_private")))
+        # Reserve proportional headroom for targeted_startup_packet before optional repo_map fills max_total_chars.
+        reserved_for_targeted = (
+            min(max(256, int(max_targeted_tokens) * 4), max(0, self.max_total_chars // 3))
+            if want_targeted
+            else 0
+        )
+
+        def _current_lines_len() -> int:
+            return sum(len(x) for x in lines) + max(0, len(lines) - 1)
+
         repo_map_block = ""
         if cns_security is not None and not (eff_exclude_private and short_card.get("is_private")):
-            try:
-                repo_map_block = cns_security.format_repo_map_brief_block(
-                    self.repo_root,
-                    owns_paths=short_card.get("owns_paths") or (),
-                    max_chars=min(1500, max(300, self.max_total_chars // 4)),
-                    max_lines=40,
-                    trust_tier="local_self",
-                )
-            except Exception:  # noqa: BLE001
-                repo_map_block = ""
-            if repo_map_block:
-                lines.append("")
-                lines.append("## Repository Map (Reference Only)")
-                lines.append(repo_map_block)
+            avail_before_map = self.max_total_chars - _current_lines_len() - reserved_for_targeted - 48
+            eff_map_cap = min(1500, max(0, self.max_total_chars // 4), max(0, avail_before_map))
+            if eff_map_cap >= 160:
+                try:
+                    repo_map_block = self._get_cached_repo_map(
+                        owns_paths=short_card.get("owns_paths") or (),
+                        max_chars=eff_map_cap,
+                        max_lines=40,
+                        trust_tier="local_self",
+                    )
+                except Exception:  # noqa: BLE001
+                    repo_map_block = ""
+                if repo_map_block and (_current_lines_len() + 40 + len(repo_map_block)) <= (self.max_total_chars - reserved_for_targeted):
+                    lines.append("")
+                    lines.append("## Repository Map (Reference Only)")
+                    lines.append(repo_map_block)
+                else:
+                    repo_map_block = ""
 
         targeted_packet: dict[str, Any] | None = None
-        if include_targeted_packet and not (eff_exclude_private and short_card.get("is_private")):
+        if want_targeted:
             try:
                 if __package__:
                     from . import cns_adaptive as _cns_adaptive
@@ -3626,6 +3825,16 @@ class StartupContextMiddleware:
                 fail_sig = str(last_failure_signature or "").strip()
                 if not fail_sig and isinstance(active_card, Mapping):
                     fail_sig = str(active_card.get("last_failure_signature") or "").strip()
+                eff_adp_cfg = (
+                    adaptive_config
+                    if isinstance(adaptive_config, Mapping)
+                    else _cns_adaptive.load_adaptive_config(
+                        self.repo_root,
+                        repo_config=self._get_cached_repo_config(),
+                        warn_on_fallback=False,
+                    )
+                )
+                remaining_chars = max(0, self.max_total_chars - _current_lines_len() - 2)
                 targeted_packet = _cns_adaptive.build_targeted_startup_packet(
                     self.repo_root,
                     active_card=active_card,
@@ -3634,8 +3843,9 @@ class StartupContextMiddleware:
                     target_symbols=t_syms,
                     last_failure_signature=fail_sig,
                     exclude_private=eff_exclude_private,
-                    max_tokens=min(1200, max(64, int(max_targeted_tokens))),
-                    config=adaptive_config,
+                    max_tokens=min(1200, max(0, int(max_targeted_tokens))),
+                    max_chars=remaining_chars,
+                    config=eff_adp_cfg,
                 )
                 if targeted_packet.get("rendered"):
                     lines.append("")
@@ -3643,9 +3853,17 @@ class StartupContextMiddleware:
             except Exception:  # noqa: BLE001
                 targeted_packet = None
 
-        rendered = "\n".join(lines)
-        if len(rendered) > self.max_total_chars:
-            rendered = rendered[: max(0, self.max_total_chars - 15)] + "\n...[truncated]"
+        raw_rendered = "\n".join(lines)
+        rendered, outer_truncated = _truncate_preserving_untrusted_fences(raw_rendered, self.max_total_chars)
+        if outer_truncated:
+            if isinstance(targeted_packet, dict) and targeted_packet.get("rendered") and str(targeted_packet["rendered"]) not in rendered:
+                targeted_packet = {**targeted_packet, "truncated": True}
+            kept_fenced = [fh for fh in fenced_hints if fh in rendered]
+            if len(kept_fenced) < len(fenced_hints):
+                truncated_count += len(fenced_hints) - len(kept_fenced)
+                fenced_hints = kept_fenced
+                ledger_hints_out = [lh for lh in ledger_hints_out if lh.get("fenced") in rendered]
+                recall_hints_out = [rh for rh in recall_hints_out if rh.get("fenced") in rendered]
 
         return {
             "short_term": short_term,
@@ -6434,17 +6652,37 @@ def record_wave_history_event(
     files: Sequence[str] = (),
     failed_tests: int | None = None,
     passed_tests: int | None = None,
+    scope_id: str | None = None,
+    is_private: bool | None = None,
+    model_id: str = "",
+    domain: str = "",
+    subtree_id: str = "",
+    verify_receipt_sha: str = "",
+    receipt_verified: bool | None = None,
+    repeat_signature: bool = False,
+    inverse_patch_detected: bool = False,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Append a wave / self-heal event atomically to ``0o600`` ``.eos-local/wave_history.json``."""
+    """Append a wave / self-heal event atomically to ``0o600`` ``.cns-local/wave_history.json``."""
     root = Path(repo_root).expanduser().resolve()
     now = time.time() if now_ts is None else float(now_ts)
+    eff_scope_id, eff_is_private = _resolve_authoritative_record_scope(
+        root,
+        scope_id=scope_id,
+        is_private=is_private,
+        epic_id=epic_id,
+        card_id=card_id,
+        card_uid=card_uid,
+    )
+    clean_receipt_sha = scrub_secrets(str(verify_receipt_sha or "")).strip()[:80]
     ev: dict[str, Any] = {
         "ts": now,
         "recorded_at": _utc_iso(),
         "epic_id": scrub_secrets(epic_id).strip()[:64],
         "card_id": scrub_secrets(card_id).strip()[:64],
         "card_uid": scrub_secrets(card_uid or f"{epic_id}/{card_id}").strip()[:128],
+        "scope_id": eff_scope_id,
+        "is_private": bool(eff_is_private),
         "wave": max(1, int(wave)),
         "kind": scrub_secrets(kind).strip()[:64],
         "outcome": scrub_secrets(outcome).strip()[:32],
@@ -6454,6 +6692,13 @@ def record_wave_history_event(
         "files": [scrub_secrets(str(f)).strip()[:160] for f in (files or ())[:50]],
         "failed_tests": int(failed_tests) if failed_tests is not None else None,
         "passed_tests": int(passed_tests) if passed_tests is not None else None,
+        "model_id": scrub_secrets(str(model_id or "")).strip()[:128],
+        "domain": scrub_secrets(str(domain or "")).strip()[:64],
+        "subtree_id": scrub_secrets(str(subtree_id or "")).strip()[:64],
+        "verify_receipt_sha": clean_receipt_sha,
+        "receipt_verified": bool(receipt_verified) if receipt_verified is not None else bool(clean_receipt_sha),
+        "repeat_signature": bool(repeat_signature),
+        "inverse_patch_detected": bool(inverse_patch_detected),
     }
     with wave_history_lock(root):
         doc = load_wave_history(root)

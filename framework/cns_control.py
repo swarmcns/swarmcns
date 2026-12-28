@@ -6115,22 +6115,58 @@ def _call_provider_via_router(
     history: list[dict[str, Any]],
     *,
     default_provider: str = "openai_compat",
+    repo_root: Path | str | None = None,
 ) -> tuple[str | None, str]:
     merged = dict(settings or {})
     if not merged.get("provider"):
         merged["provider"] = default_provider
+    turns = _prepare_chat_turns(context_blob, message, history)
+    if repo_root is not None and not merged.get("_force_direct_profile"):
+        res = cns_llm_router.route_llm_call(
+            repo_root,
+            surface="dashboard_chat",
+            system_prompt=_SYSTEM_PROMPT,
+            turns=turns,
+            min_response_tokens=cns_llm_router.DEFAULT_MIN_RESPONSE_TOKENS,
+            temperature=0.2,
+            response_format_json=True,
+            effort=str(merged.get("effort") or "").strip() or None,
+            timeout_seconds=_resolve_llm_timeout(merged),
+        )
+        if res.ok and res.status != "local_deterministic":
+            return str(res.text or ""), ""
+        if res.status != "local_deterministic":
+            return None, str(res.error or res.status or "Provider call failed")
     try:
         prof = cns_llm_router.sanitize_profile("chat_direct", merged)
     except cns_llm_router.LlmRouterError as exc:
         return None, str(exc)
-    turns = _prepare_chat_turns(context_blob, message, history)
+    caps_cfg = merged.get("capabilities") if isinstance(merged.get("capabilities"), dict) else None
+    resolved_caps = cns_llm_router.resolve_model_capabilities(
+        prof["model"],
+        provider=prof["provider"],
+        profile=prof,
+        capabilities_config=caps_cfg,
+        repo_root=repo_root,
+        warn_on_fallback=False,
+    )
+    eff_max_out = int(
+        prof.get("max_tokens")
+        or resolved_caps.get("max_output_tokens")
+        or cns_llm_router.DEFAULT_MAX_TOKENS_PER_CALL
+    )
+    eff_max_out = max(cns_llm_router.DEFAULT_MIN_RESPONSE_TOKENS * 2, eff_max_out)
     out = cns_llm_router._dispatch_provider_http(
         prof,
         system_prompt=_SYSTEM_PROMPT,
         turns=turns,
-        max_tokens=16384 if prof["provider_kind"] == "gemini" else 4096,
+        max_tokens=eff_max_out,
+        min_response_tokens=cns_llm_router.DEFAULT_MIN_RESPONSE_TOKENS,
         temperature=0.2,
         response_format_json=True,
+        effort=str(merged.get("effort") or prof.get("effort") or "").strip() or None,
+        capabilities_config=caps_cfg,
+        repo_root=repo_root,
         timeout_seconds=_resolve_llm_timeout(merged),
     )
     if out.get("ok"):
@@ -6204,8 +6240,10 @@ def _dispatch_llm_chat(
             surface="dashboard_chat",
             system_prompt=_SYSTEM_PROMPT,
             turns=turns,
+            min_response_tokens=cns_llm_router.DEFAULT_MIN_RESPONSE_TOKENS,
             temperature=0.2,
             response_format_json=True,
+            effort=str(settings.get("effort") or "").strip() or None,
             timeout_seconds=_resolve_llm_timeout(settings),
         )
         if res.status == "local_deterministic":

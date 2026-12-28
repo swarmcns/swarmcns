@@ -181,7 +181,68 @@ def _signal_process_group(pgid: int, sig: int, proc: subprocess.Popen[bytes]) ->
         pass
 
 
-def sweep_descendants_by_run_token(run_token: str, *, sig: int = signal.SIGKILL) -> list[int]:
+def _collect_scoped_candidate_pids(
+    *,
+    self_pid: int,
+    root_pid: int | None = None,
+    pgid: int | None = None,
+    include_orphans: bool = False,
+) -> list[int]:
+    """Collect descendant and process-group PIDs without dumping host-wide process environments."""
+    self_pgid = os.getpgrp() if hasattr(os, "getpgrp") else -1
+    uid_args = ["-u", str(os.getuid())] if hasattr(os, "getuid") else ["-ax"]
+    try:
+        ps_tree = subprocess.run(
+            ["ps", *uid_args, "-o", "pid=,ppid=,pgid="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        ps_tree = None
+
+    children_by_ppid: dict[int, list[int]] = {}
+    pgid_members: set[int] = set()
+    orphan_pids: list[int] = []
+    if ps_tree is not None and ps_tree.returncode == 0 and ps_tree.stdout:
+        for raw in ps_tree.stdout.splitlines():
+            parts = raw.strip().split()
+            if len(parts) < 3 or not (parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit()):
+                continue
+            p_val, pp_val, pg_val = int(parts[0]), int(parts[1]), int(parts[2])
+            if p_val <= 1 or p_val == self_pid:
+                continue
+            children_by_ppid.setdefault(pp_val, []).append(p_val)
+            if pgid is not None and pgid > 1 and pgid != self_pgid and pg_val == pgid:
+                pgid_members.add(p_val)
+            if include_orphans and pp_val == 1:
+                orphan_pids.append(p_val)
+
+    seeds: list[int] = [self_pid]
+    if root_pid is not None and root_pid > 1 and root_pid != self_pid:
+        seeds.append(int(root_pid))
+    visited: set[int] = set()
+    queue = collections.deque(seeds)
+    while queue:
+        cur = queue.popleft()
+        for ch in children_by_ppid.get(cur, ()):
+            if ch not in visited and ch > 1 and ch != self_pid:
+                visited.add(ch)
+                queue.append(ch)
+    visited.update(pgid_members)
+    if include_orphans and not visited and orphan_pids:
+        visited.update(orphan_pids[:64])
+    return sorted(visited)
+
+
+def sweep_descendants_by_run_token(
+    run_token: str,
+    *,
+    sig: int = signal.SIGKILL,
+    root_pid: int | None = None,
+    pgid: int | None = None,
+) -> list[int]:
     """Best-effort sweep of surviving descendant processes tagged with ``CNS_RUN_TOKEN=<token>``."""
     token = str(run_token or "").strip()
     if not token:
@@ -193,18 +254,27 @@ def sweep_descendants_by_run_token(run_token: str, *, sig: int = signal.SIGKILL)
     proc_root = Path("/proc")
     if proc_root.is_dir():
         marker_b = marker.encode("utf-8")
-        try:
-            entries = list(proc_root.iterdir())
-        except OSError:
-            entries = []
-        for entry in entries:
-            if not entry.name.isdigit():
-                continue
-            pid = int(entry.name)
+        scoped_pids = _collect_scoped_candidate_pids(
+            self_pid=self_pid,
+            root_pid=root_pid,
+            pgid=pgid,
+            include_orphans=(root_pid is None and pgid is None),
+        )
+        iter_pids: Sequence[int]
+        if scoped_pids:
+            iter_pids = scoped_pids
+        elif root_pid is None and pgid is None:
+            try:
+                iter_pids = [int(e.name) for e in proc_root.iterdir() if e.name.isdigit()]
+            except OSError:
+                iter_pids = ()
+        else:
+            iter_pids = ()
+        for pid in iter_pids:
             if pid <= 1 or pid == self_pid:
                 continue
             try:
-                env_bytes = (entry / "environ").read_bytes()
+                env_bytes = (proc_root / str(pid) / "environ").read_bytes()
             except OSError:
                 continue
             if marker_b in env_bytes.split(b"\x00"):
@@ -215,33 +285,44 @@ def sweep_descendants_by_run_token(run_token: str, *, sig: int = signal.SIGKILL)
                     pass
         return killed
 
-    # Non-/proc POSIX (e.g. macOS): best-effort `ps -E -ax -o pid=`
-    try:
-        ps_proc = subprocess.run(
-            ["ps", "-E", "-ax", "-o", "pid="],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+    # Non-/proc POSIX (e.g. macOS): inspect ONLY scoped descendant/pgid PIDs via `ps -E -p` (never host-wide `-ax`).
+    candidate_pids = _collect_scoped_candidate_pids(
+        self_pid=self_pid,
+        root_pid=root_pid,
+        pgid=pgid,
+        include_orphans=(root_pid is None and pgid is None),
+    )
+    if not candidate_pids:
         return killed
-    if ps_proc.returncode != 0 or not ps_proc.stdout:
-        return killed
-    for line in ps_proc.stdout.splitlines():
-        if marker not in line:
-            continue
-        tok = line.strip().split(None, 1)[0] if line.strip() else ""
-        if not tok.isdigit():
-            continue
-        pid = int(tok)
-        if pid <= 1 or pid == self_pid:
-            continue
+    for start_idx in range(0, len(candidate_pids), 64):
+        batch_pids = candidate_pids[start_idx : start_idx + 64]
+        pid_csv = ",".join(str(p) for p in batch_pids)
         try:
-            os.kill(pid, sig)
-            killed.append(pid)
-        except OSError:
-            pass
+            ps_proc = subprocess.run(
+                ["ps", "-E", "-p", pid_csv, "-o", "pid=,command="],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if ps_proc.returncode != 0 or not ps_proc.stdout:
+            continue
+        for line in ps_proc.stdout.splitlines():
+            if marker not in line:
+                continue
+            tok = line.strip().split(None, 1)[0] if line.strip() else ""
+            if not tok.isdigit():
+                continue
+            pid = int(tok)
+            if pid <= 1 or pid == self_pid:
+                continue
+            try:
+                os.kill(pid, sig)
+                killed.append(pid)
+            except OSError:
+                pass
     return killed
 
 
@@ -295,7 +376,12 @@ def run_post_kill_quiet_check(
         reswept = True
         if proc is not None:
             _signal_process_group(pgid, signal.SIGKILL, proc)
-        sweep_descendants_by_run_token(run_token, sig=signal.SIGKILL)
+        sweep_descendants_by_run_token(
+            run_token,
+            sig=signal.SIGKILL,
+            root_pid=int(proc.pid) if proc is not None else None,
+            pgid=pgid if pgid > 1 else None,
+        )
         time.sleep(eff_quiet)
         after2 = _sample_worktree_mtime(wpath)
         quiet_ok = after2 == after
@@ -423,7 +509,7 @@ def run_with_watchdog(
             on_spawn(pid, pgid)
         except Exception as exc:  # noqa: BLE001 — fail-closed: kill child immediately
             _signal_process_group(pgid, signal.SIGKILL, proc)
-            sweep_descendants_by_run_token(eff_run_token, sig=signal.SIGKILL)
+            sweep_descendants_by_run_token(eff_run_token, sig=signal.SIGKILL, root_pid=pid, pgid=pgid)
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
@@ -468,7 +554,7 @@ def run_with_watchdog(
         "repetitive_loop_detected": False,
         "repetitive_line_sample": "",
     }
-    last_mtime_sample = _sample_worktree_mtime(work_dir)
+    last_mtime_sample: tuple[int, int] | None = None
     last_mtime_check_ts = t0
     out_thread = threading.Thread(
         target=_drain_stream,
@@ -589,7 +675,9 @@ def run_with_watchdog(
             if idle_elapsed >= (eff_idle_timeout * 0.8) and (now - last_mtime_check_ts) >= probe_interval:
                 cur_mtime = _sample_worktree_mtime(work_dir)
                 last_mtime_check_ts = now
-                if cur_mtime != last_mtime_sample:
+                if last_mtime_sample is None:
+                    last_mtime_sample = cur_mtime
+                elif cur_mtime != last_mtime_sample:
                     last_mtime_sample = cur_mtime
                     with stall_lock:
                         stall_state["last_activity_ts"] = max(float(stall_state["last_activity_ts"]), now)
@@ -599,7 +687,7 @@ def run_with_watchdog(
                 # Final worktree mtime cross-check before firing so silent disk-active builds are never false-killed.
                 cur_mtime = _sample_worktree_mtime(work_dir)
                 last_mtime_check_ts = now
-                if cur_mtime != last_mtime_sample:
+                if last_mtime_sample is not None and cur_mtime != last_mtime_sample:
                     last_mtime_sample = cur_mtime
                     with stall_lock:
                         stall_state["last_activity_ts"] = max(float(stall_state["last_activity_ts"]), now)
@@ -635,7 +723,7 @@ def run_with_watchdog(
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
-        sweep_descendants_by_run_token(eff_run_token, sig=signal.SIGKILL)
+        sweep_descendants_by_run_token(eff_run_token, sig=signal.SIGKILL, root_pid=pid, pgid=pgid)
         quiet_res = run_post_kill_quiet_check(
             work_dir,
             quiet_seconds=quiet_seconds,

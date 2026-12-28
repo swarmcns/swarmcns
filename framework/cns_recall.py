@@ -15246,6 +15246,7 @@ def build_default_triage_model_summarizer(
             root,
             surface=eff_surface,
             profile_override=chosen_profile,
+            min_response_tokens=2048,
             system_prompt=(
                 f"Summarize these aged SwarmCNS observations for scope {scope_id} concisely in Markdown. "
                 "Preserve every [source_id] citation verbatim."
@@ -16922,6 +16923,46 @@ def _export_recall_graph_via_shard_provider(
     )
 
 
+def collect_card_hebbian_boosts(
+    repo_root: Path | str,
+    *,
+    exclude_private: bool = False,
+    viewer: cns_storage.ViewerContext | None = None,
+    now_epoch: float | None = None,
+) -> dict[str, float]:
+    """Return PRIV-06 scope-filtered Hebbian boost multipliers ``{card_uid_or_id: boost}`` in ``[1.0, 2.0]``."""
+    try:
+        graph = export_recall_graph(
+            repo_root,
+            exclude_private=exclude_private,
+            viewer=viewer,
+            refresh=False,
+            now_epoch=now_epoch,
+        )
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(graph, Mapping) or not isinstance(graph.get("nodes"), list):
+        return {}
+    out: dict[str, float] = {}
+    for node in graph["nodes"]:
+        if not isinstance(node, Mapping) or str(node.get("kind") or "") != "card":
+            continue
+        raw_boost = node.get("max_boost")
+        try:
+            b_val = max(1.0, min(2.0, float(raw_boost if raw_boost is not None else 1.0)))
+        except (TypeError, ValueError):
+            continue
+        if b_val <= 1.0:
+            continue
+        uid = str(node.get("item_uid") or "").strip()
+        cid = str(node.get("card_id") or "").strip()
+        if uid:
+            out[uid] = max(out.get(uid, 1.0), b_val)
+        if cid:
+            out[cid] = max(out.get(cid, 1.0), b_val)
+    return out
+
+
 def export_recall_graph(
     repo_root: Path | str,
     *,
@@ -17305,6 +17346,7 @@ __all__ = [
     "VERIFIED_CITATION_RELATIONS",
     "backfill_verified_card_citations",
     "build_or_refresh_recall_index",
+    "collect_card_hebbian_boosts",
     "compute_hebbian_edge_boost",
     "confirm_hebbian_followup",
     "reinforce_verified_card_citations",
