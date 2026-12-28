@@ -8,7 +8,15 @@ wheel-safe source of truth.
 
 from __future__ import annotations
 
+import difflib
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -409,19 +417,787 @@ def resolve_cloud_rule_path(provider: str) -> tuple[str, str]:
     return CLOUD_RULE_PATHS[key]
 
 
+# ---------------------------------------------------------------------------
+# 1-Command Auto-Detect IDE MCP Setup (`cns mcp setup`, v2.15.0 / S5-06)
+# ---------------------------------------------------------------------------
+
+MCP_SETUP_IDES: tuple[str, ...] = (
+    "antigravity",
+    "claude",
+    "codex",
+    "cursor",
+    "opencode",
+    "windsurf",
+)
+
+MCP_SETUP_PROFILES: tuple[str, ...] = (
+    "readonly",
+    "owner_readonly",
+    "inbox_only",
+    "primitives",
+    "cloud_worker",
+    "core",
+    "cos",
+    "full",
+)
+
+DEFAULT_MCP_SETUP_PROFILE: str = "core"
+DEFAULT_MCP_HTTP_URL: str = "http://127.0.0.1:8766/mcp"
+_MCP_SERVER_KEY: str = "swarmcns"
+
+_RAW_SECRET_RE = re.compile(
+    r"(?:cns_mcp_[A-Za-z0-9_-]{8,}|eos_mcp_[A-Za-z0-9_-]{8,}|"
+    r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|"
+    r"glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"AIza[0-9A-Za-z_-]{20,})"
+)
+_HTTP_URL_RE = re.compile(r"^(https?)://([^/?#\s]+)(/[^?#\s]*)?(\?[^#\s]*)?(#\S*)?$")
+_TOML_HEADER_RE = re.compile(r"^\s*\[\s*([^\[\]]+?)\s*\]\s*(?:#.*)?$")
+_TOML_ARRAY_HEADER_RE = re.compile(r"^\s*\[\[\s*([^\[\]]+?)\s*\]\]\s*(?:#.*)?$")
+
+
+@dataclass(frozen=True)
+class _McpSetupIdeSpec:
+    ide_id: str
+    display_name: str
+    config_format: str  # "json" | "toml"
+    home_detect_markers: tuple[str, ...]
+    repo_detect_markers: tuple[str, ...]
+    user_config_rel: str
+    user_config_alt_rels: tuple[str, ...]
+    repo_config_rel: str
+    wrapper_path: tuple[str, ...]
+    command_mode: str  # "split" | "argv" | "toml"
+
+
+_MCP_SETUP_SPECS: dict[str, _McpSetupIdeSpec] = {
+    "antigravity": _McpSetupIdeSpec(
+        ide_id="antigravity",
+        display_name="Antigravity",
+        config_format="json",
+        home_detect_markers=(
+            ".gemini/config",
+            ".gemini/config/mcp_config.json",
+            ".gemini/config/plugins/cns",
+            ".gemini/config/plugins/eos",
+        ),
+        repo_detect_markers=(".gemini", ".gemini/settings.json", ".gemini/config/mcp_config.json"),
+        user_config_rel=".gemini/config/mcp_config.json",
+        user_config_alt_rels=(),
+        repo_config_rel=".gemini/settings.json",
+        wrapper_path=("mcpServers", _MCP_SERVER_KEY),
+        command_mode="split",
+    ),
+    "claude": _McpSetupIdeSpec(
+        ide_id="claude",
+        display_name="Claude Code",
+        config_format="json",
+        home_detect_markers=(".claude", ".claude.json", ".claude/settings.json"),
+        repo_detect_markers=(".claude", ".claude/settings.json", ".mcp.json"),
+        user_config_rel=".claude.json",
+        user_config_alt_rels=(".claude/settings.json",),
+        repo_config_rel=".mcp.json",
+        wrapper_path=("mcpServers", _MCP_SERVER_KEY),
+        command_mode="split",
+    ),
+    "codex": _McpSetupIdeSpec(
+        ide_id="codex",
+        display_name="Codex",
+        config_format="toml",
+        home_detect_markers=(".codex", ".codex/config.toml"),
+        repo_detect_markers=(".codex", ".codex/config.toml"),
+        user_config_rel=".codex/config.toml",
+        user_config_alt_rels=(),
+        repo_config_rel=".codex/config.toml",
+        wrapper_path=("mcp_servers", _MCP_SERVER_KEY),
+        command_mode="toml",
+    ),
+    "cursor": _McpSetupIdeSpec(
+        ide_id="cursor",
+        display_name="Cursor",
+        config_format="json",
+        home_detect_markers=(".cursor", ".cursor/mcp.json"),
+        repo_detect_markers=(".cursor", ".cursor/mcp.json"),
+        user_config_rel=".cursor/mcp.json",
+        user_config_alt_rels=(),
+        repo_config_rel=".cursor/mcp.json",
+        wrapper_path=("mcpServers", _MCP_SERVER_KEY),
+        command_mode="split",
+    ),
+    "opencode": _McpSetupIdeSpec(
+        ide_id="opencode",
+        display_name="OpenCode",
+        config_format="json",
+        home_detect_markers=(".config/opencode", ".config/opencode/opencode.json"),
+        repo_detect_markers=("opencode.json", ".opencode"),
+        user_config_rel=".config/opencode/opencode.json",
+        user_config_alt_rels=(),
+        repo_config_rel="opencode.json",
+        wrapper_path=("mcp", _MCP_SERVER_KEY),
+        command_mode="argv",
+    ),
+    "windsurf": _McpSetupIdeSpec(
+        ide_id="windsurf",
+        display_name="Windsurf",
+        config_format="json",
+        home_detect_markers=(".codeium/windsurf", ".codeium/windsurf/mcp_config.json"),
+        repo_detect_markers=(".windsurf", ".windsurf/mcp_config.json"),
+        user_config_rel=".codeium/windsurf/mcp_config.json",
+        user_config_alt_rels=(),
+        repo_config_rel=".windsurf/mcp_config.json",
+        wrapper_path=("mcpServers", _MCP_SERVER_KEY),
+        command_mode="split",
+    ),
+}
+
+
+def _resolve_user_config_rel(eff_home: Path | None, spec: _McpSetupIdeSpec) -> str:
+    """Pick existing canonical user config path (preferring primary, falling back to alt if only alt exists)."""
+    if eff_home is not None:
+        if _safe_non_symlink_exists(eff_home, spec.user_config_rel):
+            return spec.user_config_rel
+        for alt in spec.user_config_alt_rels:
+            if _safe_non_symlink_exists(eff_home, alt):
+                return alt
+    return spec.user_config_rel
+
+
+def _check_confined_no_symlink(base: Path, rel: str) -> Path:
+    """Resolve ``base / rel`` safely, refusing symlinks on any component or root escape."""
+    base_res = base.resolve()
+    cur = base_res
+    for part in Path(rel).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise ValueError(f"Path escapes base directory: {rel!r}")
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing symlinked config path: {cur}")
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(base_res):
+        raise ValueError(f"Config path escapes base directory: {resolved}")
+    return resolved
+
+
+def detect_installed_ides(
+    home_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Auto-detect installed AI IDEs for ``cns mcp setup`` strictly read-only.
+
+    Covers Antigravity, Claude Code, Codex, Cursor, OpenCode, and Windsurf.
+    Never creates directories or modifies files. Always returns expanded absolute
+    config paths (never unexpanded ``~/`` prefixes).
+    """
+    raw_home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    eff_home: Path | None = None
+    try:
+        if not raw_home.is_symlink():
+            resolved_home = raw_home.resolve()
+            eff_home = resolved_home
+    except OSError:
+        eff_home = None
+
+    eff_repo: Path | None = None
+    if repo_root is not None:
+        raw_repo = Path(repo_root).expanduser()
+        try:
+            if not raw_repo.is_symlink() and raw_repo.is_dir():
+                eff_repo = raw_repo.resolve()
+        except OSError:
+            eff_repo = None
+
+    home_exists = bool(eff_home is not None and eff_home.is_dir())
+    results: list[dict[str, Any]] = []
+    for ide_id in MCP_SETUP_IDES:
+        spec = _MCP_SETUP_SPECS[ide_id]
+        home_hits: list[str] = []
+        repo_hits: list[str] = []
+        if home_exists and eff_home is not None:
+            for rel in spec.home_detect_markers:
+                if _safe_non_symlink_exists(eff_home, rel):
+                    home_hits.append(str(eff_home.joinpath(*Path(rel).parts)))
+        if eff_repo is not None:
+            for rel in spec.repo_detect_markers:
+                if _safe_non_symlink_exists(eff_repo, rel):
+                    repo_hits.append(str(eff_repo.joinpath(*Path(rel).parts)))
+        if not (home_hits or repo_hits):
+            continue
+        user_rel = _resolve_user_config_rel(eff_home if home_exists else None, spec)
+        user_cfg = eff_home.joinpath(*Path(user_rel).parts) if eff_home is not None else Path(user_rel)
+        user_cfg_exists = bool(home_exists and eff_home is not None and _safe_non_symlink_exists(eff_home, user_rel))
+        repo_cfg: Path | None = None
+        repo_cfg_exists = False
+        if eff_repo is not None:
+            repo_cfg = eff_repo.joinpath(*Path(spec.repo_config_rel).parts)
+            repo_cfg_exists = _safe_non_symlink_exists(eff_repo, spec.repo_config_rel)
+        results.append(
+            {
+                "ide": ide_id,
+                "display_name": spec.display_name,
+                "config_format": spec.config_format,
+                "in_home": bool(home_hits),
+                "in_repo": bool(repo_hits),
+                "detected_via": [*repo_hits, *home_hits],
+                "user_config_path": str(user_cfg),
+                "user_config_exists": user_cfg_exists,
+                "repo_config_path": str(repo_cfg) if repo_cfg is not None else None,
+                "repo_config_exists": repo_cfg_exists,
+            }
+        )
+    return results
+
+
+def _validate_http_mcp_url(raw_url: str | None) -> str:
+    """Validate HTTP MCP URL without urllib imports; fail closed on embedded secrets or userinfo."""
+    url = (str(raw_url).strip() if raw_url is not None else "") or DEFAULT_MCP_HTTP_URL
+    if url.startswith("~/"):
+        raise ValueError(f"MCP HTTP URL must not start with '~/': {url!r}")
+    match = _HTTP_URL_RE.match(url)
+    if not match:
+        raise ValueError(f"Invalid MCP HTTP URL {url!r}; expected http(s)://<host>[:port][/path].")
+    authority = match.group(2)
+    if "@" in authority:
+        raise ValueError("MCP HTTP URL must not embed credentials (userinfo '@') — use CNS_MCP_TOKEN env var.")
+    if _RAW_SECRET_RE.search(url):
+        raise ValueError("MCP HTTP URL appears to contain a raw secret/token — use CNS_MCP_TOKEN env var.")
+    query = match.group(4) or ""
+    if query and re.search(r"(?:^|[?&])(?:token|api_key|apikey|key|secret|auth|bearer)=", query, re.IGNORECASE):
+        raise ValueError("MCP HTTP URL must not embed auth tokens in query parameters — use CNS_MCP_TOKEN env var.")
+    return url
+
+
+def _resolve_mcp_stdio_command(
+    *,
+    eff_home: Path,
+    home_dir_explicit: bool,
+    cli_path: Path | str | None = None,
+) -> tuple[str, list[str]]:
+    """Resolve expanded absolute stdio command + prefix args (never emits raw ``~/``)."""
+    if cli_path is not None:
+        raw_cli = str(cli_path).strip()
+        if not raw_cli:
+            raise ValueError("cli_path must be non-empty when provided.")
+        resolved_cli = Path(raw_cli).expanduser().resolve()
+        cmd_str = str(resolved_cli)
+        if cmd_str.startswith("~/") or not resolved_cli.is_absolute():
+            raise ValueError(f"Resolved CLI path must be absolute without '~/': {cmd_str!r}")
+        return cmd_str, []
+
+    candidates: list[Path] = []
+    if not home_dir_explicit:
+        for env_key in ("CNS_GLOBAL_HOME", "EOS_GLOBAL_HOME"):
+            env_home = os.environ.get(env_key, "").strip()
+            if env_home:
+                env_base = Path(env_home).expanduser().resolve()
+                candidates.append(env_base / "bin" / "cns")
+                candidates.append(env_base / "bin" / "eos")
+                break
+    candidates.append(eff_home / ".cns" / "bin" / "cns")
+    candidates.append(eff_home / ".eos" / "bin" / "eos")
+
+    for cand in candidates:
+        try:
+            if not cand.is_symlink() and cand.is_file():
+                resolved_cand = cand.resolve()
+                return str(resolved_cand), []
+        except OSError:
+            continue
+
+    # Fall back to the local framework entrypoint with absolute path (never '~/').
+    epic_py = Path(__file__).resolve().parent / "epic.py"
+    if epic_py.is_file():
+        return str(Path(sys.executable).resolve()), [str(epic_py.resolve())]
+    return str(Path(sys.executable).resolve()), ["-m", "swarmcns_pkg"]
+
+
+def _build_mcp_setup_entry(
+    spec: _McpSetupIdeSpec,
+    *,
+    profile: str,
+    transport: str,
+    agent: str,
+    repo_root: Path | None,
+    scope: str,
+    eff_home: Path,
+    home_dir_explicit: bool,
+    http_url: str | None = None,
+    cli_path: Path | str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Build the ``swarmcns`` MCP server entry dict and verify zero ``~/`` or raw secrets."""
+    if transport == "http":
+        clean_url = _validate_http_mcp_url(http_url)
+        if spec.config_format == "toml":
+            entry: dict[str, Any] = {
+                "url": clean_url,
+                "bearer_token_env_var": "CNS_MCP_TOKEN",
+            }
+            lines = [
+                f"[mcp_servers.{_MCP_SERVER_KEY}]",
+                f"url = {json.dumps(clean_url)}",
+                'bearer_token_env_var = "CNS_MCP_TOKEN"',
+            ]
+            rendered = "\n".join(lines) + "\n"
+        elif spec.command_mode == "argv":
+            entry = {
+                "type": "remote",
+                "url": clean_url,
+                "enabled": True,
+                "headers": {"Authorization": "Bearer ${CNS_MCP_TOKEN}"},
+            }
+            rendered = json.dumps(entry)
+        else:
+            entry = {
+                "type": "http",
+                "url": clean_url,
+                "headers": {"Authorization": "Bearer ${CNS_MCP_TOKEN}"},
+            }
+            rendered = json.dumps(entry)
+    else:
+        command, prefix_args = _resolve_mcp_stdio_command(
+            eff_home=eff_home,
+            home_dir_explicit=home_dir_explicit,
+            cli_path=cli_path,
+        )
+        args = list(prefix_args)
+        if repo_root is not None:
+            args.extend(["--repo", str(repo_root.resolve())])
+        args.extend(["mcp", "serve", "--profile", profile, "--agent", agent])
+        for tok in (command, *args):
+            if tok.startswith("~/"):
+                raise ValueError(f"Refusing unexpanded '~/' path in MCP config (DOC-23): {tok!r}")
+        if spec.config_format == "toml":
+            entry = {"command": command, "args": args}
+            args_toml = ", ".join(json.dumps(a) for a in args)
+            rendered = (
+                f"[mcp_servers.{_MCP_SERVER_KEY}]\n"
+                f"command = {json.dumps(command)}\n"
+                f"args = [{args_toml}]\n"
+            )
+        elif spec.command_mode == "argv":
+            entry = {"type": "local", "command": [command, *args], "enabled": True}
+            rendered = json.dumps(entry)
+        else:
+            entry = {"command": command, "args": args}
+            rendered = json.dumps(entry)
+
+    if _RAW_SECRET_RE.search(rendered):
+        raise ValueError("Refusing to write raw secret/token into MCP config (PRIV-05/DOC-24).")
+    return entry, rendered
+
+
+def _strip_toml_quotes(part: str) -> str:
+    s = part.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        return s[1:-1]
+    return s
+
+
+def _split_toml_header_parts(header: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    escaped = False
+    for ch in header:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_quote is not None:
+            buf.append(ch)
+            if in_quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            buf.append(ch)
+        elif ch == ".":
+            parts.append(_strip_toml_quotes("".join(buf)))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append(_strip_toml_quotes("".join(buf)))
+    return [p for p in parts if p != ""]
+
+
+def _validate_toml_text(text: str) -> None:
+    """Validate TOML syntax using stdlib ``tomllib`` (3.11+) or ``cns_deps._parse_toml`` (3.9/3.10)."""
+    if not text.strip():
+        return
+    try:
+        import tomllib  # type: ignore[import-not-found]  # noqa: PLC0415
+    except ImportError:
+        try:
+            import cns_deps as _cns_deps  # noqa: PLC0415
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_deps as _cns_deps  # type: ignore[no-redef]  # noqa: PLC0415
+
+        _cns_deps._parse_toml(text)
+        return
+    tomllib.loads(text)
+
+
+def _find_toml_section_spans(lines: list[str], target_path: list[str]) -> list[tuple[int, int]]:
+    """Return ``(start_idx, end_idx)`` line spans for exact TOML table headers matching ``target_path``."""
+    header_positions: list[tuple[int, list[str], bool]] = []
+    in_triple: str | None = None
+    for idx, line in enumerate(lines):
+        if in_triple is not None:
+            if in_triple in line:
+                in_triple = None
+            continue
+        m_arr = _TOML_ARRAY_HEADER_RE.match(line)
+        if m_arr:
+            header_positions.append((idx, _split_toml_header_parts(m_arr.group(1)), True))
+            continue
+        m_tbl = _TOML_HEADER_RE.match(line)
+        if m_tbl:
+            header_positions.append((idx, _split_toml_header_parts(m_tbl.group(1)), False))
+            continue
+        for delim in ('"""', "'''"):
+            if line.count(delim) % 2 == 1:
+                in_triple = delim
+                break
+
+    spans: list[tuple[int, int]] = []
+    for pos_i, (start_idx, parts, is_array) in enumerate(header_positions):
+        if not is_array and parts == target_path:
+            end_idx = header_positions[pos_i + 1][0] if pos_i + 1 < len(header_positions) else len(lines)
+            spans.append((start_idx, end_idx))
+    return spans
+
+
+def _merge_codex_toml_mcp_config(
+    existing_text: str,
+    block_text: str,
+) -> tuple[str, bool]:
+    """Non-destructively insert or replace ``[mcp_servers.swarmcns]`` inside a Codex TOML file."""
+    _validate_toml_text(existing_text)
+    block_lines = [ln for ln in block_text.rstrip("\n").splitlines()]
+    lines = existing_text.splitlines()
+    target_path = ["mcp_servers", _MCP_SERVER_KEY]
+    spans = _find_toml_section_spans(lines, target_path)
+    if len(spans) > 1:
+        raise ValueError("Duplicate [mcp_servers.swarmcns] sections found in TOML config; refusing to edit.")
+
+    if spans:
+        start_idx, end_idx = spans[0]
+        # Preserve trailing blank lines separating this section from the next header.
+        content_end = end_idx
+        while content_end > start_idx and not lines[content_end - 1].strip():
+            content_end -= 1
+        existing_section = lines[start_idx:content_end]
+        if existing_section == block_lines:
+            return existing_text, False
+        trailing_blanks = lines[content_end:end_idx]
+        new_lines = [*lines[:start_idx], *block_lines, *trailing_blanks, *lines[end_idx:]]
+        new_text = "\n".join(new_lines) + "\n"
+    elif existing_text.strip():
+        new_text = existing_text.rstrip("\n") + "\n\n" + "\n".join(block_lines) + "\n"
+    else:
+        new_text = "\n".join(block_lines) + "\n"
+
+    _validate_toml_text(new_text)
+    return new_text, new_text != existing_text
+
+
+def _merge_json_mcp_config(
+    existing_text: str,
+    wrapper_path: tuple[str, ...],
+    entry: dict[str, Any],
+) -> tuple[str, bool]:
+    """Non-destructively insert or update only ``wrapper_path`` (``swarmcns``) in a JSON MCP config."""
+    if existing_text.strip():
+        data = json.loads(existing_text)
+        if not isinstance(data, dict):
+            raise ValueError("Existing MCP config root must be a JSON object.")
+    else:
+        data = {}
+
+    cur: dict[str, Any] = data
+    for key in wrapper_path[:-1]:
+        existing_val = cur.get(key)
+        if existing_val is None:
+            nxt: dict[str, Any] = {}
+            cur[key] = nxt
+            cur = nxt
+        elif isinstance(existing_val, dict):
+            cur = existing_val
+        else:
+            raise ValueError(f"Existing MCP config key {key!r} must be a JSON object.")
+
+    leaf_key = wrapper_path[-1]
+    if leaf_key in cur and cur[leaf_key] == entry:
+        return existing_text, False
+
+    cur[leaf_key] = entry
+    new_text = json.dumps(data, indent=2) + "\n"
+    reparsed = json.loads(new_text)
+    if not isinstance(reparsed, dict):
+        raise ValueError("Serialized MCP config failed JSON object validation.")
+    return new_text, new_text != existing_text
+
+
+def _atomic_write_config(dest: Path, content: bytes, *, mode: int) -> None:
+    """Write ``content`` atomically with fsync and exact POSIX permissions."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_raw = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp_path = Path(tmp_raw)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, dest)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _create_timestamped_backup(dest: Path) -> Path:
+    """Create a timestamped ``0o600`` ``.bak`` backup alongside ``dest`` without deleting anything."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    cand = dest.parent / f"{dest.name}.{stamp}.bak"
+    counter = 1
+    while cand.exists() or cand.is_symlink():
+        cand = dest.parent / f"{dest.name}.{stamp}_{counter}.bak"
+        counter += 1
+    raw = dest.read_bytes()
+    _atomic_write_config(cand, raw, mode=0o600)
+    return cand
+
+
+def _unified_config_diff(dest: Path, before: str, after: str) -> str:
+    return "".join(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=str(dest),
+            tofile=str(dest),
+        )
+    )
+
+
+def setup_mcp_clients(
+    *,
+    ide: str = "all",
+    profile: str = DEFAULT_MCP_SETUP_PROFILE,
+    scope: str = "user",
+    transport: str = "stdio",
+    http_url: str | None = None,
+    agent: str = "cos-agent",
+    repo_root: Path | str | None = None,
+    home_dir: Path | str | None = None,
+    cli_path: Path | str | None = None,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Auto-detect installed AI IDEs and non-destructively wire SwarmCNS MCP configs.
+
+    Fail-closed dry-run by default (``dry_run=True``): computes exact planned paths and
+    unified diffs with zero writes. When ``dry_run=False``, validates merged JSON/TOML,
+    creates a timestamped ``0o600`` ``.bak`` backup before modifying any existing file,
+    writes atomically, preserves all sibling non-SwarmCNS MCP servers, emits only expanded
+    absolute paths (never raw ``~/``), and never writes raw API keys or ``cns_mcp_*`` tokens.
+    """
+    norm_ide = str(ide or "all").strip().lower()
+    if norm_ide != "all" and norm_ide not in MCP_SETUP_IDES:
+        raise ValueError(f"Invalid IDE {ide!r}; expected one of {', '.join((*MCP_SETUP_IDES, 'all'))}")
+
+    norm_profile = str(profile or DEFAULT_MCP_SETUP_PROFILE).strip()
+    if norm_profile not in MCP_SETUP_PROFILES:
+        raise ValueError(f"Invalid MCP profile {profile!r}; expected one of {', '.join(MCP_SETUP_PROFILES)}")
+
+    norm_scope = str(scope or "user").strip().lower()
+    if norm_scope not in ("user", "repo"):
+        raise ValueError(f"Invalid scope {scope!r}; expected 'user' or 'repo'")
+
+    norm_transport = str(transport or "stdio").strip().lower()
+    if norm_transport not in ("stdio", "http"):
+        raise ValueError(f"Invalid transport {transport!r}; expected 'stdio' or 'http'")
+
+    clean_agent = str(agent or "").strip() or "cos-agent"
+
+    if norm_transport == "http":
+        http_url = _validate_http_mcp_url(http_url)
+
+    home_dir_explicit = home_dir is not None
+    raw_home = Path(home_dir).expanduser() if home_dir_explicit else Path.home()
+    if raw_home.is_symlink():
+        raise ValueError(f"Refusing symlinked home directory: {raw_home}")
+    eff_home = raw_home.resolve()
+
+    eff_repo: Path | None = None
+    if repo_root is not None:
+        raw_repo = Path(repo_root).expanduser()
+        if raw_repo.is_symlink():
+            raise ValueError(f"Refusing symlinked repository root: {raw_repo}")
+        if not raw_repo.is_dir():
+            raise ValueError(f"Repository root does not exist: {raw_repo}")
+        eff_repo = raw_repo.resolve()
+    elif norm_scope == "repo":
+        raise ValueError("--scope repo requires a valid repository root.")
+
+    detected = detect_installed_ides(home_dir=eff_home, repo_root=eff_repo)
+    detected_ids = [d["ide"] for d in detected]
+    selected_ids = detected_ids if norm_ide == "all" else [norm_ide]
+
+    summary = {
+        "created": 0,
+        "updated": 0,
+        "unchanged": 0,
+        "would_create": 0,
+        "would_update": 0,
+        "skipped": 0,
+        "errors": 0,
+    }
+
+    if not selected_ids:
+        return {
+            "ok": True,
+            "status": "noop",
+            "dry_run": bool(dry_run),
+            "apply": not bool(dry_run),
+            "scope": norm_scope,
+            "profile": norm_profile,
+            "transport": norm_transport,
+            "selected_ides": [],
+            "detected_ides": detected_ids,
+            "results": [],
+            "summary": summary,
+            "message": "No supported AI IDEs detected. Pass --ide <name> to configure a specific client.",
+        }
+
+    results: list[dict[str, Any]] = []
+    has_errors = False
+
+    for target_ide in selected_ids:
+        spec = _MCP_SETUP_SPECS[target_ide]
+        base_root = eff_repo if norm_scope == "repo" else eff_home
+        assert base_root is not None
+        rel_path = spec.repo_config_rel if norm_scope == "repo" else _resolve_user_config_rel(eff_home, spec)
+        item: dict[str, Any] = {
+            "ide": target_ide,
+            "display_name": spec.display_name,
+            "scope": norm_scope,
+            "config_format": spec.config_format,
+            "config_path": str(base_root.joinpath(*Path(rel_path).parts)),
+            "rel_path": rel_path,
+            "server_key": _MCP_SERVER_KEY,
+            "backup_path": None,
+            "changed": False,
+            "diff": "",
+            "error": None,
+            "ok": True,
+            "status": "unchanged",
+        }
+        try:
+            dest = _check_confined_no_symlink(base_root, rel_path)
+            item["config_path"] = str(dest)
+            exists = dest.is_file()
+            existing_text = dest.read_text(encoding="utf-8") if exists else ""
+
+            entry, rendered_block = _build_mcp_setup_entry(
+                spec,
+                profile=norm_profile,
+                transport=norm_transport,
+                agent=clean_agent,
+                repo_root=eff_repo,
+                scope=norm_scope,
+                eff_home=eff_home,
+                home_dir_explicit=home_dir_explicit,
+                http_url=http_url,
+                cli_path=cli_path,
+            )
+
+            if spec.config_format == "toml":
+                new_text, changed = _merge_codex_toml_mcp_config(existing_text, rendered_block)
+            else:
+                new_text, changed = _merge_json_mcp_config(existing_text, spec.wrapper_path, entry)
+
+            item["changed"] = changed
+            if not changed:
+                item["status"] = "unchanged"
+                summary["unchanged"] += 1
+            else:
+                item["diff"] = _unified_config_diff(dest, existing_text, new_text)
+                if dry_run:
+                    item["status"] = "would_update" if exists else "would_create"
+                    summary[item["status"]] += 1
+                else:
+                    if exists:
+                        backup = _create_timestamped_backup(dest)
+                        item["backup_path"] = str(backup)
+                        try:
+                            existing_mode = stat.S_IMODE(dest.stat().st_mode)
+                        except OSError:
+                            existing_mode = 0o600 if norm_scope == "user" else 0o644
+                        write_mode = (existing_mode & 0o600) if norm_scope == "user" else existing_mode
+                        if write_mode == 0:
+                            write_mode = 0o600
+                    else:
+                        write_mode = 0o600 if norm_scope == "user" else 0o644
+                    _atomic_write_config(dest, new_text.encode("utf-8"), mode=write_mode)
+                    item["status"] = "updated" if exists else "created"
+                    summary[item["status"]] += 1
+        except (OSError, ValueError) as exc:
+            has_errors = True
+            item["ok"] = False
+            item["status"] = "error"
+            item["error"] = str(exc)
+            summary["errors"] += 1
+        results.append(item)
+
+    if has_errors:
+        overall_status = "error"
+    elif dry_run:
+        overall_status = "dry_run" if (summary["would_create"] or summary["would_update"]) else "unchanged"
+    else:
+        overall_status = "applied" if (summary["created"] or summary["updated"]) else "unchanged"
+
+    return {
+        "ok": not has_errors,
+        "status": overall_status,
+        "dry_run": bool(dry_run),
+        "apply": not bool(dry_run),
+        "scope": norm_scope,
+        "profile": norm_profile,
+        "transport": norm_transport,
+        "selected_ides": selected_ids,
+        "detected_ides": detected_ids,
+        "results": results,
+        "summary": summary,
+    }
+
+
 __all__ = [
     "CLIENT_DETECTION_SPECS",
     "CLIENT_SPECS_BY_ID",
     "ClientDetectionSpec",
     "CNS_MARKER_END",
     "CNS_MARKER_START",
+    "DEFAULT_MCP_HTTP_URL",
+    "DEFAULT_MCP_SETUP_PROFILE",
     "MarkerRuleError",
+    "MCP_SETUP_IDES",
+    "MCP_SETUP_PROFILES",
     "VALID_MARKER_STATES",
     "VALID_MCP_CLIENTS",
     "apply_marker_rule",
     "detect_installed_clients",
+    "detect_installed_ides",
     "inspect_marker_state",
     "remove_marker_rule",
     "resolve_cloud_rule_path",
+    "setup_mcp_clients",
     "supported_clients",
 ]

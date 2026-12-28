@@ -25047,6 +25047,50 @@ def build_parser(
     )
     mcp_cfg.add_argument("--agent", default="cos-agent", help="agent identifier used for MCP writes/claims (default: cos-agent)")
 
+    _mcp_setup_ides: tuple[str, ...] = (
+        "antigravity",
+        "claude",
+        "codex",
+        "cursor",
+        "opencode",
+        "windsurf",
+    )
+    if _full_parser or (_argv and "mcp" in _tok_set):
+        _mcp_setup_ides = tuple(getattr(_cns_clients_cli, "MCP_SETUP_IDES", _mcp_setup_ides))
+    _mcp_setup_profiles: tuple[str, ...] = tuple(
+        getattr(
+            cns_config,
+            "VALID_MCP_PROFILES",
+            ("readonly", "owner_readonly", "inbox_only", "primitives", "cloud_worker", "core", "cos", "full"),
+        )
+    )
+    mcp_setup = mcp_sub.add_parser(
+        "setup",
+        help="auto-detect installed AI IDEs and non-destructively wire SwarmCNS MCP config (dry-run by default)",
+    )
+    mcp_setup.add_argument("--repo", type=Path, default=None, help="repository root (required/inferred for --scope repo; optional pin for --scope user)")
+    mcp_setup.add_argument("--home-dir", dest="home_dir", type=Path, default=None, help="override user home directory (useful for isolated tests/sandboxes)")
+    mcp_setup.add_argument(
+        "--ide",
+        default="all",
+        choices=(*_mcp_setup_ides, "all"),
+        help="target AI IDE to configure or 'all' to auto-detect (default: all)",
+    )
+    mcp_setup.add_argument(
+        "--profile",
+        default="core",
+        choices=_mcp_setup_profiles,
+        help="least-privilege MCP tool profile (default: core)",
+    )
+    mcp_setup.add_argument("--scope", default="user", choices=("user", "repo"), help="config scope (default: user)")
+    mcp_setup.add_argument("--transport", default="stdio", choices=("stdio", "http"), help="MCP transport (default: stdio)")
+    mcp_setup.add_argument("--url", default="", help="loopback/https MCP URL when --transport http (default: http://127.0.0.1:8766/mcp)")
+    mcp_setup.add_argument("--agent", default="cos-agent", help="agent identifier used for MCP writes/claims (default: cos-agent)")
+    mcp_setup.add_argument("--dry-run", dest="dry_run", action="store_true", help="preview planned changes and diffs without writing files (default unless --apply/--yes)")
+    mcp_setup.add_argument("--apply", dest="apply", action="store_true", help="apply planned config updates atomically with timestamped 0o600 .bak backups")
+    mcp_setup.add_argument("--yes", dest="yes", action="store_true", help="confirm and apply planned config updates without interactive prompt")
+    mcp_setup.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
     mcp_tok = mcp_sub.add_parser("token", help="create, list, or revoke scoped HTTP MCP bearer tokens (including cloud_worker TTL tokens)")
     mcp_tok_sub = mcp_tok.add_subparsers(dest="mcp_token_cmd", required=True)
     mcp_tok_create = mcp_tok_sub.add_parser("create", help="create a scoped HTTP MCP bearer token")
@@ -27072,6 +27116,11 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
         mcmd = str(getattr(args, "mcp_cmd", "") or "")
         if mcmd in {"status", "serve", "config"}:
             return False
+        if mcmd == "setup":
+            return bool(
+                (getattr(args, "apply", False) or getattr(args, "yes", False))
+                and not getattr(args, "dry_run", False)
+            )
         if mcmd == "token":
             return str(getattr(args, "mcp_token_cmd", "") or "") != "list"
         return True
@@ -29115,9 +29164,63 @@ def _main_bound(
                 return 0
             return 2
         if args.cmd == "mcp":
+            explicit_repo_arg = getattr(args, "repo", None)
+            if args.mcp_cmd == "setup":
+                import cns_clients as _cns_clients_setup  # noqa: PLC0415
+
+                setup_repo: Path | None
+                if explicit_repo_arg is not None:
+                    setup_repo = _resolve_cli_repo_root(explicit_repo_arg)
+                elif args.scope == "repo":
+                    setup_repo = _resolve_cli_repo_root(None)
+                else:
+                    setup_repo = None
+                effective_dry_run = bool(args.dry_run or not (args.apply or args.yes))
+                try:
+                    setup_res = _cns_clients_setup.setup_mcp_clients(
+                        ide=args.ide,
+                        profile=args.profile,
+                        scope=args.scope,
+                        transport=args.transport,
+                        http_url=args.url or None,
+                        agent=args.agent,
+                        repo_root=setup_repo,
+                        home_dir=args.home_dir,
+                        dry_run=effective_dry_run,
+                    )
+                except ValueError as exc:
+                    raise CnsError(str(exc)) from exc
+                if args.as_json:
+                    print(json.dumps(setup_res, indent=2))
+                else:
+                    mode_lbl = "DRY-RUN" if setup_res.get("dry_run") else "APPLY"
+                    print(
+                        f"SwarmCNS MCP setup [{mode_lbl}] status={setup_res.get('status')} "
+                        f"scope={setup_res.get('scope')} profile={setup_res.get('profile')} "
+                        f"transport={setup_res.get('transport')}"
+                    )
+                    if not setup_res.get("results"):
+                        print(str(setup_res.get("message") or "No matching AI IDEs found."))
+                    for item in setup_res.get("results") or []:
+                        backup_note = f" (backup: {item['backup_path']})" if item.get("backup_path") else ""
+                        err_note = f" — {item['error']}" if item.get("error") else ""
+                        print(
+                            f"  [{item.get('status')}] {item.get('ide')}: {item.get('config_path')}"
+                            f"{backup_note}{err_note}"
+                        )
+                        diff_text = str(item.get("diff") or "").strip()
+                        if diff_text and setup_res.get("dry_run"):
+                            for dline in diff_text.splitlines():
+                                print(f"    {dline}")
+                    if setup_res.get("dry_run") and any(
+                        r.get("status") in {"would_create", "would_update"}
+                        for r in (setup_res.get("results") or [])
+                    ):
+                        print("Re-run with --apply (or --yes) to write these changes atomically with 0o600 .bak backups.")
+                return 0 if setup_res.get("ok") else 1
+
             import cns_mcp as _eos_mcp
 
-            explicit_repo_arg = getattr(args, "repo", None)
             if args.mcp_cmd == "serve":
                 if getattr(args, "transport", "stdio") == "http":
                     import cns_mcp_http as _eos_mcp_http  # noqa: PLC0415
