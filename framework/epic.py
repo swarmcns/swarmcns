@@ -276,8 +276,10 @@ DECISION_FIELDS = ("date/time (et)", "by", "decision", "verbatim", "rationale", 
 # Guards that make the checkpoint, standing rulings and epic size hard to skip.
 STALE_CARD_HOURS = 48.0  # an in_progress card with no History line for this long is stale
 STATE_STALE_HOURS = 4.0  # `checkpoint` FAILS when STATE.md is older than this while an agent is running
-SIZE_WARN_CARDS = 500  # validate warns above this many cards in one epic: split it or archive its done cards (never delete)
-SIZE_WARN_DECISIONS = 400  # ... and above this many decisions
+_DEFAULT_SIZE_WARN_CARDS = 500
+_DEFAULT_SIZE_WARN_DECISIONS = 400
+SIZE_WARN_CARDS = _DEFAULT_SIZE_WARN_CARDS  # default; override via epic.size_warn_cards in cns_repo_config.yaml
+SIZE_WARN_DECISIONS = _DEFAULT_SIZE_WARN_DECISIONS  # default; override via epic.size_warn_decisions in cns_repo_config.yaml
 DECISION_DAYS_SHOWN = 7
 def _owner_name(repo_root: Path | None = None) -> str:
     cfg = cns_config.load_config(repo_root=repo_root) if repo_root is not None else cns_config.load_config()
@@ -6486,7 +6488,7 @@ def validate(
                     currency.append(f"STATE.md auto section is stale; the orchestrator runs: {render_cmd}")
 
     rep.info.extend(size_info(cards, decisions))
-    rep.warnings.extend(size_warnings(cards, decisions))
+    rep.warnings.extend(size_warnings(cards, decisions, epic=epic))
     rep.warnings.extend(standing_ruling_warnings(epic, decisions))
     stale_bucket = rep.errors if strict else rep.warnings
     stale_bucket.extend(stale_card_messages(cards, now or now_et()))
@@ -18483,13 +18485,56 @@ def size_info(cards: dict[str, Card], decisions: list[Decision]) -> list[str]:
     ]
 
 
-def size_warnings(cards: dict[str, Card], decisions: list[Decision]) -> list[str]:
+def resolve_epic_size_thresholds(epic: Epic | None = None) -> tuple[int | None, int | None]:
+    """Return ``(cards_limit, decisions_limit)`` for soft epic size warnings.
+
+    Defaults are ``500`` cards and ``400`` decisions (preserving module-level
+    ``SIZE_WARN_CARDS`` / ``SIZE_WARN_DECISIONS`` monkeypatches when unconfigured).
+    Teams can override thresholds via ``epic.size_warn_cards`` and
+    ``epic.size_warn_decisions`` in ``cns/cns_repo_config.yaml``; setting an
+    explicit config value of ``0`` disables that warning (returned as ``None``).
+    """
+    cfg: dict[str, Any] = {}
+    if epic is not None:
+        try:
+            repo_root = epic.repo_root or find_repo_root(epic.root) or epic.root
+            cfg = _effective_repo_config(repo_root)
+        except Exception:
+            cfg = {}
+    sz_cfg = cns_config.load_epic_size_config(cfg)
+
+    raw_cards = sz_cfg["size_warn_cards"]
+    card_limit: int | None = (
+        None if raw_cards == 0 else int(raw_cards)
+    ) if raw_cards is not None else int(SIZE_WARN_CARDS)
+
+    raw_decs = sz_cfg["size_warn_decisions"]
+    dec_limit: int | None = (
+        None if raw_decs == 0 else int(raw_decs)
+    ) if raw_decs is not None else int(SIZE_WARN_DECISIONS)
+
+    return card_limit, dec_limit
+
+
+def size_warnings(
+    cards: dict[str, Card],
+    decisions: list[Decision],
+    *,
+    epic: Epic | None = None,
+) -> list[str]:
     n_cards = sum(1 for c in cards.values() if not c.error)
+    card_limit, dec_limit = resolve_epic_size_thresholds(epic)
     warns: list[str] = []
-    if n_cards > SIZE_WARN_CARDS:
-        warns.append(f"{n_cards} cards in one epic (above {SIZE_WARN_CARDS}); split the epic or archive its done cards (never delete them)")
-    if len(decisions) > SIZE_WARN_DECISIONS:
-        warns.append(f"{len(decisions)} decisions in one epic (above {SIZE_WARN_DECISIONS}); split the epic or archive older decisions (never delete them)")
+    if card_limit is not None and n_cards > card_limit:
+        warns.append(
+            f"{n_cards} cards in one epic (above {card_limit}); split the epic (`cns epic split`), "
+            "archive its done cards (never delete them), or override `epic.size_warn_cards` in `cns/cns_repo_config.yaml`"
+        )
+    if dec_limit is not None and len(decisions) > dec_limit:
+        warns.append(
+            f"{len(decisions)} decisions in one epic (above {dec_limit}); split the epic, "
+            "archive older decisions (never delete them), or override `epic.size_warn_decisions` in `cns/cns_repo_config.yaml`"
+        )
     return warns
 
 

@@ -7530,6 +7530,36 @@ def load_storage_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
     return out
 
 
+DEFAULT_SIZE_WARN_CARDS: int = 500
+DEFAULT_SIZE_WARN_DECISIONS: int = 400
+MAX_SIZE_WARN_THRESHOLD: int = 1_000_000
+
+
+def load_epic_size_config(cfg: Mapping[str, Any] | None = None) -> dict[str, int | None]:
+    """Parse optional ``epic:`` size-warning thresholds from ``cns/cns_repo_config.yaml``.
+
+    Supports ``epic.size_warn_cards`` and ``epic.size_warn_decisions`` (or a
+    ``validation:`` fallback block). Defaults remain ``500`` cards / ``400``
+    decisions when unset; an explicit value of ``0`` disables that warning.
+    """
+    out: dict[str, int | None] = {
+        "size_warn_cards": None,
+        "size_warn_decisions": None,
+    }
+    if not isinstance(cfg, Mapping):
+        return out
+    raw = cfg.get("epic")
+    if not isinstance(raw, Mapping):
+        raw = cfg.get("validation")
+    if not isinstance(raw, Mapping):
+        return out
+    for key in ("size_warn_cards", "size_warn_decisions"):
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= MAX_SIZE_WARN_THRESHOLD:
+            out[key] = val
+    return out
+
+
 def validate_storage_config(cfg: Any) -> list[str]:
     """Validate optional ``storage:`` block strictly (mode, fsync_mode, auto_scale, pinned, retry tuning)."""
     if cfg is None:
