@@ -9982,3 +9982,111 @@ def validate_v214_repo_config_sections(cfg: Any) -> list[str]:
     ):
         errors.extend(validator(cfg))
     return errors
+
+
+# ---------------------------------------------------------------------------
+# v2.15.0 Optional Window Budgets Metadata (Standing Epics & Streams)
+# ---------------------------------------------------------------------------
+
+VALID_WINDOW_BUDGET_KEYS: tuple[str, ...] = (
+    "daily_action_cap",
+    "replenish_target",
+    "circuit_breakers",
+)
+_WINDOW_BUDGET_INT_KEYS: tuple[str, ...] = ("daily_action_cap", "replenish_target")
+_WINDOW_BUDGET_KEY_SET: frozenset[str] = frozenset(VALID_WINDOW_BUDGET_KEYS)
+
+
+def _is_non_negative_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_non_negative_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) >= 0.0
+    )
+
+
+def validate_window_budgets(
+    raw: Any,
+    *,
+    field_prefix: str = "window_budgets",
+) -> list[str]:
+    """Validate optional domain-neutral ``window_budgets`` metadata.
+
+    Accepts ``None`` or a mapping containing any subset of:
+    - ``daily_action_cap``: non-negative integer (booleans rejected)
+    - ``replenish_target``: non-negative integer (booleans rejected)
+    - ``circuit_breakers``: mapping of non-empty breaker names (no control chars)
+      to non-negative finite numbers (booleans rejected)
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, Mapping):
+        return [f"{field_prefix} must be a mapping"]
+
+    errors: list[str] = []
+    unknown = sorted(str(k) for k in raw if str(k) not in _WINDOW_BUDGET_KEY_SET)
+    if unknown:
+        errors.append(f"{field_prefix} has unknown key(s): {', '.join(unknown)}")
+
+    for key in _WINDOW_BUDGET_INT_KEYS:
+        if key in raw and raw[key] is not None:
+            val = raw[key]
+            if not _is_non_negative_strict_int(val):
+                errors.append(f"{field_prefix}.{key} must be a non-negative integer")
+
+    if "circuit_breakers" in raw and raw["circuit_breakers"] is not None:
+        cb = raw["circuit_breakers"]
+        if not isinstance(cb, Mapping):
+            errors.append(f"{field_prefix}.circuit_breakers must be a mapping")
+        else:
+            for bk, bv in cb.items():
+                if not isinstance(bk, str) or not bk.strip() or any(ord(ch) < 0x20 for ch in bk):
+                    errors.append(
+                        f"{field_prefix}.circuit_breakers keys must be non-empty strings without control characters"
+                    )
+                    continue
+                if not _is_non_negative_finite_number(bv):
+                    errors.append(
+                        f"{field_prefix}.circuit_breakers.{bk.strip()} must be a non-negative finite number"
+                    )
+    return errors
+
+
+def parse_window_budgets(
+    raw: Any,
+    *,
+    field_prefix: str = "window_budgets",
+) -> dict[str, Any] | None:
+    """Parse and validate optional ``window_budgets`` metadata.
+
+    Returns ``None`` immediately when omitted (``None``, empty mapping, or all
+    values ``None``) so unused repos pay zero overhead. Raises ``ValueError``
+    when present with negative values, booleans, unknown keys, or invalid types.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{field_prefix} must be a mapping")
+    if not raw:
+        return None
+
+    errors = validate_window_budgets(raw, field_prefix=field_prefix)
+    if errors:
+        raise ValueError("; ".join(errors))
+
+    out: dict[str, Any] = {}
+    for key in _WINDOW_BUDGET_INT_KEYS:
+        if key in raw and raw[key] is not None:
+            out[key] = int(raw[key])
+    if "circuit_breakers" in raw and raw["circuit_breakers"] is not None:
+        cb_norm: dict[str, int | float] = {}
+        for bk in sorted(raw["circuit_breakers"].keys(), key=lambda k: str(k).strip()):
+            bv = raw["circuit_breakers"][bk]
+            cb_norm[str(bk).strip()] = bv if isinstance(bv, int) else float(bv)
+        out["circuit_breakers"] = cb_norm
+    return out or None

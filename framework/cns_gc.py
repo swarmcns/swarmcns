@@ -228,6 +228,95 @@ def _split_yaml_frontmatter(text: str) -> tuple[dict[str, Any], list[str], int] 
     return parsed, lines, end_idx
 
 
+def _norm_stream_rel_path(raw: str) -> str:
+    norm = str(raw or "").strip().replace("\\", "/")
+    if not norm or "\x00" in norm:
+        return ""
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = re.sub(r"/+", "/", norm).strip("/")
+    if not norm or norm == ".":
+        return ""
+    if ".." in norm.split("/"):
+        return ""
+    return norm
+
+
+def _load_configured_stream_entries(root: Path, *, include_private: bool = True) -> list[dict[str, Any]]:
+    """Load stream entries from repo config and optional local-streams YAML files."""
+    root_res = root.resolve()
+    entries: list[dict[str, Any]] = []
+    try:
+        cfg = cns_config.load_repo_config(repo_root=root_res)
+    except Exception:
+        cfg = {}
+    if isinstance(cfg, dict) and isinstance(cfg.get("streams"), list):
+        for entry in cfg["streams"]:
+            if isinstance(entry, dict):
+                entries.append(entry)
+    if include_private:
+        seen_paths: set[Path] = set()
+        for local_path in cns_config._iter_local_stream_files(repo_root=root_res):
+            try:
+                if local_path.is_symlink() or not local_path.is_file():
+                    continue
+                res = local_path.resolve()
+                if not res.is_relative_to(root_res) or res in seen_paths:
+                    continue
+            except OSError:
+                continue
+            seen_paths.add(res)
+            try:
+                local_cfg = cns_config.load_repo_config(path=local_path)
+            except Exception:
+                local_cfg = {}
+            if isinstance(local_cfg, dict) and isinstance(local_cfg.get("streams"), list):
+                for entry in local_cfg["streams"]:
+                    if isinstance(entry, dict):
+                        entries.append(entry)
+    return entries
+
+
+def _stream_entry_is_standing(entry: dict[str, Any]) -> bool:
+    if entry.get("standing_stream") is True:
+        return True
+    stream_kind = str(entry.get("stream_kind") or "").strip().lower()
+    if stream_kind == "standing_stream":
+        return True
+    kind = str(entry.get("kind") or "").strip().lower()
+    if kind == "standing_stream":
+        return True
+    return False
+
+
+def _matches_standing_stream_config(
+    rel_posix: str,
+    dir_name: str,
+    epic_id: str,
+    configured_streams: list[dict[str, Any]],
+) -> bool:
+    rel_norm = _norm_stream_rel_path(rel_posix)
+    dir_low = str(dir_name or "").strip().lower()
+    eid_low = str(epic_id or "").strip().lower()
+    for entry in configured_streams:
+        if not isinstance(entry, dict) or not _stream_entry_is_standing(entry):
+            continue
+        raw_paths: list[str] = []
+        if isinstance(entry.get("path"), str):
+            raw_paths.append(entry["path"])
+        if isinstance(entry.get("paths"), (list, tuple)):
+            raw_paths.extend(p for p in entry["paths"] if isinstance(p, str))
+        for raw_p in raw_paths:
+            p_norm = _norm_stream_rel_path(raw_p)
+            if p_norm and rel_norm and (rel_norm == p_norm or rel_norm.startswith(p_norm + "/")):
+                return True
+        for id_key in ("id", "epic_id"):
+            val = str(entry.get(id_key) or "").strip().lower()
+            if val and (val == dir_low or val == eid_low):
+                return True
+    return False
+
+
 def _discover_epic_dirs(root: Path, *, include_private: bool = True) -> list[Path]:
     root_res = root.resolve()
     candidates: list[Path] = []
@@ -272,21 +361,15 @@ def _discover_epic_dirs(root: Path, *, include_private: bool = True) -> list[Pat
         _walk_dir(specs_dir)
 
     stream_roots: list[Path] = []
-    try:
-        cfg = cns_config.load_repo_config(repo_root=root_res)
-    except Exception:
-        cfg = {}
-    for entry in (cfg.get("streams") or []) if isinstance(cfg, dict) else []:
-        if isinstance(entry, dict) and entry.get("path"):
-            stream_roots.append(root_res / str(entry["path"]))
-    if include_private:
-        try:
-            local_cfg = cns_config.load_local_streams(repo_root=root_res)
-        except Exception:
-            local_cfg = {}
-        for entry in (local_cfg.get("streams") or []) if isinstance(local_cfg, dict) else []:
-            if isinstance(entry, dict) and entry.get("path"):
-                stream_roots.append(root_res / str(entry["path"]))
+    for entry in _load_configured_stream_entries(root_res, include_private=include_private):
+        raw_p = entry.get("path")
+        if isinstance(raw_p, str) and raw_p.strip():
+            stream_roots.append(root_res / raw_p.strip())
+        raw_paths = entry.get("paths")
+        if isinstance(raw_paths, (list, tuple)):
+            for rp in raw_paths:
+                if isinstance(rp, str) and rp.strip():
+                    stream_roots.append(root_res / rp.strip())
 
     for s_root in stream_roots:
         try:
@@ -306,6 +389,9 @@ def _is_standing_stream_epic(
     ep_dir: Path,
     epic_meta: dict[str, Any],
     cards: list[dict[str, Any]],
+    *,
+    configured_streams: list[dict[str, Any]] | None = None,
+    include_private: bool = True,
 ) -> bool:
     rel_posix = ep_dir.relative_to(root).as_posix()
     if "/DEFERRED/" in f"/{rel_posix}/" or rel_posix.startswith("specs/DEFERRED/"):
@@ -315,13 +401,21 @@ def _is_standing_stream_epic(
     ep_kind = str(epic_meta.get("kind") or epic_meta.get("stream_kind") or "").strip().lower()
     if ep_kind in ("standing_stream", "triage_inbox", "backlog", "ideas", "crm", "watchlist", "notes"):
         return True
-    eid = str(epic_meta.get("id") or ep_dir.name).strip().upper()
+    eid_raw = str(epic_meta.get("id") or ep_dir.name).strip()
+    eid = eid_raw.upper()
     if eid.endswith(("_IDE", "_CRM", "_WCH", "_NOT", "_INB")):
         return True
     if cards and all(
         str(c["meta"].get("stage") or "").strip().upper() in cns_config.CORE_LEDGER_STAGES
         for c in cards
     ):
+        return True
+    streams_to_check = (
+        configured_streams
+        if configured_streams is not None
+        else _load_configured_stream_entries(root, include_private=include_private)
+    )
+    if streams_to_check and _matches_standing_stream_config(rel_posix, ep_dir.name, eid_raw, streams_to_check):
         return True
     return False
 
@@ -339,6 +433,7 @@ def _collect_repo_epics_and_cards(
     epics: list[dict[str, Any]] = []
     by_id: dict[str, dict[str, Any]] = {}
     policy = cns_privacy.load_privacy_policy(root)
+    configured_streams = _load_configured_stream_entries(root, include_private=include_private)
 
     if not eff_store.capabilities().posix_path_backed:
         entries = eff_store.list_refs("", viewer=eff_viewer, recursive=True)
@@ -423,7 +518,14 @@ def _collect_repo_epics_and_cards(
                 cards_by_id[cid] = c_entry
             all_closed = bool(cards) and all(c["status"] in CLOSED_CARD_STATUSES for c in cards)
             has_done = any(c["status"] == "done" for c in cards)
-            standing = _is_standing_stream_epic(root, ep_dir, epic_meta, cards)
+            standing = _is_standing_stream_epic(
+                root,
+                ep_dir,
+                epic_meta,
+                cards,
+                configured_streams=configured_streams,
+                include_private=include_private,
+            )
             ep_entry = {
                 "id": eid,
                 "dir": ep_dir,
@@ -537,7 +639,14 @@ def _collect_repo_epics_and_cards(
 
         all_closed = bool(cards) and all(c["status"] in CLOSED_CARD_STATUSES for c in cards)
         has_done = any(c["status"] == "done" for c in cards)
-        standing = _is_standing_stream_epic(root, ep_dir, epic_meta, cards)
+        standing = _is_standing_stream_epic(
+            root,
+            ep_dir,
+            epic_meta,
+            cards,
+            configured_streams=configured_streams,
+            include_private=include_private,
+        )
         ep_entry = {
             "id": eid,
             "dir": ep_dir,

@@ -2155,6 +2155,92 @@ def _extract_card_history_ts(body: str) -> list[dict[str, str]]:
     return entries
 
 
+def _norm_wb_rel_path(raw: str) -> str:
+    norm = str(raw or "").strip().replace("\\", "/")
+    if not norm or "\x00" in norm:
+        return ""
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = re.sub(r"/+", "/", norm).strip("/")
+    if not norm or norm == "." or ".." in norm.split("/"):
+        return ""
+    return norm
+
+
+def _load_window_budget_streams(
+    repo_root: Path | None,
+    repo_cfg: Mapping[str, Any] | None,
+    *,
+    include_private: bool,
+) -> list[dict[str, Any]]:
+    """Return configured stream entries declaring optional ``window_budgets``."""
+    out: list[dict[str, Any]] = []
+    if isinstance(repo_cfg, Mapping) and isinstance(repo_cfg.get("streams"), list):
+        for entry in repo_cfg["streams"]:
+            if not isinstance(entry, dict) or entry.get("window_budgets") is None:
+                continue
+            if not include_private and cns_config._stream_entry_is_private(entry, default_private=False):
+                continue
+            out.append(entry)
+    if include_private and repo_root is not None:
+        seen_paths: set[Path] = set()
+        root_res = repo_root.resolve()
+        for local_path in cns_config._iter_local_stream_files(repo_root=root_res):
+            try:
+                if local_path.is_symlink() or not local_path.is_file():
+                    continue
+                res = local_path.resolve()
+                if not res.is_relative_to(root_res) or res in seen_paths:
+                    continue
+            except OSError:
+                continue
+            seen_paths.add(res)
+            try:
+                local_cfg = cns_config.load_repo_config(path=local_path)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(local_cfg, dict) and isinstance(local_cfg.get("streams"), list):
+                for entry in local_cfg["streams"]:
+                    if isinstance(entry, dict) and entry.get("window_budgets") is not None:
+                        out.append(entry)
+    return out
+
+
+def _match_stream_window_budgets(
+    ep: dict[str, Any],
+    wb_streams: list[dict[str, Any]],
+) -> Any:
+    """Resolve optional ``window_budgets`` from matching stream entries (specific match wins)."""
+    ep_rel = _norm_wb_rel_path(str(ep.get("rel_path") or ""))
+    ep_id = str(ep.get("id") or "").strip().lower()
+    ep_folder = str(ep.get("folder_name") or "").strip().lower()
+    ep_stream_id = str(ep.get("stream_id") or "").strip().lower()
+
+    # Pass 1: exact path / path-prefix / epic_id / folder / id match (latest override wins).
+    for entry in reversed(wb_streams):
+        raw_paths: list[str] = []
+        if isinstance(entry.get("path"), str):
+            raw_paths.append(entry["path"])
+        if isinstance(entry.get("paths"), (list, tuple)):
+            raw_paths.extend(p for p in entry["paths"] if isinstance(p, str))
+        for raw_p in raw_paths:
+            p_norm = _norm_wb_rel_path(raw_p)
+            if p_norm and ep_rel and (ep_rel == p_norm or ep_rel.startswith(p_norm + "/")):
+                return entry.get("window_budgets")
+        for id_key in ("epic_id", "id"):
+            val = str(entry.get(id_key) or "").strip().lower()
+            if val and (val == ep_id or (ep_folder and val == ep_folder)):
+                return entry.get("window_budgets")
+
+    # Pass 2: stream_id match (latest override wins).
+    if ep_stream_id:
+        for entry in reversed(wb_streams):
+            val = str(entry.get("id") or "").strip().lower()
+            if val and val == ep_stream_id:
+                return entry.get("window_budgets")
+    return None
+
+
 def _enrich_snapshot_execution_metadata(
     snapshot: dict[str, Any],
     epic_mod: Any | None = None,
@@ -2388,6 +2474,14 @@ def _enrich_snapshot_execution_metadata(
         pres_rows = [p for p in (board_obj.get("presence") or []) if isinstance(p, dict)]
         snap_meta = snapshot.get("meta") if isinstance(snapshot.get("meta"), dict) else {}
         snap_exclude_private = bool(snap_meta.get("exclude_private", False))
+        eff_can_see_private = (not snap_exclude_private) and (
+            viewer is None or not hasattr(viewer, "can_see") or bool(viewer.can_see("local_private"))
+        )
+        wb_streams = _load_window_budget_streams(
+            resolved_root,
+            repo_cfg,
+            include_private=eff_can_see_private,
+        )
         chains_list: list[dict[str, Any]] = []
         if resolved_root is not None:
             try:
@@ -2412,6 +2506,29 @@ def _enrich_snapshot_execution_metadata(
                     charter_status = ""
             if not charter_status:
                 charter_status = "complete" if str(ep.get("health") or "").strip().lower() == "complete" else "active"
+
+            raw_wb: Any = None
+            ep_path_raw = str(ep.get("path") or "").strip()
+            if ep_path_raw:
+                ep_path_obj = Path(ep_path_raw)
+                if ep_path_obj.is_dir():
+                    ep_fm = cns_config._read_epic_front_matter(ep_path_obj)
+                    if isinstance(ep_fm, dict) and ep_fm.get("window_budgets") is not None:
+                        raw_wb = ep_fm.get("window_budgets")
+            if raw_wb is None and wb_streams:
+                raw_wb = _match_stream_window_budgets(ep, wb_streams)
+            if raw_wb is not None:
+                try:
+                    parsed_wb = cns_config.parse_window_budgets(raw_wb)
+                except ValueError as exc:
+                    logging.getLogger("cns_site").warning(
+                        "Ignoring invalid window_budgets on epic %s: %s",
+                        ep_id or ep_path_raw,
+                        exc,
+                    )
+                    parsed_wb = None
+                if parsed_wb is not None:
+                    ep["window_budgets"] = parsed_wb
 
             ep_cids = card_ids_by_epic.get(ep_id, set())
             ep_pres_n = 0
