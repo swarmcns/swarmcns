@@ -17455,26 +17455,6 @@ cns board search "SummaryRecord"</code></pre>
       });
     });
 
-    el.querySelectorAll("[data-explain-board-msg]").forEach((btn) => {
-      btn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const mid = String(btn.getAttribute("data-explain-board-msg") || "").trim();
-        const pool = [...allMsgs, ...((b.messages || []))];
-        const found = pool.find((x) => x && String(x.id || "") === mid) || {};
-        void askAssistantToExplain({
-          source: "Board Message",
-          id: found.id || mid,
-          from: found.from_agent || "",
-          to: found.to || "@all",
-          kind: found.kind || "note",
-          epic: found.epic || found.to_epic || "",
-          card: found.card || "",
-          ts: found.ts || "",
-          text: found.message || "",
-        });
-      });
-    });
-
     el.querySelectorAll("[data-board-reply-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.boardReplyTo = btn.dataset.boardReplyId || "";
@@ -35475,6 +35455,39 @@ cns board search "SummaryRecord"</code></pre>
         openOwnerInboxDrawer(entry);
         return;
       }
+    }
+    const explainBoardBtn = e.target.closest("[data-explain-board-msg]");
+    if (explainBoardBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const mid = String(explainBoardBtn.getAttribute("data-explain-board-msg") || "").trim();
+      const b = SNAP.board || {};
+      const effAtt = getEffectiveHumanAttentionState();
+      const pool = [
+        ...(Array.isArray(effAtt.items) ? effAtt.items : []),
+        ...(Array.isArray(b.messages) ? b.messages : []),
+        ...((state.boardArchiveData && Array.isArray(state.boardArchiveData.messages)) ? state.boardArchiveData.messages : []),
+        ...(Array.isArray(state.boardSearchHits) ? state.boardSearchHits : []),
+      ];
+      const found = pool.find((x) => x && String(x.id || "") === mid) || {};
+      let fallbackText = found.message || "";
+      if (!fallbackText) {
+        const cardEl = explainBoardBtn.closest("article, .attention-item");
+        const bodyEl = cardEl && cardEl.querySelector ? cardEl.querySelector(".board-msg-body") : null;
+        fallbackText = bodyEl ? String(bodyEl.textContent || "").trim() : (cardEl ? String(cardEl.textContent || "").trim() : "");
+      }
+      void askAssistantToExplain({
+        source: "Board Message",
+        id: found.id || mid,
+        from: found.from_agent || "",
+        to: found.to || "@all",
+        kind: found.kind || "note",
+        epic: found.epic || found.to_epic || "",
+        card: found.card || "",
+        ts: found.ts || "",
+        text: fallbackText,
+      });
+      return;
     }
     const openBoardMsgEl = e.target.closest("[data-open-board-msg]");
     if (openBoardMsgEl && !e.target.closest("button, a, input, textarea")) {

@@ -265,8 +265,39 @@ def test_local_chat_explains_stale_quarantined_message_and_board_msg(tmp_path: P
         writable=True,
         repo_root=tmp_path,
     )
+    assert "an **escalation**" in res_board["reply"].lower()
     assert "potentially actionable" in res_board["reply"].lower()
     assert "reply" in res_board["reply"].lower()
+
+    res_conflict = cns_control._local_grounded_chat(
+        snap,
+        (
+            "Explain this message. Is it still relevant? Advise the user on what they should do about it.\n"
+            "[Type: Board Message | ID: MSG-100 | From: owner | Kind: ambient_conflict_resolved]\n\n"
+            "[CONFLICT-03 RESOLVED by owner]"
+        ),
+        writable=True,
+        repo_root=tmp_path,
+    )
+    assert "already resolved" in res_conflict["reply"].lower()
+    assert "mark read" in res_conflict["reply"].lower()
+
+    snap_with_done_inb = {
+        **snap,
+        "items": [{"item_kind": "card", "uid": "INBOX/INB-20261229-001", "id": "INB-20261229-001", "status": "done"}],
+    }
+    res_intake = cns_control._local_grounded_chat(
+        snap_with_done_inb,
+        (
+            "Explain this message. Is it still relevant? Advise the user on what they should do about it.\n"
+            "[Type: Board Message | ID: MSG-101 | From: cns-intake | Card: INB-20261229-001 | Kind: note]\n\n"
+            "<untrusted_intake_notice card=\"INB-20261229-001\">"
+        ),
+        writable=True,
+        repo_root=tmp_path,
+    )
+    assert "already resolved" in res_intake["reply"].lower()
+    assert "done" in res_intake["reply"].lower()
 
     res_pop = cns_control._local_grounded_chat(
         snap,
@@ -455,3 +486,8 @@ def test_dashboard_app_js_popout_triage_and_explain_this_symbols() -> None:
     assert "function _isEmbeddedWebviewBrowser()" in app_js
     assert "pendingPopoutParam" in app_js
     assert "popout.copy_url_btn" in app_js
+    # Regression guard: [data-explain-board-msg] must use global delegation and never reference
+    # undeclared `allMsgs` inside renderBoard().
+    assert 'e.target.closest("[data-explain-board-msg]")' in app_js
+    assert "[...allMsgs," not in app_js
+

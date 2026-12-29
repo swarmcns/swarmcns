@@ -4010,32 +4010,72 @@ def _local_grounded_chat(
             }
 
         # General Board message explanation
-        what_line = (
-            f"**What this is:** A **{msg_kind or 'board'}** message"
-            + (f" (`{item_id}`)" if item_id else "")
-            + (f" from `{from_agent}`" if from_agent else "")
-            + (f" regarding `{ref_epic_id}`" if ref_epic_id else "")
-            + " on the local SwarmCNS Coordination Board (`.cns-board/`)."
+        card_m = re.search(r"Card:\s*([^|\]]+)", msg)
+        ref_card_id = card_m.group(1).strip() if card_m else ""
+        if not ref_card_id:
+            inb_m = re.search(r'\b(INB-\d{8}-\d+|BUG-\d+|S\d+-\d+)\b', msg)
+            if inb_m:
+                ref_card_id = inb_m.group(1).strip()
+        ref_card_obj = (
+            next((c for c in cards if str(c.get("id") or "").strip() == ref_card_id), None)
+            if ref_card_id
+            else None
         )
-        if is_completed_epic:
-            rel_line = f"**Is it still relevant?** **Likely stale.** `{ref_epic_id}` is already **`{ref_epic_status}`**."
-            adv_line = "**What you should do:** No action required — you can mark it read or leave it in history."
-        elif msg_kind.lower() in ("escalation", "question", "directive"):
-            rel_line = (
-                f"**Is it still relevant?** **Yes — potentially actionable** (`{msg_kind}`"
-                + (f", epic `{ref_epic_id}` is `{ref_epic_status or 'active'}`" if ref_epic_id else "")
-                + ")."
+        ref_card_status = str((ref_card_obj or {}).get("status") or "").strip().lower()
+        kind_low = (msg_kind or "board").strip().lower()
+        article = "An" if kind_low[:1] in "aeiou" else "A"
+
+        if "untrusted_intake_notice" in low or from_agent.lower() == "cns-intake":
+            what_line = (
+                f"**What this is:** A quarantined **Inbox intake notification**"
+                + (f" for card `{ref_card_id}`" if ref_card_id else "")
+                + (f" (`{item_id}`)" if item_id else "")
+                + ". External or CLI/MCP intake drops are quarantined by default so agents never auto-execute untrusted instructions before triage."
             )
-            adv_line = (
-                "**What you should do:** If this asks for a decision or approval you haven't answered yet, click **Reply** to respond directly to the agent; "
-                "if it's already resolved, click **Mark Read**."
+            if ref_card_status in ("done", "dropped", "moved"):
+                rel_line = f"**Is it still relevant?** **No — already resolved.** Card `{ref_card_id}` is now **`{ref_card_status}`**."
+                adv_line = "**What you should do:** No action required — click **Mark Read** or ignore it."
+            else:
+                rel_line = (
+                    f"**Is it still relevant?** **Yes — pending triage**"
+                    + (f" (card `{ref_card_id}` is currently `{ref_card_status or 'todo'}`)." if ref_card_id else ".")
+                )
+                adv_line = "**What you should do:** Open the linked Inbox card (or click **Attention** in the top bar) to promote, route, or trash it."
+        elif kind_low == "ambient_conflict_resolved" or "conflict-" in low and "resolved" in low:
+            what_line = (
+                f"**What this is:** A **resolved edit-conflict notice** (`{item_id or 'board notice'}`)"
+                + (f" from `{from_agent}`" if from_agent else "")
+                + " recording that a cross-chat file overlap conflict was already resolved."
             )
+            rel_line = "**Is it still relevant?** **No — already resolved** (historical audit record)."
+            adv_line = "**What you should do:** Click **Mark Read** to clear it from your unread list; no other action is needed."
         else:
-            rel_line = (
-                "**Is it still relevant?** This looks like a status/coordination update between agents"
-                + (f" on `{ref_epic_id}` (`{ref_epic_status or 'active'}`)." if ref_epic_id else ".")
+            what_line = (
+                f"**What this is:** {article} **{msg_kind or 'board'}** message"
+                + (f" (`{item_id}`)" if item_id else "")
+                + (f" from `{from_agent}`" if from_agent else "")
+                + (f" regarding `{ref_epic_id}`" if ref_epic_id else "")
+                + " on the local SwarmCNS Coordination Board (`.cns-board/`)."
             )
-            adv_line = "**What you should do:** Usually FYI only — no manual action is needed unless you want to steer the agent with **Reply**."
+            if is_completed_epic:
+                rel_line = f"**Is it still relevant?** **Likely stale.** `{ref_epic_id}` is already **`{ref_epic_status}`**."
+                adv_line = "**What you should do:** No action required — you can mark it read or leave it in history."
+            elif kind_low in ("escalation", "question", "directive"):
+                rel_line = (
+                    f"**Is it still relevant?** **Yes — potentially actionable** (`{msg_kind}`"
+                    + (f", epic `{ref_epic_id}` is `{ref_epic_status or 'active'}`" if ref_epic_id else "")
+                    + ")."
+                )
+                adv_line = (
+                    "**What you should do:** If this asks for a decision or approval you haven't answered yet, click **Reply** to respond directly to the agent; "
+                    "if it's already resolved, click **Mark Read**."
+                )
+            else:
+                rel_line = (
+                    "**Is it still relevant?** This looks like a status/coordination update between agents"
+                    + (f" on `{ref_epic_id}` (`{ref_epic_status or 'active'}`)." if ref_epic_id else ".")
+                )
+                adv_line = "**What you should do:** Usually FYI only — no manual action is needed unless you want to steer the agent with **Reply**."
         return {
             "provider": "local",
             "reply": f"{what_line}\n\n{rel_line}\n\n{adv_line}",
@@ -6549,7 +6589,12 @@ def handle_chat_message(
                 exclude_private=exclude_priv,
             )
             result["fallback_reason"] = fallback_reason
-            if archive_hits and "Found **" not in result["reply"] and not result["proposals"]:
+            if (
+                archive_hits
+                and "Found **" not in result["reply"]
+                and not result["proposals"]
+                and "explain this message" not in clean.lower()
+            ):
                 # Surface matching past-phase context in local mode too!
                 mem_lines = [
                     f"- `{h['phase_id']}` ({h['role']}): {h['excerpt'][:140]}"
