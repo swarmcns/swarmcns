@@ -193,11 +193,14 @@ Unit tests and `--dry-run` checks are **NOT sufficient** to push or tag a releas
      python3 framework/epic.py doctor --strict
      ```
    - Remind the maintainer to restart any running local SwarmCNS Dashboard server so it serves the newly installed `vX.Y.Z` build.
-8. **Publish Release Announcement to `https://updates.swarmcns.ai` (Standing Atom-Always / Email-Major-Only Policy):**
-   - **Atom feed (`https://updates.swarmcns.ai/feed.atom`):** **ALWAYS** publish **every** release (major, minor, and patch `.` releases) via `POST https://updates.swarmcns.ai/admin/broadcast` using the local `0o600` admin token at `~/.cns/updates_admin_token.json` (never echoing the token in chat or committing it to Git).
-   - **Subscriber email delivery:** **ALWAYS** send subscriber email blasts for **major** releases (`v2.0.0`, `v3.0.0`, etc.). For minor and patch (`.` ) releases, keep email blasts **optional / sparing** (Atom-only by default once supported by the worker; do not spam subscribers on every dot release).
-9. **Sync Standalone Companion Plugin Mirror (`swarmcns/herdr-swarmcns`):**
-   - Whenever `plugins/herdr-swarmcns/` changed in the release (including its `herdr-plugin.toml` version bump, scripts, `README.md`, or `SKILL.md`), push the updated subtree directly to the standalone `Apache-2.0` companion repository (leaves zero extra local branches behind):
+8. **Publish Release Announcement to `https://updates.swarmcns.ai` (Mandatory & Pre-Authorized — Execute Automatically Without Asking):**
+   - **Standing pre-authorization:** Once a release is approved, execute this step automatically as part of Gate 6 on every release — **never** pause to ask whether to broadcast.
+   - **Atom feed (`https://updates.swarmcns.ai/feed.atom`):** **ALWAYS** publish **every** release (major, minor, and patch `.` releases) via `POST https://updates.swarmcns.ai/admin/broadcast` (`Authorization: Bearer <admin_token>`) using the local `0o600` admin token at `~/.cns/updates_admin_token.json` (never echoing the token in chat or committing it to Git). Confirm HTTP `200` and verify the new version appears in `https://updates.swarmcns.ai/feed.atom`.
+   - **Subscriber email delivery:** **ALWAYS** send subscriber email blasts for **major** releases (`v2.0.0`, `v3.0.0`, etc.). For minor and patch (`.` ) releases, pass `"atom_only": true, "send_emails": false` by default (`email_sent: 0`, updating `/feed.atom` without spamming email subscribers).
+9. **Sync Standalone Companion Plugin Mirror (`swarmcns/herdr-swarmcns`) (Mandatory & Pre-Authorized — Execute Automatically Without Asking):**
+   - **Standing pre-authorization:** Whenever `plugins/herdr-swarmcns/` changed in the release (including its `herdr-plugin.toml` version bump, scripts, `README.md`, or `SKILL.md`), sync it automatically as part of Gate 6 without pausing to ask.
+   - Prefer pushing the updated subtree directly to the standalone `Apache-2.0` companion repository (leaves zero extra local branches behind):
      ```sh
      git subtree push --prefix=plugins/herdr-swarmcns git@github.com:swarmcns/herdr-swarmcns.git main
      ```
+   - If `git subtree push` is rejected as non-fast-forward (for example, because prior version-only bumps were committed directly on `swarmcns/herdr-swarmcns`), sync the changed file(s) from `plugins/herdr-swarmcns/` directly to `swarmcns/herdr-swarmcns` `main` (e.g., via `github-mcp-server/create_or_update_file` with `chore(release): sync herdr-plugin.toml version to X.Y.Z`) and verify the resulting commit SHA.
