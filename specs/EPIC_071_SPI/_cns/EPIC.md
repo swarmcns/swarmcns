@@ -1,7 +1,7 @@
 ---
 id: EPIC_071_SPI
 title: "SwarmCNS Core v2.15.0 Plugin SPI v1.3 (Standing Streams, External Event Triggers, Inbound Webhooks & Compacted Promotion)"
-status: active
+status: complete
 scope: "Four backwards-compatible, domain-neutral SwarmCNS Core hooks bumping EXTENSION_API_VERSION from 1.2 to 1.3 with zero overhead when unused."
 supersedes: []
 superseded_by: []

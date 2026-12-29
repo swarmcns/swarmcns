@@ -1,6 +1,6 @@
 # SwarmCNS Core v2.15.0 Plugin SPI v1.3 (Standing Streams, External Event Triggers, Inbound Webhooks & Compacted Promotion): live state
 
-Last checkpoint: **2026-12-29 02:09 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
+Last checkpoint: **2026-12-29 05:22 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
 
 ## Read in this order
 
