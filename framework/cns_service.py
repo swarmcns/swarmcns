@@ -459,6 +459,14 @@ def build_clean_service_path(
     return ":".join(entries)
 
 
+def _validate_mcp_rate_limit(val: int | None, *, label: str = "mcp_rate_limit") -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > 60000:
+        raise ServiceValidationError(f"Invalid {label}: {val!r} (expected 1..60000)")
+    return int(val)
+
+
 def _service_subcommand_argv(
     service: str,
     *,
@@ -468,6 +476,7 @@ def _service_subcommand_argv(
     writable: bool = True,
     mcp_port: int = 8766,
     mcp_profile: str = "owner_readonly",
+    mcp_rate_limit: int | None = None,
     interval_seconds: int = 60,
     watcher_loop: bool = False,
 ) -> list[str]:
@@ -498,7 +507,8 @@ def _service_subcommand_argv(
             raise ServiceValidationError(
                 f"Invalid mcp_profile {mcp_profile!r}; expected one of {', '.join(VALID_MCP_HTTP_PROFILES)}"
             )
-        return [
+        clean_rate_limit = _validate_mcp_rate_limit(mcp_rate_limit, label="mcp_rate_limit")
+        argv = [
             "mcp",
             "serve",
             "--transport",
@@ -510,6 +520,9 @@ def _service_subcommand_argv(
             "--profile",
             clean_prof,
         ]
+        if clean_rate_limit is not None:
+            argv.extend(["--rate-limit", str(clean_rate_limit)])
+        return argv
     raise ServiceValidationError(f"Unsupported service: {service!r}")
 
 
@@ -756,6 +769,7 @@ def render_service_configs(
     writable: bool = True,
     mcp_port: int = 8766,
     mcp_profile: str = "owner_readonly",
+    mcp_rate_limit: int | None = None,
     interval_seconds: int = 60,
     reflex_interval_seconds: int | None = None,
     watcher_loop: bool = False,
@@ -769,6 +783,7 @@ def render_service_configs(
     norm_services = normalize_services(services, default=DEFAULT_ONBOARD_SERVICES)
     eff_host = _validate_loopback_host(host)
     eff_repos = _validate_dashboard_repos(repos)
+    clean_mcp_rate_limit = _validate_mcp_rate_limit(mcp_rate_limit, label="mcp_rate_limit")
     eff_interval = _validate_interval(int(interval_seconds), label="interval_seconds")
     eff_reflex_interval = _validate_interval(
         int(reflex_interval_seconds if reflex_interval_seconds is not None else eff_interval),
@@ -811,6 +826,7 @@ def render_service_configs(
             writable=writable,
             mcp_port=mcp_port,
             mcp_profile=mcp_profile,
+            mcp_rate_limit=clean_mcp_rate_limit,
             interval_seconds=svc_interval,
             watcher_loop=watcher_loop,
         )
@@ -940,6 +956,7 @@ def render_service_configs(
         "dashboard_port": _validate_port(port, label="dashboard port") if "dashboard" in norm_services else port,
         "dashboard_writable": bool(writable),
         "dashboard_repos": eff_repos,
+        "mcp_rate_limit": clean_mcp_rate_limit,
         "linger_guidance": (
             "On headless Linux servers, run `loginctl enable-linger $USER` so systemd user units "
             "continue running across logouts and reboots."
@@ -1053,6 +1070,7 @@ def install_services(
     writable: bool = True,
     mcp_port: int = 8766,
     mcp_profile: str = "owner_readonly",
+    mcp_rate_limit: int | None = None,
     interval_seconds: int = 60,
     reflex_interval_seconds: int | None = None,
     watcher_loop: bool = False,
@@ -1073,6 +1091,7 @@ def install_services(
         writable=writable,
         mcp_port=mcp_port,
         mcp_profile=mcp_profile,
+        mcp_rate_limit=mcp_rate_limit,
         interval_seconds=interval_seconds,
         reflex_interval_seconds=reflex_interval_seconds,
         watcher_loop=watcher_loop,
@@ -1496,6 +1515,7 @@ def migrate_launchd_services(
     port: int = 8765,
     mcp_port: int = 8766,
     mcp_profile: str = "owner_readonly",
+    mcp_rate_limit: int | None = None,
     interval_seconds: int = 60,
     watcher_loop: bool = False,
     with_tunnel: bool = False,
@@ -1597,6 +1617,7 @@ def migrate_launchd_services(
                 port=port,
                 mcp_port=mcp_port,
                 mcp_profile=mcp_profile,
+                mcp_rate_limit=mcp_rate_limit,
                 interval_seconds=interval_seconds,
                 watcher_loop=watcher_loop,
                 python_executable=python_executable,
@@ -1671,6 +1692,7 @@ def register_service_cli(
         parser.add_argument("--port", type=int, default=8765, help="dashboard port (default: 8765)")
         parser.add_argument("--mcp-port", dest="mcp_port", type=int, default=8766, help="loopback MCP HTTP port (default: 8766)")
         parser.add_argument("--mcp-profile", dest="mcp_profile", default="owner_readonly", choices=VALID_MCP_HTTP_PROFILES, help="MCP HTTP profile (default: owner_readonly)")
+        parser.add_argument("--mcp-rate-limit", "--rate-limit", dest="mcp_rate_limit", type=int, default=None, help="per-token MCP HTTP requests/minute (default: server default 60; e.g. 300 for bulk sync)")
         parser.add_argument("--interval", type=int, default=60, help="watcher/reflex interval in seconds (default: 60)")
         parser.add_argument("--watcher-loop", dest="watcher_loop", action="store_true", help="use persistent loop mode for watcher instead of periodic timer/interval")
         parser.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
@@ -1713,6 +1735,7 @@ def register_service_cli(
     svc_mig.add_argument("--port", type=int, default=8765, help="dashboard port (default: 8765)")
     svc_mig.add_argument("--mcp-port", dest="mcp_port", type=int, default=8766, help="loopback MCP HTTP port (default: 8766)")
     svc_mig.add_argument("--mcp-profile", dest="mcp_profile", default="owner_readonly", choices=VALID_MCP_HTTP_PROFILES, help="MCP HTTP profile (default: owner_readonly)")
+    svc_mig.add_argument("--mcp-rate-limit", "--rate-limit", dest="mcp_rate_limit", type=int, default=None, help="per-token MCP HTTP requests/minute (default: server default 60; e.g. 300 for bulk sync)")
     svc_mig.add_argument("--interval", type=int, default=60, help="watcher/reflex interval in seconds (default: 60)")
     svc_mig.add_argument("--watcher-loop", dest="watcher_loop", action="store_true", help="use persistent loop mode for watcher")
     svc_mig.add_argument("--tunnel-name", dest="tunnel_name", default="swarmcns-tunnel", help="cloudflared tunnel name (default: swarmcns-tunnel)")
@@ -1739,6 +1762,7 @@ def run_service_cli(args: argparse.Namespace, repo_root: Path | str) -> int:
             port=int(getattr(args, "port", 8765) or 8765),
             mcp_port=int(getattr(args, "mcp_port", 8766) or 8766),
             mcp_profile=str(getattr(args, "mcp_profile", "owner_readonly") or "owner_readonly"),
+            mcp_rate_limit=getattr(args, "mcp_rate_limit", None),
             interval_seconds=int(getattr(args, "interval", 60) or 60),
             watcher_loop=bool(getattr(args, "watcher_loop", False)),
             with_tunnel=bool(getattr(args, "with_tunnel", False)),
@@ -1785,6 +1809,7 @@ def run_service_cli(args: argparse.Namespace, repo_root: Path | str) -> int:
     port = int(getattr(args, "port", 8765) or 8765)
     mcp_port = int(getattr(args, "mcp_port", 8766) or 8766)
     mcp_profile = str(getattr(args, "mcp_profile", "owner_readonly") or "owner_readonly")
+    mcp_rate_limit = getattr(args, "mcp_rate_limit", None)
     interval = int(getattr(args, "interval", 60) or 60)
     watcher_loop = bool(getattr(args, "watcher_loop", False))
 
@@ -1797,6 +1822,7 @@ def run_service_cli(args: argparse.Namespace, repo_root: Path | str) -> int:
             port=port,
             mcp_port=mcp_port,
             mcp_profile=mcp_profile,
+            mcp_rate_limit=mcp_rate_limit,
             interval_seconds=interval,
             watcher_loop=watcher_loop,
         )
@@ -1820,6 +1846,7 @@ def run_service_cli(args: argparse.Namespace, repo_root: Path | str) -> int:
             port=port,
             mcp_port=mcp_port,
             mcp_profile=mcp_profile,
+            mcp_rate_limit=mcp_rate_limit,
             interval_seconds=interval,
             watcher_loop=watcher_loop,
         )

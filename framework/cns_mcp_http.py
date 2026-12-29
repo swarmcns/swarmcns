@@ -131,6 +131,8 @@ DEFAULT_MCP_HTTP_PROTOCOL_VERSION: str = "2025-06-18"
 MAX_MCP_HTTP_BODY_BYTES: int = 4 * 1024 * 1024
 MAX_MCP_HTTP_BATCH_SIZE: int = 64
 DEFAULT_RATE_LIMIT_PER_MIN: int = 60
+AUTHENTICATED_WRITE_BURST_PROFILES: frozenset[str] = frozenset({"cos", "core", "full"})
+DEFAULT_WRITE_BURST_MULTIPLIER: int = 3
 DEFAULT_AUDIT_MAX_BYTES: int = 5 * 1024 * 1024
 DEFAULT_AUDIT_BACKUPS: int = 3
 DEFAULT_HTTP_REQUEST_TIMEOUT_SECONDS: float = 15.0
@@ -1364,6 +1366,7 @@ class McpHttpRateLimiter:
         *,
         cost: int = 1,
         max_requests_override: int | None = None,
+        burst_multiplier: int = 1,
     ) -> tuple[bool, int, int]:
         """Attempt to consume ``cost`` request slots atomically for ``token_key``.
 
@@ -1371,7 +1374,11 @@ class McpHttpRateLimiter:
         """
         key = str(token_key or "anonymous")
         req_cost = max(1, int(cost))
-        eff_max = self.max_requests if max_requests_override is None else min(self.max_requests, int(max_requests_override))
+        eff_burst = max(1, int(burst_multiplier))
+        if max_requests_override is not None:
+            eff_max = min(self.max_requests, int(max_requests_override))
+        else:
+            eff_max = self.max_requests * eff_burst
         if eff_max <= 0 or req_cost > eff_max:
             return (False, 0, max(1, int(math.ceil(self.window_seconds))))
 
@@ -1955,6 +1962,7 @@ def process_mcp_http_request(
     session_store: McpHttpSessionStore | None = None,
     session_id_header: str | None = None,
     protocol_version_header: str | None = None,
+    write_burst_multiplier: int = DEFAULT_WRITE_BURST_MULTIPLIER,
 ) -> dict[str, Any]:
     """Process one Streamable-HTTP ``POST /mcp`` request (single or JSON-RPC batch) deterministically."""
     t0 = time.monotonic()
@@ -2007,6 +2015,11 @@ def process_mcp_http_request(
     eff_max_body = CLOUD_WORKER_MAX_BODY_BYTES if effective_profile == "cloud_worker" else MAX_MCP_HTTP_BODY_BYTES
     eff_max_batch = CLOUD_WORKER_MAX_BATCH_SIZE if effective_profile == "cloud_worker" else MAX_MCP_HTTP_BATCH_SIZE
     eff_rate_override = CLOUD_WORKER_RATE_LIMIT_PER_MIN if effective_profile == "cloud_worker" else None
+    eff_burst_multiplier = (
+        max(1, int(write_burst_multiplier))
+        if effective_profile in AUTHENTICATED_WRITE_BURST_PROFILES and eff_rate_override is None
+        else 1
+    )
 
     if not token_store_ok or not bearer_matched:
         decision = evaluate_mcp_http_auth_gate(True, token_store_ok, bearer_matched, True, profile_ok, True)
@@ -2296,7 +2309,10 @@ def process_mcp_http_request(
 
         if rate_limiter is not None:
             rate_ok, _rem, retry_after = rate_limiter.consume(
-                fp or "default", cost=len(parsed), max_requests_override=eff_rate_override
+                fp or "default",
+                cost=len(parsed),
+                max_requests_override=eff_rate_override,
+                burst_multiplier=eff_burst_multiplier,
             )
             if not rate_ok:
                 decision = evaluate_mcp_http_auth_gate(True, True, True, False, profile_ok, True)
@@ -2418,7 +2434,10 @@ def process_mcp_http_request(
     retry_after = 0
     if rate_limiter is not None:
         rate_ok, _rem, retry_after = rate_limiter.consume(
-            fp or "default", cost=1, max_requests_override=eff_rate_override
+            fp or "default",
+            cost=1,
+            max_requests_override=eff_rate_override,
+            burst_multiplier=eff_burst_multiplier,
         )
 
     if not rate_ok:
@@ -2567,6 +2586,7 @@ def create_mcp_http_server(
     profile: str = "readonly",
     handler_fn: Callable[..., Any] | None = None,
     rate_limit_per_min: int = DEFAULT_RATE_LIMIT_PER_MIN,
+    write_burst_multiplier: int = DEFAULT_WRITE_BURST_MULTIPLIER,
     allowed_hosts: Sequence[str] | None = None,
     agent: str = "mcp-http",
     request_timeout_seconds: float = DEFAULT_HTTP_REQUEST_TIMEOUT_SECONDS,
@@ -2984,6 +3004,7 @@ def create_mcp_http_server(
                 body_bytes=body_bytes,
                 profile=profile,
                 rate_limiter=limiter,
+                write_burst_multiplier=write_burst_multiplier,
                 handler_fn=handler_fn,
                 allowed_hosts=extra_hosts,
                 agent=agent,
@@ -3248,6 +3269,8 @@ __all__ = [
     "DEFAULT_HTTP_REQUEST_TIMEOUT_SECONDS",
     "DEFAULT_MCP_HTTP_PROTOCOL_VERSION",
     "DEFAULT_RATE_LIMIT_PER_MIN",
+    "AUTHENTICATED_WRITE_BURST_PROFILES",
+    "DEFAULT_WRITE_BURST_MULTIPLIER",
     "LOOPBACK_BIND_HOSTS",
     "MAX_MCP_HTTP_BATCH_SIZE",
     "MAX_MCP_HTTP_BODY_BYTES",

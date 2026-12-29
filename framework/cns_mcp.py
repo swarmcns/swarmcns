@@ -1558,12 +1558,15 @@ def _resolve_server_epic_and_card(
     *,
     card_id: str | None = None,
     viewer: Any = None,
+    for_write: bool = False,
 ) -> tuple[epic_mod.Epic, str | None]:
     """Resolve ``(epic, card_id)`` scoped to the effective viewer for ``(server, args)``."""
     eff_viewer = viewer
     if eff_viewer is None:
         sec_ctx = _security_context(server.repo_root)
-        eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+        eff_viewer = _resolve_server_viewer(
+            server, args, multi_user=sec_ctx["multi_user"], for_write=for_write
+        )
     return _resolve_epic_and_card(
         server.repo_root, epic_arg, card_id=card_id, viewer=eff_viewer
     )
@@ -3176,6 +3179,7 @@ def _resolve_exclude_private_req(
     args: dict[str, Any],
     *,
     for_resource: bool = False,
+    for_write: bool = False,
 ) -> bool:
     """Resolve ``exclude_private`` default fail-closed on HTTP/untrusted/readonly profiles and restricted tokens."""
     server_allowed = getattr(server, "allowed_scopes", None)
@@ -3184,6 +3188,8 @@ def _resolve_exclude_private_req(
     raw_exclude = args.get("exclude_private")
     if raw_exclude is not None:
         return bool(raw_exclude)
+    if server.profile in ("readonly", "inbox_only"):
+        return True
     if server.profile == "cloud_worker":
         # Allow enterprise ["public", "repo_private"] tokens to intersect with server.allowed_scopes
         # while local_private is unconditionally stripped in _resolve_server_viewer().
@@ -3191,8 +3197,10 @@ def _resolve_exclude_private_req(
             return True
         return frozenset(server_allowed - {"local_private"}).issubset({"public"})
     if bool(getattr(server, "is_http", False)) or getattr(server, "cns_mcp_http_profile", None) is not None:
-        return True
-    if server.profile in ("readonly", "inbox_only"):
+        if for_write and _profile_allows_scoped_nonpublic(server) and server.profile != "owner_readonly":
+            if server_allowed is None:
+                return True
+            return frozenset(server_allowed).issubset({"public"})
         return True
     if for_resource:
         return server.profile != "owner_readonly"
@@ -3205,10 +3213,13 @@ def _resolve_server_viewer(
     *,
     for_resource: bool = False,
     multi_user: bool = False,
+    for_write: bool = False,
 ) -> Any:
     """Resolve effective ViewerContext strictly by intersecting profile, multi-user, server allowed_scopes, and request args."""
     cs = streams_mod._storage_spi()
-    exclude_private_req = _resolve_exclude_private_req(server, args, for_resource=for_resource)
+    exclude_private_req = _resolve_exclude_private_req(
+        server, args, for_resource=for_resource, for_write=for_write
+    )
     profile_allows = _profile_allows_scoped_nonpublic(server)
     ceil_exclude = (not profile_allows) or bool(multi_user) or bool(exclude_private_req)
     server_allowed = getattr(server, "allowed_scopes", None)
@@ -3309,11 +3320,14 @@ def _enforce_epic_viewer_access(
     args: dict[str, Any],
     *,
     op_label: str = "operation",
+    for_write: bool = True,
 ) -> Any:
     """Enforce ``eff_viewer`` clearance against an epic's scope and return ``eff_viewer``."""
     sec_ctx = _security_context(server.repo_root)
-    exclude_private_req = _resolve_exclude_private_req(server, args)
-    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    exclude_private_req = _resolve_exclude_private_req(server, args, for_write=for_write)
+    eff_viewer = _resolve_server_viewer(
+        server, args, multi_user=sec_ctx["multi_user"], for_write=for_write
+    )
     private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
     ep_priv, ep_scope = _epic_scope_info(
         server.repo_root,
@@ -3348,11 +3362,14 @@ def _enforce_intake_card_viewer_access(
     args: dict[str, Any],
     *,
     op_label: str = "intake operation",
+    for_write: bool = True,
 ) -> Any:
     """Enforce ``eff_viewer`` clearance on an intake card reference and return ``eff_viewer``."""
     cs = streams_mod._storage_spi()
     sec_ctx = _security_context(server.repo_root)
-    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    eff_viewer = _resolve_server_viewer(
+        server, args, multi_user=sec_ctx["multi_user"], for_write=for_write
+    )
     clean_ref = str(card_ref or "").strip()
     target_ep: Any = None
     target_cid = clean_ref
@@ -3364,7 +3381,7 @@ def _enforce_intake_card_viewer_access(
         except Exception:  # noqa: BLE001 — fall through to repo epic scan
             target_ep = None
     if target_ep is not None:
-        _enforce_card_lifecycle_privacy(server, target_ep, target_cid, args)
+        _enforce_card_lifecycle_privacy(server, target_ep, target_cid, args, for_write=for_write)
         return eff_viewer
     matched_ep: Any = None
     matched_card: Any = None
@@ -5944,7 +5961,9 @@ def _tool_sentinel_set(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
 
 
 def _tool_new_card(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(
+        server, args, args.get("epic"), card_id=args["card_id"], for_write=True
+    )
     assert card_id is not None
     _enforce_epic_viewer_access(server, ep, args, op_label="card creation")
     _check_new_card_pause_gate(server.repo_root, f"create card {card_id}")
@@ -6077,7 +6096,9 @@ def _tool_new_card(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, An
 
 def _tool_bug(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     raw_cid = args.get("card_id")
-    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=raw_cid)
+    ep, card_id = _resolve_server_epic_and_card(
+        server, args, args.get("epic"), card_id=raw_cid, for_write=True
+    )
     eff_viewer_bug = _enforce_epic_viewer_access(server, ep, args, op_label="bug creation")
     _check_new_card_pause_gate(server.repo_root, f"create bug {card_id or 'BUG'}")
     safe_owns = _validate_repo_relative_paths(args.get("owns_paths"), field_name="owns_paths")
@@ -6168,7 +6189,9 @@ def _tool_bug(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_comment(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(
+        server, args, args.get("epic"), card_id=args["card_id"], for_write=True
+    )
     assert card_id is not None
     _enforce_card_lifecycle_privacy(server, ep, card_id, args)
     author = str(args.get("by") or "").strip() or server.agent
@@ -6297,7 +6320,7 @@ def _tool_intake_resolve(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
 
 
 def _tool_inbox_ack(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, _ = _resolve_server_epic_and_card(server, args, args.get("epic"))
+    ep, _ = _resolve_server_epic_and_card(server, args, args.get("epic"), for_write=True)
     _enforce_epic_viewer_access(server, ep, args, op_label="inbox ack")
     by = str(args.get("by") or "").strip() or server.agent
     entry = epic_mod.ack_owner_inbox(
@@ -6436,7 +6459,7 @@ def _tool_promote_card(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
 
 
 def _tool_checkpoint(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, _ = _resolve_server_epic_and_card(server, args, args.get("epic"))
+    ep, _ = _resolve_server_epic_and_card(server, args, args.get("epic"), for_write=True)
     _enforce_epic_viewer_access(server, ep, args, op_label="checkpoint")
     code, report_lines = epic_mod.run_checkpoint(ep)
     return {
@@ -6546,11 +6569,15 @@ def _tool_usage_record(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
 
 
 def _tool_claim(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(
+        server, args, args.get("epic"), card_id=args["card_id"], for_write=True
+    )
     assert card_id is not None
-    _enforce_card_lifecycle_privacy(server, ep, card_id, args)
+    _enforce_card_lifecycle_privacy(server, ep, card_id, args, for_write=True)
     sec_ctx_claim = _security_context(server.repo_root)
-    eff_viewer_claim = _resolve_server_viewer(server, args, multi_user=sec_ctx_claim["multi_user"])
+    eff_viewer_claim = _resolve_server_viewer(
+        server, args, multi_user=sec_ctx_claim["multi_user"], for_write=True
+    )
     eff_agent = _scrub_mcp_lifecycle_actor(
         args.get("agent"),
         fallback=_scrub_mcp_lifecycle_actor(server.agent),
@@ -7292,7 +7319,9 @@ def _tool_skeptic_audit(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     epic_filter: str | None = None
     if epic_arg:
         ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg, viewer=eff_viewer)
-        _enforce_epic_viewer_access(server, ep, args, op_label="skeptic audit")
+        _enforce_epic_viewer_access(
+            server, ep, args, op_label="skeptic audit", for_write=bool(args.get("apply", False))
+        )
         epic_filter = ep.display(ep.root)
 
     res = cns_orchestrator.skeptic_audit(
@@ -9262,7 +9291,7 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
     if card_arg is not None:
         ep, clean_cid = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=card_arg, viewer=eff_viewer)
         assert clean_cid is not None
-        _enforce_card_lifecycle_privacy(server, ep, clean_cid, args)
+        _enforce_card_lifecycle_privacy(server, ep, clean_cid, args, for_write=False)
         card_path = ep.work / f"{clean_cid}.md"
         if not card_path.is_file():
             raise epic_mod.CnsError(f"Card {clean_cid!r} not found at {ep.display(card_path)}")
@@ -12705,11 +12734,15 @@ def _enforce_card_lifecycle_privacy(
     ep: Any,
     card_id: str,
     args: dict[str, Any],
+    *,
+    for_write: bool = True,
 ) -> None:
     cs = streams_mod._storage_spi()
     sec_ctx = _security_context(server.repo_root)
-    exclude_private_req = _resolve_exclude_private_req(server, args)
-    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    exclude_private_req = _resolve_exclude_private_req(server, args, for_write=for_write)
+    eff_viewer = _resolve_server_viewer(
+        server, args, multi_user=sec_ctx["multi_user"], for_write=for_write
+    )
     private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
     sidecar_map_lc, sidecar_ok_lc = _load_sidecar_scope_map(server.repo_root)
     _ep_priv, ep_scope = _epic_scope_info(
@@ -12791,7 +12824,9 @@ def _enforce_card_lifecycle_privacy(
 
 
 def _tool_card_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(
+        server, args, args.get("epic"), card_id=args["card_id"], for_write=True
+    )
     assert card_id is not None
     _enforce_card_lifecycle_privacy(server, ep, card_id, args)
     target_status = str(args.get("status") or "").strip().lower()
@@ -13070,7 +13105,9 @@ def _tool_workflow_plan(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     if args.get("epic"):
         ep, _ = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=None, viewer=eff_viewer_wf)
         if ep is not None:
-            eff_viewer_wf = _enforce_epic_viewer_access(server, ep, args, op_label="workflow plan")
+            eff_viewer_wf = _enforce_epic_viewer_access(
+                server, ep, args, op_label="workflow plan", for_write=False
+            )
     raw_vars = args.get("variables")
     variables: dict[str, str] | None = None
     if raw_vars is not None:
@@ -13890,7 +13927,7 @@ def _tool_cloud_brief(server: "CnsMcpServer", args: dict[str, Any]) -> dict[str,
     """Render a PRIV-06-safe cloud brief via lazy runtime import of ``cns_cloud_brief``."""
     ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
     assert card_id is not None
-    _enforce_card_lifecycle_privacy(server, ep, card_id, args)
+    _enforce_card_lifecycle_privacy(server, ep, card_id, args, for_write=False)
     try:
         import cns_cloud_brief as _ccb  # type: ignore[import-not-found]
     except ImportError:

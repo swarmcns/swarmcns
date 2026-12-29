@@ -64,22 +64,38 @@ _FOLLOWON_SECTION_HEADING_RE = re.compile(
     re.IGNORECASE,
 )
 _BULLET_LINE_RE = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+(.*)$")
-_FILED_ID_TOKEN = r"(?:FO-\d{8}-\d+|INB-\d+|BUG-\d+|RDM-\d+|S\d+-\d+)"
+_FILED_ID_TOKEN = r"(?:FO-\d{8}-\d+|INB-\d+|BUG-\d+|RDM-\d+|S\d+-\d+(?:-\d+)?)"
 _LEADING_FO_ID_RE = re.compile(
     r"^(?:[\[(]|\*\*|\([a-z0-9]+\)\s*)*\s*FO-\d{8}-\d+\b",
     re.IGNORECASE,
 )
 _LEADING_CARD_ID_RE = re.compile(
-    r"^(?:\*\*|\[)?(?:INB-\d+|BUG-\d+|RDM-\d+|S\d+-\d+)(?:\]|\*\*)?\s*[:\u2014\u2013-]",
+    r"^(?:\*\*|\[|`)?(?:[A-Z][A-Z0-9_-]*\/)?(?:INB-\d+|BUG-\d+|RDM-\d+|S\d+-\d+(?:-\d+)?)(?:`|\]|\*\*)?"
+    r"(?:\s*[,/&]\s*(?:\*\*|\[|`)?(?:[A-Z][A-Z0-9_-]*\/)?(?:INB-\d+|BUG-\d+|RDM-\d+|S\d+-\d+(?:-\d+)?)(?:`|\]|\*\*)?)*"
+    r"\s*(?:[:\u2014\u2013-]|\(\s*(?:todo|in_progress|blocked|review|open|ready|done)\s*\))",
     re.IGNORECASE,
 )
 _FILED_REF_RE = re.compile(
-    rf"(?:\([^)]*\b(?:filed|carded|logged|tracked|promoted)\b[^)]*\b{_FILED_ID_TOKEN}\b[^)]*\)"
+    rf"(?:\([^)]*\b(?:filed|carded|logged|tracked|promoted|already\s+carded|already\s+tracked)\b[^)]*\b{_FILED_ID_TOKEN}\b[^)]*\)"
     rf"|\b(?:filed|carded|logged|tracked)\s+(?:as|in|under)\s+(?:[A-Za-z0-9_-]+/)?{_FILED_ID_TOKEN}\b"
     rf"|\bpromoted\s+to\s+(?:[A-Za-z0-9_-]+/)?{_FILED_ID_TOKEN}\b"
+    rf"|\(\s*(?:already\s+carded|already\s+tracked)\s*\)"
     rf"|\(\s*FO-\d{{8}}-\d+\s*\))",
     re.IGNORECASE,
 )
+_OTHER_REPO_REPORT_ONLY_RE = re.compile(
+    r"(?:\breport[- ]only\b(?:\s+note)?\b"
+    r"|\b(?:other|external|sibling)\s+repo(?:sitory)?\b[^.]*\b(?:report[- ]only|not\s+edited|note\s+only|do\s+not\s+edit)\b"
+    r"|^(?:\*\*|\[)?(?:other|external|sibling)\s+repo(?:sitory)?(?:\]|\*\*)?\s*[:\u2014\u2013-])",
+    re.IGNORECASE,
+)
+_CARD_ID_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:([A-Za-z][A-Za-z0-9_-]*)/)?(S\d+-\d+(?:-\d+)?|BUG-\d+|INB-\d+|RDM-\d+)(?![A-Za-z0-9_-])"
+)
+_CLOSED_CARD_STATUSES: frozenset[str] = frozenset(
+    {"done", "complete", "completed", "closed", "cancelled", "canceled", "archived", "trashed", "moved", "superseded"}
+)
+_CARD_FRONTMATTER_STATUS_RE = re.compile(r"^[ \t]*status[ \t]*:[ \t]*['\"]?([A-Za-z0-9_-]+)['\"]?", re.MULTILINE)
 _BOLD_COLON_OUTSIDE_RE = re.compile(r"^\*\*([^*]{1,64}?)\*\*\s*:\s*(.+)$")
 _BOLD_COLON_INSIDE_RE = re.compile(r"^\*\*([^*]{1,64}?):\*\*\s*(.+)$")
 _LABEL_PREFIX_RE = re.compile(
@@ -431,7 +447,81 @@ def _is_already_filed_bullet(raw: str) -> bool:
         return True
     if _LEADING_FO_ID_RE.match(s) or _LEADING_CARD_ID_RE.match(s):
         return True
+    if _OTHER_REPO_REPORT_ONLY_RE.search(s):
+        return True
     return bool(_FILED_REF_RE.search(s))
+
+
+def _collect_open_card_ids(repo_root: Path) -> set[str]:
+    open_ids: set[str] = set()
+    work_dirs: list[tuple[str, Path]] = []
+    for meta_name in ("_cns", "_eos"):
+        root_work = repo_root / meta_name / "work"
+        if root_work.is_dir() and not root_work.is_symlink():
+            work_dirs.append((repo_root.name.upper(), root_work))
+    specs_dir = repo_root / "specs"
+    if specs_dir.is_dir() and not specs_dir.is_symlink():
+        try:
+            top_entries = sorted(specs_dir.iterdir())
+        except OSError:
+            top_entries = []
+        for child in top_entries:
+            if child.is_symlink() or not child.is_dir():
+                continue
+            found_direct = False
+            for meta_name in ("_cns", "_eos"):
+                wdir = child / meta_name / "work"
+                if wdir.is_dir() and not wdir.is_symlink():
+                    work_dirs.append((child.name.upper(), wdir))
+                    found_direct = True
+                    break
+            if not found_direct:
+                try:
+                    sub_entries = sorted(child.iterdir())
+                except OSError:
+                    sub_entries = []
+                for sub in sub_entries:
+                    if sub.is_symlink() or not sub.is_dir():
+                        continue
+                    for meta_name in ("_cns", "_eos"):
+                        wdir = sub / meta_name / "work"
+                        if wdir.is_dir() and not wdir.is_symlink():
+                            work_dirs.append((sub.name.upper(), wdir))
+                            break
+    for epic_upper, wdir in work_dirs:
+        try:
+            card_files = sorted(wdir.iterdir())
+        except OSError:
+            continue
+        for cpath in card_files:
+            if cpath.suffix.lower() != ".md" or cpath.is_symlink() or not cpath.is_file():
+                continue
+            try:
+                with cpath.open("rb") as fh:
+                    head = fh.read(1024).decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            m = _CARD_FRONTMATTER_STATUS_RE.search(head)
+            status = m.group(1).strip().lower() if m else "todo"
+            if status not in _CLOSED_CARD_STATUSES:
+                cid_upper = cpath.stem.upper()
+                open_ids.add(cid_upper)
+                if epic_upper:
+                    open_ids.add(f"{epic_upper}/{cid_upper}")
+    return open_ids
+
+
+def _title_references_open_card(title: str, open_card_ids: set[str]) -> bool:
+    if not open_card_ids or not title:
+        return False
+    for m in _CARD_ID_MENTION_RE.finditer(title):
+        ep_prefix = (m.group(1) or "").upper()
+        cid = m.group(2).upper()
+        if ep_prefix and f"{ep_prefix}/{cid}" in open_card_ids:
+            return True
+        if cid in open_card_ids:
+            return True
+    return False
 
 
 def _parse_markdown_followon_bullet(
@@ -555,6 +645,7 @@ def extract_followons_from_text(text: str) -> list[dict[str, Any]]:
             clean_entry["kind"] = norm_kind
             clean_entry["severity"] = norm_sev
             clean_entry["title"] = raw_title
+            clean_entry["_from_fence"] = True
             norm_key = " ".join(raw_title.lower().split())
             if norm_key not in seen_titles:
                 seen_titles.add(norm_key)
@@ -891,6 +982,7 @@ def _auto_harvest_items(
     clean_agent = _scrub_text(agent or "stop-hook", max_chars=128, single_line=True) or "stop-hook"
 
     added = 0
+    open_card_ids = _collect_open_card_ids(repo_root)
     with _followon_flock(bdir):
         ledgers_by_scope: dict[str, tuple[Path, dict[str, Any], set[str], set[str], set[str], int, bool]] = {}
 
@@ -937,6 +1029,8 @@ def _auto_harvest_items(
             norm_sev = raw_sev if raw_sev in _FOLLOWON_SEVERITIES else "P2"
             clean_title = _scrub_text(raw.get("title"), max_chars=_MAX_TITLE_CHARS, single_line=True)
             if not clean_title:
+                continue
+            if not bool(raw.get("_from_fence")) and _title_references_open_card(clean_title, open_card_ids):
                 continue
 
             owns_raw = raw.get("owns_paths")
@@ -1067,10 +1161,13 @@ def _find_unlogged_items(repo_root: Path, extracted: list[dict[str, Any]], *, se
                 t = " ".join(str(it.get("title") or "").lower().split())
                 if t:
                     existing_open_titles.add(t)
+    open_card_ids = _collect_open_card_ids(repo_root)
     unlogged: list[dict[str, Any]] = []
     for raw in extracted:
         clean_title = _scrub_text(raw.get("title"), max_chars=_MAX_TITLE_CHARS, single_line=True)
         if not clean_title:
+            continue
+        if not bool(raw.get("_from_fence")) and _title_references_open_card(clean_title, open_card_ids):
             continue
         hkey = _compute_harvest_key(session_id, clean_title)
         norm_title = " ".join(clean_title.lower().split())
