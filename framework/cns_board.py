@@ -7289,8 +7289,14 @@ def _active_card_search_roots(
             _append_root_pruned(child.resolve())
 
     if include_configured_streams:
+        repo_cfg: dict[str, Any] = {}
         try:
-            repo_cfg = cns_config.load_repo_config(repo_root=resolved_root)
+            cfg_file = cns_config.resolve_repo_config_file(resolved_root)
+            if cfg_file is not None and Path(cfg_file).is_file():
+                # Fast raw-text pre-filter so repos without configured `streams:` pay zero YAML parse cost.
+                raw_cfg_txt = Path(cfg_file).read_text(encoding="utf-8", errors="replace")
+                if "streams:" in raw_cfg_txt or '"streams"' in raw_cfg_txt or "'streams'" in raw_cfg_txt:
+                    repo_cfg = cns_config.load_repo_config(path=cfg_file)
         except Exception:  # noqa: BLE001 — fail-safe on malformed/missing config
             repo_cfg = {}
         raw_streams = repo_cfg.get("streams") if isinstance(repo_cfg, dict) else None

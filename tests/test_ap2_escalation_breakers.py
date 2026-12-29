@@ -243,17 +243,20 @@ def test_watchdog_idle_stdout_stall_and_worktree_mtime_crosscheck(tmp_path: Path
     assert res_idle["elapsed_ms"] < 5000
 
     # 2. Silent disk-active build (touches files inside work_dir every 0.2s without stdout)
-    #    MUST NOT be false-killed by idle_timeout_seconds=1.2 even under Python 3.13 xdist load!
+    #    MUST NOT be false-killed by idle_timeout_seconds even under loaded macOS/Python xdist CI!
+    is_ci = bool(os.environ.get("CI"))
+    active_idle_timeout = 2.5 if is_ci else 1.2
+    active_ticks = 16 if is_ci else 6
     disk_active_code = (
         "import pathlib, time; "
-        "[ (pathlib.Path(f'artifact_{i}.tmp').write_text(str(i), encoding='utf-8'), time.sleep(0.2)) for i in range(6) ]"
+        f"[ (pathlib.Path(f'artifact_{{i}}.tmp').write_text(str(i), encoding='utf-8'), time.sleep(0.2)) for i in range({active_ticks}) ]"
     )
     res_active = watchdog.run_with_watchdog(
         [sys.executable, "-c", disk_active_code],
         cwd=work_dir,
-        timeout_seconds=8.0,
+        timeout_seconds=12.0 if is_ci else 8.0,
         grace_seconds=0.1,
-        idle_timeout_seconds=1.2,
+        idle_timeout_seconds=active_idle_timeout,
         repeat_output_threshold=0,
         poll_interval=0.05,
     )
