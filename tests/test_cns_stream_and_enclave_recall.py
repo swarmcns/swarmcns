@@ -337,6 +337,36 @@ class TestStreamAndEnclaveRecall(unittest.TestCase):
                 cns_extensions.has_installed_extensions = orig_has  # type: ignore[assignment]
                 cns_extensions.invoke_recall_shard_hooks = orig_disc  # type: ignore[assignment]
 
+    def test_cli_recall_backfill_and_sync_hebbian_subprocess(self) -> None:
+        """Literal CLI subprocess `epic.py recall --backfill-hebbian --sync-hebbian --json` succeeds cleanly."""
+        import json
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_stream_repo(root)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(_FW / "epic.py"),
+                    "--repo",
+                    str(root),
+                    "recall",
+                    "--backfill-hebbian",
+                    "--sync-hebbian",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            payload = json.loads(proc.stdout)
+            self.assertIn("backfill", payload)
+            self.assertIn("sync", payload)
+            self.assertGreaterEqual(int(payload["backfill"]["total_edges_seeded"]), 1)
+            self.assertGreaterEqual(int(payload["sync"]["shared_exported"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

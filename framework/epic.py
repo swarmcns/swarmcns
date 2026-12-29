@@ -32239,14 +32239,14 @@ def _main_bound(
                     )
                     eff_sync_excl = bool(
                         sync_viewer.is_static_export
-                        or cns_storage.SCOPE_REPO_PRIVATE not in sync_viewer.visible
+                        or _cns_recall.cns_storage.SCOPE_REPO_PRIVATE not in sync_viewer.visible
                     )
                     sync_res = _cns_recall.sync_hebbian_crdt(
                         rc_repo,
                         exclude_private=eff_sync_excl,
                         refresh=not want_backfill,
                     )
-                except (_cns_recall.RecallError, cns_storage.StorageError, ValueError) as exc:
+                except (_cns_recall.RecallError, _cns_recall.cns_storage.StorageError, ValueError) as exc:
                     raise CnsError(str(exc)) from exc
                 if not (rc_query and str(rc_query).strip()):
                     if args.as_json:
