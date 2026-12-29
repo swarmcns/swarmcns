@@ -4,14 +4,7 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [S1-01](../work/S1-01.md) — Config-aware standing_stream protection and optional window_budgets metadata
-- [S1-02](../work/S1-02.md) — Add wake_on.external_event trigger key and Lean 4 wake gate
-- [S1-03](../work/S1-03.md) — Add dedicated DMZ register_inbound_webhook_handlers SPI (v1.3) and Lean 4 gate
-- [S1-04](../work/S1-04.md) — Add cns promote --allow-active --compact-source and promoted_ledger.jsonl provenance
+_None._
 
 ## In progress
 
@@ -27,27 +20,8 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-2 cards: S1-01 (todo) → S2-01 (todo)
+_No open cards._
 
 ## Graph (open cards only; done and dropped cards omitted)
 
-```mermaid
-graph TD
-  classDef todo fill:#ffffff,stroke:#888888
-  classDef in_progress fill:#dbeafe,stroke:#1d4ed8
-  classDef blocked fill:#fee2e2,stroke:#b91c1c
-  classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    S1_01["S1-01 · Config-aware standing_stream protection and optional window…"]:::todo
-    S1_02["S1-02 · Add wake_on.external_event trigger key and Lean 4 wake gate"]:::todo
-    S1_03["S1-03 · Add dedicated DMZ register_inbound_webhook_handlers SPI (v1…"]:::todo
-    S1_04["S1-04 · Add cns promote --allow-active --compact-source and promote…"]:::todo
-  end
-  subgraph stage_S2 [S2]
-    S2_01["S2-01 · Integrate Lean 4 proofs, cross-seam verification, cold veri…"]:::todo
-  end
-  S1_01 --> S2_01
-  S1_02 --> S2_01
-  S1_03 --> S2_01
-  S1_04 --> S2_01
-```
+_No open cards._

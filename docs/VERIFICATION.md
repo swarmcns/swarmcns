@@ -42,7 +42,7 @@ Twenty-two bounded TLC models (`44` paired Fixed + Buggy configs + `5` `*_IndInv
 
 ### 2. Lean 4 Finite Decision Matrices (`formal/lean/CnsFormal/`, `scripts/export_cns_tables_to_lean.py`)
 
-Live Python security, governance, and authorization tables auto-export into **112 Lean 4 modules with `977` public theorems** (`204` private, `1,181` total theorems, `0 sorry`, `0 axiom`, zero Mathlib) and are checked for zero drift on every PR:
+Live Python security, governance, and authorization tables auto-export into **114 Lean 4 modules with `994` public theorems** (`204` private, `1,198` total theorems, `0 sorry`, `0 axiom`, zero Mathlib) and are checked for zero drift on every PR:
 
 | Domain | Modules |
 | :--- | :--- |
@@ -74,6 +74,16 @@ Sub-second Python stdlib checks enforce:
 | [`examples/collision-lab/metaswarm_sim.py`](../examples/collision-lab/metaswarm_sim.py) | `6`-process OS collision simulator (`623` concurrent ops, `0` violations) and `50`-epic / `1,500`-card `--scale-bench` |
 | [`tests/test_v191_eval_regression_gate.py`](../tests/test_v191_eval_regression_gate.py), [`tests/test_v191_hardening_chaos.py`](../tests/test_v191_hardening_chaos.py), [`tests/test_v191_stress_sim_and_wheel_e2e.py`](../tests/test_v191_stress_sim_and_wheel_e2e.py) | Quantitative Eval Regression Gate, Hostile Seeded Chaos Fuzz, 12-agent worktree stress lab, `12`-scenario `$0` Sim-Lab, and isolated-venv wheel Stranger E2E |
 | [`tests/test_v194_formal_and_chaos.py`](../tests/test_v194_formal_and_chaos.py), [`tests/test_v194_router_skills_formal_chaos.py`](../tests/test_v194_router_skills_formal_chaos.py), [`tests/test_v193_privacy_chaos.py`](../tests/test_v193_privacy_chaos.py), [`tests/test_v18_chaos_fuzz.py`](../tests/test_v18_chaos_fuzz.py), [`tests/test_v170_formal_and_chaos.py`](../tests/test_v170_formal_and_chaos.py), [`tests/test_v160_formal_and_chaos.py`](../tests/test_v160_formal_and_chaos.py), [`tests/test_top_finops_chaos.py`](../tests/test_top_finops_chaos.py), [`tests/test_worktree_rewind_chaos.py`](../tests/test_worktree_rewind_chaos.py), [`tests/test_v140_chaos_fuzz.py`](../tests/test_v140_chaos_fuzz.py), [`tests/test_v130_formal_and_chaos.py`](../tests/test_v130_formal_and_chaos.py), [`tests/test_v120_formal_and_fuzz.py`](../tests/test_v120_formal_and_fuzz.py) | Release-wave seeded chaos fuzzers covering model routing, external skills, privacy postures/TOCTOU exceptions, intake/email bridges, Autopilot/kill-switch/self-heal, Recall/OTLP/triggers, worktree/rewind, Top/FinOps, PR proofs/replay/init, tracker/fork/retry loops, and webhook SSRF/HMAC (`1,670+` trials) |
+
+---
+
+## v2.15.0 verification (Plugin SPI v1.3: Standing Streams, External Event Triggers, DMZ Inbound Webhooks & Compacted Promotion)
+
+Verified 2026-12-29 on macOS (`Python 3.9–3.13`, `Lean 4 v4.37.1`, `Node.js v24.12.0`):
+
+- **Formal Verification & Invariants:** `scripts/export_cns_tables_to_lean.py --check` + `lake --dir formal/lean build` (`233 jobs`, **114 Lean 4 modules / `994` public / `1,198` total theorems, `0 sorry`, `0 axiom`**, adding `#113 ExternalEventWakeGateMatrix.lean` and `#114 InboundWebhookGateMatrix.lean`); `scripts/check_cns_invariants.py` (all AST, lock-order, raw-IO, zero-deletion, zero-network, privacy, brand-token, and 14-locale i18n checks): **PASS**.
+- **Automated Tests & Cold Cross-Model `@verifier` Audit:** `tests/test_v2150_standing_stream_and_budgets.py` (`38`), `tests/test_v2150_external_event_wake.py`, `tests/test_v2150_inbound_webhook_spi.py`, `tests/test_v2150_promote_compact_ledger.py`, `tests/test_v2150_verifier_regressions.py`, `tests/test_v214_epic_split.py`, `tests/test_extensions_storage_spi.py`, `tests/test_storage_relocate_and_projection_spi.py`, `tests/test_extensions_and_core_mcp_v21.py`, `tests/test_cns_assistant.py`, `tests/test_v160_formal_and_chaos.py`, and `tests/test_autopilot_v2_v190.py`: **ALL PASS**. Three-round Cold Cross-Model `@verifier` (`Gemini Carbon (High)`) audit of `db555941..fd034e65`: **VERDICT: PASS (`0 P0, 0 P1, 0 P2`)**.
+- **Untested limits:** Real-network GitHub Actions CI matrix, PyPI OIDC publish, Official MCP Registry publish, Discussion `#8` update, Atom feed broadcast (`updates.swarmcns.ai/feed.atom`), and `swarmcns/herdr-swarmcns` mirror sync execute during Gate 6.
 
 ---
 

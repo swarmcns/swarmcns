@@ -5449,12 +5449,12 @@ def _local_grounded_chat(
             "writable": writable,
         }
 
-    if re.search(r"\b(?:how\s+many\s+(?:lean|tla|proof|theorem|handbook|faq)|(?:lean\s*4|tla\+|formal\s+proof|formal\s+verification|theorem|proof)\s*(?:count|total|module|model|stat)|(?:100|101|107|112)\s+lean|(?:18|19|22)\s+tla)\b", low):
+    if re.search(r"\b(?:how\s+many\s+(?:lean|tla|proof|theorem|handbook|faq)|(?:lean\s*4|tla\+|formal\s+proof|formal\s+verification|theorem|proof)\s*(?:count|total|module|model|stat)|(?:100|101|107|112|114)\s+lean|(?:18|19|22)\s+tla)\b", low):
         return {
             "provider": "local",
             "reply": (
                 f"**SwarmCNS v{CNS_VERSION} Formal Verification & Catalog Totals:**\n"
-                "- **Lean 4 Proofs (`formal/lean/`):** **`112` Lean 4 modules** (`977` public / `204` private / `1,181` total theorems, `0 sorry`, `0 axiom`, zero Mathlib, Lean 4 `v4.37.1`, incl. `#108–#112`: `EpicSplitGateMatrix`, `FalsificationPercolationGateMatrix`, `RaceRollUpCommitGateMatrix`, `DynamicSurgeCeremonyGateMatrix`, `PodCheckpointFailoverGateMatrix`).\n"
+                "- **Lean 4 Proofs (`formal/lean/`):** **`114` Lean 4 modules** (`994` public / `204` private / `1,198` total theorems, `0 sorry`, `0 axiom`, zero Mathlib, Lean 4 `v4.37.1`, incl. `#108–#114`: `EpicSplitGateMatrix`, `FalsificationPercolationGateMatrix`, `RaceRollUpCommitGateMatrix`, `DynamicSurgeCeremonyGateMatrix`, `PodCheckpointFailoverGateMatrix`, `ExternalEventWakeGateMatrix`, `InboundWebhookGateMatrix`).\n"
                 "- **TLA+ / TLC Models (`formal/tla/`):** **`22` TLA+ models** — **`49/49` verified TLC configs** (`22` Fixed PASS + `22` Buggy FAIL + `5` `*_IndInv.cfg` inductive-step PASS; sound liveness without `SYMMETRY`, incl. `#20–#22`: `CnsFalsificationPercolation.tla`, `CnsEpicSplitAndSurge.tla`, `CnsPodFailoverFencing.tla`, alongside `#19` `CnsSingleUseApproval.tla`).\n"
                 "- **MCP, Dashboard & Docs Totals:** **`91` MCP tools** (`48/48/2/7/14/20/89/91` across `8` profiles), **`56` operational handbooks**, **`119` FAQ items**, and **`3,656` Dashboard UI keys × `14` locales + RTL**."
             ),

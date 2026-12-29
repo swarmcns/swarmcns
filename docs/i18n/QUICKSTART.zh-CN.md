@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 560861997800cedde163a289555753698b4a4ebc915cd9429bf3f771c22afe35 -->
-# SwarmCNS™ 快速开始（2 分钟上手 — `v2.14.4`）
+<!-- cns-i18n-source-sha256: 2fa183e3ea60b647e0f8ddba8b2a2b5d7c373ac647d9627422911b21e97806fc -->
+# SwarmCNS™ 快速开始（2 分钟上手 — `v2.15.0`）
 
 > [!TIP]
 > **🌐 入口语言（8 种）：** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 **简体中文** · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS（CNS）是 AI 智能体集群的中枢神经系统 —— 就像面向智能体的 CMS。**
 > **在任意 IDE 或对话中说一句 *“card this in your CNS”*，或运行 `cns` / `scns` / `swarmcns`（`cns ui` 启动实时仪表盘）。**
 
-**在两分钟内为你在用的 AI 编程智能体全面赋能——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）则在你的仓库内部通过纯 Git 文件将它们连接起来，为跨对话、跨 IDE、跨云沙盒、跨机器的孤立智能体赋予共享记忆、`$0` 本地反射机制、防碰撞协同以及安全稳态——无人工上限地从 `1` 渐进扩展至 `10,000+` 个智能体。**默认采用 Thin Repo（`<80` 行、零内置 Python）——从 `cns init` 起步（离线仓库可加 `--vendor`），在第二台笔记本上通过同意优先的零改动 `cns join` 加入，仅在需要时按需开启跨模型验证（`Writer != Auditor`）、Tier 1/2 扩展（`cns scale` / `federated_refs`）、专家人格（Personas）、团队、可组合工作流、辩证小组（Panels）、门控与模型路由。** 本指南同时适用于先体验内置演示项目的首次评估者，以及准备配置 SwarmCNS 任意工作流的工程师（`v2.14.4` 发布说明见 [CHANGELOG.md](../../CHANGELOG.md#2144--2026-12-29)、[自适应编排与元认知手册](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md)、[任务透镜与视图插件手册](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md)、[盲审与操作策略手册](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md)、[A2A 与通用智能体互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md)，以及[超大规模蜂群手册](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)）。
+**在两分钟内为你在用的 AI 编程智能体全面赋能——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）则在你的仓库内部通过纯 Git 文件将它们连接起来，为跨对话、跨 IDE、跨云沙盒、跨机器的孤立智能体赋予共享记忆、`$0` 本地反射机制、防碰撞协同以及安全稳态——无人工上限地从 `1` 渐进扩展至 `10,000+` 个智能体。**默认采用 Thin Repo（`<80` 行、零内置 Python）——从 `cns init` 起步（离线仓库可加 `--vendor`），在第二台笔记本上通过同意优先的零改动 `cns join` 加入，仅在需要时按需开启跨模型验证（`Writer != Auditor`）、Tier 1/2 扩展（`cns scale` / `federated_refs`）、专家人格（Personas）、团队、可组合工作流、辩证小组（Panels）、门控与模型路由。** 本指南同时适用于先体验内置演示项目的首次评估者，以及准备配置 SwarmCNS 任意工作流的工程师（`v2.15.0` 发布说明见 [CHANGELOG.md](../../CHANGELOG.md#2150--2026-12-29)、[自适应编排与元认知手册](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md)、[任务透镜与视图插件手册](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md)、[盲审与操作策略手册](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md)、[A2A 与通用智能体互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md)，以及[超大规模蜂群手册](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)）。
 
 > **前置条件：** 你的项目必须是一个运行在 macOS 或 Linux 上、配备 **Python 3.10+** 与 `PyYAML` 的 **Git 仓库**（`git init`）。
 >

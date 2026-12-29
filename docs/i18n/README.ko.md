@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 7dcf99a41b07599cb88e13a594287ed2bc4a08f0e7339805360a794f564f8b4c -->
+<!-- cns-i18n-source-sha256: 201691536dbcc19c1fc2fdcbbba6d0025c97aa8093a086c8628c2dd7ea0485e7 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -89,7 +89,7 @@ Claude Code, Codex, Antigravity, Cursor 내부의 기본 에이전트 스웜은 
 - **누락 없는 후속 작업 원장과 멀티 스트림 백그라운드 체인:** 채팅 스크롤 속에서 후속 작업과 열린 결정을 놓치지 마세요. SwarmCNS는 채팅, 대시보드, MCP, Autopilot 전반에서 지속적인 후속 작업을 자동 수집·추적하고(`cns followon`), 단일 오케스트레이터가 수동 프롬프트 감시 없이 순차적인 멀티 스트림 백그라운드 체인(`cns chain`)을 실행합니다 ([자율 프로젝트 라이프사이클 핸드북](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md) · [프로그램 오케스트레이터 핸드북](../../docs/handbooks/PROGRAM_ORCHESTRATOR_HANDBOOK.md)).
 - **헌법형 Autopilot, 조합형 워크플로, 팀 및 변증법 패널 (선택형):** 혼자 코딩할 때는 의식(ceremony) 없는 가벼운 Git 카드로 시작하고, 필요할 때만 자율 오케스트레이션을 켜세요. 경계형 멀티 웨이브 Autopilot(자가 치유 재시도 루프, 지출 상한, `$0` 자체 정리, 사람 소유의 AI 헌법)으로 확장할 수 있으며, 순수 YAML 재사용 워크플로, 사람 좌석이 포함된 전문가 팀, 까다로운 설계·디버깅 교착 상태를 푸는 다중 라운드 변증법 리뷰 패널을 함께 쓸 수 있습니다 ([워크플로, 팀, 패널 핸드북](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md) · [브레이크스루 발견 핸드북](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md)).
 - **플러그형 스토리지 백엔드와 멀티 사일로 격리:** 설정 없는 순수 Git Markdown으로 가볍게 시작하고, 엄격한 데이터 경계가 필요하면 외부 동반 저장소, 로컬 SQLite DB 또는 커스텀 스토리지 플러그인을 연결하세요. 공개 로드맵, 창업자 비공개 메모, 부서별 사일로가 하나의 워크스페이스에서 깔끔하게 공존하며, CLI·대시보드·검색·MCP 전반에 가시성 격리가 자동 적용되어 제한된 데이터가 유출되지 않습니다 ([스토리지 기반 가이드](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)).
-- **수학적으로 검증된 가드레일과 `$0.00` 규모 시뮬레이션:** 대부분의 에이전트 도구가 프롬프트에 안전을 맡기는 반면, SwarmCNS는 기계적으로 안전을 강제합니다. 핵심 잠금, 프라이버시 경계, 액션 정책, 롤오버 할당량, 포드 장애 조치, 예산 중단은 **Lean 4 증명 모듈 112개**(`977` 공개 / `1,181` 전체 정리, `0 sorry`), **TLA+ 동시성 모델 22개**(`49` TLC 구성), 그리고 `100 → 1,000 → 10,000` 에이전트 및 카오스 퍼징으로 검증된 내장 **`$0.00` `cns sim-scale`** 스위트가 뒷받침합니다([검증 및 증명](../../docs/VERIFICATION.md) · [정형 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)).
+- **수학적으로 검증된 가드레일과 `$0.00` 규모 시뮬레이션:** 대부분의 에이전트 도구가 프롬프트에 안전을 맡기는 반면, SwarmCNS는 기계적으로 안전을 강제합니다. 핵심 잠금, 프라이버시 경계, 액션 정책, 롤오버 할당량, 포드 장애 조치, 예산 중단은 **Lean 4 증명 모듈 114개**(`994` 공개 / `1,198` 전체 정리, `0 sorry`), **TLA+ 동시성 모델 22개**(`49` TLC 구성), 그리고 `100 → 1,000 → 10,000` 에이전트 및 카오스 퍼징으로 검증된 내장 **`$0.00` `cns sim-scale`** 스위트가 뒷받침합니다([검증 및 증명](../../docs/VERIFICATION.md) · [정형 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)).
 - **실증적 FinOps, 역할 스택 베이크오프 및 무잡음 업스트림 드리프트 레이더:** 추측 대신 실제 가치로 모델을 평가하세요. 검증된 카드당 실제 비용으로 모델을 비교하고(프롬프트 캐시 적중률·재작업 추적 포함), 역할 스택 간 정면 비교(`cns bakeoff`)를 실행하며, 하드 USD 상한을 걸어 12개 LLM 공급자로 작업을 라우팅하고, 원할 경우 CLI·프로토콜·SDK의 호환성 깨짐을 저잡음으로 감시합니다(`cns upstream`) ([컨트롤 룸 & FinOps 핸드북](../../docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md) · [업스트림 드리프트 레이더 핸드북](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)).
 - **코딩 너머 — 기업 운영, 지식 베이스, 봇 플릿 및 과학 스웜:** SwarmCNS는 비코드 저장소에서도 작동합니다. 격리된 스트림에서 CRM 파이프라인, 이메일·지원 트리아지, 소셜/커뮤니티 모니터, 개인·사내 지식 베이스, 기본 드라이런 OpenAPI 도구를 운영하거나, 선택 모듈을 켜서 Lean 4 정리 증명 스웜, AutoResearch 실험 래칫, 구조화 이론 추적을 실행할 수 있습니다 ([외부 봇 핸드북](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md) · [CRM & 비즈니스 운영 핸드북](../../docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md) · [실험 & AutoResearch 핸드북](../../docs/handbooks/EXPERIMENTS_AND_AUTORESEARCH_HANDBOOK.md)).
 - **14개 언어 오프라인 대시보드, 터미널 컨트롤 룸 및 네이티브 MCP/ACP:** 빠르고 제로 CDN인 로컬 대시보드(아랍어·히브리어 RTL 포함 14개 언어, 칸반, 지하철 노선도, 지식 그래프, 실시간 피어 충돌 해결기) 또는 터미널 컨트롤 룸(`cns top`)에서 전체 플릿을 감독하고, 최소 권한 MCP와 ACP로 어떤 IDE나 에이전트 프레임워크든 연결하세요 ([대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [비서실장 MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)).
@@ -205,7 +205,7 @@ cns ui
 
 | 역량 | SwarmCNS가 제공하는 것 | 자세히 보기 |
 | :--- | :--- | :--- |
-| **정형 검증 및 스트레스 테스트** | **Lean 4 증명 모듈 112개**(`977` 공개 / `1,181` 전체 정리, `0 sorry`, `0 axiom`), **TLA+ 동시성 모델 22개**(`IndInv` 포함 `49` TLC 구성), `<1s` 정적 안전 래칫, **`$0.00` `cns sim-scale`**(`100 → 1,000 → 10,000` 에이전트 + 적응형 카오스), 실시간 3-컨테이너 Git 2.47.3 `reftable` Docker E2E. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [정형 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **정형 검증 및 스트레스 테스트** | **Lean 4 증명 모듈 114개**(`994` 공개 / `1,198` 전체 정리, `0 sorry`, `0 axiom`), **TLA+ 동시성 모델 22개**(`IndInv` 포함 `49` TLC 구성), `<1s` 정적 안전 래칫, **`$0.00` `cns sim-scale`**(`100 → 1,000 → 10,000` 에이전트 + 적응형 카오스), 실시간 3-컨테이너 Git 2.47.3 `reftable` Docker E2E. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [정형 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
 | **네이티브 MCP, ACP 및 A2A 서버** | **`8`개 최소 권한 프로필에 걸친 `91`개 도구**(컴팩트 `20`개 기본값, `7`개 `primitives` 리드 프로필, 제한된 `14`개 클라우드 워커 프로필)를 제공하는 제로 의존성 `stdio` 및 로컬 HTTP MCP 서버, 1-명령 `cns mcp setup`, `16`개 IDE/클라이언트 프리셋, **`9`개 제로 의존성 에이전트 프레임워크 어댑터**, 네이티브 `cns acp serve`, 그리고 루프백 **`cns a2a serve`** JSON-RPC 2.0 브리지. | [비서실장 MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 및 범용 상호운용 핸드북](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
 | **공식 IDE 플러그인 및 안전 업그레이드** | **10개 IDE 생태계**에 충돌 없이 설치, 네이티브 `/cns*` 슬래시 명령어, 온디맨드 스킬(상시 컨텍스트 팽창 `0`), `cns ship-check` 비대화 린팅, `<5s` 비파괴 `--upgrade`. | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 플러그인 핸드북](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **로컬 GraphRAG 리콜 및 고속 검색** | 공개·비공개 워크스페이스 간 엄격한 프라이버시 파티셔닝을 갖춘 로컬 `0o600` SQLite FTS5 + 2-홉 그래프 리콜(`cns recall`) 및 즉시 카드 검색(`cns find`). | [지식 팩토리 핸드북](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [리콜 핸드북](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
@@ -213,14 +213,14 @@ cns ui
 
 ---
 
-## `v2.14.4` 새로운 기능
+## `v2.15.0` 새로운 기능
 
-- **사람 친화적 예외 트리아지, 자동 정리 및 `💬 설명 보기`(`v2.14.4`):** 원시 우선순위 폭주 출력을 쉬운 요약, 완료 에픽 배지, 접을 수 있는 원시 메시지, 원클릭 **오래된 항목 모두 폐기**, `cns gc --shipped --apply` 자동 정리, 완료 에픽 핀 쿼터 제외 및 트리아지·보드 **💬 설명 보기** 버튼으로 개선했습니다 ([`CHANGELOG.md#2144--2026-12-29`](../../CHANGELOG.md#2144--2026-12-29)).
-- **대시보드 팝아웃 및 Skeptic UX 강화(`v2.14.4`):** 내장 IDE 웹뷰의 빈 팝아웃 창 문제를 해결(탭 폴백 + **팝아웃 URL 복사**)하고 App-Shell 모듈/확장 팝아웃 복원을 지원합니다. 사람 TTY `--override-skeptic` 안내(`--agent` 생략), 100% 완료 활성 에픽 완료 알림, `done_with_open_dependency` 재오픈 데드락 가드를 추가했습니다 ([`CHANGELOG.md#2144--2026-12-29`](../../CHANGELOG.md#2144--2026-12-29)).
+- **사람 친화적 예외 트리아지, 자동 정리 및 `💬 설명 보기`(`v2.15.0`):** 원시 우선순위 폭주 출력을 쉬운 요약, 완료 에픽 배지, 접을 수 있는 원시 메시지, 원클릭 **오래된 항목 모두 폐기**, `cns gc --shipped --apply` 자동 정리, 완료 에픽 핀 쿼터 제외 및 트리아지·보드 **💬 설명 보기** 버튼으로 개선했습니다 ([`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)).
+- **대시보드 팝아웃 및 Skeptic UX 강화(`v2.15.0`):** 내장 IDE 웹뷰의 빈 팝아웃 창 문제를 해결(탭 폴백 + **팝아웃 URL 복사**)하고 App-Shell 모듈/확장 팝아웃 복원을 지원합니다. 사람 TTY `--override-skeptic` 안내(`--agent` 생략), 100% 완료 활성 에픽 완료 알림, `done_with_open_dependency` 재오픈 데드락 가드를 추가했습니다 ([`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)).
 
 ### 최근 릴리스
 
-- **적응형 인텔리전스, 자가 최적화 오케스트레이션, 클라우드 포드 자동 복구 및 암호화 레플리카 동기화(`v2.14.0`):** 모델 독립형 `effort` 제어, `7`개 도구 `primitives` 프로필, `cns mcp setup`, `cns ship-check`, `cns epic split`, `cns pod recover`, `cns replica`, 제로-백-엣지 Cortex, `STALE_CONTRACT` 사전 퇴출, `112`개 Lean 4 모듈(`977` 공개 정리), `22`개 TLA+ 모델(`49/49` 구성), `$0.00` 적응형 Sim-Lab 및 핸드북 `#56`([적응형 오케스트레이션 핸드북](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
+- **적응형 인텔리전스, 자가 최적화 오케스트레이션, 클라우드 포드 자동 복구 및 암호화 레플리카 동기화(`v2.14.0`):** 모델 독립형 `effort` 제어, `7`개 도구 `primitives` 프로필, `cns mcp setup`, `cns ship-check`, `cns epic split`, `cns pod recover`, `cns replica`, 제로-백-엣지 Cortex, `STALE_CONTRACT` 사전 퇴출, `112`개 Lean 4 모듈(`994` 공개 정리), `22`개 TLA+ 모델(`49/49` 구성), `$0.00` 적응형 Sim-Lab 및 핸드북 `#56`([적응형 오케스트레이션 핸드북](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
 
 - **미션 렌즈, 블라인드 리뷰, 액션 정책, A2A 브리지 및 포드 자동화(`v2.13.0`):** 해 프런티어 엔진 및 미션 렌즈(`cns frontier`), 추론 제거 블라인드 리뷰, 일회용 승인 토큰을 포함한 기본 거부 `cns/action_policy.yaml`, 루프백 자격 증명 게이트웨이, 루프백 A2A 브리지, 멀티 랩 구성, 4단계 `cns storage relocate`, 목적 설정 마법사 및 포드 라이프사이클 자동화를 추가했습니다([미션 렌즈 핸드북](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md) · [블라인드 리뷰 및 액션 정책 핸드북](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md) · [`CHANGELOG.md#2130--2026-12-27`](../../CHANGELOG.md#2130--2026-12-27)).
 

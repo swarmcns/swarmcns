@@ -38,7 +38,7 @@ You can revert a Tier 1 repository back to pure Tier 0 plain files at any time u
 | **Lean 4 Proof or Research Campaign** | Prevent isolated squads from duplicating proofs or retrying dead ends | Uses the **Shared Cortex Blackboard** (`cns cortex`) to replicate compact `PROVED`, `DEAD_END`, and `NEEDED_LEMMA` facts inside a `<= 4k` token recall budget. |
 | **Platform / Cloud Backend Team** | Connect Redis, NATS, Postgres, or a custom HTTP relay for multi-pod execution | Implements the open `LeaseProviderSPI`, `BoardTransportSPI`, and `CortexSyncSPI` protocols with zero artificial agent-count caps. |
 | **Self-Hosted Hub Operator** | Run a public community directory and Duels arena under predictable cloud spend | Deploys Cloudflare Workers with `N=16` D1 `counter_shards`, split sync and OG queues with DLQs, R2 artifacts, and edge caching guardrails. |
-| **Maintainer / Release Engineer** | Prove scaling invariants and catch `O(N²)` regressions before release | Runs `$0.00` 3-tier `cns sim-scale` (100, 1,000, and 10,000 agents plus `--chaos`) alongside 112 Lean 4 modules and 22 TLA+ models. |
+| **Maintainer / Release Engineer** | Prove scaling invariants and catch `O(N²)` regressions before release | Runs `$0.00` 3-tier `cns sim-scale` (100, 1,000, and 10,000 agents plus `--chaos`) alongside 114 Lean 4 modules and 22 TLA+ models. |
 
 [↑ Back to Top](#table-of-contents)
 

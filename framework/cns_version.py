@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-CNS_VERSION = "2.14.4"
+CNS_VERSION = "2.15.0"
 EOS_VERSION = CNS_VERSION
 
 CNS_WHATS_NEW: dict[str, Any] = {
     "version": CNS_VERSION,
-    "headline": "Configurable Epic Size Warning Thresholds (500/400 Default)",
+    "headline": "Plugin SPI v1.3: Standing Streams, External Event Triggers, DMZ Inbound Webhooks & Compacted Promotion",
     "highlights": [
-        "Configurable Epic Size Warnings: customize soft validation thresholds via epic.size_warn_cards and epic.size_warn_decisions in cns/cns_repo_config.yaml (supports 1..1,000,000 or 0 to disable) instead of a hardcoded constant.",
-        "Ergonomic 500/400 Default Preserved: unconfigured repositories retain the proven 500-card / 400-decision default across all storage tiers and standing streams, with full monkeypatch compatibility.",
-        "Actionable Split & Config Guidance: epic size warnings now point directly to cns epic split, archiving completed cards, and epic.size_warn_cards / epic.size_warn_decisions configuration.",
+        "Config-Aware Standing Streams & Compacted Promotion: cns gc --shipped honors stream_kind: standing_stream in config with validated optional window_budgets metadata, and cns promote --allow-active --compact-source promotes active cards with append-only _cns/promoted_ledger.jsonl provenance and zero file deletions.",
+        "wake_on.external_event & $0 Reflex Wiring (Lean 4 #113): wake todo/blocked/deferred cards deterministically when either snoozed_until expires or matching external_event tokens arrive (mode: any/all) with zero new card status enums and zero LLM wake budget consumption.",
+        "Dedicated DMZ Inbound Webhook SPI v1.3 (Lean 4 #114): EXTENSION_API_VERSION = '1.3' adds register_inbound_webhook_handlers (framework/cns_inbound_hooks.py, zero network imports, constant-time HMAC-SHA256, trusted-handler replay dedup, <untrusted_external> fencing, and batched CAS transitions under epic_lock).",
     ],
     "release_url": f"https://github.com/swarmcns/swarmcns/releases/tag/v{CNS_VERSION}",
 }

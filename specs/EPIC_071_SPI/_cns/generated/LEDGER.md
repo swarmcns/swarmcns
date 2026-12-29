@@ -8,9 +8,9 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
-| S2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **5** | **0** | **0** | **0** | **0** | **0** | **0** | **5** |
+| S1 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
+| S2 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **5** | **0** | **0** | **0** | **5** |
 
 ## Spec coverage
 
@@ -22,13 +22,13 @@ _No card cites a spec yet._
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Config-aware standing_stream protection and optional window_budgets metadata | todo | — | — | — | — | — |
-| [S1-02](../work/S1-02.md) | Add wake_on.external_event trigger key and Lean 4 wake gate | todo | — | — | — | — | — |
-| [S1-03](../work/S1-03.md) | Add dedicated DMZ register_inbound_webhook_handlers SPI (v1.3) and Lean 4 gate | todo | — | — | — | — | — |
-| [S1-04](../work/S1-04.md) | Add cns promote --allow-active --compact-source and promoted_ledger.jsonl provenance | todo | — | — | — | — | — |
+| [S1-01](../work/S1-01.md) | Config-aware standing_stream protection and optional window_budgets metadata | done | — | — | — | — | — |
+| [S1-02](../work/S1-02.md) | Add wake_on.external_event trigger key and Lean 4 wake gate | done | — | — | — | — | — |
+| [S1-03](../work/S1-03.md) | Add dedicated DMZ register_inbound_webhook_handlers SPI (v1.3) and Lean 4 gate | done | — | — | — | — | — |
+| [S1-04](../work/S1-04.md) | Add cns promote --allow-active --compact-source and promoted_ledger.jsonl provenance | done | — | — | — | — | — |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | Integrate Lean 4 proofs, cross-seam verification, cold verifier audit, and v2.15.0 release | todo | — | — | — | — | S1-01, S1-02, S1-03, S1-04 |
+| [S2-01](../work/S2-01.md) | Integrate Lean 4 proofs, cross-seam verification, cold verifier audit, and v2.15.0 release | done | — | — | — | — | S1-01, S1-02, S1-03, S1-04 |
