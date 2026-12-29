@@ -1237,6 +1237,27 @@ def _resolve_verified_origin_lineage(
                     return str(fm_d.get("status") or "").strip().lower(), fm_d, None
             except Exception:
                 continue
+        if ep_folder is not None:
+            try:
+                import cns_backlog as _cbl_pf  # noqa: PLC0415
+
+                lrec = _cbl_pf.find_promoted_ledger_record(
+                    ep_folder,
+                    card_id,
+                    repo_root=eff_root,
+                    epic_mod=epic_mod,
+                )
+                if lrec is not None:
+                    if lrec.get("has_private_companion") is True and lrec.get("moved_to_token"):
+                        l_mt = str(lrec["moved_to_token"]).strip()
+                    elif lrec.get("dest_epic") and lrec.get("dest_id"):
+                        l_mt = f"{str(lrec['dest_epic']).strip()}/{str(lrec['dest_id']).strip()}"
+                    else:
+                        l_mt = ""
+                    if l_mt:
+                        return "moved", {"status": "moved", "moved_to": l_mt, "id": card_id}, None
+            except Exception:
+                pass
         return None, {}, None
 
     # 2. Check reciprocal promoted_from <-> moved_to links (including PRIV-06 narrowed private-ref:<sha8>)

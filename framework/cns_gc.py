@@ -252,8 +252,11 @@ def _load_configured_stream_entries(root: Path, *, include_private: bool = True)
         cfg = {}
     if isinstance(cfg, dict) and isinstance(cfg.get("streams"), list):
         for entry in cfg["streams"]:
-            if isinstance(entry, dict):
-                entries.append(entry)
+            if not isinstance(entry, dict):
+                continue
+            if not include_private and cns_config._stream_entry_is_private(entry):
+                continue
+            entries.append(entry)
     if include_private:
         seen_paths: set[Path] = set()
         for local_path in cns_config._iter_local_stream_files(repo_root=root_res):
@@ -430,10 +433,11 @@ def _collect_repo_epics_and_cards(
     cs = _storage_spi()
     eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(not include_private)
+    eff_include_private = bool(include_private) and bool(eff_viewer.can_see("local_private"))
     epics: list[dict[str, Any]] = []
     by_id: dict[str, dict[str, Any]] = {}
     policy = cns_privacy.load_privacy_policy(root)
-    configured_streams = _load_configured_stream_entries(root, include_private=include_private)
+    configured_streams = _load_configured_stream_entries(root, include_private=eff_include_private)
 
     if not eff_store.capabilities().posix_path_backed:
         entries = eff_store.list_refs("", viewer=eff_viewer, recursive=True)

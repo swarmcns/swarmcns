@@ -1179,7 +1179,7 @@ def promote_card(
                     "source_status": src_card.status,
                     "source_sha256": source_sha256,
                     "title": src_card.title,
-                    "note": note.strip() if note and note.strip() else "",
+                    "note": "",
                 }
             else:
                 ledger_record = {
@@ -1367,6 +1367,14 @@ def promote_card(
                     src_card.id,
                     {"fast_filed": None},
                     "Cleared fast_filed on promotion (triage continues on the promoted card)",
+                    allow_if_claimed=True,
+                )
+            if src_card.meta.get("wake_on") is not None:
+                em._mutate_card_front_matter_unlocked(
+                    src_ep,
+                    src_card.id,
+                    {"wake_on": None},
+                    "Cleared wake_on on closed promoted source card",
                     allow_if_claimed=True,
                 )
 
@@ -2648,11 +2656,52 @@ def validate_epic_promotion_links(
         rec_src_id = str(rec.get("source_id") or "").strip()
         rec_dest_ep = str(rec.get("dest_epic") or "").strip()
         rec_dest_id = str(rec.get("dest_id") or "").strip()
-        if not rec_src_id or not rec_dest_ep or not rec_dest_id or rec_dest_ep == epic.name:
-            continue
-        if rec.get("has_private_companion") is True:
+        if not rec_src_id:
             continue
         rec_src_uid = f"{rec_src_ep or epic.name}/{rec_src_id}"
+        if rec.get("has_private_companion") is True:
+            rec_tok = str(rec.get("moved_to_token") or "").strip()
+            if rec_tok and _PRIVATE_REF_TOKEN_RE.match(rec_tok):
+                src_ep_scope = _epic_scope_for(epic)
+                for cand_ep in all_epics:
+                    if cand_ep.name == epic.name:
+                        continue
+                    cand_cards = _load_epic_cards(cand_ep.name)
+                    if not cand_cards:
+                        continue
+                    for cand_cid, cand_card in cand_cards.items():
+                        if cand_card.error:
+                            continue
+                        cand_uid = f"{cand_ep.name}/{cand_cid}"
+                        if cns_privacy.private_ref_token(cand_uid) != rec_tok:
+                            continue
+                        cand_scope = _card_scope_for(cand_ep, cand_card)
+                        if not _scope_narrows(src_ep_scope, cand_scope):
+                            errors.append(
+                                f"{rec_src_id}: compacted ledger moved_to_token {rec_tok!r} uses redacted "
+                                f"private-ref token for non-narrowed target (error_mismatched_promotion_link)"
+                            )
+                        else:
+                            dest_pf = cand_card.opt("promoted_from")
+                            if dest_pf and dest_pf not in (rec_src_uid, rec_src_id):
+                                errors.append(
+                                    f"{rec_src_id}: compacted ledger moved_to_token {rec_tok!r} conflicts with "
+                                    f"target card promoted_from value (expected {rec_src_uid!r}) "
+                                    f"(error_mismatched_promotion_link)"
+                                )
+            continue
+        if not rec_dest_ep or not rec_dest_id or rec_dest_ep == epic.name:
+            continue
+        dest_ref = f"{rec_dest_ep}/{rec_dest_id}"
+        mt_res = em.resolve_moved_to(
+            epic,
+            dest_ref,
+            f"{rec_src_id} (promoted_ledger)",
+            viewer=viewer,
+            repo_root=eff_root,
+        )
+        errors.extend(mt_res.errors)
+        warnings.extend(mt_res.warnings)
         dest_cards = _load_epic_cards(rec_dest_ep)
         if dest_cards is not None and rec_dest_id in dest_cards and not dest_cards[rec_dest_id].error:
             dest_card = dest_cards[rec_dest_id]
@@ -3067,6 +3116,105 @@ def audit_backlog_reconciliation(
                                 ),
                                 "recommendation": f"Align moved_to on {uid} and promoted_from on {dest_uid}.",
                             })
+
+        # 3. Check forward compacted promoted_ledger.jsonl entries for this epic
+        ep_ledger_entries, ep_ledger_errs = load_promoted_ledger_entries(
+            ep,
+            repo_root=root,
+            viewer=eff_viewer,
+            epic_mod=em,
+        )
+        ledger_rel_path = str(promoted_ledger_path(ep).relative_to(root)) if promoted_ledger_path(ep).is_relative_to(root) else promoted_ledger_path(ep).name
+        for lerr in ep_ledger_errs:
+            hard_errors.append({
+                "code": "error_mismatched_promotion_link",
+                "verdict": "error_mismatched_promotion_link",
+                "path": ledger_rel_path,
+                "uid": ep.name,
+                "summary": lerr,
+                "recommendation": f"Repair malformed entry in {ep.name}/{PROMOTED_LEDGER_FILENAME}.",
+            })
+        for lrec in ep_ledger_entries:
+            lsrc_ep = str(lrec.get("source_epic") or ep.name).strip()
+            lsrc_id = str(lrec.get("source_id") or "").strip()
+            if not lsrc_id:
+                continue
+            lsrc_uid = f"{lsrc_ep}/{lsrc_id}"
+            if lrec.get("has_private_companion") is True:
+                ltok = str(lrec.get("moved_to_token") or "").strip()
+                if ltok and ltok in visible_by_priv_token:
+                    matched_dest_uid = visible_by_priv_token[ltok]
+                    src_sc = epic_scope_by_id.get(ep.name, "public")
+                    dst_sc = card_scope_by_uid.get(matched_dest_uid, "local_private")
+                    if not _scope_narrows(src_sc, dst_sc):
+                        hard_errors.append({
+                            "code": "error_mismatched_promotion_link",
+                            "verdict": "error_mismatched_promotion_link",
+                            "path": ledger_rel_path,
+                            "uid": lsrc_uid,
+                            "moved_to": ltok,
+                            "summary": f"{lsrc_uid}: compacted ledger uses private-ref token for non-narrowed target.",
+                            "recommendation": f"Reconcile {ep.name}/{PROMOTED_LEDGER_FILENAME} scope.",
+                        })
+                    else:
+                        _dest_ep_l, dest_card_l = cards_by_uid[matched_dest_uid]
+                        dest_pf_l = (dest_card_l.opt("promoted_from") or "").strip()
+                        if dest_pf_l and dest_pf_l not in (lsrc_uid, lsrc_id):
+                            hard_errors.append({
+                                "code": "error_mismatched_promotion_link",
+                                "verdict": "error_mismatched_promotion_link",
+                                "path": ledger_rel_path,
+                                "uid": lsrc_uid,
+                                "moved_to": ltok,
+                                "summary": f"{lsrc_uid}: compacted ledger target has conflicting promoted_from.",
+                                "recommendation": f"Align {ep.name}/{PROMOTED_LEDGER_FILENAME} and target promoted_from.",
+                            })
+                continue
+            ldest_ep = str(lrec.get("dest_epic") or "").strip()
+            ldest_id = str(lrec.get("dest_id") or "").strip()
+            if not ldest_ep or not ldest_id:
+                continue
+            ldest_uid = f"{ldest_ep}/{ldest_id}"
+            if ldest_uid not in cards_by_uid:
+                dest_ep_obj = epics_by_id.get(ldest_ep)
+                chained_dest = (
+                    find_promoted_ledger_record(
+                        dest_ep_obj,
+                        ldest_id,
+                        repo_root=root,
+                        viewer=eff_viewer,
+                        epic_mod=em,
+                    )
+                    if dest_ep_obj is not None
+                    else None
+                )
+                if chained_dest is None and not viewer_has_unseen_scopes:
+                    hard_errors.append({
+                        "code": "error_mismatched_promotion_link",
+                        "verdict": "error_mismatched_promotion_link",
+                        "path": ledger_rel_path,
+                        "uid": lsrc_uid,
+                        "dest_uid": ldest_uid,
+                        "summary": f"{lsrc_uid}: compacted ledger points to missing destination card {ldest_uid}.",
+                        "recommendation": f"Reconcile {ep.name}/{PROMOTED_LEDGER_FILENAME} against {ldest_uid}.",
+                    })
+            else:
+                _dest_ep_l, dest_card_l = cards_by_uid[ldest_uid]
+                dest_pf_l = (dest_card_l.opt("promoted_from") or "").strip()
+                if not dest_pf_l or dest_pf_l not in (lsrc_uid, lsrc_id):
+                    hard_errors.append({
+                        "code": "error_mismatched_promotion_link",
+                        "verdict": "error_mismatched_promotion_link",
+                        "path": ledger_rel_path,
+                        "uid": lsrc_uid,
+                        "src_uid": lsrc_uid,
+                        "dest_uid": ldest_uid,
+                        "summary": (
+                            f"{lsrc_uid}: compacted ledger points to {ldest_uid}, but target card has "
+                            f"promoted_from={dest_pf_l!r} (expected {lsrc_uid!r})."
+                        ),
+                        "recommendation": f"Restore promoted_from: {lsrc_uid} on {ldest_uid} or reconcile ledger.",
+                    })
 
     stale_watchlist = _parse_watchlist_stale_refs(
         root,

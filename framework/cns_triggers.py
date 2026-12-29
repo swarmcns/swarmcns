@@ -1138,6 +1138,27 @@ def _scan_non_posix_epics(
                     p_closed += 1
                 for ep_alias in {ep_id, ep_name}:
                     zk_cards[cns_privacy.private_ref_token(f"{ep_alias}/{cid}")] = st_val == "done"
+            for _mseg in ("_cns", "_eos"):
+                _lref = cs.ObjRef(
+                    backend=store.capabilities().backend_id,
+                    mount=getattr(store, "mount_id", "primary"),
+                    logical_key=f"specs/{ep_name}/{_mseg}/promoted_ledger.jsonl",
+                )
+                try:
+                    _ltxt = cs.unwrap_readable(store.read(_lref, viewer=viewer)).as_text()
+                except Exception:
+                    continue
+                for _ln in _ltxt.splitlines():
+                    _s = _ln.strip()
+                    if not _s:
+                        continue
+                    try:
+                        _lrec = json.loads(_s)
+                    except Exception:
+                        continue
+                    if isinstance(_lrec, dict) and str(_lrec.get("source_id") or "").strip():
+                        p_total += 1
+                        p_closed += 1
             zk_sc = tuple(
                 x if x.startswith("private-ref:") else cns_privacy.private_ref_token(x)
                 for x in split_children_non_posix
@@ -1173,6 +1194,38 @@ def _scan_non_posix_epics(
                 statuses[cid] = st_val
                 if st_val == "moved" and isinstance(meta.get("moved_to"), str) and meta["moved_to"].strip():
                     moved_map[cid] = meta["moved_to"].strip()
+        for _mseg in ("_cns", "_eos"):
+            _lref = cs.ObjRef(
+                backend=store.capabilities().backend_id,
+                mount=getattr(store, "mount_id", "primary"),
+                logical_key=f"specs/{ep_name}/{_mseg}/promoted_ledger.jsonl",
+            )
+            try:
+                _ltxt = cs.unwrap_readable(store.read(_lref, viewer=viewer)).as_text()
+            except Exception:
+                continue
+            for _ln in _ltxt.splitlines():
+                _s = _ln.strip()
+                if not _s:
+                    continue
+                try:
+                    _lrec = json.loads(_s)
+                except Exception:
+                    continue
+                if not isinstance(_lrec, dict):
+                    continue
+                _lcid = str(_lrec.get("source_id") or "").strip()
+                if not _lcid or _lcid in statuses:
+                    continue
+                if _lrec.get("has_private_companion") is True and _lrec.get("moved_to_token"):
+                    _lmt = str(_lrec["moved_to_token"]).strip()
+                elif _lrec.get("dest_epic") and _lrec.get("dest_id"):
+                    _lmt = f"{str(_lrec['dest_epic']).strip()}/{str(_lrec['dest_id']).strip()}"
+                else:
+                    _lmt = ""
+                if _lmt:
+                    statuses[_lcid] = "moved"
+                    moved_map[_lcid] = _lmt
         entry_obj = _EpicStatusesEntry(
             statuses,
             split_children=split_children_non_posix,
@@ -1360,6 +1413,26 @@ def _collect_multi_mount_epics(
                         p_closed += 1
                     for ep_alias in {eid, ep_dir.name}:
                         zk_cards[cns_privacy.private_ref_token(f"{ep_alias}/{cid}")] = st_val == "done"
+                for _mseg in ("_cns", "_eos"):
+                    _lf = ep_dir / _mseg / "promoted_ledger.jsonl"
+                    if not (_lf.is_file() and not _lf.is_symlink()):
+                        continue
+                    try:
+                        _lst, _lref = _resolve_store_and_ref(_lf, store=per_ep_store, repo_root=scan_root)
+                        _ltxt = cs.unwrap_readable(_lst.read(_lref, viewer=cs.ViewerContext.local_cli())).as_text()
+                    except Exception:
+                        continue
+                    for _ln in _ltxt.splitlines():
+                        _s = _ln.strip()
+                        if not _s:
+                            continue
+                        try:
+                            _lrec = json.loads(_s)
+                        except Exception:
+                            continue
+                        if isinstance(_lrec, dict) and str(_lrec.get("source_id") or "").strip():
+                            p_total += 1
+                            p_closed += 1
                 zk_sc = tuple(
                     x if x.startswith("private-ref:") else cns_privacy.private_ref_token(x)
                     for x in ep_split_children
@@ -1395,6 +1468,38 @@ def _collect_multi_mount_epics(
                     statuses[cid] = st_val
                     if st_val == "moved" and isinstance(meta.get("moved_to"), str) and meta["moved_to"].strip():
                         moved_map[cid] = meta["moved_to"].strip()
+
+            for _mseg in ("_cns", "_eos"):
+                _lf = ep_dir / _mseg / "promoted_ledger.jsonl"
+                if not (_lf.is_file() and not _lf.is_symlink()):
+                    continue
+                try:
+                    _lst, _lref = _resolve_store_and_ref(_lf, store=per_ep_store, repo_root=scan_root)
+                    _ltxt = cs.unwrap_readable(_lst.read(_lref, viewer=eff_viewer)).as_text()
+                except Exception:
+                    continue
+                for _ln in _ltxt.splitlines():
+                    _s = _ln.strip()
+                    if not _s:
+                        continue
+                    try:
+                        _lrec = json.loads(_s)
+                    except Exception:
+                        continue
+                    if not isinstance(_lrec, dict):
+                        continue
+                    _lcid = str(_lrec.get("source_id") or "").strip()
+                    if not _lcid or _lcid in statuses:
+                        continue
+                    if _lrec.get("has_private_companion") is True and _lrec.get("moved_to_token"):
+                        _lmt = str(_lrec["moved_to_token"]).strip()
+                    elif _lrec.get("dest_epic") and _lrec.get("dest_id"):
+                        _lmt = f"{str(_lrec['dest_epic']).strip()}/{str(_lrec['dest_id']).strip()}"
+                    else:
+                        _lmt = ""
+                    if _lmt:
+                        statuses[_lcid] = "moved"
+                        moved_map[_lcid] = _lmt
 
             entry_obj = _EpicStatusesEntry(statuses, split_children=ep_split_children, moved_to=moved_map)
             index[eid] = entry_obj

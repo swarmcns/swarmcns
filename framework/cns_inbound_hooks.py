@@ -84,8 +84,8 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
 _SAFE_SOURCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
-_SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")
-_SAFE_EXT_EVENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
+_SAFE_TAG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}\Z")
+_SAFE_EXT_EVENT_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,127}\Z")
 
 # Local fallback sanitization regexes (always enforced alongside cns_security if available).
 _OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -691,7 +691,13 @@ def _validate_transition_plan_item(item: PlannedCardTransition) -> tuple[bool, s
     if item.expected_status is not None and item.expected_status not in VALID_CARD_STATUS_SET:
         return (False, f"invalid expected_status {item.expected_status!r}")
     if item.external_event is not None:
-        if not isinstance(item.external_event, str) or not _SAFE_EXT_EVENT_RE.match(item.external_event):
+        if (
+            not isinstance(item.external_event, str)
+            or not _SAFE_EXT_EVENT_RE.match(item.external_event)
+            or ".." in item.external_event
+            or "//" in item.external_event
+            or "\\" in item.external_event
+        ):
             return (False, f"invalid external_event token {item.external_event!r}")
     for tag in item.add_tags:
         if not isinstance(tag, str) or not _SAFE_TAG_RE.match(tag):
@@ -773,6 +779,25 @@ def _update_card_document_for_inbound(
     else:
         fm_text = fm_text.rstrip("\n") + f'\nupdated: "{updated_date}"'
 
+    if new_status in TERMINAL_CARD_STATUSES:
+        # Strip wake_on / hold blocks and clear active agent claim so closed cards pass validate --strict.
+        cleaned_lines: list[str] = []
+        skip_indent: int | None = None
+        for ln in fm_text.splitlines():
+            if skip_indent is not None:
+                if ln.strip() == "" or (len(ln) - len(ln.lstrip(" ")) > skip_indent):
+                    continue
+                skip_indent = None
+            m_blk = re.match(r"^(\s*)(wake_on|hold)\s*:", ln)
+            if m_blk:
+                skip_indent = len(m_blk.group(1))
+                continue
+            if re.match(r"^\s*agent\s*:", ln):
+                cleaned_lines.append(re.sub(r"^(\s*agent\s*:\s*).*$", r"\1null", ln))
+                continue
+            cleaned_lines.append(ln)
+        fm_text = "\n".join(cleaned_lines)
+
     if add_tags:
         tag_list_match = re.search(r"(?m)^(\s*tags\s*:\s*\[)([^\]]*)(\].*)$", fm_text)
         if tag_list_match:
@@ -790,9 +815,46 @@ def _update_card_document_for_inbound(
                 + f"{tag_list_match.group(1)}{rendered}{tag_list_match.group(3)}"
                 + fm_text[tag_list_match.end() :]
             )
-        elif not re.search(r"(?m)^\s*tags\s*:", fm_text):
-            rendered = ", ".join(json.dumps(t) for t in dict.fromkeys(add_tags))
-            fm_text = fm_text.rstrip("\n") + f"\ntags: [{rendered}]"
+        else:
+            fm_lines = fm_text.splitlines()
+            replaced_tags = False
+            out_lines: list[str] = []
+            i = 0
+            while i < len(fm_lines):
+                ln = fm_lines[i]
+                m_th = re.match(r"^(\s*)tags\s*:\s*(.*)$", ln)
+                if m_th and not replaced_tags:
+                    indent_str = m_th.group(1)
+                    rest_val = m_th.group(2).strip()
+                    existing_blk: list[str] = []
+                    if rest_val and rest_val.lower() not in ("null", "~", "[]"):
+                        existing_blk.append(rest_val.strip('"').strip("'"))
+                    j = i + 1
+                    while j < len(fm_lines):
+                        nxt = fm_lines[j]
+                        m_item = re.match(r"^\s*-\s+(.+?)\s*$", nxt)
+                        if m_item and (len(nxt) - len(nxt.lstrip(" ")) >= len(indent_str)):
+                            val_it = m_item.group(1).strip().strip('"').strip("'")
+                            if val_it:
+                                existing_blk.append(val_it)
+                            j += 1
+                        else:
+                            break
+                    for t in add_tags:
+                        if t not in existing_blk:
+                            existing_blk.append(t)
+                    rendered = ", ".join(json.dumps(t) for t in existing_blk)
+                    out_lines.append(f"{indent_str}tags: [{rendered}]")
+                    replaced_tags = True
+                    i = j
+                    continue
+                out_lines.append(ln)
+                i += 1
+            if replaced_tags:
+                fm_text = "\n".join(out_lines)
+            else:
+                rendered = ", ".join(json.dumps(t) for t in dict.fromkeys(add_tags))
+                fm_text = fm_text.rstrip("\n") + f"\ntags: [{rendered}]"
 
     # Append fenced history entry inside ## History if present, else create section.
     hist_marker = "## History"
@@ -1057,8 +1119,19 @@ class InboundWebhookDispatcher:
 
         # 4. Event-ID validity & replay freshness (checked BEFORE handler execution;
         #    unauthenticated requests above never poison the replay cache)
+        # 4. Event-ID validation & replay freshness (bound to trusted handler_id + trusted source, never unsigned request.source)
+        clean_hid = str(request.handler_id or "").strip()
+        handler_map = self._resolve_handlers()
+        handler_entry = handler_map.get(clean_hid)
+        trusted_source_for_replay = (
+            _sanitize_fence_attr(str(handler_entry.get("source") or clean_hid), default="external", max_len=64)
+            if handler_entry is not None
+            else safe_source
+        )
+        replay_scope = f"{clean_hid}:{trusted_source_for_replay}" if clean_hid else safe_source
+
         ok_eid, eid_err = validate_event_id(request.event_id)
-        event_fresh = ok_eid and self._replay_store.is_fresh(safe_source, request.event_id, now_ts=ref_now)
+        event_fresh = ok_eid and self._replay_store.is_fresh(replay_scope, request.event_id, now_ts=ref_now)
         if not event_fresh:
             verdict = evaluate_inbound_webhook_gate(
                 board_paused=False,
@@ -1073,14 +1146,12 @@ class InboundWebhookDispatcher:
                 verdict=verdict,
                 reason=eid_err if not ok_eid else "replayed event_id",
                 handler_id=request.handler_id,
-                source=safe_source,
+                source=trusted_source_for_replay,
                 event_id=safe_event_id,
                 consumed_llm_wake_budget=False,
             )
 
         # 5. Trusted handler lookup
-        handler_map = self._resolve_handlers()
-        handler_entry = handler_map.get(str(request.handler_id or "").strip())
         if handler_entry is None:
             verdict = evaluate_inbound_webhook_gate(
                 board_paused=False,
@@ -1177,7 +1248,7 @@ class InboundWebhookDispatcher:
             )
 
         # 7. Atomically record event_id in replay ledger now that auth + handler trust passed.
-        if not self._replay_store.check_and_record(safe_source, request.event_id, now_ts=ref_now):
+        if not self._replay_store.check_and_record(replay_scope, request.event_id, now_ts=ref_now):
             verdict = evaluate_inbound_webhook_gate(
                 board_paused=False,
                 body_within_cap=True,
@@ -1465,17 +1536,33 @@ class InboundWebhookDispatcher:
                             "external_event": item.external_event,
                         }
                     )
-                    if item.external_event and self._on_external_event is not None:
-                        self._on_external_event(
-                            item.external_event,
-                            {
-                                "source": eff_source,
-                                "event_id": safe_event_id,
-                                "epic_id": epic_id,
-                                "card_id": item.card_id,
-                                "to_status": item.new_status,
-                            },
-                        )
+
+        # Invoke external-event wake callbacks strictly OUTSIDE epic_lock with fail-safe error isolation.
+        if self._on_external_event is not None:
+            for app_rec in applied:
+                ext_tok = app_rec.get("external_event")
+                if not ext_tok:
+                    continue
+                try:
+                    self._on_external_event(
+                        str(ext_tok),
+                        {
+                            "source": eff_source,
+                            "event_id": safe_event_id,
+                            "epic_id": app_rec["epic_id"],
+                            "card_id": app_rec["card_id"],
+                            "to_status": app_rec["to_status"],
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(
+                        {
+                            "epic_id": app_rec["epic_id"],
+                            "card_id": app_rec["card_id"],
+                            "error": "external_event_callback_failed",
+                            "reason": str(exc),
+                        }
+                    )
 
         all_failed = len(applied) == 0 and (len(errors) > 0 or len(skipped) > 0)
         verdict = evaluate_inbound_webhook_gate(

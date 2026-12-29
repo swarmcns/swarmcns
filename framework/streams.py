@@ -6264,7 +6264,7 @@ def _collect_repo_snapshot_impl(
         else:
             epic_visibility = "local_private" if eff_is_private else (stream_visibility or "public")
 
-        epics_out.append({
+        ep_dict: dict[str, Any] = {
             "id": ep.name,
             "epic_num": _epic_num(ep.name),
             "folder_name": resolved.name,
@@ -6289,7 +6289,11 @@ def _collect_repo_snapshot_impl(
             "cards_count": len(valid_cards),
             "stale_evidence_count": epic_stale_cards + epic_stale_claims,
             "health": health,
-        })
+        }
+        ep_dict["_epic_window_budgets_checked"] = True
+        if epic_meta.get("window_budgets") is not None:
+            ep_dict["_epic_window_budgets_raw"] = epic_meta.get("window_budgets")
+        epics_out.append(ep_dict)
         if not has_audit_claims and not moved_map:
             ev_paths_seen: set[str] = set()
             for c in valid_cards.values():

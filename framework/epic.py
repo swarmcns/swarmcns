@@ -4182,6 +4182,33 @@ def _resolve_cross_epic_dep(
     meta_dir = cns_config.resolve_epic_meta_dir(folder)
     path = meta_dir / "work" / f"{target_card_id}.md"
     if not path.is_file():
+        import cns_backlog as _eos_bl_dep
+
+        dep_ep = Epic(folder)
+        dep_lrec = _eos_bl_dep.find_promoted_ledger_record(
+            dep_ep,
+            target_card_id,
+            repo_root=rr,
+            viewer=viewer,
+            epic_mod=sys.modules[__name__],
+        )
+        if dep_lrec is not None:
+            if dep_lrec.get("has_private_companion") is True and dep_lrec.get("moved_to_token"):
+                next_mt = str(dep_lrec["moved_to_token"]).strip()
+            elif dep_lrec.get("dest_epic") and dep_lrec.get("dest_id"):
+                next_mt = f"{str(dep_lrec['dest_epic']).strip()}/{str(dep_lrec['dest_id']).strip()}"
+            else:
+                next_mt = ""
+            if next_mt:
+                return resolve_moved_to(
+                    dep_ep,
+                    next_mt,
+                    f"{dep}",
+                    hops + 1,
+                    viewer=viewer,
+                    origin_epic=src_epic,
+                    repo_root=rr,
+                )
         return MovedTarget(None, [f"qualified dependency {dep!r}: no card {target_card_id} in {target_epic}'s {meta_dir.name}/work/"])
     tc = parse_card(path, viewer=viewer)
     if not _target_scope_visible_to_source(src_epic, folder, tc, repo_root=rr, viewer=viewer):
@@ -5484,17 +5511,16 @@ def _resolve_redacted_private_moved_to(
                 cand_ep_id = cns_config.epic_display_name(cand_ep_dir)
                 meta_dir = cns_config.resolve_epic_meta_dir(cand_ep_dir)
                 work_dir = meta_dir / "work"
-                if not work_dir.is_dir():
-                    continue
-                for cf in sorted(work_dir.glob("*.md")):
-                    cand_cid = cf.stem
-                    if cns_privacy.private_ref_token(f"{cand_ep_id}/{cand_cid}") != redacted_token:
-                        continue
-                    tc = parse_card(cf, viewer=viewer)
-                    if tc.error or not _target_scope_visible_to_source(
-                        src_check_epic, cand_ep_dir, tc, repo_root=repo_root, viewer=viewer
-                    ):
-                        return MovedTarget(None)
+                if work_dir.is_dir():
+                    for cf in sorted(work_dir.glob("*.md")):
+                        cand_cid = cf.stem
+                        if cns_privacy.private_ref_token(f"{cand_ep_id}/{cand_cid}") != redacted_token:
+                            continue
+                        tc = parse_card(cf, viewer=viewer)
+                        if tc.error or not _target_scope_visible_to_source(
+                            src_check_epic, cand_ep_dir, tc, repo_root=repo_root, viewer=viewer
+                        ):
+                            return MovedTarget(None)
                         if (tc.opt("promoted_from") or "").strip() and (tc.opt("promoted_from") or "").strip() != expected_pf:
                             continue
                         if tc.status == "moved":
@@ -6257,7 +6283,42 @@ def validate(
                             f"{c.id}: is done but depends on cross-epic card {d} ({qmt.status}, open); add a note naming {d} in the card body or fix the status"
                         )
                 else:
-                    rep.errors.append(f"{c.id}: depends_on {d!r} does not exist")
+                    import cns_backlog as _eos_bl_local_dep
+
+                    local_lrec = _eos_bl_local_dep.find_promoted_ledger_record(
+                        epic,
+                        d,
+                        repo_root=rr_val,
+                        viewer=viewer,
+                        epic_mod=sys.modules[__name__],
+                    )
+                    if local_lrec is not None:
+                        if local_lrec.get("has_private_companion") is True and local_lrec.get("moved_to_token"):
+                            lmt_target = str(local_lrec["moved_to_token"]).strip()
+                        elif local_lrec.get("dest_epic") and local_lrec.get("dest_id"):
+                            lmt_target = f"{str(local_lrec['dest_epic']).strip()}/{str(local_lrec['dest_id']).strip()}"
+                        else:
+                            lmt_target = ""
+                        lmt = resolve_moved_to(
+                            epic,
+                            lmt_target,
+                            f"{c.id} -> {d}",
+                            viewer=viewer,
+                            repo_root=rr_val,
+                        )
+                        rep.errors.extend(f"{c.id}: {e}" for e in lmt.errors)
+                        rep.warnings.extend(f"{c.id}: {w}" for w in lmt.warnings)
+                        if lmt.status is None:
+                            if c.is_open and not lmt.errors and not lmt.warnings:
+                                rep.warnings.append(
+                                    f"{c.id}: depends on compacted moved card {d}, whose target {lmt_target} cannot be read; the dependency cannot be followed"
+                                )
+                        elif c.status == "done" and lmt.status in OPEN_STATUSES and d not in c.body:
+                            rep.errors.append(
+                                f"{c.id}: is done but depends on {d}, which moved to {lmt_target} ({lmt.status}, open); add a note naming {d} in the card body or fix the status"
+                            )
+                    else:
+                        rep.errors.append(f"{c.id}: depends_on {d!r} does not exist")
             elif cards[d].status == "dropped" and c.is_open:
                 rep.warnings.append(f"{c.id}: depends on dropped card {d}; repoint or remove the dependency")
             elif cards[d].status == "moved":
@@ -6399,6 +6460,34 @@ def validate(
                         rep.errors.append(f"{code} ({src}): {msg}" if src else f"{code}: {msg}")
                     else:
                         rep.errors.append(str(item))
+            ledger_priv_path = epic.eos / "promoted_ledger.jsonl"
+            if ledger_priv_path.is_file() and not ledger_priv_path.is_symlink():
+                try:
+                    ledger_raw_txt = _store_read_text(ledger_priv_path, repo_root=priv_repo_root, viewer=viewer)
+                    priv06_lres = cns_privacy.check_priv06_references(
+                        priv_repo_root,
+                        card_path=ledger_priv_path,
+                        meta={},
+                        body=ledger_raw_txt,
+                        redact_findings=priv06_redact,
+                    )
+                    raw_lviols = (
+                        (priv06_lres.get("violations") or priv06_lres.get("errors") or [])
+                        if isinstance(priv06_lres, dict)
+                        else (list(priv06_lres) if isinstance(priv06_lres, (list, tuple)) else [])
+                    )
+                    for item in raw_lviols:
+                        if isinstance(item, dict):
+                            code = str(item.get("code") or "PRIV-06")
+                            msg = str(item.get("message") or item.get("detail") or item.get("reason") or item)
+                            src = str(item.get("source") or item.get("path") or "").strip()
+                            rep.errors.append(f"{code} ({src}): {msg}" if src else f"{code}: {msg}")
+                        else:
+                            rep.errors.append(str(item))
+                except cns_privacy.PrivacyPolicyError as exc:
+                    rep.errors.append(f"PRIV-06 reference check failed: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
 
     try:
         repo_cfg = _effective_repo_config(epic.repo_root or epic.root)
@@ -6453,6 +6542,14 @@ def validate(
             rep.errors.extend(cns_config.validate_preflight_config(repo_cfg))
         if "finops" in repo_cfg and repo_cfg.get("finops") is not None:
             rep.errors.extend(cns_config.validate_finops_config(repo_cfg))
+        if isinstance(repo_cfg.get("streams"), list):
+            for _sidx, _sitem in enumerate(repo_cfg["streams"]):
+                if isinstance(_sitem, dict) and _sitem.get("window_budgets") is not None:
+                    _slabel = str(_sitem.get("id") or _sitem.get("path") or f"streams[{_sidx}]")
+                    rep.errors.extend(
+                        f"cns_repo_config.yaml ({_slabel}): {e}"
+                        for e in cns_config.validate_window_budgets(_sitem.get("window_budgets"))
+                    )
         if "adoption" in repo_cfg and repo_cfg.get("adoption") is not None:
             rep.errors.extend(cns_config.validate_adoption_config(repo_cfg))
         if ("shared_additive_paths" in repo_cfg and repo_cfg.get("shared_additive_paths") is not None) or (
@@ -6651,6 +6748,10 @@ def check_epic_front_matter(epic: Epic) -> list[str]:
             for x in raw_sc
         ):
             errs.append("EPIC.md: front matter 'split_children' must be a list of child EPIC_IDs or private-ref:<sha8> tokens")
+    if "window_budgets" in meta and meta["window_budgets"] is not None:
+        errs.extend(
+            f"EPIC.md: {e}" for e in cns_config.validate_window_budgets(meta["window_budgets"])
+        )
     if "team" in meta and meta["team"] is not None:
         raw_team = meta["team"]
         if not isinstance(raw_team, str) or not raw_team.strip():

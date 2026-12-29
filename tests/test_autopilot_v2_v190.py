@@ -577,10 +577,26 @@ def test_watchdog_heartbeat_and_live_mandate_epoch_bump_halts_worker(
     monkeypatch.setenv("PYTHONPATH", f"{REPO_ROOT}{os.pathsep}{FRAMEWORK_DIR}")
     repo, epic_dir = _init_git_repo(tmp_path)
 
-    _write_local_runner(repo, "custom-local", "import time; time.sleep(5)")
+    _write_local_runner(repo, "custom-local", "import time; time.sleep(8)")
 
     def _bumper() -> None:
-        time.sleep(0.8)
+        # Wait until the worker has actually started (journal records RUNNING or card claimed)
+        # so GitHub runner CPU contention cannot race bump_mandate_epoch before dispatch starts.
+        deadline = time.monotonic() + 6.0
+        journal_path = repo / ".cns-local" / "autopilot_journal.json"
+        legacy_journal_path = repo / ".eos-local" / "autopilot_journal.json"
+        while time.monotonic() < deadline:
+            for jp in (journal_path, legacy_journal_path):
+                if jp.is_file():
+                    try:
+                        txt = jp.read_text(encoding="utf-8")
+                        if '"RUNNING"' in txt:
+                            time.sleep(0.25)
+                            cns_mandates.bump_mandate_epoch(repo, reason="test_live_bump", actor="test")
+                            return
+                    except OSError:
+                        pass
+            time.sleep(0.05)
         cns_mandates.bump_mandate_epoch(repo, reason="test_live_bump", actor="test")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -591,7 +607,7 @@ def test_watchdog_heartbeat_and_live_mandate_epoch_bump_halts_worker(
             profile_name="engineer",
             runner_name="custom-local",
             card_id="S1-01",
-            timeout_seconds=10.0,
+            timeout_seconds=15.0,
             grace_seconds=0.3,
             heartbeat_interval=0.1,
         )

@@ -697,6 +697,7 @@ def check_card_reference_integrity(
     *,
     epic_mod: Any,
     src_bucket: str = "work",
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Check whether removing ``card`` from ``work/`` breaks ``depends_on``, ``moved_to``, or ``promoted_from``."""
     dependents: list[dict[str, Any]] = []
@@ -740,6 +741,7 @@ def check_card_reference_integrity(
                         dest_ep_dir,
                         dest_cid,
                         repo_root=root,
+                        viewer=viewer,
                         epic_mod=epic_mod,
                     )
                     if dest_ledger_rec is not None:
@@ -780,6 +782,7 @@ def check_card_reference_integrity(
                         src_ep_dir,
                         src_cid,
                         repo_root=root,
+                        viewer=viewer,
                         epic_mod=epic_mod,
                     )
                     if src_ledger_rec is not None:
@@ -810,7 +813,7 @@ def check_card_reference_integrity(
     }
 
 
-def _check_restore_warnings(root: Path, ep_obj: Any, card: Any, *, epic_mod: Any) -> list[str]:
+def _check_restore_warnings(root: Path, ep_obj: Any, card: Any, *, epic_mod: Any, viewer: Any = None) -> list[str]:
     """Compute non-blocking warnings when restoring/unarchiving a card back to ``work/``."""
     warnings: list[str] = []
     work_cards, _errs = epic_mod.load_cards(ep_obj)
@@ -839,6 +842,7 @@ def _check_restore_warnings(root: Path, ep_obj: Any, card: Any, *, epic_mod: Any
                     dest_ep_dir,
                     dest_cid,
                     repo_root=root,
+                    viewer=viewer,
                     epic_mod=epic_mod,
                 )
                 is not None
@@ -862,6 +866,7 @@ def _check_restore_warnings(root: Path, ep_obj: Any, card: Any, *, epic_mod: Any
                     src_ep_dir,
                     src_cid,
                     repo_root=root,
+                    viewer=viewer,
                     epic_mod=epic_mod,
                 )
                 is not None

@@ -3557,26 +3557,52 @@ def resolve_redact_findings(redact_findings: bool | None = None) -> bool:
 
 
 def _epic_work_card_ids(ep_dir: Path, *, read_front_matter: bool) -> set[str]:
-    """Card IDs stored under ``<epic>/_cns|_eos/work`` (file stem, plus front-matter ``id`` when requested)."""
+    """Card IDs stored under ``<epic>/_cns|_eos/{work,archive}`` and ``promoted_ledger.jsonl``."""
     ids: set[str] = set()
     for meta_dir in ("_cns", "_eos"):
-        work_dir = ep_dir / meta_dir / "work"
-        if not work_dir.is_dir():
-            continue
-        try:
-            entries = sorted(work_dir.glob("*.md"))
-        except OSError:
-            continue
-        for card_file in entries:
-            if card_file.is_symlink() or not card_file.is_file():
+        for sub in ("work", "archive"):
+            card_dir = ep_dir / meta_dir / sub
+            if not card_dir.is_dir():
                 continue
-            if _PRIV06_EXACT_ID_RE.match(card_file.stem):
-                ids.add(card_file.stem)
-            if read_front_matter:
-                fm, _body = _split_card_front_matter(card_file)
-                fm_id = fm.get("id")
-                if isinstance(fm_id, str) and _PRIV06_EXACT_ID_RE.match(fm_id.strip()):
-                    ids.add(fm_id.strip())
+            try:
+                entries = sorted(card_dir.glob("*.md"))
+            except OSError:
+                continue
+            for card_file in entries:
+                if card_file.is_symlink() or not card_file.is_file():
+                    continue
+                if _PRIV06_EXACT_ID_RE.match(card_file.stem):
+                    ids.add(card_file.stem)
+                if read_front_matter and sub == "work":
+                    fm, _body = _split_card_front_matter(card_file)
+                    fm_id = fm.get("id")
+                    if isinstance(fm_id, str) and _PRIV06_EXACT_ID_RE.match(fm_id.strip()):
+                        ids.add(fm_id.strip())
+        ledger_file = ep_dir / meta_dir / "promoted_ledger.jsonl"
+        if ledger_file.is_file() and not ledger_file.is_symlink():
+            raw_txt = ""
+            try:
+                import cns_storage as _cs_priv  # noqa: PLC0415
+
+                _reg = _cs_priv.StoreRegistry.for_repo(ep_dir)
+                _ref = _reg.to_ref(ledger_file, repo_root=ep_dir, for_write=False)
+                raw_txt = _cs_priv.unwrap_readable(
+                    _reg.get_provider(_ref.mount).read(_ref, viewer=_cs_priv.ViewerContext.local_cli())
+                ).as_text()
+            except Exception:  # noqa: BLE001
+                raw_txt = ""
+            for raw_ln in raw_txt.splitlines():
+                s = raw_ln.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except Exception:  # noqa: BLE001
+                    continue
+                if isinstance(rec, dict):
+                    sid = str(rec.get("source_id") or "").strip()
+                    if sid and _PRIV06_EXACT_ID_RE.match(sid):
+                        ids.add(sid)
     return ids
 
 

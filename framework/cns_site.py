@@ -2507,14 +2507,23 @@ def _enrich_snapshot_execution_metadata(
             if not charter_status:
                 charter_status = "complete" if str(ep.get("health") or "").strip().lower() == "complete" else "active"
 
-            raw_wb: Any = None
+            wb_checked = bool(ep.pop("_epic_window_budgets_checked", False))
+            raw_wb: Any = ep.pop("_epic_window_budgets_raw", None)
             ep_path_raw = str(ep.get("path") or "").strip()
-            if ep_path_raw:
+            if not wb_checked and raw_wb is None and ep_path_raw:
                 ep_path_obj = Path(ep_path_raw)
                 if ep_path_obj.is_dir():
-                    ep_fm = cns_config._read_epic_front_matter(ep_path_obj)
-                    if isinstance(ep_fm, dict) and ep_fm.get("window_budgets") is not None:
-                        raw_wb = ep_fm.get("window_budgets")
+                    try:
+                        ep_loaded_wb = epic_mod.load_epic(ep_path_obj)
+                        ep_txt_wb = epic_mod._epic_meta_read_text(ep_loaded_wb, "EPIC.md")
+                        if ep_txt_wb:
+                            fm_wb, _b_wb, _n_wb = epic_mod.split_front_matter(ep_txt_wb)
+                            if fm_wb:
+                                loaded_fm_wb = cns_config.yaml_safe_load(fm_wb) or {}
+                                if isinstance(loaded_fm_wb, dict) and loaded_fm_wb.get("window_budgets") is not None:
+                                    raw_wb = loaded_fm_wb.get("window_budgets")
+                    except Exception:  # noqa: BLE001
+                        pass
             if raw_wb is None and wb_streams:
                 raw_wb = _match_stream_window_budgets(ep, wb_streams)
             if raw_wb is not None:

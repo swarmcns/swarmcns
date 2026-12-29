@@ -5062,6 +5062,9 @@ def reflex_tick(
                     raw_tok_val = item.get(tok_field)
                     if raw_tok_val is not None:
                         explicit_ext_tokens |= cns_triggers._normalize_received_external_events(raw_tok_val)
+                if not item.get("card_id") and not item.get("target_key") and not item.get("target"):
+                    # Bare external_event pulse is handled directly by deterministic card matching below
+                    continue
             if ev_type == "cron_tick":
                 if "schedule" in item and item.get("schedule") is not None:
                     inline_sched = cns_triggers.evaluate_card_schedules(
@@ -5106,6 +5109,14 @@ def reflex_tick(
             raw_events.append(norm_ev)
 
         if explicit_ext_tokens and cards_for_cron:
+            merged_ext_tokens = set(explicit_ext_tokens)
+            if not exclude_private:
+                try:
+                    persisted_ext = cns_triggers.load_external_events(root, viewer=eff_viewer)
+                    if isinstance(persisted_ext, dict):
+                        merged_ext_tokens |= set(persisted_ext.keys())
+                except Exception:  # noqa: BLE001
+                    pass
             ext_seen_uids: set[str] = set()
             for card_meta in cards_for_cron:
                 if not isinstance(card_meta, dict):
@@ -5140,7 +5151,7 @@ def reflex_tick(
                     today=eff_now_dt.date(),
                     exclude_private=exclude_private,
                     viewer=eff_viewer,
-                    received_events=explicit_ext_tokens,
+                    received_events=merged_ext_tokens,
                 )
                 if ext_res.get("decision") == "surface_ready_to_wake" and ext_res.get("wake_reason") in (
                     "external_event",
