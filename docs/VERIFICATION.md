@@ -77,6 +77,22 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.14.1 verification (Out-of-Repo Local Git Hook Trust Pins, Top-Level Plugin Admin Tabs & Upstream Canary/CI Hardening)
+
+Verified 2026-12-28 on macOS (`Python 3.9–3.13`, `Node.js v24.12.0`) across Release Playbook Gates 1, 3B, 4, 5, and 5B:
+
+- **Out-of-Repo Local Git Hook Approval & Trust/Extension Regression Suites:**
+  - `tests/test_trusted_git_hooks.py` (`4/4` PASS): verified unapproved executable `.git/hooks/*` -> `critical` + plugin `rejected_untrusted`; `cns trust approve-hook <name|path|--all>` -> `0o600` `~/.cns/trusted/git_hooks.json` SHA-256 pin -> `verify_repo_security()` `ok: true` + `verify-repo --strict` exit `0` + `cns trust status` reporting + plugin execution allowed; 1-byte post-approval tamper -> immediate `critical` + plugin `rejected_untrusted`; symlinked hooks, symlinked `.git/hooks/`, and symlinked trust ledger -> always fail closed; cross-repo isolation, traversal refusal, `revoke-hook`, and prompt-injection scanner coverage.
+  - `tests/test_zero_trust_supply_chain.py`, `tests/test_extensions_and_core_mcp_v21.py`, `tests/test_extensions_storage_spi.py`, `tests/test_readme_and_quickstart.py`, `tests/test_cns_assistant.py`, `tests/test_v290_surfaces.py`, and `tests/test_dashboard_v232_ui.py`: **100% PASS** (`node --check framework/site_assets/app.js` PASS).
+- **Static Ratchets, Formal Sync & Strict Repo Checks (Gate 5):**
+  - `scripts/check_cns_invariants.py` **PASS** (AST, Storage SPI raw-IO ceilings, lock-order, privacy, brand-token, `14`-locale UI & `14` `docs/i18n/` front-door SHA-256 sync); `scripts/export_cns_tables_to_lean.py --check` **PASS** (`0` drift); `check-rules --strict` **PASS** (`0/0/0`); `check-privacy --strict` **PASS** (`0/0`); `stale --strict` **PASS** (`0` stale); `gc --shipped --dry-run --strict` **PASS**; `doctor --no-global --strict` **PASS** (`0` errors, `0` warnings); `validate --strict --epic examples/EPIC_001_DEM` **PASS**.
+- **Gate 3B & Gate 5B Live Verification:**
+  - `$0.00` Sim-Lab (`cns sim-lab --json`): **`7/7` PASS** (`17.8s`, `$0.00`); `tests/test_stranger_cli_e2e.py`: **`5/5` PASS**.
+  - Live `scripts/install.py --upgrade` (`2.85s`) + `cns trust approve-hook` / `verify-repo --strict` E2E: **PASS**.
+  - Live writable Dashboard (`http://127.0.0.1:18767/`) real-browser QA: **PASS** (`SwarmCNS v2.14.1`, `Control Plane Active`, `0` console errors, `0` failed HTTP requests, `GET /api/board` `200 OK`, `6s` Auto-Refresh zero flicker across Overview, Board & Swarms, and Settings).
+
+---
+
 ## v2.14.0 verification (Adaptive Intelligence, Model-Agnostic Effort & Headroom Routing, `primitives=7` MCP, `cns epic split`, Cloud Pod Failover, Zero-Back-Edge Percolation, Encrypted S3/R2 Replica Sync & 1-Command IDE MCP Setup)
 
 Verified 2026-12-28 on macOS (`Python 3.9–3.13`, `Node.js v24.12.0`, Colima Docker `29.5.2`, Lean `v4.37.1` / `v4.14.0`, TLC `2.18`) across Release Playbook Gates 1–5B, Formal Proofs, Adaptive & Lean-Autopilot Sim-Labs, Colima Docker E2E, and a 4-Plane Cross-Seam Bug Hunt:

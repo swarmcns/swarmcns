@@ -24828,6 +24828,16 @@ def build_parser(
     tr_req = tr_sub.add_parser("require-sandbox", help="enable mandatory container sandbox enforcement for non-leader multi_user execution")
     tr_req.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     tr_req.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    tr_ah = tr_sub.add_parser("approve-hook", help="record out-of-repo SHA-256 local approval for an executable .git/hooks/<name> file (~/.cns/trusted/git_hooks.json)")
+    tr_ah.add_argument("hook", nargs="?", default=None, help="Git hook name (e.g. pre-commit) or path (.git/hooks/pre-commit)")
+    tr_ah.add_argument("--all", dest="all_hooks", action="store_true", help="approve all currently installed executable non-symlink hooks in .git/hooks/")
+    tr_ah.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    tr_ah.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    tr_rh = tr_sub.add_parser("revoke-hook", help="revoke an out-of-repo SHA-256 local Git hook approval (~/.cns/trusted/git_hooks.json)")
+    tr_rh.add_argument("hook", nargs="?", default=None, help="Git hook name (e.g. pre-commit) or path to revoke")
+    tr_rh.add_argument("--all", dest="all_hooks", action="store_true", help="revoke all approved Git hook pins for this repository")
+    tr_rh.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    tr_rh.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     vr = sub.add_parser("verify-repo", help="verify repository EOS manifest, Git config, IDE traps, and instruction files")
     vr.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
@@ -31029,6 +31039,8 @@ def _main_bound(
                     print(f"  CRITICAL: {finding}")
                 for warn in warn_list:
                     print(f"  WARNING:  {warn}")
+                for note in (report.get("notes") or []):
+                    print(f"  NOTE:     {note}")
             return 0 if clean_ok else 3
         if args.cmd == "trust":
             if args.trust_cmd == "approve":
@@ -31056,6 +31068,16 @@ def _main_bound(
                 sandbox_env = cns_trust.detect_sandbox_environment()
                 approvals_data = cns_security.load_local_approvals(repo_root)
                 approved_count = len(approvals_data.get("approvals") or {})
+                approved_hooks_map = cns_trust.load_approved_git_hooks(repo_root)
+                approved_hooks_list = [
+                    {
+                        "name": hname,
+                        "sha256": rec.get("sha256", ""),
+                        "approved_at": rec.get("approved_at", ""),
+                        "approved_by": rec.get("approved_by", "local"),
+                    }
+                    for hname, rec in sorted(approved_hooks_map.items())
+                ]
                 policy_summary = {
                     "joined_multi_user": bool(pol.get("joined_multi_user", False)),
                     "require_sandbox": pol.get("require_sandbox"),
@@ -31070,18 +31092,23 @@ def _main_bound(
                     "policy": policy_summary,
                     "sandbox": sandbox_env,
                     "approved_card_count": approved_count,
+                    "approved_git_hook_count": len(approved_hooks_list),
+                    "approved_git_hooks": approved_hooks_list,
                 }
                 if args.as_json:
                     print(json.dumps(payload, indent=2))
                 else:
                     sb_txt = "YES" if sandbox_env.get("is_sandboxed") else "NO (bare metal)"
-                    print(f"EOS Trust Status ({repo_root})")
+                    print(f"SwarmCNS Trust Status ({repo_root})")
                     print(f"  verification:      {sec_report.get('status')} (ok={sec_report.get('ok')})")
                     print(f"  joined_multi_user: {policy_summary['joined_multi_user']}")
                     print(f"  require_sandbox:   {policy_summary['require_sandbox']}")
                     print(f"  allow_unsandboxed: {policy_summary['allow_unsandboxed']}")
                     print(f"  sandboxed:         {sb_txt}")
                     print(f"  approved_cards:    {approved_count}")
+                    print(f"  approved_hooks:    {len(approved_hooks_list)}")
+                    for hk in approved_hooks_list:
+                        print(f"    - {hk['name']} (sha256:{hk['sha256'][:12]})")
                 return 0
             if args.trust_cmd == "allow-unsandboxed":
                 if not args.ack_host_risk:
@@ -31117,6 +31144,64 @@ def _main_bound(
                         f"sandbox required (allow_unsandboxed=False, require_sandbox=True) "
                         f"-> {cns_trust.local_policy_path(repo_root)}"
                     )
+                return 0
+            if args.trust_cmd == "approve-hook":
+                use_all = bool(getattr(args, "all_hooks", False))
+                hook_arg = getattr(args, "hook", None)
+                if use_all and hook_arg:
+                    print("ERROR: specify either a hook name/path or --all, not both.", file=sys.stderr)
+                    return 2
+                if not use_all and not hook_arg:
+                    print("ERROR: `trust approve-hook` requires a hook name/path or `--all`.", file=sys.stderr)
+                    return 2
+                try:
+                    local_ident = cns_config.resolve_local_identity(repo_root)
+                    approver = str(local_ident.get("handle") or "local").strip() or "local"
+                except Exception:  # noqa: BLE001
+                    approver = "local"
+                try:
+                    if use_all:
+                        res = cns_trust.approve_all_git_hooks(repo_root, approved_by=approver)
+                    else:
+                        res = cns_trust.approve_git_hook(repo_root, str(hook_arg), approved_by=approver)
+                except ValueError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    return 2
+                if args.as_json:
+                    print(json.dumps(res, indent=2))
+                elif use_all:
+                    items = res.get("approved") or []
+                    print(f"approved {len(items)} Git hook(s) -> {res['ledger_path']}")
+                    for item in items:
+                        print(f"  - {item['hook_name']} (sha256:{item['sha256'][:12]})")
+                else:
+                    print(
+                        f"approved Git hook {res['hook_name']} (sha256:{res['sha256'][:12]}) "
+                        f"-> {res['ledger_path']}"
+                    )
+                return 0
+            if args.trust_cmd == "revoke-hook":
+                use_all = bool(getattr(args, "all_hooks", False))
+                hook_arg = getattr(args, "hook", None)
+                if use_all and hook_arg:
+                    print("ERROR: specify either a hook name/path or --all, not both.", file=sys.stderr)
+                    return 2
+                if not use_all and not hook_arg:
+                    print("ERROR: `trust revoke-hook` requires a hook name/path or `--all`.", file=sys.stderr)
+                    return 2
+                try:
+                    res = cns_trust.revoke_git_hook(repo_root, hook_arg, revoke_all=use_all)
+                except ValueError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    return 2
+                if args.as_json:
+                    print(json.dumps(res, indent=2))
+                else:
+                    revoked_list = res.get("revoked") or []
+                    if revoked_list:
+                        print(f"revoked Git hook approval(s): {', '.join(revoked_list)} -> {res['ledger_path']}")
+                    else:
+                        print(f"no matching Git hook approval found -> {res['ledger_path']}")
                 return 0
             return 2
         if args.cmd == "usage":

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: dbd8c3823433b2528900fc5bc92ad37df68859a8cfe1d0f1ceeace3e6a33b58c -->
+<!-- cns-i18n-source-sha256: 25f320dda94ffdf2afe18eab30410e2cd8655c23b85a4fcfe3503e3d058844bb -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Le Système Nerveux Central pour Agents de Code IA](../../docs/images/swarmcns-cover.png)
 
@@ -213,13 +213,14 @@ Ou collez le **[Prompt de Démarrage](../../instructions/GET_STARTED_PROMPT.md)*
 
 ---
 
-## Nouveautés de la `v2.14.0`
+## Nouveautés de la `v2.14.1`
 
-- **Intelligence Adaptative & Configuration MCP en 1 Commande (`v2.14.0`) :** Les contrôles `effort` indépendants du modèle et les marges automatiques de sortie évitent les troncatures sur les nouveaux modèles de raisonnement, le profil compact `primitives` à `7` outils réduit les cérémonies inutiles, `cns mcp setup` configure vos IDE IA en une commande à blanc et `cns ship-check` détecte l'inflation des règles avant la publication ([Manuel d'Orchestration Adaptative](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
-- **Orchestration Auto-Optimisée & Découpage Sûr des Epics (`v2.14.0`) :** Priorisation en boucle fermée, calibrage empirique de la cérémonie (léger par défaut, renforcé seulement en cas de blocage), bandits anti-contournement et Dossier d'Impossibilité gardent les essaims autonomes concentrés — tandis que `cns epic split`, l'auto-scaling Niveaux `0/1/2` et Split-Before-Surge évitent les collisions sur les grands backlogs ([Manuel d'Orchestration Adaptative](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
-- **Auto-Récupération des Pods Cloud & Répliques Chiffrées (`v2.14.0`) :** La sauvegarde continue des pods avec clôture d'époque zombie (`cns pod recover`) protège les longs essaims des évictions cloud, `cns replica` sauvegarde l'état chiffré vers S3/R2, les requêtes Cortex sans arêtes arrière et l'éviction pré-bissection des contrats obsolètes économisent des cycles CI, et **`112` modules Lean 4** (`977` théorèmes publics), **`22` modèles TLA+** (`49/49` configs), **`56` manuels** et le **Sim-Lab adaptatif à `$0.00`** vérifient chaque frontière ([Manuel d'Orchestration Adaptative](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
+- **Épinglage SHA-256 hors dépôt des hooks Git locaux (`v2.14.1`) :** Les scripts `.git/hooks/*` légitimes peuvent désormais être approuvés par empreinte SHA-256 via `cns trust approve-hook` / `revoke-hook` (`0o600` `~/.cns/trusted/git_hooks.json`) afin que `verify-repo` et les plugins de confiance restent actifs tout en bloquant en fail-closed les hooks non approuvés, modifiés ou liens symboliques ([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
+- **Onglets d'administration déclaratifs pour plugins & renforcement Canary (`v2.14.1`) :** Les plugins de confiance du tableau de bord peuvent désormais enregistrer des onglets d'administration déclaratifs au premier niveau avec schémas flexibles de colonnes, bannières et bloqueurs, complétés par le renforcement du Canary Upstream et de la CI multi-OS ([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
 
 ### Versions Récentes
+
+- **Intelligence Adaptative, Orchestration Auto-Optimisée, Auto-Récupération des Pods & Répliques Chiffrées (`v2.14.0`) :** Contrôles `effort`, profil `primitives` à `7` outils, `cns mcp setup`, `cns ship-check`, `cns epic split`, `cns pod recover`, `cns replica`, Cortex sans arêtes arrière, éviction `STALE_CONTRACT`, `112` modules Lean 4 (`977` théorèmes publics), `22` modèles TLA+ (`49/49` configs), Sim-Lab adaptatif à `$0.00` et Manuel `#56` ([Manuel d'Orchestration Adaptative](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
 
 - **Objectifs de Mission, Revue à l'Aveugle, Politique d'Action, Pont A2A & Automatisation des Pods (`v2.13.0`) :** Ajoute le Moteur de Frontière de Solutions et les Objectifs de Mission (`cns frontier`), la revue à l'aveugle sans raisonnement exposé, `cns/action_policy.yaml` par refus par défaut avec jetons à usage unique, la passerelle loopback d'identifiants, le pont A2A en loopback, la composition multi-labs, `cns storage relocate` en 4 phases, l'assistant d'objectif et l'automatisation du cycle de vie des pods ([Manuel Objectifs de Mission](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md) · [Manuel Revue à l'Aveugle & Politique d'Action](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md) · [`CHANGELOG.md#2130--2026-12-27`](../../CHANGELOG.md#2130--2026-12-27)).
 

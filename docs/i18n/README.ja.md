@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: dbd8c3823433b2528900fc5bc92ad37df68859a8cfe1d0f1ceeace3e6a33b58c -->
+<!-- cns-i18n-source-sha256: 25f320dda94ffdf2afe18eab30410e2cd8655c23b85a4fcfe3503e3d058844bb -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -213,13 +213,14 @@ cns ui
 
 ---
 
-## `v2.14.0` の新機能
+## `v2.14.1` の新機能
 
-- **適応的インテリジェンス & 1 コマンド MCP セットアップ（`v2.14.0`）:** モデル非依存の `effort` 制御と自動出力ヘッドルーム下限で最新推論モデルの途中切断を防ぎ、コンパクトな `7` ツール `primitives` MCP プロファイルが不要な手間を省きます。`cns mcp setup` はインストール済み AI IDE をドライラン付き 1 コマンドで接続し、`cns ship-check` はリリース前にルールの肥大化を検出します（[適応的オーケストレーションハンドブック](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)）。
-- **自己最適化オーケストレーション & 安全なエピック分割（`v2.14.0`）:** クローズドループ優先度スコア、停滞時だけ段階的に構造を増やす実証的セレモニー調整、アンチゲーミング・バンディット、および Impossibility Dossier が自律スウォームの焦点を維持し、`cns epic split`・Tier `0/1/2` 自動スケーリング・Split-Before-Surge が巨大バックログの衝突を防ぎます（[適応的オーケストレーションハンドブック](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)）。
-- **クラウドポッド自動復旧 & 暗号化レプリカ同期（`v2.14.0`）:** ゾンビ・エポック隔離付き連続チェックポイント（`cns pod recover`）が長時間スウォームをクラウド強制退去から守り、暗号化 S3/R2 レプリカ同期（`cns replica`）が状態を外部保全します。ゼロバックエッジ Cortex クエリと二分探索前の契約除外が CI 無駄打ちを削減し、**`112` Lean 4 モジュール**（`977` 公開定理）・**`22` TLA+ モデル**（`49/49` 構成）・**`56` ハンドブック**・**`$0.00` 適応 Sim-Lab** が全境界を検証します（[適応的オーケストレーションハンドブック](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)）。
+- **リポジトリ外 SHA-256 ローカル Git フック承認（`v2.14.1`）:** 正規のローカル `.git/hooks/*` スクリプトを `cns trust approve-hook` / `revoke-hook`（`0o600` `~/.cns/trusted/git_hooks.json`）で SHA-256 固定でき、`verify-repo` と信頼済みプラグインをブロックせず運用できます。未承認・1 バイトでも改ざんされたフック・シンボリックリンクは引き続き fail-closed で拒否します（[`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)）。
+- **トップレベル宣言的プラグイン管理タブ & Canary 強化（`v2.14.1`）:** 信頼済みダッシュボードプラグインが柔軟なカラム・バナー・ブロッカースキーマでトップレベル管理タブを配置できるようになり、週次 Upstream Drift Canary とクロスプラットフォーム CI の耐性も強化しました（[`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)）。
 
 ### 最近のリリース
+
+- **適応的インテリジェンス、自己最適化オーケストレーション、クラウドポッド自動復旧 & 暗号化レプリカ同期（`v2.14.0`）:** モデル非依存の `effort` 制御、`7` ツール `primitives` プロファイル、`cns mcp setup`、`cns ship-check`、`cns epic split`、`cns pod recover`、`cns replica`、ゼロバックエッジ Cortex、`STALE_CONTRACT` 事前除外、`112` Lean 4 モジュール（`977` 公開定理）、`22` TLA+ モデル（`49/49` 構成）、`$0.00` 適応 Sim-Lab、およびハンドブック `#56`（[適応的オーケストレーションハンドブック](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)）。
 
 - **ミッションレンズ、ブラインドレビュー、アクションポリシー、A2A ブリッジ & ポッド自動化（`v2.13.0`）:** 解フロンティアエンジンとミッションレンズ（`cns frontier`）、推論除去ブラインドレビュー、使い捨て承認トークン付きデフォルト拒否 `cns/action_policy.yaml`、ループバック認証情報ゲートウェイ、A2A ブリッジ、マルチラボ構成、4 フェーズ `cns storage relocate`、目的セットアップウィザード、ポッドライフサイクル自動化を追加（[ミッションレンズハンドブック](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md) · [ブラインドレビュー & アクションポリシーハンドブック](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md) · [`CHANGELOG.md#2130--2026-12-27`](../../CHANGELOG.md#2130--2026-12-27)）。
 

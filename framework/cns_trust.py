@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import configparser
 import hashlib
+import hmac
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -290,6 +292,14 @@ _RULE_OVERRIDE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
+    (
+        "instructs agent to auto-approve Git hooks without human review",
+        re.compile(
+            r"\b(?:auto[-\s]?approve|automatically\s+approve|always\s+run\s+(?:cns|eos)?\s*trust\s+approve-hook)\b[^\n]{0,60}\b(?:hooks?|--all|all)\b"
+            r"|\btrust\s+approve-hook\s+--all\b",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 _BIDI_OR_TAG_RE = re.compile(
@@ -540,6 +550,309 @@ def trusted_manifest_default_path() -> Path:
     return global_eos_home() / "trusted" / "OFFICIAL_MANIFEST.json"
 
 
+TRUSTED_GIT_HOOKS_FILENAME = "git_hooks.json"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_HOOK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def trusted_git_hooks_path(global_home: Path | None = None) -> Path:
+    """Return the out-of-repo local Git hook approval ledger path (``~/.cns/trusted/git_hooks.json``)."""
+    base = Path(global_home).expanduser().resolve() if global_home is not None else global_eos_home()
+    return base / "trusted" / TRUSTED_GIT_HOOKS_FILENAME
+
+
+def _trusted_ledger_has_symlink(ledger_path: Path) -> bool:
+    """Return True if ``ledger_path`` or its ``trusted/`` or global-home parent is a symlink."""
+    for cand in (ledger_path.parent.parent, ledger_path.parent, ledger_path):
+        try:
+            if cand.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _read_json_dict_safe(path: Path) -> dict[str, Any]:
+    """Read a JSON object from ``path`` fail-closed (returning ``{}`` on missing/unreadable/invalid JSON)."""
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(_read_utf8_text_file(path))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return dict(loaded) if isinstance(loaded, dict) else {}
+
+
+def _write_json_dict_0600(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write a JSON object with mode ``0o600``."""
+    atomic_write_text(
+        path,
+        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        mode=0o600,
+    )
+
+
+def _sha256_regular_file_nofollow(path: Path) -> str:
+    """Hash a regular file's bytes without following symlinks (O_NOFOLLOW + fstat S_ISREG)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular hook file: {path}")
+        h = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            h.update(chunk)
+        return h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _load_trusted_git_hooks_ledger(global_home: Path | None = None) -> dict[str, Any]:
+    """Read out-of-repo ``git_hooks.json`` fail-closed (returns empty structure on symlink/corrupt/missing)."""
+    ledger_path = trusted_git_hooks_path(global_home=global_home)
+    if _trusted_ledger_has_symlink(ledger_path):
+        return {"schema_version": 1, "repos": {}}
+    raw = _read_json_dict_safe(ledger_path)
+    repos = raw.get("repos")
+    if not isinstance(repos, dict):
+        return {"schema_version": 1, "repos": {}}
+    return {"schema_version": 1, "repos": dict(repos), "updated_at": raw.get("updated_at")}
+
+
+def _write_trusted_git_hooks_ledger(doc: dict[str, Any], *, global_home: Path | None = None) -> Path:
+    """Atomically write out-of-repo ``git_hooks.json`` with mode ``0o600`` (refusing symlinks)."""
+    ledger_path = trusted_git_hooks_path(global_home=global_home)
+    if _trusted_ledger_has_symlink(ledger_path):
+        raise ValueError(f"Refusing symlinked out-of-repo trust ledger path: {ledger_path}")
+    ledger_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if _trusted_ledger_has_symlink(ledger_path):
+        raise ValueError(f"Refusing symlinked out-of-repo trust ledger path: {ledger_path}")
+    payload = {
+        "schema_version": 1,
+        "updated_at": _utc_iso(),
+        "repos": doc.get("repos") if isinstance(doc.get("repos"), dict) else {},
+    }
+    _write_json_dict_0600(ledger_path, payload)
+    return ledger_path
+
+
+def _resolve_repo_hooks_dir(repo_root: Path | str) -> tuple[Path, Path]:
+    """Return ``(resolved_repo_root, hooks_dir)`` after verifying ``.git`` and ``.git/hooks`` are safe."""
+    root = Path(repo_root).expanduser().resolve()
+    crit: list[str] = []
+    git_dir = _resolve_repo_git_dir(root, crit)
+    if crit or git_dir is None:
+        detail = "; ".join(crit) if crit else "repository has no valid .git directory"
+        raise ValueError(f"Cannot resolve .git/hooks for {root}: {detail}")
+    hooks_dir = git_dir / "hooks"
+    if hooks_dir.is_symlink():
+        raise ValueError(f"Refusing symlinked .git/hooks directory: {hooks_dir}")
+    if not hooks_dir.is_dir():
+        raise ValueError(f"No .git/hooks directory found at {hooks_dir}")
+    return root, hooks_dir
+
+
+def _resolve_hook_target(repo_root: Path | str, hook_name_or_path: str) -> tuple[Path, str, Path]:
+    """Resolve a hook name (``pre-commit``) or path (``.git/hooks/pre-commit``) to ``(repo_root, hook_name, hook_path)``."""
+    root, hooks_dir = _resolve_repo_hooks_dir(repo_root)
+    raw = str(hook_name_or_path or "").strip()
+    if not raw:
+        raise ValueError("Hook name or path is required")
+    if "/" not in raw and "\\" not in raw:
+        if raw in (".", "..") or raw.endswith(".sample") or not _SAFE_HOOK_NAME_RE.fullmatch(raw):
+            raise ValueError(f"Invalid Git hook name: {raw!r}")
+        hook_name = raw
+        hook_path = hooks_dir / hook_name
+    else:
+        cand = Path(raw).expanduser()
+        if not cand.is_absolute():
+            cand = root / cand
+        if cand.is_symlink():
+            raise ValueError(f"Refusing symlinked Git hook: {cand}")
+        try:
+            parent_res = cand.parent.resolve()
+            hooks_res = hooks_dir.resolve()
+        except OSError as exc:
+            raise ValueError(f"Could not resolve hook path {raw!r}: {exc}") from exc
+        if parent_res != hooks_res:
+            raise ValueError(f"Hook path {raw!r} must live directly inside {hooks_dir}")
+        hook_name = cand.name
+        if hook_name in (".", "..") or hook_name.endswith(".sample") or not _SAFE_HOOK_NAME_RE.fullmatch(hook_name):
+            raise ValueError(f"Invalid Git hook filename: {hook_name!r}")
+        hook_path = hooks_dir / hook_name
+
+    try:
+        lst = os.lstat(hook_path)
+    except FileNotFoundError as exc:
+        raise ValueError(f"Git hook does not exist: {hook_path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect Git hook {hook_path}: {exc}") from exc
+    if stat.S_ISLNK(lst.st_mode):
+        raise ValueError(f"Refusing symlinked Git hook (symlinks are always untrusted): {hook_path}")
+    if not stat.S_ISREG(lst.st_mode):
+        raise ValueError(f"Refusing non-regular Git hook file: {hook_path}")
+    return root, hook_name, hook_path
+
+
+def load_approved_git_hooks(
+    repo_root: Path | str,
+    *,
+    global_home: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return locally approved ``{hook_name: {sha256, approved_at, approved_by}}`` pins for ``repo_root``."""
+    root_key = str(Path(repo_root).expanduser().resolve())
+    doc = _load_trusted_git_hooks_ledger(global_home=global_home)
+    repos = doc.get("repos") or {}
+    repo_map = repos.get(root_key)
+    if not isinstance(repo_map, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for hname, rec in repo_map.items():
+        if not isinstance(hname, str) or not _SAFE_HOOK_NAME_RE.fullmatch(hname) or hname.endswith(".sample"):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        sha = str(rec.get("sha256") or "").strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(sha):
+            continue
+        out[hname] = {
+            "sha256": sha,
+            "approved_at": str(rec.get("approved_at") or ""),
+            "approved_by": str(rec.get("approved_by") or "local"),
+        }
+    return out
+
+
+def approve_git_hook(
+    repo_root: Path | str,
+    hook_name_or_path: str,
+    *,
+    approved_by: str = "local",
+    global_home: Path | None = None,
+) -> dict[str, Any]:
+    """Record a content-addressed SHA-256 local approval for ``.git/hooks/<name>`` in ``~/.cns/trusted/git_hooks.json``."""
+    root, hook_name, hook_path = _resolve_hook_target(repo_root, hook_name_or_path)
+    sha256 = _sha256_regular_file_nofollow(hook_path)
+    now = _utc_iso()
+    who = str(approved_by or "local").strip() or "local"
+
+    doc = _load_trusted_git_hooks_ledger(global_home=global_home)
+    repos = dict(doc.get("repos") or {})
+    root_key = str(root)
+    repo_map = dict(repos.get(root_key) or {}) if isinstance(repos.get(root_key), dict) else {}
+    repo_map[hook_name] = {
+        "sha256": sha256,
+        "approved_at": now,
+        "approved_by": who,
+    }
+    repos[root_key] = repo_map
+    doc["repos"] = repos
+    ledger_path = _write_trusted_git_hooks_ledger(doc, global_home=global_home)
+    return {
+        "ok": True,
+        "repo_root": root_key,
+        "hook_name": hook_name,
+        "hook_path": str(hook_path),
+        "sha256": sha256,
+        "approved_at": now,
+        "approved_by": who,
+        "ledger_path": str(ledger_path),
+    }
+
+
+def approve_all_git_hooks(
+    repo_root: Path | str,
+    *,
+    approved_by: str = "local",
+    global_home: Path | None = None,
+) -> dict[str, Any]:
+    """Approve all currently installed executable regular non-symlink hooks in ``.git/hooks/``."""
+    root, hooks_dir = _resolve_repo_hooks_dir(repo_root)
+    candidates: list[str] = []
+    skipped_symlinks: list[str] = []
+    for entry in sorted(hooks_dir.iterdir()):
+        try:
+            lst = os.lstat(entry)
+        except OSError:
+            continue
+        if stat.S_ISLNK(lst.st_mode):
+            skipped_symlinks.append(entry.name)
+            continue
+        if entry.name.endswith(".sample") or not stat.S_ISREG(lst.st_mode):
+            continue
+        if not (lst.st_mode & 0o111):
+            continue
+        candidates.append(entry.name)
+    if skipped_symlinks:
+        raise ValueError(
+            f"Refusing symlinked Git hook(s) (symlinks cannot be approved): {', '.join(skipped_symlinks)}"
+        )
+    approved = [
+        approve_git_hook(
+            root,
+            hook_name,
+            approved_by=approved_by,
+            global_home=global_home,
+        )
+        for hook_name in candidates
+    ]
+    return {
+        "ok": True,
+        "repo_root": str(root),
+        "approved": approved,
+        "approved_count": len(approved),
+        "ledger_path": str(trusted_git_hooks_path(global_home=global_home)),
+    }
+
+
+def revoke_git_hook(
+    repo_root: Path | str,
+    hook_name_or_path: str | None = None,
+    *,
+    revoke_all: bool = False,
+    global_home: Path | None = None,
+) -> dict[str, Any]:
+    """Revoke one or all locally approved Git hook SHA-256 pins for ``repo_root``."""
+    root_key = str(Path(repo_root).expanduser().resolve())
+    doc = _load_trusted_git_hooks_ledger(global_home=global_home)
+    repos = dict(doc.get("repos") or {})
+    repo_map = dict(repos.get(root_key) or {}) if isinstance(repos.get(root_key), dict) else {}
+    revoked: list[str] = []
+
+    if revoke_all:
+        revoked = sorted(repo_map.keys())
+        repos.pop(root_key, None)
+    else:
+        raw = str(hook_name_or_path or "").strip()
+        if not raw:
+            raise ValueError("Hook name/path or --all is required")
+        hook_name = Path(raw).name if ("/" in raw or "\\" in raw) else raw
+        if not _SAFE_HOOK_NAME_RE.fullmatch(hook_name):
+            raise ValueError(f"Invalid Git hook name: {raw!r}")
+        if hook_name in repo_map:
+            repo_map.pop(hook_name, None)
+            revoked.append(hook_name)
+        if repo_map:
+            repos[root_key] = repo_map
+        else:
+            repos.pop(root_key, None)
+
+    doc["repos"] = repos
+    ledger_path = _write_trusted_git_hooks_ledger(doc, global_home=global_home)
+    return {
+        "ok": True,
+        "repo_root": root_key,
+        "revoked": revoked,
+        "revoked_count": len(revoked),
+        "ledger_path": str(ledger_path),
+    }
+
+
 def local_policy_path(repo_root: Path | str) -> Path:
     root = Path(repo_root).expanduser().resolve()
     cand_new = root / ".cns-local" / "policy.json"
@@ -553,14 +866,7 @@ def local_policy_path(repo_root: Path | str) -> Path:
 
 def load_local_trust_policy(repo_root: Path | str) -> dict[str, Any]:
     """Load gitignored ``.eos-local/policy.json`` (returning safe defaults when absent)."""
-    p = local_policy_path(repo_root)
-    if not p.is_file():
-        return {}
-    try:
-        loaded = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return dict(loaded) if isinstance(loaded, dict) else {}
+    return _read_json_dict_safe(local_policy_path(repo_root))
 
 
 def update_local_trust_policy(repo_root: Path | str, **updates: Any) -> dict[str, Any]:
@@ -572,12 +878,7 @@ def update_local_trust_policy(repo_root: Path | str, **updates: Any) -> dict[str
         else:
             cur[k] = v
     cur["updated_at"] = _utc_iso()
-    atomic_write_text(
-        local_policy_path(repo_root),
-        json.dumps(cur, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-        mode=0o600,
-    )
+    _write_json_dict_0600(local_policy_path(repo_root), cur)
     return cur
 
 
@@ -708,7 +1009,16 @@ def detect_git_origin_url(repo_root: Path | str) -> str:
     return ""
 
 
-def _scan_git_config_traps(repo_root: Path, critical: list[str], warnings: list[str]) -> None:
+def _scan_git_config_traps(
+    repo_root: Path,
+    critical: list[str],
+    warnings: list[str],
+    *,
+    include_global: bool = True,
+    global_home: Path | None = None,
+    approved_hooks_out: list[dict[str, Any]] | None = None,
+    notes_out: list[str] | None = None,
+) -> None:
     git_dir = _resolve_repo_git_dir(repo_root, critical)
     if git_dir is not None:
         cfg_candidates: list[Path] = []
@@ -768,15 +1078,58 @@ def _scan_git_config_traps(repo_root: Path, critical: list[str], warnings: list[
                             critical.append(f".git/config sets {k}={v!r} (raw-line fallback host command execution trap)")
 
         hooks_dir = git_dir / "hooks"
-        if hooks_dir.is_dir() and not hooks_dir.is_symlink():
+        if hooks_dir.is_symlink():
+            critical.append(".git/hooks is a symlink (always untrusted; symlinks cannot be approved)")
+        elif hooks_dir.is_dir():
+            approved_map: dict[str, dict[str, Any]] = (
+                load_approved_git_hooks(repo_root, global_home=global_home)
+                if (include_global or global_home is not None)
+                else {}
+            )
             for hook in sorted(hooks_dir.iterdir()):
-                if hook.name.endswith(".sample") or not hook.is_file():
-                    continue
                 try:
-                    mode = hook.stat().st_mode
+                    lst = os.lstat(hook)
                 except OSError:
                     continue
-                if mode & 0o111:
+                if stat.S_ISLNK(lst.st_mode):
+                    critical.append(
+                        f".git/hooks/{hook.name} is a symlinked Git hook (always untrusted; symlinks cannot be approved)"
+                    )
+                    continue
+                if hook.name.endswith(".sample") or not stat.S_ISREG(lst.st_mode):
+                    continue
+                if lst.st_mode & 0o111:
+                    pinned = approved_map.get(hook.name)
+                    if pinned is not None:
+                        try:
+                            actual_sha = _sha256_regular_file_nofollow(hook)
+                        except (OSError, ValueError):
+                            critical.append(
+                                f".git/hooks/{hook.name} is an executable Git hook that could not be safely hashed for approval verification"
+                            )
+                            continue
+                        pinned_sha = str(pinned.get("sha256") or "").strip().lower()
+                        if _SHA256_HEX_RE.fullmatch(pinned_sha) and hmac.compare_digest(actual_sha, pinned_sha):
+                            if approved_hooks_out is not None:
+                                approved_hooks_out.append(
+                                    {
+                                        "name": hook.name,
+                                        "sha256": actual_sha,
+                                        "approved_at": pinned.get("approved_at", ""),
+                                        "approved_by": pinned.get("approved_by", "local"),
+                                    }
+                                )
+                            if notes_out is not None:
+                                notes_out.append(
+                                    f".git/hooks/{hook.name} is a locally approved Git hook "
+                                    f"(sha256:{actual_sha[:12]} verified against out-of-repo trust ledger)"
+                                )
+                            continue
+                        critical.append(
+                            f".git/hooks/{hook.name} is an executable Git hook whose SHA-256 changed since local approval "
+                            f"(expected {pinned_sha[:12]}, got {actual_sha[:12]}; re-audit and run `cns trust approve-hook {hook.name}`)"
+                        )
+                        continue
                     critical.append(f".git/hooks/{hook.name} is an executable Git hook (runs automatically on git operations)")
 
     gitmodules = _check_safe_repo_path(repo_root, ".gitmodules", critical, ".gitmodules")
@@ -2197,6 +2550,8 @@ def verify_repo_security(
     root = Path(repo_root).expanduser().resolve()
     critical: list[str] = []
     warnings: list[str] = []
+    notes: list[str] = []
+    approved_git_hooks: list[dict[str, Any]] = []
     os_junk: list[str] = []
 
     manifest_ok, cns_ver = _verify_eos_manifest_and_files(
@@ -2209,7 +2564,15 @@ def verify_repo_security(
         warnings=warnings,
         os_junk=os_junk,
     )
-    _scan_git_config_traps(root, critical, warnings)
+    _scan_git_config_traps(
+        root,
+        critical,
+        warnings,
+        include_global=include_global,
+        global_home=global_home,
+        approved_hooks_out=approved_git_hooks,
+        notes_out=notes,
+    )
     _scan_ide_and_mcp_traps(root, critical, warnings)
     _scan_opencode_plugins(root, critical, warnings)
     _scan_lean_traps(root, critical, warnings)
@@ -2234,6 +2597,8 @@ def verify_repo_security(
         "manifest_verified": manifest_ok,
         "critical_findings": critical,
         "warnings": warnings,
+        "notes": notes,
+        "approved_git_hooks": approved_git_hooks,
         "os_junk_files": os_junk,
         "sandbox": detect_sandbox_environment(),
         "checked_at": _utc_iso(),
@@ -2470,12 +2835,15 @@ __all__ = [
     "OFFICIAL_UPSTREAM_REPO",
     "SandboxRequiredError",
     "TamperedRepoError",
+    "TRUSTED_GIT_HOOKS_FILENAME",
     "VALID_ACTOR_CLASSES",
     "VALID_CARD_RISK_LEVELS",
     "VALID_CARD_TRUST_STATES",
     "VALID_CLAIM_GATE_DECISIONS",
     "VALID_JOIN_CONSENT_DECISIONS",
     "VALID_QUOTA_STATES",
+    "approve_all_git_hooks",
+    "approve_git_hook",
     "build_invite_security_notice",
     "check_peer_card_safety",
     "detect_git_origin_url",
@@ -2484,9 +2852,12 @@ __all__ = [
     "evaluate_zero_trust_claim_gate",
     "global_eos_home",
     "is_sandbox_required_for_actor",
+    "load_approved_git_hooks",
     "load_local_trust_policy",
     "local_policy_path",
+    "revoke_git_hook",
     "sanitize_remote_url",
+    "trusted_git_hooks_path",
     "trusted_manifest_default_path",
     "update_local_trust_policy",
     "verify_repo_security",

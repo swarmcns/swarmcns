@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: dbd8c3823433b2528900fc5bc92ad37df68859a8cfe1d0f1ceeace3e6a33b58c -->
+<!-- cns-i18n-source-sha256: 25f320dda94ffdf2afe18eab30410e2cd8655c23b85a4fcfe3503e3d058844bb -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -213,13 +213,14 @@ cns ui
 
 ---
 
-## `v2.14.0` 새로운 기능
+## `v2.14.1` 새로운 기능
 
-- **적응형 인텔리전스 및 1-명령 MCP 설정(`v2.14.0`):** 모델 독립형 `effort` 제어와 자동 출력 여유 공간 하한이 최신 추론 모델의 응답 잘림을 방지하고, 컴팩트 `7`개 도구 `primitives` 프로필이 불필요한 절차를 줄이며, `cns mcp setup`이 설치된 AI IDE를 드라이런 1회 명령으로 연결하고, `cns ship-check`가 릴리스 전 규칙 비대화를 잡아냅니다([적응형 오케스트레이션 핸드북](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
-- **자가 최적화 오케스트레이션 및 안전한 에픽 분할(`v2.14.0`):** 폐쇄 루프 우선순위 점수, 정체 시에만 절차를 높이는 경험적 의식 보정, 안티-게이밍 밴딧, Impossibility Dossier가 자율 스웜을 집중시키고, `cns epic split`, Tier `0/1/2` 자동 스케일링 및 Split-Before-Surge가 대형 백로그의 충돌을 방지합니다([적응형 오케스트레이션 핸드북](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
-- **클라우드 포드 자동 복구 및 암호화 레플리카 동기화(`v2.14.0`):** 좀비 에포크 펜싱 기반 연속 체크포인트(`cns pod recover`)가 장기 스웜을 클라우드 퇴출로부터 보호하고, 암호화 S3/R2 레플리카 동기화(`cns replica`)가 상태를 외부 백업하며, 제로-백-엣지 Cortex 쿼리와 사전 이분탐색 계약 퇴출이 CI 낭비를 줄입니다. **`112`개 Lean 4 모듈**(`977` 공개 정리), **`22`개 TLA+ 모델**(`49/49` 구성), **`56`개 핸드북**, **`$0.00` 적응형 Sim-Lab**으로 모든 경계를 검증합니다([적응형 오케스트레이션 핸드북](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
+- **저장소 외부 SHA-256 로컬 Git 훅 신뢰 핀(`v2.14.1`):** 정당한 로컬 `.git/hooks/*` 스크립트를 `cns trust approve-hook` / `revoke-hook`(`0o600` `~/.cns/trusted/git_hooks.json`)으로 SHA-256 고정해 `verify-repo`와 신뢰 플러그인이 정상 동작하도록 하며, 미승인·1바이트 변조·심볼릭 링크 훅은 계속 fail-closed로 차단합니다([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
+- **최상위 선언형 플러그인 관리자 탭 및 카나리 강화(`v2.14.1`):** 신뢰 대시보드 플러그인이 유연한 컬럼·배너·블로커 스키마로 최상위 관리자 탭을 배치할 수 있으며, 주간 Upstream Drift Canary와 크로스 플랫폼 CI 안정성도 강화되었습니다([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
 
 ### 최근 릴리스
+
+- **적응형 인텔리전스, 자가 최적화 오케스트레이션, 클라우드 포드 자동 복구 및 암호화 레플리카 동기화(`v2.14.0`):** 모델 독립형 `effort` 제어, `7`개 도구 `primitives` 프로필, `cns mcp setup`, `cns ship-check`, `cns epic split`, `cns pod recover`, `cns replica`, 제로-백-엣지 Cortex, `STALE_CONTRACT` 사전 퇴출, `112`개 Lean 4 모듈(`977` 공개 정리), `22`개 TLA+ 모델(`49/49` 구성), `$0.00` 적응형 Sim-Lab 및 핸드북 `#56`([적응형 오케스트레이션 핸드북](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
 
 - **미션 렌즈, 블라인드 리뷰, 액션 정책, A2A 브리지 및 포드 자동화(`v2.13.0`):** 해 프런티어 엔진 및 미션 렌즈(`cns frontier`), 추론 제거 블라인드 리뷰, 일회용 승인 토큰을 포함한 기본 거부 `cns/action_policy.yaml`, 루프백 자격 증명 게이트웨이, 루프백 A2A 브리지, 멀티 랩 구성, 4단계 `cns storage relocate`, 목적 설정 마법사 및 포드 라이프사이클 자동화를 추가했습니다([미션 렌즈 핸드북](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md) · [블라인드 리뷰 및 액션 정책 핸드북](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md) · [`CHANGELOG.md#2130--2026-12-27`](../../CHANGELOG.md#2130--2026-12-27)).
 

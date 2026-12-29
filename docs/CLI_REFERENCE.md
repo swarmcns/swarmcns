@@ -459,8 +459,11 @@ python3 cns/epic.py audit-public --strict --allow-truncated-history
 # Verify any external repo from your read-only Global Trusted CLI BEFORE opening it in an AI IDE
 ~/.cns/bin/cns verify-repo --strict --repo /path/to/external-repo
 
-# Inspect trust policy, device hardware profile, live Terminal Control Room, FinOps leaderboard & ingestion, and Docker sandbox
+# Inspect trust policy, pin legitimate local .git/hooks/* by SHA-256, device hardware profile, live Terminal Control Room, FinOps leaderboard & ingestion, and Docker sandbox
 ~/.cns/bin/cns trust status --repo /path/to/external-repo
+~/.cns/bin/cns trust approve-hook pre-commit --repo /path/to/your-repo
+~/.cns/bin/cns trust approve-hook --all --repo /path/to/your-repo
+~/.cns/bin/cns trust revoke-hook pre-commit --repo /path/to/your-repo
 ~/.cns/bin/cns device detect
 python3 cns/epic.py top --once --json
 python3 cns/epic.py top --portfolio --once --plain

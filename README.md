@@ -27,7 +27,7 @@ Say *"card this in your CNS"* in any AI agent — **SwarmCNS™ (`CNS`)** (`pip 
 
 ## Live Dashboard & Visual Tour
 
-Launch the local, zero-CDN Dashboard (`cns ui` or `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` for the bundled **Demo Project**) — featuring **`v2.14.0` Adaptive Orchestration & Pod Recovery**, **Mission Lenses**, the **Hebbian Memory Graph**, **Pending Action Approvals**, and the **Live Progress Map** (**Subway**, **Grid**, and **Gantt** views) alongside **Repository Purpose**, **Scaling & Pods**, and **A2A / Composition** controls across **14 languages** (including Arabic & Hebrew RTL):
+Launch the local, zero-CDN Dashboard (`cns ui` or `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` for the bundled **Demo Project**) — featuring **`v2.14.1` Trusted Local Git Hook Pins & Declarative Plugin Admin Tabs**, **`v2.14.0` Adaptive Orchestration & Pod Recovery**, **Mission Lenses**, the **Hebbian Memory Graph**, **Pending Action Approvals**, and the **Live Progress Map** (**Subway**, **Grid**, and **Gantt** views) alongside **Repository Purpose**, **Scaling & Pods**, and **A2A / Composition** controls across **14 languages** (including Arabic & Hebrew RTL):
 
 ![SwarmCNS Live Dashboard Overview](docs/images/dashboard-overview.png)
 
@@ -211,13 +211,14 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ---
 
-## What's New in `v2.14.0`
+## What's New in `v2.14.1`
 
-- **Adaptive Intelligence & 1-Command MCP Setup (`v2.14.0`):** Model-agnostic `effort` controls and automatic response-headroom floors keep new reasoning models from truncating output, the compact `7`-tool `primitives` MCP profile removes needless ceremony, `cns mcp setup` wires installed AI IDEs in one dry-run-first command, and `cns ship-check` catches instruction bloat before release ([Adaptive Orchestration Handbook](docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](CHANGELOG.md#2140--2026-12-28)).
-- **Self-Optimizing Orchestration & Safe Epic Splitting (`v2.14.0`):** Closed-loop priority scoring, empirical ceremony calibration that starts light and adds scaffolding only when work stalls, anti-gaming bandits, and the Impossibility Dossier keep autonomous swarms focused — while `cns epic split`, Tier `0/1/2` auto-scaling, and Split-Before-Surge prevent oversized backlogs from colliding ([Adaptive Orchestration Handbook](docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](CHANGELOG.md#2140--2026-12-28)).
-- **Cloud Pod Auto-Recovery & Encrypted Replica Sync (`v2.14.0`):** Continuous pod checkpointing with zombie-epoch fencing (`cns pod recover`) protects long-running swarms from cloud evictions, encrypted S3/R2 replica sync (`cns replica`) backs up state off-host, Zero-Back-Edge Cortex queries and pre-bisect contract eviction eliminate wasted CI cycles, and **`112` Lean 4 modules** (`977` public theorems), **`22` TLA+ models** (`49/49` configs), **`56` handbooks**, and the **`$0.00` adaptive Sim-Lab** verify every boundary ([Adaptive Orchestration Handbook](docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](CHANGELOG.md#2140--2026-12-28)).
+- **Out-of-Repo Local Git Hook Trust Pins (`v2.14.1`):** Legitimate local `.git/hooks/*` scripts can now be pinned by SHA-256 outside the repo via `cns trust approve-hook` / `revoke-hook` (`0o600` `~/.cns/trusted/git_hooks.json`) so `verify-repo` and trusted plugins keep working without weakening zero-trust protection — unapproved, tampered (even 1 byte), and symlinked hooks still fail closed ([`CHANGELOG.md#2141--2026-12-28`](CHANGELOG.md#2141--2026-12-28)).
+- **Top-Level Declarative Plugin Admin Tabs & Canary Hardening (`v2.14.1`):** Trusted Dashboard plugins can now place declarative admin tabs at the top level with flexible banner, column, and blocker schemas, and the weekly Upstream Drift Canary plus cross-platform CI suites are hardened against transient feed and runner jitter ([`CHANGELOG.md#2141--2026-12-28`](CHANGELOG.md#2141--2026-12-28)).
 
 ### Recent Releases
+
+- **Adaptive Intelligence, Self-Optimizing Orchestration, Pod Auto-Recovery & Encrypted Replica Sync (`v2.14.0`):** Added model-agnostic `effort` & `65,536` headroom floors, compact `7`-tool `primitives` MCP profile, 1-command `cns mcp setup`, `cns ship-check`, safe `cns epic split`, continuous cloud pod checkpointing (`cns pod recover`), encrypted S3/R2 replica sync (`cns replica`), Zero-Back-Edge Cortex queries, pre-bisect `STALE_CONTRACT` eviction, closed-loop `S(c)` priority & `C0..C2` ceremony calibration, Impossibility Dossier, `112` Lean 4 modules (`977` public theorems), `22` TLA+ models (`49/49` configs), `$0.00` adaptive Sim-Lab, and Handbook `#56` ([Adaptive Orchestration Handbook](docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](CHANGELOG.md#2140--2026-12-28)).
 
 - **Mission Lenses, Blind Review, Action Policy, A2A Bridge & Pod Automation (`v2.13.0`):** Added the Solution Frontier Engine and Mission Lenses (`cns frontier`), reasoning-stripped blind review, default-deny `cns/action_policy.yaml` with single-use approval tokens, loopback credential gateway, loopback A2A bridge, cross-lab model composition, 4-phase `cns storage relocate`, Purpose Setup Wizard, and pod lifecycle automation ([Mission Lenses Handbook](docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md) · [Blind Review & Action Policy Handbook](docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md) · [`CHANGELOG.md#2130--2026-12-27`](CHANGELOG.md#2130--2026-12-27)).
 
@@ -276,7 +277,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.14.0`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.14.1`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.

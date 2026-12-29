@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.14.1 — 2026-12-28
+
+### Added
+- **Out-of-Repo SHA-256 Local Git Hook Trust Pins (`framework/cns_trust.py`, `framework/epic.py`):**
+  - Added explicit out-of-repo content-addressed approval for legitimate executable local `.git/hooks/*` scripts via `cns trust approve-hook <name_or_path>` (plus `--all` and `cns trust revoke-hook <name_or_path|--all>`), stored atomically with `0o600` permissions in `~/.cns/trusted/git_hooks.json` and surfaced in `cns trust status`.
+  - `verify_repo_security()` and `cns_extensions.py` now downgrade matching non-symlink approved hooks from `critical` to an informational verified note so local repo owners and trusted `swarmcns.plugins` extensions are not locked out when legitimate local hooks (such as `pre-commit`, `commit-msg`, or `pre-push`) are installed — while preserving fail-closed `critical` findings for unapproved hooks, any 1-byte post-approval modification, symlinked hooks or `.git/hooks/` directories, and symlinked trust ledgers.
+  - Extended the instruction-poisoning scanner in `cns_trust.py` to flag instructions attempting to auto-approve Git hooks without human review.
+- **Declarative Top-Level Admin Tab Placement for Trusted Plugins (`framework/cns_extensions.py`, `framework/cns_site.py`, `framework/site_assets/app.js`):**
+  - Enabled trusted `swarmcns.plugins` extensions to declare top-level admin tabs in the Dashboard with flexible column, banner, and blocker schemas.
+
+### Fixed
+- **Upstream Drift Canary & Cross-Platform CI Stability (`cns/upstream_watch.yaml`, `framework/cns_upstream.py`, `.github/workflows/upstream-canary.yml`, `examples/ci/upstream-canary.yml`):**
+  - Switched the `openai-codex` watch to the compact `npm_registry` stable endpoint (`https://registry.npmjs.org/@openai/codex/latest`), updated `acp-spec` to `version_scheme: semver`, added component-prefixed tag parsing (`rust-v*`, `schema-v*`), and prevented false `up_to_date` comparisons across mismatched version schemes.
+  - Updated the weekly upstream canary workflow to emit `::warning::` annotations for partial transient feed errors when `FAIL_ON_DRIFT=false` while still failing loudly on total outages, invalid JSON, or `FAIL_ON_DRIFT=true`.
+  - Added CI-aware timing headroom for `cns_sim_scale.py`, `examples/advanced-test-lab/scale_sim.py`, and `tests/test_v1101_perf_and_hook_fixes.py` to eliminate shared-runner contention flakes while preserving strict local limits.
+
 ## 2.14.0 — 2026-12-28
 
 ### Added

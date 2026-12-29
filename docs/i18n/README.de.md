@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: dbd8c3823433b2528900fc5bc92ad37df68859a8cfe1d0f1ceeace3e6a33b58c -->
+<!-- cns-i18n-source-sha256: 25f320dda94ffdf2afe18eab30410e2cd8655c23b85a4fcfe3503e3d058844bb -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Das zentrale Nervensystem für KI-Coding-Agenten](../../docs/images/swarmcns-cover.png)
 
@@ -213,13 +213,14 @@ Oder füge den **[Einstiegs-Prompt](../../instructions/GET_STARTED_PROMPT.md)** 
 
 ---
 
-## Was ist neu in `v2.14.0`
+## Was ist neu in `v2.14.1`
 
-- **Adaptive Intelligenz & 1-Befehl-MCP-Setup (`v2.14.0`):** Modellagnostische `effort`-Steuerung und automatische Output-Headroom-Untergrenzen verhindern abgeschnittene Antworten neuer Reasoning-Modelle, das kompakte `7`-Tool-Profil `primitives` reduziert unnötige Zeremonie, `cns mcp setup` richtet installierte KI-IDEs in einem Dry-Run-Befehl ein und `cns ship-check` erkennt aufgeblähte Regeln vor dem Release ([Handbuch für adaptive Orchestrierung](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
-- **Selbstoptimierende Orchestrierung & sicheres Epic-Splitting (`v2.14.0`):** Closed-Loop-Priorisierung, empirische Zeremonie-Kalibrierung (startet leichtgewichtig und verstärkt Struktur nur bei Blockaden), Anti-Gaming-Banditen und das Impossibility Dossier halten autonome Swarms fokussiert — während `cns epic split`, Tier-`0/1/2`-Auto-Skalierung und Split-Before-Surge Kollisionen bei übergroßen Backlogs verhindern ([Handbuch für adaptive Orchestrierung](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
-- **Cloud-Pod-Wiederherstellung & verschlüsselte Replikat-Synchronisation (`v2.14.0`):** Kontinuierliches Pod-Checkpointing mit Zombie-Epoch-Fencing (`cns pod recover`) schützt langlaufende Swarms vor Cloud-Evictions, verschlüsselte S3/R2-Replikat-Synchronisation (`cns replica`) sichert den Zustand extern, Zero-Back-Edge-Cortex-Abfragen und Pre-Bisect-Vertragsausschlüsse sparen CI-Zyklen, und **`112` Lean-4-Module** (`977` öffentliche Theoreme), **`22` TLA+-Modelle** (`49/49` Configs), **`56` Handbücher** sowie das **`$0.00` adaptive Sim-Lab** verifizieren jede Grenze ([Handbuch für adaptive Orchestrierung](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
+- **Repository-externe SHA-256-Freigaben für lokale Git-Hooks (`v2.14.1`):** Legitime lokale `.git/hooks/*`-Skripte lassen sich nun über `cns trust approve-hook` / `revoke-hook` (`0o600` `~/.cns/trusted/git_hooks.json`) per SHA-256 anpinnen, sodass `verify-repo` und vertrauenswürdige Plugins aktiv bleiben, während nicht freigegebene, manipulierte oder verlinkte Hooks weiterhin fail-closed blockiert werden ([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
+- **Deklarative Top-Level-Admin-Tabs für Plugins & Canary-Härtung (`v2.14.1`):** Vertrauenswürdige Dashboard-Plugins können nun deklarative Admin-Tabs auf oberster Ebene mit flexiblen Spalten-, Banner- und Blocker-Schemas registrieren; zudem wurden der Upstream-Drift-Canary und plattformübergreifende CI-Läufe gehärtet ([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
 
 ### Jüngste Releases
+
+- **Adaptive Intelligenz, selbstoptimierende Orchestrierung, Pod-Wiederherstellung & verschlüsselte Replikate (`v2.14.0`):** Modellagnostische `effort`-Steuerung, kompaktes `7`-Tool-`primitives`-Profil, `cns mcp setup`, `cns ship-check`, `cns epic split`, `cns pod recover`, `cns replica`, Zero-Back-Edge-Cortex, `STALE_CONTRACT`-Ausschluss, `112` Lean-4-Module (`977` öffentliche Theoreme), `22` TLA+-Modelle (`49/49` Configs), `$0.00` adaptives Sim-Lab und Handbuch `#56` ([Handbuch für adaptive Orchestrierung](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)).
 
 - **Missions-Linsen, Blinde Reviews, Aktionsrichtlinie, A2A-Bridge & Pod-Automatisierung (`v2.13.0`):** Ergänzt die Solution Frontier Engine und Missions-Linsen (`cns frontier`), um Begründungen bereinigte Blind-Reviews, Default-Deny-`cns/action_policy.yaml` mit Einmal-Genehmigungstokens, Loopback-Zugangsdaten-Gateway, Loopback-A2A-Bridge, laborübergreifende Modellkomposition, 4-Phasen-`cns storage relocate`, Zweck-Assistenten und Pod-Lebenszyklusautomatisierung ([Missions-Linsen-Handbuch](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md) · [Blind-Review- & Aktionsrichtlinien-Handbuch](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md) · [`CHANGELOG.md#2130--2026-12-27`](../../CHANGELOG.md#2130--2026-12-27)).
 

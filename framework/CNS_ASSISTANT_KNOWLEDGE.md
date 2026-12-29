@@ -1,6 +1,6 @@
 # SwarmCNS™ Assistant Knowledge Base
 
-- **SwarmCNS Version:** `2.14.0`
+- **SwarmCNS Version:** `2.14.1`
 - **License:** Fair Source (`FSL-1.1-Apache-2.0`) Core + `Apache-2.0` Edge (`actions/cns-proof-check/`, `actions/cns-hub-report/`, `plugins/`, skills, `examples/ci/`); plain-English guide in `docs/LICENSING.md`; commercial/OEM licenses & enterprise support via `support@swarmcns.ai`; historical releases `<= v1.10.x` (`novaspivack/eos`) remain `AGPL-3.0-only`
 - **Maintainer Rule:** Whenever any SwarmCNS feature, CLI command, Dashboard control, or coordination safeguard is added or changed, update this file and keep `SwarmCNS Version` synchronized with `framework/cns_version.py` and `CHANGELOG.md`.
 
@@ -23,7 +23,7 @@
   - `_eos/AUTOMATIONS.md` (optional) — session-bound recurring schedules, Executive Chain Watchers, and cron/timer IDs.
 - **Local Sovereignty & Policy (gitignored `.eos-local/`, mode `0600`):**
   - `.eos-local/policy.json` (or `~/.eos/local_policy.json`) — local allowlist for custom `board.transport` / validate / render plugins and `ignore_remote_pause`.
-  - `.eos-local/approvals.json` — canonical SHA-256 execution approvals for peer-authored cards (`epic.py trust approve`).
+  - `.eos-local/approvals.json` & `~/.cns/trusted/git_hooks.json` (`0o600`) — canonical SHA-256 execution approvals for peer-authored cards (`cns trust approve`) and out-of-repo SHA-256 local Git hook pins (`cns trust approve-hook <name_or_path|--all>`, `cns trust revoke-hook`, surfaced in `cns trust status`; unapproved, 1-byte tampered, or symlinked `.git/hooks/*` still fail closed as `critical`).
   - `.eos-local/owner_inbox.md` — local human directives in `multi_user` mode (merged via `load_effective_owner_inbox()`).
   - `.eos-local/identity.json` — local user identity (`uid`, `handle`, `display_name`, `role`).
   - `~/.eos/device_profile.json` & `.eos-local/device_profile.json` — auto-detected local hardware capacity (`epic.py device detect | show`) plus optional user-editable offered-capacity caps (CPU cores, RAM GB, free disk GB, `max_tier`, Allow GPU, Allow Docker) and SETI@home contribution quotas (`max_concurrent_agents`, `max_subagents_per_card`, `max_cards_per_day`, `max_daily_tokens`, `max_daily_cost_usd`, plus per-card ceilings `max_tokens_per_card`, `max_cost_usd_per_card`, `max_wall_minutes_per_card`) configurable in the Dashboard **Identity & Team Governance** modal (`POST /api/board/device`).

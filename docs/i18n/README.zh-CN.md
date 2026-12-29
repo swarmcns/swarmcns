@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: dbd8c3823433b2528900fc5bc92ad37df68859a8cfe1d0f1ceeace3e6a33b58c -->
+<!-- cns-i18n-source-sha256: 25f320dda94ffdf2afe18eab30410e2cd8655c23b85a4fcfe3503e3d058844bb -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -213,13 +213,14 @@ cns ui
 
 ---
 
-## `v2.14.0` 更新亮点
+## `v2.14.1` 更新亮点
 
-- **自适应智能与 1 命令 MCP 配置（`v2.14.0`）：** 与模型无关的 `effort` 控制与自动输出余量下限可防止新推理模型截断响应，精简的 `7` 工具 `primitives` 配置减少不必要流程，`cns mcp setup` 可用一条默认 dry-run 命令自动接入已安装的 AI IDE，`cns ship-check` 可在发布前发现规则膨胀（[自适应编排手册](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)）。
-- **自我优化编排与安全 Epic 拆分（`v2.14.0`）：** 闭环优先级评分、仅在停滞时升级结构的经验式流程校准、反作弊强盗算法与不可能性档案（Impossibility Dossier）让自主蜂群保持聚焦；同时 `cns epic split`、Tier `0/1/2` 自动扩缩容与 Split-Before-Surge 避免大型积压冲突（[自适应编排手册](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)）。
-- **云端 Pod 自动恢复与加密副本同步（`v2.14.0`）：** 带僵尸纪元隔离的连续 Pod 检查点（`cns pod recover`）保护长周期蜂群免受云端驱逐，加密 S3/R2 副本同步（`cns replica`）实现异地备份，零回边 Cortex 查询与二分前契约驱逐消除无效 CI 循环，**`112` 个 Lean 4 模块**（`977` 条公开定理）、**`22` 个 TLA+ 模型**（`49/49` 配置）、**`56` 篇手册**与 **`$0.00` 自适应 Sim-Lab** 验证每一道边界（[自适应编排手册](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)）。
+- **仓库外本地 Git Hook SHA-256 信任固定（`v2.14.1`）：** 现可通过 `cns trust approve-hook` / `revoke-hook`（`0o600` `~/.cns/trusted/git_hooks.json`）按 SHA-256 固定合法的本地 `.git/hooks/*` 脚本，使 `verify-repo` 与可信插件正常协作，同时对未批准、任意 1 字节篡改或符号链接 Hook 保持默认 fail-closed 拦截（[`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)）。
+- **可信插件顶层声明式管理标签页与 Canary 加固（`v2.14.1`）：** 可信仪表盘插件支持在顶层注册声明式管理标签页（兼容灵活的列、横幅与阻塞项结构），并同步加固了上游漂移 Canary 与跨平台 CI 稳定性（[`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)）。
 
 ### 近期发布
+
+- **自适应智能、自我优化编排、云端 Pod 自动恢复与加密副本同步（`v2.14.0`）：** 与模型无关的 `effort` 控制、`7` 工具 `primitives` 配置、`cns mcp setup`、`cns ship-check`、`cns epic split`、`cns pod recover`、`cns replica`、零回边 Cortex、`STALE_CONTRACT` 契约驱逐、`112` 个 Lean 4 模块（`977` 条公开定理）、`22` 个 TLA+ 模型（`49/49` 配置）、`$0.00` 自适应 Sim-Lab 与第 `#56` 篇手册（[自适应编排手册](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)）。
 
 - **任务透镜、盲审、动作策略、A2A 桥接与 Pod 自动化（`v2.13.0`）：** 新增解前沿引擎与任务透镜（`cns frontier`）、剥离推理的盲审、带一次性审批令牌的默认拒绝 `cns/action_policy.yaml`、回环凭据网关、回环 A2A 桥接、跨实验室模型组合、四阶段 `cns storage relocate`、用途向导与 Pod 生命周期自动化（[任务透镜手册](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md) · [盲审与动作策略手册](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md) · [`CHANGELOG.md#2130--2026-12-27`](../../CHANGELOG.md#2130--2026-12-27)）。
 
