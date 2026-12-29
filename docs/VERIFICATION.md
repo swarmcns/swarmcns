@@ -77,6 +77,16 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.14.4 verification (Configurable Epic Size Warning Thresholds — 500/400 Default)
+
+Verified 2026-12-29 on macOS (`Python 3.9–3.13`, `Node.js v24.12.0`):
+
+- **Automated Tests & Invariants:** `tests/test_v2144_configurable_epic_size_limits.py`, `tests/test_epic_os.py`, `tests/test_cns_assistant.py`, `tests/test_readme_and_quickstart.py`, `tests/test_v290_surfaces.py`, `tests/test_dashboard_v232_ui.py`, and `tests/test_stranger_cli_e2e.py`: **114 passed, 1 skipped, 0 failed**. `scripts/check_cns_invariants.py`, `scripts/export_cns_tables_to_lean.py --check`, `epic.py check-rules --strict`, `check-privacy --strict`, `stale --strict`, `gc --shipped --dry-run --strict`, `doctor --no-global --strict` (`0` errors, `0` warnings), and `validate --strict --epic examples/EPIC_001_DEM`: **ALL PASS**.
+- **Gate 5B Live CLI & Upgrade Smoke Test:** `scripts/install.py --destination <disposable_showcase_demo> --upgrade --force` exited `0` in `2.71s`; live `framework/epic.py validate` verified `epic.size_warn_cards: 1` emits the actionable warning (`cns epic split` / `epic.size_warn_cards`) and `epic.size_warn_cards: 0` cleanly disables it (no Dashboard UI/JS/CSS changes since `v2.14.3` verified `0`/`0` in real browser).
+- **Untested limits:** Real-network GitHub Actions CI matrix, PyPI OIDC publish, Official MCP Registry publish, Discussion `#8` update, Atom feed broadcast (`updates.swarmcns.ai/feed.atom`), and `swarmcns/herdr-swarmcns` mirror sync execute during Gate 6.
+
+---
+
 ## v2.14.3 verification (Board Explain-This Click Hotfix & Built-In $0 Explanation Polish)
 
 Verified 2026-12-28 on macOS (`Python 3.9–3.13`, `Node.js v24.12.0`):

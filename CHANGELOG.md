@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.14.4 — 2026-12-29
+
+### Added
+- **Configurable Epic Size Warning Thresholds (`framework/cns_config.py`, `framework/epic.py`):**
+  - Added `load_epic_size_config()` and `resolve_epic_size_thresholds()` so soft epic size warning thresholds can be customized via `epic.size_warn_cards` and `epic.size_warn_decisions` in `cns/cns_repo_config.yaml` (or a `validation:` fallback block; `1..1,000,000`, or `0` to disable the warning).
+  - Preserves the ergonomic **`500`-card / `400`-decision default** across all storage tiers and standing streams when unconfigured, while maintaining full backwards compatibility with `SIZE_WARN_CARDS` / `SIZE_WARN_DECISIONS`.
+  - Updated size warning text to point directly to `cns epic split`, archiving done cards, and `epic.size_warn_cards` / `epic.size_warn_decisions` configuration.
+
 ## 2.14.3 — 2026-12-28
 
 ### Fixed

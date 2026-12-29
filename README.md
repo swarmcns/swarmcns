@@ -27,7 +27,7 @@ Say *"card this in your CNS"* in any AI agent — **SwarmCNS™ (`CNS`)** (`pip 
 
 ## Live Dashboard & Visual Tour
 
-Launch the local, zero-CDN Dashboard (`cns ui` or `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` for the bundled **Demo Project**) — featuring **`v2.14.3` Human-Readable Exception Triage, Chat Explain-This & Pop-Out Hardening**, **`v2.14.1` Trusted Local Git Hook Pins**, **`v2.14.0` Adaptive Orchestration & Pod Recovery**, **Mission Lenses**, the **Hebbian Memory Graph**, **Pending Action Approvals**, and the **Live Progress Map** (**Subway**, **Grid**, and **Gantt** views) alongside **Repository Purpose**, **Scaling & Pods**, and **A2A / Composition** controls across **14 languages** (including Arabic & Hebrew RTL):
+Launch the local, zero-CDN Dashboard (`cns ui` or `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` for the bundled **Demo Project**) — featuring **`v2.14.4` Configurable Epic Size Warnings**, **`v2.14.3` Human-Readable Exception Triage, Chat Explain-This & Pop-Out Hardening**, **`v2.14.1` Trusted Local Git Hook Pins**, **`v2.14.0` Adaptive Orchestration & Pod Recovery**, **Mission Lenses**, the **Hebbian Memory Graph**, **Pending Action Approvals**, and the **Live Progress Map** (**Subway**, **Grid**, and **Gantt** views) alongside **Repository Purpose**, **Scaling & Pods**, and **A2A / Composition** controls across **14 languages** (including Arabic & Hebrew RTL):
 
 ![SwarmCNS Live Dashboard Overview](docs/images/dashboard-overview.png)
 
@@ -211,10 +211,10 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ---
 
-## What's New in `v2.14.3`
+## What's New in `v2.14.4`
 
-- **Working `💬 Explain This` Across Triage & Board + Smarter `$0` Explanations (`v2.14.3`):** Fixes the Board **💬 Explain This** click handler via global delegation across active, Direct-to-You, archived, and search messages, and upgrades built-in `$0` explanations for quarantined Inbox drops and resolved edit conflicts without noisy archived-chat footers ([`CHANGELOG.md#2143--2026-12-28`](CHANGELOG.md#2143--2026-12-28)).
-- **Human-Readable Exception Triage, Pop-Out Hardening & Skeptic UX (`v2.14.2`–`v2.14.3`):** Replaces raw priority-flood dumps with plain-English summaries, completed-epic badges, collapsed raw agent prompts, 1-click **Discard All Stale**, automatic `cns gc --shipped --apply` sweeping, embedded IDE webview Pop-Out fallbacks (**Copy Pop-Out URL**), clear human-TTY `--override-skeptic` guidance, and `done_with_open_dependency` reopen deadlock protection ([`CHANGELOG.md#2142--2026-12-28`](CHANGELOG.md#2142--2026-12-28)).
+- **Configurable Epic Size Warning Thresholds (`v2.14.4`):** Keeps the ergonomic `500`-card / `400`-decision soft warning default while letting teams customize or disable thresholds via `epic.size_warn_cards` and `epic.size_warn_decisions` in `cns/cns_repo_config.yaml` (`0` disables), with direct hints to `cns epic split` ([`CHANGELOG.md#2144--2026-12-29`](CHANGELOG.md#2144--2026-12-29)).
+- **Human-Readable Exception Triage, Working `💬 Explain This`, Pop-Out & Skeptic UX (`v2.14.2`–`v2.14.3`):** Replaces raw priority-flood dumps with plain-English summaries, completed-epic badges, collapsed raw agent prompts, 1-click **Discard All Stale**, automatic `cns gc --shipped --apply` sweeping, global-delegated **💬 Explain This** across Triage & Board with smarter `$0` answers, embedded IDE webview Pop-Out fallbacks (**Copy Pop-Out URL**), clear human-TTY `--override-skeptic` guidance, and `done_with_open_dependency` reopen deadlock protection ([`CHANGELOG.md#2143--2026-12-28`](CHANGELOG.md#2143--2026-12-28)).
 
 ### Recent Releases
 
@@ -279,7 +279,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.14.3`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.14.4`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.

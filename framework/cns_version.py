@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-CNS_VERSION = "2.14.3"
+CNS_VERSION = "2.14.4"
 EOS_VERSION = CNS_VERSION
 
 CNS_WHATS_NEW: dict[str, Any] = {
     "version": CNS_VERSION,
-    "headline": "Explain-This Board Click Hotfix & Smarter $0 Message Explanations",
+    "headline": "Configurable Epic Size Warning Thresholds (500/400 Default)",
     "highlights": [
-        "Fixed Board 'Explain This' Click Handler: switched [data-explain-board-msg] to global delegated click handling with active/attention/archive/search lookup and DOM body fallback so every Explain This button on Board & Swarms opens SwarmCNS Chat reliably.",
-        "Smarter $0 Local Explanations: added dedicated recognition for untrusted_intake_notice cards (checking live card status) and ambient_conflict_resolved notices, fixed article grammar, and suppressed noisy archived-chat footers on Explain-This replies.",
-        "Verified Live in Real Browser: confirmed Main Board feed and Direct-to-You Explain-This clicks open SwarmCNS Chat with 200 OK /api/chat responses and zero console or network errors.",
+        "Configurable Epic Size Warnings: customize soft validation thresholds via epic.size_warn_cards and epic.size_warn_decisions in cns/cns_repo_config.yaml (supports 1..1,000,000 or 0 to disable) instead of a hardcoded constant.",
+        "Ergonomic 500/400 Default Preserved: unconfigured repositories retain the proven 500-card / 400-decision default across all storage tiers and standing streams, with full monkeypatch compatibility.",
+        "Actionable Split & Config Guidance: epic size warnings now point directly to cns epic split, archiving completed cards, and epic.size_warn_cards / epic.size_warn_decisions configuration.",
     ],
     "release_url": f"https://github.com/swarmcns/swarmcns/releases/tag/v{CNS_VERSION}",
 }
