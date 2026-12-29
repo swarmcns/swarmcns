@@ -1061,7 +1061,22 @@ def _read_epic_split_children(
 def _is_relocated_tombstone_dir(ep_dir: Path) -> bool:
     meta_dir = cns_config.resolve_epic_meta_dir(ep_dir)
     tomb = meta_dir / "relocated_to.json"
-    return tomb.is_file() and not tomb.is_symlink()
+    if tomb.is_file() and not tomb.is_symlink():
+        return True
+    reloc = meta_dir / ".relocating_to.json"
+    if reloc.is_file() and not reloc.is_symlink():
+        try:
+            cs = _storage_spi()
+            reg = cs.StoreRegistry.for_repo(ep_dir)
+            ref = reg.to_ref(reloc, repo_root=ep_dir, for_write=False)
+            res = reg.provider_for(ref).read(ref, viewer=cs.ViewerContext.local_cli())
+            if isinstance(res, cs.Readable):
+                raw = json.loads(res.as_text())
+                if isinstance(raw, dict) and raw.get("state") in ("relocated", "relocated_opaque"):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
 
 
 def _scan_non_posix_epics(

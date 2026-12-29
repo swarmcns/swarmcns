@@ -112,3 +112,5 @@ import CnsFormal.DynamicSurgeCeremonyGateMatrix
 import CnsFormal.PodCheckpointFailoverGateMatrix
 import CnsFormal.ExternalEventWakeGateMatrix
 import CnsFormal.InboundWebhookGateMatrix
+import CnsFormal.CrossCnsFederatedLinkMatrix
+import CnsFormal.TransferPostureDowngradeMatrix

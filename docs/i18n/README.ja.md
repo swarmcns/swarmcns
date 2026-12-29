@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: eb04f9d324d1d1b0a7fcaf902c874cff282bc3fac5e7da360d84aece659b2cb3 -->
+<!-- cns-i18n-source-sha256: ee4468d0d428d02e74c834ad05b752c0383becd7e13465644d7eb814a3922795 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -89,7 +89,7 @@ Claude Code、Codex、Antigravity、Cursor に内蔵されたエージェント�
 - **取りこぼしゼロのフォローオン台帳とマルチストリーム・バックグラウンドチェーン:** フォローアップ作業や未解決の判断がチャットのスクロールに埋もれるのを防ぎます。SwarmCNS はチャット・ダッシュボード・MCP・Autopilot からフォローオンを自動収集・追跡し（`cns followon`）、1 つのオーケストレーターがマルチストリームのバックグラウンドチェーン（`cns chain`）を手動プロンプト監視なしで順次実行できます（[自律プロジェクトライフサイクルハンドブック](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md) · [プログラムオーケストレーターハンドブック](../../docs/handbooks/PROGRAM_ORCHESTRATOR_HANDBOOK.md)）。
 - **憲法型 Autopilot・合成可能ワークフロー・チーム・弁証法パネル（オプトイン）:** ソロ開発では手間ゼロの軽量 Git カードから始め、必要なときだけ自律オーケストレーションを有効化できます。境界付きマルチウェーブ Autopilot（自己修復リトライ、支出上限、`$0` 自己メンテナンス、人間所有の AI 憲法）へ段階的に拡張でき、純 YAML の再利用ワークフロー、人間の席を持つ専門チーム、難解な設計・デバッグの膠着を破る複数ラウンドの弁証法レビューパネルを組み合わせられます（[ワークフロー・チーム・パネルハンドブック](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md) · [ブレークスルー発見ハンドブック](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md)）。
 - **プラガブルなストレージバックエンドとマルチサイロ隔離:** 最初は設定不要のプレーン Git Markdown で始め、厳格なデータ境界が必要なチームは外部コンパニオンリポジトリ、ローカル SQLite DB、またはカスタムストレージプラグインを接続できます。公開ロードマップ、創業者限定の非公開メモ、部門別サイロを 1 つのワークスペース内で安全に共存させ、CLI・ダッシュボード・検索・MCP の全体で可視性隔離を自動適用します（[ストレージ基盤ガイド](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)）。
-- **数学的に検証されたガードレールと `$0.00` スケールシミュレーション:** 多くのエージェントツールがプロンプトに安全を委ねるなか、SwarmCNS は機械的に安全を強制します。重要なロック・プライバシー境界・アクションポリシー・ロールオーバー枠・ポッドフェイルオーバー・予算停止は **112 個の Lean 4 証明モジュール**（`994` 公開 / `1,198` 全定理、`0 sorry`）、**22 個の TLA+ 並行性モデル**（`49` TLC 構成）、そして `100 → 1,000 → 10,000` エージェント＋カオスファジングで検証済みの内蔵 **`$0.00` `cns sim-scale`** スイートによって裏付けられています（[検証と証明](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
+- **数学的に検証されたガードレールと `$0.00` スケールシミュレーション:** 多くのエージェントツールがプロンプトに安全を委ねるなか、SwarmCNS は機械的に安全を強制します。重要なロック・プライバシー境界・アクションポリシー・ロールオーバー枠・ポッドフェイルオーバー・予算停止は **116 個の Lean 4 証明モジュール**（`1,001` 公開 / `1,205` 全定理、`0 sorry`、100% Python ライブエクスポート）、**23 個の TLA+ 並行性モデル**（`51` TLC 構成）、そして `100 → 1,000 → 10,000` エージェント＋カオスファジングで検証済みの内蔵 **`$0.00` `cns sim-scale`** スイートによって裏付けられています（[検証と証明](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
 - **実証的 FinOps・ロールスタック比較実験・ゼロノイズ上流ドリフトレーダー:** 推測ではなく実データで本当に価値のあるモデルを見極められます。検証済みカード 1 枚あたりの実コストでモデルを比較し（プロンプトキャッシュ命中率や手戻り追跡つき）、ロールスタック同士の直接対決（`cns bakeoff`）を実行し、12 の LLM プロバイダーに USD 上限付きでタスクをルーティングできます。さらにオプトインで CLI・プロトコル・SDK の破壊的変更を低ノイズ監視できます（`cns upstream`）（[コントロールルーム & FinOps ハンドブック](../../docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md) · [上流ドリフトレーダーハンドブック](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)）。
 - **コーディング以外の活用 — 企業運用・ナレッジベース・ボット艦隊・科学スウォーム:** SwarmCNS はコード以外のリポジトリにも対応します。隔離ストリームで CRM パイプライン、メール・サポートトリアージ、SNS/コミュニティ監視、個人・社内ナレッジベース、デフォルトドライランの OpenAPI ツールを運用できるほか、オプトインモジュールで Lean 4 定理証明スウォーム、AutoResearch 実験ラチェット、構造化理論トラッキングも有効にできます（[外部ボットハンドブック](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md) · [CRM & ビジネス運用ハンドブック](../../docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md) · [実験 & AutoResearch ハンドブック](../../docs/handbooks/EXPERIMENTS_AND_AUTORESEARCH_HANDBOOK.md)）。
 - **14 言語オフラインダッシュボード・ターミナル制御室・ネイティブ MCP/ACP:** 高速・ゼロ CDN のローカルダッシュボード（アラビア語・ヘブライ語 RTL を含む 14 言語、カンバン、サブウェイマップ、ナレッジグラフ、ライブピア競合リゾルバー）またはターミナル制御室（`cns top`）で全体を一括監視し、最小権限の MCP と ACP で任意の IDE やエージェントフレームワークを接続できます（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)）。
@@ -205,7 +205,7 @@ cns ui
 
 | 機能 | SwarmCNS が提供するもの | 詳細 |
 | :--- | :--- | :--- |
-| **形式検証とストレステスト** | **112 個の Lean 4 証明モジュール**（`994` 公開 / `1,198` 全定理、`0 sorry`、`0 axiom`）、**22 個の TLA+ 並行性モデル**（`IndInv` を含む `49` TLC 構成）、`<1s` 静的安全性ラチェット、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` エージェント + 適応カオス）、ライブ 3 コンテナ Git 2.47.3 `reftable` Docker E2E。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **形式検証とストレステスト** | **116 個の Lean 4 証明モジュール**（`1,001` 公開 / `1,205` 全定理、`0 sorry`、`0 axiom`、100% ライブエクスポート）、**23 個の TLA+ 並行性モデル**（`IndInv` を含む `51` TLC 構成）、`<1s` 静的安全性ラチェット、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` エージェント + 適応カオス）、ライブ 3 コンテナ Git 2.47.3 `reftable` Docker E2E。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
 | **ネイティブ MCP・ACP・A2A サーバー** | **`8` つの最小権限プロファイルで `91` ツール**（軽量 `20` ツール既定、`7` ツールの `primitives` リードプロファイル、`14` ツール・クラウドワーカープロファイル）を公開するゼロ依存 `stdio`・ローカル HTTP MCP サーバー、1 コマンド `cns mcp setup`、`16` の IDE/クライアントプリセット、**`9` つのゼロ依存フレームワークアダプター**、ネイティブ `cns acp serve`、およびループバック **`cns a2a serve`** JSON-RPC 2.0 ブリッジ。 | [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A & 汎用相互運用ハンドブック](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
 | **公式 IDE プラグインと安全アップグレード** | **10 の IDE エコシステム**に競合なしで導入でき、ネイティブ `/cns*` スラッシュコマンド、オンデマンドスキル（常時コンテキスト肥大 `0`）、`cns ship-check` による肥大化検査、`<5s` の非破壊 `--upgrade` を備えます。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE プラグインハンドブック](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **ローカル GraphRAG リコールと高速検索** | 公開・非公開ワークスペース間の厳格なプライバシー分割を備えた、ローカル `0o600` SQLite FTS5 + 2 ホップグラフリコール（`cns recall`）と即時カード検索（`cns find`）。 | [ナレッジファクトリハンドブック](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
@@ -213,8 +213,11 @@ cns ui
 
 ---
 
-## `v2.15.1` の新機能
+## `v2.16.0` の新機能
 
+- **クロス CNS 転送・フェデレーテッドリンク（`cns+repo://`・`cns+enc://`）・`cns recall --federated` (`v2.16.0`):** `moved_from`/`inherited_from` 系譜を保持するリポジトリ間転送プリミティブ、4 トポロジー（平文↔平文・平文↔エンクレーブ・エンクレーブ↔平文・エンクレーブ↔エンクレーブ）での非オラクル `opaque_unavailable` 解決、境界をまたぐヘッブ記憶エッジ剪定を追加しました ([`CHANGELOG.md#2160--2026-12-29`](../../CHANGELOG.md#2160--2026-12-29))。
+- **`python3 -O` 下での Python テーブル↔Lean 4 モデル 100% パリティ (`v2.16.0`):** 全 **116/116** Lean 4 モジュール（`1,001` 公開 / `1,205` 全定理、`0 sorry`、`0 axiom`）を Python から直接ライブエクスポートし、裸の `assert` ゼロ・`python3 -O` 強制・`table_matches_model` AST ラチェット・新規 TLA+ モデル `CnsCrossRepoTransfer.tla`（`23` モデル / `51` TLC 構成）で保証します。
+- **本番 MCP サーバー信頼性の強化 (`v2.16.0`):** `deny_mcp_scope_clearance` の修復ヒントを正確化し、HTTP サーバーの `is_http` 保持および再起動時の拡張機能ロードキャッシュ汚染を解消しました。
 - **人間向けの例外トリアージ・自動スイープ・`💬 これを説明` (`v2.15.1`):** 生の優先度フラッド出力を平易な要約・完了済みエピックバッジ・折りたたみ生メッセージ・1クリック**古い項目をすべて破棄**・`cns gc --shipped --apply` 自動スイープ・完了済みエピックのクォータ除外に刷新し、トリアージとボードに **💬 これを説明** を追加しました ([`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29))。
 - **ダッシュボード Pop-Out と Skeptic UX 強化 (`v2.15.1`):** 埋め込み IDE Webview での空白ポップアウトを修正（タブフォールバック＋**ポップアウト URL をコピー**）し、App-Shell のモジュール/拡張ポップアウト復元に対応。人間 TTY での `--override-skeptic` 案内（`--agent` 省略）、全カード完了アクティブエピックの完了通知、`done_with_open_dependency` 再オープン防止ガードを追加しました ([`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29))。
 

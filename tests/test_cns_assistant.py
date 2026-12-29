@@ -26,10 +26,10 @@ def _git(repo: Path, *args: str) -> None:
 
 def test_assistant_knowledge_contains_v130_surfaces() -> None:
     """CNS_ASSISTANT_KNOWLEDGE.md stays synchronized with CNS_VERSION and v2.3.3 capabilities."""
-    assert CNS_VERSION == "2.15.1"
+    assert CNS_VERSION == "2.16.0"
     knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     for needle in (
-        "**SwarmCNS Version:** `2.15.1`",
+        "**SwarmCNS Version:** `2.16.0`",
         "Fair Source (`FSL-1.1-Apache-2.0`)",
         "AGPL-3.0-only",
         "check_receipt_integrity()",
@@ -46,10 +46,10 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "epic.py intake",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "114 Lean 4 modules with `994` public theorems",
-        "1,198` total theorems",
-        "22 TLA+ / TLC concurrency models",
-        "49/49 verified configs",
+        "116 Lean 4 modules with `1,001` public theorems",
+        "1,205` total theorems",
+        "23 TLA+ / TLC concurrency models",
+        "51/51 verified configs",
         "119` Q&A",
         "56` step-by-step operational handbooks",
         "3,656` keys",
@@ -986,7 +986,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
     res_formal = cns_control.handle_chat_message(
         repo, snap, "How many Lean 4 modules and TLA+ models does SwarmCNS have?", writable=False
     )
-    for tok in ("114", "994", "1,198", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "0 sorry", "22", "49/49", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "91", "48/48/2/7/14/20/89/91", "56", "119", "3,656"):
+    for tok in ("116", "1,001", "1,205", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "CrossCnsFederatedLinkMatrix", "TransferPostureDowngradeMatrix", "0 sorry", "23", "51/51", "CnsCrossRepoTransfer.tla", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "91", "48/48/2/7/14/20/89/91", "56", "119", "3,656"):
         assert tok in res_formal["reply"], f"Formal counts reply missing {tok!r}: {res_formal['reply']}"
 
     # Mission Lenses, Solution Frontier, View Plugins & Handbook #53

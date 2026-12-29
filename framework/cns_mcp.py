@@ -1120,6 +1120,11 @@ def _remediation_hint(exc: BaseException) -> str | None:
     if isinstance(exc, cns_board.BoardPolicyError):
         return "Operation denied by multi-user team governance policy."
     if isinstance(exc, cns_privacy.PrivacyPolicyError):
+        if getattr(exc, "decision", "") == "deny_mcp_scope_clearance":
+            return (
+                "Check the MCP HTTP token's `allowed_scopes` (must include the epic's scope, e.g. `repo_private` or `local_private`), "
+                "pass `exclude_private: false` on read queries, or restart the MCP server after upgrading SwarmCNS."
+            )
         return (
             "Create the card in a verified gitignored `private: true` stream (e.g. under `.eos-local/streams/`), "
             "or run `eos privacy move <CARD> --to-stream <PRIVATE_STREAM>`."
@@ -3354,8 +3359,15 @@ def _enforce_epic_viewer_access(
     )
     if gate == "filter_private" or not _viewer_can_see_scope(eff_viewer, ep_scope):
         raise cns_privacy.PrivacyPolicyError(
-            f"Access to private epic {ep.name} {op_label} is blocked under MCP profile={server.profile!r}"
-            + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+            f"Access to private epic {ep.name} {op_label} (scope={ep_scope!r}) is blocked under MCP profile={server.profile!r}"
+            + (" in multi_user mode." if sec_ctx["multi_user"] else "."),
+            decision="deny_mcp_scope_clearance",
+            details={
+                "epic": ep.name,
+                "epic_scope": ep_scope,
+                "profile": server.profile,
+                "allowed_scopes": sorted(server.allowed_scopes) if server.allowed_scopes is not None else None,
+            },
         )
     return eff_viewer
 
@@ -3398,7 +3410,8 @@ def _enforce_intake_card_viewer_access(
                     matched_card = epic_mod.parse_card(cpath, viewer=eff_viewer)
                 except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
                     raise cns_privacy.PrivacyPolicyError(
-                        f"Access to private card {target_cid} {op_label} is blocked under MCP profile={server.profile!r}."
+                        f"Access to private card {target_cid} {op_label} is blocked under MCP profile={server.profile!r}.",
+                        decision="deny_mcp_scope_clearance",
                     ) from exc
                 break
         if matched_ep is not None:
@@ -3406,24 +3419,26 @@ def _enforce_intake_card_viewer_access(
     if matched_ep is not None:
         if matched_card is not None and getattr(matched_card, "read_state", "readable") in ("locked", "redacted"):
             raise cns_privacy.PrivacyPolicyError(
-                f"Access to private card {target_cid} {op_label} is blocked under MCP profile={server.profile!r}."
+                f"Access to private card {target_cid} {op_label} is blocked under MCP profile={server.profile!r}.",
+                decision="deny_mcp_scope_clearance",
             )
         _enforce_card_lifecycle_privacy(server, matched_ep, target_cid, args, for_write=for_write)
         return eff_viewer
     if not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE):
         raise cns_privacy.PrivacyPolicyError(
-            f"Access to private intake card {target_cid} {op_label} is blocked under MCP profile={server.profile!r}."
+            f"Access to private intake card {target_cid} {op_label} is blocked under MCP profile={server.profile!r}.",
+            decision="deny_mcp_scope_clearance",
         )
     return eff_viewer
 
 
 def _scrub_cns_uris(text: str) -> str:
-    """Redact raw ``cns://...`` storage URIs from error strings across all viewer scopes."""
+    """Redact raw ``cns://...``, ``cns+repo://...``, ``cns+enc://...``, and ``enclave://...`` URIs from error strings."""
     out = str(text or "")
     if not out:
         return out
     return re.sub(
-        r"cns://[^\s'\"`\)\]},;]+",
+        r"(?:cns(?:\+(?:enc|repo))?|enclave)://[^\s'\"`\)\]},;]+",
         "cns://<redacted>",
         out,
         flags=re.IGNORECASE,
@@ -4323,7 +4338,8 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
             raise cns_privacy.PrivacyPolicyError(
                 f"Access to card {ep.name}/{card_id} is blocked under MCP profile={server.profile!r}"
-                + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+                + (" in multi_user mode." if sec_ctx["multi_user"] else "."),
+                decision="deny_mcp_scope_clearance",
             ) from exc
     else:
         card = None
@@ -4342,7 +4358,8 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
             except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
                 raise cns_privacy.PrivacyPolicyError(
                     f"Access to card {ep.name}/{card_id} is blocked under MCP profile={server.profile!r}"
-                    + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+                    + (" in multi_user mode." if sec_ctx["multi_user"] else "."),
+                    decision="deny_mcp_scope_clearance",
                 ) from exc
             except (cs.ArtifactNotFoundError, FileNotFoundError):
                 raw_res = None
@@ -4350,7 +4367,8 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
                 if isinstance(raw_res, (cs.Locked, cs.Redacted)):
                     raise cns_privacy.PrivacyPolicyError(
                         f"Access to card {ep.name}/{card_id} is blocked under MCP profile={server.profile!r}"
-                        + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+                        + (" in multi_user mode." if sec_ctx["multi_user"] else "."),
+                        decision="deny_mcp_scope_clearance",
                     )
                 res_sc = getattr(raw_res, "scope_id", None)
                 if res_sc:
@@ -4361,7 +4379,8 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
     if getattr(card, "read_state", "readable") in ("locked", "redacted"):
         raise cns_privacy.PrivacyPolicyError(
             f"Access to card {ep.name}/{card_id} is blocked under MCP profile={server.profile!r}"
-            + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+            + (" in multi_user mode." if sec_ctx["multi_user"] else "."),
+            decision="deny_mcp_scope_clearance",
         )
     if card.error:
         raise epic_mod.CnsError(f"{path.name}: {card.error}")
@@ -4406,7 +4425,8 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
     ):
         raise cns_privacy.PrivacyPolicyError(
             f"Access to private card {ep.name}/{card.id} is blocked under MCP profile={server.profile!r}"
-            + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+            + (" in multi_user mode." if sec_ctx["multi_user"] else "."),
+            decision="deny_mcp_scope_clearance",
         )
     try:
         eff_exclude_private = _resolve_binary_exclude_private(
@@ -4928,6 +4948,7 @@ def _tool_recall_related(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         "exclude_private": exclude_private,
         "viewer": eff_viewer,
         "reviewed_only": bool(args.get("reviewed_only", False)),
+        "federated": bool(args.get("federated", False)),
         "is_static_export": False,
         "refresh": True,
     }
@@ -14584,6 +14605,7 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum anchor results to return (default: 12)."},
                     "graph_weight": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Optional GraphRAG PPR blend weight (0.0..1.0)."},
                     "reviewed_only": {"type": "boolean", "description": "Exclude draft and unreviewed entries; return only reviewed hits (default: false)."},
+                    "federated": {"type": "boolean", "description": "Opt-in bounded federated recall across authorized peer repositories/enclaves (default: false)."},
                     "exclude_private": {"type": "boolean", "description": "Exclude private streams/cards (enforced true in readonly and multi_user modes)."},
                 },
                 required=["query"],
@@ -16596,6 +16618,7 @@ class CnsMcpServer:
             allowed_scopes=self.allowed_scopes,
             viewer=self.viewer,
             allow_repo_override=False,
+            is_http=self.is_http,
         )
         scoped.initialized = self.initialized
         scoped.protocol_version = self.protocol_version
@@ -16736,10 +16759,27 @@ class CnsMcpServer:
             )
             allowed_map[t_name] = item.get("allowed_profiles")
 
+        self._ext_rejections = list(rejections)
+        transient_rejection = False
+        for rej in rejections:
+            r_status = str(rej.get("status") or "").strip() if isinstance(rej, Mapping) else ""
+            r_name = str(
+                rej.get("name") or rej.get("extension") or rej.get("package_name") or "unknown"
+            ).strip() if isinstance(rej, Mapping) else "unknown"
+            r_reason = str(rej.get("reason") or "").strip() if isinstance(rej, Mapping) else str(rej)
+            if r_status in ("deny_trust_pin", "error_load", "error_hook"):
+                transient_rejection = True
+                self._log(f"extension MCP tool skipped ({r_name}, status={r_status}): {r_reason}")
+        if transient_rejection:
+            # Do not permanently poison the extension registry cache on transient trust/load failures
+            # (even when another extension loaded cleanly) so subsequent requests recover automatically.
+            self._ext_cache_gen = -1
+            self._ext_registry_cache = None
+            self._ext_allowed_profiles = allowed_map
+            return merged
         self._ext_cache_gen = gen
         self._ext_registry_cache = merged
         self._ext_allowed_profiles = allowed_map
-        self._ext_rejections = list(rejections)
         return merged
 
     def _is_tool_permitted(self, spec: McpToolSpec) -> tuple[bool, str]:

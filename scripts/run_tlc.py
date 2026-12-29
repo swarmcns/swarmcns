@@ -51,6 +51,7 @@ KNOWN_TLA_MODULES: tuple[str, ...] = (
     "CnsFalsificationPercolation",
     "CnsEpicSplitAndSurge",
     "CnsPodFailoverFencing",
+    "CnsCrossRepoTransfer",
 )
 
 

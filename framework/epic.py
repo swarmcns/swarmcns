@@ -174,7 +174,7 @@ REQUIRED_KEYS = (
 )
 _BASE_OPTIONAL_KEYS = (
     "kind", "severity", "visibility", "scope_id",
-    "stream", "moved_to", "promoted_from", "created_by", "agent", "completed_by", "skeptic_by", "reviewer_model",
+    "stream", "moved_to", "moved_from", "inherited_from", "promoted_from", "created_by", "agent", "completed_by", "skeptic_by", "reviewer_model",
     "skeptic_override_by", "skeptic_override_actor_kind", "skeptic_override_reason", "skeptic_override_at",
     "writer_model", "writer_model_family", "writer_tool", "auditor_model", "auditor_model_family", "auditor_tool", "cross_model_attestation",
     "blind_review", "blind_packet_sha256",
@@ -202,7 +202,7 @@ KNOWN_CARD_FIELDS: frozenset[str] = frozenset(REQUIRED_KEYS) | frozenset(OPTIONA
 LIST_KEYS = ("depends_on", "decisions", "spec", "evidence", "owns_paths", "tags", "related", "external_refs", "papers", "audit_papers")
 NULLABLE_STR_KEYS = (
     "kind", "severity", "visibility", "scope_id",
-    "lane", "gate", "owner", "created_by", "stream", "agent", "completed_by", "skeptic_by", "reviewer_model",
+    "lane", "gate", "owner", "created_by", "stream", "moved_from", "inherited_from", "agent", "completed_by", "skeptic_by", "reviewer_model",
     "review_status", "reviewed_by", "reviewed_at",
     "skeptic_override_by", "skeptic_override_actor_kind", "skeptic_override_reason", "skeptic_override_at",
     "writer_model", "writer_model_family", "writer_tool", "auditor_model", "auditor_model_family", "auditor_tool", "cross_model_attestation",
@@ -229,7 +229,7 @@ _BASE_FRONT_MATTER_ORDER = (
     "id", "title", "kind", "severity", "stage", "stream", "visibility", "scope_id", "lane", "gate", "status", "priority", "hold", "hold_reason", "wake_on",
     "quarantine", "auto_dispatch", "trust_tier", "human_promoted", "source_channel", "routed_from", "sender", "source_ref", "suggested_stream", "attachments",
     "fast_filed", "source_repo",
-    "moved_to", "promoted_from", "owner", "agent", "completed_by", "skeptic_by", "reviewer_model",
+    "moved_to", "moved_from", "inherited_from", "promoted_from", "owner", "agent", "completed_by", "skeptic_by", "reviewer_model",
     "skeptic_override_by", "skeptic_override_actor_kind", "skeptic_override_reason", "skeptic_override_at",
     "writer_model", "writer_model_family", "writer_tool", "auditor_model", "auditor_model_family", "auditor_tool", "cross_model_attestation",
     "blind_review", "blind_packet_sha256",
@@ -3808,6 +3808,8 @@ def parse_decisions(text: str) -> tuple[list[Decision], list[str]]:
                     key = "verbatim"
                 if key.startswith("supersedes"):
                     key = "supersedes"
+                if key in ("inherited from", "inherited_from"):
+                    key = "inherited_from"
                 last_key = key
                 cur.fields.setdefault(key, fm.group("v").strip())
                 cur.full.setdefault(key, fm.group("v").strip())
@@ -5480,12 +5482,56 @@ def _find_epic_folder_cached(repo_root_str: str, epic_id: str) -> str | None:
                     found.append(p)
     found.sort(
         key=lambda p: (
-            (cns_config.resolve_epic_meta_dir(p) / "relocated_to.json").is_file(),
+            _is_relocated_meta_dir(cns_config.resolve_epic_meta_dir(p)),
             not cns_config.has_epic_meta_dir(p),
             str(p),
         )
     )
     return str(found[0]) if found else None
+
+
+def _is_relocated_meta_dir(meta_dir: Path) -> bool:
+    if (meta_dir / "relocated_to.json").is_file():
+        return True
+    reloc = meta_dir / ".relocating_to.json"
+    if reloc.is_file() and not reloc.is_symlink():
+        try:
+            raw = json.loads(reloc.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("state") in ("relocated", "relocated_opaque"):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
+def _cross_repo_mod() -> Any:
+    import cns_cross_repo as _mod  # noqa: PLC0415
+
+    return _mod
+
+
+def _is_valid_cross_repo_moved_to(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    s = raw.strip()
+    if not s:
+        return False
+    _xr = _cross_repo_mod()
+    if _xr.is_enclave_uri(s):
+        return False
+    if _xr.is_cross_repo_uri(s):
+        try:
+            _xr.parse_cross_repo_uri(s)
+            return True
+        except _xr.CrossRepoError:
+            return False
+    if ":" in s and "/" in s and not s.startswith("cns://"):
+        try:
+            _xr.parse_cross_repo_ref(s)
+            return True
+        except _xr.CrossRepoError:
+            return False
+    return False
 
 
 def find_epic_folder(repo_root: Path | None, epic_id: str) -> Path | None:
@@ -5496,7 +5542,7 @@ def find_epic_folder(repo_root: Path | None, epic_id: str) -> Path | None:
     cached = _find_epic_folder_cached(rr_str, epic_id)
     if cached is not None:
         cand = Path(cached)
-        if cand.is_dir() and not (cns_config.resolve_epic_meta_dir(cand) / "relocated_to.json").is_file():
+        if cand.is_dir() and not _is_relocated_meta_dir(cns_config.resolve_epic_meta_dir(cand)):
             return cand
     _find_epic_folder_cached.cache_clear()
     cached = _find_epic_folder_cached(rr_str, epic_id)
@@ -5653,6 +5699,38 @@ def resolve_moved_to(
             viewer=viewer,
             hops=hops,
         )
+    mt_clean = moved_to.strip()
+    _xr_mv = _cross_repo_mod()
+    if _xr_mv.is_enclave_uri(mt_clean):
+        return MovedTarget(
+            None,
+            [f"{label}: moved_to {moved_to!r} uses enclave-only 'cns+enc://' URI which is forbidden in plaintext"],
+        )
+    if _xr_mv.is_cross_repo_uri(mt_clean) or (
+        ":" in mt_clean and "/" in mt_clean and not mt_clean.startswith("cns://")
+    ):
+        try:
+            if _xr_mv.is_cross_repo_uri(mt_clean):
+                _xr_mv.parse_cross_repo_uri(mt_clean)
+            xref = _xr_mv.resolve_cross_repo_dependency(
+                mt_clean,
+                local_repo_root=rr,
+                verify_trust=True,
+                viewer=viewer,
+            )
+            if xref.get("opaque"):
+                return MovedTarget(
+                    "done" if xref.get("satisfied") else None,
+                    warnings=[] if xref.get("satisfied") else [f"{label}: cross-repo moved_to {mt_clean} is opaque or unavailable"],
+                )
+            if xref.get("reachable") and xref.get("foreign_status"):
+                return MovedTarget(str(xref["foreign_status"]))
+            return MovedTarget(
+                None,
+                warnings=[f"{label}: cross-repo moved_to {mt_clean} could not be resolved ({xref.get('reason') or 'unreachable'})"],
+            )
+        except _xr_mv.CrossRepoError as exc:
+            return MovedTarget(None, [f"{label}: invalid cross-repo moved_to {moved_to!r}: {exc}"])
     is_priv = _is_private_epic_context(epic, rr)
     m = _effective_moved_to_re(rr, include_local=is_priv, epic_root=epic.root).match(moved_to)
     if not m:
@@ -5839,8 +5917,14 @@ def validate_card_schema(card: Card, *, repo_root: Path | None = None) -> list[s
             errs.append(f"{name}: '{dk}' must be 'YYYY-MM-DD' (optionally ' HH:MM') or null")
     if meta.get("status") == "moved":
         mt = meta.get("moved_to")
-        if not isinstance(mt, str) or (not eff_moved_re.match(mt) and not _PRIVATE_REF_TOKEN_RE.match(mt.strip())):
-            errs.append(f"{name}: status moved needs 'moved_to: <EPIC_ID>/<card id>' (for example EPIC_901_DPF/S2-04)")
+        if isinstance(mt, str) and _cross_repo_mod().is_enclave_uri(mt.strip()):
+            errs.append(f"{name}: moved_to {mt!r} uses enclave-only 'cns+enc://' URI which is forbidden in plaintext")
+        elif not isinstance(mt, str) or (
+            not eff_moved_re.match(mt)
+            and not _PRIVATE_REF_TOKEN_RE.match(mt.strip())
+            and not _is_valid_cross_repo_moved_to(mt)
+        ):
+            errs.append(f"{name}: status moved needs 'moved_to: <EPIC_ID>/<card id>' (or '<slug>:<EPIC_ID>/<card id>' / 'cns+repo://...')")
     elif meta.get("moved_to") not in (None, ""):
         errs.append(f"{name}: 'moved_to' is only for status moved (status is {meta.get('status')!r}); remove it or set status moved")
     pf = meta.get("promoted_from")
@@ -6093,7 +6177,9 @@ def _run_validate_plugins(epic: Epic, cards: dict[str, Card], rep: Report) -> No
             run(epic, cards, rep)
 
 
-def _validate_v19_decisions_cross_repo_and_schedules(epic: Epic, cards: dict[str, Card], rep: Report) -> None:
+def _validate_v19_decisions_cross_repo_and_schedules(
+    epic: Epic, cards: dict[str, Card], rep: Report, *, viewer: Any = None
+) -> None:
     """Validate v1.9.0 decision blocking parity, decision deadlock cycles, and cross-repo dependency cycles."""
     eff_root = epic.repo_root or epic.root
     import cns_cross_repo as _eos_cross_repo  # noqa: PLC0415
@@ -6215,7 +6301,7 @@ def _validate_v19_decisions_cross_repo_and_schedules(epic: Epic, cards: dict[str
             raw_name = re.sub(r"[^A-Za-z0-9._-]+", "-", eff_root.name).strip(".-") or "local-repo"
             local_slug = raw_name
         try:
-            xres = _eos_cross_repo.detect_cross_repo_cycles(local_slug, eff_root)
+            xres = _eos_cross_repo.detect_cross_repo_cycles(local_slug, eff_root, viewer=viewer)
             for cyc in xres.get("cycles") or []:
                 chain = " -> ".join(str(x) for x in (cyc.get("cycle") or []))
                 rep.errors.append(f"cross-repo dependency cycle: {chain}")
@@ -6332,13 +6418,17 @@ def validate(
             )
             for ww in wo_warns:
                 rep.warnings.append(f"{c.id}: {ww}")
-        if c.status == "moved" and (
-            _effective_moved_to_re(rr_val, include_local=is_priv_val, epic_root=epic.root).match(c.opt("moved_to") or "")
-            or _PRIVATE_REF_TOKEN_RE.match((c.opt("moved_to") or "").strip())
-        ):
-            mt = resolve_moved_to(epic, c.opt("moved_to"), c.id, viewer=viewer)
-            rep.errors.extend(mt.errors)
-            rep.warnings.extend(mt.warnings)
+        if c.status == "moved" and (c.opt("moved_to") or "").strip():
+            mt_val = (c.opt("moved_to") or "").strip()
+            if (
+                _effective_moved_to_re(rr_val, include_local=is_priv_val, epic_root=epic.root).match(mt_val)
+                or _PRIVATE_REF_TOKEN_RE.match(mt_val)
+                or _is_valid_cross_repo_moved_to(mt_val)
+                or _cross_repo_mod().is_enclave_uri(mt_val)
+            ):
+                mt = resolve_moved_to(epic, mt_val, c.id, viewer=viewer)
+                rep.errors.extend(mt.errors)
+                rep.warnings.extend(mt.warnings)
         for label, ph in (("Scope", PLACEHOLDER_SCOPE), ("Acceptance", PLACEHOLDER_ACCEPTANCE)):
             if ph in c.body and c.status not in ("done", "dropped"):
                 rep.warnings.append(f"{c.id}: '## {label}' still holds the template placeholder")
@@ -6422,7 +6512,7 @@ def validate(
     for cyc in find_cycles(cards):
         rep.errors.append("dependency cycle: " + " -> ".join(cyc))
 
-    _validate_v19_decisions_cross_repo_and_schedules(epic, cards, rep)
+    _validate_v19_decisions_cross_repo_and_schedules(epic, cards, rep, viewer=viewer)
 
     # Warn on numeric priority ties and unsequenced owns_paths overlaps across open todo work cards.
     open_todo_work = [
@@ -7214,7 +7304,24 @@ def validate_decisions(
             datetime.strptime(d.id[2:10], "%Y%m%d")
         except ValueError:
             errs.append(f"DECISIONS.md:{d.line}: {d.id} does not carry a valid date")
-        missing = [f for f in DECISION_FIELDS if f not in d.fields]
+        inh_val = str(d.fields.get("inherited_from") or "").strip()
+        if inh_val:
+            low_inh = inh_val.lower()
+            if (
+                "cns+enc://" in low_inh
+                or "enclave://" in low_inh
+                or "cns://git_enclave/" in low_inh
+                or ".cns-enclaves/" in low_inh
+            ):
+                errs.append(
+                    f"DECISIONS.md:{d.line}: {d.id} inherited_from {inh_val!r} uses an enclave URI/path forbidden in plaintext (PRIV-06/ENC-03)"
+                )
+            req_fields = ("inherited_from",)
+            if "decision" not in d.fields and "summary" not in d.fields:
+                errs.append(f"DECISIONS.md:{d.line}: {d.id} is missing fields: decision")
+        else:
+            req_fields = DECISION_FIELDS
+        missing = [f for f in req_fields if f not in d.fields]
         if missing:
             errs.append(f"DECISIONS.md:{d.line}: {d.id} is missing fields: {', '.join(missing)}")
         for s in d.supersedes():
@@ -8308,11 +8415,14 @@ def _set_status_unlocked(epic: Epic, card_id: str, status: str, note: str, moved
         target = moved_to or card.opt("moved_to")
         rr_mv = epic.repo_root or epic.root
         is_priv_mv = _is_private_epic_context(epic, rr_mv)
+        if target and _cross_repo_mod().is_enclave_uri(target.strip()):
+            raise CnsError("moved_to cannot use enclave-only 'cns+enc://' URI in plaintext")
         if not target or (
             not _effective_moved_to_re(rr_mv, include_local=is_priv_mv, epic_root=epic.root).match(target)
             and not _PRIVATE_REF_TOKEN_RE.match(target.strip())
+            and not _is_valid_cross_repo_moved_to(target)
         ):
-            raise CnsError("status moved needs --moved-to <EPIC_ID>/<card id> (for example EPIC_901_DPF/S2-04)")
+            raise CnsError("status moved needs --moved-to <EPIC_ID>/<card id> (or '<slug>:<EPIC_ID>/<card id>' / 'cns+repo://...')")
         moved_to = target
     elif moved_to:
         raise CnsError("--moved-to only goes with status moved")
@@ -26356,6 +26466,7 @@ def build_parser(
     rc_p.add_argument("--limit", type=int, default=12, help="maximum anchor hits to return (default: 12)")
     rc_p.add_argument("--graph-weight", dest="graph_weight", type=float, default=None, help="graph PPR blend weight in [0.0, 1.0]")
     rc_p.add_argument("--reviewed-only", dest="reviewed_only", action="store_true", help="exclude draft and unreviewed entries; return only reviewed hits")
+    rc_p.add_argument("--federated", dest="federated", action="store_true", help="opt-in bounded federated recall across authorized peer repositories/enclaves")
     rc_p.add_argument("--exclude-private", dest="exclude_private", action="store_true", help="exclude private streams and private-policy cards")
     rc_p.add_argument("--scopes", default=None, help="comma-separated ScopeId filter (strictly intersects caller clearance; never widens)")
     rc_p.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
@@ -32274,6 +32385,7 @@ def _main_bound(
                     "exclude_private": bool(getattr(args, "exclude_private", False)),
                     "scopes": getattr(args, "scopes", None),
                     "reviewed_only": bool(getattr(args, "reviewed_only", False)),
+                    "federated": bool(getattr(args, "federated", False)),
                 }
                 if getattr(args, "graph_weight", None) is not None:
                     rc_kwargs["graph_weight"] = float(args.graph_weight)

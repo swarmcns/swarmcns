@@ -1773,7 +1773,7 @@ class SqliteLocalStore:
             try:
                 raw_m = json.loads(bytes(reloc_row["content"]).decode("utf-8"))
                 if isinstance(raw_m, dict) and raw_m.get("read_only") is True:
-                    if not (allow_relocated_tombstone and raw_m.get("state") == "relocated"):
+                    if not (allow_relocated_tombstone and raw_m.get("state") in ("relocated", "relocated_opaque")):
                         raise StorageError(
                             f"Mount {self._mount_id!r} prefix {epic_prefix or '.'!r} is read-only "
                             f"(relocating_to={raw_m.get('relocating_to') or raw_m.get('relocated_to')!r}); "

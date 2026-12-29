@@ -338,7 +338,7 @@ def test_readme_formal_section_branding_and_credits() -> None:
         "HubAutoMergeGateMatrix.lean",
         "CnsMultiMountLeaseFencing.tla",
         "CnsHubCredLedger.tla",
-        "114 Lean 4 modules with `994` public theorems",
+        "116 Lean 4 modules with `1,001` public theorems",
         "scripts/run_tlc.py",
         "scripts/export_cns_tables_to_lean.py",
         "scripts/check_cns_invariants.py",

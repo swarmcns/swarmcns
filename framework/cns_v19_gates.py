@@ -204,6 +204,138 @@ def evaluate_cross_repo_link_gate(
 
 
 # ---------------------------------------------------------------------------
+# 4B. Cross-CNS Federated Link Lattice (1,024 states -> CrossCnsFederatedLinkMatrix.lean)
+# ---------------------------------------------------------------------------
+
+FEDERATED_LINK_FLOW_KINDS: tuple[str, ...] = ("citation", "derivation")
+FEDERATED_LINK_TIERS: tuple[str, ...] = (
+    "plain_public",
+    "plain_private",
+    "enclave_t1",
+    "enclave_t2",
+)
+_FEDERATED_TIER_RANK: dict[str, int] = {
+    "plain_public": 0,
+    "plain_private": 1,
+    "enclave_t1": 2,
+    "enclave_t2": 3,
+}
+CROSS_CNS_FEDERATED_LINK_DECISIONS: tuple[str, ...] = (
+    "opaque_unavailable",
+    "deny_shredded_target",
+    "deny_tier_pointer_inversion",
+    "deny_history_retention_mismatch",
+    "deny_tier_downgrade",
+    "deny_enc06_priv06",
+    "allow_link",
+)
+
+
+def evaluate_cross_cns_federated_link_gate(
+    flow_kind: str,
+    src_tier: str,
+    dst_tier: str,
+    readers_ok: bool,
+    viewer_authorized: bool,
+    target_shredded: bool,
+    override_requested: bool,
+    allow_t1_to_t2_citation: bool = False,
+) -> str:
+    """Evaluate the 1,024-state federated cross-CNS link privacy lattice.
+
+    Strictly separates directional semantics:
+    - ``citation`` (`src -> dst`, pointer stored in `src`, zero backlink in `dst`):
+      requires `readers(src) <= readers(dst)` and `tier(src) >= tier(dst)` (except optional
+      explicit policy opt-in ``allow_t1_to_t2_citation=True`` for solo `enclave_t1 -> enclave_t2`).
+    - ``derivation`` (`src ==> dst`, content flows into `dst`):
+      requires `readers(dst) <= readers(src)` and `tier(dst) >= tier(src)`.
+    - Unauthorized viewers ALWAYS receive uniform ``opaque_unavailable`` (zero existence oracle).
+    - Shredded targets and `override_requested` NEVER bypass privacy invariants.
+    """
+    del override_requested  # Non-exceptable privacy lattice: overrides cannot weaken rules.
+    if flow_kind not in FEDERATED_LINK_FLOW_KINDS:
+        raise ValueError(f"Invalid flow_kind: {flow_kind!r}")
+    if src_tier not in _FEDERATED_TIER_RANK:
+        raise ValueError(f"Invalid src_tier: {src_tier!r}")
+    if dst_tier not in _FEDERATED_TIER_RANK:
+        raise ValueError(f"Invalid dst_tier: {dst_tier!r}")
+
+    if not bool(viewer_authorized):
+        return "opaque_unavailable"
+    if bool(target_shredded):
+        return "deny_shredded_target"
+
+    src_rank = _FEDERATED_TIER_RANK[src_tier]
+    dst_rank = _FEDERATED_TIER_RANK[dst_tier]
+
+    if flow_kind == "citation":
+        if src_rank < dst_rank:
+            if src_tier == "enclave_t1" and dst_tier == "enclave_t2":
+                if not bool(allow_t1_to_t2_citation):
+                    return "deny_history_retention_mismatch"
+            else:
+                return "deny_tier_pointer_inversion"
+        if not bool(readers_ok):
+            return "deny_enc06_priv06"
+        return "allow_link"
+
+    # flow_kind == "derivation"
+    if dst_rank < src_rank:
+        return "deny_tier_downgrade"
+    if not bool(readers_ok):
+        return "deny_enc06_priv06"
+    return "allow_link"
+
+
+# ---------------------------------------------------------------------------
+# 4C. Cross-CNS Transfer Posture & Downgrade Guard (384 states -> TransferPostureDowngradeMatrix.lean)
+# ---------------------------------------------------------------------------
+
+TRANSFER_LINK_MODES: tuple[str, ...] = ("tombstone", "sever", "strict")
+TRANSFER_DOWNGRADE_DECISIONS: tuple[str, ...] = (
+    "deny_active_claims",
+    "dry_run_only",
+    "deny_shred_with_tombstone",
+    "deny_downgrade_public_requires_override",
+    "deny_tier_downgrade",
+    "deny_posture_downgrade",
+    "allow_downgrade_transfer",
+    "allow_transfer",
+)
+
+
+def evaluate_transfer_posture_downgrade_gate(
+    dst_tier_lt_src: bool,
+    dst_is_public: bool,
+    posture_downgrade: bool,
+    allow_downgrade: bool,
+    shred_source: bool,
+    link_mode: str,
+    active_claims: bool,
+    human_apply: bool,
+) -> str:
+    """Evaluate the 384-state fail-closed cross-CNS transfer posture & downgrade guard."""
+    if link_mode not in TRANSFER_LINK_MODES:
+        raise ValueError(f"Invalid link_mode: {link_mode!r}")
+    if bool(active_claims):
+        return "deny_active_claims"
+    if not bool(human_apply):
+        return "dry_run_only"
+    if bool(shred_source) and link_mode == "tombstone":
+        return "deny_shred_with_tombstone"
+    is_downgrade = bool(dst_tier_lt_src) or bool(posture_downgrade)
+    if is_downgrade and bool(dst_is_public) and not bool(allow_downgrade):
+        return "deny_downgrade_public_requires_override"
+    if bool(dst_tier_lt_src) and not bool(allow_downgrade):
+        return "deny_tier_downgrade"
+    if bool(posture_downgrade) and not bool(allow_downgrade):
+        return "deny_posture_downgrade"
+    if is_downgrade:
+        return "allow_downgrade_transfer"
+    return "allow_transfer"
+
+
+# ---------------------------------------------------------------------------
 # 5. Knowledge Curation Gate (64 states -> KnowledgeCurationGateMatrix.lean)
 # ---------------------------------------------------------------------------
 

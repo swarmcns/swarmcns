@@ -693,8 +693,11 @@ CORE_LEDGER_STAGES: frozenset[str] = frozenset({"PAP", "CRM", "IDE", "WCH", "NOT
 # without being inspected by the other.
 CARD_RELATION_METADATA_KEYS: tuple[str, ...] = (
     "moved_to",
+    "moved_from",
     "promoted_from",
     "depends_on",
+    "depends_on_repo",
+    "inherited_from",
     "spec",
     "evidence",
     "related",
@@ -756,6 +759,8 @@ V19_CARD_SCHEMA: dict[str, str] = {
     "valid_until": "date",
     "ttl_days": "int",
     "depends_on_repo": "list[str]",
+    "moved_from": "str",
+    "inherited_from": "str",
     "schedule": "str",
     "depends_on_decision": "list[str]",
     "awaiting_decision": "str",

@@ -302,6 +302,163 @@ def is_cross_mount_ref(raw: Any) -> bool:
     return isinstance(raw, str) and raw.startswith("cns://")
 
 
+def is_cross_repo_uri(raw: Any) -> bool:
+    """Return True iff ``raw`` is a ``cns+repo://<slug>/...`` cross-repository URI string."""
+    return isinstance(raw, str) and raw.startswith("cns+repo://")
+
+
+def is_enclave_uri(raw: Any) -> bool:
+    """Return True iff ``raw`` is an enclave-only ``cns+enc://<slug>/...`` URI string."""
+    return isinstance(raw, str) and raw.startswith("cns+enc://")
+
+
+_URI_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_URI_EPOCH_RE = re.compile(r"^[1-9][0-9]{0,7}$")
+_URI_ENCLAVE_HANDLE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_URI_ENCLAVE_KINDS: frozenset[str] = frozenset({"card", "decision", "spec", "obj"})
+
+
+def _parse_uri_query_pins(
+    query: str,
+    *,
+    raw: str,
+    allow_kind: bool = False,
+) -> tuple[int | None, str | None, str | None]:
+    """Strictly parse optional ``?ep=<N>&sha256=<hex64>[&kind=<k>]`` query pins."""
+    if not query:
+        return None, None, None
+    ep_pin: int | None = None
+    sha_pin: str | None = None
+    kind_pin: str | None = None
+    allowed_keys = {"ep", "sha256"} | ({"kind"} if allow_kind else set())
+    for pair in query.split("&"):
+        if not pair or "=" not in pair:
+            raise CrossRepoError(f"Invalid query parameter {pair!r} in {raw!r}")
+        k, v = pair.split("=", 1)
+        if k not in allowed_keys:
+            raise CrossRepoError(f"Unsupported query parameter {k!r} in {raw!r}")
+        if k == "ep":
+            if ep_pin is not None or not _URI_EPOCH_RE.fullmatch(v):
+                raise CrossRepoError(f"Invalid ep pin {v!r} in {raw!r}")
+            ep_pin = int(v)
+        elif k == "sha256":
+            if sha_pin is not None or not _URI_SHA256_RE.fullmatch(v):
+                raise CrossRepoError(f"Invalid sha256 pin {v!r} in {raw!r}")
+            sha_pin = v
+        elif k == "kind":
+            if kind_pin is not None or v not in _URI_ENCLAVE_KINDS:
+                raise CrossRepoError(f"Invalid kind pin {v!r} in {raw!r}")
+            kind_pin = v
+    return ep_pin, sha_pin, kind_pin
+
+
+def parse_cross_repo_uri(raw: str) -> dict[str, Any]:
+    """Parse and strictly validate ``cns+repo://<slug>/<backend>/<mount>/<logical_key>[?ep=<N>&sha256=<hex64>]``.
+
+    Rejects ``backend == 'git_enclave'`` so enclave targets cannot masquerade as plaintext refs.
+    """
+    if not isinstance(raw, str) or not raw:
+        raise CrossRepoError(f"Invalid cross-repo URI {raw!r}: expected non-empty string")
+    if _has_control_or_whitespace(raw) or "\x00" in raw or "\\" in raw or "~" in raw or ".." in raw or "@" in raw:
+        raise CrossRepoError(f"Invalid cross-repo URI {raw!r}: unsafe characters disallowed")
+    if not raw.startswith("cns+repo://"):
+        raise CrossRepoError(f"Invalid cross-repo URI {raw!r}: must use 'cns+repo://' scheme")
+    body = raw[len("cns+repo://") :]
+    if "#" in body:
+        raise CrossRepoError(f"Invalid cross-repo URI {raw!r}: fragments disallowed")
+    path_part, _, query_part = body.partition("?")
+    parts = path_part.split("/", 3)
+    if len(parts) != 4 or any(not p for p in parts):
+        raise CrossRepoError(
+            f"Invalid cross-repo URI {raw!r}: expected 'cns+repo://<slug>/<backend>/<mount>/<logical_key>'"
+        )
+    slug, backend, mount, logical_key = parts
+    if not REPO_SLUG_RE.fullmatch(slug) or ".." in slug or slug.endswith("."):
+        raise CrossRepoError(f"Invalid repository slug {slug!r} in {raw!r}")
+    if backend == "git_enclave":
+        raise CrossRepoError(
+            f"Invalid cross-repo URI {raw!r}: backend 'git_enclave' must use enclave-only 'cns+enc://' scheme"
+        )
+    cs = _storage_spi()
+    try:
+        obj_ref = cs.ObjRef.from_uri(f"cns://{backend}/{mount}/{logical_key}")
+    except cs.InvalidObjRefError as exc:
+        raise CrossRepoError(f"Invalid cross-repo URI {raw!r}: {exc}") from exc
+    ep_pin, sha_pin, _ = _parse_uri_query_pins(query_part, raw=raw, allow_kind=False)
+    return {
+        "raw": raw,
+        "scheme": "cns+repo",
+        "slug": slug,
+        "backend": obj_ref.backend,
+        "mount": obj_ref.mount,
+        "logical_key": obj_ref.logical_key,
+        "epoch_pin": ep_pin,
+        "sha256_pin": sha_pin,
+        "uri": raw,
+    }
+
+
+def parse_enclave_uri(raw: str) -> dict[str, Any]:
+    """Parse and strictly validate ``cns+enc://<slug>/<enclave_handle>/<lobj_or_key>[?ep=<N>&sha256=<hex64>&kind=...]``.
+
+    Enclave URIs are permitted ONLY inside encrypted enclave payloads and banned in plaintext by PRIV-06/ENC-03.
+    """
+    if not isinstance(raw, str) or not raw:
+        raise CrossRepoError(f"Invalid enclave URI {raw!r}: expected non-empty string")
+    if _has_control_or_whitespace(raw) or "\x00" in raw or "\\" in raw or "~" in raw or ".." in raw or "@" in raw:
+        raise CrossRepoError(f"Invalid enclave URI {raw!r}: unsafe characters disallowed")
+    if not raw.startswith("cns+enc://"):
+        raise CrossRepoError(f"Invalid enclave URI {raw!r}: must use 'cns+enc://' scheme")
+    body = raw[len("cns+enc://") :]
+    if "#" in body:
+        raise CrossRepoError(f"Invalid enclave URI {raw!r}: fragments disallowed")
+    path_part, _, query_part = body.partition("?")
+    parts = path_part.split("/", 2)
+    if len(parts) != 3 or any(not p for p in parts):
+        raise CrossRepoError(
+            f"Invalid enclave URI {raw!r}: expected 'cns+enc://<slug>/<enclave_handle>/<lobj_or_key>'"
+        )
+    slug, handle, lobj_or_key = parts
+    if not REPO_SLUG_RE.fullmatch(slug) or ".." in slug or slug.endswith("."):
+        raise CrossRepoError(f"Invalid repository slug {slug!r} in {raw!r}")
+    if not _URI_ENCLAVE_HANDLE_RE.fullmatch(handle):
+        raise CrossRepoError(f"Invalid enclave handle {handle!r} in {raw!r}")
+    cs = _storage_spi()
+    try:
+        cs.validate_logical_key(lobj_or_key)
+    except cs.InvalidObjRefError as exc:
+        raise CrossRepoError(f"Invalid enclave object key {lobj_or_key!r} in {raw!r}: {exc}") from exc
+    ep_pin, sha_pin, kind_pin = _parse_uri_query_pins(query_part, raw=raw, allow_kind=True)
+    return {
+        "raw": raw,
+        "scheme": "cns+enc",
+        "slug": slug,
+        "backend": "git_enclave",
+        "enclave_handle": handle,
+        "mount": handle,
+        "logical_key": lobj_or_key,
+        "epoch_pin": ep_pin,
+        "sha256_pin": sha_pin,
+        "target_kind": kind_pin or "obj",
+        "uri": raw,
+    }
+
+
+def parse_any_cross_cns_ref(raw: str) -> dict[str, Any]:
+    """Normalize any supported cross-CNS reference into a canonical typed dictionary."""
+    if is_enclave_uri(raw):
+        return parse_enclave_uri(raw)
+    if is_cross_repo_uri(raw):
+        return parse_cross_repo_uri(raw)
+    if is_cross_mount_ref(raw):
+        out = dict(parse_cross_mount_ref(raw))
+        out["scheme"] = "cns"
+        return out
+    out = dict(parse_cross_repo_ref(raw))
+    out["scheme"] = "legacy_slug"
+    return out
+
+
 def parse_cross_mount_ref(raw: str) -> dict[str, str]:
     """Parse and validate a read-only cross-mount ``cns://<backend>/<mount>/<logical_key>`` ObjRef."""
     if not isinstance(raw, str) or not raw:
@@ -1088,7 +1245,9 @@ def _is_foreign_card_private(
     except ValueError:
         return True
 
-    if rel_card.startswith((".eos-local/", "internal/")) or rel_ep.startswith((".eos-local/", "internal/")):
+    if rel_card.startswith((".eos-local/", ".cns-local/", ".cns-enclaves/", "internal/")) or rel_ep.startswith(
+        (".eos-local/", ".cns-local/", ".cns-enclaves/", "internal/")
+    ):
         return True
 
     try:
@@ -1295,9 +1454,66 @@ def resolve_cross_mount_dependency(
     local_root = Path(local_repo_root).expanduser().resolve()
     reg = store_registry if store_registry is not None else cs.StoreRegistry.for_repo(local_root)
 
+    def _opaque_unavailable_result() -> dict[str, Any]:
+        escalate = bool(blocked_hours is not None and blocked_hours >= eff_stall)
+        return {
+            "ref": obj_ref.uri,
+            "ref_kind": "obj_ref",
+            "slug": obj_ref.mount,
+            "mount": obj_ref.mount,
+            "backend": obj_ref.backend,
+            "logical_key": obj_ref.logical_key,
+            "satisfied": False,
+            "opaque": True,
+            "reachable": False,
+            "security_ok": True,
+            "foreign_status": None,
+            "foreign_title": None,
+            "foreign_path": None,
+            "escalate_attention": escalate,
+            "escalation_kind": "cross_repo_opaque_stall" if escalate else None,
+            "blocked_hours": round(blocked_hours, 2) if blocked_hours is not None else None,
+            "stall_hours": eff_stall,
+            "reason": "opaque_unavailable",
+        }
+
+    # Pre-check viewer clearance BEFORE provider_for() or provider.read() so unauthorized
+    # viewers cannot distinguish missing mounts, missing objects, or locked targets.
+    mount_scope_guess = f"mount:{obj_ref.mount}"
+    low_lk = obj_ref.logical_key.replace("\\", "/").lower()
+    lk_is_private_path = (
+        ".cns-local/" in low_lk
+        or ".eos-local/" in low_lk
+        or ".cns-enclaves/" in low_lk
+        or "internal/private/" in low_lk
+        or "internal/founder-private/" in low_lk
+    )
+    if obj_ref.backend == "git_enclave":
+        viewer_cleared_for_mount = bool(
+            eff_viewer.can_see(mount_scope_guess)
+            or (not getattr(eff_viewer, "multi_user", False) and eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE))
+        )
+    elif lk_is_private_path:
+        viewer_cleared_for_mount = bool(
+            eff_viewer.can_see(mount_scope_guess)
+            or eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE)
+        )
+    else:
+        viewer_cleared_for_mount = bool(
+            eff_viewer.can_see(mount_scope_guess)
+            or eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE)
+            or eff_viewer.can_see(cs.SCOPE_REPO_PRIVATE)
+            or eff_viewer.can_see(cs.SCOPE_PUBLIC)
+        )
+
+    if not viewer_cleared_for_mount:
+        return _opaque_unavailable_result()
+
     try:
         provider = reg.provider_for(obj_ref)
     except Exception as exc:  # noqa: BLE001
+        if obj_ref.backend == "git_enclave" or not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE):
+            return _opaque_unavailable_result()
         escalate = bool(blocked_hours is not None and blocked_hours >= eff_stall)
         return {
             "ref": obj_ref.uri,
@@ -1321,9 +1537,15 @@ def resolve_cross_mount_dependency(
             "error": str(exc),
         }
 
+    is_restricted_viewer = not (
+        eff_viewer.can_see(mount_scope_guess) or eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE)
+    )
+
     try:
         res = provider.read(obj_ref, viewer=eff_viewer)
     except (cs.ArtifactNotFoundError, FileNotFoundError):
+        if obj_ref.backend == "git_enclave" or is_restricted_viewer:
+            return _opaque_unavailable_result()
         escalate = bool(blocked_hours is not None and blocked_hours >= eff_stall)
         return {
             "ref": obj_ref.uri,
@@ -1346,6 +1568,8 @@ def resolve_cross_mount_dependency(
             "reason": "not_found",
         }
     except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        if is_restricted_viewer:
+            return _opaque_unavailable_result()
         escalate = bool(blocked_hours is not None and blocked_hours >= eff_stall)
         return {
             "ref": obj_ref.uri,
@@ -1369,6 +1593,8 @@ def resolve_cross_mount_dependency(
         }
 
     if isinstance(res, (cs.Locked, cs.Redacted)):
+        if obj_ref.backend == "git_enclave" or is_restricted_viewer:
+            return _opaque_unavailable_result()
         escalate = bool(blocked_hours is not None and blocked_hours >= eff_stall)
         return {
             "ref": obj_ref.uri,
@@ -1446,6 +1672,68 @@ def resolve_cross_mount_dependency(
     }
 
 
+def _extract_epic_card_from_logical_key(logical_key: str) -> tuple[str, str] | None:
+    """Extract ``(epic_id, card_id)`` from canonical ObjRef or shorthand logical keys."""
+    parts = [p for p in str(logical_key or "").strip().strip("/").split("/") if p]
+    if len(parts) < 2:
+        return None
+    card_id = parts[-1]
+    if card_id.endswith(".md"):
+        card_id = card_id[:-3]
+    if not card_id:
+        return None
+    epic_id = None
+    for seg in parts[:-1]:
+        if seg.startswith("EPIC_"):
+            epic_id = seg
+            break
+    if epic_id is None:
+        for seg in reversed(parts[:-1]):
+            if seg not in ("specs", "_cns", "_eos", "work", "archive", "trash"):
+                epic_id = seg
+                break
+    if not epic_id:
+        return None
+    return (epic_id, card_id)
+
+
+def _resolve_cross_repo_uri_with_registry(
+    ref: str,
+    *,
+    reg_info: Mapping[str, Any],
+    verify_trust: bool,
+    now_dt: datetime,
+    stall_hours: float,
+    blocked_since_dt: datetime | None,
+    trust_cache: dict[Path, tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    parsed_u = parse_cross_repo_uri(ref)
+    pair = _extract_epic_card_from_logical_key(parsed_u["logical_key"])
+    if pair is None:
+        raise CrossRepoError(
+            f"Cross-repo URI {ref!r} logical_key {parsed_u['logical_key']!r} does not identify an <EPIC>/<CARD> target"
+        )
+    eid, cid = pair
+    leg_ref = f"{parsed_u['slug']}:{eid}/{cid}"
+    res = _resolve_with_prepared_registry(
+        leg_ref,
+        reg_info=reg_info,
+        verify_trust=verify_trust,
+        now_dt=now_dt,
+        stall_hours=stall_hours,
+        blocked_since_dt=blocked_since_dt,
+        trust_cache=trust_cache,
+    )
+    res["ref"] = parsed_u["raw"]
+    res["ref_kind"] = "cross_repo_uri"
+    res["backend"] = parsed_u["backend"]
+    res["mount"] = parsed_u["mount"]
+    res["logical_key"] = parsed_u["logical_key"]
+    res["epoch_pin"] = parsed_u["epoch_pin"]
+    res["sha256_pin"] = parsed_u["sha256_pin"]
+    return res
+
+
 def resolve_cross_repo_dependency(
     ref: str,
     *,
@@ -1460,7 +1748,11 @@ def resolve_cross_repo_dependency(
     store_registry: Any = None,
     viewer: Any = None,
 ) -> dict[str, Any]:
-    """Resolve one ``depends_on_repo:`` reference (legacy slug or ``cns://`` ObjRef) strictly read-only and lock-free."""
+    """Resolve one ``depends_on_repo:`` reference (legacy slug, ``cns+repo://``, or ``cns://`` ObjRef) strictly read-only and lock-free."""
+    if is_enclave_uri(ref):
+        raise CrossRepoError(
+            "Enclave-only 'cns+enc://' URI is forbidden in plaintext cross-repo dependencies (PRIV-06/ENC-03)."
+        )
     if is_cross_mount_ref(ref):
         return resolve_cross_mount_dependency(
             ref,
@@ -1480,6 +1772,15 @@ def resolve_cross_repo_dependency(
         if blocked_since is not None
         else _extract_local_blocked_since(local_card_meta)
     )
+    if is_cross_repo_uri(ref):
+        return _resolve_cross_repo_uri_with_registry(
+            ref,
+            reg_info=reg_info,
+            verify_trust=verify_trust,
+            now_dt=now_dt,
+            stall_hours=stall_hours,
+            blocked_since_dt=blocked_dt,
+        )
     return _resolve_with_prepared_registry(
         ref,
         reg_info=reg_info,
@@ -1605,6 +1906,9 @@ def detect_cross_repo_cycles(
     max_depth: int = DEFAULT_MAX_CROSS_REPO_DEPTH,
     verify_trust: bool = True,
     global_home: Path | None = None,
+    viewer: Any = None,
+    exclude_private: bool | None = None,
+    local_exclude_private: bool = False,
 ) -> dict[str, Any]:
     """Bounded DFS across multi-repo card graphs detecting cycles and depth > 8 overflows."""
     if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
@@ -1629,6 +1933,19 @@ def detect_cross_repo_cycles(
     trust_cache: dict[Path, tuple[bool, str]] = {}
     errors: list[str] = []
 
+    viewer_excludes_private = False
+    if viewer is not None:
+        cs = _storage_spi()
+        viewer_excludes_private = bool(
+            getattr(viewer, "is_static_export", False)
+            or not viewer.can_see(cs.SCOPE_LOCAL_PRIVATE)
+        )
+    if exclude_private is not None:
+        eff_exclude_private = bool(exclude_private) or viewer_excludes_private
+    else:
+        eff_exclude_private = viewer_excludes_private
+    eff_local_exclude_private = bool(eff_exclude_private or local_exclude_private)
+
     def _get_repo_cards(slug: str) -> dict[tuple[str, str], dict[str, Any]] | None:
         if slug in repo_cards_cache:
             return repo_cards_cache[slug]
@@ -1640,7 +1957,8 @@ def detect_cross_repo_cycles(
                 trust_cache[rpath] = _verify_target_repo_trust(rpath)
             if not trust_cache[rpath][0]:
                 return None
-        loaded = _load_repo_card_edges_readonly(rpath, exclude_private=False)
+        ex_flag = eff_local_exclude_private if slug == clean_local_slug else eff_exclude_private
+        loaded = _load_repo_card_edges_readonly(rpath, exclude_private=ex_flag)
         repo_cards_cache[slug] = loaded
         return loaded
 
@@ -1655,6 +1973,24 @@ def detect_cross_repo_cycles(
         meta = info["meta"]
         out: list[tuple[str, str, str]] = []
         for raw_xref in _coerce_dep_list(meta.get("depends_on_repo")):
+            if is_enclave_uri(raw_xref):
+                errors.append(f"{slug}:{eid}/{cid}: enclave-only cns+enc:// URI forbidden in plaintext depends_on_repo")
+                continue
+            if is_cross_mount_ref(raw_xref):
+                try:
+                    parse_cross_mount_ref(raw_xref)
+                except CrossRepoError as exc:
+                    errors.append(f"{slug}:{eid}/{cid}: {exc}")
+                continue
+            if is_cross_repo_uri(raw_xref):
+                try:
+                    u = parse_cross_repo_uri(raw_xref)
+                    pair = _extract_epic_card_from_logical_key(u["logical_key"])
+                    if pair is not None:
+                        out.append((u["slug"], pair[0], pair[1]))
+                except CrossRepoError as exc:
+                    errors.append(f"{slug}:{eid}/{cid}: {exc}")
+                continue
             try:
                 parsed = parse_cross_repo_ref(raw_xref)
             except CrossRepoError as exc:
@@ -1847,6 +2183,10 @@ def evaluate_repo_cross_links(
                 unmet_refs.append(str(raw_item))
                 continue
             try:
+                if is_enclave_uri(raw_item):
+                    raise CrossRepoError(
+                        "Enclave-only 'cns+enc://' URI is forbidden in plaintext depends_on_repo (PRIV-06/ENC-03)."
+                    )
                 if is_cross_mount_ref(raw_item):
                     res = resolve_cross_mount_dependency(
                         raw_item,
@@ -1857,6 +2197,16 @@ def evaluate_repo_cross_links(
                         stall_hours=eff_stall,
                         blocked_since=blocked_since_dt,
                         local_card_meta=meta,
+                    )
+                elif is_cross_repo_uri(raw_item):
+                    res = _resolve_cross_repo_uri_with_registry(
+                        raw_item,
+                        reg_info=reg_info,
+                        verify_trust=verify_trust,
+                        now_dt=now_dt,
+                        stall_hours=eff_stall,
+                        blocked_since_dt=blocked_since_dt,
+                        trust_cache=trust_cache,
                     )
                 else:
                     res = _resolve_with_prepared_registry(
@@ -1963,6 +2313,9 @@ def evaluate_repo_cross_links(
         max_depth=max_depth,
         verify_trust=verify_trust,
         global_home=global_home,
+        viewer=viewer,
+        exclude_private=None,
+        local_exclude_private=bool(exclude_private),
     )
     cycles = list(cycle_rep.get("cycles") or [])
     depth_exceeded = list(cycle_rep.get("depth_exceeded") or [])

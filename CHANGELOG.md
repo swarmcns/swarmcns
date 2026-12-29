@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.16.0 — 2026-12-29
+
+### Added
+- **Cross-CNS Transfer & 4-Topology Federated Links SPI (`framework/cns_config.py`, `framework/cns_cross_repo.py`, `framework/cns_privacy.py`, `framework/cns_recall.py`, `framework/cns_storage_relocate.py`, `framework/epic.py`, `framework/cns_v19_gates.py`):**
+  - Added canonical 4-form cross-CNS URI parsers (`is_cross_repo_uri`, `is_enclave_uri`, `parse_cross_repo_uri` banning `git_enclave`, `parse_enclave_uri`, `parse_any_cross_cns_ref`) and `depends_on_repo`, `moved_from`, and `inherited_from` relation metadata across `CARD_RELATION_METADATA_KEYS`, `V19_CARD_SCHEMA`, `validate_card_schema()`, `resolve_moved_to()`, `status ... moved`, and `validate_decisions()` (`inherited_from` stubs with `PRIV-06`/`ENC-03` enclave-URI bans).
+  - Enforced non-oracle `opaque_unavailable` cross-mount dependency resolution (pre-checking viewer clearance before `provider_for()`/`provider.read()` while preserving solo `ViewerContext.local_cli()`), extended `PRIV-06` body/link scans and Hebbian CRDT identifier filters to catch concrete `cns+enc://`, `enclave://`, `cns://git_enclave/`, and `.cns-enclaves/` references, and added opt-in `--federated` recall (`cns recall --federated` and MCP `cns_recall_related(federated=True)`).
+  - Added `cns_recall.prune_hebbian_edges()` (pruning SQLite reinforcement + recent-exposure tables and own-device `.cns-hebbian/` CRDT logs via `ArtifactStoreProvider`, plus peer residual detection) and `cns_storage_relocate.relocate_mount(..., suppress_source_markers=True)` (zero destination pointers leaked onto source, `relocated_opaque` support across `cns_storage_git.py`, `cns_storage_sqlite.py`, `epic.py`, `cns_scale.py`, and `cns_triggers.py`).
+- **100% Live-Exported Lean 4 Formal Parity & 23rd TLA+ Model (`scripts/export_cns_tables_to_lean.py`, `scripts/check_cns_invariants.py`, `formal/lean/CnsFormal/`, `formal/tla/CnsCrossRepoTransfer.tla`):**
+  - Closed all table-to-model Lean parity seams: replaced all bare `assert` statements in `scripts/export_cns_tables_to_lean.py` with explicit `RuntimeError` checks (safe under `python3 -O`), converted the remaining 7 hand-maintained Lean matrices (`MountRelocationGateMatrix`, `LensPluginGateMatrix`, `ActionPolicyGateMatrix`, `SingleUseApprovalGateMatrix`, `CredentialGatewayGateMatrix`, `PodLifecycleGateMatrix`, `A2aProfileGateMatrix`) to 100% live-Python export with zero disk self-reads, and added `CrossCnsFederatedLinkMatrix.lean` (`#115`, `1,024` states) and `TransferPostureDowngradeMatrix.lean` (`#116`, `384` states) — reaching **`116` Lean 4 proof modules (`1,001` public / `204` private / `1,205` total theorems, `0 sorry`, `0 axiom`, zero Mathlib, `116/116` live-exported)**.
+  - Added AST CI ratchets in `scripts/check_cns_invariants.py` banning bare `ast.Assert` in `export_cns_tables_to_lean.py`, executing exporter `--check` under `python3 -O`, enforcing 100% `formal/lean/CnsFormal/*.lean` live registration, and requiring `table_matches_model`/`table_eq_model` on every `eval*Model`.
+  - Added the 23rd TLA+ concurrency model `formal/tla/CnsCrossRepoTransfer.tla` (`51/51` TLC configs PASS, verifying parity-before-shred, pre-shred rollback, post-shred crash-resume, and non-overridable shred+tombstone denial).
+
+### Fixed
+- **HTTP MCP Scope-Clearance Remediation & Multi-Extension Cache Resilience (`framework/cns_mcp.py`):**
+  - Tagged MCP viewer-clearance `PrivacyPolicyError` raises with `decision="deny_mcp_scope_clearance"` so `_remediation_hint()` gives accurate `allowed_scopes` / bearer-token guidance instead of misleading gitignored-stream errors, preserved `is_http=self.is_http` across `_with_repo_root()`, extended `_scrub_cns_uris()` to redact `cns+repo://`, `cns+enc://`, and `enclave://` URIs alongside `cns://`, and prevented transient extension `deny_trust_pin`/`error_load`/`error_hook` rejections from permanently poisoning `_ext_cache_gen` across restarts (logging rejections clearly and recovering automatically on the next request).
+
 ## 2.15.1 — 2026-12-29
 
 ### Fixed

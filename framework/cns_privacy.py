@@ -4077,7 +4077,19 @@ def check_priv06_references(
         while norm.startswith("./"):
             norm = norm[2:]
         low = norm.lower()
-        if any(p in low for p in (".cns-local/", ".eos-local/", "internal/private/", "internal/founder-private/")):
+        if any(
+            p in low
+            for p in (
+                ".cns-local/",
+                ".eos-local/",
+                ".cns-enclaves/",
+                "internal/private/",
+                "internal/founder-private/",
+                "cns+enc://",
+                "enclave://",
+                "cns://git_enclave/",
+            )
+        ):
             return ("private storage path", val)
         if priv_storage_root and (low == priv_storage_root.lower() or (priv_storage_root.lower() + "/") in low):
             return ("private storage root", val)
@@ -4191,6 +4203,15 @@ def check_priv06_references(
         ):
             for m in re.finditer(pat_str, prose_only):
                 _add_body_hit("private path", m.group(0), eff_body, m.group(0))
+
+        # Concrete enclave URIs / storage paths are forbidden anywhere in plaintext bodies (PRIV-06 / ENC-03)
+        for enc_label, enc_pat in (
+            ("enclave URI", r"(?:cns\+enc|enclave)://[A-Za-z0-9._-]+/[^\s`'\"\)\]},;]+"),
+            ("enclave mount URI", r"cns://git_enclave/[A-Za-z0-9._-]+(?:/[^\s`'\"\)\]},;]+)?"),
+            ("enclave storage path", r"\.cns-enclaves/[A-Za-z0-9._-]+(?:/[^\s`'\"\)\]},;]+)?"),
+        ):
+            for m_enc in re.finditer(enc_pat, eff_body, flags=re.IGNORECASE):
+                _add_body_hit(enc_label, m_enc.group(0), eff_body, m_enc.group(0), idx=m_enc.start())
 
     def _render(h: dict[str, Any]) -> str:
         ref_txt = private_ref_token(h["ref"]) if redact else repr(h["ref"])

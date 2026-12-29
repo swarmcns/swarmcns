@@ -614,7 +614,20 @@ def _build_manual_cleanup_steps(
     target_mount: str,
     *,
     archived: bool,
+    suppress_source_markers: bool = False,
 ) -> tuple[str, ...]:
+    if suppress_source_markers:
+        if archived:
+            return (
+                "Verify all relocated artifacts on the destination mount before retiring the opaque source archive.",
+                f"Inspect reversible archive under {repo_root / RELOCATED_ARCHIVE_ROOT / f'{source_mount}_opaque' / prefix}.",
+                "Permanent removal is never automatic; run manual cleanup only after independent verification.",
+            )
+        return (
+            f"Source mount '{source_mount}' remains read-only with destination pointers suppressed (opaque marker only).",
+            "Verify destination parity and re-run `cns ready`, `cns find`, `cns recall`, and `cns validate --strict`.",
+            "To reversibly archive the old source without deleting files, re-run with `--archive-source` or move manually after review.",
+        )
     if archived:
         return (
             f"Verify all relocated artifacts on mount '{target_mount}' before retiring archive.",
@@ -647,6 +660,7 @@ def relocate_mount(
     target_snapshot_provider: SnapshotProvider | None = None,
     extra_authoritative_refs: Sequence[ObjRef | str] = (),
     viewer: ViewerContext | None = None,
+    suppress_source_markers: bool = False,
     _allow_destructive_cleanup: bool = False,
     _parity_fault_injector: Callable[[dict[str, bytes]], None] | None = None,
 ) -> RelocationResult:
@@ -881,16 +895,18 @@ def relocate_mount(
             )
 
         if not dry_run:
+            marker_obj: dict[str, Any] = {
+                "state": "quiesced",
+                "read_only": True,
+                "source_mount": src_mount,
+                "epic_id": epic_id,
+                "prefix": prefix,
+                "started_at": _utc_now_iso(),
+            }
+            if not suppress_source_markers:
+                marker_obj["relocating_to"] = tgt_mount
             marker_payload = json.dumps(
-                {
-                    "state": "quiesced",
-                    "read_only": True,
-                    "relocating_to": tgt_mount,
-                    "source_mount": src_mount,
-                    "epic_id": epic_id,
-                    "prefix": prefix,
-                    "started_at": _utc_now_iso(),
-                },
+                marker_obj,
                 indent=2,
                 sort_keys=True,
             ) + "\n"
@@ -1036,15 +1052,17 @@ def relocate_mount(
             if s.logical_key == d.logical_key and s.size_bytes == d.size_bytes and s.sha256 == d.sha256
         )
         if verified_count != len(src_digests) or src_manifest_sha != tgt_manifest_sha:
+            abort_obj: dict[str, Any] = {
+                "state": "aborted_parity_mismatch",
+                "read_only": False,
+                "source_manifest_sha256": src_manifest_sha,
+                "target_manifest_sha256": tgt_manifest_sha,
+                "aborted_at": _utc_now_iso(),
+            }
+            if not suppress_source_markers:
+                abort_obj["relocating_to"] = tgt_mount
             abort_payload = json.dumps(
-                {
-                    "state": "aborted_parity_mismatch",
-                    "read_only": False,
-                    "relocating_to": tgt_mount,
-                    "source_manifest_sha256": src_manifest_sha,
-                    "target_manifest_sha256": tgt_manifest_sha,
-                    "aborted_at": _utc_now_iso(),
-                },
+                abort_obj,
                 indent=2,
                 sort_keys=True,
             ) + "\n"
@@ -1099,46 +1117,63 @@ def relocate_mount(
         )
 
         cutover_at = _utc_now_iso()
-        tombstone_doc = json.dumps(
-            {
-                "tombstone": True,
-                "read_only": True,
-                "epic_id": epic_id,
-                "prefix": prefix,
-                "source_mount": src_mount,
-                "source_backend": src_caps.backend_id,
-                "target_mount": tgt_mount,
-                "target_backend": tgt_caps.backend_id,
-                "object_count": len(src_digests),
-                "manifest_sha256": tgt_manifest_sha,
-                "cutover_at": cutover_at,
-                "relocated_to": f"cns://{tgt_caps.backend_id}/{tgt_mount}/{prefix}",
-            },
-            indent=2,
-            sort_keys=True,
-        ) + "\n"
-        src_store.write_cas(
-            src_tombstone_ref,
-            tombstone_doc,
-            expected_version=UNCONDITIONAL,
-            scope_id=SCOPE_REPO_PRIVATE,
-        )
-        # Clear active relocating marker to finalized relocated status.
-        src_store.write_cas(
-            marker_ref,
-            json.dumps(
+        if not suppress_source_markers:
+            tombstone_doc = json.dumps(
                 {
-                    "state": "relocated",
+                    "tombstone": True,
                     "read_only": True,
-                    "relocated_to": tgt_mount,
+                    "epic_id": epic_id,
+                    "prefix": prefix,
+                    "source_mount": src_mount,
+                    "source_backend": src_caps.backend_id,
+                    "target_mount": tgt_mount,
+                    "target_backend": tgt_caps.backend_id,
+                    "object_count": len(src_digests),
+                    "manifest_sha256": tgt_manifest_sha,
                     "cutover_at": cutover_at,
+                    "relocated_to": f"cns://{tgt_caps.backend_id}/{tgt_mount}/{prefix}",
                 },
                 indent=2,
                 sort_keys=True,
-            ) + "\n",
-            expected_version=UNCONDITIONAL,
-            scope_id=SCOPE_REPO_PRIVATE,
-        )
+            ) + "\n"
+            src_store.write_cas(
+                src_tombstone_ref,
+                tombstone_doc,
+                expected_version=UNCONDITIONAL,
+                scope_id=SCOPE_REPO_PRIVATE,
+            )
+            # Clear active relocating marker to finalized relocated status.
+            src_store.write_cas(
+                marker_ref,
+                json.dumps(
+                    {
+                        "state": "relocated",
+                        "read_only": True,
+                        "relocated_to": tgt_mount,
+                        "cutover_at": cutover_at,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ) + "\n",
+                expected_version=UNCONDITIONAL,
+                scope_id=SCOPE_REPO_PRIVATE,
+            )
+        else:
+            # Privacy-suppressed cutover (e.g. --shred-source): zero destination pointer on source.
+            src_store.write_cas(
+                marker_ref,
+                json.dumps(
+                    {
+                        "state": "relocated_opaque",
+                        "read_only": True,
+                        "cutover_at": cutover_at,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ) + "\n",
+                expected_version=UNCONDITIONAL,
+                scope_id=SCOPE_REPO_PRIVATE,
+            )
         phases_completed.append("ATOMIC_CUTOVER")
 
         # ------------------------------------------------------------------
@@ -1146,7 +1181,11 @@ def relocate_mount(
         # ------------------------------------------------------------------
         archived_count = 0
         if archive_source:
-            archive_base = f"{RELOCATED_ARCHIVE_ROOT}/{src_mount}_to_{tgt_mount}"
+            archive_base = (
+                f"{RELOCATED_ARCHIVE_ROOT}/{src_mount}_opaque"
+                if suppress_source_markers
+                else f"{RELOCATED_ARCHIVE_ROOT}/{src_mount}_to_{tgt_mount}"
+            )
             for digest in src_digests:
                 s_ref = ObjRef(backend=src_caps.backend_id, mount=src_mount, logical_key=digest.logical_key)
                 a_ref = ObjRef(
@@ -1164,7 +1203,12 @@ def relocate_mount(
                 archived_count += 1
 
         cleanup_steps = _build_manual_cleanup_steps(
-            root, prefix, src_mount, tgt_mount, archived=archive_source
+            root,
+            prefix,
+            src_mount,
+            tgt_mount,
+            archived=archive_source,
+            suppress_source_markers=suppress_source_markers,
         )
         hook_summary = _invoke_relocation_hooks_if_active(
             root,
@@ -1202,7 +1246,7 @@ def relocate_mount(
             target_manifest_sha256=tgt_manifest_sha,
             archived_source_count=archived_count,
             config_path=cfg_rel,
-            tombstone_ref=src_tombstone_ref.uri,
+            tombstone_ref=None if suppress_source_markers else src_tombstone_ref.uri,
             manual_cleanup_steps=cleanup_steps,
             hook_summary=hook_summary,
             reason=f"Relocated {len(src_digests)} object(s) from {src_mount!r} to {tgt_mount!r} with 100% SHA-256 parity.",

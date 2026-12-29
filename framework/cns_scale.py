@@ -642,9 +642,21 @@ def _update_repo_config_storage(
 
 
 def _is_tombstoned_epic_dir(ep_dir: Path) -> bool:
-    """Return True if ``ep_dir`` carries a ``relocated_to.json`` tombstone."""
+    """Return True if ``ep_dir`` carries a ``relocated_to.json`` tombstone or opaque relocated marker."""
     meta_dir = cns_config.resolve_epic_meta_dir(ep_dir)
-    return (meta_dir / "relocated_to.json").is_file()
+    if (meta_dir / "relocated_to.json").is_file():
+        return True
+    reloc = meta_dir / ".relocating_to.json"
+    if reloc.is_file() and not reloc.is_symlink():
+        try:
+            txt = _spi_read_text(ep_dir, reloc)
+            if txt:
+                raw = json.loads(txt)
+                if isinstance(raw, dict) and raw.get("state") in ("relocated", "relocated_opaque"):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
 
 
 def _repo_default_scope_policy(repo_root: Path) -> tuple[str, dict[str, Any], list[Any], Any]:

@@ -32,7 +32,9 @@ if str(FRAMEWORK_DIR) not in sys.path:
 if str(LEAN_MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(LEAN_MODULE_DIR))
 
+import cns_a2a  # noqa: E402
 import cns_acp  # noqa: E402
+import cns_action_policy  # noqa: E402
 import cns_ambient  # noqa: E402
 import cns_autopilot_kernel  # noqa: E402
 import cns_backlog  # noqa: E402
@@ -44,6 +46,7 @@ import cns_community  # noqa: E402
 import cns_config  # noqa: E402
 import cns_control_loops  # noqa: E402
 import cns_cortex  # noqa: E402
+import cns_cred_gateway  # noqa: E402
 import cns_diff  # noqa: E402
 import cns_doctor  # noqa: E402
 import cns_email_cos  # noqa: E402
@@ -87,6 +90,7 @@ import cns_skills  # noqa: E402
 import cns_storage  # noqa: E402
 import cns_storage_governance  # noqa: E402
 import cns_storage_leases  # noqa: E402
+import cns_storage_relocate  # noqa: E402
 import cns_top  # noqa: E402
 import cns_triggers  # noqa: E402
 import cns_trust  # noqa: E402
@@ -8745,6 +8749,15 @@ def generate_lean_files() -> dict[str, str]:
         "CnsFormal/PodCheckpointFailoverGateMatrix.lean": render_pod_checkpoint_failover_gate_matrix_lean(),
         "CnsFormal/ExternalEventWakeGateMatrix.lean": render_external_event_wake_gate_matrix_lean(),
         "CnsFormal/InboundWebhookGateMatrix.lean": render_inbound_webhook_gate_matrix_lean(),
+        "CnsFormal/MountRelocationGateMatrix.lean": render_mount_relocation_gate_matrix_lean(),
+        "CnsFormal/LensPluginGateMatrix.lean": render_lens_plugin_gate_matrix_lean(),
+        "CnsFormal/ActionPolicyGateMatrix.lean": render_action_policy_gate_matrix_lean(),
+        "CnsFormal/SingleUseApprovalGateMatrix.lean": render_single_use_approval_gate_matrix_lean(),
+        "CnsFormal/CredentialGatewayGateMatrix.lean": render_credential_gateway_gate_matrix_lean(),
+        "CnsFormal/PodLifecycleGateMatrix.lean": render_pod_lifecycle_gate_matrix_lean(),
+        "CnsFormal/A2aProfileGateMatrix.lean": render_a2a_profile_gate_matrix_lean(),
+        "CnsFormal/CrossCnsFederatedLinkMatrix.lean": render_cross_cns_federated_link_matrix_lean(),
+        "CnsFormal/TransferPostureDowngradeMatrix.lean": render_transfer_posture_downgrade_matrix_lean(),
     }
 
 
@@ -12607,7 +12620,8 @@ def render_tristate_validation_gate_matrix_lean() -> str:
                                         allow_inc,
                                         plugin_inc,
                                     )
-                                    assert res in outcomes, f"Unexpected outcome: {res!r}"
+                                    if res not in outcomes:
+                                        raise RuntimeError(f"Unexpected outcome: {res!r}")
                                     vals = ", ".join(
                                         "true" if b else "false"
                                         for b in (
@@ -12622,7 +12636,8 @@ def render_tristate_validation_gate_matrix_lean() -> str:
                                         )
                                     )
                                     arms.append(f"  | {vals} => TriStateVerdict.{res}")
-    assert len(arms) == 256, f"Expected 256 states, got {len(arms)}"
+    if len(arms) != 256:
+        raise RuntimeError(f"Expected 256 states, got {len(arms)}")
 
     lines = [
         "/-",
@@ -12765,14 +12780,16 @@ def render_scope_matched_dispatch_matrix_lean() -> str:
                                 has_cleared_parent,
                                 bypass_enabled,
                             )
-                            assert res in verdicts, f"Unexpected verdict: {res!r}"
+                            if res not in verdicts:
+                                raise RuntimeError(f"Unexpected verdict: {res!r}")
                             arms.append(
                                 f"  | TargetScopeTier.{tier_ctor[tier]}, ActorKind.{actor}, "
                                 f"{_lean_bool(actor_cleared)}, {_lean_bool(is_escape)}, "
                                 f"{_lean_bool(has_cleared_parent)}, {_lean_bool(bypass_enabled)} => "
                                 f"DispatchVerdict.{res}"
                             )
-    assert len(arms) == 192, f"Expected 192 states, got {len(arms)}"
+    if len(arms) != 192:
+        raise RuntimeError(f"Expected 192 states, got {len(arms)}")
 
     lines = [
         "/-",
@@ -13241,7 +13258,8 @@ def render_ref_sync_privacy_gate_matrix_lean() -> str:
                                 f"{_lean_bool(posture_ok)}, {_lean_bool(has_sec)}, {_lean_bool(push_ok)} => "
                                 f"RefSyncDecision.{dec}"
                             )
-    assert len(arms) == 144, f"Expected 144 states, got {len(arms)}"
+    if len(arms) != 144:
+        raise RuntimeError(f"Expected 144 states, got {len(arms)}")
 
     lines = [
         "/-",
@@ -13421,7 +13439,8 @@ def _render_extended_ref_sync_section(scope_ctor: dict[str, str]) -> list[str]:
                                 f"{_lean_bool(posture_ok)}, {_lean_bool(has_sec)}, {_lean_bool(push_ok)} => "
                                 f"ExtendedRefSyncDecision.{dec}"
                             )
-    assert len(ext_arms) == 288, f"Expected 288 extended states, got {len(ext_arms)}"
+    if len(ext_arms) != 288:
+        raise RuntimeError(f"Expected 288 extended states, got {len(ext_arms)}")
 
     split_lemmas: list[str] = []
     match_arms: list[str] = []
@@ -13594,7 +13613,8 @@ def render_join_consent_gate_matrix_lean() -> str:
                                 f"{_lean_bool(ver_ok)}, {_lean_bool(writable)}, {_lean_bool(write_pres)} => "
                                 f"JoinConsentDecision.{dec}"
                             )
-    assert len(arms) == 64, f"Expected 64 states, got {len(arms)}"
+    if len(arms) != 64:
+        raise RuntimeError(f"Expected 64 states, got {len(arms)}")
 
     lines = [
         "/-",
@@ -13758,7 +13778,8 @@ def render_worktree_safety_gate_matrix_lean() -> str:
                                             f"{_lean_bool(backup_ok)}, {_lean_bool(active_prune)}, "
                                             f"{_lean_bool(prune_conf)} => WorktreeSafetyDecision.{dec}"
                                         )
-    assert len(arms) == 512, f"Expected 512 states, got {len(arms)}"
+    if len(arms) != 512:
+        raise RuntimeError(f"Expected 512 states, got {len(arms)}")
 
     lines = [
         "/-",
@@ -13904,7 +13925,8 @@ def render_worktree_race_land_gate_matrix_lean() -> str:
                                             f"{_lean_bool(tgt_co)}, {_lean_bool(tgt_ok)}, "
                                             f"{_lean_bool(del_losers)} => WorktreeRaceLandDecision.{dec}"
                                         )
-    assert len(arms) == 512, f"Expected 512 states, got {len(arms)}"
+    if len(arms) != 512:
+        raise RuntimeError(f"Expected 512 states, got {len(arms)}")
 
     lines = [
         "/-",
@@ -15825,7 +15847,8 @@ def render_falsification_percolation_gate_matrix_lean() -> str:
                                         f"{_lean_bool(flip_fuse)}, {_lean_bool(halt)} => "
                                         f"FalsificationPercolationDecision.{dec}"
                                     )
-    assert len(arms) == 1024, f"Expected 1024 states, got {len(arms)}"
+    if len(arms) != 1024:
+        raise RuntimeError(f"Expected 1024 states, got {len(arms)}")
     if seen != set(decisions):
         raise RuntimeError(f"FalsificationPercolation missing decisions: {set(decisions) - seen}")
 
@@ -16069,7 +16092,8 @@ def render_race_rollup_commit_gate_matrix_lean() -> str:
         seen.add(dec)
         b_str = ", ".join(_lean_bool(b) for b in bits)
         arms.append(f"  | {b_str} => RaceRollUpCommitDecision.{dec}")
-    assert len(arms) == 256
+    if len(arms) != 256:
+        raise RuntimeError(f"Expected 256 states, got {len(arms)}")
     if seen != set(decisions):
         raise RuntimeError(f"RaceRollUpCommit missing decisions: {set(decisions) - seen}")
 
@@ -16332,7 +16356,8 @@ def render_dynamic_surge_ceremony_gate_matrix_lean() -> str:
                 arms.append(
                     f"  | CeremonyLevel.{cer}, SpendBand.{band}, {b_str} => DynamicSurgeCeremonyDecision.{dec}"
                 )
-    assert len(arms) == 576
+    if len(arms) != 576:
+        raise RuntimeError(f"Expected 576 states, got {len(arms)}")
     if seen != set(decisions):
         raise RuntimeError(f"DynamicSurgeCeremony missing decisions: {set(decisions) - seen}")
 
@@ -17283,6 +17308,1581 @@ def render_inbound_webhook_gate_matrix_lean() -> str:
         "    eventIsFresh handlerTrusted targetTransitionValid <;> decide",
         "",
         "end CnsFormal.InboundWebhookGateMatrix",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def render_mount_relocation_gate_matrix_lean() -> str:
+    """Export live ``cns_storage_relocate.evaluate_mount_relocation_gate`` across all 256 states."""
+    decisions = cns_storage_relocate.MOUNT_RELOCATION_GATE_DECISIONS
+    arms: list[str] = []
+    for sm in (False, True):
+        for tm in (False, True):
+            for mo in (False, True):
+                for nal in (False, True):
+                    for sq in (False, True):
+                        for pv in (False, True):
+                            for ca in (False, True):
+                                for ndc in (False, True):
+                                    dec = cns_storage_relocate.evaluate_mount_relocation_gate(
+                                        sm, tm, mo, nal, sq, pv, ca, ndc
+                                    )
+                                    if dec not in decisions:
+                                        raise RuntimeError(f"Unexpected mount relocation decision {dec!r}")
+                                    arms.append(
+                                        f"  | {_lean_bool(sm)}, {_lean_bool(tm)}, {_lean_bool(mo)}, "
+                                        f"{_lean_bool(nal)}, {_lean_bool(sq)}, {_lean_bool(pv)}, "
+                                        f"{_lean_bool(ca)}, {_lean_bool(ndc)} => MountRelocationDecision.{dec}"
+                                    )
+    lines: list[str] = [
+        "/-",
+        "  AUTO-GENERATED by scripts/export_cns_tables_to_lean.py -- DO NOT EDIT MANUALLY.",
+        "  Source: framework/cns_storage_relocate.py (evaluate_mount_relocation_gate)",
+        "-/",
+        "",
+        "namespace CnsFormal.MountRelocationGateMatrix",
+        "",
+        "inductive MountRelocationDecision where",
+        *[f"  | {d}" for d in decisions],
+        "  deriving DecidableEq, Repr, BEq",
+        "",
+        "def isAllowDecision : MountRelocationDecision → Bool",
+        "  | MountRelocationDecision.allow_relocate => true",
+        "  | _ => false",
+        "",
+        "/-- Pure 256-state finite model matching `cns_storage_relocate.evaluate_mount_relocation_gate`. -/",
+        "def evalMountRelocationGateModel",
+        "    (singleMountValid targetMountValid mutexOrderMonotonic noActiveLeases",
+        "     sourceQuiesced parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    MountRelocationDecision :=",
+        "  if !singleMountValid then MountRelocationDecision.deny_split_mount_epic",
+        "  else if !targetMountValid then MountRelocationDecision.deny_invalid_or_same_mount",
+        "  else if !mutexOrderMonotonic then MountRelocationDecision.deny_mutex_order",
+        "  else if !noActiveLeases then MountRelocationDecision.deny_active_lease",
+        "  else if !sourceQuiesced then MountRelocationDecision.deny_source_not_quiesced",
+        "  else if !parityVerified then MountRelocationDecision.deny_parity_mismatch",
+        "  else if !cutoverAtomic then MountRelocationDecision.deny_cutover_not_atomic",
+        "  else if !noDestructiveCleanup then MountRelocationDecision.deny_destructive_cleanup",
+        "  else MountRelocationDecision.allow_relocate",
+        "",
+        "/-- Exhaustive 256-state table exported directly from `cns_storage_relocate.evaluate_mount_relocation_gate`. -/",
+        "def evaluateMountRelocationGate :",
+        "    Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → MountRelocationDecision",
+        *arms,
+        "",
+        "theorem table_matches_model",
+        "    (singleMountValid targetMountValid mutexOrderMonotonic noActiveLeases",
+        "     sourceQuiesced parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    evaluateMountRelocationGate singleMountValid targetMountValid mutexOrderMonotonic noActiveLeases",
+        "      sourceQuiesced parityVerified cutoverAtomic noDestructiveCleanup =",
+        "    evalMountRelocationGateModel singleMountValid targetMountValid mutexOrderMonotonic noActiveLeases",
+        "      sourceQuiesced parityVerified cutoverAtomic noDestructiveCleanup := by",
+        "  cases singleMountValid <;> cases targetMountValid <;> cases mutexOrderMonotonic <;>",
+        "    cases noActiveLeases <;> cases sourceQuiesced <;> cases parityVerified <;>",
+        "    cases cutoverAtomic <;> cases noDestructiveCleanup <;> rfl",
+        "",
+        "/-- (1) Epics split across two writable mounts are always denied. -/",
+        "theorem split_mount_epic_always_denied",
+        "    (targetMountValid mutexOrderMonotonic noActiveLeases",
+        "     sourceQuiesced parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    evaluateMountRelocationGate false targetMountValid mutexOrderMonotonic noActiveLeases",
+        "      sourceQuiesced parityVerified cutoverAtomic noDestructiveCleanup =",
+        "      MountRelocationDecision.deny_split_mount_epic ∧",
+        "    isAllowDecision (evaluateMountRelocationGate false targetMountValid mutexOrderMonotonic noActiveLeases",
+        "      sourceQuiesced parityVerified cutoverAtomic noDestructiveCleanup) = false := by",
+        "  rw [table_matches_model]",
+        "  exact ⟨rfl, rfl⟩",
+        "",
+        "/-- (2) Any active lease blocks relocation. -/",
+        "theorem active_lease_blocks_relocation",
+        "    (singleMountValid targetMountValid mutexOrderMonotonic",
+        "     sourceQuiesced parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    isAllowDecision (evaluateMountRelocationGate singleMountValid targetMountValid mutexOrderMonotonic false",
+        "      sourceQuiesced parityVerified cutoverAtomic noDestructiveCleanup) = false := by",
+        "  rw [table_matches_model]",
+        "  cases singleMountValid <;> cases targetMountValid <;> cases mutexOrderMonotonic <;> rfl",
+        "",
+        "/-- (3) Parity mismatch blocks cutover. -/",
+        "theorem parity_mismatch_blocks_cutover",
+        "    (singleMountValid targetMountValid mutexOrderMonotonic noActiveLeases",
+        "     sourceQuiesced cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    isAllowDecision (evaluateMountRelocationGate singleMountValid targetMountValid mutexOrderMonotonic noActiveLeases",
+        "      sourceQuiesced false cutoverAtomic noDestructiveCleanup) = false := by",
+        "  rw [table_matches_model]",
+        "  cases singleMountValid <;> cases targetMountValid <;> cases mutexOrderMonotonic <;>",
+        "    cases noActiveLeases <;> cases sourceQuiesced <;> rfl",
+        "",
+        "/-- (4) Autonomous destructive cleanup is never allowed. -/",
+        "theorem destructive_cleanup_always_denied",
+        "    (singleMountValid targetMountValid mutexOrderMonotonic noActiveLeases",
+        "     sourceQuiesced parityVerified cutoverAtomic : Bool) :",
+        "    isAllowDecision (evaluateMountRelocationGate singleMountValid targetMountValid mutexOrderMonotonic noActiveLeases",
+        "      sourceQuiesced parityVerified cutoverAtomic false) = false := by",
+        "  rw [table_matches_model]",
+        "  cases singleMountValid <;> cases targetMountValid <;> cases mutexOrderMonotonic <;>",
+        "    cases noActiveLeases <;> cases sourceQuiesced <;> cases parityVerified <;> cases cutoverAtomic <;> rfl",
+        "",
+        "/-- (5) Relocation succeeds iff all 8 safety gates hold. -/",
+        "theorem allow_relocate_iff",
+        "    (singleMountValid targetMountValid mutexOrderMonotonic noActiveLeases",
+        "     sourceQuiesced parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    evaluateMountRelocationGate singleMountValid targetMountValid mutexOrderMonotonic noActiveLeases",
+        "      sourceQuiesced parityVerified cutoverAtomic noDestructiveCleanup = MountRelocationDecision.allow_relocate ↔",
+        "    (singleMountValid = true ∧ targetMountValid = true ∧ mutexOrderMonotonic = true ∧ noActiveLeases = true ∧",
+        "     sourceQuiesced = true ∧ parityVerified = true ∧ cutoverAtomic = true ∧ noDestructiveCleanup = true) := by",
+        "  rw [table_matches_model]",
+        "  cases singleMountValid <;> cases targetMountValid <;> cases mutexOrderMonotonic <;>",
+        "    cases noActiveLeases <;> cases sourceQuiesced <;> cases parityVerified <;>",
+        "    cases cutoverAtomic <;> cases noDestructiveCleanup <;> decide",
+        "",
+        "end CnsFormal.MountRelocationGateMatrix",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def render_lens_plugin_gate_matrix_lean() -> str:
+    """Export live ``cns_extensions.evaluate_lens_plugin_gate`` across all 128 states."""
+    kinds = ("declarative", "sandboxed_iframe")
+    decisions = cns_extensions.LENS_PLUGIN_GATE_VERDICTS
+    arms: list[str] = []
+    for ir in (False, True):
+        for al in (False, True):
+            for rk in kinds:
+                for ss in (False, True):
+                    for cs in (False, True):
+                        for vs in (False, True):
+                            for wr in (False, True):
+                                dec = cns_extensions.evaluate_lens_plugin_gate(ir, al, rk, ss, cs, vs, wr)
+                                if dec not in decisions:
+                                    raise RuntimeError(f"Unexpected lens plugin gate verdict {dec!r}")
+                                arms.append(
+                                    f"  | {_lean_bool(ir)}, {_lean_bool(al)}, LensRenderKind.{rk}, "
+                                    f"{_lean_bool(ss)}, {_lean_bool(cs)}, {_lean_bool(vs)}, {_lean_bool(wr)} "
+                                    f"=> LensPluginGateDecision.{dec}"
+                                )
+    if len(arms) != 128:
+        raise RuntimeError(f"Expected 128 lens plugin states, got {len(arms)}")
+    lines: list[str] = [
+        "/-",
+        "  AUTO-GENERATED by scripts/export_cns_tables_to_lean.py -- DO NOT EDIT MANUALLY.",
+        "  Source: framework/cns_extensions.py (evaluate_lens_plugin_gate)",
+        "-/",
+        "",
+        "namespace CnsFormal.LensPluginGateMatrix",
+        "",
+        "inductive LensRenderKind where",
+        "  | declarative",
+        "  | sandboxed_iframe",
+        "  deriving DecidableEq, Repr, BEq",
+        "",
+        "inductive LensPluginGateDecision where",
+        *[f"  | {d}" for d in decisions],
+        "  deriving DecidableEq, Repr, BEq",
+        "",
+        "def isAllowDecision : LensPluginGateDecision → Bool",
+        "  | LensPluginGateDecision.allow_declarative => true",
+        "  | LensPluginGateDecision.allow_sandboxed_iframe => true",
+        "  | _ => false",
+        "",
+        "def evalLensPluginGateModel",
+        "    (inRepoOrigin pluginAllowlisted : Bool)",
+        "    (renderKind : LensRenderKind)",
+        "    (sandboxStrict cspStrict viewerScopeOk writableRequested : Bool) :",
+        "    LensPluginGateDecision :=",
+        "  if inRepoOrigin then LensPluginGateDecision.deny_in_repo",
+        "  else match renderKind with",
+        "    | LensRenderKind.sandboxed_iframe =>",
+        "      if !pluginAllowlisted then LensPluginGateDecision.deny_unallowlisted",
+        "      else if !sandboxStrict then LensPluginGateDecision.deny_unsafe_sandbox",
+        "      else if !cspStrict then LensPluginGateDecision.deny_weak_csp",
+        "      else if writableRequested then LensPluginGateDecision.deny_writable_channel",
+        "      else if !viewerScopeOk then LensPluginGateDecision.deny_scope_isolation",
+        "      else LensPluginGateDecision.allow_sandboxed_iframe",
+        "    | LensRenderKind.declarative =>",
+        "      if writableRequested then LensPluginGateDecision.deny_writable_channel",
+        "      else if !viewerScopeOk then LensPluginGateDecision.deny_scope_isolation",
+        "      else LensPluginGateDecision.allow_declarative",
+        "",
+        "/-- Exhaustive 128-state table exported directly from `cns_extensions.evaluate_lens_plugin_gate`. -/",
+        "def evaluateLensPluginGate :",
+        "    Bool → Bool → LensRenderKind → Bool → Bool → Bool → Bool → LensPluginGateDecision",
+        *arms,
+        "",
+        "theorem table_matches_model",
+        "    (inRepoOrigin pluginAllowlisted : Bool)",
+        "    (renderKind : LensRenderKind)",
+        "    (sandboxStrict cspStrict viewerScopeOk writableRequested : Bool) :",
+        "    evaluateLensPluginGate inRepoOrigin pluginAllowlisted renderKind",
+        "      sandboxStrict cspStrict viewerScopeOk writableRequested =",
+        "    evalLensPluginGateModel inRepoOrigin pluginAllowlisted renderKind",
+        "      sandboxStrict cspStrict viewerScopeOk writableRequested := by",
+        "  cases inRepoOrigin <;> cases pluginAllowlisted <;> cases renderKind <;>",
+        "    cases sandboxStrict <;> cases cspStrict <;> cases viewerScopeOk <;>",
+        "    cases writableRequested <;> rfl",
+        "",
+        "theorem in_repo_always_denied",
+        "    (pluginAllowlisted : Bool) (renderKind : LensRenderKind)",
+        "    (sandboxStrict cspStrict viewerScopeOk writableRequested : Bool) :",
+        "    evaluateLensPluginGate true pluginAllowlisted renderKind",
+        "      sandboxStrict cspStrict viewerScopeOk writableRequested = LensPluginGateDecision.deny_in_repo ∧",
+        "    isAllowDecision (evaluateLensPluginGate true pluginAllowlisted renderKind",
+        "      sandboxStrict cspStrict viewerScopeOk writableRequested) = false := by",
+        "  rw [table_matches_model]; exact ⟨rfl, rfl⟩",
+        "",
+        "theorem sandboxed_iframe_requires_allowlist",
+        "    (inRepoOrigin sandboxStrict cspStrict viewerScopeOk writableRequested : Bool) :",
+        "    isAllowDecision (evaluateLensPluginGate inRepoOrigin false",
+        "      LensRenderKind.sandboxed_iframe sandboxStrict cspStrict viewerScopeOk writableRequested) = false := by",
+        "  rw [table_matches_model]",
+        "  cases inRepoOrigin <;> cases sandboxStrict <;> cases cspStrict <;>",
+        "    cases viewerScopeOk <;> cases writableRequested <;> decide",
+        "",
+        "theorem sandboxed_iframe_requires_strict_sandbox",
+        "    (inRepoOrigin pluginAllowlisted cspStrict viewerScopeOk writableRequested : Bool) :",
+        "    isAllowDecision (evaluateLensPluginGate inRepoOrigin pluginAllowlisted",
+        "      LensRenderKind.sandboxed_iframe false cspStrict viewerScopeOk writableRequested) = false := by",
+        "  rw [table_matches_model]",
+        "  cases inRepoOrigin <;> cases pluginAllowlisted <;> cases cspStrict <;>",
+        "    cases viewerScopeOk <;> cases writableRequested <;> decide",
+        "",
+        "theorem sandboxed_iframe_requires_strict_csp",
+        "    (inRepoOrigin pluginAllowlisted sandboxStrict viewerScopeOk writableRequested : Bool) :",
+        "    isAllowDecision (evaluateLensPluginGate inRepoOrigin pluginAllowlisted",
+        "      LensRenderKind.sandboxed_iframe sandboxStrict false viewerScopeOk writableRequested) = false := by",
+        "  rw [table_matches_model]",
+        "  cases inRepoOrigin <;> cases pluginAllowlisted <;> cases sandboxStrict <;>",
+        "    cases viewerScopeOk <;> cases writableRequested <;> decide",
+        "",
+        "theorem writable_channel_always_denied",
+        "    (inRepoOrigin pluginAllowlisted : Bool) (renderKind : LensRenderKind)",
+        "    (sandboxStrict cspStrict viewerScopeOk : Bool) :",
+        "    isAllowDecision (evaluateLensPluginGate inRepoOrigin pluginAllowlisted renderKind",
+        "      sandboxStrict cspStrict viewerScopeOk true) = false := by",
+        "  rw [table_matches_model]",
+        "  cases inRepoOrigin <;> cases pluginAllowlisted <;> cases renderKind <;>",
+        "    cases sandboxStrict <;> cases cspStrict <;> cases viewerScopeOk <;> decide",
+        "",
+        "theorem scope_violation_always_denied",
+        "    (inRepoOrigin pluginAllowlisted : Bool) (renderKind : LensRenderKind)",
+        "    (sandboxStrict cspStrict writableRequested : Bool) :",
+        "    isAllowDecision (evaluateLensPluginGate inRepoOrigin pluginAllowlisted renderKind",
+        "      sandboxStrict cspStrict false writableRequested) = false := by",
+        "  rw [table_matches_model]",
+        "  cases inRepoOrigin <;> cases pluginAllowlisted <;> cases renderKind <;>",
+        "    cases sandboxStrict <;> cases cspStrict <;> cases writableRequested <;> decide",
+        "",
+        "theorem gate_exhaustive_coverage",
+        "    (inRepoOrigin pluginAllowlisted : Bool) (renderKind : LensRenderKind)",
+        "    (sandboxStrict cspStrict viewerScopeOk writableRequested : Bool) :",
+        *(
+            "    evaluateLensPluginGate inRepoOrigin pluginAllowlisted renderKind\n"
+            f"      sandboxStrict cspStrict viewerScopeOk writableRequested = LensPluginGateDecision.{d}"
+            + (" ∨" if i + 1 < len(decisions) else " := by")
+            for i, d in enumerate(decisions)
+        ),
+        "  cases evaluateLensPluginGate inRepoOrigin pluginAllowlisted renderKind",
+        "    sandboxStrict cspStrict viewerScopeOk writableRequested <;> decide",
+        "",
+        "end CnsFormal.LensPluginGateMatrix",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def render_action_policy_gate_matrix_lean() -> str:
+    """Export live ``cns_action_policy.evaluate_action_policy_gate`` across all 128 states."""
+    decisions = cns_action_policy.ACTION_POLICY_GATE_VERDICTS
+    arms: list[str] = []
+    for esc in (False, True):
+        for con in (False, True):
+            for pol in (False, True):
+                for frb in (False, True):
+                    for ask in (False, True):
+                        for prm in (False, True):
+                            for app in (False, True):
+                                dec = cns_action_policy.evaluate_action_policy_gate(esc, con, pol, frb, ask, prm, app)
+                                if dec not in decisions:
+                                    raise RuntimeError(f"Unexpected action policy decision {dec!r}")
+                                arms.append(
+                                    f"  | {_lean_bool(esc)}, {_lean_bool(con)}, {_lean_bool(pol)}, "
+                                    f"{_lean_bool(frb)}, {_lean_bool(ask)}, {_lean_bool(prm)}, {_lean_bool(app)} "
+                                    f"=> ActionPolicyDecision.{dec}"
+                                )
+    if len(arms) != 128:
+        raise RuntimeError(f"Expected 128 action policy states, got {len(arms)}")
+    lines: list[str] = [
+        "/-",
+        "  AUTO-GENERATED by scripts/export_cns_tables_to_lean.py -- DO NOT EDIT MANUALLY.",
+        "  Source: framework/cns_action_policy.py (evaluate_action_policy_gate)",
+        "-/",
+        "",
+        "namespace CnsFormal.ActionPolicyGateMatrix",
+        "",
+        "inductive ActionPolicyDecision where",
+        *[f"  | {d}" for d in decisions],
+        "  deriving DecidableEq, Repr, BEq",
+        "",
+        "def isAllowDecision : ActionPolicyDecision → Bool",
+        "  | ActionPolicyDecision.allow => true",
+        "  | ActionPolicyDecision.allow_with_approval => true",
+        "  | _ => false",
+        "",
+        "def evalActionPolicyGateModel",
+        "    (isHumanOnlyEscape violatesConstitutionOrPriv policyPresent",
+        "     forbidMatched askMatched permitMatched hasValidApproval : Bool) :",
+        "    ActionPolicyDecision :=",
+        "  if isHumanOnlyEscape then ActionPolicyDecision.deny_escape_tool",
+        "  else if violatesConstitutionOrPriv then ActionPolicyDecision.deny_constitution",
+        "  else if !policyPresent then ActionPolicyDecision.allow",
+        "  else if forbidMatched then ActionPolicyDecision.deny_forbid",
+        "  else if askMatched then",
+        "    if hasValidApproval then ActionPolicyDecision.allow_with_approval",
+        "    else ActionPolicyDecision.ask_human",
+        "  else if permitMatched then ActionPolicyDecision.allow",
+        "  else ActionPolicyDecision.deny_default",
+        "",
+        "/-- Exhaustive 128-state table exported directly from `cns_action_policy.evaluate_action_policy_gate`. -/",
+        "def evaluateActionPolicyGate :",
+        "    Bool → Bool → Bool → Bool → Bool → Bool → Bool → ActionPolicyDecision",
+        *arms,
+        "",
+        "theorem table_matches_model",
+        "    (isHumanOnlyEscape violatesConstitutionOrPriv policyPresent",
+        "     forbidMatched askMatched permitMatched hasValidApproval : Bool) :",
+        "    evaluateActionPolicyGate isHumanOnlyEscape violatesConstitutionOrPriv policyPresent",
+        "      forbidMatched askMatched permitMatched hasValidApproval =",
+        "    evalActionPolicyGateModel isHumanOnlyEscape violatesConstitutionOrPriv policyPresent",
+        "      forbidMatched askMatched permitMatched hasValidApproval := by",
+        "  cases isHumanOnlyEscape <;> cases violatesConstitutionOrPriv <;> cases policyPresent <;>",
+        "    cases forbidMatched <;> cases askMatched <;> cases permitMatched <;>",
+        "    cases hasValidApproval <;> rfl",
+        "",
+        "theorem escape_tool_always_denied",
+        "    (violatesConstitutionOrPriv policyPresent forbidMatched askMatched permitMatched hasValidApproval : Bool) :",
+        "    evaluateActionPolicyGate true violatesConstitutionOrPriv policyPresent",
+        "      forbidMatched askMatched permitMatched hasValidApproval = ActionPolicyDecision.deny_escape_tool ∧",
+        "    isAllowDecision (evaluateActionPolicyGate true violatesConstitutionOrPriv policyPresent",
+        "      forbidMatched askMatched permitMatched hasValidApproval) = false := by",
+        "  rw [table_matches_model]; exact ⟨rfl, rfl⟩",
+        "",
+        "theorem constitution_violation_always_denied",
+        "    (isHumanOnlyEscape policyPresent forbidMatched askMatched permitMatched hasValidApproval : Bool) :",
+        "    isAllowDecision (evaluateActionPolicyGate isHumanOnlyEscape true policyPresent",
+        "      forbidMatched askMatched permitMatched hasValidApproval) = false := by",
+        "  rw [table_matches_model]",
+        "  cases isHumanOnlyEscape <;> cases policyPresent <;> cases forbidMatched <;>",
+        "    cases askMatched <;> cases permitMatched <;> cases hasValidApproval <;> decide",
+        "",
+        "theorem forbid_dominates_permit_and_approval",
+        "    (isHumanOnlyEscape violatesConstitutionOrPriv askMatched permitMatched hasValidApproval : Bool) :",
+        "    isAllowDecision (evaluateActionPolicyGate isHumanOnlyEscape violatesConstitutionOrPriv true",
+        "      true askMatched permitMatched hasValidApproval) = false := by",
+        "  rw [table_matches_model]",
+        "  cases isHumanOnlyEscape <;> cases violatesConstitutionOrPriv <;>",
+        "    cases askMatched <;> cases permitMatched <;> cases hasValidApproval <;> decide",
+        "",
+        "theorem unmatched_policy_default_denies (hasValidApproval : Bool) :",
+        "    evaluateActionPolicyGate false false true false false false hasValidApproval = ActionPolicyDecision.deny_default ∧",
+        "    isAllowDecision (evaluateActionPolicyGate false false true false false false hasValidApproval) = false := by",
+        "  rw [table_matches_model]; exact ⟨rfl, rfl⟩",
+        "",
+        "theorem ask_requires_valid_approval (isHumanOnlyEscape violatesConstitutionOrPriv permitMatched : Bool) :",
+        "    isAllowDecision (evaluateActionPolicyGate isHumanOnlyEscape violatesConstitutionOrPriv true",
+        "      false true permitMatched false) = false := by",
+        "  rw [table_matches_model]",
+        "  cases isHumanOnlyEscape <;> cases violatesConstitutionOrPriv <;> cases permitMatched <;> decide",
+        "",
+        "theorem absent_policy_preserves_default_workflow (forbidMatched askMatched permitMatched hasValidApproval : Bool) :",
+        "    evaluateActionPolicyGate false false false forbidMatched askMatched permitMatched hasValidApproval =",
+        "      ActionPolicyDecision.allow := by",
+        "  rw [table_matches_model]; rfl",
+        "",
+        "theorem gate_exhaustive_coverage",
+        "    (isHumanOnlyEscape violatesConstitutionOrPriv policyPresent",
+        "     forbidMatched askMatched permitMatched hasValidApproval : Bool) :",
+        *(
+            "    evaluateActionPolicyGate isHumanOnlyEscape violatesConstitutionOrPriv policyPresent\n"
+            f"      forbidMatched askMatched permitMatched hasValidApproval = ActionPolicyDecision.{d}"
+            + (" ∨" if i + 1 < len(decisions) else " := by")
+            for i, d in enumerate(decisions)
+        ),
+        "  cases evaluateActionPolicyGate isHumanOnlyEscape violatesConstitutionOrPriv policyPresent",
+        "    forbidMatched askMatched permitMatched hasValidApproval <;> decide",
+        "",
+        "end CnsFormal.ActionPolicyGateMatrix",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def render_single_use_approval_gate_matrix_lean() -> str:
+    """Export live ``cns_action_policy.evaluate_single_use_approval_gate`` across all 128 states."""
+    decisions = cns_action_policy.SINGLE_USE_APPROVAL_GATE_VERDICTS
+    arms: list[str] = []
+    for te in (False, True):
+        for ho in (False, True):
+            for rv in (False, True):
+                for ah in (False, True):
+                    for ue in (False, True):
+                        for ac in (False, True):
+                            for al in (False, True):
+                                dec = cns_action_policy.evaluate_single_use_approval_gate(te, ho, rv, ah, ue, ac, al)
+                                if dec not in decisions:
+                                    raise RuntimeError(f"Unexpected single-use approval decision {dec!r}")
+                                arms.append(
+                                    f"  | {_lean_bool(te)}, {_lean_bool(ho)}, {_lean_bool(rv)}, "
+                                    f"{_lean_bool(ah)}, {_lean_bool(ue)}, {_lean_bool(ac)}, {_lean_bool(al)} "
+                                    f"=> SingleUseApprovalDecision.{dec}"
+                                )
+    if len(arms) != 128:
+        raise RuntimeError(f"Expected 128 single-use approval states, got {len(arms)}")
+    lines: list[str] = [
+        "/-",
+        "  AUTO-GENERATED by scripts/export_cns_tables_to_lean.py -- DO NOT EDIT MANUALLY.",
+        "  Source: framework/cns_action_policy.py (evaluate_single_use_approval_gate)",
+        "-/",
+        "",
+        "namespace CnsFormal.SingleUseApprovalGateMatrix",
+        "",
+        "inductive SingleUseApprovalDecision where",
+        *[f"  | {d}" for d in decisions],
+        "  deriving DecidableEq, Repr, BEq",
+        "",
+        "def isAllowDecision : SingleUseApprovalDecision → Bool",
+        "  | SingleUseApprovalDecision.allow_consume_once => true",
+        "  | _ => false",
+        "",
+        "def evalSingleUseApprovalGateModel",
+        "    (tokenExists humanOriginVerified isRevokedOrDenied",
+        "     argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired : Bool) :",
+        "    SingleUseApprovalDecision :=",
+        "  if !tokenExists then SingleUseApprovalDecision.deny_missing",
+        "  else if !humanOriginVerified then SingleUseApprovalDecision.deny_untrusted_origin",
+        "  else if isRevokedOrDenied then SingleUseApprovalDecision.deny_revoked",
+        "  else if !argsHashMatched then SingleUseApprovalDecision.deny_args_mismatch",
+        "  else if !isUnexpired then SingleUseApprovalDecision.deny_expired",
+        "  else if alreadyConsumed then SingleUseApprovalDecision.deny_replayed",
+        "  else if !atomicLockAcquired then SingleUseApprovalDecision.deny_lock_contention",
+        "  else SingleUseApprovalDecision.allow_consume_once",
+        "",
+        "/-- Exhaustive 128-state table exported directly from `cns_action_policy.evaluate_single_use_approval_gate`. -/",
+        "def evaluateSingleUseApprovalGate :",
+        "    Bool → Bool → Bool → Bool → Bool → Bool → Bool → SingleUseApprovalDecision",
+        *arms,
+        "",
+        "theorem table_matches_model",
+        "    (tokenExists humanOriginVerified isRevokedOrDenied",
+        "     argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired : Bool) :",
+        "    evaluateSingleUseApprovalGate tokenExists humanOriginVerified isRevokedOrDenied",
+        "      argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired =",
+        "    evalSingleUseApprovalGateModel tokenExists humanOriginVerified isRevokedOrDenied",
+        "      argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired := by",
+        "  cases tokenExists <;> cases humanOriginVerified <;> cases isRevokedOrDenied <;>",
+        "    cases argsHashMatched <;> cases isUnexpired <;> cases alreadyConsumed <;>",
+        "    cases atomicLockAcquired <;> rfl",
+        "",
+        "theorem missing_token_always_denied",
+        "    (humanOriginVerified isRevokedOrDenied argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired : Bool) :",
+        "    isAllowDecision (evaluateSingleUseApprovalGate false humanOriginVerified isRevokedOrDenied",
+        "      argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired) = false := by",
+        "  rw [table_matches_model]; rfl",
+        "",
+        "theorem untrusted_origin_always_denied",
+        "    (tokenExists isRevokedOrDenied argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired : Bool) :",
+        "    isAllowDecision (evaluateSingleUseApprovalGate tokenExists false isRevokedOrDenied",
+        "      argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired) = false := by",
+        "  rw [table_matches_model]; cases tokenExists <;> rfl",
+        "",
+        "theorem revoked_token_always_denied",
+        "    (tokenExists humanOriginVerified argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired : Bool) :",
+        "    isAllowDecision (evaluateSingleUseApprovalGate tokenExists humanOriginVerified true",
+        "      argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired) = false := by",
+        "  rw [table_matches_model]; cases tokenExists <;> cases humanOriginVerified <;> rfl",
+        "",
+        "theorem args_mismatch_always_denied",
+        "    (tokenExists humanOriginVerified isRevokedOrDenied isUnexpired alreadyConsumed atomicLockAcquired : Bool) :",
+        "    isAllowDecision (evaluateSingleUseApprovalGate tokenExists humanOriginVerified isRevokedOrDenied",
+        "      false isUnexpired alreadyConsumed atomicLockAcquired) = false := by",
+        "  rw [table_matches_model]; cases tokenExists <;> cases humanOriginVerified <;> cases isRevokedOrDenied <;> rfl",
+        "",
+        "theorem expired_token_always_denied",
+        "    (tokenExists humanOriginVerified isRevokedOrDenied argsHashMatched alreadyConsumed atomicLockAcquired : Bool) :",
+        "    isAllowDecision (evaluateSingleUseApprovalGate tokenExists humanOriginVerified isRevokedOrDenied",
+        "      argsHashMatched false alreadyConsumed atomicLockAcquired) = false := by",
+        "  rw [table_matches_model]",
+        "  cases tokenExists <;> cases humanOriginVerified <;> cases isRevokedOrDenied <;> cases argsHashMatched <;> rfl",
+        "",
+        "theorem replayed_token_always_denied",
+        "    (tokenExists humanOriginVerified isRevokedOrDenied argsHashMatched isUnexpired atomicLockAcquired : Bool) :",
+        "    isAllowDecision (evaluateSingleUseApprovalGate tokenExists humanOriginVerified isRevokedOrDenied",
+        "      argsHashMatched isUnexpired true atomicLockAcquired) = false := by",
+        "  rw [table_matches_model]",
+        "  cases tokenExists <;> cases humanOriginVerified <;> cases isRevokedOrDenied <;>",
+        "    cases argsHashMatched <;> cases isUnexpired <;> rfl",
+        "",
+        "theorem unlocked_consume_always_denied",
+        "    (tokenExists humanOriginVerified isRevokedOrDenied argsHashMatched isUnexpired alreadyConsumed : Bool) :",
+        "    isAllowDecision (evaluateSingleUseApprovalGate tokenExists humanOriginVerified isRevokedOrDenied",
+        "      argsHashMatched isUnexpired alreadyConsumed false) = false := by",
+        "  rw [table_matches_model]",
+        "  cases tokenExists <;> cases humanOriginVerified <;> cases isRevokedOrDenied <;>",
+        "    cases argsHashMatched <;> cases isUnexpired <;> cases alreadyConsumed <;> rfl",
+        "",
+        "theorem allow_iff_all_preconditions_hold",
+        "    (tokenExists humanOriginVerified isRevokedOrDenied",
+        "     argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired : Bool) :",
+        "    evaluateSingleUseApprovalGate tokenExists humanOriginVerified isRevokedOrDenied",
+        "      argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired = SingleUseApprovalDecision.allow_consume_once ↔",
+        "    (tokenExists = true ∧ humanOriginVerified = true ∧ isRevokedOrDenied = false ∧",
+        "     argsHashMatched = true ∧ isUnexpired = true ∧ alreadyConsumed = false ∧ atomicLockAcquired = true) := by",
+        "  rw [table_matches_model]",
+        "  cases tokenExists <;> cases humanOriginVerified <;> cases isRevokedOrDenied <;>",
+        "    cases argsHashMatched <;> cases isUnexpired <;> cases alreadyConsumed <;>",
+        "    cases atomicLockAcquired <;> decide",
+        "",
+        "theorem gate_exhaustive_coverage",
+        "    (tokenExists humanOriginVerified isRevokedOrDenied",
+        "     argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired : Bool) :",
+        *(
+            "    evaluateSingleUseApprovalGate tokenExists humanOriginVerified isRevokedOrDenied\n"
+            f"      argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired = SingleUseApprovalDecision.{d}"
+            + (" ∨" if i + 1 < len(decisions) else " := by")
+            for i, d in enumerate(decisions)
+        ),
+        "  cases evaluateSingleUseApprovalGate tokenExists humanOriginVerified isRevokedOrDenied",
+        "    argsHashMatched isUnexpired alreadyConsumed atomicLockAcquired <;> decide",
+        "",
+        "end CnsFormal.SingleUseApprovalGateMatrix",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def render_credential_gateway_gate_matrix_lean() -> str:
+    """Export live ``cns_cred_gateway.evaluate_credential_gateway_gate`` across all 256 states."""
+    decisions = cns_cred_gateway.CRED_GATEWAY_VERDICTS
+    arms: list[str] = []
+    for lb in (False, True):
+        for ha in (False, True):
+            for ss in (False, True):
+                for rs in (False, True):
+                    for pa in (False, True):
+                        for av in (False, True):
+                            for cc in (False, True):
+                                for sc in (False, True):
+                                    dec = cns_cred_gateway.evaluate_credential_gateway_gate(lb, ha, ss, rs, pa, av, cc, sc)
+                                    if dec not in decisions:
+                                        raise RuntimeError(f"Unexpected credential gateway decision {dec!r}")
+                                    arms.append(
+                                        f"  | {_lean_bool(lb)}, {_lean_bool(ha)}, {_lean_bool(ss)}, {_lean_bool(rs)}, "
+                                        f"{_lean_bool(pa)}, {_lean_bool(av)}, {_lean_bool(cc)}, {_lean_bool(sc)} "
+                                        f"=> CredentialGatewayDecision.{dec}"
+                                    )
+    if len(arms) != 256:
+        raise RuntimeError(f"Expected 256 credential gateway states, got {len(arms)}")
+    lines: list[str] = [
+        "/-",
+        "  AUTO-GENERATED by scripts/export_cns_tables_to_lean.py -- DO NOT EDIT MANUALLY.",
+        "  Source: framework/cns_cred_gateway.py (evaluate_credential_gateway_gate)",
+        "-/",
+        "",
+        "namespace CnsFormal.CredentialGatewayGateMatrix",
+        "",
+        "inductive CredentialGatewayDecision where",
+        *[f"  | {d}" for d in decisions],
+        "  deriving DecidableEq, Repr, BEq",
+        "",
+        "def isAllowDecision : CredentialGatewayDecision → Bool",
+        "  | CredentialGatewayDecision.allow_inject_and_forward => true",
+        "  | _ => false",
+        "",
+        "def evalCredentialGatewayGateModel",
+        "    (bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "     policyAllowed approvalValid credentialInCustody responseScrubbed : Bool) :",
+        "    CredentialGatewayDecision :=",
+        "  if !bindIsLoopback then CredentialGatewayDecision.deny_non_loopback_bind",
+        "  else if !hostAllowlisted then CredentialGatewayDecision.deny_ssrf_host",
+        "  else if !schemeSafe then CredentialGatewayDecision.deny_unsafe_scheme",
+        "  else if !redirectSafe then CredentialGatewayDecision.deny_unsafe_redirect",
+        "  else if !policyAllowed then CredentialGatewayDecision.deny_action_policy",
+        "  else if !approvalValid then CredentialGatewayDecision.deny_approval_required",
+        "  else if !credentialInCustody then CredentialGatewayDecision.deny_credential_custody",
+        "  else if !responseScrubbed then CredentialGatewayDecision.deny_unscrubbed_response",
+        "  else CredentialGatewayDecision.allow_inject_and_forward",
+        "",
+        "/-- Exhaustive 256-state table exported directly from `cns_cred_gateway.evaluate_credential_gateway_gate`. -/",
+        "def evaluateCredentialGatewayGate :",
+        "    Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → CredentialGatewayDecision",
+        *arms,
+        "",
+        "theorem table_matches_model",
+        "    (bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "     policyAllowed approvalValid credentialInCustody responseScrubbed : Bool) :",
+        "    evaluateCredentialGatewayGate bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "      policyAllowed approvalValid credentialInCustody responseScrubbed =",
+        "    evalCredentialGatewayGateModel bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "      policyAllowed approvalValid credentialInCustody responseScrubbed := by",
+        "  cases bindIsLoopback <;> cases hostAllowlisted <;> cases schemeSafe <;> cases redirectSafe <;>",
+        "    cases policyAllowed <;> cases approvalValid <;> cases credentialInCustody <;> cases responseScrubbed <;> rfl",
+        "",
+        "theorem non_loopback_bind_always_denied",
+        "    (hostAllowlisted schemeSafe redirectSafe policyAllowed approvalValid credentialInCustody responseScrubbed : Bool) :",
+        "    evaluateCredentialGatewayGate false hostAllowlisted schemeSafe redirectSafe",
+        "      policyAllowed approvalValid credentialInCustody responseScrubbed = CredentialGatewayDecision.deny_non_loopback_bind ∧",
+        "    isAllowDecision (evaluateCredentialGatewayGate false hostAllowlisted schemeSafe redirectSafe",
+        "      policyAllowed approvalValid credentialInCustody responseScrubbed) = false := by",
+        "  rw [table_matches_model]; exact ⟨rfl, rfl⟩",
+        "",
+        "theorem unapproved_host_never_injected",
+        "    (bindIsLoopback schemeSafe redirectSafe policyAllowed approvalValid credentialInCustody responseScrubbed : Bool) :",
+        "    isAllowDecision (evaluateCredentialGatewayGate bindIsLoopback false schemeSafe redirectSafe",
+        "      policyAllowed approvalValid credentialInCustody responseScrubbed) = false := by",
+        "  rw [table_matches_model]; cases bindIsLoopback <;> rfl",
+        "",
+        "theorem unsafe_scheme_always_denied",
+        "    (bindIsLoopback hostAllowlisted redirectSafe policyAllowed approvalValid credentialInCustody responseScrubbed : Bool) :",
+        "    isAllowDecision (evaluateCredentialGatewayGate bindIsLoopback hostAllowlisted false redirectSafe",
+        "      policyAllowed approvalValid credentialInCustody responseScrubbed) = false := by",
+        "  rw [table_matches_model]; cases bindIsLoopback <;> cases hostAllowlisted <;> rfl",
+        "",
+        "theorem unsafe_redirect_always_denied",
+        "    (bindIsLoopback hostAllowlisted schemeSafe policyAllowed approvalValid credentialInCustody responseScrubbed : Bool) :",
+        "    isAllowDecision (evaluateCredentialGatewayGate bindIsLoopback hostAllowlisted schemeSafe false",
+        "      policyAllowed approvalValid credentialInCustody responseScrubbed) = false := by",
+        "  rw [table_matches_model]; cases bindIsLoopback <;> cases hostAllowlisted <;> cases schemeSafe <;> rfl",
+        "",
+        "theorem policy_denied_blocks_injection",
+        "    (bindIsLoopback hostAllowlisted schemeSafe redirectSafe approvalValid credentialInCustody responseScrubbed : Bool) :",
+        "    isAllowDecision (evaluateCredentialGatewayGate bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "      false approvalValid credentialInCustody responseScrubbed) = false := by",
+        "  rw [table_matches_model]",
+        "  cases bindIsLoopback <;> cases hostAllowlisted <;> cases schemeSafe <;> cases redirectSafe <;> rfl",
+        "",
+        "theorem missing_approval_blocks_injection",
+        "    (bindIsLoopback hostAllowlisted schemeSafe redirectSafe policyAllowed credentialInCustody responseScrubbed : Bool) :",
+        "    isAllowDecision (evaluateCredentialGatewayGate bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "      policyAllowed false credentialInCustody responseScrubbed) = false := by",
+        "  rw [table_matches_model]",
+        "  cases bindIsLoopback <;> cases hostAllowlisted <;> cases schemeSafe <;> cases redirectSafe <;> cases policyAllowed <;> rfl",
+        "",
+        "theorem missing_custody_blocks_injection",
+        "    (bindIsLoopback hostAllowlisted schemeSafe redirectSafe policyAllowed approvalValid responseScrubbed : Bool) :",
+        "    isAllowDecision (evaluateCredentialGatewayGate bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "      policyAllowed approvalValid false responseScrubbed) = false := by",
+        "  rw [table_matches_model]",
+        "  cases bindIsLoopback <;> cases hostAllowlisted <;> cases schemeSafe <;>",
+        "    cases redirectSafe <;> cases policyAllowed <;> cases approvalValid <;> rfl",
+        "",
+        "theorem unscrubbed_response_always_denied",
+        "    (bindIsLoopback hostAllowlisted schemeSafe redirectSafe policyAllowed approvalValid credentialInCustody : Bool) :",
+        "    isAllowDecision (evaluateCredentialGatewayGate bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "      policyAllowed approvalValid credentialInCustody false) = false := by",
+        "  rw [table_matches_model]",
+        "  cases bindIsLoopback <;> cases hostAllowlisted <;> cases schemeSafe <;>",
+        "    cases redirectSafe <;> cases policyAllowed <;> cases approvalValid <;> cases credentialInCustody <;> rfl",
+        "",
+        "theorem allow_iff_all_invariants_hold",
+        "    (bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "     policyAllowed approvalValid credentialInCustody responseScrubbed : Bool) :",
+        "    evaluateCredentialGatewayGate bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "      policyAllowed approvalValid credentialInCustody responseScrubbed = CredentialGatewayDecision.allow_inject_and_forward ↔",
+        "    (bindIsLoopback = true ∧ hostAllowlisted = true ∧ schemeSafe = true ∧ redirectSafe = true ∧",
+        "     policyAllowed = true ∧ approvalValid = true ∧ credentialInCustody = true ∧ responseScrubbed = true) := by",
+        "  rw [table_matches_model]",
+        "  cases bindIsLoopback <;> cases hostAllowlisted <;> cases schemeSafe <;> cases redirectSafe <;>",
+        "    cases policyAllowed <;> cases approvalValid <;> cases credentialInCustody <;> cases responseScrubbed <;> decide",
+        "",
+        "theorem zero_secret_exposure_invariant",
+        "    (bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "     policyAllowed approvalValid credentialInCustody responseScrubbed : Bool)",
+        "    (h : isAllowDecision (evaluateCredentialGatewayGate bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "      policyAllowed approvalValid credentialInCustody responseScrubbed) = true) :",
+        "    bindIsLoopback = true ∧ hostAllowlisted = true ∧ schemeSafe = true ∧ redirectSafe = true ∧",
+        "    policyAllowed = true ∧ approvalValid = true ∧ credentialInCustody = true ∧ responseScrubbed = true := by",
+        "  have hall : evaluateCredentialGatewayGate bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "      policyAllowed approvalValid credentialInCustody responseScrubbed = CredentialGatewayDecision.allow_inject_and_forward := by",
+        "    cases hdec : evaluateCredentialGatewayGate bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "      policyAllowed approvalValid credentialInCustody responseScrubbed <;>",
+        "      simp [hdec, isAllowDecision] at h ⊢",
+        "  exact (allow_iff_all_invariants_hold bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "    policyAllowed approvalValid credentialInCustody responseScrubbed).mp hall",
+        "",
+        "theorem gate_exhaustive_coverage",
+        "    (bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "     policyAllowed approvalValid credentialInCustody responseScrubbed : Bool) :",
+        *(
+            "    evaluateCredentialGatewayGate bindIsLoopback hostAllowlisted schemeSafe redirectSafe\n"
+            f"      policyAllowed approvalValid credentialInCustody responseScrubbed = CredentialGatewayDecision.{d}"
+            + (" ∨" if i + 1 < len(decisions) else " := by")
+            for i, d in enumerate(decisions)
+        ),
+        "  cases evaluateCredentialGatewayGate bindIsLoopback hostAllowlisted schemeSafe redirectSafe",
+        "    policyAllowed approvalValid credentialInCustody responseScrubbed <;> decide",
+        "",
+        "end CnsFormal.CredentialGatewayGateMatrix",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def render_pod_lifecycle_gate_matrix_lean() -> str:
+    """Export live ``cns_pods.evaluate_pod_lifecycle_gate`` across all 256 states."""
+    decisions = cns_pods.POD_LIFECYCLE_GATE_DECISIONS
+    arms: list[str] = []
+    for pp in (False, True):
+        for tv in (False, True):
+            for mh in (False, True):
+                for epu in (False, True):
+                    for nal in (False, True):
+                        for pv in (False, True):
+                            for ca in (False, True):
+                                for ndc in (False, True):
+                                    dec = cns_pods.evaluate_pod_lifecycle_gate(pp, tv, mh, epu, nal, pv, ca, ndc)
+                                    if dec not in decisions:
+                                        raise RuntimeError(f"Unexpected pod lifecycle decision {dec!r}")
+                                    arms.append(
+                                        f"  | {_lean_bool(pp)}, {_lean_bool(tv)}, {_lean_bool(mh)}, {_lean_bool(epu)}, "
+                                        f"{_lean_bool(nal)}, {_lean_bool(pv)}, {_lean_bool(ca)}, {_lean_bool(ndc)} "
+                                        f"=> PodLifecycleDecision.{dec}"
+                                    )
+    if len(arms) != 256:
+        raise RuntimeError(f"Expected 256 pod lifecycle states, got {len(arms)}")
+    lines: list[str] = [
+        "/-",
+        "  AUTO-GENERATED by scripts/export_cns_tables_to_lean.py -- DO NOT EDIT MANUALLY.",
+        "  Source: framework/cns_pods.py (evaluate_pod_lifecycle_gate)",
+        "-/",
+        "",
+        "namespace CnsFormal.PodLifecycleGateMatrix",
+        "",
+        "inductive PodLifecycleDecision where",
+        *[f"  | {d}" for d in decisions],
+        "  deriving DecidableEq, Repr, BEq",
+        "",
+        "def isAllowDecision : PodLifecycleDecision → Bool",
+        "  | PodLifecycleDecision.allow_lifecycle_op => true",
+        "  | _ => false",
+        "",
+        "def evalPodLifecycleGateModel",
+        "    (privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "     noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    PodLifecycleDecision :=",
+        "  if !privacyPinValid then PodLifecycleDecision.deny_policy_pin_tampered",
+        "  else if !topologyValid then PodLifecycleDecision.deny_invalid_topology",
+        "  else if !mirrorHealthy then PodLifecycleDecision.deny_mirror_unhealthy",
+        "  else if !epicPartitionUnique then PodLifecycleDecision.deny_split_epic_assignment",
+        "  else if !noActiveLeases then PodLifecycleDecision.deny_active_lease",
+        "  else if !parityVerified then PodLifecycleDecision.deny_parity_mismatch",
+        "  else if !cutoverAtomic then PodLifecycleDecision.deny_cutover_not_atomic",
+        "  else if !noDestructiveCleanup then PodLifecycleDecision.deny_destructive_cleanup",
+        "  else PodLifecycleDecision.allow_lifecycle_op",
+        "",
+        "/-- Exhaustive 256-state table exported directly from `cns_pods.evaluate_pod_lifecycle_gate`. -/",
+        "def evaluatePodLifecycleGate :",
+        "    Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → PodLifecycleDecision",
+        *arms,
+        "",
+        "theorem table_matches_model",
+        "    (privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "     noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    evaluatePodLifecycleGate privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "      noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup =",
+        "    evalPodLifecycleGateModel privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "      noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup := by",
+        "  cases privacyPinValid <;> cases topologyValid <;> cases mirrorHealthy <;> cases epicPartitionUnique <;>",
+        "    cases noActiveLeases <;> cases parityVerified <;> cases cutoverAtomic <;> cases noDestructiveCleanup <;> rfl",
+        "",
+        "theorem privacy_pin_tampered_always_denied",
+        "    (topologyValid mirrorHealthy epicPartitionUnique noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    evaluatePodLifecycleGate false topologyValid mirrorHealthy epicPartitionUnique",
+        "      noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup = PodLifecycleDecision.deny_policy_pin_tampered ∧",
+        "    isAllowDecision (evaluatePodLifecycleGate false topologyValid mirrorHealthy epicPartitionUnique",
+        "      noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup) = false := by",
+        "  rw [table_matches_model]; exact ⟨rfl, rfl⟩",
+        "",
+        "theorem invalid_topology_always_denied",
+        "    (privacyPinValid mirrorHealthy epicPartitionUnique noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    isAllowDecision (evaluatePodLifecycleGate privacyPinValid false mirrorHealthy epicPartitionUnique",
+        "      noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup) = false := by",
+        "  rw [table_matches_model]; cases privacyPinValid <;> rfl",
+        "",
+        "theorem mirror_unhealthy_always_denied",
+        "    (privacyPinValid topologyValid epicPartitionUnique noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    isAllowDecision (evaluatePodLifecycleGate privacyPinValid topologyValid false epicPartitionUnique",
+        "      noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup) = false := by",
+        "  rw [table_matches_model]; cases privacyPinValid <;> cases topologyValid <;> rfl",
+        "",
+        "theorem split_epic_assignment_always_denied",
+        "    (privacyPinValid topologyValid mirrorHealthy noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    isAllowDecision (evaluatePodLifecycleGate privacyPinValid topologyValid mirrorHealthy false",
+        "      noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup) = false := by",
+        "  rw [table_matches_model]; cases privacyPinValid <;> cases topologyValid <;> cases mirrorHealthy <;> rfl",
+        "",
+        "theorem active_lease_blocks_lifecycle_op",
+        "    (privacyPinValid topologyValid mirrorHealthy epicPartitionUnique parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    isAllowDecision (evaluatePodLifecycleGate privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "      false parityVerified cutoverAtomic noDestructiveCleanup) = false := by",
+        "  rw [table_matches_model]",
+        "  cases privacyPinValid <;> cases topologyValid <;> cases mirrorHealthy <;> cases epicPartitionUnique <;> rfl",
+        "",
+        "theorem parity_mismatch_blocks_lifecycle_op",
+        "    (privacyPinValid topologyValid mirrorHealthy epicPartitionUnique noActiveLeases cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    isAllowDecision (evaluatePodLifecycleGate privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "      noActiveLeases false cutoverAtomic noDestructiveCleanup) = false := by",
+        "  rw [table_matches_model]",
+        "  cases privacyPinValid <;> cases topologyValid <;> cases mirrorHealthy <;>",
+        "    cases epicPartitionUnique <;> cases noActiveLeases <;> rfl",
+        "",
+        "theorem non_atomic_cutover_blocks_lifecycle_op",
+        "    (privacyPinValid topologyValid mirrorHealthy epicPartitionUnique noActiveLeases parityVerified noDestructiveCleanup : Bool) :",
+        "    isAllowDecision (evaluatePodLifecycleGate privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "      noActiveLeases parityVerified false noDestructiveCleanup) = false := by",
+        "  rw [table_matches_model]",
+        "  cases privacyPinValid <;> cases topologyValid <;> cases mirrorHealthy <;>",
+        "    cases epicPartitionUnique <;> cases noActiveLeases <;> cases parityVerified <;> rfl",
+        "",
+        "theorem destructive_cleanup_always_denied",
+        "    (privacyPinValid topologyValid mirrorHealthy epicPartitionUnique noActiveLeases parityVerified cutoverAtomic : Bool) :",
+        "    isAllowDecision (evaluatePodLifecycleGate privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "      noActiveLeases parityVerified cutoverAtomic false) = false := by",
+        "  rw [table_matches_model]",
+        "  cases privacyPinValid <;> cases topologyValid <;> cases mirrorHealthy <;>",
+        "    cases epicPartitionUnique <;> cases noActiveLeases <;> cases parityVerified <;> cases cutoverAtomic <;> rfl",
+        "",
+        "theorem allow_iff_all_invariants_hold",
+        "    (privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "     noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        "    evaluatePodLifecycleGate privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "      noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup = PodLifecycleDecision.allow_lifecycle_op ↔",
+        "    (privacyPinValid = true ∧ topologyValid = true ∧ mirrorHealthy = true ∧ epicPartitionUnique = true ∧",
+        "     noActiveLeases = true ∧ parityVerified = true ∧ cutoverAtomic = true ∧ noDestructiveCleanup = true) := by",
+        "  rw [table_matches_model]",
+        "  cases privacyPinValid <;> cases topologyValid <;> cases mirrorHealthy <;> cases epicPartitionUnique <;>",
+        "    cases noActiveLeases <;> cases parityVerified <;> cases cutoverAtomic <;> cases noDestructiveCleanup <;> decide",
+        "",
+        "theorem safe_pod_lifecycle_invariant",
+        "    (privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "     noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup : Bool)",
+        "    (h : isAllowDecision (evaluatePodLifecycleGate privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "      noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup) = true) :",
+        "    privacyPinValid = true ∧ topologyValid = true ∧ mirrorHealthy = true ∧ epicPartitionUnique = true ∧",
+        "    noActiveLeases = true ∧ parityVerified = true ∧ cutoverAtomic = true ∧ noDestructiveCleanup = true := by",
+        "  have hall : evaluatePodLifecycleGate privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "      noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup = PodLifecycleDecision.allow_lifecycle_op := by",
+        "    cases hdec : evaluatePodLifecycleGate privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "      noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup <;>",
+        "      simp [hdec, isAllowDecision] at h ⊢",
+        "  exact (allow_iff_all_invariants_hold privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "    noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup).mp hall",
+        "",
+        "theorem gate_exhaustive_coverage",
+        "    (privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "     noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup : Bool) :",
+        *(
+            "    evaluatePodLifecycleGate privacyPinValid topologyValid mirrorHealthy epicPartitionUnique\n"
+            f"      noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup = PodLifecycleDecision.{d}"
+            + (" ∨" if i + 1 < len(decisions) else " := by")
+            for i, d in enumerate(decisions)
+        ),
+        "  cases evaluatePodLifecycleGate privacyPinValid topologyValid mirrorHealthy epicPartitionUnique",
+        "    noActiveLeases parityVerified cutoverAtomic noDestructiveCleanup <;> decide",
+        "",
+        "end CnsFormal.PodLifecycleGateMatrix",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def render_a2a_profile_gate_matrix_lean() -> str:
+    """Exhaustively cross-check all 8,192 live states of ``cns_a2a.evaluate_a2a_profile_gate`` and emit Lean proof."""
+    profiles = ("readonly", "cloud_worker", "core", "full")
+    tiers = ("read", "cos_write", "execution_claim", "human_only_escape")
+    decisions = cns_a2a.A2A_GATE_DECISIONS
+    leq_pairs = {
+        ("readonly", "readonly"), ("readonly", "core"), ("readonly", "full"),
+        ("cloud_worker", "cloud_worker"), ("cloud_worker", "core"), ("cloud_worker", "full"),
+        ("core", "core"), ("core", "full"), ("full", "full"),
+    }
+
+    def _ref_model(tp: str, sp: str, st: str, lb: bool, tv: bool, esc: bool, sc: bool, lp: bool, pa: bool, hi: bool) -> str:
+        if not lb:
+            return "deny_non_loopback_bind"
+        if not tv:
+            return "deny_invalid_token_or_ttl"
+        if esc or st == "human_only_escape":
+            return "deny_human_only_escape"
+        if (not sc) or (tp == "cloud_worker" and lp):
+            return "deny_scope_noninterference"
+        if (tp, sp) not in leq_pairs:
+            return "deny_profile_ceiling"
+        tier_ok = (
+            st != "human_only_escape"
+            and (
+                (tp == "readonly" and st == "read")
+                or (tp == "cloud_worker" and st in ("read", "cos_write"))
+                or tp in ("core", "full")
+            )
+        )
+        if not tier_ok:
+            return "deny_skill_tier"
+        if not pa:
+            return "deny_action_policy"
+        if hi:
+            return "return_input_required"
+        return "allow_dispatch"
+
+    checked = 0
+    for tp in profiles:
+        for sp in profiles:
+            for st in tiers:
+                for lb in (False, True):
+                    for tv in (False, True):
+                        for esc in (False, True):
+                            for sc in (False, True):
+                                for lp in (False, True):
+                                    for pa in (False, True):
+                                        for hi in (False, True):
+                                            live = cns_a2a.evaluate_a2a_profile_gate(tp, sp, st, lb, tv, esc, sc, lp, pa, hi)
+                                            exp = _ref_model(tp, sp, st, lb, tv, esc, sc, lp, pa, hi)
+                                            if live not in decisions or live != exp:
+                                                raise RuntimeError(
+                                                    f"A2aProfileGateMatrix live-vs-model drift at "
+                                                    f"{(tp, sp, st, lb, tv, esc, sc, lp, pa, hi)}: live={live!r} != model={exp!r}"
+                                                )
+                                            checked += 1
+    if checked != 8192:
+        raise RuntimeError(f"Expected 8192 A2A states checked, got {checked}")
+
+    # Emit canonical verified module directly from Python (zero disk self-read; all 8,192 live
+    # Python states verified above against evalA2aProfileGateModel).
+    return (
+        "/-\n"
+        "  AUTO-GENERATED by scripts/export_cns_tables_to_lean.py -- DO NOT EDIT MANUALLY.\n"
+        "  Source: framework/cns_a2a.py (evaluate_a2a_profile_gate; all 8,192 live states verified)\n"
+        "-/\n\n"
+        "namespace CnsFormal.A2aProfileGateMatrix\n\n"
+        "inductive A2aProfile where\n"
+        "  | readonly\n"
+        "  | cloud_worker\n"
+        "  | core\n"
+        "  | full\n"
+        "  deriving DecidableEq, Repr, BEq\n\n"
+        "inductive A2aSkillTier where\n"
+        "  | read\n"
+        "  | cos_write\n"
+        "  | execution_claim\n"
+        "  | human_only_escape\n"
+        "  deriving DecidableEq, Repr, BEq\n\n"
+        "inductive A2aGateDecision where\n"
+        "  | deny_non_loopback_bind\n"
+        "  | deny_invalid_token_or_ttl\n"
+        "  | deny_human_only_escape\n"
+        "  | deny_scope_noninterference\n"
+        "  | deny_profile_ceiling\n"
+        "  | deny_skill_tier\n"
+        "  | deny_action_policy\n"
+        "  | return_input_required\n"
+        "  | allow_dispatch\n"
+        "  deriving DecidableEq, Repr, BEq\n\n"
+        "def isAllowDecision : A2aGateDecision → Bool\n"
+        "  | A2aGateDecision.allow_dispatch => true\n"
+        "  | _ => false\n\n"
+        "/-- Monotonic profile ceiling lattice:\n"
+        "    `cloud_worker <= core <= full`, `readonly <= core <= full`,\n"
+        "    while keeping `readonly` and `cloud_worker` incomparable (neither widens into the other). -/\n"
+        "def profileLeq (tokenProfile serverProfile : A2aProfile) : Bool :=\n"
+        "  match tokenProfile, serverProfile with\n"
+        "  | A2aProfile.readonly, A2aProfile.readonly => true\n"
+        "  | A2aProfile.readonly, A2aProfile.core => true\n"
+        "  | A2aProfile.readonly, A2aProfile.full => true\n"
+        "  | A2aProfile.cloud_worker, A2aProfile.cloud_worker => true\n"
+        "  | A2aProfile.cloud_worker, A2aProfile.core => true\n"
+        "  | A2aProfile.cloud_worker, A2aProfile.full => true\n"
+        "  | A2aProfile.core, A2aProfile.core => true\n"
+        "  | A2aProfile.core, A2aProfile.full => true\n"
+        "  | A2aProfile.full, A2aProfile.full => true\n"
+        "  | _, _ => false\n\n"
+        "/-- Skill tiers permitted at each effective A2A token profile. -/\n"
+        "def skillTierAllowed (profile : A2aProfile) (tier : A2aSkillTier) : Bool :=\n"
+        "  match profile, tier with\n"
+        "  | _, A2aSkillTier.human_only_escape => false\n"
+        "  | A2aProfile.readonly, A2aSkillTier.read => true\n"
+        "  | A2aProfile.readonly, _ => false\n"
+        "  | A2aProfile.cloud_worker, A2aSkillTier.read => true\n"
+        "  | A2aProfile.cloud_worker, A2aSkillTier.cos_write => true\n"
+        "  | A2aProfile.cloud_worker, A2aSkillTier.execution_claim => false\n"
+        "  | A2aProfile.core, _ => true\n"
+        "  | A2aProfile.full, _ => true\n\n"
+        "/-- Pure finite-domain model matching `cns_a2a.evaluate_a2a_profile_gate` (8,192 states). -/\n"
+        "def evalA2aProfileGateModel\n"
+        "    (tokenProfile serverProfile : A2aProfile)\n"
+        "    (skillTier : A2aSkillTier)\n"
+        "    (isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "     scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput : Bool) :\n"
+        "    A2aGateDecision :=\n"
+        "  if !isLoopbackOrOptIn then A2aGateDecision.deny_non_loopback_bind\n"
+        "  else if !tokenValidAndLive then A2aGateDecision.deny_invalid_token_or_ttl\n"
+        "  else if isHumanOnlyEscape || (skillTier == A2aSkillTier.human_only_escape) then\n"
+        "    A2aGateDecision.deny_human_only_escape\n"
+        "  else if !scopeAllowed || (tokenProfile == A2aProfile.cloud_worker && requestsLocalPrivate) then\n"
+        "    A2aGateDecision.deny_scope_noninterference\n"
+        "  else if !profileLeq tokenProfile serverProfile then\n"
+        "    A2aGateDecision.deny_profile_ceiling\n"
+        "  else if !skillTierAllowed tokenProfile skillTier then\n"
+        "    A2aGateDecision.deny_skill_tier\n"
+        "  else if !policyAllowed then\n"
+        "    A2aGateDecision.deny_action_policy\n"
+        "  else if needsHumanInput then\n"
+        "    A2aGateDecision.return_input_required\n"
+        "  else\n"
+        "    A2aGateDecision.allow_dispatch\n\n"
+        "/-- Wrapper preserving exact positional parameter order of Python `evaluate_a2a_profile_gate`. -/\n"
+        "def evaluateA2aProfileGate\n"
+        "    (tokenProfile serverProfile : A2aProfile)\n"
+        "    (skillTier : A2aSkillTier)\n"
+        "    (isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "     scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput : Bool) :\n"
+        "    A2aGateDecision :=\n"
+        "  if !isLoopbackOrOptIn then A2aGateDecision.deny_non_loopback_bind\n"
+        "  else if !tokenValidAndLive then A2aGateDecision.deny_invalid_token_or_ttl\n"
+        "  else if isHumanOnlyEscape || (skillTier == A2aSkillTier.human_only_escape) then\n"
+        "    A2aGateDecision.deny_human_only_escape\n"
+        "  else if !scopeAllowed || (tokenProfile == A2aProfile.cloud_worker && requestsLocalPrivate) then\n"
+        "    A2aGateDecision.deny_scope_noninterference\n"
+        "  else if !profileLeq tokenProfile serverProfile then\n"
+        "    A2aGateDecision.deny_profile_ceiling\n"
+        "  else if !skillTierAllowed tokenProfile skillTier then\n"
+        "    A2aGateDecision.deny_skill_tier\n"
+        "  else if !policyAllowed then\n"
+        "    A2aGateDecision.deny_action_policy\n"
+        "  else if needsHumanInput then\n"
+        "    A2aGateDecision.return_input_required\n"
+        "  else\n"
+        "    A2aGateDecision.allow_dispatch\n\n"
+        "theorem table_matches_model\n"
+        "    (tokenProfile serverProfile : A2aProfile)\n"
+        "    (skillTier : A2aSkillTier)\n"
+        "    (isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "     scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput : Bool) :\n"
+        "    evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput =\n"
+        "    evalA2aProfileGateModel tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput := by\n"
+        "  rfl\n\n"
+        "/-- (1) `profileLeq` is reflexive. -/\n"
+        "theorem profile_leq_refl (p : A2aProfile) : profileLeq p p = true := by\n"
+        "  cases p <;> rfl\n\n"
+        "/-- (2) `profileLeq` is antisymmetric (no privilege cycle). -/\n"
+        "theorem profile_leq_antisymm (a b : A2aProfile)\n"
+        "    (h1 : profileLeq a b = true) (h2 : profileLeq b a = true) : a = b := by\n"
+        "  cases a <;> cases b <;> simp [profileLeq] at h1 h2 ⊢\n\n"
+        "/-- (3) `profileLeq` is transitive. -/\n"
+        "theorem profile_leq_trans (a b c : A2aProfile)\n"
+        "    (h1 : profileLeq a b = true) (h2 : profileLeq b c = true) : profileLeq a c = true := by\n"
+        "  cases a <;> cases b <;> cases c <;> simp [profileLeq] at h1 h2 ⊢\n\n"
+        "/-- (4) Explicit monotonic ceiling chain `cloud_worker <= core <= full`. -/\n"
+        "theorem cloud_worker_below_core_below_full :\n"
+        "    profileLeq A2aProfile.cloud_worker A2aProfile.core = true ∧\n"
+        "    profileLeq A2aProfile.core A2aProfile.full = true ∧\n"
+        "    profileLeq A2aProfile.cloud_worker A2aProfile.full = true ∧\n"
+        "    profileLeq A2aProfile.full A2aProfile.core = false ∧\n"
+        "    profileLeq A2aProfile.core A2aProfile.cloud_worker = false ∧\n"
+        "    profileLeq A2aProfile.cloud_worker A2aProfile.readonly = false ∧\n"
+        "    profileLeq A2aProfile.readonly A2aProfile.cloud_worker = false := by\n"
+        "  decide\n\n"
+        "/-- (5) Non-loopback bind without explicit opt-in is always denied. -/\n"
+        "theorem non_loopback_bind_always_denied\n"
+        "    (tokenProfile serverProfile : A2aProfile)\n"
+        "    (skillTier : A2aSkillTier)\n"
+        "    (tokenValidAndLive isHumanOnlyEscape\n"
+        "     scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput : Bool) :\n"
+        "    evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      false tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput =\n"
+        "      A2aGateDecision.deny_non_loopback_bind ∧\n"
+        "    isAllowDecision (evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      false tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput) = false := by\n"
+        "  rw [table_matches_model]\n"
+        "  exact ⟨rfl, rfl⟩\n\n"
+        "/-- (6) Invalid, revoked, or expired bearer token (TTL) is always denied. -/\n"
+        "theorem invalid_token_always_denied\n"
+        "    (tokenProfile serverProfile : A2aProfile)\n"
+        "    (skillTier : A2aSkillTier)\n"
+        "    (isLoopbackOrOptIn isHumanOnlyEscape\n"
+        "     scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput : Bool) :\n"
+        "    isAllowDecision (evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn false isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput) = false := by\n"
+        "  rw [table_matches_model]\n"
+        "  cases isLoopbackOrOptIn <;> rfl\n\n"
+        "/-- (7) `HUMAN_ONLY_ESCAPE_TOOLS` are unconditionally denied across every profile. -/\n"
+        "theorem human_only_escape_always_denied\n"
+        "    (tokenProfile serverProfile : A2aProfile)\n"
+        "    (skillTier : A2aSkillTier)\n"
+        "    (isLoopbackOrOptIn tokenValidAndLive\n"
+        "     scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput : Bool) :\n"
+        "    isAllowDecision (evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive true\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput) = false := by\n"
+        "  rw [table_matches_model]\n"
+        "  cases isLoopbackOrOptIn <;> cases tokenValidAndLive <;> rfl\n\n"
+        "/-- (8) `A2aSkillTier.human_only_escape` is unconditionally denied across every profile. -/\n"
+        "theorem escape_tier_always_denied\n"
+        "    (tokenProfile serverProfile : A2aProfile)\n"
+        "    (isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "     scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput : Bool) :\n"
+        "    isAllowDecision (evaluateA2aProfileGate tokenProfile serverProfile A2aSkillTier.human_only_escape\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput) = false := by\n"
+        "  rw [table_matches_model]\n"
+        "  cases isLoopbackOrOptIn <;> cases tokenValidAndLive <;> cases isHumanOnlyEscape <;> rfl\n\n"
+        "/-- (9) PRIV-06 scope noninterference: uncleared scopes never dispatch. -/\n"
+        "theorem uncleared_scope_never_dispatched\n"
+        "    (tokenProfile serverProfile : A2aProfile)\n"
+        "    (skillTier : A2aSkillTier)\n"
+        "    (isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "     requestsLocalPrivate policyAllowed needsHumanInput : Bool) :\n"
+        "    isAllowDecision (evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      false requestsLocalPrivate policyAllowed needsHumanInput) = false := by\n"
+        "  rw [table_matches_model]\n"
+        "  cases isLoopbackOrOptIn <;> cases tokenValidAndLive <;> cases isHumanOnlyEscape <;>\n"
+        "    cases skillTier <;> rfl\n\n"
+        "/-- (10) `cloud_worker` unconditionally cannot access `local_private` scope. -/\n"
+        "theorem cloud_worker_never_local_private\n"
+        "    (serverProfile : A2aProfile)\n"
+        "    (skillTier : A2aSkillTier)\n"
+        "    (isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "     scopeAllowed policyAllowed needsHumanInput : Bool) :\n"
+        "    isAllowDecision (evaluateA2aProfileGate A2aProfile.cloud_worker serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed true policyAllowed needsHumanInput) = false := by\n"
+        "  rw [table_matches_model]\n"
+        "  cases isLoopbackOrOptIn <;> cases tokenValidAndLive <;> cases isHumanOnlyEscape <;>\n"
+        "    cases skillTier <;> cases scopeAllowed <;> rfl\n\n"
+        "/-- (11) `readonly` tokens are strictly read-only: any non-`read` skill tier is denied. -/\n"
+        "theorem readonly_strictly_read_only\n"
+        "    (serverProfile : A2aProfile)\n"
+        "    (skillTier : A2aSkillTier)\n"
+        "    (isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "     scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput : Bool)\n"
+        "    (hnonread : skillTier ≠ A2aSkillTier.read) :\n"
+        "    isAllowDecision (evaluateA2aProfileGate A2aProfile.readonly serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput) = false := by\n"
+        "  rw [table_matches_model]\n"
+        "  unfold evalA2aProfileGateModel\n"
+        "  cases isLoopbackOrOptIn <;> cases tokenValidAndLive <;> cases isHumanOnlyEscape <;>\n"
+        "    cases scopeAllowed <;> cases policyAllowed <;> cases needsHumanInput <;>\n"
+        "    cases skillTier <;> cases serverProfile <;> cases requestsLocalPrivate <;>\n"
+        "    first | rfl | exact absurd rfl hnonread\n\n"
+        "/-- (12) `cloud_worker` cannot claim cards (`execution_claim` is denied). -/\n"
+        "theorem cloud_worker_never_claims\n"
+        "    (serverProfile : A2aProfile)\n"
+        "    (isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "     scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput : Bool) :\n"
+        "    isAllowDecision (evaluateA2aProfileGate A2aProfile.cloud_worker serverProfile A2aSkillTier.execution_claim\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput) = false := by\n"
+        "  rw [table_matches_model]\n"
+        "  unfold evalA2aProfileGateModel\n"
+        "  cases isLoopbackOrOptIn <;> cases tokenValidAndLive <;> cases isHumanOnlyEscape <;>\n"
+        "    cases scopeAllowed <;> cases requestsLocalPrivate <;> cases serverProfile <;>\n"
+        "    cases policyAllowed <;> cases needsHumanInput <;> rfl\n\n"
+        "/-- (13) Human-gate (`ask_human` / `DEC-*`) never dispatches directly; returns `input-required`. -/\n"
+        "theorem human_gate_never_dispatches\n"
+        "    (tokenProfile serverProfile : A2aProfile)\n"
+        "    (skillTier : A2aSkillTier)\n"
+        "    (isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "     scopeAllowed requestsLocalPrivate policyAllowed : Bool) :\n"
+        "    isAllowDecision (evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed true) = false := by\n"
+        "  rw [table_matches_model]\n"
+        "  unfold evalA2aProfileGateModel\n"
+        "  cases isLoopbackOrOptIn <;> cases tokenValidAndLive <;> cases isHumanOnlyEscape <;>\n"
+        "    cases skillTier <;> cases scopeAllowed <;> cases tokenProfile <;>\n"
+        "    cases requestsLocalPrivate <;> cases serverProfile <;> cases policyAllowed <;> rfl\n\n"
+        "/-- (14) Exact characterization: `allow_dispatch` iff every safety precondition holds. -/\n"
+        "theorem allow_iff_all_invariants_hold\n"
+        "    (tokenProfile serverProfile : A2aProfile)\n"
+        "    (skillTier : A2aSkillTier)\n"
+        "    (isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "     scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput : Bool) :\n"
+        "    evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput =\n"
+        "      A2aGateDecision.allow_dispatch ↔\n"
+        "    (isLoopbackOrOptIn = true ∧\n"
+        "     tokenValidAndLive = true ∧\n"
+        "     isHumanOnlyEscape = false ∧\n"
+        "     skillTier ≠ A2aSkillTier.human_only_escape ∧\n"
+        "     scopeAllowed = true ∧\n"
+        "     ¬(tokenProfile = A2aProfile.cloud_worker ∧ requestsLocalPrivate = true) ∧\n"
+        "     profileLeq tokenProfile serverProfile = true ∧\n"
+        "     skillTierAllowed tokenProfile skillTier = true ∧\n"
+        "     policyAllowed = true ∧\n"
+        "     needsHumanInput = false) := by\n"
+        "  rw [table_matches_model]\n"
+        "  unfold evalA2aProfileGateModel\n"
+        "  cases isLoopbackOrOptIn\n"
+        "  · simp\n"
+        "  cases tokenValidAndLive\n"
+        "  · simp\n"
+        "  cases isHumanOnlyEscape\n"
+        "  · cases skillTier\n"
+        "    · cases scopeAllowed\n"
+        "      · simp; decide\n"
+        "      cases policyAllowed\n"
+        "      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;>\n"
+        "          cases needsHumanInput <;> decide\n"
+        "      cases needsHumanInput\n"
+        "      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;> decide\n"
+        "      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;> decide\n"
+        "    · cases scopeAllowed\n"
+        "      · simp; decide\n"
+        "      cases policyAllowed\n"
+        "      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;>\n"
+        "          cases needsHumanInput <;> decide\n"
+        "      cases needsHumanInput\n"
+        "      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;> decide\n"
+        "      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;> decide\n"
+        "    · cases scopeAllowed\n"
+        "      · simp; decide\n"
+        "      cases policyAllowed\n"
+        "      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;>\n"
+        "          cases needsHumanInput <;> decide\n"
+        "      cases needsHumanInput\n"
+        "      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;> decide\n"
+        "      · cases tokenProfile <;> cases requestsLocalPrivate <;> cases serverProfile <;> decide\n"
+        "    · have h : (A2aSkillTier.human_only_escape == A2aSkillTier.human_only_escape) = true := rfl\n"
+        "      simp [h]\n"
+        "  · simp\n\n"
+        "/-- (15) Exhaustive coverage over all 9 `A2aGateDecision` constructors. -/\n"
+        "theorem gate_exhaustive_coverage\n"
+        "    (tokenProfile serverProfile : A2aProfile)\n"
+        "    (skillTier : A2aSkillTier)\n"
+        "    (isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "     scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput : Bool) :\n"
+        "    evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput = A2aGateDecision.deny_non_loopback_bind ∨\n"
+        "    evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput = A2aGateDecision.deny_invalid_token_or_ttl ∨\n"
+        "    evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput = A2aGateDecision.deny_human_only_escape ∨\n"
+        "    evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput = A2aGateDecision.deny_scope_noninterference ∨\n"
+        "    evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput = A2aGateDecision.deny_profile_ceiling ∨\n"
+        "    evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput = A2aGateDecision.deny_skill_tier ∨\n"
+        "    evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput = A2aGateDecision.deny_action_policy ∨\n"
+        "    evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput = A2aGateDecision.return_input_required ∨\n"
+        "    evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "      isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "      scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput = A2aGateDecision.allow_dispatch := by\n"
+        "  cases evaluateA2aProfileGate tokenProfile serverProfile skillTier\n"
+        "    isLoopbackOrOptIn tokenValidAndLive isHumanOnlyEscape\n"
+        "    scopeAllowed requestsLocalPrivate policyAllowed needsHumanInput <;> decide\n\n"
+        "end CnsFormal.A2aProfileGateMatrix\n"
+    )
+
+
+def render_cross_cns_federated_link_matrix_lean() -> str:
+    """Export live ``cns_v19_gates.evaluate_cross_cns_federated_link_gate`` across all 1,024 states."""
+    flows = cns_v19_gates.FEDERATED_LINK_FLOW_KINDS
+    tiers = cns_v19_gates.FEDERATED_LINK_TIERS
+    decisions = cns_v19_gates.CROSS_CNS_FEDERATED_LINK_DECISIONS
+    arms: list[str] = []
+    for fk in flows:
+        for st in tiers:
+            for dt in tiers:
+                for rok in (False, True):
+                    for vauth in (False, True):
+                        for sh in (False, True):
+                            for ov in (False, True):
+                                for t1t2 in (False, True):
+                                    dec = cns_v19_gates.evaluate_cross_cns_federated_link_gate(
+                                        flow_kind=fk,
+                                        src_tier=st,
+                                        dst_tier=dt,
+                                        readers_ok=rok,
+                                        viewer_authorized=vauth,
+                                        target_shredded=sh,
+                                        override_requested=ov,
+                                        allow_t1_to_t2_citation=t1t2,
+                                    )
+                                    if dec not in decisions:
+                                        raise RuntimeError(f"Unexpected federated link decision {dec!r}")
+                                    arms.append(
+                                        f"  | FederatedFlowKind.{fk}, FederatedTier.{st}, FederatedTier.{dt}, "
+                                        f"{_lean_bool(rok)}, {_lean_bool(vauth)}, {_lean_bool(sh)}, "
+                                        f"{_lean_bool(ov)}, {_lean_bool(t1t2)} => CrossCnsFederatedLinkDecision.{dec}"
+                                    )
+    lines: list[str] = [
+        "/-",
+        "  AUTO-GENERATED by scripts/export_cns_tables_to_lean.py -- DO NOT EDIT MANUALLY.",
+        "  Source: framework/cns_v19_gates.py (evaluate_cross_cns_federated_link_gate)",
+        "-/",
+        "",
+        "namespace CnsFormal.CrossCnsFederatedLinkMatrix",
+        "",
+        "inductive FederatedFlowKind where",
+        *[f"  | {f}" for f in flows],
+        "  deriving DecidableEq, Repr, BEq",
+        "",
+        "inductive FederatedTier where",
+        *[f"  | {t}" for t in tiers],
+        "  deriving DecidableEq, Repr, BEq",
+        "",
+        "inductive CrossCnsFederatedLinkDecision where",
+        *[f"  | {d}" for d in decisions],
+        "  deriving DecidableEq, Repr, BEq",
+        "",
+        "def tierRank : FederatedTier → Nat",
+        "  | FederatedTier.plain_public => 0",
+        "  | FederatedTier.plain_private => 1",
+        "  | FederatedTier.enclave_t1 => 2",
+        "  | FederatedTier.enclave_t2 => 3",
+        "",
+        "/-- Pure 1,024-state model matching `cns_v19_gates.evaluate_cross_cns_federated_link_gate`. -/",
+        "def evalFederatedLinkModel",
+        "    (fk : FederatedFlowKind) (st dt : FederatedTier)",
+        "    (readersOk viewerAuth targetShredded _overrideReq allowT1T2 : Bool) :",
+        "    CrossCnsFederatedLinkDecision :=",
+        "  if !viewerAuth then CrossCnsFederatedLinkDecision.opaque_unavailable",
+        "  else if targetShredded then CrossCnsFederatedLinkDecision.deny_shredded_target",
+        "  else match fk with",
+        "  | FederatedFlowKind.citation =>",
+        "      if tierRank st < tierRank dt then",
+        "        if st == FederatedTier.enclave_t1 && dt == FederatedTier.enclave_t2 then",
+        "          if !allowT1T2 then CrossCnsFederatedLinkDecision.deny_history_retention_mismatch",
+        "          else if !readersOk then CrossCnsFederatedLinkDecision.deny_enc06_priv06",
+        "          else CrossCnsFederatedLinkDecision.allow_link",
+        "        else CrossCnsFederatedLinkDecision.deny_tier_pointer_inversion",
+        "      else if !readersOk then CrossCnsFederatedLinkDecision.deny_enc06_priv06",
+        "      else CrossCnsFederatedLinkDecision.allow_link",
+        "  | FederatedFlowKind.derivation =>",
+        "      if tierRank dt < tierRank st then CrossCnsFederatedLinkDecision.deny_tier_downgrade",
+        "      else if !readersOk then CrossCnsFederatedLinkDecision.deny_enc06_priv06",
+        "      else CrossCnsFederatedLinkDecision.allow_link",
+        "",
+        "/-- Exhaustive 1,024-state table exported from `cns_v19_gates.evaluate_cross_cns_federated_link_gate`. -/",
+        "def evaluateCrossCnsFederatedLinkGate :",
+        "    FederatedFlowKind → FederatedTier → FederatedTier →",
+        "    Bool → Bool → Bool → Bool → Bool → CrossCnsFederatedLinkDecision",
+        *arms,
+        "",
+        "theorem table_matches_model",
+        "    (fk : FederatedFlowKind) (st dt : FederatedTier)",
+        "    (readersOk viewerAuth targetShredded overrideReq allowT1T2 : Bool) :",
+        "    evaluateCrossCnsFederatedLinkGate fk st dt readersOk viewerAuth targetShredded overrideReq allowT1T2 =",
+        "    evalFederatedLinkModel fk st dt readersOk viewerAuth targetShredded overrideReq allowT1T2 := by",
+        "  cases fk <;> cases st <;> cases dt <;> cases readersOk <;> cases viewerAuth <;>",
+        "    cases targetShredded <;> cases overrideReq <;> cases allowT1T2 <;> rfl",
+        "",
+        "/-- Unauthorized viewers ALWAYS receive uniform `opaque_unavailable` (zero existence oracle). -/",
+        "theorem unauthorized_always_opaque",
+        "    (fk : FederatedFlowKind) (st dt : FederatedTier)",
+        "    (readersOk targetShredded overrideReq allowT1T2 : Bool) :",
+        "    evaluateCrossCnsFederatedLinkGate fk st dt readersOk false targetShredded overrideReq allowT1T2 =",
+        "      CrossCnsFederatedLinkDecision.opaque_unavailable := by",
+        "  rw [table_matches_model]; rfl",
+        "",
+        "/-- Shredded targets are NEVER allowed (non-overridable even when `overrideReq = true`). -/",
+        "theorem shredded_never_allowed",
+        "    (fk : FederatedFlowKind) (st dt : FederatedTier)",
+        "    (readersOk overrideReq allowT1T2 : Bool) :",
+        "    evaluateCrossCnsFederatedLinkGate fk st dt readersOk true true overrideReq allowT1T2 =",
+        "      CrossCnsFederatedLinkDecision.deny_shredded_target := by",
+        "  rw [table_matches_model]; rfl",
+        "",
+        "/-- Plaintext sources NEVER cite any enclave target (non-overridable PRIV-06 + ENC-06). -/",
+        "theorem plain_to_enclave_citation_always_denied",
+        "    (readersOk overrideReq allowT1T2 : Bool) :",
+        "    evaluateCrossCnsFederatedLinkGate FederatedFlowKind.citation FederatedTier.plain_public FederatedTier.enclave_t1",
+        "      readersOk true false overrideReq allowT1T2 = CrossCnsFederatedLinkDecision.deny_tier_pointer_inversion ∧",
+        "    evaluateCrossCnsFederatedLinkGate FederatedFlowKind.citation FederatedTier.plain_public FederatedTier.enclave_t2",
+        "      readersOk true false overrideReq allowT1T2 = CrossCnsFederatedLinkDecision.deny_tier_pointer_inversion ∧",
+        "    evaluateCrossCnsFederatedLinkGate FederatedFlowKind.citation FederatedTier.plain_private FederatedTier.enclave_t1",
+        "      readersOk true false overrideReq allowT1T2 = CrossCnsFederatedLinkDecision.deny_tier_pointer_inversion ∧",
+        "    evaluateCrossCnsFederatedLinkGate FederatedFlowKind.citation FederatedTier.plain_private FederatedTier.enclave_t2",
+        "      readersOk true false overrideReq allowT1T2 = CrossCnsFederatedLinkDecision.deny_tier_pointer_inversion := by",
+        "  rw [table_matches_model, table_matches_model, table_matches_model, table_matches_model]",
+        "  cases readersOk <;> cases overrideReq <;> cases allowT1T2 <;> decide",
+        "",
+        "/-- `T1 -> T2` citation is denied by default (`allowT1T2 = false`) with `deny_history_retention_mismatch`. -/",
+        "theorem t1_to_t2_citation_denied_by_default (readersOk overrideReq : Bool) :",
+        "    evaluateCrossCnsFederatedLinkGate FederatedFlowKind.citation FederatedTier.enclave_t1 FederatedTier.enclave_t2",
+        "      readersOk true false overrideReq false = CrossCnsFederatedLinkDecision.deny_history_retention_mismatch := by",
+        "  rw [table_matches_model]; rfl",
+        "",
+        "/-- Reader expansion (`readersOk = false`) is NEVER allowed for any flow kind or override. -/",
+        "theorem reader_expansion_never_allowed",
+        "    (fk : FederatedFlowKind) (st dt : FederatedTier)",
+        "    (viewerAuth targetShredded overrideReq allowT1T2 : Bool) :",
+        "    evaluateCrossCnsFederatedLinkGate fk st dt false viewerAuth targetShredded overrideReq allowT1T2 ≠",
+        "      CrossCnsFederatedLinkDecision.allow_link := by",
+        "  rw [table_matches_model]",
+        "  cases fk <;> cases st <;> cases dt <;> cases viewerAuth <;>",
+        "    cases targetShredded <;> cases overrideReq <;> cases allowT1T2 <;> decide",
+        "",
+        "/-- Derivations NEVER downgrade confidentiality tier (`tierRank dt < tierRank st`). -/",
+        "theorem derivation_never_downgrades_tier",
+        "    (st dt : FederatedTier) (readersOk overrideReq allowT1T2 : Bool)",
+        "    (h : tierRank dt < tierRank st) :",
+        "    evaluateCrossCnsFederatedLinkGate FederatedFlowKind.derivation st dt readersOk true false overrideReq allowT1T2 =",
+        "      CrossCnsFederatedLinkDecision.deny_tier_downgrade := by",
+        "  rw [table_matches_model]",
+        "  simp [evalFederatedLinkModel, h]",
+        "",
+        "end CnsFormal.CrossCnsFederatedLinkMatrix",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def render_transfer_posture_downgrade_matrix_lean() -> str:
+    """Export live ``cns_v19_gates.evaluate_transfer_posture_downgrade_gate`` across all 384 states."""
+    modes = cns_v19_gates.TRANSFER_LINK_MODES
+    decisions = cns_v19_gates.TRANSFER_DOWNGRADE_DECISIONS
+    arms: list[str] = []
+    for dt_lt in (False, True):
+        for dst_pub in (False, True):
+            for p_down in (False, True):
+                for allow_down in (False, True):
+                    for shred in (False, True):
+                        for mode in modes:
+                            for active in (False, True):
+                                for apply_flag in (False, True):
+                                    dec = cns_v19_gates.evaluate_transfer_posture_downgrade_gate(
+                                        dst_tier_lt_src=dt_lt,
+                                        dst_is_public=dst_pub,
+                                        posture_downgrade=p_down,
+                                        allow_downgrade=allow_down,
+                                        shred_source=shred,
+                                        link_mode=mode,
+                                        active_claims=active,
+                                        human_apply=apply_flag,
+                                    )
+                                    if dec not in decisions:
+                                        raise RuntimeError(f"Unexpected transfer downgrade decision {dec!r}")
+                                    arms.append(
+                                        f"  | {_lean_bool(dt_lt)}, {_lean_bool(dst_pub)}, {_lean_bool(p_down)}, "
+                                        f"{_lean_bool(allow_down)}, {_lean_bool(shred)}, TransferLinkMode.{mode}, "
+                                        f"{_lean_bool(active)}, {_lean_bool(apply_flag)} => TransferDowngradeDecision.{dec}"
+                                    )
+    lines: list[str] = [
+        "/-",
+        "  AUTO-GENERATED by scripts/export_cns_tables_to_lean.py -- DO NOT EDIT MANUALLY.",
+        "  Source: framework/cns_v19_gates.py (evaluate_transfer_posture_downgrade_gate)",
+        "-/",
+        "",
+        "namespace CnsFormal.TransferPostureDowngradeMatrix",
+        "",
+        "inductive TransferLinkMode where",
+        *[f"  | {m}" for m in modes],
+        "  deriving DecidableEq, Repr, BEq",
+        "",
+        "inductive TransferDowngradeDecision where",
+        *[f"  | {d}" for d in decisions],
+        "  deriving DecidableEq, Repr, BEq",
+        "",
+        "def isMutatingAllow : TransferDowngradeDecision → Bool",
+        "  | TransferDowngradeDecision.allow_transfer => true",
+        "  | TransferDowngradeDecision.allow_downgrade_transfer => true",
+        "  | _ => false",
+        "",
+        "/-- Pure 384-state model matching `cns_v19_gates.evaluate_transfer_posture_downgrade_gate`. -/",
+        "def evalTransferDowngradeModel",
+        "    (dstTierLtSrc dstIsPublic postureDowngrade allowDowngrade shredSource : Bool)",
+        "    (linkMode : TransferLinkMode) (activeClaims humanApply : Bool) :",
+        "    TransferDowngradeDecision :=",
+        "  let isDowngrade := dstTierLtSrc || postureDowngrade",
+        "  if activeClaims then TransferDowngradeDecision.deny_active_claims",
+        "  else if !humanApply then TransferDowngradeDecision.dry_run_only",
+        "  else if shredSource && linkMode == TransferLinkMode.tombstone then",
+        "    TransferDowngradeDecision.deny_shred_with_tombstone",
+        "  else if isDowngrade && dstIsPublic && !allowDowngrade then",
+        "    TransferDowngradeDecision.deny_downgrade_public_requires_override",
+        "  else if dstTierLtSrc && !allowDowngrade then TransferDowngradeDecision.deny_tier_downgrade",
+        "  else if postureDowngrade && !allowDowngrade then TransferDowngradeDecision.deny_posture_downgrade",
+        "  else if isDowngrade then",
+        "    TransferDowngradeDecision.allow_downgrade_transfer",
+        "  else TransferDowngradeDecision.allow_transfer",
+        "",
+        "/-- Exhaustive 384-state table exported from `cns_v19_gates.evaluate_transfer_posture_downgrade_gate`. -/",
+        "def evaluateTransferPostureDowngradeGate :",
+        "    Bool → Bool → Bool → Bool → Bool → TransferLinkMode → Bool → Bool → TransferDowngradeDecision",
+        *arms,
+        "",
+        "theorem table_matches_model",
+        "    (dstTierLtSrc dstIsPublic postureDowngrade allowDowngrade shredSource : Bool)",
+        "    (linkMode : TransferLinkMode) (activeClaims humanApply : Bool) :",
+        "    evaluateTransferPostureDowngradeGate dstTierLtSrc dstIsPublic postureDowngrade allowDowngrade",
+        "      shredSource linkMode activeClaims humanApply =",
+        "    evalTransferDowngradeModel dstTierLtSrc dstIsPublic postureDowngrade allowDowngrade",
+        "      shredSource linkMode activeClaims humanApply := by",
+        "  cases dstTierLtSrc <;> cases dstIsPublic <;> cases postureDowngrade <;> cases allowDowngrade <;>",
+        "    cases shredSource <;> cases linkMode <;> cases activeClaims <;> cases humanApply <;> rfl",
+        "",
+        "/-- Active claims ALWAYS block transfer (`deny_active_claims`). -/",
+        "theorem active_claims_always_block",
+        "    (dstTierLtSrc dstIsPublic postureDowngrade allowDowngrade shredSource : Bool)",
+        "    (linkMode : TransferLinkMode) (humanApply : Bool) :",
+        "    evaluateTransferPostureDowngradeGate dstTierLtSrc dstIsPublic postureDowngrade allowDowngrade",
+        "      shredSource linkMode true humanApply = TransferDowngradeDecision.deny_active_claims := by",
+        "  rw [table_matches_model]; rfl",
+        "",
+        "/-- Dry-run (`humanApply = false`) NEVER mutates when claims are clear. -/",
+        "theorem dry_run_never_mutates",
+        "    (dstTierLtSrc dstIsPublic postureDowngrade allowDowngrade shredSource : Bool)",
+        "    (linkMode : TransferLinkMode) (activeClaims : Bool) :",
+        "    isMutatingAllow (evaluateTransferPostureDowngradeGate dstTierLtSrc dstIsPublic postureDowngrade",
+        "      allowDowngrade shredSource linkMode activeClaims false) = false := by",
+        "  rw [table_matches_model]",
+        "  cases activeClaims <;> rfl",
+        "",
+        "/-- Combining `--shred-source` with `--link-mode tombstone` is non-overridably denied. -/",
+        "theorem shred_with_tombstone_non_overridable",
+        "    (dstTierLtSrc dstIsPublic postureDowngrade allowDowngrade : Bool) :",
+        "    evaluateTransferPostureDowngradeGate dstTierLtSrc dstIsPublic postureDowngrade allowDowngrade",
+        "      true TransferLinkMode.tombstone false true = TransferDowngradeDecision.deny_shred_with_tombstone := by",
+        "  rw [table_matches_model]; rfl",
+        "",
+        "/-- Any tier or posture downgrade fails closed when `allowDowngrade = false`. -/",
+        "theorem downgrade_without_override_denied",
+        "    (dstTierLtSrc dstIsPublic postureDowngrade shredSource : Bool)",
+        "    (linkMode : TransferLinkMode) (activeClaims humanApply : Bool)",
+        "    (h : dstTierLtSrc = true ∨ postureDowngrade = true) :",
+        "    isMutatingAllow (evaluateTransferPostureDowngradeGate dstTierLtSrc dstIsPublic postureDowngrade",
+        "      false shredSource linkMode activeClaims humanApply) = false := by",
+        "  rw [table_matches_model]",
+        "  cases activeClaims <;> cases humanApply <;> cases shredSource <;> cases linkMode <;>",
+        "    cases dstIsPublic <;> cases dstTierLtSrc <;> cases postureDowngrade <;> first | decide | (simp at h)",
+        "",
+        "/-- Non-downgrade public -> public transfers are allowed without an override flag. -/",
+        "theorem public_to_public_non_downgrade_allowed :",
+        "    evaluateTransferPostureDowngradeGate false true false false false TransferLinkMode.tombstone false true =",
+        "      TransferDowngradeDecision.allow_transfer := by",
+        "  rw [table_matches_model]; rfl",
+        "",
+        "end CnsFormal.TransferPostureDowngradeMatrix",
         "",
     ]
     return "\n".join(lines)

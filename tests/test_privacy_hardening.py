@@ -141,8 +141,11 @@ def _p6(repo: Path, card: Path, **kw: Any) -> list[dict[str, Any]]:
 
 ALL_RELATION_KEYS = (
     "moved_to",
+    "moved_from",
+    "inherited_from",
     "promoted_from",
     "depends_on",
+    "depends_on_repo",
     "spec",
     "evidence",
     "related",

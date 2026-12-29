@@ -8809,6 +8809,7 @@ def query_recall(
     caller_scope: str | None = None,
     lattice: cns_storage.ScopeLattice | None = None,
     shard_provider: Any = None,
+    federated: bool = False,
 ) -> dict[str, Any]:
     """Query local SwarmCNS recall index with scope-filtered chunk/doc FTS5, pre-redirection privacy, weighted PPR, Hebbian boost, and salience."""
     eff_viewer = resolve_viewer_context(
@@ -10216,6 +10217,7 @@ def query_recall(
         semantic=bool(semantic),
         local_handle=local_handle,
         team_cfg=team_cfg,
+        federated=bool(federated),
     )
 
 
@@ -10252,13 +10254,15 @@ def _merge_extension_enclave_recall(
     semantic: bool,
     local_handle: str,
     team_cfg: Any,
+    federated: bool = False,
 ) -> dict[str, Any]:
     """Optionally merge authorized federated recall hits from trusted ``register_recall_shard_providers`` extensions.
 
     Fail-closed invariants:
     - Never runs when ``is_static_export=True``, ``exclude_private=True``, or ``viewer`` lacks
       enclave clearance (neither ``local_private`` nor any ``mount:*`` scope).
-    - Rejects symlinked ``.cns-enclaves`` directories; zero overhead when absent.
+    - Rejects symlinked ``.cns-enclaves`` directories; zero overhead when absent unless ``federated=True``
+      is explicitly requested with an installed extension.
     - Never lets extension errors or malformed payloads break plaintext recall.
     - Force-overwrites ``is_private=True``, ``visibility="private"``, ``visibility_decision``,
       and an isolated non-public ``scope_id`` on every merged hit (anti-spoofing).
@@ -10270,11 +10274,15 @@ def _merge_extension_enclave_recall(
     if not viewer_has_local_priv and not viewer_mount_scopes:
         return result
     enc_dir = root / ".cns-enclaves"
-    if os.path.islink(str(enc_dir)) or enc_dir.is_symlink() or not enc_dir.is_dir():
-        return result
-    try:
-        _assert_no_symlink_or_escape(enc_dir, boundary_root=root, label=".cns-enclaves")
-    except (OSError, RecallSecurityError):
+    has_local_enc = enc_dir.is_dir() and not (os.path.islink(str(enc_dir)) or enc_dir.is_symlink())
+    if enc_dir.exists() or os.path.islink(str(enc_dir)):
+        if os.path.islink(str(enc_dir)) or enc_dir.is_symlink():
+            return result
+        try:
+            _assert_no_symlink_or_escape(enc_dir, boundary_root=root, label=".cns-enclaves")
+        except (OSError, RecallSecurityError):
+            return result
+    if not has_local_enc and not federated:
         return result
     try:
         try:
@@ -10284,7 +10292,7 @@ def _merge_extension_enclave_recall(
         if not _cns_ext.has_installed_extensions():
             return result
         accepted, _rejections = _cns_ext.invoke_recall_shard_hooks(
-            {"repo_root": str(root)},
+            {"repo_root": str(root), "federated": bool(federated)},
             repo_root=root,
         )
     except Exception:  # noqa: BLE001 — fail-closed on extension discovery error
@@ -10308,19 +10316,30 @@ def _merge_extension_enclave_recall(
         if not callable(query_fn):
             continue
         try:
-            ext_res = query_fn(
-                repo_root=root,
-                query=query,
-                limit=limit,
-                exclude_private=False,
-                viewer=viewer,
-                no_decay=no_decay,
-                half_life_days=half_life_days,
-                decay_floor=decay_floor,
-                graph_weight=graph_weight,
-                reinforce=reinforce,
-                semantic=semantic,
-            )
+            call_kwargs: dict[str, Any] = {
+                "repo_root": root,
+                "query": query,
+                "limit": limit,
+                "exclude_private": False,
+                "viewer": viewer,
+                "no_decay": no_decay,
+                "half_life_days": half_life_days,
+                "decay_floor": decay_floor,
+                "graph_weight": graph_weight,
+                "reinforce": reinforce,
+                "semantic": semantic,
+            }
+            try:
+                import inspect as _inspect  # noqa: PLC0415
+
+                sig = _inspect.signature(query_fn)
+                if "federated" in sig.parameters or any(
+                    p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    call_kwargs["federated"] = bool(federated)
+            except (TypeError, ValueError):
+                pass
+            ext_res = query_fn(**call_kwargs)
         except Exception as exc:  # noqa: BLE001 — fail-closed per provider
             enclave_errors.append(f"{_pid}:{type(exc).__name__}")
             continue
@@ -10499,7 +10518,14 @@ def _is_forbidden_crdt_identifier(raw_id_or_rel: str, *, extra_private_roots: Se
     if not s:
         return True
     low = s.lower()
-    if low.startswith("enclave:") or _is_local_private_rel_posix(low):
+    if (
+        low.startswith("enclave:")
+        or "enclave://" in low
+        or "cns+enc://" in low
+        or "cns://git_enclave/" in low
+        or ":enclave:" in low
+        or _is_local_private_rel_posix(low)
+    ):
         return True
     for needle in (
         ".cns-local/",
@@ -10697,6 +10723,227 @@ def _import_hebbian_crdt_logs_in_conn(
         shared_merged = _merge_into_table("edge_reinforcement_private", shared_agg)
 
     return {"public_merged": pub_merged, "shared_merged": shared_merged}
+
+
+def prune_hebbian_edges(
+    repo_root: Path | str,
+    *,
+    card_ids: Sequence[str] = (),
+    epic_ids: Sequence[str] = (),
+    actor_id: str | None = None,
+    prune_own_crdt: bool = True,
+    check_peer_crdt: bool = True,
+) -> dict[str, Any]:
+    """Explicitly prune transferred/severed Hebbian edges from SQLite and own ``.cns-hebbian/`` CRDT log.
+
+    Must run *before* ``build_or_refresh_recall_index`` because CRDT import merges monotonically.
+    Never modifies another device's ``<other-device>.jsonl`` file (preserving single-writer CRDT
+    ownership); instead returns ``peer_residual_files`` so ``--shred-source`` callers can fail closed.
+    """
+    root = _resolve_repo_root(repo_root)
+    norm_cards = {str(c).strip() for c in card_ids if str(c).strip()}
+    norm_epics = {str(e).strip() for e in epic_ids if str(e).strip()}
+
+    def _strip_doc_prefix(raw_id: str) -> str:
+        s0 = str(raw_id or "").strip()
+        for pfx in ("card:", "decision:", "spec:", "ref:"):
+            if s0.startswith(pfx):
+                return s0[len(pfx):]
+        return s0
+
+    norm_qual_cards: set[str] = set()
+    norm_bare_cards: set[str] = set()
+    for c_raw in norm_cards:
+        c_body = _strip_doc_prefix(c_raw)
+        if "/" in c_body:
+            norm_qual_cards.add(c_body)
+        else:
+            norm_bare_cards.add(c_body)
+
+    def _matches_target(node_id: str) -> bool:
+        s = str(node_id or "").strip()
+        if not s:
+            return False
+        body = _strip_doc_prefix(s)
+        if s in norm_cards or s in norm_epics or body in norm_epics or body in norm_qual_cards:
+            return True
+        if "/" in body:
+            head, tail = body.rsplit("/", 1)
+            head_ep = head.rsplit("/", 1)[-1]
+            for ep in norm_epics:
+                if ep and (
+                    body == ep
+                    or body.startswith(ep + "/")
+                    or head == ep
+                    or head_ep == ep
+                    or f"/{ep}/" in f"/{body}/"
+                ):
+                    return True
+            if f"{head_ep}/{tail}" in norm_qual_cards:
+                return True
+            if tail in norm_bare_cards:
+                if not norm_epics or head_ep in norm_epics:
+                    return True
+        else:
+            if body in norm_bare_cards:
+                return True
+        return False
+
+    db_pruned_public = 0
+    db_pruned_private = 0
+    crdt_pruned_own = 0
+    peer_residual_files: list[str] = []
+
+    if not norm_cards and not norm_epics:
+        return {
+            "ok": True,
+            "db_pruned_public": 0,
+            "db_pruned_private": 0,
+            "crdt_pruned_own": 0,
+            "peer_residual_files": [],
+        }
+
+    # 1. Prune local SQLite reinforcement and recent-exposure tables if index exists.
+    cand_dbs: list[Path] = []
+    for cand in (
+        recall_index_path(root),
+        root / ".cns-local" / "recall_index.sqlite",
+        root / ".eos-local" / "recall_index.sqlite",
+    ):
+        if cand.is_file() and not cand.is_symlink() and cand not in cand_dbs:
+            cand_dbs.append(cand)
+    if cand_dbs:
+        with recall_index_lock(root):
+            for db_path in cand_dbs:
+                conn = sqlite3.connect(str(db_path))
+                conn.row_factory = sqlite3.Row
+                try:
+                    existing_tables = {
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        ).fetchall()
+                    }
+                    for tbl_name, is_pub in (
+                        ("edge_reinforcement_public", True),
+                        ("edge_reinforcement_private", False),
+                    ):
+                        if tbl_name not in existing_tables:
+                            continue
+                        rows = conn.execute(
+                            f"SELECT rowid, src_id, dst_id FROM {tbl_name}"
+                        ).fetchall()
+                        to_del = [
+                            (r["rowid"],)
+                            for r in rows
+                            if _matches_target(r["src_id"]) or _matches_target(r["dst_id"])
+                        ]
+                        if to_del:
+                            conn.executemany(
+                                f"DELETE FROM {tbl_name} WHERE rowid = ?",
+                                to_del,
+                            )
+                            if is_pub:
+                                db_pruned_public += len(to_del)
+                            else:
+                                db_pruned_private += len(to_del)
+                    for exp_tbl in (
+                        "recall_recent_exposures_public",
+                        "recall_recent_exposures_private",
+                    ):
+                        if exp_tbl not in existing_tables:
+                            continue
+                        exp_rows = conn.execute(
+                            f"SELECT rowid, target_doc_id, src_id, dst_id FROM {exp_tbl}"
+                        ).fetchall()
+                        exp_del = [
+                            (r["rowid"],)
+                            for r in exp_rows
+                            if _matches_target(r["target_doc_id"])
+                            or _matches_target(r["src_id"])
+                            or _matches_target(r["dst_id"])
+                        ]
+                        if exp_del:
+                            conn.executemany(
+                                f"DELETE FROM {exp_tbl} WHERE rowid = ?",
+                                exp_del,
+                            )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+    # 2. Prune own device's .cns-hebbian JSONL via ArtifactStoreProvider and detect peer residuals.
+    base_dir = root / HEBBIAN_CRDT_DIR_NAME
+    if base_dir.is_dir() and not base_dir.is_symlink():
+        _assert_no_symlink_or_escape(base_dir, boundary_root=root, label=HEBBIAN_CRDT_DIR_NAME)
+        own_device = _resolve_hebbian_device_id(root, actor_id=actor_id)
+        own_fname = f"{own_device}.jsonl"
+        try:
+            reg = cns_storage.StoreRegistry.for_repo(root)
+            store = reg.get_provider(cns_storage.DEFAULT_MOUNT)
+            backend_id = store.capabilities().backend_id
+            cli_viewer = cns_storage.ViewerContext.local_cli()
+        except cns_storage.StorageError:
+            store = None
+            backend_id = ""
+            cli_viewer = None
+        if store is not None and cli_viewer is not None:
+            for part in ("public", "shared"):
+                part_dir = base_dir / part
+                if not part_dir.is_dir() or part_dir.is_symlink():
+                    continue
+                scope_id = cns_storage.SCOPE_PUBLIC if part == "public" else cns_storage.SCOPE_REPO_PRIVATE
+                for jf in sorted(part_dir.glob("*.jsonl")):
+                    if jf.is_symlink() or not jf.is_file():
+                        continue
+                    rel_p = jf.relative_to(root).as_posix()
+                    ref = cns_storage.ObjRef(
+                        backend=backend_id,
+                        mount=cns_storage.DEFAULT_MOUNT,
+                        logical_key=rel_p,
+                    )
+                    res_obj = store.read(ref, viewer=cli_viewer, max_bytes=MAX_HEBBIAN_CRDT_FILE_BYTES)
+                    if not isinstance(res_obj, cns_storage.Readable):
+                        continue
+                    raw_lines = res_obj.as_text().splitlines()
+                    kept: list[str] = []
+                    matched_here = 0
+                    for line in raw_lines:
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            rec = json.loads(stripped)
+                        except json.JSONDecodeError:
+                            kept.append(line)
+                            continue
+                        src_id = str(rec.get("src") or rec.get("src_id") or "")
+                        dst_id = str(rec.get("dst") or rec.get("dst_id") or "")
+                        if _matches_target(src_id) or _matches_target(dst_id):
+                            matched_here += 1
+                        else:
+                            kept.append(line)
+                    if matched_here > 0:
+                        if jf.name == own_fname and prune_own_crdt:
+                            new_body = ("\n".join(kept) + "\n") if kept else ""
+                            store.write_cas(
+                                ref,
+                                new_body,
+                                expected_version=getattr(res_obj, "version_token", cns_storage.UNCONDITIONAL),
+                                scope_id=scope_id,
+                            )
+                            crdt_pruned_own += matched_here
+                        elif check_peer_crdt and jf.name != own_fname:
+                            if rel_p not in peer_residual_files:
+                                peer_residual_files.append(rel_p)
+
+    return {
+        "ok": True,
+        "db_pruned_public": db_pruned_public,
+        "db_pruned_private": db_pruned_private,
+        "crdt_pruned_own": crdt_pruned_own,
+        "peer_residual_files": sorted(peer_residual_files),
+    }
 
 
 def sync_hebbian_crdt(

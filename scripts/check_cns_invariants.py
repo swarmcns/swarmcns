@@ -1660,8 +1660,17 @@ def check_formal_sync(errors: list[str]) -> None:
                     errors.append(f"Broken Models reference {target_rel!r} in {_rel(tla_file)}")
     lean_exporter = REPO_ROOT / "scripts" / "export_cns_tables_to_lean.py"
     if lean_exporter.is_file():
+        # Ban bare `assert` statements in export_cns_tables_to_lean.py (stripped under `python -O`).
+        exp_src = lean_exporter.read_text(encoding="utf-8", errors="replace")
+        exp_tree = ast.parse(exp_src, filename=str(lean_exporter))
+        for node in ast.walk(exp_tree):
+            if isinstance(node, ast.Assert):
+                errors.append(
+                    f"Lean exporter assert ratchet violation: {_rel(lean_exporter)}:{node.lineno} "
+                    "uses bare `assert` (stripped under `python -O`); use `if not ...: raise RuntimeError(...)`"
+                )
         res = subprocess.run(
-            [sys.executable, str(lean_exporter), "--check"],
+            [sys.executable, "-O", str(lean_exporter), "--check"],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
@@ -1669,6 +1678,24 @@ def check_formal_sync(errors: list[str]) -> None:
         )
         if res.returncode != 0:
             errors.append(f"Lean table export drift check failed: {(res.stderr or res.stdout).strip()}")
+        # Enforce 100% live-Python export coverage across formal/lean/CnsFormal/*.lean and model-match theorems.
+        lean_mod_dir = REPO_ROOT / "formal" / "lean" / "CnsFormal"
+        if lean_mod_dir.is_dir():
+            for lf in sorted(lean_mod_dir.glob("*.lean")):
+                rel_key = f"CnsFormal/{lf.name}"
+                if f'"{rel_key}"' not in exp_src:
+                    errors.append(
+                        f"Lean export coverage violation: {rel_key} is not registered in "
+                        "scripts/export_cns_tables_to_lean.py:generate_lean_files()"
+                    )
+                lt = lf.read_text(encoding="utf-8", errors="replace")
+                if re.search(r"\bdef eval[A-Za-z0-9_]*Model\b", lt) and not (
+                    "table_matches_model" in lt or "table_eq_model" in lt
+                ):
+                    errors.append(
+                        f"Lean table-to-model parity violation: {rel_key} defines eval*Model "
+                        "without a table_matches_model / table_eq_model proof"
+                    )
 
 
 def check_v120_bridge_invariants(

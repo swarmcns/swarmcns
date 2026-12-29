@@ -277,6 +277,8 @@ def test_run_tlc_discover_and_list() -> None:
         "CnsPodFailoverFencing_Buggy.cfg": "fail",
         "CnsPodFailoverFencing_Fixed.cfg": "pass",
         "CnsPodFailoverFencing_IndInv.cfg": "pass",
+        "CnsCrossRepoTransfer_Buggy.cfg": "fail",
+        "CnsCrossRepoTransfer_Fixed.cfg": "pass",
     }
 
     assert "CnsMultiMountLeaseFencing" in run_tlc.KNOWN_TLA_MODULES
@@ -288,7 +290,8 @@ def test_run_tlc_discover_and_list() -> None:
     assert "CnsFalsificationPercolation" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsEpicSplitAndSurge" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsPodFailoverFencing" in run_tlc.KNOWN_TLA_MODULES
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 22
+    assert "CnsCrossRepoTransfer" in run_tlc.KNOWN_TLA_MODULES
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 23
 
     proc = subprocess.run(
         [sys.executable, str(RUN_TLC), "--list", "--json"],
@@ -300,7 +303,7 @@ def test_run_tlc_discover_and_list() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 49
+    assert len(payload["configs"]) == 51
 
 
 def test_tla_indinv_symmetry_and_liveness_declarations() -> None:

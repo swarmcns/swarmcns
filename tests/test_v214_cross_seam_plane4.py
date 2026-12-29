@@ -242,7 +242,12 @@ def test_p4_01_acp_exhaustive_8x8_non_escalation_and_mcp_http_parity(tmp_path: P
     assert cns_acp._clamp_session_mode("cos", "core") == "cos"
 
 
-def test_p4_01_acp_tools_list_call_and_primitives_prompt_routing(tmp_path: Path) -> None:
+def test_p4_01_acp_tools_list_call_and_primitives_prompt_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.metadata as _im
+
+    monkeypatch.setattr(_im, "entry_points", lambda *_a, **_kw: ())
     repo = _init_git_repo(tmp_path / "acp_tools_repo", with_epic=True)
 
     expected_counts = {
