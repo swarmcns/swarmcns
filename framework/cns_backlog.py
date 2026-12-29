@@ -8,8 +8,11 @@ Zero network imports, zero ``shell=True``, and NEVER nests ``epic_lock`` with
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -56,6 +59,19 @@ BACKLOG_PROMOTION_GATE_VERDICTS: tuple[str, ...] = (
 )
 
 _PROMOTABLE_STATUSES: frozenset[str] = frozenset({"deferred", "todo"})
+_PROMOTABLE_ACTIVE_STATUSES: frozenset[str] = frozenset({"deferred", "todo", "in_progress", "blocked"})
+PROMOTED_LEDGER_FILENAME = "promoted_ledger.jsonl"
+_PROMOTED_LEDGER_REQUIRED_FIELDS: tuple[str, ...] = (
+    "source_epic",
+    "source_id",
+    "dest_epic",
+    "dest_id",
+    "promoted_at",
+    "source_status",
+    "source_sha256",
+    "title",
+    "note",
+)
 
 _IDE_ID_RE = re.compile(r"\b(IDE-\d+(?:-[A-Za-z0-9]+)?)\b")
 _PRIVATE_REF_TOKEN_RE = re.compile(r"^private-ref:[0-9a-f]{8}$")
@@ -675,6 +691,248 @@ _FAST_FILED_TRIAGE_REMINDER = (
 )
 
 
+def _utc_iso_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def promoted_ledger_path(epic_or_path: Any) -> Path:
+    """Return the path to ``<epic>/_cns/promoted_ledger.jsonl`` (or legacy ``_eos/``)."""
+    eos_dir = getattr(epic_or_path, "eos", None)
+    if eos_dir is not None:
+        return Path(eos_dir) / PROMOTED_LEDGER_FILENAME
+    ep_dir = Path(epic_or_path)
+    meta_dir = cns_config.resolve_epic_meta_dir(ep_dir)
+    return meta_dir / PROMOTED_LEDGER_FILENAME
+
+
+def load_promoted_ledger_entries(
+    epic_or_path: Any,
+    *,
+    repo_root: Path | None = None,
+    viewer: Any = None,
+    epic_mod: Any | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Load append-only ``promoted_ledger.jsonl`` records and any JSONL parse errors.
+
+    Returns ``([], [])`` with O(1) overhead when the ledger file does not exist or is
+    not visible to ``viewer`` (honoring ``StoreRegistry`` and ``ViewerContext``).
+    """
+    raw_text: str | None = None
+    em = epic_mod
+    is_path_like = isinstance(epic_or_path, (Path, str))
+    if not is_path_like and em is not None and hasattr(epic_or_path, "eos") and hasattr(epic_or_path, "root"):
+        read_fn = getattr(em, "_epic_meta_read_text", None)
+        if callable(read_fn):
+            try:
+                raw_text = read_fn(
+                    epic_or_path,
+                    PROMOTED_LEDGER_FILENAME,
+                    viewer=viewer,
+                    repo_root=repo_root,
+                )
+            except Exception:
+                raw_text = None
+    else:
+        eos_dir = None if is_path_like else getattr(epic_or_path, "eos", None)
+        ep_dir = Path(epic_or_path) if is_path_like else Path(epic_or_path.root)
+        meta_dir = Path(eos_dir) if eos_dir is not None else cns_config.resolve_epic_meta_dir(ep_dir)
+        cand = meta_dir / PROMOTED_LEDGER_FILENAME
+        if not cand.is_file():
+            for alt_name in ("_cns", "_eos"):
+                alt_cand = ep_dir / alt_name / PROMOTED_LEDGER_FILENAME
+                if alt_cand.is_file():
+                    cand = alt_cand
+                    break
+        if cand.is_file() and not cand.is_symlink():
+            try:
+                import cns_storage as _cs_pl
+            except ImportError:  # pragma: no cover
+                from . import cns_storage as _cs_pl  # type: ignore[no-redef]
+            eff_root: Path | None = (
+                Path(repo_root).expanduser().resolve() if repo_root is not None else None
+            )
+            if eff_root is None and em is not None and hasattr(em, "find_repo_root"):
+                try:
+                    eff_root = em.find_repo_root(ep_dir)
+                except Exception:
+                    eff_root = None
+            if eff_root is None:
+                eff_root = ep_dir.parent.parent if ep_dir.parent.name == "specs" else ep_dir.parent
+            eff_viewer = viewer if viewer is not None else _cs_pl.ViewerContext.local_cli()
+            try:
+                reg = _cs_pl.StoreRegistry.for_repo(eff_root)
+                ref = reg.to_ref(cand, repo_root=eff_root, for_write=False)
+                provider = reg.get_provider(ref.mount)
+                res = provider.read(ref, viewer=eff_viewer)
+                if isinstance(res, _cs_pl.Readable):
+                    raw_text = res.as_text()
+                else:
+                    raw_text = None
+            except _cs_pl.ArtifactNotFoundError:
+                raw_text = None
+            except Exception:
+                return [], [f"{PROMOTED_LEDGER_FILENAME}: unreadable ledger file"]
+
+    if raw_text is None:
+        return [], []
+
+    entries: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for lineno, line in enumerate(raw_text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            errors.append(f"{PROMOTED_LEDGER_FILENAME}:{lineno}: malformed JSONL record ({exc.msg})")
+            continue
+        if not isinstance(obj, dict):
+            errors.append(f"{PROMOTED_LEDGER_FILENAME}:{lineno}: expected JSON object, got {type(obj).__name__}")
+            continue
+        entries.append(obj)
+    return entries, errors
+
+
+def load_promoted_ledger(
+    epic_or_path: Any,
+    *,
+    repo_root: Path | None = None,
+    viewer: Any = None,
+    epic_mod: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Return valid records from ``<epic>/_cns/promoted_ledger.jsonl`` (or ``[]`` if absent)."""
+    entries, _errs = load_promoted_ledger_entries(
+        epic_or_path,
+        repo_root=repo_root,
+        viewer=viewer,
+        epic_mod=epic_mod,
+    )
+    return entries
+
+
+def find_promoted_ledger_record(
+    epic_or_path: Any,
+    source_id: str,
+    *,
+    repo_root: Path | None = None,
+    viewer: Any = None,
+    epic_mod: Any | None = None,
+) -> dict[str, Any] | None:
+    """Find the latest compacted provenance record for ``source_id`` in ``promoted_ledger.jsonl``."""
+    target = str(source_id or "").strip()
+    if not target:
+        return None
+    entries = load_promoted_ledger(
+        epic_or_path,
+        repo_root=repo_root,
+        viewer=viewer,
+        epic_mod=epic_mod,
+    )
+    for rec in reversed(entries):
+        if str(rec.get("source_id") or "").strip() == target:
+            return rec
+    return None
+
+
+def _append_promoted_ledger_record(
+    repo_root: Path,
+    src_ep: Any,
+    record: Mapping[str, Any],
+    *,
+    is_private: bool,
+    epic_mod: Any,
+) -> Path:
+    """Append a structured provenance record to ``<src_ep>/_cns/promoted_ledger.jsonl`` via StoreRegistry."""
+    ledger_path = promoted_ledger_path(src_ep)
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    rec_dict = dict(record)
+    dest_part = (
+        f"token:{rec_dict.get('moved_to_token')}"
+        if rec_dict.get("has_private_companion") and rec_dict.get("moved_to_token")
+        else f"{rec_dict.get('dest_epic')}/{rec_dict.get('dest_id')}"
+    )
+    idem_key = f"{rec_dict.get('source_epic')}/{rec_dict.get('source_id')}->{dest_part}:{rec_dict.get('source_sha256')}"
+
+    try:
+        import cns_storage as _cs_al
+    except ImportError:  # pragma: no cover
+        from . import cns_storage as _cs_al  # type: ignore[no-redef]
+
+    reg = _cs_al.StoreRegistry.for_repo(repo_root)
+    ref = reg.to_ref(ledger_path, repo_root=repo_root, for_write=True)
+    provider = reg.get_provider(ref.mount)
+    if is_private:
+        scope_id = _cs_al.SCOPE_LOCAL_PRIVATE
+    else:
+        scope_fn = getattr(epic_mod, "_default_scope_for_store_write", None)
+        if callable(scope_fn):
+            scope_id = scope_fn(
+                ref.logical_key,
+                text=json.dumps(rec_dict, ensure_ascii=False),
+                cs_mod=_cs_al,
+                provider=provider,
+                ref=ref,
+                repo_root=repo_root,
+            )
+        else:
+            scope_id = _cs_al.SCOPE_PUBLIC
+    provider.append_record(
+        ref,
+        rec_dict,
+        idempotency_key=idem_key,
+        scope_id=scope_id,
+    )
+    return ledger_path
+
+
+def _archive_compacted_source_stub(
+    repo_root: Path,
+    src_ep: Any,
+    src_path: Path,
+    arch_path: Path,
+    *,
+    dest_uid: str,
+    ledger_rel: str,
+    is_private: bool,
+    priv06_split: bool,
+    epic_mod: Any,
+) -> Path:
+    """Archive a promoted source stub from ``_cns/work/`` into ``_cns/archive/`` with zero deletions."""
+    try:
+        import cns_card_lifecycle as _ccl
+    except ImportError:  # pragma: no cover
+        from . import cns_card_lifecycle as _ccl  # type: ignore[no-redef]
+
+    stamp = epic_mod.now_et()
+    now_iso = _utc_iso_now()
+    reason_target = "PRIV-06 opaque companion" if priv06_split else dest_uid
+    reason = f"compacted to {ledger_rel} ({reason_target})"
+    updates: dict[str, Any] = {
+        "archived": True,
+        "archived_at": now_iso,
+        "archived_by": "promote",
+        "archived_reason": reason,
+        "updated": stamp.strftime("%Y-%m-%d"),
+    }
+    hist_entry = f"- {stamp.strftime('%Y-%m-%d %H:%M ET')} — archived by promote ({reason})."
+    updated_text = _ccl._rewrite_card_for_transition(
+        src_path,
+        epic_mod=epic_mod,
+        updates=updates,
+        history_entry=hist_entry,
+        repo_root=repo_root,
+    )
+    _ccl._atomic_move_card_text(
+        src_path,
+        arch_path,
+        updated_text,
+        is_private=is_private,
+        repo_root=repo_root,
+    )
+    return arch_path
+
+
 def promote_card(
     repo_root: Path | str,
     *,
@@ -686,16 +944,23 @@ def promote_card(
     gate: str | None = None,
     lane: str | None = None,
     note: str | None = None,
+    allow_active: bool = False,
+    compact_source: bool = False,
     dry_run: bool = False,
     epic_mod: Any | None = None,
 ) -> dict[str, Any]:
-    """Atomically promote a ``deferred``/``todo`` card into another epic.
+    """Atomically promote a ``deferred``/``todo`` card (or active card when ``allow_active=True``) into another epic.
 
     Creates the destination ``todo`` card carrying ``promoted_from: "<SRC_EPIC>/<SRC_ID>"``,
     marks the source card ``status: moved`` with ``moved_to: "<DEST_EPIC>/<NEW_ID>"``,
-    and re-renders both epics cleanly. Acquires epic locks in deterministic sorted
-    path order (never nesting ``epic_lock`` with ``board_lock``). Supports ``dry_run=True``
-    with zero filesystem mutations and rolls back cleanly on any failure.
+    and re-renders both epics cleanly. When ``allow_active=True``, ``in_progress`` and
+    ``blocked`` cards may be promoted across epics (clearing active agent claims cleanly
+    on the moved source and recording the handoff). When ``compact_source=True``, appends
+    a structured SHA-256 provenance record to ``<SRC_EPIC>/_cns/promoted_ledger.jsonl``
+    via ``StoreRegistry`` and archives the moved source stub into ``_cns/archive/`` with
+    zero file deletions. Acquires epic locks in deterministic sorted path order (never
+    nesting ``epic_lock`` with ``board_lock``). Supports ``dry_run=True`` with zero
+    filesystem mutations and rolls back cleanly on any failure.
     """
     em = _resolve_epic_mod(epic_mod)
     root = Path(repo_root).expanduser().resolve()
@@ -733,18 +998,41 @@ def promote_card(
 
     def _prepare_and_validate() -> tuple[Any, Path, str, Path, dict[str, Any]]:
         src_path = src_ep.work / f"{clean_src_id}.md"
-        if not src_path.is_file():
+        if not src_path.is_file() or src_path.is_symlink():
             raise em.CnsError(f"Source card {clean_src_id} not found at {src_ep.display(src_path)}")
         src_card = em.parse_card(src_path)
         if src_card.error:
             raise em.CnsError(f"{src_path.name}: {src_card.error}")
-        if src_card.status not in _PROMOTABLE_STATUSES:
+        allowed_statuses = _PROMOTABLE_ACTIVE_STATUSES if allow_active else _PROMOTABLE_STATUSES
+        if src_card.status not in allowed_statuses:
+            if allow_active:
+                raise em.CnsError(
+                    f"Card {src_ep.name}/{src_card.id} has status {src_card.status!r} and cannot be promoted "
+                    f"(only {', '.join(sorted(allowed_statuses))} cards can be promoted even with --allow-active)"
+                )
             raise em.CnsError(
                 f"Card {src_ep.name}/{src_card.id} has status {src_card.status!r} and cannot be promoted "
                 f"(only {', '.join(sorted(_PROMOTABLE_STATUSES))} cards can be promoted)"
             )
-        if em.is_card_claimed(src_card):
+        if not allow_active and em.is_card_claimed(src_card):
             raise em.CardClaimedError(src_card.id, em.claimed_by(src_card) or "active worker")
+
+        prior_agent = src_card.opt("agent")
+        clear_agent_on_source = bool(allow_active and (prior_agent or src_card.status == "in_progress"))
+        arch_path: Path | None = None
+        ledger_path: Path | None = None
+        source_sha256: str | None = None
+        orig_src_text: str | None = None
+        if compact_source:
+            arch_path = src_ep.eos / "archive" / f"{src_card.id}.md"
+            ledger_path = promoted_ledger_path(src_ep)
+            if arch_path.exists():
+                raise em.CnsError(
+                    f"Cannot compact source card {src_ep.name}/{src_card.id}: archive destination "
+                    f"already exists at {src_ep.display(arch_path)}"
+                )
+            orig_src_text = em._store_read_text(src_path, repo_root=root)
+            source_sha256 = hashlib.sha256(orig_src_text.encode("utf-8")).hexdigest()
 
         dest_cards, dest_errs = em.load_cards(dest_ep)
         if dest_errs:
@@ -767,10 +1055,14 @@ def promote_card(
         acc_val = None if (not raw_acc or raw_acc == em.PLACEHOLDER_ACCEPTANCE) else raw_acc
         raw_kf = sections.get("key facts", "")
         src_uid = f"{src_ep.name}/{src_card.id}"
+        handoff_detail = ""
+        if allow_active and src_card.status in ("in_progress", "blocked"):
+            agent_suffix = f", prior agent `{prior_agent}`" if prior_agent else ""
+            handoff_detail = f" (was `{src_card.status}`{agent_suffix})"
         if raw_kf and raw_kf != em.PLACEHOLDER_KEY_FACTS:
-            kf_val = f"{raw_kf}\n- Promoted from `{src_uid}`."
+            kf_val = f"{raw_kf}\n- Promoted from `{src_uid}`{handoff_detail}."
         else:
-            kf_val = f"- Promoted from `{src_uid}`."
+            kf_val = f"- Promoted from `{src_uid}`{handoff_detail}."
 
         eff_gate = gate if gate is not None else src_card.opt("gate")
         eff_lane = lane if lane is not None else src_card.opt("lane")
@@ -872,6 +1164,36 @@ def promote_card(
                         f"(skeptic_policy={dest_ss.get('skeptic_policy')})."
                     )
 
+        ledger_record: dict[str, Any] | None = None
+        if compact_source:
+            dest_uid_str = f"{dest_ep.name}/{target_id}"
+            if priv06_split:
+                ledger_record = {
+                    "source_epic": src_ep.name,
+                    "source_id": src_card.id,
+                    "dest_epic": None,
+                    "dest_id": None,
+                    "moved_to_token": cns_privacy.private_ref_token(dest_uid_str),
+                    "has_private_companion": True,
+                    "promoted_at": _utc_iso_now(),
+                    "source_status": src_card.status,
+                    "source_sha256": source_sha256,
+                    "title": src_card.title,
+                    "note": note.strip() if note and note.strip() else "",
+                }
+            else:
+                ledger_record = {
+                    "source_epic": src_ep.name,
+                    "source_id": src_card.id,
+                    "dest_epic": dest_ep.name,
+                    "dest_id": target_id,
+                    "promoted_at": _utc_iso_now(),
+                    "source_status": src_card.status,
+                    "source_sha256": source_sha256,
+                    "title": src_card.title,
+                    "note": note.strip() if note and note.strip() else "",
+                }
+
         plan = {
             "src_uid": src_uid,
             "dest_uid": f"{dest_ep.name}/{target_id}",
@@ -883,6 +1205,16 @@ def promote_card(
             "tags": eff_tags,
             "visibility": eff_visibility,
             "priv06_split": priv06_split,
+            "src_is_private": bool(src_matches_private),
+            "source_status": src_card.status,
+            "prior_agent": prior_agent,
+            "clear_agent_on_source": clear_agent_on_source,
+            "compact_source": bool(compact_source),
+            "arch_path": arch_path,
+            "ledger_path": ledger_path,
+            "source_sha256": source_sha256,
+            "orig_src_text": orig_src_text,
+            "ledger_record": ledger_record,
             "kind": src_card.opt("kind"),
             "severity": src_card.opt("severity"),
             "external_refs": src_card.lst("external_refs") or None,
@@ -910,6 +1242,16 @@ def promote_card(
             "moved_to": None if plan["priv06_split"] else plan["dest_uid"],
             "has_private_companion": bool(plan["priv06_split"]),
             "public_ref": plan["src_uid"] if plan["priv06_split"] else None,
+            "allow_active": bool(allow_active),
+            "compact_source": bool(compact_source),
+            "compacted": bool(compact_source),
+            "source_status": plan["source_status"],
+            "prior_agent": plan["prior_agent"],
+            "agent_cleared": bool(plan["clear_agent_on_source"]),
+            "ledger_path": src_ep.display(plan["ledger_path"]) if plan["ledger_path"] is not None else None,
+            "archived_path": src_ep.display(plan["arch_path"]) if plan["arch_path"] is not None else None,
+            "source_sha256": plan["source_sha256"],
+            "ledger_record": plan["ledger_record"],
             "stage": clean_stage,
             "gate": plan["gate"],
             "lane": plan["lane"],
@@ -933,9 +1275,16 @@ def promote_card(
 
         src_card, src_path, target_id, dest_path, plan = _prepare_and_validate()
 
+        extra_src_paths: list[Path] = [src_path]
+        orig_src_text_rb: str | None = None
+        if plan["compact_source"] and plan["ledger_path"] is not None:
+            extra_src_paths.append(plan["ledger_path"])
+            orig_src_text_rb = plan["orig_src_text"]
+
         snap: dict[Path, bytes | None] = {}
-        snap.update(_snapshot_epic_files(src_ep, extra_paths=(src_path,)))
+        snap.update(_snapshot_epic_files(src_ep, extra_paths=tuple(extra_src_paths)))
         snap.update(_snapshot_epic_files(dest_ep, extra_paths=(dest_path,)))
+        archived_done_path: Path | None = None
 
         try:
             created_path = em.new_card(
@@ -974,8 +1323,15 @@ def promote_card(
                     allow_if_claimed=True,
                 )
 
+            handoff_note = ""
+            if allow_active and plan["source_status"] in ("in_progress", "blocked"):
+                if plan["prior_agent"]:
+                    handoff_note = f" (handoff from active {plan['source_status']}, prior agent={plan['prior_agent']})"
+                else:
+                    handoff_note = f" (promoted active {plan['source_status']})"
+
             if plan["priv06_split"]:
-                hist_note = "Moved to confidential companion (PRIV-06 opaque reference)"
+                hist_note = f"Moved to confidential companion (PRIV-06 opaque reference){handoff_note}"
                 if note and note.strip():
                     hist_note = f"{hist_note} — {note.strip()}"
                 em._set_status_unlocked(
@@ -983,6 +1339,7 @@ def promote_card(
                     src_card.id,
                     "done",
                     hist_note,
+                    clear_agent=bool(plan["clear_agent_on_source"]),
                 )
                 em._mutate_card_front_matter_unlocked(
                     src_ep,
@@ -992,7 +1349,7 @@ def promote_card(
                     allow_if_claimed=True,
                 )
             else:
-                hist_note = f"Promoted to {plan['dest_uid']}"
+                hist_note = f"Promoted to {plan['dest_uid']}{handoff_note}"
                 if note and note.strip():
                     hist_note = f"{hist_note} — {note.strip()}"
                 em._set_status_unlocked(
@@ -1001,6 +1358,7 @@ def promote_card(
                     "moved",
                     hist_note,
                     moved_to=plan["dest_uid"],
+                    clear_agent=bool(plan["clear_agent_on_source"]),
                 )
 
             if plan["fast_filed_source"]:
@@ -1011,9 +1369,50 @@ def promote_card(
                     "Cleared fast_filed on promotion (triage continues on the promoted card)",
                     allow_if_claimed=True,
                 )
+
+            if plan["compact_source"] and plan["ledger_record"] is not None and plan["arch_path"] is not None:
+                written_ledger = _append_promoted_ledger_record(
+                    root,
+                    src_ep,
+                    plan["ledger_record"],
+                    is_private=bool(plan["src_is_private"]),
+                    epic_mod=em,
+                )
+                archived_done_path = _archive_compacted_source_stub(
+                    root,
+                    src_ep,
+                    src_path,
+                    plan["arch_path"],
+                    dest_uid=plan["dest_uid"],
+                    ledger_rel=src_ep.display(written_ledger),
+                    is_private=bool(plan["src_is_private"]),
+                    priv06_split=bool(plan["priv06_split"]),
+                    epic_mod=em,
+                )
+
             dest_render_lines = em.render_epic(dest_ep)
             src_render_lines = em.render_epic(src_ep)
         except BaseException:
+            if (
+                archived_done_path is not None
+                and archived_done_path.is_file()
+                and not src_path.exists()
+                and orig_src_text_rb is not None
+            ):
+                try:
+                    import cns_card_lifecycle as _ccl_rb
+                except ImportError:  # pragma: no cover
+                    from . import cns_card_lifecycle as _ccl_rb  # type: ignore[no-redef]
+                try:
+                    _ccl_rb._atomic_move_card_text(
+                        archived_done_path,
+                        src_path,
+                        orig_src_text_rb,
+                        is_private=bool(plan["src_is_private"]),
+                        repo_root=root,
+                    )
+                except Exception:
+                    pass
             _restore_snapshot(snap, root, (src_ep, dest_ep))
             raise
 
@@ -1031,6 +1430,16 @@ def promote_card(
         "moved_to": None if plan["priv06_split"] else plan["dest_uid"],
         "has_private_companion": bool(plan["priv06_split"]),
         "public_ref": plan["src_uid"] if plan["priv06_split"] else None,
+        "allow_active": bool(allow_active),
+        "compact_source": bool(compact_source),
+        "compacted": bool(compact_source),
+        "source_status": plan["source_status"],
+        "prior_agent": plan["prior_agent"],
+        "agent_cleared": bool(plan["clear_agent_on_source"]),
+        "ledger_path": src_ep.display(plan["ledger_path"]) if plan["ledger_path"] is not None else None,
+        "archived_path": src_ep.display(plan["arch_path"]) if plan["arch_path"] is not None else None,
+        "source_sha256": plan["source_sha256"],
+        "ledger_record": plan["ledger_record"],
         "stage": clean_stage,
         "gate": plan["gate"],
         "lane": plan["lane"],
@@ -2011,6 +2420,7 @@ def validate_epic_promotion_links(
     cards: dict[str, Any],
     *,
     repo_root: Path | None = None,
+    viewer: Any = None,
     epic_mod: Any | None = None,
 ) -> tuple[list[str], list[str]]:
     """Validate ``promoted_from`` and bidirectional ``moved_to`` links for ``epic``."""
@@ -2118,6 +2528,46 @@ def validate_epic_promotion_links(
                 continue
             src_card = src_cards.get(src_card_id)
             if src_card is None or src_card.error:
+                src_ep_obj = epics_by_id.get(src_epic_id)
+                ledger_rec = (
+                    find_promoted_ledger_record(
+                        src_ep_obj,
+                        src_card_id,
+                        repo_root=eff_root,
+                        viewer=viewer,
+                        epic_mod=em,
+                    )
+                    if src_ep_obj is not None
+                    else None
+                )
+                if ledger_rec is not None:
+                    rec_src_ep = str(ledger_rec.get("source_epic") or "").strip()
+                    rec_dest_ep = str(ledger_rec.get("dest_epic") or "").strip()
+                    rec_dest_id = str(ledger_rec.get("dest_id") or "").strip()
+                    rec_sha = str(ledger_rec.get("source_sha256") or "").strip()
+                    rec_tok = str(ledger_rec.get("moved_to_token") or "").strip()
+                    src_ep_scope = _epic_scope_for(src_ep_obj)
+                    direct_match = rec_src_ep == src_epic_id and rec_dest_ep == epic.name and rec_dest_id == c.id
+                    narrowed_match = (
+                        rec_src_ep == src_epic_id
+                        and ledger_rec.get("has_private_companion") is True
+                        and _scope_narrows(src_ep_scope, c_scope)
+                        and rec_tok == cns_privacy.private_ref_token(uid)
+                    )
+                    if not rec_sha or not str(ledger_rec.get("promoted_at") or "").strip():
+                        errors.append(
+                            f"{c.id}: promoted_from {pf!r} matched compacted record in {src_epic_id}'s "
+                            f"{PROMOTED_LEDGER_FILENAME} missing required provenance fields "
+                            f"(error_mismatched_promotion_link)"
+                        )
+                    elif not (direct_match or narrowed_match):
+                        errors.append(
+                            f"{c.id}: promoted_from {pf!r} disagrees with compacted ledger record in "
+                            f"{src_epic_id}'s {PROMOTED_LEDGER_FILENAME} "
+                            f"(expected {uid!r}, got {rec_dest_ep}/{rec_dest_id}) "
+                            f"(error_mismatched_promotion_link)"
+                        )
+                    continue
                 errors.append(
                     f"{c.id}: promoted_from {pf!r} points to missing/unreadable card {src_card_id} in {src_epic_id} "
                     f"(error_mismatched_promotion_link)"
@@ -2186,6 +2636,34 @@ def validate_epic_promotion_links(
                                 f"(expected {uid!r}) (error_mismatched_promotion_link)"
                             )
 
+    own_ledger_entries, own_ledger_errs = load_promoted_ledger_entries(
+        epic,
+        repo_root=eff_root,
+        viewer=viewer,
+        epic_mod=em,
+    )
+    errors.extend(own_ledger_errs)
+    for rec in own_ledger_entries:
+        rec_src_ep = str(rec.get("source_epic") or "").strip()
+        rec_src_id = str(rec.get("source_id") or "").strip()
+        rec_dest_ep = str(rec.get("dest_epic") or "").strip()
+        rec_dest_id = str(rec.get("dest_id") or "").strip()
+        if not rec_src_id or not rec_dest_ep or not rec_dest_id or rec_dest_ep == epic.name:
+            continue
+        if rec.get("has_private_companion") is True:
+            continue
+        rec_src_uid = f"{rec_src_ep or epic.name}/{rec_src_id}"
+        dest_cards = _load_epic_cards(rec_dest_ep)
+        if dest_cards is not None and rec_dest_id in dest_cards and not dest_cards[rec_dest_id].error:
+            dest_card = dest_cards[rec_dest_id]
+            dest_pf = dest_card.opt("promoted_from")
+            if dest_pf and dest_pf not in (rec_src_uid, rec_src_id):
+                errors.append(
+                    f"{rec_src_id}: compacted ledger record -> {rec_dest_ep}/{rec_dest_id} conflicts with "
+                    f"target card promoted_from {dest_pf!r} (expected {rec_src_uid!r}) "
+                    f"(error_mismatched_promotion_link)"
+                )
+
     return errors, warnings
 
 
@@ -2235,6 +2713,8 @@ def audit_backlog_reconciliation(
 
     raw_epics = _discover_all_epics(root, em)
     epics: list[Any] = []
+    epics_by_id: dict[str, Any] = {}
+    epic_scope_by_id: dict[str, str] = {}
     epic_status_by_id: dict[str, str] = {}
     cards_by_epic: dict[str, dict[str, Any]] = {}
     cards_by_uid: dict[str, tuple[Any, Any]] = {}
@@ -2260,6 +2740,8 @@ def audit_backlog_reconciliation(
             hidden_by_viewer_count += 1
             continue
         epics.append(ep)
+        epics_by_id[ep.name] = ep
+        epic_scope_by_id[ep.name] = ep_scope_id
         epic_status_by_id[ep.name] = _read_epic_status(ep, em)
         cards, _ = em.load_cards(ep, viewer=eff_viewer)
         filtered_cards: dict[str, Any] = {}
@@ -2352,15 +2834,55 @@ def audit_backlog_reconciliation(
                             "recommendation": f"Set promoted_from to a distinct source epic card.",
                         })
                     elif src_uid not in cards_by_uid:
-                        hard_errors.append({
-                            "code": "error_mismatched_promotion_link",
-                            "verdict": "error_mismatched_promotion_link",
-                            "path": rel_path,
-                            "uid": uid,
-                            "src_uid": src_uid,
-                            "summary": f"{uid}: promoted_from {pf!r} points to missing card {src_uid}.",
-                            "recommendation": f"Point promoted_from at an existing source card or remove the broken link.",
-                        })
+                        src_ep_cand = epics_by_id.get(src_epic_id)
+                        ledger_rec = (
+                            find_promoted_ledger_record(
+                                src_ep_cand,
+                                src_card_id,
+                                repo_root=root,
+                                viewer=eff_viewer,
+                                epic_mod=em,
+                            )
+                            if src_ep_cand is not None
+                            else None
+                        )
+                        if ledger_rec is not None:
+                            rec_src_ep = str(ledger_rec.get("source_epic") or "").strip()
+                            rec_dest_ep = str(ledger_rec.get("dest_epic") or "").strip()
+                            rec_dest_id = str(ledger_rec.get("dest_id") or "").strip()
+                            rec_tok = str(ledger_rec.get("moved_to_token") or "").strip()
+                            src_sc = epic_scope_by_id.get(src_epic_id, "public")
+                            dst_sc = card_scope_by_uid.get(uid, "public")
+                            direct_ok = rec_src_ep == src_epic_id and rec_dest_ep == ep.name and rec_dest_id == c.id
+                            narrow_ok = (
+                                rec_src_ep == src_epic_id
+                                and ledger_rec.get("has_private_companion") is True
+                                and _scope_narrows(src_sc, dst_sc)
+                                and rec_tok == cns_privacy.private_ref_token(uid)
+                            )
+                            if not (direct_ok or narrow_ok):
+                                hard_errors.append({
+                                    "code": "error_mismatched_promotion_link",
+                                    "verdict": "error_mismatched_promotion_link",
+                                    "path": rel_path,
+                                    "uid": uid,
+                                    "src_uid": src_uid,
+                                    "summary": (
+                                        f"{uid}: promoted_from {pf!r} disagrees with compacted ledger record "
+                                        f"in {src_epic_id}/{PROMOTED_LEDGER_FILENAME}."
+                                    ),
+                                    "recommendation": f"Reconcile promoted_from on {uid} with {src_epic_id}/{PROMOTED_LEDGER_FILENAME}.",
+                                })
+                        else:
+                            hard_errors.append({
+                                "code": "error_mismatched_promotion_link",
+                                "verdict": "error_mismatched_promotion_link",
+                                "path": rel_path,
+                                "uid": uid,
+                                "src_uid": src_uid,
+                                "summary": f"{uid}: promoted_from {pf!r} points to missing card {src_uid}.",
+                                "recommendation": f"Point promoted_from at an existing source card or remove the broken link.",
+                            })
                     else:
                         src_ep, src_card = cards_by_uid[src_uid]
                         src_is_open = src_card.status in em.OPEN_STATUSES
@@ -3702,12 +4224,17 @@ def format_next_batch_audit(audit: dict[str, Any]) -> str:
 __all__ = [
     "BACKLOG_PROMOTION_GATE_VERDICTS",
     "NEXT_BATCH_TIERS",
+    "PROMOTED_LEDGER_FILENAME",
     "audit_backlog_reconciliation",
     "build_next_batch_audit",
     "classify_next_batch_tier",
     "doctor_backlog_findings",
     "evaluate_backlog_promotion_gate",
+    "find_promoted_ledger_record",
     "format_next_batch_audit",
+    "load_promoted_ledger",
+    "load_promoted_ledger_entries",
     "promote_card",
+    "promoted_ledger_path",
     "validate_epic_promotion_links",
 ]

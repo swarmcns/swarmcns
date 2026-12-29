@@ -5495,19 +5495,55 @@ def _resolve_redacted_private_moved_to(
                         src_check_epic, cand_ep_dir, tc, repo_root=repo_root, viewer=viewer
                     ):
                         return MovedTarget(None)
-                    if (tc.opt("promoted_from") or "").strip() and (tc.opt("promoted_from") or "").strip() != expected_pf:
-                        continue
-                    if tc.status == "moved":
+                        if (tc.opt("promoted_from") or "").strip() and (tc.opt("promoted_from") or "").strip() != expected_pf:
+                            continue
+                        if tc.status == "moved":
+                            return resolve_moved_to(
+                                Epic(cand_ep_dir),
+                                tc.opt("moved_to"),
+                                f"{origin_card_id} -> {redacted_token}",
+                                hops + 1,
+                                viewer=viewer,
+                                origin_epic=src_check_epic,
+                                repo_root=repo_root,
+                            )
+                        return MovedTarget(tc.status)
+                if (meta_dir / "promoted_ledger.jsonl").is_file():
+                    import cns_backlog as _eos_bl_red
+
+                    cand_ep_obj = Epic(cand_ep_dir)
+                    for rec in reversed(
+                        _eos_bl_red.load_promoted_ledger(
+                            cand_ep_obj,
+                            repo_root=repo_root,
+                            viewer=viewer,
+                            epic_mod=sys.modules[__name__],
+                        )
+                    ):
+                        rec_cid = str(rec.get("source_id") or "").strip()
+                        if not rec_cid:
+                            continue
+                        if cns_privacy.private_ref_token(f"{cand_ep_id}/{rec_cid}") != redacted_token:
+                            continue
+                        if not _target_scope_visible_to_source(
+                            src_check_epic, cand_ep_dir, None, repo_root=repo_root, viewer=viewer
+                        ):
+                            return MovedTarget(None)
+                        if rec.get("has_private_companion") is True and rec.get("moved_to_token"):
+                            next_mt = str(rec["moved_to_token"]).strip()
+                        elif rec.get("dest_epic") and rec.get("dest_id"):
+                            next_mt = f"{str(rec['dest_epic']).strip()}/{str(rec['dest_id']).strip()}"
+                        else:
+                            return MovedTarget(None)
                         return resolve_moved_to(
-                            Epic(cand_ep_dir),
-                            tc.opt("moved_to"),
+                            cand_ep_obj,
+                            next_mt,
                             f"{origin_card_id} -> {redacted_token}",
                             hops + 1,
                             viewer=viewer,
                             origin_epic=src_check_epic,
                             repo_root=repo_root,
                         )
-                    return MovedTarget(tc.status)
     return MovedTarget(None)
 
 
@@ -5556,6 +5592,35 @@ def resolve_moved_to(
     meta_dir = cns_config.resolve_epic_meta_dir(folder)
     path = meta_dir / "work" / f"{target_card}.md"
     if not path.is_file():
+        import cns_backlog as _eos_bl_mt
+
+        target_ep_obj = Epic(folder)
+        ledger_rec = _eos_bl_mt.find_promoted_ledger_record(
+            target_ep_obj,
+            target_card,
+            repo_root=rr,
+            viewer=viewer,
+            epic_mod=sys.modules[__name__],
+        )
+        if ledger_rec is not None:
+            if ledger_rec.get("has_private_companion") is True and ledger_rec.get("moved_to_token"):
+                next_mt = str(ledger_rec["moved_to_token"]).strip()
+            elif ledger_rec.get("dest_epic") and ledger_rec.get("dest_id"):
+                next_mt = f"{str(ledger_rec['dest_epic']).strip()}/{str(ledger_rec['dest_id']).strip()}"
+            else:
+                return MovedTarget(
+                    None,
+                    [f"{label}: moved_to {moved_to!r}: compacted ledger record missing destination"],
+                )
+            return resolve_moved_to(
+                target_ep_obj,
+                next_mt,
+                f"{label} -> {moved_to}",
+                hops + 1,
+                viewer=viewer,
+                origin_epic=src_check_epic,
+                repo_root=rr,
+            )
         return MovedTarget(None, [f"{label}: moved_to {moved_to!r}: no card {target_card} in {target_epic}'s {meta_dir.name}/work/"])
     tc = parse_card(path, viewer=viewer)
     if not _target_scope_visible_to_source(src_check_epic, folder, tc, repo_root=rr, viewer=viewer):
@@ -6287,6 +6352,8 @@ def validate(
         promo_errs, promo_warns = _eos_backlog.validate_epic_promotion_links(
             epic,
             cards,
+            repo_root=rr_val,
+            viewer=viewer,
             epic_mod=sys.modules[__name__],
         )
         rep.errors.extend(promo_errs)
@@ -25168,7 +25235,7 @@ def build_parser(
     ren.add_argument("--note", default="", help="optional History note")
     ren.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
-    pr = sub.add_parser("promote", help="atomically promote a deferred/todo card into another epic with bidirectional promoted_from <-> moved_to links")
+    pr = sub.add_parser("promote", help="atomically promote a deferred/todo card (or active with --allow-active) into another epic with bidirectional promoted_from <-> moved_to links")
     pr.add_argument("src_card_id", help="source card ID (e.g. IDE-16)")
     pr.add_argument("--from-epic", dest="from_epic", required=True, help="source epic ID or path")
     pr.add_argument("--to-epic", dest="to_epic", required=True, help="destination epic ID or path")
@@ -25177,6 +25244,8 @@ def build_parser(
     pr.add_argument("--gate", default=None, help="optional destination card gate (e.g. G1)")
     pr.add_argument("--lane", default=None, help="optional destination card lane")
     pr.add_argument("--note", default=None, help="optional History note")
+    pr.add_argument("--allow-active", dest="allow_active", action="store_true", help="allow promoting in_progress or blocked cards across epics (clears active agent handoff on source)")
+    pr.add_argument("--compact-source", dest="compact_source", action="store_true", help="append SHA-256 provenance to _cns/promoted_ledger.jsonl and archive the moved source stub out of _cns/work/")
     pr.add_argument("--dry-run", dest="dry_run", action="store_true", help="preview planned changes without modifying files")
     pr.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     pr.add_argument("--repo", type=Path, default=None, help="repository root")
@@ -31764,6 +31833,8 @@ def _main_bound(
                 gate=args.gate,
                 lane=args.lane,
                 note=args.note,
+                allow_active=bool(args.allow_active),
+                compact_source=bool(args.compact_source),
                 dry_run=bool(args.dry_run),
                 epic_mod=sys.modules[__name__],
             )
@@ -31771,9 +31842,12 @@ def _main_bound(
                 print(json.dumps(res, indent=2))
             else:
                 prefix = "DRY-RUN promote" if res.get("dry_run") else "promoted"
+                extra = ""
+                if res.get("compacted"):
+                    extra = f", ledger={res['ledger_path']}, archived={res['archived_path']}"
                 print(
                     f"{prefix}: {res['src_uid']} -> {res['dest_uid']} "
-                    f"(promoted_from={res['promoted_from']}, moved_to={res['moved_to']}, path={res['dest_path']})"
+                    f"(promoted_from={res['promoted_from']}, moved_to={res['moved_to']}, path={res['dest_path']}{extra})"
                 )
                 if res.get("triage_reminder"):
                     print(f"triage reminder: {res['triage_reminder']}")

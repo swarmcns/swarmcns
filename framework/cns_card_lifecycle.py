@@ -731,6 +731,31 @@ def check_card_reference_integrity(
                         conflicts.append(
                             f"target card {dest_ep_id}/{dest_cid} carries promoted_from: {cur_uid} (validate/stale --strict)"
                         )
+                else:
+                    try:
+                        import cns_backlog as _cbl_mt
+                    except ImportError:  # pragma: no cover
+                        from . import cns_backlog as _cbl_mt  # type: ignore[no-redef]
+                    dest_ledger_rec = _cbl_mt.find_promoted_ledger_record(
+                        dest_ep_dir,
+                        dest_cid,
+                        repo_root=root,
+                        epic_mod=epic_mod,
+                    )
+                    if dest_ledger_rec is not None:
+                        moved_to_backlink = {
+                            "target": f"{dest_ep_id}/{dest_cid}",
+                            "promoted_from": cur_uid,
+                            "compacted_ledger": True,
+                        }
+                        if dest_ledger_rec.get("dest_epic") and dest_ledger_rec.get("dest_id"):
+                            moved_to_backlink["next_target"] = (
+                                f"{dest_ledger_rec['dest_epic']}/{dest_ledger_rec['dest_id']}"
+                            )
+                        conflicts.append(
+                            f"target ledger {dest_ep_id}/{_cbl_mt.PROMOTED_LEDGER_FILENAME} carries compacted provenance "
+                            f"for {dest_ep_id}/{dest_cid} (validate/stale --strict)"
+                        )
 
         raw_pf = card.opt("promoted_from") if callable(getattr(card, "opt", None)) else None
         parsed_pf = _parse_cross_epic_ref(raw_pf)
@@ -746,6 +771,35 @@ def check_card_reference_integrity(
                         conflicts.append(
                             f"source card {src_ep_id}/{src_cid} carries moved_to: {cur_uid} (validate/stale --strict)"
                         )
+                else:
+                    try:
+                        import cns_backlog as _cbl_pf
+                    except ImportError:  # pragma: no cover
+                        from . import cns_backlog as _cbl_pf  # type: ignore[no-redef]
+                    src_ledger_rec = _cbl_pf.find_promoted_ledger_record(
+                        src_ep_dir,
+                        src_cid,
+                        repo_root=root,
+                        epic_mod=epic_mod,
+                    )
+                    if src_ledger_rec is not None:
+                        rec_dest_ep = str(src_ledger_rec.get("dest_epic") or "").strip()
+                        rec_dest_id = str(src_ledger_rec.get("dest_id") or "").strip()
+                        rec_tok = str(src_ledger_rec.get("moved_to_token") or "").strip()
+                        tok_match = (
+                            src_ledger_rec.get("has_private_companion") is True
+                            and rec_tok == cns_privacy.private_ref_token(cur_uid)
+                        )
+                        if (rec_dest_ep == ep_obj.name and rec_dest_id == card.id) or tok_match:
+                            promoted_from_link = {
+                                "source": f"{src_ep_id}/{src_cid}",
+                                "moved_to": cur_uid,
+                                "compacted_ledger": True,
+                            }
+                            conflicts.append(
+                                f"source ledger {src_ep_id}/{_cbl_pf.PROMOTED_LEDGER_FILENAME} records "
+                                f"{src_ep_id}/{src_cid} -> {cur_uid} (validate/stale --strict)"
+                            )
 
     return {
         "ok": not conflicts,
@@ -774,7 +828,22 @@ def _check_restore_warnings(root: Path, ep_obj: Any, card: Any, *, epic_mod: Any
     if parsed_mt is not None:
         dest_ep_id, dest_cid = parsed_mt
         dest_ep_dir = _find_repo_epic_dir(root, dest_ep_id)
-        if dest_ep_dir is None or not _card_work_path(dest_ep_dir, dest_cid).is_file():
+        has_dest_ledger = False
+        if dest_ep_dir is not None and not _card_work_path(dest_ep_dir, dest_cid).is_file():
+            try:
+                import cns_backlog as _cbl_rmt
+            except ImportError:  # pragma: no cover
+                from . import cns_backlog as _cbl_rmt  # type: ignore[no-redef]
+            has_dest_ledger = (
+                _cbl_rmt.find_promoted_ledger_record(
+                    dest_ep_dir,
+                    dest_cid,
+                    repo_root=root,
+                    epic_mod=epic_mod,
+                )
+                is not None
+            )
+        if dest_ep_dir is None or (not _card_work_path(dest_ep_dir, dest_cid).is_file() and not has_dest_ledger):
             warnings.append(f"{card.id}: moved_to target {raw_mt!r} is missing from target work/")
 
     raw_pf = card.opt("promoted_from") if callable(getattr(card, "opt", None)) else None
@@ -782,7 +851,22 @@ def _check_restore_warnings(root: Path, ep_obj: Any, card: Any, *, epic_mod: Any
     if parsed_pf is not None:
         src_ep_id, src_cid = parsed_pf
         src_ep_dir = _find_repo_epic_dir(root, src_ep_id)
-        if src_ep_dir is None or not _card_work_path(src_ep_dir, src_cid).is_file():
+        has_src_ledger = False
+        if src_ep_dir is not None and not _card_work_path(src_ep_dir, src_cid).is_file():
+            try:
+                import cns_backlog as _cbl_rpf
+            except ImportError:  # pragma: no cover
+                from . import cns_backlog as _cbl_rpf  # type: ignore[no-redef]
+            has_src_ledger = (
+                _cbl_rpf.find_promoted_ledger_record(
+                    src_ep_dir,
+                    src_cid,
+                    repo_root=root,
+                    epic_mod=epic_mod,
+                )
+                is not None
+            )
+        if src_ep_dir is None or (not _card_work_path(src_ep_dir, src_cid).is_file() and not has_src_ledger):
             warnings.append(f"{card.id}: promoted_from source {raw_pf!r} is missing from source work/")
     return warnings
 
