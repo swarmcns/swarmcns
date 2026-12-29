@@ -1,7 +1,7 @@
 """Core Extension & Substrate SPI Hook Boundary for SwarmCNS.
 
-Pure Python stdlib Service Provider Interface (``EXTENSION_API_VERSION = "1.2"``,
-backwards-compatible with ``"1.0"`` and ``"1.1"``)
+Pure Python stdlib Service Provider Interface (``EXTENSION_API_VERSION = "1.3"``,
+backwards-compatible with ``"1.0"``, ``"1.1"``, and ``"1.2"``)
 enabling external packages depending on ``swarmcns`` (``pip install swarmcns``)
 to register extensions via ``importlib.metadata.entry_points`` using the
 canonical ``"swarmcns.plugins"`` group (with ``"cns_extensions"`` fallback) or
@@ -20,6 +20,7 @@ Supported extension hooks (all optional on an extension object):
   - ``register_privacy_gate_providers(context)``
   - ``register_validate_providers(context)``
   - ``register_projection_sinks(context)``
+  - ``register_inbound_webhook_handlers(context)``
   - ``relocation_hooks(event, context)``
 
 Security & zero-overhead guarantees:
@@ -85,7 +86,7 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_trust = None  # type: ignore[assignment]
 
 
-EXTENSION_API_VERSION: str = "1.2"
+EXTENSION_API_VERSION: str = "1.3"
 EXTENSION_API_MAJOR: int = 1
 CANONICAL_PLUGIN_ENTRY_POINT_GROUP: str = "swarmcns.plugins"
 EXTENSION_ENTRY_POINT_GROUP: str = "cns_extensions"
@@ -93,7 +94,7 @@ PLUGIN_ENTRY_POINT_GROUPS: tuple[str, ...] = (
     CANONICAL_PLUGIN_ENTRY_POINT_GROUP,
     EXTENSION_ENTRY_POINT_GROUP,
 )
-SUPPORTED_EXTENSION_API_VERSIONS: tuple[str, ...] = ("1.0", "1.1", "1.2")
+SUPPORTED_EXTENSION_API_VERSIONS: tuple[str, ...] = ("1.0", "1.1", "1.2", "1.3")
 
 BUILTIN_STORAGE_BACKENDS: frozenset[str] = frozenset(
     {
@@ -118,6 +119,7 @@ VALID_EXTENSION_HOOKS: tuple[str, ...] = (
     "register_action_policy_hooks",
     "register_credential_custody_hooks",
     "register_projection_sinks",
+    "register_inbound_webhook_handlers",
     "relocation_hooks",
 )
 
@@ -428,6 +430,7 @@ _PROGRAMMATIC_EXTENSIONS: dict[str, tuple[Any, str]] = {}
 _ACTION_POLICY_HOOKS: dict[str, Any] = {}
 _CREDENTIAL_CUSTODY_HOOKS: dict[str, Any] = {}
 _PROJECTION_SINKS: dict[str, Any] = {}
+_INBOUND_WEBHOOK_HANDLERS: dict[str, Any] = {}
 _RELOCATION_HOOKS: dict[str, Any] = {}
 _EP_CACHE: tuple[Any, ...] | None = None
 _EP_CACHE_READY: bool = False
@@ -652,6 +655,7 @@ def clear_registered_extensions() -> None:
         _ACTION_POLICY_HOOKS.clear()
         _CREDENTIAL_CUSTODY_HOOKS.clear()
         _PROJECTION_SINKS.clear()
+        _INBOUND_WEBHOOK_HANDLERS.clear()
         _RELOCATION_HOOKS.clear()
         _EP_CACHE = None
         _EP_CACHE_READY = False
@@ -5179,6 +5183,362 @@ def dispatch_projection_event(
     }
 
 
+def _validate_inbound_webhook_handler_contract(handler: Any) -> tuple[bool, str, str]:
+    """Validate an inbound webhook handler SPI contract without importing network stacks."""
+    if handler is None:
+        return (False, "rejected_invalid_manifest", "Inbound webhook handler cannot be None.")
+    esc_err = _check_static_escape_manifest(handler, name=str(getattr(handler, "handler_id", "") or ""))
+    if esc_err is not None:
+        return (False, "rejected_human_only_escape", esc_err)
+    has_plan = callable(getattr(handler, "plan_transitions", None))
+    has_handle = callable(getattr(handler, "handle", None))
+    if not (has_plan or has_handle or callable(handler)):
+        return (
+            False,
+            "rejected_invalid_manifest",
+            "Inbound webhook handler must be callable or expose plan_transitions()/handle().",
+        )
+    allowed_statuses = frozenset(
+        {"todo", "in_progress", "blocked", "done", "deferred", "dropped", "moved"}
+    )
+    raw_transitions = getattr(handler, "allowed_transitions", None)
+    if raw_transitions is not None and not callable(raw_transitions):
+        if isinstance(raw_transitions, Mapping):
+            for src_st, dst_set in raw_transitions.items():
+                if str(src_st) not in allowed_statuses:
+                    return (
+                        False,
+                        "rejected_invalid_manifest",
+                        f"Inbound webhook handler declared unknown source status {src_st!r}.",
+                    )
+                if isinstance(dst_set, (str, bytes)) or not hasattr(dst_set, "__iter__"):
+                    return (
+                        False,
+                        "rejected_invalid_manifest",
+                        f"Inbound webhook handler allowed_transitions[{src_st!r}] must be an iterable of statuses.",
+                    )
+                for dst_st in dst_set:
+                    if str(dst_st) not in allowed_statuses:
+                        return (
+                            False,
+                            "rejected_invalid_manifest",
+                            f"Inbound webhook handler declared unknown target status {dst_st!r}.",
+                        )
+        else:
+            return (
+                False,
+                "rejected_invalid_manifest",
+                "Inbound webhook handler allowed_transitions must be a mapping.",
+            )
+    return (True, "", "")
+
+
+def _iter_inbound_webhook_items(returned: Any) -> list[tuple[str, Any]]:
+    """Normalize dict/sequence/single return values from ``register_inbound_webhook_handlers``."""
+    if returned is None:
+        return []
+    if isinstance(returned, Mapping):
+        if any(k in returned for k in ("handler_id", "provider_id", "id", "handler", "provider")):
+            hint = str(
+                returned.get("handler_id")
+                or returned.get("provider_id")
+                or returned.get("id")
+                or ""
+            ).strip()
+            return [(hint, returned)]
+        return [(str(k).strip(), v) for k, v in returned.items()]
+    if isinstance(returned, Sequence) and not isinstance(returned, (str, bytes)):
+        return [("", item) for item in returned]
+    return [("", returned)]
+
+
+def register_inbound_webhook_handlers(
+    name: str,
+    handler: Any,
+    *,
+    replace: bool = False,
+) -> str:
+    """Register a DMZ inbound webhook handler directly (embedded hosts / tests)."""
+    global _REGISTRY_GENERATION
+    clean_name = str(name or "").strip()
+    if not _SAFE_NAME_RE.match(clean_name):
+        raise ExtensionError(
+            f"Invalid inbound webhook handler name {clean_name!r}.",
+            status="rejected_invalid_manifest",
+        )
+    if _is_human_only_escape_name(clean_name):
+        raise ExtensionBoundaryError(
+            f"Inbound webhook handler name {clean_name!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+            status="rejected_human_only_escape",
+        )
+    reserved_ids = BUILTIN_STORAGE_BACKENDS | {
+        "core",
+        "cns_inbound_hooks",
+        "cns_mcp_http",
+        "cns_webhooks",
+    }
+    if clean_name in reserved_ids:
+        raise ExtensionBoundaryError(
+            f"Inbound webhook handler name {clean_name!r} conflicts with built-in module.",
+            status="rejected_security_override",
+        )
+    ok, bad_status, bad_reason = _validate_inbound_webhook_handler_contract(handler)
+    if not ok:
+        if bad_status in ("rejected_security_override", "rejected_human_only_escape"):
+            raise ExtensionBoundaryError(bad_reason, status=bad_status)
+        raise ExtensionError(bad_reason, status=bad_status)
+
+    with _LOCK:
+        if clean_name in _INBOUND_WEBHOOK_HANDLERS and not replace:
+            raise ExtensionError(
+                f"Inbound webhook handler {clean_name!r} is already registered (pass replace=True to overwrite).",
+                status="rejected_invalid_manifest",
+            )
+        _INBOUND_WEBHOOK_HANDLERS[clean_name] = handler
+        _REGISTRY_GENERATION += 1
+    return clean_name
+
+
+def unregister_inbound_webhook_handlers(name: str) -> bool:
+    """Remove a directly registered inbound webhook handler by name."""
+    global _REGISTRY_GENERATION
+    clean = str(name or "").strip()
+    with _LOCK:
+        existed = clean in _INBOUND_WEBHOOK_HANDLERS
+        if existed:
+            del _INBOUND_WEBHOOK_HANDLERS[clean]
+            _REGISTRY_GENERATION += 1
+        return existed
+
+
+def clear_inbound_webhook_handlers() -> None:
+    """Clear all directly registered inbound webhook handlers."""
+    global _REGISTRY_GENERATION
+    with _LOCK:
+        _INBOUND_WEBHOOK_HANDLERS.clear()
+        _REGISTRY_GENERATION += 1
+
+
+def has_inbound_webhook_handlers() -> bool:
+    """Fast O(1) check returning True iff any direct handler or extension might provide inbound webhook handlers."""
+    with _LOCK:
+        if _INBOUND_WEBHOOK_HANDLERS:
+            return True
+    return has_installed_extensions()
+
+
+def load_inbound_webhook_handlers(
+    repo_root: Path | str | None = None,
+    *,
+    context: Mapping[str, Any] | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+    refresh: bool = False,
+    verify_repo: bool = True,
+    verify_privacy_pin: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Discover and trust-validate DMZ inbound webhook handlers with O(1) zero-overhead fast path.
+
+    Strictly separate from loopback ``cns_mcp_http.py`` and outbound ``cns_webhooks.py``.
+    Enforces all existing ``discover_extensions()`` trust, posture, allowlist, privacy-pin,
+    in-repo origin, escape-tool, and name-collision checks.
+    """
+    with _LOCK:
+        direct_items = list(_INBOUND_WEBHOOK_HANDLERS.items())
+    if not direct_items and not has_installed_extensions(refresh=refresh):
+        return ([], [])
+
+    accepted: list[dict[str, Any]] = []
+    rejections: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    reserved_ids = BUILTIN_STORAGE_BACKENDS | {
+        "core",
+        "cns_inbound_hooks",
+        "cns_mcp_http",
+        "cns_webhooks",
+    }
+    ctx = dict(context or {})
+    if repo_root is not None and "repo_root" not in ctx:
+        ctx["repo_root"] = str(repo_root)
+
+    for handler_id, handler_obj in direct_items:
+        if not _SAFE_NAME_RE.match(handler_id):
+            rejections.append(
+                {
+                    "extension": handler_id,
+                    "handler_id": handler_id,
+                    "status": "rejected_invalid_manifest",
+                    "reason": f"Invalid inbound webhook handler_id {handler_id!r}.",
+                }
+            )
+            continue
+        if _is_human_only_escape_name(handler_id):
+            rejections.append(
+                {
+                    "extension": handler_id,
+                    "handler_id": handler_id,
+                    "status": "rejected_human_only_escape",
+                    "reason": f"Inbound webhook handler {handler_id!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+                }
+            )
+            continue
+        if handler_id in seen_ids or handler_id in reserved_ids:
+            rejections.append(
+                {
+                    "extension": handler_id,
+                    "handler_id": handler_id,
+                    "status": "rejected_security_override",
+                    "reason": f"Inbound webhook handler {handler_id!r} conflicts with built-in or existing handler.",
+                }
+            )
+            continue
+        ok, bad_status, bad_reason = _validate_inbound_webhook_handler_contract(handler_obj)
+        if not ok:
+            rejections.append(
+                {
+                    "extension": handler_id,
+                    "handler_id": handler_id,
+                    "status": bad_status,
+                    "reason": bad_reason,
+                }
+            )
+            continue
+        seen_ids.add(handler_id)
+        accepted.append(
+            {
+                "handler_id": handler_id,
+                "handler": handler_obj,
+                "source": str(getattr(handler_obj, "source", "") or handler_id).strip(),
+                "extension": handler_id,
+                "trusted": True,
+            }
+        )
+
+    if not has_installed_extensions(refresh=False):
+        return (accepted, rejections)
+
+    records = discover_extensions(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+        refresh=refresh,
+        verify_repo=verify_repo,
+        verify_privacy_pin=verify_privacy_pin,
+    )
+    for rec in records:
+        if not rec.active:
+            rejections.append(
+                {
+                    "extension": rec.name,
+                    "handler_id": "",
+                    "status": rec.status,
+                    "reason": rec.reason,
+                }
+            )
+            continue
+        hook = getattr(rec.extension, "register_inbound_webhook_handlers", None)
+        if not callable(hook):
+            continue
+        try:
+            returned = _call_spi_hook_flex(hook, dict(ctx))
+        except Exception as exc:  # noqa: BLE001
+            rejections.append(
+                {
+                    "extension": rec.name,
+                    "handler_id": "",
+                    "status": "error_load",
+                    "reason": f"register_inbound_webhook_handlers failed: {exc}",
+                }
+            )
+            continue
+
+        for idx, (key_hint, item) in enumerate(_iter_inbound_webhook_items(returned)):
+            default_hid = rec.name if idx == 0 else f"{rec.name}_{idx}"
+            if callable(item) and not isinstance(item, Mapping):
+                clean_id = str(key_hint or default_hid).strip()
+                handler_obj = item
+                item_source = clean_id
+            elif isinstance(item, Mapping):
+                clean_id, handler_obj, _, _ = _extract_provider_and_id(
+                    key_hint,
+                    item,
+                    default_id=default_hid,
+                    id_keys=("handler_id", "provider_id", "id", "name"),
+                )
+                if handler_obj is None and item.get("handler") is not None:
+                    handler_obj = item.get("handler")
+                item_source = str(
+                    item.get("source")
+                    or getattr(handler_obj, "source", "")
+                    or clean_id
+                ).strip()
+            else:
+                clean_id, handler_obj, _, _ = _extract_provider_and_id(
+                    key_hint,
+                    item,
+                    default_id=default_hid,
+                    id_keys=("handler_id", "provider_id", "id", "name"),
+                )
+                item_source = str(getattr(handler_obj, "source", "") or clean_id).strip()
+
+            clean_id = str(clean_id or "").strip()
+            if not _SAFE_NAME_RE.match(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "handler_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Invalid inbound webhook handler_id {clean_id!r}.",
+                    }
+                )
+                continue
+            if _is_human_only_escape_name(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "handler_id": clean_id,
+                        "status": "rejected_human_only_escape",
+                        "reason": f"Inbound webhook handler {clean_id!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+                    }
+                )
+                continue
+            if clean_id in reserved_ids or clean_id in seen_ids:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "handler_id": clean_id,
+                        "status": "rejected_security_override",
+                        "reason": f"Inbound webhook handler {clean_id!r} conflicts with built-in or existing handler.",
+                    }
+                )
+                continue
+            ok, bad_status, bad_reason = _validate_inbound_webhook_handler_contract(handler_obj)
+            if not ok:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "handler_id": clean_id,
+                        "status": bad_status,
+                        "reason": bad_reason,
+                    }
+                )
+                continue
+            seen_ids.add(clean_id)
+            accepted.append(
+                {
+                    "handler_id": clean_id,
+                    "handler": handler_obj,
+                    "source": item_source or clean_id,
+                    "extension": rec.name,
+                    "trusted": True,
+                }
+            )
+
+    return (accepted, rejections)
+
+
 def register_relocation_hooks(
     name: str,
     hook: Any,
@@ -5350,6 +5710,7 @@ __all__ = [
     "clear_action_policy_hooks",
     "clear_credential_custody_hooks",
     "clear_extension_cache",
+    "clear_inbound_webhook_handlers",
     "clear_projection_sinks",
     "clear_registered_extensions",
     "clear_relocation_hooks",
@@ -5366,6 +5727,7 @@ __all__ = [
     "extension_health",
     "has_action_policy_hooks",
     "has_credential_custody_hooks",
+    "has_inbound_webhook_handlers",
     "has_installed_extensions",
     "has_projection_sinks",
     "has_relocation_hooks",
@@ -5382,9 +5744,11 @@ __all__ = [
     "is_strict_iframe_csp",
     "is_strict_sandbox_attr",
     "list_loaded_extensions",
+    "load_inbound_webhook_handlers",
     "register_action_policy_hooks",
     "register_credential_custody_hooks",
     "register_extension",
+    "register_inbound_webhook_handlers",
     "register_projection_sinks",
     "register_relocation_hooks",
     "registry_generation",
@@ -5399,6 +5763,7 @@ __all__ = [
     "unregister_action_policy_hooks",
     "unregister_credential_custody_hooks",
     "unregister_extension",
+    "unregister_inbound_webhook_handlers",
     "unregister_projection_sinks",
     "unregister_relocation_hooks",
     "verify_local_trust_anchor",
