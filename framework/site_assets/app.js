@@ -535,6 +535,7 @@
     activeModule: null,
     isPopout: false,
     popoutTabId: null,
+    pendingPopoutParam: null,
     _dockBackSent: false,
     rulesCheckReport: null,
     rulesCheckLoading: false,
@@ -3317,13 +3318,25 @@
   const SYNC_CHANNEL_NAME = "eos-dashboard-sync";
   const SYNC_STORAGE_KEY = "eos-dashboard-sync-event";
   const _SYNC_WINDOW_ID = `win-${Math.random().toString(36).slice(2, 10)}-${Date.now()}`;
-  const _STANDARD_POPOUT_TABS = new Set(["overview", "kanban", "epics", "graphs", "audit", "chronology", "finops", "board"]);
+  const _STANDARD_POPOUT_TABS = new Set(["overview", "kanban", "epics", "graphs", "audit", "chronology", "finops", "board", "mission"]);
   let _syncSeq = 0;
   const _seenSyncIds = new Set();
   let _syncChannel = null;
   let _popoutReconcileTimer = null;
   const _poppedOutWindows = Object.create(null);
   const _poppedOutTabs = new Set();
+  const _popoutAckedTabs = new Set();
+
+  function _isEmbeddedWebviewBrowser() {
+    if (!_HAS_WINDOW) return false;
+    try {
+      const ua = String((typeof navigator !== "undefined" && navigator && navigator.userAgent) || "");
+      const proto = String((window.location && window.location.protocol) || "");
+      return /\bElectron\b/i.test(ua) || proto === "vscode-webview:";
+    } catch (_err) {
+      return false;
+    }
+  }
 
   function _rememberSeenSyncId(id) {
     if (!id) return false;
@@ -3347,19 +3360,28 @@
     return state.tab || "overview";
   }
 
-  function resolvePopoutTabId(raw) {
+  function resolvePopoutTabId(raw, opts) {
+    const allowDeferred = Boolean(opts && opts.allowDeferred);
     const s = String(raw == null ? "" : raw).trim();
     if (!s) return null;
     const enabledMods = getEnabledModules();
     if (s === "dag" || s === "knowledge") return "graphs";
     if (s === "reasoning") {
-      return (enabledMods.includes("theory") || SNAP.reasoning) ? "mod-theory" : null;
+      return (enabledMods.includes("theory") || SNAP.reasoning || allowDeferred) ? "mod-theory" : null;
     }
     if (s.startsWith("module:") || s.startsWith("mod-")) {
       const mName = s.startsWith("module:") ? s.slice("module:".length).trim() : s.slice("mod-".length).trim();
       if (!mName || !/^[a-zA-Z0-9_-]+$/.test(mName)) return null;
-      if (!enabledMods.includes(mName)) return null;
+      if (!enabledMods.includes(mName) && !allowDeferred) return null;
       return `mod-${mName}`;
+    }
+    if (s.startsWith("ext-")) {
+      const extKey = s.slice(4).trim().toLowerCase();
+      if (!extKey || !/^[a-z0-9_-]+$/.test(extKey)) return null;
+      const extTabs = typeof getTopLevelExtensionTabs === "function" ? getTopLevelExtensionTabs() : [];
+      const found = extTabs.some((et) => String(et && et.id || "").toLowerCase() === extKey);
+      if (!found && !allowDeferred) return null;
+      return `ext-${extKey}`;
     }
     if (_STANDARD_POPOUT_TABS.has(s)) {
       return s;
@@ -3368,9 +3390,15 @@
   }
 
   function getPopoutTabLabel(tabId) {
-    const norm = resolvePopoutTabId(tabId) || String(tabId || "overview");
+    const norm = resolvePopoutTabId(tabId, { allowDeferred: true }) || String(tabId || "overview");
     if (norm.startsWith("mod-")) {
       return formatModuleLabel(norm.slice(4));
+    }
+    if (norm.startsWith("ext-")) {
+      const extKey = norm.slice(4).toLowerCase();
+      const extTabs = typeof getTopLevelExtensionTabs === "function" ? getTopLevelExtensionTabs() : [];
+      const match = extTabs.find((et) => String(et && et.id || "").toLowerCase() === extKey);
+      return (match && match.label) ? String(match.label) : extKey;
     }
     const labelKeys = {
       overview: "tabs.overview",
@@ -3381,6 +3409,7 @@
       chronology: "tabs.chronology",
       finops: "tabs.finops",
       board: "tabs.board",
+      mission: "tabs.mission",
     };
     return t(labelKeys[norm] || "tabs.overview");
   }
@@ -3545,6 +3574,7 @@
         <span>${esc(t("popout.in_another_window", { tab: tabLabel }))}</span>
       </div>
       <div class="popout-banner-actions">
+        <button type="button" id="popoutCopyUrlBtn" class="btn btn-sm" title="${esc(t("popout.copy_url_title"))}">${esc(t("popout.copy_url_btn"))}</button>
         <button type="button" id="popoutFocusBtn" class="btn btn-sm" title="${esc(t("popout.focus_window_title"))}">${esc(t("popout.focus_window"))}</button>
         <button type="button" id="popoutBannerDockBtn" class="btn btn-sm btn-primary" title="${esc(t("popout.dock_back_title"))}">
           <span class="popout-arrow-dock" aria-hidden="true">↙</span>
@@ -3552,6 +3582,22 @@
         </button>
       </div>
     `;
+    const copyUrlBtn = document.getElementById("popoutCopyUrlBtn");
+    if (copyUrlBtn) {
+      copyUrlBtn.addEventListener("click", async () => {
+        const u = buildPopoutUrl(activePopId);
+        try {
+          if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            await navigator.clipboard.writeText(u);
+            showToast(t("popout.url_copied_toast"), "ok");
+          } else {
+            showToast(u, "info");
+          }
+        } catch (_err) {
+          showToast(u, "info");
+        }
+      });
+    }
     const focusBtn = document.getElementById("popoutFocusBtn");
     if (focusBtn) {
       focusBtn.addEventListener("click", () => focusPoppedOutTab(activePopId));
@@ -3599,8 +3645,9 @@
       return true;
     }
     if (type === "popout-opened") {
-      const tid = resolvePopoutTabId(payload.tabId);
+      const tid = resolvePopoutTabId(payload.tabId, { allowDeferred: true });
       if (!state.isPopout && tid) {
+        _popoutAckedTabs.add(tid);
         _poppedOutTabs.add(tid);
         syncPopoutIndicators();
       }
@@ -3650,14 +3697,15 @@
   }
 
   function popOutTab(tabId) {
-    const targetTab = resolvePopoutTabId(tabId) || getActivePopoutTabId();
+    const targetTab = resolvePopoutTabId(tabId, { allowDeferred: true }) || getActivePopoutTabId();
     const popoutUrl = buildPopoutUrl(targetTab);
     const repoKey = String(getPopoutScopeRepoKey() || "repo").replace(/[^a-zA-Z0-9_-]+/g, "_");
     const winName = `eos-popout-${repoKey}-${targetTab}`;
+    const embedded = _isEmbeddedWebviewBrowser();
     let win = null;
     try {
       win = _HAS_WINDOW && typeof window.open === "function"
-        ? window.open(popoutUrl, winName, "popup=yes,width=1280,height=840")
+        ? (embedded ? window.open(popoutUrl, "_blank") : window.open(popoutUrl, winName, "popup=yes,width=1280,height=840"))
         : null;
     } catch (_err) {
       win = null;
@@ -3668,12 +3716,20 @@
     }
     _poppedOutWindows[targetTab] = win;
     _poppedOutTabs.add(targetTab);
+    _popoutAckedTabs.delete(targetTab);
     _ensurePopoutReconcileTimer();
     broadcastSyncEvent("popout-opened", { tabId: targetTab });
     syncPopoutIndicators();
     try {
       if (typeof win.focus === "function") win.focus();
     } catch (_err) {}
+    if (embedded && _HAS_WINDOW && typeof setTimeout === "function") {
+      setTimeout(() => {
+        if (!_popoutAckedTabs.has(targetTab)) {
+          showToast(t("popout.webview_fallback_toast"), "info");
+        }
+      }, 1800);
+    }
     return win;
   }
 
@@ -9044,6 +9100,16 @@
     rebuildSnapIndex(SNAP);
     syncQueueRevsFromSnapshot(SNAP);
     updateHeader();
+    if (state.isPopout && state.pendingPopoutParam) {
+      const resolvedPending = resolvePopoutTabId(state.pendingPopoutParam);
+      if (resolvedPending) {
+        state.popoutTabId = resolvedPending;
+        state.pendingPopoutParam = null;
+        setTab(resolvedPending, false);
+        syncPopoutIndicators();
+        broadcastSyncEvent("popout-opened", { tabId: resolvedPending });
+      }
+    }
     if (tier === "overview") {
       renderActiveTab();
       return;
@@ -13774,6 +13840,7 @@
         <div class="msg-reader-box">${esc(msg.message || "")}</div>
         ${(msg.paths || []).length ? `<div class="meta-chip-list" style="margin-bottom:14px">${msg.paths.map((p) => `<span class="pill pill-mono">${esc(p)}</span>`).join("")}</div>` : ""}
         <div class="toolbar-group" style="margin-bottom:14px;flex-wrap:wrap">
+          <button type="button" class="btn btn-sm" id="drawerExplainMsgBtn" title="${esc(t("common.explain_this_title"))}">💬 ${esc(t("common.explain_this_btn"))}</button>
           ${linkedUid ? `<button type="button" class="btn btn-primary btn-sm" id="drawerOpenLinkedCardBtn">${esc(t("board.open_card_btn", { card: msg.card }))}</button>` : ""}
           ${isEffectiveUnread
             ? `<button type="button" class="btn btn-sm" id="drawerAckMsgBtn" title="${esc(RUNTIME.writable ? t("board.mark_read_writable_title") : t("board.mark_read_ro_title"))}">✓ ${esc(t("board.mark_read"))}</button>`
@@ -13784,6 +13851,23 @@
       `,
     });
 
+    const explainMsgBtn = document.getElementById("drawerExplainMsgBtn");
+    if (explainMsgBtn) {
+      explainMsgBtn.addEventListener("click", () => {
+        if (inspectorDialog && inspectorDialog.open) inspectorDialog.close();
+        void askAssistantToExplain({
+          source: "Board Message",
+          id: msg.id || "",
+          from: msg.from_agent || "",
+          to: msg.to || "@all",
+          kind: msg.kind || "note",
+          epic: msg.epic || msg.to_epic || "",
+          card: msg.card || "",
+          ts: msg.ts || "",
+          text: msg.message || "",
+        });
+      });
+    }
     const openCardBtn = document.getElementById("drawerOpenLinkedCardBtn");
     if (openCardBtn && linkedUid) {
       openCardBtn.addEventListener("click", () => openItemInspector(linkedUid));
@@ -15831,6 +15915,7 @@
                   <span>${esc(m.ts || "")}</span>
                   ${m.from_tool ? `<span class="pill pill-mono">${esc(m.from_tool)}</span>` : ""}
                   ${m.from_host ? `<span>${esc(m.from_host)}</span>` : ""}
+                  <button type="button" class="btn btn-sm" data-explain-board-msg="${esc(m.id || "")}" title="${esc(t("common.explain_this_title"))}">💬 ${esc(t("common.explain_this_btn"))}</button>
                   ${
                     RUNTIME.writable && RUNTIME.board_post_api && !viewingArchive
                       ? `<button type="button" class="btn btn-sm" data-board-reply-id="${esc(m.id)}" data-board-reply-to="@${esc(m.from_agent)}" data-board-thread-id="${esc(tid)}" data-board-reply-epic="${esc(m.epic || m.to_epic || "")}">${esc(t("board.reply_btn"))}</button>`
@@ -15958,6 +16043,7 @@
                 </div>
                 <div style="font-size:13px;line-height:1.45">${esc(it.message || "")}</div>
                 <div class="attention-item-actions">
+                  <button type="button" class="btn btn-sm" data-explain-board-msg="${esc(it.id || "")}" title="${esc(t("common.explain_this_title"))}">💬 ${esc(t("common.explain_this_btn"))}</button>
                   ${
                     RUNTIME.writable && RUNTIME.board_post_api
                       ? `<button type="button" class="btn btn-primary btn-sm" data-board-reply-id="${esc(it.id)}" data-board-reply-to="@${esc(it.from_agent)}" data-board-thread-id="${esc(tid)}" data-board-reply-epic="${esc(it.epic || it.to_epic || "")}">${esc(t("board.reply_btn"))}</button>`
@@ -17366,6 +17452,26 @@ cns board search "SummaryRecord"</code></pre>
         const msgIn = el.querySelector("#boardComposeMsg");
         if (toIn) toIn.value = mention;
         if (msgIn) msgIn.focus();
+      });
+    });
+
+    el.querySelectorAll("[data-explain-board-msg]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const mid = String(btn.getAttribute("data-explain-board-msg") || "").trim();
+        const pool = [...allMsgs, ...((b.messages || []))];
+        const found = pool.find((x) => x && String(x.id || "") === mid) || {};
+        void askAssistantToExplain({
+          source: "Board Message",
+          id: found.id || mid,
+          from: found.from_agent || "",
+          to: found.to || "@all",
+          kind: found.kind || "note",
+          epic: found.epic || found.to_epic || "",
+          card: found.card || "",
+          ts: found.ts || "",
+          text: found.message || "",
+        });
       });
     });
 
@@ -35264,6 +35370,35 @@ cns board search "SummaryRecord"</code></pre>
     }
   }
 
+  async function askAssistantToExplain(info) {
+    const ctx = info && typeof info === "object" ? info : {};
+    const metaParts = [];
+    if (ctx.source) metaParts.push(`Type: ${ctx.source}`);
+    if (ctx.id) metaParts.push(`ID: ${ctx.id}`);
+    if (ctx.from) metaParts.push(`From: ${ctx.from}`);
+    if (ctx.to) metaParts.push(`To: ${ctx.to}`);
+    if (ctx.kind) metaParts.push(`Kind: ${ctx.kind}`);
+    if (ctx.epic) metaParts.push(`Epic: ${ctx.epic}${ctx.epicStatus ? ` (${ctx.epicStatus})` : ""}`);
+    if (ctx.card) metaParts.push(`Card: ${ctx.card}`);
+    if (ctx.ts) metaParts.push(`Time: ${ctx.ts}`);
+    if (ctx.reason) metaParts.push(`Reason: ${ctx.reason}`);
+    const bodySnippet = String(ctx.text || "").trim().slice(0, 1200);
+    const prompt = [
+      "Explain this message. Is it still relevant? Advise the user on what they should do about it.",
+      metaParts.length ? `[${metaParts.join(" | ")}]` : "",
+      bodySnippet ? `\n${bodySnippet}` : "",
+    ].filter(Boolean).join("\n");
+
+    state.chatMode = "assistant";
+    if (state.chatViewingArchive) {
+      state.chatViewingArchive = false;
+      state.chatArchiveMessages = [];
+      state.chatViewingPhaseId = null;
+    }
+    await toggleChatDrawer(true);
+    await sendChatMessage(prompt);
+  }
+
   async function sendChatMessage(text) {
     const clean = text.trim();
     if (!clean || state.chatViewingArchive) return;
@@ -36528,29 +36663,39 @@ cns board search "SummaryRecord"</code></pre>
       });
     }
 
+    let rawPopoutQuery = "";
     let popoutTabParam = null;
     try {
       const qs = new URLSearchParams(window.location.search || "");
-      popoutTabParam = resolvePopoutTabId(qs.get("popout"));
+      rawPopoutQuery = String(qs.get("popout") || "").trim();
+      popoutTabParam = resolvePopoutTabId(rawPopoutQuery);
     } catch (_err) {}
+    const deferredPopoutParam = !popoutTabParam && rawPopoutQuery
+      ? resolvePopoutTabId(rawPopoutQuery, { allowDeferred: true })
+      : null;
 
     syncQueueRevsFromSnapshot(SNAP);
     if (isDesktopAlertsActive()) seedCurrentDesktopAlertEvents(SNAP);
     updateHeader();
     const hashTab = (window.location.hash || "").replace(/^#/, "");
-    if (popoutTabParam) {
+    if (popoutTabParam || deferredPopoutParam) {
       state.isPopout = true;
-      state.popoutTabId = popoutTabParam;
+      state.popoutTabId = popoutTabParam || deferredPopoutParam;
+      state.pendingPopoutParam = popoutTabParam ? null : rawPopoutQuery;
       if (_HAS_DOCUMENT && document.body) {
         document.body.classList.add("eos-popout");
       }
-      setTab(popoutTabParam, false);
+      if (popoutTabParam) {
+        setTab(popoutTabParam, false);
+      } else {
+        setTab("overview", false);
+      }
       syncPopoutIndicators();
-      broadcastSyncEvent("popout-opened", { tabId: popoutTabParam });
+      broadcastSyncEvent("popout-opened", { tabId: state.popoutTabId });
       if (_HAS_WINDOW) {
         const notifyPopoutClosed = () => {
           if (!state._dockBackSent) {
-            broadcastSyncEvent("popout-closed", { tabId: popoutTabParam });
+            broadcastSyncEvent("popout-closed", { tabId: state.popoutTabId || popoutTabParam || deferredPopoutParam });
           }
         };
         window.addEventListener("beforeunload", notifyPopoutClosed);
@@ -40919,15 +41064,38 @@ cns board search "SummaryRecord"</code></pre>
     const panel = makePrivacyEl("div", `panel hsc-triage-strip${escapes.length ? " has-escapes" : ""}`);
     panel.id = "hscOperatorTriagePanel";
 
+    const staleCount = quarantine.filter((qi) => Boolean(qi && qi.is_stale)).length;
     const head = makePrivacyEl("div", "hsc-strip-head");
     const tw = makePrivacyEl("div", "hsc-strip-title-wrap");
     tw.appendChild(makePrivacyEl("strong", "", t("hsc.triage.title")));
     tw.appendChild(makePrivacyEl("div", "hsc-strip-sub", t("hsc.triage.subtitle")));
     head.appendChild(tw);
+    const headActs = makePrivacyEl("div", "hsc-item-actions");
+    const hscBaseForHead = getHyperscaleApiBase();
+    if (staleCount > 0 && RUNTIME && RUNTIME.writable && hscBaseForHead) {
+      const dismissStaleBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.triage.dismiss_stale_btn", { count: staleCount }));
+      dismissStaleBtn.type = "button";
+      dismissStaleBtn.title = t("hsc.triage.dismiss_stale_title");
+      dismissStaleBtn.addEventListener("click", async () => {
+        const res = await _hscPostJson(`${hscBaseForHead}/board/quarantine/triage`, {
+          action: "dismiss_stale",
+          reason: "Discarded stale quarantined items from Overview",
+        });
+        if (res && res.ok) {
+          const n = Number((res.data && res.data.dismissed_count) || staleCount);
+          showToast(t("hsc.triage.dismiss_stale_done", { count: n }), "ok");
+          await loadHscTriageData(true);
+        } else {
+          showToast(t("hsc.triage.action_failed", { error: String((res && res.data && (res.data.message || res.data.error)) || res.status || "error") }), "error");
+        }
+      });
+      headActs.appendChild(dismissStaleBtn);
+    }
     const refreshBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.triage.refresh_btn"));
     refreshBtn.type = "button";
     refreshBtn.addEventListener("click", () => { void loadHscTriageData(true); });
-    head.appendChild(refreshBtn);
+    headActs.appendChild(refreshBtn);
+    head.appendChild(headActs);
     panel.appendChild(head);
 
     if (state.hscEscapesError) {
@@ -40958,8 +41126,20 @@ cns board search "SummaryRecord"</code></pre>
         if (escItem.scope_id) meta.appendChild(makePrivacyEl("span", "pill", String(escItem.scope_id)));
         top.appendChild(meta);
 
+        const acts = makePrivacyEl("div", "hsc-item-actions");
+        const explainEscBtn = makePrivacyEl("button", "btn btn-sm", `💬 ${t("common.explain_this_btn")}`);
+        explainEscBtn.type = "button";
+        explainEscBtn.title = t("common.explain_this_title");
+        explainEscBtn.addEventListener("click", () => {
+          void askAssistantToExplain({
+            source: "Operator Exception Triage (Coalesced Root Escape)",
+            id: String(escItem.envelope_key || ""),
+            reason: String(escItem.reason || escItem.action || "policy_escape"),
+            text: String(escItem.summary || escItem.reason || escItem.envelope_key || ""),
+          });
+        });
+        acts.appendChild(explainEscBtn);
         if (canAct) {
-          const acts = makePrivacyEl("div", "hsc-item-actions");
           const approveBtn = makePrivacyEl("button", "btn btn-sm btn-primary", t("hsc.triage.approve_btn"));
           approveBtn.type = "button";
           approveBtn.addEventListener("click", async () => {
@@ -41018,10 +41198,10 @@ cns board search "SummaryRecord"</code></pre>
           });
           acts.appendChild(approveBtn);
           acts.appendChild(denyBtn);
-          top.appendChild(acts);
         }
+        top.appendChild(acts);
         row.appendChild(top);
-        row.appendChild(makePrivacyEl("div", "hsc-item-body", String(escItem.reason || escItem.summary || escItem.action || escItem.envelope_key || "")));
+        row.appendChild(makePrivacyEl("div", "hsc-item-body", String(escItem.reason || escItem.summary || escItem.action || t("hsc.triage.escape_summary_fallback"))));
         const samples = Array.isArray(escItem.affected_cards)
           ? escItem.affected_cards
           : (Array.isArray(escItem.sample_refs) ? escItem.sample_refs : []);
@@ -41044,25 +41224,72 @@ cns board search "SummaryRecord"</code></pre>
       const base = getHyperscaleApiBase();
       const canAct = Boolean(RUNTIME && RUNTIME.writable && base);
       quarantine.slice(0, 20).forEach((qi) => {
-        const row = makePrivacyEl("div", "hsc-item-row");
+        const msgObj = (qi && qi.message && typeof qi.message === "object") ? qi.message : {};
+        const epicId = String(qi.epic_id || qi.epic || msgObj.epic || msgObj.to_epic || "").trim();
+        const isEpicCompleted = Boolean(qi.epic_completed);
+        const isStale = Boolean(qi.is_stale);
+        const pinnedCnt = Number(qi.current_pinned_count || 0);
+        const quotaLim = Number(qi.quota_limit || 10);
+        const agentName = String(qi.from_agent || msgObj.from_agent || qi.sender_key || "agent");
+        const msgKind = String(msgObj.kind || "message");
+        const ageHours = typeof qi.age_hours === "number" ? qi.age_hours : null;
+        const ageLabel = ageHours === null
+          ? ""
+          : (ageHours >= 24 ? `${Math.floor(ageHours / 24)}d` : `${Math.max(1, Math.round(ageHours))}h`);
+
+        const row = makePrivacyEl("div", `hsc-item-row${isStale ? " is-stale" : ""}`);
         const top = makePrivacyEl("div", "hsc-item-top");
         const meta = makePrivacyEl("div", "hsc-item-meta");
+        if (epicId) {
+          meta.appendChild(makePrivacyEl(
+            "span",
+            `pill ${isEpicCompleted ? "pill-muted" : "pill-mono"}`,
+            isEpicCompleted
+              ? t("hsc.triage.stale_epic_badge", { epic: epicId })
+              : t("hsc.triage.active_epic_badge", { epic: epicId })
+          ));
+        } else if (isStale && ageLabel) {
+          meta.appendChild(makePrivacyEl("span", "pill pill-muted", t("hsc.triage.stale_age_badge", { age: ageLabel })));
+        }
+        meta.appendChild(makePrivacyEl("span", "pill pill-warn", t("hsc.triage.rate_limit_badge", { pinned: pinnedCnt, limit: quotaLim })));
+        meta.appendChild(makePrivacyEl("span", "pill", agentName));
+        if (ageLabel) meta.appendChild(makePrivacyEl("span", "pill pill-mono", ageLabel));
         meta.appendChild(makePrivacyEl("span", "pill pill-mono", String(qi.overflow_id || "")));
-        if (qi.from_agent || qi.sender_key) meta.appendChild(makePrivacyEl("span", "pill", String(qi.from_agent || qi.sender_key)));
         top.appendChild(meta);
+
+        const acts = makePrivacyEl("div", "hsc-item-actions");
+        const rawMsgText = msgObj.message ? String(msgObj.message) : String(qi.reason || qi.overflow_id || "");
+        const explainBtn = makePrivacyEl("button", "btn btn-sm", `💬 ${t("common.explain_this_btn")}`);
+        explainBtn.type = "button";
+        explainBtn.title = t("common.explain_this_title");
+        explainBtn.addEventListener("click", () => {
+          void askAssistantToExplain({
+            source: "Operator Exception Triage (Quarantined Priority Flood)",
+            id: String(qi.overflow_id || ""),
+            from: agentName,
+            kind: msgKind,
+            epic: epicId,
+            epicStatus: String(qi.epic_status || (isEpicCompleted ? "complete" : "")),
+            ts: String(qi.ts || msgObj.ts || ""),
+            reason: `priority_quota_exceeded (${pinnedCnt}/${quotaLim} unacked high-priority messages)`,
+            text: rawMsgText,
+          });
+        });
+        acts.appendChild(explainBtn);
+
         if (canAct) {
-          const acts = makePrivacyEl("div", "hsc-item-actions");
           [
-            { action: "promote", label: t("hsc.triage.promote_btn"), cls: "btn btn-sm btn-primary" },
-            { action: "ack_dismiss", label: t("hsc.triage.dismiss_btn"), cls: "btn btn-sm" },
-            { action: "snooze_sender", label: t("hsc.triage.snooze_btn"), cls: "btn btn-sm btn-danger" },
+            { action: "promote", label: t("hsc.triage.promote_btn"), title: t("hsc.triage.promote_title"), cls: isStale ? "btn btn-sm" : "btn btn-sm btn-primary" },
+            { action: "ack_dismiss", label: t("hsc.triage.dismiss_btn"), title: t("hsc.triage.dismiss_title"), cls: isStale ? "btn btn-sm btn-primary" : "btn btn-sm" },
+            { action: "snooze_sender", label: t("hsc.triage.snooze_btn"), title: t("hsc.triage.snooze_title"), cls: "btn btn-sm btn-danger" },
           ].forEach((def) => {
             const b = makePrivacyEl("button", def.cls, def.label);
             b.type = "button";
+            b.title = def.title;
             b.addEventListener("click", async () => {
               const conf = await _hscOpenConfirmDialog({
                 title: def.label,
-                summary: String(qi.overflow_id || ""),
+                summary: `${String(qi.overflow_id || "")}${epicId ? ` (${epicId})` : ""}`,
               });
               if (!conf) return;
               const res = await _hscPostJson(`${base}/board/quarantine/triage`, {
@@ -41079,11 +41306,21 @@ cns board search "SummaryRecord"</code></pre>
             });
             acts.appendChild(b);
           });
-          top.appendChild(acts);
         }
+        top.appendChild(acts);
         row.appendChild(top);
-        const msgText = (qi.message && qi.message.message) ? qi.message.message : (qi.reason || qi.overflow_id || "");
-        row.appendChild(makePrivacyEl("div", "hsc-item-body", String(msgText)));
+
+        const summaryText = isEpicCompleted
+          ? t("hsc.triage.quarantine_summary_completed", { agent: agentName, kind: msgKind, epic: epicId, limit: quotaLim, pinned: pinnedCnt })
+          : (isStale
+            ? t("hsc.triage.quarantine_summary_stale", { agent: agentName, kind: msgKind, age: ageLabel || "7d+", limit: quotaLim, pinned: pinnedCnt })
+            : t("hsc.triage.quarantine_summary_live", { agent: agentName, kind: msgKind, limit: quotaLim, pinned: pinnedCnt }));
+        row.appendChild(makePrivacyEl("div", "hsc-item-summary", summaryText));
+
+        const rawDet = makePrivacyEl("details", "hsc-raw-msg-details");
+        rawDet.appendChild(makePrivacyEl("summary", "", t("hsc.triage.raw_message_toggle")));
+        rawDet.appendChild(makePrivacyEl("div", "hsc-item-body hsc-raw-msg-body", rawMsgText));
+        row.appendChild(rawDet);
         qBlock.appendChild(row);
       });
       panel.appendChild(qBlock);

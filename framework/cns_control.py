@@ -3918,6 +3918,161 @@ def _local_grounded_chat(
     action_low = action_msg.lower()
     cli_tok = _cli_hint_for_repo(repo_root)
 
+    # --- -1. Explain-This / Operator Exception Triage / Pop-Out / Skeptic Override Help ---
+    if (
+        "explain this message" in low
+        or re.search(r"\b(?:operator exception triage|priority flood|priority_overflow|povf-[a-z0-9-]+)\b", low)
+    ):
+        epic_by_name = {
+            str(e.get("id") or e.get("name") or "").strip(): e
+            for e in epics
+            if isinstance(e, dict)
+        }
+        epic_match = re.search(r"Epic:\s*([A-Za-z0-9_.-]+)(?:\s*\(([^)]+)\))?", msg)
+        if not epic_match:
+            epic_match = re.search(r"\b(EPIC_[A-Za-z0-9_-]+)\b", msg)
+        ref_epic_id = epic_match.group(1).strip() if epic_match else ""
+        ref_epic_obj = epic_by_name.get(ref_epic_id) if ref_epic_id else None
+        ref_epic_status = (
+            str((ref_epic_obj or {}).get("status") or "").strip().lower()
+            or (epic_match.group(2).strip().lower() if (epic_match and epic_match.lastindex and epic_match.lastindex >= 2 and epic_match.group(2)) else "")
+        )
+        is_completed_epic = ref_epic_status in ("complete", "completed", "done", "shipped", "archived")
+
+        from_m = re.search(r"From:\s*([^|\]]+)", msg)
+        from_agent = from_m.group(1).strip() if from_m else ""
+        id_m = re.search(r"ID:\s*([^|\]]+)", msg)
+        item_id = id_m.group(1).strip() if id_m else ""
+        kind_m = re.search(r"Kind:\s*([^|\]]+)", msg)
+        msg_kind = kind_m.group(1).strip() if kind_m else ""
+        time_m = re.search(r"Time:\s*([^|\]]+)", msg)
+        msg_ts = time_m.group(1).strip() if time_m else ""
+
+        is_quarantine = (
+            "quarantined priority flood" in low
+            or "priority_quota_exceeded" in low
+            or "povf-" in low
+            or "priority flood" in low
+            or "operator exception triage" in low
+        )
+        is_escape = "coalesced root escape" in low or "policy_escape" in low
+
+        if is_quarantine and not is_escape:
+            what_line = (
+                f"**What this is:** A quarantined high-priority agent message"
+                + (f" (`{item_id}`)" if item_id else "")
+                + (f" from `{from_agent}`" if from_agent else "")
+                + ". SwarmCNS automatically holds back high-priority/pinned board messages when a sender exceeds its unacked high-priority cap (default `10`) so noisy loops cannot flood the live Board."
+            )
+            if is_completed_epic:
+                rel_line = (
+                    f"**Is it still relevant?** **No — it is stale.** It targets `{ref_epic_id}`, which is already **`{ref_epic_status}`**."
+                    + (f" (Posted `{msg_ts}`.)" if msg_ts else "")
+                )
+                adv_line = (
+                    "**What you should do:** Click **Discard** (or **Discard All Stale**) — it is completely safe to remove. "
+                    f"You can also run `{cli_tok} gc --shipped --apply` to sweep stale quarantined items from completed epics automatically."
+                )
+            elif ref_epic_id:
+                rel_line = (
+                    f"**Is it still relevant?** **Possibly.** It targets `{ref_epic_id}` (status: `{ref_epic_status or 'active'}`)"
+                    + (f", posted `{msg_ts}`." if msg_ts else ".")
+                )
+                adv_line = (
+                    "**What you should do:** Check if agents on that epic still need this directive. "
+                    "Click **Deliver to Board** to post it live, **Discard** if it's superseded or no longer needed, or **Mute Agent** if this sender is spamming."
+                )
+            else:
+                rel_line = (
+                    "**Is it still relevant?** Only if an active swarm is still waiting on this directive."
+                    + (f" (Posted `{msg_ts}`.)" if msg_ts else "")
+                )
+                adv_line = (
+                    "**What you should do:** Click **Deliver to Board** if active agents need it, **Discard** if it's outdated, or **Mute Agent** if the sender is flooding the board."
+                )
+            return {
+                "provider": "local",
+                "reply": f"{what_line}\n\n{rel_line}\n\n{adv_line}",
+                "proposals": [],
+                "writable": writable,
+            }
+
+        if is_escape:
+            return {
+                "provider": "local",
+                "reply": (
+                    f"**What this is:** A **Coalesced Root Escape** (`{item_id or 'policy guard'}`) — an automated safety gate paused a high-impact or repeated action and bundled it into one decision.\n\n"
+                    "**Is it still relevant?** Check the linked sample cards and whether the blocked run is still active.\n\n"
+                    "**What you should do:** Click **Approve** only if you intentionally authorize the action; otherwise click **Deny** to keep the safety hold in place."
+                ),
+                "proposals": [],
+                "writable": writable,
+            }
+
+        # General Board message explanation
+        what_line = (
+            f"**What this is:** A **{msg_kind or 'board'}** message"
+            + (f" (`{item_id}`)" if item_id else "")
+            + (f" from `{from_agent}`" if from_agent else "")
+            + (f" regarding `{ref_epic_id}`" if ref_epic_id else "")
+            + " on the local SwarmCNS Coordination Board (`.cns-board/`)."
+        )
+        if is_completed_epic:
+            rel_line = f"**Is it still relevant?** **Likely stale.** `{ref_epic_id}` is already **`{ref_epic_status}`**."
+            adv_line = "**What you should do:** No action required — you can mark it read or leave it in history."
+        elif msg_kind.lower() in ("escalation", "question", "directive"):
+            rel_line = (
+                f"**Is it still relevant?** **Yes — potentially actionable** (`{msg_kind}`"
+                + (f", epic `{ref_epic_id}` is `{ref_epic_status or 'active'}`" if ref_epic_id else "")
+                + ")."
+            )
+            adv_line = (
+                "**What you should do:** If this asks for a decision or approval you haven't answered yet, click **Reply** to respond directly to the agent; "
+                "if it's already resolved, click **Mark Read**."
+            )
+        else:
+            rel_line = (
+                "**Is it still relevant?** This looks like a status/coordination update between agents"
+                + (f" on `{ref_epic_id}` (`{ref_epic_status or 'active'}`)." if ref_epic_id else ".")
+            )
+            adv_line = "**What you should do:** Usually FYI only — no manual action is needed unless you want to steer the agent with **Reply**."
+        return {
+            "provider": "local",
+            "reply": f"{what_line}\n\n{rel_line}\n\n{adv_line}",
+            "proposals": [],
+            "writable": writable,
+        }
+
+    if re.search(r"\bpop[- ]?out\b", low) and re.search(r"\b(blank|empty|window|browser|work|how|why)\b", low):
+        return {
+            "provider": "local",
+            "reply": (
+                "**Dashboard Pop-Out:** Clicking **↗ Pop Out** opens the active tab in a synced standalone window (synced via `BroadcastChannel` + `localStorage` with a **Dock Back** bar).\n\n"
+                "- **Embedded IDE browsers (Electron/webview):** Some IDE browser panes cannot render `popup=yes` child windows cleanly, so SwarmCNS opens a normal tab and provides a **Copy Pop-Out URL** button in the pop-out banner so you can paste the URL into Chrome, Safari, or Firefox.\n"
+                "- **Module & Extension tabs:** Pop-outs for `mod-*`, `mission`, and `ext-*` tabs automatically resolve once the live snapshot hydrates."
+            ),
+            "proposals": [],
+            "writable": writable,
+        }
+
+    if (
+        "deny_override_unauthorized" in low
+        or (
+            "--override-skeptic" in low
+            and re.search(r"\b(fail|failed|error|reject|rejected|denied|unauthorized|why|tty|--agent)\b", low)
+        )
+    ):
+        return {
+            "provider": "local",
+            "reply": (
+                "**Human `--override-skeptic` in an interactive Terminal:** SwarmCNS fails closed whenever `--agent` is passed (or `CNS_AGENT_ID` / `CNS_ACTOR_KIND` / `CNS_MCP_CLIENT` is set), classifying the call as `worker_or_mcp` so agents cannot bypass Master Policy locks.\n\n"
+                f"To run a legitimate human override from an interactive Terminal (TTY), **omit `--agent`** and pass `--override-skeptic --override-reason \"...\"` (with `CNS_AGENT_ID` and `CNS_ACTOR_KIND` unset). "
+                "For 100%-done epics still marked `status: active`, run `cns gc --shipped --apply` to mark the epic `status: complete` rather than reopening historical cards."
+            ),
+            "proposals": [],
+            "writable": writable,
+        }
+
     # --- 0. Action Intent: Pause / Resume Metaswarm (guarded against questions/negations) ---
     if not is_guarded and not mentioned_card and re.search(r"\b(pause|interrupt|stop|halt)\b.*\b(swarm|swarms|metaswarm|agents|board|everybody|everyone|all)\b", action_low):
         reason_m = re.search(r"(?:[:\-–]|because|message)\s*(.+)$", action_msg, re.IGNORECASE)

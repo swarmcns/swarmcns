@@ -77,6 +77,21 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.14.2 verification (Human-Readable Exception Triage, Chat Explain-This, Pop-Out Hardening & Skeptic UX Fixes)
+
+Verified 2026-12-28 on macOS (`Python 3.9–3.13`, `Node.js v24.12.0`):
+
+- **Targeted & Regression Tests:**
+  - `tests/test_v2142_triage_popout_and_skeptic_ux.py`, `tests/test_cns_assistant.py`, `tests/test_direct_swarm_messaging_v110.py`, `tests/test_i18n_v110.py` (`14` locales × `3,677` keys), `tests/test_v194_skeptic_override_and_lifecycle.py`, `tests/test_dashboard_routing_gc_v21.py`, `tests/test_evidence_hashing_and_skeptic_v109.py`, `tests/test_readme_and_quickstart.py`, `tests/test_stranger_cli_e2e.py`: **ALL PASS**.
+- **Invariants, Formal Sync & Hygiene:**
+  - `node --check framework/site_assets/app.js`: **PASS**.
+  - `python3 scripts/check_cns_invariants.py`: **PASS** (AST, lock-order, HTTP-gate, SPI raw-IO, brand-token, `14`-locale Dashboard i18n, front-door i18n, formal sync).
+  - `python3 scripts/export_cns_tables_to_lean.py --check`: **PASS** (`0` drift).
+  - `epic.py check-rules --strict`, `check-privacy --strict`, `stale --strict`, `gc --shipped --dry-run --strict`, `doctor --no-global --strict`, `validate --strict --epic examples/EPIC_001_DEM`: **ALL PASS**.
+- **Untested limits:** Real-network GitHub Actions CI matrix, PyPI OIDC publish, Official MCP Registry publish, Discussion `#8` update, Atom feed broadcast (`updates.swarmcns.ai/feed.atom`), and `swarmcns/herdr-swarmcns` mirror sync execute during Gate 6.
+
+---
+
 ## v2.14.1 verification (Out-of-Repo Local Git Hook Trust Pins, Top-Level Plugin Admin Tabs & Upstream Canary/CI Hardening)
 
 Verified 2026-12-28 on macOS (`Python 3.9–3.13`, `Node.js v24.12.0`) across Release Playbook Gates 1, 3B, 4, 5, and 5B:

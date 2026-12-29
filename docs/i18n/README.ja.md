@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 25f320dda94ffdf2afe18eab30410e2cd8655c23b85a4fcfe3503e3d058844bb -->
+<!-- cns-i18n-source-sha256: 063677c046d6cdb1e42ce150dcb7ba19caacb6ecb04a984d54856e56c0ad3b1d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -213,10 +213,10 @@ cns ui
 
 ---
 
-## `v2.14.1` の新機能
+## `v2.14.2` の新機能
 
-- **リポジトリ外 SHA-256 ローカル Git フック承認（`v2.14.1`）:** 正規のローカル `.git/hooks/*` スクリプトを `cns trust approve-hook` / `revoke-hook`（`0o600` `~/.cns/trusted/git_hooks.json`）で SHA-256 固定でき、`verify-repo` と信頼済みプラグインをブロックせず運用できます。未承認・1 バイトでも改ざんされたフック・シンボリックリンクは引き続き fail-closed で拒否します（[`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)）。
-- **トップレベル宣言的プラグイン管理タブ & Canary 強化（`v2.14.1`）:** 信頼済みダッシュボードプラグインが柔軟なカラム・バナー・ブロッカースキーマでトップレベル管理タブを配置できるようになり、週次 Upstream Drift Canary とクロスプラットフォーム CI の耐性も強化しました（[`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)）。
+- **人間向けの例外トリアージ・自動スイープ・`💬 これを説明` (`v2.14.2`):** 生の優先度フラッド出力を平易な要約・完了済みエピックバッジ・折りたたみ生メッセージ・1クリック**古い項目をすべて破棄**・`cns gc --shipped --apply` 自動スイープ・完了済みエピックのクォータ除外に刷新し、トリアージとボードに **💬 これを説明** を追加しました ([`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28))。
+- **ダッシュボード Pop-Out と Skeptic UX 強化 (`v2.14.2`):** 埋め込み IDE Webview での空白ポップアウトを修正（タブフォールバック＋**ポップアウト URL をコピー**）し、App-Shell のモジュール/拡張ポップアウト復元に対応。人間 TTY での `--override-skeptic` 案内（`--agent` 省略）、全カード完了アクティブエピックの完了通知、`done_with_open_dependency` 再オープン防止ガードを追加しました ([`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28))。
 
 ### 最近のリリース
 

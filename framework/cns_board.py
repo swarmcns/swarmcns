@@ -4181,6 +4181,9 @@ def post_message(
     pinned_warning_info: dict[str, Any] | None = None
     quarantined_result: dict[str, Any] | None = None
     sharded_mirror_channel: str | None = None
+    # Strictly outside board_lock: load terminal/completed epic IDs so already-shipped
+    # epics do not count against active senders' pinned-priority flood quota.
+    completed_epic_ids = _resolve_completed_epic_ids(root)
     with board_lock(root) as bdir:
         board_scale_cfg = load_board_scale_config(root)
         eff_user, eff_uid, team_role, team_cfg = _resolve_actor_identity_for_write(
@@ -4420,7 +4423,10 @@ def post_message(
             quota_limit = int(board_scale_cfg["max_unacked_critical_per_agent"])
             existing_pinned, _existing_eph = _partition_messages_for_rollover(messages, bdir=bdir)
             cur_sender_pinned = sum(
-                1 for _idx, pm in existing_pinned if _sender_quota_key(pm) == sender_key
+                1
+                for _idx, pm in existing_pinned
+                if _sender_quota_key(pm) == sender_key
+                and str(pm.get("epic") or pm.get("to_epic") or "").strip() not in completed_epic_ids
             )
             quota_exceeded = cur_sender_pinned >= quota_limit
             cap_hit = len(messages) >= int(board_scale_cfg["max_channel_messages"])
@@ -14077,6 +14083,132 @@ def _load_overflow_dispositions_unlocked(bdir: Path) -> dict[str, dict[str, Any]
     return out
 
 
+_TERMINAL_EPIC_STATUSES = frozenset({"complete", "completed", "done", "shipped", "archived", "cancelled", "canceled"})
+_EPIC_STATUS_LINE_RE = re.compile(r"^\s*status\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*(?:#.*)?$")
+DEFAULT_PRIORITY_OVERFLOW_STALE_DAYS = 7
+
+
+def _resolve_epic_status_map(repo_root: Path) -> dict[str, str]:
+    """Read-only scan of epic statuses (strictly outside locks; SPI-compliant)."""
+    out: dict[str, str] = {}
+    search_roots = [
+        repo_root / "specs",
+        repo_root / "specs" / "COMPLETE",
+        repo_root / "specs" / "INCOMPLETE" / "IN-PROCESS",
+        repo_root / "specs" / "INCOMPLETE" / "DEFERRED",
+    ]
+    seen_dirs: set[Path] = set()
+    for base in search_roots:
+        if not base.is_dir() or base.is_symlink():
+            continue
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        for child in entries:
+            if not child.is_dir() or child.is_symlink():
+                continue
+            try:
+                res = child.resolve()
+            except OSError:
+                continue
+            if res in seen_dirs:
+                continue
+            seen_dirs.add(res)
+            for meta_name in ("_cns", "_eos"):
+                ep_md = child / meta_name / "EPIC.md"
+                if not ep_md.is_file() or ep_md.is_symlink():
+                    continue
+                txt = _spi_read_text(repo_root, ep_md)
+                if not txt:
+                    continue
+                lines = txt.splitlines()
+                if not lines or lines[0].strip() != "---":
+                    continue
+                for ln in lines[1:40]:
+                    if ln.strip() == "---":
+                        break
+                    m = _EPIC_STATUS_LINE_RE.match(ln)
+                    if m:
+                        out[child.name] = m.group(1).strip().lower()
+                        break
+                break
+    return out
+
+
+def _resolve_completed_epic_ids(repo_root: Path) -> frozenset[str]:
+    status_map = _resolve_epic_status_map(repo_root)
+    return frozenset(eid for eid, st in status_map.items() if st in _TERMINAL_EPIC_STATUSES)
+
+
+def _enrich_overflow_item(
+    item: dict[str, Any],
+    *,
+    epic_status_map: dict[str, str],
+    now: datetime,
+    stale_days: int = DEFAULT_PRIORITY_OVERFLOW_STALE_DAYS,
+) -> dict[str, Any]:
+    """Attach human-readable metadata and staleness markers to a quarantined overflow item."""
+    msg = item.get("message") if isinstance(item.get("message"), dict) else {}
+    epic_id = str(item.get("epic") or msg.get("epic") or msg.get("to_epic") or "").strip()
+    epic_status = epic_status_map.get(epic_id, "") if epic_id else ""
+    epic_completed = bool(epic_id and epic_status in _TERMINAL_EPIC_STATUSES)
+
+    ts_raw = str(item.get("ts") or msg.get("ts") or "").strip()
+    age_hours: float | None = None
+    if ts_raw:
+        try:
+            dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            age_hours = max(0.0, (now - dt).total_seconds() / 3600.0)
+        except ValueError:
+            age_hours = None
+
+    expired_by_age = bool(age_hours is not None and age_hours >= float(max(1, stale_days) * 24))
+    is_stale = bool(epic_completed or expired_by_age)
+    stale_reason = "epic_completed" if epic_completed else ("expired_age" if expired_by_age else "")
+
+    from_agent = str(item.get("from_agent") or msg.get("from_agent") or "an agent").strip()
+    msg_kind = str(msg.get("kind") or "message").strip().lower()
+    quota_limit = int(item.get("quota_limit") or DEFAULT_MAX_UNACKED_CRITICAL_PER_AGENT)
+    cur_pinned = int(item.get("current_pinned_count") or 0)
+
+    if epic_completed:
+        human_summary = (
+            f"Agent '{from_agent}' tried to post a high-priority {msg_kind} for {epic_id}, "
+            f"but was held back by the flood guard ({cur_pinned}/{quota_limit} unacked high-priority messages). "
+            f"{epic_id} is already {epic_status} — safe to discard."
+        )
+    elif expired_by_age:
+        days_old = int((age_hours or 0.0) // 24)
+        human_summary = (
+            f"Agent '{from_agent}' tried to post a high-priority {msg_kind}"
+            + (f" for {epic_id}" if epic_id else "")
+            + f" {days_old}d ago, held back by the flood guard ({cur_pinned}/{quota_limit} unacked). "
+            f"Likely stale — review or discard."
+        )
+    else:
+        human_summary = (
+            f"Agent '{from_agent}' tried to post a high-priority {msg_kind}"
+            + (f" for {epic_id}" if epic_id else "")
+            + f", held back because this sender hit the {quota_limit}-message high-priority cap ({cur_pinned} unacked). "
+            f"Deliver if agents still need it, or discard."
+        )
+
+    enriched = dict(item)
+    if epic_id:
+        enriched["epic_id"] = epic_id
+        enriched["epic_status"] = epic_status or "unknown"
+    enriched["epic_completed"] = epic_completed
+    enriched["is_stale"] = is_stale
+    enriched["stale_reason"] = stale_reason
+    if age_hours is not None:
+        enriched["age_hours"] = round(age_hours, 1)
+    enriched["human_summary"] = human_summary
+    return enriched
+
+
 def list_priority_overflow(
     repo_root: Path | str,
     *,
@@ -14084,6 +14216,8 @@ def list_priority_overflow(
     sender: str | None = None,
     viewer: Any = None,
     limit: int = 200,
+    include_stale: bool = True,
+    stale_days: int = DEFAULT_PRIORITY_OVERFLOW_STALE_DAYS,
 ) -> list[dict[str, Any]]:
     """Read quarantined ``priority_overflow.jsonl`` entries filtered strictly by ``ViewerContext`` (PRIV-06)."""
     root = resolve_primary_repo_root(repo_root)
@@ -14100,6 +14234,8 @@ def list_priority_overflow(
     else:
         eff_viewer = viewer
 
+    epic_status_map = _resolve_epic_status_map(root)
+    now = _utc_now()
     dispositions = _load_overflow_dispositions_unlocked(bdir)
     status_filter = str(status or "").strip().lower()
     sender_filter = str(sender or "").strip().lstrip("@").lower()
@@ -14134,10 +14270,94 @@ def list_priority_overflow(
             fa = str(rec.get("from_agent") or "").lstrip("@").lower()
             if sender_filter not in (sk, fa):
                 continue
-        out.append(item)
+        enriched = _enrich_overflow_item(item, epic_status_map=epic_status_map, now=now, stale_days=stale_days)
+        if not include_stale and enriched.get("is_stale"):
+            continue
+        out.append(enriched)
     if limit and limit > 0:
         return out[-int(limit) :]
     return out
+
+
+def sweep_stale_priority_overflow(
+    repo_root: Path | str,
+    *,
+    dry_run: bool = False,
+    actor: str = "cns-gc",
+    reason: str = "",
+    max_age_days: int = DEFAULT_PRIORITY_OVERFLOW_STALE_DAYS,
+    completed_epic_ids: set[str] | frozenset[str] | None = None,
+    viewer: Any = None,
+) -> dict[str, Any]:
+    """Non-destructively dismiss quarantined overflow items from completed epics or past TTL."""
+    root = resolve_primary_repo_root(repo_root)
+    if viewer is None:
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        eff_viewer = cns_storage.ViewerContext.local_cli()
+    else:
+        eff_viewer = viewer
+
+    epic_status_map = _resolve_epic_status_map(root)
+    for eid in (completed_epic_ids or ()):
+        clean_eid = str(eid or "").strip()
+        if clean_eid:
+            epic_status_map[clean_eid] = "complete"
+    now = _utc_now()
+    now_str = _utc_iso()
+    dismissed: list[dict[str, Any]] = []
+
+    with board_lock(root) as bdir:
+        path = _priority_overflow_path(bdir)
+        if not path.is_file():
+            return {"ok": True, "dry_run": bool(dry_run), "dismissed_count": 0, "dismissed": []}
+        dispositions = _load_overflow_dispositions_unlocked(bdir)
+        ov_text = _spi_read_text(root, path) or ""
+        disp_path = _priority_overflow_dispositions_path(bdir)
+        for line in ov_text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict) or not rec.get("overflow_id"):
+                continue
+            oid = str(rec["overflow_id"])
+            if oid in dispositions:
+                continue
+            eff_scope = _event_effective_scope(rec)
+            if not eff_viewer.can_see(eff_scope):
+                continue
+            enriched = _enrich_overflow_item(rec, epic_status_map=epic_status_map, now=now, stale_days=max_age_days)
+            if not enriched.get("is_stale"):
+                continue
+            eff_reason = str(reason or "").strip() or f"auto_sweep:{enriched.get('stale_reason') or 'stale'}"
+            disp_rec = {
+                "overflow_id": oid,
+                "action": "ack_dismiss",
+                "result_status": "dismissed",
+                "actor": str(actor or "cns-gc"),
+                "reason": eff_reason,
+                "scope_id": eff_scope,
+                "epic_id": enriched.get("epic_id", ""),
+                "stale_reason": enriched.get("stale_reason", ""),
+                "ts": now_str,
+            }
+            if not dry_run:
+                disp_path.parent.mkdir(parents=True, exist_ok=True)
+                _spi_append_jsonl(root, disp_path, disp_rec, scope_id="public")
+            dismissed.append(disp_rec)
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "dismissed_count": len(dismissed),
+        "dismissed": dismissed,
+    }
 
 
 def triage_priority_overflow(

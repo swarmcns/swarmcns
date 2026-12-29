@@ -26889,14 +26889,24 @@ def create_live_server(
                     )
                     return
                 try:
-                    qt_res = cns_board.triage_priority_overflow(
-                        ctx.repo_root,
-                        overflow_id=str(body.get("overflow_id") or ""),
-                        action=str(body.get("action") or ""),
-                        actor=actor_handle_qt,
-                        reason=str(body.get("reason") or ""),
-                        viewer=req_viewer_qt,
-                    )
+                    req_action_qt = str(body.get("action") or "").strip().lower()
+                    if req_action_qt == "dismiss_stale":
+                        qt_res = cns_board.sweep_stale_priority_overflow(
+                            ctx.repo_root,
+                            dry_run=False,
+                            actor=actor_handle_qt,
+                            reason=str(body.get("reason") or "Dismissed stale quarantined items from Dashboard"),
+                            viewer=req_viewer_qt,
+                        )
+                    else:
+                        qt_res = cns_board.triage_priority_overflow(
+                            ctx.repo_root,
+                            overflow_id=str(body.get("overflow_id") or ""),
+                            action=req_action_qt,
+                            actor=actor_handle_qt,
+                            reason=str(body.get("reason") or ""),
+                            viewer=req_viewer_qt,
+                        )
                 except KeyError as exc:
                     self._send_json(404, {"ok": False, "error": "quarantine_item_not_found", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                     return

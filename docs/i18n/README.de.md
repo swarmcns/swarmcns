@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 25f320dda94ffdf2afe18eab30410e2cd8655c23b85a4fcfe3503e3d058844bb -->
+<!-- cns-i18n-source-sha256: 063677c046d6cdb1e42ce150dcb7ba19caacb6ecb04a984d54856e56c0ad3b1d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Das zentrale Nervensystem für KI-Coding-Agenten](../../docs/images/swarmcns-cover.png)
 
@@ -213,10 +213,10 @@ Oder füge den **[Einstiegs-Prompt](../../instructions/GET_STARTED_PROMPT.md)** 
 
 ---
 
-## Was ist neu in `v2.14.1`
+## Was ist neu in `v2.14.2`
 
-- **Repository-externe SHA-256-Freigaben für lokale Git-Hooks (`v2.14.1`):** Legitime lokale `.git/hooks/*`-Skripte lassen sich nun über `cns trust approve-hook` / `revoke-hook` (`0o600` `~/.cns/trusted/git_hooks.json`) per SHA-256 anpinnen, sodass `verify-repo` und vertrauenswürdige Plugins aktiv bleiben, während nicht freigegebene, manipulierte oder verlinkte Hooks weiterhin fail-closed blockiert werden ([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
-- **Deklarative Top-Level-Admin-Tabs für Plugins & Canary-Härtung (`v2.14.1`):** Vertrauenswürdige Dashboard-Plugins können nun deklarative Admin-Tabs auf oberster Ebene mit flexiblen Spalten-, Banner- und Blocker-Schemas registrieren; zudem wurden der Upstream-Drift-Canary und plattformübergreifende CI-Läufe gehärtet ([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
+- **Menschenlesbare Ausnahme-Triage, Auto-Sweep & `💬 Erklären` (`v2.14.2`):** Ersetzt kryptische Quarantäne-Rohausgaben durch verständliche Zusammenfassungen, Abgeschlossen-Badges, einklappbare Agenten-Rohmeldungen, 1-Klick **Alle veralteten verwerfen**, automatischen Sweep in `cns gc --shipped --apply`, Ausschluss abgeschlossener Epics vom Pin-Limit und **💬 Erklären** in Triage & Board ([`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28)).
+- **Dashboard-Pop-Out & Skeptic-UX-Härtung (`v2.14.2`):** Behebt leere Pop-Out-Fenster in eingebetteten IDE-Webviews (Tab-Fallback + **Pop-Out-URL kopieren**) sowie App-Shell-Hydrierung für Module/Erweiterungen; präzisiert `--override-skeptic` im menschlichen TTY (`--agent` weglassen), meldet zu 100 % erledigte aktive Epics und verhindert `done_with_open_dependency`-Deadlocks ([`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28)).
 
 ### Jüngste Releases
 

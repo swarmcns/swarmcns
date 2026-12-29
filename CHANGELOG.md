@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.14.2 — 2026-12-28
+
+### Added
+- **Human-Readable Operator Exception Triage & Auto-Sweep (`framework/cns_board.py`, `framework/cns_gc.py`, `framework/cns_site.py`, `framework/site_assets/app.js`):**
+  - Enriched quarantined priority-overflow items (`POVF-*`) with owning epic status, staleness detection (`epic_completed` / 7-day TTL), and plain-English summaries; added `sweep_stale_priority_overflow()` wired into `cns gc --shipped --apply` and a 1-click **Discard All Stale** Dashboard action (`POST /api/board/quarantine/triage` `action="dismiss_stale"`).
+  - Rebuilt the Overview **Operator Exception Triage** panel for humans across all 14 Dashboard locales (`3,677` keys): plain-English summaries, rate-limit and epic status pills, collapsed raw agent prompts (`Show raw agent message`), and clear **Deliver to Board**, **Discard**, and **Mute Agent** labels with tooltips.
+  - Excluded pinned board messages belonging to already-completed epics from active senders' `max_unacked_critical_per_agent` flood quota so historical epics on a single workstation no longer trigger false self-quarantine.
+- **One-Click `💬 Explain This` Across Triage & Coordination Board (`framework/site_assets/app.js`, `framework/cns_control.py`, `framework/CNS_ASSISTANT_KNOWLEDGE.md`):**
+  - Added an **Explain This** button to every Operator Exception Triage row (priority floods and coalesced root escapes), every Board message card, Direct-to-You attention item, and the Board message detail drawer — opening SwarmCNS Chat with full message context to explain what it is, verify whether it is still relevant against live epic state, and recommend what to do next (works in both LLM mode and `$0` local grounded mode).
+
+### Fixed
+- **Dashboard Pop-Out in Embedded IDE Webviews & App-Shell Hydration (`framework/site_assets/app.js`):**
+  - Detected embedded Electron/IDE browser webviews and opened pop-outs as normal tabs (`_blank`) instead of unattached blank `popup=yes` child windows, with a 1.8s handshake fallback toast and a **Copy Pop-Out URL** button in the pop-out banner.
+  - Deferred `mod-*` and `ext-*` pop-out tab resolution until after App-Shell snapshot hydration completes, and added `mission` and `ext-*` support to pop-out tabs.
+- **Human-TTY `--override-skeptic` Guidance & Completed-Epic Stale-Reopen Deadlock Guard (`framework/epic.py`, `framework/streams.py`):**
+  - Preserved fail-closed authorization for `--override-skeptic` while updating `deny_override_unauthorized` and `cns status --help` / `cns release --help` to clearly instruct interactive human owners to omit `--agent` (and unset `CNS_AGENT_ID` / `CNS_ACTOR_KIND` / `CNS_MCP_CLIENT`).
+  - Added an actionable 100%-done active-epic completion notice on `cns checkpoint` and `cns release --status done` (suggesting `cns gc --shipped --apply` or `status: complete`), and guarded `@skeptic-auto` from flipping an already-`done` card back to `todo` when `done` downstream cards depend on it — surfacing the exact `A -> B -> C` dependency chain instead of creating a `done_with_open_dependency` deadlock.
+
 ## 2.14.1 — 2026-12-28
 
 ### Added

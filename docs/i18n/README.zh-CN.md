@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 25f320dda94ffdf2afe18eab30410e2cd8655c23b85a4fcfe3503e3d058844bb -->
+<!-- cns-i18n-source-sha256: 063677c046d6cdb1e42ce150dcb7ba19caacb6ecb04a984d54856e56c0ad3b1d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -213,10 +213,10 @@ cns ui
 
 ---
 
-## `v2.14.1` 更新亮点
+## `v2.14.2` 更新亮点
 
-- **仓库外本地 Git Hook SHA-256 信任固定（`v2.14.1`）：** 现可通过 `cns trust approve-hook` / `revoke-hook`（`0o600` `~/.cns/trusted/git_hooks.json`）按 SHA-256 固定合法的本地 `.git/hooks/*` 脚本，使 `verify-repo` 与可信插件正常协作，同时对未批准、任意 1 字节篡改或符号链接 Hook 保持默认 fail-closed 拦截（[`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)）。
-- **可信插件顶层声明式管理标签页与 Canary 加固（`v2.14.1`）：** 可信仪表盘插件支持在顶层注册声明式管理标签页（兼容灵活的列、横幅与阻塞项结构），并同步加固了上游漂移 Canary 与跨平台 CI 稳定性（[`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)）。
+- **人类可读异常分诊、自动清理与 `💬 解释此消息`（`v2.14.2`）：** 将难以理解的优先级洪泛原始文本替换为通俗摘要、已完成史诗徽章、可折叠原始代理消息、一键**丢弃全部过期项**、`cns gc --shipped --apply` 自动清理、已完成史诗配额排除，并在异常分诊与协调看板新增 **💬 解释此消息** 按钮 （[`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28)）。
+- **控制台弹出窗口与 Skeptic 体验加固（`v2.14.2`）：** 修复内置 IDE 浏览器中弹出窗口空白问题（标签页回退 + **复制弹出链接**）及 App-Shell 模块/插件弹出水合；明确交互式终端 `--override-skeptic` 指引（省略 `--agent`），为 100% 完成的活跃史诗输出收尾提示，并阻止 `done_with_open_dependency` 死锁重开 （[`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28)）。
 
 ### 近期发布
 

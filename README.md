@@ -27,7 +27,7 @@ Say *"card this in your CNS"* in any AI agent — **SwarmCNS™ (`CNS`)** (`pip 
 
 ## Live Dashboard & Visual Tour
 
-Launch the local, zero-CDN Dashboard (`cns ui` or `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` for the bundled **Demo Project**) — featuring **`v2.14.1` Trusted Local Git Hook Pins & Declarative Plugin Admin Tabs**, **`v2.14.0` Adaptive Orchestration & Pod Recovery**, **Mission Lenses**, the **Hebbian Memory Graph**, **Pending Action Approvals**, and the **Live Progress Map** (**Subway**, **Grid**, and **Gantt** views) alongside **Repository Purpose**, **Scaling & Pods**, and **A2A / Composition** controls across **14 languages** (including Arabic & Hebrew RTL):
+Launch the local, zero-CDN Dashboard (`cns ui` or `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` for the bundled **Demo Project**) — featuring **`v2.14.2` Human-Readable Exception Triage, Chat Explain-This & Pop-Out Hardening**, **`v2.14.1` Trusted Local Git Hook Pins**, **`v2.14.0` Adaptive Orchestration & Pod Recovery**, **Mission Lenses**, the **Hebbian Memory Graph**, **Pending Action Approvals**, and the **Live Progress Map** (**Subway**, **Grid**, and **Gantt** views) alongside **Repository Purpose**, **Scaling & Pods**, and **A2A / Composition** controls across **14 languages** (including Arabic & Hebrew RTL):
 
 ![SwarmCNS Live Dashboard Overview](docs/images/dashboard-overview.png)
 
@@ -211,12 +211,14 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ---
 
-## What's New in `v2.14.1`
+## What's New in `v2.14.2`
 
-- **Out-of-Repo Local Git Hook Trust Pins (`v2.14.1`):** Legitimate local `.git/hooks/*` scripts can now be pinned by SHA-256 outside the repo via `cns trust approve-hook` / `revoke-hook` (`0o600` `~/.cns/trusted/git_hooks.json`) so `verify-repo` and trusted plugins keep working without weakening zero-trust protection — unapproved, tampered (even 1 byte), and symlinked hooks still fail closed ([`CHANGELOG.md#2141--2026-12-28`](CHANGELOG.md#2141--2026-12-28)).
-- **Top-Level Declarative Plugin Admin Tabs & Canary Hardening (`v2.14.1`):** Trusted Dashboard plugins can now place declarative admin tabs at the top level with flexible banner, column, and blocker schemas, and the weekly Upstream Drift Canary plus cross-platform CI suites are hardened against transient feed and runner jitter ([`CHANGELOG.md#2141--2026-12-28`](CHANGELOG.md#2141--2026-12-28)).
+- **Human-Readable Operator Exception Triage, Auto-Sweep & `💬 Explain This` (`v2.14.2`):** Replaces cryptic quarantined priority-flood dumps with plain-English summaries, completed-epic badges, collapsed raw agent prompts, 1-click **Discard All Stale**, automatic `cns gc --shipped --apply` sweeping, completed-epic quota exclusion, and a **💬 Explain This** button across Exception Triage and Board messages that opens SwarmCNS Chat to check live relevance and advise next steps ([`CHANGELOG.md#2142--2026-12-28`](CHANGELOG.md#2142--2026-12-28)).
+- **Dashboard Pop-Out & Skeptic UX Hardening (`v2.14.2`):** Fixes blank pop-out windows in embedded Electron/IDE webviews (tab fallback + **Copy Pop-Out URL**) and App-Shell hydration for module/extension pop-outs; adds clear human-TTY `--override-skeptic` guidance (omit `--agent`), 100%-done active-epic completion prompts on `checkpoint`/`release`, and a `done_with_open_dependency` reopen deadlock guard ([`CHANGELOG.md#2142--2026-12-28`](CHANGELOG.md#2142--2026-12-28)).
 
 ### Recent Releases
+
+- **Out-of-Repo Local Git Hook Trust Pins, Top-Level Plugin Admin Tabs & Canary Hardening (`v2.14.1`):** Adds content-addressed SHA-256 local `.git/hooks/*` approvals (`cns trust approve-hook` / `revoke-hook`, `0o600` `~/.cns/trusted/git_hooks.json`), top-level declarative Dashboard plugin admin tabs, and hardened Upstream Drift Canary and CI timing budgets ([`CHANGELOG.md#2141--2026-12-28`](CHANGELOG.md#2141--2026-12-28)).
 
 - **Adaptive Intelligence, Self-Optimizing Orchestration, Pod Auto-Recovery & Encrypted Replica Sync (`v2.14.0`):** Added model-agnostic `effort` & `65,536` headroom floors, compact `7`-tool `primitives` MCP profile, 1-command `cns mcp setup`, `cns ship-check`, safe `cns epic split`, continuous cloud pod checkpointing (`cns pod recover`), encrypted S3/R2 replica sync (`cns replica`), Zero-Back-Edge Cortex queries, pre-bisect `STALE_CONTRACT` eviction, closed-loop `S(c)` priority & `C0..C2` ceremony calibration, Impossibility Dossier, `112` Lean 4 modules (`977` public theorems), `22` TLA+ models (`49/49` configs), `$0.00` adaptive Sim-Lab, and Handbook `#56` ([Adaptive Orchestration Handbook](docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](CHANGELOG.md#2140--2026-12-28)).
 
@@ -277,7 +279,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.14.1`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.14.2`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.

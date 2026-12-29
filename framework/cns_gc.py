@@ -1083,6 +1083,25 @@ def run_shipped_gc(
         except Exception:  # noqa: BLE001
             swept_sentinels = []
 
+    # 5. Sweep stale quarantined priority-overflow messages from completed epics / past TTL
+    swept_priority_overflow: list[dict[str, Any]] = []
+    if not is_non_posix:
+        try:
+            try:
+                import cns_board as _cns_bd  # type: ignore[import-not-found]
+            except ImportError:  # pragma: no cover
+                from . import cns_board as _cns_bd  # type: ignore[no-redef]
+            ov_res = _cns_bd.sweep_stale_priority_overflow(
+                root,
+                dry_run=False,
+                actor="cns-gc",
+                completed_epic_ids=set(touched_epics.keys()),
+                viewer=eff_viewer,
+            )
+            swept_priority_overflow = list(ov_res.get("dismissed") or [])
+        except Exception:  # noqa: BLE001
+            swept_priority_overflow = []
+
     final_scan = scan_shipped_drift(
         root,
         include_private=include_private,
@@ -1098,6 +1117,7 @@ def run_shipped_gc(
         "applied": applied,
         "checkpointed_epics": checkpointed_epics,
         "swept_sentinels": swept_sentinels,
+        "swept_priority_overflow": swept_priority_overflow,
         "deleted_files": [],
     }
 

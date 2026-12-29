@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 25f320dda94ffdf2afe18eab30410e2cd8655c23b85a4fcfe3503e3d058844bb -->
+<!-- cns-i18n-source-sha256: 063677c046d6cdb1e42ce150dcb7ba19caacb6ecb04a984d54856e56c0ad3b1d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Le Système Nerveux Central pour Agents de Code IA](../../docs/images/swarmcns-cover.png)
 
@@ -213,10 +213,10 @@ Ou collez le **[Prompt de Démarrage](../../instructions/GET_STARTED_PROMPT.md)*
 
 ---
 
-## Nouveautés de la `v2.14.1`
+## Nouveautés de la `v2.14.2`
 
-- **Épinglage SHA-256 hors dépôt des hooks Git locaux (`v2.14.1`) :** Les scripts `.git/hooks/*` légitimes peuvent désormais être approuvés par empreinte SHA-256 via `cns trust approve-hook` / `revoke-hook` (`0o600` `~/.cns/trusted/git_hooks.json`) afin que `verify-repo` et les plugins de confiance restent actifs tout en bloquant en fail-closed les hooks non approuvés, modifiés ou liens symboliques ([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
-- **Onglets d'administration déclaratifs pour plugins & renforcement Canary (`v2.14.1`) :** Les plugins de confiance du tableau de bord peuvent désormais enregistrer des onglets d'administration déclaratifs au premier niveau avec schémas flexibles de colonnes, bannières et bloqueurs, complétés par le renforcement du Canary Upstream et de la CI multi-OS ([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
+- **Triage d'exceptions lisible, nettoyage automatique et `💬 Expliquer` (`v2.14.2`) :** Remplace les journaux bruts de saturation par des résumés clairs, badges d'épic terminé, messages bruts repliables, **Ignorer les obsolètes** en 1 clic, nettoyage automatique via `cns gc --shipped --apply`, exclusion des épics terminés du quota d'épingles et le bouton **💬 Expliquer** dans le Triage et le Tableau ([`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28)).
+- **Pop-Out du Tableau de bord et ergonomie Skeptic (`v2.14.2`) :** Corrige les fenêtres pop-up vides dans les webviews d'IDE intégrés (repli en onglet + **Copier l'URL détachée**) et l'hydratation App-Shell des modules/extensions ; clarifie `--override-skeptic` en TTY humain (omettre `--agent`), alerte lorsqu'un épic actif atteint 100 % de cartes terminées et empêche les blocages `done_with_open_dependency` ([`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28)).
 
 ### Versions Récentes
 

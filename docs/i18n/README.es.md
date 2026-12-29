@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 25f320dda94ffdf2afe18eab30410e2cd8655c23b85a4fcfe3503e3d058844bb -->
+<!-- cns-i18n-source-sha256: 063677c046d6cdb1e42ce150dcb7ba19caacb6ecb04a984d54856e56c0ad3b1d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — El Sistema Nervioso Central para Agentes de Programación IA](../../docs/images/swarmcns-cover.png)
 
@@ -213,10 +213,10 @@ También puedes pegar el **[Prompt de Inicio](../../instructions/GET_STARTED_PRO
 
 ---
 
-## Novedades en `v2.14.1`
+## Novedades en `v2.14.2`
 
-- **Pines SHA-256 fuera del repo para Git hooks locales (`v2.14.1`):** Ahora puedes aprobar hooks legítimos en `.git/hooks/*` por SHA-256 con `cns trust approve-hook` / `revoke-hook` (`0o600` `~/.cns/trusted/git_hooks.json`) para que `verify-repo` y los plugins de confianza sigan operando, manteniendo el bloqueo fail-closed ante hooks no aprobados, alterados o enlaces simbólicos ([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
-- **Pestañas de administración declarativas para plugins y refuerzo del Canary (`v2.14.1`):** Los plugins confiables del Dashboard pueden ubicar pestañas de administración declarativas en el nivel superior con esquemas flexibles de columnas, avisos y bloqueadores, junto con mejoras en el Upstream Drift Canary y la estabilidad de CI ([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
+- **Triaje de excepciones legible para humanos, barrido automático y `💬 Explicar esto` (`v2.14.2`):** Reemplaza los volcados crudos de inundación de prioridad por resúmenes claros, insignias de épica completada, mensajes brutos plegables, **Descartar obsoletos** en 1 clic, barrido automático en `cns gc --shipped --apply`, exclusión de épicas completadas de la cuota de pines y el botón **💬 Explicar esto** en Triaje y Tablero ([`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28)).
+- **Pop-Out del Dashboard y refuerzo UX de Skeptic (`v2.14.2`):** Corrige ventanas emergentes en blanco en webviews de IDE integrados (respaldo en pestaña + **Copiar URL emergente**) y la hidratación App-Shell para módulos/extensiones; aclara `--override-skeptic` en TTY humano (omitir `--agent`), avisa al completar el 100 % de tarjetas de una épica activa y bloquea re-aperturas con interbloqueo `done_with_open_dependency` ([`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28)).
 
 ### Lanzamientos recientes
 

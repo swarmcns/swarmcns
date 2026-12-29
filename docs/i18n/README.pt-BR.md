@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 25f320dda94ffdf2afe18eab30410e2cd8655c23b85a4fcfe3503e3d058844bb -->
+<!-- cns-i18n-source-sha256: 063677c046d6cdb1e42ce150dcb7ba19caacb6ecb04a984d54856e56c0ad3b1d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — O Sistema Nervoso Central para Agentes de Código IA](../../docs/images/swarmcns-cover.png)
 
@@ -213,10 +213,10 @@ Ou cole o **[Prompt de Início](../../instructions/GET_STARTED_PROMPT.md)** em q
 
 ---
 
-## Novidades na `v2.14.1`
+## Novidades na `v2.14.2`
 
-- **Pinos SHA-256 fora do repositório para Git hooks locais (`v2.14.1`):** Hooks legítimos em `.git/hooks/*` agora podem ser aprovados por SHA-256 com `cns trust approve-hook` / `revoke-hook` (`0o600` `~/.cns/trusted/git_hooks.json`), mantendo `verify-repo` e plugins confiáveis operacionais enquanto hooks não aprovados, adulterados ou links simbólicos seguem bloqueados em fail-closed ([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
-- **Abas administrativas declarativas de plugins e reforço do Canary (`v2.14.1`):** Plugins confiáveis do Dashboard agora podem registrar abas administrativas declarativas no nível superior com esquemas flexíveis de colunas, banners e bloqueadores, além de endurecimento no Upstream Drift Canary e na CI multiplataforma ([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
+- **Triagem de exceções legível, limpeza automática e `💬 Explicar isto` (`v2.14.2`):** Substitui despejos brutos de prioridade por resumos claros, selos de épico concluído, prompts brutos recolhíveis, **Descartar obsoletos** em 1 clique, varredura automática em `cns gc --shipped --apply`, exclusão de épicos concluídos da cota de pinos e o botão **💬 Explicar isto** na Triagem e no Quadro ([`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28)).
+- **Pop-Out do Painel e melhorias de UX do Skeptic (`v2.14.2`):** Corrige janelas pop-out em branco em webviews integrados de IDE (fallback em aba + **Copiar URL pop-out**) e a hidratação App-Shell de módulos/extensões; orienta `--override-skeptic` em TTY humano (omitir `--agent`), avisa quando um épico ativo atinge 100% de cards concluídos e impede deadlocks `done_with_open_dependency` ([`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28)).
 
 ### Releases Recentes
 

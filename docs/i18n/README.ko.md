@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 25f320dda94ffdf2afe18eab30410e2cd8655c23b85a4fcfe3503e3d058844bb -->
+<!-- cns-i18n-source-sha256: 063677c046d6cdb1e42ce150dcb7ba19caacb6ecb04a984d54856e56c0ad3b1d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -213,10 +213,10 @@ cns ui
 
 ---
 
-## `v2.14.1` 새로운 기능
+## `v2.14.2` 새로운 기능
 
-- **저장소 외부 SHA-256 로컬 Git 훅 신뢰 핀(`v2.14.1`):** 정당한 로컬 `.git/hooks/*` 스크립트를 `cns trust approve-hook` / `revoke-hook`(`0o600` `~/.cns/trusted/git_hooks.json`)으로 SHA-256 고정해 `verify-repo`와 신뢰 플러그인이 정상 동작하도록 하며, 미승인·1바이트 변조·심볼릭 링크 훅은 계속 fail-closed로 차단합니다([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
-- **최상위 선언형 플러그인 관리자 탭 및 카나리 강화(`v2.14.1`):** 신뢰 대시보드 플러그인이 유연한 컬럼·배너·블로커 스키마로 최상위 관리자 탭을 배치할 수 있으며, 주간 Upstream Drift Canary와 크로스 플랫폼 CI 안정성도 강화되었습니다([`CHANGELOG.md#2141--2026-12-28`](../../CHANGELOG.md#2141--2026-12-28)).
+- **사람 친화적 예외 트리아지, 자동 정리 및 `💬 설명 보기`(`v2.14.2`):** 원시 우선순위 폭주 출력을 쉬운 요약, 완료 에픽 배지, 접을 수 있는 원시 메시지, 원클릭 **오래된 항목 모두 폐기**, `cns gc --shipped --apply` 자동 정리, 완료 에픽 핀 쿼터 제외 및 트리아지·보드 **💬 설명 보기** 버튼으로 개선했습니다 ([`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28)).
+- **대시보드 팝아웃 및 Skeptic UX 강화(`v2.14.2`):** 내장 IDE 웹뷰의 빈 팝아웃 창 문제를 해결(탭 폴백 + **팝아웃 URL 복사**)하고 App-Shell 모듈/확장 팝아웃 복원을 지원합니다. 사람 TTY `--override-skeptic` 안내(`--agent` 생략), 100% 완료 활성 에픽 완료 알림, `done_with_open_dependency` 재오픈 데드락 가드를 추가했습니다 ([`CHANGELOG.md#2142--2026-12-28`](../../CHANGELOG.md#2142--2026-12-28)).
 
 ### 최근 릴리스
 

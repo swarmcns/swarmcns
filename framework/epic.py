@@ -8395,6 +8395,101 @@ def _resolve_skeptic_actor_kind(
     return "human", ""
 
 
+def _detect_all_cards_done_active_epic(
+    epic: Epic,
+    cards: Mapping[str, Card],
+) -> dict[str, Any] | None:
+    """Return completion notice metadata if an ``active`` epic has 100% closed cards (>=1 done, 0 open)."""
+    ep_status = str(getattr(epic, "status", "") or "").strip().lower()
+    meta_dir = getattr(epic, "eos", None)
+    epic_md_rel = f"{epic.name}/_cns/EPIC.md"
+    if isinstance(meta_dir, Path):
+        cand = meta_dir / "EPIC.md"
+        try:
+            epic_md_rel = epic.display(cand)
+        except Exception:
+            epic_md_rel = str(cand)
+        if not ep_status and cand.is_file() and not cand.is_symlink():
+            try:
+                raw_ep = _store_read_text(cand, repo_root=epic.repo_root or epic.root)
+                ep_lines = raw_ep.splitlines()
+                if ep_lines and ep_lines[0].strip() == "---":
+                    for ln in ep_lines[1:40]:
+                        if ln.strip() == "---":
+                            break
+                        m_st = re.match(r"^\s*status\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*(?:#.*)?$", ln)
+                        if m_st:
+                            ep_status = m_st.group(1).strip().lower()
+                            break
+            except Exception:
+                ep_status = ""
+    if ep_status != "active":
+        return None
+    wc = work_cards({k: c for k, c in cards.items() if not c.error})
+    if not wc:
+        return None
+    open_statuses = {"todo", "in_progress", "blocked", "deferred"}
+    open_ids = [cid for cid, c in wc.items() if str(c.status or "").strip().lower() in open_statuses]
+    done_ids = [cid for cid, c in wc.items() if str(c.status or "").strip().lower() == "done"]
+    if open_ids or not done_ids:
+        return None
+    return {
+        "epic_name": epic.name,
+        "done_count": len(done_ids),
+        "total_count": len(wc),
+        "epic_md": epic_md_rel,
+        "message": (
+            f"NOTICE: All {len(done_ids)}/{len(wc)} card(s) in active epic {epic.name} are done (0 open). "
+            f"Mark it complete so future edits to shared files do not trigger stale-evidence reopens: "
+            f"run `cns gc --shipped --apply` or set `status: complete` in {epic_md_rel}."
+        ),
+    }
+
+
+def _find_done_downstream_dependents(
+    card_id: str,
+    cards: Mapping[str, Card],
+    *,
+    max_chains: int = 8,
+) -> list[list[str]]:
+    """Find transitive ``done`` cards that depend on ``card_id`` (returned as ``[card_id, ..., leaf]`` chains)."""
+    rev: dict[str, list[str]] = {}
+    done_ids: set[str] = set()
+    for cid, c in cards.items():
+        if c.error:
+            continue
+        if str(c.status or "").strip().lower() == "done":
+            done_ids.add(cid)
+        for dep in c.lst("depends_on"):
+            dep_clean = str(dep or "").strip()
+            if dep_clean:
+                rev.setdefault(dep_clean, []).append(cid)
+    for k in rev:
+        rev[k].sort()
+
+    chains: list[list[str]] = []
+
+    def _dfs(cur: str, path: list[str], seen: set[str]) -> None:
+        if len(chains) >= max_chains:
+            return
+        next_done = [n for n in rev.get(cur, []) if n in done_ids and n not in seen]
+        if not next_done:
+            if len(path) > 1:
+                chains.append(list(path))
+            return
+        for nxt in next_done:
+            if len(chains) >= max_chains:
+                break
+            seen.add(nxt)
+            path.append(nxt)
+            _dfs(nxt, path, seen)
+            path.pop()
+            seen.remove(nxt)
+
+    _dfs(card_id, [card_id], {card_id})
+    return chains
+
+
 def _pre_mutation_skeptic_plan_for_done(
     target_epic: Epic,
     card: Card,
@@ -8510,9 +8605,26 @@ def _pre_mutation_skeptic_plan_for_done(
                     if orch_failures
                     else ""
                 )
+                human_hint = ""
+                if eff_actor_kind == "worker_or_mcp" and pre_gate == "deny_override_unauthorized":
+                    has_agent_or_env = bool(
+                        str(agent_arg or "").strip()
+                        or str(os.environ.get("CNS_AGENT_ID") or "").strip()
+                        or str(os.environ.get("CNS_ACTOR_KIND") or "").strip()
+                        or str(os.environ.get("CNS_MCP_CLIENT") or "").strip()
+                    )
+                    if has_agent_or_env:
+                        human_hint = (
+                            " Hint: If you are the human owner running in an interactive Terminal, "
+                            "omit --agent (and unset CNS_AGENT_ID / CNS_ACTOR_KIND / CNS_MCP_CLIENT) to override as human."
+                        )
+                    else:
+                        human_hint = (
+                            " Hint: Human --override-skeptic requires an interactive Terminal (TTY) with --agent omitted."
+                        )
                 msg = (
                     f"Actor ({eff_actor_kind}: {eff_actor_id or 'non-interactive'}) is not authorized "
-                    f"to override Skeptic QA on {card.id} ({pre_gate}{extra_orch}{extra_lock})."
+                    f"to override Skeptic QA on {card.id} ({pre_gate}{extra_orch}{extra_lock}).{human_hint}"
                 )
             return {
                 "proceed": False,
@@ -9044,14 +9156,41 @@ def set_status(epic: Epic, card_id: str, status: str, note: str, moved_to: str |
             )
             if not plan["proceed"]:
                 if plan.get("mode") == "reopen_on_defect" and cur_card.status in ("in_progress", "done"):
-                    def_summary = "; ".join(str(d.get("message") or d.get("code") or "") for d in (plan.get("defects") or []))
-                    _set_status_unlocked(
-                        target_epic,
-                        card_id,
-                        "todo",
-                        note=f"[Skeptic QA reopened to todo: {def_summary}]",
-                        clear_agent=bool(cur_card.opt("agent")),
+                    all_cards_sk, _ = load_cards(target_epic)
+                    done_chains = (
+                        _find_done_downstream_dependents(card_id, all_cards_sk)
+                        if cur_card.status == "done"
+                        else []
                     )
+                    if done_chains:
+                        chain_str = "; ".join(" -> ".join(ch) for ch in done_chains[:4])
+                        ep_done_info = _detect_all_cards_done_active_epic(target_epic, all_cards_sk)
+                        extra_ep = (
+                            f" Epic {target_epic.name} has all {ep_done_info['done_count']}/{ep_done_info['total_count']} card(s) done "
+                            f"while still status: active — mark it status: complete (`cns gc --shipped --apply`) instead of reopening historical cards."
+                            if ep_done_info
+                            else " Re-verify or reopen cards in reverse topological order (downstream done cards first) to avoid done_with_open_dependency deadlocks."
+                        )
+                        plan["reopen_guarded"] = True
+                        plan.setdefault("defects", []).append(
+                            {
+                                "code": "reopen_blocked_by_done_dependents",
+                                "severity": "high",
+                                "message": (
+                                    f"Refused to reopen done card {card_id} -> todo because downstream done card(s) "
+                                    f"depend on it ({chain_str}).{extra_ep}"
+                                ),
+                            }
+                        )
+                    else:
+                        def_summary = "; ".join(str(d.get("message") or d.get("code") or "") for d in (plan.get("defects") or []))
+                        _set_status_unlocked(
+                            target_epic,
+                            card_id,
+                            "todo",
+                            note=f"[Skeptic QA reopened to todo: {def_summary}]",
+                            clear_agent=bool(cur_card.opt("agent")),
+                        )
                 elif (
                     plan.get("mode") == "deny_override"
                     and not plan.get("override_explicit")
@@ -9112,7 +9251,7 @@ def set_status(epic: Epic, card_id: str, status: str, note: str, moved_to: str |
         )
         raise stale_epoch_err
     if not plan["proceed"]:
-        if plan.get("mode") == "reopen_on_defect":
+        if plan.get("mode") == "reopen_on_defect" and not plan.get("reopen_guarded"):
             def_summary = "; ".join(str(d.get("message") or d.get("code") or "") for d in (plan.get("defects") or []))
             try:
                 add_card_comment_epic(
@@ -12284,14 +12423,41 @@ def release_card(
                 )
                 if not plan["proceed"]:
                     if plan.get("mode") == "reopen_on_defect" and card.status in ("in_progress", "done"):
-                        def_summary = "; ".join(str(d.get("message") or d.get("code") or "") for d in (plan.get("defects") or []))
-                        _set_status_unlocked(
-                            target_epic,
-                            card_id,
-                            "todo",
-                            note=f"[Skeptic QA reopened to todo: {def_summary}]",
-                            clear_agent=True,
+                        all_cards_rel_sk, _ = load_cards(target_epic)
+                        done_chains_rel = (
+                            _find_done_downstream_dependents(card_id, all_cards_rel_sk)
+                            if card.status == "done"
+                            else []
                         )
+                        if done_chains_rel:
+                            chain_str = "; ".join(" -> ".join(ch) for ch in done_chains_rel[:4])
+                            ep_done_info = _detect_all_cards_done_active_epic(target_epic, all_cards_rel_sk)
+                            extra_ep = (
+                                f" Epic {target_epic.name} has all {ep_done_info['done_count']}/{ep_done_info['total_count']} card(s) done "
+                                f"while still status: active — mark it status: complete (`cns gc --shipped --apply`) instead of reopening historical cards."
+                                if ep_done_info
+                                else " Re-verify or reopen cards in reverse topological order (downstream done cards first) to avoid done_with_open_dependency deadlocks."
+                            )
+                            plan["reopen_guarded"] = True
+                            plan.setdefault("defects", []).append(
+                                {
+                                    "code": "reopen_blocked_by_done_dependents",
+                                    "severity": "high",
+                                    "message": (
+                                        f"Refused to reopen done card {card_id} -> todo because downstream done card(s) "
+                                        f"depend on it ({chain_str}).{extra_ep}"
+                                    ),
+                                }
+                            )
+                        else:
+                            def_summary = "; ".join(str(d.get("message") or d.get("code") or "") for d in (plan.get("defects") or []))
+                            _set_status_unlocked(
+                                target_epic,
+                                card_id,
+                                "todo",
+                                note=f"[Skeptic QA reopened to todo: {def_summary}]",
+                                clear_agent=True,
+                            )
                     elif (
                         plan.get("mode") == "deny_override"
                         and not plan.get("override_explicit")
@@ -12388,7 +12554,7 @@ def release_card(
         )
         raise stale_epoch_err
     if not plan["proceed"]:
-        if plan.get("mode") == "reopen_on_defect":
+        if plan.get("mode") == "reopen_on_defect" and not plan.get("reopen_guarded"):
             def_summary = "; ".join(str(d.get("message") or d.get("code") or "") for d in (plan.get("defects") or []))
             try:
                 add_card_comment_epic(
@@ -18590,6 +18756,9 @@ def _run_checkpoint_unlocked(epic: Epic, now: datetime) -> tuple[int, list[str]]
         for card, hours in stale:
             who = f" (agent {card.opt('agent')} still recorded)" if card.opt("agent") else ""
             lines.append(f"  {card.id}: {hours:.1f} h{who} — propose a status change; not applied")
+    ep_complete_notice = _detect_all_cards_done_active_epic(epic, cards)
+    if ep_complete_notice is not None:
+        lines.append(ep_complete_notice["message"])
     return (1 if (not rep.ok or not fresh_ok or not stamp_ok) else 0), lines
 
 
@@ -24286,7 +24455,7 @@ def build_parser(
     s.add_argument("--skip-skeptic", dest="skip_skeptic", action="store_true",
                    help="bypass repo-level skeptic.auto_on_done (logged loudly to card Comments; denied if locked by Master Policy)")
     s.add_argument("--override-skeptic", dest="override_skeptic", action="store_true",
-                   help="explicitly override Skeptic QA on done (requires --override-reason; human or mandated orchestrator only)")
+                   help="explicitly override Skeptic QA on done (requires --override-reason; for human interactive Terminal override, omit --agent and unset CNS_AGENT_ID/CNS_ACTOR_KIND; or use a mandated orchestrator)")
     s.add_argument("--override-reason", dest="override_reason", default=None,
                    help="mandatory non-empty audit reason when passing --override-skeptic")
     s.add_argument("--skip-cross-model", dest="skip_cross_model", action="store_true",
@@ -24348,7 +24517,7 @@ def build_parser(
     rl.add_argument("--auditor-model-family", dest="auditor_model_family", default=None, help="auditor model or canonical model family for Cross-Model Writer != Auditor QA")
     rl.add_argument("--auditor-tool", dest="auditor_tool", default=None, help="auditor IDE/CLI tool name for cross-model provenance corroboration")
     rl.add_argument("--skip-skeptic", dest="skip_skeptic", action="store_true", help="skip opt-in skeptic.auto_on_done check for this release")
-    rl.add_argument("--override-skeptic", dest="override_skeptic", action="store_true", help="explicitly override Skeptic QA on release --status done (requires --override-reason; human or mandated orchestrator only)")
+    rl.add_argument("--override-skeptic", dest="override_skeptic", action="store_true", help="explicitly override Skeptic QA on release --status done (requires --override-reason; for human interactive Terminal override, omit --agent and unset CNS_AGENT_ID/CNS_ACTOR_KIND; or use a mandated orchestrator)")
     rl.add_argument("--override-reason", dest="override_reason", default=None, help="mandatory non-empty audit reason when passing --override-skeptic")
     rl.add_argument("--skip-cross-model", dest="skip_cross_model", action="store_true", help="bypass repo-level skeptic.require_different_model_family (denied if locked by Master Policy)")
     rl.add_argument("--blind-review", dest="blind_review", action="store_true", help="opt-in: build deterministic reasoning-stripped blind review packet in RAM and bind blind_packet_sha256 on release")
@@ -30020,9 +30189,21 @@ def _main_bound(
                     print("OK: 0 stale evidence paths or claim bindings across all epics.")
                 else:
                     print(f"STALE EVIDENCE: {len(stale_items)} item(s) across repository:")
+                    completed_active_epics: set[str] = set()
                     for item in stale_items:
                         reasons_str = "; ".join(item.get("reasons") or [])
                         print(f"  - {item.get('uid', '?')} ({item.get('title', '')}): {reasons_str}")
+                        chains = item.get("downstream_done_chains") or []
+                        if chains:
+                            chain_disp = "; ".join(" -> ".join(ch) for ch in chains[:3])
+                            print(f"    Downstream done dependency chain: {chain_disp} (re-verify/reopen in reverse topological order)")
+                        if item.get("epic_all_cards_done") and item.get("epic_id"):
+                            completed_active_epics.add(str(item["epic_id"]))
+                    for ep_name_done in sorted(completed_active_epics):
+                        print(
+                            f"  HINT: Epic {ep_name_done} has 100% done cards while still status: active — "
+                            "mark it status: complete (`cns gc --shipped --apply`) instead of reopening historical cards."
+                        )
                 if rerun_report is not None:
                     print(
                         f"STALE RERUN: commands_run={rerun_report['commands_run']} "
@@ -36194,6 +36375,13 @@ def _main_bound(
                     )
                 except Exception as _fo_exc:  # noqa: BLE001
                     raise CnsError(f"Card {args.id} was released, but ingesting --followon failed: {_fo_exc}") from _fo_exc
+            ep_complete_notice_rel: dict[str, Any] | None = None
+            if args.status == "done":
+                try:
+                    _rel_cards_after, _ = load_cards(shared_epic)
+                    ep_complete_notice_rel = _detect_all_cards_done_active_epic(shared_epic, _rel_cards_after)
+                except Exception:  # noqa: BLE001
+                    ep_complete_notice_rel = None
             if getattr(args, "as_json", False):
                 c_obj = parse_card(path)
                 payload_out: dict[str, Any] = {
@@ -36204,6 +36392,8 @@ def _main_bound(
                     "claim_epoch": card_claim_epoch(c_obj),
                     "path": shared_epic.display(path),
                 }
+                if ep_complete_notice_rel is not None:
+                    payload_out["epic_ready_to_complete"] = ep_complete_notice_rel
                 if c_obj.meta.get("blind_review"):
                     payload_out["blind_review"] = True
                 if c_obj.opt("blind_packet_sha256"):
@@ -36216,6 +36406,8 @@ def _main_bound(
                 print(json.dumps(payload_out, indent=2))
                 return 0
             print(f"released {args.id} → {args.status} ({shared_epic.display(path)})")
+            if ep_complete_notice_rel is not None:
+                print(ep_complete_notice_rel["message"])
             if harvested_followons:
                 fo_ids = ", ".join(str(item.get("id") or "") for item in harvested_followons if item.get("id"))
                 print(f"recorded {len(harvested_followons)} follow-on(s): {fo_ids}")

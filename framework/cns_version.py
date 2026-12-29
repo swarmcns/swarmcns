@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-CNS_VERSION = "2.14.1"
+CNS_VERSION = "2.14.2"
 EOS_VERSION = CNS_VERSION
 
 CNS_WHATS_NEW: dict[str, Any] = {
     "version": CNS_VERSION,
-    "headline": "Out-of-Repo Local Git Hook Trust Pins, Top-Level Plugin Admin Tabs & CI/Canary Hardening",
+    "headline": "Human-Readable Exception Triage, Chat Explain-This, Pop-Out Hardening & Skeptic UX Fixes",
     "highlights": [
-        "Out-of-Repo Local Git Hook Approval (cns trust approve-hook / revoke-hook): pin legitimate executable .git/hooks/* files by SHA-256 in 0o600 ~/.cns/trusted/git_hooks.json so verify-repo and plugin extensions stay unblocked while unapproved, tampered (even by 1 byte), or symlinked hooks still fail closed as critical.",
-        "Declarative Top-Level Plugin Admin Tabs: trusted swarmcns.plugins extensions can now register declarative top-level admin tabs in the Dashboard with flexible column, banner, and blocker schemas.",
-        "Upstream Drift Canary & Cross-Platform CI Hardening: fixed openai-codex (npm registry) and acp-spec (SemVer) upstream watch parsing, added graceful partial-error warning mode for weekly canary runs, and hardened CI scale/snapshot timing headroom.",
+        "Human-Readable Operator Exception Triage & Auto-Sweep: plain-English quarantine summaries, completed-epic badges, collapsed raw agent prompts, Discard All Stale, completed-epic flood-quota exclusion, and automatic cns gc --shipped --apply sweep.",
+        "One-Click 'Explain This' in Triage & Board: ask SwarmCNS Chat directly from any quarantined exception or Board message to explain what it is, verify whether it is still relevant, and recommend what to do next.",
+        "Dashboard Pop-Out & Skeptic UX Hardening: embedded Electron/IDE webview tab fallback with Copy Pop-Out URL, post-hydration module/extension pop-out support, actionable human-TTY --override-skeptic guidance, 100%-done active epic completion notices, and done_with_open_dependency reopen deadlock protection.",
     ],
     "release_url": f"https://github.com/swarmcns/swarmcns/releases/tag/v{CNS_VERSION}",
 }

@@ -7811,7 +7811,18 @@ def scan_repo_stale_evidence(
                         "rel_path": _rel_display(card.path, root),
                     })
                 if is_stale:
-                    stale_evidence_out.append({
+                    ep_all_done_info = (
+                        epic_mod._detect_all_cards_done_active_epic(ep, valid_cards)
+                        if hasattr(epic_mod, "_detect_all_cards_done_active_epic")
+                        else None
+                    )
+                    downstream_chains = (
+                        epic_mod._find_done_downstream_dependents(cid, valid_cards)
+                        if str(card.status or "").strip().lower() == "done"
+                        and hasattr(epic_mod, "_find_done_downstream_dependents")
+                        else []
+                    )
+                    stale_rec: dict[str, Any] = {
                         "uid": f"{ep.name}/{cid}",
                         "kind": "card",
                         "epic_id": ep.name,
@@ -7821,7 +7832,12 @@ def scan_repo_stale_evidence(
                         "rel_path": _rel_display(card.path, root),
                         "private": card_priv_scan.get(cid, False),
                         "scope_id": card_scopes_scan.get(cid, cs.SCOPE_PUBLIC),
-                    })
+                    }
+                    if ep_all_done_info is not None:
+                        stale_rec["epic_all_cards_done"] = True
+                    if downstream_chains:
+                        stale_rec["downstream_done_chains"] = downstream_chains
+                    stale_evidence_out.append(stale_rec)
             else:
                 unhashed_raw: list[str] = []
                 is_stale_raw, stale_reasons_raw = _check_card_evidence(
