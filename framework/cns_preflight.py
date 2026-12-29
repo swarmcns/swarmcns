@@ -1480,6 +1480,33 @@ def run_preflight_check(
             if card_rec["scope_id"] in eff_visible:
                 scanned_scopes_set.add(card_rec["scope_id"])
 
+    # Resolve compacted promoted_ledger.jsonl redirects per epic (zero overhead when absent)
+    compacted_redirects: dict[str, str] = {}
+    for eid_l, erec_l in epics_by_id.items():
+        raw_ep_dir = erec_l.get("epic_dir")
+        if not raw_ep_dir:
+            continue
+        ep_path_l = Path(raw_ep_dir)
+        if not ep_path_l.is_dir():
+            continue
+        ledger_exists = any(
+            (ep_path_l / m_seg / "promoted_ledger.jsonl").is_file()
+            for m_seg in ("_cns", "_eos")
+        )
+        if not ledger_exists:
+            continue
+        try:
+            import cns_backlog as _cbl_pf  # noqa: PLC0415
+
+            for lrec in _cbl_pf.load_promoted_ledger(ep_path_l, repo_root=root, viewer=viewer):
+                sid_l = str(lrec.get("source_id") or "").strip()
+                dep_ep_l = str(lrec.get("dest_epic") or "").strip()
+                dep_id_l = str(lrec.get("dest_id") or "").strip()
+                if sid_l and dep_ep_l and dep_id_l:
+                    compacted_redirects[f"{eid_l}/{sid_l}"] = f"{dep_ep_l}/{dep_id_l}"
+        except Exception:  # noqa: BLE001
+            continue
+
     # Resolve depends_on UIDs cleanly after full partition map is built
     for crec in cards_by_uid.values():
         crec["depends_on"] = [
@@ -1585,7 +1612,21 @@ def run_preflight_check(
             )
 
         for dep_uid in crec["depends_on"]:
-            dep_card = cards_by_uid.get(dep_uid)
+            resolved_dep_uid = dep_uid
+            dep_card = cards_by_uid.get(resolved_dep_uid)
+            for _hop in range(5):
+                if dep_card is None and resolved_dep_uid in compacted_redirects:
+                    resolved_dep_uid = compacted_redirects[resolved_dep_uid]
+                    dep_card = cards_by_uid.get(resolved_dep_uid)
+                elif dep_card is not None and dep_card.get("status") == "moved" and dep_card.get("moved_to"):
+                    nxt_mt = str(dep_card["moved_to"]).strip()
+                    if "/" in nxt_mt and not nxt_mt.startswith("private-ref:"):
+                        resolved_dep_uid = nxt_mt
+                        dep_card = cards_by_uid.get(resolved_dep_uid)
+                    else:
+                        break
+                else:
+                    break
             if dep_card is None:
                 hard_blockers.append(
                     {
@@ -1601,7 +1642,7 @@ def run_preflight_check(
                         ),
                     }
                 )
-            elif dep_card["status"] not in _DONE_STATUSES and dep_uid not in target_uid_set:
+            elif dep_card["status"] not in _DONE_STATUSES and resolved_dep_uid not in target_uid_set and dep_uid not in target_uid_set:
                 hard_blockers.append(
                     {
                         "code": "MISSING_PREREQUISITE",

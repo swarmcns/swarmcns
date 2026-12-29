@@ -4243,12 +4243,37 @@ def dep_done(
         if c.status == "moved":
             return (follow or {}).get(dep) == "done"
         return c.status == "done"
-    if "/" not in str(dep or ""):
-        return False
     if follow is not None and dep in follow:
         return follow.get(dep) == "done"
     src_epic = epic if epic is not None else _epic_from_cards(cards, repo_root=repo_root)
     eff_rr = repo_root or (src_epic.repo_root if src_epic is not None else None)
+    if "/" not in str(dep or ""):
+        if src_epic is not None and (src_epic.eos / "promoted_ledger.jsonl").is_file():
+            import cns_backlog as _eos_bl_dd
+
+            lrec = _eos_bl_dd.find_promoted_ledger_record(
+                src_epic,
+                str(dep),
+                repo_root=eff_rr,
+                viewer=viewer,
+                epic_mod=sys.modules[__name__],
+            )
+            if lrec is not None:
+                if lrec.get("has_private_companion") is True and lrec.get("moved_to_token"):
+                    lmt_target = str(lrec["moved_to_token"]).strip()
+                elif lrec.get("dest_epic") and lrec.get("dest_id"):
+                    lmt_target = f"{str(lrec['dest_epic']).strip()}/{str(lrec['dest_id']).strip()}"
+                else:
+                    lmt_target = ""
+                if lmt_target:
+                    return resolve_moved_to(
+                        src_epic,
+                        lmt_target,
+                        str(dep),
+                        viewer=viewer,
+                        repo_root=eff_rr,
+                    ).status == "done"
+        return False
     if eff_rr is None:
         return False
     src_is_priv = _is_private_epic_context(src_epic, eff_rr) if src_epic is not None else False
@@ -4264,6 +4289,33 @@ def dep_done(
     if src_epic is not None and target_epic == src_epic.name:
         local_c = cards.get(target_card)
         if local_c is None:
+            if follow is not None and target_card in follow:
+                return follow.get(target_card) == "done"
+            if (src_epic.eos / "promoted_ledger.jsonl").is_file():
+                import cns_backlog as _eos_bl_dd2
+
+                lrec2 = _eos_bl_dd2.find_promoted_ledger_record(
+                    src_epic,
+                    target_card,
+                    repo_root=eff_rr,
+                    viewer=viewer,
+                    epic_mod=sys.modules[__name__],
+                )
+                if lrec2 is not None:
+                    if lrec2.get("has_private_companion") is True and lrec2.get("moved_to_token"):
+                        lmt2 = str(lrec2["moved_to_token"]).strip()
+                    elif lrec2.get("dest_epic") and lrec2.get("dest_id"):
+                        lmt2 = f"{str(lrec2['dest_epic']).strip()}/{str(lrec2['dest_id']).strip()}"
+                    else:
+                        lmt2 = ""
+                    if lmt2:
+                        return resolve_moved_to(
+                            src_epic,
+                            lmt2,
+                            str(dep),
+                            viewer=viewer,
+                            repo_root=eff_rr,
+                        ).status == "done"
             return False
         if local_c.status == "moved":
             return (follow or {}).get(target_card) == "done"
@@ -5253,12 +5305,12 @@ def ready_cards(
     eff_epic = epic
     eff_follow: dict[str, str | None] | None = follow
     if eff_follow is None:
-        has_moved_dep = any(
+        has_moved_or_external_dep = any(
             c.status == "todo"
-            and any((d in cards and cards[d].status == "moved") for d in c.deps)
+            and any((d not in cards) or cards[d].status == "moved" for d in c.deps)
             for c in cards.values()
         )
-        if has_moved_dep:
+        if has_moved_or_external_dep:
             if eff_epic is None:
                 eff_epic = _epic_from_cards(cards, repo_root=repo_root)
             if eff_epic is not None:
@@ -5673,12 +5725,38 @@ def moved_follow(
     viewer: Any = None,
     repo_root: Path | None = None,
 ) -> dict[str, str | None]:
-    """For each moved card, the status of the card it moved to (None when it cannot be read)."""
-    return {
+    """For each moved (or compacted-ledger) card, the status of the card it moved to (None when unreadable)."""
+    out: dict[str, str | None] = {
         c.id: resolve_moved_to(epic, c.opt("moved_to"), c.id, viewer=viewer, repo_root=repo_root).status
         for c in cards.values()
         if c.status == "moved" and not c.error
     }
+    if (epic.eos / "promoted_ledger.jsonl").is_file():
+        import cns_backlog as _eos_bl_mf
+
+        for rec in _eos_bl_mf.load_promoted_ledger(
+            epic,
+            repo_root=repo_root or epic.repo_root or epic.root,
+            viewer=viewer,
+            epic_mod=sys.modules[__name__],
+        ):
+            rec_cid = str(rec.get("source_id") or "").strip()
+            if not rec_cid or rec_cid in out:
+                continue
+            if rec.get("has_private_companion") is True and rec.get("moved_to_token"):
+                lmt_target = str(rec["moved_to_token"]).strip()
+            elif rec.get("dest_epic") and rec.get("dest_id"):
+                lmt_target = f"{str(rec['dest_epic']).strip()}/{str(rec['dest_id']).strip()}"
+            else:
+                continue
+            out[rec_cid] = resolve_moved_to(
+                epic,
+                lmt_target,
+                rec_cid,
+                viewer=viewer,
+                repo_root=repo_root,
+            ).status
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -17535,7 +17613,34 @@ def build_brief(
     for d in card.deps:
         dc = cards.get(d)
         if dc is None:
-            out.append(f"- {d} — MISSING CARD (run validate)")
+            resolved_line: str | None = None
+            rr_brief = epic.repo_root or find_repo_root(epic.root) or epic.root
+            if "/" not in d and (epic.eos / "promoted_ledger.jsonl").is_file():
+                import cns_backlog as _eos_bl_br
+
+                lrec_br = _eos_bl_br.find_promoted_ledger_record(
+                    epic,
+                    d,
+                    repo_root=rr_brief,
+                    epic_mod=sys.modules[__name__],
+                )
+                if lrec_br is not None:
+                    if lrec_br.get("has_private_companion") is True and lrec_br.get("moved_to_token"):
+                        mt_br = str(lrec_br["moved_to_token"]).strip()
+                    elif lrec_br.get("dest_epic") and lrec_br.get("dest_id"):
+                        mt_br = f"{str(lrec_br['dest_epic']).strip()}/{str(lrec_br['dest_id']).strip()}"
+                    else:
+                        mt_br = ""
+                    eff_br = resolve_moved_to(epic, mt_br, d, repo_root=rr_brief).status if mt_br else None
+                    ltitle = str(lrec_br.get("title") or d)
+                    flag_br = "" if eff_br == "done" else " — NOT DONE: confirm with the orchestrator before relying on it"
+                    resolved_line = f"- {d} — {ltitle} (compacted; moved to {mt_br}; there: {eff_br or 'unreadable'}){flag_br}"
+            elif "/" in d:
+                qmt_br = _resolve_cross_epic_dep(epic, d, repo_root=rr_brief)
+                if qmt_br.status is not None:
+                    flag_q = "" if qmt_br.status == "done" else " — NOT DONE: confirm with the orchestrator before relying on it"
+                    resolved_line = f"- {d} — cross-epic dependency ({qmt_br.status}){flag_q}"
+            out.append(resolved_line if resolved_line is not None else f"- {d} — MISSING CARD (run validate)")
         else:
             dep_title = dc.title
             if multi_user:

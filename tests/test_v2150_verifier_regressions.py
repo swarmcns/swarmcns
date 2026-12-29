@@ -107,8 +107,30 @@ def test_p0_02_compact_promote_same_epic_cross_epic_deps_and_wake_on_card_done(t
     rep_wch = epic_mod.validate(watcher)
     assert rep_wch.errors == [], rep_wch.errors
 
-    # Complete destination card and verify wake_on.card_done wakes via compacted ledger!
+    # Before dst/S1-01 is done, src/S1-02 and watcher/S1-01 MUST NOT be ready
+    assert [c.id for c in epic_mod.ready_cards(epic_mod.load_cards(src)[0], epic=src, repo_root=tmp_path)] == []
+    assert [c.id for c in epic_mod.ready_cards(epic_mod.load_cards(watcher)[0], epic=watcher, repo_root=tmp_path)] == []
+
+    # Complete destination card and verify ready_cards, brief_card, preflight, and wake_on.card_done all resolve via compacted ledger!
     epic_mod._set_status_unlocked(dst, res["dest_card_id"], "done", "Finished target card")
+    src_ready = [c.id for c in epic_mod.ready_cards(epic_mod.load_cards(src)[0], epic=src, repo_root=tmp_path)]
+    wch_ready = [c.id for c in epic_mod.ready_cards(epic_mod.load_cards(watcher)[0], epic=watcher, repo_root=tmp_path)]
+    assert "S1-02" in src_ready
+    assert "S1-01" in wch_ready
+    brief_txt = epic_mod.build_brief(src, "S1-02", no_recall=True, no_repo_map=True)
+    assert "MISSING CARD" not in brief_txt
+    assert "compacted; moved to EPIC_002_DST/" in brief_txt
+
+    import cns_preflight  # noqa: PLC0415
+
+    pf_res = cns_preflight.run_preflight_check(
+        tmp_path,
+        epics=["EPIC_001_SRC", "EPIC_003_WCH"],
+        cards=["EPIC_001_SRC/S1-02", "EPIC_003_WCH/S1-01"],
+    )
+    missing_blockers = [b for b in pf_res.get("hard_blockers", []) if b.get("code") == "MISSING_PREREQUISITE"]
+    assert missing_blockers == [], missing_blockers
+
     scan = cns_triggers.scan_repo_wake_triggers(tmp_path)
     ready_ids = {item["card_id"] for item in scan.get("woken_candidates", [])}
     assert "S1-02" in ready_ids
@@ -294,9 +316,21 @@ def test_p1_04_validate_window_budgets_and_gc_viewer_clamping(tmp_path: Path) ->
     rep_cfg = epic_mod.validate(good_ep)
     assert any("window_budgets" in e for e in rep_cfg.errors), rep_cfg.errors
 
-    # ViewerContext.public_only() clamps include_private in cns_gc
+    # ViewerContext.public_only() clamps include_private in cns_gc (default include_private=True)
     priv_streams = cns_gc._load_configured_stream_entries(tmp_path, include_private=False)
     assert all(not e.get("private") for e in priv_streams)
+    priv_local_ep = _init_minimal_epic(tmp_path, "EPIC_099_PRIVLOC")
+    _write_card(priv_local_ep, "S1-01", status="done")
+    _write_card(good_ep, "S1-01", status="done", extra_fm="tags: [crm]\n")
+    (tmp_path / "cns" / "cns_local_streams.yaml").write_text(
+        "streams:\n  - id: local_priv\n    path: specs/EPIC_099_PRIVLOC\n    visibility: local_private\n",
+        encoding="utf-8",
+    )
+    pub_scan = cns_gc.scan_shipped_drift(tmp_path, viewer=cns_storage.ViewerContext.public_only())
+    scanned_ep_ids = {e.get("epic_id") for e in pub_scan.get("unclosed_epics", [])}
+    assert "EPIC_099_PRIVLOC" not in scanned_ep_ids
+    scanned_card_ids = {c.get("card_id") for c in pub_scan.get("unclosed_cards", [])}
+    assert "S1-01" not in scanned_card_ids
 
 
 def test_p2_01_chat_assistant_advertises_extension_api_v13() -> None:

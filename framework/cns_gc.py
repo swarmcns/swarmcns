@@ -433,11 +433,11 @@ def _collect_repo_epics_and_cards(
     cs = _storage_spi()
     eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(not include_private)
-    eff_include_private = bool(include_private) and bool(eff_viewer.can_see("local_private"))
+    include_private = bool(include_private) and bool(eff_viewer.can_see("local_private"))
     epics: list[dict[str, Any]] = []
     by_id: dict[str, dict[str, Any]] = {}
     policy = cns_privacy.load_privacy_policy(root)
-    configured_streams = _load_configured_stream_entries(root, include_private=eff_include_private)
+    configured_streams = _load_configured_stream_entries(root, include_private=include_private)
 
     if not eff_store.capabilities().posix_path_backed:
         entries = eff_store.list_refs("", viewer=eff_viewer, recursive=True)
@@ -1058,6 +1058,7 @@ def run_shipped_gc(
     root = Path(repo_root).expanduser().resolve()
     eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(not include_private)
+    include_private = bool(include_private) and bool(eff_viewer.can_see("local_private"))
     is_non_posix = not eff_store.capabilities().posix_path_backed
     scan = scan_shipped_drift(
         root,
