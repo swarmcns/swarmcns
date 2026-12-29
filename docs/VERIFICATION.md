@@ -77,6 +77,16 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.14.3 verification (Board Explain-This Click Hotfix & Built-In $0 Explanation Polish)
+
+Verified 2026-12-28 on macOS (`Python 3.9–3.13`, `Node.js v24.12.0`):
+
+- **Live Real-Browser QA:** Verified clicking **💬 Explain This** on both the Main Board feed (`MSG-20261229-015033-47d7dd`) and **Direct to You** (`MSG-20261228-122746-d730d7`) on a live writable `site serve` Dashboard (`http://127.0.0.1:18768/#board`): SwarmCNS Assistant drawer opened immediately, sent `POST /api/chat` (`200 OK`), rendered grounded explanations, `0` console errors, `0` failed HTTP requests.
+- **Automated Tests & Invariants:** `node --check framework/site_assets/app.js`, `tests/test_v2142_triage_popout_and_skeptic_ux.py`, `tests/test_cns_assistant.py`, `tests/test_readme_and_quickstart.py`, `tests/test_v290_surfaces.py`, `tests/test_dashboard_v232_ui.py`, `scripts/check_cns_invariants.py`, `scripts/export_cns_tables_to_lean.py --check`, and `epic.py check-rules|check-privacy|validate --strict`: **ALL PASS**.
+- **Untested limits:** Real-network GitHub Actions CI matrix, PyPI OIDC publish, Official MCP Registry publish, Discussion `#8` update, Atom feed broadcast (`updates.swarmcns.ai/feed.atom`), and `swarmcns/herdr-swarmcns` mirror sync execute during Gate 6.
+
+---
+
 ## v2.14.2 verification (Human-Readable Exception Triage, Chat Explain-This, Pop-Out Hardening & Skeptic UX Fixes)
 
 Verified 2026-12-28 on macOS (`Python 3.9–3.13`, `Node.js v24.12.0`):

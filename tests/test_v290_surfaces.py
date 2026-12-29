@@ -279,7 +279,7 @@ def test_v290_dashboard_worktrees_races_endpoint_and_viewer_cache(tmp_path: Path
 
 
 def test_v290_version_manifests_and_handbook_50_parity() -> None:
-    assert CNS_VERSION == "2.14.2"
+    assert CNS_VERSION == "2.14.3"
 
     json_manifests = [
         "server.json",

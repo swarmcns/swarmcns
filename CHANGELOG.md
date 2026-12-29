@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.14.3 — 2026-12-28
+
+### Fixed
+- **Board `💬 Explain This` Click Handler (`framework/site_assets/app.js`):**
+  - Replaced the local `renderBoard()` click binding (which referenced an out-of-scope `allMsgs` identifier and failed silently on click) with global `document` delegation for `[data-explain-board-msg]`, resolving message context across active board messages, Direct-to-You attention items, archived board chunks, and search results with a DOM body-text fallback.
+- **Built-In `$0` Explain-This Clarity (`framework/cns_control.py`):**
+  - Added dedicated `$0` explanations for `untrusted_intake_notice` drops (inspecting live card status such as `done` vs pending triage) and `ambient_conflict_resolved` notices, fixed `a`/`an` grammar, and suppressed noisy `"From archived chat phases:"` footers on Explain-This replies.
+
 ## 2.14.2 — 2026-12-28
 
 ### Added
