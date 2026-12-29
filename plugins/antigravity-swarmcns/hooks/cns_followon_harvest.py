@@ -455,39 +455,34 @@ def _is_already_filed_bullet(raw: str) -> bool:
 def _collect_open_card_ids(repo_root: Path) -> set[str]:
     open_ids: set[str] = set()
     work_dirs: list[tuple[str, Path]] = []
+    skip_names = {".git", "node_modules", "__pycache__", ".venv", "venv", "archive", "trash", "generated"}
     for meta_name in ("_cns", "_eos"):
         root_work = repo_root / meta_name / "work"
         if root_work.is_dir() and not root_work.is_symlink():
             work_dirs.append((repo_root.name.upper(), root_work))
-    specs_dir = repo_root / "specs"
-    if specs_dir.is_dir() and not specs_dir.is_symlink():
+
+    def _walk_for_epics(base: Path, depth: int) -> None:
+        if depth > 5 or base.is_symlink() or not base.is_dir():
+            return
+        for meta_name in ("_cns", "_eos"):
+            wdir = base / meta_name / "work"
+            if wdir.is_dir() and not wdir.is_symlink():
+                work_dirs.append((base.name.upper(), wdir))
+                return
         try:
-            top_entries = sorted(specs_dir.iterdir())
+            entries = sorted(base.iterdir())
         except OSError:
-            top_entries = []
-        for child in top_entries:
-            if child.is_symlink() or not child.is_dir():
+            return
+        for child in entries:
+            if child.name in skip_names or child.is_symlink() or not child.is_dir():
                 continue
-            found_direct = False
-            for meta_name in ("_cns", "_eos"):
-                wdir = child / meta_name / "work"
-                if wdir.is_dir() and not wdir.is_symlink():
-                    work_dirs.append((child.name.upper(), wdir))
-                    found_direct = True
-                    break
-            if not found_direct:
-                try:
-                    sub_entries = sorted(child.iterdir())
-                except OSError:
-                    sub_entries = []
-                for sub in sub_entries:
-                    if sub.is_symlink() or not sub.is_dir():
-                        continue
-                    for meta_name in ("_cns", "_eos"):
-                        wdir = sub / meta_name / "work"
-                        if wdir.is_dir() and not wdir.is_symlink():
-                            work_dirs.append((sub.name.upper(), wdir))
-                            break
+            _walk_for_epics(child, depth + 1)
+
+    for root_rel in ("specs", "internal/private", ".cns-local", ".eos-local"):
+        base_dir = repo_root / root_rel
+        if base_dir.is_dir() and not base_dir.is_symlink():
+            _walk_for_epics(base_dir, 0)
+
     for epic_upper, wdir in work_dirs:
         try:
             card_files = sorted(wdir.iterdir())
@@ -517,9 +512,10 @@ def _title_references_open_card(title: str, open_card_ids: set[str]) -> bool:
     for m in _CARD_ID_MENTION_RE.finditer(title):
         ep_prefix = (m.group(1) or "").upper()
         cid = m.group(2).upper()
-        if ep_prefix and f"{ep_prefix}/{cid}" in open_card_ids:
-            return True
-        if cid in open_card_ids:
+        if ep_prefix:
+            if f"{ep_prefix}/{cid}" in open_card_ids:
+                return True
+        elif cid in open_card_ids:
             return True
     return False
 

@@ -602,3 +602,132 @@ def test_followon_harvester_skips_open_card_summaries_and_other_repo_notes(tmp_p
     assert proc.returncode == 0
     harvested = cns_followon.list_followons(hook_repo)
     assert [it["title"] for it in harvested] == ["Add retry backoff metric for bulk imports"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Verifier Delta Regressions (P1-OPS-01, P1-OPS-02, P1-OPS-03, P2-OPS-01)
+# ---------------------------------------------------------------------------
+
+
+def test_http_mcp_adjudicate_conflict_apply_false_stays_fail_closed_and_followons_work(tmp_path: Path) -> None:
+    repo = _init_private_team_repo(tmp_path, multi_user=False)
+    srv = _make_http_server(repo, profile="cos", allowed_scopes=("public", "repo_private"))
+
+    # P1-OPS-01: cns_adjudicate_conflict(apply=False) is a read preview and MUST fail closed on HTTP
+    with pytest.raises(cns_privacy.PrivacyPolicyError):
+        cns_mcp._tool_adjudicate_conflict(
+            srv,
+            {"epic": "EPIC_001_PRV", "card_a": "S1-01", "card_b": "S1-01", "apply": False},
+        )
+
+    # P1-OPS-02: cns_followon_add and cns_followon_resolve work on repo_private over HTTP MCP
+    add_res = cns_mcp._tool_followon_add(
+        srv,
+        {
+            "kind": "explicit",
+            "title": "Team private follow-on over HTTP",
+            "visibility": "repo_private",
+        },
+    )
+    assert add_res["ok"] is True
+    fid = add_res["followon"]["id"]
+
+    res_res = cns_mcp._tool_followon_resolve(
+        srv,
+        {
+            "followon_id": fid,
+            "action": "done",
+            "resolution": "Resolved over HTTP MCP",
+        },
+    )
+    assert res_res["ok"] is True
+
+    # P1-OPS-02: single-epic repo_private auto-resolution works across claim AND release without epic arg
+    single_repo = tmp_path / "single_prv_repo"
+    single_repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(single_repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(single_repo), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(single_repo), "config", "user.name", "Test User"], check=True, capture_output=True)
+    (single_repo / ".gitignore").write_text(".cns-board/\n.cns-local/\n", encoding="utf-8")
+    (single_repo / "cns").mkdir(exist_ok=True)
+    (single_repo / "cns" / "cns_repo_config.yaml").write_text(
+        "schema_version: 1\n"
+        "privacy:\n"
+        "  repo_posture: private_team\n"
+        "streams:\n"
+        "  - id: notes\n"
+        "    path: specs/EPIC_001_PRV\n"
+        "    visibility: repo_private\n"
+        "    private: false\n",
+        encoding="utf-8",
+    )
+    ep_dir = single_repo / "specs" / "EPIC_001_PRV"
+    epic_mod.init_epic(ep_dir, "EPIC_001_PRV", "Single Private Stream", light=False)
+    ep = epic_mod.load_epic(ep_dir, repo_root=single_repo)
+    epic_mod.new_card(
+        ep, "S1-01", "Single card", "S1", None, None, None, None, [], [], [], [], "Scope.", acceptance=["- [x] Ok"]
+    )
+    (single_repo / ".cns-board").mkdir(exist_ok=True)
+    (single_repo / ".cns-board" / "messages.jsonl").write_text("", encoding="utf-8")
+    srv_full = _make_http_server(single_repo, profile="full", allowed_scopes=("public", "repo_private"))
+    cl = cns_mcp._tool_claim(srv_full, {"card_id": "S1-01"})
+    assert cl["ok"] is True
+    rl = cns_mcp._tool_release(srv_full, {"card_id": "S1-01", "status": "todo", "note": "Releasing without epic arg"})
+    assert rl["ok"] is True
+
+
+def test_followon_harvester_preserves_closed_epic_card_refs_and_nested_parity(tmp_path: Path) -> None:
+    repo = _init_private_team_repo(tmp_path)
+    # Create a nested 3-level active epic (specs/INCOMPLETE/IN-PROCESS/EPIC_003_NST) with open S3-01
+    nst_dir = repo / "specs" / "INCOMPLETE" / "IN-PROCESS" / "EPIC_003_NST"
+    epic_mod.init_epic(nst_dir, "EPIC_003_NST", "Nested Active Epic", light=False)
+    nst_ep = epic_mod.load_epic(nst_dir, repo_root=repo)
+    epic_mod.new_card(
+        nst_ep, "S3-01", "Nested open card", "S3", None, None, None, None, [], [], [], [], "Open.", status="todo", acceptance=["- [ ] Ok"]
+    )
+    # Create a closed epic EPIC_004_DON with DONE S1-01 (note EPIC_001_PRV also has an OPEN S1-01!)
+    don_dir = repo / "specs" / "EPIC_004_DON"
+    epic_mod.init_epic(don_dir, "EPIC_004_DON", "Done Epic", light=False)
+    don_ep = epic_mod.load_epic(don_dir, repo_root=repo)
+    epic_mod.new_card(
+        don_ep, "S1-01", "Done card", "S1", None, None, None, None, [], [], [], [], "Done.", status="done", acceptance=["- [x] Ok"]
+    )
+
+    msg = (
+        "## Follow-on tasks\n"
+        "- Continue nested work on S3-01\n"
+        "- Add benchmark after EPIC_004_DON/S1-01\n"
+    )
+    # Core harvester skips nested open S3-01, keeps explicit closed EPIC_004_DON/S1-01
+    res = cns_followon.harvest_followons_from_text(repo, msg, source_session="s-nested", source_agent="w1")
+    assert [it["title"] for it in res["items"]] == ["Add benchmark after EPIC_004_DON/S1-01"]
+
+    # Pure-stdlib Stop hook matches exact same nested + explicit closed-epic behavior
+    hook_res = subprocess.run(
+        [sys.executable, str(HARVEST_HOOK)],
+        input=json.dumps({"cwd": str(repo), "conversationId": "s-nested-hook", "last_assistant_message": msg}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert hook_res.returncode == 0
+    all_titles = [it["title"] for it in cns_followon.list_followons(repo)]
+    assert all_titles == ["Add benchmark after EPIC_004_DON/S1-01"]
+
+
+def test_migrate_launchd_validates_mcp_rate_limit_before_mutation(tmp_path: Path) -> None:
+    repo = _init_private_team_repo(tmp_path)
+    la_dir = tmp_path / "LaunchAgents"
+    la_dir.mkdir()
+    legacy = la_dir / "dev.epicos.mcp_http.plist"
+    legacy.write_text("<plist><dict><key>Label</key><string>dev.epicos.mcp_http</string></dict></plist>", encoding="utf-8")
+
+    # dry_run=True MUST reject invalid mcp_rate_limit
+    with pytest.raises(cns_service.ServiceValidationError):
+        cns_service.migrate_launchd_services(repo, launch_agents_dir=la_dir, dry_run=True, mcp_rate_limit=0)
+
+    # dry_run=False MUST reject BEFORE unlinking legacy plist
+    with pytest.raises(cns_service.ServiceValidationError):
+        cns_service.migrate_launchd_services(repo, launch_agents_dir=la_dir, dry_run=False, activate=False, mcp_rate_limit=0)
+    assert legacy.is_file()
+

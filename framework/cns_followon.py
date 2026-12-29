@@ -1542,7 +1542,7 @@ def _collect_open_card_ids(repo_root: Path) -> set[str]:
         provider = _cs.StoreRegistry.for_repo(repo_root).get_provider()
         viewer = _cs.ViewerContext.from_exclude_private(False)
         refs = []
-        for pfx in ("specs", "_cns/work", "_eos/work"):
+        for pfx in ("specs", "internal/private", ".cns-local", ".eos-local", "_cns/work", "_eos/work"):
             try:
                 refs.extend(provider.list_refs(pfx, viewer=viewer, recursive=True))
             except Exception:  # noqa: BLE001
@@ -1580,9 +1580,10 @@ def _title_references_open_card(title: str, open_card_ids: set[str]) -> bool:
     for m in _CARD_ID_MENTION_RE.finditer(title):
         ep_prefix = (m.group(1) or "").upper()
         cid = m.group(2).upper()
-        if ep_prefix and f"{ep_prefix}/{cid}" in open_card_ids:
-            return True
-        if cid in open_card_ids:
+        if ep_prefix:
+            if f"{ep_prefix}/{cid}" in open_card_ids:
+                return True
+        elif cid in open_card_ids:
             return True
     return False
 

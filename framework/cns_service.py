@@ -1530,6 +1530,7 @@ def migrate_launchd_services(
     Idempotent: if no legacy ``dev.epicos.*.plist`` agents remain, performs zero mutations.
     """
     root = _resolve_repo_root(repo_root)
+    clean_mcp_rate_limit = _validate_mcp_rate_limit(mcp_rate_limit, label="mcp_rate_limit")
     if launch_agents_dir is not None:
         raw_la = Path(launch_agents_dir).expanduser()
     else:
@@ -1617,7 +1618,7 @@ def migrate_launchd_services(
                 port=port,
                 mcp_port=mcp_port,
                 mcp_profile=mcp_profile,
-                mcp_rate_limit=mcp_rate_limit,
+                mcp_rate_limit=clean_mcp_rate_limit,
                 interval_seconds=interval_seconds,
                 watcher_loop=watcher_loop,
                 python_executable=python_executable,
