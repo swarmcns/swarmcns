@@ -116,6 +116,7 @@ WAKE_ON_ALLOWED_KEYS: frozenset[str] = frozenset({
     "card_done",
     "git_tag",
     "sentinel_ready",
+    "external_event",
 })
 
 WAKE_ON_CONDITION_KEYS: frozenset[str] = frozenset({
@@ -124,6 +125,7 @@ WAKE_ON_CONDITION_KEYS: frozenset[str] = frozenset({
     "card_done",
     "git_tag",
     "sentinel_ready",
+    "external_event",
 })
 
 WAKE_ON_MODES: frozenset[str] = frozenset({"any", "all"})
@@ -137,6 +139,23 @@ WAKE_ON_GATE_DECISIONS: tuple[str, ...] = (
     "allow_human_wake",
 )
 
+EXTERNAL_EVENT_WAKE_GATE_DECISIONS: tuple[str, ...] = (
+    "deny_invalid_schema",
+    "noop_not_waiting",
+    "waiting_unmet",
+    "surface_wake_external_event",
+    "surface_wake_snooze_expired",
+    "allow_human_wake",
+)
+
+EXTERNAL_EVENT_WAITING_STATUSES: frozenset[str] = frozenset({"todo", "blocked", "deferred"})
+EXTERNAL_EVENTS_REL_PATH = ".cns-board/external_events.json"
+EXTERNAL_EVENTS_LOCK_REL_PATH = ".cns-board/external_events.lock"
+EXTERNAL_EVENTS_SCHEMA_VERSION = 1
+MAX_EXTERNAL_EVENT_TOKEN_LEN = 128
+MAX_EXTERNAL_EVENT_TOKENS = 64
+MAX_EXTERNAL_EVENT_RECORDS = 1024
+
 CLOSED_CARD_STATUSES: frozenset[str] = frozenset({"done", "dropped", "moved"})
 ACTIVE_UNHELD_WARN_STATUSES: frozenset[str] = frozenset({"todo", "in_progress", "blocked"})
 
@@ -144,7 +163,15 @@ _ISO_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 _EPIC_COMPLETE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _CARD_DONE_RE = re.compile(r"\A(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}/)?[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _GIT_TAG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
+_EXTERNAL_EVENT_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,127}\Z")
+_EXTERNAL_EVENT_SOURCE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}\Z")
 _EPIC_ID_PREFIX_RE = re.compile(r"^(EPIC_\d+_[A-Z0-9]{3})")
+_INPROC_EXTERNAL_EVENT_LOCKS_GUARD = threading.Lock()
+_INPROC_EXTERNAL_EVENT_LOCKS: dict[str, threading.Lock] = {}
+
+
+class ExternalEventStateError(RuntimeError):
+    """Raised when ``.cns-board/external_events.json`` is symlinked, unsafe, or corrupt."""
 
 
 def _local_today() -> date:
@@ -214,6 +241,69 @@ def _is_valid_sentinel_slug(val: Any) -> bool:
     return cleaned == val
 
 
+def _is_valid_external_event_token(val: Any) -> bool:
+    """Validate a single domain-neutral ``external_event`` token."""
+    if not isinstance(val, str) or not val:
+        return False
+    if len(val) > MAX_EXTERNAL_EVENT_TOKEN_LEN:
+        return False
+    if _has_ws_or_control(val):
+        return False
+    if ".." in val or "//" in val or "\\" in val:
+        return False
+    return _EXTERNAL_EVENT_TOKEN_RE.fullmatch(val) is not None
+
+
+def _parse_external_event_spec(val: Any) -> tuple[tuple[str, ...], list[str]]:
+    """Parse ``wake_on.external_event`` (single token string or non-empty list)."""
+    if isinstance(val, str):
+        if not _is_valid_external_event_token(val):
+            return (), [f"wake_on.external_event has invalid event token {val!r}"]
+        return (val,), []
+    if isinstance(val, (list, tuple)):
+        if not val:
+            return (), ["wake_on.external_event list must not be empty"]
+        if len(val) > MAX_EXTERNAL_EVENT_TOKENS:
+            return (), [
+                f"wake_on.external_event exceeds max {MAX_EXTERNAL_EVENT_TOKENS} tokens (got {len(val)})"
+            ]
+        deduped: list[str] = []
+        seen: set[str] = set()
+        errors: list[str] = []
+        for idx, item in enumerate(val):
+            if not _is_valid_external_event_token(item):
+                errors.append(
+                    f"wake_on.external_event[{idx}] has invalid event token {item!r}"
+                )
+                continue
+            if item not in seen:
+                seen.add(item)
+                deduped.append(item)
+        if errors:
+            return (), errors
+        return tuple(deduped), []
+    return (), [
+        f"wake_on.external_event must be a token string or list of tokens, got {type(val).__name__}"
+    ]
+
+
+def _normalize_received_external_events(received: Any) -> set[str]:
+    """Normalize caller-supplied ``received_events`` into a safe token set."""
+    if received is None:
+        return set()
+    if isinstance(received, str):
+        return {received} if _is_valid_external_event_token(received) else set()
+    if isinstance(received, dict):
+        return {k for k in received.keys() if _is_valid_external_event_token(k)}
+    if isinstance(received, Iterable):
+        out: set[str] = set()
+        for item in received:
+            if _is_valid_external_event_token(item):
+                out.add(item)
+        return out
+    return set()
+
+
 def validate_wake_on_schema(
     wake_on: Any,
     *,
@@ -271,10 +361,14 @@ def validate_wake_on_schema(
             f"wake_on.sentinel_ready has invalid sentinel slug {wake_on['sentinel_ready']!r}"
         )
 
+    if "external_event" in wake_on:
+        _ext_tokens, ext_errs = _parse_external_event_spec(wake_on["external_event"])
+        errors.extend(ext_errs)
+
     if not any(k in wake_on for k in WAKE_ON_CONDITION_KEYS):
         errors.append(
             "wake_on must specify at least one condition key "
-            "(date, epic_complete, card_done, git_tag, sentinel_ready)"
+            "(date, epic_complete, card_done, git_tag, sentinel_ready, external_event)"
         )
 
     if card_status is not None:
@@ -284,9 +378,10 @@ def validate_wake_on_schema(
                 f"wake_on is not allowed on closed card with status {clean_status!r}"
             )
         elif clean_status in ACTIVE_UNHELD_WARN_STATUSES and not bool(hold):
-            warnings.append(
-                f"wake_on on {clean_status!r} card without hold: true has no effect until deferred or held"
-            )
+            if not ("external_event" in wake_on and clean_status in EXTERNAL_EVENT_WAITING_STATUSES):
+                warnings.append(
+                    f"wake_on on {clean_status!r} card without hold: true has no effect until deferred or held"
+                )
 
     return errors, warnings
 
@@ -313,6 +408,11 @@ def normalize_wake_on_for_hash(wake_on: Any) -> dict[str, Any] | None:
             filtered[k] = v.isoformat()
         elif isinstance(v, date):
             filtered[k] = v.isoformat()
+        elif k == "external_event" and isinstance(v, (list, tuple)):
+            if all(isinstance(item, str) for item in v):
+                filtered[k] = sorted(set(v))
+            else:
+                filtered[k] = list(v)
         else:
             filtered[k] = v
 
@@ -345,6 +445,296 @@ def evaluate_wake_on_gate(
     if bool(human_confirmed):
         return "allow_human_wake"
     return "surface_ready_to_wake"
+
+
+def evaluate_external_event_wake_gate(
+    schema_valid: bool,
+    card_is_waiting: bool,
+    external_event_matched: bool,
+    snooze_expired: bool,
+    mode_satisfied: bool,
+    human_confirmed: bool,
+) -> str:
+    """Pure finite wake gate for ``wake_on.external_event`` (Lean 4 decidable).
+
+    Deterministic 64-state truth table proving:
+      1. Invalid schema ALWAYS fails closed (``deny_invalid_schema``).
+      2. Non-waiting / closed cards NEVER wake (``noop_not_waiting``).
+      3. Valid waiting cards honor explicit human wake override (``allow_human_wake``).
+      4. Matching ``external_event`` with satisfied mode wakes (``surface_wake_external_event``).
+      5. Expired ``snoozed_until`` wakes valid waiting cards (``surface_wake_snooze_expired``).
+      6. Otherwise remains waiting (``waiting_unmet``).
+    """
+    if not bool(schema_valid):
+        return "deny_invalid_schema"
+    if not bool(card_is_waiting):
+        return "noop_not_waiting"
+    if bool(human_confirmed):
+        return "allow_human_wake"
+    if bool(external_event_matched) and bool(mode_satisfied):
+        return "surface_wake_external_event"
+    if bool(snooze_expired):
+        return "surface_wake_snooze_expired"
+    return "waiting_unmet"
+
+
+def _inproc_external_event_lock_for(key: str) -> threading.Lock:
+    with _INPROC_EXTERNAL_EVENT_LOCKS_GUARD:
+        lock = _INPROC_EXTERNAL_EVENT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _INPROC_EXTERNAL_EVENT_LOCKS[key] = lock
+        return lock
+
+
+def _resolve_external_events_location(
+    repo_root: Path,
+    *,
+    store: Any = None,
+) -> tuple[bool, Any, Any, Path]:
+    """Return ``(is_posix, store_provider, target_ref_or_path, lock_root)``.
+
+    Uses ``cns_sentinel.cns_board.board_dir(repo_root)`` on POSIX stores so
+    linked git worktrees share the primary checkout's ``.cns-board/``.
+    """
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(repo_root).get_provider()
+    is_posix = _is_posix_store(eff_store, repo_root)
+    if not is_posix:
+        return False, eff_store, EXTERNAL_EVENTS_REL_PATH, repo_root
+    bdir = cns_sentinel.cns_board.board_dir(repo_root)
+    if bdir.is_symlink():
+        raise ExternalEventStateError(f"Refusing symlinked board directory: {bdir}")
+    cand = bdir / "external_events.json"
+    if cand.is_symlink():
+        raise ExternalEventStateError(f"Refusing symlinked external_events store: {cand}")
+    if bdir.exists():
+        if not bdir.is_dir():
+            raise ExternalEventStateError(f"Board directory path is not a directory: {bdir}")
+        bdir_res = bdir.resolve()
+        if not cand.resolve().is_relative_to(bdir_res):
+            raise ExternalEventStateError(f"external_events path escapes board directory: {cand}")
+    return True, eff_store, cand, bdir.parent
+
+
+def _default_external_events_state() -> dict[str, Any]:
+    return {
+        "schema_version": EXTERNAL_EVENTS_SCHEMA_VERSION,
+        "updated_at_utc": None,
+        "events": {},
+    }
+
+
+def _load_external_events_state(
+    repo_root: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> tuple[dict[str, Any], bool]:
+    """Load persisted external event ledger. Returns ``(state_dict, locked_out)``."""
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_posix, eff_store, target, store_root = _resolve_external_events_location(repo_root, store=store)
+    if is_posix:
+        target_path = Path(target)
+        if not target_path.exists():
+            return _default_external_events_state(), False
+        if not target_path.is_file():
+            raise ExternalEventStateError(f"external_events path is not a regular file: {target_path}")
+        if os.name != "nt":
+            try:
+                st_mode = stat.S_IMODE(target_path.stat().st_mode)
+            except OSError as exc:
+                raise ExternalEventStateError(f"Failed to stat {target_path}: {exc}") from exc
+            if st_mode & 0o077:
+                raise ExternalEventStateError(
+                    f"Unsafe permissions 0o{st_mode:03o} on {target_path}; expected 0o600"
+                )
+        provider, ref = _resolve_store_and_ref(
+            target_path,
+            store=store if store is not None else None,
+            repo_root=store_root,
+            for_write=False,
+        )
+    else:
+        provider, ref = _resolve_store_and_ref(
+            str(target),
+            store=eff_store,
+            repo_root=store_root,
+            for_write=False,
+        )
+
+    try:
+        read_res = provider.read(ref, viewer=eff_viewer)
+        readable = cs.unwrap_readable(read_res)
+    except cs.ArtifactNotFoundError:
+        return _default_external_events_state(), False
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        return _default_external_events_state(), True
+    except OSError as exc:
+        raise ExternalEventStateError(f"Failed to read external events store {target}: {exc}") from exc
+
+    raw_text = readable.as_text()
+    if not raw_text.strip():
+        raise ExternalEventStateError(f"Corrupt empty external events store: {target}")
+    try:
+        loaded = json.loads(raw_text)
+    except ValueError as exc:
+        raise ExternalEventStateError(f"Corrupt JSON in external events store {target}: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise ExternalEventStateError(
+            f"external events store {target} must be a JSON object, got {type(loaded).__name__}"
+        )
+    raw_events = loaded.get("events")
+    if raw_events is None:
+        events: dict[str, dict[str, Any]] = {}
+    elif isinstance(raw_events, dict):
+        events = {
+            str(k): dict(v)
+            for k, v in raw_events.items()
+            if _is_valid_external_event_token(k) and isinstance(v, dict)
+        }
+    else:
+        raise ExternalEventStateError(
+            f"external events 'events' field in {target} must be a JSON object"
+        )
+    return {
+        "schema_version": EXTERNAL_EVENTS_SCHEMA_VERSION,
+        "updated_at_utc": loaded.get("updated_at_utc"),
+        "events": events,
+    }, False
+
+
+def load_external_events(
+    repo_root: Path | str,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> dict[str, dict[str, Any]]:
+    """Load recorded external event tokens from ``.cns-board/external_events.json``.
+
+    Zero overhead when absent (returns ``{}`` without creating directories).
+    Fails closed (returns ``{}``) when the caller's ``ViewerContext`` lacks
+    access, and raises ``ExternalEventStateError`` on symlinked or corrupt files.
+    """
+    resolved_root = Path(repo_root).expanduser().resolve()
+    state, _locked = _load_external_events_state(resolved_root, store=store, viewer=viewer)
+    return dict(state.get("events") or {})
+
+
+def record_external_event(
+    repo_root: Path | str,
+    token: str,
+    *,
+    source: str = "local",
+    metadata: dict[str, Any] | None = None,
+    recorded_at_utc: datetime | str | int | float | None = None,
+    store: Any = None,
+    leases: Any = None,
+) -> dict[str, Any]:
+    """Atomically record a validated external event token in ``.cns-board/external_events.json``.
+
+    Idempotent by token: re-recording an already stored token preserves its
+    original timestamp and returns ``duplicate=True``.
+    """
+    if not _is_valid_external_event_token(token):
+        raise ValueError(f"Invalid external_event token: {token!r}")
+    if not isinstance(source, str) or not _EXTERNAL_EVENT_SOURCE_RE.fullmatch(source):
+        raise ValueError(f"Invalid external_event source: {source!r}")
+    eff_meta: dict[str, Any] = {}
+    if metadata is not None:
+        if not isinstance(metadata, dict):
+            raise ValueError(f"external_event metadata must be a dict, got {type(metadata).__name__}")
+        try:
+            json.dumps(metadata, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"external_event metadata must be JSON-serializable: {exc}") from exc
+        eff_meta = dict(metadata)
+
+    eff_dt = _coerce_utc_datetime(recorded_at_utc, default_now=True)
+    eff_iso = _format_utc_iso(eff_dt)
+    resolved_root = Path(repo_root).expanduser().resolve()
+    cs = _storage_spi()
+    is_posix, eff_store, target, store_root = _resolve_external_events_location(resolved_root, store=store)
+    lock_key = f"external_events:{target if is_posix else store_root}"
+
+    with _inproc_external_event_lock_for(lock_key):
+        eff_leases = leases
+        if eff_leases is None:
+            if eff_store is not None and callable(getattr(eff_store, "lease_provider", None)):
+                eff_leases = eff_store.lease_provider()
+            else:
+                eff_leases = _leases_spi().GitPlainLeaseProvider(store_root)
+        mount_id = str(
+            getattr(eff_store, "mount_id", None)
+            or getattr(eff_leases, "mount_id", None)
+            or cs.DEFAULT_MOUNT
+        )
+        with eff_leases.acquire_mutex(mount_id, "guard", key=lock_key):
+            state, _locked = _load_external_events_state(
+                resolved_root,
+                store=store,
+                viewer=cs.ViewerContext.local_cli(),
+            )
+            events: dict[str, dict[str, Any]] = dict(state.get("events") or {})
+            if token in events:
+                existing = dict(events[token])
+                return {
+                    **existing,
+                    "token": token,
+                    "duplicate": True,
+                    "path": str(target),
+                }
+
+            if is_posix:
+                target_path = Path(target)
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                if os.name != "nt":
+                    try:
+                        os.chmod(target_path.parent, 0o700)
+                    except OSError:
+                        pass
+                provider, ref = _resolve_store_and_ref(
+                    target_path,
+                    store=store if store is not None else None,
+                    repo_root=store_root,
+                    for_write=True,
+                )
+            else:
+                provider, ref = _resolve_store_and_ref(
+                    str(target),
+                    store=eff_store,
+                    repo_root=store_root,
+                    for_write=True,
+                )
+
+            entry = {
+                "token": token,
+                "recorded_at_utc": eff_iso,
+                "source": source,
+                "metadata": eff_meta,
+            }
+            events[token] = entry
+            while len(events) > MAX_EXTERNAL_EVENT_RECORDS:
+                oldest_key = next(iter(events))
+                del events[oldest_key]
+            state["schema_version"] = EXTERNAL_EVENTS_SCHEMA_VERSION
+            state["updated_at_utc"] = eff_iso
+            state["events"] = events
+            serialized = json.dumps(state, indent=2, ensure_ascii=False) + "\n"
+            res = provider.write_cas(
+                ref,
+                serialized,
+                expected_version=cs.UNCONDITIONAL,
+                scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                mode=0o600,
+            )
+            written_path = str(res.local_path if res.local_path is not None else target)
+            return {
+                **entry,
+                "duplicate": False,
+                "path": written_path,
+            }
 
 
 def compute_snooze_until(days: int = 7, *, today: date | None = None) -> str:
@@ -1052,6 +1442,13 @@ def _is_card_waiting(status: str, hold: bool) -> bool:
     return clean == "deferred" or bool(hold)
 
 
+def _is_card_waiting_for_external_event(status: str, hold: bool) -> bool:
+    clean = str(status or "").strip().lower()
+    if clean in CLOSED_CARD_STATUSES:
+        return False
+    return clean in EXTERNAL_EVENT_WAITING_STATUSES or bool(hold)
+
+
 def _evaluate_epic_complete_with_split_barriers(
     target_epic: str,
     epics_index: dict[str, Any],
@@ -1213,12 +1610,19 @@ def evaluate_wake_on(
     exclude_private: bool | None = None,
     store: Any = None,
     viewer: Any = None,
+    received_events: Iterable[str] | dict[str, Any] | None = None,
+    human_confirmed: bool = False,
 ) -> dict[str, Any]:
     """Read-only evaluation of a card's ``wake_on:`` conditional trigger.
 
-    Never mutates cards or repository state and always invokes
-    ``evaluate_wake_on_gate(..., human_confirmed=False)`` so a trigger never
-    auto-transitions a card.
+    Never mutates cards or repository state. For classic conditions, always
+    invokes ``evaluate_wake_on_gate(..., human_confirmed=False)``. When
+    ``external_event`` is present, evaluates the finite
+    ``evaluate_external_event_wake_gate(...)`` table so a valid waiting
+    ``todo``/``blocked``/``deferred`` card wakes when either ``snoozed_until``
+    expires or a matching ``external_event`` arrives (preserving ``mode: any``
+    vs ``all``, failing closed on invalid schema and closed statuses, and
+    honoring explicit ``human_confirmed=True`` override).
     """
     meta = card_meta if isinstance(card_meta, dict) else {}
     card_id = str(meta.get("id") or "").strip()
@@ -1246,7 +1650,12 @@ def evaluate_wake_on(
         }
 
     errors, warnings = validate_wake_on_schema(wake_on, card_status=status or None, hold=hold)
-    card_is_waiting = _is_card_waiting(status, hold)
+    has_external_event = isinstance(wake_on, dict) and "external_event" in wake_on
+    card_is_waiting = (
+        _is_card_waiting_for_external_event(status, hold)
+        if has_external_event
+        else _is_card_waiting(status, hold)
+    )
 
     if errors:
         decision = evaluate_wake_on_gate(
@@ -1256,7 +1665,7 @@ def evaluate_wake_on(
             is_snoozed=False,
             human_confirmed=False,
         )
-        return {
+        out_err: dict[str, Any] = {
             "card_id": card_id,
             "epic_id": epic_id,
             "decision": decision,
@@ -1271,10 +1680,25 @@ def evaluate_wake_on(
             "warnings": warnings,
             "summary": "; ".join(errors),
         }
+        if has_external_event:
+            out_err["external_event_gate_decision"] = evaluate_external_event_wake_gate(
+                schema_valid=False,
+                card_is_waiting=card_is_waiting,
+                external_event_matched=False,
+                snooze_expired=False,
+                mode_satisfied=False,
+                human_confirmed=bool(human_confirmed),
+            )
+            out_err["wake_reason"] = None
+            out_err["snooze_expired"] = False
+            out_err["external_events_matched"] = []
+            out_err["external_events_unmet"] = []
+        return out_err
 
     mode = str(wake_on.get("mode") or "any")
     snooze_date = _parse_iso_date_value(wake_on.get("snoozed_until")) if "snoozed_until" in wake_on else None
     snoozed_until = snooze_date.isoformat() if snooze_date is not None else None
+    snooze_expired = bool(snooze_date is not None and eff_today >= snooze_date)
     is_snoozed = bool(snooze_date is not None and eff_today < snooze_date)
 
     eff_epics_index = epics_index
@@ -1304,27 +1728,52 @@ def evaluate_wake_on(
     elif eff_git_tags is None:
         eff_git_tags = set()
 
+    eff_received_events: set[str] = set()
+    if has_external_event:
+        if received_events is not None:
+            eff_received_events = _normalize_received_external_events(received_events)
+        else:
+            eff_received_events = set(load_external_events(resolved_root, store=store, viewer=viewer).keys())
+
     matched_conditions: list[str] = []
     unmet_conditions: list[str] = []
     condition_details: dict[str, dict[str, Any]] = {}
     detail_strings: list[str] = []
+    ext_event_met = False
+    ext_matched_tokens: list[str] = []
+    ext_unmet_tokens: list[str] = []
 
     for cond_key in sorted(k for k in WAKE_ON_CONDITION_KEYS if k in wake_on):
         raw_target = wake_on[cond_key]
-        target_disp = (
-            raw_target.isoformat()
-            if isinstance(raw_target, date) and not isinstance(raw_target, datetime)
-            else str(raw_target)
-        )
-        met, detail = _evaluate_single_condition(
-            cond_key,
-            raw_target,
-            repo_root=resolved_root,
-            epic_id=epic_id,
-            epics_index=eff_epics_index,
-            git_tags=eff_git_tags,
-            eff_today=eff_today,
-        )
+        if cond_key == "external_event":
+            tokens, _ = _parse_external_event_spec(raw_target)
+            ext_matched_tokens = [tok for tok in tokens if tok in eff_received_events]
+            ext_unmet_tokens = [tok for tok in tokens if tok not in eff_received_events]
+            if mode == "all":
+                met = bool(tokens) and not ext_unmet_tokens
+            else:
+                met = bool(ext_matched_tokens)
+            ext_event_met = met
+            target_disp = tokens[0] if len(tokens) == 1 and isinstance(raw_target, str) else ", ".join(tokens)
+            if met:
+                detail = f"external_event matched ({', '.join(ext_matched_tokens)})"
+            else:
+                detail = f"external_event waiting ({', '.join(ext_unmet_tokens)})"
+        else:
+            target_disp = (
+                raw_target.isoformat()
+                if isinstance(raw_target, date) and not isinstance(raw_target, datetime)
+                else str(raw_target)
+            )
+            met, detail = _evaluate_single_condition(
+                cond_key,
+                raw_target,
+                repo_root=resolved_root,
+                epic_id=epic_id,
+                epics_index=eff_epics_index,
+                git_tags=eff_git_tags,
+                eff_today=eff_today,
+            )
         if met:
             matched_conditions.append(cond_key)
         else:
@@ -1342,36 +1791,99 @@ def evaluate_wake_on(
     else:
         condition_met = bool(matched_conditions)
 
-    decision = evaluate_wake_on_gate(
+    if not has_external_event:
+        decision = evaluate_wake_on_gate(
+            schema_valid=True,
+            card_is_waiting=card_is_waiting,
+            condition_met=condition_met,
+            is_snoozed=is_snoozed,
+            human_confirmed=False,
+        )
+        if decision == "snoozed_defer":
+            summary = f"snoozed until {snoozed_until} ({'; '.join(detail_strings)})"
+        elif decision == "surface_ready_to_wake":
+            matched_txt = ", ".join(condition_details[k]["detail"] for k in matched_conditions)
+            summary = f"ready to wake ({mode}): {matched_txt}"
+        elif decision == "waiting_condition_unmet":
+            unmet_txt = ", ".join(condition_details[k]["detail"] for k in unmet_conditions)
+            summary = f"waiting ({mode}): {unmet_txt}"
+        else:
+            summary = f"not waiting (status={status}, hold={hold}): {'; '.join(detail_strings)}"
+
+        return {
+            "card_id": card_id,
+            "epic_id": epic_id,
+            "decision": decision,
+            "condition_met": condition_met,
+            "is_snoozed": is_snoozed,
+            "snoozed_until": snoozed_until,
+            "mode": mode,
+            "matched_conditions": matched_conditions,
+            "unmet_conditions": unmet_conditions,
+            "condition_details": condition_details,
+            "errors": errors,
+            "warnings": warnings,
+            "summary": summary,
+        }
+
+    ext_decision = evaluate_external_event_wake_gate(
         schema_valid=True,
         card_is_waiting=card_is_waiting,
-        condition_met=condition_met,
-        is_snoozed=is_snoozed,
-        human_confirmed=False,
+        external_event_matched=ext_event_met,
+        snooze_expired=snooze_expired,
+        mode_satisfied=condition_met,
+        human_confirmed=bool(human_confirmed),
     )
-
-    if decision == "snoozed_defer":
-        summary = f"snoozed until {snoozed_until} ({'; '.join(detail_strings)})"
-    elif decision == "surface_ready_to_wake":
+    wake_reason: str | None = None
+    eff_condition_met = condition_met
+    if ext_decision == "allow_human_wake":
+        decision = "allow_human_wake"
+        wake_reason = "human_override"
+        eff_condition_met = True
+        summary = f"human wake override ({'; '.join(detail_strings)})"
+    elif ext_decision == "surface_wake_external_event":
+        decision = "surface_ready_to_wake"
+        wake_reason = "external_event"
+        eff_condition_met = True
         matched_txt = ", ".join(condition_details[k]["detail"] for k in matched_conditions)
         summary = f"ready to wake ({mode}): {matched_txt}"
-    elif decision == "waiting_condition_unmet":
+    elif ext_decision == "surface_wake_snooze_expired":
+        decision = "surface_ready_to_wake"
+        wake_reason = "snooze_expired"
+        eff_condition_met = True
+        summary = f"ready to wake (snoozed_until {snoozed_until} expired; {'; '.join(detail_strings)})"
+    elif ext_decision == "noop_not_waiting":
+        decision = "noop_not_waiting"
+        summary = f"not waiting (status={status}, hold={hold}): {'; '.join(detail_strings)}"
+    elif not is_snoozed and mode == "any" and condition_met:
+        decision = "surface_ready_to_wake"
+        wake_reason = "condition_met"
+        matched_txt = ", ".join(condition_details[k]["detail"] for k in matched_conditions)
+        summary = f"ready to wake ({mode}): {matched_txt}"
+    elif is_snoozed:
+        decision = "snoozed_defer"
+        summary = f"snoozed until {snoozed_until} ({'; '.join(detail_strings)})"
+    else:
+        decision = "waiting_condition_unmet"
         unmet_txt = ", ".join(condition_details[k]["detail"] for k in unmet_conditions)
         summary = f"waiting ({mode}): {unmet_txt}"
-    else:
-        summary = f"not waiting (status={status}, hold={hold}): {'; '.join(detail_strings)}"
 
     return {
         "card_id": card_id,
         "epic_id": epic_id,
         "decision": decision,
-        "condition_met": condition_met,
+        "condition_met": eff_condition_met,
         "is_snoozed": is_snoozed,
         "snoozed_until": snoozed_until,
+        "snooze_expired": snooze_expired,
         "mode": mode,
         "matched_conditions": matched_conditions,
         "unmet_conditions": unmet_conditions,
         "condition_details": condition_details,
+        "external_event_gate_decision": ext_decision,
+        "wake_reason": wake_reason,
+        "external_events_matched": ext_matched_tokens,
+        "external_events_unmet": ext_unmet_tokens,
         "errors": errors,
         "warnings": warnings,
         "summary": summary,
@@ -1402,6 +1914,7 @@ def scan_repo_wake_triggers(
     today: date | None = None,
     store: Any = None,
     viewer: Any = None,
+    received_events: Iterable[str] | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Scan repo epics and evaluate ``wake_on:`` triggers without mutating files.
 
@@ -1422,15 +1935,25 @@ def scan_repo_wake_triggers(
         epic_filter=epic_filter,
     )
     needs_git_tags = False
+    needs_external_events = False
     for _ep_dir, _eid, visible_cards in scanned_epics:
         for meta in visible_cards:
             wo = meta.get("wake_on")
-            if isinstance(wo, dict) and "git_tag" in wo:
-                needs_git_tags = True
+            if isinstance(wo, dict):
+                if "git_tag" in wo:
+                    needs_git_tags = True
+                if "external_event" in wo:
+                    needs_external_events = True
 
     eff_store_scan = store if store is not None else cs.StoreRegistry.for_repo(resolved_root).get_provider()
     can_git_tags = needs_git_tags and bool(eff_store_scan.capabilities().supports_git_history)
     git_tags = _list_git_tags(resolved_root) if can_git_tags else set()
+    eff_received_events: set[str] | None = None
+    if needs_external_events:
+        if received_events is not None:
+            eff_received_events = _normalize_received_external_events(received_events)
+        else:
+            eff_received_events = set(load_external_events(resolved_root, store=store, viewer=eff_viewer).keys())
 
     woken_candidates: list[dict[str, Any]] = []
     waiting_triggers: list[dict[str, Any]] = []
@@ -1455,6 +1978,7 @@ def scan_repo_wake_triggers(
                 exclude_private=exclude_private,
                 store=store,
                 viewer=eff_viewer,
+                received_events=eff_received_events,
             )
             card_path = meta.get("_card_path")
             try:
@@ -2605,6 +3129,15 @@ __all__ = [
     "CRON_ALIASES",
     "CRON_FIELD_SPECS",
     "CronSchedule",
+    "EXTERNAL_EVENTS_LOCK_REL_PATH",
+    "EXTERNAL_EVENTS_REL_PATH",
+    "EXTERNAL_EVENTS_SCHEMA_VERSION",
+    "EXTERNAL_EVENT_WAITING_STATUSES",
+    "EXTERNAL_EVENT_WAKE_GATE_DECISIONS",
+    "ExternalEventStateError",
+    "MAX_EXTERNAL_EVENT_RECORDS",
+    "MAX_EXTERNAL_EVENT_TOKENS",
+    "MAX_EXTERNAL_EVENT_TOKEN_LEN",
     "MIN_SCHEDULE_CADENCE_SECONDS",
     "SCHEDULE_LOCK_REL_PATH",
     "SCHEDULE_STATE_REL_PATH",
@@ -2616,13 +3149,16 @@ __all__ = [
     "WAKE_ON_MODES",
     "compute_snooze_until",
     "evaluate_card_schedules",
+    "evaluate_external_event_wake_gate",
     "evaluate_schedule_due",
     "evaluate_wake_on",
     "evaluate_wake_on_gate",
+    "load_external_events",
     "next_cron_time",
     "normalize_wake_on_for_hash",
     "parse_cron_expression",
     "prev_cron_time",
+    "record_external_event",
     "scan_repo_wake_triggers",
     "validate_cron_expression",
     "validate_wake_on_schema",

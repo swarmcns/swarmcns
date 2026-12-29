@@ -378,6 +378,7 @@ TRUSTED_TIERS: frozenset[str] = frozenset({
 IMMUTABLE_NOOP_EVENT_TYPES: frozenset[str] = frozenset({
     "budget_orange",
     "budget_red",
+    "external_event_wake",
 })
 
 ALLOWLISTED_INTEL_STREAMS: frozenset[str] = frozenset({
@@ -497,6 +498,18 @@ DEFAULT_REFLEX_RULES: tuple[dict[str, Any], ...] = (
         "cooldown_scope": "target",
         "priority": 180,
         "description": "Deferred wake_on: trigger condition met; surface for human confirmation.",
+    },
+    {
+        "id": "external_event_wake",
+        "event_type": "external_event_wake",
+        "classification": "local_noop",
+        "action": "deterministic_external_event_wake",
+        "wake_target": "none",
+        "auto_execute": False,
+        "enabled": True,
+        "cooldown_scope": "target",
+        "priority": 185,
+        "description": "Deterministic $0 wake_on.external_event match (zero LLM reflex wake budget).",
     },
     {
         "id": "budget_orange",
@@ -3058,8 +3071,9 @@ def _collect_repo_events(
             continue
         if exclude_private and cand_scope != cs.SCOPE_PUBLIC:
             continue
+        is_ext_event_wake = cand.get("wake_reason") in ("external_event", "snooze_expired")
         ev_wake: dict[str, Any] = {
-            "event_type": "wake_on_ready",
+            "event_type": "external_event_wake" if is_ext_event_wake else "wake_on_ready",
             "epic_id": eid,
             "card_id": cid,
             "card_path": cand_path,
@@ -3070,6 +3084,13 @@ def _collect_repo_events(
             "dedup_key": f"wake_on:{eid}/{cid}:{cand.get('summary') or ''}",
             "summary": str(cand.get("summary") or f"wake_on ready for {eid}/{cid}"),
         }
+        if is_ext_event_wake:
+            ev_wake["wake_reason"] = cand.get("wake_reason")
+            ev_wake["external_event_gate_decision"] = cand.get("external_event_gate_decision")
+            ev_wake["external_events_matched"] = list(cand.get("external_events_matched") or ())
+            ev_wake["matched_conditions"] = list(cand.get("matched_conditions") or ())
+            ev_wake["consumes_llm_wake_budget"] = False
+            ev_wake["cost_usd"] = 0.0
         if cand_scope != cs.SCOPE_PUBLIC:
             ev_wake["scope_id"] = cand_scope
         events.append(ev_wake)
@@ -4079,6 +4100,13 @@ def _evaluate_events_against_state(
         }
         if idx in halted_map:
             record["reason"] = halted_map[idx]
+        if ev_type == "external_event_wake":
+            record["wake_reason"] = ev.get("wake_reason")
+            record["external_event_gate_decision"] = ev.get("external_event_gate_decision")
+            record["external_events_matched"] = list(ev.get("external_events_matched") or ())
+            record["matched_conditions"] = list(ev.get("matched_conditions") or ())
+            record["consumes_llm_wake_budget"] = False
+            record["cost_usd"] = 0.0
         evaluated_events.append(record)
         if not is_wake_cls:
             local_noops.append(record)
@@ -4550,6 +4578,7 @@ def _build_reflex_result(
         "shadow_observed_count": len(shadow_observations),
         "human_wait_reminder_count": len(human_wait_reminders or ()),
         "cyclic_deadlock_count": len(cyclic_deadlocks or ()),
+        "external_event_wake_count": sum(1 for r in noops if r.get("event_type") == "external_event_wake"),
         "llm_tokens_used": 0,
     }
 
@@ -5021,12 +5050,18 @@ def reflex_tick(
                     raw_events.append(norm_cron)
 
     if explicit_events_list:
+        explicit_ext_tokens: set[str] = set()
         for idx, item in enumerate(explicit_events_list):
             if not isinstance(item, dict):
                 continue
             ev_type = str(
                 item.get("event_type") or item.get("type") or item.get("rule_id") or item.get("kind") or ""
             ).strip()
+            if ev_type == "external_event":
+                for tok_field in ("token", "external_event", "event_token", "tokens"):
+                    raw_tok_val = item.get(tok_field)
+                    if raw_tok_val is not None:
+                        explicit_ext_tokens |= cns_triggers._normalize_received_external_events(raw_tok_val)
             if ev_type == "cron_tick":
                 if "schedule" in item and item.get("schedule") is not None:
                     inline_sched = cns_triggers.evaluate_card_schedules(
@@ -5069,6 +5104,77 @@ def reflex_tick(
             if exclude_private and ev_priv:
                 continue
             raw_events.append(norm_ev)
+
+        if explicit_ext_tokens and cards_for_cron:
+            ext_seen_uids: set[str] = set()
+            for card_meta in cards_for_cron:
+                if not isinstance(card_meta, dict):
+                    continue
+                wo = card_meta.get("wake_on")
+                if not isinstance(wo, dict) or "external_event" not in wo:
+                    continue
+                eid = str(card_meta.get("epic_id") or card_meta.get("epic") or "").strip()
+                cid = str(card_meta.get("id") or card_meta.get("card_id") or "").strip()
+                if eid in out_of_scope_epic_ids:
+                    continue
+                ev_priv = _is_event_private(
+                    {
+                        **card_meta,
+                        "epic_id": eid,
+                        "card_id": cid,
+                        "card_path": str(card_meta.get("_card_path") or card_meta.get("card_path") or ""),
+                    },
+                    root=root,
+                    policy=policy,
+                    private_epic_ids=private_epic_ids,
+                )
+                if exclude_private and ev_priv:
+                    continue
+                uid = f"{eid}/{cid}" if (eid and cid) else (cid or eid)
+                if uid and uid in ext_seen_uids:
+                    continue
+                ext_res = cns_triggers.evaluate_wake_on(
+                    card_meta,
+                    repo_root=root,
+                    epic_id=eid,
+                    today=eff_now_dt.date(),
+                    exclude_private=exclude_private,
+                    viewer=eff_viewer,
+                    received_events=explicit_ext_tokens,
+                )
+                if ext_res.get("decision") == "surface_ready_to_wake" and ext_res.get("wake_reason") in (
+                    "external_event",
+                    "snooze_expired",
+                ):
+                    if uid:
+                        ext_seen_uids.add(uid)
+                    is_triage = bool(card_meta.get("_is_triage_inbox")) or _is_triage_or_intake_meta(card_meta)
+                    card_tier = _resolve_card_trust_tier(card_meta, is_triage_inbox=is_triage)
+                    if _evaluate_card_quarantine_for_coding_worker(
+                        card_meta,
+                        is_triage_inbox=is_triage,
+                        trust_tier=card_tier,
+                    ) != "allow_dispatch":
+                        continue
+                    ext_ev: dict[str, Any] = {
+                        "event_type": "external_event_wake",
+                        "epic_id": eid,
+                        "card_id": cid,
+                        "card_path": str(card_meta.get("_card_path") or card_meta.get("card_path") or ""),
+                        "private": ev_priv,
+                        "trust_tier": card_tier,
+                        "target_key": uid,
+                        "chain_id": f"wake_on:{uid}",
+                        "dedup_key": f"external_event_wake:{uid}:{ext_res.get('summary') or ''}",
+                        "summary": str(ext_res.get("summary") or f"external_event wake for {uid}"),
+                        "wake_reason": ext_res.get("wake_reason"),
+                        "external_event_gate_decision": ext_res.get("external_event_gate_decision"),
+                        "external_events_matched": list(ext_res.get("external_events_matched") or ()),
+                        "matched_conditions": list(ext_res.get("matched_conditions") or ()),
+                        "consumes_llm_wake_budget": False,
+                        "cost_usd": 0.0,
+                    }
+                    raw_events.append(ext_ev)
     elif cards is None:
         scanned_events, scan_priv_ids = _collect_repo_events(
             root,
