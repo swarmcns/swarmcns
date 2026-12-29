@@ -7263,19 +7263,74 @@ def _scan_existing_epic_numbers(root: Path, specs_root: str = "specs") -> set[in
     return used
 
 
-def _active_card_search_roots(resolved_root: Path) -> list[Path]:
-    """Return epic/specs roots to scan for active card path owners instead of walking the full repo."""
+def _active_card_search_roots(
+    resolved_root: Path,
+    *,
+    include_configured_streams: bool = True,
+) -> list[Path]:
+    """Return epic/specs/stream roots to scan for active epics and card path owners."""
     roots: list[Path] = []
+
+    def _append_root_pruned(cand_res: Path) -> None:
+        if any(cand_res == existing or existing in cand_res.parents for existing in roots):
+            return
+        # Prune any previously added descendant roots superseded by this ancestor root.
+        roots[:] = [existing for existing in roots if cand_res not in existing.parents]
+        roots.append(cand_res)
+
     for rel in ("specs", "internal/specs"):
         cand = (resolved_root / rel).resolve()
-        if cand.is_dir() and cand not in roots:
-            roots.append(cand)
+        if cand.is_dir():
+            _append_root_pruned(cand)
     if (resolved_root / "_cns" / "work").is_dir() or (resolved_root / "_eos" / "work").is_dir():
-        roots.append(resolved_root)
+        _append_root_pruned(resolved_root)
     for child in sorted(resolved_root.iterdir()):
         if child.is_dir() and not child.is_symlink() and _EPIC_DIR_NUM_RE.match(child.name):
-            if child not in roots:
-                roots.append(child)
+            _append_root_pruned(child.resolve())
+
+    if include_configured_streams:
+        try:
+            repo_cfg = cns_config.load_repo_config(repo_root=resolved_root)
+        except Exception:  # noqa: BLE001 — fail-safe on malformed/missing config
+            repo_cfg = {}
+        raw_streams = repo_cfg.get("streams") if isinstance(repo_cfg, dict) else None
+        if isinstance(raw_streams, list):
+            for entry in raw_streams:
+                if not isinstance(entry, dict):
+                    continue
+                raw_paths: list[Any] = []
+                if entry.get("path") is not None:
+                    raw_paths.append(entry.get("path"))
+                if isinstance(entry.get("paths"), list):
+                    raw_paths.extend(entry.get("paths"))
+                for raw_item in raw_paths:
+                    raw_str = str(raw_item or "").strip()
+                    if not raw_str or "\x00" in raw_str:
+                        continue
+                    norm_raw = raw_str.replace("\\", "/")
+                    # Reject absolute paths BEFORE stripping slashes.
+                    if norm_raw.startswith("/") or Path(raw_str).is_absolute():
+                        continue
+                    parts = [p for p in norm_raw.strip("/").split("/") if p and p != "."]
+                    if not parts or ".." in parts:
+                        continue
+                    # Walk every intermediate component from resolved_root rejecting symlinks.
+                    cur = resolved_root
+                    symlink_blocked = False
+                    try:
+                        for seg in parts:
+                            cur = cur / seg
+                            if os.path.islink(str(cur)) or cur.is_symlink():
+                                symlink_blocked = True
+                                break
+                        if symlink_blocked or not cur.is_dir():
+                            continue
+                        cand_res = cur.resolve()
+                    except (OSError, ValueError):
+                        continue
+                    if not (cand_res == resolved_root or cand_res.is_relative_to(resolved_root)):
+                        continue
+                    _append_root_pruned(cand_res)
     return roots or [resolved_root]
 
 

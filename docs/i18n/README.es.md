@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 201691536dbcc19c1fc2fdcbbba6d0025c97aa8093a086c8628c2dd7ea0485e7 -->
+<!-- cns-i18n-source-sha256: eb04f9d324d1d1b0a7fcaf902c874cff282bc3fac5e7da360d84aece659b2cb3 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — El Sistema Nervioso Central para Agentes de Programación IA](../../docs/images/swarmcns-cover.png)
 
@@ -213,10 +213,10 @@ También puedes pegar el **[Prompt de Inicio](../../instructions/GET_STARTED_PRO
 
 ---
 
-## Novedades en `v2.15.0`
+## Novedades en `v2.15.1`
 
-- **Triaje de excepciones legible para humanos, barrido automático y `💬 Explicar esto` (`v2.15.0`):** Reemplaza los volcados crudos de inundación de prioridad por resúmenes claros, insignias de épica completada, mensajes brutos plegables, **Descartar obsoletos** en 1 clic, barrido automático en `cns gc --shipped --apply`, exclusión de épicas completadas de la cuota de pines y el botón **💬 Explicar esto** en Triaje y Tablero ([`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)).
-- **Pop-Out del Dashboard y refuerzo UX de Skeptic (`v2.15.0`):** Corrige ventanas emergentes en blanco en webviews de IDE integrados (respaldo en pestaña + **Copiar URL emergente**) y la hidratación App-Shell para módulos/extensiones; aclara `--override-skeptic` en TTY humano (omitir `--agent`), avisa al completar el 100 % de tarjetas de una épica activa y bloquea re-aperturas con interbloqueo `done_with_open_dependency` ([`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)).
+- **Triaje de excepciones legible para humanos, barrido automático y `💬 Explicar esto` (`v2.15.1`):** Reemplaza los volcados crudos de inundación de prioridad por resúmenes claros, insignias de épica completada, mensajes brutos plegables, **Descartar obsoletos** en 1 clic, barrido automático en `cns gc --shipped --apply`, exclusión de épicas completadas de la cuota de pines y el botón **💬 Explicar esto** en Triaje y Tablero ([`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29)).
+- **Pop-Out del Dashboard y refuerzo UX de Skeptic (`v2.15.1`):** Corrige ventanas emergentes en blanco en webviews de IDE integrados (respaldo en pestaña + **Copiar URL emergente**) y la hidratación App-Shell para módulos/extensiones; aclara `--override-skeptic` en TTY humano (omitir `--agent`), avisa al completar el 100 % de tarjetas de una épica activa y bloquea re-aperturas con interbloqueo `done_with_open_dependency` ([`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29)).
 
 ### Lanzamientos recientes
 

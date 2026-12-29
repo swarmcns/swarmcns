@@ -27,7 +27,7 @@ Say *"card this in your CNS"* in any AI agent — **SwarmCNS™ (`CNS`)** (`pip 
 
 ## Live Dashboard & Visual Tour
 
-Launch the local, zero-CDN Dashboard (`cns ui` or `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` for the bundled **Demo Project**) — featuring **`v2.15.0` Plugin SPI v1.3 (Standing Streams, External Event Triggers, DMZ Inbound Webhooks & Compacted Promotion)**, **`v2.14.4` Configurable Epic Size Warnings**, **`v2.14.3` Human-Readable Exception Triage, Chat Explain-This & Pop-Out Hardening**, **`v2.14.0` Adaptive Orchestration & Pod Recovery**, **Mission Lenses**, the **Hebbian Memory Graph**, **Pending Action Approvals**, and the **Live Progress Map** (**Subway**, **Grid**, and **Gantt** views) alongside **Repository Purpose**, **Scaling & Pods**, and **A2A / Composition** controls across **14 languages** (including Arabic & Hebrew RTL):
+Launch the local, zero-CDN Dashboard (`cns ui` or `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` for the bundled **Demo Project**) — featuring **`v2.15.1` Stream-Aware GraphRAG Recall, Federated Enclave Recall & Opt-In CRDT Hebbian Sync**, **`v2.15.0` Plugin SPI v1.3 (Standing Streams, External Event Triggers, DMZ Inbound Webhooks & Compacted Promotion)**, **`v2.14.4` Configurable Epic Size Warnings**, **`v2.14.3` Human-Readable Exception Triage, Chat Explain-This & Pop-Out Hardening**, **`v2.14.0` Adaptive Orchestration & Pod Recovery**, **Mission Lenses**, the **Hebbian Memory Graph**, **Pending Action Approvals**, and the **Live Progress Map** (**Subway**, **Grid**, and **Gantt** views) alongside **Repository Purpose**, **Scaling & Pods**, and **A2A / Composition** controls across **14 languages** (including Arabic & Hebrew RTL):
 
 ![SwarmCNS Live Dashboard Overview](docs/images/dashboard-overview.png)
 
@@ -211,8 +211,9 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ---
 
-## What's New in `v2.15.0`
+## What's New in `v2.15.1`
 
+- **Stream-Aware GraphRAG Recall, Federated Enclave Recall & Opt-In Git-Synced CRDT Hebbian Memory (`v2.15.1`):** Fixes `_active_card_search_roots()` so `cns recall` (GraphRAG + PPR + Hebbian + `--semantic` RAG) discovers configured `streams:` and `projects` directories alongside `specs/`, adds a fail-closed federated recall hook for trusted `register_recall_shard_providers` extensions (merging authorized decrypted enclave hits while keeping `index_mode=none` vaults excluded), and introduces opt-in conflict-free Git CRDT Hebbian sync (`cns recall --sync-hebbian` / `recall.hebbian_sync: true`, off by default) under `.cns-hebbian/` ([`CHANGELOG.md#2151--2026-12-29`](CHANGELOG.md#2151--2026-12-29)).
 - **Plugin SPI `v1.3` — Standing Streams, External Event Triggers, DMZ Inbound Webhooks & Compacted Promotion (`v2.15.0`):** Adds config-aware `standing_stream` GC protection + optional `window_budgets:` metadata, deterministic `wake_on.external_event` triggers (`$0` reflex path, Lean 4 `#113`), a dedicated zero-network DMZ `register_inbound_webhook_handlers` SPI (`EXTENSION_API_VERSION = "1.3"`, constant-time HMAC-SHA256, `<untrusted_external>` fencing, batched CAS transitions, Lean 4 `#114`), and `cns promote --allow-active --compact-source` with append-only `_cns/promoted_ledger.jsonl` provenance and zero file deletions ([`CHANGELOG.md#2150--2026-12-29`](CHANGELOG.md#2150--2026-12-29)).
 - **Configurable Epic Size Warnings, Exception Triage & Chat Explain-This (`v2.14.2`–`v2.14.4`):** Keeps the ergonomic `500`-card / `400`-decision default while allowing per-repo overrides via `epic.size_warn_cards` / `epic.size_warn_decisions`, adds plain-English Operator Exception Triage with **💬 Explain This** across Triage & Board, hardens embedded webview Pop-Out, and clarifies human-TTY `--override-skeptic` guidance ([`CHANGELOG.md#2144--2026-12-29`](CHANGELOG.md#2144--2026-12-29)).
 
@@ -279,7 +280,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.15.0`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.15.1`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.

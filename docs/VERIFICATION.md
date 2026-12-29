@@ -77,6 +77,17 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.15.1 verification (Stream-Aware GraphRAG Recall, Federated Enclave Recall Hook & Opt-In Git-Synced CRDT Hebbian Memory)
+
+Verified 2026-12-29 on macOS (`Python 3.10+`, `Node.js v24.12.0`):
+
+- **Automated Tests & Invariants:** `tests/test_cns_stream_and_enclave_recall.py`, `tests/test_cns_recall_v160.py`, `tests/test_cns_assistant.py`, `tests/test_dashboard_v232_ui.py`, `tests/test_stranger_cli_e2e.py`, and `tests/test_v290_surfaces.py::test_v290_version_manifests_and_handbook_50_parity`: **ALL PASS**. `scripts/check_cns_invariants.py`, `scripts/export_cns_tables_to_lean.py --check`, `framework/epic.py sim-lab --json`, `check-rules --strict`, `check-privacy --strict`, `stale --strict`, `gc --shipped --dry-run --strict`, `doctor --no-global --strict` (`0` errors, `0` warnings), and `validate --strict --epic examples/EPIC_001_DEM`: **ALL PASS**.
+- **Cold Cross-Model `@verifier` Audit (`Gemini Neon (High)`):** Multi-round audit verifying stream-root symlink/confinement checks, anti-spoofing + `ViewerContext` clearance on federated enclave recall, fail-closed `.cns-hebbian/` scope allowlists + live frontmatter checks via `ArtifactStoreProvider`, and mathematically idempotent per-device G-Counter CRDT sync.
+- **Gate 5B Live Upgrade & Real-Browser QA:** `scripts/install.py --destination <disposable_showcase_demo> --upgrade --force` exited `0` in `8.44s`; live writable `site serve` Dashboard (`http://127.0.0.1:18765/`) loaded in `894 ms` (`< 5s`), ran flicker-free across `6.7s` Auto-Refresh, displayed `SwarmCNS v2.15.1` + Overview + Graphs (`Knowledge Graph` / `Hebbian Memory`) + Memory Recall Drawer + Enclaves tab with `0` uncaught JS console errors and `0` `4xx`/`5xx` HTTP responses (visually inspected screenshot).
+- **Untested limits:** Real-network GitHub Actions CI matrix, PyPI OIDC publish, Official MCP Registry publish, Discussion `#8` update, Atom feed broadcast (`updates.swarmcns.ai/feed.atom`), and `swarmcns/herdr-swarmcns` mirror sync execute during Gate 6.
+
+---
+
 ## v2.15.0 verification (Plugin SPI v1.3: Standing Streams, External Event Triggers, DMZ Inbound Webhooks & Compacted Promotion)
 
 Verified 2026-12-29 on macOS (`Python 3.9–3.13`, `Lean 4 v4.37.1`, `Node.js v24.12.0`):

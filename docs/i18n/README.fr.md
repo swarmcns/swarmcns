@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 201691536dbcc19c1fc2fdcbbba6d0025c97aa8093a086c8628c2dd7ea0485e7 -->
+<!-- cns-i18n-source-sha256: eb04f9d324d1d1b0a7fcaf902c874cff282bc3fac5e7da360d84aece659b2cb3 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Le Système Nerveux Central pour Agents de Code IA](../../docs/images/swarmcns-cover.png)
 
@@ -213,10 +213,10 @@ Ou collez le **[Prompt de Démarrage](../../instructions/GET_STARTED_PROMPT.md)*
 
 ---
 
-## Nouveautés de la `v2.15.0`
+## Nouveautés de la `v2.15.1`
 
-- **Triage d'exceptions lisible, nettoyage automatique et `💬 Expliquer` (`v2.15.0`) :** Remplace les journaux bruts de saturation par des résumés clairs, badges d'épic terminé, messages bruts repliables, **Ignorer les obsolètes** en 1 clic, nettoyage automatique via `cns gc --shipped --apply`, exclusion des épics terminés du quota d'épingles et le bouton **💬 Expliquer** dans le Triage et le Tableau ([`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)).
-- **Pop-Out du Tableau de bord et ergonomie Skeptic (`v2.15.0`) :** Corrige les fenêtres pop-up vides dans les webviews d'IDE intégrés (repli en onglet + **Copier l'URL détachée**) et l'hydratation App-Shell des modules/extensions ; clarifie `--override-skeptic` en TTY humain (omettre `--agent`), alerte lorsqu'un épic actif atteint 100 % de cartes terminées et empêche les blocages `done_with_open_dependency` ([`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)).
+- **Triage d'exceptions lisible, nettoyage automatique et `💬 Expliquer` (`v2.15.1`) :** Remplace les journaux bruts de saturation par des résumés clairs, badges d'épic terminé, messages bruts repliables, **Ignorer les obsolètes** en 1 clic, nettoyage automatique via `cns gc --shipped --apply`, exclusion des épics terminés du quota d'épingles et le bouton **💬 Expliquer** dans le Triage et le Tableau ([`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29)).
+- **Pop-Out du Tableau de bord et ergonomie Skeptic (`v2.15.1`) :** Corrige les fenêtres pop-up vides dans les webviews d'IDE intégrés (repli en onglet + **Copier l'URL détachée**) et l'hydratation App-Shell des modules/extensions ; clarifie `--override-skeptic` en TTY humain (omettre `--agent`), alerte lorsqu'un épic actif atteint 100 % de cartes terminées et empêche les blocages `done_with_open_dependency` ([`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29)).
 
 ### Versions Récentes
 

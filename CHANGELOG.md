@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.15.1 — 2026-12-29
+
+### Fixed
+- **Stream-Layout GraphRAG, Hebbian & Ownership Discovery (`framework/cns_board.py`):** Updated `_active_card_search_roots()` to include configured `streams:` paths (e.g., `streams/*`, `projects`) from `cns/cns_repo_config.yaml` (with symlink and repo-boundary confinement checks) so `cns recall` (BM25 + GraphRAG PPR + Hebbian memory + `--semantic` RAG), `--backfill-hebbian`, and cross-epic `owns_paths` collision scans index all stream and project epics even when a `specs/` directory also exists.
+
+### Added
+- **Federated Extension Recall Hook (`framework/cns_recall.py`):** `query_recall()` now invokes trusted `register_recall_shard_providers` extensions implementing `query_enclave_recall()` on authorized private non-static queries for repositories with `.cns-enclaves/`, merging decrypted enclave hits with untrusted framing and defense-in-depth `index_mode="none"` vault exclusion while staying zero-overhead and fail-closed on public/static queries.
+- **Opt-In Git-Synced CRDT Hebbian Memory (`framework/cns_recall.py`, `framework/epic.py`):** Added `sync_hebbian_crdt()` and `cns recall --sync-hebbian` (plus optional `recall.hebbian_sync: true` in `cns_repo_config.yaml`, **off by default** for single-device repos) storing conflict-free per-device G-Counter JSONL logs under `.cns-hebbian/{public,shared}/<device>.jsonl` via `ArtifactStoreProvider`, auto-merging peer logs on index refresh while strictly forbidding `shared/` on `public`/`private_may_publish` repos and excluding `local_private` / enclave paths.
+
 ## 2.15.0 — 2026-12-29
 
 ### Added

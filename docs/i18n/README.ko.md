@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 201691536dbcc19c1fc2fdcbbba6d0025c97aa8093a086c8628c2dd7ea0485e7 -->
+<!-- cns-i18n-source-sha256: eb04f9d324d1d1b0a7fcaf902c874cff282bc3fac5e7da360d84aece659b2cb3 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -213,10 +213,10 @@ cns ui
 
 ---
 
-## `v2.15.0` 새로운 기능
+## `v2.15.1` 새로운 기능
 
-- **사람 친화적 예외 트리아지, 자동 정리 및 `💬 설명 보기`(`v2.15.0`):** 원시 우선순위 폭주 출력을 쉬운 요약, 완료 에픽 배지, 접을 수 있는 원시 메시지, 원클릭 **오래된 항목 모두 폐기**, `cns gc --shipped --apply` 자동 정리, 완료 에픽 핀 쿼터 제외 및 트리아지·보드 **💬 설명 보기** 버튼으로 개선했습니다 ([`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)).
-- **대시보드 팝아웃 및 Skeptic UX 강화(`v2.15.0`):** 내장 IDE 웹뷰의 빈 팝아웃 창 문제를 해결(탭 폴백 + **팝아웃 URL 복사**)하고 App-Shell 모듈/확장 팝아웃 복원을 지원합니다. 사람 TTY `--override-skeptic` 안내(`--agent` 생략), 100% 완료 활성 에픽 완료 알림, `done_with_open_dependency` 재오픈 데드락 가드를 추가했습니다 ([`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)).
+- **사람 친화적 예외 트리아지, 자동 정리 및 `💬 설명 보기`(`v2.15.1`):** 원시 우선순위 폭주 출력을 쉬운 요약, 완료 에픽 배지, 접을 수 있는 원시 메시지, 원클릭 **오래된 항목 모두 폐기**, `cns gc --shipped --apply` 자동 정리, 완료 에픽 핀 쿼터 제외 및 트리아지·보드 **💬 설명 보기** 버튼으로 개선했습니다 ([`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29)).
+- **대시보드 팝아웃 및 Skeptic UX 강화(`v2.15.1`):** 내장 IDE 웹뷰의 빈 팝아웃 창 문제를 해결(탭 폴백 + **팝아웃 URL 복사**)하고 App-Shell 모듈/확장 팝아웃 복원을 지원합니다. 사람 TTY `--override-skeptic` 안내(`--agent` 생략), 100% 완료 활성 에픽 완료 알림, `done_with_open_dependency` 재오픈 데드락 가드를 추가했습니다 ([`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29)).
 
 ### 최근 릴리스
 

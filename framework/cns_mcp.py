@@ -1371,12 +1371,16 @@ def _discover_repo_epics_and_symlink_meta(
         root_ep = epic_mod.load_epic(repo_root)
         seen.add(root_ep.root.resolve())
         epics.append(root_ep)
-    for ep in epic_mod._iter_repo_epics_for_board(repo_root):
+    for ep in epic_mod._iter_repo_epics_for_board(
+        repo_root, include_configured_streams=include_configured_streams
+    ):
         resolved = ep.root.resolve()
         if resolved not in seen:
             seen.add(resolved)
             epics.append(ep)
-    for base in cns_board._active_card_search_roots(repo_res):
+    for base in cns_board._active_card_search_roots(
+        repo_res, include_configured_streams=include_configured_streams
+    ):
         if base != repo_res and _is_discoverable_epic_dir(base):
             _add_ep(base)
         elif base.is_dir() and base.is_relative_to(repo_res):

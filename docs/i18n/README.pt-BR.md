@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 201691536dbcc19c1fc2fdcbbba6d0025c97aa8093a086c8628c2dd7ea0485e7 -->
+<!-- cns-i18n-source-sha256: eb04f9d324d1d1b0a7fcaf902c874cff282bc3fac5e7da360d84aece659b2cb3 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — O Sistema Nervoso Central para Agentes de Código IA](../../docs/images/swarmcns-cover.png)
 
@@ -213,10 +213,10 @@ Ou cole o **[Prompt de Início](../../instructions/GET_STARTED_PROMPT.md)** em q
 
 ---
 
-## Novidades na `v2.15.0`
+## Novidades na `v2.15.1`
 
-- **Triagem de exceções legível, limpeza automática e `💬 Explicar isto` (`v2.15.0`):** Substitui despejos brutos de prioridade por resumos claros, selos de épico concluído, prompts brutos recolhíveis, **Descartar obsoletos** em 1 clique, varredura automática em `cns gc --shipped --apply`, exclusão de épicos concluídos da cota de pinos e o botão **💬 Explicar isto** na Triagem e no Quadro ([`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)).
-- **Pop-Out do Painel e melhorias de UX do Skeptic (`v2.15.0`):** Corrige janelas pop-out em branco em webviews integrados de IDE (fallback em aba + **Copiar URL pop-out**) e a hidratação App-Shell de módulos/extensões; orienta `--override-skeptic` em TTY humano (omitir `--agent`), avisa quando um épico ativo atinge 100% de cards concluídos e impede deadlocks `done_with_open_dependency` ([`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)).
+- **Triagem de exceções legível, limpeza automática e `💬 Explicar isto` (`v2.15.1`):** Substitui despejos brutos de prioridade por resumos claros, selos de épico concluído, prompts brutos recolhíveis, **Descartar obsoletos** em 1 clique, varredura automática em `cns gc --shipped --apply`, exclusão de épicos concluídos da cota de pinos e o botão **💬 Explicar isto** na Triagem e no Quadro ([`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29)).
+- **Pop-Out do Painel e melhorias de UX do Skeptic (`v2.15.1`):** Corrige janelas pop-out em branco em webviews integrados de IDE (fallback em aba + **Copiar URL pop-out**) e a hidratação App-Shell de módulos/extensões; orienta `--override-skeptic` em TTY humano (omitir `--agent`), avisa quando um épico ativo atinge 100% de cards concluídos e impede deadlocks `done_with_open_dependency` ([`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29)).
 
 ### Releases Recentes
 

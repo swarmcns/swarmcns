@@ -20090,14 +20090,21 @@ def _resolve_cli_repo_root(repo_arg: Path | None) -> Path:
     return Path.cwd().resolve()
 
 
-def _iter_repo_epics_for_board(repo_root: Path) -> list[Epic]:
+def _iter_repo_epics_for_board(
+    repo_root: Path,
+    *,
+    include_configured_streams: bool = True,
+) -> list[Epic]:
     """Discover all valid Epic objects inside ``repo_root`` (excluding _eos internals & .git)."""
     import cns_board as _eos_board
 
     found: list[Epic] = []
     seen_roots: set[Path] = set()
     skip = set(_eos_board._SCAN_SKIP_DIRS) | {"examples"}
-    for base in _eos_board._active_card_search_roots(repo_root.resolve()):
+    for base in _eos_board._active_card_search_roots(
+        repo_root.resolve(),
+        include_configured_streams=include_configured_streams,
+    ):
         for dirpath, dirnames, _ in os.walk(base, followlinks=False):
             cur = Path(dirpath)
             meta_cand = cns_config.resolve_epic_meta_dir(cur)
@@ -26333,9 +26340,10 @@ def build_parser(
     tp.add_argument("--repos", nargs="+", type=Path, default=None, help="explicit repository paths for --portfolio mode")
 
     rc_p = sub.add_parser("recall", help="query hybrid local FTS5 anchor-and-bridge memory across SwarmCNS cards, decisions, and specs")
-    rc_p.add_argument("query", nargs="?", default=None, help="search query string (optional when --backfill-hebbian is passed)")
+    rc_p.add_argument("query", nargs="?", default=None, help="search query string (optional when --backfill-hebbian, --sync-hebbian, or --consolidate is passed)")
     rc_p.add_argument("--epic", default=None, help="filter results to a specific epic ID or path")
     rc_p.add_argument("--backfill-hebbian", dest="backfill_hebbian", action="store_true", help="idempotently seed Hebbian reinforcement for verified structural citations on already-completed (status: done) cards using their real completion dates")
+    rc_p.add_argument("--sync-hebbian", dest="sync_hebbian", action="store_true", help="two-way Git-synced CRDT merge & export of privacy-partitioned Hebbian weights (.cns-hebbian/)")
     rc_p.add_argument("--consolidate", dest="consolidate", action="store_true", help="run opt-in observational memory consolidation pass over aged board archives, closed epics, and Negative Memory")
     rc_p.add_argument("--dry-run", dest="dry_run", action="store_true", help="with --consolidate: compute deterministic stats without persisting digests")
     rc_p.add_argument("--scope", dest="consolidate_scope", default=None, help="with --consolidate: scope filter (public, private, repo_private, local_private, or custom ScopeId)")
@@ -32164,6 +32172,7 @@ def _main_bound(
                     epic_filt = load_epic(cand_ef).name
             want_consolidate = bool(getattr(args, "consolidate", False))
             want_backfill = bool(getattr(args, "backfill_hebbian", False))
+            want_sync_hebbian = bool(getattr(args, "sync_hebbian", False))
             rc_query = getattr(args, "query", None)
             if want_consolidate:
                 try:
@@ -32191,8 +32200,9 @@ def _main_bound(
                 else:
                     print(_cns_recall.format_consolidation_text(c_res))
                 return 0
-            if not want_backfill and not (rc_query and str(rc_query).strip()):
-                raise CnsError("recall requires a search query (or pass --backfill-hebbian / --consolidate)")
+            if not want_backfill and not want_sync_hebbian and not (rc_query and str(rc_query).strip()):
+                raise CnsError("recall requires a search query (or pass --backfill-hebbian / --sync-hebbian / --consolidate)")
+            bf_res: dict[str, Any] | None = None
             if want_backfill:
                 try:
                     bf_res = _cns_recall.backfill_verified_card_citations(
@@ -32204,7 +32214,7 @@ def _main_bound(
                     )
                 except _cns_recall.RecallError as exc:
                     raise CnsError(str(exc)) from exc
-                if not (rc_query and str(rc_query).strip()):
+                if not want_sync_hebbian and not (rc_query and str(rc_query).strip()):
                     if args.as_json:
                         print(json.dumps(bf_res, indent=2))
                     else:
@@ -32218,6 +32228,41 @@ def _main_bound(
                             )
                             + f") across {bf_res['done_cards_scanned']} completed card(s); "
                             f"{bf_res['edges_skipped_existing']} already reinforced."
+                        )
+                    return 0
+            if want_sync_hebbian:
+                try:
+                    sync_viewer = _cns_recall.resolve_viewer_context(
+                        exclude_private=bool(getattr(args, "exclude_private", False)),
+                        requested_scopes=getattr(args, "scopes", None),
+                        default_exclude_private=False,
+                    )
+                    eff_sync_excl = bool(
+                        sync_viewer.is_static_export
+                        or cns_storage.SCOPE_REPO_PRIVATE not in sync_viewer.visible
+                    )
+                    sync_res = _cns_recall.sync_hebbian_crdt(
+                        rc_repo,
+                        exclude_private=eff_sync_excl,
+                        refresh=not want_backfill,
+                    )
+                except (_cns_recall.RecallError, cns_storage.StorageError, ValueError) as exc:
+                    raise CnsError(str(exc)) from exc
+                if not (rc_query and str(rc_query).strip()):
+                    if args.as_json:
+                        out_payload = {"sync": sync_res, "backfill": bf_res} if bf_res is not None else sync_res
+                        print(json.dumps(out_payload, indent=2))
+                    else:
+                        if bf_res is not None:
+                            print(
+                                f"Backfilled Hebbian verified citations: {bf_res['total_edges_seeded']} edge(s) seeded "
+                                f"across {bf_res['done_cards_scanned']} completed card(s)."
+                            )
+                        print(
+                            f"Synced CRDT Hebbian memory (device={sync_res['device_id']}): "
+                            f"merged {sync_res['public_merged']} public / {sync_res['shared_merged']} shared; "
+                            f"exported {sync_res['public_exported']} public / {sync_res['shared_exported']} shared "
+                            f"({len(sync_res['written_files'])} file(s))."
                         )
                     return 0
             try:

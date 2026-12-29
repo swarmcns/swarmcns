@@ -6416,6 +6416,8 @@ def build_or_refresh_recall_index(
                                 "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
                                 ("hebbian_backfill_v", HEBBIAN_BACKFILL_MARKER),
                             )
+            if (root / ".cns-hebbian").is_dir():
+                _import_hebbian_crdt_logs_in_conn(conn, root)
             conn.commit()
             total_docs = int(conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0])
             public_docs = int(conn.execute("SELECT COUNT(*) FROM fts_public").fetchone()[0])
@@ -8917,8 +8919,9 @@ def query_recall(
     is_static_export = eff_static
 
     if shard_provider is not None:
-        return _query_recall_via_shard_provider(
-            root=_resolve_repo_root(repo_root),
+        sp_root = _resolve_repo_root(repo_root)
+        sp_res = _query_recall_via_shard_provider(
+            root=sp_root,
             shard_provider=shard_provider,
             eff_viewer=eff_viewer,
             query=query,
@@ -8936,6 +8939,25 @@ def query_recall(
             gate_base=gate_base,
             caller_scope=caller_scope,
             lattice=lattice,
+        )
+        return _merge_extension_enclave_recall(
+            sp_res,
+            root=sp_root,
+            query=query,
+            limit=max(1, int(limit)),
+            exclude_private=bool(eff_exclude_private),
+            is_static_export=bool(eff_static),
+            viewer=eff_viewer,
+            epic=epic,
+            reviewed_only=bool(reviewed_only),
+            no_decay=bool(no_decay),
+            half_life_days=float(half_life_days),
+            decay_floor=eff_decay_floor,
+            graph_weight=eff_graph_weight,
+            reinforce=eff_reinforce,
+            semantic=bool(semantic),
+            local_handle="",
+            team_cfg=None,
         )
 
     root = _resolve_repo_root(repo_root)
@@ -9103,7 +9125,7 @@ def query_recall(
         )
     if use_auto_shards and auto_provider is not None:
         try:
-            return _query_recall_via_shard_provider(
+            auto_res = _query_recall_via_shard_provider(
                 root=root,
                 shard_provider=auto_provider,
                 eff_viewer=eff_viewer,
@@ -9128,6 +9150,39 @@ def query_recall(
             )
         finally:
             auto_provider.close_all()
+        if (
+            int((auto_res.get("meta") or {}).get("hebbian_edges_reinforced") or 0) > 0
+            and not eff_static
+            and _hebbian_sync_enabled_in_config(root)
+        ):
+            try:
+                sync_hebbian_crdt(
+                    root,
+                    exclude_private=bool(eff_exclude_private),
+                    import_only=False,
+                    refresh=False,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        return _merge_extension_enclave_recall(
+            auto_res,
+            root=root,
+            query=query,
+            limit=max(1, int(limit)),
+            exclude_private=bool(eff_exclude_private),
+            is_static_export=bool(eff_static),
+            viewer=eff_viewer,
+            epic=epic,
+            reviewed_only=bool(reviewed_only),
+            no_decay=bool(no_decay),
+            half_life_days=float(half_life_days),
+            decay_floor=eff_decay_floor,
+            graph_weight=eff_graph_weight,
+            reinforce=eff_reinforce,
+            semantic=bool(semantic),
+            local_handle="",
+            team_cfg=None,
+        )
 
     # Load live privacy, security, and ResultsLedger context OUTSIDE recall_index_lock
     is_doc_live_private = _build_live_privacy_checker(root)
@@ -9149,10 +9204,14 @@ def query_recall(
     semantic_used = False
     semantic_error: str | None = None
 
+    class _EmptyRecallConn(Exception):
+        pass
+
+    empty_conn_res: dict[str, Any] | None = None
     with recall_index_lock(root):
         conn = _open_recall_db(root, create=False)
         if conn is None:
-            return {
+            empty_conn_res = {
                 "query": query,
                 "groups": empty_groups,
                 "anchors": [],
@@ -9164,6 +9223,8 @@ def query_recall(
                     "total_hits": 0,
                     "bridge_count": 0,
                     "exclude_private": bool(exclude_private),
+                    "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+                    "visible_scopes": sorted(eff_viewer.visible),
                     "reviewed_only": bool(reviewed_only),
                     "is_static_export": False,
                     "no_decay": bool(no_decay),
@@ -9177,7 +9238,7 @@ def query_recall(
                     "reinforce_enabled": eff_reinforce,
                     "hebbian_edges_boosted": 0,
                     "hebbian_edges_reinforced": 0,
-                "hebbian_neighbor_exposures_recorded": 0,
+                    "hebbian_neighbor_exposures_recorded": 0,
                     "salience_applied": False,
                     "contradictions": [],
                     "refutations": [],
@@ -9185,8 +9246,9 @@ def query_recall(
                     "visibility_decision": gate_base,
                 },
             }
-
         try:
+            if conn is None:
+                raise _EmptyRecallConn()
             doc_records: dict[str, sqlite3.Row] = {
                 str(r["doc_id"]): r
                 for r in conn.execute("SELECT * FROM docs").fetchall()
@@ -10062,10 +10124,45 @@ def query_recall(
                                 "dst_card_id": str(doc_records[did]["card_id"]),
                             }
                         )
+        except _EmptyRecallConn:
+            pass
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
-    return {
+    if empty_conn_res is not None:
+        return _merge_extension_enclave_recall(
+            empty_conn_res,
+            root=root,
+            query=query,
+            limit=eff_limit,
+            exclude_private=bool(exclude_private),
+            is_static_export=bool(is_static_export),
+            viewer=eff_viewer,
+            epic=epic,
+            reviewed_only=bool(reviewed_only),
+            no_decay=bool(no_decay),
+            half_life_days=float(half_life_days),
+            decay_floor=eff_decay_floor,
+            graph_weight=eff_graph_weight,
+            reinforce=eff_reinforce,
+            semantic=bool(semantic),
+            local_handle=local_handle,
+            team_cfg=team_cfg,
+        )
+
+    if hebbian_edges_reinforced > 0 and not is_static_export and _hebbian_sync_enabled_in_config(root):
+        try:
+            sync_hebbian_crdt(
+                root,
+                exclude_private=bool(exclude_private),
+                import_only=False,
+                refresh=False,
+            )
+        except Exception:  # noqa: BLE001 — never fail a recall query on optional CRDT export
+            pass
+
+    result = {
         "query": query,
         "groups": groups,
         "anchors": anchors,
@@ -10100,6 +10197,819 @@ def query_recall(
             "visibility_decision": gate_base,
             "source_id": cns_config.format_source_id(root, "recall"),
         },
+    }
+    return _merge_extension_enclave_recall(
+        result,
+        root=root,
+        query=query,
+        limit=eff_limit,
+        exclude_private=bool(exclude_private),
+        is_static_export=bool(is_static_export),
+        viewer=eff_viewer,
+        epic=epic,
+        reviewed_only=bool(reviewed_only),
+        no_decay=bool(no_decay),
+        half_life_days=float(half_life_days),
+        decay_floor=eff_decay_floor,
+        graph_weight=eff_graph_weight,
+        reinforce=eff_reinforce,
+        semantic=bool(semantic),
+        local_handle=local_handle,
+        team_cfg=team_cfg,
+    )
+
+
+def _safe_finite_float(val: Any, default: float = 0.0, *, lo: float | None = None, hi: float | None = None) -> float:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    if lo is not None and num < lo:
+        num = lo
+    if hi is not None and num > hi:
+        num = hi
+    return num
+
+
+def _merge_extension_enclave_recall(
+    result: dict[str, Any],
+    *,
+    root: Path,
+    query: str,
+    limit: int,
+    exclude_private: bool,
+    is_static_export: bool,
+    viewer: cns_storage.ViewerContext,
+    epic: str | None = None,
+    reviewed_only: bool = False,
+    no_decay: bool,
+    half_life_days: float,
+    decay_floor: float,
+    graph_weight: float,
+    reinforce: bool,
+    semantic: bool,
+    local_handle: str,
+    team_cfg: Any,
+) -> dict[str, Any]:
+    """Optionally merge authorized federated recall hits from trusted ``register_recall_shard_providers`` extensions.
+
+    Fail-closed invariants:
+    - Never runs when ``is_static_export=True``, ``exclude_private=True``, or ``viewer`` lacks
+      enclave clearance (neither ``local_private`` nor any ``mount:*`` scope).
+    - Rejects symlinked ``.cns-enclaves`` directories; zero overhead when absent.
+    - Never lets extension errors or malformed payloads break plaintext recall.
+    - Force-overwrites ``is_private=True``, ``visibility="private"``, ``visibility_decision``,
+      and an isolated non-public ``scope_id`` on every merged hit (anti-spoofing).
+    """
+    if is_static_export or exclude_private:
+        return result
+    viewer_has_local_priv = cns_storage.SCOPE_LOCAL_PRIVATE in viewer.visible
+    viewer_mount_scopes = {s for s in viewer.visible if s.startswith("mount:")}
+    if not viewer_has_local_priv and not viewer_mount_scopes:
+        return result
+    enc_dir = root / ".cns-enclaves"
+    if os.path.islink(str(enc_dir)) or enc_dir.is_symlink() or not enc_dir.is_dir():
+        return result
+    try:
+        _assert_no_symlink_or_escape(enc_dir, boundary_root=root, label=".cns-enclaves")
+    except (OSError, RecallSecurityError):
+        return result
+    try:
+        try:
+            import cns_extensions as _cns_ext  # noqa: PLC0415
+        except ImportError:
+            from . import cns_extensions as _cns_ext  # type: ignore[no-redef] # noqa: PLC0415
+        if not _cns_ext.has_installed_extensions():
+            return result
+        accepted, _rejections = _cns_ext.invoke_recall_shard_hooks(
+            {"repo_root": str(root)},
+            repo_root=root,
+        )
+    except Exception:  # noqa: BLE001 — fail-closed on extension discovery error
+        return result
+
+    if not accepted:
+        return result
+
+    enclaves_queried: list[str] = []
+    enclaves_locked: list[str] = []
+    enclave_errors: list[str] = []
+    merged_anchors: list[dict[str, Any]] = list(result.get("anchors") or [])
+    seen_doc_ids: set[str] = {str(a.get("doc_id") or "") for a in merged_anchors}
+    enclave_doc_ids: set[str] = set()
+    extra_hebbian_reinforced = 0
+    epic_filter_norm = str(epic or "").strip().lower()
+
+    for _pid, entry in sorted(accepted.items()):
+        provider = entry.get("provider") if isinstance(entry, Mapping) else None
+        query_fn = getattr(provider, "query_enclave_recall", None)
+        if not callable(query_fn):
+            continue
+        try:
+            ext_res = query_fn(
+                repo_root=root,
+                query=query,
+                limit=limit,
+                exclude_private=False,
+                viewer=viewer,
+                no_decay=no_decay,
+                half_life_days=half_life_days,
+                decay_floor=decay_floor,
+                graph_weight=graph_weight,
+                reinforce=reinforce,
+                semantic=semantic,
+            )
+        except Exception as exc:  # noqa: BLE001 — fail-closed per provider
+            enclave_errors.append(f"{_pid}:{type(exc).__name__}")
+            continue
+        if not isinstance(ext_res, Mapping):
+            continue
+        for h in ext_res.get("enclaves_queried") or ():
+            hs = str(h).strip()
+            if hs and hs not in enclaves_queried:
+                enclaves_queried.append(hs)
+        for h in ext_res.get("enclaves_locked") or ():
+            hs = str(h).strip()
+            if hs and hs not in enclaves_locked:
+                enclaves_locked.append(hs)
+        for err_s in ext_res.get("errors") or ():
+            es = str(err_s).strip()
+            if es:
+                enclave_errors.append(es)
+        try:
+            extra_hebbian_reinforced += max(0, int(ext_res.get("hebbian_edges_reinforced") or 0))
+        except (TypeError, ValueError):
+            pass
+        for raw_hit in ext_res.get("anchors") or ():
+            if not isinstance(raw_hit, Mapping):
+                continue
+            try:
+                did = str(raw_hit.get("doc_id") or "").strip()
+                if not did or did in seen_doc_ids:
+                    continue
+                # Defense-in-depth: never accept bulk hits claiming to originate from a non-indexed enclave.
+                if str(raw_hit.get("index_mode") or "").strip().lower() == "none":
+                    continue
+                enc_handle = str(raw_hit.get("enclave_handle") or "").strip()
+                if not enc_handle or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", enc_handle):
+                    continue
+                if epic_filter_norm and enc_handle.lower() != epic_filter_norm:
+                    continue
+                if reviewed_only and str(raw_hit.get("review_status") or "").strip().lower() != "reviewed":
+                    continue
+                forced_scope = f"mount:{enc_handle}"
+                if not viewer_has_local_priv and forced_scope not in viewer_mount_scopes:
+                    continue
+                hit = dict(raw_hit)
+                grp = str(hit.get("group") or "active")
+                if grp not in _GROUP_KEYS:
+                    grp = "active"
+                hit["group"] = grp
+                # Force-overwrite security-critical fields (never trust extension-supplied visibility/scope).
+                hit["is_private"] = True
+                hit["visibility"] = "private"
+                hit["visibility_decision"] = "allow_enclave_decrypted"
+                hit["scope_id"] = forced_scope
+                hit["enclave_handle"] = enc_handle
+                hit["score"] = _safe_finite_float(hit.get("score"), default=0.0, lo=0.0)
+                hit["updated_epoch"] = _safe_finite_float(hit.get("updated_epoch"), default=0.0, lo=0.0)
+                hit["title"] = str(hit.get("title") or did)
+                hit["snippet"] = str(hit.get("snippet") or hit["title"])
+                hit["rel_path"] = str(hit.get("rel_path") or f"enclave://{enc_handle}/{hit.get('logical_key') or did}")
+                hit["kind"] = str(hit.get("kind") or "enclave_card")
+                hit["epic_id"] = enc_handle
+                hit["card_id"] = str(hit.get("logical_key") or did)
+                hit["status"] = str(hit.get("status") or "active")
+                hit.setdefault("contradicts", [])
+                hit.setdefault("refutes", [])
+                hit.setdefault("refuted_by", [])
+                hit.setdefault("is_contested", False)
+                hit.setdefault("is_refuted", False)
+                hit.setdefault("superseded_by", [])
+                hit.setdefault("redirected_from", [])
+                merged_anchors.append(hit)
+                seen_doc_ids.add(did)
+                enclave_doc_ids.add(did)
+            except Exception as exc:  # noqa: BLE001 — isolate malformed hit
+                enclave_errors.append(f"{_pid}:hit:{type(exc).__name__}")
+                continue
+
+    meta = result.get("meta")
+    if enclave_doc_ids:
+        try:
+            merged_anchors.sort(
+                key=lambda item: (
+                    -_safe_finite_float(item.get("score"), default=0.0),
+                    -_safe_finite_float(item.get("updated_epoch"), default=0.0),
+                    str(item.get("doc_id") or ""),
+                )
+            )
+            final_anchors = merged_anchors[:limit]
+            final_groups: dict[str, list[dict[str, Any]]] = {k: [] for k in _GROUP_KEYS}
+            for item in final_anchors:
+                g_key = str(item.get("group") or "active")
+                final_groups[g_key if g_key in final_groups else "active"].append(item)
+            final_fenced = [
+                _build_fenced_hit(
+                    doc=a,
+                    author=str(a.get("author") or ""),
+                    local_handle=local_handle,
+                    team_cfg=team_cfg,
+                )
+                for a in final_anchors
+            ]
+            result["anchors"] = final_anchors
+            result["groups"] = final_groups
+            result["fenced_hits"] = final_fenced
+            retained_enclave_hits = sum(1 for a in final_anchors if str(a.get("doc_id") or "") in enclave_doc_ids)
+            if isinstance(meta, dict):
+                meta["total_hits"] = len(final_anchors)
+        except Exception as exc:  # noqa: BLE001 — preserve plaintext recall result on unexpected merge error
+            enclave_errors.append(f"merge:{type(exc).__name__}")
+            retained_enclave_hits = 0
+    else:
+        retained_enclave_hits = 0
+
+    if isinstance(meta, dict):
+        meta["enclaves_queried"] = sorted(enclaves_queried)
+        meta["enclaves_locked"] = sorted(enclaves_locked)
+        meta["enclave_hits_merged"] = retained_enclave_hits
+        if extra_hebbian_reinforced:
+            meta["hebbian_edges_reinforced"] = int(meta.get("hebbian_edges_reinforced") or 0) + extra_hebbian_reinforced
+        if enclave_errors:
+            meta["enclave_recall_errors"] = enclave_errors
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Git-Synced CRDT Hebbian Memory (.cns-hebbian/{public,shared}/<device>.jsonl)
+# ---------------------------------------------------------------------------
+
+HEBBIAN_CRDT_DIR_NAME = ".cns-hebbian"
+MAX_HEBBIAN_CRDT_FILE_BYTES = 4 * 1024 * 1024
+MAX_HEBBIAN_CRDT_HITS = 1_000_000.0
+_HEBBIAN_DEVICE_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def _resolve_hebbian_device_id(repo_root: Path, actor_id: str | None = None) -> str:
+    raw = str(actor_id or "").strip()
+    if not raw:
+        try:
+            cfg = cns_config.load_repo_config(repo_root=repo_root)
+            loc = cns_config.resolve_local_identity(repo_root, cfg) if isinstance(cfg, dict) else {}
+            raw = str((loc or {}).get("handle") or "").strip()
+        except Exception:  # noqa: BLE001
+            raw = ""
+    if not raw:
+        # Never embed raw local hostname (may contain personal name) into Git-tracked filenames.
+        host = socket.gethostname() or "local"
+        digest = hashlib.sha256(f"hebbian-dev\x00{host}\x00{repo_root.name}".encode("utf-8")).hexdigest()[:12]
+        raw = f"dev-{digest}"
+    clean = _HEBBIAN_DEVICE_RE.sub("-", raw).strip("-._")[:48]
+    return clean or "dev-local"
+
+
+def _repo_allows_shared_hebbian_log(repo_root: Path) -> bool:
+    """Only ``private_team`` / ``local_only`` repos may track ``repo_private`` Hebbian edges."""
+    try:
+        policy = cns_privacy.load_privacy_policy(repo_root)
+        posture = str(policy.get("repo_posture") or "").strip().lower()
+        return posture in ("private_team", "local_only")
+    except Exception:  # noqa: BLE001 — fail closed
+        return False
+
+
+def _hebbian_sync_enabled_in_config(repo_root: Path) -> bool:
+    """Return True iff repo config opts into Git-synced CRDT Hebbian export (``recall.hebbian_sync: true``)."""
+    try:
+        cfg = cns_config.load_repo_config(repo_root=repo_root)
+        rec = cfg.get("recall") if isinstance(cfg, dict) else None
+        if isinstance(rec, dict):
+            return bool(rec.get("hebbian_sync", False))
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _is_forbidden_crdt_identifier(raw_id_or_rel: str, *, extra_private_roots: Sequence[str] = ()) -> bool:
+    s = str(raw_id_or_rel or "").strip().replace("\\", "/")
+    if not s:
+        return True
+    low = s.lower()
+    if low.startswith("enclave:") or _is_local_private_rel_posix(low):
+        return True
+    for needle in (
+        ".cns-local/",
+        ".eos-local/",
+        ".cns-board/",
+        ".cns-chat/",
+        ".cns-enclaves/",
+        "internal/private/",
+        "internal/founder-private/",
+    ):
+        if needle in low or low.startswith(needle.rstrip("/")):
+            return True
+    for pfx in extra_private_roots:
+        p = str(pfx or "").strip().replace("\\", "/").strip("/").lower()
+        if p and (low == p or low.startswith(p + "/") or f"/{p}/" in f"/{low}/"):
+            return True
+    return False
+
+
+def _read_crdt_partition_per_device(
+    root: Path,
+    part_dir: Path,
+    *,
+    expected_scope: str | None = None,
+) -> dict[tuple[str, str, str], dict[str, tuple[float, float, float]]]:
+    """Read per-device G-Counter CRDT Hebbian slots from ``part_dir/*.jsonl`` via ``ArtifactStoreProvider``."""
+    if not part_dir.is_dir() or os.path.islink(str(part_dir)) or part_dir.is_symlink():
+        return {}
+    try:
+        _assert_no_symlink_or_escape(part_dir, boundary_root=root, label=part_dir.name)
+    except (OSError, RecallSecurityError):
+        return {}
+
+    per_edge_device: dict[tuple[str, str, str], dict[str, tuple[float, float, float]]] = {}
+    try:
+        reg = cns_storage.StoreRegistry.for_repo(root)
+        store = reg.get_provider(cns_storage.DEFAULT_MOUNT)
+        backend_id = store.capabilities().backend_id
+        rel_prefix = part_dir.relative_to(root).as_posix()
+        viewer = cns_storage.ViewerContext.local_cli()
+        entries = sorted(part_dir.iterdir(), key=lambda p: p.name)
+    except (OSError, ValueError, cns_storage.StorageError):
+        return {}
+
+    for fp in entries:
+        if not fp.name.endswith(".jsonl") or os.path.islink(str(fp)) or fp.is_symlink() or not fp.is_file():
+            continue
+        try:
+            _assert_no_symlink_or_escape(fp, boundary_root=part_dir, label=fp.name)
+            st = fp.stat()
+            if st.st_size <= 0 or st.st_size > MAX_HEBBIAN_CRDT_FILE_BYTES:
+                continue
+            ref = cns_storage.ObjRef(
+                backend=backend_id,
+                mount=cns_storage.DEFAULT_MOUNT,
+                logical_key=f"{rel_prefix}/{fp.name}",
+            )
+            res = store.read(ref, viewer=viewer, max_bytes=MAX_HEBBIAN_CRDT_FILE_BYTES)
+            if not isinstance(res, cns_storage.Readable):
+                continue
+            raw_text = res.as_text()
+        except (OSError, ValueError, RecallSecurityError, cns_storage.StorageError):
+            continue
+        default_dev = fp.stem
+        for line in raw_text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            src = str(rec.get("src") or "").strip()
+            dst = str(rec.get("dst") or "").strip()
+            rel = str(rec.get("rel") or "").strip()
+            if not src or not dst or not rel or src == dst:
+                continue
+            if _is_forbidden_crdt_identifier(src) or _is_forbidden_crdt_identifier(dst):
+                continue
+            if expected_scope is not None:
+                rec_scope = str(rec.get("scope") or "").strip().lower()
+                if rec_scope and rec_scope != expected_scope:
+                    continue
+            try:
+                hits = float(rec.get("hits") or 0.0)
+                org_hits = float(rec.get("organic_hits") if rec.get("organic_hits") is not None else hits)
+                last_ep = float(rec.get("last_epoch") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(hits) and math.isfinite(org_hits) and math.isfinite(last_ep)):
+                continue
+            if hits <= 0.0:
+                continue
+            hits = min(MAX_HEBBIAN_CRDT_HITS, hits)
+            org_hits = max(0.0, min(MAX_HEBBIAN_CRDT_HITS, org_hits))
+            last_ep = max(0.0, last_ep)
+            dev = str(rec.get("device") or default_dev).strip() or default_dev
+            ekey = (src, dst, rel)
+            dev_map = per_edge_device.setdefault(ekey, {})
+            prev = dev_map.get(dev)
+            if prev is None:
+                dev_map[dev] = (hits, org_hits, last_ep)
+            else:
+                dev_map[dev] = (max(prev[0], hits), max(prev[1], org_hits), max(prev[2], last_ep))
+    return per_edge_device
+
+
+def _aggregate_crdt_per_device(
+    per_edge_device: Mapping[tuple[str, str, str], Mapping[str, tuple[float, float, float]]],
+) -> dict[tuple[str, str, str], tuple[float, float, float]]:
+    merged: dict[tuple[str, str, str], tuple[float, float, float]] = {}
+    for ekey, dev_map in per_edge_device.items():
+        tot_hits = min(MAX_HEBBIAN_CRDT_HITS, sum(v[0] for v in dev_map.values()))
+        tot_org = min(MAX_HEBBIAN_CRDT_HITS, sum(v[1] for v in dev_map.values()))
+        max_ep = max(v[2] for v in dev_map.values())
+        merged[ekey] = (tot_hits, tot_org, max_ep)
+    return merged
+
+
+def _read_crdt_partition_dir(
+    root: Path,
+    part_dir: Path,
+    *,
+    expected_scope: str | None = None,
+) -> dict[tuple[str, str, str], tuple[float, float, float]]:
+    return _aggregate_crdt_per_device(
+        _read_crdt_partition_per_device(root, part_dir, expected_scope=expected_scope)
+    )
+
+
+def _import_hebbian_crdt_logs_in_conn(
+    conn: sqlite3.Connection,
+    repo_root: Path,
+    *,
+    exclude_private: bool = False,
+) -> dict[str, int]:
+    """Merge tracked ``.cns-hebbian/`` CRDT logs monotonically into local ``recall_index.sqlite``."""
+    base_dir = repo_root / HEBBIAN_CRDT_DIR_NAME
+    if not base_dir.is_dir() or os.path.islink(str(base_dir)) or base_dir.is_symlink():
+        return {"public_merged": 0, "shared_merged": 0}
+    try:
+        _assert_no_symlink_or_escape(base_dir, boundary_root=repo_root, label=HEBBIAN_CRDT_DIR_NAME)
+    except (OSError, RecallSecurityError):
+        return {"public_merged": 0, "shared_merged": 0}
+
+    _ensure_hebbian_tables(conn)
+    _ensure_hebbian_source_columns(conn)
+    now_ep = datetime.now(timezone.utc).timestamp()
+
+    def _merge_into_table(table_name: str, aggregated: dict[tuple[str, str, str], tuple[float, float, float]]) -> int:
+        if not aggregated:
+            return 0
+        tcols = _table_columns(conn, table_name)
+        has_src = "source" in tcols and "organic_hits" in tcols
+        count = 0
+        for (src, dst, rel), (crdt_hits, crdt_org, crdt_ep) in aggregated.items():
+            row = conn.execute(
+                f"SELECT hits, last_traversed_epoch{', organic_hits' if has_src else ''} "
+                f"FROM {table_name} WHERE src_id = ? AND dst_id = ? AND rel = ?",
+                (src, dst, rel),
+            ).fetchone()
+            cur_hits = float(row["hits"]) if row is not None else 0.0
+            cur_ep = float(row["last_traversed_epoch"]) if row is not None else 0.0
+            cur_org = float(row["organic_hits"]) if (row is not None and has_src) else 0.0
+            new_hits = max(cur_hits, crdt_hits)
+            new_org = max(cur_org, crdt_org)
+            new_ep = max(cur_ep, crdt_ep)
+            if row is None or new_hits > cur_hits + 1e-9 or new_ep > cur_ep + 1e-9 or new_org > cur_org + 1e-9:
+                _, boost = compute_hebbian_edge_boost(new_hits, last_traversed_epoch=new_ep, now_epoch=now_ep)
+                if has_src:
+                    conn.execute(
+                        f"INSERT OR REPLACE INTO {table_name}"
+                        "(src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch, source, organic_hits) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'crdt_sync', ?)",
+                        (src, dst, rel, new_hits, boost, new_ep, new_org),
+                    )
+                else:
+                    conn.execute(
+                        f"INSERT OR REPLACE INTO {table_name}"
+                        "(src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (src, dst, rel, new_hits, boost, new_ep),
+                    )
+                count += 1
+        return count
+
+    pub_agg = _read_crdt_partition_dir(repo_root, base_dir / "public", expected_scope="public")
+    pub_merged = _merge_into_table("edge_reinforcement_public", pub_agg)
+
+    shared_merged = 0
+    if (not exclude_private) and _repo_allows_shared_hebbian_log(repo_root):
+        shared_agg = _read_crdt_partition_dir(repo_root, base_dir / "shared", expected_scope="repo_private")
+        shared_merged = _merge_into_table("edge_reinforcement_private", shared_agg)
+
+    return {"public_merged": pub_merged, "shared_merged": shared_merged}
+
+
+def sync_hebbian_crdt(
+    repo_root: Path | str,
+    *,
+    actor_id: str | None = None,
+    exclude_private: bool = False,
+    import_only: bool = False,
+    refresh: bool = True,
+) -> dict[str, Any]:
+    """Two-way idempotent, privacy-partitioned Git CRDT sync for Hebbian reinforcement weights."""
+    root = _resolve_repo_root(repo_root)
+    if refresh:
+        build_or_refresh_recall_index(root)
+    device_id = _resolve_hebbian_device_id(root, actor_id=actor_id)
+    allow_shared = (not exclude_private) and _repo_allows_shared_hebbian_log(root)
+
+    # Load live privacy context and peer per-device CRDT slots OUTSIDE recall_index_lock
+    # so this device exports ONLY its own monotonic G-Counter slot (preventing Fibonacci double-counting).
+    policy = cns_privacy.load_privacy_policy(root)
+    priv_root_str = str(policy.get("private_storage_root") or cns_privacy.DEFAULT_PRIVATE_STORAGE_ROOT)
+    extra_priv_roots = (priv_root_str,) if priv_root_str else ()
+    is_doc_live_private = _build_live_privacy_checker(root)
+
+    base_dir = root / HEBBIAN_CRDT_DIR_NAME
+    pub_peer_map = _read_crdt_partition_per_device(root, base_dir / "public", expected_scope="public")
+    shared_peer_map = (
+        _read_crdt_partition_per_device(root, base_dir / "shared", expected_scope="repo_private")
+        if allow_shared
+        else {}
+    )
+
+    pub_rows_out: list[dict[str, Any]] = []
+    shared_rows_out: list[dict[str, Any]] = []
+    skipped_local_private = 0
+    candidate_shared_rows: list[tuple[str, str, str, float, float, float, dict[str, Any], dict[str, Any]]] = []
+
+    with recall_index_lock(root):
+        conn = _open_recall_db(root, create=True)
+        assert conn is not None
+        try:
+            merged_stats = _import_hebbian_crdt_logs_in_conn(conn, root, exclude_private=exclude_private)
+            conn.commit()
+            if not import_only:
+                doc_info: dict[str, dict[str, Any]] = {}
+                existing_tbls = _get_existing_tables(conn)
+                meta_by_id: dict[str, dict[str, Any]] = {}
+                if "doc_meta" in existing_tbls:
+                    for mrow in conn.execute("SELECT doc_id, meta_json FROM doc_meta").fetchall():
+                        try:
+                            meta_by_id[str(mrow["doc_id"])] = json.loads(str(mrow["meta_json"] or "{}"))
+                        except ValueError:
+                            meta_by_id[str(mrow["doc_id"])] = {}
+                if "docs" in existing_tbls:
+                    for drow in conn.execute(
+                        "SELECT doc_id, epic_id, scope_id, rel_path, visibility, is_private FROM docs"
+                    ).fetchall():
+                        did_s = str(drow["doc_id"])
+                        doc_info[did_s] = {
+                            "doc_id": did_s,
+                            "epic_id": str(drow["epic_id"] or ""),
+                            "scope_id": str(drow["scope_id"] or ""),
+                            "rel_path": str(drow["rel_path"] or ""),
+                            "visibility": str(drow["visibility"] or "").strip().lower(),
+                            "is_private": int(drow["is_private"] or 0),
+                            "meta": meta_by_id.get(did_s) or {},
+                        }
+
+                def _endpoint_allowed_for_public(did: str) -> bool:
+                    # Fail-closed allowlist: endpoint MUST exist in live docs, be non-private, and public scope.
+                    info = doc_info.get(did)
+                    if info is None:
+                        return False
+                    if _is_forbidden_crdt_identifier(did, extra_private_roots=extra_priv_roots):
+                        return False
+                    if _is_forbidden_crdt_identifier(info["rel_path"], extra_private_roots=extra_priv_roots):
+                        return False
+                    if info["is_private"] or info["scope_id"] != cns_storage.SCOPE_PUBLIC:
+                        return False
+                    if info["visibility"] not in ("", "public"):
+                        return False
+                    try:
+                        if is_doc_live_private(info, info["meta"], force_disk_check=True):
+                            return False
+                    except Exception:  # noqa: BLE001 — fail closed
+                        return False
+                    return True
+
+                def _endpoint_precheck_for_shared(did: str) -> dict[str, Any] | None:
+                    info = doc_info.get(did)
+                    if info is None:
+                        return None
+                    if _is_forbidden_crdt_identifier(did, extra_private_roots=extra_priv_roots):
+                        return None
+                    if _is_forbidden_crdt_identifier(info["rel_path"], extra_private_roots=extra_priv_roots):
+                        return None
+                    if ":" in info["scope_id"]:
+                        return None
+                    meta_sc = str(info["meta"].get("scope_id") or "").strip().lower()
+                    if ":" in meta_sc:
+                        return None
+                    return info
+
+                def _compute_self_slot(
+                    ekey: tuple[str, str, str],
+                    db_hits: float,
+                    db_org: float,
+                    peer_map: Mapping[tuple[str, str, str], Mapping[str, tuple[float, float, float]]],
+                ) -> tuple[float, float]:
+                    dev_slots = peer_map.get(ekey) or {}
+                    prev_self = dev_slots.get(device_id)
+                    prev_self_hits = prev_self[0] if prev_self is not None else 0.0
+                    prev_self_org = prev_self[1] if prev_self is not None else 0.0
+                    others_hits = sum(v[0] for d, v in dev_slots.items() if d != device_id)
+                    others_org = sum(v[1] for d, v in dev_slots.items() if d != device_id)
+                    self_hits = max(prev_self_hits, max(0.0, db_hits - others_hits))
+                    self_org = max(prev_self_org, max(0.0, db_org - others_org))
+                    return (
+                        min(MAX_HEBBIAN_CRDT_HITS, self_hits),
+                        min(MAX_HEBBIAN_CRDT_HITS, self_org),
+                    )
+
+                for r in conn.execute(
+                    "SELECT src_id, dst_id, rel, hits, last_traversed_epoch, organic_hits "
+                    "FROM edge_reinforcement_public ORDER BY src_id, dst_id, rel"
+                ).fetchall():
+                    src_s, dst_s, rel_s = str(r["src_id"]), str(r["dst_id"]), str(r["rel"])
+                    if not (_endpoint_allowed_for_public(src_s) and _endpoint_allowed_for_public(dst_s)):
+                        skipped_local_private += 1
+                        continue
+                    self_h, self_o = _compute_self_slot(
+                        (src_s, dst_s, rel_s),
+                        float(r["hits"]),
+                        float(r["organic_hits"]),
+                        pub_peer_map,
+                    )
+                    if self_h <= 0.0:
+                        continue
+                    pub_rows_out.append(
+                        {
+                            "device": device_id,
+                            "dst": dst_s,
+                            "hits": round(self_h, 6),
+                            "last_epoch": round(float(r["last_traversed_epoch"]), 3),
+                            "organic_hits": round(self_o, 6),
+                            "rel": rel_s,
+                            "scope": "public",
+                            "src": src_s,
+                        }
+                    )
+                if allow_shared:
+                    for r in conn.execute(
+                        "SELECT src_id, dst_id, rel, hits, last_traversed_epoch, organic_hits "
+                        "FROM edge_reinforcement_private ORDER BY src_id, dst_id, rel"
+                    ).fetchall():
+                        src_s, dst_s, rel_s = str(r["src_id"]), str(r["dst_id"]), str(r["rel"])
+                        src_info = _endpoint_precheck_for_shared(src_s)
+                        dst_info = _endpoint_precheck_for_shared(dst_s)
+                        if src_info is None or dst_info is None:
+                            skipped_local_private += 1
+                            continue
+                        self_h, self_o = _compute_self_slot(
+                            (src_s, dst_s, rel_s),
+                            float(r["hits"]),
+                            float(r["organic_hits"]),
+                            shared_peer_map,
+                        )
+                        if self_h <= 0.0:
+                            continue
+                        candidate_shared_rows.append(
+                            (src_s, dst_s, rel_s, self_h, self_o, float(r["last_traversed_epoch"]), src_info, dst_info)
+                        )
+        finally:
+            conn.close()
+
+    # Verify live frontmatter visibility/scope_id OUTSIDE recall_index_lock via ArtifactStoreProvider
+    # so explicit `visibility: local_private` / isolated-scope cards under tracked dirs NEVER export.
+    if allow_shared and candidate_shared_rows:
+        reg_chk = cns_storage.StoreRegistry.for_repo(root)
+        store_chk = reg_chk.get_provider(cns_storage.DEFAULT_MOUNT)
+        backend_chk = store_chk.capabilities().backend_id
+        viewer_chk = cns_storage.ViewerContext.local_cli()
+        fm_allowed_cache: dict[str, bool] = {}
+
+        def _live_frontmatter_allows_shared(rel_path: str) -> bool:
+            norm_rel = rel_path.replace("\\", "/").lstrip("/")
+            if norm_rel in fm_allowed_cache:
+                return fm_allowed_cache[norm_rel]
+            allowed_flag = False
+            try:
+                ref = cns_storage.ObjRef(
+                    backend=backend_chk,
+                    mount=cns_storage.DEFAULT_MOUNT,
+                    logical_key=norm_rel,
+                )
+                rd = store_chk.read(ref, viewer=viewer_chk, max_bytes=32768)
+                if isinstance(rd, cns_storage.Readable) and rd.scope_id in (
+                    cns_storage.SCOPE_PUBLIC,
+                    cns_storage.SCOPE_REPO_PRIVATE,
+                ):
+                    txt = rd.as_text()
+                    fm_dict: dict[str, Any] = {}
+                    if txt.startswith("---"):
+                        parts = txt.split("---", 2)
+                        if len(parts) >= 3:
+                            parsed_fm = cns_config.yaml_safe_load(parts[1])
+                            if isinstance(parsed_fm, dict):
+                                fm_dict = parsed_fm
+                    fm_vis = str(fm_dict.get("visibility") or "").strip().lower()
+                    fm_scope = str(fm_dict.get("scope_id") or "").strip().lower()
+                    fm_lp_flag = bool(fm_dict.get("local_private", False))
+                    raw_tags = fm_dict.get("tags") or []
+                    tags_norm = (
+                        {str(t).strip().lower() for t in raw_tags if str(t).strip()}
+                        if isinstance(raw_tags, (list, tuple, set))
+                        else {str(raw_tags).strip().lower()}
+                    )
+                    fm_dept = str(fm_dict.get("department") or "").strip().lower()
+                    priv_depts = {
+                        str(d).strip().lower()
+                        for d in (policy.get("scoped_private_departments") or ())
+                        if str(d).strip()
+                    }
+                    forbidden_tags = {
+                        "local_private",
+                        "local-private",
+                        "founder_private",
+                        "founder-private",
+                        "personal_private",
+                        "phi",
+                        "hr",
+                    }
+                    if (
+                        (not fm_lp_flag)
+                        and fm_vis in ("", "public", "repo_private", "tracked")
+                        and fm_scope in ("", "public", "repo_private")
+                        and not (tags_norm & forbidden_tags)
+                        and (not fm_dept or fm_dept not in priv_depts)
+                    ):
+                        allowed_flag = True
+            except Exception:  # noqa: BLE001 — fail closed on unreadable/missing/invalid artifact
+                allowed_flag = False
+            fm_allowed_cache[norm_rel] = allowed_flag
+            return allowed_flag
+
+        for src_s, dst_s, rel_s, self_h, self_o, last_ep, src_info, dst_info in candidate_shared_rows:
+            if not (
+                _live_frontmatter_allows_shared(src_info["rel_path"])
+                and _live_frontmatter_allows_shared(dst_info["rel_path"])
+            ):
+                skipped_local_private += 1
+                continue
+            shared_rows_out.append(
+                {
+                    "device": device_id,
+                    "dst": dst_s,
+                    "hits": round(self_h, 6),
+                    "last_epoch": round(last_ep, 3),
+                    "organic_hits": round(self_o, 6),
+                    "rel": rel_s,
+                    "scope": "repo_private",
+                    "src": src_s,
+                }
+            )
+
+    written_files: list[str] = []
+    if not import_only and (pub_rows_out or (allow_shared and shared_rows_out)):
+        reg = cns_storage.StoreRegistry.for_repo(root)
+        store = reg.get_provider(cns_storage.DEFAULT_MOUNT)
+        backend_id = store.capabilities().backend_id
+        if pub_rows_out:
+            pub_rel = f"{HEBBIAN_CRDT_DIR_NAME}/public/{device_id}.jsonl"
+            pub_ref = cns_storage.ObjRef(
+                backend=backend_id,
+                mount=cns_storage.DEFAULT_MOUNT,
+                logical_key=pub_rel,
+            )
+            payload = "".join(json.dumps(item, sort_keys=True, separators=(",", ":")) + "\n" for item in pub_rows_out)
+            store.write_cas(
+                pub_ref,
+                payload,
+                expected_version=cns_storage.UNCONDITIONAL,
+                scope_id=cns_storage.SCOPE_PUBLIC,
+                actor=device_id,
+            )
+            written_files.append(pub_rel)
+        if allow_shared and shared_rows_out:
+            shared_rel = f"{HEBBIAN_CRDT_DIR_NAME}/shared/{device_id}.jsonl"
+            shared_ref = cns_storage.ObjRef(
+                backend=backend_id,
+                mount=cns_storage.DEFAULT_MOUNT,
+                logical_key=shared_rel,
+            )
+            payload = "".join(json.dumps(item, sort_keys=True, separators=(",", ":")) + "\n" for item in shared_rows_out)
+            store.write_cas(
+                shared_ref,
+                payload,
+                expected_version=cns_storage.UNCONDITIONAL,
+                scope_id=cns_storage.SCOPE_REPO_PRIVATE,
+                actor=device_id,
+            )
+            written_files.append(shared_rel)
+
+    return {
+        "ok": True,
+        "device_id": device_id,
+        "allow_shared_partition": allow_shared,
+        "public_merged": merged_stats["public_merged"],
+        "shared_merged": merged_stats["shared_merged"],
+        "public_exported": len(pub_rows_out),
+        "shared_exported": len(shared_rows_out),
+        "skipped_local_private": skipped_local_private,
+        "written_files": written_files,
     }
 
 
@@ -17381,6 +18291,7 @@ __all__ = [
     "ingest_store_into_shards",
     "open_recall_shard_provider",
     "query_recall_sharded",
+    "sync_hebbian_crdt",
     "sync_mounts_to_recall_shards",
     "sync_recall_shards_from_index",
 ]

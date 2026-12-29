@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 201691536dbcc19c1fc2fdcbbba6d0025c97aa8093a086c8628c2dd7ea0485e7 -->
+<!-- cns-i18n-source-sha256: eb04f9d324d1d1b0a7fcaf902c874cff282bc3fac5e7da360d84aece659b2cb3 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Das zentrale Nervensystem für KI-Coding-Agenten](../../docs/images/swarmcns-cover.png)
 
@@ -213,10 +213,10 @@ Oder füge den **[Einstiegs-Prompt](../../instructions/GET_STARTED_PROMPT.md)** 
 
 ---
 
-## Was ist neu in `v2.15.0`
+## Was ist neu in `v2.15.1`
 
-- **Menschenlesbare Ausnahme-Triage, Auto-Sweep & `💬 Erklären` (`v2.15.0`):** Ersetzt kryptische Quarantäne-Rohausgaben durch verständliche Zusammenfassungen, Abgeschlossen-Badges, einklappbare Agenten-Rohmeldungen, 1-Klick **Alle veralteten verwerfen**, automatischen Sweep in `cns gc --shipped --apply`, Ausschluss abgeschlossener Epics vom Pin-Limit und **💬 Erklären** in Triage & Board ([`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)).
-- **Dashboard-Pop-Out & Skeptic-UX-Härtung (`v2.15.0`):** Behebt leere Pop-Out-Fenster in eingebetteten IDE-Webviews (Tab-Fallback + **Pop-Out-URL kopieren**) sowie App-Shell-Hydrierung für Module/Erweiterungen; präzisiert `--override-skeptic` im menschlichen TTY (`--agent` weglassen), meldet zu 100 % erledigte aktive Epics und verhindert `done_with_open_dependency`-Deadlocks ([`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)).
+- **Menschenlesbare Ausnahme-Triage, Auto-Sweep & `💬 Erklären` (`v2.15.1`):** Ersetzt kryptische Quarantäne-Rohausgaben durch verständliche Zusammenfassungen, Abgeschlossen-Badges, einklappbare Agenten-Rohmeldungen, 1-Klick **Alle veralteten verwerfen**, automatischen Sweep in `cns gc --shipped --apply`, Ausschluss abgeschlossener Epics vom Pin-Limit und **💬 Erklären** in Triage & Board ([`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29)).
+- **Dashboard-Pop-Out & Skeptic-UX-Härtung (`v2.15.1`):** Behebt leere Pop-Out-Fenster in eingebetteten IDE-Webviews (Tab-Fallback + **Pop-Out-URL kopieren**) sowie App-Shell-Hydrierung für Module/Erweiterungen; präzisiert `--override-skeptic` im menschlichen TTY (`--agent` weglassen), meldet zu 100 % erledigte aktive Epics und verhindert `done_with_open_dependency`-Deadlocks ([`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29)).
 
 ### Jüngste Releases
 

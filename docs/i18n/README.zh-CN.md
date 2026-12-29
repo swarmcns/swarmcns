@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 201691536dbcc19c1fc2fdcbbba6d0025c97aa8093a086c8628c2dd7ea0485e7 -->
+<!-- cns-i18n-source-sha256: eb04f9d324d1d1b0a7fcaf902c874cff282bc3fac5e7da360d84aece659b2cb3 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -213,10 +213,10 @@ cns ui
 
 ---
 
-## `v2.15.0` 更新亮点
+## `v2.15.1` 更新亮点
 
-- **人类可读异常分诊、自动清理与 `💬 解释此消息`（`v2.15.0`）：** 将难以理解的优先级洪泛原始文本替换为通俗摘要、已完成史诗徽章、可折叠原始代理消息、一键**丢弃全部过期项**、`cns gc --shipped --apply` 自动清理、已完成史诗配额排除，并在异常分诊与协调看板新增 **💬 解释此消息** 按钮 （[`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)）。
-- **控制台弹出窗口与 Skeptic 体验加固（`v2.15.0`）：** 修复内置 IDE 浏览器中弹出窗口空白问题（标签页回退 + **复制弹出链接**）及 App-Shell 模块/插件弹出水合；明确交互式终端 `--override-skeptic` 指引（省略 `--agent`），为 100% 完成的活跃史诗输出收尾提示，并阻止 `done_with_open_dependency` 死锁重开 （[`CHANGELOG.md#2150--2026-12-29`](../../CHANGELOG.md#2150--2026-12-29)）。
+- **人类可读异常分诊、自动清理与 `💬 解释此消息`（`v2.15.1`）：** 将难以理解的优先级洪泛原始文本替换为通俗摘要、已完成史诗徽章、可折叠原始代理消息、一键**丢弃全部过期项**、`cns gc --shipped --apply` 自动清理、已完成史诗配额排除，并在异常分诊与协调看板新增 **💬 解释此消息** 按钮 （[`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29)）。
+- **控制台弹出窗口与 Skeptic 体验加固（`v2.15.1`）：** 修复内置 IDE 浏览器中弹出窗口空白问题（标签页回退 + **复制弹出链接**）及 App-Shell 模块/插件弹出水合；明确交互式终端 `--override-skeptic` 指引（省略 `--agent`），为 100% 完成的活跃史诗输出收尾提示，并阻止 `done_with_open_dependency` 死锁重开 （[`CHANGELOG.md#2151--2026-12-29`](../../CHANGELOG.md#2151--2026-12-29)）。
 
 ### 近期发布
 
