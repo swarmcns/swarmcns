@@ -78,7 +78,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "CnsPodFailoverFencing.tla",
         "sim-lab --suite adaptive",
         "65536",
-        "EXTENSION_API_VERSION = \"1.2\"",
+        "EXTENSION_API_VERSION = \"1.3\"",
         "register_projection_sinks",
         "MountRelocationGateMatrix.lean",
         "PodLifecycleGateMatrix.lean",

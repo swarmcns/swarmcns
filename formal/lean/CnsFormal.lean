@@ -110,3 +110,5 @@ import CnsFormal.FalsificationPercolationGateMatrix
 import CnsFormal.RaceRollUpCommitGateMatrix
 import CnsFormal.DynamicSurgeCeremonyGateMatrix
 import CnsFormal.PodCheckpointFailoverGateMatrix
+import CnsFormal.ExternalEventWakeGateMatrix
+import CnsFormal.InboundWebhookGateMatrix

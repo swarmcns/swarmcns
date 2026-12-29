@@ -6417,6 +6417,8 @@ def _tool_promote_card(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
         gate=args.get("gate"),
         lane=args.get("lane"),
         note=args.get("note"),
+        allow_active=bool(args.get("allow_active", False)),
+        compact_source=bool(args.get("compact_source", False)),
         dry_run=dry_run,
         epic_mod=epic_mod,
     )
@@ -15321,6 +15323,8 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                     "gate": {"type": "string", "description": "Optional target gate (e.g. G1)."},
                     "lane": {"type": "string", "description": "Optional target lane."},
                     "note": {"type": "string", "description": "Optional History note."},
+                    "allow_active": {"type": "boolean", "description": "Allow promoting in_progress or blocked cards across epics (default: false)."},
+                    "compact_source": {"type": "boolean", "description": "Append source provenance to _cns/promoted_ledger.jsonl and archive the moved stub out of _cns/work/ with zero deletions (default: false)."},
                     "dry_run": {"type": "boolean", "description": "Preview planned changes without writing files (default: false)."},
                 },
                 required=["src_card_id", "from_epic", "to_epic"],

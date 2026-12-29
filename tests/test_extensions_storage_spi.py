@@ -192,9 +192,9 @@ class _DummyRecallShardProvider:
 
 
 def test_api_version_constants_and_zero_overhead_import(tmp_path: Path) -> None:
-    assert cns_extensions.EXTENSION_API_VERSION == "1.2"
+    assert cns_extensions.EXTENSION_API_VERSION == "1.3"
     assert cns_extensions.EXTENSION_API_MAJOR == 1
-    assert cns_extensions.SUPPORTED_EXTENSION_API_VERSIONS == ("1.0", "1.1", "1.2")
+    assert cns_extensions.SUPPORTED_EXTENSION_API_VERSIONS == ("1.0", "1.1", "1.2", "1.3")
     assert cns_extensions.CANONICAL_PLUGIN_ENTRY_POINT_GROUP == "swarmcns.plugins"
     assert cns_extensions.EXTENSION_ENTRY_POINT_GROUP == "cns_extensions"
     assert cns_extensions.PLUGIN_ENTRY_POINT_GROUPS == ("swarmcns.plugins", "cns_extensions")

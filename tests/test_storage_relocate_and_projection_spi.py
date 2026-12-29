@@ -545,8 +545,8 @@ def test_relocate_fail_closed_guards_and_plugin_target(tmp_path: Path) -> None:
 
 
 def test_extension_api_v12_backward_compat_and_hooks() -> None:
-    assert cns_extensions.EXTENSION_API_VERSION == "1.2"
-    assert cns_extensions.SUPPORTED_EXTENSION_API_VERSIONS == ("1.0", "1.1", "1.2")
+    assert cns_extensions.EXTENSION_API_VERSION == "1.3"
+    assert cns_extensions.SUPPORTED_EXTENSION_API_VERSIONS == ("1.0", "1.1", "1.2", "1.3")
     assert "register_projection_sinks" in cns_extensions.VALID_EXTENSION_HOOKS
     assert "relocation_hooks" in cns_extensions.VALID_EXTENSION_HOOKS
 

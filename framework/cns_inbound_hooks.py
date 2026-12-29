@@ -182,6 +182,17 @@ def _effective_body_cap(max_body_bytes: int | None) -> int:
     return min(max_body_bytes, HARD_MAX_BODY_BYTES)
 
 
+INBOUND_WEBHOOK_GATE_DECISIONS: tuple[str, ...] = (
+    "deny_board_paused",
+    "deny_oversized_body",
+    "deny_invalid_signature",
+    "deny_replay_event",
+    "deny_untrusted_handler",
+    "deny_invalid_transition",
+    "allow_dispatch",
+)
+
+
 def evaluate_inbound_webhook_gate(
     board_paused: bool,
     body_within_cap: bool,

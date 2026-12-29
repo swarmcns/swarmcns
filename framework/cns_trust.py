@@ -115,6 +115,7 @@ CORE_REQUIRED_EOS_FILES: tuple[str, ...] = (
     "cns_housekeep.py",
     "cns_routing.py",
     "cns_extensions.py",
+    "cns_inbound_hooks.py",
     "cns_ambient.py",
     "cns_openapi.py",
     "cns_preflight.py",
