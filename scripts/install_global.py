@@ -79,15 +79,31 @@ def _is_ignored_global_source(path: Path) -> bool:
     )
 
 
-def _build_official_manifest(trusted_dir: Path) -> dict[str, object]:
+LOCAL_TRUSTED_LEDGER_FILES = frozenset(
+    {
+        "OFFICIAL_MANIFEST.json",
+        "CNS_GLOBAL_SAFETY_RULE.md",
+        "git_hooks.json",
+        "OFFICIAL_SIGNERS",
+    }
+)
+
+
+def _build_official_manifest(
+    trusted_dir: Path,
+    *,
+    shipped_rel_files: set[str] | frozenset[str] | None = None,
+) -> dict[str, object]:
     file_sha256: dict[str, str] = {}
     for p in sorted(trusted_dir.rglob("*")):
         if _is_ignored_global_source(p) or not p.is_file():
             continue
         rel = p.relative_to(trusted_dir).as_posix()
-        if rel in PRESERVED_IN_REPO or rel == "OFFICIAL_MANIFEST.json" or rel == "CNS_GLOBAL_SAFETY_RULE.md":
+        if rel in PRESERVED_IN_REPO or rel in LOCAL_TRUSTED_LEDGER_FILES:
             continue
         if rel.startswith(("footers/", "instructions/")):
+            continue
+        if shipped_rel_files is not None and rel not in shipped_rel_files:
             continue
         file_sha256[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
     return {
@@ -334,7 +350,7 @@ def _sync_trusted_dir(trusted_dir: Path) -> tuple[dict[str, object], Path]:
             except OSError:
                 pass
 
-    manifest = _build_official_manifest(trusted_dir)
+    manifest = _build_official_manifest(trusted_dir, shipped_rel_files=current_rel_files)
     _staged_v19_core = frozenset(
         {
             "cns_remote_transport.py",

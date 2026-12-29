@@ -1217,3 +1217,49 @@ def test_verify_repo_security_include_global_false_never_touches_global_home(
     rep = cns_trust.verify_repo_security(repo, include_global=False)
     assert rep["ok"] is True
     assert rep["critical_findings"] == []
+
+
+def test_install_global_upgrade_excludes_local_git_hooks_ledger_from_official_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Out-of-repo trusted ledgers (git_hooks.json, OFFICIAL_SIGNERS) must never pollute OFFICIAL_MANIFEST.json."""
+    fake_home = tmp_path / "home"
+    cns_prefix = fake_home / ".cns"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("CNS_GLOBAL_HOME", str(cns_prefix))
+    subprocess.run(
+        [sys.executable, str(SCRIPTS / "install_global.py"), "--prefix", str(cns_prefix), "--no-restart-service"],
+        check=True,
+        capture_output=True,
+    )
+    repo = tmp_path / "hooked_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        [sys.executable, str(SCRIPTS / "install.py"), "--destination", str(repo)],
+        check=True,
+        capture_output=True,
+    )
+    hook_file = repo / ".git" / "hooks" / "pre-commit"
+    hook_file.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hook_file.chmod(0o755)
+    cns_trust.approve_all_git_hooks(repo, approved_by="owner", global_home=cns_prefix)
+    hooks_ledger = cns_prefix / "trusted" / "git_hooks.json"
+    assert hooks_ledger.is_file()
+    (cns_prefix / "trusted" / "OFFICIAL_SIGNERS").write_text("owner ssh-ed25519 AAAA\n", encoding="utf-8")
+
+    # Re-run --upgrade after local ledgers exist in trusted/
+    subprocess.run(
+        [sys.executable, str(SCRIPTS / "install_global.py"), "--prefix", str(cns_prefix), "--upgrade", "--no-restart-service"],
+        check=True,
+        capture_output=True,
+    )
+    manifest = json.loads((cns_prefix / "trusted" / "OFFICIAL_MANIFEST.json").read_text(encoding="utf-8"))
+    assert "git_hooks.json" not in manifest["file_sha256"]
+    assert "OFFICIAL_SIGNERS" not in manifest["file_sha256"]
+    assert hooks_ledger.is_file()
+
+    rep = cns_trust.verify_repo_security(repo, include_global=True)
+    assert rep["ok"] is True, rep
+    assert rep["critical_findings"] == []
+

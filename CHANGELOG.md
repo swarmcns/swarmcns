@@ -4,6 +4,7 @@
 
 ### Fixed
 - **Stream-Layout GraphRAG, Hebbian & Ownership Discovery (`framework/cns_board.py`):** Updated `_active_card_search_roots()` to include configured `streams:` paths (e.g., `streams/*`, `projects`) from `cns/cns_repo_config.yaml` (with symlink and repo-boundary confinement checks) so `cns recall` (BM25 + GraphRAG PPR + Hebbian memory + `--semantic` RAG), `--backfill-hebbian`, and cross-epic `owns_paths` collision scans index all stream and project epics even when a `specs/` directory also exists.
+- **Global Trusted Manifest Isolation (`scripts/install_global.py`, `framework/cns_trust.py`):** Prevented `install_global.py --upgrade` from hashing out-of-repo local trust ledgers (`~/.cns/trusted/git_hooks.json`, `OFFICIAL_SIGNERS`, or non-shipped files) into `OFFICIAL_MANIFEST.json`, eliminating false-positive `cns verify-repo --strict` failures on repositories with locally approved Git hooks.
 
 ### Added
 - **Federated Extension Recall Hook (`framework/cns_recall.py`):** `query_recall()` now invokes trusted `register_recall_shard_providers` extensions implementing `query_enclave_recall()` on authorized private non-static queries for repositories with `.cns-enclaves/`, merging decrypted enclave hits with untrusted framing and defense-in-depth `index_mode="none"` vault exclusion while staying zero-overhead and fail-closed on public/static queries.
