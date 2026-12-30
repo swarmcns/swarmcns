@@ -30,7 +30,7 @@ CONSTANTS
     MaxSends,                \* Per-agent send ceiling in current topology_epoch, e.g. 2
     AllowBuggyCheckThenSend  \* FALSE in _Fixed.cfg, TRUE in _Buggy.cfg
 
-NoHolder == "NONE"
+NoHolder == <<"NONE", 0>>
 
 VARIABLES
     lockHolder,        \* NoHolder or an <<agent, worker>> request holding board_lock
@@ -103,6 +103,12 @@ HumanOwnerOverride ==
     /\ ownerSentCount' = ownerSentCount + 1
     /\ UNCHANGED <<lockHolder, reqState, sentCount>>
 
+Done ==
+    /\ lockHolder = NoHolder
+    /\ \A r \in ReqIds : reqState[r] \in {"done", "denied"}
+    /\ ownerSentCount = 2
+    /\ UNCHANGED vars
+
 Next ==
     \/ (\E a \in Agents, w \in Workers :
             AcquireBoardLock(a, w)
@@ -110,6 +116,7 @@ Next ==
          \/ UnlockedCheckBudget(a, w)
          \/ UnlockedAppendAfterCheck(a, w))
     \/ HumanOwnerOverride
+    \/ Done
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 

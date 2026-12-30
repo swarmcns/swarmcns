@@ -15621,6 +15621,8 @@ def _tool_micro_swarm_run(server: "EosMcpServer", args: dict[str, Any]) -> dict[
         server, args, multi_user=sec_ctx["multi_user"], for_write=False
     )
 
+    preapproved = getattr(server, "_action_policy_preapproved_tool", None) == "cns_micro_swarm_run"
+
     try:
         res = _cns_msw.run_micro_swarm(
             server.repo_root,
@@ -15637,6 +15639,7 @@ def _tool_micro_swarm_run(server: "EosMcpServer", args: dict[str, Any]) -> dict[
             owner_authorized_remote_private=False,
             viewer=eff_viewer,
             caps=caps_ov or None,
+            _action_policy_preapproved=preapproved,
         )
     except _cns_msw.MicroSwarmError as exc:
         raise ValueError(str(exc)) from exc
@@ -19367,8 +19370,13 @@ class CnsMcpServer:
                             seen_ap_pairs.add(pair)
                             ap_targets_to_check.append(pair)
                 if not ap_targets_to_check:
+                    inferred_target = (
+                        f"micro_swarm:{str(handler_args.get('primitive') or '').strip().lower() or 'unknown'}"
+                        if clean_name == "cns_micro_swarm_run"
+                        else cns_action_policy.infer_target_resource(handler_args)
+                    )
                     ap_targets_to_check.append((
-                        cns_action_policy.infer_target_resource(handler_args),
+                        inferred_target,
                         cns_action_policy.resolve_target_scope_id(
                             target_server.repo_root,
                             handler_args,
@@ -19510,9 +19518,23 @@ class CnsMcpServer:
                         },
                     )
 
+            ap_preapproved_for_call = bool(
+                cns_action_policy is not None
+                and locals().get("ap_decision") is not None
+                and bool(locals()["ap_decision"].get("allowed"))
+            )
             try:
-                with _mcp_request_sig_memo(is_http=bool(getattr(target_server, "is_http", False))):
-                    result = target_server._run_silently(lambda: spec.handler(target_server, handler_args))
+                if ap_preapproved_for_call:
+                    setattr(target_server, "_action_policy_preapproved_tool", clean_name)
+                try:
+                    with _mcp_request_sig_memo(is_http=bool(getattr(target_server, "is_http", False))):
+                        result = target_server._run_silently(lambda: spec.handler(target_server, handler_args))
+                finally:
+                    if ap_preapproved_for_call:
+                        try:
+                            delattr(target_server, "_action_policy_preapproved_tool")
+                        except AttributeError:
+                            pass
             except Exception as exc:  # noqa: BLE001
                 extra: dict[str, Any] = {"tool": clean_name}
                 hint = _remediation_hint(exc)

@@ -1190,6 +1190,7 @@ def run_micro_swarm(
     endpoint_ssrf_pinned_ok: bool = True,
     persist_summary: bool = True,
     burst_id: str | None = None,
+    _action_policy_preapproved: bool = False,
 ) -> dict[str, Any]:
     """Execute or dry-run a bounded micro-swarm burst with full formal safety gates."""
     root = Path(repo_root).expanduser().resolve()
@@ -1377,23 +1378,29 @@ def run_micro_swarm(
         )
 
     # 5. ActionPolicy check (effect_class="spend").
-    ap_res = cns_action_policy.evaluate_action_policy(
-        root,
-        actor=actor,
-        profile=mcp_profile,
-        tool="cns_micro_swarm_run",
-        effect_class="spend",
-        target_resource=f"micro_swarm:{prim_id}",
-        scope_id=scope_id,
-        args={
-            "primitive": prim_id,
-            "item_count": len(norm_items),
-            "is_remote": is_remote,
-            "max_usd_per_burst": eff_caps.max_usd_per_burst,
-        },
-        approval_token=approval_token,
-        consume_approval=bool(approval_token),
-    )
+    # When invoked via MCP `_handle_tools_call`, ActionPolicy (including single-use
+    # `_approval_token` verification and consumption) has already been enforced against
+    # the exact MCP request args; avoid re-checking a consumed token here.
+    if _action_policy_preapproved:
+        ap_res = {"allowed": True, "verdict": "permit_preapproved", "reasons": []}
+    else:
+        ap_res = cns_action_policy.evaluate_action_policy(
+            root,
+            actor=actor,
+            profile=mcp_profile,
+            tool="cns_micro_swarm_run",
+            effect_class="spend",
+            target_resource=f"micro_swarm:{prim_id}",
+            scope_id=scope_id,
+            args={
+                "primitive": prim_id,
+                "item_count": len(norm_items),
+                "is_remote": is_remote,
+                "max_usd_per_burst": eff_caps.max_usd_per_burst,
+            },
+            approval_token=approval_token,
+            consume_approval=bool(approval_token),
+        )
     action_policy_ok = bool(ap_res.get("allowed", False))
 
     # 6. Caps & schema check.
