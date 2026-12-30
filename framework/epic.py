@@ -8733,26 +8733,57 @@ def _resolve_skeptic_actor_kind(
     policy: dict[str, Any],
     override_explicit: bool,
     override_reason_supplied: bool,
+    card_already_done: bool = False,
+    card_holder: str | None = None,
+    team_mode: str = "solo",
 ) -> tuple[str, str]:
-    """Classify caller into ``human`` | ``mandated_orchestrator`` | ``worker_or_mcp`` (fail-closed)."""
+    """Classify caller into ``human`` | ``mandated_orchestrator`` | ``worker_or_mcp`` (fail-closed).
+
+    Ambient environment hints (``CNS_MCP_CLIENT``, ``CNS_ACTOR_KIND``, ``CNS_AGENT_ID``)
+    can only narrow authority (fail closed to ``worker_or_mcp``) and never elevate a
+    caller to ``human`` or ``mandated_orchestrator``.
+
+    In solo interactive CLI TTY sessions with no MCP/worker env markers, re-sealing an
+    already-``done`` card with explicit ``--override-skeptic`` and ``--agent`` matching
+    the configured ``root_human_handle`` (default ``"owner"``) is recognized as ``human``
+    (still denied in ``multi_user`` mode, non-TTY, locked-for-human, missing reason, or
+    when held by a different agent).
+    """
+    env_agent = str(os.environ.get("CNS_AGENT_ID") or "").strip()
     if explicit_actor_kind is not None and str(explicit_actor_kind).strip():
         norm = str(explicit_actor_kind).strip().lower()
         if norm in ("human", "mandated_orchestrator", "worker_or_mcp"):
-            return norm, str(agent_arg or os.environ.get("CNS_AGENT_ID") or "").strip()
-        return "worker_or_mcp", str(agent_arg or os.environ.get("CNS_AGENT_ID") or "").strip()
-    if os.environ.get("CNS_MCP_CLIENT", "").strip().lower() in ("1", "true", "yes"):
-        return "worker_or_mcp", str(agent_arg or os.environ.get("CNS_AGENT_ID") or "mcp-client").strip()
+            return norm, str(agent_arg or env_agent or "").strip()
+        return "worker_or_mcp", str(agent_arg or env_agent or "").strip()
+    env_mcp = os.environ.get("CNS_MCP_CLIENT", "").strip().lower()
+    if env_mcp and env_mcp not in ("0", "false", "no", "off"):
+        return "worker_or_mcp", str(agent_arg or env_agent or "mcp-client").strip()
+    # Any non-empty CNS_ACTOR_KIND env hint fails closed (never elevates to human/leader).
     env_kind = os.environ.get("CNS_ACTOR_KIND", "").strip().lower()
-    if env_kind in ("worker", "worker_or_mcp", "mcp", "agent"):
-        return "worker_or_mcp", str(agent_arg or os.environ.get("CNS_AGENT_ID") or "agent").strip()
-    cand_agent = str(agent_arg or os.environ.get("CNS_AGENT_ID") or "").strip()
+    if env_kind:
+        return "worker_or_mcp", str(agent_arg or env_agent or "agent").strip()
+    cand_agent = str(agent_arg or env_agent or "").strip()
+    is_tty = bool(sys.stdin is not None and callable(getattr(sys.stdin, "isatty", None)) and sys.stdin.isatty())
     if cand_agent:
         leader_type = str(policy.get("leader_type") or "human").strip().lower()
         leader_id = str(policy.get("leader_id") or "").strip()
         if leader_type == "agent" and leader_id and cand_agent.lower() == leader_id.lower():
             return "mandated_orchestrator", cand_agent
+        norm_team_mode = str(team_mode or "solo").strip().lower()
+        root_human = str(policy.get("root_human_handle") or "owner").strip()
+        holder_norm = str(card_holder or "").strip().lower()
+        if (
+            card_already_done
+            and override_explicit
+            and is_tty
+            and not env_agent
+            and norm_team_mode != "multi_user"
+            and root_human
+            and cand_agent.lower() == root_human.lower()
+            and (not holder_norm or holder_norm == cand_agent.lower())
+        ):
+            return "human", cand_agent
         return "worker_or_mcp", cand_agent
-    is_tty = bool(sys.stdin is not None and callable(getattr(sys.stdin, "isatty", None)) and sys.stdin.isatty())
     if override_explicit or override_reason_supplied:
         return ("human" if is_tty else "worker_or_mcp"), ""
     return "human", ""
@@ -8900,12 +8931,21 @@ def _pre_mutation_skeptic_plan_for_done(
     eff_reason = str(override_reason).strip() if override_reason is not None else ""
 
     if skip_requested:
+        try:
+            _rcfg_sk = _effective_repo_config(repo_root)
+            _team_cfg_sk = _rcfg_sk.get("team") if isinstance(_rcfg_sk, dict) else {}
+            _team_mode_sk = str((_team_cfg_sk or {}).get("mode") or "solo").strip().lower()
+        except Exception:
+            _team_mode_sk = "multi_user"
         eff_actor_kind, eff_actor_id = _resolve_skeptic_actor_kind(
             explicit_actor_kind=actor_kind,
             agent_arg=agent_arg,
             policy=pol,
             override_explicit=override_explicit,
             override_reason_supplied=override_reason_supplied,
+            card_already_done=(str(getattr(card, "status", "") or "").strip().lower() == "done"),
+            card_holder=(card_holder if card_holder is not None else card.opt("agent")),
+            team_mode=_team_mode_sk,
         )
         mandated_orch_ok = False
         orch_failures: list[str] = []
@@ -9192,12 +9232,21 @@ def _maybe_run_auto_skeptic_on_done(
     reopen_cfg = bool(eff_sk["reopen_on_defect"])
 
     skip_req = bool(skip_skeptic or override_skeptic)
+    _team_cfg_auto = repo_cfg.get("team") if isinstance(repo_cfg, dict) else {}
+    _team_mode_auto = str((_team_cfg_auto or {}).get("mode") or "solo").strip().lower()
     eff_actor_kind, eff_actor_id = _resolve_skeptic_actor_kind(
         explicit_actor_kind=actor_kind,
         agent_arg=None,
         policy=pol,
         override_explicit=bool(override_skeptic),
         override_reason_supplied=(override_reason is not None),
+        card_already_done=(
+            card_obj is not None
+            and not card_obj.error
+            and str(getattr(card_obj, "status", "") or "").strip().lower() == "done"
+        ),
+        card_holder=(card_obj.opt("agent") if (card_obj is not None and not card_obj.error) else None),
+        team_mode=_team_mode_auto,
     )
     eff_reason = str(override_reason).strip() if override_reason is not None else ""
     mandated_orch_ok = False
@@ -12131,9 +12180,10 @@ def claim_card(
                     eff_att: str | None = None
                     if cross_model_attestation and str(cross_model_attestation).strip():
                         eff_att = str(cross_model_attestation).strip().lower()
-                    elif os.environ.get("CNS_DISPATCHER_ATTESTATION", "").strip().lower() == "dispatcher_observed":
-                        eff_att = "dispatcher_observed"
                     elif eff_w_mf or eff_w_tool:
+                        # Untrusted ambient env vars (e.g. CNS_DISPATCHER_ATTESTATION) must never
+                        # self-elevate attestation to dispatcher_observed; accept it only via the
+                        # explicit Python parameter above.
                         has_tr = any(p.is_file() for p in _local_transcript_candidates(caller_sid, eff_w_tool))
                         if has_tr:
                             eff_att = "transcript_corroborated"

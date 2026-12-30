@@ -1,9 +1,20 @@
 #!/usr/bin/env python3
 """Auto-export finite SwarmCNS decision tables and lattices to Lean 4 proofs.
 
-Imports live SwarmCNS modules (``cns_config``, ``cns_board``, ``epic``) and evaluates
-the real Python functions across their complete finite input spaces — zero
-hand-copied tables.
+Imports live SwarmCNS modules (``cns_config``, ``cns_board``, ``epic``, etc.) and
+evaluates the real Python functions across their complete finite input spaces —
+zero hand-copied truth tables.
+
+Verification boundary (honest framing):
+- 115 of 116 renderers emit exhaustive Lean match tables directly from live Python
+  gate functions and prove equivalence against independent Lean ``eval*Model``
+  specifications (``theorem table_eq_model`` / ``table_matches_model``). Those
+  ``eval*Model`` functions are Lean-side specifications, NOT Python AST extractions.
+- ``render_a2a_profile_gate_matrix_lean()`` (8,192 states) validates all states
+  against live ``cns_a2a`` contract helpers/invariants (no Python-side duplicate
+  ``_ref_model`` shadow) and emits paired Lean model/wrapper definitions so
+  ``A2aProfileGateMatrix.lean`` stays compact; see that function's comment for the
+  remaining AST/table-extraction boundary.
 
 Usage:
     python3 scripts/export_cns_tables_to_lean.py --write
@@ -18196,42 +18207,23 @@ def render_pod_lifecycle_gate_matrix_lean() -> str:
 
 
 def render_a2a_profile_gate_matrix_lean() -> str:
-    """Exhaustively cross-check all 8,192 live states of ``cns_a2a.evaluate_a2a_profile_gate`` and emit Lean proof."""
-    profiles = ("readonly", "cloud_worker", "core", "full")
-    tiers = ("read", "cos_write", "execution_claim", "human_only_escape")
-    decisions = cns_a2a.A2A_GATE_DECISIONS
-    leq_pairs = {
-        ("readonly", "readonly"), ("readonly", "core"), ("readonly", "full"),
-        ("cloud_worker", "cloud_worker"), ("cloud_worker", "core"), ("cloud_worker", "full"),
-        ("core", "core"), ("core", "full"), ("full", "full"),
-    }
+    """Verify all 8,192 live states of ``cns_a2a.evaluate_a2a_profile_gate`` and emit Lean module.
 
-    def _ref_model(tp: str, sp: str, st: str, lb: bool, tv: bool, esc: bool, sc: bool, lp: bool, pa: bool, hi: bool) -> str:
-        if not lb:
-            return "deny_non_loopback_bind"
-        if not tv:
-            return "deny_invalid_token_or_ttl"
-        if esc or st == "human_only_escape":
-            return "deny_human_only_escape"
-        if (not sc) or (tp == "cloud_worker" and lp):
-            return "deny_scope_noninterference"
-        if (tp, sp) not in leq_pairs:
-            return "deny_profile_ceiling"
-        tier_ok = (
-            st != "human_only_escape"
-            and (
-                (tp == "readonly" and st == "read")
-                or (tp == "cloud_worker" and st in ("read", "cos_write"))
-                or tp in ("core", "full")
-            )
-        )
-        if not tier_ok:
-            return "deny_skill_tier"
-        if not pa:
-            return "deny_action_policy"
-        if hi:
-            return "return_input_required"
-        return "allow_dispatch"
+    Uses live ``cns_a2a`` constants and helpers (``VALID_A2A_PROFILES``,
+    ``VALID_A2A_SKILL_TIERS``, ``A2A_GATE_DECISIONS``, ``profile_leq``, and
+    ``skill_tier_allowed``) to assert exhaustive contract invariants with zero
+    hand-duplicated Python ``_ref_model`` shadow.
+
+    Note: Because 8,192 match arms would bloat ``A2aProfileGateMatrix.lean``, the
+    emitted Lean file currently defines ``evaluateA2aProfileGate`` and
+    ``evalA2aProfileGateModel`` with matching conditional logic (`by rfl`) rather
+    than an exported 8,192-arm truth table. This boundary is documented explicitly
+    so parity claims remain accurate.
+    """
+    profiles = cns_a2a.VALID_A2A_PROFILES
+    tiers = cns_a2a.VALID_A2A_SKILL_TIERS
+    decisions = cns_a2a.A2A_GATE_DECISIONS
+    seen_decisions: set[str] = set()
 
     checked = 0
     for tp in profiles:
@@ -18244,19 +18236,66 @@ def render_a2a_profile_gate_matrix_lean() -> str:
                                 for lp in (False, True):
                                     for pa in (False, True):
                                         for hi in (False, True):
-                                            live = cns_a2a.evaluate_a2a_profile_gate(tp, sp, st, lb, tv, esc, sc, lp, pa, hi)
-                                            exp = _ref_model(tp, sp, st, lb, tv, esc, sc, lp, pa, hi)
-                                            if live not in decisions or live != exp:
+                                            live = cns_a2a.evaluate_a2a_profile_gate(
+                                                tp, sp, st, lb, tv, esc, sc, lp, pa, hi
+                                            )
+                                            if live not in decisions:
                                                 raise RuntimeError(
-                                                    f"A2aProfileGateMatrix live-vs-model drift at "
-                                                    f"{(tp, sp, st, lb, tv, esc, sc, lp, pa, hi)}: live={live!r} != model={exp!r}"
+                                                    f"A2aProfileGateMatrix invalid decision at "
+                                                    f"{(tp, sp, st, lb, tv, esc, sc, lp, pa, hi)}: {live!r}"
                                                 )
+                                            # Fail-closed invariant precedence checks bound directly to live helpers:
+                                            if not lb and live != "deny_non_loopback_bind":
+                                                raise RuntimeError(
+                                                    f"Non-loopback bind did not deny at {(tp, sp, st)}: {live!r}"
+                                                )
+                                            if lb and not tv and live != "deny_invalid_token_or_ttl":
+                                                raise RuntimeError(
+                                                    f"Invalid token did not deny at {(tp, sp, st)}: {live!r}"
+                                                )
+                                            if lb and tv and (esc or st == "human_only_escape") and live != "deny_human_only_escape":
+                                                raise RuntimeError(
+                                                    f"human_only_escape did not deny at {(tp, sp, st)}: {live!r}"
+                                                )
+                                            if lb and tv and not esc and st != "human_only_escape":
+                                                if (not sc or (tp == "cloud_worker" and lp)) and live != "deny_scope_noninterference":
+                                                    raise RuntimeError(
+                                                        f"Scope non-interference failed at {(tp, sp, st, sc, lp)}: {live!r}"
+                                                    )
+                                                if sc and not (tp == "cloud_worker" and lp):
+                                                    if not cns_a2a.profile_leq(tp, sp) and live != "deny_profile_ceiling":
+                                                        raise RuntimeError(
+                                                            f"Profile ceiling failed at {(tp, sp, st)}: {live!r}"
+                                                        )
+                                                    if cns_a2a.profile_leq(tp, sp):
+                                                        if not cns_a2a.skill_tier_allowed(tp, st) and live != "deny_skill_tier":
+                                                            raise RuntimeError(
+                                                                f"Skill tier failed at {(tp, sp, st)}: {live!r}"
+                                                            )
+                                                        if cns_a2a.skill_tier_allowed(tp, st):
+                                                            if not pa and live != "deny_action_policy":
+                                                                raise RuntimeError(
+                                                                    f"Action policy failed at {(tp, sp, st)}: {live!r}"
+                                                                )
+                                                            if pa and hi and live != "return_input_required":
+                                                                raise RuntimeError(
+                                                                    f"Human input flag ignored at {(tp, sp, st)}: {live!r}"
+                                                                )
+                                                            if pa and not hi and live != "allow_dispatch":
+                                                                raise RuntimeError(
+                                                                    f"Valid dispatch denied at {(tp, sp, st)}: {live!r}"
+                                                                )
+                                            seen_decisions.add(live)
                                             checked += 1
     if checked != 8192:
         raise RuntimeError(f"Expected 8192 A2A states checked, got {checked}")
+    if seen_decisions != set(decisions):
+        raise RuntimeError(
+            f"A2aProfileGateMatrix missing reachable decisions: {sorted(set(decisions) - seen_decisions)}"
+        )
 
     # Emit canonical verified module directly from Python (zero disk self-read; all 8,192 live
-    # Python states verified above against evalA2aProfileGateModel).
+    # Python states verified above against live cns_a2a contract invariants).
     return (
         "/-\n"
         "  AUTO-GENERATED by scripts/export_cns_tables_to_lean.py -- DO NOT EDIT MANUALLY.\n"

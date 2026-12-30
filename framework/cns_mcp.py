@@ -18728,20 +18728,31 @@ class CnsMcpServer:
         self._ext_allowed_profiles = allowed_map
         return merged
 
-    def _is_tool_permitted(self, spec: McpToolSpec) -> tuple[bool, str]:
-        decision = evaluate_mcp_tool_gate(self.profile, spec.tier)
+    def _is_tool_permitted_for_profile(self, profile: str, spec: McpToolSpec) -> tuple[bool, str]:
+        decision = evaluate_mcp_tool_gate(profile, spec.tier)
         if decision != "allow":
             return (False, decision)
-        if self.profile == "primitives" and spec.name not in PRIMITIVES_PROFILE_TOOLS:
+        if profile == "primitives" and spec.name not in PRIMITIVES_PROFILE_TOOLS:
             return (False, "deny_profile")
-        if self.profile == "core" and spec.name not in CORE_PROFILE_TOOLS:
+        if profile == "core" and spec.name not in CORE_PROFILE_TOOLS:
             return (False, "deny_profile")
-        if self.profile == "cloud_worker" and spec.name not in CLOUD_WORKER_PROFILE_TOOLS:
+        if profile == "cloud_worker" and spec.name not in CLOUD_WORKER_PROFILE_TOOLS:
             return (False, "deny_profile")
         ext_allowed = self._ext_allowed_profiles.get(spec.name)
-        if ext_allowed is not None and self.profile not in ext_allowed:
+        if ext_allowed is not None and profile not in ext_allowed:
             return (False, "deny_profile")
         return (True, "allow")
+
+    def _is_tool_permitted(self, spec: McpToolSpec) -> tuple[bool, str]:
+        return self._is_tool_permitted_for_profile(self.profile, spec)
+
+    def _allowed_profiles_for_tool(self, spec: McpToolSpec) -> list[str]:
+        """Return sorted MCP profile names that permit ``spec`` (informational only; no escalation)."""
+        return sorted(
+            profile
+            for profile in VALID_MCP_PROFILES
+            if self._is_tool_permitted_for_profile(profile, spec)[0]
+        )
 
     def _log(self, msg: str) -> None:
         try:
@@ -18920,14 +18931,21 @@ class CnsMcpServer:
 
         permitted, decision = self._is_tool_permitted(spec)
         if not permitted:
+            allowed_profiles = self._allowed_profiles_for_tool(spec)
+            allowed_desc = (
+                f" Allowed profiles: {', '.join(allowed_profiles)}."
+                if allowed_profiles
+                else " Allowed profiles: none."
+            )
             return self._error_tool_result(
                 "ProfileDeniedError",
-                f"Tool {clean_name!r} (tier={spec.tier}) is not permitted under MCP profile {self.profile!r} ({decision}).",
+                f"Tool {clean_name!r} (tier={spec.tier}) is not permitted under MCP profile {self.profile!r} ({decision}).{allowed_desc}",
                 extra={
                     "tool": clean_name,
                     "tier": spec.tier,
                     "profile": self.profile,
                     "gate_decision": decision,
+                    "allowed_profiles": allowed_profiles,
                 },
             )
 
