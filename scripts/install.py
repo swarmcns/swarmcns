@@ -67,6 +67,11 @@ except ImportError:
 MANIFEST_FILENAME = "CNS_MANIFEST.json"
 DEFAULT_UPSTREAM_REPO = "swarmcns/swarmcns"
 LEDGER_STAGES = frozenset({"PAP", "CRM", "IDE", "WCH", "NOT"})
+_PERSONAL_OPS_STAGES = frozenset({"OPS", "CRM", "OUT", "PER", "INB", "RDM", "MKT", "COM", "MOD", "EDT", "HRZ", "SRE"})
+_PERSONAL_OPS_TAGS = frozenset({
+    "ops", "crm", "personal", "standing", "ledger", "inbox", "outreach",
+    "editorial", "community", "horizon", "moderation", "private", "founder",
+})
 _SCAN_SKIP_DIRS = frozenset({
     ".git",
     ".hg",
@@ -751,9 +756,57 @@ def _parse_front_matter_meta(card_path: Path) -> dict:
     return out
 
 
-def _find_active_in_progress_cards(destination: Path) -> list[tuple[str, str, str]]:
-    """Return ``[(epic_name, card_id, agent), ...]`` for active non-ledger ``in_progress`` cards."""
-    active: list[tuple[str, str, str]] = []
+def _normalize_agent_claim(raw: object) -> str | None:
+    """Return stripped agent/session identifier, or None when empty/null/unassigned."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or s.lower() in ("null", "none", "~", "(unassigned)", "unassigned"):
+        return None
+    return s
+
+
+def _is_personal_or_ops_card(card_path: Path, meta: dict, stage: str, epic_name: str, repo_root: Path) -> bool:
+    """Return True when a card belongs to personal/ops/standing streams rather than active code epics."""
+    if stage in _PERSONAL_OPS_STAGES:
+        return True
+    stream = str(meta.get("stream") or "").strip().lower()
+    if stream in _PERSONAL_OPS_TAGS:
+        return True
+    raw_tags = meta.get("tags")
+    if isinstance(raw_tags, (list, tuple, set)):
+        norm_tags = {str(t).strip().lower() for t in raw_tags if t is not None}
+    elif isinstance(raw_tags, str):
+        norm_tags = {t.strip().lower() for t in raw_tags.strip("[]").split(",") if t.strip()}
+    else:
+        norm_tags = set()
+    if norm_tags & _PERSONAL_OPS_TAGS:
+        return True
+    try:
+        rel_posix = card_path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        rel_posix = card_path.as_posix()
+    if rel_posix.startswith(("internal/private/", ".cns-local/", ".eos-local/")):
+        return True
+    epic_upper = epic_name.upper()
+    if any(tok in epic_upper for tok in ("_OPS", "_CRM", "_PER", "_INB", "_OUT", "_COM", "_MOD", "_EDT", "_HRZ")):
+        return True
+    return False
+
+
+def _classify_in_progress_cards(
+    destination: Path,
+) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    """Classify non-ledger ``in_progress`` cards into ``(active_claimed, unassigned_ops)``.
+
+    - ``active_claimed``: ``[(epic_name, card_id, agent_or_session), ...]`` — cards with an
+      explicit ``agent`` or ``claimed_session_id`` claim that genuinely block ``--upgrade``.
+    - ``unassigned_ops``: ``[(epic_name, card_id, kind_label), ...]`` — unassigned cards
+      (``agent: null`` and no ``claimed_session_id``), labeled ``"personal/ops"`` or
+      ``"unassigned"``, which do NOT trigger false-alarm active-agent upgrade refusals.
+    """
+    active_claimed: list[tuple[str, str, str]] = []
+    unassigned_ops: list[tuple[str, str, str]] = []
     root = destination.resolve()
     for dirpath, dirnames, _ in os.walk(root, followlinks=False):
         cur = Path(dirpath)
@@ -774,14 +827,31 @@ def _find_active_in_progress_cards(destination: Path) -> list[tuple[str, str, st
                         stage = card_id.split("-", 1)[0].upper()
                     if stage in LEDGER_STAGES:
                         continue
-                    agent = str(meta.get("agent") or "(unassigned)").strip()
-                    active.append((cur.name, card_id, agent))
+                    claimed_agent = _normalize_agent_claim(meta.get("agent"))
+                    claimed_sess = _normalize_agent_claim(meta.get("claimed_session_id"))
+                    if claimed_agent is not None:
+                        active_claimed.append((cur.name, card_id, claimed_agent))
+                    elif claimed_sess is not None:
+                        active_claimed.append((cur.name, card_id, f"session:{claimed_sess[:12]}"))
+                    else:
+                        kind_label = (
+                            "personal/ops"
+                            if _is_personal_or_ops_card(card_path, meta, stage, cur.name, root)
+                            else "unassigned"
+                        )
+                        unassigned_ops.append((cur.name, card_id, kind_label))
                 break
         if found_meta:
             dirnames[:] = [d for d in dirnames if d not in _SCAN_SKIP_DIRS and d not in ("_cns", "_eos")]
             continue
         dirnames[:] = [d for d in dirnames if d not in _SCAN_SKIP_DIRS]
-    return active
+    return active_claimed, unassigned_ops
+
+
+def _find_active_in_progress_cards(destination: Path) -> list[tuple[str, str, str]]:
+    """Return ``[(epic_name, card_id, agent), ...]`` for genuinely active agent-claimed ``in_progress`` cards."""
+    active_claimed, _unassigned = _classify_in_progress_cards(destination)
+    return active_claimed
 
 
 def _ast_load_str_constant(rel_path: str, var_name: str) -> str:
@@ -1089,9 +1159,10 @@ def upgrade(
     from_version = _detect_installed_version(target)
     old_manifest_paths = _collect_old_manifest_paths(target)
     drift_info = {"legacy_pre_manifest": not ((target / MANIFEST_FILENAME).exists() or (target / "EOS_MANIFEST.json").exists())}
+    unassigned_in_progress: list[tuple[str, str, str]] = []
     if not force:
         drift_info = _check_manifest_or_git_drift(destination, target, migrate_legacy=migrate_legacy)
-        active_cards = _find_active_in_progress_cards(destination)
+        active_cards, unassigned_in_progress = _classify_in_progress_cards(destination)
         if active_cards:
             details = "\n".join(f"  - {epic_name}/{cid} (agent: {agent})" for epic_name, cid, agent in active_cards)
             raise ValueError(
@@ -1200,6 +1271,7 @@ def upgrade(
         'pruned': pruned,
         'refreshed_rules': refreshed_rules,
         'preserved': preserved,
+        'unassigned_in_progress': unassigned_in_progress,
         'manifest': manifest_path,
     }
 
@@ -1537,6 +1609,17 @@ if __name__ == '__main__':
                 f"{len(res['updated'])} updated{pruned_tag}{rules_tag}, "
                 f"{len(res['preserved'])} project files preserved ({', '.join(res['preserved']) or 'none'})."
             )
+            unassigned_list = res.get('unassigned_in_progress') or []
+            if unassigned_list:
+                preview = ", ".join(
+                    f"{ep}/{cid} [{kind}]" for ep, cid, kind in unassigned_list[:8]
+                )
+                extra_n = len(unassigned_list) - 8
+                suffix = f", +{extra_n} more" if extra_n > 0 else ""
+                print(
+                    f"Note: {len(unassigned_list)} unassigned in_progress card(s) skipped (no active agent claim): "
+                    f"{preview}{suffix}."
+                )
             print(
                 f"Reminder: If your local SwarmCNS Dashboard server (`epic.py site serve`) is running, "
                 f"restart it and reload your browser tab so the new v{res['to_version']} UI & backend take effect."

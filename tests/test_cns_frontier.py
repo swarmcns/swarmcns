@@ -686,6 +686,92 @@ def test_http_api_frontier_and_lens_etag_isolation_and_no_store(tmp_path: Path) 
         server_ns.server_close()
 
 
+def test_http_api_frontier_and_lens_etag_stable_across_1s_clock_boundary_no_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Crossing a 1s UTC generated_at boundary under Cache-Control: no-store must still return 304."""
+    repo_ns = _init_min_repo(
+        tmp_path / "ns_clock",
+        with_config=(
+            "modules: []\n"
+            "storage:\n"
+            "  mounts:\n"
+            "    secret_idx:\n"
+            "      backend: sqlite_local\n"
+            "      in_memory: true\n"
+            "      default_scope: repo_private\n"
+            "      allow_plaintext_disk_index: false\n"
+        ),
+    )
+    cns_frontier.emit_frontier_event(
+        repo_ns,
+        lens_id="clock-lens",
+        node_id="clk:1",
+        state="solved",
+        scope_id="public",
+    )
+    tick = {"sec": 10}
+
+    def _advancing_utc_iso() -> str:
+        tick["sec"] += 1
+        return f"2026-12-30T23:59:{tick['sec']:02d}Z"
+
+    monkeypatch.setattr(cns_frontier, "_utc_now_iso", _advancing_utc_iso)
+    server_ns = cns_site.create_live_server(
+        repo_ns,
+        port=0,
+        writable=False,
+        cache_ttl_seconds=60.0,
+        epic_mod=epic,
+    )
+    try:
+        # /api/frontier crosses 1s boundary (23:59:11Z -> 23:59:12Z) with no-store
+        st_f1, h_f1, b_f1 = _mock_site_get(server_ns, "/api/frontier?scopes=public,repo_private")
+        assert st_f1 == 200
+        assert h_f1["cache-control"] == "no-store"
+        st_f2, h_f2, _ = _mock_site_get(
+            server_ns,
+            "/api/frontier?scopes=public,repo_private",
+            if_none_match=h_f1["etag"],
+        )
+        assert st_f2 == 304
+        assert h_f2["etag"] == h_f1["etag"]
+        assert h_f2["cache-control"] == "no-store"
+
+        # /api/lens/<id> crosses 1s boundary with no-store
+        st_l1, h_l1, b_l1 = _mock_site_get(server_ns, "/api/lens/clock-lens?scopes=public,repo_private")
+        assert st_l1 == 200
+        assert h_l1["cache-control"] == "no-store"
+        st_l2, h_l2, _ = _mock_site_get(
+            server_ns,
+            "/api/lens/clock-lens?scopes=public,repo_private",
+            if_none_match=h_l1["etag"],
+        )
+        assert st_l2 == 304
+        assert h_l2["etag"] == h_l1["etag"]
+        assert h_l2["cache-control"] == "no-store"
+
+        # Semantic change still changes ETag and returns 200 even under no-store
+        cns_frontier.emit_frontier_event(
+            repo_ns,
+            lens_id="clock-lens",
+            node_id="clk:2",
+            state="stuck",
+            scope_id="public",
+        )
+        st_l3, h_l3, b_l3 = _mock_site_get(
+            server_ns,
+            "/api/lens/clock-lens?scopes=public,repo_private",
+            if_none_match=h_l1["etag"],
+        )
+        assert st_l3 == 200
+        assert h_l3["etag"] != h_l1["etag"]
+        assert json.loads(b_l3)["generated_at"] != json.loads(b_l1)["generated_at"]
+        assert json.loads(b_f1)["generated_at"] == "2026-12-30T23:59:11Z"
+    finally:
+        server_ns.server_close()
+
+
 def test_cli_frontier_emit_and_status(tmp_path: Path) -> None:
     repo = _init_min_repo(tmp_path)
     em_proc = subprocess.run(

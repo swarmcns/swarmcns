@@ -37,6 +37,18 @@ import cns_storage  # noqa: E402
 import epic as epic_mod  # noqa: E402
 
 
+def _is_ci_runner() -> bool:
+    """Return True when running inside a CI environment (ignores explicit falsey values)."""
+    return os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
+
+
+def _perf_budget_ms(local_ms: float, *, ci_ms: float) -> float:
+    """Keep strict local perf thresholds while giving shared CI / macOS runners headroom."""
+    if _is_ci_runner():
+        return ci_ms
+    return local_ms
+
+
 def _seed_multi_epic_repo(
     tmp_path: Path,
     *,
@@ -146,9 +158,16 @@ def test_warm_search_card_read_and_overview_under_50ms(tmp_path: Path) -> None:
     search_ms.sort()
     read_ms.sort()
     overview_ms.sort()
-    assert search_ms[2] < 50.0, f"Warm cns_search median {search_ms[2]:.1f}ms >= 50ms"
-    assert read_ms[2] < 50.0, f"Warm cns_card_read median {read_ms[2]:.1f}ms >= 50ms"
-    assert overview_ms[2] < 50.0, f"Warm cns_overview median {overview_ms[2]:.1f}ms >= 50ms"
+    warm_budget_ms = _perf_budget_ms(50.0, ci_ms=150.0)
+    assert search_ms[2] < warm_budget_ms, (
+        f"Warm cns_search median {search_ms[2]:.1f}ms >= {warm_budget_ms:.1f}ms"
+    )
+    assert read_ms[2] < warm_budget_ms, (
+        f"Warm cns_card_read median {read_ms[2]:.1f}ms >= {warm_budget_ms:.1f}ms"
+    )
+    assert overview_ms[2] < warm_budget_ms, (
+        f"Warm cns_overview median {overview_ms[2]:.1f}ms >= {warm_budget_ms:.1f}ms"
+    )
 
 
 def test_tool_search_prefilters_before_parse_card_and_blocks_private_hits(
@@ -333,7 +352,10 @@ def test_cns_new_cards_batch_atomic_single_lock_render_and_security(
     assert len({c["card_id"] for c in payload["cards"]}) == 20
     assert lock_count == 1, f"Expected 1 epic_lock for 20 cards, got {lock_count}"
     assert render_count == 1, f"Expected 1 render_epic for 20 cards, got {render_count}"
-    assert elapsed_ms < 2000.0, f"20-card batch took {elapsed_ms:.1f}ms"
+    batch_budget_ms = _perf_budget_ms(2000.0, ci_ms=5000.0)
+    assert elapsed_ms < batch_budget_ms, (
+        f"20-card batch took {elapsed_ms:.1f}ms >= {batch_budget_ms:.1f}ms"
+    )
 
     # Burst mode (render=False, validate=False) must skip render_epic completely
     lock_count = 0
@@ -493,7 +515,11 @@ def test_concurrent_http_mcp_inprocess_multibot_singleflight(tmp_path: Path) -> 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         warm_latencies = list(ex.map(_bot_warm, range(8)))
     wall_ms = (time.perf_counter() - t0) * 1000.0
-    assert wall_ms < 4000.0, f"8 concurrent in-process HTTP MCP bots took {wall_ms:.1f}ms (max_bot={max(warm_latencies):.1f}ms)"
+    inproc_budget_ms = _perf_budget_ms(4000.0, ci_ms=12000.0)
+    assert wall_ms < inproc_budget_ms, (
+        f"8 concurrent in-process HTTP MCP bots took {wall_ms:.1f}ms "
+        f"(budget={inproc_budget_ms:.0f}ms, max_bot={max(warm_latencies):.1f}ms)"
+    )
 
 
 def test_concurrent_http_mcp_multibot_throughput(tmp_path: Path) -> None:
@@ -587,8 +613,8 @@ def test_concurrent_http_mcp_multibot_throughput(tmp_path: Path) -> None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             bot_latencies = list(ex.map(_bot, range(8)))
         wall_ms = (time.perf_counter() - t_start) * 1000.0
-        # 5s strict local budget; 15s on contended 2-vCPU CI runners (still catches 20-44s GIL pileups)
-        max_wall_ms = 15000.0 if os.environ.get("CI") else 5000.0
+        # 5s strict local budget; 15s on contended CI runners (still catches 20-44s GIL pileups)
+        max_wall_ms = _perf_budget_ms(5000.0, ci_ms=15000.0)
         assert wall_ms < max_wall_ms, (
             f"8 concurrent HTTP MCP bots took {wall_ms:.1f}ms (budget={max_wall_ms:.0f}ms, max_bot={max(bot_latencies):.1f}ms)"
         )

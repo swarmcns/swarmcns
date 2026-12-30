@@ -207,7 +207,24 @@ _FOLLOWON_SECTION_HEADING_RE = re.compile(
 _BULLET_LINE_RE = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+(.*)$")
 _FILED_ID_TOKEN = r"(?:FO-\d{8}-\d+|INB-\d+|BUG-\d+|RDM-\d+|S\d+-\d+(?:-\d+)?)"
 _LEADING_FO_ID_RE = re.compile(
-    r"^(?:[\[(]|\*\*|\([a-z0-9]+\)\s*)*\s*FO-\d{8}-\d+\b",
+    r"^(?:[\[(]|\*\*|`|_|\([a-z0-9]+\)\s*)*\s*FO-\d{8}-\d+\b",
+    re.IGNORECASE,
+)
+_FO_SUMMARY_BULLET_RE = re.compile(
+    r"^(?:\*\*|`|\[|\s)*"
+    r"(?:already[- ]+(?:tracked|filed|carded|logged|open)"
+    r"|previously[- ]+(?:tracked|filed|carded|logged)"
+    r"|existing(?:\s+open)?(?:\s+follow-?ons?|\s+items?|\s+ledger\s+items?)?"
+    r"|open\s+follow-?ons?(?:\s+items?)?"
+    r"|still\s+open"
+    r"|carried[- ]+forward"
+    r"|remaining\s+tracked"
+    r"|see(?:\s+also)?"
+    r"|ref(?:erence)?"
+    r"|summary\s+of\s+(?:already[- ]+tracked|open|existing|previously[- ]+filed)\s+(?:follow-?ons?|items?)"
+    r"|tracked(?:\s+(?:as|in|under|via))?"
+    r"|pre-?existing(?:\s+follow-?on)?(?=\s+`?FO-\d{8}-\d+\b))"
+    r"(?:\*\*|`|\])*\s*(?:[:\u2014\u2013-]|\s)\s*.*?\bFO-\d{8}-\d+\b",
     re.IGNORECASE,
 )
 _LEADING_CARD_ID_RE = re.compile(
@@ -221,7 +238,7 @@ _FILED_REF_RE = re.compile(
     rf"|\b(?:filed|carded|logged|tracked)\s+(?:as|in|under)\s+(?:[A-Za-z0-9_-]+/)?{_FILED_ID_TOKEN}\b"
     rf"|\bpromoted\s+to\s+(?:[A-Za-z0-9_-]+/)?{_FILED_ID_TOKEN}\b"
     rf"|\(\s*(?:already\s+carded|already\s+tracked)\s*\)"
-    rf"|\(\s*FO-\d{{8}}-\d+\s*\))",
+    rf"|\(\s*`?FO-\d{{8}}-\d+`?(?:\s*[,/&;]\s*(?:`?FO-\d{{8}}-\d+`?|P[0-3]|open|todo|tracked|already\s+tracked|filed|carded|existing))*\s*\))",
     re.IGNORECASE,
 )
 _OTHER_REPO_REPORT_ONLY_RE = re.compile(
@@ -255,17 +272,19 @@ _PLAIN_KIND_COLON_RE = re.compile(
 _SEVERITY_TAG_RE = re.compile(r"^[\[(](P[0-3])[\])]\s*(.+)$", re.IGNORECASE)
 _NOOP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"^none(?:\s*[\u2014\u2013.,:(]|\s+-\s+|\s+(?:checked|found|needed|identified|required|applicable|at this time|yet|so far)\b|$)",
+        r"^none(?:\s*[\u2014\u2013.,:(]|\s+-\s+|\s+(?:checked|found|needed|identified|required|applicable|at this time|yet|so far|new|additional|further|remaining|pending|open|left|extra|other|outside|beyond)\b|$)",
         re.IGNORECASE,
     ),
     re.compile(r"^n/?a(?:\s*[\u2014\u2013.,:(]|\s+-\s+|$)", re.IGNORECASE),
     re.compile(
-        r"^no\s+(?:explicit\s+|implied\s+|further\s+|remaining\s+|additional\s+|new\s+)?follow-?ons?"
-        r"(?:\s+(?:tasks?|items?|actions?))?(?:\s+(?:found|needed|required|identified|to report))?\.?$",
+        r"^(?:no|zero|0)\s+(?:explicit\s+|implied\s+|further\s+|remaining\s+|additional\s+|new\s+)?follow-?ons?"
+        r"(?:\s+(?:tasks?|items?|actions?))?(?:\s+(?:found|needed|required|identified|to report|to file|to card))?"
+        r"(?:\s*[\u2014\u2013.,:(]|\s+-\s+|$)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"^no\s+(?:further\s+|remaining\s+|additional\s+)?(?:tasks?|items?|actions?)(?:\s+(?:found|needed|required))?\.?$",
+        r"^(?:no|zero|0)\s+(?:further\s+|remaining\s+|additional\s+|new\s+)?(?:tasks?|items?|actions?)"
+        r"(?:\s+(?:found|needed|required|to report|to file|to card))?(?:\s*[\u2014\u2013.,:(]|\s+-\s+|$)",
         re.IGNORECASE,
     ),
     re.compile(r"^nothing(?:\s+(?:further|remaining|left(?:\s+to\b.*)?|to\s+follow\s+up))?\.?$", re.IGNORECASE),
@@ -1490,7 +1509,13 @@ def extract_followons_from_stdout(
     encoded = raw_str.encode("utf-8", errors="ignore")
     if len(encoded) > cap_bytes:
         raw_str = encoded[-cap_bytes:].decode("utf-8", errors="ignore")
-    return _extract_fenced_followons(raw_str)
+    out: list[dict[str, Any]] = []
+    for entry in _extract_fenced_followons(raw_str):
+        raw_title = str(entry.get("title") or entry.get("text") or "").strip()
+        if raw_title and (_is_noop_followon_text(raw_title) or _is_already_filed_bullet(raw_title)):
+            continue
+        out.append(entry)
+    return out
 
 
 def _infer_kind_from_label(label: str) -> str | None:
@@ -1525,6 +1550,8 @@ def _is_already_filed_bullet(raw: str) -> bool:
     if not s:
         return True
     if _LEADING_FO_ID_RE.match(s) or _LEADING_CARD_ID_RE.match(s):
+        return True
+    if _FO_SUMMARY_BULLET_RE.match(s):
         return True
     if _OTHER_REPO_REPORT_ONLY_RE.search(s):
         return True
@@ -1697,7 +1724,7 @@ def extract_followons_from_text(text: str) -> list[dict[str, Any]]:
 
     for entry in _extract_fenced_followons(raw_str):
         raw_title = str(entry.get("title") or entry.get("text") or "").strip()
-        if not raw_title or _is_noop_followon_text(raw_title):
+        if not raw_title or _is_noop_followon_text(raw_title) or _is_already_filed_bullet(raw_title):
             continue
         raw_kind = str(entry.get("kind") or "implied").strip().lower()
         norm_kind = raw_kind if raw_kind in FOLLOWON_KINDS else "implied"

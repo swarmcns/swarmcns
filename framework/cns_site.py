@@ -12760,6 +12760,7 @@ class _RepoContext:
         max_entries: int = 32,
         bypass_cache: bool = False,
         max_age_seconds: float | None = None,
+        etag_strip_keys: tuple[str, ...] = (),
     ) -> tuple[bytes, str]:
         """Cache viewer-isolated secondary endpoint JSON payloads and strong ETags keyed by disk ``sig``."""
         cache_key = (str(endpoint_name), str(viewer_hash), params_key)
@@ -12774,7 +12775,12 @@ class _RepoContext:
                         return hit["json_bytes"], hit["etag"]
         payload = compute_fn()
         raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:16]}-{viewer_hash}"'
+        if etag_strip_keys and isinstance(payload, dict):
+            etag_payload = {k: v for k, v in payload.items() if k not in etag_strip_keys}
+            etag_bytes = json.dumps(etag_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        else:
+            etag_bytes = raw_bytes
+        etag = f'"{hashlib.sha256(etag_bytes).hexdigest()[:16]}-{viewer_hash}"'
         store_sig = post_sig_fn() if post_sig_fn is not None else sig
         if can_store and store_sig is not None:
             with self._endpoint_cache_lock:
@@ -20517,6 +20523,7 @@ def create_live_server(
                         viewer_hash=req_clearance_hash,
                         sig=sig,
                         bypass_cache=(force or no_store),
+                        etag_strip_keys=("generated_at",),
                         compute_fn=lambda: {
                             "ok": True,
                             **fr_mod.build_frontier(
@@ -20665,6 +20672,7 @@ def create_live_server(
                         viewer_hash=req_clearance_hash,
                         sig=sig,
                         bypass_cache=(force or no_store),
+                        etag_strip_keys=("generated_at",),
                         compute_fn=lambda: {
                             "ok": True,
                             **fr_mod.build_lens(
