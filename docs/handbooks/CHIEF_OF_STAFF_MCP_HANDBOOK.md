@@ -363,6 +363,125 @@ SwarmCNS MCP enforces non-overridable security invariants (`framework/cns_mcp.py
 | **Strict typed JSON Schemas** | Every MCP tool enforces `additionalProperties: false`, `required`, and `enum` validation before invoking handlers. |
 | **Typed `effect_class` & `outcome_state`** | Every tool exposes `annotations.effect_class` (`read`, `change`, `send`, `spend`, `irreversible`) in `tools/list`, and every `tools/call` result emits a structured `outcome_state` (`done`, `refused`, `failed`, `cancelled`, `unknown`). |
 
+### 5. External Remote Bot HTTP MCP Playbook
+
+Connect remote assistants, cloud bots, or off-host automation directly to your local SwarmCNS™ repository over Streamable-HTTP MCP (`cns mcp serve --transport http`) with **zero open inbound firewall ports**, scoped SHA-256 bearer tokens, and sub-50ms warm caching.
+
+#### Remote Bot Profile Matrix
+
+Always issue the narrowest token profile the remote bot needs. Under monotonic ceiling clamping (`profile_leq`), the HTTP server may run at `--profile cos` (or higher) while each bearer token dispatches strictly at its own profile and `allowed_scopes` intersection:
+
+| Token Profile | Permitted Tools | Scope & TTL Rules | Best For |
+| :--- | :---: | :--- | :--- |
+| **`inbox_only`** | `2` (`cns_intake_add`, creator-scoped `cns_intake_resolve`) | Blind intake drop-box; cannot read repo state or mutate cards | Webhook relays, support bots, and external untrusted drop bots |
+| **`owner_readonly`** | `48` (`read` tier, incl. owner-authorized private streams) | Explicit `allowed_scopes` (default `["public"]`); zero writes | Mobile or remote personal assistants needing briefings and radar only |
+| **`cloud_worker`** | `14` (`10` read + `4` coordination writes) | Mandatory TTL (`60s`–`86400s`, default `4h`); `local_private` forbidden | Ephemeral remote coding or research workers tied to `--bind-epic` / `--bind-card` |
+| **`cos`** | `90` (`read` + `inbox_intake` + `cos_write`) | Supports long-lived TTL (e.g., `365d`) and explicit `--scopes public,repo_private` | Trusted off-host Chief of Staff / fleet-ops bots that triage, post board directives, and batch-create cards without claiming work cards |
+
+#### Step A: Mint a Scoped Bearer Token
+
+Create a hashed bearer token stored strictly in `0o600` `.cns-local/mcp_http_tokens.json` (plaintext is printed once and never logged or written to disk):
+
+```sh
+# 1. Create a long-lived remote Chief of Staff token scoped to public and repo_private streams
+~/.cns/bin/cns mcp token create \
+  --repo /path/to/repo \
+  --label remote-cos-bot \
+  --profile cos \
+  --ttl 365d \
+  --scopes public,repo_private
+
+# 2. List token metadata (labels, profiles, expiry, fingerprints — never raw tokens)
+~/.cns/bin/cns mcp token list --repo /path/to/repo
+
+# 3. Rotate or revoke immediately if a remote bot host is retired
+~/.cns/bin/cns mcp token revoke --repo /path/to/repo --label remote-cos-bot
+```
+
+> [!IMPORTANT]
+> Never pass `local_private` to untrusted or cloud-hosted bots. Reserve `local_private` strictly for owner-controlled local processes on the repository host.
+
+#### Step B: Start Loopback HTTP MCP with `--allowed-hosts`
+
+Bind strictly to `127.0.0.1` and allowlist your tunnel hostname via `--allowed-hosts` (loopback `Host` headers are always accepted; extra hostnames require explicit allowlisting):
+
+```sh
+# Serve Streamable-HTTP MCP on loopback port 8766 with explicit tunnel hostname allowlist
+~/.cns/bin/cns mcp serve \
+  --repo /path/to/repo \
+  --transport http \
+  --host 127.0.0.1 \
+  --port 8766 \
+  --profile cos \
+  --rate-limit 60 \
+  --allowed-hosts mcp.example.com
+```
+
+*(For unattended startup across logins on macOS, Linux, or Windows, see the [Background Services & Auto-Start Handbook](BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md).)*
+
+#### Step C: Expose via Cloudflare Tunnel (`httpHostHeader: localhost`)
+
+Route traffic over an outbound Cloudflare Tunnel with a proxied DNS CNAME so your workstation exposes zero open ports. Setting `originRequest.httpHostHeader` to `localhost` ensures forwarded requests cleanly satisfy loopback `Host` header checks (while `--allowed-hosts` remains available when a proxy passes the public hostname through):
+
+```yaml
+# ~/.cloudflared/config.yml
+tunnel: <tunnel-uuid>
+credentials-file: /path/to/.cloudflared/<tunnel-uuid>.json
+
+ingress:
+  - hostname: mcp.example.com
+    service: http://127.0.0.1:8766
+    originRequest:
+      httpHostHeader: localhost
+  - service: http_status:404
+```
+
+Create the proxied CNAME record and verify DNS routing:
+
+```sh
+# Create a proxied DNS CNAME pointing mcp.example.com to your tunnel
+cloudflared tunnel route dns <tunnel-name> mcp.example.com
+
+# Run the tunnel (or install it as an OS service via cloudflared service install)
+cloudflared tunnel run <tunnel-name>
+```
+
+For defense in depth, place Cloudflare Access (or a service-token policy) in front of `mcp.example.com` so unauthenticated scanners are dropped at the edge before reaching your tunnel.
+
+#### Step D: Verify with the HTTP `401` Smoke Check
+
+Before configuring your remote bot, confirm that unauthenticated calls fail closed with HTTP `401` (`deny_unauthorized_bearer` + `WWW-Authenticate: Bearer realm="cns-mcp"`):
+
+```sh
+# 1. Confirm unauthenticated requests return HTTP 401 (never 200 or 404)
+curl -i -sS -o /dev/null -w "%{http_code}\n" https://mcp.example.com/mcp
+
+# 2. Confirm authenticated initialize / tools/list succeeds (keep token in env var, never history)
+curl -sS -X POST https://mcp.example.com/mcp \
+  -H "Authorization: Bearer $CNS_MCP_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+```
+
+#### Step E: High-Throughput Caching & Batch Card Creation (`v2.16.1+`)
+
+Remote bot fleets often fan out concurrent polling and triage calls against one HTTP MCP process. Starting with SwarmCNS `v2.16.1`, the server avoids GIL pileups and disk thrashing automatically:
+
+- **Viewer-isolated single-flight caching:** Epic discovery, sidecar scope maps, mount scope roots, private-epic filters, post-upgrade doctor notices, and repo snapshots are cached in memory using stat/mtime signatures keyed by viewer scope. Concurrent remote bots share a single in-flight snapshot build, dropping warm `cns_search`, `cns_card_read`, and `cns_overview` latency from `2–44s` to under `50ms` with immediate write invalidation and zero cross-scope leakage.
+- **Pre-filtered search before parsing:** `cns_search` filters candidates by query terms before calling `parse_card()`, while preserving full `PRIV-06` and `ViewerContext` fail-closed isolation (zero existence oracles).
+- **Bounded batch card creation (`cns_new_cards_batch`):** Under `cos` or `full`, remote bots can create `1..50` cards in one atomic MCP call using a single sorted `epic_lock` and a single `STATE.md`/`DAG.md`/`LEDGER.md` render and validation pass per touched epic (pass `"render": false` for burst writes, then checkpoint once). Bound tokens (`--bind-epic` / `--bind-card`) remain strictly enforced on every item in the batch.
+
+```json
+{
+  "cards": [
+    { "card_id": "S1-01", "title": "Add rate limit alert", "stage": "S1" },
+    { "card_id": "S1-02", "title": "Verify tunnel 401 check", "stage": "S1", "depends_on": ["S1-01"] }
+  ],
+  "render": true,
+  "validate": true
+}
+```
+
 ### 6. Choosing a Profile: readonly vs. owner_readonly vs. inbox_only vs. cos vs. full
 
 SwarmCNS splits MCP access into eight least-privilege profiles (`48/48/2/7/14/20/90/92`, with the compact 20-tool **`core`** profile as the default when `--profile` is omitted, plus an ultra-lean 7-tool **`primitives`** profile) so monitoring agents cannot mutate state, external drop bots remain strictly scoped to blind intake drops and closing their own replied items, everyday coding agents load minimal schema tokens (`core`), and orchestration agents (`cos`) cannot steal work cards from coding swarms. Every `tools/call` invokes `evaluate_mcp_tool_gate(profile, tool_tier)` — machine-checked in Lean 4 (`formal/lean/CnsFormal/McpProfileMatrix.lean`, `0 sorry`, `0 axiom`):

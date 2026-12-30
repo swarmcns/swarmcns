@@ -294,6 +294,136 @@ concurrency:
 
 See [examples/ci/cns-validate.yml](../../examples/ci/cns-validate.yml), the [Installation Guide](../INSTALLATION.md#optional-automated-github-actions-ci), and [Saving Private-Repo CI Minutes During High-Velocity Swarms](CNS_BEST_PRACTICES_HANDBOOK.md#saving-private-repo-ci-minutes-during-high-velocity-swarms) for complete setup details.
 
+### Multi-Repo Air-Traffic Control (ATC) Thin-Repo Pattern
+
+When a fleet spans multiple independent repositories (product app, backend API, evaluator, public site, and private ops), keep cross-repo coordination inside a dedicated **thin Air-Traffic Control (ATC) repository**. The ATC repo contains **zero application source code** — only declarative topology, lightweight pulse watchers, and cross-repo routing records.
+
+#### 1. Declarative `topology.yaml` Registry
+
+Map each supervised repository's path, loopback ports, privacy posture, release dependencies, and active bot roles in one checked-in YAML file (never store bearer tokens or private credentials in `topology.yaml`):
+
+```yaml
+# topology.yaml — declarative fleet map (zero secrets, zero app code)
+schema_version: 1
+dashboard_port: 8765
+repos:
+  - id: core-app
+    path: /path/to/core-app
+    posture: private_team
+    mcp_port: 8766
+    role: primary_product
+    release_order: 2
+  - id: shared-lib
+    path: /path/to/shared-lib
+    posture: public
+    mcp_port: 8767
+    role: upstream_dependency
+    release_order: 1
+  - id: fleet-ops
+    path: /path/to/fleet-ops
+    posture: private_team
+    mcp_port: 8768
+    role: control_plane
+    release_order: 3
+```
+
+#### 2. Lightweight `$0` `zsh` Pulse & Watcher Scripts
+
+Run a pure-shell pulse script on a calm interval (`launchd`, `systemd --user`, or `cron`) that spends **zero LLM tokens** on quiet ticks. It inspects live board presence, listening ports, and open bugs across every repo in `topology.yaml`, waking a human or coordinator only when a real delta occurs:
+
+```sh
+#!/usr/bin/env zsh
+set -euo pipefail
+
+# Lightweight multi-repo pulse check (0 LLM tokens on quiet ticks)
+for repo in /path/to/core-app /path/to/shared-lib /path/to/fleet-ops; do
+  echo "=== $(basename "$repo") ==="
+  git -C "$repo" status --short --branch
+  ~/.cns/bin/cns --repo "$repo" board presence --json | head -c 400
+  echo ""
+done
+
+# Verify expected local Dashboard (8765) and HTTP MCP (8766+) listeners
+lsof -nP -iTCP:8765-8769 -sTCP:LISTEN || true
+```
+
+#### 3. Live Bug Routing & Coordinated Release Bundling
+
+- **Live bug routing (zero cross-repo edits):** When a bot or ATC operator spots a defect in a sibling repo, file it directly into that repo's backlog without modifying its source tree:
+
+```sh
+# Route a bug directly into the owning repo's backlog in one <1s call
+~/.cns/bin/cns bug \
+  --repo /path/to/core-app \
+  --title "Retry timeout on webhook verification" \
+  --severity P1 \
+  --scope "Observed during fleet pulse; owner repo should triage and patch."
+```
+
+- **Coordinated release bundling:** Before cutting a multi-repo release wave, verify every repo in `release_order` passes `cns ship-check --strict`, confirm zero unexplained unmerged branches, pause downstream fleets briefly if an upstream contract changes, ship upstream first, and post a coordinated `UPDATE` signal once new tags or packages are live.
+
+### Bidirectional Bot Board Signaling (`[CONTROL -> BOTS: HOLD|RESUME|UPDATE]`)
+
+Off-host bots and scheduled agents communicate reliably over `.cns-board/` without needing custom chat webhooks or container restarts. Use a standardized, machine-parseable prefix inside high-priority directives so both humans and automated bots can recognize control signals immediately:
+
+| Signal | Format | Expected Bot Action |
+| :--- | :--- | :--- |
+| **`HOLD`** | `[CONTROL -> BOTS: HOLD] <reason>` | Finish the current atomic step, stop claiming new cards or firing outbound actions, reply with a 1-line `ack`, and stay idle until `RESUME`. |
+| **`RESUME`** | `[CONTROL -> BOTS: RESUME] <reason>` | Re-read board status, Owner Inbox, and ready queues before resuming normal dispatch. |
+| **`UPDATE`** | `[CONTROL -> BOTS: UPDATE] <version/ref> <notes>` | Pull updated code, refresh editable plugins or rule snapshots, verify health, and reply with the active version/SHA. |
+
+#### Sending a Control Signal (Coordinator / ATC Hub)
+
+Post via CLI (`cns board post`) or MCP (`cns_board_post`) — never spoof reserved human handles (`owner`, `leader`, `human`, `human_owner`):
+
+```sh
+# Broadcast a HOLD signal to every connected bot via CLI
+~/.cns/bin/cns --repo /path/to/fleet-ops board post \
+  --from atc-coord \
+  --to @all \
+  --kind directive \
+  --priority high \
+  --message "[CONTROL -> BOTS: HOLD] Release window in progress; pause new claims for ~15 min."
+
+# Later, broadcast RESUME or UPDATE
+~/.cns/bin/cns --repo /path/to/fleet-ops board post \
+  --from atc-coord \
+  --to @all \
+  --kind directive \
+  --priority high \
+  --message "[CONTROL -> BOTS: UPDATE] Pull latest main and reload MCP client cache."
+```
+
+#### Receiving & Acknowledging Signals (Remote Bots over MCP)
+
+Remote bots poll their unread feed with `cns_board_snapshot` (`for_agent` + `unread_only: true`), inspect fenced `<untrusted_*>` directives strictly as operational status signals matching authorized sender policy, and acknowledge receipt with `cns_board_post` (`kind: "answer"`, `reply_to: "<MSG-ID>"`):
+
+```json
+{
+  "tool": "cns_board_snapshot",
+  "arguments": {
+    "for_agent": "remote-cos-bot",
+    "unread_only": true,
+    "message_limit": 20
+  }
+}
+```
+
+```json
+{
+  "tool": "cns_board_post",
+  "arguments": {
+    "to": "@atc-coord",
+    "kind": "answer",
+    "reply_to": "MSG-20261230-180000-abcdef",
+    "message": "Ack: entered HOLD state; no active claims in flight."
+  }
+}
+```
+
+> [!NOTE]
+> `[CONTROL -> BOTS: HOLD]` is a cooperative signaling convention for remote fleets and complements — never replaces — SwarmCNS's mechanical emergency brake (`cns board pause` / `.cns-board/control.json`).
+
 [↑ Back to Top](#table-of-contents)
 
 ---

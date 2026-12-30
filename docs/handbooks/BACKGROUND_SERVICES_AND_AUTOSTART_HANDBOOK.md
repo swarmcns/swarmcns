@@ -259,9 +259,55 @@ Every background service redirects stdout and stderr to gitignored local log fil
 
 - **Watcher shows `bridge_configured=False`:** Run `cns intake init-local` first so `.cns-local/inbox_bridge.yaml` exists with `0o600` permissions.
 - **Linux services stop after SSH logout:** Run `loginctl enable-linger "$USER"` so `systemd --user` stays alive across logouts.
-- **Port conflict on Dashboard (`8765`) or MCP HTTP (`8766`):** Re-install with `--port 8775 --mcp-port 8776`.
+- **Port conflict on Dashboard (`8765`) or MCP HTTP (`8766`):** Run an `lsof` pre-check (see below) and re-install with sequential `--port` / `--mcp-port` values.
 - **Clean removal:** Always use `cns service uninstall` rather than deleting files manually so OS supervisors unload cleanly.
 - **Supervising `$0` wake-on-release watchers (`cns board watch --wake-on-release`, `cns wait-card`):** Run long-lived wake watchers inside a supervised `cns service` unit (`launchd` / `systemd --user`) so they survive terminal closure. Both `cns board watch --wake-on-release` and `cns wait-card` inspect the caller's worktree Git dir (`rebase-merge`, `rebase-apply`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `BISECT_LOG`) before emitting exit `14` / `0`, holding wakeups automatically until an in-progress rebase, merge, or cherry-pick finishes (`--ignore-git-op` to override).
+
+### Multi-Repo Port Allocation & Safe macOS `launchctl` Reloads
+
+When supervising more than one SwarmCNS repository on the same workstation, assign **unique loopback ports** and **unique service labels** per repository so processes never collide across restarts.
+
+#### Recommended Local Port Allocation (`127.0.0.1` Only)
+
+| Port | Service | Allocation Rule |
+| :--- | :--- | :--- |
+| **`8765`** | Primary Dashboard (`site serve --writable`) | One shared Multi-Repo Portfolio Dashboard (or primary repo UI) |
+| **`8766`** | Repo #1 Loopback HTTP MCP (`mcp serve --transport http`) | First supervised repo (`--mcp-port 8766`) |
+| **`8767`** | Repo #2 Loopback HTTP MCP | Second supervised repo (`--mcp-port 8767`) |
+| **`8768+`** | Repo #3+ Loopback HTTP MCP | Increment sequentially (`8768`, `8769`, ...) per additional repo |
+
+#### Pre-Check Listening Ports with `lsof`
+
+Before installing a new service or diagnosing `Address already in use` errors, inspect active TCP listeners in the `8765–8775` range:
+
+```sh
+# Check Dashboard (8765) and HTTP MCP (8766+) listeners on macOS/Linux
+lsof -nP -iTCP:8765-8775 -sTCP:LISTEN
+
+# Check one specific port before assigning it to a new LaunchAgent
+lsof -nP -iTCP:8766 -sTCP:LISTEN
+```
+
+#### Safe macOS `launchctl` Reload (`bootout` + `sleep 1` + `bootstrap`)
+
+`launchctl kickstart -k` restarts the existing in-memory job definition and **ignores edits** made to a `.plist` file (such as changed `--port`, `--allowed-hosts`, `EnvironmentVariables`, or Python binary paths). Whenever you edit a LaunchAgent plist or upgrade an editable plugin inside the agent's Python environment, perform a clean `bootout` → `sleep 1` → `bootstrap` cycle:
+
+```sh
+# 1. Unload the existing LaunchAgent (ignore exit code if not currently loaded)
+launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/ai.swarmcns.mcp-http.plist" || true
+
+# 2. Wait 1s so launchd finishes tearing down the prior job and releasing its TCP socket
+sleep 1
+
+# 3. Re-register and start the updated plist in your GUI session
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/ai.swarmcns.mcp-http.plist"
+
+# 4. Verify the reloaded service state and PID
+launchctl print "gui/$(id -u)/ai.swarmcns.mcp-http" | grep -E "state =|pid =|last exit code"
+```
+
+> [!TIP]
+> Skipping `sleep 1` between `bootout` and `bootstrap` can trigger transient `Bootstrap failed: 5: Input/output error` failures on macOS while `launchd` is still releasing the prior label. Always confirm the listener returns cleanly with `lsof -nP -iTCP:8766 -sTCP:LISTEN`.
 
 ### Sleep, Shutdown & Reboot Behavior Matrix
 
