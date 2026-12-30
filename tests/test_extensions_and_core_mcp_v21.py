@@ -494,8 +494,8 @@ def test_core_profile_default_exposure_gate_and_legacy_parity(tmp_path: Path) ->
         "readonly": 48,
         "owner_readonly": 48,
         "inbox_only": 2,
-        "cos": 89,
-        "full": 91,
+        "cos": 90,
+        "full": 92,
     }
 
 
@@ -529,7 +529,7 @@ def test_acp_clamp_session_mode_respects_core_boundary() -> None:
     assert cns_acp._clamp_session_mode("core", "primitives") == "core"
     assert cns_acp._clamp_session_mode("full", "primitives") == "primitives"
     assert cns_acp._clamp_session_mode("core", "core") == "core"
-    # Never escalate from core (20 tools) to cos (89 tools) or full (91 tools)
+    # Never escalate from core (20 tools) to cos (90 tools) or full (92 tools)
     assert cns_acp._clamp_session_mode("core", "cos") == "core"
     assert cns_acp._clamp_session_mode("core", "full") == "core"
     # Never escalate from cos (no execution_claim) to core (has cns_claim/cns_release)

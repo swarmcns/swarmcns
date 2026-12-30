@@ -590,7 +590,7 @@ def infer_scope_id(
     if isinstance(args, Mapping):
         if args.get("private") is True or args.get("local_private") is True:
             return "local_private"
-        keys = ("scope_id",) if str(tool or "").strip() == "cns_new_card" else ("scope_id", "scope")
+        keys = ("scope_id",) if str(tool or "").strip() in ("cns_new_card", "cns_new_cards_batch") else ("scope_id", "scope")
         for key in keys:
             val = args.get(key)
             if isinstance(val, str) and val.strip():
@@ -618,7 +618,7 @@ def resolve_target_scope_id(
         if args.get("private") is True or args.get("local_private") is True:
             caller_scope = "local_private"
         else:
-            keys = ("scope_id",) if str(tool or "").strip() == "cns_new_card" else ("scope_id", "scope")
+            keys = ("scope_id",) if str(tool or "").strip() in ("cns_new_card", "cns_new_cards_batch") else ("scope_id", "scope")
             for key in keys:
                 val = args.get(key)
                 if isinstance(val, str) and val.strip():

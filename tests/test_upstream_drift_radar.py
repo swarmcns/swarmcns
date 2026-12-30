@@ -1081,7 +1081,7 @@ def test_mcp_cns_upstream_status_and_cns_next_surfacing(tmp_path: Path, monkeypa
     # Profile matrix invariants: core stays at 20, totals 44/44/2/20/85/87
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
     assert "cns_upstream_status" not in cns_mcp.CORE_PROFILE_TOOLS
-    assert len(cns_mcp.TOOL_REGISTRY) == 91
+    assert len(cns_mcp.TOOL_REGISTRY) == 92
     spec = cns_mcp.TOOL_REGISTRY["cns_upstream_status"]
     assert spec.tier == "read"
     assert spec.effect_class == "read"
@@ -1100,8 +1100,8 @@ def test_mcp_cns_upstream_status_and_cns_next_surfacing(tmp_path: Path, monkeypa
         "primitives": 7,
         "cloud_worker": 14,
         "core": 20,
-        "cos": 89,
-        "full": 91,
+        "cos": 90,
+        "full": 92,
     }
 
     # cns next has zero noise when disabled

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: ee4468d0d428d02e74c834ad05b752c0383becd7e13465644d7eb814a3922795 -->
+<!-- cns-i18n-source-sha256: c6ce6937810f9632c5008024d297af7f86e9706c586ada6693d2e4a07f8ed67b -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -206,15 +206,16 @@ cns ui
 | 能力 | SwarmCNS 带来的价值 | 深入了解 |
 | :--- | :--- | :--- |
 | **形式化验证与压力测试** | **116 个 Lean 4 证明模块**（`1,001` 条公开 / `1,205` 条总定理，`0 sorry`，`0 axiom`）、**23 个 TLA+ 并发模型**（`51` 组 TLC 配置，含 `IndInv`）、`<1s` 静态安全棘轮、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` 智能体 + 自适应混沌），以及在线 3 容器 Git 2.47.3 `reftable` Docker 端到端测试。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **原生 MCP、ACP 与 A2A 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`8` 套最小权限配置下的 `91` 个工具**（精简 `20` 工具默认值、`7` 工具 `primitives` 精简配置、`14` 工具云工作节点配置）、1 命令 `cns mcp setup`、`16` 套 IDE/客户端预设、**`9` 个零依赖智能体框架适配器**、原生 `cns acp serve` 以及回环 **`cns a2a serve`** JSON-RPC 2.0 桥接器。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 与通用互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
+| **原生 MCP、ACP 与 A2A 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`8` 套最小权限配置下的 `92` 个工具**（精简 `20` 工具默认值、`7` 工具 `primitives` 精简配置、`14` 工具云工作节点配置），支持按访问者隔离的内存缓存（热读/搜索 `<50ms`）与有界批量建卡（`cns_new_cards_batch`）、1 命令 `cns mcp setup`、`16` 套 IDE/客户端预设、**`9` 个零依赖智能体框架适配器**、原生 `cns acp serve` 以及回环 **`cns a2a serve`** JSON-RPC 2.0 桥接器。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 与通用互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
 | **官方 IDE 插件与安全升级** | 在 **10 大 IDE 生态**中无冲突安装，内置原生 `/cns*` 斜杠命令、按需技能（`0` 常驻上下文膨胀）、`cns ship-check` 膨胀检测以及 `<5s` 非破坏性 `--upgrade`。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 插件手册](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **本地 GraphRAG 召回与高速搜索** | 本地 `0o600` 权限 SQLite FTS5 + 2 跳图召回（`cns recall`）与即时卡片检索（`cns find`），在公开与私有工作区之间执行严格的隐私分区。 | [知识工厂手册](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [召回手册](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
 | **可组合模块、蓝图与存储后端** | 零依赖核心（`PyYAML` + Python 标准库）、可插拔 Git/SQLite/插件存储后端、加密 S3/R2 副本同步（`cns replica`）、`8` 个可选领域模块（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、可复用 YAML 蓝图与 **56 篇操作手册**。 | [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [56 篇手册](../../docs/handbooks/README.md) |
 
 ---
 
-## `v2.16.0` 更新亮点
+## `v2.16.1` 更新亮点
 
+- **HTTP MCP 100×+ 性能提升、访问者隔离缓存与有界批量建卡（`v2.16.1`）：** 为常驻 HTTP MCP 服务器新增线程安全、按访问者隔离、基于 stat/mtime 的内存缓存（支持单飞去重与写入即时失效），在调用 `parse_card()` 前按查询词预过滤 `cns_search`（完整保留 fail-closed `ViewerContext`/`PRIV-06` 隔离），加速热召回与 Hebbian 确认路径，新增有界批量建卡工具 `cns_new_cards_batch`（单锁单渲染创建 `1..50` 张卡片，MCP 工具总数 `92` 个），并修复了看板 `MSG-*` `reply_to` 引用触发 `PRIV-05` 误报的问题（[`CHANGELOG.md#2161--2026-12-29`](../../CHANGELOG.md#2161--2026-12-29)）。
 - **跨 CNS 迁移与四拓扑联邦链接 SPI（`v2.16.0`）：** 新增规范 `cns+repo://` 与 `cns+enc://` URI 解析器、跨仓库 `status: moved` / `moved_from` / `inherited_from` 校验、非预言机 `opaque_unavailable` 解析、可选 `cns recall --federated`（CLI + MCP）、Hebbian 剪枝 `prune_hebbian_edges()`、隐私静默 `relocate_mount(..., suppress_source_markers=True)` 与弹性 MCP 扩展缓存（[`CHANGELOG.md#2160--2026-12-29`](../../CHANGELOG.md#2160--2026-12-29)）。
 - **100% 实时导出 Lean 4 一致性（`116` 模块 / `1,001` 公开定理）与第 `23` 个 TLA+ 模型（`v2.16.0`）：** 全部 `116/116` Lean 4 模块直接从 Python 实时导出且零裸 `assert`，通过 `python3 -O` + `table_matches_model` AST 棘轮校验（`#115 CrossCnsFederatedLinkMatrix`、`#116 TransferPostureDowngradeMatrix`），并新增 `CnsCrossRepoTransfer.tla`（`51/51` TLC 配置全部通过）（[docs/VERIFICATION.md](../../docs/VERIFICATION.md)）。
 

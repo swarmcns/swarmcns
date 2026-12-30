@@ -173,7 +173,7 @@ Whenever central config or the dynamic catalog has no entry for a model, SwarmCN
 
 ### 5.2 Minimal `primitives` (7-Tool) MCP Profile & `cns mcp setup` (`framework/cns_mcp.py`)
 
-`primitives` is the 8th MCP profile alongside `readonly` (`48`), `owner_readonly` (`48`), `inbox_only` (`2`), `cloud_worker` (`14`), `core` (`20`, default), `cos` (`89`), and `full` (`91`) — written **`48/48/2/7/14/20/89/91`**:
+`primitives` is the 8th MCP profile alongside `readonly` (`48`), `owner_readonly` (`48`), `inbox_only` (`2`), `cloud_worker` (`14`), `core` (`20`, default), `cos` (`90`), and `full` (`92`) — written **`48/48/2/7/14/20/90/92`**:
 
 | Tool in `primitives` | Role |
 | :--- | :--- |

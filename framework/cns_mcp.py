@@ -22,6 +22,7 @@ Security guarantees:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import inspect
 import io
 import json
@@ -31,6 +32,8 @@ import re
 import stat
 import shutil
 import sys
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -1288,16 +1291,1043 @@ def _is_discoverable_epic_dir(cand: Path) -> bool:
     return False
 
 
+_MCP_CACHE_LOCK = threading.RLock()
+_MCP_REQ_SIG_TLS = threading.local()
+_MCP_WRITE_EPOCH: dict[str, int] = {}
+_MCP_HTTP_SIG_MEMO: dict[tuple[Any, ...], tuple[float, str]] = {}
+_MCP_HTTP_SIG_MEMO_SECONDS: float = 0.25
+_MCP_MAX_HTTP_SIG_MEMO = 128
+_MCP_DISCOVERY_CACHE: dict[tuple[Any, ...], tuple[list[epic_mod.Epic], list[Path]]] = {}
+_MCP_SIDECAR_CACHE: dict[tuple[Any, ...], tuple[dict[str, str], bool]] = {}
+_MCP_MOUNT_ROOTS_CACHE: dict[tuple[Any, ...], tuple[bool, list[tuple[Path, str]]]] = {}
+_MCP_PRIVATE_SCOPE_CACHE: dict[tuple[Any, ...], tuple[set[str], list[str], list[Path]]] = {}
+_MCP_EPIC_SCOPE_INFO_CACHE: dict[tuple[Any, ...], tuple[bool, str]] = {}
+_MCP_PRIVATE_CARD_SCOPE_CACHE: dict[tuple[Any, ...], tuple[set[str], set[str]]] = {}
+_MCP_OOS_VIEWER_CACHE: dict[tuple[Any, ...], tuple[set[str], list[str], set[str], set[str]]] = {}
+_MCP_OOS_VIEWER_INFLIGHT: dict[tuple[Any, ...], threading.Event] = {}
+_MCP_ISO_ANCHORS_CACHE: dict[tuple[Any, ...], tuple[set[str], list[str], set[str], set[str]]] = {}
+_MCP_PRIVATE_BOARD_SCOPE_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_MCP_PRIVATE_BOARD_SCOPE_INFLIGHT: dict[tuple[Any, ...], threading.Event] = {}
+_MCP_POST_UPGRADE_CACHE: dict[tuple[Any, ...], dict[str, Any] | None] = {}
+_MCP_POST_UPGRADE_INFLIGHT: dict[tuple[Any, ...], threading.Event] = {}
+_MCP_SNAPSHOT_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_MCP_SNAPSHOT_INFLIGHT: dict[tuple[Any, ...], threading.Event] = {}
+
+_MCP_MAX_DISCOVERY_CACHE = 64
+_MCP_MAX_SIDECAR_CACHE = 128
+_MCP_MAX_MOUNT_ROOTS_CACHE = 128
+_MCP_MAX_PRIVATE_SCOPE_CACHE = 64
+_MCP_MAX_EPIC_SCOPE_INFO_CACHE = 512
+_MCP_MAX_OOS_VIEWER_CACHE = 64
+_MCP_MAX_SNAPSHOT_CACHE = 32
+
+MAX_MCP_BATCH_CARDS: int = 50
+
+_MCP_SIG_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "site",
+    "dist",
+    "build",
+    "target",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+})
+_MCP_SIG_SHARED_LOCAL_FILES: frozenset[str] = frozenset({
+    "cns_repo_config.yaml",
+    "eos_repo_config.yaml",
+    "cns_local_streams.yaml",
+    "eos_local_streams.yaml",
+    "privacy_policy.yaml",
+    "storage_scopes_default.json",
+    "acceptance_pins.json",
+    "decision_ledger.json",
+    "rollback_fence.json",
+    "kill_switch.json",
+    "guard_freeze.json",
+    "autopilot_freeze.json",
+    "trust_cooloff.json",
+    "worktree_lineage.json",
+    "owner_inbox.md",
+})
+_MCP_SIG_SQLITE_DB_NAMES: tuple[str, ...] = ("state.sqlite", "leases.sqlite", "board.sqlite")
+_MCP_SIG_SQLITE_SUFFIXES: tuple[str, ...] = ("", "-wal", "-shm")
+
+
+def _mcp_cache_put(cache: dict[tuple[Any, ...], Any], key: tuple[Any, ...], value: Any, max_size: int) -> None:
+    """Insert into a bounded FIFO/LRU dict cache (caller holds ``_MCP_CACHE_LOCK``)."""
+    if key in cache:
+        cache.pop(key, None)
+    elif len(cache) >= max_size:
+        oldest = next(iter(cache))
+        cache.pop(oldest, None)
+    cache[key] = value
+
+
+@contextlib.contextmanager
+def _mcp_request_sig_memo(*, is_http: bool = False) -> Any:
+    """Per-call stat-signature memo so a single MCP tool invocation never re-stats the repo 3x-72x.
+
+    Strictly scoped to the duration of one read/tool call (zero cross-request TTL
+    staleness on stdio/in-process calls) and cleared immediately on exit or on
+    ``invalidate_mcp_caches()``. When ``is_http=True``, also enables the
+    config/sidecar-gated ``_MCP_HTTP_SIG_MEMO_SECONDS`` (0.25s) tree-walk memo
+    for concurrent HTTP MCP bots (instantly bypassed on any write or config/sidecar edit).
+    """
+    prev = getattr(_MCP_REQ_SIG_TLS, "memo", None)
+    prev_http = getattr(_MCP_REQ_SIG_TLS, "is_http", False)
+    if prev is not None:
+        if is_http and not prev_http:
+            _MCP_REQ_SIG_TLS.is_http = True
+        try:
+            yield prev
+        finally:
+            _MCP_REQ_SIG_TLS.is_http = prev_http
+        return
+    memo: dict[tuple[Any, ...], Any] = {}
+    _MCP_REQ_SIG_TLS.memo = memo
+    _MCP_REQ_SIG_TLS.is_http = bool(is_http)
+    try:
+        yield memo
+    finally:
+        _MCP_REQ_SIG_TLS.memo = None
+        _MCP_REQ_SIG_TLS.is_http = prev_http
+
+
+def invalidate_mcp_caches(repo_root: Path | str | None = None) -> None:
+    """Invalidate in-memory MCP discovery, scope, and snapshot caches immediately.
+
+    When ``repo_root`` is provided, bumps the write epoch and clears cached
+    entries for that repository only. When ``None``, clears all entries across
+    every cached repository.
+    """
+    req_memo = getattr(_MCP_REQ_SIG_TLS, "memo", None)
+    if isinstance(req_memo, dict):
+        req_memo.clear()
+    with _MCP_CACHE_LOCK:
+        if repo_root is None:
+            for k in list(_MCP_WRITE_EPOCH.keys()):
+                _MCP_WRITE_EPOCH[k] = _MCP_WRITE_EPOCH.get(k, 0) + 1
+            _MCP_HTTP_SIG_MEMO.clear()
+            _MCP_DISCOVERY_CACHE.clear()
+            _MCP_SIDECAR_CACHE.clear()
+            _MCP_MOUNT_ROOTS_CACHE.clear()
+            _MCP_PRIVATE_SCOPE_CACHE.clear()
+            _MCP_EPIC_SCOPE_INFO_CACHE.clear()
+            _MCP_PRIVATE_CARD_SCOPE_CACHE.clear()
+            _MCP_OOS_VIEWER_CACHE.clear()
+            _MCP_ISO_ANCHORS_CACHE.clear()
+            _MCP_PRIVATE_BOARD_SCOPE_CACHE.clear()
+            _MCP_POST_UPGRADE_CACHE.clear()
+            _MCP_SNAPSHOT_CACHE.clear()
+            return
+        try:
+            target = str(Path(repo_root).expanduser().resolve())
+        except OSError:
+            target = str(repo_root)
+        _MCP_WRITE_EPOCH[target] = _MCP_WRITE_EPOCH.get(target, 0) + 1
+        for cache in (
+            _MCP_HTTP_SIG_MEMO,
+            _MCP_DISCOVERY_CACHE,
+            _MCP_SIDECAR_CACHE,
+            _MCP_MOUNT_ROOTS_CACHE,
+            _MCP_PRIVATE_SCOPE_CACHE,
+            _MCP_EPIC_SCOPE_INFO_CACHE,
+            _MCP_PRIVATE_CARD_SCOPE_CACHE,
+            _MCP_OOS_VIEWER_CACHE,
+            _MCP_ISO_ANCHORS_CACHE,
+            _MCP_PRIVATE_BOARD_SCOPE_CACHE,
+            _MCP_POST_UPGRADE_CACHE,
+            _MCP_SNAPSHOT_CACHE,
+        ):
+            stale = [k for k in cache if k and k[0] == target]
+            for k in stale:
+                cache.pop(k, None)
+
+
+def _mcp_lstat_token(path: Path) -> str:
+    """Return a fast, symlink-aware ``os.lstat`` metadata token without reading content."""
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:
+        return "M"
+    except OSError:
+        return "E"
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            tgt = os.readlink(str(path))
+        except OSError:
+            tgt = "?"
+        return f"L:{st.st_mtime_ns}:{st.st_ino}:{tgt}"
+    if stat.S_ISDIR(st.st_mode):
+        return f"D:{st.st_mtime_ns}:{st.st_ino}"
+    return f"F:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}"
+
+
+def _mcp_dir_identity_token(path: Path) -> str:
+    """Return a symlink-aware directory identity token (kind + ino, ignoring transient dir mtime churn)."""
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:
+        return "M"
+    except OSError:
+        return "E"
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            tgt = os.readlink(str(path))
+        except OSError:
+            tgt = "?"
+        return f"L:{st.st_mtime_ns}:{st.st_ino}:{tgt}"
+    if stat.S_ISDIR(st.st_mode):
+        return f"D:{st.st_ino}"
+    return f"F:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}"
+
+
+def _mcp_sidecar_stat_sig(repo_res: Path) -> str:
+    """Fast 4-lstat signature for ``.eos-local`` and ``.cns-local`` sidecar scope maps."""
+    ep = _MCP_WRITE_EPOCH.get(str(repo_res), 0)
+    return "|".join((
+        str(ep),
+        _mcp_dir_identity_token(repo_res / ".eos-local"),
+        _mcp_lstat_token(repo_res / ".eos-local" / "storage_scopes_default.json"),
+        _mcp_dir_identity_token(repo_res / ".cns-local"),
+        _mcp_lstat_token(repo_res / ".cns-local" / "storage_scopes_default.json"),
+    ))
+
+
+def _mcp_config_stat_sig(repo_res: Path) -> str:
+    """Fast lstat signature for repo config, streams config, privacy policy, and sidecars."""
+    req_memo = getattr(_MCP_REQ_SIG_TLS, "memo", None)
+    mkey = ("cfg", str(repo_res))
+    if isinstance(req_memo, dict) and mkey in req_memo:
+        return str(req_memo[mkey])
+    parts: list[str] = [
+        f"ep:{_MCP_WRITE_EPOCH.get(str(repo_res), 0)}",
+        f"sc:{_mcp_sidecar_stat_sig(repo_res)}",
+    ]
+    for rel in (
+        "cns",
+        "eos",
+        "cns/cns_repo_config.yaml",
+        "cns/eos_repo_config.yaml",
+        "eos/cns_repo_config.yaml",
+        "eos/eos_repo_config.yaml",
+        "cns_repo_config.yaml",
+        "eos_repo_config.yaml",
+        "streams.yaml",
+        "cns/cns_local_streams.yaml",
+        "cns/eos_local_streams.yaml",
+        "eos/cns_local_streams.yaml",
+        "eos/eos_local_streams.yaml",
+        ".cns-local/cns_repo_config.yaml",
+        ".cns-local/eos_repo_config.yaml",
+        ".eos-local/cns_repo_config.yaml",
+        ".eos-local/eos_repo_config.yaml",
+        ".cns-local/cns_local_streams.yaml",
+        ".cns-local/eos_local_streams.yaml",
+        ".eos-local/cns_local_streams.yaml",
+        ".eos-local/eos_local_streams.yaml",
+        ".cns-local/privacy_policy.yaml",
+        ".eos-local/privacy_policy.yaml",
+    ):
+        parts.append(f"{rel}={_mcp_lstat_token(repo_res / rel)}")
+    if hasattr(streams_mod, "_global_master_policy_sigs"):
+        try:
+            for item in streams_mod._global_master_policy_sigs():
+                parts.append(f"mp:{item!r}")
+        except Exception:  # noqa: BLE001
+            parts.append("mp:E")
+    digest = hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:24]
+    if isinstance(req_memo, dict):
+        req_memo[mkey] = digest
+    return digest
+
+
+def _mcp_discovery_stat_sig(
+    repo_res: Path,
+    *,
+    include_configured_streams: bool = True,
+    include_epic_md: bool = False,
+) -> str | None:
+    """Fast directory-only stat signature covering epic discovery roots and optional EPIC.md files."""
+    req_memo = getattr(_MCP_REQ_SIG_TLS, "memo", None)
+    mkey = ("disc", str(repo_res), bool(include_configured_streams), bool(include_epic_md))
+    if isinstance(req_memo, dict) and mkey in req_memo:
+        return req_memo[mkey]
+    cfg_sig = _mcp_config_stat_sig(repo_res)
+    use_http_memo = bool(getattr(_MCP_REQ_SIG_TLS, "is_http", False)) and _MCP_HTTP_SIG_MEMO_SECONDS > 0.0
+    http_key: tuple[Any, ...] | None = None
+    if use_http_memo:
+        http_key = (str(repo_res), "disc", cfg_sig, bool(include_configured_streams), bool(include_epic_md))
+        now_m = time.monotonic()
+        with _MCP_CACHE_LOCK:
+            hm = _MCP_HTTP_SIG_MEMO.get(http_key)
+            if hm is not None and (now_m - hm[0]) < _MCP_HTTP_SIG_MEMO_SECONDS:
+                if isinstance(req_memo, dict):
+                    req_memo[mkey] = hm[1]
+                return hm[1]
+    try:
+        if not repo_res.is_dir():
+            return None
+        parts: list[str] = [
+            f"cfg:{cfg_sig}",
+            f"inc:{int(include_configured_streams)}",
+            f"emd:{int(include_epic_md)}",
+            f"root:{_mcp_lstat_token(repo_res)}",
+            f"rcns:{_mcp_lstat_token(repo_res / '_cns')}",
+            f"reos:{_mcp_lstat_token(repo_res / '_eos')}",
+        ]
+        if include_epic_md:
+            parts.append(f"rcns_ep:{_mcp_lstat_token(repo_res / '_cns' / 'EPIC.md')}")
+            parts.append(f"reos_ep:{_mcp_lstat_token(repo_res / '_eos' / 'EPIC.md')}")
+        seen_dirs: set[tuple[int, int]] = set()
+
+        def _scan_epic_dirs(
+            base: Path,
+            label: str,
+            *,
+            max_depth: int,
+            skip_examples: bool = True,
+            is_local_root: bool = False,
+        ) -> None:
+            stack: list[tuple[Path, str, int]] = [(base, label, 0)]
+            while stack:
+                cur, pref, depth = stack.pop()
+                if depth > max_depth:
+                    continue
+                try:
+                    dst = os.lstat(str(cur))
+                except OSError:
+                    parts.append(f"M|{pref}")
+                    continue
+                if stat.S_ISLNK(dst.st_mode):
+                    parts.append(f"L|{pref}|{_mcp_lstat_token(cur)}")
+                    continue
+                if not stat.S_ISDIR(dst.st_mode):
+                    continue
+                dkey = (dst.st_dev, dst.st_ino)
+                if dkey in seen_dirs:
+                    continue
+                seen_dirs.add(dkey)
+                if not (is_local_root and depth == 0):
+                    parts.append(f"D|{pref}|{dst.st_mtime_ns}|{dst.st_ino}")
+                try:
+                    with os.scandir(str(cur)) as it:
+                        entries = sorted(it, key=lambda e: e.name)
+                except OSError:
+                    parts.append(f"ED|{pref}")
+                    continue
+                has_meta = False
+                sub_dirs: list[tuple[Path, str]] = []
+                for ent in entries:
+                    name = ent.name
+                    if name in ("_cns", "_eos"):
+                        has_meta = True
+                        m_path = Path(ent.path)
+                        parts.append(f"MD|{pref}/{name}|{_mcp_lstat_token(m_path)}")
+                        if include_epic_md:
+                            parts.append(f"EM|{pref}/{name}|{_mcp_lstat_token(m_path / 'EPIC.md')}")
+                        parts.append(f"WK|{pref}/{name}|{_mcp_lstat_token(m_path / 'work')}")
+                        continue
+                    if name in _MCP_SIG_SKIP_DIRS or (skip_examples and name == "examples"):
+                        continue
+                    if is_local_root and depth == 0 and name in (
+                        "board", "chains", "recall_shards", "backups", "cache", "logs", "locks"
+                    ):
+                        continue
+                    try:
+                        st = ent.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(st.st_mode):
+                        parts.append(f"SL|{pref}/{name}|{st.st_mtime_ns}|{st.st_ino}")
+                    elif stat.S_ISDIR(st.st_mode):
+                        sub_dirs.append((Path(ent.path), f"{pref}/{name}"))
+                if depth < max_depth and not (has_meta and cur != repo_res and depth >= max_depth):
+                    for sp, sl in sub_dirs:
+                        if (sp / ".git").exists():
+                            continue
+                        stack.append((sp, sl, depth + 1))
+
+        for rel_d in ("specs", "epics", "streams", "private", "internal/private", ".cns-local", ".eos-local"):
+            cand = repo_res / rel_d
+            if cand.exists() or os.path.islink(str(cand)):
+                _scan_epic_dirs(
+                    cand,
+                    rel_d,
+                    max_depth=4,
+                    skip_examples=True,
+                    is_local_root=(rel_d in (".cns-local", ".eos-local")),
+                )
+
+        # Include auto-discovered standalone/nested epics at depth 1..5 under custom subdirectories
+        # (matching streams._discover_epic_dirs(max_depth=5)).
+        _custom_skip = _MCP_SIG_SKIP_DIRS | {
+            "specs", "epics", "streams", "private", "internal", ".cns-local", ".eos-local",
+            ".cns-board", ".eos-board", ".cns-site", ".eos-site", "examples", "fixtures", "test_fixtures",
+            "_cns", "_eos",
+        }
+        c_stack: list[tuple[Path, str, int]] = [(repo_res, "", 0)]
+        c_seen: set[tuple[int, int]] = set()
+        while c_stack:
+            c_dir, c_rel, c_dep = c_stack.pop()
+            if c_dep >= 5:
+                continue
+            try:
+                with os.scandir(str(c_dir)) as it:
+                    ents = sorted(it, key=lambda e: e.name)
+            except OSError:
+                continue
+            for ent in ents:
+                if c_dep == 0 and ent.name in _custom_skip:
+                    continue
+                if ent.name in _MCP_SIG_SKIP_DIRS or ent.name in ("examples", "fixtures", "test_fixtures", "_cns", "_eos"):
+                    continue
+                try:
+                    st = ent.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISDIR(st.st_mode):
+                    continue
+                dk = (int(st.st_dev), int(st.st_ino))
+                if dk in c_seen:
+                    continue
+                c_seen.add(dk)
+                p = Path(ent.path)
+                if (p / ".git").exists():
+                    continue
+                rel_p = f"{c_rel}/{ent.name}" if c_rel else ent.name
+                if (p / "_cns").exists() or (p / "_eos").exists() or os.path.islink(str(p / "_cns")) or os.path.islink(str(p / "_eos")):
+                    _scan_epic_dirs(p, rel_p, max_depth=2, skip_examples=True)
+                else:
+                    c_stack.append((p, rel_p, c_dep + 1))
+
+        if include_configured_streams:
+            try:
+                for st_entry in cns_privacy._load_all_configured_streams(repo_res):
+                    if not isinstance(st_entry, dict):
+                        continue
+                    for rel_p in cns_privacy._stream_paths(st_entry, repo_res):
+                        raw_c = repo_res / str(rel_p)
+                        if raw_c.is_symlink():
+                            parts.append(f"STL|{rel_p}|{_mcp_lstat_token(raw_c)}")
+                            continue
+                        try:
+                            c_res = raw_c.resolve()
+                        except OSError:
+                            continue
+                        if c_res.is_relative_to(repo_res) and c_res.is_dir():
+                            _scan_epic_dirs(
+                                c_res,
+                                f"st:{rel_p}",
+                                max_depth=int(st_entry.get("max_depth", 4) or 4),
+                                skip_examples=("examples" not in Path(str(rel_p)).parts),
+                            )
+            except Exception:  # noqa: BLE001
+                return None
+            mnt_ok, mnt_roots = _load_mount_scope_roots(repo_res)
+            if not mnt_ok:
+                parts.append("mnt:fail_closed")
+            else:
+                for mr, m_sc in mnt_roots:
+                    if mr != repo_res and mr.is_dir():
+                        _scan_epic_dirs(mr, f"mnt:{mr.name}:{m_sc}", max_depth=4, skip_examples=True)
+
+        digest = hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:32]
+        if isinstance(req_memo, dict):
+            req_memo[mkey] = digest
+        if http_key is not None:
+            with _MCP_CACHE_LOCK:
+                _mcp_cache_put(_MCP_HTTP_SIG_MEMO, http_key, (time.monotonic(), digest), _MCP_MAX_HTTP_SIG_MEMO)
+        return digest
+    except Exception:  # noqa: BLE001 — fail closed: bypass cache on error
+        return None
+
+
+def _mcp_snapshot_stat_sig(
+    repo_res: Path,
+    *,
+    eff_viewer: Any,
+    exclude_private: bool,
+    lite: bool,
+    bypass_memo: bool = False,
+) -> str | None:
+    """Compute a strictly viewer-isolated stat/mtime SHA-256 signature for cached MCP snapshots.
+
+    Returns ``None`` (bypassing the cache fail-closed) if any non-file/in-memory
+    storage backend is configured or if stat inspection fails.
+    """
+    req_memo = None if bypass_memo else getattr(_MCP_REQ_SIG_TLS, "memo", None)
+    v_hash_k = str(getattr(eff_viewer, "viewer_clearance_hash", "none"))
+    is_static_k = bool(getattr(eff_viewer, "is_static_export", False))
+    mkey = ("snap", str(repo_res), v_hash_k, is_static_k, bool(exclude_private), bool(lite))
+    if isinstance(req_memo, dict) and mkey in req_memo:
+        return req_memo[mkey]
+    cfg_sig = _mcp_config_stat_sig(repo_res)
+    use_http_memo = (not bypass_memo) and bool(getattr(_MCP_REQ_SIG_TLS, "is_http", False)) and _MCP_HTTP_SIG_MEMO_SECONDS > 0.0
+    http_key: tuple[Any, ...] | None = None
+    if use_http_memo:
+        http_key = (str(repo_res), "snap", cfg_sig, v_hash_k, is_static_k, bool(exclude_private), bool(lite))
+        now_m = time.monotonic()
+        with _MCP_CACHE_LOCK:
+            hm = _MCP_HTTP_SIG_MEMO.get(http_key)
+            if hm is not None and (now_m - hm[0]) < _MCP_HTTP_SIG_MEMO_SECONDS:
+                if isinstance(req_memo, dict):
+                    req_memo[mkey] = hm[1]
+                return hm[1]
+    try:
+        if not repo_res.is_dir():
+            return None
+        v_hash = str(getattr(eff_viewer, "viewer_clearance_hash", "none"))
+        is_static = bool(getattr(eff_viewer, "is_static_export", False))
+        can_local_priv = bool(not is_static and not exclude_private and eff_viewer.can_see("local_private"))
+        parts: list[str] = [
+            f"v:{v_hash}",
+            f"st:{int(is_static)}",
+            f"ep:{_MCP_WRITE_EPOCH.get(str(repo_res), 0)}",
+            f"ex:{int(bool(exclude_private))}",
+            f"lt:{int(bool(lite))}",
+            f"lp:{int(can_local_priv)}",
+            f"cfg:{_mcp_config_stat_sig(repo_res)}",
+        ]
+        seen_dirs: set[tuple[int, int]] = set()
+
+        def _scan_files(
+            base: Path,
+            label_prefix: str,
+            *,
+            max_depth: int,
+            only_shared_local: bool = False,
+            is_local_root: bool = False,
+        ) -> None:
+            stack: list[tuple[Path, str, int]] = [(base, label_prefix, 0)]
+            while stack:
+                cur, pref, depth = stack.pop()
+                if depth > max_depth:
+                    continue
+                try:
+                    dst = os.lstat(str(cur))
+                except OSError:
+                    continue
+                if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                    parts.append(f"L|{pref}|{_mcp_lstat_token(cur)}")
+                    continue
+                dkey = (dst.st_dev, dst.st_ino)
+                if dkey in seen_dirs:
+                    continue
+                seen_dirs.add(dkey)
+                if not (is_local_root and depth == 0) and cur.name not in ("_cns", "_eos"):
+                    parts.append(f"D|{pref}|{dst.st_mtime_ns}|{dst.st_ino}")
+                try:
+                    with os.scandir(str(cur)) as it:
+                        entries = sorted(it, key=lambda e: e.name)
+                except OSError:
+                    parts.append(f"ED|{pref}")
+                    continue
+                for ent in entries:
+                    name = ent.name
+                    if name in _MCP_SIG_SKIP_DIRS or name in ("LOG", "generated") or name.endswith(".lock") or ".tmp." in name:
+                        continue
+                    if name.startswith((
+                        "dashboard_snapshot_cache.json",
+                        "recall_index",
+                        "usage_ledger",
+                        "finops_",
+                        "otlp",
+                        "housekeep_state",
+                        "mcp_http_audit",
+                    )) or name.endswith((".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal")):
+                        continue
+                    if is_local_root and depth == 0 and name in ("board", "chains", "recall_shards", "backups", "cache", "logs", "locks"):
+                        continue
+                    if only_shared_local and depth == 0:
+                        if (
+                            name not in _MCP_SIG_SHARED_LOCAL_FILES
+                            and not name.startswith("storage_scopes_")
+                        ):
+                            continue
+                    rel = f"{pref}/{name}" if pref else name
+                    try:
+                        st = ent.stat(follow_symlinks=False)
+                    except OSError:
+                        parts.append(f"EE|{rel}")
+                        continue
+                    if stat.S_ISLNK(st.st_mode):
+                        try:
+                            tgt = os.readlink(ent.path)
+                        except OSError:
+                            tgt = "?"
+                        parts.append(f"L|{rel}|{st.st_mtime_ns}|{st.st_ino}|{tgt}")
+                    elif stat.S_ISDIR(st.st_mode):
+                        if depth < max_depth:
+                            stack.append((Path(ent.path), rel, depth + 1))
+                        else:
+                            parts.append(f"D|{rel}|{st.st_mtime_ns}|{st.st_ino}")
+                    elif stat.S_ISREG(st.st_mode):
+                        parts.append(f"F|{rel}|{st.st_mtime_ns}|{st.st_size}|{st.st_ino}")
+
+        for ldir in (".cns-local", ".eos-local"):
+            lp = repo_res / ldir
+            if lp.exists() or os.path.islink(str(lp)):
+                _scan_files(lp, ldir, max_depth=4, only_shared_local=not can_local_priv, is_local_root=True)
+
+        for root_meta in ("_cns", "_eos"):
+            rmp = repo_res / root_meta
+            if rmp.exists() or os.path.islink(str(rmp)):
+                _scan_files(rmp, root_meta, max_depth=3)
+
+        scan_roots: list[tuple[Path, str]] = [
+            (repo_res / "specs", "specs"),
+            (repo_res / "internal" / "specs", "internal/specs"),
+            (repo_res / "epics", "epics"),
+            (repo_res / "streams", "streams"),
+            (repo_res / "notes", "notes"),
+            (repo_res / "internal" / "notes", "internal/notes"),
+        ]
+        if can_local_priv:
+            scan_roots.append((repo_res / "private", "private"))
+            scan_roots.append((repo_res / "internal" / "private", "internal/private"))
+
+        # Include auto-discovered standalone/nested epics at depth 1..5 under custom subdirectories
+        # (matching streams._discover_epic_dirs(max_depth=5)) and WATCHLIST.md.
+        wl_top = repo_res / "WATCHLIST.md"
+        if wl_top.exists() or os.path.islink(str(wl_top)):
+            parts.append(f"WL|WATCHLIST.md|{_mcp_lstat_token(wl_top)}")
+        _snap_custom_skip = _MCP_SIG_SKIP_DIRS | {
+            "specs", "epics", "streams", "notes", "private", "internal", ".cns-local", ".eos-local",
+            ".cns-board", ".eos-board", ".cns-site", ".eos-site", "examples", "fixtures", "test_fixtures",
+            "_cns", "_eos",
+        }
+        sc_stack: list[tuple[Path, str, int]] = [(repo_res, "", 0)]
+        sc_seen: set[tuple[int, int]] = set()
+        while sc_stack:
+            sc_dir, sc_rel, sc_dep = sc_stack.pop()
+            if sc_dep >= 5:
+                continue
+            try:
+                with os.scandir(str(sc_dir)) as it:
+                    sc_ents = sorted(it, key=lambda e: e.name)
+            except OSError:
+                continue
+            for ent in sc_ents:
+                if sc_dep == 0 and ent.name in _snap_custom_skip:
+                    continue
+                if ent.name in _MCP_SIG_SKIP_DIRS or ent.name in ("examples", "fixtures", "test_fixtures", "_cns", "_eos"):
+                    continue
+                try:
+                    st_top = ent.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISDIR(st_top.st_mode):
+                    continue
+                sdk = (int(st_top.st_dev), int(st_top.st_ino))
+                if sdk in sc_seen:
+                    continue
+                sc_seen.add(sdk)
+                p_top = Path(ent.path)
+                if (p_top / ".git").exists():
+                    continue
+                rel_top = f"{sc_rel}/{ent.name}" if sc_rel else ent.name
+                if (
+                    (p_top / "_cns").exists()
+                    or (p_top / "_eos").exists()
+                    or os.path.islink(str(p_top / "_cns"))
+                    or os.path.islink(str(p_top / "_eos"))
+                ):
+                    scan_roots.append((p_top, rel_top))
+                else:
+                    sc_stack.append((p_top, rel_top, sc_dep + 1))
+
+        allowed_external_roots: list[Path] = []
+        repo_cfg = cns_config.load_repo_config(_resolve_repo_cfg_path(repo_res), repo_root=repo_res)
+        storage_cfg = repo_cfg.get("storage") if isinstance(repo_cfg, Mapping) else None
+        if isinstance(storage_cfg, Mapping):
+            mount_specs: list[tuple[str, str, Mapping[str, Any]]] = []
+            def_backend = str(storage_cfg.get("default_backend") or storage_cfg.get("backend") or "").strip()
+            if def_backend:
+                raw_dm = storage_cfg.get("default_mount")
+                mount_specs.append(("default", def_backend, raw_dm if isinstance(raw_dm, Mapping) else storage_cfg))
+            raw_mounts = storage_cfg.get("mounts")
+            if isinstance(raw_mounts, Mapping):
+                for mid, mspec in sorted(raw_mounts.items()):
+                    if isinstance(mspec, Mapping):
+                        mount_specs.append((str(mid), str(mspec.get("backend") or "companion_git").strip(), mspec))
+            elif isinstance(raw_mounts, (list, tuple)):
+                for mspec in raw_mounts:
+                    if isinstance(mspec, Mapping):
+                        mid = str(mspec.get("mount_id") or mspec.get("id") or "").strip()
+                        if mid:
+                            mount_specs.append((mid, str(mspec.get("backend") or "companion_git").strip(), mspec))
+            for mid, backend_val, mspec in mount_specs:
+                if backend_val not in ("git_plain", "companion_git", "sqlite_local"):
+                    return None
+                raw_mscope = str(mspec.get("default_scope") or "").strip()
+                if not raw_mscope and mid == "default":
+                    raw_mscope = str(storage_cfg.get("default_scope") or "").strip()
+                eff_mscope = raw_mscope or ("public" if backend_val == "git_plain" else "repo_private")
+                if not _viewer_can_see_scope(eff_viewer, eff_mscope):
+                    continue
+                if backend_val in ("companion_git", "git_plain"):
+                    raw_mp = mspec.get("path") or mspec.get("root")
+                    if isinstance(raw_mp, str) and raw_mp.strip():
+                        mp_obj = Path(raw_mp.strip()).expanduser()
+                        mp_res = (mp_obj if mp_obj.is_absolute() else (repo_res / mp_obj)).resolve()
+                        allowed_external_roots.append(mp_res)
+                        scan_roots.append((mp_res, f"mount:{mid}"))
+                elif backend_val == "sqlite_local":
+                    if bool(mspec.get("in_memory", False)):
+                        return None
+                    raw_db = mspec.get("db_dir") if mspec.get("db_dir") is not None else mspec.get("path")
+                    if isinstance(raw_db, str) and raw_db.strip() == ":memory:":
+                        return None
+                    if isinstance(raw_db, str) and raw_db.strip():
+                        db_obj = Path(raw_db.strip()).expanduser()
+                        db_dir = db_obj if db_obj.is_absolute() else (repo_res / db_obj)
+                    else:
+                        db_dir = repo_res / ".cns-local" / "mounts" / mid
+                    for dbn in _MCP_SIG_SQLITE_DB_NAMES:
+                        for sfx in _MCP_SIG_SQLITE_SUFFIXES:
+                            parts.append(f"sq:{mid}/{dbn}{sfx}|{_mcp_lstat_token(db_dir / f'{dbn}{sfx}')}")
+
+        scfg = cns_config.load_streams_config(
+            base_config_path=_resolve_repo_cfg_path(repo_res),
+            repo_root=repo_res,
+        )
+        raw_stream_entries = list(scfg.get("streams") or [])
+        if can_local_priv:
+            raw_stream_entries.extend(cns_privacy.list_private_streams(repo_res))
+        for entry in raw_stream_entries:
+            if not isinstance(entry, dict):
+                continue
+            entry_is_priv = bool(
+                cns_privacy._has_explicit_local_private_flag(entry)
+                or str(entry.get("visibility") or "").strip().lower() in ("private", "local_private")
+            )
+            entry_sc = str(entry.get("scope_id") or ("local_private" if entry_is_priv else "public")).strip().lower()
+            if not _viewer_can_see_scope(eff_viewer, entry_sc):
+                continue
+            for pval in (
+                list(entry.get("paths") or [])
+                + ([entry["path"]] if entry.get("path") else [])
+                + ([entry["epic_dir"]] if entry.get("epic_dir") else [])
+            ):
+                ps = str(pval or "").strip()
+                if not ps:
+                    continue
+                pobj = Path(ps)
+                cand = pobj if pobj.is_absolute() else (repo_res / pobj)
+                try:
+                    cand_res = cand.resolve()
+                except OSError:
+                    continue
+                if not cand_res.is_relative_to(repo_res) and not any(
+                    cand_res.is_relative_to(er) for er in allowed_external_roots
+                ):
+                    continue
+                scan_roots.append((cand_res, f"stream:{ps}"))
+
+        for sp, slabel in scan_roots:
+            if sp.exists() or os.path.islink(str(sp)):
+                _scan_files(sp, slabel, max_depth=6)
+
+        digest = hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:32]
+        if isinstance(req_memo, dict):
+            req_memo[mkey] = digest
+        if http_key is not None:
+            with _MCP_CACHE_LOCK:
+                _mcp_cache_put(_MCP_HTTP_SIG_MEMO, http_key, (time.monotonic(), digest), _MCP_MAX_HTTP_SIG_MEMO)
+        return digest
+    except Exception:  # noqa: BLE001 — fail closed: bypass cache on error
+        return None
+
+
+def _build_snapshot_search_hays(snap: dict[str, Any]) -> dict[str, list[str]]:
+    """Pre-compute lowercase search haystacks once per cached snapshot for O(1) warm searches."""
+    return {
+        "cards": [
+            " ".join(
+                str(it.get(k) or "")
+                for k in ("uid", "id", "title", "status", "lane", "tags", "owner", "agent", "contact", "org")
+            ).lower()
+            for it in (snap.get("items") or [])
+        ],
+        "decisions": [
+            " ".join(
+                str(d.get(k) or "") for k in ("uid", "id", "title", "decision", "rationale")
+            ).lower()
+            for d in (snap.get("decisions") or [])
+        ],
+        "inbox": [
+            " ".join(
+                str(ib.get(k) or "") for k in ("id", "epic_id", "card", "author", "message", "kind")
+            ).lower()
+            for ib in (snap.get("owner_inbox") or [])
+        ],
+    }
+
+
+def _get_cached_repo_snapshot(
+    repo_root: Path,
+    *,
+    eff_viewer: Any,
+    exclude_private: bool,
+    lite: bool,
+) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    """Return ``(snapshot, precomputed_search_hays)`` using viewer-isolated stat-keyed caching.
+
+    Uses per-key single-flight deduplication so concurrent HTTP MCP requests
+    hitting a cold cache wait cleanly for one build instead of piling up on the
+    Python GIL. Falls back directly to uncached ``collect_repo_snapshot`` if the
+    stat signature cannot be computed safely.
+    """
+    repo_res = Path(repo_root).expanduser().resolve()
+    cfg_path = _resolve_repo_cfg_path(repo_res)
+    sig = _mcp_snapshot_stat_sig(
+        repo_res,
+        eff_viewer=eff_viewer,
+        exclude_private=exclude_private,
+        lite=lite,
+    )
+    if sig is None:
+        snap = streams_mod.collect_repo_snapshot(
+            repo_res,
+            config_path=cfg_path,
+            exclude_private=exclude_private,
+            viewer=eff_viewer,
+            epic_mod=epic_mod,
+            lite=lite,
+        )
+        return snap, _build_snapshot_search_hays(snap)
+
+    v_hash = str(getattr(eff_viewer, "viewer_clearance_hash", "none"))
+    is_static = bool(getattr(eff_viewer, "is_static_export", False))
+    cache_key: tuple[Any, ...] = (
+        str(repo_res),
+        v_hash,
+        is_static,
+        bool(exclude_private),
+        bool(lite),
+        sig,
+        id(streams_mod.collect_repo_snapshot),
+    )
+
+    while True:
+        wait_ev: threading.Event | None = None
+        is_leader = False
+        with _MCP_CACHE_LOCK:
+            cached = _MCP_SNAPSHOT_CACHE.get(cache_key)
+            if cached is not None:
+                return cached["snap"], cached["hays"]
+            wait_ev = _MCP_SNAPSHOT_INFLIGHT.get(cache_key)
+            if wait_ev is None:
+                wait_ev = threading.Event()
+                _MCP_SNAPSHOT_INFLIGHT[cache_key] = wait_ev
+                is_leader = True
+
+        if not is_leader:
+            wait_ev.wait(timeout=60.0)
+            with _MCP_CACHE_LOCK:
+                cached = _MCP_SNAPSHOT_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached["snap"], cached["hays"]
+            # Leader failed or was evicted; fall back cleanly to direct compute
+            snap = streams_mod.collect_repo_snapshot(
+                repo_res,
+                config_path=cfg_path,
+                exclude_private=exclude_private,
+                viewer=eff_viewer,
+                epic_mod=epic_mod,
+                lite=lite,
+            )
+            return snap, _build_snapshot_search_hays(snap)
+
+        try:
+            with _MCP_CACHE_LOCK:
+                start_ep = _MCP_WRITE_EPOCH.get(str(repo_res), 0)
+            snap = streams_mod.collect_repo_snapshot(
+                repo_res,
+                config_path=cfg_path,
+                exclude_private=exclude_private,
+                viewer=eff_viewer,
+                epic_mod=epic_mod,
+                lite=lite,
+            )
+            hays = _build_snapshot_search_hays(snap)
+            post_sig = _mcp_snapshot_stat_sig(
+                repo_res,
+                eff_viewer=eff_viewer,
+                exclude_private=exclude_private,
+                lite=lite,
+                bypass_memo=True,
+            )
+            with _MCP_CACHE_LOCK:
+                # Only store if no write invalidated this repo while we were computing
+                # and disk state did not change mid-compute.
+                if _MCP_WRITE_EPOCH.get(str(repo_res), 0) == start_ep and post_sig == sig:
+                    _mcp_cache_put(
+                        _MCP_SNAPSHOT_CACHE,
+                        cache_key,
+                        {"snap": snap, "hays": hays},
+                        _MCP_MAX_SNAPSHOT_CACHE,
+                    )
+            return snap, hays
+        finally:
+            with _MCP_CACHE_LOCK:
+                ev = _MCP_SNAPSHOT_INFLIGHT.pop(cache_key, None)
+                if ev is not None:
+                    ev.set()
+
+
+def _get_cached_post_upgrade_notice(repo_root: Path) -> dict[str, Any] | None:
+    """Stat-keyed, single-flight cache around ``cns_doctor.check_post_upgrade_notice``."""
+    repo_res = Path(repo_root).expanduser().resolve()
+    key = (
+        str(repo_res),
+        _mcp_config_stat_sig(repo_res),
+        _mcp_lstat_token(repo_res / ".cns-local" / "last_seen_eos_version.json"),
+        _mcp_lstat_token(repo_res / ".eos-local" / "last_seen_eos_version.json"),
+        CNS_VERSION,
+    )
+    while True:
+        wait_ev: threading.Event | None = None
+        is_leader = False
+        with _MCP_CACHE_LOCK:
+            if key in _MCP_POST_UPGRADE_CACHE:
+                cached = _MCP_POST_UPGRADE_CACHE[key]
+                return dict(cached) if isinstance(cached, dict) else None
+            wait_ev = _MCP_POST_UPGRADE_INFLIGHT.get(key)
+            if wait_ev is None:
+                wait_ev = threading.Event()
+                _MCP_POST_UPGRADE_INFLIGHT[key] = wait_ev
+                is_leader = True
+        if not is_leader:
+            wait_ev.wait(timeout=30.0)
+            with _MCP_CACHE_LOCK:
+                if key in _MCP_POST_UPGRADE_CACHE:
+                    cached = _MCP_POST_UPGRADE_CACHE[key]
+                    return dict(cached) if isinstance(cached, dict) else None
+            return None
+        try:
+            import cns_doctor as _eos_doctor  # noqa: PLC0415
+
+            notice = _eos_doctor.check_post_upgrade_notice(repo_res)
+            with _MCP_CACHE_LOCK:
+                _mcp_cache_put(
+                    _MCP_POST_UPGRADE_CACHE,
+                    key,
+                    dict(notice) if isinstance(notice, dict) else None,
+                    _MCP_MAX_DISCOVERY_CACHE,
+                )
+            return notice
+        finally:
+            with _MCP_CACHE_LOCK:
+                ev = _MCP_POST_UPGRADE_INFLIGHT.pop(key, None)
+                if ev is not None:
+                    ev.set()
+
+
+def _get_cached_private_board_scope(
+    repo_root: Path,
+    *,
+    config_path: Path | None = None,
+    viewer: Any = None,
+) -> dict[str, Any]:
+    """Viewer-isolated, stat-keyed, single-flight cached wrapper around ``streams_mod.collect_private_board_scope``."""
+    cs = streams_mod._storage_spi()
+    repo_res = Path(repo_root).expanduser().resolve()
+    full_sig = _mcp_snapshot_stat_sig(
+        repo_res,
+        eff_viewer=cs.ViewerContext.local_cli(),
+        exclude_private=False,
+        lite=True,
+    )
+    if full_sig is None:
+        return streams_mod.collect_private_board_scope(
+            repo_res, config_path=config_path, viewer=viewer
+        )
+    v_hash = str(getattr(viewer, "viewer_clearance_hash", "none")) if viewer is not None else "none"
+    is_static = bool(getattr(viewer, "is_static_export", False)) if viewer is not None else False
+    cache_key: tuple[Any, ...] = (
+        str(repo_res),
+        str(config_path) if config_path is not None else "",
+        v_hash,
+        is_static,
+        full_sig,
+        id(streams_mod.collect_private_board_scope),
+    )
+    while True:
+        wait_ev: threading.Event | None = None
+        is_leader = False
+        with _MCP_CACHE_LOCK:
+            cached = _MCP_PRIVATE_BOARD_SCOPE_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            wait_ev = _MCP_PRIVATE_BOARD_SCOPE_INFLIGHT.get(cache_key)
+            if wait_ev is None:
+                wait_ev = threading.Event()
+                _MCP_PRIVATE_BOARD_SCOPE_INFLIGHT[cache_key] = wait_ev
+                is_leader = True
+        if not is_leader:
+            wait_ev.wait(timeout=60.0)
+            with _MCP_CACHE_LOCK:
+                cached = _MCP_PRIVATE_BOARD_SCOPE_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached
+            return streams_mod.collect_private_board_scope(
+                repo_res, config_path=config_path, viewer=viewer
+            )
+        try:
+            res = streams_mod.collect_private_board_scope(
+                repo_res, config_path=config_path, viewer=viewer
+            )
+            with _MCP_CACHE_LOCK:
+                _mcp_cache_put(
+                    _MCP_PRIVATE_BOARD_SCOPE_CACHE,
+                    cache_key,
+                    res,
+                    _MCP_MAX_OOS_VIEWER_CACHE,
+                )
+            return res
+        finally:
+            with _MCP_CACHE_LOCK:
+                ev = _MCP_PRIVATE_BOARD_SCOPE_INFLIGHT.pop(cache_key, None)
+                if ev is not None:
+                    ev.set()
+
+
 def _discover_repo_epics_and_symlink_meta(
     repo_root: Path,
     *,
     include_configured_streams: bool = True,
 ) -> tuple[list[epic_mod.Epic], list[Path]]:
+    repo_res = repo_root.resolve()
+    disc_sig = _mcp_discovery_stat_sig(
+        repo_res,
+        include_configured_streams=include_configured_streams,
+        include_epic_md=False,
+    )
+    disc_key: tuple[Any, ...] | None = None
+    if disc_sig is not None:
+        disc_key = (
+            str(repo_res),
+            bool(include_configured_streams),
+            disc_sig,
+            id(cns_privacy._load_all_configured_streams),
+            id(epic_mod._iter_repo_epics_for_board),
+        )
+        with _MCP_CACHE_LOCK:
+            cached = _MCP_DISCOVERY_CACHE.get(disc_key)
+            if cached is not None:
+                return list(cached[0]), list(cached[1])
+
     epics: list[epic_mod.Epic] = []
     seen: set[Path] = set()
     symlink_dirs: list[Path] = []
     seen_symlink_dirs: set[Path] = set()
-    repo_res = repo_root.resolve()
 
     def _add_ep(cand: Path) -> None:
         try:
@@ -1445,6 +2475,14 @@ def _discover_repo_epics_and_symlink_meta(
                         )
         except Exception:  # noqa: BLE001
             pass
+    if disc_key is not None:
+        with _MCP_CACHE_LOCK:
+            _mcp_cache_put(
+                _MCP_DISCOVERY_CACHE,
+                disc_key,
+                (list(epics), list(symlink_dirs)),
+                _MCP_MAX_DISCOVERY_CACHE,
+            )
     return epics, symlink_dirs
 
 
@@ -1836,6 +2874,25 @@ def _discover_nested_epic_dirs(base_dir: Path, resolved_root: Path) -> list[Path
 def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], list[Path]]:
     """Return ``(private_epic_names, private_rel_prefixes, private_epic_dirs)`` including nested ``.eos-local/`` epics."""
     resolved_root = repo_root.resolve()
+    ps_sig = _mcp_discovery_stat_sig(
+        resolved_root,
+        include_configured_streams=True,
+        include_epic_md=True,
+    )
+    ps_key: tuple[Any, ...] | None = None
+    if ps_sig is not None:
+        ps_key = (
+            str(resolved_root),
+            ps_sig,
+            id(cns_privacy._load_all_configured_streams),
+            id(cns_privacy.list_private_streams),
+            id(cns_privacy.load_privacy_policy),
+        )
+        with _MCP_CACHE_LOCK:
+            cached_ps = _MCP_PRIVATE_SCOPE_CACHE.get(ps_key)
+            if cached_ps is not None:
+                return set(cached_ps[0]), list(cached_ps[1]), list(cached_ps[2])
+
     names: set[str] = set()
     rels: list[str] = []
     seen_rels: set[str] = set()
@@ -1999,6 +3056,14 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
             if ep_id_attr:
                 names.add(ep_id_attr)
 
+    if ps_key is not None:
+        with _MCP_CACHE_LOCK:
+            _mcp_cache_put(
+                _MCP_PRIVATE_SCOPE_CACHE,
+                ps_key,
+                (set(names), list(rels), list(ep_dirs)),
+                _MCP_MAX_PRIVATE_SCOPE_CACHE,
+            )
     return names, rels, ep_dirs
 
 
@@ -2015,6 +3080,12 @@ def _load_sidecar_scope_map(repo_root: Path) -> tuple[dict[str, str], bool]:
         import cns_storage_git as _cs_git  # noqa: PLC0415
 
         repo_res = Path(repo_root).expanduser().resolve()
+        sc_sig = _mcp_sidecar_stat_sig(repo_res)
+        sc_key = (str(repo_res), sc_sig)
+        with _MCP_CACHE_LOCK:
+            cached_sc = _MCP_SIDECAR_CACHE.get(sc_key)
+            if cached_sc is not None:
+                return dict(cached_sc[0]), bool(cached_sc[1])
         max_bytes = int(getattr(cs, "DEFAULT_MAX_ARTIFACT_BYTES", 8 * 1024 * 1024))
         merged: dict[str, str] = {}
         for dname in (".eos-local", ".cns-local"):
@@ -2068,6 +3139,8 @@ def _load_sidecar_scope_map(repo_root: Path) -> tuple[dict[str, str], bool]:
                 merged[clean_k] = (
                     _cs_git._clamp_boundary_scope(prev, norm_v) if prev is not None else norm_v
                 )
+        with _MCP_CACHE_LOCK:
+            _mcp_cache_put(_MCP_SIDECAR_CACHE, sc_key, (dict(merged), True), _MCP_MAX_SIDECAR_CACHE)
         return merged, True
     except Exception:  # noqa: BLE001 — fail closed on sidecar read/parse error
         return {}, False
@@ -2360,6 +3433,25 @@ def _collect_private_card_scope(
 ) -> tuple[set[str], set[str]]:
     """Return ``(private_card_uids, private_only_card_ids)`` across repo and private-stream epics."""
     cs = streams_mod._storage_spi()
+    repo_res = Path(repo_root).expanduser().resolve()
+    full_sig = _mcp_snapshot_stat_sig(
+        repo_res,
+        eff_viewer=cs.ViewerContext.local_cli(),
+        exclude_private=False,
+        lite=True,
+    )
+    pcs_key: tuple[Any, ...] | None = None
+    if full_sig is not None:
+        pcs_key = (
+            str(repo_res),
+            full_sig,
+            tuple(sorted(private_epic_names)),
+            tuple(private_rel_prefixes),
+        )
+        with _MCP_CACHE_LOCK:
+            cached_pcs = _MCP_PRIVATE_CARD_SCOPE_CACHE.get(pcs_key)
+            if cached_pcs is not None:
+                return set(cached_pcs[0]), set(cached_pcs[1])
     sidecar_map, sidecar_ok = _load_sidecar_scope_map(repo_root)
     mnt_ok, _mount_roots = _load_mount_scope_roots(repo_root)
     epics = _discover_repo_epics(repo_root)
@@ -2436,7 +3528,16 @@ def _collect_private_card_scope(
                 priv_cids.add(cid)
             else:
                 pub_cids.add(cid)
-    return private_card_uids, (priv_cids - pub_cids)
+    priv_only = priv_cids - pub_cids
+    if pcs_key is not None:
+        with _MCP_CACHE_LOCK:
+            _mcp_cache_put(
+                _MCP_PRIVATE_CARD_SCOPE_CACHE,
+                pcs_key,
+                (set(private_card_uids), set(priv_only)),
+                _MCP_MAX_OOS_VIEWER_CACHE,
+            )
+    return private_card_uids, priv_only
 
 
 def _collect_out_of_scope_for_viewer(
@@ -2451,129 +3552,189 @@ def _collect_out_of_scope_for_viewer(
     identified accurately even when ``eff_viewer`` can see ``local_private``.
     """
     cs = streams_mod._storage_spi()
-    sidecar_map, sidecar_ok = _load_sidecar_scope_map(repo_root)
-    mnt_ok, _mount_roots = _load_mount_scope_roots(repo_root)
-    fail_closed = (not sidecar_ok) or (not mnt_ok)
-    private_epic_names, private_rel_prefixes, private_epic_dirs = _collect_private_epic_scope(repo_root)
-    epics, symlink_meta_dirs = _discover_repo_epics_and_symlink_meta(repo_root)
-    seen_roots = {ep.root.resolve() for ep in epics}
-    for pdir in private_epic_dirs:
-        try:
-            res_p = pdir.resolve()
-            if res_p not in seen_roots and ((res_p / "_cns" / "work").is_dir() or (res_p / "_eos" / "work").is_dir()):
-                epics.append(epic_mod.load_epic(res_p))
-                seen_roots.add(res_p)
-        except Exception:  # noqa: BLE001
-            continue
-
-    oos_epic_names: set[str] = set()
-    oos_rel_prefixes: list[str] = []
-    oos_rel_seen: set[str] = set()
-
-    def _add_oos_rel(val: str) -> None:
-        clean = str(val or "").replace("\\", "/").strip().rstrip("/")
-        if clean and clean not in oos_rel_seen:
-            oos_rel_seen.add(clean)
-            oos_rel_prefixes.append(clean)
-
-    oos_card_uids: set[str] = set()
-    oos_cids: set[str] = set()
-    vis_cids: set[str] = set()
-    res_root = repo_root.resolve()
-    for sdir in symlink_meta_dirs:
-        if sdir.name:
-            oos_epic_names.add(sdir.name)
-        try:
-            _add_oos_rel(sdir.resolve().relative_to(res_root).as_posix())
-        except (OSError, ValueError):
-            pass
+    repo_res = Path(repo_root).expanduser().resolve()
     local_cli_viewer = cs.ViewerContext.local_cli()
-    for ep in epics:
-        ep_symlink_blocked = _has_symlink_epic_meta_dir(ep.root) or _has_symlink_epic_md(ep)
-        ep_priv, ep_scope = _epic_scope_info(
-            repo_root,
-            ep,
-            private_epic_ids=private_epic_names,
-            private_rel_prefixes=private_rel_prefixes,
-            sidecar_map=sidecar_map,
-            sidecar_ok=sidecar_ok,
-        )
-        ep_visible = bool(
-            (not fail_closed)
-            and (not ep_symlink_blocked)
-            and _viewer_can_see_scope(eff_viewer, ep_scope)
-        )
-        if not ep_visible:
-            if ep.name:
-                oos_epic_names.add(ep.name)
-            if ep.root.name:
-                oos_epic_names.add(ep.root.name)
-            _add_oos_rel(ep.display(ep.root))
+    full_sig = _mcp_snapshot_stat_sig(
+        repo_res,
+        eff_viewer=local_cli_viewer,
+        exclude_private=False,
+        lite=True,
+    )
+    oos_key: tuple[Any, ...] | None = None
+    if full_sig is not None:
+        v_hash = str(getattr(eff_viewer, "viewer_clearance_hash", "none"))
+        is_static = bool(getattr(eff_viewer, "is_static_export", False))
+        oos_key = (str(repo_res), v_hash, is_static, full_sig)
+        while True:
+            wait_ev: threading.Event | None = None
+            is_leader = False
+            with _MCP_CACHE_LOCK:
+                cached_oos = _MCP_OOS_VIEWER_CACHE.get(oos_key)
+                if cached_oos is not None:
+                    return (
+                        set(cached_oos[0]),
+                        list(cached_oos[1]),
+                        set(cached_oos[2]),
+                        set(cached_oos[3]),
+                    )
+                wait_ev = _MCP_OOS_VIEWER_INFLIGHT.get(oos_key)
+                if wait_ev is None:
+                    wait_ev = threading.Event()
+                    _MCP_OOS_VIEWER_INFLIGHT[oos_key] = wait_ev
+                    is_leader = True
+            if not is_leader:
+                wait_ev.wait(timeout=60.0)
+                with _MCP_CACHE_LOCK:
+                    cached_oos = _MCP_OOS_VIEWER_CACHE.get(oos_key)
+                    if cached_oos is not None:
+                        return (
+                            set(cached_oos[0]),
+                            list(cached_oos[1]),
+                            set(cached_oos[2]),
+                            set(cached_oos[3]),
+                        )
+                oos_key = None
+                break
+            break
+
+    try:
+        sidecar_map, sidecar_ok = _load_sidecar_scope_map(repo_root)
+        mnt_ok, _mount_roots = _load_mount_scope_roots(repo_root)
+        fail_closed = (not sidecar_ok) or (not mnt_ok)
+        private_epic_names, private_rel_prefixes, private_epic_dirs = _collect_private_epic_scope(repo_root)
+        epics, symlink_meta_dirs = _discover_repo_epics_and_symlink_meta(repo_root)
+        seen_roots = {ep.root.resolve() for ep in epics}
+        for pdir in private_epic_dirs:
             try:
-                _add_oos_rel(ep.root.resolve().relative_to(res_root).as_posix())
-            except ValueError:
-                pass
-        try:
-            cards, _ = epic_mod.load_cards(ep, viewer=local_cli_viewer)
-        except Exception:  # noqa: BLE001 — fail closed: mark epic & work/*.md stems out of scope
-            if ep.name:
-                oos_epic_names.add(ep.name)
-            if ep.root.name:
-                oos_epic_names.add(ep.root.name)
-            _add_oos_rel(ep.display(ep.root))
+                res_p = pdir.resolve()
+                if res_p not in seen_roots and ((res_p / "_cns" / "work").is_dir() or (res_p / "_eos" / "work").is_dir()):
+                    epics.append(epic_mod.load_epic(res_p))
+                    seen_roots.add(res_p)
+            except Exception:  # noqa: BLE001
+                continue
+
+        oos_epic_names: set[str] = set()
+        oos_rel_prefixes: list[str] = []
+        oos_rel_seen: set[str] = set()
+
+        def _add_oos_rel(val: str) -> None:
+            clean = str(val or "").replace("\\", "/").strip().rstrip("/")
+            if clean and clean not in oos_rel_seen:
+                oos_rel_seen.add(clean)
+                oos_rel_prefixes.append(clean)
+
+        oos_card_uids: set[str] = set()
+        oos_cids: set[str] = set()
+        vis_cids: set[str] = set()
+        res_root = repo_root.resolve()
+        for sdir in symlink_meta_dirs:
+            if sdir.name:
+                oos_epic_names.add(sdir.name)
             try:
-                _add_oos_rel(ep.root.resolve().relative_to(res_root).as_posix())
-            except ValueError:
+                _add_oos_rel(sdir.resolve().relative_to(res_root).as_posix())
+            except (OSError, ValueError):
                 pass
-            for wdir in (
-                getattr(ep, "work_dir", None),
-                ep.root / "_cns" / "work",
-                ep.root / "_eos" / "work",
-            ):
-                if wdir is None:
-                    continue
-                try:
-                    wpath = Path(wdir)
-                    if not wpath.is_dir() or wpath.is_symlink():
-                        continue
-                    for md_entry in wpath.iterdir():
-                        if md_entry.suffix.lower() == ".md" and md_entry.stem:
-                            cid_fb = md_entry.stem
-                            oos_card_uids.add(f"{ep.name}/{cid_fb}")
-                            oos_cids.add(cid_fb)
-                except OSError:
-                    continue
-            continue
-        for cid, card in cards.items():
-            uid = f"{ep.name}/{cid}"
-            card_meta = getattr(card, "meta", None)
-            card_lp = (ep_scope == cs.SCOPE_LOCAL_PRIVATE) or _card_has_local_private_policy(
-                card_meta, repo_root, epic_root=ep.root
+        for ep in epics:
+            ep_symlink_blocked = _has_symlink_epic_meta_dir(ep.root) or _has_symlink_epic_md(ep)
+            ep_priv, ep_scope = _epic_scope_info(
+                repo_root,
+                ep,
+                private_epic_ids=private_epic_names,
+                private_rel_prefixes=private_rel_prefixes,
+                sidecar_map=sidecar_map,
+                sidecar_ok=sidecar_ok,
             )
-            if getattr(card, "read_state", "readable") in ("locked", "redacted"):
-                card_sc, has_verified_sc = _resolve_locked_card_scope(
-                    repo_root, ep, cid, card, ep_scope, sidecar_map, sidecar_ok, card_lp=card_lp
+            ep_visible = bool(
+                (not fail_closed)
+                and (not ep_symlink_blocked)
+                and _viewer_can_see_scope(eff_viewer, ep_scope)
+            )
+            if not ep_visible:
+                if ep.name:
+                    oos_epic_names.add(ep.name)
+                if ep.root.name:
+                    oos_epic_names.add(ep.root.name)
+                _add_oos_rel(ep.display(ep.root))
+                try:
+                    _add_oos_rel(ep.root.resolve().relative_to(res_root).as_posix())
+                except ValueError:
+                    pass
+            try:
+                cards, _ = epic_mod.load_cards(ep, viewer=local_cli_viewer)
+            except Exception:  # noqa: BLE001 — fail closed: mark epic & work/*.md stems out of scope
+                if ep.name:
+                    oos_epic_names.add(ep.name)
+                if ep.root.name:
+                    oos_epic_names.add(ep.root.name)
+                _add_oos_rel(ep.display(ep.root))
+                try:
+                    _add_oos_rel(ep.root.resolve().relative_to(res_root).as_posix())
+                except ValueError:
+                    pass
+                for wdir in (
+                    getattr(ep, "work_dir", None),
+                    ep.root / "_cns" / "work",
+                    ep.root / "_eos" / "work",
+                ):
+                    if wdir is None:
+                        continue
+                    try:
+                        wpath = Path(wdir)
+                        if not wpath.is_dir() or wpath.is_symlink():
+                            continue
+                        for md_entry in wpath.iterdir():
+                            if md_entry.suffix.lower() == ".md" and md_entry.stem:
+                                cid_fb = md_entry.stem
+                                oos_card_uids.add(f"{ep.name}/{cid_fb}")
+                                oos_cids.add(cid_fb)
+                    except OSError:
+                        continue
+                continue
+            for cid, card in cards.items():
+                uid = f"{ep.name}/{cid}"
+                card_meta = getattr(card, "meta", None)
+                card_lp = (ep_scope == cs.SCOPE_LOCAL_PRIVATE) or _card_has_local_private_policy(
+                    card_meta, repo_root, epic_root=ep.root
                 )
-                card_visible = bool((not fail_closed) and ep_visible and has_verified_sc and _viewer_can_see_scope(eff_viewer, card_sc))
-            else:
-                card_sc = _derive_effective_card_scope(
-                    card_meta,
-                    ep_scope,
-                    card_private=card_lp,
-                    repo_root=repo_root,
-                    ep=ep,
-                    card_id=cid,
-                    card=card,
-                    sidecar_map=sidecar_map,
-                    sidecar_ok=sidecar_ok,
+                if getattr(card, "read_state", "readable") in ("locked", "redacted"):
+                    card_sc, has_verified_sc = _resolve_locked_card_scope(
+                        repo_root, ep, cid, card, ep_scope, sidecar_map, sidecar_ok, card_lp=card_lp
+                    )
+                    card_visible = bool((not fail_closed) and ep_visible and has_verified_sc and _viewer_can_see_scope(eff_viewer, card_sc))
+                else:
+                    card_sc = _derive_effective_card_scope(
+                        card_meta,
+                        ep_scope,
+                        card_private=card_lp,
+                        repo_root=repo_root,
+                        ep=ep,
+                        card_id=cid,
+                        card=card,
+                        sidecar_map=sidecar_map,
+                        sidecar_ok=sidecar_ok,
+                    )
+                    card_visible = bool((not fail_closed) and ep_visible and _viewer_can_see_scope(eff_viewer, card_sc))
+                if not card_visible:
+                    oos_card_uids.add(uid)
+                    oos_cids.add(cid)
+                else:
+                    vis_cids.add(cid)
+        oos_only = oos_cids - vis_cids
+        if oos_key is not None:
+            with _MCP_CACHE_LOCK:
+                _mcp_cache_put(
+                    _MCP_OOS_VIEWER_CACHE,
+                    oos_key,
+                    (set(oos_epic_names), list(oos_rel_prefixes), set(oos_card_uids), set(oos_only)),
+                    _MCP_MAX_OOS_VIEWER_CACHE,
                 )
-                card_visible = bool((not fail_closed) and ep_visible and _viewer_can_see_scope(eff_viewer, card_sc))
-            if not card_visible:
-                oos_card_uids.add(uid)
-                oos_cids.add(cid)
-            else:
-                vis_cids.add(cid)
-    return oos_epic_names, oos_rel_prefixes, oos_card_uids, (oos_cids - vis_cids)
+        return oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only
+    finally:
+        if oos_key is not None:
+            with _MCP_CACHE_LOCK:
+                ev = _MCP_OOS_VIEWER_INFLIGHT.pop(oos_key, None)
+                if ev is not None:
+                    ev.set()
 
 
 def _collect_visible_isolated_anchors(
@@ -2587,6 +3748,30 @@ def _collect_visible_isolated_anchors(
     Returns empty sets on corrupt/symlinked sidecars (fail closed).
     """
     cs = streams_mod._storage_spi()
+    vis_set = getattr(eff_viewer, "visible", None)
+    if vis_set is not None and set(vis_set).issubset(cs.CORE_SCOPE_TIERS):
+        return set(), [], set(), set()
+    repo_res = Path(repo_root).expanduser().resolve()
+    full_sig = _mcp_snapshot_stat_sig(
+        repo_res,
+        eff_viewer=cs.ViewerContext.local_cli(),
+        exclude_private=False,
+        lite=True,
+    )
+    iso_key: tuple[Any, ...] | None = None
+    if full_sig is not None:
+        v_hash = str(getattr(eff_viewer, "viewer_clearance_hash", "none"))
+        is_static = bool(getattr(eff_viewer, "is_static_export", False))
+        iso_key = (str(repo_res), v_hash, is_static, full_sig)
+        with _MCP_CACHE_LOCK:
+            cached_iso = _MCP_ISO_ANCHORS_CACHE.get(iso_key)
+            if cached_iso is not None:
+                return (
+                    set(cached_iso[0]),
+                    list(cached_iso[1]),
+                    set(cached_iso[2]),
+                    set(cached_iso[3]),
+                )
     sidecar_map, sidecar_ok = _load_sidecar_scope_map(repo_root)
     mnt_ok, _mount_roots = _load_mount_scope_roots(repo_root)
     if not sidecar_ok or not mnt_ok:
@@ -2675,7 +3860,16 @@ def _collect_visible_isolated_anchors(
                 iso_cids.add(cid)
             else:
                 non_iso_cids.add(cid)
-    return iso_epic_names, iso_rel_prefixes, iso_card_uids, (iso_cids - non_iso_cids)
+    iso_only = iso_cids - non_iso_cids
+    if iso_key is not None:
+        with _MCP_CACHE_LOCK:
+            _mcp_cache_put(
+                _MCP_ISO_ANCHORS_CACHE,
+                iso_key,
+                (set(iso_epic_names), list(iso_rel_prefixes), set(iso_card_uids), set(iso_only)),
+                _MCP_MAX_OOS_VIEWER_CACHE,
+            )
+    return iso_epic_names, iso_rel_prefixes, iso_card_uids, iso_only
 
 
 def _record_has_visible_isolated_anchor(
@@ -3311,15 +4505,17 @@ def _resolve_binary_exclude_private(
 
 
 def _call_with_optional_viewer(fn: Any, *pos_args: Any, viewer: Any = None, **kwargs: Any) -> Any:
-    """Forward ``viewer=...`` when ``fn`` accepts it without raising ``TypeError`` on legacy signatures."""
-    if viewer is not None:
-        try:
-            sig = inspect.signature(fn)
-            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-            if "viewer" in sig.parameters or has_varkw:
-                kwargs["viewer"] = viewer
-        except (TypeError, ValueError):
-            pass
+    """Forward ``viewer=...`` (and optional cached ``scope=...``) when ``fn`` accepts them."""
+    scope_val = kwargs.pop("_cached_scope", None)
+    try:
+        sig = inspect.signature(fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if viewer is not None and ("viewer" in sig.parameters or has_varkw):
+            kwargs["viewer"] = viewer
+        if scope_val is not None and ("scope" in sig.parameters or has_varkw):
+            kwargs["scope"] = scope_val
+    except (TypeError, ValueError):
+        pass
     return fn(*pos_args, **kwargs)
 
 
@@ -3579,13 +4775,25 @@ def _item_visible_to_viewer(
 def _load_mount_scope_roots(repo_root: Path) -> tuple[bool, list[tuple[Path, str]]]:
     """Return ``(ok, [(resolved_mount_root, default_scope), ...])`` for non-public configured mounts."""
     cs = streams_mod._storage_spi()
+    rr_res = repo_root.resolve()
+    mnt_key = (
+        str(rr_res),
+        _mcp_config_stat_sig(rr_res),
+        id(cns_config.load_repo_config),
+        id(cns_config.load_storage_mounts_config),
+    )
+    with _MCP_CACHE_LOCK:
+        cached_mnt = _MCP_MOUNT_ROOTS_CACHE.get(mnt_key)
+        if cached_mnt is not None:
+            return bool(cached_mnt[0]), list(cached_mnt[1])
     try:
         cfg_doc = cns_config.load_repo_config(repo_root=repo_root)
     except Exception:  # noqa: BLE001 — fail closed on unreadable/corrupt repo config
         return False, []
     if not isinstance(cfg_doc, dict):
+        with _MCP_CACHE_LOCK:
+            _mcp_cache_put(_MCP_MOUNT_ROOTS_CACHE, mnt_key, (True, []), _MCP_MAX_MOUNT_ROOTS_CACHE)
         return True, []
-    rr_res = repo_root.resolve()
     out: list[tuple[Path, str]] = []
     storage_cfg = cfg_doc.get("storage")
     if isinstance(storage_cfg, dict):
@@ -3623,6 +4831,8 @@ def _load_mount_scope_roots(repo_root: Path) -> tuple[bool, list[tuple[Path, str
             out.append((mp.resolve(), norm_ms))
         except OSError:
             return False, []
+    with _MCP_CACHE_LOCK:
+        _mcp_cache_put(_MCP_MOUNT_ROOTS_CACHE, mnt_key, (True, list(out)), _MCP_MAX_MOUNT_ROOTS_CACHE)
     return True, out
 
 
@@ -3662,6 +4872,28 @@ def _epic_scope_info(
     )
     ep_name = getattr(ep_or_root, "name", ep_root.name)
     ep_disp = ep_or_root.display(ep_root) if hasattr(ep_or_root, "display") else str(ep_root)
+    esi_cache_key: tuple[Any, ...] | None = None
+    try:
+        rr_ck = repo_root.resolve()
+        ep_ck = ep_root.resolve()
+        esi_cache_key = (
+            str(rr_ck),
+            str(ep_ck),
+            _mcp_config_stat_sig(rr_ck),
+            _mcp_lstat_token(ep_ck / "_cns"),
+            _mcp_lstat_token(ep_ck / "_eos"),
+            _mcp_lstat_token(ep_ck / "_cns" / "EPIC.md"),
+            _mcp_lstat_token(ep_ck / "_eos" / "EPIC.md"),
+            _mcp_lstat_token(ep_ck / "EPIC.md"),
+            id(cns_privacy._load_all_configured_streams),
+            id(cns_privacy.is_epic_in_private_stream),
+        )
+        with _MCP_CACHE_LOCK:
+            cached_esi = _MCP_EPIC_SCOPE_INFO_CACHE.get(esi_cache_key)
+            if cached_esi is not None:
+                return cached_esi
+    except OSError:
+        esi_cache_key = None
     if private_epic_ids is None or private_rel_prefixes is None:
         private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(repo_root)
     in_local_dir = False
@@ -3789,7 +5021,11 @@ def _epic_scope_info(
     if ep_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and ep_fm:
         if _card_has_local_private_policy(ep_fm, repo_root, epic_root=ep_root):
             ep_scope = cs.SCOPE_LOCAL_PRIVATE
-    return (bool(ep_priv or ep_scope != cs.SCOPE_PUBLIC), ep_scope)
+    res_tuple = (bool(ep_priv or ep_scope != cs.SCOPE_PUBLIC), ep_scope)
+    if esi_cache_key is not None:
+        with _MCP_CACHE_LOCK:
+            _mcp_cache_put(_MCP_EPIC_SCOPE_INFO_CACHE, esi_cache_key, res_tuple, _MCP_MAX_EPIC_SCOPE_INFO_CACHE)
+    return res_tuple
 
 
 def _derive_effective_card_scope(
@@ -3893,50 +5129,96 @@ def _tool_overview(
     *,
     _for_resource: bool = False,
 ) -> dict[str, Any]:
+    with _mcp_request_sig_memo(is_http=bool(getattr(server, "is_http", False))):
+        sec_ctx = _security_context(server.repo_root)
+        exclude_private_req = _resolve_exclude_private_req(server, args, for_resource=_for_resource)
+        eff_viewer = _resolve_server_viewer(
+            server,
+            args,
+            for_resource=_for_resource,
+            multi_user=sec_ctx["multi_user"],
+        )
+        _gate_verdict = evaluate_mcp_resource_gate(
+            profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
+            is_multi_user=sec_ctx["multi_user"],
+            is_private_stream=True,
+            exclude_private_requested=exclude_private_req,
+            viewer=eff_viewer,
+        )
+        return _tool_overview_impl(
+            server,
+            args,
+            _for_resource=_for_resource,
+            _sec_ctx=sec_ctx,
+            _exclude_private_req=exclude_private_req,
+            _eff_viewer=eff_viewer,
+        )
+
+
+def _tool_overview_impl(
+    server: "EosMcpServer",
+    args: dict[str, Any],
+    *,
+    _for_resource: bool = False,
+    _sec_ctx: dict[str, Any] | None = None,
+    _exclude_private_req: bool | None = None,
+    _eff_viewer: Any = None,
+) -> dict[str, Any]:
     epic_filter = str(args.get("epic") or "").strip() or None
     lite = bool(args.get("lite", True))
-    sec_ctx = _security_context(server.repo_root)
-    exclude_private_req = _resolve_exclude_private_req(server, args, for_resource=_for_resource)
-    eff_viewer = _resolve_server_viewer(
-        server,
-        args,
-        for_resource=_for_resource,
-        multi_user=sec_ctx["multi_user"],
+    sec_ctx = _sec_ctx if _sec_ctx is not None else _security_context(server.repo_root)
+    exclude_private_req = (
+        _exclude_private_req
+        if _exclude_private_req is not None
+        else _resolve_exclude_private_req(server, args, for_resource=_for_resource)
     )
-    gate_verdict = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
-        is_multi_user=sec_ctx["multi_user"],
-        is_private_stream=True,
-        exclude_private_requested=exclude_private_req,
-        viewer=eff_viewer,
+    eff_viewer = (
+        _eff_viewer
+        if _eff_viewer is not None
+        else _resolve_server_viewer(
+            server,
+            args,
+            for_resource=_for_resource,
+            multi_user=sec_ctx["multi_user"],
+        )
     )
     exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
 
-    snap = streams_mod.collect_repo_snapshot(
+    snap, _ = _get_cached_repo_snapshot(
         server.repo_root,
-        config_path=_resolve_repo_cfg_path(server.repo_root),
+        eff_viewer=eff_viewer,
         exclude_private=exclude_private,
-        viewer=eff_viewer,
-        epic_mod=epic_mod,
         lite=lite,
     )
     meta = snap.get("meta") or {}
     epics_list = list(snap.get("epics") or [])
     filtered_epics: list[dict[str, Any]] = []
     private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
+    sidecar_map_ov, sidecar_ok_ov = _load_sidecar_scope_map(server.repo_root)
     for e in epics_list:
         rel_p = str(e.get("rel_path") or "").strip()
         ep_dir = (server.repo_root / rel_p).resolve() if rel_p else server.repo_root
         ep_info_priv, ep_info_scope = (False, "public")
         if rel_p and ep_dir.is_dir():
-            ep_info_priv, ep_info_scope = _epic_scope_info(server.repo_root, ep_dir)
+            ep_info_priv, ep_info_scope = _epic_scope_info(
+                server.repo_root,
+                ep_dir,
+                private_epic_ids=private_epic_ids,
+                private_rel_prefixes=private_rel_prefixes,
+                sidecar_map=sidecar_map_ov,
+                sidecar_ok=sidecar_ok_ov,
+            )
         eff_ep_scope = _narrow_card_scope(str(e.get("scope_id") or "public"), ep_info_scope)
         is_priv_ep = (
             _is_truthy_private_flag(e.get("private"))
             or (ep_info_scope in ("local_private", _SCOPE_CONFLICT))
             or _is_private_path_or_epic_ref(e.get("id"), private_epic_ids, private_rel_prefixes)
             or _is_private_path_or_epic_ref(rel_p, private_epic_ids, private_rel_prefixes)
-            or cns_privacy.is_epic_in_private_stream(server.repo_root, ep_dir)
+            or (
+                cns_privacy.is_epic_in_private_stream(server.repo_root, ep_dir)
+                if not (rel_p and ep_dir.is_dir())
+                else False
+            )
         )
         ep_gate = evaluate_mcp_resource_gate(
             profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
@@ -3968,17 +5250,24 @@ def _tool_overview(
     eff_bin_excl = _resolve_binary_exclude_private(
         server, args, eff_viewer=eff_viewer, for_resource=_for_resource, multi_user=sec_ctx["multi_user"]
     )
-    board_snap = cns_board.collect_board_snapshot(server.repo_root, message_limit=10)
+    board_snap = cns_board.collect_board_snapshot(
+        server.repo_root, message_limit=10, include_trust_summary=False
+    )
     if eff_bin_excl and (
         _fn_accepts_viewer(streams_mod.redact_board_snapshot_for_private)
         or not _viewer_has_isolated_scope(eff_viewer)
     ):
+        ov_cfg_path = _resolve_repo_cfg_path(server.repo_root)
+        ov_board_scope = _get_cached_private_board_scope(
+            server.repo_root, config_path=ov_cfg_path, viewer=eff_viewer
+        )
         board_snap = _call_with_optional_viewer(
             streams_mod.redact_board_snapshot_for_private,
             server.repo_root,
             board_snap,
-            config_path=_resolve_repo_cfg_path(server.repo_root),
+            config_path=ov_cfg_path,
             viewer=eff_viewer,
+            _cached_scope=ov_board_scope,
         )
     _, board_snap_f = _filter_board_messages_and_snapshot_for_viewer(
         server.repo_root,
@@ -4096,9 +5385,7 @@ def _tool_overview(
     payload["open_followons_count"] = open_followons_count
     payload["open_decisions_count"] = open_decisions_count
     try:
-        import cns_doctor as _eos_doctor
-
-        pu_notice = _eos_doctor.check_post_upgrade_notice(server.repo_root)
+        pu_notice = _get_cached_post_upgrade_notice(server.repo_root)
         if pu_notice is not None:
             payload["post_upgrade_notice"] = (
                 _scrub_host_paths_obj(pu_notice, server.repo_root)
@@ -4321,6 +5608,11 @@ def _summarize_card_attempts(
 
 
 def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+    with _mcp_request_sig_memo(is_http=bool(getattr(server, "is_http", False))):
+        return _tool_card_read_impl(server, args)
+
+
+def _tool_card_read_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     sec_ctx = _security_context(server.repo_root)
     exclude_private_req = _resolve_exclude_private_req(server, args)
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
@@ -4611,6 +5903,11 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
 
 
 def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+    with _mcp_request_sig_memo(is_http=bool(getattr(server, "is_http", False))):
+        return _tool_search_impl(server, args)
+
+
+def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     query = str(args["query"]).strip()
     if not query:
         raise ValueError("query must not be empty")
@@ -4630,12 +5927,10 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
     results: dict[str, Any] = {"query": query, "scope": scope}
 
     if scope in ("all", "cards", "decisions", "inbox"):
-        snap = streams_mod.collect_repo_snapshot(
+        snap, snap_hays = _get_cached_repo_snapshot(
             server.repo_root,
-            config_path=_resolve_repo_cfg_path(server.repo_root),
+            eff_viewer=eff_viewer,
             exclude_private=bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})),
-            viewer=eff_viewer,
-            epic_mod=epic_mod,
             lite=True,
         )
 
@@ -4649,83 +5944,99 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
             )
 
         if scope in ("all", "cards"):
-            cs = streams_mod._storage_spi()
-            sidecar_map_sr, sidecar_ok_sr = _load_sidecar_scope_map(server.repo_root)
-            epics_by_name = {ep.name: ep for ep in _discover_repo_epics(server.repo_root)}
             card_hits: list[dict[str, Any]] = []
-            for it in snap.get("items") or []:
-                if not _matches_epic(it):
-                    continue
-                ep_obj = epics_by_name.get(str(it.get("epic_id") or ""))
-                cid_str = str(it.get("id") or "")
-                parsed_c = None
-                if ep_obj is not None and cid_str and cns_config.is_safe_existing_card_id(
-                    cid_str, work_dir=ep_obj.work, require_on_disk=True
-                ):
-                    c_path = ep_obj.work / f"{cid_str}.md"
-                    if c_path.is_file():
-                        cand_c = epic_mod.parse_card(c_path, viewer=eff_viewer)
-                        if not cand_c.error and getattr(cand_c, "read_state", "readable") == "readable":
-                            parsed_c = cand_c
-                        elif getattr(cand_c, "read_state", "readable") in ("locked", "redacted"):
-                            continue
-                ep_scope_item = cs.SCOPE_PUBLIC if sidecar_ok_sr else cs.SCOPE_LOCAL_PRIVATE
-                if ep_obj is not None:
-                    _, ep_scope_item = _epic_scope_info(
-                        server.repo_root,
-                        ep_obj,
-                        private_epic_ids=private_epic_ids,
-                        private_rel_prefixes=private_rel_prefixes,
+            if terms:
+                cs = streams_mod._storage_spi()
+                sidecar_map_sr, sidecar_ok_sr = _load_sidecar_scope_map(server.repo_root)
+                epics_by_name: dict[str, epic_mod.Epic] | None = None
+                epic_scope_memo: dict[str, tuple[bool, str]] = {}
+                items_list = snap.get("items") or []
+                card_hays = snap_hays.get("cards") or []
+                for idx_it, it in enumerate(items_list):
+                    if not _matches_epic(it):
+                        continue
+                    hay = (
+                        card_hays[idx_it]
+                        if idx_it < len(card_hays)
+                        else " ".join(
+                            str(it.get(k) or "")
+                            for k in ("uid", "id", "title", "status", "lane", "tags", "owner", "agent", "contact", "org")
+                        ).lower()
+                    )
+                    if not all(t in hay for t in terms):
+                        continue
+                    if epics_by_name is None:
+                        epics_by_name = {ep.name: ep for ep in _discover_repo_epics(server.repo_root)}
+                    ep_id_str = str(it.get("epic_id") or "")
+                    ep_obj = epics_by_name.get(ep_id_str)
+                    cid_str = str(it.get("id") or "")
+                    parsed_c = None
+                    if ep_obj is not None and cid_str and cns_config.is_safe_existing_card_id(
+                        cid_str, work_dir=ep_obj.work, require_on_disk=True
+                    ):
+                        c_path = ep_obj.work / f"{cid_str}.md"
+                        if c_path.is_file():
+                            cand_c = epic_mod.parse_card(c_path, viewer=eff_viewer)
+                            if not cand_c.error and getattr(cand_c, "read_state", "readable") == "readable":
+                                parsed_c = cand_c
+                            elif getattr(cand_c, "read_state", "readable") in ("locked", "redacted"):
+                                continue
+                    ep_scope_item = cs.SCOPE_PUBLIC if sidecar_ok_sr else cs.SCOPE_LOCAL_PRIVATE
+                    if ep_obj is not None:
+                        cached_ep_sc = epic_scope_memo.get(ep_id_str)
+                        if cached_ep_sc is None:
+                            cached_ep_sc = _epic_scope_info(
+                                server.repo_root,
+                                ep_obj,
+                                private_epic_ids=private_epic_ids,
+                                private_rel_prefixes=private_rel_prefixes,
+                                sidecar_map=sidecar_map_sr,
+                                sidecar_ok=sidecar_ok_sr,
+                            )
+                            epic_scope_memo[ep_id_str] = cached_ep_sc
+                        _, ep_scope_item = cached_ep_sc
+                    item_meta = parsed_c.meta if parsed_c is not None else it
+                    snap_is_lp = bool(
+                        _is_truthy_private_flag(it.get("private"))
+                        and str(it.get("scope_id") or "").strip().lower() != cs.SCOPE_REPO_PRIVATE
+                    )
+                    is_priv_item = (
+                        ep_scope_item == cs.SCOPE_LOCAL_PRIVATE
+                        or (parsed_c is None and snap_is_lp)
+                        or str(it.get("visibility") or "").strip().lower() in ("private", "local_private")
+                        or _is_private_path_or_epic_ref(it.get("epic_id"), private_epic_ids, private_rel_prefixes)
+                        or _is_private_path_or_epic_ref(it.get("rel_path"), private_epic_ids, private_rel_prefixes)
+                        or cns_privacy.card_has_local_private_policy(
+                            item_meta,
+                            server.repo_root,
+                            epic_root=ep_obj.root if ep_obj is not None else None,
+                            tags=it.get("tags") if isinstance(it.get("tags"), list) else None,
+                        )
+                    )
+                    item_scope = _derive_effective_card_scope(
+                        item_meta,
+                        ep_scope_item,
+                        card_private=is_priv_item,
+                        repo_root=server.repo_root,
+                        ep=ep_obj,
+                        card_id=cid_str,
+                        card=parsed_c,
                         sidecar_map=sidecar_map_sr,
                         sidecar_ok=sidecar_ok_sr,
                     )
-                item_meta = parsed_c.meta if parsed_c is not None else it
-                snap_is_lp = bool(
-                    _is_truthy_private_flag(it.get("private"))
-                    and str(it.get("scope_id") or "").strip().lower() != cs.SCOPE_REPO_PRIVATE
-                )
-                is_priv_item = (
-                    ep_scope_item == cs.SCOPE_LOCAL_PRIVATE
-                    or (parsed_c is None and snap_is_lp)
-                    or str(it.get("visibility") or "").strip().lower() in ("private", "local_private")
-                    or _is_private_path_or_epic_ref(it.get("epic_id"), private_epic_ids, private_rel_prefixes)
-                    or _is_private_path_or_epic_ref(it.get("rel_path"), private_epic_ids, private_rel_prefixes)
-                    or cns_privacy.card_has_local_private_policy(
-                        item_meta,
-                        server.repo_root,
-                        epic_root=ep_obj.root if ep_obj is not None else None,
-                        tags=it.get("tags") if isinstance(it.get("tags"), list) else None,
+                    item_is_lp = bool(is_priv_item or item_scope == cs.SCOPE_LOCAL_PRIVATE)
+                    if not _viewer_can_see_scope(eff_viewer, item_scope):
+                        continue
+                    item_gate = evaluate_mcp_resource_gate(
+                        profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
+                        is_multi_user=sec_ctx["multi_user"],
+                        is_private_stream=item_is_lp,
+                        exclude_private_requested=exclude_private_req,
+                        viewer=eff_viewer,
+                        item_scope=item_scope,
                     )
-                )
-                item_scope = _derive_effective_card_scope(
-                    item_meta,
-                    ep_scope_item,
-                    card_private=is_priv_item,
-                    repo_root=server.repo_root,
-                    ep=ep_obj,
-                    card_id=cid_str,
-                    card=parsed_c,
-                    sidecar_map=sidecar_map_sr,
-                    sidecar_ok=sidecar_ok_sr,
-                )
-                item_is_lp = bool(is_priv_item or item_scope == cs.SCOPE_LOCAL_PRIVATE)
-                if not _viewer_can_see_scope(eff_viewer, item_scope):
-                    continue
-                item_gate = evaluate_mcp_resource_gate(
-                    profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
-                    is_multi_user=sec_ctx["multi_user"],
-                    is_private_stream=item_is_lp,
-                    exclude_private_requested=exclude_private_req,
-                    viewer=eff_viewer,
-                    item_scope=item_scope,
-                )
-                if item_gate == "filter_private":
-                    continue
-                hay = " ".join(
-                    str(it.get(k) or "")
-                    for k in ("uid", "id", "title", "status", "lane", "tags", "owner", "agent", "contact", "org")
-                ).lower()
-                if terms and all(t in hay for t in terms):
+                    if item_gate == "filter_private":
+                        continue
                     author = str(it.get("created_by") or "")
                     tier = "local_self"
                     if sec_ctx["multi_user"]:
@@ -4767,31 +6078,39 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
 
         if scope in ("all", "decisions"):
             dec_hits: list[dict[str, Any]] = []
-            for d in snap.get("decisions") or []:
-                if not _matches_epic(d):
-                    continue
-                is_priv_dec = (
-                    _is_truthy_private_flag(d.get("private"))
-                    or _is_private_path_or_epic_ref(d.get("epic_id"), private_epic_ids, private_rel_prefixes)
-                    or _is_private_path_or_epic_ref(d.get("rel_path"), private_epic_ids, private_rel_prefixes)
-                )
-                dec_scope = _item_scope_for_row(d, is_private=is_priv_dec)
-                if not _item_visible_to_viewer(d, eff_viewer, is_private=is_priv_dec):
-                    continue
-                dec_gate = evaluate_mcp_resource_gate(
-                    profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
-                    is_multi_user=sec_ctx["multi_user"],
-                    is_private_stream=is_priv_dec,
-                    exclude_private_requested=exclude_private_req,
-                    viewer=eff_viewer,
-                    item_scope=dec_scope,
-                )
-                if dec_gate == "filter_private":
-                    continue
-                hay = " ".join(
-                    str(d.get(k) or "") for k in ("uid", "id", "title", "decision", "rationale")
-                ).lower()
-                if terms and all(t in hay for t in terms):
+            if terms:
+                dec_list = snap.get("decisions") or []
+                dec_hays = snap_hays.get("decisions") or []
+                for idx_d, d in enumerate(dec_list):
+                    if not _matches_epic(d):
+                        continue
+                    hay = (
+                        dec_hays[idx_d]
+                        if idx_d < len(dec_hays)
+                        else " ".join(
+                            str(d.get(k) or "") for k in ("uid", "id", "title", "decision", "rationale")
+                        ).lower()
+                    )
+                    if not all(t in hay for t in terms):
+                        continue
+                    is_priv_dec = (
+                        _is_truthy_private_flag(d.get("private"))
+                        or _is_private_path_or_epic_ref(d.get("epic_id"), private_epic_ids, private_rel_prefixes)
+                        or _is_private_path_or_epic_ref(d.get("rel_path"), private_epic_ids, private_rel_prefixes)
+                    )
+                    dec_scope = _item_scope_for_row(d, is_private=is_priv_dec)
+                    if not _item_visible_to_viewer(d, eff_viewer, is_private=is_priv_dec):
+                        continue
+                    dec_gate = evaluate_mcp_resource_gate(
+                        profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
+                        is_multi_user=sec_ctx["multi_user"],
+                        is_private_stream=is_priv_dec,
+                        exclude_private_requested=exclude_private_req,
+                        viewer=eff_viewer,
+                        item_scope=dec_scope,
+                    )
+                    if dec_gate == "filter_private":
+                        continue
                     d_author = str(d.get("by") or "").strip()
                     d_tier = "local_self"
                     if sec_ctx["multi_user"]:
@@ -4831,9 +6150,20 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
 
         if scope in ("all", "inbox"):
             inbox_hits: list[dict[str, Any]] = []
-            if server.profile != "cloud_worker":
-                for ib in snap.get("owner_inbox") or []:
+            if terms and server.profile != "cloud_worker":
+                ib_list = snap.get("owner_inbox") or []
+                ib_hays = snap_hays.get("inbox") or []
+                for idx_ib, ib in enumerate(ib_list):
                     if not _matches_epic(ib):
+                        continue
+                    hay = (
+                        ib_hays[idx_ib]
+                        if idx_ib < len(ib_hays)
+                        else " ".join(
+                            str(ib.get(k) or "") for k in ("id", "epic_id", "card", "author", "message", "kind")
+                        ).lower()
+                    )
+                    if not all(t in hay for t in terms):
                         continue
                     is_priv_ib = (
                         _is_truthy_private_flag(ib.get("private"))
@@ -4854,13 +6184,9 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                     )
                     if ib_gate == "filter_private":
                         continue
-                    hay = " ".join(
-                        str(ib.get(k) or "") for k in ("id", "epic_id", "card", "author", "message", "kind")
-                    ).lower()
-                    if terms and all(t in hay for t in terms):
-                        inbox_hits.append(_fence_inbox_entry(ib, sec_ctx))
-                        if len(inbox_hits) >= limit:
-                            break
+                    inbox_hits.append(_fence_inbox_entry(ib, sec_ctx))
+                    if len(inbox_hits) >= limit:
+                        break
             results["inbox"] = inbox_hits
 
     if scope in ("all", "board"):
@@ -4879,12 +6205,17 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                 _fn_accepts_viewer(streams_mod.filter_board_records_for_private)
                 or not _viewer_has_isolated_scope(eff_viewer)
             ):
+                sr_cfg_path = _resolve_repo_cfg_path(server.repo_root)
+                sr_board_scope = _get_cached_private_board_scope(
+                    server.repo_root, config_path=sr_cfg_path, viewer=eff_viewer
+                )
                 raw_board_hits = _call_with_optional_viewer(
                     streams_mod.filter_board_records_for_private,
                     server.repo_root,
                     raw_board_hits,
-                    config_path=_resolve_repo_cfg_path(server.repo_root),
+                    config_path=sr_cfg_path,
                     viewer=eff_viewer,
+                    _cached_scope=sr_board_scope,
                 )
             raw_board_hits_f, _ = _filter_board_messages_and_snapshot_for_viewer(
                 server.repo_root,
@@ -5264,6 +6595,9 @@ def _tool_board_snapshot(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         )
     cfg_path = _resolve_repo_cfg_path(server.repo_root)
     if exclude_private:
+        bs_board_scope = _get_cached_private_board_scope(
+            server.repo_root, config_path=cfg_path, viewer=eff_viewer
+        )
         if _fn_accepts_viewer(streams_mod.filter_board_records_for_private) or not _viewer_has_isolated_scope(eff_viewer):
             fenced_messages = _call_with_optional_viewer(
                 streams_mod.filter_board_records_for_private,
@@ -5271,6 +6605,7 @@ def _tool_board_snapshot(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
                 fenced_messages,
                 config_path=cfg_path,
                 viewer=eff_viewer,
+                _cached_scope=bs_board_scope,
             )
         if _fn_accepts_viewer(streams_mod.redact_board_snapshot_for_private) or not _viewer_has_isolated_scope(eff_viewer):
             snap = _call_with_optional_viewer(
@@ -5279,6 +6614,7 @@ def _tool_board_snapshot(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
                 snap,
                 config_path=cfg_path,
                 viewer=eff_viewer,
+                _cached_scope=bs_board_scope,
             )
     if need_board_filter:
         msgs_f, snap_f = _filter_board_messages_and_snapshot_for_viewer(
@@ -6116,6 +7452,370 @@ def _tool_new_card(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, An
         out["ac_format"] = eff_acf
     if eff_related:
         out["related"] = eff_related
+    return out
+
+
+_NEW_CARD_BATCH_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "card_id": {"type": "string", "description": "Optional card ID (omit or pass auto_id=true to auto-generate)."},
+        "auto_id": {"type": "boolean", "description": "Auto-generate next sequential card ID under epic_lock."},
+        "id_prefix": {"type": "string", "description": "Optional ID prefix when auto_id is used (e.g. S1, BUG, CRM)."},
+        "title": {"type": "string", "description": "Short card title."},
+        "stage": {"type": "string", "description": "Card stage (optional when auto_id=true or inferable from card_id prefix)."},
+        "epic": {"type": "string", "description": "Optional epic ID or repo-relative path overriding batch default epic."},
+        "status": {"type": "string", "enum": list(epic_mod.STATUSES), "description": "Initial status (default: todo)."},
+        "kind": {"type": "string", "enum": list(epic_mod.CARD_KINDS), "description": "Card kind."},
+        "severity": {"type": "string", "enum": list(epic_mod.SEVERITIES), "description": "Severity (P0..P3)."},
+        "stream": {"type": "string"},
+        "visibility": {
+            "type": "string",
+            "enum": list(epic_mod.VALID_VISIBILITIES),
+            "description": "Optional card visibility ('public', 'tracked', or 'private').",
+        },
+        "lane": {"type": "string"},
+        "gate": {"type": "string"},
+        "owner": {"type": "string"},
+        "depends_on": {"type": "array", "items": {"type": "string"}},
+        "decisions": {"type": "array", "items": {"type": "string"}},
+        "spec": {"type": "array", "items": {"type": "string"}},
+        "evidence": {"type": "array", "items": {"type": "string"}},
+        "owns_paths": {"type": "array", "items": {"type": "string"}},
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "related": {"type": "array", "items": {"type": "string"}},
+        "persona": {"type": "string", "description": "Optional specialist persona slug for this card."},
+        "ac_format": {
+            "type": "string",
+            "enum": ["freeform", "gherkin"],
+            "description": "Optional acceptance criteria format ('freeform' or 'gherkin').",
+        },
+        "priority": {"type": "integer"},
+        "insert_position": {"type": "string", "enum": ["top", "bottom"]},
+        "scope": {"type": "string", "description": "Initial Scope text."},
+    },
+    "required": ["title"],
+    "additionalProperties": False,
+}
+
+
+def _tool_new_cards_batch(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+    """Create 1..MAX_MCP_BATCH_CARDS cards under a single sorted epic_lock per touched epic and single render/validate."""
+    raw_cards = args.get("cards")
+    if not isinstance(raw_cards, list) or not raw_cards:
+        raise ValueError("cards must be a non-empty array of card objects")
+    if len(raw_cards) > MAX_MCP_BATCH_CARDS:
+        raise ValueError(f"cards batch size {len(raw_cards)} exceeds maximum {MAX_MCP_BATCH_CARDS}")
+
+    default_epic_arg = str(args.get("epic") or "").strip() or None
+    do_render = bool(args.get("render", True))
+    do_validate = bool(args.get("validate", True))
+    sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"], for_write=True)
+
+    _check_new_card_pause_gate(server.repo_root, f"create batch of {len(raw_cards)} cards")
+
+    staged: list[dict[str, Any]] = []
+    epics_to_lock: dict[Path, epic_mod.Epic] = {}
+    seen_explicit_ids: dict[Path, set[str]] = {}
+    checked_viewer_epics: set[Path] = set()
+
+    # Phase 1: Full upfront validation & privacy redirect resolution strictly BEFORE acquiring any epic_lock.
+    for idx, raw_item in enumerate(raw_cards):
+        item_errs = _validate_tool_arguments(_NEW_CARD_BATCH_ITEM_SCHEMA, raw_item)
+        if item_errs:
+            raise ValueError(f"cards[{idx}]: {'; '.join(item_errs)}")
+        title_str = " ".join(str(raw_item.get("title") or "").splitlines()).strip()
+        if not title_str:
+            raise ValueError(f"cards[{idx}]: title must not be empty")
+
+        item_epic_arg = str(raw_item.get("epic") or "").strip() or default_epic_arg
+        raw_cid = raw_item.get("card_id")
+        clean_cid_in = str(raw_cid).strip() if isinstance(raw_cid, str) and raw_cid.strip() else None
+        want_auto_id = bool(raw_item.get("auto_id", False)) or clean_cid_in is None or clean_cid_in.lower() == "auto"
+
+        ep, resolved_cid = _resolve_server_epic_and_card(
+            server,
+            args,
+            item_epic_arg,
+            card_id=None if want_auto_id else clean_cid_in,
+            viewer=eff_viewer,
+            for_write=True,
+        )
+        ep_res = ep.root.resolve()
+        if ep_res not in checked_viewer_epics:
+            _enforce_epic_viewer_access(server, ep, args, op_label="batch card creation")
+            checked_viewer_epics.add(ep_res)
+
+        safe_owns = _validate_repo_relative_paths(raw_item.get("owns_paths"), field_name=f"cards[{idx}].owns_paths")
+        prot_hits, risk_hits = cns_trust.check_peer_card_safety(
+            {"title": title_str, "owns_paths": safe_owns or []},
+            str(raw_item.get("scope") or ""),
+            protected_paths=sec_ctx["protected_paths"],
+        )
+        if prot_hits or risk_hits:
+            raise cns_trust.DangerousCardError(
+                f"{ep.name}/{resolved_cid or f'batch-{idx + 1}'}",
+                protected_hits=prot_hits,
+                risk_hits=risk_hits,
+                epic_hint=ep.display(ep.root),
+                card_id=resolved_cid or f"batch-{idx + 1}",
+            )
+
+        raw_stage = raw_item.get("stage")
+        eff_stage: str | None = str(raw_stage).strip() if isinstance(raw_stage, str) and raw_stage.strip() else None
+        if not want_auto_id:
+            if not eff_stage and resolved_cid and "-" in resolved_cid:
+                cand_st = resolved_cid.split("-", 1)[0].strip()
+                if cand_st and cand_st.replace("_", "").isalnum():
+                    eff_stage = cand_st
+            if not eff_stage:
+                raise ValueError(f"cards[{idx}]: stage is required when card_id is explicit and has no stage prefix")
+
+        item_stream = raw_item.get("stream")
+        item_vis = raw_item.get("visibility")
+        item_tags = list(raw_item.get("tags") or [])
+        item_kind = raw_item.get("kind")
+        probe_tags = list(dict.fromkeys(str(t).strip() for t in item_tags if t and str(t).strip()))
+        if item_kind == "bug" and not any(t.lower() == "bug" for t in probe_tags):
+            probe_tags.insert(0, "bug")
+
+        # Resolve privacy redirects strictly BEFORE acquiring epic_lock (zero nested locks).
+        privacy_res = cns_privacy.enforce_card_write_privacy(
+            server.repo_root,
+            epic_root=ep.root,
+            card_id=resolved_cid or "AUTO-00",
+            visibility=str(item_vis) if item_vis else None,
+            stream_id=str(item_stream) if item_stream else None,
+            tags=probe_tags,
+        )
+        target_ep = ep
+        if privacy_res.get("decision") == "redirect_to_private_stream" and privacy_res.get("target_epic_dir"):
+            redir_dir = Path(privacy_res["target_epic_dir"]).resolve()
+            if redir_dir != ep.root.resolve():
+                target_ep = epic_mod.load_epic(redir_dir)
+                if server.bind_epic:
+                    try:
+                        bound_ep_obj, _ = _resolve_epic_and_card(server.repo_root, str(server.bind_epic))
+                        bound_ep_id = bound_ep_obj.name
+                    except Exception:  # noqa: BLE001
+                        bound_ep_id = Path(str(server.bind_epic).strip()).name
+                    if bound_ep_id and target_ep.name != bound_ep_id:
+                        raise cns_privacy.PrivacyPolicyError(
+                            f"cards[{idx}]: privacy redirect to epic {target_ep.name!r} is outside token bind_epic {bound_ep_id!r}",
+                            decision="deny_epic_or_card_binding_mismatch",
+                        )
+                if not item_stream and privacy_res.get("redirected_stream_id"):
+                    item_stream = str(privacy_res["redirected_stream_id"])
+                redir_res = target_ep.root.resolve()
+                if redir_res not in checked_viewer_epics:
+                    _enforce_epic_viewer_access(server, target_ep, args, op_label="batch card creation")
+                    checked_viewer_epics.add(redir_res)
+
+        target_res = target_ep.root.resolve()
+        # Check active read-only split journal before acquiring any lock (parity with epic_mod.new_card).
+        epic_mod._assert_epic_not_read_only_split(target_ep)
+
+        allow_local_stage = _is_private_epic_for_prefix_scope(server.repo_root, target_ep)
+        if eff_stage is not None and not cns_config.is_valid_stage_token(
+            eff_stage,
+            repo_root=server.repo_root,
+            include_local=allow_local_stage,
+            epic_root=target_ep.root,
+        ):
+            pub_allowed = cns_config.all_stages(repo_root=server.repo_root, include_local=False)
+            raise ValueError(
+                f"cards[{idx}]: stage {eff_stage!r} must be one of {', '.join(repr(x) for x in pub_allowed)}"
+            )
+
+        if not want_auto_id:
+            assert resolved_cid is not None
+            eff_cid_re = epic_mod._effective_card_id_re(
+                server.repo_root,
+                include_local=allow_local_stage,
+                epic_root=target_ep.root,
+            )
+            if epic_mod.D_ID_RE.match(resolved_cid) or not eff_cid_re.match(resolved_cid):
+                raise ValueError(
+                    f"cards[{idx}]: {resolved_cid!r} is not a valid card id for epic {target_ep.name!r}"
+                )
+            cid_upper = resolved_cid.upper()
+            ep_seen = seen_explicit_ids.setdefault(target_res, set())
+            if cid_upper in ep_seen:
+                raise ValueError(f"cards[{idx}]: duplicate card_id {resolved_cid!r} in batch for epic {target_ep.name!r}")
+            ep_seen.add(cid_upper)
+            if (
+                epic_mod._epic_meta_exists(target_ep, f"work/{resolved_cid}.md", repo_root=server.repo_root)
+                or (target_ep.work / f"{resolved_cid}.md").exists()
+            ):
+                raise epic_mod.CnsError(f"card {resolved_cid} already exists in {target_ep.name}")
+
+        extra_meta: dict[str, Any] = {}
+        raw_persona = raw_item.get("persona")
+        if raw_persona is not None:
+            clean_persona = str(raw_persona).strip()
+            if not clean_persona:
+                raise ValueError(f"cards[{idx}]: persona must be a non-empty string when provided")
+            extra_meta["persona"] = clean_persona
+        raw_acf = raw_item.get("ac_format")
+        eff_acf: str | None = None
+        if raw_acf is not None:
+            eff_acf = str(raw_acf).strip().lower()
+            if eff_acf not in ("freeform", "gherkin"):
+                raise ValueError(f"cards[{idx}]: ac_format must be 'freeform' or 'gherkin'")
+            extra_meta["ac_format"] = eff_acf
+        eff_acceptance: str | None = None
+        if eff_acf == "gherkin":
+            eff_acceptance = (
+                f"Scenario: {title_str}\n"
+                "  Given <precondition>\n"
+                "  When <action>\n"
+                "  Then <observable outcome>"
+            )
+        extra_meta.update(
+            epic_mod._fast_file_stamps(
+                server.repo_root,
+                has_acceptance=False,
+                has_spec=bool(raw_item.get("spec")),
+            )
+        )
+
+        epics_to_lock[target_res] = target_ep
+        staged.append({
+            "raw_item": raw_item,
+            "target_ep": target_ep,
+            "ep_key": target_res,
+            "title": title_str,
+            "want_auto_id": want_auto_id,
+            "card_id": resolved_cid,
+            "stage": eff_stage,
+            "id_prefix": raw_item.get("id_prefix"),
+            "stream": item_stream,
+            "visibility": item_vis,
+            "owns_paths": safe_owns,
+            "extra_meta": extra_meta,
+            "acceptance": eff_acceptance,
+            "ac_format": eff_acf,
+            "is_private_ep": allow_local_stage,
+        })
+
+    # Phase 2: Acquire ONE epic_lock per touched epic in sorted order (zero nested locks),
+    # write all cards for that epic, and render/validate ONCE per touched epic.
+    indexed_by_epic: dict[Path, list[tuple[int, dict[str, Any]]]] = {}
+    for orig_idx, entry in enumerate(staged):
+        indexed_by_epic.setdefault(entry["ep_key"], []).append((orig_idx, entry))
+
+    created_by_idx: dict[int, dict[str, Any]] = {}
+    rendered_epics: list[str] = []
+    validations: dict[str, dict[str, Any]] = {}
+
+    for ep_key in sorted(indexed_by_epic, key=lambda p: str(p)):
+        ep_l = epics_to_lock[ep_key]
+        # Pre-seed used_set with all explicit batch IDs for this epic so auto_id never collides with
+        # a later explicit card_id in the same batch.
+        used_set: set[str] = set()
+        for _oi, _en in indexed_by_epic[ep_key]:
+            if not _en["want_auto_id"] and _en.get("card_id"):
+                _cid_s = str(_en["card_id"])
+                used_set.add(_cid_s)
+                used_set.add(_cid_s.upper())
+        with epic_mod.epic_lock(ep_l):
+            # Re-check split journal and explicit card_id non-existence under epic_lock BEFORE writing any card.
+            epic_mod._assert_epic_not_read_only_split(ep_l)
+
+            planned_writes: list[tuple[int, dict[str, Any], str, str]] = []
+            for orig_idx, entry in indexed_by_epic[ep_key]:
+                target_ep = entry["target_ep"]
+                if entry["want_auto_id"]:
+                    eff_cid, eff_stage = epic_mod._next_auto_card_id(
+                        target_ep,
+                        stage=entry["stage"],
+                        id_prefix=str(entry["id_prefix"]) if entry["id_prefix"] else None,
+                        used_ids=used_set,
+                        prefer_inbox=entry["is_private_ep"],
+                        repo_root=server.repo_root,
+                    )
+                else:
+                    eff_cid = str(entry["card_id"])
+                    eff_stage = str(entry["stage"])
+                    if (
+                        epic_mod._epic_meta_exists(target_ep, f"work/{eff_cid}.md", repo_root=server.repo_root)
+                        or (target_ep.work / f"{eff_cid}.md").exists()
+                    ):
+                        raise epic_mod.CnsError(f"card {eff_cid} already exists in {target_ep.name}")
+                used_set.add(eff_cid)
+                used_set.add(eff_cid.upper())
+                planned_writes.append((orig_idx, entry, eff_cid, eff_stage))
+
+            wrote_any_in_epic = False
+            try:
+                for orig_idx, entry, eff_cid, eff_stage in planned_writes:
+                    raw_item = entry["raw_item"]
+                    target_ep = entry["target_ep"]
+                    path = epic_mod.new_card(
+                        target_ep,
+                        eff_cid,
+                        entry["title"],
+                        eff_stage,
+                        entry["stream"],
+                        raw_item.get("lane"),
+                        raw_item.get("gate"),
+                        raw_item.get("owner"),
+                        raw_item.get("depends_on"),
+                        raw_item.get("decisions"),
+                        raw_item.get("spec"),
+                        raw_item.get("evidence"),
+                        str(raw_item.get("scope") or ""),
+                        status=str(raw_item.get("status") or "todo"),
+                        tags=raw_item.get("tags"),
+                        kind=raw_item.get("kind"),
+                        severity=raw_item.get("severity"),
+                        owns_paths=entry["owns_paths"],
+                        related=raw_item.get("related") or None,
+                        priority=raw_item.get("priority"),
+                        insert_position=raw_item.get("insert_position"),
+                        acceptance=entry["acceptance"],
+                        extra_meta=entry["extra_meta"] or None,
+                        visibility=entry["visibility"],
+                        allow_redirect=False,
+                        _locked=True,
+                        auto_approve_dangerous=False,
+                    )
+                    wrote_any_in_epic = True
+                    rec: dict[str, Any] = {
+                        "epic": target_ep.name,
+                        "card_id": path.stem,
+                        "stage": eff_stage,
+                        "path": target_ep.display(path),
+                    }
+                    if "persona" in entry["extra_meta"]:
+                        rec["persona"] = entry["extra_meta"]["persona"]
+                    if entry["ac_format"]:
+                        rec["ac_format"] = entry["ac_format"]
+                    created_by_idx[orig_idx] = rec
+            finally:
+                if wrote_any_in_epic and do_render:
+                    epic_mod.render_epic(ep_l)
+                    rendered_epics.append(ep_l.name)
+
+            if do_validate:
+                rep = epic_mod.validate(ep_l, strict=False)
+                validations[ep_l.name] = {
+                    "ok": rep.ok,
+                    "errors": list(rep.errors),
+                    "warnings": list(rep.warnings),
+                }
+
+    created_cards = [created_by_idx[i] for i in range(len(staged))]
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "count": len(created_cards),
+        "cards": created_cards,
+        "rendered": bool(do_render),
+        "rendered_epics": rendered_epics,
+    }
+    if do_validate:
+        out["validations"] = validations
     return out
 
 
@@ -14105,13 +15805,36 @@ def _enforce_server_binding(
 
     raw_cards = handler_args.get("cards")
     if isinstance(raw_cards, list):
+        if tool_name == "cns_new_cards_batch" and canonical_card and len(raw_cards) > 1:
+            return (
+                False,
+                f"Token is bound to card {canonical_card!r}; cns_new_cards_batch cannot create {len(raw_cards)} cards.",
+            )
         for idx, item in enumerate(raw_cards):
-            if item is not None and str(item).strip():
+            if isinstance(item, Mapping):
+                it_ep = item.get("epic")
+                if it_ep is not None and str(it_ep).strip():
+                    ok, err = _check_epic_ref(str(it_ep).strip(), f"cards[{idx}].epic")
+                    if not ok:
+                        return (False, err)
+                it_cid = item.get("card_id")
+                it_cid_s = str(it_cid).strip() if it_cid is not None else ""
+                if tool_name == "cns_new_cards_batch" and canonical_card:
+                    if bool(item.get("auto_id", False)) or not it_cid_s or it_cid_s.lower() == "auto":
+                        return (
+                            False,
+                            f"Token is bound to card {canonical_card!r}; cards[{idx}] must explicitly specify card_id={canonical_card!r} and cannot use auto_id.",
+                        )
+                if it_cid_s:
+                    ok, err = _check_card_ref(it_cid_s, f"cards[{idx}].card_id")
+                    if not ok:
+                        return (False, err)
+            elif item is not None and str(item).strip():
                 ok, err = _check_card_ref(str(item).strip(), f"cards[{idx}]")
                 if not ok:
                     return (False, err)
 
-    # Pin omitted epic/card targets to the token binding so read tools cannot scan sibling epics.
+    # Pin omitted epic/card targets to the token binding so read/write tools cannot escape to sibling epics.
     if tool_name == "cns_followon_add":
         if not str(handler_args.get("source_epic") or "").strip():
             handler_args["source_epic"] = canonical_epic
@@ -14134,6 +15857,7 @@ def _enforce_server_binding(
         "cns_board_post",
         "cns_usage_record",
         "cns_request_human_permission",
+        "cns_new_cards_batch",
     ):
         if not str(handler_args.get("epic") or "").strip():
             handler_args["epic"] = canonical_epic
@@ -15125,7 +16849,7 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
             ),
             handler=_tool_intake_resolve,
         ),
-        # ---- Tier: cos_write (24 tools) ----
+        # ---- Tier: cos_write (25 tools) ----
         McpToolSpec(
             name="cns_new_card",
             tier="cos_write",
@@ -15170,6 +16894,29 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                 required=["card_id", "title", "stage"],
             ),
             handler=_tool_new_card,
+        ),
+        McpToolSpec(
+            name="cns_new_cards_batch",
+            tier="cos_write",
+            effect_class="change",
+            description=(
+                "Create up to 50 cards in one atomic batch under a single sorted epic_lock per touched epic "
+                "with a single Markdown view render/validate pass (or render=false for burst writes)."
+            ),
+            input_schema=_schema(
+                {
+                    "cards": {
+                        "type": "array",
+                        "items": _NEW_CARD_BATCH_ITEM_SCHEMA,
+                        "description": f"Array of 1..{MAX_MCP_BATCH_CARDS} card objects to create in one batch.",
+                    },
+                    "epic": {"type": "string", "description": "Optional default epic ID or repo-relative path for batch items."},
+                    "render": {"type": "boolean", "description": "Render STATE.md/DAG.md/LEDGER.md once per touched epic at end of batch (default: true)."},
+                    "validate": {"type": "boolean", "description": "Validate each touched epic once at end of batch (default: true)."},
+                },
+                required=["cards"],
+            ),
+            handler=_tool_new_cards_batch,
         ),
         McpToolSpec(
             name="cns_bug",
@@ -16805,6 +18552,8 @@ class CnsMcpServer:
             pass
 
     def _run_silently(self, fn: Callable[[], Any]) -> Any:
+        if self.is_http:
+            return fn()
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             res = fn()
@@ -17124,26 +18873,109 @@ class CnsMcpServer:
                 )
             ):
                 ap_actor = target_server.caller_identity or target_server.agent
-                ap_target = cns_action_policy.infer_target_resource(handler_args)
-                ap_scope = cns_action_policy.resolve_target_scope_id(
-                    target_server.repo_root,
-                    handler_args,
-                    tool=clean_name,
-                    default="repo_private",
-                )
+                ap_targets_to_check: list[tuple[str, str]] = []
+                if clean_name == "cns_new_cards_batch" and isinstance(handler_args.get("cards"), list) and handler_args.get("cards"):
+                    seen_ap_pairs: set[tuple[str, str]] = set()
+                    top_ep_ap = handler_args.get("epic")
+                    for raw_b_item in handler_args["cards"]:
+                        if not isinstance(raw_b_item, Mapping):
+                            continue
+                        synth_item: dict[str, Any] = dict(raw_b_item)
+                        if not synth_item.get("epic") and top_ep_ap:
+                            synth_item["epic"] = top_ep_ap
+                        if not synth_item.get("card") and synth_item.get("card_id"):
+                            synth_item["card"] = synth_item["card_id"]
+                        vis_s = str(synth_item.get("visibility") or "").strip().lower()
+                        if vis_s == "private":
+                            synth_item["local_private"] = True
+                        it_target = cns_action_policy.infer_target_resource(synth_item) or cns_action_policy.infer_target_resource(handler_args)
+                        it_scope = cns_action_policy.resolve_target_scope_id(
+                            target_server.repo_root,
+                            synth_item,
+                            tool=clean_name,
+                            default="repo_private",
+                        )
+                        if vis_s == "private":
+                            it_scope = cns_action_policy.stricter_scope_id(it_scope, "local_private")
+                        pair = (it_target, it_scope)
+                        if pair not in seen_ap_pairs:
+                            seen_ap_pairs.add(pair)
+                            ap_targets_to_check.append(pair)
+                if not ap_targets_to_check:
+                    ap_targets_to_check.append((
+                        cns_action_policy.infer_target_resource(handler_args),
+                        cns_action_policy.resolve_target_scope_id(
+                            target_server.repo_root,
+                            handler_args,
+                            tool=clean_name,
+                            default="repo_private",
+                        ),
+                    ))
+                ap_target, ap_scope = ap_targets_to_check[0]
+                ap_decision: dict[str, Any] | None = None
                 try:
-                    ap_decision = cns_action_policy.evaluate_action_policy(
-                        target_server.repo_root,
-                        actor=ap_actor,
-                        profile=target_server.profile,
-                        tool=clean_name,
-                        effect_class=spec.effect_class,
-                        target_resource=ap_target,
-                        scope_id=ap_scope,
-                        args=handler_args,
-                        approval_token=raw_approval_token,
-                        consume_approval=True,
-                    )
+                    if len(ap_targets_to_check) == 1:
+                        ap_decision = cns_action_policy.evaluate_action_policy(
+                            target_server.repo_root,
+                            actor=ap_actor,
+                            profile=target_server.profile,
+                            tool=clean_name,
+                            effect_class=spec.effect_class,
+                            target_resource=ap_target,
+                            scope_id=ap_scope,
+                            args=handler_args,
+                            approval_token=raw_approval_token,
+                            consume_approval=True,
+                        )
+                    else:
+                        # Evaluate every target in the batch without consuming a token first so any forbid
+                        # or unapproved target fails closed before mutating approval state.
+                        first_ask: tuple[str, str, dict[str, Any]] | None = None
+                        ask_count = 0
+                        for cand_t, cand_s in ap_targets_to_check:
+                            cand_dec = cns_action_policy.evaluate_action_policy(
+                                target_server.repo_root,
+                                actor=ap_actor,
+                                profile=target_server.profile,
+                                tool=clean_name,
+                                effect_class=spec.effect_class,
+                                target_resource=cand_t,
+                                scope_id=cand_s,
+                                args=handler_args,
+                                approval_token=raw_approval_token,
+                                consume_approval=False,
+                            )
+                            if not cand_dec["allowed"]:
+                                if cand_dec["verdict"] != "ask_human":
+                                    ap_target, ap_scope, ap_decision = cand_t, cand_s, cand_dec
+                                    break
+                                ask_count += 1
+                                if first_ask is None:
+                                    first_ask = (cand_t, cand_s, cand_dec)
+                            elif cand_dec.get("approval_request_id"):
+                                ask_count += 1
+                                if first_ask is None:
+                                    first_ask = (cand_t, cand_s, cand_dec)
+                        if ap_decision is None:
+                            if first_ask is not None and not first_ask[2]["allowed"]:
+                                ap_target, ap_scope, ap_decision = first_ask
+                            elif first_ask is not None and raw_approval_token is not None:
+                                # Consume the verified single-use approval token once now that every target passed.
+                                ap_target, ap_scope = first_ask[0], first_ask[1]
+                                ap_decision = cns_action_policy.evaluate_action_policy(
+                                    target_server.repo_root,
+                                    actor=ap_actor,
+                                    profile=target_server.profile,
+                                    tool=clean_name,
+                                    effect_class=spec.effect_class,
+                                    target_resource=ap_target,
+                                    scope_id=ap_scope,
+                                    args=handler_args,
+                                    approval_token=raw_approval_token,
+                                    consume_approval=True,
+                                )
+                            else:
+                                ap_decision = {"allowed": True, "verdict": "permit"}
                 except cns_action_policy.ActionPolicyError as exc:
                     return target_server._error_tool_result(
                         "ActionPolicyDeniedError",
@@ -17214,7 +19046,8 @@ class CnsMcpServer:
                     )
 
             try:
-                result = target_server._run_silently(lambda: spec.handler(target_server, handler_args))
+                with _mcp_request_sig_memo(is_http=bool(getattr(target_server, "is_http", False))):
+                    result = target_server._run_silently(lambda: spec.handler(target_server, handler_args))
             except Exception as exc:  # noqa: BLE001
                 extra: dict[str, Any] = {"tool": clean_name}
                 hint = _remediation_hint(exc)
@@ -17231,6 +19064,9 @@ class CnsMcpServer:
                 except Exception:  # noqa: BLE001 — fail closed in _error_tool_result
                     err_viewer = None
                 return target_server._error_tool_result(type(exc).__name__, str(exc), extra=extra, viewer=err_viewer)
+            finally:
+                if spec.effect_class != "read":
+                    invalidate_mcp_caches(target_server.repo_root)
 
         if isinstance(result, dict):
             out_result = dict(result)
@@ -17884,6 +19720,7 @@ __all__ = [
     "EosMcpServer",
     "HUMAN_ONLY_ESCAPE_TOOLS",
     "HumanOnlyEscapeDenied",
+    "MAX_MCP_BATCH_CARDS",
     "MCP_CLIENT_SPECS",
     "MCP_RESOURCE_GATE_VERDICTS",
     "McpClientSpec",
@@ -17901,5 +19738,6 @@ __all__ = [
     "evaluate_mcp_resource_gate",
     "evaluate_mcp_tool_gate",
     "format_mcp_client_config",
+    "invalidate_mcp_caches",
     "serve_stdio",
 ]

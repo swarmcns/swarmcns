@@ -21,8 +21,8 @@ python3 /path/to/cns/scripts/install_global.py
 | **`owner_readonly`** | 48 | Owner read-only surface (same 48 read-only inspection tools plus owner-authorized private-stream read access) |
 | **`cloud_worker`** | 14 | Least-privilege Mode B HTTP MCP profile for remote cloud coding VMs (`10` read + `4` gitignored coordination/telemetry writes; zero host worktree mutators) |
 | **`inbox_only`** | 2 | Blind intake drop & creator-scoped reply closure (`cns_intake_add`, `cns_intake_resolve`; zero read or execution access) |
-| **`cos`** *(default)* | 89 | Chief of Staff triage, intake, carding, board steering, frontier status, preflight coherence, source_id freshness resolution, worktree race status, merge audit, follow-on ledger triage, ambient conflict arbitration, governed OpenAPI calls, rewind, worktree GC, opt-in self-housekeeping, kill-switch, mandates, decisions, archive/trash, email CoS, and verification |
-| **`full`** | 91 | Full local operator surface (human-only constitutional security escapes remain excluded) |
+| **`cos`** *(default)* | 90 | Chief of Staff triage, intake, carding, board steering, frontier status, preflight coherence, source_id freshness resolution, worktree race status, merge audit, follow-on ledger triage, ambient conflict arbitration, governed OpenAPI calls, rewind, worktree GC, opt-in self-housekeeping, kill-switch, mandates, decisions, archive/trash, email CoS, and verification |
+| **`full`** | 92 | Full local operator surface (human-only constitutional security escapes remain excluded) |
 
 ## Python Entrypoint
 

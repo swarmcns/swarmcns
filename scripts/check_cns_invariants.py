@@ -7202,6 +7202,78 @@ def check_v214_plane2_cross_seam_ratchets(
         errors.append(f"Plane 2 refs/cns/* parity check failed: {exc}")
 
 
+def check_v2161_mcp_perf_and_cache_ratchet(
+    errors: list[str],
+    *,
+    ast_cache: dict[pathlib.Path, ast.Module] | None = None,
+) -> None:
+    """Enforce v2.16.1 HTTP MCP caching, search pre-filtering, viewer isolation, and bounded batch invariants."""
+    mcp_path = REPO_ROOT / "framework" / "cns_mcp.py"
+    if not mcp_path.is_file():
+        errors.append("v2.16.1 MCP ratchet: missing framework/cns_mcp.py")
+        return
+    tree = _parsed_ast(mcp_path, ast_cache)
+    funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+
+    # 1. _tool_search_impl must filter by query terms BEFORE calling parse_card
+    search_fn = funcs.get("_tool_search_impl") or funcs.get("_tool_search")
+    if search_fn is None:
+        errors.append("v2.16.1 MCP ratchet: missing _tool_search_impl in framework/cns_mcp.py")
+    else:
+        src_seg = ast.get_source_segment(mcp_path.read_text(encoding="utf-8"), search_fn) or ""
+        idx_terms = src_seg.find("all(t in hay for t in terms)")
+        idx_parse = src_seg.find("parse_card(")
+        if idx_terms < 0 or idx_parse < 0 or idx_terms > idx_parse:
+            errors.append(
+                "v2.16.1 MCP ratchet: _tool_search_impl must filter by query terms BEFORE calling parse_card()"
+            )
+
+    # 2. Viewer-isolated caches must key by viewer_clearance_hash
+    for fn_name in ("_get_cached_repo_snapshot", "_collect_out_of_scope_for_viewer", "_get_cached_private_board_scope"):
+        fn = funcs.get(fn_name)
+        if fn is None:
+            errors.append(f"v2.16.1 MCP ratchet: missing {fn_name} in framework/cns_mcp.py")
+            continue
+        seg = ast.get_source_segment(mcp_path.read_text(encoding="utf-8"), fn) or ""
+        if "viewer_clearance_hash" not in seg:
+            errors.append(
+                f"v2.16.1 MCP ratchet: {fn_name} cache key must include viewer_clearance_hash for viewer isolation"
+            )
+
+    # 3. _handle_tools_call must invalidate caches on non-read writes
+    htc = funcs.get("_handle_tools_call")
+    if htc is None:
+        errors.append("v2.16.1 MCP ratchet: missing _handle_tools_call in framework/cns_mcp.py")
+    else:
+        htc_seg = ast.get_source_segment(mcp_path.read_text(encoding="utf-8"), htc) or ""
+        if "invalidate_mcp_caches" not in htc_seg:
+            errors.append(
+                "v2.16.1 MCP ratchet: _handle_tools_call must call invalidate_mcp_caches on mutating tool calls"
+            )
+
+    # 4. Bounded MAX_MCP_BATCH_CARDS and strict profile exclusion from primitives/cloud_worker/core
+    batch_bound = None
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "MAX_MCP_BATCH_CARDS":
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, int):
+                batch_bound = node.value.value
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "MAX_MCP_BATCH_CARDS":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, int):
+                        batch_bound = node.value.value
+    if batch_bound is None or not (1 <= batch_bound <= 100):
+        errors.append(
+            f"v2.16.1 MCP ratchet: MAX_MCP_BATCH_CARDS must be bounded in [1, 100] (got {batch_bound!r})"
+        )
+    for prof_set_name in ("PRIMITIVES_PROFILE_TOOLS", "CLOUD_WORKER_PROFILE_TOOLS", "CORE_PROFILE_TOOLS"):
+        pset = _extract_top_level_str_set(tree, prof_set_name)
+        if pset and "cns_new_cards_batch" in pset:
+            errors.append(
+                f"v2.16.1 MCP ratchet: cns_new_cards_batch must not expand {prof_set_name}"
+            )
+
+
 def main() -> int:
     errors: list[str] = []
     ast_cache: dict[pathlib.Path, ast.Module] = {}
@@ -7258,6 +7330,7 @@ def main() -> int:
     check_v280_security_consent_and_formal_ratchets(errors, ast_cache=ast_cache)
     check_v2100_hub_invariants(errors, ast_cache=ast_cache)
     check_v214_plane2_cross_seam_ratchets(errors, ast_cache=ast_cache)
+    check_v2161_mcp_perf_and_cache_ratchet(errors, ast_cache=ast_cache)
     check_no_hardcoded_cns_version_fallbacks(errors, ast_cache=ast_cache)
     check_v1100_release_doc_and_formal_guards(errors)
     check_cns_brand_token_ratchet(errors)

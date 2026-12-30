@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-CNS_VERSION = "2.16.0"
+CNS_VERSION = "2.16.1"
 EOS_VERSION = CNS_VERSION
 
 CNS_WHATS_NEW: dict[str, Any] = {
     "version": CNS_VERSION,
-    "headline": "Cross-CNS Transfer & Federated Links SPI, 100% Live-Exported Lean 4 Parity (116 Modules / 1,001 Public Theorems) & MCP Extension Hardening",
+    "headline": "HTTP MCP 100x+ Performance (Viewer-Isolated Caching & Pre-Filtered Search), Bounded Batch Card Creation (cns_new_cards_batch) & PRIV-05 Board Reply Fix",
     "highlights": [
-        "Cross-CNS Transfer & 4-Topology Federated Links SPI: adds canonical cns+repo:// and enclave-only cns+enc:// URI parsers, cross-repo status: moved / moved_from / inherited_from validation, non-oracle opaque_unavailable resolution, opt-in cns recall --federated (CLI + MCP), Hebbian edge & recent-exposure pruning (prune_hebbian_edges), and privacy-suppressed relocate_mount(..., suppress_source_markers=True) paired with SwarmCNS Enclaves v0.4.0.",
-        "100% Live-Exported Lean 4 Formal Parity & 23rd TLA+ Model: closes table-to-model parity across all 116/116 Lean 4 proof modules (1,001 public / 1,205 total theorems, 0 sorry, 0 axiom) with zero bare asserts in export_cns_tables_to_lean.py, python3 -O + table_matches_model AST ratchets, CrossCnsFederatedLinkMatrix (#115, 1,024 states), TransferPostureDowngradeMatrix (#116, 384 states), and CnsCrossRepoTransfer.tla (23 TLA+ models / 51 TLC configs).",
-        "HTTP MCP Scope-Clearance Clarity & Resilient Extension Loading: surfaces accurate deny_mcp_scope_clearance remediation hints, preserves is_http across repo-scoped server copies, scrubs all 4 CNS URI schemes in errors, and prevents transient extension trust/load rejections from poisoning the MCP extension cache across restarts.",
+        "HTTP MCP 100x+ Performance & Single-Flight Caching: adds thread-safe, viewer-isolated, stat/mtime-keyed in-memory caches for epic discovery, sidecar scope maps, mount scope roots, private-epic/card scope maps, out-of-scope viewer filters, post-upgrade doctor notices, and repo snapshots with single-flight deduplication and immediate write invalidation — cutting warm cns_search, cns_card_read, and cns_overview from 2-44s to <50ms while preserving 100% PRIV-06 / ViewerContext / zero-trust isolation.",
+        "Pre-Filtered Search & Fast Recall Hot Paths: fixes _tool_search() to pre-filter cards, decisions, and inbox items by query terms BEFORE calling parse_card() (zero existence oracles, full fail-closed checks on matching hits), eliminates redundant recall_index_lock privacy scans in confirm_hebbian_followup() and warm build_or_refresh_recall_index(), and deduplicates _compute_corpus_stat_signature() directory walks.",
+        "Bounded Batch Card Creation & PRIV-05 Board Fix: adds cns_new_cards_batch (cos_write, 1..50 cards, upfront atomic pre-validation, single epic_lock + single render/validate per touched epic, optional render=false burst mode; 92 total MCP tools, core=20 unchanged) and fixes PRIV-05 carrier JSONL checks to exempt SwarmCNS board MSG-* reply_to thread IDs while continuing to block email PII.",
     ],
     "release_url": f"https://github.com/swarmcns/swarmcns/releases/tag/v{CNS_VERSION}",
 }

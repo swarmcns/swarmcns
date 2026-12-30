@@ -88,7 +88,7 @@ def test_v290_mcp_profile_matrix_and_core_20_unchanged(tmp_path: Path) -> None:
 
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
     assert len(cns_mcp.CLOUD_WORKER_PROFILE_TOOLS) == 14
-    assert len(cns_mcp.TOOL_REGISTRY) == 91
+    assert len(cns_mcp.TOOL_REGISTRY) == 92
 
     expected_counts = {
         "readonly": 48,
@@ -96,8 +96,8 @@ def test_v290_mcp_profile_matrix_and_core_20_unchanged(tmp_path: Path) -> None:
         "inbox_only": 2,
         "cloud_worker": 14,
         "core": 20,
-        "cos": 89,
-        "full": 91,
+        "cos": 90,
+        "full": 92,
     }
     for prof, exp_n in expected_counts.items():
         srv = cns_mcp.CnsMcpServer(repo, profile=prof)
@@ -279,7 +279,7 @@ def test_v290_dashboard_worktrees_races_endpoint_and_viewer_cache(tmp_path: Path
 
 
 def test_v290_version_manifests_and_handbook_50_parity() -> None:
-    assert CNS_VERSION == "2.16.0"
+    assert CNS_VERSION == "2.16.1"
 
     json_manifests = [
         "server.json",
@@ -515,5 +515,5 @@ def test_pr_proof_merge_audit_scrubs_private_paths_and_no_duplicate_prefix(tmp_p
     ak_txt = (ROOT / "framework" / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     assert "all `56` operational handbooks" in ak_txt
     assert "`readonly` (`48` tools)" in ak_txt
-    assert "`full` (`91` tools)" in ak_txt
+    assert "`full` (`92` tools)" in ak_txt
 

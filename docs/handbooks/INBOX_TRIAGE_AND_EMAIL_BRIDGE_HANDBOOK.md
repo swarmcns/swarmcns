@@ -262,8 +262,8 @@ Active agent streams learn about new Inbox drops promptly at `$0` LLM token cost
 | `primitives` | `7` | Ultra-lean coding surface (`cns_overview`, `cns_ready`, `cns_card_read`, `cns_recall_related`, `cns_board_post`, `cns_claim`, `cns_release`) |
 | `cloud_worker` | `14` | Scoped remote cloud agents (`10` read incl. `cns_cloud_brief` + `4` gitignored coordination writes; `local_private` denied) |
 | `core` *(default)* | `20` | Compact high-signal coding/swarm surface (`8` read + `2` intake + `8` CoS write + `2` claim/release) |
-| `cos` | `89` | Chief of Staff triage, intake, carding, board steering, verification |
-| `full` | `91` | Full local operator surface (`HUMAN_ONLY_ESCAPE_TOOLS` denied across all 8 profiles) |
+| `cos` | `90` | Chief of Staff triage, intake, single & batch carding, board steering, verification |
+| `full` | `92` | Full local operator surface (`HUMAN_ONLY_ESCAPE_TOOLS` denied across all 8 profiles) |
 
 **`$0` Reflex Triage:** When new drops arrive, SwarmCNS's `$0` Reactive Reflex Tree defaults strictly to **suggest-only** (`suggested_stream:` tag + `ready --score` + `cns recall` deduplication hint). Optional `auto_route_allowlisted_intel: true` routing is restricted exclusively to sender-allowlisted, non-code `auto_dispatch: false` ledger streams (`Competitors` / `Watchlist`).
 

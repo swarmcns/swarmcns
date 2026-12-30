@@ -3,7 +3,7 @@
   "name": "ai.swarmcns/swarmcns",
   "title": "SwarmCNS",
   "description": "The agentic nervous system: Git-native coordination layer and MCP server for AI agents and swarms.",
-  "version": "2.16.0",
+  "version": "2.16.1",
   "websiteUrl": "https://swarmcns.ai",
   "repository": {
     "url": "https://github.com/swarmcns/swarmcns",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "swarmcns",
-      "version": "2.16.0",
+      "version": "2.16.1",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -30,7 +30,7 @@
         {
           "type": "named",
           "name": "--profile",
-          "description": "Least-privilege MCP profile: core (20 tools, cns-mcp default), primitives (7 low-ceremony C0 tools), cloud_worker (14 scoped tools), readonly (48 tools), owner_readonly (48 tools), inbox_only (2 intake tools), cos (89 tools), or full (91 tools).",
+          "description": "Least-privilege MCP profile: core (20 tools, cns-mcp default), primitives (7 low-ceremony C0 tools), cloud_worker (14 scoped tools), readonly (48 tools), owner_readonly (48 tools), inbox_only (2 intake tools), cos (90 tools), or full (92 tools).",
           "default": "core",
           "choices": [
             "core",
@@ -78,11 +78,11 @@
             "description": "Blind intake drop & creator-scoped resolve profile (cns_intake_add, cns_intake_resolve; zero read or execution access)."
           },
           "cos": {
-            "tools": 89,
-            "description": "Chief of Staff triage, frontier status, cloud brief, preflight coherence, next-batch audit, source_id freshness resolution, intake, carding, board steering, follow-on ledger triage, ambient conflict arbitration, governed OpenAPI calls, rewind, worktree GC, opt-in self-housekeeping, kill-switch, mandates, decisions, and verification."
+            "tools": 90,
+            "description": "Chief of Staff triage, frontier status, cloud brief, preflight coherence, next-batch audit, source_id freshness resolution, intake, carding, batch card creation, board steering, follow-on ledger triage, ambient conflict arbitration, governed OpenAPI calls, rewind, worktree GC, opt-in self-housekeeping, kill-switch, mandates, decisions, and verification."
           },
           "full": {
-            "tools": 91,
+            "tools": 92,
             "description": "Full local operator surface; human-only constitutional security escapes remain excluded."
           }
         }

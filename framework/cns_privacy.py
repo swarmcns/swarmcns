@@ -4256,6 +4256,9 @@ def check_priv06_references(
     ]
 
 
+_PRIV05_BOARD_MSG_ID_RE = re.compile(r"^MSG-\d{8}-\d{6}-[A-Fa-f0-9]{4,16}$")
+
+
 def _priv05_mapping_hits(mapping: dict[str, Any]) -> list[str]:
     """Return PRIV-05 markers (private-department policy / private_email PII) found in ``mapping``."""
     hits: list[str] = []
@@ -4266,7 +4269,12 @@ def _priv05_mapping_hits(mapping: dict[str, Any]) -> list[str]:
         hits.append("source_visibility: private_email")
     for pii_key in _PRIV05_PII_KEYS:
         val = mapping.get(pii_key)
-        if val is not None and str(val).strip():
+        if val is not None:
+            s_val = str(val).strip()
+            if not s_val:
+                continue
+            if pii_key == "reply_to" and _PRIV05_BOARD_MSG_ID_RE.match(s_val):
+                continue
             hits.append(f"{pii_key} PII")
     return hits
 
@@ -4387,7 +4395,12 @@ _PRIV05_LEXICAL_MARKERS: tuple[tuple[str, Any], ...] = (
     *(
         (
             f"{key} PII",
-            re.compile(rf"\b{re.escape(key)}\b[\"']?\s*:\s*[\"']?(?!null\b|~)[^\s\"',}}\]#]", re.IGNORECASE),
+            re.compile(
+                rf"\b{re.escape(key)}\b[\"']?\s*:\s*(?!(?:[\"']?(?:null\b|~)|\"MSG-\d{{8}}-\d{{6}}-[A-Fa-f0-9]{{4,16}}\"[ \t]*(?:[,}}\]\r\n#]|$)|'MSG-\d{{8}}-\d{{6}}-[A-Fa-f0-9]{{4,16}}'[ \t]*(?:[,}}\]\r\n#]|$)|MSG-\d{{8}}-\d{{6}}-[A-Fa-f0-9]{{4,16}}[ \t]*(?:[,}}\]\r\n#]|$)))[\"']?[^\s\"',}}\]#]"
+                if key == "reply_to"
+                else rf"\b{re.escape(key)}\b[\"']?\s*:\s*[\"']?(?!null\b|~)[^\s\"',}}\]#]",
+                re.IGNORECASE,
+            ),
         )
         for key in _PRIV05_PII_KEYS
     ),

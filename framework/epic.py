@@ -7725,6 +7725,20 @@ def _compute_top_priority_unlocked(
     return 1000
 
 
+def _assert_epic_not_read_only_split(epic: Epic) -> None:
+    """Fail closed if an epic has an active read-only or unreadable `.splitting_to.json` split journal."""
+    split_journal = epic.eos / ".splitting_to.json"
+    if split_journal.is_symlink() or split_journal.is_file():
+        if split_journal.is_symlink():
+            raise CnsError(f"Refusing to create card in {epic.name}: symlinked .splitting_to.json split journal")
+        try:
+            _sj_doc = json.loads(split_journal.read_text(encoding="utf-8"))
+        except Exception as _sj_exc:  # noqa: BLE001
+            raise CnsError(f"Refusing to create card in {epic.name}: unreadable .splitting_to.json ({_sj_exc})") from _sj_exc
+        if isinstance(_sj_doc, dict) and bool(_sj_doc.get("read_only", False)):
+            raise CnsError(f"Refusing to create card in {epic.name}: epic is read-only during active split (.splitting_to.json)")
+
+
 def new_card(epic: Epic, card_id: str, title: str, stage: str, stream: str | None = None, lane: str | None = None,
              gate: str | None = None, owner: str | None = None, depends_on: list[str] | None = None,
              decisions: list[str] | None = None, spec: list[str] | None = None, evidence: list[str] | None = None,
@@ -7764,16 +7778,7 @@ def new_card(epic: Epic, card_id: str, title: str, stage: str, stream: str | Non
         return ep_obj.root
 
     repo_root = _resolve_card_repo_root(epic)
-    split_journal = epic.eos / ".splitting_to.json"
-    if split_journal.is_symlink() or split_journal.is_file():
-        if split_journal.is_symlink():
-            raise CnsError(f"Refusing to create card in {epic.name}: symlinked .splitting_to.json split journal")
-        try:
-            _sj_doc = json.loads(split_journal.read_text(encoding="utf-8"))
-        except Exception as _sj_exc:  # noqa: BLE001
-            raise CnsError(f"Refusing to create card in {epic.name}: unreadable .splitting_to.json ({_sj_exc})") from _sj_exc
-        if isinstance(_sj_doc, dict) and bool(_sj_doc.get("read_only", False)):
-            raise CnsError(f"Refusing to create card in {epic.name}: epic is read-only during active split (.splitting_to.json)")
+    _assert_epic_not_read_only_split(epic)
     eff_cfg = _effective_repo_config(repo_root)
     if created_by is not None and str(created_by).strip():
         resolved_created_by = str(created_by).strip()

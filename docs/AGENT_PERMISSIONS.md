@@ -228,7 +228,7 @@ Run SwarmCNS's read-only board and queue commands via the Global Trusted CLI aga
 
 #### (b) Built-In SwarmCNS MCP Server (`stdio` or Loopback Streamable-HTTP)
 
-Start SwarmCNS's zero-dependency MCP server locally on your machine with `--profile owner_readonly` or `--profile readonly` (`48` read-only tools, zero writes) while keeping mutations and card claims approval-gated — or use the compact **`core`** profile (`20` tools, the default for `cns-mcp` / `cns mcp serve` when `--profile` is omitted) alongside `primitives` (`7` low-ceremony `C0` frontier-lead tools), `cloud_worker` (`14` scoped remote-worker tools), `inbox_only` (`2`), `cos` (`89`), and `full` (`91`). For cloud assistants such as Grok Bot or Mode B remote cloud agents that connect over HTTPS, run the built-in loopback Streamable-HTTP transport behind a zero-open-port tunnel (for example, Cloudflare Tunnel) rather than exposing a port publicly:
+Start SwarmCNS's zero-dependency MCP server locally on your machine with `--profile owner_readonly` or `--profile readonly` (`48` read-only tools, zero writes) while keeping mutations and card claims approval-gated — or use the compact **`core`** profile (`20` tools, the default for `cns-mcp` / `cns mcp serve` when `--profile` is omitted) alongside `primitives` (`7` low-ceremony `C0` frontier-lead tools), `cloud_worker` (`14` scoped remote-worker tools), `inbox_only` (`2`), `cos` (`90`), and `full` (`92`). For cloud assistants such as Grok Bot or Mode B remote cloud agents that connect over HTTPS, run the built-in loopback Streamable-HTTP transport behind a zero-open-port tunnel (for example, Cloudflare Tunnel) rather than exposing a port publicly:
 
 ```sh
 # Start the local read-only MCP stdio server on your workstation (48 read-only tools)

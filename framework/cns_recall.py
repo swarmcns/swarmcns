@@ -5614,8 +5614,10 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
     """Compute a fast stat-only SHA-256 signature of all SwarmCNS corpus/policy files without reading contents."""
     root = _resolve_repo_root(repo_root)
     real_root = Path(os.path.realpath(str(root)))
+    real_root_str = str(real_root)
     entries: list[str] = []
     seen_paths: set[str] = set()
+    seen_dirs: set[tuple[int, int]] = set()
     skip_dirs = {".git", ".hg", ".svn", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".venv", "venv", "dist", "build"}
     doc_suffixes = (".md", ".yaml", ".yml", ".json", ".jsonl")
 
@@ -5633,25 +5635,79 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
         entries.append(f"{rel}:{int(st.st_mtime_ns)}:{int(st.st_ctime_ns)}:{int(st.st_size)}")
 
     def _walk_dir(base: Path) -> None:
-        if base.is_symlink() or not base.is_dir():
+        try:
+            base_st = os.lstat(str(base))
+        except OSError:
             return
-        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-            dp = Path(dirpath)
-            dirnames[:] = sorted(
-                d for d in dirnames
-                if d not in skip_dirs and not (dp / d).is_symlink()
-            )
-            for fn in sorted(filenames):
-                if fn.lower().endswith(doc_suffixes):
-                    _record_file(dp / fn)
+        if stat.S_ISLNK(base_st.st_mode) or not stat.S_ISDIR(base_st.st_mode):
+            return
+        base_key = (int(base_st.st_dev), int(base_st.st_ino))
+        if base_key in seen_dirs:
+            return
+        try:
+            _assert_no_symlink_or_escape(base, boundary_root=root, label=base.name)
+            real_base = Path(os.path.realpath(str(base)))
+            if str(real_base) == real_root_str:
+                return
+            base_rel = real_base.relative_to(real_root).as_posix()
+        except (OSError, ValueError, RecallSecurityError):
+            return
+        seen_dirs.add(base_key)
+        stack: list[tuple[str, str]] = [(str(real_base), "" if base_rel == "." else base_rel)]
+        while stack:
+            cur_dir, cur_rel = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    for ent in it:
+                        name = ent.name
+                        try:
+                            st = ent.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        mode = st.st_mode
+                        if stat.S_ISLNK(mode):
+                            continue
+                        if stat.S_ISDIR(mode):
+                            if name in skip_dirs:
+                                continue
+                            dkey = (int(st.st_dev), int(st.st_ino))
+                            if dkey in seen_dirs:
+                                continue
+                            seen_dirs.add(dkey)
+                            sub_rel = f"{cur_rel}/{name}" if cur_rel else name
+                            stack.append((ent.path, sub_rel))
+                        elif stat.S_ISREG(mode) and name.lower().endswith(doc_suffixes):
+                            rel = f"{cur_rel}/{name}" if cur_rel else name
+                            if rel not in seen_paths:
+                                seen_paths.add(rel)
+                                entries.append(
+                                    f"{rel}:{int(st.st_mtime_ns)}:{int(st.st_ctime_ns)}:{int(st.st_size)}"
+                                )
+            except OSError:
+                continue
 
     for fn in (*_CORPUS_CONFIG_RELS, *_CORPUS_WELL_KNOWN_FILES):
         _record_file(root / fn)
+
+    root_epic_dirs: list[Path] = []
     try:
         with os.scandir(root) as it:
             for de in it:
-                if de.name.lower().endswith(".md") and not de.is_symlink() and de.is_file(follow_symlinks=False):
-                    _record_file(Path(de.path))
+                name = de.name
+                try:
+                    st = de.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if stat.S_ISREG(st.st_mode) and name.lower().endswith(".md"):
+                    if name not in seen_paths:
+                        seen_paths.add(name)
+                        entries.append(
+                            f"{name}:{int(st.st_mtime_ns)}:{int(st.st_ctime_ns)}:{int(st.st_size)}"
+                        )
+                elif stat.S_ISDIR(st.st_mode) and cns_board._EPIC_DIR_NUM_RE.match(name):
+                    root_epic_dirs.append(Path(de.path))
     except OSError:
         pass
 
@@ -5670,6 +5726,7 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
             entries.append(f"{local_dir.name}:notdir")
             continue
         seen_local_dirs.add(local_dir)
+        seen_dirs.add((int(ld_st.st_dev), int(ld_st.st_ino)))
         try:
             with os.scandir(local_dir) as it:
                 for de in it:
@@ -5705,21 +5762,77 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
             pass
 
     _walk_dir(root / "specs")
-    for ep in _discover_all_epics(root):
+    _walk_dir(root / "internal" / "specs")
+    _walk_dir(root / "epics")
+    _walk_dir(root / "streams")
+    try:
+        root_res_sig = root.resolve()
+        for sr in cns_board._active_card_search_roots(root):
+            try:
+                sr_res = sr.resolve()
+            except OSError:
+                continue
+            if sr_res == root_res_sig:
+                # Fallback when specs/ is absent: scan non-skipped subtrees that contain _cns/_eos epics.
+                stack_fb: list[tuple[Path, int]] = [(root, 0)]
+                seen_fb: set[tuple[int, int]] = set()
+                while stack_fb:
+                    cur_fb, dep_fb = stack_fb.pop()
+                    if dep_fb > 5:
+                        continue
+                    try:
+                        st_fb = os.lstat(str(cur_fb))
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(st_fb.st_mode) or not stat.S_ISDIR(st_fb.st_mode):
+                        continue
+                    fk = (int(st_fb.st_dev), int(st_fb.st_ino))
+                    if fk in seen_fb:
+                        continue
+                    seen_fb.add(fk)
+                    if dep_fb > 0 and (
+                        (cur_fb / "_cns").is_dir() or (cur_fb / "_eos").is_dir()
+                    ):
+                        _walk_dir(cur_fb)
+                        continue
+                    try:
+                        with os.scandir(cur_fb) as it_fb:
+                            for de_fb in it_fb:
+                                if de_fb.name in skip_dirs or de_fb.name in ("specs", "epics", "streams", "examples", ".cns-local", ".eos-local", ".cns-board", ".eos-board"):
+                                    continue
+                                if de_fb.is_dir(follow_symlinks=False) and not de_fb.is_symlink():
+                                    stack_fb.append((Path(de_fb.path), dep_fb + 1))
+                    except OSError:
+                        continue
+            elif sr_res.is_dir():
+                _walk_dir(sr_res)
+    except Exception:  # noqa: BLE001
+        pass
+    for meta_name in ("_cns", "_eos"):
+        meta_dir = root / meta_name
         try:
-            ep_real = Path(os.path.realpath(str(ep.root)))
+            if (meta_dir / "work").is_dir() and not meta_dir.is_symlink():
+                _walk_dir(meta_dir)
         except OSError:
-            ep_real = ep.root
-        if ep_real == real_root:
-            _walk_dir(ep.eos)
-            _walk_dir(ep.root / "specs")
-        else:
-            _walk_dir(ep.root)
+            continue
+    for ep_dir in root_epic_dirs:
+        _walk_dir(ep_dir)
+    try:
+        pol = cns_privacy.load_privacy_policy(root)
+        priv_root_rel = str(pol.get("private_storage_root") or cns_privacy.DEFAULT_PRIVATE_STORAGE_ROOT).strip()
+    except Exception:  # noqa: BLE001
+        priv_root_rel = cns_privacy.DEFAULT_PRIVATE_STORAGE_ROOT
+    for extra_rel in (priv_root_rel, "internal/private", "internal/founder-private"):
+        norm_extra = extra_rel.replace("\\", "/").strip("/")
+        if not norm_extra or norm_extra == "." or extra_rel.startswith("/") or ".." in norm_extra.split("/"):
+            continue
+        _walk_dir(root / norm_extra)
     try:
         bound_epics_fp = epic_mod._discover_bound_mount_epics(root)
         if bound_epics_fp:
             fp_reg = cns_storage.StoreRegistry.for_repo(root)
             for bound_ep_dir, bound_mid in bound_epics_fp:
+                _walk_dir(bound_ep_dir)
                 if not fp_reg.has_mount(bound_mid):
                     continue
                 m_reg_fp = fp_reg.get_mount(bound_mid)
@@ -5741,9 +5854,15 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
         for st_def in cns_privacy._load_all_configured_streams(root):
             for rel_s in cns_privacy._stream_paths(st_def, root):
                 cand = root / rel_s
-                if cand.is_dir() and not cand.is_symlink():
+                try:
+                    st_c = os.lstat(str(cand))
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st_c.st_mode):
+                    continue
+                if stat.S_ISDIR(st_c.st_mode):
                     _walk_dir(cand)
-                elif cand.is_file() and not cand.is_symlink():
+                elif stat.S_ISREG(st_c.st_mode):
                     _record_file(cand)
     except Exception:
         pass
@@ -6020,14 +6139,20 @@ def build_or_refresh_recall_index(
     """Incrementally build or refresh ``.eos-local/recall_index.sqlite`` from live EOS repo artifacts."""
     root = _resolve_repo_root(repo_root)
     stat_sig = _compute_corpus_stat_signature(root)
-    # Load live privacy & scope guards strictly OUTSIDE recall_index_lock (zero nested locks).
     bf_sidecar_map: dict[str, str] = {}
     bf_sidecar_ok = False
     bf_repo_scope_floor: str | None = None
     bf_has_non_default_mounts = False
     bf_guards_ok = False
     bf_live_priv_checker: Callable[..., bool] | None = None
-    if backfill_hebbian:
+    bf_guards_loaded = False
+
+    def _load_backfill_guards() -> None:
+        nonlocal bf_sidecar_map, bf_sidecar_ok, bf_repo_scope_floor
+        nonlocal bf_has_non_default_mounts, bf_guards_ok, bf_live_priv_checker, bf_guards_loaded
+        if bf_guards_loaded or not backfill_hebbian:
+            return
+        bf_guards_loaded = True
         try:
             bf_sidecar_map, bf_sidecar_ok, bf_reg_in, bf_mounts_ok, _ = (
                 _load_live_card_index_scope_guards(root)
@@ -6046,7 +6171,51 @@ def build_or_refresh_recall_index(
         except Exception:  # noqa: BLE001 — fail closed on backfill guard errors
             bf_guards_ok = False
 
+    def _warm_hit_stats(conn: sqlite3.Connection) -> dict[str, Any]:
+        total_docs = int(conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0])
+        public_docs = int(conn.execute("SELECT COUNT(*) FROM fts_public").fetchone()[0])
+        private_docs = int(conn.execute("SELECT COUNT(*) FROM fts_private").fetchone()[0])
+        public_chunks = int(conn.execute("SELECT COUNT(*) FROM doc_chunks").fetchone()[0])
+        private_chunks = int(conn.execute("SELECT COUNT(*) FROM doc_chunks_private").fetchone()[0])
+        edge_count = int(conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0])
+        return {
+            "db_path": str(recall_index_path(root)),
+            "schema_version": SCHEMA_VERSION,
+            "indexed": 0,
+            "updated": 0,
+            "removed": 0,
+            "total_docs": total_docs,
+            "public_docs": public_docs,
+            "private_docs": private_docs,
+            "chunk_count": public_chunks + private_chunks,
+            "public_chunks": public_chunks,
+            "private_chunks": private_chunks,
+            "edge_count": edge_count,
+        }
+
+    def _meta_is_fresh(conn: sqlite3.Connection, meta_rows: dict[str, str]) -> bool:
+        return (
+            meta_rows.get("schema_version") == str(SCHEMA_VERSION)
+            and meta_rows.get("corpus_stat_sig") == stat_sig
+            and meta_rows.get("contextual_chunk_headers_v") == CONTEXTUAL_CHUNK_HEADER_VERSION
+            and meta_rows.get("review_status_v") == REVIEW_STATUS_SCHEMA_MARKER
+            and meta_rows.get("provenance_tier_v") == PROVENANCE_TIER_SCHEMA_MARKER
+            and _docs_has_review_columns(conn)
+            and _docs_has_provenance_columns(conn)
+            and _docs_has_scope_column(conn)
+        )
+
+    def _chmod_recall_sidecars() -> None:
+        for sc in (
+            recall_index_path(root),
+            recall_local_dir(root) / "recall_index.sqlite-wal",
+            recall_local_dir(root) / "recall_index.sqlite-shm",
+            recall_local_dir(root) / "recall_index.sqlite-journal",
+        ):
+            _chmod_0600_safe(sc)
+
     if not force:
+        need_backfill = False
         with recall_index_lock(root):
             conn = _open_recall_db(root, create=False)
             if conn is not None:
@@ -6057,16 +6226,7 @@ def build_or_refresh_recall_index(
                             "SELECT key, value FROM recall_meta WHERE key IN ('schema_version', 'corpus_stat_sig', 'contextual_chunk_headers_v', 'review_status_v', 'provenance_tier_v', 'hebbian_backfill_v')"
                         ).fetchall()
                     }
-                    if (
-                        meta_rows.get("schema_version") == str(SCHEMA_VERSION)
-                        and meta_rows.get("corpus_stat_sig") == stat_sig
-                        and meta_rows.get("contextual_chunk_headers_v") == CONTEXTUAL_CHUNK_HEADER_VERSION
-                        and meta_rows.get("review_status_v") == REVIEW_STATUS_SCHEMA_MARKER
-                        and meta_rows.get("provenance_tier_v") == PROVENANCE_TIER_SCHEMA_MARKER
-                        and _docs_has_review_columns(conn)
-                        and _docs_has_provenance_columns(conn)
-                        and _docs_has_scope_column(conn)
-                    ):
+                    if _meta_is_fresh(conn, meta_rows):
                         if _is_sqlite_writable(conn):
                             try:
                                 if _ensure_hebbian_source_columns(conn):
@@ -6078,79 +6238,82 @@ def build_or_refresh_recall_index(
                                     pass
                         if (
                             backfill_hebbian
-                            and bf_guards_ok
-                            and bf_live_priv_checker is not None
                             and meta_rows.get("hebbian_backfill_v") != HEBBIAN_BACKFILL_MARKER
                             and _is_sqlite_writable(conn)
                         ):
-                            try:
-                                bf_db_scopes = (
-                                    _collect_distinct_table_scopes(conn, "docs")
-                                    if "docs" in _get_existing_tables(conn)
-                                    else set()
-                                )
-                                bf_requires_shards = (
-                                    bf_has_non_default_mounts
-                                    or bool(bf_repo_scope_floor)
-                                    or _scopes_require_shard_isolation(
-                                        bf_db_scopes, cns_storage.ViewerContext.local_cli()
-                                    )
-                                )
-                                if not bf_requires_shards:
-                                    bf_res = _seed_historical_verified_citations_in_conn(
-                                        conn,
-                                        is_doc_live_private=bf_live_priv_checker,
-                                        live_sidecar_map=bf_sidecar_map,
-                                        repo_scope_floor=bf_repo_scope_floor,
-                                        eff_lattice=cns_storage.DEFAULT_SCOPE_LATTICE,
-                                        eff_viewer=None,
-                                        eff_exclude_private=False,
-                                    )
-                                    if bf_res.get("completed"):
-                                        conn.execute(
-                                            "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
-                                            ("hebbian_backfill_v", HEBBIAN_BACKFILL_MARKER),
-                                        )
-                                        conn.commit()
-                            except sqlite3.OperationalError:
-                                try:
-                                    conn.rollback()
-                                except sqlite3.Error:
-                                    pass
-                        total_docs = int(conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0])
-                        public_docs = int(conn.execute("SELECT COUNT(*) FROM fts_public").fetchone()[0])
-                        private_docs = int(conn.execute("SELECT COUNT(*) FROM fts_private").fetchone()[0])
-                        public_chunks = int(conn.execute("SELECT COUNT(*) FROM doc_chunks").fetchone()[0])
-                        private_chunks = int(conn.execute("SELECT COUNT(*) FROM doc_chunks_private").fetchone()[0])
-                        edge_count = int(conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0])
-                        return {
-                            "db_path": str(recall_index_path(root)),
-                            "schema_version": SCHEMA_VERSION,
-                            "indexed": 0,
-                            "updated": 0,
-                            "removed": 0,
-                            "total_docs": total_docs,
-                            "public_docs": public_docs,
-                            "private_docs": private_docs,
-                            "chunk_count": public_chunks + private_chunks,
-                            "public_chunks": public_chunks,
-                            "private_chunks": private_chunks,
-                            "edge_count": edge_count,
-                        }
-                except sqlite3.OperationalError:
-                    # DB may contain only card_index tables prior to recall schema creation.
+                            need_backfill = True
+                        else:
+                            return _warm_hit_stats(conn)
+                except sqlite3.Error:
+                    # DB may contain only card_index tables or be corrupted prior to recall schema rebuild.
                     pass
                 finally:
                     conn.close()
-                    for sc in (
-                        recall_index_path(root),
-                        recall_local_dir(root) / "recall_index.sqlite-wal",
-                        recall_local_dir(root) / "recall_index.sqlite-shm",
-                        recall_local_dir(root) / "recall_index.sqlite-journal",
-                    ):
-                        _chmod_0600_safe(sc)
+                    _chmod_recall_sidecars()
 
-    # Read all cards/decisions/specs/watchlists/ledgers OUTSIDE recall_index_lock
+        if need_backfill:
+            # Load live privacy & scope guards strictly OUTSIDE recall_index_lock (zero nested locks).
+            _load_backfill_guards()
+            with recall_index_lock(root):
+                conn = _open_recall_db(root, create=False)
+                if conn is not None:
+                    try:
+                        meta_rows = {
+                            str(r[0]): str(r[1])
+                            for r in conn.execute(
+                                "SELECT key, value FROM recall_meta WHERE key IN ('schema_version', 'corpus_stat_sig', 'contextual_chunk_headers_v', 'review_status_v', 'provenance_tier_v', 'hebbian_backfill_v')"
+                            ).fetchall()
+                        }
+                        if _meta_is_fresh(conn, meta_rows):
+                            if (
+                                bf_guards_ok
+                                and bf_live_priv_checker is not None
+                                and meta_rows.get("hebbian_backfill_v") != HEBBIAN_BACKFILL_MARKER
+                                and _is_sqlite_writable(conn)
+                            ):
+                                try:
+                                    bf_db_scopes = (
+                                        _collect_distinct_table_scopes(conn, "docs")
+                                        if "docs" in _get_existing_tables(conn)
+                                        else set()
+                                    )
+                                    bf_requires_shards = (
+                                        bf_has_non_default_mounts
+                                        or bool(bf_repo_scope_floor)
+                                        or _scopes_require_shard_isolation(
+                                            bf_db_scopes, cns_storage.ViewerContext.local_cli()
+                                        )
+                                    )
+                                    if not bf_requires_shards:
+                                        bf_res = _seed_historical_verified_citations_in_conn(
+                                            conn,
+                                            is_doc_live_private=bf_live_priv_checker,
+                                            live_sidecar_map=bf_sidecar_map,
+                                            repo_scope_floor=bf_repo_scope_floor,
+                                            eff_lattice=cns_storage.DEFAULT_SCOPE_LATTICE,
+                                            eff_viewer=None,
+                                            eff_exclude_private=False,
+                                        )
+                                        if bf_res.get("completed"):
+                                            conn.execute(
+                                                "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
+                                                ("hebbian_backfill_v", HEBBIAN_BACKFILL_MARKER),
+                                            )
+                                            conn.commit()
+                                except sqlite3.Error:
+                                    try:
+                                        conn.rollback()
+                                    except sqlite3.Error:
+                                        pass
+                            return _warm_hit_stats(conn)
+                    except sqlite3.Error:
+                        pass
+                    finally:
+                        conn.close()
+                        _chmod_recall_sidecars()
+
+    # Load live privacy & scope guards and read corpus strictly OUTSIDE recall_index_lock
+    _load_backfill_guards()
     docs_list, edge_list = _collect_repo_corpus(root)
 
     indexed = 0
@@ -11394,9 +11557,12 @@ def confirm_hebbian_followup(
         )
         auto_confirm_provider: Any = None
         auto_doc_scopes: dict[str, str] = {}
+        monolithic_no_live_exposures = False
         with recall_index_lock(root):
             p_conn = _open_recall_db(root, create=False, init_schema=False)
-            if p_conn is not None:
+            if p_conn is None:
+                monolithic_no_live_exposures = True
+            else:
                 try:
                     db_doc_scopes = _collect_distinct_table_scopes(p_conn, "docs")
                     if (
@@ -11428,8 +11594,45 @@ def confirm_hebbian_followup(
                                 sc_params_c,
                             ).fetchall():
                                 auto_doc_scopes[str(drow[0])] = str(drow[1])
+                    else:
+                        # Fast empty-exposure pre-check on monolithic path before calling
+                        # _build_live_privacy_checker(root) strictly outside the lock.
+                        p_existing_tables = _get_existing_tables(p_conn)
+                        if caller_is_private:
+                            p_exp_tables: tuple[str, ...] = ("recall_recent_exposures_private",)
+                        elif exclude_private:
+                            p_exp_tables = ("recall_recent_exposures_public",)
+                        else:
+                            p_exp_tables = (
+                                "recall_recent_exposures_public",
+                                "recall_recent_exposures_private",
+                            )
+                        p_present = [t for t in p_exp_tables if t in p_existing_tables]
+                        if not p_present:
+                            monolithic_no_live_exposures = True
+                        else:
+                            min_exp_epoch = (eff_now - eff_ttl) if eff_ttl > 0.0 else eff_now
+                            max_exp_epoch = eff_now + 5.0
+                            has_live = False
+                            for p_tbl in p_present:
+                                if (
+                                    p_conn.execute(
+                                        f"SELECT 1 FROM {p_tbl} WHERE exposed_epoch >= ? AND exposed_epoch <= ? LIMIT 1",
+                                        (min_exp_epoch, max_exp_epoch),
+                                    ).fetchone()
+                                    is not None
+                                ):
+                                    has_live = True
+                                    break
+                            if not has_live:
+                                monolithic_no_live_exposures = True
+                except sqlite3.Error:
+                    # Fall through to full monolithic confirmation handler on SQLite errors.
+                    monolithic_no_live_exposures = False
                 finally:
                     p_conn.close()
+        if auto_confirm_provider is None and monolithic_no_live_exposures:
+            return empty_res
         if auto_confirm_provider is not None:
             try:
                 merged_inv = dict(auto_doc_scopes)

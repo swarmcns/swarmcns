@@ -467,7 +467,7 @@ def test_mcp_frontier_status_profile_matrix_and_core_20_unchanged(tmp_path: Path
     assert "cns_frontier_status" not in cns_mcp.CLOUD_WORKER_PROFILE_TOOLS
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
     assert len(cns_mcp.CLOUD_WORKER_PROFILE_TOOLS) == 14
-    assert len(cns_mcp.TOOL_REGISTRY) == 91
+    assert len(cns_mcp.TOOL_REGISTRY) == 92
 
     expected_counts = {
         "readonly": 48,
@@ -475,8 +475,8 @@ def test_mcp_frontier_status_profile_matrix_and_core_20_unchanged(tmp_path: Path
         "inbox_only": 2,
         "cloud_worker": 14,
         "core": 20,
-        "cos": 89,
-        "full": 91,
+        "cos": 90,
+        "full": 92,
     }
     for prof, exp_n in expected_counts.items():
         srv = cns_mcp.CnsMcpServer(repo, profile=prof)

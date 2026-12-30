@@ -1,0 +1,25 @@
+EOS Verification Receipt (v2.16.1)
+Card: S1-03
+Epic: EPIC_072_MCP
+Agent: coordinator
+Git HEAD: 27c4e8e991e83f948bff64e673aca8d4f07bf63f
+Owned Files SHA-256: sha256:14e72061a344e6c6afe37d9401a0f4462ba0deb4756907045732828b2a5d7333
+Writer Tool: antigravity
+Command: /usr/bin/python3 -m pytest -q tests/test_v2161_mcp_perf_and_batch.py -k test_cns_new_cards_batch_atomic_single_lock_render_and_security
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-29T23:30:26Z
+Finished (UTC): 2026-12-29T23:30:27Z
+Duration (s): 1.794
+Receipt Schema: v2
+Claim Epoch: 1
+Command Argv JSON: ["/usr/bin/python3", "-m", "pytest", "-q", "tests/test_v2161_mcp_perf_and_batch.py", "-k", "test_cns_new_cards_batch_atomic_single_lock_render_and_security"]
+Parsed Test Summary: 1 passed, 8 deselected
+Holdout Gate: NONE
+
+--- STDOUT ---
+.                                                                        [100%]
+1 passed, 8 deselected in 1.50s
+
+--- STDERR ---
+

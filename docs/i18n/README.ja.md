@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: ee4468d0d428d02e74c834ad05b752c0383becd7e13465644d7eb814a3922795 -->
+<!-- cns-i18n-source-sha256: c6ce6937810f9632c5008024d297af7f86e9706c586ada6693d2e4a07f8ed67b -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -206,15 +206,16 @@ cns ui
 | 機能 | SwarmCNS が提供するもの | 詳細 |
 | :--- | :--- | :--- |
 | **形式検証とストレステスト** | **116 個の Lean 4 証明モジュール**（`1,001` 公開 / `1,205` 全定理、`0 sorry`、`0 axiom`、100% ライブエクスポート）、**23 個の TLA+ 並行性モデル**（`IndInv` を含む `51` TLC 構成）、`<1s` 静的安全性ラチェット、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` エージェント + 適応カオス）、ライブ 3 コンテナ Git 2.47.3 `reftable` Docker E2E。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **ネイティブ MCP・ACP・A2A サーバー** | **`8` つの最小権限プロファイルで `91` ツール**（軽量 `20` ツール既定、`7` ツールの `primitives` リードプロファイル、`14` ツール・クラウドワーカープロファイル）を公開するゼロ依存 `stdio`・ローカル HTTP MCP サーバー、1 コマンド `cns mcp setup`、`16` の IDE/クライアントプリセット、**`9` つのゼロ依存フレームワークアダプター**、ネイティブ `cns acp serve`、およびループバック **`cns a2a serve`** JSON-RPC 2.0 ブリッジ。 | [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A & 汎用相互運用ハンドブック](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
+| **ネイティブ MCP・ACP・A2A サーバー** | **`8` つの最小権限プロファイルで `92` ツール**（軽量 `20` ツール既定、`7` ツールの `primitives` リードプロファイル、`14` ツール・クラウドワーカープロファイル）をビューア分離キャッシュ（ウォーム読み取り/検索 `<50ms`）および上限付きバッチカード作成（`cns_new_cards_batch`）付きで公開するゼロ依存 `stdio`・ローカル HTTP MCP サーバー、1 コマンド `cns mcp setup`、`16` の IDE/クライアントプリセット、**`9` つのゼロ依存フレームワークアダプター**、ネイティブ `cns acp serve`、およびループバック **`cns a2a serve`** JSON-RPC 2.0 ブリッジ。 | [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A & 汎用相互運用ハンドブック](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
 | **公式 IDE プラグインと安全アップグレード** | **10 の IDE エコシステム**に競合なしで導入でき、ネイティブ `/cns*` スラッシュコマンド、オンデマンドスキル（常時コンテキスト肥大 `0`）、`cns ship-check` による肥大化検査、`<5s` の非破壊 `--upgrade` を備えます。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE プラグインハンドブック](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **ローカル GraphRAG リコールと高速検索** | 公開・非公開ワークスペース間の厳格なプライバシー分割を備えた、ローカル `0o600` SQLite FTS5 + 2 ホップグラフリコール（`cns recall`）と即時カード検索（`cns find`）。 | [ナレッジファクトリハンドブック](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
 | **合成可能モジュール・ブループリント・ストレージ** | ゼロ依存コア（`PyYAML` + Python 標準ライブラリ）、プラガブルな Git/SQLite/プラグインストレージ、暗号化 S3/R2 レプリカ同期（`cns replica`）、`8` つのオプトインドメインモジュール（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、再利用 YAML ブループリント、**56 冊の運用ハンドブック**。 | [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [56 ハンドブック](../../docs/handbooks/README.md) |
 
 ---
 
-## `v2.16.0` の新機能
+## `v2.16.1` の新機能
 
+- **HTTP MCP 100 倍以上の高速化、ビューア分離キャッシュ、上限付きバッチカード作成 (`v2.16.1`):** 常駐 HTTP MCP サーバー向けに、スレッドセーフかつビューア分離・stat/mtime キーのインメモリキャッシュ（シングルフライト重複排除・書き込み即時無効化付き）を追加し、`cns_search` を `parse_card()` 前に事前フィルタリング（フェイルクローズな `ViewerContext`/`PRIV-06` 分離を維持）、ウォームリコール/ヘッブ確認を高速化、上限付き `cns_new_cards_batch`（1 ロック/単一レンダーで `1..50` 枚作成、MCP 合計 `92` ツール）を追加し、ボードの `MSG-*` `reply_to` ID に対する `PRIV-05` 誤検知を修正しました ([`CHANGELOG.md#2161--2026-12-29`](../../CHANGELOG.md#2161--2026-12-29))。
 - **クロス CNS 転送・フェデレーテッドリンク（`cns+repo://`・`cns+enc://`）・`cns recall --federated` (`v2.16.0`):** `moved_from`/`inherited_from` 系譜を保持するリポジトリ間転送プリミティブ、4 トポロジー（平文↔平文・平文↔エンクレーブ・エンクレーブ↔平文・エンクレーブ↔エンクレーブ）での非オラクル `opaque_unavailable` 解決、境界をまたぐヘッブ記憶エッジ剪定を追加しました ([`CHANGELOG.md#2160--2026-12-29`](../../CHANGELOG.md#2160--2026-12-29))。
 - **`python3 -O` 下での Python テーブル↔Lean 4 モデル 100% パリティ (`v2.16.0`):** 全 **116/116** Lean 4 モジュール（`1,001` 公開 / `1,205` 全定理、`0 sorry`、`0 axiom`）を Python から直接ライブエクスポートし、裸の `assert` ゼロ・`python3 -O` 強制・`table_matches_model` AST ラチェット・新規 TLA+ モデル `CnsCrossRepoTransfer.tla`（`23` モデル / `51` TLC 構成）で保証します。
 - **本番 MCP サーバー信頼性の強化 (`v2.16.0`):** `deny_mcp_scope_clearance` の修復ヒントを正確化し、HTTP サーバーの `is_http` 保持および再起動時の拡張機能ロードキャッシュ汚染を解消しました。

@@ -79,6 +79,19 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.16.1 verification (HTTP MCP 100×+ Performance, Viewer-Isolated Caching, Bounded Batch Card Creation & `PRIV-05` Board Precision)
+
+Verified 2026-12-29 on macOS (`Python 3.9/3.10+`, `Lean 4`, `TLC`):
+
+- **Full Automated Test Suite (`547` files):** `6,239` passed across 8 sandboxed shards + `45/45` loopback HTTP/TCP and live 8-bot concurrent HTTP MCP tests passed (`tests/test_v2161_mcp_perf_and_batch.py`, 36 loopback HTTP tests) + `23/23` solo re-verification (`tests/test_dashboard_v232_ui.py`, `tests/test_v190_e2e_stranger.py`, `tests/test_v194_github_issues_and_fork_mode.py`, and `tests/test_advanced_test_lab.py` under `< 60s`), `0` failures.
+- **Live HTTP MCP Benchmarks (76 epics / 776 cards):** Warm `_tool_search (all)` `15,576 ms -> 30.6 ms min / 37.8 ms median` (~412–509× faster); warm `_tool_search (cards)` `15,576 ms -> 26.5 ms min / 28.7 ms median` (~542–587× faster); warm `_tool_overview` `~47,000 ms -> 61.4 ms min` (~765× faster); warm `_tool_card_read` `1,190 ms -> 18.3 ms min / 21.6 ms median` (~55–65× faster); `confirm_hebbian_followup()` empty-exposure fast path `~507 ms -> ~3.9 ms` (~125× faster); live 8-bot concurrent TCP HTTP MCP test (24 calls) passed in `7.19s` total with zero `ViewerContext`/`PRIV-06` leakage.
+- **Formal Verification & Static Ratchets:** `scripts/check_cns_invariants.py` (including new `check_v2161_mcp_perf_and_cache_ratchet()`, Storage SPI raw-IO ratchets, and 14-language `docs/i18n/` SHA-256 sync): **PASS**. `python3 -O scripts/export_cns_tables_to_lean.py --check`: **PASS (`116/116` live-exported modules)**. `lake --dir formal/lean build`: **PASS (`237` jobs, `116` modules, `1,001` public / `204` private / `1,205` total theorems, `0 sorry`, `0 axiom`)**. `scripts/run_tlc.py`: **51/51 configs PASS (`23` TLA+ models)**. Gate 3B `tests/test_stranger_cli_e2e.py` (`5/5`) + `framework/epic.py sim-lab --json` (`7/7` scenarios, weighted score `1.0`, `$0.00`): **PASS**. `check-rules --strict`, `check-privacy --strict`, `stale --strict`, `gc --shipped --dry-run --strict`, `doctor --no-global --strict` (`0` errors, `0` warnings), and `validate --strict` on `examples/EPIC_001_DEM` & `specs/EPIC_072_MCP`: **ALL PASS**.
+- **Cold Cross-Model `@verifier` Audit (`Gemini Carbon (Medium)`):** Cleared 3-round cold read-only audit (`VERDICT: PASS — 0 P0, 0 P1, 0 P2`) across all `v2.16.1` caching, pre-filtered search, `cns_new_cards_batch` binding/`action_policy`/atomicity, `cns_recall` fast paths, `PRIV-05` lexical precision, and `docs/i18n/` manifest sync surfaces.
+- **Gate 5B Live Upgrade & Real-Browser QA:** `scripts/install.py --destination <disposable_showcase_demo> --upgrade --force` exited `0` in `4.31s` (`< 10s`); upgraded CLI reported `SwarmCNS 2.16.1` and `find auth --json` clean; live writable `site serve` Dashboard (`http://127.0.0.1:18773/`) loaded in `503 ms` (`< 5,000 ms`, HTTP `200`), rendered `SwarmCNS v2.16.1` + What's New banner, ran flicker-free across `6,726 ms` Auto-Refresh (`>= 6,500 ms`), verified Overview / Kanban (`152` cards) / Graphs (`EPIC_016_OBS` DAG + minimap) / Board & Swarms with `0` uncaught JS console errors and `0` failed (`4xx`/`5xx`/aborted) HTTP requests (visually inspected screenshot).
+- **Untested limits:** Real-network GitHub Actions CI matrix, PyPI OIDC publish, Official MCP Registry publish, Discussion `#8` update, Atom feed broadcast (`updates.swarmcns.ai/feed.atom`), and `swarmcns/herdr-swarmcns` mirror sync execute during Gate 6.
+
+---
+
 ## v2.16.0 verification (Cross-CNS Transfer & Federated Links SPI, 100% Live-Exported Lean 4 Parity & MCP Extension Hardening)
 
 Verified 2026-12-29 on macOS (`Python 3.10+`, `Lean 4`, `TLC`):

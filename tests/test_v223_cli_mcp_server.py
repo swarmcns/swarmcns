@@ -579,8 +579,8 @@ def test_mcp_v223_tools_profiles_and_walls(tmp_path: Path, monkeypatch: pytest.M
         "inbox_only": 2,
         "cloud_worker": 14,
         "core": 20,
-        "cos": 89,
-        "full": 91,
+        "cos": 90,
+        "full": 92,
     }
     listed_names: dict[str, set[str]] = {}
     for prof, exp in expected_counts.items():

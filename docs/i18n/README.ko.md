@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: ee4468d0d428d02e74c834ad05b752c0383becd7e13465644d7eb814a3922795 -->
+<!-- cns-i18n-source-sha256: c6ce6937810f9632c5008024d297af7f86e9706c586ada6693d2e4a07f8ed67b -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -206,15 +206,16 @@ cns ui
 | 역량 | SwarmCNS가 제공하는 것 | 자세히 보기 |
 | :--- | :--- | :--- |
 | **정형 검증 및 스트레스 테스트** | **Lean 4 증명 모듈 116개**(`1,001` 공개 / `1,205` 전체 정리, `0 sorry`, `0 axiom`, 100% 실시간 내보내기), **TLA+ 동시성 모델 23개**(`IndInv` 포함 `51` TLC 구성), `<1s` 정적 안전 래칫, **`$0.00` `cns sim-scale`**(`100 → 1,000 → 10,000` 에이전트 + 적응형 카오스), 실시간 3-컨테이너 Git 2.47.3 `reftable` Docker E2E. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [정형 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **네이티브 MCP, ACP 및 A2A 서버** | **`8`개 최소 권한 프로필에 걸친 `91`개 도구**(컴팩트 `20`개 기본값, `7`개 `primitives` 리드 프로필, 제한된 `14`개 클라우드 워커 프로필)를 제공하는 제로 의존성 `stdio` 및 로컬 HTTP MCP 서버, 1-명령 `cns mcp setup`, `16`개 IDE/클라이언트 프리셋, **`9`개 제로 의존성 에이전트 프레임워크 어댑터**, 네이티브 `cns acp serve`, 그리고 루프백 **`cns a2a serve`** JSON-RPC 2.0 브리지. | [비서실장 MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 및 범용 상호운용 핸드북](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
+| **네이티브 MCP, ACP 및 A2A 서버** | **`8`개 최소 권한 프로필에 걸친 `92`개 도구**(컴팩트 `20`개 기본값, `7`개 `primitives` 리드 프로필, 제한된 `14`개 클라우드 워커 프로필)를 뷰어 격리 캐싱(웜 읽기/검색 `<50ms`) 및 유한 배치 카드 생성(`cns_new_cards_batch`)과 함께 제공하는 제로 의존성 `stdio` 및 로컬 HTTP MCP 서버, 1-명령 `cns mcp setup`, `16`개 IDE/클라이언트 프리셋, **`9`개 제로 의존성 에이전트 프레임워크 어댑터**, 네이티브 `cns acp serve`, 그리고 루프백 **`cns a2a serve`** JSON-RPC 2.0 브리지. | [비서실장 MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 및 범용 상호운용 핸드북](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
 | **공식 IDE 플러그인 및 안전 업그레이드** | **10개 IDE 생태계**에 충돌 없이 설치, 네이티브 `/cns*` 슬래시 명령어, 온디맨드 스킬(상시 컨텍스트 팽창 `0`), `cns ship-check` 비대화 린팅, `<5s` 비파괴 `--upgrade`. | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 플러그인 핸드북](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **로컬 GraphRAG 리콜 및 고속 검색** | 공개·비공개 워크스페이스 간 엄격한 프라이버시 파티셔닝을 갖춘 로컬 `0o600` SQLite FTS5 + 2-홉 그래프 리콜(`cns recall`) 및 즉시 카드 검색(`cns find`). | [지식 팩토리 핸드북](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [리콜 핸드북](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
 | **조합형 모듈, 블루프린트 및 스토리지 백엔드** | 제로 의존성 코어(`PyYAML` + Python 표준 라이브러리), 플러그형 Git/SQLite/플러그인 스토리지 백엔드, 암호화 S3/R2 레플리카 동기화(`cns replica`), `8`개 선택형 도메인 모듈(Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), 재사용 YAML 블루프린트 및 **56개 운영 핸드북**. | [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [56개 핸드북](../../docs/handbooks/README.md) |
 
 ---
 
-## `v2.16.0` 새로운 기능
+## `v2.16.1` 새로운 기능
 
+- **HTTP MCP 100배+ 성능 개선, 뷰어 격리 캐싱 및 배치 카드 생성 (`v2.16.1`):** 장기 실행 HTTP MCP 서버에 스레드 안전·뷰어 격리·stat/mtime 키 인메모리 캐시(싱글플라이트 중복 제거 및 쓰기 즉시 무효화)를 추가하고, `cns_search`가 `parse_card()` 전에 질의어로 사전 필터링하도록 개선(페일클로즈 `ViewerContext`/`PRIV-06` 격리 유지), 웜 리콜/헵 확인 경로 가속, 유한 배치 도구 `cns_new_cards_batch`(단일 락/렌더로 `1..50`개 카드 생성, 총 `92`개 MCP 도구) 추가, 보드 `MSG-*` `reply_to` ID에 대한 `PRIV-05` 오탐을 수정했습니다 ([`CHANGELOG.md#2161--2026-12-29`](../../CHANGELOG.md#2161--2026-12-29)).
 - **크로스 CNS 전송, 연합 링크(`cns+repo://` & `cns+enc://`) 및 `cns recall --federated` (`v2.16.0`):** `moved_from`/`inherited_from` 계보를 유지하는 저장소 간 전송 프리미티브, 4개 토폴로지(평문↔평문, 평문↔엔클레이브, 엔클레이브↔평문, 엔클레이브↔엔클레이브)에서의 비오라클 `opaque_unavailable` 해석, 경계 간 헵 기억 엣지 가지치기를 추가했습니다 ([`CHANGELOG.md#2160--2026-12-29`](../../CHANGELOG.md#2160--2026-12-29)).
 - **`python3 -O` 환경에서 Python 테이블→Lean 4 모델 100% 정합성 (`v2.16.0`):** 전체 **116/116** Lean 4 모듈(`1,001` 공개 / `1,205` 전체 정리, `0 sorry`, `0 axiom`)을 Python에서 직접 실시간 내보내기하며, 맨 `assert` 제로·`python3 -O` 검증·`table_matches_model` AST 래칫 및 신규 TLA+ 모델 `CnsCrossRepoTransfer.tla`(`23`개 모델 / `51`개 TLC 구성)로 보장합니다.
 - **프로덕션 MCP 서버 안정성 개선 (`v2.16.0`):** `deny_mcp_scope_clearance` 안내 문구를 정확화하고 HTTP 서버의 `is_http` 플래그 보존 및 재시작 시 확장 도구 캐시 오염 문제를 해결했습니다.

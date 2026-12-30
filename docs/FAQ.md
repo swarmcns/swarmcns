@@ -1388,7 +1388,7 @@ python3 cns/epic.py models set --preset local_first_3_tier --max-usd-per-day 2.5
 ### 93. How do reversible fast-delete Trash (`Undo`), MCP `2025-06-18` `openWorldHint`/`structuredContent`, and multi-MCP guardrails work?
 
 - **Reversible Fast-Delete & Agent-Trash Protection:** Deleting or trashing cards never triggers Skeptic QA; the Dashboard offers a 10-second **Undo** toast on Trash/Archive and quick `🗑` on unclaimed Inbox cards, while non-human agents are blocked from trashing `done`, verified, `BUG`, or audit cards (`CardArchiveTrashGateMatrix.lean`) and `cns purge` remains strictly human-only.
-- **MCP `2025-06-18` & Multi-MCP Guardrail:** SwarmCNS exposes `91` typed tools (`48` `readonly` / `48` `owner_readonly` / `2` `inbox_only` / `7` `primitives` / `14` `cloud_worker` / `20` `core` / `89` `cos` / `91` `full` — `48/48/2/7/14/20/89/91`) with complete `ToolAnnotations` (`openWorldHint: false` on `86` offline tools / `true` on `5` outbound tools) and `structuredContent` alongside `content[0].text`. Use `cns mcp setup --ide all --profile primitives --apply` to wire installed IDEs non-destructively. `cns doctor` (`DOC-19`) and `cns guard` run `check_mcp_sibling_configs()` to warn if a repo `.mcp.json` co-mounts root-write `filesystem`/`git` servers alongside `/freeze` or read-only personas.
+- **MCP `2025-06-18` & Multi-MCP Guardrail:** SwarmCNS exposes `92` typed tools (`48` `readonly` / `48` `owner_readonly` / `2` `inbox_only` / `7` `primitives` / `14` `cloud_worker` / `20` `core` / `90` `cos` / `92` `full` — `48/48/2/7/14/20/90/92`) with complete `ToolAnnotations` (`openWorldHint: false` on `87` offline tools / `true` on `5` outbound tools) and `structuredContent` alongside `content[0].text`. Use `cns mcp setup --ide all --profile primitives --apply` to wire installed IDEs non-destructively. `cns doctor` (`DOC-19`) and `cns guard` run `check_mcp_sibling_configs()` to warn if a repo `.mcp.json` co-mounts root-write `filesystem`/`git` servers alongside `/freeze` or read-only personas.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -1583,7 +1583,7 @@ cns doctor --fix
 To minimize LLM context-window overhead while keeping full Chief of Staff capabilities available on demand, SwarmCNS exposes **8 MCP profiles** (`core`, `primitives`, `cloud_worker`, `readonly`, `owner_readonly`, `inbox_only`, `cos`, `full`):
 
 - **Compact `core` Default (`20` Tools) & Ultra-Lean `primitives` (`7` Tools):** Running the MCP server without `--profile` loads the 20 highest-signal tools (`CORE_PROFILE_TOOLS` in `framework/cns_mcp.py`: `8` read, `2` intake [`cns_intake_add`, `cns_intake_resolve`], `8` CoS write [`cns_card_status`, `cns_card_archive`], `2` claim/release), or pass `--profile primitives` (`7` tools) for minimal schema token overhead on frontier models.
-- **Full Profile Selection:** Switch to the Chief of Staff surface (`89` tools), unrestricted `full` (`91` tools), scoped `cloud_worker` (`14` tools), blind/creator-scoped `inbox_only` (`2` tools), or read-only modes (`48` tools) when needed:
+- **Full Profile Selection:** Switch to the Chief of Staff surface (`90` tools, incl. `cns_new_cards_batch`), unrestricted `full` (`92` tools), scoped `cloud_worker` (`14` tools), blind/creator-scoped `inbox_only` (`2` tools), or read-only modes (`48` tools) when needed:
 
 ```bash
 cns-mcp
@@ -1597,7 +1597,7 @@ cns-mcp --profile cos
 cns-mcp --profile full
 ```
 
-See the [Chief of Staff MCP Handbook](handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) for the complete 91-tool matrix.
+See the [Chief of Staff MCP Handbook](handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) for the complete 92-tool matrix.
 
 [↑ Back to Top](#table-of-contents)
 

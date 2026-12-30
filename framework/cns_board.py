@@ -9518,6 +9518,7 @@ def collect_board_snapshot(
     ttl_seconds: int = DEFAULT_PRESENCE_TTL_SECONDS,
     message_limit: int = 50,
     seed_file: Path | str | None = None,
+    include_trust_summary: bool = True,
 ) -> dict[str, Any]:
     """Read-only JSON-serializable board snapshot for the local EOS Dashboard."""
     if seed_file is not None:
@@ -9663,10 +9664,14 @@ def collect_board_snapshot(
         "device_profile": device_profile,
         "device_profile_detected": device_profile_detected,
         "device_profile_overridden": device_profile_overridden,
-        "trust_summary": _collect_trust_summary(
-            root,
-            team_cfg=team_cfg,
-            local_handle=eff_local,
+        "trust_summary": (
+            _collect_trust_summary(
+                root,
+                team_cfg=team_cfg,
+                local_handle=eff_local,
+            )
+            if include_trust_summary
+            else {}
         ),
         "board_hash": _compute_board_hash(
             active,

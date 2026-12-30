@@ -196,8 +196,8 @@ def test_mcp_tool_counts_empty_scopes_and_mount_scope_ceiling(tmp_path: Path) ->
         "inbox_only": 2,
         "cloud_worker": 14,
         "core": 20,
-        "cos": 89,
-        "full": 91,
+        "cos": 90,
+        "full": 92,
     }
     for prof, want in expected.items():
         srv = cns_mcp.CnsMcpServer(repo, profile=prof)

@@ -144,7 +144,7 @@ To launch the server directly for manual testing or custom process supervisors:
 # Start the stdio MCP server directly (--repo works before or after mcp; defaults to --profile core)
 ~/.cns/bin/cns --repo /path/to/your-repo mcp serve --agent core-agent
 
-# Or pass an explicit profile such as cos (89 tools) or full (91 tools)
+# Or pass an explicit profile such as cos (90 tools) or full (92 tools)
 ~/.cns/bin/cns --repo /path/to/your-repo mcp serve --profile cos --agent cos-agent
 ```
 
@@ -365,7 +365,7 @@ SwarmCNS MCP enforces non-overridable security invariants (`framework/cns_mcp.py
 
 ### 6. Choosing a Profile: readonly vs. owner_readonly vs. inbox_only vs. cos vs. full
 
-SwarmCNS splits MCP access into eight least-privilege profiles (`48/48/2/7/14/20/89/91`, with the compact 20-tool **`core`** profile as the default when `--profile` is omitted, plus an ultra-lean 7-tool **`primitives`** profile) so monitoring agents cannot mutate state, external drop bots remain strictly scoped to blind intake drops and closing their own replied items, everyday coding agents load minimal schema tokens (`core`), and orchestration agents (`cos`) cannot steal work cards from coding swarms. Every `tools/call` invokes `evaluate_mcp_tool_gate(profile, tool_tier)` — machine-checked in Lean 4 (`formal/lean/CnsFormal/McpProfileMatrix.lean`, `0 sorry`, `0 axiom`):
+SwarmCNS splits MCP access into eight least-privilege profiles (`48/48/2/7/14/20/90/92`, with the compact 20-tool **`core`** profile as the default when `--profile` is omitted, plus an ultra-lean 7-tool **`primitives`** profile) so monitoring agents cannot mutate state, external drop bots remain strictly scoped to blind intake drops and closing their own replied items, everyday coding agents load minimal schema tokens (`core`), and orchestration agents (`cos`) cannot steal work cards from coding swarms. Every `tools/call` invokes `evaluate_mcp_tool_gate(profile, tool_tier)` — machine-checked in Lean 4 (`formal/lean/CnsFormal/McpProfileMatrix.lean`, `0 sorry`, `0 axiom`):
 
 | Profile | Permitted Tiers | Tool Count | Intended Use |
 | :--- | :--- | :---: | :--- |
@@ -375,8 +375,8 @@ SwarmCNS splits MCP access into eight least-privilege profiles (`48/48/2/7/14/20
 | **`primitives`** | allowlisted `4` read + `1` board write + `2` claim/release | `7` tools | Ultra-lean coding surface (`cns_overview`, `cns_ready`, `cns_card_read`, `cns_recall_related`, `cns_board_post`, `cns_claim`, `cns_release`) minimizing schema token overhead for frontier agents |
 | **`cloud_worker`** | allowlisted `10` read + `4` coordination/telemetry writes | `14` tools | Scoped remote cloud workers with mandatory TTL (`60s..24h`), zero host worktree mutations, and unconditional `local_private` denial |
 | **`core`** *(default)* | `CORE_PROFILE_TOOLS` (`read` + `inbox_intake` + `cos_write` + `execution_claim`) | `20` tools | Compact everyday coding and swarm surface (`cns-mcp` / `cns mcp serve` default): `8` read (`cns_overview`, `cns_ready`, `cns_card_read`, `cns_search`, `cns_recall_related`, `cns_board_snapshot`, `cns_validate`, `cns_verify_repo`), `2` intake (`cns_intake_add`, `cns_intake_resolve`), `8` CoS write (`cns_new_card`, `cns_bug`, `cns_comment`, `cns_card_status`, `cns_card_archive`, `cns_inbox_add`, `cns_board_post`, `cns_checkpoint`), and `2` claim/release (`cns_claim`, `cns_release`) |
-| **`cos`** | `read` + `inbox_intake` + `cos_write` | `89` tools | Full Chief of Staff orchestration — Solution Frontier (`cns_frontier_status`), carding work, card status transitions (`cns_card_status`), follow-on ledger capture & resolution (`cns_followon_add`, `cns_followon_resolve`), ambient conflict resolution (`cns_ambient_conflict_resolve`), governed OpenAPI preview/execution (`cns_openapi_call`), quarantined intake drops & resolution, external skill proposal quarantine (`cns_skills_propose_external`), atomic card promotion, opt-in `$0` self-housekeeping (`cns_housekeep_run`), safe worktree GC & `cns rewind`, reversible card `archive`/`unarchive`/`trash`/`restore`, Owner Email-to-CoS (`cns_email_*`), comments, Owner Inbox directives, board coordination, Pause/Resume, sentinels, conflict adjudication, Skeptic QA, `<= 5s` global kill-switch (`cns_kill_switch_trigger`), policy proposals, `DEC-*` resolution, `wait-human`, `$0` reply drafts, and checkpoints |
-| **`full`** | `read` + `inbox_intake` + `cos_write` + `execution_claim` | `91` tools | Full operator surface adding `cns_claim` and `cns_release` alongside every `cos` tool |
+| **`cos`** | `read` + `inbox_intake` + `cos_write` | `90` tools | Full Chief of Staff orchestration — Solution Frontier (`cns_frontier_status`), single & bounded batch carding (`cns_new_card`, `cns_new_cards_batch`), card status transitions (`cns_card_status`), follow-on ledger capture & resolution (`cns_followon_add`, `cns_followon_resolve`), ambient conflict resolution (`cns_ambient_conflict_resolve`), governed OpenAPI preview/execution (`cns_openapi_call`), quarantined intake drops & resolution, external skill proposal quarantine (`cns_skills_propose_external`), atomic card promotion, opt-in `$0` self-housekeeping (`cns_housekeep_run`), safe worktree GC & `cns rewind`, reversible card `archive`/`unarchive`/`trash`/`restore`, Owner Email-to-CoS (`cns_email_*`), comments, Owner Inbox directives, board coordination, Pause/Resume, sentinels, conflict adjudication, Skeptic QA, `<= 5s` global kill-switch (`cns_kill_switch_trigger`), policy proposals, `DEC-*` resolution, `wait-human`, `$0` reply drafts, and checkpoints |
+| **`full`** | `read` + `inbox_intake` + `cos_write` + `execution_claim` | `92` tools | Full operator surface adding `cns_claim` and `cns_release` alongside every `cos` tool |
 
 #### Extending MCP Tools & Storage Backends Safely via `swarmcns.plugins` SPI (`framework/cns_extensions.py`)
 
@@ -390,7 +390,7 @@ External packages depending on `swarmcns` can register domain-specific MCP tools
 
 When running SwarmCNS alongside other MCP servers in a repository `.mcp.json` (or sibling IDE MCP config), never co-mount root-write `filesystem` or `git` MCP servers alongside `/freeze` or read-only personas (`can_edit_code: false`). Both `cns doctor` (`DOC-19`) and `cns guard` run `check_mcp_sibling_configs()` automatically: it stays silent when no repo `.mcp.json` exists and emits actionable warnings when an unrestricted sibling `filesystem`/`git` server could bypass SwarmCNS edit fences. Prefer scoped read-only mounts or SwarmCNS's own least-privilege MCP profiles (`core` / `readonly` / `cos`).
 
-#### Complete Tool Matrix (`91` Tools)
+#### Complete Tool Matrix (`92` Tools)
 
 | Tool Name | Tier | `readonly` | `owner_readonly` | `inbox_only` | `cos` | `full` | Key Parameters / Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -441,6 +441,7 @@ When running SwarmCNS alongside other MCP servers in a repository `.mcp.json` (o
 | `cns_intake_add` | `inbox_intake` | No | No | Yes | Yes | Yes | `title` *(required)*, `body`, `sender`, `source_ref`, `route`, `target_stream`, `suggested_stream`, `target_epic_hint`, `tags`, `attachments` (blind write-only quarantined `INB-*` drop in Stream #1 `Inbox` or routed non-code stream) |
 | `cns_intake_resolve` | `inbox_intake` | No | No | Yes | Yes | Yes | `card_id` *(required)*, `note` *(required)*, `reply_url` (`http(s)`), `epic`, `resolution` (marks quarantined `INB-*` replied/done with zero deletions; fail-closed creator-identity match under `inbox_only`) |
 | `cns_new_card` | `cos_write` | No | No | No | Yes | Yes | `card_id`, `title`, `stage` *(required)*; enforces `DangerousCardError` & pause gate |
+| `cns_new_cards_batch` | `cos_write` | No | No | No | Yes | Yes | `cards` *(required, `1..50` items)*, `epic`, `render`, `validate`; single `epic_lock` + single render/validate per touched epic |
 | `cns_bug` | `cos_write` | No | No | No | Yes | Yes | `title` *(required)*; auto-generates `BUG-NN` if `card_id` omitted |
 | `cns_comment` | `cos_write` | No | No | No | Yes | Yes | `card_id`, `message` *(required)*; works even on claimed cards |
 | `cns_card_status` | `cos_write` | No | No | No | Yes | Yes | `card_id`, `status`, `note` *(required)*; `epic`, `reopen`, `clear_agent`, `awaiting`, `question` |

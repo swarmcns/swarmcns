@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.16.1 — 2026-12-29
+
+### Added
+- **Viewer-Isolated, Stat/Mtime-Keyed HTTP MCP Caching & Single-Flight Deduplication (`framework/cns_mcp.py`, `framework/cns_board.py`):**
+  - Added thread-safe, bounded, viewer-isolated in-memory caches for `_discover_repo_epics_and_symlink_meta()`, `_load_sidecar_scope_map()`, `_load_mount_scope_roots()`, `_collect_private_epic_scope()`, `_epic_scope_info()`, `_collect_private_card_scope()`, `_collect_out_of_scope_for_viewer()`, `_collect_visible_isolated_anchors()`, `_get_cached_private_board_scope()`, `_get_cached_post_upgrade_notice()`, and `_get_cached_repo_snapshot()`, with per-key single-flight deduplication so concurrent HTTP MCP bots share one cold build instead of piling up on the Python GIL.
+  - Added immediate write invalidation (`invalidate_mcp_caches(repo_root)`) wired into `CnsMcpServer._handle_tools_call()` on every non-read tool call, zero-TTL fail-closed sidecar/config stat checks, per-request stat-sig memoization (`_mcp_request_sig_memo`), and config/sidecar-gated `0.25s` tree-walk memoization for long-lived HTTP MCP servers (`is_http=True`).
+  - Added `include_trust_summary: bool = True` to `cns_board.collect_board_snapshot()` so `cns_overview` skips unused repo-security hashing, and avoided cross-thread global `sys.stdout` mutation in `CnsMcpServer._run_silently()` when `is_http=True`.
+- **Bounded Batch Card Creation MCP Tool (`cns_new_cards_batch`, `framework/cns_mcp.py`):**
+  - Added `cns_new_cards_batch` (`tier="cos_write"`, `effect_class="change"`, bounded to `1..50` cards via `MAX_MCP_BATCH_CARDS`, bringing MCP profiles to `48/48/2/7/14/20/90/92` — `92` total tools, keeping `core=20`, `cloud_worker=14`, and `primitives=7` unchanged).
+  - Performs full upfront validation and privacy-redirect resolution before acquiring one `epic_lock` per touched epic (in sorted order, zero nested locks), supports `auto_id` sequential IDs, runs a single `render_epic()` + `validate()` per touched epic (or `render=false` for burst writes), and enforces `bind_epic`/`bind_card` on dict items inside `cards[]`.
+- **Static AST Ratchet & Concurrency Regression Suite (`scripts/check_cns_invariants.py`, `tests/test_v2161_mcp_perf_and_batch.py`):**
+  - Added `check_v2161_mcp_perf_and_cache_ratchet()` and unit + live 8-bot concurrent HTTP MCP benchmark tests proving warm `cns_search`, `cns_card_read`, and `cns_overview` `< 50ms` (100×–500× speedup) with strict `ViewerContext` / `PRIV-06` non-interference.
+
+### Fixed
+- **Pre-Match `parse_card()` Bottleneck in `cns_search` (`framework/cns_mcp.py`):** Fixed `_tool_search()` to filter candidate cards, decisions, and inbox items by `epic` and query `terms` against pre-indexed haystacks BEFORE reading/parsing cards on disk (`parse_card()`), running full fail-closed `ViewerContext`, sidecar scope, and `PRIV-06` verification on every matching candidate with zero existence oracles.
+- **Hot-Path Recall & Hebbian Confirmation Speedup (`framework/cns_recall.py`):** Fast-pathed `confirm_hebbian_followup()` to check `recall_recent_exposures_{public,private}` before running `_build_live_privacy_checker()` (`~507ms -> ~4ms` on zero exposures), fast-pathed `build_or_refresh_recall_index(force=False)` to skip live privacy/guard loading on already-backfilled warm index hits, and deduplicated `_compute_corpus_stat_signature()` directory walks via `(st_dev, st_ino)` (`~878ms -> ~37ms`).
+- **`PRIV-05` False Positive on Board `MSG-*` `reply_to` Thread IDs (`framework/cns_privacy.py`):** Exempted strict SwarmCNS board message IDs (`^MSG-\d{8}-\d{6}-[A-Fa-f0-9]{4,16}$`) in `_priv05_mapping_hits()` and `_PRIV05_LEXICAL_MARKERS` so board `messages.jsonl` / carrier blobs with thread replies no longer false-positive as email `reply_to PII`, while continuing to block real email addresses and arbitrary `reply_to` values.
+
 ## 2.16.0 — 2026-12-29
 
 ### Added

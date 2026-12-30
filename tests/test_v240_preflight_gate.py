@@ -488,7 +488,7 @@ def test_preflight_priv06_partition_and_mcp_cns_preflight_check(tmp_path: Path) 
     # MCP cns_preflight_check registration, ToolAnnotations, and profile counts
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
     assert "cns_preflight_check" not in cns_mcp.CORE_PROFILE_TOOLS
-    assert len(cns_mcp.TOOL_REGISTRY) == 91
+    assert len(cns_mcp.TOOL_REGISTRY) == 92
     spec = cns_mcp.TOOL_REGISTRY["cns_preflight_check"]
     assert spec.tier == "read"
     assert spec.effect_class == "read"

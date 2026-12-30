@@ -26,10 +26,10 @@ def _git(repo: Path, *args: str) -> None:
 
 def test_assistant_knowledge_contains_v130_surfaces() -> None:
     """CNS_ASSISTANT_KNOWLEDGE.md stays synchronized with CNS_VERSION and v2.3.3 capabilities."""
-    assert CNS_VERSION == "2.16.0"
+    assert CNS_VERSION == "2.16.1"
     knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     for needle in (
-        "**SwarmCNS Version:** `2.16.0`",
+        "**SwarmCNS Version:** `2.16.1`",
         "Fair Source (`FSL-1.1-Apache-2.0`)",
         "AGPL-3.0-only",
         "check_receipt_integrity()",
@@ -57,7 +57,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "framework/cns_adaptive.py",
         "framework/cns_epic_split.py",
         "framework/cns_replica.py",
-        "48/48/2/7/14/20/89/91",
+        "48/48/2/7/14/20/90/92",
         "cns mcp setup",
         "cns epic split",
         "cns pod recover",
@@ -90,7 +90,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md",
         "LensPluginGateMatrix.lean",
         "cns_frontier_status",
-        "48/48/2/14/20/89/91",
+        "48/48/2/7/14/20/90/92",
         "RefSyncPrivacyGateMatrix.lean",
         "JoinConsentGateMatrix.lean",
         "framework/cns_join.py",
@@ -394,7 +394,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "sentry",
         "epic.py promote",
         "DOC-01`..`DOC-24",
-        "`48` readonly / `48` owner_readonly / `2` inbox_only / `7` primitives / `14` cloud_worker / `20` core / `89` cos / `91` full",
+        "`48` readonly / `48` owner_readonly / `2` inbox_only / `7` primitives / `14` cloud_worker / `20` core / `90` cos / `92` full",
         "100 Lean 4",
         "834",
         "1,028",
@@ -691,7 +691,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "How do the core MCP profile, cns-mcp, and cns_extensions SPI work?",
         writable=False,
     )
-    for tok in ("CORE_PROFILE_TOOLS", "PRIMITIVES_PROFILE_TOOLS", "20", "7", "48/48/2/7/14/20/89/91", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
+    for tok in ("CORE_PROFILE_TOOLS", "PRIMITIVES_PROFILE_TOOLS", "20", "7", "48/48/2/7/14/20/90/92", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
         assert tok.lower() in res_core_ext["reply"].lower(), f"Missing {tok!r}: {res_core_ext['reply']}"
 
     res_housekeep = cns_control.handle_chat_message(
@@ -706,7 +706,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "576",
         "cns_housekeep_plan",
         "cns_housekeep_run",
-        "48/48/2/7/14/20/89/91",
+        "48/48/2/7/14/20/90/92",
     ):
         assert tok.lower() in res_housekeep["reply"].lower(), f"Missing {tok!r}: {res_housekeep['reply']}"
 
@@ -782,7 +782,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "52 operational handbooks",
         "`100` Lean 4",
         "`3,168`",
-        "48/48/2/7/14/20/89/91",
+        "48/48/2/7/14/20/90/92",
     ):
         assert tok.lower() in res_upstream["reply"].lower(), f"Missing {tok!r}: {res_upstream['reply']}"
 
@@ -801,7 +801,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "ViewerContext",
         "RecallShardProvider",
         "cns_resolve_source_id",
-        "48/48/2/7/14/20/89/91",
+        "48/48/2/7/14/20/90/92",
         "0=PASS | 1=FAIL | 2=ERROR | 3=INCOMPLETE",
         "blocked_no_cleared_verifier",
         "RedactedEscalation",
@@ -829,7 +829,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "cloud_setup.sh",
         "cloud_worker",
         "cns_cloud_brief",
-        "48/48/2/7/14/20/89/91",
+        "48/48/2/7/14/20/90/92",
         "DOC-24",
         "CloudWorkerTokenGateMatrix.lean",
         "CloudDispatchGateMatrix.lean",
@@ -986,7 +986,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
     res_formal = cns_control.handle_chat_message(
         repo, snap, "How many Lean 4 modules and TLA+ models does SwarmCNS have?", writable=False
     )
-    for tok in ("116", "1,001", "1,205", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "CrossCnsFederatedLinkMatrix", "TransferPostureDowngradeMatrix", "0 sorry", "23", "51/51", "CnsCrossRepoTransfer.tla", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "91", "48/48/2/7/14/20/89/91", "56", "119", "3,656"):
+    for tok in ("116", "1,001", "1,205", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "CrossCnsFederatedLinkMatrix", "TransferPostureDowngradeMatrix", "0 sorry", "23", "51/51", "CnsCrossRepoTransfer.tla", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "92", "48/48/2/7/14/20/90/92", "56", "119", "3,656"):
         assert tok in res_formal["reply"], f"Formal counts reply missing {tok!r}: {res_formal['reply']}"
 
     # Mission Lenses, Solution Frontier, View Plugins & Handbook #53
@@ -1010,7 +1010,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
             "sandboxed_iframe",
             "allow_view_plugins",
             "LensPluginGateMatrix.lean",
-            "48/48/2/7/14/20/89/91",
+            "48/48/2/7/14/20/90/92",
             "3,656",
             "MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md",
         ):
@@ -1042,7 +1042,7 @@ def test_assistant_v214_adaptive_and_handbook_56(tmp_path: Path) -> None:
 
     for prompt, expected_tokens in (
         ("How does cns replica sync with stdlib-aead work?", ("cns replica", "stdlib-aead", "PRIV-06")),
-        ("How do I run cns mcp setup with the primitives profile?", ("cns mcp setup", "primitives", "48/48/2/7/14/20/89/91")),
+        ("How do I run cns mcp setup with the primitives profile?", ("cns mcp setup", "primitives", "48/48/2/7/14/20/90/92")),
         ("How does cns epic split work across mounts?", ("cns epic split", "EpicSplitGateMatrix", "CnsEpicSplitAndSurge.tla")),
         ("How do cns pod checkpoint and cns pod recover fence pod_epoch?", ("cns pod checkpoint", "cns pod recover", "pod_epoch", "PodCheckpointFailoverGateMatrix")),
         ("How do cns cortex query, cns cortex invalidate, and STALE_CONTRACT work?", ("cns cortex query", "cns cortex invalidate", "STALE_CONTRACT", "SUSPECT_HOLD")),
