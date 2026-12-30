@@ -255,10 +255,10 @@ def test_p4_01_acp_tools_list_call_and_primitives_prompt_routing(
         "primitives": 7,
         "cloud_worker": 14,
         "core": 20,
-        "readonly": 48,
-        "owner_readonly": 48,
-        "cos": 90,
-        "full": 92,
+        "readonly": 50,
+        "owner_readonly": 50,
+        "cos": 92,
+        "full": 95,
     }
     for profile, exp_count in expected_counts.items():
         srv = cns_acp.AcpServer(repo, mode=profile)

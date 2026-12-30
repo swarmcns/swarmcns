@@ -7274,6 +7274,186 @@ def check_v2161_mcp_perf_and_cache_ratchet(
             )
 
 
+_V217_NEW_CORE_MODULES: tuple[str, ...] = (
+    "cns_topology.py",
+    "cns_replica_router.py",
+    "cns_micro_swarm.py",
+)
+_V217_FORBIDDEN_LAN_PIN_KEYS: tuple[str, ...] = (
+    "allow_private_lan_replicas",
+    "allowed_lan_cidrs",
+    "allowed_lan_hosts",
+    "allow_insecure_lan_http",
+    "lan_pin",
+    "private_lan_replicas",
+)
+_V217_LEAN_MODULES: tuple[str, ...] = (
+    "CnsFormal/MicroSwarmDispatchGateMatrix.lean",
+    "CnsFormal/TopologyAccessGateMatrix.lean",
+    "CnsFormal/ReplicaAffinityRouteGateMatrix.lean",
+)
+
+
+def check_v217_micro_swarm_and_topology_ratchets(
+    errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
+    ast_cache: dict[pathlib.Path, ast.Module] | None = None,
+) -> None:
+    """Enforce v2.17.0 micro-swarm, declarative topology, replica router, MCP, Lean, and LAN-pin ratchets."""
+    fw_dir = repo_root / "framework"
+
+    def _load_tree(path: pathlib.Path) -> ast.Module:
+        if repo_root == REPO_ROOT:
+            return _parsed_ast(path, ast_cache)
+        return ast.parse(path.read_text(encoding="utf-8", errors="replace"), str(path))
+
+    # 1. None of the 3 new modules may appear in _V190_SANCTIONED_NETWORK_FILES or import network clients
+    banned_net_roots = {"socket", "ssl", "requests", "httpx", "aiohttp", "ftplib", "smtplib", "xmlrpc"}
+    banned_net_submodules = {"urllib.request", "http.client"}
+    for mod_name in _V217_NEW_CORE_MODULES:
+        rel = f"framework/{mod_name}"
+        if rel in _V190_SANCTIONED_NETWORK_FILES:
+            errors.append(
+                f"v2.17.0 network-isolation violation: {rel} must NOT be in _V190_SANCTIONED_NETWORK_FILES"
+            )
+        mod_path = fw_dir / mod_name
+        if not mod_path.is_file():
+            errors.append(f"v2.17.0 module ratchet violation: missing {rel}")
+            continue
+        mod_tree = _load_tree(mod_path)
+        for node in ast.walk(mod_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root in banned_net_roots or alias.name in banned_net_submodules:
+                        errors.append(
+                            f"v2.17.0 network-isolation violation: {rel} imports {alias.name!r}"
+                        )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".")[0]
+                if root in banned_net_roots or node.module in banned_net_submodules:
+                    errors.append(
+                        f"v2.17.0 network-isolation violation: {rel} imports from {node.module!r}"
+                    )
+
+    # 2. Compact MCP profile allowlists frozen (core=20, primitives=7, cloud_worker=14, inbox_only=2)
+    mcp_path = fw_dir / "cns_mcp.py"
+    if mcp_path.is_file():
+        mcp_tree = _load_tree(mcp_path)
+        frozen_expected = {
+            "CORE_PROFILE_TOOLS": 20,
+            "PRIMITIVES_PROFILE_TOOLS": 7,
+            "CLOUD_WORKER_PROFILE_TOOLS": 14,
+        }
+        v217_excluded = {"cns_topology_status", "cns_micro_swarm_status", "cns_micro_swarm_run"}
+        for set_name, expected_len in frozen_expected.items():
+            pset = _extract_top_level_str_set(mcp_tree, set_name)
+            if pset is None:
+                errors.append(f"v2.17.0 MCP ratchet violation: missing {set_name} in framework/cns_mcp.py")
+                continue
+            if len(pset) != expected_len:
+                errors.append(
+                    f"v2.17.0 MCP ratchet violation: {set_name} must remain frozen at {expected_len} (got {len(pset)})"
+                )
+            overlap = sorted(pset & v217_excluded)
+            if overlap:
+                errors.append(
+                    f"v2.17.0 MCP ratchet violation: {set_name} must exclude v2.17.0 tools {overlap}"
+                )
+        # Count inbox_intake tier specs statically (must remain exactly 2 for inbox_only)
+        inbox_intake_count = 0
+        for node in ast.walk(mcp_tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "McpToolSpec":
+                for kw in node.keywords:
+                    if kw.arg == "tier" and isinstance(kw.value, ast.Constant) and kw.value.value == "inbox_intake":
+                        inbox_intake_count += 1
+        if inbox_intake_count != 2:
+            errors.append(
+                f"v2.17.0 MCP ratchet violation: inbox_only (inbox_intake tier) must remain frozen at 2 (got {inbox_intake_count})"
+            )
+    else:
+        errors.append("v2.17.0 MCP ratchet violation: missing framework/cns_mcp.py")
+
+    # 3. RESERVED_CLI_COMMANDS includes 'topology' and 'micro-swarm'
+    ext_path = fw_dir / "cns_extensions.py"
+    if ext_path.is_file():
+        ext_tree = _load_tree(ext_path)
+        reserved = _extract_top_level_str_set(ext_tree, "RESERVED_CLI_COMMANDS") or set()
+        missing_reserved = [c for c in ("topology", "micro-swarm") if c not in reserved]
+        if missing_reserved:
+            errors.append(
+                f"v2.17.0 CLI ratchet violation: cns_extensions.RESERVED_CLI_COMMANDS missing {missing_reserved}"
+            )
+    else:
+        errors.append("v2.17.0 CLI ratchet violation: missing framework/cns_extensions.py")
+
+    # 4. CORE_REQUIRED_EOS_FILES and REQUIRED_PACKAGED_RUNTIME_ASSETS include all 3 new modules
+    trust_path = fw_dir / "cns_trust.py"
+    if trust_path.is_file():
+        trust_tree = _load_tree(trust_path)
+        core_req = _extract_top_level_str_set(trust_tree, "CORE_REQUIRED_EOS_FILES") or set()
+        missing_core = [m for m in _V217_NEW_CORE_MODULES if m not in core_req]
+        if missing_core:
+            errors.append(
+                f"v2.17.0 trust-sync violation: cns_trust.CORE_REQUIRED_EOS_FILES missing {missing_core}"
+            )
+    else:
+        errors.append("v2.17.0 trust-sync violation: missing framework/cns_trust.py")
+
+    install_path = repo_root / "scripts" / "install.py"
+    if install_path.is_file():
+        install_tree = _load_tree(install_path)
+        pkg_req = _extract_top_level_str_set(install_tree, "REQUIRED_PACKAGED_RUNTIME_ASSETS") or set()
+        missing_pkg = [m for m in _V217_NEW_CORE_MODULES if m not in pkg_req]
+        if missing_pkg:
+            errors.append(
+                f"v2.17.0 packaging-sync violation: install.py::REQUIRED_PACKAGED_RUNTIME_ASSETS missing {missing_pkg}"
+            )
+
+    # 5. Private-LAN replica pins restricted to local .cns-local/models.json (never tracked YAML)
+    rr_path = fw_dir / "cns_replica_router.py"
+    if rr_path.is_file():
+        rr_tree = _load_tree(rr_path)
+        lan_keys = _extract_top_level_str_set(rr_tree, "FORBIDDEN_UNTRUSTED_LAN_PIN_KEYS") or set()
+        missing_lan = [k for k in _V217_FORBIDDEN_LAN_PIN_KEYS if k not in lan_keys]
+        if missing_lan:
+            errors.append(
+                f"v2.17.0 LAN-pin ratchet violation: FORBIDDEN_UNTRUSTED_LAN_PIN_KEYS missing {missing_lan}"
+            )
+        fn_names = {n.name for n in ast.walk(rr_tree) if isinstance(n, ast.FunctionDef)}
+        if "reject_untrusted_lan_pin_fields" not in fn_names:
+            errors.append(
+                "v2.17.0 LAN-pin ratchet violation: cns_replica_router.py missing reject_untrusted_lan_pin_fields()"
+            )
+    for yaml_dir in (repo_root / "cns", repo_root / "eos"):
+        if not yaml_dir.is_dir():
+            continue
+        for yp in sorted(list(yaml_dir.glob("*.yaml")) + list(yaml_dir.glob("*.yml"))):
+            if not yp.is_file() or yp.is_symlink():
+                continue
+            text = yp.read_text(encoding="utf-8", errors="replace")
+            for key in _V217_FORBIDDEN_LAN_PIN_KEYS:
+                if re.search(rf"(?m)^\s*{re.escape(key)}\s*:", text):
+                    rel_y = yp.relative_to(repo_root).as_posix()
+                    errors.append(
+                        f"v2.17.0 LAN-pin ratchet violation: forbidden key {key!r} in tracked YAML {rel_y}; "
+                        "restrict private-LAN replica pins to local .cns-local/models.json"
+                    )
+
+    # 6. export_cns_tables_to_lean.py covers Lean #117-#119
+    export_path = repo_root / "scripts" / "export_cns_tables_to_lean.py"
+    if export_path.is_file():
+        export_txt = export_path.read_text(encoding="utf-8", errors="replace")
+        missing_lean = [m for m in _V217_LEAN_MODULES if m not in export_txt]
+        if missing_lean:
+            errors.append(
+                f"v2.17.0 Lean export ratchet violation: scripts/export_cns_tables_to_lean.py missing {missing_lean}"
+            )
+    else:
+        errors.append("v2.17.0 Lean export ratchet violation: missing scripts/export_cns_tables_to_lean.py")
+
+
 def main() -> int:
     errors: list[str] = []
     ast_cache: dict[pathlib.Path, ast.Module] = {}
@@ -7331,6 +7511,7 @@ def main() -> int:
     check_v2100_hub_invariants(errors, ast_cache=ast_cache)
     check_v214_plane2_cross_seam_ratchets(errors, ast_cache=ast_cache)
     check_v2161_mcp_perf_and_cache_ratchet(errors, ast_cache=ast_cache)
+    check_v217_micro_swarm_and_topology_ratchets(errors, ast_cache=ast_cache)
     check_no_hardcoded_cns_version_fallbacks(errors, ast_cache=ast_cache)
     check_v1100_release_doc_and_formal_guards(errors)
     check_cns_brand_token_ratchet(errors)

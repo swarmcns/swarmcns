@@ -27194,6 +27194,16 @@ def build_parser(
     mdl_prof.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     mdl_prof.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
+    mdl_pool = mdl_sub.add_parser("pool", help="inspect or validate local inference replica affinity pool (cns_replica_router)")
+    mdl_pool_sub = mdl_pool.add_subparsers(dest="models_pool_cmd", required=True)
+    mdl_pool_st = mdl_pool_sub.add_parser("status", help="show inference replica affinity pool health, slots, and LAN-pin status")
+    mdl_pool_st.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    mdl_pool_st.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    mdl_pool_chk = mdl_pool_sub.add_parser("check", help="offline-validate every inference replica endpoint against SSRF, egress, and LAN-pin policy")
+    mdl_pool_chk.add_argument("--egress-policy", dest="egress_policy", default="standard", choices=("standard", "local_only"), help="egress policy for validation (default: standard)")
+    mdl_pool_chk.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    mdl_pool_chk.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
     prs = sub.add_parser(
         "personas",
         help="manage opt-in 13-persona specialist catalog (catalog, show, enable, disable, list) and zero-trust .claude/agents/*.md import",
@@ -27563,6 +27573,7 @@ def build_parser(
         else:
             sp_p.add_argument("--epic", default=None, help="optional epic folder or ID")
         sp_p.add_argument("--team", default=None, help="optional named agent team slug")
+        sp_p.add_argument("--topology", dest="panel_topology", default=None, help="optional topology preset (peer_to_peer_groups, hierarchical, debate, relay) or YAML file path")
         sp_p.add_argument("--repo", type=Path, default=None, help="repository root")
         sp_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
@@ -27701,6 +27712,60 @@ def build_parser(
             "replica",
             help="client-side encrypted S3/R2 off-host replica & portable checkpoint bundle sync (status|sync|restore)",
         )
+    if _full_parser or (_argv and "topology" in _tok_set):
+        topo_p = sub.add_parser("topology", help="inspect, validate, or plan declarative per-role communication topologies")
+        topo_sub = topo_p.add_subparsers(dest="topology_cmd", required=True)
+        topo_chk = topo_sub.add_parser("check", help="validate active or explicit declarative topology YAML")
+        topo_chk.add_argument("--topology-file", dest="topology_file", default=None, help="explicit topology YAML path")
+        topo_chk.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+        topo_chk.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+        topo_st = topo_sub.add_parser("status", help="show active topology spec and recent sanitized denial audit rows")
+        topo_st.add_argument("--topology-file", dest="topology_file", default=None, help="explicit topology YAML path")
+        topo_st.add_argument("--denial-limit", dest="denial_limit", type=int, default=20, help="max recent denial rows (default: 20)")
+        topo_st.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+        topo_st.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+        topo_pl = topo_sub.add_parser("plan", help="preview a built-in topology preset or topology file with role/channel/chord summary")
+        topo_pl.add_argument("--preset", default=None, help="built-in preset (peer_to_peer_groups, hierarchical, debate, relay)")
+        topo_pl.add_argument("--topology-file", dest="topology_file", default=None, help="explicit topology YAML path")
+        topo_pl.add_argument("--group-size", dest="group_size", type=int, default=8, help="group size 2..32 (default: 8)")
+        topo_pl.add_argument("--num-groups", dest="num_groups", type=int, default=1, help="number of groups 1..64 (default: 1)")
+        topo_pl.add_argument("--expander-degree", dest="expander_degree", type=int, default=2, help="chord expander degree 1..4 (default: 2)")
+        topo_pl.add_argument("--max-rounds", dest="max_rounds", type=int, default=6, help="max rounds 1..64 (default: 6)")
+        topo_pl.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+        topo_pl.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    elif _want_help or not _argv:
+        sub.add_parser(
+            "topology",
+            help="declarative per-role communication topologies & budget gates (check|plan|status)",
+        )
+    if _full_parser or (_argv and "micro-swarm" in _tok_set):
+        msw_p = sub.add_parser("micro-swarm", help="dry-run or execute opt-in bounded small-model micro-swarm bursts")
+        msw_sub = msw_p.add_subparsers(dest="micro_swarm_cmd", required=True)
+        msw_st = msw_sub.add_parser("status", help="show recent sanitized micro-swarm burst summaries")
+        msw_st.add_argument("--limit", type=int, default=20, help="max recent runs (default: 20)")
+        msw_st.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+        msw_st.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+        msw_run = msw_sub.add_parser("run", help="dry-run (default) or --execute an opt-in bounded micro-swarm burst")
+        msw_run.add_argument("--primitive", required=True, help="primitive (triage, screen, rubric_judge, ensemble, red_team, duel_par)")
+        msw_run.add_argument("--prompt", action="append", default=[], help="item prompt text (repeatable)")
+        msw_run.add_argument("--items-file", dest="items_file", type=Path, default=None, help="JSON file containing list of items ({agent_id, prompt, role, ...})")
+        msw_run.add_argument("--system-prefix", dest="system_prefix", default="", help="shared system prefix for KV-cache grouping")
+        msw_run.add_argument("--scope", dest="scope_id", default="public", help="data scope id (default: public; remote clamps to public)")
+        msw_run.add_argument("--profile", dest="profile_override", default=None, help="optional LLM router profile override")
+        msw_run.add_argument("--max-agents", dest="max_agents", type=int, default=None, help="max agents ceiling")
+        msw_run.add_argument("--max-calls", dest="max_calls", type=int, default=None, help="max calls ceiling")
+        msw_run.add_argument("--max-concurrency", dest="max_concurrency", type=int, default=None, help="max concurrency ceiling")
+        msw_run.add_argument("--max-output-tokens", dest="max_output_tokens", type=int, default=None, help="max output tokens per call")
+        msw_run.add_argument("--max-usd-per-burst", dest="max_usd_per_burst", type=float, default=None, help="max USD budget per burst")
+        msw_run.add_argument("--execute", dest="execute", action="store_true", help="opt in to live execution (default is $0 dry-run)")
+        msw_run.add_argument("--approval-token", dest="approval_token", default=None, help="optional single-use ActionPolicy approval token")
+        msw_run.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+        msw_run.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    elif _want_help or not _argv:
+        sub.add_parser(
+            "micro-swarm",
+            help="opt-in bounded small-model micro-swarm bulk inference (run|status; dry-run by default)",
+        )
     _register_ambient_and_openapi_subparsers(sub, _argv=_argv)
     _register_chain_and_followon_subparsers(sub)
 
@@ -27795,7 +27860,7 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
         return not bool(getattr(args, "list_requests", False))
     if cmd == "models":
         mcmd = str(getattr(args, "models_cmd", "") or "")
-        if mcmd in {"", "status"}:
+        if mcmd in {"", "status", "pool"}:
             return False
         if mcmd == "preset":
             pcmd = str(getattr(args, "models_preset_cmd", "") or "")
@@ -27805,6 +27870,10 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
                 return not bool(getattr(args, "dry_run", False))
             return True
         return True
+    if cmd == "topology":
+        return False
+    if cmd == "micro-swarm":
+        return str(getattr(args, "micro_swarm_cmd", "") or "") == "run" and bool(getattr(args, "execute", False))
     if cmd == "hub":
         hcmd = str(getattr(args, "hub_cmd", "") or "")
         if hcmd == "init":
@@ -33230,7 +33299,77 @@ def _main_bound(
                         print(f"models preset apply {args.preset_name}: {tag}")
                     return 0
             if not args.models_cmd:
-                raise CnsError("Specify a models subcommand (status, test, set, profile, preset) or pass --compose")
+                raise CnsError("Specify a models subcommand (status, test, set, profile, preset, pool) or pass --compose")
+            if args.models_cmd == "pool":
+                import cns_replica_router as _cns_rr  # noqa: PLC0415
+
+                try:
+                    router = _cns_rr.load_replica_pool_from_local_config(repo_root)
+                except _cns_rr.ReplicaRouterError as exc:
+                    if args.as_json:
+                        print(json.dumps({"ok": False, "error": str(exc), "code": exc.code}, indent=2))
+                        return 2
+                    raise CnsError(str(exc)) from exc
+                snap = router.status_snapshot()
+                if args.models_pool_cmd == "status":
+                    payload_p = {"ok": True, **snap}
+                    if args.as_json:
+                        print(json.dumps(payload_p, indent=2))
+                    else:
+                        print(
+                            f"models pool status: replicas={snap['replica_count']}/{snap['max_replicas']} "
+                            f"allow_private_lan={snap['allow_private_lan_replicas']}"
+                        )
+                        for r in snap["replicas"]:
+                            print(
+                                f"  {r['replica_id']}: {r['provider']}:{r['model'] or '*'} "
+                                f"health={r['health']} slots={r['active_slots']}/{r['max_slots']} "
+                                f"sticky={r['sticky_hits']} failover={r['failover_hits']}"
+                            )
+                    return 0
+                if args.models_pool_cmd == "check":
+                    egress_pol = str(getattr(args, "egress_policy", "standard") or "standard")
+                    checks: list[dict[str, Any]] = []
+                    all_ok = True
+                    lan_pin = _cns_rr.load_local_lan_pin_config(repo_root)
+                    for rep in router.replicas:
+                        if not rep.enabled:
+                            continue
+                        eg_ok, ln_ok, reason = _cns_rr.validate_replica_endpoint_offline(
+                            rep,
+                            local_lan_pin=lan_pin,
+                            egress_policy=egress_pol,
+                        )
+                        rep_ok = bool(eg_ok and ln_ok)
+                        if not rep_ok:
+                            all_ok = False
+                        checks.append(
+                            {
+                                "replica_id": rep.replica_id,
+                                "ok": rep_ok,
+                                "egress_compliant": eg_ok,
+                                "lan_pin_authorized": ln_ok,
+                                "reason": reason,
+                                "base_url": rep.sanitized_dict()["base_url"],
+                            }
+                        )
+                    payload_c = {
+                        "ok": all_ok,
+                        "egress_policy": egress_pol,
+                        "replica_count": len(checks),
+                        "checks": checks,
+                        "allow_private_lan_replicas": snap["allow_private_lan_replicas"],
+                    }
+                    if args.as_json:
+                        print(json.dumps(payload_c, indent=2))
+                    else:
+                        state_lbl = "OK" if all_ok else "FAIL"
+                        print(f"models pool check ({egress_pol}): {state_lbl} ({len(checks)} enabled replicas)")
+                        for c in checks:
+                            mark = "OK" if c["ok"] else "DENY"
+                            print(f"  [{mark}] {c['replica_id']}: {c['reason']}")
+                    return 0 if all_ok else 1
+                return 2
             if args.models_cmd == "status":
                 surf = str(getattr(args, "surface", "") or "").strip() or None
                 if surf and surf not in _eos_llm_router.ALL_TASK_SURFACES:
@@ -33612,18 +33751,237 @@ def _main_bound(
             res["panel_format"] = str(args.panel_format)
             res["human_role"] = str(args.human_role)
             res["turn_mode"] = str(args.turn_mode)
+            raw_panel_topo = str(getattr(args, "panel_topology", None) or "").strip()
+            if raw_panel_topo:
+                import cns_topology as _cns_topo  # noqa: PLC0415
+
+                try:
+                    if raw_panel_topo in _cns_topo.VALID_PRESETS and raw_panel_topo != "custom":
+                        panel_topo = _cns_topo.build_preset_topology(raw_panel_topo)
+                    else:
+                        panel_topo = _cns_topo.load_topology(repo_root, topology_file=raw_panel_topo)
+                        if panel_topo is None:
+                            raise _cns_topo.TopologyValidationError(f"Topology not found: {raw_panel_topo}")
+                except _cns_topo.TopologyError as exc:
+                    if args.as_json:
+                        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                        return 2
+                    raise CnsError(str(exc)) from exc
+                res["topology"] = panel_topo.to_dict()
+                res["topology_preset"] = panel_topo.preset
             if args.as_json:
                 print(json.dumps(res, indent=2))
             else:
                 mode_lbl = "PLAN" if args.panel_cmd == "plan" else ("DRY RUN" if res.get("dry_run") else "APPLIED")
+                topo_suffix = f", topology={res['topology_preset']}" if res.get("topology_preset") else ""
                 print(
                     f"panel {mode_lbl} ({res['panel_type']}, format={res['panel_format']}, "
-                    f"human_role={res['human_role']}, turn_mode={res['turn_mode']}): {res['card_count']} cards"
+                    f"human_role={res['human_role']}, turn_mode={res['turn_mode']}{topo_suffix}): {res['card_count']} cards"
                 )
                 for c in res.get("cards") or []:
                     deps = ", ".join(c.get("depends_on") or []) or "none"
                     print(f"  {c['id']} [{c['stage']}] {c['title']} (depends_on: {deps})")
             return 0
+        if args.cmd == "topology":
+            import cns_topology as _cns_topo  # noqa: PLC0415
+
+            repo_root = _resolve_cli_repo_root(getattr(args, "repo", None))
+            t_file = getattr(args, "topology_file", None)
+            try:
+                if args.topology_cmd == "check":
+                    topo = _cns_topo.load_topology(repo_root, topology_file=t_file)
+                    if topo is None:
+                        if t_file:
+                            raise _cns_topo.TopologyValidationError(f"Topology file not found: {t_file}")
+                        out_t = {
+                            "ok": True,
+                            "configured": False,
+                            "message": "No topology configured (Tier-0 unrestricted default).",
+                        }
+                    else:
+                        out_t = {"ok": True, "configured": True, **topo.to_dict()}
+                    if args.as_json:
+                        print(json.dumps(out_t, indent=2))
+                    else:
+                        if out_t["configured"]:
+                            print(
+                                f"topology check OK: preset={out_t['preset']} epoch={out_t['epoch']} "
+                                f"roles={len(out_t['roles'])} channels={len(out_t['channels'])} "
+                                f"chords={len(out_t['chord_edges'])}"
+                            )
+                        else:
+                            print(out_t["message"])
+                    return 0
+                if args.topology_cmd == "status":
+                    st = _cns_topo.describe_topology_status(
+                        repo_root,
+                        topology_file=t_file,
+                        denial_limit=int(getattr(args, "denial_limit", 20)),
+                    )
+                    out_st = {"ok": True, **st}
+                    if args.as_json:
+                        print(json.dumps(out_st, indent=2))
+                    else:
+                        if st["configured"]:
+                            print(
+                                f"topology status: preset={st['preset']} epoch={st['epoch']} "
+                                f"roles={len(st['roles'])} denials={st['denial_count']}"
+                            )
+                        else:
+                            print("topology status: not configured (Tier-0 unrestricted default)")
+                    return 0
+                if args.topology_cmd == "plan":
+                    preset_arg = str(getattr(args, "preset", None) or "").strip()
+                    if preset_arg:
+                        topo = _cns_topo.build_preset_topology(
+                            preset_arg,
+                            group_size=int(getattr(args, "group_size", 8)),
+                            num_groups=int(getattr(args, "num_groups", 1)),
+                            expander_degree=int(getattr(args, "expander_degree", 2)),
+                            max_rounds=int(getattr(args, "max_rounds", 6)),
+                        )
+                    elif t_file:
+                        topo = _cns_topo.load_topology(repo_root, topology_file=t_file)
+                        if topo is None:
+                            raise _cns_topo.TopologyValidationError(f"Topology file not found: {t_file}")
+                    else:
+                        topo = _cns_topo.load_topology(repo_root)
+                        if topo is None:
+                            topo = _cns_topo.build_preset_topology(
+                                "peer_to_peer_groups",
+                                group_size=int(getattr(args, "group_size", 8)),
+                                num_groups=int(getattr(args, "num_groups", 1)),
+                                expander_degree=int(getattr(args, "expander_degree", 2)),
+                                max_rounds=int(getattr(args, "max_rounds", 6)),
+                            )
+                    out_pl = {"ok": True, **topo.to_dict()}
+                    if args.as_json:
+                        print(json.dumps(out_pl, indent=2))
+                    else:
+                        print(
+                            f"topology plan: preset={out_pl['preset']} groups={out_pl['num_groups']}x{out_pl['group_size']} "
+                            f"expander_degree={out_pl['expander_degree']} max_rounds={out_pl['max_rounds']} "
+                            f"roles={','.join(sorted(out_pl['roles']))} chords={len(out_pl['chord_edges'])}"
+                        )
+                    return 0
+            except _cns_topo.TopologyError as exc:
+                if args.as_json:
+                    print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                    return 2
+                raise CnsError(str(exc)) from exc
+            return 2
+        if args.cmd == "micro-swarm":
+            import dataclasses as _dc  # noqa: PLC0415
+            import cns_micro_swarm as _cns_msw  # noqa: PLC0415
+
+            repo_root = _resolve_cli_repo_root(getattr(args, "repo", None))
+            if args.micro_swarm_cmd == "status":
+                st_msw = _cns_msw.describe_micro_swarm_status(repo_root, limit=int(getattr(args, "limit", 20)))
+                out_msw = {"ok": True, **st_msw}
+                if args.as_json:
+                    print(json.dumps(out_msw, indent=2))
+                else:
+                    totals = st_msw.get("totals") or {}
+                    print(
+                        f"micro-swarm status: total_runs={st_msw['total_runs']} "
+                        f"network_calls={totals.get('network_calls', 0)} "
+                        f"cost_usd=${float(totals.get('total_cost_usd', 0.0)):.6f}"
+                    )
+                return 0
+            if args.micro_swarm_cmd == "run":
+                items_list: list[dict[str, Any]] = []
+                for idx, raw_prompt in enumerate(getattr(args, "prompt", None) or []):
+                    items_list.append({"agent_id": f"agent-{idx}", "prompt": str(raw_prompt)})
+                items_file = getattr(args, "items_file", None)
+                if items_file is not None:
+                    if items_file.is_symlink():
+                        msg = f"Refusing symlinked items file: {items_file}"
+                        if args.as_json:
+                            print(json.dumps({"ok": False, "error": msg}, indent=2))
+                            return 2
+                        raise CnsError(msg)
+                    if not items_file.is_file():
+                        msg = f"Items file not found: {items_file}"
+                        if args.as_json:
+                            print(json.dumps({"ok": False, "error": msg}, indent=2))
+                            return 2
+                        raise CnsError(msg)
+                    if items_file.stat().st_size > 2 * 1024 * 1024:
+                        msg = "Items file exceeds 2 MiB limit"
+                        if args.as_json:
+                            print(json.dumps({"ok": False, "error": msg}, indent=2))
+                            return 2
+                        raise CnsError(msg)
+                    try:
+                        loaded_items = json.loads(items_file.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError) as exc:
+                        msg = f"Invalid JSON items file: {exc}"
+                        if args.as_json:
+                            print(json.dumps({"ok": False, "error": msg}, indent=2))
+                            return 2
+                        raise CnsError(msg) from exc
+                    if not isinstance(loaded_items, list):
+                        msg = "Items file must contain a JSON list"
+                        if args.as_json:
+                            print(json.dumps({"ok": False, "error": msg}, indent=2))
+                            return 2
+                        raise CnsError(msg)
+                    for row in loaded_items:
+                        if not isinstance(row, dict):
+                            msg = "Each entry in items file must be a JSON object"
+                            if args.as_json:
+                                print(json.dumps({"ok": False, "error": msg}, indent=2))
+                                return 2
+                            raise CnsError(msg)
+                        items_list.append(row)
+                caps_ov: dict[str, Any] = {}
+                for arg_k, cap_k in (
+                    ("max_agents", "max_agents"),
+                    ("max_calls", "max_calls"),
+                    ("max_concurrency", "max_concurrency"),
+                    ("max_output_tokens", "max_output_tokens_per_call"),
+                    ("max_usd_per_burst", "max_usd_per_burst"),
+                ):
+                    val = getattr(args, arg_k, None)
+                    if val is not None:
+                        caps_ov[cap_k] = val
+                opt_in = bool(getattr(args, "execute", False))
+                try:
+                    res_msw = _cns_msw.run_micro_swarm(
+                        repo_root,
+                        primitive=str(args.primitive),
+                        items=items_list,
+                        system_prefix=str(getattr(args, "system_prefix", "") or ""),
+                        opt_in=opt_in,
+                        dry_run=(not opt_in),
+                        actor="cli",
+                        mcp_profile="full",
+                        profile_override=getattr(args, "profile_override", None),
+                        approval_token=getattr(args, "approval_token", None),
+                        scope_id=str(getattr(args, "scope_id", "public") or "public"),
+                        caps=caps_ov or None,
+                    )
+                except _cns_msw.MicroSwarmError as exc:
+                    if args.as_json:
+                        print(json.dumps({"ok": False, "error": str(exc), "code": exc.code}, indent=2))
+                        return 2
+                    raise CnsError(str(exc)) from exc
+                serial_results = [
+                    _dc.asdict(r) if _dc.is_dataclass(r) and not isinstance(r, type) else r
+                    for r in (res_msw.get("results") or [])
+                ]
+                out_run = {**res_msw, "results": serial_results}
+                if args.as_json:
+                    print(json.dumps(out_run, indent=2))
+                else:
+                    print(
+                        f"micro-swarm {out_run['mode']} [{out_run['primitive']}]: "
+                        f"ok={out_run['ok']} gate={out_run['gate_decision']} "
+                        f"items={out_run['item_count']} succeeded={out_run['succeeded']} failed={out_run['failed']} "
+                        f"est_usd=${float(out_run.get('estimated_cost_usd', 0.0)):.6f}"
+                    )
+                return 0 if out_run.get("ok") else 1
+            return 2
         if args.cmd == "methodology":
             import cns_methodologies as _eos_methodologies  # noqa: PLC0415
 

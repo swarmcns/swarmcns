@@ -15517,6 +15517,142 @@ def _tool_upstream_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
     return out
 
 
+def _tool_topology_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+    """Read-only declarative topology spec and sanitized denial audit summary."""
+    import cns_topology as _cns_topo  # noqa: PLC0415
+
+    exclude_private, gate_verdict, _sec_ctx = _resolve_mcp_exclude_private(server, args)
+    raw_limit = args.get("denial_limit", 20)
+    denial_limit = max(1, min(100, int(raw_limit)))
+    raw_topo_file = str(args.get("topology_file") or "").strip() or None
+    if raw_topo_file and (raw_topo_file.startswith("/") or ".." in raw_topo_file.replace("\\", "/").split("/")):
+        raise ValueError("topology_file must be a repo-relative path without '..'")
+
+    try:
+        status = _cns_topo.describe_topology_status(
+            server.repo_root,
+            topology_file=raw_topo_file,
+            denial_limit=denial_limit,
+        )
+    except _cns_topo.TopologyError as exc:
+        raise ValueError(str(exc)) from exc
+
+    payload: dict[str, Any] = {
+        **status,
+        "read_only": True,
+        "gate_verdict": gate_verdict,
+        "outcome_state": "done",
+    }
+    if exclude_private:
+        # Never expose local denial audit rows or host paths to private-excluded viewers.
+        payload["denials"] = []
+        payload["denial_count"] = 0
+    out = _scrub_host_paths_obj(payload, server.repo_root)
+    if exclude_private:
+        priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
+        out = _scrub_private_obj_recursive(out, server.repo_root, priv_ids, priv_rels)
+    out["exclude_private"] = exclude_private
+    return out
+
+
+def _tool_micro_swarm_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+    """Read-only sanitized micro-swarm burst history and aggregate telemetry."""
+    import cns_micro_swarm as _cns_msw  # noqa: PLC0415
+    import cns_storage as _cns_st  # noqa: PLC0415
+
+    exclude_private, gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
+    raw_limit = args.get("limit", 20)
+    limit = max(1, min(50, int(raw_limit)))
+    if exclude_private:
+        eff_viewer = _cns_st.ViewerContext.public_only(viewer_id=server.caller_identity or server.agent)
+    else:
+        eff_viewer = _resolve_server_viewer(
+            server, args, multi_user=sec_ctx["multi_user"], for_write=False
+        )
+    status = _cns_msw.describe_micro_swarm_status(
+        server.repo_root,
+        viewer=eff_viewer,
+        limit=limit,
+    )
+    payload: dict[str, Any] = {
+        **status,
+        "read_only": True,
+        "gate_verdict": gate_verdict,
+        "outcome_state": "done",
+    }
+    out = _scrub_host_paths_obj(payload, server.repo_root)
+    if exclude_private:
+        priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
+        out = _scrub_private_obj_recursive(out, server.repo_root, priv_ids, priv_rels)
+    out["exclude_private"] = exclude_private
+    return out
+
+
+def _tool_micro_swarm_run(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+    """Opt-in bounded micro-swarm burst (full profile only; dry-run default unless opt_in=true)."""
+    import dataclasses as _dc  # noqa: PLC0415
+    import cns_micro_swarm as _cns_msw  # noqa: PLC0415
+
+    if server.profile != "full":
+        raise PermissionError("cns_micro_swarm_run is permitted only under the 'full' MCP profile")
+
+    primitive = str(args.get("primitive") or "").strip().lower()
+    raw_items = list(args.get("items") or [])
+    if len(raw_items) > 1000:
+        raise ValueError("items exceeds MCP per-call maximum of 1000")
+    system_prefix = str(args.get("system_prefix") or "")
+    opt_in = bool(args.get("opt_in", False))
+    scope_id = str(args.get("scope_id") or "public").strip().lower() or "public"
+    profile_override = str(args.get("profile_override") or "").strip() or None
+
+    caps_ov: dict[str, Any] = {}
+    for k in (
+        "max_agents",
+        "max_calls",
+        "max_concurrency",
+        "max_output_tokens_per_call",
+        "max_usd_per_burst",
+    ):
+        if k in args and args[k] is not None:
+            caps_ov[k] = args[k]
+
+    sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(
+        server, args, multi_user=sec_ctx["multi_user"], for_write=False
+    )
+
+    try:
+        res = _cns_msw.run_micro_swarm(
+            server.repo_root,
+            primitive=primitive,
+            items=raw_items,
+            system_prefix=system_prefix,
+            opt_in=opt_in,
+            dry_run=(not opt_in),
+            actor=server.caller_identity or server.agent,
+            mcp_profile=server.profile,
+            profile_override=profile_override,
+            scope_id=scope_id,
+            # Fail-closed PRIV-06: MCP callers can never authorize private data egress to remote endpoints.
+            owner_authorized_remote_private=False,
+            viewer=eff_viewer,
+            caps=caps_ov or None,
+        )
+    except _cns_msw.MicroSwarmError as exc:
+        raise ValueError(str(exc)) from exc
+
+    serial_results = [
+        _dc.asdict(r) if _dc.is_dataclass(r) and not isinstance(r, type) else r
+        for r in (res.get("results") or [])
+    ]
+    payload: dict[str, Any] = {
+        **res,
+        "results": serial_results,
+        "outcome_state": "done" if res.get("ok") else "denied",
+    }
+    return _scrub_host_paths_obj(payload, server.repo_root)
+
+
 def _tool_followon_add(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     sec_ctx = _security_context(server.repo_root)
     eff_viewer = _resolve_server_viewer(
@@ -16995,6 +17131,56 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
             ),
             handler=_tool_frontier_status,
         ),
+        McpToolSpec(
+            name="cns_topology_status",
+            tier="read",
+            effect_class="read",
+            idempotent_hint=True,
+            open_world_hint=False,
+            description="Inspect declarative per-role communication topology configuration and sanitized denial audit summary (read-only, PRIV-06 aware).",
+            input_schema=_schema(
+                {
+                    "topology_file": {
+                        "type": "string",
+                        "description": "Optional repo-relative topology YAML path.",
+                    },
+                    "denial_limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum recent sanitized denial audit rows (default: 20).",
+                    },
+                    "exclude_private": {
+                        "type": "boolean",
+                        "description": "Exclude local denial audit rows and redact private scope details.",
+                    },
+                }
+            ),
+            handler=_tool_topology_status,
+        ),
+        McpToolSpec(
+            name="cns_micro_swarm_status",
+            tier="read",
+            effect_class="read",
+            idempotent_hint=True,
+            open_world_hint=False,
+            description="Inspect sanitized micro-swarm burst history and aggregate token/cost telemetry (read-only, PRIV-06 aware).",
+            input_schema=_schema(
+                {
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Maximum recent burst summaries to return (default: 20).",
+                    },
+                    "exclude_private": {
+                        "type": "boolean",
+                        "description": "Exclude private burst records (enforced true for public/readonly viewers).",
+                    },
+                }
+            ),
+            handler=_tool_micro_swarm_status,
+        ),
         # ---- Tier: inbox_intake (2 blind / creator-scoped intake tools) ----
         McpToolSpec(
             name="cns_intake_add",
@@ -18048,6 +18234,68 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                 required=["card_id"],
             ),
             handler=_tool_release,
+        ),
+        McpToolSpec(
+            name="cns_micro_swarm_run",
+            tier="execution_claim",
+            effect_class="spend",
+            idempotent_hint=False,
+            open_world_hint=True,
+            description=(
+                "Run or dry-run an opt-in bounded small-model micro-swarm burst (full profile only, "
+                "ActionPolicy spend-gated, PRIV-06 remote clamping). Defaults to $0 dry-run when opt_in is false."
+            ),
+            input_schema=_schema(
+                {
+                    "primitive": {
+                        "type": "string",
+                        "enum": ["triage", "screen", "rubric_judge", "ensemble", "red_team", "duel_par"],
+                        "description": "Built-in structured micro-swarm primitive.",
+                    },
+                    "items": {
+                        "type": "array",
+                        "maxItems": 1000,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["prompt"],
+                            "properties": {
+                                "agent_id": {"type": "string"},
+                                "prompt": {"type": "string"},
+                                "role": {"type": "string"},
+                                "system_prefix": {"type": "string"},
+                                "affinity_key": {"type": "string"},
+                                "scope_id": {"type": "string"},
+                                "model_id": {"type": "string"},
+                            },
+                        },
+                        "description": "Input prompt items for the burst.",
+                    },
+                    "system_prefix": {
+                        "type": "string",
+                        "description": "Optional shared system prefix for KV prefix-cache grouping.",
+                    },
+                    "opt_in": {
+                        "type": "boolean",
+                        "description": "Explicit opt-in for execution; false/omitted executes $0 dry-run only.",
+                    },
+                    "scope_id": {
+                        "type": "string",
+                        "description": "Data scope ID (default: public; remote endpoints unconditionally clamp to public).",
+                    },
+                    "profile_override": {
+                        "type": "string",
+                        "description": "Optional LLM router profile name override.",
+                    },
+                    "max_agents": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "max_calls": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "max_concurrency": {"type": "integer", "minimum": 1, "maximum": 128},
+                    "max_output_tokens_per_call": {"type": "integer", "minimum": 1, "maximum": 4096},
+                    "max_usd_per_burst": {"type": "number", "minimum": 0},
+                },
+                required=["primitive", "items"],
+            ),
+            handler=_tool_micro_swarm_run,
         ),
     )
     return {spec.name: spec for spec in specs}

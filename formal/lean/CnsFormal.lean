@@ -114,3 +114,6 @@ import CnsFormal.ExternalEventWakeGateMatrix
 import CnsFormal.InboundWebhookGateMatrix
 import CnsFormal.CrossCnsFederatedLinkMatrix
 import CnsFormal.TransferPostureDowngradeMatrix
+import CnsFormal.MicroSwarmDispatchGateMatrix
+import CnsFormal.TopologyAccessGateMatrix
+import CnsFormal.ReplicaAffinityRouteGateMatrix

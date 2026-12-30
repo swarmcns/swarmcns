@@ -273,13 +273,13 @@ def test_cns_new_cards_batch_atomic_single_lock_render_and_security(
     """cns_new_cards_batch creates 1..50 cards in one lock + one render/validate and enforces all security gates."""
     repo = _seed_multi_epic_repo(tmp_path, num_epics=2, cards_per_epic=3, with_private_epic=False)
 
-    # Profile matrix checks: cos=90, full=92, core=20 unchanged, cloud_worker=14 unchanged, primitives=7 unchanged
+    # Profile matrix checks: cos=92, full=95, core=20 unchanged, cloud_worker=14 unchanged, primitives=7 unchanged
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
     assert "cns_new_cards_batch" not in cns_mcp.CORE_PROFILE_TOOLS
     assert len(cns_mcp.CLOUD_WORKER_PROFILE_TOOLS) == 14
     assert "cns_new_cards_batch" not in cns_mcp.CLOUD_WORKER_PROFILE_TOOLS
     assert len(cns_mcp.PRIMITIVES_PROFILE_TOOLS) == 7
-    assert len(cns_mcp.TOOL_REGISTRY) == 92
+    assert len(cns_mcp.TOOL_REGISTRY) == 95
 
     for denied_profile in ("readonly", "owner_readonly", "inbox_only", "primitives", "cloud_worker", "core"):
         dsrv = cns_mcp.CnsMcpServer(repo, profile=denied_profile)

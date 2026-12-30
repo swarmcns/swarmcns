@@ -225,6 +225,8 @@ RESERVED_CLI_COMMANDS: frozenset[str] = frozenset(
         "lease",
         "ambient",
         "openapi",
+        "topology",
+        "micro-swarm",
     }
 )
 
