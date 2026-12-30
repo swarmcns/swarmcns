@@ -19,7 +19,7 @@ When several AI agents race to solve the same hard task on one laptop, three eve
 
 Every candidate slot starts from one immutable fork commit, receives its own non-overlapping localhost port range, and can be ranked read-only by verification receipt state before a single atomic compare-and-swap merge lands the winner. All non-winning branches stay preserved by default, and dirty worktrees are never removed without first writing a verified recovery snapshot under `refs/cns-backups/*`.
 
-Teams running agents inside [Herdr](https://github.com/herdrdev/herdr) panes can install the thin `Apache-2.0` **SwarmCNS for Herdr** plugin for one-keystroke status, race comparison, board tailing, and Dashboard actions, and export privacy-filtered DAG runs in `herdr-dagr` JSON format.
+Teams running agents inside [Herdr](https://github.com/herdrdev/herdr) can install the **Apache-2.0 SwarmCNS for Herdr** integration for a native `herdr-app` GPUI-Kit cockpit (`Epics`, `Races`, `Board`, `Fleet`), desktop layout and link inspector, `herdr-core` (`hc`) `OSC 7501`/`OSC 7577` protocol bridge, agent templates, backwards-compatible Herdr TUI actions, and privacy-filtered `herdr-dagr` DAG exports.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -33,7 +33,7 @@ Teams running agents inside [Herdr](https://github.com/herdrdev/herdr) panes can
 | **Read-only verifier review** | An independent reviewer agent checks a candidate checkout | OS read-only permissions prevent accidental edits to source files while keeping cleanup automatic on unlock |
 | **Evil-merge detection** | A PR contains a merge commit with manual edits | `cns merge-audit` flags any file touched outside automatic conflict regions before review sign-off |
 | **Safe workspace cleanup** | A developer discards or prunes stale linked worktrees | Dirty trees refuse deletion unless a verified `refs/cns-backups/*` snapshot commit exists first |
-| **Herdr terminal cockpit** | Engineers run Claude Code, Codex, or OpenCode side-by-side in Herdr | Pane actions launch `cns top`, race comparisons, board tails, and the local Dashboard with zero internal protocol coupling |
+| **Herdr v2 cockpit & `hc` bridge** | Engineers run Claude Code, Codex, or OpenCode side-by-side in `herdr-app` and `herdr-core` | Native GPUI-Kit tabs, pane badges, `cns+repo://` link inspector, `OSC 7501`/`7577` framing, and `hc` board relay run directly in the desktop workspace |
 
 [↑ Back to Top](#table-of-contents)
 
@@ -136,17 +136,34 @@ cns merge-audit --strict main~10..HEAD
 cns check-pr --audit-merges
 ```
 
-### Step 5: Install the Thin Herdr Plugin & Export `herdr-dagr` JSON
+### Step 5: Install SwarmCNS for Herdr v2 & Export `herdr-dagr` JSON
 
-Install the `Apache-2.0` Herdr plugin and export a privacy-safe DAG run file:
+Install the native `herdr-app` GPUI-Kit mod (`mods/swarmcns/`), cockpit layout (`layouts/swarmcns.json`), and `herdr-core` agent templates (`templates/cns-{worker,verifier}.md`), then validate or verify parity:
 
 ```sh
-# Install the thin SwarmCNS plugin for Herdr
+# Install native Herdr v2 mod, cockpit layout, and hc agent templates
+sh plugins/herdr-swarmcns/scripts/install-herdr-v2.sh
+
+# Verify installed Herdr v2 files match the bundled source byte-for-byte
+sh plugins/herdr-swarmcns/scripts/install-herdr-v2.sh --check
+
+# Validate the GPUI-Kit mod with herdr-app (when installed)
+herdr-app check plugins/herdr-swarmcns/mods/swarmcns
+```
+
+For classic Herdr TUI users, the backwards-compatible `herdr-plugin.toml` bundle installs into `~/.config/herdr/plugins/swarmcns.cns/` (preserving `+x` on both `.sh` and `.py` scripts):
+
+```sh
+# Install classic Herdr TUI actions + hc-cns-bridge.py
 python3 scripts/install_plugin.py --target herdr
 
-# Verify the installed Herdr plugin parity
+# Verify installed Herdr TUI bundle parity and executable bits
 python3 scripts/install_plugin.py --target herdr --check
+```
 
+Export public epics and cards as privacy-filtered `herdr-dagr` JSON:
+
+```sh
 # Export public epics and cards as herdr-dagr JSON
 cns export --format herdr-dagr --out herdr-dag.json
 ```
@@ -204,7 +221,12 @@ Both new tools are registered strictly in the `read` tier — available on `read
 - **`framework/cns_worktree_race.py`:** Pure-stdlib race manifest store (`0o600` under gitignored `.cns-local/worktree_races/`), `fork_sha`-anchored comparison, verification receipt binding, atomic CAS merge via detached worktree, and safe loser archival.
 - **`framework/cns_merge_audit.py`:** Pure-stdlib merge auditor powered by `git merge-tree --write-tree --name-only`. Fails closed with `git_version_unsupported` when Git is older than `2.38`.
 - **`framework/cns_dagr_export.py`:** Pure-stdlib `herdr-dagr` JSON adapter with evidence-tier mapping (`verified`, `reported`, `heuristic`, `asserted`). Excludes private epics and cards by default and refuses writing private data into tracked Git paths even when `--include-private` is passed.
-- **`plugins/herdr-swarmcns/`:** Thin `Apache-2.0` plugin (`herdr-plugin.toml`, `min_herdr_version = "0.7.4"`, macOS and Linux) wrapping standard `cns` shell actions (`top`, `status`, `race-compare`, `board-tail`, `dashboard`) without coupling to unstable internal Herdr APIs.
+- **`plugins/herdr-swarmcns/`:** Complete `Apache-2.0` Herdr v2 integration plus classic TUI compatibility (`min_herdr_version = "0.7.4"`, macOS and Linux):
+  - **Native `herdr-app` mod (`mods/swarmcns/`):** GPUI-Kit multi-role view (`panel`, `header`, `pane`, `overlay`) with standalone `_cns/`/`_eos/`, `.cns-board/messages.jsonl`, and `.cns-local/worktree_races/*.json` parsing, `PRIV-06` filtering, secret redaction, `checking()` guard, hidden-window pause/resume, `FolderWatch` cleanup, and `link.js` terminal link handler (`cns+repo://`, card paths, board logs).
+  - **Layout, keys & recipe:** `layouts/swarmcns.json` (draggable header, `spaces`/`agents`/`tabs`, pane headers, right-docked 340 px cockpit, `link_handlers: ["swarmcns"]`), non-colliding `keys.json` (`alt-shift-*`), and 6-section `RECIPE.md`.
+  - **Native `herdr-core` (`hc`) bridge (`scripts/hc-cns-bridge.py`):** Pure-stdlib Python 3 implementation of `OSC 7577` SHA-256 authenticated resume (`±60s` window, canonical base64 UTF-8, `<= 8192` bytes), `OSC 7501` status updates, `spawn-worker`, `launch-race`, `relay-board` (skipping `blocked` terminals unless `--force`), `sync-labels`, and `PRIV-06`-filtered `snapshot`.
+  - **Agent templates & installer:** `templates/cns-worker.md`, `templates/cns-verifier.md`, and zero-dependency POSIX `scripts/install-herdr-v2.sh` (`--dry-run`, `--check`, `--upgrade`, `--skip-templates`).
+  - **Classic Herdr TUI actions (`herdr-plugin.toml`):** Five shell wrappers (`top`, `status`, `race-compare`, `board-tail`, `dashboard`), with `cns-top.sh` emitting `OSC 7577` resume frames automatically when `OSC7577_TOKEN` is set.
 
 ### 5.6 Operational Limits
 

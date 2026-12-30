@@ -1,0 +1,57 @@
+{
+  "name": "swarmcns",
+  "title": "SwarmCNS",
+  "description": "Live SwarmCNS cockpit, worktree race monitor, board relay, fleet correlator, and terminal link inspector for Herdr v2.",
+  "version": "2.16.1",
+  "license": "Apache-2.0",
+  "place": "right",
+  "size": 340,
+  "focusable": true,
+  "link_handlers": [
+    {
+      "kind": "url",
+      "pattern": "^cns\\+repo://"
+    },
+    {
+      "kind": "file",
+      "pattern": "(?:^|/)specs/EPIC_[^/]+/_(?:cns|eos)/work/[^/]+\\.md$"
+    },
+    {
+      "kind": "file",
+      "pattern": "(?:^|/)\\.cns-board/[^/]+\\.jsonl$"
+    }
+  ],
+  "palette": [
+    {
+      "title": "SwarmCNS: Open Inspector",
+      "command": "mod.open",
+      "args": {
+        "name": "swarmcns"
+      },
+      "words": "cns swarm epic card inspector overlay"
+    },
+    {
+      "title": "SwarmCNS: Toggle Cockpit Panel",
+      "command": "layout.toggle",
+      "args": {
+        "id": "swarmcns-panel"
+      },
+      "words": "cns swarm panel sidebar"
+    },
+    {
+      "title": "SwarmCNS: Refresh Workspace",
+      "command": "swarmcns.refresh",
+      "words": "cns reload sync epics board"
+    },
+    {
+      "title": "SwarmCNS: Show Worktree Races",
+      "command": "swarmcns.tab_races",
+      "words": "cns worktree race ports compare"
+    },
+    {
+      "title": "SwarmCNS: Show Board Feed",
+      "command": "swarmcns.tab_board",
+      "words": "cns board messages relay"
+    }
+  ]
+}

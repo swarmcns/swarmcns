@@ -670,7 +670,7 @@ def _target_file_mode(target: str, bundle_dir: Path, install_dir: Path, dest: Pa
             src = bundle_dir / rel
             is_script = (
                 (target == "antigravity" and rel.parts and rel.parts[0] == "hooks" and dest.suffix in (".py", ".sh"))
-                or (target == "herdr" and rel.parts and rel.parts[0] == "scripts" and dest.suffix == ".sh")
+                or (target == "herdr" and rel.parts and rel.parts[0] == "scripts" and dest.suffix in (".sh", ".py"))
             )
             if is_script or (src.is_file() and bool(src.stat().st_mode & stat.S_IXUSR)):
                 return 0o755
@@ -1083,7 +1083,7 @@ def upgrade_installed_plugins(
             prefix=item["prefix"],
             dry_run=dry_run,
             upgrade=True,
-            bundle_dir=src_bundle,
+            bundle_dir=bundle_dir,
             cns_home=cns_home,
         )
         results.append(res)

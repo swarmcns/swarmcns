@@ -1,0 +1,19 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="SwarmCNS">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#11161c" stroke="#2a3542" stroke-width="2"/>
+  <g stroke="#2dd4bf" stroke-width="2.5" stroke-linecap="round" opacity="0.85">
+    <line x1="32" y1="18" x2="18" y2="30"/>
+    <line x1="32" y1="18" x2="46" y2="30"/>
+    <line x1="18" y1="30" x2="24" y2="46"/>
+    <line x1="46" y1="30" x2="40" y2="46"/>
+    <line x1="24" y1="46" x2="40" y2="46"/>
+    <line x1="18" y1="30" x2="46" y2="30" stroke="#38bdf8" stroke-width="1.8" opacity="0.7"/>
+    <line x1="32" y1="18" x2="32" y2="30" stroke="#34d399" stroke-width="1.8" opacity="0.8"/>
+  </g>
+  <circle cx="32" cy="18" r="5" fill="#2dd4bf"/>
+  <circle cx="18" cy="30" r="4.5" fill="#38bdf8"/>
+  <circle cx="46" cy="30" r="4.5" fill="#34d399"/>
+  <circle cx="24" cy="46" r="4.2" fill="#f59e0b"/>
+  <circle cx="40" cy="46" r="4.2" fill="#2dd4bf"/>
+  <circle cx="32" cy="30" r="3" fill="#e6edf3"/>
+</svg>

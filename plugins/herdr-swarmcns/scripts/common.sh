@@ -37,3 +37,43 @@ cns_herdr_resolve_repo() {
         pwd
     fi
 }
+
+cns_herdr_resolve_hc() {
+    if [ -n "${HC_BIN:-}" ]; then
+        if [ -x "$HC_BIN" ]; then
+            printf '%s\n' "$HC_BIN"
+            return 0
+        fi
+        printf 'Error: HC_BIN is set to "%s", which is not executable.\n' "$HC_BIN" >&2
+        return 127
+    fi
+
+    if command -v hc >/dev/null 2>&1; then
+        command -v hc
+        return 0
+    fi
+
+    printf "Error: herdr-core CLI ('hc') not found on PATH.\n" >&2
+    return 127
+}
+
+cns_herdr_parent_terminal() {
+    if [ -n "${HC_TERMINAL_ID:-}" ]; then
+        printf '%s\n' "$HC_TERMINAL_ID"
+        return 0
+    fi
+    return 1
+}
+
+cns_herdr_resolve_python() {
+    if [ -n "${PYTHON_BIN:-}" ] && [ -x "$PYTHON_BIN" ]; then
+        printf '%s\n' "$PYTHON_BIN"
+        return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        command -v python3
+        return 0
+    fi
+    printf "Error: python3 not found on PATH.\n" >&2
+    return 127
+}

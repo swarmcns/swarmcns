@@ -1,0 +1,26 @@
+{
+  "global": {
+    "alt-shift-c": {
+      "command": "layout.toggle",
+      "args": {
+        "id": "swarmcns-panel"
+      }
+    },
+    "alt-shift-s": {
+      "command": "mod.open",
+      "args": {
+        "name": "swarmcns"
+      }
+    },
+    "alt-shift-w": "swarmcns.tab_races",
+    "alt-shift-b": "swarmcns.tab_board"
+  },
+  "mod:swarmcns": {
+    "1": "swarmcns.tab_epics",
+    "2": "swarmcns.tab_races",
+    "3": "swarmcns.tab_board",
+    "4": "swarmcns.tab_fleet",
+    "r": "swarmcns.refresh",
+    "escape": "overlay.close"
+  }
+}

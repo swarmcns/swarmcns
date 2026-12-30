@@ -1,0 +1,129 @@
+{
+  "id": "root",
+  "type": "column",
+  "title": "SwarmCNS Cockpit",
+  "titlebar": "none",
+  "traffic_lights": [12, 14],
+  "preview": "mods/swarmcns/preview.svg",
+  "link_handlers": [
+    "swarmcns"
+  ],
+  "background": "chrome",
+  "options": {
+    "compact_cards": {
+      "kind": "switch",
+      "label": "Compact cards",
+      "description": "Use tighter spacing for epic cards and race rows in the SwarmCNS panel.",
+      "default": false
+    },
+    "show_ports": {
+      "kind": "switch",
+      "label": "Show worktree ports",
+      "description": "Display disjoint localhost port badges in pane headers and race slots.",
+      "default": true
+    },
+    "panel_width": {
+      "kind": "choice",
+      "label": "Cockpit panel width",
+      "description": "Initial width of the docked SwarmCNS panel.",
+      "default": "340",
+      "choices": [
+        { "value": "300", "label": "Narrow (300px)" },
+        { "value": "340", "label": "Standard (340px)" },
+        { "value": "420", "label": "Wide (420px)" }
+      ],
+      "set": {
+        "300": { "swarmcns-panel": { "size": { "px": 300 } } },
+        "340": { "swarmcns-panel": { "size": { "px": 340 } } },
+        "420": { "swarmcns-panel": { "size": { "px": 420 } } }
+      }
+    }
+  },
+  "children": [
+    {
+      "id": "swarmcns-header",
+      "type": "block",
+      "size": { "px": 38 },
+      "window_drag": true,
+      "content": {
+        "mod": "swarmcns",
+        "props": { "role": "header" }
+      }
+    },
+    {
+      "id": "swarmcns-body",
+      "type": "row",
+      "divider": { "width": 1, "color": "border", "hover": "accent" },
+      "children": [
+        {
+          "id": "sidebar",
+          "type": "column",
+          "size": { "px": 220 },
+          "min": 44,
+          "max": 420,
+          "divider": { "width": 1, "color": "border" },
+          "children": [
+            {
+              "id": "herdr-spaces",
+              "type": "block",
+              "size": { "weight": 2 },
+              "content": { "mod": "spaces" }
+            },
+            {
+              "id": "herdr-agents",
+              "type": "block",
+              "size": { "weight": 3 },
+              "content": { "mod": "agents" }
+            }
+          ]
+        },
+        {
+          "id": "swarmcns-workspace",
+          "type": "column",
+          "size": { "weight": 1 },
+          "children": [
+            {
+              "id": "herdr-tabs",
+              "type": "block",
+              "size": { "px": 32 },
+              "content": { "mod": "tabs" }
+            },
+            {
+              "id": "herdr-panes",
+              "type": "block",
+              "content": {
+                "tab": "active",
+                "pane": {
+                  "gap": 6,
+                  "radius": 6,
+                  "border": { "width": 1, "color": "border" },
+                  "focus": { "width": 1, "color": "accent" },
+                  "header": {
+                    "content": {
+                      "mod": "swarmcns",
+                      "props": { "role": "pane" }
+                    },
+                    "height": 28,
+                    "position": "top",
+                    "reveal": "always"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "swarmcns-panel",
+          "type": "block",
+          "size": { "px": 340 },
+          "min": 240,
+          "max": 560,
+          "content": {
+            "mod": "swarmcns",
+            "props": { "role": "panel" }
+          }
+        }
+      ]
+    }
+  ]
+}
