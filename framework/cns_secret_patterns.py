@@ -136,6 +136,34 @@ HARD_NEVER_COMMIT_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Payment card PAN", _PAN_RE),
 )
 
+_URL_WITH_QUERY_RE: re.Pattern[str] = re.compile(
+    r"(https?://[^\s\"'<>?#]+)\?([^\s\"'<>#]+)",
+    re.IGNORECASE,
+)
+
+_SENSITIVE_QUERY_PARAM_RE: re.Pattern[str] = re.compile(
+    r"(?i)([?&](?:api[_-]?key|x-api-key|x-goog-api-key|key|token|access[_-]?token|auth|secret|signature|sig)=)([^&#\s\"'<>]+)"
+)
+
+REPLICA_ENV_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "vLLM API key assignment",
+        re.compile(r"\b(VLLM_API_KEY\s*[:=]\s*['\"]?)([^\s'\",;]{4,})", re.IGNORECASE),
+    ),
+    (
+        "SGLang API key assignment",
+        re.compile(r"\b(SGLANG_API_KEY\s*[:=]\s*['\"]?)([^\s'\",;]{4,})", re.IGNORECASE),
+    ),
+    (
+        "llama.cpp API key assignment",
+        re.compile(r"\b(LLAMACPP_API_KEY\s*[:=]\s*['\"]?)([^\s'\",;]{4,})", re.IGNORECASE),
+    ),
+    (
+        "Custom replica API key assignment",
+        re.compile(r"\b([A-Z][A-Z0-9_]*_API_KEY\s*[:=]\s*['\"]?)([^\s'\",;]{8,})"),
+    ),
+)
+
 # ``/home/linuxbrew/`` is the canonical shared Homebrew-on-Linux prefix (a system account, not a
 # personal home directory), so it is excluded.
 LOCAL_HOME_PATH_PATTERN: re.Pattern[str] = re.compile(
@@ -373,11 +401,30 @@ def redact_secret_tokens(text: str | None, *, replacement: str = "[REDACTED]") -
     return (cleaned, total)
 
 
+def redact_url_query_string(text: str) -> str:
+    """Strip query strings from ``http(s)://`` URLs in ``text`` while preserving scheme, host, and path."""
+    if not text:
+        return ""
+    return _URL_WITH_QUERY_RE.sub(r"\1?[REDACTED]", str(text))
+
+
+def redact_replica_secrets(text: str) -> str:
+    """Scrub self-hosted replica API key env assignments (VLLM/SGLANG/LLAMACPP) and sensitive URL query params."""
+    if not text:
+        return ""
+    cleaned = str(text)
+    for _label, pat in REPLICA_ENV_SECRET_PATTERNS:
+        cleaned = pat.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1[REDACTED]", cleaned)
+    return cleaned
+
+
 def redact_secrets(text: str) -> str:
     """Replace secrets, hard-never-commit PII, and local home paths in ``text`` with ``[REDACTED]``."""
     if not text:
         return ""
     cleaned, _ = redact_secret_tokens(text)
+    cleaned = redact_replica_secrets(cleaned)
     cleaned = LOCAL_HOME_PATH_PATTERN.sub("[REDACTED]", cleaned)
     for label, pat in HARD_NEVER_COMMIT_PII_PATTERNS:
         kind = _PII_KIND_BY_LABEL.get(label, "pii")
@@ -412,12 +459,15 @@ __all__ = [
     "HARD_NEVER_COMMIT_PII_PATTERNS",
     "LOCAL_HOME_PATH_PATTERN",
     "PII_PATTERNS",
+    "REPLICA_ENV_SECRET_PATTERNS",
     "SECRET_PATTERNS",
     "has_pii",
     "has_raw_credential",
     "is_synthetic_fixture_path",
+    "redact_replica_secrets",
     "redact_secret_tokens",
     "redact_secrets",
+    "redact_url_query_string",
     "scan_pii",
     "scan_secrets",
 ]

@@ -27,6 +27,7 @@ import copy
 import dataclasses
 from dataclasses import dataclass, field
 import hmac
+import http.client
 import http.server
 import inspect
 import ipaddress
@@ -87,6 +88,7 @@ TASK_SURFACES: tuple[str, ...] = (
     "headless_worker",
     "cross_model_verifier",
     "summarizer_and_digest",
+    "micro_swarm",
 )
 RESERVED_TASK_SURFACES: tuple[str, ...] = ("companion_node",)
 ALL_TASK_SURFACES: tuple[str, ...] = (*TASK_SURFACES, *RESERVED_TASK_SURFACES)
@@ -111,6 +113,7 @@ SURFACE_MIN_RESPONSE_TOKENS_FALLBACK: dict[str, int] = {
     "headless_worker": 8192,
     "cross_model_verifier": 4096,
     "summarizer_and_digest": 4096,
+    "micro_swarm": 1024,
 }
 
 SAFE_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
@@ -223,6 +226,21 @@ PROVIDER_CAPABILITIES_FALLBACK: dict[str, dict[str, Any]] = {
     },
     "ollama": dict(_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK),
     "lmstudio": dict(_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK),
+    "vllm": {
+        **_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK,
+        "supports_json_mode": True,
+        "max_tokens_param": "max_tokens",
+    },
+    "sglang": {
+        **_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK,
+        "supports_json_mode": True,
+        "max_tokens_param": "max_tokens",
+    },
+    "llamacpp": {
+        **_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK,
+        "supports_json_mode": True,
+        "max_tokens_param": "max_tokens",
+    },
     "deepseek": {
         **_OPEN_WEIGHTS_COMPAT_CAPABILITY_FALLBACK,
         "default_ceremony_hint": "C0",
@@ -503,7 +521,54 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
     },
 ]
 
-PROVIDER_MAP: dict[str, dict[str, Any]] = {p["id"]: p for p in PROVIDER_CATALOG}
+SELF_HOSTED_PROVIDER_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "vllm",
+        "label": "vLLM (Self-Hosted OpenAI-Compatible, $0)",
+        "kind": "openai_compat",
+        "cost_tier": "zero",
+        "default_base_url": "http://127.0.0.1:8000/v1",
+        "default_model": "Qwen/Qwen2.5-7B-Instruct",
+        "default_api_key_env": "VLLM_API_KEY",
+        "requires_key": False,
+        "local_detect": True,
+        "supports_reasoning": True,
+        "supports_streaming": True,
+        "notes": "Connects to local or operator-pinned vLLM OpenAI-compatible server with prefix caching and structured_outputs.",
+    },
+    {
+        "id": "sglang",
+        "label": "SGLang (Self-Hosted RadixAttention, $0)",
+        "kind": "openai_compat",
+        "cost_tier": "zero",
+        "default_base_url": "http://127.0.0.1:30000/v1",
+        "default_model": "Qwen/Qwen2.5-7B-Instruct",
+        "default_api_key_env": "SGLANG_API_KEY",
+        "requires_key": False,
+        "local_detect": True,
+        "supports_reasoning": True,
+        "supports_streaming": True,
+        "notes": "Connects to local or operator-pinned SGLang server with RadixAttention KV prefix caching and guided_regex.",
+    },
+    {
+        "id": "llamacpp",
+        "label": "llama.cpp Server (Local Models, $0)",
+        "kind": "openai_compat",
+        "cost_tier": "zero",
+        "default_base_url": "http://127.0.0.1:8080/v1",
+        "default_model": "local-model",
+        "default_api_key_env": "LLAMACPP_API_KEY",
+        "requires_key": False,
+        "local_detect": True,
+        "supports_reasoning": True,
+        "supports_streaming": True,
+        "notes": "Connects to local llama.cpp llama-server with GBNF grammar constraints.",
+    },
+]
+
+ALL_PROVIDER_CATALOG: list[dict[str, Any]] = [*PROVIDER_CATALOG, *SELF_HOSTED_PROVIDER_PRESETS]
+
+PROVIDER_MAP: dict[str, dict[str, Any]] = {p["id"]: p for p in ALL_PROVIDER_CATALOG}
 
 _OFFICIAL_PROVIDER_HOSTS: frozenset[str] = frozenset(
     {
@@ -587,6 +652,7 @@ class LlmResult:
     latency_ms: int = 0
     hops_attempted: list[dict[str, Any]] = field(default_factory=list)
     usage_recorded: bool = False
+    replica_id: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -840,7 +906,7 @@ def infer_cost_tier(
                 return "zero"
         except ValueError:
             pass
-    if prov in ("ollama", "lmstudio"):
+    if prov in ("ollama", "lmstudio", "vllm", "sglang", "llamacpp"):
         return "zero"
     low_m = str(model or "").strip().lower()
     if low_m:
@@ -944,15 +1010,80 @@ def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str
     return None
 
 
-def validate_outbound_llm_url(
+_LOCAL_ONLY_PROVIDER_IDS: frozenset[str] = frozenset({
+    "ollama",
+    "lmstudio",
+    "vllm",
+    "sglang",
+    "llamacpp",
+})
+
+_CLOUD_METADATA_V6_NETS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
+_ALIBABA_METADATA_V4 = ipaddress.ip_address("100.100.100.200")
+
+
+def _is_strictly_loopback_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.sixtofour is not None or ip_obj.teredo is not None:
+            return False
+        if ip_obj.ipv4_mapped is not None:
+            return bool(ip_obj.ipv4_mapped.is_loopback)
+    return bool(ip_obj.is_loopback)
+
+
+def _is_cloud_metadata_ip_hard(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    target: ipaddress.IPv4Address | ipaddress.IPv6Address = ip_obj
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        target = ip_obj.ipv4_mapped
+    if isinstance(target, ipaddress.IPv4Address):
+        return (target in _METADATA_V4_NET) or (target == _ALIBABA_METADATA_V4)
+    return any(target in net for net in _CLOUD_METADATA_V6_NETS) or target.is_link_local
+
+
+def _ip_in_allowed_lan_cidrs(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    allowed_lan_cidrs: Sequence[str],
+) -> bool:
+    if not allowed_lan_cidrs:
+        return False
+    target: ipaddress.IPv4Address | ipaddress.IPv6Address = ip_obj
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        target = ip_obj.ipv4_mapped
+    if _is_cloud_metadata_ip_hard(target) or target.is_unspecified or target.is_multicast or target.is_reserved:
+        return False
+    if not target.is_private or target.is_loopback:
+        return False
+    for raw_cidr in allowed_lan_cidrs:
+        try:
+            net = ipaddress.ip_network(str(raw_cidr).strip(), strict=False)
+        except ValueError:
+            continue
+        if net.version == target.version and target in net:
+            # Never honor a CIDR that overlaps cloud metadata space.
+            if isinstance(net, ipaddress.IPv4Network) and (
+                net.overlaps(_METADATA_V4_NET) or _ALIBABA_METADATA_V4 in net
+            ):
+                continue
+            if isinstance(net, ipaddress.IPv6Network) and any(net.overlaps(mn) for mn in _CLOUD_METADATA_V6_NETS):
+                continue
+            return True
+    return False
+
+
+def resolve_and_validate_outbound_llm_url(
     url: str,
     *,
     provider: str = "",
     allow_loopback_http: bool = False,
+    allow_private_lan_cidrs: Sequence[str] = (),
+    allow_insecure_lan_http: bool = False,
     resolve_dns: bool = True,
     _allow_official_dns_fallback_for_mocked_transport: bool = False,
-) -> str:
-    """Validate an LLM endpoint URL against SSRF, scheme, loopback, and DNS rules."""
+) -> tuple[str, list[str]]:
+    """Validate an LLM endpoint URL and return ``(cleaned_url, validated_ips)`` for IP-pinning."""
     if not isinstance(url, str):
         raise LlmRouterConfigError("Endpoint URL must be a string", code="invalid_url")
     if _has_control_chars(url):
@@ -982,15 +1113,21 @@ def validate_outbound_llm_url(
         raise LlmRouterConfigError("Endpoint URL is missing a valid hostname", code="invalid_host")
 
     prov = str(provider or "").strip().lower()
-    is_loopback_host = hostname in LOOPBACK_HOSTS
-    if prov in ("ollama", "lmstudio") and not is_loopback_host:
+    unquoted_host = urllib.parse.unquote(hostname)
+    parsed_literal = _parse_ip_with_optional_scope(unquoted_host)
+    is_loopback_host = hostname in LOOPBACK_HOSTS or (
+        parsed_literal is not None and not parsed_literal[1] and _is_strictly_loopback_ip(parsed_literal[0])
+    )
+    has_lan_opt_in = bool(allow_private_lan_cidrs)
+
+    if prov in ("ollama", "lmstudio") and not is_loopback_host and not has_lan_opt_in:
         raise LlmRouterSSRFError(
             f"Local provider {prov!r} requires a loopback URL (127.0.0.1 / localhost / ::1), got {hostname!r}",
             code="ssrf_loopback_required",
         )
 
     if is_loopback_host:
-        if not (allow_loopback_http or prov in ("ollama", "lmstudio", "openai_compat")):
+        if not (allow_loopback_http or prov in (*_LOCAL_ONLY_PROVIDER_IDS, "openai_compat")):
             raise LlmRouterSSRFError(
                 f"Blocked loopback host {hostname!r} for remote provider {prov or 'custom'!r}",
                 code="ssrf_loopback_denied",
@@ -1000,23 +1137,52 @@ def validate_outbound_llm_url(
                 f"Loopback URL must use http:// or https:// (got {scheme or 'none'}://)",
                 code="ssrf_scheme_denied",
             )
-        return cleaned.rstrip("/")
-
-    if scheme != "https":
-        raise LlmRouterSSRFError(
-            f"Remote LLM URL must use https:// (got {scheme or 'none'}://)",
-            code="ssrf_scheme_denied",
-        )
-
-    unquoted_host = urllib.parse.unquote(hostname)
-    parsed_literal = _parse_ip_with_optional_scope(unquoted_host)
-    if parsed_literal is not None:
-        ip_obj, scope = parsed_literal
-        reason = "scoped IPv6 literal" if scope else (_is_blocked_ip(ip_obj) or "direct IP literal")
-        raise LlmRouterSSRFError(
-            f"Blocked {reason} in remote LLM URL",
-            code="ssrf_ip_denied",
-        )
+        if parsed_literal is not None:
+            ip_obj, scope = parsed_literal
+            if scope or not _is_strictly_loopback_ip(ip_obj):
+                raise LlmRouterSSRFError(
+                    f"Blocked non-loopback literal IP {hostname!r} for loopback host",
+                    code="ssrf_non_loopback_resolution",
+                )
+            return cleaned.rstrip("/"), [str(ip_obj)]
+        if not resolve_dns:
+            return cleaned.rstrip("/"), []
+        target_port = port or (443 if scheme == "https" else 80)
+        try:
+            addr_infos = socket.getaddrinfo(hostname, target_port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise LlmRouterSSRFError(
+                f"DNS resolution failed for loopback host {hostname!r}: {exc}",
+                code="ssrf_dns_failed",
+            ) from exc
+        if not addr_infos:
+            raise LlmRouterSSRFError(
+                f"DNS resolution returned no addresses for loopback host {hostname!r}",
+                code="ssrf_dns_empty",
+            )
+        loopback_ips: list[str] = []
+        seen_lb: set[str] = set()
+        for info in addr_infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            raw_ip = str(sockaddr[0])
+            if raw_ip in seen_lb:
+                continue
+            seen_lb.add(raw_ip)
+            parsed_res = _parse_ip_with_optional_scope(raw_ip)
+            if parsed_res is None or parsed_res[1] or not _is_strictly_loopback_ip(parsed_res[0]):
+                raise LlmRouterSSRFError(
+                    f"Blocked non-loopback IP resolution {raw_ip!r} for loopback host {hostname!r}",
+                    code="ssrf_non_loopback_resolution",
+                )
+            loopback_ips.append(str(parsed_res[0]))
+        if not loopback_ips:
+            raise LlmRouterSSRFError(
+                f"DNS resolution returned no valid loopback addresses for {hostname!r}",
+                code="ssrf_dns_empty",
+            )
+        return cleaned.rstrip("/"), loopback_ips
 
     if hostname in _BLOCKED_HOSTNAMES or hostname.endswith((".localhost", ".local", ".internal")):
         raise LlmRouterSSRFError(
@@ -1024,15 +1190,46 @@ def validate_outbound_llm_url(
             code="ssrf_host_denied",
         )
 
-    if not resolve_dns:
-        return cleaned.rstrip("/")
+    # Literal IP check (cloud metadata ALWAYS blocked; private LAN only when explicitly pinned).
+    if parsed_literal is not None:
+        ip_obj, scope = parsed_literal
+        if scope:
+            raise LlmRouterSSRFError("Blocked scoped IPv6 literal in remote LLM URL", code="ssrf_ip_denied")
+        if _is_cloud_metadata_ip_hard(ip_obj):
+            raise LlmRouterSSRFError("Blocked link-local/metadata IP in LLM URL", code="ssrf_ip_denied")
+        if _ip_in_allowed_lan_cidrs(ip_obj, allow_private_lan_cidrs):
+            if scheme == "http" and not allow_insecure_lan_http:
+                raise LlmRouterSSRFError(
+                    "Private-LAN replica requires https:// unless allow_insecure_lan_http=true in local 0o600 config",
+                    code="ssrf_scheme_denied",
+                )
+            if scheme not in ("http", "https"):
+                raise LlmRouterSSRFError(
+                    f"Private-LAN LLM URL must use http:// or https:// (got {scheme or 'none'}://)",
+                    code="ssrf_scheme_denied",
+                )
+            return cleaned.rstrip("/"), [str(ip_obj)]
+        reason = _is_blocked_ip(ip_obj) or "direct IP literal"
+        raise LlmRouterSSRFError(
+            f"Blocked {reason} in remote LLM URL",
+            code="ssrf_ip_denied",
+        )
 
-    target_port = port or 443
+    if scheme != "https" and not (scheme == "http" and has_lan_opt_in and allow_insecure_lan_http):
+        raise LlmRouterSSRFError(
+            f"Remote LLM URL must use https:// (got {scheme or 'none'}://)",
+            code="ssrf_scheme_denied",
+        )
+
+    if not resolve_dns:
+        return cleaned.rstrip("/"), []
+
+    target_port = port or (443 if scheme == "https" else 80)
     try:
         addr_infos = socket.getaddrinfo(hostname, target_port, type=socket.SOCK_STREAM)
     except OSError as exc:
         if _allow_official_dns_fallback_for_mocked_transport and hostname in _OFFICIAL_PROVIDER_HOSTS:
-            return cleaned.rstrip("/")
+            return cleaned.rstrip("/"), []
         raise LlmRouterSSRFError(
             f"DNS resolution failed for LLM host {hostname!r}: {exc}",
             code="ssrf_dns_failed",
@@ -1044,7 +1241,9 @@ def validate_outbound_llm_url(
             code="ssrf_dns_empty",
         )
 
+    validated_ips: list[str] = []
     seen_ips: set[str] = set()
+    all_pinned_lan = True
     for info in addr_infos:
         sockaddr = info[4]
         if not sockaddr:
@@ -1065,14 +1264,53 @@ def validate_outbound_llm_url(
                 f"Blocked scoped IPv6 resolution for {hostname!r}",
                 code="ssrf_dns_scoped",
             )
+        if _is_cloud_metadata_ip_hard(ip_obj):
+            raise LlmRouterSSRFError(
+                f"Blocked DNS resolution to link-local/metadata IP for {hostname!r}",
+                code="ssrf_dns_private_ip",
+            )
+        if _ip_in_allowed_lan_cidrs(ip_obj, allow_private_lan_cidrs):
+            validated_ips.append(str(ip_obj))
+            continue
+        all_pinned_lan = False
         reason = _is_blocked_ip(ip_obj)
         if reason is not None:
             raise LlmRouterSSRFError(
                 f"Blocked DNS resolution to {reason} for {hostname!r}",
                 code="ssrf_dns_private_ip",
             )
+        validated_ips.append(str(ip_obj))
 
-    return cleaned.rstrip("/")
+    if scheme == "http" and not (all_pinned_lan and validated_ips and allow_insecure_lan_http):
+        raise LlmRouterSSRFError(
+            f"Remote LLM URL must use https:// (got http:// for {hostname!r})",
+            code="ssrf_scheme_denied",
+        )
+
+    return cleaned.rstrip("/"), validated_ips
+
+
+def validate_outbound_llm_url(
+    url: str,
+    *,
+    provider: str = "",
+    allow_loopback_http: bool = False,
+    allow_private_lan_cidrs: Sequence[str] = (),
+    allow_insecure_lan_http: bool = False,
+    resolve_dns: bool = True,
+    _allow_official_dns_fallback_for_mocked_transport: bool = False,
+) -> str:
+    """Validate an LLM endpoint URL against SSRF, scheme, loopback, and DNS rules."""
+    cleaned, _ips = resolve_and_validate_outbound_llm_url(
+        url,
+        provider=provider,
+        allow_loopback_http=allow_loopback_http,
+        allow_private_lan_cidrs=allow_private_lan_cidrs,
+        allow_insecure_lan_http=allow_insecure_lan_http,
+        resolve_dns=resolve_dns,
+        _allow_official_dns_fallback_for_mocked_transport=_allow_official_dns_fallback_for_mocked_transport,
+    )
+    return cleaned
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -1098,19 +1336,86 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
-def _build_llm_opener(*, is_loopback: bool) -> urllib.request.OpenerDirector:
-    """Build an ``OpenerDirector`` with proxy bypass on loopback and redirects disabled."""
+class _PinnedLANHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection pinned strictly to an operator-authorized private-LAN IP."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_ip: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        connect_host = self._pinned_ip or self.host
+        self.sock = socket.create_connection((connect_host, self.port), self.timeout, self.source_address)
+
+
+class _PinnedLANHTTPHandler(urllib.request.HTTPHandler):
+    """HTTPHandler used ONLY when operator-pinned private-LAN HTTP is explicitly authorized."""
+
+    def __init__(self, *, pinned_ips: dict[str, str]) -> None:
+        super().__init__()
+        self._pinned_ips = pinned_ips
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        parsed = urllib.parse.urlsplit(req.full_url)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        pinned_ip = self._pinned_ips.get(host)
+        if not pinned_ip:
+            raise LlmRouterSSRFError(
+                f"Refusing unpinned HTTP connection to {host!r}",
+                code="ssrf_unpinned_ip",
+            )
+
+        def _make_conn(conn_host: str, timeout: float = socket._GLOBAL_DEFAULT_TIMEOUT, **kw: Any) -> _PinnedLANHTTPConnection:  # type: ignore[assignment]
+            return _PinnedLANHTTPConnection(conn_host, timeout=timeout, pinned_ip=pinned_ip, **kw)
+
+        return self.do_open(_make_conn, req)
+
+
+def _build_llm_opener(
+    *,
+    is_loopback: bool,
+    pinned_ips: dict[str, str] | None = None,
+    allow_private_lan: bool = False,
+    allow_insecure_lan_http: bool = False,
+    disable_env_proxy: bool = True,
+) -> urllib.request.OpenerDirector:
+    """Build an IP-pinned ``OpenerDirector`` with ambient proxies and redirects disabled."""
     if urllib.request.build_opener is not _ORIG_BUILD_OPENER:
         # Preserve test monkeypatches on urllib.request.build_opener while keeping proxy bypass arg shape
-        if is_loopback:
+        if is_loopback or disable_env_proxy:
             return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
         return urllib.request.build_opener(_NoRedirectHandler())
+
+    if __package__:
+        from . import cns_hub_client as _cns_hub_client
+        from . import cns_webhooks as _cns_webhooks
+    else:  # pragma: no cover - direct framework/ import path
+        import cns_hub_client as _cns_hub_client  # type: ignore[no-redef]
+        import cns_webhooks as _cns_webhooks  # type: ignore[no-redef]
+
+    eff_pins: dict[str, str] = dict(pinned_ips or {})
     opener = urllib.request.OpenerDirector()
     opener.add_handler(urllib.request.UnknownHandler())
-    if is_loopback:
+    if disable_env_proxy or is_loopback:
         opener.add_handler(urllib.request.ProxyHandler({}))
-        opener.add_handler(urllib.request.HTTPHandler())
-    opener.add_handler(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    if is_loopback:
+        opener.add_handler(_cns_hub_client._PinnedLoopbackHTTPHandler(pinned_ips=eff_pins))
+    elif allow_private_lan and allow_insecure_lan_http:
+        opener.add_handler(_PinnedLANHTTPHandler(pinned_ips=eff_pins))
+    opener.add_handler(
+        _cns_webhooks._PinnedSSRFHTTPSHandler(
+            context=ssl.create_default_context(),
+            allow_private=bool(is_loopback or allow_private_lan),
+            pinned_ips=eff_pins,
+        )
+    )
     opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
     opener.add_handler(_NoRedirectHandler())
     opener.add_handler(urllib.request.HTTPErrorProcessor())
@@ -1150,6 +1455,7 @@ _INLINE_KV_SECRET_RE = re.compile(
 def _redact_http_error_text(text: str) -> str:
     clean = cns_security.sanitize_untrusted_text(str(text or ""))
     clean = cns_secret_patterns.redact_secrets(clean)
+    clean = cns_secret_patterns.redact_url_query_string(clean)
     clean = _INLINE_KV_SECRET_RE.sub(r"\1[REDACTED]", clean)
     return clean
 
@@ -1196,23 +1502,34 @@ def _send_http_json(
     provider: str,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     resolve_dns: bool = True,
+    allow_private_lan_cidrs: Sequence[str] = (),
+    allow_insecure_lan_http: bool = False,
+    disable_env_proxy: bool = True,
 ) -> tuple[dict[str, Any] | None, int | None, str, str]:
-    """Send SSRF-validated POST JSON request; return ``(data, http_status, error_code, error_msg)``."""
+    """Send SSRF-validated IP-pinned POST JSON request; return ``(data, http_status, error_code, error_msg)``."""
     mocked_urlopen = urllib.request.urlopen is not _ORIG_URLOPEN
     mocked_opener = urllib.request.build_opener is not _ORIG_BUILD_OPENER
     try:
-        safe_url = validate_outbound_llm_url(
+        safe_url, validated_ips = resolve_and_validate_outbound_llm_url(
             url,
             provider=provider,
             allow_loopback_http=False,
+            allow_private_lan_cidrs=allow_private_lan_cidrs,
+            allow_insecure_lan_http=allow_insecure_lan_http,
             resolve_dns=resolve_dns,
             _allow_official_dns_fallback_for_mocked_transport=(mocked_urlopen or mocked_opener),
         )
     except LlmRouterError as exc:
-        return None, None, exc.code, str(exc)
+        return None, None, exc.code, _redact_http_error_text(str(exc))
 
     parsed_u = urllib.parse.urlsplit(safe_url)
-    is_loopback = (parsed_u.hostname or "").lower() in LOOPBACK_HOSTS
+    host_norm = (parsed_u.hostname or "").strip().lower().rstrip(".")
+    is_loopback = host_norm in LOOPBACK_HOSTS
+    if not is_loopback and validated_ips:
+        parsed_lit = _parse_ip_with_optional_scope(host_norm)
+        if parsed_lit is not None and _is_strictly_loopback_ip(parsed_lit[0]):
+            is_loopback = True
+    pinned_ips = {host_norm: validated_ips[0]} if (host_norm and validated_ips) else {}
     req = urllib.request.Request(
         safe_url,
         data=json.dumps(payload).encode("utf-8"),
@@ -1227,7 +1544,13 @@ def _send_http_json(
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
                 raw = _read_bounded_response(resp)
         else:
-            opener = _build_llm_opener(is_loopback=is_loopback)
+            opener = _build_llm_opener(
+                is_loopback=is_loopback,
+                pinned_ips=pinned_ips,
+                allow_private_lan=bool(allow_private_lan_cidrs),
+                allow_insecure_lan_http=bool(allow_insecure_lan_http),
+                disable_env_proxy=bool(disable_env_proxy),
+            )
             with opener.open(req, timeout=timeout_s) as resp:
                 raw = _read_bounded_response(resp)
         data = json.loads(raw.decode("utf-8"))
@@ -1235,12 +1558,12 @@ def _send_http_json(
             return None, 200, "invalid_json", f"Unexpected non-object JSON response from {provider}"
         return data, 200, "", ""
     except LlmRouterError as exc:
-        return None, None, exc.code, str(exc)
+        return None, None, exc.code, _redact_http_error_text(str(exc))
     except urllib.error.HTTPError as exc:
         status_code = getattr(exc, "code", None)
         return None, status_code, f"http_{status_code or 'error'}", _extract_http_error_detail(exc)
     except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
-        safe_err = cns_secret_patterns.redact_secrets(str(exc))
+        safe_err = _redact_http_error_text(str(exc))
         return None, None, "transport_error", f"Could not reach {provider or 'provider'} ({safe_err})"
 
 
@@ -1548,7 +1871,7 @@ def discover_model_capabilities(
         return {"ok": False, "source": "offline_fallback", "provider": prov, "models": {}, "error": "missing_base_url"}
 
     try:
-        safe_base = validate_outbound_llm_url(
+        safe_base, validated_ips = resolve_and_validate_outbound_llm_url(
             eff_base,
             provider=prov,
             allow_loopback_http=False,
@@ -1558,9 +1881,9 @@ def discover_model_capabilities(
         _LOGGER.warning(
             "Capability discovery URL rejected for %s (%s); using PROVIDER_CAPABILITIES_FALLBACK",
             prov,
-            exc,
+            _redact_http_error_text(str(exc)),
         )
-        return {"ok": False, "source": "offline_fallback", "provider": prov, "models": {}, "error": str(exc)}
+        return {"ok": False, "source": "offline_fallback", "provider": prov, "models": {}, "error": _redact_http_error_text(str(exc))}
 
     url = f"{safe_base}/models"
     env_var = str(api_key_env or spec.get("default_api_key_env") or "").strip()
@@ -1576,9 +1899,11 @@ def discover_model_capabilities(
     elif api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    is_loopback = (urllib.parse.urlsplit(url).hostname or "").lower() in LOOPBACK_HOSTS
+    disc_host = (urllib.parse.urlsplit(url).hostname or "").strip().lower().rstrip(".")
+    is_loopback = disc_host in LOOPBACK_HOSTS
+    pinned_ips = {disc_host: validated_ips[0]} if (disc_host and validated_ips) else {}
     req = urllib.request.Request(url, headers=headers, method="GET")
-    opener = _build_llm_opener(is_loopback=is_loopback)
+    opener = _build_llm_opener(is_loopback=is_loopback, pinned_ips=pinned_ips, disable_env_proxy=True)
     eff_timeout = max(2, min(60, int(timeout_seconds or 15)))
     try:
         with opener.open(req, timeout=eff_timeout) as resp:
@@ -1796,6 +2121,11 @@ def apply_effort_to_payload(
     temperature: float | None = 0.2,
     response_format_json: bool = False,
     explicit_max_tokens: bool = False,
+    json_schema: Mapping[str, Any] | None = None,
+    structured_outputs: Mapping[str, Any] | None = None,
+    guided_regex: str | None = None,
+    grammar: str | None = None,
+    enable_thinking: bool | None = None,
 ) -> dict[str, Any]:
     """Apply declarative capability traits and ``effort`` level to a provider wire payload."""
     prov = str(provider or "").strip().lower()
@@ -1880,7 +2210,7 @@ def apply_effort_to_payload(
                 payload.pop("temperature", None)
         return payload
 
-    # OpenAI-compatible (OpenAI, OpenRouter, Ollama, LM Studio, DeepSeek, xAI, Groq, Mistral, custom)
+    # OpenAI-compatible (OpenAI, OpenRouter, Ollama, LM Studio, vLLM, SGLang, llama.cpp, DeepSeek, xAI, Groq, Mistral, custom)
     max_tok_param = str(capabilities.get("max_tokens_param") or "max_tokens").strip()
     if not omit_max_tok:
         if max_tok_param == "max_completion_tokens":
@@ -1889,9 +2219,56 @@ def apply_effort_to_payload(
             payload["max_tokens"] = eff_max_tok
     if supports_temp and temperature is not None and max_tok_param != "max_completion_tokens":
         payload["temperature"] = temperature
-    if response_format_json and supports_json and prov in ("openrouter", "openai") and max_tok_param != "max_completion_tokens":
+    if json_schema is not None:
+        if not isinstance(json_schema, Mapping):
+            raise LlmRouterConfigError("json_schema must be a mapping", code="invalid_json_schema")
+        if "schema" in json_schema and isinstance(json_schema.get("schema"), Mapping):
+            js_obj = {
+                "name": str(json_schema.get("name") or "cns_structured_output"),
+                "strict": bool(json_schema.get("strict", True)),
+                "schema": dict(json_schema["schema"]),
+            }
+        else:
+            js_obj = {
+                "name": "cns_structured_output",
+                "strict": True,
+                "schema": dict(json_schema),
+            }
+        payload["response_format"] = {"type": "json_schema", "json_schema": js_obj}
+    elif (
+        response_format_json
+        and supports_json
+        and prov in ("openrouter", "openai", "vllm", "sglang", "llamacpp", "ollama", "openai_compat")
+        and max_tok_param != "max_completion_tokens"
+    ):
         payload["response_format"] = {"type": "json_object"}
-    if mapped_effort and bool(capabilities.get("supports_effort")):
+    if structured_outputs is not None and prov in ("vllm", "sglang", "openai_compat"):
+        if not isinstance(structured_outputs, Mapping):
+            raise LlmRouterConfigError("structured_outputs must be a mapping", code="invalid_structured_outputs")
+        payload["structured_outputs"] = dict(structured_outputs)
+    if guided_regex is not None and str(guided_regex).strip():
+        clean_rx = str(guided_regex)
+        if len(clean_rx) > 2048:
+            raise LlmRouterConfigError("guided_regex exceeds 2048 char limit", code="invalid_guided_regex")
+        if prov in ("vllm", "sglang"):
+            payload["guided_regex"] = clean_rx
+            so_obj = dict(payload.get("structured_outputs") or {}) if isinstance(payload.get("structured_outputs"), Mapping) else {}
+            so_obj.setdefault("regex", clean_rx)
+            payload["structured_outputs"] = so_obj
+    if grammar is not None and str(grammar).strip():
+        clean_gram = str(grammar)
+        if len(clean_gram) > 16384:
+            raise LlmRouterConfigError("grammar exceeds 16384 char limit", code="invalid_grammar")
+        if prov in ("llamacpp", "openai_compat"):
+            payload["grammar"] = clean_gram
+    if enable_thinking is not None:
+        if prov in ("vllm", "sglang"):
+            ctk = dict(payload.get("chat_template_kwargs") or {}) if isinstance(payload.get("chat_template_kwargs"), Mapping) else {}
+            ctk["enable_thinking"] = bool(enable_thinking)
+            payload["chat_template_kwargs"] = ctk
+        elif prov == "ollama":
+            payload["think"] = bool(enable_thinking)
+    if mapped_effort and bool(capabilities.get("supports_effort")) and enable_thinking is not False:
         if wire_fmt == "openrouter_reasoning" or (prov == "openrouter" and wire_fmt != "none"):
             payload["reasoning"] = {"effort": mapped_effort}
         elif wire_fmt == "openai_reasoning_effort":
@@ -2097,6 +2474,14 @@ def sanitize_profile(name: str, raw: Mapping[str, Any], *, resolve_dns: bool = F
         out["max_tokens"] = max_tokens
     if "effort" in raw and raw.get("effort") not in (None, ""):
         out["effort"] = normalize_effort(raw.get("effort"))
+    if "replica_id" in raw and str(raw.get("replica_id") or "").strip():
+        clean_rid = str(raw.get("replica_id") or "").strip()
+        if not SAFE_PROFILE_NAME_RE.fullmatch(clean_rid):
+            raise LlmRouterConfigError(
+                f"Invalid replica_id {clean_rid!r} on profile {clean_name!r}",
+                code="invalid_replica_id",
+            )
+        out["replica_id"] = clean_rid
     cap_traits = _normalize_capability_traits(raw)
     for ck, cv in cap_traits.items():
         out[ck] = cv
@@ -2853,6 +3238,79 @@ def _positive_float_or_none(val: Any) -> float | None:
     return None
 
 
+WORST_CASE_USD_PER_1M_TOKENS_FALLBACK: dict[str, tuple[float, float]] = {
+    "zero": (0.0, 0.0),
+    "low": (0.50, 2.00),
+    "standard": (5.00, 15.00),
+    "frontier": (15.00, 75.00),
+}
+
+_BUDGET_RESERVATION_LOCK = threading.RLock()
+_ACTIVE_DAILY_RESERVATIONS: dict[str, dict[str, float]] = {}
+_ACTIVE_BURST_RESERVATIONS: dict[tuple[str, str], dict[str, float]] = {}
+_BURST_COMMITTED_SPEND: dict[tuple[str, str], float] = {}
+_ACTIVE_CARD_RESERVATIONS: dict[tuple[str, str], dict[str, float]] = {}
+
+
+def reset_budget_reservations() -> None:
+    """Clear in-process atomic spend reservations (test helper)."""
+    with _BUDGET_RESERVATION_LOCK:
+        _ACTIVE_DAILY_RESERVATIONS.clear()
+        _ACTIVE_BURST_RESERVATIONS.clear()
+        _BURST_COMMITTED_SPEND.clear()
+        _ACTIVE_CARD_RESERVATIONS.clear()
+
+
+def _estimate_worst_case_call_usd(
+    repo_root: Path,
+    profile: Mapping[str, Any],
+    *,
+    estimated_prompt_tokens: int,
+    max_output_tokens: int,
+    now_ts: float | None = None,
+) -> float:
+    """Compute a conservative upper-bound USD estimate for pre-flight atomic spend reservation."""
+    provider = str(profile.get("provider") or "local").strip().lower()
+    cost_tier = str(profile.get("cost_tier") or "zero").strip().lower()
+    if provider == "local" or cost_tier == "zero":
+        return 0.0
+    in_tok = max(0, int(estimated_prompt_tokens))
+    out_tok = max(1, int(max_output_tokens))
+    model = str(profile.get("model") or "").strip()
+    try:
+        if __package__:
+            from . import cns_finops as _cns_finops
+        else:
+            import cns_finops as _cns_finops  # type: ignore[no-redef]
+        est = _cns_finops.estimate_event_cost(
+            repo_root,
+            model=model,
+            tool=provider,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cache_read_tokens=0,
+            total_tokens=in_tok + out_tok,
+            now_epoch=now_ts,
+        )
+        est_usd = float(est.get("cost_usd") or 0.0)
+        if math.isfinite(est_usd) and est_usd > 0.0:
+            return round(est_usd, 8)
+    except Exception:
+        pass
+    in_rate, out_rate = WORST_CASE_USD_PER_1M_TOKENS_FALLBACK.get(
+        cost_tier, WORST_CASE_USD_PER_1M_TOKENS_FALLBACK["standard"]
+    )
+    fallback_usd = ((in_tok * in_rate) + (out_tok * out_rate)) / 1_000_000.0
+    _LOGGER.warning(
+        "Using WORST_CASE_USD_PER_1M_TOKENS_FALLBACK for %s/%s (tier=%s): $%.6f",
+        provider,
+        model,
+        cost_tier,
+        fallback_usd,
+    )
+    return round(max(0.0, fallback_usd), 8)
+
+
 def _evaluate_effective_budget_caps(
     repo_root: Path,
     *,
@@ -2861,6 +3319,8 @@ def _evaluate_effective_budget_caps(
     card_meta: Mapping[str, Any] | None = None,
     estimated_prompt_tokens: int = 0,
     requested_max_tokens: int | None = None,
+    fail_closed_on_ledger_error: bool = True,
+    is_paid: bool = True,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Compute monotonic FinOps caps across ``models.json``, Policy Studio, autopilot reservations, and card limits."""
@@ -2889,8 +3349,14 @@ def _evaluate_effective_budget_caps(
             daily_caps.append(band_cap)
         if bool(band.get("hard_cap_breached", False)):
             reasons.append(f"policy_studio_daily_cap_breached:{band.get('reason') or 'hard_cap_breached'}")
-    except Exception:
-        pass
+    except ImportError:
+        if fail_closed_on_ledger_error and is_paid:
+            _LOGGER.warning("FinOps ledger module cns_device unavailable; failing closed for paid call")
+            reasons.append("ledger_read_error:cns_device_unavailable")
+    except Exception as exc:
+        if fail_closed_on_ledger_error and is_paid:
+            _LOGGER.warning("FinOps ledger read failed (%s); failing closed for paid call", type(exc).__name__)
+            reasons.append(f"ledger_read_error:{type(exc).__name__}")
 
     try:
         import cns_autopilot_kernel
@@ -2906,14 +3372,22 @@ def _evaluate_effective_budget_caps(
                 cand = _positive_float_or_none(src.get(key))
                 if cand is not None:
                     daily_caps.append(cand)
-    except Exception:
+    except ImportError:
         pass
+    except Exception as exc:
+        if fail_closed_on_ledger_error and is_paid:
+            _LOGGER.warning("Autopilot budget policy read failed (%s); failing closed for paid call", type(exc).__name__)
+            reasons.append(f"ledger_read_error:autopilot_{type(exc).__name__}")
 
     if kill_switch_active:
         reasons.append("kill_switch_active")
 
+    root_key = str(Path(repo_root).expanduser().resolve())
+    with _BUDGET_RESERVATION_LOCK:
+        inproc_daily_reserved = sum(_ACTIVE_DAILY_RESERVATIONS.get(root_key, {}).values())
+
     eff_daily_cap = min(daily_caps) if daily_caps else None
-    eff_daily_used = round(daily_spent + active_reserved, 6)
+    eff_daily_used = round(daily_spent + active_reserved + inproc_daily_reserved, 6)
     if eff_daily_cap is not None and eff_daily_used >= eff_daily_cap:
         reasons.append(
             f"daily_usd_cap_reached(used_plus_reserved=${eff_daily_used:.4f}>=cap=${eff_daily_cap:.4f})"
@@ -2939,11 +3413,20 @@ def _evaluate_effective_budget_caps(
                 card_caps.append(lim_cost)
             if bool(c_eval.get("should_block", False)):
                 reasons.append("card_budget_blocked")
-        except Exception:
-            pass
+        except ImportError:
+            if fail_closed_on_ledger_error and is_paid:
+                reasons.append("ledger_read_error:card_cns_device_unavailable")
+        except Exception as exc:
+            if fail_closed_on_ledger_error and is_paid:
+                _LOGGER.warning("Card budget read failed (%s); failing closed for paid call", type(exc).__name__)
+                reasons.append(f"ledger_read_error:card_{type(exc).__name__}")
+    with _BUDGET_RESERVATION_LOCK:
+        inproc_card_reserved = sum(_ACTIVE_CARD_RESERVATIONS.get((root_key, card_uid), {}).values()) if card_uid else 0.0
     eff_card_cap = min(card_caps) if card_caps else None
-    if eff_card_cap is not None and card_spent >= eff_card_cap:
-        reasons.append(f"card_usd_cap_reached(spent=${card_spent:.4f}>=cap=${eff_card_cap:.4f})")
+    if eff_card_cap is not None and (card_spent + inproc_card_reserved) >= eff_card_cap:
+        reasons.append(
+            f"card_usd_cap_reached(spent=${card_spent + inproc_card_reserved:.4f}>=cap=${eff_card_cap:.4f})"
+        )
 
     # Per-call token cap
     max_tokens_cap = caps_cfg.get("max_tokens_per_call")
@@ -2958,13 +3441,137 @@ def _evaluate_effective_budget_caps(
         "reasons": list(dict.fromkeys(reasons)),
         "effective_daily_cap_usd": eff_daily_cap,
         "daily_spent_usd": round(daily_spent, 6),
-        "active_reserved_usd": round(active_reserved, 6),
+        "active_reserved_usd": round(active_reserved + inproc_daily_reserved, 6),
         "effective_daily_used_usd": eff_daily_used,
         "effective_card_cap_usd": eff_card_cap,
         "card_spent_usd": round(card_spent, 6),
+        "effective_card_used_usd": round(card_spent + inproc_card_reserved, 6),
         "effective_max_tokens_per_call": eff_tok_cap,
         "kill_switch_active": kill_switch_active,
     }
+
+
+def _reserve_budget_atomic(
+    repo_root: Path,
+    *,
+    caps_cfg: Mapping[str, Any],
+    worst_case_usd: float,
+    burst_id: str = "",
+    max_usd_per_burst: float | None = None,
+    card_uid: str = "",
+    card_meta: Mapping[str, Any] | None = None,
+    estimated_prompt_tokens: int = 0,
+    requested_max_tokens: int | None = None,
+    fail_closed_on_ledger_error: bool = True,
+    is_paid: bool = True,
+    now_ts: float | None = None,
+) -> tuple[str | None, dict[str, Any]]:
+    """Atomically reserve worst-case spend under ``_BUDGET_RESERVATION_LOCK`` before outbound HTTP."""
+    root_key = str(Path(repo_root).expanduser().resolve())
+    eff_worst = max(0.0, float(worst_case_usd)) if math.isfinite(float(worst_case_usd)) else 0.0
+    burst_caps: list[float] = []
+    if max_usd_per_burst is not None:
+        if max_usd_per_burst == 0 or max_usd_per_burst == 0.0:
+            burst_caps.append(0.0)
+        else:
+            pos_b = _positive_float_or_none(max_usd_per_burst)
+            if pos_b is not None:
+                burst_caps.append(pos_b)
+    cfg_burst = caps_cfg.get("max_usd_per_burst")
+    if cfg_burst == 0 or cfg_burst == 0.0:
+        burst_caps.append(0.0)
+    else:
+        pos_cb = _positive_float_or_none(cfg_burst)
+        if pos_cb is not None:
+            burst_caps.append(pos_cb)
+    eff_burst_cap = min(burst_caps) if burst_caps else None
+
+    with _BUDGET_RESERVATION_LOCK:
+        ev = _evaluate_effective_budget_caps(
+            repo_root,
+            caps_cfg=caps_cfg,
+            card_uid=card_uid,
+            card_meta=card_meta,
+            estimated_prompt_tokens=estimated_prompt_tokens,
+            requested_max_tokens=requested_max_tokens,
+            fail_closed_on_ledger_error=fail_closed_on_ledger_error,
+            is_paid=is_paid,
+            now_ts=now_ts,
+        )
+        reasons = list(ev["reasons"])
+        if is_paid:
+            eff_daily_cap = ev.get("effective_daily_cap_usd")
+            if eff_daily_cap is not None and (ev["effective_daily_used_usd"] + eff_worst) > (eff_daily_cap + 1e-12):
+                reasons.append(
+                    f"daily_usd_reservation_exceeded(projected=${ev['effective_daily_used_usd'] + eff_worst:.4f}>cap=${eff_daily_cap:.4f})"
+                )
+            eff_card_cap = ev.get("effective_card_cap_usd")
+            if eff_card_cap is not None and (ev["effective_card_used_usd"] + eff_worst) > (eff_card_cap + 1e-12):
+                reasons.append(
+                    f"card_usd_reservation_exceeded(projected=${ev['effective_card_used_usd'] + eff_worst:.4f}>cap=${eff_card_cap:.4f})"
+                )
+            if eff_burst_cap is not None:
+                bkey = (root_key, str(burst_id or "__default_burst__"))
+                b_used = _BURST_COMMITTED_SPEND.get(bkey, 0.0) + sum(_ACTIVE_BURST_RESERVATIONS.get(bkey, {}).values())
+                if (b_used + eff_worst) > (eff_burst_cap + 1e-12):
+                    reasons.append(
+                        f"burst_usd_cap_reached(projected=${b_used + eff_worst:.4f}>cap=${eff_burst_cap:.4f})"
+                    )
+        ev["reasons"] = list(dict.fromkeys(reasons))
+        ev["within_caps"] = len(ev["reasons"]) == 0
+        if not ev["within_caps"]:
+            return None, ev
+        if not is_paid or eff_worst <= 0.0:
+            return None, ev
+        res_id = secrets.token_hex(8)
+        _ACTIVE_DAILY_RESERVATIONS.setdefault(root_key, {})[res_id] = eff_worst
+        if eff_burst_cap is not None or burst_id:
+            bkey = (root_key, str(burst_id or "__default_burst__"))
+            _ACTIVE_BURST_RESERVATIONS.setdefault(bkey, {})[res_id] = eff_worst
+        if card_uid:
+            _ACTIVE_CARD_RESERVATIONS.setdefault((root_key, card_uid), {})[res_id] = eff_worst
+        ev["reservation_id"] = res_id
+        ev["reserved_usd"] = round(eff_worst, 8)
+        return res_id, ev
+
+
+def _reconcile_budget_reservation(
+    repo_root: Path,
+    reservation_id: str | None,
+    *,
+    actual_cost_usd: float = 0.0,
+    committed: bool = False,
+    burst_id: str = "",
+    card_uid: str = "",
+) -> None:
+    """Release an atomic pre-flight reservation and commit actual burst spend."""
+    if not reservation_id:
+        return
+    root_key = str(Path(repo_root).expanduser().resolve())
+    eff_actual = max(0.0, float(actual_cost_usd)) if math.isfinite(float(actual_cost_usd)) else 0.0
+    with _BUDGET_RESERVATION_LOCK:
+        daily_map = _ACTIVE_DAILY_RESERVATIONS.get(root_key)
+        if daily_map is not None:
+            daily_map.pop(reservation_id, None)
+            if not daily_map:
+                _ACTIVE_DAILY_RESERVATIONS.pop(root_key, None)
+        bkey = (root_key, str(burst_id or "__default_burst__"))
+        b_map = _ACTIVE_BURST_RESERVATIONS.get(bkey)
+        had_burst = False
+        if b_map is not None and reservation_id in b_map:
+            b_map.pop(reservation_id, None)
+            had_burst = True
+            if not b_map:
+                _ACTIVE_BURST_RESERVATIONS.pop(bkey, None)
+        if committed and (had_burst or burst_id):
+            _BURST_COMMITTED_SPEND[bkey] = round(_BURST_COMMITTED_SPEND.get(bkey, 0.0) + eff_actual, 8)
+        if card_uid:
+            ckey = (root_key, card_uid)
+            c_map = _ACTIVE_CARD_RESERVATIONS.get(ckey)
+            if c_map is not None:
+                c_map.pop(reservation_id, None)
+                if not c_map:
+                    _ACTIVE_CARD_RESERVATIONS.pop(ckey, None)
 
 
 def _select_alert_target_epic(epic_mod: Any, epics: Sequence[Any], card_uid: str = "") -> Any | None:
@@ -3150,19 +3757,32 @@ def _dispatch_provider_http(
     min_response_tokens: int | None = None,
     temperature: float = 0.2,
     response_format_json: bool = False,
+    json_schema: Mapping[str, Any] | None = None,
+    structured_outputs: Mapping[str, Any] | None = None,
+    guided_regex: str | None = None,
+    grammar: str | None = None,
+    enable_thinking: bool | None = None,
     effort: str | None = None,
     capabilities_config: Mapping[str, Any] | None = None,
     catalog_cache: Mapping[str, Any] | None = None,
     repo_root: Path | str | None = None,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     resolve_dns: bool = True,
+    allow_private_lan_cidrs: Sequence[str] = (),
+    allow_insecure_lan_http: bool = False,
+    disable_env_proxy: bool = True,
 ) -> dict[str, Any]:
     """Execute one HTTP request against OpenAI-compat, OpenRouter, Anthropic, or Gemini wire format."""
     provider = str(profile.get("provider") or "local").strip().lower()
     kind = str(profile.get("provider_kind") or PROVIDER_MAP.get(provider, {}).get("kind") or "openai_compat")
     model = str(profile.get("model") or "").strip()
     base_url = str(profile.get("base_url") or PROVIDER_MAP.get(provider, {}).get("default_base_url") or "").rstrip("/")
-    env_var = str(profile.get("api_key_env") or PROVIDER_MAP.get(provider, {}).get("default_api_key_env") or "").strip()
+    # Strict per-replica API key env isolation: if api_key_env is explicitly set (even ""),
+    # never fall back to another replica's or provider default env var.
+    if "api_key_env" in profile and profile.get("api_key_env") is not None:
+        env_var = str(profile.get("api_key_env") or "").strip()
+    else:
+        env_var = str(PROVIDER_MAP.get(provider, {}).get("default_api_key_env") or "").strip()
     requires_key = bool(profile.get("requires_key", PROVIDER_MAP.get(provider, {}).get("requires_key", False)))
     api_key = os.environ.get(env_var, "").strip() if env_var else ""
 
@@ -3426,6 +4046,11 @@ def _dispatch_provider_http(
         temperature=temperature,
         response_format_json=response_format_json,
         explicit_max_tokens=explicit_max_tokens,
+        json_schema=json_schema,
+        structured_outputs=structured_outputs,
+        guided_regex=guided_regex,
+        grammar=grammar,
+        enable_thinking=enable_thinking,
     )
 
     if provider == "openrouter" and str(profile.get("data_collection") or "").strip().lower() == "deny":
@@ -3444,7 +4069,15 @@ def _dispatch_provider_http(
 
     url = f"{base_url}/chat/completions"
     data, http_status, err_code, err_msg = _send_http_json(
-        url, payload, headers, provider=provider, timeout_seconds=eff_timeout, resolve_dns=resolve_dns
+        url,
+        payload,
+        headers,
+        provider=provider,
+        timeout_seconds=eff_timeout,
+        resolve_dns=resolve_dns,
+        allow_private_lan_cidrs=allow_private_lan_cidrs,
+        allow_insecure_lan_http=allow_insecure_lan_http,
+        disable_env_proxy=disable_env_proxy,
     )
     # 1-hop version-regex-free wire-compatibility probe for OpenAI reasoning vs non-reasoning models
     if data is None and http_status == 400 and provider in ("openai", "openai_compat") and model:
@@ -3561,6 +4194,9 @@ def _record_router_finops_usage(
     stage: str = "",
     session_id: str = "",
     wall_seconds: float = 0.0,
+    replica_id: str = "",
+    affinity_hit: bool = True,
+    failover: bool = False,
     now_ts: float | None = None,
 ) -> tuple[float, str, bool]:
     in_tok = int(call_out.get("input_tokens") or 0)
@@ -3571,6 +4207,7 @@ def _record_router_finops_usage(
     model = str(profile.get("model") or "")
     family = resolve_model_family(model, provider=provider)
     explicit_cost = call_out.get("explicit_cost_usd")
+    eff_replica_id = str(replica_id or profile.get("replica_id") or "").strip()
 
     if provider == "local" or profile.get("cost_tier") == "zero":
         cost_usd = 0.0
@@ -3598,6 +4235,7 @@ def _record_router_finops_usage(
             cost_usd = 0.0
             cost_source = "unattributed"
 
+    recorded = False
     try:
         import cns_device
 
@@ -3621,9 +4259,36 @@ def _record_router_finops_usage(
             session_id=session_id,
             now_epoch=now_ts,
         )
-        return round(cost_usd, 8), cost_source, True
+        recorded = True
     except Exception:
-        return round(cost_usd, 8), cost_source, False
+        recorded = False
+
+    if eff_replica_id:
+        try:
+            if __package__:
+                from . import cns_finops as _cns_finops
+            else:
+                import cns_finops as _cns_finops  # type: ignore[no-redef]
+            if hasattr(_cns_finops, "record_replica_telemetry"):
+                _cns_finops.record_replica_telemetry(
+                    repo_root,
+                    replica_id=eff_replica_id,
+                    model=model,
+                    provider=provider,
+                    surface=surface,
+                    prompt_tokens=in_tok,
+                    cached_tokens=cache_tok,
+                    affinity_hit=affinity_hit,
+                    failover=failover,
+                    latency_ms=int(round(max(0.0, float(wall_seconds)) * 1000)),
+                    cost_usd=cost_usd,
+                    card_uid=card_uid,
+                    session_id=session_id,
+                    now_epoch=now_ts,
+                )
+        except Exception:
+            pass
+    return round(cost_usd, 8), cost_source, recorded
 
 
 def route_llm_call(
@@ -3643,11 +4308,20 @@ def route_llm_call(
     min_response_tokens: int | None = None,
     temperature: float = 0.2,
     response_format_json: bool = False,
+    json_schema: Mapping[str, Any] | None = None,
+    structured_outputs: Mapping[str, Any] | None = None,
+    guided_regex: str | None = None,
+    grammar: str | None = None,
+    enable_thinking: bool | None = None,
     effort: str | None = None,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     session_id: str = "",
     actor: str = "",
     stage: str = "",
+    replica_id: str = "",
+    burst_id: str = "",
+    max_usd_per_burst: float | None = None,
+    fail_closed_on_ledger_error: bool = True,
     dry_run: bool = False,
     resolve_dns: bool = True,
     now_ts: float | None = None,
@@ -3730,11 +4404,14 @@ def route_llm_call(
         card_meta=card_meta,
         estimated_prompt_tokens=est_prompt_tokens,
         requested_max_tokens=max_tokens,
+        fail_closed_on_ledger_error=False,
+        is_paid=(primary_prof.get("provider") != "local" and primary_tier != "zero"),
         now_ts=eff_now,
     )
     within_budget_caps = bool(budget_eval["within_caps"])
     allow_escalation = bool(cfg.get("allow_fallback_cost_escalation", False))
     writer_fam = resolve_model_family(writer_model_family or writer_model)
+    eff_replica_id = str(replica_id or "").strip()
 
     hops_attempted: list[dict[str, Any]] = []
     last_error = ""
@@ -3861,146 +4538,236 @@ def route_llm_call(
             if min_response_tokens is not None and min_response_tokens > 0
             else SURFACE_MIN_RESPONSE_TOKENS_FALLBACK.get(eff_surface)
         )
+        hop_replica_id = str(eff_replica_id or prof.get("replica_id") or "").strip()
+        # Atomic pre-flight worst-case spend reservation (Seam S2) for paid calls / bursts.
+        reservation_id: str | None = None
+        if is_paid:
+            eff_max_out = int(prof.get("max_tokens") or budget_eval["effective_max_tokens_per_call"])
+            worst_case_usd = _estimate_worst_case_call_usd(
+                primary_root,
+                prof,
+                estimated_prompt_tokens=est_prompt_tokens,
+                max_output_tokens=eff_max_out,
+                now_ts=eff_now,
+            )
+            reservation_id, res_eval = _reserve_budget_atomic(
+                primary_root,
+                caps_cfg=cfg["caps"],
+                worst_case_usd=worst_case_usd,
+                burst_id=burst_id,
+                max_usd_per_burst=max_usd_per_burst,
+                card_uid=card_uid,
+                card_meta=card_meta,
+                estimated_prompt_tokens=est_prompt_tokens,
+                requested_max_tokens=max_tokens,
+                fail_closed_on_ledger_error=fail_closed_on_ledger_error,
+                is_paid=True,
+                now_ts=eff_now,
+            )
+            if not res_eval["within_caps"]:
+                _emit_deduplicated_cap_breach_alert(
+                    primary_root,
+                    surface=eff_surface,
+                    reasons=res_eval["reasons"],
+                    card_uid=card_uid,
+                )
+                reason_msg = f"cap_breach:{';'.join(res_eval['reasons'])}"
+                hops_attempted.append(
+                    {
+                        "profile": hop_name,
+                        "provider": provider,
+                        "model": model,
+                        "cost_tier": hop_tier,
+                        "model_family": hop_fam,
+                        "status": "downgrade_zero_cost_cap_breach",
+                        "reason": reason_msg,
+                    }
+                )
+                last_error = reason_msg
+                last_status = "downgrade_zero_cost_cap_breach"
+                last_gate = "downgrade_zero_cost_cap_breach"
+                within_budget_caps = False
+                continue
+
         t0 = time.monotonic()
-        call_out = _dispatch_provider_http(
-            prof,
-            system_prompt=system_prompt,
-            turns=eff_turns,
-            max_tokens=budget_eval["effective_max_tokens_per_call"],
-            min_response_tokens=eff_min_resp_tok,
-            temperature=temperature,
-            response_format_json=response_format_json,
-            effort=eff_call_effort,
-            capabilities_config=cfg.get("capabilities"),
-            repo_root=primary_root,
-            timeout_seconds=timeout_seconds,
-            resolve_dns=resolve_dns,
-        )
-        elapsed_s = max(0.0, time.monotonic() - t0)
-        latency_ms = int(round(elapsed_s * 1000))
+        reconciled = False
+        try:
+            call_out = _dispatch_provider_http(
+                prof,
+                system_prompt=system_prompt,
+                turns=eff_turns,
+                max_tokens=budget_eval["effective_max_tokens_per_call"],
+                min_response_tokens=eff_min_resp_tok,
+                temperature=temperature,
+                response_format_json=response_format_json,
+                json_schema=json_schema,
+                structured_outputs=structured_outputs,
+                guided_regex=guided_regex,
+                grammar=grammar,
+                enable_thinking=enable_thinking,
+                effort=eff_call_effort,
+                capabilities_config=cfg.get("capabilities"),
+                repo_root=primary_root,
+                timeout_seconds=timeout_seconds,
+                resolve_dns=resolve_dns,
+            )
+            elapsed_s = max(0.0, time.monotonic() - t0)
+            latency_ms = int(round(elapsed_s * 1000))
 
-        # MAX_TOKENS fail-loud: NEVER mask, NEVER parse partial output, NEVER silently continue!
-        if call_out.get("truncated"):
-            trunc_gate = evaluate_model_routing_budget_gate(
-                provider_configured=is_configured,
-                is_paid_provider=is_paid,
-                within_budget_caps=within_budget_caps,
-                card_override_allowed=True,
-                verifier_family_ok=verifier_ok,
-                fallback_tier_allowed=fallback_tier_ok,
-                circuit_breaker_closed=circuit_closed,
-                not_truncated_max_tokens=False,
-            )
-            cost_usd, cost_src, recorded = _record_router_finops_usage(
-                primary_root,
-                surface=eff_surface,
-                profile=prof,
-                call_out=call_out,
-                card_uid=card_uid,
-                actor=actor,
-                stage=stage,
-                session_id=session_id,
-                wall_seconds=elapsed_s,
-                now_ts=eff_now,
-            )
+            # MAX_TOKENS fail-loud: NEVER mask, NEVER parse partial output, NEVER silently continue!
+            if call_out.get("truncated"):
+                trunc_gate = evaluate_model_routing_budget_gate(
+                    provider_configured=is_configured,
+                    is_paid_provider=is_paid,
+                    within_budget_caps=within_budget_caps,
+                    card_override_allowed=True,
+                    verifier_family_ok=verifier_ok,
+                    fallback_tier_allowed=fallback_tier_ok,
+                    circuit_breaker_closed=circuit_closed,
+                    not_truncated_max_tokens=False,
+                )
+                cost_usd, cost_src, recorded = _record_router_finops_usage(
+                    primary_root,
+                    surface=eff_surface,
+                    profile=prof,
+                    call_out=call_out,
+                    card_uid=card_uid,
+                    actor=actor,
+                    stage=stage,
+                    session_id=session_id,
+                    wall_seconds=elapsed_s,
+                    replica_id=hop_replica_id,
+                    now_ts=eff_now,
+                )
+                _reconcile_budget_reservation(
+                    primary_root,
+                    reservation_id,
+                    actual_cost_usd=cost_usd,
+                    committed=True,
+                    burst_id=burst_id,
+                    card_uid=card_uid,
+                )
+                reconciled = True
+                hops_attempted.append(
+                    {
+                        "profile": hop_name,
+                        "provider": provider,
+                        "model": model,
+                        "status": "truncated_max_tokens",
+                        "error": call_out.get("error") or "MAX_TOKENS",
+                        "latency_ms": latency_ms,
+                    }
+                )
+                return LlmResult(
+                    ok=False,
+                    text="",
+                    status="truncated_max_tokens",
+                    error=str(call_out.get("error") or "Response truncated (MAX_TOKENS)"),
+                    provider=provider,
+                    model=model,
+                    profile=hop_name,
+                    model_family=hop_fam,
+                    cost_tier=hop_tier,
+                    surface=eff_surface,
+                    gate_decision=trunc_gate,
+                    truncated=True,
+                    input_tokens=int(call_out.get("input_tokens") or 0),
+                    output_tokens=int(call_out.get("output_tokens") or 0),
+                    cache_read_tokens=int(call_out.get("cache_read_tokens") or 0),
+                    total_tokens=int(call_out.get("total_tokens") or 0),
+                    cost_usd=cost_usd,
+                    cost_source=cost_src,
+                    latency_ms=latency_ms,
+                    hops_attempted=hops_attempted,
+                    usage_recorded=recorded,
+                    replica_id=hop_replica_id,
+                )
+
+            if call_out.get("ok"):
+                _record_circuit_success(primary_root, hop_name)
+                cost_usd, cost_src, recorded = _record_router_finops_usage(
+                    primary_root,
+                    surface=eff_surface,
+                    profile=prof,
+                    call_out=call_out,
+                    card_uid=card_uid,
+                    actor=actor,
+                    stage=stage,
+                    session_id=session_id,
+                    wall_seconds=elapsed_s,
+                    replica_id=hop_replica_id,
+                    now_ts=eff_now,
+                )
+                _reconcile_budget_reservation(
+                    primary_root,
+                    reservation_id,
+                    actual_cost_usd=cost_usd,
+                    committed=True,
+                    burst_id=burst_id,
+                    card_uid=card_uid,
+                )
+                reconciled = True
+                hops_attempted.append(
+                    {
+                        "profile": hop_name,
+                        "provider": provider,
+                        "model": model,
+                        "status": "ok",
+                        "latency_ms": latency_ms,
+                    }
+                )
+                return LlmResult(
+                    ok=True,
+                    text=str(call_out.get("text") or ""),
+                    status="ok",
+                    provider=provider,
+                    model=model,
+                    profile=hop_name,
+                    model_family=hop_fam,
+                    cost_tier=hop_tier,
+                    surface=eff_surface,
+                    gate_decision=pre_gate,
+                    downgraded_to_zero_cost=(not is_paid and hop_idx > 0),
+                    input_tokens=int(call_out.get("input_tokens") or 0),
+                    output_tokens=int(call_out.get("output_tokens") or 0),
+                    cache_read_tokens=int(call_out.get("cache_read_tokens") or 0),
+                    total_tokens=int(call_out.get("total_tokens") or 0),
+                    cost_usd=cost_usd,
+                    cost_source=cost_src,
+                    latency_ms=latency_ms,
+                    hops_attempted=hops_attempted,
+                    usage_recorded=recorded,
+                    replica_id=hop_replica_id,
+                )
+
+            # Call failed
+            if call_out.get("circuit_eligible"):
+                _record_circuit_failure(primary_root, hop_name, now_ts=eff_now)
+            err_msg = str(call_out.get("error") or "Provider call failed")
+            err_code = str(call_out.get("error_code") or "provider_error")
             hops_attempted.append(
                 {
                     "profile": hop_name,
                     "provider": provider,
                     "model": model,
-                    "status": "truncated_max_tokens",
-                    "error": call_out.get("error") or "MAX_TOKENS",
+                    "status": err_code,
+                    "error": err_msg,
                     "latency_ms": latency_ms,
                 }
             )
-            return LlmResult(
-                ok=False,
-                text="",
-                status="truncated_max_tokens",
-                error=str(call_out.get("error") or "Response truncated (MAX_TOKENS)"),
-                provider=provider,
-                model=model,
-                profile=hop_name,
-                model_family=hop_fam,
-                cost_tier=hop_tier,
-                surface=eff_surface,
-                gate_decision=trunc_gate,
-                truncated=True,
-                input_tokens=int(call_out.get("input_tokens") or 0),
-                output_tokens=int(call_out.get("output_tokens") or 0),
-                cache_read_tokens=int(call_out.get("cache_read_tokens") or 0),
-                total_tokens=int(call_out.get("total_tokens") or 0),
-                cost_usd=cost_usd,
-                cost_source=cost_src,
-                latency_ms=latency_ms,
-                hops_attempted=hops_attempted,
-                usage_recorded=recorded,
-            )
-
-        if call_out.get("ok"):
-            _record_circuit_success(primary_root, hop_name)
-            cost_usd, cost_src, recorded = _record_router_finops_usage(
-                primary_root,
-                surface=eff_surface,
-                profile=prof,
-                call_out=call_out,
-                card_uid=card_uid,
-                actor=actor,
-                stage=stage,
-                session_id=session_id,
-                wall_seconds=elapsed_s,
-                now_ts=eff_now,
-            )
-            hops_attempted.append(
-                {
-                    "profile": hop_name,
-                    "provider": provider,
-                    "model": model,
-                    "status": "ok",
-                    "latency_ms": latency_ms,
-                }
-            )
-            return LlmResult(
-                ok=True,
-                text=str(call_out.get("text") or ""),
-                status="ok",
-                provider=provider,
-                model=model,
-                profile=hop_name,
-                model_family=hop_fam,
-                cost_tier=hop_tier,
-                surface=eff_surface,
-                gate_decision=pre_gate,
-                downgraded_to_zero_cost=(not is_paid and hop_idx > 0),
-                input_tokens=int(call_out.get("input_tokens") or 0),
-                output_tokens=int(call_out.get("output_tokens") or 0),
-                cache_read_tokens=int(call_out.get("cache_read_tokens") or 0),
-                total_tokens=int(call_out.get("total_tokens") or 0),
-                cost_usd=cost_usd,
-                cost_source=cost_src,
-                latency_ms=latency_ms,
-                hops_attempted=hops_attempted,
-                usage_recorded=recorded,
-            )
-
-        # Call failed
-        if call_out.get("circuit_eligible"):
-            _record_circuit_failure(primary_root, hop_name, now_ts=eff_now)
-        err_msg = str(call_out.get("error") or "Provider call failed")
-        err_code = str(call_out.get("error_code") or "provider_error")
-        hops_attempted.append(
-            {
-                "profile": hop_name,
-                "provider": provider,
-                "model": model,
-                "status": err_code,
-                "error": err_msg,
-                "latency_ms": latency_ms,
-            }
-        )
-        last_error = err_msg
-        last_status = err_code
-        last_gate = pre_gate
+            last_error = err_msg
+            last_status = err_code
+            last_gate = pre_gate
+        finally:
+            if not reconciled:
+                _reconcile_budget_reservation(
+                    primary_root,
+                    reservation_id,
+                    actual_cost_usd=0.0,
+                    committed=False,
+                    burst_id=burst_id,
+                    card_uid=card_uid,
+                )
 
     return LlmResult(
         ok=False,
@@ -4304,14 +5071,16 @@ class LoopbackLlmProxy:
                 f"LoopbackLlmProxy requires an upstream_base_url (provider={self.provider!r})",
                 code="missing_base_url",
             )
-        self.upstream_base_url = validate_outbound_llm_url(
+        self.upstream_base_url, validated_ips = resolve_and_validate_outbound_llm_url(
             raw_base,
             provider=self.provider,
             allow_loopback_http=bool(allow_loopback_upstream),
             resolve_dns=resolve_dns,
         )
         parsed_up = urllib.parse.urlsplit(self.upstream_base_url)
-        self._upstream_is_loopback = (parsed_up.hostname or "").strip().lower() in LOOPBACK_HOSTS
+        up_host = (parsed_up.hostname or "").strip().lower().rstrip(".")
+        self._upstream_is_loopback = up_host in LOOPBACK_HOSTS
+        self._upstream_pinned_ips: dict[str, str] = {up_host: validated_ips[0]} if (up_host and validated_ips) else {}
         self.upstream_api_key_env = str(
             upstream_api_key_env if upstream_api_key_env is not None else (prov_meta.get("default_api_key_env") or "")
         ).strip()
@@ -4575,7 +5344,11 @@ class LoopbackLlmProxy:
             headers=out_headers,
             method=method,
         )
-        opener = _build_llm_opener(is_loopback=self._upstream_is_loopback)
+        opener = _build_llm_opener(
+            is_loopback=self._upstream_is_loopback,
+            pinned_ips=self._upstream_pinned_ips,
+            disable_env_proxy=True,
+        )
         try:
             with opener.open(req, timeout=self.timeout_seconds) as resp:
                 resp_status = int(getattr(resp, "status", None) or resp.getcode() or 200)
@@ -4700,6 +5473,7 @@ class LoopbackLlmProxy:
 
 
 __all__ = [
+    "ALL_PROVIDER_CATALOG",
     "ALL_TASK_SURFACES",
     "CIRCUIT_BREAKER_COOLDOWNS",
     "CIRCUIT_BREAKER_THRESHOLD",
@@ -4724,11 +5498,13 @@ __all__ = [
     "RESERVED_TASK_SURFACES",
     "SAFE_ENV_VAR_RE",
     "SAFE_PROFILE_NAME_RE",
+    "SELF_HOSTED_PROVIDER_PRESETS",
     "SURFACE_MIN_RESPONSE_TOKENS_FALLBACK",
     "TASK_SURFACES",
     "VALID_CEREMONY_HINTS",
     "VALID_EFFORT_WIRE_FORMATS",
     "VALID_MAX_TOKENS_PARAMS",
+    "WORST_CASE_USD_PER_1M_TOKENS_FALLBACK",
     "LlmResult",
     "LlmRouterConfigError",
     "LlmRouterError",
@@ -4745,7 +5521,9 @@ __all__ = [
     "models_config_path",
     "models_lock",
     "normalize_effort",
+    "reset_budget_reservations",
     "reset_circuit_breakers",
+    "resolve_and_validate_outbound_llm_url",
     "resolve_model_capabilities",
     "resolve_model_family",
     "route_llm_call",

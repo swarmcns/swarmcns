@@ -4985,6 +4985,225 @@ def format_step_class_leaderboard_text(data: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+REPLICA_TELEMETRY_REL_KEY: str = ".cns-local/replica_telemetry.json"
+REPLICA_TELEMETRY_MAX_EVENTS_FALLBACK: int = 5000
+_REPLICA_TELEMETRY_LOCK = threading.Lock()
+
+
+def _replica_telemetry_store(repo_root: Path) -> tuple[Any, Any, Any]:
+    if __package__:
+        from . import cns_storage as _cns_storage
+        from . import cns_storage_git as _cns_storage_git
+    else:  # pragma: no cover - direct framework/ import path
+        import cns_storage as _cns_storage  # type: ignore[no-redef]
+        import cns_storage_git as _cns_storage_git  # type: ignore[no-redef]
+    store = _cns_storage_git.GitPlainStore(repo_root)
+    ref = _cns_storage.ObjRef(
+        backend=_cns_storage.DEFAULT_BACKEND,
+        mount=_cns_storage.DEFAULT_MOUNT,
+        logical_key=REPLICA_TELEMETRY_REL_KEY,
+    )
+    return _cns_storage, store, ref
+
+
+def _load_replica_telemetry_doc(repo_root: Path) -> tuple[dict[str, Any], str | None]:
+    cns_storage_mod, store, ref = _replica_telemetry_store(repo_root)
+    try:
+        res = store.read(ref, viewer=cns_storage_mod.ViewerContext.local_cli())
+    except cns_storage_mod.ArtifactNotFoundError:
+        return {"schema_version": 1, "events": []}, None
+    if isinstance(res, cns_storage_mod.Readable):
+        raw_text = res.content.decode("utf-8", errors="replace") if isinstance(res.content, (bytes, bytearray)) else str(res.content)
+        try:
+            loaded = json.loads(raw_text)
+        except json.JSONDecodeError:
+            return {"schema_version": 1, "events": []}, res.version_token
+        if isinstance(loaded, dict) and isinstance(loaded.get("events"), list):
+            return loaded, res.version_token
+        return {"schema_version": 1, "events": []}, res.version_token
+    return {"schema_version": 1, "events": []}, None
+
+
+def record_replica_telemetry(
+    repo_root: Path | str,
+    *,
+    replica_id: str,
+    model: str = "",
+    provider: str = "",
+    surface: str = "",
+    prompt_tokens: int = 0,
+    cached_tokens: int = 0,
+    affinity_hit: bool = True,
+    failover: bool = False,
+    latency_ms: int = 0,
+    cost_usd: float = 0.0,
+    card_uid: str = "",
+    session_id: str = "",
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Append one replica prefix-cache & affinity telemetry event via ``GitPlainStore`` (0o600)."""
+    clean_rid = str(replica_id or "").strip()[:80]
+    if not clean_rid:
+        raise ValueError("replica_id must not be empty")
+    root = Path(repo_root).expanduser().resolve()
+    eff_now = float(now_epoch) if now_epoch is not None else time.time()
+    p_tok = _nonneg_int(prompt_tokens)
+    c_tok = min(p_tok, _nonneg_int(cached_tokens)) if p_tok > 0 else _nonneg_int(cached_tokens)
+    eff_cost = float(cost_usd) if (cost_usd is not None and math.isfinite(float(cost_usd)) and float(cost_usd) >= 0.0) else 0.0
+    event: dict[str, Any] = {
+        "ts_epoch": round(eff_now, 3),
+        "replica_id": clean_rid,
+        "model": str(model or "").strip()[:160],
+        "provider": str(provider or "").strip().lower()[:64],
+        "surface": str(surface or "").strip()[:64],
+        "prompt_tokens": p_tok,
+        "cached_tokens": c_tok,
+        "affinity_hit": bool(affinity_hit),
+        "failover": bool(failover),
+        "latency_ms": max(0, int(latency_ms or 0)),
+        "cost_usd": round(eff_cost, 8),
+        "card_uid": str(card_uid or "").strip()[:160],
+        "session_id": str(session_id or "").strip()[:160],
+    }
+
+    with _REPLICA_TELEMETRY_LOCK:
+        doc, version = _load_replica_telemetry_doc(root)
+        events = list(doc.get("events") or [])
+        events.append(event)
+        if len(events) > REPLICA_TELEMETRY_MAX_EVENTS_FALLBACK:
+            events = events[-REPLICA_TELEMETRY_MAX_EVENTS_FALLBACK:]
+        out_doc = {"schema_version": 1, "events": events}
+        cns_storage_mod, store, ref = _replica_telemetry_store(root)
+        expected = version if version is not None else cns_storage_mod.CREATE_IF_ABSENT
+        try:
+            store.write_cas(
+                ref,
+                json.dumps(out_doc, separators=(",", ":"), sort_keys=True),
+                expected_version=expected,
+                scope_id=cns_storage_mod.SCOPE_LOCAL_PRIVATE,
+                mode=0o600,
+            )
+        except Exception:
+            # Retry once unconditionally under process lock on concurrent cross-process write.
+            doc2, _v2 = _load_replica_telemetry_doc(root)
+            ev2 = list(doc2.get("events") or [])
+            ev2.append(event)
+            if len(ev2) > REPLICA_TELEMETRY_MAX_EVENTS_FALLBACK:
+                ev2 = ev2[-REPLICA_TELEMETRY_MAX_EVENTS_FALLBACK:]
+            store.write_cas(
+                ref,
+                json.dumps({"schema_version": 1, "events": ev2}, separators=(",", ":"), sort_keys=True),
+                expected_version=cns_storage_mod.UNCONDITIONAL,
+                scope_id=cns_storage_mod.SCOPE_LOCAL_PRIVATE,
+                mode=0o600,
+            )
+    return {"ok": True, "event": event}
+
+
+def summarize_replica_cache_telemetry(
+    repo_root: Path | str,
+    *,
+    window_seconds: float | None = None,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Aggregate per-replica prefix-cache hit %, stickiness %, prompt tokens saved, and failovers."""
+    root = Path(repo_root).expanduser().resolve()
+    eff_now = float(now_epoch) if now_epoch is not None else time.time()
+    cutoff = (eff_now - float(window_seconds)) if (window_seconds is not None and float(window_seconds) > 0) else None
+    doc, _version = _load_replica_telemetry_doc(root)
+    raw_events = doc.get("events") if isinstance(doc.get("events"), list) else []
+
+    total_calls = 0
+    total_prompt = 0
+    total_cached = 0
+    total_saved = 0
+    total_affinity_hits = 0
+    total_failovers = 0
+    total_cost = 0.0
+    per_rep: dict[str, dict[str, Any]] = {}
+
+    for ev in raw_events:
+        if not isinstance(ev, Mapping):
+            continue
+        ts = float(ev.get("ts_epoch") or 0.0)
+        if cutoff is not None and ts < cutoff:
+            continue
+        rid = str(ev.get("replica_id") or "").strip()
+        if not rid:
+            continue
+        p_tok = _nonneg_int(ev.get("prompt_tokens"))
+        c_tok = _nonneg_int(ev.get("cached_tokens"))
+        saved = min(p_tok, c_tok) if p_tok > 0 else 0
+        hit = bool(ev.get("affinity_hit", False))
+        fo = bool(ev.get("failover", False))
+        lat = max(0, int(ev.get("latency_ms") or 0))
+        cost = float(ev.get("cost_usd") or 0.0)
+
+        total_calls += 1
+        total_prompt += p_tok
+        total_cached += c_tok
+        total_saved += saved
+        total_affinity_hits += 1 if hit else 0
+        total_failovers += 1 if fo else 0
+        total_cost += cost
+
+        bucket = per_rep.get(rid)
+        if bucket is None:
+            bucket = {
+                "replica_id": rid,
+                "calls": 0,
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "estimated_prompt_tokens_saved": 0,
+                "affinity_hits": 0,
+                "failover_count": 0,
+                "total_latency_ms": 0,
+                "cost_usd": 0.0,
+            }
+            per_rep[rid] = bucket
+        bucket["calls"] += 1
+        bucket["prompt_tokens"] += p_tok
+        bucket["cached_tokens"] += c_tok
+        bucket["estimated_prompt_tokens_saved"] += saved
+        bucket["affinity_hits"] += 1 if hit else 0
+        bucket["failover_count"] += 1 if fo else 0
+        bucket["total_latency_ms"] += lat
+        bucket["cost_usd"] += cost
+
+    by_replica: dict[str, dict[str, Any]] = {}
+    for rid in sorted(per_rep.keys()):
+        b = per_rep[rid]
+        b_calls = int(b["calls"])
+        b_prompt = int(b["prompt_tokens"])
+        b_cached = int(b["cached_tokens"])
+        by_replica[rid] = {
+            "replica_id": rid,
+            "calls": b_calls,
+            "prompt_tokens": b_prompt,
+            "cached_tokens": b_cached,
+            "prefix_cache_hit_pct": round((min(b_cached, b_prompt) / float(b_prompt)) * 100.0, 1) if b_prompt > 0 else None,
+            "affinity_hits": int(b["affinity_hits"]),
+            "affinity_stickiness_pct": round((int(b["affinity_hits"]) / float(b_calls)) * 100.0, 1) if b_calls > 0 else None,
+            "estimated_prompt_tokens_saved": int(b["estimated_prompt_tokens_saved"]),
+            "failover_count": int(b["failover_count"]),
+            "avg_latency_ms": round(int(b["total_latency_ms"]) / float(b_calls), 1) if b_calls > 0 else 0.0,
+            "cost_usd": round(float(b["cost_usd"]), 8),
+        }
+
+    return {
+        "total_calls": total_calls,
+        "total_prompt_tokens": total_prompt,
+        "total_cached_tokens": total_cached,
+        "prefix_cache_hit_pct": round((min(total_cached, total_prompt) / float(total_prompt)) * 100.0, 1) if total_prompt > 0 else None,
+        "affinity_hits": total_affinity_hits,
+        "affinity_stickiness_pct": round((total_affinity_hits / float(total_calls)) * 100.0, 1) if total_calls > 0 else None,
+        "estimated_prompt_tokens_saved": total_saved,
+        "failover_count": total_failovers,
+        "total_cost_usd": round(total_cost, 8),
+        "by_replica": by_replica,
+    }
+
+
 def record_explicit_usage(
     repo_root: Path | str,
     *,
@@ -5010,10 +5229,13 @@ def record_explicit_usage(
     attempt_outcome: str = "active",
     source_fingerprint: str = "",
     acus: float = 0.0,
+    replica_id: str = "",
+    affinity_hit: bool | None = None,
+    failover: bool = False,
     now_epoch: float | None = None,
     cost_source: str | None = None,
 ) -> dict[str, Any]:
-    """Record an explicit FinOps usage event (including finite ``acus >= 0`` and optional ``step_class``)."""
+    """Record an explicit FinOps usage event (including finite ``acus >= 0``, optional ``step_class``, and ``replica_id``)."""
     _validate_nonneg_finite_acus(acus)
     clean_sc = str(step_class or "").strip().lower()
     if clean_sc and clean_sc not in VALID_STEP_CLASSES:
@@ -5052,6 +5274,24 @@ def record_explicit_usage(
     )
     if clean_sc and isinstance(res, dict) and isinstance(res.get("event"), dict):
         _attach_step_class_to_ledger_event(Path(repo_root).expanduser().resolve(), res["event"], clean_sc)
+    clean_rid = str(replica_id or "").strip()
+    if clean_rid:
+        record_replica_telemetry(
+            repo_root,
+            replica_id=clean_rid,
+            model=model,
+            provider=runner or tool,
+            surface=stage,
+            prompt_tokens=input_tokens,
+            cached_tokens=cache_read_tokens,
+            affinity_hit=(True if affinity_hit is None else bool(affinity_hit)),
+            failover=bool(failover),
+            latency_ms=int(round(max(0.0, float(wall_seconds or 0.0)) * 1000)),
+            cost_usd=float(cost_usd or 0.0),
+            card_uid=card_uid,
+            session_id=session_id,
+            now_epoch=now_epoch,
+        )
     return res
 
 
@@ -5092,9 +5332,11 @@ __all__ = [
     "load_pricing_table",
     "local_pricing_path",
     "record_explicit_usage",
+    "record_replica_telemetry",
     "reprice_unpriced_records",
     "resolve_finops_billing_mode",
     "resolve_model_family",
     "resolve_model_pricing",
+    "summarize_replica_cache_telemetry",
     "summarize_unpriced_and_prefix_models",
 ]

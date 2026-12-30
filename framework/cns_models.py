@@ -77,6 +77,7 @@ LOCAL_PROVIDERS: frozenset[str] = frozenset({
     "ollama",
     "lmstudio",
     "vllm",
+    "sglang",
     "llamacpp",
 })
 
