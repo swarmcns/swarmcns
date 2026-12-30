@@ -2576,6 +2576,7 @@ def _read_chunked_body(rfile: Any, *, max_bytes: int = MAX_MCP_HTTP_BODY_BYTES) 
 class _LoopbackMcpThreadingHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
 
 
 def create_mcp_http_server(
