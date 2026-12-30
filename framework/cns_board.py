@@ -4244,6 +4244,45 @@ def _resolve_max_consult_rounds(
     return cap
 
 
+def _load_topology_outside_lock(
+    root: Path,
+    *,
+    topology_file: Path | str | None = None,
+) -> tuple[Any, Any, dict[str, Any]]:
+    """Load declarative topology and host sender bindings strictly outside ``board_lock``.
+
+    Returns ``(cns_topology_module, TopologySpec | None, bindings_map)``.
+    When no topology is configured, avoids importing ``cns_topology`` for zero
+    Tier-0 solo-repo overhead.
+    """
+    repo_topo = root / "cns" / "topology.yaml"
+    cfg: dict[str, Any] = {}
+    has_topo_hint = (
+        (topology_file is not None and str(topology_file).strip() != "")
+        or repo_topo.is_symlink()
+        or repo_topo.is_file()
+    )
+    if not has_topo_hint:
+        cfg = _load_repo_cfg(root)
+        has_topo_hint = cfg.get("topology") is not None
+    if not has_topo_hint:
+        return None, None, {}
+    try:
+        import cns_topology as _topo_mod  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_topology as _topo_mod  # type: ignore[no-redef]
+    cfg_arg = (
+        None
+        if ((topology_file is not None and str(topology_file).strip() != "") or repo_topo.is_symlink() or repo_topo.is_file())
+        else cfg
+    )
+    spec = _topo_mod.load_topology(root, topology_file=topology_file, cfg_data=cfg_arg)
+    if spec is None:
+        return _topo_mod, None, {}
+    bindings = _topo_mod.load_sender_bindings(root)
+    return _topo_mod, spec, bindings
+
+
 def post_message(
     repo_root: Path | str,
     *,
@@ -4279,10 +4318,17 @@ def post_message(
     needs_human: bool | None = None,
     _from_pause_control: bool = False,
     master_policy: dict[str, Any] | None = None,
+    sender_binding: Any | None = None,
+    channel: str | None = None,
+    scope_id: str | None = None,
+    model: str | None = None,
+    cost_tier: str | None = None,
+    topology_file: Path | str | None = None,
 ) -> dict[str, Any]:
     """Append a cross-session message atomically (enforcing messaging policy, pause check-ins, & moderation)."""
+    raw_msg_stripped = str(message or "").strip()
     clean_from = str(from_agent or "").strip()
-    clean_msg = _truncate_utf8(str(message or "").strip(), MAX_MESSAGE_BYTES)
+    clean_msg = _truncate_utf8(raw_msg_stripped, MAX_MESSAGE_BYTES)
     if not clean_from:
         raise ValueError("--from is required when posting to the board")
     if not clean_msg:
@@ -4290,7 +4336,7 @@ def post_message(
     norm_kind = str(kind or "note").strip().lower()
     if norm_kind not in VALID_MESSAGE_KINDS:
         raise ValueError(f"--kind must be one of {', '.join(VALID_MESSAGE_KINDS)}")
-    norm_role = _normalize_role(role)
+    raw_role_str = str(role).strip() if role is not None and str(role).strip() else None
     clean_to = str(to or "@all").strip() or "@all"
     clean_to_epic: str | None = None
     if to_epic is not None:
@@ -4339,6 +4385,16 @@ def post_message(
     # Strictly outside board_lock: load terminal/completed epic IDs so already-shipped
     # epics do not count against active senders' pinned-priority flood quota.
     completed_epic_ids = _resolve_completed_epic_ids(root)
+    # Strictly outside board_lock: load declarative topology & host sender bindings (zero nested locks).
+    topo_mod, active_topology, topo_bindings = _load_topology_outside_lock(root, topology_file=topology_file)
+    if active_topology is not None:
+        norm_role = (
+            _normalize_role(raw_role_str)
+            if raw_role_str is not None and raw_role_str.lower() in VALID_PRESENCE_ROLES
+            else None
+        )
+    else:
+        norm_role = _normalize_role(raw_role_str)
     with board_lock(root) as bdir:
         board_scale_cfg = load_board_scale_config(root)
         eff_user, eff_uid, team_role, team_cfg = _resolve_actor_identity_for_write(
@@ -4472,6 +4528,199 @@ def post_message(
                 )
 
         messages = _load_messages_unlocked(bdir, allow_repair=True)
+        topo_stamp: dict[str, Any] = {}
+        if active_topology is not None and topo_mod is not None:
+            clean_channel = str(channel or "").strip() or None
+            if clean_channel is None and clean_to.startswith("#") and len(clean_to) > 1:
+                clean_channel = clean_to[1:].strip() or None
+            eff_msg_scope = (
+                str(scope_id).strip().lower()
+                if scope_id is not None and str(scope_id).strip()
+                else "public"
+            )
+            ch_spec = active_topology.channels.get(clean_channel) if clean_channel else None
+            dst_max_scope = ch_spec.max_scope if ch_spec is not None else "local_private"
+            scope_ok = topo_mod.check_scope_monotonic(eff_msg_scope, dst_max_scope)
+
+            is_verified_owner_or_leader = (
+                eff_sender_type == "human_owner"
+                or (
+                    team_cfg["mode"] == "multi_user"
+                    and team_role == "leader"
+                    and eff_sender_type != "human_collaborator"
+                    and _is_leader(root, user=eff_user, agent=clean_from)
+                )
+            )
+
+            def _deny_topo(reason: str, decision_tok: str, detail: str, *, role_tok: str | None = None) -> None:
+                audit_row = topo_mod.build_denial_audit_row(
+                    reason=reason,
+                    decision=decision_tok,
+                    agent_id=clean_from,
+                    role=role_tok,
+                    action_kind="post",
+                    target=clean_to,
+                    channel=clean_channel,
+                    topology_epoch=active_topology.epoch,
+                    detail=detail,
+                )
+                topo_mod.record_denial_audit(root, audit_row, bdir=bdir)
+                raise BoardPolicyError(f"Topology {decision_tok} ({reason}): {detail}")
+
+            if not scope_ok:
+                dec = topo_mod.evaluate_topology_access_gate(
+                    "post", is_verified_owner_or_leader, True, True, True, True, False
+                )
+                _deny_topo(
+                    "scope_widening",
+                    dec,
+                    f"Cannot post scope {eff_msg_scope!r} to channel {clean_channel or 'default'!r} (max_scope={dst_max_scope!r}).",
+                    role_tok=raw_role_str,
+                )
+
+            if is_verified_owner_or_leader:
+                topo_stamp["topology_epoch"] = active_topology.epoch
+                topo_stamp["owner_override"] = True
+                if clean_channel:
+                    topo_stamp["channel"] = clean_channel
+                if scope_id is not None and str(scope_id).strip():
+                    topo_stamp["scope_id"] = eff_msg_scope
+            else:
+                eff_binding = sender_binding if sender_binding is not None else topo_bindings.get(clean_from)
+                bound_ok, bound_err = topo_mod.verify_sender_binding(
+                    eff_binding,
+                    agent_id=clean_from,
+                    claimed_role=raw_role_str,
+                    expected_epoch=active_topology.epoch,
+                    topology=active_topology,
+                )
+                bound_role: str | None = None
+                bound_group: str | None = None
+                if bound_ok and eff_binding is not None:
+                    bound_role = eff_binding.role
+                    bound_group = eff_binding.group_id
+                elif (
+                    not active_topology.enforce_sender_binding
+                    and eff_binding is None
+                    and raw_role_str
+                    and raw_role_str in active_topology.roles
+                ):
+                    bound_ok = True
+                    bound_role = raw_role_str
+                if not bound_ok or bound_role is None:
+                    dec = topo_mod.evaluate_topology_access_gate(
+                        "post", False, False, True, True, True, True
+                    )
+                    _deny_topo(
+                        "spoofed_sender",
+                        dec,
+                        f"Sender {clean_from!r} failed host identity binding ({bound_err}).",
+                        role_tok=raw_role_str,
+                    )
+
+                role_access = active_topology.roles[bound_role]
+                edge_ok = True
+                edge_err = ""
+                if clean_channel is not None:
+                    if clean_channel not in role_access.post:
+                        edge_ok = False
+                        edge_err = f"Role {bound_role!r} cannot post to channel {clean_channel!r}."
+                    elif ch_spec is not None and ch_spec.allowed_roles and bound_role not in ch_spec.allowed_roles:
+                        edge_ok = False
+                        edge_err = f"Channel {clean_channel!r} denies role {bound_role!r}."
+
+                is_direct_target = (
+                    not _is_broadcast_policy_target(clean_to)
+                    and not clean_to.startswith("#")
+                    and not clean_to.lower().startswith("epic:")
+                )
+                if edge_ok and is_direct_target:
+                    target_tok = clean_to.strip().lstrip("@")
+                    target_role: str | None = None
+                    target_group: str | None = None
+                    if target_tok in active_topology.roles:
+                        target_role = target_tok
+                    elif target_tok in topo_bindings:
+                        target_role = topo_bindings[target_tok].role
+                        target_group = topo_bindings[target_tok].group_id
+                    if target_role is None:
+                        edge_ok = False
+                        edge_err = f"Role {bound_role!r} cannot direct-message unbound target {target_tok!r}."
+                    elif target_role not in role_access.direct:
+                        edge_ok = False
+                        edge_err = f"Role {bound_role!r} cannot direct-message role {target_role!r}."
+                    elif not topo_mod.check_group_edge_allowed(active_topology, bound_group, target_group):
+                        edge_ok = False
+                        edge_err = f"Group {bound_group!r} has no bridge edge to {target_group!r}."
+                elif edge_ok and _is_broadcast_policy_target(clean_to) and clean_channel is None:
+                    if "all" not in role_access.post:
+                        edge_ok = False
+                        edge_err = f"Role {bound_role!r} cannot broadcast to @all."
+
+                if not edge_ok:
+                    dec = topo_mod.evaluate_topology_access_gate(
+                        "post", False, True, False, True, True, True
+                    )
+                    _deny_topo("channel_disallowed", dec, edge_err, role_tok=bound_role)
+
+                if len(raw_msg_stripped) > role_access.max_chars:
+                    dec = topo_mod.evaluate_topology_access_gate(
+                        "post", False, True, True, False, True, True
+                    )
+                    _deny_topo(
+                        "char_limit_exceeded",
+                        dec,
+                        f"Message length {len(raw_msg_stripped)} exceeds role {bound_role!r} max_chars={role_access.max_chars}.",
+                        role_tok=bound_role,
+                    )
+
+                sent_in_epoch = sum(
+                    1
+                    for m in messages
+                    if str(m.get("from_agent") or "").strip() == clean_from
+                    and int(m.get("topology_epoch") or 0) == active_topology.epoch
+                    and not bool(m.get("owner_override"))
+                )
+                if sent_in_epoch >= role_access.max_sends:
+                    dec = topo_mod.evaluate_topology_access_gate(
+                        "post", False, True, True, False, True, True
+                    )
+                    _deny_topo(
+                        "send_budget_exhausted",
+                        dec,
+                        f"Agent {clean_from!r} exhausted max_sends={role_access.max_sends} in epoch {active_topology.epoch}.",
+                        role_tok=bound_role,
+                    )
+
+                if model is not None or cost_tier is not None:
+                    req_tier = (
+                        str(cost_tier).strip().lower()
+                        if cost_tier is not None and str(cost_tier).strip()
+                        else topo_mod.infer_cost_tier_for_model(model)
+                    )
+                    model_ok = topo_mod.cost_tier_allowed(req_tier, role_access.max_cost_tier)
+                    if model_ok and role_access.model and model is not None and str(model).strip() != role_access.model:
+                        model_ok = False
+                    if not model_ok:
+                        dec = topo_mod.evaluate_topology_access_gate(
+                            "model_call", False, True, True, True, False, True
+                        )
+                        _deny_topo(
+                            "model_disallowed",
+                            dec,
+                            f"Role {bound_role!r} (max_cost_tier={role_access.max_cost_tier!r}) cannot use model={model!r}/tier={req_tier!r}.",
+                            role_tok=bound_role,
+                        )
+
+                topo_stamp["topology_epoch"] = active_topology.epoch
+                topo_stamp["topology_role"] = bound_role
+                if bound_group:
+                    topo_stamp["topology_group"] = bound_group
+                if clean_channel:
+                    topo_stamp["channel"] = clean_channel
+                if scope_id is not None and str(scope_id).strip():
+                    topo_stamp["scope_id"] = eff_msg_scope
+
         eff_thread = clean_thread
         if not eff_thread and clean_reply:
             parent = next((m for m in messages if m.get("id") == clean_reply), None)
@@ -4542,6 +4791,8 @@ def post_message(
             entry["squad"] = str(squad).strip()
         if eff_uid:
             entry["from_uid"] = eff_uid
+        if topo_stamp:
+            entry.update(topo_stamp)
 
         if decision == "pending_moderation":
             mod_data = _load_moderation_unlocked(bdir)
@@ -5028,6 +5279,8 @@ def post_intake_notice(
             entry["offline_fallback"] = offline_fallback
         if eff_uid:
             entry["from_uid"] = eff_uid
+        if topo_stamp:
+            entry.update(topo_stamp)
 
         messages.append(entry)
         _save_messages_unlocked(bdir, messages)
@@ -5237,6 +5490,11 @@ def read_messages(
     uid: str | None = None,
     local_handle: str | None = None,
     fence: bool = True,
+    sender_binding: Any | None = None,
+    channel: str | None = None,
+    role: str | None = None,
+    viewer_scope: str | None = None,
+    topology_file: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """Read board messages (active or a specific archive), computing local trust tiers and fencing peer content."""
     norm_kind: str | None = None
@@ -5246,6 +5504,67 @@ def read_messages(
             raise ValueError(f"--kind must be one of {', '.join(VALID_MESSAGE_KINDS)}")
     root = resolve_primary_repo_root(repo_root)
     bdir = board_dir(root)
+    # Strictly outside any lock: load declarative topology & sender bindings when configured.
+    topo_mod, active_topology, topo_bindings = _load_topology_outside_lock(root, topology_file=topology_file)
+    reader_role_access: Any = None
+    clean_channel = str(channel or "").strip() or None
+    eff_viewer_scope = str(viewer_scope).strip().lower() if viewer_scope is not None and str(viewer_scope).strip() else None
+    if active_topology is not None and topo_mod is not None and for_agent:
+        clean_reader = for_agent.strip()
+        raw_reader_role = str(role).strip() if role is not None and str(role).strip() else None
+        eff_binding = sender_binding if sender_binding is not None else topo_bindings.get(clean_reader)
+        bound_ok, bound_err = topo_mod.verify_sender_binding(
+            eff_binding,
+            agent_id=clean_reader,
+            claimed_role=raw_reader_role,
+            expected_epoch=active_topology.epoch,
+            topology=active_topology,
+        )
+        bound_role: str | None = None
+        if bound_ok and eff_binding is not None:
+            bound_role = eff_binding.role
+        elif (
+            not active_topology.enforce_sender_binding
+            and eff_binding is None
+            and raw_reader_role
+            and raw_reader_role in active_topology.roles
+        ):
+            bound_ok = True
+            bound_role = raw_reader_role
+        if not bound_ok or bound_role is None:
+            dec = topo_mod.evaluate_topology_access_gate("read", False, False, True, True, True, True)
+            audit_row = topo_mod.build_denial_audit_row(
+                reason="spoofed_sender",
+                decision=dec,
+                agent_id=clean_reader,
+                role=raw_reader_role,
+                action_kind="read",
+                channel=clean_channel,
+                topology_epoch=active_topology.epoch,
+                detail=f"Reader {clean_reader!r} failed host identity binding ({bound_err}).",
+            )
+            topo_mod.record_denial_audit(root, audit_row, bdir=bdir)
+            raise BoardPolicyError(f"Topology {dec} (spoofed_sender): {bound_err}")
+        reader_role_access = active_topology.roles[bound_role]
+        if clean_channel is not None:
+            ch_spec = active_topology.channels.get(clean_channel)
+            allowed = clean_channel in reader_role_access.read and (
+                ch_spec is None or not ch_spec.allowed_roles or bound_role in ch_spec.allowed_roles
+            )
+            if not allowed:
+                dec = topo_mod.evaluate_topology_access_gate("read", False, True, False, True, True, True)
+                audit_row = topo_mod.build_denial_audit_row(
+                    reason="channel_disallowed",
+                    decision=dec,
+                    agent_id=clean_reader,
+                    role=bound_role,
+                    action_kind="read",
+                    channel=clean_channel,
+                    topology_epoch=active_topology.epoch,
+                    detail=f"Role {bound_role!r} cannot read channel {clean_channel!r}.",
+                )
+                topo_mod.record_denial_audit(root, audit_row, bdir=bdir)
+                raise BoardPolicyError(f"Topology {dec} (channel_disallowed): role {bound_role!r} cannot read {clean_channel!r}")
     if archive_id:
         messages = _load_archive_messages_unlocked(bdir, archive_id)
     else:
@@ -5295,6 +5614,18 @@ def read_messages(
             msg, idx, cursor_ts=cursor_ts, cursor_id=cursor_id, cursor_idx=cursor_idx
         ):
             continue
+        if active_topology is not None and topo_mod is not None:
+            msg_ch = str(msg.get("channel") or "").strip() or (
+                "all" if _is_broadcast_policy_target(msg.get("to")) else "direct"
+            )
+            if clean_channel is not None and msg_ch != clean_channel:
+                continue
+            if reader_role_access is not None and msg_ch != "direct" and msg_ch not in reader_role_access.read:
+                continue
+            if eff_viewer_scope is not None and not topo_mod.check_scope_monotonic(
+                _event_effective_scope(msg), eff_viewer_scope
+            ):
+                continue
         out.append(
             _enrich_message_for_read(
                 msg,
@@ -5305,12 +5636,30 @@ def read_messages(
             )
         )
     lim = max(1, int(limit))
+    if reader_role_access is not None:
+        if reader_role_access.max_read <= 0:
+            return []
+        lim = min(lim, reader_role_access.max_read)
     off = max(0, int(offset))
     if off > 0:
         end = max(0, len(out) - off)
         start = max(0, end - lim)
-        return out[start:end]
-    return out[-lim:]
+        window = out[start:end]
+    else:
+        window = out[-lim:]
+    if reader_role_access is not None:
+        max_rc = reader_role_access.max_read_chars
+        total_chars = 0
+        kept_rev: list[dict[str, Any]] = []
+        for item in reversed(window):
+            item_chars = len(str(item.get("raw_message") or item.get("message") or ""))
+            if total_chars + item_chars > max_rc:
+                break
+            total_chars += item_chars
+            kept_rev.append(item)
+        kept_rev.reverse()
+        return kept_rev
+    return window
 
 
 def _resolve_archive_file_unlocked(bdir: Path, archive_id: str) -> Path:

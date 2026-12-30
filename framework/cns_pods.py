@@ -2539,6 +2539,118 @@ def _pod_trust_profile(cfg: Mapping[str, Any], pod_id: str) -> dict[str, Any]:
     }
 
 
+def _import_cns_topology() -> Any:
+    try:
+        if __package__:
+            from . import cns_topology as _topo_mod
+        else:  # pragma: no cover
+            import cns_topology as _topo_mod  # type: ignore[import-not-found,no-redef]
+        return _topo_mod
+    except ImportError:  # pragma: no cover
+        return None
+
+
+def _max_scope_for_pod_profile(profile: Mapping[str, Any]) -> str:
+    allowed = [str(s).strip().lower() for s in (profile.get("allowed_scopes") or ()) if str(s).strip()]
+    if not allowed:
+        return cns_storage.SCOPE_PUBLIC
+    if cns_storage.SCOPE_LOCAL_PRIVATE in allowed and not profile.get("untrusted"):
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    if cns_storage.SCOPE_REPO_PRIVATE in allowed:
+        return cns_storage.SCOPE_REPO_PRIVATE
+    return cns_storage.SCOPE_PUBLIC
+
+
+def check_pod_topology_scope_edge(
+    cfg_data: Mapping[str, Any],
+    *,
+    src_scope: str | None,
+    dst_pod: str,
+    edge_channel: str | None = None,
+    topology: Any = None,
+) -> tuple[bool, str]:
+    """Enforce PRIV-06 scope monotonicity on messages crossing a topology edge into ``dst_pod``.
+
+    Untrusted / ``cloud_worker`` / external participant pods NEVER receive
+    ``local_private`` messages through any topology edge.
+    """
+    topo_mod = _import_cns_topology()
+    dst_trust = _pod_trust_profile(cfg_data, dst_pod)
+    norm_src = cns_storage.normalize_scope_id(str(src_scope or cns_storage.SCOPE_LOCAL_PRIVATE))
+    if dst_trust["untrusted"] and norm_src == cns_storage.SCOPE_LOCAL_PRIVATE:
+        return (
+            False,
+            f"PRIV-06 forbids routing local_private data to untrusted/cloud_worker pod {dst_pod!r}.",
+        )
+    if dst_trust["untrusted"] and norm_src not in dst_trust["allowed_scopes"]:
+        return (
+            False,
+            f"Untrusted pod {dst_pod!r} cannot receive scope {norm_src!r} "
+            f"(allowed_scopes={dst_trust['allowed_scopes']}).",
+        )
+    dst_max_scope = _max_scope_for_pod_profile(dst_trust)
+    if topo_mod is not None:
+        if not topo_mod.check_scope_monotonic(norm_src, dst_max_scope):
+            return (
+                False,
+                f"PRIV-06 forbids widening scope {norm_src!r} onto pod {dst_pod!r} (max_scope={dst_max_scope!r}).",
+            )
+        if edge_channel and topology is not None:
+            ch_spec = topology.channels.get(str(edge_channel).strip())
+            if ch_spec is not None and not topo_mod.check_scope_monotonic(norm_src, ch_spec.max_scope):
+                return (
+                    False,
+                    f"PRIV-06 forbids routing scope {norm_src!r} across topology channel "
+                    f"{edge_channel!r} (max_scope={ch_spec.max_scope!r}).",
+                )
+    else:
+        lattice = cns_storage.ScopeLattice()
+        if norm_src != dst_max_scope and not lattice.leq(norm_src, dst_max_scope):
+            return (
+                False,
+                f"PRIV-06 forbids widening scope {norm_src!r} onto pod {dst_pod!r} (max_scope={dst_max_scope!r}).",
+            )
+    return True, "ok"
+
+
+def filter_messages_for_pod(
+    repo_root: Path | str,
+    cfg_data: Mapping[str, Any],
+    dst_pod: str,
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    edge_channel: str | None = None,
+    topology: Any = None,
+) -> list[dict[str, Any]]:
+    """Filter board/topology messages so ``dst_pod`` only receives scope-monotonic entries."""
+    eff_topo = topology
+    if eff_topo is None:
+        topo_mod = _import_cns_topology()
+        if topo_mod is not None:
+            try:
+                eff_topo = topo_mod.load_topology(repo_root, cfg_data=cfg_data)
+            except Exception:  # noqa: BLE001
+                eff_topo = None
+    kept: list[dict[str, Any]] = []
+    for msg in messages:
+        raw_scope = msg.get("scope_id")
+        if raw_scope is None or not str(raw_scope).strip():
+            msg_scope = cns_storage.SCOPE_LOCAL_PRIVATE if bool(msg.get("private")) else cns_storage.SCOPE_PUBLIC
+        else:
+            msg_scope = str(raw_scope).strip()
+        ch = edge_channel if edge_channel is not None else (str(msg.get("channel") or "").strip() or None)
+        ok, _err = check_pod_topology_scope_edge(
+            cfg_data,
+            src_scope=msg_scope,
+            dst_pod=dst_pod,
+            edge_channel=ch,
+            topology=eff_topo,
+        )
+        if ok:
+            kept.append(dict(msg))
+    return kept
+
+
 def _fence_untrusted_cloud_worker(text: str, *, pod_id: str, pod_epoch: int) -> str:
     clean = str(text or "")
     clean = _UNTRUSTED_CLOSE_TAG_RE.sub("<\\/untrusted_cloud_worker>", clean)
@@ -2860,13 +2972,12 @@ def pod_recover(
     scope_err = ""
     if not scope_ok:
         scope_err = f"Viewer {eff_viewer.viewer_id!r} lacks clearance for checkpoint scope {ckpt_scope!r}."
-    elif dst_trust["untrusted"] and ckpt_scope not in dst_trust["allowed_scopes"]:
-        scope_ok = False
-        scope_err = (
-            f"Untrusted external participant pod {dst_pod!r} cannot receive scope {ckpt_scope!r} "
-            f"(allowed_scopes={dst_trust['allowed_scopes']})."
-        )
-    elif ckpt_scope != dst_mount_scope and not lattice.leq(ckpt_scope, dst_mount_scope):
+    else:
+        edge_ok, edge_err = check_pod_topology_scope_edge(cfg_data, src_scope=ckpt_scope, dst_pod=dst_pod)
+        if not edge_ok:
+            scope_ok = False
+            scope_err = edge_err
+    if scope_ok and ckpt_scope != dst_mount_scope and not lattice.leq(ckpt_scope, dst_mount_scope):
         # Never widen a stricter checkpoint scope (e.g. local_private / repo_private) onto a more public mount!
         scope_ok = False
         scope_err = (
