@@ -849,3 +849,506 @@ def test_snapshot_and_recall_stat_sig_cover_top_level_and_non_specs_epics(tmp_pa
     err_txt = r_redir["result"]["content"][0]["text"]
     assert "NameError" not in err_txt and "outside token bind_epic" in err_txt
 
+
+def test_bug02_board_priority_quota_human_bookkeeping_uid_isolation_and_auto_unpin(tmp_path: Path) -> None:
+    """BUG-02: Non-directive human bookkeeping answers never pin or consume agent quota; local agents isolate buckets; stale/superseded pins auto-unpin."""
+    import cns_board
+    import cns_board_relay
+    from datetime import datetime, timedelta, timezone
+
+    assert cns_board.DEFAULT_MAX_UNACKED_CRITICAL_PER_AGENT == 25
+    assert cns_board_relay.DEFAULT_MAX_UNACKED_CRITICAL_PER_AGENT == 25
+    assert cns_board.DEFAULT_STALE_PIN_HOURS == 168
+
+    repo = _seed_multi_epic_repo(tmp_path / "board_quota_repo", num_epics=1, cards_per_epic=2, with_private_epic=False)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "repo:\n  name: board-quota-test\nboard:\n  max_unacked_critical_per_agent: 2\n  stale_pin_hours: 24\n",
+        encoding="utf-8",
+    )
+
+    # 1. Non-directive human_owner / human_collaborator bookkeeping answers/notes MUST NOT pin
+    for kind in ("answer", "note", "checkin", "handoff"):
+        msg = cns_board.post_message(
+            repo,
+            from_agent="owner",
+            sender_type="human_owner",
+            kind=kind,
+            priority="normal",
+            message=f"[followon-resolved:FO-20261230-001] done by owner (cli): routine {kind}",
+        )
+        assert not msg.get("quarantined")
+        assert cns_board._entry_is_critical_class(msg) is False
+    assert cns_board._entry_is_critical_class(
+        {"sender_type": "human_owner", "kind": "status", "priority": "normal", "message": "ok"}
+    ) is False
+
+    collab_note = cns_board.post_message(
+        repo,
+        from_agent="collab-user",
+        sender_type="human_collaborator",
+        kind="answer",
+        priority="normal",
+        message="Routine collaborator answer",
+    )
+    assert cns_board._entry_is_critical_class(collab_note) is False
+
+    snap0 = cns_board.collect_board_snapshot(repo, message_limit=50)
+    assert snap0["pinned_critical_count"] == 0
+
+    # 2. Exempt human_owner directives still pin, and NEVER count against non-exempt local agents
+    for i in range(4):
+        d = cns_board.post_message(
+            repo,
+            from_agent="owner",
+            sender_type="human_owner",
+            kind="directive",
+            priority="high",
+            message=f"Owner directive {i}",
+        )
+        assert not d.get("quarantined")
+        assert cns_board._entry_is_critical_class(d) is True
+
+    # Distinct local agents under the SAME OS user get independent quota buckets (cap=2 each)
+    for agent_name in ("atc-coordinator", "worker-alpha"):
+        m1 = cns_board.post_message(
+            repo, from_agent=agent_name, kind="directive", priority="high", message=f"{agent_name} dir 1"
+        )
+        m2 = cns_board.post_message(
+            repo, from_agent=agent_name, kind="directive", priority="high", message=f"{agent_name} dir 2"
+        )
+        m3 = cns_board.post_message(
+            repo, from_agent=agent_name, kind="directive", priority="high", message=f"{agent_name} dir 3 overflow"
+        )
+        assert not m1.get("quarantined"), m1
+        assert not m2.get("quarantined"), m2
+        assert m3.get("quarantined") is True, m3
+
+    # 3. Anti-bypass: same sender CANNOT self-unpin via reply_to, while another agent/owner CAN supersede
+    snap_pre = cns_board.collect_board_snapshot(repo, message_limit=50)
+    alpha_msgs = [m for m in snap_pre["messages"] if m.get("from_agent") == "worker-alpha" and m.get("kind") == "directive"]
+    assert len(alpha_msgs) == 2
+    target_alpha_id = alpha_msgs[0]["id"]
+
+    # Self-reply from worker-alpha MUST NOT unpin target_alpha_id
+    cns_board.post_message(
+        repo,
+        from_agent="worker-alpha",
+        kind="answer",
+        priority="normal",
+        reply_to=target_alpha_id,
+        message="Self-reply attempt to clear own quota",
+    )
+    m_still_blocked = cns_board.post_message(
+        repo, from_agent="worker-alpha", kind="directive", priority="high", message="still blocked"
+    )
+    assert m_still_blocked.get("quarantined") is True
+
+    # Reply from a different agent (coordinator) supersedes target_alpha_id -> frees 1 quota slot
+    cns_board.post_message(
+        repo,
+        from_agent="coordinator",
+        kind="answer",
+        priority="normal",
+        reply_to=target_alpha_id,
+        message="Handled and superseded.",
+    )
+    m_now_allowed = cns_board.post_message(
+        repo, from_agent="worker-alpha", kind="directive", priority="high", message="now allowed after supersede"
+    )
+    assert not m_now_allowed.get("quarantined"), m_now_allowed
+
+    # 4. needs_human=True AND exempt human_owner directives CANNOT be superseded by an unverified agent reply
+    owner_dir = cns_board.post_message(
+        repo,
+        from_agent="owner",
+        sender_type="human_owner",
+        kind="directive",
+        priority="high",
+        message="Owner directive must resist worker reply_to unpin",
+    )
+    cns_board.post_message(
+        repo,
+        from_agent="coordinator",
+        kind="answer",
+        priority="normal",
+        reply_to=owner_dir["id"],
+        message="Worker reply cannot unpin owner directive",
+    )
+    nh = cns_board.post_message(
+        repo,
+        from_agent="worker-beta",
+        kind="escalation",
+        priority="high",
+        needs_human=True,
+        message="Human decision needed",
+    )
+    cns_board.post_message(
+        repo,
+        from_agent="coordinator",
+        kind="answer",
+        priority="normal",
+        reply_to=nh["id"],
+        message="Agent trying to close needs_human",
+    )
+    snap_nh = cns_board.collect_board_snapshot(repo, message_limit=50)
+    assert owner_dir["id"] in snap_nh["pinned_message_ids"]
+    assert nh["id"] in snap_nh["pinned_message_ids"]
+
+    # 4b. multi_user local leader stamps leader_verified=True (sharded mirror parity) while worker agent on leader's machine is NOT exempt
+    mu_repo = _seed_multi_epic_repo(tmp_path / "mu_board_quota", num_epics=1, cards_per_epic=1, with_private_epic=False)
+    (mu_repo / "cns" / "cns_repo_config.yaml").write_text(
+        "repo:\n  name: mu-board-test\n"
+        "team:\n  mode: multi_user\n  leader: alice\n  members:\n"
+        "    - handle: alice\n      uid: u-alice\n      role: leader\n"
+        "board:\n  mode: sharded\n  max_unacked_critical_per_agent: 1\n",
+        encoding="utf-8",
+    )
+    cns_board.init_sharded_channels(mu_repo, channels=["global"])
+    for i in range(3):
+        ld = cns_board.post_message(
+            mu_repo,
+            from_agent="alice",
+            user="alice",
+            uid="u-alice",
+            sender_type="human_owner",
+            kind="directive",
+            priority="critical",
+            message=f"Leader directive {i}",
+        )
+        assert not ld.get("quarantined"), ld
+        assert ld.get("leader_verified") is True
+    assert len(cns_board.list_priority_overflow(mu_repo)) == 0
+    # Worker agent running on leader's machine MUST NOT be quota-exempt
+    w1 = cns_board.post_message(
+        mu_repo,
+        from_agent="worker-1",
+        user="alice",
+        uid="u-alice",
+        sender_type="agent",
+        kind="escalation",
+        priority="critical",
+        message="Worker crit 1",
+    )
+    w2 = cns_board.post_message(
+        mu_repo,
+        from_agent="worker-1",
+        user="alice",
+        uid="u-alice",
+        sender_type="agent",
+        kind="escalation",
+        priority="critical",
+        message="Worker crit 2 overflow",
+    )
+    assert not w1.get("quarantined")
+    assert not w1.get("leader_verified")
+    assert w2.get("quarantined") is True
+
+    # 5. Stale non-exempt pins older than stale_pin_hours (24h) auto-unpin while owner/needs_human pins stay pinned
+    old_ts = (datetime.now(timezone.utc) - timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    synthetic = [
+        {
+            "id": "MSG-OLD-AGENT",
+            "ts": old_ts,
+            "from_agent": "worker-old",
+            "sender_type": "agent",
+            "kind": "directive",
+            "priority": "high",
+            "to": "@all",
+            "message": "stale agent directive",
+        },
+        {
+            "id": "MSG-OLD-OWNER",
+            "ts": old_ts,
+            "from_agent": "owner",
+            "sender_type": "human_owner",
+            "kind": "directive",
+            "priority": "high",
+            "to": "@all",
+            "message": "old owner directive stays pinned",
+        },
+        {
+            "id": "MSG-OLD-NH",
+            "ts": old_ts,
+            "from_agent": "worker-old",
+            "sender_type": "agent",
+            "kind": "escalation",
+            "priority": "high",
+            "needs_human": True,
+            "to": "@owner",
+            "message": "old needs_human stays pinned",
+        },
+        {
+            "id": "MSG-FRESH",
+            "ts": now_ts,
+            "from_agent": "worker-old",
+            "sender_type": "agent",
+            "kind": "note",
+            "priority": "normal",
+            "to": "@all",
+            "message": "fresh heartbeat",
+        },
+    ]
+    bdir = cns_board.board_dir(repo)
+    pinned_pairs, _eph = cns_board._partition_messages_for_rollover(synthetic, bdir=bdir)
+    pinned_ids = {m["id"] for _i, m in pinned_pairs}
+    assert "MSG-OLD-AGENT" not in pinned_ids
+    assert "MSG-OLD-OWNER" in pinned_ids
+    assert "MSG-OLD-NH" in pinned_ids
+
+    # 6. multi_user / remote quota key collapses by uid to prevent handle rotation bypass
+    m_rem_a = {"from_uid": "u-mallory", "from_agent": "alias-1"}
+    m_rem_b = {"from_uid": "u-mallory", "from_agent": "alias-2"}
+    assert cns_board._sender_quota_key(m_rem_a, is_multi_user=True) == "uid:u-mallory"
+    assert cns_board._sender_quota_key(m_rem_b, is_multi_user=True) == "uid:u-mallory"
+    assert cns_board._sender_quota_key(m_rem_a, is_remote=True) == "uid:u-mallory"
+    assert cns_board._sender_quota_key(m_rem_a, is_multi_user=False, is_remote=False) == "uid:u-mallory:agent:alias-1"
+    assert cns_board._sender_quota_key(m_rem_b, is_multi_user=False, is_remote=False) == "uid:u-mallory:agent:alias-2"
+
+    # 7. Sharded channel append excludes exempt human_owner directives from non-exempt agent quota
+    cns_board.init_sharded_channels(repo, channels=["squad/Q1"])
+    for i in range(3):
+        cns_board.append_channel_message(
+            repo,
+            "squad/Q1",
+            {
+                "id": f"SH-OWN-{i}",
+                "from_uid": "nova",
+                "from_agent": "owner",
+                "sender_type": "human_owner",
+                "kind": "directive",
+                "priority": "critical",
+                "message": f"owner dir {i}",
+            },
+        )
+    sh_a = cns_board.append_channel_message(
+        repo,
+        "squad/Q1",
+        {
+            "id": "SH-AG-1",
+            "from_uid": "nova",
+            "from_agent": "atc-coordinator",
+            "sender_type": "agent",
+            "kind": "directive",
+            "priority": "high",
+            "message": "first agent directive in sharded channel",
+        },
+    )
+    assert not sh_a.get("quarantined"), sh_a
+
+
+def test_bug03_followon_resolve_narrowed_guard_requires_verified_done_card_receipt(tmp_path: Path) -> None:
+    """BUG-03: cns_followon_resolve keeps HumanOnlyEscapeDenied for decisions & defer/drop/unverified items,
+    but permits action='done' on non-decision unblocks_chain/unblocks_stream backed by a verified done card."""
+    import cns_followon
+
+    repo = _seed_multi_epic_repo(tmp_path / "fo_guard_repo", num_epics=1, cards_per_epic=2, with_private_epic=True)
+    ep = epic_mod.load_epic(repo / "specs" / "EPIC_001_PRF", repo_root=repo)
+    priv_ep = epic_mod.load_epic(repo / ".cns-local" / "private" / "EPIC_999_SEC", repo_root=repo)
+
+    # Create a real verified done card (S1-01) with an intact SHA-256 verify receipt
+    epic_mod.claim_card(ep, "S1-01", agent="worker-1", owns_paths=["src/app.py"])
+    epic_mod.run_card_verification(ep, "S1-01", [sys.executable, "-c", "print('verify-ok')"], agent="worker-1")
+    epic_mod.release_card(ep, "S1-01", status="done", agent="worker-1", note="Verified done")
+
+    # Also verify private card S1-01 in EPIC_999_SEC
+    epic_mod.claim_card(priv_ep, "S1-01", agent="worker-1", owns_paths=["src/priv_app.py"])
+    epic_mod.run_card_verification(priv_ep, "S1-01", [sys.executable, "-c", "print('priv-verify-ok')"], agent="worker-1")
+    epic_mod.release_card(priv_ep, "S1-01", status="done", agent="worker-1", note="Private verified done")
+
+    # Create follow-ons covering every branch
+    fo_dec = cns_followon.add_followon(
+        repo,
+        kind="decision",
+        title="Decision with verified card still human-only",
+        source_epic="EPIC_001_PRF",
+        source_card="S1-01",
+        unblocks_chain="CH-1",
+    )["followon"]
+    fo_unverified_todo = cns_followon.add_followon(
+        repo,
+        kind="bug",
+        title="Unblocking bug on still-todo card",
+        source_epic="EPIC_001_PRF",
+        source_card="S1-02",
+        unblocks_chain="CH-1",
+    )["followon"]
+    fo_verified_src = cns_followon.add_followon(
+        repo,
+        kind="bug",
+        title="Unblocking bug backed by verified done source_card",
+        source_epic="EPIC_001_PRF",
+        source_card="S1-01",
+        unblocks_chain="CH-1",
+    )["followon"]
+    fo_promoted = cns_followon.add_followon(
+        repo,
+        kind="explicit",
+        title="Unblocking stream follow-on promoted to card",
+        source_epic="EPIC_001_PRF",
+        unblocks_stream="S2",
+    )["followon"]
+    prom = cns_followon.promote_followon(repo, fo_promoted["id"], epic="EPIC_001_PRF", created_by="worker-1")
+    prom_card_id = prom["card_ref"].split("/", 1)[1]
+    fo_priv_backed = cns_followon.add_followon(
+        repo,
+        kind="implied",
+        title="Public follow-on pointing to private verified card",
+        source_epic="EPIC_999_SEC",
+        source_card="S1-01",
+        unblocks_chain="CH-PRIV",
+    )["followon"]
+
+    srv_cos = cns_mcp.CnsMcpServer(
+        repo, profile="cos", allowed_scopes=("public", "repo_private", "local_private")
+    )
+    srv_pub = cns_mcp.CnsMcpServer(repo, profile="cos", allowed_scopes=("public",))
+
+    def _call(srv: cns_mcp.CnsMcpServer, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        resp = srv.handle_message({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "cns_followon_resolve", "arguments": arguments},
+        })
+        assert resp is not None
+        return bool(resp["result"].get("isError")), json.loads(resp["result"]["content"][0]["text"])
+
+    # 1. kind='decision' is ALWAYS HumanOnlyEscapeDenied even with action='done' and a verified done card
+    is_err, body = _call(srv_cos, {"followon_id": fo_dec["id"], "action": "done", "resolution": "Trying to bypass"})
+    assert is_err and body["error_type"] == "HumanOnlyEscapeDenied"
+
+    # 2. defer/drop/answer on unblocks_chain are ALWAYS HumanOnlyEscapeDenied even with a verified done card
+    for bad_act in ("defer", "drop", "answer"):
+        is_err, body = _call(
+            srv_cos,
+            {"followon_id": fo_verified_src["id"], "action": bad_act, "resolution": "Trying non-done action"},
+        )
+        assert is_err and body["error_type"] == "HumanOnlyEscapeDenied", (bad_act, body)
+
+    # 3. action='done' on a non-done card (S1-002 is todo) MUST be denied
+    is_err, body = _call(srv_cos, {"followon_id": fo_unverified_todo["id"], "action": "done", "resolution": "Not done yet"})
+    assert is_err and body["error_type"] == "HumanOnlyEscapeDenied"
+
+    # 4. action='done' on promoted card BEFORE verify+done MUST be denied
+    is_err, body = _call(srv_cos, {"followon_id": fo_promoted["id"], "action": "done", "resolution": "Promoted still todo"})
+    assert is_err and body["error_type"] == "HumanOnlyEscapeDenied"
+
+    # 5. action='done' on verified done source_card SUCCEEDS and reports verified_card_ref
+    is_err, body = _call(
+        srv_cos,
+        {"followon_id": fo_verified_src["id"], "action": "done", "resolution": "Fixed and verified on S1-01"},
+    )
+    assert not is_err, body
+    assert body["followon"]["status"] == "done"
+    assert body["verified_card_ref"] == "EPIC_001_PRF/S1-01"
+
+    # 6. Once promoted card is verified & done, action='done' on fo_promoted SUCCEEDS
+    epic_mod.claim_card(ep, prom_card_id, agent="worker-1", owns_paths=["src/prom.py"])
+    epic_mod.run_card_verification(ep, prom_card_id, [sys.executable, "-c", "print('prom-ok')"], agent="worker-1")
+    epic_mod.release_card(ep, prom_card_id, status="done", agent="worker-1", note="Promoted done")
+    is_err, body = _call(
+        srv_cos,
+        {"followon_id": fo_promoted["id"], "action": "done", "resolution": "Promoted card verified done"},
+    )
+    assert not is_err, body
+    assert body["followon"]["status"] == "done"
+    assert body["verified_card_ref"] == f"EPIC_001_PRF/{prom_card_id}"
+
+    # 7. Public-only viewer CANNOT rely on a private verified card (zero existence oracle / fail closed)
+    is_err, body = _call(
+        srv_pub,
+        {"followon_id": fo_priv_backed["id"], "action": "done", "resolution": "Public viewer probe"},
+    )
+    assert is_err and body["error_type"] == "HumanOnlyEscapeDenied", body
+
+    # 8. Tampered receipt log (SHA-256 mismatch) MUST fail closed with HumanOnlyEscapeDenied
+    fo_tampered = cns_followon.add_followon(
+        repo,
+        kind="bug",
+        title="Unblocking bug whose card receipt is later tampered",
+        source_epic="EPIC_001_PRF",
+        source_card="S1-01",
+        unblocks_chain="CH-TAMPER",
+    )["followon"]
+    for rlog in (ep.root / "evidence").glob("verify-S1-01*.log"):
+        rlog.write_text(rlog.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+    is_err, body = _call(
+        srv_cos,
+        {"followon_id": fo_tampered["id"], "action": "done", "resolution": "Tampered receipt probe"},
+    )
+    assert is_err and body["error_type"] == "HumanOnlyEscapeDenied", body
+
+    # 9. Token bind_epic / bind_card prevents cross-epic / cross-card followon resolution
+    srv_bound_other = cns_mcp.CnsMcpServer(
+        repo,
+        profile="cos",
+        allowed_scopes=("public", "repo_private", "local_private"),
+        bind_epic="EPIC_999_SEC",
+        bind_card="S1-01",
+    )
+    is_err, body = _call(
+        srv_bound_other,
+        {"followon_id": fo_unverified_todo["id"], "action": "done", "resolution": "Cross-epic token escape"},
+    )
+    assert is_err and body["error_type"] == "PrivacyPolicyError", body
+
+    # 10. Unpromoted follow-on missing source_epic CANNOT point args["epic"] at an arbitrary done card
+    fo_no_src_ep = cns_followon.add_followon(
+        repo,
+        kind="bug",
+        title="Unblocking bug missing source_epic",
+        source_epic="",
+        source_card="S1-01",
+        unblocks_chain="CH-NOEP",
+    )["followon"]
+    is_err, body = _call(
+        srv_cos,
+        {
+            "followon_id": fo_no_src_ep["id"],
+            "action": "done",
+            "epic": "EPIC_001_PRF",
+            "resolution": "Trying caller epic override",
+        },
+    )
+    assert is_err and body["error_type"] == "HumanOnlyEscapeDenied", body
+
+    # 11. Sidecar-scoped non-public card redacts verified_card_ref on a public follow-on
+    (repo / ".cns-local" / "storage_scopes_default.json").write_text(
+        json.dumps({f"specs/EPIC_001_PRF/_cns/work/{prom_card_id}.md": "repo_private"}),
+        encoding="utf-8",
+    )
+    fo_sidecar = cns_followon.add_followon(
+        repo,
+        kind="bug",
+        title="Public follow-on pointing to sidecar repo_private verified card",
+        source_epic="EPIC_001_PRF",
+        source_card=prom_card_id,
+        unblocks_chain="CH-SIDECAR",
+    )["followon"]
+    is_err, body = _call(
+        srv_cos,
+        {"followon_id": fo_sidecar["id"], "action": "done", "resolution": "Sidecar scoped card verified"},
+    )
+    assert not is_err, body
+    assert body["verified_card_ref"] == "[redacted]"
+
+    # 12. Zero 1-bit existence oracle on bind_epic token between existing private epic and nonexistent epic
+    srv_pub_bound = cns_mcp.CnsMcpServer(
+        repo, profile="cos", allowed_scopes=("public",), bind_epic="EPIC_001_PRF"
+    )
+    fo_nonexist_ep = cns_followon.add_followon(
+        repo,
+        kind="implied",
+        title="Public follow-on pointing to nonexistent epic",
+        source_epic="EPIC_998_NOPE",
+        source_card="S1-01",
+        unblocks_chain="CH-NOPE",
+    )["followon"]
+    err_ex, body_ex = _call(srv_pub_bound, {"followon_id": fo_priv_backed["id"], "action": "done", "resolution": "probe"})
+    err_no, body_no = _call(srv_pub_bound, {"followon_id": fo_nonexist_ep["id"], "action": "done", "resolution": "probe"})
+    assert err_ex and err_no
+    assert body_ex["error_type"] == body_no["error_type"] == "PrivacyPolicyError"
+    assert body_ex["message"].replace(fo_priv_backed["id"], "<ID>") == body_no["message"].replace(fo_nonexist_ep["id"], "<ID>")
+
+

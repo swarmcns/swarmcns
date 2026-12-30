@@ -1,0 +1,25 @@
+EOS Verification Receipt (v2.16.1)
+Card: BUG-02
+Epic: EPIC_072_MCP
+Agent: coordinator
+Git HEAD: 4ca1a16452d1ae0a605ef26d1871187ecd4597b3
+Owned Files SHA-256: sha256:310dd7de99b6db553136c1c6a12da98c923da478517e1e6a618ec6bb977e6ce3
+Writer Tool: antigravity
+Command: /usr/bin/python3 -m pytest -q tests/test_v2161_mcp_perf_and_batch.py -k bug02
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-30T03:16:17Z
+Finished (UTC): 2026-12-30T03:16:18Z
+Duration (s): 1.574
+Receipt Schema: v2
+Claim Epoch: 1
+Command Argv JSON: ["/usr/bin/python3", "-m", "pytest", "-q", "tests/test_v2161_mcp_perf_and_batch.py", "-k", "bug02"]
+Parsed Test Summary: 1 passed, 10 deselected
+Holdout Gate: NONE
+
+--- STDOUT ---
+.                                                                        [100%]
+1 passed, 10 deselected in 0.84s
+
+--- STDERR ---
+

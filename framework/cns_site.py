@@ -15340,7 +15340,7 @@ def _collect_scale_config_payload(ctx: _RepoContext, *, viewer: Any) -> dict[str
             "max_unacked_critical_per_agent": int(
                 raw_board.get(
                     "max_unacked_critical_per_agent",
-                    board_cfg.get("max_unacked_critical_per_agent", 10),
+                    board_cfg.get("max_unacked_critical_per_agent", 25),
                 )
             ),
         },

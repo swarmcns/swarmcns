@@ -44,7 +44,7 @@ else:  # pragma: no cover - direct framework/ import path
 BOARD_PODS_REF_PREFIX = "refs/cns/board/pods"
 BOARD_CHANNELS_REF_PREFIX = "refs/cns/board/channels"
 BOARD_BLOB_NAME = "board.json"
-DEFAULT_MAX_UNACKED_CRITICAL_PER_AGENT = 10
+DEFAULT_MAX_UNACKED_CRITICAL_PER_AGENT = 25
 DEFAULT_CAS_RETRIES = 6
 DEFAULT_GIT_TIMEOUT_S = 30.0
 MAX_DISPATCH_DEDUP_IDS = 2048

@@ -143,8 +143,10 @@ _BOARD_CAS_CONFLICT_TOKENS: tuple[str, ...] = (
     "failed to push some refs",
 )
 MAX_BOARD_MESSAGES = 500
-DEFAULT_MAX_UNACKED_CRITICAL_PER_AGENT = 10
+DEFAULT_MAX_UNACKED_CRITICAL_PER_AGENT = 25
+DEFAULT_STALE_PIN_HOURS = 168
 DEFAULT_PINNED_WARNING_THRESHOLD = 200
+_NON_PINNED_HUMAN_KINDS: frozenset[str] = frozenset({"answer", "note", "status", "checkin", "handoff"})
 DEFAULT_SHARD_SEGMENT_MAX_BYTES = 256 * 1024
 DEFAULT_SHARD_SEGMENT_MAX_LINES = 500
 DEFAULT_MAX_RECENT_ARCHIVE_IDS = 50_000
@@ -2425,6 +2427,134 @@ def _is_msg_acked_for_pin(
     return t_cur is not None and _cur_covers(t_cur)
 
 
+def _collect_superseded_pin_ids(
+    messages: list[dict[str, Any]],
+    *,
+    repo_root: Path | None = None,
+    is_multi_user: bool = False,
+) -> set[str]:
+    """Return IDs of pinned messages superseded by a later resolution/directive reply or explicit supersedes pointer.
+
+    Anti-bypass invariants:
+      - ``needs_human=True`` messages can ONLY be superseded by a verified quota-exempt owner/leader message.
+      - Non-``needs_human`` messages cannot be self-unpinned by the same unverified sender quota key
+        (prevents flooding agents from self-replying to reset their own critical quota).
+    """
+    by_id: dict[str, dict[str, Any]] = {}
+    for m in messages:
+        if isinstance(m, dict) and m.get("id"):
+            by_id[str(m["id"])] = m
+    if not by_id:
+        return set()
+    superseded: set[str] = set()
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        m_id = str(m.get("id") or "")
+        m_exempt = _is_priority_quota_exempt(
+            m,
+            repo_root=repo_root,
+            is_remote=bool(m.get("remote_ingested")),
+            is_multi_user=is_multi_user,
+        )
+        m_key = _sender_quota_key(
+            m,
+            is_multi_user=is_multi_user,
+            is_remote=bool(m.get("remote_ingested")),
+        )
+        sup_ref = str(m.get("supersedes_msg_id") or m.get("supersedes") or "").strip()
+        if sup_ref and sup_ref != m_id and sup_ref in by_id:
+            tgt = by_id[sup_ref]
+            tgt_protected = bool(tgt.get("needs_human")) or _is_priority_quota_exempt(
+                tgt,
+                repo_root=repo_root,
+                is_remote=bool(tgt.get("remote_ingested")),
+                is_multi_user=is_multi_user,
+            )
+            if tgt_protected:
+                if m_exempt:
+                    superseded.add(sup_ref)
+            else:
+                tgt_key = _sender_quota_key(
+                    tgt,
+                    is_multi_user=is_multi_user,
+                    is_remote=bool(tgt.get("remote_ingested")),
+                )
+                if m_exempt or m_key != tgt_key:
+                    superseded.add(sup_ref)
+        reply_ref = str(m.get("reply_to") or "").strip()
+        if reply_ref and reply_ref != m_id and reply_ref in by_id:
+            m_kind = str(m.get("kind") or "note").strip().lower()
+            m_text = str(m.get("message") or "").lstrip()
+            is_resolving_reply = (
+                m_kind in ("answer", "directive")
+                or bool(m.get("resolved"))
+                or m_text.startswith("[followon-resolved:")
+            )
+            if is_resolving_reply:
+                tgt = by_id[reply_ref]
+                tgt_protected = bool(tgt.get("needs_human")) or _is_priority_quota_exempt(
+                    tgt,
+                    repo_root=repo_root,
+                    is_remote=bool(tgt.get("remote_ingested")),
+                    is_multi_user=is_multi_user,
+                )
+                if tgt_protected:
+                    if m_exempt:
+                        superseded.add(reply_ref)
+                else:
+                    tgt_key = _sender_quota_key(
+                        tgt,
+                        is_multi_user=is_multi_user,
+                        is_remote=bool(tgt.get("remote_ingested")),
+                    )
+                    if m_exempt or m_key != tgt_key:
+                        superseded.add(reply_ref)
+    return superseded
+
+
+def _max_message_timestamp(
+    messages: list[dict[str, Any]],
+    *,
+    reference_ts: str | None = None,
+) -> datetime | None:
+    """Return the newest parsed timestamp across ``messages`` (and optional ``reference_ts``)."""
+    best: datetime | None = _parse_iso(reference_ts) if reference_ts else None
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        dt = _parse_iso(str(m.get("ts") or ""))
+        if dt is not None and (best is None or dt > best):
+            best = dt
+    return best
+
+
+def _is_stale_unacked_pin(
+    msg: dict[str, Any],
+    *,
+    reference_dt: datetime | None,
+    stale_pin_hours: int,
+    repo_root: Path | None = None,
+    is_multi_user: bool = False,
+) -> bool:
+    """Return True iff a non-exempt, non-``needs_human`` pin exceeds ``stale_pin_hours``."""
+    if stale_pin_hours <= 0 or reference_dt is None:
+        return False
+    if bool(msg.get("needs_human")):
+        return False
+    if _is_priority_quota_exempt(
+        msg,
+        repo_root=repo_root,
+        is_remote=bool(msg.get("remote_ingested")),
+        is_multi_user=is_multi_user,
+    ):
+        return False
+    msg_dt = _parse_iso(str(msg.get("ts") or ""))
+    if msg_dt is None:
+        return False
+    return (reference_dt - msg_dt).total_seconds() > float(stale_pin_hours) * 3600.0
+
+
 def _is_pinned_critical_message(
     msg: dict[str, Any],
     idx: int,
@@ -2435,8 +2565,16 @@ def _is_pinned_critical_message(
     active_agents_by_epic: dict[str, set[str]] | None = None,
     leader_tokens: set[str] | None = None,
     identity_groups: dict[str, set[str]] | None = None,
+    superseded_ids: set[str] | None = None,
+    reference_dt: datetime | None = None,
+    stale_pin_hours: int = 0,
+    repo_root: Path | None = None,
+    is_multi_user: bool = False,
 ) -> bool:
     """Return True iff ``msg`` belongs to the non-evicting Pinned Critical Lane."""
+    msg_id = str(msg.get("id") or "")
+    if superseded_ids and msg_id and msg_id in superseded_ids:
+        return False
     if bool(msg.get("needs_human")):
         if not (bool(msg.get("resolved")) or bool(msg.get("human_resolved")) or bool(msg.get("acked"))):
             human_acked = False
@@ -2453,15 +2591,15 @@ def _is_pinned_critical_message(
                             break
             if not human_acked:
                 return True
-    prio = str(msg.get("priority") or "").strip().lower()
-    kind = str(msg.get("kind") or "note").strip().lower()
-    stype = str(msg.get("sender_type") or "").strip().lower()
-    is_critical_class = (
-        prio == "critical"
-        or kind in ("directive", "escalation")
-        or stype in ("human_owner", "human_collaborator")
-    )
-    if not is_critical_class:
+    if not _entry_is_critical_class(msg, include_needs_human=False):
+        return False
+    if _is_stale_unacked_pin(
+        msg,
+        reference_dt=reference_dt,
+        stale_pin_hours=stale_pin_hours,
+        repo_root=repo_root,
+        is_multi_user=is_multi_user,
+    ):
         return False
     return not _is_msg_acked_for_pin(
         msg,
@@ -2480,6 +2618,7 @@ def _partition_messages_for_rollover(
     *,
     bdir: Path | None = None,
     cursors: dict[str, dict[str, str]] | None = None,
+    reference_ts: str | None = None,
 ) -> tuple[list[tuple[int, dict[str, Any]]], list[tuple[int, dict[str, Any]]]]:
     """Partition ``messages`` into ``(pinned, ephemeral)`` preserving original indices."""
     msg_idx_by_id = {
@@ -2494,6 +2633,17 @@ def _partition_messages_for_rollover(
         leader_tokens,
         identity_groups,
     ) = _build_pin_context(bdir, cursors=cursors, msg_idx_by_id=msg_idx_by_id)
+    repo_root = bdir.parent if bdir is not None else None
+    is_multi_user = False
+    stale_pin_hours = DEFAULT_STALE_PIN_HOURS
+    if repo_root is not None:
+        eff_cfg = _load_repo_cfg(repo_root)
+        is_multi_user = cns_config.load_team_config(eff_cfg)["mode"] == "multi_user"
+        stale_pin_hours = int(load_board_scale_config(repo_root, cfg=eff_cfg)["stale_pin_hours"])
+    superseded_ids = _collect_superseded_pin_ids(
+        messages, repo_root=repo_root, is_multi_user=is_multi_user
+    )
+    ref_dt = _max_message_timestamp(messages, reference_ts=reference_ts)
     pinned: list[tuple[int, dict[str, Any]]] = []
     ephemeral: list[tuple[int, dict[str, Any]]] = []
     for idx, msg in enumerate(messages):
@@ -2506,6 +2656,11 @@ def _partition_messages_for_rollover(
             active_agents_by_epic=active_agents_by_epic,
             leader_tokens=leader_tokens,
             identity_groups=identity_groups,
+            superseded_ids=superseded_ids,
+            reference_dt=ref_dt,
+            stale_pin_hours=stale_pin_hours,
+            repo_root=repo_root,
+            is_multi_user=is_multi_user,
         ):
             pinned.append((idx, msg))
         else:
@@ -4406,26 +4561,45 @@ def post_message(
             entry["approval_state"] = "approved"
             if team_role == "leader":
                 entry["approved_by"] = eff_user
+                if eff_sender_type == "human_owner" or (
+                    eff_sender_type != "human_collaborator"
+                    and _is_leader(root, user=None, agent=clean_from)
+                ):
+                    entry["leader_verified"] = True
 
         # Tiered pinned-lane anti-flood quota (local enforcement) via live Lean #96 & #100 gates.
         # Only verified human_owner and verified multi_user leaders pin unconditionally.
+        is_multi_user_local = team_cfg["mode"] == "multi_user"
         is_exempt_sender = _is_priority_quota_exempt(
             entry,
             repo_root=root,
             is_remote=False,
             team_role=team_role,
             eff_user=eff_user,
-            is_multi_user=(team_cfg["mode"] == "multi_user"),
+            is_multi_user=is_multi_user_local,
         )
         would_pin = _entry_is_critical_class(entry)
         if would_pin and not is_exempt_sender:
-            sender_key = _sender_quota_key(entry)
+            sender_key = _sender_quota_key(entry, is_multi_user=is_multi_user_local, is_remote=False)
             quota_limit = int(board_scale_cfg["max_unacked_critical_per_agent"])
-            existing_pinned, _existing_eph = _partition_messages_for_rollover(messages, bdir=bdir)
+            existing_pinned, _existing_eph = _partition_messages_for_rollover(
+                messages, bdir=bdir, reference_ts=str(entry.get("ts") or "") or None
+            )
             cur_sender_pinned = sum(
                 1
                 for _idx, pm in existing_pinned
-                if _sender_quota_key(pm) == sender_key
+                if not _is_priority_quota_exempt(
+                    pm,
+                    repo_root=root,
+                    is_remote=bool(pm.get("remote_ingested")),
+                    is_multi_user=is_multi_user_local,
+                )
+                and _sender_quota_key(
+                    pm,
+                    is_multi_user=is_multi_user_local,
+                    is_remote=bool(pm.get("remote_ingested")),
+                )
+                == sender_key
                 and str(pm.get("epic") or pm.get("to_epic") or "").strip() not in completed_epic_ids
             )
             quota_exceeded = cur_sender_pinned >= quota_limit
@@ -10730,6 +10904,10 @@ def _merge_messages(
     # Enforce per-sender unacked-critical anti-flood quota on remote merge as well.
     # human_owner and verified leader directives pin unconditionally; excess spills
     # to quarantine/priority_overflow.jsonl (never silent drop) + 1 coalesced alert.
+    is_multi_user_merge = cns_config.load_team_config(eff_cfg)["mode"] == "multi_user"
+    completed_epic_ids_merge = (
+        _resolve_completed_epic_ids(repo_root) if repo_root is not None else frozenset()
+    )
     local_ids = {str(m.get("id") or "") for m in local if isinstance(m, dict) and m.get("id")}
     kept_pinned: list[tuple[int, dict[str, Any]]] = []
     pinned_counts_by_sender: dict[str, int] = {}
@@ -10737,18 +10915,39 @@ def _merge_messages(
     for _idx_m, pm in pinned:
         if str(pm.get("id") or "") in local_ids:
             kept_pinned.append((_idx_m, pm))
-            if not _is_priority_quota_exempt(pm, repo_root=repo_root, is_remote=bool(pm.get("remote_ingested"))):
-                skey = _sender_quota_key(pm)
+            pm_epic = str(pm.get("epic") or pm.get("to_epic") or "").strip()
+            if pm_epic and pm_epic in completed_epic_ids_merge:
+                continue
+            if not _is_priority_quota_exempt(
+                pm,
+                repo_root=repo_root,
+                is_remote=bool(pm.get("remote_ingested")),
+                is_multi_user=is_multi_user_merge,
+            ):
+                skey = _sender_quota_key(
+                    pm,
+                    is_multi_user=is_multi_user_merge,
+                    is_remote=bool(pm.get("remote_ingested")),
+                )
                 pinned_counts_by_sender[skey] = pinned_counts_by_sender.get(skey, 0) + 1
     remote_quota_overflow: list[tuple[str, dict[str, Any], int]] = []
     for idx_m, pm in pinned:
         mid = str(pm.get("id") or "")
         if mid in local_ids:
             continue
-        if _is_priority_quota_exempt(pm, repo_root=repo_root, is_remote=True):
+        if _is_priority_quota_exempt(
+            pm,
+            repo_root=repo_root,
+            is_remote=True,
+            is_multi_user=is_multi_user_merge,
+        ):
             kept_pinned.append((idx_m, pm))
             continue
-        skey = _sender_quota_key(pm)
+        pm_epic = str(pm.get("epic") or pm.get("to_epic") or "").strip()
+        if pm_epic and pm_epic in completed_epic_ids_merge:
+            kept_pinned.append((idx_m, pm))
+            continue
+        skey = _sender_quota_key(pm, is_multi_user=is_multi_user_merge, is_remote=True)
         cur_cnt = pinned_counts_by_sender.get(skey, 0)
         if cur_cnt >= max_crit_per_agent:
             remote_quota_overflow.append((skey, pm, cur_cnt))
@@ -13782,6 +13981,11 @@ def load_board_scale_config(
             DEFAULT_MAX_UNACKED_CRITICAL_PER_AGENT,
             minimum=0,
         ),
+        "stale_pin_hours": _pos_board_int(
+            bcfg.get("stale_pin_hours"),
+            DEFAULT_STALE_PIN_HOURS,
+            minimum=0,
+        ),
         "pinned_warning_threshold": _pos_board_int(
             bcfg.get("pinned_warning_threshold"),
             DEFAULT_PINNED_WARNING_THRESHOLD,
@@ -13811,26 +14015,41 @@ def _resolve_max_channel_messages(repo_root: Path | None) -> int:
     return int(load_board_scale_config(repo_root)["max_channel_messages"])
 
 
-def _entry_is_critical_class(msg: dict[str, Any]) -> bool:
+def _entry_is_critical_class(msg: dict[str, Any], *, include_needs_human: bool = True) -> bool:
     if not isinstance(msg, dict):
         return False
-    if bool(msg.get("needs_human")):
+    if include_needs_human and bool(msg.get("needs_human")):
         return True
     prio = str(msg.get("priority") or "").strip().lower()
+    if prio == "critical":
+        return True
     kind = str(msg.get("kind") or "note").strip().lower()
+    if kind in ("directive", "escalation"):
+        return True
+    text = str(msg.get("message") or "").lstrip()
+    if text.startswith("[followon-resolved:"):
+        return False
     stype = str(msg.get("sender_type") or "").strip().lower()
-    return (
-        prio == "critical"
-        or kind in ("directive", "escalation")
-        or stype in ("human_owner", "human_collaborator")
-    )
+    if stype in ("human_owner", "human_collaborator"):
+        return kind not in _NON_PINNED_HUMAN_KINDS
+    return False
 
 
-def _sender_quota_key(msg: dict[str, Any]) -> str:
+def _sender_quota_key(
+    msg: dict[str, Any],
+    *,
+    is_multi_user: bool = False,
+    is_remote: bool = False,
+) -> str:
     uid = str(msg.get("from_uid") or "").strip().lower()
-    if uid:
-        return f"uid:{uid}"
     agent = str(msg.get("from_agent") or msg.get("from_user") or "").strip().lstrip("@").lower()
+    remote_flag = bool(is_remote or msg.get("remote_ingested"))
+    if uid:
+        if is_multi_user or remote_flag:
+            return f"uid:{uid}"
+        if agent and agent != uid:
+            return f"uid:{uid}:agent:{agent}"
+        return f"uid:{uid}"
     return agent or "_unknown"
 
 
@@ -13977,6 +14196,10 @@ def _is_priority_quota_exempt(
         if (
             str(team_role or "").strip().lower() == "leader"
             and repo_root is not None
+            and (
+                stype == "human_owner"
+                or _is_leader(repo_root, user=None, agent=from_agent)
+            )
             and _is_leader(repo_root, user=from_user, agent=from_agent)
         ):
             return True
@@ -14819,11 +15042,36 @@ def _rollover_sharded_channel_unlocked(
                 all_rows.append((sp, obj))
     if len(all_rows) <= max_channel_messages:
         return 0
+    eff_cfg_ro = _load_repo_cfg(root)
+    is_multi_user_ro = cns_config.load_team_config(eff_cfg_ro)["mode"] == "multi_user"
+    stale_hours_ro = int(load_board_scale_config(root, cfg=eff_cfg_ro)["stale_pin_hours"])
+    all_msgs_ro = [m for _sp, m in all_rows]
+    superseded_ro = _collect_superseded_pin_ids(
+        all_msgs_ro, repo_root=root, is_multi_user=is_multi_user_ro
+    )
+    ref_dt_ro = _max_message_timestamp(all_msgs_ro)
     pinned_idx: set[int] = set()
     eph_indices: list[int] = []
     for idx, (_sp, msg) in enumerate(all_rows):
-        is_acked = bool(msg.get("acked")) or bool(msg.get("resolved"))
-        is_exempt = _is_priority_quota_exempt(msg, repo_root=root, is_remote=bool(msg.get("remote_ingested")))
+        msg_id_ro = str(msg.get("id") or "")
+        is_exempt = _is_priority_quota_exempt(
+            msg,
+            repo_root=root,
+            is_remote=bool(msg.get("remote_ingested")),
+            is_multi_user=is_multi_user_ro,
+        )
+        is_acked = (
+            bool(msg.get("acked"))
+            or bool(msg.get("resolved"))
+            or (bool(msg_id_ro) and msg_id_ro in superseded_ro)
+            or _is_stale_unacked_pin(
+                msg,
+                reference_dt=ref_dt_ro,
+                stale_pin_hours=stale_hours_ro,
+                repo_root=root,
+                is_multi_user=is_multi_user_ro,
+            )
+        )
         dec = _evaluate_rollover_gate_for_msg(
             msg,
             is_exempt=is_exempt,
@@ -14929,20 +15177,24 @@ def append_channel_message(
         if enforce_quota and _entry_is_critical_class(message):
             cfg = _load_repo_cfg(root)
             team_cfg = cns_config.load_team_config(cfg)
+            is_multi_user_sh = team_cfg["mode"] == "multi_user"
+            is_remote_sh = bool(message.get("remote_ingested"))
             is_exempt = _is_priority_quota_exempt(
                 message,
                 repo_root=root,
-                is_remote=bool(message.get("remote_ingested")),
+                is_remote=is_remote_sh,
                 team_role=None,
                 eff_user=str(message.get("from_user") or "").strip() or None,
-                is_multi_user=(team_cfg["mode"] == "multi_user"),
+                is_multi_user=is_multi_user_sh,
             )
             if not is_exempt:
-                sender_key = _sender_quota_key(message)
+                sender_key = _sender_quota_key(
+                    message, is_multi_user=is_multi_user_sh, is_remote=is_remote_sh
+                )
                 quota_limit = int(scale_cfg["max_unacked_critical_per_agent"])
-                cur_sender_pinned = 0
-                total_pinned = 0
-                total_msgs = 0
+                stale_hours_sh = int(scale_cfg["stale_pin_hours"])
+                completed_epic_ids_sh = _resolve_completed_epic_ids(root)
+                existing_msgs: list[dict[str, Any]] = []
                 for sp in sorted(
                     (p for p in cdir.iterdir() if p.is_file() and _CHANNEL_SEGMENT_RE.match(p.name)),
                     key=lambda p: p.name,
@@ -14956,15 +15208,53 @@ def append_channel_message(
                             existing = json.loads(s)
                         except json.JSONDecodeError:
                             continue
-                        if not isinstance(existing, dict):
-                            continue
-                        total_msgs += 1
-                        if _entry_is_critical_class(existing) and not (
-                            bool(existing.get("acked")) or bool(existing.get("resolved"))
-                        ):
-                            total_pinned += 1
-                            if _sender_quota_key(existing) == sender_key:
-                                cur_sender_pinned += 1
+                        if isinstance(existing, dict):
+                            existing_msgs.append(existing)
+                total_msgs = len(existing_msgs)
+                superseded_sh = _collect_superseded_pin_ids(
+                    existing_msgs, repo_root=root, is_multi_user=is_multi_user_sh
+                )
+                ref_dt_sh = _max_message_timestamp(
+                    existing_msgs, reference_ts=str(message.get("ts") or "") or None
+                )
+                cur_sender_pinned = 0
+                total_pinned = 0
+                for existing in existing_msgs:
+                    ex_id = str(existing.get("id") or "")
+                    if ex_id and ex_id in superseded_sh:
+                        continue
+                    if not _entry_is_critical_class(existing):
+                        continue
+                    if bool(existing.get("acked")) or bool(existing.get("resolved")):
+                        continue
+                    if _is_stale_unacked_pin(
+                        existing,
+                        reference_dt=ref_dt_sh,
+                        stale_pin_hours=stale_hours_sh,
+                        repo_root=root,
+                        is_multi_user=is_multi_user_sh,
+                    ):
+                        continue
+                    total_pinned += 1
+                    if _is_priority_quota_exempt(
+                        existing,
+                        repo_root=root,
+                        is_remote=bool(existing.get("remote_ingested")),
+                        is_multi_user=is_multi_user_sh,
+                    ):
+                        continue
+                    ex_epic = str(existing.get("epic") or existing.get("to_epic") or "").strip()
+                    if ex_epic and ex_epic in completed_epic_ids_sh:
+                        continue
+                    if (
+                        _sender_quota_key(
+                            existing,
+                            is_multi_user=is_multi_user_sh,
+                            is_remote=bool(existing.get("remote_ingested")),
+                        )
+                        == sender_key
+                    ):
+                        cur_sender_pinned += 1
                 quota_exceeded = cur_sender_pinned >= quota_limit
                 cap_hit = total_msgs >= eff_max_msgs
                 rollover_dec = _evaluate_rollover_gate_for_msg(

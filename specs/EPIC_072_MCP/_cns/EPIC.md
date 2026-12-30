@@ -1,7 +1,7 @@
 ---
 id: EPIC_072_MCP
 title: "HTTP MCP 100x Performance, Viewer-Isolated Caching & Batch Card Creation (v2.16.1)"
-status: active
+status: complete
 scope: "HTTP MCP 100x+ performance, viewer-isolated stat/mtime caching, pre-filtered search, bounded cns_new_cards_batch, and PRIV-05 board precision for SwarmCNS v2.16.1"
 supersedes: []
 superseded_by: []

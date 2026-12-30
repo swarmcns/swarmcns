@@ -41378,7 +41378,7 @@ cns board search "SummaryRecord"</code></pre>
     if (!base) return;
     const cfg = state.hscScaleConfig || {};
     const stCfg = cfg.storage || { mode: "git_plain", fsync_mode: "strict" };
-    const bdCfg = cfg.board || { mode: "flat", max_channel_messages: 500, max_unacked_critical_per_agent: 10 };
+    const bdCfg = cfg.board || { mode: "flat", max_channel_messages: 500, max_unacked_critical_per_agent: 25 };
     const lsCfg = cfg.leases || { default_ttl_seconds: 1800, auto_reclaim_enabled: false };
     const hbCfg = cfg.hub || { cache_max_bytes: 52428800 };
     const canSave = Boolean(RUNTIME && RUNTIME.writable && !RUNTIME.untrusted_forced_readonly);
@@ -41435,7 +41435,7 @@ cns board search "SummaryRecord"</code></pre>
     const fsMode = mkSelect(t("hsc.scale.fsync_mode"), "hscFsyncModeSel", ["strict", "batch", "checkpoint"], stCfg.fsync_mode || "strict");
     const bdMode = mkSelect(t("hsc.scale.board_mode"), "hscBoardModeSel", ["flat", "sharded"], bdCfg.mode || "flat");
     const maxCh = mkNumber(t("hsc.scale.max_channel_msgs"), "hscMaxChannelMsgsInp", bdCfg.max_channel_messages || 500, 10, 100000);
-    const maxCr = mkNumber(t("hsc.scale.max_unacked_crit"), "hscMaxUnackedCritInp", bdCfg.max_unacked_critical_per_agent || 10, 1, 1000);
+    const maxCr = mkNumber(t("hsc.scale.max_unacked_crit"), "hscMaxUnackedCritInp", bdCfg.max_unacked_critical_per_agent ?? 25, 1, 1000);
     const lTtl = mkNumber(t("hsc.scale.lease_ttl"), "hscLeaseTtlInp", lsCfg.default_ttl_seconds || 1800, 30, 86400);
     const hCap = mkNumber(t("hsc.scale.hub_cache_bytes"), "hscHubCacheBytesInp", hbCfg.cache_max_bytes || 52428800, 0, 1073741824);
 

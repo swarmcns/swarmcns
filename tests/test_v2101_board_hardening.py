@@ -77,7 +77,7 @@ def test_save_messages_preserves_unacked_pinned_and_archives_ephemeral(
         repo, from_agent="worker-a", to="@owner", kind="escalation", message="Need owner approval"
     )
     m_collab = cns_board.post_message(
-        repo, from_agent="alice", sender_type="human_collaborator", to="@all", kind="note", message="Collab note"
+        repo, from_agent="alice", sender_type="human_collaborator", to="@all", kind="request", message="Collab request"
     )
     m_human = cns_board.post_message(
         repo, from_agent="worker-a", to="@all", kind="note", needs_human=True, message="Needs human decision"

@@ -15609,6 +15609,171 @@ def _tool_followon_add(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
     return out
 
 
+def _enforce_followon_token_binding(
+    server: "CnsMcpServer",
+    target: dict[str, Any],
+    *,
+    resolved_epic_name: str | None = None,
+    resolved_card_id: str | None = None,
+) -> None:
+    """Enforce ``server.bind_epic`` / ``server.bind_card`` on follow-on targets (fail-closed)."""
+    bind_epic = getattr(server, "bind_epic", None)
+    bind_card = getattr(server, "bind_card", None)
+    if not bind_epic and not bind_card:
+        return
+    if bind_card and not bind_epic:
+        raise cns_privacy.PrivacyPolicyError(
+            "Token has bind_card without bind_epic (fail-closed).",
+            decision="deny_token_binding",
+        )
+    try:
+        bound_ep, _ = _resolve_epic_and_card(server.repo_root, str(bind_epic))
+    except Exception as exc:  # noqa: BLE001
+        raise cns_privacy.PrivacyPolicyError(
+            f"Bound epic {bind_epic!r} could not be resolved: {exc}",
+            decision="deny_token_binding",
+        ) from exc
+    canonical_epic = bound_ep.name
+    canonical_card = str(bind_card).strip() if bind_card else None
+
+    promoted_ref = str(target.get("promoted_card_ref") or "").strip()
+    cand_ep_raw = resolved_epic_name
+    cand_card_raw = resolved_card_id
+    if not cand_ep_raw and promoted_ref and "/" in promoted_ref:
+        p_ep, p_cid = promoted_ref.split("/", 1)
+        cand_ep_raw = p_ep.strip() or None
+        if not cand_card_raw:
+            cand_card_raw = p_cid.strip() or None
+    if not cand_ep_raw:
+        cand_ep_raw = str(target.get("source_epic") or "").strip() or None
+    if not cand_card_raw:
+        if promoted_ref and "/" not in promoted_ref:
+            cand_card_raw = promoted_ref
+        else:
+            cand_card_raw = str(target.get("source_card") or "").strip() or None
+
+    uniform_ep_err = (
+        f"Follow-on {target.get('id')!r} targets an epic outside token bind_epic {canonical_epic!r}."
+    )
+    if not cand_ep_raw:
+        raise cns_privacy.PrivacyPolicyError(uniform_ep_err, decision="deny_token_binding")
+    try:
+        tgt_ep, _ = _resolve_epic_and_card(server.repo_root, cand_ep_raw)
+    except Exception as exc:  # noqa: BLE001
+        raise cns_privacy.PrivacyPolicyError(uniform_ep_err, decision="deny_token_binding") from exc
+    if tgt_ep.name != canonical_epic:
+        raise cns_privacy.PrivacyPolicyError(uniform_ep_err, decision="deny_token_binding")
+    if canonical_card is not None:
+        if not cand_card_raw or cand_card_raw != canonical_card:
+            raise cns_privacy.PrivacyPolicyError(
+                f"Follow-on {target.get('id')!r} targets a card outside token bind_card {canonical_card!r}.",
+                decision="deny_token_binding",
+            )
+
+
+def _verify_followon_done_card_receipt(
+    server: "CnsMcpServer",
+    target: dict[str, Any],
+    args: dict[str, Any],
+    *,
+    eff_viewer: cns_storage.ViewerContext,
+) -> tuple[str | None, bool, str]:
+    """Verify whether ``target`` is backed by a viewer-visible verified done card.
+
+    Checks ``promoted_card_ref`` first (authoritative when promoted); falls back to
+    ``(source_epic, source_card)`` when unpromoted (never accepting caller-supplied
+    ``args['epic']`` to substitute for a missing ``source_epic``). Requires
+    ``card.status == 'done'`` and at least one intact SHA-256 verification receipt
+    validated via ``cns_proof.check_receipt_integrity(strict=True, require_hashes=True,
+    check_mirror=True, enforce_v2_fields=True)``.
+    Returns ``(card_ref, is_card_non_public, card_scope)`` or ``(None, False, '')``.
+    """
+    promoted_ref = str(target.get("promoted_card_ref") or "").strip()
+    cand_epic: str | None = None
+    cand_card: str | None = None
+    if promoted_ref:
+        if "/" in promoted_ref:
+            ep_part, card_part = promoted_ref.split("/", 1)
+            cand_epic = ep_part.strip() or None
+            cand_card = card_part.strip() or None
+        else:
+            cand_epic = str(target.get("source_epic") or "").strip() or None
+            cand_card = promoted_ref
+    else:
+        src_card = str(target.get("source_card") or "").strip()
+        src_epic = str(target.get("source_epic") or "").strip()
+        if src_card and src_epic:
+            cand_card = src_card
+            cand_epic = src_epic
+
+    if not cand_card or not cand_epic:
+        return None, False, ""
+
+    try:
+        ep, resolved_cid = _resolve_server_epic_and_card(server, args, cand_epic, card_id=cand_card)
+        if not resolved_cid:
+            return None, False, ""
+        _enforce_followon_token_binding(
+            server, target, resolved_epic_name=ep.name, resolved_card_id=resolved_cid
+        )
+        _enforce_card_lifecycle_privacy(server, ep, resolved_cid, args, for_write=False)
+        card_path = ep.work / f"{resolved_cid}.md"
+        if not card_path.is_file() or card_path.is_symlink():
+            return None, False, ""
+        card = epic_mod.parse_card(card_path, viewer=eff_viewer)
+    except Exception:  # noqa: BLE001
+        return None, False, ""
+
+    if card.error or getattr(card, "read_state", "readable") != "readable":
+        return None, False, ""
+    if str(card.status or "").strip().lower() != "done":
+        return None, False, ""
+
+    cs = streams_mod._storage_spi()
+    is_ep_priv_stream, ep_scope = _epic_scope_info(server.repo_root, ep)
+    if ep_scope == _SCOPE_CONFLICT:
+        return None, False, ""
+    card_priv_policy = _card_has_local_private_policy(
+        card.meta, server.repo_root, epic_root=ep.root
+    )
+    card_scope = _derive_effective_card_scope(
+        card.meta,
+        ep_scope,
+        card_private=card_priv_policy,
+        repo_root=server.repo_root,
+        ep=ep,
+        card_id=card.id,
+        card=card,
+    )
+    if card_scope == _SCOPE_CONFLICT or not eff_viewer.can_see(card_scope):
+        return None, False, ""
+    is_card_non_public = bool(card_scope != cs.SCOPE_PUBLIC or card_priv_policy or is_ep_priv_stream)
+
+    try:
+        integrity = cns_proof.check_receipt_integrity(
+            server.repo_root,
+            ep,
+            card,
+            strict=True,
+            require_hashes=True,
+            require_head_match=False,
+            check_mirror=True,
+            enforce_v2_fields=True,
+            is_private=is_card_non_public,
+            is_epic_private=is_ep_priv_stream,
+            epic_mod=epic_mod,
+        )
+    except Exception:  # noqa: BLE001
+        return None, False, ""
+
+    if not bool(integrity.get("ok")):
+        return None, False, ""
+    receipts = integrity.get("receipts") or []
+    if not receipts or not all(bool(r.get("effective_valid")) for r in receipts):
+        return None, False, ""
+    return f"{ep.name}/{card.id}", is_card_non_public, card_scope
+
+
 def _tool_followon_resolve(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     if args.get("resolved_by") is not None and str(args.get("resolved_by") or "").strip():
         _reject_reserved_human_handle(str(args["resolved_by"]).strip(), field_name="resolved_by")
@@ -15652,19 +15817,40 @@ def _tool_followon_resolve(server: "EosMcpServer", args: dict[str, Any]) -> dict
             decision="block_private_mcp",
         )
 
+    _enforce_followon_token_binding(server, target)
+
+    eff_action = str(args.get("action") or "answer").strip().lower()
     target_kind = str(target.get("kind") or "").strip().lower()
     unblocks_chain = str(target.get("unblocks_chain") or "").strip()
     unblocks_stream = str(target.get("unblocks_stream") or "").strip()
-    if target_kind == "decision" or unblocks_chain or unblocks_stream:
+    verified_card_ref: str | None = None
+    verified_card_non_public = False
+    verified_card_scope = ""
+    if target_kind == "decision":
         raise HumanOnlyEscapeDenied(
-            f"Follow-on {followon_id!r} (kind={target_kind!r}, unblocks_chain={unblocks_chain!r}, "
-            f"unblocks_stream={unblocks_stream!r}) requires human owner resolution via CLI or Dashboard."
+            f"Follow-on {followon_id!r} (kind={target_kind!r}) requires human owner resolution via CLI or Dashboard."
         )
+    if unblocks_chain or unblocks_stream:
+        if eff_action != "done":
+            raise HumanOnlyEscapeDenied(
+                f"Follow-on {followon_id!r} (kind={target_kind!r}, unblocks_chain={unblocks_chain!r}, "
+                f"unblocks_stream={unblocks_stream!r}) cannot use action={eff_action!r} over MCP; "
+                "defer/drop/answer require human owner resolution via CLI or Dashboard."
+            )
+        verified_card_ref, verified_card_non_public, verified_card_scope = _verify_followon_done_card_receipt(
+            server, target, args, eff_viewer=eff_viewer
+        )
+        if not verified_card_ref:
+            raise HumanOnlyEscapeDenied(
+                f"Follow-on {followon_id!r} (kind={target_kind!r}, unblocks_chain={unblocks_chain!r}, "
+                f"unblocks_stream={unblocks_stream!r}) requires a viewer-visible verified done card with "
+                "an intact SHA-256 verify receipt to mark done over MCP, or human owner resolution via CLI or Dashboard."
+            )
 
     res = cns_followon.resolve_followon(
         server.repo_root,
         followon_id,
-        action=str(args.get("action") or "answer"),
+        action=eff_action,
         resolution=str(args.get("resolution") or ""),
         answer=str(args.get("answer") or ""),
         reason=str(args.get("reason") or ""),
@@ -15679,6 +15865,17 @@ def _tool_followon_resolve(server: "EosMcpServer", args: dict[str, Any]) -> dict
         "gate_verdict": gate_verdict,
         "outcome_state": "applied",
     }
+    if verified_card_ref:
+        cs = streams_mod._storage_spi()
+        target_is_public = target_scope == cs.SCOPE_PUBLIC
+        payload["verified_card_ref"] = (
+            "[redacted]"
+            if (
+                verified_card_non_public
+                and (exclude_private or target_is_public or verified_card_scope != target_scope)
+            )
+            else verified_card_ref
+        )
     out = _scrub_host_paths_obj(payload, server.repo_root)
     if exclude_private:
         priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
@@ -17754,7 +17951,9 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
             effect_class="change",
             description=(
                 "Resolve, mark done, defer, or drop a non-decision follow-on over MCP. "
-                "Unconditionally refuses kind='decision' or chain/stream-unblocking items (HumanOnlyEscapeDenied)."
+                "Unconditionally refuses kind='decision' and defer/drop/answer on chain/stream-unblocking items "
+                "(HumanOnlyEscapeDenied); permits action='done' on non-decision unblocking follow-ons only when "
+                "backed by a viewer-visible verified done card with an intact SHA-256 verify receipt."
             ),
             input_schema=_schema(
                 {
