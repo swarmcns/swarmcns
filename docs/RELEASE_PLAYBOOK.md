@@ -146,7 +146,7 @@ Unit tests and `--dry-run` checks are **NOT sufficient** to push or tag a releas
 2. **Literal Live CLI & FinOps Smoke Check:**
    - Exercise every CLI command or workflow touched in the release against a real repository (not only mocks/dry-runs), confirming expected output, repo-scoping isolation, and acceptable wall-clock latency.
 3. **Literal Live `site serve` Real-Browser QA (Automated via Built-In Browser Subagent — Zero Human Clicks Required):**
-   - Start `python3 framework/epic.py site serve --writable --port <ephemeral_port> --no-open` against the repository and inspect it directly in a real browser (`browser` subagent):
+   - Start `python3 framework/epic.py site serve --writable --port <qa_port> --no-open` (preferring the first free port in `18765`–`18769`, `18772`, `18779` rather than a random ephemeral port so pre-approved loopback origins stay prompt-free) against the repository and inspect it directly in a real browser (`browser` subagent):
      - Confirm initial `GET /` loads cleanly (`< 5s`) with **zero flickering, blanking, or reload loops** observed over `>= 6s` with Auto-Refresh active.
      - Confirm **`0` browser console errors** and **`0` failed/aborted HTTP requests** (zero `4xx`, zero `5xx`, zero `net::ERR_ABORTED` on background polling).
      - Exercise every newly added or modified UI control/tab (e.g. Overview, FinOps tab + **Import IDE Costs** button, Settings) and **visually inspect** the captured screenshot(s) directly before proceeding.
