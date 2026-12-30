@@ -1388,7 +1388,7 @@ python3 cns/epic.py models set --preset local_first_3_tier --max-usd-per-day 2.5
 ### 93. How do reversible fast-delete Trash (`Undo`), MCP `2025-06-18` `openWorldHint`/`structuredContent`, and multi-MCP guardrails work?
 
 - **Reversible Fast-Delete & Agent-Trash Protection:** Deleting or trashing cards never triggers Skeptic QA; the Dashboard offers a 10-second **Undo** toast on Trash/Archive and quick `🗑` on unclaimed Inbox cards, while non-human agents are blocked from trashing `done`, verified, `BUG`, or audit cards (`CardArchiveTrashGateMatrix.lean`) and `cns purge` remains strictly human-only.
-- **MCP `2025-06-18` & Multi-MCP Guardrail:** SwarmCNS exposes `92` typed tools (`48` `readonly` / `48` `owner_readonly` / `2` `inbox_only` / `7` `primitives` / `14` `cloud_worker` / `20` `core` / `90` `cos` / `92` `full` — `48/48/2/7/14/20/90/92`) with complete `ToolAnnotations` (`openWorldHint: false` on `87` offline tools / `true` on `5` outbound tools) and `structuredContent` alongside `content[0].text`. Use `cns mcp setup --ide all --profile primitives --apply` to wire installed IDEs non-destructively. `cns doctor` (`DOC-19`) and `cns guard` run `check_mcp_sibling_configs()` to warn if a repo `.mcp.json` co-mounts root-write `filesystem`/`git` servers alongside `/freeze` or read-only personas.
+- **MCP `2025-06-18` & Multi-MCP Guardrail:** SwarmCNS exposes `95` typed tools (`50` `readonly` / `50` `owner_readonly` / `2` `inbox_only` / `7` `primitives` / `14` `cloud_worker` / `20` `core` / `92` `cos` / `95` `full` — `50/50/2/7/14/20/92/95`) with complete `ToolAnnotations` (`openWorldHint: false` on `89` offline tools / `true` on `6` outbound tools) and `structuredContent` alongside `content[0].text`. Use `cns mcp setup --ide all --profile primitives --apply` to wire installed IDEs non-destructively. `cns doctor` (`DOC-19`) and `cns guard` run `check_mcp_sibling_configs()` to warn if a repo `.mcp.json` co-mounts root-write `filesystem`/`git` servers alongside `/freeze` or read-only personas.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -1526,7 +1526,7 @@ python3 cns/epic.py deps check
 
 - **Autopilot Persona, Model & Methodology Routing:** `resolve_headless_worker_model_route()` and `CNS_MODEL_*` env vars (`CNS_MODEL_PROFILE`, `CNS_MODEL_PROVIDER`, `CNS_MODEL_ID`, `CNS_MODEL_FAMILY`) wire per-persona model profiles into headless workers while preserving `writer_model_family != auditor_model_family` Cross-Model verification. `autopilot.cognitive_methodologies` defaults to `recommend_only`, gating `auto_spawn` behind `Green` budget and non-recursive depth checks.
 - **Bounded `--kind consult` (`consult_before_reject`):** Lets agents post bounded consultation questions (`consult_wait_seconds`, `max_consult_rounds`) before failing or rejecting a review gate, while `awaiting:` human-gate shields keep human-blocked cards out of automated dispatch.
-- **Optional Gherkin (`Given/When/Then`) Acceptance Criteria:** Pass `--ac-format gherkin` on `epic.py new` (or configure monotonic `plan_gate.require_gherkin_ac` / `gherkin-ac-required`) alongside opt-in `docs_sync` (`docs-required`) living-docs checks. See [All 56 Handbooks](handbooks/README.md) (`WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md`, `QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md`, `ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md`) for complete guides.
+- **Optional Gherkin (`Given/When/Then`) Acceptance Criteria:** Pass `--ac-format gherkin` on `epic.py new` (or configure monotonic `plan_gate.require_gherkin_ac` / `gherkin-ac-required`) alongside opt-in `docs_sync` (`docs-required`) living-docs checks. See [All 58 Handbooks](handbooks/README.md) (`WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md`, `QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md`, `ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md`, `MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md`, `PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md`) for complete guides.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -1842,4 +1842,48 @@ SwarmCNS scales progressively across three opt-in tiers with zero artificial age
 
 ---
 
-*Still have a question? Open a thread in [GitHub Discussions](https://github.com/swarmcns/swarmcns/discussions), email private support at [support@swarmcns.ai](mailto:support@swarmcns.ai), browse the 56 step-by-step [Handbooks & Runbooks](handbooks/README.md) (incl. the [Adaptive Orchestration & Metacognition Handbook](handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md), [Hyperscale Swarms Handbook](handbooks/HYPERSCALE_SWARMS_HANDBOOK.md), [SwarmCNS Hub & Swarm Duels Handbook](handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md), [Worktree Race & Herdr Handbook](handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md), and [Thin-Repo Default, Auto `refs/cns/*` Sync & Consent-First `cns join` Handbook](handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)), or read [README.md](../README.md), [QUICKSTART.md](../QUICKSTART.md), [docs/ARCHITECTURE.md](ARCHITECTURE.md), and [SECURITY.md](../SECURITY.md).*
+## Micro-Swarms, Communication Topologies & Replica Cache Affinity
+
+### 120. What are micro-swarm bursts, and how do they differ from full coding agents?
+
+Full coding agents manage Git worktrees, shells, tests, and multi-step editing loops — ideal for building features, but heavy for repetitive tasks like scoring 200 items, triaging incoming issues, or screening candidate hypotheses. **Micro-swarms** run compact, parallel bursts of small-model calls validated against strict JSON schemas (`triage`, `screen`, `rubric_judge`, `ensemble`, `red_team`, `duel_par`).
+
+By default, `cns micro-swarm run` executes a **`$0` offline dry-run cost estimate** with zero network traffic. Live execution requires explicit `--execute` (or `opt_in: true` on the `full`-only `cns_micro_swarm_run` MCP tool), passes `ActionPolicy` checks, reserves worst-case USD spend atomically before calling any endpoint, and fails loudly if a response truncates (`length` or `max_tokens`). See the [Micro-Swarms, Communication Topologies & Replica Cache Affinity Handbook](handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md).
+
+---
+
+### 121. Can a micro-swarm output edit cards, claim locks, or bypass solo-mode safety checks?
+
+**No — never.** Every micro-swarm completion is unconditionally sanitized, scanned for suspicious content, and wrapped in an `<untrusted_micro_swarm ... trust_tier="unverified_micro_swarm">` envelope — even in solo mode where ordinary local notes skip fencing.
+
+Micro-swarm outputs carry zero autonomous mutation authority (they cannot edit cards, claim/release locks, approve tokens, or post human directives), and prompts sent to non-loopback remote endpoints fail closed to public scope unless explicitly owner-authorized, with raw credentials and concrete enclave URIs (`cns+enc://`, `enclave://`) always stripped.
+
+---
+
+### 122. What do declarative communication topologies enforce on multi-agent boards?
+
+A declarative `cns/topology.yaml` file (max `64 KiB`, `500` lines, zero executable keys) defines who may message whom, which channels each role may read or post to, maximum sends and characters per round, and the highest model cost tier a role may call. Choose from `peer_to_peer_groups` (with deterministic chord bridges for bounded fan-in), `hierarchical`, `debate`, `relay`, or `custom` — and map them directly onto `/cns-panel` debates via `cns panel plan --topology`.
+
+Enforcement resolves topology rules before acquiring `board_lock`, binds sender identity in the host orchestrator to stop role spoofing, enforces privacy-scope monotonicity across pods, logs compact sanitized denial rows, and preserves unconditional human-owner override over agent send caps. Repositories without a topology file incur zero overhead.
+
+---
+
+### 123. How does replica prefix-cache affinity differ from `cns replica`, and can I use private-LAN GPUs?
+
+They solve completely different problems: **`cns replica`** handles client-side encrypted S3/R2 off-host **repository backups**, whereas **`cns models pool`** routes stateful agents to sticky self-hosted **LLM inference replicas** (`vLLM`, `SGLang`, `llama.cpp`, `Ollama`) using deterministic Jump Consistent Hashing so shared KV prefix caches stay warm.
+
+By default, only loopback (`127.0.0.0/8`, `::1`) and public HTTPS endpoints are permitted, with DNS-rebinding IP pinning, blocked redirects, and bypassed ambient HTTP proxies. Operator-pinned private-LAN GPU pods (`10.x`, `172.16.x`, `192.168.x`, `fc00::/7`) are allowed **only** inside local gitignored `0o600` `.cns-local/models.json` — never from tracked YAML, cards, or MCP arguments — and cloud metadata IPs stay blocked unconditionally.
+
+---
+
+### 124. What does `allowed_profiles` mean when an MCP tool raises `ProfileDeniedError`?
+
+When a connected client calls a **known** SwarmCNS MCP tool that is not included in its active least-privilege profile (for example, calling `cns_micro_swarm_run` from a `readonly` or `core` session), `ProfileDeniedError` now returns the exact sorted list of `allowed_profiles` in both the error message and structured JSON payload.
+
+This tells the human operator which profile preset grants that tool — without letting an agent self-escalate its own permissions. Unknown tool names continue to return `UnknownToolError` unchanged so tool discovery stays fail-closed.
+
+[↑ Back to Top](#table-of-contents)
+
+---
+
+*Still have a question? Open a thread in [GitHub Discussions](https://github.com/swarmcns/swarmcns/discussions), email private support at [support@swarmcns.ai](mailto:support@swarmcns.ai), browse the 58 step-by-step [Handbooks & Runbooks](handbooks/README.md) (incl. the [Micro-Swarms, Communication Topologies & Replica Cache Affinity Handbook](handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md), [Plugin SPI & External Extensions Handbook](handbooks/PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md), [Adaptive Orchestration & Metacognition Handbook](handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md), [Hyperscale Swarms Handbook](handbooks/HYPERSCALE_SWARMS_HANDBOOK.md), [SwarmCNS Hub & Swarm Duels Handbook](handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md), [Worktree Race & Herdr Handbook](handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md), and [Thin-Repo Default, Auto `refs/cns/*` Sync & Consent-First `cns join` Handbook](handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)), or read [README.md](../README.md), [QUICKSTART.md](../QUICKSTART.md), [docs/ARCHITECTURE.md](ARCHITECTURE.md), and [SECURITY.md](../SECURITY.md).*

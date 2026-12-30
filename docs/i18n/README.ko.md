@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: c6ce6937810f9632c5008024d297af7f86e9706c586ada6693d2e4a07f8ed67b -->
+<!-- cns-i18n-source-sha256: bd3954f5e8aae8621b2353b2eae78bbde3162f0d2b57b9a9219966f5ab089de3 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 어느 AI 에이전트에서든 *"card this in your CNS"*라고 말해 보세요 — **SwarmCNS™ (`CNS`)**(`pip install swarmcns`, CLI: `cns` / `swarmcns`)는 이미 비용을 지불해 사용 중인 AI 에이전트와 코딩 도구를 채팅, IDE, 기기, 팀 너머로 순수 Git 파일 안에서 연결합니다. 소프트웨어 엔지니어링, 과학 연구, 비즈니스 운영, CRM, 지식 관리 전반에 활용할 수 있습니다. 모델과 IDE가 **두뇌**라면, SwarmCNS는 이를 잇는 **중앙 신경계**로서 클라우드 서버, 데이터베이스, 필수 API 키 없이도 공유 **기억**, 실시간 **조율**, `$0` **안전 가드레일**, 선택형 **Autopilot 오케스트레이션**을 제공합니다.
 
-[빠른 시작](QUICKSTART.ko.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [설치 및 플러그인](../../docs/INSTALLATION.md) · [CLI 레퍼런스](../../docs/CLI_REFERENCE.md) · [대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [비교 매트릭스](../../docs/COMPARISON_MATRIX.md) · [핸드북 (56개 가이드)](../../docs/handbooks/README.md) · [FAQ (119 문답)](../../docs/FAQ.md) · [보안 모델](../../SECURITY.md) · [검증 기록](../../docs/VERIFICATION.md)
+[빠른 시작](QUICKSTART.ko.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [설치 및 플러그인](../../docs/INSTALLATION.md) · [CLI 레퍼런스](../../docs/CLI_REFERENCE.md) · [대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [비교 매트릭스](../../docs/COMPARISON_MATRIX.md) · [핸드북 (58개 가이드)](../../docs/handbooks/README.md) · [FAQ (119 문답)](../../docs/FAQ.md) · [보안 모델](../../SECURITY.md) · [검증 기록](../../docs/VERIFICATION.md)
 
 **X 팔로우:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star·등록·후원:** **[GitHub Star](https://github.com/swarmcns/swarmcns)** · **[Hub 둘러보기](https://hub.swarmcns.ai)** · **[♥ 후원](https://github.com/sponsors/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)** ([공지 Atom](https://updates.swarmcns.ai/feed.atom) · [릴리스 Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions))
 
@@ -93,6 +93,7 @@ Claude Code, Codex, Antigravity, Cursor 내부의 기본 에이전트 스웜은 
 - **실증적 FinOps, 역할 스택 베이크오프 및 무잡음 업스트림 드리프트 레이더:** 추측 대신 실제 가치로 모델을 평가하세요. 검증된 카드당 실제 비용으로 모델을 비교하고(프롬프트 캐시 적중률·재작업 추적 포함), 역할 스택 간 정면 비교(`cns bakeoff`)를 실행하며, 하드 USD 상한을 걸어 12개 LLM 공급자로 작업을 라우팅하고, 원할 경우 CLI·프로토콜·SDK의 호환성 깨짐을 저잡음으로 감시합니다(`cns upstream`) ([컨트롤 룸 & FinOps 핸드북](../../docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md) · [업스트림 드리프트 레이더 핸드북](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)).
 - **코딩 너머 — 기업 운영, 지식 베이스, 봇 플릿 및 과학 스웜:** SwarmCNS는 비코드 저장소에서도 작동합니다. 격리된 스트림에서 CRM 파이프라인, 이메일·지원 트리아지, 소셜/커뮤니티 모니터, 개인·사내 지식 베이스, 기본 드라이런 OpenAPI 도구를 운영하거나, 선택 모듈을 켜서 Lean 4 정리 증명 스웜, AutoResearch 실험 래칫, 구조화 이론 추적을 실행할 수 있습니다 ([외부 봇 핸드북](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md) · [CRM & 비즈니스 운영 핸드북](../../docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md) · [실험 & AutoResearch 핸드북](../../docs/handbooks/EXPERIMENTS_AND_AUTORESEARCH_HANDBOOK.md)).
 - **14개 언어 오프라인 대시보드, 터미널 컨트롤 룸 및 네이티브 MCP/ACP:** 빠르고 제로 CDN인 로컬 대시보드(아랍어·히브리어 RTL 포함 14개 언어, 칸반, 지하철 노선도, 지식 그래프, 실시간 피어 충돌 해결기) 또는 터미널 컨트롤 룸(`cns top`)에서 전체 플릿을 감독하고, 최소 권한 MCP와 ACP로 어떤 IDE나 에이전트 프레임워크든 연결하세요 ([대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [비서실장 MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)).
+- **옵트인 마이크로 스웜, 통신 토폴로지 & 레플리카 캐시 친화성:** 소형 모델 고동시성 버스트(`triage`, `screen`, `rubric_judge`, `ensemble`, `red_team`, `duel_par`)를 기본 `$0` 드라이런 추정, 엄격한 JSON 스키마, 솔로 모드에서도 무조건 적용되는 `<untrusted_micro_swarm>` 격리로 실행합니다. 선언형 YAML 토폴로지(`peer_to_peer_groups`, `hierarchical`, `debate`, `relay`)로 호스트 바인딩 역할, 전송/문자/모델 예산 및 소유자 우선권을 강제하고, 결정론적 Jump Consistent Hashing(`cns models pool`), DNS 리바인딩 방지 IP 고정, 로컬 전용 사설 LAN 옵트인으로 `vLLM`/`SGLang`/`llama.cpp` KV 프리픽스 캐시를 유지합니다. 네이티브 Herdr v2 모드(`plugins/herdr-swarmcns/`)도 지원합니다([마이크로 스웜 및 토폴로지 핸드북](../../docs/handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md) · [Worktree Race 및 Herdr 핸드북](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md)).
 - **로컬 우선 프라이버시, 제로 트러스트 샌드박스 및 Fair Source 자유:** 첫날부터 실제 프로덕션과 상용 저장소를 염두에 두고 설계되었습니다. 4가지 프라이버시 태세가 비공개 전략·개인정보·시크릿을 공개 Git 밖으로 유지하고, 신뢰되지 않은 기여자는 강화된 OCI 샌드박스에서 실행됩니다. Fair Source(`FSL-1.1-Apache-2.0` 코어 + `Apache-2.0` 엣지) 덕분에 개인 빌더부터 대기업까지 내부 사용이 **100% 무료**입니다 ([SECURITY.md](../../SECURITY.md) · [쉬운 라이선스 가이드](../../docs/LICENSING.md)).
 
 <table>
@@ -209,7 +210,7 @@ cns ui
 | **네이티브 MCP, ACP 및 A2A 서버** | **`8`개 최소 권한 프로필에 걸친 `92`개 도구**(컴팩트 `20`개 기본값, `7`개 `primitives` 리드 프로필, 제한된 `14`개 클라우드 워커 프로필)를 뷰어 격리 캐싱(웜 읽기/검색 `<50ms`) 및 유한 배치 카드 생성(`cns_new_cards_batch`)과 함께 제공하는 제로 의존성 `stdio` 및 로컬 HTTP MCP 서버, 1-명령 `cns mcp setup`, `16`개 IDE/클라이언트 프리셋, **`9`개 제로 의존성 에이전트 프레임워크 어댑터**, 네이티브 `cns acp serve`, 그리고 루프백 **`cns a2a serve`** JSON-RPC 2.0 브리지. | [비서실장 MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 및 범용 상호운용 핸드북](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
 | **공식 IDE 플러그인 및 안전 업그레이드** | **10개 IDE 생태계**에 충돌 없이 설치, 네이티브 `/cns*` 슬래시 명령어, 온디맨드 스킬(상시 컨텍스트 팽창 `0`), `cns ship-check` 비대화 린팅, `<5s` 비파괴 `--upgrade`. | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 플러그인 핸드북](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **로컬 GraphRAG 리콜 및 고속 검색** | 공개·비공개 워크스페이스 간 엄격한 프라이버시 파티셔닝을 갖춘 로컬 `0o600` SQLite FTS5 + 2-홉 그래프 리콜(`cns recall`) 및 즉시 카드 검색(`cns find`). | [지식 팩토리 핸드북](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [리콜 핸드북](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
-| **조합형 모듈, 블루프린트 및 스토리지 백엔드** | 제로 의존성 코어(`PyYAML` + Python 표준 라이브러리), 플러그형 Git/SQLite/플러그인 스토리지 백엔드, 암호화 S3/R2 레플리카 동기화(`cns replica`), `8`개 선택형 도메인 모듈(Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), 재사용 YAML 블루프린트 및 **56개 운영 핸드북**. | [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [56개 핸드북](../../docs/handbooks/README.md) |
+| **조합형 모듈, 블루프린트 및 스토리지 백엔드** | 제로 의존성 코어(`PyYAML` + Python 표준 라이브러리), 플러그형 Git/SQLite/플러그인 스토리지 백엔드, 암호화 S3/R2 레플리카 동기화(`cns replica`), `8`개 선택형 도메인 모듈(Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), 재사용 YAML 블루프린트 및 **58개 운영 핸드북**. | [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [58개 핸드북](../../docs/handbooks/README.md) |
 
 ---
 

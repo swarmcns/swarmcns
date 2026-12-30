@@ -168,6 +168,15 @@ When default-deny action gating (`cns/action_policy.yaml`) is enabled, **Audit &
 
 ![SwarmCNS Dashboard Board and Swarms](images/dashboard-board.png)
 
+### Progressive-Disclosure Micro-Swarm, Topology & Replica Cache Affinity Panels
+
+On default solo repositories with no recent bursts, no custom `cns/topology.yaml` (and zero denials), and no configured replica pool, these panels stay **hidden by default** so Overview, Board, and FinOps remain completely uncluttered:
+
+- **Overview Recent-Burst Strip:** Shows recent sanitized micro-swarm bursts with status, primitive badge, privacy-scope pill, pure-SVG mini bar/histogram, cost/call summary, and **💬 Explain This**.
+- **Board & Swarms Topology Graph & Dry-Run Estimator:** Reveals a read-only pure-SVG directed role graph, a Role × Channel/Model/Budget matrix (collapsing cleanly to cards on narrow screens), a **Denied Sends** badge opening the inspector, and a `$0` **Dry-Run Cost Estimator** backed by `POST /api/micro-swarms/dry-run` (CSRF-protected, disabled in static exports).
+- **FinOps Replica Cache & Burst Spend:** Displays **Prefix-Cache Hit %**, **Affinity Stickiness %**, **Estimated Prompt Tokens Saved**, **Failovers**, and micro-swarm burst spend alongside average cost per vote.
+- **Audit & Rules / Settings → Models (Advanced):** Links directly to the read-only Topology Policy & Denied-Send Audit summary and surfaces the active topology preset alongside the Inference Replica Pool panel (with LTR-isolated URLs and health status). See **[Micro-Swarms, Communication Topologies & Replica Cache Affinity Handbook](handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md)**.
+
 [↑ Back to Top](#table-of-contents)
 
 ---
