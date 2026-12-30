@@ -13476,6 +13476,277 @@ dialog.ext-admin-dialog::backdrop {
   word-break: break-word;
 }
 
+/* --- v2.17.0: Micro-Swarms, Communication Topologies & Replica Cache Affinity (RTL Logical CSS + 390px Safe) --- */
+.msw-overview-host,
+.msw-topology-host,
+.msw-finops-host,
+.msw-audit-host,
+.msw-settings-host {
+  min-width: 0;
+  max-width: 100%;
+  margin-block-start: 12px;
+}
+
+.msw-overview-strip {
+  padding-block: 10px;
+  padding-inline: 14px;
+}
+
+.msw-overview-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.msw-overview-left,
+.msw-overview-right,
+.msw-head-group,
+.msw-burst-meta,
+.msw-burst-stats,
+.msw-denial-head,
+.msw-dryrun-controls,
+.msw-kpi-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.msw-strip-title {
+  font-size: 13px;
+}
+
+.msw-overview-body {
+  margin-block-start: 10px;
+  padding-block-start: 10px;
+  border-block-start: 1px solid var(--border);
+}
+
+.msw-mini-histogram {
+  display: block;
+  flex-shrink: 0;
+  max-width: 120px;
+}
+
+.msw-mini-bar {
+  fill: var(--accent);
+  opacity: 0.85;
+}
+
+.msw-bursts-inline-panel {
+  margin-block-start: 8px;
+  padding-block: 8px;
+  padding-inline: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+}
+
+.msw-burst-list,
+.msw-denial-list,
+.msw-replica-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-block-start: 8px;
+}
+
+.msw-burst-row,
+.msw-denial-row,
+.msw-replica-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-block: 8px;
+  padding-inline: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.msw-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-block-end: 10px;
+}
+
+.msw-denied-btn {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
+  color: var(--danger);
+}
+
+.msw-topology-graph-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin-block-end: 10px;
+}
+
+.msw-topology-svg {
+  display: block;
+  width: 100%;
+  max-width: 460px;
+  height: auto;
+}
+
+.msw-sub-heading {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-block: 8px 6px;
+}
+
+.msw-matrix-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.msw-matrix-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.msw-dryrun-box {
+  margin-block-start: 12px;
+  padding-block-start: 10px;
+  border-block-start: 1px solid var(--border);
+}
+
+.msw-dryrun-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.msw-dryrun-input {
+  width: 72px;
+  max-width: 100%;
+}
+
+.msw-dryrun-select {
+  max-width: 100%;
+}
+
+.msw-dryrun-result {
+  margin-block-start: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.msw-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+}
+
+.msw-kpi-card {
+  padding-block: 10px;
+  padding-inline: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  min-width: 0;
+}
+
+.msw-kpi-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.msw-kpi-value {
+  font-size: 16px;
+  font-weight: 600;
+  margin-block-start: 2px;
+  overflow-wrap: anywhere;
+}
+
+.msw-replica-url,
+.msw-id-code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.msw-explain-body {
+  font-size: 13px;
+  line-height: 1.5;
+  margin-block: 0 10px;
+}
+
+.msw-denial-meta {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 560px) {
+  .msw-matrix-table thead {
+    display: none;
+  }
+
+  .msw-matrix-table,
+  .msw-matrix-table tbody,
+  .msw-matrix-table tr,
+  .msw-matrix-table td {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .msw-matrix-table tr {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding-block: 8px;
+    padding-inline: 10px;
+    margin-block-end: 8px;
+    background: var(--bg-elevated);
+  }
+
+  .msw-matrix-table td {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    border: 0;
+    padding-block: 3px;
+    padding-inline: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .msw-matrix-table td::before {
+    content: attr(data-label);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .msw-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .msw-overview-summary,
+  .msw-burst-row,
+  .msw-replica-row,
+  .msw-panel-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
 
 
 

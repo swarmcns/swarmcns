@@ -568,6 +568,18 @@
         : "api",
     finopsReqToken: 0,
     finopsShareCardMarkdown: "",
+    microSwarmsData: null,
+    microSwarmsLoading: false,
+    microSwarmsRepo: null,
+    microSwarmsDryRunResult: null,
+    microSwarmsDryRunError: "",
+    topologyData: null,
+    topologyLoading: false,
+    topologyRepo: null,
+    modelsReplicasData: null,
+    modelsReplicasLoading: false,
+    modelsReplicasRepo: null,
+    boardBurstsOpen: false,
     frontierData: null,
     frontierLoading: false,
     frontierError: "",
@@ -6921,6 +6933,15 @@
     state.finopsRepo = null;
     state.finopsError = "";
     state.finopsShareCardMarkdown = "";
+    state.microSwarmsData = null;
+    state.microSwarmsRepo = null;
+    state.microSwarmsDryRunResult = null;
+    state.microSwarmsDryRunError = "";
+    state.topologyData = null;
+    state.topologyRepo = null;
+    state.modelsReplicasData = null;
+    state.modelsReplicasRepo = null;
+    state.boardBurstsOpen = false;
     state.doctorNoticeData = null;
     state.doctorNoticeRepo = null;
     state.actionApprovalsData = null;
@@ -16935,6 +16956,7 @@ cns board search "SummaryRecord"</code></pre>
           </h2>
           <div id="boardRoomChannelsHost" class="room-channels-bar" role="toolbar" aria-label="${esc(t("board.room_channels_aria"))}"></div>
           <div id="boardHscChannelHost"></div>
+          <section id="boardTopologyHost" class="msw-topology-host" hidden></section>
           ${
             RUNTIME.board_search_api || archiveSelectHtml
               ? `<div class="board-stream-controls">
@@ -17428,6 +17450,10 @@ cns board search "SummaryRecord"</code></pre>
     const hscBoardHost = el.querySelector("#boardHscChannelHost");
     if (hscBoardHost) {
       mountHscBoardDigestAndChannels(hscBoardHost);
+    }
+    const boardTopoHost = el.querySelector("#boardTopologyHost");
+    if (boardTopoHost) {
+      mountBoardTopologyPanel(boardTopoHost);
     }
     const hscArchivePagerHost = el.querySelector("#boardArchivePagerHost");
     if (hscArchivePagerHost) {
@@ -18309,6 +18335,7 @@ cns board search "SummaryRecord"</code></pre>
       <section id="overviewWakeTriggersHost"></section>
       <section id="overviewUpstreamRadarHost"></section>
       <section id="overviewStorageSpiHost"></section>
+      <section id="overviewMicroSwarmHost" class="msw-overview-host" hidden></section>
       <section id="overviewWorktreeHost" class="wt-health-panel"></section>
 
       ${
@@ -18644,6 +18671,10 @@ cns board search "SummaryRecord"</code></pre>
     const overviewStorageSpiHost = document.getElementById("overviewStorageSpiHost");
     if (overviewStorageSpiHost) {
       renderOverviewStorageSpiStrip(overviewStorageSpiHost, SNAP);
+    }
+    const overviewMicroSwarmHost = document.getElementById("overviewMicroSwarmHost");
+    if (overviewMicroSwarmHost) {
+      mountOverviewMicroSwarmStrip(overviewMicroSwarmHost);
     }
     const overviewHscTriageHost = document.getElementById("overviewHscTriageHost");
     if (overviewHscTriageHost) {
@@ -26173,6 +26204,17 @@ cns board search "SummaryRecord"</code></pre>
     if (auditWakeHost) {
       mountWakeTriggersSection(auditWakeHost, { compact: false });
     }
+    if (el) {
+      let auditTopoHost = document.getElementById("auditTopologySummaryHost");
+      if (!auditTopoHost) {
+        auditTopoHost = document.createElement("section");
+        auditTopoHost.id = "auditTopologySummaryHost";
+        auditTopoHost.className = "msw-audit-host";
+        auditTopoHost.hidden = true;
+        el.appendChild(auditTopoHost);
+      }
+      mountAuditTopologySummary(auditTopoHost);
+    }
     applyCollapsiblePanes(el);
   }
 
@@ -32000,6 +32042,12 @@ cns board search "SummaryRecord"</code></pre>
     saveRow.appendChild(saveBtn);
     footerCard.appendChild(saveRow);
     wrap.appendChild(footerCard);
+
+    const topoAndPoolHost = document.createElement("div");
+    topoAndPoolHost.id = "settingsModelsTopologyAndReplicasHost";
+    topoAndPoolHost.className = "msw-settings-host";
+    mountSettingsTopologyAndReplicasPanel(topoAndPoolHost);
+    wrap.appendChild(topoAndPoolHost);
 
     hostEl.appendChild(wrap);
   }
@@ -38375,6 +38423,18 @@ cns board search "SummaryRecord"</code></pre>
     bakeoffHost.style.marginBlockStart = "16px";
     el.appendChild(bakeoffHost);
     mountBakeoffsSection(bakeoffHost);
+    const finopsReplicaHost = document.createElement("section");
+    finopsReplicaHost.id = "finopsReplicaCacheHost";
+    finopsReplicaHost.className = "msw-finops-host";
+    finopsReplicaHost.hidden = true;
+    el.appendChild(finopsReplicaHost);
+    mountFinopsReplicaCachePanel(finopsReplicaHost);
+    const finopsMsHost = document.createElement("section");
+    finopsMsHost.id = "finopsMicroSwarmHost";
+    finopsMsHost.className = "msw-finops-host";
+    finopsMsHost.hidden = true;
+    el.appendChild(finopsMsHost);
+    mountFinopsMicroSwarmPanel(finopsMsHost);
   }
 
   // --- v1.6.0: Recall 5-Group Drawer, wake_on: Triggers, Bake-Off Preview & #epic Factory Room ---
@@ -41825,7 +41885,29 @@ cns board search "SummaryRecord"</code></pre>
       bar.appendChild(evArcBtn);
       bar.appendChild(cfArcBtn);
     }
+    const msData = state.microSwarmsData;
+    const msUsed = Boolean(msData && (msData.configured || Number(msData.total_runs || 0) > 0));
+    if (msUsed) {
+      const burstChip = document.createElement("button");
+      burstChip.type = "button";
+      burstChip.id = "boardBurstsChipBtn";
+      burstChip.className = "filter-chip";
+      burstChip.setAttribute("aria-pressed", state.boardBurstsOpen ? "true" : "false");
+      burstChip.textContent = t("micro_swarm.bursts_chip");
+      burstChip.addEventListener("click", () => {
+        state.boardBurstsOpen = !state.boardBurstsOpen;
+        renderHscBoardDigestAndChannels(hostEl);
+      });
+      bar.appendChild(burstChip);
+    }
     hostEl.appendChild(bar);
+    if (msUsed && state.boardBurstsOpen) {
+      const burstsWrap = document.createElement("div");
+      burstsWrap.id = "boardBurstsDrawerPanel";
+      burstsWrap.className = "msw-bursts-inline-panel";
+      _mswPopulateRecentBurstsList(burstsWrap, msData);
+      hostEl.appendChild(burstsWrap);
+    }
 
     if (state.hscDigestError) {
       const eb = makePrivacyEl("div", "hsc-error-banner", state.hscDigestError);
@@ -42922,9 +43004,813 @@ cns board search "SummaryRecord"</code></pre>
     hostEl.appendChild(panel);
   }
 
+  // --- v2.17.0: Micro-Swarms, Communication Topologies & Replica Cache Affinity (Pure DOM, Zero HTML Sinks) ---
+  function _mswClearNode(el) {
+    if (!el) return;
+    while (el.firstChild) {
+      el.removeChild(el.firstChild);
+    }
+  }
+
+  function _mswEl(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function _mswSvgEl(tag, attrs) {
+    if (typeof document.createElementNS !== "function") return null;
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    if (attrs && typeof attrs === "object") {
+      Object.keys(attrs).forEach((k) => {
+        node.setAttribute(k, String(attrs[k]));
+      });
+    }
+    return node;
+  }
+
+  function _mswFormatUsd(value) {
+    const n = Number(value || 0);
+    if (!Number.isFinite(n)) return "$0.00";
+    if (n > 0 && n < 0.01) return "$" + n.toFixed(4);
+    return "$" + n.toFixed(2);
+  }
+
+  function _mswFormatCostLabel(value, isSubscription) {
+    const costStr = _mswFormatUsd(value);
+    return isSubscription
+      ? t("micro_swarm.cost_api_equiv", { cost: costStr })
+      : t("micro_swarm.cost_usd", { cost: costStr });
+  }
+
+  function _mswIsSubMode(payload) {
+    if (payload && typeof payload.is_subscription_mode === "boolean") {
+      return payload.is_subscription_mode;
+    }
+    return String(getFinopsBillingMode() || "api").toLowerCase() === "subscription";
+  }
+
+  function _mswStripUrlQuery(rawUrl) {
+    const s = String(rawUrl || "").trim();
+    if (!s) return "";
+    const qIdx = s.indexOf("?");
+    const hIdx = s.indexOf("#");
+    let cut = s.length;
+    if (qIdx >= 0 && qIdx < cut) cut = qIdx;
+    if (hIdx >= 0 && hIdx < cut) cut = hIdx;
+    return s.slice(0, cut);
+  }
+
+  function _mswShouldShowMicroSwarm(data) {
+    if (!data || typeof data !== "object") return false;
+    return Boolean(data.configured || Number(data.total_runs || 0) > 0 || (Array.isArray(data.recent_runs) && data.recent_runs.length > 0));
+  }
+
+  function _mswShouldShowTopology(data) {
+    if (!data || typeof data !== "object") return false;
+    return Boolean(data.configured || Number(data.denial_count || 0) > 0 || (Array.isArray(data.denials) && data.denials.length > 0));
+  }
+
+  function _mswShouldShowReplicaPool(data) {
+    if (!data || typeof data !== "object") return false;
+    const tel = data.telemetry && typeof data.telemetry === "object" ? data.telemetry : {};
+    return Boolean(Number(data.replica_count || 0) > 0 || Number(tel.total_calls || 0) > 0);
+  }
+
+  function _mswFetchJson(url) {
+    if (!url || typeof fetch !== "function") return Promise.resolve(null);
+    return fetch(url, { credentials: "same-origin" })
+      .then((resp) => (resp && resp.ok ? resp.json() : null))
+      .catch(() => null);
+  }
+
+  function fetchMicroSwarmsStatus(force) {
+    const api = RUNTIME && RUNTIME.micro_swarms_api ? String(RUNTIME.micro_swarms_api) : "";
+    if (!api) return Promise.resolve(state.microSwarmsData);
+    const repoId = getActiveRepoId();
+    if (!force && state.microSwarmsRepo === repoId && state.microSwarmsData) {
+      return Promise.resolve(state.microSwarmsData);
+    }
+    if (state.microSwarmsLoading) return Promise.resolve(state.microSwarmsData);
+    state.microSwarmsLoading = true;
+    const sep = api.indexOf("?") >= 0 ? "&" : "?";
+    const url = force ? api + sep + "force=1" : api;
+    return _mswFetchJson(url).then((data) => {
+      state.microSwarmsLoading = false;
+      state.microSwarmsRepo = repoId;
+      if (data && data.ok) {
+        state.microSwarmsData = data;
+      }
+      const ovHost = _HAS_DOCUMENT ? document.getElementById("overviewMicroSwarmHost") : null;
+      if (ovHost) renderOverviewMicroSwarmStripDom(ovHost, state.microSwarmsData);
+      const fiHost = _HAS_DOCUMENT ? document.getElementById("finopsMicroSwarmHost") : null;
+      if (fiHost) renderFinopsMicroSwarmPanelDom(fiHost, state.microSwarmsData);
+      return state.microSwarmsData;
+    });
+  }
+
+  function fetchTopologyStatus(force) {
+    const api = RUNTIME && RUNTIME.topology_api ? String(RUNTIME.topology_api) : "";
+    if (!api) return Promise.resolve(state.topologyData);
+    const repoId = getActiveRepoId();
+    if (!force && state.topologyRepo === repoId && state.topologyData) {
+      return Promise.resolve(state.topologyData);
+    }
+    if (state.topologyLoading) return Promise.resolve(state.topologyData);
+    state.topologyLoading = true;
+    const sep = api.indexOf("?") >= 0 ? "&" : "?";
+    const url = force ? api + sep + "force=1" : api;
+    return _mswFetchJson(url).then((data) => {
+      state.topologyLoading = false;
+      state.topologyRepo = repoId;
+      if (data && data.ok) {
+        state.topologyData = data;
+      }
+      const bHost = _HAS_DOCUMENT ? document.getElementById("boardTopologyHost") : null;
+      if (bHost) renderBoardTopologyPanelDom(bHost, state.topologyData);
+      const aHost = _HAS_DOCUMENT ? document.getElementById("auditTopologySummaryHost") : null;
+      if (aHost) renderAuditTopologySummaryDom(aHost, state.topologyData);
+      return state.topologyData;
+    });
+  }
+
+  function fetchModelsReplicasStatus(force) {
+    const api = RUNTIME && RUNTIME.models_replicas_api ? String(RUNTIME.models_replicas_api) : "";
+    if (!api) return Promise.resolve(state.modelsReplicasData);
+    const repoId = getActiveRepoId();
+    if (!force && state.modelsReplicasRepo === repoId && state.modelsReplicasData) {
+      return Promise.resolve(state.modelsReplicasData);
+    }
+    if (state.modelsReplicasLoading) return Promise.resolve(state.modelsReplicasData);
+    state.modelsReplicasLoading = true;
+    const sep = api.indexOf("?") >= 0 ? "&" : "?";
+    const url = force ? api + sep + "force=1" : api;
+    return _mswFetchJson(url).then((data) => {
+      state.modelsReplicasLoading = false;
+      state.modelsReplicasRepo = repoId;
+      if (data && data.ok) {
+        state.modelsReplicasData = data;
+      }
+      const rHost = _HAS_DOCUMENT ? document.getElementById("finopsReplicaCacheHost") : null;
+      if (rHost) renderFinopsReplicaCachePanelDom(rHost, state.modelsReplicasData);
+      const sHost = _HAS_DOCUMENT ? document.getElementById("settingsModelsTopologyAndReplicasHost") : null;
+      if (sHost) renderSettingsTopologyAndReplicasDom(sHost, state.topologyData, state.modelsReplicasData);
+      return state.modelsReplicasData;
+    });
+  }
+
+  function _mswOpenInspectorDialog(titleText, badges, bodyBuilder) {
+    const dlg = _HAS_DOCUMENT ? document.getElementById("inspectorDialog") : null;
+    const titleEl = _HAS_DOCUMENT ? document.getElementById("inspectorTitle") : null;
+    const badgesEl = _HAS_DOCUMENT ? document.getElementById("inspectorBadges") : null;
+    const bodyEl = _HAS_DOCUMENT ? document.getElementById("inspectorBody") : null;
+    if (!dlg || !bodyEl) return;
+    if (titleEl) titleEl.textContent = String(titleText || "");
+    if (badgesEl) {
+      _mswClearNode(badgesEl);
+      (Array.isArray(badges) ? badges : []).forEach((b) => {
+        const pill = _mswEl("span", b.className || "pill pill-mono", b.text || "");
+        if (b.ltr) pill.classList.add("ltr-iso");
+        badgesEl.appendChild(pill);
+      });
+    }
+    _mswClearNode(bodyEl);
+    if (typeof bodyBuilder === "function") bodyBuilder(bodyEl);
+    if (typeof dlg.showModal === "function" && !dlg.open) {
+      dlg.showModal();
+    } else {
+      dlg.open = true;
+    }
+  }
+
+  function _mswBuildHistogramSvg(runs) {
+    const svg = _mswSvgEl("svg", {
+      viewBox: "0 0 120 28",
+      width: "120",
+      height: "28",
+      class: "msw-mini-histogram",
+      role: "img",
+      "aria-label": t("micro_swarm.histogram_aria"),
+    });
+    if (!svg) return null;
+    const sample = (Array.isArray(runs) ? runs : []).slice(-8);
+    if (!sample.length) {
+      const line = _mswSvgEl("line", { x1: "2", y1: "24", x2: "118", y2: "24", stroke: "var(--border)", "stroke-width": "2" });
+      if (line) svg.appendChild(line);
+      return svg;
+    }
+    const vals = sample.map((r) => Math.max(1, Number((r && (r.network_calls || r.item_count)) || 0)));
+    const maxV = Math.max.apply(null, vals);
+    const barW = Math.max(6, Math.floor(104 / Math.max(1, sample.length)) - 3);
+    vals.forEach((v, idx) => {
+      const h = Math.max(3, Math.round((v / maxV) * 22));
+      const x = 4 + idx * (barW + 3);
+      const y = 26 - h;
+      const rect = _mswSvgEl("rect", {
+        x: String(x),
+        y: String(y),
+        width: String(barW),
+        height: String(h),
+        rx: "2",
+        class: "msw-mini-bar",
+      });
+      if (rect) svg.appendChild(rect);
+    });
+    return svg;
+  }
+
+  function _mswPopulateRecentBurstsList(hostEl, data) {
+    _mswClearNode(hostEl);
+    const runs = data && Array.isArray(data.recent_runs) ? data.recent_runs : [];
+    if (!runs.length) {
+      hostEl.appendChild(_mswEl("div", "empty-state", t("micro_swarm.recent_empty")));
+      return;
+    }
+    const isSub = _mswIsSubMode(data);
+    const list = _mswEl("div", "msw-burst-list");
+    runs.slice(-6).reverse().forEach((r) => {
+      const row = _mswEl("div", "msw-burst-row");
+      const meta = _mswEl("div", "msw-burst-meta");
+      const primBadge = _mswEl("span", "pill pill-mono ltr-iso", String((r && r.primitive) || "triage"));
+      primBadge.setAttribute("dir", "ltr");
+      const scopeStr = String((r && r.scope_id) || "public");
+      const scopeBadge = _mswEl("span", "pill ltr-iso", t("micro_swarm.scope_pill", { scope: scopeStr }));
+      scopeBadge.setAttribute("dir", "ltr");
+      meta.appendChild(primBadge);
+      meta.appendChild(scopeBadge);
+      if (r && r.burst_id) {
+        const bid = _mswEl("code", "ltr-iso msw-id-code", String(r.burst_id));
+        bid.setAttribute("dir", "ltr");
+        meta.appendChild(bid);
+      }
+      row.appendChild(meta);
+      const right = _mswEl("div", "msw-burst-stats");
+      right.appendChild(_mswEl("span", "pill", t("micro_swarm.calls_badge", { count: formatLocalizedNumber(Number((r && r.network_calls) || 0)) })));
+      right.appendChild(_mswEl("span", "pill", _mswFormatCostLabel(r && r.total_cost_usd, isSub)));
+      row.appendChild(right);
+      list.appendChild(row);
+    });
+    hostEl.appendChild(list);
+  }
+
+  function _mswOpenExplainModal(data) {
+    const isSub = _mswIsSubMode(data);
+    const totals = (data && data.totals && typeof data.totals === "object") ? data.totals : {};
+    _mswOpenInspectorDialog(
+      t("micro_swarm.explain_title"),
+      [{ text: t("micro_swarm.title"), className: "pill pill-mono" }],
+      (bodyEl) => {
+        bodyEl.appendChild(_mswEl("p", "msw-explain-body", t("micro_swarm.explain_body")));
+        const summary = _mswEl("div", "msw-kpi-strip");
+        summary.appendChild(_mswEl("span", "pill", t("micro_swarm.runs_badge", { count: formatLocalizedNumber(Number((data && data.total_runs) || 0)) })));
+        summary.appendChild(_mswEl("span", "pill", t("micro_swarm.calls_badge", { count: formatLocalizedNumber(Number(totals.network_calls || 0)) })));
+        summary.appendChild(_mswEl("span", "pill", _mswFormatCostLabel(totals.total_cost_usd, isSub)));
+        bodyEl.appendChild(summary);
+        _mswPopulateRecentBurstsList(bodyEl, data);
+      }
+    );
+  }
+
+  function renderOverviewMicroSwarmStripDom(hostEl, data) {
+    if (!hostEl) return;
+    _mswClearNode(hostEl);
+    if (!_mswShouldShowMicroSwarm(data)) {
+      hostEl.hidden = true;
+      return;
+    }
+    hostEl.hidden = false;
+    const isSub = _mswIsSubMode(data);
+    const runs = Array.isArray(data.recent_runs) ? data.recent_runs : [];
+    const latest = runs.length ? runs[runs.length - 1] : null;
+    const totals = data.totals && typeof data.totals === "object" ? data.totals : {};
+
+    const det = _mswEl("details", "panel msw-overview-strip");
+    det.open = false;
+    const sum = _mswEl("summary", "msw-overview-summary");
+    const left = _mswEl("div", "msw-overview-left");
+    left.appendChild(_mswEl("strong", "msw-strip-title", t("micro_swarm.title")));
+    const statusText = data.locked ? t("micro_swarm.status_locked") : t("micro_swarm.status_idle");
+    left.appendChild(_mswEl("span", data.locked ? "pill pill-danger" : "pill pill-ready", statusText));
+    left.appendChild(_mswEl("span", "pill", t("micro_swarm.runs_badge", { count: formatLocalizedNumber(Number(data.total_runs || runs.length)) })));
+    if (latest && latest.primitive) {
+      const pEl = _mswEl("span", "pill pill-mono ltr-iso", String(latest.primitive));
+      pEl.setAttribute("dir", "ltr");
+      left.appendChild(pEl);
+    }
+    const scopeEl = _mswEl("span", "pill ltr-iso", t("micro_swarm.scope_pill", { scope: String((latest && latest.scope_id) || "public") }));
+    scopeEl.setAttribute("dir", "ltr");
+    left.appendChild(scopeEl);
+    sum.appendChild(left);
+
+    const right = _mswEl("div", "msw-overview-right");
+    const svg = _mswBuildHistogramSvg(runs);
+    if (svg) right.appendChild(svg);
+    right.appendChild(_mswEl("span", "pill", t("micro_swarm.calls_badge", { count: formatLocalizedNumber(Number(totals.network_calls || 0)) })));
+    right.appendChild(_mswEl("span", "pill", _mswFormatCostLabel(totals.total_cost_usd, isSub)));
+    const explainBtn = _mswEl("button", "btn btn-sm btn-quiet", "💬 " + t("micro_swarm.explain_btn"));
+    explainBtn.type = "button";
+    explainBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      _mswOpenExplainModal(data);
+    });
+    right.appendChild(explainBtn);
+    sum.appendChild(right);
+    det.appendChild(sum);
+
+    const body = _mswEl("div", "msw-overview-body");
+    _mswPopulateRecentBurstsList(body, data);
+    det.appendChild(body);
+    hostEl.appendChild(det);
+  }
+
+  function mountOverviewMicroSwarmStrip(hostEl) {
+    if (!hostEl) return;
+    renderOverviewMicroSwarmStripDom(hostEl, state.microSwarmsData);
+    if (RUNTIME && RUNTIME.micro_swarms_api && state.microSwarmsRepo !== getActiveRepoId()) {
+      void fetchMicroSwarmsStatus(false);
+    }
+  }
+
+  function _mswBuildTopologyGraphSvg(topo) {
+    const rolesObj = topo && topo.roles && typeof topo.roles === "object" ? topo.roles : {};
+    const roleNames = Object.keys(rolesObj);
+    const width = 420;
+    const height = 160;
+    const svg = _mswSvgEl("svg", {
+      viewBox: "0 0 " + width + " " + height,
+      class: "msw-topology-svg",
+      role: "img",
+      "aria-label": t("topology.graph_aria"),
+    });
+    if (!svg || !roleNames.length) return null;
+    const defs = _mswSvgEl("defs", {});
+    const marker = _mswSvgEl("marker", {
+      id: "mswTopoArrow",
+      viewBox: "0 0 10 10",
+      refX: "8",
+      refY: "5",
+      markerWidth: "6",
+      markerHeight: "6",
+      orient: "auto-start-reverse",
+    });
+    const arrowPath = _mswSvgEl("path", { d: "M 0 0 L 10 5 L 0 10 z", fill: "var(--accent)" });
+    if (defs && marker && arrowPath) {
+      marker.appendChild(arrowPath);
+      defs.appendChild(marker);
+      svg.appendChild(defs);
+    }
+    const cx = width / 2;
+    const cy = height / 2;
+    const rx = Math.min(145, Math.max(60, roleNames.length * 24));
+    const ry = 52;
+    const pos = {};
+    roleNames.forEach((rn, i) => {
+      if (roleNames.length === 1) {
+        pos[rn] = { x: cx, y: cy };
+      } else {
+        const ang = (Math.PI * 2 * i) / roleNames.length - Math.PI / 2;
+        pos[rn] = { x: cx + Math.cos(ang) * rx, y: cy + Math.sin(ang) * ry };
+      }
+    });
+    roleNames.forEach((src) => {
+      const spec = rolesObj[src] || {};
+      const targets = Array.isArray(spec.direct) ? spec.direct : [];
+      targets.forEach((dst) => {
+        if (!pos[dst] || src === dst) return;
+        const line = _mswSvgEl("line", {
+          x1: String(pos[src].x.toFixed(1)),
+          y1: String(pos[src].y.toFixed(1)),
+          x2: String(pos[dst].x.toFixed(1)),
+          y2: String(pos[dst].y.toFixed(1)),
+          stroke: "var(--accent)",
+          "stroke-opacity": "0.65",
+          "stroke-width": "1.6",
+          "marker-end": "url(#mswTopoArrow)",
+        });
+        if (line) svg.appendChild(line);
+      });
+    });
+    roleNames.forEach((rn) => {
+      const g = _mswSvgEl("g", {});
+      const pill = _mswSvgEl("rect", {
+        x: String((pos[rn].x - 42).toFixed(1)),
+        y: String((pos[rn].y - 12).toFixed(1)),
+        width: "84",
+        height: "24",
+        rx: "12",
+        fill: "var(--bg-elevated)",
+        stroke: "var(--border)",
+        "stroke-width": "1.2",
+      });
+      const txt = _mswSvgEl("text", {
+        x: String(pos[rn].x.toFixed(1)),
+        y: String((pos[rn].y + 4).toFixed(1)),
+        "text-anchor": "middle",
+        fill: "var(--text-primary)",
+        "font-size": "10",
+      });
+      if (g && pill && txt) {
+        txt.textContent = rn.length > 12 ? rn.slice(0, 11) + "…" : rn;
+        g.appendChild(pill);
+        g.appendChild(txt);
+        svg.appendChild(g);
+      }
+    });
+    return svg;
+  }
+
+  function _mswOpenDeniedSendsModal(topo) {
+    const denials = topo && Array.isArray(topo.denials) ? topo.denials : [];
+    _mswOpenInspectorDialog(
+      t("topology.denied_title"),
+      [{ text: t("topology.denied_badge", { count: formatLocalizedNumber(denials.length) }), className: denials.length ? "pill pill-danger" : "pill" }],
+      (bodyEl) => {
+        if (!denials.length) {
+          bodyEl.appendChild(_mswEl("div", "empty-state", t("topology.denied_empty")));
+          return;
+        }
+        const list = _mswEl("div", "msw-denial-list");
+        denials.forEach((row) => {
+          const item = _mswEl("div", "msw-denial-row");
+          const head = _mswEl("div", "msw-denial-head");
+          const reasonPill = _mswEl("span", "pill pill-danger ltr-iso", String((row && row.reason) || "denied"));
+          reasonPill.setAttribute("dir", "ltr");
+          head.appendChild(reasonPill);
+          if (row && row.role) {
+            const rolePill = _mswEl("span", "pill pill-mono ltr-iso", String(row.role));
+            rolePill.setAttribute("dir", "ltr");
+            head.appendChild(rolePill);
+          }
+          if (row && row.channel) {
+            const chPill = _mswEl("span", "pill ltr-iso", String(row.channel));
+            chPill.setAttribute("dir", "ltr");
+            head.appendChild(chPill);
+          }
+          item.appendChild(head);
+          const metaLine = _mswEl("div", "msw-denial-meta ltr-iso", String((row && row.ts) || ""));
+          metaLine.setAttribute("dir", "ltr");
+          item.appendChild(metaLine);
+          list.appendChild(item);
+        });
+        bodyEl.appendChild(list);
+      }
+    );
+  }
+
+  function _mswRunDryRunEstimate(primitive, itemCount, resultEl) {
+    const api = RUNTIME && RUNTIME.micro_swarms_dry_run_api ? String(RUNTIME.micro_swarms_dry_run_api) : "";
+    if (!api || !RUNTIME.writable || typeof fetch !== "function") {
+      if (resultEl) resultEl.textContent = t("micro_swarm.dry_run_readonly");
+      return Promise.resolve(null);
+    }
+    return fetch(api, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-SwarmCNS-CSRF": String(RUNTIME.csrf_token || ""),
+      },
+      body: JSON.stringify({ primitive: primitive || "triage", item_count: Math.max(1, Math.min(1000, Number(itemCount) || 10)) }),
+    })
+      .then((resp) => (resp ? resp.json() : null))
+      .then((payload) => {
+        if (payload && payload.ok && payload.estimate) {
+          state.microSwarmsDryRunResult = payload;
+          state.microSwarmsDryRunError = "";
+          if (resultEl) {
+            const est = payload.estimate;
+            const costLbl = _mswFormatUsd(est.estimated_cost_usd);
+            resultEl.textContent = t("micro_swarm.dry_run_result", {
+              count: formatLocalizedNumber(Number(est.item_count || 0)),
+              tokens: formatLocalizedNumber(Number(est.estimated_total_tokens || 0)),
+              cost: costLbl,
+            });
+          }
+        } else {
+          state.microSwarmsDryRunError = String((payload && payload.error) || "error");
+          if (resultEl) resultEl.textContent = state.microSwarmsDryRunError;
+        }
+        return payload;
+      })
+      .catch(() => null);
+  }
+
+  function renderBoardTopologyPanelDom(hostEl, topo) {
+    if (!hostEl) return;
+    _mswClearNode(hostEl);
+    if (!_mswShouldShowTopology(topo)) {
+      hostEl.hidden = true;
+      return;
+    }
+    hostEl.hidden = false;
+    const panel = _mswEl("div", "panel msw-topology-panel");
+    const head = _mswEl("div", "msw-panel-head");
+    const headLeft = _mswEl("div", "msw-head-group");
+    headLeft.appendChild(_mswEl("strong", "msw-strip-title", t("topology.title")));
+    if (topo.preset) {
+      const pr = _mswEl("span", "pill pill-mono ltr-iso", t("topology.preset_badge", { preset: String(topo.preset) }));
+      pr.setAttribute("dir", "ltr");
+      headLeft.appendChild(pr);
+    }
+    headLeft.appendChild(_mswEl("span", "pill", t("topology.epoch_badge", { epoch: formatLocalizedNumber(Number(topo.epoch || 0)) })));
+    head.appendChild(headLeft);
+    const denialCount = Number(topo.denial_count || (Array.isArray(topo.denials) ? topo.denials.length : 0));
+    const denialBtn = _mswEl("button", denialCount > 0 ? "btn btn-sm msw-denied-btn" : "btn btn-sm btn-quiet", t("topology.denied_badge", { count: formatLocalizedNumber(denialCount) }));
+    denialBtn.type = "button";
+    denialBtn.id = "boardDeniedSendsBtn";
+    denialBtn.addEventListener("click", () => _mswOpenDeniedSendsModal(topo));
+    head.appendChild(denialBtn);
+    panel.appendChild(head);
+
+    const svg = _mswBuildTopologyGraphSvg(topo);
+    if (svg) {
+      const graphWrap = _mswEl("div", "msw-topology-graph-wrap");
+      graphWrap.appendChild(svg);
+      panel.appendChild(graphWrap);
+    }
+
+    const rolesObj = topo.roles && typeof topo.roles === "object" ? topo.roles : {};
+    const roleNames = Object.keys(rolesObj);
+    if (roleNames.length) {
+      panel.appendChild(_mswEl("div", "msw-sub-heading", t("topology.matrix_heading")));
+      const tableWrap = _mswEl("div", "msw-matrix-wrap");
+      const table = _mswEl("table", "ap-table msw-matrix-table");
+      const thead = _mswEl("thead");
+      const trHead = _mswEl("tr");
+      trHead.appendChild(_mswEl("th", "", t("topology.col_role")));
+      trHead.appendChild(_mswEl("th", "", t("topology.col_channels")));
+      trHead.appendChild(_mswEl("th", "", t("topology.col_model_tier")));
+      trHead.appendChild(_mswEl("th", "", t("topology.col_budget")));
+      thead.appendChild(trHead);
+      table.appendChild(thead);
+      const tbody = _mswEl("tbody");
+      roleNames.forEach((rn) => {
+        const spec = rolesObj[rn] || {};
+        const tr = _mswEl("tr");
+        const tdRole = _mswEl("td", "ltr-iso", rn);
+        tdRole.setAttribute("data-label", t("topology.col_role"));
+        tdRole.setAttribute("dir", "ltr");
+        const chList = [].concat(Array.isArray(spec.read) ? spec.read : [], Array.isArray(spec.post) ? spec.post : []);
+        const uniqCh = Array.from(new Set(chList)).join(", ") || "—";
+        const tdCh = _mswEl("td", "ltr-iso", uniqCh);
+        tdCh.setAttribute("data-label", t("topology.col_channels"));
+        tdCh.setAttribute("dir", "ltr");
+        const modelStr = String(spec.model || spec.max_cost_tier || "zero");
+        const tdModel = _mswEl("td", "ltr-iso", modelStr);
+        tdModel.setAttribute("data-label", t("topology.col_model_tier"));
+        tdModel.setAttribute("dir", "ltr");
+        const budgetStr = String(spec.max_sends || "∞") + " / " + String(spec.max_chars || "∞");
+        const tdBudget = _mswEl("td", "ltr-iso", budgetStr);
+        tdBudget.setAttribute("data-label", t("topology.col_budget"));
+        tdBudget.setAttribute("dir", "ltr");
+        tr.appendChild(tdRole);
+        tr.appendChild(tdCh);
+        tr.appendChild(tdModel);
+        tr.appendChild(tdBudget);
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+      tableWrap.appendChild(table);
+      panel.appendChild(tableWrap);
+    }
+
+    // Dry-run cost estimator (uses POST /api/micro-swarms/dry-run when writable)
+    const dryBox = _mswEl("div", "msw-dryrun-box");
+    dryBox.appendChild(_mswEl("strong", "msw-sub-heading", t("micro_swarm.dry_run_heading")));
+    const dryRow = _mswEl("div", "msw-dryrun-controls");
+    const itemsLbl = _mswEl("label", "msw-dryrun-label", t("micro_swarm.dry_run_items_label"));
+    const itemsIn = _mswEl("input", "msw-dryrun-input ltr-iso");
+    itemsIn.type = "number";
+    itemsIn.min = "1";
+    itemsIn.max = "1000";
+    itemsIn.value = "10";
+    itemsIn.setAttribute("dir", "ltr");
+    itemsLbl.appendChild(itemsIn);
+    dryRow.appendChild(itemsLbl);
+    const primSel = _mswEl("select", "msw-dryrun-select ltr-iso");
+    primSel.setAttribute("dir", "ltr");
+    ["triage", "screen", "rubric_judge", "ensemble", "red_team", "duel_par"].forEach((p) => {
+      const opt = _mswEl("option", "", p);
+      opt.value = p;
+      primSel.appendChild(opt);
+    });
+    dryRow.appendChild(primSel);
+    const estBtn = _mswEl("button", "btn btn-sm", t("micro_swarm.dry_run_btn"));
+    estBtn.type = "button";
+    estBtn.id = "boardMicroSwarmDryRunBtn";
+    const canDryRun = Boolean(RUNTIME && RUNTIME.writable && RUNTIME.micro_swarms_dry_run_api);
+    estBtn.disabled = !canDryRun;
+    const resultEl = _mswEl("div", "msw-dryrun-result", canDryRun ? "" : t("micro_swarm.dry_run_readonly"));
+    resultEl.id = "boardMicroSwarmDryRunResult";
+    estBtn.addEventListener("click", () => {
+      void _mswRunDryRunEstimate(primSel.value, itemsIn.value, resultEl);
+    });
+    dryRow.appendChild(estBtn);
+    dryBox.appendChild(dryRow);
+    dryBox.appendChild(resultEl);
+    panel.appendChild(dryBox);
+    hostEl.appendChild(panel);
+  }
+
+  function mountBoardTopologyPanel(hostEl) {
+    if (!hostEl) return;
+    renderBoardTopologyPanelDom(hostEl, state.topologyData);
+    if (RUNTIME && RUNTIME.topology_api && state.topologyRepo !== getActiveRepoId()) {
+      void fetchTopologyStatus(false);
+    }
+    if (RUNTIME && RUNTIME.micro_swarms_api && state.microSwarmsRepo !== getActiveRepoId()) {
+      void fetchMicroSwarmsStatus(false);
+    }
+  }
+
+  function renderFinopsReplicaCachePanelDom(hostEl, data) {
+    if (!hostEl) return;
+    _mswClearNode(hostEl);
+    if (!_mswShouldShowReplicaPool(data)) {
+      hostEl.hidden = true;
+      return;
+    }
+    hostEl.hidden = false;
+    const tel = data.telemetry && typeof data.telemetry === "object" ? data.telemetry : {};
+    const panel = _mswEl("div", "panel msw-finops-panel");
+    panel.appendChild(_mswEl("h2", "section-heading", t("replica_pool.title")));
+    const grid = _mswEl("div", "msw-kpi-grid");
+    const hitPct = tel.prefix_cache_hit_pct != null ? Number(tel.prefix_cache_hit_pct).toFixed(1) + "%" : "—";
+    const stickPct = tel.affinity_stickiness_pct != null ? Number(tel.affinity_stickiness_pct).toFixed(1) + "%" : "—";
+    [
+      { label: t("replica_pool.cache_hit_label"), val: hitPct },
+      { label: t("replica_pool.stickiness_label"), val: stickPct },
+      { label: t("replica_pool.tokens_saved_label"), val: formatLocalizedNumber(Number(tel.estimated_prompt_tokens_saved || 0)) },
+      { label: t("replica_pool.failovers_label"), val: formatLocalizedNumber(Number(tel.failover_count || 0)) },
+      { label: t("replica_pool.calls_label"), val: formatLocalizedNumber(Number(tel.total_calls || 0)) },
+    ].forEach((kpi) => {
+      const card = _mswEl("div", "msw-kpi-card");
+      card.appendChild(_mswEl("div", "msw-kpi-label", kpi.label));
+      const vEl = _mswEl("div", "msw-kpi-value ltr-iso", kpi.val);
+      vEl.setAttribute("dir", "ltr");
+      card.appendChild(vEl);
+      grid.appendChild(card);
+    });
+    panel.appendChild(grid);
+    hostEl.appendChild(panel);
+  }
+
+  function mountFinopsReplicaCachePanel(hostEl) {
+    if (!hostEl) return;
+    renderFinopsReplicaCachePanelDom(hostEl, state.modelsReplicasData);
+    if (RUNTIME && RUNTIME.models_replicas_api && state.modelsReplicasRepo !== getActiveRepoId()) {
+      void fetchModelsReplicasStatus(false);
+    }
+  }
+
+  function renderFinopsMicroSwarmPanelDom(hostEl, data) {
+    if (!hostEl) return;
+    _mswClearNode(hostEl);
+    if (!_mswShouldShowMicroSwarm(data)) {
+      hostEl.hidden = true;
+      return;
+    }
+    hostEl.hidden = false;
+    const isSub = _mswIsSubMode(data);
+    const totals = data.totals && typeof data.totals === "object" ? data.totals : {};
+    const calls = Number(totals.network_calls || 0);
+    const totalUsd = Number(totals.total_cost_usd || 0);
+    const avgCost = calls > 0 ? totalUsd / calls : 0;
+    const panel = _mswEl("div", "panel msw-finops-panel");
+    panel.appendChild(_mswEl("h2", "section-heading", t("micro_swarm.finops_heading")));
+    const grid = _mswEl("div", "msw-kpi-grid");
+    [
+      { label: t("micro_swarm.finops_avg_cost_call"), val: _mswFormatCostLabel(avgCost, isSub) },
+      { label: t("micro_swarm.finops_avg_cost_vote"), val: _mswFormatCostLabel(avgCost, isSub) },
+      { label: t("micro_swarm.calls_badge", { count: formatLocalizedNumber(calls) }), val: _mswFormatCostLabel(totalUsd, isSub) },
+    ].forEach((kpi) => {
+      const card = _mswEl("div", "msw-kpi-card");
+      card.appendChild(_mswEl("div", "msw-kpi-label", kpi.label));
+      card.appendChild(_mswEl("div", "msw-kpi-value", kpi.val));
+      grid.appendChild(card);
+    });
+    panel.appendChild(grid);
+    hostEl.appendChild(panel);
+  }
+
+  function mountFinopsMicroSwarmPanel(hostEl) {
+    if (!hostEl) return;
+    renderFinopsMicroSwarmPanelDom(hostEl, state.microSwarmsData);
+    if (RUNTIME && RUNTIME.micro_swarms_api && state.microSwarmsRepo !== getActiveRepoId()) {
+      void fetchMicroSwarmsStatus(false);
+    }
+  }
+
+  function renderAuditTopologySummaryDom(hostEl, topo) {
+    if (!hostEl) return;
+    _mswClearNode(hostEl);
+    if (!_mswShouldShowTopology(topo)) {
+      hostEl.hidden = true;
+      return;
+    }
+    hostEl.hidden = false;
+    const panel = _mswEl("div", "panel msw-audit-summary");
+    const head = _mswEl("div", "msw-panel-head");
+    const left = _mswEl("div", "msw-head-group");
+    left.appendChild(_mswEl("strong", "msw-strip-title", t("topology.audit_summary_title")));
+    if (topo.preset) {
+      const pEl = _mswEl("span", "pill pill-mono ltr-iso", t("topology.preset_badge", { preset: String(topo.preset) }));
+      pEl.setAttribute("dir", "ltr");
+      left.appendChild(pEl);
+    }
+    const dCount = Number(topo.denial_count || (Array.isArray(topo.denials) ? topo.denials.length : 0));
+    left.appendChild(_mswEl("span", dCount > 0 ? "pill pill-danger" : "pill pill-ready", t("topology.denied_badge", { count: formatLocalizedNumber(dCount) })));
+    head.appendChild(left);
+    const viewBtn = _mswEl("button", "btn btn-sm", t("topology.audit_view_btn"));
+    viewBtn.type = "button";
+    viewBtn.addEventListener("click", () => _mswOpenDeniedSendsModal(topo));
+    head.appendChild(viewBtn);
+    panel.appendChild(head);
+    hostEl.appendChild(panel);
+  }
+
+  function mountAuditTopologySummary(hostEl) {
+    if (!hostEl) return;
+    renderAuditTopologySummaryDom(hostEl, state.topologyData);
+    if (RUNTIME && RUNTIME.topology_api && state.topologyRepo !== getActiveRepoId()) {
+      void fetchTopologyStatus(false);
+    }
+  }
+
+  function renderSettingsTopologyAndReplicasDom(hostEl, topo, replicasData) {
+    if (!hostEl) return;
+    _mswClearNode(hostEl);
+
+    const topoCard = _mswEl("div", "panel models-adv-section");
+    topoCard.appendChild(_mswEl("strong", "", t("topology.settings_heading")));
+    if (topo && topo.configured) {
+      const row = _mswEl("div", "msw-head-group");
+      const pr = _mswEl("span", "pill pill-mono ltr-iso", t("topology.preset_badge", { preset: String(topo.preset || "custom") }));
+      pr.setAttribute("dir", "ltr");
+      row.appendChild(pr);
+      row.appendChild(_mswEl("span", "pill", t("topology.epoch_badge", { epoch: formatLocalizedNumber(Number(topo.epoch || 0)) })));
+      topoCard.appendChild(row);
+    } else {
+      topoCard.appendChild(_mswEl("div", "models-companion-note", t("topology.settings_none")));
+    }
+    hostEl.appendChild(topoCard);
+
+    const poolCard = _mswEl("div", "panel models-adv-section");
+    poolCard.appendChild(_mswEl("strong", "", t("replica_pool.title")));
+    poolCard.appendChild(_mswEl("div", "models-companion-note", t("replica_pool.test_note")));
+    const reps = replicasData && Array.isArray(replicasData.replicas) ? replicasData.replicas : [];
+    if (!reps.length) {
+      poolCard.appendChild(_mswEl("div", "empty-state", t("replica_pool.empty")));
+    } else {
+      const list = _mswEl("div", "msw-replica-list");
+      reps.forEach((rep) => {
+        const row = _mswEl("div", "msw-replica-row");
+        const idEl = _mswEl("span", "pill pill-mono ltr-iso", String(rep.replica_id || "replica"));
+        idEl.setAttribute("dir", "ltr");
+        row.appendChild(idEl);
+        const urlEl = _mswEl("code", "msw-replica-url ltr-iso", _mswStripUrlQuery(rep.base_url || ""));
+        urlEl.setAttribute("dir", "ltr");
+        row.appendChild(urlEl);
+        const h = String(rep.health || "healthy").toLowerCase();
+        const hText = h === "circuit_open"
+          ? t("replica_pool.health_open")
+          : h === "degraded"
+          ? t("replica_pool.health_degraded")
+          : t("replica_pool.health_healthy");
+        const hCls = h === "circuit_open" ? "pill pill-danger" : h === "degraded" ? "pill pill-held" : "pill pill-ready";
+        row.appendChild(_mswEl("span", hCls, hText));
+        if (rep.pin_source === "local_lan_pin") {
+          row.appendChild(_mswEl("span", "pill", t("replica_pool.lan_pin_badge")));
+        }
+        list.appendChild(row);
+      });
+      poolCard.appendChild(list);
+    }
+    hostEl.appendChild(poolCard);
+  }
+
+  function mountSettingsTopologyAndReplicasPanel(hostEl) {
+    if (!hostEl) return;
+    renderSettingsTopologyAndReplicasDom(hostEl, state.topologyData, state.modelsReplicasData);
+    if (RUNTIME && RUNTIME.topology_api && state.topologyRepo !== getActiveRepoId()) {
+      void fetchTopologyStatus(false);
+    }
+    if (RUNTIME && RUNTIME.models_replicas_api && state.modelsReplicasRepo !== getActiveRepoId()) {
+      void fetchModelsReplicasStatus(false);
+    }
+  }
+
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       HSC_HYPERSCALE_THRESHOLD,
+      renderOverviewMicroSwarmStripDom,
+      renderBoardTopologyPanelDom,
+      renderFinopsReplicaCachePanelDom,
+      renderFinopsMicroSwarmPanelDom,
+      renderAuditTopologySummaryDom,
+      renderSettingsTopologyAndReplicasDom,
       HSC_VIRTUAL_WINDOW_SIZE,
       HSC_BOARD_RING_BUFFER_MAX,
       HSC_MACRO_MAX_NODES,

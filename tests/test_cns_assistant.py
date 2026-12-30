@@ -691,7 +691,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "How do the core MCP profile, cns-mcp, and cns_extensions SPI work?",
         writable=False,
     )
-    for tok in ("CORE_PROFILE_TOOLS", "PRIMITIVES_PROFILE_TOOLS", "20", "7", "48/48/2/7/14/20/90/92", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
+    for tok in ("CORE_PROFILE_TOOLS", "PRIMITIVES_PROFILE_TOOLS", "20", "7", "50/50/2/7/14/20/92/95", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
         assert tok.lower() in res_core_ext["reply"].lower(), f"Missing {tok!r}: {res_core_ext['reply']}"
 
     res_housekeep = cns_control.handle_chat_message(
@@ -829,7 +829,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "cloud_setup.sh",
         "cloud_worker",
         "cns_cloud_brief",
-        "48/48/2/7/14/20/90/92",
+        "50/50/2/7/14/20/92/95",
         "DOC-24",
         "CloudWorkerTokenGateMatrix.lean",
         "CloudDispatchGateMatrix.lean",
@@ -1042,7 +1042,7 @@ def test_assistant_v214_adaptive_and_handbook_56(tmp_path: Path) -> None:
 
     for prompt, expected_tokens in (
         ("How does cns replica sync with stdlib-aead work?", ("cns replica", "stdlib-aead", "PRIV-06")),
-        ("How do I run cns mcp setup with the primitives profile?", ("cns mcp setup", "primitives", "48/48/2/7/14/20/90/92")),
+        ("How do I run cns mcp setup with the primitives profile?", ("cns mcp setup", "primitives", "50/50/2/7/14/20/92/95")),
         ("How does cns epic split work across mounts?", ("cns epic split", "EpicSplitGateMatrix", "CnsEpicSplitAndSurge.tla")),
         ("How do cns pod checkpoint and cns pod recover fence pod_epoch?", ("cns pod checkpoint", "cns pod recover", "pod_epoch", "PodCheckpointFailoverGateMatrix")),
         ("How do cns cortex query, cns cortex invalidate, and STALE_CONTRACT work?", ("cns cortex query", "cns cortex invalidate", "STALE_CONTRACT", "SUSPECT_HOLD")),

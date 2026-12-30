@@ -3274,6 +3274,10 @@ def render_site_html(
         "lens_api": f"{prefix}/lens" if is_live else None,
         "adaptive_status_api": f"{prefix}/adaptive/status" if is_live else None,
         "pods_recover_api": f"{prefix}/pods/recover" if is_write else None,
+        "micro_swarms_api": f"{prefix}/micro-swarms" if is_live else None,
+        "micro_swarms_dry_run_api": f"{prefix}/micro-swarms/dry-run" if is_write else None,
+        "topology_api": f"{prefix}/topology" if is_live else None,
+        "models_replicas_api": f"{prefix}/models/replicas" if is_live else None,
         "extension_tabs": _collect_extension_tabs_for_repo(meta.get("repo_root") or None) if is_live else [],
         "i18n_api": f"{prefix}/i18n" if is_live else None,
         "registration_banner_dismissed": eff_reg_banner_dismissed,
@@ -14649,6 +14653,62 @@ def _lazy_import_framework_module(name: str) -> Any | None:
             return _cs_mod2
         except ImportError:
             return None
+    if name == "cns_micro_swarm":
+        try:
+            if __package__:
+                from . import cns_micro_swarm as _ms_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _ms_mod
+        except ImportError:
+            pass
+        try:
+            import cns_micro_swarm as _ms_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _ms_mod2
+        except ImportError:
+            return None
+    if name == "cns_topology":
+        try:
+            if __package__:
+                from . import cns_topology as _tp_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _tp_mod
+        except ImportError:
+            pass
+        try:
+            import cns_topology as _tp_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _tp_mod2
+        except ImportError:
+            return None
+    if name == "cns_replica_router":
+        try:
+            if __package__:
+                from . import cns_replica_router as _rr_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _rr_mod
+        except ImportError:
+            pass
+        try:
+            import cns_replica_router as _rr_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _rr_mod2
+        except ImportError:
+            return None
+    if name == "cns_finops":
+        try:
+            if __package__:
+                from . import cns_finops as _fo_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _fo_mod
+        except ImportError:
+            pass
+        try:
+            import cns_finops as _fo_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _fo_mod2
+        except ImportError:
+            return None
     if name == "cns_frontier":
         try:
             if __package__:
@@ -20489,6 +20549,306 @@ def create_live_server(
                     cache_control="no-store",
                 )
                 return
+            if route_path == "/api/micro-swarms":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                ms_mod = _lazy_import_framework_module("cns_micro_swarm")
+                if ms_mod is None or not hasattr(ms_mod, "describe_micro_swarm_status"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "micro_swarm_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                try:
+                    ms_limit = max(1, min(int((qs.get("limit") or ["20"])[0]), 100))
+                except ValueError:
+                    ms_limit = 20
+                ms_billing_mode = _resolve_repo_finops_billing_mode(ctx.repo_root)
+                ms_summary_path = ctx.repo_root / str(getattr(ms_mod, "RUN_SUMMARY_LOG_REL_KEY", ".cns-local/micro_swarms/runs.jsonl"))
+                try:
+                    st_ms = ms_summary_path.lstat()
+                    ms_sig: str | None = f"ms:{ms_limit}:{ms_billing_mode}:{st_ms.st_mtime_ns}:{st_ms.st_size}:{st_ms.st_ino}"
+                except OSError:
+                    ms_sig = f"ms:{ms_limit}:{ms_billing_mode}:absent"
+                def _compute_micro_swarms() -> dict[str, Any]:
+                    st = ms_mod.describe_micro_swarm_status(ctx.repo_root, viewer=req_viewer, limit=ms_limit)
+                    runs = list(st.get("recent_runs") or [])
+                    if not req_viewer.can_see("local_private"):
+                        safe_runs = []
+                        for r in runs:
+                            if not isinstance(r, dict):
+                                continue
+                            r_scope = str(r.get("scope_id") or "public").strip()
+                            if r_scope == "local_private" or not req_viewer.can_see(r_scope):
+                                continue
+                            safe_runs.append(r)
+                        runs = safe_runs
+                    totals = dict(st.get("totals") or {})
+                    return {
+                        "ok": True,
+                        "configured": bool(st.get("configured")),
+                        "locked": bool(st.get("locked")),
+                        "total_runs": int(st.get("total_runs") or 0) if req_viewer.can_see("local_private") else len(runs),
+                        "recent_runs": runs,
+                        "totals": totals,
+                        "billing_mode": ms_billing_mode,
+                        "is_subscription_mode": ms_billing_mode == "subscription",
+                        "primitives": list(getattr(ms_mod, "PRIMITIVE_NAMES", ())),
+                        "visible_scopes": sorted(req_viewer.visible),
+                        "viewer_clearance_hash": req_clearance_hash,
+                    }
+                raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
+                    "micro_swarms",
+                    f"{ms_limit}|{ms_billing_mode}",
+                    viewer_hash=req_clearance_hash,
+                    sig=ms_sig,
+                    bypass_cache=force,
+                    compute_fn=_compute_micro_swarms,
+                )
+                cache_ctrl = "no-store"
+                if _etag_matches(self.headers.get("If-None-Match"), etag, viewer_clearance_hash=req_clearance_hash):
+                    self._send_304(etag, cache_control=cache_ctrl, vary=_SCOPE_VARY_HEADERS)
+                    return
+                gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
+                    cache_control=cache_ctrl,
+                    vary=_SCOPE_VARY_HEADERS,
+                    precompressed_gzip=gz_bytes,
+                )
+                return
+
+            if route_path == "/api/topology":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                topo_mod = _lazy_import_framework_module("cns_topology")
+                if topo_mod is None or not hasattr(topo_mod, "describe_topology_status"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "topology_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                try:
+                    tp_limit = max(1, min(int((qs.get("denial_limit") or ["20"])[0]), 100))
+                except ValueError:
+                    tp_limit = 20
+                sig_parts = [f"tp:{tp_limit}"]
+                for rel_p in ("cns/topology.yaml", "cns/cns_repo_config.yaml", ".cns-board/topology_denials.jsonl"):
+                    fp = ctx.repo_root / rel_p
+                    try:
+                        st_f = fp.lstat()
+                        sig_parts.append(f"{rel_p}:{st_f.st_mtime_ns}:{st_f.st_size}:{st_f.st_ino}")
+                    except OSError:
+                        sig_parts.append(f"{rel_p}:absent")
+                tp_sig = "|".join(sig_parts)
+                can_see_private = req_viewer.can_see("local_private")
+                def _compute_topology() -> dict[str, Any]:
+                    st = topo_mod.describe_topology_status(ctx.repo_root, denial_limit=tp_limit)
+                    channels_in = st.get("channels") if isinstance(st.get("channels"), dict) else {}
+                    safe_channels: dict[str, Any] = {}
+                    for ch_name, ch_val in channels_in.items():
+                        ch_max_scope = str((ch_val or {}).get("max_scope") or "public") if isinstance(ch_val, dict) else "public"
+                        if not can_see_private and ch_max_scope == "local_private":
+                            continue
+                        safe_channels[ch_name] = ch_val
+                    denials_in = st.get("denials") if isinstance(st.get("denials"), list) else []
+                    safe_denials = []
+                    for row in denials_in:
+                        if not isinstance(row, dict):
+                            continue
+                        if not can_see_private:
+                            ch_nm = str(row.get("channel") or "")
+                            if ch_nm and ch_nm in channels_in and ch_nm not in safe_channels:
+                                continue
+                            safe_denials.append(
+                                {
+                                    "ts": row.get("ts"),
+                                    "reason": row.get("reason"),
+                                    "decision": row.get("decision"),
+                                    "action": row.get("action"),
+                                    "role": row.get("role"),
+                                    "topology_epoch": row.get("topology_epoch"),
+                                }
+                            )
+                        else:
+                            safe_denials.append(row)
+                    return {
+                        "ok": True,
+                        "configured": bool(st.get("configured")),
+                        "preset": st.get("preset"),
+                        "epoch": int(st.get("epoch") or 0),
+                        "group_size": st.get("group_size"),
+                        "expander_degree": st.get("expander_degree"),
+                        "max_rounds": st.get("max_rounds"),
+                        "source": st.get("source") if can_see_private else ("configured" if st.get("configured") else None),
+                        "roles": st.get("roles") if isinstance(st.get("roles"), dict) else {},
+                        "channels": safe_channels,
+                        "chord_edges": st.get("chord_edges") if isinstance(st.get("chord_edges"), list) else [],
+                        "denials": safe_denials,
+                        "denial_count": len(safe_denials),
+                        "visible_scopes": sorted(req_viewer.visible),
+                        "viewer_clearance_hash": req_clearance_hash,
+                    }
+                raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
+                    "topology",
+                    f"{tp_limit}",
+                    viewer_hash=req_clearance_hash,
+                    sig=tp_sig,
+                    bypass_cache=force,
+                    compute_fn=_compute_topology,
+                )
+                cache_ctrl = "no-store"
+                if _etag_matches(self.headers.get("If-None-Match"), etag, viewer_clearance_hash=req_clearance_hash):
+                    self._send_304(etag, cache_control=cache_ctrl, vary=_SCOPE_VARY_HEADERS)
+                    return
+                gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
+                    cache_control=cache_ctrl,
+                    vary=_SCOPE_VARY_HEADERS,
+                    precompressed_gzip=gz_bytes,
+                )
+                return
+
+            if route_path == "/api/models/replicas":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                rr_mod = _lazy_import_framework_module("cns_replica_router")
+                fo_mod = _lazy_import_framework_module("cns_finops")
+                if rr_mod is None or not hasattr(rr_mod, "load_replica_pool_from_local_config"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "replica_router_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                win_raw = (qs.get("window_seconds") or [""])[0].strip()
+                window_seconds: float | None = None
+                if win_raw:
+                    try:
+                        window_seconds = max(1.0, float(win_raw))
+                    except ValueError:
+                        window_seconds = None
+                rp_billing_mode = _resolve_repo_finops_billing_mode(ctx.repo_root)
+                sig_parts = [f"rp:{win_raw or 'all'}:{rp_billing_mode}"]
+                for rel_p in (".cns-local/models.json", ".cns-local/replica_telemetry.json", ".cns-local/finops_events.jsonl", ".cns-local/usage.jsonl"):
+                    fp = ctx.repo_root / rel_p
+                    try:
+                        st_f = fp.lstat()
+                        sig_parts.append(f"{rel_p}:{st_f.st_mtime_ns}:{st_f.st_size}:{st_f.st_ino}")
+                    except OSError:
+                        sig_parts.append(f"{rel_p}:absent")
+                rp_sig = "|".join(sig_parts)
+                can_see_private = req_viewer.can_see("local_private")
+                def _compute_replicas() -> dict[str, Any]:
+                    router = rr_mod.load_replica_pool_from_local_config(ctx.repo_root)
+                    snap_pool = router.status_snapshot()
+                    raw_replicas = list(snap_pool.get("replicas") or [])
+                    safe_replicas: list[dict[str, Any]] = []
+                    for rep in raw_replicas:
+                        if not isinstance(rep, dict):
+                            continue
+                        clean_url = cns_secret_patterns.redact_url_query_string(str(rep.get("base_url") or ""))
+                        pin_src = str(rep.get("pin_source") or "")
+                        entry = {
+                            "replica_id": str(rep.get("replica_id") or ""),
+                            "provider": str(rep.get("provider") or ""),
+                            "model": str(rep.get("model") or ""),
+                            "base_url": clean_url if (can_see_private or pin_src != "local_lan_pin") else "[private-lan-redacted]",
+                            "max_slots": int(rep.get("max_slots") or 0),
+                            "cost_tier": str(rep.get("cost_tier") or "zero"),
+                            "enabled": bool(rep.get("enabled", True)),
+                            "health": str(rep.get("health") or "unknown"),
+                            "circuit_closed": bool(rep.get("circuit_closed", True)),
+                            "active_slots": int(rep.get("active_slots") or 0),
+                            "sticky_hits": int(rep.get("sticky_hits") or 0),
+                            "failover_hits": int(rep.get("failover_hits") or 0),
+                            "total_routed": int(rep.get("total_routed") or 0),
+                            "total_failures": int(rep.get("total_failures") or 0),
+                            "allow_insecure_lan_http": bool(rep.get("allow_insecure_lan_http", False)),
+                            "pin_source": pin_src if can_see_private else ("configured" if pin_src else ""),
+                        }
+                        safe_replicas.append(entry)
+                    telemetry: dict[str, Any] = {
+                        "total_calls": 0,
+                        "total_prompt_tokens": 0,
+                        "total_cached_tokens": 0,
+                        "prefix_cache_hit_pct": None,
+                        "affinity_hits": 0,
+                        "affinity_stickiness_pct": None,
+                        "estimated_prompt_tokens_saved": 0,
+                        "failover_count": 0,
+                        "total_cost_usd": 0.0,
+                        "by_replica": {},
+                    }
+                    if fo_mod is not None and hasattr(fo_mod, "summarize_replica_cache_telemetry"):
+                        telemetry = fo_mod.summarize_replica_cache_telemetry(
+                            ctx.repo_root,
+                            window_seconds=window_seconds,
+                        )
+                    return {
+                        "ok": True,
+                        "replica_count": int(snap_pool.get("replica_count") or len(safe_replicas)),
+                        "max_replicas": int(snap_pool.get("max_replicas") or 64),
+                        "allow_private_lan_replicas": bool(snap_pool.get("allow_private_lan_replicas", False)) if can_see_private else False,
+                        "allowed_lan_cidrs": list(snap_pool.get("allowed_lan_cidrs") or []) if can_see_private else [],
+                        "replicas": safe_replicas,
+                        "telemetry": telemetry,
+                        "billing_mode": rp_billing_mode,
+                        "is_subscription_mode": rp_billing_mode == "subscription",
+                        "visible_scopes": sorted(req_viewer.visible),
+                        "viewer_clearance_hash": req_clearance_hash,
+                    }
+                raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
+                    "models_replicas",
+                    f"{win_raw or 'all'}|{rp_billing_mode}",
+                    viewer_hash=req_clearance_hash,
+                    sig=rp_sig,
+                    bypass_cache=force,
+                    compute_fn=_compute_replicas,
+                )
+                cache_ctrl = "no-store"
+                if _etag_matches(self.headers.get("If-None-Match"), etag, viewer_clearance_hash=req_clearance_hash):
+                    self._send_304(etag, cache_control=cache_ctrl, vary=_SCOPE_VARY_HEADERS)
+                    return
+                gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
+                    cache_control=cache_ctrl,
+                    vary=_SCOPE_VARY_HEADERS,
+                    precompressed_gzip=gz_bytes,
+                )
+                return
+
             if route_path == "/api/frontier":
                 resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
                 if resolved is None:
@@ -23446,6 +23806,115 @@ def create_live_server(
                         safe_res["error"], ctx.repo_root, exclude_private=True
                     )
                 self._send_json(200, safe_res)
+                return
+
+            if route_path == "/api/micro-swarms/dry-run":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "estimate micro-swarm burst cost")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                resolved = self._resolve_request_viewer_or_400(ctx, qs)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                body = self._read_json_body()
+                if body is None:
+                    return
+                ms_mod = _lazy_import_framework_module("cns_micro_swarm")
+                if ms_mod is None or not hasattr(ms_mod, "estimate_micro_swarm_cost"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "micro_swarm_unavailable"},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                primitive = str(body.get("primitive") or "triage").strip().lower()
+                valid_prims = tuple(getattr(ms_mod, "PRIMITIVE_NAMES", ("triage",)))
+                if primitive not in valid_prims:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_primitive", "valid_primitives": list(valid_prims)},
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                raw_items = body.get("items")
+                if raw_items is None:
+                    try:
+                        count = max(1, min(int(body.get("item_count") or 10), 1000))
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"ok": False, "error": "invalid_item_count"}, cache_control="no-store")
+                        return
+                    prompt_sample = str(body.get("prompt_sample") or "sample item")[:512]
+                    items_payload: list[dict[str, Any]] = [
+                        {"id": f"item-{i + 1}", "prompt": prompt_sample} for i in range(count)
+                    ]
+                elif isinstance(raw_items, list):
+                    if len(raw_items) == 0 or len(raw_items) > 1000:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "invalid_items_length", "min": 1, "max": 1000},
+                            cache_control="no-store",
+                        )
+                        return
+                    items_payload = []
+                    for idx, raw_it in enumerate(raw_items):
+                        if isinstance(raw_it, str):
+                            items_payload.append({"id": f"item-{idx + 1}", "prompt": raw_it[:4096]})
+                        elif isinstance(raw_it, dict):
+                            items_payload.append(
+                                {
+                                    "id": str(raw_it.get("id") or f"item-{idx + 1}")[:64],
+                                    "prompt": str(raw_it.get("prompt") or "")[:4096],
+                                }
+                            )
+                        else:
+                            self._send_json(400, {"ok": False, "error": "invalid_item_entry"}, cache_control="no-store")
+                            return
+                else:
+                    self._send_json(400, {"ok": False, "error": "items_must_be_list"}, cache_control="no-store")
+                    return
+                sys_prefix = str(body.get("system_prefix") or "")[:4096]
+                is_paid = bool(body.get("is_paid", False))
+                caps_raw = body.get("caps") if isinstance(body.get("caps"), dict) else None
+                in_rate = body.get("cost_per_1k_input_usd")
+                out_rate = body.get("cost_per_1k_output_usd")
+                try:
+                    in_rate_f = float(in_rate) if in_rate is not None else None
+                    out_rate_f = float(out_rate) if out_rate is not None else None
+                except (TypeError, ValueError):
+                    self._send_json(400, {"ok": False, "error": "invalid_rate"}, cache_control="no-store")
+                    return
+                if (in_rate_f is not None and in_rate_f < 0) or (out_rate_f is not None and out_rate_f < 0):
+                    self._send_json(400, {"ok": False, "error": "negative_rate_forbidden"}, cache_control="no-store")
+                    return
+                est = ms_mod.estimate_micro_swarm_cost(
+                    primitive,
+                    items_payload,
+                    system_prefix=sys_prefix,
+                    caps=caps_raw,
+                    is_paid=is_paid,
+                    cost_per_1k_input_usd=in_rate_f,
+                    cost_per_1k_output_usd=out_rate_f,
+                )
+                billing_mode = _resolve_repo_finops_billing_mode(ctx.repo_root)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "dry_run": True,
+                        "network_calls": 0,
+                        "billing_mode": billing_mode,
+                        "is_subscription_mode": billing_mode == "subscription",
+                        "estimate": est,
+                        "viewer_clearance_hash": str(req_viewer.viewer_clearance_hash),
+                    },
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
                 return
 
             if route_path == "/api/board/post":
