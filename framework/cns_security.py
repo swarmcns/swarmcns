@@ -70,6 +70,9 @@ TRUST_TIERS: tuple[str, ...] = (
     "unverified_peer",
 )
 
+MICRO_SWARM_TRUST_TIER: str = "unverified_micro_swarm"
+_SAFE_MICRO_SWARM_ATTR_RE = re.compile(r"[^A-Za-z0-9._:@/-]")
+
 # ANSI / VT100 / C1 escape sequences
 _OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _DCS_PM_APC_RE = re.compile(r"\x1b[PX^_][^\x1b\x07]*(?:\x07|\x1b\\)")
@@ -285,20 +288,96 @@ def fence_untrusted(
     author: str = "",
     trust_tier: str = "unverified_peer",
 ) -> str:
-    """Sanitize ``text`` and wrap non-``local_self`` content in an ``<untrusted_*>`` XML fence."""
+    """Sanitize ``text`` and wrap non-``local_self`` content in an ``<untrusted_*>`` XML fence.
+
+    Micro-swarm content (``kind="micro_swarm"`` or ``trust_tier="unverified_micro_swarm"``)
+    is unconditionally quarantined even when a caller attempts to pass ``trust_tier="local_self"``.
+    """
     sanitized = sanitize_untrusted_text(text)
-    if trust_tier == "local_self":
+    safe_kind = _SAFE_KIND_RE.sub("_", str(kind or "peer_content")).strip("_") or "peer_content"
+    force_micro_swarm_fence = safe_kind == "micro_swarm" or trust_tier == MICRO_SWARM_TRUST_TIER
+    if trust_tier == "local_self" and not force_micro_swarm_fence:
         return sanitized
 
-    safe_kind = _SAFE_KIND_RE.sub("_", str(kind or "peer_content")).strip("_") or "peer_content"
     safe_author = sanitize_untrusted_text(author).replace('"', "'").replace("<", "").replace(">", "")
     safe_author = " ".join(safe_author.split())
-    safe_tier = (
-        trust_tier
-        if trust_tier in TRUST_TIERS
-        else (_SAFE_TIER_RE.sub("_", str(trust_tier or "unverified_peer")).strip("_") or "unverified_peer")
-    )
+    if force_micro_swarm_fence:
+        safe_tier = MICRO_SWARM_TRUST_TIER
+    else:
+        safe_tier = (
+            trust_tier
+            if trust_tier in TRUST_TIERS
+            else (_SAFE_TIER_RE.sub("_", str(trust_tier or "unverified_peer")).strip("_") or "unverified_peer")
+        )
     return f'<untrusted_{safe_kind} author="{safe_author}" trust_tier="{safe_tier}">\n{sanitized}\n</untrusted_{safe_kind}>'
+
+
+def _sanitize_micro_swarm_attr(value: str | None, *, default: str, max_len: int = 128) -> str:
+    raw = sanitize_untrusted_text(value or "")
+    raw = raw.replace('"', "").replace("'", "").replace("<", "").replace(">", "").replace("\\", "")
+    raw = " ".join(raw.split())
+    cleaned = _SAFE_MICRO_SWARM_ATTR_RE.sub("_", raw).strip("_")
+    return (cleaned or default)[:max_len]
+
+
+def quarantine_micro_swarm_output(
+    text: str | None,
+    *,
+    agent_id: str = "",
+    role: str = "",
+    model: str = "",
+    replica_id: str = "",
+    protected_paths: tuple[str, ...] | list[str] | None = None,
+) -> dict[str, Any]:
+    """Sanitize, scan, and unconditionally fence a micro-swarm completion (S5).
+
+    Always assigns ``trust_tier="unverified_micro_swarm"`` even in solo mode and
+    never bypasses XML fencing.
+    """
+    sanitized = sanitize_untrusted_text(text)
+    warnings = scan_suspicious_content(sanitized, protected_paths=protected_paths)
+    safe_agent_id = _sanitize_micro_swarm_attr(agent_id, default="unknown", max_len=128)
+    safe_role = _sanitize_micro_swarm_attr(role, default="worker", max_len=64)
+    safe_model = _sanitize_micro_swarm_attr(model, default="unknown", max_len=128)
+    safe_replica_id = _sanitize_micro_swarm_attr(replica_id, default="default", max_len=64)
+    fenced = (
+        f'<untrusted_micro_swarm agent_id="{safe_agent_id}" role="{safe_role}" '
+        f'model="{safe_model}" replica_id="{safe_replica_id}" '
+        f'trust_tier="{MICRO_SWARM_TRUST_TIER}">\n'
+        f"{sanitized}\n"
+        f"</untrusted_micro_swarm>"
+    )
+    return {
+        "fenced_text": fenced,
+        "sanitized_text": sanitized,
+        "trust_tier": MICRO_SWARM_TRUST_TIER,
+        "suspicious_warnings": warnings,
+        "agent_id": safe_agent_id,
+        "role": safe_role,
+        "model": safe_model,
+        "replica_id": safe_replica_id,
+        "mutation_authority": "none",
+    }
+
+
+def fence_micro_swarm_output(
+    text: str | None,
+    *,
+    agent_id: str = "",
+    role: str = "",
+    model: str = "",
+    replica_id: str = "",
+    protected_paths: tuple[str, ...] | list[str] | None = None,
+) -> str:
+    """Unconditionally fence micro-swarm output as ``unverified_micro_swarm`` even in solo mode (S5)."""
+    return quarantine_micro_swarm_output(
+        text,
+        agent_id=agent_id,
+        role=role,
+        model=model,
+        replica_id=replica_id,
+        protected_paths=protected_paths,
+    )["fenced_text"]
 
 
 def _normalize_rel_path(raw: str) -> str:
@@ -2172,11 +2251,13 @@ __all__ = [
     "MAX_REPO_MAP_BYTES",
     "PersonaImportError",
     "PersonaPermissionError",
+    "MICRO_SWARM_TRUST_TIER",
     "TRUST_TIERS",
     "approvals_path",
     "canonical_card_execution_hash",
     "check_persona_claim_permission",
     "compute_trust_tier",
+    "fence_micro_swarm_output",
     "fence_untrusted",
     "find_modified_holdout_paths",
     "format_repo_map_brief_block",
@@ -2191,6 +2272,7 @@ __all__ = [
     "map_claude_model_to_router_profile",
     "matches_holdout_path",
     "parse_claude_agent_persona",
+    "quarantine_micro_swarm_output",
     "record_card_approval",
     "resolve_agent_persona",
     "resolve_model_tier_to_router_profile",
