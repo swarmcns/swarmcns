@@ -23,6 +23,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -980,6 +981,36 @@ def sweep_completed_auto_sentinels(
     done_ids |= _collect_completed_epic_ids(root, include_private=include_private)
 
     sentinels = list_sentinels(root, viewer=viewer)
+    all_deferred_ids: set[str] = set()
+    try:
+        roots_scan: list[Path] = []
+        specs_root = root / "specs"
+        if specs_root.is_dir() and not specs_root.is_symlink():
+            roots_scan.append(specs_root)
+        for child in root.iterdir():
+            if child.name.startswith("EPIC_") and child.is_dir() and not child.is_symlink():
+                roots_scan.append(child)
+        seen_d: set[Path] = set()
+        for base in roots_scan:
+            for dirpath, dirnames, _ in os.walk(base, followlinks=False):
+                cur = Path(dirpath)
+                if cur.is_symlink():
+                    dirnames[:] = []
+                    continue
+                dirnames[:] = [d for d in dirnames if d not in ("_cns", "_eos", ".git", ".venv", "node_modules")]
+                if not ((cur / "_cns").is_dir() or (cur / "_eos").is_dir()):
+                    continue
+                res_cur = cur.resolve()
+                if res_cur in seen_d:
+                    continue
+                seen_d.add(res_cur)
+                if _is_epic_all_deferred(root, res_cur):
+                    ep_id_d, *_ = _scan_epic_card_progress(root, res_cur)
+                    all_deferred_ids.add(ep_id_d.upper())
+                    all_deferred_ids.add(res_cur.name.upper())
+    except OSError:
+        pass
+    reconcile_ids = done_ids | all_deferred_ids
     if callable(sentinel_filter):
         sentinels = list(sentinel_filter(sentinels))
     elif not include_private:
@@ -1026,15 +1057,19 @@ def sweep_completed_auto_sentinels(
         slug = str(rec.get("slug") or "").strip()
         raw_eps = [str(raw_ep).strip().upper() for raw_ep in (rec.get("completed_epics") or []) if str(raw_ep).strip()]
         if raw_eps:
-            if not all(ep_id in done_ids for ep_id in raw_eps):
+            if not all(ep_id in reconcile_ids for ep_id in raw_eps):
                 kept += 1
                 continue
             matched = sorted(set(raw_eps))
         else:
-            if not slug or slug.upper() not in done_ids:
+            if not slug or slug.upper() not in reconcile_ids:
                 kept += 1
                 continue
             matched = [slug.upper()]
+        is_deferred_only = all(m in all_deferred_ids and m not in done_ids for m in matched)
+        if is_deferred_only and str(rec.get("status") or "").strip().upper() != "PENDING":
+            kept += 1
+            continue
         rec_scope = rec.get("scope_id")
         if not dry_run:
             try:
@@ -1171,6 +1206,60 @@ def _scan_epic_card_progress(repo_root: Path, epic_path: Path) -> tuple[str, int
                 blocked_count += 1
 
     return epic_id, done_count, total_count, in_progress_count, blocked_count
+
+
+def _is_epic_all_deferred(repo_root: Path, epic_path: Path) -> bool:
+    """True when an epic has >=1 non-dropped delivery card and ALL non-done cards are deferred/on_hold (or EPIC.md is deferred)."""
+    if cns_config is not None:
+        cns_dir = cns_config.resolve_epic_meta_dir(epic_path)
+    else:
+        cns_dir = epic_path / "_cns" if (epic_path / "_cns").is_dir() else epic_path / "_eos"
+    emeta = _read_yaml_frontmatter_file(cns_dir / "EPIC.md")
+    ep_st = str(emeta.get("status") or "").strip().lower()
+    if ep_st == "deferred":
+        return True
+    work_dir = cns_dir / "work"
+    if not work_dir.is_dir() or work_dir.is_symlink():
+        return False
+    ledger_stages = {"PAP", "CRM", "IDE", "WCH", "NOT", "D"}
+    if cns_config is not None:
+        ledger_stages = {str(s).upper() for s in getattr(cns_config, "CORE_LEDGER_STAGES", ledger_stages)}
+    saw_active_or_deferred = False
+    saw_open_non_deferred = False
+    for md_file in sorted(work_dir.glob("*.md")):
+        if md_file.is_symlink():
+            continue
+        meta = _read_yaml_frontmatter_file(md_file)
+        if not meta or meta.get("archived") is True or meta.get("trashed") is True:
+            continue
+        cid = str(meta.get("id") or md_file.stem).strip()
+        stage = str(meta.get("stage") or (cid.split("-", 1)[0] if "-" in cid else "")).strip().upper()
+        if stage in ledger_stages:
+            continue
+        st = str(meta.get("status") or "todo").strip().lower()
+        if st in ("dropped", "moved", "done"):
+            continue
+        if st in ("deferred", "on_hold", "paused", "icebox"):
+            saw_active_or_deferred = True
+        else:
+            saw_open_non_deferred = True
+            break
+    return saw_active_or_deferred and not saw_open_non_deferred
+
+
+def _is_epic_terminal_status(repo_root: Path, epic_path: Path) -> bool:
+    if cns_config is not None:
+        cns_dir = cns_config.resolve_epic_meta_dir(epic_path)
+    else:
+        cns_dir = epic_path / "_cns" if (epic_path / "_cns").is_dir() else epic_path / "_eos"
+    emeta = _read_yaml_frontmatter_file(cns_dir / "EPIC.md")
+    if str(emeta.get("status") or "").strip().lower() in _TERMINAL_EPIC_STATUSES:
+        return True
+    try:
+        rel_parts = {p.lower() for p in epic_path.resolve().relative_to(repo_root.resolve()).parts[:-1]}
+    except ValueError:
+        rel_parts = set()
+    return bool(rel_parts & {"complete", "archive", "archives"})
 
 
 def _standing_stream_ids() -> frozenset[str]:
@@ -1447,6 +1536,39 @@ def sync_epic_auto_sentinel(
 
     if existing is None and total_count == 0:
         return {"ok": True, "skipped": True, "reason": "no_delivery_cards", "slug": clean_slug, "epic_id": epic_id}
+
+    is_terminal_ep = _is_epic_terminal_status(resolved_root, resolved_epic)
+    is_deferred_ep = _is_epic_all_deferred(resolved_root, resolved_epic)
+    if is_terminal_ep or is_deferred_ep:
+        existing_origin_low = str((existing or {}).get("origin") or "").strip().lower()
+        reason_tag = "epic_completed" if is_terminal_ep else "epic_all_deferred"
+        if existing is not None and existing_origin_low == ORIGIN_AUTO:
+            if is_terminal_ep or existing_status == "PENDING":
+                try:
+                    clear_sentinel(
+                        resolved_root,
+                        clean_slug,
+                        scope_id=eff_scope if eff_scope != "public" else None,
+                        viewer=viewer,
+                    )
+                    return {
+                        "ok": True,
+                        "skipped": True,
+                        "cleared_stale": True,
+                        "reason": reason_tag,
+                        "slug": clean_slug,
+                        "epic_id": epic_id,
+                    }
+                except SentinelError:
+                    pass
+        if existing is None or (existing_origin_low == ORIGIN_AUTO and existing_status == "PENDING"):
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": reason_tag,
+                "slug": clean_slug,
+                "epic_id": epic_id,
+            }
 
     target_origin = _resolve_auto_origin(
         existing,

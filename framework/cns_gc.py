@@ -1137,7 +1137,6 @@ def run_shipped_gc(
         store=eff_store,
         viewer=eff_viewer,
     )
-    del epics_list_post
     for item in post_card_scan["items"]:
         if item["kind"] != "completed_epic_active":
             continue
@@ -1216,6 +1215,85 @@ def run_shipped_gc(
         except Exception:  # noqa: BLE001
             swept_priority_overflow = []
 
+    completed_ids_all: set[str] = set(touched_epics.keys())
+    for ep_row in epics_list_post:
+        if _is_epic_completed(ep_row):
+            completed_ids_all.add(str(ep_row["id"]))
+            completed_ids_all.add(Path(ep_row["dir"]).name)
+
+    # 6. Flush acked/resolved and completed-epic OWNER_INBOX entries into archive (zero deletions)
+    flushed_owner_inbox: list[dict[str, Any]] = []
+    if not is_non_posix:
+        try:
+            try:
+                import cns_attention as _cns_att  # type: ignore[import-not-found]
+            except ImportError:  # pragma: no cover
+                from . import cns_attention as _cns_att  # type: ignore[no-redef]
+            inb_res = _cns_att.flush_completed_owner_inbox(
+                root,
+                dry_run=False,
+                completed_epic_ids=completed_ids_all,
+                include_private=include_private,
+                epic_mod=em,
+            )
+            flushed_owner_inbox = list(inb_res.get("flushed") or [])
+        except Exception:  # noqa: BLE001
+            flushed_owner_inbox = []
+
+    # 7. Clear stale completed-epic presence bindings (no active card held)
+    cleared_presence: list[dict[str, Any]] = []
+    if not is_non_posix:
+        try:
+            try:
+                import cns_board as _cns_bd2  # type: ignore[import-not-found]
+            except ImportError:  # pragma: no cover
+                from . import cns_board as _cns_bd2  # type: ignore[no-redef]
+            if hasattr(_cns_bd2, "clear_completed_epic_presence_bindings"):
+                pr_res = _cns_bd2.clear_completed_epic_presence_bindings(
+                    root,
+                    completed_epic_ids=completed_ids_all,
+                    dry_run=False,
+                )
+                cleared_presence = list(pr_res.get("cleared") or [])
+        except Exception:  # noqa: BLE001
+            cleared_presence = []
+
+    # 8. Report/close superseded shipped-release follow-ons (zero deletions)
+    superseded_followons: list[dict[str, Any]] = []
+    if not is_non_posix:
+        try:
+            try:
+                import cns_followon as _cns_fo  # type: ignore[import-not-found]
+            except ImportError:  # pragma: no cover
+                from . import cns_followon as _cns_fo  # type: ignore[no-redef]
+            git_tags = _list_git_tags(root, store=eff_store)
+            if callable(getattr(_cns_fo, "list_followons", None)) and callable(getattr(_cns_fo, "resolve_followon", None)):
+                fo_rows = _cns_fo.list_followons(root, status="open") or []
+                for fo in fo_rows:
+                    if not isinstance(fo, dict):
+                        continue
+                    fid = str(fo.get("id") or "").strip()
+                    f_epic = str(fo.get("epic") or fo.get("source_epic") or "").strip()
+                    f_text = " ".join(str(fo.get(k) or "") for k in ("title", "summary", "target_version"))
+                    matched_ver = _extract_highest_semver([f_text])
+                    matched_tag = _tag_matches_git_tags(matched_ver[0], git_tags) if matched_ver else None
+                    if fid and (matched_tag or (f_epic and f_epic.upper() in {x.upper() for x in completed_ids_all} and "release" in f_text.lower())):
+                        reason_fo = f"superseded by shipped {matched_tag}" if matched_tag else f"superseded by completed {f_epic}"
+                        try:
+                            _cns_fo.resolve_followon(root, fid, status="superseded", note=reason_fo, actor="cns-gc")
+                        except Exception:  # noqa: BLE001
+                            pass
+                        superseded_followons.append(
+                            {
+                                "id": fid,
+                                "epic": f_epic or None,
+                                "matched_tag": matched_tag,
+                                "reason": reason_fo,
+                            }
+                        )
+        except Exception:  # noqa: BLE001
+            superseded_followons = []
+
     final_scan = scan_shipped_drift(
         root,
         include_private=include_private,
@@ -1232,6 +1310,9 @@ def run_shipped_gc(
         "checkpointed_epics": checkpointed_epics,
         "swept_sentinels": swept_sentinels,
         "swept_priority_overflow": swept_priority_overflow,
+        "flushed_owner_inbox": flushed_owner_inbox,
+        "cleared_presence_bindings": cleared_presence,
+        "superseded_followons": superseded_followons,
         "deleted_files": [],
     }
 
@@ -1263,6 +1344,12 @@ def format_gc_report(report: dict[str, Any]) -> str:
             f"Swept {len(report['swept_sentinels'])} completed auto-sentinel(s): "
             + ", ".join(str(s.get("slug") or "?") for s in report["swept_sentinels"])
         )
+    if report.get("flushed_owner_inbox"):
+        lines.append(f"Archived {len(report['flushed_owner_inbox'])} acked/completed OWNER_INBOX entry(ies).")
+    if report.get("cleared_presence_bindings"):
+        lines.append(f"Cleared {len(report['cleared_presence_bindings'])} stale completed-epic presence binding(s).")
+    if report.get("superseded_followons"):
+        lines.append(f"Reconciled {len(report['superseded_followons'])} superseded shipped-release follow-on(s).")
 
     remaining = report.get("items") or []
     if not remaining:

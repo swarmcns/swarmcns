@@ -35,6 +35,10 @@ import cns_board
 import cns_chat_store
 import cns_llm_router
 try:
+    import cns_nav_registry
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_nav_registry
+try:
     import cns_config
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_config
@@ -3876,6 +3880,174 @@ def _handle_slash_command(
     return None
 
 
+def _detect_nav_intent_reply(
+    msg: str,
+    low: str,
+    *,
+    writable: bool,
+    active_tab: str = "",
+    active_subtab: str = "",
+    active_section: str = "",
+) -> dict[str, Any] | None:
+    """Resolve explicit navigation or settings-change intents using ``cns_nav_registry``."""
+    # 1. Config/setting proposal intents (emit typed config_proposal with before/after diff)
+    m_theme = re.search(r"\b(?:switch|change|set)\s+(?:the\s+)?(?:color\s+)?theme\s+(?:to\s+)?(dark|light|system)\b", low)
+    if m_theme:
+        val = m_theme.group(1)
+        tok = cns_nav_registry.encode_nav_token("settings", "general", "language", "theme")
+        return {
+            "provider": "local",
+            "reply": f"Ready to switch the Dashboard theme to **{val}** (safe UI preference — Undo available). {tok}",
+            "proposals": [
+                {
+                    "action": "config_proposal",
+                    "action_id": "ui.theme",
+                    "tier": "safe_ui_pref",
+                    "label": f"Set Theme to {val.title()}",
+                    "summary": f"Update Dashboard color theme to `{val}`.",
+                    "before": None,
+                    "after": val,
+                    "value": val,
+                    "requires_confirm": False,
+                    "nav_target": "settings:general:language:theme",
+                    "payload": {"action_id": "ui.theme", "value": val, "confirmed": True},
+                }
+            ],
+            "writable": writable,
+        }
+
+    m_fab = re.search(r"\b(hide|show|enable|disable)\s+(?:the\s+)?(?:floating\s+)?chat\s+(?:fab|button)\b", low)
+    if m_fab:
+        show_val = m_fab.group(1) in ("show", "enable")
+        tok = cns_nav_registry.encode_nav_token("settings", "general", "chat_fab", "chat button")
+        return {
+            "provider": "local",
+            "reply": f"Ready to **{'show' if show_val else 'hide'}** the floating Chat button (safe UI preference). {tok}",
+            "proposals": [
+                {
+                    "action": "config_proposal",
+                    "action_id": "ui.chat_fab_visible",
+                    "tier": "safe_ui_pref",
+                    "label": "Show Chat Button" if show_val else "Hide Chat Button",
+                    "summary": f"Set floating Chat button visibility to `{show_val}`.",
+                    "before": not show_val,
+                    "after": show_val,
+                    "value": show_val,
+                    "requires_confirm": False,
+                    "nav_target": "settings:general:chat_fab:",
+                    "payload": {"action_id": "ui.chat_fab_visible", "value": show_val, "confirmed": True},
+                }
+            ],
+            "writable": writable,
+        }
+
+    m_pre = re.search(r"\b(?:set|switch|change)\s+(?:the\s+)?preflight(?:\s+mode)?\s+(?:to\s+)?(off|light|deep)\b", low)
+    if m_pre:
+        val = m_pre.group(1)
+        tok = cns_nav_registry.encode_nav_token("settings", "general", "preflight", "preflight")
+        return {
+            "provider": "local",
+            "reply": (
+                f"Prepared a **Preflight Mode** change to **`{val}`**. "
+                f"Because this updates repository configuration, confirm before applying. {tok}"
+            ),
+            "proposals": [
+                {
+                    "action": "config_proposal",
+                    "action_id": "config.preflight_mode",
+                    "tier": "confirm_repo_config",
+                    "label": f"Set Preflight Mode to {val}",
+                    "summary": f"Change repository preflight coherence mode to `{val}`.",
+                    "before": "current",
+                    "after": val,
+                    "value": val,
+                    "requires_confirm": True,
+                    "nav_target": "settings:general:preflight:",
+                    "payload": {"action_id": "config.preflight_mode", "value": val, "confirmed": False},
+                }
+            ],
+            "writable": writable,
+        }
+
+    m_bill = re.search(r"\b(?:set|switch|change)\s+(?:the\s+)?(?:finops\s+)?billing(?:\s+mode)?\s+(?:to\s+)?(api|subscription)\b", low)
+    if m_bill:
+        val = m_bill.group(1)
+        tok = cns_nav_registry.encode_nav_token("settings", "general", "finops_auto_ingest", "billing")
+        return {
+            "provider": "local",
+            "reply": f"Prepared a **FinOps Billing Mode** change to **`{val}`**. Review the diff and click **Apply** to confirm. {tok}",
+            "proposals": [
+                {
+                    "action": "config_proposal",
+                    "action_id": "config.finops_billing_mode",
+                    "tier": "confirm_repo_config",
+                    "label": f"Set Billing Mode to {val}",
+                    "summary": f"Change FinOps billing mode to `{val}`.",
+                    "before": "current",
+                    "after": val,
+                    "value": val,
+                    "requires_confirm": True,
+                    "nav_target": "settings:general:finops_auto_ingest:",
+                    "payload": {"action_id": "config.finops_billing_mode", "value": val, "confirmed": False},
+                }
+            ],
+            "writable": writable,
+        }
+
+    # 2. Explicit navigation intents ("take me to ...", "open ...", "go to ...", "where is ...")
+    m_nav = re.search(
+        r"\b(?:take me to|go to|open|jump to|navigate to|where is|where are|show me)\s+(?:the\s+)?(.+?)[?.!]*$",
+        low,
+    )
+    if m_nav:
+        dest = m_nav.group(1).strip()
+        # Avoid swallowing card/action commands
+        if re.search(r"\b(?:s\d+-\d+|bug-\d+|inb-\d+)\b", dest):
+            return None
+        # Check Settings sections first
+        for sec in cns_nav_registry.SETTINGS_SECTIONS:
+            kws = [sec["section"].replace("_", " "), sec["default_label"].lower(), *sec.get("keywords", ())]
+            if any(k and k in dest for k in kws) and (
+                "setting" in dest or "config" in dest or "privacy" in dest or "stream" in dest
+                or "model" in dest or "preflight" in dest or "billing" in dest or "finops" in dest
+                or "pod" in dest or "gc" in dest or "upstream" in dest or "cloud" in dest
+                or "language" in dest or "locale" in dest or "intake" in dest or "a2a" in dest
+                or "alert" in dest or "update" in dest or "adaptive" in dest
+            ):
+                tok = cns_nav_registry.encode_nav_token("settings", sec["subtab"], sec["section"], "")
+                return {
+                    "provider": "local",
+                    "reply": f"Opening **Settings → {sec['subtab'].title()} → {sec['default_label']}**. {tok}",
+                    "proposals": [],
+                    "auto_nav": True,
+                    "writable": writable,
+                }
+        # Check top-level tabs / aliases
+        for tab in cns_nav_registry.CANONICAL_TOP_TABS:
+            names = [tab["id"].lower(), tab["default_label"].lower(), *tab.get("aliases", ())]
+            if any(n and re.search(rf"\b{re.escape(n)}\b", dest) for n in names):
+                subtab = ""
+                if tab["id"] == "board" and "direct" in dest:
+                    subtab = "direct"
+                elif tab["id"] == "board" and "decision" in dest:
+                    subtab = "decisions"
+                elif tab["id"] == "audit" and "approval" in dest:
+                    subtab = "approvals"
+                elif tab["id"] == "settings":
+                    subtab = "general"
+                tok = cns_nav_registry.encode_nav_token(tab["id"], subtab, "", "")
+                where_lbl = f"{tab['default_label']}" + (f" → {subtab.title()}" if subtab else "")
+                cur_note = f" (currently on `{active_tab}`)" if active_tab and active_tab != tab["id"] else ""
+                return {
+                    "provider": "local",
+                    "reply": f"Opening **{where_lbl}**{cur_note}. {tok}",
+                    "proposals": [],
+                    "auto_nav": True,
+                    "writable": writable,
+                }
+    return None
+
+
 def _local_grounded_chat(
     snapshot: dict[str, Any],
     message: str,
@@ -3884,6 +4056,9 @@ def _local_grounded_chat(
     board_hits: list[dict[str, Any]] | None = None,
     repo_root: Path | str | None = None,
     exclude_private: bool | None = None,
+    active_tab: str = "",
+    active_subtab: str = "",
+    active_section: str = "",
 ) -> dict[str, Any]:
     """Deterministic $0 grounded EOS assistant that answers questions and drafts safe action proposals."""
     msg = message.strip()
@@ -4113,6 +4288,19 @@ def _local_grounded_chat(
             "writable": writable,
         }
 
+    # --- -0.5. Navigation deep-links & typed Settings Config Proposals ---
+    if not is_guarded and not mentioned_card:
+        nav_res = _detect_nav_intent_reply(
+            msg,
+            low,
+            writable=writable,
+            active_tab=active_tab,
+            active_subtab=active_subtab,
+            active_section=active_section,
+        )
+        if nav_res is not None:
+            return nav_res
+
     # --- 0. Action Intent: Pause / Resume Metaswarm (guarded against questions/negations) ---
     if not is_guarded and not mentioned_card and re.search(r"\b(pause|interrupt|stop|halt)\b.*\b(swarm|swarms|metaswarm|agents|board|everybody|everyone|all)\b", action_low):
         reason_m = re.search(r"(?:[:\-–]|because|message)\s*(.+)$", action_msg, re.IGNORECASE)
@@ -4120,9 +4308,9 @@ def _local_grounded_chat(
         proposals.append({
             "action": "pause_board",
             "label": "Pause All Swarms",
-            "summary": f"Activate emergency Metaswarm pause in `.eos-board/control.json`, block new claims/reservations, and broadcast to `@all`: \"{reason}\"",
+            "summary": f"Activate emergency Metaswarm pause in `.cns-board/control.json`, block new claims/reservations, and broadcast to `@all`: \"{reason}\"",
             "payload": {"message": reason, "by": "owner"},
-            "cli_preview": f"eos/epic.py board pause --message \"{reason}\"",
+            "cli_preview": f"{cli_tok} board pause --message \"{reason}\"",
         })
         return {
             "provider": "local",
@@ -4137,9 +4325,9 @@ def _local_grounded_chat(
         proposals.append({
             "action": "resume_board",
             "label": "Resume Swarms",
-            "summary": f"Clear emergency pause in `.eos-board/control.json` and broadcast resume note to `@all`: \"{note}\"",
+            "summary": f"Clear emergency pause in `.cns-board/control.json` and broadcast resume note to `@all`: \"{note}\"",
             "payload": {"message": note, "by": "owner"},
-            "cli_preview": f"eos/epic.py board resume --message \"{note}\"",
+            "cli_preview": f"{cli_tok} board resume --message \"{note}\"",
         })
         return {
             "provider": "local",
@@ -5815,7 +6003,10 @@ _SYSTEM_PROMPT = (
     "by `claimed_by` and propose `add_follow_on` (depends_on the claimed card) or `queue_inbox`.\n"
     "Respond strictly as JSON with keys: `reply` (Markdown string) and `proposals` (list of 0-3 objects with "
     "`action` in [set_priority, set_hold, answer_awaiting, add_follow_on, queue_inbox, quick_capture_card, "
-    "update_ledger_card, add_watchlist_row, pause_board, resume_board], `label`, `summary`, `payload`)."
+    "update_ledger_card, add_watchlist_row, pause_board, resume_board, config_proposal], `label`, `summary`, `payload`).\n"
+    "NAV DEEP-LINKS: When directing the user to a Dashboard tab, sub-tab, or Settings section, include a canonical "
+    "4-segment token `[[CNS_NAV:tab:subtab:section:query]]` (e.g. `[[CNS_NAV:settings:general:preflight:]]`, "
+    "`[[CNS_NAV:board:direct::]]`, `[[CNS_NAV:audit:approvals::]]`). Respect `active_view` context when provided."
 )
 
 
@@ -6041,6 +6232,7 @@ def _build_relevant_context(
     team_cfg: dict[str, Any] | None = None,
     local_handle: str | None = None,
     pre_extracted: dict[str, Any] | None = None,
+    active_view: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build a bounded, relevance-ranked EOS context bundle (including live board, archives, and knowledge)."""
     resolved_team, resolved_local, protected_paths = _resolve_security_context(snapshot)
@@ -6257,6 +6449,12 @@ def _build_relevant_context(
             }
             for h in archive_hits[:5]
         ]
+    if active_view and any(str(v or "").strip() for v in active_view.values()):
+        bundle["active_view"] = {
+            "active_tab": cns_nav_registry.sanitize_nav_segment(active_view.get("active_tab")),
+            "active_subtab": cns_nav_registry.sanitize_nav_segment(active_view.get("active_subtab")),
+            "active_section": cns_nav_registry.sanitize_nav_segment(active_view.get("active_section")),
+        }
     return bundle
 
 
@@ -6488,6 +6686,7 @@ def _dispatch_llm_chat(
     writable: bool = False,
     pre_extracted: dict[str, Any] | None = None,
     repo_root: Path | str | None = None,
+    active_view: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Invoke the configured LLM router/provider (never forces Gemini) and validate proposals."""
     if os.environ.get("CNS_CHAT_ENABLED", os.environ.get("EOS_CHAT_ENABLED", "1")).strip() == "0":
@@ -6502,6 +6701,7 @@ def _dispatch_llm_chat(
         archive_hits=archive_hits,
         board_hits=board_hits,
         pre_extracted=eff_pre,
+        active_view=active_view,
     )
     context_blob = _wrap_snapshot_blob(json.dumps(context_bundle, ensure_ascii=False))
 
@@ -6566,11 +6766,19 @@ def handle_chat_message(
     history: list[dict[str, str]] | None = None,
     writable: bool = False,
     persist: bool = True,
+    active_tab: str = "",
+    active_subtab: str = "",
+    active_section: str = "",
 ) -> dict[str, Any]:
     """Process a dashboard chat turn with configured provider + rolling phased chat memory."""
     clean = str(message or "").strip()
     if not clean:
         raise ControlError("message must not be empty", status=400, code="empty_message")
+    active_view = {
+        "active_tab": cns_nav_registry.sanitize_nav_segment(active_tab),
+        "active_subtab": cns_nav_registry.sanitize_nav_segment(active_subtab),
+        "active_section": cns_nav_registry.sanitize_nav_segment(active_section),
+    }
 
     settings = cns_chat_store.load_settings(repo_root)
     archive = cns_chat_store.ChatArchive(repo_root)
@@ -6620,6 +6828,7 @@ def handle_chat_message(
             writable=writable,
             pre_extracted=pre_extracted,
             repo_root=repo_root,
+            active_view=active_view,
         )
         if llm_res is not None:
             result = llm_res
@@ -6632,6 +6841,9 @@ def handle_chat_message(
                 board_hits=board_hits,
                 repo_root=repo_root,
                 exclude_private=exclude_priv,
+                active_tab=active_view["active_tab"],
+                active_subtab=active_view["active_subtab"],
+                active_section=active_view["active_section"],
             )
             result["fallback_reason"] = fallback_reason
             if (
@@ -6650,6 +6862,8 @@ def handle_chat_message(
     result["archive_hits_used"] = len(archive_hits)
     result["settings_provider"] = settings["provider"]
     result["settings_model"] = settings["model"]
+    result["active_view"] = active_view
+    result["nav_tokens"] = cns_nav_registry.parse_nav_tokens(str(result.get("reply") or ""))
 
     if persist:
         turn_meta = archive.append_turn(
