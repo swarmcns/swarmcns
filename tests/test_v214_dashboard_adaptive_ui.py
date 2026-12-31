@@ -1025,7 +1025,12 @@ vm.runInContext(appJs, sandbox);
   assert(adpText.includes("DEC-REFRAME-1234ABCD"), "Impossibility Dossier ID missing from panel");
   assert(adpText.includes("C1"), "Runtime ceremony short label missing");
 
-  // Switch Models pane to Advanced and verify 65536 default + effort & trait preservation on save
+  // Switch to Models tab (lazy-fetches /api/models/config), then switch pane to Advanced and verify 65536 default + effort & trait preservation on save
+  const modelsTabBtn = byId.get("settingsTabBtnModels");
+  if (modelsTabBtn && modelsTabBtn.listeners && modelsTabBtn.listeners.click) {
+    modelsTabBtn.listeners.click[0]();
+    await new Promise((r) => setTimeout(r, 0));
+  }
   const advBtn = byId.get("settingsModelsModeAdvancedBtn");
   assert(advBtn && advBtn.listeners.click, "Models Advanced mode button missing");
   advBtn.listeners.click[0]();

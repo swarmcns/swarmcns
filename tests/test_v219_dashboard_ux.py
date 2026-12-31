@@ -410,12 +410,13 @@ async function main() {
 
   // 6. Instant <30ms Settings modal open BEFORE network fetches resolve
   const t0 = Date.now();
-  await app.openSettingsModal();
+  const openPromise = app.openSettingsModal();
   const elapsed = Date.now() - t0;
   assert(elapsed < 100, `openSettingsModal must open instantly without blocking on fetches, took ${elapsed}ms`);
   assert.strictEqual(byId.get("inspectorDialog").open, true, "Settings dialog must open immediately");
   assert(byId.get("inspectorBody").innerHTML.includes('id="settingsSearchInput"'), "Sticky search input missing");
   assert(byId.get("inspectorBody").innerHTML.includes('data-cns-section="preflight"'), "Preflight section anchor missing");
+  void openPromise;
 
   // 7. Orchestration tab single header + Active vs Completed History + Configured Templates badge
   const orchHtml = app.buildModuleViewHtml("orchestration");
@@ -577,6 +578,15 @@ async function main() {
   assert.strictEqual(boardPanelNav.tab, "board");
   assert.strictEqual(boardPanelNav.section, "panel");
   assert.strictEqual(sAttn.app.state.attentionDrawerOpen, false, "board:direct:panel must NOT re-open Attention Drawer");
+  const inboxNav = sAttn.app.navigateCnsTarget("audit:inbox::EPIC_020_NEW");
+  assert.strictEqual(inboxNav.tab, "audit");
+  assert.strictEqual(inboxNav.subtab, "inbox");
+  assert.strictEqual(inboxNav.section, "auditOwnerInboxCard");
+  assert.strictEqual(sAttn.app.state.auditSubView, "audit", "audit:inbox must switch to Audit rules/inbox subview");
+  const boardDecNav = sAttn.app.navigateCnsTarget("board:decisions::DEC-1");
+  assert.strictEqual(boardDecNav.tab, "board");
+  assert.strictEqual(boardDecNav.subtab, "decisions");
+  assert.strictEqual(boardDecNav.section, "boardDecisionsPanel");
   const auditAppNav = sAttn.app.navigateCnsTarget("audit:approvals::");
   assert.strictEqual(sAttn.app.state.auditSubView, "governance", "audit:approvals must map to governance subview");
   assert.strictEqual(auditAppNav.subtab, "governance");

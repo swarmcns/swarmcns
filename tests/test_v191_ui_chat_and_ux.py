@@ -638,20 +638,27 @@ const api = ctx.module.exports;
   const provSel = byId.get("settingsProviderSelect");
   const keyInput = byId.get("settingsKeyEnvInput");
   const keyBadge = byId.get("settingsKeyBadge");
-  assert(keyBadge.innerHTML.includes(en["settings.no_key_required"]), "initial badge should be no_key_required");
+  const domDump = (n) => {{
+    if (!n) return "";
+    const cls = n.className ? ` class="${{n.className}}"` : "";
+    const own = n.textContent || n.innerHTML || "";
+    const kids = (n.children || []).map(domDump).join(" ");
+    return `${{cls}} ${{own}} ${{kids}}`;
+  }};
+  assert(domDump(keyBadge).includes(en["settings.no_key_required"]), "initial badge should be no_key_required");
 
   provSel.value = "openai";
   provSel.dispatchEvent({{ type: "change" }});
-  assert(!keyBadge.innerHTML.includes(en["settings.no_key_required"]), "badge must not stay stuck on no_key_required");
-  assert(keyBadge.innerHTML.includes("OPENAI_API_KEY"), "badge must update to OPENAI_API_KEY status");
+  assert(!domDump(keyBadge).includes(en["settings.no_key_required"]), "badge must not stay stuck on no_key_required");
+  assert(domDump(keyBadge).includes("OPENAI_API_KEY"), "badge must update to OPENAI_API_KEY status");
 
   provSel.value = "anthropic";
   provSel.dispatchEvent({{ type: "change" }});
-  assert(keyBadge.innerHTML.includes("ANTHROPIC_API_KEY") && keyBadge.innerHTML.includes("pill-held"), "missing env var badge must show pill-held");
+  assert(domDump(keyBadge).includes("ANTHROPIC_API_KEY") && domDump(keyBadge).includes("pill-held"), "missing env var badge must show pill-held");
 
   keyInput.value = "sk-live-secret-12345";
   keyInput.dispatchEvent({{ type: "input" }});
-  assert(keyBadge.innerHTML.includes("pill-danger"), "pasting raw sk- secret must trigger danger warning");
+  assert(domDump(keyBadge).includes("pill-danger"), "pasting raw sk- secret must trigger danger warning");
 
   console.log(JSON.stringify({{ ok: true }}));
 }})();

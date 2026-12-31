@@ -849,9 +849,13 @@ const walkAll = (node, out = []) => {
   await app.openSettingsModal();
   assert.strictEqual(root.dir, "rtl");
 
-  // Both GET endpoints fetched once on Settings open
-  assert.strictEqual(requests.filter((r) => r.url === "/api/intake/routes" && r.method === "GET").length, 1);
+  // Lazy-load Streams tab so /api/intake/routes fetches on tab activation while /api/gc/shipped fetched on General
   assert.strictEqual(requests.filter((r) => r.url === "/api/gc/shipped" && r.method === "GET").length, 1);
+  assert.strictEqual(requests.filter((r) => r.url === "/api/intake/routes" && r.method === "GET").length, 0);
+  byId.get("settingsTabBtnStreams").click();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.strictEqual(requests.filter((r) => r.url === "/api/intake/routes" && r.method === "GET").length, 1);
+  byId.get("settingsTabBtnGeneral").click();
 
   // Intake routing section rendered with localized Arabic copy + LTR-isolated CLI commands/addresses
   const intakeCard = byId.get("intakeRoutingSettingsCard");

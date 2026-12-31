@@ -26774,7 +26774,7 @@ cns board search "SummaryRecord"</code></pre>
 
       ${
         inbox.length
-          ? `<div class="panel" data-collapse-key="audit:owner_inbox" style="margin-bottom:16px">
+          ? `<div class="panel" id="auditOwnerInboxCard" data-collapse-key="audit:owner_inbox" style="margin-bottom:16px">
               <h2 class="section-heading"><span>${esc(t("audit.owner_inbox"))} (<code>_cns/OWNER_INBOX.md</code>)</span><span class="pill">${inbox.length}</span></h2>
               <div class="list-stack">
                 ${shownInbox
@@ -26936,7 +26936,7 @@ cns board search "SummaryRecord"</code></pre>
         }
       </div>
 
-      <div class="panel" data-collapse-key="audit:decisions_ledger">
+      <div class="panel" id="auditDecisionsPanel" data-collapse-key="audit:decisions_ledger">
         <div class="pane-header-bar">
           <h2 class="section-heading">${esc(t("audit.decisions_ledger_heading"))} <span class="pill">${decisions.length}</span></h2>
           <input type="search" id="auditDecisionsFilter" class="inline-typeahead" list="auditDecisionsHints" value="${esc(state.auditDecisionsQuery || "")}" placeholder="${esc(t("audit.decisions_filter_placeholder"))}" style="width:300px;margin-left:auto">
@@ -35246,7 +35246,7 @@ cns board search "SummaryRecord"</code></pre>
         title: String(it.message || it.id || ""),
         author: it.author || null,
         created_at: it.created || null,
-        nav_target: `audit:::${it.epic_id || ""}`,
+        nav_target: `audit:inbox::${it.epic_id || ""}`,
       }));
     const awaiting = ((s.audit && Array.isArray(s.audit.awaiting_owner)) ? s.audit.awaiting_owner : [])
       .map((it) => ({
@@ -35448,9 +35448,15 @@ cns board search "SummaryRecord"</code></pre>
             state.attentionDrawerOpen = false;
             renderAttentionDrawerDom();
             const rawNav = String(item.nav_target || "");
-            const openTarget = /^board:direct::(.*)$/.test(rawNav)
-              ? `board:direct:panel:${rawNav.slice("board:direct::".length)}`
-              : rawNav;
+            let openTarget = rawNav;
+            if (activeCat === "owner_inbox" || item.category === "owner_inbox") {
+              const eid = /^board:direct::(.*)$/.test(rawNav)
+                ? rawNav.slice("board:direct::".length)
+                : String(item.epic || "");
+              openTarget = /^audit:inbox::/.test(rawNav) ? rawNav : `audit:inbox::${eid}`;
+            } else if (/^board:direct::(.*)$/.test(rawNav)) {
+              openTarget = `board:direct:panel:${rawNav.slice("board:direct::".length)}`;
+            }
             navigateCnsTarget(openTarget, {
               focusBanner: t("attention.focus_banner", { count: Number((data && data.total_count) || 1) }),
             });
@@ -35680,6 +35686,51 @@ cns board search "SummaryRecord"</code></pre>
       }
       void openAttentionDrawer({ category: "direct_mentions" });
       return { ok: true, tab: "attention", subtab: "direct_mentions", section, query };
+    }
+
+    if (tab === "audit" && subtab === "inbox") {
+      state.auditSubView = "audit";
+      setTab("audit");
+      if (_HAS_DOCUMENT) {
+        const focusOwnerInbox = () => {
+          const inboxEl = document.getElementById("auditOwnerInboxCard") || document.getElementById("panel-audit");
+          if (inboxEl) {
+            if (typeof inboxEl.scrollIntoView === "function") {
+              try { inboxEl.scrollIntoView({ behavior: "smooth", block: "start" }); } catch (_e) {}
+            }
+            applyPersistentFocusHighlight(inboxEl, focusBanner);
+          }
+        };
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(focusOwnerInbox);
+        } else {
+          focusOwnerInbox();
+        }
+      }
+      return { ok: true, tab: "audit", subtab: "inbox", section: "auditOwnerInboxCard", query };
+    }
+
+    if (tab === "board" && subtab === "decisions") {
+      setTab("board");
+      if (_HAS_DOCUMENT) {
+        const focusBoardDecisions = () => {
+          const decEl = document.getElementById("boardDecisionsPanel")
+            || document.getElementById("boardHumanAttentionPanel")
+            || document.getElementById("panel-board");
+          if (decEl) {
+            if (typeof decEl.scrollIntoView === "function") {
+              try { decEl.scrollIntoView({ behavior: "smooth", block: "start" }); } catch (_e) {}
+            }
+            applyPersistentFocusHighlight(decEl, focusBanner);
+          }
+        };
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(focusBoardDecisions);
+        } else {
+          focusBoardDecisions();
+        }
+      }
+      return { ok: true, tab: "board", subtab: "decisions", section: "boardDecisionsPanel", query };
     }
 
     if (tab === "audit" && subtab === "approvals") {
@@ -36447,7 +36498,11 @@ cns board search "SummaryRecord"</code></pre>
   async function _fetchSettingsTabLazy(tabKey, epoch) {
     if (!state.settingsLoadedTabs) state.settingsLoadedTabs = new Set();
     if (!state.settingsTabLoading) state.settingsTabLoading = {};
-    if (state.settingsLoadedTabs.has(tabKey) || state.settingsTabLoading[tabKey]) return;
+    if (!state.settingsTabPromises) state.settingsTabPromises = {};
+    if (state.settingsLoadedTabs.has(tabKey)) return;
+    if (state.settingsTabLoading[tabKey] && state.settingsTabPromises[tabKey]) {
+      return state.settingsTabPromises[tabKey];
+    }
     const isStale = () => epoch !== state.settingsFetchEpoch || state.activeInspectorUid !== "__settings__";
     const tasks = [];
 
@@ -36494,51 +36549,57 @@ cns board search "SummaryRecord"</code></pre>
       return;
     }
     state.settingsTabLoading[tabKey] = true;
-    const results = await Promise.allSettled(tasks);
-    if (isStale()) {
-      state.settingsTabLoading[tabKey] = false;
-      return;
-    }
-    state.settingsTabLoading[tabKey] = false;
-    const allSucceeded = results.every((r) => r.status === "fulfilled");
-    if (allSucceeded) {
-      state.settingsLoadedTabs.add(tabKey);
-    }
-    if (tabKey === "general") {
-      const pfHost = document.getElementById("settingsPreflightMount");
-      if (pfHost) renderPreflightSettingsSection(pfHost);
-      const rsHost = document.getElementById("settingsRuntimeScaleMount");
-      if (rsHost) renderRuntimeScaleSettingsSection(rsHost);
-      const fiHost = document.getElementById("settingsFinopsAutoIngestMount");
-      if (fiHost) renderFinopsAutoIngestSettingsSection(fiHost);
-      const msHost = document.getElementById("settingsModelsSimpleMount");
-      if (msHost && state.chatSettings) renderModelsSimpleSection(msHost);
-      const gcHost = document.getElementById("settingsShippedGcMount");
-      if (gcHost) renderShippedGcSettingsSection(gcHost);
-      const upHost = document.getElementById("settingsUpstreamWatchMount");
-      if (upHost) renderUpstreamWatchSettingsSection(upHost);
-      const clHost = document.getElementById("settingsCloudAgentsMount");
-      if (clHost) renderCloudAgentsSettingsSection(clHost);
-      const adHost = document.getElementById("settingsAdaptiveOrchestrationMount");
-      if (adHost) mountAdaptiveOrchestrationPanel(adHost);
-    } else if (tabKey === "privacy") {
-      const pHost = document.getElementById("settingsPrivacyPostureMount") || document.getElementById("settingsPrivacyPanel");
-      if (pHost) renderPrivacySettingsSection(pHost);
-    } else if (tabKey === "streams") {
-      const sHost = document.getElementById("settingsStreamsListMount");
-      if (sHost) renderStreamsSettingsSection(sHost);
-      const irHost = document.getElementById("settingsIntakeRoutingMount");
-      if (irHost) renderIntakeRoutingSettingsSection(irHost);
-    } else if (tabKey === "models") {
-      const msHost = document.getElementById("settingsModelsSimpleMount");
-      if (msHost) renderModelsSimpleSection(msHost);
-      const a2aHost = document.getElementById("settingsA2aCompositionMount");
-      if (a2aHost) renderA2aCompositionSettingsSection(a2aHost);
-      if (state.settingsModelsMode === "advanced") {
-        const advHost = document.getElementById("settingsModelsAdvancedPane");
-        if (advHost) renderModelsAdvancedSection(advHost);
+    const runPromise = (async () => {
+      const results = await Promise.allSettled(tasks);
+      if (isStale()) {
+        state.settingsTabLoading[tabKey] = false;
+        delete state.settingsTabPromises[tabKey];
+        return;
       }
-    }
+      state.settingsTabLoading[tabKey] = false;
+      delete state.settingsTabPromises[tabKey];
+      const allSucceeded = results.every((r) => r.status === "fulfilled");
+      if (allSucceeded) {
+        state.settingsLoadedTabs.add(tabKey);
+      }
+      if (tabKey === "general") {
+        const pfHost = document.getElementById("settingsPreflightMount");
+        if (pfHost) renderPreflightSettingsSection(pfHost);
+        const rsHost = document.getElementById("settingsRuntimeScaleMount");
+        if (rsHost) renderRuntimeScaleSettingsSection(rsHost);
+        const fiHost = document.getElementById("settingsFinopsAutoIngestMount");
+        if (fiHost) renderFinopsAutoIngestSettingsSection(fiHost);
+        const msHost = document.getElementById("settingsModelsSimpleMount");
+        if (msHost && state.chatSettings) renderModelsSimpleSection(msHost);
+        const gcHost = document.getElementById("settingsShippedGcMount");
+        if (gcHost) renderShippedGcSettingsSection(gcHost);
+        const upHost = document.getElementById("settingsUpstreamWatchMount");
+        if (upHost) renderUpstreamWatchSettingsSection(upHost);
+        const clHost = document.getElementById("settingsCloudAgentsMount");
+        if (clHost) renderCloudAgentsSettingsSection(clHost);
+        const adHost = document.getElementById("settingsAdaptiveOrchestrationMount");
+        if (adHost) mountAdaptiveOrchestrationPanel(adHost);
+      } else if (tabKey === "privacy") {
+        const pHost = document.getElementById("settingsPrivacyPostureMount") || document.getElementById("settingsPrivacyPanel");
+        if (pHost) renderPrivacySettingsSection(pHost);
+      } else if (tabKey === "streams") {
+        const sHost = document.getElementById("settingsStreamsListMount");
+        if (sHost) renderStreamsSettingsSection(sHost);
+        const irHost = document.getElementById("settingsIntakeRoutingMount");
+        if (irHost) renderIntakeRoutingSettingsSection(irHost);
+      } else if (tabKey === "models") {
+        const msHost = document.getElementById("settingsModelsSimpleMount");
+        if (msHost) renderModelsSimpleSection(msHost);
+        const a2aHost = document.getElementById("settingsA2aCompositionMount");
+        if (a2aHost) renderA2aCompositionSettingsSection(a2aHost);
+        if (state.settingsModelsMode === "advanced") {
+          const advHost = document.getElementById("settingsModelsAdvancedPane");
+          if (advHost) renderModelsAdvancedSection(advHost);
+        }
+      }
+    })();
+    state.settingsTabPromises[tabKey] = runPromise;
+    return runPromise;
   }
 
   async function openSettingsModal() {
@@ -36550,14 +36611,24 @@ cns board search "SummaryRecord"</code></pre>
       state.settingsActiveTab = "general";
     }
     const activeTab = state.settingsActiveTab;
+    const needsEnrichedSettings = Boolean(
+      RUNTIME.settings_api
+      && (!state.chatSettings || typeof state.chatSettings.repo_config_sha256 !== "string")
+    );
     if (!options.preserveOpen) {
       state.settingsFetchEpoch = (state.settingsFetchEpoch || 0) + 1;
       state.settingsLoadedTabs = new Set();
+      state.settingsTabLoading = {};
+      state.settingsTabPromises = {};
       if (options.section) {
         state.settingsOpenAccordions = new Set([String(options.section)]);
       } else {
         state.settingsOpenAccordions = new Set();
       }
+    }
+    if (needsEnrichedSettings && state.settingsLoadedTabs) {
+      state.settingsLoadedTabs.delete("general");
+      state.settingsLoadedTabs.delete("models");
     }
     const curEpoch = state.settingsFetchEpoch;
     // Populate instant offline fallbacks before rendering so modal opens in <30ms with zero awaits.
@@ -36571,7 +36642,7 @@ cns board search "SummaryRecord"</code></pre>
       state.modelsConfigData = resolveModelsFallbackFromSettings();
       state.modelsConfigDraft = buildModelsDraftFromData(state.modelsConfigData);
     }
-    if (!RUNTIME.upstream_status_api && !state.upstreamWatchData) {
+    if (!RUNTIME.upstream_status_api) {
       state.upstreamWatchData = resolveUpstreamWatchFallbackFromSnapshot();
     }
     const settingsFetchFailed = false;
@@ -36609,6 +36680,7 @@ cns board search "SummaryRecord"</code></pre>
             : "")
     }</div>`;
 
+    const podsWrap = (inner) => _wrapSettingsAccordionHtml("pods_wizard", t("pods_wizard.heading"), t("settings.section_status_collapsed"), inner, false);
     document.getElementById("inspectorBody").innerHTML = `
       <div class="settings-sticky-header">
         <div class="settings-search-wrap">
@@ -36642,7 +36714,7 @@ cns board search "SummaryRecord"</code></pre>
           </div>
         </div>
         <div id="settingsRepoPurposeMount" data-cns-section="repo_purpose"></div>
-        ${_wrapSettingsAccordionHtml("pods_wizard", t("pods_wizard.heading"), t("settings.section_status_collapsed"), `<div id="settingsPodsWizardMount"></div>`, false)}
+        ${podsWrap(`<div id="settingsPodsWizardMount"></div>`)}
         ${
           hasBoardTab()
             ? _wrapSettingsAccordionHtml("team", t("settings.team_title"), t("settings.section_status_collapsed"), `<div class="panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-color:color-mix(in srgb, var(--accent) 45%, var(--border))">
@@ -36968,6 +37040,7 @@ cns board search "SummaryRecord"</code></pre>
     if (!options.preserveOpen) {
       inspectorBody.scrollTop = 0;
     }
+    await _fetchSettingsTabLazy(activeTab, curEpoch);
   }
 
   // --- Agentic Chat Drawer (Rolling Phased Archive + Searchable History) ---
@@ -41771,7 +41844,7 @@ cns board search "SummaryRecord"</code></pre>
     const visibleIds = new Set(["all", "__active__"]);
     allChannels.forEach((ch) => {
       if (visiblePills.length >= MAX_VISIBLE_PILLS) return;
-      if (ch.isLiveSwarm || ch.isActive || ch.activeAgents > 0) {
+      if (allChannels.length <= MAX_VISIBLE_PILLS || ch.isLiveSwarm || ch.isActive || ch.activeAgents > 0) {
         visiblePills.push(ch);
         visibleIds.add(ch.id);
       }
