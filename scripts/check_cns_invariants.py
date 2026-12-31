@@ -7454,6 +7454,122 @@ def check_v217_micro_swarm_and_topology_ratchets(
         errors.append("v2.17.0 Lean export ratchet violation: missing scripts/export_cns_tables_to_lean.py")
 
 
+_V217_UNDEFINED_GLOBAL_TARGETS: tuple[str, ...] = (
+    "framework/cns_board.py",
+    "framework/cns_topology.py",
+    "framework/cns_replica_router.py",
+    "framework/cns_micro_swarm.py",
+    "framework/cns_mcp.py",
+    "framework/cns_site.py",
+)
+
+
+def _collect_runtime_load_names_by_scope(tree: ast.Module) -> set[str]:
+    """Collect runtime ``ast.Name(ctx=Load)`` identifiers, skipping ``TYPE_CHECKING`` and future annotations."""
+    future_ann = any(
+        isinstance(n, ast.ImportFrom)
+        and n.module == "__future__"
+        and any(a.name == "annotations" for a in n.names)
+        for n in tree.body[:20]
+    )
+    loads: set[str] = set()
+
+    class _RuntimeLoadVisitor(ast.NodeVisitor):
+        def visit_Name(self, node: ast.Name) -> None:
+            if isinstance(node.ctx, ast.Load):
+                loads.add(node.id)
+
+        def visit_arg(self, node: ast.arg) -> None:
+            if not future_ann and node.annotation is not None:
+                self.visit(node.annotation)
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            for dec in node.decorator_list:
+                self.visit(dec)
+            self.visit(node.args)
+            if not future_ann and node.returns is not None:
+                self.visit(node.returns)
+            for stmt in node.body:
+                self.visit(stmt)
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+            if not future_ann and node.annotation is not None:
+                self.visit(node.annotation)
+            if node.value is not None:
+                self.visit(node.value)
+
+        def visit_If(self, node: ast.If) -> None:
+            test = node.test
+            if (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+                isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+            ):
+                for stmt in node.orelse:
+                    self.visit(stmt)
+                return
+            self.generic_visit(node)
+
+    _RuntimeLoadVisitor().visit(tree)
+    return loads
+
+
+def check_v217_undefined_globals_ratchet(
+    errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
+    ast_cache: dict[pathlib.Path, ast.Module] | None = None,
+    target_rel_paths: tuple[str, ...] = _V217_UNDEFINED_GLOBAL_TARGETS,
+) -> None:
+    """Catch stray undefined local/global name references statically via stdlib ``symtable`` + ``ast``."""
+    import builtins
+    import symtable
+
+    builtin_names = set(dir(builtins)) | {
+        "__name__",
+        "__file__",
+        "__doc__",
+        "__package__",
+        "__spec__",
+        "__cached__",
+        "__loader__",
+        "__annotations__",
+        "__builtins__",
+        "__class__",
+    }
+    for rel in target_rel_paths:
+        py_path = repo_root / rel
+        if not py_path.is_file():
+            continue
+        src = py_path.read_text(encoding="utf-8", errors="replace")
+        tree = _parsed_ast(py_path, ast_cache) if repo_root == REPO_ROOT else ast.parse(src, str(py_path))
+        runtime_loads = _collect_runtime_load_names_by_scope(tree)
+        try:
+            top = symtable.symtable(src, rel, "exec")
+        except SyntaxError as exc:
+            errors.append(f"Undefined-global ratchet syntax error in {rel}: {exc}")
+            continue
+        mod_defs = {
+            s.get_name()
+            for s in top.get_symbols()
+            if s.is_assigned() or s.is_imported() or s.is_namespace()
+        }
+        allowed = mod_defs | builtin_names
+
+        def _walk_table(tbl: symtable.SymbolTable) -> None:
+            for sym in tbl.get_symbols():
+                name = sym.get_name()
+                if sym.is_referenced() and sym.is_global() and name not in allowed and name in runtime_loads:
+                    errors.append(
+                        f"Undefined-global ratchet violation: {rel}:{tbl.get_lineno()} "
+                        f"(scope {tbl.get_name()!r}) references undefined name {name!r}"
+                    )
+            for child in tbl.get_children():
+                _walk_table(child)
+
+        _walk_table(top)
+
+
 def main() -> int:
     errors: list[str] = []
     ast_cache: dict[pathlib.Path, ast.Module] = {}
@@ -7512,6 +7628,7 @@ def main() -> int:
     check_v214_plane2_cross_seam_ratchets(errors, ast_cache=ast_cache)
     check_v2161_mcp_perf_and_cache_ratchet(errors, ast_cache=ast_cache)
     check_v217_micro_swarm_and_topology_ratchets(errors, ast_cache=ast_cache)
+    check_v217_undefined_globals_ratchet(errors, ast_cache=ast_cache)
     check_no_hardcoded_cns_version_fallbacks(errors, ast_cache=ast_cache)
     check_v1100_release_doc_and_formal_guards(errors)
     check_cns_brand_token_ratchet(errors)

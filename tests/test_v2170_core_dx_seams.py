@@ -320,3 +320,57 @@ def test_install_upgrade_allows_unassigned_personal_ops_card_even_with_ide_sessi
     assert unassigned == [("EPIC_001_OPS", "S1-01", "personal/ops")]
     res = install_mod.upgrade(repo)
     assert res["unassigned_in_progress"] == [("EPIC_001_OPS", "S1-01", "personal/ops")]
+
+
+def test_install_ops_classification_anchored_segments_and_sre(tmp_path: Path) -> None:
+    """P1 #8: Anchored segment matching avoids misclassifying PERF/MODELS/COMPUTE while including _SRE."""
+    install_mod = _load_install_module()
+    repo = _init_repo(tmp_path, "anchored_ops_repo")
+    install_mod.install(repo)
+
+    for folder_name in ("EPIC_010_PERF", "EPIC_012_MODELS", "EPIC_015_COMPUTE", "EPIC_008_SRE"):
+        ep_dir = repo / "specs" / folder_name
+        work_dir = ep_dir / "_cns" / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        (ep_dir / "_cns" / "EPIC.md").write_text(f"---\nid: {folder_name}\ntitle: Epic {folder_name}\n---\n", encoding="utf-8")
+        (work_dir / "S1-01.md").write_text(
+            "---\n"
+            "id: S1-01\n"
+            f"title: Card in {folder_name}\n"
+            "stage: S1\n"
+            "status: in_progress\n"
+            "agent: null\n"
+            "claimed_session_id: sess-live-12345\n"
+            "---\n",
+            encoding="utf-8",
+        )
+
+    active, unassigned = install_mod._classify_in_progress_cards(repo)
+    active_epics = {ep for ep, _cid, _who in active}
+    unassigned_epics = {ep for ep, _cid, _lbl in unassigned}
+    assert active_epics == {"EPIC_010_PERF", "EPIC_012_MODELS", "EPIC_015_COMPUTE"}
+    assert unassigned_epics == {"EPIC_008_SRE"}
+
+
+def test_followon_harvester_preserves_new_items_citing_fo_id_mid_sentence() -> None:
+    """P2 #9: Tightened _FO_SUMMARY_BULLET_RE preserves legitimate new items citing an FO- ID mid-sentence."""
+    sample = """
+## Follow-on tasks (explicit + implied)
+
+- See why RetryWorker leaked sockets after FO-20261230-001 landed and add socket close test
+- Open follow-on PR to fix race uncovered during FO-20261230-001 verification
+- Tracked metric counter resets to 0 when FO-20261230-001 retry path triggers
+- Existing cache entries crash decoder after FO-20261230-001 schema bump
+- See FO-20261230-006 for full context
+- Ref: FO-20261230-007
+- Tracked via FO-20261230-008
+- Existing open follow-ons: FO-20261230-001, FO-20261230-002
+"""
+    extracted = cns_followon.extract_followons_from_text(sample)
+    titles = [it["title"] for it in extracted]
+    assert titles == [
+        "See why RetryWorker leaked sockets after FO-20261230-001 landed and add socket close test",
+        "Open follow-on PR to fix race uncovered during FO-20261230-001 verification",
+        "Tracked metric counter resets to 0 when FO-20261230-001 retry path triggers",
+        "Existing cache entries crash decoder after FO-20261230-001 schema bump",
+    ]

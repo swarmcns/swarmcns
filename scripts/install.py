@@ -792,7 +792,7 @@ def _is_personal_or_ops_card(card_path: Path, meta: dict, stage: str, epic_name:
     if rel_posix.startswith(("internal/private/", ".cns-local/", ".eos-local/")):
         return True
     epic_upper = epic_name.upper()
-    if any(tok in epic_upper for tok in ("_OPS", "_CRM", "_PER", "_INB", "_OUT", "_COM", "_MOD", "_EDT", "_HRZ")):
+    if re.search(r"_(?:OPS|CRM|PER|INB|OUT|COM|MOD|EDT|HRZ|SRE)(?:_|$)", epic_upper):
         return True
     return False
 

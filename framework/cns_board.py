@@ -4253,34 +4253,131 @@ def _load_topology_outside_lock(
 
     Returns ``(cns_topology_module, TopologySpec | None, bindings_map)``.
     When no topology is configured, avoids importing ``cns_topology`` for zero
-    Tier-0 solo-repo overhead.
+    Tier-0 solo-repo overhead, while failing closed if repo config is symlinked,
+    truncated, or has malformed YAML containing an inline ``topology:`` block.
     """
     repo_topo = root / "cns" / "topology.yaml"
     cfg: dict[str, Any] = {}
-    has_topo_hint = (
+    force_loader_read = (
         (topology_file is not None and str(topology_file).strip() != "")
         or repo_topo.is_symlink()
         or repo_topo.is_file()
+        or (root / "cns").is_symlink()
     )
+    if not force_loader_read:
+        for rel_parts in (
+            ("cns", "cns_repo_config.yaml"),
+            ("eos", "cns_repo_config.yaml"),
+            ("eos", "eos_repo_config.yaml"),
+            ("framework", "cns_repo_config.yaml"),
+            ("framework", "eos_repo_config.yaml"),
+        ):
+            cand = root.joinpath(*rel_parts)
+            if cand.is_symlink() or (cand.parent != root and cand.parent.is_symlink()):
+                force_loader_read = True
+                break
+    has_topo_hint = force_loader_read
     if not has_topo_hint:
+        cfg_file = cns_config.resolve_repo_config_file(root)
         cfg = _load_repo_cfg(root)
-        has_topo_hint = cfg.get("topology") is not None
+        if cfg.get("topology") is not None:
+            has_topo_hint = True
+        elif cfg_file is not None and cfg_file.is_file() and not cfg:
+            try:
+                if cfg_file.stat().st_size > 0:
+                    has_topo_hint = True
+                    force_loader_read = True
+            except OSError:
+                has_topo_hint = True
+                force_loader_read = True
     if not has_topo_hint:
         return None, None, {}
     try:
         import cns_topology as _topo_mod  # type: ignore[import-not-found]
     except ImportError:  # pragma: no cover - package-relative fallback
         from . import cns_topology as _topo_mod  # type: ignore[no-redef]
-    cfg_arg = (
-        None
-        if ((topology_file is not None and str(topology_file).strip() != "") or repo_topo.is_symlink() or repo_topo.is_file())
-        else cfg
-    )
+    cfg_arg = None if force_loader_read else cfg
     spec = _topo_mod.load_topology(root, topology_file=topology_file, cfg_data=cfg_arg)
     if spec is None:
         return _topo_mod, None, {}
     bindings = _topo_mod.load_sender_bindings(root)
     return _topo_mod, spec, bindings
+
+
+def _is_post_inferred_local_private(
+    root: Path,
+    *,
+    epic: str | None = None,
+    card: str | None = None,
+    paths: Sequence[str] | None = None,
+) -> bool:
+    """Return True when ``epic`` or ``paths`` resolves inside a private epic or local_private stream.
+
+    Called strictly outside ``board_lock`` so PRIV-06 scope monotonicity applies
+    before channel ``max_scope`` validation and message persistence.
+    """
+    priv_prefixes = (
+        "internal/private/",
+        "internal/founder-private/",
+        ".cns-local/",
+        ".eos-local/",
+    )
+
+    def _path_is_private(raw_p: Any) -> bool:
+        s = str(raw_p or "").strip().replace("\\", "/").lstrip("./").lower()
+        if not s:
+            return False
+        if s.startswith((".cns-local/pods/", ".eos-local/pods/")):
+            return False
+        if any(s == pref.rstrip("/") or s.startswith(pref) for pref in priv_prefixes):
+            return True
+        try:
+            cand = (root / str(raw_p).strip()).resolve()
+            if cand.is_relative_to(root):
+                if cns_config._is_private_epic_root(cand, repo_root=root):
+                    return True
+                if cand.parent != root and cns_config._is_private_epic_root(cand.parent, repo_root=root):
+                    return True
+        except OSError:
+            return True
+        return False
+
+    for p in paths or ():
+        if _path_is_private(p):
+            return True
+
+    clean_ep = str(epic or "").strip()
+    if clean_ep:
+        if _path_is_private(clean_ep):
+            return True
+        ep_name = Path(clean_ep.replace("\\", "/")).name
+        for base in (
+            root / "internal" / "private",
+            root / "internal" / "founder-private",
+            root / ".cns-local",
+            root / "specs",
+        ):
+            cand_ep = base / ep_name
+            if cand_ep.is_dir() and cns_config._is_private_epic_root(cand_ep, repo_root=root):
+                return True
+
+    if clean_ep or card or paths:
+        try:
+            try:
+                import streams as _streams_mod  # type: ignore[import-not-found]
+            except ImportError:
+                from . import streams as _streams_mod  # type: ignore[no-redef]
+            probe = {
+                "epic": clean_ep or None,
+                "card": str(card).strip() if card else None,
+                "paths": [str(p).strip() for p in (paths or ()) if str(p).strip()],
+            }
+            kept = _streams_mod.filter_board_records_for_private(root, [probe])
+            if not kept:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
 
 
 def post_message(
@@ -4385,8 +4482,24 @@ def post_message(
     # Strictly outside board_lock: load terminal/completed epic IDs so already-shipped
     # epics do not count against active senders' pinned-priority flood quota.
     completed_epic_ids = _resolve_completed_epic_ids(root)
-    # Strictly outside board_lock: load declarative topology & host sender bindings (zero nested locks).
+    # Strictly outside board_lock: load declarative topology, host sender bindings, and PRIV-06 private-epic inference.
     topo_mod, active_topology, topo_bindings = _load_topology_outside_lock(root, topology_file=topology_file)
+    eff_epic_pre = clean_to_epic if clean_to_epic else epic
+    inferred_private_scope = _is_post_inferred_local_private(
+        root,
+        epic=eff_epic_pre,
+        card=card,
+        paths=paths,
+    )
+    explicit_scope_norm = (
+        str(scope_id).strip().lower()
+        if scope_id is not None and str(scope_id).strip()
+        else None
+    )
+    inferred_msg_scope = "local_private" if inferred_private_scope else (explicit_scope_norm or "public")
+    clean_channel_pre = str(channel or "").strip().lstrip("#") or None
+    if clean_channel_pre is None and clean_to.startswith("#") and len(clean_to) > 1:
+        clean_channel_pre = clean_to[1:].strip() or None
     if active_topology is not None:
         norm_role = (
             _normalize_role(raw_role_str)
@@ -4529,15 +4642,15 @@ def post_message(
 
         messages = _load_messages_unlocked(bdir, allow_repair=True)
         topo_stamp: dict[str, Any] = {}
+        if inferred_private_scope:
+            topo_stamp["scope_id"] = "local_private"
+        elif explicit_scope_norm is not None:
+            topo_stamp["scope_id"] = explicit_scope_norm
+        if clean_channel_pre:
+            topo_stamp["channel"] = clean_channel_pre
         if active_topology is not None and topo_mod is not None:
-            clean_channel = str(channel or "").strip() or None
-            if clean_channel is None and clean_to.startswith("#") and len(clean_to) > 1:
-                clean_channel = clean_to[1:].strip() or None
-            eff_msg_scope = (
-                str(scope_id).strip().lower()
-                if scope_id is not None and str(scope_id).strip()
-                else "public"
-            )
+            clean_channel = clean_channel_pre
+            eff_msg_scope = inferred_msg_scope
             ch_spec = active_topology.channels.get(clean_channel) if clean_channel else None
             dst_max_scope = ch_spec.max_scope if ch_spec is not None else "local_private"
             scope_ok = topo_mod.check_scope_monotonic(eff_msg_scope, dst_max_scope)
@@ -4583,7 +4696,7 @@ def post_message(
                 topo_stamp["owner_override"] = True
                 if clean_channel:
                     topo_stamp["channel"] = clean_channel
-                if scope_id is not None and str(scope_id).strip():
+                if inferred_private_scope or explicit_scope_norm is not None:
                     topo_stamp["scope_id"] = eff_msg_scope
             else:
                 eff_binding = sender_binding if sender_binding is not None else topo_bindings.get(clean_from)
@@ -4628,6 +4741,19 @@ def post_message(
                     elif ch_spec is not None and ch_spec.allowed_roles and bound_role not in ch_spec.allowed_roles:
                         edge_ok = False
                         edge_err = f"Channel {clean_channel!r} denies role {bound_role!r}."
+                    elif (
+                        clean_channel in ("group", "bridge")
+                        and active_topology.preset == "peer_to_peer_groups"
+                        and active_topology.num_groups > 1
+                        and bound_role != "coordinator"
+                        and "all" not in role_access.post
+                        and not bound_group
+                    ):
+                        edge_ok = False
+                        edge_err = (
+                            f"Role {bound_role!r} requires a bound group_id to post to "
+                            f"#{clean_channel} when num_groups={active_topology.num_groups}."
+                        )
 
                 is_direct_target = (
                     not _is_broadcast_policy_target(clean_to)
@@ -4649,9 +4775,15 @@ def post_message(
                     elif target_role not in role_access.direct:
                         edge_ok = False
                         edge_err = f"Role {bound_role!r} cannot direct-message role {target_role!r}."
-                    elif not topo_mod.check_group_edge_allowed(active_topology, bound_group, target_group):
+                    elif not topo_mod.check_group_edge_allowed(
+                        active_topology,
+                        bound_group,
+                        target_group,
+                        src_role=bound_role,
+                        dst_role=target_role,
+                    ):
                         edge_ok = False
-                        edge_err = f"Group {bound_group!r} has no bridge edge to {target_group!r}."
+                        edge_err = f"Group {bound_group!r} has no bridge edge to {target_group!r} (target={target_tok!r})."
                 elif edge_ok and _is_broadcast_policy_target(clean_to) and clean_channel is None:
                     if "all" not in role_access.post:
                         edge_ok = False
@@ -4718,7 +4850,7 @@ def post_message(
                     topo_stamp["topology_group"] = bound_group
                 if clean_channel:
                     topo_stamp["channel"] = clean_channel
-                if scope_id is not None and str(scope_id).strip():
+                if inferred_private_scope or explicit_scope_norm is not None:
                     topo_stamp["scope_id"] = eff_msg_scope
 
         eff_thread = clean_thread
@@ -5279,8 +5411,6 @@ def post_intake_notice(
             entry["offline_fallback"] = offline_fallback
         if eff_uid:
             entry["from_uid"] = eff_uid
-        if topo_stamp:
-            entry.update(topo_stamp)
 
         messages.append(entry)
         _save_messages_unlocked(bdir, messages)
@@ -5333,11 +5463,14 @@ def _message_targets_agent(
     alias_tokens: set[str] | None = None,
     agent_epic: str | None = None,
     agent_epics: set[str] | None = None,
+    allow_channel_targets: bool = False,
 ) -> bool:
     if not agent:
         return True
     target = str(msg.get("to") or "@all").strip().lstrip("@").lower()
     if target in ("all", "*"):
+        return True
+    if allow_channel_targets and target.startswith("#") and len(target) > 1:
         return True
     if target.startswith("epic:"):
         target_epic_norm = _normalize_epic_token(target[5:])
@@ -5476,6 +5609,290 @@ def _is_own_message(
     return bool(resolved_uid and from_user and from_user in alias_tokens)
 
 
+def _is_verified_local_owner_or_leader_reader(
+    root: Path,
+    *,
+    for_agent: str | None,
+    user: str | None = None,
+    local_handle: str | None = None,
+    team_cfg: dict[str, Any] | None = None,
+    allow_owner_override: bool = True,
+) -> bool:
+    """Return True only for a verified local human owner/leader reader (Lean #118).
+
+    Agent/MCP narrowing environment markers (``CNS_MCP_CLIENT``, ``CNS_AGENT_ID``,
+    non-human ``CNS_ACTOR_KIND``) always disable local owner override.
+    """
+    if not allow_owner_override:
+        return False
+    if str(os.environ.get("CNS_MCP_CLIENT") or "").strip():
+        return False
+    if str(os.environ.get("CNS_AGENT_ID") or "").strip():
+        return False
+    actor_kind_env = str(os.environ.get("CNS_ACTOR_KIND") or "").strip().lower()
+    if actor_kind_env and actor_kind_env not in ("human", "human_owner", "owner"):
+        return False
+    clean_reader = str(for_agent or "").strip().lstrip("@").lower()
+    if not clean_reader:
+        return False
+    eff_team_cfg = team_cfg if team_cfg is not None else cns_config.load_team_config(_load_repo_cfg(root))
+    if eff_team_cfg.get("mode") == "multi_user":
+        return _is_leader(root, user=user, agent=clean_reader)
+    owner_handles = {"owner", "human_owner"}
+    if local_handle and str(local_handle).strip():
+        owner_handles.add(str(local_handle).strip().lstrip("@").lower())
+    cfg_owner = str(eff_team_cfg.get("leader") or "").strip().lstrip("@").lower()
+    if cfg_owner:
+        owner_handles.add(cfg_owner)
+    return clean_reader in owner_handles
+
+
+def _resolve_topology_read_ctx(
+    root: Path,
+    bdir: Path,
+    *,
+    for_agent: str | None = None,
+    role: str | None = None,
+    sender_binding: Any | None = None,
+    channel: str | None = None,
+    viewer_scope: str | None = None,
+    topology_file: Path | str | None = None,
+    user: str | None = None,
+    local_handle: str | None = None,
+    team_cfg: dict[str, Any] | None = None,
+    allow_owner_override: bool = True,
+    record_denial: bool = True,
+) -> dict[str, Any]:
+    """Unified topology read-enforcement context shared by all board readers."""
+    topo_mod, active_topology, topo_bindings = _load_topology_outside_lock(root, topology_file=topology_file)
+    clean_channel = str(channel or "").strip().lstrip("#") or None
+    eff_viewer_scope = (
+        str(viewer_scope).strip().lower()
+        if viewer_scope is not None and str(viewer_scope).strip()
+        else None
+    )
+    ctx: dict[str, Any] = {
+        "active": bool(active_topology is not None and topo_mod is not None),
+        "topo_mod": topo_mod,
+        "active_topology": active_topology,
+        "topo_bindings": topo_bindings,
+        "clean_channel": clean_channel,
+        "eff_viewer_scope": eff_viewer_scope,
+        "owner_override": False,
+        "reader_role": None,
+        "reader_role_access": None,
+        "reader_group": None,
+    }
+    if not ctx["active"]:
+        return ctx
+
+    assert active_topology is not None and topo_mod is not None
+    clean_reader = str(for_agent or "").strip() or None
+    if clean_reader is None:
+        env_agent = str(os.environ.get("CNS_AGENT_ID") or "").strip() or None
+        if env_agent:
+            clean_reader = env_agent
+        elif not allow_owner_override or bool(str(os.environ.get("CNS_MCP_CLIENT") or "").strip()):
+            dec = topo_mod.evaluate_topology_access_gate("read", False, False, True, True, True, True)
+            if record_denial:
+                audit_row = topo_mod.build_denial_audit_row(
+                    reason="spoofed_sender",
+                    decision=dec,
+                    agent_id="anonymous",
+                    role=str(role).strip() if role else None,
+                    action_kind="read",
+                    channel=clean_channel,
+                    topology_epoch=active_topology.epoch,
+                    detail="Anonymous non-owner reader denied under active topology.",
+                )
+                topo_mod.record_denial_audit(root, audit_row, bdir=bdir)
+            raise BoardPolicyError(f"Topology {dec} (spoofed_sender): anonymous_reader")
+        else:
+            return ctx
+
+    if _is_verified_local_owner_or_leader_reader(
+        root,
+        for_agent=clean_reader,
+        user=user,
+        local_handle=local_handle,
+        team_cfg=team_cfg,
+        allow_owner_override=allow_owner_override,
+    ):
+        topo_mod.evaluate_topology_access_gate("read", True, True, True, True, True, True)
+        ctx["owner_override"] = True
+        return ctx
+
+    raw_reader_role = str(role).strip() if role is not None and str(role).strip() else None
+    eff_binding = sender_binding if sender_binding is not None else topo_bindings.get(clean_reader)
+    bound_ok, bound_err = topo_mod.verify_sender_binding(
+        eff_binding,
+        agent_id=clean_reader,
+        claimed_role=raw_reader_role,
+        expected_epoch=active_topology.epoch,
+        topology=active_topology,
+    )
+    bound_role: str | None = None
+    bound_group: str | None = None
+    if bound_ok and eff_binding is not None:
+        bound_role = eff_binding.role
+        bound_group = eff_binding.group_id
+    elif (
+        not active_topology.enforce_sender_binding
+        and eff_binding is None
+        and raw_reader_role
+        and raw_reader_role in active_topology.roles
+    ):
+        bound_ok = True
+        bound_role = raw_reader_role
+    if not bound_ok or bound_role is None:
+        dec = topo_mod.evaluate_topology_access_gate("read", False, False, True, True, True, True)
+        if record_denial:
+            audit_row = topo_mod.build_denial_audit_row(
+                reason="spoofed_sender",
+                decision=dec,
+                agent_id=clean_reader,
+                role=raw_reader_role,
+                action_kind="read",
+                channel=clean_channel,
+                topology_epoch=active_topology.epoch,
+                detail=f"Reader {clean_reader!r} failed host identity binding ({bound_err}).",
+            )
+            topo_mod.record_denial_audit(root, audit_row, bdir=bdir)
+        raise BoardPolicyError(f"Topology {dec} (spoofed_sender): {bound_err}")
+
+    reader_role_access = active_topology.roles[bound_role]
+    if clean_channel is not None:
+        ch_spec = active_topology.channels.get(clean_channel)
+        allowed = clean_channel in reader_role_access.read and (
+            ch_spec is None or not ch_spec.allowed_roles or bound_role in ch_spec.allowed_roles
+        )
+        if not allowed:
+            dec = topo_mod.evaluate_topology_access_gate("read", False, True, False, True, True, True)
+            if record_denial:
+                audit_row = topo_mod.build_denial_audit_row(
+                    reason="channel_disallowed",
+                    decision=dec,
+                    agent_id=clean_reader,
+                    role=bound_role,
+                    action_kind="read",
+                    channel=clean_channel,
+                    topology_epoch=active_topology.epoch,
+                    detail=f"Role {bound_role!r} cannot read channel {clean_channel!r}.",
+                )
+                topo_mod.record_denial_audit(root, audit_row, bdir=bdir)
+            raise BoardPolicyError(
+                f"Topology {dec} (channel_disallowed): role {bound_role!r} cannot read {clean_channel!r}"
+            )
+    ctx["reader_role"] = bound_role
+    ctx["reader_role_access"] = reader_role_access
+    ctx["reader_group"] = bound_group
+    return ctx
+
+
+def _topology_message_visible_to_reader(msg: dict[str, Any], topo_ctx: dict[str, Any]) -> bool:
+    """Return True iff ``msg`` passes channel, group-edge, and scope filters for ``topo_ctx``."""
+    raw_to = str(msg.get("to") or "").strip()
+    msg_ch = str(msg.get("channel") or "").strip().lstrip("#")
+    if not msg_ch:
+        if raw_to.startswith("#") and len(raw_to) > 1:
+            msg_ch = raw_to[1:].strip()
+        elif _is_broadcast_policy_target(raw_to):
+            msg_ch = "all"
+        else:
+            msg_ch = "direct"
+
+    clean_channel = topo_ctx.get("clean_channel")
+    if clean_channel is not None and msg_ch != clean_channel:
+        return False
+
+    if not topo_ctx.get("active"):
+        return True
+
+    topo_mod = topo_ctx["topo_mod"]
+    active_topology = topo_ctx["active_topology"]
+    eff_viewer_scope = topo_ctx.get("eff_viewer_scope")
+    if eff_viewer_scope is not None and not topo_mod.check_scope_monotonic(
+        _event_effective_scope(msg), eff_viewer_scope
+    ):
+        return False
+
+    if topo_ctx.get("owner_override"):
+        return True
+
+    reader_role_access = topo_ctx.get("reader_role_access")
+    reader_role = topo_ctx.get("reader_role")
+    reader_group = topo_ctx.get("reader_group")
+    if reader_role_access is None:
+        return True
+
+    if msg_ch != "direct":
+        if msg_ch not in reader_role_access.read:
+            return False
+        ch_spec = active_topology.channels.get(msg_ch)
+        if ch_spec is not None and ch_spec.allowed_roles and reader_role not in ch_spec.allowed_roles:
+            return False
+
+    if (
+        active_topology.preset == "peer_to_peer_groups"
+        and active_topology.num_groups > 1
+        and not bool(msg.get("owner_override"))
+    ):
+        is_global_reader = reader_role == "coordinator" or "all" in reader_role_access.read
+        if not is_global_reader:
+            msg_group = str(msg.get("topology_group") or "").strip().lower() or None
+            msg_role = str(msg.get("topology_role") or "").strip() or None
+            if msg_ch == "group":
+                if not reader_group or not msg_group or msg_group != reader_group:
+                    return False
+            elif msg_ch in ("bridge", "direct"):
+                if not topo_mod.check_group_edge_allowed(
+                    active_topology,
+                    msg_group,
+                    reader_group,
+                    src_role=msg_role,
+                    dst_role=reader_role,
+                ):
+                    return False
+    return True
+
+
+def _apply_topology_read_caps(
+    items: list[dict[str, Any]],
+    topo_ctx: dict[str, Any],
+    *,
+    newest_first: bool = False,
+) -> list[dict[str, Any]]:
+    """Enforce role ``max_read`` and ``max_read_chars`` consistently across board readers."""
+    reader_role_access = topo_ctx.get("reader_role_access")
+    if reader_role_access is None or topo_ctx.get("owner_override"):
+        return items
+    max_r = int(reader_role_access.max_read)
+    max_rc = int(reader_role_access.max_read_chars)
+    if max_r <= 0 or max_rc <= 0:
+        return []
+    ordered = items[:max_r] if newest_first else items[-max_r:]
+    if newest_first:
+        total_chars = 0
+        kept: list[dict[str, Any]] = []
+        for item in ordered:
+            item_chars = len(str(item.get("raw_message") or item.get("message") or ""))
+            if total_chars + item_chars > max_rc:
+                break
+            total_chars += item_chars
+            kept.append(item)
+        return kept
+    total_chars = 0
+    kept_rev: list[dict[str, Any]] = []
+    for item in reversed(ordered):
+        item_chars = len(str(item.get("raw_message") or item.get("message") or ""))
+        if total_chars + item_chars > max_rc:
+            break
+        total_chars += item_chars
+        kept_rev.append(item)
+    kept_rev.reverse()
+    return kept_rev
+
+
 def read_messages(
     repo_root: Path | str,
     *,
@@ -5495,6 +5912,8 @@ def read_messages(
     role: str | None = None,
     viewer_scope: str | None = None,
     topology_file: Path | str | None = None,
+    allow_owner_override: bool = True,
+    _record_denial: bool = True,
 ) -> list[dict[str, Any]]:
     """Read board messages (active or a specific archive), computing local trust tiers and fencing peer content."""
     norm_kind: str | None = None
@@ -5504,67 +5923,23 @@ def read_messages(
             raise ValueError(f"--kind must be one of {', '.join(VALID_MESSAGE_KINDS)}")
     root = resolve_primary_repo_root(repo_root)
     bdir = board_dir(root)
+    _, team_cfg, eff_local, protected_paths = _resolve_read_security_ctx(root, local_handle=local_handle)
     # Strictly outside any lock: load declarative topology & sender bindings when configured.
-    topo_mod, active_topology, topo_bindings = _load_topology_outside_lock(root, topology_file=topology_file)
-    reader_role_access: Any = None
-    clean_channel = str(channel or "").strip() or None
-    eff_viewer_scope = str(viewer_scope).strip().lower() if viewer_scope is not None and str(viewer_scope).strip() else None
-    if active_topology is not None and topo_mod is not None and for_agent:
-        clean_reader = for_agent.strip()
-        raw_reader_role = str(role).strip() if role is not None and str(role).strip() else None
-        eff_binding = sender_binding if sender_binding is not None else topo_bindings.get(clean_reader)
-        bound_ok, bound_err = topo_mod.verify_sender_binding(
-            eff_binding,
-            agent_id=clean_reader,
-            claimed_role=raw_reader_role,
-            expected_epoch=active_topology.epoch,
-            topology=active_topology,
-        )
-        bound_role: str | None = None
-        if bound_ok and eff_binding is not None:
-            bound_role = eff_binding.role
-        elif (
-            not active_topology.enforce_sender_binding
-            and eff_binding is None
-            and raw_reader_role
-            and raw_reader_role in active_topology.roles
-        ):
-            bound_ok = True
-            bound_role = raw_reader_role
-        if not bound_ok or bound_role is None:
-            dec = topo_mod.evaluate_topology_access_gate("read", False, False, True, True, True, True)
-            audit_row = topo_mod.build_denial_audit_row(
-                reason="spoofed_sender",
-                decision=dec,
-                agent_id=clean_reader,
-                role=raw_reader_role,
-                action_kind="read",
-                channel=clean_channel,
-                topology_epoch=active_topology.epoch,
-                detail=f"Reader {clean_reader!r} failed host identity binding ({bound_err}).",
-            )
-            topo_mod.record_denial_audit(root, audit_row, bdir=bdir)
-            raise BoardPolicyError(f"Topology {dec} (spoofed_sender): {bound_err}")
-        reader_role_access = active_topology.roles[bound_role]
-        if clean_channel is not None:
-            ch_spec = active_topology.channels.get(clean_channel)
-            allowed = clean_channel in reader_role_access.read and (
-                ch_spec is None or not ch_spec.allowed_roles or bound_role in ch_spec.allowed_roles
-            )
-            if not allowed:
-                dec = topo_mod.evaluate_topology_access_gate("read", False, True, False, True, True, True)
-                audit_row = topo_mod.build_denial_audit_row(
-                    reason="channel_disallowed",
-                    decision=dec,
-                    agent_id=clean_reader,
-                    role=bound_role,
-                    action_kind="read",
-                    channel=clean_channel,
-                    topology_epoch=active_topology.epoch,
-                    detail=f"Role {bound_role!r} cannot read channel {clean_channel!r}.",
-                )
-                topo_mod.record_denial_audit(root, audit_row, bdir=bdir)
-                raise BoardPolicyError(f"Topology {dec} (channel_disallowed): role {bound_role!r} cannot read {clean_channel!r}")
+    topo_ctx = _resolve_topology_read_ctx(
+        root,
+        bdir,
+        for_agent=for_agent,
+        role=role,
+        sender_binding=sender_binding,
+        channel=channel,
+        viewer_scope=viewer_scope,
+        topology_file=topology_file,
+        user=user,
+        local_handle=eff_local,
+        team_cfg=team_cfg,
+        allow_owner_override=allow_owner_override,
+        record_denial=_record_denial,
+    )
     if archive_id:
         messages = _load_archive_messages_unlocked(bdir, archive_id)
     else:
@@ -5591,7 +5966,7 @@ def read_messages(
     agent_epics: set[str] = set()
     if for_agent and _messages_have_epic_target(messages):
         agent_epics = _resolve_agent_epics_unlocked(bdir, for_agent, alias_tokens=alias_tokens)
-    _, team_cfg, eff_local, protected_paths = _resolve_read_security_ctx(root, local_handle=local_handle)
+    allow_ch_targets = bool(topo_ctx["active"] or topo_ctx["clean_channel"] is not None)
     out: list[dict[str, Any]] = []
     for idx, msg in enumerate(messages):
         if for_agent and not _message_targets_agent(
@@ -5599,6 +5974,7 @@ def read_messages(
             for_agent,
             alias_tokens=alias_tokens,
             agent_epics=agent_epics,
+            allow_channel_targets=allow_ch_targets,
         ):
             continue
         if for_agent and unread_only and _is_own_message(
@@ -5614,18 +5990,8 @@ def read_messages(
             msg, idx, cursor_ts=cursor_ts, cursor_id=cursor_id, cursor_idx=cursor_idx
         ):
             continue
-        if active_topology is not None and topo_mod is not None:
-            msg_ch = str(msg.get("channel") or "").strip() or (
-                "all" if _is_broadcast_policy_target(msg.get("to")) else "direct"
-            )
-            if clean_channel is not None and msg_ch != clean_channel:
-                continue
-            if reader_role_access is not None and msg_ch != "direct" and msg_ch not in reader_role_access.read:
-                continue
-            if eff_viewer_scope is not None and not topo_mod.check_scope_monotonic(
-                _event_effective_scope(msg), eff_viewer_scope
-            ):
-                continue
+        if not _topology_message_visible_to_reader(msg, topo_ctx):
+            continue
         out.append(
             _enrich_message_for_read(
                 msg,
@@ -5636,7 +6002,8 @@ def read_messages(
             )
         )
     lim = max(1, int(limit))
-    if reader_role_access is not None:
+    reader_role_access = topo_ctx.get("reader_role_access")
+    if reader_role_access is not None and not topo_ctx.get("owner_override"):
         if reader_role_access.max_read <= 0:
             return []
         lim = min(lim, reader_role_access.max_read)
@@ -5647,19 +6014,7 @@ def read_messages(
         window = out[start:end]
     else:
         window = out[-lim:]
-    if reader_role_access is not None:
-        max_rc = reader_role_access.max_read_chars
-        total_chars = 0
-        kept_rev: list[dict[str, Any]] = []
-        for item in reversed(window):
-            item_chars = len(str(item.get("raw_message") or item.get("message") or ""))
-            if total_chars + item_chars > max_rc:
-                break
-            total_chars += item_chars
-            kept_rev.append(item)
-        kept_rev.reverse()
-        return kept_rev
-    return window
+    return _apply_topology_read_caps(window, topo_ctx, newest_first=False)
 
 
 def _resolve_archive_file_unlocked(bdir: Path, archive_id: str) -> Path:
@@ -5724,8 +6079,15 @@ def read_messages_with_meta(
     uid: str | None = None,
     local_handle: str | None = None,
     fence: bool = True,
+    sender_binding: Any | None = None,
+    channel: str | None = None,
+    role: str | None = None,
+    viewer_scope: str | None = None,
+    topology_file: Path | str | None = None,
+    allow_owner_override: bool = True,
+    _record_denial: bool = True,
 ) -> dict[str, Any]:
-    """Read messages plus pagination & archive metadata, applying local trust tiers and fencing."""
+    """Read messages plus pagination & archive metadata, applying local trust tiers, topology ACLs, and fencing."""
     norm_kind: str | None = None
     if kind is not None and str(kind).strip():
         norm_kind = str(kind).strip().lower()
@@ -5733,6 +6095,22 @@ def read_messages_with_meta(
             raise ValueError(f"--kind must be one of {', '.join(VALID_MESSAGE_KINDS)}")
     root = resolve_primary_repo_root(repo_root)
     bdir = board_dir(root)
+    _, team_cfg, eff_local, protected_paths = _resolve_read_security_ctx(root, local_handle=local_handle)
+    topo_ctx = _resolve_topology_read_ctx(
+        root,
+        bdir,
+        for_agent=for_agent,
+        role=role,
+        sender_binding=sender_binding,
+        channel=channel,
+        viewer_scope=viewer_scope,
+        topology_file=topology_file,
+        user=user,
+        local_handle=eff_local,
+        team_cfg=team_cfg,
+        allow_owner_override=allow_owner_override,
+        record_denial=_record_denial,
+    )
     if archive_id:
         all_source = _load_archive_messages_unlocked(bdir, archive_id)
     else:
@@ -5757,7 +6135,7 @@ def read_messages_with_meta(
     agent_epics: set[str] = set()
     if for_agent and _messages_have_epic_target(all_source):
         agent_epics = _resolve_agent_epics_unlocked(bdir, for_agent, alias_tokens=alias_tokens)
-    _, team_cfg, eff_local, protected_paths = _resolve_read_security_ctx(root, local_handle=local_handle)
+    allow_ch_targets = bool(topo_ctx["active"] or topo_ctx["clean_channel"] is not None)
     matched: list[dict[str, Any]] = []
     for idx, msg in enumerate(all_source):
         if for_agent and not _message_targets_agent(
@@ -5765,6 +6143,7 @@ def read_messages_with_meta(
             for_agent,
             alias_tokens=alias_tokens,
             agent_epics=agent_epics,
+            allow_channel_targets=allow_ch_targets,
         ):
             continue
         if for_agent and unread_only and _is_own_message(
@@ -5780,6 +6159,8 @@ def read_messages_with_meta(
             msg, idx, cursor_ts=cursor_ts, cursor_id=cursor_id, cursor_idx=cursor_idx
         ):
             continue
+        if not _topology_message_visible_to_reader(msg, topo_ctx):
+            continue
         matched.append(
             _enrich_message_for_read(
                 msg,
@@ -5791,10 +6172,31 @@ def read_messages_with_meta(
         )
 
     lim = max(1, int(limit))
+    reader_role_access = topo_ctx.get("reader_role_access")
+    if reader_role_access is not None and not topo_ctx.get("owner_override"):
+        if reader_role_access.max_read <= 0:
+            page: list[dict[str, Any]] = []
+            start = len(matched)
+            off = max(0, int(offset))
+            archives = list_archives(root)
+            return {
+                "source": archive_id or "active",
+                "messages": page,
+                "returned": 0,
+                "total_matched": len(matched),
+                "older_below_fold": start,
+                "offset": off,
+                "limit": 0,
+                "next_offset": None,
+                "archived_chunks": len(archives),
+                "archived_messages": sum(int(a.get("count") or 0) for a in archives),
+                "archive_index_path": f"{BOARD_DIR_NAME}/archive/index.json",
+            }
+        lim = min(lim, reader_role_access.max_read)
     off = max(0, int(offset))
     end = max(0, len(matched) - off) if off > 0 else len(matched)
     start = max(0, end - lim)
-    page = matched[start:end]
+    page = _apply_topology_read_caps(matched[start:end], topo_ctx, newest_first=False)
     archives = list_archives(root)
     return {
         "source": archive_id or "active",
@@ -5917,6 +6319,14 @@ def search_messages(
     limit: int = 30,
     local_handle: str | None = None,
     fence: bool = True,
+    for_agent: str | None = None,
+    sender_binding: Any | None = None,
+    channel: str | None = None,
+    role: str | None = None,
+    viewer_scope: str | None = None,
+    topology_file: Path | str | None = None,
+    allow_owner_override: bool = True,
+    _record_denial: bool = True,
 ) -> list[dict[str, Any]]:
     """Search active board messages and (optionally) all archived board logs newest-first."""
     clean_q = str(query or "").strip()
@@ -5934,11 +6344,46 @@ def search_messages(
     root = resolve_primary_repo_root(repo_root)
     bdir = board_dir(root)
     _, team_cfg, eff_local, protected_paths = _resolve_read_security_ctx(root, local_handle=local_handle)
+    topo_ctx = _resolve_topology_read_ctx(
+        root,
+        bdir,
+        for_agent=for_agent,
+        role=role,
+        sender_binding=sender_binding,
+        channel=channel,
+        viewer_scope=viewer_scope,
+        topology_file=topology_file,
+        local_handle=eff_local,
+        team_cfg=team_cfg,
+        allow_owner_override=allow_owner_override,
+        record_denial=_record_denial,
+    )
     max_hits = max(1, int(limit))
+    reader_role_access = topo_ctx.get("reader_role_access")
+    if reader_role_access is not None and not topo_ctx.get("owner_override"):
+        if reader_role_access.max_read <= 0 or reader_role_access.max_read_chars <= 0:
+            return []
+        max_hits = min(max_hits, reader_role_access.max_read)
+    alias_tokens: set[str] = set()
+    agent_epics: set[str] = set()
+    if for_agent:
+        _ck, _ruid, alias_tokens = _resolve_cursor_identity(bdir, root, agent=for_agent)
+        agent_epics = _resolve_agent_epics_unlocked(bdir, for_agent, alias_tokens=alias_tokens)
+    allow_ch_targets = bool(topo_ctx["active"] or topo_ctx["clean_channel"] is not None)
     hits: list[dict[str, Any]] = []
 
     def _scan_messages_seq(src_id: str, msgs: list[dict[str, Any]]) -> bool:
         for m in reversed(msgs):
+            if for_agent and not _message_targets_agent(
+                m,
+                for_agent,
+                alias_tokens=alias_tokens,
+                agent_epics=agent_epics,
+                allow_channel_targets=allow_ch_targets,
+            ):
+                continue
+            if not _topology_message_visible_to_reader(m, topo_ctx):
+                continue
             if norm_kind and str(m.get("kind") or "note").lower() != norm_kind:
                 continue
             hay = " ".join([
@@ -5946,6 +6391,7 @@ def search_messages(
                 str(m.get("from_agent") or ""),
                 str(m.get("from_user") or ""),
                 str(m.get("to") or ""),
+                str(m.get("channel") or ""),
                 str(m.get("kind") or ""),
                 str(m.get("epic") or ""),
                 str(m.get("card") or ""),
@@ -5967,7 +6413,7 @@ def search_messages(
         return False
 
     if _scan_messages_seq("active", _load_messages_unlocked(bdir)):
-        return hits
+        return _apply_topology_read_caps(hits, topo_ctx, newest_first=True)
 
     if include_archive:
         for arc in list_archives(root):
@@ -5979,8 +6425,8 @@ def search_messages(
             except ValueError:
                 continue
             if _scan_messages_seq(aid, arc_msgs):
-                return hits
-    return hits
+                return _apply_topology_read_caps(hits, topo_ctx, newest_first=True)
+    return _apply_topology_read_caps(hits, topo_ctx, newest_first=True)
 
 
 def _has_unread_escalations(
@@ -8601,23 +9047,32 @@ def active_peer_summary(
     clean_for = (for_agent or "").strip() or None
     peers = [r for r in active if not clean_for or r.get("agent") != clean_for]
     if clean_for:
-        all_unread = read_messages(
-            root,
-            for_agent=clean_for,
-            unread_only=True,
-            limit=MAX_BOARD_MESSAGES,
-            user=user,
-            uid=uid,
-            local_handle=local_handle,
-            fence=True,
-        )
-        priority_directives = [m for m in all_unread if _is_priority_owner_message(m)]
-        if len(all_unread) <= 10:
-            unread = all_unread
-        else:
-            tail = all_unread[-10:]
-            tail_ids = {str(m.get("id") or "") for m in tail}
-            unread = [m for m in priority_directives if str(m.get("id") or "") not in tail_ids] + tail
+        try:
+            all_unread = read_messages(
+                root,
+                for_agent=clean_for,
+                unread_only=True,
+                limit=MAX_BOARD_MESSAGES,
+                user=user,
+                uid=uid,
+                local_handle=local_handle,
+                fence=True,
+                _record_denial=False,
+            )
+            priority_directives = [m for m in all_unread if _is_priority_owner_message(m)]
+            if len(all_unread) <= 10:
+                unread = all_unread
+            else:
+                tail = all_unread[-10:]
+                tail_ids = {str(m.get("id") or "") for m in tail}
+                unread = [m for m in priority_directives if str(m.get("id") or "") not in tail_ids] + tail
+        except BoardPolicyError:
+            # Unbound/restricted peer during `cns claim` must never pollute topology_denials.jsonl
+            # or suppress active peer banners and unacked human priority directives.
+            priority_directives = _unacked_priority_directives_unlocked(
+                root, bdir, active, local_handle=local_handle
+            )
+            unread = list(priority_directives)
     else:
         priority_directives = _unacked_priority_directives_unlocked(
             root, bdir, active, local_handle=local_handle
@@ -8929,6 +9384,7 @@ def _wake_message_matches(
     alias_tokens: set[str],
     epic_id: str | None = None,
     agent_epics: set[str] | None = None,
+    allow_channel_targets: bool = False,
 ) -> bool:
     if _is_own_message(msg, for_agent=clean_agent, resolved_uid=resolved_uid, alias_tokens=alias_tokens):
         return False
@@ -8941,6 +9397,7 @@ def _wake_message_matches(
         alias_tokens=alias_tokens,
         agent_epic=epic_id,
         agent_epics=agent_epics,
+        allow_channel_targets=allow_channel_targets,
     ):
         return True
     raw_to = str(msg.get("to") or "@all").strip()
@@ -8972,6 +9429,7 @@ def _find_unread_for_wake(
     cursors: dict[str, dict[str, str]],
     since_msg_id: str | None = None,
     epic_id: str | None = None,
+    topo_ctx: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     cursor_key, resolved_uid, alias_tokens = _resolve_cursor_identity(bdir, root, agent=clean_agent)
     agent_epics: set[str] = set()
@@ -8984,6 +9442,9 @@ def _find_unread_for_wake(
     explicit_since = str(since_msg_id or "").strip()
     since_idx = next((i for i, m in enumerate(msgs) if m.get("id") == explicit_since), None) if explicit_since else None
     _, team_cfg, eff_local, protected_paths = _resolve_read_security_ctx(root)
+    allow_ch_targets = bool(
+        topo_ctx is not None and (topo_ctx.get("active") or topo_ctx.get("clean_channel") is not None)
+    )
     unread: list[dict[str, Any]] = []
     for idx, msg in enumerate(msgs):
         if since_idx is not None and idx <= since_idx:
@@ -8999,7 +9460,10 @@ def _find_unread_for_wake(
             alias_tokens=alias_tokens,
             epic_id=epic_id,
             agent_epics=agent_epics,
+            allow_channel_targets=allow_ch_targets,
         ):
+            continue
+        if topo_ctx is not None and not _topology_message_visible_to_reader(msg, topo_ctx):
             continue
         unread.append(
             _enrich_message_for_read(
@@ -9010,6 +9474,8 @@ def _find_unread_for_wake(
                 fence=True,
             )
         )
+    if topo_ctx is not None:
+        return _apply_topology_read_caps(unread, topo_ctx, newest_first=False)
     return unread
 
 
@@ -9219,6 +9685,12 @@ def _watch_board_wake_on_message(
     ignore_git_op: bool = False,
     viewer: Any = None,
     registry: Any = None,
+    sender_binding: Any | None = None,
+    channel: str | None = None,
+    role: str | None = None,
+    viewer_scope: str | None = None,
+    topology_file: Path | str | None = None,
+    allow_owner_override: bool = True,
 ) -> tuple[int, dict[str, Any]]:
     ctrl_path = _control_path(bdir)
     msgs_path = _messages_path(bdir)
@@ -9226,6 +9698,20 @@ def _watch_board_wake_on_message(
     events_path = _events_path(bdir)
     presence_path = _presence_path(bdir)
     eff_wt = worktree_path if worktree_path is not None else root
+
+    topo_ctx: dict[str, Any] | None = None
+    if wake_on_message:
+        topo_ctx = _resolve_topology_read_ctx(
+            root,
+            bdir,
+            for_agent=clean_agent,
+            role=role,
+            sender_binding=sender_binding,
+            channel=channel,
+            viewer_scope=viewer_scope,
+            topology_file=topology_file,
+            allow_owner_override=allow_owner_override,
+        )
 
     if viewer is None:
         try:
@@ -9392,6 +9878,7 @@ def _watch_board_wake_on_message(
             cursors=cursors,
             since_msg_id=since_msg_id,
             epic_id=epic_id,
+            topo_ctx=topo_ctx,
         )
         if unread:
             return _wake_payload(unread, ctrl)
@@ -9456,6 +9943,7 @@ def _watch_board_wake_on_message(
                     cursors=cursors,
                     since_msg_id=since_msg_id,
                     epic_id=epic_id,
+                    topo_ctx=topo_ctx,
                 )
                 if unread:
                     return _wake_payload(unread, ctrl)
@@ -9549,6 +10037,12 @@ def watch_board(
     ignore_git_op: bool = False,
     viewer: Any = None,
     registry: Any = None,
+    sender_binding: Any | None = None,
+    channel: str | None = None,
+    role: str | None = None,
+    viewer_scope: str | None = None,
+    topology_file: Path | str | None = None,
+    allow_owner_override: bool = True,
 ) -> tuple[int, dict[str, Any]]:
     """Stat-gated reactive pause, unread-message, or wake-on-release watch loop (zero subprocesses inside polling loop).
 
@@ -9594,6 +10088,12 @@ def watch_board(
             ignore_git_op=ignore_git_op,
             viewer=viewer,
             registry=registry,
+            sender_binding=sender_binding,
+            channel=channel,
+            role=role,
+            viewer_scope=viewer_scope,
+            topology_file=topology_file,
+            allow_owner_override=allow_owner_override,
         )
     ctrl_path = _control_path(bdir)
     msgs_path = _messages_path(bdir)

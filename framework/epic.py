@@ -25221,7 +25221,9 @@ def build_parser(
         bd_post.add_argument("--priority", default=None, choices=("critical", "high", "normal"), help="optional message priority")
         bd_post.add_argument("--reply-to", dest="reply_to", default=None, help="optional parent MSG-... ID to reply to")
         bd_post.add_argument("--thread-id", dest="thread_id", default=None, help="optional explicit thread ID (inherits from --reply-to)")
-        bd_post.add_argument("--role", choices=_eos_board_mod.VALID_PRESENCE_ROLES, default=None, help="optional sender presence role")
+        bd_post.add_argument("--role", default=None, help="optional sender presence or topology role")
+        bd_post.add_argument("--channel", default=None, help="optional topology channel name (e.g., reports, team, status)")
+        bd_post.add_argument("--scope", dest="scope_id", default=None, help="optional PRIV-06 data scope (e.g., public, repo_private, local_private)")
         bd_post.add_argument("--epic", help="optional epic ID")
         bd_post.add_argument("--card", help="optional card ID")
         bd_post.add_argument("--paths", nargs="*", default=[], help="optional related file paths")
@@ -25240,6 +25242,9 @@ def build_parser(
         )
         bd_read.add_argument("--limit", type=int, default=20, help="maximum messages to show (default 20)")
         bd_read.add_argument("--offset", type=int, default=0, help="skip the newest N matching messages to page backwards")
+        bd_read.add_argument("--channel", default=None, help="optional topology channel filter")
+        bd_read.add_argument("--scope", dest="viewer_scope", default=None, help="optional maximum PRIV-06 viewer scope ceiling")
+        bd_read.add_argument("--role", default=None, help="optional claimed topology role for read verification")
         bd_read.add_argument("--archive", dest="archive_id", default=None, help="read a specific archived board chunk (e.g. board-001)")
         bd_read.add_argument("--no-sync", dest="no_sync", action="store_true", help="skip automatic refs/cns/* pull even when sync.auto_refs is true")
         bd_read.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
@@ -25254,6 +25259,10 @@ def build_parser(
         bd_tail.add_argument("--repo", type=Path, default=None, help="repository root")
         bd_search = bd_sub.add_parser("search", help="search active and archived board messages")
         bd_search.add_argument("query", help="search query (all terms must match)")
+        bd_search.add_argument("--for", dest="for_agent", default=None, help="optional reader agent for topology ACL enforcement")
+        bd_search.add_argument("--channel", default=None, help="optional topology channel filter")
+        bd_search.add_argument("--scope", dest="viewer_scope", default=None, help="optional maximum PRIV-06 viewer scope ceiling")
+        bd_search.add_argument("--role", default=None, help="optional claimed topology role")
         bd_search.add_argument("--active-only", action="store_true", help="search only active messages (skip .eos-board/archive/)")
         bd_search.add_argument(
             "--kind",
@@ -26592,7 +26601,7 @@ def build_parser(
     bo_run.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     sim_p = sub.add_parser("sim-lab", help="run the $0 real-process Sim-Lab scenarios or emit a portable CI template")
-    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive"), help="scenario suite: core (7), extended, all (21), multi_silo, cloud, or adaptive (6)")
+    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm"), help="scenario suite: core (7), extended, all, multi_silo, cloud, adaptive (6), or micro_swarm")
     sim_p.add_argument("--live-llm", dest="live_llm", action="store_true", help="opt-in live LLM hook for adaptive Lean proof campaign (default: $0.00 deterministic)")
     sim_p.add_argument("--emit-template", dest="emit_template", type=Path, default=None, help="write a portable $0 Sim-Lab template into <dir>")
     sim_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
@@ -27573,7 +27582,7 @@ def build_parser(
         else:
             sp_p.add_argument("--epic", default=None, help="optional epic folder or ID")
         sp_p.add_argument("--team", default=None, help="optional named agent team slug")
-        sp_p.add_argument("--topology", dest="panel_topology", default=None, help="optional topology preset (peer_to_peer_groups, hierarchical, debate, relay) or YAML file path")
+        sp_p.add_argument("--topology", dest="panel_topology", default=None, help="optional topology preset (auto, formal_debate, roundtable, open_dialectic, advisory_review, peer_to_peer_groups, hierarchical, debate, relay) or YAML file path")
         sp_p.add_argument("--repo", type=Path, default=None, help="repository root")
         sp_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
@@ -27733,10 +27742,17 @@ def build_parser(
         topo_pl.add_argument("--max-rounds", dest="max_rounds", type=int, default=6, help="max rounds 1..64 (default: 6)")
         topo_pl.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
         topo_pl.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+        topo_bd = topo_sub.add_parser("bind", help="register host-bound (agent_id, role, group_id) sender identity (S4)")
+        topo_bd.add_argument("--agent", dest="agent_id", required=True, help="agent identifier to bind")
+        topo_bd.add_argument("--role", required=True, help="topology role to bind")
+        topo_bd.add_argument("--group", dest="group_id", default=None, help="optional group id (g0..g63) for peer_to_peer_groups")
+        topo_bd.add_argument("--epoch", dest="topology_epoch", type=int, default=None, help="optional explicit topology epoch")
+        topo_bd.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+        topo_bd.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     elif _want_help or not _argv:
         sub.add_parser(
             "topology",
-            help="declarative per-role communication topologies & budget gates (check|plan|status)",
+            help="declarative per-role communication topologies & budget gates (check|plan|status|bind)",
         )
     if _full_parser or (_argv and "micro-swarm" in _tok_set):
         msw_p = sub.add_parser("micro-swarm", help="dry-run or execute opt-in bounded small-model micro-swarm bursts")
@@ -30887,6 +30903,8 @@ def _main_bound(
                         reply_to=args.reply_to,
                         thread_id=args.thread_id,
                         role=args.role,
+                        channel=getattr(args, "channel", None),
+                        scope_id=getattr(args, "scope_id", None),
                         tool=auto_tool,
                         session_id=eff_sid,
                         epic=args.epic,
@@ -30945,6 +30963,9 @@ def _main_bound(
                         limit=args.limit,
                         offset=args.offset,
                         archive_id=args.archive_id,
+                        channel=getattr(args, "channel", None),
+                        viewer_scope=getattr(args, "viewer_scope", None),
+                        role=getattr(args, "role", None),
                     )
                     msgs = meta["messages"]
                     if args.as_json:
@@ -31008,6 +31029,10 @@ def _main_bound(
                         include_archive=not args.active_only,
                         kind=args.kind,
                         limit=args.limit,
+                        for_agent=getattr(args, "for_agent", None),
+                        channel=getattr(args, "channel", None),
+                        viewer_scope=getattr(args, "viewer_scope", None),
+                        role=getattr(args, "role", None),
                     )
                     if args.as_json:
                         print(json.dumps({"query": args.query, "count": len(hits), "hits": hits}, indent=2))
@@ -33756,8 +33781,13 @@ def _main_bound(
                 import cns_topology as _cns_topo  # noqa: PLC0415
 
                 try:
-                    if raw_panel_topo in _cns_topo.VALID_PRESETS and raw_panel_topo != "custom":
-                        panel_topo = _cns_topo.build_preset_topology(raw_panel_topo)
+                    clean_pt = raw_panel_topo.lower()
+                    if clean_pt == "auto":
+                        panel_topo = _cns_topo.build_panel_topology(str(args.panel_format))
+                    elif clean_pt in _cns_topo.PANEL_FORMAT_TO_TOPOLOGY_PRESET:
+                        panel_topo = _cns_topo.build_panel_topology(clean_pt)
+                    elif clean_pt in _cns_topo.VALID_PRESETS and clean_pt != "custom":
+                        panel_topo = _cns_topo.build_preset_topology(clean_pt)
                     else:
                         panel_topo = _cns_topo.load_topology(repo_root, topology_file=raw_panel_topo)
                         if panel_topo is None:
@@ -33829,6 +33859,25 @@ def _main_bound(
                             )
                         else:
                             print("topology status: not configured (Tier-0 unrestricted default)")
+                    return 0
+                if args.topology_cmd == "bind":
+                    binding = _cns_topo.register_sender_binding(
+                        repo_root,
+                        agent_id=args.agent_id,
+                        role=args.role,
+                        group_id=getattr(args, "group_id", None),
+                        topology_epoch=getattr(args, "topology_epoch", None),
+                        source="cli",
+                    )
+                    out_b = {"ok": True, "binding": binding.to_dict()}
+                    if args.as_json:
+                        print(json.dumps(out_b, indent=2))
+                    else:
+                        grp_s = f" group={binding.group_id}" if binding.group_id else ""
+                        print(
+                            f"topology bound: agent={binding.agent_id} role={binding.role}{grp_s} "
+                            f"epoch={binding.topology_epoch}"
+                        )
                     return 0
                 if args.topology_cmd == "plan":
                     preset_arg = str(getattr(args, "preset", None) or "").strip()

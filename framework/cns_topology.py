@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import threading
 from typing import Any, Mapping, Sequence
 
 try:
@@ -503,12 +504,31 @@ def check_group_edge_allowed(
     topology: TopologySpec,
     src_group: str | None,
     dst_group: str | None,
+    *,
+    src_role: str | None = None,
+    dst_role: str | None = None,
 ) -> bool:
-    """Enforce chord-expander bridge reachability in ``peer_to_peer_groups`` topologies."""
+    """Enforce chord-expander bridge reachability in ``peer_to_peer_groups`` topologies.
+
+    Fails closed when ``preset == 'peer_to_peer_groups'`` and ``num_groups > 1``
+    if either endpoint lacks a group_id and is not a coordinator / all-channel role.
+    """
     if topology.preset != "peer_to_peer_groups" or topology.num_groups <= 1:
         return True
-    if not src_group or not dst_group:
+
+    def _is_all_channel_or_coordinator(role_name: str | None) -> bool:
+        if not role_name:
+            return False
+        clean_r = str(role_name).strip()
+        if clean_r == "coordinator":
+            return True
+        racc = topology.roles.get(clean_r)
+        return bool(racc is not None and "all" in racc.read and "all" in racc.post)
+
+    if _is_all_channel_or_coordinator(src_role) or _is_all_channel_or_coordinator(dst_role):
         return True
+    if not src_group or not dst_group:
+        return False
     sg = str(src_group).strip().lower()
     dg = str(dst_group).strip().lower()
     if sg == dg:
@@ -1123,23 +1143,62 @@ def load_topology(
     # 3. Inline topology block in cns/cns_repo_config.yaml
     cfg: Mapping[str, Any] | None = cfg_data
     if cfg is None:
+        # Check standard repo config locations up front so symlinked or broken-symlink
+        # config files (including symlinked parent dirs like cns/) fail closed.
+        for rel_parts in (
+            ("cns", "cns_repo_config.yaml"),
+            ("eos", "cns_repo_config.yaml"),
+            ("eos", "eos_repo_config.yaml"),
+            ("framework", "cns_repo_config.yaml"),
+            ("framework", "eos_repo_config.yaml"),
+        ):
+            cand = root.joinpath(*rel_parts)
+            if cand.is_symlink() or cand.exists():
+                _assert_no_symlink_components(cand, stop_at=root)
+                break
         cfg_file = cns_config.resolve_repo_config_file(root)
-        if cfg_file is None or not cfg_file.is_file():
+        if cfg_file is None:
             return None
-        if cfg_file.is_symlink():
+        _assert_no_symlink_components(cfg_file, stop_at=root)
+        if not cfg_file.is_file():
             return None
-        try:
-            reg = cns_storage.StoreRegistry.for_repo(root)
-            prov = reg.get_provider(cns_storage.DEFAULT_MOUNT)
-            raw_bytes, _trunc = prov.read_local_path_bounded(
-                cfg_file.resolve(),
-                viewer=cns_storage.ViewerContext.local_cli(),
-                max_bytes=MAX_TOPOLOGY_FILE_BYTES * 4,
+        resolved_cfg = cfg_file.resolve()
+        if resolved_cfg != root and not str(resolved_cfg).startswith(str(root) + "/"):
+            raise TopologyValidationError(
+                f"Repo config path escapes root {root}: {cfg_file}"
             )
-            loaded = cns_config.yaml_safe_load(raw_bytes.decode("utf-8", errors="replace"))
-            cfg = loaded if isinstance(loaded, Mapping) else {}
-        except Exception:  # noqa: BLE001
+        reg = cns_storage.StoreRegistry.for_repo(root)
+        prov = reg.get_provider(cns_storage.DEFAULT_MOUNT)
+        raw_bytes, truncated = prov.read_local_path_bounded(
+            resolved_cfg,
+            viewer=cns_storage.ViewerContext.local_cli(),
+            max_bytes=MAX_TOPOLOGY_FILE_BYTES * 4,
+        )
+        if truncated:
+            raise TopologyValidationError(
+                f"Repo config file {cfg_file.name} exceeds max size "
+                f"({MAX_TOPOLOGY_FILE_BYTES * 4} bytes) while loading topology"
+            )
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        has_inline_topo_marker = bool(re.search(r"(?m)^\s*topology\s*:", raw_text))
+        try:
+            loaded = cns_config.yaml_safe_load(raw_text)
+        except Exception as exc:  # noqa: BLE001
+            if has_inline_topo_marker:
+                raise TopologyValidationError(
+                    f"Malformed YAML in {cfg_file.name} with inline topology block: {exc}"
+                ) from exc
             return None
+        if loaded is None:
+            cfg = {}
+        elif not isinstance(loaded, Mapping):
+            if has_inline_topo_marker:
+                raise TopologyValidationError(
+                    f"Repo config file {cfg_file.name} must contain a top-level YAML mapping"
+                )
+            cfg = {}
+        else:
+            cfg = loaded
 
     inline_topo = cfg.get("topology") if isinstance(cfg, Mapping) else None
     if inline_topo is None:
@@ -1150,6 +1209,9 @@ def load_topology(
 # ---------------------------------------------------------------------------
 # Host-Bound Sender Identity & Sanitized Denial Audit Persistence (Zero Raw IO)
 # ---------------------------------------------------------------------------
+
+_BINDINGS_LOCK = threading.Lock()
+_BINDINGS_CAS_MAX_RETRIES: int = 16
 
 
 def _resolve_board_dir_for_topology(repo_root: Path, *, for_write: bool = False) -> Path:
@@ -1216,19 +1278,49 @@ def register_sender_binding(
     )
     bdir = _resolve_board_dir_for_topology(root, for_write=True)
     path = bdir / DEFAULT_BINDINGS_FILENAME
-    existing = _load_bindings_raw(root, bdir)
-    existing[clean_agent] = binding.to_dict()
     _mod, prov = _spi_provider(root)
     ref = _spi_ref(prov, root, path)
-    payload = json.dumps({"schema_version": 1, "bindings": existing}, indent=2, sort_keys=True) + "\n"
-    prov.write_cas(
-        ref,
-        payload,
-        expected_version=cns_storage.UNCONDITIONAL,
-        scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
-        mode=0o600,
-    )
-    return binding
+    viewer = cns_storage.ViewerContext.local_cli()
+    with _BINDINGS_LOCK:
+        for _attempt in range(_BINDINGS_CAS_MAX_RETRIES):
+            try:
+                read_res = prov.read(ref, viewer=viewer, max_bytes=256 * 1024)
+            except cns_storage.ArtifactNotFoundError:
+                expected_ver: Any = cns_storage.CREATE_IF_ABSENT
+                existing: dict[str, Any] = {}
+            else:
+                if isinstance(read_res, cns_storage.Readable):
+                    expected_ver = read_res.version_token
+                    raw_txt = (
+                        read_res.content
+                        if isinstance(read_res.content, str)
+                        else read_res.content.decode("utf-8", errors="replace")
+                    )
+                    try:
+                        parsed = json.loads(raw_txt)
+                        raw_b = parsed.get("bindings") if isinstance(parsed, dict) else None
+                        existing = dict(raw_b) if isinstance(raw_b, dict) else {}
+                    except Exception:  # noqa: BLE001
+                        existing = {}
+                else:
+                    raise TopologyError("Cannot read host sender bindings under current viewer scope")
+            existing[clean_agent] = binding.to_dict()
+            payload = (
+                json.dumps({"schema_version": 1, "bindings": existing}, indent=2, sort_keys=True)
+                + "\n"
+            )
+            try:
+                prov.write_cas(
+                    ref,
+                    payload,
+                    expected_version=expected_ver,
+                    scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+                    mode=0o600,
+                )
+                return binding
+            except cns_storage.VersionConflictError:
+                continue
+    raise TopologyError("Concurrent sender binding update contention; retry register_sender_binding")
 
 
 def _load_bindings_raw(repo_root: Path, bdir: Path) -> dict[str, dict[str, Any]]:

@@ -300,6 +300,17 @@ def test_post_intake_notice_metadata_only_routing_and_10s_coalescing(tmp_path: P
         assert m["quarantined"] is True
         assert m["auto_dispatch"] is False
 
+    # 5. End-to-end cns_intake.create_intake_drop notifies board without NameError
+    drop_res = cns_intake.create_intake_drop(
+        repo,
+        title="Live intake board alert check",
+        body="Should emit quarantined board notice cleanly.",
+        source_channel="email_gmail",
+    )
+    assert drop_res.get("board_notified") is True, f"Board notification failed: {drop_res}"
+    msgs_final = cns_board._read_messages_readonly(cns_board.board_dir(repo) / "messages.jsonl")
+    assert any(drop_res["card_id"] in str(m.get("message") or "") for m in msgs_final)
+
 
 # ---------------------------------------------------------------------------
 # 3. $0 --watch-inbox Fallback (EXIT_NEW_INBOX_DROP = 13, >=5s Floor, 0 Subproc)

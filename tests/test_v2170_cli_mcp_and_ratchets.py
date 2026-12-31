@@ -440,3 +440,252 @@ def test_v217_ratchet_negative_catches_drift(tmp_path: Path, monkeypatch: pytest
     assert "reject_untrusted_lan_pin_fields" in joined
     assert "allow_private_lan_replicas" in joined
     assert "export_cns_tables_to_lean.py missing" in joined
+
+
+# ---------------------------------------------------------------------------
+# 6. Cross-Seam Remediation Regressions (CLI bind/board/panel/sim-lab, MCP ActionPolicy & AST Ratchet)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_topology_bind_board_channel_panel_auto_and_simlab_suite(tmp_path: Path) -> None:
+    """P1 #4: cns topology bind, cns board post/read/search --channel/--scope, panel --topology auto, sim-lab micro_swarm."""
+    repo = _init_repo(tmp_path, "cli_bind_panel")
+    (repo / "cns" / "topology.yaml").write_text(
+        "schema_version: 1\npreset: hierarchical\nepoch: 2\nenforce_sender_binding: true\n",
+        encoding="utf-8",
+    )
+
+    # 1. cns topology bind CLI registers host sender bindings
+    b_w1 = _run_cli(repo, "topology", "bind", "--agent", "w1", "--role", "worker", "--repo", str(repo), "--json")
+    assert b_w1.returncode == 0, b_w1.stderr + b_w1.stdout
+    assert json.loads(b_w1.stdout)["binding"]["role"] == "worker"
+
+    b_d1 = _run_cli(repo, "topology", "bind", "--agent", "d1", "--role", "director", "--repo", str(repo), "--json")
+    assert b_d1.returncode == 0, b_d1.stderr + b_d1.stdout
+    assert json.loads(b_d1.stdout)["binding"]["topology_epoch"] == 2
+
+    # 2. cns board post --channel reports --scope public works end-to-end
+    p_res = _run_cli(
+        repo,
+        "board",
+        "post",
+        "--from",
+        "w1",
+        "--to",
+        "#reports",
+        "--channel",
+        "reports",
+        "--scope",
+        "public",
+        "--message",
+        "CLI bound report",
+        "--repo",
+        str(repo),
+        "--json",
+    )
+    assert p_res.returncode == 0, p_res.stderr + p_res.stdout
+    posted = json.loads(p_res.stdout)
+    assert posted["channel"] == "reports"
+    assert posted["scope_id"] == "public"
+
+    # Authorized director reads via cns board read --for d1 --channel reports
+    r_d1 = _run_cli(
+        repo,
+        "board",
+        "read",
+        "--for",
+        "d1",
+        "--channel",
+        "reports",
+        "--repo",
+        str(repo),
+        "--json",
+    )
+    assert r_d1.returncode == 0, r_d1.stderr + r_d1.stdout
+    assert len(json.loads(r_d1.stdout)["messages"]) == 1
+
+    # Unauthorized worker denied on cns board read --for w1 --channel reports
+    r_w1 = _run_cli(
+        repo,
+        "board",
+        "read",
+        "--for",
+        "w1",
+        "--channel",
+        "reports",
+        "--repo",
+        str(repo),
+        "--json",
+    )
+    assert r_w1.returncode != 0
+
+    # 3. MCP cns_board_post accepts role, channel, scope_id (works with enforce_sender_binding: false too)
+    (repo / "cns" / "topology.yaml").write_text(
+        "schema_version: 1\npreset: hierarchical\nepoch: 3\nenforce_sender_binding: false\n",
+        encoding="utf-8",
+    )
+    srv = cns_mcp.EosMcpServer(repo, profile="core", agent="mcp-worker")
+    is_err, post_out = _call_mcp(
+        srv,
+        "cns_board_post",
+        {
+            "message": "MCP role+channel post",
+            "to": "#reports",
+            "role": "worker",
+            "channel": "reports",
+            "scope_id": "public",
+        },
+    )
+    assert is_err is False, post_out
+    assert post_out["message"]["channel"] == "reports"
+    assert post_out["message"]["scope_id"] == "public"
+
+    # 4. cns panel --topology auto and --topology <panel_format> wire build_panel_topology
+    pan_auto = _run_cli(
+        repo,
+        "panel",
+        "plan",
+        "--topic",
+        "Auto panel topology",
+        "--format",
+        "formal_debate",
+        "--topology",
+        "auto",
+        "--repo",
+        str(repo),
+        "--json",
+    )
+    assert pan_auto.returncode == 0, pan_auto.stderr
+    pan_auto_data = json.loads(pan_auto.stdout)
+    assert pan_auto_data["topology_preset"] == "debate"
+    assert pan_auto_data["topology"]["source"] == "panel:formal_debate"
+
+    pan_fmt = _run_cli(
+        repo,
+        "panel",
+        "plan",
+        "--topic",
+        "Format panel topology",
+        "--topology",
+        "roundtable",
+        "--repo",
+        str(repo),
+        "--json",
+    )
+    assert pan_fmt.returncode == 0, pan_fmt.stderr
+    pan_fmt_data = json.loads(pan_fmt.stdout)
+    assert pan_fmt_data["topology_preset"] == "peer_to_peer_groups"
+    assert pan_fmt_data["topology"]["source"] == "panel:roundtable"
+
+    # 5. sim-lab --suite choices include "micro_swarm"
+    import epic as epic_mod  # noqa: PLC0415
+
+    parser = epic_mod.build_parser(_argv=["sim-lab", "--suite", "micro_swarm"])
+    parsed = parser.parse_args(["sim-lab", "--suite", "micro_swarm"])
+    assert parsed.suite == "micro_swarm"
+
+
+def test_mcp_micro_swarm_action_policy_dry_run_and_item_scope_join(tmp_path: Path) -> None:
+    """Plane 1 P1 #2 (MCP side): opt_in=False skips spend ActionPolicy; opt_in=True joins item scopes (default public)."""
+    repo = _init_repo(tmp_path, "mcp_ap_msw")
+    (repo / "cns" / "action_policy.yaml").write_text(
+        "schema_version: 1\n"
+        "default_effect: deny\n"
+        "rules:\n"
+        "  - id: forbid_private_msw\n"
+        "    effect: forbid\n"
+        "    tools: [cns_micro_swarm_run]\n"
+        "    effect_classes: [spend]\n"
+        "    scopes: [local_private]\n"
+        "  - id: permit_public_msw\n"
+        "    effect: permit\n"
+        "    tools: [cns_micro_swarm_run]\n"
+        "    effect_classes: [spend]\n"
+        "    scopes: [public]\n",
+        encoding="utf-8",
+    )
+    srv = cns_mcp.EosMcpServer(repo, profile="full", agent="lead")
+
+    # 1. $0 dry-run (opt_in=False / omitted) MUST NOT block even when local_private is forbidden by spend policy
+    is_err, dry_res = _call_mcp(
+        srv,
+        "cns_micro_swarm_run",
+        {
+            "primitive": "triage",
+            "opt_in": False,
+            "scope_id": "local_private",
+            "items": [{"prompt": "dry run item", "scope_id": "local_private"}],
+        },
+    )
+    assert is_err is False, dry_res
+    assert dry_res["mode"] == "dry_run"
+    assert dry_res["network_calls"] == 0
+
+    # 2. Item-level scope_id smuggling (top-level public, item local_private) MUST be caught and denied by ActionPolicy
+    is_err_smug, smug_res = _call_mcp(
+        srv,
+        "cns_micro_swarm_run",
+        {
+            "primitive": "triage",
+            "opt_in": True,
+            "scope_id": "public",
+            "items": [{"prompt": "secret", "scope_id": "local_private"}],
+        },
+    )
+    assert is_err_smug is True
+    assert smug_res.get("error_type") == "ActionPolicyDeniedError"
+    assert smug_res.get("scope_id") == "local_private"
+    assert smug_res.get("gate_decision") == "deny_forbid"
+
+    # 3. Omitting top-level scope_id on opt_in=True defaults to "public" (NOT "repo_private") so public permit rule passes
+    _is_err_pub, pub_res = _call_mcp(
+        srv,
+        "cns_micro_swarm_run",
+        {
+            "primitive": "triage",
+            "opt_in": True,
+            "items": [{"prompt": "public item"}],
+        },
+    )
+    # Passes ActionPolicy (not ActionPolicyDeniedError; proceeds into run_micro_swarm gate)
+    assert pub_res.get("error_type") != "ActionPolicyDeniedError", pub_res
+
+
+def test_lean_exporter_docstring_honest_counts_and_undefined_global_ratchet(tmp_path: Path) -> None:
+    """P2 #10: Exact Lean parity counts in exporter docstring + permanent AST undefined-global ratchet."""
+    doc = export_cns_tables_to_lean.__doc__ or ""
+    assert "118/119" in doc
+    assert "78/119" in doc
+    assert "41/119" in doc
+    assert "1/119" in doc
+    assert "by rfl" in doc
+
+    # Positive check on live repo: 0 undefined globals across all 6 target modules
+    live_errs: list[str] = []
+    check_cns_invariants.check_v217_undefined_globals_ratchet(live_errs)
+    assert live_errs == [], f"Unexpected undefined globals: {live_errs}"
+
+    # Negative check: catches stray undefined variable like topo_stamp, ignores future annotations
+    fake = tmp_path / "undef_repo"
+    (fake / "framework").mkdir(parents=True)
+    (fake / "framework" / "cns_board.py").write_text(
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    from foo import TypeOnlyHint\n"
+        "def ok_fn(x: TypeOnlyHint) -> int:\n"
+        "    return 1\n"
+        "def broken_fn(entry: dict) -> None:\n"
+        "    if topo_stamp:\n"
+        "        entry.update(topo_stamp)\n",
+        encoding="utf-8",
+    )
+    neg_errs: list[str] = []
+    check_cns_invariants.check_v217_undefined_globals_ratchet(
+        neg_errs,
+        repo_root=fake,
+        target_rel_paths=("framework/cns_board.py",),
+    )
+    assert len(neg_errs) == 1
+    assert "topo_stamp" in neg_errs[0]
+    assert "TypeOnlyHint" not in neg_errs[0]

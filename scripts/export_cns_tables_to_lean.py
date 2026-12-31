@@ -6,13 +6,16 @@ evaluates the real Python functions across their complete finite input spaces â€
 zero hand-copied truth tables.
 
 Verification boundary (honest framing):
-- 118 of 119 renderers emit exhaustive Lean match tables directly from live Python
-  gate functions and prove equivalence against independent Lean ``eval*Model``
-  specifications (``theorem table_eq_model`` / ``table_matches_model``). Those
-  ``eval*Model`` functions are Lean-side specifications, NOT Python AST extractions.
-- ``render_a2a_profile_gate_matrix_lean()`` (8,192 states) validates all states
-  against live ``cns_a2a`` contract helpers/invariants (no Python-side duplicate
-  ``_ref_model`` shadow) and emits paired Lean model/wrapper definitions so
+- 118/119 renderers emit exhaustive Lean match tables directly from live Python
+  gate functions (78/119 prove equivalence against independent Lean ``eval*Model``
+  specifications via ``theorem table_eq_model`` / ``table_matches_model``;
+  41/119 prove direct domain safety theorems without a separate ``eval*Model``).
+  Those ``eval*Model`` functions are Lean-side specifications, NOT Python AST
+  extractions.
+- 1/119 (``render_a2a_profile_gate_matrix_lean()`` -> ``A2aProfileGateMatrix.lean``,
+  8,192 states) validates all states against live ``cns_a2a`` contract
+  helpers/invariants (no Python-side duplicate ``_ref_model`` shadow) and emits
+  live-bound ``by rfl`` paired Lean model/wrapper definitions so
   ``A2aProfileGateMatrix.lean`` stays compact; see that function's comment for the
   remaining AST/table-extraction boundary.
 

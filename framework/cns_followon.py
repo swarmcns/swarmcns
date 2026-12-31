@@ -223,8 +223,8 @@ _FO_SUMMARY_BULLET_RE = re.compile(
     r"|ref(?:erence)?"
     r"|summary\s+of\s+(?:already[- ]+tracked|open|existing|previously[- ]+filed)\s+(?:follow-?ons?|items?)"
     r"|tracked(?:\s+(?:as|in|under|via))?"
-    r"|pre-?existing(?:\s+follow-?on)?(?=\s+`?FO-\d{8}-\d+\b))"
-    r"(?:\*\*|`|\])*\s*(?:[:\u2014\u2013-]|\s)\s*.*?\bFO-\d{8}-\d+\b",
+    r"|pre-?existing(?:\s+follow-?on)?)"
+    r"(?:\*\*|`|\])*\s*(?:[:\u2014\u2013-]\s*|\s+)(?:\*\*|`|\[)*FO-\d{8}-\d+\b",
     re.IGNORECASE,
 )
 _LEADING_CARD_ID_RE = re.compile(

@@ -554,3 +554,296 @@ def test_read_caps_stale_epoch_and_describe_status(tmp_path: Path) -> None:
     assert status["epoch"] == 3
     assert status["denial_count"] >= 1
 
+
+# ---------------------------------------------------------------------------
+# 6. Cross-Seam Remediation Regressions (v2.17.0 Plane 2 P0/P1)
+# ---------------------------------------------------------------------------
+
+
+def test_channel_delivery_and_unified_topology_read_enforcement(tmp_path: Path) -> None:
+    """P0 #2: #channel posts reach authorized readers; all 4 board readers & MCP snapshot enforce topology."""
+    import cns_mcp  # noqa: PLC0415
+
+    topo = {
+        "schema_version": 1,
+        "preset": "hierarchical",
+        "epoch": 2,
+        "enforce_sender_binding": True,
+    }
+    _init_repo(tmp_path, topo_yaml=yaml.safe_dump(topo))
+    cns_topology.register_sender_binding(tmp_path, agent_id="w1", role="worker")
+    cns_topology.register_sender_binding(tmp_path, agent_id="d1", role="director")
+
+    # 1. Worker posts to #reports; authorized director reads via #reports & unfiltered read
+    cns_board.post_message(tmp_path, from_agent="w1", to="#reports", message="Worker report alpha")
+    d_reports = cns_board.read_messages(tmp_path, for_agent="d1", channel="reports")
+    assert len(d_reports) == 1 and "Worker report alpha" in d_reports[0]["message"]
+    d_all = cns_board.read_messages(tmp_path, for_agent="d1")
+    assert len(d_all) == 1 and "Worker report alpha" in d_all[0]["message"]
+
+    # 2. Director posts confidential messages to @all and #review
+    cns_board.post_message(tmp_path, from_agent="d1", to="@all", message="CONFIDENTIAL all-hands")
+    cns_board.post_message(tmp_path, from_agent="d1", to="#review", message="CONFIDENTIAL review note")
+
+    # Worker lacks 'all' and 'review' read ACLs across ALL 4 board readers
+    assert cns_board.read_messages(tmp_path, for_agent="w1") == []
+    meta_w1 = cns_board.read_messages_with_meta(tmp_path, for_agent="w1")
+    assert meta_w1["messages"] == []
+    assert cns_board.search_messages(tmp_path, "CONFIDENTIAL", for_agent="w1") == []
+    w_code, w_payload = cns_board.watch_board(
+        tmp_path,
+        agent="w1",
+        wake_on_message=True,
+        timeout_seconds=0.05,
+        poll_interval=0.02,
+    )
+    assert w_code == 0 and w_payload["messages"] == []
+
+    # Unbound agent fails closed across read_messages_with_meta, search_messages, and watch_board
+    for fn in (
+        lambda: cns_board.read_messages_with_meta(tmp_path, for_agent="ghost"),
+        lambda: cns_board.search_messages(tmp_path, "CONFIDENTIAL", for_agent="ghost"),
+        lambda: cns_board.watch_board(tmp_path, agent="ghost", wake_on_message=True, timeout_seconds=0.05),
+    ):
+        with pytest.raises(cns_board.BoardPolicyError, match="spoofed_sender"):
+            fn()
+
+    # 3. MCP cns_board_snapshot with omitted for_agent defaults to server.caller_identity/agent (no leak!)
+    srv_w1 = cns_mcp.EosMcpServer(tmp_path, profile="core", agent="w1")
+    resp = srv_w1.handle_message({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "cns_board_snapshot", "arguments": {}},
+    })
+    assert not resp["result"].get("isError", False)
+    snap_data = yaml.safe_load(resp["result"]["content"][0]["text"])
+    assert snap_data["messages"] == []
+
+    # MCP agent cannot bypass topology by spoofing for_agent="owner"
+    resp_spoof = srv_w1.handle_message({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "cns_board_snapshot", "arguments": {"for_agent": "owner"}},
+    })
+    assert resp_spoof["result"].get("isError", False) is True
+
+
+def test_priv06_private_epic_scope_inference_and_pod_filtering(tmp_path: Path) -> None:
+    """P0 #3: post_message infers local_private on private epics/paths; filter_messages_for_pod blocks leaks."""
+    cfg = {
+        "privacy": {"repo_posture": "public"},
+        "pods": {
+            "pods": {
+                "pod-ext": {"role": "cloud_worker", "untrusted": True, "allowed_scopes": ["public"]},
+                "pod-local": {"trust_tier": "trusted", "allowed_scopes": ["public", "repo_private", "local_private"]},
+            }
+        },
+        "topology": {
+            "schema_version": 1,
+            "preset": "custom",
+            "enforce_sender_binding": True,
+            "channels": {
+                "public_out": {"max_scope": "public"},
+                "priv_bus": {"max_scope": "local_private"},
+            },
+            "roles": {
+                "worker": {"read": ["all", "public_out", "priv_bus"], "post": ["all", "public_out", "priv_bus"]},
+            },
+        },
+    }
+    _init_repo(tmp_path, cfg=cfg)
+    priv_epic = tmp_path / "internal" / "private" / "EPIC_099_SEC"
+    (priv_epic / "_cns").mkdir(parents=True, exist_ok=True)
+    (priv_epic / "_cns" / "EPIC.md").write_text("---\nid: EPIC_099_SEC\nvisibility: private\n---\n", encoding="utf-8")
+    (priv_epic / "secret.md").write_text("top secret\n", encoding="utf-8")
+
+    cns_topology.register_sender_binding(tmp_path, agent_id="w1", role="worker")
+
+    # Posting private-epic/private-path onto max_scope: public channel is blocked as scope_widening!
+    with pytest.raises(cns_board.BoardPolicyError, match="scope_widening"):
+        cns_board.post_message(
+            tmp_path,
+            from_agent="w1",
+            to="#public_out",
+            epic="EPIC_099_SEC",
+            paths=["internal/private/EPIC_099_SEC/secret.md"],
+            message="must not widen",
+        )
+
+    # Posting onto local_private channel stamps scope_id="local_private"
+    entry = cns_board.post_message(
+        tmp_path,
+        from_agent="w1",
+        to="#priv_bus",
+        epic="EPIC_099_SEC",
+        paths=["internal/private/EPIC_099_SEC/secret.md"],
+        message="private update",
+    )
+    assert entry.get("scope_id") == "local_private"
+
+    # Untrusted pod-ext filters out BOTH stamped entries AND legacy un-stamped private-epic entries
+    legacy_unstamped = {
+        "id": "MSG-legacy-1",
+        "epic": "EPIC_099_SEC",
+        "paths": ["internal/private/EPIC_099_SEC/secret.md"],
+        "message": "legacy secret without scope_id",
+    }
+    pub_entry = {"id": "MSG-pub-1", "scope_id": "public", "channel": "public_out", "message": "public hello"}
+    filtered_ext = cns_pods.filter_messages_for_pod(
+        tmp_path, cfg, "pod-ext", [entry, legacy_unstamped, pub_entry]
+    )
+    assert [m["id"] for m in filtered_ext] == ["MSG-pub-1"]
+    filtered_local = cns_pods.filter_messages_for_pod(
+        tmp_path, cfg, "pod-local", [entry, legacy_unstamped, pub_entry]
+    )
+    assert len(filtered_local) == 3
+
+
+def test_parallel_register_sender_binding_cas_no_lost_updates(tmp_path: Path) -> None:
+    """P1 #4: Concurrent register_sender_binding calls must never lose updates."""
+    _init_repo(tmp_path, topo_yaml=yaml.safe_dump({"schema_version": 1, "preset": "peer_to_peer_groups", "num_groups": 4}))
+
+    def _bind(idx: int) -> None:
+        cns_topology.register_sender_binding(
+            tmp_path, agent_id=f"worker-{idx}", role="member", group_id=f"g{idx % 4}"
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_bind, range(12)))
+
+    loaded = cns_topology.load_sender_bindings(tmp_path)
+    assert set(loaded.keys()) == {f"worker-{i}" for i in range(12)}
+
+
+def test_owner_read_override_and_active_peer_summary_non_polluting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 #5: Verified local owner override works on read_messages; active_peer_summary avoids denial spam."""
+    _init_repo(tmp_path, topo_yaml=yaml.safe_dump({"schema_version": 1, "preset": "hierarchical", "epoch": 1}))
+    cns_board.post_message(
+        tmp_path,
+        from_agent="owner",
+        sender_type="human_owner",
+        tool="dashboard",
+        kind="directive",
+        priority="high",
+        message="Hold deploy until QA completes",
+    )
+
+    # Local owner read succeeds without error and logs 0 denials
+    monkeypatch.delenv("CNS_MCP_CLIENT", raising=False)
+    monkeypatch.delenv("CNS_AGENT_ID", raising=False)
+    monkeypatch.delenv("CNS_ACTOR_KIND", raising=False)
+    owner_msgs = cns_board.read_messages(tmp_path, for_agent="owner")
+    assert len(owner_msgs) == 1 and "Hold deploy" in owner_msgs[0]["message"]
+    assert cns_topology.read_denial_audit(tmp_path, limit=20) == []
+
+    # Narrowing env marker (CNS_MCP_CLIENT=1) blocks owner override
+    monkeypatch.setenv("CNS_MCP_CLIENT", "1")
+    with pytest.raises(cns_board.BoardPolicyError, match="spoofed_sender"):
+        cns_board.read_messages(tmp_path, for_agent="owner")
+    monkeypatch.delenv("CNS_MCP_CLIENT", raising=False)
+
+    # active_peer_summary for unbound agent on cns claim does NOT pollute denial log and keeps priority directives
+    before_denials = len(cns_topology.read_denial_audit(tmp_path, limit=50))
+    summary = cns_board.active_peer_summary(tmp_path, for_agent="unbound-worker")
+    after_denials = len(cns_topology.read_denial_audit(tmp_path, limit=50))
+    assert after_denials == before_denials
+    assert len(summary["priority_directives"]) == 1
+    assert summary["should_surface"] is True
+
+
+def test_peer_to_peer_groups_fail_closed_chord_and_channel_scoping(tmp_path: Path) -> None:
+    """P1 #6: Fail-closed group edge checks, block @<role> cross-group fanout, and scope #group/#bridge reads."""
+    topo_dict = {
+        "schema_version": 1,
+        "preset": "peer_to_peer_groups",
+        "num_groups": 8,
+        "expander_degree": 1,
+        "enforce_sender_binding": True,
+    }
+    _init_repo(tmp_path, topo_yaml=yaml.safe_dump(topo_dict))
+    topo = cns_topology.load_topology(tmp_path)
+    assert topo is not None
+
+    # Direct check_group_edge_allowed fails closed when src_group or dst_group is None for non-coordinator
+    assert cns_topology.check_group_edge_allowed(topo, "g0", None) is False
+    assert cns_topology.check_group_edge_allowed(topo, None, "g4") is False
+    assert cns_topology.check_group_edge_allowed(topo, None, "g4", src_role="coordinator") is True
+    assert cns_topology.check_group_edge_allowed(topo, "g0", "g1") is True
+    assert cns_topology.check_group_edge_allowed(topo, "g0", "g4") is False
+
+    cns_topology.register_sender_binding(tmp_path, agent_id="m0", role="member", group_id="g0")
+    cns_topology.register_sender_binding(tmp_path, agent_id="m1", role="member", group_id="g1")
+    cns_topology.register_sender_binding(tmp_path, agent_id="m4", role="member", group_id="g4")
+    cns_topology.register_sender_binding(tmp_path, agent_id="m_nogroup", role="member", group_id=None)
+    cns_topology.register_sender_binding(tmp_path, agent_id="coord", role="coordinator", group_id=None)
+
+    # Cross-group @member role fan-out denied
+    with pytest.raises(cns_board.BoardPolicyError, match="channel_disallowed"):
+        cns_board.post_message(tmp_path, from_agent="m0", to="@member", message="fanout bypass attempt")
+
+    # Group-less member -> @m4 denied
+    with pytest.raises(cns_board.BoardPolicyError, match="channel_disallowed"):
+        cns_board.post_message(tmp_path, from_agent="m_nogroup", to="@m4", message="nogroup bypass")
+
+    # #group post is visible ONLY to same group (g0), NOT g1 or g4
+    cns_board.post_message(tmp_path, from_agent="m0", to="#group", message="g0 intra-group note")
+    assert len(cns_board.read_messages(tmp_path, for_agent="m0", channel="group")) == 1
+    assert cns_board.read_messages(tmp_path, for_agent="m1", channel="group") == []
+    assert cns_board.read_messages(tmp_path, for_agent="m4", channel="group") == []
+
+    # #bridge post from g0 is visible to chord neighbor g1, NOT non-neighbor g4
+    cns_board.post_message(tmp_path, from_agent="m0", to="#bridge", message="g0 bridge pulse")
+    assert len(cns_board.read_messages(tmp_path, for_agent="m1", channel="bridge")) == 1
+    assert cns_board.read_messages(tmp_path, for_agent="m4", channel="bridge") == []
+    # Coordinator sees bridge pulse across groups
+    assert len(cns_board.read_messages(tmp_path, for_agent="coord", channel="bridge")) == 1
+
+
+def test_load_topology_inline_config_fails_closed_on_symlink_truncation_and_bad_yaml(tmp_path: Path) -> None:
+    """P1 #7: Inline cns_repo_config.yaml fails closed on symlink, parent symlink, >256 KiB truncation, or bad YAML."""
+    # 1. Symlinked cns/cns_repo_config.yaml
+    r1 = tmp_path / "sym_cfg"
+    (r1 / "cns").mkdir(parents=True)
+    real_cfg = tmp_path / "external_cfg.yaml"
+    real_cfg.write_text("topology:\n  schema_version: 1\n  preset: debate\n", encoding="utf-8")
+    os.symlink(real_cfg, r1 / "cns" / "cns_repo_config.yaml")
+    with pytest.raises(cns_topology.TopologyValidationError, match="Symlink"):
+        cns_topology.load_topology(r1)
+
+    # 2. Symlinked parent directory (cns/ -> external dir)
+    r2 = tmp_path / "sym_parent"
+    r2.mkdir(parents=True)
+    ext_dir = tmp_path / "ext_cns"
+    ext_dir.mkdir(parents=True)
+    (ext_dir / "cns_repo_config.yaml").write_text("topology:\n  schema_version: 1\n  preset: debate\n", encoding="utf-8")
+    os.symlink(ext_dir, r2 / "cns")
+    with pytest.raises(cns_topology.TopologyValidationError, match="Symlink"):
+        cns_topology.load_topology(r2)
+
+    # 3. Truncated (> 256 KiB) cns/cns_repo_config.yaml
+    r3 = tmp_path / "trunc_cfg"
+    (r3 / "cns").mkdir(parents=True)
+    (r3 / "cns" / "cns_repo_config.yaml").write_text(
+        "topology:\n  schema_version: 1\n  preset: debate\n# " + ("x" * (270 * 1024)) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(cns_topology.TopologyValidationError, match="max size"):
+        cns_topology.load_topology(r3)
+
+    # 4. Malformed YAML when topology: is present
+    r4 = tmp_path / "bad_yaml_cfg"
+    (r4 / "cns").mkdir(parents=True)
+    (r4 / "cns" / "cns_repo_config.yaml").write_text(
+        "topology:\n  preset: [unclosed\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(cns_topology.TopologyValidationError, match="Malformed YAML"):
+        cns_topology.load_topology(r4)
+    # Also fails closed when invoked through cns_board.post_message
+    with pytest.raises(cns_topology.TopologyValidationError, match="Malformed YAML"):
+        cns_board.post_message(r4, from_agent="w1", message="hi")
+

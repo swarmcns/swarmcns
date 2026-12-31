@@ -2613,6 +2613,52 @@ def check_pod_topology_scope_edge(
     return True, "ok"
 
 
+def _msg_has_private_epic_or_path(repo_root: Path | str, msg: Mapping[str, Any]) -> bool:
+    """Return True when ``msg`` references a private storage path or private epic root."""
+    root = Path(repo_root).expanduser().resolve()
+    priv_prefixes = (
+        "internal/private/",
+        "internal/founder-private/",
+        ".cns-local/",
+        ".eos-local/",
+    )
+
+    def _is_priv_rel(raw_p: Any) -> bool:
+        s = str(raw_p or "").strip().replace("\\", "/").lstrip("./").lower()
+        if not s:
+            return False
+        if s.startswith((".cns-local/pods/", ".eos-local/pods/")):
+            return False
+        if any(s == pref.rstrip("/") or s.startswith(pref) for pref in priv_prefixes):
+            return True
+        try:
+            cand = (root / str(raw_p).strip()).resolve()
+            if cand.is_relative_to(root):
+                if cns_config._is_private_epic_root(cand, repo_root=root):
+                    return True
+                if cand.parent != root and cns_config._is_private_epic_root(cand.parent, repo_root=root):
+                    return True
+        except OSError:
+            return True
+        return False
+
+    raw_paths = msg.get("paths")
+    if isinstance(raw_paths, (list, tuple)):
+        for p in raw_paths:
+            if _is_priv_rel(p):
+                return True
+    raw_epic = str(msg.get("epic") or "").strip()
+    if raw_epic:
+        if _is_priv_rel(raw_epic):
+            return True
+        ep_name = Path(raw_epic.replace("\\", "/")).name
+        for base in (root / "internal" / "private", root / "internal" / "founder-private", root / ".cns-local", root / "specs"):
+            cand_ep = base / ep_name
+            if cand_ep.is_dir() and cns_config._is_private_epic_root(cand_ep, repo_root=root):
+                return True
+    return False
+
+
 def filter_messages_for_pod(
     repo_root: Path | str,
     cfg_data: Mapping[str, Any],
@@ -2631,8 +2677,31 @@ def filter_messages_for_pod(
                 eff_topo = topo_mod.load_topology(repo_root, cfg_data=cfg_data)
             except Exception:  # noqa: BLE001
                 eff_topo = None
+    dst_trust = _pod_trust_profile(cfg_data, dst_pod)
+    has_local_private_clearance = (
+        not bool(dst_trust.get("untrusted"))
+        and cns_storage.SCOPE_LOCAL_PRIVATE in (dst_trust.get("allowed_scopes") or ())
+    )
+    candidates: list[dict[str, Any]] = [dict(m) for m in messages]
+    if not has_local_private_clearance and candidates:
+        try:
+            if __package__:
+                from . import streams as _streams_mod
+            else:
+                import streams as _streams_mod  # type: ignore[import-not-found,no-redef]
+            pod_viewer = cns_storage.ViewerContext.public_only(viewer_id=dst_pod)
+            candidates = _streams_mod.filter_board_records_for_private(
+                repo_root,
+                candidates,
+                viewer=pod_viewer,
+            )
+        except Exception:  # noqa: BLE001
+            # Fail closed on private-stream resolution errors for uncleared pods.
+            candidates = [m for m in candidates if not _msg_has_private_epic_or_path(repo_root, m)]
+        candidates = [m for m in candidates if not _msg_has_private_epic_or_path(repo_root, m)]
+
     kept: list[dict[str, Any]] = []
-    for msg in messages:
+    for msg in candidates:
         raw_scope = msg.get("scope_id")
         if raw_scope is None or not str(raw_scope).strip():
             msg_scope = cns_storage.SCOPE_LOCAL_PRIVATE if bool(msg.get("private")) else cns_storage.SCOPE_PUBLIC

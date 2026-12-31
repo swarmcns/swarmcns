@@ -6194,12 +6194,21 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
             results["board"] = []
         else:
             fetch_limit = min(200, max(limit, limit * 4))
+            is_verified_human_owner_mcp = (
+                server.profile == "owner_readonly" and not bool(getattr(server, "is_http", False))
+            )
+            _sr_topo_mod, _sr_active_topo, _ = cns_board._load_topology_outside_lock(server.repo_root)
+            sr_for_agent: str | None = None
+            if _sr_active_topo is not None and not is_verified_human_owner_mcp:
+                sr_for_agent = str(server.caller_identity or server.agent or "").strip() or None
             raw_board_hits = cns_board.search_messages(
                 server.repo_root,
                 query,
                 include_archive=include_archive,
                 limit=fetch_limit,
                 fence=True,
+                for_agent=sr_for_agent,
+                allow_owner_override=is_verified_human_owner_mcp,
             )
             if exclude_private and (
                 _fn_accepts_viewer(streams_mod.filter_board_records_for_private)
@@ -6571,6 +6580,14 @@ def _tool_board_snapshot(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     message_limit = int(args.get("message_limit") or 50)
     for_agent = str(args.get("for_agent") or "").strip() or None
     unread_only = bool(args.get("unread_only", False))
+    channel = str(args.get("channel") or "").strip() or None
+    role = str(args.get("role") or "").strip() or None
+    is_verified_human_owner_mcp = (
+        server.profile == "owner_readonly" and not bool(getattr(server, "is_http", False))
+    )
+    _bs_topo_mod, _bs_active_topo, _ = cns_board._load_topology_outside_lock(server.repo_root)
+    if _bs_active_topo is not None and for_agent is None and not is_verified_human_owner_mcp:
+        for_agent = str(server.caller_identity or server.agent or "").strip() or None
     sec_ctx = _security_context(server.repo_root)
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
     exclude_private = _resolve_binary_exclude_private(
@@ -6591,6 +6608,9 @@ def _tool_board_snapshot(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
                 unread_only=unread_only,
                 limit=fetch_limit,
                 fence=True,
+                channel=channel,
+                role=role,
+                allow_owner_override=is_verified_human_owner_mcp,
             )
         )
     cfg_path = _resolve_repo_cfg_path(server.repo_root)
@@ -8076,6 +8096,9 @@ def _tool_board_post(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, 
         kind=str(args.get("kind") or "note"),
         reply_to=args.get("reply_to"),
         thread_id=args.get("thread_id"),
+        role=args.get("role"),
+        channel=args.get("channel"),
+        scope_id=args.get("scope_id"),
         tool=board_tool,
         session_id=auto_sid,
         epic=args.get("epic"),
@@ -17404,6 +17427,9 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                         "description": "Message kind (default: note).",
                     },
                     "from_agent": {"type": "string", "description": "Sender agent identifier (defaults to server agent)."},
+                    "role": {"type": "string", "description": "Optional topology or presence role for the sender."},
+                    "channel": {"type": "string", "description": "Optional topology channel name (e.g., reports, team, status)."},
+                    "scope_id": {"type": "string", "description": "Optional PRIV-06 data scope (e.g., public, repo_private, local_private)."},
                     "reply_to": {"type": "string", "description": "Parent MSG-... ID to reply to."},
                     "thread_id": {"type": "string", "description": "Explicit thread ID."},
                     "epic": {"type": "string", "description": "Optional epic ID."},
@@ -19332,7 +19358,10 @@ class CnsMcpServer:
                     extra={"tool": clean_name, "errors": val_errors},
                 )
 
-            if cns_action_policy is not None and (
+            _skip_ap_for_msw_dry_run = (
+                clean_name == "cns_micro_swarm_run" and not bool(handler_args.get("opt_in", False))
+            )
+            if not _skip_ap_for_msw_dry_run and cns_action_policy is not None and (
                 cns_action_policy.action_policy_exists(target_server.repo_root)
                 or (
                     cns_extensions is not None
@@ -19370,20 +19399,40 @@ class CnsMcpServer:
                             seen_ap_pairs.add(pair)
                             ap_targets_to_check.append(pair)
                 if not ap_targets_to_check:
-                    inferred_target = (
-                        f"micro_swarm:{str(handler_args.get('primitive') or '').strip().lower() or 'unknown'}"
-                        if clean_name == "cns_micro_swarm_run"
-                        else cns_action_policy.infer_target_resource(handler_args)
-                    )
-                    ap_targets_to_check.append((
-                        inferred_target,
-                        cns_action_policy.resolve_target_scope_id(
+                    if clean_name == "cns_micro_swarm_run":
+                        inferred_target = (
+                            f"micro_swarm:{str(handler_args.get('primitive') or '').strip().lower() or 'unknown'}"
+                        )
+                        msw_scope = cns_action_policy.resolve_target_scope_id(
                             target_server.repo_root,
                             handler_args,
                             tool=clean_name,
-                            default="repo_private",
-                        ),
-                    ))
+                            default="public",
+                        )
+                        raw_msw_items = handler_args.get("items")
+                        if isinstance(raw_msw_items, list):
+                            for raw_msw_it in raw_msw_items:
+                                if not isinstance(raw_msw_it, Mapping):
+                                    continue
+                                it_scope = cns_action_policy.resolve_target_scope_id(
+                                    target_server.repo_root,
+                                    dict(raw_msw_it),
+                                    tool=clean_name,
+                                    default="public",
+                                )
+                                msw_scope = cns_action_policy.stricter_scope_id(msw_scope, it_scope)
+                        ap_targets_to_check.append((inferred_target, msw_scope))
+                    else:
+                        inferred_target = cns_action_policy.infer_target_resource(handler_args)
+                        ap_targets_to_check.append((
+                            inferred_target,
+                            cns_action_policy.resolve_target_scope_id(
+                                target_server.repo_root,
+                                handler_args,
+                                tool=clean_name,
+                                default="repo_private",
+                            ),
+                        ))
                 ap_target, ap_scope = ap_targets_to_check[0]
                 ap_decision: dict[str, Any] | None = None
                 try:
