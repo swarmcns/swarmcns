@@ -230,9 +230,44 @@ def _iter_repo_epic_dirs(root: Path, *, include_private: bool = True, epic_mod: 
                     continue
                 eid = str(meta.get("id") or ep.name).strip()
                 out.append((eid, ep_root, meta))
-            return out
         except Exception:  # noqa: BLE001
             pass
+
+    # Also include configured private/custom stream roots when include_private=True
+    if include_private:
+        try:
+            sc = cns_config.load_streams_config(repo_root=root)
+            for s_entry in (sc.get("streams") or []) if isinstance(sc, dict) else []:
+                if not isinstance(s_entry, dict):
+                    continue
+                raw_paths = s_entry.get("paths") or ([s_entry.get("path")] if s_entry.get("path") else [])
+                if isinstance(raw_paths, str):
+                    raw_paths = [raw_paths]
+                for rp in raw_paths:
+                    rp_s = str(rp or "").strip()
+                    if not rp_s:
+                        continue
+                    cand = (root / rp_s)
+                    if not cand.exists() or cand.is_symlink():
+                        continue
+                    resolved = cand.resolve()
+                    try:
+                        resolved.relative_to(root.resolve())
+                    except ValueError:
+                        continue
+                    if resolved not in seen and ((resolved / "_cns").is_dir() or (resolved / "_eos").is_dir()):
+                        seen.add(resolved)
+                        meta_dir = cns_config.resolve_epic_meta_dir(resolved)
+                        emd = meta_dir / "EPIC.md"
+                        emd_txt = _spi_read_text(root, emd) if emd.is_file() and not emd.is_symlink() else None
+                        meta = _split_frontmatter(emd_txt) if emd_txt else {}
+                        eid = str(meta.get("id") or resolved.name).strip()
+                        out.append((eid, resolved, meta))
+        except Exception:  # noqa: BLE001
+            pass
+
+    if out:
+        return out
 
     specs_dir = root / "specs"
     if not specs_dir.is_dir() or specs_dir.is_symlink():
@@ -549,6 +584,41 @@ def _collect_open_decisions(
                                 "nav_target": f"board:decisions::{did}",
                             }
                         )
+    # Also include open kind="decision" entries from durable follow-on ledger (strictly PRIV-06 / viewer scoped)
+    try:
+        import cns_followon as _cns_fo  # noqa: PLC0415
+
+        if callable(getattr(_cns_fo, "list_followons", None)):
+            fo_rows = _cns_fo.list_followons(
+                root,
+                status="open",
+                kind="decision",
+                exclude_private=exclude_private,
+                viewer=viewer,
+            )
+            for frow in fo_rows or []:
+                if not isinstance(frow, dict):
+                    continue
+                fid = str(frow.get("id") or "").strip()
+                if not fid or fid in seen or fid in local_acks:
+                    continue
+                seen.add(fid)
+                out.append(
+                    {
+                        "id": fid,
+                        "category": "decisions",
+                        "epic": str(frow.get("source_epic") or frow.get("epic") or "").strip() or None,
+                        "card": str(frow.get("source_card") or frow.get("card") or "").strip() or None,
+                        "kind": "decision",
+                        "status": "open",
+                        "title": str(frow.get("title") or frow.get("summary") or fid).strip()[:200],
+                        "author": str(frow.get("created_by") or frow.get("author") or "").strip() or None,
+                        "created_at": str(frow.get("created_at") or "").strip() or None,
+                        "nav_target": f"board:decisions::{fid}",
+                    }
+                )
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 
@@ -630,7 +700,11 @@ def _collect_awaiting_owner_cards(
                 continue
             st = str(fm.get("status") or "").strip().lower()
             waiting_on = str(fm.get("waiting_on") or "").strip().lower()
-            if st not in _AWAITING_CARD_STATUSES and waiting_on not in ("human", "owner"):
+            awaiting_val = str(fm.get("awaiting") or "").strip().lower()
+            is_terminal_card = st in ("done", "dropped", "deferred", "archived", "moved")
+            if is_terminal_card:
+                continue
+            if st not in _AWAITING_CARD_STATUSES and waiting_on not in ("human", "owner") and not awaiting_val:
                 continue
             cid = str(fm.get("id") or md.stem).strip()
             key = f"{eid}:{cid}"

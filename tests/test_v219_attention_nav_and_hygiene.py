@@ -949,3 +949,36 @@ def test_board_post_clears_deferred_and_all_done_epic_presence(tmp_path: Path) -
     cns_board.record_presence(repo, agent="worker-f", status="active", epic="EPIC_051_FIN")
     cns_board.post_message(repo, from_agent="worker-f", to="all", kind="note", message="All done here")
     assert not _presence_rec("worker-f").get("epic")
+
+
+def test_attention_followon_decisions_awaiting_field_and_dark_mode_intent(tmp_path: Path) -> None:
+    import cns_control
+    import cns_followon
+
+    repo, ep_dir = _make_repo(tmp_path, "att_qa_remed")
+    card_p = ep_dir.work / "S1-01.md"
+    card_txt = card_p.read_text(encoding="utf-8")
+    card_p.write_text(card_txt.replace("status: todo", "status: todo\nawaiting: owner_approval"), encoding="utf-8")
+
+    cns_followon.add_followon(
+        repo,
+        kind="decision",
+        title="Approve v2.19.0 rollout decision",
+        summary="Confirm release ship criteria",
+        severity="P1",
+        source_epic="EPIC_001_ATT",
+        created_by="coordinator",
+    )
+
+    att = cns_attention.collect_owner_attention(repo, epic_mod=epic_mod)
+    assert att["counts"]["awaiting_owner"] >= 1
+    assert any(it.get("id") == "S1-01" for it in att["categories"]["awaiting_owner"])
+    assert att["counts"]["decisions"] >= 1
+    assert any("Approve v2.19.0 rollout decision" in str(it.get("title") or "") for it in att["categories"]["decisions"])
+
+    # Natural "switch to dark mode" emits inline safe_ui_pref config proposal card
+    for phrase, expected in (("switch to dark mode", "dark"), ("enable light mode", "light"), ("set theme to system", "system")):
+        res = cns_control.handle_chat_message(repo, {}, phrase, writable=True)
+        props = res.get("proposals") or []
+        assert props and props[0]["action_id"] == "ui.theme" and props[0]["value"] == expected
+
