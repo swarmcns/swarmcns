@@ -5328,12 +5328,12 @@ def _local_grounded_chat(
             "writable": writable,
         }
 
-    if re.search(r"\b(?:eos\s+replay|build\s+movie|replay\s+modal|summary\s+svg|replay)\b", low):
+    if re.search(r"\b(?:(?:cns|eos)\s+replay|build\s+movie|replay\s+modal|summary\s+svg|replay)\b", low):
         return {
             "provider": "local",
             "reply": (
                 f"**SwarmCNS v{CNS_VERSION} Build Replay & SVG Summary Card (`framework/cns_replay.py`):**\n"
-                "- **CLI & Dashboard Modal:** Run `eos replay --out build-replay.html --svg-out build-replay.svg --theme auto|light|dark` (opt-in `--include-cost`) or click **Export Replay** in the Dashboard Progress Map toolbar.\n"
+                "- **CLI & Dashboard Modal:** Run `cns replay --out build-replay.html --svg-out build-replay.svg --theme auto|light|dark` (opt-in `--include-cost`) or click **Export Replay** in the Dashboard Progress Map toolbar.\n"
                 "- **Endpoints:** `GET /api/replay/download` streams read-only sanitized HTML build movies or 1200×630 SVG summary cards; `POST /api/replay/export` (`--writable` + CSRF) writes inside repo-contained paths.\n"
                 "- **Privacy Fail-Closed:** Strictly enforces `evaluate_replay_export_filter()` and `check_public_secret_hygiene()`, excluding `visibility: private` cards, private streams, `ops` streams, `.cns-local/`, and Git emails."
             ),
