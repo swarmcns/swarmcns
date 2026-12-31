@@ -46,18 +46,18 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "epic.py intake",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "116 Lean 4 modules with `1,001` public theorems",
-        "1,205` total theorems",
-        "23 TLA+ / TLC concurrency models",
-        "51/51 verified configs",
-        "119` Q&A",
-        "56` step-by-step operational handbooks",
-        "3,656` keys",
+        "119 Lean 4 modules with `1,027` public theorems",
+        "1,231` total theorems",
+        "25 TLA+ / TLC concurrency models",
+        "55/55 verified configs",
+        "124` Q&A",
+        "58` step-by-step operational handbooks",
+        "3,727` keys",
         "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md",
         "framework/cns_adaptive.py",
         "framework/cns_epic_split.py",
         "framework/cns_replica.py",
-        "48/48/2/7/14/20/90/92",
+        "50/50/2/7/14/20/92/95",
         "cns mcp setup",
         "cns epic split",
         "cns pod recover",
@@ -90,7 +90,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md",
         "LensPluginGateMatrix.lean",
         "cns_frontier_status",
-        "48/48/2/7/14/20/90/92",
+        "50/50/2/7/14/20/92/95",
         "RefSyncPrivacyGateMatrix.lean",
         "JoinConsentGateMatrix.lean",
         "framework/cns_join.py",
@@ -196,7 +196,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "repo_scan_scope",
         "fast_filed",
         "unclaimed_watchdog_anchor",
-        "119` Q&A",
+        "124` Q&A",
         "MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md",
         "BREAKTHROUGH_DISCOVERY_HANDBOOK.md",
         "WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md",
@@ -924,7 +924,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
         "18` TLA+ models",
         "38/38",
         "3,168` UI keys",
-        "119` Q&A",
+        "124` Q&A",
         "cns_multipod",
         "cns_remote_lease_provider",
         "cns_board_relay",
@@ -986,7 +986,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
     res_formal = cns_control.handle_chat_message(
         repo, snap, "How many Lean 4 modules and TLA+ models does SwarmCNS have?", writable=False
     )
-    for tok in ("116", "1,001", "1,205", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "CrossCnsFederatedLinkMatrix", "TransferPostureDowngradeMatrix", "0 sorry", "23", "51/51", "CnsCrossRepoTransfer.tla", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "92", "48/48/2/7/14/20/90/92", "56", "119", "3,656"):
+    for tok in ("119", "1,027", "1,231", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "CrossCnsFederatedLinkMatrix", "TransferPostureDowngradeMatrix", "0 sorry", "25", "55/55", "CnsCrossRepoTransfer.tla", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "95", "50/50/2/7/14/20/92/95", "58", "124", "3,727"):
         assert tok in res_formal["reply"], f"Formal counts reply missing {tok!r}: {res_formal['reply']}"
 
     # Mission Lenses, Solution Frontier, View Plugins & Handbook #53
@@ -1010,8 +1010,8 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
             "sandboxed_iframe",
             "allow_view_plugins",
             "LensPluginGateMatrix.lean",
-            "48/48/2/7/14/20/90/92",
-            "3,656",
+            "50/50/2/7/14/20/92/95",
+            "3,727",
             "MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md",
         ):
             assert tok in res_ml["reply"], f"Mission Lens reply for {prompt!r} missing {tok!r}: {res_ml['reply']}"
