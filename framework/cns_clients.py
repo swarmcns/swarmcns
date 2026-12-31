@@ -17,7 +17,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 CNS_MARKER_START = "<!-- cns:start -->"
 CNS_MARKER_END = "<!-- cns:end -->"
@@ -1308,10 +1308,257 @@ def setup_mcp_clients(
     }
 
 
+# ---------------------------------------------------------------------------
+# Universal Session Title Capability Registry (`cns session title`, v2.19.0)
+# ---------------------------------------------------------------------------
+
+VALID_TITLE_TRANSPORTS: tuple[str, ...] = (
+    "loopback_rpc",
+    "herdr_hc_osc",
+    "osc_terminal",
+    "noop_presence",
+)
+
+
+@dataclass(frozen=True)
+class ClientTitleCapabilitySpec:
+    """Zero-network capability metadata for updating a client's live session title."""
+
+    client_id: str
+    display_name: str
+    title_transport: str  # one of VALID_TITLE_TRANSPORTS
+    supports_rename: bool
+    supports_osc_title: bool
+    supports_osc_7501: bool
+    env_markers: tuple[str, ...]
+    rpc_env_vars: tuple[str, ...]
+    notes: str
+
+
+CLIENT_TITLE_CAPABILITIES: tuple[ClientTitleCapabilitySpec, ...] = (
+    ClientTitleCapabilitySpec(
+        client_id="antigravity",
+        display_name="Antigravity",
+        title_transport="loopback_rpc",
+        supports_rename=True,
+        supports_osc_title=False,
+        supports_osc_7501=False,
+        env_markers=(
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_LS_ADDRESS",
+            "ANTIGRAVITY_SERVER_URL",
+            "ANTIGRAVITY_ARTIFACT_DIR",
+            "ANTIGRAVITY_BRAIN_DIR",
+        ),
+        rpc_env_vars=(
+            "ANTIGRAVITY_LS_ADDRESS",
+            "ANTIGRAVITY_CSRF_TOKEN",
+            "ANTIGRAVITY_CONVERSATION_ID",
+        ),
+        notes="Loopback-only ConversationService/UpdateConversation RPC.",
+    ),
+    ClientTitleCapabilitySpec(
+        client_id="herdr",
+        display_name="Herdr",
+        title_transport="herdr_hc_osc",
+        supports_rename=True,
+        supports_osc_title=True,
+        supports_osc_7501=True,
+        env_markers=("HC_TERMINAL_ID", "HERDR_TERMINAL_ID", "HERDR_SESSION"),
+        rpc_env_vars=(),
+        notes="hc label (shell=False) and/or sanitized OSC 7501 status sequence.",
+    ),
+    ClientTitleCapabilitySpec(
+        client_id="opencode",
+        display_name="OpenCode",
+        title_transport="loopback_rpc",
+        supports_rename=True,
+        supports_osc_title=False,
+        supports_osc_7501=False,
+        env_markers=("OPENCODE_SESSION_ID", "OPENCODE_SERVER_URL", "OPENCODE_PID"),
+        rpc_env_vars=("OPENCODE_SERVER_URL", "OPENCODE_SESSION_ID"),
+        notes="Loopback-only PATCH /session/<id> RPC.",
+    ),
+    ClientTitleCapabilitySpec(
+        client_id="claude",
+        display_name="Claude Code",
+        title_transport="osc_terminal",
+        supports_rename=True,
+        supports_osc_title=True,
+        supports_osc_7501=False,
+        env_markers=("CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"),
+        rpc_env_vars=(),
+        notes="Local presence metadata and sanitized OSC 0/2 terminal title.",
+    ),
+    ClientTitleCapabilitySpec(
+        client_id="codex",
+        display_name="Codex",
+        title_transport="osc_terminal",
+        supports_rename=True,
+        supports_osc_title=True,
+        supports_osc_7501=False,
+        env_markers=("CODEX_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SANDBOX"),
+        rpc_env_vars=(),
+        notes="Local presence metadata and sanitized OSC 0/2 terminal title.",
+    ),
+    ClientTitleCapabilitySpec(
+        client_id="gemini-cli",
+        display_name="Google Gemini CLI",
+        title_transport="osc_terminal",
+        supports_rename=True,
+        supports_osc_title=True,
+        supports_osc_7501=False,
+        env_markers=("GEMINI_CLI_SESSION_ID", "GEMINI_SESSION_ID", "GEMINI_CLI"),
+        rpc_env_vars=(),
+        notes="Local presence metadata and sanitized OSC 0/2 terminal title.",
+    ),
+    ClientTitleCapabilitySpec(
+        client_id="hermes",
+        display_name="Hermes",
+        title_transport="osc_terminal",
+        supports_rename=True,
+        supports_osc_title=True,
+        supports_osc_7501=False,
+        env_markers=("HERMES_SESSION_ID", "HERMES_AGENT"),
+        rpc_env_vars=(),
+        notes="Local presence metadata and sanitized OSC 0/2 terminal title.",
+    ),
+    ClientTitleCapabilitySpec(
+        client_id="cursor",
+        display_name="Cursor",
+        title_transport="noop_presence",
+        supports_rename=False,
+        supports_osc_title=False,
+        supports_osc_7501=False,
+        env_markers=("CURSOR_SESSION_ID", "CURSOR_TRACE_ID", "CURSOR_AGENT"),
+        rpc_env_vars=(),
+        notes="No external chat-rename RPC; updates presence.json session_title.",
+    ),
+    ClientTitleCapabilitySpec(
+        client_id="windsurf",
+        display_name="Windsurf",
+        title_transport="noop_presence",
+        supports_rename=False,
+        supports_osc_title=False,
+        supports_osc_7501=False,
+        env_markers=("WINDSURF_SESSION_ID", "CODEIUM_SESSION_ID"),
+        rpc_env_vars=(),
+        notes="No external chat-rename RPC; updates presence.json session_title.",
+    ),
+    ClientTitleCapabilitySpec(
+        client_id="zed",
+        display_name="Zed",
+        title_transport="noop_presence",
+        supports_rename=False,
+        supports_osc_title=False,
+        supports_osc_7501=False,
+        env_markers=("ZED_SESSION_ID", "ZED_TERM"),
+        rpc_env_vars=(),
+        notes="No external chat-rename RPC; updates presence.json session_title.",
+    ),
+    ClientTitleCapabilitySpec(
+        client_id="cline",
+        display_name="Cline",
+        title_transport="noop_presence",
+        supports_rename=False,
+        supports_osc_title=False,
+        supports_osc_7501=False,
+        env_markers=("CLINE_SESSION_ID", "CLINE_TASK_ID"),
+        rpc_env_vars=(),
+        notes="No external chat-rename RPC; updates presence.json session_title.",
+    ),
+    ClientTitleCapabilitySpec(
+        client_id="roo",
+        display_name="Roo Code",
+        title_transport="noop_presence",
+        supports_rename=False,
+        supports_osc_title=False,
+        supports_osc_7501=False,
+        env_markers=("ROO_SESSION_ID", "ROO_TASK_ID"),
+        rpc_env_vars=(),
+        notes="No external chat-rename RPC; updates presence.json session_title.",
+    ),
+    ClientTitleCapabilitySpec(
+        client_id="vscode",
+        display_name="VS Code",
+        title_transport="noop_presence",
+        supports_rename=False,
+        supports_osc_title=False,
+        supports_osc_7501=False,
+        env_markers=("VSCODE_IPC_HOOK_CLI", "VSCODE_PID"),
+        rpc_env_vars=(),
+        notes="No external chat-rename RPC; updates presence.json session_title.",
+    ),
+)
+
+CLIENT_TITLE_CAPABILITIES_BY_ID: dict[str, ClientTitleCapabilitySpec] = {
+    spec.client_id: spec for spec in CLIENT_TITLE_CAPABILITIES
+}
+
+VALID_TITLE_CLIENTS: tuple[str, ...] = tuple(spec.client_id for spec in CLIENT_TITLE_CAPABILITIES)
+
+_TITLE_CLIENT_ALIASES: dict[str, str] = {
+    "claude-code": "claude",
+    "claude_code": "claude",
+    "gemini": "gemini-cli",
+    "gemini_cli": "gemini-cli",
+    "roo-code": "roo",
+    "roo_code": "roo",
+    "vs-code": "vscode",
+    "vs_code": "vscode",
+}
+
+
+def supported_title_clients() -> tuple[str, ...]:
+    """Return canonical client IDs supporting ``cns session title`` metadata/adapters."""
+    return VALID_TITLE_CLIENTS
+
+
+def normalize_title_client_id(client_id: str | None) -> str:
+    """Normalize a client identifier or alias to its canonical title-registry ID."""
+    key = str(client_id or "").strip().lower()
+    if not key:
+        return ""
+    return _TITLE_CLIENT_ALIASES.get(key, key)
+
+
+def get_client_title_capability(client_id: str | None) -> ClientTitleCapabilitySpec | None:
+    """Look up title capability metadata for a client ID (or alias); returns ``None`` if unknown."""
+    norm = normalize_title_client_id(client_id)
+    if not norm:
+        return None
+    return CLIENT_TITLE_CAPABILITIES_BY_ID.get(norm)
+
+
+def detect_active_session_client(env: Mapping[str, str] | None = None) -> str | None:
+    """Detect the active IDE/agent session client strictly from environment variables.
+
+    Zero network calls, zero filesystem access. More specific inner CLI/agent markers
+    take precedence over outer host terminals (for example, ``claude`` running inside
+    a VS Code integrated terminal resolves to ``"claude"``).
+    """
+    src_env = os.environ if env is None else env
+    explicit = normalize_title_client_id(src_env.get("CNS_SESSION_CLIENT"))
+    if explicit and explicit in CLIENT_TITLE_CAPABILITIES_BY_ID:
+        return explicit
+
+    for spec in CLIENT_TITLE_CAPABILITIES:
+        for var in spec.env_markers:
+            if str(src_env.get(var, "")).strip():
+                return spec.client_id
+
+    if str(src_env.get("TERM_PROGRAM", "")).strip().lower() == "vscode":
+        return "vscode"
+    return None
+
+
 __all__ = [
     "CLIENT_DETECTION_SPECS",
     "CLIENT_SPECS_BY_ID",
+    "CLIENT_TITLE_CAPABILITIES",
+    "CLIENT_TITLE_CAPABILITIES_BY_ID",
     "ClientDetectionSpec",
+    "ClientTitleCapabilitySpec",
     "CNS_MARKER_END",
     "CNS_MARKER_START",
     "DEFAULT_MCP_HTTP_URL",
@@ -1322,12 +1569,18 @@ __all__ = [
     "REPO_MCP_CONFIG_CANDIDATES",
     "VALID_MARKER_STATES",
     "VALID_MCP_CLIENTS",
+    "VALID_TITLE_CLIENTS",
+    "VALID_TITLE_TRANSPORTS",
     "apply_marker_rule",
+    "detect_active_session_client",
     "detect_installed_clients",
     "detect_installed_ides",
+    "get_client_title_capability",
     "inspect_marker_state",
+    "normalize_title_client_id",
     "remove_marker_rule",
     "resolve_cloud_rule_path",
     "setup_mcp_clients",
     "supported_clients",
+    "supported_title_clients",
 ]
