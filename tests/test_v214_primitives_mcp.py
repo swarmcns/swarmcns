@@ -48,14 +48,14 @@ EXPECTED_PRIMITIVES_TOOLS: frozenset[str] = frozenset(
 )
 
 EXPECTED_PROFILE_COUNTS: dict[str, int] = {
-    "readonly": 50,
-    "owner_readonly": 50,
+    "readonly": 51,
+    "owner_readonly": 51,
     "inbox_only": 2,
     "primitives": 7,
     "cloud_worker": 14,
     "core": 20,
-    "cos": 92,
-    "full": 95,
+    "cos": 93,
+    "full": 96,
 }
 
 
@@ -237,7 +237,7 @@ def test_primitives_profile_exact_7_tools_core_20_preserved_and_40_state_lean_pa
 
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
     assert len(cns_mcp.CLOUD_WORKER_PROFILE_TOOLS) == 14
-    assert len(cns_mcp.TOOL_REGISTRY) == 95
+    assert len(cns_mcp.TOOL_REGISTRY) == 96
 
     repo, _, _ = _make_public_and_private_repo(tmp_path, "counts_repo")
     actual_counts: dict[str, int] = {}

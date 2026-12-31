@@ -166,8 +166,8 @@ def _reference_percolation_gate(
 
 def test_lean_109_falsification_percolation_gate_exhaustive_1024_states_and_suite_counts() -> None:
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 123
-    assert len(exporter.generate_lean_files()) == 123
+    assert len(all_mods) == 127
+    assert len(exporter.generate_lean_files()) == 127
     assert exporter.check_lean_files(LEAN_DIR) == []
 
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
@@ -335,7 +335,7 @@ def test_extended_ref_sync_privacy_gate_288_states_and_opaque_shadow_refs(tmp_pa
 
 
 def test_tla_20_falsification_percolation_tlc_verification() -> None:
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 26
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 28
     assert "CnsFalsificationPercolation" in run_tlc.KNOWN_TLA_MODULES
     tla_file = TLA_DIR / "CnsFalsificationPercolation.tla"
     assert tla_file.is_file()
