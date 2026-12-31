@@ -8,17 +8,17 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 2 | 7 | 0 | 0 | 0 | 0 | 0 | 9 |
-| S2 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **7** | **7** | **0** | **0** | **0** | **0** | **0** | **14** |
+| S1 | 0 | 0 | 0 | 9 | 0 | 0 | 0 | 9 |
+| S2 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **14** | **0** | **0** | **0** | **14** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 073_000_MSW_MASTER_ORCHESTRATION | 073_000_MSW_MASTER_ORCHESTRATION: 0 of 8 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S3-01 |
-| 073_001_MSW_CRUCIBLE_AND_ARCHITECTURE | 073_001_MSW_CRUCIBLE_AND_ARCHITECTURE: 0 of 8 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S3-01 |
+| 073_000_MSW_MASTER_ORCHESTRATION | 073_000_MSW_MASTER_ORCHESTRATION: 8 of 8 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S3-01 |
+| 073_001_MSW_CRUCIBLE_AND_ARCHITECTURE | 073_001_MSW_CRUCIBLE_AND_ARCHITECTURE: 8 of 8 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S3-01 |
 
 ## Cards
 
@@ -26,27 +26,27 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Harden LLM Router SSRF Pinning, Atomic Pre-Flight Spend Reservation & vLLM/SGLang/llama.cpp Wire Traits | in_progress | — | — | — | — | — |
-| [S1-02](../work/S1-02.md) | Declarative Per-Role Communication Topologies, Hard Budgets & Board/Panel Integration (cns_topology.py + Lean #118 + TLA+ #25) | in_progress | — | — | — | — | — |
-| [S1-03](../work/S1-03.md) | Stable Agent-to-Replica Prefix-Cache Affinity Router (cns_replica_router.py + FinOps Telemetry + Lean #119) | todo | — | — | — | — | S1-01 |
-| [S1-04](../work/S1-04.md) | Opt-In Micro-Swarm Bulk Inference Engine (cns_micro_swarm.py + <untrusted_micro_swarm> Fencing + Lean #117 + TLA+ #24) | todo | — | — | — | — | S1-01, S1-02, S1-03 |
-| [S1-05](../work/S1-05.md) | Skeptic override blocks --agent owner --override-skeptic with deny_override_unauthorized when re-sealing done card | in_progress | — | intake | — | — | — |
-| [S1-06](../work/S1-06.md) | Name the MCP profiles that allow a denied tool | in_progress | — | intake | — | — | — |
-| [S1-07](../work/S1-07.md) | Feature request: close Lean parity / actor-hint / trust-boundary seams (@founderarcstone review) | in_progress | — | intake | — | — | — |
-| [S1-08](../work/S1-08.md) | Stabilize macOS CI runner timing thresholds in test_v2161_mcp_perf_and_batch.py and ETag 1s clock flake in test_cns_frontier.py | in_progress | — | intake | — | — | — |
-| [S1-09](../work/S1-09.md) | Core DX seams: install --upgrade in_progress triage, follow-on harvester dedup & INB-032 scope clamping evaluation | in_progress | — | — | — | — | — |
+| [S1-01](../work/S1-01.md) | Harden LLM Router SSRF Pinning, Atomic Pre-Flight Spend Reservation & vLLM/SGLang/llama.cpp Wire Traits | done | — | — | — | — | — |
+| [S1-02](../work/S1-02.md) | Declarative Per-Role Communication Topologies, Hard Budgets & Board/Panel Integration (cns_topology.py + Lean #118 + TLA+ #25) | done | — | — | — | — | — |
+| [S1-03](../work/S1-03.md) | Stable Agent-to-Replica Prefix-Cache Affinity Router (cns_replica_router.py + FinOps Telemetry + Lean #119) | done | — | — | — | — | S1-01 |
+| [S1-04](../work/S1-04.md) | Opt-In Micro-Swarm Bulk Inference Engine (cns_micro_swarm.py + <untrusted_micro_swarm> Fencing + Lean #117 + TLA+ #24) | done | — | — | — | — | S1-01, S1-02, S1-03 |
+| [S1-05](../work/S1-05.md) | Skeptic override blocks --agent owner --override-skeptic with deny_override_unauthorized when re-sealing done card | done | — | intake | — | — | — |
+| [S1-06](../work/S1-06.md) | Name the MCP profiles that allow a denied tool | done | — | intake | — | — | — |
+| [S1-07](../work/S1-07.md) | Feature request: close Lean parity / actor-hint / trust-boundary seams (@founderarcstone review) | done | — | intake | — | — | — |
+| [S1-08](../work/S1-08.md) | Stabilize macOS CI runner timing thresholds in test_v2161_mcp_perf_and_batch.py and ETag 1s clock flake in test_cns_frontier.py | done | — | intake | — | — | — |
+| [S1-09](../work/S1-09.md) | Core DX seams: install --upgrade in_progress triage, follow-on harvester dedup & INB-032 scope clamping evaluation | done | — | — | — | — | — |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | CLI Subcommands, Scoped MCP Tools (core=20 Frozen), Trust Manifests & CI AST Ratchets | todo | — | — | — | — | S1-02, S1-03, S1-04 |
-| [S2-02](../work/S2-02.md) | Dashboard Progressive-Disclosure UI, API Routes, 14-Locale i18n, RTL & $0 Chat Assistant | todo | — | — | — | — | S2-01 |
-| [S2-03](../work/S2-03.md) | Handbook #57, FAQ, External-Reader Front Doors & Adversarial Security/Concurrency Test Suite | todo | — | — | — | — | S2-01, S2-02 |
-| [S2-04](../work/S2-04.md) | Bundled Handbooks & Agent Rules Upgrade: External Remote Bot MCP, Multi-Repo ATC, LaunchAgent Reloads & Generic Plugin SPI | todo | — | intake | — | — | — |
+| [S2-01](../work/S2-01.md) | CLI Subcommands, Scoped MCP Tools (core=20 Frozen), Trust Manifests & CI AST Ratchets | done | — | — | — | — | S1-02, S1-03, S1-04 |
+| [S2-02](../work/S2-02.md) | Dashboard Progressive-Disclosure UI, API Routes, 14-Locale i18n, RTL & $0 Chat Assistant | done | — | — | — | — | S2-01 |
+| [S2-03](../work/S2-03.md) | Handbook #57, FAQ, External-Reader Front Doors & Adversarial Security/Concurrency Test Suite | done | — | — | — | — | S2-01, S2-02 |
+| [S2-04](../work/S2-04.md) | Bundled Handbooks & Agent Rules Upgrade: External Remote Bot MCP, Multi-Repo ATC, LaunchAgent Reloads & Generic Plugin SPI | done | — | intake | — | — | — |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Cross-Seam Bug Hunt, Full Verification Suite, Browser QA, Cold @verifier & v2.17.0 Release Gate | todo | — | — | — | — | S2-03 |
+| [S3-01](../work/S3-01.md) | Cross-Seam Bug Hunt, Full Verification Suite, Browser QA, Cold @verifier & v2.17.0 Release Gate | done | — | — | — | — | S2-03 |

@@ -4,21 +4,11 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane intake
-
-#### Stream (no stream)
-
-- [S2-04](../work/S2-04.md) — Bundled Handbooks & Agent Rules Upgrade: External Remote Bot MCP, Multi-Repo ATC, LaunchAgent Reloads & Generic Plugin SPI
+_None._
 
 ## In progress
 
-- [S1-01](../work/S1-01.md) — Harden LLM Router SSRF Pinning, Atomic Pre-Flight Spend Reservation & vLLM/SGLang/llama.cpp Wire Traits
-- [S1-02](../work/S1-02.md) — Declarative Per-Role Communication Topologies, Hard Budgets & Board/Panel Integration (cns_topology.py + Lean #118 + TLA+ #25)
-- [S1-05](../work/S1-05.md) — Skeptic override blocks --agent owner --override-skeptic with deny_override_unauthorized when re-sealing done card
-- [S1-06](../work/S1-06.md) — Name the MCP profiles that allow a denied tool
-- [S1-07](../work/S1-07.md) — Feature request: close Lean parity / actor-hint / trust-boundary seams (@founderarcstone review)
-- [S1-08](../work/S1-08.md) — Stabilize macOS CI runner timing thresholds in test_v2161_mcp_perf_and_batch.py and ETag 1s clock flake in test_cns_frontier.py
-- [S1-09](../work/S1-09.md) — Core DX seams: install --upgrade in_progress triage, follow-on harvester dedup & INB-032 scope clamping evaluation
+_None._
 
 ## Blocked
 
@@ -30,45 +20,8 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-7 cards: S1-01 (in_progress) → S1-03 (todo) → S1-04 (todo) → S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S3-01 (todo)
+_No open cards._
 
 ## Graph (open cards only; done and dropped cards omitted)
 
-```mermaid
-graph TD
-  classDef todo fill:#ffffff,stroke:#888888
-  classDef in_progress fill:#dbeafe,stroke:#1d4ed8
-  classDef blocked fill:#fee2e2,stroke:#b91c1c
-  classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    S1_01["S1-01 · Harden LLM Router SSRF Pinning, Atomic Pre-Flight Spend Res…"]:::in_progress
-    S1_02["S1-02 · Declarative Per-Role Communication Topologies, Hard Budgets…"]:::in_progress
-    S1_03["S1-03 · Stable Agent-to-Replica Prefix-Cache Affinity Router (cns_r…"]:::todo
-    S1_04["S1-04 · Opt-In Micro-Swarm Bulk Inference Engine (cns_micro_swarm.p…"]:::todo
-    S1_05["S1-05 · Skeptic override blocks --agent owner --override-skeptic wi…"]:::in_progress
-    S1_06["S1-06 · Name the MCP profiles that allow a denied tool"]:::in_progress
-    S1_07["S1-07 · Feature request: close Lean parity / actor-hint / trust-bou…"]:::in_progress
-    S1_08["S1-08 · Stabilize macOS CI runner timing thresholds in test_v2161_m…"]:::in_progress
-    S1_09["S1-09 · Core DX seams: install --upgrade in_progress triage, follow…"]:::in_progress
-  end
-  subgraph stage_S2 [S2]
-    S2_01["S2-01 · CLI Subcommands, Scoped MCP Tools (core=20 Frozen), Trust M…"]:::todo
-    S2_02["S2-02 · Dashboard Progressive-Disclosure UI, API Routes, 14-Locale…"]:::todo
-    S2_03["S2-03 · Handbook #57, FAQ, External-Reader Front Doors & Adversaria…"]:::todo
-    S2_04["S2-04 · Bundled Handbooks & Agent Rules Upgrade: External Remote Bo…"]:::todo
-  end
-  subgraph stage_S3 [S3]
-    S3_01["S3-01 · Cross-Seam Bug Hunt, Full Verification Suite, Browser QA, C…"]:::todo
-  end
-  S1_01 --> S1_03
-  S1_01 --> S1_04
-  S1_02 --> S1_04
-  S1_03 --> S1_04
-  S1_02 --> S2_01
-  S1_03 --> S2_01
-  S1_04 --> S2_01
-  S2_01 --> S2_02
-  S2_01 --> S2_03
-  S2_02 --> S2_03
-  S2_03 --> S3_01
-```
+_No open cards._
