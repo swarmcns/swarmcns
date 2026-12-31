@@ -3891,12 +3891,15 @@ def _detect_nav_intent_reply(
 ) -> dict[str, Any] | None:
     """Resolve explicit navigation or settings-change intents using ``cns_nav_registry``."""
     # 1. Config/setting proposal intents (emit typed config_proposal with before/after diff)
-    m_theme = re.search(
-        r"\b(?:switch|change|set|enable|turn\s+on)\s+(?:the\s+)?(?:(?:color\s+)?theme\s+(?:to\s+)?|to\s+)?(dark|light|system)(?:\s+(?:mode|theme))?\b",
-        low,
-    )
+    m_theme = None
+    if "preflight" not in low:
+        m_theme = re.search(
+            r"\b(?:switch|change|set|enable|turn\s+on)\s+(?:the\s+)?(?:color\s+)?theme\s+(?:to\s+)?(dark|light|system)\b"
+            r"|\b(?:switch|change|set|enable|turn\s+on)\s+(?:the\s+)?(?:to\s+)?(dark|light|system)\s+(?:mode|theme)\b",
+            low,
+        )
     if m_theme:
-        val = m_theme.group(1)
+        val = m_theme.group(1) or m_theme.group(2)
         tok = cns_nav_registry.encode_nav_token("settings", "general", "language", "theme")
         return {
             "provider": "local",

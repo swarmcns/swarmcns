@@ -205,9 +205,50 @@ def _is_private_epic(root: Path, epic_dir: Path, meta: dict[str, Any]) -> bool:
     ):
         return True
     try:
-        return bool(cns_config._is_private_epic_root(epic_dir, repo_root=root))
+        if cns_config._is_private_epic_root(epic_dir, repo_root=root):
+            return True
     except Exception:  # noqa: BLE001
-        return False
+        pass
+    try:
+        import cns_privacy as _cns_priv  # noqa: PLC0415
+
+        if callable(getattr(_cns_priv, "is_epic_in_private_stream", None)):
+            if _cns_priv.is_epic_in_private_stream(root, epic_dir):
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _has_non_symlink_meta_dir(epic_dir: Path) -> bool:
+    for name in ("_cns", "_eos"):
+        d = epic_dir / name
+        if d.is_dir() and not d.is_symlink():
+            return True
+    return False
+
+
+def _resolve_contained_non_symlink_path(root: Path, rel_path: str) -> Path | None:
+    rp_s = str(rel_path or "").strip()
+    if not rp_s:
+        return None
+    p_rel = Path(rp_s)
+    if p_rel.is_absolute() or ".." in p_rel.parts:
+        return None
+    root_res = root.resolve()
+    cur = root_res
+    for part in p_rel.parts:
+        if not part or part in (".", ".."):
+            return None
+        cur = cur / part
+        if not cur.exists() or cur.is_symlink():
+            return None
+    resolved = cur.resolve()
+    try:
+        resolved.relative_to(root_res)
+    except ValueError:
+        return None
+    return resolved
 
 
 def _iter_repo_epic_dirs(root: Path, *, include_private: bool = True, epic_mod: Any | None = None) -> list[tuple[str, Path, dict[str, Any]]]:
@@ -215,25 +256,37 @@ def _iter_repo_epic_dirs(root: Path, *, include_private: bool = True, epic_mod: 
     em = _load_epic_mod(epic_mod)
     out: list[tuple[str, Path, dict[str, Any]]] = []
     seen: set[Path] = set()
+
+    def _add_epic_dir(ep_root: Path, fallback_name: str = "") -> None:
+        if ep_root in seen or not ep_root.is_dir() or ep_root.is_symlink():
+            return
+        if not _has_non_symlink_meta_dir(ep_root):
+            return
+        seen.add(ep_root)
+        meta_dir = cns_config.resolve_epic_meta_dir(ep_root)
+        if meta_dir.is_symlink():
+            return
+        emd = meta_dir / "EPIC.md"
+        emd_txt = _spi_read_text(root, emd) if emd.is_file() and not emd.is_symlink() else None
+        meta = _split_frontmatter(emd_txt) if emd_txt else {}
+        if not include_private and _is_private_epic(root, ep_root, meta):
+            return
+        eid = str(meta.get("id") or fallback_name or ep_root.name).strip()
+        out.append((eid, ep_root, meta))
+
     if em is not None and callable(getattr(em, "_iter_repo_epics_for_board", None)):
         try:
-            for ep in em._iter_repo_epics_for_board(root):
+            try:
+                board_epics = em._iter_repo_epics_for_board(root, include_configured_streams=include_private)
+            except TypeError:
+                board_epics = em._iter_repo_epics_for_board(root)
+            for ep in board_epics:
                 ep_root = Path(ep.root).expanduser().resolve()
-                if ep_root in seen or not ep_root.is_dir():
-                    continue
-                seen.add(ep_root)
-                meta_dir = cns_config.resolve_epic_meta_dir(ep_root)
-                emd = meta_dir / "EPIC.md"
-                emd_txt = _spi_read_text(root, emd) if emd.is_file() and not emd.is_symlink() else None
-                meta = _split_frontmatter(emd_txt) if emd_txt else {}
-                if not include_private and _is_private_epic(root, ep_root, meta):
-                    continue
-                eid = str(meta.get("id") or ep.name).strip()
-                out.append((eid, ep_root, meta))
+                _add_epic_dir(ep_root, fallback_name=str(getattr(ep, "name", "") or ""))
         except Exception:  # noqa: BLE001
             pass
 
-    # Also include configured private/custom stream roots when include_private=True
+    # Also include configured private/custom stream roots (and multi-epic stream containers) when include_private=True
     if include_private:
         try:
             sc = cns_config.load_streams_config(repo_root=root)
@@ -244,25 +297,23 @@ def _iter_repo_epic_dirs(root: Path, *, include_private: bool = True, epic_mod: 
                 if isinstance(raw_paths, str):
                     raw_paths = [raw_paths]
                 for rp in raw_paths:
-                    rp_s = str(rp or "").strip()
-                    if not rp_s:
+                    resolved = _resolve_contained_non_symlink_path(root, str(rp or ""))
+                    if resolved is None or not resolved.is_dir():
                         continue
-                    cand = (root / rp_s)
-                    if not cand.exists() or cand.is_symlink():
-                        continue
-                    resolved = cand.resolve()
-                    try:
-                        resolved.relative_to(root.resolve())
-                    except ValueError:
-                        continue
-                    if resolved not in seen and ((resolved / "_cns").is_dir() or (resolved / "_eos").is_dir()):
-                        seen.add(resolved)
-                        meta_dir = cns_config.resolve_epic_meta_dir(resolved)
-                        emd = meta_dir / "EPIC.md"
-                        emd_txt = _spi_read_text(root, emd) if emd.is_file() and not emd.is_symlink() else None
-                        meta = _split_frontmatter(emd_txt) if emd_txt else {}
-                        eid = str(meta.get("id") or resolved.name).strip()
-                        out.append((eid, resolved, meta))
+                    if _has_non_symlink_meta_dir(resolved):
+                        _add_epic_dir(resolved)
+                    else:
+                        for dirpath, dirnames, _ in os.walk(resolved, followlinks=False):
+                            cur_d = Path(dirpath)
+                            if cur_d.is_symlink():
+                                dirnames[:] = []
+                                continue
+                            dirnames[:] = [
+                                d for d in sorted(dirnames)
+                                if d not in ("_cns", "_eos", ".git") and not (cur_d / d).is_symlink()
+                            ]
+                            if _has_non_symlink_meta_dir(cur_d):
+                                _add_epic_dir(cur_d.resolve())
         except Exception:  # noqa: BLE001
             pass
 
@@ -480,6 +531,7 @@ def _collect_open_decisions(
     *,
     viewer: Any = None,
     exclude_private: bool = False,
+    terminal_epic_ids: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -602,12 +654,15 @@ def _collect_open_decisions(
                 fid = str(frow.get("id") or "").strip()
                 if not fid or fid in seen or fid in local_acks:
                     continue
+                f_epic = str(frow.get("source_epic") or frow.get("epic") or "").strip()
+                if f_epic and f_epic in terminal_epic_ids:
+                    continue
                 seen.add(fid)
                 out.append(
                     {
                         "id": fid,
                         "category": "decisions",
-                        "epic": str(frow.get("source_epic") or frow.get("epic") or "").strip() or None,
+                        "epic": f_epic or None,
                         "card": str(frow.get("source_card") or frow.get("card") or "").strip() or None,
                         "kind": "decision",
                         "status": "open",
@@ -701,10 +756,23 @@ def _collect_awaiting_owner_cards(
             st = str(fm.get("status") or "").strip().lower()
             waiting_on = str(fm.get("waiting_on") or "").strip().lower()
             awaiting_val = str(fm.get("awaiting") or "").strip().lower()
-            is_terminal_card = st in ("done", "dropped", "deferred", "archived", "moved")
+            is_terminal_card = st in (
+                "done",
+                "dropped",
+                "deferred",
+                "archived",
+                "moved",
+                "complete",
+                "completed",
+                "closed",
+                "cancelled",
+                "canceled",
+                "superseded",
+            )
             if is_terminal_card:
                 continue
-            if st not in _AWAITING_CARD_STATUSES and waiting_on not in ("human", "owner") and not awaiting_val:
+            has_awaiting = bool(awaiting_val) and awaiting_val not in ("none", "false", "null", "n/a", "no", "0")
+            if st not in _AWAITING_CARD_STATUSES and waiting_on not in ("human", "owner") and not has_awaiting:
                 continue
             cid = str(fm.get("id") or md.stem).strip()
             key = f"{eid}:{cid}"
@@ -765,6 +833,7 @@ def collect_owner_attention(
             local_acks,
             viewer=viewer,
             exclude_private=eff_excl,
+            terminal_epic_ids=terminal_epic_ids,
         ),
         "action_approvals": _collect_action_approvals(root, local_acks, viewer=viewer, exclude_private=eff_excl),
         "awaiting_owner": _collect_awaiting_owner_cards(

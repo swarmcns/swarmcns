@@ -982,3 +982,59 @@ def test_attention_followon_decisions_awaiting_field_and_dark_mode_intent(tmp_pa
         props = res.get("proposals") or []
         assert props and props[0]["action_id"] == "ui.theme" and props[0]["value"] == expected
 
+    # Must NOT hijack kill-switch, budget, preflight, or system settings queries
+    for non_theme in (
+        "turn on the system kill switch",
+        "set system budget cap to 10",
+        "set light preflight mode",
+        "enable light preflight",
+        "enable system notifications",
+    ):
+        r_nt = cns_control._detect_nav_intent_reply(non_theme, non_theme.lower(), writable=True)
+        if r_nt is not None:
+            assert not any(p.get("action_id") == "ui.theme" for p in (r_nt.get("proposals") or [])), (
+                f"m_theme hijacked {non_theme!r}: {r_nt}"
+            )
+
+    # PRIV-06: private: true stream in cns_repo_config.yaml must not leak when exclude_private=True
+    priv_stream_dir = repo / "team_confidential" / "EPIC_800_CNF"
+    cns_config.resolve_epic_meta_dir(priv_stream_dir).mkdir(parents=True, exist_ok=True)
+    (cns_config.resolve_epic_meta_dir(priv_stream_dir) / "EPIC.md").write_text(
+        "---\nid: EPIC_800_CNF\nstatus: active\n---\n# Confidential\n", encoding="utf-8"
+    )
+    (cns_config.resolve_epic_meta_dir(priv_stream_dir) / "work").mkdir(parents=True, exist_ok=True)
+    (cns_config.resolve_epic_meta_dir(priv_stream_dir) / "work" / "S1-01.md").write_text(
+        "---\nid: S1-01\ntitle: Secret Wait\nstatus: wait-human\n---\n", encoding="utf-8"
+    )
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "schema_version: 1\nstreams:\n  - id: team_priv\n    path: team_confidential\n    private: true\n",
+        encoding="utf-8",
+    )
+    att_pub = cns_attention.collect_owner_attention(repo, exclude_private=True, epic_mod=epic_mod)
+    assert all(it.get("epic") != "EPIC_800_CNF" for it in att_pub["items"])
+    att_priv = cns_attention.collect_owner_attention(repo, exclude_private=False, epic_mod=epic_mod)
+    assert any(it.get("epic") == "EPIC_800_CNF" for it in att_priv["categories"]["awaiting_owner"])
+
+    # Falsy awaiting strings ("none"/"false"/"null") and closed card status aliases must not trigger awaiting_owner
+    card_p.write_text(card_txt.replace("status: todo", "status: todo\nawaiting: \"none\""), encoding="utf-8")
+    att_none = cns_attention.collect_owner_attention(repo, exclude_private=True, epic_mod=epic_mod)
+    assert all(it.get("id") != "S1-01" for it in att_none["categories"]["awaiting_owner"])
+    card_p.write_text(card_txt.replace("status: todo", "status: completed\nawaiting: owner_approval"), encoding="utf-8")
+    att_comp = cns_attention.collect_owner_attention(repo, exclude_private=True, epic_mod=epic_mod)
+    assert all(it.get("id") != "S1-01" for it in att_comp["categories"]["awaiting_owner"])
+
+    # Intermediate symlink in stream config must be rejected
+    outside = tmp_path / "outside_secret"
+    (outside / "_cns" / "work").mkdir(parents=True, exist_ok=True)
+    (outside / "_cns" / "EPIC.md").write_text("---\nid: EPIC_OUTSIDE\nstatus: active\n---\n", encoding="utf-8")
+    (outside / "_cns" / "work" / "S1-99.md").write_text("---\nid: S1-99\ntitle: Escaped\nstatus: wait-human\n---\n", encoding="utf-8")
+    sym_parent = repo / "sym_parent"
+    sym_parent.symlink_to(tmp_path)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "schema_version: 1\nstreams:\n  - id: sym_s\n    path: sym_parent/outside_secret\n    private: true\n",
+        encoding="utf-8",
+    )
+    att_sym = cns_attention.collect_owner_attention(repo, exclude_private=False, epic_mod=epic_mod)
+    assert all(it.get("epic") != "EPIC_OUTSIDE" for it in att_sym["items"])
+
+
