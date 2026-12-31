@@ -1785,8 +1785,8 @@ def snapshot_dirty_worktree(
             commit_env.setdefault("GIT_AUTHOR_NAME", "SwarmCNS Backup")
             commit_env.setdefault("GIT_COMMITTER_NAME", "SwarmCNS Backup")
         if not author_email:
-            commit_env.setdefault("GIT_AUTHOR_EMAIL", "backup@swarmcns.local")
-            commit_env.setdefault("GIT_COMMITTER_EMAIL", "backup@swarmcns.local")
+            commit_env.setdefault("GIT_AUTHOR_EMAIL", "backup@localhost")
+            commit_env.setdefault("GIT_COMMITTER_EMAIL", "backup@localhost")
 
         commit_args = ["commit-tree", tree_sha]
         if head_sha is not None:

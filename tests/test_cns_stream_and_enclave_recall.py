@@ -138,10 +138,18 @@ class TestStreamAndEnclaveRecall(unittest.TestCase):
             # Default recall.hebbian_sync is OFF: query_recall never writes .cns-hebbian/
             self.assertFalse((root / ".cns-hebbian").exists())
 
-            # Enabling recall.hebbian_sync: true auto-exports on Hebbian reinforcement
+            # Enabling recall.hebbian_sync: true auto-exports on Hebbian reinforcement.
+            # A local_cli query touching PRJ-02 (local_private) stays isolated in the local_private
+            # shard (D-20261218-06 noninterference), while a repo_private viewer query reinforces
+            # PRJ-01 -> NOT-01 in the repo_private shard and exports to .cns-hebbian/shared/.
             cfg_p = root / "cns" / "cns_repo_config.yaml"
             cfg_p.write_text(cfg_p.read_text(encoding="utf-8") + "\nrecall:\n  hebbian_sync: true\n", encoding="utf-8")
             cns_recall.query_recall(root, "LaunchAgent Cloudflare", exclude_private=False, limit=10)
+            self.assertFalse((root / ".cns-hebbian" / "shared").exists())
+            v_repo_priv = cns_storage.ViewerContext.create(
+                visible=frozenset({cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE})
+            )
+            cns_recall.query_recall(root, "LaunchAgent Cloudflare", viewer=v_repo_priv, exclude_private=False, limit=10)
             self.assertTrue((root / ".cns-hebbian" / "shared").is_dir())
             # Hostname fallback produces opaque dev-<hash>, never raw hostname
             from unittest import mock as _mock

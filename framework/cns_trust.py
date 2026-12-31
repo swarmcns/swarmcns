@@ -975,7 +975,7 @@ def sanitize_remote_url(raw_url: str | None) -> str:
             return urlunsplit((sp.scheme, host, sp.path, "", ""))
         except ValueError:
             return ""
-    # SCP-style git@github.com:owner/repo.git is safe to return as-is
+    # SCP-style <user>@<host>:owner/repo.git is safe to return as-is
     return s
 
 

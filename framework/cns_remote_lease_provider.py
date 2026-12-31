@@ -79,9 +79,9 @@ def _git_env() -> dict[str, str]:
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_PAGER"] = "cat"
     env.setdefault("GIT_AUTHOR_NAME", "SwarmCNS Lease")
-    env.setdefault("GIT_AUTHOR_EMAIL", "lease@swarmcns.local")
+    env.setdefault("GIT_AUTHOR_EMAIL", "lease@localhost")
     env.setdefault("GIT_COMMITTER_NAME", "SwarmCNS Lease")
-    env.setdefault("GIT_COMMITTER_EMAIL", "lease@swarmcns.local")
+    env.setdefault("GIT_COMMITTER_EMAIL", "lease@localhost")
     return env
 
 

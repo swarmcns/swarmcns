@@ -197,9 +197,9 @@ def _git_env() -> dict[str, str]:
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_PAGER"] = "cat"
     env.setdefault("GIT_AUTHOR_NAME", "SwarmCNS Pod Carrier")
-    env.setdefault("GIT_AUTHOR_EMAIL", "pods@swarmcns.local")
+    env.setdefault("GIT_AUTHOR_EMAIL", "pods@localhost")
     env.setdefault("GIT_COMMITTER_NAME", "SwarmCNS Pod Carrier")
-    env.setdefault("GIT_COMMITTER_EMAIL", "pods@swarmcns.local")
+    env.setdefault("GIT_COMMITTER_EMAIL", "pods@localhost")
     return env
 
 

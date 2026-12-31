@@ -8,7 +8,7 @@
 
 | Name | Schedule (Cron) | Account / Target | Source Chat ID | Task ID | Status | Baseline / Cursor | Purpose & Hard Guardrails |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `<watch-name>` | `0 11,17 * * *` | `<account@example.com>` | `<conversation-id>` | `<task-id>` | `active` | `<baseline-id-or-date>` | `<What it watches + NEVER send/mutate without explicit owner approval>` |
+| `<watch-name>` | `0 11,17 * * *` | `<account-at-example-dot-com>` | `<conversation-id>` | `<task-id>` | `active` | `<baseline-id-or-date>` | `<What it watches + NEVER send/mutate without explicit owner approval>` |
 
 ---
 

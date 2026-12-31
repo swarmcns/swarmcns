@@ -196,7 +196,7 @@ def _init_sim_repo(
     repo.mkdir(parents=True, exist_ok=True)
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.name", "SwarmCNS Sim Scale")
-    _git(repo, "config", "user.email", "sim-scale@swarmcns.local")
+    _git(repo, "config", "user.email", "sim-scale@localhost")
     _git(repo, "config", "commit.gpgsign", "false")
 
     cfg_yaml = (

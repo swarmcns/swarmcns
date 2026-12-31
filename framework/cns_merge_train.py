@@ -463,9 +463,9 @@ def _git_env() -> dict[str, str]:
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_PAGER"] = "cat"
     env.setdefault("GIT_AUTHOR_NAME", "SwarmCNS Merge Train")
-    env.setdefault("GIT_AUTHOR_EMAIL", "merge-train@swarmcns.local")
+    env.setdefault("GIT_AUTHOR_EMAIL", "merge-train@localhost")
     env.setdefault("GIT_COMMITTER_NAME", "SwarmCNS Merge Train")
-    env.setdefault("GIT_COMMITTER_EMAIL", "merge-train@swarmcns.local")
+    env.setdefault("GIT_COMMITTER_EMAIL", "merge-train@localhost")
     return env
 
 

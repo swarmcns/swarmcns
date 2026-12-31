@@ -72,9 +72,9 @@ def _git_env() -> dict[str, str]:
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_PAGER"] = "cat"
     env.setdefault("GIT_AUTHOR_NAME", "SwarmCNS Board Relay")
-    env.setdefault("GIT_AUTHOR_EMAIL", "board-relay@swarmcns.local")
+    env.setdefault("GIT_AUTHOR_EMAIL", "board-relay@localhost")
     env.setdefault("GIT_COMMITTER_NAME", "SwarmCNS Board Relay")
-    env.setdefault("GIT_COMMITTER_EMAIL", "board-relay@swarmcns.local")
+    env.setdefault("GIT_COMMITTER_EMAIL", "board-relay@localhost")
     return env
 
 

@@ -4298,6 +4298,46 @@ def _epic_private_flag(
     return is_private, owning_stream
 
 
+def _epic_base_scope(
+    root: Path,
+    ep_root: Path,
+    epic_id: str,
+    *,
+    ep_is_private: bool,
+    owning_stream: Mapping[str, Any] | None,
+    policy: dict[str, Any],
+    all_streams: list[dict[str, Any]],
+    priv_names: set[str],
+    priv_dirs: set[Path],
+) -> str:
+    """Return the fail-closed base :data:`ScopeId` for an epic before floor clamping.
+
+    Preserves ``repo_private`` when an epic's only privacy marker is an owning
+    stream declared with ``visibility: repo_private`` (or ``tracked``) without
+    any ``local_private`` directory, name, flag, or storage-root marker. All
+    other private or unknown-private epics fail closed to ``local_private``.
+    """
+    if not ep_is_private:
+        return cns_storage.SCOPE_PUBLIC
+    ep_real = Path(os.path.realpath(str(ep_root)))
+    if ep_real in priv_dirs or epic_id in priv_names:
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    if cns_privacy.is_epic_in_private_stream(
+        root,
+        ep_root,
+        policy=policy,
+        configured_streams=all_streams,
+    ):
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    if isinstance(owning_stream, Mapping) and not cns_privacy._has_explicit_local_private_flag(owning_stream):
+        st_vis = str(
+            owning_stream.get("_normalized_visibility") or owning_stream.get("visibility") or ""
+        ).strip().lower()
+        if st_vis in ("repo_private", "tracked") and not owning_stream.get("_visibility_invalid"):
+            return cns_storage.SCOPE_REPO_PRIVATE
+    return cns_storage.SCOPE_LOCAL_PRIVATE
+
+
 def _card_private_flag(
     root: Path,
     card: Any,
@@ -4424,11 +4464,26 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             stream_scope_floor=_ep_stream_floor,
             sidecar_scope_floor=_ep_sidecar_scope,
         )
+        _ep_base_scope = _epic_base_scope(
+            root,
+            ep.root,
+            epic_id,
+            ep_is_private=ep_is_private,
+            owning_stream=_owning_stream,
+            policy=policy,
+            all_streams=all_streams,
+            priv_names=priv_names,
+            priv_dirs=priv_dirs,
+        )
         _ep_scope_id = _clamp_many_scopes_or_none(
-            cns_storage.SCOPE_LOCAL_PRIVATE if ep_is_private else cns_storage.SCOPE_PUBLIC,
+            _ep_base_scope,
             _ep_stream_floor,
             _ep_fm_mount_scope,
             _ep_sidecar_scope,
+        )
+        _ep_is_local_private = bool(
+            _ep_base_scope == cns_storage.SCOPE_LOCAL_PRIVATE
+            or _ep_scope_id == cns_storage.SCOPE_LOCAL_PRIVATE
         )
         if _ep_scope_id is None or _ep_scope_id == _SCOPE_CONFLICT:
             epic_by_rel.append((ep_rel, epic_id, ep_is_private, _ep_sidecar_scope, _SCOPE_CONFLICT))
@@ -4867,9 +4922,12 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 )
                 if _dec_vis_monotonic == _SCOPE_CONFLICT:
                     continue
-                vis_raw = _dec_vis_monotonic or (
-                    "private" if (ep_is_private or _dec_priv_flag) else "public"
+                _dec_inherited_vis = (
+                    "private"
+                    if (_dec_priv_flag or _ep_is_local_private)
+                    else (_ep_scope_id if _ep_scope_id != cns_storage.SCOPE_PUBLIC else "public")
                 )
+                vis_raw = _dec_vis_monotonic or _dec_inherited_vis
                 dec_tags = _dec_tags_list(dec)
                 dec_streams = _dec_scalar_values(dec, "stream")
                 dec_depts = _dec_scalar_values(dec, "department")
@@ -4929,11 +4987,12 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                         if not _is_valid_isolated_scope(vv)
                     )
                 )
+                _dec_rel_in_priv = _rel_matches_private_prefixes(dec_rel, priv_rels, policy)
                 is_priv_non_policy = bool(
-                    ep_is_private
-                    or _dec_priv_flag
+                    _dec_priv_flag
+                    or _ep_is_local_private
                     or vis_raw == "private"
-                    or _rel_matches_private_prefixes(dec_rel, priv_rels, policy)
+                    or _dec_rel_in_priv
                 )
                 is_priv = bool(
                     is_priv_non_policy
@@ -5004,7 +5063,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 _dec_self_scope = _clamp_many_scopes_or_none(
                     *_dec_scope_fields,
                     *_dec_vis_field_scopes,
-                    cns_storage.SCOPE_LOCAL_PRIVATE if _dec_priv_flag else None,
+                    cns_storage.SCOPE_LOCAL_PRIVATE if (_dec_priv_flag or _dec_rel_in_priv) else None,
                 )
                 if _dec_self_scope == _SCOPE_CONFLICT:
                     continue
@@ -5176,7 +5235,14 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
         if not vis_raw and (fm_meta.get("private") is True or str(fm_meta.get("private") or "").lower() in ("true", "yes", "1")):
             vis_raw = "private"
         if not vis_raw:
-            vis_raw = "private" if (ep_priv_owner or stream_privacy_by_rel.get(rel_path, False)) else "public"
+            if stream_privacy_by_rel.get(rel_path, False) or ep_scope_owner == cns_storage.SCOPE_LOCAL_PRIVATE:
+                vis_raw = "private"
+            elif ep_scope_owner and ep_scope_owner != cns_storage.SCOPE_PUBLIC:
+                vis_raw = ep_scope_owner
+            elif ep_priv_owner:
+                vis_raw = "private"
+            else:
+                vis_raw = "public"
         raw_tags = fm_meta.get("tags")
         tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
         _md_vis_iso = _is_valid_isolated_scope(vis_raw)
@@ -5185,11 +5251,16 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             if _md_vis_iso
             else fm_meta
         )
+        _md_ep_is_lp = bool(
+            ep_scope_owner == cns_storage.SCOPE_LOCAL_PRIVATE
+            or (ep_priv_owner and (not ep_scope_owner or ep_scope_owner == cns_storage.SCOPE_PUBLIC))
+        )
+        _md_rel_in_priv = _rel_matches_private_prefixes(rel_path, priv_rels, policy)
         is_priv_non_policy = bool(
-            ep_priv_owner
+            _md_ep_is_lp
             or stream_privacy_by_rel.get(rel_path, False)
             or _is_private_or_repo_private_visibility(vis_raw)
-            or _rel_matches_private_prefixes(rel_path, priv_rels, policy)
+            or _md_rel_in_priv
         )
         _md_pol_priv = bool(
             cns_privacy.card_matches_private_policy(
@@ -5286,6 +5357,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             _md_sidecar_scope,
             _md_mount_scope,
             _md_stream_floor,
+            cns_storage.SCOPE_LOCAL_PRIVATE if _md_rel_in_priv else None,
         )
         if _md_floor_scope == _SCOPE_CONFLICT:
             return
@@ -11109,6 +11181,74 @@ def prune_hebbian_edges(
     }
 
 
+def _collect_non_local_shard_hebbian_rows(
+    root: Path,
+    *,
+    allow_shared: bool,
+) -> tuple[dict[tuple[str, str, str], tuple[float, float, float]], dict[tuple[str, str, str], tuple[float, float, float]]]:
+    """Read reinforced edges strictly from ``public`` and (if allowed) ``repo_private`` recall shards.
+
+    Never opens or reads ``local_private`` or isolated (``mount:*``/``tenant:*``/``stream:*``) shards,
+    preserving D-20261218-06 noninterference during CRDT Hebbian export.
+    """
+    pub_rows: dict[tuple[str, str, str], tuple[float, float, float]] = {}
+    shared_rows: dict[tuple[str, str, str], tuple[float, float, float]] = {}
+    shard_dirs: list[Path] = []
+    for base_name in (".cns-local", ".eos-local"):
+        base_d = root / base_name
+        if not base_d.is_dir() or base_d.is_symlink():
+            continue
+        sd = base_d / "recall_shards"
+        if sd.is_dir() and not sd.is_symlink():
+            shard_dirs.append(sd)
+    if not shard_dirs:
+        return pub_rows, shared_rows
+    allowed_scopes = {cns_storage.SCOPE_PUBLIC}
+    if allow_shared:
+        allowed_scopes.add(cns_storage.SCOPE_REPO_PRIVATE)
+    for sd in shard_dirs:
+        for sf in sorted(sd.glob("*.sqlite")):
+            if sf.is_symlink() or not sf.is_file():
+                continue
+            try:
+                sconn = sqlite3.connect(f"{sf.resolve().as_uri()}?mode=ro", uri=True)
+                sconn.row_factory = sqlite3.Row
+            except (sqlite3.Error, ValueError, OSError):
+                continue
+            try:
+                tbls = {
+                    str(r[0])
+                    for r in sconn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "shard_meta" not in tbls or "edge_reinforcement" not in tbls:
+                    continue
+                meta_row = sconn.execute(
+                    "SELECT value FROM shard_meta WHERE key = 'scope_id'"
+                ).fetchone()
+                sc = str(meta_row[0] or "").strip().lower() if meta_row is not None else ""
+                if sc not in allowed_scopes:
+                    continue
+                target = pub_rows if sc == cns_storage.SCOPE_PUBLIC else shared_rows
+                for r in sconn.execute(
+                    "SELECT src_id, dst_id, rel, hits, last_traversed_epoch, organic_hits "
+                    "FROM edge_reinforcement ORDER BY src_id, dst_id, rel"
+                ).fetchall():
+                    ekey = (str(r["src_id"]), str(r["dst_id"]), str(r["rel"]))
+                    h_val = float(r["hits"])
+                    o_val = float(r["organic_hits"])
+                    ep_val = float(r["last_traversed_epoch"])
+                    prev = target.get(ekey)
+                    if prev is None:
+                        target[ekey] = (h_val, o_val, ep_val)
+                    else:
+                        target[ekey] = (max(prev[0], h_val), max(prev[1], o_val), max(prev[2], ep_val))
+            except sqlite3.Error:
+                continue
+            finally:
+                sconn.close()
+    return pub_rows, shared_rows
+
+
 def sync_hebbian_crdt(
     repo_root: Path | str,
     *,
@@ -11229,18 +11369,32 @@ def sync_hebbian_crdt(
                         min(MAX_HEBBIAN_CRDT_HITS, self_org),
                     )
 
+                shard_pub_map, shard_shared_map = _collect_non_local_shard_hebbian_rows(
+                    root, allow_shared=allow_shared
+                )
+                merged_pub_rows: dict[tuple[str, str, str], tuple[float, float, float]] = dict(shard_pub_map)
                 for r in conn.execute(
                     "SELECT src_id, dst_id, rel, hits, last_traversed_epoch, organic_hits "
                     "FROM edge_reinforcement_public ORDER BY src_id, dst_id, rel"
                 ).fetchall():
-                    src_s, dst_s, rel_s = str(r["src_id"]), str(r["dst_id"]), str(r["rel"])
+                    ekey = (str(r["src_id"]), str(r["dst_id"]), str(r["rel"]))
+                    h_val = float(r["hits"])
+                    o_val = float(r["organic_hits"])
+                    ep_val = float(r["last_traversed_epoch"])
+                    prev = merged_pub_rows.get(ekey)
+                    merged_pub_rows[ekey] = (
+                        (h_val, o_val, ep_val)
+                        if prev is None
+                        else (max(prev[0], h_val), max(prev[1], o_val), max(prev[2], ep_val))
+                    )
+                for (src_s, dst_s, rel_s), (h_val, o_val, ep_val) in sorted(merged_pub_rows.items()):
                     if not (_endpoint_allowed_for_public(src_s) and _endpoint_allowed_for_public(dst_s)):
                         skipped_local_private += 1
                         continue
                     self_h, self_o = _compute_self_slot(
                         (src_s, dst_s, rel_s),
-                        float(r["hits"]),
-                        float(r["organic_hits"]),
+                        h_val,
+                        o_val,
                         pub_peer_map,
                     )
                     if self_h <= 0.0:
@@ -11250,7 +11404,7 @@ def sync_hebbian_crdt(
                             "device": device_id,
                             "dst": dst_s,
                             "hits": round(self_h, 6),
-                            "last_epoch": round(float(r["last_traversed_epoch"]), 3),
+                            "last_epoch": round(ep_val, 3),
                             "organic_hits": round(self_o, 6),
                             "rel": rel_s,
                             "scope": "public",
@@ -11258,11 +11412,22 @@ def sync_hebbian_crdt(
                         }
                     )
                 if allow_shared:
+                    merged_shared_rows: dict[tuple[str, str, str], tuple[float, float, float]] = dict(shard_shared_map)
                     for r in conn.execute(
                         "SELECT src_id, dst_id, rel, hits, last_traversed_epoch, organic_hits "
                         "FROM edge_reinforcement_private ORDER BY src_id, dst_id, rel"
                     ).fetchall():
-                        src_s, dst_s, rel_s = str(r["src_id"]), str(r["dst_id"]), str(r["rel"])
+                        ekey = (str(r["src_id"]), str(r["dst_id"]), str(r["rel"]))
+                        h_val = float(r["hits"])
+                        o_val = float(r["organic_hits"])
+                        ep_val = float(r["last_traversed_epoch"])
+                        prev = merged_shared_rows.get(ekey)
+                        merged_shared_rows[ekey] = (
+                            (h_val, o_val, ep_val)
+                            if prev is None
+                            else (max(prev[0], h_val), max(prev[1], o_val), max(prev[2], ep_val))
+                        )
+                    for (src_s, dst_s, rel_s), (h_val, o_val, ep_val) in sorted(merged_shared_rows.items()):
                         src_info = _endpoint_precheck_for_shared(src_s)
                         dst_info = _endpoint_precheck_for_shared(dst_s)
                         if src_info is None or dst_info is None:
@@ -11270,14 +11435,14 @@ def sync_hebbian_crdt(
                             continue
                         self_h, self_o = _compute_self_slot(
                             (src_s, dst_s, rel_s),
-                            float(r["hits"]),
-                            float(r["organic_hits"]),
+                            h_val,
+                            o_val,
                             shared_peer_map,
                         )
                         if self_h <= 0.0:
                             continue
                         candidate_shared_rows.append(
-                            (src_s, dst_s, rel_s, self_h, self_o, float(r["last_traversed_epoch"]), src_info, dst_info)
+                            (src_s, dst_s, rel_s, self_h, self_o, ep_val, src_info, dst_info)
                         )
         finally:
             conn.close()
@@ -13868,12 +14033,19 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             stream_kind = str((owning_stream or {}).get("kind") or "").strip()
             title, ep_status = _epic_index_descriptor(ep_root, epic_id)
             new_aliases_json = json.dumps(ep_stream_aliases, ensure_ascii=False)
+            _ep_base_scope = _epic_base_scope(
+                root,
+                ep_root,
+                epic_id,
+                ep_is_private=ep_is_private,
+                owning_stream=owning_stream,
+                policy=pol,
+                all_streams=streams,
+                priv_names=priv_names,
+                priv_dirs=priv_dirs,
+            )
             ep_scope_id = _clamp_many_scopes_or_none(
-                _derive_scope_id(
-                    explicit_scope=None,
-                    visibility="private" if ep_is_private else "public",
-                    is_private=bool(ep_is_private),
-                ),
+                _ep_base_scope,
                 _ep_stream_floor,
                 _ep_fm_mount_scope,
                 _ep_sidecar_scope,
