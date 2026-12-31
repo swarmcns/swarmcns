@@ -1,7 +1,7 @@
 ---
 id: EPIC_073_MSW
 title: "Micro-Swarm Bulk Inference, Declarative Topologies & Replica Cache Affinity (v2.17.0)"
-status: active
+status: complete
 scope: "Opt-in zero-dep micro-swarm bulk inference bursts, declarative per-role communication topologies & hard budgets, stable agent-to-replica KV prefix-cache affinity, LLM-router SSRF/spend hardening, 14-lang Dashboard UI, and Lean 4 + TLA+ proofs."
 supersedes: []
 superseded_by: []

@@ -1,6 +1,6 @@
 # Micro-Swarm Bulk Inference, Declarative Topologies & Replica Cache Affinity (v2.17.0): live state
 
-Last checkpoint: **2026-12-30 20:41 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
+Last checkpoint: **2026-12-30 20:44 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
 
 ## Read in this order
 
