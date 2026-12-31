@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+_A2A_COMPOSITION_HEADING_I18N = "a2a_composition.heading"
 NAV_SCHEMA_VERSION = 1
 
 # Strict 4-segment deep-link codec: [[CNS_NAV:tab:subtab:section:query]]
@@ -357,7 +358,7 @@ SETTINGS_SECTIONS: tuple[dict[str, Any], ...] = (
         "subtab": "models",
         "section": "a2a_composition",
         "anchor": "a2a_composition",
-        "label_key": "a2a_composition.heading",
+        "label_key": _A2A_COMPOSITION_HEADING_I18N,
         "default_label": "Agent Composition (A2A)",
         "default_collapsed": True,
         "keywords": ("a2a", "composition", "preset", "specialist", "agent"),

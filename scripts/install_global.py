@@ -568,7 +568,8 @@ def install_global_cns(
 
     Acquires ``<prefix>/shared_runtime.lock`` (OS ``fcntl.flock``) and refuses to
     overwrite an existing shared runtime while registered sibling repos have live
-    ``running``/``editing`` sessions unless ``force=True``.
+    claimed/editing sessions unless ``force=True`` (idle board-only sessions and
+    maintenance ``HOLD`` control posts do not block).
     """
     base = _resolve_global_prefix(prefix)
     trusted_dir = base / "trusted"

@@ -896,6 +896,31 @@ def forget_portfolio_repo(
 # ---------------------------------------------------------------------------
 
 
+_MAINTENANCE_HOLD_NOTE_RE = re.compile(
+    r"^\s*\[\s*CONTROL\s*->\s*BOTS\s*:\s*HOLD\s*\]",
+    re.IGNORECASE,
+)
+
+
+def _is_busy_presence_row(rec: Mapping[str, Any]) -> bool:
+    """Return True iff an active presence row represents genuinely busy work.
+
+    Idle board-only sessions and maintenance ``HOLD`` control posts that carry
+    no claimed ``card`` and no ``owns_paths`` do not count as busy runtime work.
+    """
+    if str(rec.get("status") or "").strip().lower() != "active":
+        return False
+    has_card = bool(str(rec.get("card") or "").strip())
+    raw_paths = rec.get("owns_paths")
+    has_paths = isinstance(raw_paths, (list, tuple, set)) and any(str(p).strip() for p in raw_paths)
+    if not has_card and not has_paths:
+        return False
+    note = str(rec.get("note") or "").strip()
+    if note and _MAINTENANCE_HOLD_NOTE_RE.search(note) and not has_paths:
+        return False
+    return True
+
+
 def _inspect_single_repo_presence_readonly(
     entry: Mapping[str, Any],
     *,
@@ -997,14 +1022,48 @@ def _inspect_single_repo_presence_readonly(
         if agent:
             active_agents.add(agent)
 
-    # Also treat live active presence rows as running even if ambient.json wasn't written.
-    pres_active_count = sum(
-        1
+    # Count only genuinely busy work: active editing leases, sessions with claimed
+    # cards, or active presence rows holding a card or owns_paths. Idle board-only
+    # presence rows and maintenance HOLD control posts must not trigger
+    # ERR_SHARED_RUNTIME_BUSY.
+    busy_pres_rows = [
+        p
         for p in pres_list
-        if isinstance(p, Mapping) and str(p.get("status") or "").strip().lower() == "active"
-    )
-    if pres_active_count > running_n:
-        running_n = pres_active_count
+        if isinstance(p, Mapping) and _is_busy_presence_row(p)
+    ]
+    amb_sessions = [s for s in (amb_status.get("sessions") or []) if isinstance(s, Mapping)]
+    if amb_sessions:
+        amb_running_n = sum(
+            1
+            for s in amb_sessions
+            if str(s.get("activity") or "").strip().lower() == "running"
+            and (
+                bool(s.get("has_active_lease"))
+                or any(str(c).strip() for c in (s.get("active_cards") or ()))
+            )
+        )
+        running_n = max(amb_running_n, len(busy_pres_rows))
+        amb_idle_n = sum(
+            1
+            for s in amb_sessions
+            if str(s.get("activity") or "").strip().lower() == "idle"
+            or (
+                str(s.get("activity") or "").strip().lower() == "running"
+                and not bool(s.get("has_active_lease"))
+                and not any(str(c).strip() for c in (s.get("active_cards") or ()))
+            )
+        )
+        idle_n = max(idle_n, amb_idle_n)
+    else:
+        running_n = len(busy_pres_rows)
+        idle_only_pres = sum(
+            1
+            for p in pres_list
+            if isinstance(p, Mapping)
+            and str(p.get("status") or "").strip().lower() in ("active", "paused")
+            and not _is_busy_presence_row(p)
+        )
+        idle_n = max(idle_n, idle_only_pres)
 
     busy = (running_n > 0) or (editing_n > 0)
     if running_n > 0:

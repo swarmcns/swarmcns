@@ -26031,6 +26031,7 @@ def build_parser(
     doc.add_argument("--clean-junk", dest="clean_junk", action="store_true", help="opt-in: remove benign OS metadata files (.DS_Store, Thumbs.db, ._*) inside cns/ (or legacy eos/)")
     doc.add_argument("--fix-stale-locks", dest="fix_stale_locks", action="store_true", help="opt-in: TOCTOU-safe removal of stale (>=120s, zero live writer) allowlisted Git lockfiles (DOC-18; never enabled by --fix)")
     doc.add_argument("--fix-legacy-paths", dest="fix_legacy_paths", action="store_true", help="opt-in: safely migrate legacy EOS paths (eos/, .eos-*, specs/EOS_HOME.md, _eos/, legacy IDE rules) to SwarmCNS v2.0.0 cns/ paths (DOC-20)")
+    doc.add_argument("--fix-stale-versions", dest="fix_stale_versions", action="store_true", help="opt-in: update only stale SwarmCNS v2.x version pins in repo rule files (preserves custom prose, code fences, SPDX tokens, and historical v0.x/v1.x notes)")
     doc.add_argument("--ack", action="store_true", help="record current SwarmCNS version in .cns-local/last_seen_eos_version.json to clear the post-upgrade notice on this machine")
     doc.add_argument("--no-global", dest="no_global", action="store_true", help="skip scanning personal global IDE rule folders")
     doc.add_argument("--no-epics", dest="no_epics", action="store_true", help="skip running validate --strict across repo epics")
@@ -28042,7 +28043,7 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
     if cmd == "doctor":
         return any(
             bool(getattr(args, flag, False))
-            for flag in ("fix", "fix_gitignore", "clean_junk", "fix_stale_locks", "fix_legacy_paths", "ack")
+            for flag in ("fix", "fix_gitignore", "clean_junk", "fix_stale_locks", "fix_legacy_paths", "fix_stale_versions", "ack")
         )
     if cmd == "privacy":
         pcmd = str(getattr(args, "privacy_cmd", "") or "")
@@ -30071,6 +30072,7 @@ def _main_bound(
                 and not args.clean_junk
                 and not getattr(args, "fix_stale_locks", False)
                 and not getattr(args, "fix_legacy_paths", False)
+                and not getattr(args, "fix_stale_versions", False)
                 and not getattr(args, "from_version", None)
                 and not args.strict
             ):
@@ -30090,6 +30092,7 @@ def _main_bound(
                 clean_junk=bool(args.clean_junk),
                 fix_stale_locks=bool(getattr(args, "fix_stale_locks", False)),
                 fix_legacy_paths=bool(getattr(args, "fix_legacy_paths", False)),
+                fix_stale_versions=bool(getattr(args, "fix_stale_versions", False)),
                 from_version=getattr(args, "from_version", None),
                 epic_mod=sys.modules[__name__],
             )

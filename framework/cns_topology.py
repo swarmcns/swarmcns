@@ -96,6 +96,7 @@ PANEL_FORMAT_TO_TOPOLOGY_PRESET: dict[str, str] = {
     "advisory_review": "relay",
 }
 
+OWNER_ROLE_NAME: str = "owner"
 TOPOLOGY_RELATIVE_PATH: str = "cns/topology.yaml"
 DEFAULT_BINDINGS_FILENAME: str = "topology_bindings.json"
 DEFAULT_DENIALS_FILENAME: str = "topology_denials.jsonl"
@@ -311,6 +312,11 @@ class HostSenderBinding:
 # ---------------------------------------------------------------------------
 # Pure Finite Gate (Lean #118 — 3 * 2^6 = 192 states)
 # ---------------------------------------------------------------------------
+
+
+def is_owner_role_binding(role_name: str | None) -> bool:
+    """Return True iff ``role_name`` matches the reserved ``owner`` role."""
+    return str(role_name or "").strip().lower() == OWNER_ROLE_NAME
 
 
 def evaluate_topology_access_gate(
@@ -1500,6 +1506,7 @@ __all__ = [
     "MAX_ROUNDS",
     "MAX_TOPOLOGY_FILE_BYTES",
     "MAX_TOPOLOGY_FILE_LINES",
+    "OWNER_ROLE_NAME",
     "PANEL_FORMAT_TO_TOPOLOGY_PRESET",
     "RoleAccess",
     "SCOPE_RANK",
@@ -1525,6 +1532,7 @@ __all__ = [
     "detect_role_cycles",
     "evaluate_topology_access_gate",
     "infer_cost_tier_for_model",
+    "is_owner_role_binding",
     "load_sender_bindings",
     "load_topology",
     "read_denial_audit",

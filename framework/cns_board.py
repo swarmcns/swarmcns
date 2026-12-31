@@ -5075,10 +5075,17 @@ def post_message(
                     )
 
                 role_access = active_topology.roles[bound_role]
+                is_bound_owner_broadcast = (
+                    topo_mod.is_owner_role_binding(bound_role)
+                    and eff_sender_type != "human_collaborator"
+                    and not bool(str(os.environ.get("CNS_MCP_CLIENT") or "").strip())
+                )
                 edge_ok = True
                 edge_err = ""
                 if clean_channel is not None:
-                    if clean_channel not in role_access.post:
+                    if is_bound_owner_broadcast and clean_channel == "all":
+                        edge_ok = True
+                    elif clean_channel not in role_access.post:
                         edge_ok = False
                         edge_err = f"Role {bound_role!r} cannot post to channel {clean_channel!r}."
                     elif ch_spec is not None and ch_spec.allowed_roles and bound_role not in ch_spec.allowed_roles:
@@ -5128,7 +5135,7 @@ def post_message(
                         edge_ok = False
                         edge_err = f"Group {bound_group!r} has no bridge edge to {target_group!r} (target={target_tok!r})."
                 elif edge_ok and _is_broadcast_policy_target(clean_to) and clean_channel is None:
-                    if "all" not in role_access.post:
+                    if "all" not in role_access.post and not is_bound_owner_broadcast:
                         edge_ok = False
                         edge_err = f"Role {bound_role!r} cannot broadcast to @all."
 
@@ -5455,10 +5462,19 @@ def post_message(
                     existing_status = str(rec.get("status") or "")
                     break
             eff_status = (presence_status or "").strip().lower()
+            is_hold_ctrl_post = (
+                not eff_status
+                and not card
+                and not paths
+                and existing_status not in ("active",)
+                and _is_hold_signal_message(
+                    {"kind": norm_kind, "message": clean_msg, "priority": eff_priority}
+                )
+            )
             if not eff_status:
                 if existing_status == "released" and norm_kind in ("handoff", "note"):
                     eff_status = "released"
-                elif is_paused:
+                elif is_paused or is_hold_ctrl_post:
                     eff_status = "paused"
                 else:
                     eff_status = "active"
@@ -5477,7 +5493,7 @@ def post_message(
                 epic=presence_epic,
                 card=card if eff_status in ("active", "paused") else None,
                 owns_paths=(paths if paths else None) if eff_status in ("active", "paused") else [],
-                note=clean_msg[:180] if eff_status == "released" else None,
+                note=clean_msg[:180] if (eff_status == "released" or is_hold_ctrl_post) else None,
                 clear_epic=bool(presence_epic is None and card is None and eff_status in ("released", "offline")),
                 clear_epic_if_in=stale_clear_epic_ids if (presence_epic is None and card is None) else None,
             )

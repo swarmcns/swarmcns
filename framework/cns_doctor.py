@@ -704,6 +704,110 @@ def _line_inside_valid_marker_block(text: str, lineno: int) -> bool:
     return False
 
 
+def _line_has_fixable_v2_pin(raw_line: str, current_version: str) -> bool:
+    """Return True iff ``raw_line`` contains a stale SwarmCNS ``v2.x`` version pin safe to refresh."""
+    cur_sv = parse_semver(current_version)
+    if cur_sv is None or _HISTORICAL_EOS_REF_RE.search(raw_line):
+        return False
+    scrubbed_line = _SPDX_LICENSE_TOKEN_RE.sub(" ", raw_line)
+    if not _EOS_VERSION_REF_RE.search(scrubbed_line):
+        return False
+    if "swarmcns" not in scrubbed_line.lower():
+        return False
+    vers_on_line = [
+        (m.group(1), parse_semver(m.group(1)))
+        for m in _RANGE_VERSION_RE.finditer(scrubbed_line)
+    ]
+    valid = [(raw_v, sv) for raw_v, sv in vers_on_line if sv is not None]
+    if not valid:
+        return False
+    _best_raw, best_sv = max(valid, key=lambda pair: pair[1])
+    return best_sv[0] == 2 and (best_sv[0], best_sv[1]) < (cur_sv[0], cur_sv[1])
+
+
+def _rewrite_stale_v2_pin_line(raw_line: str, current_version: str) -> str:
+    """Update only the highest stale SwarmCNS ``v2.x`` version token on ``raw_line``."""
+    cur_sv = parse_semver(current_version)
+    if cur_sv is None or _HISTORICAL_EOS_REF_RE.search(raw_line):
+        return raw_line
+    scrubbed_line = _SPDX_LICENSE_TOKEN_RE.sub(" ", raw_line)
+    if "swarmcns" not in scrubbed_line.lower() or not _EOS_VERSION_REF_RE.search(scrubbed_line):
+        return raw_line
+    vers_on_line = [
+        (m.group(1), parse_semver(m.group(1)))
+        for m in _RANGE_VERSION_RE.finditer(scrubbed_line)
+    ]
+    valid = [(raw_v, sv) for raw_v, sv in vers_on_line if sv is not None]
+    if not valid:
+        return raw_line
+    best_raw, best_sv = max(valid, key=lambda pair: pair[1])
+    if best_sv[0] != 2 or (best_sv[0], best_sv[1]) >= (cur_sv[0], cur_sv[1]):
+        return raw_line
+    # Replace only the exact stale SwarmCNS v2.x token (never touch SPDX tokens or other prose).
+    token_re = re.compile(rf"(?<![A-Za-z0-9.-])(v?){re.escape(best_raw)}(?![0-9.])")
+    spdx_spans = [m.span() for m in _SPDX_LICENSE_TOKEN_RE.finditer(raw_line)]
+    for m in token_re.finditer(raw_line):
+        if any(s <= m.start() < e for s, e in spdx_spans):
+            continue
+        prefix = m.group(1)
+        return raw_line[: m.start()] + f"{prefix}{current_version}" + raw_line[m.end() :]
+    return raw_line
+
+
+def fix_stale_version_pins_in_rule_files(
+    repo_root: Path | str,
+    current_version: str | None = None,
+) -> list[str]:
+    """Safely update stale SwarmCNS ``v2.x`` version pins in repo rule files.
+
+    Preserves all surrounding custom user prose, code fences, SPDX license tokens,
+    historical ``v0.x``/``v1.x`` continuity notes, and ``.cns/rules/*.md`` files.
+    """
+    root = Path(repo_root).expanduser().resolve()
+    eff_ver = current_version or detect_installed_eos_version(root)
+    if parse_semver(eff_ver) is None:
+        return []
+    updated_files: list[str] = []
+    for cand in cns_rules_lint._discover_repo_rule_files(root):
+        try:
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            rel_posix = cand.resolve().relative_to(root).as_posix()
+        except (OSError, ValueError):
+            continue
+        if rel_posix.startswith((".cns/rules/", ".eos/rules/")):
+            continue
+        try:
+            existing = _store_read_text(cand, repo_root=root)
+        except OSError:
+            continue
+        lines = existing.splitlines(keepends=True)
+        in_fence = False
+        changed = False
+        new_lines: list[str] = []
+        for raw in lines:
+            stripped = raw.lstrip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                in_fence = not in_fence
+                new_lines.append(raw)
+                continue
+            if in_fence:
+                new_lines.append(raw)
+                continue
+            body = raw.rstrip("\r\n")
+            ending = raw[len(body) :]
+            rewritten = _rewrite_stale_v2_pin_line(body, eff_ver)
+            if rewritten != body:
+                changed = True
+                new_lines.append(rewritten + ending)
+            else:
+                new_lines.append(raw)
+        if changed:
+            _store_write_text(cand, "".join(new_lines), repo_root=root)
+            updated_files.append(rel_posix)
+    return sorted(updated_files)
+
+
 def refresh_managed_rule_blocks(repo_root: Path | str) -> list[str]:
     """Safely refresh valid ``<!-- cns:start..end -->`` / ``<!-- eos:start..end -->`` rule blocks.
 
@@ -5858,6 +5962,7 @@ def run_doctor(
     fix_finops: bool = False,
     fix_stale_locks: bool = False,
     fix_legacy_paths: bool = False,
+    fix_stale_versions: bool = False,
     from_version: str | None = None,
     global_home: Path | None = None,
     home_dir: Path | None = None,
@@ -5926,6 +6031,13 @@ def run_doctor(
             applied_fixes.append(
                 f"Refreshed managed rule block(s) in {len(refreshed_blocks)} file(s): {', '.join(refreshed_blocks)}"
             )
+    if fix_stale_versions:
+        updated_pin_files = fix_stale_version_pins_in_rule_files(root, installed_ver)
+        if updated_pin_files:
+            applied_fixes.append(
+                f"Updated stale SwarmCNS v2.x version pin(s) to v{installed_ver} in "
+                f"{len(updated_pin_files)} file(s): {', '.join(updated_pin_files)}"
+            )
 
     eff_global_home = home_dir if home_dir is not None else global_home
     lint_report = cns_rules_lint.lint_repo_rules(
@@ -5957,17 +6069,38 @@ def run_doctor(
             rf_text = rf.read_text(encoding="utf-8", errors="replace")
         except OSError:
             rf_text = ""
+        rf_lines = rf_text.splitlines()
         for lineno, stale_v, excerpt in stale_hits:
+            raw_hit_line = rf_lines[lineno - 1] if 1 <= lineno <= len(rf_lines) else excerpt
             in_managed = _line_inside_valid_marker_block(rf_text, lineno)
-            rec_msg = (
-                f"Run `{cli_cmd} doctor --fix` or `scripts/install.py --destination . --upgrade` "
-                f"to refresh the managed marker block in `{rel}` (preserves custom prose outside markers)."
-                if in_managed
-                else (
+            is_v2_pin = (
+                (not in_managed)
+                and (not rel.startswith((".cns/rules/", ".eos/rules/")))
+                and _line_has_fixable_v2_pin(raw_hit_line, installed_ver)
+            )
+            if in_managed:
+                rec_msg = (
+                    f"Run `{cli_cmd} doctor --fix` or `scripts/install.py --destination . --upgrade` "
+                    f"to refresh the managed marker block in `{rel}` (preserves custom prose outside markers)."
+                )
+            elif is_v2_pin:
+                rec_msg = (
+                    f"Run `{cli_cmd} doctor --fix-stale-versions` to update only stale SwarmCNS v2.x "
+                    f"version pin(s) in `{rel}` (leaves custom prose and historical v0.x/v1.x notes untouched), "
+                    f"or remove the pin to keep `{rel}` version-agnostic."
+                )
+            else:
+                rec_msg = (
                     f"Review {rel} against `{runtime_label}/CNS_AGENT_RULES.md` and `AGENTS.cns.example.md` "
                     f"(or run `scripts/install.py --destination . --upgrade --refresh-guide`) and update stale v{stale_v} clauses."
                 )
-            )
+            det_map: dict[str, Any] = {
+                "stale_version": stale_v,
+                "excerpt": excerpt,
+                "in_managed_block": in_managed,
+            }
+            if is_v2_pin:
+                det_map["fix_command"] = f"{cli_cmd} doctor --fix-stale-versions"
             _add(
                 code="DOC-02",
                 category="stale_repo_rules",
@@ -5976,7 +6109,7 @@ def run_doctor(
                 summary=f"Repo rule file references older EOS v{stale_v} (installed: v{installed_ver}).",
                 recommendation=rec_msg,
                 auto_fixable=in_managed,
-                details={"stale_version": stale_v, "excerpt": excerpt, "in_managed_block": in_managed},
+                details=det_map,
             )
 
     # Check accessible global IDE rule files for stale EOS version strings (never crashes on PermissionError)
