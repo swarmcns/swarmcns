@@ -3830,6 +3830,7 @@ def collect_private_board_scope(
         "priv_rel_paths": priv_rel_paths,
         "token_re": token_re,
         "fail_closed": fail_closed,
+        "viewer": viewer,
     }
     if _sc is not None:
         _sc[_sc_key] = {k: (set(v) if isinstance(v, set) else v) for k, v in _res_scope.items()}
@@ -4121,6 +4122,7 @@ def filter_board_records_for_private(
     )
     if eff_scope.get("fail_closed"):
         return []
+    eff_viewer = viewer if viewer is not None else (eff_scope.get("viewer") if isinstance(eff_scope, dict) else None)
     if not (
         eff_scope.get("priv_epic_names")
         or eff_scope.get("priv_card_uids")
@@ -4128,8 +4130,8 @@ def filter_board_records_for_private(
         or eff_scope.get("priv_rel_paths")
         or eff_scope.get("token_re") is not None
     ):
-        return [r for r in records if not _is_explicit_record_scope_hidden(r, viewer=viewer)]
-    return [r for r in records if not is_board_record_private(r, eff_scope, viewer=viewer)]
+        return [r for r in records if not _is_explicit_record_scope_hidden(r, viewer=eff_viewer)]
+    return [r for r in records if not is_board_record_private(r, eff_scope, viewer=eff_viewer)]
 
 
 def redact_board_snapshot_for_private(
@@ -4171,8 +4173,9 @@ def redact_board_snapshot_for_private(
         extra_streams_path=extra_streams_path,
         viewer=viewer,
     )
+    eff_viewer = viewer if viewer is not None else (eff_scope.get("viewer") if isinstance(eff_scope, dict) else None)
     has_explicit_hidden_scope = any(
-        _is_explicit_record_scope_hidden(row, viewer=viewer)
+        _is_explicit_record_scope_hidden(row, viewer=eff_viewer)
         for bkey in ("presence", "recently_completed", "reservations", "human_attention_items", "moderation_queue", "messages", "archives")
         for row in (board_snap.get(bkey) if isinstance(board_snap.get(bkey), list) else ())
     )
@@ -4187,15 +4190,15 @@ def redact_board_snapshot_for_private(
     ):
         return board_snap
     scope = dict(eff_scope)
-    if viewer is not None:
-        scope["viewer"] = viewer
+    if eff_viewer is not None:
+        scope["viewer"] = eff_viewer
     redacted = dict(board_snap)
     for bkey in ("presence", "recently_completed", "reservations", "human_attention_items", "moderation_queue"):
         rows_b = redacted.get(bkey)
         if isinstance(rows_b, list):
             redacted[bkey] = [
                 row for row in rows_b
-                if not is_board_record_private(row, scope, viewer=viewer)
+                if not is_board_record_private(row, scope, viewer=eff_viewer)
             ]
     if isinstance(redacted.get("moderation_queue"), list):
         redacted["moderation_queue_count"] = sum(
