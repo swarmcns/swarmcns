@@ -510,3 +510,51 @@ def test_presence_ttl_30min_and_idle_paused_excluded(tmp_path: Path) -> None:
     assert topo[0]["observed"] == 8
     assert topo[0]["recommended_preset"] == "hierarchical"
 
+
+def test_topology_loader_uses_ephemeral_overlay_and_hints_surfaces_auto_adapt(tmp_path: Path) -> None:
+    import cns_topology
+
+    repo = _init_git_repo(tmp_path)
+    now = 1_800_000_000.0
+    sessions = {
+        f"live{i}": {"session_id": f"live{i}", "agent": f"a{i}", "status": "active", "last_seen": now - 30}
+        for i in range(1, 10)
+    }
+    _write_json(repo / ".cns-board" / "presence.json", {"sessions": sessions}, mode=0o600)
+
+    # 2 consecutive ticks activate ephemeral topology overlay
+    cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo, now_epoch=now)
+    cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo, now_epoch=now + 5)
+
+    # 1. load_topology resolves ephemeral overlay automatically when no explicit topology exists
+    spec = cns_topology.load_topology(repo)
+    assert spec is not None
+    assert spec.preset == "hierarchical"
+    assert "auto_adapt" in spec.source
+
+    # 2. Public/non-local_private viewer gets None (PRIV-06 zero existence oracle)
+    pub_viewer = cns_storage.ViewerContext(viewer_id="pub", visible=frozenset({"public"}))
+    assert cns_topology.load_topology(repo, viewer=pub_viewer) is None
+
+    # 3. cns hints list --json includes auto_adapt payload
+    proc = subprocess.run(
+        [sys.executable, str(FRAMEWORK / "epic.py"), "--repo", str(repo), "hints", "list", "--json"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["auto_adapt"]["available"] is True
+    assert "ephemeral_topology" in payload["auto_adapt"]["active_adaptations"]
+
+    # 4. Explicit cns/topology.yaml always takes precedence over ephemeral overlay
+    (repo / "cns").mkdir(exist_ok=True)
+    (repo / "cns" / "topology.yaml").write_text("schema_version: 1\npreset: debate\n", encoding="utf-8")
+    spec_user = cns_topology.load_topology(repo)
+    assert spec_user is not None
+    assert spec_user.preset == "debate"
+    assert spec_user.source == "cns/topology.yaml"
+
+

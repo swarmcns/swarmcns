@@ -22493,6 +22493,14 @@ def create_live_server(
                     if isinstance(hmeta, dict) and hmeta.get("dismissed")
                 )
                 scale_advisories: list[dict[str, Any]] = []
+                auto_adapt_status: dict[str, Any] = {
+                    "available": False,
+                    "auto_adapt_mode": "off",
+                    "active_adaptations": [],
+                    "ephemeral_topology": None,
+                    "auto_replica_pool": None,
+                    "micro_swarm_preview": None,
+                }
                 sa_mod = _lazy_import_framework_module("cns_scale_advisor")
                 if sa_mod is not None and hasattr(sa_mod, "evaluate_scale_advisories"):
                     try:
@@ -22509,6 +22517,21 @@ def create_live_server(
                             ctx.repo_id,
                             _redact_ext_diag_reason(exc),
                         )
+                if sa_mod is not None and hasattr(sa_mod, "describe_scale_auto_adapt_status"):
+                    try:
+                        raw_aa = sa_mod.describe_scale_auto_adapt_status(
+                            ctx.repo_root,
+                            viewer=req_viewer,
+                            exclude_private=bool(req_excl),
+                        )
+                        if isinstance(raw_aa, dict):
+                            auto_adapt_status = raw_aa
+                    except Exception as exc:  # noqa: BLE001
+                        logging.getLogger(__name__).warning(
+                            "Scale auto-adapt status failed for %s: %s",
+                            ctx.repo_id,
+                            _redact_ext_diag_reason(exc),
+                        )
                 self._send_json(
                     200,
                     {
@@ -22517,6 +22540,7 @@ def create_live_server(
                         "dismissed_ids": dismissed_ids,
                         "scale_advisories": scale_advisories,
                         "hints": scale_advisories,
+                        "auto_adapt": auto_adapt_status,
                     },
                     head_only=head_only,
                     vary=_SCOPE_VARY_HEADERS,

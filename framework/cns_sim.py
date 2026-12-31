@@ -5521,12 +5521,13 @@ def _scenario_selforg_and_preaction_routing(
         if st1.get("mode") != 1:
             return False, f"expected Mode 1 cooperative_peer after 2 repos, got {st1!r}"
 
-        # Simulate an active running peer session on repo_b -> SharedRuntimeLock blocks non-forced upgrade.
+        # Simulate an active running peer worker claiming a card on repo_b -> SharedRuntimeLock blocks non-forced upgrade.
         cns_board.record_presence(
             repo_b,
             agent="worker-b",
             status="active",
             role="worker",
+            card="S1-01",
             session_id="sim-selforg-b-sess",
         )
         blocked_err = ""

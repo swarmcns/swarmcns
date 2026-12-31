@@ -29124,6 +29124,7 @@ def _main_bound(
                     })
                 scale_advisories: list[dict[str, Any]] = []
                 scale_metrics: dict[str, Any] = {}
+                auto_adapt_status: dict[str, Any] = {}
                 try:
                     import cns_scale_advisor as _cns_scale_adv  # noqa: PLC0415
 
@@ -29135,9 +29136,14 @@ def _main_bound(
                         "backlog_queue_count": int((adv_by_id.get("scale_advisor_micro_swarm") or {}).get("observed") or 0),
                         "unpooled_local_endpoint_count": int((adv_by_id.get("scale_advisor_replica_pool") or {}).get("observed") or 0),
                     }
+                    if hasattr(_cns_scale_adv, "describe_scale_auto_adapt_status"):
+                        raw_aa = _cns_scale_adv.describe_scale_auto_adapt_status(hn_repo)
+                        if isinstance(raw_aa, dict):
+                            auto_adapt_status = raw_aa
                 except Exception:  # noqa: BLE001
                     scale_advisories = []
                     scale_metrics = {}
+                    auto_adapt_status = {}
                 if args.as_json:
                     print(
                         json.dumps(
@@ -29146,6 +29152,7 @@ def _main_bound(
                                 "hints": rows,
                                 "scale_advisories": scale_advisories,
                                 "scale_metrics": scale_metrics,
+                                "auto_adapt": auto_adapt_status,
                                 "state": st,
                             },
                             indent=2,
@@ -29155,6 +29162,13 @@ def _main_bound(
                     for r in rows:
                         flag = "dismissed" if r["dismissed"] else f"active (shown={r['shown_count']})"
                         print(f"  {r['id']:22s} [{flag}] — {r['title']}")
+                    if auto_adapt_status.get("active_adaptations"):
+                        print("")
+                        print(
+                            "  Autonomous scale adaptations "
+                            f"(mode={auto_adapt_status.get('auto_adapt_mode', 'safe_local')}): "
+                            + ", ".join(str(x) for x in auto_adapt_status.get("active_adaptations") or [])
+                        )
                     if scale_advisories:
                         print("")
                         print(_cns_scale_adv.format_scale_advisories_text(scale_advisories))

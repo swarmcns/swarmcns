@@ -1113,6 +1113,8 @@ def load_topology(
     *,
     topology_file: Path | str | None = None,
     cfg_data: Mapping[str, Any] | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    include_ephemeral_overlay: bool = True,
 ) -> TopologySpec | None:
     """Resolve and validate the active topology with Thin-Repo precedence.
 
@@ -1120,6 +1122,8 @@ def load_topology(
       1. Explicit ``topology_file``
       2. ``cns/topology.yaml``
       3. Inline ``topology:`` block in ``cns/cns_repo_config.yaml`` (or ``cfg_data``)
+      4. Ephemeral runtime auto-adapt overlay (``.cns-local/scale_runtime.json``)
+         when ``include_ephemeral_overlay`` is enabled and no explicit topology exists
 
     Returns ``None`` when no topology is configured (Tier-0 zero-overhead bypass).
     """
@@ -1164,52 +1168,70 @@ def load_topology(
                 break
         cfg_file = cns_config.resolve_repo_config_file(root)
         if cfg_file is None:
-            return None
-        _assert_no_symlink_components(cfg_file, stop_at=root)
-        if not cfg_file.is_file():
-            return None
-        resolved_cfg = cfg_file.resolve()
-        if resolved_cfg != root and not str(resolved_cfg).startswith(str(root) + "/"):
-            raise TopologyValidationError(
-                f"Repo config path escapes root {root}: {cfg_file}"
-            )
-        reg = cns_storage.StoreRegistry.for_repo(root)
-        prov = reg.get_provider(cns_storage.DEFAULT_MOUNT)
-        raw_bytes, truncated = prov.read_local_path_bounded(
-            resolved_cfg,
-            viewer=cns_storage.ViewerContext.local_cli(),
-            max_bytes=MAX_TOPOLOGY_FILE_BYTES * 4,
-        )
-        if truncated:
-            raise TopologyValidationError(
-                f"Repo config file {cfg_file.name} exceeds max size "
-                f"({MAX_TOPOLOGY_FILE_BYTES * 4} bytes) while loading topology"
-            )
-        raw_text = raw_bytes.decode("utf-8", errors="replace")
-        has_inline_topo_marker = bool(re.search(r"(?m)^\s*topology\s*:", raw_text))
-        try:
-            loaded = cns_config.yaml_safe_load(raw_text)
-        except Exception as exc:  # noqa: BLE001
-            if has_inline_topo_marker:
-                raise TopologyValidationError(
-                    f"Malformed YAML in {cfg_file.name} with inline topology block: {exc}"
-                ) from exc
-            return None
-        if loaded is None:
-            cfg = {}
-        elif not isinstance(loaded, Mapping):
-            if has_inline_topo_marker:
-                raise TopologyValidationError(
-                    f"Repo config file {cfg_file.name} must contain a top-level YAML mapping"
-                )
             cfg = {}
         else:
-            cfg = loaded
+            _assert_no_symlink_components(cfg_file, stop_at=root)
+            if not cfg_file.is_file():
+                cfg = {}
+            else:
+                resolved_cfg = cfg_file.resolve()
+                if resolved_cfg != root and not str(resolved_cfg).startswith(str(root) + "/"):
+                    raise TopologyValidationError(
+                        f"Repo config path escapes root {root}: {cfg_file}"
+                    )
+                reg = cns_storage.StoreRegistry.for_repo(root)
+                prov = reg.get_provider(cns_storage.DEFAULT_MOUNT)
+                raw_bytes, truncated = prov.read_local_path_bounded(
+                    resolved_cfg,
+                    viewer=cns_storage.ViewerContext.local_cli(),
+                    max_bytes=MAX_TOPOLOGY_FILE_BYTES * 4,
+                )
+                if truncated:
+                    raise TopologyValidationError(
+                        f"Repo config file {cfg_file.name} exceeds max size "
+                        f"({MAX_TOPOLOGY_FILE_BYTES * 4} bytes) while loading topology"
+                    )
+                raw_text = raw_bytes.decode("utf-8", errors="replace")
+                has_inline_topo_marker = bool(re.search(r"(?m)^\s*topology\s*:", raw_text))
+                try:
+                    loaded = cns_config.yaml_safe_load(raw_text)
+                except Exception as exc:  # noqa: BLE001
+                    if has_inline_topo_marker:
+                        raise TopologyValidationError(
+                            f"Malformed YAML in {cfg_file.name} with inline topology block: {exc}"
+                        ) from exc
+                    loaded = {}
+                if loaded is None:
+                    cfg = {}
+                elif not isinstance(loaded, Mapping):
+                    if has_inline_topo_marker:
+                        raise TopologyValidationError(
+                            f"Repo config file {cfg_file.name} must contain a top-level YAML mapping"
+                        )
+                    cfg = {}
+                else:
+                    cfg = loaded
 
     inline_topo = cfg.get("topology") if isinstance(cfg, Mapping) else None
-    if inline_topo is None:
-        return None
-    return validate_topology_dict(inline_topo, source="cns_repo_config.yaml:topology")
+    if inline_topo is not None:
+        return validate_topology_dict(inline_topo, source="cns_repo_config.yaml:topology")
+
+    # 4. Ephemeral runtime auto-adapt overlay (strictly local_private, fail-closed)
+    if include_ephemeral_overlay:
+        try:
+            try:
+                import cns_scale_advisor  # type: ignore[import-not-found]
+            except ImportError:  # pragma: no cover
+                from . import cns_scale_advisor  # type: ignore[no-redef]
+            overlay = cns_scale_advisor.load_ephemeral_topology_overlay(root, viewer=viewer)
+            if isinstance(overlay, Mapping) and overlay.get("active") and overlay.get("preset"):
+                return build_preset_topology(
+                    str(overlay["preset"]),
+                    source="auto_adapt:.cns-local/scale_runtime.json",
+                )
+        except Exception:  # noqa: BLE001
+            return None
+    return None
 
 
 # ---------------------------------------------------------------------------
