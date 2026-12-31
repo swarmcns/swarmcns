@@ -1,0 +1,351 @@
+# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+"""Comprehensive verification tests for EPIC_077_EXT S2-01 (SwarmCNS v2.19.0):
+
+- Live-exported Lean 4 matrices #124-#127 (127 modules total, zero sorry/axiom/admit,
+  exact state counts, python3 -O --check, and arm-for-arm Python parity)
+- Paired TLA+/TLC concurrency models #27-#28 (`CnsSharedRuntimeLock`,
+  `CnsDeclarativeHookGate` -> 28 .tla models / 61 discovered .cfg configs)
+- 3 new permanent $0.00 Sim-Lab scenarios (30 total under `suite="all"`;
+  `core` stays 7, `micro_swarm` stays 6)
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+FRAMEWORK = ROOT / "framework"
+SCRIPTS = ROOT / "scripts"
+LEAN_DIR = ROOT / "formal" / "lean"
+TLA_DIR = ROOT / "formal" / "tla"
+
+for _p in (str(FRAMEWORK), str(SCRIPTS)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import cns_hooks  # noqa: E402
+import cns_nav_registry  # noqa: E402
+import cns_selforg  # noqa: E402
+import cns_sim  # noqa: E402
+import export_cns_tables_to_lean as exporter  # noqa: E402
+import run_tlc  # noqa: E402
+
+NEW_LEAN_MODULES: tuple[str, ...] = (
+    "SelfOrgCoordinatorGateMatrix",
+    "PreActionRouteVerdictMatrix",
+    "DeclarativeHookGateMatrix",
+    "ChatNavActionGateMatrix",
+)
+
+NEW_TLA_MODULES: tuple[str, ...] = (
+    "CnsSharedRuntimeLock",
+    "CnsDeclarativeHookGate",
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Lean 4 Matrices #124-#127 (127 total)
+# ---------------------------------------------------------------------------
+
+
+def test_cns_formal_root_imports_127_modules_including_v219() -> None:
+    root_text = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
+    imports = [
+        line.strip()
+        for line in root_text.splitlines()
+        if line.strip().startswith("import CnsFormal.")
+    ]
+    assert len(imports) == 127, f"Expected 127 Lean modules in CnsFormal.lean, got {len(imports)}"
+    assert len(imports) == len(set(imports))
+    for mod in NEW_LEAN_MODULES:
+        assert f"import CnsFormal.{mod}" in imports
+    # Prior milestone matrix remains intact.
+    assert "import CnsFormal.PortfolioExtensionRouteGateMatrix" in imports
+
+
+@pytest.mark.parametrize(
+    ("mod_name", "expected_arms", "required_theorems"),
+    [
+        (
+            "SelfOrgCoordinatorGateMatrix",
+            32,
+            (
+                "table_matches_model",
+                "overlap_always_denied_even_with_force",
+                "busy_sibling_blocks_non_forced_upgrade",
+                "force_override_allows_busy_when_no_overlap",
+                "solo_mode_zero_overhead_allow",
+                "cooperative_peer_allowed_when_idle_no_coordinator",
+                "fleet_coordinator_allowed_when_disjoint_and_idle",
+                "allow_iff_no_overlap_and_not_blocked",
+            ),
+        ),
+        (
+            "PreActionRouteVerdictMatrix",
+            16,
+            (
+                "table_matches_model",
+                "touch_files_allowed_iff_execute_here",
+                "target_other_repo_always_routes_cross_repo",
+                "active_late_stage_chains_sentinel_behind",
+                "active_early_stage_proposes_bundle",
+                "idle_current_repo_executes_here",
+            ),
+        ),
+        (
+            "DeclarativeHookGateMatrix",
+            512,
+            (
+                "table_matches_model",
+                "kill_switch_always_denies",
+                "forced_readonly_always_denies",
+                "untrusted_repo_always_denies",
+                "depth_limit_always_denies",
+                "unknown_event_always_denies",
+                "unknown_target_kind_always_denies",
+                "priv06_violation_always_denies",
+                "action_policy_violation_always_denies",
+                "allow_iff_all_guards_pass",
+            ),
+        ),
+        (
+            "ChatNavActionGateMatrix",
+            128,
+            (
+                "table_matches_model",
+                "unknown_action_always_denied",
+                "bad_csrf_always_denied",
+                "repo_config_readonly_always_denied",
+                "repo_config_action_policy_required",
+                "repo_config_priv06_required",
+                "repo_config_requires_user_confirm",
+                "apply_repo_config_iff_all_guards_pass",
+                "safe_ui_pref_requires_known_and_csrf",
+            ),
+        ),
+    ],
+)
+def test_new_lean_matrices_zero_sorry_axiom_and_exact_state_count(
+    mod_name: str,
+    expected_arms: int,
+    required_theorems: tuple[str, ...],
+) -> None:
+    path = LEAN_DIR / "CnsFormal" / f"{mod_name}.lean"
+    assert path.is_file(), f"Missing {path}"
+    text = path.read_text(encoding="utf-8")
+    assert "AUTO-GENERATED by scripts/export_cns_tables_to_lean.py" in text
+    assert re.search(r"\bsorry\b", text) is None
+    assert re.search(r"\baxiom\b", text) is None
+    assert re.search(r"\badmit\b", text) is None
+
+    table_arms = [
+        line
+        for line in text.splitlines()
+        if line.startswith("  | true,") or line.startswith("  | false,")
+    ]
+    assert len(table_arms) == expected_arms, (
+        f"{mod_name}: expected {expected_arms} state arms, got {len(table_arms)}"
+    )
+    for thm in required_theorems:
+        assert f"theorem {thm}" in text, f"{mod_name} missing theorem {thm}"
+
+
+def test_lean_exporter_check_passes_under_python_O() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-O", str(SCRIPTS / "export_cns_tables_to_lean.py"), "--check"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "OK:" in proc.stdout
+
+
+def test_live_python_gates_match_generated_lean_tables() -> None:
+    generated = exporter.generate_lean_files()
+    assert len(generated) == 127
+
+    # SelfOrgCoordinatorGateMatrix (32 states)
+    so_lines = {
+        line.strip()
+        for line in generated["CnsFormal/SelfOrgCoordinatorGateMatrix.lean"].splitlines()
+        if line.startswith("  | true,") or line.startswith("  | false,")
+    }
+    assert len(so_lines) == 32
+    for repo_gt1 in (False, True):
+        for has_coord in (False, True):
+            for overlap in (False, True):
+                for busy in (False, True):
+                    for force in (False, True):
+                        allowed, action, _reason = cns_selforg.evaluate_selforg_coordinator_gate(
+                            repo_gt1, has_coord, overlap, busy, force
+                        )
+                        assert allowed == (
+                            action
+                            not in (
+                                "deny_duplicate_coordinator_conflict",
+                                "deny_sibling_runtime_busy",
+                            )
+                        )
+                        row = (
+                            f"| {str(repo_gt1).lower()}, {str(has_coord).lower()}, "
+                            f"{str(overlap).lower()}, {str(busy).lower()}, "
+                            f"{str(force).lower()} => SelfOrgGateAction.{action}"
+                        )
+                        assert row in so_lines
+
+    # PreActionRouteVerdictMatrix (16 states)
+    pa_lines = {
+        line.strip()
+        for line in generated["CnsFormal/PreActionRouteVerdictMatrix.lean"].splitlines()
+        if line.startswith("  | true,") or line.startswith("  | false,")
+    }
+    assert len(pa_lines) == 16
+    for is_curr in (False, True):
+        for sib_active in (False, True):
+            for late_stage in (False, True):
+                for has_coord in (False, True):
+                    verdict, touch_ok, _reason = cns_selforg.evaluate_pre_action_route_verdict(
+                        is_curr, sib_active, late_stage, has_coord
+                    )
+                    assert touch_ok == (verdict == "EXECUTE_HERE")
+                    row = (
+                        f"| {str(is_curr).lower()}, {str(sib_active).lower()}, "
+                        f"{str(late_stage).lower()}, {str(has_coord).lower()} => "
+                        f"PreActionVerdict.{verdict}"
+                    )
+                    assert row in pa_lines
+
+    # DeclarativeHookGateMatrix (512 states)
+    hk_lines = {
+        line.strip()
+        for line in generated["CnsFormal/DeclarativeHookGateMatrix.lean"].splitlines()
+        if line.startswith("  | true,") or line.startswith("  | false,")
+    }
+    assert len(hk_lines) == 512
+    for ev_known in (False, True):
+        for tk in (*cns_hooks.HOOK_TARGET_KINDS, "unknown"):
+            for ap_ok in (False, True):
+                for priv_ok in (False, True):
+                    for ks in (False, True):
+                        for ro in (False, True):
+                            for trusted in (False, True):
+                                for depth_ok in (False, True):
+                                    allowed, decision, reason = (
+                                        cns_hooks.evaluate_declarative_hook_gate(
+                                            ev_known, tk, ap_ok, priv_ok, ks, ro, trusted, depth_ok
+                                        )
+                                    )
+                                    assert allowed == (decision == "allow")
+                                    row = (
+                                        f"| {str(ev_known).lower()}, HookTargetKind.{tk}, "
+                                        f"{str(ap_ok).lower()}, {str(priv_ok).lower()}, "
+                                        f"{str(ks).lower()}, {str(ro).lower()}, "
+                                        f"{str(trusted).lower()}, {str(depth_ok).lower()} => "
+                                        f"HookGateReason.{reason}"
+                                    )
+                                    assert row in hk_lines
+
+    # ChatNavActionGateMatrix (128 states)
+    nv_lines = {
+        line.strip()
+        for line in generated["CnsFormal/ChatNavActionGateMatrix.lean"].splitlines()
+        if line.startswith("  | true,") or line.startswith("  | false,")
+    }
+    assert len(nv_lines) == 128
+    for ak in (False, True):
+        for ui in (False, True):
+            for cf in (False, True):
+                for ro in (False, True):
+                    for csrf in (False, True):
+                        for ap in (False, True):
+                            for priv in (False, True):
+                                allowed, mode, reason = (
+                                    cns_nav_registry.evaluate_chat_nav_action_gate(
+                                        ak, ui, cf, ro, csrf, ap, priv
+                                    )
+                                )
+                                assert allowed == (mode in ("apply_ui_pref", "apply_repo_config"))
+                                row = (
+                                    f"| {str(ak).lower()}, {str(ui).lower()}, "
+                                    f"{str(cf).lower()}, {str(ro).lower()}, "
+                                    f"{str(csrf).lower()}, {str(ap).lower()}, "
+                                    f"{str(priv).lower()} => ChatNavActionReason.{reason}"
+                                )
+                                assert row in nv_lines
+
+
+# ---------------------------------------------------------------------------
+# 2. TLA+ / TLC Models #27 & #28 (28 models / 61 discovered configs)
+# ---------------------------------------------------------------------------
+
+
+def test_tla_models_27_and_28_present_with_61_discovered_configs() -> None:
+    tla_files = sorted(TLA_DIR.glob("*.tla"))
+    assert len(tla_files) == 28, f"Expected 28 .tla models, got {len(tla_files)}"
+    discovered = run_tlc.discover_configs(TLA_DIR)
+    assert len(discovered) == 61, f"Expected 61 discovered .cfg configs, got {len(discovered)}"
+
+    for mod in NEW_TLA_MODULES:
+        tla_file = TLA_DIR / f"{mod}.tla"
+        fixed_cfg = TLA_DIR / f"{mod}_Fixed.cfg"
+        buggy_cfg = TLA_DIR / f"{mod}_Buggy.cfg"
+        assert tla_file.is_file() and fixed_cfg.is_file() and buggy_cfg.is_file()
+        assert "AllowBuggy = FALSE" in fixed_cfg.read_text(encoding="utf-8")
+        assert "AllowBuggy = TRUE" in buggy_cfg.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("mod_name", NEW_TLA_MODULES)
+def test_tlc_new_models_fixed_pass_and_buggy_fail(mod_name: str) -> None:
+    java_bin = run_tlc.find_java()
+    jar_path = run_tlc.find_tla2tools_jar()
+    if java_bin is None or jar_path is None:
+        pytest.skip("java or tla2tools.jar unavailable")
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "run_tlc.py"), "--module", mod_name, "--require-tlc"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert f"[PASS] formal/tla/{mod_name}_Fixed.cfg" in proc.stdout
+    assert f"[PASS] formal/tla/{mod_name}_Buggy.cfg" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# 3. Permanent $0.00 Sim-Lab Scenarios (30 total under suite="all")
+# ---------------------------------------------------------------------------
+
+
+def test_sim_lab_suite_help_mentions_30_scenarios() -> None:
+    proc = subprocess.run(
+        [sys.executable, str(FRAMEWORK / "cns_sim.py"), "--help"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "all (30)" in proc.stdout
+
+
+def test_sim_lab_all_has_30_passing_scenarios_including_v219() -> None:
+    res = cns_sim.run_sim_lab(suite="all")
+    assert res["suite"] == "all"
+    assert res["total_count"] == 30
+    assert res["passed_count"] == 30, res
+    assert res["all_passed"] is True, res
+    assert res["token_cost_usd"] == 0.0
+    ids = {sc["id"] for sc in res["scenarios"]}
+    assert {
+        "selforg_and_preaction_routing",
+        "repo_local_rules_and_hooks",
+        "attention_and_session_title",
+    }.issubset(ids)

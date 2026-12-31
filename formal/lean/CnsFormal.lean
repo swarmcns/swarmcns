@@ -121,3 +121,7 @@ import CnsFormal.ScaleAdvisorGateMatrix
 import CnsFormal.AutopilotMicroSwarmGateMatrix
 import CnsFormal.ShipCheckUnreadHoldGateMatrix
 import CnsFormal.PortfolioExtensionRouteGateMatrix
+import CnsFormal.SelfOrgCoordinatorGateMatrix
+import CnsFormal.PreActionRouteVerdictMatrix
+import CnsFormal.DeclarativeHookGateMatrix
+import CnsFormal.ChatNavActionGateMatrix

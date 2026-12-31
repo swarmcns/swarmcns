@@ -84,10 +84,12 @@ except ImportError:
 try:
     import epic as epic_mod
     import cns_adaptive
+    import cns_attention
     import cns_autopilot_kernel
     import cns_bakeoff
     import cns_board
     import cns_card_lifecycle
+    import cns_clients
     import cns_config
     import cns_control_loops
     import cns_cortex
@@ -98,6 +100,7 @@ try:
     import cns_extensions
     import cns_finops
     import cns_frontier
+    import cns_hooks
     import cns_human_wait
     import cns_init
     import cns_intake
@@ -106,6 +109,7 @@ try:
     import cns_merge_train
     import cns_micro_swarm
     import cns_multipod
+    import cns_nav_registry
     import cns_pods
     import cns_privacy
     import cns_proof
@@ -117,7 +121,9 @@ try:
     import cns_scale
     import cns_scale_advisor
     import cns_security
+    import cns_selforg
     import cns_sentinel
+    import cns_session
     import cns_skills
     import cns_storage
     import cns_storage_git
@@ -128,10 +134,12 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from . import (
         epic as epic_mod,
         cns_adaptive,
+        cns_attention,
         cns_autopilot_kernel,
         cns_bakeoff,
         cns_board,
         cns_card_lifecycle,
+        cns_clients,
         cns_config,
         cns_control_loops,
         cns_cortex,
@@ -142,6 +150,7 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_extensions,
         cns_finops,
         cns_frontier,
+        cns_hooks,
         cns_human_wait,
         cns_init,
         cns_intake,
@@ -150,6 +159,7 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_merge_train,
         cns_micro_swarm,
         cns_multipod,
+        cns_nav_registry,
         cns_pods,
         cns_privacy,
         cns_proof,
@@ -161,7 +171,9 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_scale,
         cns_scale_advisor,
         cns_security,
+        cns_selforg,
         cns_sentinel,
+        cns_session,
         cns_skills,
         cns_storage,
         cns_storage_git,
@@ -366,7 +378,7 @@ cns sim-lab --json
 6. **`autopilot_safety_cycle`** — Capability/protected-path clamping, `green->amber->orange->red` budget pacing, `$0` reflex triage + hop-limit storm halt, Layer-1 skill rejection + SHA-256 admission, and real-process `<= 5s` kill-switch termination.
 7. **`multi_silo_substrate_isolation`** — 4-silo isolation inside one repo (`public` + `local_private` on `git_plain`, `mount:finance` on `companion_git`, `mount:legal` on `sqlite_local` with 0 `git` subprocesses, deferred `force_private_tags`, and a `scope_conflict` trap) across StoreRegistry/SPI, Recall Shards, Snapshot, Dashboard HTTP, and MCP for all 6 viewers.
 
-Run `--suite cloud` for the 2 universal cloud Mode A/B scenarios (2/2), `--suite adaptive` for the 6 adaptive orchestration, Lean 4, and pod-failover scenarios (6/6), `--suite micro_swarm` for the 6 micro-swarm, topology, replica-affinity, scale-advisor, reactive-board, and SPI v1.4 scenarios (6/6), `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite core` for the default 7 scenarios, `--suite extended` for 13 scenarios, or `--suite all` for all 27 scenarios.
+Run `--suite cloud` for the 2 universal cloud Mode A/B scenarios (2/2), `--suite adaptive` for the 6 adaptive orchestration, Lean 4, and pod-failover scenarios (6/6), `--suite micro_swarm` for the 6 micro-swarm, topology, replica-affinity, scale-advisor, reactive-board, and SPI v1.4 scenarios (6/6), `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite core` for the default 7 scenarios, `--suite extended` for 13 scenarios, or `--suite all` for all 30 scenarios.
 """
 
 
@@ -5340,6 +5352,473 @@ def _scenario_spi_v14_portfolio_csrf_and_trust_isolation(
         cns_extensions.clear_extension_cache()
 
 
+def _scenario_selforg_and_preaction_routing(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Mode 0/1/2/3 self-org, SharedRuntimeLock busy-sibling guard, and all 4 pre-action verdicts."""
+    # 1. Exhaustive 32-state verification of evaluate_selforg_coordinator_gate.
+    so_checked = 0
+    for repo_gt1 in (False, True):
+        for has_coord in (False, True):
+            for overlap in (False, True):
+                for busy in (False, True):
+                    for force in (False, True):
+                        allowed, action, _reason = cns_selforg.evaluate_selforg_coordinator_gate(
+                            repo_gt1, has_coord, overlap, busy, force
+                        )
+                        so_checked += 1
+                        if overlap and (allowed or action != "deny_duplicate_coordinator_conflict"):
+                            return False, f"overlap not fail-closed: {(allowed, action)!r}"
+                        if not overlap and busy and not force and (allowed or action != "deny_sibling_runtime_busy"):
+                            return False, f"busy sibling did not block non-forced upgrade: {(allowed, action)!r}"
+                        if not overlap and not busy and not has_coord and not repo_gt1 and (not allowed or action != "mode_0_solo"):
+                            return False, f"solo mode did not allow cleanly: {(allowed, action)!r}"
+
+    # 2. Exhaustive 16-state verification of evaluate_pre_action_route_verdict.
+    pa_checked = 0
+    for is_curr in (False, True):
+        for sib_active in (False, True):
+            for late_stage in (False, True):
+                for has_coord in (False, True):
+                    verdict, touch_ok, _reason = cns_selforg.evaluate_pre_action_route_verdict(
+                        is_curr, sib_active, late_stage, has_coord
+                    )
+                    pa_checked += 1
+                    if touch_ok != (verdict == "EXECUTE_HERE"):
+                        return False, f"touch_files_allowed mismatch: {(verdict, touch_ok)!r}"
+                    if not is_curr and verdict != "ROUTE_CROSS_REPO":
+                        return False, f"non-current target did not ROUTE_CROSS_REPO: {verdict!r}"
+                    if is_curr and sib_active and late_stage and verdict != "CHAIN_SENTINEL_BEHIND":
+                        return False, f"late active swarm did not CHAIN_SENTINEL_BEHIND: {verdict!r}"
+                    if is_curr and sib_active and not late_stage and verdict != "PROPOSE_BUNDLE_TO_ACTIVE":
+                        return False, f"early active swarm did not PROPOSE_BUNDLE_TO_ACTIVE: {verdict!r}"
+
+    # 3. Live isolated portfolio, SharedRuntimeLock, Mode 2/3 coordinators, and 4 route_pre_action verdicts.
+    global_home = tmp_root / "sim_selforg_global"
+    global_home.mkdir(parents=True, exist_ok=True)
+    repo_a = _init_extended_git_repo(tmp_root / "selforg_repo_a", sim_home, repo_id="sim-selforg-a")
+    repo_b = _init_extended_git_repo(tmp_root / "selforg_repo_b", sim_home, repo_id="sim-selforg-b")
+
+    reg_a = cns_selforg.auto_register_repo(repo_a, slug="repo-a", global_home=global_home)
+    if not reg_a.get("ok"):
+        return False, f"auto_register_repo(repo-a) failed: {reg_a!r}"
+    st0 = cns_selforg.fleet_coordinator_status(global_home=global_home)
+    if st0.get("mode") != 0:
+        return False, f"expected Mode 0 solo after 1 repo, got {st0!r}"
+
+    reg_b = cns_selforg.auto_register_repo(repo_b, slug="repo-b", global_home=global_home)
+    if not reg_b.get("ok"):
+        return False, f"auto_register_repo(repo-b) failed: {reg_b!r}"
+    st1 = cns_selforg.fleet_coordinator_status(global_home=global_home)
+    if st1.get("mode") != 1:
+        return False, f"expected Mode 1 cooperative_peer after 2 repos, got {st1!r}"
+
+    # Simulate an active running peer session on repo_b -> SharedRuntimeLock blocks non-forced upgrade.
+    cns_board.record_presence(
+        repo_b,
+        agent="worker-b",
+        status="active",
+        role="worker",
+        session_id="sim-selforg-b-sess",
+    )
+    blocked_err = ""
+    try:
+        with cns_selforg.SharedRuntimeLock(
+            global_home=global_home,
+            check_busy=True,
+            exclude_repo=repo_a,
+            force=False,
+        ):
+            return False, "SharedRuntimeLock allowed non-forced upgrade while sibling repo-b was active"
+    except cns_selforg.SharedRuntimeLockError as exc:
+        blocked_err = exc.reason_code
+    if blocked_err != cns_selforg.ERR_SHARED_RUNTIME_BUSY:
+        return False, f"unexpected SharedRuntimeLockError code: {blocked_err!r}"
+
+    # Explicit force=True succeeds cleanly when no coordinator overlap exists.
+    with cns_selforg.SharedRuntimeLock(
+        global_home=global_home,
+        check_busy=True,
+        exclude_repo=repo_a,
+        force=True,
+    ) as lk:
+        if not lk.is_locked():
+            return False, "SharedRuntimeLock did not report locked while held"
+
+    # Mode 2 disjoint coordinators succeed; Mode 3 overlapping coordinator fails closed.
+    board_a = tmp_root / "coord_a_board"
+    board_b = tmp_root / "coord_b_board"
+    board_a.mkdir(parents=True, exist_ok=True)
+    board_b.mkdir(parents=True, exist_ok=True)
+    ca = cns_selforg.register_fleet_coordinator(
+        "coord-a",
+        board_dir=board_a,
+        scopes=["repo-a"],
+        pid=os.getpid(),
+        global_home=global_home,
+    )
+    cb = cns_selforg.register_fleet_coordinator(
+        "coord-b",
+        board_dir=board_b,
+        scopes=["repo-b"],
+        pid=os.getpid(),
+        global_home=global_home,
+    )
+    if not ca.get("ok") or not cb.get("ok") or cb.get("mode") != 2:
+        return False, f"Mode 2 disjoint coordinator registration failed: {(ca, cb)!r}"
+
+    cc = cns_selforg.register_fleet_coordinator(
+        "coord-c",
+        board_dir=board_b,
+        scopes=["repo-b"],
+        pid=os.getpid(),
+        global_home=global_home,
+    )
+    if cc.get("ok") or cc.get("reason_code") != cns_selforg.ERR_DUPLICATE_COORDINATOR_CONFLICT:
+        return False, f"Mode 3 overlapping coordinator did not fail closed: {cc!r}"
+
+    # Exercise all 4 real route_pre_action verdicts.
+    r_exec = cns_selforg.route_pre_action(repo_a, target_slug="repo-a", global_home=global_home)
+    if r_exec.get("verdict") != "EXECUTE_HERE" or r_exec.get("touch_files_allowed") is not True:
+        return False, f"expected EXECUTE_HERE on idle repo_a: {r_exec!r}"
+
+    r_cross = cns_selforg.route_pre_action(repo_a, target_slug="repo-b", global_home=global_home)
+    if r_cross.get("verdict") != "ROUTE_CROSS_REPO" or r_cross.get("touch_files_allowed") is not False:
+        return False, f"expected ROUTE_CROSS_REPO to repo_b: {r_cross!r}"
+
+    cns_board.record_presence(
+        repo_a,
+        agent="builder-a",
+        status="active",
+        role="worker",
+        session_id="sim-selforg-a-early",
+    )
+    r_bundle = cns_selforg.route_pre_action(
+        repo_a,
+        target_slug="repo-a",
+        stage_hint="early",
+        session_id="sim-selforg-a-caller",
+        global_home=global_home,
+    )
+    if r_bundle.get("verdict") != "PROPOSE_BUNDLE_TO_ACTIVE" or r_bundle.get("touch_files_allowed") is not False:
+        return False, f"expected PROPOSE_BUNDLE_TO_ACTIVE: {r_bundle!r}"
+
+    r_chain = cns_selforg.route_pre_action(
+        repo_a,
+        target_slug="repo-a",
+        stage_hint="verifying",
+        session_id="sim-selforg-a-caller",
+        global_home=global_home,
+    )
+    if r_chain.get("verdict") != "CHAIN_SENTINEL_BEHIND" or r_chain.get("touch_files_allowed") is not False:
+        return False, f"expected CHAIN_SENTINEL_BEHIND: {r_chain!r}"
+
+    cns_selforg.unregister_fleet_coordinator("coord-a", global_home=global_home)
+    cns_selforg.unregister_fleet_coordinator("coord-b", global_home=global_home)
+    return True, f"gate_so={so_checked}, gate_pa={pa_checked}, lock=ok, modes=0/1/2/3, verdicts=4/4"
+
+
+def _scenario_repo_local_rules_and_hooks(
+    tmp_root: Path,
+    *,
+    py_exe: str,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Modular .cns/rules/*.md discovery, symlink rejection, upgrade preservation & hook gating."""
+    # 1. Exhaustive 512-state verification of evaluate_declarative_hook_gate.
+    checked = 0
+    for ev_known in (False, True):
+        for tk in (*cns_hooks.HOOK_TARGET_KINDS, "unknown"):
+            for ap_ok in (False, True):
+                for priv_ok in (False, True):
+                    for ks in (False, True):
+                        for ro in (False, True):
+                            for trusted in (False, True):
+                                for depth_ok in (False, True):
+                                    allowed, decision, reason = cns_hooks.evaluate_declarative_hook_gate(
+                                        ev_known, tk, ap_ok, priv_ok, ks, ro, trusted, depth_ok
+                                    )
+                                    checked += 1
+                                    if ks and (allowed or reason != "deny_kill_switch"):
+                                        return False, f"kill-switch did not preempt: {(allowed, reason)!r}"
+                                    if (not ks and ro) and (allowed or reason != "deny_forced_readonly"):
+                                        return False, f"forced_readonly not denied: {(allowed, reason)!r}"
+                                    if (not trusted or not depth_ok or not ev_known or tk == "unknown" or not priv_ok or not ap_ok) and allowed:
+                                        return False, f"unsafe hook allowed: {(ev_known, tk, ap_ok, priv_ok, ks, ro, trusted, depth_ok, decision, reason)!r}"
+
+    # 2. .cns/rules/*.md discovery + symlink escape rejection + install.py --upgrade preservation.
+    repo_dir = _init_extended_git_repo(tmp_root / "rules_hooks_repo", sim_home, repo_id="sim-rules-hooks")
+    rules_dir = repo_dir / ".cns" / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    rule_content = (
+        "---\n"
+        "scope: repo\n"
+        "applies_to: [\"*.py\"]\n"
+        "visibility: public\n"
+        "trigger: always\n"
+        "---\n"
+        "# Base Repo Rule\n\nKeep modules deterministic.\n"
+    )
+    rule_file = rules_dir / "01_base.md"
+    rule_file.write_text(rule_content, encoding="utf-8")
+    before_sha = hashlib.sha256(rule_file.read_bytes()).hexdigest()
+
+    outside_secret = tmp_root / "outside_rule_escape.md"
+    outside_secret.write_text("# Secret\n", encoding="utf-8")
+    escape_link = rules_dir / "99_escape.md"
+    try:
+        escape_link.symlink_to(outside_secret)
+    except OSError:
+        escape_link = None
+
+    disc = cns_hooks.discover_repo_local_rules(repo_dir)
+    found_rels = [r["rel_path"] for r in disc.get("rules") or []]
+    if ".cns/rules/01_base.md" not in found_rels:
+        return False, f"expected .cns/rules/01_base.md in discovery: {disc!r}"
+    if escape_link is not None:
+        rej_rels = {r["rel_path"] for r in disc.get("rejected") or []}
+        if ".cns/rules/99_escape.md" not in rej_rels:
+            return False, f"symlink escape rule was not rejected: {disc!r}"
+
+    # Run real install.py --upgrade when executing from source checkout (skip cleanly in wheel installs).
+    upgrade_status = "skipped_no_installer"
+    install_script = Path(__file__).resolve().parent.parent / "scripts" / "install.py"
+    if install_script.is_file():
+        cfg_file = repo_dir / "cns" / "cns_repo_config.yaml"
+        if cfg_file.is_file():
+            # Verify existing repo upgrade preserves .cns/rules/*.md verbatim.
+            proc = subprocess.run(
+                [py_exe, str(install_script), "--destination", str(repo_dir), "--upgrade", "--no-ingest"],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            after_sha = hashlib.sha256(rule_file.read_bytes()).hexdigest() if rule_file.is_file() else ""
+            if after_sha != before_sha:
+                return False, f".cns/rules/01_base.md modified/removed by install.py --upgrade (rc={proc.returncode})"
+            upgrade_status = f"preserved_rc{proc.returncode}"
+
+    # 3. Declarative hook config + runtime gating (dry-run allow, kill-switch, depth cap, PRIV-06).
+    hook_script_dir = repo_dir / "scripts"
+    hook_script_dir.mkdir(parents=True, exist_ok=True)
+    hook_script = hook_script_dir / "on_done_noop.py"
+    hook_script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+    hooks_yaml = repo_dir / "cns" / "cns_hooks.yaml"
+    hooks_yaml.parent.mkdir(parents=True, exist_ok=True)
+    hooks_yaml.write_text(
+        "schema_version: 1\n"
+        "hooks:\n"
+        "  - id: card-done-noop\n"
+        "    event: on_card_done\n"
+        "    kind: local_script\n"
+        "    script: scripts/on_done_noop.py\n"
+        "    timeout_seconds: 5\n",
+        encoding="utf-8",
+    )
+
+    res_ok = cns_hooks.dispatch_repo_hook(
+        repo_dir,
+        "on_card_done",
+        payload={"card": "S1-01", "visibility": "public"},
+        dry_run=True,
+        repo_trusted=True,
+        kill_switch_active=False,
+        depth=0,
+    )
+    if not res_ok.get("ok"):
+        return False, f"expected declarative hook dry-run ok: {res_ok!r}"
+
+    res_ks = cns_hooks.dispatch_repo_hook(
+        repo_dir,
+        "on_card_done",
+        payload={"card": "S1-01", "visibility": "public"},
+        dry_run=True,
+        repo_trusted=True,
+        kill_switch_active=True,
+        depth=0,
+    )
+    if res_ks.get("ok") or not any(r.get("reason_code") == "deny_kill_switch" for r in res_ks.get("results") or []):
+        return False, f"kill-switch hook dispatch not denied: {res_ks!r}"
+
+    res_depth = cns_hooks.dispatch_repo_hook(
+        repo_dir,
+        "on_card_done",
+        payload={"card": "S1-01", "visibility": "public"},
+        dry_run=True,
+        repo_trusted=True,
+        kill_switch_active=False,
+        depth=cns_hooks.MAX_HOOK_DEPTH,
+    )
+    if res_depth.get("ok") or not any(r.get("reason_code") == "deny_depth_limit" for r in res_depth.get("results") or []):
+        return False, f"re-entry depth hook dispatch not denied: {res_depth!r}"
+
+    res_priv = cns_hooks.dispatch_repo_hook(
+        repo_dir,
+        "on_card_done",
+        payload={"card": "S1-01", "visibility": "local_private"},
+        dry_run=True,
+        repo_trusted=True,
+        kill_switch_active=False,
+        depth=0,
+    )
+    # In a public repo, local_private payload MUST fail PRIV-06 check (or if repo posture is private_may_publish, still check gate).
+    if res_priv.get("posture") in ("public", "private_may_publish") and any(
+        r.get("allowed") is True for r in res_priv.get("results") or []
+    ):
+        return False, f"PRIV-06 private payload hook allowed on public posture repo: {res_priv!r}"
+
+    return True, f"gate_states={checked}, rules_symlink_rejected=ok, upgrade={upgrade_status}, hooks_ks_depth_priv06=ok"
+
+
+def _scenario_attention_and_session_title(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """5-category Attention Hub, terminal-epic suppression, OWNER_INBOX flush & session title SSRF guard."""
+    # 1. Exhaustive 128-state verification of evaluate_chat_nav_action_gate.
+    nav_checked = 0
+    for ak in (False, True):
+        for ui in (False, True):
+            for cf in (False, True):
+                for ro in (False, True):
+                    for csrf in (False, True):
+                        for ap in (False, True):
+                            for priv in (False, True):
+                                allowed, mode, reason = cns_nav_registry.evaluate_chat_nav_action_gate(
+                                    ak, ui, cf, ro, csrf, ap, priv
+                                )
+                                nav_checked += 1
+                                if (not ak or not csrf) and allowed:
+                                    return False, f"nav gate allowed unknown/bad-CSRF: {(ak, csrf, mode, reason)!r}"
+                                if ak and csrf and not ui and (ro or not ap or not priv or not cf) and allowed:
+                                    return False, f"repo-config allowed without all guards: {(ro, ap, priv, cf, mode, reason)!r}"
+
+    # 2. Live 5-category Attention Hub + terminal-epic suppression + OWNER_INBOX flush.
+    repo_dir = _init_extended_git_repo(tmp_root / "attention_title_repo", sim_home, repo_id="sim-attention")
+    act_ep = repo_dir / "specs" / "EPIC_001_ACT" / "_cns"
+    done_ep = repo_dir / "specs" / "EPIC_002_DON" / "_cns"
+    (act_ep / "work").mkdir(parents=True, exist_ok=True)
+    (done_ep / "work").mkdir(parents=True, exist_ok=True)
+
+    (act_ep / "EPIC.md").write_text(
+        "---\nid: EPIC_001_ACT\ntitle: Active Attention Epic\nstatus: active\ncreated: 2026-12-30\nupdated: 2026-12-30\n---\n",
+        encoding="utf-8",
+    )
+    (done_ep / "EPIC.md").write_text(
+        "---\nid: EPIC_002_DON\ntitle: Completed Epic\nstatus: complete\ncreated: 2026-12-20\nupdated: 2026-12-25\n---\n",
+        encoding="utf-8",
+    )
+    (act_ep / "OWNER_INBOX.md").write_text(
+        "# Owner Inbox\n\n## OI-20261230-120000-001 — question\n- **Status:** pending\n- **Message:** Confirm active item\n",
+        encoding="utf-8",
+    )
+    (done_ep / "OWNER_INBOX.md").write_text(
+        "# Owner Inbox\n\n## OI-20261225-120000-001 — note\n- **Status:** pending\n- **Message:** Stale shipped item\n",
+        encoding="utf-8",
+    )
+    (act_ep / "DECISIONS.md").write_text(
+        "# Decisions\n\n- **DEC-001:** Pending owner decision on retention policy.\n",
+        encoding="utf-8",
+    )
+    (act_ep / "work" / "S1-01.md").write_text(
+        "---\nid: S1-01\ntitle: Wait for owner review\nstage: S1\nstatus: waiting\nwaiting_on: owner\n---\n",
+        encoding="utf-8",
+    )
+
+    cns_board.post_message(
+        repo_dir,
+        from_agent="worker-a",
+        kind="note",
+        to="@owner",
+        message="@owner active attention mention",
+        epic="EPIC_001_ACT",
+        needs_human=True,
+    )
+    cns_board.post_message(
+        repo_dir,
+        from_agent="worker-b",
+        kind="note",
+        to="@owner",
+        message="@owner stale completed epic mention",
+        epic="EPIC_002_DON",
+        needs_human=True,
+    )
+
+    att = cns_attention.collect_owner_attention(repo_dir, epic_mod=epic_mod)
+    if not att.get("ok"):
+        return False, f"collect_owner_attention failed: {att!r}"
+    expected_cats = {"owner_inbox", "direct_mentions", "decisions", "action_approvals", "awaiting_owner"}
+    if set((att.get("categories") or {}).keys()) != expected_cats:
+        return False, f"expected 5 attention categories, got {set((att.get('categories') or {}).keys())!r}"
+    inbox_ids = {i["id"] for i in att["categories"]["owner_inbox"]}
+    if "OI-20261230-120000-001" not in inbox_ids or "OI-20261225-120000-001" in inbox_ids:
+        return False, f"terminal-epic OWNER_INBOX suppression failed: {inbox_ids!r}"
+    mention_epics = {i.get("epic") for i in att["categories"]["direct_mentions"]}
+    if "EPIC_002_DON" in mention_epics:
+        return False, f"terminal-epic direct mention was not suppressed: {att['categories']['direct_mentions']!r}"
+    if not att["categories"]["decisions"] or not att["categories"]["awaiting_owner"]:
+        return False, f"expected open decision and awaiting_owner card: {att['counts']!r}"
+
+    flushed = cns_attention.flush_completed_owner_inbox(
+        repo_dir,
+        dry_run=False,
+        completed_epic_ids={"EPIC_002_DON"},
+        epic_mod=epic_mod,
+    )
+    if not flushed.get("ok") or int(flushed.get("flushed_count") or 0) < 1:
+        return False, f"OWNER_INBOX flush did not archive completed item: {flushed!r}"
+    archive_file = done_ep / "OWNER_INBOX_ARCHIVE.md"
+    if not archive_file.is_file() or "OI-20261225-120000-001" not in archive_file.read_text(encoding="utf-8"):
+        return False, "completed OWNER_INBOX item missing from OWNER_INBOX_ARCHIVE.md"
+    if "OI-20261230-120000-001" not in (act_ep / "OWNER_INBOX.md").read_text(encoding="utf-8"):
+        return False, "active OWNER_INBOX item was incorrectly flushed"
+
+    # 3. Universal session title adapter, control-char sanitization & loopback SSRF refusal.
+    clients = cns_clients.supported_title_clients()
+    for required_client in ("antigravity", "herdr", "opencode", "claude", "codex", "vscode"):
+        if required_client not in clients:
+            return False, f"missing expected title client {required_client!r} in {clients!r}"
+    sanitized = cns_session.sanitize_session_title("CNS - Hi\x1b]0;evil\x07\r\nWorld")
+    if "\x1b" in sanitized or "\x07" in sanitized or "\r" in sanitized or "\n" in sanitized:
+        return False, f"sanitize_session_title leaked control chars: {sanitized!r}"
+
+    res_title = cns_session.set_session_title(
+        "Sim Title Check",
+        repo_root=repo_dir,
+        client="vscode",
+        no_prefix=True,
+        session_id="sim-title-sess",
+        emit_osc=False,
+    )
+    if not res_title.get("ok") or not res_title.get("presence_updated"):
+        return False, f"set_session_title(vscode) failed: {res_title!r}"
+
+    # Verify strict loopback SSRF guard rejects remote hosts, metadata IP & userinfo URLs.
+    ssrf_bad = (
+        "https://evil.example/api/title",
+        "http://169.254.169.254/latest/meta-data",
+        "http://user:pass@127.0.0.1:8080/rpc",
+        "file:///etc/passwd",
+    )
+    for bad_url in ssrf_bad:
+        try:
+            cns_session._validate_loopback_url(bad_url)
+            return False, f"loopback SSRF guard failed to reject {bad_url!r}"
+        except ValueError:
+            pass
+    ok_url = cns_session._validate_loopback_url("http://127.0.0.1:18765/rpc")
+    if ok_url != "http://127.0.0.1:18765/rpc":
+        return False, f"loopback SSRF guard rejected valid loopback URL: {ok_url!r}"
+
+    return True, f"nav_gate={nav_checked}, cats=5, suppressed_terminal=ok, flushed={flushed['flushed_count']}, title_ssrf=ok"
+
+
 def run_sim_lab(
     *,
     python_executable: str | None = None,
@@ -5354,7 +5833,7 @@ def run_sim_lab(
     ``suite="cloud"`` runs the 2 universal cloud Mode A/B scenarios (2 total).
     ``suite="adaptive"`` runs the 6 adaptive orchestration, Lean 4 & pod-failover scenarios (6 total).
     ``suite="micro_swarm"`` runs the 6 micro-swarm, topology, replica-affinity, scale-advisor, reactive-board & SPI v1.4 scenarios (6 total).
-    ``suite="all"`` runs core + extended + cloud + adaptive + micro_swarm (27 total).
+    ``suite="all"`` runs core + extended + cloud + adaptive + micro_swarm + v2.19 platform (30 total).
     ``suite="multi_silo"`` runs only ``multi_silo_substrate_isolation`` (1 scenario).
     """
     clean_suite = str(suite or "core").strip().lower()
@@ -5717,6 +6196,32 @@ def run_sim_lab(
                         ),
                     ]
                 )
+            if clean_suite == "all":
+                plan.extend(
+                    [
+                        (
+                            "selforg_and_preaction_routing",
+                            "Mode 0/1/2/3 Self-Org, SharedRuntimeLock & 4 Pre-Action Routing Verdicts",
+                            lambda: _scenario_selforg_and_preaction_routing(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
+                        (
+                            "repo_local_rules_and_hooks",
+                            ".cns/rules/*.md Discovery, Upgrade Preservation & Declarative Hook Gating",
+                            lambda: _scenario_repo_local_rules_and_hooks(
+                                tmp_root, py_exe=py_exe, sim_home=sim_home
+                            ),
+                        ),
+                        (
+                            "attention_and_session_title",
+                            "5-Category Attention Hub, Terminal Suppression, OWNER_INBOX Flush & Session Title SSRF",
+                            lambda: _scenario_attention_and_session_title(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
+                    ]
+                )
 
         for sc_id, sc_name, fn in plan:
             t0 = time.monotonic()
@@ -5764,7 +6269,7 @@ def run_sim_lab(
         expected_count = 6
         suite_label = "adaptive"
     elif clean_suite == "all":
-        expected_count = 27
+        expected_count = 30
         suite_label = "all"
     elif include_extended:
         expected_count = 13
@@ -5927,7 +6432,7 @@ def main(argv: list[str] | None = None) -> int:
         "--suite",
         default="core",
         choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm"),
-        help="Scenario suite to run: core (7 scenarios, default), extended (13), all (27), multi_silo (1), cloud (2), adaptive (6), or micro_swarm (6).",
+        help="Scenario suite to run: core (7 scenarios, default), extended (13), all (30), multi_silo (1), cloud (2), adaptive (6), or micro_swarm (6).",
     )
     parser.add_argument(
         "--live-llm",
