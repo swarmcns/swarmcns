@@ -26720,7 +26720,7 @@ def build_parser(
     bo_run.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     sim_p = sub.add_parser("sim-lab", help="run the $0 real-process Sim-Lab scenarios or emit a portable CI template")
-    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm"), help="scenario suite: core (7), extended (13), all (30), multi_silo, cloud (2), adaptive (6), or micro_swarm (6)")
+    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s"), help="scenario suite: core (7), extended (13), all (32), multi_silo, cloud (2), adaptive (6), micro_swarm (6), or k8s (1)")
     sim_p.add_argument("--live-llm", dest="live_llm", action="store_true", help="opt-in live LLM hook for adaptive Lean proof campaign (default: $0.00 deterministic)")
     sim_p.add_argument("--emit-template", dest="emit_template", type=Path, default=None, help="write a portable $0 Sim-Lab template into <dir>")
     sim_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
@@ -27901,6 +27901,18 @@ def build_parser(
             "micro-swarm",
             help="opt-in bounded small-model micro-swarm bulk inference (run|status; dry-run by default)",
         )
+    if _full_parser or (_argv and "deploy" in _tok_set and _target_cmd == "deploy"):
+        dep_p = sub.add_parser(
+            "deploy",
+            add_help=False,
+            help="offline single-namespace Kubernetes deployment engine (k8s|init-secrets|validate)",
+        )
+        dep_p.add_argument("deploy_args", nargs=argparse.REMAINDER)
+    elif _want_help or not _argv:
+        sub.add_parser(
+            "deploy",
+            help="offline single-namespace Kubernetes deployment engine (k8s|init-secrets|validate)",
+        )
     _register_ambient_and_openapi_subparsers(sub, _argv=_argv)
     _register_chain_and_followon_subparsers(sub)
 
@@ -28009,6 +28021,9 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
         return str(getattr(args, "topology_cmd", "") or "") == "bind"
     if cmd == "micro-swarm":
         return str(getattr(args, "micro_swarm_cmd", "") or "") == "run" and bool(getattr(args, "execute", False))
+    if cmd == "deploy":
+        dargs = list(getattr(args, "deploy_args", None) or ())
+        return bool(dargs and dargs[0] == "init-secrets")
     if cmd == "hub":
         hcmd = str(getattr(args, "hub_cmd", "") or "")
         if hcmd == "init":
@@ -28310,6 +28325,10 @@ def main(argv: list[str] | None = None) -> int:
     if eff_argv == ["--version"]:
         print(f"SwarmCNS {CNS_VERSION}")
         return 0
+    if eff_argv and eff_argv[0] == "deploy":
+        import cns_deploy as _cns_deploy  # noqa: PLC0415
+
+        return int(_cns_deploy.main_deploy(eff_argv[1:]))
     pre_root = _prescan_repo_root(argv)
     args = build_parser(_pre_repo_root=pre_root, _argv=eff_argv).parse_args(argv)
     if getattr(args, "top_repo", None) is not None and getattr(args, "repo", None) is None:
@@ -28905,6 +28924,19 @@ def _main_bound(
             if getattr(args, "repo", None) is None:
                 args.repo = _resolve_cli_repo_root(None)
             return int(_cns_hk_cli.cmd_hooks(args))
+        if args.cmd == "deploy":
+            import cns_deploy as _cns_deploy  # noqa: PLC0415
+
+            dargs = list(getattr(args, "deploy_args", None) or ())
+            if (
+                dargs
+                and dargs[0] == "init-secrets"
+                and getattr(args, "top_repo", None) is not None
+                and "--repo-root" not in dargs
+                and not any(a.startswith("--repo-root=") for a in dargs)
+            ):
+                dargs = [dargs[0], "--repo-root", str(args.top_repo), *dargs[1:]]
+            return int(_cns_deploy.main_deploy(dargs))
         if args.cmd == "attention":
             import cns_attention as _cns_att_cli  # noqa: PLC0415
 

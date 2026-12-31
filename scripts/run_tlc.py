@@ -58,6 +58,7 @@ KNOWN_TLA_MODULES: tuple[str, ...] = (
     "CnsSharedRuntimeLock",
     "CnsDeclarativeHookGate",
     "CnsScaleAutoAdaptHysteresis",
+    "CnsK8sSecretBootstrapLock",
 )
 
 

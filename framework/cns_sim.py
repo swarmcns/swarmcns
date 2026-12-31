@@ -298,8 +298,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suite",
         default=None,
-        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm"),
-        help="Optional Sim-Lab suite (core=7, extended=13, all=27, multi_silo=1, cloud=2, adaptive=6, micro_swarm=6).",
+        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s"),
+        help="Optional Sim-Lab suite (core=7, extended=13, all=32, multi_silo=1, cloud=2, adaptive=6, micro_swarm=6, k8s=1).",
     )
     parser.add_argument(
         "--keep-temp",
@@ -5948,6 +5948,306 @@ def _scenario_attention_and_session_title(
     return True, f"nav_gate={nav_checked}, cats=5, suppressed_terminal=ok, flushed={flushed['flushed_count']}, title_ssrf=ok"
 
 
+def _scenario_k8s_portable_deploy_and_security_gates(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Permanent $0 Sim-Lab #32: K8s deploy engine, hostile manifest rejection,
+    out-of-band secret bootstrap, kubelet symlink staging, and board directive visibility.
+    """
+    import cns_deploy  # noqa: PLC0415
+    import cns_mcp_http  # noqa: PLC0415
+
+    # (a) Bundled + external Postgres manifest rendering & static audit pass.
+    bundled_yaml = cns_deploy.render_k8s_manifests(
+        namespace="swarmcns-sim",
+        postgres_mode="bundled",
+        image_registry="ghcr.io/swarmcns",
+        image_tag="v2.20.0",
+    )
+    bundled_audit = cns_deploy.audit_k8s_manifests(
+        bundled_yaml,
+        expected_namespace="swarmcns-sim",
+        postgres_mode="bundled",
+    )
+    if not bundled_audit.get("ok") or bundled_audit.get("decision") != "allow_k8s_deploy":
+        return False, f"bundled manifest audit failed: {bundled_audit!r}"
+
+    ext_url = "postgresql://swarmcns@db.internal:5432/swarmcns?sslmode=require"
+    ext_yaml = cns_deploy.render_k8s_manifests(
+        namespace="swarmcns-sim",
+        postgres_mode="external",
+        external_postgres_url=ext_url,
+    )
+    ext_audit = cns_deploy.audit_k8s_manifests(
+        ext_yaml,
+        expected_namespace="swarmcns-sim",
+        postgres_mode="external",
+    )
+    if not ext_audit.get("ok") or ext_audit.get("decision") != "allow_k8s_deploy":
+        return False, f"external Postgres manifest audit failed: {ext_audit!r}"
+
+    # (b) Hostile manifest rejection (ClusterRole, Secret write, ExternalDNS,
+    # missing sslmode=require, root container).
+    hostile_cases = [
+        (
+            "cluster_role",
+            "bundled",
+            "deny_multi_namespace_escape",
+            bundled_yaml
+            + "\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\n"
+            "metadata:\n  name: bad-cluster-role\nrules:\n"
+            "  - apiGroups: ['']\n    resources: ['configmaps']\n    verbs: ['get']\n",
+        ),
+        (
+            "rolebinding_cluster_role",
+            "bundled",
+            "deny_cluster_role_write",
+            bundled_yaml
+            + "\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\n"
+            "metadata:\n  name: bad-rb\n  namespace: swarmcns-sim\n"
+            "roleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: cluster-admin\n"
+            "subjects:\n  - kind: ServiceAccount\n    name: swarmcns-app\n    namespace: swarmcns-sim\n",
+        ),
+        (
+            "secret_write",
+            "bundled",
+            "deny_app_secret_write_access",
+            bundled_yaml
+            + "\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\n"
+            "metadata:\n  name: bad-secret-writer\n  namespace: swarmcns-sim\nrules:\n"
+            "  - apiGroups: ['']\n    resources: ['secrets']\n    verbs: ['get', 'create', 'update']\n",
+        ),
+        (
+            "external_dns",
+            "bundled",
+            "deny_in_app_dns_management",
+            bundled_yaml.replace(
+                "app.kubernetes.io/component: cns-mcp",
+                "app.kubernetes.io/component: cns-mcp\n  annotations:\n"
+                "    external-dns.alpha.kubernetes.io/hostname: mcp.example.com",
+                1,
+            ),
+        ),
+        (
+            "external_db_no_tls",
+            "external",
+            "deny_external_postgres_without_tls",
+            ext_yaml.replace("SWARMCNS_POSTGRES_SSLMODE: require", "SWARMCNS_POSTGRES_SSLMODE: disable"),
+        ),
+        (
+            "root_container",
+            "bundled",
+            "deny_unhardened_container",
+            bundled_yaml.replace("runAsNonRoot: true", "runAsNonRoot: false", 2),
+        ),
+    ]
+    for label, pg_mode, expected_dec, bad_yaml in hostile_cases:
+        bad_audit = cns_deploy.audit_k8s_manifests(
+            bad_yaml,
+            expected_namespace="swarmcns-sim",
+            postgres_mode=pg_mode,
+        )
+        if bad_audit.get("ok") or bad_audit.get("decision") != expected_dec:
+            return (
+                False,
+                f"hostile case {label!r} expected {expected_dec!r}, got {bad_audit.get('decision')!r} (ok={bad_audit.get('ok')})",
+            )
+        if label == "cluster_role" and bad_audit.get("checks", {}).get("rbac_namespace_only") is not False:
+            return False, "hostile case 'cluster_role' did not clear rbac_namespace_only check"
+
+    # (c) init_k8s_secrets idempotency, rotation epoch increment, and tracked-Git-dir refusal.
+    sec_repo = _init_extended_git_repo(tmp_root / "k8s_secret_repo", sim_home, repo_id="sim-k8s-sec")
+    _sim_store_write(sec_repo, ".gitignore", ".cns-local/\n.cns-board/\n")
+    subprocess.run(["git", "-C", str(sec_repo), "add", ".gitignore"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(sec_repo), "commit", "-m", "gitignore"], check=True, capture_output=True)
+
+    res1 = cns_deploy.init_k8s_secrets(sec_repo, namespace="swarmcns-sim", mode="k8s-secret")
+    if not res1.get("ok") or not res1.get("created") or res1.get("bootstrap_epoch") != 1:
+        return False, f"init_k8s_secrets initial create failed: {res1!r}"
+    res2 = cns_deploy.init_k8s_secrets(sec_repo, namespace="swarmcns-sim", mode="k8s-secret")
+    if not res2.get("ok") or res2.get("created") or res2.get("rotated") or res2.get("bootstrap_epoch") != 1:
+        return False, f"init_k8s_secrets idempotency failed: {res2!r}"
+    res3 = cns_deploy.init_k8s_secrets(sec_repo, namespace="swarmcns-sim", mode="k8s-secret", rotate=True)
+    if not res3.get("ok") or not res3.get("rotated") or res3.get("bootstrap_epoch") != 2:
+        return False, f"init_k8s_secrets rotation failed: {res3!r}"
+    if res3.get("token_fingerprint") == res1.get("token_fingerprint"):
+        return False, "init_k8s_secrets rotation did not change token_fingerprint"
+
+    refused_tracked = False
+    try:
+        cns_deploy.init_k8s_secrets(
+            sec_repo,
+            namespace="swarmcns-sim",
+            mode="k8s-secret",
+            output_path=sec_repo / "tracked-secrets.yaml",
+        )
+    except PermissionError:
+        refused_tracked = True
+    if not refused_tracked:
+        return False, "init_k8s_secrets failed to refuse unignored/tracked Git directory path"
+
+    # (d) deploy/docker/cns-mcp/entrypoint.sh --stage-only kubelet symlink staging.
+    repo_root = Path(__file__).resolve().parent.parent
+    entrypoint = repo_root / "deploy" / "docker" / "cns-mcp" / "entrypoint.sh"
+    if not entrypoint.is_file():
+        return False, f"missing entrypoint script: {entrypoint}"
+    kube_dir = tmp_root / "k8s_kubelet_mount"
+    ts_dir = kube_dir / "..2026_12_31_12_00_00.000"
+    ts_dir.mkdir(parents=True, exist_ok=True)
+    token_json = json.dumps(
+        {
+            "schema_version": 1,
+            "tokens": {
+                "sim-k8s": {
+                    "label": "sim-k8s",
+                    "profile": "readonly",
+                    "allowed_scopes": ["public"],
+                    "token_sha256": "0" * 64,
+                    "revoked": False,
+                }
+            },
+        }
+    )
+    _sim_store_write(ts_dir, "mcp_http_tokens.json", token_json)
+    os.symlink(ts_dir.name, kube_dir / "..data")
+    os.symlink("..data/mcp_http_tokens.json", kube_dir / "mcp_http_tokens.json")
+    stage_repo = tmp_root / "k8s_stage_repo"
+    stage_repo.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["CNS_REPO_ROOT"] = str(stage_repo)
+    env["CNS_MCP_TOKENS_SECRET_PATH"] = str(kube_dir / "mcp_http_tokens.json")
+    stage_proc = subprocess.run(
+        ["sh", str(entrypoint), "--stage-only"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if stage_proc.returncode != 0:
+        return False, f"entrypoint --stage-only failed (rc={stage_proc.returncode}): {stage_proc.stderr.strip()}"
+    staged = stage_repo / ".cns-local" / "mcp_http_tokens.json"
+    if not staged.exists() or staged.is_symlink():
+        return False, f"staged token store missing or symlinked: {staged}"
+    st_mode = stat.S_IMODE(staged.lstat().st_mode)
+    if not stat.S_ISREG(staged.lstat().st_mode) or (st_mode & 0o077):
+        return False, f"staged token store is not a regular 0600 file (mode={oct(st_mode)})"
+
+    # (e) cns_board_snapshot HTTP scoped token default + broadcast ATC directive preservation with PRIV-06 redaction.
+    board_repo = _init_extended_git_repo(tmp_root / "k8s_board_repo", sim_home, repo_id="sim-k8s-board")
+    (board_repo / "cns").mkdir(exist_ok=True)
+    _sim_store_write(
+        board_repo,
+        "cns/cns_repo_config.yaml",
+        "schema_version: 1\n"
+        "privacy:\n"
+        "  repo_posture: private_team\n"
+        "team:\n"
+        "  mode: solo\n"
+        "streams:\n"
+        "  - id: pub\n"
+        "    path: specs/EPIC_001_PUB\n"
+        "    visibility: public\n"
+        "    private: false\n"
+        "  - id: team\n"
+        "    path: specs/EPIC_002_PRV\n"
+        "    visibility: repo_private\n"
+        "    private: false\n"
+        "  - id: loc\n"
+        "    path: internal/private/EPIC_003_LOC\n"
+        "    visibility: local_private\n"
+        "    private: true\n",
+    )
+    ep_prv = board_repo / "specs" / "EPIC_002_PRV"
+    epic_mod.init_epic(ep_prv, "EPIC_002_PRV", "Repo Private Stream", light=False)
+    ep_loc = board_repo / "internal" / "private" / "EPIC_003_LOC"
+    epic_mod.init_epic(ep_loc, "EPIC_003_LOC", "Local Private Stream", light=False)
+
+    cns_board.post_message(
+        board_repo,
+        from_agent="team-worker",
+        kind="note",
+        to="@all",
+        message="Team private progress update.",
+        epic="EPIC_002_PRV",
+        scope_id="repo_private",
+    )
+    cns_board.post_message(
+        board_repo,
+        from_agent="atc-bot",
+        kind="directive",
+        to="@all",
+        message="[ATC -> GROKBOTS: RESUME] Resume queue after internal/private/EPIC_003_LOC maintenance.",
+    )
+
+    scoped_tok = cns_mcp_http.ensure_mcp_http_token(
+        board_repo,
+        label="sim-scoped",
+        profile="owner_readonly",
+        allowed_scopes=["public", "repo_private"],
+    )["token"]
+    pub_tok = cns_mcp_http.ensure_mcp_http_token(
+        board_repo,
+        label="sim-public",
+        profile="owner_readonly",
+        allowed_scopes=["public"],
+    )["token"]
+
+    req_body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "cns_board_snapshot", "arguments": {}},
+        }
+    ).encode("utf-8")
+
+    scoped_resp = cns_mcp_http.process_mcp_http_request(
+        board_repo,
+        host="127.0.0.1",
+        auth_header=f"Bearer {scoped_tok}",
+        body_bytes=req_body,
+        profile="owner_readonly",
+        audit=False,
+    )
+    if scoped_resp.get("status_code") != 200:
+        return False, f"scoped HTTP board_snapshot failed: {scoped_resp!r}"
+    scoped_data = json.loads(scoped_resp["body"]["result"]["content"][0]["text"])
+    scoped_msgs = json.dumps(scoped_data)
+    if "Team private progress update." not in scoped_msgs:
+        return False, "scoped HTTP token did not see authorized repo_private message by default"
+    if "[ATC -> GROKBOTS: RESUME]" not in scoped_msgs:
+        return False, "scoped HTTP token lost broadcast [ATC -> GROKBOTS: RESUME] directive"
+    if "EPIC_003_LOC" in scoped_msgs or "internal/private/" in scoped_msgs:
+        return False, "scoped HTTP token leaked local_private token in broadcast directive prose"
+
+    pub_resp = cns_mcp_http.process_mcp_http_request(
+        board_repo,
+        host="127.0.0.1",
+        auth_header=f"Bearer {pub_tok}",
+        body_bytes=req_body,
+        profile="owner_readonly",
+        audit=False,
+    )
+    if pub_resp.get("status_code") != 200:
+        return False, f"public HTTP board_snapshot failed: {pub_resp!r}"
+    pub_data = json.loads(pub_resp["body"]["result"]["content"][0]["text"])
+    pub_msgs = json.dumps(pub_data)
+    if "Team private progress update." in pub_msgs:
+        return False, "public-only HTTP token leaked repo_private message"
+    if "[ATC -> GROKBOTS: RESUME]" not in pub_msgs or "[redacted]" not in pub_msgs:
+        return False, "public-only HTTP token lost broadcast RESUME directive or skipped PRIV-06 redaction"
+    if "EPIC_003_LOC" in pub_msgs:
+        return False, "public-only HTTP token leaked local_private epic id inside broadcast directive"
+
+    return (
+        True,
+        f"bundled+ext=ok, hostile={len(hostile_cases)}/{len(hostile_cases)} rejected, secrets_epochs=1->1->2, stage_mode={oct(st_mode)}, board_directive=ok",
+    )
+
+
 def run_sim_lab(
     *,
     python_executable: str | None = None,
@@ -5962,13 +6262,14 @@ def run_sim_lab(
     ``suite="cloud"`` runs the 2 universal cloud Mode A/B scenarios (2 total).
     ``suite="adaptive"`` runs the 6 adaptive orchestration, Lean 4 & pod-failover scenarios (6 total).
     ``suite="micro_swarm"`` runs the 6 micro-swarm, topology, replica-affinity, scale-advisor, reactive-board & SPI v1.4 scenarios (6 total).
-    ``suite="all"`` runs core + extended + cloud + adaptive + micro_swarm + v2.19 platform (30 total).
+    ``suite="k8s"`` runs the portable single-namespace K8s deploy, security gates, secret bootstrap & board directive scenario (1 total).
+    ``suite="all"`` runs core + extended + cloud + adaptive + micro_swarm + v2.19 platform + k8s (32 total).
     ``suite="multi_silo"`` runs only ``multi_silo_substrate_isolation`` (1 scenario).
     """
     clean_suite = str(suite or "core").strip().lower()
-    if clean_suite not in ("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm"):
+    if clean_suite not in ("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s"):
         raise SimLabError(
-            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all, multi_silo, cloud, adaptive, micro_swarm"
+            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all, multi_silo, cloud, adaptive, micro_swarm, k8s"
         )
     include_extended = clean_suite in ("extended", "all")
     include_cloud = clean_suite in ("cloud", "all")
@@ -5978,6 +6279,7 @@ def run_sim_lab(
     only_cloud = clean_suite == "cloud"
     only_adaptive = clean_suite == "adaptive"
     only_micro_swarm = clean_suite == "micro_swarm"
+    only_k8s = clean_suite == "k8s"
 
     py_exe = str(python_executable or sys.executable)
     t_total_start = time.monotonic()
@@ -6014,6 +6316,16 @@ def run_sim_lab(
                     "multi_silo_substrate_isolation",
                     "4-Silo Substrate Isolation (git_plain + companion_git + sqlite_local + conflict trap)",
                     lambda: _scenario_multi_silo_substrate_isolation(
+                        tmp_root, sim_home=sim_home
+                    ),
+                ),
+            ]
+        elif only_k8s:
+            plan = [
+                (
+                    "k8s_portable_deploy_and_security_gates",
+                    "Portable K8s Deploy, Hostile Manifest Rejection, Secret Bootstrap, Symlink Staging & Board Directives",
+                    lambda: _scenario_k8s_portable_deploy_and_security_gates(
                         tmp_root, sim_home=sim_home
                     ),
                 ),
@@ -6356,6 +6668,13 @@ def run_sim_lab(
                                 tmp_root, sim_home=sim_home
                             ),
                         ),
+                        (
+                            "k8s_portable_deploy_and_security_gates",
+                            "Portable K8s Deploy, Hostile Manifest Rejection, Secret Bootstrap, Symlink Staging & Board Directives",
+                            lambda: _scenario_k8s_portable_deploy_and_security_gates(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
                     ]
                 )
 
@@ -6401,11 +6720,14 @@ def run_sim_lab(
     elif only_micro_swarm:
         expected_count = 6
         suite_label = "micro_swarm"
+    elif only_k8s:
+        expected_count = 1
+        suite_label = "k8s"
     elif only_adaptive:
         expected_count = 6
         suite_label = "adaptive"
     elif clean_suite == "all":
-        expected_count = 31
+        expected_count = 32
         suite_label = "all"
     elif include_extended:
         expected_count = 13
@@ -6567,8 +6889,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suite",
         default="core",
-        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm"),
-        help="Scenario suite to run: core (7 scenarios, default), extended (13), all (31), multi_silo (1), cloud (2), adaptive (6), or micro_swarm (6).",
+        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s"),
+        help="Scenario suite to run: core (7 scenarios, default), extended (13), all (32), multi_silo (1), cloud (2), adaptive (6), micro_swarm (6), or k8s (1).",
     )
     parser.add_argument(
         "--live-llm",

@@ -7928,6 +7928,177 @@ def check_v219_epic077_ratchets(
             pass
 
 
+def check_v220_epic079_k8s_ratchets(
+    errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
+    ast_cache: dict[pathlib.Path, ast.Module] | None = None,
+) -> None:
+    """Enforce v2.20.0 EPIC_079_K8S offline purity, Helm chart security, Lean #129 & TLA+ #30 ratchets."""
+    # (a) framework/cns_deploy.py must exist and have zero network imports.
+    deploy_py = repo_root / "framework" / "cns_deploy.py"
+    banned_net_roots = frozenset(
+        {"urllib", "http", "socket", "requests", "httpx", "ssl", "aiohttp", "ftplib", "smtplib"}
+    )
+    if not deploy_py.is_file():
+        errors.append("v2.20.0 K8s ratchet violation: missing framework/cns_deploy.py")
+    else:
+        try:
+            tree = _parsed_ast(deploy_py, ast_cache=ast_cache)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        root = alias.name.split(".", 1)[0]
+                        if root in banned_net_roots:
+                            errors.append(
+                                f"v2.20.0 K8s ratchet violation: framework/cns_deploy.py:{node.lineno} "
+                                f"imports banned network module {alias.name!r}"
+                            )
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    root = node.module.split(".", 1)[0]
+                    if root in banned_net_roots:
+                        errors.append(
+                            f"v2.20.0 K8s ratchet violation: framework/cns_deploy.py:{node.lineno} "
+                            f"imports from banned network module {node.module!r}"
+                        )
+        except SyntaxError as exc:
+            errors.append(f"v2.20.0 K8s ratchet syntax error in framework/cns_deploy.py: {exc}")
+
+    # (b) deploy/charts/swarmcns/ security invariants.
+    chart_dir = repo_root / "deploy" / "charts" / "swarmcns"
+    templates_dir = chart_dir / "templates"
+    values_file = chart_dir / "values.yaml"
+    if not templates_dir.is_dir():
+        errors.append("v2.20.0 K8s chart ratchet violation: missing deploy/charts/swarmcns/templates/")
+    else:
+        dns_tokens = (
+            "external-dns",
+            "route53",
+            "cloudflare-dns",
+            "cloudflare.com/dns",
+            "azure-dns",
+            "azuredns",
+            "cloud-dns",
+            "clouddns",
+        )
+        secret_write_verbs = ("create", "update", "patch", "delete", "deletecollection", "*")
+        scan_files = sorted(templates_dir.glob("*"))
+        if values_file.is_file():
+            scan_files.append(values_file)
+
+        combined_chart_text = ""
+        for fp in scan_files:
+            if not fp.is_file() or fp.suffix not in (".yaml", ".yml", ".tpl", ".txt"):
+                continue
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            rel_fp = fp.relative_to(repo_root).as_posix()
+            combined_chart_text += "\n" + txt
+            if fp.suffix in (".yaml", ".yml"):
+                if re.search(r"^\s*kind:\s*['\"]?ClusterRole(?:Binding)?['\"]?\s*$", txt, re.M):
+                    errors.append(
+                        f"v2.20.0 K8s chart ratchet violation: {rel_fp} declares forbidden ClusterRole/ClusterRoleBinding"
+                    )
+                if re.search(r"\brunAsNonRoot\s*:\s*false\b", txt, re.I):
+                    errors.append(
+                        f"v2.20.0 K8s chart ratchet violation: {rel_fp} sets runAsNonRoot: false"
+                    )
+                if re.search(r"\breadOnlyRootFilesystem\s*:\s*false\b", txt, re.I):
+                    errors.append(
+                        f"v2.20.0 K8s chart ratchet violation: {rel_fp} sets readOnlyRootFilesystem: false"
+                    )
+                if re.search(r"\ballowPrivilegeEscalation\s*:\s*true\b", txt, re.I):
+                    errors.append(
+                        f"v2.20.0 K8s chart ratchet violation: {rel_fp} sets allowPrivilegeEscalation: true"
+                    )
+                if re.search(r"\bautomountServiceAccountToken\s*:\s*true\b", txt, re.I):
+                    errors.append(
+                        f"v2.20.0 K8s chart ratchet violation: {rel_fp} sets automountServiceAccountToken: true"
+                    )
+                if re.search(r"\bprivileged\s*:\s*true\b", txt, re.I):
+                    errors.append(
+                        f"v2.20.0 K8s chart ratchet violation: {rel_fp} sets privileged: true"
+                    )
+                # Detect RBAC rules granting write verbs on secrets.
+                for rule_block in re.split(r"(?m)^\s*-\s+apiGroups:", txt)[1:]:
+                    if re.search(r"resources:\s*\[[^\]]*['\"]?secrets?['\"]?", rule_block, re.I) or re.search(
+                        r"resources:\s*\[[^\]]*['\"]?\*['\"]?", rule_block
+                    ):
+                        verbs_m = re.search(r"verbs:\s*\[([^\]]*)\]", rule_block)
+                        if verbs_m:
+                            verb_items = [
+                                v.strip().strip("'\"").lower()
+                                for v in verbs_m.group(1).split(",")
+                                if v.strip()
+                            ]
+                            bad_verbs = [v for v in verb_items if v in secret_write_verbs]
+                            if bad_verbs:
+                                errors.append(
+                                    f"v2.20.0 K8s chart ratchet violation: {rel_fp} grants secret write verbs {bad_verbs}"
+                                )
+                low_txt = txt.lower()
+                for tok in dns_tokens:
+                    if tok in low_txt:
+                        errors.append(
+                            f"v2.20.0 K8s chart ratchet violation: {rel_fp} contains forbidden DNS token {tok!r}"
+                        )
+
+        for required_setting in (
+            "runAsNonRoot: true",
+            "readOnlyRootFilesystem: true",
+            "allowPrivilegeEscalation: false",
+            "automountServiceAccountToken: false",
+        ):
+            if required_setting not in combined_chart_text:
+                errors.append(
+                    f"v2.20.0 K8s chart ratchet violation: deploy/charts/swarmcns/ missing required {required_setting!r}"
+                )
+
+    # (c) Lean 4 #129 registration & proof hygiene.
+    lean_file = repo_root / "formal" / "lean" / "CnsFormal" / "K8sDeployGateMatrix.lean"
+    lean_root = repo_root / "formal" / "lean" / "CnsFormal.lean"
+    lean_exp = repo_root / "scripts" / "export_cns_tables_to_lean.py"
+    if not lean_file.is_file():
+        errors.append(
+            "v2.20.0 K8s formal ratchet violation: missing formal/lean/CnsFormal/K8sDeployGateMatrix.lean"
+        )
+    else:
+        lt = lean_file.read_text(encoding="utf-8", errors="replace")
+        if re.search(r"\bsorry\b|\badmit\b|\baxiom\b", lt):
+            errors.append(
+                "v2.20.0 K8s formal ratchet violation: K8sDeployGateMatrix.lean contains sorry/admit/axiom"
+            )
+        if "theorem table_matches_model" not in lt:
+            errors.append(
+                "v2.20.0 K8s formal ratchet violation: K8sDeployGateMatrix.lean missing theorem table_matches_model"
+            )
+    if not lean_root.is_file() or "import CnsFormal.K8sDeployGateMatrix" not in lean_root.read_text(
+        encoding="utf-8", errors="replace"
+    ):
+        errors.append(
+            "v2.20.0 K8s formal ratchet violation: formal/lean/CnsFormal.lean missing import CnsFormal.K8sDeployGateMatrix"
+        )
+    if not lean_exp.is_file() or '"CnsFormal/K8sDeployGateMatrix.lean"' not in lean_exp.read_text(
+        encoding="utf-8", errors="replace"
+    ):
+        errors.append(
+            "v2.20.0 K8s formal ratchet violation: scripts/export_cns_tables_to_lean.py missing K8sDeployGateMatrix.lean export"
+        )
+
+    # (d) TLA+ #30 registration.
+    tla_dir = repo_root / "formal" / "tla"
+    for suffix in (".tla", "_Fixed.cfg", "_Buggy.cfg"):
+        tf = tla_dir / f"CnsK8sSecretBootstrapLock{suffix}"
+        if not tf.is_file():
+            errors.append(f"v2.20.0 K8s formal ratchet violation: missing formal/tla/{tf.name}")
+    tlc_runner = repo_root / "scripts" / "run_tlc.py"
+    if not tlc_runner.is_file() or '"CnsK8sSecretBootstrapLock"' not in tlc_runner.read_text(
+        encoding="utf-8", errors="replace"
+    ):
+        errors.append(
+            "v2.20.0 K8s formal ratchet violation: scripts/run_tlc.py missing CnsK8sSecretBootstrapLock in KNOWN_TLA_MODULES"
+        )
+
+
 def main() -> int:
     errors: list[str] = []
     ast_cache: dict[pathlib.Path, ast.Module] = {}
@@ -7988,6 +8159,7 @@ def main() -> int:
     check_v217_micro_swarm_and_topology_ratchets(errors, ast_cache=ast_cache)
     check_v218_epic076_ratchets(errors, ast_cache=ast_cache)
     check_v219_epic077_ratchets(errors, ast_cache=ast_cache)
+    check_v220_epic079_k8s_ratchets(errors, ast_cache=ast_cache)
     check_v217_undefined_globals_ratchet(errors, ast_cache=ast_cache)
     check_no_hardcoded_cns_version_fallbacks(errors, ast_cache=ast_cache)
     check_v1100_release_doc_and_formal_guards(errors)
