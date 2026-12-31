@@ -3494,6 +3494,30 @@ JIT_HINT_CATALOG: dict[str, dict[str, str]] = {
             "Dismiss: `cns hints dismiss full_profile_upgrade`"
         ),
     },
+    "scale_advisor_topology": {
+        "title": "Multi-Agent Topology Recommendation",
+        "text": (
+            "Multiple concurrent agents/sessions detected without `cns/topology.yaml`. "
+            "Preview with `cns topology plan --preset hierarchical --json` (or `peer_to_peer_groups` at 12+). "
+            "Dismiss: `cns hints dismiss scale_advisor_topology`"
+        ),
+    },
+    "scale_advisor_micro_swarm": {
+        "title": "Micro-Swarm Backlog Queue Recommendation",
+        "text": (
+            "Large untriaged inbox or open classification/rubric queue detected. "
+            "Preview a $0 dry-run with `cns micro-swarm run --primitive triage --items-file <file> --json`. "
+            "Dismiss: `cns hints dismiss scale_advisor_micro_swarm`"
+        ),
+    },
+    "scale_advisor_replica_pool": {
+        "title": "Local Replica Pool Recommendation",
+        "text": (
+            "Multiple unpooled local/LAN inference endpoints detected in `.cns-local/models.json`. "
+            "Check KV prefix-cache pooling with `cns models pool status --json`. "
+            "Dismiss: `cns hints dismiss scale_advisor_replica_pool`"
+        ),
+    },
 }
 
 HINTS_STATE_FILENAME = "hints_state.json"

@@ -536,6 +536,18 @@ AUTOPILOT_DISPATCH_GATE_DECISIONS: tuple[str, ...] = (
 )
 AUTOPILOT_DISPATCH_QUARANTINE_DECISIONS: tuple[str, ...] = AUTOPILOT_DISPATCH_GATE_DECISIONS + ("deny_quarantined",)
 
+VALID_AUTOPILOT_MICRO_SWARM_DECISIONS: tuple[str, ...] = (
+    "allow_dry_run",
+    "allow_execute_quarantined",
+    "deny_kill_switch",
+    "deny_mutation_authority",
+    "deny_not_opted_in",
+    "deny_missing_quarantine",
+    "deny_privacy_unclamped",
+    "deny_action_policy",
+    "deny_budget_unreserved",
+)
+
 LIFECYCLE_HOOKS: tuple[str, ...] = (
     "on_wakeup",
     "before_tool",
@@ -1585,6 +1597,48 @@ def evaluate_autopilot_dispatch_gate(
     if ctrl_dec != "allow_dispatch":
         return False, f"deny_control_loop:{ctrl_dec}"
     return True, "allow_dispatch"
+
+
+def evaluate_autopilot_micro_swarm_gate(
+    opt_in_enabled: bool,
+    kill_switch_clear: bool,
+    execute_requested: bool,
+    action_policy_approved: bool,
+    budget_reserved: bool,
+    quarantine_enforced: bool,
+    mutation_requested: bool,
+    remote_private_clamped: bool,
+) -> str:
+    """Pure 256-state finite gate for opt-in Autopilot micro-swarm step routing.
+
+    Exact precedence (fail-closed, Lean 4 ``decide`` ready):
+      1. ``not kill_switch_clear`` -> ``"deny_kill_switch"``
+      2. ``mutation_requested`` -> ``"deny_mutation_authority"``
+      3. ``not opt_in_enabled`` -> ``"deny_not_opted_in"``
+      4. ``not quarantine_enforced`` -> ``"deny_missing_quarantine"``
+      5. ``not remote_private_clamped`` -> ``"deny_privacy_unclamped"``
+      6. ``not execute_requested`` -> ``"allow_dry_run"``
+      7. ``not action_policy_approved`` -> ``"deny_action_policy"``
+      8. ``not budget_reserved`` -> ``"deny_budget_unreserved"``
+      9. else -> ``"allow_execute_quarantined"``
+    """
+    if not bool(kill_switch_clear):
+        return "deny_kill_switch"
+    if bool(mutation_requested):
+        return "deny_mutation_authority"
+    if not bool(opt_in_enabled):
+        return "deny_not_opted_in"
+    if not bool(quarantine_enforced):
+        return "deny_missing_quarantine"
+    if not bool(remote_private_clamped):
+        return "deny_privacy_unclamped"
+    if not bool(execute_requested):
+        return "allow_dry_run"
+    if not bool(action_policy_approved):
+        return "deny_action_policy"
+    if not bool(budget_reserved):
+        return "deny_budget_unreserved"
+    return "allow_execute_quarantined"
 
 
 # ---------------------------------------------------------------------------
@@ -10398,6 +10452,7 @@ def select_ready_cards(
 __all__ = [
     "AUTOPILOT_CAPABILITY_GATE_DECISIONS",
     "AUTOPILOT_DISPATCH_GATE_DECISIONS",
+    "VALID_AUTOPILOT_MICRO_SWARM_DECISIONS",
     "AUTOPILOT_FUSE_LOCK_FILENAME",
     "AUTOPILOT_FUSE_STATE_FILENAME",
     "AUTOPILOT_QUARANTINE_LOCK_FILENAME",
@@ -10496,6 +10551,7 @@ __all__ = [
     "epic_autopilot_lock_path",
     "evaluate_autopilot_capability_gate",
     "evaluate_autopilot_dispatch_gate",
+    "evaluate_autopilot_micro_swarm_gate",
     "evaluate_budget_pacing_gate",
     "evaluate_monotonic_test_progress",
     "evaluate_self_heal_candidate",

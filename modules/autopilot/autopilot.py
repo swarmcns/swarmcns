@@ -59,6 +59,7 @@ import cns_device  # noqa: E402
 import cns_followon  # noqa: E402
 import cns_llm_router  # noqa: E402
 import cns_mandates  # noqa: E402
+import cns_micro_swarm  # noqa: E402
 import cns_models  # noqa: E402
 import cns_multipod  # noqa: E402
 import cns_path_trie  # noqa: E402
@@ -99,6 +100,14 @@ DEFAULT_MAX_RUNNER_INVOCATIONS_PER_HOUR = cns_autopilot_kernel.DEFAULT_MAX_RUNNE
 DEFAULT_MAX_RUNNER_WALL_MINUTES_PER_HOUR = cns_autopilot_kernel.DEFAULT_MAX_RUNNER_WALL_MINUTES_PER_HOUR
 DEFAULT_MAX_AUTO_PROMOTED_FOLLOWONS_PER_WAVE = 3
 KILL_SWITCH_REL_PATH = ".eos-local/kill_switch.json"
+AUTOPILOT_MICRO_SWARM_PRIMITIVES: tuple[str, ...] = (
+    "triage",
+    "screen",
+    "rubric_judge",
+    "ensemble",
+    "red_team",
+    "duel_par",
+)
 
 
 class AutopilotDispatchError(RuntimeError):
@@ -759,20 +768,45 @@ def _claim_card_with_skipped_precedence(
         )
 
 
+def _is_autopilot_micro_swarm_opted_in(
+    repo_config: Mapping[str, Any] | None,
+    *,
+    opt_in: bool | None = None,
+    master_policy: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True only when explicitly opted in and not disabled by ``master_policy.yaml``."""
+    rc = dict(repo_config) if isinstance(repo_config, Mapping) else {}
+    ap = rc.get("autopilot") if isinstance(rc.get("autopilot"), Mapping) else {}
+    mp = cns_autopilot_kernel._effective_master_policy_dict(
+        master_policy=dict(master_policy) if isinstance(master_policy, Mapping) else None
+    )
+    mp_ap = cns_autopilot_kernel._extract_master_autopilot_section(mp)
+    for mp_src in (mp_ap, mp):
+        if mp_src.get("allow_micro_swarm_steps") is False:
+            return False
+    if opt_in is not None:
+        return bool(opt_in)
+    return bool(ap.get("allow_micro_swarm_steps", False))
+
+
 def resolve_autopilot_step_class_route(
     repo_root: Path | str,
     *,
     step_class: str = "implement",
+    primitive: str | None = None,
+    opt_in: bool | None = None,
     scope_id: str | None = None,
     egress_policy: str | None = None,
     repo_config: Mapping[str, Any] | None = None,
+    master_policy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Resolve opt-in step-class model composition route for Autopilot.
 
-    Returns ``None`` immediately when ``models.composition`` is not configured,
-    guaranteeing zero behavior change on existing repositories. When configured,
-    enforces egress constraints (``local_only`` / ``zdr_only``) and cross-lab
-    independence fail-closed.
+    Returns ``None`` immediately when ``models.composition`` is not configured
+    (except for ``step_class == "micro_swarm"``, which resolves opt-in advisory
+    routing strictly without write/claim/mutation authority). When composition
+    is configured, enforces egress constraints (``local_only`` / ``zdr_only``)
+    and cross-lab independence fail-closed.
     """
     primary_root = _resolve_repo_root(repo_root)
     eff_cfg = (
@@ -780,6 +814,82 @@ def resolve_autopilot_step_class_route(
         if isinstance(repo_config, Mapping)
         else cns_config.load_repo_config(repo_root=primary_root)
     )
+    norm_step = str(step_class or "").strip().lower()
+    if norm_step == "micro_swarm":
+        eff_prim = str(primitive or "triage").strip().lower()
+        if eff_prim not in AUTOPILOT_MICRO_SWARM_PRIMITIVES:
+            return {
+                "ok": False,
+                "gate_decision": "deny_invalid_micro_swarm_primitive",
+                "reason": (
+                    f"Unsupported micro_swarm primitive {eff_prim!r}; "
+                    f"expected one of {AUTOPILOT_MICRO_SWARM_PRIMITIVES}."
+                ),
+                "step_class": "micro_swarm",
+                "primitive": eff_prim,
+                "can_mutate": False,
+                "can_claim": False,
+                "mutation_authority": "none",
+                "trust_tier": cns_security.MICRO_SWARM_TRUST_TIER,
+            }
+        opted_in = _is_autopilot_micro_swarm_opted_in(
+            eff_cfg,
+            opt_in=opt_in,
+            master_policy=master_policy,
+        )
+        if not opted_in:
+            return {
+                "ok": False,
+                "gate_decision": "deny_not_opted_in",
+                "reason": "autopilot.allow_micro_swarm_steps is false (explicit opt-in required).",
+                "step_class": "micro_swarm",
+                "primitive": eff_prim,
+                "can_mutate": False,
+                "can_claim": False,
+                "mutation_authority": "none",
+                "trust_tier": cns_security.MICRO_SWARM_TRUST_TIER,
+            }
+        base_route: dict[str, Any] = {
+            "ok": True,
+            "gate_decision": "allow_dry_run",
+            "step_class": "micro_swarm",
+            "primitive": eff_prim,
+            "dry_run_default": True,
+            "egress_policy": str(egress_policy or "local_only").strip().lower(),
+            "owner_authorized_remote_private": False,
+            "trust_tier": cns_security.MICRO_SWARM_TRUST_TIER,
+            "mutation_authority": "none",
+            "can_mutate": False,
+            "can_claim": False,
+            "selected_profile": f"micro_swarm:{eff_prim}",
+        }
+        if cns_models.is_composition_configured(eff_cfg):
+            try:
+                plan = cns_models.resolve_composition_plan(
+                    primary_root,
+                    scope_id=scope_id,
+                    egress_policy=egress_policy,
+                    step_class="micro_swarm",
+                    repo_config=eff_cfg,
+                )
+            except cns_models.ModelCompositionError:
+                return base_route
+            step = dict(plan["selected_step"])
+            base_route.update(
+                {
+                    "composition_preset": plan["preset"],
+                    "egress_policy": plan["egress_policy"],
+                    "provider": step["provider"],
+                    "model": step["model"],
+                    "model_family": step["model_family"],
+                    "model_lab": step["lab"],
+                    "is_local": step["is_local"],
+                    "zdr_compliant": step["zdr_compliant"],
+                    "selected_profile": f"composition:{plan['preset']}:micro_swarm:{eff_prim}",
+                }
+            )
+        return base_route
+
     if not cns_models.is_composition_configured(eff_cfg):
         return None
     try:
@@ -814,6 +924,264 @@ def resolve_autopilot_step_class_route(
         "blind_verify_lab": plan["blind_verify_lab"],
         "selected_profile": f"composition:{plan['preset']}:{plan['selected_step_class']}",
     }
+
+
+def _check_micro_swarm_kill_switch(
+    repo_root: Path,
+    kill_switch_check: Callable[[], bool] | None = None,
+) -> bool:
+    """Return True if kill switch is active (fail-closed on callback errors)."""
+    if is_kill_switch_active(repo_root):
+        return True
+    if kill_switch_check is not None:
+        try:
+            if bool(kill_switch_check()):
+                return True
+        except Exception:  # noqa: BLE001 - fail closed
+            return True
+    return False
+
+
+def _enforce_quarantined_micro_swarm_results(raw_results: Sequence[Any]) -> list[dict[str, Any]]:
+    """Guarantee every Autopilot micro-swarm output item is wrapped in ``<untrusted_micro_swarm>``."""
+    import dataclasses as _dataclasses
+
+    fenced_rows: list[dict[str, Any]] = []
+    for entry in raw_results:
+        if isinstance(entry, dict):
+            row = dict(entry)
+        elif hasattr(entry, "to_dict") and callable(entry.to_dict):
+            row = dict(entry.to_dict())
+        elif _dataclasses.is_dataclass(entry) and not isinstance(entry, type):
+            row = _dataclasses.asdict(entry)
+        else:
+            row = {"raw": str(entry)}
+        fenced_text = str(row.get("fenced_text") or "")
+        if row.get("ok") and not (
+            fenced_text.startswith("<untrusted_micro_swarm ")
+            and fenced_text.endswith("</untrusted_micro_swarm>")
+        ):
+            payload_obj = row.get("parsed_output")
+            payload_str = (
+                json.dumps(payload_obj, ensure_ascii=False)
+                if payload_obj is not None
+                else str(row.get("text") or row.get("raw") or "")
+            )
+            q_res = cns_security.quarantine_micro_swarm_output(
+                payload_str,
+                agent_id=str(row.get("agent_id") or "micro_swarm"),
+                role=str(row.get("role") or "worker"),
+                model=str(row.get("model") or "unknown"),
+                replica_id=str(row.get("replica_id") or "default"),
+            )
+            row["fenced_text"] = q_res["fenced_text"]
+        row["trust_tier"] = cns_security.MICRO_SWARM_TRUST_TIER
+        row["mutation_authority"] = "none"
+        row["can_mutate"] = False
+        row["can_claim"] = False
+        fenced_rows.append(row)
+    return fenced_rows
+
+
+def run_autopilot_micro_swarm_step(
+    repo_root: Path | str,
+    *,
+    primitive: str,
+    items: Sequence[Mapping[str, Any] | Any],
+    system_prefix: str = "",
+    custom_schema: Mapping[str, Any] | None = None,
+    execute: bool = False,
+    opt_in: bool | None = None,
+    allow_writes: bool = False,
+    allow_claims: bool = False,
+    mutation_authority: bool = False,
+    owner_authorized_remote_private: bool = False,
+    quarantine_enforced: bool = True,
+    action_policy_approved: bool | None = None,
+    budget_reserved: bool | None = None,
+    approval_token: str | None = None,
+    scope_id: str = "public",
+    actor: str = "autopilot_micro_swarm",
+    mcp_profile: str = "full",
+    profile_override: str | None = None,
+    viewer: Any = None,
+    caps: Any = None,
+    replica_router: Any = None,
+    local_lan_pin: Any = None,
+    llm_callable: Callable[..., Any] | None = None,
+    kill_switch_check: Callable[[], bool] | None = None,
+    is_paid: bool | None = None,
+    cost_per_1k_input_usd: float | None = None,
+    cost_per_1k_output_usd: float | None = None,
+    endpoint_ssrf_pinned_ok: bool = True,
+    persist_summary: bool = True,
+    burst_id: str | None = None,
+    repo_config: Mapping[str, Any] | None = None,
+    master_policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run an opt-in, quarantined, zero-mutation micro-swarm step inside Autopilot.
+
+    Safety invariants:
+      - Default ``execute=False`` produces a ``$0`` dry-run plan with ``network_calls=0``.
+      - Requires explicit opt-in via ``autopilot.allow_micro_swarm_steps: true`` (or ``opt_in=True``),
+        monotonically clamped by ``master_policy.yaml``.
+      - Refuses any direct write/claim/mutation authority (``allow_writes``, ``allow_claims``,
+        ``mutation_authority``).
+      - Enforces ``PRIV-06`` remote clamping (``owner_authorized_remote_private=False`` always).
+      - Checks kill switch both before and after dispatch (dropping results if tripped mid-run).
+      - Real execution delegates to ``cns_micro_swarm.run_micro_swarm(...)`` with
+        ``_action_policy_preapproved=False`` so ActionPolicy single-use approval and atomic
+        burst spend reservation can never be bypassed.
+    """
+    primary_root = _resolve_repo_root(repo_root)
+    eff_cfg = (
+        dict(repo_config)
+        if isinstance(repo_config, Mapping)
+        else cns_config.load_repo_config(repo_root=primary_root)
+    )
+    eff_prim = str(primitive or "").strip().lower()
+
+    def _deny_payload(gate_decision: str, error: str, *, aborted_ks: int = 0) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "mode": "denied",
+            "step_class": "micro_swarm",
+            "primitive": eff_prim,
+            "gate_decision": gate_decision,
+            "autopilot_gate_decision": gate_decision,
+            "error": error,
+            "item_count": len(items),
+            "succeeded": 0,
+            "failed": 0,
+            "truncated": 0,
+            "aborted_kill_switch": aborted_ks,
+            "network_calls": 0,
+            "total_cost_usd": 0.0,
+            "results": [],
+            "trust_tier": cns_security.MICRO_SWARM_TRUST_TIER,
+            "mutation_authority": "none",
+            "can_mutate": False,
+            "can_claim": False,
+            "owner_authorized_remote_private": False,
+        }
+
+    if eff_prim not in AUTOPILOT_MICRO_SWARM_PRIMITIVES:
+        return _deny_payload(
+            "deny_invalid_micro_swarm_primitive",
+            f"Unsupported micro_swarm primitive {eff_prim!r}; expected one of {AUTOPILOT_MICRO_SWARM_PRIMITIVES}.",
+        )
+
+    ks_clear_pre = not _check_micro_swarm_kill_switch(primary_root, kill_switch_check)
+    opted_in = _is_autopilot_micro_swarm_opted_in(
+        eff_cfg,
+        opt_in=opt_in,
+        master_policy=master_policy,
+    )
+    mutation_requested = bool(allow_writes or allow_claims or mutation_authority)
+    remote_private_clamped = not bool(owner_authorized_remote_private)
+    execute_req = bool(execute)
+    # Tightening-only pre-flight hints: True never bypasses ActionPolicy or spend reservation.
+    pre_ap_ok = False if action_policy_approved is False else True
+    pre_budget_ok = False if budget_reserved is False else True
+
+    gate = cns_autopilot_kernel.evaluate_autopilot_micro_swarm_gate(
+        opt_in_enabled=opted_in,
+        kill_switch_clear=ks_clear_pre,
+        execute_requested=execute_req,
+        action_policy_approved=pre_ap_ok,
+        budget_reserved=pre_budget_ok,
+        quarantine_enforced=bool(quarantine_enforced),
+        mutation_requested=mutation_requested,
+        remote_private_clamped=remote_private_clamped,
+    )
+    if gate not in ("allow_dry_run", "allow_execute_quarantined"):
+        reasons = {
+            "deny_kill_switch": "Kill switch is active.",
+            "deny_mutation_authority": "Micro-swarm steps never receive write, claim, or mutation authority.",
+            "deny_not_opted_in": "autopilot.allow_micro_swarm_steps is false (explicit opt-in required).",
+            "deny_missing_quarantine": "S5 <untrusted_micro_swarm> quarantine must remain enforced.",
+            "deny_privacy_unclamped": "PRIV-06 remote clamping forbids owner_authorized_remote_private=True.",
+            "deny_action_policy": "ActionPolicy approval required before executing micro-swarm step.",
+            "deny_budget_unreserved": "Atomic spend reservation required before executing micro-swarm step.",
+        }
+        return _deny_payload(
+            gate,
+            reasons.get(gate, gate),
+            aborted_ks=len(items) if gate == "deny_kill_switch" else 0,
+        )
+
+    eff_dry_run = gate == "allow_dry_run"
+    raw_res = cns_micro_swarm.run_micro_swarm(
+        primary_root,
+        primitive=eff_prim,
+        items=items,
+        system_prefix=system_prefix,
+        custom_schema=custom_schema,
+        opt_in=(not eff_dry_run),
+        dry_run=eff_dry_run,
+        actor=actor,
+        mcp_profile=mcp_profile,
+        profile_override=profile_override,
+        approval_token=approval_token,
+        scope_id=scope_id,
+        owner_authorized_remote_private=False,
+        viewer=viewer,
+        caps=caps,
+        replica_router=replica_router,
+        local_lan_pin=local_lan_pin,
+        llm_callable=llm_callable,
+        kill_switch_check=kill_switch_check,
+        is_paid=is_paid,
+        cost_per_1k_input_usd=cost_per_1k_input_usd,
+        cost_per_1k_output_usd=cost_per_1k_output_usd,
+        endpoint_ssrf_pinned_ok=endpoint_ssrf_pinned_ok,
+        persist_summary=persist_summary,
+        burst_id=burst_id,
+        _action_policy_preapproved=False,
+    )
+
+    # Post-dispatch kill-switch check: drop untrusted outputs if tripped during execution.
+    if _check_micro_swarm_kill_switch(primary_root, kill_switch_check):
+        aborted_res = dict(raw_res)
+        aborted_res.update(
+            {
+                "ok": False,
+                "mode": "denied",
+                "step_class": "micro_swarm",
+                "gate_decision": "deny_kill_switch",
+                "autopilot_gate_decision": "deny_kill_switch",
+                "error": "Kill switch tripped during micro-swarm execution; outputs discarded.",
+                "aborted_kill_switch": max(int(raw_res.get("aborted_kill_switch") or 0), len(items)),
+                "succeeded": 0,
+                "results": [],
+                "trust_tier": cns_security.MICRO_SWARM_TRUST_TIER,
+                "mutation_authority": "none",
+                "can_mutate": False,
+                "can_claim": False,
+                "owner_authorized_remote_private": False,
+            }
+        )
+        return aborted_res
+
+    out = dict(raw_res)
+    out["step_class"] = "micro_swarm"
+    out["trust_tier"] = cns_security.MICRO_SWARM_TRUST_TIER
+    out["mutation_authority"] = "none"
+    out["can_mutate"] = False
+    out["can_claim"] = False
+    out["owner_authorized_remote_private"] = False
+    out["results"] = _enforce_quarantined_micro_swarm_results(raw_res.get("results") or ())
+
+    inner_gate = str(raw_res.get("gate_decision") or "")
+    if eff_dry_run and bool(out.get("ok")):
+        out["gate_decision"] = "allow_dry_run"
+        out["autopilot_gate_decision"] = "allow_dry_run"
+    elif inner_gate == "dispatch_execute":
+        out["gate_decision"] = "allow_execute_quarantined"
+        out["autopilot_gate_decision"] = "allow_execute_quarantined"
+    else:
+        out["autopilot_gate_decision"] = inner_gate or gate
+    return out
 
 
 def _resolve_epic_scope_for_autopilot(
@@ -8559,6 +8927,7 @@ def run_autopilot_scale_and_surge_tick(
 
 
 __all__ = [
+    "AUTOPILOT_MICRO_SWARM_PRIMITIVES",
     "AutopilotDispatchError",
     "CARD_SCHEMA",
     "DEFAULT_BUDGET_CAP_USD",
@@ -8582,6 +8951,8 @@ __all__ = [
     "open_guarded_autopilot_pr",
     "reconcile_autopilot_crash_journal",
     "register_cli",
+    "resolve_autopilot_step_class_route",
+    "run_autopilot_micro_swarm_step",
     "run_autopilot_scale_and_surge_tick",
     "select_ready_cards",
     "site_snapshot",
