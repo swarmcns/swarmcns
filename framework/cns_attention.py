@@ -85,6 +85,9 @@ _AWAITING_CARD_STATUSES = frozenset({"wait-human", "wait_human", "awaiting_owner
 _DECISION_OPEN_RE = re.compile(
     r"^\s*(?:[-*]\s*)?(?:\*\*)?(DEC-[A-Za-z0-9._-]+)(?:\*\*)?\s*[:\-—|]\s*(.+)$"
 )
+_DECISION_HEADING_RE = re.compile(
+    r"^\s*#{2,4}\s+(?:\*\*)?((?:DEC|D)-[A-Za-z0-9._-]+)(?:\*\*)?\s*(?:[:\-—|]\s*(.*))?$"
+)
 _DECISION_CLOSED_MARKERS = ("resolved", "decided", "approved", "rejected", "superseded", "closed", "done", "rolled_back", "archived")
 
 
@@ -290,11 +293,25 @@ def _parse_inbox_entries(path: Path, *, root: Path | None = None) -> list[dict[s
     return entries
 
 
+def _item_scope_from_meta(meta: dict[str, Any], *, default: str = "public") -> str:
+    raw_scope = str(meta.get("scope_id") or "").strip().lower()
+    if raw_scope:
+        return raw_scope
+    vis = str(meta.get("visibility") or "").strip().lower()
+    if meta.get("is_private") is True or meta.get("private") is True or vis in ("local_private", "private", "restricted"):
+        return "local_private"
+    if vis:
+        return vis
+    return default
+
+
 def _collect_owner_inbox(
     root: Path,
     epics: list[tuple[str, Path, dict[str, Any]]],
     local_acks: set[str],
     *,
+    viewer: Any = None,
+    exclude_private: bool = False,
     epic_mod: Any | None = None,
 ) -> list[dict[str, Any]]:
     em = _load_epic_mod(epic_mod)
@@ -302,6 +319,11 @@ def _collect_owner_inbox(
     seen_ids: set[str] = set()
     for eid, ep_dir, meta in epics:
         if _is_epic_terminal(root, ep_dir, meta):
+            continue
+        ep_scope = _item_scope_from_meta(meta, default="local_private" if _is_private_epic(root, ep_dir, meta) else "public")
+        if exclude_private and ep_scope != "public":
+            continue
+        if viewer is not None and not viewer.can_see(ep_scope):
             continue
         entries: list[dict[str, Any]] = []
         if em is not None and callable(getattr(em, "load_owner_inbox", None)) and callable(getattr(em, "load_epic", None)):
@@ -315,6 +337,11 @@ def _collect_owner_inbox(
         for e in entries:
             iid = str(e.get("id") or "").strip()
             if not iid or iid in seen_ids or iid in local_acks:
+                continue
+            e_scope = _item_scope_from_meta(e, default=ep_scope)
+            if exclude_private and e_scope != "public":
+                continue
+            if viewer is not None and not viewer.can_see(e_scope):
                 continue
             st = str(e.get("status") or "pending").strip().lower()
             if st in _INBOX_INACTIVE_STATUSES:
@@ -366,6 +393,8 @@ def _collect_direct_mentions(
         mid = str(row.get("id") or "").strip()
         if not mid or mid in seen or mid in local_acks:
             continue
+        if row.get("is_own") is True or row.get("unread") is False:
+            continue
         if row.get("acked") is True or str(row.get("status") or "").strip().lower() in ("acked", "resolved"):
             continue
         kind_l = str(row.get("kind") or "mention").strip().lower()
@@ -399,9 +428,13 @@ def _collect_open_decisions(
     root: Path,
     epics: list[tuple[str, Path, dict[str, Any]]],
     local_acks: set[str],
+    *,
+    viewer: Any = None,
+    exclude_private: bool = False,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
+    open_markers = ("pending", "open", "needs owner", "awaiting", "decision needed", "todo")
     for eid, ep_dir, meta in epics:
         if _is_epic_terminal(root, ep_dir, meta):
             continue
@@ -411,17 +444,36 @@ def _collect_open_decisions(
         text = _spi_read_text(root, dec_path)
         if not text:
             continue
-        for ln in text.splitlines():
+        lines = text.splitlines()
+        for idx, ln in enumerate(lines):
+            did = ""
+            body = ""
             m = _DECISION_OPEN_RE.match(ln)
-            if not m:
+            if m:
+                did = m.group(1).strip()
+                body = m.group(2).strip()
+            else:
+                hm = _DECISION_HEADING_RE.match(ln)
+                if hm:
+                    did = hm.group(1).strip()
+                    title_part = (hm.group(2) or "").strip()
+                    # Inspect immediate metadata lines under this heading until the next heading.
+                    ctx_lines: list[str] = [title_part] if title_part else []
+                    for sub in lines[idx + 1 :]:
+                        if sub.lstrip().startswith("#"):
+                            break
+                        if sub.strip():
+                            ctx_lines.append(sub.strip())
+                        if len(ctx_lines) >= 6:
+                            break
+                    body = " | ".join(ctx_lines).strip()
+            if not did:
                 continue
-            did = m.group(1).strip()
-            body = m.group(2).strip()
             low = body.lower()
             if did in seen or did in local_acks:
                 continue
             # Only treat explicitly open/pending decisions as owner-attention items.
-            if not any(tok in low for tok in ("pending", "open", "needs owner", "awaiting", "decision needed", "todo")):
+            if not any(tok in low for tok in open_markers):
                 continue
             if any(tok in low for tok in _DECISION_CLOSED_MARKERS):
                 continue
@@ -434,12 +486,50 @@ def _collect_open_decisions(
                     "card": None,
                     "kind": "decision",
                     "status": "open",
-                    "title": body[:200],
+                    "title": (body or did)[:200],
                     "author": None,
                     "created_at": None,
                     "nav_target": f"board:decisions::{did}",
                 }
             )
+
+    # Also include open/pending entries from .cns-local/decision_ledger.json (gated when exclude_private is active).
+    if not exclude_private and (viewer is None or viewer.can_see("local_private")):
+        dl_path = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local") / "decision_ledger.json"
+        if dl_path.is_file() and not dl_path.is_symlink():
+            dl_txt = _spi_read_text(root, dl_path)
+            if dl_txt:
+                try:
+                    dl_doc = json.loads(dl_txt)
+                except ValueError:
+                    dl_doc = {}
+                raw_decs = dl_doc.get("decisions") if isinstance(dl_doc, dict) else None
+                if isinstance(raw_decs, dict):
+                    for dec_key in sorted(raw_decs):
+                        rec = raw_decs[dec_key]
+                        if not isinstance(rec, dict):
+                            continue
+                        st = str(rec.get("status") or "").strip().lower()
+                        if st not in ("pending", "open", "awaiting"):
+                            continue
+                        did = str(rec.get("id") or dec_key).strip()
+                        if not did or did in seen or did in local_acks:
+                            continue
+                        seen.add(did)
+                        out.append(
+                            {
+                                "id": did,
+                                "category": "decisions",
+                                "epic": str(rec.get("epic") or "").strip() or None,
+                                "card": str(rec.get("card") or "").strip() or None,
+                                "kind": "decision",
+                                "status": st,
+                                "title": str(rec.get("title") or rec.get("summary") or did).strip()[:200],
+                                "author": str(rec.get("requested_by") or rec.get("author") or "").strip() or None,
+                                "created_at": str(rec.get("created_at") or "").strip() or None,
+                                "nav_target": f"board:decisions::{did}",
+                            }
+                        )
     return out
 
 
@@ -465,7 +555,7 @@ def _collect_action_approvals(
     for row in rows or []:
         if not isinstance(row, dict):
             continue
-        aid = str(row.get("approval_id") or row.get("id") or "").strip()
+        aid = str(row.get("approval_id") or row.get("request_id") or row.get("id") or "").strip()
         if not aid or aid in local_acks:
             continue
         st = str(row.get("status") or "pending").strip().lower()
@@ -492,12 +582,16 @@ def _collect_awaiting_owner_cards(
     root: Path,
     epics: list[tuple[str, Path, dict[str, Any]]],
     local_acks: set[str],
+    *,
+    viewer: Any = None,
+    exclude_private: bool = False,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for eid, ep_dir, meta in epics:
         if _is_epic_terminal(root, ep_dir, meta):
             continue
+        ep_scope = _item_scope_from_meta(meta, default="local_private" if _is_private_epic(root, ep_dir, meta) else "public")
         work_dir = cns_config.resolve_epic_meta_dir(ep_dir) / "work"
         if not work_dir.is_dir() or work_dir.is_symlink():
             continue
@@ -509,6 +603,11 @@ def _collect_awaiting_owner_cards(
                 continue
             fm = _split_frontmatter(md_txt)
             if not fm or fm.get("archived") is True or fm.get("trashed") is True:
+                continue
+            card_scope = _item_scope_from_meta(fm, default=ep_scope)
+            if exclude_private and card_scope != "public":
+                continue
+            if viewer is not None and not viewer.can_see(card_scope):
                 continue
             st = str(fm.get("status") or "").strip().lower()
             waiting_on = str(fm.get("waiting_on") or "").strip().lower()
@@ -553,16 +652,35 @@ def collect_owner_attention(
     local_acks = _load_local_acks(root)
 
     cats: dict[str, list[dict[str, Any]]] = {
-        "owner_inbox": _collect_owner_inbox(root, epics, local_acks, epic_mod=epic_mod),
+        "owner_inbox": _collect_owner_inbox(
+            root,
+            epics,
+            local_acks,
+            viewer=viewer,
+            exclude_private=eff_excl,
+            epic_mod=epic_mod,
+        ),
         "direct_mentions": _collect_direct_mentions(
             root,
             local_acks,
             exclude_private=eff_excl,
             terminal_epic_ids=terminal_epic_ids,
         ),
-        "decisions": _collect_open_decisions(root, epics, local_acks),
+        "decisions": _collect_open_decisions(
+            root,
+            epics,
+            local_acks,
+            viewer=viewer,
+            exclude_private=eff_excl,
+        ),
         "action_approvals": _collect_action_approvals(root, local_acks, viewer=viewer, exclude_private=eff_excl),
-        "awaiting_owner": _collect_awaiting_owner_cards(root, epics, local_acks),
+        "awaiting_owner": _collect_awaiting_owner_cards(
+            root,
+            epics,
+            local_acks,
+            viewer=viewer,
+            exclude_private=eff_excl,
+        ),
     }
     counts = {k: len(cats[k]) for k in ATTENTION_CATEGORIES}
     total = sum(counts.values())
@@ -596,6 +714,8 @@ def resolve_owner_attention_item(
     action: str = "ack",
     note: str = "",
     actor: str = "owner",
+    viewer: Any = None,
+    exclude_private: bool = False,
     epic_mod: Any | None = None,
 ) -> dict[str, Any]:
     """Resolve or acknowledge one attention item across chat, CLI, and Dashboard."""
@@ -603,13 +723,16 @@ def resolve_owner_attention_item(
     if not clean_id:
         return {"ok": False, "error": "empty_item_id", "message": "item_id is required"}
     root = cns_board.resolve_primary_repo_root(repo_root)
+    eff_excl = bool(exclude_private) or (viewer is not None and not viewer.can_see("local_private"))
     cat = str(category or "").strip().lower()
     if not cat:
-        snap = collect_owner_attention(root, epic_mod=epic_mod)
+        snap = collect_owner_attention(root, viewer=viewer, exclude_private=eff_excl, epic_mod=epic_mod)
         hit = next((i for i in snap["items"] if i["id"] == clean_id), None)
         cat = hit["category"] if hit else ""
     if not cat:
         return {"ok": False, "error": "item_not_found", "item_id": clean_id}
+    if cat == "action_approvals" and eff_excl:
+        return {"ok": False, "error": "forbidden_private_item", "item_id": clean_id, "category": cat}
 
     if cat == "direct_mentions":
         try:
@@ -622,12 +745,12 @@ def resolve_owner_attention_item(
     if cat == "owner_inbox":
         em = _load_epic_mod(epic_mod)
         if em is not None and callable(getattr(em, "ack_owner_inbox", None)):
-            for _, ep_dir, _ in _iter_repo_epic_dirs(root, include_private=True, epic_mod=em):
+            for _, ep_dir, _ in _iter_repo_epic_dirs(root, include_private=not eff_excl, epic_mod=em):
                 try:
                     ep_obj = em.load_epic(ep_dir)
                     entries = em.load_owner_inbox(ep_obj) or []
                     if any(str(e.get("id") or "").strip() == clean_id for e in entries):
-                        em.ack_owner_inbox(ep_obj, clean_id, note=note or "Acknowledged via Owner Attention Hub", acked_by=actor)
+                        em.ack_owner_inbox(ep_obj, clean_id, note=note or "Acknowledged via Owner Attention Hub", by=actor)
                         return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked", "source": "owner_inbox"}
                 except Exception:  # noqa: BLE001
                     continue
@@ -636,12 +759,20 @@ def resolve_owner_attention_item(
 
     if cat == "action_approvals":
         ap = _load_action_policy()
-        if ap is not None and action in ("approve", "deny") and callable(getattr(ap, "resolve_approval", None)):
+        if ap is not None and action == "approve" and callable(getattr(ap, "approve_action", None)):
             try:
-                res = ap.resolve_approval(root, clean_id, decision=action, actor=actor, note=note)
-                return {"ok": True, "item_id": clean_id, "category": cat, "action": action, "result": res}
+                res = ap.approve_action(root, clean_id, approver=actor, note=note)
+                return {"ok": True, "item_id": clean_id, "category": cat, "action": "approve", "result": res}
             except Exception as exc:  # noqa: BLE001
                 return {"ok": False, "error": "approval_resolve_failed", "item_id": clean_id, "message": str(exc)}
+        if ap is not None and action == "deny" and callable(getattr(ap, "deny_action", None)):
+            try:
+                res = ap.deny_action(root, clean_id, actor=actor, reason=note)
+                return {"ok": True, "item_id": clean_id, "category": cat, "action": "deny", "result": res}
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": "approval_resolve_failed", "item_id": clean_id, "message": str(exc)}
+        if action in ("approve", "deny"):
+            return {"ok": False, "error": "approval_policy_unavailable", "item_id": clean_id}
         _save_local_ack(root, clean_id, actor=actor, note=note or f"attention:{action}")
         return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "source": "local_ack"}
 

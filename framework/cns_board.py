@@ -5504,6 +5504,8 @@ def post_message(
         try:
             import cns_hooks as _cns_hooks_bd  # noqa: PLC0415
 
+            _ev_scope = _event_effective_scope(entry)
+            _ev_is_private = _ev_scope != "public" or bool(entry.get("private"))
             _cns_hooks_bd.dispatch_repo_hook(
                 root,
                 "on_board_handoff",
@@ -5513,7 +5515,8 @@ def post_message(
                     "to": str(entry.get("to") or ""),
                     "epic": str(entry.get("epic") or ""),
                     "priority": str(entry.get("priority") or "normal"),
-                    "visibility": "private" if bool(entry.get("private")) else "public",
+                    "visibility": _ev_scope if _ev_is_private else "public",
+                    "is_private": _ev_is_private,
                 },
             )
         except Exception:  # noqa: BLE001
@@ -14952,7 +14955,7 @@ def create_invite(
         if cns_trust is not None
         else "https://github.com/swarmcns/swarmcns"
     )
-    cli_command = f"eos team join {invite_uri}"
+    cli_command = f"cns team join {invite_uri}"
     if cns_trust is not None:
         security_notice = cns_trust.build_invite_security_notice(
             repo_url=origin_url,

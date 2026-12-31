@@ -987,6 +987,33 @@ def sweep_completed_auto_sentinels(
         specs_root = root / "specs"
         if specs_root.is_dir() and not specs_root.is_symlink():
             roots_scan.append(specs_root)
+        if include_private:
+            for priv_rel in ("internal/private", ".cns-local", ".eos-local"):
+                priv_base = root / priv_rel
+                if priv_base.is_dir() and not priv_base.is_symlink():
+                    roots_scan.append(priv_base)
+            try:
+                import cns_privacy as _sp_def  # type: ignore[import-not-found]
+            except ImportError:
+                try:
+                    from . import cns_privacy as _sp_def  # type: ignore[no-redef]
+                except ImportError:
+                    _sp_def = None  # type: ignore[assignment]
+            if _sp_def is not None:
+                try:
+                    for st_cfg in _sp_def._load_all_configured_streams(root):
+                        for key in ("root", "path", "epic_dir"):
+                            raw_p = str(st_cfg.get(key) or "").strip()
+                            if raw_p:
+                                cand = (root / raw_p).resolve()
+                                try:
+                                    cand.relative_to(root.resolve())
+                                    if cand.is_dir() and not cand.is_symlink():
+                                        roots_scan.append(cand)
+                                except ValueError:
+                                    pass
+                except Exception:  # noqa: BLE001
+                    pass
         for child in root.iterdir():
             if child.name.startswith("EPIC_") and child.is_dir() and not child.is_symlink():
                 roots_scan.append(child)

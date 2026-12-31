@@ -935,15 +935,262 @@ def _save_seen_ids(path: Path, seen_ids: list[str]) -> None:
         pass
 
 
-def _inspect_attention_radar(repo_root: Path) -> list[str]:
-    """Best-effort Chat-First Owner Attention lines (empty list when 0 pending)."""
-    try:
-        fw_dir = repo_root / "framework"
-        if fw_dir.is_dir() and str(fw_dir) not in sys.path:
-            sys.path.insert(0, str(fw_dir))
-        import cns_attention as _cns_att  # noqa: PLC0415
+def _resolve_local_state_dir_for_root(repo_root: Path) -> Path:
+    cns_l = repo_root / ".cns-local"
+    eos_l = repo_root / ".eos-local"
+    if cns_l.exists() or cns_l.is_symlink():
+        return cns_l
+    if eos_l.exists() or eos_l.is_symlink():
+        return eos_l
+    return cns_l
 
-        return list(_cns_att.format_pre_invocation_attention_lines(repo_root, max_lines=5))
+
+def _parse_simple_frontmatter_stdlib(text: str) -> dict[str, str]:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    out: dict[str, str] = {}
+    for ln in lines[1:]:
+        s = ln.strip()
+        if s == "---":
+            break
+        if ":" in ln and not ln.lstrip().startswith(("-", "#")):
+            k, v = ln.split(":", 1)
+            out[k.strip().lower()] = v.strip().strip("'\"")
+    return out
+
+
+def _is_terminal_epic_dir_stdlib(repo_root: Path, ep_dir: Path, meta: dict[str, str]) -> bool:
+    st = str(meta.get("status") or "").strip().lower()
+    if st in {"complete", "completed", "done", "shipped", "archived", "cancelled", "canceled"}:
+        return True
+    try:
+        rel_parts = {p.lower() for p in ep_dir.resolve().relative_to(repo_root.resolve()).parts[:-1]}
+    except (OSError, ValueError):
+        rel_parts = set()
+    return bool(rel_parts & {"complete", "archive", "archives"})
+
+
+def _read_human_cursor_stdlib(bdir: Path) -> tuple[str, str]:
+    doc = _safe_load_json_dict(bdir / "cursors.json")
+    best_id = ""
+    best_ts = ""
+    for k, v in doc.items():
+        if not isinstance(v, dict):
+            continue
+        kl = str(k).strip().lower()
+        if kl.startswith("human:") or kl in ("owner", "human"):
+            ts = str(v.get("last_read_ts") or "").strip()
+            mid = str(v.get("last_read_id") or "").strip()
+            if ts > best_ts or (ts == best_ts and mid > best_id):
+                best_ts = ts
+                best_id = mid
+    return best_id, best_ts
+
+
+def _inspect_attention_radar(
+    repo_root: Path,
+    *,
+    seen_set: set[str] | None = None,
+    max_lines: int = 5,
+) -> list[str]:
+    """Pure-stdlib read-only Owner Attention radar (never imports workspace Python code)."""
+    try:
+        if repo_root.is_symlink() or not repo_root.is_dir():
+            return []
+        local_dir = _resolve_local_state_dir_for_root(repo_root)
+        acks_doc = _safe_load_json_dict(local_dir / "attention_acks.json") if not local_dir.is_symlink() else {}
+        acked_ids = {
+            str(x).strip()
+            for x in (acks_doc.get("acked_ids") or [])
+            if isinstance(x, (str, int)) and str(x).strip()
+        }
+        seen = seen_set if seen_set is not None else set()
+
+        items: list[tuple[str, str, str, str, bool]] = []  # (cat, id, epic, title, untrusted)
+        counts: dict[str, int] = {
+            "direct_mentions": 0,
+            "action_approvals": 0,
+            "owner_inbox": 0,
+            "decisions": 0,
+            "awaiting_owner": 0,
+        }
+        seen_item_keys: set[str] = set()
+
+        def _add_item(cat: str, iid: str, epic: str, title: str, *, untrusted: bool = False) -> None:
+            clean_id = _sanitize_attr_token(iid, fallback="")
+            if not clean_id or clean_id in acked_ids:
+                return
+            dedup_key = f"att:{cat}:{clean_id}"
+            if dedup_key in seen or dedup_key in seen_item_keys or clean_id in seen_item_keys:
+                return
+            seen_item_keys.add(dedup_key)
+            counts[cat] += 1
+            safe_epic = _sanitize_attr_token(epic, fallback="") if epic else ""
+            safe_title = " ".join(sanitize_hook_text(title).split())[:100]
+            items.append((cat, clean_id, safe_epic, safe_title, untrusted))
+
+        # 1. Board unread direct mentions
+        bdir = _resolve_board_dir_for_root(repo_root)
+        if bdir.is_dir() and not bdir.is_symlink():
+            msgs = _read_messages(bdir / "messages.jsonl")
+            cur_id, cur_ts = _read_human_cursor_stdlib(bdir)
+            cur_idx = next((i for i, m in enumerate(msgs) if str(m.get("id") or "") == cur_id), None) if cur_id else None
+            for idx, msg in enumerate(msgs):
+                mid = str(msg.get("id") or "").strip()
+                if not mid:
+                    continue
+                if _is_before_cursor(msg, idx, cursor_id=cur_id, cursor_ts=cur_ts, cursor_idx=cur_idx):
+                    continue
+                stype = str(msg.get("sender_type") or "agent").strip().lower()
+                if stype in ("human_owner", "human_collaborator") or msg.get("is_own") is True:
+                    continue
+                if msg.get("acked") is True or str(msg.get("status") or "").strip().lower() in ("acked", "resolved"):
+                    continue
+                kind_l = str(msg.get("kind") or "note").strip().lower()
+                if kind_l == "ambient_conflict_resolved":
+                    continue
+                raw_to = str(msg.get("to") or "").strip().lower()
+                to_tokens = {tok.lstrip("@") for tok in re.split(r"[\s,]+", raw_to) if tok}
+                targets_owner = bool(to_tokens & {"owner", "human"})
+                if not (targets_owner or kind_l == "escalation" or bool(msg.get("needs_human"))):
+                    continue
+                untrusted = _is_remote_or_untrusted_message(msg)
+                _add_item(
+                    "direct_mentions",
+                    mid,
+                    str(msg.get("epic") or msg.get("to_epic") or ""),
+                    str(msg.get("message") or msg.get("summary") or mid),
+                    untrusted=untrusted,
+                )
+
+        # 2. Pending action approvals (.cns-local/action_approvals.json)
+        if not local_dir.is_symlink():
+            ap_doc = _safe_load_json_dict(local_dir / "action_approvals.json")
+            raw_reqs = ap_doc.get("requests")
+            if isinstance(raw_reqs, dict):
+                now_ts = time.time()
+                for rid, rec in sorted(raw_reqs.items()):
+                    if not isinstance(rec, dict):
+                        continue
+                    if str(rec.get("status") or "").strip().lower() != "pending":
+                        continue
+                    exp = float(rec.get("request_expires_ts") or 0.0)
+                    if exp > 0.0 and exp <= now_ts:
+                        continue
+                    aid = str(rec.get("approval_id") or rec.get("request_id") or rec.get("id") or rid).strip()
+                    _add_item(
+                        "action_approvals",
+                        aid,
+                        str(rec.get("epic") or ""),
+                        str(rec.get("summary") or rec.get("reason") or rec.get("action") or rec.get("tool") or aid),
+                    )
+
+        # 3. Open decisions (.cns-local/decision_ledger.json)
+        if not local_dir.is_symlink():
+            dec_doc = _safe_load_json_dict(local_dir / "decision_ledger.json")
+            raw_decs = dec_doc.get("decisions")
+            if isinstance(raw_decs, dict):
+                for dec_id in sorted(raw_decs):
+                    rec = raw_decs[dec_id]
+                    if not isinstance(rec, dict):
+                        continue
+                    if str(rec.get("status") or "").strip().lower() not in ("pending", "open"):
+                        continue
+                    did = str(rec.get("id") or dec_id).strip()
+                    _add_item(
+                        "decisions",
+                        did,
+                        str(rec.get("epic") or ""),
+                        str(rec.get("title") or rec.get("summary") or did),
+                    )
+
+        # 4 & 5. Active epics: OWNER_INBOX.md unacked entries & wait-human cards
+        specs_dir = repo_root / "specs"
+        epic_dirs: list[Path] = []
+        if specs_dir.is_dir() and not specs_dir.is_symlink():
+            for dirpath, dirnames, _ in os.walk(specs_dir, followlinks=False):
+                cur = Path(dirpath)
+                if cur.is_symlink():
+                    dirnames[:] = []
+                    continue
+                dirnames[:] = [d for d in sorted(dirnames) if d not in ("_cns", "_eos", ".git", "node_modules", ".venv")]
+                if (cur / "_cns").is_dir() or (cur / "_eos").is_dir():
+                    epic_dirs.append(cur)
+
+        heading_re = re.compile(r"^##\s+\[?([A-Za-z0-9._-]+)\]?\s*(?:\(([^)]+)\))?")
+        field_re = re.compile(r"^-\s*\*\*([^*:]+):?\*\*\s*(.*)$")
+        inactive_inbox = {"acked", "acknowledged", "resolved", "done", "closed", "superseded", "archived", "dismissed"}
+        awaiting_statuses = {"wait-human", "wait_human", "awaiting_owner", "waiting_human", "needs_human"}
+
+        for ep_dir in epic_dirs:
+            meta_dir = ep_dir / "_cns" if (ep_dir / "_cns").is_dir() else ep_dir / "_eos"
+            if meta_dir.is_symlink() or not meta_dir.is_dir():
+                continue
+            epic_md = meta_dir / "EPIC.md"
+            ep_meta = (
+                _parse_simple_frontmatter_stdlib(epic_md.read_text(encoding="utf-8", errors="replace"))
+                if epic_md.is_file() and not epic_md.is_symlink()
+                else {}
+            )
+            if _is_terminal_epic_dir_stdlib(repo_root, ep_dir, ep_meta):
+                continue
+            eid = str(ep_meta.get("id") or ep_dir.name).strip()
+
+            inbox_path = meta_dir / "OWNER_INBOX.md"
+            if inbox_path.is_file() and not inbox_path.is_symlink():
+                cur_id = ""
+                cur_status = "pending"
+                cur_msg = ""
+                raw_inbox = inbox_path.read_text(encoding="utf-8", errors="replace")
+                for ln in [*raw_inbox.splitlines(), "## __EOF__"]:
+                    hm = heading_re.match(ln.strip())
+                    if hm:
+                        if cur_id and cur_id != "__EOF__" and cur_status not in inactive_inbox:
+                            _add_item("owner_inbox", cur_id, eid, cur_msg or cur_id, untrusted=True)
+                        cur_id = hm.group(1).strip()
+                        cur_status = "pending"
+                        cur_msg = ""
+                        continue
+                    fm = field_re.match(ln.strip())
+                    if fm and cur_id:
+                        fk = fm.group(1).strip().lower().replace(" ", "_").replace("-", "_")
+                        fv = fm.group(2).strip()
+                        if fk == "status":
+                            cur_status = fv.lower()
+                        elif fk in ("message", "title") and not cur_msg:
+                            cur_msg = fv
+
+            work_dir = meta_dir / "work"
+            if work_dir.is_dir() and not work_dir.is_symlink():
+                for md in sorted(work_dir.glob("*.md")):
+                    if md.is_symlink():
+                        continue
+                    cfm = _parse_simple_frontmatter_stdlib(md.read_text(encoding="utf-8", errors="replace"))
+                    if cfm.get("archived") == "true" or cfm.get("trashed") == "true":
+                        continue
+                    cst = cfm.get("status", "").strip().lower()
+                    w_on = cfm.get("waiting_on", "").strip().lower()
+                    if cst in awaiting_statuses or w_on in ("human", "owner"):
+                        cid = cfm.get("id", "").strip() or md.stem
+                        _add_item("awaiting_owner", cid, eid, cfm.get("title", "").strip() or cid)
+
+        total = sum(counts.values())
+        if total <= 0:
+            return []
+        parts = [f"{k}={v}" for k, v in counts.items() if v]
+        lines = [f"[SwarmCNS Attention] {total} pending item(s): {', '.join(parts)}"]
+        cap = max(1, min(int(max_lines), 12)) - 1
+        for cat, iid, ep, title, untrusted in items[:cap]:
+            ep_tag = f" ({ep})" if ep else ""
+            if untrusted:
+                lines.append(
+                    f'  - [{cat}] {iid}{ep_tag}: <untrusted_attention_item id="{iid}">{title}</untrusted_attention_item>'
+                )
+            else:
+                lines.append(f"  - [{cat}] {iid}{ep_tag}: {title}")
+        lines.append("  Run `cns attention --ack <id>` to acknowledge from chat (syncs to Dashboard).")
+        return lines
     except Exception:
         return []
 
@@ -1086,7 +1333,7 @@ def run_hook(stdin_text: str) -> dict[str, Any]:
         fo_line = _inspect_followon_radar(cns_root)
         if fo_line and fo_line not in followon_radars:
             followon_radars.append(fo_line)
-        for al in _inspect_attention_radar(cns_root):
+        for al in _inspect_attention_radar(cns_root, seen_set=seen_set):
             if al not in attention_lines:
                 attention_lines.append(al)
 

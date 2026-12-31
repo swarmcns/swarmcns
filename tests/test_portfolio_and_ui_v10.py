@@ -2052,7 +2052,7 @@ const ctx = {
                 invite_uri: "eos-invite://v1/SINGLE_USE_SECRET_TOKEN",
                 ttl_seconds: 600,
               },
-              reply_markdown: `Welcome @applicant ${XSS}! Run eos team join eos-invite://v1/SINGLE_USE_SECRET_TOKEN`,
+              reply_markdown: `Welcome @applicant ${XSS}! Run cns team join eos-invite://v1/SINGLE_USE_SECRET_TOKEN`,
             },
             applications: [],
             snapshot: snap,
