@@ -1237,6 +1237,14 @@ def run_shipped_gc(
                 epic_mod=em,
             )
             flushed_owner_inbox = list(inb_res.get("flushed") or [])
+            if callable(getattr(_cns_att, "flush_shipped_followon_decisions", None)):
+                _cns_att.flush_shipped_followon_decisions(
+                    root,
+                    dry_run=False,
+                    completed_epic_ids=completed_ids_all,
+                    include_private=include_private,
+                    epic_mod=em,
+                )
         except Exception:  # noqa: BLE001
             flushed_owner_inbox = []
 

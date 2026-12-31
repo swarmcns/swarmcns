@@ -527,7 +527,26 @@ app.state.progressMapEpic = null;
 app.state.progressMapAutoFollow = true;
 app.state.tab = "overview";
 renderFn(host, smallSnap, {});
-assert.strictEqual(app.state.progressMapEpic, "all");
+assert.strictEqual(app.state.progressMapEpic, "EPIC_010_OLD", "Even <=80-card repos must auto-focus the open/active epic instead of dumping All Epics");
+
+// 2b. Small repo (23 cards) with higher-numbered 100%-complete epics + lower-numbered open epic defaults to the open epic
+const atcEpics = [
+  { id: "EPIC_004_PRD", epic_num: 4, title: "Prod", status: "complete", updated_at: "2026-12-31T08:00:00Z" },
+  { id: "EPIC_003_HYG", epic_num: 3, title: "Hyg", status: "complete", updated_at: "2026-12-31T07:00:00Z" },
+  { id: "EPIC_002_OPS", epic_num: 2, title: "Ops", status: "active", updated_at: "2026-12-31T09:00:00Z" },
+];
+const atcItems = [
+  { uid: "EPIC_004_PRD/S1-01", id: "S1-01", epic_id: "EPIC_004_PRD", item_kind: "card", stage: "S1", title: "Done 1", status: "done", effective_status: "done", updated_at: "2026-12-31T08:00:00Z" },
+  { uid: "EPIC_003_HYG/S1-01", id: "S1-01", epic_id: "EPIC_003_HYG", item_kind: "card", stage: "S1", title: "Done 2", status: "done", effective_status: "done", updated_at: "2026-12-31T07:00:00Z" },
+  { uid: "EPIC_002_OPS/S2-04", id: "S2-04", epic_id: "EPIC_002_OPS", item_kind: "card", stage: "S2", title: "Ready", status: "todo", effective_status: "ready", updated_at: "2026-12-31T09:00:00Z" },
+];
+assert.strictEqual(
+  app.pickDefaultProgressMapEpic(atcItems, atcEpics, { snapshot: { epics: atcEpics, items: atcItems, board: { presence: [] } } }),
+  "EPIC_002_OPS",
+  "Small repo must focus open EPIC_002_OPS instead of All Epics or completed EPIC_004_PRD"
+);
+app.state.progressMapEpic = "EPIC_010_OLD";
+app.state.progressMapAutoFollow = true;
 
 const bigItems = [
   ...smallItems,

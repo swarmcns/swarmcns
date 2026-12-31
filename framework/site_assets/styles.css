@@ -14470,6 +14470,42 @@ dialog.ext-admin-dialog::backdrop {
   margin-inline-start: 8px;
 }
 
+.pm-window-select {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.pm-idle-window-badge {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.attention-reply-row {
+  display: flex;
+  gap: 6px;
+  margin-block: 6px;
+  align-items: center;
+}
+
+.attention-reply-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
 [dir="rtl"] .settings-search-hit {
   text-align: right;
 }

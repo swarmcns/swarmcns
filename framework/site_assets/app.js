@@ -393,7 +393,7 @@
     selectedEpicId: null,
     epicsAutoFollow: true,
     selectedSpecKey: "master",
-    epicSort: "newest", // "newest" | "oldest" | "num_desc" | "num_asc" | "active"
+    epicSort: "active", // "active" | "newest" | "oldest" | "num_desc" | "num_asc"
     epicQuery: "",
     epicStatusFilter: "all", // "all" | "open" | "attention" | "complete" | "deferred"
     epicLimit: 25,
@@ -864,7 +864,15 @@
     epicQueueRevs: {},
     progressMapMode: "subway", // "subway" | "grid" | "gantt"
     progressMapColor: "status", // "status" | "actor"
-    progressMapEpic: null, // null = auto (>80 cards -> open epics / live epic, else "all")
+    progressMapEpic: null, // null = auto (live now / recent window epics -> single open epic -> most recent)
+    progressMapRecentWindowMin: (() => {
+      try {
+        const raw = Number(localStorage.getItem("cns_pm_recent_window_min"));
+        return [5, 30, 60, 180, 1440].includes(raw) ? raw : 30;
+      } catch (e) {
+        return 30;
+      }
+    })(),
     progressMapAutoFollow: true,
     progressMapAutoFollowMode: "default", // "default" | "latest"
     progressMapPrevScope: null, // prior multi-epic scope when zoomed into a single epic
@@ -2188,6 +2196,10 @@
     if (!_HAS_DOCUMENT) return;
     const banner = document.getElementById("whatsNewBanner");
     if (!banner) return;
+    if (state && state.tab && state.tab !== "overview") {
+      banner.hidden = true;
+      return;
+    }
     const { eligible, effectiveWn, effVer } = _resolveWhatsNewCandidate(opts);
     if (!eligible) {
       banner.hidden = true;
@@ -9329,6 +9341,7 @@
       panel.classList.toggle("active", panel.id === `panel-${rawTab}`);
     });
     syncModulesMenu();
+    if (typeof renderWhatsNewBanner === "function") renderWhatsNewBanner();
     const targetHash = rawTab === "module" && state.activeModule ? `#module:${state.activeModule}` : `#${rawTab}`;
     if (updateHash !== false && window.location.hash !== targetHash) {
       history.replaceState(null, "", targetHash);
@@ -11034,6 +11047,44 @@
     return activeIds;
   }
 
+  const PROGRESS_MAP_RECENT_WINDOWS_MIN = [5, 30, 60, 180, 1440];
+
+  function _formatRecentWindowLabel(windowMin) {
+    const m = Number(windowMin) || 30;
+    if (m === 5) return t("progress_map.window_5m");
+    if (m === 60) return t("progress_map.window_1h");
+    if (m === 180) return t("progress_map.window_3h");
+    if (m === 1440) return t("progress_map.window_24h");
+    return t("progress_map.window_30m");
+  }
+
+  function getRecentActivityEpicIds(nodes, epics, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const nowMs = Number.isFinite(Number(o.nowMs)) ? Number(o.nowMs) : Date.now();
+    const rawMin = Number(o.windowMin != null ? o.windowMin : (state && state.progressMapRecentWindowMin) || 30);
+    const windowMin = PROGRESS_MAP_RECENT_WINDOWS_MIN.includes(rawMin) ? rawMin : 30;
+    const windowMs = windowMin * 60 * 1000;
+    const nodeEpicIds = new Set((Array.isArray(nodes) ? nodes : []).map((n) => n && n.epic_id).filter(Boolean));
+    const pool = _buildEpicStatsEntries(nodes, epics, {
+      requireCards: true,
+      snapshot: o.snapshot,
+      worktreesData: o.worktreesData,
+      nowMs,
+    }).filter((st) => st && (!nodeEpicIds.size || nodeEpicIds.has(st.epic_id)));
+    const liveIds = [];
+    const recentOpenIds = [];
+    const recentAnyIds = [];
+    pool.forEach((st) => {
+      if (!st || !st.epic_id || st.isDeferred) return;
+      const isLive = Boolean(st.isLiveSwarm || st.liveAgents > 0 || st.active > 0);
+      const isWithinWindow = st.updatedMs > 0 && nowMs - st.updatedMs >= -5 * 60 * 1000 && nowMs - st.updatedMs <= windowMs;
+      if (isLive) liveIds.push(st.epic_id);
+      if (isLive || (st.open > 0 && isWithinWindow)) recentOpenIds.push(st.epic_id);
+      if (isLive || isWithinWindow) recentAnyIds.push(st.epic_id);
+    });
+    return { windowMin, liveIds, recentOpenIds, recentAnyIds };
+  }
+
   function pickDefaultProgressMapEpic(nodes, epics, opts) {
     if (!Array.isArray(nodes) || !nodes.length) return "all";
     const options = opts && typeof opts === "object" ? opts : {};
@@ -11049,22 +11100,38 @@
       ? engNodes
       : nodes.filter((n) => n && !isNonEpicTriageStream(n.epic_id, nodesByEpic.get(n.epic_id), epicMeta.get(n.epic_id)) && !isStandingLedgerEpic(n.epic_id, nodesByEpic.get(n.epic_id), epicMeta.get(n.epic_id)));
     const poolNodes = realNodes.length ? realNodes : nodes;
-    if (poolNodes.length <= 80) return "all";
+    const recent = getRecentActivityEpicIds(poolNodes, epics, {
+      windowMin: options.windowMin,
+      snapshot: options.snapshot,
+      worktreesData: options.worktreesData,
+      nowMs: options.nowMs,
+    });
+    if (recent.liveIds.length >= 2) return "__recent__";
+    if (recent.liveIds.length === 1) return recent.liveIds[0];
+    if (recent.recentOpenIds.length >= 2) return "__recent__";
+    if (recent.recentOpenIds.length === 1) return recent.recentOpenIds[0];
+    const activeIds = getActiveEpicIdSet(poolNodes, epics);
+    if (activeIds.size === 1) {
+      return Array.from(activeIds)[0];
+    }
+    if (activeIds.size >= 2) {
+      const openNodes = poolNodes.filter((n) => activeIds.has(n && n.epic_id));
+      const bestOpen = pickPresentEpic(openNodes, epics, {
+        requireCards: true,
+        snapshot: options.snapshot,
+        worktreesData: options.worktreesData,
+        nowMs: options.nowMs,
+      });
+      if (bestOpen && bestOpen.epicId && bestOpen.epicId !== "all") return bestOpen.epicId;
+      return "__active__";
+    }
     const present = pickPresentEpic(poolNodes, epics, {
       requireCards: true,
       snapshot: options.snapshot,
       worktreesData: options.worktreesData,
       nowMs: options.nowMs,
     });
-    if (present && present.mode === "active" && present.epicId && present.epicId !== "all") {
-      return present.epicId;
-    }
-    const activeIds = getActiveEpicIdSet(poolNodes, epics);
-    if (activeIds.size >= 2) {
-      const activeNodeCount = poolNodes.filter((n) => activeIds.has(n && n.epic_id)).length;
-      if (activeNodeCount > 0 && activeNodeCount <= 80) return "__active__";
-    }
-    return present.epicId;
+    return (present && present.epicId) || "all";
   }
 
   function progressMapNodeColor(node, colorMode) {
@@ -11109,6 +11176,11 @@
       const hasLiveAgent = epNodes.some((n) => isCardActivelyExecutingByAgent(n, { snapshot: _snap, worktreesData: _wt, nowMs: ctx.nowMs }));
       const isLiveSwarm = swarmCtx.liveSwarmEpics.has(ep) || hasLiveAgent;
       const hasActive = epNodes.some((n) => progressMapStatusBucket(n) === "active");
+      const metaStatus = String((meta && (meta.health || meta.status)) || "").toLowerCase();
+      const hasOpen = metaStatus !== "complete" && metaStatus !== "superseded" && metaStatus !== "deferred" && epNodes.some((n) => {
+        const b = progressMapStatusBucket(n);
+        return b !== "done";
+      });
       const isLedger = isStandingLedgerEpic(ep, epNodes, meta);
       let updatedMs = 0;
       const takeMs = (ts) => {
@@ -11129,7 +11201,7 @@
         takeMs(n.started_at);
         takeMs(n.created_at);
       });
-      return { ep, epicNum, isLiveSwarm, hasLiveAgent, hasActive, isLedger, updatedMs };
+      return { ep, epicNum, isLiveSwarm, hasLiveAgent, hasActive, hasOpen, isLedger, updatedMs };
     });
     rows.sort((a, b) => {
       // Standing ledger epics always grouped cleanly at the bottom
@@ -11143,7 +11215,7 @@
         if (b.epicNum !== a.epicNum) return b.epicNum - a.epicNum;
         return NATURAL_COLLATOR.compare(b.ep, a.ep);
       }
-      // Non-ledger (and ledger) epics sorted by epic_num descending, tie-break updated_at desc
+      // Remaining non-ledger epics sorted by epic_num descending, tie-break updated_at desc
       if (b.epicNum !== a.epicNum) return b.epicNum - a.epicNum;
       if (a.updatedMs !== b.updatedMs) return b.updatedMs - a.updatedMs;
       return NATURAL_COLLATOR.compare(b.ep, a.ep);
@@ -12668,14 +12740,39 @@
     const activeEpicIds = getActiveEpicIdSet(allNodes, epics);
     const activeEpicNodes = allNodes.filter((n) => activeEpicIds.has(n.epic_id));
     const hasActiveGroupOption = activeEpicIds.size >= 1 && activeEpicNodes.length > 0;
+    const recentWindowMin = PROGRESS_MAP_RECENT_WINDOWS_MIN.includes(Number(state.progressMapRecentWindowMin))
+      ? Number(state.progressMapRecentWindowMin)
+      : 30;
+    const recentWindowLabel = _formatRecentWindowLabel(recentWindowMin);
+    const recentInfo = getRecentActivityEpicIds(allScopeNodes, epics, {
+      windowMin: recentWindowMin,
+      snapshot: s,
+      worktreesData: state.worktreesData,
+    });
+    const recentIdsList = recentInfo.liveIds.length >= 2
+      ? recentInfo.liveIds
+      : recentInfo.recentOpenIds.length
+      ? recentInfo.recentOpenIds
+      : recentInfo.recentAnyIds;
+    const recentEpicIdSet = new Set(recentIdsList);
+    const recentEpicNodes = allNodes.filter((n) => recentEpicIdSet.has(n.epic_id));
+    const hasRecentGroupOption = recentEpicIdSet.size >= 2 && recentEpicNodes.length > 0;
     const presentInfo = pickPresentEpic(allNodes, epics, { requireCards: true, snapshot: s, worktreesData: state.worktreesData });
     const latestEpicId = presentInfo.epicId;
+    const recentTargetScope = hasRecentGroupOption
+      ? "__recent__"
+      : (recentIdsList.length === 1 ? recentIdsList[0] : latestEpicId);
     const highestEpicId = pickLatestActiveEpicId(allNodes, epics, { requireCards: true, snapshot: s, worktreesData: state.worktreesData });
-    const isValidScope = (sc) => sc === "all" || (sc === "__active__" && hasActiveGroupOption) || epicIdsInMap.includes(sc);
+    const isValidScope = (sc) =>
+      sc === "all" ||
+      (sc === "__active__" && hasActiveGroupOption) ||
+      (sc === "__recent__" && hasRecentGroupOption) ||
+      epicIdsInMap.includes(sc);
 
     let selectedEpic = state.progressMapEpic;
     let autoScoped = false;
     const autoDefaultEpic = pickDefaultProgressMapEpic(allNodes, epics, {
+      windowMin: recentWindowMin,
       snapshot: s,
       worktreesData: state.worktreesData,
     });
@@ -12687,8 +12784,8 @@
       autoScoped = allScopeNodes.length > 80 && selectedEpic !== "all";
     } else if (state.progressMapAutoFollow) {
       const followed =
-        state.progressMapAutoFollowMode === "latest" && latestEpicId && isValidScope(latestEpicId)
-          ? latestEpicId
+        state.progressMapAutoFollowMode === "latest" && recentTargetScope && isValidScope(recentTargetScope)
+          ? recentTargetScope
           : autoDefaultEpic;
       if (followed && isValidScope(followed) && followed !== selectedEpic) {
         selectedEpic = followed;
@@ -12701,6 +12798,8 @@
       ? allScopeNodes
       : selectedEpic === "__active__"
       ? activeEpicNodes
+      : selectedEpic === "__recent__"
+      ? recentEpicNodes
       : allNodes.filter((n) => n.epic_id === selectedEpic);
     const filteredUidSet = new Set(filteredNodes.map((n) => n.uid));
     const filteredEdges = allEdges.filter((e) => filteredUidSet.has(e.from) && filteredUidSet.has(e.to));
@@ -12721,6 +12820,9 @@
 
     const doneCount = filteredNodes.filter((n) => progressMapStatusBucket(n) === "done").length;
     const epicOptionsHtml = [
+      ...(hasRecentGroupOption
+        ? [`<option value="__recent__" ${selectedEpic === "__recent__" ? "selected" : ""}>${esc(t("progress_map.recent_scope_option", { window: recentWindowLabel, epics: recentEpicIdSet.size, count: recentEpicNodes.length }))}</option>`]
+        : []),
       `<option value="all" ${selectedEpic === "all" ? "selected" : ""}>${esc(t("progress_map.all_epics_option", { count: allScopeNodes.length }))}</option>`,
       ...(hasActiveGroupOption
         ? [`<option value="__active__" ${selectedEpic === "__active__" ? "selected" : ""}>${esc(t("progress_map.active_epics_option", { count: activeEpicNodes.length }))}</option>`]
@@ -12734,15 +12836,24 @@
 
     const pmTooltip = formatPresentEpicTooltip(presentInfo, epics) || t("progress_map.recent_activity_title", { epic: latestEpicId });
     const showPmHighest = Boolean(highestEpicId && highestEpicId !== "all" && highestEpicId !== latestEpicId);
-    const pmQuickBtnHtml = latestEpicId && latestEpicId !== "all"
-      ? (presentInfo.mode === "active"
-          ? `<button type="button" class="btn btn-sm is-active-epic" id="pmQuickLatest" aria-pressed="${selectedEpic === latestEpicId}" title="${esc(pmTooltip)}"><span class="pulse-dot active-epic-dot" aria-hidden="true"></span> ${esc(t("progress_map.recent_activity"))}</button>`
-          : `<button type="button" class="btn btn-sm" id="pmQuickLatest" aria-pressed="${selectedEpic === latestEpicId}" title="${esc(pmTooltip)}">${esc(t("progress_map.recent_activity"))}</button>`)
+    const recentIsPressed = selectedEpic === recentTargetScope;
+    const pmQuickBtnHtml = recentTargetScope && recentTargetScope !== "all"
+      ? (presentInfo.mode === "active" || recentInfo.liveIds.length > 0
+          ? `<button type="button" class="btn btn-sm is-active-epic" id="pmQuickLatest" aria-pressed="${recentIsPressed}" title="${esc(pmTooltip)}"><span class="pulse-dot active-epic-dot" aria-hidden="true"></span> ${esc(t("progress_map.recent_activity"))}</button>`
+          : `<button type="button" class="btn btn-sm" id="pmQuickLatest" aria-pressed="${recentIsPressed}" title="${esc(pmTooltip)}">${esc(t("progress_map.recent_activity"))}</button>`)
       : "";
+    const pmRecentWindowSelHtml = recentTargetScope && recentTargetScope !== "all"
+      ? `<select id="pmRecentWindowSel" class="pm-window-select" aria-label="${esc(t("progress_map.window_aria"))}" title="${esc(t("progress_map.window_aria"))}">
+          ${PROGRESS_MAP_RECENT_WINDOWS_MIN.map((w) => `<option value="${w}" ${recentWindowMin === w ? "selected" : ""}>${esc(_formatRecentWindowLabel(w))}</option>`).join("")}
+        </select>`
+      : "";
+    const showRecentIdlePill = recentIdsList.length === 0 && recentIsPressed;
     const pmQuickOpenBtnHtml = hasActiveGroupOption
       ? `<button type="button" class="btn btn-sm" id="pmQuickOpen" aria-pressed="${selectedEpic === "__active__"}" title="${esc(t("progress_map.open_epics_btn_title", { count: activeEpicNodes.length }))}">${esc(t("progress_map.open_epics_btn"))}</button>`
       : "";
-    const prevScopeLabel = state.progressMapPrevScope === "__active__"
+    const prevScopeLabel = state.progressMapPrevScope === "__recent__"
+      ? t("progress_map.recent_scope_label", { window: recentWindowLabel })
+      : state.progressMapPrevScope === "__active__"
       ? t("progress_map.scope_open_label")
       : state.progressMapPrevScope === "all"
       ? t("progress_map.scope_all_label")
@@ -12766,12 +12877,14 @@
             <h2 class="section-heading">
               <span>${esc(t("overview.progress_map"))}</span>
               <span class="pill pill-mono">${esc(t("progress_map.done_count", { done: doneCount, total: filteredNodes.length }))}</span>
+              ${showRecentIdlePill ? `<span class="pill pm-idle-window-badge">${esc(t("progress_map.recent_idle_pill", { window: recentWindowLabel }))}</span>` : ""}
               ${autoScoped ? `<span class="pill pill-claimed pm-scope-badge" title="${esc(t("progress_map.auto_scoped_title", { count: allScopeNodes.length }))}">${esc(t("progress_map.auto_scoped_badge"))}</span>` : ""}
             </h2>
           </div>
           <div class="pm-controls">
             ${pmBackBtnHtml}
             ${pmQuickBtnHtml}
+            ${pmRecentWindowSelHtml}
             ${pmQuickOpenBtnHtml}
             ${showPmHighest ? `<button type="button" class="btn btn-sm btn-quiet" id="pmQuickHighest" aria-pressed="${selectedEpic === highestEpicId}" title="${esc(t("progress_map.latest_title", { epic: highestEpicId }))}">${esc(t("progress_map.latest"))}</button>` : ""}
             ${pmJumpNowBtnHtml}
@@ -12828,13 +12941,38 @@
       pmBackBtn.addEventListener("click", zoomOutToPrevScope);
     }
     const pmLatestBtn = host.querySelector("#pmQuickLatest");
-    if (pmLatestBtn && latestEpicId && latestEpicId !== "all") {
+    if (pmLatestBtn && recentTargetScope && recentTargetScope !== "all") {
       pmLatestBtn.addEventListener("click", () => {
         state.progressMapAutoFollow = true;
         state.progressMapAutoFollowMode = "latest";
         state.progressMapPrevScope = null;
-        state.progressMapEpic = latestEpicId;
+        state.progressMapEpic = recentTargetScope;
         renderProgressMap(host, s, { ...h, silent: false });
+      });
+    }
+    const pmWindowSel = host.querySelector("#pmRecentWindowSel");
+    if (pmWindowSel) {
+      pmWindowSel.addEventListener("change", (ev) => {
+        const nextMin = Number(ev.target.value);
+        if (PROGRESS_MAP_RECENT_WINDOWS_MIN.includes(nextMin)) {
+          state.progressMapRecentWindowMin = nextMin;
+          try { localStorage.setItem("cns_pm_recent_window_min", String(nextMin)); } catch (_e) {}
+          const nextRecent = getRecentActivityEpicIds(allScopeNodes, epics, {
+            windowMin: nextMin,
+            snapshot: s,
+            worktreesData: state.worktreesData,
+          });
+          const nextIds = nextRecent.liveIds.length >= 2
+            ? nextRecent.liveIds
+            : nextRecent.recentOpenIds.length
+            ? nextRecent.recentOpenIds
+            : nextRecent.recentAnyIds;
+          state.progressMapAutoFollow = true;
+          state.progressMapAutoFollowMode = "latest";
+          state.progressMapPrevScope = null;
+          state.progressMapEpic = nextIds.length >= 2 ? "__recent__" : (nextIds.length === 1 ? nextIds[0] : latestEpicId);
+          renderProgressMap(host, s, { ...h, silent: false });
+        }
       });
     }
     const pmOpenBtn = host.querySelector("#pmQuickOpen");
@@ -12860,13 +12998,21 @@
       pmJumpNowBtn.addEventListener("click", () => {
         const target = pickJumpToNowTarget(allNodes, epics, { snapshot: s, worktreesData: state.worktreesData });
         if (target && target.epic_id && target.epic_id !== "all") {
+          const keepMultiLive = selectedEpic === "__recent__" && target.tier === 1 && recentInfo.liveIds.length >= 2;
           const targetInView = target.card
             ? filteredNodes.some((n) => n.uid === target.card.uid)
             : filteredNodes.some((n) => n.epic_id === target.epic_id);
-          if (!targetInView) {
+          if (!keepMultiLive && (!targetInView || selectedEpic !== target.epic_id)) {
+            if (isMultiEpicView) state.progressMapPrevScope = selectedEpic;
             state.progressMapAutoFollow = false;
             state.progressMapEpic = target.epic_id;
-            renderProgressMap(host, s, h);
+            renderProgressMap(host, s, { ...h, silent: false });
+          }
+          if (target.tier >= 2 && target.card && typeof showToast === "function") {
+            showToast(
+              t("progress_map.jump_now_idle_toast", { card: target.card.id || "", epic: target.epic_id }),
+              "info"
+            );
           }
         }
         const canvas = host.querySelector("#pmCanvasWrap");
@@ -14001,15 +14147,28 @@
 
     const effAtt = getEffectiveHumanAttentionState();
     const unreadHuman = effAtt.unreadCount;
-    for (const badgeId of ["boardUnreadBadge", "topInboxUnreadBadge"]) {
-      const unreadEl = document.getElementById(badgeId);
-      if (unreadEl) {
-        unreadEl.hidden = unreadHuman <= 0;
-        if (unreadHuman > 0) {
-          unreadEl.textContent = String(unreadHuman);
-          unreadEl.title = t("board.unread_human_title", { count: unreadHuman });
-        }
+    const boardUnreadEl = document.getElementById("boardUnreadBadge");
+    if (boardUnreadEl) {
+      boardUnreadEl.hidden = unreadHuman <= 0;
+      if (unreadHuman > 0) {
+        boardUnreadEl.textContent = String(unreadHuman);
+        boardUnreadEl.title = t("board.unread_human_title", { count: unreadHuman });
       }
+    }
+    const topAttEl = document.getElementById("topInboxUnreadBadge");
+    if (topAttEl) {
+      const attSnap = state.attentionData || collectLocalAttentionSnapshot();
+      const attTotal = Number((attSnap && attSnap.total_count) || 0);
+      topAttEl.hidden = attTotal <= 0;
+      if (attTotal > 0) {
+        topAttEl.textContent = String(attTotal);
+        topAttEl.title = t("attention.drawer_subtitle");
+      }
+    }
+    const activeRepoForAtt = typeof getActiveRepoId === "function" ? getActiveRepoId() : "";
+    if (RUNTIME && RUNTIME.attention_api && !state.attentionLoading && state.attentionHydratedRepo !== activeRepoForAtt) {
+      state.attentionHydratedRepo = activeRepoForAtt;
+      void refreshAttentionDrawer();
     }
     if (topInboxBtn) {
       topInboxBtn.hidden = false;
@@ -17454,10 +17613,6 @@ cns board search "SummaryRecord"</code></pre>
           .join("")}
       </div>
 
-      ${sentinelsSectionHtml}
-      ${orchestratorSectionHtml}
-      ${humanRosterPanelHtml}
-
       <div class="panel" style="margin-bottom:16px">
         <h2 class="section-heading">
           <span>${esc(t("board.active_sessions_roster"))}</span>
@@ -17483,9 +17638,6 @@ cns board search "SummaryRecord"</code></pre>
           </table>
         </div>
       </div>
-
-      ${completedSectionHtml}
-      <div id="boardWorktreeHost" class="wt-health-panel"></div>
 
       <div class="board-section-grid">
         <div class="panel">
@@ -17555,6 +17707,12 @@ cns board search "SummaryRecord"</code></pre>
           }
         </div>
       </div>
+
+      ${completedSectionHtml}
+      <div id="boardWorktreeHost" class="wt-health-panel"></div>
+      ${sentinelsSectionHtml}
+      ${orchestratorSectionHtml}
+      ${humanRosterPanelHtml}
     `;
 
     // Restore focus & selection if user was actively typing when live auto-refresh updated the board
@@ -19747,6 +19905,34 @@ cns board search "SummaryRecord"</code></pre>
     return (list || []).slice().sort(compareQueueCards);
   }
 
+  function _kanbanStreamStatusRank(it) {
+    if (!it) return 9;
+    const raw = String(it.status || "").toLowerCase();
+    const eff = String(it.effective_status || raw).toLowerCase();
+    if (it.claimed || eff === "claimed" || raw === "in_progress") return 0;
+    if (eff === "ready") return 1;
+    if (eff === "blocked" || raw === "blocked") return 2;
+    if (eff === "held" || eff === "waiting_deps" || it.hold || it.human_wait_paused || it.awaiting) return 3;
+    if (raw === "todo" || raw === "active" || eff === "active") return 4;
+    if (raw === "deferred" || eff === "deferred") return 5;
+    if (raw === "done" || raw === "moved" || raw === "dropped") return 6;
+    return 4;
+  }
+
+  function sortKanbanStreamItems(list) {
+    return (list || []).slice().sort((a, b) => {
+      const ra = _kanbanStreamStatusRank(a);
+      const rb = _kanbanStreamStatusRank(b);
+      if (ra !== rb) return ra - rb;
+      if (ra >= 6) {
+        const ma = parseRecencyEpochMs(a && (a.completed_at || a.updated_at || a.updated || a.created_at));
+        const mb = parseRecencyEpochMs(b && (b.completed_at || b.updated_at || b.updated || b.created_at));
+        if (mb !== ma) return mb - ma;
+      }
+      return compareQueueCards(a, b);
+    });
+  }
+
   function buildKanbanRecentlyAddedItems(list) {
     return (list || []).slice().sort((a, b) => {
       const aMs = parseRecencyEpochMs(a && (a.created_at || a.created || a.updated_at || a.updated));
@@ -20209,7 +20395,7 @@ cns board search "SummaryRecord"</code></pre>
         deletable: isStreamDeletable(s),
         title: s.id === "inbox" ? t("inbox.stream_title") : s.title,
         color: s.color,
-        items: sortKanbanItems(filtered.filter((it) => it.stream_id === s.id)),
+        items: sortKanbanStreamItems(filtered.filter((it) => it.stream_id === s.id)),
       }));
       if (state.kanbanStream === "all") {
         cols.unshift(buildKanbanRecentlyAddedColumn(filtered));
@@ -21127,13 +21313,9 @@ cns board search "SummaryRecord"</code></pre>
     const highestDagEpicId = pickLatestActiveEpicId(allNodes, sortedEpics, { requireCards: true, snapshot: SNAP, worktreesData: state.worktreesData });
 
     if (state.dagAutoFollow) {
-      if (state.dagEpic === null) {
-        state.dagEpic = allNodes.length <= 80 ? "all" : latestEpicId;
-      } else if (state.dagEpic !== "all" || allNodes.length > 80) {
-        state.dagEpic = latestEpicId;
-      }
+      state.dagEpic = latestEpicId || "all";
     } else if (state.dagEpic === null || (state.dagEpic !== "all" && !allNodes.some((n) => n.epic_id === state.dagEpic))) {
-      state.dagEpic = allNodes.length <= 80 ? "all" : latestEpicId;
+      state.dagEpic = latestEpicId || "all";
     }
 
     const nodes = allNodes.filter((n) => {
@@ -35167,6 +35349,16 @@ cns board search "SummaryRecord"</code></pre>
         return;
       }
       if (st === "PENDING" || st === "BLOCKED") {
+        if (st === "PENDING" && isPassiveAutoSentinel(sn)) {
+          const slugKey = String(sn.slug || "").trim().toLowerCase();
+          const epCards = cardsByEpic.get(slugKey) || [];
+          const hasLiveClaim = epCards.some((c) => c && (c.claimed || String(c.status || "").toLowerCase() === "in_progress"));
+          const tsMs = parseRecencyEpochMs(sn.updated_at_utc || sn.created_at || "");
+          if (!hasLiveClaim && tsMs > 0 && now - tsMs >= 30 * 60 * 1000) {
+            completed.push(sn);
+            return;
+          }
+        }
         active.push(sn);
         return;
       }
@@ -35262,18 +35454,44 @@ cns board search "SummaryRecord"</code></pre>
         created_at: it.updated_at || null,
         nav_target: `kanban:waiting::${it.id || ""}`,
       }));
+    const seenDecisionIds = new Set();
     const decisions = (Array.isArray(s.decisions) ? s.decisions : [])
       .filter((d) => d && ["pending", "open", "awaiting"].includes(String(d.status || "").toLowerCase()))
-      .map((d) => ({
-        id: String(d.id || ""),
+      .map((d) => {
+        const id = String(d.id || "");
+        if (id) seenDecisionIds.add(id);
+        return {
+          id,
+          category: "decisions",
+          epic: d.epic_id || null,
+          card: null,
+          title: String(d.title || d.id || ""),
+          author: null,
+          created_at: d.date || null,
+          nav_target: `board:decisions::${id}`,
+        };
+      });
+    const foList = state.followonsData && Array.isArray(state.followonsData.items)
+      ? state.followonsData.items
+      : (Array.isArray(s.follow_ons) ? s.follow_ons : []);
+    foList.forEach((fo) => {
+      if (!fo) return;
+      const fid = String(fo.id || "").trim();
+      const fk = String(fo.kind || "").toLowerCase();
+      const fst = String(fo.status || "open").toLowerCase();
+      if (fk !== "decision" || fst !== "open" || (fid && seenDecisionIds.has(fid))) return;
+      if (fid) seenDecisionIds.add(fid);
+      decisions.push({
+        id: fid,
         category: "decisions",
-        epic: d.epic_id || null,
-        card: null,
-        title: String(d.title || d.id || ""),
-        author: null,
-        created_at: d.date || null,
-        nav_target: `board:decisions::${d.id || ""}`,
-      }));
+        epic: fo.epic_id || null,
+        card: fo.card_id || null,
+        title: String(fo.title || fo.summary || fid),
+        author: fo.source_agent || null,
+        created_at: fo.created_at || null,
+        nav_target: `board:followons::${fid}`,
+      });
+    });
     const approvals = [];
     const categories = {
       owner_inbox: inbox,
@@ -35342,7 +35560,7 @@ cns board search "SummaryRecord"</code></pre>
     hostEl.appendChild(card);
   }
 
-  async function resolveAttentionItem(item, action) {
+  async function resolveAttentionItem(item, action, note) {
     if (!item || !item.id) return false;
     if (!RUNTIME.writable || !RUNTIME.attention_resolve_api) {
       showToast(t("attention.resolve_ro"), "warn");
@@ -35359,6 +35577,7 @@ cns board search "SummaryRecord"</code></pre>
           item_id: item.id,
           category: item.category,
           action: action || "ack",
+          note: String(note || ""),
         }),
       });
       const data = await res.json();
@@ -35492,6 +35711,45 @@ cns board search "SummaryRecord"</code></pre>
           });
           actions.appendChild(denyBtn);
         } else {
+          if ((activeCat === "decisions" || activeCat === "direct_mentions") && RUNTIME.writable && RUNTIME.attention_resolve_api) {
+            const replyRow = _makeSafeEl("form", "attention-reply-row");
+            const replyIn = _makeSafeEl("input", "attention-reply-input");
+            replyIn.type = "text";
+            replyIn.placeholder = t("attention.reply_placeholder");
+            replyIn.setAttribute("aria-label", t("attention.reply_placeholder"));
+            const replyBtn = _makeSafeEl("button", "btn btn-sm btn-primary", t("attention.reply_btn"));
+            replyBtn.type = "submit";
+            replyBtn.dataset.attentionAction = "answer";
+            replyRow.addEventListener("submit", (ev) => {
+              ev.preventDefault();
+              const val = String(replyIn.value || "").trim();
+              if (!val) {
+                replyIn.focus();
+                return;
+              }
+              void resolveAttentionItem(item, "answer", val);
+            });
+            replyRow.appendChild(replyIn);
+            replyRow.appendChild(replyBtn);
+            row.appendChild(replyRow);
+          }
+          const chatBtn = _makeSafeEl("button", "btn btn-sm", t("attention.chat_btn"));
+          chatBtn.type = "button";
+          chatBtn.dataset.attentionAction = "chat";
+          chatBtn.addEventListener("click", () => {
+            state.attentionDrawerOpen = false;
+            renderAttentionDrawerDom();
+            if (typeof openChatDrawer === "function") {
+              openChatDrawer();
+            }
+            const chatIn = document.getElementById("chatInput");
+            if (chatIn) {
+              chatIn.value = `Help me decide/resolve ${item.id}: ${String(item.title || "").slice(0, 140)}`;
+              chatIn.focus();
+            }
+          });
+          actions.appendChild(chatBtn);
+
           const ackBtn = _makeSafeEl("button", "btn btn-sm btn-primary", t("attention.ack_btn"));
           ackBtn.type = "button";
           ackBtn.dataset.attentionAction = "ack";
@@ -35503,6 +35761,20 @@ cns board search "SummaryRecord"</code></pre>
             void resolveAttentionItem(item, "ack");
           });
           actions.appendChild(ackBtn);
+
+          if (activeCat === "decisions") {
+            const dropBtn = _makeSafeEl("button", "btn btn-sm btn-quiet", t("attention.drop_btn"));
+            dropBtn.type = "button";
+            dropBtn.dataset.attentionAction = "drop";
+            if (!RUNTIME.writable || !RUNTIME.attention_resolve_api) {
+              dropBtn.disabled = true;
+              dropBtn.title = t("attention.resolve_ro");
+            }
+            dropBtn.addEventListener("click", () => {
+              void resolveAttentionItem(item, "drop", "Dismissed via Owner Attention Drawer");
+            });
+            actions.appendChild(dropBtn);
+          }
         }
         row.appendChild(actions);
         bodyEl.appendChild(row);
@@ -35526,7 +35798,12 @@ cns board search "SummaryRecord"</code></pre>
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const payload = await res.json();
       state.attentionData = payload;
-      if (payload && payload.primary_category && !state.attentionActiveCategory) {
+      const payloadCounts = (payload && payload.counts) || {};
+      if (
+        payload &&
+        payload.primary_category &&
+        (!state.attentionActiveCategory || Number(payloadCounts[state.attentionActiveCategory] || 0) === 0)
+      ) {
         state.attentionActiveCategory = payload.primary_category;
       }
       const badge = document.getElementById("topInboxUnreadBadge");
@@ -46335,7 +46612,9 @@ cns board search "SummaryRecord"</code></pre>
       pickRecentEpicId,
       pickLatestEpicId,
       pickJumpToNowTarget,
+      getRecentActivityEpicIds,
       pickDefaultProgressMapEpic,
+      sortKanbanStreamItems,
       isNonEpicTriageStream,
       isCardActivelyExecutingByAgent,
       collectLiveSwarmContext,

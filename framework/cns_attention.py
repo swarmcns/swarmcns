@@ -524,6 +524,31 @@ def _collect_direct_mentions(
     return out
 
 
+UNLINKED_CHAT_DECISION_TTL_SECONDS: float = 48.0 * 3600.0
+
+
+def _is_expired_unlinked_chat_followon(frow: dict[str, Any], *, now_epoch: float | None = None) -> bool:
+    """Return True for ephemeral auto-harvested chat decisions (>48h old with no active card/epic link)."""
+    if str(frow.get("source_epic") or frow.get("epic") or "").strip():
+        return False
+    if str(frow.get("source_card") or frow.get("card") or "").strip():
+        return False
+    # Durable manually filed items without harvest_key/source_session stay open until explicitly resolved.
+    if not (str(frow.get("harvest_key") or "").strip() or str(frow.get("source_session") or "").strip()):
+        return False
+    raw_ts = str(frow.get("updated_at") or frow.get("created_at") or "").strip()
+    if not raw_ts:
+        return False
+    try:
+        ts_dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        if ts_dt.tzinfo is None:
+            ts_dt = ts_dt.replace(tzinfo=timezone.utc)
+        now_s = float(now_epoch) if now_epoch is not None else datetime.now(timezone.utc).timestamp()
+        return (now_s - ts_dt.timestamp()) > UNLINKED_CHAT_DECISION_TTL_SECONDS
+    except ValueError:
+        return False
+
+
 def _collect_open_decisions(
     root: Path,
     epics: list[tuple[str, Path, dict[str, Any]]],
@@ -656,6 +681,8 @@ def _collect_open_decisions(
                     continue
                 f_epic = str(frow.get("source_epic") or frow.get("epic") or "").strip()
                 if f_epic and f_epic in terminal_epic_ids:
+                    continue
+                if _is_expired_unlinked_chat_followon(frow):
                     continue
                 seen.add(fid)
                 out.append(
@@ -938,9 +965,138 @@ def resolve_owner_attention_item(
         _save_local_ack(root, clean_id, actor=actor, note=note or f"attention:{action}")
         return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "source": "local_ack"}
 
-    # decisions / awaiting_owner: record non-destructive owner ack locally without mutating card/decision history
+    # decisions / awaiting_owner: resolve real FO-* follow-ons in the ledger + record non-destructive local ack
+    if cat == "decisions" and clean_id.upper().startswith("FO-"):
+        try:
+            import cns_followon as _cns_fo  # noqa: PLC0415
+
+            act_l = str(action or "ack").strip().lower()
+            fo_act = "drop" if act_l in ("drop", "dropped", "dismiss") else (
+                "answer" if (act_l in ("answer", "reply", "resolve") and str(note or "").strip()) else "done"
+            )
+            fo_res_txt = str(note or "").strip() or (
+                "Dismissed via Owner Attention Hub" if fo_act == "drop" else "Acknowledged via Owner Attention Hub"
+            )
+            _cns_fo.resolve_followon(
+                root,
+                clean_id,
+                action=fo_act,
+                resolution=fo_res_txt,
+                actor=actor or "owner",
+                via="dashboard",
+                post_to_board=(fo_act == "answer"),
+                viewer=viewer,
+            )
+            _save_local_ack(root, clean_id, actor=actor, note=fo_res_txt)
+            return {"ok": True, "item_id": clean_id, "category": cat, "action": fo_act, "source": "followon_ledger"}
+        except Exception as exc:  # noqa: BLE001
+            _save_local_ack(root, clean_id, actor=actor, note=note or f"attention:{action}:{exc}")
+            return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "source": "local_ack"}
+
     _save_local_ack(root, clean_id, actor=actor, note=note or f"attention:{action}")
     return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "source": "local_ack"}
+
+
+_FO_EPIC_ID_RE = re.compile(r"\b(EPIC_\d{3}_[A-Z0-9]{2,8})\b")
+_FO_SEMVER_RE = re.compile(r"\bv(\d+)\.(\d+)\.(\d+)\b")
+
+
+def _parse_semver_tuple(ver: str) -> tuple[int, int, int] | None:
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", str(ver or ""))
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def flush_shipped_followon_decisions(
+    repo_root: Path | str,
+    *,
+    dry_run: bool = False,
+    completed_epic_ids: set[str] | None = None,
+    current_version: str | None = None,
+    include_private: bool = True,
+    epic_mod: Any | None = None,
+) -> dict[str, Any]:
+    """Auto-flush open ``FO-*`` decisions whose referenced epic or release version has already shipped."""
+    root = _load_board().resolve_primary_repo_root(repo_root)
+    done_ids = {str(x).strip().upper() for x in (completed_epic_ids or set()) if str(x).strip()}
+    if not done_ids:
+        for eid, ep_dir, meta in _iter_repo_epic_dirs(root, include_private=include_private, epic_mod=epic_mod):
+            if _is_epic_terminal(root, ep_dir, meta):
+                done_ids.add(eid.upper())
+                done_ids.add(ep_dir.name.upper())
+    cur_ver_str = str(current_version or "").strip()
+    if not cur_ver_str:
+        try:
+            import cns_version as _cns_ver  # noqa: PLC0415
+
+            cur_ver_str = str(getattr(_cns_ver, "CNS_VERSION", "") or "")
+        except Exception:  # noqa: BLE001
+            cur_ver_str = ""
+    cur_ver_tuple = _parse_semver_tuple(cur_ver_str)
+
+    flushed: list[dict[str, Any]] = []
+    kept = 0
+    try:
+        import cns_followon as _cns_fo  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return {"ok": True, "dry_run": bool(dry_run), "flushed_count": 0, "kept_count": 0, "flushed": []}
+
+    rows = _cns_fo.list_followons(root, status="open", kind="decision", exclude_private=not include_private) or []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        fid = str(row.get("id") or "").strip()
+        if not fid:
+            continue
+        text = f"{row.get('title') or ''} {row.get('summary') or ''} {row.get('source_epic') or ''}"
+        reason = ""
+        src_ep = str(row.get("source_epic") or "").strip().upper()
+        if src_ep and src_ep in done_ids:
+            reason = f"source epic {src_ep} is complete"
+        if not reason:
+            for ep_match in _FO_EPIC_ID_RE.findall(text.upper()):
+                if ep_match in done_ids:
+                    reason = f"referenced epic {ep_match} is complete"
+                    break
+        if not reason and cur_ver_tuple is not None:
+            for vm in _FO_SEMVER_RE.finditer(text):
+                v_tup = (int(vm.group(1)), int(vm.group(2)), int(vm.group(3)))
+                if v_tup <= cur_ver_tuple:
+                    reason = f"referenced release v{v_tup[0]}.{v_tup[1]}.{v_tup[2]} already shipped (current v{cur_ver_str})"
+                    break
+        if not reason and _is_expired_unlinked_chat_followon(row):
+            reason = "unlinked chat-harvested decision expired (>48h without card/epic link)"
+        if not reason:
+            kept += 1
+            continue
+        flushed.append(
+            {
+                "id": fid,
+                "reason": reason,
+                "action": "would_resolve_done" if dry_run else "resolved_done",
+            }
+        )
+        if not dry_run:
+            try:
+                _cns_fo.resolve_followon(
+                    root,
+                    fid,
+                    action="done",
+                    resolution=f"Auto-flushed by cns gc --shipped: {reason}",
+                    actor="cns-gc",
+                    via="cli",
+                    post_to_board=False,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "flushed_count": len(flushed),
+        "kept_count": kept,
+        "flushed": flushed,
+    }
 
 
 def flush_completed_owner_inbox(
@@ -1140,6 +1296,7 @@ __all__ = [
     "cmd_attention",
     "collect_owner_attention",
     "flush_completed_owner_inbox",
+    "flush_shipped_followon_decisions",
     "format_attention_text",
     "format_pre_invocation_attention_lines",
     "register_attention_subparser",

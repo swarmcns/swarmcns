@@ -882,6 +882,9 @@ def _inspect_followon_radar(repo_root: Path) -> str:
             return ""
         open_count = 0
         high_count = 0
+        active_decisions: list[tuple[str, str]] = []
+        now_s = time.time()
+        ttl_s = 48.0 * 3600.0
         for lpath in ledger_paths:
             doc = _safe_load_json_dict(lpath)
             items = doc.get("items")
@@ -896,9 +899,35 @@ def _inspect_followon_radar(repo_root: Path) -> str:
                 sev = str(it.get("severity") or "P2").strip().upper()
                 if sev in ("P0", "P1", "HIGH", "CRITICAL"):
                     high_count += 1
+                if str(it.get("kind") or "").strip().lower() == "decision":
+                    has_link = bool(str(it.get("source_epic") or it.get("epic") or "").strip() or str(it.get("source_card") or it.get("card") or "").strip())
+                    is_harvested = bool(str(it.get("harvest_key") or "").strip() or str(it.get("source_session") or "").strip())
+                    expired = False
+                    if not has_link and is_harvested:
+                        raw_ts = str(it.get("updated_at") or it.get("created_at") or "").strip()
+                        if raw_ts:
+                            try:
+                                dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                                if dt.tzinfo is None:
+                                    dt = dt.replace(tzinfo=timezone.utc)
+                                expired = (now_s - dt.timestamp()) > ttl_s
+                            except ValueError:
+                                expired = False
+                    if not expired:
+                        fid = str(it.get("id") or "").strip()
+                        ftitle = " ".join(str(it.get("title") or it.get("summary") or fid).split())[:110]
+                        if fid:
+                            active_decisions.append((fid, ftitle))
         if open_count <= 0:
             return ""
-        return f"[CNS FOLLOW-ONS] open={open_count} (high={high_count})"
+        lines = [f"[CNS FOLLOW-ONS] open={open_count} (high={high_count})"]
+        if active_decisions:
+            lines.append(
+                f"[CNS OWNER DECISIONS] {len(active_decisions)} active decision(s) awaiting owner — surface in chat & resolve via `cns attention --resolve <id> --note \"<decision>\"`:"
+            )
+            for fid, ftitle in active_decisions[:3]:
+                lines.append(f"  - {fid}: {ftitle}")
+        return "\n".join(lines)
     except Exception:
         return ""
 
