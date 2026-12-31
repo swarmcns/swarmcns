@@ -935,18 +935,34 @@ def _save_seen_ids(path: Path, seen_ids: list[str]) -> None:
         pass
 
 
+def _inspect_attention_radar(repo_root: Path) -> list[str]:
+    """Best-effort Chat-First Owner Attention lines (empty list when 0 pending)."""
+    try:
+        fw_dir = repo_root / "framework"
+        if fw_dir.is_dir() and str(fw_dir) not in sys.path:
+            sys.path.insert(0, str(fw_dir))
+        import cns_attention as _cns_att  # noqa: PLC0415
+
+        return list(_cns_att.format_pre_invocation_attention_lines(repo_root, max_lines=5))
+    except Exception:
+        return []
+
+
 def _format_system_message(
     directives: list[dict[str, Any]],
     *,
     board_dir_name: str = ".cns-board",
     ambient_radars: list[str] | None = None,
     followon_radars: list[str] | None = None,
+    attention_lines: list[str] | None = None,
 ) -> str:
     sections: list[str] = []
     if ambient_radars:
         sections.extend(ambient_radars)
     if followon_radars:
         sections.extend(followon_radars)
+    if attention_lines:
+        sections.append("\n".join(attention_lines))
 
     if directives:
         local_directives = [m for m in directives if not _is_remote_or_untrusted_message(m)]
@@ -1065,10 +1081,14 @@ def run_hook(stdin_text: str) -> dict[str, Any]:
         )
 
     followon_radars: list[str] = []
+    attention_lines: list[str] = []
     for cns_root in cns_roots:
         fo_line = _inspect_followon_radar(cns_root)
         if fo_line and fo_line not in followon_radars:
             followon_radars.append(fo_line)
+        for al in _inspect_attention_radar(cns_root):
+            if al not in attention_lines:
+                attention_lines.append(al)
 
     gov_by_root: dict[Path, tuple[bool, list[dict[str, Any]], dict[str, Any]]] = {}
     for rr in repo_roots:
@@ -1115,7 +1135,7 @@ def run_hook(stdin_text: str) -> dict[str, Any]:
             )
 
     new_directives = [m for m in unread_directives if str(m.get("id") or "") not in seen_set]
-    if not new_directives and not ambient_radars and not followon_radars:
+    if not new_directives and not ambient_radars and not followon_radars and not attention_lines:
         return {}
 
     updated_seen = list(seen_ids)
@@ -1141,6 +1161,7 @@ def run_hook(stdin_text: str) -> dict[str, Any]:
                         board_dir_name=board_label,
                         ambient_radars=ambient_radars,
                         followon_radars=followon_radars,
+                        attention_lines=attention_lines,
                     ),
                 }
             }

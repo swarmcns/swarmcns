@@ -1750,6 +1750,21 @@ def create_intake_drop(
         out_drop["owns_paths"] = clean_owns_paths
     if clean_severity is not None:
         out_drop["severity"] = clean_severity
+    try:
+        import cns_hooks as _cns_hooks_in  # noqa: PLC0415
+
+        _cns_hooks_in.dispatch_repo_hook(
+            root,
+            "on_intake_drop",
+            {
+                "card_id": str(out_drop.get("card_id") or ""),
+                "source_channel": str(out_drop.get("source_channel") or ""),
+                "target_stream": str(out_drop.get("target_stream") or ""),
+                "visibility": "private",
+            },
+        )
+    except Exception:  # noqa: BLE001
+        pass
     return out_drop
 
 

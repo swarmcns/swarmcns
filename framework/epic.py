@@ -13152,6 +13152,36 @@ def release_card(
                     explicit=False,
                     agent=rel_agent,
                 )
+                try:
+                    import cns_hooks as _cns_hooks_ep  # noqa: PLC0415
+
+                    _cns_hooks_ep.dispatch_repo_hook(
+                        board_root,
+                        "on_epic_complete",
+                        {
+                            "epic": target_epic.name,
+                            "card_id": card_id,
+                            "agent": str(rel_agent or ""),
+                            "visibility": "public",
+                        },
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            import cns_hooks as _cns_hooks_cd  # noqa: PLC0415
+
+            _cns_hooks_cd.dispatch_repo_hook(
+                board_root,
+                "on_card_done",
+                {
+                    "epic": target_epic.name,
+                    "card_id": card_id,
+                    "agent": str(rel_agent or ""),
+                    "visibility": "public",
+                },
+            )
         except Exception:  # noqa: BLE001
             pass
     _sync_auto_sentinel_best_effort(
@@ -24048,6 +24078,65 @@ def _register_ambient_and_openapi_subparsers(
     amb_ans.add_argument("--repo", type=Path, default=None, help="repository root")
     amb_ans.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
+    amb_rc = amb_sub.add_parser("route-check", help="deterministic pre-action collision & scope-extension routing verdict")
+    amb_rc.add_argument("--target-repo", dest="target_repo", type=Path, default=None, help="optional target repository path")
+    amb_rc.add_argument("--target-slug", dest="target_slug", default=None, help="optional target repository slug")
+    amb_rc.add_argument("--stage", default=None, help="optional stage hint (e.g. planning, implementing, verifying)")
+    amb_rc.add_argument("--session-id", dest="session_id", default=None, help="optional current session ID")
+    amb_rc.add_argument("--global-home", dest="global_home", type=Path, default=None, help="optional override for ~/.cns registry home")
+    amb_rc.add_argument("--repo", type=Path, default=None, help="repository root")
+    amb_rc.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
+    pf_p = sub.add_parser("portfolio", help="neutral multi-repo self-organization: presence, forget, and fleet coordinator slot")
+    pf_sub = pf_p.add_subparsers(dest="portfolio_cmd", required=True)
+    pf_pr = pf_sub.add_parser("presence", help="read-only PRIV-06-safe cooperative peer presence across registered repos")
+    pf_pr.add_argument("--repo", type=Path, default=None, help="optional current repository root")
+    pf_pr.add_argument("--global-home", dest="global_home", type=Path, default=None, help="optional override for ~/.cns registry home")
+    pf_pr.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    pf_fg = pf_sub.add_parser("forget", help="remove a repository slug from ~/.cns/portfolio.yaml")
+    pf_fg.add_argument("slug", help="repository slug or path to forget")
+    pf_fg.add_argument("--global-home", dest="global_home", type=Path, default=None, help="optional override for ~/.cns registry home")
+    pf_fg.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    pf_co = pf_sub.add_parser("coordinator", help="manage neutral pluggable fleet coordinator registrations (~/.cns/fleet_owners.json)")
+    pf_co.add_argument("coordinator_action", choices=["register", "unregister", "status"], help="coordinator registry action")
+    pf_co.add_argument("--id", dest="coordinator_id", default="", help="coordinator ID")
+    pf_co.add_argument("--board-dir", dest="board_dir", default=None, help="coordinator board directory")
+    pf_co.add_argument("--scopes", nargs="*", default=[], help="claimed repo slugs (disjoint across live coordinators)")
+    pf_co.add_argument("--ttl", dest="ttl_seconds", type=int, default=3600, help="lease TTL in seconds")
+    pf_co.add_argument("--pid", type=int, default=None, help="optional coordinator process PID")
+    pf_co.add_argument("--slug", dest="repo_slug", default=None, help="optional repo slug filter for status")
+    pf_co.add_argument("--global-home", dest="global_home", type=Path, default=None, help="optional override for ~/.cns registry home")
+    pf_co.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
+    ses_p = sub.add_parser("session", help="universal IDE/CLI session helpers (live session title adapter)")
+    ses_sub = ses_p.add_subparsers(dest="session_cmd", required=True)
+    ses_ti = ses_sub.add_parser("title", help="set or refresh the live session title across supported IDE/CLI clients")
+    ses_ti.add_argument("title", help="new session title text")
+    ses_ti.add_argument("--repo", type=Path, default=None, help="repository root")
+    ses_ti.add_argument("--client", default="auto", help="target client adapter (default: auto)")
+    ses_ti.add_argument("--scope-expand", dest="scope_expand", action="store_true", help="refresh title on scope expansion")
+    ses_ti.add_argument("--base-title", dest="base_title", default=None, help="optional base title for scope expansion")
+    ses_ti.add_argument("--no-prefix", dest="no_prefix", action="store_true", help="omit repository prefix")
+    ses_ti.add_argument("--prefix", default=None, help="explicit title prefix override")
+    ses_ti.add_argument("--agent", default=None, help="agent handle for presence.json update")
+    ses_ti.add_argument("--session-id", dest="session_id", default=None, help="explicit session ID")
+    ses_ti.add_argument("--no-osc", dest="no_osc", action="store_true", help="skip terminal OSC escape emission")
+    ses_ti.add_argument("--json", dest="json", action="store_true", help="emit JSON output")
+
+    hk_p = sub.add_parser("hooks", help="declarative repo lifecycle event hooks (cns/cns_hooks.yaml)")
+    hk_p.add_argument("hooks_action", choices=["list", "validate", "test", "run"], help="hooks action")
+    hk_p.add_argument("--repo", type=Path, default=None, help="repository root")
+    hk_p.add_argument("--event", default=None, help="lifecycle event name for test/run")
+    hk_p.add_argument("--hook-id", dest="hook_id", default=None, help="optional single hook ID filter")
+    hk_p.add_argument("--payload", default=None, help="optional JSON object payload for test/run")
+    hk_p.add_argument("--dry-run", dest="dry_run", action="store_true", help="preview hook execution without running targets")
+    hk_p.add_argument("--config", type=Path, default=None, help="optional explicit hooks config file path")
+    hk_p.add_argument("--json", dest="json", action="store_true", help="emit JSON output")
+
+    import cns_attention as _cns_att_sub  # noqa: PLC0415
+
+    _cns_att_sub.register_attention_subparser(sub)
+
     oa_p = sub.add_parser("openapi", help="governed OpenAPI 3.x / Swagger 2.0 tool bridge (dry-run by default)")
     oa_sub = oa_p.add_subparsers(dest="openapi_cmd", required=True)
 
@@ -24228,6 +24317,13 @@ def _handle_ambient_cmd(args: argparse.Namespace, repo_root: Path) -> int:
             dec_part = f" decision={res['decision_id']}" if res.get("decision_id") else ""
             print(f"ambient answer {res['conflict_id']}: status={res['status']}{dec_part}")
         return 0
+
+    if cmd == "route-check":
+        import cns_selforg as _cns_selforg  # noqa: PLC0415
+
+        if getattr(args, "repo", None) is None:
+            args.repo = repo_root
+        return int(_cns_selforg.cmd_ambient_route_check(args))
 
     return 2
 
@@ -27948,7 +28044,21 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
             or (bool(getattr(args, "consolidate", False)) and not bool(getattr(args, "dry_run", False)))
         )
     if cmd == "ambient":
-        return str(getattr(args, "ambient_cmd", "") or "") not in {"status", "list"}
+        return str(getattr(args, "ambient_cmd", "") or "") not in {"status", "list", "route-check"}
+    if cmd == "portfolio":
+        pcmd = str(getattr(args, "portfolio_cmd", "") or "")
+        if pcmd == "presence":
+            return False
+        if pcmd == "coordinator":
+            return str(getattr(args, "coordinator_action", "") or "") != "status"
+        return True
+    if cmd == "session":
+        return False
+    if cmd == "hooks":
+        hact = str(getattr(args, "hooks_action", "") or "")
+        return hact == "run" and not bool(getattr(args, "dry_run", False))
+    if cmd == "attention":
+        return bool(getattr(args, "ack_id", None) or getattr(args, "resolve_id", None))
     if cmd == "openapi":
         return str(getattr(args, "openapi_cmd", "") or "") not in {"list", "inspect", "operations"}
     if cmd == "mcp":
@@ -28638,6 +28748,33 @@ def _main_bound(
             return int(rc) if isinstance(rc, int) else 0
         if args.cmd == "ambient":
             return _handle_ambient_cmd(args, _resolve_cli_repo_root(getattr(args, "repo", None)))
+        if args.cmd == "portfolio":
+            import cns_selforg as _cns_so  # noqa: PLC0415
+
+            pcmd = str(getattr(args, "portfolio_cmd", "") or "")
+            if pcmd == "presence":
+                return int(_cns_so.cmd_portfolio_presence(args))
+            if pcmd == "forget":
+                return int(_cns_so.cmd_portfolio_forget(args))
+            if pcmd == "coordinator":
+                return int(_cns_so.cmd_portfolio_coordinator(args))
+            return 2
+        if args.cmd == "session":
+            import cns_session as _cns_ses  # noqa: PLC0415
+
+            if str(getattr(args, "session_cmd", "") or "") == "title":
+                return int(_cns_ses.cmd_session_title(args))
+            return 2
+        if args.cmd == "hooks":
+            import cns_hooks as _cns_hk_cli  # noqa: PLC0415
+
+            if getattr(args, "repo", None) is None:
+                args.repo = _resolve_cli_repo_root(None)
+            return int(_cns_hk_cli.cmd_hooks(args))
+        if args.cmd == "attention":
+            import cns_attention as _cns_att_cli  # noqa: PLC0415
+
+            return int(_cns_att_cli.cmd_attention(args, epic_mod=sys.modules[__name__]))
         if args.cmd == "openapi":
             return _handle_openapi_cmd(args, _resolve_cli_repo_root(getattr(args, "repo", None)))
         if args.cmd == "verify-roundtrip":
@@ -28804,6 +28941,13 @@ def _main_bound(
                 print(_eos_init.format_init_summary(res))
                 if not res.get("ok") and res.get("error"):
                     print(f"error: {res['error']}", file=sys.stderr)
+            if res.get("ok") and not eff_dry_run and not getattr(args, "uninstall", False):
+                try:
+                    import cns_selforg as _cns_so_init  # noqa: PLC0415
+
+                    _cns_so_init.auto_register_repo(target_root)
+                except Exception:  # noqa: BLE001
+                    pass
             return int(res.get("exit_code", 0 if res.get("ok") else 1))
         if args.cmd == "upgrade-profile":
             import cns_init as _cns_init_up
@@ -31780,6 +31924,12 @@ def _main_bound(
                 )
                 return 0
             if args.site_cmd == "serve":
+                try:
+                    import cns_selforg as _cns_so_srv  # noqa: PLC0415
+
+                    _cns_so_srv.auto_register_repo(repo_root)
+                except Exception:  # noqa: BLE001
+                    pass
                 cns_site.serve_site(
                     repo_root,
                     host=args.host,
@@ -36915,6 +37065,13 @@ def _main_bound(
                 _cns_hk.maybe_run_trigger(_hk_root, trigger="post_checkpoint", apply=True)
             except Exception as _hk_exc:  # noqa: BLE001
                 print(f"WARN: post_checkpoint housekeeping skipped ({_hk_exc})", file=sys.stderr)
+            try:
+                import cns_selforg as _cns_so_cp  # noqa: PLC0415
+
+                _cp_root = shared_epic.repo_root or find_repo_root(shared_epic.root) or shared_epic.root
+                _cns_so_cp.auto_register_repo(_cp_root)
+            except Exception:  # noqa: BLE001
+                pass
             return code
         if args.cmd == "state":
             for banner in _format_active_banners(shared_epic):
@@ -37259,6 +37416,23 @@ def _main_bound(
                             print(dline)
                     except Exception:  # noqa: BLE001
                         pass
+            if int(vres["exit_code"]) != 0:
+                try:
+                    import cns_hooks as _cns_hooks_vf  # noqa: PLC0415
+
+                    _vf_root = shared_epic.repo_root or find_repo_root(shared_epic.root) or shared_epic.root
+                    _cns_hooks_vf.dispatch_repo_hook(
+                        _vf_root,
+                        "on_verify_fail",
+                        {
+                            "epic": shared_epic.name,
+                            "card_id": str(vres.get("card_id") or args.id),
+                            "exit_code": int(vres["exit_code"]),
+                            "visibility": "public",
+                        },
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             return 0 if vres["exit_code"] == 0 else int(vres["exit_code"])
         if args.cmd == "review-packet":
             import cns_blind_review as _cns_br  # noqa: PLC0415

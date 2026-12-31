@@ -166,6 +166,11 @@ CORE_REQUIRED_EOS_FILES: tuple[str, ...] = (
     "cns_doctor.py",
     "cns_version.py",
     "cns_webhooks.py",
+    "cns_hooks.py",
+    "cns_selforg.py",
+    "cns_session.py",
+    "cns_attention.py",
+    "cns_nav_registry.py",
     "streams.py",
     "_atomic.py",
 )

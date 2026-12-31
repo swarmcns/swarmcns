@@ -739,7 +739,7 @@ def discover_repo_local_rules(
         try:
             raw_bytes = _spi_read_bytes(resolved, repo_root=root, max_bytes=MAX_RULE_FILE_BYTES)
             text = raw_bytes.decode("utf-8", errors="replace")
-        except OSError:
+        except Exception:  # noqa: BLE001 - OSError or StorageError on locked/redacted mount
             rejected.append({"rel_path": rel_posix, "reason": "unreadable_path"})
             continue
 

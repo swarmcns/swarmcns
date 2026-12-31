@@ -342,6 +342,7 @@ def _collect_direct_mentions(
     local_acks: set[str],
     *,
     exclude_private: bool = False,
+    terminal_epic_ids: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     try:
@@ -367,12 +368,21 @@ def _collect_direct_mentions(
             continue
         if row.get("acked") is True or str(row.get("status") or "").strip().lower() in ("acked", "resolved"):
             continue
+        kind_l = str(row.get("kind") or "mention").strip().lower()
+        author_l = str(row.get("from_agent") or row.get("from") or "").strip().lower()
+        if kind_l in ("ambient_conflict_resolved", "answer") and author_l in ("owner", "human"):
+            continue
+        if kind_l == "ambient_conflict_resolved":
+            continue
+        epic_ref = str(row.get("epic") or row.get("to_epic") or "").strip()
+        if epic_ref and epic_ref in terminal_epic_ids:
+            continue
         seen.add(mid)
         out.append(
             {
                 "id": mid,
                 "category": "direct_mentions",
-                "epic": str(row.get("epic") or row.get("to_epic") or "").strip() or None,
+                "epic": epic_ref or None,
                 "card": str(row.get("card") or "").strip() or None,
                 "kind": str(row.get("kind") or "mention").strip().lower(),
                 "status": "unread",
@@ -537,11 +547,19 @@ def collect_owner_attention(
     root = cns_board.resolve_primary_repo_root(repo_root)
     eff_excl = bool(exclude_private) or (viewer is not None and not viewer.can_see("local_private"))
     epics = _iter_repo_epic_dirs(root, include_private=not eff_excl, epic_mod=epic_mod)
+    terminal_epic_ids = frozenset(
+        eid for eid, ep_dir, meta in epics if _is_epic_terminal(root, ep_dir, meta)
+    )
     local_acks = _load_local_acks(root)
 
     cats: dict[str, list[dict[str, Any]]] = {
         "owner_inbox": _collect_owner_inbox(root, epics, local_acks, epic_mod=epic_mod),
-        "direct_mentions": _collect_direct_mentions(root, local_acks, exclude_private=eff_excl),
+        "direct_mentions": _collect_direct_mentions(
+            root,
+            local_acks,
+            exclude_private=eff_excl,
+            terminal_epic_ids=terminal_epic_ids,
+        ),
         "decisions": _collect_open_decisions(root, epics, local_acks),
         "action_approvals": _collect_action_approvals(root, local_acks, viewer=viewer, exclude_private=eff_excl),
         "awaiting_owner": _collect_awaiting_owner_cards(root, epics, local_acks),

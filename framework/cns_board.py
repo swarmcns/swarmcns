@@ -5500,6 +5500,24 @@ def post_message(
     if pinned_warning_info is not None:
         entry = dict(entry)
         entry["pinned_warning"] = pinned_warning_info
+    if str(entry.get("kind") or "").strip().lower() == "handoff":
+        try:
+            import cns_hooks as _cns_hooks_bd  # noqa: PLC0415
+
+            _cns_hooks_bd.dispatch_repo_hook(
+                root,
+                "on_board_handoff",
+                {
+                    "message_id": str(entry.get("id") or ""),
+                    "from_agent": str(entry.get("from_agent") or ""),
+                    "to": str(entry.get("to") or ""),
+                    "epic": str(entry.get("epic") or ""),
+                    "priority": str(entry.get("priority") or "normal"),
+                    "visibility": "private" if bool(entry.get("private")) else "public",
+                },
+            )
+        except Exception:  # noqa: BLE001
+            pass
     return entry
 
 
