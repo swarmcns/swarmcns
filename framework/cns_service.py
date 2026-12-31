@@ -341,6 +341,52 @@ def _assert_safe_dir_and_dest(target_dir: Path, filename: str | None = None) -> 
     return dest
 
 
+def read_pinned_runtime_python(
+    *,
+    home_dir: Path | str | None = None,
+    cns_home: Path | str | None = None,
+) -> str:
+    """Read the pinned Python runtime from ``~/.cns/runtime.json`` (non-symlink validated).
+
+    Falls back to ``sys.executable`` when missing, symlinked, unreadable, or invalid.
+    """
+    fallback = sys.executable or "python3"
+    if cns_home is not None:
+        base_dir = Path(cns_home).expanduser()
+    elif home_dir is not None:
+        base_dir = Path(home_dir).expanduser() / ".cns"
+    else:
+        env_home = (os.environ.get("CNS_GLOBAL_HOME") or os.environ.get("EOS_GLOBAL_HOME") or "").strip()
+        base_dir = Path(env_home).expanduser() if env_home else (Path.home() / ".cns")
+    if base_dir.is_symlink():
+        return fallback
+    pin_path = base_dir / "runtime.json"
+    if pin_path.is_symlink() or not pin_path.is_file():
+        return fallback
+    try:
+        import json as _json  # noqa: PLC0415
+
+        data = _json.loads(pin_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return fallback
+    if not isinstance(data, dict):
+        return fallback
+    raw_py = data.get("runtime_python")
+    if not isinstance(raw_py, str):
+        return fallback
+    clean_py = raw_py.strip()
+    if not clean_py or _has_control_chars(clean_py) or "\x00" in clean_py:
+        return fallback
+    if _is_ephemeral_package_path(clean_py):
+        return fallback
+    py_path = Path(clean_py)
+    if not py_path.is_absolute() or py_path.is_symlink() or not py_path.is_file():
+        return fallback
+    if not os.access(py_path, os.X_OK):
+        return fallback
+    return str(py_path)
+
+
 def _resolve_portable_eos_command(
     root: Path,
     *,
@@ -356,7 +402,13 @@ def _resolve_portable_eos_command(
             raise ServiceValidationError(f"Refusing ephemeral cache path for cns_bin: {tok!r}")
         return [tok]
 
-    py_cand = _validate_token(python_executable or sys.executable or "python3", label="python_executable")
+    default_py = (
+        python_executable
+        or read_pinned_runtime_python(home_dir=home_dir)
+        or sys.executable
+        or "python3"
+    )
+    py_cand = _validate_token(default_py, label="python_executable")
     if _is_ephemeral_package_path(py_cand):
         raise ServiceValidationError(f"Refusing ephemeral cache path for python_executable: {py_cand!r}")
     if epic_script is not None:

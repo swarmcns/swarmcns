@@ -8685,10 +8685,50 @@ def _sanitize_extension_tabs(raw_tabs: list[dict[str, Any]] | tuple[dict[str, An
     return tabs_out
 
 
+_EXT_TAB_DIAGNOSTICS_LOCK = threading.Lock()
+_LAST_EXT_TAB_DIAGNOSTICS: dict[str, list[dict[str, Any]]] = {}
+_HINT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_PORTFOLIO_CSRF_DOMAIN = b"cns:portfolio-csrf-domain:v1"
+
+
+_DIAG_SECRET_FALLBACK_RE = re.compile(
+    r"(?i)(?:bearer\s+[A-Za-z0-9._\-+/=]{8,}|(?:sk|ghp|gho|ghs|glpat|xoxb|xoxp|AKIA)[A-Za-z0-9_\-]{8,}|(?:token|secret|password|api[_-]?key)\s*[:=]\s*[^\s,;'\"`]+)"
+)
+
+
+def _redact_ext_diag_reason(exc_or_msg: Any) -> str:
+    raw = str(exc_or_msg or "").strip()
+    if not raw:
+        return ""
+    msg = cns_secret_patterns.redact_secrets(raw)
+    msg = _DIAG_SECRET_FALLBACK_RE.sub("[REDACTED]", msg)
+    if cns_rewind is not None:
+        msg = cns_rewind.strip_host_paths(msg)
+    if len(msg) > 280:
+        msg = msg[:277] + "..."
+    return msg
+
+
+def _record_ext_tab_diagnostic(repo_key: str, entry: dict[str, Any]) -> None:
+    with _EXT_TAB_DIAGNOSTICS_LOCK:
+        bucket = _LAST_EXT_TAB_DIAGNOSTICS.setdefault(repo_key, [])
+        bucket.append(entry)
+        if len(bucket) > 32:
+            del bucket[:-32]
+
+
+def _get_ext_tab_diagnostics(repo_key: str) -> list[dict[str, Any]]:
+    with _EXT_TAB_DIAGNOSTICS_LOCK:
+        return [dict(item) for item in _LAST_EXT_TAB_DIAGNOSTICS.get(repo_key, ())]
+
+
 def _collect_extension_tabs_for_repo(
     repo_root: Path | str | None,
     *,
     viewer: Any = None,
+    scope: str = "repo",
+    portfolio_repos: Sequence[Mapping[str, Any] | str] | None = None,
+    diagnostics_out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     ext_mod = _load_cns_extensions()
     if ext_mod is None or not ext_mod.has_installed_extensions():
@@ -8706,13 +8746,34 @@ def _collect_extension_tabs_for_repo(
                 has_no_disk_idx = bool(fr_mod.viewer_has_no_disk_index_mount(repo_root, viewer=viewer))
             except Exception:  # noqa: BLE001
                 has_no_disk_idx = False
+    repo_key = str(Path(repo_root).expanduser().resolve()) if repo_root is not None else "<global>"
+    with _EXT_TAB_DIAGNOSTICS_LOCK:
+        _LAST_EXT_TAB_DIAGNOSTICS[repo_key] = []
     try:
         raw_tabs = ext_mod.collect_dashboard_tabs(
             repo_root=repo_root,
             viewer_scopes=viewer_scopes,
             has_no_disk_index_mount=has_no_disk_idx,
+            scope=scope,
+            portfolio_repos=portfolio_repos,
         )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        diag_entry = {
+            "name": "<dashboard_tabs>",
+            "hook": "register_dashboard_tabs",
+            "scope": str(scope or "repo"),
+            "status": "error_load",
+            "reason": _redact_ext_diag_reason(exc),
+        }
+        _record_ext_tab_diagnostic(repo_key, diag_entry)
+        if diagnostics_out is not None:
+            diagnostics_out.append(diag_entry)
+        logging.getLogger(__name__).warning(
+            "Extension dashboard tab collection failed (%s, scope=%s): %s",
+            repo_key,
+            scope,
+            diag_entry["reason"],
+        )
         return []
     return _sanitize_extension_tabs(raw_tabs)
 
@@ -14835,6 +14896,20 @@ def _lazy_import_framework_module(name: str) -> Any | None:
             return _ini_mod2
         except ImportError:
             return None
+    if name == "cns_scale_advisor":
+        try:
+            if __package__:
+                from . import cns_scale_advisor as _sa_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _sa_mod
+        except ImportError:
+            pass
+        try:
+            import cns_scale_advisor as _sa_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _sa_mod2
+        except ImportError:
+            return None
     return None
 
 
@@ -15681,6 +15756,8 @@ def create_live_server(
         import epic as epic_mod
 
     boot_secret = secrets.token_bytes(32)
+    # Domain-separated CSRF token strictly distinct from every per-repo slug token.
+    portfolio_csrf_token = hmac.new(boot_secret, _PORTFOLIO_CSRF_DOMAIN, hashlib.sha256).hexdigest()
     server_boot_id = secrets.token_hex(8)
     boot_eos_version = _read_disk_eos_version()
     boot_assets_sig = _compute_assets_sig()
@@ -17316,6 +17393,52 @@ def create_live_server(
                 return None
             return parsed
 
+        def _check_portfolio_csrf(self, *, endpoint_class: str = "mutating") -> bool:
+            header_tok = (self.headers.get("X-SwarmCNS-CSRF") or self.headers.get("X-EOS-CSRF") or "").strip()
+            if not header_tok or not secrets.compare_digest(header_tok, portfolio_csrf_token):
+                self._send_json(
+                    403,
+                    {
+                        "error": "invalid_csrf",
+                        "scope": "portfolio",
+                        "message": "Missing or invalid portfolio X-SwarmCNS-CSRF token.",
+                        "server_boot_id": server_boot_id,
+                    },
+                )
+                return False
+            sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+                self._send_json(
+                    403,
+                    {
+                        "error": "invalid_origin",
+                        "message": f"Cross-origin Sec-Fetch-Site ({sec_fetch_site!r}) refused.",
+                    },
+                )
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                parsed_o = urllib.parse.urlsplit(origin)
+                if parsed_o.scheme not in ("http", "https") or parsed_o.hostname not in LOOPBACK_HOSTS:
+                    self._send_json(
+                        403,
+                        {"error": "invalid_origin", "message": "Cross-origin requests are refused."},
+                    )
+                    return False
+                host_port = _extract_host_port(self.headers.get("Host") or "")
+                expected_port = host_port if host_port is not None else int(self.server.server_address[1])
+                origin_port = parsed_o.port or (443 if parsed_o.scheme == "https" else 80)
+                if origin_port != expected_port:
+                    self._send_json(
+                        403,
+                        {
+                            "error": "invalid_origin",
+                            "message": f"Cross-port loopback Origin (port {origin_port} != {expected_port}) refused.",
+                        },
+                    )
+                    return False
+            return True
+
         def _check_csrf(self, ctx: _RepoContext, *, endpoint_class: str = "mutating") -> bool:
             trust_s = "untrusted" if ctx.forced_readonly else "trusted"
             header_tok = (self.headers.get("X-SwarmCNS-CSRF") or self.headers.get("X-EOS-CSRF") or "").strip()
@@ -17659,7 +17782,127 @@ def create_live_server(
                 return
 
             if parsed.path == "/api/portfolio":
-                repos_summary = [c.portfolio_summary() for c in repo_registry.values()]
+                ext_mod = _load_cns_extensions()
+                repos_summary: list[dict[str, Any]] = []
+                for c in repo_registry.values():
+                    anchor_ok = True
+                    anchor_reason = ""
+                    if ext_mod is not None and hasattr(ext_mod, "verify_local_trust_anchor"):
+                        try:
+                            anchor_res = ext_mod.verify_local_trust_anchor(repo_root=c.repo_root)
+                            anchor_ok = bool(anchor_res.get("ok"))
+                            if not anchor_ok:
+                                anchor_reason = _redact_ext_diag_reason(anchor_res.get("reason") or "trust_anchor_failed")
+                        except Exception as exc:  # noqa: BLE001
+                            anchor_ok = False
+                            anchor_reason = _redact_ext_diag_reason(exc)
+                    try:
+                        tile = c.portfolio_summary()
+                    except Exception as exc:  # noqa: BLE001
+                        tile = {
+                            "repo_id": c.repo_id,
+                            "repo_name": c.repo_name,
+                            "writable": False,
+                            "forced_readonly": True,
+                            "untrusted_forced_readonly": True,
+                            "trust_status": "quarantined",
+                            "trust_warnings": [_redact_ext_diag_reason(exc)],
+                            "counts": {},
+                            "active_swarms": 0,
+                            "open_bugs": 0,
+                            "unread_attention": 0,
+                            "sentinels": [],
+                            "snapshot_hash": "",
+                        }
+                        anchor_ok = False
+                        anchor_reason = _redact_ext_diag_reason(exc)
+                    if not anchor_ok:
+                        tile["writable"] = False
+                        tile["forced_readonly"] = True
+                        tile["untrusted_forced_readonly"] = True
+                        tile["trust_status"] = "quarantined"
+                        tile["tile_quarantined"] = True
+                        tile["trust_anchor_ok"] = False
+                        if anchor_reason:
+                            warns = list(tile.get("trust_warnings") or [])
+                            if anchor_reason not in warns:
+                                warns.append(anchor_reason)
+                            tile["trust_warnings"] = warns
+                    else:
+                        tile["tile_quarantined"] = False
+                        tile["trust_anchor_ok"] = True
+                    repos_summary.append(tile)
+
+                pf_tab_diags: list[dict[str, Any]] = []
+                pf_tabs: list[dict[str, Any]] = []
+                ext_diag: dict[str, Any]
+                if ext_mod is not None:
+                    pf_tabs = _collect_extension_tabs_for_repo(
+                        primary_ctx.repo_root,
+                        viewer=primary_ctx.viewer,
+                        scope="portfolio",
+                        portfolio_repos=repos_summary,
+                        diagnostics_out=pf_tab_diags,
+                    )
+                    if hasattr(ext_mod, "collect_extension_diagnostics"):
+                        try:
+                            ext_diag = dict(ext_mod.collect_extension_diagnostics(repo_root=primary_ctx.repo_root))
+                        except Exception as exc:  # noqa: BLE001
+                            ext_diag = {
+                                "ok": False,
+                                "api_version": getattr(ext_mod, "EXTENSION_API_VERSION", "1.4"),
+                                "runtime_python": sys.executable or "python3",
+                                "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+                                "runtime_source": "sys_executable",
+                                "loaded_count": 0,
+                                "skipped_count": 0,
+                                "errored_count": 1,
+                                "loaded": [],
+                                "skipped": [],
+                                "errored": [{"name": "<diagnostics>", "status": "error_load", "reason": _redact_ext_diag_reason(exc)}],
+                                "hook_errors": [],
+                            }
+                    else:
+                        ext_diag = {
+                            "ok": True,
+                            "api_version": getattr(ext_mod, "EXTENSION_API_VERSION", "1.4"),
+                            "runtime_python": sys.executable or "python3",
+                            "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+                            "runtime_source": "sys_executable",
+                            "loaded_count": 0,
+                            "skipped_count": 0,
+                            "errored_count": 0,
+                            "loaded": [],
+                            "skipped": [],
+                            "errored": [],
+                            "hook_errors": [],
+                        }
+                else:
+                    ext_diag = {
+                        "ok": True,
+                        "api_version": "1.4",
+                        "runtime_python": sys.executable or "python3",
+                        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+                        "runtime_source": "sys_executable",
+                        "loaded_count": 0,
+                        "skipped_count": 0,
+                        "errored_count": 0,
+                        "loaded": [],
+                        "skipped": [],
+                        "errored": [],
+                        "hook_errors": [],
+                    }
+                # Merge any tab diagnostics captured on repo contexts.
+                extra_tab_diags = list(pf_tab_diags)
+                for c in repo_registry.values():
+                    extra_tab_diags.extend(_get_ext_tab_diagnostics(str(c.repo_root.resolve())))
+                if extra_tab_diags:
+                    merged_errored = list(ext_diag.get("errored") or [])
+                    merged_errored.extend(extra_tab_diags)
+                    ext_diag["errored"] = merged_errored
+                    ext_diag["errored_count"] = len(merged_errored)
+                    ext_diag["ok"] = False
+
                 self._send_json(
                     200,
                     {
@@ -17667,9 +17910,20 @@ def create_live_server(
                         "active_repo": default_repo_id,
                         "is_multi_repo": is_multi_repo,
                         "repos": repos_summary,
+                        "portfolio_tabs": pf_tabs,
+                        "portfolio_csrf_token": portfolio_csrf_token,
+                        "runtime_python": ext_diag.get("runtime_python") or sys.executable or "python3",
+                        "python_version": ext_diag.get("python_version") or "",
+                        "extension_diagnostics": ext_diag,
                     },
                     head_only=head_only,
                 )
+                return
+
+            if parsed.path.startswith("/api/portfolio/ext/"):
+                if self._try_dispatch_portfolio_extension_route("GET", parsed.path, qs=qs, head_only=head_only):
+                    return
+                self._send_json(404, {"ok": False, "error": "not_found"}, head_only=head_only)
                 return
 
             if parsed.path.startswith("/r/"):
@@ -21999,6 +22253,56 @@ def create_live_server(
                 )
                 self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                 return
+            if route_path == "/api/hints":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                ini_mod = _lazy_import_framework_module("cns_init")
+                hints_state: dict[str, Any] = {"schema_version": 1, "global_last_shown_epoch": 0.0, "hints": {}}
+                if ini_mod is not None and hasattr(ini_mod, "load_hints_state"):
+                    try:
+                        loaded_hs = ini_mod.load_hints_state(ctx.repo_root, viewer=req_viewer)
+                        if isinstance(loaded_hs, dict):
+                            hints_state = loaded_hs
+                    except Exception:  # noqa: BLE001
+                        pass
+                dismissed_ids = sorted(
+                    str(hid)
+                    for hid, hmeta in (hints_state.get("hints") or {}).items()
+                    if isinstance(hmeta, dict) and hmeta.get("dismissed")
+                )
+                scale_advisories: list[dict[str, Any]] = []
+                sa_mod = _lazy_import_framework_module("cns_scale_advisor")
+                if sa_mod is not None and hasattr(sa_mod, "evaluate_scale_advisories"):
+                    try:
+                        raw_adv = sa_mod.evaluate_scale_advisories(
+                            ctx.repo_root,
+                            viewer=req_viewer,
+                            exclude_private=bool(req_excl),
+                        )
+                        if isinstance(raw_adv, list):
+                            scale_advisories = [a for a in raw_adv if isinstance(a, dict)]
+                    except Exception as exc:  # noqa: BLE001
+                        logging.getLogger(__name__).warning(
+                            "Scale advisor evaluation failed for %s: %s",
+                            ctx.repo_id,
+                            _redact_ext_diag_reason(exc),
+                        )
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "repo_id": ctx.repo_id,
+                        "dismissed_ids": dismissed_ids,
+                        "scale_advisories": scale_advisories,
+                        "hints": scale_advisories,
+                    },
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
             if route_path.startswith("/api/ext/"):
                 if self._try_dispatch_extension_route(ctx, "GET", route_path, qs=qs, head_only=head_only):
                     return
@@ -22013,10 +22317,19 @@ def create_live_server(
             route_path: str,
             qs: dict[str, list[str]] | None = None,
             body: dict[str, Any] | None = None,
+            viewer: Any = None,
+            scope: str = "repo",
         ) -> tuple[int, dict[str, Any]]:
             handler = route_spec.get("handler")
             if not callable(handler):
                 return 404, {"ok": False, "error": "extension_handler_missing"}
+            # Only expose repo-scoped CSRF tokens for trusted (non-quarantined) repos.
+            trusted_repo_csrf_tokens = {
+                rid: c.csrf_token
+                for rid, c in repo_registry.items()
+                if (not c.forced_readonly) and c.trust_status != "quarantined"
+            }
+            eff_viewer = viewer if viewer is not None else ctx.viewer
             context_obj: dict[str, Any] = {
                 "repo_root": str(ctx.repo_root),
                 "repo_id": ctx.repo_id,
@@ -22024,8 +22337,14 @@ def create_live_server(
                 "writable": bool(ctx.writable),
                 "method": method,
                 "path": route_path,
+                "scope": scope,
                 "query": {k: list(v) for k, v in (qs or {}).items()},
                 "body": dict(body) if isinstance(body, dict) else {},
+                "viewer": eff_viewer,
+                "writable_repos": [rid for rid, c in repo_registry.items() if c.writable],
+                "cns_repo_csrf_tokens": trusted_repo_csrf_tokens,
+                "portfolio_csrf_token": portfolio_csrf_token,
+                "portfolio_repos": [c.portfolio_runtime_item() for c in repo_registry.values()],
             }
             try:
                 sig = inspect.signature(handler)
@@ -22163,10 +22482,31 @@ def create_live_server(
             if matched is None:
                 return False
             if method == "POST":
-                if not ctx.writable:
+                endpoint_cls = str(matched.get("endpoint_class") or "mutating").strip().lower()
+                if endpoint_cls not in ("read_post", "mutating"):
+                    endpoint_cls = "mutating"
+                trust_s = "untrusted" if ctx.forced_readonly else "trusted"
+                header_tok = (self.headers.get("X-SwarmCNS-CSRF") or self.headers.get("X-EOS-CSRF") or "").strip()
+                # Strictly require repo-scoped CSRF token (portfolio_csrf_token never matches).
+                csrf_match = bool(header_tok) and secrets.compare_digest(header_tok, ctx.csrf_token)
+                gate = evaluate_portfolio_http_gate(
+                    trust_s,
+                    bool(ctx.writable),
+                    "post",
+                    endpoint_cls,
+                    csrf_match,
+                    True,
+                )
+                if gate == "deny_405":
                     self._send_readonly_error(ctx, "execute extension action")
                     return True
-                if not self._check_csrf(ctx):
+                if gate == "deny_403":
+                    if not self._check_csrf(ctx, endpoint_class=endpoint_cls):
+                        return True
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Extension route denied."})
+                    return True
+                # Defense-in-depth Origin / Sec-Fetch-Site validation
+                if not self._check_csrf(ctx, endpoint_class=endpoint_cls):
                     return True
                 try:
                     raw_len = int(self.headers.get("Content-Length") or "0")
@@ -22179,12 +22519,89 @@ def create_live_server(
                     if body is None:
                         return True
                 st_code, out_payload = self._invoke_extension_handler(
-                    ctx, matched, method="POST", route_path=route_path, qs=qs, body=body
+                    ctx, matched, method="POST", route_path=route_path, qs=qs, body=body, scope="repo"
                 )
                 self._send_json(st_code, out_payload, head_only=head_only)
                 return True
             st_code, out_payload = self._invoke_extension_handler(
-                ctx, matched, method=method, route_path=route_path, qs=qs, body=None
+                ctx, matched, method=method, route_path=route_path, qs=qs, body=None, scope="repo"
+            )
+            self._send_json(st_code, out_payload, head_only=head_only)
+            return True
+
+        def _try_dispatch_portfolio_extension_route(
+            self,
+            method: str,
+            route_path: str,
+            *,
+            qs: dict[str, list[str]] | None = None,
+            head_only: bool = False,
+        ) -> bool:
+            ext_mod = _load_cns_extensions()
+            if ext_mod is None or not ext_mod.has_installed_extensions():
+                return False
+            try:
+                routes = ext_mod.collect_dashboard_routes(repo_root=primary_ctx.repo_root, scope="portfolio")
+            except Exception as exc:  # noqa: BLE001
+                err_msg = _redact_ext_diag_reason(exc)
+                self._send_json(500, {"ok": False, "error": "extension_discovery_error", "message": err_msg}, head_only=head_only)
+                return True
+            matched = next(
+                (r for r in routes if r.get("method") == method and r.get("path") == route_path),
+                None,
+            )
+            if matched is None:
+                return False
+            if method == "POST":
+                endpoint_cls = str(matched.get("endpoint_class") or "mutating").strip().lower()
+                if endpoint_cls not in ("read_post", "mutating"):
+                    endpoint_cls = "mutating"
+                any_writable = any(c.writable for c in repo_registry.values())
+                header_tok = (self.headers.get("X-SwarmCNS-CSRF") or self.headers.get("X-EOS-CSRF") or "").strip()
+                csrf_match = bool(header_tok) and secrets.compare_digest(header_tok, portfolio_csrf_token)
+                gate = evaluate_portfolio_http_gate(
+                    "trusted",
+                    any_writable,
+                    "post",
+                    endpoint_cls,
+                    csrf_match,
+                    True,
+                )
+                if gate == "deny_405":
+                    self._send_json(
+                        405,
+                        {
+                            "ok": False,
+                            "error": "read_only_server",
+                            "scope": "portfolio",
+                            "message": "No writable repositories available for mutating portfolio extension route.",
+                        },
+                    )
+                    return True
+                if gate == "deny_403":
+                    if not self._check_portfolio_csrf(endpoint_class=endpoint_cls):
+                        return True
+                    self._send_json(403, {"ok": False, "error": "forbidden", "scope": "portfolio"})
+                    return True
+                if not self._check_portfolio_csrf(endpoint_class=endpoint_cls):
+                    return True
+                try:
+                    raw_len = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    raw_len = -1
+                if raw_len == 0:
+                    body: dict[str, Any] | None = {}
+                else:
+                    body = self._read_json_body()
+                    if body is None:
+                        return True
+                st_code, out_payload = self._invoke_extension_handler(
+                    primary_ctx, matched, method="POST", route_path=route_path, qs=qs, body=body, scope="portfolio"
+                )
+                self._send_json(st_code, out_payload, head_only=head_only)
+                return True
+            st_code, out_payload = self._invoke_extension_handler(
+                primary_ctx, matched, method=method, route_path=route_path, qs=qs, body=None, scope="portfolio"
             )
             self._send_json(st_code, out_payload, head_only=head_only)
             return True
@@ -22261,6 +22678,12 @@ def create_live_server(
             if not self._check_host():
                 return
             parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path.startswith("/api/portfolio/ext/"):
+                qs_pf = urllib.parse.parse_qs(parsed.query)
+                if self._try_dispatch_portfolio_extension_route("POST", parsed.path, qs=qs_pf, head_only=False):
+                    return
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
             if parsed.path.startswith("/api/repos/"):
                 rest = parsed.path[len("/api/repos/"):]
                 req_repo, sep, subpath = rest.partition("/")
@@ -28344,6 +28767,44 @@ def create_live_server(
                 )
                 return
 
+            if route_path == "/api/hints/dismiss":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "dismiss hint")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                hint_id = str(body.get("hint_id") or "").strip()
+                if not _HINT_ID_RE.match(hint_id):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_hint_id", "message": "Provide a valid hint_id."},
+                    )
+                    return
+                ini_mod = _lazy_import_framework_module("cns_init")
+                if ini_mod is None or not hasattr(ini_mod, "dismiss_hint"):
+                    self._send_json(503, {"ok": False, "error": "hints_module_unavailable"})
+                    return
+                try:
+                    res = ini_mod.dismiss_hint(ctx.repo_root, hint_id)
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(500, {"ok": False, "error": "dismiss_failed", "message": _redact_ext_diag_reason(exc)})
+                    return
+                ctx.invalidate_cache()
+                self._send_json(
+                    200,
+                    {
+                        "ok": bool(res.get("ok", True)) if isinstance(res, dict) else True,
+                        "repo_id": ctx.repo_id,
+                        "hint_id": hint_id,
+                        "dismissed": list(res.get("dismissed") or [hint_id]) if isinstance(res, dict) else [hint_id],
+                    },
+                    cache_control="no-store",
+                )
+                return
+
             self._handle_post_fallback(ctx, route_path, qs=urllib.parse.parse_qs(parsed.query))
 
         def do_PUT(self) -> None:
@@ -28365,9 +28826,10 @@ def create_live_server(
             self._send_json(403 if gate == "deny_403" else 405, {"error": "method_not_allowed"})
 
     server = _ThreadedHTTPServer((host, port), _Handler)
-    # Expose token, per-repo tokens, registry, & boot_id on server object for local verification tests
+    # Expose token, per-repo tokens, domain-separated portfolio token, registry, & boot_id on server object for local verification tests
     server.cns_csrf_token = primary_ctx.csrf_token  # type: ignore[attr-defined]
     server.cns_repo_csrf_tokens = {rid: c.csrf_token for rid, c in repo_registry.items()}  # type: ignore[attr-defined]
+    server.cns_portfolio_csrf_token = portfolio_csrf_token  # type: ignore[attr-defined]
     server.cns_repo_registry = repo_registry  # type: ignore[attr-defined]
     server.cns_boot_id = server_boot_id  # type: ignore[attr-defined]
     prewarm_stop = threading.Event()

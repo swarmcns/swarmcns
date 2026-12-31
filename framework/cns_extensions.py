@@ -1,7 +1,7 @@
 """Core Extension & Substrate SPI Hook Boundary for SwarmCNS.
 
-Pure Python stdlib Service Provider Interface (``EXTENSION_API_VERSION = "1.3"``,
-backwards-compatible with ``"1.0"``, ``"1.1"``, and ``"1.2"``)
+Pure Python stdlib Service Provider Interface (``EXTENSION_API_VERSION = "1.4"``,
+backwards-compatible with ``"1.0"``, ``"1.1"``, ``"1.2"``, and ``"1.3"``)
 enabling external packages depending on ``swarmcns`` (``pip install swarmcns``)
 to register extensions via ``importlib.metadata.entry_points`` using the
 canonical ``"swarmcns.plugins"`` group (with ``"cns_extensions"`` fallback) or
@@ -45,11 +45,13 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import re
 import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import AbstractSet, Any, Callable, Mapping, Sequence
 from urllib.parse import unquote, urlparse
 
@@ -86,7 +88,7 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_trust = None  # type: ignore[assignment]
 
 
-EXTENSION_API_VERSION: str = "1.3"
+EXTENSION_API_VERSION: str = "1.4"
 EXTENSION_API_MAJOR: int = 1
 CANONICAL_PLUGIN_ENTRY_POINT_GROUP: str = "swarmcns.plugins"
 EXTENSION_ENTRY_POINT_GROUP: str = "cns_extensions"
@@ -94,7 +96,20 @@ PLUGIN_ENTRY_POINT_GROUPS: tuple[str, ...] = (
     CANONICAL_PLUGIN_ENTRY_POINT_GROUP,
     EXTENSION_ENTRY_POINT_GROUP,
 )
-SUPPORTED_EXTENSION_API_VERSIONS: tuple[str, ...] = ("1.0", "1.1", "1.2", "1.3")
+SUPPORTED_EXTENSION_API_VERSIONS: tuple[str, ...] = ("1.0", "1.1", "1.2", "1.3", "1.4")
+VALID_DASHBOARD_TAB_SCOPES: tuple[str, ...] = ("repo", "portfolio")
+VALID_ROUTE_ENDPOINT_CLASSES: tuple[str, ...] = ("read_query", "read_post", "mutating")
+VALID_PORTFOLIO_EXT_ROUTE_DECISIONS: tuple[str, ...] = (
+    "allow",
+    "deny_in_repo",
+    "deny_unallowlisted",
+    "deny_trust_pin",
+    "deny_scope_mismatch",
+    "deny_method",
+    "deny_csrf_missing",
+    "deny_csrf_domain_mismatch",
+    "deny_readonly",
+)
 
 BUILTIN_STORAGE_BACKENDS: frozenset[str] = frozenset(
     {
@@ -285,7 +300,13 @@ _SAFE_PLUGIN_ASSET_PATH_RE = re.compile(
     r"^/api/ext/([A-Za-z0-9._-]{1,64})/asset/([A-Za-z0-9._/-]{1,120})$"
 )
 _SAFE_PLUGIN_DATA_PATH_RE = re.compile(
-    r"^/api/(?:ext|lens)/[A-Za-z0-9._~/-]{1,120}$"
+    r"^/api/(?:ext|lens|portfolio/ext)/[A-Za-z0-9._~/-]{1,120}$"
+)
+_SAFE_PORTFOLIO_ROUTE_PATH_RE = re.compile(
+    r"^/api/portfolio/ext/[A-Za-z0-9._~/-]{1,120}$"
+)
+_DIAG_SECRET_FALLBACK_RE = re.compile(
+    r"(?i)(?:bearer\s+[A-Za-z0-9._\-+/=]{8,}|(?:sk|ghp|gho|ghs|glpat|xoxb|xoxp|AKIA)[A-Za-z0-9_\-]{8,}|(?:token|secret|password|api[_-]?key)\s*[:=]\s*[^\s,;'\"`]+)"
 )
 
 _FALLBACK_HUMAN_ONLY_ESCAPE_TOOLS: frozenset[str] = frozenset(
@@ -438,6 +459,7 @@ _EP_CACHE: tuple[Any, ...] | None = None
 _EP_CACHE_READY: bool = False
 _REGISTRY_GENERATION: int = 0
 _LAST_DIAGNOSTICS: list[ExtensionRecord] = []
+_LAST_HOOK_ERRORS: list[dict[str, str]] = []
 
 
 def _normalize_security_name(name: str) -> str:
@@ -570,11 +592,12 @@ def _cached_entry_points(*, refresh: bool = False) -> tuple[Any, ...]:
 
 def clear_extension_cache() -> None:
     """Invalidate cached entry-point discovery and bump the registry generation."""
-    global _EP_CACHE, _EP_CACHE_READY, _REGISTRY_GENERATION, _LAST_DIAGNOSTICS
+    global _EP_CACHE, _EP_CACHE_READY, _REGISTRY_GENERATION, _LAST_DIAGNOSTICS, _LAST_HOOK_ERRORS
     with _LOCK:
         _EP_CACHE = None
         _EP_CACHE_READY = False
         _LAST_DIAGNOSTICS = []
+        _LAST_HOOK_ERRORS = []
         _REGISTRY_GENERATION += 1
 
 
@@ -651,7 +674,7 @@ def unregister_extension(name: str) -> bool:
 
 def clear_registered_extensions() -> None:
     """Clear all programmatically registered extensions and invalidate caches."""
-    global _REGISTRY_GENERATION, _EP_CACHE, _EP_CACHE_READY, _LAST_DIAGNOSTICS
+    global _REGISTRY_GENERATION, _EP_CACHE, _EP_CACHE_READY, _LAST_DIAGNOSTICS, _LAST_HOOK_ERRORS
     with _LOCK:
         _PROGRAMMATIC_EXTENSIONS.clear()
         _ACTION_POLICY_HOOKS.clear()
@@ -662,6 +685,7 @@ def clear_registered_extensions() -> None:
         _EP_CACHE = None
         _EP_CACHE_READY = False
         _LAST_DIAGNOSTICS = []
+        _LAST_HOOK_ERRORS = []
         _REGISTRY_GENERATION += 1
 
 
@@ -2264,6 +2288,209 @@ def _extension_in_allowlist(rec: ExtensionRecord, trust_policy: Mapping[str, Any
     return bool(rec.name in allowed or (rec.package_name and rec.package_name in allowed))
 
 
+def _redact_diagnostic_text(text: Any) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    try:
+        import cns_secret_patterns  # type: ignore[import-not-found]  # noqa: PLC0415
+
+        raw = str(cns_secret_patterns.redact_secrets(raw))
+    except Exception:  # noqa: BLE001
+        pass
+    raw = _DIAG_SECRET_FALLBACK_RE.sub("[REDACTED]", raw)
+    if len(raw) > 280:
+        raw = raw[:277] + "..."
+    return raw
+
+
+def _record_hook_error(extension_name: str, hook_name: str, exc: BaseException) -> None:
+    entry = {
+        "extension": str(extension_name or "<unknown>"),
+        "hook": str(hook_name or ""),
+        "status": "error_load",
+        "reason": _redact_diagnostic_text(exc),
+    }
+    with _LOCK:
+        _LAST_HOOK_ERRORS.append(entry)
+        if len(_LAST_HOOK_ERRORS) > 64:
+            del _LAST_HOOK_ERRORS[:-64]
+
+
+def _read_pinned_runtime_info(
+    *,
+    cns_home: Path | str | None = None,
+) -> dict[str, str]:
+    """Read pinned runtime Python metadata from ``~/.cns/runtime.json`` (non-symlink)."""
+    fallback_py = sys.executable or "python3"
+    fallback_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    if cns_home is not None:
+        base_dir = Path(cns_home).expanduser()
+    else:
+        env_home = (os.environ.get("CNS_GLOBAL_HOME") or os.environ.get("EOS_GLOBAL_HOME") or "").strip()
+        base_dir = Path(env_home).expanduser() if env_home else (Path.home() / ".cns")
+    if not base_dir.is_symlink():
+        pin_path = base_dir / "runtime.json"
+        if not pin_path.is_symlink() and pin_path.is_file():
+            try:
+                data = json.loads(pin_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    raw_py = str(data.get("runtime_python") or "").strip()
+                    raw_ver = str(data.get("python_version") or "").strip()
+                    if raw_py and "\x00" not in raw_py:
+                        return {
+                            "runtime_python": raw_py,
+                            "python_version": raw_ver or fallback_ver,
+                            "runtime_source": "runtime_json",
+                        }
+            except (OSError, ValueError, UnicodeDecodeError):
+                pass
+    return {
+        "runtime_python": fallback_py,
+        "python_version": fallback_ver,
+        "runtime_source": "sys_executable",
+    }
+
+
+def evaluate_portfolio_extension_route_gate(
+    in_repo_origin: bool,
+    in_allowlist: bool,
+    local_trust_pin_ok: bool,
+    route_scope_matches: bool,
+    http_method: str,
+    endpoint_class: str,
+    repo_writable: bool,
+    csrf_present: bool,
+    csrf_domain_matches: bool,
+) -> str:
+    """Pure finite-domain decision function for repo/portfolio extension route dispatch.
+
+    Designed for direct Lean 4 export. Enforces non-in-repo origin, allowlist,
+    local trust pin, scope isolation, hard-locked CSRF on all POST extension
+    routes, domain-separated CSRF matching, and writable checks for ``mutating``
+    routes (while permitting ``read_post`` on read-only repos with valid CSRF).
+    """
+    if bool(in_repo_origin):
+        return "deny_in_repo"
+    if not bool(in_allowlist):
+        return "deny_unallowlisted"
+    if not bool(local_trust_pin_ok):
+        return "deny_trust_pin"
+    if not bool(route_scope_matches):
+        return "deny_scope_mismatch"
+    m = str(http_method or "").strip().lower()
+    ec = str(endpoint_class or "").strip().lower()
+    if m not in ("get_head", "post") or ec not in VALID_ROUTE_ENDPOINT_CLASSES:
+        return "deny_method"
+    if m == "get_head":
+        return "allow" if ec == "read_query" else "deny_method"
+    # POST: CSRF is unconditionally hard-locked on all POST extension routes.
+    if ec == "read_query":
+        return "deny_method"
+    if not bool(csrf_present):
+        return "deny_csrf_missing"
+    if not bool(csrf_domain_matches):
+        return "deny_csrf_domain_mismatch"
+    if ec == "mutating" and not bool(repo_writable):
+        return "deny_readonly"
+    return "allow"
+
+
+def collect_extension_diagnostics(
+    *,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+    refresh: bool = False,
+    cns_home: Path | str | None = None,
+) -> dict[str, Any]:
+    """Return sanitized runtime Python + loaded/skipped/errored extension metadata."""
+    rt = _read_pinned_runtime_info(cns_home=cns_home)
+    records = discover_extensions(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+        refresh=refresh,
+    )
+    loaded: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    errored: list[dict[str, Any]] = []
+    for rec in records:
+        item = {
+            "name": rec.name,
+            "version": rec.version,
+            "api_version": rec.api_version,
+            "source": rec.source,
+            "status": rec.status,
+            "hooks": list(rec.hooks),
+            "package_name": rec.package_name,
+            "entry_point_group": rec.entry_point_group,
+        }
+        if rec.active:
+            loaded.append(item)
+        elif rec.status == "error_load":
+            item["reason"] = _redact_diagnostic_text(rec.reason)
+            errored.append(item)
+        else:
+            item["reason"] = _redact_diagnostic_text(rec.reason)
+            skipped.append(item)
+
+    with _LOCK:
+        hook_errors = [dict(h) for h in _LAST_HOOK_ERRORS]
+    for h_err in hook_errors:
+        errored.append(
+            {
+                "name": h_err.get("extension") or "<unknown>",
+                "hook": h_err.get("hook") or "",
+                "status": "error_load",
+                "reason": _redact_diagnostic_text(h_err.get("reason") or ""),
+            }
+        )
+
+    return {
+        "ok": len(errored) == 0,
+        "api_version": EXTENSION_API_VERSION,
+        "runtime_python": rt["runtime_python"],
+        "python_version": rt["python_version"],
+        "runtime_source": rt["runtime_source"],
+        "entry_point_group": CANONICAL_PLUGIN_ENTRY_POINT_GROUP,
+        "loaded_count": len(loaded),
+        "skipped_count": len(skipped),
+        "errored_count": len(errored),
+        "loaded": loaded,
+        "skipped": skipped,
+        "errored": errored,
+        "hook_errors": hook_errors,
+    }
+
+
+def _call_tabs_hook(hook: Callable[..., Any], tab_context: Mapping[str, Any]) -> Any:
+    """Invoke ``register_dashboard_tabs`` with read-only context (or zero-arg for v1.3 compat)."""
+    try:
+        sig = inspect.signature(hook)
+    except (TypeError, ValueError):
+        return hook()
+    params = list(sig.parameters.values())
+    if not params:
+        return hook()
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return hook(tab_context)
+    pos_params = [
+        p
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if pos_params:
+        return hook(tab_context)
+    if any(p.kind == inspect.Parameter.KEYWORD_ONLY and p.name == "context" for p in params):
+        return hook(context=tab_context)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return hook(context=tab_context)
+    return hook()
+
+
 def collect_dashboard_tabs(
     *,
     repo_root: Path | str | None = None,
@@ -2273,13 +2500,22 @@ def collect_dashboard_tabs(
     trust_policy: Mapping[str, Any] | None = None,
     viewer_scopes: AbstractSet[str] | Sequence[str] | None = None,
     has_no_disk_index_mount: bool = False,
+    context: Mapping[str, Any] | None = None,
+    scope: str = "repo",
+    portfolio_repos: Sequence[Mapping[str, Any] | str] | None = None,
 ) -> list[dict[str, Any]]:
     """Collect validated Dashboard tab/widget definitions from trusted extensions.
 
     Enforces Tier-1 (``declarative``, default) and Tier-2 (``sandboxed_iframe``,
     opt-in local-only) security metadata via :func:`evaluate_lens_plugin_gate`.
+    SPI v1.4 passes a read-only ``tab_context`` when ``register_dashboard_tabs``
+    accepts a parameter (zero-arg hooks remain supported for v1.0-v1.3 compat)
+    and filters by ``scope`` (``"repo"`` default or ``"portfolio"``).
     """
     if not has_installed_extensions():
+        return []
+    req_scope = str(scope or "repo").strip().lower()
+    if req_scope not in VALID_DASHBOARD_TAB_SCOPES:
         return []
     eff_policy = dict(trust_policy) if isinstance(trust_policy, Mapping) else None
     if eff_policy is None and cns_trust is not None and repo_root is not None:
@@ -2302,6 +2538,20 @@ def collect_dashboard_tabs(
 
     tabs: list[dict[str, Any]] = []
     resolved_root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+    norm_viewer_scopes = tuple(
+        sorted({str(s).strip() for s in (viewer_scopes or ("public",)) if str(s).strip()}) or ("public",)
+    )
+    norm_portfolio_repos = tuple(
+        MappingProxyType(dict(r)) if isinstance(r, Mapping) else str(r)
+        for r in (portfolio_repos or ())
+    )
+    base_ctx: dict[str, Any] = dict(context) if isinstance(context, Mapping) else {}
+    base_ctx["repo_root"] = str(resolved_root) if resolved_root is not None else ""
+    base_ctx["scope"] = req_scope
+    base_ctx["viewer_scopes"] = norm_viewer_scopes
+    base_ctx["portfolio_repos"] = norm_portfolio_repos
+    tab_context: Mapping[str, Any] = MappingProxyType(base_ctx)
+
     for rec in records:
         if not rec.active:
             continue
@@ -2309,21 +2559,30 @@ def collect_dashboard_tabs(
         if not callable(hook):
             continue
         try:
-            raw_tabs = hook() or ()
-        except Exception:  # noqa: BLE001
+            raw_tabs = _call_tabs_hook(hook, tab_context) or ()
+        except Exception as exc:  # noqa: BLE001
+            _record_hook_error(rec.name, "register_dashboard_tabs", exc)
             continue
         in_repo = bool(resolved_root is not None and _extension_origin_inside_repo(rec.extension, resolved_root))
         allowlisted = _extension_in_allowlist(rec, eff_policy)
         for item in raw_tabs:
             if not isinstance(item, Mapping):
                 continue
+            item_scope = str(item.get("scope") or "repo").strip().lower()
+            if item_scope not in VALID_DASHBOARD_TAB_SCOPES or item_scope != req_scope:
+                continue
             tab_id = str(item.get("id") or "").strip().lower()
             label = str(item.get("label") or "").strip()
             if not _SAFE_TAB_ID_RE.match(tab_id) or not label or tab_id in reserved:
                 continue
-            reserved.add(tab_id)
             tab_entry = dict(item)
             raw_kind = str(item.get("kind") or "declarative").strip().lower()
+            item_in_repo = in_repo or bool(item.get("in_repo_origin", False))
+            # Portfolio-scoped tabs must be declarative, non-in-repo, and explicitly allowlisted/trusted.
+            if req_scope == "portfolio":
+                if raw_kind != "declarative" or item_in_repo or not allowlisted:
+                    continue
+            reserved.add(tab_id)
             writable_req = bool(item.get("writable", False))
             raw_sandbox = item.get("sandbox", SANDBOXED_IFRAME_ATTR if raw_kind == "sandboxed_iframe" else "")
             raw_csp = item.get("csp", SANDBOXED_IFRAME_CSP if raw_kind == "sandboxed_iframe" else "")
@@ -2336,8 +2595,6 @@ def collect_dashboard_tabs(
                 has_no_disk_index_mount=has_no_disk_index_mount,
                 render_kind=raw_kind,
             )
-            # Also reject if plugin itself declares in_repo_origin=True or allow_iframe=False
-            item_in_repo = in_repo or bool(item.get("in_repo_origin", False))
             explicit_iframe_allowlist = allowlisted
             if isinstance(eff_policy, Mapping) and isinstance(eff_policy.get("allowed_iframe_plugins"), (list, tuple, set, frozenset)):
                 iframe_allowed_set = {str(x).strip() for x in eff_policy["allowed_iframe_plugins"] if str(x).strip()}
@@ -2376,6 +2633,7 @@ def collect_dashboard_tabs(
             tab_entry["id"] = tab_id
             tab_entry["label"] = label
             tab_entry["extension"] = rec.name
+            tab_entry["scope"] = item_scope
             tab_entry["kind"] = raw_kind if raw_kind in VALID_LENS_RENDER_KINDS else "invalid"
             tab_entry["placement"] = placement
             tab_entry["ui_schema"] = ui_schema
@@ -2507,20 +2765,45 @@ def collect_dashboard_routes(
     actor_handle: str | None = None,
     repo_posture: str | None = None,
     trust_policy: Mapping[str, Any] | None = None,
+    scope: str = "repo",
 ) -> list[dict[str, Any]]:
-    """Collect validated Dashboard API routes (strictly under ``/api/ext/``)."""
+    """Collect validated Dashboard API routes.
+
+    - ``scope="repo"`` (default): strictly under ``/api/ext/``.
+    - ``scope="portfolio"``: strictly under ``/api/portfolio/ext/`` and requires
+      trusted, non-in-repo, allowlisted extensions.
+
+    SPI v1.4 preserves ``endpoint_class`` (``"read_query"`` | ``"read_post"`` |
+    ``"mutating"``), ``writable_required`` (monotonic: always ``True`` when
+    ``mutating``), and hard-locks ``csrf_required = True`` unconditionally on
+    every ``POST`` route regardless of what the plugin declared.
+    """
     if not has_installed_extensions():
         return []
+    req_scope = str(scope or "repo").strip().lower()
+    if req_scope not in VALID_DASHBOARD_TAB_SCOPES:
+        return []
+    eff_policy = dict(trust_policy) if isinstance(trust_policy, Mapping) else None
+    if eff_policy is None and cns_trust is not None and repo_root is not None:
+        try:
+            loaded_pol = cns_trust.load_local_trust_policy(repo_root)
+            if isinstance(loaded_pol, Mapping):
+                eff_policy = dict(loaded_pol)
+        except Exception:  # noqa: BLE001
+            eff_policy = None
+
     records = discover_extensions(
         repo_root=repo_root,
         actor_handle=actor_handle,
         repo_posture=repo_posture,
-        trust_policy=trust_policy,
+        trust_policy=eff_policy,
     )
     seen_routes: set[tuple[str, str]] = {
         ("GET", p) for p in (reserved_paths or ())
     } | {("POST", p) for p in (reserved_paths or ())}
 
+    resolved_root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+    path_re = _SAFE_PORTFOLIO_ROUTE_PATH_RE if req_scope == "portfolio" else _SAFE_ROUTE_PATH_RE
     routes: list[dict[str, Any]] = []
     for rec in records:
         if not rec.active:
@@ -2528,9 +2811,12 @@ def collect_dashboard_routes(
         hook = getattr(rec.extension, "register_dashboard_routes", None)
         if not callable(hook):
             continue
+        in_repo = bool(resolved_root is not None and _extension_origin_inside_repo(rec.extension, resolved_root))
+        allowlisted = _extension_in_allowlist(rec, eff_policy)
         try:
             raw_routes = hook() or ()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            _record_hook_error(rec.name, "register_dashboard_routes", exc)
             continue
         if isinstance(raw_routes, Mapping):
             items: Sequence[Any] = [
@@ -2542,16 +2828,38 @@ def collect_dashboard_routes(
         for item in items:
             if not isinstance(item, Mapping):
                 continue
+            item_scope = str(item.get("scope") or "repo").strip().lower()
+            if item_scope not in VALID_DASHBOARD_TAB_SCOPES or item_scope != req_scope:
+                continue
+            if req_scope == "portfolio" and (in_repo or not allowlisted):
+                continue
             path = str(item.get("path") or "").strip()
             method = str(item.get("method") or "GET").strip().upper()
             handler = item.get("handler")
             if (
-                not _SAFE_ROUTE_PATH_RE.match(path)
+                not path_re.match(path)
                 or ".." in path
                 or method not in ("GET", "POST")
                 or not callable(handler)
             ):
                 continue
+            raw_ec = str(item.get("endpoint_class") or "").strip().lower()
+            if raw_ec in VALID_ROUTE_ENDPOINT_CLASSES:
+                endpoint_class = raw_ec
+            else:
+                endpoint_class = "read_query" if method == "GET" else "mutating"
+            if method == "GET" and endpoint_class != "read_query":
+                continue
+            if method == "POST" and endpoint_class == "read_query":
+                continue
+            if isinstance(item.get("writable_required"), bool):
+                writable_required = bool(item["writable_required"])
+            else:
+                writable_required = (endpoint_class == "mutating")
+            if endpoint_class == "mutating":
+                writable_required = True
+            # Hard-lock CSRF on ALL POST extension routes (ignore any plugin csrf_required=False).
+            csrf_required = True if method == "POST" else bool(item.get("csrf_required", False))
             key = (method, path)
             if key in seen_routes:
                 continue
@@ -2561,7 +2869,10 @@ def collect_dashboard_routes(
                     "method": method,
                     "path": path,
                     "handler": handler,
-                    "csrf_required": bool(item.get("csrf_required", method == "POST")),
+                    "scope": item_scope,
+                    "endpoint_class": endpoint_class,
+                    "writable_required": writable_required,
+                    "csrf_required": csrf_required,
                     "extension": rec.name,
                 }
             )
@@ -5705,9 +6016,12 @@ __all__ = [
     "SUPPORTED_EXTENSION_API_VERSIONS",
     "VALIDATE_VERDICT_EXIT_CODES",
     "VALIDATE_VERDICT_PRECEDENCE",
+    "VALID_DASHBOARD_TAB_SCOPES",
     "VALID_EXTENSION_HOOKS",
     "VALID_EXTENSION_MCP_TIERS",
     "VALID_LENS_RENDER_KINDS",
+    "VALID_PORTFOLIO_EXT_ROUTE_DECISIONS",
+    "VALID_ROUTE_ENDPOINT_CLASSES",
     "VALID_TRUST_STATUSES",
     "clear_action_policy_hooks",
     "clear_credential_custody_hooks",
@@ -5718,11 +6032,13 @@ __all__ = [
     "clear_relocation_hooks",
     "collect_dashboard_routes",
     "collect_dashboard_tabs",
+    "collect_extension_diagnostics",
     "collect_extension_mcp_tools",
     "discover_extensions",
     "dispatch_projection_event",
     "evaluate_extension_trust",
     "evaluate_lens_plugin_gate",
+    "evaluate_portfolio_extension_route_gate",
     "evaluate_scope_view_plugin_policy",
     "evaluate_spi_plugin_gate",
     "evaluate_spi_plugin_monotonic_gate",

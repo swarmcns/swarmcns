@@ -40,6 +40,11 @@ import install_plugin  # noqa: E402
 OFFICIAL_UPSTREAM_REPO = "swarmcns/swarmcns"
 OFFICIAL_SOURCE_URL = "https://github.com/swarmcns/swarmcns"
 PRESERVED_IN_REPO = PRESERVED_UNHASHED_EOS_FILES
+RUNTIME_PIN_FILENAME = "runtime.json"
+RUNTIME_PIN_SCHEMA_VERSION = 1
+PLUGIN_ENTRY_POINT_GROUP = "swarmcns.plugins"
+MIN_PREFERRED_PYTHON: tuple[int, int] = (3, 10)
+_APPLE_CLT_PYTHON_PATHS: frozenset[str] = frozenset({"/usr/bin/python3", "/usr/bin/python"})
 
 
 def _atomic_write_bytes(dest: Path, data: bytes, *, mode: int = 0o644) -> None:
@@ -238,34 +243,173 @@ def _legacy_eos_wrapper_script() -> str:
     )
 
 
+def _path_is_inside(candidate: str, root: Path) -> bool:
+    try:
+        return Path(candidate).resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _probe_python_info(python_exe: str) -> dict[str, Any] | None:
+    """Probe an interpreter for its version tuple and whether ``yaml`` is importable."""
+    probe_code = (
+        "import json, sys\n"
+        "try:\n"
+        "    import yaml  # noqa: F401\n"
+        "    has_yaml = True\n"
+        "except Exception:\n"
+        "    has_yaml = False\n"
+        "print(json.dumps({'version': list(sys.version_info[:3]), 'has_yaml': has_yaml}))\n"
+    )
+    try:
+        proc = subprocess.run(
+            [python_exe, "-c", probe_code],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        data = json.loads((proc.stdout or "").strip().splitlines()[-1])
+        ver_list = data.get("version")
+        if not isinstance(ver_list, list) or len(ver_list) < 2:
+            return None
+        nums = tuple(int(x) for x in ver_list[:3])
+        while len(nums) < 3:
+            nums = (*nums, 0)
+        return {
+            "version_tuple": nums,
+            "python_version": ".".join(str(x) for x in nums),
+            "has_yaml": bool(data.get("has_yaml")),
+        }
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, KeyError, TypeError):
+        return None
+
+
 def _select_global_python(python_exe: str | None = None) -> str:
-    """Select a Python interpreter for ``~/.cns/bin/cns``, preferring one with ``yaml`` installed."""
+    """Select a non-symlink out-of-repo Python interpreter for ``~/.cns/bin/cns``.
+
+    Preference order:
+      1. Python >= 3.10 with ``yaml`` installed (avoiding Apple CLT 3.9.6).
+      2. Any Python >= 3.10.
+      3. Older Python with ``yaml`` installed.
+      4. First usable non-symlink out-of-repo Python.
+    """
     if python_exe:
+        real_explicit = os.path.realpath(python_exe)
+        if os.path.isfile(real_explicit) and not os.path.islink(real_explicit):
+            return real_explicit
         return python_exe
-    candidates: list[str] = []
-    for cand in (
-        sys.executable,
-        shutil.which("python3"),
-        "/usr/bin/python3",
-        "/opt/homebrew/bin/python3",
-        "/usr/local/bin/python3",
-    ):
-        if cand and cand not in candidates and Path(cand).is_file():
-            candidates.append(cand)
-    for cand in candidates:
-        try:
-            proc = subprocess.run(
-                [cand, "-c", "import yaml"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
-            )
-            if proc.returncode == 0:
-                return cand
-        except (OSError, subprocess.SubprocessError):
+
+    raw_candidates: list[str] = [sys.executable]
+    conda_prefix = os.environ.get("CONDA_PREFIX", "").strip()
+    if conda_prefix:
+        raw_candidates.append(str(Path(conda_prefix) / "bin" / "python"))
+        raw_candidates.append(str(Path(conda_prefix) / "bin" / "python3"))
+    for name in ("python3", "python3.13", "python3.12", "python3.11", "python3.10"):
+        found = shutil.which(name)
+        if found:
+            raw_candidates.append(found)
+    raw_candidates.extend(
+        (
+            "/opt/homebrew/bin/python3",
+            "/opt/homebrew/bin/python3.13",
+            "/opt/homebrew/bin/python3.12",
+            "/opt/homebrew/bin/python3.11",
+            "/opt/homebrew/bin/python3.10",
+            "/usr/local/bin/python3",
+            str(Path.home() / ".pyenv" / "shims" / "python3"),
+            "/usr/bin/python3",
+        )
+    )
+
+    real_candidates: list[tuple[int, str, bool]] = []
+    seen_real: set[str] = set()
+    for idx, cand in enumerate(raw_candidates):
+        if not cand:
             continue
-    return candidates[0] if candidates else (sys.executable or "/usr/bin/env python3")
+        is_apple_clt = os.path.abspath(cand) in _APPLE_CLT_PYTHON_PATHS
+        real = os.path.realpath(cand)
+        if real in seen_real:
+            continue
+        if not os.path.isfile(real) or os.path.islink(real) or not os.access(real, os.X_OK):
+            continue
+        if _path_is_inside(real, ROOT):
+            continue
+        seen_real.add(real)
+        real_candidates.append((idx, real, is_apple_clt or (real in _APPLE_CLT_PYTHON_PATHS)))
+
+    if not real_candidates:
+        return os.path.realpath(sys.executable) if sys.executable else "/usr/bin/env python3"
+
+    best_key: tuple[int, int, int, int] | None = None
+    best_path: str | None = None
+    for idx, real, is_clt in real_candidates:
+        info = _probe_python_info(real)
+        if info is None:
+            continue
+        ver = info["version_tuple"]
+        ge_310 = 1 if ver >= MIN_PREFERRED_PYTHON else 0
+        has_yaml = 1 if info["has_yaml"] else 0
+        not_clt = 0 if is_clt else 1
+        # Prioritize >= 3.10, then yaml, then non-Apple-CLT, then earlier discovery order
+        rank = (ge_310, has_yaml, not_clt, -idx)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_path = real
+
+    if best_path is not None:
+        return best_path
+    return real_candidates[0][1]
+
+
+def write_runtime_pin(
+    prefix: Path | str | None = None,
+    *,
+    python_exe: str | None = None,
+    entry_point_group: str = PLUGIN_ENTRY_POINT_GROUP,
+) -> Path:
+    """Atomically persist ``<prefix>/runtime.json`` (``0o600``) pinning the global Python runtime."""
+    base = _resolve_global_prefix(prefix)
+    base.mkdir(parents=True, exist_ok=True)
+    pin_path = base / RUNTIME_PIN_FILENAME
+    if pin_path.is_symlink():
+        raise RuntimeError(f"Refusing symlinked runtime pin file: {pin_path}")
+    py = _select_global_python(python_exe)
+    info = _probe_python_info(py) if os.path.isfile(py) else None
+    py_ver = (
+        str(info["python_version"])
+        if info is not None
+        else (f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
+    )
+    payload: dict[str, Any] = {
+        "schema_version": RUNTIME_PIN_SCHEMA_VERSION,
+        "runtime_python": py,
+        "python_version": py_ver,
+        "selected_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "entry_point_group": str(entry_point_group or PLUGIN_ENTRY_POINT_GROUP),
+    }
+    _atomic_write_bytes(pin_path, (json.dumps(payload, indent=2) + "\n").encode("utf-8"), mode=0o600)
+    return pin_path
+
+
+def read_runtime_pin(prefix: Path | str | None = None) -> dict[str, Any] | None:
+    """Read and validate ``<prefix>/runtime.json`` (refusing symlinks)."""
+    base = _resolve_global_prefix(prefix)
+    pin_path = base / RUNTIME_PIN_FILENAME
+    if pin_path.is_symlink() or not pin_path.is_file():
+        return None
+    try:
+        data = json.loads(pin_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_py = data.get("runtime_python")
+    if not isinstance(raw_py, str) or not raw_py.strip():
+        return None
+    return data
 
 
 def _resolve_global_prefix(prefix: Path | str | None = None) -> Path:
@@ -427,6 +571,7 @@ def install_global_cns(
     swarmcns_launcher_path = bin_dir / "swarmcns"
     legacy_launcher_path = bin_dir / "eos"
     py = _select_global_python(python_exe)
+    runtime_pin_path = write_runtime_pin(base, python_exe=py)
     _atomic_write_bytes(launcher_path, _launcher_script(py, trusted_dir).encode("utf-8"), mode=0o755)
     _atomic_write_bytes(scns_launcher_path, _cns_alias_wrapper_script().encode("utf-8"), mode=0o755)
     _atomic_write_bytes(swarmcns_launcher_path, _cns_alias_wrapper_script().encode("utf-8"), mode=0o755)
@@ -436,6 +581,7 @@ def install_global_cns(
         "prefix": base,
         "trusted_dir": trusted_dir,
         "manifest_path": manifest_path,
+        "runtime_pin_path": runtime_pin_path,
         "launcher_path": launcher_path,
         "scns_launcher_path": scns_launcher_path,
         "swarmcns_launcher_path": swarmcns_launcher_path,
@@ -694,6 +840,7 @@ def main(argv: list[str] | None = None) -> int:
             "prefix": eff_prefix,
             "trusted_dir": eff_prefix / "trusted",
             "manifest_path": eff_prefix / "trusted" / "OFFICIAL_MANIFEST.json",
+            "runtime_pin_path": eff_prefix / RUNTIME_PIN_FILENAME,
             "launcher_path": eff_prefix / "bin" / "cns",
             "legacy_launcher_path": eff_prefix / "bin" / "eos",
             "dry_run": True,
@@ -730,6 +877,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.as_json:
         payload: dict[str, Any] = {k: (str(v) if isinstance(v, Path) else v) for k, v in res.items()}
+        if not args.dry_run:
+            pin_info = read_runtime_pin(res["prefix"])
+            if pin_info is not None:
+                payload["runtime_python"] = pin_info.get("runtime_python")
+                payload["python_version"] = pin_info.get("python_version")
         payload["stale_global_rules"] = audit["stale_global_rules"]
         payload["stale_plugins"] = audit["stale_plugins"]
         payload["dashboard_service_restarted"] = bool(svc_restart["dashboard_service_restarted"])
