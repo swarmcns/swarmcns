@@ -1,0 +1,109 @@
+{{- if .Values.cnsMcp.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "swarmcns.fullname" . }}-cns-mcp
+  namespace: {{ include "swarmcns.namespace" . }}
+  labels:
+    {{- include "swarmcns.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cns-mcp
+spec:
+  replicas: {{ .Values.cnsMcp.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "swarmcns.componentSelectorLabels" (dict "root" . "component" "cns-mcp") | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.cnsMcp.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "swarmcns.componentSelectorLabels" (dict "root" . "component" "cns-mcp") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "swarmcns.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: cns-mcp
+          image: {{ include "swarmcns.image" (dict "root" . "image" .Values.cnsMcp.image) | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.cnsMcp.service.port }}
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ include "swarmcns.fullname" . }}-config
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CNS_MCP_TOKENS_SECRET_PATH
+              value: "/etc/swarmcns/secrets/mcp_http_tokens.json"
+            - name: CNS_MCP_LISTEN_HOST
+              value: "0.0.0.0"
+          volumeMounts:
+            - name: swarmcns-secrets
+              mountPath: /etc/swarmcns/secrets
+              readOnly: true
+            - name: cns-local-memory
+              mountPath: {{ printf "%s/.cns-local" (trimSuffix "/" .Values.cnsMcp.repoRoot) | quote }}
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.cnsMcp.resources | nindent 12 }}
+      volumes:
+        - name: swarmcns-secrets
+          secret:
+            secretName: {{ .Values.secrets.existingSecretName }}
+            defaultMode: {{ .Values.secrets.secretDefaultMode }}
+            optional: false
+        - name: cns-local-memory
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.cnsMcp.localStateMemoryLimit | quote }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.cnsMcp.tmpSizeLimit | quote }}
+      {{- with .Values.cnsMcp.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.cnsMcp.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.cnsMcp.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

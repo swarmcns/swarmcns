@@ -1,0 +1,9 @@
+# Profile: Single-namespace deployment with bundled Postgres StatefulSet.
+postgres:
+  mode: "bundled"
+  bundled:
+    database: "swarmcns"
+    username: "swarmcns"
+    persistence:
+      storageClassName: ""
+      size: "10Gi"

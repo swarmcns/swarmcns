@@ -1,0 +1,20 @@
+apiVersion: v2
+name: swarmcns
+description: Cloud-agnostic single-namespace Helm chart for SwarmCNS (cns-mcp, campaigns-steward, enclaves-custodian, and optional bundled or external Postgres).
+type: application
+version: 0.1.0
+appVersion: "2.19.1"
+home: https://swarmcns.ai
+sources:
+  - https://github.com/swarmcns/swarmcns
+keywords:
+  - swarmcns
+  - cns
+  - mcp
+  - kubernetes
+  - multi-agent
+maintainers:
+  - name: SwarmCNS Maintainers
+    url: https://github.com/swarmcns/swarmcns
+annotations:
+  artifacthub.io/license: Apache-2.0

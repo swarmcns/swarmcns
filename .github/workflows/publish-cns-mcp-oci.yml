@@ -1,0 +1,213 @@
+name: Publish cns-mcp OCI Image & Helm Chart
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and validate without pushing to GHCR"
+        required: false
+        type: boolean
+        default: true
+      tag_override:
+        description: "Optional version tag override (e.g. 2.19.1)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: swarmcns/cns-mcp
+  CHART_REPO: oci://ghcr.io/swarmcns/charts
+
+jobs:
+  build-image:
+    name: Build cns-mcp (${{ matrix.arch }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      sha_tag: ${{ steps.meta.outputs.sha_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Derive immutable version and SHA tags
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag_override }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          raw = (os.environ.get("INPUT_TAG") or "").strip()
+          if not raw:
+              ref_name = (os.environ.get("REF_NAME") or "").strip()
+              if ref_name.startswith("v"):
+                  raw = ref_name[1:]
+              else:
+                  chart = pathlib.Path("deploy/charts/swarmcns/Chart.yaml").read_text(encoding="utf-8")
+                  m = re.search(r'^appVersion:\s*"?([0-9A-Za-z._-]+)"?', chart, re.MULTILINE)
+                  raw = m.group(1) if m else "0.0.0"
+          if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._-]{0,63}", raw):
+              raise SystemExit(f"Invalid version tag: {raw!r}")
+          short_sha = (os.environ.get("GITHUB_SHA") or "unknown")[:12]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={raw}\n")
+              fh.write(f"sha_tag=sha-{short_sha}\n")
+          PY
+
+      - name: Log in to GHCR
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login "$REGISTRY" -u "$ACTOR" --password-stdin
+
+      - name: Build OCI image for ${{ matrix.platform }}
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHA_TAG: ${{ steps.meta.outputs.sha_tag }}
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+          BUILD_DATE: ${{ github.event.head_commit.timestamp }}
+          SHOULD_PUSH: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        run: |
+          IMAGE_REF="${REGISTRY}/${IMAGE_NAME}:${VERSION}-${ARCH}"
+          SHA_REF="${REGISTRY}/${IMAGE_NAME}:${SHA_TAG}-${ARCH}"
+          if [ "$SHOULD_PUSH" = "true" ]; then
+            docker buildx build \
+              --platform "$PLATFORM" \
+              --file deploy/docker/cns-mcp/Dockerfile \
+              --build-arg "CNS_VERSION=${VERSION}" \
+              --build-arg "VCS_REF=${GITHUB_SHA}" \
+              --build-arg "BUILD_DATE=${BUILD_DATE}" \
+              --provenance=mode=max \
+              --sbom=true \
+              --tag "$IMAGE_REF" \
+              --tag "$SHA_REF" \
+              --push \
+              .
+          else
+            docker buildx build \
+              --platform "$PLATFORM" \
+              --file deploy/docker/cns-mcp/Dockerfile \
+              --build-arg "CNS_VERSION=${VERSION}" \
+              --build-arg "VCS_REF=${GITHUB_SHA}" \
+              --build-arg "BUILD_DATE=${BUILD_DATE}" \
+              --tag "$IMAGE_REF" \
+              --tag "$SHA_REF" \
+              --load \
+              .
+          fi
+
+  publish-manifest:
+    name: Merge multi-arch manifest (linux/amd64, linux/arm64) & attest
+    needs: [build-image]
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login "$REGISTRY" -u "$ACTOR" --password-stdin
+
+      - name: Create and push multi-arch manifest list
+        id: manifest
+        env:
+          VERSION: ${{ needs.build-image.outputs.version }}
+          SHA_TAG: ${{ needs.build-image.outputs.sha_tag }}
+        run: |
+          MULTI_REF="${REGISTRY}/${IMAGE_NAME}:${VERSION}"
+          SHA_MULTI_REF="${REGISTRY}/${IMAGE_NAME}:${SHA_TAG}"
+          AMD64_REF="${REGISTRY}/${IMAGE_NAME}:${VERSION}-amd64"
+          ARM64_REF="${REGISTRY}/${IMAGE_NAME}:${VERSION}-arm64"
+          docker buildx imagetools create --tag "$MULTI_REF" --tag "$SHA_MULTI_REF" "$AMD64_REF" "$ARM64_REF"
+          DIGEST=$(docker buildx imagetools inspect "$MULTI_REF" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "image_ref=${MULTI_REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest multi-arch image build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+  publish-helm-chart:
+    name: Lint, package & publish OCI Helm chart
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Lint and package Helm chart
+        id: chart
+        run: |
+          command -v helm >/dev/null 2>&1 || { echo "ERROR: helm CLI is required on runner"; exit 1; }
+          helm lint deploy/charts/swarmcns
+          helm template swarmcns deploy/charts/swarmcns -f deploy/charts/swarmcns/values-bundled-postgres.yaml --namespace swarmcns >/dev/null
+          helm template swarmcns deploy/charts/swarmcns -f deploy/charts/swarmcns/values-external-postgres.yaml --namespace swarmcns >/dev/null
+          mkdir -p dist-charts
+          helm package deploy/charts/swarmcns --destination dist-charts
+          CHART_TGZ=$(ls dist-charts/swarmcns-*.tgz | head -n 1)
+          echo "chart_tgz=${CHART_TGZ}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload packaged chart artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: swarmcns-helm-chart
+          path: dist-charts/
+
+      - name: Attest Helm chart provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.chart.outputs.chart_tgz }}
+
+      - name: Push OCI Helm chart to GHCR
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          CHART_TGZ: ${{ steps.chart.outputs.chart_tgz }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | helm registry login "$REGISTRY" -u "$ACTOR" --password-stdin
+          helm push "$CHART_TGZ" "$CHART_REPO"

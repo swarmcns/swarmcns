@@ -1,0 +1,19 @@
+{{- if .Values.enclavesCustodian.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "swarmcns.fullname" . }}-enclaves-custodian
+  namespace: {{ include "swarmcns.namespace" . }}
+  labels:
+    {{- include "swarmcns.labels" . | nindent 4 }}
+    app.kubernetes.io/component: enclaves-custodian
+spec:
+  type: {{ .Values.enclavesCustodian.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.enclavesCustodian.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "swarmcns.componentSelectorLabels" (dict "root" . "component" "enclaves-custodian") | nindent 4 }}
+{{- end }}

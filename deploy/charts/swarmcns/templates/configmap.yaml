@@ -1,0 +1,23 @@
+{{- include "swarmcns.validate" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "swarmcns.fullname" . }}-config
+  namespace: {{ include "swarmcns.namespace" . }}
+  labels:
+    {{- include "swarmcns.labels" . | nindent 4 }}
+data:
+  CNS_NAMESPACE: {{ include "swarmcns.namespace" . | quote }}
+  CNS_POSTGRES_MODE: {{ .Values.postgres.mode | quote }}
+  CNS_POSTGRES_HOST: {{ include "swarmcns.postgresHost" . | quote }}
+  CNS_POSTGRES_PORT: {{ include "swarmcns.postgresPort" . | quote }}
+  CNS_POSTGRES_DB: {{ include "swarmcns.postgresDatabase" . | quote }}
+  CNS_POSTGRES_SSLMODE: {{ include "swarmcns.postgresSslMode" . | quote }}
+  CNS_MCP_SERVICE_NAME: {{ printf "%s-cns-mcp" (include "swarmcns.fullname" .) | quote }}
+  CNS_MCP_PROFILE: {{ .Values.cnsMcp.profile | quote }}
+  CNS_MCP_RATE_LIMIT: {{ .Values.cnsMcp.rateLimitPerMin | toString | quote }}
+  CNS_MCP_AGENT: {{ .Values.cnsMcp.agent | quote }}
+  CNS_MCP_INTERNAL_PORT: {{ .Values.cnsMcp.internalPort | toString | quote }}
+  CNS_MCP_LISTEN_PORT: {{ .Values.cnsMcp.service.port | toString | quote }}
+  CNS_MCP_EXTRA_ALLOWED_HOSTS: {{ .Values.cnsMcp.extraAllowedHosts | quote }}
+  CNS_REPO_ROOT: {{ .Values.cnsMcp.repoRoot | quote }}

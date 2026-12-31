@@ -1,0 +1,24 @@
+# Patterns to ignore when packaging the SwarmCNS Helm chart.
+.DS_Store
+.git/
+.gitignore
+.bzr/
+.bzrignore
+.hg/
+.hgignore
+.svn/
+*.swp
+*.bak
+*.tmp
+*.orig
+*~
+.project
+.idea/
+*.tmproj
+.vscode/
+.cns-local/
+secrets.yaml
+*-secrets.yaml
+*.secret.yaml
+*.key
+*.pem

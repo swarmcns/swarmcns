@@ -1,0 +1,19 @@
+{{- if .Values.campaignsSteward.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "swarmcns.fullname" . }}-campaigns-steward
+  namespace: {{ include "swarmcns.namespace" . }}
+  labels:
+    {{- include "swarmcns.labels" . | nindent 4 }}
+    app.kubernetes.io/component: campaigns-steward
+spec:
+  type: {{ .Values.campaignsSteward.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.campaignsSteward.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "swarmcns.componentSelectorLabels" (dict "root" . "component" "campaigns-steward") | nindent 4 }}
+{{- end }}

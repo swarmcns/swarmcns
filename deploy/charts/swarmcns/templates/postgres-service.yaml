@@ -1,0 +1,19 @@
+{{- if eq .Values.postgres.mode "bundled" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "swarmcns.fullname" . }}-postgres
+  namespace: {{ include "swarmcns.namespace" . }}
+  labels:
+    {{- include "swarmcns.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+spec:
+  clusterIP: None
+  ports:
+    - name: postgres
+      port: {{ .Values.postgres.bundled.service.port }}
+      targetPort: postgres
+      protocol: TCP
+  selector:
+    {{- include "swarmcns.componentSelectorLabels" (dict "root" . "component" "postgres") | nindent 4 }}
+{{- end }}

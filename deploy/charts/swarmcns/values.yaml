@@ -1,0 +1,204 @@
+# Default cloud-agnostic single-namespace values for SwarmCNS.
+nameOverride: ""
+fullnameOverride: ""
+
+# Namespace handling. Leave create=false when using `helm --create-namespace`.
+namespace:
+  create: false
+  name: ""
+
+# Default registry prefix used when a component image omits an explicit registry.
+imageRegistry: "ghcr.io/swarmcns"
+imagePullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Single shared ServiceAccount with token automounting disabled.
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: false
+
+# Read-only RBAC confined strictly to the release namespace (Role + RoleBinding only).
+rbac:
+  create: true
+
+# Strict pod and container security defaults enforced on every workload.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
+
+# Secrets posture: read-only mounted Kubernetes Secret or read-only ExternalSecret pull.
+secrets:
+  mode: "k8s-secret" # "k8s-secret" | "external-secrets"
+  existingSecretName: "swarmcns-secrets"
+  secretDefaultMode: 288 # 0440 octal: readable by fsGroup 10001, not world-readable.
+  externalSecrets:
+    apiVersion: "external-secrets.io/v1beta1"
+    refreshInterval: "1h"
+    secretStoreRef:
+      kind: "SecretStore"
+      name: "swarmcns-secret-store"
+    remoteKeys:
+      mcpHttpTokens: "swarmcns/mcp_http_tokens.json"
+      postgresPassword: "swarmcns/postgres_password"
+      postgresUser: "swarmcns/postgres_user"
+      signingKey: "swarmcns/signing_key"
+
+# Network isolation inside the single namespace.
+networkPolicy:
+  enabled: true
+  # Optional extra ingress peers allowed to reach cns-mcp:8766 (e.g. an ingress controller namespace).
+  mcpIngressFrom: []
+  # Optional CIDR blocks for external Postgres when postgres.mode == "external".
+  externalPostgresCidrs: []
+
+# Streamable-HTTP MCP server (loopback engine + in-pod Host-allowlisted proxy).
+cnsMcp:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: "cns-mcp"
+    tag: "" # Defaults to .Chart.AppVersion
+    digest: ""
+  service:
+    type: ClusterIP
+    port: 8766
+  internalPort: 18766
+  profile: "readonly"
+  rateLimitPerMin: 60
+  agent: "cns-mcp"
+  extraAllowedHosts: ""
+  repoRoot: "/var/lib/swarmcns/repo"
+  tmpSizeLimit: "64Mi"
+  localStateMemoryLimit: "16Mi"
+  podAnnotations: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Campaigns Steward workload.
+campaignsSteward:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: "campaigns-steward"
+    tag: "" # Defaults to .Chart.AppVersion
+    digest: ""
+  service:
+    type: ClusterIP
+    port: 8080
+  command: []
+  args: []
+  env: {}
+  podAnnotations: {}
+  livenessProbe:
+    path: /health
+  readinessProbe:
+    path: /readyz
+  tmpSizeLimit: "64Mi"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Enclaves Custodian workload.
+enclavesCustodian:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: "enclaves-custodian"
+    tag: "" # Defaults to .Chart.AppVersion
+    digest: ""
+  service:
+    type: ClusterIP
+    port: 8081
+  command: []
+  args: []
+  env: {}
+  podAnnotations: {}
+  livenessProbe:
+    path: /health
+  readinessProbe:
+    path: /readyz
+  tmpSizeLimit: "64Mi"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Database configuration: "bundled" (StatefulSet in this namespace) or "external" (TLS required).
+postgres:
+  mode: "bundled" # "bundled" | "external"
+  bundled:
+    image:
+      registry: "docker.io/library"
+      repository: "postgres"
+      tag: "16-alpine"
+      digest: ""
+    service:
+      port: 5432
+    database: "swarmcns"
+    username: "swarmcns"
+    persistence:
+      # Keep empty to use the cluster default StorageClass (zero vendor lock-in).
+      storageClassName: ""
+      accessModes:
+        - ReadWriteOnce
+      size: "10Gi"
+    tmpSizeLimit: "64Mi"
+    runDirSizeLimit: "16Mi"
+    podAnnotations: {}
+    resources:
+      requests:
+        cpu: 200m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+  external:
+    host: ""
+    port: 5432
+    database: "swarmcns"
+    username: "swarmcns"
+    # Must be one of: require, verify-ca, verify-full.
+    sslMode: "require"

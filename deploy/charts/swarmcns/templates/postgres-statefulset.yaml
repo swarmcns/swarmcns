@@ -1,0 +1,133 @@
+{{- include "swarmcns.validate" . -}}
+{{- if eq .Values.postgres.mode "external" -}}
+{{- $sslMode := default "" .Values.postgres.external.sslMode | lower -}}
+{{- if not (has $sslMode (list "require" "verify-ca" "verify-full")) -}}
+{{- fail (printf "External Postgres requires postgres.external.sslMode in [require, verify-ca, verify-full], got %q." $sslMode) -}}
+{{- end -}}
+{{- end -}}
+{{- if eq .Values.postgres.mode "bundled" }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "swarmcns.fullname" . }}-postgres
+  namespace: {{ include "swarmcns.namespace" . }}
+  labels:
+    {{- include "swarmcns.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+spec:
+  serviceName: {{ include "swarmcns.fullname" . }}-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "swarmcns.componentSelectorLabels" (dict "root" . "component" "postgres") | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.postgres.bundled.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "swarmcns.componentSelectorLabels" (dict "root" . "component" "postgres") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "swarmcns.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: postgres
+          image: {{ include "swarmcns.image" (dict "root" . "image" .Values.postgres.bundled.image) | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: postgres
+              containerPort: {{ .Values.postgres.bundled.service.port }}
+              protocol: TCP
+          env:
+            - name: POSTGRES_DB
+              value: {{ .Values.postgres.bundled.database | quote }}
+            - name: POSTGRES_USER
+              value: {{ .Values.postgres.bundled.username | quote }}
+            - name: POSTGRES_PASSWORD_FILE
+              value: "/etc/swarmcns/secrets/postgres_password"
+            - name: PGDATA
+              value: "/var/lib/postgresql/data/pgdata"
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: pg-run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+            - name: swarmcns-secrets
+              mountPath: /etc/swarmcns/secrets
+              readOnly: true
+          livenessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - {{ .Values.postgres.bundled.username | quote }}
+                - -d
+                - {{ .Values.postgres.bundled.database | quote }}
+            initialDelaySeconds: 20
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - {{ .Values.postgres.bundled.username | quote }}
+                - -d
+                - {{ .Values.postgres.bundled.database | quote }}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.postgres.bundled.resources | nindent 12 }}
+      volumes:
+        - name: pg-run
+          emptyDir:
+            sizeLimit: {{ .Values.postgres.bundled.runDirSizeLimit | quote }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.postgres.bundled.tmpSizeLimit | quote }}
+        - name: swarmcns-secrets
+          secret:
+            secretName: {{ .Values.secrets.existingSecretName }}
+            defaultMode: {{ .Values.secrets.secretDefaultMode }}
+            optional: false
+      {{- with .Values.postgres.bundled.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.postgres.bundled.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.postgres.bundled.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "swarmcns.componentSelectorLabels" (dict "root" . "component" "postgres") | nindent 10 }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.postgres.bundled.persistence.accessModes | nindent 10 }}
+        {{- if .Values.postgres.bundled.persistence.storageClassName }}
+        storageClassName: {{ .Values.postgres.bundled.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.postgres.bundled.persistence.size | quote }}
+{{- end }}

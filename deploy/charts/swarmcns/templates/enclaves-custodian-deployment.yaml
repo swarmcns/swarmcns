@@ -1,0 +1,118 @@
+{{- if .Values.enclavesCustodian.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "swarmcns.fullname" . }}-enclaves-custodian
+  namespace: {{ include "swarmcns.namespace" . }}
+  labels:
+    {{- include "swarmcns.labels" . | nindent 4 }}
+    app.kubernetes.io/component: enclaves-custodian
+spec:
+  replicas: {{ .Values.enclavesCustodian.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "swarmcns.componentSelectorLabels" (dict "root" . "component" "enclaves-custodian") | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.enclavesCustodian.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "swarmcns.componentSelectorLabels" (dict "root" . "component" "enclaves-custodian") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "swarmcns.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: enclaves-custodian
+          image: {{ include "swarmcns.image" (dict "root" . "image" .Values.enclavesCustodian.image) | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          {{- with .Values.enclavesCustodian.command }}
+          command:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.enclavesCustodian.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.enclavesCustodian.service.port }}
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ include "swarmcns.fullname" . }}-config
+          env:
+            - name: CNS_MCP_URL
+              value: {{ printf "http://%s-cns-mcp:%d/mcp" (include "swarmcns.fullname" .) (int .Values.cnsMcp.service.port) | quote }}
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecretName }}
+                  key: postgres_user
+                  optional: true
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecretName }}
+                  key: postgres_password
+            - name: CNS_SIGNING_KEY_FILE
+              value: "/etc/swarmcns/secrets/signing_key"
+            {{- range $k, $v := .Values.enclavesCustodian.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          volumeMounts:
+            - name: swarmcns-secrets
+              mountPath: /etc/swarmcns/secrets
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.enclavesCustodian.livenessProbe.path }}
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.enclavesCustodian.readinessProbe.path }}
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.enclavesCustodian.resources | nindent 12 }}
+      volumes:
+        - name: swarmcns-secrets
+          secret:
+            secretName: {{ .Values.secrets.existingSecretName }}
+            defaultMode: {{ .Values.secrets.secretDefaultMode }}
+            optional: false
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.enclavesCustodian.tmpSizeLimit | quote }}
+      {{- with .Values.enclavesCustodian.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.enclavesCustodian.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.enclavesCustodian.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

@@ -1,0 +1,15 @@
+# Profile: Single-namespace deployment with external TLS-enforced Postgres.
+postgres:
+  mode: "external"
+  external:
+    host: "postgres.example.internal"
+    port: 5432
+    database: "swarmcns"
+    username: "swarmcns"
+    # Enforced by chart guard: must be require, verify-ca, or verify-full.
+    sslMode: "require"
+
+networkPolicy:
+  enabled: true
+  # Restrict to your external Postgres subnet/CIDR when possible.
+  externalPostgresCidrs: []

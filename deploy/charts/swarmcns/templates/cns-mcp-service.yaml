@@ -1,0 +1,19 @@
+{{- if .Values.cnsMcp.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "swarmcns.fullname" . }}-cns-mcp
+  namespace: {{ include "swarmcns.namespace" . }}
+  labels:
+    {{- include "swarmcns.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cns-mcp
+spec:
+  type: {{ .Values.cnsMcp.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.cnsMcp.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "swarmcns.componentSelectorLabels" (dict "root" . "component" "cns-mcp") | nindent 4 }}
+{{- end }}

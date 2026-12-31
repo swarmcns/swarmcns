@@ -1,0 +1,16 @@
+SwarmCNS ({{ .Chart.AppVersion }}) has been rendered into namespace {{ include "swarmcns.namespace" . }}.
+
+Postgres mode: {{ .Values.postgres.mode }} (sslMode={{ include "swarmcns.postgresSslMode" . }})
+Secrets mode:  {{ .Values.secrets.mode }} (secret={{ .Values.secrets.existingSecretName }}, read-only mount)
+
+1. Verify all pods are healthy and ready:
+   kubectl -n {{ include "swarmcns.namespace" . }} get pods,svc,networkpolicy
+
+2. Check cns-mcp health and readiness over port-forward:
+   kubectl -n {{ include "swarmcns.namespace" . }} port-forward svc/{{ include "swarmcns.fullname" . }}-cns-mcp {{ .Values.cnsMcp.service.port }}:{{ .Values.cnsMcp.service.port }}
+   curl -sS http://127.0.0.1:{{ .Values.cnsMcp.service.port }}/health
+   curl -sS http://127.0.0.1:{{ .Values.cnsMcp.service.port }}/readyz
+
+3. Security reminder:
+   - This chart manages zero DNS/registrar records and creates zero ClusterRoles.
+   - Ensure Secret {{ .Values.secrets.existingSecretName }} exists in namespace {{ include "swarmcns.namespace" . }} (for example via `cns deploy init-secrets --namespace {{ include "swarmcns.namespace" . }}`).
