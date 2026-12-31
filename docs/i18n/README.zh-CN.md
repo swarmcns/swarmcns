@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9241bd409b9e35e8acd2c0184c06fa65ea36b757cf7051fcbb11945ffb327e41 -->
+<!-- cns-i18n-source-sha256: 719ccc68326d33c18b3017ea104d548d7860354a3c667e0e6bebcff6d26aea06 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -214,7 +214,13 @@ cns ui
 
 ---
 
-## `v2.19.0` 更新亮点
+## `v2.19.1` 更新亮点
+
+- **实时聚焦仪表盘与双向聊天/看板决策同步（`v2.19.1`）：** 概览默认直接聚焦当前活跃与最近活动的史诗，提供紧凑的时间窗口选择器（`5m` / `30m` / `1h` / `3h` / `24h`），将未触碰的旧开放史诗保留在 **Open Epics** 中；所有者关注抽屉新增内联 **回复 / 丢弃 / 在聊天中讨论**，IDE `PreInvocation` 钩子自动在对话中推送待决事项，`cns gc --shipped --apply` 自动清理已发布和过期的决策（[仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)）。
+- **自主运行时规模自适应与微蜂群历史均值估算（`v2.19.1`）：** 默认 `auto_adapt_mode: "safe_local"` 自动启用零 Git 改动的临时本地拓扑覆盖（2 次心跳滞后防抖）、本地副本 KV 缓存亲和与 `$0` 微蜂群试运行预览；微蜂群估算同时展示历史均值与最坏上限，收紧在线状态 TTL 至 30 分钟，并新增发布截图新鲜度门控 — 由 **128 个 Lean 4 模块（1,098 条公开 / 1,302 条总定理，0 sorry）**、**29 个 TLA+ 模型（63 项配置）**、**31 个 `$0` Sim-Lab 场景**、**3,835 个界面键 × 14 种语言**、**59 本手册**与 **128 条 FAQ** 保障（[docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)）。
+- **滚动发布与安全修复（`v2.19.1`）：** 允许 `owner` 角色在 `cns/topology.yaml` 下向 `@all` 广播，消除维护 `HOLD` 导致的 `ERR_SHARED_RUNTIME_BUSY` 误报，新增 `cns doctor --fix-stale-versions`，并消除 `gitleaks` 熵值误报（[`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)）。
+
+### `v2.19.0` 亮点回顾
 
 - **中立的多仓库自组织与操作前路由（`v2.19.0`）：** 单仓库保持零开销；多仓库环境自动维护私有本地注册表（`cns portfolio presence`），为共享运行时升级提供防并发文件锁保护，支持互不重叠的协调器槽位，并在修改文件前返回确定的 `cns ambient route-check` 路由结论（[多仓库自组织、规则、钩子与统一待办手册](../../docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)）。
 - **通用会话标题、升级安全的本地规则与声明式钩子（`v2.19.0`）：** 通过仅限回环并经过净化的 `cns session title` 在 13 款客户端同步标签标题与在线状态；自定义仓库规则可放入 `.cns/rules/*.md`（在 `--upgrade` 与 `doctor --fix` 期间原样保留）；`cns/cns_hooks.yaml` 在默认拒绝安全门下绑定六个生命周期事件（[多仓库自组织、规则、钩子与统一待办手册](../../docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)）。

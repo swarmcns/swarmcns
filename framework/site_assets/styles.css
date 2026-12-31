@@ -5249,10 +5249,26 @@ dialog.inspector-dialog::backdrop {
 }
 
 .pm-header-bar {
+  position: relative;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
+  padding-inline-end: 36px;
+}
+
+.pm-header-bar > .pane-collapse-btn {
+  position: absolute;
+  top: 0;
+  inset-inline-end: 0;
+}
+
+.settings-accordion[open] > .settings-accordion-summary .settings-accordion-pill-closed {
+  display: none;
+}
+
+.settings-accordion:not([open]) > .settings-accordion-summary .settings-accordion-pill-open {
+  display: none;
 }
 
 .pm-title-group {

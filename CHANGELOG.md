@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.19.1 — 2026-12-31
+
+### Added
+- **Autonomous Runtime Scale Adaptation (`framework/cns_scale_advisor.py`, `framework/cns_topology.py`, `framework/cns_replica_router.py`, `framework/cns_reflex.py`, `modules/autopilot/autopilot.py`, `framework/cns_sim.py`, `formal/lean/CnsFormal/ScaleAutoAdaptGateMatrix.lean` `#128`, `formal/tla/CnsScaleAutoAdaptHysteresis.tla` `#29`):**
+  - Adds `scale_advisor.auto_adapt_mode` (`"safe_local"` default | `"off"` | `"full"` opt-in) so SwarmCNS automatically acts on scale advisories with zero tracked Git diffs: activates ephemeral `0o600` `.cns-local/scale_runtime.json` communication topology overlays after 2 consecutive threshold ticks (wired automatically into `cns_topology.load_topology()` behind explicit user `cns/topology.yaml` precedence), enables `$0` local loopback/LAN replica KV prefix-cache affinity routing, and caches `$0` micro-swarm dry-run previews for large backlogs while honoring kill-switch fail-closed, `PRIV-06` zero-existence-oracle scoping, and hysteresis deactivation.
+  - Surfaces live autonomous adaptation state in `cns hints list` and `GET /api/hints`, backed by Lean 4 `#128` (`ScaleAutoAdaptGateMatrix.lean`), TLA+ `#29` (`CnsScaleAutoAdaptHysteresis.tla`, `63/63` configs), and `$0` Sim-Lab scenario `#31` (`scale_auto_adapt_hysteresis_and_overlay`).
+- **Live-Now Dashboard Focus, Time-Window Controller & Two-Way Chat ↔ Board Decision Parity (`framework/site_assets/app.js`, `framework/site_assets/styles.css`, `framework/site_assets/i18n/*.json`, `framework/cns_attention.py`, `framework/cns_gc.py`, `plugins/antigravity-swarmcns/hooks/cns_board_poll.py`):**
+  - Overview **Live Progress Map** now opens directly on live and recently active epics (supporting multi-epic concurrent focus `__recent__` instead of dumping `All Epics` on smaller repos) with a compact **Recent Activity** time-window controller (`5m`, `30m` default, `1h`, `3h`, `24h`) while keeping untouched older open epics cleanly separate under **Open Epics**, honest **Jump to Now** target switching & `.pm-focus-flash` scrolling, Overview-only plain-English **What's New**, active-first **Kanban** / **Epics & Specs** / **Graphs → DAG** / **Board & Swarms** ordering, and folded stale passive `origin: auto` `PENDING` sentinels (`0` claimed & `>30m` old).
+  - Closes the Board ↔ Chat decision loop: adds inline **Reply**, **Drop**, and **Discuss in Chat** controls directly inside the **Owner Attention** drawer, fixes topbar badge ↔ drawer hydration sync, wires `resolve_owner_attention_item()` to close real `FO-*` follow-on records with board sync, adds `flush_shipped_followon_decisions()` (auto-flushing shipped epics, shipped SemVer tags, and `>48h` unlinked chat-harvested decisions inside `cns gc --shipped --apply`), and upgrades `PreInvocation` (`cns_board_poll.py`) to surface active non-expired `[CNS OWNER DECISIONS]` directly inside IDE chat.
+- **Historical Average-Output Micro-Swarm Dry-Run Estimate (`framework/cns_micro_swarm.py`, `framework/epic.py`, `framework/cns_site.py`, `framework/cns_mcp.py`, `framework/site_assets/app.js`):**
+  - Adds a second `$0` micro-swarm dry-run cost estimate derived from the historical average output tokens of prior live runs of the same primitive (`estimated_historical_output_tokens`, `estimated_historical_cost_usd`, `historical_sample_count`) alongside worst-case cap bounds across CLI, HTTP `/api/micro-swarms/dry-run`, MCP, and the 14-locale Dashboard estimator.
+- **README & Dashboard Tour Visual Refresh + Permanent Screenshot Freshness Gate (`docs/images/*.png`, `docs/DASHBOARD_TOUR.md`, `docs/RELEASE_PLAYBOOK.md`, `framework/cns_ship_check.py`):**
+  - Regenerates all stale `docs/images/*.png` screenshots against live `v2.19.1` `examples/showcase-demo` and adds four new showcase captures (**Unified Owner Attention Drawer**, **Instant Searchable Settings**, **Chat Deep-Links & Config Proposal Cards**, and **Top-Level Orchestration Tab**).
+  - Adds a permanent **Screenshot Freshness Gate** to `docs/RELEASE_PLAYBOOK.md` and a non-blocking `screenshot-freshness` advisory in `cns ship-check --strict --json` (`advisories[]`, keeping `gate_count == 7`) whenever `framework/site_assets/` changes without touching `docs/images/`.
+- **Formal Verification, `$0` Sim-Lab & i18n Totals:**
+  - Reaches **`128` Lean 4 proof modules (`1,098` public / `204` private / `1,302` total theorems, `0 sorry`, `0 axiom`, `128/128` live-exported under `python3 -O`)**, **`29` TLA+ concurrency models (`63` runner-verified configs)**, **`31` `$0` Sim-Lab scenarios**, **`3,835` Dashboard UI keys × `14` locales + RTL**, **`59` operational handbooks**, **`DOC-01`..`DOC-25`**, and **`128` FAQs**.
+
+### Fixed
+- **Scale Advisor 30-Minute Presence TTL & Idle/Paused Exclusion (`framework/cns_scale_advisor.py`):** Tightens presence liveness TTL from 24 hours to 30 minutes (`1800s`) and excludes `idle` and `paused` sessions so finished chats no longer trigger false multi-agent topology advisories.
+- **Rollout & Security Fixes (`framework/cns_topology.py`, `framework/cns_board.py`, `framework/cns_selforg.py`, `framework/cns_doctor.py`, `framework/cns_nav_registry.py`, `framework/site_assets/app.js`, `framework/site_assets/styles.css`):**
+  - Allows host-bound `owner` role to broadcast to `@all` under `cns/topology.yaml` while keeping `PRIV-06` scope-widening, spoofed-sender, and MCP-client guards strictly fail-closed.
+  - Prevents `ERR_SHARED_RUNTIME_BUSY` false positives on idle board-only presence rows and maintenance `[CONTROL -> BOTS: HOLD]` posts (blocking only on genuinely busy claimed/editing workers).
+  - Keeps starter `AGENTS.md` templates version-agnostic and adds explicit opt-in `cns doctor --fix-stale-versions` for 1-step `DOC-02` cleanup of stale `v2.x` pins.
+  - Eliminates `gitleaks 8.24.3` `generic-api-key` entropy false positives on `a2a_composition.heading` in `cns_nav_registry.py` and `app.js` with a permanent `framework/` entropy regression ratchet.
+  - Fixes Settings accordion header status pills staying stuck on `Collapsed` after dynamic expand and pins the Live Progress Map collapse chevron cleanly in the top-right header corner (RTL-safe `inset-inline-end`).
+
 ## 2.19.0 — 2026-12-31
 
 ### Added

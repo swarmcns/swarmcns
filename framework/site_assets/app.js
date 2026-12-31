@@ -36170,11 +36170,15 @@ cns board search "SummaryRecord"</code></pre>
 
   function _wrapSettingsAccordionHtml(sectionId, titleText, statusPillText, innerHtml, defaultOpen) {
     const isOpen = Boolean(defaultOpen || (state.settingsOpenAccordions && state.settingsOpenAccordions.has(sectionId)));
-    const safePill = statusPillText || (isOpen ? t("settings.section_status_ready") : t("settings.section_status_collapsed"));
+    const collapsedLabel = t("settings.section_status_collapsed");
+    const isDefaultCollapsed = !statusPillText || statusPillText === collapsedLabel;
+    const pillHtml = isDefaultCollapsed
+      ? `<span class="pill settings-accordion-pill-open">${esc(t("settings.section_status_ready"))}</span><span class="pill settings-accordion-pill-closed">${esc(collapsedLabel)}</span>`
+      : `<span class="pill">${esc(statusPillText)}</span>`;
     return `<details class="settings-accordion" data-cns-section="${esc(sectionId)}" data-cns-accordion="1"${isOpen ? " open" : ""}>
       <summary class="settings-accordion-summary" aria-label="${esc(t("settings.section_toggle_aria", { section: titleText }))}">
         <span>${esc(titleText)}</span>
-        <span class="pill">${esc(safePill)}</span>
+        ${pillHtml}
       </summary>
       <div class="settings-accordion-body">${innerHtml}</div>
     </details>`;

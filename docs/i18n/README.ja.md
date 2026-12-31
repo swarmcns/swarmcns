@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9241bd409b9e35e8acd2c0184c06fa65ea36b757cf7051fcbb11945ffb327e41 -->
+<!-- cns-i18n-source-sha256: 719ccc68326d33c18b3017ea104d548d7860354a3c667e0e6bebcff6d26aea06 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -214,7 +214,13 @@ cns ui
 
 ---
 
-## `v2.19.0` の新機能
+## `v2.19.1` の新機能
+
+- **ライブ重視のダッシュボードとチャット ↔ ボード双方向決定同期 (`v2.19.1`):** 概要タブは現在進行中・直近アクティブなエピックを直接表示し、時間窓セレクタ（`5m` / `30m` / `1h` / `3h` / `24h`）と独立した **Open Epics** を備えます。オーナーアテンションドロワーで直接 **返信 / 却下 / チャットで議論** でき、IDE フックがチャットへ自動通知し、`cns gc --shipped --apply` が完了済み・期限切れ決定を自動整理します（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)）。
+- **自律ランタイム規模適応とマイクロスウォーム履歴平均見積もり (`v2.19.1`):** `auto_adapt_mode: "safe_local"` が Git 差分ゼロの一時ローカル・トポロジ上書き（2 ティックヒステリシス）、ローカルレプリカ KV キャッシュ親和性、`$0` ドライランプレビューを自動適用。履歴平均トークン見積もり、30 分プレゼンス TTL、スクリーンショット鮮度ゲートを追加 — **128 Lean 4 モジュール（公開 1,098 / 合計 1,302 定理、0 sorry）**、**29 TLA+ モデル（63 設定）**、**31 `$0` Sim-Lab シナリオ**、**3,835 UI キー × 14 言語**、**59 ハンドブック**、**128 FAQ** に裏付けられています（[docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)）。
+- **ロールアウトとセキュリティ修正 (`v2.19.1`):** `cns/topology.yaml` 下での `owner` `@all` ブロードキャスト許可、メンテナンス `HOLD` による `ERR_SHARED_RUNTIME_BUSY` 誤検出の解消、`cns doctor --fix-stale-versions` 追加、`gitleaks` エントロピー誤検出の修正を含みます（[`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)）。
+
+### `v2.19.0` ハイライト
 
 - **中立的なマルチリポジトリ自己組織化と事前ルーティング (`v2.19.0`):** 単一リポジトリはオーバーヘッドゼロ。複数リポジトリ環境ではローカル専用レジストリ（`cns portfolio presence`）、共有ランタイム更新を保護するロック、重複のないコーディネータスロット、およびファイル編集前の決定論的な `cns ambient route-check` 判定を自動提供します（[自己組織化・フック・統合アテンションハンドブック](../../docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)）。
 - **ユニバーサルなセッションタイトル・アップグレード安全なルールと宣言型フック (`v2.19.0`):** サニタイズ済みループバック限定の `cns session title` で 13 クライアントのタイトルとプレゼンスを同期し、`.cns/rules/*.md` の独自ルールを `--upgrade` と `doctor --fix` で保護します。さらに `cns/cns_hooks.yaml` が 6 つのライフサイクルイベントをフェイルクローズドゲート下で接続します（[自己組織化・フック・統合アテンションハンドブック](../../docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)）。

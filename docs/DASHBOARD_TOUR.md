@@ -2,7 +2,7 @@
 
 Visual walkthrough of the zero-CDN, 14-language local **SwarmCNS™ Dashboard** (`cns ui` / `epic.py site serve`). *All screenshots below come from the bundled synthetic **Demo Project** ([`examples/showcase-demo/`](../examples/showcase-demo/) — 16 epics, 152 cards, 38 decisions, and 353 Knowledge Graph nodes across 947 edges). Nothing in `examples/` is ever copied into your repo.*
 
-- **14-Language Localization & Full RTL:** Switch the Dashboard between English, Spanish, French, German, Portuguese, Japanese, Simplified & Traditional Chinese, Arabic (RTL), Korean, Hindi, Italian, Dutch, and Hebrew (RTL) (`3,727` UI keys × `14` locales) from **Settings** across writable, read-only, and offline static builds — including localized `<cns-progress-map>` public embed widgets and Mission Lenses.
+- **14-Language Localization & Full RTL:** Switch the Dashboard between English, Spanish, French, German, Portuguese, Japanese, Simplified & Traditional Chinese, Arabic (RTL), Korean, Hindi, Italian, Dutch, and Hebrew (RTL) (`3,835` UI keys × `14` locales) from **Settings** across writable, read-only, and offline static builds — including localized `<cns-progress-map>` public embed widgets and Mission Lenses.
 - **Multi-Monitor Pop-Out & Dock-Back Tabs:** Click **`↗ Pop Out`** beside **Collapse All** to float any active tab (including **Modules**) into its own slim window with **`↙ Dock Back`** and live cross-window synchronization for themes, languages, and card or board updates.
 
 Launch the full interactive showcase locally in one command (see **[Demo Project & Collision Lab Handbook](handbooks/DEMO_AND_COLLISION_LAB_HANDBOOK.md)**):
@@ -17,7 +17,7 @@ python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766
 
 1. [Overview & 3-Mode Live Progress Map](#overview--3-mode-live-progress-map)
 2. [Mission Lenses & View Plugins (Zero-Config Auto-Activation)](#mission-lenses--view-plugins-zero-config-auto-activation)
-3. [Multi-Repo Portfolio Switcher & Dynamic `Modules ▾` Menu](#multi-repo-portfolio-switcher--dynamic-modules--menu)
+3. [Multi-Repo Portfolio Switcher & Top-Level Module Tabs (Orchestration)](#multi-repo-portfolio-switcher--top-level-module-tabs-orchestration)
 4. [Kanban Board & Universal Card Actions](#kanban-board--universal-card-actions)
 5. [Epics & Specs Reader](#epics--specs-reader)
 6. [Graphs — Dependency DAG](#graphs--dependency-dag)
@@ -27,7 +27,7 @@ python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766
 10. [Chronology Timeline](#chronology-timeline)
 11. [Board & Swarms — Live Presence, Sentinels, Master Orchestrator & Inbox](#board--swarms--live-presence-sentinels-master-orchestrator--inbox)
 12. [Opt-In Autopilot v2 & Kill Switch](#opt-in-autopilot-v2--kill-switch)
-13. [Human Inbox & Message Reader Tray](#human-inbox--message-reader-tray)
+13. [Unified Owner Attention Drawer, Human Inbox & Two-Way Chat/Board Parity](#unified-owner-attention-drawer-human-inbox--two-way-chatboard-parity)
 14. [Team Governance, Supply-Chain Trust & Hardware/Budget Caps](#team-governance-supply-chain-trust--hardwarebudget-caps)
 15. [Settings, Repo Purpose, Scaling & Pods, A2A Composition, Stream Governance, Upstream Drift Radar & Optional Model Routing (`cns models`)](#settings-runtime--scale-stream-governance-upstream-drift-radar--optional-model-routing-cns-models)
 16. [Instant `⌘K` / `Ctrl+K` Command Palette](#instant-k--ctrlk-command-palette)
@@ -68,13 +68,17 @@ When a repository enables `lean`, `experiments`, `theory`, emits `.cns-board/fro
 
 ---
 
-## Multi-Repo Portfolio Switcher & Dynamic `Modules ▾` Menu
+## Multi-Repo Portfolio Switcher & Top-Level Module Tabs (Orchestration)
+
+When `1` or `2` optional modules are enabled (such as **Orchestration**), SwarmCNS promotes them directly into clean top-level tabs with a single unified header and **Configured Templates** badges instead of hiding them behind a `Modules ▾` dropdown (overflow grouping activates automatically only at `3+` modules).
+
+![SwarmCNS Dashboard Top-Level Orchestration Tab](images/dashboard-orchestration.png)
 
 <details>
-<summary>Preview Multi-Repo Portfolio Drawer &amp; Modules Dropdown</summary>
+<summary>Preview Multi-Repo Portfolio Drawer &amp; Module Navigation</summary>
 
 ![SwarmCNS Dashboard Multi-Repo Portfolio](images/dashboard-portfolio.png)
-![SwarmCNS Dashboard Modules Dropdown](images/dashboard-modules-dropdown.png)
+![SwarmCNS Dashboard Promoted Module Tab View](images/dashboard-modules-dropdown.png)
 
 </details>
 
@@ -189,9 +193,18 @@ On default solo repositories with no recent bursts, no custom `cns/topology.yaml
 
 ---
 
-## Human Inbox & Message Reader Tray
+## Unified Owner Attention Drawer, Human Inbox & Two-Way Chat/Board Parity
+
+Click **Attention** in the top bar (or the **Needs Your Attention** banner on Overview) to inspect all 5 owner-needed queues in one place (**Direct to You**, **Action Approvals**, **Owner Inbox**, **Open Decisions**, and **Awaiting Owner**). Answer, drop, or open any decision in Chat directly inside the drawer — changes sync immediately to the board and IDE chat hooks, while `cns gc --shipped --apply` automatically flushes shipped and expired decisions.
+
+![SwarmCNS Dashboard Unified Owner Attention Drawer](images/dashboard-attention-drawer.png)
+
+<details>
+<summary>Preview Human Inbox Message Reader Tray</summary>
 
 ![SwarmCNS Dashboard Human Inbox Reader Tray](images/dashboard-inbox-tray.png)
+
+</details>
 
 [↑ Back to Top](#table-of-contents)
 
@@ -216,9 +229,17 @@ From **Identity & Team Governance**, the Team Leader can issue 10-minute single-
 
 ## Settings, Runtime & Scale, Stream Governance, Upstream Drift Radar & Optional Model Routing (`cns models`)
 
-Use SwarmCNS's built-in `$0` offline local mode, or configure optional per-task routing across Ollama, LM Studio (with 1-click model detection), OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, xAI / Grok, Groq, Mistral, or a Custom OpenAI-Compatible endpoint (`12` presets) using environment variable names only — never raw API keys ([Model Routing & API Keys Handbook](handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md) · [User Guide](USER_GUIDE.md)). Configure progressive scaling in **Settings → General → Runtime & Scale** (selecting `git_plain`, `git_indexed`, or `federated_refs` storage mode and `strict` / `batch` / `checkpoint` `fsync_mode` tuning; see [Hyperscale Swarms Handbook](handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)), adjust your repository's active presets anytime in **Settings → General → Repo Purpose** (`/api/repo-purpose`, matching `cns init --purpose/--wizard`), manage multi-pod fleets in **Settings → General → Hyperscale Pods Planner** (`/api/pods/*`: Plan, Bootstrap, Doctor, Drain, Rebalance, plus `cns pod checkpoint --evict` and `cns pod recover`), review **Adaptive Orchestration, Ceremony & Pod Recovery** controls (`ceremony_level`, model-agnostic `effort`, runtime auto-scaling status, and Impossibility Dossiers; see [Adaptive Orchestration Handbook](handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md)), and configure the loopback A2A bridge and 4-step cross-lab presets in **Settings → Models & AI → A2A Bridge & Multi-Lab Model Composition** (`/api/a2a-composition`, with 1-click preset apply). Manage per-stream prefixes (`card_id_prefix`) and Quality Checks (`skeptic_policy`) in **Settings → Streams**, and inspect or operate opt-in dependency/protocol watches in **Settings → Upstream Drift Radar** (**Refresh Status**, **Run Dry-Run Check**, and 1-click **Acknowledge** across all `14` RTL-safe UI locales and `3,727` keys; see [Upstream Drift Radar Handbook](handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)).
+Use SwarmCNS's built-in `$0` offline local mode, or configure optional per-task routing across Ollama, LM Studio (with 1-click model detection), OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, xAI / Grok, Groq, Mistral, or a Custom OpenAI-Compatible endpoint (`12` presets) using environment variable names only — never raw API keys ([Model Routing & API Keys Handbook](handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md) · [User Guide](USER_GUIDE.md)). Configure progressive scaling in **Settings → General → Runtime & Scale** (selecting `git_plain`, `git_indexed`, or `federated_refs` storage mode and `strict` / `batch` / `checkpoint` `fsync_mode` tuning; see [Hyperscale Swarms Handbook](handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)), adjust your repository's active presets anytime in **Settings → General → Repo Purpose** (`/api/repo-purpose`, matching `cns init --purpose/--wizard`), manage multi-pod fleets in **Settings → General → Hyperscale Pods Planner** (`/api/pods/*`: Plan, Bootstrap, Doctor, Drain, Rebalance, plus `cns pod checkpoint --evict` and `cns pod recover`), review **Adaptive Orchestration, Ceremony & Pod Recovery** controls (`ceremony_level`, model-agnostic `effort`, runtime auto-scaling status, and Impossibility Dossiers; see [Adaptive Orchestration Handbook](handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md)), and configure the loopback A2A bridge and 4-step cross-lab presets in **Settings → Models & AI → A2A Bridge & Multi-Lab Model Composition** (`/api/a2a-composition`, with 1-click preset apply). Manage per-stream prefixes (`card_id_prefix`) and Quality Checks (`skeptic_policy`) in **Settings → Streams**, and inspect or operate opt-in dependency/protocol watches in **Settings → Upstream Drift Radar** (**Refresh Status**, **Run Dry-Run Check**, and 1-click **Acknowledge** across all `14` RTL-safe UI locales and `3,835` keys; see [Upstream Drift Radar Handbook](handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)).
 
 ![SwarmCNS Dashboard Settings and Model Configuration](images/dashboard-settings.png)
+
+### Instant Searchable Settings & Chat Deep-Link Config Proposals
+
+Type anywhere in the sticky **Search settings…** bar to filter sections across all four Settings tabs, jump directly with **Jump to section**, and expand collapsible accordions on demand. In **SwarmCNS Chat**, the `$0` built-in assistant emits clickable `[[CNS_NAV:...]]` deep-link pills and inline **Config Proposal Cards** showing exact before/after diffs with 1-click **Apply** and **Undo**.
+
+![SwarmCNS Dashboard Instant Searchable Settings](images/dashboard-settings-search.png)
+
+![SwarmCNS Dashboard Chat Deep-Links and Inline Config Proposal Cards](images/dashboard-chat-proposals.png)
 
 <details>
 <summary>Preview Zero-CDN Export Menu (PNG Screenshot, JSON, Markdown &amp; PDF)</summary>

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9241bd409b9e35e8acd2c0184c06fa65ea36b757cf7051fcbb11945ffb327e41 -->
+<!-- cns-i18n-source-sha256: 719ccc68326d33c18b3017ea104d548d7860354a3c667e0e6bebcff6d26aea06 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Das zentrale Nervensystem für KI-Coding-Agenten](../../docs/images/swarmcns-cover.png)
 
@@ -214,7 +214,13 @@ Oder füge den **[Einstiegs-Prompt](../../instructions/GET_STARTED_PROMPT.md)** 
 
 ---
 
-## Was ist neu in `v2.19.0`
+## Was ist neu in `v2.19.1`
+
+- **Live-Fokus im Dashboard & bidirektionale Chat-↔-Board-Entscheidungsparität (`v2.19.1`):** Die Übersicht öffnet direkt auf aktiven und kürzlich bearbeiteten Epics mit Zeitfenster-Auswahl (`5m` / `30m` / `1h` / `3h` / `24h`) und separaten **Open Epics**; der Owner-Aufmerksamkeits-Drawer bietet Inline-**Antworten / Verwerfen / Im Chat besprechen**, IDE-Hooks zeigen aktive Entscheidungen im Chat und `cns gc --shipped --apply` räumt erledigte oder abgelaufene Entscheidungen automatisch auf ([Dashboard-Tour](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
+- **Autonome Laufzeit-Skalierungsanpassung & historische Micro-Swarm-Schätzungen (`v2.19.1`):** `auto_adapt_mode: "safe_local"` aktiviert flüchtige lokale Topologie-Overlays ohne Git-Diffs (2-Tick-Hysterese), lokale Replica-KV-Cache-Affinität und `$0`-Dry-Run-Vorschauen; ergänzt historische Durchschnitts-Kostenschätzungen neben Worst-Case-Grenzen, 30-Minuten-Präsenz-TTL und Screenshot-Aktualitäts-Gate — abgesichert durch **128 Lean-4-Module (1,098 öffentlich / 1,302 Theoreme gesamt, 0 sorry)**, **29 TLA+-Modelle (63 Konfigurationen)**, **31 `$0`-Sim-Lab-Szenarien**, **3,835 UI-Schlüssel × 14 Sprachen**, **59 Handbücher** und **128 FAQs** ([docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
+- **Rollout- & Sicherheitskorrekturen (`v2.19.1`):** Erlaubt `owner`-`@all`-Broadcasts unter `cns/topology.yaml`, behebt `ERR_SHARED_RUNTIME_BUSY`-Fehlalarme bei Wartungs-`HOLD`s, ergänzt `cns doctor --fix-stale-versions` und beseitigt `gitleaks`-Entropie-Fehlalarme ([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
+
+### Highlights von `v2.19.0`
 
 - **Neutrale Multi-Repo-Selbstorganisation & Vorab-Routing (`v2.19.0`):** Einzelne Repositories bleiben ohne Overhead; bei mehreren Repos pflegt SwarmCNS ein privates lokales Register (`cns portfolio presence`), schützt gemeinsame Upgrades per Dateisperre, erlaubt disjunkte Koordinatoren und liefert deterministische `cns ambient route-check`-Urteile vor jeder Dateiänderung ([Handbuch für Selbstorganisation, Hooks & Aufmerksamkeit](../../docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)).
 - **Universelle Sitzungstitel, upgrade-sichere Regeln & deklarative Hooks (`v2.19.0`):** Synchronisiert Tabs, Terminals und Präsenz in 13 Clients per bereinigtem Loopback-`cns session title`; bewahrt `.cns/rules/*.md` bei `--upgrade` und `doctor --fix` unverändert; und bindet sechs Lebenszyklus-Ereignisse in `cns/cns_hooks.yaml` hinter einem Fail-Closed-Gate ([Handbuch für Selbstorganisation, Hooks & Aufmerksamkeit](../../docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)).

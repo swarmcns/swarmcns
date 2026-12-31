@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 81c1e93cfb07e385602698c3a5cd2661cbcc4d2d0c3e151908a72ca005814495 -->
-# SwarmCNS™ クイックスタート（2分で完了 — `v2.19.0`）
+<!-- cns-i18n-source-sha256: 0762d2af71502fe76adc4339e8e7b91c19aecc4fdbe861fee9be681039eea13d -->
+# SwarmCNS™ クイックスタート（2分で完了 — `v2.19.1`）
 
 > [!TIP]
 > **🌐 フロントドア言語（8 言語）：** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 **日本語** · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS（CNS）は AI エージェント・スウォームのための中枢神経系 — エージェント版 CMS のような存在です。**
 > **どの IDE やチャットでも *「card this in your CNS」* と伝えるか、`cns` / `scns` / `swarmcns` を実行してください（`cns ui` でライブダッシュボードを起動）。**
 
-**すでにお使いの AI コーディングエージェントを 2 分以内に超強化 — クラウドサーバー不要、データベース不要、必須 API キーもゼロです。** お使いのコーディングモデルと IDE が**頭脳**であり、**SwarmCNS（CNS）**（`pip install swarmcns`、CLI：`cns` / `scns` / `swarmcns`）はリポジトリ内のプレーンな Git ファイルでそれらを結び、チャット・IDE・クラウドサンドボックス・マシンをまたいで孤立していたエージェントに共有メモリ、`$0` ローカル反射神経、衝突防止型の協調、そして安全ホメオスタシスをもたらします — 人工的な上限なしで `1` から `10,000+` エージェントへ段階的にスケールできます。**デフォルトで Thin Repo（`<80` 行、ベンダー Python ゼロ）— `cns init` から始め（エアギャップ環境では `--vendor` を追加）、2 台目のノート PC からは同意優先・ゼロ差分の `cns join` で参加。クロスモデル検証（`Writer != Auditor`）、Tier 1/2 スケーリング（`cns scale` / `federated_refs`）、ペルソナ、チーム、コンポーザブルワークフロー、パネル、ゲート、モデルルーティングは必要時にのみオプトインしてください。** このガイドは、同梱ショーケースを試す初めての方から、SwarmCNS の各種ワークフローを構築するエンジニアまでを対象としています（`v2.19.0` のリリースノートは [CHANGELOG.md](../../CHANGELOG.md#2190--2026-12-31)、[適応的オーケストレーション＆メタ認知ハンドブック](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md)、[ミッションレンズ＆ビュープラグイン・ハンドブック](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md)、[ブラインドレビュー＆アクションポリシー・ハンドブック](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md)、[A2A＆ユニバーサルエージェント相互運用ハンドブック](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md)、および[ハイパースケール・スウォームハンドブック](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md) をご覧ください）。
+**すでにお使いの AI コーディングエージェントを 2 分以内に超強化 — クラウドサーバー不要、データベース不要、必須 API キーもゼロです。** お使いのコーディングモデルと IDE が**頭脳**であり、**SwarmCNS（CNS）**（`pip install swarmcns`、CLI：`cns` / `scns` / `swarmcns`）はリポジトリ内のプレーンな Git ファイルでそれらを結び、チャット・IDE・クラウドサンドボックス・マシンをまたいで孤立していたエージェントに共有メモリ、`$0` ローカル反射神経、衝突防止型の協調、そして安全ホメオスタシスをもたらします — 人工的な上限なしで `1` から `10,000+` エージェントへ段階的にスケールできます。**デフォルトで Thin Repo（`<80` 行、ベンダー Python ゼロ）— `cns init` から始め（エアギャップ環境では `--vendor` を追加）、2 台目のノート PC からは同意優先・ゼロ差分の `cns join` で参加。クロスモデル検証（`Writer != Auditor`）、Tier 1/2 スケーリング（`cns scale` / `federated_refs`）、ペルソナ、チーム、コンポーザブルワークフロー、パネル、ゲート、モデルルーティングは必要時にのみオプトインしてください。** このガイドは、同梱ショーケースを試す初めての方から、SwarmCNS の各種ワークフローを構築するエンジニアまでを対象としています（`v2.19.1` のリリースノートは [CHANGELOG.md](../../CHANGELOG.md#2191--2026-12-31)、[適応的オーケストレーション＆メタ認知ハンドブック](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md)、[ミッションレンズ＆ビュープラグイン・ハンドブック](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md)、[ブラインドレビュー＆アクションポリシー・ハンドブック](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md)、[A2A＆ユニバーサルエージェント相互運用ハンドブック](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md)、および[ハイパースケール・スウォームハンドブック](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md) をご覧ください）。
 
 > **前提条件：** プロジェクトが **Git リポジトリ**（`git init`）であり、macOS または Linux 上で **Python 3.10+** と `PyYAML` が動作している必要があります。
 >

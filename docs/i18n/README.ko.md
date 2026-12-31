@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9241bd409b9e35e8acd2c0184c06fa65ea36b757cf7051fcbb11945ffb327e41 -->
+<!-- cns-i18n-source-sha256: 719ccc68326d33c18b3017ea104d548d7860354a3c667e0e6bebcff6d26aea06 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -214,7 +214,13 @@ cns ui
 
 ---
 
-## `v2.19.0` 새로운 기능
+## `v2.19.1` 새로운 기능
+
+- **라이브 중심 대시보드 및 채팅 ↔ 보드 양방향 결정 동기화 (`v2.19.1`):** 개요 탭이 현재 활성 및 최근 작업 에픽을 바로 표시하며 시간 범위 선택기(`5m` / `30m` / `1h` / `3h` / `24h`)와 별도의 **Open Epics**를 제공합니다. 오너 어텐션 드로어에서 즉시 **답변 / 폐기 / 채팅에서 논의**할 수 있고, IDE 훅이 채팅에 자동 표시하며 `cns gc --shipped --apply`가 완료·만료 결정을 자동 정리합니다([대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
+- **자율 런타임 스케일 적응 및 마이크로 스웜 과거 평균 추정 (`v2.19.1`):** `auto_adapt_mode: "safe_local"`이 Git 변경 없는 임시 로컬 토폴로지 오버레이(2틱 히스테리시스), 로컬 레플리카 KV 캐시 친화성, `$0` 드라이런 미리보기를 자동 적용하고 과거 평균 출력 비용 추정, 30분 프레즌스 TTL, 스크린샷 최신성 게이트를 추가했습니다 — **128개 Lean 4 모듈(공개 1,098 / 전체 1,302 정리, 0 sorry)**, **29개 TLA+ 모델(63 설정)**, **31개 `$0` Sim-Lab 시나리오**, **3,835개 UI 키 × 14개 언어**, **59개 핸드북**, **128개 FAQ**로 검증되었습니다([docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
+- **롤아웃 및 보안 수정 (`v2.19.1`):** `cns/topology.yaml`에서 `owner` `@all` 브로드캐스트 허용, 유지보수 `HOLD`의 `ERR_SHARED_RUNTIME_BUSY` 오탐 제거, `cns doctor --fix-stale-versions` 추가, `gitleaks` 엔트로피 오탐 제거를 포함합니다([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
+
+### `v2.19.0` 하이라이트
 
 - **중립적 멀티 리포 자기조직화 및 사전 라우팅 (`v2.19.0`):** 단일 저장소는 오버헤드가 없습니다. 다중 저장소 환경에서는 비공개 로컬 레지스트리(`cns portfolio presence`), 공유 런타임 업그레이드 잠금 보호, 비중복 코디네이터 슬롯, 파일 수정 전 결정론적 `cns ambient route-check` 판정을 제공합니다([자기조직화·훅·통합 어텐션 핸드북](../../docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)).
 - **범용 세션 제목, 업그레이드 안전 규칙 및 선언적 훅 (`v2.19.0`):** 살균·루프백 전용 `cns session title`로 13개 클라이언트의 제목과 프레즌스를 동기화하고, `.cns/rules/*.md` 규칙을 `--upgrade` 및 `doctor --fix`에서도 그대로 보존하며, `cns/cns_hooks.yaml`로 6개 수명 주기 이벤트를 fail-closed 게이트 아래 연결합니다([자기조직화·훅·통합 어텐션 핸드북](../../docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)).

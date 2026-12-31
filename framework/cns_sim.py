@@ -5025,7 +5025,10 @@ def _scenario_scale_auto_adapt_hysteresis_and_overlay(
     r_exp = cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now + 5)
     if r_exp["ephemeral_topology"]["active"] or r_exp["ephemeral_topology"]["gate_decision"] != "skip_explicit_config":
         return False, f"expected skip_explicit_config, got {r_exp['ephemeral_topology']!r}"
-    (repo_dir / "cns" / "topology.yaml").unlink()
+    cns_storage_git.GitPlainStore(repo_dir).delete(
+        cns_storage.ObjRef(cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT, "cns/topology.yaml"),
+        expected_version=cns_storage.UNCONDITIONAL,
+    )
 
     # 5. Re-activate then confirm kill-switch immediately deactivates.
     cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now + 6)

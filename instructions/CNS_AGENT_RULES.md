@@ -310,7 +310,7 @@ When running multiple concurrent agents — inside one tool (`/swarm`, `/teamwor
 
 ---
 
-## 10. Multi-Repo Self-Org, Session Titles, Modular Rules, Hooks & Unified Attention (`v2.19.0`)
+## 10. Multi-Repo Self-Org, Session Titles, Modular Rules, Hooks & Unified Attention
 
 1. **Pre-Action Collision & Scope-Extension Routing (`cns ambient route-check`):** Before editing files when multiple repositories or active sibling swarms may exist, run `epic.py ambient route-check --target-slug <slug> --json` and follow the returned verdict:
    - `EXECUTE_HERE`: proceed locally, emit a `scope_extended` board note, and refresh the session title with `--scope-expand`.
