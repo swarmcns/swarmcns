@@ -810,3 +810,142 @@ def test_gc_followon_only_appends_when_resolve_succeeds(
     monkeypatch.setattr(cns_followon, "resolve_followon", lambda *a, **kw: {"ok": True})
     res_ok = cns_gc.run_shipped_gc(repo, apply=True, epic_mod=epic_mod)
     assert any(x["id"] == "FO-1" for x in res_ok["superseded_followons"])
+
+
+def test_private_epic_decisions_do_not_leak_and_owner_inbox_nav_target(tmp_path: Path) -> None:
+    """Verifier P1 #2 + P2 #6 regression: repo_private DECISIONS.md is gated; owner_inbox routes to audit:inbox."""
+    import cns_storage
+
+    repo, ep = _make_repo(tmp_path, "dec_priv_gate")
+    epic_mod.append_owner_inbox(ep, message="Review active note", kind="note", card_id="S1-01")
+
+    priv_ep_dir = repo / "specs" / "EPIC_002_RPV"
+    epic_mod.init_epic(priv_ep_dir, "EPIC_002_RPV", "Repo Private Epic", light=True, scope="Team secret")
+    priv_meta = cns_config.resolve_epic_meta_dir(priv_ep_dir)
+    emd = priv_meta / "EPIC.md"
+    emd.write_text(
+        emd.read_text(encoding="utf-8").replace("---\n", "---\nvisibility: repo_private\n", 1),
+        encoding="utf-8",
+    )
+    (priv_meta / "DECISIONS.md").write_text(
+        "# Decisions\n\n## DEC-999: Confidential team pricing\n- **Status:** pending\n",
+        encoding="utf-8",
+    )
+
+    priv_summary = cns_attention.collect_owner_attention(repo, exclude_private=False, epic_mod=epic_mod)
+    assert any(i["id"] == "DEC-999" for i in priv_summary["categories"]["decisions"])
+    inb_items = priv_summary["categories"]["owner_inbox"]
+    assert inb_items and inb_items[0]["nav_target"].startswith("audit:inbox::")
+
+    excl_summary = cns_attention.collect_owner_attention(repo, exclude_private=True, epic_mod=epic_mod)
+    assert not any(i["id"] == "DEC-999" for i in excl_summary["categories"]["decisions"])
+
+    pub_viewer_summary = cns_attention.collect_owner_attention(
+        repo,
+        viewer=cns_storage.ViewerContext.public_only(),
+        epic_mod=epic_mod,
+    )
+    assert not any(i["id"] == "DEC-999" for i in pub_viewer_summary["categories"]["decisions"])
+
+
+def test_board_poll_terminal_epic_decisions_and_seen_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifier P2 #4 regression: cns_board_poll suppresses terminal-epic mentions, picks up DECISIONS.md, and deduplicates."""
+    import importlib.util
+
+    hook_path = ROOT / "plugins" / "antigravity-swarmcns" / "hooks" / "cns_board_poll.py"
+    spec = importlib.util.spec_from_file_location("cns_board_poll_vfix", hook_path)
+    assert spec is not None and spec.loader is not None
+    poll_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(poll_mod)
+
+    repo, ep = _make_repo(tmp_path, "poll_remed")
+    done_dir = repo / "specs" / "EPIC_090_DON"
+    epic_mod.init_epic(done_dir, "EPIC_090_DON", "Done Epic", light=True, scope="Finished")
+    done_md = cns_config.resolve_epic_meta_dir(done_dir) / "EPIC.md"
+    done_md.write_text(
+        done_md.read_text(encoding="utf-8").replace("status: active", "status: complete"),
+        encoding="utf-8",
+    )
+
+    # Mention tied to terminal epic should be suppressed
+    cns_board.post_message(
+        repo,
+        from_agent="worker-x",
+        to="owner",
+        kind="escalation",
+        epic="EPIC_090_DON",
+        message="Stale done epic ping",
+    )
+
+    # Open DEC-* in active epic's DECISIONS.md should be picked up
+    dec_md = cns_config.resolve_epic_meta_dir(ep.root) / "DECISIONS.md"
+    dec_md.write_text(
+        "# Decisions\n\n## DEC-777: Choose caching policy\n- **Status:** pending\n",
+        encoding="utf-8",
+    )
+
+    state_home = tmp_path / "poll_state"
+    monkeypatch.setenv("PLUGIN_DATA", str(state_home))
+    monkeypatch.setenv("HOME", str(state_home))
+    payload = json.dumps({"session_id": "sess-vfix-poll", "cwd": str(repo), "workspacePaths": [str(repo)]})
+
+    first = poll_mod.run_hook(payload)
+    sys_msg = first["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "DEC-777" in sys_msg
+    assert "Stale done epic ping" not in sys_msg
+
+    # Second run with same session should NOT repeat the identical attention banner
+    second = poll_mod.run_hook(payload)
+    second_msg = (
+        second.get("injectSteps", [{}])[0].get("systemMessage", {}).get("systemMessage", "")
+        if second
+        else ""
+    )
+    assert "DEC-777" not in second_msg
+
+
+def test_board_post_clears_deferred_and_all_done_epic_presence(tmp_path: Path) -> None:
+    """Verifier P2 #7 regression: active epic-less post clears stale deferred & 100%-done-cards epics."""
+    repo, _ = _make_repo(tmp_path, "pres_clear")
+
+    def_dir = repo / "specs" / "DEFERRED" / "EPIC_050_DEF"
+    epic_mod.init_epic(def_dir, "EPIC_050_DEF", "Deferred Epic", light=True, scope="Later")
+
+    all_done_dir = repo / "specs" / "EPIC_051_FIN"
+    epic_mod.init_epic(all_done_dir, "EPIC_051_FIN", "All Done Cards", light=True, scope="Done work")
+    fin_ep = epic_mod.load_epic(all_done_dir)
+    epic_mod.new_card(fin_ep, "S1-01", "Already done", stage="S1", scope="Finished")
+    cp = cns_config.resolve_epic_meta_dir(all_done_dir) / "work" / "S1-01.md"
+    cp.write_text(cp.read_text(encoding="utf-8").replace("status: todo", "status: done"), encoding="utf-8")
+
+    def _presence_rec(agent_name: str) -> dict[str, Any]:
+        raw = json.loads((repo / ".cns-board" / "presence.json").read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return next(r for r in raw if r.get("agent") == agent_name)
+        if agent_name in raw and isinstance(raw[agent_name], dict):
+            return raw[agent_name]
+        for bucket in ("records", "entries", "sessions", "agents", "presence"):
+            sub = raw.get(bucket)
+            if isinstance(sub, dict):
+                if agent_name in sub:
+                    return sub[agent_name]
+                for r in sub.values():
+                    if isinstance(r, dict) and r.get("agent") == agent_name:
+                        return r
+            if isinstance(sub, list):
+                for r in sub:
+                    if isinstance(r, dict) and r.get("agent") == agent_name:
+                        return r
+        raise AssertionError(f"agent {agent_name!r} not found in presence.json: {raw!r}")
+
+    # Deferred epic presence clears on active epic-less post
+    cns_board.record_presence(repo, agent="worker-d", status="active", epic="EPIC_050_DEF")
+    cns_board.post_message(repo, from_agent="worker-d", to="all", kind="note", message="Moving on")
+    assert not _presence_rec("worker-d").get("epic")
+
+    # 100%-done-cards epic presence clears on active epic-less post
+    cns_board.record_presence(repo, agent="worker-f", status="active", epic="EPIC_051_FIN")
+    cns_board.post_message(repo, from_agent="worker-f", to="all", kind="note", message="All done here")
+    assert not _presence_rec("worker-f").get("epic")

@@ -204,6 +204,7 @@ _PUBLIC_POSTURES: frozenset[str] = frozenset({"public", "private_may_publish"})
 _PRIVATE_VISIBILITIES: frozenset[str] = frozenset({
     "local_private",
     "private_team",
+    "repo_private",
     "private",
     "confidential",
     "internal",
@@ -280,13 +281,15 @@ def _yaml_safe_load(text: str) -> Any:
 def _normalize_visibility(raw: Any, *, default: str = "public") -> str:
     if raw is None or str(raw).strip() == "":
         return default
+    clean = str(raw).strip().lower()
+    if clean == "private_team":
+        return "repo_private"
     if _cns_privacy is not None and hasattr(_cns_privacy, "normalize_visibility_fail_closed"):
         try:
-            return str(_cns_privacy.normalize_visibility_fail_closed(raw, context="cns_hooks"))
+            return str(_cns_privacy.normalize_visibility_fail_closed(clean, context="cns_hooks"))
         except Exception:
             return "local_private"
-    clean = str(raw).strip().lower()
-    if clean in ("public", "private_team", "local_private"):
+    if clean in ("public", "repo_private", "local_private"):
         return clean
     if clean in _PRIVATE_VISIBILITIES:
         return "local_private"
@@ -365,9 +368,15 @@ def _resolve_repo_cfg(repo_root: Path) -> dict[str, Any]:
 def _resolve_posture(repo_root: Path, cfg: Mapping[str, Any] | None = None) -> str:
     if _cns_privacy is not None and hasattr(_cns_privacy, "resolve_repo_posture"):
         try:
-            return str(_cns_privacy.resolve_repo_posture(repo_root, cfg=dict(cfg or {})))
+            res = _cns_privacy.resolve_repo_posture(repo_root)
+            if isinstance(res, Mapping):
+                raw_p = str(res.get("posture") or "").strip().lower()
+            else:
+                raw_p = str(res or "").strip().lower()
+            if raw_p in ("public", "private_may_publish", "private_team", "local_only"):
+                return raw_p
         except Exception:
-            return "private_may_publish"
+            pass
     privacy_cfg = (cfg or {}).get("privacy")
     if isinstance(privacy_cfg, Mapping):
         raw = str(privacy_cfg.get("repo_posture") or "").strip().lower()
@@ -752,7 +761,7 @@ def discover_repo_local_rules(
         parse_error = str(fm.get("_parse_error") or "")
         scope = str(fm.get("scope") or "repo").strip() or "repo"
         applies_to = _normalize_applies_to(fm.get("applies_to"))
-        default_vis = "public" if trust_info["posture"] in _PUBLIC_POSTURES else "private_team"
+        default_vis = "public" if trust_info["posture"] in _PUBLIC_POSTURES else "repo_private"
         raw_vis = fm.get("visibility")
         visibility = _normalize_visibility(raw_vis, default=default_vis)
         raw_trigger = str(fm.get("trigger") or "always").strip().lower()
