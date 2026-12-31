@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: ae0269faba0cc7abd0de34da9203d3f9075ae8448e34fe51d2bca451d00d7d0a -->
+<!-- cns-i18n-source-sha256: 9241bd409b9e35e8acd2c0184c06fa65ea36b757cf7051fcbb11945ffb327e41 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -89,7 +89,7 @@ Claude Code、Codex、Antigravity 和 Cursor 内置的智能体集群都是临�
 - **零遗漏后续台账与多流后台链：** 不再让后续任务和待定决策淹没在聊天记录里。SwarmCNS 会自动在对话、仪表盘、MCP 和 Autopilot 中捕获并追踪持久化的后续事项（`cns followon`），并让单一编排器运行顺序化的多流后台任务链（`cns chain`），无需人工反复催促（[自主项目生命周期手册](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md) · [项目编排器手册](../../docs/handbooks/PROGRAM_ORCHESTRATOR_HANDBOOK.md)）。
 - **宪法级 Autopilot、可组合工作流、团队与辩证评审组（按需启用）：** 个人编码时使用零仪式感的轻量 Git 卡片，仅在需要时开启自主编排。平滑升级到受边界约束的多波次 Autopilot（自愈重试循环、花费上限、`$0` 自动维护与人类拥有的 AI 宪法），并可搭配纯 YAML 可复用工作流、含人类席位的专家团队以及多轮辩证评审组来打破高难度设计或调试僵局（[工作流、团队与评审组手册](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md) · [突破性发现手册](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md)）。
 - **可插拔存储后端与多隔离域安全：** 默认从零配置的纯 Git Markdown 起步，也可在团队需要严格数据边界时接入外部伴随仓库、本地 SQLite 数据库或自定义存储插件。公开路线图、创始人私有笔记和部门数据隔离域可在同一个工作区中共存——CLI、仪表盘、搜索和 MCP 全链路自动执行可见性隔离，确保受限数据绝不外泄（[存储基底指南](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)）。
-- **数学验证护栏与 `$0.00` 规模仿真：** 多数智能体工具依赖提示词来维持安全，SwarmCNS 则通过机械机制强制保障安全。关键锁、隐私边界、动作策略、轮转配额、Pod 故障切换与预算停机均由 **123 个 Lean 4 证明模块**（`0 sorry`）、**26 个 TLA+ 并发模型**、**27 个 `$0` Sim-Lab 场景**以及内置的 **`$0.00` `cns sim-scale`** 套件（经 `100 → 1,000 → 10,000` 智能体与混沌模糊测试验证）提供支撑（[验证与证明](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
+- **数学验证护栏与 `$0.00` 规模仿真：** 多数智能体工具依赖提示词来维持安全，SwarmCNS 则通过机械机制强制保障安全。关键锁、隐私边界、动作策略、轮转配额、Pod 故障切换与预算停机均由 **127 个 Lean 4 证明模块**（`0 sorry`）、**28 个 TLA+ 并发模型**、**30 个 `$0` Sim-Lab 场景**以及内置的 **`$0.00` `cns sim-scale`** 套件（经 `100 → 1,000 → 10,000` 智能体与混沌模糊测试验证）提供支撑（[验证与证明](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
 - **实证级 FinOps、角色栈擂台赛与零噪声上游漂移雷达：** 用数据而不是直觉判断哪个模型真正物有所值。按每张已验证卡片的真实成本对比模型（含提示词缓存命中率与返工追踪），开展面对面的角色栈擂台赛（`cns bakeoff`），在 12 家 LLM 供应商之间按硬性美元上限路由任务，并按需开启低噪声监控以感知 CLI、协议或 SDK 的破坏性变更（`cns upstream`）（[控制台与 FinOps 手册](../../docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md) · [上游漂移雷达手册](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)）。
 - **不止于编码——公司运营、知识库、机器人车队与科研集群：** SwarmCNS 同样适用于非代码仓库。在隔离流中运行 CRM 管道、邮件与客服分诊、社交/社区监控、个人或公司知识库，以及默认演练模式的 OpenAPI 工具——或启用可选模块来运行 Lean 4 定理证明集群、AutoResearch 实验棘轮与结构化理论追踪（[外部机器人手册](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md) · [CRM 与商业运营手册](../../docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md) · [实验与 AutoResearch 手册](../../docs/handbooks/EXPERIMENTS_AND_AUTORESEARCH_HANDBOOK.md)）。
 - **14 语言离线仪表盘、终端控制台与原生 MCP/ACP：** 在高速、零 CDN 的本地仪表盘（支持 14 种语言，含阿拉伯语与希伯来语 RTL；提供看板、地铁图、知识图谱与实时节点冲突解决器）或终端控制台（`cns top`）中总览整个车队，并通过最小权限 MCP 与 ACP 连接任意 IDE 或智能体框架（[仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)）。
@@ -206,15 +206,21 @@ cns ui
 
 | 能力 | SwarmCNS 带来的价值 | 深入了解 |
 | :--- | :--- | :--- |
-| **形式化验证与压力测试** | **123 个 Lean 4 证明模块**（`1,058` 公开 / `1,262` 总定理，`0 sorry`，`0 axiom`）、**26 个 TLA+ 并发模型**（`57` 组配置）、**27 个 `$0` Sim-Lab 场景**、`<1s` 静态安全棘轮、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` 智能体 + 自适应混沌），以及在线 3 容器 Git 2.47.3 `reftable` Docker 端到端测试。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **原生 MCP、ACP 与 A2A 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`8` 套最小权限配置下的 `95` 个工具**（`core=20` 保持不变）（精简 `20` 工具默认值、`7` 工具 `primitives` 精简配置、`14` 工具云工作节点配置），支持按访问者隔离的内存缓存（热读/搜索 `<50ms`）与有界批量建卡（`cns_new_cards_batch`）、1 命令 `cns mcp setup`、`16` 套 IDE/客户端预设、**`9` 个零依赖智能体框架适配器**、原生 `cns acp serve` 以及回环 **`cns a2a serve`** JSON-RPC 2.0 桥接器。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 与通用互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
+| **形式化验证与压力测试** | **127 个 Lean 4 证明模块**（`1,091` 公开 / `1,295` 总定理，`0 sorry`，`0 axiom`）、**28 个 TLA+ 并发模型**（`61` 组配置）、**30 个 `$0` Sim-Lab 场景**、`<1s` 静态安全棘轮、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` 智能体 + 自适应混沌），以及在线 3 容器 Git 2.47.3 `reftable` Docker 端到端测试。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **原生 MCP、ACP 与 A2A 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`8` 套最小权限配置下的 `96` 个工具**（`core=20` 保持不变）（精简 `20` 工具默认值、`7` 工具 `primitives` 精简配置、`14` 工具云工作节点配置），支持按访问者隔离的内存缓存（热读/搜索 `<50ms`）与有界批量建卡（`cns_new_cards_batch`）、1 命令 `cns mcp setup`、`16` 套 IDE/客户端预设、**`9` 个零依赖智能体框架适配器**、原生 `cns acp serve` 以及回环 **`cns a2a serve`** JSON-RPC 2.0 桥接器。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 与通用互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
 | **官方 IDE 插件与安全升级** | 在 **10 大 IDE 生态**中无冲突安装，内置原生 `/cns*` 斜杠命令、按需技能（`0` 常驻上下文膨胀）、`cns ship-check` 膨胀检测以及 `<5s` 非破坏性 `--upgrade`。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 插件手册](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **本地 GraphRAG 召回与高速搜索** | 本地 `0o600` 权限 SQLite FTS5 + 2 跳图召回（`cns recall`）与即时卡片检索（`cns find`），在公开与私有工作区之间执行严格的隐私分区。 | [知识工厂手册](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [召回手册](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
 | **可组合模块、蓝图与存储后端** | 零依赖核心（`PyYAML` + Python 标准库）、可插拔 Git/SQLite/插件存储后端、加密 S3/R2 副本同步（`cns replica`）、`8` 个可选领域模块（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、可复用 YAML 蓝图与 **58 篇操作手册**。 | [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [58 篇手册](../../docs/handbooks/README.md) |
 
 ---
 
-## `v2.18.0` 更新亮点
+## `v2.19.0` 更新亮点
+
+- **中立的多仓库自组织与操作前路由（`v2.19.0`）：** 单仓库保持零开销；多仓库环境自动维护私有本地注册表（`cns portfolio presence`），为共享运行时升级提供防并发文件锁保护，支持互不重叠的协调器槽位，并在修改文件前返回确定的 `cns ambient route-check` 路由结论（[多仓库自组织、规则、钩子与统一待办手册](../../docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)）。
+- **通用会话标题、升级安全的本地规则与声明式钩子（`v2.19.0`）：** 通过仅限回环并经过净化的 `cns session title` 在 13 款客户端同步标签标题与在线状态；自定义仓库规则可放入 `.cns/rules/*.md`（在 `--upgrade` 与 `doctor --fix` 期间原样保留）；`cns/cns_hooks.yaml` 在默认拒绝安全门下绑定六个生命周期事件（[多仓库自组织、规则、钩子与统一待办手册](../../docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)）。
+- **统一所有者关注中心与即时可搜索设置（`v2.19.0`）：** 将全部五类待办汇总至 `cns attention`、只读 `cns_attention_summary`（保持 `core=20` 冻结，共 `96` 个 MCP 工具）与单一仪表盘抽屉；设置弹窗在 `<30ms` 内即时打开并支持跨标签搜索、分节跳转、可折叠面板、安全聊天深链、精简消息流筛选、仅活跃哨兵与独立模块标签 — 由 **127 个 Lean 4 模块（1,091 条公开 / 1,295 条总定理，0 sorry）**、**28 个 TLA+ 模型（61 项配置）**、**30 个 `$0` Sim-Lab 场景**、**3,820 个界面键 × 14 种语言**、**59 本手册**与 **128 条 FAQ** 保障（[docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)）。
+
+### `v2.18.0` 亮点回顾
 
 - **零成本规模与负载顾问（`v2.18.0`）：** 离线只读阈值检测仅在并发智能体数、待办队列或本地推理端点超过阈值时，通过 `cns hints`、`cns next`、信息级 `DOC-25` 与默认隐藏的概览横幅给出可关闭的建议——单人仓库零噪音、零网络调用（[微蜂群、拓扑与缓存亲和性手册](../../docs/handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md) · [`CHANGELOG.md#2180--2026-12-30`](../../CHANGELOG.md#2180--2026-12-30)）。
 - **可选 Autopilot 微蜂群路由与 Hub v1.3 架构镜像（`v2.18.0`）：** 默认关闭、`$0` dry-run 优先、支持急停抢占、单次审批令牌、原子预算预留与无条件隔离（零变更权限）；`cns join --hub` 镜像可选拓扑预设与仅作参考的评分细则（零 Cred 影响）（[`CHANGELOG.md#2180--2026-12-30`](../../CHANGELOG.md#2180--2026-12-30)）。

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: ae0269faba0cc7abd0de34da9203d3f9075ae8448e34fe51d2bca451d00d7d0a -->
+<!-- cns-i18n-source-sha256: 9241bd409b9e35e8acd2c0184c06fa65ea36b757cf7051fcbb11945ffb327e41 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -206,15 +206,21 @@ cns ui
 
 | 機能 | SwarmCNS が提供するもの | 詳細 |
 | :--- | :--- | :--- |
-| **形式検証とストレステスト** | **123 個の Lean 4 証明モジュール**（`1,058` 公開 / `1,262` 全定理、`0 sorry`、`0 axiom`、ライブエクスポート）、**26 個の TLA+ 並行性モデル**（`57` 構成）、**27 個の `$0` Sim-Lab シナリオ**、`<1s` 静的安全性ラチェット、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` エージェント + 適応カオス）、ライブ 3 コンテナ Git 2.47.3 `reftable` Docker E2E。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **ネイティブ MCP・ACP・A2A サーバー** | **`8` つの最小権限プロファイルで `95` ツール**（`core=20` 維持）（軽量 `20` ツール既定、`7` ツールの `primitives` リードプロファイル、`14` ツール・クラウドワーカープロファイル）をビューア分離キャッシュ（ウォーム読み取り/検索 `<50ms`）および上限付きバッチカード作成（`cns_new_cards_batch`）付きで公開するゼロ依存 `stdio`・ローカル HTTP MCP サーバー、1 コマンド `cns mcp setup`、`16` の IDE/クライアントプリセット、**`9` つのゼロ依存フレームワークアダプター**、ネイティブ `cns acp serve`、およびループバック **`cns a2a serve`** JSON-RPC 2.0 ブリッジ。 | [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A & 汎用相互運用ハンドブック](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
+| **形式検証とストレステスト** | **123 個の Lean 4 証明モジュール**（`1,091` 公開 / `1,295` 全定理、`0 sorry`、`0 axiom`、ライブエクスポート）、**26 個の TLA+ 並行性モデル**（`61` 構成）、**27 個の `$0` Sim-Lab シナリオ**、`<1s` 静的安全性ラチェット、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` エージェント + 適応カオス）、ライブ 3 コンテナ Git 2.47.3 `reftable` Docker E2E。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **ネイティブ MCP・ACP・A2A サーバー** | **`8` つの最小権限プロファイルで `96` ツール**（`core=20` 維持）（軽量 `20` ツール既定、`7` ツールの `primitives` リードプロファイル、`14` ツール・クラウドワーカープロファイル）をビューア分離キャッシュ（ウォーム読み取り/検索 `<50ms`）および上限付きバッチカード作成（`cns_new_cards_batch`）付きで公開するゼロ依存 `stdio`・ローカル HTTP MCP サーバー、1 コマンド `cns mcp setup`、`16` の IDE/クライアントプリセット、**`9` つのゼロ依存フレームワークアダプター**、ネイティブ `cns acp serve`、およびループバック **`cns a2a serve`** JSON-RPC 2.0 ブリッジ。 | [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A & 汎用相互運用ハンドブック](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
 | **公式 IDE プラグインと安全アップグレード** | **10 の IDE エコシステム**に競合なしで導入でき、ネイティブ `/cns*` スラッシュコマンド、オンデマンドスキル（常時コンテキスト肥大 `0`）、`cns ship-check` による肥大化検査、`<5s` の非破壊 `--upgrade` を備えます。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE プラグインハンドブック](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **ローカル GraphRAG リコールと高速検索** | 公開・非公開ワークスペース間の厳格なプライバシー分割を備えた、ローカル `0o600` SQLite FTS5 + 2 ホップグラフリコール（`cns recall`）と即時カード検索（`cns find`）。 | [ナレッジファクトリハンドブック](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
-| **合成可能モジュール・ブループリント・ストレージ** | ゼロ依存コア（`PyYAML` + Python 標準ライブラリ）、プラガブルな Git/SQLite/プラグインストレージ、暗号化 S3/R2 レプリカ同期（`cns replica`）、`8` つのオプトインドメインモジュール（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、再利用 YAML ブループリント、**58 冊の運用ハンドブック**。 | [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [58 ハンドブック](../../docs/handbooks/README.md) |
+| **合成可能モジュール・ブループリント・ストレージ** | ゼロ依存コア（`PyYAML` + Python 標準ライブラリ）、プラガブルな Git/SQLite/プラグインストレージ、暗号化 S3/R2 レプリカ同期（`cns replica`）、`8` つのオプトインドメインモジュール（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、再利用 YAML ブループリント、**58 冊の運用ハンドブック**。 | [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [59 ハンドブック](../../docs/handbooks/README.md) |
 
 ---
 
-## `v2.18.0` の新機能
+## `v2.19.0` の新機能
+
+- **中立的なマルチリポジトリ自己組織化と事前ルーティング (`v2.19.0`):** 単一リポジトリはオーバーヘッドゼロ。複数リポジトリ環境ではローカル専用レジストリ（`cns portfolio presence`）、共有ランタイム更新を保護するロック、重複のないコーディネータスロット、およびファイル編集前の決定論的な `cns ambient route-check` 判定を自動提供します（[自己組織化・フック・統合アテンションハンドブック](../../docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)）。
+- **ユニバーサルなセッションタイトル・アップグレード安全なルールと宣言型フック (`v2.19.0`):** サニタイズ済みループバック限定の `cns session title` で 13 クライアントのタイトルとプレゼンスを同期し、`.cns/rules/*.md` の独自ルールを `--upgrade` と `doctor --fix` で保護します。さらに `cns/cns_hooks.yaml` が 6 つのライフサイクルイベントをフェイルクローズドゲート下で接続します（[自己組織化・フック・統合アテンションハンドブック](../../docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)）。
+- **統合オーナーアテンションハブと高速検索付き設定 (`v2.19.0`):** 5 種類の要対応キューを `cns attention`、読み取り専用 `cns_attention_summary`（`core=20` 固定・全 `96` MCP ツール）、単一ドロワーに統合。設定モーダルは `<30ms` で開き、タブ横断検索・セクションジャンプ・アコーディオン・安全なチャットディープリンク・簡潔なストリームフィルタ・アクティブ専用センチネル・独立モジュールタブを提供します — **127 Lean 4 モジュール（公開 1,091 / 合計 1,295 定理、0 sorry）**、**28 TLA+ モデル（61 設定）**、**30 `$0` Sim-Lab シナリオ**、**3,820 UI キー × 14 言語**、**59 ハンドブック**、**128 FAQ** に裏付けられています（[docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [`CHANGELOG.md#2190--2026-12-31`](../../CHANGELOG.md#2190--2026-12-31)）。
+
+### `v2.18.0` のハイライト
 
 - **ゼロコストのスケール＆ワークロードアドバイザー (`v2.18.0`):** オフライン・読み取り専用のしきい値検出により、同時実行数・バックログキュー・ローカル推論エンドポイントがしきい値を超えた場合のみ `cns hints`・`cns next`・情報レベルの `DOC-25`・空なら非表示の Overview バナーで解除可能な推奨事項を表示します。ソロリポジトリではノイズゼロ・ネットワーク呼び出しゼロです ([マイクロスウォーム・トポロジー＆キャッシュ親和性ハンドブック](../../docs/handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md) · [`CHANGELOG.md#2180--2026-12-30`](../../CHANGELOG.md#2180--2026-12-30))。
 - **オプトイン型 Autopilot マイクロスウォームルーティング＆Hub v1.3 ミラー (`v2.18.0`):** 既定オフ・`$0` ドライラン・キルスイッチ優先・単回承認・アトミック予算予約・無条件隔離（変更権限ゼロ）で一括トリアージやルーブリック評価をルーティングし、`cns join --hub` で任意のトポロジープリセットと参考専用ルーブリック（Cred 影響ゼロ）をミラー表示します ([`CHANGELOG.md#2180--2026-12-30`](../../CHANGELOG.md#2180--2026-12-30))。

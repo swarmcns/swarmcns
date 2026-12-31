@@ -194,3 +194,16 @@ When a repository enables the optional `theory` module (`--with-module theory`; 
 - **Derived Review Signals:** Computed live on query (`refuted`, `superseded`, `contested`, `undermined`, `stale_premise`) to flag upstream changes without silently propagating verdicts.
 
 [↑ Back to Top](#table-of-contents)
+
+---
+
+## 9. Multi-Repo Self-Org, Modular Rules, Hooks & Attention Vocabulary
+
+- **Portfolio Mode (Mode 0 / 1 / 2 / 3):** Four neutral multi-repo coordination states in `framework/cns_selforg.py` — **Solo** (zero overhead), **Cooperative Peer** (`~/.cns/portfolio.yaml`, `SharedRuntimeLock`), **Pluggable Fleet Coordinator** (disjoint `~/.cns/fleet_owners.json` scopes), and **Fail-Closed Conflict** (`ERR_DUPLICATE_COORDINATOR_CONFLICT`).
+- **Pre-Action Route Verdict:** One of four deterministic answers from `cns ambient route-check` before editing files: `EXECUTE_HERE`, `PROPOSE_BUNDLE_TO_ACTIVE`, `CHAIN_SENTINEL_BEHIND`, or `ROUTE_CROSS_REPO`.
+- **Modular Repo-Local Rules (`.cns/rules/*.md`):** Upgrade-safe Markdown rule files preserved across `install.py --upgrade` and `cns doctor --fix`, validated for symlink containment and `PRIV-06` posture under `RL-09`.
+- **Declarative Lifecycle Hooks (`cns/cns_hooks.yaml`):** Repo-scoped bindings for six lifecycle events (`on_card_done`, `on_epic_complete`, `on_tag_created`, `on_board_handoff`, `on_intake_drop`, `on_verify_fail`) executing `local_script`, `reflex`, or `webhook` targets behind a fail-closed gate.
+- **Unified Owner Attention Hub:** Single consolidated view (`cns attention`, `cns_attention_summary`, Attention Drawer) spanning all five owner-needed categories: `owner_inbox`, `direct_mentions`, `decisions`, `action_approvals`, and `awaiting_owner`.
+- **Canonical Nav Deep-Link (`[[CNS_NAV:tab:subtab:section:query]]`):** Zero-I/O 4-segment routing token shared by Dashboard Settings search, Jump-to-section, and Chat Action Pills.
+
+[↑ Back to Top](#table-of-contents)

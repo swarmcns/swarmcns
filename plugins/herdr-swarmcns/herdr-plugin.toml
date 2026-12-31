@@ -1,6 +1,6 @@
 id = "swarmcns.cns"
 name = "SwarmCNS for Herdr"
-version = "2.18.0"
+version = "2.19.0"
 min_herdr_version = "0.7.4"
 description = "SwarmCNS for Herdr v2 native cockpit mod, herdr-core (hc) OSC 7501/7577 bridge, agent templates, and Herdr TUI pane actions backed by standard cns CLI and standalone repo parsing."
 license = "Apache-2.0"

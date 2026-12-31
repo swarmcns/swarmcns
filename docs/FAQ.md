@@ -1886,4 +1886,38 @@ This tells the human operator which profile preset grants that tool — without 
 
 ---
 
-*Still have a question? Open a thread in [GitHub Discussions](https://github.com/swarmcns/swarmcns/discussions), email private support at [support@swarmcns.ai](mailto:support@swarmcns.ai), browse the 58 step-by-step [Handbooks & Runbooks](handbooks/README.md) (incl. the [Micro-Swarms, Communication Topologies & Replica Cache Affinity Handbook](handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md), [Plugin SPI & External Extensions Handbook](handbooks/PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md), [Adaptive Orchestration & Metacognition Handbook](handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md), [Hyperscale Swarms Handbook](handbooks/HYPERSCALE_SWARMS_HANDBOOK.md), [SwarmCNS Hub & Swarm Duels Handbook](handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md), [Worktree Race & Herdr Handbook](handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md), and [Thin-Repo Default, Auto `refs/cns/*` Sync & Consent-First `cns join` Handbook](handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)), or read [README.md](../README.md), [QUICKSTART.md](../QUICKSTART.md), [docs/ARCHITECTURE.md](ARCHITECTURE.md), and [SECURITY.md](../SECURITY.md).*
+### 125. How does neutral multi-repo self-organization work, and does it slow down solo repos?
+
+**No — solo single-repository setups stay in Mode 0 with zero overhead.** When you work in more than one repository, SwarmCNS automatically upserts each active repo into a private `0o600` local registry (`~/.cns/portfolio.yaml`; opt out with `CNS_NO_PORTFOLIO_REGISTER=1` or `cns portfolio forget <slug>`).
+
+Cooperative Peer mode (Mode 1) adds read-only `PRIV-06`-safe peer presence (`cns portfolio presence`), an OS `fcntl.flock` `SharedRuntimeLock` that refuses shared runtime upgrades while a sibling repo is busy (`ERR_SHARED_RUNTIME_BUSY`, overridable only with explicit `--force`), and deterministic `cns ambient route-check` verdicts (`EXECUTE_HERE`, `PROPOSE_BUNDLE_TO_ACTIVE`, `CHAIN_SENTINEL_BEHIND`, `ROUTE_CROSS_REPO`). Optional fleet coordinators can claim strictly disjoint scopes via `~/.cns/fleet_owners.json` (Mode 2), and live overlapping claims fail closed with `ERR_DUPLICATE_COORDINATOR_CONFLICT` (Mode 3). See the [Multi-Repo Self-Org, Modular Rules, Hooks & Unified Attention Handbook](handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md).
+
+---
+
+### 126. How does `cns session title` update chat titles safely across different IDEs and CLIs?
+
+`cns session title "<title>"` adapts to 13 supported clients (`antigravity`, `herdr`, `opencode`, `claude`, `codex`, `gemini-cli`, `hermes`, `cursor`, `windsurf`, `zed`, `cline`, `roo`, `vscode`). It strips ANSI/OSC escapes, control characters, BiDi overrides, and Unicode tag characters before sending anything, and restricts RPC adapters (Antigravity and OpenCode) strictly to loopback URLs (`127.0.0.1`, `::1`, or `localhost`) with `<= 2.0s` timeouts and zero redirects or proxies.
+
+Clients without an external rename RPC fall back gracefully while SwarmCNS still records `session_title` in `.cns-board/presence.json` under `board_lock`, keeping peers and the Dashboard synchronized. Pass `--scope-expand` when expanding scope on an active session.
+
+---
+
+### 127. Will SwarmCNS upgrades overwrite `.cns/rules/*.md` or `cns/cns_hooks.yaml`?
+
+**No — never.** Both `scripts/install.py --upgrade` and `cns doctor --fix` explicitly skip `.cns/rules/` and preserve all custom `.cns/rules/**/*.md` files and `cns/cns_hooks.yaml` intact. Discovery enforces strict repo-root symlink containment (rejecting escapes and files `> 512 KiB`), checks optional front-matter and `PRIV-06` posture via `RL-09` (`cns check-rules --strict`), and marks untrusted/`multi_user` repositories read-only.
+
+Declarative hooks in `cns/cns_hooks.yaml` (`.cns/hooks.yaml` fallback) bind six typed lifecycle events (`on_card_done`, `on_epic_complete`, `on_tag_created`, `on_board_handoff`, `on_intake_drop`, `on_verify_fail`) to `local_script` (`shell=False`, repo-contained, `max_depth = 1`), `reflex`, or `PRIV-06`-redacted `webhook` targets behind fail-closed `evaluate_declarative_hook_gate()`. Preview safely anytime with `cns hooks test --event on_card_done --dry-run`.
+
+---
+
+### 128. What is the Unified Owner Attention Hub, and how does instant searchable Settings work?
+
+The **Unified Owner Attention Hub** consolidates all five live owner-needed categories — unacked `OWNER_INBOX` entries, unread `Direct to You` mentions, open Decisions, Pending Action Approvals, and Awaiting Owner cards — into one view across `cns attention`, read-only MCP `cns_attention_summary` (`core=20` stays frozen; `96` total tools), `PreInvocation` chat lines, and one Dashboard Attention Drawer. Clearing an item in chat syncs directly with the Dashboard.
+
+The **Settings** modal now opens immediately (`<30ms`) from cached/skeleton cards before fetching only the active sub-tab's endpoints lazily. It includes a sticky cross-tab **Search settings...** bar, per-tab **Jump to section** dropdowns, collapsible accordion cards for advanced sections, and safe 4-segment `[[CNS_NAV:...]]` deep-links from chat — with safe UI preferences offering an Undo toast and repo-config changes requiring explicit Before/After diff confirmation (`POST /api/chat/apply-setting`).
+
+[↑ Back to Top](#table-of-contents)
+
+---
+
+*Still have a question? Open a thread in [GitHub Discussions](https://github.com/swarmcns/swarmcns/discussions), email private support at [support@swarmcns.ai](mailto:support@swarmcns.ai), browse the 59 step-by-step [Handbooks & Runbooks](handbooks/README.md) (incl. the [Multi-Repo Self-Org, Modular Rules, Hooks & Unified Attention Handbook](handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md), [Micro-Swarms, Communication Topologies & Replica Cache Affinity Handbook](handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md), [Plugin SPI & External Extensions Handbook](handbooks/PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md), [Adaptive Orchestration & Metacognition Handbook](handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md), [Hyperscale Swarms Handbook](handbooks/HYPERSCALE_SWARMS_HANDBOOK.md), [SwarmCNS Hub & Swarm Duels Handbook](handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md), [Worktree Race & Herdr Handbook](handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md), and [Thin-Repo Default, Auto `refs/cns/*` Sync & Consent-First `cns join` Handbook](handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)), or read [README.md](../README.md), [QUICKSTART.md](../QUICKSTART.md), [docs/ARCHITECTURE.md](ARCHITECTURE.md), and [SECURITY.md](../SECURITY.md).*

@@ -307,3 +307,16 @@ When running multiple concurrent agents — inside one tool (`/swarm`, `/teamwor
 4. **Optional modules:** SwarmCNS ships an optional `theory` module for repositories that do theoretical reasoning; it is off unless installed with `install.py --with-module theory`. Do not install it in code-only repositories.
 5. **Authority & Non-Deletion:** SwarmCNS status fields never authorize autonomous deletions, unapproved spend, external writes, or pushes violating `<PUSH_POLICY>`.
 6. **Human-Readable Epic, Spec & Release Summaries in Chat & Terminal:** Whenever referencing, listing, or reporting on an epic, spec, or release in chat or terminal, **always** pair the ID with: (a) a crisp 1-sentence plain-English catchphrase explaining what it is about so humans never have to decode bare IDs; (b) plain-English bullet points summarizing what it does; and (c) a compact drill-down footer containing the epic/card ID, a clickable local Dashboard link (e.g., `http://127.0.0.1:8765/#epic=<EPIC_ID>`) and file link (`specs/<EPIC_ID>/_cns/EPIC.md`), and a copyable CLI inspection command (`python3 <CNS_DIR>/epic.py status --epic specs/<EPIC_ID>`).
+
+---
+
+## 10. Multi-Repo Self-Org, Session Titles, Modular Rules, Hooks & Unified Attention (`v2.19.0`)
+
+1. **Pre-Action Collision & Scope-Extension Routing (`cns ambient route-check`):** Before editing files when multiple repositories or active sibling swarms may exist, run `epic.py ambient route-check --target-slug <slug> --json` and follow the returned verdict:
+   - `EXECUTE_HERE`: proceed locally, emit a `scope_extended` board note, and refresh the session title with `--scope-expand`.
+   - `PROPOSE_BUNDLE_TO_ACTIVE`: touch 0 files; file an intake card and propose bundling to the active swarm.
+   - `CHAIN_SENTINEL_BEHIND`: touch 0 files; file an intake card and arm a `$0` `board watch` behind the verifying swarm.
+   - `ROUTE_CROSS_REPO`: touch 0 files; route to the registered neutral fleet coordinator or inspect target `ambient.json` read-only.
+2. **Live Session Title Sync (`cns session title`):** Update session titles with `epic.py session title "<title>"` (sanitized, loopback-only RPC across 13 IDE/CLI clients, plus `.cns-board/presence.json` sync).
+3. **Upgrade-Safe Repo-Local Rules & Declarative Hooks:** Place custom repository guidance in `.cns/rules/*.md` (preserved untouched by `install.py --upgrade` and `doctor --fix`, checked under `RL-09`) and lifecycle hooks in `cns/cns_hooks.yaml` (6 events: `on_card_done`, `on_epic_complete`, `on_tag_created`, `on_board_handoff`, `on_intake_drop`, `on_verify_fail`; preview with `epic.py hooks test --dry-run`).
+4. **Unified Owner Attention Hub (`cns attention`):** Check all five live owner-needed categories (`owner_inbox`, `direct_mentions`, `decisions`, `action_approvals`, `awaiting_owner`) via `epic.py attention --json` (or read-only MCP `cns_attention_summary`) and clear items cleanly with `--ack` / `--resolve` so chat and Dashboard stay synchronized.
