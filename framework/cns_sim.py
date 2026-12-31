@@ -4960,6 +4960,109 @@ def _scenario_scale_advisor_thresholds_and_dismissal(
     return True, "zero_noise=ok, presets=hierarchical/peer_to_peer_groups, privacy_filter=ok, meta_ip=excluded, dismiss=0o600"
 
 
+def _scenario_scale_auto_adapt_hysteresis_and_overlay(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Autonomous runtime scale adaptation: Tier-0 silence, 2-tick hysteresis, overlay, relaxation, explicit non-override, kill-switch & local replica affinity."""
+    repo_dir = _init_extended_git_repo(tmp_root / "scale_auto_adapt_repo", sim_home, repo_id="sim-scale-auto-adapt")
+    now = 1_800_000_100.0
+    iso_now = "2027-01-15T08:01:40Z"
+
+    # 1. Tier-0 silence below thresholds (no scale_runtime.json created).
+    r0 = cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now)
+    rt_file = repo_dir / ".cns-local" / "scale_runtime.json"
+    if not r0.get("ok") or r0.get("gate_decision") != "relax_below_threshold" or rt_file.exists():
+        return False, f"expected silent Tier-0 no-op, got {r0!r}, rt_exists={rt_file.exists()}"
+
+    # 2. 8 active agents: tick 1 holds hysteresis, tick 2 activates hierarchical overlay.
+    sessions_8 = {f"agent-{i}": {"status": "active", "last_seen": iso_now, "epoch": now} for i in range(8)}
+    _sim_store_write(
+        repo_dir,
+        ".cns-board/presence.json",
+        json.dumps({"sessions": sessions_8}),
+        mode=0o600,
+    )
+    t1 = cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now + 1)
+    if t1["ephemeral_topology"]["active"] or t1["ephemeral_topology"]["gate_decision"] != "hold_hysteresis":
+        return False, f"expected tick 1 hold_hysteresis, got {t1['ephemeral_topology']!r}"
+    if cns_scale_advisor.load_ephemeral_topology_overlay(repo_dir) is not None:
+        return False, "overlay leaked before hysteresis satisfied"
+
+    t2 = cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now + 2)
+    if not t2["ephemeral_topology"]["active"] or t2["ephemeral_topology"]["preset"] != "hierarchical":
+        return False, f"expected tick 2 hierarchical activation, got {t2['ephemeral_topology']!r}"
+    overlay = cns_scale_advisor.load_ephemeral_topology_overlay(repo_dir)
+    if not overlay or overlay.get("preset") != "hierarchical":
+        return False, f"expected active overlay, got {overlay!r}"
+    if (repo_dir / "cns" / "topology.yaml").exists():
+        return False, "auto-adapt mutated tracked cns/topology.yaml"
+
+    # 3. Auto-relaxation after 2 ticks at <= 4 agents.
+    sessions_4 = {f"agent-{i}": {"status": "active", "last_seen": iso_now, "epoch": now} for i in range(4)}
+    _sim_store_write(
+        repo_dir,
+        ".cns-board/presence.json",
+        json.dumps({"sessions": sessions_4}),
+        mode=0o600,
+    )
+    d1 = cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now + 3)
+    if not d1["ephemeral_topology"]["active"] or d1["ephemeral_topology"]["gate_decision"] != "hold_hysteresis":
+        return False, f"expected exit tick 1 hold_hysteresis, got {d1['ephemeral_topology']!r}"
+    d2 = cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now + 4)
+    if d2["ephemeral_topology"]["active"] or d2["ephemeral_topology"]["gate_decision"] != "relax_below_threshold":
+        return False, f"expected exit tick 2 relaxation, got {d2['ephemeral_topology']!r}"
+
+    # 4. Explicit cns/topology.yaml prevents auto-activation.
+    _sim_store_write(
+        repo_dir,
+        ".cns-board/presence.json",
+        json.dumps({"sessions": sessions_8}),
+        mode=0o600,
+    )
+    _sim_store_write(repo_dir, "cns/topology.yaml", "preset: flat\n")
+    r_exp = cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now + 5)
+    if r_exp["ephemeral_topology"]["active"] or r_exp["ephemeral_topology"]["gate_decision"] != "skip_explicit_config":
+        return False, f"expected skip_explicit_config, got {r_exp['ephemeral_topology']!r}"
+    (repo_dir / "cns" / "topology.yaml").unlink()
+
+    # 5. Re-activate then confirm kill-switch immediately deactivates.
+    cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now + 6)
+    r_on = cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now + 7)
+    if not r_on["ephemeral_topology"]["active"]:
+        return False, f"expected re-activation before kill-switch test, got {r_on['ephemeral_topology']!r}"
+    _sim_store_write(repo_dir, ".cns-local/kill_switch.json", json.dumps({"active": True}), mode=0o600)
+    r_ks = cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now + 8)
+    if r_ks["ephemeral_topology"]["active"] or r_ks["ephemeral_topology"]["gate_decision"] != "deny_kill_switch":
+        return False, f"kill-switch did not immediately deactivate overlay: {r_ks['ephemeral_topology']!r}"
+    if cns_scale_advisor.load_ephemeral_topology_overlay(repo_dir) is not None:
+        return False, "overlay returned active while kill-switch engaged"
+    _sim_store_write(repo_dir, ".cns-local/kill_switch.json", json.dumps({"active": False}), mode=0o600)
+
+    # 6. Automatic local replica prefix-cache affinity synthesis (2 loopback, 1 metadata blocked).
+    _sim_store_write(
+        repo_dir,
+        ".cns-local/models.json",
+        json.dumps(
+            {
+                "profiles": {
+                    "loc-1": {"provider": "vllm", "base_url": "http://127.0.0.1:8201/v1"},
+                    "loc-2": {"provider": "sglang", "base_url": "http://127.0.0.1:8202/v1"},
+                    "meta-blocked": {"provider": "vllm", "base_url": "http://169.254.169.254/latest/meta-data/"},
+                }
+            }
+        ),
+        mode=0o600,
+    )
+    import cns_replica_router as _rr
+    router = _rr.load_replica_pool_from_local_config(repo_dir)
+    if len(router.replicas) != 2:
+        return False, f"expected 2 auto-synthesized loopback replicas, got {len(router.replicas)}"
+
+    return True, "tier0_silent=ok, hyst_enter_2=ok, hyst_exit_2=ok, explicit_non_override=ok, kill_switch=ok, auto_replica_pool=2"
+
+
 def _scenario_autopilot_micro_swarm_quarantine_and_kill_switch(
     tmp_root: Path,
     *,
@@ -6239,6 +6342,13 @@ def run_sim_lab(
                                 tmp_root, sim_home=sim_home
                             ),
                         ),
+                        (
+                            "scale_auto_adapt_hysteresis_and_overlay",
+                            "Autonomous Runtime Scale Adaptation: Tier-0 Silence, Hysteresis, Overlay, Kill-Switch & Replica Affinity",
+                            lambda: _scenario_scale_auto_adapt_hysteresis_and_overlay(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
                     ]
                 )
 
@@ -6288,7 +6398,7 @@ def run_sim_lab(
         expected_count = 6
         suite_label = "adaptive"
     elif clean_suite == "all":
-        expected_count = 30
+        expected_count = 31
         suite_label = "all"
     elif include_extended:
         expected_count = 13
@@ -6451,7 +6561,7 @@ def main(argv: list[str] | None = None) -> int:
         "--suite",
         default="core",
         choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm"),
-        help="Scenario suite to run: core (7 scenarios, default), extended (13), all (30), multi_silo (1), cloud (2), adaptive (6), or micro_swarm (6).",
+        help="Scenario suite to run: core (7 scenarios, default), extended (13), all (31), multi_silo (1), cloud (2), adaptive (6), or micro_swarm (6).",
     )
     parser.add_argument(
         "--live-llm",

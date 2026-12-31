@@ -5536,6 +5536,16 @@ def _dispatch_epic_impl(
     runner_spec = runners.resolve_runner(resolved_runner_name, repo_root=primary_root)
 
     ks_active = is_kill_switch_active(primary_root)
+    try:
+        import cns_scale_advisor as _cns_scale_adv  # noqa: PLC0415
+        _cns_scale_adv.evaluate_and_apply_scale_auto_adapt(
+            primary_root,
+            viewer=viewer,
+            dry_run=bool(dry_run),
+            kill_switch_active=bool(ks_active),
+        )
+    except Exception:  # noqa: BLE001 - auto-adapt never breaks autopilot dispatch
+        pass
     pre_sync: dict[str, Any] | None = None
     if not dry_run:
         pre_sync = _sync_board_boundary(
@@ -8919,11 +8929,25 @@ def run_autopilot_scale_and_surge_tick(
         max_agents_per_pod=max_agents_per_pod,
         materialize_mirrors=materialize_mirrors,
     )
-    return {
+    auto_adapt_res: dict[str, Any] | None = None
+    try:
+        import cns_scale_advisor as _cns_scale_adv  # noqa: PLC0415
+        auto_adapt_res = _cns_scale_adv.evaluate_and_apply_scale_auto_adapt(
+            root,
+            now_epoch=now_ts,
+            dry_run=False,
+            kill_switch_active=is_kill_switch_active(root),
+        )
+    except Exception:  # noqa: BLE001 - auto-adapt never breaks scale/surge tick
+        auto_adapt_res = None
+    out: dict[str, Any] = {
         "ok": bool(scale_res.get("ok") and surge_res.get("ok")),
         "scale": scale_res,
         "surge": surge_res,
     }
+    if auto_adapt_res is not None:
+        out["auto_adapt"] = auto_adapt_res
+    return out
 
 
 __all__ = [

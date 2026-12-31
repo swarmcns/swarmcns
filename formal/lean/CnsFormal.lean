@@ -125,3 +125,4 @@ import CnsFormal.SelfOrgCoordinatorGateMatrix
 import CnsFormal.PreActionRouteVerdictMatrix
 import CnsFormal.DeclarativeHookGateMatrix
 import CnsFormal.ChatNavActionGateMatrix
+import CnsFormal.ScaleAutoAdaptGateMatrix

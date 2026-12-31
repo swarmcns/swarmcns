@@ -4878,7 +4878,7 @@ def evaluate_reflexes(
         dry_run=dry_run,
     )
 
-    return _build_reflex_result(
+    result = _build_reflex_result(
         root=root,
         dry_run=dry_run,
         exclude_private=exclude_private,
@@ -4910,6 +4910,23 @@ def evaluate_reflexes(
         human_wait_reminders=human_wait_reminders,
         cyclic_deadlocks=cyclic_deadlocks,
     )
+    try:
+        try:
+            import cns_scale_advisor as _cns_sa  # noqa: PLC0415
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_scale_advisor as _cns_sa  # type: ignore[no-redef]  # noqa: PLC0415
+        auto_adapt_res = _cns_sa.evaluate_and_apply_scale_auto_adapt(
+            root,
+            viewer=eff_viewer,
+            now_epoch=eff_now,
+            dry_run=bool(dry_run),
+            kill_switch_active=bool(eff_kill_switch),
+        )
+        if isinstance(result, dict):
+            result["scale_auto_adapt"] = auto_adapt_res
+    except Exception:  # noqa: BLE001 - auto-adapt never breaks reflex evaluation
+        pass
+    return result
 
 
 def reflex_tick(

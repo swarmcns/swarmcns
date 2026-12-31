@@ -986,6 +986,129 @@ class ReplicaPoolRouter:
         }
 
 
+def _synthesize_auto_local_replica_specs(
+    root: Path,
+    data: Mapping[str, Any],
+    lan_pin: LocalLanPinConfig,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> list[ReplicaSpec]:
+    """Automatically synthesize in-memory loopback/LAN-pinned ReplicaSpecs when no explicit pool exists.
+
+    Enforces:
+      - ``scale_advisor.enabled`` is True and ``auto_adapt_mode in ("safe_local", "full")``
+      - Kill-switch is clear (fail-closed)
+      - Zero remote egress: every candidate passes ``validate_replica_endpoint_offline(..., egress_policy="local_only")``
+        with reason in ``("loopback_ok", "private_lan_pinned_ok")`` (cloud metadata / public / unpinned LAN hard-blocked)
+      - Returns ``[]`` if fewer than ``local_endpoints_threshold`` (default 2) unique eligible endpoints exist
+    """
+    try:
+        try:
+            import cns_scale_advisor  # type: ignore[import-not-found]
+        except ImportError:
+            from . import cns_scale_advisor  # type: ignore[no-redef]
+    except Exception:  # noqa: BLE001 - fail closed if advisor module unavailable
+        return []
+
+    eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
+    if not eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE):
+        return []
+    store = cns_storage_git.GitPlainStore(root)
+    if cns_scale_advisor._is_kill_switch_active_safe(root, store, eff_viewer):
+        return []
+    repo_cfg = cns_scale_advisor._load_repo_config_safe(root, store, eff_viewer)
+    sa_cfg = cns_scale_advisor._load_scale_advisor_config(repo_cfg)
+    if not sa_cfg.get("enabled", True) or sa_cfg.get("auto_adapt_mode") not in ("safe_local", "full"):
+        return []
+    min_endpoints = max(2, int(sa_cfg.get("local_endpoints_threshold") or 2))
+
+    # Avoid overriding if user configured plural replica_pools either.
+    raw_pools = data.get("replica_pools")
+    if (isinstance(raw_pools, Mapping) and len(raw_pools) > 0) or (
+        isinstance(raw_pools, list) and len(raw_pools) > 0
+    ):
+        return []
+
+    seen_endpoints: set[str] = set()
+    seen_ids: set[str] = set()
+    candidates: list[ReplicaSpec] = []
+    for section_key in ("profiles", "endpoints", "local_endpoints", "providers"):
+        sec = data.get(section_key)
+        if isinstance(sec, Mapping):
+            items = [(str(k), v) for k, v in sec.items() if isinstance(v, Mapping)]
+        elif isinstance(sec, list):
+            items = [(str(i), v) for i, v in enumerate(sec) if isinstance(v, Mapping)]
+        else:
+            continue
+        for item_key, rec in items:
+            if rec.get("enabled") is False:
+                continue
+            base_url = str(rec.get("base_url") or rec.get("endpoint") or rec.get("url") or "").strip()
+            if not base_url:
+                continue
+            try:
+                parsed = urllib.parse.urlsplit(base_url)
+            except ValueError:
+                continue
+            parsed_host = (parsed.hostname or "").strip().lower().rstrip(".")
+            if not parsed_host:
+                continue
+            parsed_lit = _parse_ip(urllib.parse.unquote(parsed_host))
+            if parsed_host in LOOPBACK_HOSTNAMES or parsed_host.endswith(".localhost") or (
+                parsed_lit is not None and is_strictly_loopback_ip(parsed_lit[0])
+            ):
+                pin_src = "loopback"
+            elif (parsed_lit is not None and is_private_lan_ip(parsed_lit[0])) or (
+                lan_pin.allow_private_lan_replicas and lan_pin.mode_ok and lan_pin.allows_ip_or_host(parsed_host, None)
+            ):
+                pin_src = "local_lan_pin" if (lan_pin.allow_private_lan_replicas and lan_pin.mode_ok) else "untrusted"
+            else:
+                pin_src = "untrusted"
+
+            raw_rid = str(rec.get("replica_id") or rec.get("id") or item_key).strip()
+            safe_rid = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_rid).strip("._-")[:64]
+            if not safe_rid or not SAFE_REPLICA_ID_RE.fullmatch(safe_rid):
+                safe_rid = f"local-{len(candidates) + 1}"
+            if safe_rid in seen_ids:
+                safe_rid = f"{safe_rid[:56]}-{len(candidates) + 1}"
+
+            api_key_env = str(rec.get("api_key_env") or "").strip()
+            if api_key_env and not SAFE_ENV_VAR_RE.fullmatch(api_key_env):
+                api_key_env = ""
+            spec = ReplicaSpec(
+                replica_id=safe_rid,
+                provider=str(rec.get("provider") or "vllm").strip().lower(),
+                model=str(rec.get("model") or "").strip(),
+                base_url=base_url,
+                api_key_env=api_key_env,
+                max_slots=int(rec.get("max_slots") or DEFAULT_MAX_SLOTS_FALLBACK),
+                allow_insecure_lan_http=bool(rec.get("allow_insecure_lan_http", False)),
+                cost_tier="zero",
+                enabled=True,
+                pin_source=pin_src,
+                metadata={"source": "auto_adapt_local_affinity"},
+            )
+            egress_ok, lan_ok, reason = validate_replica_endpoint_offline(
+                spec,
+                local_lan_pin=lan_pin,
+                egress_policy="local_only",
+            )
+            if not (egress_ok and lan_ok and reason in ("loopback_ok", "private_lan_pinned_ok")):
+                continue
+            dedup_key = f"{parsed_host}:{parsed.port or ('443' if parsed.scheme.lower() == 'https' else '80')}:{parsed.path.rstrip('/')}"
+            if dedup_key in seen_endpoints:
+                continue
+            seen_endpoints.add(dedup_key)
+            seen_ids.add(safe_rid)
+            candidates.append(spec)
+            if len(candidates) >= MAX_REPLICAS:
+                break
+        if len(candidates) >= MAX_REPLICAS:
+            break
+
+    return candidates if len(candidates) >= min_endpoints else []
+
+
 def load_replica_pool_from_local_config(
     repo_root: Path | str,
     *,
@@ -1039,6 +1162,8 @@ def load_replica_pool_from_local_config(
                 pin_source=pin_src,
             )
         )
+    if not specs:
+        specs = _synthesize_auto_local_replica_specs(root, data, lan_pin, viewer=viewer)
     return ReplicaPoolRouter(specs, local_lan_pin=lan_pin)
 
 
