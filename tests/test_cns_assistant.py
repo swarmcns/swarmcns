@@ -47,6 +47,18 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
         "128 Lean 4 modules with `1,098` public theorems",
+        "129` Lean 4 modules",
+        "1,107` public",
+        "1,311` total theorems",
+        "30` TLA+ models",
+        "65/65` verified configs",
+        "60` step-by-step operational handbooks",
+        "KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md",
+        "framework/cns_deploy.py",
+        "K8sDeployGateMatrix",
+        "CnsK8sSecretBootstrapLock",
+        "k8s_portable_deploy_and_security_gates",
+        "is_broadcast_control_directive()",
         "1,295` total theorems",
         "29 TLA+ / TLC concurrency models",
         "63/63 verified configs",
@@ -395,12 +407,12 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "epic.py promote",
         "DOC-01`..`DOC-25",
         "`51` readonly / `51` owner_readonly / `2` inbox_only / `7` primitives / `14` cloud_worker / `20` core / `93` cos / `96` full",
-        "128 Lean 4",
-        "1,098",
-        "1,302",
-        "29 TLA+",
-        "63/63",
-        "59 operational handbooks",
+        "`129` Lean 4",
+        "1,107",
+        "1,311",
+        "`30` TLA+",
+        "65/65",
+        "`60` handbooks",
         "3,835",
         "cns sim-scale",
         "Multi-Pod Fleet Heatmap",
@@ -986,7 +998,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
     res_formal = cns_control.handle_chat_message(
         repo, snap, "How many Lean 4 modules and TLA+ models does SwarmCNS have?", writable=False
     )
-    for tok in ("128", "1,098", "1,302", "ScaleAutoAdaptGateMatrix", "SelfOrgCoordinatorGateMatrix", "PreActionRouteVerdictMatrix", "DeclarativeHookGateMatrix", "ChatNavActionGateMatrix", "ScaleAdvisorGateMatrix", "AutopilotMicroSwarmGateMatrix", "ShipCheckUnreadHoldGateMatrix", "PortfolioExtensionRouteGateMatrix", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "CrossCnsFederatedLinkMatrix", "TransferPostureDowngradeMatrix", "0 sorry", "29", "63/63", "CnsScaleAutoAdaptHysteresis.tla", "CnsSharedRuntimeLock.tla", "CnsDeclarativeHookGate.tla", "CnsAutopilotMicroSwarmDispatch.tla", "CnsCrossRepoTransfer.tla", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "96", "51/51/2/7/14/20/93/96", "59", "128", "3,835"):
+    for tok in ("129", "1,107", "1,311", "K8sDeployGateMatrix", "ScaleAutoAdaptGateMatrix", "SelfOrgCoordinatorGateMatrix", "PreActionRouteVerdictMatrix", "DeclarativeHookGateMatrix", "ChatNavActionGateMatrix", "ScaleAdvisorGateMatrix", "AutopilotMicroSwarmGateMatrix", "ShipCheckUnreadHoldGateMatrix", "PortfolioExtensionRouteGateMatrix", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "CrossCnsFederatedLinkMatrix", "TransferPostureDowngradeMatrix", "0 sorry", "30", "65/65", "CnsK8sSecretBootstrapLock.tla", "CnsScaleAutoAdaptHysteresis.tla", "CnsSharedRuntimeLock.tla", "CnsDeclarativeHookGate.tla", "CnsAutopilotMicroSwarmDispatch.tla", "CnsMicroSwarmBackpressure.tla", "CnsTopologyBudgetEnforcement.tla", "CnsCrossRepoTransfer.tla", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "96", "51/51/2/7/14/20/93/96", "60", "128", "3,835"):
         assert tok in res_formal["reply"], f"Formal counts reply missing {tok!r}: {res_formal['reply']}"
 
     # Mission Lenses, Solution Frontier, View Plugins & Handbook #53
@@ -1054,3 +1066,24 @@ def test_assistant_v214_adaptive_and_handbook_56(tmp_path: Path) -> None:
         assert res["provider"] == "local"
         for tok in expected_tokens:
             assert tok in res["reply"], f"v2.14.0 reply for {prompt!r} missing {tok!r}: {res['reply']}"
+
+
+def test_assistant_k8s_portable_deploy_and_handbook_60(tmp_path: Path) -> None:
+    """$0 Chat Assistant answers Kubernetes deploy, init-secrets, Helm chart, Postgres TLS & Handbook #60 queries."""
+    repo = tmp_path / "assistant_k8s_repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    install_mod.install(repo)
+    snap = streams_mod.collect_repo_snapshot(repo, epic_mod=epic_mod)
+
+    for prompt, expected_tokens in (
+        ("How do I deploy SwarmCNS with cns deploy k8s and the Helm chart?", ("cns deploy k8s", "helm upgrade --install", "deploy/charts/swarmcns/", "KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md", "RoleBinding", "ClusterRole")),
+        ("How does cns deploy init-secrets handle bundled vs external Postgres TLS?", ("init-secrets", "external", "verify-full", "bootstrap_epoch", "CnsK8sSecretBootstrapLock.tla")),
+        ("How do I mirror cns-mcp to Azure ACR using build-and-push-acr.sh?", ("build-and-push-acr.sh", "Azure ACR", "--dry-run", "K8sDeployGateMatrix.lean", "k8s_pod_proxy.py")),
+    ):
+        res = cns_control.handle_chat_message(repo, snap, prompt, writable=False)
+        assert res["provider"] == "local"
+        for tok in expected_tokens:
+            assert tok in res["reply"], f"K8s reply for {prompt!r} missing {tok!r}: {res['reply']}"

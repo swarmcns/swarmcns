@@ -16,8 +16,9 @@ Complete command-line and MCP profile reference for **SwarmCNS™ (`CNS`)** (`cn
 10. [Storage Substrate SPI, `cns resolve` & Tri-State Scope Flags](#storage-substrate-spi-cns-resolve--tri-state-scope-flags)
 11. [Universal Cloud & Remote Agents (`cns cloud`, `cns mcp token`, `cns brief --cloud`)](#universal-cloud--remote-agents-cns-cloud-cns-mcp-token-cns-brief---cloud)
 12. [Hyperscale Scaling, Shared Cortex, Merge Trains & Simulation (`cns scale`, `cns index`, `cns board digest`, `cns cortex`, `cns merge-train`, `cns sim-scale`)](#hyperscale-scaling-shared-cortex-merge-trains--simulation)
-13. [Multi-Repo Self-Org, Session Title, Modular Rules, Hooks & Attention (`v2.19.0`)](#multi-repo-self-org-session-title-modular-rules-hooks--attention-v2190)
-14. [Least-Privilege MCP Profiles & Tool Tiers](#least-privilege-mcp-profiles--tool-tiers)
+13. [Portable Single-Namespace Kubernetes Deployment (`cns deploy`)](#portable-single-namespace-kubernetes-deployment-cns-deploy)
+14. [Multi-Repo Self-Org, Session Title, Modular Rules, Hooks & Attention (`v2.19.0`)](#multi-repo-self-org-session-title-modular-rules-hooks--attention-v2190)
+15. [Least-Privilege MCP Profiles & Tool Tiers](#least-privilege-mcp-profiles--tool-tiers)
 
 ---
 
@@ -677,6 +678,31 @@ cns pod doctor
 cns pod drain pod-2 --to-pod pod-1 --apply
 cns pod drain pod-1 --to-pod default --apply
 cns pod rebalance --agents 2500 --apply
+```
+
+[↑ Back to Top](#table-of-contents)
+
+---
+
+## Portable Single-Namespace Kubernetes Deployment (`cns deploy`)
+
+Offline, zero-network Kubernetes installer backed by the 256-state `evaluate_k8s_deploy_gate()` (`K8sDeployGateMatrix.lean` `#129`, `CnsK8sSecretBootstrapLock.tla` `#30`, `$0` Sim-Lab `--suite k8s` `#32`). Full guide: [Portable Single-Namespace Kubernetes Deployment Handbook](handbooks/KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md).
+
+| Command | Purpose |
+| :--- | :--- |
+| `cns deploy k8s [--namespace <ns>] [--postgres-mode bundled\|external] [--postgres-sslmode require\|verify-ca\|verify-full] [--external-postgres-url <url>] [--image-registry <reg>] [--image-tag <tag>] [--storage-class <sc>] [--secrets-mode k8s-secret\|external-secrets] [--secret-name <name>] [--create-namespace] [--replicas <n>] [--release-name <rel>] [--format manifests\|values] [--output/-o <path>] [--audit] [--json]` | Render standalone multi-document K8s YAML or Helm `values.yaml` override offline with optional inline security gate audit |
+| `cns deploy init-secrets [--repo-root <path>] [--namespace <ns>] [--mode k8s-secret\|external-secrets] [--output/-o <path>] [--postgres-mode bundled\|external] [--external-postgres-url <url>] [--secret-name <name>] [--token-label <label>] [--token-profile <profile>] [--allowed-scopes <csv>] [--rotate] [--json]` | Atomically generate `0o600` K8s `Secret` YAML (strictly outside tracked Git dirs, default `.cns-local/k8s-secrets/<ns>/secrets.yaml`) or secret-free `ExternalSecret` template under exclusive lock + monotonic `bootstrap_epoch` |
+| `cns deploy validate --file/-f <path\|-> [--namespace <ns>] [--postgres-mode bundled\|external] [--json]` | Audit rendered multi-document K8s YAML against all 8 VP-Engineering invariants and print verdict + structured findings |
+
+```sh
+# 1. Bootstrap out-of-band secrets (0600, outside tracked Git dirs)
+cns deploy init-secrets --namespace swarmcns --mode k8s-secret
+
+# 2. Render standalone manifests offline and run the 8-check security gate
+cns deploy k8s --namespace swarmcns --postgres-mode bundled --format manifests --output swarmcns.yaml --audit
+
+# 3. Validate Helm-rendered YAML in CI before applying
+helm template swarmcns deploy/charts/swarmcns --namespace swarmcns | cns deploy validate --file - --namespace swarmcns --postgres-mode bundled
 ```
 
 [↑ Back to Top](#table-of-contents)

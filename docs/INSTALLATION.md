@@ -18,6 +18,7 @@ This guide covers installing **SwarmCNS™ (`CNS`)** into a new or existing Git 
 12. [Optional Automated GitHub Actions CI](#optional-automated-github-actions-ci)
 13. [Optional Worktree Examples](#optional-worktree-examples)
 14. [Optional Background Services & Chain Sidecar](#optional-background-services--chain-sidecar)
+15. [Optional Single-Namespace Kubernetes Deployment (`cns deploy` & Helm v3)](#optional-single-namespace-kubernetes-deployment-cns-deploy--helm-v3)
 
 ---
 
@@ -404,5 +405,35 @@ cns service uninstall --services chain
 ```
 
 For multi-service setups, linger configuration, and process-group isolation details (`AbandonProcessGroup` / `KillMode=process`), see the **[Background Services & Auto-Start Handbook](handbooks/BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md)**.
+
+[↑ Back to Top](#table-of-contents)
+
+---
+
+## Optional Single-Namespace Kubernetes Deployment (`cns deploy` & Helm v3)
+
+Deploy `cns-mcp`, `campaigns-steward`, `enclaves-custodian`, and bundled or TLS-enforced external Postgres into any standard Kubernetes cluster (EKS, AKS, GKE, k3s, kind, OpenShift) inside a single namespace with zero `ClusterRole`, read-only secret mounts, and zero DNS management:
+
+```sh
+# 1. Generate out-of-band 0600 Kubernetes Secret YAML (strictly outside tracked Git dirs)
+cns deploy init-secrets --namespace swarmcns --mode k8s-secret
+
+# 2. Install via the cloud-agnostic Helm v3 chart (bundled Postgres default)
+helm upgrade --install swarmcns oci://ghcr.io/swarmcns/charts/swarmcns \
+  --version 0.1.0 \
+  --namespace swarmcns --create-namespace \
+  -f deploy/charts/swarmcns/values-bundled-postgres.yaml
+
+# 3. Validate rendered manifests offline against all 8 security invariants
+helm template swarmcns deploy/charts/swarmcns --namespace swarmcns | \
+  cns deploy validate --file - --namespace swarmcns --postgres-mode bundled
+
+# 4. Optional: preview mirroring to Azure ACR, AWS ECR, GCP Artifact Registry, or Harbor
+./deploy/scripts/build-and-push-acr.sh --registry myorg.azurecr.io --namespace swarmcns
+```
+
+See the **[Portable Single-Namespace Kubernetes Deployment Handbook](handbooks/KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md)** for external TLS Postgres, `ExternalSecret` templates, read-only in-memory secret staging (`deploy/docker/cns-mcp/`), GHCR multi-arch builds, and full security specifications.
+
+[↑ Back to Top](#table-of-contents)
 
 [↑ Back to Top](#table-of-contents)

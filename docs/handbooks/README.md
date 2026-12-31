@@ -7,7 +7,7 @@ Step-by-step, copy-pasteable operational playbooks for **SwarmCNS** — **the ag
 ## Table of Contents
 
 1. [7 Copy-Ready Quick-Start Runbooks](#7-copy-ready-quick-start-runbooks)
-2. [All 59 Handbooks by Domain](#all-59-handbooks-by-domain)
+2. [All 60 Handbooks by Domain](#all-60-handbooks-by-domain)
 3. [Quick Reference Map](#quick-reference-map)
 
 ---
@@ -153,7 +153,7 @@ python3 framework/epic.py sim-lab --json
 
 ---
 
-## All 59 Handbooks by Domain
+## All 60 Handbooks by Domain
 
 ### Metaswarms, Multi-User Admin & Chief of Staff
 
@@ -237,6 +237,7 @@ python3 framework/epic.py sim-lab --json
 57. **[Micro-Swarms, Communication Topologies & Replica Cache Affinity Handbook](MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md)** — Opt-in high-concurrency small-model micro-swarm bursts (`triage`, `screen`, `rubric_judge`, `ensemble`, `red_team`, `duel_par`) with `$0` dry-run default, unconditional `<untrusted_micro_swarm>` quarantine, and `PRIV-06` remote clamping; declarative YAML communication topologies (`peer_to_peer_groups` chord bridges, `hierarchical`, `debate`, `relay`) with host-bound sender identity and hard send/char/model budgets; and deterministic KV prefix-cache affinity routing (`cns models pool`) across self-hosted `vLLM`/`SGLang`/`llama.cpp` replicas with DNS-rebinding IP pinning and local-only private-LAN opt-in.
 58. **[Plugin SPI & External Extensions Handbook](PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md)** — Author and package out-of-tree `swarmcns.plugins` (`EXTENSION_API_VERSION = "1.4"`) extensions with CLI subcommands, opt-in `cos_write` MCP tools pinned to `server.repo_root`, federated recall shard and transfer hooks, editable installs, and LaunchAgent reload patterns without modifying SwarmCNS core.
 59. **[Multi-Repo Self-Organization, Modular Rules, Hooks & Unified Attention Handbook](SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md)** — Coordinate multi-repo fleets with 4-mode zero-overhead self-organization (`~/.cns/portfolio.yaml`, `SharedRuntimeLock`, disjoint fleet coordinators, `cns ambient route-check`), universal `cns session title` across 13 IDE/CLI clients, upgrade-safe `.cns/rules/*.md` and declarative `cns/cns_hooks.yaml`, and the Unified Owner Attention Hub (`cns attention`, `cns_attention_summary`, Attention Drawer) paired with instant searchable Settings and 4-segment `[[CNS_NAV:...]]` deep-links.
+60. **[Portable Single-Namespace Kubernetes Deployment Handbook](KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md)** — Deploy `cns-mcp`, `campaigns-steward`, `enclaves-custodian`, and bundled or TLS-enforced external Postgres into any Kubernetes cluster inside one namespace via the offline `cns deploy` engine, cloud-agnostic Helm chart, read-only secret staging, GHCR workflow, and private-registry mirror script (`K8sDeployGateMatrix.lean`, `CnsK8sSecretBootstrapLock.tla`, `$0` Sim-Lab `--suite k8s`).
 
 [↑ Back to Top](#table-of-contents)
 
@@ -305,6 +306,7 @@ python3 framework/epic.py sim-lab --json
 | Run opt-in micro-swarm bursts, enforce declarative per-role communication topologies, or route sticky KV prefix-cache affinity across self-hosted LLM replicas | [MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md](MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md) |
 | Build out-of-tree `swarmcns.plugins` extensions with CLI commands, scoped MCP tools, or federated recall hooks | [PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md](PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md) |
 | Coordinate multiple repos without collisions, set live session titles, keep `.cns/rules/*.md` across upgrades, bind `cns_hooks.yaml`, or triage Unified Owner Attention | [SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md](SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) |
+| Deploy SwarmCNS into any Kubernetes cluster (single namespace, zero `ClusterRole`, read-only secrets, bundled/external TLS Postgres, ACR/ECR/GAR/Harbor mirror) | [KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md](KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md) |
 
 ---
 
