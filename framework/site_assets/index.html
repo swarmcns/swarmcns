@@ -375,6 +375,21 @@
     </form>
   </aside>
 
+  <aside id="attentionDrawer" class="chat-drawer attention-drawer" data-i18n-aria-label="attention.drawer_aria" aria-label="Unified Owner Attention Drawer" hidden>
+    <div class="chat-header">
+      <div style="min-width:0">
+        <strong style="font-size:14px" data-i18n="attention.drawer_title">Owner Attention</strong>
+        <div id="attentionSubtitle" class="attention-subtitle" data-i18n="attention.drawer_subtitle">All pending owner actions in one place</div>
+      </div>
+      <div style="display:flex;gap:4px;flex-shrink:0">
+        <button type="button" id="attentionRefreshBtn" class="btn btn-sm" data-i18n="common.refresh">Refresh</button>
+        <button type="button" id="attentionCloseBtn" class="btn btn-sm" data-i18n="common.close" data-i18n-aria-label="attention.close_aria" aria-label="Close Owner Attention drawer">Close</button>
+      </div>
+    </div>
+    <div id="attentionCategoryTabs" class="attention-cat-tabs" role="tablist" data-i18n-aria-label="attention.drawer_aria" aria-label="Attention categories"></div>
+    <div id="attentionBody" class="attention-drawer-body"></div>
+  </aside>
+
   <aside id="recallDrawer" class="recall-drawer" data-i18n-aria-label="recall.drawer_aria" aria-label="SwarmCNS Memory Drawer" hidden>
     <div class="chat-header">
       <div style="min-width:0">

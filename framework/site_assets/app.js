@@ -539,6 +539,21 @@
     boardArchiveData: null,
     boardSearchQuery: "",
     boardSearchHits: null,
+    sentinelsShowCompleted: false,
+    attentionDrawerOpen: false,
+    attentionLoading: false,
+    attentionError: "",
+    attentionData: null,
+    attentionActiveCategory: "",
+    persistentFocusTarget: null,
+    settingsFetchEpoch: 0,
+    settingsLoadedTabs: new Set(),
+    settingsSearchQuery: "",
+    settingsTabLoading: {},
+    settingsActiveSection: "",
+    settingsOpenAccordions: new Set(),
+    orchShowHistory: false,
+    chatActiveNavSection: "",
     graphsMode: "dag", // "dag" | "knowledge" | "hebbian"
     activeModule: null,
     isPopout: false,
@@ -9823,36 +9838,100 @@
     const mods = getEnabledModules();
     const existingWrap = document.getElementById("modulesMenuWrap");
     const existingPanel = document.getElementById("panel-module");
+    const navTabs = document.querySelector(".tabs");
+    const promotedBtns = navTabs && typeof navTabs.querySelectorAll === "function"
+      ? Array.from(navTabs.querySelectorAll('[data-promoted-module="1"]'))
+      : [];
     if (!mods.length) {
+      promotedBtns.forEach((b) => b.remove());
       if (existingWrap) existingWrap.remove();
       if (existingPanel) existingPanel.remove();
       return;
     }
 
+    let panel = existingPanel;
+    if (!panel) {
+      const mainEl = document.querySelector("main.main");
+      if (mainEl) {
+        panel = document.createElement("section");
+        panel.id = "panel-module";
+        panel.className = state.tab === "module" ? "tab-panel active" : "tab-panel";
+        panel.setAttribute("role", "tabpanel");
+        panel.setAttribute("aria-labelledby", "modulesMenuBtn");
+        mainEl.appendChild(panel);
+      }
+    }
+
+    // Promote <= 2 active module views directly to normal top-level tabs (hide Modules dropdown completely).
+    if (mods.length <= 2) {
+      if (existingWrap) existingWrap.remove();
+      const desiredIds = new Set(mods.map((m) => `tab-mod-${m}`));
+      promotedBtns.forEach((b) => {
+        if (!desiredIds.has(b.id)) b.remove();
+      });
+      if (navTabs) {
+        mods.forEach((m) => {
+          const btnId = `tab-mod-${m}`;
+          let tabBtn = document.getElementById(btnId);
+          if (!tabBtn) {
+            tabBtn = _makeSafeEl("button", "tab-btn", formatModuleLabel(m));
+            tabBtn.type = "button";
+            tabBtn.id = btnId;
+            tabBtn.setAttribute("role", "tab");
+            tabBtn.setAttribute("aria-controls", "panel-module");
+            tabBtn.setAttribute("data-promoted-module", "1");
+            tabBtn.dataset.tab = `module:${m}`;
+            tabBtn.addEventListener("click", () => {
+              state.activeModule = m;
+              setTab("module");
+            });
+            navTabs.appendChild(tabBtn);
+          } else {
+            tabBtn.textContent = formatModuleLabel(m);
+          }
+          const isSel = state.tab === "module" && state.activeModule === m;
+          tabBtn.setAttribute("aria-selected", String(isSel));
+          tabBtn.classList.toggle("is-active", isSel);
+        });
+      }
+      if (panel && state.activeModule && mods.includes(state.activeModule)) {
+        panel.setAttribute("aria-labelledby", `tab-mod-${state.activeModule}`);
+      }
+      return;
+    }
+
+    // >= 3 enabled module views: clean up promoted buttons and show Modules overflow dropdown.
+    promotedBtns.forEach((b) => b.remove());
     let wrap = existingWrap;
     if (!wrap) {
       const tabsBar = document.querySelector(".tabs-bar");
       const collapseBtn = document.getElementById("tabCollapseAllBtn");
       if (!tabsBar) return;
-      wrap = document.createElement("div");
+      wrap = _makeSafeEl("div", "modules-menu-wrap");
       wrap.id = "modulesMenuWrap";
-      wrap.className = "modules-menu-wrap";
-      wrap.innerHTML = `
-        <button type="button" id="modulesMenuBtn" class="btn btn-sm btn-quiet modules-menu-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="modulesDropdown"></button>
-        <div id="modulesDropdown" class="modules-dropdown" role="menu" aria-label="${esc(t("modules.menu_aria"))}" hidden></div>
-      `;
+      const mBtn = _makeSafeEl("button", "btn btn-sm btn-quiet modules-menu-btn");
+      mBtn.type = "button";
+      mBtn.id = "modulesMenuBtn";
+      mBtn.setAttribute("aria-haspopup", "menu");
+      mBtn.setAttribute("aria-expanded", "false");
+      mBtn.setAttribute("aria-controls", "modulesDropdown");
+      const mMenu = _makeSafeEl("div", "modules-dropdown");
+      mMenu.id = "modulesDropdown";
+      mMenu.setAttribute("role", "menu");
+      mMenu.setAttribute("aria-label", t("modules.menu_aria"));
+      mMenu.hidden = true;
+      wrap.appendChild(mBtn);
+      wrap.appendChild(mMenu);
       if (collapseBtn && collapseBtn.parentNode === tabsBar) {
         tabsBar.insertBefore(wrap, collapseBtn);
       } else {
         tabsBar.appendChild(wrap);
       }
-      const btn = wrap.querySelector("#modulesMenuBtn");
-      const menu = wrap.querySelector("#modulesDropdown");
-      btn.addEventListener("click", (ev) => {
+      mBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        const willOpen = menu.hidden;
-        menu.hidden = !willOpen;
-        btn.setAttribute("aria-expanded", String(willOpen));
+        const willOpen = mMenu.hidden;
+        mMenu.hidden = !willOpen;
+        mBtn.setAttribute("aria-expanded", String(willOpen));
       });
       if (!document.body.dataset.boundModulesOutsideClick) {
         document.body.dataset.boundModulesOutsideClick = "1";
@@ -9876,49 +9955,42 @@
       }
     }
 
-    let panel = existingPanel;
-    if (!panel) {
-      const mainEl = document.querySelector("main.main");
-      if (mainEl) {
-        panel = document.createElement("section");
-        panel.id = "panel-module";
-        panel.className = state.tab === "module" ? "tab-panel active" : "tab-panel";
-        panel.setAttribute("role", "tabpanel");
-        panel.setAttribute("aria-labelledby", "modulesMenuBtn");
-        mainEl.appendChild(panel);
-      }
-    }
-
     const btn = document.getElementById("modulesMenuBtn");
     const menu = document.getElementById("modulesDropdown");
     const isModActive = state.tab === "module" && state.activeModule && mods.includes(state.activeModule);
     if (btn) {
       btn.classList.toggle("is-active", Boolean(isModActive));
-      btn.innerHTML = isModActive
-        ? esc(t("modules.active_btn_prefix", { label: formatModuleLabel(state.activeModule) }))
-        : `${esc(t("tabs.modules"))} <span class="tab-count">${mods.length}</span>`;
+      while (btn.firstChild) btn.removeChild(btn.firstChild);
+      if (isModActive) {
+        btn.textContent = t("modules.active_btn_prefix", { label: formatModuleLabel(state.activeModule) });
+      } else {
+        btn.appendChild(document.createTextNode(`${t("tabs.modules")} `));
+        btn.appendChild(_makeSafeEl("span", "tab-count", String(mods.length)));
+      }
     }
     if (menu) {
-      menu.innerHTML = mods
-        .map((m) => {
-          const cur = isModActive && state.activeModule === m;
-          const badge = m === "theory" && SNAP.reasoning && SNAP.reasoning.counts
-            ? t("modules.links_count", { count: SNAP.reasoning.counts.links || 0 })
-            : "";
-          return `<button type="button" class="export-menu-item modules-menu-item" role="menuitem" data-open-module="${esc(m)}" aria-current="${cur ? "true" : "false"}">
-            <span>${esc(formatModuleLabel(m))}</span>
-            ${badge ? `<span class="pill pill-mono">${esc(badge)}</span>` : ""}
-          </button>`;
-        })
-        .join("");
-      menu.querySelectorAll("[data-open-module]").forEach((itemBtn) => {
+      while (menu.firstChild) menu.removeChild(menu.firstChild);
+      mods.forEach((m) => {
+        const cur = isModActive && state.activeModule === m;
+        const badge = m === "theory" && SNAP.reasoning && SNAP.reasoning.counts
+          ? t("modules.links_count", { count: SNAP.reasoning.counts.links || 0 })
+          : "";
+        const itemBtn = _makeSafeEl("button", "export-menu-item modules-menu-item");
+        itemBtn.type = "button";
+        itemBtn.setAttribute("role", "menuitem");
+        itemBtn.setAttribute("data-open-module", m);
+        itemBtn.setAttribute("aria-current", cur ? "true" : "false");
+        itemBtn.appendChild(_makeSafeEl("span", "", formatModuleLabel(m)));
+        if (badge) {
+          itemBtn.appendChild(_makeSafeEl("span", "pill pill-mono", badge));
+        }
         itemBtn.addEventListener("click", () => {
-          const chosen = itemBtn.dataset.openModule;
           menu.hidden = true;
           if (btn) btn.setAttribute("aria-expanded", "false");
-          state.activeModule = chosen;
+          state.activeModule = m;
           setTab("module");
         });
+        menu.appendChild(itemBtn);
       });
     }
   }
@@ -10486,6 +10558,30 @@
 
     const nodes = Array.isArray(o.nodes) ? o.nodes : (Array.isArray(s.items) ? s.items.filter((i) => i && i.item_kind === "card") : []);
     const epics = Array.isArray(o.epics) ? o.epics : (Array.isArray(s.epics) ? s.epics : []);
+    const completedEpicIds = new Set();
+    const nodesByEpicForComplete = new Map();
+    nodes.forEach((n) => {
+      if (!n || !n.epic_id) return;
+      if (!nodesByEpicForComplete.has(n.epic_id)) nodesByEpicForComplete.set(n.epic_id, []);
+      nodesByEpicForComplete.get(n.epic_id).push(n);
+    });
+    const TERMINAL_EP_STATUSES = new Set(["complete", "completed", "done", "shipped", "archived", "cancelled", "canceled"]);
+    epics.forEach((ep) => {
+      if (!ep || !ep.id) return;
+      const stLow = String(ep.status || "").trim().toLowerCase();
+      const ss = ep.status_summary || {};
+      const ssTotal = Number(ss.total != null ? ss.total : ep.cards_count || 0);
+      const ssDone = Number(ss.done || 0) + Number(ss.moved || 0) + Number(ss.dropped || 0);
+      const ssOpen = Number(ss.todo || 0) + Number(ss.in_progress || 0) + Number(ss.blocked || 0);
+      if (TERMINAL_EP_STATUSES.has(stLow) || (ssTotal > 0 && ssDone >= ssTotal && ssOpen === 0)) {
+        completedEpicIds.add(ep.id);
+      }
+    });
+    nodesByEpicForComplete.forEach((epNodes, epId) => {
+      if (epNodes.length > 0 && epNodes.every((n) => ["done", "moved", "dropped"].includes(String(n.status || "").toLowerCase()))) {
+        completedEpicIds.add(epId);
+      }
+    });
     const liveSwarmEpics = new Set();
     const cardEpicById = new Map();
     nodes.forEach((n) => {
@@ -10500,8 +10596,9 @@
 
     activePresence.forEach((p) => {
       const pEp = String(p.epic || "").trim();
-      if (pEp) liveSwarmEpics.add(pEp);
       const pCard = String(p.card || "").trim();
+      // Never mark a status=complete (100% done) epic as Live Swarm solely from a card=null board-poster presence entry.
+      if (pEp && !(!pCard && completedEpicIds.has(pEp))) liveSwarmEpics.add(pEp);
       if (!pEp && pCard && cardEpicById.has(pCard)) {
         const eps = cardEpicById.get(pCard);
         if (eps.size === 1) liveSwarmEpics.add(Array.from(eps)[0]);
@@ -10598,18 +10695,31 @@
 
   function isStandingLedgerEpic(epicId, epicNodes, epicMeta) {
     if (isNonEpicTriageStream(epicId, epicNodes, epicMeta)) return true;
-    const id = String(epicId || "");
+    const id = String(epicId || "").trim();
     if (STANDING_LEDGER_SUFFIX_RE.test(id)) return true;
-    const streamId = String((epicMeta && epicMeta.stream_id) || "").toLowerCase();
-    if (streamId && STANDING_LEDGER_STREAMS.has(streamId)) return true;
+    const meta = epicMeta && typeof epicMeta === "object" ? epicMeta : null;
+    if (meta) {
+      const streamId = String(meta.stream_id || "").toLowerCase();
+      const streamKind = String(meta.stream_kind || meta.kind || "").toLowerCase();
+      if (streamKind === "standing_stream" || streamKind === "standing_ledger" || streamKind === "ledger") return true;
+      if (streamId && STANDING_LEDGER_STREAMS.has(streamId)) return true;
+    }
     if (Array.isArray(epicNodes) && epicNodes.length > 0) {
       return epicNodes.every((n) => {
         const st = String(n.stage || "").toUpperCase();
         const status = String(n.status || "").toLowerCase();
-        return STANDING_LEDGER_STAGES.has(st) || status === "deferred";
+        const sk = String((n && n.stream_kind) || "").toLowerCase();
+        return sk === "standing_stream" || STANDING_LEDGER_STAGES.has(st) || status === "deferred";
       });
     }
     return false;
+  }
+
+  function isEngineeringEpicId(epicId, epicNodes, epicMeta) {
+    const id = String(epicId || "").trim();
+    if (!id) return false;
+    if (isNonEpicTriageStream(id, epicNodes, epicMeta) || isStandingLedgerEpic(id, epicNodes, epicMeta)) return false;
+    return /^EPIC_/i.test(id);
   }
 
   function _normRecencyTs(ts) {
@@ -10822,7 +10932,8 @@
     const isExcludedTargetEpic = (epId) =>
       isNonEpicTriageStream(epId, nodesByEpic.get(epId), epicMeta.get(epId)) ||
       isStandingLedgerEpic(epId, nodesByEpic.get(epId), epicMeta.get(epId));
-    const nonTriageList = list.filter((n) => n && !isExcludedTargetEpic(n.epic_id));
+    const engNodes = list.filter((n) => n && isEngineeringEpicId(n.epic_id, nodesByEpic.get(n.epic_id), epicMeta.get(n.epic_id)));
+    const nonTriageList = engNodes.length ? engNodes : list.filter((n) => n && !isExcludedTargetEpic(n.epic_id));
     const targetList = nonTriageList.length ? nonTriageList : list;
 
     // Tier 1: Live active agent/swarm card
@@ -10885,6 +10996,14 @@
     }
 
     const fallbackEpic = pickPresentEpic(targetList, epicList, { requireCards: true, snapshot: _snap, worktreesData: _wt, nowMs: ctx.nowMs }).epicId;
+    if (fallbackEpic && fallbackEpic !== "all") {
+      const fbCards = targetList
+        .filter((n) => n && n.epic_id === fallbackEpic)
+        .sort((a, b) => (nodeRecency(b) - nodeRecency(a)) || naturalCmp(b.id, a.id));
+      if (fbCards.length) {
+        return { kind: "card", tier: 4, card: fbCards[0], epic_id: fallbackEpic };
+      }
+    }
     return { kind: "lane", tier: 4, card: null, epic_id: fallbackEpic };
   }
 
@@ -10922,7 +11041,10 @@
       if (!nodesByEpic.has(n.epic_id)) nodesByEpic.set(n.epic_id, []);
       nodesByEpic.get(n.epic_id).push(n);
     });
-    const realNodes = nodes.filter((n) => n && !isNonEpicTriageStream(n.epic_id, nodesByEpic.get(n.epic_id), epicMeta.get(n.epic_id)));
+    const engNodes = nodes.filter((n) => n && isEngineeringEpicId(n.epic_id, nodesByEpic.get(n.epic_id), epicMeta.get(n.epic_id)));
+    const realNodes = engNodes.length
+      ? engNodes
+      : nodes.filter((n) => n && !isNonEpicTriageStream(n.epic_id, nodesByEpic.get(n.epic_id), epicMeta.get(n.epic_id)) && !isStandingLedgerEpic(n.epic_id, nodesByEpic.get(n.epic_id), epicMeta.get(n.epic_id)));
     const poolNodes = realNodes.length ? realNodes : nodes;
     if (poolNodes.length <= 80) return "all";
     const present = pickPresentEpic(poolNodes, epics, {
@@ -13613,6 +13735,10 @@
       bodyHtml = renderGenericModuleBody(mod, modData);
     }
 
+    if (mod === "orchestration") {
+      return renderOrchestrationModuleBody(s.orchestration, modSelectorHtml);
+    }
+
     return `
       <div class="toolbar">
         <div class="toolbar-group">
@@ -13887,16 +14013,7 @@
       if (!topInboxBtn.dataset.boundInboxJump) {
         topInboxBtn.dataset.boundInboxJump = "1";
         topInboxBtn.addEventListener("click", () => {
-          state.humanAttentionCollapsed = false;
-          setTab("board", true);
-          requestAnimationFrame(() => {
-            const panel = document.getElementById("boardHumanAttentionPanel") || document.getElementById("boardChainsFollowonsPanel") || document.getElementById("boardAmbientConflictsPanel");
-            if (panel) {
-              panel.scrollIntoView({ behavior: "smooth", block: "center" });
-              panel.classList.add("inbox-focus-pulse");
-              setTimeout(() => panel.classList.remove("inbox-focus-pulse"), 1400);
-            }
-          });
+          void openAttentionDrawer();
         });
       }
     }
@@ -16165,6 +16282,8 @@
     state.roomChannel = activeRoomChannel;
     const channelMsgs = activeRoomChannel === "all"
       ? msgs
+      : activeRoomChannel === "__active__"
+      ? msgs.filter((m) => roomChannelState.activeEpicIds.has(String(m.epic || m.to_epic || "").trim()))
       : msgs.filter((m) => String(m.epic || m.to_epic || "").trim() === activeRoomChannel);
     const filteredMsgs = channelMsgs
       .filter((m) => activeFilter.match(m))
@@ -17115,57 +17234,69 @@ cns board search "SummaryRecord"</code></pre>
     </div>`;
 
     const sentinelsList = Array.isArray(SNAP.sentinels) ? SNAP.sentinels : [];
+    const sentinelsPart = partitionSentinels(sentinelsList, SNAP.epics, SNAP.items);
+    const activeSentinelsList = sentinelsPart.active;
+    const completedSentinelsList = sentinelsPart.completed;
     const hasAutoSentinels = sentinelsList.some((sn) => isPassiveAutoSentinel(sn));
+    const renderSentinelCardHtml = (sn) => {
+      const st = String(sn.status || "PENDING").toUpperCase();
+      const stLow = st.toLowerCase();
+      const shortSha = sn.head_sha ? String(sn.head_sha).slice(0, 12) : "";
+      const epicIdsList = Array.isArray(sn.completed_epics) ? sn.completed_epics.filter(Boolean) : [];
+      const epicsHtml = epicIdsList.length
+        ? `<div style="font-size:11.5px;color:var(--text-secondary);display:flex;gap:4px;align-items:center;flex-wrap:wrap">${esc(t("tabs.epics"))}: ${epicIdsList.map((epId) => `<button type="button" class="btn btn-sm" data-jump-epic="${esc(epId)}">${esc(epId)}</button>`).join(" ")}</div>`
+        : "";
+      return `<div class="sentinel-card is-${esc(stLow)}">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
+          <strong style="font-size:13.5px">${esc(sn.slug || "sentinel")}</strong>
+          <span class="pill pill-sentinel-${esc(stLow)}">${esc(st)}</span>
+          ${isPassiveAutoSentinel(sn) ? `<span class="pill" data-sentinel-passive="1" title="${esc(t("board.sentinel_auto_title"))}">${esc(t("board.sentinel_auto_badge"))}</span>` : ""}
+        </div>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;font-size:11.5px">
+          <span class="pill ${sn.ci_verified_green ? "pill-ready" : "pill-held"}">${sn.ci_verified_green ? `✓ ${esc(t("board.sentinel_ci_green"))}` : esc(t("board.sentinel_ci_unverified"))}</span>
+          ${shortSha ? `<span class="pill pill-mono" title="${esc(sn.head_sha)}">HEAD ${esc(shortSha)}</span>` : ""}
+          ${sn.by_agent ? `<span class="pill">${esc(t("board.by_prefix"))} ${esc(sn.by_agent)}</span>` : ""}
+        </div>
+        ${epicsHtml}
+        ${sn.error_summary ? `<div style="font-size:12px;color:var(--danger)"><strong>${esc(t("board.error_prefix"))}</strong> ${esc(sn.error_summary)}</div>` : ""}
+        ${sn.notes ? `<div style="font-size:12px;color:var(--text-secondary)">${esc(sn.notes)}</div>` : ""}
+        ${sn.updated_at_utc ? `<div style="font-size:11px;color:var(--text-muted)">${esc(t("board.updated_prefix"))} ${esc(sn.updated_at_utc)}</div>` : ""}
+        ${
+          RUNTIME.writable && RUNTIME.sentinels_api
+            ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
+                <button type="button" class="btn btn-sm btn-ok" data-sentinel-set-ready="${esc(sn.slug)}" data-sentinel-scope="${esc(sn.scope_id || "")}">${esc(t("board.set_ready"))}</button>
+                <button type="button" class="btn btn-sm btn-danger" data-sentinel-set-blocked="${esc(sn.slug)}" data-sentinel-scope="${esc(sn.scope_id || "")}">${esc(t("board.set_blocked"))}</button>
+                <button type="button" class="btn btn-sm" data-sentinel-clear="${esc(sn.slug)}" data-sentinel-scope="${esc(sn.scope_id || "")}">${esc(t("common.clear"))}</button>
+              </div>`
+            : ""
+        }
+      </div>`;
+    };
     const sentinelsSectionHtml = sentinelsList.length
-      ? `<div class="panel" style="margin-bottom:16px" data-collapse-key="board:sentinels">
+      ? `<div class="panel${activeSentinelsList.length === 0 ? " is-auto-collapsed" : ""}" style="margin-bottom:16px" data-collapse-key="board:sentinels" data-active-sentinels="${activeSentinelsList.length}" data-completed-sentinels="${completedSentinelsList.length}">
           <div class="pane-header-bar">
             <h2 class="section-heading">
               <span>${esc(t("board.sentinels"))}</span>
-              <span class="pill">${sentinelsList.length}</span>
+              <span class="pill">${activeSentinelsList.length}</span>
             </h2>
             <div style="margin-left:auto;display:flex;gap:6px;align-items:center">
               ${RUNTIME.writable && RUNTIME.sentinels_api && hasAutoSentinels ? `<button type="button" class="btn btn-sm" id="sweepCompletedSentinelsBtn">${esc(t("board.clear_completed_sentinels"))}</button>` : ""}
               ${RUNTIME.sentinels_api ? `<button type="button" class="btn btn-sm" id="refreshSentinelsBtn">↻ ${esc(t("common.refresh"))}</button>` : ""}
             </div>
           </div>
-          <div class="sentinel-grid">
-            ${sentinelsList
-              .map((sn) => {
-                const st = String(sn.status || "PENDING").toUpperCase();
-                const stLow = st.toLowerCase();
-                const shortSha = sn.head_sha ? String(sn.head_sha).slice(0, 12) : "";
-                const epicIdsList = Array.isArray(sn.completed_epics) ? sn.completed_epics.filter(Boolean) : [];
-                const epicsHtml = epicIdsList.length
-                  ? `<div style="font-size:11.5px;color:var(--text-secondary);display:flex;gap:4px;align-items:center;flex-wrap:wrap">${esc(t("tabs.epics"))}: ${epicIdsList.map((epId) => `<button type="button" class="btn btn-sm" data-jump-epic="${esc(epId)}">${esc(epId)}</button>`).join(" ")}</div>`
-                  : "";
-                return `<div class="sentinel-card is-${esc(stLow)}">
-                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
-                    <strong style="font-size:13.5px">${esc(sn.slug || "sentinel")}</strong>
-                    <span class="pill pill-sentinel-${esc(stLow)}">${esc(st)}</span>
-                    ${isPassiveAutoSentinel(sn) ? `<span class="pill" data-sentinel-passive="1" title="${esc(t("board.sentinel_auto_title"))}">${esc(t("board.sentinel_auto_badge"))}</span>` : ""}
-                  </div>
-                  <div style="display:flex;gap:5px;flex-wrap:wrap;font-size:11.5px">
-                    <span class="pill ${sn.ci_verified_green ? "pill-ready" : "pill-held"}">${sn.ci_verified_green ? `✓ ${esc(t("board.sentinel_ci_green"))}` : esc(t("board.sentinel_ci_unverified"))}</span>
-                    ${shortSha ? `<span class="pill pill-mono" title="${esc(sn.head_sha)}">HEAD ${esc(shortSha)}</span>` : ""}
-                    ${sn.by_agent ? `<span class="pill">${esc(t("board.by_prefix"))} ${esc(sn.by_agent)}</span>` : ""}
-                  </div>
-                  ${epicsHtml}
-                  ${sn.error_summary ? `<div style="font-size:12px;color:var(--danger)"><strong>${esc(t("board.error_prefix"))}</strong> ${esc(sn.error_summary)}</div>` : ""}
-                  ${sn.notes ? `<div style="font-size:12px;color:var(--text-secondary)">${esc(sn.notes)}</div>` : ""}
-                  ${sn.updated_at_utc ? `<div style="font-size:11px;color:var(--text-muted)">${esc(t("board.updated_prefix"))} ${esc(sn.updated_at_utc)}</div>` : ""}
-                  ${
-                    RUNTIME.writable && RUNTIME.sentinels_api
-                      ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
-                          <button type="button" class="btn btn-sm btn-ok" data-sentinel-set-ready="${esc(sn.slug)}" data-sentinel-scope="${esc(sn.scope_id || "")}">${esc(t("board.set_ready"))}</button>
-                          <button type="button" class="btn btn-sm btn-danger" data-sentinel-set-blocked="${esc(sn.slug)}" data-sentinel-scope="${esc(sn.scope_id || "")}">${esc(t("board.set_blocked"))}</button>
-                          <button type="button" class="btn btn-sm" data-sentinel-clear="${esc(sn.slug)}" data-sentinel-scope="${esc(sn.scope_id || "")}">${esc(t("common.clear"))}</button>
-                        </div>`
-                      : ""
-                  }
-                </div>`;
-              })
-              .join("")}
-          </div>
+          ${
+            activeSentinelsList.length
+              ? `<div class="sentinel-grid">${activeSentinelsList.map(renderSentinelCardHtml).join("")}</div>`
+              : `<div style="font-size:12px;color:var(--text-secondary)">${esc(t("board.sentinels_zero_active", { count: completedSentinelsList.length }))}</div>`
+          }
+          ${
+            completedSentinelsList.length
+              ? `<details class="sentinels-completed-details"${state.sentinelsShowCompleted ? " open" : ""}>
+                  <summary>${esc(t("board.sentinels_completed_toggle", { count: completedSentinelsList.length }))}</summary>
+                  <div class="sentinel-grid" style="margin-top:8px">${completedSentinelsList.map(renderSentinelCardHtml).join("")}</div>
+                </details>`
+              : ""
+          }
         </div>`
       : "";
 
@@ -17402,9 +17533,9 @@ cns board search "SummaryRecord"</code></pre>
         </div>
 
         <div class="board-human-rail">
+          ${humanAttentionHtml}
           ${ambientConflictsHtml}
           ${chainsFollowonsHtml}
-          ${humanAttentionHtml}
           ${applicationsSectionHtml}
           ${moderationHtml}
           ${composeHtml}
@@ -18728,6 +18859,7 @@ cns board search "SummaryRecord"</code></pre>
       ${renderPauseBannerHtml((SNAP.board && SNAP.board.control) || null)}
       ${starterOnboardingHtml}
       ${searchResultsHtml}
+      <section id="overviewAttentionHost"></section>
       <div class="kpi-grid">
         ${kpis
           .map(
@@ -19100,6 +19232,10 @@ cns board search "SummaryRecord"</code></pre>
     const overviewHscTriageHost = document.getElementById("overviewHscTriageHost");
     if (overviewHscTriageHost) {
       mountHscOperatorTriageStrip(overviewHscTriageHost);
+    }
+    const overviewAttHost = document.getElementById("overviewAttentionHost");
+    if (overviewAttHost) {
+      renderOverviewAttentionCardDom(overviewAttHost);
     }
     const overviewFrontierHost = document.getElementById("overviewFrontierHost");
     if (overviewFrontierHost) {
@@ -26632,7 +26768,7 @@ cns board search "SummaryRecord"</code></pre>
       ${
         inbox.length
           ? `<div class="panel" data-collapse-key="audit:owner_inbox" style="margin-bottom:16px">
-              <h2 class="section-heading"><span>${esc(t("audit.owner_inbox"))} (<code>_eos/OWNER_INBOX.md</code>)</span><span class="pill">${inbox.length}</span></h2>
+              <h2 class="section-heading"><span>${esc(t("audit.owner_inbox"))} (<code>_cns/OWNER_INBOX.md</code>)</span><span class="pill">${inbox.length}</span></h2>
               <div class="list-stack">
                 ${shownInbox
                   .map(
@@ -34874,6 +35010,870 @@ cns board search "SummaryRecord"</code></pre>
   }
   // --- /Settings: Hyperscale Pods ---
 
+  // --- v2.19 Unified Owner Attention Hub, Sentinels Partition, Canonical Nav Registry & Instant Searchable Settings ---
+
+  const SETTINGS_NAV_SECTIONS = [
+    // general (16)
+    { tab: "settings", subtab: "general", section: "language", labelKey: "settings.language_section", defaultCollapsed: false, keywords: ["language", "locale", "i18n", "rtl", "translation"] },
+    { tab: "settings", subtab: "general", section: "repo_purpose", labelKey: "settings.repo_purpose_title", defaultCollapsed: false, keywords: ["purpose", "modules", "profile", "solo", "team"] },
+    { tab: "settings", subtab: "general", section: "team", labelKey: "settings.team_title", defaultCollapsed: true, keywords: ["team", "governance", "policy", "leader", "multi-user"] },
+    { tab: "settings", subtab: "general", section: "alerts", labelKey: "settings.alerts_title", defaultCollapsed: true, keywords: ["alerts", "notifications", "desktop", "bell"] },
+    { tab: "settings", subtab: "general", section: "chat_fab", labelKey: "settings.fab_title", defaultCollapsed: true, keywords: ["chat", "fab", "button", "floating", "assistant"] },
+    { tab: "settings", subtab: "general", section: "updates", labelKey: "settings.updates_title", defaultCollapsed: true, keywords: ["updates", "version", "release", "upgrade"] },
+    { tab: "settings", subtab: "general", section: "registration", labelKey: "registration.settings_title", defaultCollapsed: true, keywords: ["registration", "feed", "atom", "banner", "newsletter"] },
+    { tab: "settings", subtab: "general", section: "whats_new", labelKey: "whats_new.settings_title", defaultCollapsed: true, keywords: ["whats new", "changelog", "notes"] },
+    { tab: "settings", subtab: "general", section: "preflight", labelKey: "settings.preflight_title", defaultCollapsed: true, keywords: ["preflight", "coherence", "gate", "claim", "block"] },
+    { tab: "settings", subtab: "general", section: "adaptive_orchestration", labelKey: "settings.adaptive_title", defaultCollapsed: true, keywords: ["adaptive", "orchestration", "topology", "micro-swarm"] },
+    { tab: "settings", subtab: "general", section: "runtime_scale", labelKey: "hsc.scale.title", defaultCollapsed: true, keywords: ["scale", "scaling", "sharding", "hyperscale", "performance"] },
+    { tab: "settings", subtab: "general", section: "pods_wizard", labelKey: "pods_wizard.heading", defaultCollapsed: true, keywords: ["pods", "fleet", "multipod", "scaling pods", "bootstrap"] },
+    { tab: "settings", subtab: "general", section: "finops_auto_ingest", labelKey: "settings.finops_auto_ingest_title", defaultCollapsed: true, keywords: ["finops", "cost", "billing", "ingest", "auto-import", "subscription"] },
+    { tab: "settings", subtab: "general", section: "shipped_gc", labelKey: "settings.gc_shipped_title", defaultCollapsed: true, keywords: ["gc", "shipped", "cleanup", "sentinels", "archive", "stale"] },
+    { tab: "settings", subtab: "general", section: "upstream_watch", labelKey: "settings.upstream_title", defaultCollapsed: true, keywords: ["upstream", "watch", "dependency", "drift"] },
+    { tab: "settings", subtab: "general", section: "cloud_agents", labelKey: "settings.cloud_title", defaultCollapsed: true, keywords: ["cloud", "workers", "tokens", "remote"] },
+    // privacy (2)
+    { tab: "settings", subtab: "privacy", section: "privacy_posture", labelKey: "settings.tab_privacy", defaultCollapsed: false, keywords: ["privacy", "posture", "public", "private", "priv-06", "scopes"] },
+    { tab: "settings", subtab: "privacy", section: "privacy_exceptions", labelKey: "privacy.exceptions_title", defaultCollapsed: true, keywords: ["privacy", "exception", "revoke", "audit"] },
+    // streams (2)
+    { tab: "settings", subtab: "streams", section: "streams_list", labelKey: "settings.tab_streams", defaultCollapsed: false, keywords: ["streams", "standing", "inbox", "crm", "ideas", "roadmap"] },
+    { tab: "settings", subtab: "streams", section: "intake_routing", labelKey: "settings.intake_routing_title", defaultCollapsed: true, keywords: ["intake", "routing", "triage", "destination", "bridge"] },
+    // models (3)
+    { tab: "settings", subtab: "models", section: "models_simple", labelKey: "settings.tab_models", defaultCollapsed: false, keywords: ["model", "models", "provider", "ai", "llm", "ollama", "openai", "anthropic", "gemini", "budget", "cap"] },
+    { tab: "settings", subtab: "models", section: "models_advanced", labelKey: "settings.models_mode_advanced", defaultCollapsed: true, keywords: ["routing", "fallback", "replicas", "advanced", "caps", "effort"] },
+    { tab: "settings", subtab: "models", section: "a2a_composition", labelKey: "a2a_composition.heading", defaultCollapsed: true, keywords: ["a2a", "composition", "preset", "specialist", "agent"] },
+  ];
+
+  const _SETTINGS_SUBTAB_LABEL_KEYS = {
+    general: "settings.tab_general",
+    privacy: "settings.tab_privacy",
+    streams: "settings.tab_streams",
+    models: "settings.tab_models",
+  };
+
+  const _CNS_NAV_TOKEN_RE = /\[\[CNS_NAV:([A-Za-z0-9._-]{1,64}):([A-Za-z0-9._-]{0,64}):([A-Za-z0-9._-]{0,64}):([^\[\]\r\n]{0,160})\]\]/g;
+
+  function splitNavTokensWithHoldback(rawText, isStreaming) {
+    const src = String(rawText == null ? "" : rawText);
+    const navTokens = [];
+    let cleanText = src.replace(_CNS_NAV_TOKEN_RE, (full, tab, subtab, section, query) => {
+      navTokens.push({
+        raw: full,
+        tab: String(tab || "overview").trim(),
+        subtab: String(subtab || "").trim(),
+        section: String(section || "").trim(),
+        query: String(query || "").trim(),
+      });
+      return "";
+    });
+    let heldTail = "";
+    if (isStreaming) {
+      const doubleIdx = cleanText.lastIndexOf("[[");
+      const openIdx = doubleIdx !== -1 ? doubleIdx : (cleanText.endsWith("[") ? cleanText.length - 1 : -1);
+      if (openIdx !== -1) {
+        const tail = cleanText.slice(openIdx);
+        const prefix = "[[CNS_NAV:";
+        if (tail.length < prefix.length ? prefix.startsWith(tail) : tail.startsWith(prefix)) {
+          heldTail = tail;
+          cleanText = cleanText.slice(0, openIdx);
+        }
+      }
+    }
+    return {
+      cleanText: cleanText.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim(),
+      navTokens,
+      heldTail,
+    };
+  }
+
+  function isExplicitNavIntent(prompt) {
+    const low = String(prompt || "").trim().toLowerCase();
+    return /\b(?:take me to|go to|open|navigate to|show me the|jump to)\b/.test(low);
+  }
+
+  function partitionSentinels(sentinels, epics, items, nowMs) {
+    const list = Array.isArray(sentinels) ? sentinels : [];
+    const epicList = Array.isArray(epics) ? epics : [];
+    const itemList = Array.isArray(items) ? items : [];
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const TERMINAL_ST = new Set(["complete", "completed", "done", "shipped", "archived", "cancelled", "canceled", "deferred"]);
+    const epicMetaMap = new Map(epicList.map((e) => [String((e && e.id) || "").toLowerCase(), e]));
+    const cardsByEpic = new Map();
+    itemList.forEach((it) => {
+      if (!it || it.item_kind !== "card" || !it.epic_id) return;
+      const k = String(it.epic_id).toLowerCase();
+      if (!cardsByEpic.has(k)) cardsByEpic.set(k, []);
+      cardsByEpic.get(k).push(it);
+    });
+    const isEpicTerminalOrDeferred = (slug) => {
+      const k = String(slug || "").trim().toLowerCase();
+      if (!k) return false;
+      const meta = epicMetaMap.get(k);
+      if (meta) {
+        const st = String(meta.status || "").trim().toLowerCase();
+        const hl = String(meta.health || "").trim().toLowerCase();
+        if (TERMINAL_ST.has(st) || hl === "deferred") return true;
+        const ss = meta.status_summary || {};
+        const tot = Number(ss.total != null ? ss.total : meta.cards_count || 0);
+        const closed = Number(ss.done || 0) + Number(ss.moved || 0) + Number(ss.dropped || 0) + Number(ss.deferred || 0);
+        const open = Number(ss.todo || 0) + Number(ss.in_progress || 0) + Number(ss.blocked || 0);
+        if (tot > 0 && closed >= tot && open === 0) return true;
+      }
+      const epCards = cardsByEpic.get(k);
+      if (epCards && epCards.length > 0) {
+        return epCards.every((c) => {
+          const cst = String(c.status || "").toLowerCase();
+          return cst === "done" || cst === "moved" || cst === "dropped" || cst === "deferred";
+        });
+      }
+      return false;
+    };
+    const active = [];
+    const completed = [];
+    list.forEach((sn) => {
+      if (!sn) return;
+      const st = String(sn.status || "PENDING").toUpperCase();
+      const epicTerm = isEpicTerminalOrDeferred(sn.slug);
+      if (epicTerm) {
+        completed.push(sn);
+        return;
+      }
+      if (st === "PENDING" || st === "BLOCKED") {
+        active.push(sn);
+        return;
+      }
+      if (st === "READY") {
+        const tsMs = parseRecencyEpochMs(sn.updated_at_utc || sn.ready_at || sn.created_at || "");
+        if (tsMs > 0 && now - tsMs < DAY_MS) {
+          active.push(sn);
+        } else {
+          completed.push(sn);
+        }
+        return;
+      }
+      completed.push(sn);
+    });
+    return { active, completed };
+  }
+
+  function clearPersistentFocusHighlight() {
+    if (!_HAS_DOCUMENT) return;
+    document.querySelectorAll(".cns-focus-persistent, .cns-focus-highlight").forEach((el) => {
+      el.classList.remove("cns-focus-persistent", "cns-focus-highlight");
+    });
+    document.querySelectorAll(".cns-focus-banner").forEach((el) => el.remove());
+    state.persistentFocusTarget = null;
+  }
+
+  function applyPersistentFocusHighlight(targetEl, bannerText) {
+    if (!_HAS_DOCUMENT || !targetEl) return;
+    clearPersistentFocusHighlight();
+    targetEl.classList.add("cns-focus-persistent", "cns-focus-highlight");
+    state.persistentFocusTarget = targetEl.id || targetEl.getAttribute("data-cns-section") || "focused";
+    if (bannerText && typeof targetEl.insertBefore === "function") {
+      const banner = _makeSafeEl("div", "cns-focus-banner");
+      banner.setAttribute("role", "status");
+      banner.appendChild(_makeSafeEl("span", "", bannerText));
+      const dismissBtn = _makeSafeEl("button", "btn btn-sm btn-quiet", t("attention.dismiss_focus"));
+      dismissBtn.type = "button";
+      dismissBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        clearPersistentFocusHighlight();
+      });
+      banner.appendChild(dismissBtn);
+      targetEl.insertBefore(banner, targetEl.firstChild || null);
+    }
+  }
+
+  function _fetchWithTimeout(url, opts, timeoutMs) {
+    const ms = Number.isFinite(Number(timeoutMs)) ? Number(timeoutMs) : 5000;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_e) {} }, ms) : null;
+    const reqOpts = { cache: "no-store", ...(opts || {}) };
+    if (ctrl) reqOpts.signal = ctrl.signal;
+    return fetch(url, reqOpts).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
+  function collectLocalAttentionSnapshot() {
+    const s = SNAP || {};
+    const effAtt = getEffectiveHumanAttentionState();
+    const direct = (effAtt.items || [])
+      .filter((it) => it && it._effectiveUnread)
+      .map((it) => ({
+        id: String(it.id || ""),
+        category: "direct_mentions",
+        epic: it.epic || it.to_epic || null,
+        card: it.card || null,
+        title: String(it.message || it.id || ""),
+        author: it.from_agent || null,
+        created_at: it.ts || null,
+        nav_target: `board:direct::${it.id || ""}`,
+      }));
+    const inbox = (Array.isArray(s.owner_inbox) ? s.owner_inbox : [])
+      .filter((it) => it && String(it.status || "pending").toLowerCase() === "pending")
+      .map((it) => ({
+        id: String(it.id || ""),
+        category: "owner_inbox",
+        epic: it.epic_id || null,
+        card: it.card || null,
+        title: String(it.message || it.id || ""),
+        author: it.author || null,
+        created_at: it.created || null,
+        nav_target: `audit:::${it.epic_id || ""}`,
+      }));
+    const awaiting = ((s.audit && Array.isArray(s.audit.awaiting_owner)) ? s.audit.awaiting_owner : [])
+      .map((it) => ({
+        id: String(it.id || ""),
+        category: "awaiting_owner",
+        epic: it.epic_id || null,
+        card: it.id || null,
+        title: String(it.title || it.question || it.id || ""),
+        author: it.awaiting || null,
+        created_at: it.updated_at || null,
+        nav_target: `kanban:waiting::${it.id || ""}`,
+      }));
+    const decisions = (Array.isArray(s.decisions) ? s.decisions : [])
+      .filter((d) => d && ["pending", "open", "awaiting"].includes(String(d.status || "").toLowerCase()))
+      .map((d) => ({
+        id: String(d.id || ""),
+        category: "decisions",
+        epic: d.epic_id || null,
+        card: null,
+        title: String(d.title || d.id || ""),
+        author: null,
+        created_at: d.date || null,
+        nav_target: `board:decisions::${d.id || ""}`,
+      }));
+    const approvals = [];
+    const categories = {
+      owner_inbox: inbox,
+      direct_mentions: direct,
+      decisions,
+      action_approvals: approvals,
+      awaiting_owner: awaiting,
+    };
+    const counts = {
+      owner_inbox: inbox.length,
+      direct_mentions: direct.length,
+      decisions: decisions.length,
+      action_approvals: approvals.length,
+      awaiting_owner: awaiting.length,
+    };
+    const order = ["direct_mentions", "action_approvals", "owner_inbox", "decisions", "awaiting_owner"];
+    const primary_category = order.find((c) => counts[c] > 0) || "direct_mentions";
+    const items = [];
+    order.forEach((c) => items.push(...categories[c]));
+    return {
+      ok: true,
+      total_count: items.length,
+      counts,
+      primary_category,
+      categories,
+      items,
+    };
+  }
+
+  function _attentionCatLabel(cat) {
+    switch (cat) {
+      case "owner_inbox": return t("attention.cat_owner_inbox");
+      case "direct_mentions": return t("attention.cat_direct_mentions");
+      case "decisions": return t("attention.cat_decisions");
+      case "action_approvals": return t("attention.cat_action_approvals");
+      case "awaiting_owner": return t("attention.cat_awaiting_owner");
+      default: return t("attention.drawer_title");
+    }
+  }
+
+  function renderOverviewAttentionCardDom(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    while (hostEl.firstChild) hostEl.removeChild(hostEl.firstChild);
+    const snap = state.attentionData || collectLocalAttentionSnapshot();
+    const total = Number((snap && snap.total_count) || 0);
+    if (total <= 0) return;
+    const card = _makeSafeEl("div", "overview-attention-card");
+    card.id = "overviewAttentionCard";
+    const summary = _makeSafeEl("div", "overview-attention-summary");
+    summary.appendChild(_makeSafeEl("strong", "", t("attention.overview_card_title")));
+    summary.appendChild(_makeSafeEl("span", "pill pill-held", String(total)));
+    const counts = (snap && snap.counts) || {};
+    ["direct_mentions", "action_approvals", "owner_inbox", "decisions", "awaiting_owner"].forEach((cat) => {
+      const c = Number(counts[cat] || 0);
+      if (c > 0) {
+        summary.appendChild(_makeSafeEl("span", "pill", `${_attentionCatLabel(cat)}: ${c}`));
+      }
+    });
+    const cta = _makeSafeEl("button", "btn btn-sm btn-primary", t("attention.overview_card_cta", { count: total }));
+    cta.type = "button";
+    cta.addEventListener("click", () => {
+      void openAttentionDrawer({ category: (snap && snap.primary_category) || "" });
+    });
+    card.appendChild(summary);
+    card.appendChild(cta);
+    hostEl.appendChild(card);
+  }
+
+  async function resolveAttentionItem(item, action) {
+    if (!item || !item.id) return false;
+    if (!RUNTIME.writable || !RUNTIME.attention_resolve_api) {
+      showToast(t("attention.resolve_ro"), "warn");
+      return false;
+    }
+    try {
+      const res = await fetch(RUNTIME.attention_resolve_api, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-SwarmCNS-CSRF": RUNTIME.csrf_token || "",
+        },
+        body: JSON.stringify({
+          item_id: item.id,
+          category: item.category,
+          action: action || "ack",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data || data.ok === false) {
+        showToast((data && (data.message || data.error)) || t("attention.load_error"), "error");
+        return false;
+      }
+      showToast(t("attention.resolve_ok"), "ok");
+      await refreshAttentionDrawer();
+      return true;
+    } catch (_err) {
+      showToast(t("attention.load_error"), "error");
+      return false;
+    }
+  }
+
+  function renderAttentionDrawerDom() {
+    if (!_HAS_DOCUMENT) return;
+    const drawer = document.getElementById("attentionDrawer");
+    if (!drawer) return;
+    drawer.hidden = !state.attentionDrawerOpen;
+    if (!state.attentionDrawerOpen) return;
+
+    const tabsEl = document.getElementById("attentionCategoryTabs");
+    const bodyEl = document.getElementById("attentionBody");
+    const data = state.attentionData || collectLocalAttentionSnapshot();
+    const counts = (data && data.counts) || {};
+    const cats = (data && data.categories) || {};
+    const order = ["direct_mentions", "action_approvals", "owner_inbox", "decisions", "awaiting_owner"];
+    let activeCat = state.attentionActiveCategory;
+    if (!activeCat || !order.includes(activeCat)) {
+      activeCat = (data && data.primary_category) || order.find((c) => Number(counts[c] || 0) > 0) || "direct_mentions";
+      state.attentionActiveCategory = activeCat;
+    }
+
+    if (tabsEl) {
+      while (tabsEl.firstChild) tabsEl.removeChild(tabsEl.firstChild);
+      order.forEach((cat) => {
+        const cnt = Number(counts[cat] || 0);
+        const btn = _makeSafeEl("button", `attention-cat-tab${cat === activeCat ? " is-active" : ""}`);
+        btn.type = "button";
+        btn.setAttribute("role", "tab");
+        btn.setAttribute("aria-selected", cat === activeCat ? "true" : "false");
+        btn.dataset.attentionCat = cat;
+        btn.appendChild(_makeSafeEl("span", "", _attentionCatLabel(cat)));
+        btn.appendChild(_makeSafeEl("span", "tab-count", String(cnt)));
+        btn.addEventListener("click", () => {
+          state.attentionActiveCategory = cat;
+          renderAttentionDrawerDom();
+        });
+        tabsEl.appendChild(btn);
+      });
+    }
+
+    if (bodyEl) {
+      while (bodyEl.firstChild) bodyEl.removeChild(bodyEl.firstChild);
+      if (state.attentionLoading && !state.attentionData) {
+        bodyEl.appendChild(_makeSafeEl("div", "empty-state", t("settings.loading_tab")));
+        return;
+      }
+      if (state.attentionError && !state.attentionData) {
+        bodyEl.appendChild(_makeSafeEl("div", "dirty-diff-banner is-danger", state.attentionError));
+        return;
+      }
+      const list = Array.isArray(cats[activeCat]) ? cats[activeCat] : [];
+      if (!list.length) {
+        const empty = _makeSafeEl("div", "empty-state");
+        empty.appendChild(_makeSafeEl("strong", "", t("attention.empty_title")));
+        empty.appendChild(_makeSafeEl("div", "", t("attention.empty_body")));
+        bodyEl.appendChild(empty);
+        return;
+      }
+      list.forEach((item) => {
+        const row = _makeSafeEl("div", `attention-drawer-item${activeCat === "direct_mentions" ? " is-direct" : ""}`);
+        row.dataset.attentionItemId = String(item.id || "");
+        const head = _makeSafeEl("div", "attention-drawer-item-head");
+        const metaLeft = _makeSafeEl("span");
+        metaLeft.appendChild(_makeSafeEl("span", "pill pill-mono", String(item.id || "")));
+        if (item.epic) metaLeft.appendChild(_makeSafeEl("span", "pill", String(item.epic)));
+        head.appendChild(metaLeft);
+        if (item.created_at) head.appendChild(_makeSafeEl("span", "", String(item.created_at)));
+        row.appendChild(head);
+        row.appendChild(_makeSafeEl("div", "attention-drawer-item-title", String(item.title || item.id || "")));
+
+        const actions = _makeSafeEl("div", "attention-drawer-item-actions");
+        if (item.nav_target) {
+          const openBtn = _makeSafeEl("button", "btn btn-sm", t("attention.open_item_btn"));
+          openBtn.type = "button";
+          openBtn.addEventListener("click", () => {
+            state.attentionDrawerOpen = false;
+            renderAttentionDrawerDom();
+            navigateCnsTarget(item.nav_target, {
+              focusBanner: t("attention.focus_banner", { count: Number((data && data.total_count) || 1) }),
+            });
+          });
+          actions.appendChild(openBtn);
+        }
+        const ackBtn = _makeSafeEl("button", "btn btn-sm btn-primary", activeCat === "action_approvals" ? t("attention.resolve_btn") : t("attention.ack_btn"));
+        ackBtn.type = "button";
+        if (!RUNTIME.writable || !RUNTIME.attention_resolve_api) {
+          ackBtn.disabled = true;
+          ackBtn.title = t("attention.resolve_ro");
+        }
+        ackBtn.addEventListener("click", () => {
+          void resolveAttentionItem(item, "ack");
+        });
+        actions.appendChild(ackBtn);
+        row.appendChild(actions);
+        bodyEl.appendChild(row);
+      });
+    }
+  }
+
+  async function refreshAttentionDrawer() {
+    if (!RUNTIME.attention_api) {
+      state.attentionData = collectLocalAttentionSnapshot();
+      renderAttentionDrawerDom();
+      const ovHost = document.getElementById("overviewAttentionHost");
+      if (ovHost) renderOverviewAttentionCardDom(ovHost);
+      return state.attentionData;
+    }
+    state.attentionLoading = true;
+    state.attentionError = "";
+    renderAttentionDrawerDom();
+    try {
+      const res = await _fetchWithTimeout(RUNTIME.attention_api, {}, 5000);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const payload = await res.json();
+      state.attentionData = payload;
+      if (payload && payload.primary_category && !state.attentionActiveCategory) {
+        state.attentionActiveCategory = payload.primary_category;
+      }
+      const badge = document.getElementById("topInboxUnreadBadge");
+      const total = Number((payload && payload.total_count) || 0);
+      if (badge) {
+        badge.hidden = total <= 0;
+        if (total > 0) badge.textContent = String(total);
+      }
+    } catch (_err) {
+      state.attentionError = t("attention.load_error");
+      if (!state.attentionData) state.attentionData = collectLocalAttentionSnapshot();
+    } finally {
+      state.attentionLoading = false;
+      renderAttentionDrawerDom();
+      const ovHost = document.getElementById("overviewAttentionHost");
+      if (ovHost) renderOverviewAttentionCardDom(ovHost);
+    }
+    return state.attentionData;
+  }
+
+  async function openAttentionDrawer(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    state.attentionDrawerOpen = true;
+    if (o.category) {
+      state.attentionActiveCategory = String(o.category);
+    } else if (state.attentionData && state.attentionData.primary_category) {
+      state.attentionActiveCategory = state.attentionData.primary_category;
+    } else {
+      state.attentionActiveCategory = "";
+    }
+    if (!state.attentionData) {
+      state.attentionData = collectLocalAttentionSnapshot();
+    }
+    renderAttentionDrawerDom();
+    void refreshAttentionDrawer();
+  }
+
+  function getActiveChatViewContext() {
+    if (state.activeInspectorUid === "__settings__" && inspectorDialog && inspectorDialog.open) {
+      return {
+        active_tab: "settings",
+        active_subtab: state.settingsActiveTab || "general",
+        active_section: state.settingsActiveSection || "",
+      };
+    }
+    if (state.tab === "module") {
+      return {
+        active_tab: `mod-${state.activeModule || "orchestration"}`,
+        active_subtab: "",
+        active_section: "",
+      };
+    }
+    return {
+      active_tab: state.tab || "overview",
+      active_subtab: state.tab === "audit" ? (state.auditSubView || "") : state.tab === "graphs" ? (state.graphsMode || "") : "",
+      active_section: state.settingsActiveSection || "",
+    };
+  }
+
+  function _parseNavTargetInput(rawTarget) {
+    if (rawTarget && typeof rawTarget === "object") {
+      return {
+        tab: String(rawTarget.tab || "overview").trim(),
+        subtab: String(rawTarget.subtab || "").trim(),
+        section: String(rawTarget.section || "").trim(),
+        query: String(rawTarget.query || "").trim(),
+      };
+    }
+    let s = String(rawTarget || "").trim();
+    const m = s.match(/^\[\[CNS_NAV:([A-Za-z0-9._-]{1,64}):([A-Za-z0-9._-]{0,64}):([A-Za-z0-9._-]{0,64}):([^\[\]\r\n]{0,160})\]\]$/);
+    if (m) {
+      return { tab: m[1], subtab: m[2], section: m[3], query: m[4].trim() };
+    }
+    const parts = s.split(":");
+    return {
+      tab: (parts[0] || "overview").trim(),
+      subtab: (parts[1] || "").trim(),
+      section: (parts[2] || "").trim(),
+      query: parts.slice(3).join(":").trim(),
+    };
+  }
+
+  function navigateCnsTarget(rawTarget, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const parsed = _parseNavTargetInput(rawTarget);
+    const tab = parsed.tab || "overview";
+    const subtab = parsed.subtab || "";
+    const section = parsed.section || "";
+    const query = parsed.query || "";
+    const focusBanner = o.focusBanner || "";
+
+    if (tab === "settings") {
+      const targetSubtab = ["general", "privacy", "streams", "models"].includes(subtab) ? subtab : "general";
+      state.settingsActiveTab = targetSubtab;
+      state.settingsActiveSection = section;
+      if (section) {
+        state.settingsOpenAccordions.add(section);
+      }
+      void openSettingsModal({
+        tab: targetSubtab,
+        section,
+        query,
+        preserveOpen: Boolean(inspectorDialog && inspectorDialog.open && state.activeInspectorUid === "__settings__"),
+      });
+      if (_HAS_DOCUMENT) {
+        const focusSettingsSection = () => {
+          const searchInput = document.getElementById("settingsSearchInput");
+          if (searchInput && query) {
+            searchInput.value = query;
+            state.settingsSearchQuery = query;
+          }
+          if (section) {
+            const secEl = document.querySelector(`[data-cns-section="${section}"]`);
+            if (secEl) {
+              if (secEl.tagName === "DETAILS") secEl.open = true;
+              if (typeof secEl.scrollIntoView === "function") {
+                try { secEl.scrollIntoView({ behavior: "smooth", block: "start" }); } catch (_e) {}
+              }
+              applyPersistentFocusHighlight(secEl, focusBanner);
+            }
+          }
+        };
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(focusSettingsSection);
+        } else {
+          focusSettingsSection();
+        }
+      }
+      return { ok: true, tab, subtab: targetSubtab, section, query };
+    }
+
+    if (inspectorDialog && inspectorDialog.open) {
+      try { inspectorDialog.close(); } catch (_e) {}
+    }
+
+    if (tab === "board" && subtab === "direct" && section !== "panel") {
+      void openAttentionDrawer({ category: "direct_mentions" });
+      return { ok: true, tab: "attention", subtab: "direct_mentions", section, query };
+    }
+
+    if (tab === "audit" && subtab === "approvals") {
+      state.auditSubView = "approvals";
+      setTab("audit");
+      return { ok: true, tab: "audit", subtab: "approvals", section, query };
+    }
+
+    if (tab === "mod-orchestration" || tab === "orchestration") {
+      state.activeModule = "orchestration";
+      setTab("module");
+      return { ok: true, tab: "module", subtab: "orchestration", section, query };
+    }
+
+    if (tab === "kanban" && subtab === "waiting") {
+      state.kanbanFilter = "waiting";
+      setTab("kanban");
+      return { ok: true, tab: "kanban", subtab: "waiting", section, query };
+    }
+
+    setTab(tab);
+    if (section && _HAS_DOCUMENT) {
+      const targetEl = document.getElementById(section) || document.querySelector(`[data-cns-section="${section}"]`);
+      if (targetEl) {
+        if (typeof targetEl.scrollIntoView === "function") {
+          try { targetEl.scrollIntoView({ behavior: "smooth", block: "start" }); } catch (_e) {}
+        }
+        applyPersistentFocusHighlight(targetEl, focusBanner);
+      }
+    }
+    return { ok: true, tab, subtab, section, query };
+  }
+
+  function showUndoToast(message, onUndo) {
+    if (!_HAS_DOCUMENT) return;
+    const stack = document.getElementById("toastStack");
+    if (!stack) {
+      showToast(message, "ok");
+      return;
+    }
+    const toast = _makeSafeEl("div", "toast toast-ok");
+    toast.setAttribute("role", "status");
+    toast.appendChild(_makeSafeEl("span", "", message));
+    if (typeof onUndo === "function") {
+      const undoBtn = _makeSafeEl("button", "btn btn-sm toast-undo-btn", t("chat.config_undo_btn"));
+      undoBtn.type = "button";
+      undoBtn.addEventListener("click", () => {
+        onUndo();
+        toast.remove();
+      });
+      toast.appendChild(undoBtn);
+    }
+    stack.appendChild(toast);
+    setTimeout(() => { try { toast.remove(); } catch (_e) {} }, 7000);
+  }
+
+  async function applyChatSettingProposal(prop) {
+    if (!prop || !prop.action_id) return false;
+    const aid = String(prop.action_id);
+    const val = prop.after_value !== undefined ? prop.after_value : prop.value;
+    const prevVal = prop.before_value;
+    const isSafeUi = prop.tier === "safe_ui_pref" || aid.startsWith("ui.");
+
+    if (isSafeUi) {
+      const applyLocal = (targetVal) => {
+        if (aid === "ui.theme") applyTheme(String(targetVal));
+        else if (aid === "ui.locale") void setLocale(String(targetVal), { persist: true });
+        else if (aid === "ui.chat_fab_visible") setChatFabHidden(!targetVal);
+        else if (aid === "ui.auto_refresh") setAutoRefresh(Boolean(targetVal));
+        else if (aid === "ui.updates_opt_in") setUpstreamUpdateOptIn(Boolean(targetVal));
+        else if (aid === "ui.registration_banner_hidden") void setRegistrationBannerDismissed(Boolean(targetVal));
+        else if (aid === "ui.settings_models_mode") state.settingsModelsMode = targetVal === "advanced" ? "advanced" : "simple";
+      };
+      applyLocal(val);
+      prop._applied = true;
+      showUndoToast(
+        `${prop.label || aid}: ${String(val)}`,
+        () => {
+          if (prevVal !== undefined) applyLocal(prevVal);
+          showToast(t("chat.config_undo_toast", { setting: prop.label || aid }), "info");
+        }
+      );
+      renderChat();
+      return true;
+    }
+
+    if (!RUNTIME.writable || !RUNTIME.chat_apply_setting_api) {
+      showToast(t("chat.config_readonly_hint"), "warn");
+      return false;
+    }
+    try {
+      const res = await fetch(RUNTIME.chat_apply_setting_api, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-SwarmCNS-CSRF": RUNTIME.csrf_token || "",
+        },
+        body: JSON.stringify({
+          action_id: aid,
+          value: val,
+          confirmed: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data || data.ok === false) {
+        showToast(t("chat.config_apply_failed", { error: (data && (data.message || data.reason_code || data.error)) || res.status }), "error");
+        return false;
+      }
+      prop._applied = true;
+      showToast(t("chat.config_applied_badge"), "ok");
+      renderChat();
+      return true;
+    } catch (_err) {
+      showToast(t("chat.config_apply_failed", { error: "network" }), "error");
+      return false;
+    }
+  }
+
+  function _wrapSettingsAccordionHtml(sectionId, titleText, statusPillText, innerHtml, defaultOpen) {
+    const isOpen = Boolean(defaultOpen || (state.settingsOpenAccordions && state.settingsOpenAccordions.has(sectionId)));
+    const safePill = statusPillText || (isOpen ? t("settings.section_status_ready") : t("settings.section_status_collapsed"));
+    return `<details class="settings-accordion" data-cns-section="${esc(sectionId)}" data-cns-accordion="1"${isOpen ? " open" : ""}>
+      <summary class="settings-accordion-summary" aria-label="${esc(t("settings.section_toggle_aria", { section: titleText }))}">
+        <span>${esc(titleText)}</span>
+        <span class="pill">${esc(safePill)}</span>
+      </summary>
+      <div class="settings-accordion-body">${innerHtml}</div>
+    </details>`;
+  }
+
+  function _buildSettingsJumpRowDom(subtab) {
+    const row = _makeSafeEl("div", "settings-jump-row");
+    const lbl = _makeSafeEl("label", "", t("settings.jump_label"));
+    const sel = _makeSafeEl("select", "settings-jump-select");
+    sel.setAttribute("aria-label", t("settings.jump_label"));
+    const defOpt = _makeSafeEl("option", "", t("settings.jump_label"));
+    defOpt.value = "";
+    sel.appendChild(defOpt);
+    SETTINGS_NAV_SECTIONS.filter((sec) => sec.subtab === subtab).forEach((sec) => {
+      const opt = _makeSafeEl("option", "", t(sec.labelKey));
+      opt.value = sec.section;
+      sel.appendChild(opt);
+    });
+    sel.addEventListener("change", () => {
+      const picked = String(sel.value || "").trim();
+      if (!picked) return;
+      navigateCnsTarget(`settings:${subtab}:${picked}:`);
+      sel.value = "";
+    });
+    row.appendChild(lbl);
+    row.appendChild(sel);
+    return row;
+  }
+
+  function _bindSettingsSearchDom(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    const input = hostEl.querySelector("#settingsSearchInput");
+    const resultsEl = hostEl.querySelector("#settingsSearchResults");
+    if (!input || !resultsEl) return;
+    const renderHits = (rawQ) => {
+      const q = String(rawQ || "").trim().toLowerCase();
+      while (resultsEl.firstChild) resultsEl.removeChild(resultsEl.firstChild);
+      if (!q) {
+        resultsEl.hidden = true;
+        return;
+      }
+      const hits = SETTINGS_NAV_SECTIONS.filter((sec) => {
+        const label = t(sec.labelKey).toLowerCase();
+        const hay = `${label} ${sec.section} ${sec.subtab} ${(sec.keywords || []).join(" ")}`.toLowerCase();
+        return hay.includes(q);
+      });
+      resultsEl.hidden = false;
+      if (!hits.length) {
+        resultsEl.appendChild(_makeSafeEl("div", "settings-search-hit", t("settings.search_empty")));
+        return;
+      }
+      hits.slice(0, 12).forEach((sec) => {
+        const btn = _makeSafeEl("button", "settings-search-hit");
+        btn.type = "button";
+        btn.appendChild(_makeSafeEl("span", "", t(sec.labelKey)));
+        btn.appendChild(_makeSafeEl("span", "pill", t(_SETTINGS_SUBTAB_LABEL_KEYS[sec.subtab] || "settings.tab_general")));
+        btn.addEventListener("click", () => {
+          resultsEl.hidden = true;
+          navigateCnsTarget(`settings:${sec.subtab}:${sec.section}:`);
+        });
+        resultsEl.appendChild(btn);
+      });
+    };
+    input.addEventListener("input", () => {
+      state.settingsSearchQuery = input.value;
+      renderHits(input.value);
+    });
+    if (state.settingsSearchQuery) {
+      input.value = state.settingsSearchQuery;
+      renderHits(state.settingsSearchQuery);
+    }
+  }
+
+  async function _fetchSettingsTabLazy(tabKey, epoch) {
+    if (!state.settingsLoadedTabs) state.settingsLoadedTabs = new Set();
+    if (state.settingsLoadedTabs.has(tabKey)) return;
+    state.settingsLoadedTabs.add(tabKey);
+    const isStale = () => epoch !== state.settingsFetchEpoch || state.activeInspectorUid !== "__settings__";
+    const tasks = [];
+
+    if (tabKey === "general" || tabKey === "models") {
+      if (RUNTIME.settings_api) {
+        tasks.push((async () => {
+          const res = await _fetchWithTimeout(RUNTIME.settings_api, {}, 5000);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const payload = await res.json();
+          if (isStale()) return;
+          state.chatSettings = payload;
+          syncRuntimeFinopsAutoIngest(payload);
+          if (payload && payload.registration_banner_dismissed === true) {
+            state.registrationBannerDismissed = true;
+            if (RUNTIME) RUNTIME.registration_banner_dismissed = true;
+            renderRegistrationBanner();
+          }
+        })());
+      }
+    }
+    if (tabKey === "general") {
+      if (RUNTIME.gc_shipped_api) tasks.push(fetchShippedGc({ silent: true }));
+      if (RUNTIME.upstream_status_api) tasks.push(fetchUpstreamWatchStatus({ silent: true }));
+      if (RUNTIME.cloud_status_api) tasks.push(fetchCloudStatus({ silent: true }));
+      if (isLivePrivacyApiAvailable()) tasks.push(fetchAdaptiveStatus({ silent: true }));
+    } else if (tabKey === "privacy") {
+      if (isLivePrivacyApiAvailable()) tasks.push(fetchPrivacyPosture({ silent: true }));
+      else state.privacyPosture = resolvePrivacyFallbackFromSnapshot();
+    } else if (tabKey === "streams") {
+      if (getStreamsSettingsEndpoint()) tasks.push(fetchStreamsSettings({ silent: true }));
+      else state.streamsSettingsData = resolveStreamsSettingsFallbackFromSnapshot();
+      if (RUNTIME.intake_routes_api) tasks.push(fetchIntakeRoutes({ silent: true }));
+    } else if (tabKey === "models") {
+      if (RUNTIME.models_config_api) tasks.push(fetchModelsConfig({ silent: true }));
+      else {
+        state.modelsConfigData = resolveModelsFallbackFromSettings();
+        state.modelsConfigDraft = buildModelsDraftFromData(state.modelsConfigData);
+      }
+      if (isLivePrivacyApiAvailable()) tasks.push(fetchA2aComposition(false));
+    }
+
+    if (!tasks.length) return;
+    if (!state.settingsTabLoading) state.settingsTabLoading = {};
+    state.settingsTabLoading[tabKey] = true;
+    await Promise.allSettled(tasks);
+    if (isStale()) return;
+    state.settingsTabLoading[tabKey] = false;
+    if (tabKey === "general") {
+      const gcHost = document.getElementById("settingsShippedGcMount");
+      if (gcHost) renderShippedGcSettingsSection(gcHost);
+      const upHost = document.getElementById("settingsUpstreamWatchMount");
+      if (upHost) renderUpstreamWatchSettingsSection(upHost);
+      const clHost = document.getElementById("settingsCloudAgentsMount");
+      if (clHost) renderCloudAgentsSettingsSection(clHost);
+      const adHost = document.getElementById("settingsAdaptiveOrchestrationMount");
+      if (adHost) mountAdaptiveOrchestrationPanel(adHost);
+    } else if (tabKey === "privacy") {
+      const pHost = document.getElementById("settingsPrivacyPostureMount") || document.getElementById("settingsPrivacyPanel");
+      if (pHost) renderPrivacySettingsSection(pHost);
+    } else if (tabKey === "streams") {
+      const sHost = document.getElementById("settingsStreamsListMount");
+      if (sHost) renderStreamsSettingsSection(sHost);
+      const irHost = document.getElementById("settingsIntakeRoutingMount");
+      if (irHost) renderIntakeRoutingSettingsSection(irHost);
+    } else if (tabKey === "models") {
+      const a2aHost = document.getElementById("settingsA2aCompositionMount");
+      if (a2aHost) renderA2aCompositionSettingsSection(a2aHost);
+      if (state.settingsModelsMode === "advanced") {
+        const advHost = document.getElementById("settingsModelsAdvancedPane");
+        if (advHost) renderModelsAdvancedSection(advHost);
+      }
+    }
+  }
+
   async function openSettingsModal() {
     const rawOpts = arguments.length > 0 ? arguments[0] : undefined;
     const options = rawOpts && typeof rawOpts === "object" ? rawOpts : {};
@@ -34883,96 +35883,31 @@ cns board search "SummaryRecord"</code></pre>
       state.settingsActiveTab = "general";
     }
     const activeTab = state.settingsActiveTab;
-
-    let settingsFetchFailed = false;
-    if (RUNTIME.settings_api) {
-      const needsEnrichedSettings =
-        !state.chatSettings || typeof state.chatSettings.repo_config_sha256 !== "string";
-      if (!options.preserveOpen || needsEnrichedSettings) {
-        try {
-          const res = await fetch(RUNTIME.settings_api, { cache: "no-store" });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          state.chatSettings = await res.json();
-          syncRuntimeFinopsAutoIngest(state.chatSettings);
-          if (state.chatSettings && typeof state.chatSettings.registration_banner_dismissed === "boolean") {
-            if (state.chatSettings.registration_banner_dismissed) {
-              state.registrationBannerDismissed = true;
-              if (RUNTIME) RUNTIME.registration_banner_dismissed = true;
-              renderRegistrationBanner();
-            }
-          }
-        } catch (err) {
-          settingsFetchFailed = true;
-          if (!options.preserveOpen) {
-            showToast(t("settings.server_unreachable"), "warn");
-          }
-        }
+    if (!options.preserveOpen) {
+      state.settingsFetchEpoch = (state.settingsFetchEpoch || 0) + 1;
+      state.settingsLoadedTabs = new Set();
+      if (options.section) {
+        state.settingsOpenAccordions = new Set([String(options.section)]);
+      } else {
+        state.settingsOpenAccordions = new Set();
       }
     }
-    if (isLivePrivacyApiAvailable()) {
-      if (!options.preserveOpen || !state.privacyPosture) {
-        await fetchPrivacyPosture({ silent: Boolean(options.preserveOpen) });
-      }
-    } else {
+    const curEpoch = state.settingsFetchEpoch;
+    // Populate instant offline fallbacks before rendering so modal opens in <30ms with zero awaits.
+    if (!isLivePrivacyApiAvailable() && !state.privacyPosture) {
       state.privacyPosture = resolvePrivacyFallbackFromSnapshot();
     }
-    if (getStreamsSettingsEndpoint()) {
-      if (!options.preserveOpen || !state.streamsSettingsData) {
-        await fetchStreamsSettings({ silent: Boolean(options.preserveOpen) });
-      }
-    } else {
+    if (!getStreamsSettingsEndpoint() && !state.streamsSettingsData) {
       state.streamsSettingsData = resolveStreamsSettingsFallbackFromSnapshot();
     }
-    if (RUNTIME.models_config_api) {
-      if (!options.preserveOpen || !state.modelsConfigData) {
-        await fetchModelsConfig({ silent: Boolean(options.preserveOpen) });
-      }
-    } else {
+    if (!RUNTIME.models_config_api && !state.modelsConfigData) {
       state.modelsConfigData = resolveModelsFallbackFromSettings();
       state.modelsConfigDraft = buildModelsDraftFromData(state.modelsConfigData);
     }
-    if (RUNTIME.intake_routes_api) {
-      if (!options.preserveOpen || !state.intakeRoutesData) {
-        await fetchIntakeRoutes({ silent: Boolean(options.preserveOpen) });
-      }
-    } else {
-      state.intakeRoutesData = null;
-    }
-    if (RUNTIME.gc_shipped_api) {
-      if (!options.preserveOpen || !state.shippedGcData) {
-        await fetchShippedGc({ silent: Boolean(options.preserveOpen) });
-      }
-    } else {
-      state.shippedGcData = null;
-    }
-    if (RUNTIME.upstream_status_api) {
-      if (!options.preserveOpen || !state.upstreamWatchData) {
-        await fetchUpstreamWatchStatus({ silent: Boolean(options.preserveOpen) });
-      }
-    } else {
+    if (!RUNTIME.upstream_status_api && !state.upstreamWatchData) {
       state.upstreamWatchData = resolveUpstreamWatchFallbackFromSnapshot();
     }
-    if (RUNTIME.cloud_status_api) {
-      if (!options.preserveOpen || !state.cloudStatusData) {
-        await fetchCloudStatus({ silent: Boolean(options.preserveOpen) });
-      }
-    } else {
-      state.cloudStatusData = null;
-    }
-    if (isLivePrivacyApiAvailable()) {
-      if (!options.preserveOpen || !state.adaptiveStatusData) {
-        await fetchAdaptiveStatus({ silent: true });
-      }
-    } else {
-      state.adaptiveStatusData = null;
-    }
-    if (isLivePrivacyApiAvailable()) {
-      if (!options.preserveOpen || !state.a2aCompositionData) {
-        await fetchA2aComposition(false);
-      }
-    } else {
-      state.a2aCompositionData = null;
-    }
+    const settingsFetchFailed = false;
 
     state.activeInspectorUid = "__settings__";
     state.activeInspectorForm = null;
@@ -35124,17 +36059,24 @@ cns board search "SummaryRecord"</code></pre>
       : `<div class="settings-note">${esc(settingsFetchFailed ? t("settings.server_unreachable") : t("settings.ai_readonly_note"))}</div>`;
 
     document.getElementById("inspectorBody").innerHTML = `
-      <div class="settings-tabs-bar">
-        <div class="segmented settings-tabs-segmented" role="tablist" aria-label="${esc(t("settings.tabs_aria"))}">
-          <button type="button" role="tab" id="settingsTabBtnGeneral" data-settings-tab="general" aria-selected="${activeTab === "general" ? "true" : "false"}" aria-pressed="${activeTab === "general" ? "true" : "false"}">${esc(t("settings.tab_general"))}</button>
-          <button type="button" role="tab" id="settingsTabBtnPrivacy" data-settings-tab="privacy" aria-selected="${activeTab === "privacy" ? "true" : "false"}" aria-pressed="${activeTab === "privacy" ? "true" : "false"}">${esc(t("settings.tab_privacy"))}</button>
-          <button type="button" role="tab" id="settingsTabBtnStreams" data-settings-tab="streams" aria-selected="${activeTab === "streams" ? "true" : "false"}" aria-pressed="${activeTab === "streams" ? "true" : "false"}">${esc(t("settings.tab_streams"))}</button>
-          <button type="button" role="tab" id="settingsTabBtnModels" data-settings-tab="models" aria-selected="${activeTab === "models" ? "true" : "false"}" aria-pressed="${activeTab === "models" ? "true" : "false"}">${esc(t("settings.tab_models"))}</button>
+      <div class="settings-sticky-header">
+        <div class="settings-search-wrap">
+          <input type="search" id="settingsSearchInput" class="settings-search-input" placeholder="${esc(t("settings.search_placeholder"))}" aria-label="${esc(t("settings.search_aria"))}" autocomplete="off">
+          <div id="settingsSearchResults" class="settings-search-results" role="listbox" hidden></div>
+        </div>
+        <div class="settings-tabs-bar">
+          <div class="segmented settings-tabs-segmented" role="tablist" aria-label="${esc(t("settings.tabs_aria"))}">
+            <button type="button" role="tab" id="settingsTabBtnGeneral" data-settings-tab="general" aria-selected="${activeTab === "general" ? "true" : "false"}" aria-pressed="${activeTab === "general" ? "true" : "false"}">${esc(t("settings.tab_general"))}</button>
+            <button type="button" role="tab" id="settingsTabBtnPrivacy" data-settings-tab="privacy" aria-selected="${activeTab === "privacy" ? "true" : "false"}" aria-pressed="${activeTab === "privacy" ? "true" : "false"}">${esc(t("settings.tab_privacy"))}</button>
+            <button type="button" role="tab" id="settingsTabBtnStreams" data-settings-tab="streams" aria-selected="${activeTab === "streams" ? "true" : "false"}" aria-pressed="${activeTab === "streams" ? "true" : "false"}">${esc(t("settings.tab_streams"))}</button>
+            <button type="button" role="tab" id="settingsTabBtnModels" data-settings-tab="models" aria-selected="${activeTab === "models" ? "true" : "false"}" aria-pressed="${activeTab === "models" ? "true" : "false"}">${esc(t("settings.tab_models"))}</button>
+          </div>
         </div>
       </div>
 
       <div id="settingsGeneralPanel" class="settings-tab-panel" ${activeTab === "general" ? "" : "hidden"}>
-        <div class="panel" style="margin-bottom:14px;border-color:color-mix(in srgb, var(--accent) 45%, var(--border))">
+        <div id="settingsJumpGeneralMount"></div>
+        <div class="panel" data-cns-section="language" style="margin-bottom:14px;border-color:color-mix(in srgb, var(--accent) 45%, var(--border))">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
             <div>
               <strong style="font-size:13.5px">🌐 ${esc(t("settings.language_section"))}</strong>
@@ -35148,31 +36090,31 @@ cns board search "SummaryRecord"</code></pre>
             </label>
           </div>
         </div>
-        <div id="settingsRepoPurposeMount"></div>
-        <div id="settingsPodsWizardMount"></div>
+        <div id="settingsRepoPurposeMount" data-cns-section="repo_purpose"></div>
+        ${_wrapSettingsAccordionHtml("pods_wizard", t("pods_wizard.heading"), t("settings.section_status_collapsed"), `<div id="settingsPodsWizardMount"></div>`, false)}
         ${
           hasBoardTab()
-            ? `<div class="panel" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-color:color-mix(in srgb, var(--accent) 45%, var(--border))">
+            ? _wrapSettingsAccordionHtml("team", t("settings.team_title"), t("settings.section_status_collapsed"), `<div class="panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-color:color-mix(in srgb, var(--accent) 45%, var(--border))">
                 <div>
                   <strong style="font-size:13.5px">👥 ${esc(t("settings.team_title"))}</strong>
                   <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">${esc(t("settings.team_desc"))} · <button type="button" id="settingsOpenPolicySetupBtn" class="btn btn-sm btn-quiet" style="padding:2px 6px;font-size:11.5px">${esc(t("settings.team_open_policy"))}</button></div>
                 </div>
                 <button type="button" id="settingsOpenGovBtn" class="btn btn-primary btn-sm">${esc(t("settings.team_open"))}</button>
-              </div>`
-            : ""
+              </div>`, false)
+            : `<div data-cns-section="team" hidden></div>`
         }
         ${
           isDesktopAlertsSupported()
-            ? `<div class="panel" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+            ? _wrapSettingsAccordionHtml("alerts", t("settings.alerts_title"), isDesktopAlertsActive() ? t("settings.alerts_on") : t("settings.section_status_collapsed"), `<div class="panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
                 <div>
                   <strong style="font-size:13.5px">🔔 ${esc(t("settings.alerts_title"))}</strong>
                   <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">${esc(t("settings.alerts_desc"))}</div>
                 </div>
                 <button type="button" id="settingsAlertsToggleBtn" class="btn btn-sm ${isDesktopAlertsActive() ? "btn-alerts-on" : ""}">${esc(isDesktopAlertsActive() ? t("settings.alerts_on") : t("settings.alerts_enable"))}</button>
-              </div>`
-            : ""
+              </div>`, false)
+            : `<div data-cns-section="alerts" hidden></div>`
         }
-        <div class="panel" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        ${_wrapSettingsAccordionHtml("chat_fab", t("settings.fab_title"), !isChatFabHidden() ? t("settings.section_status_ready") : t("settings.section_status_collapsed"), `<div class="panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
           <div>
             <strong style="font-size:13.5px">💬 ${esc(t("settings.fab_title"))}</strong>
             <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">${esc(t("settings.fab_desc"))}</div>
@@ -35181,8 +36123,8 @@ cns board search "SummaryRecord"</code></pre>
             <input type="checkbox" id="settingsShowChatFabChk" ${!isChatFabHidden() ? "checked" : ""}>
             <span>${esc(t("settings.fab_show"))}</span>
           </label>
-        </div>
-        <div class="panel" style="margin-bottom:14px;display:flex;flex-direction:column;gap:10px">
+        </div>`, false)}
+        ${_wrapSettingsAccordionHtml("updates", t("settings.updates_title"), t("settings.section_status_collapsed"), `<div class="panel" style="display:flex;flex-direction:column;gap:10px">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
             <div>
               <strong style="font-size:13.5px">🔄 ${esc(t("settings.updates_title"))}</strong>
@@ -35207,8 +36149,8 @@ cns board search "SummaryRecord"</code></pre>
                 : ""
             }</span>
           </div>
-        </div>
-        <div id="registrationUpdatesSettingsCard" class="panel" style="margin-bottom:14px;display:flex;flex-direction:column;gap:10px">
+        </div>`, false)}
+        ${_wrapSettingsAccordionHtml("registration", t("registration.settings_title"), t("settings.section_status_collapsed"), `<div id="registrationUpdatesSettingsCard" class="panel" style="display:flex;flex-direction:column;gap:10px">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
             <div>
               <strong style="font-size:13.5px">📬 ${esc(t("registration.settings_title"))}</strong>
@@ -35226,33 +36168,56 @@ cns board search "SummaryRecord"</code></pre>
             </label>
             <span id="settingsRegistrationStatus" style="font-size:12px;color:var(--text-secondary)"></span>
           </div>
-        </div>
-        <div id="settingsWhatsNewCard" class="panel" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        </div>`, false)}
+        ${_wrapSettingsAccordionHtml("whats_new", t("whats_new.settings_title"), t("settings.section_status_collapsed"), `<div id="settingsWhatsNewCard" class="panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
           <div>
             <strong style="font-size:13.5px">✨ ${esc(t("whats_new.settings_title"))}</strong>
             <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">${esc(t("whats_new.settings_desc", { version: String((SNAP && SNAP.whats_new && SNAP.whats_new.version) || INITIAL_EOS_VERSION || "0.0.0-unknown") }))}</div>
           </div>
           <button type="button" id="settingsShowWhatsNewBtn" class="btn btn-sm">${esc(t("whats_new.show_btn"))}</button>
-        </div>
-        <div id="settingsPreflightMount"></div>
-        <div id="settingsAdaptiveOrchestrationMount"></div>
-        <div id="settingsRuntimeScaleMount"></div>
-        <div id="settingsFinopsAutoIngestMount"></div>
-        <div id="settingsShippedGcMount"></div>
-        <div id="settingsUpstreamWatchMount"></div>
-        <div id="settingsCloudAgentsMount"></div>
+        </div>`, false)}
+        ${_wrapSettingsAccordionHtml("preflight", t("settings.preflight_title"), t("settings.section_status_collapsed"), `<div id="settingsPreflightMount"></div>`, false)}
+        ${_wrapSettingsAccordionHtml("adaptive_orchestration", t("settings.adaptive_title"), t("settings.section_status_collapsed"), `<div id="settingsAdaptiveOrchestrationMount"></div>`, false)}
+        ${_wrapSettingsAccordionHtml("runtime_scale", t("hsc.scale.title"), t("settings.section_status_collapsed"), `<div id="settingsRuntimeScaleMount"></div>`, false)}
+        ${_wrapSettingsAccordionHtml("finops_auto_ingest", t("settings.finops_auto_ingest_title"), t("settings.section_status_collapsed"), `<div id="settingsFinopsAutoIngestMount"></div>`, false)}
+        ${_wrapSettingsAccordionHtml("shipped_gc", t("settings.gc_shipped_title"), state.shippedGcData && Array.isArray(state.shippedGcData.candidates) ? t("settings.section_status_count", { count: state.shippedGcData.candidates.length }) : t("settings.section_status_collapsed"), `<div id="settingsShippedGcMount"></div>`, false)}
+        ${_wrapSettingsAccordionHtml("upstream_watch", t("settings.upstream_title"), t("settings.section_status_collapsed"), `<div id="settingsUpstreamWatchMount"></div>`, false)}
+        ${_wrapSettingsAccordionHtml("cloud_agents", t("settings.cloud_title"), t("settings.section_status_collapsed"), `<div id="settingsCloudAgentsMount"></div>`, false)}
       </div>
 
-      <div id="settingsPrivacyPanel" class="settings-privacy-panel settings-tab-panel" ${activeTab === "privacy" ? "" : "hidden"}></div>
+      <div id="settingsPrivacyPanel" class="settings-privacy-panel settings-tab-panel" ${activeTab === "privacy" ? "" : "hidden"}>
+        <div id="settingsJumpPrivacyMount"></div>
+        <div id="settingsPrivacyPostureMount" data-cns-section="privacy_posture"></div>
+        <div id="settingsPrivacyExceptionsAnchor" data-cns-section="privacy_exceptions" hidden></div>
+      </div>
       <div id="settingsStreamsPanel" class="settings-streams-panel settings-tab-panel" ${activeTab === "streams" ? "" : "hidden"}>
-        <div id="settingsStreamsListMount"></div>
-        <div id="settingsIntakeRoutingMount"></div>
+        <div id="settingsJumpStreamsMount"></div>
+        <div id="settingsStreamsListMount" data-cns-section="streams_list"></div>
+        ${_wrapSettingsAccordionHtml("intake_routing", t("settings.intake_routing_title"), t("settings.section_status_collapsed"), `<div id="settingsIntakeRoutingMount"></div>`, false)}
       </div>
       <div id="settingsModelsPanel" class="settings-models-panel settings-tab-panel" ${activeTab === "models" ? "" : "hidden"}>
-        ${aiSectionHtml}
-        <div id="settingsA2aCompositionMount"></div>
+        <div id="settingsJumpModelsMount"></div>
+        <div data-cns-section="models_simple">${aiSectionHtml}</div>
+        ${_wrapSettingsAccordionHtml("models_advanced", t("settings.models_mode_advanced"), t("settings.section_status_collapsed"), `<div id="settingsModelsAdvancedAnchor"></div>`, false)}
+        ${_wrapSettingsAccordionHtml("a2a_composition", t("a2a_composition.heading"), t("settings.section_status_collapsed"), `<div id="settingsA2aCompositionMount"></div>`, false)}
       </div>
     `;
+
+    const bodyRoot = document.getElementById("inspectorBody");
+    if (bodyRoot) _bindSettingsSearchDom(bodyRoot);
+    const jumpMounts = [
+      ["general", "settingsJumpGeneralMount"],
+      ["privacy", "settingsJumpPrivacyMount"],
+      ["streams", "settingsJumpStreamsMount"],
+      ["models", "settingsJumpModelsMount"],
+    ];
+    jumpMounts.forEach(([sub, mountId]) => {
+      const mEl = document.getElementById(mountId);
+      if (mEl) {
+        while (mEl.firstChild) mEl.removeChild(mEl.firstChild);
+        mEl.appendChild(_buildSettingsJumpRowDom(sub));
+      }
+    });
 
     const tabMap = [
       ["general", "settingsTabBtnGeneral", "settingsGeneralPanel"],
@@ -35272,6 +36237,8 @@ cns board search "SummaryRecord"</code></pre>
         }
         if (pnl) pnl.hidden = !isAct;
       });
+      // Lazy-fetch ONLY the active Settings sub-tab in parallel with AbortController + stale-epoch guard.
+      void _fetchSettingsTabLazy(nextTab, curEpoch);
     };
     tabMap.forEach(([key, btnId]) => {
       const btn = document.getElementById(btnId);
@@ -35280,6 +36247,14 @@ cns board search "SummaryRecord"</code></pre>
       }
     });
     switchSettingsTab(activeTab);
+
+    // Open modal IMMEDIATELY (<30ms) before any network response arrives.
+    if (!inspectorDialog.open) {
+      inspectorDialog.showModal();
+    }
+    if (!options.preserveOpen) {
+      inspectorBody.scrollTop = 0;
+    }
 
     const langSel = document.getElementById("settingsLanguageSelect");
     const repoPurposeHost = document.getElementById("settingsRepoPurposeMount");
@@ -35322,7 +36297,7 @@ cns board search "SummaryRecord"</code></pre>
     if (a2aCompositionHost) {
       renderA2aCompositionSettingsSection(a2aCompositionHost);
     }
-    const privacyPanelHost = document.getElementById("settingsPrivacyPanel");
+    const privacyPanelHost = document.getElementById("settingsPrivacyPostureMount") || document.getElementById("settingsPrivacyPanel");
     if (privacyPanelHost) {
       renderPrivacySettingsSection(privacyPanelHost);
     }
@@ -35334,7 +36309,17 @@ cns board search "SummaryRecord"</code></pre>
     if (intakeRoutingHost) {
       renderIntakeRoutingSettingsSection(intakeRoutingHost);
     }
-    const modelsAdvHost = document.getElementById("settingsModelsAdvancedPane");
+    const modelsAdvHost = document.getElementById("settingsModelsAdvancedPane") || document.getElementById("settingsModelsAdvancedAnchor");
+    const modelsAdvDetails = document.querySelector('[data-cns-section="models_advanced"]');
+    if (modelsAdvDetails && modelsAdvHost) {
+      modelsAdvDetails.addEventListener("toggle", () => {
+        if (modelsAdvDetails.open) {
+          state.settingsOpenAccordions.add("models_advanced");
+          const anchorEl = document.getElementById("settingsModelsAdvancedAnchor");
+          if (anchorEl) renderModelsAdvancedSection(anchorEl);
+        }
+      });
+    }
     const modelsSimpleHost = document.getElementById("settingsModelsSimplePane");
     const modelsSimpleBtn = document.getElementById("settingsModelsModeSimpleBtn");
     const modelsAdvBtn = document.getElementById("settingsModelsModeAdvancedBtn");
@@ -35931,26 +36916,43 @@ cns board search "SummaryRecord"</code></pre>
           if (m.role === "user") {
             return `<div class="chat-bubble user">${esc(m.text)}</div>`;
           }
+          const parsedNav = splitNavTokensWithHoldback(m.text || "", Boolean(m.streaming || (state.chatSending && idx === msgsToRender.length - 1)));
           const propsHtml = (m.proposals || [])
             .map((p, pidx) => {
               const key = `${idx}-${pidx}`;
               state.pendingProposals.set(key, p);
               const applied = p._applied;
               const dismissed = p._dismissed;
-              return `<div class="proposal-card">
-                <div class="proposal-card-title">${esc(p.label || p.action)}</div>
+              const isConfigProp = Boolean(p.action_id && (p.tier === "safe_ui_pref" || p.tier === "confirm_repo_config" || p.action_id.startsWith("ui.") || p.action_id.startsWith("config.")));
+              const isSafeUi = Boolean(p.tier === "safe_ui_pref" || (p.action_id && p.action_id.startsWith("ui.")));
+              const canApply = isConfigProp ? (isSafeUi || (RUNTIME.writable && RUNTIME.chat_apply_setting_api)) : RUNTIME.writable;
+              const diffHtml = isConfigProp && (p.before_value !== undefined || p.after_value !== undefined)
+                ? `<div class="chat-config-diff">
+                    <div class="chat-config-cell chat-config-before">
+                      <div class="chat-config-label">${esc(t("chat.config_before"))}</div>
+                      <div>${esc(String(p.before_value !== undefined ? p.before_value : "—"))}</div>
+                    </div>
+                    <div class="chat-config-cell chat-config-after">
+                      <div class="chat-config-label">${esc(t("chat.config_after"))}</div>
+                      <div>${esc(String(p.after_value !== undefined ? p.after_value : (p.value !== undefined ? p.value : "—")))}</div>
+                    </div>
+                  </div>`
+                : "";
+              return `<div class="proposal-card" data-proposal-tier="${esc(p.tier || "action")}">
+                <div class="proposal-card-title">${esc(p.label || p.action || (isConfigProp ? t("chat.config_proposal_title") : ""))}</div>
                 <div style="font-size:12px;color:var(--text-secondary)">${inlineMd(p.summary || "")}</div>
+                ${diffHtml}
                 ${p.cli_preview && !RUNTIME.writable ? `<pre style="margin:6px 0 0;padding:6px 8px;font-size:11px"><code>${esc(p.cli_preview)}</code></pre>` : ""}
                 <div class="proposal-actions">
                   ${
                     applied
-                      ? `<span class="pill pill-ready">${esc(t("chat.applied"))}</span>`
+                      ? `<span class="pill pill-ready">${esc(isConfigProp ? t("chat.config_applied_badge") : t("chat.applied"))}</span>`
                       : dismissed
                       ? `<span class="pill">${esc(t("chat.dismissed"))}</span>`
-                      : RUNTIME.writable
-                      ? `<button type="button" class="btn btn-primary btn-sm" data-approve-proposal="${key}">${esc(t("chat.approve_apply"))}</button>
+                      : canApply
+                      ? `<button type="button" class="btn btn-primary btn-sm" data-approve-proposal="${key}">${esc(isConfigProp ? t("chat.config_apply_btn") : t("chat.approve_apply"))}</button>
                          <button type="button" class="btn btn-sm" data-dismiss-proposal="${key}">${esc(t("chat.dismiss"))}</button>`
-                      : `<span class="pill">${esc(t("chat.ro_apply_hint"))}</span>`
+                      : `<span class="pill">${esc(isConfigProp ? t("chat.config_readonly_hint") : t("chat.ro_apply_hint"))}</span>`
                   }
                 </div>
               </div>`;
@@ -35962,8 +36964,9 @@ cns board search "SummaryRecord"</code></pre>
           const welcomeSettingsBtn = idx === 0 && isWelcomeLocal
             ? `<div style="margin-top:8px"><button type="button" class="btn btn-sm" id="chatConfigureModelBtn">${esc(t("chat.configure_model_btn"))}</button></div>`
             : "";
-          return `<div class="chat-bubble assistant">
-            <div class="md-body">${renderMarkdown(m.text)}</div>
+          return `<div class="chat-bubble assistant" data-chat-msg-idx="${idx}">
+            <div class="md-body">${renderMarkdown(parsedNav.cleanText)}</div>
+            <div class="chat-nav-pills-mount" data-nav-mount-idx="${idx}"></div>
             ${welcomeSettingsBtn}
             ${fallbackNote}
             ${propsHtml}
@@ -35985,6 +36988,32 @@ cns board search "SummaryRecord"</code></pre>
             .map((q) => `<div class="chat-bubble user is-queued">${esc(q.text)}</div>`)
             .join("")
         : "");
+    // Mount 1-click [[CNS_NAV:...]] Action Pills via pure DOM (zero innerHTML).
+    msgsToRender.forEach((m, idx) => {
+      if (!m || m.role !== "assistant") return;
+      const mount = box.querySelector(`[data-nav-mount-idx="${idx}"]`);
+      if (!mount) return;
+      const parsedNav = splitNavTokensWithHoldback(m.text || "", false);
+      const navList = parsedNav.navTokens.slice();
+      if (Array.isArray(m.nav_targets)) {
+        m.nav_targets.forEach((nt) => {
+          if (nt) navList.push(_parseNavTargetInput(nt));
+        });
+      }
+      if (!navList.length) return;
+      const bar = _makeSafeEl("div", "chat-nav-pills");
+      navList.forEach((tok) => {
+        const targetLabel = [tok.tab, tok.subtab, tok.section].filter(Boolean).join(" › ");
+        const pill = _makeSafeEl("button", "chat-nav-pill", t("chat.nav_pill_open", { target: targetLabel || tok.tab }));
+        pill.type = "button";
+        pill.dataset.cnsNavTarget = `${tok.tab}:${tok.subtab}:${tok.section}:${tok.query || ""}`;
+        pill.addEventListener("click", () => {
+          navigateCnsTarget(tok);
+        });
+        bar.appendChild(pill);
+      });
+      mount.appendChild(bar);
+    });
     box.scrollTop = box.scrollHeight;
   }
 
@@ -36065,6 +37094,7 @@ cns board search "SummaryRecord"</code></pre>
     }
 
     try {
+      const activeView = getActiveChatViewContext();
       const res = await fetch(RUNTIME.chat_api, {
         method: "POST",
         headers: {
@@ -36074,18 +37104,29 @@ cns board search "SummaryRecord"</code></pre>
         body: JSON.stringify({
           message: clean,
           history: state.chatMessages.slice(-8).map((m) => ({ role: m.role, text: m.text })),
+          active_tab: activeView.active_tab,
+          active_subtab: activeView.active_subtab,
+          active_section: activeView.active_section,
         }),
       });
       const data = await res.json();
       if (!res.ok) {
         state.chatMessages.push({ role: "assistant", text: `${t("chat.error_prefix")} ${data.message || data.error || res.status}`, proposals: [] });
       } else {
+        const replyText = data.reply || t("status.done");
+        const navTargets = Array.isArray(data.nav_targets) ? data.nav_targets : [];
         state.chatMessages.push({
           role: "assistant",
-          text: data.reply || t("status.done"),
+          text: replyText,
           proposals: Array.isArray(data.proposals) ? data.proposals : [],
+          nav_targets: navTargets,
           fallback_reason: data.fallback_reason || "",
         });
+        if (isExplicitNavIntent(clean)) {
+          const parsedNav = splitNavTokensWithHoldback(replyText, false);
+          const autoTarget = parsedNav.navTokens[0] || (navTargets[0] ? _parseNavTargetInput(navTargets[0]) : null);
+          if (autoTarget) navigateCnsTarget(autoTarget);
+        }
         if (data.token_meter) state.chatTokenMeter = data.token_meter;
         if (Array.isArray(data.phases)) state.chatPhases = data.phases;
         if (data.rolled_over && data.active_phase) {
@@ -36167,6 +37208,10 @@ cns board search "SummaryRecord"</code></pre>
     if (approveBtn) {
       const prop = state.pendingProposals.get(approveBtn.dataset.approveProposal);
       if (prop) {
+        if (prop.action_id && (prop.tier === "safe_ui_pref" || prop.tier === "confirm_repo_config" || prop.action_id.startsWith("ui.") || prop.action_id.startsWith("config."))) {
+          await applyChatSettingProposal(prop);
+          return;
+        }
         const res = await executeControlAction(prop.action, prop.payload);
         if (res) {
           prop._applied = true;
@@ -36460,9 +37505,8 @@ cns board search "SummaryRecord"</code></pre>
       requestAnimationFrame(() => {
         const panel = document.getElementById("boardChainsFollowonsPanel");
         if (panel) {
-          panel.scrollIntoView({ behavior: "smooth", block: "center" });
-          panel.classList.add("inbox-focus-pulse");
-          setTimeout(() => panel.classList.remove("inbox-focus-pulse"), 1400);
+          panel.scrollIntoView({ behavior: "smooth", block: "start" });
+          applyPersistentFocusHighlight(panel, t("attention.focus_banner", { count: 1 }));
         }
       });
       return;
@@ -37338,6 +38382,36 @@ cns board search "SummaryRecord"</code></pre>
     if (recallToggleBtn) recallToggleBtn.addEventListener("click", () => toggleRecallDrawer());
     const recallCloseBtn = document.getElementById("recallCloseBtn");
     if (recallCloseBtn) recallCloseBtn.addEventListener("click", () => toggleRecallDrawer(false));
+    const attCloseBtn = document.getElementById("attentionCloseBtn");
+    if (attCloseBtn) {
+      attCloseBtn.addEventListener("click", () => {
+        state.attentionDrawerOpen = false;
+        renderAttentionDrawerDom();
+      });
+    }
+    const attRefreshBtn = document.getElementById("attentionRefreshBtn");
+    if (attRefreshBtn) {
+      attRefreshBtn.addEventListener("click", () => {
+        void refreshAttentionDrawer();
+      });
+    }
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && state.attentionDrawerOpen) {
+        state.attentionDrawerOpen = false;
+        renderAttentionDrawerDom();
+      }
+    });
+    if (_HAS_WINDOW) {
+      window.__CNS_NAV_API__ = {
+        SETTINGS_NAV_SECTIONS,
+        navigateCnsTarget,
+        splitNavTokensWithHoldback,
+        openAttentionDrawer,
+        refreshAttentionDrawer,
+        getActiveChatViewContext,
+        clearPersistentFocusHighlight,
+      };
+    }
     const recallForm = document.getElementById("recallForm");
     if (recallForm) {
       recallForm.addEventListener("submit", (ev) => {
@@ -40199,35 +41273,93 @@ cns board search "SummaryRecord"</code></pre>
 
   function buildFactoryRoomChannels(msgs, pres) {
     const channelMap = new Map();
-    const validIds = new Set(["all"]);
-    (Array.isArray(SNAP && SNAP.epics) ? SNAP.epics : []).forEach((ep) => {
+    const validIds = new Set(["all", "__active__"]);
+    const epicList = Array.isArray(SNAP && SNAP.epics) ? SNAP.epics : [];
+    const itemsList = Array.isArray(SNAP && SNAP.items) ? SNAP.items : [];
+    const activeSet = getActiveEpicIdSet(itemsList.filter((i) => i && i.item_kind === "card"), epicList);
+    const liveSwarmSet = typeof collectLiveSwarmContext === "function"
+      ? collectLiveSwarmContext(SNAP, state.worktreesData).liveSwarmEpics
+      : new Set();
+    const epicRecencyMap = new Map();
+    epicList.forEach((ep) => {
       if (ep && ep.id) {
         const eid = String(ep.id);
         validIds.add(eid);
-        channelMap.set(eid, { id: eid, msgCount: 0, activeAgents: 0 });
+        const ms = Math.max(
+          parseRecencyEpochMs(ep.updated_at),
+          parseRecencyEpochMs(ep.last_checkpoint)
+        );
+        epicRecencyMap.set(eid, ms);
+        channelMap.set(eid, {
+          id: eid,
+          msgCount: 0,
+          activeAgents: 0,
+          isActive: activeSet.has(eid) || liveSwarmSet.has(eid),
+          isLiveSwarm: liveSwarmSet.has(eid),
+          updatedMs: ms,
+          epicNum: epicNumOf(ep) || 0,
+        });
       }
     });
     (Array.isArray(msgs) ? msgs : []).forEach((m) => {
       const eid = String((m && (m.epic || m.to_epic)) || "").trim();
       if (!eid) return;
       validIds.add(eid);
-      if (!channelMap.has(eid)) channelMap.set(eid, { id: eid, msgCount: 0, activeAgents: 0 });
-      channelMap.get(eid).msgCount += 1;
+      const ms = parseRecencyEpochMs(m && (m.ts || m.created_at));
+      if (!channelMap.has(eid)) {
+        channelMap.set(eid, {
+          id: eid,
+          msgCount: 0,
+          activeAgents: 0,
+          isActive: activeSet.has(eid) || liveSwarmSet.has(eid),
+          isLiveSwarm: liveSwarmSet.has(eid),
+          updatedMs: ms,
+          epicNum: epicNumOf({ id: eid }) || 0,
+        });
+      }
+      const entry = channelMap.get(eid);
+      entry.msgCount += 1;
+      if (ms > entry.updatedMs) entry.updatedMs = ms;
     });
     (Array.isArray(pres) ? pres : []).forEach((p) => {
       const eid = String((p && p.epic) || "").trim();
       if (!eid) return;
       validIds.add(eid);
-      if (!channelMap.has(eid)) channelMap.set(eid, { id: eid, msgCount: 0, activeAgents: 0 });
-      channelMap.get(eid).activeAgents += 1;
+      if (!channelMap.has(eid)) {
+        channelMap.set(eid, {
+          id: eid,
+          msgCount: 0,
+          activeAgents: 0,
+          isActive: liveSwarmSet.has(eid),
+          isLiveSwarm: liveSwarmSet.has(eid),
+          updatedMs: epicRecencyMap.get(eid) || 0,
+          epicNum: epicNumOf({ id: eid }) || 0,
+        });
+      }
+      const entry = channelMap.get(eid);
+      entry.activeAgents += 1;
+      if (liveSwarmSet.has(eid)) {
+        entry.isLiveSwarm = true;
+        entry.isActive = true;
+      }
     });
     const channels = Array.from(channelMap.values()).sort((a, b) => {
+      if (a.isLiveSwarm !== b.isLiveSwarm) return b.isLiveSwarm ? 1 : -1;
       if (b.activeAgents !== a.activeAgents) return b.activeAgents - a.activeAgents;
+      if (a.isActive !== b.isActive) return b.isActive ? 1 : -1;
+      if (b.updatedMs !== a.updatedMs) return b.updatedMs - a.updatedMs;
       if (b.msgCount !== a.msgCount) return b.msgCount - a.msgCount;
-      return naturalCmp(a.id, b.id);
+      if (b.epicNum !== a.epicNum) return b.epicNum - a.epicNum;
+      return naturalCmp(b.id, a.id);
     });
+    const activeEpicIds = new Set(channels.filter((c) => c.isActive || c.isLiveSwarm).map((c) => c.id));
+    const activeMsgsCount = (Array.isArray(msgs) ? msgs : []).filter((m) =>
+      activeEpicIds.has(String((m && (m.epic || m.to_epic)) || "").trim())
+    ).length;
     return {
       validIds,
+      activeEpicIds,
+      activeMsgsCount,
       totalMsgs: Array.isArray(msgs) ? msgs.length : 0,
       totalActiveAgents: Array.isArray(pres) ? pres.length : 0,
       channels,
@@ -40237,6 +41369,9 @@ cns board search "SummaryRecord"</code></pre>
   function renderFactoryRoomChannelsDom(hostEl, channelState, activeChannel) {
     if (!hostEl || !_HAS_DOCUMENT) return;
     while (hostEl.firstChild) hostEl.removeChild(hostEl.firstChild);
+    if (hostEl.classList && typeof hostEl.classList.add === "function") {
+      hostEl.classList.add("room-channels-compact");
+    }
 
     const makeChip = (id, label, msgCount, activeCount) => {
       const btn = _makeSafeEl("button", "room-channel-chip");
@@ -40257,9 +41392,60 @@ cns board search "SummaryRecord"</code></pre>
     };
 
     hostEl.appendChild(makeChip("all", t("board.room_channel_all"), channelState.totalMsgs, channelState.totalActiveAgents));
-    channelState.channels.forEach((ch) => {
+    hostEl.appendChild(makeChip("__active__", t("board.active_epics_btn"), channelState.activeMsgsCount || 0, 0));
+
+    // Compact row: show pills ONLY for genuinely live/active epics (max 5) plus the currently selected epic.
+    const MAX_VISIBLE_PILLS = 5;
+    const allChannels = Array.isArray(channelState.channels) ? channelState.channels : [];
+    const visiblePills = [];
+    const visibleIds = new Set(["all", "__active__"]);
+    allChannels.forEach((ch) => {
+      if (visiblePills.length >= MAX_VISIBLE_PILLS) return;
+      if (ch.isLiveSwarm || ch.isActive || ch.activeAgents > 0) {
+        visiblePills.push(ch);
+        visibleIds.add(ch.id);
+      }
+    });
+    if (activeChannel && !visibleIds.has(activeChannel)) {
+      const selCh = allChannels.find((c) => c.id === activeChannel);
+      if (selCh) {
+        visiblePills.push(selCh);
+        visibleIds.add(selCh.id);
+      }
+    }
+    visiblePills.forEach((ch) => {
       hostEl.appendChild(makeChip(ch.id, `#${ch.id}`, ch.msgCount, ch.activeAgents));
     });
+
+    const otherChannels = allChannels
+      .filter((ch) => !visibleIds.has(ch.id))
+      .slice()
+      .sort((a, b) => {
+        if ((b.updatedMs || 0) !== (a.updatedMs || 0)) return (b.updatedMs || 0) - (a.updatedMs || 0);
+        if ((b.epicNum || 0) !== (a.epicNum || 0)) return (b.epicNum || 0) - (a.epicNum || 0);
+        return naturalCmp(b.id, a.id);
+      });
+    if (otherChannels.length > 0) {
+      const sel = _makeSafeEl("select", "room-channel-select");
+      sel.id = "boardOtherEpicsSelect";
+      sel.setAttribute("aria-label", t("board.other_epics_opt", { count: otherChannels.length }));
+      const placeholder = _makeSafeEl("option", "", t("board.other_epics_opt", { count: otherChannels.length }));
+      placeholder.value = "";
+      sel.appendChild(placeholder);
+      otherChannels.forEach((ch) => {
+        const opt = _makeSafeEl("option", "", `#${ch.id} (${ch.msgCount})`);
+        opt.value = ch.id;
+        sel.appendChild(opt);
+      });
+      sel.addEventListener("change", () => {
+        const picked = String(sel.value || "").trim();
+        if (!picked) return;
+        state.roomChannel = picked;
+        state.boardReplyEpic = "";
+        renderBoard();
+      });
+      hostEl.appendChild(sel);
+    }
   }
 
   function renderRoomMessageBodyDom(hostEl, messageText, epicHint) {
@@ -40583,7 +41769,7 @@ cns board search "SummaryRecord"</code></pre>
     }
   }
 
-  function renderOrchestrationModuleBody(orchOpt) {
+  function renderOrchestrationModuleBody(orchOpt, modSelectorHtml) {
     const orch = orchOpt && typeof orchOpt === "object"
       ? orchOpt
       : (SNAP && SNAP.orchestration && typeof SNAP.orchestration === "object" ? SNAP.orchestration : {});
@@ -40601,6 +41787,7 @@ cns board search "SummaryRecord"</code></pre>
             <h2 class="ap-card-title">${escHtml(t("orchestration.panel_title"))}</h2>
             <div style="font-size:12px;color:var(--text-secondary)">${escHtml(t("orchestration.subtitle"))}</div>
           </div>
+          ${modSelectorHtml ? modSelectorHtml : ""}
         </div>
       </div>
     `;
@@ -40608,12 +41795,87 @@ cns board search "SummaryRecord"</code></pre>
       return `${headerHtml}<div class="panel"><div class="empty-state">${escHtml(t("orchestration.empty"))}</div></div>`;
     }
 
+    const TERMINAL_RUN_STATES = new Set(["done", "complete", "completed", "shipped", "archived", "dropped", "moved", "closed", "cancelled", "canceled"]);
+    const isRunCompleted = (row) => {
+      const st = String((row && (row.loop_status || row.status)) || "").trim().toLowerCase();
+      return TERMINAL_RUN_STATES.has(st);
+    };
+    const activePanels = panels.filter((pn) => !isRunCompleted(pn));
+    const completedPanels = panels.filter((pn) => isRunCompleted(pn));
+    const activeLoops = loopCards.filter((lc) => !isRunCompleted(lc));
+    const completedLoops = loopCards.filter((lc) => isRunCompleted(lc));
+
+    const renderPanelRow = (pn) => {
+      const metaTxt = t("orchestration.panel_meta", {
+        type: String(pn.panel_type || "genius_team"),
+        format: String(pn.panel_format || "open_dialectic"),
+        role: String(pn.human_role || "observer"),
+        mode: String(pn.turn_mode || "interactive"),
+      });
+      return `<div class="ap-list-row">
+        <div class="ap-list-row-head">
+          <strong>${escHtml(String(pn.uid || pn.id || "panel"))}: ${escHtml(String(pn.title || ""))}</strong>
+          <span class="pill ${pillClass(pn.status)}">${escHtml(statusLabel(pn.status))}</span>
+        </div>
+        <div style="font-size:12px;color:var(--text-secondary)">${escHtml(metaTxt)}</div>
+        ${pn.notes_excerpt ? `<div style="font-size:12px;color:var(--text-primary)">${escHtml(String(pn.notes_excerpt))}</div>` : ""}
+      </div>`;
+    };
+    const renderLoopRow = (lc) => {
+      const progTxt = t("orchestration.loop_progress", {
+        iter: formatLocalizedNumber(Number(lc.iteration || 0)),
+        max: formatLocalizedNumber(Number(lc.max_iterations || 0)),
+        stall: String(lc.on_stall || "—"),
+      });
+      return `<div class="ap-list-row">
+        <div class="ap-list-row-head">
+          <strong>${escHtml(String(lc.uid || lc.id || "loop"))}: ${escHtml(String(lc.title || ""))}</strong>
+          <span class="pill pill-mono">${escHtml(String(lc.loop_status || lc.status || "todo"))}</span>
+        </div>
+        <div style="font-size:12px;color:var(--text-secondary)">${escHtml(progTxt)}</div>
+        ${lc.exit_condition ? `<div class="pill-mono ltr-iso" dir="ltr" style="font-size:11px;color:var(--text-muted)">${escHtml(String(lc.exit_condition))}</div>` : ""}
+      </div>`;
+    };
+
+    const activeRunsCount = activePanels.length + activeLoops.length;
+    const completedRunsCount = completedPanels.length + completedLoops.length;
+    const runsCard = (panels.length || workflows.length || loopCards.length)
+      ? `<div class="ap-card" style="margin-block-end:14px">
+          <div class="ap-card-head">
+            <h3 class="ap-card-title">${escHtml(t("orchestration.active_runs_title"))}</h3>
+            <span style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
+              ${panels.length ? `<span class="pill">${escHtml(t("orchestration.panels_title"))}: ${escHtml(formatLocalizedNumber(panels.length))}</span>` : ""}
+              ${loopCards.length ? `<span class="pill">${escHtml(t("orchestration.loops_title"))}: ${escHtml(formatLocalizedNumber(loopCards.length))}</span>` : ""}
+              <span class="pill ${activeRunsCount ? "pill-claimed" : ""}">${escHtml(formatLocalizedNumber(activeRunsCount))}</span>
+            </span>
+          </div>
+          ${workflows.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-block-end:8px"><span style="font-size:12px;font-weight:600">${escHtml(t("orchestration.workflows_title"))}:</span> ${workflows.map((wf) => `<span class="pill pill-mono">${escHtml(String(wf.name || wf.title || "workflow"))}</span>`).join("")}</div>` : ""}
+          ${
+            activeRunsCount
+              ? `<div class="ap-list">${activePanels.map(renderPanelRow).join("")}${activeLoops.map(renderLoopRow).join("")}</div>`
+              : `<div style="font-size:12px;color:var(--text-secondary)">${escHtml(t("orchestration.no_active_runs"))}</div>`
+          }
+          ${
+            completedRunsCount
+              ? `<details class="orch-history-details"${state.orchShowHistory ? " open" : ""}>
+                  <summary>${escHtml(t("orchestration.completed_history_toggle", { count: completedRunsCount }))}</summary>
+                  <div class="ap-list" style="margin-top:8px">${completedPanels.map(renderPanelRow).join("")}${completedLoops.map(renderLoopRow).join("")}</div>
+                </details>`
+              : ""
+          }
+        </div>`
+      : "";
+
     const personasCard = personas.length
       ? `<div class="ap-card">
           <div class="ap-card-head">
             <h3 class="ap-card-title">${escHtml(t("orchestration.personas_title"))}</h3>
-            <span class="pill">${escHtml(formatLocalizedNumber(personas.length))}</span>
+            <span style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
+              <span class="pill">${escHtml(t("orchestration.templates_badge"))}</span>
+              <span class="pill">${escHtml(formatLocalizedNumber(personas.length))}</span>
+            </span>
           </div>
+          <div class="orch-templates-hint">${escHtml(t("orchestration.templates_hint"))}</div>
           <div class="ap-list">
             ${personas.map((p) => {
               const ro = p.can_edit_code === false;
@@ -40637,8 +41899,12 @@ cns board search "SummaryRecord"</code></pre>
       ? `<div class="ap-card">
           <div class="ap-card-head">
             <h3 class="ap-card-title">${escHtml(t("orchestration.teams_title"))}</h3>
-            <span class="pill">${escHtml(formatLocalizedNumber(teams.length))}</span>
+            <span style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
+              <span class="pill">${escHtml(t("orchestration.templates_badge"))}</span>
+              <span class="pill">${escHtml(formatLocalizedNumber(teams.length))}</span>
+            </span>
           </div>
+          <div class="orch-templates-hint">${escHtml(t("orchestration.templates_hint"))}</div>
           <div class="ap-list">
             ${teams.map((tm) => {
               const members = Array.isArray(tm.members) ? tm.members : [];
@@ -40662,62 +41928,8 @@ cns board search "SummaryRecord"</code></pre>
         </div>`
       : "";
 
-    const panelsCard = panels.length
-      ? `<div class="ap-card">
-          <div class="ap-card-head">
-            <h3 class="ap-card-title">${escHtml(t("orchestration.panels_title"))}</h3>
-            <span class="pill">${escHtml(formatLocalizedNumber(panels.length))}</span>
-          </div>
-          <div class="ap-list">
-            ${panels.map((pn) => {
-              const metaTxt = t("orchestration.panel_meta", {
-                type: String(pn.panel_type || "genius_team"),
-                format: String(pn.panel_format || "open_dialectic"),
-                role: String(pn.human_role || "observer"),
-                mode: String(pn.turn_mode || "interactive"),
-              });
-              return `<div class="ap-list-row">
-                <div class="ap-list-row-head">
-                  <strong>${escHtml(String(pn.uid || pn.id || "panel"))}: ${escHtml(String(pn.title || ""))}</strong>
-                  <span class="pill ${pillClass(pn.status)}">${escHtml(statusLabel(pn.status))}</span>
-                </div>
-                <div style="font-size:12px;color:var(--text-secondary)">${escHtml(metaTxt)}</div>
-                ${pn.notes_excerpt ? `<div style="font-size:12px;color:var(--text-primary)">${escHtml(String(pn.notes_excerpt))}</div>` : ""}
-              </div>`;
-            }).join("")}
-          </div>
-        </div>`
-      : "";
-
-    const loopsCard = (workflows.length || loopCards.length)
-      ? `<div class="ap-card">
-          <div class="ap-card-head">
-            <h3 class="ap-card-title">${escHtml(t("orchestration.loops_title"))}</h3>
-            <span class="pill">${escHtml(formatLocalizedNumber(workflows.length + loopCards.length))}</span>
-          </div>
-          ${workflows.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-block-end:8px"><span style="font-size:12px;font-weight:600">${escHtml(t("orchestration.workflows_title"))}:</span> ${workflows.map((wf) => `<span class="pill pill-mono">${escHtml(String(wf.name || wf.title || "workflow"))}</span>`).join("")}</div>` : ""}
-          <div class="ap-list">
-            ${loopCards.map((lc) => {
-              const progTxt = t("orchestration.loop_progress", {
-                iter: formatLocalizedNumber(Number(lc.iteration || 0)),
-                max: formatLocalizedNumber(Number(lc.max_iterations || 0)),
-                stall: String(lc.on_stall || "—"),
-              });
-              return `<div class="ap-list-row">
-                <div class="ap-list-row-head">
-                  <strong>${escHtml(String(lc.uid || lc.id || "loop"))}: ${escHtml(String(lc.title || ""))}</strong>
-                  <span class="pill pill-mono">${escHtml(String(lc.loop_status || lc.status || "todo"))}</span>
-                </div>
-                <div style="font-size:12px;color:var(--text-secondary)">${escHtml(progTxt)}</div>
-                ${lc.exit_condition ? `<div class="pill-mono ltr-iso" dir="ltr" style="font-size:11px;color:var(--text-muted)">${escHtml(String(lc.exit_condition))}</div>` : ""}
-              </div>`;
-            }).join("")}
-          </div>
-        </div>`
-      : "";
-
-    const sections = [personasCard, teamsCard, panelsCard, loopsCard].filter(Boolean);
-    return `${headerHtml}<div class="ap-grid-2">${sections.join("")}</div>`;
+    const templateSections = [personasCard, teamsCard].filter(Boolean);
+    return `${headerHtml}${runsCard}${templateSections.length ? `<div class="ap-grid-2">${templateSections.join("")}</div>` : ""}`;
   }
 
   function renderAutopilotModuleBody(dataOpt) {
@@ -44882,6 +46094,21 @@ cns board search "SummaryRecord"</code></pre>
       mergeHydratedSnapshot: _mergeHydratedSnapshot,
       __EOS_I18N_API__,
       __EOS_POPOUT_API__,
+      SETTINGS_NAV_SECTIONS,
+      navigateCnsTarget,
+      splitNavTokensWithHoldback,
+      isExplicitNavIntent,
+      partitionSentinels,
+      openAttentionDrawer,
+      refreshAttentionDrawer,
+      resolveAttentionItem,
+      collectLocalAttentionSnapshot,
+      renderOverviewAttentionCardDom,
+      getActiveChatViewContext,
+      applyChatSettingProposal,
+      clearPersistentFocusHighlight,
+      applyPersistentFocusHighlight,
+      syncModulesMenu,
       setTestSnapshot: (nextSnap) => {
         SNAP = nextSnap || SNAP;
         return rebuildSnapIndex(SNAP);
