@@ -75,10 +75,9 @@ When `1` or `2` optional modules are enabled (such as **Orchestration**), SwarmC
 ![SwarmCNS Dashboard Top-Level Orchestration Tab](images/dashboard-orchestration.png)
 
 <details>
-<summary>Preview Multi-Repo Portfolio Drawer &amp; Module Navigation</summary>
+<summary>Preview Multi-Repo Portfolio Drawer</summary>
 
 ![SwarmCNS Dashboard Multi-Repo Portfolio](images/dashboard-portfolio.png)
-![SwarmCNS Dashboard Promoted Module Tab View](images/dashboard-modules-dropdown.png)
 
 </details>
 

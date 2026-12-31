@@ -380,10 +380,10 @@ def read_pinned_runtime_python(
     if not isinstance(data, dict):
         return fallback
     raw_py = data.get("runtime_python")
-    if not isinstance(raw_py, str):
+    if not isinstance(raw_py, str) or _has_control_chars(raw_py) or "\x00" in raw_py:
         return fallback
     clean_py = raw_py.strip()
-    if not clean_py or _has_control_chars(clean_py) or "\x00" in clean_py:
+    if not clean_py:
         return fallback
     if _is_ephemeral_package_path(clean_py):
         return fallback

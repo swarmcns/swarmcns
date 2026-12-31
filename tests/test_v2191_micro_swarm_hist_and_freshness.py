@@ -71,6 +71,9 @@ def test_estimate_includes_worst_case_and_empty_historical_when_no_runs(tmp_path
         "estimated_cost_usd": est["estimated_cost_usd"],
     }
     assert est["estimated_output_tokens"] == 1024
+    assert est["estimated_historical_output_tokens"] is None
+    assert est["estimated_historical_cost_usd"] is None
+    assert est["historical_sample_count"] == 0
     assert est["historical_estimate"] == {
         "available": False,
         "primitive": "triage",
@@ -188,6 +191,9 @@ def test_weighted_historical_average_filters_and_reads_beyond_20_runs(tmp_path: 
     assert hist["estimated_total_tokens"] == est["estimated_input_tokens"] + 1080
     assert est["estimated_output_tokens"] == 5000
     assert est["worst_case_estimate"]["estimated_output_tokens"] == 5000
+    assert est["estimated_historical_output_tokens"] == 1080
+    assert est["estimated_historical_cost_usd"] == hist["estimated_cost_usd"]
+    assert est["historical_sample_count"] == 25
 
 
 def test_historical_estimate_zero_existence_oracle_and_scope_filtering(tmp_path: Path) -> None:
@@ -261,6 +267,9 @@ def test_historical_estimate_zero_existence_oracle_and_scope_filtering(tmp_path:
     )
     assert msw_local["estimate"]["historical_estimate"]["available"] is True
     assert msw_local["estimate"]["historical_estimate"]["sample_runs"] == 2
+    assert msw_local["historical_sample_count"] == 2
+    assert msw_local["estimated_historical_output_tokens"] == msw_local["estimate"]["historical_estimate"]["estimated_output_tokens"]
+    assert msw_local["estimated_historical_cost_usd"] == msw_local["estimate"]["historical_estimate"]["estimated_cost_usd"]
 
 
 def test_http_dry_run_endpoint_returns_history_and_enforces_viewer_scope(tmp_path: Path) -> None:

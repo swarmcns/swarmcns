@@ -558,3 +558,78 @@ def test_topology_loader_uses_ephemeral_overlay_and_hints_surfaces_auto_adapt(tm
     assert spec_user.source == "cns/topology.yaml"
 
 
+def test_board_enforces_ephemeral_overlay_without_self_dos_and_rejects_invalid_presets(tmp_path: Path) -> None:
+    import cns_board
+    import cns_topology
+
+    assert "star" not in cns_scale_advisor._VALID_EPHEMERAL_PRESETS
+    assert "flat" not in cns_scale_advisor._VALID_EPHEMERAL_PRESETS
+
+    repo = _init_git_repo(tmp_path)
+    now = 1_800_000_000.0
+    sessions = {
+        f"live{i}": {"session_id": f"live{i}", "agent": f"worker-{i}", "status": "active", "last_seen": now - 30}
+        for i in range(1, 10)
+    }
+    _write_json(repo / ".cns-board" / "presence.json", {"sessions": sessions}, mode=0o600)
+
+    # Activate ephemeral hierarchical overlay via 2 ticks (no cns/topology.yaml, no topology_bindings.json)
+    cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo, now_epoch=now)
+    cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo, now_epoch=now + 5)
+
+    # _load_topology_outside_lock now discovers the ephemeral overlay with enforce_sender_binding=False
+    _tm, active_spec, _bindings = cns_board._load_topology_outside_lock(repo)
+    assert active_spec is not None
+    assert active_spec.preset == "hierarchical"
+    assert active_spec.enforce_sender_binding is False
+
+    # Unbound coordinator can still post to @all (mapped to director), and unbound worker can post to #reports
+    coord_post = cns_board.post_message(
+        repo,
+        from_agent="coordinator",
+        to="@all",
+        kind="note",
+        message="Coordinating active wave",
+    )
+    assert coord_post["id"].startswith("MSG-")
+    worker_post = cns_board.post_message(
+        repo,
+        from_agent="worker-1",
+        to="#reports",
+        channel="reports",
+        kind="note",
+        message="Worker status report",
+    )
+    assert worker_post["id"].startswith("MSG-")
+
+    # Ephemeral hierarchical topology IS actually enforced on board posts: worker cannot broadcast @all
+    with pytest.raises(cns_board.BoardPolicyError, match="cannot broadcast to @all"):
+        cns_board.post_message(
+            repo,
+            from_agent="worker-1",
+            to="@all",
+            kind="note",
+            message="Unauthorized worker broadcast",
+        )
+
+    # Unbound worker can still read its permitted channels without self-DOS
+    msgs = cns_board.read_messages(repo, for_agent="worker-1", channel="directives")
+    assert isinstance(msgs, list)
+
+    # Explicit cns/topology.yaml keeps strict enforce_sender_binding=True (fail-closed)
+    (repo / "cns").mkdir(exist_ok=True)
+    (repo / "cns" / "topology.yaml").write_text("schema_version: 1\npreset: hierarchical\n", encoding="utf-8")
+    spec_strict = cns_topology.load_topology(repo)
+    assert spec_strict is not None and spec_strict.enforce_sender_binding is True
+    with pytest.raises(cns_board.BoardPolicyError, match="spoofed_sender"):
+        cns_board.post_message(
+            repo,
+            from_agent="worker-1",
+            to="#reports",
+            channel="reports",
+            kind="note",
+            message="Must fail without binding under explicit topology.yaml",
+        )
+
+
+

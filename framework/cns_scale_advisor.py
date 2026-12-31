@@ -86,7 +86,7 @@ KILL_SWITCH_REL_KEYS: tuple[str, ...] = (
     ".eos-local/kill_switch.json",
 )
 _VALID_EPHEMERAL_PRESETS: frozenset[str] = frozenset(
-    {"hierarchical", "peer_to_peer_groups", "star", "flat"}
+    {"hierarchical", "peer_to_peer_groups", "debate", "relay"}
 )
 _CLOUD_METADATA_HOSTNAMES: frozenset[str] = frozenset(
     {"metadata", "metadata.google.internal", "metadata.goog", "instance-data"}

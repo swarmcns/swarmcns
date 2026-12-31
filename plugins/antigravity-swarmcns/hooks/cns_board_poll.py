@@ -895,14 +895,11 @@ def _inspect_followon_radar(repo_root: Path) -> str:
                     continue
                 if str(it.get("status") or "open").strip().lower() != "open":
                     continue
-                open_count += 1
-                sev = str(it.get("severity") or "P2").strip().upper()
-                if sev in ("P0", "P1", "HIGH", "CRITICAL"):
-                    high_count += 1
-                if str(it.get("kind") or "").strip().lower() == "decision":
+                is_decision = str(it.get("kind") or "").strip().lower() == "decision"
+                expired = False
+                if is_decision:
                     has_link = bool(str(it.get("source_epic") or it.get("epic") or "").strip() or str(it.get("source_card") or it.get("card") or "").strip())
                     is_harvested = bool(str(it.get("harvest_key") or "").strip() or str(it.get("source_session") or "").strip())
-                    expired = False
                     if not has_link and is_harvested:
                         raw_ts = str(it.get("updated_at") or it.get("created_at") or "").strip()
                         if raw_ts:
@@ -913,11 +910,17 @@ def _inspect_followon_radar(repo_root: Path) -> str:
                                 expired = (now_s - dt.timestamp()) > ttl_s
                             except ValueError:
                                 expired = False
-                    if not expired:
-                        fid = str(it.get("id") or "").strip()
-                        ftitle = " ".join(str(it.get("title") or it.get("summary") or fid).split())[:110]
-                        if fid:
-                            active_decisions.append((fid, ftitle))
+                if expired:
+                    continue
+                open_count += 1
+                sev = str(it.get("severity") or "P2").strip().upper()
+                if sev in ("P0", "P1", "HIGH", "CRITICAL"):
+                    high_count += 1
+                if is_decision:
+                    fid = str(it.get("id") or "").strip()
+                    ftitle = " ".join(str(it.get("title") or it.get("summary") or fid).split())[:110]
+                    if fid:
+                        active_decisions.append((fid, ftitle))
         if open_count <= 0:
             return ""
         lines = [f"[CNS FOLLOW-ONS] open={open_count} (high={high_count})"]

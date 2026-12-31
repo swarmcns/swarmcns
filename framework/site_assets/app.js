@@ -14157,8 +14157,10 @@
     }
     const topAttEl = document.getElementById("topInboxUnreadBadge");
     if (topAttEl) {
+      const hasHydratedAtt = Boolean(state.attentionData);
       const attSnap = state.attentionData || collectLocalAttentionSnapshot();
-      const attTotal = Number((attSnap && attSnap.total_count) || 0);
+      const rawAttTotal = Number((attSnap && attSnap.total_count) || 0);
+      const attTotal = hasHydratedAtt ? rawAttTotal : Math.max(rawAttTotal, unreadHuman);
       topAttEl.hidden = attTotal <= 0;
       if (attTotal > 0) {
         topAttEl.textContent = String(attTotal);

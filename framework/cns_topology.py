@@ -1227,6 +1227,7 @@ def load_topology(
             if isinstance(overlay, Mapping) and overlay.get("active") and overlay.get("preset"):
                 return build_preset_topology(
                     str(overlay["preset"]),
+                    enforce_sender_binding=False,
                     source="auto_adapt:.cns-local/scale_runtime.json",
                 )
         except Exception:  # noqa: BLE001

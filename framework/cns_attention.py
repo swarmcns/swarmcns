@@ -499,7 +499,10 @@ def _collect_direct_mentions(
             continue
         kind_l = str(row.get("kind") or "mention").strip().lower()
         author_l = str(row.get("from_agent") or row.get("from") or "").strip().lower()
-        if kind_l in ("ambient_conflict_resolved", "answer") and author_l in ("owner", "human"):
+        sender_type_l = str(row.get("sender_type") or "").strip().lower()
+        if kind_l in ("ambient_conflict_resolved", "answer") and (
+            author_l in ("owner", "human") or sender_type_l == "human_owner"
+        ):
             continue
         if kind_l == "ambient_conflict_resolved":
             continue
@@ -924,6 +927,24 @@ def resolve_owner_attention_item(
         return {"ok": False, "error": "forbidden_private_item", "item_id": clean_id, "category": cat}
 
     if cat == "direct_mentions":
+        act_l = str(action or "ack").strip().lower()
+        clean_note = str(note or "").strip()
+        if act_l in ("answer", "reply") and clean_note:
+            try:
+                _load_board().post_message(
+                    root,
+                    from_agent=actor or "owner",
+                    to="@all",
+                    kind="answer",
+                    reply_to=clean_id,
+                    message=clean_note,
+                    sender_type="human_owner",
+                    tool="dashboard",
+                )
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": "board_reply_failed", "item_id": clean_id, "category": cat, "message": str(exc)}
+            _save_local_ack(root, clean_id, actor=actor, note=clean_note)
+            return {"ok": True, "item_id": clean_id, "category": cat, "action": "answered", "source": "board_reply"}
         try:
             _load_board().ack_human_attention(root, actor or "owner", up_to_id=clean_id)
             return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked", "source": "board"}
@@ -992,6 +1013,25 @@ def resolve_owner_attention_item(
         except Exception as exc:  # noqa: BLE001
             _save_local_ack(root, clean_id, actor=actor, note=note or f"attention:{action}:{exc}")
             return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "source": "local_ack"}
+
+    if cat == "decisions":
+        act_l = str(action or "ack").strip().lower()
+        clean_note = str(note or "").strip()
+        if act_l in ("answer", "reply") and clean_note:
+            try:
+                _load_board().post_message(
+                    root,
+                    from_agent=actor or "owner",
+                    to="@all",
+                    kind="answer",
+                    message=f"[Owner Decision {clean_id}] {clean_note}",
+                    sender_type="human_owner",
+                    tool="dashboard",
+                )
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": "board_reply_failed", "item_id": clean_id, "category": cat, "message": str(exc)}
+            _save_local_ack(root, clean_id, actor=actor, note=clean_note)
+            return {"ok": True, "item_id": clean_id, "category": cat, "action": "answered", "source": "board_and_local_ack"}
 
     _save_local_ack(root, clean_id, actor=actor, note=note or f"attention:{action}")
     return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "source": "local_ack"}

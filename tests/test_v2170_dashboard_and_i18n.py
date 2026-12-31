@@ -441,7 +441,7 @@ def test_rtl_logical_css_and_mobile_card_collapse() -> None:
 def test_14_locale_v2170_keys_native_and_parity() -> None:
     en_cat = json.loads((I18N_DIR / "en.json").read_text(encoding="utf-8"))
     new_keys = sorted(k for k in en_cat if k.startswith(NEW_PREFIXES))
-    assert len(new_keys) == 50, f"Expected 50 new keys, got {len(new_keys)}"
+    assert len(new_keys) == 51, f"Expected 51 micro_swarm/topology/replica keys (50 v2.17.0 + 1 v2.19.1), got {len(new_keys)}"
     for code in EXPECTED_LOCALES:
         cat = json.loads((I18N_DIR / f"{code}.json").read_text(encoding="utf-8"))
         assert sorted(k for k in cat if k.startswith(NEW_PREFIXES)) == new_keys

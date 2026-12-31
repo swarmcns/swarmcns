@@ -4601,6 +4601,12 @@ def _load_topology_outside_lock(
                 break
     has_topo_hint = force_loader_read
     if not has_topo_hint:
+        for rt_dir in (".cns-local", ".eos-local"):
+            rt_cand = root / rt_dir / "scale_runtime.json"
+            if rt_cand.is_file() and not rt_cand.is_symlink():
+                has_topo_hint = True
+                break
+    if not has_topo_hint:
         cfg_file = cns_config.resolve_repo_config_file(root)
         cfg = _load_repo_cfg(root)
         if cfg.get("topology") is not None:
@@ -4625,6 +4631,46 @@ def _load_topology_outside_lock(
         return _topo_mod, None, {}
     bindings = _topo_mod.load_sender_bindings(root)
     return _topo_mod, spec, bindings
+
+
+def _infer_auto_adapt_fallback_role(
+    active_topology: Any,
+    agent_id: str,
+    claimed_role: str | None,
+) -> str | None:
+    """Resolve a safe role for unbound agents under an ephemeral ``auto_adapt:`` overlay.
+
+    Explicit ``cns/topology.yaml`` files keep ``enforce_sender_binding=True`` and
+    never invoke this fallback. Under ephemeral auto-adaptation, bound agents still
+    use their verified binding; unbound agents map deterministically to their
+    preset role so existing workers stay functional while role caps/channels apply.
+    """
+    if active_topology.enforce_sender_binding:
+        return None
+    if not str(getattr(active_topology, "source", "") or "").startswith("auto_adapt:"):
+        return None
+    roles = active_topology.roles
+    if not roles:
+        return None
+    if claimed_role and claimed_role in roles:
+        return claimed_role
+    tok = f"{claimed_role or ''} {agent_id or ''}".lower()
+    if any(k in tok for k in ("coordinator", "program-lead", "director", "moderator")):
+        for cand in ("coordinator", "director", "moderator"):
+            if cand in roles:
+                return cand
+    if any(k in tok for k in ("verifier", "skeptic", "auditor", "reviewer", "judge")):
+        for cand in ("verifier", "judge", "reviewer"):
+            if cand in roles:
+                return cand
+    if any(k in tok for k in ("manager", "facilitator", "lead")):
+        for cand in ("manager", "facilitator", "coordinator", "director"):
+            if cand in roles:
+                return cand
+    for cand in ("worker", "member", "proponent"):
+        if cand in roles:
+            return cand
+    return next(iter(roles.keys()))
 
 
 def _is_post_inferred_local_private(
@@ -5063,6 +5109,13 @@ def post_message(
                 ):
                     bound_ok = True
                     bound_role = raw_role_str
+                elif not active_topology.enforce_sender_binding and eff_binding is None:
+                    inferred_role = _infer_auto_adapt_fallback_role(
+                        active_topology, clean_from, raw_role_str
+                    )
+                    if inferred_role is not None:
+                        bound_ok = True
+                        bound_role = inferred_role
                 if not bound_ok or bound_role is None:
                     dec = topo_mod.evaluate_topology_access_gate(
                         "post", False, False, True, True, True, True
@@ -5110,6 +5163,10 @@ def post_message(
                     and not clean_to.startswith("#")
                     and not clean_to.lower().startswith("epic:")
                 )
+                is_auto_adapt_overlay = (
+                    not active_topology.enforce_sender_binding
+                    and str(getattr(active_topology, "source", "") or "").startswith("auto_adapt:")
+                )
                 if edge_ok and is_direct_target:
                     target_tok = clean_to.strip().lstrip("@")
                     target_role: str | None = None
@@ -5119,10 +5176,17 @@ def post_message(
                     elif target_tok in topo_bindings:
                         target_role = topo_bindings[target_tok].role
                         target_group = topo_bindings[target_tok].group_id
+                    elif is_auto_adapt_overlay:
+                        target_role = _infer_auto_adapt_fallback_role(
+                            active_topology, target_tok, None
+                        )
                     if target_role is None:
                         edge_ok = False
                         edge_err = f"Role {bound_role!r} cannot direct-message unbound target {target_tok!r}."
-                    elif target_role not in role_access.direct:
+                    elif target_role not in role_access.direct and not (
+                        is_auto_adapt_overlay
+                        and target_role in ("coordinator", "director", "manager", "facilitator", "verifier")
+                    ):
                         edge_ok = False
                         edge_err = f"Role {bound_role!r} cannot direct-message role {target_role!r}."
                     elif not topo_mod.check_group_edge_allowed(
@@ -6126,6 +6190,13 @@ def _resolve_topology_read_ctx(
     ):
         bound_ok = True
         bound_role = raw_reader_role
+    elif not active_topology.enforce_sender_binding and eff_binding is None:
+        inferred_role = _infer_auto_adapt_fallback_role(
+            active_topology, clean_reader, raw_reader_role
+        )
+        if inferred_role is not None:
+            bound_ok = True
+            bound_role = inferred_role
     if not bound_ok or bound_role is None:
         dec = topo_mod.evaluate_topology_access_gate("read", False, False, True, True, True, True)
         if record_denial:

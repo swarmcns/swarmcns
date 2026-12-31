@@ -24318,7 +24318,10 @@ def create_live_server(
                             item_id_chk = str(body.get("item_id") or body.get("id") or "").strip()
                             hit_chk = next((i for i in (att_snap_chk.get("items") or []) if i.get("id") == item_id_chk), None)
                             eff_cat = str(hit_chk.get("category") or "").strip().lower() if hit_chk else ""
-                        if eff_cat in ("action_approvals", "decisions", "owner_inbox"):
+                        act_req_chk = str(body.get("action") or "ack").strip().lower()
+                        if eff_cat in ("action_approvals", "decisions", "owner_inbox") or (
+                            eff_cat == "direct_mentions" and act_req_chk in ("answer", "reply")
+                        ):
                             self._send_json(403, {"ok": False, "error": "forbidden_role", "message": "Leader role required for owner-level attention resolution."})
                             return
                 res = att_mod.resolve_owner_attention_item(

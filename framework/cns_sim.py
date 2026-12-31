@@ -5014,23 +5014,26 @@ def _scenario_scale_auto_adapt_hysteresis_and_overlay(
     if d2["ephemeral_topology"]["active"] or d2["ephemeral_topology"]["gate_decision"] != "relax_below_threshold":
         return False, f"expected exit tick 2 relaxation, got {d2['ephemeral_topology']!r}"
 
-    # 4. Explicit cns/topology.yaml prevents auto-activation.
+    # 4. Explicit cns/topology.yaml prevents auto-activation (isolated sibling repo, zero raw IO).
+    exp_repo = _init_extended_git_repo(tmp_root / "scale_auto_adapt_explicit_repo", sim_home, repo_id="sim-scale-auto-adapt-exp")
+    _sim_store_write(
+        exp_repo,
+        ".cns-board/presence.json",
+        json.dumps({"sessions": sessions_8}),
+        mode=0o600,
+    )
+    _sim_store_write(exp_repo, "cns/topology.yaml", "preset: hierarchical\n")
+    r_exp = cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(exp_repo, now_epoch=now + 5)
+    if r_exp["ephemeral_topology"]["active"] or r_exp["ephemeral_topology"]["gate_decision"] != "skip_explicit_config":
+        return False, f"expected skip_explicit_config, got {r_exp['ephemeral_topology']!r}"
+
+    # 5. Re-activate on primary repo then confirm kill-switch immediately deactivates.
     _sim_store_write(
         repo_dir,
         ".cns-board/presence.json",
         json.dumps({"sessions": sessions_8}),
         mode=0o600,
     )
-    _sim_store_write(repo_dir, "cns/topology.yaml", "preset: flat\n")
-    r_exp = cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now + 5)
-    if r_exp["ephemeral_topology"]["active"] or r_exp["ephemeral_topology"]["gate_decision"] != "skip_explicit_config":
-        return False, f"expected skip_explicit_config, got {r_exp['ephemeral_topology']!r}"
-    cns_storage_git.GitPlainStore(repo_dir).delete(
-        cns_storage.ObjRef(cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT, "cns/topology.yaml"),
-        expected_version=cns_storage.UNCONDITIONAL,
-    )
-
-    # 5. Re-activate then confirm kill-switch immediately deactivates.
     cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now + 6)
     r_on = cns_scale_advisor.evaluate_and_apply_scale_auto_adapt(repo_dir, now_epoch=now + 7)
     if not r_on["ephemeral_topology"]["active"]:

@@ -2373,10 +2373,10 @@ def _is_valid_pinned_runtime_python(raw_py: Any) -> str | None:
     """Validate pinned runtime Python path matching ``cns_service.read_pinned_runtime_python()``."""
     if not isinstance(raw_py, str):
         return None
-    clean_py = raw_py.strip()
-    if not clean_py or "\x00" in clean_py:
+    if "\x00" in raw_py or any((ord(ch) < 0x20 or (0x7F <= ord(ch) <= 0x9F)) for ch in raw_py):
         return None
-    if any((ord(ch) < 0x20 or (0x7F <= ord(ch) <= 0x9F)) for ch in clean_py):
+    clean_py = raw_py.strip()
+    if not clean_py:
         return None
     norm = clean_py.replace("\\", "/").lower()
     if any(marker in norm for marker in _EPHEMERAL_RUNTIME_MARKERS):

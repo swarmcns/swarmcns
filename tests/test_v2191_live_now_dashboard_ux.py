@@ -191,3 +191,106 @@ def test_attention_resolves_real_followon_and_flushes_shipped_and_expired(tmp_pa
     assert all(r["id"] != f3["id"] for r in remaining)
     att_after = cns_attention.collect_owner_attention(repo)
     assert att_after["counts"]["decisions"] == 0
+
+
+def test_attention_inline_reply_posts_to_board_for_direct_mentions_and_decisions(tmp_path: Path) -> None:
+    import importlib.util
+    import cns_board
+
+    repo = tmp_path / "reply_repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+
+    # 1. Create a direct mention needing human attention
+    m = cns_board.post_message(
+        repo,
+        from_agent="worker-1",
+        to="@owner",
+        kind="question",
+        needs_human=True,
+        message="Should we ship v2.19.1 today?",
+    )
+    att1 = cns_attention.collect_owner_attention(repo)
+    assert any(i["id"] == m["id"] for i in att1["categories"]["direct_mentions"])
+
+    res_dm = cns_attention.resolve_owner_attention_item(
+        repo,
+        m["id"],
+        category="direct_mentions",
+        action="answer",
+        note="Yes, ship v2.19.1 after verifier PASS.",
+        actor="owner",
+    )
+    assert res_dm["ok"] is True
+    assert res_dm["action"] == "answered"
+    assert res_dm["source"] == "board_reply"
+
+    msgs = cns_board.read_messages(repo)
+    reply_msgs = [r for r in msgs if r.get("reply_to") == m["id"] and r.get("kind") == "answer"]
+    assert len(reply_msgs) == 1
+    assert "Yes, ship v2.19.1 after verifier PASS." in reply_msgs[0]["message"]
+    assert reply_msgs[0].get("sender_type") == "human_owner"
+
+    att2 = cns_attention.collect_owner_attention(repo)
+    assert all(i["id"] != m["id"] for i in att2["categories"]["direct_mentions"])
+
+    # 2. Create a non-FO-* open decision in DECISIONS.md
+    ep_dir = repo / "specs" / "EPIC_001_TST" / "_cns"
+    ep_dir.mkdir(parents=True)
+    (ep_dir / "EPIC.md").write_text("---\nid: EPIC_001_TST\ntitle: Test\nstatus: active\n---\n", encoding="utf-8")
+    (ep_dir / "DECISIONS.md").write_text(
+        "# Decisions\n\n## D-20261231-01 — Default window\n- **Status:** Pending owner decision\n",
+        encoding="utf-8",
+    )
+    att3 = cns_attention.collect_owner_attention(repo)
+    assert any(i["id"] == "D-20261231-01" for i in att3["categories"]["decisions"])
+
+    res_dec = cns_attention.resolve_owner_attention_item(
+        repo,
+        "D-20261231-01",
+        category="decisions",
+        action="answer",
+        note="Use 30m default window.",
+        actor="owner",
+    )
+    assert res_dec["ok"] is True
+    assert res_dec["action"] == "answered"
+    assert res_dec["source"] == "board_and_local_ack"
+
+    msgs2 = cns_board.read_messages(repo)
+    dec_posts = [r for r in msgs2 if "[Owner Decision D-20261231-01]" in str(r.get("message") or "")]
+    assert len(dec_posts) == 1
+    assert "Use 30m default window." in dec_posts[0]["message"]
+    att4 = cns_attention.collect_owner_attention(repo)
+    assert all(i["id"] != "D-20261231-01" for i in att4["categories"]["decisions"])
+
+    # 3. PreInvocation hook skips expired unlinked chat decisions from BOTH open_count and active_decisions
+    poll_path = ROOT / "plugins" / "antigravity-swarmcns" / "hooks" / "cns_board_poll.py"
+    spec = importlib.util.spec_from_file_location("cns_board_poll_test", poll_path)
+    assert spec and spec.loader
+    poll_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(poll_mod)
+    fo_path = repo / ".cns-board" / "followons.json"
+    fo_path.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "FO-20261220-001",
+                        "kind": "decision",
+                        "status": "open",
+                        "severity": "P1",
+                        "title": "Expired unlinked chat decision",
+                        "created_at": "2026-12-20T00:00:00Z",
+                        "updated_at": "2026-12-20T00:00:00Z",
+                        "source_session": "sess-old",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert poll_mod._inspect_followon_radar(repo) == ""
+
