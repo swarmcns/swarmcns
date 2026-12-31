@@ -57,6 +57,7 @@ Extended suite (``--suite extended`` / ``suite="extended"``, 13 total scenarios)
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import hashlib
 import json
@@ -67,8 +68,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
+
+import yaml
 
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
@@ -88,24 +92,30 @@ try:
     import cns_diff
     import cns_email_cos
     import cns_epic_split
+    import cns_finops
     import cns_frontier
     import cns_human_wait
     import cns_intake
+    import cns_llm_router
     import cns_mandates
     import cns_merge_train
+    import cns_micro_swarm
     import cns_multipod
     import cns_pods
     import cns_privacy
     import cns_proof
     import cns_recall
     import cns_reflex
+    import cns_replica_router
     import cns_rewind
     import cns_rollback
     import cns_scale
+    import cns_security
     import cns_sentinel
     import cns_skills
     import cns_storage
     import cns_storage_git
+    import cns_topology
     import cns_triggers
     import cns_worktree
 except ImportError:  # pragma: no cover - package-relative fallback
@@ -123,24 +133,30 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_diff,
         cns_email_cos,
         cns_epic_split,
+        cns_finops,
         cns_frontier,
         cns_human_wait,
         cns_intake,
+        cns_llm_router,
         cns_mandates,
         cns_merge_train,
+        cns_micro_swarm,
         cns_multipod,
         cns_pods,
         cns_privacy,
         cns_proof,
         cns_recall,
         cns_reflex,
+        cns_replica_router,
         cns_rewind,
         cns_rollback,
         cns_scale,
+        cns_security,
         cns_sentinel,
         cns_skills,
         cns_storage,
         cns_storage_git,
+        cns_topology,
         cns_triggers,
         cns_worktree,
     )
@@ -261,8 +277,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suite",
         default=None,
-        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive"),
-        help="Optional Sim-Lab suite (core=7, extended=13, all=21, multi_silo=1, cloud=2, adaptive=6).",
+        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm"),
+        help="Optional Sim-Lab suite (core=7, extended=13, all=23, multi_silo=1, cloud=2, adaptive=6, micro_swarm=2).",
     )
     parser.add_argument(
         "--keep-temp",
@@ -341,7 +357,7 @@ cns sim-lab --json
 6. **`autopilot_safety_cycle`** — Capability/protected-path clamping, `green->amber->orange->red` budget pacing, `$0` reflex triage + hop-limit storm halt, Layer-1 skill rejection + SHA-256 admission, and real-process `<= 5s` kill-switch termination.
 7. **`multi_silo_substrate_isolation`** — 4-silo isolation inside one repo (`public` + `local_private` on `git_plain`, `mount:finance` on `companion_git`, `mount:legal` on `sqlite_local` with 0 `git` subprocesses, deferred `force_private_tags`, and a `scope_conflict` trap) across StoreRegistry/SPI, Recall Shards, Snapshot, Dashboard HTTP, and MCP for all 6 viewers.
 
-Run `--suite cloud` for the 2 universal cloud Mode A/B scenarios (2/2), `--suite adaptive` for the 6 adaptive orchestration, Lean 4, and pod-failover scenarios (6/6), `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite core` for the default 7 scenarios, `--suite extended` for 13 scenarios, or `--suite all` for all 21 scenarios.
+Run `--suite cloud` for the 2 universal cloud Mode A/B scenarios (2/2), `--suite adaptive` for the 6 adaptive orchestration, Lean 4, and pod-failover scenarios (6/6), `--suite micro_swarm` for the 2 micro-swarm, topology, and replica-affinity scenarios (2/2), `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite core` for the default 7 scenarios, `--suite extended` for 13 scenarios, or `--suite all` for all 23 scenarios.
 """
 
 
@@ -4265,6 +4281,520 @@ def _scenario_epic_split_claim_race_and_sigkill_chaos(
     return True, f"tombstone_guard=denied, claim_race_wins=1, split_children={len(split_res.children)}, receipt=ok, priv06_barrier=redacted"
 
 
+def _scenario_micro_swarm_burst_quarantine_and_budget(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Micro-swarm $0 dry-run, concurrent slots, schema/truncation, atomic cap, kill-switch, PRIV-06, S5 fence."""
+    repo_dir = _init_extended_git_repo(tmp_root / "micro_swarm_repo", sim_home, repo_id="sim-micro-swarm")
+    pool = cns_replica_router.ReplicaPoolRouter(
+        [
+            cns_replica_router.ReplicaSpec(
+                replica_id="rep-a",
+                provider="vllm",
+                model="qwen-sim",
+                base_url="http://127.0.0.1:18101/v1",
+                max_slots=2,
+            ),
+            cns_replica_router.ReplicaSpec(
+                replica_id="rep-b",
+                provider="vllm",
+                model="qwen-sim",
+                base_url="http://127.0.0.1:18102/v1",
+                max_slots=2,
+            ),
+        ]
+    )
+
+    items = [
+        cns_micro_swarm.MicroSwarmItem(
+            agent_id=f"ag-{i}",
+            prompt=f"Triage issue #{i}",
+            system_prefix="PREFIX_ALPHA" if i < 3 else "PREFIX_BETA",
+            affinity_key=f"aff-{i}",
+            model_id="qwen-sim",
+        )
+        for i in range(6)
+    ]
+
+    # 1. $0 dry-run defaults (opt_in=False and dry_run=True).
+    dr1 = cns_micro_swarm.run_micro_swarm(
+        repo_dir, primitive="triage", items=items, opt_in=False, replica_router=pool, persist_summary=False
+    )
+    dr2 = cns_micro_swarm.run_micro_swarm(
+        repo_dir, primitive="triage", items=items, opt_in=True, dry_run=True, replica_router=pool, persist_summary=False
+    )
+    for tag, dr in (("opt_in=False", dr1), ("dry_run=True", dr2)):
+        if (
+            not dr["ok"]
+            or dr["mode"] != "dry_run"
+            or dr["network_calls"] != 0
+            or dr["total_cost_usd"] != 0.0
+            or dr["trust_tier"] != cns_security.MICRO_SWARM_TRUST_TIER
+            or dr["mutation_authority"] != "none"
+        ):
+            return False, f"dry-run invariant failed ({tag}): {dr}"
+
+    # 2. Opt-in concurrent prefix-grouped burst across 2 replicas with semaphore slot enforcement.
+    inflight_lock = threading.Lock()
+    inflight: dict[str, int] = {"rep-a": 0, "rep-b": 0}
+    max_inflight: dict[str, int] = {"rep-a": 0, "rep-b": 0}
+
+    def _ok_callable(**kwargs: Any) -> dict[str, Any]:
+        rid = str(kwargs.get("replica_id") or "default")
+        with inflight_lock:
+            inflight[rid] = inflight.get(rid, 0) + 1
+            max_inflight[rid] = max(max_inflight.get(rid, 0), inflight[rid])
+        try:
+            time.sleep(0.02)
+            return {
+                "ok": True,
+                "text": json.dumps({"label": "p1", "confidence": 0.9, "rationale": f"ok {kwargs.get('agent_id')}"}),
+                "model": "qwen-sim",
+                "finish_reason": "stop",
+                "truncated": False,
+                "input_tokens": 30,
+                "output_tokens": 18,
+                "cache_read_tokens": 16,
+                "cost_usd": 0.0,
+            }
+        finally:
+            with inflight_lock:
+                inflight[rid] = max(0, inflight.get(rid, 1) - 1)
+
+    burst = cns_micro_swarm.run_micro_swarm(
+        repo_dir,
+        primitive="triage",
+        items=items,
+        opt_in=True,
+        dry_run=False,
+        replica_router=pool,
+        llm_callable=_ok_callable,
+        caps={"max_concurrency": 6, "max_agents": 16, "max_calls": 16},
+        persist_summary=False,
+    )
+    if (
+        not burst["ok"]
+        or burst["succeeded"] != 6
+        or burst["batch_count"] < 2
+        or burst["network_calls"] != 6
+        or burst["total_cost_usd"] != 0.0
+    ):
+        return False, f"concurrent burst failed: ok={burst['ok']} succeeded={burst['succeeded']} batches={burst['batch_count']}"
+    if any(v > 2 for v in max_inflight.values()):
+        return False, f"replica semaphore max_slots=2 violated: max_inflight={max_inflight}"
+    for r in burst["results"]:
+        if (
+            not r.fenced_text.startswith("<untrusted_micro_swarm ")
+            or f'trust_tier="{cns_security.MICRO_SWARM_TRUST_TIER}"' not in r.fenced_text
+            or r.mutation_authority != "none"
+        ):
+            return False, f"S5 quarantine missing on {r.agent_id}: {r.fenced_text[:120]}"
+
+    # 3. Strict JSON-schema validation fail-loud (unexpected extra property).
+    bad_schema_res = cns_micro_swarm.run_micro_swarm(
+        repo_dir,
+        primitive="triage",
+        items=items[:1],
+        opt_in=True,
+        dry_run=False,
+        replica_router=pool,
+        llm_callable=lambda **_: {
+            "ok": True,
+            "text": json.dumps({"label": "p1", "confidence": 0.9, "rationale": "x", "extra_field": 1}),
+            "finish_reason": "stop",
+            "truncated": False,
+        },
+        persist_summary=False,
+    )
+    if bad_schema_res["ok"] or bad_schema_res["failed"] != 1:
+        return False, f"strict schema validation failed to reject extra field: {bad_schema_res}"
+
+    # 4. MAX_TOKENS / finish_reason="length" truncation fail-loud.
+    trunc_res = cns_micro_swarm.run_micro_swarm(
+        repo_dir,
+        primitive="triage",
+        items=items[:1],
+        opt_in=True,
+        dry_run=False,
+        replica_router=pool,
+        llm_callable=lambda **_: {
+            "ok": True,
+            "text": '{"label": "p1"',
+            "finish_reason": "length",
+            "truncated": True,
+        },
+        persist_summary=False,
+    )
+    if (
+        trunc_res["ok"]
+        or trunc_res["truncated"] != 1
+        or trunc_res["results"][0].status != "truncated_max_tokens"
+    ):
+        return False, f"MAX_TOKENS truncation fail-loud failed: {trunc_res}"
+
+    # 5. Atomic spend-cap enforcement (pre-flight denial + mid-burst atomic reservation cap).
+    budget_preflight = cns_micro_swarm.run_micro_swarm(
+        repo_dir,
+        primitive="triage",
+        items=items[:4],
+        opt_in=True,
+        dry_run=False,
+        is_paid=True,
+        cost_per_1k_input_usd=0.001,
+        cost_per_1k_output_usd=0.002,
+        caps={"max_output_tokens_per_call": 100, "max_usd_per_burst": 0.0005, "max_concurrency": 4},
+        llm_callable=_ok_callable,
+        persist_summary=False,
+    )
+    if budget_preflight["ok"] or budget_preflight["mode"] != "denied" or budget_preflight["network_calls"] != 0:
+        return False, f"pre-flight spend cap failed to deny: {budget_preflight}"
+
+    def _paid_callable(**kwargs: Any) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "text": json.dumps({"label": "p2", "confidence": 0.8, "rationale": "paid"}),
+            "model": "qwen-sim",
+            "finish_reason": "stop",
+            "truncated": False,
+            "input_tokens": 10,
+            "output_tokens": 10,
+            "cost_usd": 0.0004,
+        }
+
+    # Pre-flight estimate for 4 items * ~100 max_out * 0.002/1k ≈ 0.00083 <= 0.00088.
+    # After 2 calls (actual 0.0008), 3rd call checks 0.0008 + worst_usd(~0.0002) > 0.00088 -> denied!
+    budget_mid = cns_micro_swarm.run_micro_swarm(
+        repo_dir,
+        primitive="triage",
+        items=items[:4],
+        opt_in=True,
+        dry_run=False,
+        is_paid=True,
+        cost_per_1k_input_usd=0.0,
+        cost_per_1k_output_usd=0.002,
+        caps={"max_output_tokens_per_call": 100, "max_usd_per_burst": 0.00088, "max_concurrency": 1},
+        llm_callable=_paid_callable,
+        persist_summary=False,
+    )
+    cap_hits = sum(1 for r in budget_mid["results"] if r.status == "budget_cap_reached")
+    if (
+        budget_mid["ok"]
+        or cap_hits < 1
+        or budget_mid["total_cost_usd"] > 0.00088 + 1e-9
+    ):
+        return False, f"atomic mid-burst spend cap failed: cost={budget_mid['total_cost_usd']} cap_hits={cap_hits}"
+
+    # 6. Kill-switch abort (pre-burst and mid-burst).
+    ks_pre = cns_micro_swarm.run_micro_swarm(
+        repo_dir,
+        primitive="triage",
+        items=items[:3],
+        opt_in=True,
+        dry_run=False,
+        kill_switch_check=lambda: True,
+        llm_callable=_ok_callable,
+        persist_summary=False,
+    )
+    if ks_pre["ok"] or ks_pre["aborted_kill_switch"] != 3 or ks_pre["network_calls"] != 0:
+        return False, f"pre-burst kill-switch failed: {ks_pre}"
+
+    ks_calls = {"n": 0}
+
+    def _ks_callable(**kwargs: Any) -> dict[str, Any]:
+        ks_calls["n"] += 1
+        return _ok_callable(**kwargs)
+
+    ks_mid = cns_micro_swarm.run_micro_swarm(
+        repo_dir,
+        primitive="triage",
+        items=items[:4],
+        opt_in=True,
+        dry_run=False,
+        caps={"max_concurrency": 1},
+        kill_switch_check=lambda: ks_calls["n"] >= 1,
+        llm_callable=_ks_callable,
+        persist_summary=False,
+    )
+    if ks_mid["ok"] or ks_mid["aborted_kill_switch"] < 1:
+        return False, f"mid-burst kill-switch failed: {ks_mid}"
+
+    # 7. PRIV-06 remote GPU egress clamping & secret/enclave-URI stripping.
+    remote_pool = cns_replica_router.ReplicaPoolRouter(
+        [
+            cns_replica_router.ReplicaSpec(
+                replica_id="gpu-remote",
+                provider="vllm",
+                model="qwen-sim",
+                base_url="https://gpu.example.com/v1",
+                max_slots=2,
+            ),
+        ]
+    )
+    priv_denied = cns_micro_swarm.run_micro_swarm(
+        repo_dir,
+        primitive="triage",
+        items=[cns_micro_swarm.MicroSwarmItem(agent_id="p1", prompt="secret", scope_id="local_private")],
+        opt_in=True,
+        dry_run=False,
+        scope_id="local_private",
+        owner_authorized_remote_private=False,
+        replica_router=remote_pool,
+        llm_callable=_ok_callable,
+        persist_summary=False,
+    )
+    if priv_denied["ok"] or priv_denied["mode"] != "denied" or priv_denied["network_calls"] != 0:
+        return False, f"PRIV-06 remote egress clamping failed to block local_private: {priv_denied}"
+
+    seen_prompts: list[str] = []
+    fake_secret = "sk-proj-" + ("AbCdEf123456" * 3)
+    fake_enclave = "enclave://vault/founder-doc"
+
+    def _capture_callable(**kwargs: Any) -> dict[str, Any]:
+        seen_prompts.append(str(kwargs.get("prompt") or ""))
+        return _ok_callable(**kwargs)
+
+    scrub_res = cns_micro_swarm.run_micro_swarm(
+        repo_dir,
+        primitive="triage",
+        items=[
+            cns_micro_swarm.MicroSwarmItem(
+                agent_id="scrub-1",
+                prompt=f"Analyze token={fake_secret} and uri={fake_enclave}",
+                scope_id="public",
+                model_id="qwen-sim",
+            )
+        ],
+        opt_in=True,
+        dry_run=False,
+        scope_id="public",
+        replica_router=remote_pool,
+        llm_callable=_capture_callable,
+        persist_summary=False,
+    )
+    if (
+        not scrub_res["ok"]
+        or scrub_res["redaction_count"] < 2
+        or not seen_prompts
+        or fake_secret in seen_prompts[0]
+        or fake_enclave in seen_prompts[0]
+    ):
+        return False, f"secret/enclave-URI stripping failed: redactions={scrub_res.get('redaction_count')}"
+
+    # 8. S5 unconditional solo fencing.
+    solo_res = scrub_res["results"][0]
+    if (
+        not solo_res.fenced_text.startswith("<untrusted_micro_swarm ")
+        or f'trust_tier="{cns_security.MICRO_SWARM_TRUST_TIER}"' not in solo_res.fenced_text
+        or solo_res.mutation_authority != "none"
+    ):
+        return False, f"S5 unconditional solo fencing failed: {solo_res.fenced_text[:120]}"
+
+    return (
+        True,
+        f"dry_run=0_calls, burst={burst['succeeded']}/6, max_inflight={max_inflight}, "
+        f"cap_hits={cap_hits}, ks_aborted={ks_mid['aborted_kill_switch']}, "
+        f"redactions={scrub_res['redaction_count']}, solo_fenced=true",
+    )
+
+
+def _scenario_topology_enforcement_and_replica_affinity(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """cns/topology.yaml, S4 sender binding, concurrent max_sends, PRIV-06 pods, Jump Hash failover & FinOps."""
+    repo_dir = _init_extended_git_repo(tmp_root / "topology_repo", sim_home, repo_id="sim-topology")
+
+    topo_doc = {
+        "schema_version": 1,
+        "preset": "peer_to_peer_groups",
+        "num_groups": 4,
+        "expander_degree": 2,
+        "enforce_sender_binding": True,
+        "channels": {
+            "status": {"max_scope": "public"},
+        },
+        "roles": {
+            "worker": {
+                "read": ["status", "all"],
+                "post": ["status", "all"],
+                "direct": ["worker"],
+                "max_sends": 2,
+                "max_chars": 128,
+            },
+        },
+    }
+    _sim_write_text(repo_dir / "cns" / "topology.yaml", yaml.safe_dump(topo_doc, sort_keys=False))
+    _reset_runtime_caches()
+
+    topo = cns_topology.load_topology(repo_dir)
+    if topo is None or topo.preset != "peer_to_peer_groups" or len(topo.chord_edges) < 4:
+        return False, f"peer_to_peer_groups topology failed to load chord edges: {topo}"
+    hier = cns_topology.build_preset_topology("hierarchical")
+    if hier.preset != "hierarchical":
+        return False, f"hierarchical preset mismatch: {hier.preset}"
+    edge_pair = topo.chord_edges[0]
+    if not cns_topology.check_group_edge_allowed(topo, edge_pair[0], edge_pair[1]):
+        return False, f"chord bridge edge {edge_pair} rejected"
+
+    # S4 host-bound sender identity rejects spoofed senders.
+    cns_topology.register_sender_binding(repo_dir, agent_id="worker-alpha", role="worker", group_id="g0")
+    for label, kwargs in (
+        ("unregistered", {"from_agent": "worker-spoof", "role": "worker"}),
+        ("wrong_role", {"from_agent": "worker-alpha", "role": "lead"}),
+    ):
+        try:
+            cns_board.post_message(repo_dir, message="spoof test", channel="status", **kwargs)
+            return False, f"S4 failed to reject spoofed sender ({label})"
+        except cns_board.BoardPolicyError:
+            pass
+
+    # Concurrent multi-thread max_sends=2 enforcement under board_lock (zero overshoot).
+    def _try_post(idx: int) -> bool:
+        try:
+            cns_board.post_message(
+                repo_dir,
+                from_agent="worker-alpha",
+                message=f"race message {idx}",
+                channel="status",
+            )
+            return True
+        except cns_board.BoardPolicyError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        post_outcomes = list(executor.map(_try_post, range(6)))
+    allowed_posts = sum(1 for ok in post_outcomes if ok)
+    denied_posts = sum(1 for ok in post_outcomes if not ok)
+    if allowed_posts != 2 or denied_posts != 4:
+        return False, f"concurrent max_sends overshoot/undershoot: allowed={allowed_posts} denied={denied_posts}"
+
+    # human_owner override bypasses exhausted agent cap.
+    owner_msg = cns_board.post_message(
+        repo_dir,
+        from_agent="project-owner",
+        sender_type="human_owner",
+        message="owner override status",
+        channel="status",
+    )
+    if not owner_msg or not owner_msg.get("owner_override"):
+        return False, f"human_owner override failed: {owner_msg}"
+
+    # cns_pods PRIV-06 scope monotonicity.
+    pod_cfg = {
+        "pods": {
+            "pods": {
+                "cloud-w1": {"trust_tier": "untrusted_cloud_worker", "allowed_scopes": ["public", "local_private"]},
+            }
+        }
+    }
+    ok_priv, _ = cns_pods.check_pod_topology_scope_edge(pod_cfg, src_scope="local_private", dst_pod="cloud-w1")
+    ok_pub, _ = cns_pods.check_pod_topology_scope_edge(pod_cfg, src_scope="public", dst_pod="cloud-w1")
+    if ok_priv or not ok_pub:
+        return False, f"cns_pods PRIV-06 monotonicity failed: local_private={ok_priv} public={ok_pub}"
+
+    # Jump Consistent Hash replica pinning -> saturation failover -> circuit failover -> recovery.
+    router = cns_replica_router.ReplicaPoolRouter(
+        [
+            cns_replica_router.ReplicaSpec(
+                replica_id="rep-a", provider="vllm", model="qwen-sim", base_url="http://127.0.0.1:18201/v1", max_slots=1
+            ),
+            cns_replica_router.ReplicaSpec(
+                replica_id="rep-b", provider="vllm", model="qwen-sim", base_url="http://127.0.0.1:18202/v1", max_slots=1
+            ),
+            cns_replica_router.ReplicaSpec(
+                replica_id="rep-c", provider="vllm", model="qwen-sim", base_url="http://127.0.0.1:18203/v1", max_slots=1
+            ),
+        ],
+        circuit_breaker_threshold=2,
+        circuit_breaker_cooldown_seconds=5.0,
+    )
+    d1 = router.route(scope_id="public", repo_id="sim-topology", affinity_key="kv-prefix-1", model_id="qwen-sim", now_ts=100.0)
+    primary_id = d1.primary_replica_id
+    if not d1.ok or not d1.affinity_hit:
+        return False, f"initial Jump Hash route failed: {d1}"
+    # Saturation failover while primary slot is held.
+    d_sat = router.route(scope_id="public", repo_id="sim-topology", affinity_key="kv-prefix-1", model_id="qwen-sim", now_ts=100.5)
+    if not d_sat.ok or not d_sat.failover or d_sat.replica_id == primary_id:
+        return False, f"saturation failover failed: {d_sat}"
+    router.release_slot(d1.replica_id)
+    router.release_slot(d_sat.replica_id)
+    # Deterministic stickiness when primary is free again.
+    d_sticky = router.route(scope_id="public", repo_id="sim-topology", affinity_key="kv-prefix-1", model_id="qwen-sim", now_ts=100.8)
+    if not d_sticky.ok or not d_sticky.affinity_hit or d_sticky.replica_id != primary_id:
+        return False, f"sticky Jump Hash pin failed: {d_sticky}"
+    router.release_slot(d_sticky.replica_id)
+    # Circuit-breaker open failover -> recovery after cooldown + success.
+    router.record_failure(primary_id, now_ts=101.0)
+    router.record_failure(primary_id, now_ts=101.5)
+    d_cb = router.route(scope_id="public", repo_id="sim-topology", affinity_key="kv-prefix-1", model_id="qwen-sim", now_ts=102.0)
+    if not d_cb.ok or not d_cb.failover or d_cb.replica_id == primary_id:
+        return False, f"circuit-open failover failed: {d_cb}"
+    router.release_slot(d_cb.replica_id)
+    # After cooldown, primary transitions circuit_open -> degraded (failover while healthy backup exists),
+    # then record_success restores healthy sticky affinity on primary.
+    d_half = router.route(scope_id="public", repo_id="sim-topology", affinity_key="kv-prefix-1", model_id="qwen-sim", now_ts=110.0)
+    if not d_half.ok:
+        return False, f"half-open route after cooldown failed: {d_half}"
+    router.release_slot(d_half.replica_id)
+    router.record_success(primary_id)
+    d_rec = router.route(scope_id="public", repo_id="sim-topology", affinity_key="kv-prefix-1", model_id="qwen-sim", now_ts=110.5)
+    if not d_rec.ok or d_rec.replica_id != primary_id or not d_rec.affinity_hit:
+        return False, f"replica recovery after record_success failed: {d_rec}"
+    router.release_slot(d_rec.replica_id)
+
+    # FinOps replica prefix-cache telemetry.
+    cns_finops.record_replica_telemetry(
+        repo_dir, replica_id=primary_id, model="qwen-sim", provider="vllm",
+        prompt_tokens=1000, cached_tokens=800, affinity_hit=True, failover=False, now_epoch=110.0,
+    )
+    cns_finops.record_replica_telemetry(
+        repo_dir, replica_id=primary_id, model="qwen-sim", provider="vllm",
+        prompt_tokens=1000, cached_tokens=900, affinity_hit=True, failover=False, now_epoch=111.0,
+    )
+    cns_finops.record_replica_telemetry(
+        repo_dir, replica_id=d_cb.replica_id, model="qwen-sim", provider="vllm",
+        prompt_tokens=500, cached_tokens=0, affinity_hit=False, failover=True, now_epoch=112.0,
+    )
+    tel = cns_finops.summarize_replica_cache_telemetry(repo_dir, now_epoch=115.0)
+    if (
+        tel["total_calls"] != 3
+        or tel["prefix_cache_hit_pct"] != 68.0
+        or tel["affinity_stickiness_pct"] != 66.7
+        or tel["estimated_prompt_tokens_saved"] != 1700
+        or tel["failover_count"] != 1
+    ):
+        return False, f"FinOps replica telemetry mismatch: {tel}"
+
+    # Private-LAN YAML rejection & cloud metadata hard-block.
+    try:
+        cns_replica_router.reject_untrusted_lan_pin_fields(
+            {"allow_private_lan_replicas": True}, source="cns_repo_config.yaml"
+        )
+        return False, "reject_untrusted_lan_pin_fields failed to reject tracked YAML key"
+    except cns_replica_router.ReplicaSecurityError:
+        pass
+
+    for bad_url in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+    ):
+        egress_ok, lan_ok, _ = cns_replica_router.validate_replica_endpoint_offline(
+            cns_replica_router.ReplicaSpec(replica_id="bad-meta", base_url=bad_url)
+        )
+        if egress_ok or lan_ok:
+            return False, f"cloud metadata endpoint was not hard-blocked: {bad_url}"
+
+    return (
+        True,
+        f"chord_edges={len(topo.chord_edges)}, max_sends=2/6, owner_override=ok, "
+        f"primary={primary_id}, cache_hit={tel['prefix_cache_hit_pct']}%, "
+        f"stickiness={tel['affinity_stickiness_pct']}%, saved={tel['estimated_prompt_tokens_saved']}",
+    )
+
+
 def run_sim_lab(
     *,
     python_executable: str | None = None,
@@ -4278,20 +4808,23 @@ def run_sim_lab(
     ``suite="extended"`` runs the 7 core scenarios plus 6 extended scenarios (13 total).
     ``suite="cloud"`` runs the 2 universal cloud Mode A/B scenarios (2 total).
     ``suite="adaptive"`` runs the 6 adaptive orchestration, Lean 4 & pod-failover scenarios (6 total).
-    ``suite="all"`` runs core + extended + cloud + adaptive (21 total).
+    ``suite="micro_swarm"`` runs the 2 micro-swarm, topology & replica-affinity scenarios (2 total).
+    ``suite="all"`` runs core + extended + cloud + adaptive + micro_swarm (23 total).
     ``suite="multi_silo"`` runs only ``multi_silo_substrate_isolation`` (1 scenario).
     """
     clean_suite = str(suite or "core").strip().lower()
-    if clean_suite not in ("core", "extended", "all", "multi_silo", "cloud", "adaptive"):
+    if clean_suite not in ("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm"):
         raise SimLabError(
-            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all, multi_silo, cloud, adaptive"
+            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all, multi_silo, cloud, adaptive, micro_swarm"
         )
     include_extended = clean_suite in ("extended", "all")
     include_cloud = clean_suite in ("cloud", "all")
     include_adaptive = clean_suite in ("adaptive", "all")
+    include_micro_swarm = clean_suite in ("micro_swarm", "all")
     only_multi_silo = clean_suite == "multi_silo"
     only_cloud = clean_suite == "cloud"
     only_adaptive = clean_suite == "adaptive"
+    only_micro_swarm = clean_suite == "micro_swarm"
 
     py_exe = str(python_executable or sys.executable)
     t_total_start = time.monotonic()
@@ -4345,6 +4878,23 @@ def run_sim_lab(
                     "cloud_mode_b_ttl_token_and_priv06_fence",
                     "Cloud Mode B (TTL/ceiling/bind-card/PRIV-06/solo fencing/auto-revoke)",
                     lambda: _scenario_cloud_mode_b_ttl_token_and_priv06_fence(
+                        tmp_root, sim_home=sim_home
+                    ),
+                ),
+            ]
+        elif only_micro_swarm:
+            plan = [
+                (
+                    "micro_swarm_burst_quarantine_and_budget",
+                    "Micro-Swarm Burst, Slots, Schema/MAX_TOKENS, Spend Cap, Kill-Switch, PRIV-06 & S5 Fence",
+                    lambda: _scenario_micro_swarm_burst_quarantine_and_budget(
+                        tmp_root, sim_home=sim_home
+                    ),
+                ),
+                (
+                    "topology_enforcement_and_replica_affinity",
+                    "Topology YAML, S4 Sender Binding, max_sends Race, PRIV-06 Pods, Jump Hash & FinOps",
+                    lambda: _scenario_topology_enforcement_and_replica_affinity(
                         tmp_root, sim_home=sim_home
                     ),
                 ),
@@ -4547,6 +5097,25 @@ def run_sim_lab(
                         ),
                     ]
                 )
+            if include_micro_swarm:
+                plan.extend(
+                    [
+                        (
+                            "micro_swarm_burst_quarantine_and_budget",
+                            "Micro-Swarm Burst, Slots, Schema/MAX_TOKENS, Spend Cap, Kill-Switch, PRIV-06 & S5 Fence",
+                            lambda: _scenario_micro_swarm_burst_quarantine_and_budget(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
+                        (
+                            "topology_enforcement_and_replica_affinity",
+                            "Topology YAML, S4 Sender Binding, max_sends Race, PRIV-06 Pods, Jump Hash & FinOps",
+                            lambda: _scenario_topology_enforcement_and_replica_affinity(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
+                    ]
+                )
 
         for sc_id, sc_name, fn in plan:
             t0 = time.monotonic()
@@ -4587,11 +5156,14 @@ def run_sim_lab(
     elif only_cloud:
         expected_count = 2
         suite_label = "cloud"
+    elif only_micro_swarm:
+        expected_count = 2
+        suite_label = "micro_swarm"
     elif only_adaptive:
         expected_count = 6
         suite_label = "adaptive"
     elif clean_suite == "all":
-        expected_count = 21
+        expected_count = 23
         suite_label = "all"
     elif include_extended:
         expected_count = 13

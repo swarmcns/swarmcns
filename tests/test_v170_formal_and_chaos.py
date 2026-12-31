@@ -382,12 +382,16 @@ def test_tla_kill_switch_spec_invariants_and_12_configs() -> None:
         assert primed | unchanged == all_vars, f"{act} missing vars: {all_vars - (primed | unchanged)}"
 
     configs = run_tlc.discover_configs(TLA_DIR)
-    assert len(configs) == 51
+    assert len(configs) == 55
     by_name = {c["config"].name: c["expected"] for c in configs}
     assert by_name["CnsAutopilotKillSwitch_Fixed.cfg"] == "pass"
     assert by_name["CnsAutopilotKillSwitch_Buggy.cfg"] == "fail"
     assert by_name["CnsStaleLockRace_Fixed.cfg"] == "pass"
     assert by_name["CnsStaleLockRace_Buggy.cfg"] == "fail"
+    assert by_name["CnsMicroSwarmBackpressure_Fixed.cfg"] == "pass"
+    assert by_name["CnsMicroSwarmBackpressure_Buggy.cfg"] == "fail"
+    assert by_name["CnsTopologyBudgetEnforcement_Fixed.cfg"] == "pass"
+    assert by_name["CnsTopologyBudgetEnforcement_Buggy.cfg"] == "fail"
     assert len(run_tlc.KNOWN_TLA_MODULES) == 23
 
     proc = subprocess.run(
@@ -400,7 +404,7 @@ def test_tla_kill_switch_spec_invariants_and_12_configs() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 51
+    assert len(payload["configs"]) == 55
 
 
 # ---------------------------------------------------------------------------

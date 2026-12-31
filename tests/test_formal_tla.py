@@ -279,6 +279,10 @@ def test_run_tlc_discover_and_list() -> None:
         "CnsPodFailoverFencing_IndInv.cfg": "pass",
         "CnsCrossRepoTransfer_Buggy.cfg": "fail",
         "CnsCrossRepoTransfer_Fixed.cfg": "pass",
+        "CnsMicroSwarmBackpressure_Buggy.cfg": "fail",
+        "CnsMicroSwarmBackpressure_Fixed.cfg": "pass",
+        "CnsTopologyBudgetEnforcement_Buggy.cfg": "fail",
+        "CnsTopologyBudgetEnforcement_Fixed.cfg": "pass",
     }
 
     assert "CnsMultiMountLeaseFencing" in run_tlc.KNOWN_TLA_MODULES
@@ -303,7 +307,7 @@ def test_run_tlc_discover_and_list() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 51
+    assert len(payload["configs"]) == 55
 
 
 def test_tla_indinv_symmetry_and_liveness_declarations() -> None:

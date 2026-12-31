@@ -372,9 +372,9 @@ def test_docs_faq_and_handbooks_counts_and_brand_sync() -> None:
     faq = (ROOT / "docs" / "FAQ.md").read_text(encoding="utf-8")
     assert "(`/cns`, `/cns-status`" in faq
     assert "(`/eos`" not in faq
-    assert "48/48/2/7/14/20/90/92" in faq
-    assert "`92` typed tools" in faq
-    assert "`87` offline tools" in faq
+    assert "50/50/2/7/14/20/92/95" in faq
+    assert "`95` typed tools" in faq
+    assert "`89` offline tools" in faq
     assert "examples/advanced-test-lab/run_lab.py" in faq
     assert "--unpause-board" in faq
 

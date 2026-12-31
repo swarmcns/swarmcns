@@ -431,6 +431,7 @@ def test_mcp_2025_06_18_annotations_and_structured_content(tmp_path: Path) -> No
         "cns_email_send_outbound",
         "cns_email_process_owner",
         "cns_openapi_call",
+        "cns_micro_swarm_run",
     }
     for t in tools_res:
         assert "outputSchema" not in t  # no tools/list bloat
