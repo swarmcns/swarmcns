@@ -8,14 +8,16 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
-| S2 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **9** | **0** | **0** | **0** | **0** | **0** | **0** | **9** |
+| S1 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 5 |
+| S2 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **9** | **0** | **0** | **0** | **9** |
 
 ## Spec coverage
 
-_No card cites a spec yet._
+| Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
+|---|---|---|---|---|
+| 076_001_MSA_CRUCIBLE_AND_ARCHITECTURE | 076_001_MSA_CRUCIBLE_AND_ARCHITECTURE: 9 of 9 done | — | — | S1-01, S1-02, S1-03, S1-04, S1-05, S2-01, S2-02, S2-03, S3-01 |
 
 ## Cards
 
@@ -23,22 +25,22 @@ _No card cites a spec yet._
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Zero-Cost Scale & Workload Advisor (cns hints, cns next, cns doctor DOC-25) | todo | — | — | — | — | — |
-| [S1-02](../work/S1-02.md) | Opt-In Autopilot Micro-Swarm Step Routing, Quarantine & Kill-Switch Gate | todo | — | — | — | — | — |
-| [S1-03](../work/S1-03.md) | Neutral Core SPI v1.4-min: Pinned Python >=3.10 Runtime, SPI v1.3 Context/CSRF Fixes & Portfolio Tabs | todo | — | — | — | — | — |
-| [S1-04](../work/S1-04.md) | Mirror Hub v1.3 topology_preset & micro_swarm_rubric in cns/hub.yaml Schema & cns join | todo | — | — | — | — | — |
-| [S1-05](../work/S1-05.md) | Native Reactive Repo Subloop: kqueue/inotify Board Watcher Heartbeat, Ship-Check Unread-HOLD Barrier & Shipped Rules | todo | — | — | — | — | — |
+| [S1-01](../work/S1-01.md) | Zero-Cost Scale & Workload Advisor (cns hints, cns next, cns doctor DOC-25) | done | — | — | — | — | — |
+| [S1-02](../work/S1-02.md) | Opt-In Autopilot Micro-Swarm Step Routing, Quarantine & Kill-Switch Gate | done | — | — | — | — | — |
+| [S1-03](../work/S1-03.md) | Neutral Core SPI v1.4-min: Pinned Python >=3.10 Runtime, SPI v1.3 Context/CSRF Fixes & Portfolio Tabs | done | — | — | — | — | — |
+| [S1-04](../work/S1-04.md) | Mirror Hub v1.3 topology_preset & micro_swarm_rubric in cns/hub.yaml Schema & cns join | done | — | — | — | — | — |
+| [S1-05](../work/S1-05.md) | Native Reactive Repo Subloop: kqueue/inotify Board Watcher Heartbeat, Ship-Check Unread-HOLD Barrier & Shipped Rules | done | — | — | — | — | — |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | Code-Generated Lean 4 Gate Matrices (#120-#122), TLA+ #26, /bin/zsh Sim-Lab Scenarios & AST Ratchets | todo | — | — | — | — | S1-01, S1-02, S1-03, S1-05 |
-| [S2-02](../work/S2-02.md) | 14-Locale RTL Dashboard UI: Progressive Scale Advisor Banner & Portfolio Extension Tabs/Diagnostics | todo | — | — | — | — | S1-01, S1-03 |
-| [S2-03](../work/S2-03.md) | Full Pre-Push Docs, Assistant Knowledge, Handbooks, 14 docs/i18n Front Doors & v2.18.0 Manifest Sync | todo | — | — | — | — | S1-01, S1-02, S1-03, S1-04, S1-05, S2-01, S2-02 |
+| [S2-01](../work/S2-01.md) | Code-Generated Lean 4 Gate Matrices (#120-#123), TLA+ #26, $0 Sim-Lab Scenarios & AST Ratchets | done | — | — | — | — | S1-01, S1-02, S1-03, S1-05 |
+| [S2-02](../work/S2-02.md) | 14-Locale RTL Dashboard UI: Progressive Scale Advisor Banner & Portfolio Extension Tabs/Diagnostics | done | — | — | — | — | S1-01, S1-03 |
+| [S2-03](../work/S2-03.md) | Full Pre-Push Docs, Assistant Knowledge, Handbooks, 14 docs/i18n Front Doors & v2.18.0 Manifest Sync | done | — | — | — | — | S1-01, S1-02, S1-03, S1-04, S1-05, S2-01, S2-02 |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Multi-Plane Cross-Seam Bug Hunt, Full Pytest, Cold Cross-Model Verifier PASS & Gate 5B Live QA | todo | — | — | — | — | S2-01, S2-02, S2-03 |
+| [S3-01](../work/S3-01.md) | Multi-Plane Cross-Seam Bug Hunt, Full Pytest, Cold Cross-Model Verifier PASS & Gate 5B Live QA | done | — | — | — | — | S2-01, S2-02, S2-03 |

@@ -4,15 +4,7 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [S1-01](../work/S1-01.md) — Zero-Cost Scale & Workload Advisor (cns hints, cns next, cns doctor DOC-25)
-- [S1-02](../work/S1-02.md) — Opt-In Autopilot Micro-Swarm Step Routing, Quarantine & Kill-Switch Gate
-- [S1-03](../work/S1-03.md) — Neutral Core SPI v1.4-min: Pinned Python >=3.10 Runtime, SPI v1.3 Context/CSRF Fixes & Portfolio Tabs
-- [S1-04](../work/S1-04.md) — Mirror Hub v1.3 topology_preset & micro_swarm_rubric in cns/hub.yaml Schema & cns join
-- [S1-05](../work/S1-05.md) — Native Reactive Repo Subloop: kqueue/inotify Board Watcher Heartbeat, Ship-Check Unread-HOLD Barrier & Shipped Rules
+_None._
 
 ## In progress
 
@@ -28,45 +20,8 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-4 cards: S1-01 (todo) → S2-01 (todo) → S2-03 (todo) → S3-01 (todo)
+_No open cards._
 
 ## Graph (open cards only; done and dropped cards omitted)
 
-```mermaid
-graph TD
-  classDef todo fill:#ffffff,stroke:#888888
-  classDef in_progress fill:#dbeafe,stroke:#1d4ed8
-  classDef blocked fill:#fee2e2,stroke:#b91c1c
-  classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    S1_01["S1-01 · Zero-Cost Scale & Workload Advisor (cns hints, cns next, cn…"]:::todo
-    S1_02["S1-02 · Opt-In Autopilot Micro-Swarm Step Routing, Quarantine & Kil…"]:::todo
-    S1_03["S1-03 · Neutral Core SPI v1.4-min: Pinned Python >=3.10 Runtime, SP…"]:::todo
-    S1_04["S1-04 · Mirror Hub v1.3 topology_preset & micro_swarm_rubric in cns…"]:::todo
-    S1_05["S1-05 · Native Reactive Repo Subloop: kqueue/inotify Board Watcher…"]:::todo
-  end
-  subgraph stage_S2 [S2]
-    S2_01["S2-01 · Code-Generated Lean 4 Gate Matrices (#120-#122), TLA+ #26,…"]:::todo
-    S2_02["S2-02 · 14-Locale RTL Dashboard UI: Progressive Scale Advisor Banne…"]:::todo
-    S2_03["S2-03 · Full Pre-Push Docs, Assistant Knowledge, Handbooks, 14 docs…"]:::todo
-  end
-  subgraph stage_S3 [S3]
-    S3_01["S3-01 · Multi-Plane Cross-Seam Bug Hunt, Full Pytest, Cold Cross-Mo…"]:::todo
-  end
-  S1_01 --> S2_01
-  S1_02 --> S2_01
-  S1_03 --> S2_01
-  S1_05 --> S2_01
-  S1_01 --> S2_02
-  S1_03 --> S2_02
-  S1_01 --> S2_03
-  S1_02 --> S2_03
-  S1_03 --> S2_03
-  S1_04 --> S2_03
-  S1_05 --> S2_03
-  S2_01 --> S2_03
-  S2_02 --> S2_03
-  S2_01 --> S3_01
-  S2_02 --> S3_01
-  S2_03 --> S3_01
-```
+_No open cards._

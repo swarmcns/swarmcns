@@ -1,7 +1,7 @@
 ---
 id: EPIC_076_MSA
 title: "Autopilot Micro-Swarm, Scale Advisor, Core SPI v1.4, Hub v1.3 Schema & Reactive Watch (v2.18.0)"
-status: active
+status: complete
 scope: "Zero-cost scale/workload advisor (hints/next/doctor), opt-in Autopilot micro-swarm step routing, neutral Core SPI v1.4-min (pinned Python >=3.10 runtime, SPI v1.3 context/CSRF fixes, portfolio tabs), Hub v1.3 schema mirror, native kqueue/inotify board watcher heartbeat & Pre-Push Unread-HOLD barrier, Lean 4/TLA+ proofs, Sim-Lab, and 14-locale UI/docs."
 supersedes: []
 superseded_by: []
@@ -17,21 +17,24 @@ created: "2026-12-30"
 
 ## Goal and north star
 
-<What this epic delivers and why, in a few lines. The measure that says it worked.>
+Deliver `v2.18.0`: a zero-cost read-only Scale & Workload Advisor (`cns hints`, `cns next`, `cns doctor` `DOC-25`, Tier-0 hidden Dashboard banner), opt-in Autopilot `micro_swarm` step routing under strict spend/quarantine/kill-switch/human-approval guardrails, neutral Core Plugin SPI `v1.4-min` (pinned non-symlink Python `>=3.10` runtime, SPI `v1.3` context/CSRF fixes, `scope="portfolio"` tabs + domain-separated CSRF + per-repo trust quarantine), Hub `v1.3` schema mirror (`topology_preset`, `micro_swarm_rubric`), native `kqueue`/`inotify` reactive board watcher with live presence heartbeat & deterministic Pre-Push Unread-HOLD barrier (exit code `12`), plus `repo_private` recall-scope preservation and example PII hygiene.
 
 ## Scope and non-goals
 
-- In scope: <...>
-- Not in scope: <...>
-- Interface with other epics: <which epic owns what, how the two meet (a contract card, a shared table), or "none". Cards that move to or from another epic keep `moved_to` and are named in Key facts.>
+- In scope: `S1-01..S1-05` core implementations, `S2-01` Lean 4 `#120–#123` + TLA+ `#26` + `$0` Sim-Lab + AST ratchets, `S2-02` 14-locale RTL Dashboard UI, `S2-03` full docs/handbooks/assistant/14-locale `docs/i18n/` + `2.18.0` manifest sync, `S3-01` Cross-Seam Bug Hunt, full pytest, Cold Cross-Model `@verifier` PASS, and Gate 5B live QA.
+- Not in scope: Granting micro-swarm outputs direct write/claim/mutation authority; commercial or private extension payloads inside public Fair-Source Core.
+- Interface with other epics: Builds on `EPIC_074_MST` (`v2.17.0` micro-swarm, topology, and replica pool primitives) and Hub Protocol `v1.3` (`docs/schemas/hub-protocol-v1.schema.json`).
 
 ## Standing rules
 
-<!-- Rules specific to THIS epic, quoted verbatim in every agent brief (`epic.py brief`). Point to a workspace rule by name instead of restating it. Delete this comment and write the rules; until then every brief warns that there are none. Repository-wide rules belong in AGENTS.md and the configurable safety footer `framework/footers/portable.md`. No authorization is inferred from a template. -->
+- Follow repository `AGENTS.md`, `docs/DOCS_STYLE_GUIDE.md`, and `docs/RELEASE_PLAYBOOK.md` Gates 0–6.
+- Zero network calls and zero noise below thresholds in Scale Advisor; fail-closed kill-switch, atomic spend reserve, `PRIV-06` remote clamping, `S5` `<untrusted_micro_swarm>` quarantine, and zero mutation authority in Autopilot micro-swarm steps.
+- Maintain 100% neutral Fair-Source Core (no private/commercial references or local filesystem paths in tracked public files).
 
 ## Specs
 
-<!-- Specs of this epic, by id with suffix (SPEC_NNN_XXX). Cards cite them with `spec:`; mark each work section in a spec with an eos:work comment on or just under its heading (or list it in the spec's front matter `work_sections`) so `validate` can check every one has a card. -->
+- `076_000_MSA` (`076_000_MSA_MASTER_ORCHESTRATION.md`)
+- `076_001_MSA` (`076_001_MSA_CRUCIBLE_AND_ARCHITECTURE.md`)
 
 ## Where things live
 
