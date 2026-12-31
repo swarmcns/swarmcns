@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "件数",
   "micro_swarm.dry_run_readonly": "ドライラン見積には書き込み可能なライブサーバーが必要です。",
   "micro_swarm.dry_run_result": "{count} 件 · 推定 {tokens} トークン · {cost} · ネットワーク通信 0 回",
+  "micro_swarm.dry_run_result_with_history": "{count} 件 · 最大: {tokens} トークン ({cost}) · 過去平均: {hist_tokens} トークン ({hist_cost}, n={runs}) · ネットワーク通信 0 回",
   "micro_swarm.explain_body": "マイクロスウォームは小型モデルの高並列バースト（トリアージ、選別、評価ルーブリック、アンサンブル、レッドチーム、デュエル比較ボット）を既定ではドライランのみで実行します。すべての出力は自律的な書き込み権限のない非信頼データとして隔離されます。",
   "micro_swarm.explain_btn": "詳しく説明",
   "micro_swarm.explain_title": "マイクロスウォームバーストの説明",

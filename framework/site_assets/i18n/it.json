@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "Elementi",
   "micro_swarm.dry_run_readonly": "Per la stima in simulazione è necessario un server attivo scrivibile.",
   "micro_swarm.dry_run_result": "{count} elementi · {tokens} token stim. · {cost} · 0 chiamate di rete",
+  "micro_swarm.dry_run_result_with_history": "{count} elementi · Caso peggiore: {tokens} token ({cost}) · Media stor.: {hist_tokens} token ({hist_cost}, n={runs}) · 0 chiamate di rete",
   "micro_swarm.explain_body": "I micro-sciami eseguono raffiche ad alta concorrenza su piccoli modelli (triage, selezione, rubriche, ensemble, red-teaming e bot di duello) solo in simulazione per impostazione predefinita, salvo attivazione esplicita. Ogni output è isolato come dato non attendibile senza autorità autonoma di scrittura.",
   "micro_swarm.explain_btn": "Spiega",
   "micro_swarm.explain_title": "Come funzionano le raffiche di micro-sciame",

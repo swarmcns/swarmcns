@@ -28190,6 +28190,120 @@ def _auto_sync_board_best_effort(
         return None
 
 
+def _check_screenshot_freshness_advisory(
+    repo_root: Path,
+    *,
+    base: str | None = None,
+    head: str | None = None,
+) -> dict[str, Any] | None:
+    """Return a non-blocking advisory when ``framework/site_assets/`` changed without ``docs/images/``.
+
+    Applies only when both ``framework/site_assets/`` and ``docs/images/`` exist
+    inside ``repo_root`` (zero noise on consuming repositories).
+    """
+    site_assets_dir = repo_root / "framework" / "site_assets"
+    docs_images_dir = repo_root / "docs" / "images"
+    if not site_assets_dir.is_dir() or not docs_images_dir.is_dir():
+        return None
+
+    clean_base = str(base or "").strip() or None
+    clean_head = str(head or "").strip() or None
+    changed_paths: set[str] = set()
+    diff_labels: list[str] = []
+
+    def _collect_git_lines(git_args: list[str]) -> bool:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), *git_args],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except Exception:  # noqa: BLE001
+            return False
+        if proc.returncode != 0:
+            return False
+        for raw_line in proc.stdout.splitlines():
+            clean = raw_line.strip().replace("\\", "/")
+            if clean:
+                changed_paths.add(clean)
+        return True
+
+    def _collect_porcelain() -> None:
+        try:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_root),
+                    "status",
+                    "--porcelain",
+                    "--",
+                    "framework/site_assets",
+                    "docs/images",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except Exception:  # noqa: BLE001
+            return
+        if proc.returncode != 0:
+            return
+        for raw_line in proc.stdout.splitlines():
+            if len(raw_line) < 4:
+                continue
+            path_part = raw_line[3:].strip()
+            if " -> " in path_part:
+                path_part = path_part.split(" -> ", 1)[1].strip()
+            if path_part.startswith('"') and path_part.endswith('"'):
+                path_part = path_part[1:-1]
+            clean = path_part.replace("\\", "/")
+            if clean:
+                changed_paths.add(clean)
+
+    if clean_base:
+        eff_head = clean_head or "HEAD"
+        if _collect_git_lines(["diff", "--name-only", f"{clean_base}..{eff_head}"]):
+            diff_labels.append(f"{clean_base}..{eff_head}")
+        if eff_head == "HEAD":
+            _collect_porcelain()
+    else:
+        if _collect_git_lines(["diff", "--name-only", "origin/main..HEAD"]):
+            diff_labels.append("origin/main..HEAD")
+        if clean_head in (None, "HEAD"):
+            _collect_git_lines(["diff", "--name-only"])
+            _collect_git_lines(["diff", "--cached", "--name-only"])
+            _collect_porcelain()
+            if not diff_labels:
+                diff_labels.append("working-tree")
+
+    site_assets_changed = sorted(
+        p for p in changed_paths if p.startswith("framework/site_assets/")
+    )
+    docs_images_changed = sorted(
+        p for p in changed_paths if p.startswith("docs/images/")
+    )
+    if not site_assets_changed or docs_images_changed:
+        return None
+    return {
+        "id": "screenshot-freshness",
+        "severity": "advisory",
+        "blocking": False,
+        "message": (
+            f"framework/site_assets/ changed ({len(site_assets_changed)} file(s)) "
+            "without updating docs/images/*.png; regenerate and visually inspect "
+            "affected Dashboard screenshots before release (docs/RELEASE_PLAYBOOK.md Gate 3)."
+        ),
+        "site_assets_files": site_assets_changed[:20],
+        "site_assets_count": len(site_assets_changed),
+        "docs_images_count": 0,
+        "diff_range": "+".join(diff_labels) if diff_labels else "unknown",
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     eff_argv = list(sys.argv[1:] if argv is None else argv)
     if eff_argv == ["--version"]:
@@ -29901,6 +30015,18 @@ def _main_bound(
             except Exception as exc:  # noqa: BLE001
                 _record_gate("board", False, f"error: {exc}", error_count=1)
 
+            sc_advisories: list[dict[str, Any]] = []
+            try:
+                _sf_adv = _check_screenshot_freshness_advisory(
+                    repo_root,
+                    base=getattr(args, "base", None),
+                    head=getattr(args, "head", None),
+                )
+                if _sf_adv is not None:
+                    sc_advisories.append(_sf_adv)
+            except Exception:  # noqa: BLE001
+                pass
+
             passed_cnt = sum(1 for g in sc_gates if g["ok"])
             failed_cnt = len(sc_gates) - passed_cnt
             eff_exit_code = 0 if failed_cnt == 0 else (12 if board_hold_exit_12 else 1)
@@ -29914,6 +30040,7 @@ def _main_bound(
                 "passed_count": passed_cnt,
                 "failed_count": failed_cnt,
                 "gates": sc_gates,
+                "advisories": sc_advisories,
             }
             if args.as_json:
                 print(json.dumps(sc_payload, indent=2))
@@ -29927,6 +30054,8 @@ def _main_bound(
                 for g in sc_gates:
                     tag = "PASS" if g["ok"] else "FAIL"
                     print(f"  [{tag}] {g['name']:14s} {g['summary']}")
+                for adv in sc_advisories:
+                    print(f"  [ADVISORY] {adv['id']} {adv['message']}")
                 if board_barrier_text:
                     print("")
                     print(board_barrier_text)
@@ -34264,11 +34393,21 @@ def _main_bound(
                 if args.as_json:
                     print(json.dumps(out_run, indent=2))
                 else:
+                    hist_est = ((out_run.get("estimate") or {}).get("historical_estimate") or {})
+                    hist_suffix = ""
+                    if isinstance(hist_est, dict) and hist_est.get("available"):
+                        hist_usd = float(hist_est.get("estimated_cost_usd") or 0.0)
+                        hist_avg = float(hist_est.get("avg_output_tokens_per_item") or 0.0)
+                        hist_runs = int(hist_est.get("sample_runs") or 0)
+                        hist_suffix = (
+                            f" hist_avg_est_usd=${hist_usd:.6f}"
+                            f" (avg {hist_avg:.1f} out_tok/item, n={hist_runs} runs)"
+                        )
                     print(
                         f"micro-swarm {out_run['mode']} [{out_run['primitive']}]: "
                         f"ok={out_run['ok']} gate={out_run['gate_decision']} "
                         f"items={out_run['item_count']} succeeded={out_run['succeeded']} failed={out_run['failed']} "
-                        f"est_usd=${float(out_run.get('estimated_cost_usd', 0.0)):.6f}"
+                        f"est_usd=${float(out_run.get('estimated_cost_usd', 0.0)):.6f}{hist_suffix}"
                     )
                 return 0 if out_run.get("ok") else 1
             return 2

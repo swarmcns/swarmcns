@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "Items",
   "micro_swarm.dry_run_readonly": "Live writable server required for dry-run estimation.",
   "micro_swarm.dry_run_result": "{count} items · {tokens} est. tokens · {cost} · 0 network calls",
+  "micro_swarm.dry_run_result_with_history": "{count} items · Worst-case: {tokens} tokens ({cost}) · Hist. avg: {hist_tokens} tokens ({hist_cost}, n={runs}) · 0 network calls",
   "micro_swarm.explain_body": "Micro-swarms run high-concurrency small-model bursts (triage, screening, rubric judges, ensembles, red-teaming, and duel par-bots) strictly as dry-run first unless explicitly opted in. Every output is fenced as untrusted data with zero autonomous write authority.",
   "micro_swarm.explain_btn": "Explain This",
   "micro_swarm.explain_title": "Micro-Swarm Bursts Explained",

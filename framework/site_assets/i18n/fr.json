@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "Éléments",
   "micro_swarm.dry_run_readonly": "Un serveur actif en écriture est requis pour l'estimation en simulation.",
   "micro_swarm.dry_run_result": "{count} éléments · {tokens} jetons est. · {cost} · 0 appel réseau",
+  "micro_swarm.dry_run_result_with_history": "{count} éléments · Pire cas : {tokens} jetons ({cost}) · Moy. hist. : {hist_tokens} jetons ({hist_cost}, n={runs}) · 0 appel réseau",
   "micro_swarm.explain_body": "Les micro-essaims exécutent des rafales à forte concurrence sur petits modèles (tri, filtrage, évaluation par grille, ensembles, tests antagonistes et bots de duel) strictement en simulation par défaut sauf activation explicite. Chaque sortie est isolée comme donnée non fiable sans aucun droit d'écriture autonome.",
   "micro_swarm.explain_btn": "Expliquer",
   "micro_swarm.explain_title": "Comprendre les rafales de micro-essaim",

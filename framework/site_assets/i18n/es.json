@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "Elementos",
   "micro_swarm.dry_run_readonly": "Se requiere un servidor activo con escritura para estimar en simulación.",
   "micro_swarm.dry_run_result": "{count} elementos · {tokens} tokens est. · {cost} · 0 llamadas de red",
+  "micro_swarm.dry_run_result_with_history": "{count} elementos · Peor caso: {tokens} tokens ({cost}) · Prom. hist.: {hist_tokens} tokens ({hist_cost}, n={runs}) · 0 llamadas de red",
   "micro_swarm.explain_body": "Los micro-enjambres ejecutan ráfagas de alta concurrencia con modelos pequeños (triaje, filtrado, rúbricas, conjuntos, pruebas adversarias y bots de duelo) siempre en simulación por defecto salvo activación explícita. Cada salida queda aislada como dato no confiable sin permisos de escritura.",
   "micro_swarm.explain_btn": "Explicar esto",
   "micro_swarm.explain_title": "Cómo funcionan las ráfagas de micro-enjambre",

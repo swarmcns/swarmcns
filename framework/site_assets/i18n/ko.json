@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "항목 수",
   "micro_swarm.dry_run_readonly": "모의 실행 추정을 하려면 쓰기 가능한 라이브 서버가 필요합니다.",
   "micro_swarm.dry_run_result": "{count}개 항목 · 추정 {tokens} 토큰 · {cost} · 네트워크 호출 0회",
+  "micro_swarm.dry_run_result_with_history": "{count}개 항목 · 최악: {tokens} 토큰 ({cost}) · 과거 평균: {hist_tokens} 토큰 ({hist_cost}, n={runs}) · 네트워크 호출 0회",
   "micro_swarm.explain_body": "마이크로 스웜은 소형 모델 고병렬 버스트(분류, 선별, 루브릭 채점, 앙상블, 레드팀, 대결 비교 봇)를 명시적으로 활성화하지 않는 한 기본적으로 모의 실행으로만 동작합니다. 모든 출력은 자율 쓰기 권한이 없는 비신뢰 데이터로 격리됩니다.",
   "micro_swarm.explain_btn": "설명 보기",
   "micro_swarm.explain_title": "마이크로 스웜 버스트 안내",

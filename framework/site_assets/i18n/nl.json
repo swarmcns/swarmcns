@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "Onderdelen",
   "micro_swarm.dry_run_readonly": "Voor een proefrun-schatting is een beschrijfbare live-server vereist.",
   "micro_swarm.dry_run_result": "{count} items · {tokens} gesch. tokens · {cost} · 0 netwerkaanroepen",
+  "micro_swarm.dry_run_result_with_history": "{count} items · Maximaal: {tokens} tokens ({cost}) · Hist. gem.: {hist_tokens} tokens ({hist_cost}, n={runs}) · 0 netwerkaanroepen",
   "micro_swarm.explain_body": "Micro-zwermen voeren gelijktijdige bursts met kleine modellen uit (triage, screening, rubrieken, ensembles, red-teaming en duel-bots), standaard strikt als proefrun tenzij expliciet ingeschakeld. Elke uitvoer wordt geïsoleerd als onbetrouwbare data zonder autonome schrijfrechten.",
   "micro_swarm.explain_btn": "Uitleggen",
   "micro_swarm.explain_title": "Micro-zwermbursts uitgelegd",

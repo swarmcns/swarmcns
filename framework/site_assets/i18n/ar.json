@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "العناصر",
   "micro_swarm.dry_run_readonly": "يتطلب تقدير المحاكاة خادماً نشطاً قابلاً للكتابة.",
   "micro_swarm.dry_run_result": "{count} عنصر · {tokens} رمز تقديري · {cost} · 0 استدعاء شبكة",
+  "micro_swarm.dry_run_result_with_history": "{count} عنصر · أسوأ حالة: {tokens} رمز ({cost}) · المتوسط التاريخي: {hist_tokens} رمز ({hist_cost}، n={runs}) · 0 استدعاء شبكة",
   "micro_swarm.explain_body": "تشغّل الأسراب الدقيقة دُفعات متزامنة عالية من النماذج الصغيرة (الفرز، التصفية، التقييم، التصويت المجمّع، الاختبار العدائي وروبوتات المبارزة) كمحاكاة أولاً ما لم يتم تفعيلها صراحةً. تُعزل كل المخرجات كبيانات غير موثوقة بلا أي صلاحية كتابة تلقائية.",
   "micro_swarm.explain_btn": "اشرح هذا",
   "micro_swarm.explain_title": "شرح دُفعات السرب الدقيق",

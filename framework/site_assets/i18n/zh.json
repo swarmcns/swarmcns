@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "条目数",
   "micro_swarm.dry_run_readonly": "演练估算需要可写的实时服务器。",
   "micro_swarm.dry_run_result": "{count} 条 · 预估 {tokens} 令牌 · {cost} · 0 次网络调用",
+  "micro_swarm.dry_run_result_with_history": "{count} 条 · 最坏情况: {tokens} 令牌 ({cost}) · 历史均值: {hist_tokens} 令牌 ({hist_cost}, n={runs}) · 0 次网络调用",
   "micro_swarm.explain_body": "微集群以高并发运行小模型突发任务（分诊、筛选、评分量表、集成投票、红队审查和对决基线），除非显式启用，否则默认严格执行零网络演练。所有输出均被隔离为不可信数据，且不具备任何自主写入权限。",
   "micro_swarm.explain_btn": "说明",
   "micro_swarm.explain_title": "微集群突发说明",

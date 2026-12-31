@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "פריטים",
   "micro_swarm.dry_run_readonly": "נדרש שרת חי בר-כתיבה להערכת הרצת ניסיון.",
   "micro_swarm.dry_run_result": "{count} פריטים · {tokens} טוקנים משוערים · {cost} · 0 קריאות רשת",
+  "micro_swarm.dry_run_result_with_history": "{count} פריטים · תרחיש קיצון: {tokens} טוקנים ({cost}) · ממוצע היסטורי: {hist_tokens} טוקנים ({hist_cost}, n={runs}) · 0 קריאות רשת",
   "micro_swarm.explain_body": "מיקרו-נחילים מריצים פרצי מודלים קטנים במקביליות גבוהה (מיון, סינון, שופטי רובריקה, אנסמבל, צוות אדום ובוטי דו-קרב) כהרצת ניסיון בלבד כברירת מחדל אלא אם הופעלו במפורש. כל פלט מבודד כמידע לא מהימן ללא סמכות כתיבה אוטונומית.",
   "micro_swarm.explain_btn": "הסבר",
   "micro_swarm.explain_title": "הסבר על פרצי מיקרו-נחיל",

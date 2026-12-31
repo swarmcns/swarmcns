@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "Elemente",
   "micro_swarm.dry_run_readonly": "Für die Testlauf-Schätzung ist ein beschreibbarer Live-Server erforderlich.",
   "micro_swarm.dry_run_result": "{count} Elemente · {tokens} gesch. Tokens · {cost} · 0 Netzwerkaufrufe",
+  "micro_swarm.dry_run_result_with_history": "{count} Elemente · Max.: {tokens} Tokens ({cost}) · Hist. Ø: {hist_tokens} Tokens ({hist_cost}, n={runs}) · 0 Netzwerkaufrufe",
   "micro_swarm.explain_body": "Mikro-Schwärme führen hochparallele Kleinmodell-Bursts (Triage, Screening, Bewertungsrubriken, Ensembles, Red-Teaming und Duell-Bots) standardmäßig strikt als Testlauf aus, sofern nicht ausdrücklich aktiviert. Jede Ausgabe wird als nicht vertrauenswürdig ohne autonome Schreibrechte gekapselt.",
   "micro_swarm.explain_btn": "Erklären",
   "micro_swarm.explain_title": "Mikro-Schwarm-Bursts erklärt",

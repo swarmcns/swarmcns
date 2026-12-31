@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "項目數",
   "micro_swarm.dry_run_readonly": "模擬估算需要可寫入的即時伺服器。",
   "micro_swarm.dry_run_result": "{count} 項 · 預估 {tokens} 權杖 · {cost} · 0 次網路呼叫",
+  "micro_swarm.dry_run_result_with_history": "{count} 項 · 最壞情況: {tokens} 權杖 ({cost}) · 歷史平均: {hist_tokens} 權杖 ({hist_cost}, n={runs}) · 0 次網路呼叫",
   "micro_swarm.explain_body": "微叢集會以高併發執行小型模型突發任務（分流、篩選、評分量表、整合投票、紅隊演練與對決基準機器人），除非明確啟用，否則預設嚴格執行零網路模擬。所有輸出均會隔離為不可信資料，沒有任何自主寫入權限。",
   "micro_swarm.explain_btn": "說明此項",
   "micro_swarm.explain_title": "微叢集突發任務說明",

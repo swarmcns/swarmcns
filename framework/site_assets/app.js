@@ -45887,11 +45887,23 @@ cns board search "SummaryRecord"</code></pre>
           if (resultEl) {
             const est = payload.estimate;
             const costLbl = _mswFormatUsd(est.estimated_cost_usd);
-            resultEl.textContent = t("micro_swarm.dry_run_result", {
-              count: formatLocalizedNumber(Number(est.item_count || 0)),
-              tokens: formatLocalizedNumber(Number(est.estimated_total_tokens || 0)),
-              cost: costLbl,
-            });
+            const hist = est.historical_estimate;
+            if (hist && hist.available) {
+              resultEl.textContent = t("micro_swarm.dry_run_result_with_history", {
+                count: formatLocalizedNumber(Number(est.item_count || 0)),
+                tokens: formatLocalizedNumber(Number(est.estimated_total_tokens || 0)),
+                cost: costLbl,
+                hist_tokens: formatLocalizedNumber(Number(hist.estimated_total_tokens || 0)),
+                hist_cost: _mswFormatUsd(hist.estimated_cost_usd),
+                runs: formatLocalizedNumber(Number(hist.sample_runs || 0)),
+              });
+            } else {
+              resultEl.textContent = t("micro_swarm.dry_run_result", {
+                count: formatLocalizedNumber(Number(est.item_count || 0)),
+                tokens: formatLocalizedNumber(Number(est.estimated_total_tokens || 0)),
+                cost: costLbl,
+              });
+            }
           }
         } else {
           const errCode = String((payload && payload.error) || "error");

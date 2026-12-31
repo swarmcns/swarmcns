@@ -61,6 +61,14 @@ Whenever a release adds or modifies Dashboard UI, styles, templates, localizatio
 3. **Inspect every screenshot directly:** Open and visually inspect every captured PNG via `read_file` — never rely solely on text summaries or unit tests. Fix every visual, layout, truncation, contrast, RTL, or functional defect and re-verify until spotless. *(If any code/UI/config change is applied during visual QA remediation, re-run verification and a fresh Cold `@verifier` delta check before Gate 5.)*
 4. **Preserve final clean captures:** Save ONLY the final post-fix PNGs and a self-contained offline HTML showcase deck (`epic.py showcase build`) under gitignored `internal/screenshots/` (verifying `git ls-files internal/screenshots/` is empty) and update `internal/screenshots/README.md`.
 
+### Screenshot Freshness Gate (`docs/images/*.png`)
+
+Whenever a release or feature diff modifies `framework/site_assets/` in ways that alter visible Dashboard layout, tabs, modals, navigation, or chrome:
+
+1. **Regenerate affected screenshots:** Re-capture every affected `docs/images/*.png` image against `examples/showcase-demo` using the post-fix build so README/doc visuals match the shipped Dashboard.
+2. **Inspect directly (`visual-artifacts-qa`):** Open every regenerated `docs/images/*.png` via `read_file` to verify clean layout, readable contrast, zero truncation, zero console/network errors, and zero leaked local paths or secrets.
+3. **Verify advisory status:** `python3 framework/epic.py ship-check --strict --json` reports a non-blocking `screenshot-freshness` entry in top-level `advisories[]` whenever `framework/site_assets/` changed without updating `docs/images/`. For non-visual JS/comment/i18n-only changes, document the skip reason explicitly in `docs/VERIFICATION.md`.
+
 ---
 
 ## Gate 3B — Zero-Mock Stranger Real-CLI E2E & `$0` Sim-Lab Smoke Test
@@ -101,7 +109,7 @@ All documentation, version manifests, architecture/comparison maps, handbooks, f
    - **Consuming User Repositories:** Consuming projects using SwarmCNS should enforce their own repo-specific release runbook mechanically via `epic.py release-playbook init-playbook` + `epic.py release-playbook gate-check` (and optional `qa_gate.playbook_path`) so no human or agent release can bypass repo-specific documentation, verification, or sign-off steps.
 3. **Sync all 14 front-door translation files (`docs/i18n/`):**
    - Refresh all 14 files (`README.<lang>.md` and `QUICKSTART.<lang>.md` for `zh-CN`, `ja`, `ko`, `es`, `pt-BR`, `de`, `fr`) with exact canonical `<!-- cns-i18n-source-sha256: <sha256> -->` parity, zero broken anchors/links, zero BiDi characters, zero leaked internal IDs, and 100% parseable CLI fences before Gate 5/6.
-4. **Record exact verified results in `docs/VERIFICATION.md`:** Include exact pytest counts, Lean 4 module/theorem counts, TLA+ state counts, AST ratchet status, live visual QA summary, and untested limits.
+4. **Record exact verified results in `docs/VERIFICATION.md`:** Include exact pytest counts, Lean 4 module/theorem counts, TLA+ state counts, AST ratchet status, live visual QA summary, `docs/images/*.png` Screenshot Freshness Gate status (regenerated list or documented skip reason for non-visual changes), and untested limits.
 
 ---
 

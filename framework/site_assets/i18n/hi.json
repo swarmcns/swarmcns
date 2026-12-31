@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "आइटम",
   "micro_swarm.dry_run_readonly": "ड्राई-रन अनुमान के लिए लेखन-सक्षम लाइव सर्वर आवश्यक है।",
   "micro_swarm.dry_run_result": "{count} आइटम · {tokens} अनुमानित टोकन · {cost} · 0 नेटवर्क कॉल",
+  "micro_swarm.dry_run_result_with_history": "{count} आइटम · अधिकतम: {tokens} टोकन ({cost}) · ऐतिहासिक औसत: {hist_tokens} टोकन ({hist_cost}, n={runs}) · 0 नेटवर्क कॉल",
   "micro_swarm.explain_body": "माइक्रो-स्वार्म छोटे मॉडल के उच्च-समवर्ती बर्स्ट (ट्रायएज, स्क्रीनिंग, रूब्रिक जज, एन्सेम्बल, रेड-टीम और ड्यूल बॉट) को स्पष्ट ऑप्ट-इन के बिना केवल ड्राई-रन के रूप में चलाते हैं। हर आउटपुट शून्य स्वायत्त लेखन अधिकार के साथ अविश्वसनीय डेटा के रूप में अलग रखा जाता है।",
   "micro_swarm.explain_btn": "समझाएँ",
   "micro_swarm.explain_title": "माइक्रो-स्वार्म बर्स्ट का विवरण",

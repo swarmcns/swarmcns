@@ -967,6 +967,101 @@ def _resolve_paid_rates_per_1k(
     return in_rate, out_rate, "finops_pricing"
 
 
+def _empty_historical_estimate(
+    primitive: str,
+    est_input_tokens: int,
+) -> dict[str, Any]:
+    return {
+        "available": False,
+        "primitive": primitive,
+        "sample_runs": 0,
+        "sample_items": 0,
+        "avg_output_tokens_per_item": None,
+        "estimated_input_tokens": est_input_tokens,
+        "estimated_output_tokens": None,
+        "estimated_total_tokens": None,
+        "estimated_cost_usd": None,
+    }
+
+
+def _load_historical_output_stats(
+    repo_root: Path | str,
+    *,
+    primitive: str,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> tuple[int, int, float | None]:
+    """Return ``(sample_runs, sample_items, weighted_avg_out_tokens_per_item)`` via ``GitPlainStore``.
+
+    Enforces viewer clearance with zero existence oracle: callers lacking
+    ``SCOPE_LOCAL_PRIVATE`` or clearance for a row's ``scope_id`` receive
+    ``(0, 0, None)``.
+    """
+    eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
+    if not eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE):
+        return 0, 0, None
+    try:
+        root = Path(repo_root).expanduser().resolve()
+        store = cns_storage_git.GitPlainStore(root)
+        ref = cns_storage.ObjRef(
+            backend=cns_storage.DEFAULT_BACKEND,
+            mount=cns_storage.DEFAULT_MOUNT,
+            logical_key=RUN_SUMMARY_LOG_REL_KEY,
+        )
+        res = store.read(ref, viewer=eff_viewer)
+    except Exception:  # noqa: BLE001
+        return 0, 0, None
+    if isinstance(res, cns_storage.Locked):
+        return 0, 0, None
+    raw_text = (
+        res.content.decode("utf-8", errors="replace")
+        if isinstance(res.content, (bytes, bytearray))
+        else str(res.content)
+    )
+    sample_runs = 0
+    total_completed_items = 0
+    total_out_tokens = 0
+    for line in raw_text.splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        try:
+            obj = json.loads(clean)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        run_scope = (
+            str(obj.get("scope_id") or cns_storage.SCOPE_LOCAL_PRIVATE).strip()
+            or cns_storage.SCOPE_LOCAL_PRIVATE
+        )
+        if not eff_viewer.can_see(run_scope):
+            continue
+        if str(obj.get("mode") or "").strip().lower() != "execute":
+            continue
+        if str(obj.get("primitive") or "").strip().lower() != primitive:
+            continue
+        raw_out_tok = obj.get("total_output_tokens")
+        raw_succeeded = obj.get("succeeded")
+        raw_truncated = obj.get("truncated")
+        if any(isinstance(v, bool) for v in (raw_out_tok, raw_succeeded, raw_truncated)):
+            continue
+        try:
+            out_tok = int(raw_out_tok or 0)
+            succeeded = int(raw_succeeded or 0)
+            truncated = int(raw_truncated or 0)
+        except (TypeError, ValueError):
+            continue
+        completed_items = succeeded + truncated
+        if out_tok <= 0 or completed_items <= 0:
+            continue
+        sample_runs += 1
+        total_completed_items += completed_items
+        total_out_tokens += out_tok
+    if sample_runs == 0 or total_completed_items <= 0 or total_out_tokens <= 0:
+        return 0, 0, None
+    return sample_runs, total_completed_items, (total_out_tokens / total_completed_items)
+
+
 def estimate_micro_swarm_cost(
     primitive: str,
     items: Sequence[MicroSwarmItem | Mapping[str, Any]],
@@ -979,6 +1074,8 @@ def estimate_micro_swarm_cost(
     model: str = "",
     provider: str = "",
     repo_root: Path | str | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    historical_avg_output_tokens_per_item: float | None = None,
 ) -> dict[str, Any]:
     """Pure ``$0`` local dry-run cost estimator (zero network calls)."""
     prim_id, _schema, def_prefix = resolve_primitive_schema(primitive)
@@ -1021,6 +1118,53 @@ def estimate_micro_swarm_cost(
         8,
     ) if is_paid else 0.0
 
+    hist_sample_runs = 0
+    hist_sample_items = 0
+    hist_raw_avg: float | None = None
+    if historical_avg_output_tokens_per_item is not None:
+        if not isinstance(historical_avg_output_tokens_per_item, bool):
+            try:
+                cand_avg = float(historical_avg_output_tokens_per_item)
+            except (TypeError, ValueError):
+                cand_avg = -1.0
+            if math.isfinite(cand_avg) and cand_avg > 0.0:
+                hist_raw_avg = cand_avg
+    elif repo_root is not None:
+        hist_sample_runs, hist_sample_items, hist_raw_avg = _load_historical_output_stats(
+            repo_root,
+            primitive=prim_id,
+            viewer=viewer,
+        )
+
+    if hist_raw_avg is not None and math.isfinite(hist_raw_avg) and hist_raw_avg > 0.0:
+        hist_out_tokens = int(round(len(norm_items) * hist_raw_avg))
+        hist_total_tokens = est_input_tokens + hist_out_tokens
+        hist_cost_usd = round(
+            (billable_in_tok / 1000.0) * in_rate + (hist_out_tokens / 1000.0) * out_rate,
+            8,
+        ) if is_paid else 0.0
+        historical_estimate: dict[str, Any] = {
+            "available": True,
+            "primitive": prim_id,
+            "sample_runs": hist_sample_runs,
+            "sample_items": hist_sample_items,
+            "avg_output_tokens_per_item": round(hist_raw_avg, 2),
+            "estimated_input_tokens": est_input_tokens,
+            "estimated_output_tokens": hist_out_tokens,
+            "estimated_total_tokens": hist_total_tokens,
+            "estimated_cost_usd": hist_cost_usd,
+        }
+    else:
+        historical_estimate = _empty_historical_estimate(prim_id, est_input_tokens)
+
+    worst_case_estimate: dict[str, Any] = {
+        "output_tokens_per_item": eff_caps.max_output_tokens_per_call,
+        "estimated_input_tokens": est_input_tokens,
+        "estimated_output_tokens": est_output_tokens,
+        "estimated_total_tokens": est_total_tokens,
+        "estimated_cost_usd": est_cost_usd,
+    }
+
     within_caps = (
         len(cap_errs) == 0
         and len(norm_items) <= eff_caps.max_agents
@@ -1037,6 +1181,8 @@ def estimate_micro_swarm_cost(
         "estimated_total_tokens": est_total_tokens,
         "estimated_prefix_cache_savings_tokens": est_prefix_saved_tokens,
         "estimated_cost_usd": est_cost_usd,
+        "worst_case_estimate": worst_case_estimate,
+        "historical_estimate": historical_estimate,
         "pricing_source": pricing_source,
         "is_paid": bool(is_paid),
         "within_caps": within_caps,
@@ -1421,6 +1567,7 @@ def run_micro_swarm(
         model=eff_est_model,
         provider=eff_est_provider,
         repo_root=root,
+        viewer=viewer,
     )
 
     # Join burst scope across all items upfront so early-exit summaries never widen scope.

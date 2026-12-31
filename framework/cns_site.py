@@ -24991,6 +24991,8 @@ def create_live_server(
                     is_paid=is_paid,
                     cost_per_1k_input_usd=in_rate_f,
                     cost_per_1k_output_usd=out_rate_f,
+                    repo_root=ctx.repo_root,
+                    viewer=req_viewer,
                 )
                 billing_mode = _resolve_repo_finops_billing_mode(ctx.repo_root)
                 self._send_json(

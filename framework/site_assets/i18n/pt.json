@@ -1931,6 +1931,7 @@
   "micro_swarm.dry_run_items_label": "Itens",
   "micro_swarm.dry_run_readonly": "É necessário um servidor ativo com escrita para estimativa em simulação.",
   "micro_swarm.dry_run_result": "{count} itens · {tokens} tokens est. · {cost} · 0 chamadas de rede",
+  "micro_swarm.dry_run_result_with_history": "{count} itens · Pior caso: {tokens} tokens ({cost}) · Média hist.: {hist_tokens} tokens ({hist_cost}, n={runs}) · 0 chamadas de rede",
   "micro_swarm.explain_body": "Os micro-enxames executam rajadas de alta concorrência com modelos pequenos (triagem, filtragem, rubricas, conjuntos, testes adversários e bots de duelo) apenas em simulação por padrão, salvo ativação explícita. Toda saída é isolada como dado não confiável sem autoridade autônoma de escrita.",
   "micro_swarm.explain_btn": "Explicar isto",
   "micro_swarm.explain_title": "Entendendo rajadas de micro-enxame",
