@@ -6983,8 +6983,8 @@ def run_doctor(
                     "threshold": adv.get("threshold"),
                 },
             )
-    except Exception:  # noqa: BLE001 — optional advisory never breaks doctor diagnostics
-        pass
+    except Exception as exc:  # noqa: BLE001 — optional advisory never breaks doctor diagnostics
+        scale_advisor_summary["error"] = f"{type(exc).__name__}: {exc}"[:160]
 
     # Runtime Python pin + sanitized SPI extension diagnostics (SPI v1.4)
     runtime_python_info: dict[str, Any] = {
@@ -6999,8 +6999,8 @@ def run_doctor(
         if pinned_py:
             runtime_python_info["runtime_python"] = pinned_py
             runtime_python_info["source"] = "runtime.json" if pinned_py != sys.executable else "sys.executable"
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        runtime_python_info["source"] = f"fallback:{type(exc).__name__}"
 
     extension_diagnostics: dict[str, Any] = {
         "api_version": "",
@@ -7017,8 +7017,8 @@ def run_doctor(
             diag = _cns_ext.collect_extension_diagnostics(repo_root=root)
             if isinstance(diag, dict):
                 extension_diagnostics = diag
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        extension_diagnostics["errors"] = [f"{type(exc).__name__}: {exc}"[:160]]
 
     checks_executed = [
         f"DOC-{idx:02d}"

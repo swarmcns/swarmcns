@@ -3943,7 +3943,10 @@ def _load_presence_direct_unlocked(bdir: Path) -> dict[str, dict[str, Any]]:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        raw_txt = _spi_read_text(bdir.parent, path)
+        if not raw_txt:
+            return {}
+        data = json.loads(raw_txt)
     except (OSError, json.JSONDecodeError):
         return {}
     sessions = data.get("sessions") if isinstance(data, dict) else None
@@ -9840,7 +9843,7 @@ def _extract_fenced_inbox_drop_metadata(work_dir: Path, filenames: list[str]) ->
         fm: dict[str, Any] = {}
         try:
             if not p.is_symlink() and p.is_file():
-                raw_txt = p.read_text(encoding="utf-8", errors="replace")
+                raw_txt = _spi_read_text(work_dir.parent, p) or ""
                 if raw_txt.startswith("---"):
                     parts = raw_txt.split("---", 2)
                     if len(parts) >= 3:

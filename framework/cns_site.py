@@ -33,6 +33,7 @@ import shlex
 import shutil
 import socketserver
 import stat
+import sys
 import threading
 import time
 import urllib.error

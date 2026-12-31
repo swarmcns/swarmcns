@@ -365,9 +365,17 @@ def read_pinned_runtime_python(
         return fallback
     try:
         import json as _json  # noqa: PLC0415
-
-        data = _json.loads(pin_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
+        try:
+            import cns_storage as _cs  # noqa: PLC0415
+            import cns_storage_git as _csg  # noqa: PLC0415
+        except ImportError:
+            from . import cns_storage as _cs  # type: ignore[no-redef]
+            from . import cns_storage_git as _csg  # type: ignore[no-redef]
+        store = _csg.GitPlainStore(base_dir.resolve())
+        ref = _cs.ObjRef(backend="git_plain", mount="primary", logical_key="runtime.json")
+        raw_text = _cs.unwrap_readable(store.read(ref, viewer=_cs.ViewerContext.local_cli())).as_text()
+        data = _json.loads(raw_text)
+    except (OSError, ValueError, UnicodeDecodeError, Exception):
         return fallback
     if not isinstance(data, dict):
         return fallback

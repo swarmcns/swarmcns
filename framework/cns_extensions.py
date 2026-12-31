@@ -2333,7 +2333,16 @@ def _read_pinned_runtime_info(
         pin_path = base_dir / "runtime.json"
         if not pin_path.is_symlink() and pin_path.is_file():
             try:
-                data = json.loads(pin_path.read_text(encoding="utf-8"))
+                try:
+                    import cns_storage as _cs  # noqa: PLC0415
+                    import cns_storage_git as _csg  # noqa: PLC0415
+                except ImportError:
+                    from . import cns_storage as _cs  # type: ignore[no-redef]
+                    from . import cns_storage_git as _csg  # type: ignore[no-redef]
+                store = _csg.GitPlainStore(base_dir.resolve())
+                ref = _cs.ObjRef(backend="git_plain", mount="primary", logical_key="runtime.json")
+                raw_text = _cs.unwrap_readable(store.read(ref, viewer=_cs.ViewerContext.local_cli())).as_text()
+                data = json.loads(raw_text)
                 if isinstance(data, dict):
                     raw_py = str(data.get("runtime_python") or "").strip()
                     raw_ver = str(data.get("python_version") or "").strip()
@@ -2343,8 +2352,8 @@ def _read_pinned_runtime_info(
                             "python_version": raw_ver or fallback_ver,
                             "runtime_source": "runtime_json",
                         }
-            except (OSError, ValueError, UnicodeDecodeError):
-                pass
+            except (OSError, ValueError, UnicodeDecodeError, Exception):
+                data = {}
     return {
         "runtime_python": fallback_py,
         "python_version": fallback_ver,
