@@ -473,6 +473,107 @@ def _load_cns_upstream() -> Any | None:
         return None
 
 
+def _load_cns_attention() -> Any | None:
+    try:
+        import cns_attention as _mod
+        return _mod
+    except ImportError:  # pragma: no cover
+        return None
+
+
+def _load_cns_nav_registry() -> Any | None:
+    try:
+        import cns_nav_registry as _mod
+        return _mod
+    except ImportError:  # pragma: no cover
+        return None
+
+
+def _apply_allowlisted_chat_setting(
+    ctx: "_RepoContext",
+    action_id: str,
+    norm_val: Any,
+    *,
+    actor_handle: str,
+) -> dict[str, Any]:
+    """Persist one explicitly confirmed, allowlisted repo-config action from Chat."""
+    if action_id in ("config.preflight_mode", "config.preflight_block_on"):
+        cfg_p = ctx.config_path or cns_config.resolve_repo_config_file(ctx.repo_root)
+        if cfg_p is None:
+            cfg_p = cns_config.resolve_runtime_dir(ctx.repo_root) / "cns_repo_config.yaml"
+        if cfg_p.is_symlink():
+            raise PermissionError("Refusing symlinked repo config")
+        with cns_config.repo_config_write_guard(ctx.repo_root):
+            cur_cfg = cns_config.load_repo_config(ctx.repo_root) if hasattr(cns_config, "load_repo_config") else {}
+            if not isinstance(cur_cfg, dict):
+                cur_cfg = {}
+            pf = dict(cur_cfg.get("preflight")) if isinstance(cur_cfg.get("preflight"), dict) else {}
+            key = "mode" if action_id == "config.preflight_mode" else "block_on"
+            before = pf.get(key)
+            pf[key] = norm_val
+            cur_cfg["preflight"] = cns_config.load_preflight_config({"preflight": pf})
+            cns_config._atomic_write_yaml_mapping(cfg_p, cur_cfg)
+            cns_config._CONFIG = None
+            cns_config._REPO_CONFIG_CACHE.clear()
+        ctx.invalidate_cache()
+        return {"before": before, "after": cur_cfg["preflight"].get(key), "applied_to": "repo_config"}
+
+    if action_id in (
+        "config.finops_auto_ingest_enabled",
+        "config.finops_auto_ingest_cooldown_minutes",
+        "config.finops_billing_mode",
+    ):
+        cfg_p = ctx.config_path or cns_config.resolve_repo_config_file(ctx.repo_root)
+        if cfg_p is None:
+            cfg_p = cns_config.resolve_runtime_dir(ctx.repo_root) / "cns_repo_config.yaml"
+        if cfg_p.is_symlink():
+            raise PermissionError("Refusing symlinked repo config")
+        key_map = {
+            "config.finops_auto_ingest_enabled": "auto_ingest_enabled",
+            "config.finops_auto_ingest_cooldown_minutes": "auto_ingest_cooldown_minutes",
+            "config.finops_billing_mode": "billing_mode",
+        }
+        fkey = key_map[action_id]
+        with cns_config.repo_config_write_guard(ctx.repo_root):
+            cur_cfg = cns_config.load_repo_config(ctx.repo_root) if hasattr(cns_config, "load_repo_config") else {}
+            if not isinstance(cur_cfg, dict):
+                cur_cfg = {}
+            fn = dict(cur_cfg.get("finops")) if isinstance(cur_cfg.get("finops"), dict) else {}
+            before = fn.get(fkey)
+            fn[fkey] = norm_val
+            normalized = dict(cns_config.load_finops_config({"finops": fn}))
+            if fkey == "billing_mode":
+                normalized["billing_mode"] = norm_val
+            cur_cfg["finops"] = normalized
+            cns_config._atomic_write_yaml_mapping(cfg_p, cur_cfg)
+            cns_config._CONFIG = None
+            cns_config._REPO_CONFIG_CACHE.clear()
+        ctx.invalidate_cache()
+        return {"before": before, "after": norm_val, "applied_to": "repo_config"}
+
+    if action_id in ("config.chat_provider", "config.chat_model", "config.chat_local_slash_fast_path"):
+        key_map = {
+            "config.chat_provider": "provider",
+            "config.chat_model": "model",
+            "config.chat_local_slash_fast_path": "local_slash_fast_path",
+        }
+        ckey = key_map[action_id]
+        prev = cns_chat_store.load_settings(ctx.repo_root)
+        before = prev.get(ckey)
+        cns_chat_store.save_settings(ctx.repo_root, {ckey: norm_val}, scope="repo")
+        ctx.invalidate_cache()
+        return {"before": before, "after": norm_val, "applied_to": "chat_settings"}
+
+    if action_id == "config.privacy_posture":
+        prev_p = cns_privacy.read_repo_privacy_posture(ctx.repo_root)
+        before = prev_p.get("repo_posture") if isinstance(prev_p, dict) else None
+        cns_privacy.pin_repo_privacy_posture(ctx.repo_root, str(norm_val), by=actor_handle)
+        ctx.invalidate_cache()
+        return {"before": before, "after": str(norm_val), "applied_to": "privacy_posture"}
+
+    raise ValueError(f"Unsupported action_id: {action_id}")
+
+
 def _compute_governance_runtime_flags(
     repo_root: Path | str | None,
     *,
@@ -3280,6 +3381,10 @@ def render_site_html(
         "micro_swarms_dry_run_api": f"{prefix}/micro-swarms/dry-run" if is_write else None,
         "topology_api": f"{prefix}/topology" if is_live else None,
         "models_replicas_api": f"{prefix}/models/replicas" if is_live else None,
+        "attention_api": f"{prefix}/attention" if is_live else None,
+        "attention_resolve_api": f"{prefix}/attention/resolve" if is_write else None,
+        "nav_registry_api": f"{prefix}/nav-registry" if is_live else None,
+        "chat_apply_setting_api": f"{prefix}/chat/apply-setting" if is_live else None,
         "extension_tabs": _collect_extension_tabs_for_repo(meta.get("repo_root") or None) if is_live else [],
         "i18n_api": f"{prefix}/i18n" if is_live else None,
         "registration_banner_dismissed": eff_reg_banner_dismissed,
@@ -4376,7 +4481,7 @@ def _load_merged_sidecar_scope_map(repo_root: Path) -> tuple[bool, dict[str, str
         repo_res = repo_root.resolve()
     except OSError:
         return False, {}
-    for dname in (".eos-local", ".cns-local"):
+    for dname in (".cns-local", ".eos-local"):
         ldir = repo_res / dname
         if os.path.islink(str(ldir)):
             return False, {}
@@ -11893,7 +11998,7 @@ def _update_card_status_request(
         }
 
     _, actor_handle = ctx.resolve_local_actor(body, keys=("by", "by_handle", "actor"))
-    note = str(body.get("note") or body.get("reason") or f"Marked {target_status} from EOS Dashboard").strip()
+    note = str(body.get("note") or body.get("reason") or f"Marked {target_status} from SwarmCNS Dashboard").strip()
 
     try:
         epic_mod.set_status(
@@ -22083,6 +22188,55 @@ def create_live_server(
                 )
                 self._send_json(st_code, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
+            if route_path == "/api/nav-registry":
+                nav_mod = _load_cns_nav_registry()
+                if nav_mod is None:
+                    self._send_json(503, {"ok": False, "error": "nav_registry_unavailable"}, head_only=head_only)
+                    return
+                ext_tabs = _collect_extension_tabs_for_repo(ctx.repo_root)
+                self._send_json(
+                    200,
+                    {"ok": True, **nav_mod.build_nav_registry_payload(extension_tabs=ext_tabs)},
+                    head_only=head_only,
+                    cache_control="no-store",
+                )
+                return
+            if route_path == "/api/attention":
+                att_mod = _load_cns_attention()
+                if att_mod is None:
+                    self._send_json(503, {"ok": False, "error": "attention_unavailable"}, head_only=head_only)
+                    return
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                att_sig = f"{req_viewer.viewer_clearance_hash}:{ctx._compute_board_dir_sig(viewer=req_viewer) or 'none'}:{int(time.time() // 5)}"
+                raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
+                    "attention",
+                    (bool(req_excl),),
+                    viewer_hash=str(req_viewer.viewer_clearance_hash),
+                    sig=att_sig,
+                    max_age_seconds=5.0,
+                    compute_fn=lambda: att_mod.collect_owner_attention(
+                        ctx.repo_root,
+                        viewer=req_viewer,
+                        exclude_private=req_excl,
+                        epic_mod=epic_mod,
+                    ),
+                    bypass_cache=force,
+                )
+                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                    self._send_304(etag)
+                    return
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
+                return
             if route_path == "/api/gc/shipped":
                 req_repo = (qs.get("repo") or [""])[0].strip()
                 target_ctx = ctx
@@ -22100,20 +22254,34 @@ def create_live_server(
                 if gc_mod is None:
                     self._send_json(503, {"error": "gc_module_unavailable"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
-                report = gc_mod.scan_shipped_drift(
-                    target_ctx.repo_root,
-                    include_private=not req_excl,
-                    epic_mod=epic_mod,
-                    viewer=req_viewer,
-                )
-                self._send_json(
-                    200,
-                    _sanitize_gc_report(
-                        report,
+                gc_sig = f"{req_viewer.viewer_clearance_hash}:{target_ctx._compute_board_dir_sig(viewer=req_viewer) or 'none'}:{int(time.time() // 30)}"
+                raw_bytes, etag = target_ctx.get_or_compute_endpoint_cache(
+                    "gc_shipped",
+                    (bool(req_excl),),
+                    viewer_hash=str(req_viewer.viewer_clearance_hash),
+                    sig=gc_sig,
+                    max_age_seconds=30.0,
+                    compute_fn=lambda: _sanitize_gc_report(
+                        gc_mod.scan_shipped_drift(
+                            target_ctx.repo_root,
+                            include_private=not req_excl,
+                            epic_mod=epic_mod,
+                            viewer=req_viewer,
+                        ),
                         repo_id=target_ctx.repo_id,
                         exclude_private=req_excl,
                     ),
+                    bypass_cache=force,
+                )
+                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                    self._send_304(etag)
+                    return
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
                     head_only=head_only,
+                    etag=etag,
                     vary=_SCOPE_VARY_HEADERS,
                 )
                 return
@@ -24068,6 +24236,9 @@ def create_live_server(
                         str(body.get("message") or ""),
                         history=body.get("history") if isinstance(body.get("history"), list) else None,
                         writable=ctx.writable,
+                        active_tab=str(body.get("active_tab") or ""),
+                        active_subtab=str(body.get("active_subtab") or ""),
+                        active_section=str(body.get("active_section") or ""),
                     )
                 except cns_control.ControlError as exc:
                     err_body = {"error": exc.code, "message": str(exc), **exc.extra}
@@ -24077,6 +24248,141 @@ def create_live_server(
                     self._send_json(exc.status, err_body)
                     return
                 self._send_json(200, result)
+                return
+
+            if route_path == "/api/attention/resolve":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "resolve attention items")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                att_mod = _load_cns_attention()
+                if att_mod is None:
+                    self._send_json(503, {"ok": False, "error": "attention_unavailable"})
+                    return
+                _, actor_handle = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                res = att_mod.resolve_owner_attention_item(
+                    ctx.repo_root,
+                    str(body.get("item_id") or body.get("id") or ""),
+                    category=str(body.get("category") or "").strip() or None,
+                    action=str(body.get("action") or "ack").strip().lower(),
+                    note=str(body.get("note") or ""),
+                    actor=actor_handle,
+                    epic_mod=epic_mod,
+                )
+                ctx.invalidate_cache()
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if route_path == "/api/chat/apply-setting":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "apply settings from chat")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                nav_mod = _load_cns_nav_registry()
+                if nav_mod is None:
+                    self._send_json(503, {"ok": False, "error": "nav_registry_unavailable"})
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                action_id = str(body.get("action_id") or "").strip()
+                spec = nav_mod.ALL_SETTINGS_ACTIONS.get(action_id)
+                action_known = spec is not None
+                is_safe_ui = bool(action_known and spec.get("tier") == "safe_ui_pref")
+                has_confirm = bool(body.get("confirmed") is True)
+                priv06_ok = True
+                policy_ok = True
+                if action_known and not is_safe_ui:
+                    team_cfg_chk = cns_config.load_team_config(ctx.repo_root) if hasattr(cns_config, "load_team_config") else {}
+                    local_ident_chk, _actor_chk = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                    if isinstance(team_cfg_chk, dict) and team_cfg_chk.get("mode") == "multi_user":
+                        if str(local_ident_chk.get("role") or "").lower() != "leader":
+                            priv06_ok = False
+                    ap_mod = _lazy_import_framework_module("cns_action_policy")
+                    if ap_mod is not None and callable(getattr(ap_mod, "is_action_allowed", None)):
+                        try:
+                            policy_ok = bool(ap_mod.is_action_allowed(ctx.repo_root, action_id))
+                        except Exception:  # noqa: BLE001
+                            policy_ok = False
+                allowed, mode, reason_code = nav_mod.evaluate_chat_nav_action_gate(
+                    action_known=action_known,
+                    is_safe_ui_pref=is_safe_ui,
+                    has_user_confirm=has_confirm,
+                    is_readonly=not ctx.writable,
+                    csrf_valid=True,
+                    action_policy_allows=policy_ok,
+                    priv06_allows=priv06_ok,
+                )
+                if not allowed:
+                    status_code = 409 if mode == "propose" else (400 if reason_code == "ERR_UNKNOWN_ACTION" else 403)
+                    self._send_json(
+                        status_code,
+                        {
+                            "ok": False,
+                            "allowed": False,
+                            "mode": mode,
+                            "reason_code": reason_code,
+                            "action_id": action_id,
+                            "needs_confirm": mode == "propose",
+                        },
+                    )
+                    return
+                val_ok, norm_val, val_code = nav_mod.validate_setting_action_value(action_id, body.get("value"))
+                if not val_ok:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "allowed": False,
+                            "mode": "deny",
+                            "reason_code": val_code,
+                            "action_id": action_id,
+                        },
+                    )
+                    return
+                if mode == "apply_ui_pref":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "allowed": True,
+                            "mode": mode,
+                            "reason_code": reason_code,
+                            "action_id": action_id,
+                            "value": norm_val,
+                            "undo_supported": True,
+                            "nav_target": spec.get("nav_target") if spec else "",
+                        },
+                    )
+                    return
+                _, actor_handle = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                try:
+                    applied = _apply_allowlisted_chat_setting(
+                        ctx,
+                        action_id,
+                        norm_val,
+                        actor_handle=actor_handle,
+                    )
+                except (PermissionError, ValueError, OSError) as exc:
+                    self._send_json(400, {"ok": False, "error": "apply_failed", "message": str(exc)})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "allowed": True,
+                        "mode": mode,
+                        "reason_code": reason_code,
+                        "action_id": action_id,
+                        "value": norm_val,
+                        **applied,
+                    },
+                )
                 return
 
             if route_path == "/api/chat/new-phase":
@@ -26808,7 +27114,7 @@ def create_live_server(
 
             if route_path == "/api/governance/setup":
                 if not ctx.writable:
-                    self._send_readonly_error(ctx, "configure EOS governance")
+                    self._send_readonly_error(ctx, "configure SwarmCNS governance")
                     return
                 if not self._check_csrf(ctx):
                     return

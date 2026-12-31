@@ -15540,6 +15540,33 @@ def _tool_upstream_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
     return out
 
 
+def _tool_attention_summary(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+    """Read-only unified 5-category Owner Attention summary (PRIV-06 / ViewerContext aware)."""
+    import cns_attention as _cns_att  # noqa: PLC0415
+    import cns_storage as _cns_st  # noqa: PLC0415
+
+    exclude_private, gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
+    if exclude_private:
+        eff_viewer = _cns_st.ViewerContext.public_only(viewer_id=server.caller_identity or server.agent)
+    else:
+        eff_viewer = _resolve_server_viewer(
+            server, args, multi_user=sec_ctx["multi_user"], for_write=False
+        )
+    summary = _cns_att.collect_owner_attention(
+        server.repo_root,
+        viewer=eff_viewer,
+        exclude_private=exclude_private,
+    )
+    payload: dict[str, Any] = {
+        **summary,
+        "read_only": True,
+        "gate_verdict": gate_verdict,
+        "outcome_state": "done",
+        "exclude_private": exclude_private,
+    }
+    return _scrub_host_paths_obj(payload, server.repo_root)
+
+
 def _tool_topology_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     """Read-only declarative topology spec and sanitized denial audit summary."""
     import cns_topology as _cns_topo  # noqa: PLC0415
@@ -17156,6 +17183,27 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                 }
             ),
             handler=_tool_frontier_status,
+        ),
+        McpToolSpec(
+            name="cns_attention_summary",
+            tier="read",
+            effect_class="read",
+            idempotent_hint=True,
+            open_world_hint=False,
+            description=(
+                "Inspect the unified 5-category Owner Attention summary (unacked OWNER_INBOX entries, "
+                "unread Direct to You mentions, open Decisions, pending Action Approvals, and Awaiting Owner cards) "
+                "with strict PRIV-06 / ViewerContext scope filtering (read-only; core=20 remains frozen)."
+            ),
+            input_schema=_schema(
+                {
+                    "exclude_private": {
+                        "type": "boolean",
+                        "description": "Exclude local_private attention items and action approvals.",
+                    },
+                }
+            ),
+            handler=_tool_attention_summary,
         ),
         McpToolSpec(
             name="cns_topology_status",
