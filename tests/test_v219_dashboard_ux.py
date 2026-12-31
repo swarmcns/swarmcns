@@ -62,11 +62,21 @@ def test_settings_sections_exact_parity_with_nav_registry() -> None:
     js_sections = sorted(re.findall(r'section:\s*"([^"]+)"', m.group(1)))
     assert js_sections == expected, f"SETTINGS_NAV_SECTIONS drift: js={js_sections} vs py={expected}"
 
-    # Verify every data-cns-section anchor exists in openSettingsModal template
+    # Verify every data-cns-section anchor exists in openSettingsModal template or rendered DOM card
     dom_sections = set(re.findall(r'data-cns-section="([^"]+)"', app_js))
+    dom_sections.update(re.findall(r'setAttribute\(\s*"data-cns-section"\s*,\s*"([^"]+)"\s*\)', app_js))
     dom_sections.update(re.findall(r'_wrapSettingsAccordionHtml\(\s*"([^"]+)"', app_js))
     missing_dom = sorted(set(expected) - dom_sections)
     assert missing_dom == [], f"Missing data-cns-section DOM anchor(s): {missing_dom}"
+
+    # Verify every SETTINGS_NAV_SECTIONS labelKey exists in en.json
+    en_cat = json.loads((I18N_DIR / "en.json").read_text(encoding="utf-8"))
+    js_label_keys = re.findall(r'labelKey:\s*"([^"]+)"', m.group(1))
+    missing_labels = sorted(k for k in js_label_keys if k not in en_cat)
+    assert missing_labels == [], f"Missing SETTINGS_NAV_SECTIONS labelKey(s) in en.json: {missing_labels}"
+
+    # Verify privacy_exceptions is NOT left on a permanently hidden empty anchor div
+    assert 'id="settingsPrivacyExceptionsAnchor" data-cns-section="privacy_exceptions" hidden' not in app_js
 
 
 def test_zero_user_facing_legacy_eos_strings_in_ui_and_14_locales() -> None:
@@ -221,7 +231,15 @@ function createSandbox(snap, runtime, fetchImpl) {
       contains(target) {
         return target === this || this.children.some((c) => c === target || (c.contains && c.contains(target)));
       },
-      addEventListener() {},
+      addEventListener(evName, fn) {
+        if (!this._listeners) this._listeners = {};
+        if (!this._listeners[evName]) this._listeners[evName] = [];
+        this._listeners[evName].push(fn);
+      },
+      click() {
+        const list = (this._listeners && this._listeners.click) || [];
+        list.forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, target: this }));
+      },
       showModal() { this.open = true; },
       close() { this.open = false; },
       focus() {},
@@ -235,6 +253,7 @@ function createSandbox(snap, runtime, fetchImpl) {
       },
       querySelector(sel) {
         if (typeof sel === "string" && sel.startsWith("#")) return byId.get(sel.slice(1)) || null;
+        if (sel === ".toast-close-btn") return makeEl("button");
         return null;
       },
       getBoundingClientRect() { return { left: 0, top: 0, right: 800, bottom: 600 }; },
@@ -272,7 +291,7 @@ function createSandbox(snap, runtime, fetchImpl) {
     "portfolioControlsWrap", "portfolioRepoSelect", "portfolioDrawerBtn", "portfolioCountBadge",
     "globalTrustAlertBanner", "serverReloadBtn", "serverRestartBanner",
     "attentionDrawer", "attentionCategoryTabs", "attentionBody", "attentionCloseBtn", "attentionRefreshBtn",
-    "chatDrawer", "chatMessages", "popoutHeaderBar", "popoutRepoName", "popoutTabTitle",
+    "chatDrawer", "chatMessages", "chatSubtitle", "chatPhaseBar", "chatHistoryPanel", "popoutHeaderBar", "popoutRepoName", "popoutTabTitle",
     "popoutAutoRefreshWrap", "popoutAutoRefreshChk", "popoutLiveBadge", "dockBackBtn", "popoutActiveBanner"
   ]) {
     if (!byId.has(id)) body.appendChild(makeEl(id.includes("Dialog") || id === "cmdPalette" ? "dialog" : "div", { id }));
@@ -338,9 +357,9 @@ async function main() {
   const snap1 = {
     meta: { repo_id: "r1", repo_name: "R1", enabled_modules: ["orchestration"], counts: {} },
     epics: [
-      { id: "EPIC_010_OLD", status: "complete", updated_at: "2026-12-20T00:00:00Z", status_summary: { total: 2, done: 2, in_progress: 0, todo: 0 } },
-      { id: "EPIC_020_NEW", status: "in_progress", updated_at: "2026-12-31T01:00:00Z", status_summary: { total: 2, done: 0, in_progress: 1, todo: 1 } },
-      { id: "STANDING_OPS", status: "active", stream_kind: "standing_stream", updated_at: "2026-12-31T02:00:00Z" },
+      { id: "EPIC_010_OLD", title: "Old Epic", status: "complete", updated_at: "2026-12-20T00:00:00Z", status_summary: { total: 2, done: 2, in_progress: 0, todo: 0 } },
+      { id: "EPIC_020_NEW", title: "New Epic", status: "in_progress", updated_at: "2026-12-31T01:00:00Z", status_summary: { total: 2, done: 0, in_progress: 1, todo: 1 } },
+      { id: "STANDING_OPS", title: "Standing Ops", status: "active", stream_kind: "standing_stream", updated_at: "2026-12-31T02:00:00Z" },
     ],
     items: [
       { item_kind: "card", uid: "EPIC_010_OLD/S1-01", id: "S1-01", epic_id: "EPIC_010_OLD", status: "done", updated_at: "2026-12-20T00:00:00Z" },
@@ -455,6 +474,160 @@ async function main() {
   }
   const defEpic = app.pickDefaultProgressMapEpic(manyItems, manyEpics, { snapshot: { epics: manyEpics, items: manyItems, board: {} } });
   assert.strictEqual(defEpic, "EPIC_085_TST", "Default Progress Map epic must open on genuine recent engineering epic");
+
+  // 13. Task 1: First-open Settings modal shows localized loading state (not readonly note) & hydrates + retries on failure
+  let settingsCalls = 0;
+  let shouldFailSettings = true;
+  const sHyd = createSandbox(snap1, { live_api: "/api", writable: true, settings_api: "/api/settings", csrf_token: "tok" }, async (url) => {
+    if (url === "/api/settings") {
+      settingsCalls += 1;
+      if (shouldFailSettings) {
+        return { ok: false, status: 503, headers: { get: () => null }, json: async () => ({ error: "down" }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({
+          provider: "local",
+          model: "",
+          base_url: "",
+          api_key_env: "",
+          requires_key: false,
+          source: "global",
+          providers: [{ id: "local", label: "Local", requires_key: false, local_detect: false }],
+        }),
+      };
+    }
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ ok: true }) };
+  });
+  await sHyd.app.openSettingsModal({ tab: "models" });
+  await new Promise((r) => setTimeout(r, 25));
+  assert(sHyd.byId.get("settingsModelsLoadingState"), "Loading state must appear while chatSettings is null");
+  assert(!sHyd.byId.get("inspectorBody").innerHTML.includes(enCatalog["settings.ai_readonly_note"]), "Must NOT show permanent readonly note when settings_api is configured");
+  assert.strictEqual(sHyd.app.state.settingsLoadedTabs.has("models"), false, "Failed settings fetch must NOT mark tab loaded");
+  shouldFailSettings = false;
+  sHyd.app.state.settingsActiveTab = "general";
+  await sHyd.app.openSettingsModal({ tab: "models", preserveOpen: true });
+  await new Promise((r) => setTimeout(r, 25));
+  assert(settingsCalls >= 2, "Transient failure must retry fetch on re-open/switch");
+  assert(sHyd.byId.get("eosSettingsForm"), "Hydrated #eosSettingsForm must mount once settings_api resolves");
+  assert(sHyd.byId.get("settingsModelsSimplePane"), "#settingsModelsSimplePane must mount");
+  assert(sHyd.byId.get("settingsModelsAdvancedPane"), "#settingsModelsAdvancedPane must mount");
+  assert.strictEqual(sHyd.app.state.settingsLoadedTabs.has("models"), true, "Successful settings fetch must mark tab loaded");
+
+  // 14. Task 2: isSyntheticRoomChannel guards "", "all", and "__active__"
+  assert.strictEqual(app.isSyntheticRoomChannel(""), true);
+  assert.strictEqual(app.isSyntheticRoomChannel("all"), true);
+  assert.strictEqual(app.isSyntheticRoomChannel("__active__"), true);
+  assert.strictEqual(app.isSyntheticRoomChannel("EPIC_020_NEW"), false);
+  const sBoard = createSandbox({
+    ...snap1,
+    board: { messages: [], presence: [] },
+  }, { live_api: "/api", writable: true, board_post_api: "/api/board/post", csrf_token: "tok" });
+  sBoard.app.state.roomChannel = "__active__";
+  sBoard.app.renderBoard();
+  const boardHtml = sBoard.byId.get("panel-board") ? sBoard.byId.get("panel-board").innerHTML : "";
+  assert(!boardHtml.includes("#__active__"), "Board empty state / compose banner must never leak #__active__");
+
+  // 15. Task 3: Attention Drawer Approve/Deny buttons, board:direct:panel routing, audit:approvals, kanban:waiting, privacy_exceptions anchor, section selector sanitizer
+  const attnCalls = [];
+  const sAttn = createSandbox(snap1, {
+    live_api: "/api",
+    writable: true,
+    attention_api: "/api/attention",
+    attention_resolve_api: "/api/attention/resolve",
+    csrf_token: "tok",
+  }, async (url, opts) => {
+    attnCalls.push({ url, body: opts && opts.body ? JSON.parse(opts.body) : null });
+    if (url === "/api/attention") {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({
+          ok: true,
+          total_count: 1,
+          primary_category: "action_approvals",
+          counts: { direct_mentions: 0, action_approvals: 1, owner_inbox: 0, decisions: 0, awaiting_owner: 0 },
+          categories: {
+            direct_mentions: [],
+            action_approvals: [{ id: "APR-1", category: "action_approvals", title: "Approve deploy" }],
+            owner_inbox: [],
+            decisions: [],
+            awaiting_owner: [],
+          },
+        }),
+      };
+    }
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ ok: true }) };
+  });
+  await sAttn.app.openAttentionDrawer({ category: "action_approvals" });
+  await new Promise((r) => setTimeout(r, 25));
+  const bodyChildren = sAttn.byId.get("attentionBody").children;
+  assert.strictEqual(bodyChildren.length, 1);
+  const actionsDiv = bodyChildren[0].children.find((c) => c.className === "attention-drawer-item-actions");
+  assert(actionsDiv, "Action buttons row missing");
+  const actionNames = actionsDiv.children.map((b) => b.dataset && b.dataset.attentionAction);
+  assert.deepStrictEqual(actionNames, ["approve", "deny"], "action_approvals must render distinct Approve and Deny buttons");
+
+  const localSnap = sAttn.app.collectLocalAttentionSnapshot();
+  assert.strictEqual(localSnap.categories.direct_mentions.length, 0);
+  const boardPanelNav = sAttn.app.navigateCnsTarget("board:direct:panel:msg-1");
+  assert.strictEqual(boardPanelNav.tab, "board");
+  assert.strictEqual(boardPanelNav.section, "panel");
+  assert.strictEqual(sAttn.app.state.attentionDrawerOpen, false, "board:direct:panel must NOT re-open Attention Drawer");
+  const auditAppNav = sAttn.app.navigateCnsTarget("audit:approvals::");
+  assert.strictEqual(sAttn.app.state.auditSubView, "governance", "audit:approvals must map to governance subview");
+  assert.strictEqual(auditAppNav.subtab, "governance");
+  const kbWaitNav = sAttn.app.navigateCnsTarget("kanban:waiting::");
+  assert.strictEqual(sAttn.app.state.kanbanQuickFilter, "waiting", "kanban:waiting must set kanbanQuickFilter = waiting");
+  assert.strictEqual(kbWaitNav.subtab, "waiting");
+  const badSecNav = sAttn.app.navigateCnsTarget('settings:general:bad"][x=1:');
+  assert.strictEqual(badSecNav.section, "", "Unsafe section selector chars must be sanitized away");
+
+  // privacy_exceptions anchor lives on visible rendered #privacyExceptionsCard
+  const privHost = { children: [], firstChild: null, appendChild(c) { this.children.push(c); }, removeChild(c) { this.children = this.children.filter((x) => x !== c); } };
+  sAttn.app.renderPrivacySettingsSection(privHost);
+  const excCard = privHost.children.find((c) => c.id === "privacyExceptionsCard");
+  assert(excCard && excCard.getAttribute("data-cns-section") === "privacy_exceptions", "#privacyExceptionsCard must carry data-cns-section='privacy_exceptions'");
+
+  // 16. Task 4: Chat proposal before/after aliases, live undo capture, ui.alerts_enabled, nav_tokens fallback
+  const sChat = createSandbox(snap1, { live_api: "/api", writable: false, settings_api: "/api/settings" });
+  sChat.app.state.chatOpen = true;
+  sChat.app.state.chatMessages = [{
+    role: "assistant",
+    text: "Done.",
+    nav_tokens: ["settings:general:preflight:"],
+    proposals: [{ action_id: "ui.auto_refresh", tier: "safe_ui_pref", label: "Auto Refresh", before: false, after: true }],
+  }];
+  sChat.app.renderChat();
+  const chatHtml = sChat.byId.get("chatMessages").innerHTML;
+  assert(chatHtml.includes("chat-config-diff"), "Diff card must render for before/after aliases");
+  sChat.app.state.autoRefresh = false;
+  await sChat.app.applyChatSettingProposal({ action_id: "ui.auto_refresh", tier: "safe_ui_pref", before: true, after: true });
+  assert.strictEqual(sChat.app.state.autoRefresh, true);
+  // Undo toast should revert to the captured live value (false), not prop.before (true)
+  const toastStack = sChat.byId.get("toastStack");
+  assert(toastStack.children.length > 0, "Undo toast must be created");
+  const lastToast = toastStack.children[toastStack.children.length - 1];
+  const undoBtn = lastToast.children.find((c) => c.className && c.className.includes("toast-undo-btn"));
+  assert(undoBtn, "Undo button must be present");
+  undoBtn.click();
+  assert.strictEqual(sChat.app.state.autoRefresh, false, "Undo must revert to captured live value (false), not prop.before (true)");
+  assert.strictEqual(sChat.app.state.desktopAlertsEnabled, false);
+  await sChat.app.applyChatSettingProposal({ action_id: "ui.alerts_enabled", tier: "safe_ui_pref", value: true });
+  assert.strictEqual(sChat.app.state.desktopAlertsEnabled, true, "ui.alerts_enabled must be applied");
+
+  // 17. Task 6: Streaming splitNavTokensWithHoldback guardrails
+  const hClosed = app.splitNavTokensWithHoldback("Hi [[CNS_NAV:bad]] ok", true);
+  assert.strictEqual(hClosed.heldTail, "", "Tail containing ]] must NOT be held back");
+  const hNewline = app.splitNavTokensWithHoldback("Hi [[CNS_NAV:settings\nnext", true);
+  assert.strictEqual(hNewline.heldTail, "", "Tail containing newline must NOT be held back");
+  const hTooLong = app.splitNavTokensWithHoldback("Hi [[CNS_NAV:" + "a".repeat(370), true);
+  assert.strictEqual(hTooLong.heldTail, "", "Tail > 360 chars must NOT be held back");
+  const hSingleFallback = app.splitNavTokensWithHoldback("Done [[other]] [", true);
+  assert.strictEqual(hSingleFallback.heldTail, "[", "Must fall back to holding trailing [ when [[ is not a holdable prefix");
 
   console.log("V219_DASHBOARD_UX_OK");
 }

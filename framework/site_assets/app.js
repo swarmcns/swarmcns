@@ -16484,7 +16484,7 @@
             </article>`;
           })
           .join("")
-      : `<div class="empty-state">${esc(activeRoomChannel === "all" ? t("board.no_matching_messages") : t("board.room_channel_empty", { channel: activeRoomChannel }))}</div>`;
+      : `<div class="empty-state">${esc(isSyntheticRoomChannel(activeRoomChannel) ? t("board.no_matching_messages") : t("board.room_channel_empty", { channel: activeRoomChannel }))}</div>`;
 
     // Right Rail 1: Direct to You / Human Attention Panel
     const humanWaitsMap = new Map();
@@ -17093,7 +17093,7 @@
         </div>`
       : "";
 
-    const composeEpicBanner = activeRoomChannel !== "all" ? activeRoomChannel : String(state.boardReplyEpic || "").trim();
+    const composeEpicBanner = !isSyntheticRoomChannel(activeRoomChannel) ? activeRoomChannel : String(state.boardReplyEpic || "").trim();
     const composeHtml =
       RUNTIME.writable && RUNTIME.board_post_api
         ? `<div class="panel">
@@ -17585,7 +17585,7 @@ cns board search "SummaryRecord"</code></pre>
         state.boardReplyTo = "";
         state.boardThreadId = "";
         state.boardReplyEpic = "";
-        if (activeRoomChannel === "all") {
+        if (isSyntheticRoomChannel(activeRoomChannel)) {
           state.roomChannel = "all";
         }
         const liveDmRoom = String(state.roomChannel || "all").trim() || "all";
@@ -17595,7 +17595,7 @@ cns board search "SummaryRecord"</code></pre>
         }
         const dmRoomNote = el.querySelector("#boardRoomChannelNote");
         if (dmRoomNote) {
-          const dmEffEpic = liveDmRoom !== "all" ? liveDmRoom : "";
+          const dmEffEpic = !isSyntheticRoomChannel(liveDmRoom) ? liveDmRoom : "";
           if (dmEffEpic) {
             dmRoomNote.textContent = t("board.room_to_epic_hint", { epic: dmEffEpic });
             dmRoomNote.style.display = "";
@@ -18014,7 +18014,7 @@ cns board search "SummaryRecord"</code></pre>
       const mid = bodyEl.getAttribute("data-room-msg-idx") || "";
       const msgObj = filteredMsgs.find((x) => String(x && x.id) === mid) || byMsgId.get(mid);
       if (msgObj) {
-        renderRoomMessageBodyDom(bodyEl, String(msgObj.message || ""), String(msgObj.epic || activeRoomChannel || ""));
+        renderRoomMessageBodyDom(bodyEl, String(msgObj.message || ""), String(msgObj.epic || (!isSyntheticRoomChannel(activeRoomChannel) ? activeRoomChannel : "")));
       }
     });
     el.querySelectorAll("[data-room-mention]").forEach((btn) => {
@@ -18037,13 +18037,13 @@ cns board search "SummaryRecord"</code></pre>
         const curRoomChannel = String(state.roomChannel || "all").trim() || "all";
         const prevReplyEpic = String(state.boardReplyEpic || "").trim();
         let nextRoom = curRoomChannel;
-        if (activeRoomChannel === "all") {
+        if (isSyntheticRoomChannel(activeRoomChannel)) {
           nextRoom = (replyEpic && roomChannelState.validIds.has(replyEpic)) ? replyEpic : "all";
           state.roomChannel = nextRoom;
           state.boardReplyEpic = replyEpic;
         }
         const liveRoom = String(state.roomChannel || "all").trim() || "all";
-        const effectiveEpic = liveRoom !== "all" ? liveRoom : String(state.boardReplyEpic || "").trim();
+        const effectiveEpic = !isSyntheticRoomChannel(liveRoom) ? liveRoom : String(state.boardReplyEpic || "").trim();
         if (nextRoom !== curRoomChannel || replyEpic !== prevReplyEpic) {
           if (roomHost) {
             renderFactoryRoomChannelsDom(roomHost, roomChannelState, liveRoom);
@@ -18097,9 +18097,10 @@ cns board search "SummaryRecord"</code></pre>
           message: text,
         };
         const liveRoomChannel = String(state.roomChannel || "all").trim() || "all";
-        const targetEpic = liveRoomChannel !== "all"
+        const rawTargetEpic = !isSyntheticRoomChannel(liveRoomChannel)
           ? liveRoomChannel
           : String(state.boardReplyEpic || "").trim();
+        const targetEpic = !isSyntheticRoomChannel(rawTargetEpic) ? rawTargetEpic : "";
         if (targetEpic) {
           postBody.epic = targetEpic;
           if (toVal === "@all") {
@@ -20178,6 +20179,7 @@ cns board search "SummaryRecord"</code></pre>
       ready: baseFiltered.filter((i) => i.effective_status === "ready").length,
       bugs: baseFiltered.filter((i) => i.is_bug && !["done", "moved", "dropped"].includes(i.status)).length,
       blocked: baseFiltered.filter((i) => i.effective_status === "blocked").length,
+      waiting: baseFiltered.filter((i) => Boolean(i.human_wait_paused || i.awaiting_kind || i.awaiting || i.effective_status === "waiting_deps")).length,
     };
 
     const filtered = baseFiltered.filter((it) => {
@@ -20186,6 +20188,7 @@ cns board search "SummaryRecord"</code></pre>
       if (state.kanbanQuickFilter === "ready") return it.effective_status === "ready";
       if (state.kanbanQuickFilter === "bugs") return Boolean(it.is_bug) && !["done", "moved", "dropped"].includes(it.status);
       if (state.kanbanQuickFilter === "blocked") return it.effective_status === "blocked";
+      if (state.kanbanQuickFilter === "waiting") return Boolean(it.human_wait_paused || it.awaiting_kind || it.awaiting || it.effective_status === "waiting_deps");
       return true;
     });
 
@@ -20358,6 +20361,7 @@ cns board search "SummaryRecord"</code></pre>
         <button type="button" class="filter-chip" data-kqf="ready" aria-pressed="${state.kanbanQuickFilter === "ready"}">${esc(t("status.ready"))} (${qfCounts.ready})</button>
         <button type="button" class="filter-chip is-bug-chip" data-kqf="bugs" aria-pressed="${state.kanbanQuickFilter === "bugs"}">${esc(t("kanban.qf_bugs"))} (${qfCounts.bugs})</button>
         <button type="button" class="filter-chip" data-kqf="blocked" aria-pressed="${state.kanbanQuickFilter === "blocked"}">${esc(t("status.blocked"))} (${qfCounts.blocked})</button>
+        <button type="button" class="filter-chip" data-kqf="waiting" aria-pressed="${state.kanbanQuickFilter === "waiting"}">${esc(t("board.waiting"))} (${qfCounts.waiting})</button>
       </div>
       ${
         hiddenCols.length
@@ -27949,6 +27953,7 @@ cns board search "SummaryRecord"</code></pre>
         if (state.kanbanQuickFilter === "ready" && it.effective_status !== "ready") return false;
         if (state.kanbanQuickFilter === "bugs" && (!it.is_bug || ["done", "moved", "dropped"].includes(it.status))) return false;
         if (state.kanbanQuickFilter === "blocked" && it.effective_status !== "blocked") return false;
+        if (state.kanbanQuickFilter === "waiting" && !(it.human_wait_paused || it.awaiting_kind || it.awaiting || it.effective_status === "waiting_deps")) return false;
         return true;
       });
       data = { count: items.length, items };
@@ -29430,6 +29435,7 @@ cns board search "SummaryRecord"</code></pre>
     // 2. Out-of-Band Human Privacy Exceptions Card
     const excCard = makePrivacyEl("div", "panel privacy-exceptions-card");
     excCard.id = "privacyExceptionsCard";
+    excCard.setAttribute("data-cns-section", "privacy_exceptions");
 
     const excHead = makePrivacyEl("div", "privacy-card-head");
     const excTitleWrap = makePrivacyEl("div", "privacy-card-title-wrap");
@@ -35012,10 +35018,20 @@ cns board search "SummaryRecord"</code></pre>
 
   // --- v2.19 Unified Owner Attention Hub, Sentinels Partition, Canonical Nav Registry & Instant Searchable Settings ---
 
+  function isSyntheticRoomChannel(ch) {
+    const clean = String(ch || "").trim();
+    return !clean || clean === "all" || clean === "__active__";
+  }
+
+  function _sanitizeSectionSelector(rawSection) {
+    const clean = String(rawSection || "").trim();
+    return /^[A-Za-z0-9._-]{1,64}$/.test(clean) ? clean : "";
+  }
+
   const SETTINGS_NAV_SECTIONS = [
     // general (16)
     { tab: "settings", subtab: "general", section: "language", labelKey: "settings.language_section", defaultCollapsed: false, keywords: ["language", "locale", "i18n", "rtl", "translation"] },
-    { tab: "settings", subtab: "general", section: "repo_purpose", labelKey: "settings.repo_purpose_title", defaultCollapsed: false, keywords: ["purpose", "modules", "profile", "solo", "team"] },
+    { tab: "settings", subtab: "general", section: "repo_purpose", labelKey: "repo_purpose.heading", defaultCollapsed: false, keywords: ["purpose", "modules", "profile", "solo", "team"] },
     { tab: "settings", subtab: "general", section: "team", labelKey: "settings.team_title", defaultCollapsed: true, keywords: ["team", "governance", "policy", "leader", "multi-user"] },
     { tab: "settings", subtab: "general", section: "alerts", labelKey: "settings.alerts_title", defaultCollapsed: true, keywords: ["alerts", "notifications", "desktop", "bell"] },
     { tab: "settings", subtab: "general", section: "chat_fab", labelKey: "settings.fab_title", defaultCollapsed: true, keywords: ["chat", "fab", "button", "floating", "assistant"] },
@@ -35032,7 +35048,7 @@ cns board search "SummaryRecord"</code></pre>
     { tab: "settings", subtab: "general", section: "cloud_agents", labelKey: "settings.cloud_title", defaultCollapsed: true, keywords: ["cloud", "workers", "tokens", "remote"] },
     // privacy (2)
     { tab: "settings", subtab: "privacy", section: "privacy_posture", labelKey: "settings.tab_privacy", defaultCollapsed: false, keywords: ["privacy", "posture", "public", "private", "priv-06", "scopes"] },
-    { tab: "settings", subtab: "privacy", section: "privacy_exceptions", labelKey: "privacy.exceptions_title", defaultCollapsed: true, keywords: ["privacy", "exception", "revoke", "audit"] },
+    { tab: "settings", subtab: "privacy", section: "privacy_exceptions", labelKey: "settings.privacy_exceptions_title", defaultCollapsed: true, keywords: ["privacy", "exception", "revoke", "audit"] },
     // streams (2)
     { tab: "settings", subtab: "streams", section: "streams_list", labelKey: "settings.tab_streams", defaultCollapsed: false, keywords: ["streams", "standing", "inbox", "crm", "ideas", "roadmap"] },
     { tab: "settings", subtab: "streams", section: "intake_routing", labelKey: "settings.intake_routing_title", defaultCollapsed: true, keywords: ["intake", "routing", "triage", "destination", "bridge"] },
@@ -35066,15 +35082,22 @@ cns board search "SummaryRecord"</code></pre>
     });
     let heldTail = "";
     if (isStreaming) {
+      const prefix = "[[CNS_NAV:";
       const doubleIdx = cleanText.lastIndexOf("[[");
-      const openIdx = doubleIdx !== -1 ? doubleIdx : (cleanText.endsWith("[") ? cleanText.length - 1 : -1);
-      if (openIdx !== -1) {
-        const tail = cleanText.slice(openIdx);
-        const prefix = "[[CNS_NAV:";
-        if (tail.length < prefix.length ? prefix.startsWith(tail) : tail.startsWith(prefix)) {
-          heldTail = tail;
-          cleanText = cleanText.slice(0, openIdx);
+      let holdIdx = -1;
+      if (doubleIdx !== -1) {
+        const tail = cleanText.slice(doubleIdx);
+        const isPrefixMatch = tail.length < prefix.length ? prefix.startsWith(tail) : tail.startsWith(prefix);
+        if (isPrefixMatch && !tail.includes("]]") && !tail.includes("\n") && tail.length <= 360) {
+          holdIdx = doubleIdx;
         }
+      }
+      if (holdIdx === -1 && cleanText.endsWith("[")) {
+        holdIdx = cleanText.length - 1;
+      }
+      if (holdIdx !== -1) {
+        heldTail = cleanText.slice(holdIdx);
+        cleanText = cleanText.slice(0, holdIdx);
       }
     }
     return {
@@ -35208,7 +35231,7 @@ cns board search "SummaryRecord"</code></pre>
         title: String(it.message || it.id || ""),
         author: it.from_agent || null,
         created_at: it.ts || null,
-        nav_target: `board:direct::${it.id || ""}`,
+        nav_target: `board:direct:panel:${it.id || ""}`,
       }));
     const inbox = (Array.isArray(s.owner_inbox) ? s.owner_inbox : [])
       .filter((it) => it && String(it.status || "pending").toLowerCase() === "pending")
@@ -35421,22 +35444,54 @@ cns board search "SummaryRecord"</code></pre>
           openBtn.addEventListener("click", () => {
             state.attentionDrawerOpen = false;
             renderAttentionDrawerDom();
-            navigateCnsTarget(item.nav_target, {
+            const rawNav = String(item.nav_target || "");
+            const openTarget = /^board:direct::(.*)$/.test(rawNav)
+              ? `board:direct:panel:${rawNav.slice("board:direct::".length)}`
+              : rawNav;
+            navigateCnsTarget(openTarget, {
               focusBanner: t("attention.focus_banner", { count: Number((data && data.total_count) || 1) }),
             });
           });
           actions.appendChild(openBtn);
         }
-        const ackBtn = _makeSafeEl("button", "btn btn-sm btn-primary", activeCat === "action_approvals" ? t("attention.resolve_btn") : t("attention.ack_btn"));
-        ackBtn.type = "button";
-        if (!RUNTIME.writable || !RUNTIME.attention_resolve_api) {
-          ackBtn.disabled = true;
-          ackBtn.title = t("attention.resolve_ro");
+        if (activeCat === "action_approvals") {
+          actions.setAttribute("aria-label", t("attention.resolve_btn"));
+          const approveBtn = _makeSafeEl("button", "btn btn-sm btn-primary", t("action_approvals.approve_btn"));
+          approveBtn.type = "button";
+          approveBtn.dataset.attentionAction = "approve";
+          if (!RUNTIME.writable || !RUNTIME.attention_resolve_api) {
+            approveBtn.disabled = true;
+            approveBtn.title = t("attention.resolve_ro");
+          }
+          approveBtn.addEventListener("click", () => {
+            void resolveAttentionItem(item, "approve");
+          });
+          actions.appendChild(approveBtn);
+
+          const denyBtn = _makeSafeEl("button", "btn btn-sm btn-danger", t("action_approvals.deny_btn"));
+          denyBtn.type = "button";
+          denyBtn.dataset.attentionAction = "deny";
+          if (!RUNTIME.writable || !RUNTIME.attention_resolve_api) {
+            denyBtn.disabled = true;
+            denyBtn.title = t("attention.resolve_ro");
+          }
+          denyBtn.addEventListener("click", () => {
+            void resolveAttentionItem(item, "deny");
+          });
+          actions.appendChild(denyBtn);
+        } else {
+          const ackBtn = _makeSafeEl("button", "btn btn-sm btn-primary", t("attention.ack_btn"));
+          ackBtn.type = "button";
+          ackBtn.dataset.attentionAction = "ack";
+          if (!RUNTIME.writable || !RUNTIME.attention_resolve_api) {
+            ackBtn.disabled = true;
+            ackBtn.title = t("attention.resolve_ro");
+          }
+          ackBtn.addEventListener("click", () => {
+            void resolveAttentionItem(item, "ack");
+          });
+          actions.appendChild(ackBtn);
         }
-        ackBtn.addEventListener("click", () => {
-          void resolveAttentionItem(item, "ack");
-        });
-        actions.appendChild(ackBtn);
         row.appendChild(actions);
         bodyEl.appendChild(row);
       });
@@ -35547,7 +35602,7 @@ cns board search "SummaryRecord"</code></pre>
     const parsed = _parseNavTargetInput(rawTarget);
     const tab = parsed.tab || "overview";
     const subtab = parsed.subtab || "";
-    const section = parsed.section || "";
+    const section = _sanitizeSectionSelector(parsed.section || "");
     const query = parsed.query || "";
     const focusBanner = o.focusBanner || "";
 
@@ -35595,15 +35650,55 @@ cns board search "SummaryRecord"</code></pre>
       try { inspectorDialog.close(); } catch (_e) {}
     }
 
-    if (tab === "board" && subtab === "direct" && section !== "panel") {
+    if (tab === "board" && subtab === "direct") {
+      if (section === "panel") {
+        if (state.attentionDrawerOpen) {
+          state.attentionDrawerOpen = false;
+          renderAttentionDrawerDom();
+        }
+        setTab("board");
+        if (_HAS_DOCUMENT) {
+          const focusDirectPanel = () => {
+            const panelEl = document.getElementById("boardHumanAttentionPanel");
+            if (panelEl) {
+              if (typeof panelEl.scrollIntoView === "function") {
+                try { panelEl.scrollIntoView({ behavior: "smooth", block: "start" }); } catch (_e) {}
+              }
+              applyPersistentFocusHighlight(panelEl, focusBanner);
+            }
+          };
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(focusDirectPanel);
+          } else {
+            focusDirectPanel();
+          }
+        }
+        return { ok: true, tab: "board", subtab: "direct", section: "panel", query };
+      }
       void openAttentionDrawer({ category: "direct_mentions" });
       return { ok: true, tab: "attention", subtab: "direct_mentions", section, query };
     }
 
     if (tab === "audit" && subtab === "approvals") {
-      state.auditSubView = "approvals";
+      state.auditSubView = "governance";
       setTab("audit");
-      return { ok: true, tab: "audit", subtab: "approvals", section, query };
+      if (_HAS_DOCUMENT) {
+        const focusApprovals = () => {
+          const apEl = document.getElementById("actionApprovalsPanel");
+          if (apEl) {
+            if (typeof apEl.scrollIntoView === "function") {
+              try { apEl.scrollIntoView({ behavior: "smooth", block: "start" }); } catch (_e) {}
+            }
+            applyPersistentFocusHighlight(apEl, focusBanner);
+          }
+        };
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(focusApprovals);
+        } else {
+          focusApprovals();
+        }
+      }
+      return { ok: true, tab: "audit", subtab: "governance", section: "actionApprovalsPanel", query };
     }
 
     if (tab === "mod-orchestration" || tab === "orchestration") {
@@ -35613,7 +35708,7 @@ cns board search "SummaryRecord"</code></pre>
     }
 
     if (tab === "kanban" && subtab === "waiting") {
-      state.kanbanFilter = "waiting";
+      state.kanbanQuickFilter = "waiting";
       setTab("kanban");
       return { ok: true, tab: "kanban", subtab: "waiting", section, query };
     }
@@ -35657,19 +35752,42 @@ cns board search "SummaryRecord"</code></pre>
   async function applyChatSettingProposal(prop) {
     if (!prop || !prop.action_id) return false;
     const aid = String(prop.action_id);
-    const val = prop.after_value !== undefined ? prop.after_value : prop.value;
-    const prevVal = prop.before_value;
+    const val = prop.after_value !== undefined ? prop.after_value : (prop.after !== undefined ? prop.after : prop.value);
+    const propPrevVal = prop.before_value !== undefined ? prop.before_value : prop.before;
     const isSafeUi = prop.tier === "safe_ui_pref" || aid.startsWith("ui.");
 
     if (isSafeUi) {
+      const captureCurrentUiPref = (actionId) => {
+        if (actionId === "ui.theme") return _currentThemeMode || "system";
+        if (actionId === "ui.locale") return getCurrentLocale();
+        if (actionId === "ui.chat_fab_visible") return !isChatFabHidden();
+        if (actionId === "ui.auto_refresh") return Boolean(state.autoRefresh);
+        if (actionId === "ui.updates_opt_in") return isUpstreamUpdateOptIn();
+        if (actionId === "ui.registration_banner_hidden") return isRegistrationBannerDismissed();
+        if (actionId === "ui.settings_models_mode") return state.settingsModelsMode === "advanced" ? "advanced" : "simple";
+        if (actionId === "ui.alerts_enabled") return Boolean(state.desktopAlertsEnabled);
+        return undefined;
+      };
+      const capturedPrev = captureCurrentUiPref(aid);
+      const prevVal = capturedPrev !== undefined ? capturedPrev : propPrevVal;
       const applyLocal = (targetVal) => {
-        if (aid === "ui.theme") applyTheme(String(targetVal));
+        if (aid === "ui.theme") applyTheme(String(targetVal), true);
         else if (aid === "ui.locale") void setLocale(String(targetVal), { persist: true });
         else if (aid === "ui.chat_fab_visible") setChatFabHidden(!targetVal);
         else if (aid === "ui.auto_refresh") setAutoRefresh(Boolean(targetVal));
         else if (aid === "ui.updates_opt_in") setUpstreamUpdateOptIn(Boolean(targetVal));
         else if (aid === "ui.registration_banner_hidden") void setRegistrationBannerDismissed(Boolean(targetVal));
         else if (aid === "ui.settings_models_mode") state.settingsModelsMode = targetVal === "advanced" ? "advanced" : "simple";
+        else if (aid === "ui.alerts_enabled") {
+          const wantOn = Boolean(targetVal);
+          if (wantOn && isDesktopAlertsSupported() && typeof Notification !== "undefined" && Notification.permission !== "granted") {
+            void toggleDesktopAlerts();
+          } else {
+            state.desktopAlertsEnabled = wantOn;
+            try { localStorage.setItem("eos-desktop-alerts", wantOn ? "1" : "0"); } catch (_e) {}
+            syncAlertsToggleButton();
+          }
+        }
       };
       applyLocal(val);
       prop._applied = true;
@@ -35796,10 +35914,537 @@ cns board search "SummaryRecord"</code></pre>
     }
   }
 
+  function _buildModelsSimpleKeyBadgeDom(keyBadgeEl, spec, envNameRaw, s, envPresence) {
+    if (!keyBadgeEl) return;
+    clearDomNode(keyBadgeEl);
+    const looksLikeRawSecret = (val) => {
+      const clean = String(val || "").trim();
+      if (!clean) return false;
+      if (/^(?:sk-|AIza|gh[po]_|github_pat_|xox[baprs]-|gsk_|xai-)/i.test(clean)) return true;
+      return clean.length > 48 && /[a-z]/.test(clean) && !/^[A-Z][A-Z0-9_]{0,63}$/.test(clean);
+    };
+    if (!spec || !spec.requires_key) {
+      keyBadgeEl.appendChild(makePrivacyEl("span", "pill pill-ready", t("settings.no_key_required")));
+      return;
+    }
+    const envName = String(envNameRaw || "").trim();
+    if (looksLikeRawSecret(envName)) {
+      keyBadgeEl.appendChild(makePrivacyEl("span", "pill pill-danger", t("settings.raw_key_warning")));
+      return;
+    }
+    if (!envName) {
+      keyBadgeEl.appendChild(makePrivacyEl("span", "pill pill-held", t("settings.key_missing", { env: spec.default_api_key_env || "API_KEY" })));
+      return;
+    }
+    if (envPresence && Object.prototype.hasOwnProperty.call(envPresence, envName)) {
+      keyBadgeEl.appendChild(makePrivacyEl(
+        "span",
+        envPresence[envName] ? "pill pill-ready" : "pill pill-held",
+        envPresence[envName] ? `✓ ${t("settings.key_detected", { env: envName })}` : t("settings.key_missing", { env: envName })
+      ));
+      return;
+    }
+    if (envName === s.api_key_env && s.api_key_present) {
+      keyBadgeEl.appendChild(makePrivacyEl("span", "pill pill-ready", `✓ ${t("settings.key_detected", { env: envName })}`));
+      return;
+    }
+    keyBadgeEl.appendChild(makePrivacyEl("span", "pill pill-held", t("settings.key_custom_pending", { env: envName })));
+  }
+
+  function renderModelsSimpleSection(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    clearDomNode(hostEl);
+
+    if (!RUNTIME.settings_api) {
+      hostEl.appendChild(makePrivacyEl("div", "settings-note", t("settings.ai_readonly_note")));
+      return;
+    }
+
+    const s = state.chatSettings;
+    if (!s) {
+      const loadingNote = makePrivacyEl("div", "settings-note", t("settings.loading_tab"));
+      loadingNote.id = "settingsModelsLoadingState";
+      loadingNote.setAttribute("role", "status");
+      loadingNote.setAttribute("aria-live", "polite");
+      hostEl.appendChild(loadingNote);
+      return;
+    }
+
+    const providers = Array.isArray(s.providers) ? s.providers : [];
+    const modelsData = state.modelsConfigData || resolveModelsFallbackFromSettings();
+    const modelsCaps = (modelsData && modelsData.caps) || {};
+    const modelsMode = state.settingsModelsMode === "advanced" ? "advanced" : "simple";
+
+    // Mode switcher bar
+    const modeBar = makePrivacyEl("div", "models-mode-bar");
+    const seg = makePrivacyEl("div", "segmented");
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", t("settings.models_mode_aria"));
+
+    const simpleBtn = makePrivacyEl("button", "", t("settings.models_mode_simple"));
+    simpleBtn.type = "button";
+    simpleBtn.id = "settingsModelsModeSimpleBtn";
+    simpleBtn.setAttribute("data-models-mode", "simple");
+    simpleBtn.setAttribute("aria-pressed", modelsMode === "simple" ? "true" : "false");
+    seg.appendChild(simpleBtn);
+
+    const advBtn = makePrivacyEl("button", "", t("settings.models_mode_advanced"));
+    advBtn.type = "button";
+    advBtn.id = "settingsModelsModeAdvancedBtn";
+    advBtn.setAttribute("data-models-mode", "advanced");
+    advBtn.setAttribute("aria-pressed", modelsMode === "advanced" ? "true" : "false");
+    seg.appendChild(advBtn);
+    modeBar.appendChild(seg);
+    hostEl.appendChild(modeBar);
+
+    // Simple pane
+    const simplePane = makePrivacyEl("div", "models-mode-pane");
+    simplePane.id = "settingsModelsSimplePane";
+    simplePane.hidden = modelsMode !== "simple";
+
+    const _safeText = (txt) => (
+      typeof document.createTextNode === "function"
+        ? document.createTextNode(String(txt))
+        : makePrivacyEl("span", "", String(txt))
+    );
+    const tip = makePrivacyEl("div", "settings-note");
+    tip.id = "settingsModelsZeroTip";
+    tip.appendChild(makePrivacyEl("strong", "", t("settings.agnostic_title")));
+    tip.appendChild(_safeText(` ${t("settings.agnostic_body_pre")} `));
+    const c1 = makePrivacyEl("code", "", "cns");
+    c1.setAttribute("dir", "ltr");
+    tip.appendChild(c1);
+    tip.appendChild(_safeText(" / "));
+    const c2 = makePrivacyEl("code", "", "cns/epic.py");
+    c2.setAttribute("dir", "ltr");
+    tip.appendChild(c2);
+    tip.appendChild(_safeText(`. ${t("settings.agnostic_body_post")}`));
+    tip.appendChild(makePrivacyEl("div", "models-zero-tip", t("settings.models_zero_local_tip")));
+    simplePane.appendChild(tip);
+
+    const form = makePrivacyEl("form", "inline-form");
+    form.id = "eosSettingsForm";
+
+    const pLabels = {
+      local: t("settings.provider_local_label"),
+      ollama: t("settings.provider_ollama_label"),
+      lmstudio: t("settings.provider_lmstudio_label"),
+      openrouter: t("settings.provider_openrouter_label"),
+      openai: t("settings.provider_openai_label"),
+      anthropic: t("settings.provider_anthropic_label"),
+      gemini: t("settings.provider_gemini_label"),
+      openai_compat: t("settings.provider_openai_compat_label"),
+      deepseek: t("settings.provider_deepseek_label"),
+      xai: t("settings.provider_xai_label"),
+      groq: t("settings.provider_groq_label"),
+      mistral: t("settings.provider_mistral_label"),
+    };
+
+    const provLbl = makePrivacyEl("label");
+    provLbl.style.fontSize = "12px";
+    provLbl.style.fontWeight = "600";
+    provLbl.appendChild(_safeText(t("settings.provider_label")));
+    const provSel = makePrivacyEl("select");
+    provSel.name = "provider";
+    provSel.id = "settingsProviderSelect";
+    providers.forEach((p) => {
+      const opt = makePrivacyEl("option", "", pLabels[p.id] || p.label || p.id);
+      opt.value = p.id;
+      if (p.id === s.provider) opt.selected = true;
+      provSel.appendChild(opt);
+    });
+    provSel.value = s.provider || (providers[0] && providers[0].id) || "local";
+    provLbl.appendChild(provSel);
+    form.appendChild(provLbl);
+
+    const hintEl = makePrivacyEl("div");
+    hintEl.id = "settingsProviderHint";
+    hintEl.style.fontSize = "12px";
+    hintEl.style.color = "var(--text-secondary)";
+    form.appendChild(hintEl);
+
+    const modelLbl = makePrivacyEl("label");
+    modelLbl.style.fontSize = "12px";
+    modelLbl.style.fontWeight = "600";
+    modelLbl.appendChild(_safeText(t("settings.model_label")));
+    const modelInput = makePrivacyEl("input");
+    modelInput.type = "text";
+    modelInput.name = "model";
+    modelInput.id = "settingsModelInput";
+    modelInput.setAttribute("dir", "ltr");
+    modelInput.value = s.model || "";
+    modelInput.placeholder = t("settings.model_placeholder");
+    modelLbl.appendChild(modelInput);
+    form.appendChild(modelLbl);
+
+    const detectRow = makePrivacyEl("div");
+    detectRow.id = "localDetectRow";
+    detectRow.style.display = "flex";
+    detectRow.style.alignItems = "center";
+    detectRow.style.gap = "8px";
+    detectRow.style.flexWrap = "wrap";
+    const detectBtn = makePrivacyEl("button", "btn btn-sm", t("settings.detect_models"));
+    detectBtn.type = "button";
+    detectBtn.id = "detectModelsBtn";
+    detectRow.appendChild(detectBtn);
+    const detectStatus = makePrivacyEl("span");
+    detectStatus.id = "detectModelsStatus";
+    detectStatus.style.fontSize = "11.5px";
+    detectStatus.style.color = "var(--text-secondary)";
+    detectRow.appendChild(detectStatus);
+    form.appendChild(detectRow);
+
+    const detectedPills = makePrivacyEl("div", "detected-models-row");
+    detectedPills.id = "detectedModelsPills";
+    form.appendChild(detectedPills);
+
+    const baseLbl = makePrivacyEl("label");
+    baseLbl.style.fontSize = "12px";
+    baseLbl.style.fontWeight = "600";
+    baseLbl.appendChild(_safeText(`${t("settings.base_url_label")} `));
+    const baseHint = makePrivacyEl("span", "", t("settings.base_url_hint"));
+    baseHint.style.fontWeight = "400";
+    baseHint.style.color = "var(--text-muted)";
+    baseLbl.appendChild(baseHint);
+    const baseInput = makePrivacyEl("input");
+    baseInput.type = "text";
+    baseInput.name = "base_url";
+    baseInput.id = "settingsBaseUrlInput";
+    baseInput.setAttribute("dir", "ltr");
+    baseInput.value = s.base_url || "";
+    baseInput.placeholder = t("settings.base_url_placeholder");
+    baseLbl.appendChild(baseInput);
+    form.appendChild(baseLbl);
+
+    const keyLbl = makePrivacyEl("label");
+    keyLbl.style.fontSize = "12px";
+    keyLbl.style.fontWeight = "600";
+    keyLbl.appendChild(_safeText(`${t("settings.api_key_env_label")} `));
+    const keyHint = makePrivacyEl("span", "", t("settings.api_key_env_hint"));
+    keyHint.style.fontWeight = "400";
+    keyHint.style.color = "var(--text-muted)";
+    keyLbl.appendChild(keyHint);
+    const keyInput = makePrivacyEl("input");
+    keyInput.type = "text";
+    keyInput.name = "api_key_env";
+    keyInput.id = "settingsKeyEnvInput";
+    keyInput.setAttribute("dir", "ltr");
+    keyInput.value = s.api_key_env || "";
+    keyInput.placeholder = t("settings.api_key_env_placeholder");
+    keyLbl.appendChild(keyInput);
+    form.appendChild(keyLbl);
+
+    const keyBadgeEl = makePrivacyEl("div");
+    keyBadgeEl.id = "settingsKeyBadge";
+    keyBadgeEl.style.fontSize = "12px";
+    form.appendChild(keyBadgeEl);
+
+    const testRow = makePrivacyEl("div", "models-test-row");
+    testRow.id = "simpleTestConnectionRow";
+    const simpleTestBtn = makePrivacyEl("button", "btn btn-sm", t("settings.models_test_conn_btn"));
+    simpleTestBtn.type = "button";
+    simpleTestBtn.id = "simpleTestConnectionBtn";
+    if (!(RUNTIME.writable && RUNTIME.test_connection_api)) {
+      simpleTestBtn.disabled = true;
+      simpleTestBtn.title = t("settings.models_test_conn_readonly");
+    }
+    testRow.appendChild(simpleTestBtn);
+    const simpleTestRes = makePrivacyEl("span", "privacy-status-msg");
+    simpleTestRes.id = "simpleTestConnectionResult";
+    simpleTestRes.setAttribute("aria-live", "polite");
+    simpleTestRes.hidden = true;
+    testRow.appendChild(simpleTestRes);
+    form.appendChild(testRow);
+
+    const capsGrid = makePrivacyEl("div");
+    capsGrid.style.display = "grid";
+    capsGrid.style.gridTemplateColumns = "1fr 1fr";
+    capsGrid.style.gap = "10px";
+
+    const dCapLbl = makePrivacyEl("label");
+    dCapLbl.style.fontSize = "12px";
+    dCapLbl.style.fontWeight = "600";
+    dCapLbl.appendChild(_safeText(t("settings.models_daily_cap_label")));
+    const dCapIn = makePrivacyEl("input");
+    dCapIn.type = "number";
+    dCapIn.name = "max_usd_per_day";
+    dCapIn.id = "settingsSimpleDailyCapUsd";
+    dCapIn.setAttribute("dir", "ltr");
+    dCapIn.min = "0";
+    dCapIn.step = "0.01";
+    dCapIn.value = modelsCaps.max_usd_per_day != null ? String(modelsCaps.max_usd_per_day) : "";
+    dCapIn.placeholder = t("settings.models_daily_cap_placeholder");
+    dCapLbl.appendChild(dCapIn);
+    capsGrid.appendChild(dCapLbl);
+
+    const cCapLbl = makePrivacyEl("label");
+    cCapLbl.style.fontSize = "12px";
+    cCapLbl.style.fontWeight = "600";
+    cCapLbl.appendChild(_safeText(t("settings.models_per_card_cap_label")));
+    const cCapIn = makePrivacyEl("input");
+    cCapIn.type = "number";
+    cCapIn.name = "max_usd_per_card";
+    cCapIn.id = "settingsSimplePerCardCapUsd";
+    cCapIn.setAttribute("dir", "ltr");
+    cCapIn.min = "0";
+    cCapIn.step = "0.01";
+    cCapIn.value = modelsCaps.max_usd_per_card != null ? String(modelsCaps.max_usd_per_card) : "";
+    cCapIn.placeholder = t("settings.models_per_card_cap_placeholder");
+    cCapLbl.appendChild(cCapIn);
+    capsGrid.appendChild(cCapLbl);
+    form.appendChild(capsGrid);
+
+    const budGrid = makePrivacyEl("div");
+    budGrid.style.display = "grid";
+    budGrid.style.gridTemplateColumns = "1fr 1fr";
+    budGrid.style.gap = "10px";
+
+    const ctxLbl = makePrivacyEl("label");
+    ctxLbl.style.fontSize = "12px";
+    ctxLbl.style.fontWeight = "600";
+    ctxLbl.appendChild(_safeText(t("settings.context_budget_label")));
+    const ctxIn = makePrivacyEl("input");
+    ctxIn.type = "number";
+    ctxIn.name = "context_budget_tokens";
+    ctxIn.setAttribute("dir", "ltr");
+    ctxIn.min = "4000";
+    ctxIn.max = "128000";
+    ctxIn.step = "1000";
+    ctxIn.value = String(s.context_budget_tokens || 16000);
+    ctxLbl.appendChild(ctxIn);
+    budGrid.appendChild(ctxLbl);
+
+    const rollLbl = makePrivacyEl("label");
+    rollLbl.style.fontSize = "12px";
+    rollLbl.style.fontWeight = "600";
+    rollLbl.appendChild(_safeText(t("settings.rollover_pct_label")));
+    const rollIn = makePrivacyEl("input");
+    rollIn.type = "number";
+    rollIn.name = "auto_rollover_pct";
+    rollIn.setAttribute("dir", "ltr");
+    rollIn.min = "50";
+    rollIn.max = "95";
+    rollIn.step = "5";
+    rollIn.value = String(Math.round((s.auto_rollover_ratio || 0.8) * 100));
+    rollLbl.appendChild(rollIn);
+    budGrid.appendChild(rollLbl);
+    form.appendChild(budGrid);
+
+    const fastLbl = makePrivacyEl("label", "checkbox-label");
+    fastLbl.style.display = "flex";
+    fastLbl.style.alignItems = "center";
+    fastLbl.style.gap = "8px";
+    fastLbl.style.justifyContent = "flex-start";
+    fastLbl.style.fontSize = "12px";
+    fastLbl.style.fontWeight = "600";
+    const fastChk = makePrivacyEl("input");
+    fastChk.type = "checkbox";
+    fastChk.name = "local_slash_fast_path";
+    fastChk.id = "settingsLocalSlashFastPathChk";
+    fastChk.style.width = "auto";
+    fastChk.style.margin = "0";
+    fastChk.style.flex = "0 0 auto";
+    fastChk.checked = s.local_slash_fast_path !== false;
+    fastLbl.appendChild(fastChk);
+    fastLbl.appendChild(makePrivacyEl("span", "", t("settings.local_slash_fast_path_label")));
+    form.appendChild(fastLbl);
+
+    const scopeLbl = makePrivacyEl("label");
+    scopeLbl.style.fontSize = "12px";
+    scopeLbl.style.fontWeight = "600";
+    scopeLbl.appendChild(_safeText(t("settings.save_scope_label")));
+    const scopeSel = makePrivacyEl("select");
+    scopeSel.name = "scope";
+    const scopeGlobal = makePrivacyEl("option", "", t("settings.scope_global"));
+    scopeGlobal.value = "global";
+    scopeGlobal.selected = s.source !== "repo";
+    scopeSel.appendChild(scopeGlobal);
+    const scopeRepo = makePrivacyEl("option", "", t("settings.scope_repo"));
+    scopeRepo.value = "repo";
+    scopeRepo.selected = s.source === "repo";
+    scopeSel.appendChild(scopeRepo);
+    if (s.has_repo_override) {
+      const scopeClear = makePrivacyEl("option", "", t("settings.scope_clear_repo"));
+      scopeClear.value = "clear_repo";
+      scopeSel.appendChild(scopeClear);
+    }
+    scopeLbl.appendChild(scopeSel);
+    form.appendChild(scopeLbl);
+
+    const submitWrap = makePrivacyEl("div");
+    submitWrap.style.display = "flex";
+    submitWrap.style.gap = "8px";
+    submitWrap.style.justifyContent = "flex-end";
+    submitWrap.style.marginTop = "4px";
+    const saveBtn = makePrivacyEl("button", "btn btn-primary btn-sm", t("settings.save"));
+    saveBtn.type = "submit";
+    submitWrap.appendChild(saveBtn);
+    form.appendChild(submitWrap);
+
+    simplePane.appendChild(form);
+
+    const storageNote = makePrivacyEl("div");
+    storageNote.style.fontSize = "11.5px";
+    storageNote.style.color = "var(--text-muted)";
+    storageNote.style.marginTop = "8px";
+    storageNote.appendChild(_safeText(`${t("settings.storage_note_pre")} `));
+    const storCode = makePrivacyEl("code", "", ".cns-chat/sessions/");
+    storCode.setAttribute("dir", "ltr");
+    storageNote.appendChild(storCode);
+    storageNote.appendChild(_safeText(`. ${t("settings.storage_note_post")}`));
+    simplePane.appendChild(storageNote);
+    hostEl.appendChild(simplePane);
+
+    // Advanced pane
+    const advPane = makePrivacyEl("div", "models-mode-pane");
+    advPane.id = "settingsModelsAdvancedPane";
+    advPane.hidden = modelsMode !== "advanced";
+    hostEl.appendChild(advPane);
+
+    const switchModelsMode = (nextMode) => {
+      state.settingsModelsMode = nextMode === "advanced" ? "advanced" : "simple";
+      simplePane.hidden = state.settingsModelsMode !== "simple";
+      advPane.hidden = state.settingsModelsMode !== "advanced";
+      simpleBtn.setAttribute("aria-pressed", state.settingsModelsMode === "simple" ? "true" : "false");
+      advBtn.setAttribute("aria-pressed", state.settingsModelsMode === "advanced" ? "true" : "false");
+      if (state.settingsModelsMode === "advanced") {
+        renderModelsAdvancedSection(advPane);
+      }
+    };
+    simpleBtn.addEventListener("click", () => switchModelsMode("simple"));
+    advBtn.addEventListener("click", () => switchModelsMode("advanced"));
+    if (modelsMode === "advanced") {
+      renderModelsAdvancedSection(advPane);
+    }
+
+    const envPresence = (s && typeof s.env_presence === "object" && s.env_presence) ? s.env_presence : {};
+    const providerNotesI18n = {
+      local: t("settings.provider_local_notes"),
+      ollama: t("settings.provider_ollama_notes"),
+      lmstudio: t("settings.provider_lmstudio_notes"),
+      openrouter: t("settings.provider_openrouter_notes"),
+      openai: t("settings.provider_openai_notes"),
+      anthropic: t("settings.provider_anthropic_notes"),
+      gemini: t("settings.provider_gemini_notes"),
+      openai_compat: t("settings.provider_openai_compat_notes"),
+      deepseek: t("settings.provider_deepseek_notes"),
+      xai: t("settings.provider_xai_notes"),
+      groq: t("settings.provider_groq_notes"),
+      mistral: t("settings.provider_mistral_notes"),
+    };
+
+    const syncProviderMeta = (applyDefaults) => {
+      const spec = providers.find((p) => p.id === provSel.value) || providers[0];
+      if (!spec) return;
+      hintEl.textContent = providerNotesI18n[spec.id] || spec.notes || "";
+      detectRow.style.display = spec.local_detect ? "flex" : "none";
+      if (applyDefaults) {
+        modelInput.value = spec.default_model || "";
+        baseInput.value = spec.default_base_url || "";
+        keyInput.value = spec.default_api_key_env || "";
+      }
+      _buildModelsSimpleKeyBadgeDom(keyBadgeEl, spec, keyInput.value, s, envPresence);
+    };
+    syncProviderMeta(false);
+    provSel.addEventListener("change", () => syncProviderMeta(true));
+    keyInput.addEventListener("input", () => {
+      const spec = providers.find((p) => p.id === provSel.value) || providers[0];
+      _buildModelsSimpleKeyBadgeDom(keyBadgeEl, spec, keyInput.value, s, envPresence);
+    });
+
+    detectBtn.addEventListener("click", async () => {
+      detectStatus.textContent = t("settings.detecting_models");
+      clearDomNode(detectedPills);
+      try {
+        const res = await fetch(`${RUNTIME.detect_models_api}?base_url=${encodeURIComponent(baseInput.value.trim())}`, { cache: "no-store" });
+        const data = await res.json();
+        if (!data.ok || !data.models || !data.models.length) {
+          detectStatus.textContent = data.error || t("settings.no_local_models");
+          return;
+        }
+        detectStatus.textContent = t("settings.found_local_models", { count: data.models.length });
+        data.models.forEach((m) => {
+          const btn = makePrivacyEl("button", "btn btn-sm", String(m));
+          btn.type = "button";
+          btn.setAttribute("data-pick-model", String(m));
+          btn.addEventListener("click", () => {
+            modelInput.value = String(m);
+          });
+          detectedPills.appendChild(btn);
+        });
+      } catch (_e) {
+        detectStatus.textContent = t("settings.local_models_error");
+      }
+    });
+
+    simpleTestBtn.addEventListener("click", async () => {
+      await testModelConnectionRequest({
+        profile_config: {
+          provider: provSel.value || "local",
+          model: modelInput.value.trim(),
+          base_url: baseInput.value.trim(),
+          api_key_env: keyInput.value.trim(),
+        },
+      }, simpleTestRes);
+    });
+
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      const scopeVal = String(fd.get("scope") || "global");
+      const body = {
+        provider: String(fd.get("provider") || "local"),
+        model: String(fd.get("model") || ""),
+        base_url: String(fd.get("base_url") || ""),
+        api_key_env: String(fd.get("api_key_env") || ""),
+        context_budget_tokens: parseInt(String(fd.get("context_budget_tokens") || "16000"), 10) || 16000,
+        auto_rollover_ratio: (parseInt(String(fd.get("auto_rollover_pct") || "80"), 10) || 80) / 100,
+        local_slash_fast_path: Boolean(fastChk.checked),
+        scope: scopeVal,
+      };
+      const dCapRaw = String(fd.get("max_usd_per_day") || "").trim();
+      const cCapRaw = String(fd.get("max_usd_per_card") || "").trim();
+      try {
+        const res = await fetch(RUNTIME.settings_api, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-SwarmCNS-CSRF": RUNTIME.csrf_token || "",
+          },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.message || data.error || t("settings.save_failed"), "error");
+          return;
+        }
+        if (RUNTIME.models_config_api && RUNTIME.writable && (dCapRaw !== "" || cCapRaw !== "" || (state.modelsConfigData && state.modelsConfigData.models_config_exists))) {
+          const capsPayload = {
+            max_usd_per_day: dCapRaw === "" ? null : Number(dCapRaw),
+            max_usd_per_card: cCapRaw === "" ? null : Number(cCapRaw),
+          };
+          const mScope = (scopeVal === "global" && (!state.modelsConfigData || state.modelsConfigData.global_scope_allowed !== false))
+            ? "global"
+            : (scopeVal === "clear_repo" ? "clear_repo" : "repo");
+          await saveModelsConfigRequest({ merge: true, scope: mScope, caps: capsPayload });
+        }
+        state.chatSettings = data.settings;
+        broadcastSyncEvent("data-mutated", { url: RUNTIME.settings_api });
+        showToast(t("settings.saved_toast", { provider: data.settings.provider_label, model: data.settings.model }), "success");
+        inspectorDialog.close();
+        if (state.chatOpen) {
+          await loadChatState(null);
+        }
+      } catch (_e) {
+        showToast(t("settings.endpoint_unreachable"), "error");
+      }
+    });
+  }
+
   async function _fetchSettingsTabLazy(tabKey, epoch) {
     if (!state.settingsLoadedTabs) state.settingsLoadedTabs = new Set();
-    if (state.settingsLoadedTabs.has(tabKey)) return;
-    state.settingsLoadedTabs.add(tabKey);
+    if (!state.settingsTabLoading) state.settingsTabLoading = {};
+    if (state.settingsLoadedTabs.has(tabKey) || state.settingsTabLoading[tabKey]) return;
     const isStale = () => epoch !== state.settingsFetchEpoch || state.activeInspectorUid !== "__settings__";
     const tasks = [];
 
@@ -35841,13 +36486,30 @@ cns board search "SummaryRecord"</code></pre>
       if (isLivePrivacyApiAvailable()) tasks.push(fetchA2aComposition(false));
     }
 
-    if (!tasks.length) return;
-    if (!state.settingsTabLoading) state.settingsTabLoading = {};
+    if (!tasks.length) {
+      state.settingsLoadedTabs.add(tabKey);
+      return;
+    }
     state.settingsTabLoading[tabKey] = true;
-    await Promise.allSettled(tasks);
-    if (isStale()) return;
+    const results = await Promise.allSettled(tasks);
+    if (isStale()) {
+      state.settingsTabLoading[tabKey] = false;
+      return;
+    }
     state.settingsTabLoading[tabKey] = false;
+    const allSucceeded = results.every((r) => r.status === "fulfilled");
+    if (allSucceeded) {
+      state.settingsLoadedTabs.add(tabKey);
+    }
     if (tabKey === "general") {
+      const pfHost = document.getElementById("settingsPreflightMount");
+      if (pfHost) renderPreflightSettingsSection(pfHost);
+      const rsHost = document.getElementById("settingsRuntimeScaleMount");
+      if (rsHost) renderRuntimeScaleSettingsSection(rsHost);
+      const fiHost = document.getElementById("settingsFinopsAutoIngestMount");
+      if (fiHost) renderFinopsAutoIngestSettingsSection(fiHost);
+      const msHost = document.getElementById("settingsModelsSimpleMount");
+      if (msHost && state.chatSettings) renderModelsSimpleSection(msHost);
       const gcHost = document.getElementById("settingsShippedGcMount");
       if (gcHost) renderShippedGcSettingsSection(gcHost);
       const upHost = document.getElementById("settingsUpstreamWatchMount");
@@ -35865,6 +36527,8 @@ cns board search "SummaryRecord"</code></pre>
       const irHost = document.getElementById("settingsIntakeRoutingMount");
       if (irHost) renderIntakeRoutingSettingsSection(irHost);
     } else if (tabKey === "models") {
+      const msHost = document.getElementById("settingsModelsSimpleMount");
+      if (msHost) renderModelsSimpleSection(msHost);
       const a2aHost = document.getElementById("settingsA2aCompositionMount");
       if (a2aHost) renderA2aCompositionSettingsSection(a2aHost);
       if (state.settingsModelsMode === "advanced") {
@@ -35934,129 +36598,13 @@ cns board search "SummaryRecord"</code></pre>
     `;
     document.getElementById("inspectorTitle").textContent = t("settings.title");
 
-    const modelsData = state.modelsConfigData || resolveModelsFallbackFromSettings();
-    const modelsCaps = (modelsData && modelsData.caps) || {};
-    const modelsMode = state.settingsModelsMode === "advanced" ? "advanced" : "simple";
-    const modelsModeBarHtml = `
-      <div class="models-mode-bar">
-        <div class="segmented" role="group" aria-label="${esc(t("settings.models_mode_aria"))}">
-          <button type="button" id="settingsModelsModeSimpleBtn" data-models-mode="simple" aria-pressed="${modelsMode === "simple" ? "true" : "false"}">${esc(t("settings.models_mode_simple"))}</button>
-          <button type="button" id="settingsModelsModeAdvancedBtn" data-models-mode="advanced" aria-pressed="${modelsMode === "advanced" ? "true" : "false"}">${esc(t("settings.models_mode_advanced"))}</button>
-        </div>
-      </div>
-    `;
-    const aiSectionHtml = RUNTIME.settings_api && s
-      ? `${modelsModeBarHtml}
-        <div id="settingsModelsSimplePane" class="models-mode-pane" ${modelsMode === "simple" ? "" : "hidden"}>
-        <div class="settings-note" id="settingsModelsZeroTip">
-          <strong>${esc(t("settings.agnostic_title"))}</strong> ${esc(t("settings.agnostic_body_pre"))}
-          <code dir="ltr">cns</code> / <code dir="ltr">cns/epic.py</code>.
-          ${esc(t("settings.agnostic_body_post"))}
-          <div class="models-zero-tip">${esc(t("settings.models_zero_local_tip"))}</div>
-        </div>
-
-        <form id="eosSettingsForm" class="inline-form">
-          <label style="font-size:12px;font-weight:600">${esc(t("settings.provider_label"))}
-            <select name="provider" id="settingsProviderSelect">
-              ${(() => {
-                const pLabels = {
-                  local: t("settings.provider_local_label"),
-                  ollama: t("settings.provider_ollama_label"),
-                  lmstudio: t("settings.provider_lmstudio_label"),
-                  openrouter: t("settings.provider_openrouter_label"),
-                  openai: t("settings.provider_openai_label"),
-                  anthropic: t("settings.provider_anthropic_label"),
-                  gemini: t("settings.provider_gemini_label"),
-                  openai_compat: t("settings.provider_openai_compat_label"),
-                  deepseek: t("settings.provider_deepseek_label"),
-                  xai: t("settings.provider_xai_label"),
-                  groq: t("settings.provider_groq_label"),
-                  mistral: t("settings.provider_mistral_label"),
-                };
-                return providers.map((p) => {
-                  const lbl = pLabels[p.id] || p.label || p.id;
-                  return `<option value="${esc(p.id)}" ${p.id === s.provider ? "selected" : ""}>${esc(lbl)}</option>`;
-                }).join("");
-              })()}
-            </select>
-          </label>
-          <div id="settingsProviderHint" style="font-size:12px;color:var(--text-secondary)"></div>
-
-          <label style="font-size:12px;font-weight:600">${esc(t("settings.model_label"))}
-            <input type="text" name="model" id="settingsModelInput" dir="ltr" value="${esc(s.model || "")}" placeholder="${esc(t("settings.model_placeholder"))}">
-          </label>
-
-          <div id="localDetectRow" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <button type="button" id="detectModelsBtn" class="btn btn-sm">${esc(t("settings.detect_models"))}</button>
-            <span id="detectModelsStatus" style="font-size:11.5px;color:var(--text-secondary)"></span>
-          </div>
-          <div id="detectedModelsPills" class="detected-models-row"></div>
-
-          <label style="font-size:12px;font-weight:600">${esc(t("settings.base_url_label"))} <span style="font-weight:400;color:var(--text-muted)">${esc(t("settings.base_url_hint"))}</span>
-            <input type="text" name="base_url" id="settingsBaseUrlInput" dir="ltr" value="${esc(s.base_url || "")}" placeholder="${esc(t("settings.base_url_placeholder"))}">
-          </label>
-
-          <label style="font-size:12px;font-weight:600">${esc(t("settings.api_key_env_label"))} <span style="font-weight:400;color:var(--text-muted)">${esc(t("settings.api_key_env_hint"))}</span>
-            <input type="text" name="api_key_env" id="settingsKeyEnvInput" dir="ltr" value="${esc(s.api_key_env || "")}" placeholder="${esc(t("settings.api_key_env_placeholder"))}">
-          </label>
-          <div id="settingsKeyBadge" style="font-size:12px">
-            ${
-              !s.requires_key
-                ? `<span class="pill pill-ready">${esc(t("settings.no_key_required"))}</span>`
-                : s.api_key_present
-                ? `<span class="pill pill-ready">✓ ${esc(t("settings.key_detected", { env: s.api_key_env }))}</span>`
-                : `<span class="pill pill-held">${esc(t("settings.key_missing", { env: s.api_key_env || "API_KEY" }))}</span>`
-            }
-          </div>
-
-          <div id="simpleTestConnectionRow" class="models-test-row">
-            <button type="button" id="simpleTestConnectionBtn" class="btn btn-sm" ${RUNTIME.writable && RUNTIME.test_connection_api ? "" : `disabled title="${esc(t("settings.models_test_conn_readonly"))}"`}>${esc(t("settings.models_test_conn_btn"))}</button>
-            <span id="simpleTestConnectionResult" class="privacy-status-msg" aria-live="polite" hidden></span>
-          </div>
-
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-            <label style="font-size:12px;font-weight:600">${esc(t("settings.models_daily_cap_label"))}
-              <input type="number" name="max_usd_per_day" id="settingsSimpleDailyCapUsd" dir="ltr" min="0" step="0.01" value="${modelsCaps.max_usd_per_day != null ? esc(String(modelsCaps.max_usd_per_day)) : ""}" placeholder="${esc(t("settings.models_daily_cap_placeholder"))}">
-            </label>
-            <label style="font-size:12px;font-weight:600">${esc(t("settings.models_per_card_cap_label"))}
-              <input type="number" name="max_usd_per_card" id="settingsSimplePerCardCapUsd" dir="ltr" min="0" step="0.01" value="${modelsCaps.max_usd_per_card != null ? esc(String(modelsCaps.max_usd_per_card)) : ""}" placeholder="${esc(t("settings.models_per_card_cap_placeholder"))}">
-            </label>
-          </div>
-
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-            <label style="font-size:12px;font-weight:600">${esc(t("settings.context_budget_label"))}
-              <input type="number" name="context_budget_tokens" dir="ltr" min="4000" max="128000" step="1000" value="${esc(s.context_budget_tokens || 16000)}">
-            </label>
-            <label style="font-size:12px;font-weight:600">${esc(t("settings.rollover_pct_label"))}
-              <input type="number" name="auto_rollover_pct" dir="ltr" min="50" max="95" step="5" value="${esc(Math.round((s.auto_rollover_ratio || 0.8) * 100))}">
-            </label>
-          </div>
-
-          <label class="checkbox-label" style="display:flex;align-items:center;gap:8px;justify-content:flex-start;font-size:12px;font-weight:600">
-            <input type="checkbox" name="local_slash_fast_path" id="settingsLocalSlashFastPathChk" style="width:auto;margin:0;flex:0 0 auto" ${s.local_slash_fast_path !== false ? "checked" : ""}>
-            <span>${esc(t("settings.local_slash_fast_path_label"))}</span>
-          </label>
-
-          <label style="font-size:12px;font-weight:600">${esc(t("settings.save_scope_label"))}
-            <select name="scope">
-              <option value="global" ${s.source !== "repo" ? "selected" : ""}>${esc(t("settings.scope_global"))}</option>
-              <option value="repo" ${s.source === "repo" ? "selected" : ""}>${esc(t("settings.scope_repo"))}</option>
-              ${s.has_repo_override ? `<option value="clear_repo">${esc(t("settings.scope_clear_repo"))}</option>` : ""}
-            </select>
-          </label>
-
-          <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px">
-            <button type="submit" class="btn btn-primary btn-sm">${esc(t("settings.save"))}</button>
-          </div>
-        </form>
-
-        <div style="font-size:11.5px;color:var(--text-muted);margin-top:8px">
-          ${esc(t("settings.storage_note_pre"))} <code dir="ltr">.cns-chat/sessions/</code>.
-          ${esc(t("settings.storage_note_post"))}
-        </div>
-        </div>
-        <div id="settingsModelsAdvancedPane" class="models-mode-pane" ${modelsMode === "advanced" ? "" : "hidden"}></div>`
-      : `<div class="settings-note">${esc(settingsFetchFailed ? t("settings.server_unreachable") : t("settings.ai_readonly_note"))}</div>`;
+    const aiSectionHtml = `<div id="settingsModelsSimpleMount">${
+      !RUNTIME.settings_api
+        ? `<div class="settings-note">${esc(t("settings.ai_readonly_note"))}</div>`
+        : (!s
+            ? `<div class="settings-note" id="settingsModelsLoadingState" role="status" aria-live="polite">${esc(t("settings.loading_tab"))}</div>`
+            : "")
+    }</div>`;
 
     document.getElementById("inspectorBody").innerHTML = `
       <div class="settings-sticky-header">
@@ -36188,7 +36736,6 @@ cns board search "SummaryRecord"</code></pre>
       <div id="settingsPrivacyPanel" class="settings-privacy-panel settings-tab-panel" ${activeTab === "privacy" ? "" : "hidden"}>
         <div id="settingsJumpPrivacyMount"></div>
         <div id="settingsPrivacyPostureMount" data-cns-section="privacy_posture"></div>
-        <div id="settingsPrivacyExceptionsAnchor" data-cns-section="privacy_exceptions" hidden></div>
       </div>
       <div id="settingsStreamsPanel" class="settings-streams-panel settings-tab-panel" ${activeTab === "streams" ? "" : "hidden"}>
         <div id="settingsJumpStreamsMount"></div>
@@ -36309,9 +36856,12 @@ cns board search "SummaryRecord"</code></pre>
     if (intakeRoutingHost) {
       renderIntakeRoutingSettingsSection(intakeRoutingHost);
     }
-    const modelsAdvHost = document.getElementById("settingsModelsAdvancedPane") || document.getElementById("settingsModelsAdvancedAnchor");
+    const modelsSimpleMount = document.getElementById("settingsModelsSimpleMount");
+    if (modelsSimpleMount) {
+      renderModelsSimpleSection(modelsSimpleMount);
+    }
     const modelsAdvDetails = document.querySelector('[data-cns-section="models_advanced"]');
-    if (modelsAdvDetails && modelsAdvHost) {
+    if (modelsAdvDetails) {
       modelsAdvDetails.addEventListener("toggle", () => {
         if (modelsAdvDetails.open) {
           state.settingsOpenAccordions.add("models_advanced");
@@ -36319,24 +36869,6 @@ cns board search "SummaryRecord"</code></pre>
           if (anchorEl) renderModelsAdvancedSection(anchorEl);
         }
       });
-    }
-    const modelsSimpleHost = document.getElementById("settingsModelsSimplePane");
-    const modelsSimpleBtn = document.getElementById("settingsModelsModeSimpleBtn");
-    const modelsAdvBtn = document.getElementById("settingsModelsModeAdvancedBtn");
-    const switchModelsMode = (nextMode) => {
-      state.settingsModelsMode = nextMode === "advanced" ? "advanced" : "simple";
-      if (modelsSimpleHost) modelsSimpleHost.hidden = state.settingsModelsMode !== "simple";
-      if (modelsAdvHost) modelsAdvHost.hidden = state.settingsModelsMode !== "advanced";
-      if (modelsSimpleBtn) modelsSimpleBtn.setAttribute("aria-pressed", state.settingsModelsMode === "simple" ? "true" : "false");
-      if (modelsAdvBtn) modelsAdvBtn.setAttribute("aria-pressed", state.settingsModelsMode === "advanced" ? "true" : "false");
-      if (state.settingsModelsMode === "advanced" && modelsAdvHost) {
-        renderModelsAdvancedSection(modelsAdvHost);
-      }
-    };
-    if (modelsSimpleBtn) modelsSimpleBtn.addEventListener("click", () => switchModelsMode("simple"));
-    if (modelsAdvBtn) modelsAdvBtn.addEventListener("click", () => switchModelsMode("advanced"));
-    if (modelsMode === "advanced" && modelsAdvHost) {
-      renderModelsAdvancedSection(modelsAdvHost);
     }
     if (langSel) {
       langSel.addEventListener("change", async () => {
@@ -36424,185 +36956,6 @@ cns board search "SummaryRecord"</code></pre>
       settingsShowWhatsNewBtn.addEventListener("click", () => {
         reopenWhatsNewBanner();
         if (inspectorDialog && inspectorDialog.open) inspectorDialog.close();
-      });
-    }
-
-    const settingsForm = document.getElementById("eosSettingsForm");
-    if (settingsForm && s) {
-      const provSel = document.getElementById("settingsProviderSelect");
-      const hintEl = document.getElementById("settingsProviderHint");
-      const modelInput = document.getElementById("settingsModelInput");
-      const baseInput = document.getElementById("settingsBaseUrlInput");
-      const keyInput = document.getElementById("settingsKeyEnvInput");
-      const keyBadgeEl = document.getElementById("settingsKeyBadge");
-      const detectRow = document.getElementById("localDetectRow");
-      const envPresence = (s && typeof s.env_presence === "object" && s.env_presence) ? s.env_presence : {};
-
-      function looksLikeRawSecret(val) {
-        const clean = String(val || "").trim();
-        if (!clean) return false;
-        if (/^(?:sk-|AIza|gh[po]_|github_pat_|xox[baprs]-|gsk_|xai-)/i.test(clean)) return true;
-        return clean.length > 48 && /[a-z]/.test(clean) && !/^[A-Z][A-Z0-9_]{0,63}$/.test(clean);
-      }
-
-      function renderKeyBadge(spec, envNameRaw) {
-        if (!keyBadgeEl) return;
-        if (!spec || !spec.requires_key) {
-          keyBadgeEl.innerHTML = `<span class="pill pill-ready">${esc(t("settings.no_key_required"))}</span>`;
-          return;
-        }
-        const envName = String(envNameRaw || "").trim();
-        if (looksLikeRawSecret(envName)) {
-          keyBadgeEl.innerHTML = `<span class="pill pill-danger">${esc(t("settings.raw_key_warning"))}</span>`;
-          return;
-        }
-        if (!envName) {
-          keyBadgeEl.innerHTML = `<span class="pill pill-held">${esc(t("settings.key_missing", { env: spec.default_api_key_env || "API_KEY" }))}</span>`;
-          return;
-        }
-        if (Object.prototype.hasOwnProperty.call(envPresence, envName)) {
-          keyBadgeEl.innerHTML = envPresence[envName]
-            ? `<span class="pill pill-ready">✓ ${esc(t("settings.key_detected", { env: envName }))}</span>`
-            : `<span class="pill pill-held">${esc(t("settings.key_missing", { env: envName }))}</span>`;
-          return;
-        }
-        if (envName === s.api_key_env && s.api_key_present) {
-          keyBadgeEl.innerHTML = `<span class="pill pill-ready">✓ ${esc(t("settings.key_detected", { env: envName }))}</span>`;
-          return;
-        }
-        keyBadgeEl.innerHTML = `<span class="pill pill-held">${esc(t("settings.key_custom_pending", { env: envName }))}</span>`;
-      }
-
-      const providerNotesI18n = {
-        local: t("settings.provider_local_notes"),
-        ollama: t("settings.provider_ollama_notes"),
-        lmstudio: t("settings.provider_lmstudio_notes"),
-        openrouter: t("settings.provider_openrouter_notes"),
-        openai: t("settings.provider_openai_notes"),
-        anthropic: t("settings.provider_anthropic_notes"),
-        gemini: t("settings.provider_gemini_notes"),
-        openai_compat: t("settings.provider_openai_compat_notes"),
-        deepseek: t("settings.provider_deepseek_notes"),
-        xai: t("settings.provider_xai_notes"),
-        groq: t("settings.provider_groq_notes"),
-        mistral: t("settings.provider_mistral_notes"),
-      };
-
-      function syncProviderMeta(applyDefaults) {
-        const spec = providers.find((p) => p.id === provSel.value) || providers[0];
-        if (!spec) return;
-        hintEl.textContent = providerNotesI18n[spec.id] || spec.notes || "";
-        detectRow.style.display = spec.local_detect ? "flex" : "none";
-        if (applyDefaults) {
-          modelInput.value = spec.default_model || "";
-          baseInput.value = spec.default_base_url || "";
-          keyInput.value = spec.default_api_key_env || "";
-        }
-        renderKeyBadge(spec, keyInput ? keyInput.value : "");
-      }
-      syncProviderMeta(false);
-      provSel.addEventListener("change", () => syncProviderMeta(true));
-      if (keyInput) {
-        keyInput.addEventListener("input", () => {
-          const spec = providers.find((p) => p.id === provSel.value) || providers[0];
-          renderKeyBadge(spec, keyInput.value);
-        });
-      }
-
-      const detectBtn = document.getElementById("detectModelsBtn");
-      if (detectBtn) {
-        detectBtn.addEventListener("click", async () => {
-          const st = document.getElementById("detectModelsStatus");
-          const pills = document.getElementById("detectedModelsPills");
-          st.textContent = t("settings.detecting_models");
-          pills.innerHTML = "";
-          try {
-            const res = await fetch(`${RUNTIME.detect_models_api}?base_url=${encodeURIComponent(baseInput.value.trim())}`, { cache: "no-store" });
-            const data = await res.json();
-            if (!data.ok || !data.models || !data.models.length) {
-              st.textContent = data.error || t("settings.no_local_models");
-              return;
-            }
-            st.textContent = t("settings.found_local_models", { count: data.models.length });
-            pills.innerHTML = data.models
-              .map((m) => `<button type="button" class="btn btn-sm" data-pick-model="${esc(m)}">${esc(m)}</button>`)
-              .join("");
-            pills.querySelectorAll("[data-pick-model]").forEach((btn) => {
-              btn.addEventListener("click", () => {
-                modelInput.value = btn.dataset.pickModel;
-              });
-            });
-          } catch (e) {
-            st.textContent = t("settings.local_models_error");
-          }
-        });
-      }
-
-      const simpleTestBtn = document.getElementById("simpleTestConnectionBtn");
-      const simpleTestRes = document.getElementById("simpleTestConnectionResult");
-      if (simpleTestBtn) {
-        simpleTestBtn.addEventListener("click", async () => {
-          await testModelConnectionRequest({
-            profile_config: {
-              provider: provSel ? provSel.value : "local",
-              model: modelInput ? modelInput.value.trim() : "",
-              base_url: baseInput ? baseInput.value.trim() : "",
-              api_key_env: keyInput ? keyInput.value.trim() : "",
-            },
-          }, simpleTestRes);
-        });
-      }
-
-      settingsForm.addEventListener("submit", async (ev) => {
-        ev.preventDefault();
-        const fd = new FormData(ev.target);
-        const scopeVal = String(fd.get("scope") || "global");
-        const body = {
-          provider: String(fd.get("provider") || "local"),
-          model: String(fd.get("model") || ""),
-          base_url: String(fd.get("base_url") || ""),
-          api_key_env: String(fd.get("api_key_env") || ""),
-          context_budget_tokens: parseInt(String(fd.get("context_budget_tokens") || "16000"), 10) || 16000,
-          auto_rollover_ratio: (parseInt(String(fd.get("auto_rollover_pct") || "80"), 10) || 80) / 100,
-          local_slash_fast_path: Boolean((document.getElementById("settingsLocalSlashFastPathChk") || {}).checked),
-          scope: scopeVal,
-        };
-        const dCapRaw = String(fd.get("max_usd_per_day") || "").trim();
-        const cCapRaw = String(fd.get("max_usd_per_card") || "").trim();
-        try {
-          const res = await fetch(RUNTIME.settings_api, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "X-SwarmCNS-CSRF": RUNTIME.csrf_token || "",
-            },
-            body: JSON.stringify(body),
-          });
-          const data = await res.json();
-          if (!res.ok) {
-            showToast(data.message || data.error || t("settings.save_failed"), "error");
-            return;
-          }
-          if (RUNTIME.models_config_api && RUNTIME.writable && (dCapRaw !== "" || cCapRaw !== "" || (state.modelsConfigData && state.modelsConfigData.models_config_exists))) {
-            const capsPayload = {
-              max_usd_per_day: dCapRaw === "" ? null : Number(dCapRaw),
-              max_usd_per_card: cCapRaw === "" ? null : Number(cCapRaw),
-            };
-            const mScope = (scopeVal === "global" && (!state.modelsConfigData || state.modelsConfigData.global_scope_allowed !== false))
-              ? "global"
-              : (scopeVal === "clear_repo" ? "clear_repo" : "repo");
-            await saveModelsConfigRequest({ merge: true, scope: mScope, caps: capsPayload });
-          }
-          state.chatSettings = data.settings;
-          broadcastSyncEvent("data-mutated", { url: RUNTIME.settings_api });
-          showToast(t("settings.saved_toast", { provider: data.settings.provider_label, model: data.settings.model }), "success");
-          inspectorDialog.close();
-          if (state.chatOpen) {
-            await loadChatState(null);
-          }
-        } catch (e) {
-          showToast(t("settings.endpoint_unreachable"), "error");
-        }
       });
     }
 
@@ -36926,15 +37279,17 @@ cns board search "SummaryRecord"</code></pre>
               const isConfigProp = Boolean(p.action_id && (p.tier === "safe_ui_pref" || p.tier === "confirm_repo_config" || p.action_id.startsWith("ui.") || p.action_id.startsWith("config.")));
               const isSafeUi = Boolean(p.tier === "safe_ui_pref" || (p.action_id && p.action_id.startsWith("ui.")));
               const canApply = isConfigProp ? (isSafeUi || (RUNTIME.writable && RUNTIME.chat_apply_setting_api)) : RUNTIME.writable;
-              const diffHtml = isConfigProp && (p.before_value !== undefined || p.after_value !== undefined)
+              const beforeVal = p.before_value !== undefined ? p.before_value : p.before;
+              const afterVal = p.after_value !== undefined ? p.after_value : (p.after !== undefined ? p.after : p.value);
+              const diffHtml = isConfigProp && (beforeVal !== undefined || afterVal !== undefined)
                 ? `<div class="chat-config-diff">
                     <div class="chat-config-cell chat-config-before">
                       <div class="chat-config-label">${esc(t("chat.config_before"))}</div>
-                      <div>${esc(String(p.before_value !== undefined ? p.before_value : "—"))}</div>
+                      <div>${esc(String(beforeVal !== undefined ? beforeVal : "—"))}</div>
                     </div>
                     <div class="chat-config-cell chat-config-after">
                       <div class="chat-config-label">${esc(t("chat.config_after"))}</div>
-                      <div>${esc(String(p.after_value !== undefined ? p.after_value : (p.value !== undefined ? p.value : "—")))}</div>
+                      <div>${esc(String(afterVal !== undefined ? afterVal : "—"))}</div>
                     </div>
                   </div>`
                 : "";
@@ -36995,9 +37350,19 @@ cns board search "SummaryRecord"</code></pre>
       if (!mount) return;
       const parsedNav = splitNavTokensWithHoldback(m.text || "", false);
       const navList = parsedNav.navTokens.slice();
-      if (Array.isArray(m.nav_targets)) {
-        m.nav_targets.forEach((nt) => {
-          if (nt) navList.push(_parseNavTargetInput(nt));
+      const extraNavs = Array.isArray(m.nav_targets) && m.nav_targets.length
+        ? m.nav_targets
+        : (Array.isArray(m.nav_tokens) ? m.nav_tokens : []);
+      if (extraNavs.length) {
+        const seenNavKeys = new Set(navList.map((nt) => `${nt.tab}:${nt.subtab}:${nt.section}:${nt.query || ""}`));
+        extraNavs.forEach((nt) => {
+          if (!nt) return;
+          const parsedTok = _parseNavTargetInput(nt);
+          const tokKey = `${parsedTok.tab}:${parsedTok.subtab}:${parsedTok.section}:${parsedTok.query || ""}`;
+          if (!seenNavKeys.has(tokKey)) {
+            seenNavKeys.add(tokKey);
+            navList.push(parsedTok);
+          }
         });
       }
       if (!navList.length) return;
@@ -37114,7 +37479,9 @@ cns board search "SummaryRecord"</code></pre>
         state.chatMessages.push({ role: "assistant", text: `${t("chat.error_prefix")} ${data.message || data.error || res.status}`, proposals: [] });
       } else {
         const replyText = data.reply || t("status.done");
-        const navTargets = Array.isArray(data.nav_targets) ? data.nav_targets : [];
+        const navTargets = Array.isArray(data.nav_targets) && data.nav_targets.length
+          ? data.nav_targets
+          : (Array.isArray(data.nav_tokens) ? data.nav_tokens : []);
         state.chatMessages.push({
           role: "assistant",
           text: replyText,
@@ -46095,6 +46462,8 @@ cns board search "SummaryRecord"</code></pre>
       __EOS_I18N_API__,
       __EOS_POPOUT_API__,
       SETTINGS_NAV_SECTIONS,
+      isSyntheticRoomChannel,
+      renderModelsSimpleSection,
       navigateCnsTarget,
       splitNavTokensWithHoldback,
       isExplicitNavIntent,
