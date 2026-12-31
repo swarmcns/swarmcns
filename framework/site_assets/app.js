@@ -36220,6 +36220,9 @@ cns board search "SummaryRecord"</code></pre>
           state.chainsStatusRepo = null;
           state.followonsRepo = null;
           state.actionApprovalsRepo = null;
+          state.microSwarmsRepo = null;
+          state.topologyRepo = null;
+          state.modelsReplicasRepo = null;
         }
         SNAP = next;
         state.progressiveTier = "full";
@@ -43045,6 +43048,19 @@ cns board search "SummaryRecord"</code></pre>
   }
 
   function _mswIsSubMode(payload) {
+    const rawOverride = typeof state.finopsBillingMode === "string" ? state.finopsBillingMode.trim() : "";
+    if (rawOverride) {
+      return normalizeFinopsBillingMode(rawOverride) === "subscription";
+    }
+    const persisted = (
+      (state.chatSettings && state.chatSettings.finops && state.chatSettings.finops.billing_mode) ||
+      (state.chatSettings && state.chatSettings.finops_billing_mode) ||
+      (RUNTIME && RUNTIME.finops_billing_mode) ||
+      ""
+    );
+    if (typeof persisted === "string" && persisted.trim()) {
+      return normalizeFinopsBillingMode(persisted) === "subscription";
+    }
     if (payload && typeof payload.is_subscription_mode === "boolean") {
       return payload.is_subscription_mode;
     }
@@ -43059,7 +43075,19 @@ cns board search "SummaryRecord"</code></pre>
     let cut = s.length;
     if (qIdx >= 0 && qIdx < cut) cut = qIdx;
     if (hIdx >= 0 && hIdx < cut) cut = hIdx;
-    return s.slice(0, cut);
+    let base = s.slice(0, cut);
+    const schemeSep = base.indexOf("://");
+    if (schemeSep >= 0) {
+      const authStart = schemeSep + 3;
+      const pathStart = base.indexOf("/", authStart);
+      const authEnd = pathStart >= 0 ? pathStart : base.length;
+      const authority = base.slice(authStart, authEnd);
+      const atIdx = authority.lastIndexOf("@");
+      if (atIdx >= 0) {
+        base = base.slice(0, authStart) + authority.slice(atIdx + 1) + base.slice(authEnd);
+      }
+    }
+    return base;
   }
 
   function _mswShouldShowMicroSwarm(data) {
@@ -43078,8 +43106,13 @@ cns board search "SummaryRecord"</code></pre>
     return Boolean(Number(data.replica_count || 0) > 0 || Number(tel.total_calls || 0) > 0);
   }
 
-  function _mswFetchJson(url) {
+  function _mswFetchJson(url, force) {
     if (!url || typeof fetch !== "function") return Promise.resolve(null);
+    if (typeof fetchJsonWithEtag === "function") {
+      return fetchJsonWithEtag(url, { bypassCache: Boolean(force) })
+        .then((out) => (out && out.res && out.res.ok ? out.data : null))
+        .catch(() => null);
+    }
     return fetch(url, { credentials: "same-origin" })
       .then((resp) => (resp && resp.ok ? resp.json() : null))
       .catch(() => null);
@@ -43096,7 +43129,7 @@ cns board search "SummaryRecord"</code></pre>
     state.microSwarmsLoading = true;
     const sep = api.indexOf("?") >= 0 ? "&" : "?";
     const url = force ? api + sep + "force=1" : api;
-    return _mswFetchJson(url).then((data) => {
+    return _mswFetchJson(url, force).then((data) => {
       state.microSwarmsLoading = false;
       state.microSwarmsRepo = repoId;
       if (data && data.ok) {
@@ -43106,6 +43139,12 @@ cns board search "SummaryRecord"</code></pre>
       if (ovHost) renderOverviewMicroSwarmStripDom(ovHost, state.microSwarmsData);
       const fiHost = _HAS_DOCUMENT ? document.getElementById("finopsMicroSwarmHost") : null;
       if (fiHost) renderFinopsMicroSwarmPanelDom(fiHost, state.microSwarmsData);
+      const hscHost = _HAS_DOCUMENT ? document.getElementById("boardHscChannelHost") : null;
+      if (hscHost && typeof renderHscBoardDigestAndChannels === "function") {
+        renderHscBoardDigestAndChannels(hscHost);
+      }
+      const bHost = _HAS_DOCUMENT ? document.getElementById("boardTopologyHost") : null;
+      if (bHost) renderBoardTopologyPanelDom(bHost, state.topologyData);
       return state.microSwarmsData;
     });
   }
@@ -43121,7 +43160,7 @@ cns board search "SummaryRecord"</code></pre>
     state.topologyLoading = true;
     const sep = api.indexOf("?") >= 0 ? "&" : "?";
     const url = force ? api + sep + "force=1" : api;
-    return _mswFetchJson(url).then((data) => {
+    return _mswFetchJson(url, force).then((data) => {
       state.topologyLoading = false;
       state.topologyRepo = repoId;
       if (data && data.ok) {
@@ -43131,6 +43170,8 @@ cns board search "SummaryRecord"</code></pre>
       if (bHost) renderBoardTopologyPanelDom(bHost, state.topologyData);
       const aHost = _HAS_DOCUMENT ? document.getElementById("auditTopologySummaryHost") : null;
       if (aHost) renderAuditTopologySummaryDom(aHost, state.topologyData);
+      const sHost = _HAS_DOCUMENT ? document.getElementById("settingsModelsTopologyAndReplicasHost") : null;
+      if (sHost) renderSettingsTopologyAndReplicasDom(sHost, state.topologyData, state.modelsReplicasData);
       return state.topologyData;
     });
   }
@@ -43146,7 +43187,7 @@ cns board search "SummaryRecord"</code></pre>
     state.modelsReplicasLoading = true;
     const sep = api.indexOf("?") >= 0 ? "&" : "?";
     const url = force ? api + sep + "force=1" : api;
-    return _mswFetchJson(url).then((data) => {
+    return _mswFetchJson(url, force).then((data) => {
       state.modelsReplicasLoading = false;
       state.modelsReplicasRepo = repoId;
       if (data && data.ok) {
@@ -43194,7 +43235,8 @@ cns board search "SummaryRecord"</code></pre>
       "aria-label": t("micro_swarm.histogram_aria"),
     });
     if (!svg) return null;
-    const sample = (Array.isArray(runs) ? runs : []).slice(-8);
+    // Producer describe_micro_swarm_status() returns recent_runs newest-first; plot chronological left-to-right.
+    const sample = (Array.isArray(runs) ? runs : []).slice(0, 8).reverse();
     if (!sample.length) {
       const line = _mswSvgEl("line", { x1: "2", y1: "24", x2: "118", y2: "24", stroke: "var(--border)", "stroke-width": "2" });
       if (line) svg.appendChild(line);
@@ -43229,7 +43271,8 @@ cns board search "SummaryRecord"</code></pre>
     }
     const isSub = _mswIsSubMode(data);
     const list = _mswEl("div", "msw-burst-list");
-    runs.slice(-6).reverse().forEach((r) => {
+    // Producer describe_micro_swarm_status() returns recent_runs newest-first.
+    runs.slice(0, 6).forEach((r) => {
       const row = _mswEl("div", "msw-burst-row");
       const meta = _mswEl("div", "msw-burst-meta");
       const primBadge = _mswEl("span", "pill pill-mono ltr-iso", String((r && r.primitive) || "triage"));
@@ -43282,7 +43325,7 @@ cns board search "SummaryRecord"</code></pre>
     hostEl.hidden = false;
     const isSub = _mswIsSubMode(data);
     const runs = Array.isArray(data.recent_runs) ? data.recent_runs : [];
-    const latest = runs.length ? runs[runs.length - 1] : null;
+    const latest = runs.length ? runs[0] : null;
     const totals = data.totals && typeof data.totals === "object" ? data.totals : {};
 
     const det = _mswEl("details", "panel msw-overview-strip");
@@ -43465,16 +43508,22 @@ cns board search "SummaryRecord"</code></pre>
       if (resultEl) resultEl.textContent = t("micro_swarm.dry_run_readonly");
       return Promise.resolve(null);
     }
-    return fetch(api, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/json",
-        "X-SwarmCNS-CSRF": String(RUNTIME.csrf_token || ""),
-      },
-      body: JSON.stringify({ primitive: primitive || "triage", item_count: Math.max(1, Math.min(1000, Number(itemCount) || 10)) }),
-    })
-      .then((resp) => (resp ? resp.json() : null))
+    const reqPayload = {
+      primitive: primitive || "triage",
+      item_count: Math.max(1, Math.min(1000, Math.floor(Number(itemCount) || 10))),
+    };
+    const sendPromise = typeof apiPostJson === "function"
+      ? apiPostJson(api, reqPayload, { silentSync: true }).then((out) => (out ? out.data : null))
+      : fetch(api, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "X-SwarmCNS-CSRF": String(RUNTIME.csrf_token || ""),
+          },
+          body: JSON.stringify(reqPayload),
+        }).then((resp) => (resp ? resp.json() : null));
+    return sendPromise
       .then((payload) => {
         if (payload && payload.ok && payload.estimate) {
           state.microSwarmsDryRunResult = payload;
@@ -43489,8 +43538,13 @@ cns board search "SummaryRecord"</code></pre>
             });
           }
         } else {
-          state.microSwarmsDryRunError = String((payload && payload.error) || "error");
-          if (resultEl) resultEl.textContent = state.microSwarmsDryRunError;
+          const errCode = String((payload && payload.error) || "error");
+          state.microSwarmsDryRunError = errCode;
+          if (resultEl) {
+            resultEl.textContent = errCode === "invalid_csrf"
+              ? t("common.server_restart_required") || "Session expired — reload the dashboard and try again."
+              : errCode;
+          }
         }
         return payload;
       })
@@ -43500,80 +43554,86 @@ cns board search "SummaryRecord"</code></pre>
   function renderBoardTopologyPanelDom(hostEl, topo) {
     if (!hostEl) return;
     _mswClearNode(hostEl);
-    if (!_mswShouldShowTopology(topo)) {
+    const showTopo = _mswShouldShowTopology(topo);
+    const showMsDryRun = _mswShouldShowMicroSwarm(state.microSwarmsData);
+    if (!showTopo && !showMsDryRun) {
       hostEl.hidden = true;
       return;
     }
     hostEl.hidden = false;
     const panel = _mswEl("div", "panel msw-topology-panel");
-    const head = _mswEl("div", "msw-panel-head");
-    const headLeft = _mswEl("div", "msw-head-group");
-    headLeft.appendChild(_mswEl("strong", "msw-strip-title", t("topology.title")));
-    if (topo.preset) {
-      const pr = _mswEl("span", "pill pill-mono ltr-iso", t("topology.preset_badge", { preset: String(topo.preset) }));
-      pr.setAttribute("dir", "ltr");
-      headLeft.appendChild(pr);
-    }
-    headLeft.appendChild(_mswEl("span", "pill", t("topology.epoch_badge", { epoch: formatLocalizedNumber(Number(topo.epoch || 0)) })));
-    head.appendChild(headLeft);
-    const denialCount = Number(topo.denial_count || (Array.isArray(topo.denials) ? topo.denials.length : 0));
-    const denialBtn = _mswEl("button", denialCount > 0 ? "btn btn-sm msw-denied-btn" : "btn btn-sm btn-quiet", t("topology.denied_badge", { count: formatLocalizedNumber(denialCount) }));
-    denialBtn.type = "button";
-    denialBtn.id = "boardDeniedSendsBtn";
-    denialBtn.addEventListener("click", () => _mswOpenDeniedSendsModal(topo));
-    head.appendChild(denialBtn);
-    panel.appendChild(head);
+    if (showTopo) {
+      const head = _mswEl("div", "msw-panel-head");
+      const headLeft = _mswEl("div", "msw-head-group");
+      headLeft.appendChild(_mswEl("strong", "msw-strip-title", t("topology.title")));
+      if (topo.preset) {
+        const pr = _mswEl("span", "pill pill-mono ltr-iso", t("topology.preset_badge", { preset: String(topo.preset) }));
+        pr.setAttribute("dir", "ltr");
+        headLeft.appendChild(pr);
+      }
+      headLeft.appendChild(_mswEl("span", "pill", t("topology.epoch_badge", { epoch: formatLocalizedNumber(Number(topo.epoch || 0)) })));
+      head.appendChild(headLeft);
+      const denialCount = Number(topo.denial_count || (Array.isArray(topo.denials) ? topo.denials.length : 0));
+      const denialBtn = _mswEl("button", denialCount > 0 ? "btn btn-sm msw-denied-btn" : "btn btn-sm btn-quiet", t("topology.denied_badge", { count: formatLocalizedNumber(denialCount) }));
+      denialBtn.type = "button";
+      denialBtn.id = "boardDeniedSendsBtn";
+      denialBtn.addEventListener("click", () => _mswOpenDeniedSendsModal(topo));
+      head.appendChild(denialBtn);
+      panel.appendChild(head);
 
-    const svg = _mswBuildTopologyGraphSvg(topo);
-    if (svg) {
-      const graphWrap = _mswEl("div", "msw-topology-graph-wrap");
-      graphWrap.appendChild(svg);
-      panel.appendChild(graphWrap);
-    }
+      const svg = _mswBuildTopologyGraphSvg(topo);
+      if (svg) {
+        const graphWrap = _mswEl("div", "msw-topology-graph-wrap");
+        graphWrap.appendChild(svg);
+        panel.appendChild(graphWrap);
+      }
 
-    const rolesObj = topo.roles && typeof topo.roles === "object" ? topo.roles : {};
-    const roleNames = Object.keys(rolesObj);
-    if (roleNames.length) {
-      panel.appendChild(_mswEl("div", "msw-sub-heading", t("topology.matrix_heading")));
-      const tableWrap = _mswEl("div", "msw-matrix-wrap");
-      const table = _mswEl("table", "ap-table msw-matrix-table");
-      const thead = _mswEl("thead");
-      const trHead = _mswEl("tr");
-      trHead.appendChild(_mswEl("th", "", t("topology.col_role")));
-      trHead.appendChild(_mswEl("th", "", t("topology.col_channels")));
-      trHead.appendChild(_mswEl("th", "", t("topology.col_model_tier")));
-      trHead.appendChild(_mswEl("th", "", t("topology.col_budget")));
-      thead.appendChild(trHead);
-      table.appendChild(thead);
-      const tbody = _mswEl("tbody");
-      roleNames.forEach((rn) => {
-        const spec = rolesObj[rn] || {};
-        const tr = _mswEl("tr");
-        const tdRole = _mswEl("td", "ltr-iso", rn);
-        tdRole.setAttribute("data-label", t("topology.col_role"));
-        tdRole.setAttribute("dir", "ltr");
-        const chList = [].concat(Array.isArray(spec.read) ? spec.read : [], Array.isArray(spec.post) ? spec.post : []);
-        const uniqCh = Array.from(new Set(chList)).join(", ") || "—";
-        const tdCh = _mswEl("td", "ltr-iso", uniqCh);
-        tdCh.setAttribute("data-label", t("topology.col_channels"));
-        tdCh.setAttribute("dir", "ltr");
-        const modelStr = String(spec.model || spec.max_cost_tier || "zero");
-        const tdModel = _mswEl("td", "ltr-iso", modelStr);
-        tdModel.setAttribute("data-label", t("topology.col_model_tier"));
-        tdModel.setAttribute("dir", "ltr");
-        const budgetStr = String(spec.max_sends || "∞") + " / " + String(spec.max_chars || "∞");
-        const tdBudget = _mswEl("td", "ltr-iso", budgetStr);
-        tdBudget.setAttribute("data-label", t("topology.col_budget"));
-        tdBudget.setAttribute("dir", "ltr");
-        tr.appendChild(tdRole);
-        tr.appendChild(tdCh);
-        tr.appendChild(tdModel);
-        tr.appendChild(tdBudget);
-        tbody.appendChild(tr);
-      });
-      table.appendChild(tbody);
-      tableWrap.appendChild(table);
-      panel.appendChild(tableWrap);
+      const rolesObj = topo.roles && typeof topo.roles === "object" ? topo.roles : {};
+      const roleNames = Object.keys(rolesObj);
+      if (roleNames.length) {
+        panel.appendChild(_mswEl("div", "msw-sub-heading", t("topology.matrix_heading")));
+        const tableWrap = _mswEl("div", "msw-matrix-wrap");
+        const table = _mswEl("table", "ap-table msw-matrix-table");
+        const thead = _mswEl("thead");
+        const trHead = _mswEl("tr");
+        trHead.appendChild(_mswEl("th", "", t("topology.col_role")));
+        trHead.appendChild(_mswEl("th", "", t("topology.col_channels")));
+        trHead.appendChild(_mswEl("th", "", t("topology.col_model_tier")));
+        trHead.appendChild(_mswEl("th", "", t("topology.col_budget")));
+        thead.appendChild(trHead);
+        table.appendChild(thead);
+        const tbody = _mswEl("tbody");
+        roleNames.forEach((rn) => {
+          const spec = rolesObj[rn] || {};
+          const tr = _mswEl("tr");
+          const tdRole = _mswEl("td", "ltr-iso", rn);
+          tdRole.setAttribute("data-label", t("topology.col_role"));
+          tdRole.setAttribute("dir", "ltr");
+          const chList = [].concat(Array.isArray(spec.read) ? spec.read : [], Array.isArray(spec.post) ? spec.post : []);
+          const uniqCh = Array.from(new Set(chList)).join(", ") || "—";
+          const tdCh = _mswEl("td", "ltr-iso", uniqCh);
+          tdCh.setAttribute("data-label", t("topology.col_channels"));
+          tdCh.setAttribute("dir", "ltr");
+          const modelStr = String(spec.model || spec.max_cost_tier || "zero");
+          const tdModel = _mswEl("td", "ltr-iso", modelStr);
+          tdModel.setAttribute("data-label", t("topology.col_model_tier"));
+          tdModel.setAttribute("dir", "ltr");
+          const maxSendsStr = spec.max_sends != null ? String(spec.max_sends) : "∞";
+          const maxCharsStr = spec.max_chars != null ? String(spec.max_chars) : "∞";
+          const budgetStr = maxSendsStr + " / " + maxCharsStr;
+          const tdBudget = _mswEl("td", "ltr-iso", budgetStr);
+          tdBudget.setAttribute("data-label", t("topology.col_budget"));
+          tdBudget.setAttribute("dir", "ltr");
+          tr.appendChild(tdRole);
+          tr.appendChild(tdCh);
+          tr.appendChild(tdModel);
+          tr.appendChild(tdBudget);
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        tableWrap.appendChild(table);
+        panel.appendChild(tableWrap);
+      }
     }
 
     // Dry-run cost estimator (uses POST /api/micro-swarms/dry-run when writable)
@@ -43677,13 +43737,16 @@ cns board search "SummaryRecord"</code></pre>
     const totals = data.totals && typeof data.totals === "object" ? data.totals : {};
     const calls = Number(totals.network_calls || 0);
     const totalUsd = Number(totals.total_cost_usd || 0);
-    const avgCost = calls > 0 ? totalUsd / calls : 0;
+    const avgCostCall = calls > 0 ? totalUsd / calls : 0;
+    const runs = Array.isArray(data.recent_runs) ? data.recent_runs : [];
+    const totalItems = Number(totals.total_items || 0) || runs.reduce((acc, r) => acc + Math.max(0, Number((r && r.item_count) || 0)), 0);
+    const avgCostVote = totalItems > 0 ? totalUsd / totalItems : 0;
     const panel = _mswEl("div", "panel msw-finops-panel");
     panel.appendChild(_mswEl("h2", "section-heading", t("micro_swarm.finops_heading")));
     const grid = _mswEl("div", "msw-kpi-grid");
     [
-      { label: t("micro_swarm.finops_avg_cost_call"), val: _mswFormatCostLabel(avgCost, isSub) },
-      { label: t("micro_swarm.finops_avg_cost_vote"), val: _mswFormatCostLabel(avgCost, isSub) },
+      { label: t("micro_swarm.finops_avg_cost_call"), val: _mswFormatCostLabel(avgCostCall, isSub) },
+      { label: t("micro_swarm.finops_avg_cost_vote"), val: _mswFormatCostLabel(avgCostVote, isSub) },
       { label: t("micro_swarm.calls_badge", { count: formatLocalizedNumber(calls) }), val: _mswFormatCostLabel(totalUsd, isSub) },
     ].forEach((kpi) => {
       const card = _mswEl("div", "msw-kpi-card");
@@ -43811,6 +43874,8 @@ cns board search "SummaryRecord"</code></pre>
       renderFinopsMicroSwarmPanelDom,
       renderAuditTopologySummaryDom,
       renderSettingsTopologyAndReplicasDom,
+      _mswStripUrlQuery,
+      _mswIsSubMode,
       HSC_VIRTUAL_WINDOW_SIZE,
       HSC_BOARD_RING_BUFFER_MAX,
       HSC_MACRO_MAX_NODES,

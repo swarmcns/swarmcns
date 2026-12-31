@@ -118,7 +118,7 @@ When you are ready to run live inference, pass `--execute` explicitly (and ensur
 
 ```sh
 # Execute an opted-in bounded micro-swarm burst against configured replicas
-cns micro-swarm run --primitive screen --items-file items.json --max-concurrency 8 --max-usd 0.50 --execute --json
+cns micro-swarm run --primitive screen --items-file items.json --max-concurrency 8 --max-usd-per-burst 0.50 --execute --json
 ```
 
 > **Note:** On MCP, `cns_micro_swarm_run` is restricted exclusively to `--profile full` and keeps `owner_authorized_remote_private=false`. Compact profiles (`core`, `primitives`, `cloud_worker`, `inbox_only`) remain untouched, and `readonly`, `owner_readonly`, and `cos` receive read-only `cns_topology_status` and `cns_micro_swarm_status` only.

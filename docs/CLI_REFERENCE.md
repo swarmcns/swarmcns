@@ -345,7 +345,7 @@ cns models pool check --json
 # Inspect recent sanitized micro-swarm bursts and run a $0 dry-run (default) or opted-in --execute burst
 cns micro-swarm status --json
 cns micro-swarm run --primitive triage --items-file items.json --json
-cns micro-swarm run --primitive screen --items-file items.json --max-concurrency 8 --max-usd 0.50 --execute --json
+cns micro-swarm run --primitive screen --items-file items.json --max-concurrency 8 --max-usd-per-burst 0.50 --execute --json
 ```
 
 [↑ Back to Top](#table-of-contents)

@@ -219,7 +219,7 @@ def test_api_priv06_redacts_private_topology_and_lan_replicas(tmp_path: Path) ->
                         "replica_id": "lan-gpu-1",
                         "provider": "vllm",
                         "model": "qwen-7b",
-                        "base_url": "http://10.0.0.5:8000/v1?api_key=TOPSECRET",
+                        "base_url": "http://admin:BASICPASS@10.0.0.5:8000/v1?api_key=TOPSECRET",
                         "allow_insecure_lan_http": True,
                         "max_slots": 4,
                     }
@@ -242,35 +242,50 @@ def test_api_priv06_redacts_private_topology_and_lan_replicas(tmp_path: Path) ->
 
     srv = _make_server(repo, writable=False)
     try:
-        # Public-only viewer must NOT see secret_room, agent-secret, private LAN URL/CIDR, or query secrets
+        # Public-only viewer must NOT see secret_room in channels, roles, or denials, NOR agent-secret
         st_t, _, body_t = _invoke_handler_in_memory(srv, "GET", "/api/topology?exclude_private=1")
         assert st_t == 200
-        t_data = json.loads(body_t.decode("utf-8"))
+        t_text = body_t.decode("utf-8")
+        assert "secret_room" not in t_text
+        assert "agent-secret" not in t_text
+        t_data = json.loads(t_text)
         assert t_data["configured"] is True
         assert "public_room" in t_data["channels"]
-        assert "secret_room" not in t_data["channels"]
-        assert "agent-secret" not in body_t.decode("utf-8")
+        assert "secret_room" not in t_data["roles"]["worker"]["read"]
+        assert "secret_room" not in t_data["roles"]["worker"]["post"]
         assert t_data["denial_count"] == 1
 
+        # Public-only viewer gets empty non-oracle replica list & zeroed telemetry (P0 #1)
         st_r, _, body_r = _invoke_handler_in_memory(srv, "GET", "/api/models/replicas?exclude_private=1")
         assert st_r == 200
         r_text = body_r.decode("utf-8")
         assert "TOPSECRET" not in r_text
+        assert "BASICPASS" not in r_text
         assert "10.0.0.5" not in r_text
         assert "10.0.0.0/8" not in r_text
+        assert "lan-gpu-1" not in r_text
         r_data = json.loads(r_text)
         assert r_data["allow_private_lan_replicas"] is False
-        assert r_data["telemetry"]["prefix_cache_hit_pct"] == 75.0
-        assert r_data["telemetry"]["affinity_stickiness_pct"] == 100.0
-        assert r_data["telemetry"]["estimated_prompt_tokens_saved"] == 750
+        assert r_data["replica_count"] == 0
+        assert r_data["replicas"] == []
+        assert r_data["telemetry"]["total_calls"] == 0
+        assert r_data["telemetry"]["prefix_cache_hit_pct"] is None
+        assert r_data["telemetry"]["affinity_stickiness_pct"] is None
+        assert r_data["telemetry"]["estimated_prompt_tokens_saved"] == 0
+        assert r_data["telemetry"]["by_replica"] == {}
 
-        # Full local viewer sees scrubbed URL (still ZERO query string secret!)
+        # Full local viewer sees scrubbed URL (ZERO query string secret AND ZERO Basic-Auth userinfo!)
         st_rf, _, body_rf = _invoke_handler_in_memory(srv, "GET", "/api/models/replicas")
         assert st_rf == 200
-        assert "TOPSECRET" not in body_rf.decode("utf-8")
-        rf_data = json.loads(body_rf.decode("utf-8"))
+        rf_text = body_rf.decode("utf-8")
+        assert "TOPSECRET" not in rf_text
+        assert "BASICPASS" not in rf_text
+        rf_data = json.loads(rf_text)
         assert rf_data["replica_count"] == 1
         assert rf_data["replicas"][0]["base_url"].startswith("http://10.0.0.5:8000/v1")
+        assert rf_data["telemetry"]["prefix_cache_hit_pct"] == 75.0
+        assert rf_data["telemetry"]["affinity_stickiness_pct"] == 100.0
+        assert rf_data["telemetry"]["estimated_prompt_tokens_saved"] == 750
     finally:
         srv.server_close()
 
@@ -338,6 +353,38 @@ def test_api_dry_run_post_enforces_writable_csrf_and_bounds(tmp_path: Path) -> N
         assert res["network_calls"] == 0
         assert res["estimate"]["item_count"] == 5
         assert res["estimate"]["estimated_cost_usd"] == 0.0
+
+        # P1 #6: reject NaN/Infinity rates, item_count <= 0, bool item_count, invalid bool strings
+        for bad_body in (
+            b'{"primitive":"triage","item_count":0}',
+            b'{"primitive":"triage","item_count":-2}',
+            b'{"primitive":"triage","item_count":true}',
+            b'{"primitive":"triage","item_count":2,"is_paid":"maybe"}',
+            b'{"primitive":"triage","item_count":2,"is_paid":true,"cost_per_1k_input_usd":"nan"}',
+            b'{"primitive":"triage","item_count":2,"is_paid":true,"cost_per_1k_input_usd":"inf"}',
+            b'{"primitive":"triage","item_count":2,"is_paid":true,"cost_per_1k_output_usd":"-inf"}',
+            b'{"primitive":"triage","item_count":2,"is_paid":true,"cost_per_1k_input_usd":true}',
+        ):
+            st_bad, _, body_bad = _invoke_handler_in_memory(
+                rw_srv,
+                "POST",
+                "/api/micro-swarms/dry-run",
+                headers={"X-SwarmCNS-CSRF": csrf_tok},
+                body=bad_body,
+            )
+            assert st_bad == 400, f"Expected 400 for {bad_body!r}, got {st_bad}: {body_bad!r}"
+
+        # String "false" parses strictly to False (never bool("false") -> True!)
+        st_fp, _, body_fp = _invoke_handler_in_memory(
+            rw_srv,
+            "POST",
+            "/api/micro-swarms/dry-run",
+            headers={"X-SwarmCNS-CSRF": csrf_tok},
+            body=b'{"primitive":"triage","item_count":3,"is_paid":"false","cost_per_1k_input_usd":1.5}',
+        )
+        assert st_fp == 200
+        fp_res = json.loads(body_fp.decode("utf-8"))
+        assert fp_res["estimate"]["estimated_cost_usd"] == 0.0
     finally:
         rw_srv.server_close()
 
@@ -544,6 +591,52 @@ const flat = JSON.stringify(h6);
 assert(!flat.includes("secret=xyz"), "URL query string must be stripped in Settings UI");
 assert(flat.includes("ltr-iso"), "URLs/IDs must carry .ltr-iso");
 
+// P0 #1: _mswStripUrlQuery strips user:pass@ Basic-Auth credentials + query + fragment
+assert.strictEqual(
+  app._mswStripUrlQuery("https://admin:supersecret@gpu.internal:8000/v1?api_key=sk-123#frag"),
+  "https://gpu.internal:8000/v1"
+);
+
+// P1 #4: newest-first runs ordering (no double-reversal)
+const orderedRuns = [
+  { burst_id: "b-8", primitive: "duel_par", scope_id: "public", network_calls: 8, item_count: 8, total_cost_usd: 0.08 },
+  { burst_id: "b-7", primitive: "red_team", scope_id: "public", network_calls: 7, item_count: 7, total_cost_usd: 0.07 },
+  { burst_id: "b-6", primitive: "screen", scope_id: "public", network_calls: 6, item_count: 6, total_cost_usd: 0.06 },
+  { burst_id: "b-5", primitive: "ensemble", scope_id: "public", network_calls: 5, item_count: 5, total_cost_usd: 0.05 },
+  { burst_id: "b-4", primitive: "rubric_judge", scope_id: "public", network_calls: 4, item_count: 4, total_cost_usd: 0.04 },
+  { burst_id: "b-3", primitive: "triage", scope_id: "public", network_calls: 3, item_count: 3, total_cost_usd: 0.03 },
+  { burst_id: "b-2", primitive: "triage", scope_id: "public", network_calls: 2, item_count: 2, total_cost_usd: 0.02 },
+  { burst_id: "b-1", primitive: "triage", scope_id: "public", network_calls: 1, item_count: 1, total_cost_usd: 0.01 },
+];
+const hOrd = makeEl("section");
+app.renderOverviewMicroSwarmStripDom(hOrd, { configured: true, locked: false, total_runs: 8, recent_runs: orderedRuns, totals: { network_calls: 36, total_cost_usd: 0.36 } });
+const hOrdJson = JSON.stringify(hOrd);
+assert(hOrdJson.includes("duel_par"), "Latest pill must show newest primitive duel_par");
+assert(hOrdJson.indexOf("b-8") < hOrdJson.indexOf("b-3"), "Burst list must render newest-first");
+assert(!hOrdJson.includes("b-2") && !hOrdJson.includes("b-1"), "Burst list top-6 must drop oldest entries");
+
+// P1 #5a: max_sends: 0 / max_chars: 0 renders "0 / 0", never "∞ / ∞"
+const hZero = makeEl("section");
+app.renderBoardTopologyPanelDom(hZero, {
+  configured: true, preset: "debate", epoch: 1, denial_count: 0,
+  roles: { observer: { direct: [], read: ["public"], post: [], max_sends: 0, max_chars: 0, model: "zero" } },
+  denials: [],
+});
+const hZeroJson = JSON.stringify(hZero);
+assert(hZeroJson.includes("0 / 0"), "Read-only role with max_sends=0,max_chars=0 must render 0 / 0");
+assert(!hZeroJson.includes("∞ / ∞"), "Read-only role must never render ∞ / ∞");
+
+// P1 #9: FinOps Avg Cost / Vote uses totalUsd / totalItems, distinct from Avg Cost / Call (totalUsd / calls)
+const hCost = makeEl("section");
+app.renderFinopsMicroSwarmPanelDom(hCost, {
+  configured: true, total_runs: 1, is_subscription_mode: false,
+  recent_runs: [{ burst_id: "c1", primitive: "triage", item_count: 20, network_calls: 2, total_cost_usd: 0.40 }],
+  totals: { network_calls: 2, total_items: 20, total_cost_usd: 0.40 },
+});
+const hCostJson = JSON.stringify(hCost);
+assert(hCostJson.includes("$0.20"), "Avg Cost / Call must be $0.40 / 2 = $0.20");
+assert(hCostJson.includes("$0.02"), "Avg Cost / Vote must be $0.40 / 20 = $0.02");
+
 console.log("NODE_V2170_PURE_DOM_OK");
 '''
     proc = subprocess.run([node_bin, "-"], input=script, cwd=str(ROOT), capture_output=True, text=True)
@@ -586,3 +679,156 @@ def test_offline_chat_assistant_v2170_topics_and_knowledge_sync(tmp_path: Path) 
         "allowed_profiles",
     ):
         assert needle in kb, f"CNS_ASSISTANT_KNOWLEDGE.md missing {needle!r}"
+
+
+def test_v2170_remediation_priv_and_docs_regressions(tmp_path: Path) -> None:
+    # P0 #2 + P1 #3: enclave channel filtering & micro-swarm non-oracle + totals recomputation
+    repo = _init_repo(tmp_path / "srv_enclave")
+    topo_path = repo / "cns" / "topology.yaml"
+    topo_path.write_text(
+        "schema_version: 1\n"
+        "preset: custom\n"
+        "roles:\n"
+        "  worker:\n"
+        "    direct: []\n"
+        "    read: [public_room, repo_room, local_room]\n"
+        "    post: [public_room, repo_room]\n"
+        "    max_sends: 0\n"
+        "    max_chars: 0\n"
+        "channels:\n"
+        "  public_room:\n"
+        "    max_scope: public\n"
+        "  repo_room:\n"
+        "    max_scope: repo_private\n"
+        "  local_room:\n"
+        "    max_scope: local_private\n",
+        encoding="utf-8",
+    )
+    cns_topology.record_denial_audit(
+        repo,
+        cns_topology.build_denial_audit_row(
+            reason="channel_disallowed",
+            decision="deny_channel",
+            agent_id="a1",
+            role="worker",
+            channel="repo_room",
+            topology_epoch=1,
+        ),
+    )
+
+    ms_dir = repo / ".cns-local" / "micro_swarms"
+    ms_dir.mkdir(parents=True, exist_ok=True)
+    runs_file = ms_dir / "runs.jsonl"
+
+    # First check public_only with ABSENT runs.jsonl
+    srv = _make_server(repo, writable=False)
+    try:
+        st_abs, _, b_abs = _invoke_handler_in_memory(srv, "GET", "/api/micro-swarms?exclude_private=1")
+        assert st_abs == 200
+        d_abs = json.loads(b_abs.decode("utf-8"))
+        assert d_abs["locked"] is False
+        assert d_abs["configured"] is False
+        assert d_abs["total_runs"] == 0
+
+        # Now populate runs.jsonl with one public run and one tenant:secret run
+        runs_file.write_text(
+            json.dumps({"burst_id": "r-pub", "primitive": "triage", "scope_id": "public", "item_count": 10, "network_calls": 2, "total_cost_usd": 0.20})
+            + "\n"
+            + json.dumps({"burst_id": "r-sec", "primitive": "red_team", "scope_id": "tenant:secret", "item_count": 50, "network_calls": 10, "total_cost_usd": 5.00})
+            + "\n",
+            encoding="utf-8",
+        )
+        # Public-only viewer must STILL see locked=False (no existence oracle!)
+        st_pres, _, b_pres = _invoke_handler_in_memory(srv, "GET", "/api/micro-swarms?exclude_private=1")
+        assert st_pres == 200
+        d_pres = json.loads(b_pres.decode("utf-8"))
+        assert d_pres["locked"] is False
+        assert d_pres["configured"] is False
+        assert d_pres["total_runs"] == 0
+        assert d_pres["recent_runs"] == []
+
+        # Viewer with local_private but WITHOUT tenant:secret sees only r-pub and recomputed totals
+        st_lp, _, b_lp = _invoke_handler_in_memory(srv, "GET", "/api/micro-swarms?scopes=public,local_private")
+        assert st_lp == 200
+        d_lp = json.loads(b_lp.decode("utf-8"))
+        assert [r["burst_id"] for r in d_lp["recent_runs"]] == ["r-pub"]
+        assert d_lp["total_runs"] == 1
+        assert d_lp["totals"]["network_calls"] == 2
+        assert d_lp["totals"]["total_items"] == 10
+        assert d_lp["totals"]["total_cost_usd"] == 0.2
+
+        # Public-only viewer must NOT see repo_room or local_room anywhere (channels, roles, denials)
+        st_tp_pub, _, b_tp_pub = _invoke_handler_in_memory(srv, "GET", "/api/topology?scopes=public")
+        assert st_tp_pub == 200
+        tp_pub_text = b_tp_pub.decode("utf-8")
+        assert "repo_room" not in tp_pub_text
+        assert "local_room" not in tp_pub_text
+        tp_pub = json.loads(tp_pub_text)
+        assert list(tp_pub["channels"].keys()) == ["public_room"]
+        assert tp_pub["roles"]["worker"]["read"] == ["public_room"]
+        assert tp_pub["roles"]["worker"]["post"] == ["public_room"]
+        assert tp_pub["denial_count"] == 0
+
+        # Viewer with local_private but WITHOUT repo_private must NOT see repo_room in /api/topology
+        st_tp, _, b_tp = _invoke_handler_in_memory(srv, "GET", "/api/topology?scopes=public,local_private")
+        assert st_tp == 200
+        tp_text = b_tp.decode("utf-8")
+        assert "repo_room" not in tp_text
+        tp_data = json.loads(tp_text)
+        assert "public_room" in tp_data["channels"]
+        assert "local_room" in tp_data["channels"]
+        assert "repo_room" not in tp_data["roles"]["worker"]["read"]
+        assert "repo_room" not in tp_data["roles"]["worker"]["post"]
+        assert tp_data["denial_count"] == 0
+
+        # Full viewer (public + repo_private + local_private) sees all three channels and denial
+        st_tp_all, _, b_tp_all = _invoke_handler_in_memory(srv, "GET", "/api/topology?scopes=public,repo_private,local_private")
+        assert st_tp_all == 200
+        tp_all = json.loads(b_tp_all.decode("utf-8"))
+        assert set(tp_all["channels"].keys()) == {"public_room", "repo_room", "local_room"}
+        assert tp_all["denial_count"] == 1
+    finally:
+        srv.server_close()
+
+    # AGENTS.md < 3000 chars
+    agents_md = (ROOT / "plugins" / "antigravity-swarmcns" / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+    assert len(agents_md) < 3000, f"AGENTS.md must be < 3000 chars, got {len(agents_md)}"
+
+    # VERIFICATION.md exact TLA+ invariants & Lean parity counts
+    ver_md = (ROOT / "docs" / "VERIFICATION.md").read_text(encoding="utf-8")
+    for tok in (
+        "InvSemaphoreBounded",
+        "InvNoSemaphoreLeakWhenIdle",
+        "InvBudgetNeverOvershoots",
+        "InvExactSlotAccounting",
+        "InvExactReserveAccounting",
+        "PropEventuallyDrained",
+        "78/119",
+        "41/119",
+    ):
+        assert tok in ver_md, f"docs/VERIFICATION.md missing {tok!r}"
+
+    # CLI flag alignment & MCP handbook primitives list
+    for doc_rel in ("docs/CLI_REFERENCE.md", "docs/handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md"):
+        doc_txt = (ROOT / doc_rel).read_text(encoding="utf-8")
+        assert "--max-usd 0.50" not in doc_txt
+        assert "--max-usd-per-burst 0.50" in doc_txt
+
+    mcp_hb = (ROOT / "docs" / "handbooks" / "CHIEF_OF_STAFF_MCP_HANDBOOK.md").read_text(encoding="utf-8")
+    assert "50/50/2/7/14/20/92/95" in mcp_hb
+    assert "register_dashboard_lenses" not in mcp_hb
+    for prim_tool in (
+        "cns_claim",
+        "cns_release",
+        "cns_frontier_status",
+        "cns_recall_related",
+        "cns_check_pr_proof",
+        "cns_request_human_permission",
+        "cns_usage_record",
+    ):
+        assert prim_tool in mcp_hb
+
+    # nl.json translations
+    nl_cat = json.loads((I18N_DIR / "nl.json").read_text(encoding="utf-8"))
+    assert nl_cat["micro_swarm.dry_run_items_label"] == "Onderdelen"
+    assert nl_cat["micro_swarm.runs_badge"] == "{count} reeksen"

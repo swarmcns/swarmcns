@@ -22,6 +22,7 @@ import hmac
 import html
 import http.server
 import inspect
+import ipaddress
 import json
 import logging
 import math
@@ -8930,6 +8931,58 @@ def _normalize_billing_mode(raw: Any) -> str | None:
         return None
     norm = raw.strip().lower()
     return norm if norm in _VALID_FINOPS_BILLING_MODES else None
+
+
+def _scrub_replica_url(raw_url: str, *, can_see_private: bool) -> str:
+    """Strip URL query strings, fragments, and Basic-Auth userinfo; redact private/LAN/loopback hosts for non-private viewers."""
+    clean = cns_secret_patterns.redact_url_query_string(str(raw_url or "").strip())
+    if not clean:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(clean)
+    except ValueError:
+        return "[invalid-url-redacted]"
+    hostname = parts.hostname or ""
+    if hostname and not can_see_private:
+        try:
+            addr = ipaddress.ip_address(hostname)
+            if (
+                addr.is_private
+                or addr.is_loopback
+                or addr.is_link_local
+                or addr.is_reserved
+                or addr.is_unspecified
+            ):
+                return "[private-lan-redacted]"
+        except ValueError:
+            h_low = hostname.lower()
+            if h_low == "localhost" or h_low.endswith(".local") or h_low.endswith(".internal"):
+                return "[private-lan-redacted]"
+    if "@" in parts.netloc:
+        host_port = parts.netloc.rsplit("@", 1)[1]
+        clean = urllib.parse.urlunsplit(
+            (parts.scheme, host_port, parts.path, parts.query, parts.fragment)
+        )
+    return clean
+
+
+def _parse_strict_json_bool(raw: Any, *, default: bool = False) -> tuple[bool, bool]:
+    """Strictly parse a JSON boolean without Python truthiness traps (e.g. ``'false'`` -> ``False``).
+
+    Returns ``(parsed_value, ok)``.
+    """
+    if raw is None:
+        return default, True
+    if isinstance(raw, bool):
+        return raw, True
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in {"true", "1", "yes"}:
+            return True, True
+        if norm in {"false", "0", "no", ""}:
+            return False, True
+        return default, False
+    return default, False
 
 
 def _resolve_repo_finops_billing_mode(
@@ -20570,31 +20623,63 @@ def create_live_server(
                 except ValueError:
                     ms_limit = 20
                 ms_billing_mode = _resolve_repo_finops_billing_mode(ctx.repo_root)
-                ms_summary_path = ctx.repo_root / str(getattr(ms_mod, "RUN_SUMMARY_LOG_REL_KEY", ".cns-local/micro_swarms/runs.jsonl"))
-                try:
-                    st_ms = ms_summary_path.lstat()
-                    ms_sig: str | None = f"ms:{ms_limit}:{ms_billing_mode}:{st_ms.st_mtime_ns}:{st_ms.st_size}:{st_ms.st_ino}"
-                except OSError:
-                    ms_sig = f"ms:{ms_limit}:{ms_billing_mode}:absent"
+                ms_can_see_private = req_viewer.can_see("local_private")
+                if not ms_can_see_private:
+                    ms_sig: str | None = f"ms:{ms_limit}:{ms_billing_mode}:nonprivate"
+                else:
+                    ms_summary_path = ctx.repo_root / str(getattr(ms_mod, "RUN_SUMMARY_LOG_REL_KEY", ".cns-local/micro_swarms/runs.jsonl"))
+                    try:
+                        st_ms = ms_summary_path.lstat()
+                        ms_sig = f"ms:{ms_limit}:{ms_billing_mode}:{st_ms.st_mtime_ns}:{st_ms.st_size}:{st_ms.st_ino}"
+                    except OSError:
+                        ms_sig = f"ms:{ms_limit}:{ms_billing_mode}:absent"
                 def _compute_micro_swarms() -> dict[str, Any]:
+                    zero_totals = {
+                        "network_calls": 0,
+                        "total_items": 0,
+                        "total_cost_usd": 0.0,
+                        "total_input_tokens": 0,
+                        "total_output_tokens": 0,
+                        "total_cache_read_tokens": 0,
+                    }
+                    if not ms_can_see_private:
+                        return {
+                            "ok": True,
+                            "configured": False,
+                            "locked": False,
+                            "total_runs": 0,
+                            "recent_runs": [],
+                            "totals": zero_totals,
+                            "billing_mode": ms_billing_mode,
+                            "is_subscription_mode": ms_billing_mode == "subscription",
+                            "primitives": list(getattr(ms_mod, "PRIMITIVE_NAMES", ())),
+                            "visible_scopes": sorted(req_viewer.visible),
+                            "viewer_clearance_hash": req_clearance_hash,
+                        }
                     st = ms_mod.describe_micro_swarm_status(ctx.repo_root, viewer=req_viewer, limit=ms_limit)
-                    runs = list(st.get("recent_runs") or [])
-                    if not req_viewer.can_see("local_private"):
-                        safe_runs = []
-                        for r in runs:
-                            if not isinstance(r, dict):
-                                continue
-                            r_scope = str(r.get("scope_id") or "public").strip()
-                            if r_scope == "local_private" or not req_viewer.can_see(r_scope):
-                                continue
-                            safe_runs.append(r)
-                        runs = safe_runs
-                    totals = dict(st.get("totals") or {})
+                    runs_in = list(st.get("recent_runs") or [])
+                    runs: list[dict[str, Any]] = []
+                    for r in runs_in:
+                        if not isinstance(r, dict):
+                            continue
+                        r_scope = str(r.get("scope_id") or "public").strip()
+                        if not req_viewer.can_see(r_scope):
+                            continue
+                        runs.append(r)
+                    totals = {
+                        "network_calls": sum(int(r.get("network_calls") or 0) for r in runs),
+                        "total_items": sum(int(r.get("item_count") or 0) for r in runs),
+                        "total_cost_usd": round(sum(float(r.get("total_cost_usd") or 0.0) for r in runs), 8),
+                        "total_input_tokens": sum(int(r.get("total_input_tokens") or 0) for r in runs),
+                        "total_output_tokens": sum(int(r.get("total_output_tokens") or 0) for r in runs),
+                        "total_cache_read_tokens": sum(int(r.get("total_cache_read_tokens") or 0) for r in runs),
+                    }
+                    all_visible = len(runs) == len(runs_in) and int(st.get("total_runs") or 0) == len(runs_in)
                     return {
                         "ok": True,
-                        "configured": bool(st.get("configured")),
+                        "configured": bool(st.get("configured")) if all_visible else bool(runs),
                         "locked": bool(st.get("locked")),
-                        "total_runs": int(st.get("total_runs") or 0) if req_viewer.can_see("local_private") else len(runs),
+                        "total_runs": int(st.get("total_runs") or 0) if all_visible else len(runs),
                         "recent_runs": runs,
                         "totals": totals,
                         "billing_mode": ms_billing_mode,
@@ -20649,7 +20734,12 @@ def create_live_server(
                 except ValueError:
                     tp_limit = 20
                 sig_parts = [f"tp:{tp_limit}"]
-                for rel_p in ("cns/topology.yaml", "cns/cns_repo_config.yaml", ".cns-board/topology_denials.jsonl"):
+                for rel_p in (
+                    "cns/topology.yaml",
+                    "cns/cns_repo_config.yaml",
+                    ".cns-board/topology_denials.jsonl",
+                    ".eos-board/topology_denials.jsonl",
+                ):
                     fp = ctx.repo_root / rel_p
                     try:
                         st_f = fp.lstat()
@@ -20663,19 +20753,33 @@ def create_live_server(
                     channels_in = st.get("channels") if isinstance(st.get("channels"), dict) else {}
                     safe_channels: dict[str, Any] = {}
                     for ch_name, ch_val in channels_in.items():
-                        ch_max_scope = str((ch_val or {}).get("max_scope") or "public") if isinstance(ch_val, dict) else "public"
-                        if not can_see_private and ch_max_scope == "local_private":
+                        ch_max_scope = str((ch_val or {}).get("max_scope") or "public").strip() if isinstance(ch_val, dict) else "public"
+                        if not req_viewer.can_see(ch_max_scope):
                             continue
                         safe_channels[ch_name] = ch_val
+                    hidden_channels = {str(k) for k in channels_in.keys() if k not in safe_channels}
+                    roles_in = st.get("roles") if isinstance(st.get("roles"), dict) else {}
+                    safe_roles: dict[str, Any] = {}
+                    for r_name, r_val in roles_in.items():
+                        if not isinstance(r_val, dict):
+                            safe_roles[r_name] = r_val
+                            continue
+                        r_copy = dict(r_val)
+                        for list_key in ("read", "post"):
+                            if isinstance(r_copy.get(list_key), list):
+                                r_copy[list_key] = [
+                                    ch for ch in r_copy[list_key] if str(ch) not in hidden_channels
+                                ]
+                        safe_roles[r_name] = r_copy
                     denials_in = st.get("denials") if isinstance(st.get("denials"), list) else []
                     safe_denials = []
                     for row in denials_in:
                         if not isinstance(row, dict):
                             continue
+                        ch_nm = str(row.get("channel") or "")
+                        if ch_nm and ch_nm in hidden_channels:
+                            continue
                         if not can_see_private:
-                            ch_nm = str(row.get("channel") or "")
-                            if ch_nm and ch_nm in channels_in and ch_nm not in safe_channels:
-                                continue
                             safe_denials.append(
                                 {
                                     "ts": row.get("ts"),
@@ -20697,7 +20801,7 @@ def create_live_server(
                         "expander_degree": st.get("expander_degree"),
                         "max_rounds": st.get("max_rounds"),
                         "source": st.get("source") if can_see_private else ("configured" if st.get("configured") else None),
-                        "roles": st.get("roles") if isinstance(st.get("roles"), dict) else {},
+                        "roles": safe_roles,
                         "channels": safe_channels,
                         "chord_edges": st.get("chord_edges") if isinstance(st.get("chord_edges"), list) else [],
                         "denials": safe_denials,
@@ -20755,31 +20859,70 @@ def create_live_server(
                     except ValueError:
                         window_seconds = None
                 rp_billing_mode = _resolve_repo_finops_billing_mode(ctx.repo_root)
-                sig_parts = [f"rp:{win_raw or 'all'}:{rp_billing_mode}"]
-                for rel_p in (".cns-local/models.json", ".cns-local/replica_telemetry.json", ".cns-local/finops_events.jsonl", ".cns-local/usage.jsonl"):
-                    fp = ctx.repo_root / rel_p
-                    try:
-                        st_f = fp.lstat()
-                        sig_parts.append(f"{rel_p}:{st_f.st_mtime_ns}:{st_f.st_size}:{st_f.st_ino}")
-                    except OSError:
-                        sig_parts.append(f"{rel_p}:absent")
-                rp_sig = "|".join(sig_parts)
                 can_see_private = req_viewer.can_see("local_private")
+                if not can_see_private:
+                    rp_sig = f"rp:{win_raw or 'all'}:{rp_billing_mode}:nonprivate"
+                else:
+                    sig_parts = [f"rp:{win_raw or 'all'}:{rp_billing_mode}"]
+                    for rel_p in (".cns-local/models.json", ".cns-local/replica_telemetry.json", ".cns-local/finops_events.jsonl", ".cns-local/usage.jsonl"):
+                        fp = ctx.repo_root / rel_p
+                        try:
+                            st_f = fp.lstat()
+                            sig_parts.append(f"{rel_p}:{st_f.st_mtime_ns}:{st_f.st_size}:{st_f.st_ino}")
+                        except OSError:
+                            sig_parts.append(f"{rel_p}:absent")
+                    rp_sig = "|".join(sig_parts)
                 def _compute_replicas() -> dict[str, Any]:
-                    router = rr_mod.load_replica_pool_from_local_config(ctx.repo_root)
+                    telemetry: dict[str, Any] = {
+                        "total_calls": 0,
+                        "total_prompt_tokens": 0,
+                        "total_cached_tokens": 0,
+                        "prefix_cache_hit_pct": None,
+                        "affinity_hits": 0,
+                        "affinity_stickiness_pct": None,
+                        "estimated_prompt_tokens_saved": 0,
+                        "failover_count": 0,
+                        "total_cost_usd": 0.0,
+                        "by_replica": {},
+                    }
+                    if not can_see_private:
+                        return {
+                            "ok": True,
+                            "replica_count": 0,
+                            "max_replicas": 64,
+                            "allow_private_lan_replicas": False,
+                            "allowed_lan_cidrs": [],
+                            "replicas": [],
+                            "telemetry": telemetry,
+                            "billing_mode": rp_billing_mode,
+                            "is_subscription_mode": rp_billing_mode == "subscription",
+                            "visible_scopes": sorted(req_viewer.visible),
+                            "viewer_clearance_hash": req_clearance_hash,
+                        }
+                    load_fn = rr_mod.load_replica_pool_from_local_config
+                    try:
+                        load_sig = inspect.signature(load_fn)
+                        if "viewer" in load_sig.parameters:
+                            router = load_fn(ctx.repo_root, viewer=req_viewer)
+                        else:
+                            router = load_fn(ctx.repo_root)
+                    except (TypeError, ValueError):
+                        router = load_fn(ctx.repo_root)
                     snap_pool = router.status_snapshot()
                     raw_replicas = list(snap_pool.get("replicas") or [])
                     safe_replicas: list[dict[str, Any]] = []
                     for rep in raw_replicas:
                         if not isinstance(rep, dict):
                             continue
-                        clean_url = cns_secret_patterns.redact_url_query_string(str(rep.get("base_url") or ""))
                         pin_src = str(rep.get("pin_source") or "")
+                        clean_url = _scrub_replica_url(str(rep.get("base_url") or ""), can_see_private=can_see_private)
+                        if not can_see_private and pin_src == "local_lan_pin":
+                            clean_url = "[private-lan-redacted]"
                         entry = {
                             "replica_id": str(rep.get("replica_id") or ""),
                             "provider": str(rep.get("provider") or ""),
                             "model": str(rep.get("model") or ""),
-                            "base_url": clean_url if (can_see_private or pin_src != "local_lan_pin") else "[private-lan-redacted]",
+                            "base_url": clean_url,
                             "max_slots": int(rep.get("max_slots") or 0),
                             "cost_tier": str(rep.get("cost_tier") or "zero"),
                             "enabled": bool(rep.get("enabled", True)),
@@ -20794,23 +20937,15 @@ def create_live_server(
                             "pin_source": pin_src if can_see_private else ("configured" if pin_src else ""),
                         }
                         safe_replicas.append(entry)
-                    telemetry: dict[str, Any] = {
-                        "total_calls": 0,
-                        "total_prompt_tokens": 0,
-                        "total_cached_tokens": 0,
-                        "prefix_cache_hit_pct": None,
-                        "affinity_hits": 0,
-                        "affinity_stickiness_pct": None,
-                        "estimated_prompt_tokens_saved": 0,
-                        "failover_count": 0,
-                        "total_cost_usd": 0.0,
-                        "by_replica": {},
-                    }
                     if fo_mod is not None and hasattr(fo_mod, "summarize_replica_cache_telemetry"):
-                        telemetry = fo_mod.summarize_replica_cache_telemetry(
-                            ctx.repo_root,
-                            window_seconds=window_seconds,
-                        )
+                        tel_fn = fo_mod.summarize_replica_cache_telemetry
+                        tel_kwargs: dict[str, Any] = {"window_seconds": window_seconds}
+                        try:
+                            if "viewer" in inspect.signature(tel_fn).parameters:
+                                tel_kwargs["viewer"] = req_viewer
+                        except (TypeError, ValueError):
+                            pass
+                        telemetry = tel_fn(ctx.repo_root, **tel_kwargs)
                     return {
                         "ok": True,
                         "replica_count": int(snap_pool.get("replica_count") or len(safe_replicas)),
@@ -20830,6 +20965,7 @@ def create_live_server(
                     viewer_hash=req_clearance_hash,
                     sig=rp_sig,
                     bypass_cache=force,
+                    max_age_seconds=5.0 if window_seconds is not None else None,
                     compute_fn=_compute_replicas,
                 )
                 cache_ctrl = "no-store"
@@ -23843,11 +23979,21 @@ def create_live_server(
                     return
                 raw_items = body.get("items")
                 if raw_items is None:
-                    try:
-                        count = max(1, min(int(body.get("item_count") or 10), 1000))
-                    except (TypeError, ValueError):
-                        self._send_json(400, {"ok": False, "error": "invalid_item_count"}, cache_control="no-store")
-                        return
+                    raw_cnt = body.get("item_count")
+                    if raw_cnt is None:
+                        count = 10
+                    else:
+                        if isinstance(raw_cnt, bool):
+                            self._send_json(400, {"ok": False, "error": "invalid_item_count"}, cache_control="no-store")
+                            return
+                        try:
+                            count = int(raw_cnt)
+                        except (TypeError, ValueError):
+                            self._send_json(400, {"ok": False, "error": "invalid_item_count"}, cache_control="no-store")
+                            return
+                        if count <= 0 or count > 1000:
+                            self._send_json(400, {"ok": False, "error": "invalid_item_count", "min": 1, "max": 1000}, cache_control="no-store")
+                            return
                     prompt_sample = str(body.get("prompt_sample") or "sample item")[:512]
                     items_payload: list[dict[str, Any]] = [
                         {"id": f"item-{i + 1}", "prompt": prompt_sample} for i in range(count)
@@ -23878,15 +24024,24 @@ def create_live_server(
                     self._send_json(400, {"ok": False, "error": "items_must_be_list"}, cache_control="no-store")
                     return
                 sys_prefix = str(body.get("system_prefix") or "")[:4096]
-                is_paid = bool(body.get("is_paid", False))
+                is_paid, is_paid_ok = _parse_strict_json_bool(body.get("is_paid"), default=False)
+                if not is_paid_ok:
+                    self._send_json(400, {"ok": False, "error": "invalid_is_paid"}, cache_control="no-store")
+                    return
                 caps_raw = body.get("caps") if isinstance(body.get("caps"), dict) else None
                 in_rate = body.get("cost_per_1k_input_usd")
                 out_rate = body.get("cost_per_1k_output_usd")
+                if isinstance(in_rate, bool) or isinstance(out_rate, bool):
+                    self._send_json(400, {"ok": False, "error": "invalid_rate"}, cache_control="no-store")
+                    return
                 try:
                     in_rate_f = float(in_rate) if in_rate is not None else None
                     out_rate_f = float(out_rate) if out_rate is not None else None
                 except (TypeError, ValueError):
                     self._send_json(400, {"ok": False, "error": "invalid_rate"}, cache_control="no-store")
+                    return
+                if (in_rate_f is not None and not math.isfinite(in_rate_f)) or (out_rate_f is not None and not math.isfinite(out_rate_f)):
+                    self._send_json(400, {"ok": False, "error": "non_finite_rate_forbidden"}, cache_control="no-store")
                     return
                 if (in_rate_f is not None and in_rate_f < 0) or (out_rate_f is not None and out_rate_f < 0):
                     self._send_json(400, {"ok": False, "error": "negative_rate_forbidden"}, cache_control="no-store")
