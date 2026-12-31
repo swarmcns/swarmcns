@@ -17,7 +17,7 @@ Extend SwarmCNS™ cleanly with out-of-tree, `pip`-installed Python plugins usin
 
 ### What It Is
 
-Core SwarmCNS keeps `PyYAML` as its sole runtime dependency and ships with zero product-specific cloud, database, or SaaS bindings. When you need domain-specific workflows—custom CLI subcommands, opt-in MCP tools, external recall shards, governance checks, or post-cutover relocation hooks—the **Plugin SPI** (`EXTENSION_API_VERSION = "1.3"`) lets you ship them in a standalone Python package discovered via standard `importlib.metadata` entry points under the canonical `swarmcns.plugins` group.
+Core SwarmCNS keeps `PyYAML` as its sole runtime dependency and ships with zero product-specific cloud, database, or SaaS bindings. When you need domain-specific workflows—custom CLI subcommands, opt-in MCP tools, external recall shards, governance checks, or post-cutover relocation hooks—the **Plugin SPI** (`EXTENSION_API_VERSION = "1.4"`) lets you ship them in a standalone Python package discovered via standard `importlib.metadata` entry points under the canonical `swarmcns.plugins` group.
 
 *(Additional official companion plugins built on this exact public SPI are currently in private testing; third-party and internal packages can adopt the same contract today.)*
 
@@ -95,7 +95,7 @@ acme_companion = "acme_cns_companion.plugin:create_plugin"
 
 ### Step 2: Implement the Plugin Class with Server-Pinned `cos_write` MCP Tools
 
-Every plugin declares a `name` and `api_version` (`"1.3"`), plus any subset of supported optional hooks. When registering an opt-in write tool over MCP, assign tier `cos_write` (never `human_only_escape`), set an explicit `effect_class`, enforce `additionalProperties: false` on `input_schema`, and **always pin the handler to `server.repo_root`** captured during registration:
+Every plugin declares a `name` and `api_version` (`"1.4"` — backwards-compatible with `"1.0"`–`"1.3"`), plus any subset of supported optional hooks. When registering an opt-in write tool over MCP, assign tier `cos_write` (never `human_only_escape`), set an explicit `effect_class`, enforce `additionalProperties: false` on `input_schema`, and **always pin the handler to `server.repo_root`** captured during registration:
 
 ```python
 # src/acme_cns_companion/plugin.py
@@ -245,16 +245,16 @@ systemctl --user status cns-mcp-http.service
 
 ## 5. Full Technical Specification & Reference Details
 
-### Supported Extension Hooks (`EXTENSION_API_VERSION = "1.3"`)
+### Supported Extension Hooks (`EXTENSION_API_VERSION = "1.4"`)
 
-SwarmCNS accepts API versions `"1.0"`, `"1.1"`, `"1.2"`, and `"1.3"`. All hooks below are optional on an extension object:
+SwarmCNS accepts API versions `"1.0"`, `"1.1"`, `"1.2"`, `"1.3"`, and `"1.4"`. All hooks below are optional on an extension object:
 
 | Hook Name | Purpose | Key Contract / Guardrail |
 | :--- | :--- | :--- |
 | `register_cli(subparsers, context)` | Add custom `cns <cmd>` subcommands | Wrapped in `_GuardedSubparsersProxy`; cannot shadow reserved core CLI commands |
 | `register_mcp_tools(server)` | Add custom MCP tools via `server.register_tool(spec)` | Wrapped in `_ExtensionMcpServerProxy`; receives `server.repo_root`, `server.profile`, `server.agent` |
-| `register_dashboard_tabs()` | Register custom Dashboard tabs | Cannot collide with built-in tabs (`overview`, `mission`, `board`, `cards`, `inbox`, `triage`, `finops`, `autopilot`, `recall`, `settings`, `decisions`, `trust`, `graph`) |
-| `register_dashboard_routes()` | Register custom Dashboard API routes | Strictly validated and sandboxed behind existing loopback/CSRF protections |
+| `register_dashboard_tabs(context)` | Register custom repo or `scope="portfolio"` Dashboard tabs | Receives read-only `MappingProxyType` `context` (zero-arg v1.3 compat preserved); `scope="portfolio"` requires declarative + non-in-repo + allowlisted; cannot collide with built-in tabs (`overview`, `mission`, `board`, `cards`, `inbox`, `triage`, `finops`, `autopilot`, `recall`, `settings`, `decisions`, `trust`, `graph`) |
+| `register_dashboard_routes()` | Register custom Dashboard API routes (`/api/ext/*` or `/api/portfolio/ext/<plugin>/*`) | Preserves `endpoint_class` (`read_query` \| `read_post` \| `mutating`), monotonic `writable_required`, and `scope` (`repo` \| `portfolio`). **Hard-locked `csrf_required=True` unconditionally on ALL `POST` routes**; `read_post` succeeds on read-only repos with valid CSRF; portfolio routes require domain-separated `portfolio_csrf_token` (strictly distinct from per-repo CSRF tokens) |
 | `on_intake_route(payload, decision)` | Inspect or tighten external intake routing | Strictly monotonic; cannot weaken quarantine flags or untrusted markers |
 | `on_governance_check(context)` | Add domain governance denials or warnings | Strictly monotonic; cannot turn a core denial into an allow |
 | `register_storage_backends(context)` | Register custom storage backends | Cannot shadow built-ins (`git_plain`, `companion_git`, `sqlite_local`) |
@@ -291,6 +291,12 @@ Before calling `ep.load()` on any entry point, SwarmCNS evaluates local trust po
 | `deny_core_monotonic` | Extension attempted to override a built-in command, tool, tab, storage backend, or weaken a core denial |
 | `deny_plugin` | Extension is untrusted, blocked, or invalid manifest/API version |
 | `allow` | Passed all pre-import and contract checks |
+
+### Runtime Python Pinning (`~/.cns/runtime.json`), Portfolio Isolation & `extension_diagnostics` (`v2.18.0`)
+
+- **Pinned Python `>=3.10` runtime (`scripts/install_global.py`, `framework/cns_service.py`):** Global installation selects a non-symlink out-of-repo Python `>=3.10` (preferring one with `PyYAML` installed and avoiding Apple CLT 3.9.6 whenever `>=3.10` exists), atomically writes `0o600` `~/.cns/runtime.json` (`schema_version: 1`, `runtime_python`, `python_version`, `selected_at`, `entry_point_group: "swarmcns.plugins"`), and exposes `read_pinned_runtime_python()` so `launchd`/`systemd`/Task Scheduler services use the pinned interpreter.
+- **Portfolio tabs & domain-separated CSRF (`framework/cns_site.py`, `framework/cns_extensions.py`):** `GET /api/portfolio` returns `portfolio_tabs` (rendered only when non-empty), `runtime_python`, `python_version`, `extension_diagnostics`, and a domain-separated `portfolio_csrf_token` (`hmac(boot_secret, b"cns:portfolio-csrf-domain:v1")`). Per-repo CSRF tokens are rejected on `/api/portfolio/ext/<plugin>/*` and vice versa (`PortfolioExtensionRouteGateMatrix.lean` `#123`, `768` states). Each portfolio repo tile runs `verify_local_trust_anchor()` independently for tile quarantine.
+- **Sanitized diagnostics (`collect_extension_diagnostics()`):** Eliminates silent `except Exception: return []` swallowing by recording redacted plugin load/hook errors surfaced in `GET /api/portfolio`, the collapsible Dashboard **Runtime & Extension Diagnostics** disclosure (collapsed when 0 errors, auto-opened on error), and `cns doctor` (`DOC-25`).
 
 ### Troubleshooting
 

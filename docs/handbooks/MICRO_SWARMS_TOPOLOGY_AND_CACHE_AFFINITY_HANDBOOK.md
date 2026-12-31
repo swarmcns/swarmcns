@@ -189,10 +189,33 @@ Non-loopback remote endpoints clamp prompt inputs to public scope unless explici
 | :--- | :--- |
 | **CLI Commands** | `cns topology check\|status\|plan`, `cns micro-swarm status\|run [--execute]`, `cns models pool status\|check`, `cns panel plan\|apply --topology <preset_or_path>` |
 | **MCP Profiles (`95` Total)** | `readonly=50`, `owner_readonly=50`, `inbox_only=2`, `primitives=7`, `cloud_worker=14`, `core=20`, `cos=92`, `full=95`. `cns_topology_status` and `cns_micro_swarm_status` are read-only on `readonly`/`owner_readonly`/`cos`/`full`; `cns_micro_swarm_run` is `full`-only. Denied known tools return `allowed_profiles` on `ProfileDeniedError`. |
-| **Lean 4 Gate Matrices** | `MicroSwarmDispatchGateMatrix.lean` (`256` states), `TopologyAccessGateMatrix.lean` (`192` states), `ReplicaAffinityRouteGateMatrix.lean` (`128` states) — live-exported from Python (`119` total modules). |
-| **TLA+ Concurrency Models** | `CnsMicroSwarmBackpressure.tla` (semaphore release + atomic budget) and `CnsTopologyBudgetEnforcement.tla` (locked budget vs TOCTOU + owner override) — `25` total models. |
+| **Lean 4 Gate Matrices** | `MicroSwarmDispatchGateMatrix.lean` (`256` states), `TopologyAccessGateMatrix.lean` (`192` states), `ReplicaAffinityRouteGateMatrix.lean` (`128` states), `ScaleAdvisorGateMatrix.lean` (`32` states), `AutopilotMicroSwarmGateMatrix.lean` (`256` states) — live-exported from Python (`123` total modules / `1,058` public / `1,262` total theorems). |
+| **TLA+ Concurrency Models** | `CnsMicroSwarmBackpressure.tla` (semaphore release + atomic budget), `CnsTopologyBudgetEnforcement.tla` (locked budget vs TOCTOU + owner override), and `CnsAutopilotMicroSwarmDispatch.tla` (kill-switch preemption, atomic spend reserve, S5 quarantine, zero mutation authority) — `26` total models (`57` configs). |
 
-### 5.5 Troubleshooting & Operational Limits
+### 5.6 Scale & Workload Advisor, Opt-In Autopilot Micro-Swarm Routing & Hub v1.3 Mirror (`v2.18.0`)
+
+Solo repositories stay completely quiet below configured thresholds. When concurrency, backlog queue size, or local inference endpoints cross configurable thresholds, the offline **Scale & Workload Advisor** (`framework/cns_scale_advisor.py`) surfaces concise, dismissible recommendations with zero network traffic and zero disk writes:
+
+| Hint ID | Default Threshold | Trigger & Recommended Preview Command |
+| :--- | :--- | :--- |
+| `scale_advisor_topology` | `>= 8` concurrent active agents (without `cns/topology.yaml` or inline `topology:`) | Suggests `peer_to_peer_groups` (`>= 12`) or `hierarchical` (`8..11`) via `cns topology plan --preset <preset> --json` |
+| `scale_advisor_micro_swarm` | `>= 20` untriaged inbox + open backlog classification/rubric items | Suggests `$0` dry-run `cns micro-swarm run --primitive triage\|rubric_judge --items-file <file> --json` |
+| `scale_advisor_replica_pool` | `>= 2` local/LAN inference endpoints in `.cns-local/models.json` without a replica pool | Suggests `cns models pool status --json` (denied under `exclude_private` / public viewers; cloud metadata IPs blocked) |
+
+Surface advisories via `cns hints`, `cns next`, `cns doctor` (`DOC-25`, info-only), or the hidden-when-empty Overview banner (`#scaleAdvisorBanner`, backed by `GET /api/hints` and CSRF/writable-gated `POST /api/hints/dismiss`). Dismissals persist in `0o600` `.cns-local/hints_state.json`. Tune thresholds under `scale_advisor:` in `cns/cns_repo_config.yaml`.
+
+```sh
+# Inspect active scale advisories (zero output noise below thresholds)
+cns hints list --json
+
+# Permanently dismiss one advisory locally (0o600 .cns-local/hints_state.json)
+cns hints dismiss scale_advisor_topology
+```
+
+- **Opt-In Autopilot `micro_swarm` Step Routing (`framework/cns_autopilot_kernel.py`, `modules/autopilot/autopilot.py`):** `resolve_autopilot_step_class_route()` and `run_autopilot_micro_swarm_step()` default to opt-in `False` and `$0` dry-run (`execute=False`), enforce pre- and post-run kill-switch preemption (discarding output if tripped mid-run), require single-use `ActionPolicy` approval + atomic spend reservation for execution, clamp remote prompts via `PRIV-06`, unconditionally quarantine outputs under `S5` `<untrusted_micro_swarm>`, and hold zero direct write or claim authority (`can_mutate=False`, `can_claim=False`).
+- **Hub v1.3 Schema Mirror (`docs/schemas/hub-protocol-v1.schema.json`, `framework/cns_hub.py`, `framework/cns_join.py`):** Mirrors optional `topology_preset` and `micro_swarm_rubric` (`advisory_only: true`, zero Cred effect, `max_usd_per_burst` `0..5` default `0.25`, `<= 16` unique criteria `<= 120` chars). `cns join --hub` previews `cns topology plan --preset <preset>` and dry-run rubric commands while fencing untrusted rubric criteria inside `<untrusted_hub_rubric_criterion>` tags.
+
+### 5.7 Troubleshooting & Operational Limits
 
 - **`ProfileDeniedError` listing `allowed_profiles`:** Your active MCP server profile does not include that tool. Either switch the client to an explicitly listed profile (for example `readonly` or `full`) or run the equivalent CLI command — agents can never self-escalate profiles.
 - **Unpinned private-LAN replica rejected:** Move any `allow_private_lan_replicas`, `allowed_lan_cidrs`, or `allowed_lan_hosts` keys out of tracked YAML into your local gitignored `0o600` `.cns-local/models.json`.

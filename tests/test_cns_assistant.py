@@ -26,10 +26,10 @@ def _git(repo: Path, *args: str) -> None:
 
 def test_assistant_knowledge_contains_v130_surfaces() -> None:
     """CNS_ASSISTANT_KNOWLEDGE.md stays synchronized with CNS_VERSION and v2.3.3 capabilities."""
-    assert CNS_VERSION == "2.17.0"
+    assert CNS_VERSION == "2.18.0"
     knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     for needle in (
-        "**SwarmCNS Version:** `2.17.0`",
+        "**SwarmCNS Version:** `2.18.0`",
         "Fair Source (`FSL-1.1-Apache-2.0`)",
         "AGPL-3.0-only",
         "check_receipt_integrity()",
@@ -46,13 +46,13 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "epic.py intake",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "119 Lean 4 modules with `1,027` public theorems",
-        "1,231` total theorems",
-        "25 TLA+ / TLC concurrency models",
-        "55/55 verified configs",
+        "123 Lean 4 modules with `1,058` public theorems",
+        "1,262` total theorems",
+        "26 TLA+ / TLC concurrency models",
+        "57/57 verified configs",
         "124` Q&A",
         "58` step-by-step operational handbooks",
-        "3,727` keys",
+        "3,771` keys",
         "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md",
         "framework/cns_adaptive.py",
         "framework/cns_epic_split.py",
@@ -78,7 +78,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "CnsPodFailoverFencing.tla",
         "sim-lab --suite adaptive",
         "65536",
-        "EXTENSION_API_VERSION = \"1.3\"",
+        "EXTENSION_API_VERSION = \"1.4\"",
         "register_projection_sinks",
         "MountRelocationGateMatrix.lean",
         "PodLifecycleGateMatrix.lean",
@@ -297,7 +297,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "examples/integrations/devin-cns-integration.md",
         "examples/integrations/superplane-verified-by-cns.md",
         "examples/collision-lab/devin_cross_agent_demo.py",
-        "DOC-01`..`DOC-24",
+        "DOC-01`..`DOC-25",
         "cns_get_card_dirty_diff",
         "cns_promote_card",
         "cns_check_pr_proof",
@@ -393,15 +393,15 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "cns://finops",
         "sentry",
         "epic.py promote",
-        "DOC-01`..`DOC-24",
+        "DOC-01`..`DOC-25",
         "`50` readonly / `50` owner_readonly / `2` inbox_only / `7` primitives / `14` cloud_worker / `20` core / `92` cos / `95` full",
-        "119 Lean 4",
-        "1,027",
-        "1,231",
-        "25 TLA+",
-        "55/55",
+        "123 Lean 4",
+        "1,058",
+        "1,262",
+        "26 TLA+",
+        "57/57",
         "58 operational handbooks",
-        "3,727",
+        "3,771",
         "cns sim-scale",
         "Multi-Pod Fleet Heatmap",
         "Live Progress Map",
@@ -780,8 +780,8 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "UpstreamDriftGateMatrix.lean",
         "cns_upstream_status",
         "58 operational handbooks",
-        "`119` Lean 4",
-        "`3,727`",
+        "`123` Lean 4",
+        "`3,771`",
         "50/50/2/7/14/20/92/95",
     ):
         assert tok.lower() in res_upstream["reply"].lower(), f"Missing {tok!r}: {res_upstream['reply']}"
@@ -805,9 +805,9 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "0=PASS | 1=FAIL | 2=ERROR | 3=INCOMPLETE",
         "blocked_no_cleared_verifier",
         "RedactedEscalation",
-        "119",
-        "1,027",
-        "1,231",
+        "123",
+        "1,058",
+        "1,262",
         "58 operational handbooks",
         "CnsMultiMountLeaseFencing.tla",
         "STORAGE_SUBSTRATE_SPI_HANDBOOK.md",
@@ -979,14 +979,14 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
     res_pm = cns_control.handle_chat_message(
         repo, snap, "What changed in the Live Progress Map?", writable=False
     )
-    for tok in ("Subway Map", "Completion Grid", "Gantt Timeline", "live pulsing", "Open Epics", "click-to-focus zoom", "3,727"):
+    for tok in ("Subway Map", "Completion Grid", "Gantt Timeline", "live pulsing", "Open Epics", "click-to-focus zoom", "3,771"):
         assert tok in res_pm["reply"], f"Progress Map reply missing {tok!r}: {res_pm['reply']}"
 
     # Formal proof counts query
     res_formal = cns_control.handle_chat_message(
         repo, snap, "How many Lean 4 modules and TLA+ models does SwarmCNS have?", writable=False
     )
-    for tok in ("119", "1,027", "1,231", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "CrossCnsFederatedLinkMatrix", "TransferPostureDowngradeMatrix", "0 sorry", "25", "55/55", "CnsCrossRepoTransfer.tla", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "95", "50/50/2/7/14/20/92/95", "58", "124", "3,727"):
+    for tok in ("123", "1,058", "1,262", "ScaleAdvisorGateMatrix", "AutopilotMicroSwarmGateMatrix", "ShipCheckUnreadHoldGateMatrix", "PortfolioExtensionRouteGateMatrix", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "CrossCnsFederatedLinkMatrix", "TransferPostureDowngradeMatrix", "0 sorry", "26", "57/57", "CnsAutopilotMicroSwarmDispatch.tla", "CnsCrossRepoTransfer.tla", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "95", "50/50/2/7/14/20/92/95", "58", "124", "3,771"):
         assert tok in res_formal["reply"], f"Formal counts reply missing {tok!r}: {res_formal['reply']}"
 
     # Mission Lenses, Solution Frontier, View Plugins & Handbook #53
@@ -1011,7 +1011,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
             "allow_view_plugins",
             "LensPluginGateMatrix.lean",
             "50/50/2/7/14/20/92/95",
-            "3,727",
+            "3,771",
             "MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md",
         ):
             assert tok in res_ml["reply"], f"Mission Lens reply for {prompt!r} missing {tok!r}: {res_ml['reply']}"
@@ -1048,7 +1048,7 @@ def test_assistant_v214_adaptive_and_handbook_56(tmp_path: Path) -> None:
         ("How do cns cortex query, cns cortex invalidate, and STALE_CONTRACT work?", ("cns cortex query", "cns cortex invalidate", "STALE_CONTRACT", "SUSPECT_HOLD")),
         ("How do RL-12 bloat checks and cns ship-check work?", ("RL-12", "cns ship-check", "audit-bloat")),
         ("How do declarative effort, headroom floor, ceremony_level, and the Impossibility Dossier work?", ("65536", "ceremony_level", "Impossibility & Goal-Reframing Dossier", "Thompson")),
-        ("How do I run cns sim-lab --suite adaptive and where is Handbook #56?", ("sim-lab --suite adaptive", "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md", "119", "25")),
+        ("How do I run cns sim-lab --suite adaptive and where is Handbook #56?", ("sim-lab --suite adaptive", "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md", "123", "26")),
     ):
         res = cns_control.handle_chat_message(repo, snap, prompt, writable=False)
         assert res["provider"] == "local"

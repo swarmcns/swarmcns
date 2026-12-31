@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: a260898500bdcc443c3dc6c048bcc83ba17bad7938be975fa8a2f5c85d18a3c8 -->
+<!-- cns-i18n-source-sha256: ae0269faba0cc7abd0de34da9203d3f9075ae8448e34fe51d2bca451d00d7d0a -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -29,7 +29,7 @@
 
 ## 实时仪表盘与视觉导览
 
-启动本地、零 CDN 的仪表盘（`cns ui`，或运行 `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` 体验内置**演示项目**）——全新 **`v2.17.0` 可选微蜂群批量推理、声明式通信拓扑、稳定副本 KV 前缀缓存亲和性与原生 Herdr v2 集成**、**`v2.16.1` HTTP MCP 100×+ 性能提升**、**`v2.16.0` 跨 CNS 迁移与 100% 实时导出 Lean 4 一致性**、**`v2.14.0` 自适应编排与 Pod 恢复**、**任务透镜（Mission Lenses）**、**赫布记忆图**、**待审批操作**以及**实时进度图**（**地铁图**、**网格**与**甘特图**视图），并配合**仓库用途**、**扩缩容与 Pod** 以及 **A2A / 组合**控制项，完整覆盖 **14 种语言**（含阿拉伯语与希伯来语 RTL）：
+启动本地、零 CDN 的仪表盘（`cns ui`，或运行 `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` 体验内置**演示项目**）——全新 **`v2.18.0` 零成本规模与负载顾问、可选 Autopilot 微蜂群路由、Plugin SPI v1.4、Hub v1.3 架构镜像与响应式看板子循环**、**`v2.17.0` 可选微蜂群批量推理、声明式通信拓扑、稳定副本 KV 前缀缓存亲和性与原生 Herdr v2 集成**、**`v2.16.1` HTTP MCP 100×+ 性能提升**、**`v2.16.0` 跨 CNS 迁移与 100% 实时导出 Lean 4 一致性**、**`v2.14.0` 自适应编排与 Pod 恢复**、**任务透镜（Mission Lenses）**、**赫布记忆图**、**待审批操作**以及**实时进度图**（**地铁图**、**网格**与**甘特图**视图），并配合**仓库用途**、**扩缩容与 Pod** 以及 **A2A / 组合**控制项，完整覆盖 **14 种语言**（含阿拉伯语与希伯来语 RTL）：
 
 ![SwarmCNS 实时仪表盘概览](../../docs/images/dashboard-overview.png)
 
@@ -89,7 +89,7 @@ Claude Code、Codex、Antigravity 和 Cursor 内置的智能体集群都是临�
 - **零遗漏后续台账与多流后台链：** 不再让后续任务和待定决策淹没在聊天记录里。SwarmCNS 会自动在对话、仪表盘、MCP 和 Autopilot 中捕获并追踪持久化的后续事项（`cns followon`），并让单一编排器运行顺序化的多流后台任务链（`cns chain`），无需人工反复催促（[自主项目生命周期手册](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md) · [项目编排器手册](../../docs/handbooks/PROGRAM_ORCHESTRATOR_HANDBOOK.md)）。
 - **宪法级 Autopilot、可组合工作流、团队与辩证评审组（按需启用）：** 个人编码时使用零仪式感的轻量 Git 卡片，仅在需要时开启自主编排。平滑升级到受边界约束的多波次 Autopilot（自愈重试循环、花费上限、`$0` 自动维护与人类拥有的 AI 宪法），并可搭配纯 YAML 可复用工作流、含人类席位的专家团队以及多轮辩证评审组来打破高难度设计或调试僵局（[工作流、团队与评审组手册](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md) · [突破性发现手册](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md)）。
 - **可插拔存储后端与多隔离域安全：** 默认从零配置的纯 Git Markdown 起步，也可在团队需要严格数据边界时接入外部伴随仓库、本地 SQLite 数据库或自定义存储插件。公开路线图、创始人私有笔记和部门数据隔离域可在同一个工作区中共存——CLI、仪表盘、搜索和 MCP 全链路自动执行可见性隔离，确保受限数据绝不外泄（[存储基底指南](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)）。
-- **数学验证护栏与 `$0.00` 规模仿真：** 多数智能体工具依赖提示词来维持安全，SwarmCNS 则通过机械机制强制保障安全。关键锁、隐私边界、动作策略、轮转配额、Pod 故障切换与预算停机均由 **119 个 Lean 4 证明模块**（`0 sorry`）、**25 个 TLA+ 并发模型**以及内置的 **`$0.00` `cns sim-scale`** 套件（经 `100 → 1,000 → 10,000` 智能体与混沌模糊测试验证）提供支撑（[验证与证明](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
+- **数学验证护栏与 `$0.00` 规模仿真：** 多数智能体工具依赖提示词来维持安全，SwarmCNS 则通过机械机制强制保障安全。关键锁、隐私边界、动作策略、轮转配额、Pod 故障切换与预算停机均由 **123 个 Lean 4 证明模块**（`0 sorry`）、**26 个 TLA+ 并发模型**、**27 个 `$0` Sim-Lab 场景**以及内置的 **`$0.00` `cns sim-scale`** 套件（经 `100 → 1,000 → 10,000` 智能体与混沌模糊测试验证）提供支撑（[验证与证明](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
 - **实证级 FinOps、角色栈擂台赛与零噪声上游漂移雷达：** 用数据而不是直觉判断哪个模型真正物有所值。按每张已验证卡片的真实成本对比模型（含提示词缓存命中率与返工追踪），开展面对面的角色栈擂台赛（`cns bakeoff`），在 12 家 LLM 供应商之间按硬性美元上限路由任务，并按需开启低噪声监控以感知 CLI、协议或 SDK 的破坏性变更（`cns upstream`）（[控制台与 FinOps 手册](../../docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md) · [上游漂移雷达手册](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)）。
 - **不止于编码——公司运营、知识库、机器人车队与科研集群：** SwarmCNS 同样适用于非代码仓库。在隔离流中运行 CRM 管道、邮件与客服分诊、社交/社区监控、个人或公司知识库，以及默认演练模式的 OpenAPI 工具——或启用可选模块来运行 Lean 4 定理证明集群、AutoResearch 实验棘轮与结构化理论追踪（[外部机器人手册](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md) · [CRM 与商业运营手册](../../docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md) · [实验与 AutoResearch 手册](../../docs/handbooks/EXPERIMENTS_AND_AUTORESEARCH_HANDBOOK.md)）。
 - **14 语言离线仪表盘、终端控制台与原生 MCP/ACP：** 在高速、零 CDN 的本地仪表盘（支持 14 种语言，含阿拉伯语与希伯来语 RTL；提供看板、地铁图、知识图谱与实时节点冲突解决器）或终端控制台（`cns top`）中总览整个车队，并通过最小权限 MCP 与 ACP 连接任意 IDE 或智能体框架（[仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)）。
@@ -206,7 +206,7 @@ cns ui
 
 | 能力 | SwarmCNS 带来的价值 | 深入了解 |
 | :--- | :--- | :--- |
-| **形式化验证与压力测试** | **119 个 Lean 4 证明模块**（`0 sorry`，`0 axiom`）、**25 个 TLA+ 并发模型**、`<1s` 静态安全棘轮、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` 智能体 + 自适应混沌），以及在线 3 容器 Git 2.47.3 `reftable` Docker 端到端测试。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **形式化验证与压力测试** | **123 个 Lean 4 证明模块**（`1,058` 公开 / `1,262` 总定理，`0 sorry`，`0 axiom`）、**26 个 TLA+ 并发模型**（`57` 组配置）、**27 个 `$0` Sim-Lab 场景**、`<1s` 静态安全棘轮、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` 智能体 + 自适应混沌），以及在线 3 容器 Git 2.47.3 `reftable` Docker 端到端测试。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
 | **原生 MCP、ACP 与 A2A 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`8` 套最小权限配置下的 `95` 个工具**（`core=20` 保持不变）（精简 `20` 工具默认值、`7` 工具 `primitives` 精简配置、`14` 工具云工作节点配置），支持按访问者隔离的内存缓存（热读/搜索 `<50ms`）与有界批量建卡（`cns_new_cards_batch`）、1 命令 `cns mcp setup`、`16` 套 IDE/客户端预设、**`9` 个零依赖智能体框架适配器**、原生 `cns acp serve` 以及回环 **`cns a2a serve`** JSON-RPC 2.0 桥接器。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 与通用互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
 | **官方 IDE 插件与安全升级** | 在 **10 大 IDE 生态**中无冲突安装，内置原生 `/cns*` 斜杠命令、按需技能（`0` 常驻上下文膨胀）、`cns ship-check` 膨胀检测以及 `<5s` 非破坏性 `--upgrade`。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 插件手册](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **本地 GraphRAG 召回与高速搜索** | 本地 `0o600` 权限 SQLite FTS5 + 2 跳图召回（`cns recall`）与即时卡片检索（`cns find`），在公开与私有工作区之间执行严格的隐私分区。 | [知识工厂手册](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [召回手册](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
@@ -214,17 +214,15 @@ cns ui
 
 ---
 
-## `v2.17.0` 更新亮点
+## `v2.18.0` 更新亮点
 
-- **可选微蜂群批量推理与无条件隔离（`v2.17.0`）：** 新增纯 stdlib、默认零网络的小模型突发推理（`cns micro-swarm run|status`、MCP `cns_micro_swarm_status` 以及仅在 `full` 中受 `ActionPolicy` 保护的 `cns_micro_swarm_run` —— 共 **`95` 个 MCP 工具**，`50/50/2/7/14/20/92/95`，保持 `core=20`、`primitives=7`、`cloud_worker=14`、`inbox_only=2` 冻结），强制 `$0` dry-run 成本预估、`6` 个严格 JSON Schema 原语、原子预算预留、`PRIV-06` 远程提示词裁剪，以及即使在单人模式下也无条件启用的 `<untrusted_micro_swarm>` 隔离（[微蜂群、拓扑与缓存亲和性手册](../../docs/handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md) · [`CHANGELOG.md#2170--2026-12-30`](../../CHANGELOG.md#2170--2026-12-30)）。
-- **声明式通信拓扑与稳定副本 KV 前缀缓存亲和性（`v2.17.0`）：** 新增 `cns/topology.yaml`（`peer_to_peer_groups`、`hierarchical`、`debate`、`relay`），支持主机绑定看板身份、按角色发送/字符/模型层级预算与 `human_owner` 覆盖权（`cns topology check|plan|status`、`cns panel --topology`）；新增确定性 Jump Consistent Hash KV 前缀缓存亲和性路由（`cns models pool status|check`）、LLM 路由器防 DNS 重绑定 IP 固定、`vLLM`/`SGLang`/`llama.cpp` 协议特性及 FinOps 前缀缓存遥测，并由 **`119` 个 Lean 4 模块（`1,027` 公开 / `1,231` 总定理，`0 sorry`）** 与 **`25` 个 TLA+ 模型（`55/55` 组 TLC 配置）** 提供形式化验证（[docs/VERIFICATION.md](../../docs/VERIFICATION.md)）。
-- **原生 Herdr v2 集成、`58` 本手册、`124` 条 FAQ 与体验增强（`v2.17.0`）：** 将 `plugins/herdr-swarmcns/` 升级为原生 Herdr v2 `herdr-app` Mod（驾驶舱布局、`cns+repo://` 链接处理器、`hc` `OSC 7501`/`7577` 桥接）；新增第 `#58` 本手册（[Plugin SPI 与外部扩展](../../docs/handbooks/PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md)）、**`124` 条 FAQ** 与 **`3,727` 条 UI 词条 × `14` 种语言**；为 MCP `ProfileDeniedError` 补充 `allowed_profiles` 提示；修复单人 TTY 下对 `done` 卡片使用 `--agent owner --override-skeptic` 的问题，并改进 `install --upgrade` 与后续任务去重（[`CHANGELOG.md#2170--2026-12-30`](../../CHANGELOG.md#2170--2026-12-30)）。
-
-- **HTTP MCP 100×+ 性能提升、访问者隔离缓存与有界批量建卡（`v2.16.1`）：** 为常驻 HTTP MCP 服务器新增线程安全、按访问者隔离、基于 stat/mtime 的内存缓存（支持单飞去重与写入即时失效），在调用 `parse_card()` 前按查询词预过滤 `cns_search`（完整保留 fail-closed `ViewerContext`/`PRIV-06` 隔离），加速热召回与 Hebbian 确认路径，新增有界批量建卡工具 `cns_new_cards_batch`（单锁单渲染创建 `1..50` 张卡片，MCP 工具总数 `92` 个），并修复了看板 `MSG-*` `reply_to` 引用触发 `PRIV-05` 误报的问题（[`CHANGELOG.md#2161--2026-12-29`](../../CHANGELOG.md#2161--2026-12-29)）。
-- **跨 CNS 迁移与四拓扑联邦链接 SPI（`v2.16.0`）：** 新增规范 `cns+repo://` 与 `cns+enc://` URI 解析器、跨仓库 `status: moved` / `moved_from` / `inherited_from` 校验、非预言机 `opaque_unavailable` 解析、可选 `cns recall --federated`（CLI + MCP）、Hebbian 剪枝 `prune_hebbian_edges()`、隐私静默 `relocate_mount(..., suppress_source_markers=True)` 与弹性 MCP 扩展缓存（[`CHANGELOG.md#2160--2026-12-29`](../../CHANGELOG.md#2160--2026-12-29)）。
-- **100% 实时导出 Lean 4 一致性（`116` 模块 / `1,001` 公开定理）与第 `23` 个 TLA+ 模型（`v2.16.0`）：** 全部 `116/116` Lean 4 模块直接从 Python 实时导出且零裸 `assert`，通过 `python3 -O` + `table_matches_model` AST 棘轮校验（`#115 CrossCnsFederatedLinkMatrix`、`#116 TransferPostureDowngradeMatrix`），并新增 `CnsCrossRepoTransfer.tla`（`51/51` TLC 配置全部通过）（[docs/VERIFICATION.md](../../docs/VERIFICATION.md)）。
+- **零成本规模与负载顾问（`v2.18.0`）：** 离线只读阈值检测仅在并发智能体数、待办队列或本地推理端点超过阈值时，通过 `cns hints`、`cns next`、信息级 `DOC-25` 与默认隐藏的概览横幅给出可关闭的建议——单人仓库零噪音、零网络调用（[微蜂群、拓扑与缓存亲和性手册](../../docs/handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md) · [`CHANGELOG.md#2180--2026-12-30`](../../CHANGELOG.md#2180--2026-12-30)）。
+- **可选 Autopilot 微蜂群路由与 Hub v1.3 架构镜像（`v2.18.0`）：** 默认关闭、`$0` dry-run 优先、支持急停抢占、单次审批令牌、原子预算预留与无条件隔离（零变更权限）；`cns join --hub` 镜像可选拓扑预设与仅作参考的评分细则（零 Cred 影响）（[`CHANGELOG.md#2180--2026-12-30`](../../CHANGELOG.md#2180--2026-12-30)）。
+- **Plugin SPI `v1.4`、响应式看板子循环与未读 HOLD 屏障（`v2.18.0`）：** 全局安装固定 Python `>=3.10`，向仪表盘标签钩子传递只读上下文，强制锁定所有 POST CSRF，新增多仓库组合标签、域隔离令牌与脱敏诊断，升级看板监听至亚秒级 OS 文件事件（含实时心跳与 `shell=False` 钩子），并在存在未读 HOLD 指令时阻断推送前检查（退出码 `12`）——由 **`123` 个 Lean 4 模块（`1,058` 公开 / `1,262` 总定理，`0 sorry`）**、**`26` 个 TLA+ 模型（`57` 组配置）**、**`27` 个 `$0` Sim-Lab 场景**、**`3,771` 条 UI 词条 × `14` 种语言**与 **`58` 本手册**提供保障（[Plugin SPI 手册](../../docs/handbooks/PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md) · [docs/VERIFICATION.md](../../docs/VERIFICATION.md)）。
 
 ### 近期发布
+
+- **可选微蜂群、声明式拓扑、副本缓存亲和性与原生 Herdr v2（`v2.17.0`）：** 新增 dry-run 优先的小模型批量推理与无条件 `<untrusted_micro_swarm>` 隔离（`cns micro-swarm`）、声明式 YAML 通信拓扑（`cns topology`）、Jump Consistent Hash KV 前缀缓存亲和性（`cns models pool`）及防 DNS 重绑定固定、原生 Herdr v2 驾驶舱 Mod、第 `#57`/`#58` 本手册、`ProfileDeniedError` 提示与单人 TTY 覆盖修复（[`CHANGELOG.md#2170--2026-12-30`](../../CHANGELOG.md#2170--2026-12-30)）。
 
 - **自适应智能、自我优化编排、云端 Pod 自动恢复与加密副本同步（`v2.14.0`）：** 与模型无关的 `effort` 控制、`7` 工具 `primitives` 配置、`cns mcp setup`、`cns ship-check`、`cns epic split`、`cns pod recover`、`cns replica`、零回边 Cortex、`STALE_CONTRACT` 契约驱逐、`112` 个 Lean 4 模块（`994` 条公开定理）、`22` 个 TLA+ 模型（`49/49` 配置）、`$0.00` 自适应 Sim-Lab 与第 `#56` 篇手册（[自适应编排手册](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md) · [`CHANGELOG.md#2140--2026-12-28`](../../CHANGELOG.md#2140--2026-12-28)）。
 

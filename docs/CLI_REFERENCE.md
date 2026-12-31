@@ -355,7 +355,7 @@ cns micro-swarm run --primitive screen --items-file items.json --max-concurrency
 ## Health Checks, Validation, Rule Linting & Upgrades
 
 ```sh
-# Post-Upgrade Doctor (`DOC-01`..`DOC-24`, read-only by default; opt-in --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --fix-legacy-paths / --ack), non-destructive Shipped GC, and opt-in Self-Housekeeping
+# Post-Upgrade Doctor (`DOC-01`..`DOC-25`, read-only by default; opt-in --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --fix-legacy-paths / --ack), non-destructive Shipped GC, and opt-in Self-Housekeeping
 python3 cns/epic.py doctor
 python3 cns/epic.py doctor --fix
 python3 cns/epic.py doctor --fix-gitignore --clean-junk --fix-stale-locks
@@ -363,6 +363,13 @@ python3 cns/epic.py doctor --fix-legacy-paths
 python3 cns/epic.py doctor --ack
 python3 cns/epic.py gc --shipped --dry-run
 python3 cns/epic.py housekeep --dry-run
+
+# Progressive Scale & Workload Advisor hints (silent below thresholds) & Unread-HOLD ship-check barrier (exit 12)
+python3 cns/epic.py hints list --json
+python3 cns/epic.py ship-check --strict --audit-bloat
+
+# Reactive kqueue/inotify board watch with optional shell=False hook (untrusted events refused by default)
+python3 cns/epic.py board watch --wake-on-message --on-message /path/to/handler
 
 # Safe Legacy EOS -> SwarmCNS Layout Migration (dry-run by default; requires positive EPIC.md, protects archive/evidence/snapshots/custody, runs legacy schema preflight + post-migration equivalence verification)
 python3 cns/epic.py migrate --dry-run

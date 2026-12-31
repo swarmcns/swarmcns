@@ -153,7 +153,7 @@ def _init_test_repo(repo: Path) -> Path:
 
 
 def test_cns_whats_new_metadata_matches_version() -> None:
-    assert cns_version.CNS_VERSION == "2.17.0"
+    assert cns_version.CNS_VERSION == "2.18.0"
     wn = cns_version.CNS_WHATS_NEW
     assert isinstance(wn, dict)
     assert wn["version"] == cns_version.CNS_VERSION

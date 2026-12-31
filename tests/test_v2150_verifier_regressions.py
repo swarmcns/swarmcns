@@ -339,7 +339,7 @@ def test_p2_01_chat_assistant_advertises_extension_api_v13() -> None:
         "What is EXTENSION_API_VERSION and register_inbound_webhook_handlers?",
         writable=False,
     )
-    assert 'EXTENSION_API_VERSION = "1.3"' in ans["reply"]
+    assert 'EXTENSION_API_VERSION = "1.4"' in ans["reply"]
     assert "register_inbound_webhook_handlers" in ans["reply"]
 
 
