@@ -478,8 +478,8 @@ def test_tla_model_29_and_sim_lab_31() -> None:
         assert "[PASS] formal/tla/CnsScaleAutoAdaptHysteresis_Buggy.cfg" in proc.stdout
 
     res = cns_sim.run_sim_lab(suite="all")
-    assert res["total_count"] == 31
-    assert res["passed_count"] == 31, res
+    assert res["total_count"] == 32
+    assert res["passed_count"] == 32, res
     assert res["all_passed"] is True, res
     ids = {sc["id"] for sc in res["scenarios"]}
     assert "scale_auto_adapt_hysteresis_and_overlay" in ids

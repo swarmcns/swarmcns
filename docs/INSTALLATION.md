@@ -435,5 +435,3 @@ helm template swarmcns deploy/charts/swarmcns --namespace swarmcns | \
 See the **[Portable Single-Namespace Kubernetes Deployment Handbook](handbooks/KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md)** for external TLS Postgres, `ExternalSecret` templates, read-only in-memory secret staging (`deploy/docker/cns-mcp/`), GHCR multi-arch builds, and full security specifications.
 
 [↑ Back to Top](#table-of-contents)
-
-[↑ Back to Top](#table-of-contents)

@@ -291,6 +291,8 @@ def test_run_tlc_discover_and_list() -> None:
         "CnsSharedRuntimeLock_Fixed.cfg": "pass",
         "CnsScaleAutoAdaptHysteresis_Buggy.cfg": "fail",
         "CnsScaleAutoAdaptHysteresis_Fixed.cfg": "pass",
+        "CnsK8sSecretBootstrapLock_Buggy.cfg": "fail",
+        "CnsK8sSecretBootstrapLock_Fixed.cfg": "pass",
     }
 
     assert "CnsMultiMountLeaseFencing" in run_tlc.KNOWN_TLA_MODULES
@@ -306,7 +308,7 @@ def test_run_tlc_discover_and_list() -> None:
     assert "CnsMicroSwarmBackpressure" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsTopologyBudgetEnforcement" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsAutopilotMicroSwarmDispatch" in run_tlc.KNOWN_TLA_MODULES
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 29
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 30
 
     proc = subprocess.run(
         [sys.executable, str(RUN_TLC), "--list", "--json"],
@@ -318,7 +320,7 @@ def test_run_tlc_discover_and_list() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 63
+    assert len(payload["configs"]) == 65
 
 
 def test_tla_indinv_symmetry_and_liveness_declarations() -> None:

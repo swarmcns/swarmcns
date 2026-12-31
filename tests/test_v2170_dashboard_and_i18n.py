@@ -803,8 +803,8 @@ def test_v2170_remediation_priv_and_docs_regressions(tmp_path: Path) -> None:
         "InvExactSlotAccounting",
         "InvExactReserveAccounting",
         "PropEventuallyDrained",
-        "128/128",
-        "127/128",
+        "129/129",
+        "128/129",
     ):
         assert tok in ver_md, f"docs/VERIFICATION.md missing {tok!r}"
 

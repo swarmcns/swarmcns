@@ -184,7 +184,7 @@ def test_handbook_51_licensing_and_assistant_knowledge_parity() -> None:
     assert not re.search(r"\bWave\s+[0-9]+\b", hb_txt, flags=re.IGNORECASE)
 
     index_txt = hb_index.read_text(encoding="utf-8")
-    assert "All 59 Handbooks by Domain" in index_txt
+    assert "All 60 Handbooks by Domain" in index_txt
     assert "SWARMCNS_HUB_AND_DUELS_HANDBOOK.md" in index_txt
 
     lic_txt = lic_path.read_text(encoding="utf-8")
