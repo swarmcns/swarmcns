@@ -79,6 +79,7 @@ READ_TOOLS = {
     "cns_upstream_status",
     "cns_cloud_brief",
     "cns_frontier_status",
+    "cns_attention_summary",
     "cns_topology_status",
     "cns_micro_swarm_status",
 }
@@ -318,6 +319,12 @@ def _run_mcp_subprocess(
     agent: str = "cos-agent",
 ) -> tuple[subprocess.CompletedProcess[bytes], list[dict[str, Any]]]:
     env = dict(os.environ)
+    iso_home = repo.parent / ".isolated_home"
+    iso_home.mkdir(parents=True, exist_ok=True)
+    env["HOME"] = str(iso_home)
+    env["CNS_GLOBAL_HOME"] = str(iso_home / ".cns")
+    env["EOS_GLOBAL_HOME"] = str(iso_home / ".eos")
+    env["PYTHONNOUSERSITE"] = "1"
     yaml_site = str(Path(yaml.__file__).resolve().parent.parent)
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{yaml_site}{os.pathsep}{existing_pp}" if existing_pp else yaml_site

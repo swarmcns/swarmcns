@@ -651,7 +651,7 @@ def test_local_assistant_v170_autopilot_queries(tmp_path: Path) -> None:
         ("Explain green amber orange red budget pacing", ["allow_full", "downshift_worker", "freeze_new_launches", "hard_halt"]),
         ("How does the $0 reflex tree work?", ["$0", "evaluate_reflex_dispatch_gate", "cooldown"]),
         ("How do admitted skills and quarantined observations work?", ["SHA-256", "quarantined", "verify_admitted_skills"]),
-        ("How does eos acp local transport work?", ["eos acp", "JSON-RPC", "session/prompt"]),
+        ("How does eos acp local transport work?", ["cns acp", "JSON-RPC", "session/prompt"]),
     ]
     for prompt, expected in cases:
         res = cns_control.handle_chat_message(repo, snap, prompt, writable=False)

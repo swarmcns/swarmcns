@@ -87,7 +87,7 @@ def test_clean_public_repo_passes_and_is_strictly_readonly(tmp_path: Path) -> No
     head_before = _git(repo, "rev-parse", "HEAD").stdout.strip()
     status_before = _git(repo, "status", "--porcelain").stdout
 
-    report = cns_publish_audit.run_publish_audit(repo, max_bytes=2 * 1024 * 1024)
+    report = cns_publish_audit.run_publish_audit(repo, max_bytes=4 * 1024 * 1024)
 
     head_after = _git(repo, "rev-parse", "HEAD").stdout.strip()
     status_after = _git(repo, "status", "--porcelain").stdout

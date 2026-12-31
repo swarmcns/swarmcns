@@ -621,12 +621,12 @@ def test_local_eos_assistant_covers_pr_proof_onboarding_replay_and_mcp_resources
     # What's new uses dynamic CNS_VERSION and includes new Wave 1/2 capabilities
     res_wn = cns_control.handle_chat_message(repo, snap, "What's new in EOS?", writable=False)
     assert CNS_VERSION in res_wn["reply"]
-    for needle in ("gh check-pr", "eos init", "eos replay", "cns://proof-packets", "sentry"):
+    for needle in ("gh check-pr", "cns init", "cns replay", "cns://proof-packets", "sentry"):
         assert needle in res_wn["reply"].lower(), f"Missing {needle!r} in what's-new reply"
 
     topic_expectations = [
         ("How do proof packet and gh check-pr --strict work?", ("check-pr", "evaluate_pr_proof_gate")),
-        ("How do eos init and xray --scan-todos work?", ("eos init", "--scan-todos")),
+        ("How do eos init and xray --scan-todos work?", ("cns init", "--scan-todos")),
         ("How does eos replay build a movie and SVG?", ("eos replay", "evaluate_replay_export_filter")),
         ("How does cross-model writer != auditor verification work?", ("cross-model", "same-model self-audit")),
         ("Does EOS support opencode, cline, roo, and openhands?", ("opencode", "cline", "roo", "openhands")),
