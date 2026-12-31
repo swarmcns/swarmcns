@@ -1,0 +1,25 @@
+EOS Verification Receipt (v2.19.1)
+Card: S1-02
+Epic: EPIC_078_P29
+Agent: local
+Git HEAD: 6ab3dafadccd5ed99a5825fc456e46d6dae231b1
+Owned Files SHA-256: sha256:1e234aac02ad245a3de638708642eaaa1943741ef3d31464ade04b34ec0c7c19
+Writer Tool: antigravity
+Command: /usr/bin/python3 -m pytest -q tests/test_v2191_micro_swarm_hist_and_freshness.py
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-31T16:37:35Z
+Finished (UTC): 2026-12-31T16:37:44Z
+Duration (s): 8.718
+Receipt Schema: v2
+Claim Epoch: 1
+Command Argv JSON: ["/usr/bin/python3", "-m", "pytest", "-q", "tests/test_v2191_micro_swarm_hist_and_freshness.py"]
+Parsed Test Summary: 10 passed
+Holdout Gate: NONE
+
+--- STDOUT ---
+..........                                                               [100%]
+10 passed in 8.40s
+
+--- STDERR ---
+
