@@ -690,3 +690,15 @@ def test_lean_exporter_docstring_honest_counts_and_undefined_global_ratchet(tmp_
     assert len(neg_errs) == 1
     assert "topo_stamp" in neg_errs[0]
     assert "TypeOnlyHint" not in neg_errs[0]
+
+    # Negative check for Cns*.tla docs-vs-disk parity ratchet
+    fake_tla = tmp_path / "tla_doc_repo"
+    (fake_tla / "formal" / "tla").mkdir(parents=True)
+    (fake_tla / "formal" / "tla" / "CnsValidModel.tla").write_text("---- MODULE CnsValidModel ----\n====\n", encoding="utf-8")
+    (fake_tla / "docs").mkdir(parents=True)
+    (fake_tla / "docs" / "GUIDE.md").write_text("See CnsValidModel.tla and CnsGhostModel.tla.\n", encoding="utf-8")
+    tla_errs: list[str] = []
+    check_cns_invariants.check_v1100_release_doc_and_formal_guards(tla_errs, repo_root=fake_tla)
+    assert any("CnsGhostModel.tla" in e for e in tla_errs), f"Expected CnsGhostModel.tla error, got: {tla_errs}"
+    assert not any("CnsValidModel.tla" in e for e in tla_errs)
+

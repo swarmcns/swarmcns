@@ -5875,7 +5875,7 @@ def percolate_epistemic_falsification(
                 failed_scope = str(failed_spec.get("scope_id") or t_scope)
                 safe_retarget_sib: str | None = None
                 for cand_sib in viable_siblings:
-                    cand_sc = str((nodes_spec.get(cand_sib) or {}).get("scope_id") or or_scope if False else (nodes_spec.get(cand_sib) or {}).get("scope_id") or t_scope)
+                    cand_sc = str((nodes_spec.get(cand_sib) or {}).get("scope_id") or t_scope)
                     if cand_sc == failed_scope or _PERCOLATION_SCOPE_LATTICE.leq(cand_sc, failed_scope):
                         safe_retarget_sib = cand_sib
                         break

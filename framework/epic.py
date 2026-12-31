@@ -4159,8 +4159,9 @@ def _resolve_cross_epic_dep(
                     viewer is not None and hasattr(viewer, "can_see") and bool(viewer.can_see(_m_scope))
                 ):
                     _raw_txt = _rec.payload.decode("utf-8", errors="replace")
-                    _meta_d, _body_d, _err_d = parse_front_matter(_raw_txt)
-                    if not _err_d and isinstance(_meta_d, dict):
+                    _fm_txt_d, _body_d, _fm_lines_d = split_front_matter(_raw_txt)
+                    _meta_d = cns_config.yaml_safe_load(_fm_txt_d) if _fm_txt_d is not None else None
+                    if isinstance(_meta_d, dict):
                         _st_d = str(_meta_d.get("status") or "").strip()
                         if _st_d == "moved":
                             return resolve_moved_to(

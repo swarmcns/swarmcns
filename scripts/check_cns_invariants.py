@@ -6267,6 +6267,36 @@ def check_v1100_release_doc_and_formal_guards(
                     f"docs/ARCHITECTURE.md, docs/PLATFORM_ARCHITECTURE_MAP.md, or framework/CNS_ASSISTANT_KNOWLEDGE.md."
                 )
 
+    # 2b. Every Cns*.tla filename referenced in top-level or docs/ Markdown must exist under formal/tla/
+    tla_dir = repo_root / "formal" / "tla"
+    if tla_dir.is_dir():
+        disk_tla_names = {p.name for p in tla_dir.glob("Cns*.tla")}
+        tla_ref_re = re.compile(r"\b(Cns[A-Za-z0-9_]+\.tla)\b")
+        tla_doc_targets = [
+            repo_root / "README.md",
+            repo_root / "QUICKSTART.md",
+            repo_root / "SECURITY.md",
+            repo_root / "llms.txt",
+            repo_root / "CHANGELOG.md",
+            repo_root / "framework" / "CNS_ASSISTANT_KNOWLEDGE.md",
+        ]
+        docs_dir = repo_root / "docs"
+        if docs_dir.is_dir():
+            tla_doc_targets.extend(sorted(docs_dir.rglob("*.md")))
+        for doc_p in tla_doc_targets:
+            if not doc_p.is_file():
+                continue
+            doc_txt = doc_p.read_text(encoding="utf-8", errors="replace")
+            seen_missing: set[str] = set()
+            for m_tla in tla_ref_re.finditer(doc_txt):
+                tla_name = m_tla.group(1)
+                if tla_name not in disk_tla_names and tla_name not in seen_missing:
+                    seen_missing.add(tla_name)
+                    errors.append(
+                        f"Release doc parity violation: {doc_p.relative_to(repo_root).as_posix()} cites "
+                        f"non-existent TLA+ model {tla_name!r} (not found in formal/tla/)."
+                    )
+
     # 3. Every handbook/runbook under docs/handbooks/ must be linked in docs/handbooks/README.md and count-synced
     hb_dir = repo_root / "docs" / "handbooks"
     if hb_dir.is_dir():
@@ -7557,11 +7587,20 @@ def check_v217_undefined_globals_ratchet(
     *,
     repo_root: pathlib.Path = REPO_ROOT,
     ast_cache: dict[pathlib.Path, ast.Module] | None = None,
-    target_rel_paths: tuple[str, ...] = _V217_UNDEFINED_GLOBAL_TARGETS,
+    target_rel_paths: tuple[str, ...] | None = None,
 ) -> None:
-    """Catch stray undefined local/global name references statically via stdlib ``symtable`` + ``ast``."""
+    """Catch stray undefined local/global name references statically via stdlib ``symtable`` + ``ast`` across all ``framework/*.py`` modules."""
     import builtins
     import symtable
+
+    if target_rel_paths is None:
+        fw_root = repo_root / "framework"
+        if fw_root.is_dir():
+            target_rel_paths = tuple(
+                sorted(p.relative_to(repo_root).as_posix() for p in fw_root.glob("*.py"))
+            )
+        else:
+            target_rel_paths = _V217_UNDEFINED_GLOBAL_TARGETS
 
     builtin_names = set(dir(builtins)) | {
         "__name__",

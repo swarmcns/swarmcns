@@ -62,6 +62,11 @@ except ImportError:  # pragma: no cover - package-relative fallback
 # Finite Gate Domains & Single-Owner Authority Constants
 # ---------------------------------------------------------------------------
 
+
+class ControlLoopValidationError(ValueError):
+    """Raised when control-loop epic frontmatter or routing metadata fails fail-closed validation."""
+
+
 TOPOLOGIES: tuple[str, ...] = (
     "solo",
     "cos",

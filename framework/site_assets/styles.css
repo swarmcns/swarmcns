@@ -601,6 +601,7 @@ button, input, select {
   .tabs-bar > .tabs {
     flex: 1 0 100%;
     width: 100%;
+    padding-inline-end: 24px;
   }
   .tabs-bar .modules-dropdown {
     right: auto;
@@ -846,8 +847,8 @@ body.eos-popout .popout-active-banner {
   max-width: 1680px;
   margin: 0 auto;
   padding: 20px 24px;
-  padding-bottom: 84px;
-  scroll-padding-bottom: 96px;
+  padding-bottom: 108px;
+  scroll-padding-bottom: 120px;
 }
 
 .tab-panel {
@@ -4548,8 +4549,8 @@ dialog.inspector-dialog::backdrop {
   }
   .main {
     padding: 14px 12px;
-    padding-bottom: 84px;
-    scroll-padding-bottom: 96px;
+    padding-bottom: 100px;
+    scroll-padding-bottom: 112px;
   }
   .search-box {
     flex: 1 1 100%;
@@ -5525,7 +5526,8 @@ body:has(#refreshDropdown:not([hidden])) .chat-fab {
 
 @media (max-width: 720px) {
   .chat-fab-wrap {
-    right: 14px;
+    inset-inline-end: 14px;
+    inset-inline-start: auto;
     bottom: calc(14px + env(safe-area-inset-bottom, 0px));
   }
   .chat-fab {
@@ -5536,8 +5538,8 @@ body:has(#refreshDropdown:not([hidden])) .chat-fab {
   }
   .toast-stack {
     bottom: 76px;
-    left: 12px;
-    right: 72px;
+    inset-inline-start: 12px;
+    inset-inline-end: 72px;
   }
 }
 
