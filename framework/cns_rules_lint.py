@@ -30,6 +30,14 @@ except ImportError:  # pragma: no cover - package-relative fallback
     except ImportError:  # pragma: no cover
         _eos_config = None  # type: ignore[assignment]
 
+try:
+    import cns_hooks as _cns_hooks  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - package-relative fallback
+    try:
+        from . import cns_hooks as _cns_hooks  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover
+        _cns_hooks = None  # type: ignore[assignment]
+
 MAX_RULE_FILE_BYTES = 512 * 1024
 ALWAYS_ON_BUDGET_WARN_CHARS = 12_000
 RL12_BOOSTER_COUNT_THRESHOLD = 5
@@ -73,7 +81,7 @@ _PROHIBITIVE_RE = re.compile(
 )
 
 _ON_DEMAND_FRONTMATTER_RE = re.compile(
-    r"^\s*(?:alwaysApply\s*:\s*false|trigger\s*:\s*(?:model_decision|manual|glob))\b",
+    r"^\s*(?:alwaysApply\s*:\s*false|trigger\s*:\s*(?:model_decision|manual|glob|on_demand))\b",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -313,6 +321,16 @@ def _discover_repo_rule_files(repo_root: Path) -> list[Path]:
                 if p.suffix.lower() in (".md", ".mdc", ".txt"):
                     _add(p)
 
+    # Modular upgrade-safe repo-local rules (.cns/rules/**/*.md) with strict repo-root containment.
+    if _cns_hooks is not None and hasattr(_cns_hooks, "list_safe_rule_paths"):
+        for p in _cns_hooks.list_safe_rule_paths(repo_root):
+            _add(p)
+    else:
+        cns_rules_dir = repo_root / ".cns" / "rules"
+        if cns_rules_dir.is_dir() and not (repo_root / ".cns").is_symlink() and not cns_rules_dir.is_symlink():
+            for p in sorted(cns_rules_dir.rglob("*.md")):
+                _add(p)
+
     docs_dir = repo_root / "docs"
     if docs_dir.is_dir() and not docs_dir.is_symlink():
         for p in sorted(docs_dir.glob("000*.md")):
@@ -524,6 +542,7 @@ def _lint_rule_text_into(
             or file_name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".clinerules", "opencode.md")
             or display_path.endswith(".mdc")
             or display_path.startswith(".roo/rules/")
+            or display_path.startswith(".cns/rules/")
         )
     )
     if is_always_on and char_count > ALWAYS_ON_BUDGET_WARN_CHARS:
@@ -1082,6 +1101,68 @@ def lint_repo_rules(
 
     naming_stats = _lint_epic_and_spec_naming(root, findings)
 
+    # Audit modular .cns/rules/*.md metadata, symlink containment, and PRIV-06 posture.
+    repo_local_rules_meta: dict[str, Any] = {
+        "count": 0,
+        "rejected": 0,
+        "read_only": False,
+    }
+    if _cns_hooks is not None and hasattr(_cns_hooks, "discover_repo_local_rules"):
+        disc = _cns_hooks.discover_repo_local_rules(root, viewer_visibility="local_private")
+        repo_local_rules_meta = {
+            "count": len(disc.get("rules") or []),
+            "rejected": len(disc.get("rejected") or []),
+            "read_only": bool(disc.get("read_only", False)),
+            "trust_reason": disc.get("trust_reason"),
+            "posture": disc.get("posture"),
+        }
+        for rej in disc.get("rejected") or []:
+            findings.append(
+                RuleLintFinding(
+                    code="RL-09",
+                    severity="error" if "escape" in rej["reason"] else "warning",
+                    layer="L1_host_safety",
+                    file=rej["rel_path"],
+                    line=1,
+                    excerpt=rej["reason"],
+                    summary=f"Modular rule under .cns/rules/ was rejected ({rej['reason']}).",
+                    recommendation=(
+                        "Keep `.cns/rules/*.md` files as regular non-symlink Markdown files "
+                        "strictly inside the repository root."
+                    ),
+                )
+            )
+        for rm in disc.get("rules") or []:
+            if rm.get("front_matter_error"):
+                findings.append(
+                    RuleLintFinding(
+                        code="RL-09",
+                        severity="warning",
+                        layer="L3_repo_contract",
+                        file=rm["rel_path"],
+                        line=1,
+                        excerpt=str(rm["front_matter_error"]),
+                        summary="Invalid YAML front-matter in modular `.cns/rules/` file.",
+                        recommendation="Fix the leading `---` YAML block (`scope`, `applies_to`, `visibility`, `trigger`).",
+                    )
+                )
+            if not rm.get("priv06_ok", True):
+                findings.append(
+                    RuleLintFinding(
+                        code="RL-09",
+                        severity="warning",
+                        layer="L1_host_safety",
+                        file=rm["rel_path"],
+                        line=1,
+                        excerpt=str(rm.get("priv06_reason") or "priv06_violation"),
+                        summary=f"Modular rule violates PRIV-06 posture check ({rm.get('priv06_reason')}).",
+                        recommendation=(
+                            "Move private rules to gitignored `.cns-local/` storage or mark "
+                            "`visibility: public` with zero private paths."
+                        ),
+                    )
+                )
+
     errors = [f for f in findings if f.severity == "error"]
     warnings = [f for f in findings if f.severity == "warning"]
     infos = [f for f in findings if f.severity == "info"]
@@ -1093,6 +1174,7 @@ def lint_repo_rules(
         "scanned_files": scanned_files,
         "skipped_global_paths": skipped_global_paths,
         "epics_scanned": naming_stats["epics_scanned"],
+        "repo_local_rules": repo_local_rules_meta,
         "counts": {
             "errors": len(errors),
             "warnings": len(warnings),
