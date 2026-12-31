@@ -283,6 +283,8 @@ def test_run_tlc_discover_and_list() -> None:
         "CnsMicroSwarmBackpressure_Fixed.cfg": "pass",
         "CnsTopologyBudgetEnforcement_Buggy.cfg": "fail",
         "CnsTopologyBudgetEnforcement_Fixed.cfg": "pass",
+        "CnsAutopilotMicroSwarmDispatch_Buggy.cfg": "fail",
+        "CnsAutopilotMicroSwarmDispatch_Fixed.cfg": "pass",
     }
 
     assert "CnsMultiMountLeaseFencing" in run_tlc.KNOWN_TLA_MODULES
@@ -295,7 +297,10 @@ def test_run_tlc_discover_and_list() -> None:
     assert "CnsEpicSplitAndSurge" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsPodFailoverFencing" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsCrossRepoTransfer" in run_tlc.KNOWN_TLA_MODULES
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 23
+    assert "CnsMicroSwarmBackpressure" in run_tlc.KNOWN_TLA_MODULES
+    assert "CnsTopologyBudgetEnforcement" in run_tlc.KNOWN_TLA_MODULES
+    assert "CnsAutopilotMicroSwarmDispatch" in run_tlc.KNOWN_TLA_MODULES
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 26
 
     proc = subprocess.run(
         [sys.executable, str(RUN_TLC), "--list", "--json"],
@@ -307,7 +312,7 @@ def test_run_tlc_discover_and_list() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 55
+    assert len(payload["configs"]) == 57
 
 
 def test_tla_indinv_symmetry_and_liveness_declarations() -> None:

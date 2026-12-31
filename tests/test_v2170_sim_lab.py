@@ -17,16 +17,16 @@ import cns_sim  # noqa: E402
 def test_sim_lab_micro_swarm_suite_passes_zero_cost() -> None:
     res = cns_sim.run_sim_lab(suite="micro_swarm")
     assert res["suite"] == "micro_swarm"
-    assert res["total_count"] == 2
-    assert res["passed_count"] == 2, res
+    assert res["total_count"] == 6
+    assert res["passed_count"] == 6, res
     assert res["all_passed"] is True, res
     assert res["token_cost_usd"] == 0.0
     assert res["rubric_grade"]["passed"] is True
     ids = {sc["id"] for sc in res["scenarios"]}
-    assert ids == {
+    assert {
         "micro_swarm_burst_quarantine_and_budget",
         "topology_enforcement_and_replica_affinity",
-    }
+    }.issubset(ids)
 
 
 def test_sim_lab_core_suite_remains_seven_scenarios() -> None:

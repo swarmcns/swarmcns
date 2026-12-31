@@ -117,7 +117,7 @@ def test_lean_project_files_and_toolchain_exist() -> None:
         "RateCapBackpressureGateMatrix",
     )
     matrix_paths = [LEAN_DIR / "CnsFormal" / f"{name}.lean" for name in matrix_names]
-    assert len(list((LEAN_DIR / "CnsFormal").glob("*.lean"))) == 119
+    assert len(list((LEAN_DIR / "CnsFormal").glob("*.lean"))) == 123
 
     for path in (toolchain, lakefile, root_mod, *matrix_paths):
         assert path.is_file(), f"Missing Lean file: {path}"
@@ -870,8 +870,8 @@ def test_cloud_worker_token_and_dispatch_gate_matrices_parity() -> None:
 def test_visibility_exception_gate_matrix_theorems_and_live_python_parity() -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 119
-    assert len(exporter.generate_lean_files()) == 119
+    assert len(all_mods) == 123
+    assert len(exporter.generate_lean_files()) == 123
     assert re.search(r"^import\s+CnsFormal\.HebbianSignalGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.VisibilityExceptionGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.SpiPluginMonotonicGateMatrix\s*$", root_lean, flags=re.MULTILINE)

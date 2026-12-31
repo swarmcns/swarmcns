@@ -117,3 +117,7 @@ import CnsFormal.TransferPostureDowngradeMatrix
 import CnsFormal.MicroSwarmDispatchGateMatrix
 import CnsFormal.TopologyAccessGateMatrix
 import CnsFormal.ReplicaAffinityRouteGateMatrix
+import CnsFormal.ScaleAdvisorGateMatrix
+import CnsFormal.AutopilotMicroSwarmGateMatrix
+import CnsFormal.ShipCheckUnreadHoldGateMatrix
+import CnsFormal.PortfolioExtensionRouteGateMatrix

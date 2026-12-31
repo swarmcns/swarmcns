@@ -798,6 +798,16 @@ def _inspect_local_endpoints(
             provider = str(rec.get("provider") or "").strip().lower()
             base_url = str(rec.get("base_url") or rec.get("endpoint") or rec.get("url") or "").strip()
             host, port = _parse_url_host_port(base_url)
+            if host:
+                clean_host = host.strip().lower().rstrip(".")
+                if clean_host in ("metadata.google.internal", "metadata.goog"):
+                    continue
+                try:
+                    ip_obj = ipaddress.ip_address(clean_host.split("%", 1)[0])
+                except ValueError:
+                    ip_obj = None
+                if ip_obj is not None and _is_blocked_metadata_ip(ip_obj):
+                    continue
             is_local = (provider in LOCAL_INFERENCE_PROVIDERS) or _is_local_or_lan_host(host)
             if not is_local:
                 continue

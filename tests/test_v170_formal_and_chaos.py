@@ -98,8 +98,8 @@ def _write_tree(base: Path, files: dict[str, str]) -> Path:
 def test_lean_41_modules_and_5_new_matrices_live_parity() -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 119
-    assert len(exporter.generate_lean_files()) == 119
+    assert len(all_mods) == 123
+    assert len(exporter.generate_lean_files()) == 123
 
     for lean_file in sorted(LEAN_DIR.rglob("*.lean")):
         txt = lean_file.read_text(encoding="utf-8")
@@ -392,7 +392,7 @@ def test_tla_kill_switch_spec_invariants_and_12_configs() -> None:
     assert by_name["CnsMicroSwarmBackpressure_Buggy.cfg"] == "fail"
     assert by_name["CnsTopologyBudgetEnforcement_Fixed.cfg"] == "pass"
     assert by_name["CnsTopologyBudgetEnforcement_Buggy.cfg"] == "fail"
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 23
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 26
 
     proc = subprocess.run(
         [sys.executable, str(SCRIPTS / "run_tlc.py"), "--list", "--json"],

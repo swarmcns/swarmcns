@@ -92,9 +92,11 @@ try:
     import cns_diff
     import cns_email_cos
     import cns_epic_split
+    import cns_extensions
     import cns_finops
     import cns_frontier
     import cns_human_wait
+    import cns_init
     import cns_intake
     import cns_llm_router
     import cns_mandates
@@ -110,6 +112,7 @@ try:
     import cns_rewind
     import cns_rollback
     import cns_scale
+    import cns_scale_advisor
     import cns_security
     import cns_sentinel
     import cns_skills
@@ -133,9 +136,11 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_diff,
         cns_email_cos,
         cns_epic_split,
+        cns_extensions,
         cns_finops,
         cns_frontier,
         cns_human_wait,
+        cns_init,
         cns_intake,
         cns_llm_router,
         cns_mandates,
@@ -151,6 +156,7 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_rewind,
         cns_rollback,
         cns_scale,
+        cns_scale_advisor,
         cns_security,
         cns_sentinel,
         cns_skills,
@@ -278,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
         "--suite",
         default=None,
         choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm"),
-        help="Optional Sim-Lab suite (core=7, extended=13, all=23, multi_silo=1, cloud=2, adaptive=6, micro_swarm=2).",
+        help="Optional Sim-Lab suite (core=7, extended=13, all=27, multi_silo=1, cloud=2, adaptive=6, micro_swarm=6).",
     )
     parser.add_argument(
         "--keep-temp",
@@ -357,7 +363,7 @@ cns sim-lab --json
 6. **`autopilot_safety_cycle`** — Capability/protected-path clamping, `green->amber->orange->red` budget pacing, `$0` reflex triage + hop-limit storm halt, Layer-1 skill rejection + SHA-256 admission, and real-process `<= 5s` kill-switch termination.
 7. **`multi_silo_substrate_isolation`** — 4-silo isolation inside one repo (`public` + `local_private` on `git_plain`, `mount:finance` on `companion_git`, `mount:legal` on `sqlite_local` with 0 `git` subprocesses, deferred `force_private_tags`, and a `scope_conflict` trap) across StoreRegistry/SPI, Recall Shards, Snapshot, Dashboard HTTP, and MCP for all 6 viewers.
 
-Run `--suite cloud` for the 2 universal cloud Mode A/B scenarios (2/2), `--suite adaptive` for the 6 adaptive orchestration, Lean 4, and pod-failover scenarios (6/6), `--suite micro_swarm` for the 2 micro-swarm, topology, and replica-affinity scenarios (2/2), `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite core` for the default 7 scenarios, `--suite extended` for 13 scenarios, or `--suite all` for all 23 scenarios.
+Run `--suite cloud` for the 2 universal cloud Mode A/B scenarios (2/2), `--suite adaptive` for the 6 adaptive orchestration, Lean 4, and pod-failover scenarios (6/6), `--suite micro_swarm` for the 6 micro-swarm, topology, replica-affinity, scale-advisor, reactive-board, and SPI v1.4 scenarios (6/6), `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite core` for the default 7 scenarios, `--suite extended` for 13 scenarios, or `--suite all` for all 27 scenarios.
 """
 
 
@@ -4795,6 +4801,535 @@ def _scenario_topology_enforcement_and_replica_affinity(
     )
 
 
+def _sim_store_write(repo_dir: Path, rel_path: str, text: str, *, mode: int | None = None) -> Path:
+    """Write a simulation fixture file via the Storage SPI (zero raw-IO debt)."""
+    store = cns_storage_git.GitPlainStore(repo_dir)
+    scope_id = (
+        cns_storage.SCOPE_LOCAL_PRIVATE
+        if rel_path.startswith((".cns-local/", ".eos-local/"))
+        else cns_storage.SCOPE_PUBLIC
+    )
+    store.write_cas(
+        cns_storage.ObjRef(cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT, rel_path),
+        text,
+        expected_version=cns_storage.UNCONDITIONAL,
+        scope_id=scope_id,
+        mode=mode,
+    )
+    return repo_dir / rel_path
+
+
+def _scenario_scale_advisor_thresholds_and_dismissal(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Scale Advisor zero-noise thresholds, topology presets, privacy scope clamping, and 0o600 dismissal."""
+    repo_dir = _init_extended_git_repo(tmp_root / "scale_advisor_repo", sim_home, repo_id="sim-scale-advisor")
+    now = 1_800_000_000.0
+    iso_now = "2027-01-15T08:00:00Z"
+
+    # 1. Zero noise strictly below thresholds.
+    empty_adv = cns_scale_advisor.evaluate_scale_advisories(repo_dir, now_epoch=now)
+    if empty_adv != []:
+        return False, f"expected zero advisories below thresholds, got {empty_adv!r}"
+
+    # 2. Pure 32-state gate invariants.
+    for above in (False, True):
+        for cfgd in (False, True):
+            for dism in (False, True):
+                for priv in (False, True):
+                    for ro in (False, True):
+                        dec = cns_scale_advisor.evaluate_scale_advisor_gate(above, cfgd, dism, priv, ro)
+                        if not ro and dec != "deny_write_mode":
+                            return False, f"write mode not denied: {dec!r}"
+                        if ro and not priv and dec != "deny_privacy_scope":
+                            return False, f"disallowed privacy scope not denied: {dec!r}"
+                        if dec == "recommend" and not (above and not cfgd and not dism and priv and ro):
+                            return False, f"recommend violated guard: {(above, cfgd, dism, priv, ro, dec)!r}"
+
+    # 3. 8 active agents -> hierarchical; 12 active agents -> peer_to_peer_groups.
+    sessions_8 = {f"agent-{i}": {"status": "active", "last_seen": iso_now, "epoch": now} for i in range(8)}
+    _sim_store_write(
+        repo_dir,
+        ".cns-board/presence.json",
+        json.dumps({"sessions": sessions_8}),
+        mode=0o600,
+    )
+    adv_8 = cns_scale_advisor.evaluate_scale_advisories(repo_dir, now_epoch=now)
+    topo_8 = [a for a in adv_8 if a["hint_id"] == cns_scale_advisor.HINT_ID_TOPOLOGY]
+    if len(topo_8) != 1 or topo_8[0].get("recommended_preset") != "hierarchical":
+        return False, f"expected hierarchical preset at 8 agents, got {topo_8!r}"
+
+    sessions_12 = {f"agent-{i}": {"status": "active", "last_seen": iso_now, "epoch": now} for i in range(12)}
+    _sim_store_write(
+        repo_dir,
+        ".cns-board/presence.json",
+        json.dumps({"sessions": sessions_12}),
+        mode=0o600,
+    )
+    adv_12 = cns_scale_advisor.evaluate_scale_advisories(repo_dir, now_epoch=now)
+    topo_12 = [a for a in adv_12 if a["hint_id"] == cns_scale_advisor.HINT_ID_TOPOLOGY]
+    if len(topo_12) != 1 or topo_12[0].get("recommended_preset") != "peer_to_peer_groups":
+        return False, f"expected peer_to_peer_groups preset at 12 agents, got {topo_12!r}"
+
+    # 4. 20 open local_private backlog cards -> micro_swarm advisory for owner, hidden on exclude_private.
+    _sim_store_write(
+        repo_dir,
+        "specs/EPIC_001_TST/_cns/EPIC.md",
+        "---\nid: EPIC_001_TST\ntitle: Sim Triage Inbox\nkind: triage_inbox\nstatus: active\nvisibility: local_private\n---\n# Sim Triage Inbox\n",
+    )
+    for i in range(20):
+        _sim_store_write(
+            repo_dir,
+            f"specs/EPIC_001_TST/_cns/work/DROP-{i:02d}.md",
+            f"---\nid: DROP-{i:02d}\nstatus: untriaged\nkind: triage_inbox\nvisibility: local_private\ntitle: Triage item {i}\n---\nClassify item {i}.\n",
+        )
+    # 5. 2 local vLLM endpoints + 1 cloud metadata IP (metadata IP must never count).
+    _sim_store_write(
+        repo_dir,
+        ".cns-local/models.json",
+        json.dumps(
+            {
+                "profiles": {
+                    "loc-a": {"provider": "vllm", "base_url": "http://127.0.0.1:8101/v1"},
+                    "loc-b": {"provider": "sglang", "base_url": "http://127.0.0.1:8102/v1"},
+                    "meta-bad": {"provider": "vllm", "base_url": "http://169.254.169.254/latest/meta-data/"},
+                }
+            }
+        ),
+        mode=0o600,
+    )
+    adv_all = cns_scale_advisor.evaluate_scale_advisories(repo_dir, now_epoch=now)
+    ids_all = {a["hint_id"] for a in adv_all}
+    if ids_all != {
+        cns_scale_advisor.HINT_ID_TOPOLOGY,
+        cns_scale_advisor.HINT_ID_MICRO_SWARM,
+        cns_scale_advisor.HINT_ID_REPLICA_POOL,
+    }:
+        return False, f"expected all 3 advisories, got {ids_all!r}"
+    rep_adv = next(a for a in adv_all if a["hint_id"] == cns_scale_advisor.HINT_ID_REPLICA_POOL)
+    if rep_adv.get("observed") != 2:
+        return False, f"metadata IP should be excluded from replica count, got {rep_adv!r}"
+
+    adv_pub = cns_scale_advisor.evaluate_scale_advisories(repo_dir, exclude_private=True, now_epoch=now)
+    ids_pub = {a["hint_id"] for a in adv_pub}
+    if cns_scale_advisor.HINT_ID_MICRO_SWARM in ids_pub or cns_scale_advisor.HINT_ID_REPLICA_POOL in ids_pub:
+        return False, f"private advisories leaked under exclude_private=True: {ids_pub!r}"
+
+    # 6. Dismissal persisted at 0o600 and respected.
+    dis_res = cns_init.dismiss_hint(repo_dir, cns_scale_advisor.HINT_ID_TOPOLOGY)
+    if not dis_res.get("ok") or not cns_init.is_hint_dismissed(repo_dir, cns_scale_advisor.HINT_ID_TOPOLOGY):
+        return False, f"dismiss_hint failed: {dis_res!r}"
+    adv_after_dis = cns_scale_advisor.evaluate_scale_advisories(repo_dir, now_epoch=now)
+    if any(a["hint_id"] == cns_scale_advisor.HINT_ID_TOPOLOGY for a in adv_after_dis):
+        return False, f"dismissed topology advisory still appeared: {adv_after_dis!r}"
+
+    # Configuring topology suppresses topology even when include_dismissed=True.
+    _sim_store_write(
+        repo_dir,
+        "cns/topology.yaml",
+        "preset: hierarchical\nroles:\n  lead:\n    max_sends: 10\n",
+    )
+    adv_cfg = cns_scale_advisor.evaluate_scale_advisories(repo_dir, include_dismissed=True, now_epoch=now)
+    if any(a["hint_id"] == cns_scale_advisor.HINT_ID_TOPOLOGY for a in adv_cfg):
+        return False, f"configured topology advisory was not suppressed: {adv_cfg!r}"
+
+    return True, "zero_noise=ok, presets=hierarchical/peer_to_peer_groups, privacy_filter=ok, meta_ip=excluded, dismiss=0o600"
+
+
+def _scenario_autopilot_micro_swarm_quarantine_and_kill_switch(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Autopilot micro-swarm 256-state gate, opt-in, PRIV-06 clamp, S5 quarantine & kill-switch preemption."""
+    repo_dir = _init_extended_git_repo(tmp_root / "autopilot_ms_repo", sim_home, repo_id="sim-autopilot-ms")
+
+    # 1. Exhaustive 256-state verification of evaluate_autopilot_micro_swarm_gate.
+    for opt_in in (False, True):
+        for ks_clear in (False, True):
+            for exec_req in (False, True):
+                for ap_ok in (False, True):
+                    for bud_ok in (False, True):
+                        for q_ok in (False, True):
+                            for mut_req in (False, True):
+                                for priv_clamp in (False, True):
+                                    dec = cns_autopilot_kernel.evaluate_autopilot_micro_swarm_gate(
+                                        opt_in, ks_clear, exec_req, ap_ok, bud_ok, q_ok, mut_req, priv_clamp
+                                    )
+                                    if dec not in cns_autopilot_kernel.VALID_AUTOPILOT_MICRO_SWARM_DECISIONS:
+                                        return False, f"unknown decision: {dec!r}"
+                                    if not ks_clear and dec != "deny_kill_switch":
+                                        return False, f"kill switch failed to preempt: {dec!r}"
+                                    if ks_clear and mut_req and dec != "deny_mutation_authority":
+                                        return False, f"mutation authority not denied: {dec!r}"
+                                    if dec == "allow_execute_quarantined" and not (
+                                        opt_in and ks_clear and exec_req and ap_ok and bud_ok and q_ok and not mut_req and priv_clamp
+                                    ):
+                                        return False, f"unsafe execute decision: {dec!r}"
+
+    # 2. Dry-run default ($0, zero network calls, zero mutation authority).
+    items = [cns_micro_swarm.MicroSwarmItem(agent_id="ap-1", prompt="Classify bug #1", model_id="qwen-sim")]
+    dr = cns_micro_swarm.run_micro_swarm(repo_dir, primitive="triage", items=items, opt_in=False, persist_summary=False)
+    if (
+        not dr.get("ok")
+        or dr.get("mode") != "dry_run"
+        or dr.get("network_calls") != 0
+        or dr.get("total_cost_usd") != 0.0
+        or dr.get("mutation_authority") != "none"
+    ):
+        return False, f"dry-run invariant failed: {dr!r}"
+
+    # 3. Pre-run kill-switch preemption blocks execution before any callable fires.
+    called = {"n": 0}
+
+    def _ok_fn(**kwargs: Any) -> dict[str, Any]:
+        called["n"] += 1
+        return {
+            "ok": True,
+            "text": json.dumps({"label": "p1", "confidence": 0.9, "rationale": "ok"}),
+            "model": "qwen-sim",
+            "finish_reason": "stop",
+            "truncated": False,
+            "input_tokens": 10,
+            "output_tokens": 10,
+            "cost_usd": 0.0,
+        }
+
+    ks_pre = cns_micro_swarm.run_micro_swarm(
+        repo_dir,
+        primitive="triage",
+        items=items,
+        opt_in=True,
+        dry_run=False,
+        llm_callable=_ok_fn,
+        kill_switch_check=lambda: True,
+        persist_summary=False,
+    )
+    if ks_pre.get("ok") or called["n"] != 0:
+        return False, f"pre-run kill switch did not preempt: {ks_pre!r}, calls={called['n']}"
+
+    # 4. Mid-run kill-switch aborts cleanly and discards subsequent items.
+    ks_state = {"tripped": False}
+
+    def _trip_fn(**kwargs: Any) -> dict[str, Any]:
+        res = _ok_fn(**kwargs)
+        ks_state["tripped"] = True
+        return res
+
+    ks_mid = cns_micro_swarm.run_micro_swarm(
+        repo_dir,
+        primitive="triage",
+        items=[
+            cns_micro_swarm.MicroSwarmItem(agent_id="ap-1", prompt="Item 1", model_id="qwen-sim"),
+            cns_micro_swarm.MicroSwarmItem(agent_id="ap-2", prompt="Item 2", model_id="qwen-sim"),
+        ],
+        opt_in=True,
+        dry_run=False,
+        caps=cns_micro_swarm.MicroSwarmCaps(max_concurrency=1),
+        llm_callable=_trip_fn,
+        kill_switch_check=lambda: ks_state["tripped"],
+        persist_summary=False,
+    )
+    if int(ks_mid.get("aborted_kill_switch") or 0) < 1:
+        return False, f"mid-run kill switch did not abort remaining item: {ks_mid!r}"
+
+    # 5. PRIV-06 clamping refuses remote private items without authorization.
+    remote_pool = cns_replica_router.ReplicaPoolRouter(
+        [
+            cns_replica_router.ReplicaSpec(
+                replica_id="gpu-remote-ap",
+                provider="vllm",
+                model="qwen-sim",
+                base_url="https://gpu.example.com/v1",
+                max_slots=2,
+            ),
+        ]
+    )
+    priv_res = cns_micro_swarm.run_micro_swarm(
+        repo_dir,
+        primitive="triage",
+        items=[cns_micro_swarm.MicroSwarmItem(agent_id="ap-priv", prompt="secret", scope_id="local_private")],
+        opt_in=True,
+        dry_run=False,
+        scope_id="local_private",
+        owner_authorized_remote_private=False,
+        replica_router=remote_pool,
+        llm_callable=_ok_fn,
+        is_paid=True,
+        persist_summary=False,
+    )
+    if priv_res.get("ok") or priv_res.get("mode") != "denied" or priv_res.get("network_calls") != 0:
+        return False, f"PRIV-06 remote private item was not blocked: {priv_res!r}"
+
+    # 6. Quarantine S5 <untrusted_micro_swarm> fencing on executed output.
+    exec_res = cns_micro_swarm.run_micro_swarm(
+        repo_dir,
+        primitive="triage",
+        items=[cns_micro_swarm.MicroSwarmItem(agent_id="ap-q", prompt="Triage me", model_id="qwen-sim")],
+        opt_in=True,
+        dry_run=False,
+        llm_callable=_ok_fn,
+        persist_summary=False,
+    )
+    if (
+        not exec_res.get("ok")
+        or exec_res.get("trust_tier") != cns_security.MICRO_SWARM_TRUST_TIER
+        or exec_res.get("mutation_authority") != "none"
+        or not exec_res.get("results")
+        or not exec_res["results"][0].fenced_text.startswith("<untrusted_micro_swarm ")
+    ):
+        return False, f"S5 quarantine invariant failed: {exec_res!r}"
+
+    return True, "gate_256=ok, dry_run=$0, ks_pre_and_mid=ok, priv06_clamp=ok, s5_fence=ok"
+
+
+def _scenario_reactive_board_watch_and_unread_hold_barrier(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Reactive board wake latency, safe shell=False --on-message hook, and exit-12 unread-HOLD barrier."""
+    repo_dir = _init_extended_git_repo(tmp_root / "reactive_board_repo", sim_home, repo_id="sim-reactive-board")
+
+    # 1. Exhaustive 32-state gate check.
+    for u_dir in (False, True):
+        for u_hold in (False, True):
+            for paused in (False, True):
+                for ovr in (False, True):
+                    for inter in (False, True):
+                        dec = cns_board.evaluate_ship_check_unread_hold_gate(u_dir, u_hold, paused, ovr, inter)
+                        if paused and dec != "block_paused":
+                            return False, f"paused board must never be overridden: {dec!r}"
+                        if not paused and (u_dir or u_hold) and not inter and dec not in ("block_unread_hold", "block_unread_directive"):
+                            return False, f"non-interactive caller bypassed unread barrier: {dec!r}"
+
+    # 2. Safe --on-message hook: shell=False, refuses untrusted_external, delivers sanitized stdin + env.
+    refused = cns_board.execute_on_message_hook(
+        f"{sys.executable} -c 'print(1)'",
+        {
+            "status": "NEW_MESSAGE",
+            "messages": [
+                {
+                    "id": "M-untrusted",
+                    "kind": "note",
+                    "trust_tier": "untrusted_external",
+                    "quarantined": True,
+                    "message": "$(touch /tmp/should_never_exist)",
+                }
+            ],
+        },
+        allow_untrusted_hook=False,
+    )
+    if not refused.get("refused") or refused.get("executed") or refused.get("reason") != "untrusted_external_refused":
+        return False, f"untrusted_external hook was not refused: {refused!r}"
+
+    hook_ok = cns_board.execute_on_message_hook(
+        f"{sys.executable} -c \"import json,os,sys; d=json.load(sys.stdin); print(os.environ['CNS_BOARD_EVENT_ID']+'|'+os.environ['CNS_BOARD_EVENT_KIND']+'|'+d['messages'][0]['id'])\"",
+        {
+            "status": "NEW_MESSAGE",
+            "messages": [
+                {
+                    "id": "M-safe-1",
+                    "kind": "directive",
+                    "trust_tier": "local_trusted",
+                    "message": "check $(echo nope)",
+                }
+            ],
+        },
+    )
+    if not hook_ok.get("ok") or hook_ok.get("stdout", "").strip() != "M-safe-1|directive|M-safe-1":
+        return False, f"safe --on-message hook failed: {hook_ok!r}"
+
+    # 3. Unread-HOLD barrier returns exit_code=12 for unread HOLD and blocks non-interactive override.
+    clean_bar = cns_board.check_unread_hold_barrier(repo_dir, agent="worker-sim", interactive_cli=True)
+    if not clean_bar.get("ok") or clean_bar.get("exit_code") != 0:
+        return False, f"clean barrier should allow: {clean_bar!r}"
+
+    cns_board.post_message(
+        repo_dir,
+        from_agent="owner-sim",
+        to="worker-sim",
+        message="[CONTROL -> BOTS: HOLD] Stop push until verification finishes.",
+        kind="directive",
+        priority="high",
+    )
+    blocked = cns_board.check_unread_hold_barrier(repo_dir, agent="worker-sim", interactive_cli=True)
+    if blocked.get("ok") or blocked.get("exit_code") != 12 or blocked.get("decision") != "block_unread_hold":
+        return False, f"unread HOLD should block with exit 12: {blocked!r}"
+
+    blocked_nonint = cns_board.check_unread_hold_barrier(
+        repo_dir,
+        agent="worker-sim",
+        allow_unread_directives=True,
+        interactive_cli=False,
+    )
+    if blocked_nonint.get("ok") or blocked_nonint.get("exit_code") != 12:
+        return False, f"non-interactive override must fail closed: {blocked_nonint!r}"
+
+    override_ok = cns_board.check_unread_hold_barrier(
+        repo_dir,
+        agent="worker-sim",
+        allow_unread_directives=True,
+        interactive_cli=True,
+    )
+    if not override_ok.get("ok") or override_ok.get("decision") != "allow_human_override":
+        return False, f"interactive override should allow unpaused unread HOLD: {override_ok!r}"
+
+    # 4. Reactive kqueue/inotify wake latency check (< 3.5s on concurrent append).
+    wake_result: dict[str, Any] = {}
+
+    def _watcher() -> None:
+        code, payload = cns_board._watch_board_wake_on_message(
+            repo_dir,
+            cns_board.board_dir(repo_dir),
+            clean_agent="wake-sim",
+            eff_timeout=5.0,
+            eff_poll=2.0,
+        )
+        wake_result["exit_code"] = code
+        wake_result["payload"] = payload
+
+    wt = threading.Thread(target=_watcher, daemon=True)
+    t0 = time.monotonic()
+    wt.start()
+    time.sleep(0.15)
+    cns_board.post_message(
+        repo_dir,
+        from_agent="owner-sim",
+        to="wake-sim",
+        message="wake test ping",
+        kind="note",
+        priority="normal",
+    )
+    wt.join(timeout=4.0)
+    wake_elapsed = time.monotonic() - t0
+    if wt.is_alive() or wake_result.get("exit_code") != 12 or wake_elapsed > 3.5:
+        return False, f"reactive watcher failed/slow: alive={wt.is_alive()}, elapsed={wake_elapsed:.3f}s, res={wake_result!r}"
+
+    return True, f"gate_32=ok, hook_shell_false=ok, untrusted_refused=ok, hold_exit12=ok, wake={wake_elapsed:.3f}s"
+
+
+def _scenario_spi_v14_portfolio_csrf_and_trust_isolation(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """SPI v1.4 route gate (768 states), hard-locked POST CSRF, v1.3 tab compat & trust isolation."""
+    # 1. Exhaustive 768-state verification of evaluate_portfolio_extension_route_gate.
+    checked = 0
+    for in_repo in (False, True):
+        for allowlisted in (False, True):
+            for trust_ok in (False, True):
+                for scope_ok in (False, True):
+                    for method in ("get_head", "post"):
+                        for ec in cns_extensions.VALID_ROUTE_ENDPOINT_CLASSES:
+                            for writable in (False, True):
+                                for csrf_present in (False, True):
+                                    for csrf_domain in (False, True):
+                                        dec = cns_extensions.evaluate_portfolio_extension_route_gate(
+                                            in_repo, allowlisted, trust_ok, scope_ok, method, ec, writable, csrf_present, csrf_domain
+                                        )
+                                        checked += 1
+                                        if dec not in cns_extensions.VALID_PORTFOLIO_EXT_ROUTE_DECISIONS:
+                                            return False, f"invalid route gate decision: {dec!r}"
+                                        if in_repo and dec != "deny_in_repo":
+                                            return False, f"in_repo not denied: {dec!r}"
+                                        if method == "post" and (not csrf_present or not csrf_domain) and dec == "allow":
+                                            return False, f"POST allowed without matching domain CSRF: {dec!r}"
+                                        if method == "post" and ec == "mutating" and not writable and dec == "allow":
+                                            return False, f"mutating POST allowed on read-only repo: {dec!r}"
+
+    # 2. Hard-locked csrf_required=True on POST routes + v1.3 zero-arg tab compatibility + scope isolation.
+    cns_extensions.clear_registered_extensions()
+    cns_extensions.clear_extension_cache()
+    try:
+        class _SimV14Plugin:
+            name = "sim-v14-plugin"
+            version = "1.0.0"
+            api_version = "1.4"
+
+            def register_dashboard_tabs(self) -> list[dict[str, Any]]:
+                return [
+                    {"id": "repo-tab", "label": "Repo Tab", "scope": "repo"},
+                    {"id": "pf-tab", "label": "Portfolio Tab", "scope": "portfolio"},
+                ]
+
+            def register_dashboard_routes(self) -> list[dict[str, Any]]:
+                return [
+                    {
+                        "method": "POST",
+                        "path": "/api/ext/sim-v14-plugin/read-q",
+                        "endpoint_class": "read_post",
+                        "csrf_required": False,  # Plugin attempts to disable CSRF; Core MUST hard-lock True.
+                        "scope": "repo",
+                        "handler": lambda _ctx: {"ok": True},
+                    },
+                    {
+                        "method": "POST",
+                        "path": "/api/portfolio/ext/sim-v14-plugin/pf-mut",
+                        "endpoint_class": "mutating",
+                        "csrf_required": False,
+                        "scope": "portfolio",
+                        "handler": lambda _ctx: {"ok": True},
+                    },
+                ]
+
+        repo_dir = _init_extended_git_repo(tmp_root / "spi_v14_repo", sim_home, repo_id="sim-spi-v14")
+        cns_extensions.register_extension(_SimV14Plugin())
+        repo_routes = cns_extensions.collect_dashboard_routes(
+            repo_root=repo_dir,
+            scope="repo",
+            trust_policy={"allowed_extensions": ["sim-v14-plugin"], "require_trust_pin": False},
+        )
+        if not repo_routes or repo_routes[0]["csrf_required"] is not True:
+            return False, f"POST route csrf_required was not hard-locked True: {repo_routes!r}"
+        if repo_routes[0]["endpoint_class"] != "read_post" or repo_routes[0]["writable_required"] is not False:
+            return False, f"read_post metadata not preserved: {repo_routes[0]!r}"
+
+        # Unallowlisted portfolio routes/tabs must fail closed.
+        cns_extensions.clear_extension_cache()
+        pf_denied = cns_extensions.collect_dashboard_routes(
+            repo_root=repo_dir,
+            scope="portfolio",
+            trust_policy={"allowed_extensions": [], "require_trust_pin": False},
+        )
+        if pf_denied:
+            return False, f"unallowlisted portfolio route should be denied: {pf_denied!r}"
+
+        cns_extensions.clear_extension_cache()
+        pf_allowed = cns_extensions.collect_dashboard_routes(
+            repo_root=repo_dir,
+            scope="portfolio",
+            trust_policy={"allowed_extensions": ["sim-v14-plugin"], "require_trust_pin": False},
+        )
+        if not pf_allowed or pf_allowed[0]["csrf_required"] is not True or pf_allowed[0]["writable_required"] is not True:
+            return False, f"allowlisted portfolio route failed hard-lock invariants: {pf_allowed!r}"
+
+        cns_extensions.clear_extension_cache()
+        repo_tabs = cns_extensions.collect_dashboard_tabs(
+            repo_root=repo_dir,
+            scope="repo",
+            trust_policy={"allowed_extensions": ["sim-v14-plugin"], "require_trust_pin": False},
+        )
+        if [t["id"] for t in repo_tabs] != ["repo-tab"]:
+            return False, f"v1.3 zero-arg repo tab compat failed: {repo_tabs!r}"
+        cns_extensions.clear_extension_cache()
+        pf_tabs = cns_extensions.collect_dashboard_tabs(
+            repo_root=repo_dir,
+            scope="portfolio",
+            trust_policy={"allowed_extensions": ["sim-v14-plugin"], "require_trust_pin": False},
+        )
+        if [t["id"] for t in pf_tabs] != ["pf-tab"]:
+            return False, f"portfolio tab filtering failed: {pf_tabs!r}"
+
+        return True, f"gate_states={checked}, post_csrf_hardlocked=True, v13_tab_compat=ok, scope_isolation=ok"
+    finally:
+        cns_extensions.clear_registered_extensions()
+        cns_extensions.clear_extension_cache()
+
+
 def run_sim_lab(
     *,
     python_executable: str | None = None,
@@ -4808,8 +5343,8 @@ def run_sim_lab(
     ``suite="extended"`` runs the 7 core scenarios plus 6 extended scenarios (13 total).
     ``suite="cloud"`` runs the 2 universal cloud Mode A/B scenarios (2 total).
     ``suite="adaptive"`` runs the 6 adaptive orchestration, Lean 4 & pod-failover scenarios (6 total).
-    ``suite="micro_swarm"`` runs the 2 micro-swarm, topology & replica-affinity scenarios (2 total).
-    ``suite="all"`` runs core + extended + cloud + adaptive + micro_swarm (23 total).
+    ``suite="micro_swarm"`` runs the 6 micro-swarm, topology, replica-affinity, scale-advisor, reactive-board & SPI v1.4 scenarios (6 total).
+    ``suite="all"`` runs core + extended + cloud + adaptive + micro_swarm (27 total).
     ``suite="multi_silo"`` runs only ``multi_silo_substrate_isolation`` (1 scenario).
     """
     clean_suite = str(suite or "core").strip().lower()
@@ -4895,6 +5430,34 @@ def run_sim_lab(
                     "topology_enforcement_and_replica_affinity",
                     "Topology YAML, S4 Sender Binding, max_sends Race, PRIV-06 Pods, Jump Hash & FinOps",
                     lambda: _scenario_topology_enforcement_and_replica_affinity(
+                        tmp_root, sim_home=sim_home
+                    ),
+                ),
+                (
+                    "scale_advisor_thresholds_and_dismissal",
+                    "Zero-Cost Scale Advisor Thresholds, Presets, Privacy Filtering & 0o600 Dismissal",
+                    lambda: _scenario_scale_advisor_thresholds_and_dismissal(
+                        tmp_root, sim_home=sim_home
+                    ),
+                ),
+                (
+                    "autopilot_micro_swarm_quarantine_and_kill_switch",
+                    "Autopilot Micro-Swarm 256-State Gate, PRIV-06 Clamp, S5 Fence & Kill-Switch",
+                    lambda: _scenario_autopilot_micro_swarm_quarantine_and_kill_switch(
+                        tmp_root, sim_home=sim_home
+                    ),
+                ),
+                (
+                    "reactive_board_watch_and_unread_hold_barrier",
+                    "Reactive kqueue/inotify Watch, Safe shell=False Hook & Exit-12 Unread-HOLD Barrier",
+                    lambda: _scenario_reactive_board_watch_and_unread_hold_barrier(
+                        tmp_root, sim_home=sim_home
+                    ),
+                ),
+                (
+                    "spi_v14_portfolio_csrf_and_trust_isolation",
+                    "SPI v1.4 768-State Route Gate, Hard-Locked POST CSRF, Tab Compat & Scope Isolation",
+                    lambda: _scenario_spi_v14_portfolio_csrf_and_trust_isolation(
                         tmp_root, sim_home=sim_home
                     ),
                 ),
@@ -5114,6 +5677,34 @@ def run_sim_lab(
                                 tmp_root, sim_home=sim_home
                             ),
                         ),
+                        (
+                            "scale_advisor_thresholds_and_dismissal",
+                            "Zero-Cost Scale Advisor Thresholds, Presets, Privacy Filtering & 0o600 Dismissal",
+                            lambda: _scenario_scale_advisor_thresholds_and_dismissal(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
+                        (
+                            "autopilot_micro_swarm_quarantine_and_kill_switch",
+                            "Autopilot Micro-Swarm 256-State Gate, PRIV-06 Clamp, S5 Fence & Kill-Switch",
+                            lambda: _scenario_autopilot_micro_swarm_quarantine_and_kill_switch(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
+                        (
+                            "reactive_board_watch_and_unread_hold_barrier",
+                            "Reactive kqueue/inotify Watch, Safe shell=False Hook & Exit-12 Unread-HOLD Barrier",
+                            lambda: _scenario_reactive_board_watch_and_unread_hold_barrier(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
+                        (
+                            "spi_v14_portfolio_csrf_and_trust_isolation",
+                            "SPI v1.4 768-State Route Gate, Hard-Locked POST CSRF, Tab Compat & Scope Isolation",
+                            lambda: _scenario_spi_v14_portfolio_csrf_and_trust_isolation(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
                     ]
                 )
 
@@ -5157,13 +5748,13 @@ def run_sim_lab(
         expected_count = 2
         suite_label = "cloud"
     elif only_micro_swarm:
-        expected_count = 2
+        expected_count = 6
         suite_label = "micro_swarm"
     elif only_adaptive:
         expected_count = 6
         suite_label = "adaptive"
     elif clean_suite == "all":
-        expected_count = 23
+        expected_count = 27
         suite_label = "all"
     elif include_extended:
         expected_count = 13

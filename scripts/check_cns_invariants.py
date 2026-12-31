@@ -7647,6 +7647,131 @@ def check_v217_undefined_globals_ratchet(
         _walk_table(top)
 
 
+def check_v218_epic076_ratchets(
+    errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
+    ast_cache: dict[pathlib.Path, ast.Module] | None = None,
+) -> None:
+    """Enforce v2.18.0 static AST ratchets for scale advisor, extensions CSRF hard-lock, and board hook safety."""
+
+    def _load_tree(path: pathlib.Path) -> ast.Module:
+        if repo_root == REPO_ROOT:
+            return _parsed_ast(path, ast_cache)
+        return ast.parse(path.read_text(encoding="utf-8", errors="replace"), str(path))
+
+    # (a) cns_scale_advisor.py: zero network imports and zero raw file write calls.
+    advisor_path = repo_root / "framework" / "cns_scale_advisor.py"
+    if advisor_path.is_file():
+        banned_net_roots = {
+            "socket", "ssl", "requests", "httpx", "aiohttp", "ftplib", "smtplib", "xmlrpc", "urllib", "http",
+        }
+        write_methods = {"write_text", "write_bytes", "mkdir", "unlink", "rmdir", "rename", "symlink_to", "hardlink_to"}
+        os_write_funcs = {"write", "open", "remove", "unlink", "mkdir", "makedirs", "rename", "replace", "symlink", "link", "chmod", "chown"}
+        adv_tree = _load_tree(advisor_path)
+        for node in ast.walk(adv_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root in banned_net_roots:
+                        errors.append(
+                            f"v2.18.0 scale-advisor offline violation: framework/cns_scale_advisor.py:{node.lineno} imports {alias.name!r}"
+                        )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".")[0]
+                if root in banned_net_roots:
+                    errors.append(
+                        f"v2.18.0 scale-advisor offline violation: framework/cns_scale_advisor.py:{node.lineno} imports from {node.module!r}"
+                    )
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Attribute) and func.attr in write_methods:
+                    errors.append(
+                        f"v2.18.0 scale-advisor read-only violation: framework/cns_scale_advisor.py:{node.lineno} calls .{func.attr}()"
+                    )
+                elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os" and func.attr in os_write_funcs:
+                    errors.append(
+                        f"v2.18.0 scale-advisor read-only violation: framework/cns_scale_advisor.py:{node.lineno} calls os.{func.attr}()"
+                    )
+                elif isinstance(func, ast.Name) and func.id == "open":
+                    # Any open() in cns_scale_advisor is forbidden if write/append/create/update mode is used (or non-literal mode).
+                    mode_node = node.args[1] if len(node.args) >= 2 else None
+                    for kw in node.keywords:
+                        if kw.arg == "mode":
+                            mode_node = kw.value
+                    if mode_node is not None:
+                        if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)) or any(
+                            ch in mode_node.value for ch in ("w", "a", "x", "+")
+                        ):
+                            errors.append(
+                                f"v2.18.0 scale-advisor read-only violation: framework/cns_scale_advisor.py:{node.lineno} calls open() with mutating/dynamic mode"
+                            )
+    else:
+        errors.append("v2.18.0 scale-advisor ratchet violation: missing framework/cns_scale_advisor.py")
+
+    # (b) cns_extensions.py: collect_dashboard_routes must hard-lock csrf_required=True unconditionally on POST routes.
+    ext_path = repo_root / "framework" / "cns_extensions.py"
+    if ext_path.is_file():
+        ext_tree = _load_tree(ext_path)
+        cdr_fn = next(
+            (n for n in ext_tree.body if isinstance(n, ast.FunctionDef) and n.name == "collect_dashboard_routes"),
+            None,
+        )
+        if cdr_fn is None:
+            errors.append("v2.18.0 SPI CSRF ratchet violation: missing collect_dashboard_routes() in framework/cns_extensions.py")
+        else:
+            locked_post_csrf = False
+            for node in ast.walk(cdr_fn):
+                if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "csrf_required" for t in node.targets):
+                    val = node.value
+                    if (
+                        isinstance(val, ast.IfExp)
+                        and isinstance(val.test, ast.Compare)
+                        and isinstance(val.test.left, ast.Name)
+                        and val.test.left.id == "method"
+                        and len(val.test.ops) == 1
+                        and isinstance(val.test.ops[0], ast.Eq)
+                        and len(val.test.comparators) == 1
+                        and isinstance(val.test.comparators[0], ast.Constant)
+                        and val.test.comparators[0].value == "POST"
+                        and isinstance(val.body, ast.Constant)
+                        and val.body.value is True
+                    ):
+                        locked_post_csrf = True
+                    elif (
+                        isinstance(val, ast.Constant)
+                        and val.value is True
+                    ):
+                        locked_post_csrf = True
+            if not locked_post_csrf:
+                errors.append(
+                    "v2.18.0 SPI CSRF ratchet violation: collect_dashboard_routes() must hard-lock csrf_required = True on all POST routes"
+                )
+    else:
+        errors.append("v2.18.0 SPI CSRF ratchet violation: missing framework/cns_extensions.py")
+
+    # (c) cns_board.py: execute_on_message_hook (and any *on_message* helper) must never use shell=True.
+    board_path = repo_root / "framework" / "cns_board.py"
+    if board_path.is_file():
+        board_tree = _load_tree(board_path)
+        hook_fn = next(
+            (n for n in board_tree.body if isinstance(n, ast.FunctionDef) and n.name == "execute_on_message_hook"),
+            None,
+        )
+        if hook_fn is None:
+            errors.append("v2.18.0 board-hook ratchet violation: missing execute_on_message_hook() in framework/cns_board.py")
+        else:
+            for node in ast.walk(hook_fn):
+                if isinstance(node, ast.Call):
+                    for kw in node.keywords:
+                        if kw.arg == "shell" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                            errors.append(
+                                f"v2.18.0 board-hook ratchet violation: framework/cns_board.py:{node.lineno} passes non-False shell= in execute_on_message_hook"
+                            )
+    else:
+        errors.append("v2.18.0 board-hook ratchet violation: missing framework/cns_board.py")
+
+
 def main() -> int:
     errors: list[str] = []
     ast_cache: dict[pathlib.Path, ast.Module] = {}
@@ -7705,6 +7830,7 @@ def main() -> int:
     check_v214_plane2_cross_seam_ratchets(errors, ast_cache=ast_cache)
     check_v2161_mcp_perf_and_cache_ratchet(errors, ast_cache=ast_cache)
     check_v217_micro_swarm_and_topology_ratchets(errors, ast_cache=ast_cache)
+    check_v218_epic076_ratchets(errors, ast_cache=ast_cache)
     check_v217_undefined_globals_ratchet(errors, ast_cache=ast_cache)
     check_no_hardcoded_cns_version_fallbacks(errors, ast_cache=ast_cache)
     check_v1100_release_doc_and_formal_guards(errors)

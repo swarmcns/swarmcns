@@ -361,7 +361,7 @@ def test_mcp_profile_counts_and_full_only_micro_swarm_run(tmp_path: Path) -> Non
 
 def test_lean_export_covers_117_to_119_and_passes_under_optimize() -> None:
     generated = export_cns_tables_to_lean.generate_lean_files()
-    assert len(generated) == 119
+    assert len(generated) == 123
     for rel in (
         "CnsFormal/MicroSwarmDispatchGateMatrix.lean",
         "CnsFormal/TopologyAccessGateMatrix.lean",

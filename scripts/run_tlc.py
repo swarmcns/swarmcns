@@ -52,6 +52,9 @@ KNOWN_TLA_MODULES: tuple[str, ...] = (
     "CnsEpicSplitAndSurge",
     "CnsPodFailoverFencing",
     "CnsCrossRepoTransfer",
+    "CnsMicroSwarmBackpressure",
+    "CnsTopologyBudgetEnforcement",
+    "CnsAutopilotMicroSwarmDispatch",
 )
 
 
