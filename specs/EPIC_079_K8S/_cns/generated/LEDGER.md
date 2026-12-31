@@ -9,15 +9,15 @@
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
-| S2 | 0 | 1 | 0 | 1 | 0 | 0 | 0 | 2 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **1** | **1** | **0** | **4** | **0** | **0** | **0** | **6** |
+| S2 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
+| S3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **1** | **0** | **5** | **0** | **0** | **0** | **6** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 079_001_K8S_PORTABLE_INSTALLER_AND_BOARD_FIX | 079_001_K8S_PORTABLE_INSTALLER_AND_BOARD_FIX: 4 of 5 done | 5 of 5 | — | S1-01, S1-02, S1-03, S2-01, S2-02 |
+| 079_001_K8S_PORTABLE_INSTALLER_AND_BOARD_FIX | 079_001_K8S_PORTABLE_INSTALLER_AND_BOARD_FIX: 5 of 5 done | 5 of 5 | — | S1-01, S1-02, S1-03, S2-01, S2-02 |
 
 ## Cards
 
@@ -34,10 +34,10 @@
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
 | [S2-01](../work/S2-01.md) | Wire cns deploy CLI, live-exported Lean 4 #129, paired TLA+ #30, $0 Sim-Lab #32 & AST/manifest CI ratchets | done | — | — | — | — | S1-01, S1-02, S1-03 |
-| [S2-02](../work/S2-02.md) | Author Handbook #60 & sync Architecture, Platform Map, CLI Reference, Assistant Knowledge, README & i18n | in_progress | — | — | — | — | S2-01 |
+| [S2-02](../work/S2-02.md) | Author Handbook #60 & sync Architecture, Platform Map, CLI Reference, Assistant Knowledge, README & i18n | done | — | — | — | — | S2-01 |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Deep Cross-Seam Bug Hunt, full verification, Cold Cross-Model verifier PASS, push, Sentinel READY & ATC handoff | todo | — | — | — | — | S2-02 |
+| [S3-01](../work/S3-01.md) | Deep Cross-Seam Bug Hunt, full verification, Cold Cross-Model verifier PASS, push, Sentinel READY & ATC handoff | in_progress | — | — | — | — | S2-02 |

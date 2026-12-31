@@ -8,7 +8,7 @@ _None._
 
 ## In progress
 
-- [S2-02](../work/S2-02.md) — Author Handbook #60 & sync Architecture, Platform Map, CLI Reference, Assistant Knowledge, README & i18n
+- [S3-01](../work/S3-01.md) — Deep Cross-Seam Bug Hunt, full verification, Cold Cross-Model verifier PASS, push, Sentinel READY & ATC handoff
 
 ## Blocked
 
@@ -20,7 +20,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-2 cards: S2-02 (in_progress) → S3-01 (todo)
+1 cards: S3-01 (in_progress)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -30,11 +30,7 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S2 [S2]
-    S2_02["S2-02 · Author Handbook #60 & sync Architecture, Platform Map, CLI…"]:::in_progress
-  end
   subgraph stage_S3 [S3]
-    S3_01["S3-01 · Deep Cross-Seam Bug Hunt, full verification, Cold Cross-Mod…"]:::todo
+    S3_01["S3-01 · Deep Cross-Seam Bug Hunt, full verification, Cold Cross-Mod…"]:::in_progress
   end
-  S2_02 --> S3_01
 ```
