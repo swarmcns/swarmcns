@@ -8935,11 +8935,14 @@ def _normalize_billing_mode(raw: Any) -> str | None:
 
 def _scrub_replica_url(raw_url: str, *, can_see_private: bool) -> str:
     """Strip URL query strings, fragments, and Basic-Auth userinfo; redact private/LAN/loopback hosts for non-private viewers."""
-    clean = cns_secret_patterns.redact_url_query_string(str(raw_url or "").strip())
-    if not clean:
+    raw = str(raw_url or "").strip()
+    if not raw:
         return ""
+    # Strip already-redacted `[REDACTED]@` userinfo before urlsplit so Python 3.11+
+    # strict IPv6 bracket parsing does not reject idempotent re-scrubbing.
+    pre_clean = re.sub(r"^(https?://)\[REDACTED\]@", r"\1", raw, flags=re.IGNORECASE)
     try:
-        parts = urllib.parse.urlsplit(clean)
+        parts = urllib.parse.urlsplit(pre_clean)
     except ValueError:
         return "[invalid-url-redacted]"
     hostname = parts.hostname or ""
@@ -8958,12 +8961,12 @@ def _scrub_replica_url(raw_url: str, *, can_see_private: bool) -> str:
             h_low = hostname.lower()
             if h_low == "localhost" or h_low.endswith(".local") or h_low.endswith(".internal"):
                 return "[private-lan-redacted]"
-    if "@" in parts.netloc or parts.fragment:
-        host_port = parts.netloc.rsplit("@", 1)[1] if "@" in parts.netloc else parts.netloc
-        clean = urllib.parse.urlunsplit(
-            (parts.scheme, host_port, parts.path, parts.query, "")
-        )
-    return clean
+    host_port = parts.netloc.rsplit("@", 1)[1] if "@" in parts.netloc else parts.netloc
+    redacted_query = "[REDACTED]" if parts.query else ""
+    rebuilt = urllib.parse.urlunsplit(
+        (parts.scheme, host_port, parts.path, redacted_query, "")
+    )
+    return cns_secret_patterns.redact_url_query_string(rebuilt)
 
 
 def _parse_strict_json_bool(raw: Any, *, default: bool = False) -> tuple[bool, bool]:
