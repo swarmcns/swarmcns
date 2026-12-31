@@ -88,16 +88,16 @@ def test_v290_mcp_profile_matrix_and_core_20_unchanged(tmp_path: Path) -> None:
 
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
     assert len(cns_mcp.CLOUD_WORKER_PROFILE_TOOLS) == 14
-    assert len(cns_mcp.TOOL_REGISTRY) == 95
+    assert len(cns_mcp.TOOL_REGISTRY) == 96
 
     expected_counts = {
-        "readonly": 50,
-        "owner_readonly": 50,
+        "readonly": 51,
+        "owner_readonly": 51,
         "inbox_only": 2,
         "cloud_worker": 14,
         "core": 20,
-        "cos": 92,
-        "full": 95,
+        "cos": 93,
+        "full": 96,
     }
     for prof, exp_n in expected_counts.items():
         srv = cns_mcp.CnsMcpServer(repo, profile=prof)
