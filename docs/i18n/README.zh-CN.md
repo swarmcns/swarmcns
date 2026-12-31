@@ -29,7 +29,7 @@
 
 ## 实时仪表盘与视觉导览
 
-启动本地、零 CDN 的仪表盘（`cns ui`，或运行 `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` 体验内置**演示项目**）——全新 **`v2.14.0` 自适应编排与 Pod 恢复**、**任务透镜（Mission Lenses）**、**赫布记忆图**、**待审批操作**以及**实时进度图**（**地铁图**、**网格**与**甘特图**视图），并配合**仓库用途**、**扩缩容与 Pod** 以及 **A2A / 组合**控制项，完整覆盖 **14 种语言**（含阿拉伯语与希伯来语 RTL）：
+启动本地、零 CDN 的仪表盘（`cns ui`，或运行 `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` 体验内置**演示项目**）——全新 **`v2.17.0` 可选微蜂群批量推理、声明式通信拓扑、稳定副本 KV 前缀缓存亲和性与原生 Herdr v2 集成**、**`v2.16.1` HTTP MCP 100×+ 性能提升**、**`v2.16.0` 跨 CNS 迁移与 100% 实时导出 Lean 4 一致性**、**`v2.14.0` 自适应编排与 Pod 恢复**、**任务透镜（Mission Lenses）**、**赫布记忆图**、**待审批操作**以及**实时进度图**（**地铁图**、**网格**与**甘特图**视图），并配合**仓库用途**、**扩缩容与 Pod** 以及 **A2A / 组合**控制项，完整覆盖 **14 种语言**（含阿拉伯语与希伯来语 RTL）：
 
 ![SwarmCNS 实时仪表盘概览](../../docs/images/dashboard-overview.png)
 
@@ -215,6 +215,10 @@ cns ui
 ---
 
 ## `v2.17.0` 更新亮点
+
+- **可选微蜂群批量推理与无条件隔离（`v2.17.0`）：** 新增纯 stdlib、默认零网络的小模型突发推理（`cns micro-swarm run|status`、MCP `cns_micro_swarm_status` 以及仅在 `full` 中受 `ActionPolicy` 保护的 `cns_micro_swarm_run` —— 共 **`95` 个 MCP 工具**，`50/50/2/7/14/20/92/95`，保持 `core=20`、`primitives=7`、`cloud_worker=14`、`inbox_only=2` 冻结），强制 `$0` dry-run 成本预估、`6` 个严格 JSON Schema 原语、原子预算预留、`PRIV-06` 远程提示词裁剪，以及即使在单人模式下也无条件启用的 `<untrusted_micro_swarm>` 隔离（[微蜂群、拓扑与缓存亲和性手册](../../docs/handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md) · [`CHANGELOG.md#2170--2026-12-30`](../../CHANGELOG.md#2170--2026-12-30)）。
+- **声明式通信拓扑与稳定副本 KV 前缀缓存亲和性（`v2.17.0`）：** 新增 `cns/topology.yaml`（`peer_to_peer_groups`、`hierarchical`、`debate`、`relay`），支持主机绑定看板身份、按角色发送/字符/模型层级预算与 `human_owner` 覆盖权（`cns topology check|plan|status`、`cns panel --topology`）；新增确定性 Jump Consistent Hash KV 前缀缓存亲和性路由（`cns models pool status|check`）、LLM 路由器防 DNS 重绑定 IP 固定、`vLLM`/`SGLang`/`llama.cpp` 协议特性及 FinOps 前缀缓存遥测，并由 **`119` 个 Lean 4 模块（`1,027` 公开 / `1,231` 总定理，`0 sorry`）** 与 **`25` 个 TLA+ 模型（`55/55` 组 TLC 配置）** 提供形式化验证（[docs/VERIFICATION.md](../../docs/VERIFICATION.md)）。
+- **原生 Herdr v2 集成、`58` 本手册、`124` 条 FAQ 与体验增强（`v2.17.0`）：** 将 `plugins/herdr-swarmcns/` 升级为原生 Herdr v2 `herdr-app` Mod（驾驶舱布局、`cns+repo://` 链接处理器、`hc` `OSC 7501`/`7577` 桥接）；新增第 `#58` 本手册（[Plugin SPI 与外部扩展](../../docs/handbooks/PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md)）、**`124` 条 FAQ** 与 **`3,727` 条 UI 词条 × `14` 种语言**；为 MCP `ProfileDeniedError` 补充 `allowed_profiles` 提示；修复单人 TTY 下对 `done` 卡片使用 `--agent owner --override-skeptic` 的问题，并改进 `install --upgrade` 与后续任务去重（[`CHANGELOG.md#2170--2026-12-30`](../../CHANGELOG.md#2170--2026-12-30)）。
 
 - **HTTP MCP 100×+ 性能提升、访问者隔离缓存与有界批量建卡（`v2.16.1`）：** 为常驻 HTTP MCP 服务器新增线程安全、按访问者隔离、基于 stat/mtime 的内存缓存（支持单飞去重与写入即时失效），在调用 `parse_card()` 前按查询词预过滤 `cns_search`（完整保留 fail-closed `ViewerContext`/`PRIV-06` 隔离），加速热召回与 Hebbian 确认路径，新增有界批量建卡工具 `cns_new_cards_batch`（单锁单渲染创建 `1..50` 张卡片，MCP 工具总数 `92` 个），并修复了看板 `MSG-*` `reply_to` 引用触发 `PRIV-05` 误报的问题（[`CHANGELOG.md#2161--2026-12-29`](../../CHANGELOG.md#2161--2026-12-29)）。
 - **跨 CNS 迁移与四拓扑联邦链接 SPI（`v2.16.0`）：** 新增规范 `cns+repo://` 与 `cns+enc://` URI 解析器、跨仓库 `status: moved` / `moved_from` / `inherited_from` 校验、非预言机 `opaque_unavailable` 解析、可选 `cns recall --federated`（CLI + MCP）、Hebbian 剪枝 `prune_hebbian_edges()`、隐私静默 `relocate_mount(..., suppress_source_markers=True)` 与弹性 MCP 扩展缓存（[`CHANGELOG.md#2160--2026-12-29`](../../CHANGELOG.md#2160--2026-12-29)）。

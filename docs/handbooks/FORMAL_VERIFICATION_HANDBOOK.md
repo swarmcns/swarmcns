@@ -246,9 +246,9 @@ Never transcribe a policy table into Lean by hand. Instead, follow a four-step p
 3. **Prove invariants with `decide`:** Finite `inductive` enums (`deriving DecidableEq, Repr, BEq`) let Lean's kernel check every case exhaustively with zero hand-written proof scripts.
 4. **Gate CI on `--check` + `lake build`:** Any edit to a Python policy gate without regenerating and recompiling Lean fails `--check` immediately.
 
-#### Current Verification Scale (`112` Lean 4 Modules / `977` Public Theorems · `22` TLA+ Models / `49` Configs)
+#### Current Verification Scale (`119` Lean 4 Modules / `1,027` Public Theorems · `25` TLA+ Models / `55` Configs)
 
-SwarmCNS currently verifies **`977` public machine-checked theorems** (`204` private, `1,181` total theorems, `0 sorry`, `0 axiom`, zero Mathlib; `lake --dir formal/lean build` compiles cleanly) across **`112` Lean 4 modules** in `formal/lean/CnsFormal/`, plus **`22` TLA+ / TLC concurrency models** (`49` runner-verified configs: `22` Fixed + `22` Buggy + `5` `*_IndInv.cfg`, adding `CnsFalsificationPercolation.tla`, `CnsEpicSplitAndSurge.tla`, and `CnsPodFailoverFencing.tla`; see the complete catalog in [Verification Record — Formal Inventory](../VERIFICATION.md#formal-proof--benchmark-inventory)). The modules below illustrate the auto-export pattern:
+SwarmCNS currently verifies **`1,027` public machine-checked theorems** (`204` private, `1,231` total theorems, `0 sorry`, `0 axiom`, zero Mathlib; `lake --dir formal/lean build` compiles cleanly) across **`119` Lean 4 modules** in `formal/lean/CnsFormal/`, plus **`25` TLA+ / TLC concurrency models** (`55` runner-verified configs: `25` Fixed + `25` Buggy + `5` `*_IndInv.cfg`, adding `CnsCrossRepoTransfer.tla`, `CnsMicroSwarmFence.tla`, and `CnsTopologyAndReplicaAffinity.tla` alongside `CnsFalsificationPercolation.tla`, `CnsEpicSplitAndSurge.tla`, and `CnsPodFailoverFencing.tla`; see the complete catalog in [Verification Record — Formal Inventory](../VERIFICATION.md#formal-proof--benchmark-inventory)). The modules below illustrate the auto-export pattern:
 
 | Module | Public Theorems | Finite Space | Python Source / Scope | Key Invariants Proven |
 | :--- | :--- | :--- | :--- | :--- |

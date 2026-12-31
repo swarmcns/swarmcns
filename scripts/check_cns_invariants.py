@@ -6201,7 +6201,7 @@ def check_v1100_release_doc_and_formal_guards(
         if m:
             cns_ver = m.group(1)
 
-    # 1. Architecture & Platform Map must cite current CNS_VERSION
+    # 1. Architecture & Platform Map must cite current CNS_VERSION; llms.txt & i18n READMEs must stay version-synced
     if cns_ver:
         for doc_rel in ("docs/ARCHITECTURE.md", "docs/PLATFORM_ARCHITECTURE_MAP.md"):
             p = repo_root / doc_rel
@@ -6211,6 +6211,44 @@ def check_v1100_release_doc_and_formal_guards(
                     errors.append(
                         f"Release doc parity violation: {doc_rel} does not cite current CNS_VERSION {cns_ver!r} "
                         f"(update Architecture & Platform Map before release)."
+                    )
+        llms_path = repo_root / "llms.txt"
+        if llms_path.is_file():
+            llms_txt = llms_path.read_text(encoding="utf-8", errors="replace")
+            if not re.search(rf"\bVersion:\*?\*?\s*`?v{re.escape(cns_ver)}`?\b", llms_txt):
+                errors.append(
+                    f"Release doc parity violation: llms.txt must state 'Version: v{cns_ver}' "
+                    f"(current CNS_VERSION is {cns_ver!r})."
+                )
+        i18n_dir = repo_root / "docs" / "i18n"
+        if i18n_dir.is_dir():
+            ver_tag = f"v{cns_ver}"
+            for lang in I18N_FRONTDOOR_LANGS:
+                loc_readme = i18n_dir / f"README.{lang}.md"
+                if not loc_readme.is_file():
+                    continue
+                loc_lines = loc_readme.read_text(encoding="utf-8", errors="replace").splitlines()
+                wn_idx: int | None = None
+                for idx, line in enumerate(loc_lines):
+                    if line.startswith("## ") and ver_tag in line:
+                        wn_idx = idx
+                        break
+                if wn_idx is None:
+                    errors.append(
+                        f"Release doc parity violation: docs/i18n/README.{lang}.md is missing a '## ... {ver_tag}' What's New heading."
+                    )
+                    continue
+                has_ver_bullet = False
+                for line in loc_lines[wn_idx + 1 :]:
+                    if line.startswith(("## ", "### ")):
+                        break
+                    if line.lstrip().startswith("- ") and ver_tag in line:
+                        has_ver_bullet = True
+                        break
+                if not has_ver_bullet:
+                    errors.append(
+                        f"Release doc parity violation: docs/i18n/README.{lang}.md has a '{ver_tag}' What's New heading "
+                        f"with no '{ver_tag}' bullet underneath it."
                     )
 
     # 2. Every tracked framework/cns_*.py module must be documented across Architecture, Platform Map, or Assistant Knowledge

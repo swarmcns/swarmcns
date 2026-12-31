@@ -29,7 +29,7 @@
 
 ## 라이브 대시보드 및 비주얼 투어
 
-제로 CDN 로컬 대시보드를 실행하세요(`cns ui`, 또는 내장 **데모 프로젝트**는 `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766`) — **`v2.14.0` 적응형 오케스트레이션 및 포드 복구**, **미션 렌즈(Mission Lenses)**, **헵 기억 그래프**, **대기 중인 작업 승인**, 그리고 **실시간 진행 지도**(**지하철 노선도**·**그리드**·**간트** 보기)와 함께 **저장소 목적**, **확장 및 포드**, **A2A / 구성** 제어를 **14개 언어**(아랍어·히브리어 RTL 포함)로 제공합니다:
+제로 CDN 로컬 대시보드를 실행하세요(`cns ui`, 또는 내장 **데모 프로젝트**는 `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766`) — **`v2.17.0` 옵트인 마이크로 스웜 대량 추론·선언적 통신 토폴로지·레플리카 KV 프리픽스 캐시 친화성·네이티브 Herdr v2 통합**, **`v2.16.1` HTTP MCP 100배+ 성능 개선**, **`v2.16.0` 크로스 CNS 전송 및 Lean 4 실시간 내보내기 정합성**, **`v2.14.0` 적응형 오케스트레이션 및 포드 복구**, **미션 렌즈(Mission Lenses)**, **헵 기억 그래프**, **대기 중인 작업 승인**, 그리고 **실시간 진행 지도**(**지하철 노선도**·**그리드**·**간트** 보기)와 함께 **저장소 목적**, **확장 및 포드**, **A2A / 구성** 제어를 **14개 언어**(아랍어·히브리어 RTL 포함)로 제공합니다:
 
 ![SwarmCNS 라이브 대시보드 개요](../../docs/images/dashboard-overview.png)
 
@@ -215,6 +215,10 @@ cns ui
 ---
 
 ## `v2.17.0` 새로운 기능
+
+- **옵트인 마이크로 스웜 대량 추론 및 무조건 격리 (`v2.17.0`):** 순수 stdlib·기본 네트워크 제로 소형 모델 버스트(`cns micro-swarm run|status`, MCP `cns_micro_swarm_status`, 그리고 `full` 전용 `ActionPolicy` 게이트 `cns_micro_swarm_run` — 총 **`95`개 MCP 도구**, `50/50/2/7/14/20/92/95`, `core=20`·`primitives=7`·`cloud_worker=14`·`inbox_only=2` 동결), 필수 `$0` 드라이런 비용 예측, `6`개 엄격한 JSON 스키마 프리미티브, 원자적 예산 예약, `PRIV-06` 원격 제한, 솔로 모드에서도 무조건 적용되는 `<untrusted_micro_swarm>` 격리를 추가했습니다 ([마이크로 스웜·토폴로지 및 캐시 친화성 핸드북](../../docs/handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md) · [`CHANGELOG.md#2170--2026-12-30`](../../CHANGELOG.md#2170--2026-12-30)).
+- **선언적 통신 토폴로지 및 안정적 레플리카 KV 프리픽스 캐시 친화성 (`v2.17.0`):** 호스트 바인딩 보드 신원, 역할별 전송/문자/모델 티어 예산 및 `human_owner` 우선권을 지원하는 `cns/topology.yaml`(`peer_to_peer_groups`, `hierarchical`, `debate`, `relay`, `cns topology check|plan|status`, `cns panel --topology`)과 Jump Consistent Hash 기반 결정론적 KV 프리픽스 캐시 친화성 라우팅(`cns models pool status|check`), LLM 라우터 DNS 리바인딩 IP 고정, `vLLM`/`SGLang`/`llama.cpp` 특성, FinOps 캐시 텔레메트리를 추가하고 **`119`개 Lean 4 모듈(`1,027` 공개 / `1,231` 전체 정리, `0 sorry`)**과 **`25`개 TLA+ 모델(`55/55` TLC 구성)**으로 검증했습니다 ([docs/VERIFICATION.md](../../docs/VERIFICATION.md)).
+- **네이티브 Herdr v2 통합, `58`개 핸드북, `124`개 FAQ 및 DX 강화 (`v2.17.0`):** `plugins/herdr-swarmcns/`를 네이티브 Herdr v2 `herdr-app` 모드(콕핏 레이아웃, `cns+repo://` 링크 핸들러, `hc` `OSC 7501`/`7577` 브리지)로 업그레이드하고, 핸드북 `#58`([Plugin SPI 및 외부 확장](../../docs/handbooks/PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md)), **`124`개 FAQ**, **`3,727`개 UI 키 × `14`개 언어**를 정비했으며, MCP `ProfileDeniedError`의 `allowed_profiles` 안내, 솔로 TTY `done` 카드용 `--agent owner --override-skeptic` 수정, `install --upgrade` 및 후속 작업 중복 제거를 개선했습니다 ([`CHANGELOG.md#2170--2026-12-30`](../../CHANGELOG.md#2170--2026-12-30)).
 
 - **HTTP MCP 100배+ 성능 개선, 뷰어 격리 캐싱 및 배치 카드 생성 (`v2.16.1`):** 장기 실행 HTTP MCP 서버에 스레드 안전·뷰어 격리·stat/mtime 키 인메모리 캐시(싱글플라이트 중복 제거 및 쓰기 즉시 무효화)를 추가하고, `cns_search`가 `parse_card()` 전에 질의어로 사전 필터링하도록 개선(페일클로즈 `ViewerContext`/`PRIV-06` 격리 유지), 웜 리콜/헵 확인 경로 가속, 유한 배치 도구 `cns_new_cards_batch`(단일 락/렌더로 `1..50`개 카드 생성, 총 `92`개 MCP 도구) 추가, 보드 `MSG-*` `reply_to` ID에 대한 `PRIV-05` 오탐을 수정했습니다 ([`CHANGELOG.md#2161--2026-12-29`](../../CHANGELOG.md#2161--2026-12-29)).
 - **크로스 CNS 전송, 연합 링크(`cns+repo://` & `cns+enc://`) 및 `cns recall --federated` (`v2.16.0`):** `moved_from`/`inherited_from` 계보를 유지하는 저장소 간 전송 프리미티브, 4개 토폴로지(평문↔평문, 평문↔엔클레이브, 엔클레이브↔평문, 엔클레이브↔엔클레이브)에서의 비오라클 `opaque_unavailable` 해석, 경계 간 헵 기억 엣지 가지치기를 추가했습니다 ([`CHANGELOG.md#2160--2026-12-29`](../../CHANGELOG.md#2160--2026-12-29)).

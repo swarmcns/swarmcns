@@ -144,7 +144,7 @@ To launch the server directly for manual testing or custom process supervisors:
 # Start the stdio MCP server directly (--repo works before or after mcp; defaults to --profile core)
 ~/.cns/bin/cns --repo /path/to/your-repo mcp serve --agent core-agent
 
-# Or pass an explicit profile such as cos (90 tools) or full (92 tools)
+# Or pass an explicit profile such as cos (92 tools) or full (95 tools)
 ~/.cns/bin/cns --repo /path/to/your-repo mcp serve --profile cos --agent cos-agent
 ```
 

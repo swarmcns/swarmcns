@@ -29,7 +29,7 @@
 
 ## ライブダッシュボード & ビジュアルツアー
 
-ゼロ CDN のローカルダッシュボードを起動します（`cns ui`、同梱の**デモプロジェクト**を試す場合は `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766`）— **`v2.14.0` 適応的オーケストレーション＆ポッド復旧**、**ミッションレンズ（Mission Lenses）**、**ヘッブ記憶グラフ**、**保留中のアクション承認**、および**ライブ進捗マップ**（**サブウェイ**・**グリッド**・**ガント**表示）に加え、**リポジトリの目的**、**スケーリングとポッド**、**A2A / 構成**コントロールを **14 言語**（アラビア語・ヘブライ語 RTL 対応）で提供します：
+ゼロ CDN のローカルダッシュボードを起動します（`cns ui`、同梱の**デモプロジェクト**を試す場合は `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766`）— **`v2.17.0` オプトイン型マイクロスウォーム一括推論・宣言的通信トポロジー・レプリカ KV プレフィックスキャッシュ親和性・ネイティブ Herdr v2 統合**、**`v2.16.1` HTTP MCP 100 倍以上高速化**、**`v2.16.0` クロス CNS 転送＆Lean 4 ライブエクスポートパリティ**、**`v2.14.0` 適応的オーケストレーション＆ポッド復旧**、**ミッションレンズ（Mission Lenses）**、**ヘッブ記憶グラフ**、**保留中のアクション承認**、および**ライブ進捗マップ**（**サブウェイ**・**グリッド**・**ガント**表示）に加え、**リポジトリの目的**、**スケーリングとポッド**、**A2A / 構成**コントロールを **14 言語**（アラビア語・ヘブライ語 RTL 対応）で提供します：
 
 ![SwarmCNS ライブダッシュボード概要](../../docs/images/dashboard-overview.png)
 
@@ -215,6 +215,10 @@ cns ui
 ---
 
 ## `v2.17.0` の新機能
+
+- **オプトイン型マイクロスウォーム一括推論＆無条件隔離 (`v2.17.0`):** 純粋 stdlib・既定ネットワークゼロの小型モデルバースト（`cns micro-swarm run|status`、MCP `cns_micro_swarm_status`、および `full` 専用で `ActionPolicy` 保護付きの `cns_micro_swarm_run` — 合計 **`95` MCP ツール**、`50/50/2/7/14/20/92/95`、`core=20`・`primitives=7`・`cloud_worker=14`・`inbox_only=2` は凍結）、必須の `$0` ドライラン見積もり、`6` 個の厳密な JSON スキーマプリミティブ、アトミック予算予約、`PRIV-06` リモート制限、ソロモードでも無条件の `<untrusted_micro_swarm>` 隔離を追加しました ([マイクロスウォーム・トポロジー＆キャッシュ親和性ハンドブック](../../docs/handbooks/MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md) · [`CHANGELOG.md#2170--2026-12-30`](../../CHANGELOG.md#2170--2026-12-30))。
+- **宣言的通信トポロジー＆安定したレプリカ KV プレフィックスキャッシュ親和性 (`v2.17.0`):** ホスト紐付けボード ID・ロール別送信/文字数/モデル層予算・`human_owner` 優先権を備えた `cns/topology.yaml`（`peer_to_peer_groups`・`hierarchical`・`debate`・`relay`、`cns topology check|plan|status`、`cns panel --topology`）と、Jump Consistent Hash による決定論的 KV プレフィックスキャッシュ親和性ルーティング（`cns models pool status|check`）、LLM ルーターでの DNS リバインディング IP ピン留め、`vLLM`/`SGLang`/`llama.cpp` 対応、FinOps キャッシュテレメトリを追加し、**`119` Lean 4 モジュール（`1,027` 公開 / `1,231` 全定理、`0 sorry`）**および **`25` TLA+ モデル（`55/55` TLC 構成）**で検証済みです ([docs/VERIFICATION.md](../../docs/VERIFICATION.md))。
+- **ネイティブ Herdr v2 統合・`58` ハンドブック・`124` FAQ・DX 強化 (`v2.17.0`):** `plugins/herdr-swarmcns/` をネイティブ Herdr v2 `herdr-app` Mod（コックピットレイアウト、`cns+repo://` リンクハンドラー、`hc` `OSC 7501`/`7577` ブリッジ）へ昇格。ハンドブック `#58`（[Plugin SPI と外部拡張](../../docs/handbooks/PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md)）、**`124` 件の FAQ**、**`3,727` UI キー × `14` 言語**を整備し、MCP `ProfileDeniedError` への `allowed_profiles` 付与、ソロ TTY での `done` カードに対する `--agent owner --override-skeptic` 修正、`install --upgrade` とフォローオン重複排除を改善しました ([`CHANGELOG.md#2170--2026-12-30`](../../CHANGELOG.md#2170--2026-12-30))。
 
 - **HTTP MCP 100 倍以上の高速化、ビューア分離キャッシュ、上限付きバッチカード作成 (`v2.16.1`):** 常駐 HTTP MCP サーバー向けに、スレッドセーフかつビューア分離・stat/mtime キーのインメモリキャッシュ（シングルフライト重複排除・書き込み即時無効化付き）を追加し、`cns_search` を `parse_card()` 前に事前フィルタリング（フェイルクローズな `ViewerContext`/`PRIV-06` 分離を維持）、ウォームリコール/ヘッブ確認を高速化、上限付き `cns_new_cards_batch`（1 ロック/単一レンダーで `1..50` 枚作成、MCP 合計 `92` ツール）を追加し、ボードの `MSG-*` `reply_to` ID に対する `PRIV-05` 誤検知を修正しました ([`CHANGELOG.md#2161--2026-12-29`](../../CHANGELOG.md#2161--2026-12-29))。
 - **クロス CNS 転送・フェデレーテッドリンク（`cns+repo://`・`cns+enc://`）・`cns recall --federated` (`v2.16.0`):** `moved_from`/`inherited_from` 系譜を保持するリポジトリ間転送プリミティブ、4 トポロジー（平文↔平文・平文↔エンクレーブ・エンクレーブ↔平文・エンクレーブ↔エンクレーブ）での非オラクル `opaque_unavailable` 解決、境界をまたぐヘッブ記憶エッジ剪定を追加しました ([`CHANGELOG.md#2160--2026-12-29`](../../CHANGELOG.md#2160--2026-12-29))。
