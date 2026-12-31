@@ -930,3 +930,167 @@ def test_runtime_pin_validation_and_secondary_portfolio_repo_origin_denied(
         assert not any(r["path"] == "/api/portfolio/ext/sec-pf-plug/x" for r in routes)
     finally:
         sys.modules.pop("sec_pf_plugin", None)
+
+
+def test_untrusted_repo_denied_and_post_boot_quarantine_isolated_in_portfolio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cns_trust
+
+    repo_a = _init_repo(tmp_path / "pf_q_a", repo_id="repo-a")
+    repo_b = _init_repo(tmp_path / "pf_q_b", repo_id="repo-b")
+    monkeypatch.setattr(
+        cns_trust,
+        "load_local_trust_policy",
+        lambda _root: {"allowed_extensions": ["trust-gate-plug"]},
+    )
+
+    quarantined_roots: set[Path] = set()
+    real_anchor = cns_extensions.verify_local_trust_anchor
+
+    def _dynamic_anchor(*, repo_root: Path | str | None = None, **kw: Any) -> dict[str, Any]:
+        if repo_root is not None and Path(repo_root).resolve() in quarantined_roots:
+            return {"ok": False, "reason": "post_boot_trust_anchor_revoked"}
+        return real_anchor(repo_root=repo_root, **kw)
+
+    monkeypatch.setattr(cns_extensions, "verify_local_trust_anchor", _dynamic_anchor)
+
+    captured: dict[str, Any] = {}
+
+    class _TrustGatePlugin:
+        name = "trust-gate-plug"
+        version = "1.4.0"
+        api_version = "1.4"
+
+        def register_dashboard_tabs(self, _ctx: Any) -> list[dict[str, Any]]:
+            return [{"id": "tg_pf_tab", "label": "TG PF", "scope": "portfolio", "kind": "declarative"}]
+
+        def register_dashboard_routes(self) -> list[dict[str, Any]]:
+            def _cap(ctx: dict[str, Any]) -> dict[str, Any]:
+                captured.clear()
+                captured.update(ctx)
+                return {"ok": True, "repo_id": ctx["repo_id"], "scope": ctx["scope"]}
+
+            return [
+                {"method": "GET", "path": "/api/ext/trust-gate-plug/info", "handler": _cap},
+                {
+                    "method": "POST",
+                    "path": "/api/ext/trust-gate-plug/read",
+                    "endpoint_class": "read_post",
+                    "handler": _cap,
+                },
+                {
+                    "method": "POST",
+                    "path": "/api/ext/trust-gate-plug/write",
+                    "endpoint_class": "mutating",
+                    "handler": _cap,
+                },
+                {
+                    "method": "GET",
+                    "path": "/api/portfolio/ext/trust-gate-plug/info",
+                    "scope": "portfolio",
+                    "handler": _cap,
+                },
+                {
+                    "method": "POST",
+                    "path": "/api/portfolio/ext/trust-gate-plug/read",
+                    "scope": "portfolio",
+                    "endpoint_class": "read_post",
+                    "handler": _cap,
+                },
+                {
+                    "method": "POST",
+                    "path": "/api/portfolio/ext/trust-gate-plug/write",
+                    "scope": "portfolio",
+                    "endpoint_class": "mutating",
+                    "handler": _cap,
+                },
+            ]
+
+    cns_extensions.register_extension(_TrustGatePlugin())
+
+    srv = cns_site.create_live_server(
+        repo_a,
+        host="127.0.0.1",
+        port=0,
+        repos=[repo_a, repo_b],
+        writable_repos=["repo-a"],
+        epic_mod=epic,
+    )
+    try:
+        tok_a = srv.cns_repo_csrf_tokens["repo-a"]
+        tok_b = srv.cns_repo_csrf_tokens["repo-b"]
+        tok_pf = srv.cns_portfolio_csrf_token
+
+        # Quarantine primary repo (repo-a) AFTER server boot; repo-b remains trusted (read-only).
+        quarantined_roots.add(repo_a.resolve())
+
+        # Untrusted repo MUST be denied on GET, read_post, AND mutating /api/ext/* routes.
+        st_get_q, body_get_q = _dispatch(srv, "GET", "/api/repos/repo-a/ext/trust-gate-plug/info")
+        assert st_get_q == 403 and body_get_q["error"] == "deny_trust_pin"
+
+        st_rp_q, body_rp_q = _dispatch(
+            srv,
+            "POST",
+            "/api/repos/repo-a/ext/trust-gate-plug/read",
+            body={},
+            headers={"X-SwarmCNS-CSRF": tok_a},
+        )
+        assert st_rp_q == 403 and body_rp_q["error"] == "deny_trust_pin"
+
+        st_mut_q, body_mut_q = _dispatch(
+            srv,
+            "POST",
+            "/api/repos/repo-a/ext/trust-gate-plug/write",
+            body={},
+            headers={"X-SwarmCNS-CSRF": tok_a},
+        )
+        assert st_mut_q == 403 and body_mut_q["error"] == "deny_trust_pin"
+
+        # Trusted sibling repo (repo-b) still serves /api/ext/* GET and read_post.
+        st_get_b, _ = _dispatch(srv, "GET", "/api/repos/repo-b/ext/trust-gate-plug/info")
+        assert st_get_b == 200
+        st_rp_b, _ = _dispatch(
+            srv,
+            "POST",
+            "/api/repos/repo-b/ext/trust-gate-plug/read",
+            body={},
+            headers={"X-SwarmCNS-CSRF": tok_b},
+        )
+        assert st_rp_b == 200
+
+        # GET /api/portfolio still exposes portfolio_tabs via trusted sibling repo-b.
+        st_pf, pf = _dispatch(srv, "GET", "/api/portfolio")
+        assert st_pf == 200
+        assert [t["id"] for t in pf["portfolio_tabs"]] == ["tg_pf_tab"]
+
+        # Portfolio GET/read_post still succeed via repo-b, AND quarantined repo-a is
+        # stripped from cns_repo_csrf_tokens and writable_repos.
+        st_pf_get, _ = _dispatch(srv, "GET", "/api/portfolio/ext/trust-gate-plug/info")
+        assert st_pf_get == 200
+        assert "repo-a" not in captured["cns_repo_csrf_tokens"]
+        assert "repo-b" in captured["cns_repo_csrf_tokens"]
+        assert captured["writable_repos"] == []
+        pf_by_id = {item["repo_id"]: item for item in captured["portfolio_repos"]}
+        assert pf_by_id["repo-a"]["tile_quarantined"] is True
+        assert pf_by_id["repo-a"]["writable"] is False
+
+        # Since the only writable repo (repo-a) is quarantined, mutating portfolio POST returns 405.
+        st_pf_mut, _ = _dispatch(
+            srv,
+            "POST",
+            "/api/portfolio/ext/trust-gate-plug/write",
+            body={},
+            headers={"X-SwarmCNS-CSRF": tok_pf},
+        )
+        assert st_pf_mut == 405
+
+        # Quarantine ALL repos -> portfolio_tabs empty and /api/portfolio/ext/* denied 403.
+        quarantined_roots.add(repo_b.resolve())
+        st_pf_all, pf_all = _dispatch(srv, "GET", "/api/portfolio")
+        assert st_pf_all == 200 and pf_all["portfolio_tabs"] == []
+
+        st_pf_get_all, body_pf_get_all = _dispatch(srv, "GET", "/api/portfolio/ext/trust-gate-plug/info")
+        assert st_pf_get_all == 403 and body_pf_get_all["error"] == "deny_trust_pin"
+    finally:
+        srv.server_close()

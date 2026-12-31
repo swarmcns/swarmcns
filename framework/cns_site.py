@@ -17789,6 +17789,7 @@ def create_live_server(
             if parsed.path == "/api/portfolio":
                 ext_mod = _load_cns_extensions()
                 repos_summary: list[dict[str, Any]] = []
+                first_trusted_ctx: _RepoContext | None = None
                 for c in repo_registry.values():
                     anchor_ok = True
                     anchor_reason = ""
@@ -17836,24 +17837,32 @@ def create_live_server(
                     else:
                         tile["tile_quarantined"] = False
                         tile["trust_anchor_ok"] = True
+                        if (
+                            first_trusted_ctx is None
+                            and (not getattr(c, "forced_readonly", False))
+                            and str(getattr(c, "trust_status", "") or "").strip().lower() != "quarantined"
+                        ):
+                            first_trusted_ctx = c
                     repos_summary.append(tile)
 
                 pf_tab_diags: list[dict[str, Any]] = []
                 pf_tabs: list[dict[str, Any]] = []
                 ext_diag: dict[str, Any]
+                pf_diag_ctx = first_trusted_ctx or primary_ctx
                 if ext_mod is not None:
                     pf_repo_roots = [str(c.repo_root.resolve()) for c in repo_registry.values()]
-                    pf_tabs = _collect_extension_tabs_for_repo(
-                        primary_ctx.repo_root,
-                        viewer=primary_ctx.viewer,
-                        scope="portfolio",
-                        portfolio_repos=repos_summary,
-                        portfolio_repo_roots=pf_repo_roots,
-                        diagnostics_out=pf_tab_diags,
-                    )
+                    if first_trusted_ctx is not None:
+                        pf_tabs = _collect_extension_tabs_for_repo(
+                            first_trusted_ctx.repo_root,
+                            viewer=first_trusted_ctx.viewer,
+                            scope="portfolio",
+                            portfolio_repos=repos_summary,
+                            portfolio_repo_roots=pf_repo_roots,
+                            diagnostics_out=pf_tab_diags,
+                        )
                     if hasattr(ext_mod, "collect_extension_diagnostics"):
                         try:
-                            ext_diag = dict(ext_mod.collect_extension_diagnostics(repo_root=primary_ctx.repo_root))
+                            ext_diag = dict(ext_mod.collect_extension_diagnostics(repo_root=pf_diag_ctx.repo_root))
                         except Exception as exc:  # noqa: BLE001
                             ext_diag = {
                                 "ok": False,
@@ -17902,7 +17911,7 @@ def create_live_server(
                 # Merge any tab diagnostics captured on repo contexts (deduplicated).
                 extra_tab_diags: list[dict[str, Any]] = []
                 seen_diag_keys: set[tuple[str, str, str, str]] = set()
-                primary_repo_key = str(primary_ctx.repo_root.resolve())
+                primary_repo_key = str(pf_diag_ctx.repo_root.resolve())
                 for diag_item in pf_tab_diags:
                     if not isinstance(diag_item, dict):
                         continue
@@ -22343,6 +22352,18 @@ def create_live_server(
                     return
             self._send_json(404, {"error": "not_found"}, head_only=head_only)
 
+        def _check_repo_trust_live(self, c: _RepoContext, ext_mod: Any) -> tuple[bool, str]:
+            if getattr(c, "forced_readonly", False) or str(getattr(c, "trust_status", "") or "").strip().lower() == "quarantined":
+                return False, "repo_forced_readonly_or_quarantined"
+            if ext_mod is not None and hasattr(ext_mod, "verify_local_trust_anchor"):
+                try:
+                    anchor_res = ext_mod.verify_local_trust_anchor(repo_root=c.repo_root)
+                    if not bool(anchor_res.get("ok")):
+                        return False, _redact_ext_diag_reason(anchor_res.get("reason") or "trust_anchor_failed")
+                except Exception as exc:  # noqa: BLE001
+                    return False, _redact_ext_diag_reason(exc)
+            return True, ""
+
         def _invoke_extension_handler(
             self,
             ctx: _RepoContext,
@@ -22358,30 +22379,51 @@ def create_live_server(
             handler = route_spec.get("handler")
             if not callable(handler):
                 return 404, {"ok": False, "error": "extension_handler_missing"}
+            ext_mod_inv = _load_cns_extensions()
             eff_scope = str(scope or "repo").strip().lower()
             if eff_scope == "portfolio":
-                # Only expose cross-repo CSRF tokens & portfolio metadata to allowlisted portfolio routes.
+                # Re-verify per-repo live trust anchor so post-boot quarantined repos never
+                # receive CSRF tokens or writable flags in portfolio extension context.
+                trusted_map: dict[str, bool] = {}
+                for rid, c in repo_registry.items():
+                    ok_t, _ = self._check_repo_trust_live(c, ext_mod_inv)
+                    trusted_map[rid] = ok_t
                 scoped_repo_csrf_tokens: dict[str, str] = {
                     rid: c.csrf_token
                     for rid, c in repo_registry.items()
-                    if (not c.forced_readonly) and c.trust_status != "quarantined"
+                    if trusted_map.get(rid, False)
                 }
                 scoped_portfolio_csrf_token: str | None = portfolio_csrf_token
-                scoped_portfolio_repos: Any = [c.portfolio_runtime_item() for c in repo_registry.values()]
-                scoped_writable_repos: Any = [rid for rid, c in repo_registry.items() if c.writable]
+                pf_items: list[dict[str, Any]] = []
+                for rid, c in repo_registry.items():
+                    item = c.portfolio_runtime_item()
+                    if not trusted_map.get(rid, False):
+                        item = dict(item)
+                        item["writable"] = False
+                        item["forced_readonly"] = True
+                        item["trust_status"] = "quarantined"
+                        item["tile_quarantined"] = True
+                        item["trust_anchor_ok"] = False
+                    pf_items.append(item)
+                scoped_portfolio_repos: Any = pf_items
+                scoped_writable_repos: Any = [
+                    rid for rid, c in repo_registry.items() if trusted_map.get(rid, False) and c.writable
+                ]
+                eff_ctx_writable = bool(trusted_map.get(ctx.repo_id, False) and ctx.writable)
             else:
                 # Repo-scoped routes strictly receive only their own repo's CSRF token and scope.
-                is_ctx_trusted = (not ctx.forced_readonly) and ctx.trust_status != "quarantined"
+                is_ctx_trusted, _ = self._check_repo_trust_live(ctx, ext_mod_inv)
                 scoped_repo_csrf_tokens = {ctx.repo_id: ctx.csrf_token} if is_ctx_trusted else {}
                 scoped_portfolio_csrf_token = None
                 scoped_portfolio_repos = ()
-                scoped_writable_repos = (ctx.repo_id,) if ctx.writable else ()
+                scoped_writable_repos = (ctx.repo_id,) if (is_ctx_trusted and ctx.writable) else ()
+                eff_ctx_writable = bool(is_ctx_trusted and ctx.writable)
             eff_viewer = viewer if viewer is not None else ctx.viewer
             context_obj: dict[str, Any] = {
                 "repo_root": str(ctx.repo_root),
                 "repo_id": ctx.repo_id,
                 "exclude_private": bool(ctx.exclude_private),
-                "writable": bool(ctx.writable),
+                "writable": eff_ctx_writable,
                 "method": method,
                 "path": route_path,
                 "scope": eff_scope,
@@ -22528,27 +22570,38 @@ def create_live_server(
             )
             if matched is None:
                 return False
+            ctx_trust_ok, _ = self._check_repo_trust_live(ctx, ext_mod)
+            in_repo_orig = bool(matched.get("in_repo_origin", False))
+            route_scope_ok = str(matched.get("scope") or "repo").strip().lower() == "repo"
+            raw_ec = str(matched.get("endpoint_class") or ("mutating" if method == "POST" else "read_query")).strip().lower()
             if method == "POST":
-                endpoint_cls = str(matched.get("endpoint_class") or "mutating").strip().lower()
-                if endpoint_cls not in ("read_post", "mutating"):
-                    endpoint_cls = "mutating"
+                endpoint_cls = raw_ec if raw_ec in ("read_post", "mutating") else "mutating"
                 gate_endpoint_cls = "mutating" if bool(matched.get("writable_required", False)) else endpoint_cls
-                trust_s = "untrusted" if ctx.forced_readonly else "trusted"
                 header_tok = (self.headers.get("X-SwarmCNS-CSRF") or self.headers.get("X-EOS-CSRF") or "").strip()
+                csrf_present = bool(header_tok)
                 # Strictly require repo-scoped CSRF token (portfolio_csrf_token never matches).
-                csrf_match = bool(header_tok) and secrets.compare_digest(header_tok, ctx.csrf_token)
-                gate = evaluate_portfolio_http_gate(
-                    trust_s,
-                    bool(ctx.writable),
+                csrf_match = csrf_present and secrets.compare_digest(header_tok, ctx.csrf_token)
+                gate = ext_mod.evaluate_portfolio_extension_route_gate(
+                    in_repo_orig,
+                    True,  # Repo-scope allowlist policy already enforced by discover_extensions().
+                    ctx_trust_ok,
+                    route_scope_ok,
                     "post",
                     gate_endpoint_cls,
+                    bool(ctx_trust_ok and ctx.writable),
+                    csrf_present,
                     csrf_match,
-                    True,
                 )
-                if gate == "deny_405":
+                if gate in ("deny_trust_pin", "deny_in_repo", "deny_unallowlisted", "deny_scope_mismatch"):
+                    self._send_json(403, {"ok": False, "error": gate, "message": "Extension route denied."})
+                    return True
+                if gate == "deny_method":
+                    self._send_json(405, {"ok": False, "error": "method_not_allowed", "message": "Extension route method not allowed."})
+                    return True
+                if gate == "deny_readonly":
                     self._send_readonly_error(ctx, "execute extension action")
                     return True
-                if gate == "deny_403":
+                if gate in ("deny_csrf_missing", "deny_csrf_domain_mismatch"):
                     if not self._check_csrf(ctx, endpoint_class=endpoint_cls):
                         return True
                     self._send_json(403, {"ok": False, "error": "forbidden", "message": "Extension route denied."})
@@ -22571,6 +22624,22 @@ def create_live_server(
                 )
                 self._send_json(st_code, out_payload, head_only=head_only)
                 return True
+            get_ec = raw_ec if raw_ec in ("read_query", "read_post", "mutating") else "read_query"
+            gate = ext_mod.evaluate_portfolio_extension_route_gate(
+                in_repo_orig,
+                True,  # Repo-scope allowlist policy already enforced by discover_extensions().
+                ctx_trust_ok,
+                route_scope_ok,
+                "get_head",
+                get_ec,
+                bool(ctx_trust_ok and ctx.writable),
+                False,
+                False,
+            )
+            if gate != "allow":
+                status_err = 405 if gate == "deny_method" else 403
+                self._send_json(status_err, {"ok": False, "error": gate, "message": "Extension route denied."}, head_only=head_only)
+                return True
             st_code, out_payload = self._invoke_extension_handler(
                 ctx, matched, method=method, route_path=route_path, qs=qs, body=None, scope="repo"
             )
@@ -22588,10 +22657,20 @@ def create_live_server(
             ext_mod = _load_cns_extensions()
             if ext_mod is None or not ext_mod.has_installed_extensions():
                 return False
+            trusted_ctxs: list[_RepoContext] = []
+            trusted_writable_any = False
+            for c in repo_registry.values():
+                ok_t, _ = self._check_repo_trust_live(c, ext_mod)
+                if ok_t:
+                    trusted_ctxs.append(c)
+                    if c.writable:
+                        trusted_writable_any = True
+            pf_trust_ok = len(trusted_ctxs) > 0
+            discovery_ctx = trusted_ctxs[0] if pf_trust_ok else primary_ctx
             try:
                 pf_repo_roots = [str(c.repo_root.resolve()) for c in repo_registry.values()]
                 routes = ext_mod.collect_dashboard_routes(
-                    repo_root=primary_ctx.repo_root,
+                    repo_root=discovery_ctx.repo_root,
                     scope="portfolio",
                     portfolio_repo_roots=pf_repo_roots,
                 )
@@ -22605,23 +22684,34 @@ def create_live_server(
             )
             if matched is None:
                 return False
+            in_repo_orig = bool(matched.get("in_repo_origin", False))
+            in_allowlist = bool(matched.get("in_allowlist", False))
+            route_scope_ok = str(matched.get("scope") or "").strip().lower() == "portfolio"
+            raw_ec = str(matched.get("endpoint_class") or ("mutating" if method == "POST" else "read_query")).strip().lower()
             if method == "POST":
-                endpoint_cls = str(matched.get("endpoint_class") or "mutating").strip().lower()
-                if endpoint_cls not in ("read_post", "mutating"):
-                    endpoint_cls = "mutating"
+                endpoint_cls = raw_ec if raw_ec in ("read_post", "mutating") else "mutating"
                 gate_endpoint_cls = "mutating" if bool(matched.get("writable_required", False)) else endpoint_cls
-                any_writable = any(c.writable for c in repo_registry.values())
                 header_tok = (self.headers.get("X-SwarmCNS-CSRF") or self.headers.get("X-EOS-CSRF") or "").strip()
-                csrf_match = bool(header_tok) and secrets.compare_digest(header_tok, portfolio_csrf_token)
-                gate = evaluate_portfolio_http_gate(
-                    "trusted",
-                    any_writable,
+                csrf_present = bool(header_tok)
+                csrf_match = csrf_present and secrets.compare_digest(header_tok, portfolio_csrf_token)
+                gate = ext_mod.evaluate_portfolio_extension_route_gate(
+                    in_repo_orig,
+                    in_allowlist,
+                    pf_trust_ok,
+                    route_scope_ok,
                     "post",
                     gate_endpoint_cls,
+                    trusted_writable_any,
+                    csrf_present,
                     csrf_match,
-                    True,
                 )
-                if gate == "deny_405":
+                if gate in ("deny_trust_pin", "deny_in_repo", "deny_unallowlisted", "deny_scope_mismatch"):
+                    self._send_json(403, {"ok": False, "error": gate, "scope": "portfolio"})
+                    return True
+                if gate == "deny_method":
+                    self._send_json(405, {"ok": False, "error": "method_not_allowed", "scope": "portfolio"})
+                    return True
+                if gate == "deny_readonly":
                     self._send_json(
                         405,
                         {
@@ -22632,7 +22722,7 @@ def create_live_server(
                         },
                     )
                     return True
-                if gate == "deny_403":
+                if gate in ("deny_csrf_missing", "deny_csrf_domain_mismatch"):
                     if not self._check_portfolio_csrf(endpoint_class=endpoint_cls):
                         return True
                     self._send_json(403, {"ok": False, "error": "forbidden", "scope": "portfolio"})
@@ -22650,12 +22740,28 @@ def create_live_server(
                     if body is None:
                         return True
                 st_code, out_payload = self._invoke_extension_handler(
-                    primary_ctx, matched, method="POST", route_path=route_path, qs=qs, body=body, scope="portfolio"
+                    discovery_ctx, matched, method="POST", route_path=route_path, qs=qs, body=body, scope="portfolio"
                 )
                 self._send_json(st_code, out_payload, head_only=head_only)
                 return True
+            get_ec = raw_ec if raw_ec in ("read_query", "read_post", "mutating") else "read_query"
+            gate = ext_mod.evaluate_portfolio_extension_route_gate(
+                in_repo_orig,
+                in_allowlist,
+                pf_trust_ok,
+                route_scope_ok,
+                "get_head",
+                get_ec,
+                trusted_writable_any,
+                False,
+                False,
+            )
+            if gate != "allow":
+                status_err = 405 if gate == "deny_method" else 403
+                self._send_json(status_err, {"ok": False, "error": gate, "scope": "portfolio"}, head_only=head_only)
+                return True
             st_code, out_payload = self._invoke_extension_handler(
-                primary_ctx, matched, method=method, route_path=route_path, qs=qs, body=None, scope="portfolio"
+                discovery_ctx, matched, method=method, route_path=route_path, qs=qs, body=None, scope="portfolio"
             )
             self._send_json(st_code, out_payload, head_only=head_only)
             return True

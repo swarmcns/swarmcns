@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,12 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FRAMEWORK_DIR = REPO_ROOT / "framework"
 SCHEMA_PATH = REPO_ROOT / "docs" / "schemas" / "hub-protocol-v1.schema.json"
-HUB_REF_SCHEMA_PATH = Path("/Users/nova/swarmcns-hub/schemas/hub-protocol-v1.schema.json")
+_ENV_HUB_SCHEMA = os.environ.get("CNS_HUB_SCHEMA_PATH", "").strip()
+HUB_REF_SCHEMA_PATH = (
+    Path(_ENV_HUB_SCHEMA)
+    if _ENV_HUB_SCHEMA
+    else Path(__file__).resolve().parents[2] / "swarmcns-hub" / "schemas" / "hub-protocol-v1.schema.json"
+)
 
 if str(FRAMEWORK_DIR) not in sys.path:
     sys.path.insert(0, str(FRAMEWORK_DIR))

@@ -72,11 +72,14 @@ import threading
 import time
 from typing import Any
 
-import yaml
-
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
+
+try:
+    import yaml
+except ImportError:
+    import cns_yaml_fallback as yaml
 
 try:
     import epic as epic_mod
@@ -5916,7 +5919,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suite",
         default="core",
-        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive"),
+        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm"),
         help="Scenario suite to run: core (7 scenarios, default), extended (13), all (27), multi_silo (1), cloud (2), adaptive (6), or micro_swarm (6).",
     )
     parser.add_argument(

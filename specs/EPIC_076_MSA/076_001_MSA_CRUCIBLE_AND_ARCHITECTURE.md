@@ -101,7 +101,7 @@
   - Pure formalizable gate `evaluate_ship_check_unread_hold_gate(unread_high_directive: bool, unread_hold_signal: bool, board_paused: bool, human_override_flag: bool, interactive_cli: bool)` -> `"allow"` | `"block_paused"` | `"block_unread_hold"` | `"block_unread_directive"` | `"allow_human_override"` (never allowing non-CLI/MCP override!).
   - Wire into `cns ship-check` (`framework/epic.py`) and pre-push hook checks: fail closed with **exit code `12`** printing the unread high/critical `directive` or `hold` message ID, sender, priority, and body so an in-flight push/tag never races past a live hold!
 - **Neutral Shipped Agent Rules & Skills:**
-  - Update tracked shipped files (`plugins/antigravity-swarmcns/rules/AGENTS.md`, `instructions/AGENTS.example.md`, `instructions/CNS_AGENT_RULES.md`, `.agents/skills/cns-workflow/SKILL.md`, and mirrored plugin copies) with 100% neutral, ATC-agnostic guidance covering:
+  - Update tracked shipped files (`plugins/antigravity-swarmcns/rules/AGENTS.md`, `instructions/AGENTS.example.md`, `instructions/CNS_AGENT_RULES.md`, `.agents/skills/cns-workflow/SKILL.md`, and mirrored plugin copies) with 100% neutral, orchestrator-agnostic guidance covering:
     1. Background `cns board watch --wake-on-message` on waiting, Sentinel-chained, or long-running chats,
     2. Finish-What-You-Started discipline (zero trailing optional polish deferrals before ship),
     3. Pre-Push / `cns ship-check` Unread-HOLD Barrier (`exit 12`).
@@ -128,4 +128,4 @@
   - `spi_v14_portfolio_csrf_and_trust_isolation`
 - **Dashboard UI (14 locales + RTL + Tier-0 hidden):**
   - Pure-DOM Scale Advisor banner in Overview (dismissible via `POST /api/hints/dismiss` or client/server state; hidden when empty/Tier-0) + Portfolio `scope='portfolio'` tabs and sanitized `extension_diagnostics` display.
-- **Gate 2–5B:** Deep multi-plane Cross-Seam Bug Hunt + full parallel pytest (`0` failed) + Cold Cross-Model `@verifier` (`Gemini Carbon (Medium)`) `VERDICT: PASS (0 P0, 0 P1, 0 P2)` + Gate 5B live `install.py --upgrade` + real-browser QA on port pool `18765`–`18779` + ATC handoff, pausing at Gate 5B for explicit Go before Gate 6.
+- **Gate 2–5B:** Deep multi-plane Cross-Seam Bug Hunt + full parallel pytest (`0` failed) + Cold Cross-Model `@verifier` (`Gemini Carbon (Medium)`) `VERDICT: PASS (0 P0, 0 P1, 0 P2)` + Gate 5B live `install.py --upgrade` + real-browser QA on port pool `18765`–`18779` + coordinator handoff, pausing at Gate 5B for explicit Go before Gate 6.

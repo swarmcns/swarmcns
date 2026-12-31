@@ -2973,6 +2973,8 @@ def collect_dashboard_routes(
                     "endpoint_class": endpoint_class,
                     "writable_required": writable_required,
                     "csrf_required": csrf_required,
+                    "in_repo_origin": bool(in_repo),
+                    "in_allowlist": bool(allowlisted),
                     "extension": rec.name,
                 }
             )

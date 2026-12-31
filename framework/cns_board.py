@@ -10897,13 +10897,34 @@ def _is_high_directive_message(msg: dict[str, Any]) -> bool:
     return prio in ("high", "critical") or stype in ("human_owner", "human_collaborator")
 
 
+def is_interactive_human_cli() -> bool:
+    """Return True only for a real interactive human TTY without MCP/agent/CI markers."""
+    stdin_obj = getattr(sys, "stdin", None)
+    isatty = getattr(stdin_obj, "isatty", None)
+    try:
+        if not callable(isatty) or not bool(isatty()):
+            return False
+    except (OSError, ValueError):
+        return False
+    for env_key in ("CNS_MCP_CLIENT", "EOS_MCP_CLIENT", "CNS_AGENT_ID", "CI", "GITHUB_ACTIONS"):
+        if str(os.environ.get(env_key) or "").strip():
+            return False
+    actor_kind = str(os.environ.get("CNS_ACTOR_KIND") or "").strip().lower()
+    if actor_kind and actor_kind != "human":
+        return False
+    return True
+
+
+_is_interactive_human_cli = is_interactive_human_cli
+
+
 def check_unread_hold_barrier(
     repo_root: Path | str,
     *,
     agent: str = "coordinator",
     epic: str | None = None,
     allow_unread_directives: bool = False,
-    interactive_cli: bool = True,
+    interactive_cli: bool | None = None,
 ) -> dict[str, Any]:
     """Read-only pre-push / ``cns ship-check`` unread-HOLD and high-directive barrier.
 
@@ -10957,12 +10978,13 @@ def check_unread_hold_barrier(
             "message": str(msg.get("message") or ""),
         })
 
+    eff_interactive = is_interactive_human_cli() if interactive_cli is None else bool(interactive_cli)
     decision = evaluate_ship_check_unread_hold_gate(
         unread_high_directive=unread_high_directive,
         unread_hold_signal=unread_hold_signal,
         board_paused=board_paused,
         human_override_flag=allow_unread_directives,
-        interactive_cli=interactive_cli,
+        interactive_cli=eff_interactive,
     )
     ok = decision in ("allow", "allow_human_override")
     return {

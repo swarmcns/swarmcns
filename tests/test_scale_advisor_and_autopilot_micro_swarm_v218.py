@@ -853,3 +853,70 @@ def test_doctor_extension_diagnostics_fallback_schema(tmp_path: Path, monkeypatc
     assert isinstance(ext_diag["errored"], list) and len(ext_diag["errored"]) == 1
     assert ext_diag["errored"][0]["status"] == "error_load"
     assert ext_diag["hook_errors"] == []
+
+
+def test_dismiss_hint_allowlist_unit_and_cli(tmp_path: Path) -> None:
+    import cns_init
+
+    repo = _init_git_repo(tmp_path, "hint_allowlist_repo")
+    with pytest.raises(ValueError, match="Unknown hint_id"):
+        cns_init.dismiss_hint(repo, "not_a_real_hint")
+    with pytest.raises(ValueError, match="Unknown hint_id"):
+        cns_init.dismiss_hint(repo, "../evil")
+    with pytest.raises(ValueError, match="non-empty"):
+        cns_init.dismiss_hint(repo, "   ")
+    assert not cns_init.hints_state_path(repo).exists()
+
+    # CLI `cns hints dismiss <bad>` returns exit 2 and does not create/pollute hints_state.json.
+    p_bad = subprocess.run(
+        [
+            sys.executable,
+            str(FRAMEWORK / "epic.py"),
+            "hints",
+            "dismiss",
+            "not_a_real_hint",
+            "--repo",
+            str(repo),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert p_bad.returncode == 2
+    bad_payload = json.loads(p_bad.stdout)
+    assert bad_payload["ok"] is False and bad_payload["error"] == "invalid_hint_id"
+    assert not cns_init.hints_state_path(repo).exists()
+
+    # Valid "all" still works via CLI.
+    p_all = subprocess.run(
+        [
+            sys.executable,
+            str(FRAMEWORK / "epic.py"),
+            "hints",
+            "dismiss",
+            "all",
+            "--repo",
+            str(repo),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert p_all.returncode == 0, p_all.stderr or p_all.stdout
+    all_payload = json.loads(p_all.stdout)
+    assert all_payload["ok"] is True
+    assert set(all_payload["dismissed"]) == set(cns_init.JIT_HINT_CATALOG.keys())
+
+
+def test_cns_sim_main_accepts_micro_swarm_suite(capsys: pytest.CaptureFixture[str]) -> None:
+    import cns_sim
+
+    rc = cns_sim.main(["--suite", "micro_swarm", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["all_passed"] is True
+    assert out["suite"] == "micro_swarm"

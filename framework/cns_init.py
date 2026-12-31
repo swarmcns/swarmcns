@@ -3636,13 +3636,20 @@ def is_hint_dismissed(repo_root: Path | str, hint_id: str) -> bool:
 
 
 def dismiss_hint(repo_root: Path | str, hint_id: str) -> dict[str, Any]:
+    clean_id = str(hint_id).strip()
+    if not clean_id:
+        raise ValueError("hint_id must be a non-empty string or 'all'.")
+    if clean_id.lower() == "all":
+        targets = list(JIT_HINT_CATALOG.keys())
+    elif clean_id in JIT_HINT_CATALOG:
+        targets = [clean_id]
+    else:
+        valid = ", ".join(sorted(JIT_HINT_CATALOG.keys()))
+        raise ValueError(f"Unknown hint_id {clean_id!r}. Valid values: 'all', {valid}.")
     state = load_hints_state(repo_root)
     hints = dict(state.get("hints") or {})
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    targets = list(JIT_HINT_CATALOG.keys()) if str(hint_id).strip().lower() == "all" else [str(hint_id).strip()]
     for tid in targets:
-        if not tid:
-            continue
         cur = dict(hints.get(tid) or {})
         cur["dismissed"] = True
         cur["dismissed_at"] = now_iso

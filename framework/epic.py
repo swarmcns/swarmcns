@@ -28882,7 +28882,14 @@ def _main_bound(
                         print(_cns_scale_adv.format_scale_advisories_text(scale_advisories))
                 return 0
             if args.hints_cmd == "dismiss":
-                d_res = _cns_init_hn.dismiss_hint(hn_repo, args.hint_id)
+                try:
+                    d_res = _cns_init_hn.dismiss_hint(hn_repo, args.hint_id)
+                except ValueError as exc:
+                    if args.as_json:
+                        print(json.dumps({"ok": False, "error": "invalid_hint_id", "message": str(exc)}, indent=2))
+                    else:
+                        print(f"error: {exc}", file=sys.stderr)
+                    return 2
                 if args.as_json:
                     print(json.dumps(d_res, indent=2))
                 else:
@@ -29686,7 +29693,7 @@ def _main_bound(
                     agent=sc_agent,
                     epic=str(sc_epic_arg) if sc_epic_arg is not None else None,
                     allow_unread_directives=allow_unread_flag,
-                    interactive_cli=True,
+                    interactive_cli=_sc_board.is_interactive_human_cli(),
                 )
                 barrier_blocked = not bool(barrier_res.get("ok", True))
                 barrier_decision = str(barrier_res.get("decision") or "allow")

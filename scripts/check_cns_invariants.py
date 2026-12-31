@@ -158,15 +158,15 @@ def _rel(path: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT) -> str:
 
 
 def _stdlib_module_names() -> set[str]:
-    # Include tomllib (Python 3.11+ stdlib) when running on Python 3.10 where
-    # framework code guards `import tomllib` with a try/except ImportError fallback.
+    # Include tomllib (Python 3.11+ stdlib) and sre_parse (removed from Python 3.15+)
+    # when framework code guards imports with try/except ImportError compatibility fallbacks.
     names = getattr(sys, "stdlib_module_names", None)
     if names is not None:
-        return set(names) | {"tomllib"}
+        return set(names) | {"tomllib", "sre_parse"}
     import pkgutil
     import sysconfig
 
-    found = set(sys.builtin_module_names) | {"__future__", "msvcrt", "tomllib"}
+    found = set(sys.builtin_module_names) | {"__future__", "msvcrt", "tomllib", "sre_parse"}
     for key in ("stdlib", "platstdlib"):
         d = sysconfig.get_paths().get(key)
         if d:

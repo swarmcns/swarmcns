@@ -642,7 +642,7 @@ def test_watch_board_invokes_on_message_hook_end_to_end(tmp_path: Path) -> None:
 
 
 def test_neutral_shipped_rules_and_skills_parity() -> None:
-    forbidden_patterns = (r"\bATC\b", r"nova-repos-ATC", r"Novaslist", r"novaslist", r"nova@")
+    forbidden_patterns = (r"/Users/", r"C:\\Users\\", r"proprietary-ops")
     for rel in SHIPPED_RULE_AND_SKILL_FILES:
         path = REPO_ROOT / rel
         assert path.is_file(), f"Missing shipped file: {rel}"
@@ -873,3 +873,88 @@ def test_execute_on_message_hook_strips_newlines_and_tabs_from_env_vars(tmp_path
     dumped = json.loads(out_file.read_text(encoding="utf-8"))
     assert "\r" not in dumped["id"] and "\n" not in dumped["id"] and "\t" not in dumped["id"]
     assert "\r" not in dumped["kind"] and "\n" not in dumped["kind"] and "\t" not in dumped["kind"]
+
+
+def test_is_interactive_human_cli_and_ship_check_override_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import subprocess
+
+    class _FakeStdin(io.StringIO):
+        def __init__(self, tty: bool) -> None:
+            super().__init__("")
+            self._tty = tty
+
+        def isatty(self) -> bool:
+            return self._tty
+
+    for env_key in ("CNS_MCP_CLIENT", "EOS_MCP_CLIENT", "CNS_ACTOR_KIND", "CNS_AGENT_ID", "CI", "GITHUB_ACTIONS"):
+        monkeypatch.delenv(env_key, raising=False)
+
+    monkeypatch.setattr(sys, "stdin", _FakeStdin(True))
+    assert cns_board.is_interactive_human_cli() is True
+    assert cns_board._is_interactive_human_cli() is True
+
+    monkeypatch.setenv("CNS_ACTOR_KIND", "human")
+    assert cns_board.is_interactive_human_cli() is True
+    monkeypatch.delenv("CNS_ACTOR_KIND", raising=False)
+
+    # Non-TTY MUST return False.
+    monkeypatch.setattr(sys, "stdin", _FakeStdin(False))
+    assert cns_board.is_interactive_human_cli() is False
+
+    # Even with a TTY, every MCP/agent/CI marker MUST return False.
+    monkeypatch.setattr(sys, "stdin", _FakeStdin(True))
+    for k, v in (
+        ("CNS_MCP_CLIENT", "1"),
+        ("EOS_MCP_CLIENT", "1"),
+        ("CNS_ACTOR_KIND", "agent"),
+        ("CNS_AGENT_ID", "worker-1"),
+        ("CI", "true"),
+        ("GITHUB_ACTIONS", "true"),
+    ):
+        monkeypatch.setenv(k, v)
+        assert cns_board.is_interactive_human_cli() is False, f"{k}={v} must block interactive override"
+        monkeypatch.delenv(k, raising=False)
+
+    # Default interactive_cli=None in check_unread_hold_barrier uses is_interactive_human_cli().
+    repo = _init_git_repo(tmp_path / "barrier_nonint_repo")
+    cns_board.post_message(
+        repo,
+        from_agent="reviewer",
+        to="coordinator",
+        kind="directive",
+        priority="high",
+        message="Hold before pushing.",
+    )
+    monkeypatch.setenv("CNS_MCP_CLIENT", "1")
+    res_mcp = cns_board.check_unread_hold_barrier(repo, agent="coordinator", allow_unread_directives=True)
+    assert res_mcp["ok"] is False
+    assert res_mcp["exit_code"] == 12
+    assert res_mcp["decision"] == "block_unread_directive"
+
+    # Real non-TTY CLI subprocess running `cns ship-check --allow-unread-directives` MUST exit 12.
+    for env_override in ({}, {"CNS_MCP_CLIENT": "1"}, {"CI": "true"}):
+        env = dict(os.environ)
+        for ek in ("CNS_MCP_CLIENT", "EOS_MCP_CLIENT", "CNS_ACTOR_KIND", "CNS_AGENT_ID", "CI", "GITHUB_ACTIONS"):
+            env.pop(ek, None)
+        env.update(env_override)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "framework" / "epic.py"),
+                "ship-check",
+                "--repo",
+                str(repo),
+                "--agent",
+                "coordinator",
+                "--allow-unread-directives",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        assert proc.returncode == 12, f"env={env_override} stdout={proc.stdout!r} stderr={proc.stderr!r}"
