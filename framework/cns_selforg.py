@@ -928,6 +928,29 @@ def _inspect_single_repo_presence_readonly(
             "last_seen": str(entry.get("last_seen") or ""),
         }
 
+    sym_err = cns_cross_repo._validate_symlink_free(root)
+    if sym_err and not sym_err.startswith("Unable to inspect path "):
+        return {
+            "slug": slug,
+            "posture": peer_posture,
+            "runtime_kind": runtime_kind,
+            "exists": False,
+            "status": "missing",
+            "active_agent_count": 0,
+            "running_peer_count": 0,
+            "editing_peer_count": 0,
+            "idle_peer_count": 0,
+            "active_epic_count": 0,
+            "open_conflict_count": 0,
+            "runtime_busy": False,
+            "posture_redacted": True,
+            "last_seen": str(entry.get("last_seen") or ""),
+        }
+
+    peer_posture = _detect_repo_posture(root)
+    peer_rank = _posture_rank(peer_posture)
+    posture_redacted = peer_rank > caller_posture_rank
+
     amb_status: dict[str, Any] = {}
     pres_list: list[dict[str, Any]] = []
     try:
@@ -1184,15 +1207,40 @@ class SharedRuntimeLock:
                 exclude_repo=self.exclude_repo,
             )
             self.busy_check = busy_info
+            if not busy_info.get("ok"):
+                self.release()
+                raise SharedRuntimeLockError(
+                    f"Cannot verify sibling repo activity before upgrading shared runtime: {busy_info.get('error') or 'portfolio unreadable'}",
+                    reason_code="ERR_PORTFOLIO_UNREADABLE",
+                    lock_path=self.lock_path,
+                    busy_repos=list(busy_info.get("busy_repos") or []),
+                    remediation=(
+                        "Fix or inspect ~/.cns/portfolio.yaml before upgrading the shared runtime."
+                    ),
+                )
+            coord_stat = fleet_coordinator_status(global_home=self.home)
+            has_coord_conflict = bool(coord_stat.get("conflicts")) or not bool(coord_stat.get("ok", True))
+            has_registered_coord = (not has_coord_conflict) and bool(coord_stat.get("active_coordinators"))
             allowed, _action, reason = evaluate_selforg_coordinator_gate(
                 repo_count_gt_one=busy_info.get("checked_count", 0) > 1,
-                has_registered_coordinator=False,
-                has_overlapping_live_coordinator=False,
+                has_registered_coordinator=has_registered_coord,
+                has_overlapping_live_coordinator=has_coord_conflict,
                 sibling_runtime_busy=bool(busy_info.get("busy")),
                 force_override=self.force,
             )
             if not allowed:
                 self.release()
+                if has_coord_conflict:
+                    raise SharedRuntimeLockError(
+                        "Cannot upgrade shared SwarmCNS runtime while overlapping live coordinators conflict.",
+                        reason_code=reason,
+                        lock_path=self.lock_path,
+                        busy_repos=list(busy_info.get("busy_repos") or []),
+                        remediation=(
+                            "Resolve conflicting entries in ~/.cns/fleet_owners.json via "
+                            "`cns portfolio coordinator status` before upgrading."
+                        ),
+                    )
                 slugs = ", ".join(str(r.get("slug") or "?") for r in busy_info.get("busy_repos") or [])
                 raise SharedRuntimeLockError(
                     f"Cannot upgrade shared SwarmCNS runtime while sibling repo(s) are busy: {slugs}",
@@ -1283,8 +1331,24 @@ def peer_board_handoff(
             "error": f"Unknown portfolio repo slug: {target_slug}",
         }
 
+    dst_root_raw = Path(str(target_entry.get("abs_path") or target_entry.get("path") or ""))
+    if not str(dst_root_raw) or not dst_root_raw.exists() or not dst_root_raw.is_dir():
+        return {
+            "ok": False,
+            "reason_code": ERR_TARGET_REPO_NOT_FOUND,
+            "error": f"Target repo directory missing for slug {clean_slug}",
+        }
+    dst_sym_err = cns_cross_repo._validate_symlink_free(dst_root_raw)
+    if dst_sym_err and not dst_sym_err.startswith("Unable to inspect path "):
+        return {
+            "ok": False,
+            "reason_code": ERR_PRIV06_HANDOFF_BLOCKED,
+            "error": f"Unsafe target repo path for slug {clean_slug}: {dst_sym_err}",
+        }
+    dst_root = dst_root_raw.resolve()
+
     src_posture = _detect_repo_posture(src_root)
-    dst_posture = str(target_entry.get("posture") or "private_may_publish").lower()
+    dst_posture = _detect_repo_posture(dst_root)
     cross_to_more_public = _posture_rank(src_posture) > _posture_rank(dst_posture)
 
     leak_reason = _summary_contains_secret_or_private_path(clean_summary, check_pii=cross_to_more_public)
@@ -1295,14 +1359,6 @@ def peer_board_handoff(
             "error": f"PRIV-06 blocked handoff ({src_posture} -> {dst_posture}): {leak_reason}",
             "source_posture": src_posture,
             "target_posture": dst_posture,
-        }
-
-    dst_root = Path(str(target_entry.get("abs_path") or target_entry.get("path") or ""))
-    if not dst_root.is_dir():
-        return {
-            "ok": False,
-            "reason_code": ERR_TARGET_REPO_NOT_FOUND,
-            "error": f"Target repo directory missing for slug {clean_slug}",
         }
 
     src_slug = _sanitize_slug_token(src_root.name)
@@ -1430,7 +1486,7 @@ def fleet_coordinator_status(
     )
 
     matching: dict[str, Any] | None = None
-    if repo_slug:
+    if repo_slug and not conflicts:
         norm_target = _sanitize_slug_token(repo_slug)
         for item in active:
             if _scopes_overlap(list(item.get("scopes") or []), [norm_target]):
@@ -1715,12 +1771,22 @@ def route_pre_action(
     target_path: Path | None = cur_root
     target_is_current = True
 
+    target_symlink_rejected = False
     if target_repo is not None and str(target_repo).strip():
         cand = Path(target_repo).expanduser()
-        if cand.is_absolute():
+        cand_sym_err = cns_cross_repo._validate_symlink_free(cand)
+        if cand_sym_err and not cand_sym_err.startswith("Unable to inspect path "):
+            target_symlink_rejected = True
+            cand_resolved = None
+        elif cand.is_absolute():
             cand_resolved = cand.resolve()
         elif (cur_root / cand).exists():
-            cand_resolved = (cur_root / cand).resolve()
+            rel_sym_err = cns_cross_repo._validate_symlink_free(cur_root / cand)
+            if rel_sym_err and not rel_sym_err.startswith("Unable to inspect path "):
+                target_symlink_rejected = True
+                cand_resolved = None
+            else:
+                cand_resolved = (cur_root / cand).resolve()
         elif cand.exists():
             cand_resolved = cand.resolve()
         else:
@@ -1746,8 +1812,14 @@ def route_pre_action(
             target_path = cur_root
         elif norm_t in by_slug:
             mapped = Path(str(by_slug[norm_t].get("abs_path") or ""))
-            target_path = mapped
-            target_is_current = mapped.resolve() == cur_root if mapped.exists() else False
+            mapped_sym_err = cns_cross_repo._validate_symlink_free(mapped) if str(mapped) else None
+            if mapped_sym_err and not mapped_sym_err.startswith("Unable to inspect path "):
+                target_symlink_rejected = True
+                target_path = None
+                target_is_current = False
+            else:
+                target_path = mapped
+                target_is_current = mapped.resolve() == cur_root if mapped.exists() else False
         else:
             target_is_current = False
             target_path = None
@@ -1757,8 +1829,8 @@ def route_pre_action(
         global_home=global_home,
         now_ts=now,
     )
-    has_coord = coord_stat.get("matching_coordinator") is not None
     coord_conflict = bool(coord_stat.get("conflicts"))
+    has_coord = (not coord_conflict) and (coord_stat.get("matching_coordinator") is not None)
 
     amb_status: dict[str, Any] = {}
     pres_rows: list[dict[str, Any]] = []
@@ -1802,15 +1874,31 @@ def route_pre_action(
     )
 
     peer_ambient_summary: dict[str, Any] | None = None
-    if not target_is_current and target_path is not None and target_path.is_dir():
-        try:
-            peer_ambient_summary = cns_ambient.inspect_peer_ambient_readonly(
-                target_path,
-                exclude_private=True,
-                now_ts=now,
-            )
-        except Exception:  # noqa: BLE001
-            peer_ambient_summary = None
+    if (
+        not target_is_current
+        and not target_symlink_rejected
+        and target_path is not None
+        and target_path.is_dir()
+    ):
+        t_sym_err = cns_cross_repo._validate_symlink_free(target_path)
+        if t_sym_err and not t_sym_err.startswith("Unable to inspect path "):
+            target_symlink_rejected = True
+        else:
+            try:
+                peer_ambient_summary = cns_ambient.inspect_peer_ambient_readonly(
+                    target_path,
+                    exclude_private=True,
+                    now_ts=now,
+                )
+                if isinstance(peer_ambient_summary, dict):
+                    caller_posture = _detect_repo_posture(cur_root)
+                    target_posture = _detect_repo_posture(target_path)
+                    if _posture_rank(target_posture) > _posture_rank(caller_posture):
+                        peer_ambient_summary["active_agents"] = []
+                        peer_ambient_summary["active_stages"] = []
+                        peer_ambient_summary["posture_redacted"] = True
+            except Exception:  # noqa: BLE001
+                peer_ambient_summary = None
 
     actions_map: dict[str, list[str]] = {
         "EXECUTE_HERE": [
@@ -1836,8 +1924,21 @@ def route_pre_action(
         ],
     }
 
+    rec_actions = list(actions_map[verdict])
+    if coord_conflict:
+        touch_files_allowed = False
+        has_coord = False
+        reason_code = ERR_DUPLICATE_COORDINATOR_CONFLICT
+        rec_actions = [
+            a for a in rec_actions
+            if a not in ("proceed_local", "notify_fleet_coordinator")
+        ]
+    elif target_symlink_rejected:
+        touch_files_allowed = False
+        reason_code = "ERR_UNSAFE_TARGET_PATH"
+
     return {
-        "ok": not coord_conflict,
+        "ok": (not coord_conflict) and (not target_symlink_rejected),
         "verdict": verdict,
         "touch_files_allowed": touch_files_allowed,
         "reason_code": reason_code,
@@ -1849,7 +1950,7 @@ def route_pre_action(
         "has_fleet_coordinator": has_coord,
         "coordinator_conflict": coord_conflict,
         "coordinator_conflict_code": ERR_DUPLICATE_COORDINATOR_CONFLICT if coord_conflict else None,
-        "recommended_actions": actions_map[verdict],
+        "recommended_actions": rec_actions,
         "peer_ambient_summary": peer_ambient_summary,
     }
 

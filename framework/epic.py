@@ -13133,6 +13133,22 @@ def release_card(
                 )
         except Exception:  # noqa: BLE001
             pass
+        _rel_hook_is_priv = bool(
+            card_priv_rel
+            or cns_privacy.is_epic_in_private_stream(board_root, target_epic.root)
+            or cns_privacy.card_matches_private_policy(
+                visibility=card.opt("visibility"),
+                stream_id=card.opt("stream"),
+                tags=card.lst("tags"),
+                card_meta=card.meta,
+                repo_root=board_root,
+            )
+        )
+        _rel_hook_vis = (
+            card_scope_rel
+            if (card_scope_rel and card_scope_rel != "public")
+            else ("local_private" if _rel_hook_is_priv else "public")
+        )
         try:
             import cns_board as _eos_board
 
@@ -13162,7 +13178,8 @@ def release_card(
                             "epic": target_epic.name,
                             "card_id": card_id,
                             "agent": str(rel_agent or ""),
-                            "visibility": "public",
+                            "visibility": _rel_hook_vis,
+                            "is_private": bool(_rel_hook_is_priv),
                         },
                     )
                 except Exception:  # noqa: BLE001
@@ -13179,7 +13196,8 @@ def release_card(
                     "epic": target_epic.name,
                     "card_id": card_id,
                     "agent": str(rel_agent or ""),
-                    "visibility": "public",
+                    "visibility": _rel_hook_vis,
+                    "is_private": bool(_rel_hook_is_priv),
                 },
             )
         except Exception:  # noqa: BLE001
@@ -27050,7 +27068,7 @@ def build_parser(
         dec_list.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
         dec_list.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
-        dec_reg = dec_sub.add_parser("register", help="register a structured DEC-* decision in .eos-local/decision_ledger.json")
+        dec_reg = dec_sub.add_parser("register", help="register a structured DEC-* decision in .cns-local/decision_ledger.json")
         dec_reg.add_argument("id", help="DEC-* decision ID")
         dec_reg.add_argument("--title", required=True, help="decision title")
         dec_reg.add_argument("--epic", default="", help="optional epic ID")
@@ -28762,6 +28780,7 @@ def _main_bound(
         if args.cmd == "session":
             import cns_session as _cns_ses  # noqa: PLC0415
 
+            args.repo = _resolve_cli_repo_root(getattr(args, "repo", None))
             if str(getattr(args, "session_cmd", "") or "") == "title":
                 return int(_cns_ses.cmd_session_title(args))
             return 2
@@ -37421,14 +37440,39 @@ def _main_bound(
                     import cns_hooks as _cns_hooks_vf  # noqa: PLC0415
 
                     _vf_root = shared_epic.repo_root or find_repo_root(shared_epic.root) or shared_epic.root
+                    _vf_card_id = str(vres.get("card_id") or args.id)
+                    _vf_is_priv = bool(cns_privacy.is_epic_in_private_stream(_vf_root, shared_epic.root))
+                    _vf_vis = "local_private" if _vf_is_priv else "public"
+                    try:
+                        _vf_cards, _ = load_cards(shared_epic)
+                        _vf_card = _vf_cards.get(_vf_card_id)
+                        if _vf_card is not None:
+                            _vf_card_vis = str(_vf_card.opt("visibility") or "").strip().lower()
+                            if (
+                                _vf_card.meta.get("private") is True
+                                or cns_privacy.card_matches_private_policy(
+                                    visibility=_vf_card.opt("visibility"),
+                                    stream_id=_vf_card.opt("stream"),
+                                    tags=_vf_card.lst("tags"),
+                                    card_meta=_vf_card.meta,
+                                    repo_root=_vf_root,
+                                )
+                            ):
+                                _vf_is_priv = True
+                                _vf_vis = _vf_card_vis if (_vf_card_vis and _vf_card_vis != "public") else "local_private"
+                            elif _vf_card_vis and not _vf_is_priv:
+                                _vf_vis = _vf_card_vis
+                    except Exception:  # noqa: BLE001
+                        pass
                     _cns_hooks_vf.dispatch_repo_hook(
                         _vf_root,
                         "on_verify_fail",
                         {
                             "epic": shared_epic.name,
-                            "card_id": str(vres.get("card_id") or args.id),
+                            "card_id": _vf_card_id,
                             "exit_code": int(vres["exit_code"]),
-                            "visibility": "public",
+                            "visibility": _vf_vis,
+                            "is_private": _vf_is_priv,
                         },
                     )
                 except Exception:  # noqa: BLE001

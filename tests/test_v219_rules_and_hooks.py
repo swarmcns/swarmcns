@@ -698,3 +698,222 @@ def test_seeded_chaos_hooks_and_rules_never_escape_or_crash(tmp_path: Path) -> N
         assert decision in cns_hooks.HOOK_GATE_DECISIONS
         assert reason in cns_hooks.HOOK_GATE_REASON_CODES
         assert allowed == (decision == "allow")
+
+
+# ---------------------------------------------------------------------------
+# Cross-seam security & privacy regression tests (Worker 1 / w-fix-sec)
+# ---------------------------------------------------------------------------
+
+
+def test_multi_user_hooks_require_explicit_bool_trust_policy(tmp_path: Path) -> None:
+    repo = tmp_path / "mu_repo"
+    (repo / "cns").mkdir(parents=True)
+    _write_repo_config(
+        repo,
+        "team:\n  mode: multi_user\nhooks:\n  allow_in_multi_user: true\n",
+    )
+
+    # Without out-of-band .cns-local/policy.json, in-repo allow_in_multi_user CANNOT self-approve.
+    t1 = cns_hooks._evaluate_repo_trust_and_mode(repo)
+    assert t1["multi_user"] is True
+    assert t1["repo_trusted"] is False
+    assert t1["trust_reason"] == "multi_user_requires_trust_approval"
+
+    # Truthy non-boolean values ("false", "true", 1) must NOT grant trust.
+    pol_dir = repo / ".cns-local"
+    pol_dir.mkdir(parents=True)
+    (pol_dir / "policy.json").write_text(json.dumps({"hooks_trusted": "true"}), encoding="utf-8")
+    t2 = cns_hooks._evaluate_repo_trust_and_mode(repo)
+    assert t2["repo_trusted"] is False
+
+    (pol_dir / "policy.json").write_text(json.dumps({"hooks_trusted": 1}), encoding="utf-8")
+    t3 = cns_hooks._evaluate_repo_trust_and_mode(repo)
+    assert t3["repo_trusted"] is False
+
+    # Explicit boolean true in out-of-band policy.json grants trust.
+    (pol_dir / "policy.json").write_text(json.dumps({"hooks_trusted": True}), encoding="utf-8")
+    t4 = cns_hooks._evaluate_repo_trust_and_mode(repo)
+    assert t4["repo_trusted"] is True
+    assert t4["trust_reason"] == "multi_user_approved"
+
+
+def test_redact_payload_for_webhook_scrubs_secret_values_recursively() -> None:
+    # Build synthetic secret tokens dynamically to avoid static literal false positives.
+    gh_tok = "ghp_" + ("A1b2" * 9)
+    oa_tok = "sk-" + ("z9Y8" * 10)
+    payload = {
+        "note": f"leaked {gh_tok} inline",
+        "nested": {
+            "summary": f"backup {oa_tok}",
+            "items": [
+                ["deep", f"token={gh_tok}"],
+                ".cns-local/private/secret.md",
+                {"msg": f"inner {oa_tok}"},
+            ],
+        },
+        "safe_count": 3,
+    }
+    redacted = cns_hooks._redact_payload_for_webhook(payload)
+    blob = json.dumps(redacted)
+    assert gh_tok not in blob
+    assert oa_tok not in blob
+    assert ".cns-local/private" not in blob
+    assert redacted["nested"]["items"][1] == "[REDACTED_PRIVATE_PATH]"
+    assert redacted["safe_count"] == 3
+
+
+def test_load_hooks_config_resolves_relative_to_root_and_rejects_intermediate_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    other_cwd = tmp_path / "other_cwd"
+    (repo / "cns").mkdir(parents=True)
+    other_cwd.mkdir(parents=True)
+    cfg_file = repo / "cns" / "custom_hooks.yaml"
+    cfg_file.write_text(
+        "schema_version: 1\nenabled: true\nhooks: []\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(other_cwd)
+
+    res = cns_hooks.load_hooks_config(repo, config_path="cns/custom_hooks.yaml")
+    assert res["ok"] is True
+    assert res["enabled"] is True
+    assert res["source"] == "cns/custom_hooks.yaml"
+
+    # Intermediate symlink directory inside repo must be rejected (both relative & absolute).
+    real_dir = repo / "real_hooks"
+    real_dir.mkdir()
+    (real_dir / "h.yaml").write_text("schema_version: 1\nenabled: true\nhooks: []\n", encoding="utf-8")
+    link_dir = repo / "sym_hooks"
+    os.symlink(real_dir, link_dir)
+
+    res_rel_sym = cns_hooks.load_hooks_config(repo, config_path="sym_hooks/h.yaml")
+    assert res_rel_sym["ok"] is False
+    assert any("symlink" in e for e in res_rel_sym["errors"])
+
+    res_abs_sym = cns_hooks.load_hooks_config(repo, config_path=link_dir / "h.yaml")
+    assert res_abs_sym["ok"] is False
+    assert any("symlink" in e for e in res_abs_sym["errors"])
+
+
+def test_reflex_delegation_lifts_privacy_and_identity_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "pub_repo"
+    (repo / "cns").mkdir(parents=True)
+    _write_repo_config(repo, "privacy:\n  repo_posture: public\n")
+    (repo / "cns" / "cns_hooks.yaml").write_text(
+        "schema_version: 1\n"
+        "enabled: true\n"
+        "hooks:\n"
+        "  - id: rf-1\n"
+        "    event: on_card_done\n"
+        "    kind: reflex\n",
+        encoding="utf-8",
+    )
+
+    captured: dict[str, Any] = {}
+
+    def _fake_reflex_tick(root: Any, **kwargs: Any) -> dict[str, Any]:
+        captured["root"] = root
+        captured.update(kwargs)
+        return {"ok": True, "actions": []}
+
+    monkeypatch.setattr(cns_hooks._cns_reflex, "reflex_tick", _fake_reflex_tick)
+    monkeypatch.setattr(cns_hooks, "_check_action_policy_for_hook", lambda *a, **kw: (True, "ok"))
+
+    res = cns_hooks.dispatch_repo_hook(
+        repo,
+        "on_card_done",
+        payload={
+            "epic": "EPIC_099_SEC",
+            "card_id": "S1-01",
+            "visibility": "local_private",
+            "card_path": ".cns-local/private/EPIC_099_SEC/work/S1-01.md",
+            "is_private": True,
+        },
+        dry_run=True,
+    )
+    assert res["ok"] is True
+    assert captured["exclude_private"] is True
+    ev = captured["events"][0]
+    assert ev["epic_id"] == "EPIC_099_SEC"
+    assert ev["card_id"] == "S1-01"
+    assert ev["visibility"] == "local_private"
+    assert ev["card_path"] == ".cns-local/private/EPIC_099_SEC/work/S1-01.md"
+    assert ev["private"] is True
+
+
+def test_cns_hooks_yaml_in_preserved_unhashed_files() -> None:
+    import cns_trust
+
+    assert "cns_hooks.yaml" in cns_trust.PRESERVED_UNHASHED_EOS_FILES
+
+
+def test_epic_cli_decide_register_help_uses_cns_local(capsys: pytest.CaptureFixture[str]) -> None:
+    import epic
+
+    with pytest.raises(SystemExit) as exc:
+        epic.main(["decide", "--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    compact = "".join(line.strip() for line in out.splitlines())
+    assert ".cns-local/decision_ledger.json" in compact
+    assert ".eos-local/decision_ledger.json" not in compact
+
+
+def test_epic_verify_fail_hook_forwards_private_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import epic
+
+    repo = tmp_path / "priv_repo"
+    ep_root = repo / "internal" / "private" / "EPIC_001_PRV"
+    (repo / "cns").mkdir(parents=True)
+    (ep_root / "_cns" / "work").mkdir(parents=True)
+    (ep_root / "_cns" / "receipts").mkdir(parents=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "privacy:\n  repo_posture: private_may_publish\n",
+        encoding="utf-8",
+    )
+    card_text = (
+        "---\n"
+        "id: S1-01\n"
+        "title: Private check\n"
+        "status: in_progress\n"
+        "owner: tester\n"
+        "visibility: local_private\n"
+        "private: true\n"
+        "---\n"
+        "Body\n"
+    )
+    (ep_root / "_cns" / "work" / "S1-01.md").write_text(card_text, encoding="utf-8")
+
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def _capture_hook(root: Any, event: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        seen.append((event, dict(payload)))
+        return {"ok": True, "dispatched": 0}
+
+    monkeypatch.setattr(cns_hooks, "dispatch_repo_hook", _capture_hook)
+    rc = epic.main(
+        [
+            "verify",
+            "S1-01",
+            "--epic",
+            str(ep_root),
+            "--",
+            sys.executable,
+            "-c",
+            "raise SystemExit(7)",
+        ]
+    )
+    assert rc == 7
+    vf = [p for ev, p in seen if ev == "on_verify_fail"]
+    assert vf, f"expected on_verify_fail hook call, saw {seen}"
+    assert vf[0]["is_private"] is True
+    assert vf[0]["visibility"] == "local_private"

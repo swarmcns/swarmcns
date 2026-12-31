@@ -80,6 +80,14 @@ except ImportError:  # pragma: no cover
     except ImportError:  # pragma: no cover
         _cns_webhooks = None  # type: ignore[assignment]
 
+try:
+    import cns_secret_patterns as _cns_secret_patterns  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    try:
+        from . import cns_secret_patterns as _cns_secret_patterns  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover
+        _cns_secret_patterns = None  # type: ignore[assignment]
+
 REPO_LOCAL_RULES_REL_DIR = ".cns/rules"
 HOOK_CONFIG_CANDIDATES: tuple[str, ...] = (
     "cns/cns_hooks.yaml",
@@ -415,10 +423,7 @@ def _evaluate_repo_trust_and_mode(
         or pol_mode in ("untrusted", "read_only", "readonly", "quarantined")
         or trust_tier_raw in ("untrusted", "quarantined", "external", "peer_untrusted")
     )
-    pol_hooks_approved = bool(trust_pol.get("hooks_trusted")) or bool(
-        isinstance(hooks_cfg, Mapping) and hooks_cfg.get("allow_in_multi_user") is True
-        and bool(trust_pol.get("hooks_trusted", True))
-    )
+    pol_hooks_approved = trust_pol.get("hooks_trusted") is True
 
     if repo_trusted is not None:
         eff_trusted = bool(repo_trusted)
@@ -1063,20 +1068,81 @@ def load_hooks_config(
                 "errors": [f"{raw_cfg_path}: symlink rejected for hooks config"],
                 "warnings": [],
             }
-        try:
-            resolved = raw_cfg_path.resolve()
-            resolved.relative_to(root)
-        except (OSError, ValueError):
-            return {
-                "ok": False,
-                "enabled": False,
-                "source": str(raw_cfg_path),
-                "config_path": None,
-                "schema_version": 1,
-                "hooks": [],
-                "errors": [f"{raw_cfg_path}: hooks config escapes repo root"],
-                "warnings": [],
-            }
+        if not raw_cfg_path.is_absolute():
+            rel_ok, rel_reason, rel_resolved = _check_contained_rel_path(
+                root,
+                str(config_path).replace("\\", "/"),
+                require_exists=False,
+                require_file=False,
+            )
+            if not rel_ok or rel_resolved is None:
+                return {
+                    "ok": False,
+                    "enabled": False,
+                    "source": str(config_path),
+                    "config_path": None,
+                    "schema_version": 1,
+                    "hooks": [],
+                    "errors": [f"{config_path}: hooks config rejected ({rel_reason})"],
+                    "warnings": [],
+                }
+            resolved = rel_resolved
+        else:
+            try:
+                rel_parts = raw_cfg_path.relative_to(root).parts
+            except ValueError:
+                root_unres = Path(repo_root).expanduser()
+                try:
+                    rel_parts = raw_cfg_path.relative_to(root_unres).parts
+                except ValueError:
+                    try:
+                        resolved_abs = raw_cfg_path.resolve()
+                        rel_parts = resolved_abs.relative_to(root).parts
+                    except (OSError, ValueError):
+                        return {
+                            "ok": False,
+                            "enabled": False,
+                            "source": str(raw_cfg_path),
+                            "config_path": None,
+                            "schema_version": 1,
+                            "hooks": [],
+                            "errors": [f"{raw_cfg_path}: hooks config escapes repo root"],
+                            "warnings": [],
+                        }
+                    cur_check = raw_cfg_path
+                    while cur_check != cur_check.parent:
+                        if cur_check.is_symlink():
+                            return {
+                                "ok": False,
+                                "enabled": False,
+                                "source": str(raw_cfg_path),
+                                "config_path": None,
+                                "schema_version": 1,
+                                "hooks": [],
+                                "errors": [f"{raw_cfg_path}: hooks config rejected (symlink_rejected)"],
+                                "warnings": [],
+                            }
+                        if cur_check.resolve() == root:
+                            break
+                        cur_check = cur_check.parent
+            rel_ok, rel_reason, rel_resolved = _check_contained_rel_path(
+                root,
+                "/".join(rel_parts),
+                require_exists=False,
+                require_file=False,
+            )
+            if not rel_ok or rel_resolved is None:
+                return {
+                    "ok": False,
+                    "enabled": False,
+                    "source": str(raw_cfg_path),
+                    "config_path": None,
+                    "schema_version": 1,
+                    "hooks": [],
+                    "errors": [f"{raw_cfg_path}: hooks config rejected ({rel_reason})"],
+                    "warnings": [],
+                }
+            resolved = rel_resolved
         if not resolved.exists():
             return {
                 "ok": True,
@@ -1182,12 +1248,40 @@ def _payload_is_private(payload: Mapping[str, Any] | None) -> tuple[bool, str]:
     return (False, "public")
 
 
+def _redact_string_for_webhook(value: str) -> str:
+    """Redact private path markers, secret tokens, and PII from a string value."""
+    if _PRIVATE_PATH_MARKER_RE.search(value.replace("\\", "/")):
+        return "[REDACTED_PRIVATE_PATH]"
+    if _cns_secret_patterns is not None and hasattr(_cns_secret_patterns, "redact_secrets"):
+        try:
+            return str(_cns_secret_patterns.redact_secrets(value))
+        except Exception:
+            return "[REDACTED]"
+    return value
+
+
+def _redact_value_for_webhook(value: Any, *, depth: int = 0) -> Any:
+    """Recursively redact secrets/PII/private paths in nested dicts, lists, and strings."""
+    if depth > 6:
+        return "[REDACTED_DEPTH]"
+    if isinstance(value, Mapping):
+        return _redact_payload_for_webhook(value, depth=depth)
+    if isinstance(value, (list, tuple)):
+        return [
+            _redact_value_for_webhook(item, depth=depth + 1)
+            for item in value[:50]
+        ]
+    if isinstance(value, str):
+        return _redact_string_for_webhook(value)
+    return value
+
+
 def _redact_payload_for_webhook(
     payload: Mapping[str, Any] | None,
     *,
     depth: int = 0,
 ) -> dict[str, Any]:
-    """Recursively strip secrets/PII keys from outbound webhook payloads (PRIV-06)."""
+    """Recursively strip secrets/PII keys and value patterns from outbound webhook payloads (PRIV-06)."""
     if not isinstance(payload, Mapping) or depth > 6:
         return {}
     out: dict[str, Any] = {}
@@ -1196,19 +1290,7 @@ def _redact_payload_for_webhook(
         if _SENSITIVE_PAYLOAD_KEY_RE.search(ks):
             out[ks] = "[REDACTED]"
             continue
-        if isinstance(v, Mapping):
-            out[ks] = _redact_payload_for_webhook(v, depth=depth + 1)
-        elif isinstance(v, list):
-            out[ks] = [
-                _redact_payload_for_webhook(item, depth=depth + 1)
-                if isinstance(item, Mapping)
-                else ("[REDACTED]" if isinstance(item, str) and _PRIVATE_PATH_MARKER_RE.search(item.replace("\\", "/")) else item)
-                for item in v[:50]
-            ]
-        elif isinstance(v, str) and _PRIVATE_PATH_MARKER_RE.search(v.replace("\\", "/")):
-            out[ks] = "[REDACTED_PRIVATE_PATH]"
-        else:
-            out[ks] = v
+        out[ks] = _redact_value_for_webhook(v, depth=depth + 1)
     return out
 
 
@@ -1574,10 +1656,34 @@ def dispatch_repo_hook(
                 all_ok = False
             else:
                 try:
+                    is_priv_ev, _priv_ev_reason = _payload_is_private(eff_payload)
+                    rf_event: dict[str, Any] = {
+                        "type": clean_event,
+                        "payload": dict(eff_payload),
+                        "hook_id": hook["id"],
+                    }
+                    epic_val = eff_payload.get("epic_id")
+                    if epic_val is None or not str(epic_val).strip():
+                        epic_val = eff_payload.get("epic")
+                    if epic_val is not None and str(epic_val).strip():
+                        rf_event["epic_id"] = str(epic_val).strip()
+                    for _lift_k in ("card_id", "visibility", "card_path"):
+                        _lv = eff_payload.get(_lift_k)
+                        if _lv is not None and str(_lv).strip():
+                            rf_event[_lift_k] = str(_lv).strip()
+                    if is_priv_ev:
+                        rf_event["private"] = True
+                    hook_vis = str(hook.get("visibility") or "public").strip().lower()
+                    eff_exclude_private = bool(
+                        hook.get("exclude_private") is True
+                        or trust_info["posture"] in _PUBLIC_POSTURES
+                        or (not _is_private_vis(hook_vis) and is_priv_ev)
+                    )
                     rf_res = _cns_reflex.reflex_tick(
                         root,
-                        events=[{"type": clean_event, "payload": dict(eff_payload), "hook_id": hook["id"]}],
+                        events=[rf_event],
                         dry_run=bool(dry_run or hook.get("reflex_dry_run", False)),
+                        exclude_private=eff_exclude_private,
                         kill_switch_active=eff_kill,
                         trust_tier="trusted_owner" if trust_info["repo_trusted"] else "untrusted",
                     )

@@ -783,3 +783,176 @@ def test_seeded_chaos_concurrent_selforg_preserves_invariants(tmp_path: Path) ->
             p = ghome / fn
             if p.exists():
                 assert stat.S_IMODE(p.stat().st_mode) == 0o600
+
+
+# ---------------------------------------------------------------------------
+# Cross-seam security & privacy regression tests (Worker 1 / w-fix-sec)
+# ---------------------------------------------------------------------------
+
+
+def test_route_pre_action_rejects_symlink_target_and_redacts_stricter_posture(
+    tmp_path: Path,
+) -> None:
+    ghome = tmp_path / "global_cns"
+    pub_repo = _make_repo(tmp_path, "pub-caller", posture="public")
+    priv_repo = _make_repo(tmp_path, "priv-target", posture="local_only")
+    cns_selforg.auto_register_repo(pub_repo, global_home=ghome)
+    cns_selforg.auto_register_repo(priv_repo, global_home=ghome)
+
+    now = time.time()
+    cns_ambient.acquire_ambient_lease(
+        priv_repo,
+        session_id="sess-priv",
+        agent="secret-agent",
+        paths=["src/secret.py"],
+        intent="verifying confidential gate",
+        ttl_seconds=600,
+        now_ts=now,
+    )
+
+    res = cns_selforg.route_pre_action(
+        pub_repo,
+        target_slug="priv-target",
+        global_home=ghome,
+        now_ts=now,
+    )
+    assert res["ok"] is True
+    assert res["verdict"] == "ROUTE_CROSS_REPO"
+    pa = res["peer_ambient_summary"]
+    assert pa is not None
+    assert pa["busy"] is True
+    assert pa["posture_redacted"] is True
+    assert pa["active_agents"] == []
+    assert pa["active_stages"] == []
+
+    # Symlinked target repo path must fail closed
+    link_target = tmp_path / "symlink-repo"
+    os.symlink(priv_repo, link_target)
+    sym_res = cns_selforg.route_pre_action(
+        pub_repo,
+        target_repo=link_target,
+        global_home=ghome,
+        now_ts=now,
+    )
+    assert sym_res["ok"] is False
+    assert sym_res["touch_files_allowed"] is False
+    assert sym_res["reason_code"] == "ERR_UNSAFE_TARGET_PATH"
+    assert sym_res["peer_ambient_summary"] is None
+
+
+def test_peer_board_handoff_and_presence_use_live_repo_posture(
+    tmp_path: Path,
+) -> None:
+    ghome = tmp_path / "global_cns"
+    src_repo = _make_repo(tmp_path, "src-priv", posture="local_only")
+    dst_repo = _make_repo(tmp_path, "dst-target", posture="local_only")
+    cns_selforg.auto_register_repo(src_repo, global_home=ghome)
+    cns_selforg.auto_register_repo(dst_repo, global_home=ghome)
+
+    # Flip dst-target live posture to PUBLIC without updating stale portfolio.yaml cache.
+    (dst_repo / "cns" / "cns_repo_config.yaml").write_text(
+        "privacy:\n  repo_posture: public\n",
+        encoding="utf-8",
+    )
+    handoff = cns_selforg.peer_board_handoff(
+        src_repo,
+        "dst-target",
+        from_agent="w-test",
+        summary="check .cns-local/private/dossier.md please",
+        global_home=ghome,
+    )
+    assert handoff["ok"] is False
+    assert handoff["reason_code"] == cns_selforg.ERR_PRIV06_HANDOFF_BLOCKED
+    assert handoff["target_posture"] == "public"
+
+    # Now register a repo cached as public, then tighten it live to local_only and verify presence redacts.
+    strict_repo = _make_repo(tmp_path, "strict-now", posture="public")
+    cns_selforg.auto_register_repo(strict_repo, global_home=ghome)
+    (strict_repo / "cns" / "cns_repo_config.yaml").write_text(
+        "privacy:\n  repo_posture: local_only\n",
+        encoding="utf-8",
+    )
+    cns_board.record_presence(
+        strict_repo,
+        agent="w-priv",
+        session_id="s-priv",
+        epic="EPIC_SECRET",
+        status="active",
+    )
+    pres = cns_selforg.collect_portfolio_presence(
+        global_home=ghome,
+        current_repo=dst_repo,
+    )
+    row = next(r for r in pres["repos"] if r["slug"] == "strict-now")
+    assert row["posture"] == "local_only"
+    assert row["posture_redacted"] is True
+
+
+def test_coordinator_conflict_clears_matching_and_clamps_lock_and_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ghome = tmp_path / "global_cns"
+    ghome.mkdir(parents=True)
+    repo_a = _make_repo(tmp_path, "repo-a", posture="public")
+    repo_b = _make_repo(tmp_path, "repo-b", posture="public")
+    cns_selforg.auto_register_repo(repo_a, global_home=ghome)
+    cns_selforg.auto_register_repo(repo_b, global_home=ghome)
+
+    now = time.time()
+    conflicting_doc = {
+        "coordinators": [
+            {
+                "coordinator_id": "coord-1",
+                "board_dir": str(tmp_path / "b1"),
+                "scopes": ["repo-a"],
+                "pid": os.getpid(),
+                "expires_at_ts": now + 3600,
+                "heartbeat_ts": now,
+            },
+            {
+                "coordinator_id": "coord-2",
+                "board_dir": str(tmp_path / "b2"),
+                "scopes": ["repo-a"],
+                "pid": os.getpid(),
+                "expires_at_ts": now + 3600,
+                "heartbeat_ts": now,
+            },
+        ]
+    }
+    owners_path = ghome / "fleet_owners.json"
+    owners_path.write_text(json.dumps(conflicting_doc), encoding="utf-8")
+    os.chmod(owners_path, 0o600)
+
+    # fleet_coordinator_status clears matching_coordinator when conflicts exist.
+    st = cns_selforg.fleet_coordinator_status(repo_slug="repo-a", global_home=ghome, now_ts=now)
+    assert st["ok"] is False
+    assert st["conflicts"]
+    assert st["matching_coordinator"] is None
+
+    # route_pre_action clamps touch_files_allowed, has_fleet_coordinator, and recommended_actions.
+    verdict = cns_selforg.route_pre_action(repo_a, global_home=ghome, now_ts=now)
+    assert verdict["ok"] is False
+    assert verdict["coordinator_conflict"] is True
+    assert verdict["touch_files_allowed"] is False
+    assert verdict["has_fleet_coordinator"] is False
+    assert verdict["reason_code"] == cns_selforg.ERR_DUPLICATE_COORDINATOR_CONFLICT
+    assert "proceed_local" not in verdict["recommended_actions"]
+    assert "notify_fleet_coordinator" not in verdict["recommended_actions"]
+
+    # SharedRuntimeLock.acquire(check_busy=True) rejects overlapping live coordinators.
+    lock = cns_selforg.SharedRuntimeLock(global_home=ghome, check_busy=True, force=True)
+    with pytest.raises(cns_selforg.SharedRuntimeLockError) as exc_info:
+        lock.acquire()
+    assert exc_info.value.reason_code == cns_selforg.ERR_DUPLICATE_COORDINATOR_CONFLICT
+
+    # SharedRuntimeLock.acquire(check_busy=True) fails closed when busy_info["ok"] is False.
+    monkeypatch.setattr(
+        cns_selforg,
+        "check_sibling_runtime_busy",
+        lambda **kwargs: {"ok": False, "busy": False, "busy_repos": [], "checked_count": 0, "error": "boom"},
+    )
+    lock2 = cns_selforg.SharedRuntimeLock(global_home=ghome, check_busy=True, force=True)
+    with pytest.raises(cns_selforg.SharedRuntimeLockError) as exc_info2:
+        lock2.acquire()
+    assert exc_info2.value.reason_code == "ERR_PORTFOLIO_UNREADABLE"

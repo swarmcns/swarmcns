@@ -184,6 +184,7 @@ PRESERVED_UNHASHED_EOS_FILES: frozenset[str] = frozenset(
         OFFICIAL_SIGNERS_FILENAME,
         "cns_repo_config.yaml",
         "cns_local_streams.yaml",
+        "cns_hooks.yaml",
         "eos_repo_config.yaml",
         "eos_local_streams.yaml",
         "ENV_PREFIX",

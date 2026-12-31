@@ -384,11 +384,15 @@ def _resolve_repo_prefix(repo_root: Path | None, explicit_prefix: str | None) ->
     if repo_root is None:
         return ""
     try:
+        eff_root = cns_board.resolve_primary_repo_root(repo_root)
+    except Exception:  # noqa: BLE001
+        eff_root = repo_root
+    try:
         import cns_config  # noqa: PLC0415
     except ImportError:  # pragma: no cover - package-relative fallback
         from . import cns_config  # type: ignore[no-redef]  # noqa: PLC0415
     try:
-        cfg = cns_config.load_repo_config(repo_root=repo_root)
+        cfg = cns_config.load_repo_config(repo_root=eff_root)
     except Exception:  # noqa: BLE001
         return ""
     if not isinstance(cfg, dict):
@@ -908,15 +912,25 @@ def set_session_title(
             stream=stream,
         )
 
-    presence_res = _update_presence_session_title(
-        repo_root,
-        title=final_title,
-        client_id=resolved_client,
-        agent=agent,
-        session_id=session_id,
-        scope_expand=scope_expand,
-        env=src_env,
+    env_ro = (
+        str(src_env.get("CNS_READ_ONLY", "")).strip() == "1"
+        or str(src_env.get("CNS_FORCED_READONLY", "")).strip() == "1"
     )
+    if adapter.get("ok") is False or env_ro:
+        presence_res = {
+            "updated": False,
+            "reason": "adapter_failed" if adapter.get("ok") is False else "read_only_env",
+        }
+    else:
+        presence_res = _update_presence_session_title(
+            repo_root,
+            title=final_title,
+            client_id=resolved_client,
+            agent=agent,
+            session_id=session_id,
+            scope_expand=scope_expand,
+            env=src_env,
+        )
 
     overall_ok = bool(adapter.get("ok", True))
     return {

@@ -733,3 +733,89 @@ def test_cmd_session_title_cli_handler(tmp_path: Path, capsys: pytest.CaptureFix
     assert cns_session.cmd_session_title(bad_ns) == 2
     err_payload = json.loads(capsys.readouterr().out)
     assert err_payload["ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# Cross-seam regression tests (Worker 1 / w-fix-sec)
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_repo_prefix_from_subdirectory(tmp_path: Path) -> None:
+    repo = _init_cns_repo(tmp_path)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "session:\n  title_prefix: SUBPFX\n",
+        encoding="utf-8",
+    )
+    sub = repo / "src" / "pkg" / "deep"
+    sub.mkdir(parents=True)
+    assert cns_session.apply_title_prefix("Fix Bug", repo_root=sub) == "SUBPFX - Fix Bug"
+
+
+def test_set_session_title_skips_presence_on_adapter_error_or_readonly(tmp_path: Path) -> None:
+    repo = _init_cns_repo(tmp_path)
+    pres_path = repo / ".cns-board" / "presence.json"
+
+    # Adapter failure (ok=False) must NOT write presence.json.
+    bad = cns_session.set_session_title(
+        "Blocked",
+        repo_root=repo,
+        client="antigravity",
+        env={
+            "ANTIGRAVITY_LS_ADDRESS": "https://evil.example.com",
+            "ANTIGRAVITY_CSRF_TOKEN": "tok-secret-1234",
+            "ANTIGRAVITY_CONVERSATION_ID": "conv-abc",
+        },
+    )
+    assert bad["ok"] is False
+    assert bad["presence_updated"] is False
+    assert bad["presence"]["reason"] == "adapter_failed"
+    assert not pres_path.exists()
+
+    # CNS_READ_ONLY=1 must skip presence.json write even when adapter succeeds.
+    ro = cns_session.set_session_title(
+        "Readonly Title",
+        repo_root=repo,
+        client="cursor",
+        env={"CNS_READ_ONLY": "1"},
+    )
+    assert ro["ok"] is True
+    assert ro["presence_updated"] is False
+    assert ro["presence"]["reason"] == "read_only_env"
+    assert not pres_path.exists()
+
+    # CNS_FORCED_READONLY=1 must also skip presence.json write.
+    fro = cns_session.set_session_title(
+        "Forced Readonly Title",
+        repo_root=repo,
+        client="cursor",
+        env={"CNS_FORCED_READONLY": "1"},
+    )
+    assert fro["ok"] is True
+    assert fro["presence_updated"] is False
+    assert fro["presence"]["reason"] == "read_only_env"
+    assert not pres_path.exists()
+
+
+def test_epic_cli_session_title_resolves_repo_root_from_subdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import epic
+
+    repo = _init_cns_repo(tmp_path)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "session:\n  title_prefix: CLISUB\n",
+        encoding="utf-8",
+    )
+    sub = repo / "nested" / "dir"
+    sub.mkdir(parents=True)
+    monkeypatch.chdir(sub)
+
+    rc = epic.main(["session", "title", "Nested Call", "--client", "cursor", "--no-osc", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["title"] == "CLISUB - Nested Call"
+    assert payload["presence_updated"] is True
+    assert (repo / ".cns-board" / "presence.json").is_file()
