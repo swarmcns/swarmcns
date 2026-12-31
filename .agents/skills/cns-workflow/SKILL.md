@@ -39,7 +39,7 @@ Intra-swarm workers use their native IDE board; coordinators use `.cns-board/`. 
 python3 cns/epic.py board presence
 python3 cns/epic.py board post --to-epic <EPIC_ID> --priority high --kind directive --message "<update>"
 ```
-Antigravity's `PreInvocation` hook surfaces unread messages each turn; `claim`/`release`/`verify`/`checkpoint` also check. For non-hook IDEs or long runs, watch and ack race-free:
+Antigravity's `PreInvocation` hook surfaces unread messages each turn; `claim`/`release`/`verify`/`checkpoint` also check. On waiting, Sentinel-chained, or long-running chats (and non-hook IDEs), arm the background OS event-driven (`kqueue`/`inotify` with live `presence.json` heartbeat) watcher and ack race-free:
 ```sh
 python3 cns/epic.py board read --for coordinator --unread
 python3 cns/epic.py board watch --agent coordinator --epic <EPIC_ID> --wake-on-message
@@ -47,18 +47,19 @@ python3 cns/epic.py board ack --agent coordinator --up-to <MSG-ID>
 ```
 Offer optional `--role program-lead` only for 2+ concurrent or Sentinel-chained swarms without one active; first turn posts `--from program-lead --role program-lead --to @all --priority high --kind directive`.
 
-## 5. Pre-Push Gate (1 Call)
-Run all 7 strict gates (`check-pr`, `stale --strict`, `gc --shipped`, `check-privacy`, `validate --strict`, `check-rules`, unread `board` directives) in one command:
+## 5. Pre-Push Gate & Unread-HOLD Barrier (Exit `12`)
+Run all 7 strict gates (`check-pr`, `stale --strict`, `gc --shipped`, `check-privacy`, `validate --strict`, `check-rules`, and the Unread-HOLD Barrier) in one command:
 ```sh
 python3 cns/epic.py ship-check --strict --json
 ```
-Re-run affected gates after post-verify edits; run `epic.py audit-public --strict` before flipping a private repo public and `epic.py doctor --no-global --strict` for isolated diagnostics. Keep escape flags strictly CLI/human.
+The Unread-HOLD Barrier exits **`12`** when `.cns-board/control.json` is paused or any unread `HOLD` signal / high-priority `directive` is waiting (override is interactive-CLI-only and never allowed when paused or non-interactive). Re-run affected gates after post-verify edits; run `epic.py audit-public --strict` before flipping a private repo public and `epic.py doctor --no-global --strict` for isolated diagnostics. Keep escape flags strictly CLI/human.
 
-## 6. Sandbox-Safe `/swarm` Protocol & Summaries
-1. Pre-install shared deps once on main (`node_modules` symlinked RO).
-2. Keep `share` workers sandbox-only; run network/TCP/E2E tests after merge.
-3. Arm a 5m watchdog (`TimerCondition: "any"`) when workers are active.
-4. Post a `--kind handoff --priority high` board message before setting a chained Sentinel `READY`.
-5. Pair epic/spec/release IDs with a 1-sentence plain-English summary, key bullets, clickable link (`http://127.0.0.1:8765/#epic=<EPIC_ID>`), and `cns status --epic specs/<EPIC_ID>`.
+## 6. Finish What You Started, Sandbox-Safe `/swarm` & Summaries
+1. **Finish What You Started:** Resolve small/medium polish, cleanup, and sibling fixes before shipping — zero trailing optional polish deferrals (do now, card durably with `depends_on:`, or decline explicitly).
+2. Pre-install shared deps once on main (`node_modules` symlinked RO).
+3. Keep `share` workers sandbox-only; run network/TCP/E2E tests after merge.
+4. Arm a 5m watchdog (`TimerCondition: "any"`) when workers are active.
+5. Post a `--kind handoff --priority high` board message before setting a chained Sentinel `READY`.
+6. Pair epic/spec/release IDs with a 1-sentence plain-English summary, key bullets, clickable link (`http://127.0.0.1:8765/#epic=<EPIC_ID>`), and `cns status --epic specs/<EPIC_ID>`.
 
 For specialized commands (`pod`, `cortex`, `merge-train`, `frontier`, `hub`, `a2a`, `models`, `recall`), see `cns --help` and `docs/handbooks/`.

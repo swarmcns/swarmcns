@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import copy
+import ctypes
 import errno
 import fnmatch
 import functools
@@ -35,6 +36,8 @@ import json
 import os
 import re
 import secrets
+import select
+import shlex
 import signal
 import socket
 import stat
@@ -188,6 +191,24 @@ VALID_PRESENCE_ROLES = ("coordinator", "worker", "standalone", "program-lead", "
 EXIT_NEW_BOARD_MESSAGE = 12
 EXIT_NEW_INBOX_DROP = 13
 EXIT_CARD_RELEASED = 14
+DEFAULT_WATCHER_HEARTBEAT_INTERVAL_SECONDS = 15.0
+DEFAULT_WATCHER_HEARTBEAT_TTL_SECONDS = 90.0
+VALID_SHIP_CHECK_UNREAD_HOLD_DECISIONS: tuple[str, ...] = (
+    "allow",
+    "block_paused",
+    "block_unread_hold",
+    "block_unread_directive",
+    "allow_human_override",
+)
+_REAL_TIME_SLEEP = time.sleep
+_HOLD_CONTROL_SIGNAL_RE = re.compile(r"\[CONTROL\s*->\s*BOTS:\s*HOLD\]", re.IGNORECASE)
+_HOLD_DIRECTIVE_WORD_RE = re.compile(r"(?:^|[\s(\[!:;,])HOLD(?:$|[\s)\]:;,.\-—])")
+_UNTRUSTED_HOOK_TIERS: frozenset[str] = frozenset({
+    "untrusted_external",
+    "untrusted",
+    "quarantined",
+    "unverified_micro_swarm",
+})
 MAX_BOARD_EVENTS = 500
 VALID_CARD_EVENT_TYPES = ("card_freed", "card_unblocked")
 MIN_INBOX_POLL_INTERVAL_SECONDS = 5.0
@@ -3591,6 +3612,18 @@ def _upsert_presence_unlocked(
         "started_at": (existing or {}).get("started_at") or now_str,
         "last_seen": now_str,
     }
+    if existing:
+        existing_wpid = existing.get("watcher_pid")
+        if existing.get("board_watcher_active") and _is_pid_alive(existing_wpid):
+            record["board_watcher_active"] = True
+            record["watcher_pid"] = int(existing_wpid)
+            record["watcher_agent"] = str(existing.get("watcher_agent") or clean_agent)
+            record["last_heartbeat"] = existing.get("last_heartbeat") or now_str
+        elif "board_watcher_active" in existing:
+            record["board_watcher_active"] = False
+            record["watcher_pid"] = None
+            record["watcher_agent"] = None
+            record["last_heartbeat"] = None
     if not record["uid"]:
         record.pop("uid", None)
     if status in ("released", "offline"):
@@ -3836,14 +3869,258 @@ def get_epic_phase(repo_root: Path | str, epic: str) -> dict[str, Any] | None:
     return None
 
 
+def _is_pid_alive(pid: Any) -> bool:
+    """Return True if ``pid`` is a positive integer naming a live OS process."""
+    if isinstance(pid, bool) or pid is None:
+        return False
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _watcher_heartbeat_is_live(
+    rec: dict[str, Any],
+    *,
+    now: datetime | None = None,
+    heartbeat_ttl_seconds: float = DEFAULT_WATCHER_HEARTBEAT_TTL_SECONDS,
+) -> bool:
+    """Return True iff ``rec`` records an active watcher heartbeat with a live PID and fresh timestamp."""
+    if not bool(rec.get("board_watcher_active")):
+        return False
+    if not _is_pid_alive(rec.get("watcher_pid")):
+        return False
+    hb = _parse_iso(rec.get("last_heartbeat"))
+    if hb is None:
+        return False
+    ref_now = now or _utc_now()
+    cutoff = ref_now - timedelta(seconds=max(1.0, float(heartbeat_ttl_seconds)))
+    return hb >= cutoff
+
+
+def _prune_watcher_heartbeats_unlocked(
+    sessions: dict[str, dict[str, Any]],
+    *,
+    now: datetime | None = None,
+    heartbeat_ttl_seconds: float = DEFAULT_WATCHER_HEARTBEAT_TTL_SECONDS,
+) -> int:
+    """Clear dead/expired watcher heartbeats from ``sessions`` in-place; drop dead watcher-only entries."""
+    ref_now = now or _utc_now()
+    pruned = 0
+    for key in list(sessions.keys()):
+        rec = sessions.get(key)
+        if not isinstance(rec, dict):
+            continue
+        if not bool(rec.get("board_watcher_active")):
+            continue
+        if _watcher_heartbeat_is_live(rec, now=ref_now, heartbeat_ttl_seconds=heartbeat_ttl_seconds):
+            continue
+        pruned += 1
+        if bool(rec.get("watcher_only")):
+            sessions.pop(key, None)
+        else:
+            rec["board_watcher_active"] = False
+            rec["watcher_pid"] = None
+            rec["watcher_agent"] = None
+            rec["last_heartbeat"] = None
+    return pruned
+
+
+def _load_presence_direct_unlocked(bdir: Path) -> dict[str, dict[str, Any]]:
+    """Read ``presence.json`` directly from disk (for lock-held heartbeat mutations)."""
+    path = _presence_path(bdir)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    if not isinstance(sessions, dict):
+        return {}
+    return {str(k): dict(v) for k, v in sessions.items() if isinstance(v, dict)}
+
+
+def prune_dead_watcher_heartbeats(
+    repo_root: Path | str,
+    *,
+    heartbeat_ttl_seconds: float = DEFAULT_WATCHER_HEARTBEAT_TTL_SECONDS,
+) -> int:
+    """Prune dead-PID or expired board watcher heartbeats from ``.cns-board/presence.json``."""
+    root = resolve_primary_repo_root(repo_root)
+    with board_lock(root) as bdir:
+        if not _presence_path(bdir).is_file():
+            return 0
+        sessions = _load_presence_direct_unlocked(bdir)
+        pruned = _prune_watcher_heartbeats_unlocked(
+            sessions, heartbeat_ttl_seconds=heartbeat_ttl_seconds
+        )
+        if pruned > 0:
+            _save_presence_unlocked(bdir, sessions)
+        return pruned
+
+
+def _find_presence_key_for_watcher(
+    sessions: dict[str, dict[str, Any]],
+    *,
+    clean_agent: str,
+    eff_host: str,
+    watcher_pid: int | None = None,
+) -> str | None:
+    if watcher_pid is not None:
+        for k, rec in sessions.items():
+            if (
+                str(rec.get("watcher_agent") or rec.get("agent") or "") == clean_agent
+                and rec.get("watcher_pid") == watcher_pid
+            ):
+                return k
+    for k, rec in sessions.items():
+        if rec.get("agent") == clean_agent and rec.get("host") == eff_host:
+            return k
+    for k, rec in sessions.items():
+        if rec.get("agent") == clean_agent:
+            return k
+    return None
+
+
+def _register_watcher_heartbeat(
+    root: Path,
+    *,
+    clean_agent: str,
+    role: str | None = None,
+    epic: str | None = None,
+    heartbeat_ttl_seconds: float = DEFAULT_WATCHER_HEARTBEAT_TTL_SECONDS,
+) -> str:
+    """Atomically register this process as an active board watcher in ``presence.json``."""
+    pid = int(os.getpid())
+    eff_host = _current_host()
+    now = _utc_now()
+    now_str = _utc_iso(now)
+    with board_lock(root) as bdir:
+        sessions = _load_presence_direct_unlocked(bdir)
+        _prune_watcher_heartbeats_unlocked(
+            sessions, now=now, heartbeat_ttl_seconds=heartbeat_ttl_seconds
+        )
+        key = _find_presence_key_for_watcher(
+            sessions, clean_agent=clean_agent, eff_host=eff_host, watcher_pid=pid
+        )
+        if key is not None and key in sessions:
+            rec = dict(sessions[key])
+            rec["board_watcher_active"] = True
+            rec["watcher_pid"] = pid
+            rec["watcher_agent"] = clean_agent
+            rec["last_heartbeat"] = now_str
+            if rec.get("watcher_only"):
+                rec["last_seen"] = now_str
+                rec["status"] = "active"
+            if epic and not rec.get("epic"):
+                rec["epic"] = epic
+            sessions[key] = rec
+        else:
+            key = f"watcher:{clean_agent}@{eff_host}:{pid}"
+            sessions[key] = {
+                "key": key,
+                "agent": clean_agent,
+                "role": _normalize_role(role) or "standalone",
+                "host": eff_host,
+                "epic": epic,
+                "status": "active",
+                "watcher_only": True,
+                "board_watcher_active": True,
+                "watcher_pid": pid,
+                "watcher_agent": clean_agent,
+                "last_heartbeat": now_str,
+                "started_at": now_str,
+                "last_seen": now_str,
+            }
+        _save_presence_unlocked(bdir, sessions)
+        return key
+
+
+def _refresh_watcher_heartbeat(
+    root: Path,
+    *,
+    watcher_key: str,
+    clean_agent: str,
+) -> None:
+    """Refresh ``last_heartbeat`` for this watcher PID if it still owns ``watcher_key``."""
+    pid = int(os.getpid())
+    now_str = _utc_iso()
+    with board_lock(root) as bdir:
+        if not _presence_path(bdir).is_file():
+            return
+        sessions = _load_presence_direct_unlocked(bdir)
+        rec = sessions.get(watcher_key)
+        if not isinstance(rec, dict):
+            return
+        if rec.get("watcher_pid") != pid:
+            return
+        rec = dict(rec)
+        rec["board_watcher_active"] = True
+        rec["watcher_agent"] = clean_agent
+        rec["last_heartbeat"] = now_str
+        if rec.get("watcher_only"):
+            rec["last_seen"] = now_str
+        sessions[watcher_key] = rec
+        _save_presence_unlocked(bdir, sessions)
+
+
+def _clear_watcher_heartbeat(
+    root: Path,
+    *,
+    watcher_key: str,
+    heartbeat_ttl_seconds: float = DEFAULT_WATCHER_HEARTBEAT_TTL_SECONDS,
+) -> None:
+    """Clear this watcher PID's heartbeat from ``presence.json`` without clobbering peer watchers."""
+    pid = int(os.getpid())
+    with board_lock(root) as bdir:
+        if not _presence_path(bdir).is_file():
+            return
+        sessions = _load_presence_direct_unlocked(bdir)
+        changed = _prune_watcher_heartbeats_unlocked(
+            sessions, heartbeat_ttl_seconds=heartbeat_ttl_seconds
+        ) > 0
+        rec = sessions.get(watcher_key)
+        if isinstance(rec, dict) and rec.get("watcher_pid") == pid:
+            if bool(rec.get("watcher_only")):
+                sessions.pop(watcher_key, None)
+            else:
+                rec = dict(rec)
+                rec["board_watcher_active"] = False
+                rec["watcher_pid"] = None
+                rec["watcher_agent"] = None
+                rec["last_heartbeat"] = None
+                sessions[watcher_key] = rec
+            changed = True
+        if changed:
+            _save_presence_unlocked(bdir, sessions)
+
+
 def list_presence(
     repo_root: Path | str,
     *,
     ttl_seconds: int = DEFAULT_PRESENCE_TTL_SECONDS,
+    heartbeat_ttl_seconds: float = DEFAULT_WATCHER_HEARTBEAT_TTL_SECONDS,
     include_inactive: bool = False,
     exclude_private: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return active (non-expired) presence entries sorted by most recently seen."""
+    """Return active (non-expired) presence entries sorted by most recently seen.
+
+    Dead-PID and expired watcher heartbeats are pruned cleanly from the returned view
+    (and dead ``watcher_only`` rows are omitted when ``include_inactive=False``) so
+    ``board presence`` reports accurate live listeners even on read-only repos.
+    """
     root = resolve_primary_repo_root(repo_root)
     bdir = board_dir(root)
     if not _presence_path(bdir).is_file():
@@ -3853,11 +4130,28 @@ def list_presence(
     sessions = _load_presence_unlocked(bdir)
     out: list[dict[str, Any]] = []
     for rec in sessions.values():
-        seen = _parse_iso(rec.get("last_seen"))
+        enriched = dict(rec)
+        watcher_marked = bool(enriched.get("board_watcher_active"))
+        watcher_live = (
+            _watcher_heartbeat_is_live(
+                enriched, now=now, heartbeat_ttl_seconds=heartbeat_ttl_seconds
+            )
+            if watcher_marked
+            else False
+        )
+        if watcher_marked and not watcher_live:
+            enriched["board_watcher_active"] = False
+            enriched["watcher_pid"] = None
+            enriched["watcher_agent"] = None
+            enriched["last_heartbeat"] = None
+            if bool(enriched.get("watcher_only")) and not include_inactive:
+                continue
+        seen = _parse_iso(enriched.get("last_seen"))
         is_fresh = seen is not None and seen >= cutoff
-        is_active = rec.get("status") in ("active", "paused") and is_fresh
+        is_active = enriched.get("status") in ("active", "paused") and is_fresh
+        if watcher_marked and not watcher_live and bool(enriched.get("watcher_only")):
+            is_active = False
         if include_inactive or is_active:
-            enriched = dict(rec)
             enriched.setdefault("role", "standalone")
             enriched["is_active"] = is_active
             enriched["age_seconds"] = max(0, int((now - seen).total_seconds())) if seen else None
@@ -9684,6 +9978,212 @@ def _scoped_events_stat_sig(bdir: Path) -> tuple[Any, ...]:
     return (root_st.st_mtime_ns, root_st.st_ino, tuple(entries))
 
 
+class _BoardFileEventWaiter:
+    """Zero-subprocess OS filesystem event waiter with kqueue/inotify/stat-poll backends.
+
+    Uses ``select.kqueue`` (``EVFILT_VNODE``) on macOS/BSD, Linux ``inotify`` via
+    ``ctypes`` libc when available, and clean ``time.sleep`` stat-gated polling
+    everywhere else (including when tests monkeypatch ``time.sleep``).
+    """
+
+    _IN_NONBLOCK = 0o4000
+    _IN_CLOEXEC = 0o2000000
+    _IN_WATCH_MASK = (
+        0x00000002  # IN_MODIFY
+        | 0x00000004  # IN_ATTRIB
+        | 0x00000008  # IN_CLOSE_WRITE
+        | 0x00000040  # IN_MOVED_FROM
+        | 0x00000080  # IN_MOVED_TO
+        | 0x00000100  # IN_CREATE
+        | 0x00000200  # IN_DELETE
+        | 0x00000400  # IN_DELETE_SELF
+        | 0x00000800  # IN_MOVE_SELF
+    )
+
+    def __init__(self, paths: Sequence[Path], *, allow_os_events: bool = True) -> None:
+        self._paths: list[Path] = [Path(p) for p in paths]
+        self._kq: Any = None
+        self._kq_fds: dict[str, int] = {}
+        self._inotify_fd: int | None = None
+        self._inotify_libc: Any = None
+        self._inotify_wds: dict[str, int] = {}
+        self.backend = "stat_poll"
+        if allow_os_events and time.sleep is _REAL_TIME_SLEEP:
+            if not self._init_kqueue():
+                self._init_inotify()
+
+    def _init_kqueue(self) -> bool:
+        if not hasattr(select, "kqueue") or not hasattr(select, "KQ_FILTER_VNODE"):
+            return False
+        try:
+            kq = select.kqueue()
+        except OSError:
+            return False
+        self._kq = kq
+        self._sync_kqueue_watches()
+        if self._kq_fds:
+            self.backend = "kqueue"
+            return True
+        try:
+            kq.close()
+        except OSError:
+            pass
+        self._kq = None
+        return False
+
+    def _sync_kqueue_watches(self) -> None:
+        if self._kq is None:
+            return
+        fflags = (
+            getattr(select, "KQ_NOTE_WRITE", 0)
+            | getattr(select, "KQ_NOTE_EXTEND", 0)
+            | getattr(select, "KQ_NOTE_ATTRIB", 0)
+            | getattr(select, "KQ_NOTE_RENAME", 0)
+            | getattr(select, "KQ_NOTE_DELETE", 0)
+            | getattr(select, "KQ_NOTE_LINK", 0)
+        )
+        open_flags = getattr(os, "O_EVTONLY", os.O_RDONLY)
+        for p in self._paths:
+            key = str(p)
+            if not p.exists():
+                old_fd = self._kq_fds.pop(key, None)
+                if old_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(old_fd)
+                continue
+            if key in self._kq_fds:
+                continue
+            try:
+                fd = os.open(key, open_flags)
+            except OSError:
+                continue
+            try:
+                ev = select.kevent(
+                    fd,
+                    filter=select.KQ_FILTER_VNODE,
+                    flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                    fflags=fflags,
+                )
+                self._kq.control([ev], 0, 0)
+                self._kq_fds[key] = fd
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    def _init_inotify(self) -> bool:
+        if not sys.platform.startswith("linux"):
+            return False
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            if hasattr(libc, "inotify_init1"):
+                fd = int(libc.inotify_init1(self._IN_NONBLOCK | self._IN_CLOEXEC))
+            elif hasattr(libc, "inotify_init"):
+                fd = int(libc.inotify_init())
+            else:
+                return False
+            if fd < 0:
+                return False
+        except OSError:
+            return False
+        self._inotify_libc = libc
+        self._inotify_fd = fd
+        self._sync_inotify_watches()
+        if self._inotify_wds:
+            self.backend = "inotify"
+            return True
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        self._inotify_fd = None
+        self._inotify_libc = None
+        return False
+
+    def _sync_inotify_watches(self) -> None:
+        if self._inotify_fd is None or self._inotify_libc is None:
+            return
+        for p in self._paths:
+            key = str(p)
+            if key in self._inotify_wds or not p.exists():
+                continue
+            try:
+                wd = int(
+                    self._inotify_libc.inotify_add_watch(
+                        self._inotify_fd, os.fsencode(key), self._IN_WATCH_MASK
+                    )
+                )
+            except OSError:
+                continue
+            if wd >= 0:
+                self._inotify_wds[key] = wd
+
+    def wait(self, timeout_seconds: float) -> bool:
+        """Wait up to ``timeout_seconds``; return True if an OS filesystem event fired."""
+        wait_for = max(0.01, float(timeout_seconds))
+        if time.sleep is not _REAL_TIME_SLEEP:
+            time.sleep(wait_for)
+            return False
+        if self.backend == "kqueue" and self._kq is not None:
+            self._sync_kqueue_watches()
+            try:
+                events = self._kq.control(None, 8, wait_for)
+            except OSError:
+                self.close()
+                time.sleep(wait_for)
+                return False
+            if events:
+                note_reset = getattr(select, "KQ_NOTE_RENAME", 0) | getattr(select, "KQ_NOTE_DELETE", 0)
+                drop_fds = {int(ev.ident) for ev in events if int(ev.fflags) & note_reset}
+                if drop_fds:
+                    for key in list(self._kq_fds.keys()):
+                        fd = self._kq_fds[key]
+                        if fd in drop_fds:
+                            self._kq_fds.pop(key, None)
+                            with contextlib.suppress(OSError):
+                                os.close(fd)
+                    self._sync_kqueue_watches()
+                return True
+            return False
+        if self.backend == "inotify" and self._inotify_fd is not None:
+            self._sync_inotify_watches()
+            try:
+                ready, _, _ = select.select([self._inotify_fd], [], [], wait_for)
+            except OSError:
+                self.close()
+                time.sleep(wait_for)
+                return False
+            if ready:
+                while True:
+                    try:
+                        chunk = os.read(self._inotify_fd, 4096)
+                        if not chunk:
+                            break
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        break
+                self._sync_inotify_watches()
+                return True
+            return False
+        time.sleep(wait_for)
+        return False
+
+    def close(self) -> None:
+        for fd in list(self._kq_fds.values()):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        self._kq_fds.clear()
+        if self._kq is not None:
+            with contextlib.suppress(OSError):
+                self._kq.close()
+            self._kq = None
+        if self._inotify_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self._inotify_fd)
+            self._inotify_fd = None
+        self._inotify_wds.clear()
+        self._inotify_libc = None
+        self.backend = "stat_poll"
+
+
 def _watch_board_wake_on_message(
     root: Path,
     bdir: Path,
@@ -9709,6 +10209,9 @@ def _watch_board_wake_on_message(
     viewer_scope: str | None = None,
     topology_file: Path | str | None = None,
     allow_owner_override: bool = True,
+    heartbeat_interval: float = DEFAULT_WATCHER_HEARTBEAT_INTERVAL_SECONDS,
+    heartbeat_ttl_seconds: float = DEFAULT_WATCHER_HEARTBEAT_TTL_SECONDS,
+    register_heartbeat: bool = True,
 ) -> tuple[int, dict[str, Any]]:
     ctrl_path = _control_path(bdir)
     msgs_path = _messages_path(bdir)
@@ -9716,6 +10219,10 @@ def _watch_board_wake_on_message(
     events_path = _events_path(bdir)
     presence_path = _presence_path(bdir)
     eff_wt = worktree_path if worktree_path is not None else root
+    eff_hb_interval = max(0.05, float(heartbeat_interval))
+    watcher_key: str | None = None
+    waiter: _BoardFileEventWaiter | None = None
+    active_backend = "stat_poll"
 
     topo_ctx: dict[str, Any] | None = None
     if wake_on_message:
@@ -9759,282 +10266,648 @@ def _watch_board_wake_on_message(
         poll_scoped_events and registry is None and not _has_configured_storage_mounts(root)
     )
 
-    # Stat BEFORE reading so a concurrent write between stat and read is never
-    # masked by recording a post-write stat signature for pre-write contents.
-    last_ctrl_sig = _file_stat_sig(ctrl_path)
-    last_msgs_sig = _file_stat_sig(msgs_path)
-    last_cursors_sig = _file_stat_sig(cursors_path)
-    last_events_sig = _file_stat_sig(events_path) if wake_on_release else None
-    last_presence_sig = _file_stat_sig(presence_path) if wake_on_release else None
-    last_scoped_events_sig = (
-        _scoped_events_stat_sig(bdir) if use_local_scoped_stat else None
-    )
-    ctrl = _load_control_readonly(ctrl_path)
-    messages = _filter_msgs_for_viewer(_read_messages_readonly(msgs_path))
-    cursors = _load_cursors_unlocked(bdir)
-    events = _load_visible_events() if wake_on_release else []
-    presence = _load_presence_unlocked(bdir) if wake_on_release else {}
-    was_paused = bool(ctrl.get("paused"))
-    baseline_event_seq = int(since_event_seq) if since_event_seq is not None else 0
-    baseline_seq_by_scope: dict[str, int] = {}
-    if since_event_seq is None:
-        for _ev in events:
-            _ev_scope = _event_effective_scope(_ev)
-            _ev_seq = int(_ev.get("seq") or 0)
-            if _ev_seq > baseline_seq_by_scope.get(_ev_scope, 0):
-                baseline_seq_by_scope[_ev_scope] = _ev_seq
-    active_git_op = None if (not wake_on_release or ignore_git_op) else detect_active_git_op(eff_wt)
-    deferred_by_git_op = bool(active_git_op)
+    if register_heartbeat and eff_viewer.can_see("local_private") and eff_timeout > 0.0:
+        with contextlib.suppress(OSError, ValueError):
+            watcher_key = _register_watcher_heartbeat(
+                root,
+                clean_agent=clean_agent,
+                role=role,
+                epic=epic_id,
+                heartbeat_ttl_seconds=heartbeat_ttl_seconds,
+            )
 
-    eff_inbox_poll = max(MIN_INBOX_POLL_INTERVAL_SECONDS, float(inbox_poll_interval))
-    # #1 Inbox drops are always local_private; suppress inbox watching for uncleared viewers.
-    eff_watch_inbox = bool(watch_inbox and eff_viewer.can_see("local_private"))
-    inbox_work_dir: Path | None = None
-    last_inbox_sig: tuple[int, int, int] | None = None
-    baseline_inbox_files: set[str] = set()
-    next_inbox_check = float("inf")
-    if eff_watch_inbox:
-        inbox_work_dir = _resolve_triage_inbox_work_dir_no_subproc(root)
-        last_inbox_sig = _stat_inbox_work_dir(inbox_work_dir)
-        baseline_inbox_files = _list_inbox_drop_filenames(inbox_work_dir)
-        next_inbox_check = time.monotonic() + eff_inbox_poll
-
-    def _wake_payload(unread: list[dict[str, Any]], control_state: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        cur_epoch = int(control_state.get("pause_epoch") or 0)
-        return (
-            EXIT_NEW_BOARD_MESSAGE,
-            {
-                "status": "NEW_BOARD_MESSAGE",
-                "event": "NEW_BOARD_MESSAGE",
-                "exit_code": EXIT_NEW_BOARD_MESSAGE,
-                "agent": clean_agent,
-                "count": len(unread),
-                "messages": unread,
-                "paused": bool(control_state.get("paused")),
-                "pause_epoch": cur_epoch,
-                "control": control_state,
-            },
+    try:
+        # Stat BEFORE reading so a concurrent write between stat and read is never
+        # masked by recording a post-write stat signature for pre-write contents.
+        last_ctrl_sig = _file_stat_sig(ctrl_path)
+        last_msgs_sig = _file_stat_sig(msgs_path)
+        last_cursors_sig = _file_stat_sig(cursors_path)
+        last_events_sig = _file_stat_sig(events_path) if wake_on_release else None
+        last_presence_sig = _file_stat_sig(presence_path) if wake_on_release else None
+        last_scoped_events_sig = (
+            _scoped_events_stat_sig(bdir) if use_local_scoped_stat else None
         )
+        ctrl = _load_control_readonly(ctrl_path)
+        messages = _filter_msgs_for_viewer(_read_messages_readonly(msgs_path))
+        cursors = _load_cursors_unlocked(bdir)
+        events = _load_visible_events() if wake_on_release else []
+        presence = _load_presence_unlocked(bdir) if wake_on_release else {}
+        was_paused = bool(ctrl.get("paused"))
+        baseline_event_seq = int(since_event_seq) if since_event_seq is not None else 0
+        baseline_seq_by_scope: dict[str, int] = {}
+        if since_event_seq is None:
+            for _ev in events:
+                _ev_scope = _event_effective_scope(_ev)
+                _ev_seq = int(_ev.get("seq") or 0)
+                if _ev_seq > baseline_seq_by_scope.get(_ev_scope, 0):
+                    baseline_seq_by_scope[_ev_scope] = _ev_seq
+        active_git_op = None if (not wake_on_release or ignore_git_op) else detect_active_git_op(eff_wt)
+        deferred_by_git_op = bool(active_git_op)
 
-    def _inbox_wake_payload(new_filenames: list[str], control_state: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        assert inbox_work_dir is not None
-        drops = _extract_fenced_inbox_drop_metadata(inbox_work_dir, new_filenames)
-        cur_epoch = int(control_state.get("pause_epoch") or 0)
-        return (
-            EXIT_NEW_INBOX_DROP,
-            {
-                "status": "NEW_INBOX_DROP",
-                "event": "NEW_INBOX_DROP",
-                "exit_code": EXIT_NEW_INBOX_DROP,
-                "agent": clean_agent,
-                "count": len(drops),
-                "drops": drops,
-                "notices": [d["fenced_notice"] for d in drops],
-                "quarantined": True,
-                "auto_dispatch": False,
-                "paused": bool(control_state.get("paused")),
-                "pause_epoch": cur_epoch,
-                "control": control_state,
-            },
-        )
+        eff_inbox_poll = max(MIN_INBOX_POLL_INTERVAL_SECONDS, float(inbox_poll_interval))
+        # #1 Inbox drops are always local_private; suppress inbox watching for uncleared viewers.
+        eff_watch_inbox = bool(watch_inbox and eff_viewer.can_see("local_private"))
+        inbox_work_dir: Path | None = None
+        last_inbox_sig: tuple[int, int, int] | None = None
+        baseline_inbox_files: set[str] = set()
+        next_inbox_check = float("inf")
+        if eff_watch_inbox:
+            inbox_work_dir = _resolve_triage_inbox_work_dir_no_subproc(root)
+            last_inbox_sig = _stat_inbox_work_dir(inbox_work_dir)
+            baseline_inbox_files = _list_inbox_drop_filenames(inbox_work_dir)
+            next_inbox_check = time.monotonic() + eff_inbox_poll
 
-    def _release_wake_payload(matched_events: list[dict[str, Any]], control_state: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        cur_epoch = int(control_state.get("pause_epoch") or 0)
-        latest = matched_events[-1]
-        return (
-            EXIT_CARD_RELEASED,
-            {
-                "status": "CARD_RELEASED",
-                "event": str(latest.get("event") or "card_freed").upper(),
-                "exit_code": EXIT_CARD_RELEASED,
-                "agent": clean_agent,
-                "card_id": latest.get("card_id"),
-                "epic": latest.get("epic"),
-                "count": len(matched_events),
-                "events": matched_events,
-                "latest_event": latest,
-                "seq": int(latest.get("seq") or 0),
-                "paused": bool(control_state.get("paused")),
-                "pause_epoch": cur_epoch,
-                "control": control_state,
-            },
-        )
+        watch_paths: list[Path] = [bdir, ctrl_path, msgs_path, cursors_path]
+        if wake_on_release:
+            watch_paths.extend([events_path, presence_path])
+        if eff_watch_inbox and inbox_work_dir is not None:
+            watch_paths.append(inbox_work_dir)
+        waiter = _BoardFileEventWaiter(watch_paths, allow_os_events=(eff_timeout > 0.0))
+        active_backend = waiter.backend
 
-    def _check_release_ready() -> tuple[int, dict[str, Any]] | None:
-        if not wake_on_release:
-            return None
-        if since_event_seq is not None:
-            matches = _match_release_events(
+        def _wake_payload(unread: list[dict[str, Any]], control_state: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            cur_epoch = int(control_state.get("pause_epoch") or 0)
+            return (
+                EXIT_NEW_BOARD_MESSAGE,
+                {
+                    "status": "NEW_BOARD_MESSAGE",
+                    "event": "NEW_BOARD_MESSAGE",
+                    "exit_code": EXIT_NEW_BOARD_MESSAGE,
+                    "agent": clean_agent,
+                    "count": len(unread),
+                    "messages": unread,
+                    "paused": bool(control_state.get("paused")),
+                    "pause_epoch": cur_epoch,
+                    "watcher_backend": active_backend,
+                    "control": control_state,
+                },
+            )
+
+        def _inbox_wake_payload(new_filenames: list[str], control_state: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            assert inbox_work_dir is not None
+            drops = _extract_fenced_inbox_drop_metadata(inbox_work_dir, new_filenames)
+            cur_epoch = int(control_state.get("pause_epoch") or 0)
+            return (
+                EXIT_NEW_INBOX_DROP,
+                {
+                    "status": "NEW_INBOX_DROP",
+                    "event": "NEW_INBOX_DROP",
+                    "exit_code": EXIT_NEW_INBOX_DROP,
+                    "agent": clean_agent,
+                    "count": len(drops),
+                    "drops": drops,
+                    "notices": [d["fenced_notice"] for d in drops],
+                    "quarantined": True,
+                    "auto_dispatch": False,
+                    "paused": bool(control_state.get("paused")),
+                    "pause_epoch": cur_epoch,
+                    "watcher_backend": active_backend,
+                    "control": control_state,
+                },
+            )
+
+        def _release_wake_payload(matched_events: list[dict[str, Any]], control_state: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            cur_epoch = int(control_state.get("pause_epoch") or 0)
+            latest = matched_events[-1]
+            return (
+                EXIT_CARD_RELEASED,
+                {
+                    "status": "CARD_RELEASED",
+                    "event": str(latest.get("event") or "card_freed").upper(),
+                    "exit_code": EXIT_CARD_RELEASED,
+                    "agent": clean_agent,
+                    "card_id": latest.get("card_id"),
+                    "epic": latest.get("epic"),
+                    "count": len(matched_events),
+                    "events": matched_events,
+                    "latest_event": latest,
+                    "seq": int(latest.get("seq") or 0),
+                    "paused": bool(control_state.get("paused")),
+                    "pause_epoch": cur_epoch,
+                    "watcher_backend": active_backend,
+                    "control": control_state,
+                },
+            )
+
+        def _check_release_ready() -> tuple[int, dict[str, Any]] | None:
+            if not wake_on_release:
+                return None
+            if since_event_seq is not None:
+                matches = _match_release_events(
+                    events,
+                    card_id=card_id,
+                    epic_id=epic_id,
+                    min_seq=baseline_event_seq,
+                )
+                if matches:
+                    return _release_wake_payload(matches, ctrl)
+                return None
+            new_matches = _match_release_events(
                 events,
                 card_id=card_id,
                 epic_id=epic_id,
-                min_seq=baseline_event_seq,
+                min_seq_by_scope=baseline_seq_by_scope,
             )
-            if matches:
-                return _release_wake_payload(matches, ctrl)
+            if new_matches:
+                return _release_wake_payload(new_matches, ctrl)
+            if card_id:
+                hist_matches = _match_release_events(events, card_id=card_id, epic_id=epic_id, min_seq=0)
+                if hist_matches and not _is_card_actively_claimed_in_presence(presence, card_id, epic_id=epic_id):
+                    return _release_wake_payload([hist_matches[-1]], ctrl)
             return None
-        new_matches = _match_release_events(
-            events,
-            card_id=card_id,
-            epic_id=epic_id,
-            min_seq_by_scope=baseline_seq_by_scope,
-        )
-        if new_matches:
-            return _release_wake_payload(new_matches, ctrl)
-        if card_id:
-            hist_matches = _match_release_events(events, card_id=card_id, epic_id=epic_id, min_seq=0)
-            if hist_matches and not _is_card_actively_claimed_in_presence(presence, card_id, epic_id=epic_id):
-                return _release_wake_payload([hist_matches[-1]], ctrl)
-        return None
 
-    if wake_on_message:
-        unread = _find_unread_for_wake(
-            bdir,
-            root,
-            clean_agent=clean_agent,
-            msgs=messages,
-            cursors=cursors,
-            since_msg_id=since_msg_id,
-            epic_id=epic_id,
-            topo_ctx=topo_ctx,
-        )
-        if unread:
-            return _wake_payload(unread, ctrl)
+        if wake_on_message:
+            unread = _find_unread_for_wake(
+                bdir,
+                root,
+                clean_agent=clean_agent,
+                msgs=messages,
+                cursors=cursors,
+                since_msg_id=since_msg_id,
+                epic_id=epic_id,
+                topo_ctx=topo_ctx,
+            )
+            if unread:
+                return _wake_payload(unread, ctrl)
 
-    if wake_on_release and active_git_op is None:
-        ready_rel = _check_release_ready()
-        if ready_rel is not None:
-            return ready_rel
+        if wake_on_release and active_git_op is None:
+            ready_rel = _check_release_ready()
+            if ready_rel is not None:
+                return ready_rel
 
-    deadline = time.monotonic() + eff_timeout
-    while True:
-        now_mono = time.monotonic()
-        remaining = deadline - now_mono
-        if remaining <= 0:
-            break
-        sleep_cap = min(eff_poll, remaining)
-        if eff_watch_inbox and next_inbox_check > now_mono:
-            sleep_cap = min(sleep_cap, max(0.01, next_inbox_check - now_mono))
-        time.sleep(sleep_cap)
+        deadline = time.monotonic() + eff_timeout
+        next_heartbeat = time.monotonic() + eff_hb_interval
+        while True:
+            now_mono = time.monotonic()
+            remaining = deadline - now_mono
+            if remaining <= 0:
+                break
+            sleep_cap = min(eff_poll, remaining)
+            if eff_watch_inbox and next_inbox_check > now_mono:
+                sleep_cap = min(sleep_cap, max(0.01, next_inbox_check - now_mono))
+            if watcher_key is not None and next_heartbeat > now_mono:
+                sleep_cap = min(sleep_cap, max(0.01, next_heartbeat - now_mono))
+            waiter.wait(sleep_cap)
 
-        cur_ctrl_sig = _file_stat_sig(ctrl_path)
-        cur_msgs_sig = _file_stat_sig(msgs_path)
-        cur_cursors_sig = _file_stat_sig(cursors_path)
-        cur_events_sig = _file_stat_sig(events_path) if wake_on_release else None
-        cur_presence_sig = _file_stat_sig(presence_path) if wake_on_release else None
-        cur_scoped_events_sig = (
-            _scoped_events_stat_sig(bdir) if use_local_scoped_stat else None
-        )
-        board_changed = not (
-            cur_ctrl_sig == last_ctrl_sig
-            and cur_msgs_sig == last_msgs_sig
-            and cur_cursors_sig == last_cursors_sig
-            and (
-                not wake_on_release
-                or (
-                    cur_events_sig == last_events_sig
-                    and cur_presence_sig == last_presence_sig
-                    and cur_scoped_events_sig == last_scoped_events_sig
+            if watcher_key is not None and time.monotonic() >= next_heartbeat:
+                next_heartbeat = time.monotonic() + eff_hb_interval
+                with contextlib.suppress(OSError, ValueError):
+                    _refresh_watcher_heartbeat(root, watcher_key=watcher_key, clean_agent=clean_agent)
+                    if wake_on_release:
+                        last_presence_sig = _file_stat_sig(presence_path)
+
+            cur_ctrl_sig = _file_stat_sig(ctrl_path)
+            cur_msgs_sig = _file_stat_sig(msgs_path)
+            cur_cursors_sig = _file_stat_sig(cursors_path)
+            cur_events_sig = _file_stat_sig(events_path) if wake_on_release else None
+            cur_presence_sig = _file_stat_sig(presence_path) if wake_on_release else None
+            cur_scoped_events_sig = (
+                _scoped_events_stat_sig(bdir) if use_local_scoped_stat else None
+            )
+            board_changed = not (
+                cur_ctrl_sig == last_ctrl_sig
+                and cur_msgs_sig == last_msgs_sig
+                and cur_cursors_sig == last_cursors_sig
+                and (
+                    not wake_on_release
+                    or (
+                        cur_events_sig == last_events_sig
+                        and cur_presence_sig == last_presence_sig
+                        and cur_scoped_events_sig == last_scoped_events_sig
+                    )
                 )
             )
-        )
-        events_reloaded_this_tick = False
-        if board_changed:
-            msgs_or_cursors_changed = False
-            if cur_ctrl_sig != last_ctrl_sig:
-                ctrl = _load_control_readonly(ctrl_path)
-                last_ctrl_sig = cur_ctrl_sig
-            if wake_on_message and cur_msgs_sig != last_msgs_sig:
-                messages = _filter_msgs_for_viewer(_read_messages_readonly(msgs_path))
-                last_msgs_sig = cur_msgs_sig
-                msgs_or_cursors_changed = True
-            if wake_on_message and cur_cursors_sig != last_cursors_sig:
-                cursors = _load_cursors_unlocked(bdir)
-                last_cursors_sig = cur_cursors_sig
-                msgs_or_cursors_changed = True
-            if wake_on_message and msgs_or_cursors_changed:
-                unread = _find_unread_for_wake(
-                    bdir,
-                    root,
-                    clean_agent=clean_agent,
-                    msgs=messages,
-                    cursors=cursors,
-                    since_msg_id=since_msg_id,
-                    epic_id=epic_id,
-                    topo_ctx=topo_ctx,
-                )
-                if unread:
-                    return _wake_payload(unread, ctrl)
-            if wake_on_release and (
-                cur_events_sig != last_events_sig or cur_scoped_events_sig != last_scoped_events_sig
-            ):
-                events = _load_visible_events()
-                events_reloaded_this_tick = True
-                last_events_sig = cur_events_sig
-                last_scoped_events_sig = cur_scoped_events_sig
-            if wake_on_release and cur_presence_sig != last_presence_sig:
-                presence = _load_presence_unlocked(bdir)
-                last_presence_sig = cur_presence_sig
-            is_paused = bool(ctrl.get("paused"))
-            if not was_paused and is_paused:
-                cur_epoch = int(ctrl.get("pause_epoch") or 0)
-                return (
-                    11,
-                    {
-                        "status": "STILL_PAUSED_TIMEOUT",
-                        "event": "STILL_PAUSED_TIMEOUT",
-                        "exit_code": 11,
-                        "agent": clean_agent,
-                        "count": 0,
-                        "messages": [],
-                        "events": [],
-                        "paused": True,
-                        "pause_epoch": cur_epoch,
-                        "reminder": PAUSE_STILL_ACTIVE_REMINDER_FMT.format(epoch=cur_epoch),
-                        "control": ctrl,
-                    },
-                )
-            was_paused = is_paused
+            events_reloaded_this_tick = False
+            if board_changed:
+                msgs_or_cursors_changed = False
+                if cur_ctrl_sig != last_ctrl_sig:
+                    ctrl = _load_control_readonly(ctrl_path)
+                    last_ctrl_sig = cur_ctrl_sig
+                if wake_on_message and cur_msgs_sig != last_msgs_sig:
+                    messages = _filter_msgs_for_viewer(_read_messages_readonly(msgs_path))
+                    last_msgs_sig = cur_msgs_sig
+                    msgs_or_cursors_changed = True
+                if wake_on_message and cur_cursors_sig != last_cursors_sig:
+                    cursors = _load_cursors_unlocked(bdir)
+                    last_cursors_sig = cur_cursors_sig
+                    msgs_or_cursors_changed = True
+                if wake_on_message and msgs_or_cursors_changed:
+                    unread = _find_unread_for_wake(
+                        bdir,
+                        root,
+                        clean_agent=clean_agent,
+                        msgs=messages,
+                        cursors=cursors,
+                        since_msg_id=since_msg_id,
+                        epic_id=epic_id,
+                        topo_ctx=topo_ctx,
+                    )
+                    if unread:
+                        return _wake_payload(unread, ctrl)
+                if wake_on_release and (
+                    cur_events_sig != last_events_sig or cur_scoped_events_sig != last_scoped_events_sig
+                ):
+                    events = _load_visible_events()
+                    events_reloaded_this_tick = True
+                    last_events_sig = cur_events_sig
+                    last_scoped_events_sig = cur_scoped_events_sig
+                if wake_on_release and cur_presence_sig != last_presence_sig:
+                    presence = _load_presence_unlocked(bdir)
+                    last_presence_sig = cur_presence_sig
+                is_paused = bool(ctrl.get("paused"))
+                if not was_paused and is_paused:
+                    cur_epoch = int(ctrl.get("pause_epoch") or 0)
+                    return (
+                        11,
+                        {
+                            "status": "STILL_PAUSED_TIMEOUT",
+                            "event": "STILL_PAUSED_TIMEOUT",
+                            "exit_code": 11,
+                            "agent": clean_agent,
+                            "count": 0,
+                            "messages": [],
+                            "events": [],
+                            "paused": True,
+                            "pause_epoch": cur_epoch,
+                            "watcher_backend": active_backend,
+                            "reminder": PAUSE_STILL_ACTIVE_REMINDER_FMT.format(epoch=cur_epoch),
+                            "control": ctrl,
+                        },
+                    )
+                was_paused = is_paused
 
+            if wake_on_release:
+                if poll_scoped_events and not use_local_scoped_stat and not events_reloaded_this_tick:
+                    events = _load_visible_events()
+                active_git_op = None if ignore_git_op else detect_active_git_op(eff_wt)
+                if active_git_op is None:
+                    ready_rel = _check_release_ready()
+                    if ready_rel is not None:
+                        return ready_rel
+                else:
+                    deferred_by_git_op = True
+
+            if eff_watch_inbox and inbox_work_dir is not None and time.monotonic() >= next_inbox_check:
+                next_inbox_check = time.monotonic() + eff_inbox_poll
+                cur_inbox_sig = _stat_inbox_work_dir(inbox_work_dir)
+                if cur_inbox_sig != last_inbox_sig:
+                    last_inbox_sig = cur_inbox_sig
+                    cur_files = _list_inbox_drop_filenames(inbox_work_dir)
+                    new_files = sorted(cur_files - baseline_inbox_files)
+                    if new_files:
+                        return _inbox_wake_payload(new_files, ctrl)
+                    baseline_inbox_files = cur_files
+
+        cur_epoch = int(ctrl.get("pause_epoch") or 0)
+        timeout_payload: dict[str, Any] = {
+            "status": "TIMEOUT",
+            "event": "TIMEOUT",
+            "exit_code": 0,
+            "agent": clean_agent,
+            "count": 0,
+            "messages": [],
+            "events": [],
+            "paused": bool(ctrl.get("paused")),
+            "pause_epoch": cur_epoch,
+            "watcher_backend": active_backend,
+            "control": ctrl,
+        }
         if wake_on_release:
-            if poll_scoped_events and not use_local_scoped_stat and not events_reloaded_this_tick:
-                events = _load_visible_events()
-            active_git_op = None if ignore_git_op else detect_active_git_op(eff_wt)
-            if active_git_op is None:
-                ready_rel = _check_release_ready()
-                if ready_rel is not None:
-                    return ready_rel
-            else:
-                deferred_by_git_op = True
+            timeout_payload["active_git_op"] = active_git_op
+            timeout_payload["deferred_by_git_op"] = deferred_by_git_op
+        return (0, timeout_payload)
+    finally:
+        if waiter is not None:
+            waiter.close()
+        if watcher_key is not None:
+            with contextlib.suppress(OSError, ValueError):
+                _clear_watcher_heartbeat(
+                    root,
+                    watcher_key=watcher_key,
+                    heartbeat_ttl_seconds=heartbeat_ttl_seconds,
+                )
 
-        if eff_watch_inbox and inbox_work_dir is not None and time.monotonic() >= next_inbox_check:
-            next_inbox_check = time.monotonic() + eff_inbox_poll
-            cur_inbox_sig = _stat_inbox_work_dir(inbox_work_dir)
-            if cur_inbox_sig != last_inbox_sig:
-                last_inbox_sig = cur_inbox_sig
-                cur_files = _list_inbox_drop_filenames(inbox_work_dir)
-                new_files = sorted(cur_files - baseline_inbox_files)
-                if new_files:
-                    return _inbox_wake_payload(new_files, ctrl)
-                baseline_inbox_files = cur_files
 
-    cur_epoch = int(ctrl.get("pause_epoch") or 0)
-    timeout_payload: dict[str, Any] = {
-        "status": "TIMEOUT",
-        "event": "TIMEOUT",
-        "exit_code": 0,
-        "agent": clean_agent,
-        "count": 0,
-        "messages": [],
-        "events": [],
-        "paused": bool(ctrl.get("paused")),
-        "pause_epoch": cur_epoch,
-        "control": ctrl,
+def _strip_hook_control_chars(value: Any, *, max_bytes: int = MAX_MESSAGE_BYTES) -> str:
+    text = str(value or "")
+    cleaned = "".join(ch for ch in text if ch in ("\n", "\t") or ord(ch) >= 32)
+    return _truncate_utf8(cleaned, max_bytes=max_bytes)
+
+
+def _is_untrusted_board_record(rec: dict[str, Any]) -> bool:
+    tier = str(rec.get("trust_tier") or "").strip().lower()
+    if tier in _UNTRUSTED_HOOK_TIERS:
+        return True
+    if bool(rec.get("quarantined")):
+        return True
+    origin = str(rec.get("origin_source") or "").strip().lower()
+    if origin.startswith(("external", "untrusted", "email")):
+        return True
+    return False
+
+
+def _sanitize_hook_event_payload(event_payload: dict[str, Any]) -> tuple[dict[str, Any], str, str, bool]:
+    """Return ``(sanitized_payload, event_id, event_kind, has_untrusted)`` for ``--on-message`` hooks."""
+    status = str(event_payload.get("status") or event_payload.get("event") or "")
+    raw_messages = event_payload.get("messages") if isinstance(event_payload.get("messages"), list) else []
+    raw_drops = event_payload.get("drops") if isinstance(event_payload.get("drops"), list) else []
+    raw_events = event_payload.get("events") if isinstance(event_payload.get("events"), list) else []
+
+    has_untrusted = bool(
+        _is_untrusted_board_record(event_payload) or status == "NEW_INBOX_DROP"
+    )
+    sanitized_msgs: list[dict[str, Any]] = []
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            continue
+        if _is_untrusted_board_record(item):
+            has_untrusted = True
+        sanitized_msgs.append({
+            "id": _strip_hook_control_chars(item.get("id"), max_bytes=128),
+            "kind": _strip_hook_control_chars(item.get("kind"), max_bytes=64),
+            "priority": _strip_hook_control_chars(item.get("priority"), max_bytes=32),
+            "from_agent": _strip_hook_control_chars(item.get("from_agent"), max_bytes=128),
+            "to": _strip_hook_control_chars(item.get("to"), max_bytes=128),
+            "epic": _strip_hook_control_chars(item.get("epic"), max_bytes=128),
+            "ts": _strip_hook_control_chars(item.get("ts"), max_bytes=64),
+            "trust_tier": _strip_hook_control_chars(item.get("trust_tier"), max_bytes=64),
+            "quarantined": bool(item.get("quarantined", False)),
+            "message": _strip_hook_control_chars(item.get("message"), max_bytes=MAX_MESSAGE_BYTES),
+        })
+
+    sanitized_drops: list[dict[str, Any]] = []
+    for item in raw_drops:
+        if not isinstance(item, dict):
+            continue
+        has_untrusted = True
+        sanitized_drops.append({
+            "card_id": _strip_hook_control_chars(item.get("card_id"), max_bytes=128),
+            "trust_tier": "untrusted_external",
+            "quarantined": True,
+            "auto_dispatch": False,
+        })
+
+    event_id = ""
+    event_kind = status or "BOARD_EVENT"
+    if sanitized_msgs:
+        event_id = sanitized_msgs[0]["id"]
+        if sanitized_msgs[0]["kind"]:
+            event_kind = sanitized_msgs[0]["kind"]
+    elif sanitized_drops:
+        event_id = sanitized_drops[0]["card_id"]
+        event_kind = "NEW_INBOX_DROP"
+    elif raw_events and isinstance(raw_events[-1], dict):
+        ev = raw_events[-1]
+        event_id = _strip_hook_control_chars(ev.get("card_id") or ev.get("id") or ev.get("seq"), max_bytes=128)
+        event_kind = _strip_hook_control_chars(ev.get("event") or status or "CARD_RELEASED", max_bytes=64)
+
+    sanitized_payload: dict[str, Any] = {
+        "status": _strip_hook_control_chars(status, max_bytes=64),
+        "event": _strip_hook_control_chars(event_payload.get("event") or status, max_bytes=64),
+        "exit_code": int(event_payload.get("exit_code") or 0),
+        "agent": _strip_hook_control_chars(event_payload.get("agent"), max_bytes=128),
+        "count": int(event_payload.get("count") or len(sanitized_msgs) or len(sanitized_drops)),
+        "paused": bool(event_payload.get("paused", False)),
+        "pause_epoch": int(event_payload.get("pause_epoch") or 0),
+        "event_id": event_id,
+        "event_kind": event_kind,
+        "messages": sanitized_msgs,
+        "drops": sanitized_drops,
     }
-    if wake_on_release:
-        timeout_payload["active_git_op"] = active_git_op
-        timeout_payload["deferred_by_git_op"] = deferred_by_git_op
-    return (0, timeout_payload)
+    return sanitized_payload, event_id, event_kind, has_untrusted
+
+
+def execute_on_message_hook(
+    command: str,
+    event_payload: dict[str, Any],
+    *,
+    allow_untrusted_hook: bool = False,
+    timeout_seconds: float = 30.0,
+    cwd: Path | str | None = None,
+) -> dict[str, Any]:
+    """Execute an opt-in local ``--on-message`` hook safely (``shell=False``).
+
+    Never interpolates message body text into command arguments. Passes sanitized
+    event JSON on ``stdin`` plus ``CNS_BOARD_EVENT_ID`` and ``CNS_BOARD_EVENT_KIND``
+    environment variables. Refuses ``untrusted_external`` / quarantined events
+    unless ``allow_untrusted_hook=True``.
+    """
+    raw_cmd = str(command or "").strip()
+    if not raw_cmd:
+        raise ValueError("on_message_cmd must be a non-empty command string")
+    argv = shlex.split(raw_cmd)
+    if not argv:
+        raise ValueError("on_message_cmd must contain at least one executable token")
+
+    sanitized, event_id, event_kind, has_untrusted = _sanitize_hook_event_payload(event_payload)
+    if has_untrusted and not allow_untrusted_hook:
+        return {
+            "ok": False,
+            "executed": False,
+            "refused": True,
+            "reason": "untrusted_external_refused",
+            "exit_code": None,
+            "event_id": event_id,
+            "event_kind": event_kind,
+            "stdout": "",
+            "stderr": "Refused to execute --on-message hook for untrusted_external/quarantined event without allow_untrusted_hook=True.",
+        }
+
+    hook_env = dict(os.environ)
+    hook_env["CNS_BOARD_EVENT_ID"] = event_id
+    hook_env["CNS_BOARD_EVENT_KIND"] = event_kind
+    try:
+        proc = subprocess.run(
+            argv,
+            shell=False,
+            input=json.dumps(sanitized, ensure_ascii=False),
+            text=True,
+            capture_output=True,
+            env=hook_env,
+            timeout=max(0.5, float(timeout_seconds)),
+            cwd=str(cwd) if cwd is not None else None,
+            check=False,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "executed": True,
+            "refused": False,
+            "reason": "ok" if proc.returncode == 0 else "nonzero_exit",
+            "exit_code": int(proc.returncode),
+            "event_id": event_id,
+            "event_kind": event_kind,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "ok": False,
+            "executed": False,
+            "refused": False,
+            "reason": f"hook_error:{type(exc).__name__}",
+            "exit_code": None,
+            "event_id": event_id,
+            "event_kind": event_kind,
+            "stdout": "",
+            "stderr": str(exc),
+        }
+
+
+def evaluate_ship_check_unread_hold_gate(
+    unread_high_directive: bool,
+    unread_hold_signal: bool,
+    board_paused: bool,
+    human_override_flag: bool,
+    interactive_cli: bool,
+) -> str:
+    """Pure finite decision gate for pre-push / ``cns ship-check`` unread-HOLD barrier.
+
+    Precedence (never permits override when paused or non-interactive):
+    1. ``board_paused`` -> ``"block_paused"``
+    2. neither ``unread_hold_signal`` nor ``unread_high_directive`` -> ``"allow"``
+    3. ``human_override_flag and interactive_cli`` -> ``"allow_human_override"``
+    4. ``unread_hold_signal`` -> ``"block_unread_hold"``
+    5. else (``unread_high_directive``) -> ``"block_unread_directive"``
+    """
+    paused = bool(board_paused)
+    hold = bool(unread_hold_signal)
+    directive = bool(unread_high_directive)
+    override = bool(human_override_flag)
+    interactive = bool(interactive_cli)
+
+    if paused:
+        return "block_paused"
+    if not hold and not directive:
+        return "allow"
+    if override and interactive:
+        return "allow_human_override"
+    if hold:
+        return "block_unread_hold"
+    return "block_unread_directive"
+
+
+def _is_hold_signal_message(msg: dict[str, Any]) -> bool:
+    if bool(msg.get("hold")):
+        return True
+    if str(msg.get("control_signal") or "").strip().upper() == "HOLD":
+        return True
+    raw_text = str(msg.get("message") or "")
+    if _HOLD_CONTROL_SIGNAL_RE.search(raw_text):
+        return True
+    kind = str(msg.get("kind") or "").strip().lower()
+    if kind in ("directive", "warning", "escalation") and _HOLD_DIRECTIVE_WORD_RE.search(raw_text):
+        return True
+    return False
+
+
+def _is_high_directive_message(msg: dict[str, Any]) -> bool:
+    kind = str(msg.get("kind") or "").strip().lower()
+    if kind != "directive":
+        return False
+    prio = str(msg.get("priority") or "").strip().lower()
+    stype = str(msg.get("sender_type") or "").strip().lower()
+    return prio in ("high", "critical") or stype in ("human_owner", "human_collaborator")
+
+
+def check_unread_hold_barrier(
+    repo_root: Path | str,
+    *,
+    agent: str = "coordinator",
+    epic: str | None = None,
+    allow_unread_directives: bool = False,
+    interactive_cli: bool = True,
+) -> dict[str, Any]:
+    """Read-only pre-push / ``cns ship-check`` unread-HOLD and high-directive barrier.
+
+    Inspects ``.cns-board/control.json``, ``.cns-board/messages.jsonl``, and read
+    cursors without mutating disk. Returns ``exit_code = 12`` when blocked and
+    ``0`` when allowed.
+    """
+    clean_agent = str(agent or "").strip() or "coordinator"
+    root = resolve_primary_repo_root(repo_root)
+    bdir = board_dir(root)
+    ctrl = _load_control_readonly(_control_path(bdir))
+    board_paused = bool(ctrl.get("paused"))
+    messages = _read_messages_readonly(_messages_path(bdir))
+    cursors = _load_cursors_unlocked(bdir)
+    unread = _find_unread_for_wake(
+        bdir,
+        root,
+        clean_agent=clean_agent,
+        msgs=messages,
+        cursors=cursors,
+        epic_id=epic,
+    )
+
+    unread_hold_signal = False
+    unread_high_directive = False
+    blocking_messages: list[dict[str, Any]] = []
+    for msg in unread:
+        is_hold = _is_hold_signal_message(msg)
+        is_high_dir = _is_high_directive_message(msg)
+        if not (is_hold or is_high_dir):
+            continue
+        if is_hold:
+            unread_hold_signal = True
+        if is_high_dir:
+            unread_high_directive = True
+        blocking_messages.append({
+            "id": str(msg.get("id") or ""),
+            "from_agent": str(msg.get("from_agent") or ""),
+            "priority": str(msg.get("priority") or "normal"),
+            "kind": str(msg.get("kind") or "note"),
+            "to": str(msg.get("to") or ""),
+            "ts": str(msg.get("ts") or ""),
+            "reason": "hold_signal" if is_hold else "high_directive",
+            "message": str(msg.get("message") or ""),
+        })
+
+    decision = evaluate_ship_check_unread_hold_gate(
+        unread_high_directive=unread_high_directive,
+        unread_hold_signal=unread_hold_signal,
+        board_paused=board_paused,
+        human_override_flag=allow_unread_directives,
+        interactive_cli=interactive_cli,
+    )
+    ok = decision in ("allow", "allow_human_override")
+    return {
+        "ok": ok,
+        "exit_code": 0 if ok else EXIT_NEW_BOARD_MESSAGE,
+        "decision": decision,
+        "agent": clean_agent,
+        "paused": board_paused,
+        "unread_hold_signal": unread_hold_signal,
+        "unread_high_directive": unread_high_directive,
+        "human_override_applied": decision == "allow_human_override",
+        "blocking_messages": blocking_messages,
+        "control": ctrl if board_paused else None,
+    }
+
+
+def format_unread_hold_barrier(result: dict[str, Any]) -> str:
+    """Format a ``check_unread_hold_barrier`` result for CLI / pre-push output."""
+    decision = str(result.get("decision") or "")
+    if decision == "allow":
+        return "Unread-HOLD barrier: CLEAR (exit 0)."
+    if decision == "allow_human_override":
+        return (
+            "Unread-HOLD barrier: HUMAN OVERRIDE APPLIED (exit 0; "
+            f"{len(result.get('blocking_messages') or [])} unread directive/hold message(s) acknowledged by interactive flag)."
+        )
+    lines = [
+        f"BLOCKED by unread-HOLD barrier (decision={decision}, exit={result.get('exit_code', EXIT_NEW_BOARD_MESSAGE)}):"
+    ]
+    if decision == "block_paused":
+        ctrl = result.get("control") if isinstance(result.get("control"), dict) else {}
+        lines.append(
+            f"  [PAUSED] epoch={ctrl.get('pause_epoch', 0)} by={ctrl.get('paused_by', '')}: {ctrl.get('reason', '')}"
+        )
+    for item in result.get("blocking_messages") or []:
+        lines.append(
+            f"  [{item.get('id', '')} | {item.get('reason', '')} | {item.get('priority', '')} {item.get('kind', '')}] "
+            f"from={item.get('from_agent', '')}: {item.get('message', '')}"
+        )
+    return "\n".join(lines)
 
 
 def watch_board(
@@ -10061,8 +10934,13 @@ def watch_board(
     viewer_scope: str | None = None,
     topology_file: Path | str | None = None,
     allow_owner_override: bool = True,
+    on_message_cmd: str | None = None,
+    allow_untrusted_hook: bool = False,
+    heartbeat_interval: float = DEFAULT_WATCHER_HEARTBEAT_INTERVAL_SECONDS,
+    heartbeat_ttl_seconds: float = DEFAULT_WATCHER_HEARTBEAT_TTL_SECONDS,
+    register_heartbeat: bool = True,
 ) -> tuple[int, dict[str, Any]]:
-    """Stat-gated reactive pause, unread-message, or wake-on-release watch loop (zero subprocesses inside polling loop).
+    """Event-driven (kqueue/inotify) or stat-gated reactive pause, unread-message, or wake-on-release watch loop.
 
     Exit codes (default pause mode):
     - ``0`` (``RESUMED``): ``control.paused`` flipped to ``False``.
@@ -10088,7 +10966,7 @@ def watch_board(
     root = resolve_primary_repo_root(repo_root)
     bdir = board_dir(root)
     if eff_wake_msg or eff_wake_rel:
-        return _watch_board_wake_on_message(
+        rc, payload = _watch_board_wake_on_message(
             root,
             bdir,
             clean_agent=clean_agent,
@@ -10112,7 +10990,18 @@ def watch_board(
             viewer_scope=viewer_scope,
             topology_file=topology_file,
             allow_owner_override=allow_owner_override,
+            heartbeat_interval=heartbeat_interval,
+            heartbeat_ttl_seconds=heartbeat_ttl_seconds,
+            register_heartbeat=register_heartbeat,
         )
+        if on_message_cmd and rc in (EXIT_NEW_BOARD_MESSAGE, EXIT_NEW_INBOX_DROP, EXIT_CARD_RELEASED):
+            payload["hook_result"] = execute_on_message_hook(
+                on_message_cmd,
+                payload,
+                allow_untrusted_hook=allow_untrusted_hook,
+                cwd=root,
+            )
+        return rc, payload
     ctrl_path = _control_path(bdir)
     msgs_path = _messages_path(bdir)
 
