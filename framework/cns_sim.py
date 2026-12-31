@@ -5396,127 +5396,133 @@ def _scenario_selforg_and_preaction_routing(
                         return False, f"early active swarm did not PROPOSE_BUNDLE_TO_ACTIVE: {verdict!r}"
 
     # 3. Live isolated portfolio, SharedRuntimeLock, Mode 2/3 coordinators, and 4 route_pre_action verdicts.
-    global_home = tmp_root / "sim_selforg_global"
-    global_home.mkdir(parents=True, exist_ok=True)
-    repo_a = _init_extended_git_repo(tmp_root / "selforg_repo_a", sim_home, repo_id="sim-selforg-a")
-    repo_b = _init_extended_git_repo(tmp_root / "selforg_repo_b", sim_home, repo_id="sim-selforg-b")
-
-    reg_a = cns_selforg.auto_register_repo(repo_a, slug="repo-a", global_home=global_home)
-    if not reg_a.get("ok"):
-        return False, f"auto_register_repo(repo-a) failed: {reg_a!r}"
-    st0 = cns_selforg.fleet_coordinator_status(global_home=global_home)
-    if st0.get("mode") != 0:
-        return False, f"expected Mode 0 solo after 1 repo, got {st0!r}"
-
-    reg_b = cns_selforg.auto_register_repo(repo_b, slug="repo-b", global_home=global_home)
-    if not reg_b.get("ok"):
-        return False, f"auto_register_repo(repo-b) failed: {reg_b!r}"
-    st1 = cns_selforg.fleet_coordinator_status(global_home=global_home)
-    if st1.get("mode") != 1:
-        return False, f"expected Mode 1 cooperative_peer after 2 repos, got {st1!r}"
-
-    # Simulate an active running peer session on repo_b -> SharedRuntimeLock blocks non-forced upgrade.
-    cns_board.record_presence(
-        repo_b,
-        agent="worker-b",
-        status="active",
-        role="worker",
-        session_id="sim-selforg-b-sess",
-    )
-    blocked_err = ""
+    # Temporarily clear CNS_NO_PORTFOLIO_REGISTER so the isolated simulation runs deterministically.
+    _prev_no_reg = os.environ.pop("CNS_NO_PORTFOLIO_REGISTER", None)
     try:
+        global_home = tmp_root / "sim_selforg_global"
+        global_home.mkdir(parents=True, exist_ok=True)
+        repo_a = _init_extended_git_repo(tmp_root / "selforg_repo_a", sim_home, repo_id="sim-selforg-a")
+        repo_b = _init_extended_git_repo(tmp_root / "selforg_repo_b", sim_home, repo_id="sim-selforg-b")
+
+        reg_a = cns_selforg.auto_register_repo(repo_a, slug="repo-a", global_home=global_home)
+        if not reg_a.get("ok"):
+            return False, f"auto_register_repo(repo-a) failed: {reg_a!r}"
+        st0 = cns_selforg.fleet_coordinator_status(global_home=global_home)
+        if st0.get("mode") != 0:
+            return False, f"expected Mode 0 solo after 1 repo, got {st0!r}"
+
+        reg_b = cns_selforg.auto_register_repo(repo_b, slug="repo-b", global_home=global_home)
+        if not reg_b.get("ok"):
+            return False, f"auto_register_repo(repo-b) failed: {reg_b!r}"
+        st1 = cns_selforg.fleet_coordinator_status(global_home=global_home)
+        if st1.get("mode") != 1:
+            return False, f"expected Mode 1 cooperative_peer after 2 repos, got {st1!r}"
+
+        # Simulate an active running peer session on repo_b -> SharedRuntimeLock blocks non-forced upgrade.
+        cns_board.record_presence(
+            repo_b,
+            agent="worker-b",
+            status="active",
+            role="worker",
+            session_id="sim-selforg-b-sess",
+        )
+        blocked_err = ""
+        try:
+            with cns_selforg.SharedRuntimeLock(
+                global_home=global_home,
+                check_busy=True,
+                exclude_repo=repo_a,
+                force=False,
+            ):
+                return False, "SharedRuntimeLock allowed non-forced upgrade while sibling repo-b was active"
+        except cns_selforg.SharedRuntimeLockError as exc:
+            blocked_err = exc.reason_code
+        if blocked_err != cns_selforg.ERR_SHARED_RUNTIME_BUSY:
+            return False, f"unexpected SharedRuntimeLockError code: {blocked_err!r}"
+
+        # Explicit force=True succeeds cleanly when no coordinator overlap exists.
         with cns_selforg.SharedRuntimeLock(
             global_home=global_home,
             check_busy=True,
             exclude_repo=repo_a,
-            force=False,
-        ):
-            return False, "SharedRuntimeLock allowed non-forced upgrade while sibling repo-b was active"
-    except cns_selforg.SharedRuntimeLockError as exc:
-        blocked_err = exc.reason_code
-    if blocked_err != cns_selforg.ERR_SHARED_RUNTIME_BUSY:
-        return False, f"unexpected SharedRuntimeLockError code: {blocked_err!r}"
+            force=True,
+        ) as lk:
+            if not lk.is_locked():
+                return False, "SharedRuntimeLock did not report locked while held"
 
-    # Explicit force=True succeeds cleanly when no coordinator overlap exists.
-    with cns_selforg.SharedRuntimeLock(
-        global_home=global_home,
-        check_busy=True,
-        exclude_repo=repo_a,
-        force=True,
-    ) as lk:
-        if not lk.is_locked():
-            return False, "SharedRuntimeLock did not report locked while held"
+        # Mode 2 disjoint coordinators succeed; Mode 3 overlapping coordinator fails closed.
+        board_a = tmp_root / "coord_a_board"
+        board_b = tmp_root / "coord_b_board"
+        board_a.mkdir(parents=True, exist_ok=True)
+        board_b.mkdir(parents=True, exist_ok=True)
+        ca = cns_selforg.register_fleet_coordinator(
+            "coord-a",
+            board_dir=board_a,
+            scopes=["repo-a"],
+            pid=os.getpid(),
+            global_home=global_home,
+        )
+        cb = cns_selforg.register_fleet_coordinator(
+            "coord-b",
+            board_dir=board_b,
+            scopes=["repo-b"],
+            pid=os.getpid(),
+            global_home=global_home,
+        )
+        if not ca.get("ok") or not cb.get("ok") or cb.get("mode") != 2:
+            return False, f"Mode 2 disjoint coordinator registration failed: {(ca, cb)!r}"
 
-    # Mode 2 disjoint coordinators succeed; Mode 3 overlapping coordinator fails closed.
-    board_a = tmp_root / "coord_a_board"
-    board_b = tmp_root / "coord_b_board"
-    board_a.mkdir(parents=True, exist_ok=True)
-    board_b.mkdir(parents=True, exist_ok=True)
-    ca = cns_selforg.register_fleet_coordinator(
-        "coord-a",
-        board_dir=board_a,
-        scopes=["repo-a"],
-        pid=os.getpid(),
-        global_home=global_home,
-    )
-    cb = cns_selforg.register_fleet_coordinator(
-        "coord-b",
-        board_dir=board_b,
-        scopes=["repo-b"],
-        pid=os.getpid(),
-        global_home=global_home,
-    )
-    if not ca.get("ok") or not cb.get("ok") or cb.get("mode") != 2:
-        return False, f"Mode 2 disjoint coordinator registration failed: {(ca, cb)!r}"
+        cc = cns_selforg.register_fleet_coordinator(
+            "coord-c",
+            board_dir=board_b,
+            scopes=["repo-b"],
+            pid=os.getpid(),
+            global_home=global_home,
+        )
+        if cc.get("ok") or cc.get("reason_code") != cns_selforg.ERR_DUPLICATE_COORDINATOR_CONFLICT:
+            return False, f"Mode 3 overlapping coordinator did not fail closed: {cc!r}"
 
-    cc = cns_selforg.register_fleet_coordinator(
-        "coord-c",
-        board_dir=board_b,
-        scopes=["repo-b"],
-        pid=os.getpid(),
-        global_home=global_home,
-    )
-    if cc.get("ok") or cc.get("reason_code") != cns_selforg.ERR_DUPLICATE_COORDINATOR_CONFLICT:
-        return False, f"Mode 3 overlapping coordinator did not fail closed: {cc!r}"
+        # Exercise all 4 real route_pre_action verdicts.
+        r_exec = cns_selforg.route_pre_action(repo_a, target_slug="repo-a", global_home=global_home)
+        if r_exec.get("verdict") != "EXECUTE_HERE" or r_exec.get("touch_files_allowed") is not True:
+            return False, f"expected EXECUTE_HERE on idle repo_a: {r_exec!r}"
 
-    # Exercise all 4 real route_pre_action verdicts.
-    r_exec = cns_selforg.route_pre_action(repo_a, target_slug="repo-a", global_home=global_home)
-    if r_exec.get("verdict") != "EXECUTE_HERE" or r_exec.get("touch_files_allowed") is not True:
-        return False, f"expected EXECUTE_HERE on idle repo_a: {r_exec!r}"
+        r_cross = cns_selforg.route_pre_action(repo_a, target_slug="repo-b", global_home=global_home)
+        if r_cross.get("verdict") != "ROUTE_CROSS_REPO" or r_cross.get("touch_files_allowed") is not False:
+            return False, f"expected ROUTE_CROSS_REPO to repo_b: {r_cross!r}"
 
-    r_cross = cns_selforg.route_pre_action(repo_a, target_slug="repo-b", global_home=global_home)
-    if r_cross.get("verdict") != "ROUTE_CROSS_REPO" or r_cross.get("touch_files_allowed") is not False:
-        return False, f"expected ROUTE_CROSS_REPO to repo_b: {r_cross!r}"
+        cns_board.record_presence(
+            repo_a,
+            agent="builder-a",
+            status="active",
+            role="worker",
+            session_id="sim-selforg-a-early",
+        )
+        r_bundle = cns_selforg.route_pre_action(
+            repo_a,
+            target_slug="repo-a",
+            stage_hint="early",
+            session_id="sim-selforg-a-caller",
+            global_home=global_home,
+        )
+        if r_bundle.get("verdict") != "PROPOSE_BUNDLE_TO_ACTIVE" or r_bundle.get("touch_files_allowed") is not False:
+            return False, f"expected PROPOSE_BUNDLE_TO_ACTIVE: {r_bundle!r}"
 
-    cns_board.record_presence(
-        repo_a,
-        agent="builder-a",
-        status="active",
-        role="worker",
-        session_id="sim-selforg-a-early",
-    )
-    r_bundle = cns_selforg.route_pre_action(
-        repo_a,
-        target_slug="repo-a",
-        stage_hint="early",
-        session_id="sim-selforg-a-caller",
-        global_home=global_home,
-    )
-    if r_bundle.get("verdict") != "PROPOSE_BUNDLE_TO_ACTIVE" or r_bundle.get("touch_files_allowed") is not False:
-        return False, f"expected PROPOSE_BUNDLE_TO_ACTIVE: {r_bundle!r}"
+        r_chain = cns_selforg.route_pre_action(
+            repo_a,
+            target_slug="repo-a",
+            stage_hint="verifying",
+            session_id="sim-selforg-a-caller",
+            global_home=global_home,
+        )
+        if r_chain.get("verdict") != "CHAIN_SENTINEL_BEHIND" or r_chain.get("touch_files_allowed") is not False:
+            return False, f"expected CHAIN_SENTINEL_BEHIND: {r_chain!r}"
 
-    r_chain = cns_selforg.route_pre_action(
-        repo_a,
-        target_slug="repo-a",
-        stage_hint="verifying",
-        session_id="sim-selforg-a-caller",
-        global_home=global_home,
-    )
-    if r_chain.get("verdict") != "CHAIN_SENTINEL_BEHIND" or r_chain.get("touch_files_allowed") is not False:
-        return False, f"expected CHAIN_SENTINEL_BEHIND: {r_chain!r}"
-
-    cns_selforg.unregister_fleet_coordinator("coord-a", global_home=global_home)
-    cns_selforg.unregister_fleet_coordinator("coord-b", global_home=global_home)
+        cns_selforg.unregister_fleet_coordinator("coord-a", global_home=global_home)
+        cns_selforg.unregister_fleet_coordinator("coord-b", global_home=global_home)
+    finally:
+        if _prev_no_reg is not None:
+            os.environ["CNS_NO_PORTFOLIO_REGISTER"] = _prev_no_reg
     return True, f"gate_so={so_checked}, gate_pa={pa_checked}, lock=ok, modes=0/1/2/3, verdicts=4/4"
 
 

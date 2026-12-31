@@ -4821,8 +4821,10 @@ def post_message(
     quarantined_result: dict[str, Any] | None = None
     sharded_mirror_channel: str | None = None
     # Strictly outside board_lock: load terminal/completed epic IDs so already-shipped
-    # epics do not count against active senders' pinned-priority flood quota.
+    # epics do not count against active senders' pinned-priority flood quota, plus
+    # deferred / 100%-done-cards epics so active epic-less posts clear stale presence.
     completed_epic_ids = _resolve_completed_epic_ids(root)
+    stale_clear_epic_ids = _resolve_stale_presence_clear_epic_ids(root, base_completed=completed_epic_ids)
     # Strictly outside board_lock: load declarative topology, host sender bindings, and PRIV-06 private-epic inference.
     topo_mod, active_topology, topo_bindings = _load_topology_outside_lock(root, topology_file=topology_file)
     eff_epic_pre = clean_to_epic if clean_to_epic else epic
@@ -5477,7 +5479,7 @@ def post_message(
                 owns_paths=(paths if paths else None) if eff_status in ("active", "paused") else [],
                 note=clean_msg[:180] if eff_status == "released" else None,
                 clear_epic=bool(presence_epic is None and card is None and eff_status in ("released", "offline")),
-                clear_epic_if_in=completed_epic_ids if (presence_epic is None and card is None) else None,
+                clear_epic_if_in=stale_clear_epic_ids if (presence_epic is None and card is None) else None,
             )
 
     if sharded_mirror_channel and is_sharded_board(root):
@@ -16286,6 +16288,7 @@ def _load_overflow_dispositions_unlocked(bdir: Path) -> dict[str, dict[str, Any]
 
 
 _TERMINAL_EPIC_STATUSES = frozenset({"complete", "completed", "done", "shipped", "archived", "cancelled", "canceled"})
+_DONE_CARD_STATUSES = frozenset({"done", "complete", "completed", "dropped", "superseded", "cancelled", "canceled", "archived"})
 _EPIC_STATUS_LINE_RE = re.compile(r"^\s*status\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*(?:#.*)?$")
 DEFAULT_PRIORITY_OVERFLOW_STALE_DAYS = 7
 
@@ -16294,13 +16297,14 @@ def _resolve_epic_status_map(repo_root: Path) -> dict[str, str]:
     """Read-only scan of epic statuses (strictly outside locks; SPI-compliant)."""
     out: dict[str, str] = {}
     search_roots = [
-        repo_root / "specs",
-        repo_root / "specs" / "COMPLETE",
-        repo_root / "specs" / "INCOMPLETE" / "IN-PROCESS",
-        repo_root / "specs" / "INCOMPLETE" / "DEFERRED",
+        (repo_root / "specs", ""),
+        (repo_root / "specs" / "COMPLETE", "complete"),
+        (repo_root / "specs" / "DEFERRED", "deferred"),
+        (repo_root / "specs" / "INCOMPLETE" / "IN-PROCESS", ""),
+        (repo_root / "specs" / "INCOMPLETE" / "DEFERRED", "deferred"),
     ]
     seen_dirs: set[Path] = set()
-    for base in search_roots:
+    for base, fallback_status in search_roots:
         if not base.is_dir() or base.is_symlink():
             continue
         try:
@@ -16323,17 +16327,23 @@ def _resolve_epic_status_map(repo_root: Path) -> dict[str, str]:
                     continue
                 txt = _spi_read_text(repo_root, ep_md)
                 if not txt:
-                    continue
+                    if fallback_status:
+                        out[child.name] = fallback_status
+                    break
                 lines = txt.splitlines()
-                if not lines or lines[0].strip() != "---":
-                    continue
-                for ln in lines[1:40]:
-                    if ln.strip() == "---":
-                        break
-                    m = _EPIC_STATUS_LINE_RE.match(ln)
-                    if m:
-                        out[child.name] = m.group(1).strip().lower()
-                        break
+                found_status = ""
+                if lines and lines[0].strip() == "---":
+                    for ln in lines[1:40]:
+                        if ln.strip() == "---":
+                            break
+                        m = _EPIC_STATUS_LINE_RE.match(ln)
+                        if m:
+                            found_status = m.group(1).strip().lower()
+                            break
+                if found_status:
+                    out[child.name] = found_status
+                elif fallback_status:
+                    out[child.name] = fallback_status
                 break
     return out
 
@@ -16341,6 +16351,96 @@ def _resolve_epic_status_map(repo_root: Path) -> dict[str, str]:
 def _resolve_completed_epic_ids(repo_root: Path) -> frozenset[str]:
     status_map = _resolve_epic_status_map(repo_root)
     return frozenset(eid for eid, st in status_map.items() if st in _TERMINAL_EPIC_STATUSES)
+
+
+def _resolve_stale_presence_clear_epic_ids(
+    repo_root: Path,
+    *,
+    base_completed: frozenset[str] | None = None,
+) -> frozenset[str]:
+    """Return epic IDs that should be cleared from presence on active epic-less posts.
+
+    Includes terminal/completed epics, deferred epics (``status: deferred`` or under
+    ``specs/DEFERRED`` / ``specs/INCOMPLETE/DEFERRED``), and epics whose active work
+    cards are non-empty and 100% done/terminal.
+    """
+    status_map = _resolve_epic_status_map(repo_root)
+    stale: set[str] = set(base_completed if base_completed is not None else _resolve_completed_epic_ids(repo_root))
+    for eid, st in status_map.items():
+        if st in _TERMINAL_EPIC_STATUSES or st == "deferred":
+            stale.add(eid)
+
+    search_roots = [
+        repo_root / "specs",
+        repo_root / "specs" / "INCOMPLETE" / "IN-PROCESS",
+        repo_root / "specs" / "DEFERRED",
+        repo_root / "specs" / "INCOMPLETE" / "DEFERRED",
+    ]
+    seen_dirs: set[Path] = set()
+    for base in search_roots:
+        if not base.is_dir() or base.is_symlink():
+            continue
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        for child in entries:
+            if not child.is_dir() or child.is_symlink():
+                continue
+            try:
+                res = child.resolve()
+            except OSError:
+                continue
+            if res in seen_dirs:
+                continue
+            seen_dirs.add(res)
+            if child.name in stale:
+                continue
+            if base.name.upper() == "DEFERRED":
+                stale.add(child.name)
+                continue
+            for meta_name in ("_cns", "_eos"):
+                wdir = child / meta_name / "work"
+                if not wdir.is_dir() or wdir.is_symlink():
+                    continue
+                total_active_cards = 0
+                all_done = True
+                for md in wdir.glob("*.md"):
+                    if not md.is_file() or md.is_symlink():
+                        continue
+                    txt = _spi_read_text(repo_root, md)
+                    if not txt:
+                        all_done = False
+                        break
+                    lines = txt.splitlines()
+                    if not lines or lines[0].strip() != "---":
+                        all_done = False
+                        break
+                    card_st = ""
+                    is_hidden = False
+                    for ln in lines[1:40]:
+                        s_ln = ln.strip()
+                        if s_ln == "---":
+                            break
+                        if s_ln.startswith("archived:") and s_ln.split(":", 1)[1].strip().lower() == "true":
+                            is_hidden = True
+                            break
+                        if s_ln.startswith("trashed:") and s_ln.split(":", 1)[1].strip().lower() == "true":
+                            is_hidden = True
+                            break
+                        m = _EPIC_STATUS_LINE_RE.match(ln)
+                        if m:
+                            card_st = m.group(1).strip().lower()
+                    if is_hidden:
+                        continue
+                    total_active_cards += 1
+                    if card_st not in _DONE_CARD_STATUSES:
+                        all_done = False
+                        break
+                if total_active_cards > 0 and all_done:
+                    stale.add(child.name)
+                break
+    return frozenset(stale)
 
 
 def clear_completed_epic_presence_bindings(

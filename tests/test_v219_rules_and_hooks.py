@@ -917,3 +917,90 @@ def test_epic_verify_fail_hook_forwards_private_metadata(
     assert vf, f"expected on_verify_fail hook call, saw {seen}"
     assert vf[0]["is_private"] is True
     assert vf[0]["visibility"] == "local_private"
+
+
+def test_private_team_posture_rules_and_private_local_script_hook(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verifier P1 #1 regression: private_team posture resolves accurately and maps cleanly to repo_private."""
+    import cns_doctor
+    import cns_rules_lint
+    import logging
+    import subprocess
+
+    repo = tmp_path / "team_priv_repo"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "tester@example.com"], check=True)
+    (repo / "cns").mkdir(parents=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "schema_version: 1\nprivacy:\n  repo_posture: private_team\n",
+        encoding="utf-8",
+    )
+    rules_dir = repo / ".cns" / "rules"
+    rules_dir.mkdir(parents=True)
+    (rules_dir / "team.md").write_text(
+        "---\nscope: repo\nvisibility: private_team\ntrigger: always\n---\nKeep internal playbooks private.\n",
+        encoding="utf-8",
+    )
+    (rules_dir / "local.md").write_text(
+        "---\nscope: repo\nvisibility: local_private\ntrigger: always\n---\nLocal private guidance.\n",
+        encoding="utf-8",
+    )
+    scripts_dir = repo / "scripts"
+    scripts_dir.mkdir(parents=True)
+    hook_script = scripts_dir / "on_done.py"
+    hook_script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+    (repo / "cns" / "cns_hooks.yaml").write_text(
+        "schema_version: 1\nenabled: true\nhooks:\n"
+        "  - id: team-priv-hook\n"
+        "    event: on_card_done\n"
+        "    kind: local_script\n"
+        "    script: scripts/on_done.py\n"
+        "    visibility: private_team\n",
+        encoding="utf-8",
+    )
+    (repo / "AGENTS.md").write_text(
+        "# Team Repo\n\nUse `cns claim` before editing.\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    with caplog.at_level(logging.WARNING):
+        disc = cns_hooks.discover_repo_local_rules(repo, viewer_visibility="local_private")
+    assert disc["posture"] == "private_team"
+    assert not any("Unrecognized visibility" in r.message for r in caplog.records)
+    by_name = {Path(r["rel_path"]).name: r for r in disc["rules"]}
+    assert by_name["team.md"]["priv06_ok"] is True
+    assert by_name["team.md"]["visibility"] == "repo_private"
+    assert by_name["team.md"]["content"] is not None
+    assert by_name["local.md"]["priv06_ok"] is True
+    assert by_name["local.md"]["content"] is not None
+
+    lint_res = cns_rules_lint.lint_repo_rules(repo)
+    assert not any(
+        str(f.get("code") or f.get("rule_id") or "") == "RL-09"
+        and str(f.get("severity") or "").lower() in ("error", "fail", "critical")
+        for f in (lint_res.get("findings") or [])
+    ), lint_res
+
+    doc_res = cns_doctor.run_doctor(repo, include_global=False)
+    assert not any(
+        str(f.get("code") or f.get("id") or "") == "DOC-02"
+        and str(f.get("severity") or f.get("status") or "").lower() in ("fail", "error", "critical")
+        for f in (doc_res.get("findings") or doc_res.get("checks") or [])
+    ), doc_res
+
+    hk_res = cns_hooks.dispatch_repo_hook(
+        repo,
+        "on_card_done",
+        {"card_id": "S1-01", "visibility": "local_private", "is_private": True},
+        repo_trusted=True,
+        dry_run=True,
+    )
+    assert hk_res["results"], hk_res
+    assert hk_res["results"][0]["ok"] is True
+    assert hk_res["results"][0].get("reason") != "deny_priv06_violation"
+

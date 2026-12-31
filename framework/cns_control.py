@@ -4009,13 +4009,19 @@ def _detect_nav_intent_reply(
     )
     if m_nav:
         dest = m_nav.group(1).strip()
-        # Avoid swallowing card/action commands
+        # Avoid swallowing card/action commands or analytical/FinOps queries
         if re.search(r"\b(?:s\d+-\d+|bug-\d+|inb-\d+)\b", dest):
+            return None
+        if re.search(
+            r"\b(?:leaderboard|cost per verified|rework cost|lowest rework|cheapest model|"
+            r"usage ingest|usage leaderboard|otlp|finops leaderboard)\b",
+            dest,
+        ):
             return None
         # Check Settings sections first
         for sec in cns_nav_registry.SETTINGS_SECTIONS:
             kws = [sec["section"].replace("_", " "), sec["default_label"].lower(), *sec.get("keywords", ())]
-            if any(k and k in dest for k in kws) and (
+            if any(k and re.search(rf"\b{re.escape(k)}\b", dest) for k in kws) and (
                 "setting" in dest or "config" in dest or "privacy" in dest or "stream" in dest
                 or "model" in dest or "preflight" in dest or "billing" in dest or "finops" in dest
                 or "pod" in dest or "gc" in dest or "upstream" in dest or "cloud" in dest

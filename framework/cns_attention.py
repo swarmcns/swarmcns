@@ -22,13 +22,21 @@ from pathlib import Path
 from typing import Any
 
 try:
-    import cns_board  # type: ignore[import-not-found]
     import cns_config  # type: ignore[import-not-found]
     import cns_storage  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - package-relative fallback
-    from . import cns_board  # type: ignore[no-redef]
     from . import cns_config  # type: ignore[no-redef]
     from . import cns_storage  # type: ignore[no-redef]
+
+
+def _load_board() -> Any:
+    """Lazy-load ``cns_board`` so CLI parser construction stays fast and minimal."""
+    try:
+        import cns_board as _cb  # type: ignore[import-not-found]
+        return _cb
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_board as _cb  # type: ignore[no-redef]
+        return _cb
 
 
 def _spi_read_text(root: Path, path: Path) -> str | None:
@@ -188,7 +196,13 @@ def _split_frontmatter(text: str) -> dict[str, Any]:
 
 def _is_private_epic(root: Path, epic_dir: Path, meta: dict[str, Any]) -> bool:
     vis = str(meta.get("visibility") or "").strip().lower()
-    if meta.get("is_private") is True or meta.get("private") is True or vis in ("local_private", "private"):
+    scope_id = str(meta.get("scope_id") or "").strip().lower()
+    if (
+        meta.get("is_private") is True
+        or meta.get("private") is True
+        or vis in ("local_private", "private", "repo_private", "restricted")
+        or bool(scope_id and scope_id != "public")
+    ):
         return True
     try:
         return bool(cns_config._is_private_epic_root(epic_dir, repo_root=root))
@@ -358,7 +372,7 @@ def _collect_owner_inbox(
                     "title": str(e.get("message") or e.get("title") or iid).strip()[:200],
                     "author": str(e.get("author") or "").strip() or None,
                     "created_at": str(e.get("created") or "").strip() or None,
-                    "nav_target": f"board:direct::{eid}",
+                    "nav_target": f"audit:inbox::{eid}",
                 }
             )
     return out
@@ -373,7 +387,7 @@ def _collect_direct_mentions(
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     try:
-        snap = cns_board.collect_board_snapshot(root, message_limit=120)
+        snap = _load_board().collect_board_snapshot(root, message_limit=120)
     except Exception:  # noqa: BLE001
         return out
     human_items = list(snap.get("human_attention_items") or [])
@@ -437,6 +451,11 @@ def _collect_open_decisions(
     open_markers = ("pending", "open", "needs owner", "awaiting", "decision needed", "todo")
     for eid, ep_dir, meta in epics:
         if _is_epic_terminal(root, ep_dir, meta):
+            continue
+        ep_scope = _item_scope_from_meta(meta, default="local_private" if _is_private_epic(root, ep_dir, meta) else "public")
+        if exclude_private and ep_scope != "public":
+            continue
+        if viewer is not None and not viewer.can_see(ep_scope):
             continue
         dec_path = cns_config.resolve_epic_meta_dir(ep_dir) / "DECISIONS.md"
         if not dec_path.is_file() or dec_path.is_symlink():
@@ -643,7 +662,7 @@ def collect_owner_attention(
     epic_mod: Any | None = None,
 ) -> dict[str, Any]:
     """Collect unified 5-category Owner Attention summary honoring PRIV-06 / ViewerContext."""
-    root = cns_board.resolve_primary_repo_root(repo_root)
+    root = _load_board().resolve_primary_repo_root(repo_root)
     eff_excl = bool(exclude_private) or (viewer is not None and not viewer.can_see("local_private"))
     epics = _iter_repo_epic_dirs(root, include_private=not eff_excl, epic_mod=epic_mod)
     terminal_epic_ids = frozenset(
@@ -722,7 +741,7 @@ def resolve_owner_attention_item(
     clean_id = str(item_id or "").strip()
     if not clean_id:
         return {"ok": False, "error": "empty_item_id", "message": "item_id is required"}
-    root = cns_board.resolve_primary_repo_root(repo_root)
+    root = _load_board().resolve_primary_repo_root(repo_root)
     eff_excl = bool(exclude_private) or (viewer is not None and not viewer.can_see("local_private"))
     cat = str(category or "").strip().lower()
     if not cat:
@@ -736,7 +755,7 @@ def resolve_owner_attention_item(
 
     if cat == "direct_mentions":
         try:
-            cns_board.ack_human_attention(root, actor or "owner", up_to_id=clean_id)
+            _load_board().ack_human_attention(root, actor or "owner", up_to_id=clean_id)
             return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked", "source": "board"}
         except Exception as exc:  # noqa: BLE001
             _save_local_ack(root, clean_id, actor=actor, note=note or str(exc))
@@ -794,7 +813,7 @@ def flush_completed_owner_inbox(
     Active pending entries stay in ``OWNER_INBOX.md``; flushed entries are appended to
     sibling ``OWNER_INBOX_ARCHIVE.md`` inside the same metadata directory.
     """
-    root = cns_board.resolve_primary_repo_root(repo_root)
+    root = _load_board().resolve_primary_repo_root(repo_root)
     done_ids = {str(x).strip().upper() for x in (completed_epic_ids or set()) if str(x).strip()}
     epics = _iter_repo_epic_dirs(root, include_private=include_private, epic_mod=epic_mod)
     flushed: list[dict[str, Any]] = []

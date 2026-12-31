@@ -25,6 +25,7 @@ def _isolate_eos_global_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     monkeypatch.setenv("CNS_GLOBAL_HOME", str(isolated_home))
     monkeypatch.delenv("EOS_GLOBAL_HOME", raising=False)
     monkeypatch.delenv("CNS_MASTER_POLICY_PATH", raising=False)
+    monkeypatch.delenv("CNS_NO_PORTFOLIO_REGISTER", raising=False)
     # Isolate developer-installed external SwarmCNS plugins (e.g., swarmcns-enclaves)
     # from Core unit tests unless the test explicitly patches entry_points itself.
     _real_entry_points = importlib.metadata.entry_points

@@ -992,6 +992,7 @@ def _inspect_attention_radar(
     repo_root: Path,
     *,
     seen_set: set[str] | None = None,
+    seen_updates: list[str] | None = None,
     max_lines: int = 5,
 ) -> list[str]:
     """Pure-stdlib read-only Owner Attention radar (never imports workspace Python code)."""
@@ -1030,6 +1031,41 @@ def _inspect_attention_radar(
             safe_title = " ".join(sanitize_hook_text(title).split())[:100]
             items.append((cat, clean_id, safe_epic, safe_title, untrusted))
 
+        # Pre-scan specs/ to separate active vs terminal epics before filtering board mentions.
+        specs_dir = repo_root / "specs"
+        epic_dirs: list[Path] = []
+        if specs_dir.is_dir() and not specs_dir.is_symlink():
+            for dirpath, dirnames, _ in os.walk(specs_dir, followlinks=False):
+                cur = Path(dirpath)
+                if cur.is_symlink():
+                    dirnames[:] = []
+                    continue
+                dirnames[:] = [d for d in sorted(dirnames) if d not in ("_cns", "_eos", ".git", "node_modules", ".venv")]
+                if (cur / "_cns").is_dir() or (cur / "_eos").is_dir():
+                    epic_dirs.append(cur)
+
+        terminal_epic_ids: set[str] = set()
+        active_epics: list[tuple[Path, Path, dict[str, str], str]] = []
+        for ep_dir in epic_dirs:
+            meta_dir = ep_dir / "_cns" if (ep_dir / "_cns").is_dir() else ep_dir / "_eos"
+            if meta_dir.is_symlink() or not meta_dir.is_dir():
+                continue
+            epic_md = meta_dir / "EPIC.md"
+            ep_meta = (
+                _parse_simple_frontmatter_stdlib(epic_md.read_text(encoding="utf-8", errors="replace"))
+                if epic_md.is_file() and not epic_md.is_symlink()
+                else {}
+            )
+            eid = str(ep_meta.get("id") or ep_dir.name).strip()
+            if _is_terminal_epic_dir_stdlib(repo_root, ep_dir, ep_meta):
+                if eid:
+                    terminal_epic_ids.add(eid)
+                    terminal_epic_ids.add(eid.upper())
+                terminal_epic_ids.add(ep_dir.name)
+                terminal_epic_ids.add(ep_dir.name.upper())
+                continue
+            active_epics.append((ep_dir, meta_dir, ep_meta, eid))
+
         # 1. Board unread direct mentions
         bdir = _resolve_board_dir_for_root(repo_root)
         if bdir.is_dir() and not bdir.is_symlink():
@@ -1055,11 +1091,14 @@ def _inspect_attention_radar(
                 targets_owner = bool(to_tokens & {"owner", "human"})
                 if not (targets_owner or kind_l == "escalation" or bool(msg.get("needs_human"))):
                     continue
+                msg_epic = str(msg.get("epic") or msg.get("to_epic") or "").strip()
+                if msg_epic and (msg_epic in terminal_epic_ids or msg_epic.upper() in terminal_epic_ids):
+                    continue
                 untrusted = _is_remote_or_untrusted_message(msg)
                 _add_item(
                     "direct_mentions",
                     mid,
-                    str(msg.get("epic") or msg.get("to_epic") or ""),
+                    msg_epic,
                     str(msg.get("message") or msg.get("summary") or mid),
                     untrusted=untrusted,
                 )
@@ -1105,37 +1144,49 @@ def _inspect_attention_radar(
                         str(rec.get("title") or rec.get("summary") or did),
                     )
 
-        # 4 & 5. Active epics: OWNER_INBOX.md unacked entries & wait-human cards
-        specs_dir = repo_root / "specs"
-        epic_dirs: list[Path] = []
-        if specs_dir.is_dir() and not specs_dir.is_symlink():
-            for dirpath, dirnames, _ in os.walk(specs_dir, followlinks=False):
-                cur = Path(dirpath)
-                if cur.is_symlink():
-                    dirnames[:] = []
-                    continue
-                dirnames[:] = [d for d in sorted(dirnames) if d not in ("_cns", "_eos", ".git", "node_modules", ".venv")]
-                if (cur / "_cns").is_dir() or (cur / "_eos").is_dir():
-                    epic_dirs.append(cur)
-
+        # 4 & 5. Active epics: OWNER_INBOX.md unacked entries, open DECISIONS.md items & wait-human cards
         heading_re = re.compile(r"^##\s+\[?([A-Za-z0-9._-]+)\]?\s*(?:\(([^)]+)\))?")
         field_re = re.compile(r"^-\s*\*\*([^*:]+):?\*\*\s*(.*)$")
+        dec_open_re = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*)?(DEC-[A-Za-z0-9._-]+)(?:\*\*)?\s*[:\-—|]\s*(.+)$")
+        dec_heading_re = re.compile(r"^\s*#{2,4}\s+(?:\*\*)?((?:DEC|D)-[A-Za-z0-9._-]+)(?:\*\*)?\s*(?:[:\-—|]\s*(.*))?$")
+        dec_open_markers = ("pending", "open", "needs owner", "awaiting", "decision needed", "todo")
+        dec_closed_markers = ("resolved", "decided", "approved", "rejected", "superseded", "closed", "done", "rolled_back", "archived")
         inactive_inbox = {"acked", "acknowledged", "resolved", "done", "closed", "superseded", "archived", "dismissed"}
         awaiting_statuses = {"wait-human", "wait_human", "awaiting_owner", "waiting_human", "needs_human"}
 
-        for ep_dir in epic_dirs:
-            meta_dir = ep_dir / "_cns" if (ep_dir / "_cns").is_dir() else ep_dir / "_eos"
-            if meta_dir.is_symlink() or not meta_dir.is_dir():
-                continue
-            epic_md = meta_dir / "EPIC.md"
-            ep_meta = (
-                _parse_simple_frontmatter_stdlib(epic_md.read_text(encoding="utf-8", errors="replace"))
-                if epic_md.is_file() and not epic_md.is_symlink()
-                else {}
-            )
-            if _is_terminal_epic_dir_stdlib(repo_root, ep_dir, ep_meta):
-                continue
-            eid = str(ep_meta.get("id") or ep_dir.name).strip()
+        for ep_dir, meta_dir, ep_meta, eid in active_epics:
+            dec_md_path = meta_dir / "DECISIONS.md"
+            if dec_md_path.is_file() and not dec_md_path.is_symlink():
+                dec_lines = dec_md_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                for d_idx, d_ln in enumerate(dec_lines):
+                    did = ""
+                    d_body = ""
+                    dm = dec_open_re.match(d_ln)
+                    if dm:
+                        did = dm.group(1).strip()
+                        d_body = dm.group(2).strip()
+                    else:
+                        dhm = dec_heading_re.match(d_ln)
+                        if dhm:
+                            did = dhm.group(1).strip()
+                            t_part = (dhm.group(2) or "").strip()
+                            ctx: list[str] = [t_part] if t_part else []
+                            for sub_ln in dec_lines[d_idx + 1 :]:
+                                if sub_ln.lstrip().startswith("#"):
+                                    break
+                                if sub_ln.strip():
+                                    ctx.append(sub_ln.strip())
+                                if len(ctx) >= 6:
+                                    break
+                            d_body = " | ".join(ctx).strip()
+                    if not did:
+                        continue
+                    d_low = d_body.lower()
+                    if not any(tok in d_low for tok in dec_open_markers):
+                        continue
+                    if any(tok in d_low for tok in dec_closed_markers):
+                        continue
+                    _add_item("decisions", did, eid, d_body or did, untrusted=True)
 
             inbox_path = meta_dir / "OWNER_INBOX.md"
             if inbox_path.is_file() and not inbox_path.is_symlink():
@@ -1182,6 +1233,8 @@ def _inspect_attention_radar(
         lines = [f"[SwarmCNS Attention] {total} pending item(s): {', '.join(parts)}"]
         cap = max(1, min(int(max_lines), 12)) - 1
         for cat, iid, ep, title, untrusted in items[:cap]:
+            if seen_updates is not None:
+                seen_updates.append(f"att:{cat}:{iid}")
             ep_tag = f" ({ep})" if ep else ""
             if untrusted:
                 lines.append(
@@ -1329,11 +1382,12 @@ def run_hook(stdin_text: str) -> dict[str, Any]:
 
     followon_radars: list[str] = []
     attention_lines: list[str] = []
+    attention_seen_updates: list[str] = []
     for cns_root in cns_roots:
         fo_line = _inspect_followon_radar(cns_root)
         if fo_line and fo_line not in followon_radars:
             followon_radars.append(fo_line)
-        for al in _inspect_attention_radar(cns_root, seen_set=seen_set):
+        for al in _inspect_attention_radar(cns_root, seen_set=seen_set, seen_updates=attention_seen_updates):
             if al not in attention_lines:
                 attention_lines.append(al)
 
@@ -1395,6 +1449,10 @@ def run_hook(stdin_text: str) -> dict[str, Any]:
         if rkey and rkey not in seen_set:
             updated_seen.append(rkey)
             seen_set.add(rkey)
+    for akey in attention_seen_updates:
+        if akey and akey not in seen_set:
+            updated_seen.append(akey)
+            seen_set.add(akey)
     if updated_seen != seen_ids:
         _save_seen_ids(seen_path, updated_seen)
 
