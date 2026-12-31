@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: bd3954f5e8aae8621b2353b2eae78bbde3162f0d2b57b9a9219966f5ab089de3 -->
+<!-- cns-i18n-source-sha256: a260898500bdcc443c3dc6c048bcc83ba17bad7938be975fa8a2f5c85d18a3c8 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — O Sistema Nervoso Central para Agentes de Código IA](../../docs/images/swarmcns-cover.png)
 
@@ -214,7 +214,7 @@ Ou cole o **[Prompt de Início](../../instructions/GET_STARTED_PROMPT.md)** em q
 
 ---
 
-## Novidades na `v2.16.1`
+## Novidades na `v2.17.0`
 
 - **Desempenho HTTP MCP 100×+, cache isolado por visualizador e criação de cartões em lote (`v2.16.1`):** Adiciona caches em memória thread-safe, isolados por visualizador e chaveados por stat/mtime com deduplicação single-flight e invalidação imediata em escritas para servidores HTTP MCP, pré-filtra `cns_search` antes de `parse_card()` mantendo isolamento fail-closed `ViewerContext`/`PRIV-06`, acelera recall/confirmação hebbiana, introduz `cns_new_cards_batch` (`1..50` cartões em um único lock/render, `92` ferramentas MCP no total) e corrige um falso positivo de `PRIV-05` em referências `reply_to: "MSG-..."` do quadro ([`CHANGELOG.md#2161--2026-12-29`](../../CHANGELOG.md#2161--2026-12-29)).
 - **Transferência entre CNS, links federados (`cns+repo://` e `cns+enc://`) e `cns recall --federated` (`v2.16.0`):** Adiciona primitivas de transferência entre repositórios com linhagem `moved_from`/`inherited_from`, resolução federada nas 4 topologias (Plano↔Plano, Plano↔Enclave, Enclave↔Plano, Enclave↔Enclave) com degradação não-oráculo `opaque_unavailable` e poda de arestas hebbianas entre fronteiras ([`CHANGELOG.md#2160--2026-12-29`](../../CHANGELOG.md#2160--2026-12-29)).

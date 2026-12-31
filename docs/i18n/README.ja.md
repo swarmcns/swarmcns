@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: bd3954f5e8aae8621b2353b2eae78bbde3162f0d2b57b9a9219966f5ab089de3 -->
+<!-- cns-i18n-source-sha256: a260898500bdcc443c3dc6c048bcc83ba17bad7938be975fa8a2f5c85d18a3c8 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -214,7 +214,7 @@ cns ui
 
 ---
 
-## `v2.16.1` の新機能
+## `v2.17.0` の新機能
 
 - **HTTP MCP 100 倍以上の高速化、ビューア分離キャッシュ、上限付きバッチカード作成 (`v2.16.1`):** 常駐 HTTP MCP サーバー向けに、スレッドセーフかつビューア分離・stat/mtime キーのインメモリキャッシュ（シングルフライト重複排除・書き込み即時無効化付き）を追加し、`cns_search` を `parse_card()` 前に事前フィルタリング（フェイルクローズな `ViewerContext`/`PRIV-06` 分離を維持）、ウォームリコール/ヘッブ確認を高速化、上限付き `cns_new_cards_batch`（1 ロック/単一レンダーで `1..50` 枚作成、MCP 合計 `92` ツール）を追加し、ボードの `MSG-*` `reply_to` ID に対する `PRIV-05` 誤検知を修正しました ([`CHANGELOG.md#2161--2026-12-29`](../../CHANGELOG.md#2161--2026-12-29))。
 - **クロス CNS 転送・フェデレーテッドリンク（`cns+repo://`・`cns+enc://`）・`cns recall --federated` (`v2.16.0`):** `moved_from`/`inherited_from` 系譜を保持するリポジトリ間転送プリミティブ、4 トポロジー（平文↔平文・平文↔エンクレーブ・エンクレーブ↔平文・エンクレーブ↔エンクレーブ）での非オラクル `opaque_unavailable` 解決、境界をまたぐヘッブ記憶エッジ剪定を追加しました ([`CHANGELOG.md#2160--2026-12-29`](../../CHANGELOG.md#2160--2026-12-29))。

@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: ae5e7fd3cc29ecad30900338957811a04b0ccbb7b0402daac52cdc2cb84107dd -->
-# SwarmCNS™ 빠른 시작 (2분 — `v2.16.1`)
+<!-- cns-i18n-source-sha256: 22f914c193e6bd3eb4b2fa81e8b0dad93f2cd72ea96497f072cfdfeb18f75a2d -->
+# SwarmCNS™ 빠른 시작 (2분 — `v2.17.0`)
 
 > [!TIP]
 > **🌐 프론트 도어 언어 (8개):** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 **한국어** · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS(CNS)는 AI 에이전트 스웜을 위한 중앙 신경계입니다 — 에이전트를 위한 CMS와 같습니다.**
 > **어느 IDE나 채팅에서든 *"card this in your CNS"*라고 말하거나 `cns` / `scns` / `swarmcns`를 실행하세요(`cns ui`로 라이브 대시보드 실행).**
 
-**이미 비용을 지불하고 있는 AI 코딩 에이전트를 2분 이내에 초강력하게 업그레이드하세요 — 클라우드 서버도, 데이터베이스도, 필수 API 키도 필요 없습니다.** 여러분의 코딩 모델과 IDE가 **두뇌**라면, **SwarmCNS(CNS)**(`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`)는 저장소 내부의 순수 Git 파일로 이들을 연결하여 채팅, IDE, 클라우드 샌드박스, 머신 전반에 흩어진 고립된 에이전트들에게 공유 메모리, `$0` 로컬 반사 신경, 충돌 방지 조율, 안전 항상성(safety homeostasis)을 부여합니다 — 인공 상한 없이 `1`개에서 `10,000+`개 에이전트까지 점진적으로 확장됩니다. **기본값은 Thin Repo(`<80`줄, 벤더링 Python 제로) — `cns init`으로 시작하고(에어갭 저장소는 `--vendor` 추가), 두 번째 노트북에서는 동의 우선·제로-diff `cns join`으로 합류하세요. 교차 모델 검증(`Writer != Auditor`), Tier 1/2 확장(`cns scale` / `federated_refs`), 페르소나, 팀, 조합형 워크플로, 패널, 게이트 및 모델 라우팅은 필요할 때만 선택(opt-in)해 추가하세요.** 이 가이드는 번들 쇼케이스를 처음 체험해 보는 평가자와 SwarmCNS의 워크플로를 설정하려는 엔지니어 모두를 위한 문서입니다(`v2.16.1` 릴리스 노트는 [CHANGELOG.md](../../CHANGELOG.md#2161--2026-12-29), [적응형 오케스트레이션 및 메타인지 핸드북](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md), [미션 렌즈 및 뷰 플러그인 핸드북](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md), [블라인드 리뷰 및 액션 정책 핸드북](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md), [A2A 및 범용 에이전트 상호운용성 핸드북](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md), 그리고 [하이퍼스케일 스웜 핸드북](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md) 참고).
+**이미 비용을 지불하고 있는 AI 코딩 에이전트를 2분 이내에 초강력하게 업그레이드하세요 — 클라우드 서버도, 데이터베이스도, 필수 API 키도 필요 없습니다.** 여러분의 코딩 모델과 IDE가 **두뇌**라면, **SwarmCNS(CNS)**(`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`)는 저장소 내부의 순수 Git 파일로 이들을 연결하여 채팅, IDE, 클라우드 샌드박스, 머신 전반에 흩어진 고립된 에이전트들에게 공유 메모리, `$0` 로컬 반사 신경, 충돌 방지 조율, 안전 항상성(safety homeostasis)을 부여합니다 — 인공 상한 없이 `1`개에서 `10,000+`개 에이전트까지 점진적으로 확장됩니다. **기본값은 Thin Repo(`<80`줄, 벤더링 Python 제로) — `cns init`으로 시작하고(에어갭 저장소는 `--vendor` 추가), 두 번째 노트북에서는 동의 우선·제로-diff `cns join`으로 합류하세요. 교차 모델 검증(`Writer != Auditor`), Tier 1/2 확장(`cns scale` / `federated_refs`), 페르소나, 팀, 조합형 워크플로, 패널, 게이트 및 모델 라우팅은 필요할 때만 선택(opt-in)해 추가하세요.** 이 가이드는 번들 쇼케이스를 처음 체험해 보는 평가자와 SwarmCNS의 워크플로를 설정하려는 엔지니어 모두를 위한 문서입니다(`v2.17.0` 릴리스 노트는 [CHANGELOG.md](../../CHANGELOG.md#2170--2026-12-30), [적응형 오케스트레이션 및 메타인지 핸드북](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md), [미션 렌즈 및 뷰 플러그인 핸드북](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md), [블라인드 리뷰 및 액션 정책 핸드북](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md), [A2A 및 범용 에이전트 상호운용성 핸드북](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md), 그리고 [하이퍼스케일 스웜 핸드북](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md) 참고).
 
 > **사전 요구 사항:** 프로젝트가 macOS 또는 Linux 환경에서 **Python 3.10+** 및 `PyYAML`을 실행하는 **Git 저장소**(`git init`)여야 합니다.
 >

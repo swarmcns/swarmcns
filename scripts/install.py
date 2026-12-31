@@ -832,17 +832,15 @@ def _classify_in_progress_cards(
                         continue
                     claimed_agent = _normalize_agent_claim(meta.get("agent"))
                     claimed_sess = _normalize_agent_claim(meta.get("claimed_session_id"))
+                    is_ops = _is_personal_or_ops_card(card_path, meta, stage, cur.name, root)
                     if claimed_agent is not None:
                         active_claimed.append((cur.name, card_id, claimed_agent))
+                    elif is_ops:
+                        unassigned_ops.append((cur.name, card_id, "personal/ops"))
                     elif claimed_sess is not None:
                         active_claimed.append((cur.name, card_id, f"session:{claimed_sess[:12]}"))
                     else:
-                        kind_label = (
-                            "personal/ops"
-                            if _is_personal_or_ops_card(card_path, meta, stage, cur.name, root)
-                            else "unassigned"
-                        )
-                        unassigned_ops.append((cur.name, card_id, kind_label))
+                        unassigned_ops.append((cur.name, card_id, "unassigned"))
                 break
         if found_meta:
             dirnames[:] = [d for d in dirnames if d not in _SCAN_SKIP_DIRS and d not in ("_cns", "_eos")]

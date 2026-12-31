@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: bd3954f5e8aae8621b2353b2eae78bbde3162f0d2b57b9a9219966f5ab089de3 -->
+<!-- cns-i18n-source-sha256: a260898500bdcc443c3dc6c048bcc83ba17bad7938be975fa8a2f5c85d18a3c8 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -214,7 +214,7 @@ cns ui
 
 ---
 
-## `v2.16.1` 更新亮点
+## `v2.17.0` 更新亮点
 
 - **HTTP MCP 100×+ 性能提升、访问者隔离缓存与有界批量建卡（`v2.16.1`）：** 为常驻 HTTP MCP 服务器新增线程安全、按访问者隔离、基于 stat/mtime 的内存缓存（支持单飞去重与写入即时失效），在调用 `parse_card()` 前按查询词预过滤 `cns_search`（完整保留 fail-closed `ViewerContext`/`PRIV-06` 隔离），加速热召回与 Hebbian 确认路径，新增有界批量建卡工具 `cns_new_cards_batch`（单锁单渲染创建 `1..50` 张卡片，MCP 工具总数 `92` 个），并修复了看板 `MSG-*` `reply_to` 引用触发 `PRIV-05` 误报的问题（[`CHANGELOG.md#2161--2026-12-29`](../../CHANGELOG.md#2161--2026-12-29)）。
 - **跨 CNS 迁移与四拓扑联邦链接 SPI（`v2.16.0`）：** 新增规范 `cns+repo://` 与 `cns+enc://` URI 解析器、跨仓库 `status: moved` / `moved_from` / `inherited_from` 校验、非预言机 `opaque_unavailable` 解析、可选 `cns recall --federated`（CLI + MCP）、Hebbian 剪枝 `prune_hebbian_edges()`、隐私静默 `relocate_mount(..., suppress_source_markers=True)` 与弹性 MCP 扩展缓存（[`CHANGELOG.md#2160--2026-12-29`](../../CHANGELOG.md#2160--2026-12-29)）。

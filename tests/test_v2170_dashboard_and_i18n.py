@@ -345,7 +345,7 @@ def test_api_dry_run_post_enforces_writable_csrf_and_bounds(tmp_path: Path) -> N
 def test_static_export_disables_all_four_new_api_routes(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "static_repo")
     out_dir = tmp_path / "static_out"
-    res = cns_site.build_site(repo, out_dir, epic_mod=epic)
+    res = cns_site.build_site(repo, out_dir, epic_mod=epic, exclude_private=True)
     html_text = Path(res["index_path"]).read_text(encoding="utf-8")
     for key in ("micro_swarms_api", "micro_swarms_dry_run_api", "topology_api", "models_replicas_api"):
         assert re.search(rf'"{key}"\s*:\s*null', html_text), f"Static export must disable {key}"

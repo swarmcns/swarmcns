@@ -297,3 +297,26 @@ def test_v2161_perf_budget_helper_strict_local_and_scaled_ci(monkeypatch: pytest
         assert mod._is_ci_runner() is True
         assert mod._perf_budget_ms(50.0, ci_ms=150.0) == 150.0
         assert mod._perf_budget_ms(2000.0, ci_ms=5000.0) == 5000.0
+
+
+def test_install_upgrade_allows_unassigned_personal_ops_card_even_with_ide_session_stamp(
+    tmp_path: Path,
+) -> None:
+    """Personal/ops cards with agent: null must not block --upgrade even if IDE stamped claimed_session_id."""
+    install_mod = _load_install_module()
+    repo = _init_repo(tmp_path, "ops_ide_stamp_repo")
+    install_mod.install(repo)
+    ep_dir = repo / "specs" / "EPIC_001_OPS"
+    epic_mod.init_epic(ep_dir, "EPIC_001_OPS", "Operations Stream")
+    ep = epic_mod.load_epic(ep_dir, repo_root=repo)
+    epic_mod.new_card(ep, "S1-01", "Unassigned ops item", "S1", tags=["ops"])
+    card_path = ep_dir / "_cns" / "work" / "S1-01.md"
+    txt = card_path.read_text(encoding="utf-8")
+    txt = txt.replace("status: todo", "status: in_progress\nclaimed_session_id: ide-session-12345678")
+    card_path.write_text(txt, encoding="utf-8")
+
+    active, unassigned = install_mod._classify_in_progress_cards(repo)
+    assert active == []
+    assert unassigned == [("EPIC_001_OPS", "S1-01", "personal/ops")]
+    res = install_mod.upgrade(repo)
+    assert res["unassigned_in_progress"] == [("EPIC_001_OPS", "S1-01", "personal/ops")]

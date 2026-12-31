@@ -338,7 +338,7 @@ def test_readme_formal_section_branding_and_credits() -> None:
         "HubAutoMergeGateMatrix.lean",
         "CnsMultiMountLeaseFencing.tla",
         "CnsHubCredLedger.tla",
-        "116 Lean 4 modules with `1,001` public theorems",
+        "119 Lean 4 modules with `1,027` public theorems",
         "scripts/run_tlc.py",
         "scripts/export_cns_tables_to_lean.py",
         "scripts/check_cns_invariants.py",
@@ -374,8 +374,8 @@ def test_quickstart_modernized_and_synchronized_with_readme() -> None:
 
     assert f"v{CNS_VERSION}" in quickstart
     assert f"v{CNS_VERSION}" in readme
-    assert "56" in readme and "Handbooks" in readme
-    assert "56 Operational Handbooks" in quickstart
+    assert "58" in readme and "Handbooks" in readme
+    assert "58 Operational Handbooks" in quickstart
     assert "SWARMCNS_HUB_AND_DUELS_HANDBOOK.md" in handbooks_idx
     assert "WORKTREE_RACE_AND_HERDR_HANDBOOK.md" in handbooks_idx
     assert "docs/CLI_REFERENCE.md" in readme

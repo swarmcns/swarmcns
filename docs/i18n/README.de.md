@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: bd3954f5e8aae8621b2353b2eae78bbde3162f0d2b57b9a9219966f5ab089de3 -->
+<!-- cns-i18n-source-sha256: a260898500bdcc443c3dc6c048bcc83ba17bad7938be975fa8a2f5c85d18a3c8 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Das zentrale Nervensystem für KI-Coding-Agenten](../../docs/images/swarmcns-cover.png)
 
@@ -214,7 +214,7 @@ Oder füge den **[Einstiegs-Prompt](../../instructions/GET_STARTED_PROMPT.md)** 
 
 ---
 
-## Was ist neu in `v2.16.1`
+## Was ist neu in `v2.17.0`
 
 - **HTTP-MCP-100×+-Performance, Viewer-isoliertes Caching & begrenzte Batch-Kartenerstellung (`v2.16.1`):** Fügt threadsicheres, Viewer-isoliertes, stat/mtime-basiertes In-Memory-Caching mit Single-Flight-Deduplizierung und sofortiger Schreib-Invalidierung für langlebige HTTP-MCP-Server hinzu, filtert `cns_search` vor `parse_card()` bei 100 % Fail-Closed-`ViewerContext`/`PRIV-06`-Isolation vor, beschleunigt warmes Recall/Hebbian-Confirm, ergänzt das begrenzte Tool `cns_new_cards_batch` (`1..50` Karten pro Sperre/Render, `92` MCP-Tools gesamt) und behebt einen `PRIV-05`-Fehlalarm bei Board-`MSG-*`-`reply_to`-Referenzen ([`CHANGELOG.md#2161--2026-12-29`](../../CHANGELOG.md#2161--2026-12-29)).
 - **Cross-CNS-Transfer & 4-Topologie-Federated-Links-SPI (`v2.16.0`):** Kanonische `cns+repo://`- und `cns+enc://`-URI-Parser, Cross-Repo-`status: moved` / `moved_from` / `inherited_from`-Validierung, Non-Oracle-Auflösung (`opaque_unavailable`), Opt-in-`cns recall --federated` (CLI + MCP), `prune_hebbian_edges()`, datenschutzunterdrücktes `relocate_mount(..., suppress_source_markers=True)` sowie robuste MCP-Erweiterungscaches ([`CHANGELOG.md#2160--2026-12-29`](../../CHANGELOG.md#2160--2026-12-29)).

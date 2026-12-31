@@ -15,17 +15,17 @@
 
 For every new or modified security boundary, finite policy/decision matrix, or concurrency protocol:
 
-1. **Lean 4 Machine-Checked Proofs (`decide`, `0 sorry`, `0 axiom`):**
-   - Implement the gate as a pure, finite, deterministic Python function.
-   - Auto-export its exhaustive truth table via `scripts/export_cns_tables_to_lean.py --write` into `formal/lean/CnsFormal/<Matrix>.lean` and import it in `formal/lean/CnsFormal.lean`.
-   - Prove safety invariants with `decide` (`0 sorry`, `0 axiom`) and verify with:
+1. **Code-Generated Lean 4 Machine-Checked Proofs (`decide`, `0 sorry`, `0 axiom`, Zero Hand-Written Shadow Models):**
+   - Implement every new security/policy/routing gate as a pure, finite, deterministic Python function.
+   - Auto-export its exhaustive truth table **directly from live Python code** via `scripts/export_cns_tables_to_lean.py --write` into `formal/lean/CnsFormal/<Matrix>.lean` and import it in `formal/lean/CnsFormal.lean` (never hand-author Lean decision tables or duplicate Python shadow models).
+   - Prove safety invariants with `decide` (`0 sorry`, `0 axiom`) and verify under `python3 -O` with:
      ```sh
-     python3 scripts/export_cns_tables_to_lean.py --check
+     python3 -O scripts/export_cns_tables_to_lean.py --check
      lake --dir formal/lean build
      ```
-2. **TLA+ Model Checking (TLC):** Run across all Fixed + Buggy configs whenever locking, queueing, or concurrency protocols change:
+2. **TLA+ / TLC Concurrency Model Checking:** Every new locking, queueing, budget-reservation, failover, or concurrent workflow protocol MUST ship paired `_Fixed.cfg` (PASS) + `_Buggy.cfg` (expected invariant violation) TLA+ models verified via TLC:
    ```sh
-   python3 scripts/run_tlc.py
+   python3 scripts/run_tlc.py --require-tlc
    ```
 3. **Static AST & Secret-Hygiene CI Ratchets:** Add general, anti-brittle static checks (with positive and negative tests) in `scripts/check_cns_invariants.py` (zero network imports in core offline modules, zero raw secret/diff leakage into tracked cards or static/public exports, anti-spoofing isolation, HTTP POST CSRF/Host/writable guards, and dynamic all-language UI i18n parity).
 4. **Seeded Chaos / Property Fuzzing:** Add deterministic stdlib-only seeded fuzz tests under `tests/` exercising hostile inputs, traversal/symlink escapes, secret redaction, env-spoofing permutations, and state-matrix invariants.
@@ -65,11 +65,11 @@ Whenever a release adds or modifies Dashboard UI, styles, templates, localizatio
 
 ## Gate 3B — Zero-Mock Stranger Real-CLI E2E & `$0` Sim-Lab Smoke Test
 
-Before shipping any new CLI surface, onboarding flow, or release, verify the literal first-time-user ("stranger") workflow end-to-end via real subprocess invocations (zero mocked unit fixtures or pre-populated internal state) and run the built-in `$0` Digital-Twin Sim-Lab:
+Before shipping any new epic, CLI surface, onboarding flow, or release, add permanent `$0` Digital-Twin Sim-Lab scenarios in `framework/cns_sim.py` covering every new orchestration, security, concurrency, storage, routing, or workflow capability, verify the literal first-time-user ("stranger") workflow end-to-end via real subprocess invocations (zero mocked unit fixtures or pre-populated internal state), and run the full `$0` Sim-Lab:
 
 ```sh
 python3 -m pytest -q tests/test_stranger_cli_e2e.py
-python3 framework/epic.py sim-lab --json
+python3 framework/epic.py sim-lab --suite all --json
 ```
 
 Confirm that fresh-repo setup, card lifecycle (`claim` / `verify` / `release` / `rewind`), worktree interop, `cns top --once --json`, `usage`, `recall`, `wake_on:` triggers, `bakeoff`, `check-pr --strict`, and external action/package ref resolution all pass cleanly against realistic user configs. *(Optional Tier-B pre-tag live smoke check: build a wheel via `python3 -m build` and run `cns sim-lab --json` from an isolated clean venv before pushing a release tag.)*

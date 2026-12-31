@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: bd3954f5e8aae8621b2353b2eae78bbde3162f0d2b57b9a9219966f5ab089de3 -->
+<!-- cns-i18n-source-sha256: a260898500bdcc443c3dc6c048bcc83ba17bad7938be975fa8a2f5c85d18a3c8 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -214,7 +214,7 @@ cns ui
 
 ---
 
-## `v2.16.1` 새로운 기능
+## `v2.17.0` 새로운 기능
 
 - **HTTP MCP 100배+ 성능 개선, 뷰어 격리 캐싱 및 배치 카드 생성 (`v2.16.1`):** 장기 실행 HTTP MCP 서버에 스레드 안전·뷰어 격리·stat/mtime 키 인메모리 캐시(싱글플라이트 중복 제거 및 쓰기 즉시 무효화)를 추가하고, `cns_search`가 `parse_card()` 전에 질의어로 사전 필터링하도록 개선(페일클로즈 `ViewerContext`/`PRIV-06` 격리 유지), 웜 리콜/헵 확인 경로 가속, 유한 배치 도구 `cns_new_cards_batch`(단일 락/렌더로 `1..50`개 카드 생성, 총 `92`개 MCP 도구) 추가, 보드 `MSG-*` `reply_to` ID에 대한 `PRIV-05` 오탐을 수정했습니다 ([`CHANGELOG.md#2161--2026-12-29`](../../CHANGELOG.md#2161--2026-12-29)).
 - **크로스 CNS 전송, 연합 링크(`cns+repo://` & `cns+enc://`) 및 `cns recall --federated` (`v2.16.0`):** `moved_from`/`inherited_from` 계보를 유지하는 저장소 간 전송 프리미티브, 4개 토폴로지(평문↔평문, 평문↔엔클레이브, 엔클레이브↔평문, 엔클레이브↔엔클레이브)에서의 비오라클 `opaque_unavailable` 해석, 경계 간 헵 기억 엣지 가지치기를 추가했습니다 ([`CHANGELOG.md#2160--2026-12-29`](../../CHANGELOG.md#2160--2026-12-29)).
