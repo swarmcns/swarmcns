@@ -4285,6 +4285,7 @@ _V190_SANCTIONED_NETWORK_FILES: frozenset[str] = frozenset({
     "framework/cns_llm_router.py",
     "framework/cns_hub_client.py",
     "framework/cns_replica.py",
+    "framework/cns_session.py",
     "framework/epic.py",
 })
 _V190_HOSTNAME_ONLY_SOCKET_FILES: frozenset[str] = frozenset({
@@ -7772,6 +7773,88 @@ def check_v218_epic076_ratchets(
         errors.append("v2.18.0 board-hook ratchet violation: missing framework/cns_board.py")
 
 
+def check_v219_epic077_ratchets(
+    errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
+    ast_cache: dict[pathlib.Path, tuple[str, ast.AST]] | None = None,
+) -> None:
+    """Enforce v2.19.0 EPIC_077_EXT invariants: offline purity, loopback pinning, nav registry parity, and brand hygiene."""
+    v219_offline_mods = (
+        "framework/cns_selforg.py",
+        "framework/cns_hooks.py",
+        "framework/cns_attention.py",
+        "framework/cns_nav_registry.py",
+        "framework/cns_clients.py",
+    )
+    forbidden_net = _V190_DIRECT_NET_ROOTS | {"urllib", "http"}
+    for rel in v219_offline_mods:
+        p = repo_root / rel
+        if not p.is_file():
+            errors.append(f"v2.19.0 ratchet violation: missing required module {rel}")
+            continue
+        _src, tree = _parse_cached(p, ast_cache)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root_mod = alias.name.split(".", 1)[0]
+                    if root_mod in forbidden_net:
+                        errors.append(f"v2.19.0 offline-purity violation: {rel}:{node.lineno} imports {alias.name!r}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root_mod = node.module.split(".", 1)[0]
+                if root_mod in forbidden_net:
+                    errors.append(f"v2.19.0 offline-purity violation: {rel}:{node.lineno} imports from {node.module!r}")
+
+    # Loopback-only guard on framework/cns_session.py (zero bare urlopen / remote hosts)
+    ses_p = repo_root / "framework" / "cns_session.py"
+    if not ses_p.is_file():
+        errors.append("v2.19.0 ratchet violation: missing framework/cns_session.py")
+    else:
+        ses_src, ses_tree = _parse_cached(ses_p, ast_cache)
+        if "_validate_loopback_url" not in ses_src or "LOOPBACK_HOSTS" not in ses_src:
+            errors.append("v2.19.0 loopback violation: framework/cns_session.py must enforce _validate_loopback_url + LOOPBACK_HOSTS")
+        for node in ast.walk(ses_tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "urlopen":
+                errors.append(f"v2.19.0 loopback violation: framework/cns_session.py:{node.lineno} calls .urlopen()")
+
+    # Authoritative Nav Registry <-> DOM anchor <-> en.json parity
+    nav_p = repo_root / "framework" / "cns_nav_registry.py"
+    idx_p = repo_root / "framework" / "site_assets" / "index.html"
+    app_p = repo_root / "framework" / "site_assets" / "app.js"
+    en_p = repo_root / "framework" / "site_assets" / "i18n" / "en.json"
+    if nav_p.is_file() and idx_p.is_file() and app_p.is_file() and en_p.is_file():
+        try:
+            fw_str = str(repo_root / "framework")
+            if fw_str not in sys.path:
+                sys.path.insert(0, fw_str)
+            import cns_nav_registry as _nr  # noqa: PLC0415
+
+            dom_blob = idx_p.read_text(encoding="utf-8", errors="replace") + "\n" + app_p.read_text(encoding="utf-8", errors="replace")
+            en_catalog = json.loads(en_p.read_text(encoding="utf-8"))
+            en_keys = set(en_catalog.get("strings", en_catalog).keys()) if isinstance(en_catalog, dict) else set()
+            for sec in _nr.SETTINGS_SECTIONS:
+                sec_id = str(sec.get("section") or "")
+                anchor = str(sec.get("anchor") or sec_id)
+                lkey = str(sec.get("label_key") or "")
+                if f'data-cns-section="{anchor}"' not in dom_blob and f"data-cns-section='{anchor}'" not in dom_blob and f'"{anchor}"' not in dom_blob:
+                    errors.append(f"v2.19.0 nav-registry parity violation: section {sec_id!r} missing anchor in site_assets")
+                if lkey and lkey not in en_keys:
+                    errors.append(f"v2.19.0 nav-registry i18n violation: SETTINGS_SECTIONS[{sec_id!r}].label_key {lkey!r} missing from en.json")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"v2.19.0 nav-registry parity check failed: {exc}")
+
+    # User-facing legacy EOS brand regression guards
+    if app_p.is_file():
+        app_src = app_p.read_text(encoding="utf-8", errors="replace")
+        if "_eos/OWNER_INBOX.md" in app_src:
+            errors.append("v2.19.0 brand-sweep violation: framework/site_assets/app.js still references _eos/OWNER_INBOX.md")
+    in_p = repo_root / "framework" / "cns_intake.py"
+    if in_p.is_file():
+        in_src = in_p.read_text(encoding="utf-8", errors="replace")
+        if "`eos intake triage`" in in_src:
+            errors.append("v2.19.0 brand-sweep violation: framework/cns_intake.py still emits `eos intake triage`")
+
+
 def main() -> int:
     errors: list[str] = []
     ast_cache: dict[pathlib.Path, ast.Module] = {}
@@ -7831,6 +7914,7 @@ def main() -> int:
     check_v2161_mcp_perf_and_cache_ratchet(errors, ast_cache=ast_cache)
     check_v217_micro_swarm_and_topology_ratchets(errors, ast_cache=ast_cache)
     check_v218_epic076_ratchets(errors, ast_cache=ast_cache)
+    check_v219_epic077_ratchets(errors, ast_cache=ast_cache)
     check_v217_undefined_globals_ratchet(errors, ast_cache=ast_cache)
     check_no_hardcoded_cns_version_fallbacks(errors, ast_cache=ast_cache)
     check_v1100_release_doc_and_formal_guards(errors)
