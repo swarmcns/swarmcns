@@ -1242,7 +1242,7 @@ def _extract_registry_paths(raw_obj: Any, base_dir: Path) -> list[Path]:
         if isinstance(item, str):
             raw_p = item
         elif isinstance(item, dict):
-            raw_p = item.get("path") or item.get("repo_root") or item.get("root")
+            raw_p = item.get("path") or item.get("abs_path") or item.get("repo_root") or item.get("root")
         if not isinstance(raw_p, str) or not raw_p.strip():
             continue
         cand = Path(raw_p.strip()).expanduser()
@@ -3305,16 +3305,64 @@ def run_top_cli(
     )
 
 
+def auto_register_portfolio_repo(
+    repo_root: Path | str,
+    *,
+    slug: str | None = None,
+    global_home: Path | str | None = None,
+) -> dict[str, Any]:
+    """Upsert repository metadata into ``0o600`` ``~/.cns/portfolio.yaml`` via ``cns_selforg``."""
+    try:
+        import cns_selforg
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_selforg  # type: ignore[no-redef]
+    return cns_selforg.auto_register_repo(repo_root, slug=slug, global_home=global_home)
+
+
+def forget_portfolio_repo(
+    slug_or_path: str,
+    *,
+    global_home: Path | str | None = None,
+) -> dict[str, Any]:
+    """Remove a repository entry from ``~/.cns/portfolio.yaml`` via ``cns_selforg``."""
+    try:
+        import cns_selforg
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_selforg  # type: ignore[no-redef]
+    return cns_selforg.forget_portfolio_repo(slug_or_path, global_home=global_home)
+
+
+def collect_portfolio_presence(
+    *,
+    global_home: Path | str | None = None,
+    current_repo: Path | str | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Return read-only ``PRIV-06``-safe peer presence across registered portfolio repos."""
+    try:
+        import cns_selforg
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_selforg  # type: ignore[no-redef]
+    return cns_selforg.collect_portfolio_presence(
+        global_home=global_home,
+        current_repo=current_repo,
+        now_ts=now_ts,
+    )
+
+
 __all__ = [
     "CURSES_MODULE",
     "TOP_ACTIONS",
     "TOP_ACTION_GATE_DECISIONS",
     "TOP_ACTOR_ROLES",
     "TopSnapshotCache",
+    "auto_register_portfolio_repo",
+    "collect_portfolio_presence",
     "collect_portfolio_snapshot",
     "collect_top_snapshot",
     "discover_portfolio_repos",
     "evaluate_top_action_gate",
+    "forget_portfolio_repo",
     "render_dirty_diff_overlay",
     "render_plain_snapshot",
     "render_portfolio_snapshot",

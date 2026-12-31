@@ -1781,6 +1781,82 @@ def get_ambient_status(
     return status_payload
 
 
+def inspect_peer_ambient_readonly(
+    repo_root: Path | str,
+    *,
+    exclude_private: bool = True,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Read-only metadata-only summary of a sibling repository's ambient state.
+
+    Never writes files, acquires locks, or leaks private paths or contents.
+    """
+    root = cns_board.resolve_primary_repo_root(repo_root)
+    bdir = cns_board.board_dir(root)
+    amb_path = _ambient_read_path(root, bdir)
+    has_ambient_file = amb_path.is_file() and not amb_path.is_symlink()
+    status = get_ambient_status(root, exclude_private=exclude_private, now_ts=now_ts)
+    sessions = list(status.get("sessions") or [])
+    active_agents: list[str] = []
+    seen_agents: set[str] = set()
+    active_stages: list[str] = []
+    seen_stages: set[str] = set()
+    for s in sessions:
+        if not isinstance(s, dict):
+            continue
+        act = str(s.get("activity") or "").lower()
+        if act in ("running", "editing"):
+            ag = str(s.get("agent") or "").strip()
+            if ag and ag not in seen_agents:
+                seen_agents.add(ag)
+                active_agents.append(ag)
+            intent = str(s.get("intent") or "").strip().lower()
+            for tok in ("verify", "verifier", "verifying", "qa", "release", "gate", "ship"):
+                if tok in intent and tok not in seen_stages:
+                    seen_stages.add(tok)
+                    active_stages.append(tok)
+    running_n = int(status.get("running_peer_count") or 0)
+    editing_n = int(status.get("editing_peer_count") or 0)
+    idle_n = int(status.get("idle_peer_count") or 0)
+    return {
+        "has_ambient_file": has_ambient_file,
+        "solo": bool(status.get("solo")),
+        "busy": (running_n > 0) or (editing_n > 0),
+        "running_peer_count": running_n,
+        "editing_peer_count": editing_n,
+        "idle_peer_count": idle_n,
+        "open_conflict_count": len(status.get("open_conflicts") or []),
+        "active_agents": active_agents,
+        "active_stages": active_stages,
+    }
+
+
+def check_pre_action_route(
+    current_repo: Path | str,
+    *,
+    target_repo: str | Path | None = None,
+    target_slug: str | None = None,
+    stage_hint: str | None = None,
+    session_id: str | None = None,
+    global_home: Path | str | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Delegate deterministic pre-action collision and scope-extension routing to ``cns_selforg``."""
+    try:
+        import cns_selforg
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_selforg  # type: ignore[no-redef]
+    return cns_selforg.route_pre_action(
+        current_repo,
+        target_repo=target_repo,
+        target_slug=target_slug,
+        stage_hint=stage_hint,
+        session_id=session_id,
+        global_home=global_home,
+        now_ts=now_ts,
+    )
+
+
 __all__ = [
     "AMBIENT_ACTIONS",
     "AMBIENT_CONFLICT_STATES",
@@ -1790,12 +1866,14 @@ __all__ = [
     "DEFAULT_SESSION_TTL_SECONDS",
     "MAX_RADAR_CHARS",
     "acquire_ambient_lease",
+    "check_pre_action_route",
     "classify_peer_activity",
     "escalate_ambient_conflict",
     "evaluate_ambient_conflict_gate",
     "format_ambient_radar",
     "get_ambient_status",
     "heartbeat_ambient_session",
+    "inspect_peer_ambient_readonly",
     "negotiate_ambient_conflict",
     "resolve_ambient_conflict",
 ]

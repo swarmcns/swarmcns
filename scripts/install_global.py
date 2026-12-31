@@ -34,6 +34,7 @@ if _SCRIPTS_DIR not in sys.path:
 
 from cns_version import CNS_VERSION  # noqa: E402
 from cns_trust import CORE_REQUIRED_EOS_FILES, PRESERVED_UNHASHED_EOS_FILES, is_legacy_v1_shipped_rel  # noqa: E402
+import cns_selforg  # noqa: E402
 import cns_service  # noqa: E402
 import install_plugin  # noqa: E402
 
@@ -561,60 +562,76 @@ def install_global_cns(
     upgrade: bool = False,
     force: bool = False,
     home_dir: Path | str | None = None,
+    exclude_repo: Path | str | None = None,
 ) -> dict[str, Path]:
-    """Install read-only official SwarmCNS runtime to ``<prefix>/trusted`` and launcher to ``<prefix>/bin/cns``."""
+    """Install read-only official SwarmCNS runtime to ``<prefix>/trusted`` and launcher to ``<prefix>/bin/cns``.
+
+    Acquires ``<prefix>/shared_runtime.lock`` (OS ``fcntl.flock``) and refuses to
+    overwrite an existing shared runtime while registered sibling repos have live
+    ``running``/``editing`` sessions unless ``force=True``.
+    """
     base = _resolve_global_prefix(prefix)
     trusted_dir = base / "trusted"
     bin_dir = base / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
+    check_busy = bool(upgrade or trusted_dir.exists())
 
-    _manifest, manifest_path = _sync_trusted_dir(trusted_dir)
+    with cns_selforg.SharedRuntimeLock(
+        global_home=base,
+        timeout_seconds=0.0,
+        holder="install_global",
+        check_busy=check_busy,
+        exclude_repo=exclude_repo,
+        force=force,
+    ):
+        bin_dir.mkdir(parents=True, exist_ok=True)
 
-    legacy_manifest_paths: list[Path] = []
-    if upgrade:
-        for legacy_trusted in _legacy_eos_trusted_candidates(base, home_dir=home_dir):
-            _l_manifest, l_manifest_path = _sync_trusted_dir(legacy_trusted)
-            legacy_manifest_paths.append(l_manifest_path)
+        _manifest, manifest_path = _sync_trusted_dir(trusted_dir)
 
-    launcher_path = bin_dir / "cns"
-    scns_launcher_path = bin_dir / "scns"
-    swarmcns_launcher_path = bin_dir / "swarmcns"
-    legacy_launcher_path = bin_dir / "eos"
-    py = _select_global_python(python_exe)
-    runtime_pin_path = write_runtime_pin(base, python_exe=py)
-    _atomic_write_bytes(launcher_path, _launcher_script(py, trusted_dir).encode("utf-8"), mode=0o755)
-    _atomic_write_bytes(scns_launcher_path, _cns_alias_wrapper_script().encode("utf-8"), mode=0o755)
-    _atomic_write_bytes(swarmcns_launcher_path, _cns_alias_wrapper_script().encode("utf-8"), mode=0o755)
-    _atomic_write_bytes(legacy_launcher_path, _legacy_eos_wrapper_script().encode("utf-8"), mode=0o755)
+        legacy_manifest_paths: list[Path] = []
+        if upgrade:
+            for legacy_trusted in _legacy_eos_trusted_candidates(base, home_dir=home_dir):
+                _l_manifest, l_manifest_path = _sync_trusted_dir(legacy_trusted)
+                legacy_manifest_paths.append(l_manifest_path)
 
-    out: dict[str, Path] = {
-        "prefix": base,
-        "trusted_dir": trusted_dir,
-        "manifest_path": manifest_path,
-        "runtime_pin_path": runtime_pin_path,
-        "launcher_path": launcher_path,
-        "scns_launcher_path": scns_launcher_path,
-        "swarmcns_launcher_path": swarmcns_launcher_path,
-        "legacy_launcher_path": legacy_launcher_path,
-    }
-    if legacy_manifest_paths:
-        out["legacy_manifest_path"] = legacy_manifest_paths[0]
-    if install_global_rule_to is not None:
-        rule_dest_dir = Path(install_global_rule_to).expanduser().resolve()
-        rule_dest_dir.mkdir(parents=True, exist_ok=True)
-        rule_dest = rule_dest_dir / "cns-global-safety.md"
-        legacy_rule_dest = rule_dest_dir / "eos-global-safety.md"
-        rule_src = ROOT / "instructions" / "CNS_GLOBAL_SAFETY_RULE.md"
-        existing_rule = rule_dest if rule_dest.exists() else (legacy_rule_dest if legacy_rule_dest.exists() else None)
-        if existing_rule is not None and not (upgrade or force):
-            out["global_rule_preserved"] = existing_rule
-        else:
-            rule_bytes = rule_src.read_bytes()
-            _atomic_write_bytes(rule_dest, rule_bytes, mode=0o644)
-            if legacy_rule_dest.exists() and not legacy_rule_dest.is_symlink():
-                _atomic_write_bytes(legacy_rule_dest, rule_bytes, mode=0o644)
-            out["global_rule_path"] = rule_dest
-    return out
+        launcher_path = bin_dir / "cns"
+        scns_launcher_path = bin_dir / "scns"
+        swarmcns_launcher_path = bin_dir / "swarmcns"
+        legacy_launcher_path = bin_dir / "eos"
+        py = _select_global_python(python_exe)
+        runtime_pin_path = write_runtime_pin(base, python_exe=py)
+        _atomic_write_bytes(launcher_path, _launcher_script(py, trusted_dir).encode("utf-8"), mode=0o755)
+        _atomic_write_bytes(scns_launcher_path, _cns_alias_wrapper_script().encode("utf-8"), mode=0o755)
+        _atomic_write_bytes(swarmcns_launcher_path, _cns_alias_wrapper_script().encode("utf-8"), mode=0o755)
+        _atomic_write_bytes(legacy_launcher_path, _legacy_eos_wrapper_script().encode("utf-8"), mode=0o755)
+
+        out: dict[str, Path] = {
+            "prefix": base,
+            "trusted_dir": trusted_dir,
+            "manifest_path": manifest_path,
+            "runtime_pin_path": runtime_pin_path,
+            "launcher_path": launcher_path,
+            "scns_launcher_path": scns_launcher_path,
+            "swarmcns_launcher_path": swarmcns_launcher_path,
+            "legacy_launcher_path": legacy_launcher_path,
+        }
+        if legacy_manifest_paths:
+            out["legacy_manifest_path"] = legacy_manifest_paths[0]
+        if install_global_rule_to is not None:
+            rule_dest_dir = Path(install_global_rule_to).expanduser().resolve()
+            rule_dest_dir.mkdir(parents=True, exist_ok=True)
+            rule_dest = rule_dest_dir / "cns-global-safety.md"
+            legacy_rule_dest = rule_dest_dir / "eos-global-safety.md"
+            rule_src = ROOT / "instructions" / "CNS_GLOBAL_SAFETY_RULE.md"
+            existing_rule = rule_dest if rule_dest.exists() else (legacy_rule_dest if legacy_rule_dest.exists() else None)
+            if existing_rule is not None and not (upgrade or force):
+                out["global_rule_preserved"] = existing_rule
+            else:
+                rule_bytes = rule_src.read_bytes()
+                _atomic_write_bytes(rule_dest, rule_bytes, mode=0o644)
+                if legacy_rule_dest.exists() and not legacy_rule_dest.is_symlink():
+                    _atomic_write_bytes(legacy_rule_dest, rule_bytes, mode=0o644)
+                out["global_rule_path"] = rule_dest
+        return out
 
 
 install_global_eos = install_global_cns
@@ -842,6 +859,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="skip restarting an already-installed SwarmCNS Dashboard background service on --upgrade",
     )
+    ap.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help="optional caller repo path excluded from sibling runtime busy check",
+    )
     ap.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     args = ap.parse_args(argv)
     if args.dry_run:
@@ -860,13 +883,31 @@ def main(argv: list[str] | None = None) -> int:
             if legacy_cands:
                 res["legacy_manifest_path"] = legacy_cands[0] / "OFFICIAL_MANIFEST.json"
     else:
-        res = install_global_cns(
-            args.prefix,
-            install_global_rule_to=args.install_rule_dir,
-            upgrade=args.upgrade,
-            force=args.force,
-            home_dir=args.home_dir,
-        )
+        try:
+            res = install_global_cns(
+                args.prefix,
+                install_global_rule_to=args.install_rule_dir,
+                upgrade=args.upgrade,
+                force=args.force,
+                home_dir=args.home_dir,
+                exclude_repo=args.repo,
+            )
+        except cns_selforg.SharedRuntimeLockError as exc:
+            err_payload: dict[str, Any] = {
+                "ok": False,
+                "reason_code": exc.reason_code,
+                "error": str(exc),
+                "lock_path": str(exc.lock_path) if exc.lock_path is not None else None,
+                "busy_repos": exc.busy_repos,
+                "remediation": exc.remediation,
+            }
+            if args.as_json:
+                print(json.dumps(err_payload, indent=2))
+            else:
+                print(f"Error ({exc.reason_code}): {exc}", file=sys.stderr)
+                if exc.remediation:
+                    print(f"Remediation: {exc.remediation}", file=sys.stderr)
+            return 2
     upgraded_plugins: dict[str, Any] | None = None
     if args.upgrade_plugins:
         upgraded_plugins = install_plugin.upgrade_installed_plugins(
