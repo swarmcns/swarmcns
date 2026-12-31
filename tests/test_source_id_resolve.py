@@ -591,7 +591,7 @@ def test_mcp_resolve_source_id_profiles_and_allowed_scopes(tmp_path: Path) -> No
     full_listed = full_srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
     outbound_count = sum(1 for t in full_listed if t["annotations"]["openWorldHint"])
     offline_count = sum(1 for t in full_listed if not t["annotations"]["openWorldHint"])
-    assert offline_count == 89
+    assert offline_count == 90
     assert outbound_count == 6
 
     resolve_entry = next(t for t in full_listed if t["name"] == "cns_resolve_source_id")

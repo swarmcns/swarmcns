@@ -285,6 +285,10 @@ def test_run_tlc_discover_and_list() -> None:
         "CnsTopologyBudgetEnforcement_Fixed.cfg": "pass",
         "CnsAutopilotMicroSwarmDispatch_Buggy.cfg": "fail",
         "CnsAutopilotMicroSwarmDispatch_Fixed.cfg": "pass",
+        "CnsDeclarativeHookGate_Buggy.cfg": "fail",
+        "CnsDeclarativeHookGate_Fixed.cfg": "pass",
+        "CnsSharedRuntimeLock_Buggy.cfg": "fail",
+        "CnsSharedRuntimeLock_Fixed.cfg": "pass",
     }
 
     assert "CnsMultiMountLeaseFencing" in run_tlc.KNOWN_TLA_MODULES
