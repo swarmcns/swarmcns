@@ -975,3 +975,134 @@ def test_p1_sanitize_archive_entry_redacts_broadcast_directive_preview(tmp_path:
     assert "internal/private" not in sanitized_scan["preview"]
     assert "S7-99" not in sanitized_scan["preview"]
     assert "[redacted]" in sanitized_scan["preview"]
+
+
+def test_r1_p1_1_empty_scope_directives_and_archive_previews_scrub_local_paths(tmp_path: Path) -> None:
+    empty_repo = tmp_path / "empty_scope_repo"
+    empty_repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(empty_repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(empty_repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(empty_repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    (empty_repo / "cns").mkdir(exist_ok=True)
+    (empty_repo / "cns" / "cns_repo_config.yaml").write_text(
+        "schema_version: 1\nprivacy:\n  repo_posture: private_team\n",
+        encoding="utf-8",
+    )
+    (empty_repo / ".cns-board").mkdir(exist_ok=True)
+    (empty_repo / ".cns-board" / "messages.jsonl").write_text("", encoding="utf-8")
+
+    dir_row = {
+        "id": "MSG-LOCAL-DIR",
+        "kind": "directive",
+        "to": "@all",
+        "from_agent": "atc-bot",
+        "ts": "2026-12-31T12:00:00Z",
+        "message": "[ATC -> GROKBOTS: HOLD] Inspect .cns-local/keys.json and .eos-local/runbook.md",
+    }
+    plain_row = {
+        "id": "MSG-PLAIN",
+        "kind": "note",
+        "to": "@all",
+        "from_agent": "worker",
+        "message": "Regular public note.",
+    }
+    # 1. filter_board_records_for_private fast path (empty private scope)
+    filtered = streams_mod.filter_board_records_for_private(empty_repo, [dir_row, plain_row])
+    assert len(filtered) == 2
+    assert ".cns-local" not in filtered[0]["message"]
+    assert ".eos-local" not in filtered[0]["message"]
+    assert "[ATC -> GROKBOTS: HOLD]" in filtered[0]["message"]
+    assert "[redacted]" in filtered[0]["message"]
+    assert filtered[1]["message"] == "Regular public note."
+
+    # 2. redact_board_snapshot_for_private fast path (empty private scope)
+    arc_dir_entry = {
+        "file": "archive/all_pub.jsonl",
+        "epic": "general",
+        "count": 1,
+        "preview": "[ATC -> GROKBOTS: HOLD] Check .cns-local/secrets/token.json",
+    }
+    snap = {
+        "messages": [dir_row, plain_row],
+        "human_attention_items": [dir_row],
+        "archives": [arc_dir_entry],
+    }
+    red_snap = streams_mod.redact_board_snapshot_for_private(empty_repo, snap)
+    assert ".cns-local" not in red_snap["messages"][0]["message"]
+    assert ".eos-local" not in red_snap["messages"][0]["message"]
+    assert "[ATC -> GROKBOTS: HOLD]" in red_snap["messages"][0]["message"]
+    assert ".cns-local" not in red_snap["human_attention_items"][0]["message"]
+    assert ".cns-local" not in red_snap["archives"][0]["preview"]
+    assert "[ATC -> GROKBOTS: HOLD]" in red_snap["archives"][0]["preview"]
+    assert "[redacted]" in red_snap["archives"][0]["preview"]
+
+    # 3. is_board_record_private detects bare .cns-local / .eos-local paths
+    assert streams_mod.is_board_record_private(
+        {"message": "see .cns-local/private/notes.md"},
+        {},
+    ) is True
+    assert streams_mod.is_board_record_private(
+        {"preview": "see .eos-local/tokens.json"},
+        {},
+    ) is True
+
+    # 4. sanitize_archive_entry_for_private scrubs directive previews even when
+    #    eff_pub_total == orig_count, len(public_msgs) == total_chunk_msgs, or skip_chunk_scan=True
+    repo = _init_scoped_repo(tmp_path)
+    scope = streams_mod.collect_private_board_scope(repo)
+    arc_meta = {
+        "file": "archive/all_pub_dir.jsonl",
+        "epic": "general",
+        "count": 1,
+        "preview": "[ATC -> EPIC_003_LOC: HOLD] Do not touch .cns-local/keys.json",
+    }
+    s_eq_total = streams_mod.sanitize_archive_entry_for_private(
+        repo,
+        arc_meta,
+        scope,
+        public_total=1,
+        latest_public_msg=None,
+    )
+    assert s_eq_total is not None
+    assert s_eq_total["preview"].startswith("[ATC -> [redacted]: HOLD]")
+    assert "EPIC_003_LOC" not in s_eq_total["preview"]
+    assert ".cns-local" not in s_eq_total["preview"]
+
+    s_skip = streams_mod.sanitize_archive_entry_for_private(
+        repo,
+        arc_meta,
+        scope,
+        skip_chunk_scan=True,
+    )
+    assert s_skip is not None
+    assert s_skip["preview"].startswith("[ATC -> [redacted]: HOLD]")
+    assert "EPIC_003_LOC" not in s_skip["preview"]
+    assert ".cns-local" not in s_skip["preview"]
+
+    # Full-public chunk scan path
+    arc_dir = repo / ".cns-board" / "archive"
+    arc_dir.mkdir(parents=True, exist_ok=True)
+    pub_dir_msg = {
+        "id": "MSG-DIR-PUB",
+        "kind": "directive",
+        "to": "@all",
+        "from_agent": "atc-bot",
+        "ts": "2026-12-31T12:05:00Z",
+        "message": "[ATC -> GROKBOTS: HOLD] Audit .cns-local/state.json",
+    }
+    (arc_dir / "all_pub_dir.jsonl").write_text(json.dumps(pub_dir_msg) + "\n", encoding="utf-8")
+    s_chunk = streams_mod.sanitize_archive_entry_for_private(
+        repo,
+        {
+            "file": "archive/all_pub_dir.jsonl",
+            "epic": "general",
+            "count": 1,
+            "preview": pub_dir_msg["message"],
+        },
+        scope,
+    )
+    assert s_chunk is not None
+    assert s_chunk["preview"].startswith("[ATC -> GROKBOTS: HOLD]")
+    assert ".cns-local" not in s_chunk["preview"]
+    assert "[redacted]" in s_chunk["preview"]
+

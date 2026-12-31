@@ -31,7 +31,7 @@ import stat
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -96,6 +96,9 @@ DEFAULT_STEWARD_PORT: int = 8080
 DEFAULT_CUSTODIAN_PORT: int = 8081
 DEFAULT_POSTGRES_PORT: int = 5432
 DEFAULT_REPO_ROOT_MOUNT: str = "/var/lib/swarmcns/repo"
+CLOUD_WORKER_DEFAULT_TTL_SECONDS: int = 14400
+CLOUD_WORKER_MIN_TTL_SECONDS: int = 60
+CLOUD_WORKER_MAX_TTL_SECONDS: int = 86400
 
 _RFC1123_LABEL_RE = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
 _BLOCK_SCALAR_HEADER_RE = re.compile(r":\s*[|>][+-]?\d*\s*$|^-\s*[|>][+-]?\d*\s*$")
@@ -1652,6 +1655,24 @@ def audit_k8s_manifests(
                 }
             )
 
+        if kind == "ExternalSecret":
+            es_spec = raw_doc.get("spec") if isinstance(raw_doc.get("spec"), Mapping) else {}
+            store_ref = es_spec.get("secretStoreRef") if isinstance(es_spec.get("secretStoreRef"), Mapping) else {}
+            store_kind = str(store_ref.get("kind") or "").strip()
+            if store_kind.lower() != "secretstore":
+                single_namespace_confined = False
+                findings.append(
+                    {
+                        "check": "single_namespace_confined",
+                        "severity": "error",
+                        "resource": resource_id,
+                        "message": (
+                            f"ExternalSecret secretStoreRef.kind {store_kind!r} is forbidden; "
+                            "must be namespace-scoped 'SecretStore'"
+                        ),
+                    }
+                )
+
         if kind == "RoleBinding":
             role_ref = raw_doc.get("roleRef") if isinstance(raw_doc.get("roleRef"), Mapping) else {}
             if str(role_ref.get("kind") or "").strip().lower() == "clusterrole":
@@ -2407,6 +2428,8 @@ def init_k8s_secrets(
     token_label: str = "k8s-default",
     token_profile: str = "readonly",
     allowed_scopes: Sequence[str] | None = None,
+    token_ttl: int | None = None,
+    in_cluster_repo_root: str | None = None,
     rotate: bool = False,
     lock_timeout_seconds: float = 10.0,
 ) -> dict[str, Any]:
@@ -2459,6 +2482,36 @@ def init_k8s_secrets(
     if token_profile == "cloud_worker" and "local_private" in eff_scopes:
         raise ValueError("local_private scope is forbidden for cloud_worker tokens")
 
+    eff_token_ttl: int | None = None
+    eff_in_cluster_repo_root: str | None = None
+    eff_repo_root_sha256: str | None = None
+    if token_profile == "cloud_worker":
+        if token_ttl is None:
+            eff_token_ttl = CLOUD_WORKER_DEFAULT_TTL_SECONDS
+        elif isinstance(token_ttl, bool) or not isinstance(token_ttl, int):
+            raise ValueError(
+                f"cloud_worker token_ttl must be an integer between "
+                f"{CLOUD_WORKER_MIN_TTL_SECONDS} and {CLOUD_WORKER_MAX_TTL_SECONDS}"
+            )
+        elif token_ttl < CLOUD_WORKER_MIN_TTL_SECONDS or token_ttl > CLOUD_WORKER_MAX_TTL_SECONDS:
+            raise ValueError(
+                f"cloud_worker token_ttl={token_ttl} out of allowed range "
+                f"[{CLOUD_WORKER_MIN_TTL_SECONDS}, {CLOUD_WORKER_MAX_TTL_SECONDS}]"
+            )
+        else:
+            eff_token_ttl = int(token_ttl)
+        raw_in_cluster_root = (
+            in_cluster_repo_root.strip()
+            if isinstance(in_cluster_repo_root, str) and in_cluster_repo_root.strip()
+            else DEFAULT_REPO_ROOT_MOUNT
+        )
+        eff_in_cluster_repo_root = str(Path(raw_in_cluster_root).expanduser().resolve())
+        eff_repo_root_sha256 = hashlib.sha256(eff_in_cluster_repo_root.encode("utf-8")).hexdigest()
+    elif token_ttl is not None:
+        if isinstance(token_ttl, bool) or not isinstance(token_ttl, int) or token_ttl < CLOUD_WORKER_MIN_TTL_SECONDS:
+            raise ValueError(f"token_ttl must be an integer >= {CLOUD_WORKER_MIN_TTL_SECONDS}")
+        eff_token_ttl = int(token_ttl)
+
     if postgres_mode == "external" and external_postgres_url is not None:
         pg_ok, pg_err = validate_external_postgres_url(external_postgres_url)
         if not pg_ok:
@@ -2504,9 +2557,11 @@ def init_k8s_secrets(
 
         is_rotation = target.exists() and rotate
         new_epoch = current_epoch + 1
-        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
         raw_token: str | None = None
         token_fingerprint: str | None = None
+        token_expires_at: str | None = None
 
         if mode == "k8s-secret":
             raw_token = f"cns_mcp_{secrets.token_urlsafe(32)}"
@@ -2531,20 +2586,33 @@ def init_k8s_secrets(
                     f"@postgres.{namespace}.svc.cluster.local:{DEFAULT_POSTGRES_PORT}/swarmcns"
                 )
 
+            token_entry: dict[str, Any] = {
+                "label": token_label,
+                "profile": token_profile,
+                "allowed_scopes": eff_scopes,
+                "token_sha256": token_sha256,
+                "fingerprint": token_fingerprint,
+                "created_at": now_iso,
+                "rotated_at": now_iso if is_rotation else None,
+                "revoked": False,
+            }
+            if token_profile == "cloud_worker" and eff_token_ttl is not None and eff_repo_root_sha256 is not None:
+                token_expires_at = (now_dt + timedelta(seconds=eff_token_ttl)).isoformat().replace("+00:00", "Z")
+                token_entry["ttl_seconds"] = eff_token_ttl
+                token_entry["expires_at"] = token_expires_at
+                token_entry["repo_root_sha256"] = eff_repo_root_sha256
+                token_entry["bind_epic"] = None
+                token_entry["bind_card"] = None
+            elif eff_token_ttl is not None:
+                token_expires_at = (now_dt + timedelta(seconds=eff_token_ttl)).isoformat().replace("+00:00", "Z")
+                token_entry["ttl_seconds"] = eff_token_ttl
+                token_entry["expires_at"] = token_expires_at
+
             tokens_payload = {
                 "schema_version": 1,
                 "updated_at": now_iso,
                 "tokens": {
-                    token_label: {
-                        "label": token_label,
-                        "profile": token_profile,
-                        "allowed_scopes": eff_scopes,
-                        "token_sha256": token_sha256,
-                        "fingerprint": token_fingerprint,
-                        "created_at": now_iso,
-                        "rotated_at": now_iso if is_rotation else None,
-                        "revoked": False,
-                    }
+                    token_label: token_entry,
                 },
             }
 
@@ -2640,7 +2708,7 @@ def init_k8s_secrets(
         }
         _atomic_write_0600(state_path, json.dumps(new_state, indent=2) + "\n", repo_root=base_dir)
         file_mode = stat.S_IMODE(target.lstat().st_mode) if os.name != "nt" else 0o600
-        return {
+        result_payload: dict[str, Any] = {
             "ok": True,
             "created": not is_rotation,
             "rotated": is_rotation,
@@ -2654,6 +2722,14 @@ def init_k8s_secrets(
             "token_fingerprint": token_fingerprint,
             "bearer_token": raw_token,
         }
+        if mode == "k8s-secret" and token_profile == "cloud_worker":
+            result_payload["ttl_seconds"] = eff_token_ttl
+            result_payload["expires_at"] = token_expires_at
+            result_payload["repo_root_sha256"] = eff_repo_root_sha256
+            result_payload["in_cluster_repo_root"] = eff_in_cluster_repo_root
+            result_payload["bind_epic"] = None
+            result_payload["bind_card"] = None
+        return result_payload
 
 
 def _build_deploy_parser() -> argparse.ArgumentParser:
@@ -2692,6 +2768,8 @@ def _build_deploy_parser() -> argparse.ArgumentParser:
     p_sec.add_argument("--token-label", default="k8s-default")
     p_sec.add_argument("--token-profile", choices=VALID_TOKEN_PROFILES, default="readonly")
     p_sec.add_argument("--allowed-scopes", default=None, help="Comma-separated ScopeId list")
+    p_sec.add_argument("--token-ttl", type=int, default=None, help="Token TTL in seconds (60..86400 for cloud_worker; default 14400)")
+    p_sec.add_argument("--in-cluster-repo-root", default=None, help=f"In-cluster repo root mount path for cloud_worker binding (default {DEFAULT_REPO_ROOT_MOUNT})")
     p_sec.add_argument("--rotate", action="store_true")
     p_sec.add_argument("--json", action="store_true")
 
@@ -2815,6 +2893,8 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
                 token_label=ns.token_label,
                 token_profile=ns.token_profile,
                 allowed_scopes=scopes,
+                token_ttl=ns.token_ttl,
+                in_cluster_repo_root=ns.in_cluster_repo_root,
                 rotate=ns.rotate,
             )
             if ns.json:
@@ -2828,7 +2908,10 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
                 if result.get("token_fingerprint"):
                     sys.stdout.write(f"MCP token fingerprint: {result['token_fingerprint']}\n")
                 if result.get("bearer_token"):
-                    sys.stdout.write("Pass --json on create/rotate to capture the one-time bearer_token.\n")
+                    sys.stdout.write(
+                        f"MCP bearer token (shown once — save now): {result['bearer_token']}\n"
+                        "Only the SHA-256 digest is stored on disk; re-run with --rotate to replace it.\n"
+                    )
             return 0
 
         if cmd == "validate":

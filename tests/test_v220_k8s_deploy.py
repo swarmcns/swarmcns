@@ -867,6 +867,192 @@ def test_init_k8s_secrets_rejects_cloud_worker_local_private(tmp_path: Path) -> 
         )
 
 
+def test_r1_p1_2_cloud_worker_token_authenticates_e2e_via_mcp_http(tmp_path: Path) -> None:
+    repo = tmp_path / "cw_repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    (repo / ".gitignore").write_text(".cns-local/\n.cns-board/\n", encoding="utf-8")
+    (repo / "cns").mkdir(exist_ok=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "schema_version: 1\nprivacy:\n  repo_posture: private_team\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", ".gitignore", "cns/cns_repo_config.yaml"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+    # Default cloud_worker settings use DEFAULT_REPO_ROOT_MOUNT and 14400s TTL.
+    default_res = cns_deploy.init_k8s_secrets(
+        repo,
+        namespace="cw-default",
+        mode="k8s-secret",
+        token_profile="cloud_worker",
+        allowed_scopes=["public"],
+    )
+    assert default_res["ttl_seconds"] == 14400
+    assert default_res["expires_at"]
+    assert default_res["repo_root_sha256"] == hashlib.sha256(
+        str(Path(cns_deploy.DEFAULT_REPO_ROOT_MOUNT).expanduser().resolve()).encode("utf-8")
+    ).hexdigest()
+    assert default_res["bind_epic"] is None
+    assert default_res["bind_card"] is None
+
+    # Invalid TTLs are rejected cleanly.
+    for bad_ttl in (59, 86401, True):
+        with pytest.raises(ValueError, match="token_ttl"):
+            cns_deploy.init_k8s_secrets(
+                repo,
+                namespace="cw-bad",
+                mode="k8s-secret",
+                token_profile="cloud_worker",
+                token_ttl=bad_ttl,  # type: ignore[arg-type]
+            )
+
+    # Mint via CLI args bound to `repo` and verify live HTTP 200 auth via cns_mcp_http.
+    res = cns_deploy.init_k8s_secrets(
+        repo,
+        namespace="cw-e2e",
+        mode="k8s-secret",
+        token_profile="cloud_worker",
+        allowed_scopes=["public"],
+        token_ttl=3600,
+        in_cluster_repo_root=str(repo),
+    )
+    parsed = _load_docs(Path(res["output_path"]).read_text(encoding="utf-8"))[0]
+    tokens_json = parsed["stringData"]["mcp_http_tokens.json"]
+    tokens_obj = json.loads(tokens_json)
+    rec = tokens_obj["tokens"]["k8s-default"]
+    assert rec["profile"] == "cloud_worker"
+    assert rec["ttl_seconds"] == 3600
+    assert rec["expires_at"].endswith("Z")
+    assert rec["repo_root_sha256"] == cns_mcp_http._repo_root_sha256(repo)
+    assert rec["bind_epic"] is None
+    assert rec["bind_card"] is None
+    assert "local_private" not in rec["allowed_scopes"]
+
+    # Place the minted mcp_http_tokens.json at the repo's 0o600 MCP HTTP token store.
+    tok_store = repo / ".cns-local" / "mcp_http_tokens.json"
+    tok_store.parent.mkdir(parents=True, exist_ok=True)
+    tok_store.write_text(tokens_json, encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(tok_store, 0o600)
+
+    payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "k8s-cw-test", "version": "1.0.0"},
+            },
+        }
+    ).encode("utf-8")
+    resp = cns_mcp_http.process_mcp_http_request(
+        repo,
+        host="127.0.0.1",
+        auth_header=f"Bearer {res['bearer_token']}",
+        body_bytes=payload,
+        profile="cloud_worker",
+        audit=False,
+    )
+    assert resp["status_code"] == 200, f"Unexpected HTTP response: {resp}"
+    assert "result" in resp["body"]
+
+
+@pytest.mark.parametrize("bad_store_kind", ["ClusterSecretStore", "clustersecretstore", "", "CustomStore"])
+def test_r1_p1_3_audit_rejects_external_secret_non_secretstore_ref(bad_store_kind: str) -> None:
+    docs = _base_docs(namespace="swarmcns", postgres_mode="bundled")
+    docs.append(
+        {
+            "apiVersion": "external-secrets.io/v1beta1",
+            "kind": "ExternalSecret",
+            "metadata": {"name": "es-escape", "namespace": "swarmcns"},
+            "spec": {
+                "secretStoreRef": {
+                    "name": "global-store",
+                    "kind": bad_store_kind,
+                },
+                "target": {"name": "swarmcns-secrets"},
+            },
+        }
+    )
+    res = cns_deploy.audit_k8s_manifests(_dump_docs(docs), expected_namespace="swarmcns", postgres_mode="bundled")
+    assert res["ok"] is False
+    assert res["checks"]["single_namespace_confined"] is False
+    assert any(
+        f["check"] == "single_namespace_confined" and "secretStoreRef.kind" in f["message"]
+        for f in res["findings"]
+    )
+
+
+def test_r1_p1_3_audit_accepts_external_secret_namespace_secretstore_ref() -> None:
+    docs = _base_docs(namespace="swarmcns", postgres_mode="bundled")
+    docs.append(
+        {
+            "apiVersion": "external-secrets.io/v1beta1",
+            "kind": "ExternalSecret",
+            "metadata": {"name": "es-ok", "namespace": "swarmcns"},
+            "spec": {
+                "secretStoreRef": {
+                    "name": "ns-store",
+                    "kind": "SecretStore",
+                },
+                "target": {"name": "swarmcns-secrets"},
+            },
+        }
+    )
+    res = cns_deploy.audit_k8s_manifests(_dump_docs(docs), expected_namespace="swarmcns", postgres_mode="bundled")
+    assert res["ok"] is True
+    assert res["decision"] == "allow_k8s_deploy"
+
+
+def test_r1_p2_1_main_deploy_init_secrets_prints_one_time_bearer_token(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc = cns_deploy.main_deploy(
+        [
+            "init-secrets",
+            "--repo-root",
+            str(tmp_path),
+            "--namespace",
+            "plain-ns",
+            "--mode",
+            "k8s-secret",
+            "--token-profile",
+            "cloud_worker",
+            "--token-ttl",
+            "7200",
+            "--in-cluster-repo-root",
+            "/var/lib/swarmcns/repo",
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "cns_mcp_" in out
+    assert "shown once" in out.lower()
+    assert "save now" in out.lower()
+
+    # Re-running without --rotate does not print or regenerate the token.
+    rc2 = cns_deploy.main_deploy(
+        [
+            "init-secrets",
+            "--repo-root",
+            str(tmp_path),
+            "--namespace",
+            "plain-ns",
+            "--mode",
+            "k8s-secret",
+        ]
+    )
+    assert rc2 == 0
+    out2 = capsys.readouterr().out
+    assert "cns_mcp_" not in out2
+    assert "Kept existing" in out2
+
+
 # ---------------------------------------------------------------------------
 # 7. CLI Helper (main_deploy)
 # ---------------------------------------------------------------------------

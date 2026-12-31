@@ -4081,6 +4081,8 @@ def is_board_record_private(row: Any, scope: dict[str, Any], *, viewer: Any = No
         tv = str(row.get(tk) or "")
         if not tv:
             continue
+        if _PRIVATE_LOCAL_DIR_PATH_RE.search(tv):
+            return True
         if tok_re is not None and tok_re.search(tv):
             return True
         for rel_p in scope.get("priv_rel_paths") or ():
@@ -4171,12 +4173,28 @@ def sanitize_archive_entry_for_private(
         cleaned["archived_by"] = "[redacted]"
 
     # Determine whether preview is private via explicit preview_epic/preview_card, text match, or chunk check
+    preview_epic_val = cleaned.get("preview_epic") or (bucket if bucket != "general" else "")
+    preview_card_val = cleaned.get("preview_card") or ""
+    preview_text = str(cleaned.get("preview") or "")
     preview_probe = {
-        "epic": cleaned.get("preview_epic") or (bucket if bucket != "general" else ""),
-        "card": cleaned.get("preview_card") or "",
-        "preview": cleaned.get("preview") or "",
+        "epic": preview_epic_val,
+        "card": preview_card_val,
+        "preview": preview_text,
     }
     preview_is_private = is_board_record_private(preview_probe, scope)
+    preview_dir_probe = {
+        "kind": "directive",
+        "to": "@all",
+        "epic": preview_epic_val,
+        "card": preview_card_val,
+        "message": preview_text,
+    }
+    preview_is_broadcast_dir = bool(preview_text) and _is_broadcast_control_directive_row(preview_dir_probe)
+
+    def _scrub_preview_text() -> None:
+        scrubbed_dir = redact_broadcast_directive_for_private(preview_dir_probe, scope)
+        cleaned["preview"] = str(scrubbed_dir.get("message") or "")[:140]
+
     if public_total is not None:
         raw_cnt = arc.get("count")
         orig_count = None
@@ -4208,6 +4226,11 @@ def sanitize_archive_entry_for_private(
                 cleaned["agents"] = []
                 cleaned["first_ts"] = ""
                 cleaned["last_ts"] = ""
+        elif isinstance(latest_public_msg, dict) and _is_broadcast_control_directive_row(latest_public_msg):
+            preview_src = redact_broadcast_directive_for_private(latest_public_msg, scope)
+            cleaned["preview"] = str(preview_src.get("message") or "")[:140]
+        elif preview_is_broadcast_dir:
+            _scrub_preview_text()
         elif preview_is_private:
             cleaned["preview"] = ""
             cleaned["preview_epic"] = ""
@@ -4237,10 +4260,17 @@ def sanitize_archive_entry_for_private(
                 cleaned["agents"] = []
                 cleaned["first_ts"] = ""
                 cleaned["last_ts"] = ""
+        elif public_msgs and _is_broadcast_control_directive_row(public_msgs[-1]):
+            preview_src = redact_broadcast_directive_for_private(public_msgs[-1], scope)
+            cleaned["preview"] = str(preview_src.get("message") or "")[:140]
+        elif preview_is_broadcast_dir:
+            _scrub_preview_text()
         elif preview_is_private:
             cleaned["preview"] = ""
             cleaned["preview_epic"] = ""
             cleaned["preview_card"] = ""
+    elif preview_is_broadcast_dir:
+        _scrub_preview_text()
     elif preview_is_private:
         cleaned["preview"] = ""
         cleaned["preview_epic"] = ""
@@ -4276,7 +4306,15 @@ def filter_board_records_for_private(
         or eff_scope.get("priv_rel_paths")
         or eff_scope.get("token_re") is not None
     ):
-        return [r for r in records if not _is_explicit_record_scope_hidden(r, viewer=eff_viewer)]
+        fast_out: list[dict[str, Any]] = []
+        for r in records:
+            if _is_explicit_record_scope_hidden(r, viewer=eff_viewer):
+                continue
+            if _is_broadcast_control_directive_row(r):
+                fast_out.append(redact_broadcast_directive_for_private(r, eff_scope))
+                continue
+            fast_out.append(r)
+        return fast_out
     out_records: list[dict[str, Any]] = []
     for r in records:
         if _is_broadcast_control_directive_row(r):
@@ -4341,7 +4379,49 @@ def redact_board_snapshot_for_private(
         or eff_scope.get("priv_rel_paths")
         or eff_scope.get("token_re") is not None
     ):
-        return board_snap
+        fast_redacted: dict[str, Any] | None = None
+        for bkey in (
+            "presence",
+            "recently_completed",
+            "reservations",
+            "human_attention_items",
+            "moderation_queue",
+            "messages",
+        ):
+            rows_fast = board_snap.get(bkey)
+            if not isinstance(rows_fast, list) or not rows_fast:
+                continue
+            changed = False
+            new_rows_fast: list[Any] = []
+            for row in rows_fast:
+                if _is_broadcast_control_directive_row(row):
+                    scrubbed = redact_broadcast_directive_for_private(row, eff_scope)
+                    if scrubbed is not row:
+                        changed = True
+                    new_rows_fast.append(scrubbed)
+                else:
+                    new_rows_fast.append(row)
+            if changed:
+                if fast_redacted is None:
+                    fast_redacted = dict(board_snap)
+                fast_redacted[bkey] = new_rows_fast
+        arcs_fast = board_snap.get("archives")
+        if isinstance(arcs_fast, list) and arcs_fast:
+            changed_arc = False
+            new_arcs_fast: list[Any] = []
+            for row in arcs_fast:
+                san = sanitize_archive_entry_for_private(repo_root, row, eff_scope, skip_chunk_scan=True)
+                if san is None:
+                    changed_arc = True
+                    continue
+                if san != row:
+                    changed_arc = True
+                new_arcs_fast.append(san)
+            if changed_arc:
+                if fast_redacted is None:
+                    fast_redacted = dict(board_snap)
+                fast_redacted["archives"] = new_arcs_fast
+        return fast_redacted if fast_redacted is not None else board_snap
     scope = dict(eff_scope)
     if eff_viewer is not None:
         scope["viewer"] = eff_viewer

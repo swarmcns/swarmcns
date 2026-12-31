@@ -4608,12 +4608,16 @@ def _scan_governance_and_ledger_hygiene_doc19(
             for pf in priv_rep.get("findings") or []:
                 if str(pf.get("code") or "") != "PRIV-05":
                     continue
-                summary["priv05_leaks"] += 1
+                pf_sev = str(pf.get("severity") or "error").strip().lower()
+                if pf_sev not in ("error", "warning", "info"):
+                    pf_sev = "error"
+                if pf_sev in ("error", "warning"):
+                    summary["priv05_leaks"] += 1
                 findings.append(
                     {
                         "code": "DOC-19",
-                        "category": "private_department_leak",
-                        "severity": "error",
+                        "category": "private_department_leak" if pf_sev != "info" else "template_yaml_info",
+                        "severity": pf_sev,
                         "path": str(pf.get("path") or f"{doc19_local_dir_name}/private/policies"),
                         "summary": str(pf.get("reason") or "PRIV-05 private-department or PII leak detected in tracked/staged Git files."),
                         "recommendation": str(pf.get("remediation") or f"Untrack/unstage and move into gitignored `{doc19_local_dir_name}/private/policies/`."),

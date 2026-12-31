@@ -446,6 +446,70 @@ class TestEpic079Ratchets:
         assert len(secret_errs) == 2, f"Expected 2 secret write errors, got {errors}"
         assert len(rb_errs) == 2, f"Expected 2 RoleBinding->ClusterRole errors, got {errors}"
 
+    def test_negative_external_secret_cluster_secret_store_rejected(self, tmp_path: Path) -> None:
+        inv = _load_invariants()
+        root = self._make_minimal_passing_repo(tmp_path)
+        tpl_dir = root / "deploy" / "charts" / "swarmcns" / "templates"
+        (tpl_dir / "external-secret.yaml").write_text(
+            "apiVersion: external-secrets.io/v1beta1\n"
+            "kind: ExternalSecret\n"
+            "metadata:\n"
+            "  name: es-block\n"
+            "spec:\n"
+            "  secretStoreRef:\n"
+            "    name: global-store\n"
+            "    kind: ClusterSecretStore\n"
+            "---\n"
+            "apiVersion: external-secrets.io/v1beta1\n"
+            "kind: ExternalSecret\n"
+            "metadata:\n"
+            "  name: es-flow\n"
+            "spec:\n"
+            "  secretStoreRef: {name: global-store, kind: clustersecretstore}\n",
+            encoding="utf-8",
+        )
+        errors: list[str] = []
+        inv.check_v220_epic079_k8s_ratchets(errors, repo_root=root)
+        es_errs = [e for e in errors if "secretStoreRef.kind: ClusterSecretStore" in e]
+        assert len(es_errs) == 2, f"Expected 2 ClusterSecretStore errors, got {errors}"
+
+    def test_r1_p0_1_doctor_doc19_priv05_info_severity_does_not_fail_strict(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import cns_doctor
+        import cns_privacy
+
+        repo = _init_git_repo(tmp_path / "doc19_repo")
+        monkeypatch.setattr(
+            cns_privacy,
+            "check_privacy",
+            lambda root, strict=False: {
+                "findings": [
+                    {
+                        "code": "PRIV-05",
+                        "severity": "info",
+                        "path": "deploy/charts/swarmcns/templates/deployment.yaml",
+                        "reason": "Template YAML cannot be parsed before rendering.",
+                    },
+                    {
+                        "code": "PRIV-05",
+                        "severity": "MYSTERY_VALUE",
+                        "path": "leaked.yaml",
+                        "reason": "Unknown severity clamps to error.",
+                    },
+                ]
+            },
+        )
+        findings, _applied, summary = cns_doctor._scan_governance_and_ledger_hygiene_doc19(repo)
+        assert summary["priv05_leaks"] == 1
+        by_path = {f["path"]: f for f in findings}
+        info_f = by_path["deploy/charts/swarmcns/templates/deployment.yaml"]
+        assert info_f["severity"] == "info"
+        assert info_f["category"] == "template_yaml_info"
+        err_f = by_path["leaked.yaml"]
+        assert err_f["severity"] == "error"
+        assert err_f["category"] == "private_department_leak"
+
     def test_negative_unhardened_values_rejected(self, tmp_path: Path) -> None:
         inv = _load_invariants()
         root = self._make_minimal_passing_repo(tmp_path)

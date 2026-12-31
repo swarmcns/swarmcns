@@ -8018,9 +8018,11 @@ def check_v220_epic079_k8s_ratchets(
                     errors.append(
                         f"v2.20.0 K8s chart ratchet violation: {rel_fp} sets privileged: true"
                     )
-                # Detect RoleBinding referencing roleRef.kind: ClusterRole (block or flow style, case-insensitive).
+                # Detect RoleBinding referencing roleRef.kind: ClusterRole and ExternalSecret referencing
+                # secretStoreRef.kind: ClusterSecretStore (block or flow style, case-insensitive).
                 lines = txt.splitlines()
                 role_ref_indent: int | None = None
+                store_ref_indent: int | None = None
                 for ln in lines:
                     stripped = ln.strip()
                     if not stripped or stripped.startswith("#"):
@@ -8040,6 +8042,20 @@ def check_v220_epic079_k8s_ratchets(
                             )
                         elif "{" not in stripped:
                             role_ref_indent = indent
+                    if store_ref_indent is not None:
+                        if indent <= store_ref_indent:
+                            store_ref_indent = None
+                        elif re.match(r"kind\s*:\s*['\"]?clustersecretstore['\"]?\s*(?:#.*)?$", stripped, re.I):
+                            errors.append(
+                                f"v2.20.0 K8s chart ratchet violation: {rel_fp} references secretStoreRef.kind: ClusterSecretStore"
+                            )
+                    if re.match(r"secretStoreRef\s*:\s*(?:\{.*\})?\s*(?:#.*)?$", stripped):
+                        if re.search(r"\bkind\s*:\s*['\"]?clustersecretstore['\"]?(?=[\s,}])", stripped, re.I):
+                            errors.append(
+                                f"v2.20.0 K8s chart ratchet violation: {rel_fp} references secretStoreRef.kind: ClusterSecretStore"
+                            )
+                        elif "{" not in stripped:
+                            store_ref_indent = indent
 
                 # Detect RBAC rules granting write verbs on secrets (flow-style AND multi-line block-style YAML).
                 def _extract_yaml_rule_list(block: str, field_name: str) -> list[str]:
