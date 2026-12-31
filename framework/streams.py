@@ -3875,6 +3875,127 @@ def _is_explicit_record_scope_hidden(row: Any, *, viewer: Any = None) -> bool:
     return raw_scope != "public"
 
 
+_CONTROL_HEADER_SPLIT_RE = re.compile(
+    r"^(\s*\[(?:ATC|CONTROL)\s*->\s*[^\]\r\n]{1,64}\])(.*)$",
+    re.DOTALL | re.IGNORECASE,
+)
+_CONTROL_FENCE_SPLIT_RE = re.compile(
+    r"^(\s*<untrusted_[A-Za-z0-9_]+\b[^>]*>\r?\n?)(.*?)(\r?\n?</untrusted_[A-Za-z0-9_]+>\s*)$",
+    re.DOTALL | re.IGNORECASE,
+)
+_CONTROL_PEER_BANNER_RE = re.compile(
+    r"^(\[NON-AUTHORITATIVE PEER MESSAGE[^\r\n\]]*\]\r?\n)",
+    re.IGNORECASE,
+)
+_DIRECTIVE_REDACT_TEXT_KEYS = (
+    "message",
+    "raw_message",
+    "note",
+    "reason",
+    "resume_message",
+    "summary",
+    "title",
+    "preview",
+    "text",
+    "body",
+)
+
+
+def _is_broadcast_control_directive_row(row: Any) -> bool:
+    """Return True when ``row`` is an unscoped broadcast ATC/control directive."""
+    if not isinstance(row, dict):
+        return False
+    try:
+        import cns_board as _cb_mod
+    except ImportError:
+        from . import cns_board as _cb_mod  # type: ignore[no-redef]
+    return bool(_cb_mod.is_broadcast_control_directive(row))
+
+
+def _scrub_private_tokens_preserving_control_header(
+    text: str,
+    *,
+    rel_paths: Any = (),
+    token_re: re.Pattern[str] | None = None,
+    extra_token_re: re.Pattern[str] | None = None,
+    repl: str = "[redacted]",
+) -> str:
+    """Scrub private paths/tokens from directive prose while keeping fence and control header intact."""
+    if not text:
+        return text
+    fence_open = ""
+    fence_close = ""
+    inner = text
+    fm = _CONTROL_FENCE_SPLIT_RE.match(text)
+    if fm:
+        fence_open, inner, fence_close = fm.group(1), fm.group(2), fm.group(3)
+        bm = _CONTROL_PEER_BANNER_RE.match(inner)
+        if bm:
+            fence_open = fence_open + bm.group(1)
+            inner = inner[bm.end():]
+    header = ""
+    body = inner
+    hm = _CONTROL_HEADER_SPLIT_RE.match(inner)
+    if hm:
+        header, body = hm.group(1), hm.group(2)
+    scrubbed = body
+    rel_alts: list[str] = []
+    seen_rel: set[str] = set()
+    for raw_p in sorted(
+        {str(p or "").strip() for p in (rel_paths or ()) if str(p or "").strip()},
+        key=len,
+        reverse=True,
+    ):
+        norm_p = raw_p.replace("\\", "/").strip("/")
+        if not norm_p or norm_p in seen_rel:
+            continue
+        seen_rel.add(norm_p)
+        segs = [re.escape(seg) for seg in norm_p.split("/") if seg]
+        if segs:
+            rel_alts.append(r"(?<![A-Za-z0-9_])" + r"[\\/]".join(segs) + r"(?:[\\/][A-Za-z0-9._-]*[A-Za-z0-9_-])*")
+    if rel_alts:
+        rel_re = re.compile("|".join(rel_alts))
+        scrubbed = rel_re.sub(repl, scrubbed)
+    if token_re is not None:
+        scrubbed = token_re.sub(repl, scrubbed)
+    if extra_token_re is not None:
+        scrubbed = extra_token_re.sub(repl, scrubbed)
+    if scrubbed == body:
+        return text
+    return f"{fence_open}{header}{scrubbed}{fence_close}"
+
+
+def redact_broadcast_directive_for_private(
+    row: dict[str, Any],
+    scope: dict[str, Any],
+    *,
+    extra_token_re: re.Pattern[str] | None = None,
+) -> dict[str, Any]:
+    """Return a copy of a broadcast control directive with private tokens/paths scrubbed to ``[redacted]``."""
+    if not isinstance(row, dict):
+        return row
+    rel_paths = scope.get("priv_rel_paths") or ()
+    tok_re = scope.get("token_re")
+    if not rel_paths and tok_re is None and extra_token_re is None:
+        return row
+    updated: dict[str, Any] | None = None
+    for tk in _DIRECTIVE_REDACT_TEXT_KEYS:
+        raw_val = row.get(tk)
+        if not isinstance(raw_val, str) or not raw_val:
+            continue
+        scrubbed = _scrub_private_tokens_preserving_control_header(
+            raw_val,
+            rel_paths=rel_paths,
+            token_re=tok_re,
+            extra_token_re=extra_token_re,
+        )
+        if scrubbed != raw_val:
+            if updated is None:
+                updated = dict(row)
+            updated[tk] = scrubbed
+    return updated if updated is not None else row
+
+
 def is_board_record_private(row: Any, scope: dict[str, Any], *, viewer: Any = None) -> bool:
     """Return True if a board presence/message/reservation/archive record touches private scope."""
     if not isinstance(row, dict):
@@ -3884,6 +4005,8 @@ def is_board_record_private(row: Any, scope: dict[str, Any], *, viewer: Any = No
     eff_viewer = viewer if viewer is not None else (scope.get("viewer") if isinstance(scope, dict) else None)
     if _is_explicit_record_scope_hidden(row, viewer=eff_viewer):
         return True
+    if _is_broadcast_control_directive_row(row):
+        return False
     priv_epics: set[str] = scope.get("priv_epic_names") or set()
     priv_uids: set[str] = scope.get("priv_card_uids") or set()
     priv_cids: set[str] = scope.get("priv_card_ids") or set()
@@ -4131,7 +4254,14 @@ def filter_board_records_for_private(
         or eff_scope.get("token_re") is not None
     ):
         return [r for r in records if not _is_explicit_record_scope_hidden(r, viewer=eff_viewer)]
-    return [r for r in records if not is_board_record_private(r, eff_scope, viewer=eff_viewer)]
+    out_records: list[dict[str, Any]] = []
+    for r in records:
+        if _is_broadcast_control_directive_row(r):
+            out_records.append(redact_broadcast_directive_for_private(r, eff_scope))
+            continue
+        if not is_board_record_private(r, eff_scope, viewer=eff_viewer):
+            out_records.append(r)
+    return out_records
 
 
 def redact_board_snapshot_for_private(
@@ -4196,10 +4326,14 @@ def redact_board_snapshot_for_private(
     for bkey in ("presence", "recently_completed", "reservations", "human_attention_items", "moderation_queue"):
         rows_b = redacted.get(bkey)
         if isinstance(rows_b, list):
-            redacted[bkey] = [
-                row for row in rows_b
-                if not is_board_record_private(row, scope, viewer=eff_viewer)
-            ]
+            kept_rows_b: list[Any] = []
+            for row in rows_b:
+                if _is_broadcast_control_directive_row(row):
+                    kept_rows_b.append(redact_broadcast_directive_for_private(row, scope))
+                    continue
+                if not is_board_record_private(row, scope, viewer=eff_viewer):
+                    kept_rows_b.append(row)
+            redacted[bkey] = kept_rows_b
     if isinstance(redacted.get("moderation_queue"), list):
         redacted["moderation_queue_count"] = sum(
             1 for row in redacted["moderation_queue"]
@@ -4248,7 +4382,13 @@ def redact_board_snapshot_for_private(
         }
     msgs_b = redacted.get("messages")
     if isinstance(msgs_b, list):
-        kept_msgs = [row for row in msgs_b if not is_board_record_private(row, scope)]
+        kept_msgs: list[Any] = []
+        for row in msgs_b:
+            if _is_broadcast_control_directive_row(row):
+                kept_msgs.append(redact_broadcast_directive_for_private(row, scope))
+                continue
+            if not is_board_record_private(row, scope):
+                kept_msgs.append(row)
         removed_msgs = len(msgs_b) - len(kept_msgs)
         redacted["messages"] = kept_msgs
         if removed_msgs > 0 and isinstance(redacted.get("total_messages"), int):

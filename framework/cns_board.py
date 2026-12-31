@@ -48,7 +48,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence, runtime_checkable
 
 try:
     import yaml
@@ -428,6 +428,98 @@ def _is_leader(repo_root: Path | None, *, user: str | None = None, agent: str | 
 def _is_broadcast_target(to: str | None) -> bool:
     target = str(to or "@all").strip().lstrip("@").lower()
     return target in ("", "all", "*", "everyone", "team")
+
+
+_BROADCAST_CONTROL_HEADER_RE = re.compile(
+    r"^\[(?:ATC|CONTROL)\s*->\s*[^\]\r\n]{1,64}\]",
+    re.IGNORECASE,
+)
+_BROADCAST_CONTROL_TO_ALL_RE = re.compile(r"^@all(?:$|[\s,:;/(])", re.IGNORECASE)
+_UNTRUSTED_FENCE_WRAPPER_RE = re.compile(
+    r"^(\s*<untrusted_[A-Za-z0-9_]+\b[^>]*>\r?\n?)(.*?)(\r?\n?</untrusted_[A-Za-z0-9_]+>\s*)$",
+    re.DOTALL | re.IGNORECASE,
+)
+_BROADCAST_CONTROL_EMPTY_ANCHOR_KEYS = (
+    "epic",
+    "from_epic",
+    "to_epic",
+    "epic_id",
+    "card",
+    "card_id",
+    "card_uid",
+    "uid",
+)
+_BROADCAST_CONTROL_EMPTY_PATH_KEYS = ("paths", "owns_paths")
+
+
+_UNTRUSTED_PEER_BANNER_RE = re.compile(
+    r"^\[NON-AUTHORITATIVE PEER MESSAGE[^\r\n\]]*\]\r?\n",
+    re.IGNORECASE,
+)
+
+
+def _unwrap_fenced_control_text(raw: Any) -> str:
+    """Unwrap a single ``<untrusted_*>`` XML fence wrapper (and optional peer banner) if present."""
+    text = str(raw or "")
+    m = _UNTRUSTED_FENCE_WRAPPER_RE.match(text)
+    if m:
+        inner = m.group(2)
+        return _UNTRUSTED_PEER_BANNER_RE.sub("", inner, count=1)
+    return text
+
+
+def is_broadcast_control_directive(row: Any) -> bool:
+    """Return True iff ``row`` is an unscoped broadcast ATC/control directive.
+
+    Matches only ``kind == "directive"`` rows with no explicit non-public
+    ``scope_id``/private flag/visibility, no epic/card/path anchors, a broadcast
+    target (``@all``, ``@bots``, ``@grokbots``, or starting with ``@all``), and
+    a body (unwrapped if XML-fenced) starting with ``[ATC -> ...]`` or
+    ``[CONTROL -> ...]``.
+    """
+    if not isinstance(row, Mapping):
+        return False
+    if str(row.get("kind") or "").strip().lower() != "directive":
+        return False
+    raw_scope = str(row.get("scope_id") or "").strip().lower()
+    if raw_scope not in ("", "public"):
+        return False
+    if row.get("private") is True or row.get("is_private") is True or row.get("local_private") is True:
+        return False
+    if str(row.get("private") or "").strip().lower() in ("true", "yes", "1"):
+        return False
+    if str(row.get("is_private") or "").strip().lower() in ("true", "yes", "1"):
+        return False
+    if str(row.get("local_private") or "").strip().lower() in ("true", "yes", "1"):
+        return False
+    raw_vis = str(row.get("visibility") or "").strip().lower()
+    if raw_vis and raw_vis != "public":
+        return False
+    for key in _BROADCAST_CONTROL_EMPTY_ANCHOR_KEYS:
+        val = row.get(key)
+        if val is not None and str(val).strip():
+            return False
+    for pkey in _BROADCAST_CONTROL_EMPTY_PATH_KEYS:
+        pval = row.get(pkey)
+        if isinstance(pval, (list, tuple, set)):
+            if any(str(item or "").strip() for item in pval):
+                return False
+        elif pval is not None and str(pval).strip():
+            return False
+    to_val = str(row.get("to") or "").strip()
+    to_low = to_val.lower()
+    if not (to_low in ("@bots", "@grokbots") or _BROADCAST_CONTROL_TO_ALL_RE.match(to_low)):
+        return False
+    body_raw = ""
+    for bkey in ("message", "text", "body", "raw_message"):
+        cand = row.get(bkey)
+        if cand is not None and str(cand).strip():
+            body_raw = str(cand)
+            break
+    if not body_raw:
+        return False
+    unwrapped = _unwrap_fenced_control_text(body_raw).lstrip()
+    return bool(_BROADCAST_CONTROL_HEADER_RE.match(unwrapped))
 
 
 def _is_broadcast_policy_target(to: str | None) -> bool:
@@ -4679,12 +4771,28 @@ def _is_post_inferred_local_private(
     epic: str | None = None,
     card: str | None = None,
     paths: Sequence[str] | None = None,
+    kind: str | None = None,
+    to: str | None = None,
+    message: str | None = None,
+    scope_id: str | None = None,
 ) -> bool:
     """Return True when ``epic`` or ``paths`` resolves inside a private epic or local_private stream.
 
     Called strictly outside ``board_lock`` so PRIV-06 scope monotonicity applies
     before channel ``max_scope`` validation and message persistence.
     """
+    if kind is not None and is_broadcast_control_directive(
+        {
+            "kind": kind,
+            "to": to,
+            "message": message,
+            "epic": epic,
+            "card": card,
+            "paths": list(paths or ()),
+            "scope_id": scope_id,
+        }
+    ):
+        return False
     priv_prefixes = (
         "internal/private/",
         "internal/founder-private/",
@@ -4879,6 +4987,10 @@ def post_message(
         epic=eff_epic_pre,
         card=card,
         paths=paths,
+        kind=norm_kind,
+        to=clean_to,
+        message=clean_msg,
+        scope_id=scope_id,
     )
     explicit_scope_norm = (
         str(scope_id).strip().lower()

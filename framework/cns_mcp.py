@@ -3958,6 +3958,45 @@ def _text_mentions_out_of_scope_card(
     return False
 
 
+def _redact_broadcast_directive_for_oos(
+    row: Any,
+    oos_epic_names: set[str],
+    oos_rel_prefixes: list[str],
+    oos_card_uids: set[str],
+    oos_only_card_ids: set[str],
+) -> Any:
+    """Scrub out-of-scope tokens/paths from a broadcast control directive while keeping its header intact."""
+    if not isinstance(row, dict):
+        return row
+    token_alts = sorted(
+        {str(t) for t in (oos_epic_names | oos_card_uids) if str(t).strip()},
+        key=len,
+        reverse=True,
+    )
+    tok_re = (
+        re.compile(r"(?<![A-Za-z0-9_/-])(?:" + "|".join(re.escape(t) for t in token_alts) + r")(?![A-Za-z0-9_/-])")
+        if token_alts
+        else None
+    )
+    cid_alts = sorted(
+        {str(c) for c in oos_only_card_ids if str(c).strip() and len(str(c).strip()) >= 2},
+        key=len,
+        reverse=True,
+    )
+    extra_cid_re = (
+        re.compile(r"(?<![A-Za-z0-9_-])(?:" + "|".join(re.escape(c) for c in cid_alts) + r")(?![A-Za-z0-9_-])")
+        if cid_alts
+        else None
+    )
+    oos_scope_dict = {
+        "priv_rel_paths": list(oos_rel_prefixes),
+        "token_re": tok_re,
+    }
+    return streams_mod.redact_broadcast_directive_for_private(
+        row, oos_scope_dict, extra_token_re=extra_cid_re
+    )
+
+
 def _is_board_row_out_of_scope(
     row: Any,
     oos_epic_names: set[str],
@@ -3967,6 +4006,8 @@ def _is_board_row_out_of_scope(
 ) -> bool:
     """Return True when a board message/presence/reservation/moderation row references an out-of-scope epic or card."""
     if not isinstance(row, Mapping):
+        return False
+    if cns_board.is_broadcast_control_directive(row):
         return False
     ep_val = str(row.get("epic") or row.get("epic_id") or "").strip()
     if ep_val and _is_private_path_or_epic_ref(ep_val, oos_epic_names, oos_rel_prefixes):
@@ -4044,37 +4085,57 @@ def _filter_board_messages_and_snapshot_for_viewer(
     else:
         oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids = oos_scope
     if exclude_private and not _viewer_has_isolated_scope(eff_viewer):
-        priv_ep_names, priv_rel_prefixes, priv_ep_dirs = _collect_private_epic_scope(repo_root)
-        priv_uids, priv_only_cids = _collect_private_card_scope(
-            repo_root, priv_ep_names, priv_rel_prefixes, priv_ep_dirs
-        )
-        oos_epic_names = set(oos_epic_names) | set(priv_ep_names)
-        oos_rel_prefixes = list(dict.fromkeys([*oos_rel_prefixes, *priv_rel_prefixes]))
-        oos_card_uids = set(oos_card_uids) | set(priv_uids)
-        oos_only_card_ids = set(oos_only_card_ids) | set(priv_only_cids)
+        if not eff_viewer.can_see("repo_private"):
+            priv_ep_names, priv_rel_prefixes, priv_ep_dirs = _collect_private_epic_scope(repo_root)
+            priv_uids, priv_only_cids = _collect_private_card_scope(
+                repo_root, priv_ep_names, priv_rel_prefixes, priv_ep_dirs
+            )
+            oos_epic_names = set(oos_epic_names) | set(priv_ep_names)
+            oos_rel_prefixes = list(dict.fromkeys([*oos_rel_prefixes, *priv_rel_prefixes]))
+            oos_card_uids = set(oos_card_uids) | set(priv_uids)
+            oos_only_card_ids = set(oos_only_card_ids) | set(priv_only_cids)
+        elif not eff_viewer.can_see("local_private"):
+            # Preserve authorized repo_private card UIDs while still unioning local_private epic roots/prefixes.
+            priv_ep_names, priv_rel_prefixes, _priv_ep_dirs = _collect_private_epic_scope(repo_root)
+            oos_epic_names = set(oos_epic_names) | set(priv_ep_names)
+            oos_rel_prefixes = list(dict.fromkeys([*oos_rel_prefixes, *priv_rel_prefixes]))
     has_oos = bool(oos_epic_names or oos_rel_prefixes or oos_card_uids or oos_only_card_ids)
     out_msgs = messages
     if messages is not None and has_oos:
-        out_msgs = [
-            row
-            for row in messages
+        filtered_msgs: list[dict[str, Any]] = []
+        for row in messages:
+            if cns_board.is_broadcast_control_directive(row):
+                filtered_msgs.append(
+                    _redact_broadcast_directive_for_oos(
+                        row, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
+                    )
+                )
+                continue
             if not _is_board_row_out_of_scope(
                 row, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
-            )
-        ]
+            ):
+                filtered_msgs.append(row)
+        out_msgs = filtered_msgs
     out_snap = board_snap
     if isinstance(board_snap, dict) and has_oos:
         red = dict(board_snap)
         for bkey in ("presence", "recently_completed", "reservations", "human_attention_items", "moderation_queue"):
             rows_b = red.get(bkey)
             if isinstance(rows_b, list):
-                red[bkey] = [
-                    r
-                    for r in rows_b
+                filtered_b: list[Any] = []
+                for r in rows_b:
+                    if cns_board.is_broadcast_control_directive(r):
+                        filtered_b.append(
+                            _redact_broadcast_directive_for_oos(
+                                r, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
+                            )
+                        )
+                        continue
                     if not _is_board_row_out_of_scope(
                         r, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
-                    )
-                ]
+                    ):
+                        filtered_b.append(r)
+                red[bkey] = filtered_b
         if isinstance(red.get("moderation_queue"), list):
             red["moderation_queue_count"] = sum(
                 1 for row in red["moderation_queue"]
@@ -4383,6 +4444,7 @@ def _resolve_exclude_private_req(
     *,
     for_resource: bool = False,
     for_write: bool = False,
+    default_from_clearance: bool = False,
 ) -> bool:
     """Resolve ``exclude_private`` default fail-closed on HTTP/untrusted/readonly profiles and restricted tokens."""
     server_allowed = getattr(server, "allowed_scopes", None)
@@ -4404,6 +4466,10 @@ def _resolve_exclude_private_req(
             if server_allowed is None:
                 return True
             return frozenset(server_allowed).issubset({"public"})
+        if default_from_clearance and _profile_allows_scoped_nonpublic(server):
+            if server_allowed is None:
+                return True
+            return frozenset(server_allowed).issubset({"public"})
         return True
     if for_resource:
         return server.profile != "owner_readonly"
@@ -4417,11 +4483,16 @@ def _resolve_server_viewer(
     for_resource: bool = False,
     multi_user: bool = False,
     for_write: bool = False,
+    default_from_clearance: bool = False,
 ) -> Any:
     """Resolve effective ViewerContext strictly by intersecting profile, multi-user, server allowed_scopes, and request args."""
     cs = streams_mod._storage_spi()
     exclude_private_req = _resolve_exclude_private_req(
-        server, args, for_resource=for_resource, for_write=for_write
+        server,
+        args,
+        for_resource=for_resource,
+        for_write=for_write,
+        default_from_clearance=default_from_clearance,
     )
     profile_allows = _profile_allows_scoped_nonpublic(server)
     ceil_exclude = (not profile_allows) or bool(multi_user) or bool(exclude_private_req)
@@ -6589,7 +6660,12 @@ def _tool_board_snapshot(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     if _bs_active_topo is not None and for_agent is None and not is_verified_human_owner_mcp:
         for_agent = str(server.caller_identity or server.agent or "").strip() or None
     sec_ctx = _security_context(server.repo_root)
-    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    eff_viewer = _resolve_server_viewer(
+        server,
+        args,
+        multi_user=sec_ctx["multi_user"],
+        default_from_clearance=True,
+    )
     exclude_private = _resolve_binary_exclude_private(
         server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
     )
