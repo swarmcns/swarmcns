@@ -158,12 +158,13 @@ def test_cli_micro_swarm_dry_run_status_and_validation_failure(tmp_path: Path) -
     assert run_data["network_calls"] == 0
     assert run_data["item_count"] == 2
 
-    # status reads persisted dry-run summary
+    # $0 dry-run does not pollute runs.jsonl or flip Tier-0 configured=True
     st_proc = _run_cli(repo, "micro-swarm", "status", "--repo", str(repo), "--json")
     assert st_proc.returncode == 0, st_proc.stderr
     st_data = json.loads(st_proc.stdout)
     assert st_data["ok"] is True
-    assert st_data["total_runs"] >= 1
+    assert st_data["total_runs"] == 0
+    assert st_data["configured"] is False
 
     # invalid primitive returns clean non-zero exit
     bad_proc = _run_cli(

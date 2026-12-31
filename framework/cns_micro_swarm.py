@@ -1229,6 +1229,11 @@ def describe_micro_swarm_status(
         "recent_runs": recent,
         "totals": {
             "network_calls": sum(int(r.get("network_calls") or 0) for r in visible_rows),
+            "total_items": sum(
+                int(r.get("item_count") or 0)
+                for r in visible_rows
+                if str(r.get("mode") or "execute").strip().lower() == "execute"
+            ),
             "total_cost_usd": round(sum(float(r.get("total_cost_usd") or 0.0) for r in visible_rows), 8),
             "total_input_tokens": sum(int(r.get("total_input_tokens") or 0) for r in visible_rows),
             "total_output_tokens": sum(int(r.get("total_output_tokens") or 0) for r in visible_rows),
@@ -1418,6 +1423,17 @@ def run_micro_swarm(
         repo_root=root,
     )
 
+    # Join burst scope across all items upfront so early-exit summaries never widen scope.
+    eff_burst_scope = str(scope_id or "public").strip() or "public"
+    pre_joined_scope = cns_action_policy.stricter_scope_id(eff_burst_scope, eff_burst_scope, default="public")
+    for _item in norm_items:
+        _raw_item_scope = str(_item.scope_id or "").strip() or eff_burst_scope
+        pre_joined_scope = cns_action_policy.stricter_scope_id(
+            pre_joined_scope,
+            _raw_item_scope,
+            default="local_private",
+        )
+
     # 1. Kill switch check dominates everything.
     ks_active, ks_reason = _is_kill_switch_active(root, kill_switch_check=kill_switch_check)
     if ks_active:
@@ -1454,11 +1470,11 @@ def run_micro_swarm(
             "results": [],
             "suspicious_warning_count": 0,
             "redaction_count": 0,
-            "scope_id": scope_id,
+            "scope_id": pre_joined_scope,
             "trust_tier": cns_security.MICRO_SWARM_TRUST_TIER,
             "mutation_authority": "none",
         }
-        if persist_summary:
+        if persist_summary and bool(opt_in) and is_configured and (dry_run is not True):
             _persist_run_summary(root, summary)
         return summary
 
@@ -1503,12 +1519,10 @@ def run_micro_swarm(
             "results": [],
             "suspicious_warning_count": 0,
             "redaction_count": 0,
-            "scope_id": scope_id,
+            "scope_id": pre_joined_scope,
             "trust_tier": cns_security.MICRO_SWARM_TRUST_TIER,
             "mutation_authority": "none",
         }
-        if persist_summary:
-            _persist_run_summary(root, summary)
         return summary
 
     # 3. Validate replica allowlist / loopback / private-LAN pin & SSRF offline invariants.

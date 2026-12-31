@@ -394,14 +394,14 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "sentry",
         "epic.py promote",
         "DOC-01`..`DOC-24",
-        "`48` readonly / `48` owner_readonly / `2` inbox_only / `7` primitives / `14` cloud_worker / `20` core / `90` cos / `92` full",
-        "100 Lean 4",
-        "834",
-        "1,028",
-        "18 TLA+",
-        "38/38",
-        "52 operational handbooks",
-        "3,168",
+        "`50` readonly / `50` owner_readonly / `2` inbox_only / `7` primitives / `14` cloud_worker / `20` core / `92` cos / `95` full",
+        "119 Lean 4",
+        "1,027",
+        "1,231",
+        "25 TLA+",
+        "55/55",
+        "58 operational handbooks",
+        "3,727",
         "cns sim-scale",
         "Multi-Pod Fleet Heatmap",
         "Live Progress Map",
@@ -441,7 +441,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "epic.py sync",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "52 operational handbooks",
+        "58 operational handbooks",
         "eos guard",
         "DestructiveGuardGateMatrix.lean",
         "BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md",
@@ -480,7 +480,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "record_usage_events_batch",
         "v1.10.1",
         "epic.py find",
-        "119 FAQs",
+        "124 FAQs",
         "24` blueprints",
         "28` card templates",
         "13` optional specialist personas",
@@ -706,7 +706,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "576",
         "cns_housekeep_plan",
         "cns_housekeep_run",
-        "48/48/2/7/14/20/90/92",
+        "50/50/2/7/14/20/92/95",
     ):
         assert tok.lower() in res_housekeep["reply"].lower(), f"Missing {tok!r}: {res_housekeep['reply']}"
 
@@ -779,10 +779,10 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "validate_owned_adapters()",
         "UpstreamDriftGateMatrix.lean",
         "cns_upstream_status",
-        "52 operational handbooks",
-        "`100` Lean 4",
-        "`3,168`",
-        "48/48/2/7/14/20/90/92",
+        "58 operational handbooks",
+        "`119` Lean 4",
+        "`3,727`",
+        "50/50/2/7/14/20/92/95",
     ):
         assert tok.lower() in res_upstream["reply"].lower(), f"Missing {tok!r}: {res_upstream['reply']}"
 
@@ -801,14 +801,14 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "ViewerContext",
         "RecallShardProvider",
         "cns_resolve_source_id",
-        "48/48/2/7/14/20/90/92",
+        "50/50/2/7/14/20/92/95",
         "0=PASS | 1=FAIL | 2=ERROR | 3=INCOMPLETE",
         "blocked_no_cleared_verifier",
         "RedactedEscalation",
-        "100",
-        "834",
-        "1,028",
-        "52 operational handbooks",
+        "119",
+        "1,027",
+        "1,231",
+        "58 operational handbooks",
         "CnsMultiMountLeaseFencing.tla",
         "STORAGE_SUBSTRATE_SPI_HANDBOOK.md",
         "non_git_mount",
@@ -979,7 +979,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
     res_pm = cns_control.handle_chat_message(
         repo, snap, "What changed in the Live Progress Map?", writable=False
     )
-    for tok in ("Subway Map", "Completion Grid", "Gantt Timeline", "live pulsing", "Open Epics", "click-to-focus zoom", "3,656"):
+    for tok in ("Subway Map", "Completion Grid", "Gantt Timeline", "live pulsing", "Open Epics", "click-to-focus zoom", "3,727"):
         assert tok in res_pm["reply"], f"Progress Map reply missing {tok!r}: {res_pm['reply']}"
 
     # Formal proof counts query
@@ -1048,7 +1048,7 @@ def test_assistant_v214_adaptive_and_handbook_56(tmp_path: Path) -> None:
         ("How do cns cortex query, cns cortex invalidate, and STALE_CONTRACT work?", ("cns cortex query", "cns cortex invalidate", "STALE_CONTRACT", "SUSPECT_HOLD")),
         ("How do RL-12 bloat checks and cns ship-check work?", ("RL-12", "cns ship-check", "audit-bloat")),
         ("How do declarative effort, headroom floor, ceremony_level, and the Impossibility Dossier work?", ("65536", "ceremony_level", "Impossibility & Goal-Reframing Dossier", "Thompson")),
-        ("How do I run cns sim-lab --suite adaptive and where is Handbook #56?", ("sim-lab --suite adaptive", "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md", "112", "22")),
+        ("How do I run cns sim-lab --suite adaptive and where is Handbook #56?", ("sim-lab --suite adaptive", "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md", "119", "25")),
     ):
         res = cns_control.handle_chat_message(repo, snap, prompt, writable=False)
         assert res["provider"] == "local"

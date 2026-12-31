@@ -27887,7 +27887,7 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
             return True
         return True
     if cmd == "topology":
-        return False
+        return str(getattr(args, "topology_cmd", "") or "") == "bind"
     if cmd == "micro-swarm":
         return str(getattr(args, "micro_swarm_cmd", "") or "") == "run" and bool(getattr(args, "execute", False))
     if cmd == "hub":

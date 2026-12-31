@@ -146,6 +146,11 @@ _URL_WITH_QUERY_RE: re.Pattern[str] = re.compile(
     re.IGNORECASE,
 )
 
+_URL_WITH_FRAGMENT_RE: re.Pattern[str] = re.compile(
+    r"(https?://[^\s\"'<>#]+)#(?!\[REDACTED\](?:[\s\"'<>]|$))([^\s\"'<>]+)",
+    re.IGNORECASE,
+)
+
 _SENSITIVE_QUERY_PARAM_RE: re.Pattern[str] = re.compile(
     r"(?i)([?&](?:api[_-]?key|x-api-key|x-goog-api-key|key|token|access[_-]?token|auth|secret|signature|sig)=)(?!\[REDACTED\])([^&#\s\"'<>]+)"
 )
@@ -407,16 +412,17 @@ def redact_secret_tokens(text: str | None, *, replacement: str = "[REDACTED]") -
 
 
 def redact_url_query_string_with_count(text: str) -> tuple[str, int]:
-    """Strip Basic-Auth userinfo and query strings from ``http(s)://`` URLs, returning ``(text, count)``."""
+    """Strip Basic-Auth userinfo, query strings, and fragments from ``http(s)://`` URLs, returning ``(text, count)``."""
     if not text:
         return "", 0
     cleaned, u_hits = _URL_USERINFO_RE.subn(r"\1[REDACTED]@", str(text))
     cleaned, q_hits = _URL_WITH_QUERY_RE.subn(r"\1?[REDACTED]", cleaned)
-    return cleaned, int(u_hits) + int(q_hits)
+    cleaned, f_hits = _URL_WITH_FRAGMENT_RE.subn(r"\1", cleaned)
+    return cleaned, int(u_hits) + int(q_hits) + int(f_hits)
 
 
 def redact_url_query_string(text: str) -> str:
-    """Strip Basic-Auth userinfo and query strings from ``http(s)://`` URLs while preserving scheme, host, and path."""
+    """Strip Basic-Auth userinfo, query strings, and fragments from ``http(s)://`` URLs while preserving scheme, host, and path."""
     cleaned, _count = redact_url_query_string_with_count(text)
     return cleaned
 

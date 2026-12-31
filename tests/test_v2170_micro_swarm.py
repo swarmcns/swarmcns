@@ -852,3 +852,58 @@ def test_scrub_prompt_counts_replica_secrets_and_finops_pricing_estimate(caplog:
         )
     assert est_unk["pricing_source"] == "default_fallback"
     assert any("DEFAULT_PAID_INPUT_USD_PER_1K_FALLBACK" in rec.message for rec in caplog.records)
+
+
+def test_verifier_remediation_pagination_dry_run_fragment_and_topology_bind_mutating(tmp_path: Path) -> None:
+    import argparse
+    import cns_secret_patterns
+    import cns_site
+    import epic
+
+    # 1. URL #fragment redaction in both cns_secret_patterns and cns_site._scrub_replica_url
+    raw_url = "http://admin:pw@127.0.0.1:8000/v1?api_key=sk-1#fragsecret"
+    redacted, hits = cns_secret_patterns.redact_url_query_string_with_count(raw_url)
+    assert "fragsecret" not in redacted
+    assert "pw" not in redacted
+    assert "sk-1" not in redacted
+    assert hits == 3
+    scrubbed = cns_site._scrub_replica_url(raw_url, can_see_private=True)
+    assert "fragsecret" not in scrubbed
+    assert "admin" not in scrubbed
+    assert scrubbed == "http://127.0.0.1:8000/v1?[REDACTED]"
+
+    # 2. cns topology bind is classified as mutating (read subcommands stay non-mutating)
+    assert epic._is_cli_command_mutating(argparse.Namespace(cmd="topology", topology_cmd="bind")) is True
+    assert epic._is_cli_command_mutating(argparse.Namespace(cmd="topology", topology_cmd="status")) is False
+    assert epic._is_cli_command_mutating(argparse.Namespace(cmd="topology", topology_cmd="check")) is False
+
+    # 3. $0 dry-run uses item-joined scope_id, does not persist to runs.jsonl or flip configured=True
+    repo = _init_git_repo(tmp_path / "dry_run_iso")
+    dr = cns_micro_swarm.run_micro_swarm(
+        repo,
+        primitive="triage",
+        items=[{"agent_id": "a1", "prompt": "secret item", "scope_id": "local_private"}],
+        scope_id="public",
+        opt_in=False,
+    )
+    assert dr["mode"] == "dry_run"
+    assert dr["scope_id"] == "local_private"
+    st_after_dr = cns_micro_swarm.describe_micro_swarm_status(repo, viewer=cns_storage.ViewerContext.local_cli())
+    assert st_after_dr["configured"] is False
+    assert st_after_dr["total_runs"] == 0
+
+    # 4. Pagination > limit preserves full total_runs & total_items (excluding dry_run/denied rows)
+    runs_path = repo / ".cns-local" / "micro_swarms" / "runs.jsonl"
+    runs_path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"burst_id": f"b-{i}", "mode": "execute", "scope_id": "public", "item_count": 10, "network_calls": 2, "total_cost_usd": 0.10}
+        for i in range(25)
+    ]
+    rows.append({"burst_id": "b-dr", "mode": "dry_run", "scope_id": "public", "item_count": 1000, "network_calls": 0, "total_cost_usd": 0.0})
+    runs_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    st_paged = cns_micro_swarm.describe_micro_swarm_status(repo, viewer=cns_storage.ViewerContext.local_cli(), limit=20)
+    assert st_paged["total_runs"] == 26
+    assert len(st_paged["recent_runs"]) == 20
+    assert st_paged["totals"]["total_items"] == 250
+    assert st_paged["totals"]["total_cost_usd"] == 2.5
+

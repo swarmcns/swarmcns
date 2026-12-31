@@ -43542,7 +43542,7 @@ cns board search "SummaryRecord"</code></pre>
           state.microSwarmsDryRunError = errCode;
           if (resultEl) {
             resultEl.textContent = errCode === "invalid_csrf"
-              ? t("common.server_restart_required") || "Session expired — reload the dashboard and try again."
+              ? t("toast.server_restarted_body")
               : errCode;
           }
         }

@@ -8958,10 +8958,10 @@ def _scrub_replica_url(raw_url: str, *, can_see_private: bool) -> str:
             h_low = hostname.lower()
             if h_low == "localhost" or h_low.endswith(".local") or h_low.endswith(".internal"):
                 return "[private-lan-redacted]"
-    if "@" in parts.netloc:
-        host_port = parts.netloc.rsplit("@", 1)[1]
+    if "@" in parts.netloc or parts.fragment:
+        host_port = parts.netloc.rsplit("@", 1)[1] if "@" in parts.netloc else parts.netloc
         clean = urllib.parse.urlunsplit(
-            (parts.scheme, host_port, parts.path, parts.query, parts.fragment)
+            (parts.scheme, host_port, parts.path, parts.query, "")
         )
     return clean
 
@@ -20657,29 +20657,25 @@ def create_live_server(
                             "viewer_clearance_hash": req_clearance_hash,
                         }
                     st = ms_mod.describe_micro_swarm_status(ctx.repo_root, viewer=req_viewer, limit=ms_limit)
-                    runs_in = list(st.get("recent_runs") or [])
-                    runs: list[dict[str, Any]] = []
-                    for r in runs_in:
-                        if not isinstance(r, dict):
-                            continue
-                        r_scope = str(r.get("scope_id") or "public").strip()
-                        if not req_viewer.can_see(r_scope):
-                            continue
-                        runs.append(r)
+                    runs = [
+                        r for r in (st.get("recent_runs") or [])
+                        if isinstance(r, dict)
+                        and req_viewer.can_see(str(r.get("scope_id") or "public").strip())
+                    ]
+                    raw_totals = st.get("totals") if isinstance(st.get("totals"), dict) else {}
                     totals = {
-                        "network_calls": sum(int(r.get("network_calls") or 0) for r in runs),
-                        "total_items": sum(int(r.get("item_count") or 0) for r in runs),
-                        "total_cost_usd": round(sum(float(r.get("total_cost_usd") or 0.0) for r in runs), 8),
-                        "total_input_tokens": sum(int(r.get("total_input_tokens") or 0) for r in runs),
-                        "total_output_tokens": sum(int(r.get("total_output_tokens") or 0) for r in runs),
-                        "total_cache_read_tokens": sum(int(r.get("total_cache_read_tokens") or 0) for r in runs),
+                        "network_calls": int(raw_totals.get("network_calls") or 0),
+                        "total_items": int(raw_totals.get("total_items") or 0),
+                        "total_cost_usd": round(float(raw_totals.get("total_cost_usd") or 0.0), 8),
+                        "total_input_tokens": int(raw_totals.get("total_input_tokens") or 0),
+                        "total_output_tokens": int(raw_totals.get("total_output_tokens") or 0),
+                        "total_cache_read_tokens": int(raw_totals.get("total_cache_read_tokens") or 0),
                     }
-                    all_visible = len(runs) == len(runs_in) and int(st.get("total_runs") or 0) == len(runs_in)
                     return {
                         "ok": True,
-                        "configured": bool(st.get("configured")) if all_visible else bool(runs),
+                        "configured": bool(st.get("configured")),
                         "locked": bool(st.get("locked")),
-                        "total_runs": int(st.get("total_runs") or 0) if all_visible else len(runs),
+                        "total_runs": int(st.get("total_runs") or 0),
                         "recent_runs": runs,
                         "totals": totals,
                         "billing_mode": ms_billing_mode,
