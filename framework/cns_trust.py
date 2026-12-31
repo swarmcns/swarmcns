@@ -1836,10 +1836,17 @@ def _verify_eos_manifest_and_files(
                 gh_base = Path(global_home).expanduser()
                 mg_trusted = gh_base / ".cns" / "trusted" / "OFFICIAL_MANIFEST.json"
                 eos_trusted = gh_base / ".eos" / "trusted" / "OFFICIAL_MANIFEST.json"
-                eff_trusted = mg_trusted if (mg_trusted.exists() or not eos_trusted.exists()) else eos_trusted
+                try:
+                    eff_trusted = mg_trusted if (mg_trusted.exists() or not eos_trusted.exists()) else eos_trusted
+                except OSError:
+                    eff_trusted = None
             else:
                 eff_trusted = trusted_manifest_default_path()
-            if eff_trusted is None or not eff_trusted.is_file():
+            try:
+                _trusted_is_file = eff_trusted is not None and eff_trusted.is_file()
+            except OSError:
+                _trusted_is_file = False
+            if not _trusted_is_file:
                 eff_trusted = _resolve_bundled_official_manifest()
         else:
             eff_trusted = None
