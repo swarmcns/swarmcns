@@ -219,6 +219,7 @@ REQUIRED_PACKAGED_RUNTIME_ASSETS: tuple[str, ...] = (
     "cns_followon.py",
     "cns_review.py",
     "cns_webhooks.py",
+    "cns_hooks.py",
     "cns_inbound_hooks.py",
     "cns_control.py",
     "cns_chat_store.py",
@@ -904,6 +905,8 @@ def _refresh_vendored_rule_blocks(destination: Path, *, runtime_rel: str = "cns"
     dest_res = destination.resolve()
     refreshed: list[str] = []
     for rel in rule_candidates:
+        if rel.startswith((".cns/rules/", ".eos/rules/")):
+            continue
         cur = destination
         has_sym = False
         for part in Path(rel).parts:
@@ -1078,7 +1081,7 @@ def _prune_legacy_shipped_files(
 ) -> list[str]:
     """Safely prune obsolete v1.x shipped framework files inside ``target`` while preserving user configs."""
     target_res = target.resolve()
-    preserved_configs = PRESERVED_ON_UPGRADE - {"EOS_MANIFEST.json", "EOS_MANIFEST.json.sig"}
+    preserved_configs = (PRESERVED_ON_UPGRADE - {"EOS_MANIFEST.json", "EOS_MANIFEST.json.sig"}) | {"cns_hooks.yaml"}
     pruned: list[str] = []
     for cand in sorted(target.rglob("*")):
         if "__pycache__" in cand.parts or cand.is_symlink() or not cand.is_file():
@@ -1188,6 +1191,9 @@ def upgrade(
         if rel_posix in PRESERVED_ON_UPGRADE and dest.exists():
             preserved.append(rel_posix)
             continue
+        if rel_posix == 'cns_hooks.yaml' and dest.exists():
+            preserved.append(rel_posix)
+            continue
         if rel_posix == 'cns_repo_config.yaml' and (target / 'eos_repo_config.yaml').exists():
             if 'eos_repo_config.yaml' not in preserved:
                 preserved.append('eos_repo_config.yaml')
@@ -1236,6 +1242,8 @@ def upgrade(
     for rel_preserved in sorted(PRESERVED_ON_UPGRADE):
         if (target / rel_preserved).exists() and rel_preserved not in preserved:
             preserved.append(rel_preserved)
+    if (target / 'cns_hooks.yaml').exists() and 'cns_hooks.yaml' not in preserved:
+        preserved.append('cns_hooks.yaml')
 
     if refresh_guide:
         target_name = target.name
@@ -1264,6 +1272,21 @@ def upgrade(
         except Exception:
             refreshed_rules = []
 
+    # Record user-owned modular .cns/rules/*.md files as preserved (never overwritten or deleted).
+    preserved_rules: list[str] = []
+    dot_cns = destination / '.cns'
+    dot_cns_rules = dot_cns / 'rules'
+    if dot_cns_rules.is_dir() and not dot_cns.is_symlink() and not dot_cns_rules.is_symlink():
+        dest_res = destination.resolve()
+        for rp in sorted(dot_cns_rules.rglob('*.md')):
+            if rp.is_symlink() or not rp.is_file():
+                continue
+            try:
+                if rp.resolve().is_relative_to(dest_res):
+                    preserved_rules.append(rp.relative_to(destination).as_posix())
+            except OSError:
+                continue
+
     return {
         'target': target,
         'from_version': from_version,
@@ -1273,6 +1296,7 @@ def upgrade(
         'pruned': pruned,
         'refreshed_rules': refreshed_rules,
         'preserved': preserved,
+        'preserved_rules': preserved_rules,
         'unassigned_in_progress': unassigned_in_progress,
         'manifest': manifest_path,
     }

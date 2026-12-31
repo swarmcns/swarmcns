@@ -51,6 +51,11 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_rules_lint
 
 try:
+    import cns_hooks
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_hooks
+
+try:
     import cns_finops
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_finops
@@ -743,6 +748,13 @@ def refresh_managed_rule_blocks(repo_root: Path | str) -> list[str]:
 
     refreshed: list[str] = []
     for cand in candidates:
+        # Never rewrite user-owned modular .cns/rules/*.md files during doctor --fix or --upgrade.
+        try:
+            rel_posix = cand.resolve().relative_to(root).as_posix()
+        except (OSError, ValueError):
+            continue
+        if rel_posix.startswith((".cns/rules/", ".eos/rules/")):
+            continue
         try:
             existing = _store_read_text(cand, repo_root=root)
         except OSError:
@@ -6029,6 +6041,49 @@ def run_doctor(
         except (OSError, json.JSONDecodeError):
             pass
 
+    # 2b. Modular .cns/rules/*.md & declarative cns_hooks.yaml health audit (reuses DOC-02 / DOC-17)
+    rules_and_hooks_summary: dict[str, Any] = {
+        "rules_count": 0,
+        "rules_rejected_count": 0,
+        "rules_read_only": False,
+        "hooks_source": "none",
+        "hooks_enabled": False,
+        "hooks_count": 0,
+    }
+    try:
+        rh_audit = cns_hooks.audit_rules_and_hooks(root)
+        rules_and_hooks_summary = {
+            "rules_count": int(rh_audit.get("rules_count") or 0),
+            "rules_rejected_count": int(rh_audit.get("rules_rejected_count") or 0),
+            "rules_read_only": bool(rh_audit.get("rules_read_only", False)),
+            "hooks_source": rh_audit.get("hooks_source"),
+            "hooks_enabled": bool(rh_audit.get("hooks_enabled", False)),
+            "hooks_count": int(rh_audit.get("hooks_count") or 0),
+        }
+        lint_rule_paths = {
+            str(f.get("file") or "")
+            for f in (lint_report.get("findings") or [])
+            if str(f.get("code") or "") == "RL-09"
+        }
+        for rh_f in rh_audit.get("findings") or []:
+            rh_cat = str(rh_f.get("category") or "")
+            rh_path = str(rh_f.get("path") or "")
+            rh_sev = str(rh_f.get("severity") or "info")
+            # Avoid double-reporting .cns/rules/ issues already emitted by cns_rules_lint as RL-09.
+            if rh_cat == "repo_local_rules" and rh_sev in ("error", "warning") and rh_path in lint_rule_paths:
+                continue
+            _add(
+                code=str(rh_f.get("code") or "DOC-17"),
+                category=rh_cat or "declarative_hooks",
+                severity=rh_sev,
+                path=rh_path or str(root),
+                summary=str(rh_f.get("summary") or ""),
+                recommendation=str(rh_f.get("recommendation") or ""),
+                auto_fixable=False,
+            )
+    except Exception as exc:  # noqa: BLE001 - optional audit never crashes doctor diagnostics
+        rules_and_hooks_summary["error"] = f"{type(exc).__name__}: {exc}"[:160]
+
     # 3. Un-manifested files, leftover v1.x shipped files, OS junk, and supply-chain verification (DOC-04)
     leftover_v1 = _find_leftover_v1_framework_files(cns_dir)
     if leftover_v1 and fix:
@@ -7085,6 +7140,7 @@ def run_doctor(
         "mcp_tilde_summary": mcp_tilde_summary,
         "cloud_config_summary": cloud_config_summary,
         "scale_advisor_summary": scale_advisor_summary,
+        "rules_and_hooks_summary": rules_and_hooks_summary,
         "runtime_python": runtime_python_info["runtime_python"],
         "runtime_python_info": runtime_python_info,
         "extension_diagnostics": extension_diagnostics,
