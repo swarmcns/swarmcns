@@ -25,7 +25,7 @@ import cns_replica_router  # noqa: E402
 
 def _init_git_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
@@ -322,3 +322,110 @@ def test_finops_replica_cache_telemetry_aggregation(tmp_path: Path) -> None:
     assert agg["by_replica"]["r0"]["avg_latency_ms"] == 150.0
     assert agg["by_replica"]["r1"]["failover_count"] == 1
     assert agg["by_replica"]["r1"]["affinity_stickiness_pct"] == 0.0
+
+
+def test_viewer_isolation_for_replica_pool_and_telemetry(tmp_path: Path) -> None:
+    import cns_storage
+
+    repo = _init_git_repo(tmp_path / "populated")
+    empty_repo = _init_git_repo(tmp_path / "empty")
+    _write_local_models(
+        repo,
+        {
+            "allow_private_lan_replicas": True,
+            "allowed_lan_cidrs": ["10.0.2.0/24"],
+            "replica_pool": {
+                "replicas": [
+                    {
+                        "replica_id": "lan-priv",
+                        "provider": "vllm",
+                        "model": "qwen",
+                        "base_url": "https://10.0.2.10:8000/v1",
+                    }
+                ]
+            },
+        },
+        mode=0o600,
+    )
+    cns_finops.record_replica_telemetry(
+        repo,
+        replica_id="lan-priv",
+        model="qwen",
+        provider="vllm",
+        prompt_tokens=500,
+        cached_tokens=400,
+        affinity_hit=True,
+        failover=False,
+        cost_usd=0.12,
+        now_epoch=2000.0,
+    )
+
+    pub_viewer = cns_storage.ViewerContext.public_only()
+    pub_pool = cns_replica_router.load_replica_pool_from_local_config(repo, viewer=pub_viewer)
+    empty_pool = cns_replica_router.load_replica_pool_from_local_config(empty_repo, viewer=pub_viewer)
+    assert len(pub_pool.replicas) == 0
+    assert pub_pool.status_snapshot() == empty_pool.status_snapshot()
+
+    pub_tel = cns_finops.summarize_replica_cache_telemetry(repo, now_epoch=2010.0, viewer=pub_viewer)
+    empty_tel = cns_finops.summarize_replica_cache_telemetry(empty_repo, now_epoch=2010.0, viewer=pub_viewer)
+    assert pub_tel["total_calls"] == 0
+    assert pub_tel["by_replica"] == {}
+    assert pub_tel == empty_tel
+
+    cli_tel = cns_finops.summarize_replica_cache_telemetry(repo, now_epoch=2010.0, viewer=cns_storage.ViewerContext.local_cli())
+    assert cli_tel["total_calls"] == 1
+    assert "lan-priv" in cli_tel["by_replica"]
+
+
+@pytest.mark.parametrize(
+    "obfuscated_host",
+    [
+        "0xa9fea9fe",
+        "2852039166",
+        "0251.0376.0251.0376",
+        "169.254.43518",
+        "0x646464c8",
+    ],
+)
+def test_offline_hex_octal_decimal_short_ipv4_metadata_blocked(tmp_path: Path, obfuscated_host: str) -> None:
+    import cns_llm_router
+
+    rep = cns_replica_router.ReplicaSpec(
+        replica_id="obf-meta",
+        provider="vllm",
+        base_url=f"https://{obfuscated_host}/v1",
+        pin_source="public_https",
+    )
+    egress_ok, lan_ok, _reason = cns_replica_router.validate_replica_endpoint_offline(rep)
+    assert egress_ok is False and lan_ok is False
+
+    # Also blocked inside allowed_lan_hosts.
+    repo = _init_git_repo(tmp_path / f"obf_{obfuscated_host.replace('.', '_')}")
+    _write_local_models(
+        repo,
+        {"allow_private_lan_replicas": True, "allowed_lan_hosts": [obfuscated_host]},
+        mode=0o600,
+    )
+    with pytest.raises(cns_replica_router.ReplicaSecurityError):
+        cns_replica_router.load_local_lan_pin_config(repo)
+
+    # Also blocked offline in cns_llm_router.sanitize_profile(..., resolve_dns=False).
+    with pytest.raises(cns_llm_router.LlmRouterSSRFError):
+        cns_llm_router.sanitize_profile(
+            "bad_obf",
+            {"provider": "vllm", "model": "qwen", "base_url": f"https://{obfuscated_host}/v1"},
+            resolve_dns=False,
+        )
+
+    # Obfuscated RFC1918 private LAN (10.0.0.1 = 0x0a000001 = 167772161) blocked when unpinned.
+    for priv_host in ("0x0a000001", "167772161"):
+        _eg, priv_lan_ok, _why = cns_replica_router.validate_replica_endpoint_offline(
+            cns_replica_router.ReplicaSpec(replica_id="obf-priv", base_url=f"https://{priv_host}/v1")
+        )
+        assert priv_lan_ok is False
+        with pytest.raises(cns_llm_router.LlmRouterSSRFError):
+            cns_llm_router.sanitize_profile(
+                "bad_priv",
+                {"provider": "vllm", "model": "qwen", "base_url": f"https://{priv_host}/v1"},
+                resolve_dns=False,
+            )

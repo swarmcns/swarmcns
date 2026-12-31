@@ -970,6 +970,52 @@ def _has_control_chars(value: str) -> bool:
     return False
 
 
+_LEGACY_IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
+
+
+def _parse_legacy_ipv4_literal(raw: str) -> ipaddress.IPv4Address | None:
+    """Pure-stdlib POSIX ``inet_aton`` parser for hex/octal/decimal/short-form IPv4 literals."""
+    if not raw or raw.startswith(".") or raw.endswith(".") or ".." in raw:
+        return None
+    parts = raw.split(".")
+    if not (1 <= len(parts) <= 4):
+        return None
+    vals: list[int] = []
+    for part in parts:
+        if not _LEGACY_IPV4_PART_RE.fullmatch(part):
+            return None
+        try:
+            if part.startswith(("0x", "0X")):
+                val = int(part, 16)
+            elif part.startswith("0") and len(part) > 1:
+                val = int(part, 8)
+            else:
+                val = int(part, 10)
+        except ValueError:
+            return None
+        vals.append(val)
+    if len(vals) == 1:
+        if vals[0] > 0xFFFFFFFF:
+            return None
+        ip_int = vals[0]
+    elif len(vals) == 2:
+        if vals[0] > 0xFF or vals[1] > 0xFFFFFF:
+            return None
+        ip_int = (vals[0] << 24) | vals[1]
+    elif len(vals) == 3:
+        if vals[0] > 0xFF or vals[1] > 0xFF or vals[2] > 0xFFFF:
+            return None
+        ip_int = (vals[0] << 24) | (vals[1] << 16) | vals[2]
+    else:
+        if any(v > 0xFF for v in vals):
+            return None
+        ip_int = (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
+    try:
+        return ipaddress.IPv4Address(ip_int)
+    except ValueError:
+        return None
+
+
 def _parse_ip_with_optional_scope(raw: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, str] | None:
     clean = str(raw or "").strip()
     if clean.startswith("[") and clean.endswith("]"):
@@ -982,6 +1028,10 @@ def _parse_ip_with_optional_scope(raw: str) -> tuple[ipaddress.IPv4Address | ipa
     try:
         return ipaddress.ip_address(clean), scope
     except ValueError:
+        if not scope:
+            legacy_v4 = _parse_legacy_ipv4_literal(clean)
+            if legacy_v4 is not None:
+                return legacy_v4, ""
         return None
 
 
@@ -1536,7 +1586,7 @@ def _send_http_json(
         headers=headers,
         method="POST",
     )
-    timeout_s = max(5, min(180, int(timeout_seconds)))
+    timeout_s = max(1, min(180, int(timeout_seconds)))
 
     try:
         if mocked_urlopen and not mocked_opener:
@@ -2146,9 +2196,10 @@ def apply_effort_to_payload(
     omit_max_tok = bool(capabilities.get("omit_max_tokens_by_default", False)) and not explicit_max_tokens
 
     # If an explicit thinking_budget would crowd out visible response headroom and the caller
-    # did not force a tighter hard max_tokens cap, expand eff_max_tok up to model_max_out.
+    # did not force a tighter hard max_tokens cap or disable thinking, expand eff_max_tok up to model_max_out.
     if (
         not explicit_max_tokens
+        and enable_thinking is not False
         and explicit_budget is not None
         and isinstance(explicit_budget, int)
         and not isinstance(explicit_budget, bool)
@@ -2168,7 +2219,14 @@ def apply_effort_to_payload(
             gen_cfg["temperature"] = temperature
         if response_format_json:
             gen_cfg["responseMimeType"] = "application/json"
-        if wire_fmt == "gemini_thinking_level" or bool(capabilities.get("supports_thinking_level")):
+        if enable_thinking is False:
+            if (
+                bool(capabilities.get("supports_thinking_budget"))
+                and wire_fmt != "gemini_thinking_level"
+                and not bool(capabilities.get("supports_thinking_level"))
+            ):
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        elif wire_fmt == "gemini_thinking_level" or bool(capabilities.get("supports_thinking_level")):
             if mapped_effort:
                 gen_cfg["thinkingConfig"] = {"thinkingLevel": mapped_effort.upper()}
         elif bool(capabilities.get("supports_thinking_budget")) and (norm_effort or explicit_budget is not None):
@@ -2189,25 +2247,26 @@ def apply_effort_to_payload(
         payload["max_tokens"] = eff_max_tok
         if supports_temp and temperature is not None:
             payload["temperature"] = temperature
-        if wire_fmt == "anthropic_adaptive" and mapped_effort:
-            payload["thinking"] = {"type": "adaptive"}
-            payload["output_config"] = {"effort": mapped_effort}
-            payload.pop("temperature", None)
-        elif (bool(capabilities.get("supports_thinking_budget")) or bool(capabilities.get("supports_effort"))) and (
-            norm_effort or explicit_budget is not None
-        ):
-            budget = _compute_thinking_budget(
-                eff_max_tok,
-                norm_effort or DEFAULT_EFFORT_FALLBACK,
-                explicit_budget=explicit_budget,
-                ratios=ratios,
-                min_budget=1024,
-                min_response_tokens=min_resp_arg,
-            )
-            if budget is not None and budget < eff_max_tok:
-                payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
-                # Anthropic Messages API rejects non-default temperature when thinking is enabled.
+        if enable_thinking is not False:
+            if wire_fmt == "anthropic_adaptive" and mapped_effort:
+                payload["thinking"] = {"type": "adaptive"}
+                payload["output_config"] = {"effort": mapped_effort}
                 payload.pop("temperature", None)
+            elif (bool(capabilities.get("supports_thinking_budget")) or bool(capabilities.get("supports_effort"))) and (
+                norm_effort or explicit_budget is not None
+            ):
+                budget = _compute_thinking_budget(
+                    eff_max_tok,
+                    norm_effort or DEFAULT_EFFORT_FALLBACK,
+                    explicit_budget=explicit_budget,
+                    ratios=ratios,
+                    min_budget=1024,
+                    min_response_tokens=min_resp_arg,
+                )
+                if budget is not None and budget < eff_max_tok:
+                    payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                    # Anthropic Messages API rejects non-default temperature when thinking is enabled.
+                    payload.pop("temperature", None)
         return payload
 
     # OpenAI-compatible (OpenAI, OpenRouter, Ollama, LM Studio, vLLM, SGLang, llama.cpp, DeepSeek, xAI, Groq, Mistral, custom)
@@ -2373,7 +2432,74 @@ def _validate_api_key_env(raw_val: Any) -> str:
     return env_name
 
 
-def sanitize_profile(name: str, raw: Mapping[str, Any], *, resolve_dns: bool = False) -> dict[str, Any]:
+def _load_local_lan_pin_for_repo(primary_root: Path) -> Any:
+    """Load operator-pinned private-LAN config strictly from repo-local ``0o600`` ``.cns-local/models.json``."""
+    if __package__:
+        from . import cns_replica_router as _cns_replica_router
+    else:  # pragma: no cover - direct framework/ import path
+        import cns_replica_router as _cns_replica_router  # type: ignore[no-redef]
+    return _cns_replica_router.load_local_lan_pin_config(primary_root)
+
+
+def _validate_local_lan_pin_fields(doc: Mapping[str, Any]) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
+    """Validate optional private-LAN opt-in keys for repo-local ``0o600`` ``.cns-local/models.json``."""
+    if __package__:
+        from . import cns_replica_router as _cns_replica_router
+    else:  # pragma: no cover - direct framework/ import path
+        import cns_replica_router as _cns_replica_router  # type: ignore[no-redef]
+
+    pool_sec = doc.get("replica_pool") if isinstance(doc.get("replica_pool"), Mapping) else {}
+    allow_lan = bool(doc.get("allow_private_lan_replicas", pool_sec.get("allow_private_lan_replicas", False)))
+    raw_cidrs = doc.get("allowed_lan_cidrs") if "allowed_lan_cidrs" in doc else pool_sec.get("allowed_lan_cidrs")
+    raw_hosts = doc.get("allowed_lan_hosts") if "allowed_lan_hosts" in doc else pool_sec.get("allowed_lan_hosts")
+
+    safe_cidrs: list[str] = []
+    if isinstance(raw_cidrs, (list, tuple)):
+        for item in raw_cidrs:
+            text = str(item or "").strip()
+            if not text:
+                continue
+            try:
+                net = ipaddress.ip_network(text, strict=False)
+            except ValueError as exc:
+                raise LlmRouterConfigError(f"Invalid allowed_lan_cidrs entry {text!r}", code="invalid_lan_cidr") from exc
+            if _cns_replica_router._network_overlaps_metadata(net):
+                raise LlmRouterSSRFError(
+                    f"allowed_lan_cidrs entry {text!r} overlaps blocked cloud metadata/link-local space",
+                    code="metadata_cidr_blocked",
+                )
+            safe_cidrs.append(str(net))
+
+    safe_hosts: list[str] = []
+    if isinstance(raw_hosts, (list, tuple)):
+        for item in raw_hosts:
+            host = str(item or "").strip().lower().rstrip(".")
+            if not host:
+                continue
+            if host in _cns_replica_router.CLOUD_METADATA_HOSTNAMES or host.endswith(".internal"):
+                raise LlmRouterSSRFError(
+                    f"allowed_lan_hosts entry {host!r} is a blocked metadata/internal hostname",
+                    code="metadata_host_blocked",
+                )
+            parsed_lit = _parse_ip_with_optional_scope(host)
+            if parsed_lit is not None and _is_cloud_metadata_ip_hard(parsed_lit[0]):
+                raise LlmRouterSSRFError(
+                    f"allowed_lan_hosts entry {host!r} is a blocked cloud metadata IP",
+                    code="metadata_ip_blocked",
+                )
+            safe_hosts.append(host)
+
+    return allow_lan, tuple(dict.fromkeys(safe_cidrs)), tuple(dict.fromkeys(safe_hosts))
+
+
+def sanitize_profile(
+    name: str,
+    raw: Mapping[str, Any],
+    *,
+    resolve_dns: bool = False,
+    allow_private_lan_cidrs: Sequence[str] = (),
+    allow_insecure_lan_http: bool = False,
+) -> dict[str, Any]:
     """Validate and normalize one named model profile without ever storing raw API keys."""
     clean_name = str(name or "").strip()
     if not SAFE_PROFILE_NAME_RE.fullmatch(clean_name):
@@ -2402,11 +2528,18 @@ def sanitize_profile(name: str, raw: Mapping[str, Any], *, resolve_dns: bool = F
     else:
         base_url = str(spec["default_base_url"])
 
+    eff_lan_cidrs = tuple(allow_private_lan_cidrs or ())
+    eff_insecure_lan_http = bool(eff_lan_cidrs) and bool(
+        allow_insecure_lan_http or raw.get("allow_insecure_lan_http", False)
+    )
+
     if base_url:
         base_url = validate_outbound_llm_url(
             base_url,
             provider=provider,
             allow_loopback_http=False,
+            allow_private_lan_cidrs=eff_lan_cidrs,
+            allow_insecure_lan_http=eff_insecure_lan_http,
             resolve_dns=resolve_dns,
         )
     elif provider != "local":
@@ -2482,6 +2615,8 @@ def sanitize_profile(name: str, raw: Mapping[str, Any], *, resolve_dns: bool = F
                 code="invalid_replica_id",
             )
         out["replica_id"] = clean_rid
+    if eff_insecure_lan_http:
+        out["allow_insecure_lan_http"] = True
     cap_traits = _normalize_capability_traits(raw)
     for ck, cv in cap_traits.items():
         out[ck] = cv
@@ -2729,12 +2864,20 @@ def load_effective_models_config(
                 surfaces["dashboard_chat"] = {"profile": "legacy_default", "fallbacks": []}
             source = "legacy_repo"
 
-    # Layer 4: primary-repo .eos-local/models.json
+    # Layer 4: primary-repo .eos-local/models.json (0o600 local LAN pin honored strictly here)
+    lan_pin = _load_local_lan_pin_for_repo(primary_root)
+    repo_lan_cidrs: tuple[str, ...] = (
+        lan_pin.allowed_lan_cidrs if (lan_pin.allow_private_lan_replicas and lan_pin.mode_ok) else ()
+    )
     if repo_models_raw:
         if isinstance(repo_models_raw.get("profiles"), Mapping):
             for pname, pcfg in repo_models_raw["profiles"].items():
                 if isinstance(pcfg, Mapping):
-                    profiles[str(pname)] = sanitize_profile(str(pname), pcfg)
+                    profiles[str(pname)] = sanitize_profile(
+                        str(pname),
+                        pcfg,
+                        allow_private_lan_cidrs=repo_lan_cidrs,
+                    )
         if isinstance(repo_models_raw.get("surfaces"), Mapping):
             for sname, scfg in repo_models_raw["surfaces"].items():
                 if sname in TASK_SURFACES and isinstance(scfg, Mapping):
@@ -2835,6 +2978,12 @@ def load_effective_models_config(
         "selected_surface": eff_surface,
         "selected_profile": selected_profile_name,
         "selected_profile_config": profiles[selected_profile_name],
+        "local_lan_pin": {
+            "allow_private_lan_replicas": bool(lan_pin.allow_private_lan_replicas and lan_pin.mode_ok),
+            "allowed_lan_cidrs": list(repo_lan_cidrs),
+            "allowed_lan_hosts": list(lan_pin.allowed_lan_hosts) if (lan_pin.allow_private_lan_replicas and lan_pin.mode_ok) else [],
+            "mode_ok": bool(lan_pin.mode_ok),
+        },
         "card_override": {
             "requested": card_override_requested,
             "profile": card_override_profile,
@@ -2929,12 +3078,22 @@ def apply_preset_config(preset_name: str, existing: Mapping[str, Any] | None = N
     )
 
 
+_LOCAL_ONLY_REPLICA_TOP_KEYS: tuple[str, ...] = (
+    "replica_pool",
+    "allow_private_lan_replicas",
+    "allowed_lan_cidrs",
+    "allowed_lan_hosts",
+)
+
+
 def build_updated_models_doc(
     current: Mapping[str, Any] | None,
     payload: Mapping[str, Any],
     *,
     merge: bool = True,
     existing_before_replace: Mapping[str, Any] | None = None,
+    allow_local_replica_fields: bool = False,
+    allow_private_lan_cidrs: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Build and validate a normalized ``models`` document preserving ``effort`` & capability traits.
 
@@ -2942,9 +3101,18 @@ def build_updated_models_doc(
     :func:`save_global_models_config` so profile ``effort``, ``max_tokens``,
     ``timeout_seconds``, ``_CAPABILITY_TRAIT_KEYS``, ``default_effort``, and
     top-level ``capabilities`` round-trip identically across scopes.
+    Repo-local private-LAN pin keys & ``replica_pool`` are persisted ONLY when
+    ``allow_local_replica_fields=True`` (never in global or tracked files).
     """
     if not isinstance(payload, Mapping):
         raise LlmRouterConfigError("models config payload must be an object", code="invalid_payload")
+
+    if not allow_local_replica_fields:
+        if __package__:
+            from . import cns_replica_router as _cns_replica_router
+        else:  # pragma: no cover - direct framework/ import path
+            import cns_replica_router as _cns_replica_router  # type: ignore[no-redef]
+        _cns_replica_router.reject_untrusted_lan_pin_fields(payload, source="global_settings_json")
 
     prior = dict(existing_before_replace or current or {})
     prior_profiles = prior.get("profiles") if isinstance(prior.get("profiles"), Mapping) else {}
@@ -2971,6 +3139,26 @@ def build_updated_models_doc(
         doc["default_effort"] = normalize_effort(base_src.get("default_effort"), allow_empty=True)
     elif "default_effort" not in payload and prior.get("default_effort") not in (None, ""):
         doc["default_effort"] = normalize_effort(prior.get("default_effort"), allow_empty=True)
+
+    # Preserve or update repo-local-only replica_pool & private-LAN pin keys (strictly .cns-local/models.json).
+    eff_lan_cidrs = tuple(allow_private_lan_cidrs or ())
+    if allow_local_replica_fields:
+        for lkey in _LOCAL_ONLY_REPLICA_TOP_KEYS:
+            if lkey in payload:
+                val = payload[lkey]
+                if val is not None:
+                    doc[lkey] = copy.deepcopy(val)
+            elif lkey in base_src and base_src[lkey] is not None:
+                doc[lkey] = copy.deepcopy(base_src[lkey])
+            elif lkey in prior and prior[lkey] is not None:
+                doc[lkey] = copy.deepcopy(prior[lkey])
+        allow_lan_eff, safe_cidrs, safe_hosts = _validate_local_lan_pin_fields(doc)
+        if "allowed_lan_cidrs" in doc:
+            doc["allowed_lan_cidrs"] = list(safe_cidrs)
+        if "allowed_lan_hosts" in doc:
+            doc["allowed_lan_hosts"] = list(safe_hosts)
+        if allow_lan_eff and safe_cidrs and not eff_lan_cidrs:
+            eff_lan_cidrs = safe_cidrs
 
     if payload.get("preset"):
         doc = apply_preset_config(str(payload["preset"]), doc)
@@ -3000,8 +3188,8 @@ def build_updated_models_doc(
                 continue
             if not isinstance(pcfg, Mapping):
                 raise LlmRouterConfigError(f"Profile {pname!r} must be an object", code="invalid_profile")
-            # Preserve existing effort/max_tokens/capability traits when partial UI projections omit them,
-            # unless the caller explicitly sets effort="" or null to clear them or changes model/provider.
+            # Preserve existing effort/max_tokens/replica_id/capability traits when partial UI projections omit them,
+            # unless the caller explicitly clears them or changes model/provider.
             merged_pcfg = dict(pcfg)
             prev_prof = prior_profiles.get(str(pname)) if isinstance(prior_profiles, Mapping) else None
             if isinstance(prev_prof, Mapping):
@@ -3012,10 +3200,17 @@ def build_updated_models_doc(
                     == str(prev_prof.get("model") or "").strip()
                 )
                 if same_target:
-                    for preserve_key in ("effort", "max_tokens", "timeout_seconds", *_CAPABILITY_TRAIT_KEYS):
+                    preserve_keys: tuple[str, ...] = ("effort", "max_tokens", "timeout_seconds", "replica_id", *_CAPABILITY_TRAIT_KEYS)
+                    if allow_local_replica_fields:
+                        preserve_keys = (*preserve_keys, "allow_insecure_lan_http")
+                    for preserve_key in preserve_keys:
                         if preserve_key not in merged_pcfg and preserve_key in prev_prof:
                             merged_pcfg[preserve_key] = prev_prof[preserve_key]
-            sanitized = sanitize_profile(str(pname), merged_pcfg)
+            sanitized = sanitize_profile(
+                str(pname),
+                merged_pcfg,
+                allow_private_lan_cidrs=(eff_lan_cidrs if allow_local_replica_fields else ()),
+            )
             stored: dict[str, Any] = {
                 "provider": sanitized["provider"],
                 "model": sanitized["model"],
@@ -3031,6 +3226,10 @@ def build_updated_models_doc(
                 stored["max_tokens"] = sanitized["max_tokens"]
             if "effort" in sanitized:
                 stored["effort"] = sanitized["effort"]
+            if "replica_id" in sanitized:
+                stored["replica_id"] = sanitized["replica_id"]
+            if allow_local_replica_fields and sanitized.get("allow_insecure_lan_http"):
+                stored["allow_insecure_lan_http"] = True
             for ck in _CAPABILITY_TRAIT_KEYS:
                 if ck in sanitized:
                     val = sanitized[ck]
@@ -3129,11 +3328,18 @@ def save_models_config(
     with models_lock(primary_root):
         existing_on_disk = _read_json_mapping_safe(target) if target.exists() else {}
         current = existing_on_disk if (merge and existing_on_disk) else _default_models_doc()
+        eff_save_lan_cidrs: tuple[str, ...] = ()
+        if existing_on_disk and target.exists():
+            lan_pin = _load_local_lan_pin_for_repo(primary_root)
+            if lan_pin.allow_private_lan_replicas and lan_pin.mode_ok:
+                eff_save_lan_cidrs = lan_pin.allowed_lan_cidrs
         doc = build_updated_models_doc(
             current,
             payload,
             merge=merge,
             existing_before_replace=existing_on_disk,
+            allow_local_replica_fields=True,
+            allow_private_lan_cidrs=eff_save_lan_cidrs,
         )
         _write_json_0600(target, doc)
 
@@ -3805,7 +4011,16 @@ def _dispatch_provider_http(
             "truncated": False,
         }
 
-    eff_timeout = max(5, min(180, int(profile.get("timeout_seconds") or timeout_seconds)))
+    prof_timeout_raw = profile.get("timeout_seconds")
+    prof_timeout = int(prof_timeout_raw) if prof_timeout_raw not in (None, "") else DEFAULT_TIMEOUT_SECONDS
+    caller_timeout = int(timeout_seconds) if timeout_seconds not in (None, "") else DEFAULT_TIMEOUT_SECONDS
+    if caller_timeout < DEFAULT_TIMEOUT_SECONDS:
+        raw_eff_timeout = min(prof_timeout, caller_timeout)
+    elif caller_timeout == DEFAULT_TIMEOUT_SECONDS:
+        raw_eff_timeout = prof_timeout
+    else:
+        raw_eff_timeout = min(prof_timeout, caller_timeout) if prof_timeout != DEFAULT_TIMEOUT_SECONDS else caller_timeout
+    eff_timeout = max(1, min(180, raw_eff_timeout))
     eff_effort = normalize_effort(effort if effort is not None else profile.get("effort"), allow_empty=True)
     model_caps = resolve_model_capabilities(
         model,
@@ -3829,14 +4044,14 @@ def _dispatch_provider_http(
     else:
         eff_max_tok = max(64, max_tokens)
 
-    # Guarantee visible-response headroom on thinking-capable models when caller provides min_response_tokens
-    # and profile did not hard-pin a smaller max_tokens ceiling.
+    # Guarantee visible-response headroom on thinking-capable models ONLY when caller did not
+    # explicitly bound max_tokens and did not disable thinking.
     is_thinking_capable = bool(
         model_caps.get("supports_effort")
         or model_caps.get("supports_thinking_budget")
         or model_caps.get("supports_thinking_level")
     )
-    if eff_min_resp > 0 and not prof_max_tok and is_thinking_capable:
+    if eff_min_resp > 0 and not explicit_max_tokens and enable_thinking is not False and is_thinking_capable:
         needed_total = max(eff_min_resp * 4, eff_min_resp + 2048, 4096)
         hard_ceiling = model_max_out if model_max_out > 0 else DEFAULT_MAX_TOKENS_PER_CALL
         if eff_max_tok < needed_total:
@@ -3859,6 +4074,7 @@ def _dispatch_provider_http(
             temperature=temperature,
             response_format_json=response_format_json,
             explicit_max_tokens=explicit_max_tokens,
+            enable_thinking=enable_thinking,
         )
         headers = {
             "Content-Type": "application/json",
@@ -3869,7 +4085,15 @@ def _dispatch_provider_http(
         }
         url = f"{base_url}/messages"
         data, http_status, err_code, err_msg = _send_http_json(
-            url, payload, headers, provider="anthropic", timeout_seconds=eff_timeout, resolve_dns=resolve_dns
+            url,
+            payload,
+            headers,
+            provider="anthropic",
+            timeout_seconds=eff_timeout,
+            resolve_dns=resolve_dns,
+            allow_private_lan_cidrs=allow_private_lan_cidrs,
+            allow_insecure_lan_http=allow_insecure_lan_http,
+            disable_env_proxy=disable_env_proxy,
         )
         if data is None:
             circ = err_code == "transport_error" or http_status == 429 or (http_status is not None and 500 <= http_status < 600)
@@ -3943,6 +4167,7 @@ def _dispatch_provider_http(
             temperature=temperature,
             response_format_json=response_format_json,
             explicit_max_tokens=explicit_max_tokens,
+            enable_thinking=enable_thinking,
         )
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -3958,7 +4183,15 @@ def _dispatch_provider_http(
             "x-goog-api-key": api_key,
         }
         data, http_status, err_code, err_msg = _send_http_json(
-            url, payload, headers, provider="gemini", timeout_seconds=eff_timeout, resolve_dns=resolve_dns
+            url,
+            payload,
+            headers,
+            provider="gemini",
+            timeout_seconds=eff_timeout,
+            resolve_dns=resolve_dns,
+            allow_private_lan_cidrs=allow_private_lan_cidrs,
+            allow_insecure_lan_http=allow_insecure_lan_http,
+            disable_env_proxy=disable_env_proxy,
         )
         if data is None:
             circ = err_code == "transport_error" or http_status == 429 or (http_status is not None and 500 <= http_status < 600)
@@ -4102,9 +4335,22 @@ def _dispatch_provider_http(
                 temperature=temperature,
                 response_format_json=response_format_json,
                 explicit_max_tokens=explicit_max_tokens,
+                json_schema=json_schema,
+                structured_outputs=structured_outputs,
+                guided_regex=guided_regex,
+                grammar=grammar,
+                enable_thinking=enable_thinking,
             )
             data, http_status, err_code, err_msg = _send_http_json(
-                url, retry_payload, headers, provider=provider, timeout_seconds=eff_timeout, resolve_dns=resolve_dns
+                url,
+                retry_payload,
+                headers,
+                provider=provider,
+                timeout_seconds=eff_timeout,
+                resolve_dns=resolve_dns,
+                allow_private_lan_cidrs=allow_private_lan_cidrs,
+                allow_insecure_lan_http=allow_insecure_lan_http,
+                disable_env_proxy=disable_env_proxy,
             )
             if data is not None and discovered_patch is not None:
                 with _DISCOVERED_WIRE_TRAITS_LOCK:
@@ -4319,6 +4565,10 @@ def route_llm_call(
     actor: str = "",
     stage: str = "",
     replica_id: str = "",
+    replica_spec: Any | None = None,
+    affinity_hit: bool = True,
+    failover: bool = False,
+    local_lan_pin: Any | None = None,
     burst_id: str = "",
     max_usd_per_burst: float | None = None,
     fail_closed_on_ledger_error: bool = True,
@@ -4373,13 +4623,74 @@ def route_llm_call(
             profile=card_ov["profile"] or "local_default",
         )
 
+    # Resolve repo-local 0o600 private-LAN pin (never from global/tracked config).
+    eff_lan_pin = local_lan_pin if (
+        local_lan_pin is not None
+        and bool(getattr(local_lan_pin, "allow_private_lan_replicas", False))
+        and bool(getattr(local_lan_pin, "mode_ok", False))
+    ) else _load_local_lan_pin_for_repo(primary_root)
+    eff_lan_cidrs: tuple[str, ...] = (
+        tuple(getattr(eff_lan_pin, "allowed_lan_cidrs", ()) or ())
+        if (
+            bool(getattr(eff_lan_pin, "allow_private_lan_replicas", False))
+            and bool(getattr(eff_lan_pin, "mode_ok", False))
+        )
+        else ()
+    )
+
     surface_cfg = cfg["surfaces"].get(eff_surface) or {"profile": "local_default", "fallbacks": []}
     primary_name = str(profile_override or cfg["selected_profile"] or "local_default").strip()
     if primary_name not in profiles:
         primary_name = "local_default"
 
     human_fallbacks = [fb for fb in (surface_cfg.get("fallbacks") or []) if fb in profiles and fb != primary_name]
-    if profile_override and profile_override != surface_cfg.get("profile"):
+    eff_replica_id = str(replica_id or "").strip()
+
+    if replica_spec is not None:
+        if isinstance(replica_spec, Mapping):
+            rep_id = str(replica_spec.get("replica_id") or eff_replica_id or "replica").strip()
+            rep_provider = str(replica_spec.get("provider") or "vllm").strip().lower()
+            rep_model = str(replica_spec.get("model") or "").strip()
+            rep_base_url = str(replica_spec.get("base_url") or "").strip()
+            rep_api_key_env = str(replica_spec.get("api_key_env") or "").strip()
+            rep_insecure_lan = bool(replica_spec.get("allow_insecure_lan_http", False))
+            rep_cost_tier = str(replica_spec.get("cost_tier") or "zero").strip().lower()
+            rep_enabled = bool(replica_spec.get("enabled", True))
+        else:
+            rep_id = str(getattr(replica_spec, "replica_id", "") or eff_replica_id or "replica").strip()
+            rep_provider = str(getattr(replica_spec, "provider", "vllm") or "vllm").strip().lower()
+            rep_model = str(getattr(replica_spec, "model", "") or "").strip()
+            rep_base_url = str(getattr(replica_spec, "base_url", "") or "").strip()
+            rep_api_key_env = str(getattr(replica_spec, "api_key_env", "") or "").strip()
+            rep_insecure_lan = bool(getattr(replica_spec, "allow_insecure_lan_http", False))
+            rep_cost_tier = str(getattr(replica_spec, "cost_tier", "zero") or "zero").strip().lower()
+            rep_enabled = bool(getattr(replica_spec, "enabled", True))
+        if not eff_replica_id:
+            eff_replica_id = rep_id
+        # Preserve strict per-replica api_key_env isolation (explicit "" never falls back to default env var).
+        safe_hop_name = re.sub(r"[^A-Za-z0-9._-]", "_", f"replica_{rep_id}")[:64]
+        raw_rep_prof: dict[str, Any] = {
+            "provider": rep_provider,
+            "model": rep_model or str(profiles[primary_name].get("model") or ""),
+            "base_url": rep_base_url,
+            "api_key_env": rep_api_key_env,
+            "cost_tier": rep_cost_tier,
+            "allow_insecure_lan_http": rep_insecure_lan,
+            "enabled": rep_enabled,
+        }
+        if eff_replica_id and SAFE_PROFILE_NAME_RE.fullmatch(eff_replica_id):
+            raw_rep_prof["replica_id"] = eff_replica_id
+        profiles = dict(profiles)
+        profiles[safe_hop_name] = sanitize_profile(
+            safe_hop_name,
+            raw_rep_prof,
+            resolve_dns=False,
+            allow_private_lan_cidrs=eff_lan_cidrs,
+            allow_insecure_lan_http=(bool(eff_lan_cidrs) and rep_insecure_lan),
+        )
+        primary_name = safe_hop_name
+        hop_names = [safe_hop_name]
+    elif profile_override and profile_override != surface_cfg.get("profile"):
         # Explicit caller override uses primary only unless surface fallbacks apply
         hop_names = [primary_name, *human_fallbacks][:MAX_FALLBACK_HOPS]
     else:
@@ -4404,14 +4715,13 @@ def route_llm_call(
         card_meta=card_meta,
         estimated_prompt_tokens=est_prompt_tokens,
         requested_max_tokens=max_tokens,
-        fail_closed_on_ledger_error=False,
+        fail_closed_on_ledger_error=fail_closed_on_ledger_error,
         is_paid=(primary_prof.get("provider") != "local" and primary_tier != "zero"),
         now_ts=eff_now,
     )
     within_budget_caps = bool(budget_eval["within_caps"])
     allow_escalation = bool(cfg.get("allow_fallback_cost_escalation", False))
     writer_fam = resolve_model_family(writer_model_family or writer_model)
-    eff_replica_id = str(replica_id or "").strip()
 
     hops_attempted: list[dict[str, Any]] = []
     last_error = ""
@@ -4610,6 +4920,8 @@ def route_llm_call(
                 repo_root=primary_root,
                 timeout_seconds=timeout_seconds,
                 resolve_dns=resolve_dns,
+                allow_private_lan_cidrs=eff_lan_cidrs,
+                allow_insecure_lan_http=(bool(eff_lan_cidrs) and bool(prof.get("allow_insecure_lan_http", False))),
             )
             elapsed_s = max(0.0, time.monotonic() - t0)
             latency_ms = int(round(elapsed_s * 1000))
@@ -4637,6 +4949,8 @@ def route_llm_call(
                     session_id=session_id,
                     wall_seconds=elapsed_s,
                     replica_id=hop_replica_id,
+                    affinity_hit=affinity_hit,
+                    failover=failover,
                     now_ts=eff_now,
                 )
                 _reconcile_budget_reservation(
@@ -4696,6 +5010,8 @@ def route_llm_call(
                     session_id=session_id,
                     wall_seconds=elapsed_s,
                     replica_id=hop_replica_id,
+                    affinity_hit=affinity_hit,
+                    failover=failover,
                     now_ts=eff_now,
                 )
                 _reconcile_budget_reservation(
@@ -4798,8 +5114,17 @@ def test_model_connection(
     """Run a 1-click connection/SSRF/auth check for a profile without echoing raw secrets."""
     primary_root = _resolve_primary_repo_root(repo_root)
     cfg = load_effective_models_config(primary_root, surface=surface)
+    lan_pin = _load_local_lan_pin_for_repo(primary_root)
+    eff_lan_cidrs: tuple[str, ...] = (
+        lan_pin.allowed_lan_cidrs if (lan_pin.allow_private_lan_replicas and lan_pin.mode_ok) else ()
+    )
     if profile_config is not None:
-        prof = sanitize_profile(profile_name or "preview", profile_config, resolve_dns=False)
+        prof = sanitize_profile(
+            profile_name or "preview",
+            profile_config,
+            resolve_dns=False,
+            allow_private_lan_cidrs=eff_lan_cidrs,
+        )
     else:
         target_name = str(profile_name or cfg["selected_profile"] or "local_default").strip()
         if target_name not in cfg["profiles"]:
@@ -4845,6 +5170,8 @@ def test_model_connection(
         repo_root=primary_root,
         timeout_seconds=timeout_seconds,
         resolve_dns=resolve_dns,
+        allow_private_lan_cidrs=eff_lan_cidrs,
+        allow_insecure_lan_http=(bool(eff_lan_cidrs) and bool(prof.get("allow_insecure_lan_http", False))),
     )
     latency_ms = int(round(max(0.0, time.monotonic() - t0) * 1000))
     return {
@@ -4892,6 +5219,7 @@ def summarize_models_status(
             "timeout_seconds": pcfg["timeout_seconds"],
             "max_tokens": pcfg.get("max_tokens"),
             "effort": pcfg.get("effort", ""),
+            "replica_id": pcfg.get("replica_id", ""),
             "model_family": pcfg["model_family"],
             "enabled": pcfg["enabled"],
             "circuit_closed": closed,

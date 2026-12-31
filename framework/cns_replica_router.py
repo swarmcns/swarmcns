@@ -296,6 +296,52 @@ def _unwrap_ip(
     return ip_obj
 
 
+_LEGACY_IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
+
+
+def _parse_legacy_ipv4_literal(raw: str) -> ipaddress.IPv4Address | None:
+    """Pure-stdlib POSIX ``inet_aton`` parser for hex/octal/decimal/short-form IPv4 literals."""
+    if not raw or raw.startswith(".") or raw.endswith(".") or ".." in raw:
+        return None
+    parts = raw.split(".")
+    if not (1 <= len(parts) <= 4):
+        return None
+    vals: list[int] = []
+    for part in parts:
+        if not _LEGACY_IPV4_PART_RE.fullmatch(part):
+            return None
+        try:
+            if part.startswith(("0x", "0X")):
+                val = int(part, 16)
+            elif part.startswith("0") and len(part) > 1:
+                val = int(part, 8)
+            else:
+                val = int(part, 10)
+        except ValueError:
+            return None
+        vals.append(val)
+    if len(vals) == 1:
+        if vals[0] > 0xFFFFFFFF:
+            return None
+        ip_int = vals[0]
+    elif len(vals) == 2:
+        if vals[0] > 0xFF or vals[1] > 0xFFFFFF:
+            return None
+        ip_int = (vals[0] << 24) | vals[1]
+    elif len(vals) == 3:
+        if vals[0] > 0xFF or vals[1] > 0xFF or vals[2] > 0xFFFF:
+            return None
+        ip_int = (vals[0] << 24) | (vals[1] << 16) | vals[2]
+    else:
+        if any(v > 0xFF for v in vals):
+            return None
+        ip_int = (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
+    try:
+        return ipaddress.IPv4Address(ip_int)
+    except ValueError:
+        return None
+
+
 def _parse_ip(raw_host: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, str] | None:
     clean = str(raw_host or "").strip()
     if clean.startswith("[") and clean.endswith("]"):
@@ -308,6 +354,10 @@ def _parse_ip(raw_host: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Addr
     try:
         return ipaddress.ip_address(clean), scope
     except ValueError:
+        if not scope:
+            legacy_v4 = _parse_legacy_ipv4_literal(clean)
+            if legacy_v4 is not None:
+                return legacy_v4, ""
         return None
 
 
@@ -393,8 +443,15 @@ def _check_local_file_mode_0600(path: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _read_local_json_via_store(repo_root: Path) -> tuple[dict[str, Any], str, bool, str]:
+def _read_local_json_via_store(
+    repo_root: Path,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> tuple[dict[str, Any], str, bool, str]:
     """Read local ``.cns-local/models.json`` via ``cns_storage`` / ``GitPlainStore`` (zero raw IO)."""
+    eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
+    if not eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE):
+        return {}, "", False, "missing"
     root = Path(repo_root).expanduser().resolve()
     store = cns_storage_git.GitPlainStore(root)
     for rel_key in LOCAL_MODELS_REL_KEYS:
@@ -414,11 +471,13 @@ def _read_local_json_via_store(repo_root: Path) -> tuple[dict[str, Any], str, bo
             logical_key=rel_key,
         )
         try:
-            res = store.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+            res = store.read(ref, viewer=eff_viewer)
         except cns_storage.ArtifactNotFoundError:
             continue
         except Exception as exc:  # noqa: BLE001
             return {}, str(candidate), False, f"read_error:{type(exc).__name__}"
+        if isinstance(res, cns_storage.Locked):
+            return {}, "", False, "missing"
         if not isinstance(res, cns_storage.Readable):
             return {}, str(candidate), False, "unreadable_artifact"
         raw_text = res.content.decode("utf-8", errors="replace") if isinstance(res.content, (bytes, bytearray)) else str(res.content)
@@ -432,9 +491,13 @@ def _read_local_json_via_store(repo_root: Path) -> tuple[dict[str, Any], str, bo
     return {}, "", False, "missing"
 
 
-def load_local_lan_pin_config(repo_root: Path | str) -> LocalLanPinConfig:
+def load_local_lan_pin_config(
+    repo_root: Path | str,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> LocalLanPinConfig:
     """Load private-LAN opt-in policy strictly from gitignored ``0o600`` ``.cns-local/models.json``."""
-    data, src_path, mode_ok, reason = _read_local_json_via_store(Path(repo_root))
+    data, src_path, mode_ok, reason = _read_local_json_via_store(Path(repo_root), viewer=viewer)
     if not mode_ok or not data:
         return LocalLanPinConfig(
             allow_private_lan_replicas=False,
@@ -923,11 +986,15 @@ class ReplicaPoolRouter:
         }
 
 
-def load_replica_pool_from_local_config(repo_root: Path | str) -> ReplicaPoolRouter:
+def load_replica_pool_from_local_config(
+    repo_root: Path | str,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+) -> ReplicaPoolRouter:
     """Build a ``ReplicaPoolRouter`` from local ``0o600`` ``.cns-local/models.json`` via ``GitPlainStore``."""
     root = Path(repo_root).expanduser().resolve()
-    data, _src, mode_ok, _reason = _read_local_json_via_store(root)
-    lan_pin = load_local_lan_pin_config(root)
+    data, _src, mode_ok, _reason = _read_local_json_via_store(root, viewer=viewer)
+    lan_pin = load_local_lan_pin_config(root, viewer=viewer)
     if not mode_ok or not data:
         return ReplicaPoolRouter([], local_lan_pin=lan_pin)
 
@@ -947,9 +1014,12 @@ def load_replica_pool_from_local_config(repo_root: Path | str) -> ReplicaPoolRou
             continue
         base_url = str(item.get("base_url") or "").strip()
         parsed_host = (urllib.parse.urlsplit(base_url).hostname or "").strip().lower().rstrip(".") if base_url else ""
-        if parsed_host in LOOPBACK_HOSTNAMES or parsed_host in ("127.0.0.1", "::1"):
+        parsed_lit = _parse_ip(parsed_host) if parsed_host else None
+        if parsed_host in LOOPBACK_HOSTNAMES or (parsed_lit is not None and is_strictly_loopback_ip(parsed_lit[0])):
             pin_src = "loopback"
-        elif lan_pin.allow_private_lan_replicas and lan_pin.mode_ok:
+        elif parsed_lit is not None and is_private_lan_ip(parsed_lit[0]):
+            pin_src = "local_lan_pin" if (lan_pin.allow_private_lan_replicas and lan_pin.mode_ok) else "untrusted"
+        elif lan_pin.allow_private_lan_replicas and lan_pin.mode_ok and lan_pin.allows_ip_or_host(parsed_host, None):
             pin_src = "local_lan_pin"
         elif base_url.lower().startswith("https://"):
             pin_src = "public_https"

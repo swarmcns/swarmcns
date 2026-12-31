@@ -29,7 +29,7 @@ import cns_storage  # noqa: E402
 
 def _init_git_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
@@ -510,5 +510,345 @@ def test_status_persistence_and_public_viewer_isolation(tmp_path: Path) -> None:
     assert "sk-1234567890abcdefghijklmnop" not in json.dumps(owner_status)
 
     pub_status = cns_micro_swarm.describe_micro_swarm_status(repo, viewer=cns_storage.ViewerContext.public_only())
-    assert pub_status["locked"] is True
+    assert pub_status["locked"] is False
+    assert pub_status["configured"] is False
+    assert pub_status["total_runs"] == 0
     assert pub_status["recent_runs"] == []
+
+    # Zero existence oracle: public_only sees the exact same payload whether runs.jsonl exists or not.
+    empty_repo = _init_git_repo(tmp_path / "empty_sub")
+    empty_pub = cns_micro_swarm.describe_micro_swarm_status(empty_repo, viewer=cns_storage.ViewerContext.public_only())
+    assert pub_status == empty_pub
+
+
+def test_describe_micro_swarm_status_filters_tenant_scope_and_recomputes_totals(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path)
+    cns_micro_swarm.run_micro_swarm(
+        repo,
+        primitive="triage",
+        items=[{"agent_id": "a1", "prompt": "public task", "scope_id": "public"}],
+        scope_id="public",
+        opt_in=True,
+        llm_callable=lambda **_: {
+            "ok": True,
+            "text": json.dumps(_valid_output_for_primitive("triage")),
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cache_read_tokens": 10,
+            "cost_usd": 0.05,
+        },
+    )
+    cns_micro_swarm.run_micro_swarm(
+        repo,
+        primitive="triage",
+        items=[{"agent_id": "a2", "prompt": "tenant task", "scope_id": "tenant:secret"}],
+        scope_id="tenant:secret",
+        opt_in=True,
+        llm_callable=lambda **_: {
+            "ok": True,
+            "text": json.dumps(_valid_output_for_primitive("triage")),
+            "input_tokens": 900,
+            "output_tokens": 200,
+            "cache_read_tokens": 50,
+            "cost_usd": 0.50,
+        },
+    )
+
+    no_tenant_viewer = cns_storage.ViewerContext(
+        viewer_id="local_no_tenant",
+        visible=frozenset({"public", "local_private"}),
+    )
+    st_filtered = cns_micro_swarm.describe_micro_swarm_status(repo, viewer=no_tenant_viewer)
+    assert st_filtered["configured"] is True
+    assert st_filtered["total_runs"] == 1
+    assert len(st_filtered["recent_runs"]) == 1
+    assert st_filtered["recent_runs"][0]["scope_id"] == "public"
+    assert st_filtered["totals"]["total_input_tokens"] == 100
+    assert st_filtered["totals"]["total_output_tokens"] == 20
+    assert st_filtered["totals"]["total_cost_usd"] == pytest.approx(0.05)
+
+    with_tenant_viewer = cns_storage.ViewerContext(
+        viewer_id="local_with_tenant",
+        visible=frozenset({"public", "local_private", "tenant:secret"}),
+    )
+    st_all = cns_micro_swarm.describe_micro_swarm_status(repo, viewer=with_tenant_viewer)
+    assert st_all["total_runs"] == 2
+    assert st_all["totals"]["total_input_tokens"] == 1000
+    assert st_all["totals"]["total_cost_usd"] == pytest.approx(0.55)
+
+
+def test_replica_pool_autoload_live_dispatch_and_failover_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urllib.request
+    import cns_finops
+
+    repo = _init_git_repo(tmp_path)
+    monkeypatch.setenv("REPLICA_R1_KEY", "secret-r1-val")
+    monkeypatch.setenv("REPLICA_R2_KEY", "secret-r2-val")
+    local_dir = repo / ".cns-local"
+    local_dir.mkdir(exist_ok=True)
+    models_path = local_dir / "models.json"
+    models_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "replica_pool": {
+                    "replicas": [
+                        {
+                            "replica_id": "r1",
+                            "provider": "vllm",
+                            "model": "qwen-7b",
+                            "base_url": "http://127.0.0.1:19991/v1",
+                            "api_key_env": "REPLICA_R1_KEY",
+                            "max_slots": 4,
+                        },
+                        {
+                            "replica_id": "r2",
+                            "provider": "vllm",
+                            "model": "qwen-7b",
+                            "base_url": "http://127.0.0.1:19992/v1",
+                            "api_key_env": "REPLICA_R2_KEY",
+                            "max_slots": 4,
+                        },
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(models_path, 0o600)
+
+    captured_calls: list[tuple[str, dict[str, str]]] = []
+
+    class _Resp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+            self.status = 200
+            self.headers = {"Content-Type": "application/json"}
+
+        def read(self, n: int = -1) -> bytes:
+            return self._body if n < 0 else self._body[:n]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: int = 30) -> _Resp:
+        captured_calls.append((req.full_url, {k.lower(): v for k, v in req.header_items()}))
+        return _Resp(
+            json.dumps(
+                {
+                    "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(_valid_output_for_primitive("triage"))}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 12, "total_tokens": 62, "prompt_tokens_details": {"cached_tokens": 30}},
+                }
+            ).encode("utf-8")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    # (a) Auto-load pool when replica_router is None and dispatch live HTTP to selected replica.
+    res = cns_micro_swarm.run_micro_swarm(
+        repo,
+        primitive="triage",
+        items=[{"agent_id": "agent-stick", "prompt": "classify me", "model_id": "qwen-7b"}],
+        opt_in=True,
+    )
+    assert res["ok"] is True
+    assert res["succeeded"] == 1
+    assert len(captured_calls) == 1
+    hit_url, hit_hdrs = captured_calls[0]
+    assert hit_url in ("http://127.0.0.1:19991/v1/chat/completions", "http://127.0.0.1:19992/v1/chat/completions")
+    expected_key = "secret-r1-val" if "19991" in hit_url else "secret-r2-val"
+    assert hit_hdrs.get("authorization") == f"Bearer {expected_key}"
+    primary_id = res["results"][0].replica_id
+    assert primary_id in ("r1", "r2")
+    assert res["results"][0].affinity_hit is True
+    assert res["results"][0].failover is False
+
+    # (b) Failover call records affinity_hit=False and failover=True in replica telemetry!
+    repo2 = _init_git_repo(tmp_path / "failover_sub")
+    pool = cns_replica_router.ReplicaPoolRouter(
+        [
+            cns_replica_router.ReplicaSpec(replica_id="r1", provider="vllm", model="qwen-7b", base_url="http://127.0.0.1:19991/v1", api_key_env=""),
+            cns_replica_router.ReplicaSpec(replica_id="r2", provider="vllm", model="qwen-7b", base_url="http://127.0.0.1:19992/v1", api_key_env=""),
+        ],
+        circuit_breaker_threshold=1,
+    )
+    probe = pool.route(scope_id="public", repo_id=repo2.name, affinity_key="agent-fo", model_id="qwen-7b", acquire_slot=False)
+    pool.record_failure(probe.replica_id)
+    captured_calls.clear()
+    res_fo = cns_micro_swarm.run_micro_swarm(
+        repo2,
+        primitive="triage",
+        items=[{"agent_id": "agent-fo", "prompt": "failover test", "model_id": "qwen-7b"}],
+        opt_in=True,
+        replica_router=pool,
+    )
+    assert res_fo["ok"] is True
+    assert res_fo["results"][0].replica_id != probe.replica_id
+    assert res_fo["results"][0].affinity_hit is False
+    assert res_fo["results"][0].failover is True
+    telem = cns_finops.summarize_replica_cache_telemetry(repo2)
+    assert telem["total_calls"] == 1
+    assert telem["failover_count"] == 1
+    assert telem["affinity_hits"] == 0
+    assert telem["affinity_stickiness_pct"] == 0.0
+
+
+def test_action_policy_item_scope_join_and_ask_human_request_id_roundtrip(tmp_path: Path) -> None:
+    import cns_action_policy
+
+    # (a) Item-level scope_id smuggling (top-level public, item local_private) must be caught by forbid rule.
+    repo = _init_git_repo(tmp_path / "smuggle")
+    _write_action_policy(
+        repo,
+        """
+schema_version: 1
+default_effect: deny
+rules:
+  - id: forbid-local-private
+    effect: forbid
+    effect_classes: [spend]
+    tools: [cns_micro_swarm_run]
+    scopes: [local_private]
+  - id: permit-public
+    effect: permit
+    effect_classes: [spend]
+    tools: [cns_micro_swarm_run]
+    scopes: [public]
+""",
+    )
+    res_smuggle = cns_micro_swarm.run_micro_swarm(
+        repo,
+        primitive="triage",
+        scope_id="public",
+        items=[{"agent_id": "a1", "prompt": "secret", "scope_id": "local_private"}],
+        opt_in=True,
+        llm_callable=lambda **_: pytest.fail("must not bypass ActionPolicy via item scope_id"),
+    )
+    assert res_smuggle["ok"] is False
+    assert res_smuggle["gate_decision"] == "deny_action_policy"
+    assert res_smuggle["scope_id"] == "local_private"
+
+    # (b) ask_human creates request_id so approval_token round-trip works end-to-end.
+    repo_ask = _init_git_repo(tmp_path / "ask_flow")
+    _write_action_policy(
+        repo_ask,
+        """
+schema_version: 1
+default_effect: deny
+rules:
+  - id: ask-spend
+    effect: ask
+    effect_classes: [spend]
+    tools: [cns_micro_swarm_run]
+    scopes: [public]
+""",
+    )
+    res_denied = cns_micro_swarm.run_micro_swarm(
+        repo_ask,
+        primitive="triage",
+        scope_id="public",
+        items=[{"agent_id": "a1", "prompt": "hello"}],
+        opt_in=True,
+        llm_callable=lambda **_: pytest.fail("must require human approval first"),
+    )
+    assert res_denied["ok"] is False
+    assert res_denied["gate_decision"] == "deny_action_policy"
+    req_id = res_denied.get("request_id", "")
+    assert req_id.startswith("apr_")
+
+    approved = cns_action_policy.approve_action(repo_ask, req_id, approver="owner")
+    token = approved["approval_token"]
+    res_ok = cns_micro_swarm.run_micro_swarm(
+        repo_ask,
+        primitive="triage",
+        scope_id="public",
+        items=[{"agent_id": "a1", "prompt": "hello"}],
+        opt_in=True,
+        approval_token=token,
+        llm_callable=lambda **_: {"ok": True, "text": json.dumps(_valid_output_for_primitive("triage"))},
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["succeeded"] == 1
+
+
+def test_wall_timeout_nonblocking_shutdown(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path)
+    release = threading.Event()
+
+    def _slow_llm(**kwargs):
+        release.wait(timeout=2.0)
+        return {"ok": True, "text": json.dumps(_valid_output_for_primitive("triage"))}
+
+    t0 = time.monotonic()
+    res = cns_micro_swarm.run_micro_swarm(
+        repo,
+        primitive="triage",
+        items=[{"agent_id": "slow-1", "prompt": "stall"}],
+        opt_in=True,
+        caps={"wall_timeout_seconds": 0.15, "max_concurrency": 1},
+        llm_callable=_slow_llm,
+    )
+    elapsed = time.monotonic() - t0
+    release.set()
+    assert res["ok"] is False
+    assert res["results"][0].status == "wall_timeout_exceeded"
+    assert elapsed < 0.8, f"Expected non-blocking shutdown near 0.15s, took {elapsed:.3f}s"
+
+
+def test_validate_safe_regex_ast_blocks_nested_groups_braces_and_ungrouped_alternation() -> None:
+    for unsafe_pat in (
+        r"^((a+))+b$",
+        r"^(a{1,50}){1,50}b$",
+        r"^((a|aa))+b$",
+        r"^(a?){2,50}b$",
+        r"^foo|bar$",
+        r"^(?:a+){2,10}$",
+    ):
+        with pytest.raises(cns_micro_swarm.MicroSwarmSchemaError):
+            cns_micro_swarm.validate_safe_regex_pattern(unsafe_pat)
+
+    for safe_pat in (
+        r"^(yes|no)$",
+        r"^[A-Za-z0-9._-]{1,64}$",
+        r"^(?:foo|bar)?$",
+    ):
+        assert cns_micro_swarm.validate_safe_regex_pattern(safe_pat) is not None
+
+
+def test_scrub_prompt_counts_replica_secrets_and_finops_pricing_estimate(caplog: pytest.LogCaptureFixture) -> None:
+    dirty = "VLLM_API_KEY=super_secret_vllm_9999 and https://admin:pw123@gpu.example/v1?api_key=tok123456"
+    cleaned, count = cns_micro_swarm.scrub_prompt_sensitive_data(dirty)
+    assert "super_secret_vllm_9999" not in cleaned
+    assert "pw123" not in cleaned
+    assert "tok123456" not in cleaned
+    assert count == 3
+    # Idempotent: re-scrubbing yields 0 additional redactions.
+    cleaned2, count2 = cns_micro_swarm.scrub_prompt_sensitive_data(cleaned)
+    assert cleaned2 == cleaned
+    assert count2 == 0
+
+    # Known model uses cns_finops pricing instead of flat $0.50/$1.50 fallback.
+    est_opus = cns_micro_swarm.estimate_micro_swarm_cost(
+        "triage",
+        [{"agent_id": "a1", "prompt": "x" * 400}],
+        is_paid=True,
+        model="claude-opus-4-5",
+    )
+    assert est_opus["pricing_source"] == "finops_pricing"
+    assert est_opus["estimated_cost_usd"] > 0.03
+
+    # Unknown model falls back and logs a WARNING naming DEFAULT_PAID_*_FALLBACK.
+    with caplog.at_level("WARNING", logger="cns_micro_swarm"):
+        est_unk = cns_micro_swarm.estimate_micro_swarm_cost(
+            "triage",
+            [{"agent_id": "a1", "prompt": "x" * 400}],
+            is_paid=True,
+            model="completely-unknown-custom-model-xyz",
+        )
+    assert est_unk["pricing_source"] == "default_fallback"
+    assert any("DEFAULT_PAID_INPUT_USD_PER_1K_FALLBACK" in rec.message for rec in caplog.records)

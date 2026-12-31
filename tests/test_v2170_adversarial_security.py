@@ -604,3 +604,30 @@ def test_cloud_metadata_ips_remain_blocked_even_with_lan_pin(meta_url: str, meta
         egress_compliant=egress_ok,
         lan_pin_authorized=lan_ok,
     ) == "deny_egress_noncompliant"
+
+
+def test_url_basic_auth_userinfo_redacted_across_secret_patterns() -> None:
+    """URL Basic-Auth credentials (user:pass@) must be scrubbed alongside query strings."""
+    import cns_secret_patterns
+
+    raw = "https://admin:supersecret@gpu.internal:8000/v1?api_key=sk-12345"
+    redacted = cns_secret_patterns.redact_url_query_string(raw)
+    assert redacted == "https://[REDACTED]@gpu.internal:8000/v1?[REDACTED]"
+    assert "admin" not in redacted
+    assert "supersecret" not in redacted
+    assert "sk-12345" not in redacted
+
+    no_query = "https://svc_user:top_secret_pw@gpu.example:8000/v1"
+    assert cns_secret_patterns.redact_url_query_string(no_query) == "https://[REDACTED]@gpu.example:8000/v1"
+
+    # Path segments containing '@' (e.g., emails in URL paths) are not misidentified as userinfo.
+    path_at = "https://gpu.example/v1/users/alice@example.com"
+    assert cns_secret_patterns.redact_url_query_string(path_at) == path_at
+
+    # ReplicaSpec.sanitized_dict strips userinfo and query strings.
+    spec = cns_replica_router.ReplicaSpec(
+        replica_id="r-auth",
+        base_url="https://user:pass123@gpu.example:8000/v1?token=tok999",
+    )
+    san = spec.sanitized_dict()
+    assert san["base_url"] == "https://[REDACTED]@gpu.example:8000/v1?[REDACTED]"

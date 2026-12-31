@@ -136,31 +136,36 @@ HARD_NEVER_COMMIT_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Payment card PAN", _PAN_RE),
 )
 
+_URL_USERINFO_RE: re.Pattern[str] = re.compile(
+    r"(https?://)(?!\[REDACTED\]@)([^\s\"'<>/?#]+)@",
+    re.IGNORECASE,
+)
+
 _URL_WITH_QUERY_RE: re.Pattern[str] = re.compile(
-    r"(https?://[^\s\"'<>?#]+)\?([^\s\"'<>#]+)",
+    r"(https?://[^\s\"'<>?#]+)\?(?!\[REDACTED\](?:[\s\"'<>#]|$))([^\s\"'<>#]+)",
     re.IGNORECASE,
 )
 
 _SENSITIVE_QUERY_PARAM_RE: re.Pattern[str] = re.compile(
-    r"(?i)([?&](?:api[_-]?key|x-api-key|x-goog-api-key|key|token|access[_-]?token|auth|secret|signature|sig)=)([^&#\s\"'<>]+)"
+    r"(?i)([?&](?:api[_-]?key|x-api-key|x-goog-api-key|key|token|access[_-]?token|auth|secret|signature|sig)=)(?!\[REDACTED\])([^&#\s\"'<>]+)"
 )
 
 REPLICA_ENV_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "vLLM API key assignment",
-        re.compile(r"\b(VLLM_API_KEY\s*[:=]\s*['\"]?)([^\s'\",;]{4,})", re.IGNORECASE),
+        re.compile(r"\b(VLLM_API_KEY\s*[:=]\s*['\"]?)(?!\[REDACTED\])([^\s'\",;]{4,})", re.IGNORECASE),
     ),
     (
         "SGLang API key assignment",
-        re.compile(r"\b(SGLANG_API_KEY\s*[:=]\s*['\"]?)([^\s'\",;]{4,})", re.IGNORECASE),
+        re.compile(r"\b(SGLANG_API_KEY\s*[:=]\s*['\"]?)(?!\[REDACTED\])([^\s'\",;]{4,})", re.IGNORECASE),
     ),
     (
         "llama.cpp API key assignment",
-        re.compile(r"\b(LLAMACPP_API_KEY\s*[:=]\s*['\"]?)([^\s'\",;]{4,})", re.IGNORECASE),
+        re.compile(r"\b(LLAMACPP_API_KEY\s*[:=]\s*['\"]?)(?!\[REDACTED\])([^\s'\",;]{4,})", re.IGNORECASE),
     ),
     (
         "Custom replica API key assignment",
-        re.compile(r"\b([A-Z][A-Z0-9_]*_API_KEY\s*[:=]\s*['\"]?)([^\s'\",;]{8,})"),
+        re.compile(r"\b([A-Z][A-Z0-9_]*_API_KEY\s*[:=]\s*['\"]?)(?!\[REDACTED\])([^\s'\",;]{8,})"),
     ),
 )
 
@@ -401,21 +406,40 @@ def redact_secret_tokens(text: str | None, *, replacement: str = "[REDACTED]") -
     return (cleaned, total)
 
 
-def redact_url_query_string(text: str) -> str:
-    """Strip query strings from ``http(s)://`` URLs in ``text`` while preserving scheme, host, and path."""
+def redact_url_query_string_with_count(text: str) -> tuple[str, int]:
+    """Strip Basic-Auth userinfo and query strings from ``http(s)://`` URLs, returning ``(text, count)``."""
     if not text:
-        return ""
-    return _URL_WITH_QUERY_RE.sub(r"\1?[REDACTED]", str(text))
+        return "", 0
+    cleaned, u_hits = _URL_USERINFO_RE.subn(r"\1[REDACTED]@", str(text))
+    cleaned, q_hits = _URL_WITH_QUERY_RE.subn(r"\1?[REDACTED]", cleaned)
+    return cleaned, int(u_hits) + int(q_hits)
+
+
+def redact_url_query_string(text: str) -> str:
+    """Strip Basic-Auth userinfo and query strings from ``http(s)://`` URLs while preserving scheme, host, and path."""
+    cleaned, _count = redact_url_query_string_with_count(text)
+    return cleaned
+
+
+def redact_replica_secrets_with_count(text: str) -> tuple[str, int]:
+    """Scrub replica API key env assignments, URL Basic-Auth userinfo, and sensitive URL query params."""
+    if not text:
+        return "", 0
+    cleaned = str(text)
+    total = 0
+    for _label, pat in REPLICA_ENV_SECRET_PATTERNS:
+        cleaned, hits = pat.subn(r"\1[REDACTED]", cleaned)
+        total += int(hits)
+    cleaned, u_hits = _URL_USERINFO_RE.subn(r"\1[REDACTED]@", cleaned)
+    total += int(u_hits)
+    cleaned, q_hits = _SENSITIVE_QUERY_PARAM_RE.subn(r"\1[REDACTED]", cleaned)
+    total += int(q_hits)
+    return cleaned, total
 
 
 def redact_replica_secrets(text: str) -> str:
-    """Scrub self-hosted replica API key env assignments (VLLM/SGLANG/LLAMACPP) and sensitive URL query params."""
-    if not text:
-        return ""
-    cleaned = str(text)
-    for _label, pat in REPLICA_ENV_SECRET_PATTERNS:
-        cleaned = pat.sub(r"\1[REDACTED]", cleaned)
-    cleaned = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1[REDACTED]", cleaned)
+    """Scrub self-hosted replica API key env assignments (VLLM/SGLANG/LLAMACPP), URL userinfo, and sensitive query params."""
+    cleaned, _count = redact_replica_secrets_with_count(text)
     return cleaned
 
 
@@ -465,9 +489,11 @@ __all__ = [
     "has_raw_credential",
     "is_synthetic_fixture_path",
     "redact_replica_secrets",
+    "redact_replica_secrets_with_count",
     "redact_secret_tokens",
     "redact_secrets",
     "redact_url_query_string",
+    "redact_url_query_string_with_count",
     "scan_pii",
     "scan_secrets",
 ]

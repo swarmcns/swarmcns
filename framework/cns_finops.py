@@ -5006,11 +5006,20 @@ def _replica_telemetry_store(repo_root: Path) -> tuple[Any, Any, Any]:
     return _cns_storage, store, ref
 
 
-def _load_replica_telemetry_doc(repo_root: Path) -> tuple[dict[str, Any], str | None]:
+def _load_replica_telemetry_doc(
+    repo_root: Path,
+    *,
+    viewer: Any | None = None,
+) -> tuple[dict[str, Any], str | None]:
     cns_storage_mod, store, ref = _replica_telemetry_store(repo_root)
+    eff_viewer = viewer if viewer is not None else cns_storage_mod.ViewerContext.local_cli()
+    if not eff_viewer.can_see(cns_storage_mod.SCOPE_LOCAL_PRIVATE):
+        return {"schema_version": 1, "events": []}, None
     try:
-        res = store.read(ref, viewer=cns_storage_mod.ViewerContext.local_cli())
+        res = store.read(ref, viewer=eff_viewer)
     except cns_storage_mod.ArtifactNotFoundError:
+        return {"schema_version": 1, "events": []}, None
+    if isinstance(res, cns_storage_mod.Locked):
         return {"schema_version": 1, "events": []}, None
     if isinstance(res, cns_storage_mod.Readable):
         raw_text = res.content.decode("utf-8", errors="replace") if isinstance(res.content, (bytes, bytearray)) else str(res.content)
@@ -5105,12 +5114,13 @@ def summarize_replica_cache_telemetry(
     *,
     window_seconds: float | None = None,
     now_epoch: float | None = None,
+    viewer: Any | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-replica prefix-cache hit %, stickiness %, prompt tokens saved, and failovers."""
     root = Path(repo_root).expanduser().resolve()
     eff_now = float(now_epoch) if now_epoch is not None else time.time()
     cutoff = (eff_now - float(window_seconds)) if (window_seconds is not None and float(window_seconds) > 0) else None
-    doc, _version = _load_replica_telemetry_doc(root)
+    doc, _version = _load_replica_telemetry_doc(root, viewer=viewer)
     raw_events = doc.get("events") if isinstance(doc.get("events"), list) else []
 
     total_calls = 0

@@ -420,3 +420,308 @@ def test_replica_id_passthrough_and_finops_telemetry(
     assert summary["prefix_cache_hit_pct"] == 80.0
     assert summary["estimated_prompt_tokens_saved"] == 80
     assert "gpu-r0" in summary["by_replica"]
+
+
+def test_explicit_max_tokens_not_inflated_and_enable_thinking_false_honored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: int = 30) -> _FakeResp:
+        body = json.loads(req.data.decode("utf-8"))
+        captured_payloads.append(body)
+        if "anthropic" in req.full_url:
+            return _FakeResp(
+                json.dumps(
+                    {
+                        "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {"input_tokens": 5, "output_tokens": 2},
+                    }
+                ).encode("utf-8")
+            )
+        if "generativelanguage" in req.full_url:
+            return _FakeResp(
+                json.dumps(
+                    {
+                        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}],
+                        "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2, "totalTokenCount": 7},
+                    }
+                ).encode("utf-8")
+            )
+        return _FakeResp(
+            json.dumps(
+                {
+                    "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                }
+            ).encode("utf-8")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gem-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-ant-key")
+
+    # vLLM with explicit max_tokens=128 + min_response_tokens=1024 + enable_thinking=False must NOT inflate to 4096.
+    out_vllm = cns_llm_router._dispatch_provider_http(
+        {"provider": "vllm", "model": "qwen-7b", "base_url": "http://127.0.0.1:8000/v1", "api_key_env": ""},
+        system_prompt="sys",
+        turns=[{"role": "user", "content": "hi"}],
+        max_tokens=128,
+        min_response_tokens=1024,
+        enable_thinking=False,
+        resolve_dns=False,
+    )
+    assert out_vllm["ok"] is True
+    assert captured_payloads[-1]["max_tokens"] == 128
+
+    # Gemini with enable_thinking=False sets thinkingBudget=0 and respects maxOutputTokens=128.
+    out_gem = cns_llm_router._dispatch_provider_http(
+        {"provider": "gemini", "model": "gemini-2.5-flash", "base_url": "https://generativelanguage.googleapis.com/v1beta", "api_key_env": "GEMINI_API_KEY"},
+        system_prompt="sys",
+        turns=[{"role": "user", "content": "hi"}],
+        max_tokens=128,
+        min_response_tokens=1024,
+        effort="high",
+        enable_thinking=False,
+        resolve_dns=False,
+    )
+    assert out_gem["ok"] is True
+    gen_cfg = captured_payloads[-1]["generationConfig"]
+    assert gen_cfg["maxOutputTokens"] == 128
+    assert gen_cfg["thinkingConfig"] == {"thinkingBudget": 0}
+
+    # Anthropic with enable_thinking=False skips thinking & output_config and respects max_tokens=128.
+    out_ant = cns_llm_router._dispatch_provider_http(
+        {"provider": "anthropic", "model": "claude-sonnet-4-5", "base_url": "https://api.anthropic.com/v1", "api_key_env": "ANTHROPIC_API_KEY"},
+        system_prompt="sys",
+        turns=[{"role": "user", "content": "hi"}],
+        max_tokens=128,
+        min_response_tokens=1024,
+        effort="high",
+        enable_thinking=False,
+        resolve_dns=False,
+    )
+    assert out_ant["ok"] is True
+    ant_payload = captured_payloads[-1]
+    assert ant_payload["max_tokens"] == 128
+    assert "thinking" not in ant_payload
+    assert "output_config" not in ant_payload
+
+
+def test_private_lan_pin_roundtrip_and_1hop_retry_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cns_replica_router
+
+    repo = _init_git_repo(tmp_path)
+    local_dir = repo / ".cns-local"
+    local_dir.mkdir(exist_ok=True)
+    models_path = local_dir / "models.json"
+    initial_doc = {
+        "version": 1,
+        "allow_private_lan_replicas": True,
+        "allowed_lan_cidrs": ["192.168.1.0/24"],
+        "allowed_lan_hosts": ["gpu-box.lan"],
+        "replica_pool": {
+            "replicas": [
+                {"replica_id": "lan-r1", "provider": "vllm", "model": "qwen-7b", "base_url": "https://192.168.1.50:8000/v1"}
+            ]
+        },
+        "profiles": {
+            "lan1": {
+                "provider": "vllm",
+                "model": "qwen-7b",
+                "base_url": "https://192.168.1.50:8000/v1",
+                "api_key_env": "",
+                "replica_id": "lan-r1",
+            }
+        },
+        "surfaces": {"micro_swarm": {"profile": "lan1", "fallbacks": []}},
+    }
+    models_path.write_text(json.dumps(initial_doc), encoding="utf-8")
+    os.chmod(models_path, 0o600)
+
+    # 1. load_effective_models_config succeeds with 0o600 private-LAN pin.
+    eff = cns_llm_router.load_effective_models_config(repo, surface="micro_swarm")
+    assert eff["profiles"]["lan1"]["base_url"] == "https://192.168.1.50:8000/v1"
+    assert eff["profiles"]["lan1"]["replica_id"] == "lan-r1"
+
+    # 2. save_models_config preserves replica_pool, LAN pin keys, and per-profile replica_id across merge & replace!
+    cns_llm_router.save_models_config(repo, {"caps": {"max_tokens_per_call": 2048}}, merge=True)
+    on_disk = json.loads(models_path.read_text(encoding="utf-8"))
+    assert on_disk["allow_private_lan_replicas"] is True
+    assert on_disk["allowed_lan_cidrs"] == ["192.168.1.0/24"]
+    assert on_disk["allowed_lan_hosts"] == ["gpu-box.lan"]
+    assert on_disk["replica_pool"]["replicas"][0]["replica_id"] == "lan-r1"
+    assert on_disk["profiles"]["lan1"]["replica_id"] == "lan-r1"
+
+    cns_llm_router.save_models_config(
+        repo,
+        {
+            "profiles": {
+                "lan1": {
+                    "provider": "vllm",
+                    "model": "qwen-7b",
+                    "base_url": "https://192.168.1.50:8000/v1",
+                    "api_key_env": "",
+                }
+            },
+            "surfaces": {"micro_swarm": {"profile": "lan1", "fallbacks": []}},
+        },
+        merge=False,
+    )
+    on_disk2 = json.loads(models_path.read_text(encoding="utf-8"))
+    assert on_disk2["allow_private_lan_replicas"] is True
+    assert on_disk2["allowed_lan_cidrs"] == ["192.168.1.0/24"]
+    assert on_disk2["replica_pool"]["replicas"][0]["replica_id"] == "lan-r1"
+    assert on_disk2["profiles"]["lan1"]["replica_id"] == "lan-r1"
+
+    # 3. save_global_models_config rejects private-LAN pin keys unconditionally.
+    monkeypatch.setenv("CNS_GLOBAL_SETTINGS_PATH", str(tmp_path / "global_settings.json"))
+    with pytest.raises(cns_replica_router.ReplicaSecurityError):
+        cns_llm_router.save_global_models_config({"allow_private_lan_replicas": True})
+
+    # 4. route_llm_call and test_model_connection succeed against pinned LAN URL.
+    seen_urls: list[str] = []
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: int = 30) -> _FakeResp:
+        seen_urls.append(req.full_url)
+        return _FakeResp(
+            json.dumps(
+                {
+                    "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                }
+            ).encode("utf-8")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    r_call = cns_llm_router.route_llm_call(repo, surface="micro_swarm", prompt="hi", resolve_dns=False)
+    assert r_call.ok is True
+    assert seen_urls[-1] == "https://192.168.1.50:8000/v1/chat/completions"
+
+    t_res = cns_llm_router.test_model_connection(repo, profile_name="lan1", resolve_dns=False)
+    assert t_res["ok"] is True
+
+    # 5. 1-hop 400 retry preserves json_schema, structured_outputs, grammar, enable_thinking, and LAN CIDRs.
+    retry_payloads: list[dict[str, Any]] = []
+    call_n = {"n": 0}
+
+    def _fake_retry_urlopen(req: urllib.request.Request, timeout: int = 30) -> _FakeResp:
+        call_n["n"] += 1
+        retry_payloads.append(json.loads(req.data.decode("utf-8")))
+        if call_n["n"] == 1:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                {},
+                fp=None,
+            )
+        return _FakeResp(
+            json.dumps(
+                {
+                    "choices": [{"finish_reason": "stop", "message": {"content": '{"x":1}'}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                }
+            ).encode("utf-8")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_retry_urlopen)
+    monkeypatch.setattr(cns_llm_router, "_extract_http_error_detail", lambda _exc: "HTTP 400: unsupported parameter max_tokens; use max_completion_tokens")
+    schema = {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"], "additionalProperties": False}
+    out_retry = cns_llm_router._dispatch_provider_http(
+        {"provider": "openai_compat", "model": "lan-reasoner", "base_url": "https://192.168.1.50:8000/v1", "api_key_env": ""},
+        system_prompt="sys",
+        turns=[{"role": "user", "content": "hi"}],
+        max_tokens=128,
+        json_schema=schema,
+        structured_outputs={"json": schema},
+        grammar='root ::= "x"',
+        enable_thinking=False,
+        resolve_dns=False,
+        allow_private_lan_cidrs=("192.168.1.0/24",),
+    )
+    assert out_retry["ok"] is True
+    assert len(retry_payloads) == 2
+    assert retry_payloads[1]["response_format"]["type"] == "json_schema"
+    assert retry_payloads[1]["structured_outputs"] == {"json": schema}
+    assert retry_payloads[1]["grammar"] == 'root ::= "x"'
+
+
+def test_caller_timeout_seconds_and_dry_run_fail_closed_ledger_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cns_device
+
+    repo = _init_git_repo(tmp_path)
+    captured_timeouts: list[int] = []
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: int = 30) -> _FakeResp:
+        captured_timeouts.append(int(timeout))
+        return _FakeResp(
+            json.dumps(
+                {
+                    "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                }
+            ).encode("utf-8")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    cns_llm_router.save_models_config(
+        repo,
+        {
+            "profiles": {
+                "vllm_fast": {
+                    "provider": "vllm",
+                    "model": "qwen-7b",
+                    "base_url": "http://127.0.0.1:8000/v1",
+                    "api_key_env": "",
+                }
+            },
+            "surfaces": {"micro_swarm": {"profile": "vllm_fast", "fallbacks": []}},
+        },
+    )
+    # Caller tighter timeout=3 beats profile default timeout_seconds=60!
+    r = cns_llm_router.route_llm_call(repo, surface="micro_swarm", prompt="hi", timeout_seconds=3, resolve_dns=False)
+    assert r.ok is True
+    assert captured_timeouts[-1] == 3
+
+    # test_model_connection timeout_seconds=12 beats profile default timeout_seconds=60!
+    tc = cns_llm_router.test_model_connection(repo, profile_name="vllm_fast", timeout_seconds=12, resolve_dns=False)
+    assert tc["ok"] is True
+    assert captured_timeouts[-1] == 12
+
+    # route_llm_call(..., dry_run=True, fail_closed_on_ledger_error=True) fails closed on ledger error!
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-fake-key-1234567890")
+    cns_llm_router.save_models_config(
+        repo,
+        {
+            "profiles": {
+                "paid_p": {
+                    "provider": "openai",
+                    "model": "gpt-4o-mini",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key_env": "OPENAI_API_KEY",
+                    "cost_tier": "low",
+                }
+            },
+            "surfaces": {"micro_swarm": {"profile": "paid_p", "fallbacks": []}},
+        },
+    )
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("corrupted ledger")
+
+    monkeypatch.setattr(cns_device, "summarize_rolling_24h_usage", _boom)
+    dry_res = cns_llm_router.route_llm_call(
+        repo,
+        surface="micro_swarm",
+        prompt="hi",
+        dry_run=True,
+        fail_closed_on_ledger_error=True,
+    )
+    assert dry_res.ok is False
+    assert dry_res.gate_decision == "downgrade_zero_cost_cap_breach"

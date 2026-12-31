@@ -38,6 +38,10 @@ import logging
 import math
 from pathlib import Path
 import re
+try:
+    import re._parser as _re_parser  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - Python 3.9/3.10 fallback
+    import sre_parse as _re_parser  # type: ignore[no-redef]
 import secrets
 import threading
 import time
@@ -52,6 +56,11 @@ try:
     import cns_board
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_board  # type: ignore[no-redef]
+
+try:
+    import cns_finops
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_finops  # type: ignore[no-redef]
 
 try:
     import cns_llm_router
@@ -374,6 +383,73 @@ class MicroSwarmItemResult:
 # ---------------------------------------------------------------------------
 
 
+_REPEAT_OPS = tuple(
+    op
+    for op in (
+        getattr(_re_parser, "MAX_REPEAT", None),
+        getattr(_re_parser, "MIN_REPEAT", None),
+        getattr(_re_parser, "POSSESSIVE_REPEAT", None),
+    )
+    if op is not None
+)
+_FORBIDDEN_REGEX_OPS = tuple(
+    op
+    for op in (
+        getattr(_re_parser, "GROUPREF", None),
+        getattr(_re_parser, "GROUPREF_EXISTS", None),
+        getattr(_re_parser, "GROUPREF_IGNORE", None),
+        getattr(_re_parser, "ASSERT", None),
+        getattr(_re_parser, "ASSERT_NOT", None),
+    )
+    if op is not None
+)
+_START_ANCHOR_AVS = tuple(
+    av
+    for av in (
+        getattr(_re_parser, "AT_BEGINNING", None),
+        getattr(_re_parser, "AT_BEGINNING_STRING", None),
+    )
+    if av is not None
+)
+_END_ANCHOR_AVS = tuple(
+    av
+    for av in (
+        getattr(_re_parser, "AT_END", None),
+        getattr(_re_parser, "AT_END_STRING", None),
+    )
+    if av is not None
+)
+
+
+def _walk_regex_ast_for_redos(subpattern: Any, *, pattern: str, inside_repeat: bool = False) -> None:
+    """Walk stdlib ``re._parser`` AST rejecting nested repeats, quantified branches, backrefs & lookarounds."""
+    for op, av in subpattern:
+        if op in _FORBIDDEN_REGEX_OPS:
+            raise MicroSwarmSchemaError(
+                f"Backreference/lookaround rejected (ReDoS risk): {pattern!r}",
+                code="regex_redos_risk",
+            )
+        if op in _REPEAT_OPS:
+            _min_c, max_c, inner = av
+            if inside_repeat:
+                raise MicroSwarmSchemaError(
+                    f"Nested quantifier rejected (ReDoS risk): {pattern!r}",
+                    code="regex_redos_risk",
+                )
+            is_multi = (max_c is _re_parser.MAXREPEAT) or (int(max_c) > 1)
+            _walk_regex_ast_for_redos(inner, pattern=pattern, inside_repeat=is_multi)
+        elif op == _re_parser.BRANCH:
+            if inside_repeat:
+                raise MicroSwarmSchemaError(
+                    f"Quantified alternation rejected (ReDoS risk): {pattern!r}",
+                    code="regex_redos_risk",
+                )
+            for branch_sub in av[1]:
+                _walk_regex_ast_for_redos(branch_sub, pattern=pattern, inside_repeat=False)
+        elif op == _re_parser.SUBPATTERN:
+            _walk_regex_ast_for_redos(av[3], pattern=pattern, inside_repeat=inside_repeat)
+
+
 def validate_safe_regex_pattern(pattern: str) -> re.Pattern[str]:
     """Validate and compile an anchored, ReDoS-safe regex with a hard length cap."""
     if not isinstance(pattern, str) or not pattern:
@@ -401,6 +477,25 @@ def validate_safe_regex_pattern(pattern: str) -> re.Pattern[str]:
             f"Backreference/lookaround rejected (ReDoS risk): {pattern!r}",
             code="regex_redos_risk",
         )
+    try:
+        parsed_ast = _re_parser.parse(pattern)
+    except re.error as exc:
+        raise MicroSwarmSchemaError(f"Invalid regex pattern: {exc}", code="invalid_regex") from exc
+
+    # Reject ungrouped top-level alternation like `^foo|bar$` where start/end anchors bind only to one branch.
+    if (
+        len(parsed_ast) < 2
+        or parsed_ast[0][0] != _re_parser.AT
+        or parsed_ast[0][1] not in _START_ANCHOR_AVS
+        or parsed_ast[-1][0] != _re_parser.AT
+        or parsed_ast[-1][1] not in _END_ANCHOR_AVS
+    ):
+        raise MicroSwarmSchemaError(
+            f"Regex pattern must anchor the entire expression (wrap alternations in ^(?:...)$): {pattern!r}",
+            code="regex_unanchored",
+        )
+
+    _walk_regex_ast_for_redos(parsed_ast, pattern=pattern, inside_repeat=False)
     try:
         return re.compile(pattern)
     except re.error as exc:
@@ -607,9 +702,9 @@ def scrub_prompt_sensitive_data(text: str | None) -> tuple[str, int]:
         return "", 0
     cleaned = str(text)
     cleaned, secret_hits = cns_secret_patterns.redact_secret_tokens(cleaned, replacement="[REDACTED]")
-    cleaned = cns_secret_patterns.redact_replica_secrets(cleaned)
+    cleaned, replica_hits = cns_secret_patterns.redact_replica_secrets_with_count(cleaned)
     cleaned, enc_hits = _ENCLAVE_URI_RE.subn("[REDACTED_ENCLAVE_URI]", cleaned)
-    return cleaned, int(secret_hits) + int(enc_hits)
+    return cleaned, int(secret_hits) + int(replica_hits) + int(enc_hits)
 
 
 def _is_replica_loopback(replica: cns_replica_router.ReplicaSpec | None) -> bool:
@@ -645,7 +740,7 @@ def clamp_prompt_for_egress(
             if norm_scope != "public":
                 scope_allowed = False
                 denial_reason = f"remote_endpoint_blocks_scope({norm_scope})"
-            elif viewer is not None and not viewer.can_read("public"):
+            elif viewer is not None and not viewer.can_see("public"):
                 scope_allowed = False
                 denial_reason = "viewer_cannot_read_public"
     elif effective_viewer is None:
@@ -805,6 +900,73 @@ def group_items_for_kv_cache(
     return sorted(buckets.items(), key=lambda pair: pair[0])
 
 
+def _resolve_paid_rates_per_1k(
+    *,
+    is_paid: bool,
+    cost_per_1k_input_usd: float | None = None,
+    cost_per_1k_output_usd: float | None = None,
+    model: str = "",
+    provider: str = "",
+    repo_root: Path | str | None = None,
+) -> tuple[float, float, str]:
+    """Resolve paid per-1k token USD rates via explicit override, ``cns_finops``, or logged ``*_FALLBACK``."""
+    if not is_paid:
+        return 0.0, 0.0, "zero_cost"
+    if cost_per_1k_input_usd is not None and cost_per_1k_output_usd is not None:
+        return float(cost_per_1k_input_usd), float(cost_per_1k_output_usd), "explicit"
+
+    finops_in: float | None = None
+    finops_out: float | None = None
+    clean_model = str(model or "").strip()
+    clean_prov = str(provider or "").strip().lower()
+    if clean_model or clean_prov:
+        try:
+            priced = cns_finops.resolve_model_pricing(
+                model=clean_model,
+                tool=clean_prov,
+                repo_root=repo_root,
+            )
+            rates = priced.get("rates") if isinstance(priced, Mapping) else None
+            if priced.get("priced") and isinstance(rates, Mapping):
+                raw_in_1m = rates.get("input_per_1m")
+                raw_out_1m = rates.get("output_per_1m")
+                if raw_in_1m is not None and raw_out_1m is not None:
+                    val_in = float(raw_in_1m) / 1000.0
+                    val_out = float(raw_out_1m) / 1000.0
+                    if math.isfinite(val_in) and math.isfinite(val_out) and (val_in > 0.0 or val_out > 0.0):
+                        finops_in = val_in
+                        finops_out = val_out
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("cns_finops.resolve_model_pricing failed (%s); falling back", type(exc).__name__)
+
+    used_fallback = False
+    if cost_per_1k_input_usd is not None:
+        in_rate = float(cost_per_1k_input_usd)
+    elif finops_in is not None:
+        in_rate = finops_in
+    else:
+        in_rate = DEFAULT_PAID_INPUT_USD_PER_1K_FALLBACK
+        used_fallback = True
+
+    if cost_per_1k_output_usd is not None:
+        out_rate = float(cost_per_1k_output_usd)
+    elif finops_out is not None:
+        out_rate = finops_out
+    else:
+        out_rate = DEFAULT_PAID_OUTPUT_USD_PER_1K_FALLBACK
+        used_fallback = True
+
+    if used_fallback:
+        _LOGGER.warning(
+            "Using DEFAULT_PAID_INPUT_USD_PER_1K_FALLBACK / DEFAULT_PAID_OUTPUT_USD_PER_1K_FALLBACK "
+            "for micro-swarm cost estimation (model=%r, provider=%r)",
+            clean_model,
+            clean_prov,
+        )
+        return in_rate, out_rate, "default_fallback"
+    return in_rate, out_rate, "finops_pricing"
+
+
 def estimate_micro_swarm_cost(
     primitive: str,
     items: Sequence[MicroSwarmItem | Mapping[str, Any]],
@@ -814,6 +976,9 @@ def estimate_micro_swarm_cost(
     is_paid: bool = False,
     cost_per_1k_input_usd: float | None = None,
     cost_per_1k_output_usd: float | None = None,
+    model: str = "",
+    provider: str = "",
+    repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Pure ``$0`` local dry-run cost estimator (zero network calls)."""
     prim_id, _schema, def_prefix = resolve_primitive_schema(primitive)
@@ -836,15 +1001,19 @@ def estimate_micro_swarm_cost(
     est_output_tokens = len(norm_items) * eff_caps.max_output_tokens_per_call
     est_total_tokens = est_input_tokens + est_output_tokens
 
-    in_rate = (
-        float(cost_per_1k_input_usd)
-        if cost_per_1k_input_usd is not None
-        else (DEFAULT_PAID_INPUT_USD_PER_1K_FALLBACK if is_paid else 0.0)
-    )
-    out_rate = (
-        float(cost_per_1k_output_usd)
-        if cost_per_1k_output_usd is not None
-        else (DEFAULT_PAID_OUTPUT_USD_PER_1K_FALLBACK if is_paid else 0.0)
+    eff_model = str(model or "").strip()
+    if not eff_model:
+        for item in norm_items:
+            if item.model_id:
+                eff_model = item.model_id
+                break
+    in_rate, out_rate, pricing_source = _resolve_paid_rates_per_1k(
+        is_paid=is_paid,
+        cost_per_1k_input_usd=cost_per_1k_input_usd,
+        cost_per_1k_output_usd=cost_per_1k_output_usd,
+        model=eff_model,
+        provider=provider,
+        repo_root=repo_root,
     )
     billable_in_tok = max(0, est_input_tokens)
     est_cost_usd = round(
@@ -868,6 +1037,7 @@ def estimate_micro_swarm_cost(
         "estimated_total_tokens": est_total_tokens,
         "estimated_prefix_cache_savings_tokens": est_prefix_saved_tokens,
         "estimated_cost_usd": est_cost_usd,
+        "pricing_source": pricing_source,
         "is_paid": bool(is_paid),
         "within_caps": within_caps,
         "cap_errors": cap_errs,
@@ -989,16 +1159,35 @@ def _persist_run_summary(repo_root: Path, summary: Mapping[str, Any]) -> bool:
         return False
 
 
+def _empty_micro_swarm_status() -> dict[str, Any]:
+    return {
+        "configured": False,
+        "locked": False,
+        "total_runs": 0,
+        "recent_runs": [],
+        "totals": {
+            "network_calls": 0,
+            "total_cost_usd": 0.0,
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
+            "total_cache_read_tokens": 0,
+        },
+    }
+
+
 def describe_micro_swarm_status(
     repo_root: Path | str,
     *,
     viewer: cns_storage.ViewerContext | None = None,
     limit: int = 20,
 ) -> dict[str, Any]:
-    """Read compact sanitized micro-swarm run summaries via ``GitPlainStore``."""
+    """Read compact sanitized micro-swarm run summaries via ``GitPlainStore`` (zero existence oracle)."""
     root = Path(repo_root).expanduser().resolve()
     eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
     eff_limit = max(1, min(MAX_RECENT_RUN_SUMMARIES, int(limit or 20)))
+    # Zero existence oracle: viewers lacking local_private always receive the exact same empty shape.
+    if not eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE):
+        return _empty_micro_swarm_status()
     store = cns_storage_git.GitPlainStore(root)
     ref = cns_storage.ObjRef(
         backend=cns_storage.DEFAULT_BACKEND,
@@ -1008,53 +1197,17 @@ def describe_micro_swarm_status(
     try:
         res = store.read(ref, viewer=eff_viewer)
     except cns_storage.ArtifactNotFoundError:
-        return {
-            "configured": False,
-            "locked": False,
-            "total_runs": 0,
-            "recent_runs": [],
-            "totals": {
-                "network_calls": 0,
-                "total_cost_usd": 0.0,
-                "total_input_tokens": 0,
-                "total_output_tokens": 0,
-                "total_cache_read_tokens": 0,
-            },
-        }
+        return _empty_micro_swarm_status()
     except Exception:  # noqa: BLE001
-        return {
-            "configured": False,
-            "locked": False,
-            "total_runs": 0,
-            "recent_runs": [],
-            "totals": {
-                "network_calls": 0,
-                "total_cost_usd": 0.0,
-                "total_input_tokens": 0,
-                "total_output_tokens": 0,
-                "total_cache_read_tokens": 0,
-            },
-        }
+        return _empty_micro_swarm_status()
     if isinstance(res, cns_storage.Locked):
-        return {
-            "configured": False,
-            "locked": True,
-            "total_runs": 0,
-            "recent_runs": [],
-            "totals": {
-                "network_calls": 0,
-                "total_cost_usd": 0.0,
-                "total_input_tokens": 0,
-                "total_output_tokens": 0,
-                "total_cache_read_tokens": 0,
-            },
-        }
+        return _empty_micro_swarm_status()
     raw_text = (
         res.content.decode("utf-8", errors="replace")
         if isinstance(res.content, (bytes, bytearray))
         else str(res.content)
     )
-    rows: list[dict[str, Any]] = []
+    visible_rows: list[dict[str, Any]] = []
     for line in raw_text.splitlines():
         clean = line.strip()
         if not clean:
@@ -1064,20 +1217,22 @@ def describe_micro_swarm_status(
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict):
-            rows.append(obj)
-    recent = rows[-eff_limit:]
+            run_scope = str(obj.get("scope_id") or cns_storage.SCOPE_LOCAL_PRIVATE).strip() or cns_storage.SCOPE_LOCAL_PRIVATE
+            if eff_viewer.can_see(run_scope):
+                visible_rows.append(obj)
+    recent = visible_rows[-eff_limit:]
     recent.reverse()
     return {
-        "configured": len(rows) > 0,
+        "configured": len(visible_rows) > 0,
         "locked": False,
-        "total_runs": len(rows),
+        "total_runs": len(visible_rows),
         "recent_runs": recent,
         "totals": {
-            "network_calls": sum(int(r.get("network_calls") or 0) for r in rows),
-            "total_cost_usd": round(sum(float(r.get("total_cost_usd") or 0.0) for r in rows), 8),
-            "total_input_tokens": sum(int(r.get("total_input_tokens") or 0) for r in rows),
-            "total_output_tokens": sum(int(r.get("total_output_tokens") or 0) for r in rows),
-            "total_cache_read_tokens": sum(int(r.get("total_cache_read_tokens") or 0) for r in rows),
+            "network_calls": sum(int(r.get("network_calls") or 0) for r in visible_rows),
+            "total_cost_usd": round(sum(float(r.get("total_cost_usd") or 0.0) for r in visible_rows), 8),
+            "total_input_tokens": sum(int(r.get("total_input_tokens") or 0) for r in visible_rows),
+            "total_output_tokens": sum(int(r.get("total_output_tokens") or 0) for r in visible_rows),
+            "total_cache_read_tokens": sum(int(r.get("total_cache_read_tokens") or 0) for r in visible_rows),
         },
     }
 
@@ -1108,15 +1263,21 @@ def _default_replica_from_profile(
     cost_tier = str(prof.get("cost_tier") or "zero").strip().lower()
     is_paid = cost_tier != "zero"
     is_configured = provider != "local" and bool(base_url)
+    lan_pin_cfg = eff_cfg.get("local_lan_pin") if isinstance(eff_cfg.get("local_lan_pin"), Mapping) else {}
+    lan_pin_active = bool(lan_pin_cfg.get("allow_private_lan_replicas") and lan_pin_cfg.get("mode_ok"))
+    pin_source = "loopback" if ("127.0.0.1" in base_url or "localhost" in base_url or "::1" in base_url) else (
+        "local_lan_pin" if lan_pin_active else "public_https"
+    )
     spec = cns_replica_router.ReplicaSpec(
-        replica_id=f"prof-{prof_name}"[:64],
+        replica_id=str(prof.get("replica_id") or f"prof-{prof_name}")[:64],
         provider=provider,
         model=model,
         base_url=base_url,
         api_key_env=str(prof.get("api_key_env") or ""),
         max_slots=DEFAULT_MAX_SLOTS_FOR_PROFILE,
+        allow_insecure_lan_http=bool(prof.get("allow_insecure_lan_http", False)),
         cost_tier=cost_tier,
-        pin_source="loopback" if ("127.0.0.1" in base_url or "localhost" in base_url or "::1" in base_url) else "public_https",
+        pin_source=pin_source,
     )
     return spec, is_paid, is_configured
 
@@ -1202,23 +1363,46 @@ def run_micro_swarm(
     if not _SAFE_BURST_ID_RE.fullmatch(clean_burst_id):
         clean_burst_id = f"msw-{secrets.token_hex(6)}"
 
+    # Auto-load local 0o600 replica pool from .cns-local/models.json when caller did not inject one.
+    eff_replica_router = replica_router
+    if eff_replica_router is None:
+        loaded_pool = cns_replica_router.load_replica_pool_from_local_config(root)
+        if loaded_pool.replicas:
+            eff_replica_router = loaded_pool
+
     # Resolve target endpoint metadata without making any network call.
     prof_spec, prof_is_paid, prof_configured = _default_replica_from_profile(root, profile_override)
-    has_pool = replica_router is not None and len(replica_router.replicas) > 0
+    has_pool = eff_replica_router is not None and len(eff_replica_router.replicas) > 0
     is_configured = has_pool or prof_configured or (llm_callable is not None)
-    eff_is_paid = bool(is_paid) if is_paid is not None else prof_is_paid
+    pool_is_paid = (
+        any(str(r.cost_tier or "zero").strip().lower() != "zero" for r in eff_replica_router.replicas if r.enabled)
+        if (has_pool and eff_replica_router is not None)
+        else False
+    )
+    eff_is_paid = bool(is_paid) if is_paid is not None else (pool_is_paid if has_pool else prof_is_paid)
 
     eff_lan_pin = local_lan_pin
-    if eff_lan_pin is None and has_pool and replica_router is not None:
-        eff_lan_pin = replica_router._local_lan_pin  # noqa: SLF001
+    if eff_lan_pin is None and has_pool and eff_replica_router is not None:
+        eff_lan_pin = eff_replica_router._local_lan_pin  # noqa: SLF001
+    if eff_lan_pin is None:
+        eff_lan_pin = cns_replica_router.load_local_lan_pin_config(root)
 
     # Detect whether any target replica is non-loopback.
     candidate_replicas: list[cns_replica_router.ReplicaSpec] = []
-    if has_pool and replica_router is not None:
-        candidate_replicas = list(replica_router.replicas)
+    if has_pool and eff_replica_router is not None:
+        candidate_replicas = list(eff_replica_router.replicas)
     elif prof_spec is not None and prof_configured:
         candidate_replicas = [prof_spec]
     is_remote = any(not _is_replica_loopback(r) for r in candidate_replicas)
+
+    eff_est_model = ""
+    eff_est_provider = ""
+    if candidate_replicas:
+        eff_est_model = str(candidate_replicas[0].model or "").strip()
+        eff_est_provider = str(candidate_replicas[0].provider or "").strip().lower()
+    elif prof_spec is not None:
+        eff_est_model = str(prof_spec.model or "").strip()
+        eff_est_provider = str(prof_spec.provider or "").strip().lower()
 
     eff_caps, cap_errors = resolve_micro_swarm_caps(root, overrides=caps, is_remote=is_remote)
     estimate = estimate_micro_swarm_cost(
@@ -1229,6 +1413,9 @@ def run_micro_swarm(
         is_paid=eff_is_paid,
         cost_per_1k_input_usd=cost_per_1k_input_usd,
         cost_per_1k_output_usd=cost_per_1k_output_usd,
+        model=eff_est_model,
+        provider=eff_est_provider,
+        repo_root=root,
     )
 
     # 1. Kill switch check dominates everything.
@@ -1291,7 +1478,7 @@ def run_micro_swarm(
         groups = group_items_for_kv_cache(
             norm_items,
             default_system_prefix=eff_prefix,
-            replica_router=replica_router if has_pool else None,
+            replica_router=eff_replica_router if has_pool else None,
             repo_id=root.name,
         )
         summary = {
@@ -1343,15 +1530,19 @@ def run_micro_swarm(
             break
 
     # 4. PRIV-06 remote scope clamping & credential/enclave-URI stripping per item.
+    eff_burst_scope = str(scope_id or "public").strip() or "public"
+    joined_scope = cns_action_policy.stricter_scope_id(eff_burst_scope, eff_burst_scope, default="public")
     scope_all_ok = True
     scope_err = ""
     total_redactions = 0
     sanitized_items: list[MicroSwarmItem] = []
     for item in norm_items:
-        item_scope = item.scope_id if item.scope_id else scope_id
-        # Also honor stricter burst-level scope if caller passed non-public burst scope.
-        if scope_id and scope_id != "public" and item_scope == "public":
-            item_scope = scope_id
+        raw_item_scope = str(item.scope_id or "").strip() or eff_burst_scope
+        item_scope = cns_action_policy.stricter_scope_id(
+            eff_burst_scope,
+            raw_item_scope,
+            default="local_private",
+        )
         clamped = clamp_prompt_for_egress(
             item.prompt,
             system_prefix=item.system_prefix or eff_prefix,
@@ -1364,6 +1555,11 @@ def run_micro_swarm(
         if not clamped["scope_allowed"]:
             scope_all_ok = False
             scope_err = str(clamped["denial_reason"])
+        joined_scope = cns_action_policy.stricter_scope_id(
+            joined_scope,
+            clamped["effective_scope_id"],
+            default="local_private",
+        )
         sanitized_items.append(
             MicroSwarmItem(
                 agent_id=item.agent_id,
@@ -1377,12 +1573,19 @@ def run_micro_swarm(
             )
         )
 
-    # 5. ActionPolicy check (effect_class="spend").
+    # 5. ActionPolicy check (effect_class="spend") against joined strictest scope across all items.
     # When invoked via MCP `_handle_tools_call`, ActionPolicy (including single-use
     # `_approval_token` verification and consumption) has already been enforced against
     # the exact MCP request args; avoid re-checking a consumed token here.
+    ap_args = {
+        "primitive": prim_id,
+        "item_count": len(norm_items),
+        "is_remote": is_remote,
+        "max_usd_per_burst": eff_caps.max_usd_per_burst,
+    }
+    approval_request_id = ""
     if _action_policy_preapproved:
-        ap_res = {"allowed": True, "verdict": "permit_preapproved", "reasons": []}
+        ap_res: dict[str, Any] = {"allowed": True, "verdict": "permit_preapproved", "reasons": []}
     else:
         ap_res = cns_action_policy.evaluate_action_policy(
             root,
@@ -1391,16 +1594,32 @@ def run_micro_swarm(
             tool="cns_micro_swarm_run",
             effect_class="spend",
             target_resource=f"micro_swarm:{prim_id}",
-            scope_id=scope_id,
-            args={
-                "primitive": prim_id,
-                "item_count": len(norm_items),
-                "is_remote": is_remote,
-                "max_usd_per_burst": eff_caps.max_usd_per_burst,
-            },
+            scope_id=joined_scope,
+            args=ap_args,
             approval_token=approval_token,
             consume_approval=bool(approval_token),
         )
+        if (
+            not bool(ap_res.get("allowed", False))
+            and str(ap_res.get("verdict") or "") == "ask_human"
+            and approval_token is None
+        ):
+            try:
+                req_rec = cns_action_policy.request_action_approval(
+                    root,
+                    actor=actor,
+                    profile=mcp_profile,
+                    tool="cns_micro_swarm_run",
+                    effect_class="spend",
+                    target_resource=f"micro_swarm:{prim_id}",
+                    scope_id=joined_scope,
+                    args=ap_args,
+                    reason=";".join(str(r) for r in (ap_res.get("reasons") or [])) or "micro_swarm_spend_requires_approval",
+                    rule_ids=tuple(str(r) for r in (ap_res.get("matched_rules") or ap_res.get("rule_ids") or ())),
+                )
+                approval_request_id = str(req_rec.get("request_id") or "")
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("micro_swarm request_action_approval failed: %s", type(exc).__name__)
     action_policy_ok = bool(ap_res.get("allowed", False))
 
     # 6. Caps & schema check.
@@ -1436,7 +1655,7 @@ def run_micro_swarm(
                 ";".join(cap_errors) if cap_errors else gate
             )
         )
-        summary = {
+        summary: dict[str, Any] = {
             "ok": False,
             "burst_id": clean_burst_id,
             "primitive": prim_id,
@@ -1459,10 +1678,12 @@ def run_micro_swarm(
             "results": [],
             "suspicious_warning_count": 0,
             "redaction_count": total_redactions,
-            "scope_id": scope_id,
+            "scope_id": joined_scope,
             "trust_tier": cns_security.MICRO_SWARM_TRUST_TIER,
             "mutation_authority": "none",
         }
+        if approval_request_id:
+            summary["request_id"] = approval_request_id
         if persist_summary:
             _persist_run_summary(root, summary)
         return summary
@@ -1471,7 +1692,7 @@ def run_micro_swarm(
     grouped = group_items_for_kv_cache(
         sanitized_items,
         default_system_prefix=eff_prefix,
-        replica_router=replica_router if has_pool else None,
+        replica_router=eff_replica_router if has_pool else None,
         repo_id=root.name,
     )
     ordered_work: list[tuple[str, int, MicroSwarmItem, str, bool, bool]] = []
@@ -1482,8 +1703,8 @@ def run_micro_swarm(
 
     # Per-replica semaphores (always released in finally -> zero leaks).
     semaphores: dict[str, threading.Semaphore] = {}
-    if has_pool and replica_router is not None:
-        for rep in replica_router.replicas:
+    if has_pool and eff_replica_router is not None:
+        for rep in eff_replica_router.replicas:
             semaphores[rep.replica_id] = threading.Semaphore(max(1, int(rep.max_slots)))
     else:
         default_slots = max(1, min(eff_caps.max_concurrency, DEFAULT_MAX_SLOTS_FOR_PROFILE))
@@ -1500,22 +1721,34 @@ def run_micro_swarm(
     total_cache_tok = 0
     deadline = time.monotonic() + eff_caps.wall_timeout_seconds
 
-    in_rate = (
-        float(cost_per_1k_input_usd)
-        if cost_per_1k_input_usd is not None
-        else (DEFAULT_PAID_INPUT_USD_PER_1K_FALLBACK if eff_is_paid else 0.0)
+    base_in_rate, base_out_rate, _base_pricing_src = _resolve_paid_rates_per_1k(
+        is_paid=eff_is_paid,
+        cost_per_1k_input_usd=cost_per_1k_input_usd,
+        cost_per_1k_output_usd=cost_per_1k_output_usd,
+        model=eff_est_model,
+        provider=eff_est_provider,
+        repo_root=root,
     )
-    out_rate = (
-        float(cost_per_1k_output_usd)
-        if cost_per_1k_output_usd is not None
-        else (DEFAULT_PAID_OUTPUT_USD_PER_1K_FALLBACK if eff_is_paid else 0.0)
-    )
+    rate_cache: dict[str, tuple[float, float]] = {eff_est_model: (base_in_rate, base_out_rate)}
 
     def _estimate_item_worst_usd(item: MicroSwarmItem) -> float:
         if not eff_is_paid:
             return 0.0
+        item_model = str(item.model_id or eff_est_model).strip()
+        cached_pair = rate_cache.get(item_model)
+        if cached_pair is None:
+            ir, or_, _ps = _resolve_paid_rates_per_1k(
+                is_paid=True,
+                cost_per_1k_input_usd=cost_per_1k_input_usd,
+                cost_per_1k_output_usd=cost_per_1k_output_usd,
+                model=item_model,
+                provider=eff_est_provider,
+                repo_root=root,
+            )
+            cached_pair = (ir, or_)
+            rate_cache[item_model] = cached_pair
         in_tok = _estimate_tokens(item.system_prefix) + _estimate_tokens(item.prompt)
-        return round((in_tok / 1000.0) * in_rate + (eff_caps.max_output_tokens_per_call / 1000.0) * out_rate, 8)
+        return round((in_tok / 1000.0) * cached_pair[0] + (eff_caps.max_output_tokens_per_call / 1000.0) * cached_pair[1], 8)
 
     def _execute_one(
         batch_key: str,
@@ -1617,6 +1850,7 @@ def run_micro_swarm(
 
         # Acquire replica semaphore (and live router slot if pool active).
         routed_rep_id = assigned_rep
+        routed_replica: cns_replica_router.ReplicaSpec | None = None
         routed_slot_acquired = False
         sem = semaphores.get(assigned_rep) or semaphores.get("default")
         sem_acquired = False
@@ -1660,8 +1894,8 @@ def run_micro_swarm(
                     failover=failover,
                 )
 
-            if has_pool and replica_router is not None:
-                dec = replica_router.route(
+            if has_pool and eff_replica_router is not None:
+                dec = eff_replica_router.route(
                     scope_id=item.scope_id,
                     repo_id=root.name,
                     affinity_key=item.affinity_key or item.agent_id,
@@ -1684,6 +1918,7 @@ def run_micro_swarm(
                         failover=False,
                     )
                 routed_rep_id = dec.replica_id
+                routed_replica = dec.replica
                 routed_slot_acquired = dec.slot_acquired
                 aff_hit = dec.affinity_hit
                 failover = dec.failover
@@ -1698,7 +1933,7 @@ def run_micro_swarm(
                     replica_id=routed_rep_id,
                     agent_id=item.agent_id,
                     role=item.role,
-                    model=item.model_id or (prof_spec.model if prof_spec else ""),
+                    model=item.model_id or (routed_replica.model if routed_replica else "") or (prof_spec.model if prof_spec else ""),
                     timeout_seconds=call_timeout,
                     burst_id=clean_burst_id,
                 )
@@ -1717,6 +1952,10 @@ def run_micro_swarm(
                     actor=actor,
                     stage=prim_id,
                     replica_id=routed_rep_id,
+                    replica_spec=routed_replica,
+                    affinity_hit=aff_hit,
+                    failover=failover,
+                    local_lan_pin=eff_lan_pin,
                     burst_id=clean_burst_id,
                     max_usd_per_burst=eff_caps.max_usd_per_burst,
                     fail_closed_on_ledger_error=True,
@@ -1725,7 +1964,12 @@ def run_micro_swarm(
             norm = _extract_result_fields(raw_res)
             actual_cost = norm["cost_usd"]
             latency_ms = int(round((time.monotonic() - t0) * 1000))
-            eff_model = norm["model"] or item.model_id or (prof_spec.model if prof_spec else "unknown")
+            eff_model = (
+                norm["model"]
+                or item.model_id
+                or (routed_replica.model if routed_replica else "")
+                or (prof_spec.model if prof_spec else "unknown")
+            )
 
             with state_lock:
                 total_in_tok += norm["input_tokens"]
@@ -1733,8 +1977,8 @@ def run_micro_swarm(
                 total_cache_tok += norm["cache_read_tokens"]
 
             if norm["truncated"]:
-                if has_pool and replica_router is not None:
-                    replica_router.record_failure(routed_rep_id)
+                if has_pool and eff_replica_router is not None:
+                    eff_replica_router.record_failure(routed_rep_id)
                 return MicroSwarmItemResult(
                     agent_id=item.agent_id,
                     role=item.role,
@@ -1756,8 +2000,8 @@ def run_micro_swarm(
                 )
 
             if not norm["ok"]:
-                if has_pool and replica_router is not None:
-                    replica_router.record_failure(routed_rep_id)
+                if has_pool and eff_replica_router is not None:
+                    eff_replica_router.record_failure(routed_rep_id)
                 return MicroSwarmItemResult(
                     agent_id=item.agent_id,
                     role=item.role,
@@ -1815,8 +2059,8 @@ def run_micro_swarm(
                 model=eff_model,
                 replica_id=routed_rep_id,
             )
-            if has_pool and replica_router is not None:
-                replica_router.record_success(routed_rep_id)
+            if has_pool and eff_replica_router is not None:
+                eff_replica_router.record_success(routed_rep_id)
             return MicroSwarmItemResult(
                 agent_id=item.agent_id,
                 role=item.role,
@@ -1839,27 +2083,33 @@ def run_micro_swarm(
                 failover=failover,
             )
         finally:
-            if routed_slot_acquired and replica_router is not None:
-                replica_router.release_slot(routed_rep_id)
+            if routed_slot_acquired and eff_replica_router is not None:
+                eff_replica_router.release_slot(routed_rep_id)
             if sem_acquired and sem is not None:
                 sem.release()
             with budget_lock:
                 reserved_usd = max(0.0, reserved_usd - worst_usd)
                 spent_usd = round(spent_usd + actual_cost, 8)
 
-    # Run prefix-grouped items through bounded ThreadPoolExecutor.
+    # Run prefix-grouped items through bounded ThreadPoolExecutor with non-blocking timeout shutdown.
     max_workers = max(1, min(eff_caps.max_concurrency, HARD_MAX_CONCURRENCY, max(1, len(ordered_work))))
     results_by_idx: dict[int, MicroSwarmItemResult] = {}
     if ordered_work:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=max_workers)
+        timed_out = False
+        try:
             pending: dict[Future[MicroSwarmItemResult], int] = {}
             for batch_key, orig_idx, item, assigned_rep, aff_hit, failover in ordered_work:
                 fut = pool.submit(_execute_one, batch_key, item, assigned_rep, aff_hit, failover)
                 pending[fut] = orig_idx
             while pending:
-                timeout_left = max(0.05, deadline - time.monotonic())
-                done, _not_done = wait(list(pending.keys()), timeout=timeout_left, return_when=FIRST_COMPLETED)
+                timeout_left = deadline - time.monotonic()
+                if timeout_left <= 0.0:
+                    done: set[Future[MicroSwarmItemResult]] = set()
+                else:
+                    done, _not_done = wait(list(pending.keys()), timeout=timeout_left, return_when=FIRST_COMPLETED)
                 if not done:
+                    timed_out = True
                     abort_event.set()
                     for fut, orig_idx in list(pending.items()):
                         fut.cancel()
@@ -1894,6 +2144,8 @@ def run_micro_swarm(
                             fenced_text="",
                             error=f"{type(exc).__name__}",
                         )
+        finally:
+            pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
 
     ordered_results = [results_by_idx[i] for i in range(len(sanitized_items)) if i in results_by_idx]
     succeeded = sum(1 for r in ordered_results if r.ok)
@@ -1926,7 +2178,7 @@ def run_micro_swarm(
         "results": ordered_results,
         "suspicious_warning_count": suspicious_count,
         "redaction_count": total_redactions,
-        "scope_id": scope_id,
+        "scope_id": joined_scope,
         "trust_tier": cns_security.MICRO_SWARM_TRUST_TIER,
         "mutation_authority": "none",
     }
