@@ -17826,7 +17826,9 @@ def create_live_server(
                         tile["writable"] = False
                         tile["forced_readonly"] = True
                         tile["untrusted_forced_readonly"] = True
-                        tile["trust_status"] = "quarantined"
+                        existing_ts = str(tile.get("trust_status") or "").strip().lower()
+                        if existing_ts not in ("critical_failed", "critical", "tampered"):
+                            tile["trust_status"] = "quarantined"
                         tile["tile_quarantined"] = True
                         tile["trust_anchor_ok"] = False
                         if anchor_reason:

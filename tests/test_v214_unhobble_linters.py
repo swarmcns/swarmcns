@@ -324,7 +324,7 @@ def test_ship_check_runs_all_seven_gates_and_detects_failures(
     )
     rc_fail = epic_mod.main(["ship-check", "--repo", str(repo), "--base", "main", "--head", "HEAD", "--strict", "--json"])
     fail_payload = json.loads(capsys.readouterr().out)
-    assert rc_fail == 1
+    assert rc_fail == 12
     assert fail_payload["ok"] is False
     by_name = {g["name"]: g for g in fail_payload["gates"]}
     assert by_name["board"]["ok"] is False

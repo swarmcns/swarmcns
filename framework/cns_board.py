@@ -10347,7 +10347,7 @@ def _watch_board_wake_on_message(
         poll_scoped_events and registry is None and not _has_configured_storage_mounts(root)
     )
 
-    if register_heartbeat and eff_viewer.can_see("local_private") and eff_timeout > 0.0:
+    if register_heartbeat and eff_viewer.can_see("local_private") and eff_timeout > 0.0 and bdir.is_dir():
         with contextlib.suppress(OSError, ValueError):
             watcher_key = _register_watcher_heartbeat(
                 root,
