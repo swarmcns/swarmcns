@@ -5917,7 +5917,7 @@ def main(argv: list[str] | None = None) -> int:
         "--suite",
         default="core",
         choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive"),
-        help="Scenario suite to run: core (7 scenarios, default), extended (13), all (21), multi_silo (1), cloud (2), or adaptive (6).",
+        help="Scenario suite to run: core (7 scenarios, default), extended (13), all (27), multi_silo (1), cloud (2), adaptive (6), or micro_swarm (6).",
     )
     parser.add_argument(
         "--live-llm",

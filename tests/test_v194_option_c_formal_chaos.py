@@ -249,7 +249,7 @@ def test_tla_10_models_20_configs_and_option_c_ast_ratchets(tmp_path: Path) -> N
     assert "CnsRemoteCasLease" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsSwarmAutopilotBridge" in run_tlc.KNOWN_TLA_MODULES
     configs = run_tlc.discover_configs(TLA_DIR)
-    assert len(configs) == 55
+    assert len(configs) == 57
     by_name = {c["config"].name: c["expected"] for c in configs}
     assert by_name["CnsRemoteCasLease_Fixed.cfg"] == "pass"
     assert by_name["CnsRemoteCasLease_Buggy.cfg"] == "fail"
