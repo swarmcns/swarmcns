@@ -235,6 +235,51 @@ def test_attention_inline_reply_posts_to_board_for_direct_mentions_and_decisions
 
     att2 = cns_attention.collect_owner_attention(repo)
     assert all(i["id"] != m["id"] for i in att2["categories"]["direct_mentions"])
+    unread_after_reply = cns_board.read_messages(repo, for_agent="owner", unread_only=True)
+    assert all(r.get("id") != m["id"] for r in unread_after_reply)
+
+    # 1b. PRIV-06: exclude_private=True cannot resolve or leak a local_private decision,
+    #     and authorized owner reply preserves scope_id="local_private" (zero scope widening).
+    dl_dir = repo / ".cns-local"
+    dl_dir.mkdir(exist_ok=True)
+    (dl_dir / "decision_ledger.json").write_text(
+        json.dumps(
+            {
+                "decisions": {
+                    "D-20261231-99": {
+                        "id": "D-20261231-99",
+                        "status": "pending",
+                        "title": "Confidential pricing decision",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_priv_denied = cns_attention.resolve_owner_attention_item(
+        repo,
+        "D-20261231-99",
+        category="decisions",
+        action="answer",
+        note="Should never leak",
+        actor="owner",
+        exclude_private=True,
+    )
+    assert res_priv_denied["ok"] is False
+    assert res_priv_denied["error"] == "item_not_found"
+
+    res_priv_ok = cns_attention.resolve_owner_attention_item(
+        repo,
+        "D-20261231-99",
+        category="decisions",
+        action="answer",
+        note="Private answer stays local_private",
+        actor="owner",
+    )
+    assert res_priv_ok["ok"] is True
+    priv_posts = [r for r in cns_board.read_messages(repo) if "[Owner Decision D-20261231-99]" in str(r.get("message") or "")]
+    assert len(priv_posts) == 1
+    assert priv_posts[0].get("scope_id") == "local_private"
 
     # 2. Create a non-FO-* open decision in DECISIONS.md
     ep_dir = repo / "specs" / "EPIC_001_TST" / "_cns"

@@ -509,6 +509,7 @@ def _collect_direct_mentions(
         epic_ref = str(row.get("epic") or row.get("to_epic") or "").strip()
         if epic_ref and epic_ref in terminal_epic_ids:
             continue
+        row_scope = str(row.get("scope_id") or "").strip().lower() or ("local_private" if row.get("private") else None)
         seen.add(mid)
         out.append(
             {
@@ -516,6 +517,7 @@ def _collect_direct_mentions(
                 "category": "direct_mentions",
                 "epic": epic_ref or None,
                 "card": str(row.get("card") or "").strip() or None,
+                "scope_id": row_scope,
                 "kind": str(row.get("kind") or "mention").strip().lower(),
                 "status": "unread",
                 "title": str(row.get("message") or row.get("summary") or mid).strip()[:200],
@@ -618,6 +620,7 @@ def _collect_open_decisions(
                     "category": "decisions",
                     "epic": eid,
                     "card": None,
+                    "scope_id": ep_scope,
                     "kind": "decision",
                     "status": "open",
                     "title": (body or did)[:200],
@@ -656,6 +659,7 @@ def _collect_open_decisions(
                                 "category": "decisions",
                                 "epic": str(rec.get("epic") or "").strip() or None,
                                 "card": str(rec.get("card") or "").strip() or None,
+                                "scope_id": "local_private",
                                 "kind": "decision",
                                 "status": st,
                                 "title": str(rec.get("title") or rec.get("summary") or did).strip()[:200],
@@ -694,6 +698,7 @@ def _collect_open_decisions(
                         "category": "decisions",
                         "epic": f_epic or None,
                         "card": str(frow.get("source_card") or frow.get("card") or "").strip() or None,
+                        "scope_id": str(frow.get("scope_id") or "").strip().lower() or None,
                         "kind": "decision",
                         "status": "open",
                         "title": str(frow.get("title") or frow.get("summary") or fid).strip()[:200],
@@ -917,19 +922,26 @@ def resolve_owner_attention_item(
     root = _load_board().resolve_primary_repo_root(repo_root)
     eff_excl = bool(exclude_private) or (viewer is not None and not viewer.can_see("local_private"))
     cat = str(category or "").strip().lower()
+    snap = collect_owner_attention(root, viewer=viewer, exclude_private=eff_excl, epic_mod=epic_mod)
+    hit = next(
+        (i for i in snap["items"] if i["id"] == clean_id and (not cat or i["category"] == cat)),
+        None,
+    )
     if not cat:
-        snap = collect_owner_attention(root, viewer=viewer, exclude_private=eff_excl, epic_mod=epic_mod)
-        hit = next((i for i in snap["items"] if i["id"] == clean_id), None)
         cat = hit["category"] if hit else ""
     if not cat:
         return {"ok": False, "error": "item_not_found", "item_id": clean_id}
     if cat == "action_approvals" and eff_excl:
         return {"ok": False, "error": "forbidden_private_item", "item_id": clean_id, "category": cat}
+    if cat in ("direct_mentions", "decisions") and hit is None:
+        return {"ok": False, "error": "item_not_found", "item_id": clean_id}
 
     if cat == "direct_mentions":
         act_l = str(action or "ack").strip().lower()
         clean_note = str(note or "").strip()
         if act_l in ("answer", "reply") and clean_note:
+            reply_epic = str((hit or {}).get("epic") or "").strip() or None
+            reply_scope = str((hit or {}).get("scope_id") or "").strip().lower() or None
             try:
                 _load_board().post_message(
                     root,
@@ -937,16 +949,30 @@ def resolve_owner_attention_item(
                     to="@all",
                     kind="answer",
                     reply_to=clean_id,
+                    epic=reply_epic,
+                    scope_id=reply_scope,
                     message=clean_note,
                     sender_type="human_owner",
                     tool="dashboard",
                 )
             except Exception as exc:  # noqa: BLE001
                 return {"ok": False, "error": "board_reply_failed", "item_id": clean_id, "category": cat, "message": str(exc)}
+            try:
+                _load_board().ack_human_attention(root, actor or "owner", up_to_id=clean_id)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                _load_board().ack_messages(root, actor or "owner", up_to_id=clean_id)
+            except Exception:  # noqa: BLE001
+                pass
             _save_local_ack(root, clean_id, actor=actor, note=clean_note)
             return {"ok": True, "item_id": clean_id, "category": cat, "action": "answered", "source": "board_reply"}
         try:
             _load_board().ack_human_attention(root, actor or "owner", up_to_id=clean_id)
+            try:
+                _load_board().ack_messages(root, actor or "owner", up_to_id=clean_id)
+            except Exception:  # noqa: BLE001
+                pass
             return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked", "source": "board"}
         except Exception as exc:  # noqa: BLE001
             _save_local_ack(root, clean_id, actor=actor, note=note or str(exc))
@@ -1018,12 +1044,16 @@ def resolve_owner_attention_item(
         act_l = str(action or "ack").strip().lower()
         clean_note = str(note or "").strip()
         if act_l in ("answer", "reply") and clean_note:
+            reply_epic = str((hit or {}).get("epic") or "").strip() or None
+            reply_scope = str((hit or {}).get("scope_id") or "").strip().lower() or None
             try:
                 _load_board().post_message(
                     root,
                     from_agent=actor or "owner",
                     to="@all",
                     kind="answer",
+                    epic=reply_epic,
+                    scope_id=reply_scope,
                     message=f"[Owner Decision {clean_id}] {clean_note}",
                     sender_type="human_owner",
                     tool="dashboard",
