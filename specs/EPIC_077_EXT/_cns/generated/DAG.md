@@ -4,18 +4,18 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
+_None._
 
-#### Stream (no stream)
+## In progress
 
 - [S1-01](../work/S1-01.md) — Neutral Multi-Repo Self-Org (4 Modes), Shared-Runtime Lock & Pre-Action Routing
 - [S1-02](../work/S1-02.md) — Universal cns session title IDE Adapter & Scope-Expansion Refresh
 - [S1-03](../work/S1-03.md) — Modular Upgrade-Safe .cns/rules/*.md & Declarative cns_hooks.yaml
 - [S1-04](../work/S1-04.md) — Backend Hygiene, Unified Attention Hub, Canonical Nav Registry & EOS Sweep
-
-## In progress
-
-_None._
+- [S1-05](../work/S1-05.md) — Dashboard Frontend UX Overhaul, Instant Searchable Settings & 14-Locale i18n
+- [S2-01](../work/S2-01.md) — Formal Verification: Lean 4 #124-#127, TLA+ #27-#28, Sim-Lab & AST Ratchets
+- [S2-02](../work/S2-02.md) — Gate 4 Docs, Handbook #59, Full Assistant Audit, 14-Lang i18n & v2.19.0 Manifests
+- [S3-01](../work/S3-01.md) — Cross-Seam Hunt, Cold @verifier PASS, Gate 5B Browser QA & Gate 6 v2.19.0 Ship
 
 ## Blocked
 
@@ -27,7 +27,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-5 cards: S1-04 (todo) → S1-05 (todo) → S2-01 (todo) → S2-02 (todo) → S3-01 (todo)
+5 cards: S1-04 (in_progress) → S1-05 (in_progress) → S2-01 (in_progress) → S2-02 (in_progress) → S3-01 (in_progress)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -38,18 +38,18 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S1 [S1]
-    S1_01["S1-01 · Neutral Multi-Repo Self-Org (4 Modes), Shared-Runtime Lock…"]:::todo
-    S1_02["S1-02 · Universal cns session title IDE Adapter & Scope-Expansion R…"]:::todo
-    S1_03["S1-03 · Modular Upgrade-Safe .cns/rules/*.md & Declarative cns_hook…"]:::todo
-    S1_04["S1-04 · Backend Hygiene, Unified Attention Hub, Canonical Nav Regis…"]:::todo
-    S1_05["S1-05 · Dashboard Frontend UX Overhaul, Instant Searchable Settings…"]:::todo
+    S1_01["S1-01 · Neutral Multi-Repo Self-Org (4 Modes), Shared-Runtime Lock…"]:::in_progress
+    S1_02["S1-02 · Universal cns session title IDE Adapter & Scope-Expansion R…"]:::in_progress
+    S1_03["S1-03 · Modular Upgrade-Safe .cns/rules/*.md & Declarative cns_hook…"]:::in_progress
+    S1_04["S1-04 · Backend Hygiene, Unified Attention Hub, Canonical Nav Regis…"]:::in_progress
+    S1_05["S1-05 · Dashboard Frontend UX Overhaul, Instant Searchable Settings…"]:::in_progress
   end
   subgraph stage_S2 [S2]
-    S2_01["S2-01 · Formal Verification: Lean 4 #124-#127, TLA+ #27-#28, Sim-La…"]:::todo
-    S2_02["S2-02 · Gate 4 Docs, Handbook #59, Full Assistant Audit, 14-Lang i1…"]:::todo
+    S2_01["S2-01 · Formal Verification: Lean 4 #124-#127, TLA+ #27-#28, Sim-La…"]:::in_progress
+    S2_02["S2-02 · Gate 4 Docs, Handbook #59, Full Assistant Audit, 14-Lang i1…"]:::in_progress
   end
   subgraph stage_S3 [S3]
-    S3_01["S3-01 · Cross-Seam Hunt, Cold @verifier PASS, Gate 5B Browser QA &…"]:::todo
+    S3_01["S3-01 · Cross-Seam Hunt, Cold @verifier PASS, Gate 5B Browser QA &…"]:::in_progress
   end
   S1_04 --> S1_05
   S1_01 --> S2_01

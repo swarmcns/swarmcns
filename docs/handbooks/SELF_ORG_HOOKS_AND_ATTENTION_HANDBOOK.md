@@ -186,7 +186,7 @@ Formal guarantees:
 
 ### 5.3 Declarative Hook Gate & Events (`framework/cns_hooks.py`)
 
-- **Six typed lifecycle events:** `on_card_done`, `on_epic_complete`, `on_tag_created`, `on_board_handoff`, `on_intake_drop`, `on_verify_fail`.
+- **Six typed lifecycle events:** `on_card_done`, `on_epic_complete`, `on_board_handoff`, `on_intake_drop`, and `on_verify_fail` dispatch automatically from SwarmCNS CLI/board/intake commands; `on_tag_created` is dispatched explicitly via Git post-tag hooks, release pipelines, or `cns hooks run --event on_tag_created --payload '{"tag":"v2.19.0"}'`.
 - **Three target kinds:**
   - `local_script`: `shell=False`, repo-root contained (rejects `..` and symlink escapes), sanitized minimal environment, JSON payload on `stdin`, bounded timeout `[0.5, 60.0]s`, `CNS_HOOK_DEPTH` re-entry limit (`max_depth = 1`).
   - `reflex`: delegates to `cns_reflex.reflex_tick`.

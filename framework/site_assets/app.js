@@ -9964,7 +9964,10 @@
       if (isModActive) {
         btn.textContent = t("modules.active_btn_prefix", { label: formatModuleLabel(state.activeModule) });
       } else {
-        btn.appendChild(document.createTextNode(`${t("tabs.modules")} `));
+        const lblNode = typeof document.createTextNode === "function"
+          ? document.createTextNode(`${t("tabs.modules")} `)
+          : _makeSafeEl("span", "", `${t("tabs.modules")} `);
+        btn.appendChild(lblNode);
         btn.appendChild(_makeSafeEl("span", "tab-count", String(mods.length)));
       }
     }

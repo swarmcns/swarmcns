@@ -1344,16 +1344,29 @@ modSnap.meta.enabled_modules = ["lean", "theory"];
 modSnap.reasoning = { counts: { claims: 1, links: 0 }, claims: [], links: [] };
 modSnap.modules = { lean: { summary: { theorems: 4, proved: 3, remaining_sorrys: 1 }, files: [] } };
 const env4 = createFakeEnv(modSnap, "#reasoning");
-const modWrap = env4.byId.get("modulesMenuWrap");
-assert(modWrap, "Modules wrap must render when enabled_modules is non-empty");
-assert.strictEqual(modWrap.parentNode, env4.tabsBar, "Modules menu must mount inside .tabs-bar");
-assert(!env4.navTabs.children.includes(modWrap), "Modules menu must sit OUTSIDE scrollable .tabs <nav>");
+assert.strictEqual(env4.byId.get("modulesMenuWrap"), undefined, "Modules dropdown must stay hidden when <=2 modules are promoted to top-level tabs");
 assert.strictEqual(env4.byId.get("panel-module").classList.contains("active"), true);
-assert(env4.byId.get("modulesMenuBtn").innerHTML.includes("Theory"), "#reasoning must select theory module on boot");
-const leanModItem = env4.byId.get("modulesDropdown").querySelector('[data-open-module="lean"]');
+const promotedLean = env4.byId.get("tab-mod-lean");
+assert(promotedLean, "lean module must be promoted to a top-level tab when <=2 modules enabled");
+promotedLean.click();
+assert(env4.historyCalls.includes("#module:lean"), "Selecting promoted lean tab must update hash to #module:lean");
+
+// Case 4b: >=3 enabled modules renders Modules overflow dropdown outside scrollable .tabs <nav>
+const modSnap3 = JSON.parse(JSON.stringify(baseSnap));
+modSnap3.meta.enabled_modules = ["lean", "theory", "experiments"];
+modSnap3.reasoning = { counts: { claims: 1, links: 0 }, claims: [], links: [] };
+modSnap3.modules = { lean: { summary: { theorems: 4, proved: 3, remaining_sorrys: 1 }, files: [] }, experiments: { summary: {}, runs: [] } };
+const env4b = createFakeEnv(modSnap3, "#reasoning");
+const modWrap = env4b.byId.get("modulesMenuWrap");
+assert(modWrap, "Modules wrap must render when >=3 modules are enabled");
+assert.strictEqual(modWrap.parentNode, env4b.tabsBar, "Modules menu must mount inside .tabs-bar");
+assert(!env4b.navTabs.children.includes(modWrap), "Modules menu must sit OUTSIDE scrollable .tabs <nav>");
+assert.strictEqual(env4b.byId.get("panel-module").classList.contains("active"), true);
+assert((env4b.byId.get("modulesMenuBtn").textContent || env4b.byId.get("modulesMenuBtn").innerHTML).includes("Theory"), "#reasoning must select theory module on boot");
+const leanModItem = env4b.byId.get("modulesDropdown").querySelector('[data-open-module="lean"]');
 assert(leanModItem, "lean module dropdown item must exist");
 leanModItem.click();
-assert(env4.historyCalls.includes("#module:lean"), "Selecting lean module must update hash to #module:lean");
+assert(env4b.historyCalls.includes("#module:lean"), "Selecting lean module must update hash to #module:lean");
 console.log("NODE_ROUTING_OK");
 '''
     out = _run_node(script)

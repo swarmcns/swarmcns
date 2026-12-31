@@ -7851,11 +7851,81 @@ def check_v219_epic077_ratchets(
         app_src = app_p.read_text(encoding="utf-8", errors="replace")
         if "_eos/OWNER_INBOX.md" in app_src:
             errors.append("v2.19.0 brand-sweep violation: framework/site_assets/app.js still references _eos/OWNER_INBOX.md")
+        # Verify every SETTINGS_NAV_SECTIONS labelKey in app.js exists in en.json
+        if en_p.is_file():
+            import json as _json  # noqa: PLC0415
+            import re as _re  # noqa: PLC0415
+
+            en_catalog = _json.loads(en_p.read_text(encoding="utf-8"))
+            en_keys = set(en_catalog.get("strings", en_catalog).keys()) if isinstance(en_catalog, dict) else set()
+            nav_sec_m = _re.search(r"const\s+SETTINGS_NAV_SECTIONS\s*=\s*\[(.*?)\];", app_src, flags=_re.S)
+            if nav_sec_m:
+                for lk in _re.findall(r'labelKey\s*:\s*["\']([^"\']+)["\']', nav_sec_m.group(1)):
+                    if lk not in en_keys:
+                        errors.append(
+                            f"v2.19.0 nav-registry i18n violation: app.js SETTINGS_NAV_SECTIONS labelKey {lk!r} missing from en.json"
+                        )
     in_p = repo_root / "framework" / "cns_intake.py"
     if in_p.is_file():
         in_src = in_p.read_text(encoding="utf-8", errors="replace")
         if "`eos intake triage`" in in_src:
             errors.append("v2.19.0 brand-sweep violation: framework/cns_intake.py still emits `eos intake triage`")
+
+    # Cross-seam ratchets:
+    # 1. cns_hooks.yaml must stay in PRESERVED_UNHASHED_EOS_FILES
+    trust_p = repo_root / "framework" / "cns_trust.py"
+    if trust_p.is_file():
+        try:
+            fw_str = str(repo_root / "framework")
+            if fw_str not in sys.path:
+                sys.path.insert(0, fw_str)
+            import cns_trust as _ct  # noqa: PLC0415
+
+            if "cns_hooks.yaml" not in getattr(_ct, "PRESERVED_UNHASHED_EOS_FILES", ()):
+                errors.append("v2.19.0 trust ratchet violation: 'cns_hooks.yaml' missing from cns_trust.PRESERVED_UNHASHED_EOS_FILES")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"v2.19.0 trust ratchet failed: {exc}")
+
+    # 2. Plugin hooks must never insert untrusted workspace repo_root/framework into sys.path
+    for hook_py in sorted((repo_root / "plugins").glob("*/hooks/*.py")):
+        try:
+            h_src = hook_py.read_text(encoding="utf-8", errors="replace")
+            if "sys.path.insert" in h_src and "framework" in h_src and "repo_root" in h_src:
+                errors.append(
+                    f"v2.19.0 zero-trust hook violation: {hook_py.relative_to(repo_root)} inserts workspace framework into sys.path"
+                )
+        except OSError:
+            pass
+
+    # 3. No runtime dispatch_repo_hook caller in framework/ may hardcode literal "visibility": "public"
+    for fw_py in sorted((repo_root / "framework").glob("*.py")):
+        if fw_py.name in ("cns_hooks.py", "cns_sim.py"):
+            continue
+        try:
+            fw_src = fw_py.read_text(encoding="utf-8", errors="replace")
+            if "dispatch_repo_hook(" not in fw_src:
+                continue
+            fw_tree = _parsed_ast(fw_py, ast_cache)
+            for node in ast.walk(fw_tree):
+                if isinstance(node, ast.Call):
+                    fn = node.func
+                    fname = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+                    if fname != "dispatch_repo_hook":
+                        continue
+                    for kw in node.keywords:
+                        if kw.arg == "payload" and isinstance(kw.value, ast.Dict):
+                            for k_node, v_node in zip(kw.value.keys, kw.value.values):
+                                if (
+                                    isinstance(k_node, ast.Constant)
+                                    and k_node.value == "visibility"
+                                    and isinstance(v_node, ast.Constant)
+                                    and v_node.value == "public"
+                                ):
+                                    errors.append(
+                                        f"v2.19.0 PRIV-06 hook ratchet violation: {fw_py.relative_to(repo_root)}:{node.lineno} hardcodes visibility='public' in dispatch_repo_hook()"
+                                    )
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def main() -> int:

@@ -588,19 +588,11 @@ def test_site_chat_setting_preserves_config_readonly_and_attention_privacy(
         encoding="utf-8",
     )
 
-    # Read-only server: safe UI pref allowed, repo config denied
+    # Read-only server: mutating POST /api/chat/apply-setting is fail-closed before reading body
+    # (safe UI prefs apply 100% client-side in app.js under evaluate_chat_nav_action_gate)
     ro_srv = cns_site.create_live_server(repo, port=0, writable=False, epic_mod=epic_mod)
     ro_csrf = ro_srv.cns_csrf_token  # type: ignore[attr-defined]
     try:
-        st_ui, ui_res = _dispatch(
-            ro_srv,
-            "POST",
-            "/api/chat/apply-setting",
-            {"action_id": "ui.theme", "value": "light"},
-            headers={"X-SwarmCNS-CSRF": ro_csrf},
-        )
-        assert st_ui == 200 and ui_res["mode"] == "apply_ui_pref"
-
         st_cfg, cfg_res = _dispatch(
             ro_srv,
             "POST",
@@ -608,7 +600,7 @@ def test_site_chat_setting_preserves_config_readonly_and_attention_privacy(
             {"action_id": "config.preflight_mode", "value": "deep", "confirmed": True},
             headers={"X-SwarmCNS-CSRF": ro_csrf},
         )
-        assert st_cfg == 403 and cfg_res["reason_code"] == "ERR_READONLY"
+        assert st_cfg == 405 and cfg_res.get("error") == "read_only_server"
     finally:
         ro_srv.server_close()
 

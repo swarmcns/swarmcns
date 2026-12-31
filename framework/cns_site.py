@@ -3384,7 +3384,7 @@ def render_site_html(
         "attention_api": f"{prefix}/attention" if is_live else None,
         "attention_resolve_api": f"{prefix}/attention/resolve" if is_write else None,
         "nav_registry_api": f"{prefix}/nav-registry" if is_live else None,
-        "chat_apply_setting_api": f"{prefix}/chat/apply-setting" if is_live else None,
+        "chat_apply_setting_api": f"{prefix}/chat/apply-setting" if is_write else None,
         "extension_tabs": _collect_extension_tabs_for_repo(meta.get("repo_root") or None) if is_live else [],
         "i18n_api": f"{prefix}/i18n" if is_live else None,
         "registration_banner_dismissed": eff_reg_banner_dismissed,
@@ -24315,6 +24315,9 @@ def create_live_server(
 
             if route_path == "/api/chat/apply-setting":
                 if not self._check_csrf(ctx):
+                    return
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "apply chat settings")
                     return
                 nav_mod = _load_cns_nav_registry()
                 if nav_mod is None:

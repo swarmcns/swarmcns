@@ -8,10 +8,10 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
-| S2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **8** | **0** | **0** | **0** | **0** | **0** | **0** | **8** |
+| S1 | 0 | 5 | 0 | 0 | 0 | 0 | 0 | 5 |
+| S2 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 2 |
+| S3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **8** | **0** | **0** | **0** | **0** | **0** | **8** |
 
 ## Spec coverage
 
@@ -25,21 +25,21 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Neutral Multi-Repo Self-Org (4 Modes), Shared-Runtime Lock & Pre-Action Routing | todo | — | — | — | — | — |
-| [S1-02](../work/S1-02.md) | Universal cns session title IDE Adapter & Scope-Expansion Refresh | todo | — | — | — | — | — |
-| [S1-03](../work/S1-03.md) | Modular Upgrade-Safe .cns/rules/*.md & Declarative cns_hooks.yaml | todo | — | — | — | — | — |
-| [S1-04](../work/S1-04.md) | Backend Hygiene, Unified Attention Hub, Canonical Nav Registry & EOS Sweep | todo | — | — | — | — | — |
-| [S1-05](../work/S1-05.md) | Dashboard Frontend UX Overhaul, Instant Searchable Settings & 14-Locale i18n | todo | — | — | — | — | S1-04 |
+| [S1-01](../work/S1-01.md) | Neutral Multi-Repo Self-Org (4 Modes), Shared-Runtime Lock & Pre-Action Routing | in_progress | — | — | — | — | — |
+| [S1-02](../work/S1-02.md) | Universal cns session title IDE Adapter & Scope-Expansion Refresh | in_progress | — | — | — | — | — |
+| [S1-03](../work/S1-03.md) | Modular Upgrade-Safe .cns/rules/*.md & Declarative cns_hooks.yaml | in_progress | — | — | — | — | — |
+| [S1-04](../work/S1-04.md) | Backend Hygiene, Unified Attention Hub, Canonical Nav Registry & EOS Sweep | in_progress | — | — | — | — | — |
+| [S1-05](../work/S1-05.md) | Dashboard Frontend UX Overhaul, Instant Searchable Settings & 14-Locale i18n | in_progress | — | — | — | — | S1-04 |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | Formal Verification: Lean 4 #124-#127, TLA+ #27-#28, Sim-Lab & AST Ratchets | todo | — | — | — | — | S1-01, S1-02, S1-03, S1-04, S1-05 |
-| [S2-02](../work/S2-02.md) | Gate 4 Docs, Handbook #59, Full Assistant Audit, 14-Lang i18n & v2.19.0 Manifests | todo | — | — | — | — | S2-01 |
+| [S2-01](../work/S2-01.md) | Formal Verification: Lean 4 #124-#127, TLA+ #27-#28, Sim-Lab & AST Ratchets | in_progress | — | — | — | — | S1-01, S1-02, S1-03, S1-04, S1-05 |
+| [S2-02](../work/S2-02.md) | Gate 4 Docs, Handbook #59, Full Assistant Audit, 14-Lang i18n & v2.19.0 Manifests | in_progress | — | — | — | — | S2-01 |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Cross-Seam Hunt, Cold @verifier PASS, Gate 5B Browser QA & Gate 6 v2.19.0 Ship | todo | — | — | — | — | S2-02 |
+| [S3-01](../work/S3-01.md) | Cross-Seam Hunt, Cold @verifier PASS, Gate 5B Browser QA & Gate 6 v2.19.0 Ship | in_progress | — | — | — | — | S2-02 |
