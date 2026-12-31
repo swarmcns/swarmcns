@@ -5976,7 +5976,7 @@ def _scenario_k8s_portable_deploy_and_security_gates(
     if not bundled_audit.get("ok") or bundled_audit.get("decision") != "allow_k8s_deploy":
         return False, f"bundled manifest audit failed: {bundled_audit!r}"
 
-    ext_url = "postgresql://swarmcns@db.internal:5432/swarmcns?sslmode=require"
+    ext_url = "postgresql://db.example.com:5432/swarmcns?sslmode=require"
     ext_yaml = cns_deploy.render_k8s_manifests(
         namespace="swarmcns-sim",
         postgres_mode="external",

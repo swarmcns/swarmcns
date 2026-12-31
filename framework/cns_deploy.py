@@ -87,6 +87,7 @@ DEFAULT_CONFIGMAP_NAME: str = "swarmcns-config"
 DEFAULT_SERVICE_ACCOUNT_NAME: str = "swarmcns-app"
 DEFAULT_ROLE_NAME: str = "swarmcns-app-role"
 DEFAULT_ROLE_BINDING_NAME: str = "swarmcns-app-rolebinding"
+_K8S_RBAC_GROUP: str = "rbac.authorization.k8s.io"
 DEFAULT_NETPOL_NAME: str = "swarmcns-default-isolation"
 DEFAULT_RUN_AS_UID: int = 10001
 DEFAULT_POSTGRES_RUN_AS_UID: int = 70
@@ -1114,7 +1115,7 @@ def render_k8s_manifests(
                 "labels": _base_labels("rbac", release_name, version),
             },
             "roleRef": {
-                "apiGroup": "rbac.authorization.k8s.io",
+                "apiGroup": _K8S_RBAC_GROUP,
                 "kind": "Role",
                 "name": DEFAULT_ROLE_NAME,
             },
