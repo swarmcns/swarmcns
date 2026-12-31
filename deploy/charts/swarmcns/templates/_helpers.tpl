@@ -45,6 +45,9 @@ Fail-closed validation guard for single-namespace RFC-1123 naming and Postgres T
 {{- fail (printf "Invalid postgres.mode %q: must be bundled or external." $pgMode) -}}
 {{- end -}}
 {{- if eq $pgMode "external" -}}
+{{- if not (trim (default "" .Values.postgres.external.host)) -}}
+{{- fail "External Postgres requires a non-empty postgres.external.host when postgres.mode is external." -}}
+{{- end -}}
 {{- $sslMode := default "" .Values.postgres.external.sslMode | lower -}}
 {{- if not (has $sslMode (list "require" "verify-ca" "verify-full")) -}}
 {{- fail (printf "External Postgres requires postgres.external.sslMode in [require, verify-ca, verify-full], got %q." $sslMode) -}}
@@ -53,6 +56,12 @@ Fail-closed validation guard for single-namespace RFC-1123 naming and Postgres T
 {{- $secretsMode := default "k8s-secret" .Values.secrets.mode -}}
 {{- if not (has $secretsMode (list "k8s-secret" "external-secrets")) -}}
 {{- fail (printf "Invalid secrets.mode %q: must be k8s-secret or external-secrets." $secretsMode) -}}
+{{- end -}}
+{{- if eq $secretsMode "external-secrets" -}}
+{{- $storeKind := default "" .Values.secrets.externalSecrets.secretStoreRef.kind -}}
+{{- if ne $storeKind "SecretStore" -}}
+{{- fail (printf "ExternalSecrets must use namespace-scoped SecretStore (got %q); ClusterSecretStore is blocked." $storeKind) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 

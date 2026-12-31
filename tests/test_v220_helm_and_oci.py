@@ -173,14 +173,32 @@ class TestHelmChartStructureAndInvariants:
             text = (TEMPLATES_DIR / rel).read_text(encoding="utf-8")
             assert 'include "swarmcns.namespace"' in text, f"{rel} missing namespace helper"
             assert "automountServiceAccountToken: false" in text, f"{rel} must disable SA token automount"
-            assert "toYaml .Values.podSecurityContext" in text, f"{rel} missing podSecurityContext"
-            assert "toYaml .Values.containerSecurityContext" in text, f"{rel} missing containerSecurityContext"
+            if rel == "postgres-statefulset.yaml":
+                assert "toYaml .Values.postgres.bundled.podSecurityContext" in text, f"{rel} missing postgres podSecurityContext"
+                assert "toYaml .Values.postgres.bundled.containerSecurityContext" in text, f"{rel} missing postgres containerSecurityContext"
+            else:
+                assert "toYaml .Values.podSecurityContext" in text, f"{rel} missing podSecurityContext"
+                assert "toYaml .Values.containerSecurityContext" in text, f"{rel} missing containerSecurityContext"
             assert "readOnly: true" in text, f"{rel} missing read-only Secret mount"
             assert "mountPath: /etc/swarmcns/secrets" in text, f"{rel} missing secret mount path"
             assert "livenessProbe:" in text, f"{rel} missing livenessProbe"
             assert "readinessProbe:" in text, f"{rel} missing readinessProbe"
             assert "resources:" in text, f"{rel} missing resources"
             assert "secretName: {{ .Values.secrets.existingSecretName }}" in text, f"{rel} missing existingSecretName"
+
+        values = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
+        pg_pod_sc = values["postgres"]["bundled"]["podSecurityContext"]
+        pg_ctr_sc = values["postgres"]["bundled"]["containerSecurityContext"]
+        assert pg_pod_sc["runAsNonRoot"] is True
+        assert pg_pod_sc["runAsUser"] == 70
+        assert pg_pod_sc["runAsGroup"] == 70
+        assert pg_pod_sc["fsGroup"] == 70
+        assert pg_ctr_sc["runAsNonRoot"] is True
+        assert pg_ctr_sc["runAsUser"] == 70
+        assert pg_ctr_sc["runAsGroup"] == 70
+        assert pg_ctr_sc["readOnlyRootFilesystem"] is True
+        assert pg_ctr_sc["allowPrivilegeEscalation"] is False
+        assert pg_ctr_sc["capabilities"]["drop"] == ["ALL"]
 
         cns_mcp_text = (TEMPLATES_DIR / "cns-mcp-deployment.yaml").read_text(encoding="utf-8")
         assert "medium: Memory" in cns_mcp_text
@@ -195,10 +213,35 @@ class TestHelmChartStructureAndInvariants:
         svc_text = (TEMPLATES_DIR / "postgres-service.yaml").read_text(encoding="utf-8")
         cfg_text = (TEMPLATES_DIR / "configmap.yaml").read_text(encoding="utf-8")
         ext_secret_text = (TEMPLATES_DIR / "externalsecret.yaml").read_text(encoding="utf-8")
+        notes_text = (TEMPLATES_DIR / "NOTES.txt").read_text(encoding="utf-8")
 
         for label, txt in (("helpers", helpers_text), ("statefulset", sts_text)):
             assert '"require" "verify-ca" "verify-full"' in txt, f"{label} missing sslMode allowlist"
             assert "fail (" in txt, f"{label} missing Helm fail guard"
+
+        # Empty external host and non-SecretStore (ClusterSecretStore escape) must fail closed.
+        assert "postgres.external.host" in helpers_text
+        assert "non-empty postgres.external.host" in helpers_text
+        assert 'ne $storeKind "SecretStore"' in helpers_text
+        assert "ClusterSecretStore is blocked" in helpers_text
+        assert 'include "swarmcns.validate"' in ext_secret_text
+
+        # Canonical underscore Secret keys across ExternalSecret, values.yaml, and NOTES.txt.
+        canonical_keys = (
+            "mcp_http_tokens.json",
+            "database_url",
+            "postgres_user",
+            "postgres_password",
+            "signing_key",
+            "session_signing_key",
+        )
+        for key in canonical_keys:
+            assert f"secretKey: {key}" in ext_secret_text, f"externalsecret.yaml missing canonical key {key}"
+            assert key in notes_text, f"NOTES.txt missing canonical key {key}"
+
+        values = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
+        remote_keys = values["secrets"]["externalSecrets"]["remoteKeys"]
+        assert set(remote_keys.values()) == {f"swarmcns/{k}" for k in canonical_keys}
 
         assert 'eq .Values.postgres.mode "bundled"' in sts_text
         assert 'eq .Values.postgres.mode "bundled"' in svc_text
@@ -270,6 +313,7 @@ class TestDockerfileAndEntrypoint:
         assert "AS builder" in text
         assert "AS runtime" in text
         assert "--wheel" in text
+        assert "--no-isolation" in text
         assert "--no-index --find-links=/wheels" in text
         assert "USER 10001:10001" in text
         assert "HEALTHCHECK" in text and "/health" in text
@@ -325,6 +369,40 @@ class TestDockerfileAndEntrypoint:
         )
         assert bad.returncode != 0
         assert "SECRET_SHOULD_NOT_LEAK" not in bad.stdout + bad.stderr
+
+    def test_entrypoint_sigterm_exits_zero_and_clears_traps(self) -> None:
+        text = ENTRYPOINT_PATH.read_text(encoding="utf-8")
+        assert "trap - TERM INT" in text
+        assert "exit 0" in text
+        assert "trap on_signal TERM INT" in text
+
+        # Extract the exact cleanup/on_signal/trap section and execute it under sh.
+        m = re.search(r"(cleanup\(\)\s*\{.*?trap on_signal TERM INT)", text, re.DOTALL)
+        assert m is not None, "Could not locate cleanup/on_signal/trap block in entrypoint.sh"
+        harness = (
+            "set -eu\n"
+            'MCP_PID=""\n'
+            'PROXY_PID=""\n'
+            + m.group(1)
+            + "\nsleep 30 &\nMCP_PID=$!\nsleep 30 &\nPROXY_PID=$!\necho READY\nwait\n"
+        )
+        proc = subprocess.Popen(
+            ["sh", "-c", harness],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc.stdout is not None
+            ready = proc.stdout.readline().strip()
+            assert ready == "READY"
+            proc.terminate()
+            rc = proc.wait(timeout=5)
+            assert rc == 0, f"Expected exit 0 on SIGTERM, got {rc}"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 class TestK8sPodProxy:
@@ -513,6 +591,170 @@ class TestK8sPodProxy:
             upstream.shutdown()
             upstream.server_close()
 
+    def test_proxy_smuggling_oversized_upstream_sse_error_and_concurrency_cap(self) -> None:
+        import socket
+
+        mod = _load_proxy()
+        sse_gate = threading.Event()
+
+        class _HardeningUpstreamHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/mcp?case=oversized":
+                    payload = b"X" * (mod.MAX_BODY_BYTES + 1024)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(payload)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+                if self.path == "/mcp?case=sse_drop":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"event: message\ndata: hello\n\n")
+                    self.wfile.flush()
+                    # Abruptly drop socket mid-stream.
+                    self.connection.close()
+                    return
+                if self.path == "/mcp?case=slow":
+                    sse_gate.wait(timeout=3.0)
+                    raw = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(raw)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                raw = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        def _raw_http(port: int, payload: bytes) -> bytes:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(payload)
+                chunks: list[bytes] = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                return b"".join(chunks)
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HardeningUpstreamHandler)
+        upstream_port = upstream.server_address[1]
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+        allowed = mod.build_allowed_hosts(service_name="swarmcns-cns-mcp", namespace="swarmcns")
+        proxy = mod.create_proxy_server(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            internal_port=upstream_port,
+            allowed_hosts=allowed,
+            env={"KUBERNETES_SERVICE_HOST": "10.96.0.1"},
+            max_concurrent_requests=1,
+        )
+        proxy_port = proxy.server_address[1]
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+        try:
+            # Duplicate Host -> 400
+            raw = _raw_http(
+                proxy_port,
+                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            assert raw.startswith(b"HTTP/1.1 400 ")
+
+            # Any Transfer-Encoding (even non-chunked) -> 411
+            raw = _raw_http(
+                proxy_port,
+                b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n",
+            )
+            assert raw.startswith(b"HTTP/1.1 411 ")
+
+            # Duplicate Content-Length -> 400
+            raw = _raw_http(
+                proxy_port,
+                b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )
+            assert raw.startswith(b"HTTP/1.1 400 ")
+
+            # Non-ASCII-digit Content-Length -> 400 (leading/trailing OWS is valid per RFC 9110 §5.5)
+            for bad_cl in (b"+2", "\u0662".encode("utf-8"), b"2_0", b"2,2"):
+                raw = _raw_http(
+                    proxy_port,
+                    b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " + bad_cl + b"\r\nConnection: close\r\n\r\n{}",
+                )
+                assert raw.startswith(b"HTTP/1.1 400 "), f"Expected 400 for Content-Length={bad_cl!r}, got {raw[:40]!r}"
+
+            # Control character in forwarded request header -> 400
+            raw = _raw_http(
+                proxy_port,
+                b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: bad\x01agent\r\nConnection: close\r\n\r\n",
+            )
+            assert raw.startswith(b"HTTP/1.1 400 ")
+
+            # Oversized upstream non-SSE body -> clean 502 JSON (never truncated 200)
+            raw = _raw_http(
+                proxy_port,
+                b"GET /mcp?case=oversized HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            assert raw.startswith(b"HTTP/1.1 502 "), f"Expected 502 for oversized upstream body, got {raw[:80]!r}"
+            assert b"bad_gateway" in raw
+
+            # SSE mid-stream drop after headers_sent -> no injected 502 payload
+            raw = _raw_http(
+                proxy_port,
+                b"GET /mcp?case=sse_drop HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            assert raw.startswith(b"HTTP/1.1 200 ")
+            assert b"event: message" in raw
+            assert b"bad_gateway" not in raw
+            assert b"502" not in raw
+
+            # Concurrency semaphore cap -> 503 when saturated
+            slow_resp: list[bytes] = []
+            t = threading.Thread(
+                target=lambda: slow_resp.append(
+                    _raw_http(proxy_port, b"GET /mcp?case=slow HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                ),
+                daemon=True,
+            )
+            t.start()
+            import time
+
+            time.sleep(0.15)
+            sat = _raw_http(
+                proxy_port,
+                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            sse_gate.set()
+            t.join(timeout=5)
+            assert sat.startswith(b"HTTP/1.1 503 "), f"Expected 503 under saturation, got {sat[:40]!r}"
+            assert slow_resp and slow_resp[0].startswith(b"HTTP/1.1 200 ")
+        finally:
+            sse_gate.set()
+            proxy.shutdown()
+            proxy.server_close()
+            upstream.shutdown()
+            upstream.server_close()
+
 
 class TestGhcrWorkflowAndAcrScript:
     def test_ghcr_workflow_valid_and_passes_supply_chain_ratchet(self) -> None:
@@ -529,6 +771,11 @@ class TestGhcrWorkflowAndAcrScript:
         assert "ghcr.io" in raw
         assert "swarmcns/cns-mcp" in raw
         assert "oci://ghcr.io/swarmcns/charts" in raw
+        assert "docker buildx create --name cns-builder --driver docker-container --bootstrap --use" in raw
+        assert '--app-version "${VERSION}"' in raw
+        attest_idx = raw.index("Attest Helm chart provenance")
+        attest_block = raw[attest_idx : attest_idx + 200]
+        assert "github.event_name == 'push' || inputs.dry_run == false" in attest_block
 
         # Check every third-party uses: is 40-char SHA pinned via the repo's real CI ratchet.
         inv = _load_invariants()
@@ -545,6 +792,17 @@ class TestGhcrWorkflowAndAcrScript:
         # Missing --registry fails loudly.
         missing = subprocess.run(["bash", str(ACR_SCRIPT_PATH)], capture_output=True, text=True, check=False)
         assert missing.returncode != 0
+
+        # Trailing option without value fails loudly via shift guard (not unbound/shift error).
+        for dangling_flag in ("--registry", "--tag", "--namespace", "--provider"):
+            dang = subprocess.run(
+                ["bash", str(ACR_SCRIPT_PATH), dangling_flag],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert dang.returncode == 2
+            assert "requires a value" in dang.stderr
 
         # Mutable-only 'latest' tag refused.
         bad_tag = subprocess.run(
@@ -573,6 +831,10 @@ class TestGhcrWorkflowAndAcrScript:
             assert "Mode:       DRY-RUN" in res.stdout
             assert ":2.19.1" in res.stdout
             assert ":sha-" in res.stdout
+            assert "--app-version 2.19.1" in res.stdout
+            assert "--set cnsMcp.image.registry=" in res.stdout
+            assert "--set cnsMcp.image.repository=cns-mcp" in res.stdout
+            assert "--set imageRegistry=" not in res.stdout
             assert "helm upgrade --install" in res.stdout
             assert "--namespace cns-prod" in res.stdout
 

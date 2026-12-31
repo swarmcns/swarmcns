@@ -8018,23 +8018,89 @@ def check_v220_epic079_k8s_ratchets(
                     errors.append(
                         f"v2.20.0 K8s chart ratchet violation: {rel_fp} sets privileged: true"
                     )
-                # Detect RBAC rules granting write verbs on secrets.
-                for rule_block in re.split(r"(?m)^\s*-\s+apiGroups:", txt)[1:]:
-                    if re.search(r"resources:\s*\[[^\]]*['\"]?secrets?['\"]?", rule_block, re.I) or re.search(
-                        r"resources:\s*\[[^\]]*['\"]?\*['\"]?", rule_block
-                    ):
-                        verbs_m = re.search(r"verbs:\s*\[([^\]]*)\]", rule_block)
-                        if verbs_m:
-                            verb_items = [
-                                v.strip().strip("'\"").lower()
-                                for v in verbs_m.group(1).split(",")
-                                if v.strip()
-                            ]
-                            bad_verbs = [v for v in verb_items if v in secret_write_verbs]
-                            if bad_verbs:
-                                errors.append(
-                                    f"v2.20.0 K8s chart ratchet violation: {rel_fp} grants secret write verbs {bad_verbs}"
-                                )
+                # Detect RoleBinding referencing roleRef.kind: ClusterRole (block or flow style, case-insensitive).
+                lines = txt.splitlines()
+                role_ref_indent: int | None = None
+                for ln in lines:
+                    stripped = ln.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    indent = len(ln) - len(ln.lstrip(" "))
+                    if role_ref_indent is not None:
+                        if indent <= role_ref_indent:
+                            role_ref_indent = None
+                        elif re.match(r"kind\s*:\s*['\"]?clusterrole['\"]?\s*(?:#.*)?$", stripped, re.I):
+                            errors.append(
+                                f"v2.20.0 K8s chart ratchet violation: {rel_fp} binds roleRef.kind: ClusterRole"
+                            )
+                    if re.match(r"roleRef\s*:\s*(?:\{.*\})?\s*(?:#.*)?$", stripped):
+                        if re.search(r"\bkind\s*:\s*['\"]?clusterrole['\"]?(?=[\s,}])", stripped, re.I):
+                            errors.append(
+                                f"v2.20.0 K8s chart ratchet violation: {rel_fp} binds roleRef.kind: ClusterRole"
+                            )
+                        elif "{" not in stripped:
+                            role_ref_indent = indent
+
+                # Detect RBAC rules granting write verbs on secrets (flow-style AND multi-line block-style YAML).
+                def _extract_yaml_rule_list(block: str, field_name: str) -> list[str]:
+                    values: list[str] = []
+                    block_lines = block.splitlines()
+                    pat = re.compile(rf"^(\s*){re.escape(field_name)}\s*:\s*(.*)$")
+                    for idx, line in enumerate(block_lines):
+                        # Strip inline comments outside quotes conservatively.
+                        clean = re.sub(r"\s+#.*$", "", line) if ("'" not in line and '"' not in line) else line
+                        m = pat.match(clean)
+                        if not m:
+                            continue
+                        base_indent = len(m.group(1))
+                        rhs = m.group(2).strip()
+                        if rhs.startswith("[") and "]" in rhs:
+                            inner = rhs[1 : rhs.find("]")]
+                            for item in inner.split(","):
+                                tok = item.strip().strip("'\"").lower()
+                                if tok:
+                                    values.append(tok)
+                        elif rhs == "" or rhs.startswith("#"):
+                            for sub in block_lines[idx + 1 :]:
+                                sub_s = sub.strip()
+                                if not sub_s or sub_s.startswith("#"):
+                                    continue
+                                sub_indent = len(sub) - len(sub.lstrip(" "))
+                                if sub_indent < base_indent:
+                                    break
+                                if sub_indent == base_indent and not sub_s.startswith("-"):
+                                    break
+                                if sub_s.startswith("-"):
+                                    item_raw = sub_s[1:].strip()
+                                    if "'" not in item_raw and '"' not in item_raw:
+                                        item_raw = re.sub(r"\s+#.*$", "", item_raw).strip()
+                                    tok = item_raw.strip("'\"").lower()
+                                    if tok:
+                                        values.append(tok)
+                                else:
+                                    break
+                    return values
+
+                rule_split_re = re.compile(
+                    r"(?m)^\s*-\s+(?=(?:apiGroups|resources|verbs|nonResourceURLs|resourceNames)\s*:)"
+                )
+                for rule_block in rule_split_re.split(txt)[1:]:
+                    # Normalize leading "- field:" indent to plain spaces for uniform field matching.
+                    norm_block = re.sub(r"^(\s*)-\s+", r"\1  ", rule_block)
+                    # Prefix a synthetic indent on the very first line (which lost its leading whitespace to split).
+                    res_items = _extract_yaml_rule_list(norm_block, "resources")
+                    if not res_items and re.match(r"resources\s*:", rule_block):
+                        res_items = _extract_yaml_rule_list("  " + rule_block, "resources")
+                    verb_items = _extract_yaml_rule_list(norm_block, "verbs")
+                    if not verb_items and re.match(r"verbs\s*:", rule_block):
+                        verb_items = _extract_yaml_rule_list("  " + rule_block, "verbs")
+                    touches_secrets = any(r.split("/", 1)[0] in ("secret", "secrets", "*") for r in res_items)
+                    if touches_secrets:
+                        bad_verbs = [v for v in verb_items if v in secret_write_verbs]
+                        if bad_verbs:
+                            errors.append(
+                                f"v2.20.0 K8s chart ratchet violation: {rel_fp} grants secret write verbs {bad_verbs}"
+                            )
                 low_txt = txt.lower()
                 for tok in dns_tokens:
                     if tok in low_txt:

@@ -26,10 +26,13 @@ import os
 import re
 import socketserver
 import sys
+import threading
 import urllib.parse
 from typing import Mapping, Optional, Sequence
 
 MAX_BODY_BYTES = 4 * 1024 * 1024
+CLIENT_SOCKET_TIMEOUT_SECONDS = 30.0
+MAX_CONCURRENT_REQUESTS = 128
 UPSTREAM_TIMEOUT_SECONDS = 30.0
 READYZ_TIMEOUT_SECONDS = 3.0
 ALLOWED_MCP_METHODS = frozenset({"POST", "GET", "DELETE", "PATCH"})
@@ -58,6 +61,11 @@ _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _HOSTNAME_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
 )
+
+
+def _has_ctl_chars(value: str) -> bool:
+    """Return True if value contains CR, LF, or any other ASCII control character."""
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
 def _normalize_host_entry(raw: str) -> Optional[str]:
@@ -205,13 +213,36 @@ def create_proxy_server(
     allowed_hosts: frozenset[str],
     env: Optional[Mapping[str, str]] = None,
     upstream_timeout: float = UPSTREAM_TIMEOUT_SECONDS,
+    client_timeout: float = CLIENT_SOCKET_TIMEOUT_SECONDS,
+    max_concurrent_requests: int = MAX_CONCURRENT_REQUESTS,
 ) -> _ThreadingProxyHTTPServer:
     """Create the configured in-pod reverse proxy server (fails closed outside K8s)."""
     check_in_cluster_env(env)
     upstream_host_hdr = f"127.0.0.1:{int(internal_port)}"
+    concurrency_sem = threading.BoundedSemaphore(max(1, int(max_concurrent_requests)))
 
     class _ProxyHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.request.settimeout(float(client_timeout))
+            except OSError:
+                pass
+
+        def _run_bounded(self, fn, *, head_only: bool = False) -> None:
+            if not concurrency_sem.acquire(blocking=False):
+                self._send_json(
+                    503,
+                    {"error": "service_unavailable", "message": "Proxy concurrency limit reached."},
+                    head_only=head_only,
+                )
+                return
+            try:
+                fn()
+            finally:
+                concurrency_sem.release()
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             # Minimal structured metadata only; never log headers or auth tokens.
@@ -233,7 +264,15 @@ def create_proxy_server(
             self.close_connection = True
 
         def _validate_host(self, *, head_only: bool = False) -> bool:
-            host_hdr = str(self.headers.get("Host") or "")
+            host_hdrs = self.headers.get_all("Host") or []
+            if len(host_hdrs) != 1:
+                self._send_json(
+                    400,
+                    {"error": "invalid_host_header", "message": "Exactly one Host header is required."},
+                    head_only=head_only,
+                )
+                return False
+            host_hdr = str(host_hdrs[0] or "")
             if not is_allowed_host_header(host_hdr, allowed_hosts):
                 self._send_json(
                     403,
@@ -266,39 +305,56 @@ def create_proxy_server(
                 self._send_json(404, {"error": "not_found"})
                 return
 
-            body: Optional[bytes] = None
-            content_length_raw = self.headers.get("Content-Length")
-            transfer_encoding = str(self.headers.get("Transfer-Encoding") or "").lower()
-            if "chunked" in transfer_encoding:
-                self._send_json(411, {"error": "length_required"})
+            te_hdrs = self.headers.get_all("Transfer-Encoding") or []
+            if te_hdrs:
+                self._send_json(
+                    411,
+                    {"error": "length_required", "message": "Transfer-Encoding is not supported; send Content-Length."},
+                )
                 return
-            if content_length_raw is not None:
-                try:
-                    content_length = int(content_length_raw)
-                except ValueError:
+
+            cl_hdrs = self.headers.get_all("Content-Length") or []
+            if len(cl_hdrs) > 1:
+                self._send_json(400, {"error": "duplicate_content_length"})
+                return
+
+            body: Optional[bytes] = None
+            if len(cl_hdrs) == 1:
+                cl_raw = str(cl_hdrs[0]).strip()
+                if not cl_raw or not all("0" <= ch <= "9" for ch in cl_raw):
                     self._send_json(400, {"error": "invalid_content_length"})
                     return
-                if content_length < 0:
-                    self._send_json(400, {"error": "invalid_content_length"})
-                    return
+                content_length = int(cl_raw)
                 if content_length > MAX_BODY_BYTES:
                     self._send_json(413, {"error": "payload_too_large"})
                     return
                 if content_length > 0:
                     body = self.rfile.read(content_length)
+                    if len(body) != content_length:
+                        self._send_json(400, {"error": "incomplete_request_body"})
+                        return
             elif method == "POST":
                 body = b""
 
             target = f"{split.path}?{split.query}" if split.query else split.path
             fwd_headers = {"Host": upstream_host_hdr}
             for hdr_name in FORWARDED_REQUEST_HEADERS:
-                val = self.headers.get(hdr_name)
-                if val is not None:
-                    fwd_headers[hdr_name] = val
+                vals = self.headers.get_all(hdr_name) or []
+                if not vals:
+                    continue
+                for val in vals:
+                    if _has_ctl_chars(str(val)):
+                        self._send_json(400, {"error": "invalid_header_value"})
+                        return
+                if hdr_name == "accept" and len(vals) > 1:
+                    fwd_headers[hdr_name] = ", ".join(str(v) for v in vals)
+                else:
+                    fwd_headers[hdr_name] = str(vals[0])
             if body is not None:
                 fwd_headers["Content-Length"] = str(len(body))
 
             conn: Optional[http.client.HTTPConnection] = None
+            headers_sent = False
             try:
                 conn = http.client.HTTPConnection("127.0.0.1", int(internal_port), timeout=upstream_timeout)
                 conn.request(method, target, body=body, headers=fwd_headers)
@@ -307,17 +363,26 @@ def create_proxy_server(
                 content_type = str(resp.getheader("Content-Type") or "")
                 is_sse = "text/event-stream" in content_type.lower()
 
-                self.send_response(resp.status, resp.reason)
-                for key, val in resp.getheaders():
-                    low = key.lower()
-                    if low in HOP_BY_HOP_HEADERS or low == "content-length":
-                        continue
-                    self.send_header(key, val)
-
                 if is_sse:
+                    sock = getattr(conn, "sock", None)
+                    if sock is None:
+                        raw_fp = getattr(getattr(resp, "fp", None), "raw", None)
+                        sock = getattr(raw_fp, "_sock", None)
+                    if sock is not None:
+                        try:
+                            sock.settimeout(None)
+                        except OSError:
+                            pass
+                    self.send_response(resp.status, resp.reason)
+                    for key, val in resp.getheaders():
+                        low = key.lower()
+                        if low in HOP_BY_HOP_HEADERS or low in ("content-length", "server", "date"):
+                            continue
+                        self.send_header(key, val)
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    headers_sent = True
                     while True:
                         chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
                         if not chunk:
@@ -327,23 +392,36 @@ def create_proxy_server(
                 else:
                     resp_body = resp.read(MAX_BODY_BYTES + 1)
                     if len(resp_body) > MAX_BODY_BYTES:
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        self.close_connection = True
+                        self._send_json(
+                            502,
+                            {
+                                "error": "bad_gateway",
+                                "message": "Upstream response exceeded maximum allowed size.",
+                            },
+                        )
                         return
+                    self.send_response(resp.status, resp.reason)
+                    for key, val in resp.getheaders():
+                        low = key.lower()
+                        if low in HOP_BY_HOP_HEADERS or low in ("content-length", "server", "date"):
+                            continue
+                        self.send_header(key, val)
                     if resp.status not in (204, 304):
                         self.send_header("Content-Length", str(len(resp_body)))
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    headers_sent = True
                     if resp_body and resp.status not in (204, 304):
                         self.wfile.write(resp_body)
                         self.wfile.flush()
                 self.close_connection = True
             except Exception:
-                try:
-                    self._send_json(502, {"error": "bad_gateway", "message": "Loopback MCP server unreachable."})
-                except OSError:
-                    pass
+                if not headers_sent:
+                    try:
+                        self._send_json(502, {"error": "bad_gateway", "message": "Loopback MCP server unreachable."})
+                    except OSError:
+                        pass
+                self.close_connection = True
             finally:
                 if conn is not None:
                     try:
@@ -352,35 +430,50 @@ def create_proxy_server(
                         pass
 
         def do_HEAD(self) -> None:  # noqa: N802
-            if not self._validate_host(head_only=True):
-                return
-            path = urllib.parse.urlsplit(self.path or "/").path or "/"
-            if self._handle_health_or_ready(path, head_only=True):
-                return
-            self._send_json(404, {"error": "not_found"}, head_only=True)
+            def _handle() -> None:
+                if not self._validate_host(head_only=True):
+                    return
+                path = urllib.parse.urlsplit(self.path or "/").path or "/"
+                if self._handle_health_or_ready(path, head_only=True):
+                    return
+                self._send_json(404, {"error": "not_found"}, head_only=True)
+
+            self._run_bounded(_handle, head_only=True)
 
         def do_GET(self) -> None:  # noqa: N802
-            if not self._validate_host():
-                return
-            path = urllib.parse.urlsplit(self.path or "/").path or "/"
-            if self._handle_health_or_ready(path, head_only=False):
-                return
-            self._proxy_mcp("GET")
+            def _handle() -> None:
+                if not self._validate_host():
+                    return
+                path = urllib.parse.urlsplit(self.path or "/").path or "/"
+                if self._handle_health_or_ready(path, head_only=False):
+                    return
+                self._proxy_mcp("GET")
+
+            self._run_bounded(_handle)
 
         def do_POST(self) -> None:  # noqa: N802
-            if not self._validate_host():
-                return
-            self._proxy_mcp("POST")
+            def _handle() -> None:
+                if not self._validate_host():
+                    return
+                self._proxy_mcp("POST")
+
+            self._run_bounded(_handle)
 
         def do_DELETE(self) -> None:  # noqa: N802
-            if not self._validate_host():
-                return
-            self._proxy_mcp("DELETE")
+            def _handle() -> None:
+                if not self._validate_host():
+                    return
+                self._proxy_mcp("DELETE")
+
+            self._run_bounded(_handle)
 
         def do_PATCH(self) -> None:  # noqa: N802
-            if not self._validate_host():
-                return
-            self._proxy_mcp("PATCH")
+            def _handle() -> None:
+                if not self._validate_host():
+                    return
+                self._proxy_mcp("PATCH")
+
+            self._run_bounded(_handle)
 
     return _ThreadingProxyHTTPServer((listen_host, int(listen_port)), _ProxyHandler)
 

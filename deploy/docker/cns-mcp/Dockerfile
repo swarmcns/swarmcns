@@ -22,7 +22,7 @@ COPY instructions ./instructions
 COPY plugins/opencode-swarmcns ./plugins/opencode-swarmcns
 
 RUN python -m pip install --no-cache-dir "hatchling>=1.25" build \
-    && python -m build --wheel --outdir /wheels \
+    && python -m build --wheel --no-isolation --outdir /wheels \
     && python -m pip wheel --no-cache-dir --wheel-dir /wheels "PyYAML>=6.0.4,<7"
 
 FROM ${PYTHON_IMAGE} AS runtime

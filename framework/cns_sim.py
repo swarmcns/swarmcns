@@ -5956,6 +5956,8 @@ def _scenario_k8s_portable_deploy_and_security_gates(
     """Permanent $0 Sim-Lab #32: K8s deploy engine, hostile manifest rejection,
     out-of-band secret bootstrap, kubelet symlink staging, and board directive visibility.
     """
+    import re  # noqa: PLC0415
+
     import cns_deploy  # noqa: PLC0415
     import cns_mcp_http  # noqa: PLC0415
 
@@ -6034,7 +6036,11 @@ def _scenario_k8s_portable_deploy_and_security_gates(
             "external_db_no_tls",
             "external",
             "deny_external_postgres_without_tls",
-            ext_yaml.replace("SWARMCNS_POSTGRES_SSLMODE: require", "SWARMCNS_POSTGRES_SSLMODE: disable"),
+            re.sub(
+                r"((?:CNS|SWARMCNS)_POSTGRES_SSLMODE:\s*['\"]?)require(['\"]?)",
+                r"\1disable\2",
+                ext_yaml,
+            ),
         ),
         (
             "root_container",

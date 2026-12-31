@@ -90,6 +90,10 @@ jobs:
         run: |
           printf '%s' "$GHCR_TOKEN" | docker login "$REGISTRY" -u "$ACTOR" --password-stdin
 
+      - name: Set up Docker Buildx builder
+        run: |
+          docker buildx create --name cns-builder --driver docker-container --bootstrap --use
+
       - name: Build OCI image for ${{ matrix.platform }}
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -179,15 +183,43 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
+      - name: Derive chart app version
+        id: chart_meta
+        env:
+          INPUT_TAG: ${{ inputs.tag_override }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          raw = (os.environ.get("INPUT_TAG") or "").strip()
+          if not raw:
+              ref_name = (os.environ.get("REF_NAME") or "").strip()
+              if ref_name.startswith("v"):
+                  raw = ref_name[1:]
+              else:
+                  chart = pathlib.Path("deploy/charts/swarmcns/Chart.yaml").read_text(encoding="utf-8")
+                  m = re.search(r'^appVersion:\s*"?([0-9A-Za-z._-]+)"?', chart, re.MULTILINE)
+                  raw = m.group(1) if m else "0.0.0"
+          if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._-]{0,63}", raw):
+              raise SystemExit(f"Invalid version tag: {raw!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={raw}\n")
+          PY
+
       - name: Lint and package Helm chart
         id: chart
+        env:
+          VERSION: ${{ steps.chart_meta.outputs.version }}
         run: |
           command -v helm >/dev/null 2>&1 || { echo "ERROR: helm CLI is required on runner"; exit 1; }
           helm lint deploy/charts/swarmcns
           helm template swarmcns deploy/charts/swarmcns -f deploy/charts/swarmcns/values-bundled-postgres.yaml --namespace swarmcns >/dev/null
           helm template swarmcns deploy/charts/swarmcns -f deploy/charts/swarmcns/values-external-postgres.yaml --namespace swarmcns >/dev/null
           mkdir -p dist-charts
-          helm package deploy/charts/swarmcns --destination dist-charts
+          helm package deploy/charts/swarmcns --app-version "${VERSION}" --destination dist-charts
           CHART_TGZ=$(ls dist-charts/swarmcns-*.tgz | head -n 1)
           echo "chart_tgz=${CHART_TGZ}" >> "$GITHUB_OUTPUT"
 
@@ -198,6 +230,7 @@ jobs:
           path: dist-charts/
 
       - name: Attest Helm chart provenance
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ steps.chart.outputs.chart_tgz }}

@@ -49,49 +49,67 @@ Options:
 EOF
 }
 
+require_arg() {
+  if [[ $# -lt 2 ]]; then
+    echo "ERROR: Option $1 requires a value." >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --registry)
+      require_arg "$@"
       REGISTRY="${2:-}"
       shift 2
       ;;
     --provider)
+      require_arg "$@"
       PROVIDER="${2:-}"
       shift 2
       ;;
     --repository)
+      require_arg "$@"
       REPOSITORY="${2:-}"
       shift 2
       ;;
     --chart-repository)
+      require_arg "$@"
       CHART_REPOSITORY="${2:-}"
       shift 2
       ;;
     --tag)
+      require_arg "$@"
       VERSION_TAG="${2:-}"
       shift 2
       ;;
     --platforms)
+      require_arg "$@"
       PLATFORMS="${2:-}"
       shift 2
       ;;
     --namespace)
+      require_arg "$@"
       NAMESPACE="${2:-}"
       shift 2
       ;;
     --release)
+      require_arg "$@"
       RELEASE_NAME="${2:-}"
       shift 2
       ;;
     --postgres-mode)
+      require_arg "$@"
       POSTGRES_MODE="${2:-}"
       shift 2
       ;;
     --external-pg-host)
+      require_arg "$@"
       EXTERNAL_PG_HOST="${2:-}"
       shift 2
       ;;
     --external-pg-sslmode)
+      require_arg "$@"
       EXTERNAL_PG_SSLMODE="${2:-}"
       shift 2
       ;;
@@ -266,27 +284,32 @@ if [[ "$DO_PUSH" == "true" ]]; then
   echo "Running: ${BUILD_CMD[*]}"
   "${BUILD_CMD[@]}"
   helm lint "${CHART_DIR}"
-  helm package "${CHART_DIR}" --destination "${TMP_OUT}"
+  helm package "${CHART_DIR}" --app-version "${VERSION_TAG}" --destination "${TMP_OUT}"
   helm push "${TMP_OUT}/swarmcns-${CHART_VERSION}.tgz" "${CHART_OCI_REF}"
 else
   echo "[dry-run] Would run:"
   printf '  %q' "${BUILD_CMD[@]}"
   printf '\n'
   echo "  helm lint ${CHART_DIR}"
-  echo "  helm package ${CHART_DIR} --destination <tmp-dir>"
+  echo "  helm package ${CHART_DIR} --app-version ${VERSION_TAG} --destination <tmp-dir>"
   echo "  helm push <tmp-dir>/swarmcns-${CHART_VERSION}.tgz ${CHART_OCI_REF}"
 fi
 
 echo ""
 echo "=== Helm Install / Upgrade Command ==="
 IMAGE_REGISTRY_PREFIX="${IMAGE_BASE%/*}"
+IMAGE_REPO_NAME="${IMAGE_BASE##*/}"
+# NOTE: This script builds and pushes only cns-mcp. Mirror companion images
+# (campaigns-steward, enclaves-custodian) into your registry separately before
+# overriding top-level imageRegistry.
 if [[ "$POSTGRES_MODE" == "external" ]]; then
   cat <<EOF
 helm upgrade --install ${RELEASE_NAME} ${CHART_OCI_REF}/swarmcns \\
   --version ${CHART_VERSION} \\
   --namespace ${NAMESPACE} --create-namespace \\
   -f deploy/charts/swarmcns/values-external-postgres.yaml \\
-  --set imageRegistry=${IMAGE_REGISTRY_PREFIX} \\
+  --set cnsMcp.image.registry=${IMAGE_REGISTRY_PREFIX} \\
+  --set cnsMcp.image.repository=${IMAGE_REPO_NAME} \\
   --set cnsMcp.image.tag=${VERSION_TAG} \\
   --set postgres.external.host=${EXTERNAL_PG_HOST} \\
   --set postgres.external.sslMode=${EXTERNAL_PG_SSLMODE}
@@ -297,7 +320,8 @@ helm upgrade --install ${RELEASE_NAME} ${CHART_OCI_REF}/swarmcns \\
   --version ${CHART_VERSION} \\
   --namespace ${NAMESPACE} --create-namespace \\
   -f deploy/charts/swarmcns/values-bundled-postgres.yaml \\
-  --set imageRegistry=${IMAGE_REGISTRY_PREFIX} \\
+  --set cnsMcp.image.registry=${IMAGE_REGISTRY_PREFIX} \\
+  --set cnsMcp.image.repository=${IMAGE_REPO_NAME} \\
   --set cnsMcp.image.tag=${VERSION_TAG}
 EOF
 fi

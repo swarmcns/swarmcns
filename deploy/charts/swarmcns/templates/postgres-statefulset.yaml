@@ -36,13 +36,13 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- toYaml .Values.postgres.bundled.podSecurityContext | nindent 8 }}
       containers:
         - name: postgres
           image: {{ include "swarmcns.image" (dict "root" . "image" .Values.postgres.bundled.image) | quote }}
           imagePullPolicy: {{ .Values.imagePullPolicy }}
           securityContext:
-            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+            {{- toYaml .Values.postgres.bundled.containerSecurityContext | nindent 12 }}
           ports:
             - name: postgres
               containerPort: {{ .Values.postgres.bundled.service.port }}

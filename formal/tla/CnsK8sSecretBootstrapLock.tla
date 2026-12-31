@@ -12,12 +12,15 @@
 \* In _Fixed.cfg (BuggyMode = FALSE):
 \*   - AcquireLock(w) requires lockHolder = "NONE".
 \*   - WriteSecretNoRotateOverwrite(w) is disabled.
+\*   - PodAttemptMutateSecret(p) is disabled.
 \*   - PodMountReadOnly(p) only observes bootstrapEpoch without mutation.
 \*
 \* In _Buggy.cfg (BuggyMode = TRUE):
-\*   - Omits the exclusive lock guard on AcquireLock(w) and allows unrotated
-\*     overwrites, violating InvNoConcurrentBootstrapWrite and/or
-\*     InvNoUnrotatedOverwrite.
+\*   - Omits the exclusive lock guard on AcquireLock(w), allows unrotated
+\*     overwrites, and allows PodAttemptMutateSecret(p) (modeling a missing
+\*     readOnly mount / secret-write RBAC), violating
+\*     InvNoConcurrentBootstrapWrite, InvNoUnrotatedOverwrite, and/or
+\*     InvPodNeverMutatesSecret.
 \*
 \* Safety invariants:
 \*   1. InvTypeOK
@@ -120,6 +123,14 @@ PodMountReadOnly(p) ==
     /\ UNCHANGED <<lockHolder, activeWriters, secretExists, bootstrapEpoch,
                    secretVersion, unrotatedOverwrite, podMutatedSecret>>
 
+\* Only reachable when BuggyMode = TRUE (models missing readOnly mount / secret-write RBAC).
+PodAttemptMutateSecret(p) ==
+    /\ BuggyMode
+    /\ secretExists
+    /\ podMutatedSecret' = TRUE
+    /\ UNCHANGED <<lockHolder, activeWriters, secretExists, bootstrapEpoch,
+                   secretVersion, unrotatedOverwrite, podMountedEpoch>>
+
 Next ==
     \/ (\E w \in Writers :
             AcquireLock(w)
@@ -128,7 +139,8 @@ Next ==
          \/ WriteSecretNoRotateOverwrite(w)
          \/ ReleaseLock(w))
     \/ (\E p \in Pods :
-            PodMountReadOnly(p))
+            PodMountReadOnly(p)
+         \/ PodAttemptMutateSecret(p))
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(ReleaseAnyWriter)
 

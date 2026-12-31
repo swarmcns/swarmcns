@@ -277,6 +277,7 @@ class TestTlaK8sSecretBootstrapLock:
 
         tla_text = (REPO_ROOT / "formal" / "tla" / "CnsK8sSecretBootstrapLock.tla").read_text(encoding="utf-8")
         assert "Models: framework/cns_deploy.py" in tla_text
+        assert "PodAttemptMutateSecret(p)" in tla_text
         for inv in ("InvNoConcurrentBootstrapWrite", "InvNoUnrotatedOverwrite", "InvPodNeverMutatesSecret"):
             assert inv in tla_text
 
@@ -399,6 +400,51 @@ class TestEpic079Ratchets:
         assert any("ClusterRole" in e for e in errors)
         assert any("secret write verbs" in e for e in errors)
         assert any("external-dns" in e for e in errors)
+
+    def test_negative_block_style_secret_write_and_rolebinding_clusterrole_rejected(self, tmp_path: Path) -> None:
+        inv = _load_invariants()
+        root = self._make_minimal_passing_repo(tmp_path)
+        tpl_dir = root / "deploy" / "charts" / "swarmcns" / "templates"
+        (tpl_dir / "rbac.yaml").write_text(
+            "apiVersion: rbac.authorization.k8s.io/v1\n"
+            "kind: Role\n"
+            "metadata:\n"
+            "  name: block-secret-writer\n"
+            "rules:\n"
+            "  - apiGroups:\n"
+            "      - ''\n"
+            "    resources:\n"
+            "      - secrets/status\n"
+            "    verbs:\n"
+            "      - get\n"
+            "      - patch\n"
+            "  - resources:\n"
+            "      - secrets\n"
+            "    apiGroups: ['']\n"
+            "    verbs: ['create']\n"
+            "---\n"
+            "apiVersion: rbac.authorization.k8s.io/v1\n"
+            "kind: RoleBinding\n"
+            "metadata:\n"
+            "  name: esc-rb\n"
+            "roleRef:\n"
+            "  apiGroup: rbac.authorization.k8s.io\n"
+            "  kind: clusterrole\n"
+            "  name: admin\n"
+            "---\n"
+            "apiVersion: rbac.authorization.k8s.io/v1\n"
+            "kind: RoleBinding\n"
+            "metadata:\n"
+            "  name: esc-rb-flow\n"
+            "roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: edit}\n",
+            encoding="utf-8",
+        )
+        errors: list[str] = []
+        inv.check_v220_epic079_k8s_ratchets(errors, repo_root=root)
+        secret_errs = [e for e in errors if "secret write verbs" in e]
+        rb_errs = [e for e in errors if "roleRef.kind: ClusterRole" in e]
+        assert len(secret_errs) == 2, f"Expected 2 secret write errors, got {errors}"
+        assert len(rb_errs) == 2, f"Expected 2 RoleBinding->ClusterRole errors, got {errors}"
 
     def test_negative_unhardened_values_rejected(self, tmp_path: Path) -> None:
         inv = _load_invariants()

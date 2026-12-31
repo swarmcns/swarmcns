@@ -91,6 +91,7 @@ MCP_PID=""
 PROXY_PID=""
 
 cleanup() {
+    trap - TERM INT
     if [ -n "$PROXY_PID" ]; then
         kill -TERM "$PROXY_PID" 2>/dev/null || true
     fi
@@ -100,7 +101,12 @@ cleanup() {
     wait 2>/dev/null || true
 }
 
-trap cleanup TERM INT
+on_signal() {
+    cleanup
+    exit 0
+}
+
+trap on_signal TERM INT
 
 cns mcp serve \
     --repo "$REPO_ROOT" \
