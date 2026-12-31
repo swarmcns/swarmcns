@@ -1279,18 +1279,30 @@ def run_shipped_gc(
                     matched_tag = _tag_matches_git_tags(matched_ver[0], git_tags) if matched_ver else None
                     if fid and (matched_tag or (f_epic and f_epic.upper() in {x.upper() for x in completed_ids_all} and "release" in f_text.lower())):
                         reason_fo = f"superseded by shipped {matched_tag}" if matched_tag else f"superseded by completed {f_epic}"
+                        resolved_fo = False
                         try:
-                            _cns_fo.resolve_followon(root, fid, status="superseded", note=reason_fo, actor="cns-gc")
+                            fo_res = _cns_fo.resolve_followon(
+                                root,
+                                fid,
+                                action="drop",
+                                resolution=reason_fo,
+                                reason=reason_fo,
+                                actor="cns-gc",
+                                via="gc",
+                                post_to_board=False,
+                            )
+                            resolved_fo = bool(isinstance(fo_res, dict) and fo_res.get("ok", True))
                         except Exception:  # noqa: BLE001
-                            pass
-                        superseded_followons.append(
-                            {
-                                "id": fid,
-                                "epic": f_epic or None,
-                                "matched_tag": matched_tag,
-                                "reason": reason_fo,
-                            }
-                        )
+                            resolved_fo = False
+                        if resolved_fo:
+                            superseded_followons.append(
+                                {
+                                    "id": fid,
+                                    "epic": f_epic or None,
+                                    "matched_tag": matched_tag,
+                                    "reason": reason_fo,
+                                }
+                            )
         except Exception:  # noqa: BLE001
             superseded_followons = []
 

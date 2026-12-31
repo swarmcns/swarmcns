@@ -526,7 +526,7 @@ def test_trb_cli_verify_trust_dangerous_card_quota_sandbox_and_cross_epic_done_f
     assert "Official EOS Source" in inv_txt
     assert "SECURITY & CONSENT NOTICE" in inv_txt
 
-    inv_tok = [ln.strip() for ln in inv_txt.splitlines() if "eos team join " in ln][0].split("eos team join ", 1)[1]
+    inv_tok = [ln.strip() for ln in inv_txt.splitlines() if "cns team join " in ln][0].split("cns team join ", 1)[1]
     capsys.readouterr()
     assert epic_mod.main([
         "team", "join", inv_tok, "--opt-out-sandbox", "--ack-host-risk", "--repo", str(repo)

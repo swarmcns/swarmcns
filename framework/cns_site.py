@@ -504,7 +504,7 @@ def _apply_allowlisted_chat_setting(
         if cfg_p.is_symlink():
             raise PermissionError("Refusing symlinked repo config")
         with cns_config.repo_config_write_guard(ctx.repo_root):
-            cur_cfg = cns_config.load_repo_config(ctx.repo_root) if hasattr(cns_config, "load_repo_config") else {}
+            cur_cfg = cns_config.load_repo_config(cfg_p, repo_root=ctx.repo_root) if hasattr(cns_config, "load_repo_config") else {}
             if not isinstance(cur_cfg, dict):
                 cur_cfg = {}
             pf = dict(cur_cfg.get("preflight")) if isinstance(cur_cfg.get("preflight"), dict) else {}
@@ -535,7 +535,7 @@ def _apply_allowlisted_chat_setting(
         }
         fkey = key_map[action_id]
         with cns_config.repo_config_write_guard(ctx.repo_root):
-            cur_cfg = cns_config.load_repo_config(ctx.repo_root) if hasattr(cns_config, "load_repo_config") else {}
+            cur_cfg = cns_config.load_repo_config(cfg_p, repo_root=ctx.repo_root) if hasattr(cns_config, "load_repo_config") else {}
             if not isinstance(cur_cfg, dict):
                 cur_cfg = {}
             fn = dict(cur_cfg.get("finops")) if isinstance(cur_cfg.get("finops"), dict) else {}
@@ -565,9 +565,9 @@ def _apply_allowlisted_chat_setting(
         return {"before": before, "after": norm_val, "applied_to": "chat_settings"}
 
     if action_id == "config.privacy_posture":
-        prev_p = cns_privacy.read_repo_privacy_posture(ctx.repo_root)
-        before = prev_p.get("repo_posture") if isinstance(prev_p, dict) else None
-        cns_privacy.pin_repo_privacy_posture(ctx.repo_root, str(norm_val), by=actor_handle)
+        prev_p = cns_privacy.resolve_repo_posture(ctx.repo_root)
+        before = (prev_p.get("posture") or prev_p.get("repo_posture")) if isinstance(prev_p, dict) else None
+        cns_privacy.pin_repo_privacy_posture(ctx.repo_root, str(norm_val), by=actor_handle, update_config=True)
         ctx.invalidate_cache()
         return {"before": before, "after": str(norm_val), "applied_to": "privacy_posture"}
 
@@ -22211,18 +22211,24 @@ def create_live_server(
                     return
                 req_viewer, req_excl = resolved
                 att_sig = f"{req_viewer.viewer_clearance_hash}:{ctx._compute_board_dir_sig(viewer=req_viewer) or 'none'}:{int(time.time() // 5)}"
+                def _compute_attention_payload() -> dict[str, Any]:
+                    att_res = att_mod.collect_owner_attention(
+                        ctx.repo_root,
+                        viewer=req_viewer,
+                        exclude_private=req_excl,
+                        epic_mod=epic_mod,
+                    )
+                    if req_excl and isinstance(att_res, dict):
+                        att_res = {k: v for k, v in att_res.items() if k != "repo_root"}
+                    return att_res
+
                 raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
                     "attention",
                     (bool(req_excl),),
                     viewer_hash=str(req_viewer.viewer_clearance_hash),
                     sig=att_sig,
                     max_age_seconds=5.0,
-                    compute_fn=lambda: att_mod.collect_owner_attention(
-                        ctx.repo_root,
-                        viewer=req_viewer,
-                        exclude_private=req_excl,
-                        epic_mod=epic_mod,
-                    ),
+                    compute_fn=_compute_attention_payload,
                     bypass_cache=force,
                 )
                 if _etag_matches(self.headers.get("If-None-Match"), etag):
@@ -24256,6 +24262,11 @@ def create_live_server(
                     return
                 if not self._check_csrf(ctx):
                     return
+                qs_att = urllib.parse.parse_qs(parsed.query)
+                resolved_att = self._resolve_request_viewer_or_400(ctx, qs_att)
+                if resolved_att is None:
+                    return
+                req_viewer, req_excl = resolved_att
                 body = self._read_json_body()
                 if body is None:
                     return
@@ -24263,24 +24274,46 @@ def create_live_server(
                 if att_mod is None:
                     self._send_json(503, {"ok": False, "error": "attention_unavailable"})
                     return
-                _, actor_handle = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                cat_req = str(body.get("category") or "").strip().lower()
+                if cat_req == "action_approvals" and (req_excl or not req_viewer.can_see("local_private")):
+                    self._send_json(403, {"ok": False, "error": "forbidden_private_item", "category": cat_req})
+                    return
+                local_ident_att, actor_handle = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                repo_cfg_att = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root) if hasattr(cns_config, "load_repo_config") else {}
+                team_cfg_att = cns_config.load_team_config(repo_cfg_att) if hasattr(cns_config, "load_team_config") else {}
+                if isinstance(team_cfg_att, dict) and team_cfg_att.get("mode") == "multi_user":
+                    if str(local_ident_att.get("role") or "").lower() != "leader":
+                        eff_cat = cat_req
+                        if not eff_cat:
+                            att_snap_chk = att_mod.collect_owner_attention(
+                                ctx.repo_root,
+                                viewer=req_viewer,
+                                exclude_private=req_excl,
+                                epic_mod=epic_mod,
+                            )
+                            item_id_chk = str(body.get("item_id") or body.get("id") or "").strip()
+                            hit_chk = next((i for i in (att_snap_chk.get("items") or []) if i.get("id") == item_id_chk), None)
+                            eff_cat = str(hit_chk.get("category") or "").strip().lower() if hit_chk else ""
+                        if eff_cat in ("action_approvals", "decisions", "owner_inbox"):
+                            self._send_json(403, {"ok": False, "error": "forbidden_role", "message": "Leader role required for owner-level attention resolution."})
+                            return
                 res = att_mod.resolve_owner_attention_item(
                     ctx.repo_root,
                     str(body.get("item_id") or body.get("id") or ""),
-                    category=str(body.get("category") or "").strip() or None,
+                    category=cat_req or None,
                     action=str(body.get("action") or "ack").strip().lower(),
                     note=str(body.get("note") or ""),
                     actor=actor_handle,
+                    viewer=req_viewer,
+                    exclude_private=req_excl,
                     epic_mod=epic_mod,
                 )
                 ctx.invalidate_cache()
-                self._send_json(200 if res.get("ok") else 400, res)
+                status_att = 200 if res.get("ok") else (403 if res.get("error") == "forbidden_private_item" else 400)
+                self._send_json(status_att, res)
                 return
 
             if route_path == "/api/chat/apply-setting":
-                if not ctx.writable:
-                    self._send_readonly_error(ctx, "apply settings from chat")
-                    return
                 if not self._check_csrf(ctx):
                     return
                 nav_mod = _load_cns_nav_registry()
@@ -24298,15 +24331,26 @@ def create_live_server(
                 priv06_ok = True
                 policy_ok = True
                 if action_known and not is_safe_ui:
-                    team_cfg_chk = cns_config.load_team_config(ctx.repo_root) if hasattr(cns_config, "load_team_config") else {}
-                    local_ident_chk, _actor_chk = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                    repo_cfg_chk = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root) if hasattr(cns_config, "load_repo_config") else {}
+                    team_cfg_chk = cns_config.load_team_config(repo_cfg_chk) if hasattr(cns_config, "load_team_config") else {}
+                    local_ident_chk, actor_chk = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
                     if isinstance(team_cfg_chk, dict) and team_cfg_chk.get("mode") == "multi_user":
                         if str(local_ident_chk.get("role") or "").lower() != "leader":
                             priv06_ok = False
                     ap_mod = _lazy_import_framework_module("cns_action_policy")
-                    if ap_mod is not None and callable(getattr(ap_mod, "is_action_allowed", None)):
+                    if ap_mod is not None and callable(getattr(ap_mod, "evaluate_action_policy", None)):
                         try:
-                            policy_ok = bool(ap_mod.is_action_allowed(ctx.repo_root, action_id))
+                            ap_res = ap_mod.evaluate_action_policy(
+                                ctx.repo_root,
+                                actor=actor_chk,
+                                profile="dashboard",
+                                tool=action_id,
+                                effect_class="write",
+                                target_resource=action_id,
+                                scope_id="repo_private",
+                                args={"action_id": action_id, "value": body.get("value")},
+                            )
+                            policy_ok = bool(isinstance(ap_res, dict) and ap_res.get("allowed") is True and ap_res.get("decision") == "permit")
                         except Exception:  # noqa: BLE001
                             policy_ok = False
                 allowed, mode, reason_code = nav_mod.evaluate_chat_nav_action_gate(

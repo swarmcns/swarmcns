@@ -525,7 +525,7 @@ CONFIRM_REPO_CONFIG_ACTIONS: dict[str, dict[str, Any]] = {
         "label": "Assistant LLM provider",
         "nav_target": "settings:models:models_simple:",
         "value_type": "enum",
-        "allowed_values": ("local", "ollama", "lmstudio", "openrouter", "openai", "anthropic", "gemini", "deepseek", "xai", "groq", "mistral", "custom"),
+        "allowed_values": ("local", "ollama", "lmstudio", "openrouter", "openai", "anthropic", "gemini", "deepseek", "xai", "groq", "mistral", "openai_compat"),
         "requires_confirm": True,
         "requires_priv06_check": True,
         "requires_action_policy": True,
