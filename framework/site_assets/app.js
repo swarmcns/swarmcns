@@ -473,6 +473,14 @@
     chatSending: false,
     chatSendPromise: null,
     chatPhasePromise: null,
+    scaleAdvisorRepo: "",
+    scaleAdvisorLoadedRepo: "",
+    scaleAdvisorLoading: false,
+    scaleAdvisorAdvisories: [],
+    scaleAdvisorDismissedSession: new Set(),
+    scaleAdvisorError: "",
+    portfolioExtActiveTab: "",
+    portfolioData: null,
     chatQueue: [],
     chatMessages: [],
     chatActivePhase: "phase-001",
@@ -7069,6 +7077,431 @@
     }
   }
 
+  // Strictly domain-separated CSRF token for /api/portfolio/ext/* routes.
+  // Never falls back to or overwrites per-repo RUNTIME.csrf_token.
+  let _portfolioCsrfToken = null;
+
+  function setPortfolioCsrfToken(token) {
+    _portfolioCsrfToken = typeof token === "string" && token.trim() ? token.trim() : null;
+  }
+
+  function getPortfolioCsrfToken() {
+    return _portfolioCsrfToken;
+  }
+
+  function _isSafePortfolioPluginEndpoint(url) {
+    if (typeof url !== "string") return false;
+    const s = url.trim();
+    if (!s || s.includes("..") || s.includes("\\") || s.includes("\u0000")) return false;
+    return s.startsWith("/api/portfolio/ext/");
+  }
+
+  async function apiPostPortfolioJson(url, payload) {
+    if (!_isSafePortfolioPluginEndpoint(url)) {
+      return {
+        res: { ok: false, status: 400 },
+        data: { ok: false, error: "invalid_portfolio_endpoint" },
+      };
+    }
+    const tok = getPortfolioCsrfToken();
+    if (!tok) {
+      return {
+        res: { ok: false, status: 403 },
+        data: { ok: false, error: "missing_portfolio_csrf" },
+      };
+    }
+    const res = await fetch(url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-SwarmCNS-CSRF": tok,
+      },
+      body: JSON.stringify(payload || {}),
+    });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (_e) {
+      data = {};
+    }
+    return { res, data };
+  }
+
+  function _pfEl(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function _renderPortfolioReposDom(hostEl, repos, activeId) {
+    if (!hostEl) return;
+    _clearEl(hostEl);
+    const list = Array.isArray(repos) ? repos : [];
+    if (!list.length) {
+      hostEl.appendChild(_pfEl("div", "empty-state", t("portfolio.empty")));
+      return;
+    }
+    const grid = _pfEl("div", "portfolio-grid");
+    for (const r of list) {
+      if (!r || typeof r !== "object") continue;
+      const rid = String(r.repo_id || "");
+      const isCurrent = rid === activeId;
+      const forcedRo = Boolean(r.forced_readonly);
+      const writable = Boolean(r.writable) && !forcedRo;
+      const trustSt = String(r.trust_status || (forcedRo ? "untrusted" : "verified"));
+      const warnings = Array.isArray(r.trust_warnings) ? r.trust_warnings : [];
+      const sentinels = Array.isArray(r.sentinels) ? r.sentinels : [];
+      const swarms = Number(r.active_swarms || 0);
+      const bugs = Number(r.open_bugs || 0);
+      const unread = Number(r.unread_attention || 0);
+
+      const card = _pfEl("div", `portfolio-repo-card${isCurrent ? " is-active" : ""}${forcedRo ? " is-forced-readonly" : ""}`);
+      const head = _pfEl("div", "portfolio-repo-head");
+      const titleBox = _pfEl("div");
+      titleBox.style.minWidth = "0";
+      const nameEl = _pfEl("div", "", String(r.repo_name || rid));
+      nameEl.style.fontWeight = "700";
+      nameEl.style.fontSize = "14px";
+      titleBox.appendChild(nameEl);
+      const idWrap = _pfEl("div");
+      idWrap.style.fontSize = "11.5px";
+      idWrap.style.color = "var(--text-muted)";
+      const idCode = _pfEl("code", "ltr-iso", rid);
+      idCode.setAttribute("dir", "ltr");
+      idWrap.appendChild(idCode);
+      titleBox.appendChild(idWrap);
+      head.appendChild(titleBox);
+
+      const badges = _pfEl("div");
+      badges.style.display = "flex";
+      badges.style.gap = "4px";
+      badges.style.flexWrap = "wrap";
+      badges.style.justifyContent = "flex-end";
+      if (isCurrent) {
+        badges.appendChild(_pfEl("span", "pill pill-ready", t("status.active")));
+      }
+      if (forcedRo) {
+        badges.appendChild(_pfEl("span", "pill pill-danger", t("trust.forced_readonly")));
+      } else if (writable) {
+        badges.appendChild(_pfEl("span", "pill pill-writable", t("portfolio.writable")));
+      } else {
+        badges.appendChild(_pfEl("span", "pill", t("portfolio.readonly")));
+      }
+      head.appendChild(badges);
+      card.appendChild(head);
+
+      const stats = _pfEl("div", "portfolio-repo-stats");
+      stats.appendChild(_pfEl("span", `pill${swarms > 0 ? " pill-claimed" : ""}`, t("portfolio.active_swarms", { count: swarms })));
+      stats.appendChild(_pfEl("span", `pill${bugs > 0 ? " pill-bug" : ""}`, t("portfolio.open_bugs", { count: bugs })));
+      stats.appendChild(_pfEl("span", `pill${unread > 0 ? " pill-held" : ""}`, t("portfolio.unread_attention", { count: unread })));
+      const trustLabel = trustSt === "verified" ? t("trust.trusted") : trustSt === "untrusted" ? t("trust.untrusted") : trustSt;
+      stats.appendChild(
+        _pfEl("span", trustSt === "ok" || trustSt === "verified" ? "pill pill-ready" : "pill pill-held", t("portfolio.trust_prefix", { status: trustLabel }))
+      );
+      card.appendChild(stats);
+
+      if (sentinels.length) {
+        const sWrap = _pfEl("div");
+        sWrap.style.display = "flex";
+        sWrap.style.gap = "4px";
+        sWrap.style.flexWrap = "wrap";
+        for (const s of sentinels) {
+          const st = String((s && s.status) || "pending").toLowerCase();
+          sWrap.appendChild(_pfEl("span", `pill pill-sentinel-${st}`, `${String((s && s.slug) || "")}: ${String((s && s.status) || "PENDING")}`));
+        }
+        card.appendChild(sWrap);
+      }
+
+      if (warnings.length) {
+        const wEl = _pfEl("div", "", warnings.map((w) => String(w)).join(" · "));
+        wEl.style.fontSize = "11.5px";
+        wEl.style.color = "var(--danger)";
+        card.appendChild(wEl);
+      }
+
+      const foot = _pfEl("div");
+      foot.style.display = "flex";
+      foot.style.justifyContent = "flex-end";
+      foot.style.marginTop = "auto";
+      if (isCurrent) {
+        foot.appendChild(_pfEl("span", "pill pill-mono", t("portfolio.viewing_now")));
+      } else {
+        const swBtn = _pfEl("button", "btn btn-sm btn-primary", t("portfolio.switch_repo"));
+        swBtn.type = "button";
+        swBtn.setAttribute("data-switch-portfolio-repo", rid);
+        swBtn.addEventListener("click", () => navigateToRepo(rid));
+        foot.appendChild(swBtn);
+      }
+      card.appendChild(foot);
+      grid.appendChild(card);
+    }
+    hostEl.appendChild(grid);
+  }
+
+  function _renderPortfolioExtPayloadDom(panelEl, payload, onRefresh) {
+    if (!panelEl) return;
+    _clearEl(panelEl);
+    if (!payload || typeof payload !== "object") {
+      panelEl.appendChild(_pfEl("div", "portfolio-ext-banner", t("portfolio.ext_empty_payload")));
+      return;
+    }
+    if (payload.title) {
+      panelEl.appendChild(_pfEl("strong", "", String(payload.title)));
+    }
+    if (payload.subtitle) {
+      panelEl.appendChild(_pfEl("div", "scale-advisor-subtitle", String(payload.subtitle)));
+    }
+    if (Array.isArray(payload.status_badges) && payload.status_badges.length) {
+      const bRow = _pfEl("div", "portfolio-diag-summary-badges");
+      for (const sb of payload.status_badges) {
+        if (!sb || typeof sb !== "object") continue;
+        const tone = String(sb.tone || "info").toLowerCase();
+        const cls = tone === "danger" ? "pill pill-danger" : tone === "ok" ? "pill pill-ready" : tone === "warn" ? "pill pill-held" : "pill";
+        const lbl = sb.label ? String(sb.label) : "";
+        const hasVal = sb.value !== undefined && sb.value !== null && String(sb.value) !== "";
+        bRow.appendChild(_pfEl("span", cls, hasVal ? (lbl ? `${lbl}: ${String(sb.value)}` : String(sb.value)) : lbl));
+      }
+      panelEl.appendChild(bRow);
+    }
+    const items = Array.isArray(payload.items)
+      ? payload.items
+      : (Array.isArray(payload.rows) ? payload.rows : []);
+    if (items.length) {
+      const kvWrap = _pfEl("div", "portfolio-ext-kv");
+      for (const it of items) {
+        const row = _pfEl("div", "portfolio-ext-row");
+        if (it && typeof it === "object") {
+          const text = String(it.title || it.label || it.name || it.id || "");
+          const val = it.value !== undefined && it.value !== null ? String(it.value) : (it.summary ? String(it.summary) : "");
+          const left = _pfEl("span", "", val && text ? `${text}: ${val}` : (text || val));
+          row.appendChild(left);
+          if (it.action && typeof it.action === "object" && it.action.endpoint) {
+            const actEp = String(it.action.endpoint).trim();
+            const actBtn = _pfEl("button", "btn btn-sm", String(it.action.label || t("portfolio.ext_action_btn")));
+            actBtn.type = "button";
+            actBtn.addEventListener("click", async () => {
+              if (!_isSafePortfolioPluginEndpoint(actEp)) {
+                showToast(t("portfolio.ext_invalid_endpoint"), "error");
+                return;
+              }
+              if (!getPortfolioCsrfToken()) {
+                showToast(t("portfolio.ext_unavailable_csrf"), "error");
+                return;
+              }
+              const { res, data } = await apiPostPortfolioJson(actEp, it.action.payload || {});
+              if (!res.ok) {
+                const errMsg = String((data && (data.message || data.error)) || t("portfolio.ext_unknown_error"));
+                showToast(t("portfolio.ext_action_failed", { error: errMsg }), "error");
+                return;
+              }
+              if (typeof onRefresh === "function") onRefresh();
+            });
+            row.appendChild(actBtn);
+          }
+        } else {
+          row.appendChild(_pfEl("span", "", String(it)));
+        }
+        kvWrap.appendChild(row);
+      }
+      panelEl.appendChild(kvWrap);
+      return;
+    }
+    const widget = _HAS_WINDOW && window.CnsLensWidget ? window.CnsLensWidget : null;
+    if (widget && typeof widget.renderDeclarativeLens === "function" && Array.isArray(payload.blocks)) {
+      widget.renderDeclarativeLens(panelEl, payload, {
+        dir: (_HAS_DOCUMENT && document.documentElement.dir) || "ltr",
+        labels: _missionWidgetLabels(),
+        writable: false,
+      });
+      return;
+    }
+    if (Array.isArray(payload.sections) && payload.sections.length) {
+      const secWrap = _pfEl("div", "portfolio-ext-kv");
+      for (const sec of payload.sections) {
+        if (!sec || typeof sec !== "object") continue;
+        const row = _pfEl("div", "portfolio-ext-row");
+        row.appendChild(_pfEl("strong", "", String(sec.title || sec.label || sec.id || "")));
+        if (sec.description) {
+          row.appendChild(_pfEl("span", "scale-advisor-subtitle", String(sec.description)));
+        }
+        secWrap.appendChild(row);
+      }
+      panelEl.appendChild(secWrap);
+      return;
+    }
+    if (!payload.title && !payload.subtitle && !(Array.isArray(payload.status_badges) && payload.status_badges.length)) {
+      panelEl.appendChild(_pfEl("div", "portfolio-ext-banner", t("portfolio.ext_empty_payload")));
+    }
+  }
+
+  function renderPortfolioExtTabsDom(hostEl, tabs, opts) {
+    if (!hostEl) return;
+    _clearEl(hostEl);
+    const list = Array.isArray(tabs) ? tabs.filter((tb) => tb && typeof tb === "object" && tb.id) : [];
+    if (!list.length) {
+      hostEl.hidden = true;
+      return;
+    }
+    hostEl.hidden = false;
+    const section = _pfEl("div", "portfolio-ext-section");
+    const head = _pfEl("div", "portfolio-ext-head");
+    head.appendChild(_pfEl("h2", "portfolio-ext-heading", t("portfolio.ext_tabs_heading")));
+    const refreshBtn = _pfEl("button", "btn btn-sm btn-quiet", t("portfolio.ext_refresh_btn"));
+    refreshBtn.type = "button";
+    head.appendChild(refreshBtn);
+    section.appendChild(head);
+
+    const activeId = state.portfolioExtActiveTab && list.some((tb) => String(tb.id) === state.portfolioExtActiveTab)
+      ? state.portfolioExtActiveTab
+      : String(list[0].id);
+    state.portfolioExtActiveTab = activeId;
+
+    const tablist = _pfEl("div", "portfolio-ext-tablist");
+    tablist.setAttribute("role", "tablist");
+    tablist.setAttribute("aria-label", t("portfolio.ext_tabs_aria"));
+
+    const panel = _pfEl("div", "portfolio-ext-panel");
+    panel.setAttribute("role", "tabpanel");
+
+    const loadTab = async (tabObj) => {
+      _clearEl(panel);
+      const dataUrl = String((tabObj && tabObj.data_url) || "").trim();
+      const label = String((tabObj && (tabObj.label || tabObj.id)) || "");
+      if (!_isSafePortfolioPluginEndpoint(dataUrl)) {
+        panel.appendChild(_pfEl("div", "portfolio-ext-banner is-danger", t("portfolio.ext_invalid_endpoint")));
+        return;
+      }
+      panel.appendChild(_pfEl("div", "portfolio-ext-banner", t("portfolio.ext_loading", { label })));
+      if (typeof fetch !== "function") return;
+      try {
+        const res = await fetch(dataUrl, { credentials: "same-origin", cache: "no-store" });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const payload = await res.json();
+        _renderPortfolioExtPayloadDom(panel, payload, () => loadTab(tabObj));
+      } catch (err) {
+        _clearEl(panel);
+        const msg = err && err.message ? String(err.message) : t("portfolio.ext_unknown_error");
+        panel.appendChild(_pfEl("div", "portfolio-ext-banner is-danger", t("portfolio.ext_load_error", { label, error: msg })));
+      }
+    };
+
+    for (const tb of list) {
+      const tid = String(tb.id);
+      const btn = _pfEl("button", "portfolio-ext-tab", String(tb.label || tid));
+      btn.type = "button";
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", String(tid === activeId));
+      btn.addEventListener("click", () => {
+        state.portfolioExtActiveTab = tid;
+        renderPortfolioExtTabsDom(hostEl, list, opts);
+      });
+      tablist.appendChild(btn);
+    }
+    section.appendChild(tablist);
+    section.appendChild(panel);
+    hostEl.appendChild(section);
+
+    const activeTab = list.find((tb) => String(tb.id) === activeId) || list[0];
+    refreshBtn.addEventListener("click", () => loadTab(activeTab));
+    if (!(opts && opts.skipFetch)) {
+      void loadTab(activeTab);
+    }
+  }
+
+  function renderPortfolioDiagnosticsDom(hostEl, extDiag, runtimePython, pythonVersion) {
+    if (!hostEl) return;
+    _clearEl(hostEl);
+    const diag = extDiag && typeof extDiag === "object" ? extDiag : null;
+    const rtPath = String((diag && diag.runtime_python) || runtimePython || "").trim();
+    const pyVer = String((diag && diag.python_version) || pythonVersion || "").trim();
+    if (!diag && !rtPath && !pyVer) {
+      hostEl.hidden = true;
+      return;
+    }
+    hostEl.hidden = false;
+
+    const rawErrors = diag
+      ? (Array.isArray(diag.errors) ? diag.errors : (Array.isArray(diag.errored) ? diag.errored : []))
+      : [];
+    const loadedCount = Number((diag && diag.loaded_count) || (diag && Array.isArray(diag.loaded) ? diag.loaded.length : 0) || 0);
+    const skippedCount = Number((diag && diag.skipped_count) || (diag && Array.isArray(diag.skipped) ? diag.skipped.length : 0) || 0);
+    const erroredCount = Math.max(Number((diag && diag.errored_count) || 0), rawErrors.length);
+    const hasErrors = erroredCount > 0;
+
+    const det = _pfEl("details", `portfolio-diag-disclosure${hasErrors ? " is-has-errors" : ""}`);
+    det.id = "portfolioDiagnosticsDisclosure";
+    // Collapsed by default when zero errors; auto-opened & highlighted only when errors exist.
+    det.open = hasErrors;
+
+    const sum = _pfEl("summary", "portfolio-diag-summary");
+    sum.appendChild(_pfEl("span", "", t("portfolio.diag_heading")));
+    const badges = _pfEl("span", "portfolio-diag-summary-badges");
+    const pyPill = _pfEl(
+      "span",
+      "pill pill-mono ltr-iso",
+      pyVer ? t("portfolio.diag_python_badge", { version: pyVer }) : t("portfolio.diag_python_unknown")
+    );
+    pyPill.setAttribute("dir", "ltr");
+    badges.appendChild(pyPill);
+    badges.appendChild(_pfEl("span", "pill", t("portfolio.diag_loaded_badge", { count: loadedCount })));
+    badges.appendChild(_pfEl("span", hasErrors ? "pill pill-danger" : "pill pill-ready", t("portfolio.diag_errors_badge", { count: erroredCount })));
+    sum.appendChild(badges);
+    det.appendChild(sum);
+
+    const body = _pfEl("div", "portfolio-diag-body");
+    const meta = _pfEl("div", "portfolio-diag-meta");
+    if (rtPath) {
+      meta.appendChild(_pfEl("span", "", t("portfolio.diag_runtime_label")));
+      const code = _pfEl("code", "portfolio-diag-path ltr-iso", rtPath);
+      code.setAttribute("dir", "ltr");
+      meta.appendChild(code);
+    }
+    const metaBadges = _pfEl("div", "portfolio-diag-summary-badges");
+    if (diag && diag.api_version) {
+      const apiBadge = _pfEl("span", "pill pill-mono ltr-iso", t("portfolio.diag_api_version_badge", { version: String(diag.api_version) }));
+      apiBadge.setAttribute("dir", "ltr");
+      metaBadges.appendChild(apiBadge);
+    }
+    if (diag && diag.runtime_source) {
+      metaBadges.appendChild(_pfEl("span", "pill", t("portfolio.diag_source_badge", { source: String(diag.runtime_source) })));
+    }
+    metaBadges.appendChild(_pfEl("span", "pill", t("portfolio.diag_skipped_count", { count: skippedCount })));
+    metaBadges.appendChild(_pfEl("span", hasErrors ? "pill pill-danger" : "pill", t("portfolio.diag_errored_count", { count: erroredCount })));
+    meta.appendChild(metaBadges);
+    body.appendChild(meta);
+
+    if (rawErrors.length) {
+      body.appendChild(_pfEl("strong", "", t("portfolio.diag_errors_heading")));
+      const errList = _pfEl("div", "portfolio-diag-error-list");
+      for (const item of rawErrors) {
+        const errItem = _pfEl("div", "portfolio-diag-error-item");
+        if (item && typeof item === "object") {
+          const nameTxt = String(item.name || item.extension || "");
+          const hookTxt = item.hook ? ` (${String(item.hook)})` : "";
+          const headLine = _pfEl("strong", "ltr-iso", `${nameTxt}${hookTxt}`.trim() || String(item.status || "error"));
+          headLine.setAttribute("dir", "ltr");
+          errItem.appendChild(headLine);
+          if (item.reason || item.message) {
+            errItem.appendChild(_pfEl("span", "", String(item.reason || item.message)));
+          }
+        } else {
+          errItem.appendChild(_pfEl("span", "", String(item)));
+        }
+        errList.appendChild(errItem);
+      }
+      body.appendChild(errList);
+    } else if (!hasErrors) {
+      body.appendChild(_pfEl("div", "scale-advisor-subtitle", t("portfolio.diag_no_errors")));
+    }
+
+    det.appendChild(body);
+    hostEl.appendChild(det);
+  }
+
   async function openPortfolioDrawer() {
     if (!_HAS_DOCUMENT) return;
     const dlg = document.getElementById("portfolioDialog");
@@ -7076,83 +7509,53 @@
     const bodyEl = document.getElementById("portfolioDialogBody");
     if (!dlg || !bodyEl) return;
 
-    const renderPortfolioList = (repos, activeId, fromLive) => {
-      if (badgesEl) {
-        badgesEl.innerHTML = [
-          `<span class="pill pill-mono">${esc(t("portfolio.repos_count", { count: repos.length }))}</span>`,
-          fromLive ? `<span class="pill pill-live">${esc(t("portfolio.live_badge"))}</span>` : `<span class="pill">${esc(t("portfolio.cached_badge"))}</span>`,
-        ].join("");
-      }
-      if (!repos.length) {
-        bodyEl.innerHTML = `<div class="empty-state">${esc(t("portfolio.empty"))}</div>`;
-        return;
-      }
-      bodyEl.innerHTML = `<div class="portfolio-grid">
-        ${repos
-          .map((r) => {
-            const rid = String(r.repo_id || "");
-            const isCurrent = rid === activeId;
-            const forcedRo = Boolean(r.forced_readonly);
-            const writable = Boolean(r.writable) && !forcedRo;
-            const trustSt = String(r.trust_status || (forcedRo ? "untrusted" : "verified"));
-            const warnings = Array.isArray(r.trust_warnings) ? r.trust_warnings : [];
-            const sentinels = Array.isArray(r.sentinels) ? r.sentinels : [];
-            const swarms = Number(r.active_swarms || 0);
-            const bugs = Number(r.open_bugs || 0);
-            const unread = Number(r.unread_attention || 0);
-            const modePill = forcedRo
-              ? `<span class="pill pill-danger">${esc(t("trust.forced_readonly"))}</span>`
-              : writable
-              ? `<span class="pill pill-writable">${esc(t("portfolio.writable"))}</span>`
-              : `<span class="pill">${esc(t("portfolio.readonly"))}</span>`;
-            const trustLabel = trustSt === "verified" ? t("trust.trusted") : trustSt === "untrusted" ? t("trust.untrusted") : trustSt;
-            const trustPill = trustSt === "ok" || trustSt === "verified"
-              ? `<span class="pill pill-ready">${esc(t("portfolio.trust_prefix", { status: trustLabel }))}</span>`
-              : `<span class="pill pill-held">${esc(t("portfolio.trust_prefix", { status: trustLabel }))}</span>`;
-            const sentinelSummary = sentinels.length
-              ? sentinels
-                  .map((s) => `<span class="pill pill-sentinel-${esc(String(s.status || "pending").toLowerCase())}">${esc(s.slug)}: ${esc(s.status || "PENDING")}</span>`)
-                  .join(" ")
-              : "";
-            return `<div class="portfolio-repo-card ${isCurrent ? "is-active" : ""} ${forcedRo ? "is-forced-readonly" : ""}">
-              <div class="portfolio-repo-head">
-                <div style="min-width:0">
-                  <div style="font-weight:700;font-size:14px">${esc(r.repo_name || rid)}</div>
-                  <div style="font-size:11.5px;color:var(--text-muted)"><code>${esc(rid)}</code></div>
-                </div>
-                <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end">
-                  ${isCurrent ? `<span class="pill pill-ready">${esc(t("status.active"))}</span>` : ""}
-                  ${modePill}
-                </div>
-              </div>
-              <div class="portfolio-repo-stats">
-                <span class="pill ${swarms > 0 ? "pill-claimed" : ""}">${esc(t("portfolio.active_swarms", { count: swarms }))}</span>
-                <span class="pill ${bugs > 0 ? "pill-bug" : ""}">${esc(t("portfolio.open_bugs", { count: bugs }))}</span>
-                <span class="pill ${unread > 0 ? "pill-held" : ""}">${esc(t("portfolio.unread_attention", { count: unread }))}</span>
-                ${trustPill}
-              </div>
-              ${sentinelSummary ? `<div style="display:flex;gap:4px;flex-wrap:wrap">${sentinelSummary}</div>` : ""}
-              ${warnings.length ? `<div style="font-size:11.5px;color:var(--danger)">${warnings.map((w) => esc(w)).join(" · ")}</div>` : ""}
-              <div style="display:flex;justify-content:flex-end;margin-top:auto">
-                ${
-                  isCurrent
-                    ? `<span class="pill pill-mono">${esc(t("portfolio.viewing_now"))}</span>`
-                    : `<button type="button" class="btn btn-sm btn-primary" data-switch-portfolio-repo="${esc(rid)}">${esc(t("portfolio.switch_repo"))}</button>`
-                }
-              </div>
-            </div>`;
-          })
-          .join("")}
-      </div>`;
-      bodyEl.querySelectorAll("[data-switch-portfolio-repo]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          navigateToRepo(btn.dataset.switchPortfolioRepo);
-        });
-      });
+    let reposHost = document.getElementById("portfolioReposHost");
+    let extTabsHost = document.getElementById("portfolioExtTabsHost");
+    let diagHost = document.getElementById("portfolioDiagnosticsHost");
+    if (!reposHost) {
+      _clearEl(bodyEl);
+      reposHost = _pfEl("div");
+      reposHost.id = "portfolioReposHost";
+      bodyEl.appendChild(reposHost);
+    }
+    if (!extTabsHost) {
+      extTabsHost = _pfEl("section", "portfolio-ext-host");
+      extTabsHost.id = "portfolioExtTabsHost";
+      extTabsHost.hidden = true;
+      bodyEl.appendChild(extTabsHost);
+    }
+    if (!diagHost) {
+      diagHost = _pfEl("section", "portfolio-diag-host");
+      diagHost.id = "portfolioDiagnosticsHost";
+      diagHost.hidden = true;
+      bodyEl.appendChild(diagHost);
+    }
+
+    const renderPortfolioBadges = (repoCount, fromLive) => {
+      if (!badgesEl) return;
+      _clearEl(badgesEl);
+      badgesEl.appendChild(_pfEl("span", "pill pill-mono", t("portfolio.repos_count", { count: repoCount })));
+      badgesEl.appendChild(
+        _pfEl("span", fromLive ? "pill pill-live" : "pill", fromLive ? t("portfolio.live_badge") : t("portfolio.cached_badge"))
+      );
     };
 
     const initialList = Array.isArray(RUNTIME.portfolio) ? RUNTIME.portfolio : [];
-    renderPortfolioList(initialList, getActiveRepoId(), false);
+    renderPortfolioBadges(initialList.length, false);
+    _renderPortfolioReposDom(reposHost, initialList, getActiveRepoId());
+    if (state.portfolioData && typeof state.portfolioData === "object") {
+      renderPortfolioExtTabsDom(extTabsHost, state.portfolioData.portfolio_tabs, { skipFetch: true });
+      renderPortfolioDiagnosticsDom(
+        diagHost,
+        state.portfolioData.extension_diagnostics,
+        state.portfolioData.runtime_python,
+        state.portfolioData.python_version
+      );
+    } else {
+      extTabsHost.hidden = true;
+      diagHost.hidden = true;
+    }
+
     if (typeof dlg.showModal === "function") {
       if (!dlg.open) dlg.showModal();
     } else {
@@ -7163,10 +7566,23 @@
       try {
         const res = await fetch(RUNTIME.portfolio_api, { cache: "no-store" });
         const data = await res.json();
-        if (res.ok && data && Array.isArray(data.repos)) {
-          renderPortfolioList(data.repos, getActiveRepoId(), true);
+        if (res.ok && data && typeof data === "object") {
+          state.portfolioData = data;
+          if (typeof data.portfolio_csrf_token === "string") {
+            setPortfolioCsrfToken(data.portfolio_csrf_token);
+          }
+          const repos = Array.isArray(data.repos) ? data.repos : initialList;
+          renderPortfolioBadges(repos.length, true);
+          _renderPortfolioReposDom(reposHost, repos, getActiveRepoId());
+          renderPortfolioExtTabsDom(extTabsHost, data.portfolio_tabs);
+          renderPortfolioDiagnosticsDom(
+            diagHost,
+            data.extension_diagnostics,
+            data.runtime_python,
+            data.python_version
+          );
         }
-      } catch (e) {}
+      } catch (_e) {}
     }
   }
 
@@ -18327,6 +18743,7 @@ cns board search "SummaryRecord"</code></pre>
       ${overviewChainsFollowonsPillHtml}
       ${renderNextBatchSummaryStripHtml(SNAP)}
       ${postUpgradePillHtml}
+      <section id="scaleAdvisorBanner" class="scale-advisor-banner" hidden></section>
       <section id="overviewHscTriageHost"></section>
       <section id="overviewFrontierHost"></section>
       <section id="overviewFleetHost" hidden></section>
@@ -18676,6 +19093,10 @@ cns board search "SummaryRecord"</code></pre>
     if (overviewMicroSwarmHost) {
       mountOverviewMicroSwarmStrip(overviewMicroSwarmHost);
     }
+    const scaleAdvisorHost = document.getElementById("scaleAdvisorBanner");
+    if (scaleAdvisorHost) {
+      mountScaleAdvisorBanner(scaleAdvisorHost);
+    }
     const overviewHscTriageHost = document.getElementById("overviewHscTriageHost");
     if (overviewHscTriageHost) {
       mountHscOperatorTriageStrip(overviewHscTriageHost);
@@ -18689,6 +19110,286 @@ cns board search "SummaryRecord"</code></pre>
       mountHscFleetHeatmap(overviewFleetHost);
     }
     applyCollapsiblePanes(el);
+  }
+
+  function _scaleAdvisorApiUrls() {
+    if (RUNTIME && RUNTIME.hints_api) {
+      const getUrl = String(RUNTIME.hints_api).trim();
+      const dismissUrl = RUNTIME.hints_dismiss_api
+        ? String(RUNTIME.hints_dismiss_api).trim()
+        : `${getUrl.replace(/\/+$/, "")}/dismiss`;
+      return { get: getUrl, dismiss: dismissUrl };
+    }
+    const base = RUNTIME && RUNTIME.api_base ? String(RUNTIME.api_base).replace(/\/+$/, "") : "";
+    if (base) {
+      return { get: `${base}/hints`, dismiss: `${base}/hints/dismiss` };
+    }
+    if (RUNTIME && RUNTIME.state_api) {
+      const s = String(RUNTIME.state_api).replace(/\/state(?:\?.*)?$/, "");
+      if (s) return { get: `${s}/hints`, dismiss: `${s}/hints/dismiss` };
+    }
+    if (LIVE_API) {
+      return { get: "/api/hints", dismiss: "/api/hints/dismiss" };
+    }
+    return { get: "", dismiss: "" };
+  }
+
+  function _scaleAdvisorSessionKey(repoId, hintId) {
+    return `${String(repoId || "")}:${String(hintId || "")}`;
+  }
+
+  function _scaleAdvisorIsDismissed(repoId, hintId) {
+    if (!hintId) return true;
+    return state.scaleAdvisorDismissedSession instanceof Set &&
+      state.scaleAdvisorDismissedSession.has(_scaleAdvisorSessionKey(repoId, hintId));
+  }
+
+  function _scaleAdvisorCategoryLabel(adv) {
+    const cat = String((adv && adv.category) || "").toLowerCase();
+    const hid = String((adv && adv.hint_id) || "");
+    if (cat === "topology" || hid === "scale_advisor_topology") return t("scale_advisor.cat_topology");
+    if (cat === "micro_swarm" || hid === "scale_advisor_micro_swarm") return t("scale_advisor.cat_micro_swarm");
+    if (cat === "replica_pool" || hid === "scale_advisor_replica_pool") return t("scale_advisor.cat_replica_pool");
+    return t("scale_advisor.heading");
+  }
+
+  function _scaleAdvisorTitle(adv) {
+    const hid = String((adv && adv.hint_id) || "");
+    if (hid === "scale_advisor_topology") return t("scale_advisor.topology_title");
+    if (hid === "scale_advisor_micro_swarm") return t("scale_advisor.micro_swarm_title");
+    if (hid === "scale_advisor_replica_pool") return t("scale_advisor.replica_pool_title");
+    return String((adv && adv.title) || t("scale_advisor.heading"));
+  }
+
+  function _scaleAdvisorSummary(adv) {
+    const hid = String((adv && adv.hint_id) || "");
+    const observed = Number((adv && adv.observed) || 0);
+    const threshold = Number((adv && adv.threshold) || 0);
+    if (hid === "scale_advisor_topology") {
+      return t("scale_advisor.topology_summary", {
+        observed,
+        threshold,
+        preset: String((adv && adv.recommended_preset) || "hierarchical"),
+      });
+    }
+    if (hid === "scale_advisor_micro_swarm") {
+      return t("scale_advisor.micro_swarm_summary", {
+        observed,
+        threshold,
+        primitive: String((adv && adv.recommended_primitive) || "triage"),
+      });
+    }
+    if (hid === "scale_advisor_replica_pool") {
+      return t("scale_advisor.replica_pool_summary", { observed, threshold });
+    }
+    return String((adv && adv.message) || "");
+  }
+
+  async function _scaleAdvisorCopyCommand(cmdText, btnEl) {
+    const text = String(cmdText || "");
+    if (!text) return false;
+    let copied = false;
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch (_e) {
+      copied = false;
+    }
+    if (!copied && _HAS_DOCUMENT && typeof document.execCommand === "function") {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        copied = Boolean(document.execCommand("copy"));
+        document.body.removeChild(ta);
+      } catch (_e) {
+        copied = false;
+      }
+    }
+    if (copied) {
+      if (btnEl) {
+        btnEl.textContent = t("scale_advisor.copied_btn");
+        if (typeof setTimeout === "function") {
+          setTimeout(() => {
+            btnEl.textContent = t("scale_advisor.copy_btn");
+          }, 1600);
+        }
+      }
+      showToast(t("scale_advisor.copied_toast"), "ok");
+    } else {
+      showToast(t("scale_advisor.copy_failed_toast"), "warn");
+    }
+    return copied;
+  }
+
+  async function dismissScaleAdvisorHint(hintId, hostEl) {
+    const hid = String(hintId || "").trim();
+    if (!hid) return { ok: false, mode: "invalid" };
+    const repoId = getActiveRepoId();
+    const urls = _scaleAdvisorApiUrls();
+    const canPersist = Boolean(RUNTIME && RUNTIME.writable && RUNTIME.csrf_token && urls.dismiss);
+    if (!canPersist) {
+      state.scaleAdvisorDismissedSession.add(_scaleAdvisorSessionKey(repoId, hid));
+      state.scaleAdvisorAdvisories = (Array.isArray(state.scaleAdvisorAdvisories) ? state.scaleAdvisorAdvisories : []).filter(
+        (a) => String((a && a.hint_id) || "") !== hid
+      );
+      renderScaleAdvisorBannerDom(hostEl || (_HAS_DOCUMENT ? document.getElementById("scaleAdvisorBanner") : null), state.scaleAdvisorAdvisories);
+      showToast(t("scale_advisor.dismissed_session_toast"), "ok");
+      return { ok: true, mode: "session" };
+    }
+    const { res, data } = await apiPostJson(urls.dismiss, { hint_id: hid }, { silentSync: true });
+    if (!res || !res.ok) {
+      const errMsg = String((data && (data.message || data.error)) || t("portfolio.ext_unknown_error"));
+      showToast(t("scale_advisor.dismiss_failed_toast", { error: errMsg }), "error");
+      return { ok: false, mode: "server", error: errMsg };
+    }
+    state.scaleAdvisorDismissedSession.add(_scaleAdvisorSessionKey(repoId, hid));
+    state.scaleAdvisorAdvisories = (Array.isArray(state.scaleAdvisorAdvisories) ? state.scaleAdvisorAdvisories : []).filter(
+      (a) => String((a && a.hint_id) || "") !== hid
+    );
+    renderScaleAdvisorBannerDom(hostEl || (_HAS_DOCUMENT ? document.getElementById("scaleAdvisorBanner") : null), state.scaleAdvisorAdvisories);
+    showToast(t("scale_advisor.dismissed_toast"), "ok");
+    return { ok: true, mode: "server" };
+  }
+
+  function renderScaleAdvisorBannerDom(hostEl, advisories) {
+    if (!hostEl) return;
+    _clearEl(hostEl);
+    const repoId = getActiveRepoId();
+    const visible = (Array.isArray(advisories) ? advisories : []).filter((a) => {
+      if (!a || typeof a !== "object") return false;
+      const hid = String(a.hint_id || "").trim();
+      if (!hid || a.dismissed) return false;
+      return !_scaleAdvisorIsDismissed(repoId, hid);
+    });
+    // Zero visual chrome on Tier-0 / below-threshold repos.
+    if (!visible.length) {
+      hostEl.hidden = true;
+      return;
+    }
+    hostEl.hidden = false;
+
+    const panel = _pfEl("div", "panel scale-advisor-panel");
+    const head = _pfEl("div", "scale-advisor-head");
+    const titles = _pfEl("div", "scale-advisor-head-titles");
+    titles.appendChild(_pfEl("h2", "scale-advisor-title", t("scale_advisor.heading")));
+    titles.appendChild(_pfEl("p", "scale-advisor-subtitle", t("scale_advisor.subtitle")));
+    head.appendChild(titles);
+    head.appendChild(_pfEl("span", "pill pill-ready", t("scale_advisor.active_count", { count: visible.length })));
+    panel.appendChild(head);
+
+    const list = _pfEl("div", "scale-advisor-list");
+    for (const adv of visible) {
+      const hid = String(adv.hint_id || "").trim();
+      const item = _pfEl("div", "scale-advisor-item");
+      item.setAttribute("data-hint-id", hid);
+
+      const itemHead = _pfEl("div", "scale-advisor-item-head");
+      const titleRow = _pfEl("div", "scale-advisor-item-title-row");
+      titleRow.appendChild(_pfEl("strong", "", _scaleAdvisorTitle(adv)));
+      titleRow.appendChild(_pfEl("span", "pill", _scaleAdvisorCategoryLabel(adv)));
+      itemHead.appendChild(titleRow);
+
+      if (adv.observed !== undefined && adv.threshold !== undefined) {
+        const badge = _pfEl("span", "pill pill-mono ltr-iso", t("scale_advisor.metric_badge", {
+          observed: Number(adv.observed),
+          threshold: Number(adv.threshold),
+        }));
+        badge.setAttribute("dir", "ltr");
+        itemHead.appendChild(badge);
+      }
+      item.appendChild(itemHead);
+
+      const summary = _scaleAdvisorSummary(adv);
+      if (summary) {
+        item.appendChild(_pfEl("p", "scale-advisor-summary", summary));
+      }
+
+      const cmdRow = _pfEl("div", "scale-advisor-cmd-row");
+      const cmdStr = String(adv.command || "").trim();
+      if (cmdStr) {
+        const cmdEl = _pfEl("code", "scale-advisor-cmd ltr-iso", cmdStr);
+        cmdEl.setAttribute("dir", "ltr");
+        cmdRow.appendChild(cmdEl);
+      }
+      const actions = _pfEl("div", "scale-advisor-actions");
+      if (cmdStr) {
+        const copyBtn = _pfEl("button", "btn btn-sm", t("scale_advisor.copy_btn"));
+        copyBtn.type = "button";
+        copyBtn.setAttribute("data-scale-copy", hid);
+        copyBtn.addEventListener("click", () => {
+          void _scaleAdvisorCopyCommand(cmdStr, copyBtn);
+        });
+        actions.appendChild(copyBtn);
+      }
+      const dismissBtn = _pfEl("button", "btn btn-sm btn-quiet", t("scale_advisor.dismiss_btn"));
+      dismissBtn.type = "button";
+      dismissBtn.setAttribute("data-scale-dismiss", hid);
+      dismissBtn.addEventListener("click", () => {
+        void dismissScaleAdvisorHint(hid, hostEl);
+      });
+      actions.appendChild(dismissBtn);
+      cmdRow.appendChild(actions);
+      item.appendChild(cmdRow);
+      list.appendChild(item);
+    }
+
+    panel.appendChild(list);
+    hostEl.appendChild(panel);
+  }
+
+  async function fetchScaleAdvisorHints(force) {
+    const urls = _scaleAdvisorApiUrls();
+    const repoId = getActiveRepoId();
+    if (!urls.get || typeof fetch !== "function") return [];
+    if (state.scaleAdvisorLoading && !force) return state.scaleAdvisorAdvisories;
+    state.scaleAdvisorLoading = true;
+    state.scaleAdvisorError = "";
+    try {
+      const res = await fetch(urls.get, { credentials: "same-origin", cache: "no-store" });
+      if (!res.ok) {
+        state.scaleAdvisorError = `HTTP ${res.status}`;
+        return state.scaleAdvisorAdvisories;
+      }
+      const data = await res.json();
+      checkResponseBootAndCsrf(res, data);
+      if (getActiveRepoId() !== repoId) return [];
+      const adv = data && Array.isArray(data.scale_advisories)
+        ? data.scale_advisories
+        : (data && Array.isArray(data.hints) ? data.hints : []);
+      state.scaleAdvisorRepo = repoId;
+      state.scaleAdvisorLoadedRepo = repoId;
+      state.scaleAdvisorAdvisories = adv;
+      const hostEl = _HAS_DOCUMENT ? document.getElementById("scaleAdvisorBanner") : null;
+      if (hostEl) renderScaleAdvisorBannerDom(hostEl, adv);
+      return adv;
+    } catch (err) {
+      state.scaleAdvisorError = err && err.message ? String(err.message) : "fetch_failed";
+      return [];
+    } finally {
+      state.scaleAdvisorLoading = false;
+    }
+  }
+
+  function mountScaleAdvisorBanner(hostEl) {
+    if (!hostEl) return;
+    const repoId = getActiveRepoId();
+    if (state.scaleAdvisorRepo !== repoId && SNAP && SNAP.meta && Array.isArray(SNAP.meta.scale_advisories)) {
+      state.scaleAdvisorRepo = repoId;
+      state.scaleAdvisorAdvisories = SNAP.meta.scale_advisories;
+    }
+    const seed = state.scaleAdvisorRepo === repoId ? state.scaleAdvisorAdvisories : [];
+    renderScaleAdvisorBannerDom(hostEl, seed);
+    const urls = _scaleAdvisorApiUrls();
+    if (urls.get && state.scaleAdvisorLoadedRepo !== repoId) {
+      void fetchScaleAdvisorHints(false);
+    }
   }
 
   function renderOverviewStorageSpiStrip(host, snap) {
@@ -44130,6 +44831,17 @@ cns board search "SummaryRecord"</code></pre>
       renderChat,
       renderEpics,
       renderOverview,
+      renderScaleAdvisorBannerDom,
+      mountScaleAdvisorBanner,
+      fetchScaleAdvisorHints,
+      dismissScaleAdvisorHint,
+      openPortfolioDrawer,
+      renderPortfolioExtTabsDom,
+      renderPortfolioDiagnosticsDom,
+      apiPostPortfolioJson,
+      getPortfolioCsrfToken,
+      setPortfolioCsrfToken,
+      isSafePortfolioPluginEndpoint: _isSafePortfolioPluginEndpoint,
       epicExecutionStatePillHtml,
       openRollbackPreviewModal,
       collectDesktopAlertCandidates,

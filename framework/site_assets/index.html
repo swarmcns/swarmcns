@@ -233,7 +233,9 @@
     <div id="readonlyModeBanner" class="server-restart-banner readonly-mode-banner" role="status" hidden></div>
     <div id="globalTrustAlertBanner" hidden></div>
     <div id="popoutActiveBanner" class="popout-active-banner" role="status" hidden></div>
-    <section id="panel-overview" class="tab-panel active" role="tabpanel" aria-labelledby="tab-overview"></section>
+    <section id="panel-overview" class="tab-panel active" role="tabpanel" aria-labelledby="tab-overview">
+      <section id="scaleAdvisorBanner" class="scale-advisor-banner" hidden></section>
+    </section>
     <section id="panel-mission" class="tab-panel" role="tabpanel" aria-labelledby="tab-mission"></section>
     <section id="panel-kanban" class="tab-panel" role="tabpanel" aria-labelledby="tab-kanban"></section>
     <section id="panel-epics" class="tab-panel" role="tabpanel" aria-labelledby="tab-epics"></section>
@@ -430,7 +432,11 @@
         <button type="submit" class="btn btn-sm" data-i18n="common.close" data-i18n-aria-label="portfolio.close_aria" aria-label="Close portfolio drawer">Close</button>
       </form>
     </div>
-    <div class="inspector-body" id="portfolioDialogBody"></div>
+    <div class="inspector-body" id="portfolioDialogBody">
+      <div id="portfolioReposHost"></div>
+      <section id="portfolioExtTabsHost" class="portfolio-ext-host" hidden></section>
+      <section id="portfolioDiagnosticsHost" class="portfolio-diag-host" hidden></section>
+    </div>
   </dialog>
 
   <dialog id="trashPurgeDialog" class="inspector-dialog trash-purge-dialog" closedby="any" aria-labelledby="trashPurgeTitle">
