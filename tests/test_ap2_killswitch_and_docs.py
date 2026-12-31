@@ -408,7 +408,7 @@ def test_docs_faq_and_handbooks_counts_and_brand_sync() -> None:
     apl_hb = (ROOT / "docs" / "handbooks" / "AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md").read_text(encoding="utf-8")
     assert "eos mandate simulate" not in apl_hb
     assert "D-20261213-04" in apl_hb
-    assert "119 Lean 4 modules" in apl_hb and "`1,027` public" in apl_hb
+    assert "123 Lean 4 modules" in apl_hb and "`1,058` public" in apl_hb
 
 
 def test_assistant_knowledge_and_chat_cover_autonomy_levels_test_lab_and_envelope(tmp_path: Path) -> None:
