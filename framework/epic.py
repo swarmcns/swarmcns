@@ -28023,7 +28023,13 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
         return str(getattr(args, "micro_swarm_cmd", "") or "") == "run" and bool(getattr(args, "execute", False))
     if cmd == "deploy":
         dargs = list(getattr(args, "deploy_args", None) or ())
-        return bool(dargs and dargs[0] == "init-secrets")
+        if not dargs:
+            return False
+        if dargs[0] == "init-secrets":
+            return True
+        if dargs[0] == "k8s":
+            return any(a in ("-o", "--output") or a.startswith("--output=") for a in dargs[1:])
+        return False
     if cmd == "hub":
         hcmd = str(getattr(args, "hub_cmd", "") or "")
         if hcmd == "init":
@@ -28326,9 +28332,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"SwarmCNS {CNS_VERSION}")
         return 0
     if eff_argv and eff_argv[0] == "deploy":
-        import cns_deploy as _cns_deploy  # noqa: PLC0415
+        _dsub = eff_argv[1] if len(eff_argv) > 1 else ""
+        _drest = eff_argv[2:]
+        _has_out = any(a in ("-o", "--output") or a.startswith("--output=") for a in _drest)
+        if _dsub == "validate" or (_dsub == "k8s" and not _has_out):
+            import cns_deploy as _cns_deploy  # noqa: PLC0415
 
-        return int(_cns_deploy.main_deploy(eff_argv[1:]))
+            return int(_cns_deploy.main_deploy(eff_argv[1:]))
     pre_root = _prescan_repo_root(argv)
     args = build_parser(_pre_repo_root=pre_root, _argv=eff_argv).parse_args(argv)
     if getattr(args, "top_repo", None) is not None and getattr(args, "repo", None) is None:
@@ -28933,7 +28943,8 @@ def _main_bound(
                 and dargs[0] == "init-secrets"
                 and getattr(args, "top_repo", None) is not None
                 and "--repo-root" not in dargs
-                and not any(a.startswith("--repo-root=") for a in dargs)
+                and "--repo" not in dargs
+                and not any(a.startswith("--repo-root=") or a.startswith("--repo=") for a in dargs)
             ):
                 dargs = [dargs[0], "--repo-root", str(args.top_repo), *dargs[1:]]
             return int(_cns_deploy.main_deploy(dargs))

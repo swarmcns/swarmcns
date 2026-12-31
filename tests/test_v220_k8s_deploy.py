@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import concurrent.futures
 import copy
 import hashlib
@@ -24,7 +25,10 @@ if str(FRAMEWORK_DIR) not in sys.path:
     sys.path.insert(0, str(FRAMEWORK_DIR))
 
 import cns_deploy  # noqa: E402
+import cns_mcp_http  # noqa: E402
+import cns_version  # noqa: E402
 import cns_yaml_fallback  # noqa: E402
+import epic  # noqa: E402
 
 BANNED_NETWORK_MODULES = frozenset(
     {"urllib", "http", "socket", "requests", "httpx", "ssl", "ftplib", "smtplib", "aiohttp"}
@@ -192,6 +196,11 @@ def test_validate_external_postgres_url_accepts_tls(url: str) -> None:
         ("mysql://app:ULTRA_SECRET_6@db.example.com:3306/swarmcns?sslmode=require", "ULTRA_SECRET_6"),
         ("postgresql://app:ULTRA_SECRET_7@db.example.com:99999/swarmcns?sslmode=require", "ULTRA_SECRET_7"),
         ("postgresql://app:ULTRA_SECRET_8@db.example.com/swarmcns?sslmode=require\n", "ULTRA_SECRET_8"),
+        ("postgresql://app:ULTRA_SECRET_9@db.example.com/swarmcns?%73slmode=disable", "ULTRA_SECRET_9"),
+        ("postgresql://app:ULTRA_SECRET_10@db.example.com/swarmcns?%73slmode=require", "ULTRA_SECRET_10"),
+        ("postgresql://app:ULTRA_SECRET_11@db.example.com/swarmcns?sslmode=req%75ire", "ULTRA_SECRET_11"),
+        ("postgresql://app:ULTRA_SECRET_12@db.example.com/swarmcns?foo;sslmode=require", "ULTRA_SECRET_12"),
+        ("postgresql://app:ULTRA_SECRET_13@db.example.com/swarmcns?sslmode=require;disable", "ULTRA_SECRET_13"),
     ],
 )
 def test_validate_external_postgres_url_rejects_and_never_leaks_password(
@@ -239,14 +248,85 @@ def test_render_k8s_manifests_bundled_passes_audit_and_contains_all_workloads() 
     assert audit["decision"] == "allow_k8s_deploy"
     assert audit["findings"] == []
 
-    # Verify custom image registry and zero default storageClassName lock-in.
+    # Verify custom image registry, component images, unified ports, CNS_* envs, emptyDir, and Postgres UID 70.
     mcp_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cns-mcp")
     assert mcp_dep["spec"]["replicas"] == 2
-    assert mcp_dep["spec"]["template"]["spec"]["containers"][0]["image"] == "myregistry.azurecr.io/swarmcns/cns-mcp:v2.20.0"
+    mcp_container = mcp_dep["spec"]["template"]["spec"]["containers"][0]
+    assert mcp_container["image"] == "myregistry.azurecr.io/swarmcns/cns-mcp:v2.20.0"
+    assert "args" not in mcp_container
+    mcp_env = {e["name"]: e for e in mcp_container["env"]}
+    assert mcp_env["CNS_NAMESPACE"]["value"] == "cns-prod"
+    assert mcp_env["CNS_MCP_SERVICE_NAME"]["value"] == "cns-mcp"
+    assert mcp_env["CNS_MCP_INTERNAL_PORT"]["value"] == "18766"
+    assert mcp_env["CNS_MCP_LISTEN_PORT"]["value"] == "8766"
+    assert mcp_env["CNS_REPO_ROOT"]["value"] == "/var/lib/swarmcns/repo"
+    assert mcp_env["CNS_MCP_TOKENS_SECRET_PATH"]["value"] == "/etc/swarmcns/secrets/mcp_http_tokens.json"
+    assert mcp_env["POD_NAMESPACE"]["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.namespace"
+    assert mcp_env["DATABASE_URL"]["valueFrom"]["secretKeyRef"]["key"] == "database_url"
+    assert any(m["mountPath"] == "/var/lib/swarmcns/repo/.cns-local" for m in mcp_container["volumeMounts"])
+
+    steward_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "campaigns-steward")
+    assert steward_dep["spec"]["template"]["spec"]["containers"][0]["image"] == "myregistry.azurecr.io/swarmcns/campaigns-steward:v2.20.0"
+    assert steward_dep["spec"]["template"]["spec"]["containers"][0]["ports"][0]["containerPort"] == 8080
+    custodian_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "enclaves-custodian")
+    assert custodian_dep["spec"]["template"]["spec"]["containers"][0]["image"] == "myregistry.azurecr.io/swarmcns/enclaves-custodian:v2.20.0"
+    assert custodian_dep["spec"]["template"]["spec"]["containers"][0]["ports"][0]["containerPort"] == 8081
 
     pg_sts = next(d for d in docs if d["kind"] == "StatefulSet" and d["metadata"]["name"] == "postgres")
+    pg_pod_sc = pg_sts["spec"]["template"]["spec"]["securityContext"]
+    pg_c_sc = pg_sts["spec"]["template"]["spec"]["containers"][0]["securityContext"]
+    assert pg_pod_sc["runAsUser"] == 70
+    assert pg_pod_sc["runAsGroup"] == 70
+    assert pg_pod_sc["fsGroup"] == 70
+    assert pg_c_sc["runAsUser"] == 70
+    assert pg_c_sc["runAsGroup"] == 70
+    pg_env = {e["name"]: e for e in pg_sts["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert pg_env["POSTGRES_PASSWORD"]["valueFrom"]["secretKeyRef"]["key"] == "postgres_password"
     vct_spec = pg_sts["spec"]["volumeClaimTemplates"][0]["spec"]
     assert "storageClassName" not in vct_spec
+
+
+def _assert_keys_subset(actual: Any, schema: Any, prefix: str = "") -> None:
+    if isinstance(actual, dict):
+        assert isinstance(schema, dict), f"Schema at {prefix!r} is not a mapping"
+        for k, v in actual.items():
+            full = f"{prefix}.{k}" if prefix else k
+            assert k in schema, f"Key {full!r} emitted by render_k8s_values() is missing from deploy/charts/swarmcns/values.yaml"
+            _assert_keys_subset(v, schema[k], full)
+
+
+def test_render_k8s_values_matches_helm_chart_schema_and_bare_semver() -> None:
+    chart_values = cns_deploy._yaml_safe_load_all(
+        (REPO_ROOT / "deploy" / "charts" / "swarmcns" / "values.yaml").read_text(encoding="utf-8")
+    )[0]
+    rendered = cns_deploy.render_k8s_values(
+        "schema-ns",
+        postgres_mode="external",
+        external_postgres_url="postgresql://svc:HIDE_ME@db.internal:5433/appdb?sslmode=verify-full",
+        image_registry="myorg.azurecr.io/swarmcns",
+        secrets_mode="external-secrets",
+        secret_name="custom-secret",
+        as_dict=True,
+    )
+    assert isinstance(rendered, dict)
+    _assert_keys_subset(rendered, chart_values)
+    assert rendered["cnsMcp"]["image"]["tag"] == cns_version.CNS_VERSION
+    assert not rendered["cnsMcp"]["image"]["tag"].startswith("v")
+    assert rendered["campaignsSteward"]["image"]["repository"] == "campaigns-steward"
+    assert rendered["campaignsSteward"]["service"]["port"] == 8080
+    assert rendered["enclavesCustodian"]["image"]["repository"] == "enclaves-custodian"
+    assert rendered["enclavesCustodian"]["service"]["port"] == 8081
+    assert rendered["secrets"]["existingSecretName"] == "custom-secret"
+    assert rendered["postgres"]["external"]["host"] == "db.internal"
+    assert rendered["postgres"]["external"]["port"] == 5433
+    assert rendered["postgres"]["external"]["database"] == "appdb"
+    assert rendered["postgres"]["external"]["sslMode"] == "verify-full"
+    assert "HIDE_ME" not in json.dumps(rendered)
+
+    default_docs = _load_docs(cns_deploy.render_k8s_manifests("tag-ns"))
+    mcp_dep = next(d for d in default_docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cns-mcp")
+    assert mcp_dep["spec"]["template"]["spec"]["containers"][0]["image"].endswith(f":{cns_version.CNS_VERSION}")
+    assert ":v" not in mcp_dep["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
 def test_render_k8s_manifests_external_omits_postgres_and_enforces_tls() -> None:
@@ -392,13 +472,47 @@ def test_audit_rejects_unencrypted_external_postgres() -> None:
     for d in docs2:
         if d["kind"] == "ConfigMap":
             d["data"].pop("SWARMCNS_POSTGRES_SSLMODE", None)
+            d["data"].pop("CNS_POSTGRES_SSLMODE", None)
         if d["kind"] == "Deployment":
             d["spec"]["template"]["spec"]["containers"][0]["env"] = [
-                e for e in d["spec"]["template"]["spec"]["containers"][0]["env"] if e["name"] != "SWARMCNS_POSTGRES_SSLMODE"
+                e
+                for e in d["spec"]["template"]["spec"]["containers"][0]["env"]
+                if e["name"] not in ("SWARMCNS_POSTGRES_SSLMODE", "CNS_POSTGRES_SSLMODE")
             ]
     res2 = cns_deploy.audit_k8s_manifests(_dump_docs(docs2), expected_namespace="swarmcns", postgres_mode="external")
     assert res2["ok"] is False
     assert res2["decision"] == "deny_external_postgres_without_tls"
+
+    # Base64-encoded Secret.data["database_url"] and ["database-url"] without TLS fail closed.
+    for db_key in ("database_url", "database-url"):
+        docs3 = _base_docs(postgres_mode="external")
+        bad_url = "postgresql://u:SECRET_B64@db.example:5432/swarmcns?sslmode=disable"
+        docs3.append(
+            {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "ext-db", "namespace": "swarmcns"},
+                "data": {db_key: base64.b64encode(bad_url.encode("utf-8")).decode("ascii")},
+            }
+        )
+        res3 = cns_deploy.audit_k8s_manifests(_dump_docs(docs3), expected_namespace="swarmcns", postgres_mode="external")
+        assert res3["ok"] is False
+        assert res3["decision"] == "deny_external_postgres_without_tls"
+        assert "SECRET_B64" not in json.dumps(res3)
+
+    # CNS_POSTGRES_SSLMODE alone satisfies external Postgres TLS check.
+    docs4 = _base_docs(postgres_mode="external")
+    for d in docs4:
+        if d["kind"] == "ConfigMap":
+            d["data"].pop("SWARMCNS_POSTGRES_SSLMODE", None)
+            d["data"]["CNS_POSTGRES_SSLMODE"] = "verify-full"
+        if d["kind"] == "Deployment":
+            d["spec"]["template"]["spec"]["containers"][0]["env"] = [
+                e for e in d["spec"]["template"]["spec"]["containers"][0]["env"] if e["name"] != "SWARMCNS_POSTGRES_SSLMODE"
+            ]
+    res4 = cns_deploy.audit_k8s_manifests(_dump_docs(docs4), expected_namespace="swarmcns", postgres_mode="external")
+    assert res4["ok"] is True
+    assert res4["decision"] == "allow_k8s_deploy"
 
 
 @pytest.mark.parametrize(
@@ -463,6 +577,96 @@ def test_audit_rejects_cloud_provider_lockin() -> None:
     assert res2["ok"] is False
     assert res2["decision"] == "deny_cloud_provider_lockin"
 
+    # Ingress.spec.ingressClassName against cloud-locked classes fails closed.
+    docs3 = _base_docs()
+    docs3.append(
+        {
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "Ingress",
+            "metadata": {"name": "cns-ing", "namespace": "swarmcns"},
+            "spec": {"ingressClassName": "alb"},
+        }
+    )
+    res3 = cns_deploy.audit_k8s_manifests(_dump_docs(docs3), expected_namespace="swarmcns", postgres_mode="bundled")
+    assert res3["ok"] is False
+    assert res3["decision"] == "deny_cloud_provider_lockin"
+
+
+def test_audit_hardening_hostpath_cronjob_dns_egress_and_rbac_edge_cases() -> None:
+    # hostPath volume fails containers_hardened.
+    docs_hp = _base_docs()
+    for d in docs_hp:
+        if d["kind"] == "Deployment" and d["metadata"]["name"] == "cns-mcp":
+            d["spec"]["template"]["spec"]["volumes"].append({"name": "host", "hostPath": {"path": "/etc"}})
+    res_hp = cns_deploy.audit_k8s_manifests(_dump_docs(docs_hp), expected_namespace="swarmcns")
+    assert res_hp["ok"] is False
+    assert res_hp["decision"] == "deny_unhardened_container"
+
+    # CronJob nested jobTemplate annotations caught for DNS management.
+    docs_cj = _base_docs()
+    docs_cj.append(
+        {
+            "apiVersion": "batch/v1",
+            "kind": "CronJob",
+            "metadata": {"name": "dns-job", "namespace": "swarmcns"},
+            "spec": {
+                "jobTemplate": {
+                    "metadata": {"annotations": {"external-dns.alpha.kubernetes.io/hostname": "bad.example"}},
+                    "spec": {"template": {"metadata": {}, "spec": {"automountServiceAccountToken": False, "containers": []}}},
+                }
+            },
+        }
+    )
+    res_cj = cns_deploy.audit_k8s_manifests(_dump_docs(docs_cj), expected_namespace="swarmcns")
+    assert res_cj["ok"] is False
+    assert res_cj["decision"] == "deny_in_app_dns_management"
+
+    # Explicit kube-dns/CoreDNS UDP/TCP port-53 egress is allowed in NetworkPolicy.
+    docs_dns = _base_docs()
+    for d in docs_dns:
+        if d["kind"] == "NetworkPolicy":
+            d["spec"]["egress"].append(
+                {
+                    "to": [
+                        {
+                            "namespaceSelector": {},
+                            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+                        }
+                    ],
+                    "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+                }
+            )
+    res_dns = cns_deploy.audit_k8s_manifests(_dump_docs(docs_dns), expected_namespace="swarmcns")
+    assert res_dns["ok"] is True
+    assert res_dns["decision"] == "allow_k8s_deploy"
+
+    # Absent automountServiceAccountToken (not explicitly false) fails closed.
+    docs_am = _base_docs()
+    for d in docs_am:
+        if d["kind"] == "ServiceAccount":
+            d.pop("automountServiceAccountToken", None)
+    res_am = cns_deploy.audit_k8s_manifests(_dump_docs(docs_am), expected_namespace="swarmcns")
+    assert res_am["ok"] is False
+    assert res_am["decision"] == "deny_app_secret_write_access"
+
+    # Secret subresource write verbs fail closed.
+    docs_sub = _base_docs()
+    for d in docs_sub:
+        if d["kind"] == "Role":
+            d["rules"].append({"apiGroups": [""], "resources": ["secrets/status"], "verbs": ["patch"]})
+    res_sub = cns_deploy.audit_k8s_manifests(_dump_docs(docs_sub), expected_namespace="swarmcns")
+    assert res_sub["ok"] is False
+    assert res_sub["decision"] == "deny_app_secret_write_access"
+
+    # Case-insensitive roleRef.kind == "clusterrole" fails closed.
+    docs_cr = _base_docs()
+    for d in docs_cr:
+        if d["kind"] == "RoleBinding":
+            d["roleRef"]["kind"] = "clusterrole"
+    res_cr = cns_deploy.audit_k8s_manifests(_dump_docs(docs_cr), expected_namespace="swarmcns")
+    assert res_cr["ok"] is False
+    assert res_cr["decision"] == "deny_cluster_role_write"
+
 
 def test_audit_empty_and_invalid_namespace_precedence() -> None:
     res_empty = cns_deploy.audit_k8s_manifests("   \n# comment only\n", expected_namespace="swarmcns")
@@ -504,12 +708,24 @@ def test_init_k8s_secrets_k8s_secret_mode_permissions_idempotency_and_rotation(t
     parsed = _load_docs(raw_yaml)[0]
     assert parsed["kind"] == "Secret"
     assert parsed["metadata"]["namespace"] == "alpha"
+    assert set(parsed["stringData"].keys()) == {
+        "mcp_http_tokens.json",
+        "database_url",
+        "postgres_user",
+        "postgres_password",
+        "signing_key",
+        "session_signing_key",
+    }
     tokens_obj = json.loads(parsed["stringData"]["mcp_http_tokens.json"])
     rec = tokens_obj["tokens"]["k8s-default"]
+    assert rec["profile"] == "readonly"
+    assert cns_mcp_http.profile_leq(rec["profile"], "readonly") is True
     expected_sha = hashlib.sha256(first["bearer_token"].encode("utf-8")).hexdigest()
     assert rec["token_sha256"] == expected_sha
     assert rec["fingerprint"] == expected_sha[:12]
     assert rec["allowed_scopes"] == ["public", "repo_private"]
+    # StoreRegistry anchored at repo_root, NOT nested inside secret output directory.
+    assert not (secret_file.parent / ".cns-local").exists()
 
     # Second call without rotate=True MUST NOT overwrite existing secrets.
     second = cns_deploy.init_k8s_secrets(tmp_path, namespace="alpha", mode="k8s-secret")
@@ -540,6 +756,49 @@ def test_init_k8s_secrets_external_secrets_mode_zero_raw_secrets(tmp_path: Path)
     assert parsed["kind"] == "ExternalSecret"
     assert "stringData" not in parsed
     assert "cns_mcp_" not in content
+    assert [entry["secretKey"] for entry in parsed["spec"]["data"]] == [
+        "mcp_http_tokens.json",
+        "database_url",
+        "postgres_user",
+        "postgres_password",
+        "signing_key",
+        "session_signing_key",
+    ]
+
+
+def test_init_k8s_secrets_rejects_relative_symlink_before_resolve(tmp_path: Path) -> None:
+    if os.name == "nt":
+        pytest.skip("symlink test requires POSIX")
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    repo.mkdir()
+    outside.mkdir()
+    link = repo / "escape_link"
+    link.symlink_to(outside)
+    with pytest.raises(PermissionError, match="symlink"):
+        cns_deploy.init_k8s_secrets(
+            repo,
+            namespace="sym-ns",
+            mode="k8s-secret",
+            output_path="escape_link/secrets.yaml",
+        )
+
+
+def test_epic_deploy_freeze_guard_and_repo_alias(tmp_path: Path) -> None:
+    parser = epic.build_parser(_argv=["deploy", "init-secrets", "--repo", str(tmp_path)])
+    args_init = parser.parse_args(["deploy", "init-secrets", "--repo", str(tmp_path)])
+    assert epic._is_cli_command_mutating(args_init) is True
+
+    args_k8s_out = parser.parse_args(["deploy", "k8s", "-o", str(tmp_path / "m.yaml")])
+    assert epic._is_cli_command_mutating(args_k8s_out) is True
+
+    args_k8s_ro = parser.parse_args(["deploy", "k8s", "--namespace", "ro-ns"])
+    assert epic._is_cli_command_mutating(args_k8s_ro) is False
+
+    rc = cns_deploy.main_deploy(
+        ["init-secrets", "--repo", str(tmp_path), "--namespace", "alias-ns", "--mode", "external-secrets", "--json"]
+    )
+    assert rc == 0
 
 
 def test_init_k8s_secrets_refuses_tracked_and_unignored_git_paths(tmp_path: Path) -> None:

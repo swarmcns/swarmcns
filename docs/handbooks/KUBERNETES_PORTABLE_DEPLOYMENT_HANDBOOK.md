@@ -73,13 +73,13 @@ Never place raw secrets inside Helm `values.yaml`, Git repositories, or containe
 # Generate a 0600 Kubernetes Secret YAML under .cns-local/k8s-secrets/swarmcns/secrets.yaml
 cns deploy init-secrets --namespace swarmcns --mode k8s-secret
 
-# Optional: generate scoped bearer token metadata for remote HTTP MCP clients
+# Optional: generate scoped bearer token metadata for remote HTTP MCP clients (default profile: readonly)
 cns deploy init-secrets \
   --namespace swarmcns \
   --mode k8s-secret \
   --token-label ops-bot \
-  --token-profile owner_readonly \
-  --allowed-scopes public,repo_private
+  --token-profile readonly \
+  --allowed-scopes public
 
 # Apply the secret into the target namespace directly (never commit this file)
 kubectl create namespace swarmcns --dry-run=client -o yaml | kubectl apply -f -
@@ -239,17 +239,30 @@ SwarmCNS keeps its loopback-only HTTP MCP engine (`framework/cns_mcp_http.py`, b
 | Command | Key Flags | Behavior |
 | :--- | :--- | :--- |
 | `cns deploy k8s` | `--namespace`, `--postgres-mode {bundled,external}`, `--postgres-sslmode`, `--external-postgres-url`, `--image-registry`, `--image-tag`, `--storage-class`, `--secrets-mode {k8s-secret,external-secrets}`, `--secret-name`, `--create-namespace`, `--replicas`, `--release-name`, `--format {manifests,values}`, `--output/-o`, `--audit`, `--json` | Renders standalone multi-document K8s YAML or Helm `values.yaml` override offline. Passing `--audit` runs the 8-check security gate on the rendered output. |
-| `cns deploy init-secrets` | `--repo-root`, `--namespace`, `--mode {k8s-secret,external-secrets}`, `--output/-o`, `--postgres-mode`, `--external-postgres-url`, `--secret-name`, `--token-label`, `--token-profile`, `--allowed-scopes`, `--rotate`, `--json` | Atomically bootstraps `0o600` K8s `Secret` YAML (outside Git) or a secret-free `ExternalSecret` template under an exclusive advisory lock with monotonic `bootstrap_epoch`. |
+| `cns deploy init-secrets` | `--repo-root`/`--repo`, `--namespace`, `--mode {k8s-secret,external-secrets}`, `--output/-o`, `--postgres-mode`, `--external-postgres-url`, `--secret-name`, `--token-label`, `--token-profile` (default `readonly`), `--allowed-scopes`, `--rotate`, `--json` | Atomically bootstraps `0o600` K8s `Secret` YAML (outside Git) or a secret-free `ExternalSecret` template under an exclusive advisory lock with monotonic `bootstrap_epoch` and canonical underscore keys (`mcp_http_tokens.json`, `database_url`, `postgres_user`, `postgres_password`, `signing_key`, `session_signing_key`). |
 | `cns deploy validate` | `--file/-f` (path or `-` for stdin), `--namespace`, `--postgres-mode {bundled,external}`, `--json` | Parses multi-document K8s YAML and audits every resource against all 8 security booleans via `evaluate_k8s_deploy_gate()`. |
 
 ### Workloads & Default Service Ports
 
 | Workload | Helm Chart Default Port | Standalone Renderer Port | Notes |
 | :--- | :--- | :--- | :--- |
-| `cns-mcp` | `8766` (internal `18766`) | `8766` (internal `18766`) | Streamable-HTTP MCP proxy forwarding to loopback engine. |
-| `campaigns-steward` | `8080` | `8767` | Coordinator workload with `/health` and `/readyz` probes. |
-| `enclaves-custodian` | `8081` | `8768` | Custodian workload with `/health` and `/readyz` probes. |
-| `postgres` | `5432` | `5432` | Deployed only when `postgres.mode == "bundled"`. |
+| `cns-mcp` | `8766` (internal `18766`) | `8766` (internal `18766`) | Streamable-HTTP MCP proxy forwarding to loopback engine; mounts in-memory `emptyDir` at `/var/lib/swarmcns/repo/.cns-local`. |
+| `campaigns-steward` | `8080` | `8080` | Coordinator workload (`campaigns-steward` image) with `/health` and `/readyz` probes. |
+| `enclaves-custodian` | `8081` | `8081` | Custodian workload (`enclaves-custodian` image) with `/health` and `/readyz` probes. |
+| `postgres` | `5432` | `5432` | Deployed only when `postgres.mode == "bundled"`; runs as built-in non-root Postgres UID/GID/fsGroup `70`. |
+
+### Canonical Kubernetes Secret Keys
+
+Both `cns deploy init-secrets` (`k8s-secret` and `external-secrets` modes) and the Helm chart use identical underscore key names:
+
+| Secret Key | Purpose |
+| :--- | :--- |
+| `mcp_http_tokens.json` | SHA-256 hashed HTTP MCP bearer token store (default profile `readonly`). |
+| `database_url` | Full Postgres connection URI (`sslmode=require\|verify-ca\|verify-full` for external mode). |
+| `postgres_user` | Database username (`swarmcns` by default). |
+| `postgres_password` | Database password mounted or referenced by workloads and bundled Postgres. |
+| `signing_key` | Application HMAC signing key. |
+| `session_signing_key` | Session signing key. |
 
 ### Key Helm Values (`deploy/charts/swarmcns/values.yaml`)
 

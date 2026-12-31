@@ -20,6 +20,7 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import json
@@ -79,6 +80,7 @@ VALID_TOKEN_PROFILES: tuple[str, ...] = (
 
 DEFAULT_K8S_NAMESPACE: str = "swarmcns"
 DEFAULT_RELEASE_NAME: str = "swarmcns"
+DEFAULT_IMAGE_REGISTRY: str = "ghcr.io/swarmcns"
 DEFAULT_IMAGE_REPO: str = "ghcr.io/swarmcns/cns-mcp"
 DEFAULT_SECRET_NAME: str = "swarmcns-secrets"
 DEFAULT_CONFIGMAP_NAME: str = "swarmcns-config"
@@ -87,11 +89,13 @@ DEFAULT_ROLE_NAME: str = "swarmcns-app-role"
 DEFAULT_ROLE_BINDING_NAME: str = "swarmcns-app-rolebinding"
 DEFAULT_NETPOL_NAME: str = "swarmcns-default-isolation"
 DEFAULT_RUN_AS_UID: int = 10001
+DEFAULT_POSTGRES_RUN_AS_UID: int = 70
 DEFAULT_MCP_PROXY_PORT: int = 8766
 DEFAULT_MCP_INTERNAL_PORT: int = 18766
-DEFAULT_STEWARD_PORT: int = 8767
-DEFAULT_CUSTODIAN_PORT: int = 8768
+DEFAULT_STEWARD_PORT: int = 8080
+DEFAULT_CUSTODIAN_PORT: int = 8081
 DEFAULT_POSTGRES_PORT: int = 5432
+DEFAULT_REPO_ROOT_MOUNT: str = "/var/lib/swarmcns/repo"
 
 _RFC1123_LABEL_RE = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
 _BLOCK_SCALAR_HEADER_RE = re.compile(r":\s*[|>][+-]?\d*\s*$|^-\s*[|>][+-]?\d*\s*$")
@@ -209,10 +213,20 @@ _CLOUD_PROVISIONER_TOKENS: tuple[str, ...] = (
 _CLOUD_VOLUME_PLUGINS: frozenset[str] = frozenset(
     {"awsElasticBlockStore", "azureDisk", "azureFile", "gcePersistentDisk"}
 )
-_CLOUD_INGRESS_CLASSES: frozenset[str] = frozenset({"alb", "gce", "azure/application-gateway"})
+_CLOUD_INGRESS_CLASSES: frozenset[str] = frozenset(
+    {"alb", "aws-alb", "gce", "gce-internal", "azure/application-gateway"}
+)
 _PG_URL_ENV_NAMES: frozenset[str] = frozenset(
     {"DATABASE_URL", "POSTGRES_URL", "PGURL", "SWARMCNS_DATABASE_URL"}
 )
+_PG_SSLMODE_ENV_NAMES: tuple[str, ...] = (
+    "CNS_POSTGRES_SSLMODE",
+    "SWARMCNS_POSTGRES_SSLMODE",
+    "POSTGRES_SSLMODE",
+    "PGSSLMODE",
+)
+_DNS_APP_LABEL_VALUES: frozenset[str] = frozenset({"kube-dns", "coredns"})
+_SECRET_DB_URL_KEYS: tuple[str, ...] = ("database_url", "database-url")
 
 
 def _get_cns_version() -> str:
@@ -445,8 +459,20 @@ def _parse_postgres_url(url: str) -> tuple[bool, dict[str, Any], str]:
                 raw_k, raw_v = pair.split("=", 1)
             else:
                 raw_k, raw_v = pair, ""
+            if "%" in raw_k or ";" in raw_k:
+                return (
+                    False,
+                    {},
+                    "external Postgres URL query parameter keys must not contain '%' or ';'",
+                )
             key = raw_k.strip().lower()
             val = raw_v.strip().lower()
+            if key == "sslmode" and ("%" in raw_v or ";" in raw_v):
+                return (
+                    False,
+                    {},
+                    "external Postgres URL sslmode must not contain '%' or ';'",
+                )
             params.setdefault(key, []).append(val)
             if key == "sslmode":
                 sslmodes.append(val)
@@ -501,13 +527,17 @@ def validate_external_postgres_url(url: str) -> tuple[bool, str]:
     return True, ""
 
 
-def _resolve_image_repo(image_registry: str | None) -> str:
+def _resolve_registry_prefix(image_registry: str | None) -> str:
     if image_registry and image_registry.strip():
         clean = image_registry.strip().rstrip("/")
         if clean.endswith("/cns-mcp"):
-            return clean
-        return f"{clean}/cns-mcp"
-    return DEFAULT_IMAGE_REPO
+            clean = clean[: -len("/cns-mcp")]
+        return clean or DEFAULT_IMAGE_REGISTRY
+    return DEFAULT_IMAGE_REGISTRY
+
+
+def _resolve_image_repo(image_registry: str | None, component: str = "cns-mcp") -> str:
+    return f"{_resolve_registry_prefix(image_registry)}/{component}"
 
 
 def _validate_render_options(
@@ -583,24 +613,29 @@ def render_k8s_values(
         replicas,
         release_name,
     )
-    tag = image_tag.strip() if isinstance(image_tag, str) and image_tag.strip() else f"v{_get_cns_version()}"
-    repo = _resolve_image_repo(image_registry)
+    tag = image_tag.strip() if isinstance(image_tag, str) and image_tag.strip() else _get_cns_version()
+    registry = _resolve_registry_prefix(image_registry)
     clean_storage_class = storage_class.strip() if isinstance(storage_class, str) else ""
+
+    ext_host = ""
+    ext_port = DEFAULT_POSTGRES_PORT
+    ext_db = "swarmcns"
+    if postgres_mode == "external" and external_postgres_url is not None:
+        ok_pg, parsed_pg, _ = _parse_postgres_url(external_postgres_url)
+        if ok_pg:
+            ext_host = str(parsed_pg.get("host") or "")
+            if isinstance(parsed_pg.get("port"), int):
+                ext_port = int(parsed_pg["port"])
+            if parsed_pg.get("dbname"):
+                ext_db = str(parsed_pg["dbname"])
 
     values: dict[str, Any] = {
         "namespace": {
-            "name": namespace,
             "create": bool(create_namespace),
+            "name": namespace,
         },
-        "global": {
-            "imagePullPolicy": "IfNotPresent",
-            "storageClassName": clean_storage_class,
-        },
-        "image": {
-            "repository": repo,
-            "tag": tag,
-            "pullPolicy": "IfNotPresent",
-        },
+        "imageRegistry": registry,
+        "imagePullPolicy": "IfNotPresent",
         "serviceAccount": {
             "create": True,
             "name": DEFAULT_SERVICE_ACCOUNT_NAME,
@@ -608,56 +643,59 @@ def render_k8s_values(
         },
         "rbac": {
             "create": True,
-            "clusterWide": False,
+        },
+        "podSecurityContext": _hardened_pod_security_context(),
+        "containerSecurityContext": _hardened_container_security_context(),
+        "secrets": {
+            "mode": secrets_mode,
+            "existingSecretName": secret_name,
         },
         "networkPolicy": {
             "enabled": True,
         },
-        "secrets": {
-            "mode": secrets_mode,
-            "existingSecret": secret_name,
-        },
-        "postgres": {
-            "mode": postgres_mode,
-            "sslMode": effective_sslmode,
-            "existingSecret": secret_name,
-            "existingSecretKey": "database-url",
-            "storage": {
-                "size": "10Gi",
-                "storageClassName": clean_storage_class,
-            },
-        },
         "cnsMcp": {
             "enabled": True,
             "replicaCount": replicas,
+            "image": {
+                "repository": "cns-mcp",
+                "tag": tag,
+            },
             "service": {"port": DEFAULT_MCP_PROXY_PORT},
             "internalPort": DEFAULT_MCP_INTERNAL_PORT,
         },
         "campaignsSteward": {
             "enabled": True,
             "replicaCount": replicas,
+            "image": {
+                "repository": "campaigns-steward",
+                "tag": tag,
+            },
             "service": {"port": DEFAULT_STEWARD_PORT},
         },
         "enclavesCustodian": {
             "enabled": True,
             "replicaCount": replicas,
+            "image": {
+                "repository": "enclaves-custodian",
+                "tag": tag,
+            },
             "service": {"port": DEFAULT_CUSTODIAN_PORT},
         },
-        "podSecurityContext": {
-            "runAsNonRoot": True,
-            "runAsUser": DEFAULT_RUN_AS_UID,
-            "runAsGroup": DEFAULT_RUN_AS_UID,
-            "fsGroup": DEFAULT_RUN_AS_UID,
-            "seccompProfile": {"type": "RuntimeDefault"},
-        },
-        "securityContext": {
-            "runAsNonRoot": True,
-            "runAsUser": DEFAULT_RUN_AS_UID,
-            "runAsGroup": DEFAULT_RUN_AS_UID,
-            "readOnlyRootFilesystem": True,
-            "allowPrivilegeEscalation": False,
-            "capabilities": {"drop": ["ALL"]},
-            "seccompProfile": {"type": "RuntimeDefault"},
+        "postgres": {
+            "mode": postgres_mode,
+            "bundled": {
+                "service": {"port": DEFAULT_POSTGRES_PORT},
+                "persistence": {
+                    "storageClassName": clean_storage_class,
+                    "size": "10Gi",
+                },
+            },
+            "external": {
+                "host": ext_host,
+                "port": ext_port,
+                "database": ext_db,
+                "sslMode": effective_sslmode,
+            },
         },
     }
     if as_dict:
@@ -665,21 +703,21 @@ def render_k8s_values(
     return _yaml_safe_dump(values)
 
 
-def _hardened_pod_security_context() -> dict[str, Any]:
+def _hardened_pod_security_context(uid: int = DEFAULT_RUN_AS_UID) -> dict[str, Any]:
     return {
         "runAsNonRoot": True,
-        "runAsUser": DEFAULT_RUN_AS_UID,
-        "runAsGroup": DEFAULT_RUN_AS_UID,
-        "fsGroup": DEFAULT_RUN_AS_UID,
+        "runAsUser": uid,
+        "runAsGroup": uid,
+        "fsGroup": uid,
         "seccompProfile": {"type": "RuntimeDefault"},
     }
 
 
-def _hardened_container_security_context() -> dict[str, Any]:
+def _hardened_container_security_context(uid: int = DEFAULT_RUN_AS_UID) -> dict[str, Any]:
     return {
         "runAsNonRoot": True,
-        "runAsUser": DEFAULT_RUN_AS_UID,
-        "runAsGroup": DEFAULT_RUN_AS_UID,
+        "runAsUser": uid,
+        "runAsGroup": uid,
         "readOnlyRootFilesystem": True,
         "allowPrivilegeEscalation": False,
         "capabilities": {"drop": ["ALL"]},
@@ -711,8 +749,10 @@ def _build_app_deployment(
     secret_name: str,
     postgres_mode: str,
     effective_sslmode: str,
-    args: list[str],
+    args: list[str] | None = None,
     extra_env: list[dict[str, Any]] | None = None,
+    extra_volume_mounts: list[dict[str, Any]] | None = None,
+    extra_volumes: list[dict[str, Any]] | None = None,
     liveness_path: str = "/health",
     readiness_path: str = "/readyz",
 ) -> dict[str, Any]:
@@ -723,18 +763,18 @@ def _build_app_deployment(
         "app.kubernetes.io/component": component,
     }
     env: list[dict[str, Any]] = [
-        {"name": "SWARMCNS_NAMESPACE", "value": namespace},
-        {"name": "SWARMCNS_COMPONENT", "value": component},
-        {"name": "SWARMCNS_POSTGRES_MODE", "value": postgres_mode},
+        {"name": "CNS_NAMESPACE", "value": namespace},
+        {"name": "CNS_POSTGRES_MODE", "value": postgres_mode},
+        {"name": "CNS_POSTGRES_SSLMODE", "value": effective_sslmode},
         {"name": "SWARMCNS_POSTGRES_SSLMODE", "value": effective_sslmode},
+        {"name": "SWARMCNS_COMPONENT", "value": component},
         {"name": "SWARMCNS_SECRET_DIR", "value": "/etc/swarmcns/secrets"},
-        {"name": "SWARMCNS_RUNTIME_SECRET_DIR", "value": "/run/swarmcns/secrets"},
         {
             "name": "DATABASE_URL",
             "valueFrom": {
                 "secretKeyRef": {
                     "name": secret_name,
-                    "key": "database-url",
+                    "key": "database_url",
                     "optional": False,
                 }
             },
@@ -742,6 +782,60 @@ def _build_app_deployment(
     ]
     if extra_env:
         env.extend(extra_env)
+
+    volume_mounts: list[dict[str, Any]] = [
+        {
+            "name": "secrets",
+            "mountPath": "/etc/swarmcns/secrets",
+            "readOnly": True,
+        },
+        {"name": "tmp", "mountPath": "/tmp"},
+    ]
+    if extra_volume_mounts:
+        volume_mounts.extend(extra_volume_mounts)
+
+    volumes: list[dict[str, Any]] = [
+        {
+            "name": "secrets",
+            "secret": {
+                "secretName": secret_name,
+                "defaultMode": 0o440,
+            },
+        },
+        {
+            "name": "tmp",
+            "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"},
+        },
+    ]
+    if extra_volumes:
+        volumes.extend(extra_volumes)
+
+    container: dict[str, Any] = {
+        "name": name,
+        "image": image,
+        "imagePullPolicy": "IfNotPresent",
+        "securityContext": _hardened_container_security_context(),
+        "ports": [{"name": "http", "containerPort": port, "protocol": "TCP"}],
+        "env": env,
+        "envFrom": [{"configMapRef": {"name": DEFAULT_CONFIGMAP_NAME}}],
+        "livenessProbe": {
+            "httpGet": {"path": liveness_path, "port": "http"},
+            "initialDelaySeconds": 10,
+            "periodSeconds": 20,
+        },
+        "readinessProbe": {
+            "httpGet": {"path": readiness_path, "port": "http"},
+            "initialDelaySeconds": 5,
+            "periodSeconds": 10,
+        },
+        "resources": {
+            "requests": {"cpu": "100m", "memory": "128Mi"},
+            "limits": {"cpu": "500m", "memory": "512Mi"},
+        },
+        "volumeMounts": volume_mounts,
+    }
+    if args:
+        container["args"] = list(args)
 
     return {
         "apiVersion": "apps/v1",
@@ -760,58 +854,8 @@ def _build_app_deployment(
                     "serviceAccountName": DEFAULT_SERVICE_ACCOUNT_NAME,
                     "automountServiceAccountToken": False,
                     "securityContext": _hardened_pod_security_context(),
-                    "containers": [
-                        {
-                            "name": name,
-                            "image": image,
-                            "imagePullPolicy": "IfNotPresent",
-                            "args": args,
-                            "securityContext": _hardened_container_security_context(),
-                            "ports": [{"name": "http", "containerPort": port, "protocol": "TCP"}],
-                            "env": env,
-                            "envFrom": [{"configMapRef": {"name": DEFAULT_CONFIGMAP_NAME}}],
-                            "livenessProbe": {
-                                "httpGet": {"path": liveness_path, "port": "http"},
-                                "initialDelaySeconds": 10,
-                                "periodSeconds": 20,
-                            },
-                            "readinessProbe": {
-                                "httpGet": {"path": readiness_path, "port": "http"},
-                                "initialDelaySeconds": 5,
-                                "periodSeconds": 10,
-                            },
-                            "resources": {
-                                "requests": {"cpu": "100m", "memory": "128Mi"},
-                                "limits": {"cpu": "500m", "memory": "512Mi"},
-                            },
-                            "volumeMounts": [
-                                {
-                                    "name": "secrets",
-                                    "mountPath": "/etc/swarmcns/secrets",
-                                    "readOnly": True,
-                                },
-                                {"name": "tmp", "mountPath": "/tmp"},
-                                {"name": "runtime-secrets", "mountPath": "/run/swarmcns/secrets"},
-                            ],
-                        }
-                    ],
-                    "volumes": [
-                        {
-                            "name": "secrets",
-                            "secret": {
-                                "secretName": secret_name,
-                                "defaultMode": 0o400,
-                            },
-                        },
-                        {
-                            "name": "tmp",
-                            "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"},
-                        },
-                        {
-                            "name": "runtime-secrets",
-                            "emptyDir": {"medium": "Memory", "sizeLimit": "16Mi"},
-                        },
-                    ],
+                    "containers": [container],
+                    "volumes": volumes,
                 },
             },
         },
@@ -892,13 +936,13 @@ def _build_postgres_statefulset(
                 "spec": {
                     "serviceAccountName": DEFAULT_SERVICE_ACCOUNT_NAME,
                     "automountServiceAccountToken": False,
-                    "securityContext": _hardened_pod_security_context(),
+                    "securityContext": _hardened_pod_security_context(DEFAULT_POSTGRES_RUN_AS_UID),
                     "containers": [
                         {
                             "name": "postgres",
                             "image": "postgres:16-alpine",
                             "imagePullPolicy": "IfNotPresent",
-                            "securityContext": _hardened_container_security_context(),
+                            "securityContext": _hardened_container_security_context(DEFAULT_POSTGRES_RUN_AS_UID),
                             "ports": [
                                 {
                                     "name": "postgres",
@@ -915,7 +959,7 @@ def _build_postgres_statefulset(
                                     "valueFrom": {
                                         "secretKeyRef": {
                                             "name": secret_name,
-                                            "key": "postgres-password",
+                                            "key": "postgres_password",
                                             "optional": False,
                                         }
                                     },
@@ -1007,8 +1051,10 @@ def render_k8s_manifests(
         release_name,
     )
     version = _get_cns_version()
-    tag = image_tag.strip() if isinstance(image_tag, str) and image_tag.strip() else f"v{version}"
-    image = f"{_resolve_image_repo(image_registry)}:{tag}"
+    tag = image_tag.strip() if isinstance(image_tag, str) and image_tag.strip() else version
+    mcp_image = f"{_resolve_image_repo(image_registry, 'cns-mcp')}:{tag}"
+    steward_image = f"{_resolve_image_repo(image_registry, 'campaigns-steward')}:{tag}"
+    custodian_image = f"{_resolve_image_repo(image_registry, 'enclaves-custodian')}:{tag}"
 
     docs: list[dict[str, Any]] = []
     if create_namespace:
@@ -1089,13 +1135,15 @@ def render_k8s_manifests(
                 "labels": _base_labels("config", release_name, version),
             },
             "data": {
-                "SWARMCNS_NAMESPACE": namespace,
-                "SWARMCNS_POSTGRES_MODE": postgres_mode,
+                "CNS_NAMESPACE": namespace,
+                "CNS_POSTGRES_MODE": postgres_mode,
+                "CNS_POSTGRES_SSLMODE": effective_sslmode,
                 "SWARMCNS_POSTGRES_SSLMODE": effective_sslmode,
-                "SWARMCNS_SECRET_MODE": secrets_mode,
-                "SWARMCNS_MCP_BIND_HOST": "127.0.0.1",
-                "SWARMCNS_MCP_INTERNAL_PORT": str(DEFAULT_MCP_INTERNAL_PORT),
-                "SWARMCNS_MCP_PROXY_PORT": str(DEFAULT_MCP_PROXY_PORT),
+                "CNS_SECRET_MODE": secrets_mode,
+                "CNS_MCP_SERVICE_NAME": "cns-mcp",
+                "CNS_MCP_INTERNAL_PORT": str(DEFAULT_MCP_INTERNAL_PORT),
+                "CNS_MCP_LISTEN_PORT": str(DEFAULT_MCP_PROXY_PORT),
+                "CNS_REPO_ROOT": DEFAULT_REPO_ROOT_MOUNT,
             },
         }
     )
@@ -1137,18 +1185,42 @@ def render_k8s_manifests(
             component="cns-mcp",
             namespace=namespace,
             release_name=release_name,
-            image=image,
+            image=mcp_image,
             version=version,
             port=DEFAULT_MCP_PROXY_PORT,
             replicas=replicas,
             secret_name=secret_name,
             postgres_mode=postgres_mode,
             effective_sslmode=effective_sslmode,
-            args=["cns-mcp"],
             extra_env=[
+                {"name": "CNS_MCP_SERVICE_NAME", "value": "cns-mcp"},
+                {"name": "CNS_MCP_INTERNAL_PORT", "value": str(DEFAULT_MCP_INTERNAL_PORT)},
+                {"name": "CNS_MCP_LISTEN_PORT", "value": str(DEFAULT_MCP_PROXY_PORT)},
+                {"name": "CNS_MCP_LISTEN_HOST", "value": "0.0.0.0"},
+                {"name": "CNS_REPO_ROOT", "value": DEFAULT_REPO_ROOT_MOUNT},
+                {
+                    "name": "CNS_MCP_TOKENS_SECRET_PATH",
+                    "value": "/etc/swarmcns/secrets/mcp_http_tokens.json",
+                },
                 {
                     "name": "POD_IP",
                     "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}},
+                },
+                {
+                    "name": "POD_NAMESPACE",
+                    "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}},
+                },
+            ],
+            extra_volume_mounts=[
+                {
+                    "name": "cns-local-memory",
+                    "mountPath": f"{DEFAULT_REPO_ROOT_MOUNT}/.cns-local",
+                }
+            ],
+            extra_volumes=[
+                {
+                    "name": "cns-local-memory",
+                    "emptyDir": {"medium": "Memory", "sizeLimit": "16Mi"},
                 }
             ],
         )
@@ -1171,14 +1243,13 @@ def render_k8s_manifests(
             component="campaigns-steward",
             namespace=namespace,
             release_name=release_name,
-            image=image,
+            image=steward_image,
             version=version,
             port=DEFAULT_STEWARD_PORT,
             replicas=replicas,
             secret_name=secret_name,
             postgres_mode=postgres_mode,
             effective_sslmode=effective_sslmode,
-            args=["campaigns-steward"],
         )
     )
     docs.append(
@@ -1199,14 +1270,13 @@ def render_k8s_manifests(
             component="enclaves-custodian",
             namespace=namespace,
             release_name=release_name,
-            image=image,
+            image=custodian_image,
             version=version,
             port=DEFAULT_CUSTODIAN_PORT,
             replicas=replicas,
             secret_name=secret_name,
             postgres_mode=postgres_mode,
             effective_sslmode=effective_sslmode,
-            args=["enclaves-custodian"],
         )
     )
     docs.append(
@@ -1369,12 +1439,20 @@ def _audit_single_doc_metadata(
                 }
             )
 
-    # Check both top-level metadata and pod template metadata annotations/labels.
+    # Check top-level metadata, CronJob jobTemplate metadata, and pod template metadata.
     meta_blocks: list[Mapping[str, Any]] = [metadata]
     spec = doc.get("spec") if isinstance(doc.get("spec"), Mapping) else {}
     tmpl = spec.get("template") if isinstance(spec.get("template"), Mapping) else {}
     if isinstance(tmpl.get("metadata"), Mapping):
         meta_blocks.append(tmpl["metadata"])
+    if kind == "CronJob":
+        job_tmpl = spec.get("jobTemplate") if isinstance(spec.get("jobTemplate"), Mapping) else {}
+        if isinstance(job_tmpl.get("metadata"), Mapping):
+            meta_blocks.append(job_tmpl["metadata"])
+        job_spec = job_tmpl.get("spec") if isinstance(job_tmpl.get("spec"), Mapping) else {}
+        job_pod_tmpl = job_spec.get("template") if isinstance(job_spec.get("template"), Mapping) else {}
+        if isinstance(job_pod_tmpl.get("metadata"), Mapping):
+            meta_blocks.append(job_pod_tmpl["metadata"])
 
     for meta in meta_blocks:
         for map_key in ("annotations", "labels"):
@@ -1435,6 +1513,19 @@ def _audit_single_doc_metadata(
                     "severity": "error",
                     "resource": resource_id,
                     "message": f"Cloud-specific StorageClass provisioner '{provisioner}' introduces lock-in",
+                }
+            )
+
+    if kind == "Ingress":
+        ing_class = str(spec.get("ingressClassName") or "").strip().lower()
+        if ing_class in _CLOUD_INGRESS_CLASSES:
+            no_lockin_ok = False
+            findings.append(
+                {
+                    "check": "no_cloud_lockin",
+                    "severity": "error",
+                    "resource": resource_id,
+                    "message": f"Cloud-specific Ingress ingressClassName '{spec.get('ingressClassName')}' introduces lock-in",
                 }
             )
 
@@ -1563,7 +1654,7 @@ def audit_k8s_manifests(
 
         if kind == "RoleBinding":
             role_ref = raw_doc.get("roleRef") if isinstance(raw_doc.get("roleRef"), Mapping) else {}
-            if str(role_ref.get("kind") or "") == "ClusterRole":
+            if str(role_ref.get("kind") or "").strip().lower() == "clusterrole":
                 rbac_namespace_only = False
                 findings.append(
                     {
@@ -1597,16 +1688,17 @@ def audit_k8s_manifests(
                         continue
                     verbs = {str(v).lower() for v in (rule.get("verbs") or [])}
                     resources = {str(r).lower() for r in (rule.get("resources") or [])}
+                    base_resources = {r.split("/", 1)[0] for r in resources}
                     api_groups = {str(g).lower() for g in (rule.get("apiGroups") or [])}
                     write_verbs = verbs & _SECRET_WRITE_VERBS
-                    if write_verbs and (resources & _SECRET_WRITE_RESOURCES):
+                    if write_verbs and (base_resources & _SECRET_WRITE_RESOURCES):
                         app_secret_readonly_only = False
                         findings.append(
                             {
                                 "check": "app_secret_readonly_only",
                                 "severity": "error",
                                 "resource": resource_id,
-                                "message": f"RBAC grants secret write verbs {sorted(write_verbs)} on {sorted(resources & _SECRET_WRITE_RESOURCES)}",
+                                "message": f"RBAC grants secret write verbs {sorted(write_verbs)} on {sorted(base_resources & _SECRET_WRITE_RESOURCES)}",
                             }
                         )
                     if write_verbs and any(
@@ -1636,6 +1728,16 @@ def audit_k8s_manifests(
                     peers = rule.get(peer_key)
                     if not isinstance(peers, list):
                         continue
+                    is_dns_port53_only = False
+                    if direction == "egress":
+                        rule_ports = rule.get("ports")
+                        if isinstance(rule_ports, list) and rule_ports:
+                            is_dns_port53_only = all(
+                                isinstance(p, Mapping)
+                                and p.get("port") == 53
+                                and str(p.get("protocol") or "UDP").upper() in ("UDP", "TCP")
+                                for p in rule_ports
+                            )
                     for peer in peers:
                         if not isinstance(peer, Mapping):
                             continue
@@ -1647,7 +1749,25 @@ def audit_k8s_manifests(
                                 else {}
                             )
                             pinned = match_labels.get("kubernetes.io/metadata.name")
-                            if pinned != expected_namespace:
+                            pod_sel = peer.get("podSelector")
+                            pod_labels = (
+                                pod_sel.get("matchLabels")
+                                if isinstance(pod_sel, Mapping) and isinstance(pod_sel.get("matchLabels"), Mapping)
+                                else {}
+                            )
+                            targets_dns_pod = (
+                                str(pod_labels.get("k8s-app") or "").lower() in _DNS_APP_LABEL_VALUES
+                                or str(pod_labels.get("app.kubernetes.io/name") or "").lower() in _DNS_APP_LABEL_VALUES
+                            )
+                            allowed_dns_egress = (
+                                direction == "egress"
+                                and is_dns_port53_only
+                                and (
+                                    (pinned == "kube-system" and (not pod_labels or targets_dns_pod))
+                                    or (not match_labels and targets_dns_pod)
+                                )
+                            )
+                            if pinned != expected_namespace and not allowed_dns_egress:
                                 single_namespace_confined = False
                                 findings.append(
                                     {
@@ -1661,7 +1781,7 @@ def audit_k8s_manifests(
         # ConfigMap Postgres TLS inspection
         if kind == "ConfigMap":
             cm_data = raw_doc.get("data") if isinstance(raw_doc.get("data"), Mapping) else {}
-            for key_name in ("SWARMCNS_POSTGRES_SSLMODE", "POSTGRES_SSLMODE", "PGSSLMODE"):
+            for key_name in _PG_SSLMODE_ENV_NAMES:
                 if key_name in cm_data:
                     val = str(cm_data[key_name]).strip().lower()
                     if postgres_mode == "external":
@@ -1694,24 +1814,54 @@ def audit_k8s_manifests(
                                 }
                             )
 
-        # Secret database-url inspection (never echo values)
+        # Secret database_url / database-url inspection (stringData and base64 data; never echo values)
         if kind == "Secret":
             s_data = raw_doc.get("stringData") if isinstance(raw_doc.get("stringData"), Mapping) else {}
-            raw_db_url = s_data.get("database-url")
-            if isinstance(raw_db_url, str) and postgres_mode == "external":
-                url_ok, url_err = validate_external_postgres_url(raw_db_url)
-                if url_ok:
-                    saw_external_pg_tls = True
-                else:
-                    postgres_tls_valid = False
-                    findings.append(
-                        {
-                            "check": "postgres_tls_valid",
-                            "severity": "error",
-                            "resource": resource_id,
-                            "message": f"Secret database-url failed TLS validation: {url_err}",
-                        }
-                    )
+            b64_data = raw_doc.get("data") if isinstance(raw_doc.get("data"), Mapping) else {}
+            for db_key in _SECRET_DB_URL_KEYS:
+                raw_db_url = s_data.get(db_key)
+                if isinstance(raw_db_url, str) and postgres_mode == "external":
+                    url_ok, url_err = validate_external_postgres_url(raw_db_url)
+                    if url_ok:
+                        saw_external_pg_tls = True
+                    else:
+                        postgres_tls_valid = False
+                        findings.append(
+                            {
+                                "check": "postgres_tls_valid",
+                                "severity": "error",
+                                "resource": resource_id,
+                                "message": f"Secret stringData[{db_key}] failed TLS validation: {url_err}",
+                            }
+                        )
+                raw_b64 = b64_data.get(db_key)
+                if isinstance(raw_b64, str) and postgres_mode == "external":
+                    try:
+                        decoded_url = base64.b64decode(raw_b64, validate=True).decode("utf-8")
+                    except (ValueError, UnicodeDecodeError):
+                        postgres_tls_valid = False
+                        findings.append(
+                            {
+                                "check": "postgres_tls_valid",
+                                "severity": "error",
+                                "resource": resource_id,
+                                "message": f"Secret data[{db_key}] is not valid base64 UTF-8",
+                            }
+                        )
+                    else:
+                        url_ok, url_err = validate_external_postgres_url(decoded_url)
+                        if url_ok:
+                            saw_external_pg_tls = True
+                        else:
+                            postgres_tls_valid = False
+                            findings.append(
+                                {
+                                    "check": "postgres_tls_valid",
+                                    "severity": "error",
+                                    "resource": resource_id,
+                                    "message": f"Secret data[{db_key}] failed TLS validation: {url_err}",
+                                }
+                            )
 
         # StatefulSet volumeClaimTemplates storageClass check
         if kind == "StatefulSet":
@@ -1748,28 +1898,28 @@ def audit_k8s_manifests(
                             }
                         )
 
-        # ServiceAccount automount check (explicit true only)
-        if kind == "ServiceAccount" and raw_doc.get("automountServiceAccountToken") is True:
+        # ServiceAccount automount check (must be explicitly false)
+        if kind == "ServiceAccount" and raw_doc.get("automountServiceAccountToken") is not False:
             app_secret_readonly_only = False
             findings.append(
                 {
                     "check": "app_secret_readonly_only",
                     "severity": "error",
                     "resource": resource_id,
-                    "message": "ServiceAccount must not set automountServiceAccountToken: true",
+                    "message": "ServiceAccount must explicitly set automountServiceAccountToken: false",
                 }
             )
 
         # Pod spec & container hardening checks
         for pod_spec in _extract_pod_specs(raw_doc):
-            if pod_spec.get("automountServiceAccountToken") is True:
+            if pod_spec.get("automountServiceAccountToken") is not False:
                 app_secret_readonly_only = False
                 findings.append(
                     {
                         "check": "app_secret_readonly_only",
                         "severity": "error",
                         "resource": resource_id,
-                        "message": "Pod spec must not set automountServiceAccountToken: true",
+                        "message": "Pod spec must explicitly set automountServiceAccountToken: false",
                     }
                 )
             if pod_spec.get("hostNetwork") is True:
@@ -1802,6 +1952,16 @@ def audit_k8s_manifests(
                     vname = str(vol.get("name") or "")
                     if _is_secret_volume(vol) and vname:
                         secret_vol_names.add(vname)
+                    if "hostPath" in vol:
+                        containers_hardened = False
+                        findings.append(
+                            {
+                                "check": "containers_hardened",
+                                "severity": "error",
+                                "resource": resource_id,
+                                "message": f"hostPath volume '{vname or '<unnamed>'}' is forbidden",
+                            }
+                        )
                     for plugin in _CLOUD_VOLUME_PLUGINS:
                         if plugin in vol:
                             no_cloud_lockin = False
@@ -1992,7 +2152,7 @@ def audit_k8s_manifests(
                                         "message": f"{env_name} must not disable TLS",
                                     }
                                 )
-                        elif env_name in ("PGSSLMODE", "SWARMCNS_POSTGRES_SSLMODE") and postgres_mode == "external":
+                        elif env_name in _PG_SSLMODE_ENV_NAMES and postgres_mode == "external":
                             mode_low = env_val.strip().lower()
                             if mode_low in ALLOWED_EXTERNAL_POSTGRES_SSLMODES:
                                 saw_external_pg_tls = True
@@ -2048,31 +2208,57 @@ def audit_k8s_manifests(
     }
 
 
-def _read_via_spi(path: Path) -> str:
+def _anchor_store_for_path(path: Path, repo_root: Path | None) -> tuple[Path, str]:
+    """Return ``(store_root, logical_key)`` anchored at ``repo_root`` when inside it."""
+    if repo_root is not None:
+        anchor = Path(repo_root).expanduser().resolve()
+        candidate = path.expanduser()
+        if not candidate.is_absolute():
+            candidate = Path(os.path.normpath(str(anchor / candidate)))
+        else:
+            candidate = Path(os.path.normpath(str(candidate)))
+        for cand in (candidate, candidate.resolve() if not candidate.is_symlink() else candidate):
+            try:
+                rel = cand.relative_to(anchor)
+                return anchor, rel.as_posix()
+            except ValueError:
+                continue
+    parent = path.expanduser().parent
+    return parent, path.expanduser().name
+
+
+def _read_via_spi(path: Path, *, repo_root: Path | None = None) -> str:
     """Read UTF-8 text from ``path`` via ``ArtifactStoreProvider.read()``."""
-    resolved = path.expanduser()
-    reg = cns_storage.StoreRegistry.for_repo(resolved.parent)
+    store_root, logical_key = _anchor_store_for_path(path, repo_root)
+    reg = cns_storage.StoreRegistry.for_repo(store_root)
     provider = reg.get_provider()
     ref = cns_storage.ObjRef(
         backend=provider.capabilities().backend_id,
         mount=str(getattr(provider, "mount_id", None) or cns_storage.DEFAULT_MOUNT),
-        logical_key=resolved.name,
+        logical_key=logical_key,
     )
     res = provider.read(ref, viewer=cns_storage.ViewerContext.local_cli())
     return cns_storage.unwrap_readable(res).as_text()
 
 
-def _write_via_spi(path: Path, text: str, *, mode: int | None = None) -> None:
+def _write_via_spi(
+    path: Path,
+    text: str,
+    *,
+    mode: int | None = None,
+    repo_root: Path | None = None,
+) -> None:
     """Atomically write ``text`` to ``path`` via ``ArtifactStoreProvider.write_cas()``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise PermissionError(f"Refusing to write deployment artifact through symlink: {path}")
-    reg = cns_storage.StoreRegistry.for_repo(path.parent)
+    store_root, logical_key = _anchor_store_for_path(path, repo_root)
+    reg = cns_storage.StoreRegistry.for_repo(store_root)
     provider = reg.get_provider()
     ref = cns_storage.ObjRef(
         backend=provider.capabilities().backend_id,
         mount=str(getattr(provider, "mount_id", None) or cns_storage.DEFAULT_MOUNT),
-        logical_key=path.name,
+        logical_key=logical_key,
     )
     scope = cns_storage.SCOPE_LOCAL_PRIVATE if mode == 0o600 else cns_storage.SCOPE_PUBLIC
     provider.write_cas(
@@ -2086,10 +2272,10 @@ def _write_via_spi(path: Path, text: str, *, mode: int | None = None) -> None:
         os.chmod(path, mode)
 
 
-def _atomic_write_0600(path: Path, text: str) -> None:
+def _atomic_write_0600(path: Path, text: str, *, repo_root: Path | None = None) -> None:
     if path.is_symlink():
         raise PermissionError(f"Refusing to write secret material through symlink: {path}")
-    _write_via_spi(path, text, mode=0o600)
+    _write_via_spi(path, text, mode=0o600, repo_root=repo_root)
 
 
 @contextlib.contextmanager
@@ -2169,11 +2355,37 @@ def _refuse_tracked_git_path(target_path: Path, mode: str) -> None:
             )
 
 
-def _read_bootstrap_state(state_path: Path) -> dict[str, Any]:
+def _refuse_symlink_output_path(raw_target: Path, base_dir: Path) -> None:
+    """Refuse symlinks on ``raw_target`` and any ancestor under ``base_dir`` before ``.resolve()``."""
+    if not raw_target.is_absolute():
+        cur = base_dir
+        for part in raw_target.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise PermissionError(f"Refusing symlink path in secret output: {cur}")
+        return
+
+    norm = Path(os.path.normpath(str(raw_target)))
+    if raw_target.is_symlink() or norm.is_symlink():
+        raise PermissionError(f"Refusing symlink path in secret output: {raw_target}")
+    # Check ancestors strictly beneath base_dir (or non-system symlinks elsewhere).
+    cur_check = norm
+    while cur_check != cur_check.parent:
+        if cur_check == base_dir:
+            break
+        if cur_check.is_symlink():
+            # Allow macOS root-level firmlinks/symlinks (/var -> /private/var, /tmp -> /private/tmp, /etc -> /private/etc).
+            if str(cur_check) in ("/var", "/tmp", "/etc"):
+                break
+            raise PermissionError(f"Refusing symlink path in secret output: {cur_check}")
+        cur_check = cur_check.parent
+
+
+def _read_bootstrap_state(state_path: Path, *, repo_root: Path | None = None) -> dict[str, Any]:
     if not state_path.exists():
         return {"bootstrap_epoch": 0}
     try:
-        parsed = json.loads(_read_via_spi(state_path))
+        parsed = json.loads(_read_via_spi(state_path, repo_root=repo_root))
         if isinstance(parsed, dict):
             epoch = parsed.get("bootstrap_epoch", 0)
             if isinstance(epoch, int) and not isinstance(epoch, bool) and epoch >= 0:
@@ -2193,7 +2405,7 @@ def init_k8s_secrets(
     external_postgres_url: str | None = None,
     secret_name: str = DEFAULT_SECRET_NAME,
     token_label: str = "k8s-default",
-    token_profile: str = "owner_readonly",
+    token_profile: str = "readonly",
     allowed_scopes: Sequence[str] | None = None,
     rotate: bool = False,
     lock_timeout_seconds: float = 10.0,
@@ -2254,12 +2466,14 @@ def init_k8s_secrets(
 
     base_dir = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
     if output_path is not None:
-        target = Path(output_path).expanduser()
-        if not target.is_absolute():
-            target = (base_dir / target).resolve()
+        raw_target = Path(output_path).expanduser()
+        _refuse_symlink_output_path(raw_target, base_dir)
+        joined = raw_target if raw_target.is_absolute() else (base_dir / raw_target)
+        target = Path(os.path.normpath(str(joined)))
     else:
         filename = "secrets.yaml" if mode == "k8s-secret" else "external-secret.yaml"
         target = base_dir / ".cns-local" / "k8s-secrets" / namespace / filename
+        _refuse_symlink_output_path(Path(".cns-local") / "k8s-secrets" / namespace / filename, base_dir)
 
     _refuse_tracked_git_path(target, mode)
 
@@ -2268,7 +2482,7 @@ def init_k8s_secrets(
 
     with _exclusive_advisory_lock(lock_path, timeout_seconds=lock_timeout_seconds):
         _refuse_tracked_git_path(target, mode)
-        state = _read_bootstrap_state(state_path)
+        state = _read_bootstrap_state(state_path, repo_root=base_dir)
         current_epoch = int(state.get("bootstrap_epoch", 0))
 
         if target.exists() and not rotate:
@@ -2298,8 +2512,9 @@ def init_k8s_secrets(
             raw_token = f"cns_mcp_{secrets.token_urlsafe(32)}"
             token_sha256 = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
             token_fingerprint = token_sha256[:12]
+            pg_user = "swarmcns"
             pg_password = secrets.token_urlsafe(32)
-            hmac_key = secrets.token_urlsafe(32)
+            signing_key = secrets.token_urlsafe(32)
             session_key = secrets.token_urlsafe(32)
 
             if postgres_mode == "external":
@@ -2348,10 +2563,11 @@ def init_k8s_secrets(
                 },
                 "stringData": {
                     "mcp_http_tokens.json": json.dumps(tokens_payload, indent=2) + "\n",
-                    "database-url": db_url,
-                    "postgres-password": pg_password,
-                    "hmac-signing-key": hmac_key,
-                    "session-signing-key": session_key,
+                    "database_url": db_url,
+                    "postgres_user": pg_user,
+                    "postgres_password": pg_password,
+                    "signing_key": signing_key,
+                    "session_signing_key": session_key,
                 },
             }
         else:
@@ -2381,30 +2597,34 @@ def init_k8s_secrets(
                     "data": [
                         {
                             "secretKey": "mcp_http_tokens.json",
-                            "remoteRef": {"key": f"swarmcns/{namespace}/mcp-http-tokens"},
+                            "remoteRef": {"key": f"swarmcns/{namespace}/mcp_http_tokens.json"},
                         },
                         {
-                            "secretKey": "database-url",
-                            "remoteRef": {"key": f"swarmcns/{namespace}/database-url"},
+                            "secretKey": "database_url",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/database_url"},
                         },
                         {
-                            "secretKey": "postgres-password",
-                            "remoteRef": {"key": f"swarmcns/{namespace}/postgres-password"},
+                            "secretKey": "postgres_user",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/postgres_user"},
                         },
                         {
-                            "secretKey": "hmac-signing-key",
-                            "remoteRef": {"key": f"swarmcns/{namespace}/hmac-signing-key"},
+                            "secretKey": "postgres_password",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/postgres_password"},
                         },
                         {
-                            "secretKey": "session-signing-key",
-                            "remoteRef": {"key": f"swarmcns/{namespace}/session-signing-key"},
+                            "secretKey": "signing_key",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/signing_key"},
+                        },
+                        {
+                            "secretKey": "session_signing_key",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/session_signing_key"},
                         },
                     ],
                 },
             }
 
         rendered_yaml = _yaml_safe_dump(manifest)
-        _atomic_write_0600(target, rendered_yaml)
+        _atomic_write_0600(target, rendered_yaml, repo_root=base_dir)
         manifest_sha256 = hashlib.sha256(rendered_yaml.encode("utf-8")).hexdigest()
         new_state = {
             "schema_version": 1,
@@ -2418,7 +2638,7 @@ def init_k8s_secrets(
             "manifest_sha256": manifest_sha256,
             "updated_at": now_iso,
         }
-        _atomic_write_0600(state_path, json.dumps(new_state, indent=2) + "\n")
+        _atomic_write_0600(state_path, json.dumps(new_state, indent=2) + "\n", repo_root=base_dir)
         file_mode = stat.S_IMODE(target.lstat().st_mode) if os.name != "nt" else 0o600
         return {
             "ok": True,
@@ -2462,7 +2682,7 @@ def _build_deploy_parser() -> argparse.ArgumentParser:
     p_k8s.add_argument("--json", action="store_true")
 
     p_sec = sub.add_parser("init-secrets", help="Bootstrap out-of-band K8s secrets safely.")
-    p_sec.add_argument("--repo-root", default=None)
+    p_sec.add_argument("--repo-root", "--repo", dest="repo_root", default=None)
     p_sec.add_argument("--namespace", default=DEFAULT_K8S_NAMESPACE)
     p_sec.add_argument("--mode", choices=VALID_SECRET_MODES, default="k8s-secret")
     p_sec.add_argument("--output", "-o", default=None)
@@ -2470,7 +2690,7 @@ def _build_deploy_parser() -> argparse.ArgumentParser:
     p_sec.add_argument("--external-postgres-url", default=None)
     p_sec.add_argument("--secret-name", default=DEFAULT_SECRET_NAME)
     p_sec.add_argument("--token-label", default="k8s-default")
-    p_sec.add_argument("--token-profile", choices=VALID_TOKEN_PROFILES, default="owner_readonly")
+    p_sec.add_argument("--token-profile", choices=VALID_TOKEN_PROFILES, default="readonly")
     p_sec.add_argument("--allowed-scopes", default=None, help="Comma-separated ScopeId list")
     p_sec.add_argument("--rotate", action="store_true")
     p_sec.add_argument("--json", action="store_true")
@@ -2551,7 +2771,7 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
 
             if ns.output:
                 out_path = Path(ns.output).expanduser()
-                _write_via_spi(out_path, rendered)
+                _write_via_spi(out_path, rendered, repo_root=_find_git_root(out_path))
                 if ns.json:
                     payload: dict[str, Any] = {
                         "ok": True,
@@ -2643,13 +2863,16 @@ __all__ = [
     "ALLOWED_EXTERNAL_POSTGRES_SSLMODES",
     "DEFAULT_CONFIGMAP_NAME",
     "DEFAULT_CUSTODIAN_PORT",
+    "DEFAULT_IMAGE_REGISTRY",
     "DEFAULT_IMAGE_REPO",
     "DEFAULT_K8S_NAMESPACE",
     "DEFAULT_MCP_INTERNAL_PORT",
     "DEFAULT_MCP_PROXY_PORT",
     "DEFAULT_NETPOL_NAME",
     "DEFAULT_POSTGRES_PORT",
+    "DEFAULT_POSTGRES_RUN_AS_UID",
     "DEFAULT_RELEASE_NAME",
+    "DEFAULT_REPO_ROOT_MOUNT",
     "DEFAULT_ROLE_BINDING_NAME",
     "DEFAULT_ROLE_NAME",
     "DEFAULT_RUN_AS_UID",
