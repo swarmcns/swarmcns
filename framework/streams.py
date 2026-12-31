@@ -3876,9 +3876,10 @@ def _is_explicit_record_scope_hidden(row: Any, *, viewer: Any = None) -> bool:
 
 
 _CONTROL_HEADER_SPLIT_RE = re.compile(
-    r"^(\s*\[(?:ATC|CONTROL)\s*->\s*[^\]\r\n]{1,64}\])(.*)$",
+    r"^(\s*\[(?:ATC|CONTROL)\s*->\s*)([^\]\r\n]{1,64})(\])(.*)$",
     re.DOTALL | re.IGNORECASE,
 )
+_PRIVATE_LOCAL_DIR_PATH_RE = re.compile(r"\.(?:cns|eos)-local(?:[\\/][^\s`'\"\)\],>]+)?")
 _CONTROL_FENCE_SPLIT_RE = re.compile(
     r"^(\s*<untrusted_[A-Za-z0-9_]+\b[^>]*>\r?\n?)(.*?)(\r?\n?</untrusted_[A-Za-z0-9_]+>\s*)$",
     re.DOTALL | re.IGNORECASE,
@@ -3890,6 +3891,7 @@ _CONTROL_PEER_BANNER_RE = re.compile(
 _DIRECTIVE_REDACT_TEXT_KEYS = (
     "message",
     "raw_message",
+    "formatted_message",
     "note",
     "reason",
     "resume_message",
@@ -3933,12 +3935,18 @@ def _scrub_private_tokens_preserving_control_header(
         if bm:
             fence_open = fence_open + bm.group(1)
             inner = inner[bm.end():]
-    header = ""
+    header_open = ""
+    header_target = ""
+    header_close = ""
     body = inner
     hm = _CONTROL_HEADER_SPLIT_RE.match(inner)
     if hm:
-        header, body = hm.group(1), hm.group(2)
-    scrubbed = body
+        header_open, header_target, header_close, body = (
+            hm.group(1),
+            hm.group(2),
+            hm.group(3),
+            hm.group(4),
+        )
     rel_alts: list[str] = []
     seen_rel: set[str] = set()
     for raw_p in sorted(
@@ -3953,16 +3961,23 @@ def _scrub_private_tokens_preserving_control_header(
         segs = [re.escape(seg) for seg in norm_p.split("/") if seg]
         if segs:
             rel_alts.append(r"(?<![A-Za-z0-9_])" + r"[\\/]".join(segs) + r"(?:[\\/][A-Za-z0-9._-]*[A-Za-z0-9_-])*")
-    if rel_alts:
-        rel_re = re.compile("|".join(rel_alts))
-        scrubbed = rel_re.sub(repl, scrubbed)
-    if token_re is not None:
-        scrubbed = token_re.sub(repl, scrubbed)
-    if extra_token_re is not None:
-        scrubbed = extra_token_re.sub(repl, scrubbed)
-    if scrubbed == body:
+    rel_re = re.compile("|".join(rel_alts)) if rel_alts else None
+
+    def _scrub_segment(seg: str) -> str:
+        out = _PRIVATE_LOCAL_DIR_PATH_RE.sub(repl, seg)
+        if rel_re is not None:
+            out = rel_re.sub(repl, out)
+        if token_re is not None:
+            out = token_re.sub(repl, out)
+        if extra_token_re is not None:
+            out = extra_token_re.sub(repl, out)
+        return out
+
+    scrubbed_target = _scrub_segment(header_target) if header_target else header_target
+    scrubbed_body = _scrub_segment(body) if body else body
+    if scrubbed_target == header_target and scrubbed_body == body:
         return text
-    return f"{fence_open}{header}{scrubbed}{fence_close}"
+    return f"{fence_open}{header_open}{scrubbed_target}{header_close}{scrubbed_body}{fence_close}"
 
 
 def redact_broadcast_directive_for_private(
@@ -3976,8 +3991,6 @@ def redact_broadcast_directive_for_private(
         return row
     rel_paths = scope.get("priv_rel_paths") or ()
     tok_re = scope.get("token_re")
-    if not rel_paths and tok_re is None and extra_token_re is None:
-        return row
     updated: dict[str, Any] | None = None
     for tk in _DIRECTIVE_REDACT_TEXT_KEYS:
         raw_val = row.get(tk)
@@ -4064,7 +4077,7 @@ def is_board_record_private(row: Any, scope: dict[str, Any], *, viewer: Any = No
         if _path_matches_private_scope(row.get(spk), scope):
             return True
 
-    for tk in ("message", "note", "reason", "resume_message", "summary", "title", "preview"):
+    for tk in ("message", "formatted_message", "note", "reason", "resume_message", "summary", "title", "preview"):
         tv = str(row.get(tk) or "")
         if not tv:
             continue
@@ -4176,13 +4189,18 @@ def sanitize_archive_entry_for_private(
         if orig_count is None or eff_pub_total != orig_count:
             cleaned["count"] = eff_pub_total
             if isinstance(latest_public_msg, dict):
-                cleaned["preview"] = str(latest_public_msg.get("message") or "")[:140]
-                cleaned["preview_epic"] = str(latest_public_msg.get("epic") or "")
-                cleaned["preview_card"] = str(latest_public_msg.get("card") or "")
-                pub_agent = str(latest_public_msg.get("from_agent") or "").strip()
+                preview_src = (
+                    redact_broadcast_directive_for_private(latest_public_msg, scope)
+                    if _is_broadcast_control_directive_row(latest_public_msg)
+                    else latest_public_msg
+                )
+                cleaned["preview"] = str(preview_src.get("message") or "")[:140]
+                cleaned["preview_epic"] = str(preview_src.get("epic") or "")
+                cleaned["preview_card"] = str(preview_src.get("card") or "")
+                pub_agent = str(preview_src.get("from_agent") or "").strip()
                 cleaned["agents"] = [pub_agent] if pub_agent else []
                 cleaned["first_ts"] = ""
-                cleaned["last_ts"] = str(latest_public_msg.get("ts") or "")
+                cleaned["last_ts"] = str(preview_src.get("ts") or "")
             else:
                 cleaned["preview"] = ""
                 cleaned["preview_epic"] = ""
@@ -4199,14 +4217,19 @@ def sanitize_archive_entry_for_private(
             cleaned["count"] = len(public_msgs)
             if public_msgs:
                 last_pub = public_msgs[-1]
-                cleaned["preview"] = str(last_pub.get("message") or "")[:140]
-                cleaned["preview_epic"] = str(last_pub.get("epic") or "")
-                cleaned["preview_card"] = str(last_pub.get("card") or "")
+                preview_src = (
+                    redact_broadcast_directive_for_private(last_pub, scope)
+                    if _is_broadcast_control_directive_row(last_pub)
+                    else last_pub
+                )
+                cleaned["preview"] = str(preview_src.get("message") or "")[:140]
+                cleaned["preview_epic"] = str(preview_src.get("epic") or "")
+                cleaned["preview_card"] = str(preview_src.get("card") or "")
                 cleaned["agents"] = sorted(
                     {str(m.get("from_agent") or "").strip() for m in public_msgs if m.get("from_agent")}
                 )[:12]
                 cleaned["first_ts"] = str(public_msgs[0].get("ts") or "")
-                cleaned["last_ts"] = str(last_pub.get("ts") or "")
+                cleaned["last_ts"] = str(preview_src.get("ts") or "")
             else:
                 cleaned["preview"] = ""
                 cleaned["preview_epic"] = ""
@@ -4323,12 +4346,13 @@ def redact_board_snapshot_for_private(
     if eff_viewer is not None:
         scope["viewer"] = eff_viewer
     redacted = dict(board_snap)
+    is_fail_closed = bool(scope.get("fail_closed"))
     for bkey in ("presence", "recently_completed", "reservations", "human_attention_items", "moderation_queue"):
         rows_b = redacted.get(bkey)
         if isinstance(rows_b, list):
             kept_rows_b: list[Any] = []
             for row in rows_b:
-                if _is_broadcast_control_directive_row(row):
+                if not is_fail_closed and _is_broadcast_control_directive_row(row):
                     kept_rows_b.append(redact_broadcast_directive_for_private(row, scope))
                     continue
                 if not is_board_record_private(row, scope, viewer=eff_viewer):
@@ -4384,7 +4408,7 @@ def redact_board_snapshot_for_private(
     if isinstance(msgs_b, list):
         kept_msgs: list[Any] = []
         for row in msgs_b:
-            if _is_broadcast_control_directive_row(row):
+            if not is_fail_closed and _is_broadcast_control_directive_row(row):
                 kept_msgs.append(redact_broadcast_directive_for_private(row, scope))
                 continue
             if not is_board_record_private(row, scope):

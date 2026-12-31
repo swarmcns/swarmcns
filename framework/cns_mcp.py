@@ -4042,7 +4042,7 @@ def _is_board_row_out_of_scope(
     for p in row.get("paths") or ():
         if _is_private_path_or_epic_ref(p, oos_epic_names, oos_rel_prefixes):
             return True
-    for txt_k in ("epic", "epic_id", "card", "card_id", "target", "rel_path", "message", "raw_message", "note", "summary", "reason", "text", "body"):
+    for txt_k in ("epic", "epic_id", "card", "card_id", "target", "rel_path", "message", "raw_message", "formatted_message", "note", "summary", "reason", "text", "body"):
         val = row.get(txt_k)
         if val and _text_mentions_out_of_scope_card(
             val, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids

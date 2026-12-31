@@ -445,9 +445,16 @@ _BROADCAST_CONTROL_EMPTY_ANCHOR_KEYS = (
     "to_epic",
     "epic_id",
     "card",
+    "last_card",
     "card_id",
     "card_uid",
     "uid",
+    "path",
+    "resource",
+    "file",
+    "key",
+    "target",
+    "rel_path",
 )
 _BROADCAST_CONTROL_EMPTY_PATH_KEYS = ("paths", "owns_paths")
 

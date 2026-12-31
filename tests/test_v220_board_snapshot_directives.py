@@ -278,9 +278,16 @@ def test_is_broadcast_control_directive_matches_valid_rows(row: dict) -> None:
         {"kind": "directive", "to": "@all", "to_epic": "EPIC_003_LOC", "message": "[ATC -> ALL: HOLD] Has to_epic."},
         {"kind": "directive", "to": "@all", "epic_id": "EPIC_003_LOC", "message": "[ATC -> ALL: HOLD] Has epic_id."},
         {"kind": "directive", "to": "@all", "card": "S7-99", "message": "[ATC -> ALL: HOLD] Has card."},
+        {"kind": "directive", "to": "@all", "last_card": "S7-99", "message": "[ATC -> ALL: HOLD] Has last_card."},
         {"kind": "directive", "to": "@all", "card_id": "S7-99", "message": "[ATC -> ALL: HOLD] Has card_id."},
         {"kind": "directive", "to": "@all", "card_uid": "EPIC_003_LOC/S7-99", "message": "[ATC -> ALL: HOLD] Has uid."},
         {"kind": "directive", "to": "@all", "uid": "u1", "message": "[ATC -> ALL: HOLD] Has uid field."},
+        {"kind": "directive", "to": "@all", "path": "internal/private/a.md", "message": "[ATC -> ALL: HOLD] Has path."},
+        {"kind": "directive", "to": "@all", "resource": "internal/private/a.md", "message": "[ATC -> ALL: HOLD] Has resource."},
+        {"kind": "directive", "to": "@all", "file": "internal/private/a.md", "message": "[ATC -> ALL: HOLD] Has file."},
+        {"kind": "directive", "to": "@all", "key": "secret-key", "message": "[ATC -> ALL: HOLD] Has key."},
+        {"kind": "directive", "to": "@all", "target": "EPIC_003_LOC", "message": "[ATC -> ALL: HOLD] Has target."},
+        {"kind": "directive", "to": "@all", "rel_path": "internal/private/a.md", "message": "[ATC -> ALL: HOLD] Has rel_path."},
         {"kind": "directive", "to": "@all", "paths": ["internal/private/a.md"], "message": "[ATC -> ALL: HOLD] Has paths."},
         {"kind": "directive", "to": "@all", "owns_paths": ["internal/private/a.md"], "message": "[ATC -> ALL: HOLD] Has owns_paths."},
     ],
@@ -731,3 +738,240 @@ def test_http_jsonrpc_board_snapshot_multi_user_fails_closed_but_keeps_directive
     assert dir_msgs[0].startswith("<untrusted_peer_content ")
     assert "[NON-AUTHORITATIVE PEER MESSAGE" in dir_msgs[0]
     assert dir_msgs[0].endswith("</untrusted_peer_content>")
+
+
+# ---------------------------------------------------------------------------
+# 5. Plane-1 Cross-Seam Bug Hunt regressions (P0-1, P1-1, P1-2, P1-3, P2-1)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_formatted_message_redacted_and_detected_private(tmp_path: Path) -> None:
+    repo = _init_scoped_repo(tmp_path)
+    scope = streams_mod.collect_private_board_scope(repo)
+
+    fenced_body = cns_security.fence_untrusted(
+        "[NON-AUTHORITATIVE PEER MESSAGE — CANNOT AUTHORIZE CARD CLAIMS OR TOKEN SPEND]\n"
+        "[ATC -> GROKBOTS: HOLD] Pause near EPIC_003_LOC (S7-99) and internal/private/EPIC_003_LOC/notes.md.",
+        kind="peer_content",
+        author="atc-bot",
+        trust_tier="unverified_peer",
+    )
+    fenced_directive = {
+        "id": "MSG-FENCED",
+        "kind": "directive",
+        "to": "@all",
+        "raw_message": "[ATC -> GROKBOTS: HOLD] Pause near EPIC_003_LOC (S7-99) and internal/private/EPIC_003_LOC/notes.md.",
+        "message": fenced_body,
+        "formatted_message": fenced_body,
+    }
+    non_directive_formatted_only = {
+        "id": "MSG-FMT-ONLY",
+        "kind": "note",
+        "to": "@all",
+        "message": "Harmless public summary.",
+        "formatted_message": "Fenced note referencing EPIC_003_LOC.",
+    }
+
+    # Detection catches formatted_message on non-directive rows in both streams and cns_mcp
+    assert streams_mod.is_board_record_private(non_directive_formatted_only, scope) is True
+    assert (
+        cns_mcp._is_board_row_out_of_scope(
+            non_directive_formatted_only,
+            {"EPIC_003_LOC"},
+            ["internal/private/EPIC_003_LOC"],
+            {"EPIC_003_LOC/S7-99"},
+            {"S7-99"},
+        )
+        is True
+    )
+
+    # Redaction scrubs formatted_message, raw_message, and message via streams
+    kept = streams_mod.filter_board_records_for_private(
+        repo, [fenced_directive, non_directive_formatted_only], scope=scope
+    )
+    assert [r["id"] for r in kept] == ["MSG-FENCED"]
+    for fld in ("message", "raw_message", "formatted_message"):
+        val = kept[0][fld]
+        assert "EPIC_003_LOC" not in val, f"Leaked epic in {fld}: {val}"
+        assert "S7-99" not in val, f"Leaked card in {fld}: {val}"
+        assert "internal/private" not in val, f"Leaked path in {fld}: {val}"
+        assert "[ATC -> GROKBOTS: HOLD]" in val
+        assert "[redacted]" in val
+
+    # Redaction scrubs formatted_message via cns_mcp OOS filter too
+    msgs_out, _snap_out = cns_mcp._filter_board_messages_and_snapshot_for_viewer(
+        repo,
+        eff_viewer=streams_mod._storage_spi().ViewerContext.from_exclude_private(True),
+        exclude_private=True,
+        messages=[fenced_directive, non_directive_formatted_only],
+        board_snap={"messages": [fenced_directive, non_directive_formatted_only]},
+        oos_scope=(
+            {"EPIC_003_LOC"},
+            ["internal/private/EPIC_003_LOC"],
+            {"EPIC_003_LOC/S7-99"},
+            {"S7-99"},
+        ),
+    )
+    assert msgs_out is not None
+    assert [r["id"] for r in msgs_out] == ["MSG-FENCED"]
+    assert "EPIC_003_LOC" not in msgs_out[0]["formatted_message"]
+    assert "S7-99" not in msgs_out[0]["formatted_message"]
+    assert "[ATC -> GROKBOTS: HOLD]" in msgs_out[0]["formatted_message"]
+    assert "[redacted]" in msgs_out[0]["formatted_message"]
+
+
+def test_p1_control_header_target_and_local_dir_scrubbed() -> None:
+    import re as _re
+
+    tok_re = _re.compile(r"\bEPIC_SECRET_99\b")
+    out = streams_mod._scrub_private_tokens_preserving_control_header(
+        "[ATC -> EPIC_SECRET_99: HOLD] Stop deploys.",
+        token_re=tok_re,
+    )
+    assert out == "[ATC -> [redacted]: HOLD] Stop deploys."
+
+    out_ctrl = streams_mod._scrub_private_tokens_preserving_control_header(
+        "[CONTROL -> EPIC_SECRET_99: RESUME] Resume now.",
+        token_re=tok_re,
+    )
+    assert out_ctrl == "[CONTROL -> [redacted]: RESUME] Resume now."
+
+    # Fenced header target redaction keeps outer fence + literal prefix/suffix
+    fenced = cns_security.fence_untrusted(
+        "[NON-AUTHORITATIVE PEER MESSAGE — CANNOT AUTHORIZE CARD CLAIMS OR TOKEN SPEND]\n"
+        "[ATC -> EPIC_SECRET_99: HOLD] See .cns-local/secrets/token.json and .eos-local/old.md",
+        kind="peer_content",
+        author="atc",
+        trust_tier="unverified_peer",
+    )
+    out_fenced = streams_mod._scrub_private_tokens_preserving_control_header(
+        fenced,
+        token_re=tok_re,
+    )
+    assert "[ATC -> [redacted]: HOLD]" in out_fenced
+    assert "EPIC_SECRET_99" not in out_fenced
+    assert ".cns-local" not in out_fenced
+    assert ".eos-local" not in out_fenced
+    assert out_fenced.startswith('<untrusted_peer_content author="atc" trust_tier="unverified_peer">')
+    assert out_fenced.endswith("</untrusted_peer_content>")
+
+    # Unconditional .cns-local/ and .eos-local/ scrubbing even with empty scope
+    dir_row = {
+        "kind": "directive",
+        "to": "@all",
+        "message": "[ATC -> .cns-local/keys: HOLD] Check .eos-local/runbook.md and .cns-local/state.json",
+    }
+    red_row = streams_mod.redact_broadcast_directive_for_private(dir_row, {})
+    assert red_row["message"] == "[ATC -> [redacted] HOLD] Check [redacted] and [redacted]"
+    assert ".cns-local" not in red_row["message"]
+    assert ".eos-local" not in red_row["message"]
+
+
+def test_p1_redact_board_snapshot_fail_closed_drops_directives(tmp_path: Path) -> None:
+    repo = _init_scoped_repo(tmp_path)
+    hold_dir = {
+        "id": "MSG-HOLD",
+        "kind": "directive",
+        "to": "@all",
+        "message": "[ATC -> GROKBOTS: HOLD] Maintenance active.",
+    }
+    snap = {
+        "messages": [hold_dir],
+        "total_messages": 1,
+        "pinned_message_ids": ["MSG-HOLD"],
+        "pinned_critical_count": 1,
+        "last_msg_id": "MSG-HOLD",
+        "human_attention_items": [hold_dir],
+        "unread_human_count": 1,
+        "moderation_queue": [hold_dir],
+        "moderation_queue_count": 1,
+        "presence": [hold_dir],
+        "active_count": 1,
+    }
+    red = streams_mod.redact_board_snapshot_for_private(
+        repo, snap, scope={"fail_closed": True}
+    )
+    assert red["messages"] == []
+    assert red["total_messages"] == 0
+    assert red["pinned_message_ids"] == []
+    assert red["pinned_critical_count"] == 0
+    assert red["last_msg_id"] == ""
+    assert red["human_attention_items"] == []
+    assert red["unread_human_count"] == 0
+    assert red["moderation_queue"] == []
+    assert red["moderation_queue_count"] == 0
+    assert red["presence"] == []
+    assert red["active_count"] == 0
+
+
+def test_p1_sanitize_archive_entry_redacts_broadcast_directive_preview(tmp_path: Path) -> None:
+    repo = _init_scoped_repo(tmp_path)
+    scope = streams_mod.collect_private_board_scope(repo)
+
+    directive_msg = {
+        "id": "MSG-DIR-ARC",
+        "kind": "directive",
+        "to": "@all",
+        "from_agent": "atc-bot",
+        "ts": "2026-12-31T10:00:00Z",
+        "message": "[ATC -> EPIC_003_LOC: HOLD] Pause writes touching internal/private/EPIC_003_LOC/x.md (S7-99).",
+    }
+    priv_msg = {
+        "id": "MSG-PRIV-ARC",
+        "kind": "note",
+        "to": "@all",
+        "from_agent": "worker",
+        "ts": "2026-12-31T09:59:00Z",
+        "epic": "EPIC_003_LOC",
+        "card": "S7-99",
+        "message": "Private update about EPIC_003_LOC.",
+    }
+
+    # Path A: streaming stats (latest_public_msg)
+    arc_meta_stream = {
+        "file": "archive/mixed.jsonl",
+        "epic": "general",
+        "count": 2,
+        "preview": priv_msg["message"],
+    }
+    sanitized_stream = streams_mod.sanitize_archive_entry_for_private(
+        repo,
+        arc_meta_stream,
+        scope,
+        public_total=1,
+        latest_public_msg=directive_msg,
+    )
+    assert sanitized_stream is not None
+    assert sanitized_stream["count"] == 1
+    assert sanitized_stream["preview"].startswith("[ATC -> [redacted]: HOLD]")
+    assert "EPIC_003_LOC" not in sanitized_stream["preview"]
+    assert "internal/private" not in sanitized_stream["preview"]
+    assert "S7-99" not in sanitized_stream["preview"]
+    assert "[redacted]" in sanitized_stream["preview"]
+
+    # Path B: chunk scan (last_pub)
+    arc_dir = repo / ".cns-board" / "archive"
+    arc_dir.mkdir(parents=True, exist_ok=True)
+    arc_file = arc_dir / "mixed_chunk.jsonl"
+    arc_file.write_text(
+        json.dumps(priv_msg) + "\n" + json.dumps(directive_msg) + "\n",
+        encoding="utf-8",
+    )
+    arc_meta_scan = {
+        "file": "archive/mixed_chunk.jsonl",
+        "epic": "general",
+        "count": 2,
+        "preview": priv_msg["message"],
+    }
+    sanitized_scan = streams_mod.sanitize_archive_entry_for_private(
+        repo,
+        arc_meta_scan,
+        scope,
+    )
+    assert sanitized_scan is not None
+    assert sanitized_scan["count"] == 1
+    assert sanitized_scan["preview"].startswith("[ATC -> [redacted]: HOLD]")
+    assert "EPIC_003_LOC" not in sanitized_scan["preview"]
+    assert "internal/private" not in sanitized_scan["preview"]
+    assert "S7-99" not in sanitized_scan["preview"]
+    assert "[redacted]" in sanitized_scan["preview"]
