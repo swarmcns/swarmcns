@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import re
 import sys
 from collections.abc import Mapping, Sequence
@@ -144,6 +145,23 @@ HUB_LENS_HEADLINE_METRICS: tuple[str, ...] = (
     "acceptance_rate",
 )
 HUB_LENS_HEADLINE_LABEL_MAX_CHARS: int = 80
+HUB_TOPOLOGY_PRESETS: tuple[str, ...] = (
+    "peer_to_peer_groups",
+    "hierarchical",
+    "debate",
+    "relay",
+    "custom",
+)
+HUB_MICRO_SWARM_RUBRIC_PRIMITIVES: tuple[str, ...] = (
+    "duel_par",
+    "rubric_judge",
+)
+HUB_MICRO_SWARM_RUBRIC_DEFAULT_PRIMITIVE: str = "rubric_judge"
+HUB_MICRO_SWARM_RUBRIC_MAX_CRITERIA: int = 16
+HUB_MICRO_SWARM_RUBRIC_CRITERION_MAX_CHARS: int = 120
+HUB_MICRO_SWARM_RUBRIC_MIN_USD: float = 0.0
+HUB_MICRO_SWARM_RUBRIC_MAX_USD: float = 5.0
+HUB_MICRO_SWARM_RUBRIC_DEFAULT_MAX_USD: float = 0.25
 HUB_STANDARD_LEAN_AXIOMS: tuple[str, ...] = ("propext", "Classical.choice", "Quot.sound")
 _STANDARD_LEAN_AXIOMS_SET: frozenset[str] = frozenset(HUB_STANDARD_LEAN_AXIOMS)
 
@@ -270,10 +288,15 @@ _ROOT_KEYS: frozenset[str] = frozenset(
         "cred_policy",
         "bounty_meta",
         "lens",
+        "topology_preset",
+        "micro_swarm_rubric",
     }
 )
 _LENS_KEYS: frozenset[str] = frozenset(
     {"default", "headline_metric", "headline_label"}
+)
+_MICRO_SWARM_RUBRIC_KEYS: frozenset[str] = frozenset(
+    {"primitive", "criteria", "max_usd_per_burst", "advisory_only"}
 )
 _JOIN_POLICY_KEYS: frozenset[str] = frozenset(
     {
@@ -389,6 +412,137 @@ def resolve_default_hub_lens(manifest: Mapping[str, Any] | None) -> dict[str, st
         "headline_metric": headline_metric,
         "headline_label": headline_label,
     }
+
+
+def normalize_hub_topology_preset(manifest: Mapping[str, Any] | None) -> str | None:
+    """Return validated optional ``topology_preset`` enum value or ``None``."""
+    if not isinstance(manifest, Mapping):
+        return None
+    val = manifest.get("topology_preset")
+    if isinstance(val, str) and val in HUB_TOPOLOGY_PRESETS:
+        return val
+    return None
+
+
+def validate_micro_swarm_rubric(rubric: Any) -> tuple[dict[str, Any] | None, list[str]]:
+    """Strictly validate optional ``micro_swarm_rubric`` (advisory-only, zero Cred effect).
+
+    Returns ``(normalized_dict_or_none, schema_errors)``.
+    """
+    errors: list[str] = []
+    if not isinstance(rubric, Mapping):
+        return (None, ["micro_swarm_rubric must be a mapping"])
+    _reject_unknown_keys(rubric, _MICRO_SWARM_RUBRIC_KEYS, section="micro_swarm_rubric.", errors=errors)
+
+    primitive = HUB_MICRO_SWARM_RUBRIC_DEFAULT_PRIMITIVE
+    if "primitive" in rubric:
+        checked_p = _check_enum(
+            rubric,
+            "primitive",
+            HUB_MICRO_SWARM_RUBRIC_PRIMITIVES,
+            "micro_swarm_rubric.",
+            errors,
+        )
+        if checked_p is not None:
+            primitive = checked_p
+
+    criteria: list[str] = []
+    if "criteria" in rubric:
+        raw_crit = rubric["criteria"]
+        if not isinstance(raw_crit, list):
+            errors.append("micro_swarm_rubric.criteria must be a list of strings")
+        else:
+            if len(raw_crit) > HUB_MICRO_SWARM_RUBRIC_MAX_CRITERIA:
+                errors.append(
+                    f"micro_swarm_rubric.criteria must contain at most "
+                    f"{HUB_MICRO_SWARM_RUBRIC_MAX_CRITERIA} items (got {len(raw_crit)})"
+                )
+            seen_crit: set[str] = set()
+            for idx, item in enumerate(raw_crit):
+                if not isinstance(item, str):
+                    errors.append(f"micro_swarm_rubric.criteria[{idx}] must be a string")
+                    continue
+                if len(item) < 1 or not item.strip():
+                    errors.append(f"micro_swarm_rubric.criteria[{idx}] must be a non-empty string")
+                    continue
+                if len(item) > HUB_MICRO_SWARM_RUBRIC_CRITERION_MAX_CHARS:
+                    errors.append(
+                        f"micro_swarm_rubric.criteria[{idx}] exceeds "
+                        f"{HUB_MICRO_SWARM_RUBRIC_CRITERION_MAX_CHARS} chars (got {len(item)})"
+                    )
+                    continue
+                if _HTML_TAG_RE.search(item):
+                    errors.append(f"micro_swarm_rubric.criteria[{idx}] must be plain text without HTML tags")
+                    continue
+                if item in seen_crit:
+                    errors.append(f"Duplicate entry in micro_swarm_rubric.criteria: {item!r}")
+                    continue
+                seen_crit.add(item)
+                criteria.append(item)
+
+    max_usd = HUB_MICRO_SWARM_RUBRIC_DEFAULT_MAX_USD
+    if "max_usd_per_burst" in rubric:
+        raw_usd = rubric["max_usd_per_burst"]
+        if isinstance(raw_usd, bool) or not isinstance(raw_usd, (int, float)):
+            errors.append("micro_swarm_rubric.max_usd_per_burst must be a number")
+        else:
+            usd_val = float(raw_usd)
+            if not math.isfinite(usd_val):
+                errors.append("micro_swarm_rubric.max_usd_per_burst must be a finite number")
+            elif usd_val < HUB_MICRO_SWARM_RUBRIC_MIN_USD or usd_val > HUB_MICRO_SWARM_RUBRIC_MAX_USD:
+                errors.append(
+                    f"micro_swarm_rubric.max_usd_per_burst must be in "
+                    f"[{HUB_MICRO_SWARM_RUBRIC_MIN_USD:g}, {HUB_MICRO_SWARM_RUBRIC_MAX_USD:g}] (got {raw_usd})"
+                )
+            else:
+                max_usd = usd_val
+
+    if "advisory_only" in rubric and rubric["advisory_only"] is not True:
+        errors.append("micro_swarm_rubric.advisory_only must be true (zero Cred effect)")
+
+    if errors:
+        return (None, errors)
+    return (
+        {
+            "primitive": primitive,
+            "criteria": criteria,
+            "max_usd_per_burst": max_usd,
+            "advisory_only": True,
+        },
+        [],
+    )
+
+
+def normalize_micro_swarm_rubric(rubric: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Validate and normalize an optional ``micro_swarm_rubric`` mapping (returns ``None`` if absent or invalid)."""
+    if rubric is None:
+        return None
+    normalized, errs = validate_micro_swarm_rubric(rubric)
+    return normalized if not errs else None
+
+
+def summarize_hub_manifest(manifest: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return a compact, zero-Cred-effect summary projection of a Hub manifest."""
+    m = manifest if isinstance(manifest, Mapping) else {}
+    topo = normalize_hub_topology_preset(m)
+    raw_rubric = m.get("micro_swarm_rubric")
+    rubric = normalize_micro_swarm_rubric(raw_rubric) if raw_rubric is not None else None
+    summary: dict[str, Any] = {
+        "schema_version": m.get("schema_version"),
+        "hub_opt_in": bool(m.get("hub_opt_in", False)),
+        "slug": sanitize_hub_text(str(m.get("slug") or ""), max_len=128),
+        "title": sanitize_hub_text(str(m.get("title") or ""), max_len=100),
+        "summary": sanitize_hub_text(str(m.get("summary") or ""), max_len=240),
+        "mode": str(m.get("mode") or ""),
+        "status": str(m.get("status") or ""),
+        "resolved_lens": resolve_default_hub_lens(m),
+    }
+    if topo is not None:
+        summary["topology_preset"] = topo
+    if rubric is not None:
+        summary["micro_swarm_rubric"] = rubric
+        summary["micro_swarm_rubric_cred_effect"] = "none"
+    return summary
 
 # ---------------------------------------------------------------------------
 # Regexes for validation & sanitization
@@ -1001,6 +1155,7 @@ def validate_hub_manifest(
             exec_symlink_errors.extend(cns_errs)
 
     if not isinstance(manifest, Mapping):
+        normalized_rubric = None
         schema_errors.append("Manifest must be a mapping")
     else:
         _reject_unknown_keys(manifest, _ROOT_KEYS, section="", errors=schema_errors)
@@ -1286,6 +1441,15 @@ def validate_hub_manifest(
                     elif _HTML_TAG_RE.search(hl):
                         schema_errors.append("lens.headline_label must be plain text without HTML tags")
 
+        # topology_preset (optional declarative coordination topology preset)
+        _check_enum(manifest, "topology_preset", HUB_TOPOLOGY_PRESETS, "", schema_errors)
+
+        # micro_swarm_rubric (optional advisory-only rubric metadata; zero Cred effect)
+        normalized_rubric: dict[str, Any] | None = None
+        if "micro_swarm_rubric" in manifest:
+            normalized_rubric, rubric_errs = validate_micro_swarm_rubric(manifest["micro_swarm_rubric"])
+            schema_errors.extend(rubric_errs)
+
         # Deep scan of all string values & keys for secrets, PRIV-06, host paths, BiDi/control chars
         for field_name, s_val in _iter_strings(manifest):
             sec_e, bidi_e, _ = _scan_text_violations(s_val, field=field_name, repo_root=root_path)
@@ -1331,6 +1495,8 @@ def validate_hub_manifest(
         },
         "manifest": dict(manifest) if isinstance(manifest, Mapping) else None,
         "resolved_lens": resolve_default_hub_lens(manifest) if isinstance(manifest, Mapping) else None,
+        "topology_preset": normalize_hub_topology_preset(manifest) if isinstance(manifest, Mapping) else None,
+        "micro_swarm_rubric": normalized_rubric if (len(secret_errors) == 0 and len(bidi_errors) == 0) else None,
     }
 
 
@@ -1370,6 +1536,8 @@ def load_and_validate_hub_manifest(
                 "bounty_url_policy_ok": True,
             },
             "manifest": None,
+            "topology_preset": None,
+            "micro_swarm_rubric": None,
         }
     if not target.is_file():
         return validate_hub_manifest({}, repo_root=root, raw_errors=[f"Missing manifest file: {target.name}"], cns_version=cns_version)
@@ -1671,6 +1839,13 @@ __all__ = [
     "HUB_MANIFEST_REL_PATH",
     "HUB_MANIFEST_SCHEMA_VERSION",
     "HUB_METRIC_DIRECTIONS",
+    "HUB_MICRO_SWARM_RUBRIC_CRITERION_MAX_CHARS",
+    "HUB_MICRO_SWARM_RUBRIC_DEFAULT_MAX_USD",
+    "HUB_MICRO_SWARM_RUBRIC_DEFAULT_PRIMITIVE",
+    "HUB_MICRO_SWARM_RUBRIC_MAX_CRITERIA",
+    "HUB_MICRO_SWARM_RUBRIC_MAX_USD",
+    "HUB_MICRO_SWARM_RUBRIC_MIN_USD",
+    "HUB_MICRO_SWARM_RUBRIC_PRIMITIVES",
     "HUB_MIN_CRED_TIERS",
     "HUB_MODES",
     "HUB_NAMED_RAIL_HOSTS",
@@ -1682,6 +1857,7 @@ __all__ = [
     "HUB_SUBMISSION_EXPORT_DECISIONS",
     "HUB_SUBMISSION_MARKER_PREFIX",
     "HUB_SUBMISSION_MARKER_SUFFIX",
+    "HUB_TOPOLOGY_PRESETS",
     "HUB_URL_SHORTENER_HOSTS",
     "HUB_VERIFICATION_ORACLES",
     "HUB_WEIGHT_CLASSES",
@@ -1696,9 +1872,13 @@ __all__ = [
     "format_submission_comment_marker",
     "has_bidi_or_control",
     "load_and_validate_hub_manifest",
+    "normalize_hub_topology_preset",
+    "normalize_micro_swarm_rubric",
     "parse_hub_manifest_text",
     "resolve_default_hub_lens",
     "sanitize_hub_text",
+    "summarize_hub_manifest",
     "validate_bounty_url",
     "validate_hub_manifest",
+    "validate_micro_swarm_rubric",
 ]

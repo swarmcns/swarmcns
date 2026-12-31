@@ -451,6 +451,53 @@
           "maxLength": 80
         }
       }
+    },
+    "topology_preset": {
+      "type": "string",
+      "enum": [
+        "peer_to_peer_groups",
+        "hierarchical",
+        "debate",
+        "relay",
+        "custom"
+      ],
+      "description": "Optional declarative coordination topology preset for display and join guidance."
+    },
+    "micro_swarm_rubric": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional advisory-only micro-swarm evaluation rubric metadata (zero Cred effect).",
+      "properties": {
+        "primitive": {
+          "type": "string",
+          "enum": [
+            "duel_par",
+            "rubric_judge"
+          ],
+          "default": "rubric_judge"
+        },
+        "criteria": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          }
+        },
+        "max_usd_per_burst": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5,
+          "default": 0.25
+        },
+        "advisory_only": {
+          "type": "boolean",
+          "const": true,
+          "default": true
+        }
+      }
     }
   },
   "allOf": [

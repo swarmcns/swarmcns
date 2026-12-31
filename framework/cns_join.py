@@ -1050,6 +1050,109 @@ def _git_safe_clone(clone_url: str, dest_dir: Path, *, timeout: float = 120.0) -
     )
 
 
+def _extract_hub_v13_guidance(
+    manifest_obj: Mapping[str, Any] | None,
+    *,
+    local_manifest: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract strictly validated optional Hub v1.3 join guidance (silent when absent).
+
+    Authoritative local ``cns/hub.yaml`` keys take precedence over remote metadata.
+    Invalid or unsafe remote values are dropped fail-closed before constructing
+    any suggested CLI preview command.
+    """
+    import cns_hub  # noqa: PLC0415
+
+    guidance: dict[str, Any] = {}
+    remote_m = manifest_obj if isinstance(manifest_obj, Mapping) else {}
+    local_m = local_manifest if isinstance(local_manifest, Mapping) else {}
+
+    topo_source = local_m if "topology_preset" in local_m else remote_m
+    topo_preset = cns_hub.normalize_hub_topology_preset(topo_source)
+    if topo_preset is not None:
+        if topo_preset == "custom":
+            topo_cmd = "cns topology plan --topology-file cns/topology.yaml --json"
+        else:
+            topo_cmd = f"cns topology plan --preset {topo_preset} --json"
+        guidance["topology_preset"] = topo_preset
+        guidance["topology_guidance"] = {
+            "preset": topo_preset,
+            "command": topo_cmd,
+        }
+
+    rubric_source = local_m if "micro_swarm_rubric" in local_m else remote_m
+    if "micro_swarm_rubric" in rubric_source:
+        raw_rubric = rubric_source.get("micro_swarm_rubric")
+        norm_rubric = cns_hub.normalize_micro_swarm_rubric(raw_rubric) if isinstance(raw_rubric, Mapping) else None
+        if norm_rubric is not None:
+            # Verify rubric strings carry no secrets, PRIV-06 hits, host paths, or BiDi/ctrl chars.
+            all_clean = True
+            safe_criteria: list[str] = []
+            for crit in norm_rubric.get("criteria") or []:
+                sec_e, bidi_e, _fmt_e = cns_hub._scan_text_violations(  # noqa: SLF001
+                    crit,
+                    field="micro_swarm_rubric.criteria",
+                    forbid_html=True,
+                )
+                if sec_e or bidi_e:
+                    all_clean = False
+                    break
+                safe_criteria.append(_sanitize_fenced_text(crit, max_len=cns_hub.HUB_MICRO_SWARM_RUBRIC_CRITERION_MAX_CHARS))
+            if all_clean:
+                prim = norm_rubric["primitive"]
+                max_usd = norm_rubric["max_usd_per_burst"]
+                dry_run_cmd = (
+                    f"cns micro-swarm run --primitive {prim} "
+                    f"--items-file <items.json> --max-usd-per-burst {max_usd:g} --json"
+                )
+                guidance["micro_swarm_rubric"] = {
+                    "primitive": prim,
+                    "criteria": safe_criteria,
+                    "criteria_count": len(safe_criteria),
+                    "max_usd_per_burst": max_usd,
+                    "advisory_only": True,
+                    "cred_effect": "none",
+                    "dry_run_command": dry_run_cmd,
+                }
+
+    suggested_cmds: list[str] = []
+    if "topology_guidance" in guidance:
+        suggested_cmds.append(guidance["topology_guidance"]["command"])
+    if "micro_swarm_rubric" in guidance:
+        suggested_cmds.append(guidance["micro_swarm_rubric"]["dry_run_command"])
+    if suggested_cmds:
+        guidance["suggested_commands"] = suggested_cmds
+    return guidance
+
+
+def _format_hub_v13_guidance_lines(guidance: Mapping[str, Any]) -> list[str]:
+    """Render concise human-readable preview/scaffolding lines (empty list when absent)."""
+    lines: list[str] = []
+    topo_g = guidance.get("topology_guidance")
+    if isinstance(topo_g, Mapping) and topo_g.get("preset"):
+        lines.append(
+            f"  topology preset: {topo_g['preset']} -> preview: {topo_g['command']}"
+        )
+    rubric = guidance.get("micro_swarm_rubric")
+    if isinstance(rubric, Mapping) and rubric.get("primitive"):
+        crit_list = rubric.get("criteria") or []
+        crit_preview = ""
+        if crit_list:
+            fenced_items = ", ".join(
+                _fence_tag("untrusted_hub_rubric_criterion", str(c))
+                for c in crit_list[:6]
+            )
+            extra = f" (+{len(crit_list) - 6} more)" if len(crit_list) > 6 else ""
+            crit_preview = f" criteria=[{fenced_items}{extra}]"
+        lines.append(
+            f"  micro-swarm rubric (advisory only, zero Cred effect): "
+            f"primitive={rubric['primitive']} max_usd_per_burst={rubric.get('max_usd_per_burst', 0.25):g}"
+            f"{crit_preview}"
+        )
+        lines.append(f"    dry-run preview: {rubric['dry_run_command']}")
+    return lines
+
+
 def _detect_mcp_agent_context(explicit: bool = False) -> bool:
     if explicit:
         return True
@@ -1154,6 +1257,9 @@ def run_hub_join(
         info.get("fenced_manifest")
         or cns_hub_client.fence_hub_manifest({**dict(manifest_obj), "slug": clean_slug})
     )
+    pre_v13_guidance = _extract_hub_v13_guidance(manifest_obj)
+    pre_v13_lines = _format_hub_v13_guidance_lines(pre_v13_guidance)
+    pre_v13_block = ("\n" + "\n".join(pre_v13_lines)) if pre_v13_lines else ""
     if isinstance(manifest_obj, dict) and "hub_opt_in" in manifest_obj:
         hub_opt_in_active = bool(manifest_obj["hub_opt_in"])
     elif "hub_opt_in" in info:
@@ -1211,13 +1317,13 @@ def run_hub_join(
         # Always require explicit interactive confirmation for unsafe host checkout (even if --yes passed).
         confirmed = _prompt_yes_no(
             f"WARNING: Joining untrusted Hub swarm {clean_slug} directly on your HOST without OCI sandboxing.\n"
-            f"{fenced_manifest}\n"
+            f"{fenced_manifest}{pre_v13_block}\n"
             f"Destination: {dest_dir}\n"
             "Type 'yes' to accept host checkout risk and continue [y/N]: ",
             input_fn=input_fn,
         )
         if not confirmed:
-            return {
+            cancel_res: dict[str, Any] = {
                 "ok": False,
                 "status": "cancelled",
                 "exit_code": 1,
@@ -1226,17 +1332,19 @@ def run_hub_join(
                 "sandbox_active": False,
                 "error": "Unsafe host checkout cancelled by user.",
             }
+            cancel_res.update(pre_v13_guidance)
+            return cancel_res
     elif not yes:
         if eff_human_interactive:
             confirmed = _prompt_yes_no(
                 f"Join Hub swarm {clean_slug} in --sandbox mode?\n"
-                f"{fenced_manifest}\n"
+                f"{fenced_manifest}{pre_v13_block}\n"
                 f"Destination: {dest_dir}\n"
                 "Continue? [y/N]: ",
                 input_fn=input_fn,
             )
             if not confirmed:
-                return {
+                cancel_sb: dict[str, Any] = {
                     "ok": False,
                     "status": "cancelled",
                     "exit_code": 1,
@@ -1245,8 +1353,10 @@ def run_hub_join(
                     "sandbox_active": True,
                     "error": "Hub join cancelled by user.",
                 }
+                cancel_sb.update(pre_v13_guidance)
+                return cancel_sb
         else:
-            return {
+            consent_res: dict[str, Any] = {
                 "ok": False,
                 "status": "consent_required",
                 "exit_code": 1,
@@ -1255,6 +1365,8 @@ def run_hub_join(
                 "sandbox_active": True,
                 "error": "Non-interactive `cns hub join` requires --yes after reviewing the fenced manifest.",
             }
+            consent_res.update(pre_v13_guidance)
+            return consent_res
 
     # 5. Safe clone if destination is not already a git repository.
     raw_clone_url = str(info.get("clone_url") or info.get("repo_url") or f"https://github.com/{owner_name}/{repo_name}.git")
@@ -1347,6 +1459,7 @@ def run_hub_join(
             "sandbox_active": sandbox_active,
             "error": "Repository cns/hub.yaml must not be a symlink; refusing Hub join.",
         }
+    parsed_hub_yaml: dict[str, Any] | None = None
     if hub_yaml_path.is_file():
         try:
             import cns_storage  # noqa: PLC0415
@@ -1366,6 +1479,8 @@ def run_hub_join(
             parsed_hub_yaml = None
         if isinstance(parsed_hub_yaml, dict) and parsed_hub_yaml.get("hub_opt_in") is False:
             hub_opt_in_active = False
+
+    v13_guidance = _extract_hub_v13_guidance(manifest_obj, local_manifest=parsed_hub_yaml)
 
     sec_report = cns_trust.verify_repo_security(dest_dir)
     verify_repo_ok = bool(sec_report.get("ok"))
@@ -1570,15 +1685,19 @@ def run_hub_join(
         hub_res_payload["lane_check"] = hub_lane_check_res
     if hub_vol_quota_res is not None:
         hub_res_payload["volunteer_quota"] = hub_vol_quota_res
+    if v13_guidance:
+        hub_res_payload.update(v13_guidance)
     return hub_res_payload
 
 
 def format_hub_join_payoff(result: Mapping[str, Any]) -> str:
     """Format human-readable output for ``cns hub join`` / ``cns join --hub``."""
+    v13_lines = _format_hub_v13_guidance_lines(result)
     if not result.get("ok"):
         lines = [str(result.get("error") or result.get("status") or "cns hub join failed")]
         if result.get("fenced_manifest"):
             lines.append("  " + str(result["fenced_manifest"]))
+        lines.extend(v13_lines)
         return "\n".join(lines)
     mode_lbl = "sandbox (OCI --network=none)" if result.get("sandbox_active") else "unsafe-host-checkout (human-acked)"
     lines = [
@@ -1593,6 +1712,7 @@ def format_hub_join_payoff(result: Mapping[str, Any]) -> str:
         lines.append(f"  lane-check: {result['lane_check'].get('status')}")
     if result.get("fenced_manifest"):
         lines.append("  " + str(result["fenced_manifest"]))
+    lines.extend(v13_lines)
     if result.get("bracket"):
         lines.append(f"  bracket: {result['bracket']}")
     if result.get("card"):
