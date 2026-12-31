@@ -468,6 +468,7 @@ def _collect_direct_mentions(
     root: Path,
     local_acks: set[str],
     *,
+    viewer: Any = None,
     exclude_private: bool = False,
     terminal_epic_ids: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
@@ -477,14 +478,18 @@ def _collect_direct_mentions(
     except Exception:  # noqa: BLE001
         return out
     human_items = list(snap.get("human_attention_items") or [])
-    if exclude_private and human_items:
+    if (exclude_private or viewer is not None) and human_items:
         try:
             import streams as _streams  # type: ignore[import-not-found]
-            human_items = list(_streams.filter_board_records_for_private(root, human_items))
+            human_items = list(_streams.filter_board_records_for_private(root, human_items, viewer=viewer))
         except Exception:  # noqa: BLE001
             human_items = [
                 r for r in human_items
-                if str(r.get("scope_id") or "public").strip().lower() == "public"
+                if (
+                    viewer.can_see(str(r.get("scope_id") or "public").strip().lower())
+                    if viewer is not None
+                    else str(r.get("scope_id") or "public").strip().lower() == "public"
+                )
             ]
     seen: set[str] = set()
     for row in human_items:
@@ -510,6 +515,11 @@ def _collect_direct_mentions(
         if epic_ref and epic_ref in terminal_epic_ids:
             continue
         row_scope = str(row.get("scope_id") or "").strip().lower() or ("local_private" if row.get("private") else None)
+        eff_scope = row_scope or "public"
+        if exclude_private and eff_scope != "public":
+            continue
+        if viewer is not None and not viewer.can_see(eff_scope):
+            continue
         seen.add(mid)
         out.append(
             {
@@ -859,6 +869,7 @@ def collect_owner_attention(
         "direct_mentions": _collect_direct_mentions(
             root,
             local_acks,
+            viewer=viewer,
             exclude_private=eff_excl,
             terminal_epic_ids=terminal_epic_ids,
         ),

@@ -281,6 +281,48 @@ def test_attention_inline_reply_posts_to_board_for_direct_mentions_and_decisions
     assert len(priv_posts) == 1
     assert priv_posts[0].get("scope_id") == "local_private"
 
+    # Explicit scope_id="local_private" board records are stripped for public_only/exclude_private
+    # even when the repo has ZERO private epic directories on disk!
+    import cns_storage
+    import streams
+
+    pub_viewer = cns_storage.ViewerContext.public_only()
+    filtered_pub = streams.filter_board_records_for_private(repo, cns_board.read_messages(repo), viewer=pub_viewer)
+    assert all("[Owner Decision D-20261231-99]" not in str(r.get("message") or "") for r in filtered_pub)
+    filtered_excl = streams.filter_board_records_for_private(repo, cns_board.read_messages(repo))
+    assert all("[Owner Decision D-20261231-99]" not in str(r.get("message") or "") for r in filtered_excl)
+
+    # Private direct_mention is hidden from exclude_private/public_only attention & cannot be answered
+    pm = cns_board.post_message(
+        repo,
+        from_agent="worker-1",
+        to="@owner",
+        kind="question",
+        needs_human=True,
+        scope_id="local_private",
+        message="Private confidential question",
+    )
+    att_pub_dm = cns_attention.collect_owner_attention(repo, exclude_private=True)
+    assert all(i["id"] != pm["id"] for i in att_pub_dm["categories"]["direct_mentions"])
+    att_pub_v = cns_attention.collect_owner_attention(repo, viewer=pub_viewer)
+    assert all(i["id"] != pm["id"] for i in att_pub_v["categories"]["direct_mentions"])
+    res_pm_denied = cns_attention.resolve_owner_attention_item(
+        repo,
+        pm["id"],
+        category="direct_mentions",
+        action="answer",
+        note="Should never post",
+        actor="owner",
+        exclude_private=True,
+    )
+    assert res_pm_denied["ok"] is False
+    assert res_pm_denied["error"] == "item_not_found"
+    redacted_snap = streams.redact_board_snapshot_for_private(
+        repo, cns_board.collect_board_snapshot(repo), viewer=pub_viewer
+    )
+    assert all(r.get("id") != pm["id"] for r in redacted_snap.get("messages") or [])
+    assert all(r.get("id") != pm["id"] for r in redacted_snap.get("human_attention_items") or [])
+
     # 2. Create a non-FO-* open decision in DECISIONS.md
     ep_dir = repo / "specs" / "EPIC_001_TST" / "_cns"
     ep_dir.mkdir(parents=True)
