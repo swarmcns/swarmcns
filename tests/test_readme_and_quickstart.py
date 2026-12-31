@@ -374,8 +374,8 @@ def test_quickstart_modernized_and_synchronized_with_readme() -> None:
 
     assert f"v{CNS_VERSION}" in quickstart
     assert f"v{CNS_VERSION}" in readme
-    assert "58" in readme and "Handbooks" in readme
-    assert "58 Operational Handbooks" in quickstart
+    assert "59" in readme and "Handbooks" in readme
+    assert "59 Operational Handbooks" in quickstart
     assert "SWARMCNS_HUB_AND_DUELS_HANDBOOK.md" in handbooks_idx
     assert "WORKTREE_RACE_AND_HERDR_HANDBOOK.md" in handbooks_idx
     assert "docs/CLI_REFERENCE.md" in readme
@@ -602,7 +602,7 @@ def test_runbook_cli_commands_and_blueprint_vars_parse_cleanly(tmp_path: Path) -
     )
     assert readonly_row, "docs/CLI_REFERENCE.md missing **`readonly`** MCP profile row"
     read_tools = sorted(k for k, spec in cns_mcp._build_tool_registry().items() if spec.tier == "read")
-    assert len(read_tools) == 50
+    assert len(read_tools) == 51
     for tool_name in read_tools:
         assert f"`{tool_name}`" in readonly_row, f"docs/CLI_REFERENCE.md readonly table missing MCP tool {tool_name!r}"
 

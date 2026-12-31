@@ -26,10 +26,10 @@ def _git(repo: Path, *args: str) -> None:
 
 def test_assistant_knowledge_contains_v130_surfaces() -> None:
     """CNS_ASSISTANT_KNOWLEDGE.md stays synchronized with CNS_VERSION and v2.3.3 capabilities."""
-    assert CNS_VERSION == "2.18.0"
+    assert CNS_VERSION == "2.19.0"
     knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     for needle in (
-        "**SwarmCNS Version:** `2.18.0`",
+        "**SwarmCNS Version:** `2.19.0`",
         "Fair Source (`FSL-1.1-Apache-2.0`)",
         "AGPL-3.0-only",
         "check_receipt_integrity()",
@@ -46,18 +46,18 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "epic.py intake",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "123 Lean 4 modules with `1,058` public theorems",
-        "1,262` total theorems",
-        "26 TLA+ / TLC concurrency models",
-        "57/57 verified configs",
-        "124` Q&A",
-        "58` step-by-step operational handbooks",
-        "3,771` keys",
+        "127 Lean 4 modules with `1,091` public theorems",
+        "1,295` total theorems",
+        "28 TLA+ / TLC concurrency models",
+        "61/61 verified configs",
+        "128` Q&A",
+        "59` step-by-step operational handbooks",
+        "3,820` keys",
         "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md",
         "framework/cns_adaptive.py",
         "framework/cns_epic_split.py",
         "framework/cns_replica.py",
-        "50/50/2/7/14/20/92/95",
+        "51/51/2/7/14/20/93/96",
         "cns mcp setup",
         "cns epic split",
         "cns pod recover",
@@ -90,7 +90,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md",
         "LensPluginGateMatrix.lean",
         "cns_frontier_status",
-        "50/50/2/7/14/20/92/95",
+        "51/51/2/7/14/20/93/96",
         "RefSyncPrivacyGateMatrix.lean",
         "JoinConsentGateMatrix.lean",
         "framework/cns_join.py",
@@ -196,7 +196,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "repo_scan_scope",
         "fast_filed",
         "unclaimed_watchdog_anchor",
-        "124` Q&A",
+        "128` Q&A",
         "MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md",
         "BREAKTHROUGH_DISCOVERY_HANDBOOK.md",
         "WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md",
@@ -394,14 +394,14 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "sentry",
         "epic.py promote",
         "DOC-01`..`DOC-25",
-        "`50` readonly / `50` owner_readonly / `2` inbox_only / `7` primitives / `14` cloud_worker / `20` core / `92` cos / `95` full",
-        "123 Lean 4",
-        "1,058",
-        "1,262",
-        "26 TLA+",
-        "57/57",
-        "58 operational handbooks",
-        "3,771",
+        "`51` readonly / `51` owner_readonly / `2` inbox_only / `7` primitives / `14` cloud_worker / `20` core / `93` cos / `96` full",
+        "127 Lean 4",
+        "1,091",
+        "1,295",
+        "28 TLA+",
+        "61/61",
+        "59 operational handbooks",
+        "3,820",
         "cns sim-scale",
         "Multi-Pod Fleet Heatmap",
         "Live Progress Map",
@@ -441,7 +441,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "epic.py sync",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "58 operational handbooks",
+        "59 operational handbooks",
         "eos guard",
         "DestructiveGuardGateMatrix.lean",
         "BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md",
@@ -480,7 +480,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "record_usage_events_batch",
         "v1.10.1",
         "epic.py find",
-        "124 FAQs",
+        "128 FAQs",
         "24` blueprints",
         "28` card templates",
         "13` optional specialist personas",
@@ -691,7 +691,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "How do the core MCP profile, cns-mcp, and cns_extensions SPI work?",
         writable=False,
     )
-    for tok in ("CORE_PROFILE_TOOLS", "PRIMITIVES_PROFILE_TOOLS", "20", "7", "50/50/2/7/14/20/92/95", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
+    for tok in ("CORE_PROFILE_TOOLS", "PRIMITIVES_PROFILE_TOOLS", "20", "7", "51/51/2/7/14/20/93/96", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
         assert tok.lower() in res_core_ext["reply"].lower(), f"Missing {tok!r}: {res_core_ext['reply']}"
 
     res_housekeep = cns_control.handle_chat_message(
@@ -706,7 +706,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "576",
         "cns_housekeep_plan",
         "cns_housekeep_run",
-        "50/50/2/7/14/20/92/95",
+        "51/51/2/7/14/20/93/96",
     ):
         assert tok.lower() in res_housekeep["reply"].lower(), f"Missing {tok!r}: {res_housekeep['reply']}"
 
@@ -779,10 +779,10 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "validate_owned_adapters()",
         "UpstreamDriftGateMatrix.lean",
         "cns_upstream_status",
-        "58 operational handbooks",
-        "`123` Lean 4",
-        "`3,771`",
-        "50/50/2/7/14/20/92/95",
+        "59 operational handbooks",
+        "`127` Lean 4",
+        "`3,820`",
+        "51/51/2/7/14/20/93/96",
     ):
         assert tok.lower() in res_upstream["reply"].lower(), f"Missing {tok!r}: {res_upstream['reply']}"
 
@@ -801,14 +801,14 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "ViewerContext",
         "RecallShardProvider",
         "cns_resolve_source_id",
-        "50/50/2/7/14/20/92/95",
+        "51/51/2/7/14/20/93/96",
         "0=PASS | 1=FAIL | 2=ERROR | 3=INCOMPLETE",
         "blocked_no_cleared_verifier",
         "RedactedEscalation",
-        "123",
-        "1,058",
-        "1,262",
-        "58 operational handbooks",
+        "127",
+        "1,091",
+        "1,295",
+        "59 operational handbooks",
         "CnsMultiMountLeaseFencing.tla",
         "STORAGE_SUBSTRATE_SPI_HANDBOOK.md",
         "non_git_mount",
@@ -829,7 +829,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "cloud_setup.sh",
         "cloud_worker",
         "cns_cloud_brief",
-        "50/50/2/7/14/20/92/95",
+        "51/51/2/7/14/20/93/96",
         "DOC-24",
         "CloudWorkerTokenGateMatrix.lean",
         "CloudDispatchGateMatrix.lean",
@@ -924,7 +924,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
         "18` TLA+ models",
         "38/38",
         "3,168` UI keys",
-        "124` Q&A",
+        "128` Q&A",
         "cns_multipod",
         "cns_remote_lease_provider",
         "cns_board_relay",
@@ -979,14 +979,14 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
     res_pm = cns_control.handle_chat_message(
         repo, snap, "What changed in the Live Progress Map?", writable=False
     )
-    for tok in ("Subway Map", "Completion Grid", "Gantt Timeline", "live pulsing", "Open Epics", "click-to-focus zoom", "3,771"):
+    for tok in ("Subway Map", "Completion Grid", "Gantt Timeline", "live pulsing", "Open Epics", "click-to-focus zoom", "3,820"):
         assert tok in res_pm["reply"], f"Progress Map reply missing {tok!r}: {res_pm['reply']}"
 
     # Formal proof counts query
     res_formal = cns_control.handle_chat_message(
         repo, snap, "How many Lean 4 modules and TLA+ models does SwarmCNS have?", writable=False
     )
-    for tok in ("123", "1,058", "1,262", "ScaleAdvisorGateMatrix", "AutopilotMicroSwarmGateMatrix", "ShipCheckUnreadHoldGateMatrix", "PortfolioExtensionRouteGateMatrix", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "CrossCnsFederatedLinkMatrix", "TransferPostureDowngradeMatrix", "0 sorry", "26", "57/57", "CnsAutopilotMicroSwarmDispatch.tla", "CnsCrossRepoTransfer.tla", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "95", "50/50/2/7/14/20/92/95", "58", "124", "3,771"):
+    for tok in ("127", "1,091", "1,295", "SelfOrgCoordinatorGateMatrix", "PreActionRouteVerdictMatrix", "DeclarativeHookGateMatrix", "ChatNavActionGateMatrix", "ScaleAdvisorGateMatrix", "AutopilotMicroSwarmGateMatrix", "ShipCheckUnreadHoldGateMatrix", "PortfolioExtensionRouteGateMatrix", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "CrossCnsFederatedLinkMatrix", "TransferPostureDowngradeMatrix", "0 sorry", "28", "61/61", "CnsSharedRuntimeLock.tla", "CnsDeclarativeHookGate.tla", "CnsAutopilotMicroSwarmDispatch.tla", "CnsCrossRepoTransfer.tla", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "96", "51/51/2/7/14/20/93/96", "59", "128", "3,820"):
         assert tok in res_formal["reply"], f"Formal counts reply missing {tok!r}: {res_formal['reply']}"
 
     # Mission Lenses, Solution Frontier, View Plugins & Handbook #53
@@ -1010,8 +1010,8 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
             "sandboxed_iframe",
             "allow_view_plugins",
             "LensPluginGateMatrix.lean",
-            "50/50/2/7/14/20/92/95",
-            "3,771",
+            "51/51/2/7/14/20/93/96",
+            "3,820",
             "MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md",
         ):
             assert tok in res_ml["reply"], f"Mission Lens reply for {prompt!r} missing {tok!r}: {res_ml['reply']}"
@@ -1042,13 +1042,13 @@ def test_assistant_v214_adaptive_and_handbook_56(tmp_path: Path) -> None:
 
     for prompt, expected_tokens in (
         ("How does cns replica sync with stdlib-aead work?", ("cns replica", "stdlib-aead", "PRIV-06")),
-        ("How do I run cns mcp setup with the primitives profile?", ("cns mcp setup", "primitives", "50/50/2/7/14/20/92/95")),
+        ("How do I run cns mcp setup with the primitives profile?", ("cns mcp setup", "primitives", "51/51/2/7/14/20/93/96")),
         ("How does cns epic split work across mounts?", ("cns epic split", "EpicSplitGateMatrix", "CnsEpicSplitAndSurge.tla")),
         ("How do cns pod checkpoint and cns pod recover fence pod_epoch?", ("cns pod checkpoint", "cns pod recover", "pod_epoch", "PodCheckpointFailoverGateMatrix")),
         ("How do cns cortex query, cns cortex invalidate, and STALE_CONTRACT work?", ("cns cortex query", "cns cortex invalidate", "STALE_CONTRACT", "SUSPECT_HOLD")),
         ("How do RL-12 bloat checks and cns ship-check work?", ("RL-12", "cns ship-check", "audit-bloat")),
         ("How do declarative effort, headroom floor, ceremony_level, and the Impossibility Dossier work?", ("65536", "ceremony_level", "Impossibility & Goal-Reframing Dossier", "Thompson")),
-        ("How do I run cns sim-lab --suite adaptive and where is Handbook #56?", ("sim-lab --suite adaptive", "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md", "123", "26")),
+        ("How do I run cns sim-lab --suite adaptive and where is Handbook #56?", ("sim-lab --suite adaptive", "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md", "127", "28")),
     ):
         res = cns_control.handle_chat_message(repo, snap, prompt, writable=False)
         assert res["provider"] == "local"

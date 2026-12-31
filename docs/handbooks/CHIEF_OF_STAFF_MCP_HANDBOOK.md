@@ -484,7 +484,7 @@ Remote bot fleets often fan out concurrent polling and triage calls against one 
 
 ### 6. Choosing a Profile: readonly vs. owner_readonly vs. inbox_only vs. cos vs. full
 
-SwarmCNS splits MCP access into eight least-privilege profiles (`50/50/2/7/14/20/92/95`, with the compact 20-tool **`core`** profile as the default when `--profile` is omitted, plus an ultra-lean 7-tool **`primitives`** profile) so monitoring agents cannot mutate state, external drop bots remain strictly scoped to blind intake drops and closing their own replied items, everyday coding agents load minimal schema tokens (`core`), and orchestration agents (`cos`) cannot steal work cards from coding swarms. Every `tools/call` invokes `evaluate_mcp_tool_gate(profile, tool_tier)` — machine-checked in Lean 4 (`formal/lean/CnsFormal/McpProfileMatrix.lean`, `0 sorry`, `0 axiom`):
+SwarmCNS splits MCP access into eight least-privilege profiles (`51/51/2/7/14/20/93/96`, with the compact 20-tool **`core`** profile as the default when `--profile` is omitted, plus an ultra-lean 7-tool **`primitives`** profile) so monitoring agents cannot mutate state, external drop bots remain strictly scoped to blind intake drops and closing their own replied items, everyday coding agents load minimal schema tokens (`core`), and orchestration agents (`cos`) cannot steal work cards from coding swarms. Every `tools/call` invokes `evaluate_mcp_tool_gate(profile, tool_tier)` — machine-checked in Lean 4 (`formal/lean/CnsFormal/McpProfileMatrix.lean`, `0 sorry`, `0 axiom`):
 
 | Profile | Permitted Tiers | Tool Count | Intended Use |
 | :--- | :--- | :---: | :--- |

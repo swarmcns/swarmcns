@@ -699,11 +699,11 @@ def test_marketplace_manifests_across_ecosystems():
     assert pkg["metadata"]["profiles"]["core"]["tools"] == 20
     assert pkg["metadata"]["profiles"]["primitives"]["tools"] == 7
     assert pkg["metadata"]["profiles"]["cloud_worker"]["tools"] == 14
-    assert pkg["metadata"]["profiles"]["readonly"]["tools"] == 50
-    assert pkg["metadata"]["profiles"]["owner_readonly"]["tools"] == 50
+    assert pkg["metadata"]["profiles"]["readonly"]["tools"] == 51
+    assert pkg["metadata"]["profiles"]["owner_readonly"]["tools"] == 51
     assert pkg["metadata"]["profiles"]["inbox_only"]["tools"] == 2
-    assert pkg["metadata"]["profiles"]["cos"]["tools"] == 92
-    assert pkg["metadata"]["profiles"]["full"]["tools"] == 95
+    assert pkg["metadata"]["profiles"]["cos"]["tools"] == 93
+    assert pkg["metadata"]["profiles"]["full"]["tools"] == 96
 
     readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
     assert (

@@ -558,11 +558,11 @@ def test_repository_wide_mcp_profile_tool_count_synchronization(tmp_path: Path) 
         "core 20",
         "primitives 7",
         "cloud_worker 14",
-        "readonly 50",
-        "owner_readonly 50",
+        "readonly 51",
+        "owner_readonly 51",
         "inbox_only 2",
-        "cos 92",
-        "full 95",
+        "cos 93",
+        "full 96",
     ):
         assert frag in ap_json["description"], f"plugins/agent-plugin/plugin.json missing {frag!r}"
 
@@ -592,7 +592,7 @@ def test_repository_wide_mcp_profile_tool_count_synchronization(tmp_path: Path) 
 
     # 4. docs/AGENT_PERMISSIONS.md
     perms_doc = (ROOT / "docs" / "AGENT_PERMISSIONS.md").read_text(encoding="utf-8")
-    for required in ("`50` read-only tools", "`primitives` (`7`", "`cos` (`92`)", "`full` (`95`)", "`cns_frontier_status`"):
+    for required in ("`51` read-only tools", "`primitives` (`7`", "`cos` (`93`)", "`full` (`96`)", "`cns_frontier_status`"):
         assert required in perms_doc, f"docs/AGENT_PERMISSIONS.md missing {required!r}"
     for stale in ("`47` read-only", "`47` Total", "`cos` (`88`)", "`cos` (`89`)", "`full` (`90`)", "`full` (`91`)"):
         assert stale not in perms_doc, f"docs/AGENT_PERMISSIONS.md still contains stale {stale!r}"
@@ -613,5 +613,5 @@ def test_repository_wide_mcp_profile_tool_count_synchronization(tmp_path: Path) 
         writable=False,
     )
     assert res["provider"] == "local"
-    for tok in ("PRIMITIVES_PROFILE_TOOLS", "50/50/2/7/14/20/92/95", "cns_frontier_status", "cns_check_pr_proof"):
+    for tok in ("PRIMITIVES_PROFILE_TOOLS", "51/51/2/7/14/20/93/96", "cns_frontier_status", "cns_check_pr_proof"):
         assert tok in res["reply"], f"Chat Assistant reply missing {tok!r}: {res['reply']}"
