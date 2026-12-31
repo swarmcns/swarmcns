@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -377,32 +378,47 @@ class TestDockerfileAndEntrypoint:
         assert "trap on_signal TERM INT" in text
 
         # Extract the exact cleanup/on_signal/trap section and execute it under sh.
+        # Each background child prints CHILD after execve() and restoring SIG_DFL
+        # so Linux dash (sched_child_runs_first=0) cannot deliver SIGTERM to a child
+        # still inheriting the parent's trap handler before execve().
         m = re.search(r"(cleanup\(\)\s*\{.*?trap on_signal TERM INT)", text, re.DOTALL)
         assert m is not None, "Could not locate cleanup/on_signal/trap block in entrypoint.sh"
+        py_bin = shlex.quote(sys.executable)
+        child_cmd = (
+            f'{py_bin} -c "'
+            "import signal, sys, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_DFL); "
+            "sys.stdout.write('CHILD\\n'); sys.stdout.flush(); "
+            'time.sleep(30)"'
+        )
         harness = (
             "set -eu\n"
             'MCP_PID=""\n'
             'PROXY_PID=""\n'
             + m.group(1)
-            + "\nsleep 30 &\nMCP_PID=$!\nsleep 30 &\nPROXY_PID=$!\necho READY\nwait\n"
+            + f"\n{child_cmd} &\nMCP_PID=$!\n{child_cmd} &\nPROXY_PID=$!\necho READY\nwait\n"
         )
-        proc = subprocess.Popen(
-            ["sh", "-c", harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            assert proc.stdout is not None
-            ready = proc.stdout.readline().strip()
-            assert ready == "READY"
-            proc.terminate()
-            rc = proc.wait(timeout=5)
-            assert rc == 0, f"Expected exit 0 on SIGTERM, got {rc}"
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
+        shells = ["sh"]
+        if shutil.which("dash"):
+            shells.append("dash")
+        for shell_bin in shells:
+            proc = subprocess.Popen(
+                [shell_bin, "-c", harness],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None
+                seen = [proc.stdout.readline().strip() for _ in range(3)]
+                assert sorted(seen) == ["CHILD", "CHILD", "READY"], f"{shell_bin} readiness mismatch: {seen!r}"
+                proc.terminate()
+                rc = proc.wait(timeout=10)
+                assert rc == 0, f"{shell_bin}: expected exit 0 on SIGTERM, got {rc}"
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
 
 
 class TestK8sPodProxy:
