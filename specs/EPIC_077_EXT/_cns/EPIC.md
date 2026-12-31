@@ -1,7 +1,7 @@
 ---
 id: EPIC_077_EXT
 title: "v2.19.0 Neutral Multi-Repo Self-Org, Session Title, Local Rules/Hooks & Dashboard UX"
-status: active
+status: complete
 scope: "Neutral 4-mode multi-repo self-organization and pre-action routing, universal cns session title IDE adapter, upgrade-safe .cns/rules/*.md and declarative cns_hooks.yaml, unified Owner Attention Hub + chat parity + instant searchable Settings + Live Progress Map/Board/Orchestration UX overhaul + user-facing EOS brand sweep, Lean 4/TLA+/Sim-Lab proofs, and 14-locale docs/UI sync."
 supersedes: []
 superseded_by: []
