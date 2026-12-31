@@ -25301,6 +25301,8 @@ def build_parser(
         bd_watch.add_argument("--epic", default=None, help="optional epic ID or path to also wake on epic-targeted directives or release events")
         bd_watch.add_argument("--worktree", type=Path, default=None, help="worktree path to guard against mid-rebase/merge wakeups")
         bd_watch.add_argument("--ignore-git-op", dest="ignore_git_op", action="store_true", help="do not hold wake-on-release during active rebase/merge/cherry-pick")
+        bd_watch.add_argument("--on-message", dest="on_message_cmd", default=None, help="opt-in local hook command executed with shell=False on trusted board wakeups (receives sanitized JSON on stdin)")
+        bd_watch.add_argument("--allow-untrusted-hook", dest="allow_untrusted_hook", action="store_true", help="opt-in: allow --on-message hook to execute on untrusted/quarantined external intake events (default: false)")
         bd_watch.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
         bd_watch.add_argument("--repo", type=Path, default=None, help="repository root")
         bd_pause = bd_sub.add_parser("pause", help="activate emergency Metaswarm pause (blocks new claims/reservations and warns active swarms)")
@@ -25898,6 +25900,7 @@ def build_parser(
     sc_p.add_argument("--head", default=None, help="optional git head ref forwarded to check-pr")
     sc_p.add_argument("--cards", default=None, help="optional comma-separated card IDs forwarded to check-pr")
     sc_p.add_argument("--agent", default="coordinator", help="agent handle for unread board directive check (default: coordinator)")
+    sc_p.add_argument("--allow-unread-directives", dest="allow_unread_directives", action="store_true", help="interactive CLI human override for unread non-paused directives (never overrides board pause)")
     sc_p.add_argument("--strict", action="store_true", help="fail on warnings, stale/backlog issues, shipped drift, or unread directives")
     sc_p.add_argument("--audit-bloat", dest="audit_bloat", action="store_true", help="forward --audit-bloat to check-rules gate")
     sc_p.add_argument("--include-shipped", dest="include_shipped", action="store_true", help="forward --include-shipped to check-rules gate")
@@ -28841,12 +28844,37 @@ def _main_bound(
                         "dismissed": bool(entry.get("dismissed", False)),
                         "shown_count": int(entry.get("shown_count") or 0),
                     })
+                scale_advisories: list[dict[str, Any]] = []
+                scale_metrics: dict[str, Any] = {}
+                try:
+                    import cns_scale_advisor as _cns_scale_adv  # noqa: PLC0415
+
+                    adv_rep = _cns_scale_adv.evaluate_scale_advisories(hn_repo, read_only_mode=True)
+                    scale_advisories = list(adv_rep.get("advisories") or [])
+                    scale_metrics = dict(adv_rep.get("metrics") or {})
+                except Exception:  # noqa: BLE001
+                    scale_advisories = []
+                    scale_metrics = {}
                 if args.as_json:
-                    print(json.dumps({"ok": True, "hints": rows, "state": st}, indent=2))
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "hints": rows,
+                                "scale_advisories": scale_advisories,
+                                "scale_metrics": scale_metrics,
+                                "state": st,
+                            },
+                            indent=2,
+                        )
+                    )
                 else:
                     for r in rows:
                         flag = "dismissed" if r["dismissed"] else f"active (shown={r['shown_count']})"
                         print(f"  {r['id']:22s} [{flag}] — {r['title']}")
+                    if scale_advisories:
+                        print("")
+                        print(_cns_scale_adv.format_scale_advisories_text(scale_advisories))
                 return 0
             if args.hints_cmd == "dismiss":
                 d_res = _cns_init_hn.dismiss_hint(hn_repo, args.hint_id)
@@ -29643,8 +29671,21 @@ def _main_bound(
             except Exception as exc:  # noqa: BLE001
                 _record_gate("check-rules", False, f"error: {exc}", error_count=1)
 
-            # Gate 7: unread board directives
+            # Gate 7: unread board directives & deterministic Unread-HOLD Barrier (exit 12)
+            board_hold_exit_12 = False
+            board_barrier_text = ""
             try:
+                allow_unread_flag = bool(getattr(args, "allow_unread_directives", False))
+                barrier_res = _sc_board.check_unread_hold_barrier(
+                    repo_root,
+                    agent=sc_agent,
+                    epic=str(sc_epic_arg) if sc_epic_arg is not None else None,
+                    allow_unread_directives=allow_unread_flag,
+                    interactive_cli=True,
+                )
+                barrier_blocked = not bool(barrier_res.get("ok", True))
+                barrier_decision = str(barrier_res.get("decision") or "allow")
+                blocking_msgs = list(barrier_res.get("blocking_messages") or [])
                 brd_res = _sc_board.read_messages_with_meta(
                     repo_root,
                     for_agent=sc_agent,
@@ -29657,18 +29698,29 @@ def _main_bound(
                     if str(m.get("kind") or "").lower() == "directive"
                     or str(m.get("priority") or "").lower() in ("high", "critical")
                 ]
-                brd_ok = (len(unread_directives) == 0) if sc_strict else True
+                # Unread-HOLD Barrier fails closed with exit 12 even without --strict when
+                # an unread high/critical directive, HOLD signal, or active board pause exists.
+                if barrier_blocked:
+                    brd_ok = False
+                    if int(barrier_res.get("exit_code") or 0) == 12:
+                        board_hold_exit_12 = True
+                        board_barrier_text = _sc_board.format_unread_hold_barrier(barrier_res)
+                else:
+                    brd_ok = (len(unread_directives) == 0 or allow_unread_flag) if sc_strict else True
                 _record_gate(
                     "board",
                     brd_ok,
-                    f"unread_total={len(unread_msgs)} unread_directives={len(unread_directives)}",
-                    error_count=(len(unread_directives) if sc_strict else 0),
-                    warning_count=(0 if sc_strict else len(unread_directives)),
+                    f"unread_total={len(unread_msgs)} unread_directives={len(unread_directives)} barrier={barrier_decision}",
+                    error_count=(len(blocking_msgs) if barrier_blocked else (len(unread_directives) if (sc_strict and not allow_unread_flag) else 0)),
+                    warning_count=(0 if (barrier_blocked or sc_strict) else len(unread_directives)),
                     details={
                         "agent": sc_agent,
                         "unread_total": len(unread_msgs),
                         "unread_directives": len(unread_directives),
                         "directive_ids": [str(m.get("id") or "") for m in unread_directives[:20]],
+                        "barrier_decision": barrier_decision,
+                        "barrier_exit_code": int(barrier_res.get("exit_code") or 0),
+                        "blocking_messages": blocking_msgs[:20],
                     },
                 )
             except Exception as exc:  # noqa: BLE001
@@ -29676,8 +29728,10 @@ def _main_bound(
 
             passed_cnt = sum(1 for g in sc_gates if g["ok"])
             failed_cnt = len(sc_gates) - passed_cnt
+            eff_exit_code = 0 if failed_cnt == 0 else (12 if board_hold_exit_12 else 1)
             sc_payload = {
                 "ok": failed_cnt == 0,
+                "exit_code": eff_exit_code,
                 "strict": sc_strict,
                 "repo_root": str(repo_root),
                 "agent": sc_agent,
@@ -29698,7 +29752,10 @@ def _main_bound(
                 for g in sc_gates:
                     tag = "PASS" if g["ok"] else "FAIL"
                     print(f"  [{tag}] {g['name']:14s} {g['summary']}")
-            return 0 if sc_payload["ok"] else 1
+                if board_barrier_text:
+                    print("")
+                    print(board_barrier_text)
+            return eff_exit_code
         if args.cmd == "doctor":
             import cns_doctor as _eos_doctor
 
@@ -31108,6 +31165,8 @@ def _main_bound(
                         since_event_seq=getattr(args, "since_event_seq", None),
                         worktree_path=getattr(args, "worktree", None),
                         ignore_git_op=bool(getattr(args, "ignore_git_op", False)),
+                        on_message_cmd=getattr(args, "on_message_cmd", None),
+                        allow_untrusted_hook=bool(getattr(args, "allow_untrusted_hook", False)),
                     )
                     if args.as_json:
                         print(json.dumps(watch_payload, indent=2))
@@ -34172,10 +34231,27 @@ def _main_bound(
                 autopilot_tier2_allowed=bool(getattr(args, "tier2_allowed", False)),
                 epic_mod=sys.modules[__name__],
             )
+            scale_advisories: list[dict[str, Any]] = []
+            try:
+                import cns_scale_advisor as _cns_scale_adv  # noqa: PLC0415
+
+                adv_rep = _cns_scale_adv.evaluate_scale_advisories(
+                    repo_root,
+                    exclude_private=bool(getattr(args, "exclude_private", False)),
+                    read_only_mode=True,
+                )
+                scale_advisories = list(adv_rep.get("advisories") or [])
+            except Exception:  # noqa: BLE001
+                scale_advisories = []
+            if scale_advisories:
+                rep["advisories"] = scale_advisories
             if args.as_json:
                 print(json.dumps(rep, indent=2))
             else:
                 print(_cns_backlog.format_next_batch_audit(rep))
+                if scale_advisories:
+                    print("")
+                    print(_cns_scale_adv.format_scale_advisories_text(scale_advisories))
             return 0
         if args.cmd == "review":
             import cns_review as _cns_review  # noqa: PLC0415

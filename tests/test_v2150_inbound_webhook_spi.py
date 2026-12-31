@@ -149,9 +149,9 @@ class _DummyExt:
 
 
 def test_extension_api_v13_constants_and_zero_overhead(tmp_path: Path) -> None:
-    assert cns_extensions.EXTENSION_API_VERSION == "1.3"
+    assert cns_extensions.EXTENSION_API_VERSION == "1.4"
     assert cns_extensions.EXTENSION_API_MAJOR == 1
-    assert cns_extensions.SUPPORTED_EXTENSION_API_VERSIONS == ("1.0", "1.1", "1.2", "1.3")
+    assert cns_extensions.SUPPORTED_EXTENSION_API_VERSIONS == ("1.0", "1.1", "1.2", "1.3", "1.4")
     assert "register_inbound_webhook_handlers" in cns_extensions.VALID_EXTENSION_HOOKS
 
     # Importing cns_inbound_hooks alone must not import metadata or network client modules

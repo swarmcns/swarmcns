@@ -6945,9 +6945,84 @@ def run_doctor(
             details=cc24.get("details") if isinstance(cc24.get("details"), dict) else None,
         )
 
+    # 24. Zero-cost scale & workload advisor (DOC-25, info-only — never fails --strict)
+    scale_advisor_summary: dict[str, Any] = {
+        "advisory_count": 0,
+        "advisories": [],
+        "active_agent_count": 0,
+        "backlog_queue_count": 0,
+        "unpooled_local_endpoint_count": 0,
+    }
+    try:
+        import cns_scale_advisor as _cns_scale_adv  # noqa: PLC0415
+
+        adv_rep = _cns_scale_adv.evaluate_scale_advisories(root, read_only_mode=True)
+        adv_items = list(adv_rep.get("advisories") or [])
+        adv_metrics = adv_rep.get("metrics") if isinstance(adv_rep.get("metrics"), dict) else {}
+        scale_advisor_summary = {
+            "advisory_count": len(adv_items),
+            "advisories": adv_items,
+            "active_agent_count": int(adv_metrics.get("active_agent_count") or 0),
+            "backlog_queue_count": int(adv_metrics.get("backlog_queue_count") or 0),
+            "unpooled_local_endpoint_count": int(adv_metrics.get("unpooled_local_endpoint_count") or 0),
+        }
+        for adv in adv_items:
+            _add(
+                code="DOC-25",
+                category="scale_advisor",
+                severity="info",
+                path=str(root),
+                summary=str(adv.get("summary") or adv.get("title") or "Scale advisory available"),
+                recommendation=str(adv.get("command") or adv.get("recommendation") or ""),
+                auto_fixable=False,
+                details={
+                    "hint_id": str(adv.get("hint_id") or ""),
+                    "preset": str(adv.get("preset") or ""),
+                    "primitive": str(adv.get("primitive") or ""),
+                    "observed": adv.get("observed"),
+                    "threshold": adv.get("threshold"),
+                },
+            )
+    except Exception:  # noqa: BLE001 — optional advisory never breaks doctor diagnostics
+        pass
+
+    # Runtime Python pin + sanitized SPI extension diagnostics (SPI v1.4)
+    runtime_python_info: dict[str, Any] = {
+        "runtime_python": sys.executable,
+        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "source": "sys.executable",
+    }
+    try:
+        import cns_service as _cns_svc  # noqa: PLC0415
+
+        pinned_py = _cns_svc.read_pinned_runtime_python()
+        if pinned_py:
+            runtime_python_info["runtime_python"] = pinned_py
+            runtime_python_info["source"] = "runtime.json" if pinned_py != sys.executable else "sys.executable"
+    except Exception:  # noqa: BLE001
+        pass
+
+    extension_diagnostics: dict[str, Any] = {
+        "api_version": "",
+        "runtime_python": runtime_python_info["runtime_python"],
+        "python_version": runtime_python_info["python_version"],
+        "loaded": [],
+        "skipped": [],
+        "errors": [],
+    }
+    try:
+        import cns_extensions as _cns_ext  # noqa: PLC0415
+
+        if hasattr(_cns_ext, "collect_extension_diagnostics"):
+            diag = _cns_ext.collect_extension_diagnostics(repo_root=root)
+            if isinstance(diag, dict):
+                extension_diagnostics = diag
+    except Exception:  # noqa: BLE001
+        pass
+
     checks_executed = [
         f"DOC-{idx:02d}"
-        for idx in range(1, 25)
+        for idx in range(1, 26)
         if check_epics or idx not in (5, 6, 7, 12)
     ]
 
@@ -7002,6 +7077,10 @@ def run_doctor(
         "unmerged_branches_summary": unmerged_branches_summary,
         "mcp_tilde_summary": mcp_tilde_summary,
         "cloud_config_summary": cloud_config_summary,
+        "scale_advisor_summary": scale_advisor_summary,
+        "runtime_python": runtime_python_info["runtime_python"],
+        "runtime_python_info": runtime_python_info,
+        "extension_diagnostics": extension_diagnostics,
         "runtime_health": runtime_health,
         "findings": findings,
         "cross_model_hint": cross_model_hint,
