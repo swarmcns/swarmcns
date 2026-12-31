@@ -8,7 +8,7 @@ _None._
 
 ## In progress
 
-- [S3-01](../work/S3-01.md) — Deep Cross-Seam Bug Hunt, full verification, Cold Cross-Model verifier PASS, push, Sentinel READY & ATC handoff
+_None._
 
 ## Blocked
 
@@ -20,17 +20,8 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-1 cards: S3-01 (in_progress)
+_No open cards._
 
 ## Graph (open cards only; done and dropped cards omitted)
 
-```mermaid
-graph TD
-  classDef todo fill:#ffffff,stroke:#888888
-  classDef in_progress fill:#dbeafe,stroke:#1d4ed8
-  classDef blocked fill:#fee2e2,stroke:#b91c1c
-  classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S3 [S3]
-    S3_01["S3-01 · Deep Cross-Seam Bug Hunt, full verification, Cold Cross-Mod…"]:::in_progress
-  end
-```
+_No open cards._

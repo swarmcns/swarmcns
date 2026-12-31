@@ -1,7 +1,7 @@
 ---
 id: EPIC_079_K8S
 title: "Portable Single-Namespace Kubernetes Installer & Board Directive Fix"
-status: active
+status: complete
 scope: "Fix INB-20261231-013 (cns_board_snapshot clearance default and ATC broadcast directive visibility), ship cloud-agnostic single-namespace Kubernetes installer (cns deploy k8s/init-secrets/validate, Helm v3 chart for campaigns-steward/enclaves-custodian/cns-mcp/optional bundled-or-external Postgres, reproducible cns-mcp OCI Dockerfile + GHCR workflow + ACR push script, K8s in-cluster read-only Secret mount support), and verify via live-exported Lean 4 #129, paired TLA+ #30, /bin/zsh Sim-Lab #32, AST ratchets, Deep Cross-Seam Bug Hunt, and Cold Cross-Model verifier."
 supersedes: []
 superseded_by: []

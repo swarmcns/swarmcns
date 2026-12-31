@@ -10,8 +10,8 @@
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
 | S2 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
-| S3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **0** | **1** | **0** | **5** | **0** | **0** | **0** | **6** |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **6** | **0** | **0** | **0** | **6** |
 
 ## Spec coverage
 
@@ -40,4 +40,4 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Deep Cross-Seam Bug Hunt, full verification, Cold Cross-Model verifier PASS, push, Sentinel READY & ATC handoff | in_progress | — | — | — | — | S2-02 |
+| [S3-01](../work/S3-01.md) | Deep Cross-Seam Bug Hunt, full verification, Cold Cross-Model verifier PASS, push, Sentinel READY & ATC handoff | done | — | — | — | — | S2-02 |
