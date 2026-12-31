@@ -26701,7 +26701,7 @@ def build_parser(
     bo_run.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     sim_p = sub.add_parser("sim-lab", help="run the $0 real-process Sim-Lab scenarios or emit a portable CI template")
-    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm"), help="scenario suite: core (7), extended, all, multi_silo, cloud, adaptive (6), or micro_swarm")
+    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm"), help="scenario suite: core (7), extended (13), all (30), multi_silo, cloud (2), adaptive (6), or micro_swarm (6)")
     sim_p.add_argument("--live-llm", dest="live_llm", action="store_true", help="opt-in live LLM hook for adaptive Lean proof campaign (default: $0.00 deterministic)")
     sim_p.add_argument("--emit-template", dest="emit_template", type=Path, default=None, help="write a portable $0 Sim-Lab template into <dir>")
     sim_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")

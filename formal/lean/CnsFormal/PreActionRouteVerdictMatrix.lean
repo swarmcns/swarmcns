@@ -18,7 +18,7 @@ def touchFilesAllowed : PreActionVerdict → Bool
 
 def evalPreActionRouteVerdictModel
     (targetIsCurrentRepo siblingSwarmActive activeStageIsLateOrVerifying
-     hasFleetCoordinator : Bool) : PreActionVerdict :=
+     _hasFleetCoordinator : Bool) : PreActionVerdict :=
   if !targetIsCurrentRepo then PreActionVerdict.ROUTE_CROSS_REPO
   else if siblingSwarmActive then
     if activeStageIsLateOrVerifying then PreActionVerdict.CHAIN_SENTINEL_BEHIND

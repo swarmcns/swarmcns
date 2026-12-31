@@ -20174,7 +20174,7 @@ def render_pre_action_route_verdict_matrix_lean() -> str:
         "",
         "def evalPreActionRouteVerdictModel",
         "    (targetIsCurrentRepo siblingSwarmActive activeStageIsLateOrVerifying",
-        "     hasFleetCoordinator : Bool) : PreActionVerdict :=",
+        "     _hasFleetCoordinator : Bool) : PreActionVerdict :=",
         "  if !targetIsCurrentRepo then PreActionVerdict.ROUTE_CROSS_REPO",
         "  else if siblingSwarmActive then",
         "    if activeStageIsLateOrVerifying then PreActionVerdict.CHAIN_SENTINEL_BEHIND",

@@ -5520,6 +5520,16 @@ def _scenario_selforg_and_preaction_routing(
     return True, f"gate_so={so_checked}, gate_pa={pa_checked}, lock=ok, modes=0/1/2/3, verdicts=4/4"
 
 
+def _sim_store_read_text(repo_dir: Path, rel_path: str) -> str:
+    """Read a simulation fixture file via the Storage SPI (zero raw-IO debt)."""
+    store = cns_storage_git.GitPlainStore(repo_dir)
+    res = store.read(
+        cns_storage.ObjRef(cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT, rel_path),
+        viewer=cns_storage.ViewerContext.local_cli(),
+    )
+    return str(cns_storage.unwrap_readable(res) or "")
+
+
 def _scenario_repo_local_rules_and_hooks(
     tmp_root: Path,
     *,
@@ -5561,12 +5571,10 @@ def _scenario_repo_local_rules_and_hooks(
         "---\n"
         "# Base Repo Rule\n\nKeep modules deterministic.\n"
     )
-    rule_file = rules_dir / "01_base.md"
-    rule_file.write_text(rule_content, encoding="utf-8")
-    before_sha = hashlib.sha256(rule_file.read_bytes()).hexdigest()
+    rule_file = _sim_store_write(repo_dir, ".cns/rules/01_base.md", rule_content)
+    before_sha = hashlib.sha256(_sim_store_read_text(repo_dir, ".cns/rules/01_base.md").encode("utf-8")).hexdigest()
 
-    outside_secret = tmp_root / "outside_rule_escape.md"
-    outside_secret.write_text("# Secret\n", encoding="utf-8")
+    outside_secret = _sim_store_write(tmp_root, "outside_rule_escape.md", "# Secret\n")
     escape_link = rules_dir / "99_escape.md"
     try:
         escape_link.symlink_to(outside_secret)
@@ -5597,20 +5605,20 @@ def _scenario_repo_local_rules_and_hooks(
                 timeout=30,
                 check=False,
             )
-            after_sha = hashlib.sha256(rule_file.read_bytes()).hexdigest() if rule_file.is_file() else ""
+            after_sha = (
+                hashlib.sha256(_sim_store_read_text(repo_dir, ".cns/rules/01_base.md").encode("utf-8")).hexdigest()
+                if rule_file.is_file()
+                else ""
+            )
             if after_sha != before_sha:
                 return False, f".cns/rules/01_base.md modified/removed by install.py --upgrade (rc={proc.returncode})"
             upgrade_status = f"preserved_rc{proc.returncode}"
 
     # 3. Declarative hook config + runtime gating (dry-run allow, kill-switch, depth cap, PRIV-06).
-    hook_script_dir = repo_dir / "scripts"
-    hook_script_dir.mkdir(parents=True, exist_ok=True)
-    hook_script = hook_script_dir / "on_done_noop.py"
-    hook_script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
-
-    hooks_yaml = repo_dir / "cns" / "cns_hooks.yaml"
-    hooks_yaml.parent.mkdir(parents=True, exist_ok=True)
-    hooks_yaml.write_text(
+    _sim_store_write(repo_dir, "scripts/on_done_noop.py", "import sys\nsys.exit(0)\n")
+    _sim_store_write(
+        repo_dir,
+        "cns/cns_hooks.yaml",
         "schema_version: 1\n"
         "hooks:\n"
         "  - id: card-done-noop\n"
@@ -5618,7 +5626,6 @@ def _scenario_repo_local_rules_and_hooks(
         "    kind: local_script\n"
         "    script: scripts/on_done_noop.py\n"
         "    timeout_seconds: 5\n",
-        encoding="utf-8",
     )
 
     res_ok = cns_hooks.dispatch_repo_hook(
@@ -5706,29 +5713,35 @@ def _scenario_attention_and_session_title(
     (act_ep / "work").mkdir(parents=True, exist_ok=True)
     (done_ep / "work").mkdir(parents=True, exist_ok=True)
 
-    (act_ep / "EPIC.md").write_text(
+    _sim_store_write(
+        repo_dir,
+        "specs/EPIC_001_ACT/_cns/EPIC.md",
         "---\nid: EPIC_001_ACT\ntitle: Active Attention Epic\nstatus: active\ncreated: 2026-12-30\nupdated: 2026-12-30\n---\n",
-        encoding="utf-8",
     )
-    (done_ep / "EPIC.md").write_text(
+    _sim_store_write(
+        repo_dir,
+        "specs/EPIC_002_DON/_cns/EPIC.md",
         "---\nid: EPIC_002_DON\ntitle: Completed Epic\nstatus: complete\ncreated: 2026-12-20\nupdated: 2026-12-25\n---\n",
-        encoding="utf-8",
     )
-    (act_ep / "OWNER_INBOX.md").write_text(
+    _sim_store_write(
+        repo_dir,
+        "specs/EPIC_001_ACT/_cns/OWNER_INBOX.md",
         "# Owner Inbox\n\n## OI-20261230-120000-001 — question\n- **Status:** pending\n- **Message:** Confirm active item\n",
-        encoding="utf-8",
     )
-    (done_ep / "OWNER_INBOX.md").write_text(
+    _sim_store_write(
+        repo_dir,
+        "specs/EPIC_002_DON/_cns/OWNER_INBOX.md",
         "# Owner Inbox\n\n## OI-20261225-120000-001 — note\n- **Status:** pending\n- **Message:** Stale shipped item\n",
-        encoding="utf-8",
     )
-    (act_ep / "DECISIONS.md").write_text(
+    _sim_store_write(
+        repo_dir,
+        "specs/EPIC_001_ACT/_cns/DECISIONS.md",
         "# Decisions\n\n- **DEC-001:** Pending owner decision on retention policy.\n",
-        encoding="utf-8",
     )
-    (act_ep / "work" / "S1-01.md").write_text(
+    _sim_store_write(
+        repo_dir,
+        "specs/EPIC_001_ACT/_cns/work/S1-01.md",
         "---\nid: S1-01\ntitle: Wait for owner review\nstage: S1\nstatus: waiting\nwaiting_on: owner\n---\n",
-        encoding="utf-8",
     )
 
     cns_board.post_message(
@@ -5774,9 +5787,9 @@ def _scenario_attention_and_session_title(
     if not flushed.get("ok") or int(flushed.get("flushed_count") or 0) < 1:
         return False, f"OWNER_INBOX flush did not archive completed item: {flushed!r}"
     archive_file = done_ep / "OWNER_INBOX_ARCHIVE.md"
-    if not archive_file.is_file() or "OI-20261225-120000-001" not in archive_file.read_text(encoding="utf-8"):
+    if not archive_file.is_file() or "OI-20261225-120000-001" not in _sim_store_read_text(repo_dir, "specs/EPIC_002_DON/_cns/OWNER_INBOX_ARCHIVE.md"):
         return False, "completed OWNER_INBOX item missing from OWNER_INBOX_ARCHIVE.md"
-    if "OI-20261230-120000-001" not in (act_ep / "OWNER_INBOX.md").read_text(encoding="utf-8"):
+    if "OI-20261230-120000-001" not in _sim_store_read_text(repo_dir, "specs/EPIC_001_ACT/_cns/OWNER_INBOX.md"):
         return False, "active OWNER_INBOX item was incorrectly flushed"
 
     # 3. Universal session title adapter, control-char sanitization & loopback SSRF refusal.

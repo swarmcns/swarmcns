@@ -7793,7 +7793,7 @@ def check_v219_epic077_ratchets(
         if not p.is_file():
             errors.append(f"v2.19.0 ratchet violation: missing required module {rel}")
             continue
-        _src, tree = _parse_cached(p, ast_cache)
+        tree = _parsed_ast(p, ast_cache)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -7810,7 +7810,8 @@ def check_v219_epic077_ratchets(
     if not ses_p.is_file():
         errors.append("v2.19.0 ratchet violation: missing framework/cns_session.py")
     else:
-        ses_src, ses_tree = _parse_cached(ses_p, ast_cache)
+        ses_src = ses_p.read_text(encoding="utf-8", errors="replace")
+        ses_tree = _parsed_ast(ses_p, ast_cache)
         if "_validate_loopback_url" not in ses_src or "LOOPBACK_HOSTS" not in ses_src:
             errors.append("v2.19.0 loopback violation: framework/cns_session.py must enforce _validate_loopback_url + LOOPBACK_HOSTS")
         for node in ast.walk(ses_tree):
@@ -7824,13 +7825,15 @@ def check_v219_epic077_ratchets(
     en_p = repo_root / "framework" / "site_assets" / "i18n" / "en.json"
     if nav_p.is_file() and idx_p.is_file() and app_p.is_file() and en_p.is_file():
         try:
+            import json as _json  # noqa: PLC0415
+
             fw_str = str(repo_root / "framework")
             if fw_str not in sys.path:
                 sys.path.insert(0, fw_str)
             import cns_nav_registry as _nr  # noqa: PLC0415
 
             dom_blob = idx_p.read_text(encoding="utf-8", errors="replace") + "\n" + app_p.read_text(encoding="utf-8", errors="replace")
-            en_catalog = json.loads(en_p.read_text(encoding="utf-8"))
+            en_catalog = _json.loads(en_p.read_text(encoding="utf-8"))
             en_keys = set(en_catalog.get("strings", en_catalog).keys()) if isinstance(en_catalog, dict) else set()
             for sec in _nr.SETTINGS_SECTIONS:
                 sec_id = str(sec.get("section") or "")
