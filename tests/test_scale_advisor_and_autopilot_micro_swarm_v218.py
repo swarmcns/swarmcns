@@ -732,3 +732,124 @@ def test_run_autopilot_micro_swarm_step_action_policy_quarantine_and_midrun_kill
     assert r_mid["results"] == []
     assert r_mid["succeeded"] == 0
     assert r_mid["can_mutate"] is False and r_mid["can_claim"] is False
+
+
+def test_scale_advisor_public_viewer_ignores_private_dismissals(tmp_path: Path) -> None:
+    import cns_storage_git
+
+    repo = _init_git_repo(tmp_path, "public_viewer_repo")
+    cns_init.dismiss_hint(repo, "scale_advisor_topology")
+    store = cns_storage_git.GitPlainStore(repo)
+
+    # Local CLI viewer (has local_private clearance) sees the dismissal.
+    local_dismissed = cns_scale_advisor._load_dismissed_hint_ids(
+        repo,
+        store,
+        cns_storage.ViewerContext.local_cli(),
+    )
+    assert "scale_advisor_topology" in local_dismissed
+
+    # Public viewer (no local_private clearance) MUST return empty set without escalating.
+    public_viewer = cns_storage.ViewerContext.public_only()
+    pub_dismissed = cns_scale_advisor._load_dismissed_hint_ids(repo, store, public_viewer)
+    assert pub_dismissed == set()
+
+    # exclude_private=True MUST also return empty set even for local CLI viewer.
+    excl_dismissed = cns_scale_advisor._load_dismissed_hint_ids(
+        repo,
+        store,
+        cns_storage.ViewerContext.local_cli(),
+        exclude_private=True,
+    )
+    assert excl_dismissed == set()
+
+
+def test_scale_advisor_cli_e2e_hints_next_and_doctor_doc25(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path, "cli_e2e_repo")
+    (repo / "cns").mkdir(parents=True, exist_ok=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "project:\n  name: cli-e2e-repo\nscale_advisor:\n  enabled: true\n  concurrent_agents_threshold: 2\n",
+        encoding="utf-8",
+    )
+    (repo / "specs" / "EPIC_001_TST" / "_cns" / "work").mkdir(parents=True, exist_ok=True)
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    sessions = {
+        f"worker-{i}@localhost": {
+            "agent": f"worker-{i}",
+            "host": "localhost",
+            "status": "active",
+            "last_seen": now_iso,
+        }
+        for i in range(3)
+    }
+    _write_json(repo / ".cns-board" / "presence.json", {"schema_version": 1, "sessions": sessions})
+
+    epic_py = str(FRAMEWORK / "epic.py")
+    env = dict(os.environ)
+    env["CNS_DISABLE_DOTENV"] = "1"
+
+    # 1. cns hints list --json
+    p_hints = subprocess.run(
+        [sys.executable, epic_py, "hints", "list", "--repo", str(repo), "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert p_hints.returncode == 0, p_hints.stderr or p_hints.stdout
+    hints_data = json.loads(p_hints.stdout)
+    assert hints_data["ok"] is True
+    assert any(a["hint_id"] == "scale_advisor_topology" for a in hints_data["scale_advisories"])
+    assert hints_data["scale_metrics"]["active_agent_count"] == 3
+
+    # 2. cns next --json
+    p_next = subprocess.run(
+        [sys.executable, epic_py, "next", "--repo", str(repo), "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert p_next.returncode == 0, p_next.stderr or p_next.stdout
+    next_data = json.loads(p_next.stdout)
+    assert any(a["hint_id"] == "scale_advisor_topology" for a in next_data.get("advisories", []))
+
+    # 3. cns doctor --no-global --json (DOC-25)
+    p_doc = subprocess.run(
+        [sys.executable, epic_py, "doctor", "--repo", str(repo), "--no-global", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert p_doc.returncode in (0, 1), p_doc.stderr or p_doc.stdout
+    doc_data = json.loads(p_doc.stdout)
+    doc25 = [f for f in doc_data.get("findings", []) if f.get("code") == "DOC-25"]
+    assert doc25, f"Expected DOC-25 finding in doctor output: {doc_data.get('scale_advisor')}"
+    assert doc25[0]["details"]["hint_id"] == "scale_advisor_topology"
+    assert doc25[0]["details"]["preset"] == "hierarchical"
+    assert doc25[0]["details"]["observed"] == 3
+
+
+def test_doctor_extension_diagnostics_fallback_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import cns_doctor
+    import cns_extensions
+
+    repo = _init_git_repo(tmp_path, "doc_diag_fallback_repo")
+    (repo / "cns").mkdir(parents=True, exist_ok=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text("project:\n  name: doc-fb\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        cns_extensions,
+        "collect_extension_diagnostics",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("diag boom")),
+    )
+    rep = cns_doctor.run_doctor(repo, include_global=False)
+    ext_diag = rep["extension_diagnostics"]
+    assert "errors" not in ext_diag
+    assert isinstance(ext_diag["errored"], list) and len(ext_diag["errored"]) == 1
+    assert ext_diag["errored"][0]["status"] == "error_load"
+    assert ext_diag["hook_errors"] == []

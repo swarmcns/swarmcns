@@ -306,13 +306,15 @@ def _load_dismissed_hint_ids(
     root: Path,
     store: cns_storage_git.GitPlainStore,
     viewer: cns_storage.ViewerContext,
+    *,
+    exclude_private: bool = False,
 ) -> set[str]:
     """Read dismissed hint IDs from ``0o600`` ``.cns-local/hints_state.json`` without mutating."""
+    if exclude_private or not viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE):
+        return set()
     dismissed: set[str] = set()
-    local_viewer = cns_storage.ViewerContext.local_cli()
-    eff_viewer = viewer if viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE) else local_viewer
     for rel_key in (".cns-local/hints_state.json", ".eos-local/hints_state.json"):
-        data = _spi_read_json_safe(root, store, rel_key, eff_viewer)
+        data = _spi_read_json_safe(root, store, rel_key, viewer)
         if not isinstance(data, dict):
             continue
         hints = data.get("hints")
@@ -858,7 +860,7 @@ def evaluate_scale_advisories(
     if not sa_cfg["enabled"]:
         return []
 
-    dismissed_ids = _load_dismissed_hint_ids(root, store, eff_viewer)
+    dismissed_ids = _load_dismissed_hint_ids(root, store, eff_viewer, exclude_private=exclude_private)
     session_ids, session_groups = _collect_active_sessions(
         root,
         store,

@@ -41,6 +41,7 @@ import shlex
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -3985,14 +3986,22 @@ def _find_presence_key_for_watcher(
         for k, rec in sessions.items():
             if (
                 str(rec.get("watcher_agent") or rec.get("agent") or "") == clean_agent
+                and str(rec.get("host") or "") == eff_host
                 and rec.get("watcher_pid") == watcher_pid
             ):
                 return k
+        # Only attach to an existing non-watcher-only (agent, host) session when no live sibling PID owns it.
+        for k, rec in sessions.items():
+            if (
+                not bool(rec.get("watcher_only"))
+                and rec.get("agent") == clean_agent
+                and str(rec.get("host") or "") == eff_host
+                and not _watcher_heartbeat_is_live(rec)
+            ):
+                return k
+        return None
     for k, rec in sessions.items():
-        if rec.get("agent") == clean_agent and rec.get("host") == eff_host:
-            return k
-    for k, rec in sessions.items():
-        if rec.get("agent") == clean_agent:
+        if rec.get("agent") == clean_agent and str(rec.get("host") or "") == eff_host:
             return k
     return None
 
@@ -9991,6 +10000,10 @@ class _BoardFileEventWaiter:
 
     _IN_NONBLOCK = 0o4000
     _IN_CLOEXEC = 0o2000000
+    _IN_DELETE_SELF = 0x00000400
+    _IN_MOVE_SELF = 0x00000800
+    _IN_IGNORED = 0x00008000
+    _IN_EVENT_HEADER_STRUCT = struct.Struct("<iIII")
     _IN_WATCH_MASK = (
         0x00000002  # IN_MODIFY
         | 0x00000004  # IN_ATTRIB
@@ -9999,8 +10012,8 @@ class _BoardFileEventWaiter:
         | 0x00000080  # IN_MOVED_TO
         | 0x00000100  # IN_CREATE
         | 0x00000200  # IN_DELETE
-        | 0x00000400  # IN_DELETE_SELF
-        | 0x00000800  # IN_MOVE_SELF
+        | _IN_DELETE_SELF
+        | _IN_MOVE_SELF
     )
 
     def __init__(self, paths: Sequence[Path], *, allow_os_events: bool = True) -> None:
@@ -10010,6 +10023,7 @@ class _BoardFileEventWaiter:
         self._inotify_fd: int | None = None
         self._inotify_libc: Any = None
         self._inotify_wds: dict[str, int] = {}
+        self._inotify_inos: dict[str, int] = {}
         self.backend = "stat_poll"
         if allow_os_events and time.sleep is _REAL_TIME_SLEEP:
             if not self._init_kqueue():
@@ -10079,6 +10093,18 @@ class _BoardFileEventWaiter:
         try:
             libc = ctypes.CDLL("libc.so.6", use_errno=True)
             if hasattr(libc, "inotify_init1"):
+                libc.inotify_init1.argtypes = [ctypes.c_int]
+                libc.inotify_init1.restype = ctypes.c_int
+            if hasattr(libc, "inotify_init"):
+                libc.inotify_init.argtypes = []
+                libc.inotify_init.restype = ctypes.c_int
+            if hasattr(libc, "inotify_add_watch"):
+                libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+                libc.inotify_add_watch.restype = ctypes.c_int
+            if hasattr(libc, "inotify_rm_watch"):
+                libc.inotify_rm_watch.argtypes = [ctypes.c_int, ctypes.c_int]
+                libc.inotify_rm_watch.restype = ctypes.c_int
+            if hasattr(libc, "inotify_init1"):
                 fd = int(libc.inotify_init1(self._IN_NONBLOCK | self._IN_CLOEXEC))
             elif hasattr(libc, "inotify_init"):
                 fd = int(libc.inotify_init())
@@ -10100,13 +10126,50 @@ class _BoardFileEventWaiter:
         self._inotify_libc = None
         return False
 
+    def _evict_inotify_key(self, key: str, *, call_rm_watch: bool = True) -> None:
+        old_wd = self._inotify_wds.pop(key, None)
+        self._inotify_inos.pop(key, None)
+        if (
+            call_rm_watch
+            and old_wd is not None
+            and self._inotify_fd is not None
+            and self._inotify_libc is not None
+            and hasattr(self._inotify_libc, "inotify_rm_watch")
+        ):
+            with contextlib.suppress(OSError):
+                self._inotify_libc.inotify_rm_watch(self._inotify_fd, old_wd)
+
+    @classmethod
+    def _parse_inotify_events(cls, buf: bytes) -> list[tuple[int, int]]:
+        events: list[tuple[int, int]] = []
+        hdr = cls._IN_EVENT_HEADER_STRUCT
+        hdr_size = hdr.size
+        offset = 0
+        total = len(buf)
+        while offset + hdr_size <= total:
+            wd, mask, _cookie, name_len = hdr.unpack_from(buf, offset)
+            offset += hdr_size
+            if name_len > total - offset:
+                break
+            offset += name_len
+            events.append((int(wd), int(mask)))
+        return events
+
     def _sync_inotify_watches(self) -> None:
         if self._inotify_fd is None or self._inotify_libc is None:
             return
         for p in self._paths:
             key = str(p)
-            if key in self._inotify_wds or not p.exists():
+            try:
+                st = p.stat()
+            except OSError:
+                if key in self._inotify_wds:
+                    self._evict_inotify_key(key, call_rm_watch=True)
                 continue
+            if key in self._inotify_wds:
+                if self._inotify_inos.get(key) == int(st.st_ino):
+                    continue
+                self._evict_inotify_key(key, call_rm_watch=True)
             try:
                 wd = int(
                     self._inotify_libc.inotify_add_watch(
@@ -10117,6 +10180,7 @@ class _BoardFileEventWaiter:
                 continue
             if wd >= 0:
                 self._inotify_wds[key] = wd
+                self._inotify_inos[key] = int(st.st_ino)
 
     def wait(self, timeout_seconds: float) -> bool:
         """Wait up to ``timeout_seconds``; return True if an OS filesystem event fired."""
@@ -10154,6 +10218,9 @@ class _BoardFileEventWaiter:
                 time.sleep(wait_for)
                 return False
             if ready:
+                reset_mask = self._IN_MOVE_SELF | self._IN_DELETE_SELF | self._IN_IGNORED
+                drop_wds: set[int] = set()
+                ignored_wds: set[int] = set()
                 while True:
                     try:
                         chunk = os.read(self._inotify_fd, 4096)
@@ -10163,6 +10230,16 @@ class _BoardFileEventWaiter:
                         break
                     except OSError:
                         break
+                    for wd, mask in self._parse_inotify_events(chunk):
+                        if mask & reset_mask:
+                            drop_wds.add(wd)
+                        if mask & self._IN_IGNORED:
+                            ignored_wds.add(wd)
+                if drop_wds:
+                    for key in list(self._inotify_wds.keys()):
+                        wd = self._inotify_wds[key]
+                        if wd in drop_wds:
+                            self._evict_inotify_key(key, call_rm_watch=wd not in ignored_wds)
                 self._sync_inotify_watches()
                 return True
             return False
@@ -10183,6 +10260,7 @@ class _BoardFileEventWaiter:
                 os.close(self._inotify_fd)
             self._inotify_fd = None
         self._inotify_wds.clear()
+        self._inotify_inos.clear()
         self._inotify_libc = None
         self.backend = "stat_poll"
 
@@ -10597,6 +10675,13 @@ def _strip_hook_control_chars(value: Any, *, max_bytes: int = MAX_MESSAGE_BYTES)
     return _truncate_utf8(cleaned, max_bytes=max_bytes)
 
 
+def _strip_hook_env_value(value: Any, *, max_bytes: int = 128) -> str:
+    """Strip all control characters (including CR, LF, and TAB) for hook env vars."""
+    text = str(value or "")
+    cleaned = "".join(ch for ch in text if 32 <= ord(ch) != 127)
+    return _truncate_utf8(cleaned, max_bytes=max_bytes)
+
+
 def _is_untrusted_board_record(rec: dict[str, Any]) -> bool:
     tier = str(rec.get("trust_tier") or "").strip().lower()
     if tier in _UNTRUSTED_HOOK_TIERS:
@@ -10717,8 +10802,8 @@ def execute_on_message_hook(
         }
 
     hook_env = dict(os.environ)
-    hook_env["CNS_BOARD_EVENT_ID"] = event_id
-    hook_env["CNS_BOARD_EVENT_KIND"] = event_kind
+    hook_env["CNS_BOARD_EVENT_ID"] = _strip_hook_env_value(event_id, max_bytes=128)
+    hook_env["CNS_BOARD_EVENT_KIND"] = _strip_hook_env_value(event_kind, max_bytes=64)
     try:
         proc = subprocess.run(
             argv,
@@ -10832,6 +10917,11 @@ def check_unread_hold_barrier(
     ctrl = _load_control_readonly(_control_path(bdir))
     board_paused = bool(ctrl.get("paused"))
     messages = _read_messages_readonly(_messages_path(bdir))
+    untrusted_ids = {
+        str(m.get("id") or "")
+        for m in messages
+        if isinstance(m, dict) and m.get("id") and _is_untrusted_board_record(m)
+    }
     cursors = _load_cursors_unlocked(bdir)
     unread = _find_unread_for_wake(
         bdir,
@@ -10846,6 +10936,8 @@ def check_unread_hold_barrier(
     unread_high_directive = False
     blocking_messages: list[dict[str, Any]] = []
     for msg in unread:
+        if _is_untrusted_board_record(msg) or str(msg.get("id") or "") in untrusted_ids:
+            continue
         is_hold = _is_hold_signal_message(msg)
         is_high_dir = _is_high_directive_message(msg)
         if not (is_hold or is_high_dir):

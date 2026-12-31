@@ -297,10 +297,20 @@ def _select_global_python(python_exe: str | None = None) -> str:
       4. First usable non-symlink out-of-repo Python.
     """
     if python_exe:
-        real_explicit = os.path.realpath(python_exe)
-        if os.path.isfile(real_explicit) and not os.path.islink(real_explicit):
-            return real_explicit
-        return python_exe
+        raw_explicit = os.path.expanduser(str(python_exe).strip())
+        if not raw_explicit or "\x00" in raw_explicit:
+            raise ValueError(f"Invalid explicit python_exe: {python_exe!r}")
+        real_explicit = os.path.realpath(raw_explicit)
+        if (
+            os.path.islink(real_explicit)
+            or not os.path.isfile(real_explicit)
+            or not os.access(real_explicit, os.X_OK)
+            or _path_is_inside(real_explicit, ROOT)
+        ):
+            raise ValueError(
+                f"Explicit python_exe must be an executable non-symlink file outside repo root: {python_exe!r}"
+            )
+        return real_explicit
 
     raw_candidates: list[str] = [sys.executable]
     conda_prefix = os.environ.get("CONDA_PREFIX", "").strip()

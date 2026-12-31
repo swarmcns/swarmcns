@@ -2317,6 +2317,78 @@ def _record_hook_error(extension_name: str, hook_name: str, exc: BaseException) 
             del _LAST_HOOK_ERRORS[:-64]
 
 
+def _extension_origin_inside_any_repo(ext_obj: Any, repo_roots: Sequence[Path]) -> bool:
+    """Return True iff ``ext_obj``'s defining Python file resides inside any repo in ``repo_roots``."""
+    return any(_extension_origin_inside_repo(ext_obj, r) for r in repo_roots)
+
+
+def _extract_portfolio_repo_roots(
+    primary_root: Path | None,
+    portfolio_repos: Sequence[Mapping[str, Any] | str] | None = None,
+    portfolio_repo_roots: Sequence[Path | str] | None = None,
+) -> list[Path]:
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        if raw is None:
+            return
+        text = str(raw).strip()
+        if not text:
+            return
+        try:
+            resolved = Path(text).expanduser().resolve()
+        except OSError:
+            return
+        key = str(resolved)
+        if key not in seen:
+            seen.add(key)
+            roots.append(resolved)
+
+    if primary_root is not None:
+        _add(primary_root)
+    for item in portfolio_repo_roots or ():
+        _add(item)
+    for item in portfolio_repos or ():
+        if isinstance(item, (str, Path)):
+            _add(item)
+        elif isinstance(item, Mapping):
+            for k in ("repo_root", "root", "path"):
+                if item.get(k):
+                    _add(item.get(k))
+                    break
+    return roots
+
+
+_EPHEMERAL_RUNTIME_MARKERS: tuple[str, ...] = (
+    "/cache/",
+    "/.cache/",
+    "/uv/",
+    "/pipx/",
+    "archive-v0",
+)
+
+
+def _is_valid_pinned_runtime_python(raw_py: Any) -> str | None:
+    """Validate pinned runtime Python path matching ``cns_service.read_pinned_runtime_python()``."""
+    if not isinstance(raw_py, str):
+        return None
+    clean_py = raw_py.strip()
+    if not clean_py or "\x00" in clean_py:
+        return None
+    if any((ord(ch) < 0x20 or (0x7F <= ord(ch) <= 0x9F)) for ch in clean_py):
+        return None
+    norm = clean_py.replace("\\", "/").lower()
+    if any(marker in norm for marker in _EPHEMERAL_RUNTIME_MARKERS):
+        return None
+    py_path = Path(clean_py)
+    if not py_path.is_absolute() or py_path.is_symlink() or not py_path.is_file():
+        return None
+    if not os.access(py_path, os.X_OK):
+        return None
+    return str(py_path)
+
+
 def _read_pinned_runtime_info(
     *,
     cns_home: Path | str | None = None,
@@ -2340,15 +2412,15 @@ def _read_pinned_runtime_info(
                     from . import cns_storage as _cs  # type: ignore[no-redef]
                     from . import cns_storage_git as _csg  # type: ignore[no-redef]
                 store = _csg.GitPlainStore(base_dir.resolve())
-                ref = _cs.ObjRef(backend="git_plain", mount="primary", logical_key="runtime.json")
+                ref = _cs.ObjRef(backend="git_plain", mount=_cs.DEFAULT_MOUNT, logical_key="runtime.json")
                 raw_text = _cs.unwrap_readable(store.read(ref, viewer=_cs.ViewerContext.local_cli())).as_text()
                 data = json.loads(raw_text)
                 if isinstance(data, dict):
-                    raw_py = str(data.get("runtime_python") or "").strip()
+                    valid_py = _is_valid_pinned_runtime_python(data.get("runtime_python"))
                     raw_ver = str(data.get("python_version") or "").strip()
-                    if raw_py and "\x00" not in raw_py:
+                    if valid_py:
                         return {
-                            "runtime_python": raw_py,
+                            "runtime_python": valid_py,
                             "python_version": raw_ver or fallback_ver,
                             "runtime_source": "runtime_json",
                         }
@@ -2512,6 +2584,7 @@ def collect_dashboard_tabs(
     context: Mapping[str, Any] | None = None,
     scope: str = "repo",
     portfolio_repos: Sequence[Mapping[str, Any] | str] | None = None,
+    portfolio_repo_roots: Sequence[Path | str] | None = None,
 ) -> list[dict[str, Any]]:
     """Collect validated Dashboard tab/widget definitions from trusted extensions.
 
@@ -2572,7 +2645,15 @@ def collect_dashboard_tabs(
         except Exception as exc:  # noqa: BLE001
             _record_hook_error(rec.name, "register_dashboard_tabs", exc)
             continue
-        in_repo = bool(resolved_root is not None and _extension_origin_inside_repo(rec.extension, resolved_root))
+        if req_scope == "portfolio":
+            pf_check_roots = _extract_portfolio_repo_roots(
+                resolved_root,
+                portfolio_repos=portfolio_repos,
+                portfolio_repo_roots=portfolio_repo_roots,
+            )
+            in_repo = bool(pf_check_roots and _extension_origin_inside_any_repo(rec.extension, pf_check_roots))
+        else:
+            in_repo = bool(resolved_root is not None and _extension_origin_inside_repo(rec.extension, resolved_root))
         allowlisted = _extension_in_allowlist(rec, eff_policy)
         for item in raw_tabs:
             if not isinstance(item, Mapping):
@@ -2775,6 +2856,8 @@ def collect_dashboard_routes(
     repo_posture: str | None = None,
     trust_policy: Mapping[str, Any] | None = None,
     scope: str = "repo",
+    portfolio_repos: Sequence[Mapping[str, Any] | str] | None = None,
+    portfolio_repo_roots: Sequence[Path | str] | None = None,
 ) -> list[dict[str, Any]]:
     """Collect validated Dashboard API routes.
 
@@ -2820,7 +2903,15 @@ def collect_dashboard_routes(
         hook = getattr(rec.extension, "register_dashboard_routes", None)
         if not callable(hook):
             continue
-        in_repo = bool(resolved_root is not None and _extension_origin_inside_repo(rec.extension, resolved_root))
+        if req_scope == "portfolio":
+            pf_check_roots = _extract_portfolio_repo_roots(
+                resolved_root,
+                portfolio_repos=portfolio_repos,
+                portfolio_repo_roots=portfolio_repo_roots,
+            )
+            in_repo = bool(pf_check_roots and _extension_origin_inside_any_repo(rec.extension, pf_check_roots))
+        else:
+            in_repo = bool(resolved_root is not None and _extension_origin_inside_repo(rec.extension, resolved_root))
         allowlisted = _extension_in_allowlist(rec, eff_policy)
         try:
             raw_routes = hook() or ()

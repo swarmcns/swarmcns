@@ -562,6 +562,7 @@ def test_site_spi_v14_read_post_csrf_domain_separation_and_context_obj(
         assert pf["extension_diagnostics"]["runtime_source"] == "runtime_json"
 
         # read_post on read-only repo SUCCEEDS with matching repo CSRF.
+        # Strict CSRF domain separation: repo-scoped routes receive ONLY their own repo's token.
         st, body = _dispatch(
             srv,
             "POST",
@@ -571,10 +572,10 @@ def test_site_spi_v14_read_post_csrf_domain_separation_and_context_obj(
         )
         assert st == 200 and body["ok"] is True and body["echo"] == {"q": "hello"}
         assert "viewer" in seen_handler_ctx
-        assert seen_handler_ctx["writable_repos"] == ["repo-rw"]
-        assert set(seen_handler_ctx["cns_repo_csrf_tokens"]) == {"repo-ro", "repo-rw"}
-        assert seen_handler_ctx["portfolio_csrf_token"] == tok_pf
-        assert len(seen_handler_ctx["portfolio_repos"]) == 2
+        assert seen_handler_ctx["writable_repos"] == ()
+        assert seen_handler_ctx["cns_repo_csrf_tokens"] == {"repo-ro": tok_ro}
+        assert seen_handler_ctx["portfolio_csrf_token"] is None
+        assert seen_handler_ctx["portfolio_repos"] == ()
 
         # Portfolio CSRF token MUST be rejected on repo-scoped POST.
         st_cross_repo, body_cross_repo = _dispatch(
@@ -615,7 +616,7 @@ def test_site_spi_v14_read_post_csrf_domain_separation_and_context_obj(
         )
         assert st_mut_ro == 405
 
-        # Mutating POST on writable repo succeeds with matching repo CSRF.
+        # Mutating POST on writable repo succeeds with matching repo CSRF (still repo-isolated).
         st_mut_rw, body_mut_rw = _dispatch(
             srv,
             "POST",
@@ -624,10 +625,19 @@ def test_site_spi_v14_read_post_csrf_domain_separation_and_context_obj(
             headers={"X-SwarmCNS-CSRF": tok_rw},
         )
         assert st_mut_rw == 200 and body_mut_rw["ok"] is True
+        assert seen_handler_ctx["writable_repos"] == ("repo-rw",)
+        assert seen_handler_ctx["cns_repo_csrf_tokens"] == {"repo-rw": tok_rw}
+        assert seen_handler_ctx["portfolio_csrf_token"] is None
+        assert seen_handler_ctx["portfolio_repos"] == ()
 
-        # Portfolio GET and portfolio POST (read_post + mutating) succeed with portfolio_csrf_token.
+        # Portfolio GET and portfolio POST (read_post + mutating) succeed with portfolio_csrf_token
+        # and receive full cross-repo portfolio context.
         st_pf_get, body_pf_get = _dispatch(srv, "GET", "/api/portfolio/ext/suite-plug/summary")
         assert st_pf_get == 200 and body_pf_get["scope"] == "portfolio"
+        assert seen_handler_ctx["writable_repos"] == ["repo-rw"]
+        assert set(seen_handler_ctx["cns_repo_csrf_tokens"]) == {"repo-ro", "repo-rw"}
+        assert seen_handler_ctx["portfolio_csrf_token"] == tok_pf
+        assert len(seen_handler_ctx["portfolio_repos"]) == 2
 
         st_pf_q, body_pf_q = _dispatch(
             srv,
@@ -703,7 +713,8 @@ def test_portfolio_per_repo_trust_anchor_quarantine_and_tab_diag(
 
         diag = pf["extension_diagnostics"]
         assert diag["ok"] is False
-        assert diag["errored_count"] >= 1
+        assert diag["errored_count"] == 1
+        assert len(diag["errored"]) == 1
         assert "hidden123456" not in json.dumps(diag)
     finally:
         srv.server_close()
@@ -747,6 +758,16 @@ def test_hints_get_and_dismiss_api(tmp_path: Path) -> None:
         )
         assert st_bad == 400
 
+        # Unknown (syntactically valid) hint_id rejected with 400 unknown_hint_id.
+        st_unk, unk_body = _dispatch(
+            srv_rw,
+            "POST",
+            "/api/hints/dismiss",
+            body={"hint_id": "not_a_real_hint"},
+            headers={"X-SwarmCNS-CSRF": srv_rw.cns_csrf_token},
+        )
+        assert st_unk == 400 and unk_body["error"] == "unknown_hint_id"
+
         # Valid dismiss succeeds and persists.
         st_ok, dis_data = _dispatch(
             srv_rw,
@@ -761,5 +782,151 @@ def test_hints_get_and_dismiss_api(tmp_path: Path) -> None:
         st_after, after = _dispatch(srv_rw, "GET", "/api/hints")
         assert st_after == 200
         assert "scale_advisor_topology" in after["dismissed_ids"]
+
+        # Special hint_id="all" remains allowed.
+        st_all, all_data = _dispatch(
+            srv_rw,
+            "POST",
+            "/api/hints/dismiss",
+            body={"hint_id": "all"},
+            headers={"X-SwarmCNS-CSRF": srv_rw.cns_csrf_token},
+        )
+        assert st_all == 200 and all_data["ok"] is True
     finally:
         srv_rw.server_close()
+
+
+def test_read_post_with_writable_required_fails_closed_405(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cns_trust
+
+    repo_ro = _init_repo(tmp_path / "wp_ro", repo_id="wp-ro")
+    monkeypatch.setattr(cns_trust, "load_local_trust_policy", lambda _root: {"allowed_extensions": ["wp-plug"]})
+
+    class _WritableReadPostPlugin:
+        name = "wp-plug"
+        version = "1.4.0"
+        api_version = "1.4"
+
+        def register_dashboard_routes(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "method": "POST",
+                    "path": "/api/ext/wp-plug/check",
+                    "endpoint_class": "read_post",
+                    "writable_required": True,
+                    "handler": lambda _ctx: {"ok": True},
+                },
+                {
+                    "method": "POST",
+                    "path": "/api/portfolio/ext/wp-plug/check",
+                    "scope": "portfolio",
+                    "endpoint_class": "read_post",
+                    "writable_required": True,
+                    "handler": lambda _ctx: {"ok": True},
+                },
+            ]
+
+    cns_extensions.register_extension(_WritableReadPostPlugin())
+    srv = cns_site.create_live_server(repo_ro, host="127.0.0.1", port=0, writable=False, epic_mod=epic)
+    try:
+        st_repo, _ = _dispatch(
+            srv,
+            "POST",
+            "/api/ext/wp-plug/check",
+            body={},
+            headers={"X-SwarmCNS-CSRF": srv.cns_csrf_token},
+        )
+        assert st_repo == 405
+
+        st_pf, _ = _dispatch(
+            srv,
+            "POST",
+            "/api/portfolio/ext/wp-plug/check",
+            body={},
+            headers={"X-SwarmCNS-CSRF": srv.cns_portfolio_csrf_token},
+        )
+        assert st_pf == 405
+    finally:
+        srv.server_close()
+
+
+def test_runtime_pin_validation_and_secondary_portfolio_repo_origin_denied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. install_global._select_global_python rejects bad explicit python_exe values.
+    non_exec = tmp_path / "non_exec_py"
+    non_exec.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(non_exec, 0o644)
+    with pytest.raises(ValueError, match="Explicit python_exe"):
+        install_global._select_global_python(str(non_exec))
+    with pytest.raises(ValueError, match="Explicit python_exe"):
+        install_global._select_global_python(str(tmp_path / "does_not_exist_py"))
+    in_repo_dir = tmp_path / "fake_root"
+    in_repo_dir.mkdir()
+    in_repo_py = in_repo_dir / "python3"
+    in_repo_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(in_repo_py, 0o755)
+    monkeypatch.setattr(install_global, "ROOT", in_repo_dir)
+    with pytest.raises(ValueError, match="Explicit python_exe"):
+        install_global._select_global_python(str(in_repo_py))
+
+    # 2. cns_extensions._read_pinned_runtime_info rejects ephemeral/relative/non-exec paths.
+    cns_home = tmp_path / "cns_rt"
+    cns_home.mkdir()
+    ephemeral_py = tmp_path / ".cache" / "uv" / "python3"
+    ephemeral_py.parent.mkdir(parents=True)
+    ephemeral_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(ephemeral_py, 0o755)
+    for bad_py in (str(ephemeral_py), "relative/python3", str(non_exec), f"{sys.executable}\n"):
+        (cns_home / "runtime.json").write_text(
+            json.dumps({"runtime_python": bad_py, "python_version": "3.12.0"}),
+            encoding="utf-8",
+        )
+        rt = cns_extensions._read_pinned_runtime_info(cns_home=cns_home)
+        assert rt["runtime_source"] == "sys_executable"
+
+    # 3. scope="portfolio" rejects plugin originating inside a SECONDARY portfolio repo.
+    primary_repo = _init_repo(tmp_path / "pf_primary", repo_id="pf-primary")
+    secondary_repo = _init_repo(tmp_path / "pf_secondary", repo_id="pf-secondary")
+    sec_plugin_file = secondary_repo / "sec_pf_plugin.py"
+    sec_plugin_file.write_text(
+        "class SecPfPlugin:\n"
+        "    name = 'sec-pf-plug'\n"
+        "    version = '1.4.0'\n"
+        "    api_version = '1.4'\n"
+        "    def register_dashboard_tabs(self):\n"
+        "        return [{'id': 'sec_tab', 'label': 'Sec', 'scope': 'portfolio', 'kind': 'declarative'}]\n"
+        "    def register_dashboard_routes(self):\n"
+        "        return [{'method': 'GET', 'path': '/api/portfolio/ext/sec-pf-plug/x', 'scope': 'portfolio', 'handler': lambda _c: {'ok': True}}]\n",
+        encoding="utf-8",
+    )
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("sec_pf_plugin", sec_plugin_file)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["sec_pf_plugin"] = mod
+    try:
+        spec.loader.exec_module(mod)
+        cns_extensions.register_extension(mod.SecPfPlugin())
+        pol = {"allowed_extensions": ["sec-pf-plug"]}
+
+        tabs = cns_extensions.collect_dashboard_tabs(
+            repo_root=primary_repo,
+            scope="portfolio",
+            portfolio_repo_roots=[str(primary_repo), str(secondary_repo)],
+            trust_policy=pol,
+        )
+        assert not any(t["id"] == "sec_tab" for t in tabs)
+
+        routes = cns_extensions.collect_dashboard_routes(
+            repo_root=primary_repo,
+            scope="portfolio",
+            portfolio_repo_roots=[str(primary_repo), str(secondary_repo)],
+            trust_policy=pol,
+        )
+        assert not any(r["path"] == "/api/portfolio/ext/sec-pf-plug/x" for r in routes)
+    finally:
+        sys.modules.pop("sec_pf_plugin", None)

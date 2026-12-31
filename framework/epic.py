@@ -28849,9 +28849,14 @@ def _main_bound(
                 try:
                     import cns_scale_advisor as _cns_scale_adv  # noqa: PLC0415
 
-                    adv_rep = _cns_scale_adv.evaluate_scale_advisories(hn_repo, read_only_mode=True)
-                    scale_advisories = list(adv_rep.get("advisories") or [])
-                    scale_metrics = dict(adv_rep.get("metrics") or {})
+                    raw_adv = _cns_scale_adv.evaluate_scale_advisories(hn_repo, read_only_mode=True)
+                    scale_advisories = [a for a in raw_adv if isinstance(a, dict)] if isinstance(raw_adv, list) else []
+                    adv_by_id = {str(a.get("hint_id") or ""): a for a in scale_advisories}
+                    scale_metrics = {
+                        "active_agent_count": int((adv_by_id.get("scale_advisor_topology") or {}).get("observed") or 0),
+                        "backlog_queue_count": int((adv_by_id.get("scale_advisor_micro_swarm") or {}).get("observed") or 0),
+                        "unpooled_local_endpoint_count": int((adv_by_id.get("scale_advisor_replica_pool") or {}).get("observed") or 0),
+                    }
                 except Exception:  # noqa: BLE001
                     scale_advisories = []
                     scale_metrics = {}
@@ -34235,12 +34240,12 @@ def _main_bound(
             try:
                 import cns_scale_advisor as _cns_scale_adv  # noqa: PLC0415
 
-                adv_rep = _cns_scale_adv.evaluate_scale_advisories(
+                raw_adv = _cns_scale_adv.evaluate_scale_advisories(
                     repo_root,
                     exclude_private=bool(getattr(args, "exclude_private", False)),
                     read_only_mode=True,
                 )
-                scale_advisories = list(adv_rep.get("advisories") or [])
+                scale_advisories = [a for a in raw_adv if isinstance(a, dict)] if isinstance(raw_adv, list) else []
             except Exception:  # noqa: BLE001
                 scale_advisories = []
             if scale_advisories:

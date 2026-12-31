@@ -670,3 +670,206 @@ def test_neutral_shipped_rules_and_skills_parity() -> None:
     # Always-on plugin rule must stay concise within rule budget.
     plugin_rule = (REPO_ROOT / "plugins/antigravity-swarmcns/rules/AGENTS.md").read_text(encoding="utf-8")
     assert len(plugin_rule.encode("utf-8")) <= 3200
+
+
+# ---------------------------------------------------------------------------
+# 7. Cross-seam remediations (inotify re-arm, PID slot hijack, untrusted HOLD, env sanitization)
+# ---------------------------------------------------------------------------
+
+
+def test_inotify_waiter_sets_ctypes_sigs_and_rearms_on_atomic_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ctypes
+    import struct
+
+    target = tmp_path / "messages.jsonl"
+    target.write_text('{"id":"m1"}\n', encoding="utf-8")
+
+    added: list[tuple[bytes, int]] = []
+    removed: list[int] = []
+    next_wd = {"v": 1}
+
+    class _FakeFn:
+        def __init__(self, impl: Any) -> None:
+            self._impl = impl
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args: Any) -> Any:
+            return self._impl(*args)
+
+    class _FakeLibc:
+        def __init__(self) -> None:
+            self.inotify_init1 = _FakeFn(lambda _flags: 42)
+            self.inotify_add_watch = _FakeFn(self._add)
+            self.inotify_rm_watch = _FakeFn(lambda _fd, wd: removed.append(wd) or 0)
+
+        def _add(self, _fd: int, path_bytes: bytes, mask: int) -> int:
+            wd = next_wd["v"]
+            next_wd["v"] += 1
+            added.append((path_bytes, mask))
+            return wd
+
+    fake_libc = _FakeLibc()
+    monkeypatch.setattr(cns_board.sys, "platform", "linux")
+    monkeypatch.setattr(cns_board.ctypes, "CDLL", lambda *_a, **_kw: fake_libc)
+
+    waiter = cns_board._BoardFileEventWaiter([target], allow_os_events=False)
+    try:
+        assert waiter._init_inotify() is True
+        assert waiter.backend == "inotify"
+        # Explicit ctypes signatures set on all inotify functions.
+        assert fake_libc.inotify_init1.argtypes == [ctypes.c_int]
+        assert fake_libc.inotify_init1.restype is ctypes.c_int
+        assert fake_libc.inotify_add_watch.argtypes == [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        assert fake_libc.inotify_add_watch.restype is ctypes.c_int
+        assert fake_libc.inotify_rm_watch.argtypes == [ctypes.c_int, ctypes.c_int]
+        assert fake_libc.inotify_rm_watch.restype is ctypes.c_int
+        assert len(added) == 1
+        old_wd = waiter._inotify_wds[str(target)]
+
+        # Atomic replace changes inode; wait() receives IN_MOVE_SELF + re-arms watch.
+        replacement = tmp_path / "messages.jsonl.tmp"
+        replacement.write_text('{"id":"m2"}\n', encoding="utf-8")
+        os.replace(replacement, target)
+
+        raw_ev = struct.pack("<iIII", old_wd, waiter._IN_MOVE_SELF, 0, 0)
+        read_chunks = [raw_ev, b""]
+        monkeypatch.setattr(cns_board.select, "select", lambda *_a, **_kw: ([42], [], []))
+        monkeypatch.setattr(cns_board.os, "read", lambda _fd, _n: read_chunks.pop(0) if read_chunks else b"")
+        monkeypatch.setattr(cns_board.os, "close", lambda _fd: None)
+
+        assert waiter.wait(0.1) is True
+        assert old_wd in removed
+        assert len(added) == 2
+        assert waiter._inotify_wds[str(target)] != old_wd
+        assert waiter._inotify_inos[str(target)] == target.stat().st_ino
+
+        # Direct inode change without prior IN_MOVE_SELF event also re-arms in _sync_inotify_watches().
+        prev_wd = waiter._inotify_wds[str(target)]
+        replacement2 = tmp_path / "messages.jsonl.tmp2"
+        replacement2.write_text('{"id":"m3"}\n', encoding="utf-8")
+        os.replace(replacement2, target)
+        waiter._sync_inotify_watches()
+        assert prev_wd in removed
+        assert len(added) == 3
+        assert waiter._inotify_wds[str(target)] != prev_wd
+    finally:
+        waiter.close()
+
+
+def test_watcher_register_does_not_hijack_live_sibling_pid_same_agent(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path / "watcher_hijack_repo")
+    bdir = cns_board.board_dir(repo)
+    bdir.mkdir(parents=True, exist_ok=True)
+    sibling_pid = os.getppid()
+    assert sibling_pid != os.getpid()
+    host = cns_board._current_host()
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    pres_path = bdir / "presence.json"
+    pres_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "updated_at": now_iso,
+                "sessions": {
+                    f"coordinator@{host}": {
+                        "key": f"coordinator@{host}",
+                        "agent": "coordinator",
+                        "host": host,
+                        "status": "active",
+                        "board_watcher_active": True,
+                        "watcher_pid": sibling_pid,
+                        "watcher_agent": "coordinator",
+                        "last_heartbeat": now_iso,
+                        "last_seen": now_iso,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    my_key = cns_board._register_watcher_heartbeat(repo, clean_agent="coordinator")
+    assert my_key == f"watcher:coordinator@{host}:{os.getpid()}"
+    data = json.loads(pres_path.read_text(encoding="utf-8"))
+    assert data["sessions"][f"coordinator@{host}"]["watcher_pid"] == sibling_pid
+    assert data["sessions"][my_key]["watcher_pid"] == os.getpid()
+
+    # Clearing our slot must leave the sibling PID's slot intact.
+    cns_board._clear_watcher_heartbeat(repo, watcher_key=my_key)
+    after = json.loads(pres_path.read_text(encoding="utf-8"))
+    assert my_key not in after["sessions"]
+    assert after["sessions"][f"coordinator@{host}"]["board_watcher_active"] is True
+    assert after["sessions"][f"coordinator@{host}"]["watcher_pid"] == sibling_pid
+
+
+def test_unread_hold_barrier_ignores_untrusted_records(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path / "untrusted_hold_repo")
+    bdir = cns_board.board_dir(repo)
+    bdir.mkdir(parents=True, exist_ok=True)
+    msgs_path = bdir / "messages.jsonl"
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    untrusted_msgs = [
+        {
+            "id": "ext-1",
+            "from_agent": "external-drop",
+            "to": "coordinator",
+            "kind": "directive",
+            "priority": "critical",
+            "hold": True,
+            "trust_tier": "untrusted_external",
+            "message": "HOLD everything!",
+            "ts": now_iso,
+        },
+        {
+            "id": "ext-2",
+            "from_agent": "intake",
+            "to": "coordinator",
+            "kind": "directive",
+            "priority": "high",
+            "quarantined": True,
+            "message": "Stop pushing now",
+            "ts": now_iso,
+        },
+    ]
+    msgs_path.write_text("\n".join(json.dumps(m) for m in untrusted_msgs) + "\n", encoding="utf-8")
+
+    res = cns_board.check_unread_hold_barrier(repo, agent="coordinator")
+    assert res["ok"] is True
+    assert res["exit_code"] == 0
+    assert res["decision"] == "allow"
+    assert res["blocking_messages"] == []
+
+
+def test_execute_on_message_hook_strips_newlines_and_tabs_from_env_vars(tmp_path: Path) -> None:
+    out_file = tmp_path / "env_dump.json"
+    script = tmp_path / "dump_env.py"
+    script.write_text(
+        "import json, os, sys\n"
+        f"open({str(out_file)!r}, 'w', encoding='utf-8').write(json.dumps({{"
+        "'id': os.environ.get('CNS_BOARD_EVENT_ID'), "
+        "'kind': os.environ.get('CNS_BOARD_EVENT_KIND')"
+        "}))\n",
+        encoding="utf-8",
+    )
+    res = cns_board.execute_on_message_hook(
+        f"{sys.executable} {script}",
+        {
+            "status": "NEW_MESSAGE",
+            "messages": [
+                {
+                    "id": "m1\r\nINJECT=1\tX",
+                    "kind": "directive\nFAKE\r\tZ",
+                    "from_agent": "peer",
+                    "to": "coordinator",
+                    "message": "hello\nworld",
+                }
+            ],
+        },
+    )
+    assert res["ok"] is True
+    dumped = json.loads(out_file.read_text(encoding="utf-8"))
+    assert "\r" not in dumped["id"] and "\n" not in dumped["id"] and "\t" not in dumped["id"]
+    assert "\r" not in dumped["kind"] and "\n" not in dumped["kind"] and "\t" not in dumped["kind"]

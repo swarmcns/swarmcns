@@ -372,7 +372,7 @@ def read_pinned_runtime_python(
             from . import cns_storage as _cs  # type: ignore[no-redef]
             from . import cns_storage_git as _csg  # type: ignore[no-redef]
         store = _csg.GitPlainStore(base_dir.resolve())
-        ref = _cs.ObjRef(backend="git_plain", mount="primary", logical_key="runtime.json")
+        ref = _cs.ObjRef(backend="git_plain", mount=_cs.DEFAULT_MOUNT, logical_key="runtime.json")
         raw_text = _cs.unwrap_readable(store.read(ref, viewer=_cs.ViewerContext.local_cli())).as_text()
         data = _json.loads(raw_text)
     except (OSError, ValueError, UnicodeDecodeError, Exception):

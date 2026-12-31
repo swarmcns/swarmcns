@@ -6956,15 +6956,15 @@ def run_doctor(
     try:
         import cns_scale_advisor as _cns_scale_adv  # noqa: PLC0415
 
-        adv_rep = _cns_scale_adv.evaluate_scale_advisories(root, read_only_mode=True)
-        adv_items = list(adv_rep.get("advisories") or [])
-        adv_metrics = adv_rep.get("metrics") if isinstance(adv_rep.get("metrics"), dict) else {}
+        raw_adv = _cns_scale_adv.evaluate_scale_advisories(root, read_only_mode=True)
+        adv_items = [a for a in raw_adv if isinstance(a, dict)] if isinstance(raw_adv, list) else []
+        adv_by_id = {str(a.get("hint_id") or ""): a for a in adv_items}
         scale_advisor_summary = {
             "advisory_count": len(adv_items),
             "advisories": adv_items,
-            "active_agent_count": int(adv_metrics.get("active_agent_count") or 0),
-            "backlog_queue_count": int(adv_metrics.get("backlog_queue_count") or 0),
-            "unpooled_local_endpoint_count": int(adv_metrics.get("unpooled_local_endpoint_count") or 0),
+            "active_agent_count": int((adv_by_id.get("scale_advisor_topology") or {}).get("observed") or 0),
+            "backlog_queue_count": int((adv_by_id.get("scale_advisor_micro_swarm") or {}).get("observed") or 0),
+            "unpooled_local_endpoint_count": int((adv_by_id.get("scale_advisor_replica_pool") or {}).get("observed") or 0),
         }
         for adv in adv_items:
             _add(
@@ -6972,13 +6972,13 @@ def run_doctor(
                 category="scale_advisor",
                 severity="info",
                 path=str(root),
-                summary=str(adv.get("summary") or adv.get("title") or "Scale advisory available"),
+                summary=str(adv.get("message") or adv.get("summary") or adv.get("title") or "Scale advisory available"),
                 recommendation=str(adv.get("command") or adv.get("recommendation") or ""),
                 auto_fixable=False,
                 details={
                     "hint_id": str(adv.get("hint_id") or ""),
-                    "preset": str(adv.get("preset") or ""),
-                    "primitive": str(adv.get("primitive") or ""),
+                    "preset": str(adv.get("recommended_preset") or adv.get("preset") or ""),
+                    "primitive": str(adv.get("recommended_primitive") or adv.get("primitive") or ""),
                     "observed": adv.get("observed"),
                     "threshold": adv.get("threshold"),
                 },
@@ -7008,7 +7008,8 @@ def run_doctor(
         "python_version": runtime_python_info["python_version"],
         "loaded": [],
         "skipped": [],
-        "errors": [],
+        "errored": [],
+        "hook_errors": [],
     }
     try:
         import cns_extensions as _cns_ext  # noqa: PLC0415
@@ -7018,7 +7019,13 @@ def run_doctor(
             if isinstance(diag, dict):
                 extension_diagnostics = diag
     except Exception as exc:  # noqa: BLE001
-        extension_diagnostics["errors"] = [f"{type(exc).__name__}: {exc}"[:160]]
+        extension_diagnostics["errored"] = [
+            {
+                "name": "<diagnostics>",
+                "status": "error_load",
+                "reason": f"{type(exc).__name__}: {exc}"[:160],
+            }
+        ]
 
     checks_executed = [
         f"DOC-{idx:02d}"
