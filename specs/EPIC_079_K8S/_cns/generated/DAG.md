@@ -8,7 +8,7 @@ _None._
 
 ## In progress
 
-- [S2-01](../work/S2-01.md) — Wire cns deploy CLI, live-exported Lean 4 #129, paired TLA+ #30, $0 Sim-Lab #32 & AST/manifest CI ratchets
+- [S2-02](../work/S2-02.md) — Author Handbook #60 & sync Architecture, Platform Map, CLI Reference, Assistant Knowledge, README & i18n
 
 ## Blocked
 
@@ -20,7 +20,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-3 cards: S2-01 (in_progress) → S2-02 (todo) → S3-01 (todo)
+2 cards: S2-02 (in_progress) → S3-01 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -31,12 +31,10 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S2 [S2]
-    S2_01["S2-01 · Wire cns deploy CLI, live-exported Lean 4 #129, paired TLA+…"]:::in_progress
-    S2_02["S2-02 · Author Handbook #60 & sync Architecture, Platform Map, CLI…"]:::todo
+    S2_02["S2-02 · Author Handbook #60 & sync Architecture, Platform Map, CLI…"]:::in_progress
   end
   subgraph stage_S3 [S3]
     S3_01["S3-01 · Deep Cross-Seam Bug Hunt, full verification, Cold Cross-Mod…"]:::todo
   end
-  S2_01 --> S2_02
   S2_02 --> S3_01
 ```

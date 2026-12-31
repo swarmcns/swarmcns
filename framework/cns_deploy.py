@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import errno
 import hashlib
 import json
 import os
@@ -30,21 +29,19 @@ import secrets
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 try:
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - Windows fallback
-    _fcntl = None  # type: ignore[assignment]
-
-try:
-    import msvcrt as _msvcrt
-except ImportError:  # pragma: no cover - POSIX default
-    _msvcrt = None  # type: ignore[assignment]
+    from _atomic import acquire_pidlock
+    import cns_storage
+    import cns_storage_git  # noqa: F401 - registers default git_plain factory
+except ImportError:  # pragma: no cover - package-relative fallback
+    from ._atomic import acquire_pidlock  # type: ignore[no-redef]
+    from . import cns_storage  # type: ignore[no-redef]
+    from . import cns_storage_git  # type: ignore[no-redef] # noqa: F401
 
 
 K8S_DEPLOY_GATE_DECISIONS: tuple[str, ...] = (
@@ -2051,105 +2048,75 @@ def audit_k8s_manifests(
     }
 
 
-def _fsync_parent_dir(directory: Path) -> None:
-    if os.name == "nt":
-        return
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    try:
-        dir_fd = os.open(str(directory), flags)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        return
-    finally:
-        os.close(dir_fd)
+def _read_via_spi(path: Path) -> str:
+    """Read UTF-8 text from ``path`` via ``ArtifactStoreProvider.read()``."""
+    resolved = path.expanduser()
+    reg = cns_storage.StoreRegistry.for_repo(resolved.parent)
+    provider = reg.get_provider()
+    ref = cns_storage.ObjRef(
+        backend=provider.capabilities().backend_id,
+        mount=str(getattr(provider, "mount_id", None) or cns_storage.DEFAULT_MOUNT),
+        logical_key=resolved.name,
+    )
+    res = provider.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+    return cns_storage.unwrap_readable(res).as_text()
+
+
+def _write_via_spi(path: Path, text: str, *, mode: int | None = None) -> None:
+    """Atomically write ``text`` to ``path`` via ``ArtifactStoreProvider.write_cas()``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise PermissionError(f"Refusing to write deployment artifact through symlink: {path}")
+    reg = cns_storage.StoreRegistry.for_repo(path.parent)
+    provider = reg.get_provider()
+    ref = cns_storage.ObjRef(
+        backend=provider.capabilities().backend_id,
+        mount=str(getattr(provider, "mount_id", None) or cns_storage.DEFAULT_MOUNT),
+        logical_key=path.name,
+    )
+    scope = cns_storage.SCOPE_LOCAL_PRIVATE if mode == 0o600 else cns_storage.SCOPE_PUBLIC
+    provider.write_cas(
+        ref,
+        text,
+        expected_version=cns_storage.UNCONDITIONAL,
+        scope_id=scope,
+        mode=mode,
+    )
+    if mode is not None and os.name != "nt":
+        os.chmod(path, mode)
 
 
 def _atomic_write_0600(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise PermissionError(f"Refusing to write secret material through symlink: {path}")
-    fd, raw_tmp = tempfile.mkstemp(prefix=".cns-deploy.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(raw_tmp)
-    try:
-        if os.name != "nt":
-            os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError as exc:
-                if exc.errno not in (errno.EINVAL, errno.EROFS):
-                    raise
-        if os.name != "nt":
-            os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-        if os.name != "nt":
-            os.chmod(path, 0o600)
-        _fsync_parent_dir(path.parent)
-    except BaseException:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            return
-        raise
+    _write_via_spi(path, text, mode=0o600)
 
 
 @contextlib.contextmanager
 def _exclusive_advisory_lock(lock_path: Path, *, timeout_seconds: float = 10.0) -> Iterator[int]:
-    """Acquire an exclusive 0o600 advisory lock via ``flock`` (POSIX) or ``msvcrt`` (Windows)."""
+    """Acquire an exclusive 0o600 advisory lock via ``_atomic.acquire_pidlock``."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if lock_path.is_symlink():
         raise PermissionError(f"Refusing symlink lock path: {lock_path}")
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
-    locked = False
     deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+    payload = f"pid={os.getpid()}\n".encode("utf-8")
+    cm: Any = None
+    fd: int | None = None
+    while True:
+        cand = acquire_pidlock(lock_path, content=payload, mode=0o600)
+        try:
+            fd = cand.__enter__()
+            cm = cand
+            break
+        except BlockingIOError as exc:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for secret bootstrap lock: {lock_path}") from exc
+            time.sleep(0.02)
     try:
-        if os.name != "nt":
-            os.fchmod(fd, 0o600)
-        while True:
-            try:
-                if _fcntl is not None:
-                    _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-                    locked = True
-                    break
-                if _msvcrt is not None:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
-                    locked = True
-                    break
-                break
-            except (BlockingIOError, OSError) as exc:
-                if isinstance(exc, OSError) and exc.errno not in (
-                    errno.EAGAIN,
-                    errno.EACCES,
-                    errno.EWOULDBLOCK,
-                ):
-                    raise
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out waiting for secret bootstrap lock: {lock_path}") from exc
-                time.sleep(0.02)
-        yield fd
+        yield int(fd) if fd is not None else -1
     finally:
-        if locked:
-            if _fcntl is not None:
-                try:
-                    _fcntl.flock(fd, _fcntl.LOCK_UN)
-                except OSError:
-                    os.close(fd)
-                    raise
-            elif _msvcrt is not None:
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    os.close(fd)
-                    raise
-        os.close(fd)
+        if cm is not None:
+            cm.__exit__(None, None, None)
 
 
 def _find_git_root(path: Path) -> Path | None:
@@ -2206,12 +2173,12 @@ def _read_bootstrap_state(state_path: Path) -> dict[str, Any]:
     if not state_path.exists():
         return {"bootstrap_epoch": 0}
     try:
-        parsed = json.loads(state_path.read_text(encoding="utf-8"))
+        parsed = json.loads(_read_via_spi(state_path))
         if isinstance(parsed, dict):
             epoch = parsed.get("bootstrap_epoch", 0)
             if isinstance(epoch, int) and not isinstance(epoch, bool) and epoch >= 0:
                 return parsed
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, cns_storage.ArtifactNotFoundError) as exc:
         raise PermissionError(f"Corrupt or unreadable bootstrap state at {state_path}: {exc}") from exc
     return {"bootstrap_epoch": 0}
 
@@ -2340,8 +2307,8 @@ def init_k8s_secrets(
                     db_url = external_postgres_url
                 else:
                     db_url = (
-                        f"postgresql://REPLACE_USER:REPLACE_PASSWORD@REPLACE_HOST:5432/swarmcns"
-                        f"?sslmode=require"
+                        "postgresql://<db-user>:<db-password>@<db-host>:5432/swarmcns"
+                        "?sslmode=require"
                     )
             else:
                 db_url = (
@@ -2584,8 +2551,7 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
 
             if ns.output:
                 out_path = Path(ns.output).expanduser()
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_text(rendered, encoding="utf-8")
+                _write_via_spi(out_path, rendered)
                 if ns.json:
                     payload: dict[str, Any] = {
                         "ok": True,
@@ -2646,7 +2612,7 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
             return 0
 
         if cmd == "validate":
-            yaml_text = sys.stdin.read() if ns.file == "-" else Path(ns.file).expanduser().read_text(encoding="utf-8")
+            yaml_text = sys.stdin.read() if ns.file == "-" else _read_via_spi(Path(ns.file))
             result = audit_k8s_manifests(
                 yaml_text,
                 expected_namespace=ns.namespace,
