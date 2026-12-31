@@ -4364,15 +4364,33 @@ def _is_post_inferred_local_private(
     if clean_ep or card or paths:
         try:
             try:
+                import cns_storage as _storage_mod  # type: ignore[import-not-found]
                 import streams as _streams_mod  # type: ignore[import-not-found]
             except ImportError:
+                from . import cns_storage as _storage_mod  # type: ignore[no-redef]
                 from . import streams as _streams_mod  # type: ignore[no-redef]
             probe = {
                 "epic": clean_ep or None,
                 "card": str(card).strip() if card else None,
                 "paths": [str(p).strip() for p in (paths or ()) if str(p).strip()],
             }
-            kept = _streams_mod.filter_board_records_for_private(root, [probe])
+            # Include all non-local_private mount scopes (e.g. mount:vault) so sidecar
+            # mount cards/epics are not misclassified as local_private.
+            non_lp_scopes: set[str] = {"public", "repo_private"}
+            try:
+                reg = _storage_mod.StoreRegistry.for_repo(root)
+                for mid in reg.list_mounts():
+                    mreg = reg.get_mount(mid)
+                    ms = str(getattr(mreg, "default_scope", "") or "").strip()
+                    if ms and ms != "local_private":
+                        non_lp_scopes.add(ms)
+            except Exception:  # noqa: BLE001
+                pass
+            non_lp_viewer = _storage_mod.ViewerContext.create(
+                visible=frozenset(non_lp_scopes),
+                viewer_id="_post_infer_non_lp",
+            )
+            kept = _streams_mod.filter_board_records_for_private(root, [probe], viewer=non_lp_viewer)
             if not kept:
                 return True
         except Exception:  # noqa: BLE001

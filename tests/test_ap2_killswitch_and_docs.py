@@ -397,18 +397,18 @@ def test_docs_faq_and_handbooks_counts_and_brand_sync() -> None:
     for legacy in ("eos acp serve", "eos mcp serve", "[eos reflex]", "[eos kill-switch]", "All 15 bundled", "`63` total"):
         assert legacy not in ap_hb, f"Stale token {legacy!r} in AUTOPILOT_REFLEX_AND_ACP_HANDBOOK.md"
     assert "All 18 bundled SwarmCNS skills" in ap_hb
-    assert "48/48/2/7/14/20/90/92" in ap_hb
+    assert "50/50/2/7/14/20/92/95" in ap_hb
     assert "--unpause-board" in ap_hb
 
     ide_hb = (ROOT / "docs" / "handbooks" / "IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md").read_text(encoding="utf-8")
     for legacy in ("`/eos`", "/eos ", "eos-clinerules", "eos-roo-rules", "the `eos` plugin"):
         assert legacy not in ide_hb, f"Stale token {legacy!r} in IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md"
-    assert "full` 92 tools" in ide_hb
+    assert "full` 95 tools" in ide_hb
 
     apl_hb = (ROOT / "docs" / "handbooks" / "AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md").read_text(encoding="utf-8")
     assert "eos mandate simulate" not in apl_hb
     assert "D-20261213-04" in apl_hb
-    assert "114 Lean 4 modules" in apl_hb and "`994` public" in apl_hb
+    assert "119 Lean 4 modules" in apl_hb and "`1,027` public" in apl_hb
 
 
 def test_assistant_knowledge_and_chat_cover_autonomy_levels_test_lab_and_envelope(tmp_path: Path) -> None:
@@ -418,7 +418,7 @@ def test_assistant_knowledge_and_chat_cover_autonomy_levels_test_lab_and_envelop
         "D-20261213-04",
         "examples/advanced-test-lab/",
         "--unpause-board",
-        "`87` offline tools",
+        "`89` offline tools",
     ):
         assert tok in knowledge, f"CNS_ASSISTANT_KNOWLEDGE.md missing {tok!r}"
 
