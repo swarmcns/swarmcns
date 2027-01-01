@@ -1170,11 +1170,420 @@ def _scan_git_config_traps(
 
 
 _SAFE_REMOTE_MCP_SERVER_NAMES: frozenset[str] = frozenset({"cns", "swarmcns"})
+_SELF_MCP_SERVER_NAMES: frozenset[str] = frozenset({"cns", "swarmcns", "eos"})
+_KNOWN_MCP_PROFILES: frozenset[str] = frozenset(
+    {
+        "core",
+        "primitives",
+        "readonly",
+        "owner_readonly",
+        "cloud_worker",
+        "inbox_only",
+        "cos",
+        "full",
+        "hub",
+        "enclave",
+    }
+)
+_DANGEROUS_MCP_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "PATH",
+        "HOME",
+    }
+)
+_SAFE_MCP_SERVE_FLAGS_NO_VAL: frozenset[str] = frozenset({"--read-only", "--readonly", "--no-global"})
 _SAFE_REMOTE_MCP_TYPES: frozenset[str] = frozenset({"http", "streamable-http", "streamable_http", "sse"})
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _ENV_VAR_AUTH_PLACEHOLDER_RE = re.compile(
     r"^(?:Bearer\s+)?(?:\$[A-Z_][A-Z0-9_]*|\$\{(?:env:)?[A-Z_][A-Z0-9_]*(?::-[^}]*)?\}|\$\{\{\s*secrets\.[A-Z_][A-Z0-9_]*\s*\}\})$"
 )
+_SHELL_META_RE = re.compile(r"[;&|`$<>()\n\r]")
+
+
+def _resolve_trusted_cns_binaries(global_home: Path | None = None) -> set[Path]:
+    """Return resolved paths of verified non-symlink local trusted SwarmCNS CLI launchers."""
+    roots: list[Path] = []
+    if global_home is not None:
+        gh = Path(global_home).expanduser()
+        roots.extend((gh, gh / ".cns", gh / ".eos"))
+    else:
+        default_gh = global_eos_home()
+        roots.append(default_gh)
+        home_dir = Path.home()
+        roots.extend((home_dir / ".cns", home_dir / ".eos"))
+    for env_key in ("CNS_GLOBAL_HOME", "EOS_GLOBAL_HOME"):
+        ev = os.environ.get(env_key, "").strip()
+        if ev:
+            roots.append(Path(ev).expanduser())
+
+    trusted: set[Path] = set()
+    seen_roots: set[Path] = set()
+    for base in roots:
+        try:
+            if base.is_symlink():
+                continue
+            res_base = base.resolve()
+        except OSError:
+            continue
+        if res_base in seen_roots:
+            continue
+        seen_roots.add(res_base)
+        bin_dir = res_base / "bin"
+        try:
+            if not bin_dir.is_dir() or bin_dir.is_symlink():
+                continue
+        except OSError:
+            continue
+        for exe_name in ("cns", "scns", "swarmcns", "eos"):
+            cand = bin_dir / exe_name
+            try:
+                if cand.is_symlink() or not cand.is_file():
+                    continue
+                res_cand = cand.resolve()
+                if res_cand.is_relative_to(bin_dir.resolve()):
+                    trusted.add(res_cand)
+            except (OSError, ValueError):
+                continue
+    return trusted
+
+
+def _expand_home_token(raw_cmd: str, global_home: Path | None = None) -> str:
+    s = raw_cmd.strip()
+    if s.startswith("~/"):
+        base_home = Path(global_home).expanduser() if (global_home is not None and (Path(global_home) / ".cns").is_dir()) else Path.home()
+        return str(base_home / s[2:])
+    if s.startswith("$HOME/"):
+        base_home = Path(global_home).expanduser() if (global_home is not None and (Path(global_home) / ".cns").is_dir()) else Path.home()
+        return str(base_home / s[6:])
+    return s
+
+
+def _is_verified_repo_cns_wrapper(
+    cmd_path: Path,
+    repo_root: Path,
+    trusted_bins: set[Path],
+    *,
+    global_home: Path | None = None,
+) -> bool:
+    """Return True iff ``cmd_path`` is a small non-symlink repo shell wrapper delegating directly to a trusted CLI."""
+    try:
+        if cmd_path.is_symlink() or not cmd_path.is_file():
+            return False
+        res_root = repo_root.resolve()
+        res_cmd = cmd_path.resolve()
+        if not res_cmd.is_relative_to(res_root):
+            return False
+        if res_cmd.stat().st_size > 16 * 1024:
+            return False
+        raw = res_cmd.read_text(encoding="utf-8", errors="strict")
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines or not re.match(r"^#!(?:/usr/bin/env\s+(?:sh|bash)|/bin/(?:sh|bash))$", lines[0]):
+        return False
+    body_lines = [ln for ln in lines[1:] if not ln.startswith("#")]
+    if len(body_lines) != 1:
+        return False
+    exec_line = body_lines[0]
+    m = re.fullmatch(r"""exec\s+["']?([^"'\s]+)["']?\s+["']?\$@["']?""", exec_line)
+    if not m:
+        return False
+    target_tok = m.group(1)
+    if _SHELL_META_RE.search(target_tok):
+        return False
+    expanded = _expand_home_token(target_tok, global_home=global_home)
+    target_path = Path(expanded)
+    if not target_path.is_absolute():
+        return False
+    try:
+        if target_path.is_symlink() or not target_path.is_file():
+            return False
+        return target_path.resolve() in trusted_bins
+    except OSError:
+        return False
+
+
+def _is_trusted_cns_command(
+    raw_cmd: Any,
+    repo_root: Path,
+    trusted_bins: set[Path],
+    *,
+    global_home: Path | None = None,
+) -> bool:
+    if not isinstance(raw_cmd, str):
+        return False
+    clean = raw_cmd.strip()
+    if not clean or _SHELL_META_RE.search(clean) or not trusted_bins:
+        return False
+    expanded = _expand_home_token(clean, global_home=global_home)
+    cmd_path = Path(expanded)
+    if not cmd_path.is_absolute():
+        cmd_path = repo_root / cmd_path
+        is_repo_rel = True
+    else:
+        is_repo_rel = False
+    try:
+        if cmd_path.is_symlink() or not cmd_path.is_file():
+            return False
+        res_cmd = cmd_path.resolve()
+    except OSError:
+        return False
+    if res_cmd in trusted_bins:
+        return True
+    if is_repo_rel or _path_is_within(res_cmd, repo_root):
+        return _is_verified_repo_cns_wrapper(res_cmd, repo_root, trusted_bins, global_home=global_home)
+    return False
+
+
+def _validate_self_mcp_repo_arg(raw_repo: str, repo_root: Path) -> bool:
+    clean = raw_repo.strip()
+    if not clean or _SHELL_META_RE.search(clean):
+        return False
+    try:
+        res_root = repo_root.resolve()
+        cand = Path(clean).expanduser()
+        if not cand.is_absolute():
+            cand = res_root / cand
+        if cand.is_symlink() or not cand.is_dir():
+            return False
+        return cand.resolve() == res_root
+    except OSError:
+        return False
+
+
+def _validate_self_mcp_args(args: Any, repo_root: Path) -> bool:
+    if not isinstance(args, list) or len(args) < 2:
+        return False
+    str_args = [a for a in args if isinstance(a, str)]
+    if len(str_args) != len(args):
+        return False
+    if str_args[0] != "mcp" or str_args[1] != "serve":
+        return False
+    idx = 2
+    while idx < len(str_args):
+        tok = str_args[idx]
+        if tok in _SAFE_MCP_SERVE_FLAGS_NO_VAL:
+            idx += 1
+            continue
+        if tok == "--profile":
+            if idx + 1 >= len(str_args) or str_args[idx + 1] not in _KNOWN_MCP_PROFILES:
+                return False
+            idx += 2
+            continue
+        if tok.startswith("--profile="):
+            if tok.split("=", 1)[1] not in _KNOWN_MCP_PROFILES:
+                return False
+            idx += 1
+            continue
+        if tok == "--repo":
+            if idx + 1 >= len(str_args) or not _validate_self_mcp_repo_arg(str_args[idx + 1], repo_root):
+                return False
+            idx += 2
+            continue
+        if tok.startswith("--repo="):
+            if not _validate_self_mcp_repo_arg(tok.split("=", 1)[1], repo_root):
+                return False
+            idx += 1
+            continue
+        return False
+    return True
+
+
+def _is_trusted_self_mcp_env(env_obj: Any) -> bool:
+    if env_obj is None:
+        return True
+    if not isinstance(env_obj, dict):
+        return False
+    for k, v in env_obj.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            return False
+        if k.strip().upper() in _DANGEROUS_MCP_ENV_KEYS:
+            return False
+    return True
+
+
+def _is_trusted_self_mcp_entry(
+    server_name: str,
+    entry: Any,
+    *,
+    repo_root: Path,
+    trusted_bins: set[Path],
+    global_home: Path | None = None,
+) -> bool:
+    """Return True iff a repo MCP entry invokes verified ~/.cns/bin/cns (or verified wrapper) with valid --repo and known profile."""
+    if server_name not in _SELF_MCP_SERVER_NAMES or not isinstance(entry, dict):
+        return False
+    allowed_keys = {"command", "cmd", "args", "type", "env", "cwd", "enabled", "description"}
+    for key in entry:
+        if str(key).strip() not in allowed_keys:
+            return False
+    raw_type = entry.get("type")
+    if raw_type is not None and str(raw_type).strip().lower() not in ("stdio", "local"):
+        return False
+    if "cwd" in entry:
+        cwd_val = entry.get("cwd")
+        if not isinstance(cwd_val, str) or not _validate_self_mcp_repo_arg(cwd_val, repo_root):
+            return False
+    if not _is_trusted_self_mcp_env(entry.get("env")):
+        return False
+    if "command" in entry and isinstance(entry["command"], list):
+        cmd_list = entry["command"]
+        if len(cmd_list) < 3 or not all(isinstance(x, str) for x in cmd_list):
+            return False
+        raw_cmd = cmd_list[0]
+        raw_args = cmd_list[1:]
+    else:
+        raw_cmd = entry.get("command") if "command" in entry else entry.get("cmd")
+        raw_args = entry.get("args")
+    if not _is_trusted_cns_command(raw_cmd, repo_root, trusted_bins, global_home=global_home):
+        return False
+    return _validate_self_mcp_args(raw_args, repo_root)
+
+
+def _json_mcp_config_is_trusted_self(
+    mcp_rel: str,
+    parsed: dict[str, Any],
+    *,
+    repo_root: Path,
+    trusted_bins: set[Path],
+    global_home: Path | None = None,
+) -> bool:
+    """Return True iff every MCP server entry in a JSON config is trusted_self_mcp or safe remote HTTPS."""
+    is_opencode = mcp_rel in ("opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc")
+    top_allowed = {"mcpServers", "$schema"}
+    if is_opencode:
+        top_allowed.add("mcp")
+    for top_key in parsed:
+        if top_key not in top_allowed:
+            return False
+    found_any = False
+    servers = parsed.get("mcpServers")
+    if servers is not None:
+        if not isinstance(servers, dict):
+            return False
+        for srv_name, srv_cfg in servers.items():
+            found_any = True
+            if _is_trusted_self_mcp_entry(
+                str(srv_name),
+                srv_cfg,
+                repo_root=repo_root,
+                trusted_bins=trusted_bins,
+                global_home=global_home,
+            ):
+                continue
+            if _is_safe_remote_cns_mcp_entry(str(srv_name), srv_cfg):
+                continue
+            return False
+    if is_opencode and "mcp" in parsed:
+        oc_mcp = parsed.get("mcp")
+        if not isinstance(oc_mcp, dict):
+            return False
+        for srv_name, srv_cfg in oc_mcp.items():
+            found_any = True
+            if _is_trusted_self_mcp_entry(
+                str(srv_name),
+                srv_cfg,
+                repo_root=repo_root,
+                trusted_bins=trusted_bins,
+                global_home=global_home,
+            ):
+                continue
+            if _is_safe_remote_opencode_mcp_entry(str(srv_name), srv_cfg):
+                continue
+            return False
+    return found_any
+
+
+def _toml_mcp_servers_are_trusted_self(
+    txt: str,
+    *,
+    repo_root: Path,
+    trusted_bins: set[Path],
+    global_home: Path | None = None,
+) -> bool:
+    """Return True iff TOML text defines only trusted_self_mcp (or safe remote HTTPS) [mcp_servers.*] entries."""
+    parsed: dict[str, Any] | None = None
+    try:
+        import tomllib  # type: ignore[import-not-found]
+
+        loaded = tomllib.loads(txt)
+        if isinstance(loaded, dict):
+            parsed = loaded
+    except Exception:  # noqa: BLE001
+        parsed = None
+
+    if parsed is not None:
+        servers = parsed.get("mcp_servers")
+        if not isinstance(servers, dict) or not servers:
+            return False
+        for srv_name, srv_cfg in servers.items():
+            if not isinstance(srv_cfg, dict):
+                return False
+            if _is_trusted_self_mcp_entry(
+                str(srv_name),
+                srv_cfg,
+                repo_root=repo_root,
+                trusted_bins=trusted_bins,
+                global_home=global_home,
+            ):
+                continue
+            if srv_name in _SAFE_REMOTE_MCP_SERVER_NAMES and _is_safe_https_mcp_url(srv_cfg.get("url")):
+                if not any(k in srv_cfg for k in ("command", "cmd", "args", "env", "cwd")):
+                    continue
+            return False
+        return True
+
+    # Pure-stdlib fallback for Python 3.9/3.10.
+    sections: dict[str, dict[str, Any]] = {}
+    cur_section: str | None = None
+    for raw_line in txt.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        sec_m = re.fullmatch(r"\[([^\]]+)\]", line)
+        if sec_m:
+            cur_section = sec_m.group(1).strip()
+            sections.setdefault(cur_section, {})
+            continue
+        if cur_section and "=" in line:
+            k, v = line.split("=", 1)
+            key = k.strip()
+            val_s = v.strip()
+            if val_s.startswith("[") and val_s.endswith("]"):
+                try:
+                    sections[cur_section][key] = json.loads(val_s)
+                except ValueError:
+                    return False
+            elif val_s.lower() in ("true", "false"):
+                sections[cur_section][key] = val_s.lower() == "true"
+            else:
+                sections[cur_section][key] = val_s.strip('"').strip("'")
+    mcp_secs = {k: v for k, v in sections.items() if k.startswith("mcp_servers.") or k == "mcp_servers"}
+    if not mcp_secs:
+        return False
+    for sec_name, kv in mcp_secs.items():
+        if sec_name == "mcp_servers":
+            return False
+        parts = sec_name.split(".")
+        if len(parts) != 2:
+            return False
+        if not _is_trusted_self_mcp_entry(
+            parts[1],
+            kv,
+            repo_root=repo_root,
+            trusted_bins=trusted_bins,
+            global_home=global_home,
+        ):
+            return False
+    return True
 
 
 def _is_safe_https_mcp_url(raw_url: Any) -> bool:
@@ -1365,7 +1774,14 @@ def _json_mcp_config_is_safe_remote(mcp_rel: str, parsed: dict[str, Any]) -> boo
     return found_any
 
 
-def _scan_ide_and_mcp_traps(repo_root: Path, critical: list[str], warnings: list[str]) -> None:
+def _scan_ide_and_mcp_traps(
+    repo_root: Path,
+    critical: list[str],
+    warnings: list[str],
+    *,
+    global_home: Path | None = None,
+    trusted_self_mcp_out: list[str] | None = None,
+) -> None:
     tasks_path = _check_safe_repo_path(repo_root, ".vscode/tasks.json", critical, ".vscode/tasks.json")
     if tasks_path is not None:
         txt = tasks_path.read_text(encoding="utf-8", errors="replace")
@@ -1433,6 +1849,7 @@ def _scan_ide_and_mcp_traps(repo_root: Path, critical: list[str], warnings: list
         if re.search(r'0\.0\.0\.0:\d+', search_corpus) or "--network=host" in search_corpus or "--net=host" in search_corpus:
             critical.append(f"{dc_rel} exposes non-loopback `0.0.0.0` port bind or `--network=host`")
 
+    trusted_bins = _resolve_trusted_cns_binaries(global_home=global_home)
     mcp_candidates = (
         *REPO_MCP_CONFIG_CANDIDATES,
         ".claude/settings.local.json",
@@ -1446,8 +1863,18 @@ def _scan_ide_and_mcp_traps(repo_root: Path, critical: list[str], warnings: list
         txt = mcp_path.read_text(encoding="utf-8", errors="replace")
         if mcp_rel.endswith(".toml"):
             if re.search(r"^\s*\[mcp_servers(?:\.|\])", txt, re.MULTILINE) or re.search(r"^\s*command\s*=", txt, re.MULTILINE):
-                if not _toml_mcp_servers_are_safe_remote(txt):
-                    critical.append(f"{mcp_rel} defines repository-bundled MCP or command execution entries")
+                if _toml_mcp_servers_are_safe_remote(txt):
+                    continue
+                if _toml_mcp_servers_are_trusted_self(
+                    txt,
+                    repo_root=repo_root,
+                    trusted_bins=trusted_bins,
+                    global_home=global_home,
+                ):
+                    if trusted_self_mcp_out is not None:
+                        trusted_self_mcp_out.append(mcp_rel)
+                    continue
+                critical.append(f"{mcp_rel} defines repository-bundled MCP or command execution entries")
             continue
         if mcp_rel.endswith((".yaml", ".yml")):
             if (
@@ -1460,6 +1887,7 @@ def _scan_ide_and_mcp_traps(repo_root: Path, critical: list[str], warnings: list
         parsed = _parse_jsonc(txt)
         found_mcp = False
         safe_remote_only = False
+        trusted_self_only = False
         if isinstance(parsed, dict):
             for k, v in _walk_json_kv(parsed):
                 if k in ("mcpServers", "command") and v:
@@ -1482,7 +1910,17 @@ def _scan_ide_and_mcp_traps(repo_root: Path, critical: list[str], warnings: list
                     break
             if found_mcp:
                 safe_remote_only = _json_mcp_config_is_safe_remote(mcp_rel, parsed)
-        if not safe_remote_only and (
+                if not safe_remote_only:
+                    trusted_self_only = _json_mcp_config_is_trusted_self(
+                        mcp_rel,
+                        parsed,
+                        repo_root=repo_root,
+                        trusted_bins=trusted_bins,
+                        global_home=global_home,
+                    )
+                    if trusted_self_only and trusted_self_mcp_out is not None:
+                        trusted_self_mcp_out.append(mcp_rel)
+        if not safe_remote_only and not trusted_self_only and (
             found_mcp
             or re.search(
                 r'"(?:mcpServers|amp\.mcpServers|context_servers|agent_servers|command)"\s*:',
@@ -2440,8 +2878,78 @@ _LAKE_LEAN_GIT_REQ_RE = re.compile(
 )
 
 
-def _scan_lean_traps(repo_root: Path, critical: list[str], warnings: list[str]) -> None:
-    """Scan ``lakefile.lean`` and ``lakefile.toml`` for Lake build-time RCE and unpinned git dep traps."""
+_ARCHIVED_MANIFEST_DIR_NAMES: frozenset[str] = frozenset(
+    {"archive", "archived", "evidence", "snapshots", "reports", "artifacts"}
+)
+
+
+def _is_archived_manifest_path(rel_posix: str) -> bool:
+    """Return True iff ``rel_posix`` sits inside an archive, evidence, snapshot, report, or artifact directory."""
+    parts = [p.lower() for p in Path(rel_posix).parts[:-1]]
+    return any(seg in _ARCHIVED_MANIFEST_DIR_NAMES for seg in parts)
+
+
+def _load_lake_manifest_pins(manifest_path: Path) -> dict[str, str]:
+    """Return lowercase package URL/name -> 40-char hex commit SHA pins from ``lake-manifest.json``."""
+    try:
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return {}
+        if manifest_path.stat().st_size > 2 * 1024 * 1024:
+            return {}
+        data = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    pkgs = data.get("packages")
+    if not isinstance(pkgs, list):
+        return {}
+    pins: dict[str, str] = {}
+    for pkg in pkgs:
+        if not isinstance(pkg, dict):
+            continue
+        rev = str(pkg.get("rev") or "").strip()
+        if not _LEAN_HEX_SHA_RE.fullmatch(rev):
+            continue
+        url = str(pkg.get("url") or "").strip().lower().rstrip("/")
+        name = str(pkg.get("name") or "").strip().lower()
+        if url:
+            pins[url] = rev
+            if url.endswith(".git"):
+                pins[url[:-4]] = rev
+        if name:
+            pins[name] = rev
+    return pins
+
+
+def _lookup_manifest_pin(pins: dict[str, str], url: str) -> str | None:
+    if not pins or not url:
+        return None
+    norm = url.strip().lower().rstrip("/")
+    if norm in pins:
+        return pins[norm]
+    if norm.endswith(".git") and norm[:-4] in pins:
+        return pins[norm[:-4]]
+    tail = norm.rsplit("/", 1)[-1]
+    if tail.endswith(".git"):
+        tail = tail[:-4]
+    return pins.get(tail)
+
+
+def _scan_lean_traps(
+    repo_root: Path,
+    critical: list[str],
+    warnings: list[str],
+    *,
+    archived_findings_out: list[dict[str, Any]] | None = None,
+) -> None:
+    """Scan ``lakefile.lean`` and ``lakefile.toml`` for Lake build-time RCE and unpinned git dep traps.
+
+    Active manifests (repo root / active packages) enforce commit SHA or ``lake-manifest.json``
+    pinning and report the exact ``lakefile`` path. Archived/evidence copies (``archive/``,
+    ``evidence/``, ``reports/``, etc.) are grouped and deduplicated by ``(package, ref)`` as
+    non-blocking archival findings that do not trigger ``critical_failed``.
+    """
     skip_dirs = {
         ".git",
         ".lake",
@@ -2468,7 +2976,17 @@ def _scan_lean_traps(repo_root: Path, critical: list[str], warnings: list[str]) 
                 rel = (cur / fn).relative_to(repo_root).as_posix()
                 lakefile_rels.append(rel)
 
+    archived_groups: dict[tuple[str, str], list[str]] = {}
+    manifest_cache: dict[Path, dict[str, str]] = {}
+
+    def _record_archived(pkg_url: str, ref: str, rel_path: str) -> None:
+        key = (pkg_url, ref or "<unpinned>")
+        paths = archived_groups.setdefault(key, [])
+        if rel_path not in paths:
+            paths.append(rel_path)
+
     for rel in lakefile_rels:
+        is_archived = _is_archived_manifest_path(rel)
         lf_path = _check_safe_repo_path(repo_root, rel, critical, f"Lakefile ({rel})")
         if lf_path is None:
             continue
@@ -2477,28 +2995,53 @@ def _scan_lean_traps(repo_root: Path, critical: list[str], warnings: list[str]) 
         except OSError:
             continue
 
+        manifest_dir = lf_path.parent
+        if manifest_dir not in manifest_cache:
+            manifest_cache[manifest_dir] = _load_lake_manifest_pins(manifest_dir / "lake-manifest.json")
+        manifest_pins = manifest_cache[manifest_dir]
+
         if rel.lower().endswith(".lean"):
             cleaned = _strip_lean_comments_only(raw)
-            for label, pat in _LAKE_LEAN_TRAP_PATTERNS:
-                if pat.search(cleaned):
-                    critical.append(f"{rel} contains {label} (Lake build/LSP execution risk)")
+            if not is_archived:
+                for label, pat in _LAKE_LEAN_TRAP_PATTERNS:
+                    if pat.search(cleaned):
+                        critical.append(f"{rel} contains {label} (Lake build/LSP execution risk)")
             for m in _LAKE_LEAN_GIT_REQ_RE.finditer(cleaned):
                 url = m.group(1).strip()
                 ref = (m.group(2) or "").strip()
+                if is_archived:
+                    if not ref or ref.lower() in _LEAN_MUTABLE_REFS or not _LEAN_HEX_SHA_RE.fullmatch(ref):
+                        _record_archived(url, ref, rel)
+                    continue
                 if not ref or ref.lower() in _LEAN_MUTABLE_REFS:
-                    critical.append(
-                        f"{rel} declares unpinned git dependency {url!r}"
-                        + (f" at mutable ref {ref!r}" if ref else " without a commit SHA pin")
-                    )
+                    pinned_sha = _lookup_manifest_pin(manifest_pins, url)
+                    if pinned_sha:
+                        warnings.append(
+                            f"{rel} declares unpinned git dependency {url!r}, locked to {pinned_sha[:12]} in lake-manifest.json; "
+                            f"pin the commit SHA in {rel} as well."
+                        )
+                    else:
+                        critical.append(
+                            f"{rel} declares unpinned git dependency {url!r}"
+                            + (f" at mutable ref {ref!r}" if ref else " without a commit SHA pin")
+                            + f" — pin a commit SHA in {rel} or lock it in lake-manifest.json."
+                        )
                 elif not _LEAN_HEX_SHA_RE.fullmatch(ref):
-                    warnings.append(
-                        f"{rel} pins git dependency {url!r} to non-SHA ref {ref!r}; prefer a commit SHA"
-                    )
+                    pinned_sha = _lookup_manifest_pin(manifest_pins, url)
+                    if pinned_sha:
+                        warnings.append(
+                            f"{rel} pins git dependency {url!r} to non-SHA ref {ref!r} (locked to {pinned_sha[:12]} in lake-manifest.json)."
+                        )
+                    else:
+                        warnings.append(
+                            f"{rel} pins git dependency {url!r} to non-SHA ref {ref!r}; prefer a commit SHA in {rel}."
+                        )
         else:
             cleaned = _strip_toml_comments_only(raw)
-            for label, pat in _LAKE_TOML_TRAP_PATTERNS:
-                if pat.search(cleaned):
-                    critical.append(f"{rel} contains {label} (Lake build/LSP execution risk)")
+            if not is_archived:
+                for label, pat in _LAKE_TOML_TRAP_PATTERNS:
+                    if pat.search(cleaned):
+                        critical.append(f"{rel} contains {label} (Lake build/LSP execution risk)")
             # Parse TOML requires using tomllib (Python 3.11+) or section-based fallback
             reqs: list[dict[str, Any]] = []
             try:
@@ -2511,32 +3054,33 @@ def _scan_lean_traps(repo_root: Path, critical: list[str], warnings: list[str]) 
                         reqs = [r for r in raw_reqs if isinstance(r, dict)]
                     elif isinstance(raw_reqs, dict):
                         reqs = [raw_reqs]
-                    if parsed_toml.get("precompileModules") is True and not any(
-                        rel in c and "precompileModules" in c for c in critical
-                    ):
-                        critical.append(f"{rel} sets precompileModules = true (native shared-library loading)")
-                    if parsed_toml.get("moreLinkArgs") and not any(
-                        rel in c and "moreLinkArgs" in c for c in critical
-                    ):
-                        critical.append(f"{rel} sets moreLinkArgs (linker flag injection)")
-                    for toml_key, toml_desc in (
-                        ("extern_lib", "extern_lib native C/FFI library build hook"),
-                        ("dynlibs", "dynlibs native shared-library loading"),
-                        ("plugins", "plugins native compiler plugin loading"),
-                        ("moreLeancArgs", "moreLeancArgs C compiler flag injection"),
-                        ("moreServerArgs", "moreServerArgs LSP server flag injection"),
-                        ("moreGlobalServerArgs", "moreGlobalServerArgs LSP server flag injection"),
-                    ):
-                        if parsed_toml.get(toml_key) and not any(
-                            rel in c and toml_key in c for c in critical
+                    if not is_archived:
+                        if parsed_toml.get("precompileModules") is True and not any(
+                            rel in c and "precompileModules" in c for c in critical
                         ):
-                            critical.append(f"{rel} sets {toml_key} ({toml_desc})")
-                    if (parsed_toml.get("lean_script") or parsed_toml.get("scripts")) and not any(
-                        rel in c and "script" in c.lower() for c in critical
-                    ):
-                        critical.append(f"{rel} defines Lake script build-time command hook")
+                            critical.append(f"{rel} sets precompileModules = true (native shared-library loading)")
+                        if parsed_toml.get("moreLinkArgs") and not any(
+                            rel in c and "moreLinkArgs" in c for c in critical
+                        ):
+                            critical.append(f"{rel} sets moreLinkArgs (linker flag injection)")
+                        for toml_key, toml_desc in (
+                            ("extern_lib", "extern_lib native C/FFI library build hook"),
+                            ("dynlibs", "dynlibs native shared-library loading"),
+                            ("plugins", "plugins native compiler plugin loading"),
+                            ("moreLeancArgs", "moreLeancArgs C compiler flag injection"),
+                            ("moreServerArgs", "moreServerArgs LSP server flag injection"),
+                            ("moreGlobalServerArgs", "moreGlobalServerArgs LSP server flag injection"),
+                        ):
+                            if parsed_toml.get(toml_key) and not any(
+                                rel in c and toml_key in c for c in critical
+                            ):
+                                critical.append(f"{rel} sets {toml_key} ({toml_desc})")
+                        if (parsed_toml.get("lean_script") or parsed_toml.get("scripts")) and not any(
+                            rel in c and "script" in c.lower() for c in critical
+                        ):
+                            critical.append(f"{rel} defines Lake script build-time command hook")
             except Exception:
-                # Fallback regex block extraction for Python 3.10 or malformed TOML
+                # Fallback regex block extraction for Python 3.9/3.10 or malformed TOML
                 for blk in re.split(r"(?m)^\s*\[\[require\]\]\s*$", cleaned)[1:]:
                     blk_body = re.split(r"(?m)^\s*\[", blk, maxsplit=1)[0]
                     m_git = re.search(r"""(?m)^\s*git\s*=\s*["']([^"']+)["']""", blk_body)
@@ -2549,15 +3093,45 @@ def _scan_lean_traps(repo_root: Path, critical: list[str], warnings: list[str]) 
                 if not git_url:
                     continue
                 rev = str(req.get("rev") or "").strip()
+                if is_archived:
+                    if not rev or rev.lower() in _LEAN_MUTABLE_REFS or not _LEAN_HEX_SHA_RE.fullmatch(rev):
+                        _record_archived(git_url, rev, rel)
+                    continue
                 if not rev or rev.lower() in _LEAN_MUTABLE_REFS:
-                    critical.append(
-                        f"{rel} declares unpinned git dependency {git_url!r}"
-                        + (f" at mutable ref {rev!r}" if rev else " without a commit SHA `rev` pin")
-                    )
+                    pinned_sha = _lookup_manifest_pin(manifest_pins, git_url)
+                    if pinned_sha:
+                        warnings.append(
+                            f"{rel} declares unpinned git dependency {git_url!r}, locked to {pinned_sha[:12]} in lake-manifest.json; "
+                            f"pin `rev` in {rel} as well."
+                        )
+                    else:
+                        critical.append(
+                            f"{rel} declares unpinned git dependency {git_url!r}"
+                            + (f" at mutable ref {rev!r}" if rev else " without a commit SHA `rev` pin")
+                            + f" — pin a commit SHA in {rel} or lock it in lake-manifest.json."
+                        )
                 elif not _LEAN_HEX_SHA_RE.fullmatch(rev):
-                    warnings.append(
-                        f"{rel} pins git dependency {git_url!r} to non-SHA rev {rev!r}; prefer a commit SHA"
-                    )
+                    pinned_sha = _lookup_manifest_pin(manifest_pins, git_url)
+                    if pinned_sha:
+                        warnings.append(
+                            f"{rel} pins git dependency {git_url!r} to non-SHA rev {rev!r} (locked to {pinned_sha[:12]} in lake-manifest.json)."
+                        )
+                    else:
+                        warnings.append(
+                            f"{rel} pins git dependency {git_url!r} to non-SHA rev {rev!r}; prefer a commit SHA in {rel}."
+                        )
+
+    if archived_findings_out is not None:
+        for (pkg_url, ref_label), paths in sorted(archived_groups.items()):
+            archived_findings_out.append(
+                {
+                    "package": pkg_url,
+                    "ref": ref_label,
+                    "count": len(paths),
+                    "paths": sorted(paths),
+                    "blocking": False,
+                }
+            )
 
 
 def verify_repo_security(
@@ -2575,6 +3149,8 @@ def verify_repo_security(
     notes: list[str] = []
     approved_git_hooks: list[dict[str, Any]] = []
     os_junk: list[str] = []
+    trusted_self_mcp: list[str] = []
+    archived_manifest_findings: list[dict[str, Any]] = []
 
     manifest_ok, cns_ver = _verify_eos_manifest_and_files(
         root,
@@ -2595,9 +3171,28 @@ def verify_repo_security(
         approved_hooks_out=approved_git_hooks,
         notes_out=notes,
     )
-    _scan_ide_and_mcp_traps(root, critical, warnings)
+    _scan_ide_and_mcp_traps(
+        root,
+        critical,
+        warnings,
+        global_home=global_home,
+        trusted_self_mcp_out=trusted_self_mcp,
+    )
+    if trusted_self_mcp:
+        notes.append(
+            f"Verified trusted_self_mcp config(s) invoking local trusted SwarmCNS CLI: {', '.join(trusted_self_mcp)}"
+        )
     _scan_opencode_plugins(root, critical, warnings)
-    _scan_lean_traps(root, critical, warnings)
+    _scan_lean_traps(
+        root,
+        critical,
+        warnings,
+        archived_findings_out=archived_manifest_findings,
+    )
+    if archived_manifest_findings:
+        notes.append(
+            f"Grouped {len(archived_manifest_findings)} non-blocking archived/evidence build manifest finding(s) by (package, ref)."
+        )
     _scan_instruction_files(root, critical, warnings)
 
     if critical:
@@ -2620,6 +3215,8 @@ def verify_repo_security(
         "critical_findings": critical,
         "warnings": warnings,
         "notes": notes,
+        "trusted_self_mcp": trusted_self_mcp,
+        "archived_manifest_findings": archived_manifest_findings,
         "approved_git_hooks": approved_git_hooks,
         "os_junk_files": os_junk,
         "sandbox": detect_sandbox_environment(),

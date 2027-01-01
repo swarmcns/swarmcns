@@ -8,6 +8,12 @@ license: Apache-2.0
 
 Use inside SwarmCNS-managed repos (`specs/CNS_HOME.md`, `<EPIC>/_cns/`, `cns/epic.py`, or `framework/epic.py`). External/multi-user repos use `~/.cns/bin/cns --repo <path>` after `~/.cns/bin/cns verify-repo --strict --repo <path>`.
 
+**CLI resolution order (thin-repo & non-interactive shells):**
+1. Configured repo `tool_path` wrapper in `cns/cns_repo_config.yaml` (if present).
+2. Explicit `~/.cns/bin/cns` (never falsely prompt to install when this exists).
+3. Vendored `python3 cns/epic.py`.
+4. Legacy `python3 eos/epic.py` (with automatic `_eos/` dual-read).
+
 ## 1. Rehydrate First
 - **Wrong-Repo Stop Guard:** Verify `git rev-parse --show-toplevel` and `specs/CNS_HOME.md` match the target repo/epic before any edit or command.
 - Read pause state, handoff, epic `_cns/STATE.md`, append-only `_cns/DECISIONS.md` (`D-YYYYMMDD-NN`), and target card:

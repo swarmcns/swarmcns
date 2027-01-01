@@ -294,11 +294,23 @@ def _parse_mcp_command_and_args(
     return raw_command, cli_args
 
 
-def _build_resolved_mcp_bytes(mcp_bytes: bytes, resolved_cli_path: Path) -> bytes:
+def _build_resolved_mcp_bytes(
+    mcp_bytes: bytes,
+    resolved_cli_path: Path,
+    *,
+    server_name: str = "cns",
+    repo_root: Path | None = None,
+    profile: str | None = None,
+) -> bytes:
     command, args = _parse_mcp_command_and_args(mcp_bytes, resolved_cli_path=resolved_cli_path)
+    if repo_root is not None:
+        eff_profile = profile or "readonly"
+        args = ["mcp", "serve", "--repo", str(repo_root.resolve()), "--profile", eff_profile]
+    elif profile is not None:
+        args = ["mcp", "serve", "--profile", profile]
     payload = {
         "mcpServers": {
-            "cns": {
+            server_name: {
                 "command": command,
                 "args": args,
             }
@@ -307,12 +319,23 @@ def _build_resolved_mcp_bytes(mcp_bytes: bytes, resolved_cli_path: Path) -> byte
     return (json.dumps(payload, indent=2) + "\n").encode("utf-8")
 
 
-def _build_codex_toml_snippet(mcp_bytes: bytes) -> bytes:
+def _extract_mcp_server_entry(mcp_bytes: bytes) -> tuple[str, str, list[str]]:
+    cfg = json.loads(mcp_bytes.decode("utf-8"))
+    servers = cfg.get("mcpServers", {}) if isinstance(cfg, dict) else {}
+    for sname in ("swarmcns", "cns", "eos"):
+        if sname in servers and isinstance(servers[sname], dict):
+            ent = servers[sname]
+            return sname, str(ent.get("command", "~/.cns/bin/cns")), [str(a) for a in ent.get("args", ["mcp", "serve", "--profile", "readonly"])]
     command, args = _parse_mcp_command_and_args(mcp_bytes)
+    return "cns", command, args
+
+
+def _build_codex_toml_snippet(mcp_bytes: bytes) -> bytes:
+    srv_name, command, args = _extract_mcp_server_entry(mcp_bytes)
     args_toml = ", ".join(json.dumps(a) for a in args)
     text = (
-        "# SwarmCNS Chief of Staff stdio MCP server snippet (add to ~/.codex/config.toml)\n"
-        "[mcp_servers.cns]\n"
+        "# SwarmCNS stdio MCP server snippet (add to ~/.codex/config.toml)\n"
+        f"[mcp_servers.{srv_name}]\n"
         f"command = {json.dumps(command)}\n"
         f"args = [{args_toml}]\n"
     )
@@ -320,10 +343,10 @@ def _build_codex_toml_snippet(mcp_bytes: bytes) -> bytes:
 
 
 def _build_opencode_mcp_snippet(mcp_bytes: bytes) -> bytes:
-    command, args = _parse_mcp_command_and_args(mcp_bytes)
+    srv_name, command, args = _extract_mcp_server_entry(mcp_bytes)
     payload = {
         "mcp": {
-            "cns": {
+            srv_name: {
                 "type": "local",
                 "command": [command, *args],
                 "enabled": True,
@@ -334,10 +357,10 @@ def _build_opencode_mcp_snippet(mcp_bytes: bytes) -> bytes:
 
 
 def _build_zed_mcp_snippet(mcp_bytes: bytes) -> bytes:
-    command, args = _parse_mcp_command_and_args(mcp_bytes)
+    srv_name, command, args = _extract_mcp_server_entry(mcp_bytes)
     payload = {
         "context_servers": {
-            "cns": {
+            srv_name: {
                 "command": {
                     "path": command,
                     "args": args,
@@ -349,13 +372,13 @@ def _build_zed_mcp_snippet(mcp_bytes: bytes) -> bytes:
 
 
 def _build_goose_mcp_yaml_snippet(mcp_bytes: bytes) -> bytes:
-    command, args = _parse_mcp_command_and_args(mcp_bytes)
+    srv_name, command, args = _extract_mcp_server_entry(mcp_bytes)
     args_lines = "\n".join(f"      - {json.dumps(a)}" for a in args)
     text = (
-        "# SwarmCNS Chief of Staff stdio MCP extension snippet (merge into ~/.config/goose/config.yaml)\n"
+        "# SwarmCNS stdio MCP extension snippet (merge into ~/.config/goose/config.yaml)\n"
         "extensions:\n"
-        "  cns:\n"
-        '    name: "cns"\n'
+        f"  {srv_name}:\n"
+        f'    name: "{srv_name}"\n'
         '    type: "stdio"\n'
         "    enabled: true\n"
         f"    cmd: {json.dumps(command)}\n"
@@ -366,11 +389,11 @@ def _build_goose_mcp_yaml_snippet(mcp_bytes: bytes) -> bytes:
 
 
 def _build_goose_mcp_json_snippet(mcp_bytes: bytes) -> bytes:
-    command, args = _parse_mcp_command_and_args(mcp_bytes)
+    srv_name, command, args = _extract_mcp_server_entry(mcp_bytes)
     payload = {
         "extensions": {
-            "cns": {
-                "name": "cns",
+            srv_name: {
+                "name": srv_name,
                 "type": "stdio",
                 "enabled": True,
                 "cmd": command,
@@ -382,16 +405,299 @@ def _build_goose_mcp_json_snippet(mcp_bytes: bytes) -> bytes:
 
 
 def _build_amp_mcp_snippet(mcp_bytes: bytes) -> bytes:
-    command, args = _parse_mcp_command_and_args(mcp_bytes)
+    srv_name, command, args = _extract_mcp_server_entry(mcp_bytes)
     payload = {
         "amp.mcpServers": {
-            "cns": {
+            srv_name: {
                 "command": command,
                 "args": args,
             }
         }
     }
     return (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+
+
+def build_repo_mcp_config(
+    target: str,
+    repo_root: Path | str,
+    *,
+    profile: str = "readonly",
+    server_name: str = "swarmcns",
+    cli_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Generate standardized repo-scoped MCP config for ``target`` (server ``swarmcns``, ``--repo``, default ``readonly``)."""
+    resolved_repo = Path(repo_root).expanduser().resolve()
+    eff_cli = Path(cli_path).expanduser() if cli_path is not None else (_resolve_eos_home() / "bin" / "cns")
+    args = ["mcp", "serve", "--repo", str(resolved_repo), "--profile", profile]
+    raw = json.dumps({"mcpServers": {server_name: {"command": str(eff_cli), "args": args}}}).encode("utf-8")
+    if target == "codex":
+        return {"format": "toml", "server_name": server_name, "profile": profile, "content": _build_codex_toml_snippet(raw).decode("utf-8")}
+    if target == "opencode":
+        return {"format": "json", "server_name": server_name, "profile": profile, "content": _build_opencode_mcp_snippet(raw).decode("utf-8")}
+    if target == "zed":
+        return {"format": "json", "server_name": server_name, "profile": profile, "content": _build_zed_mcp_snippet(raw).decode("utf-8")}
+    if target == "goose":
+        return {"format": "yaml", "server_name": server_name, "profile": profile, "content": _build_goose_mcp_yaml_snippet(raw).decode("utf-8")}
+    if target == "amp":
+        return {"format": "json", "server_name": server_name, "profile": profile, "content": _build_amp_mcp_snippet(raw).decode("utf-8")}
+    return {
+        "format": "json",
+        "server_name": server_name,
+        "profile": profile,
+        "content": json.dumps({"mcpServers": {server_name: {"command": str(eff_cli), "args": args}}}, indent=2) + "\n",
+    }
+
+
+def _extract_profile_from_args(args: list[str] | Any) -> str:
+    if not isinstance(args, list):
+        return "unknown"
+    for idx, tok in enumerate(args):
+        s = str(tok)
+        if s == "--profile" and idx + 1 < len(args):
+            return str(args[idx + 1])
+        if s.startswith("--profile="):
+            return s.split("=", 1)[1]
+    return "default"
+
+
+def detect_project_mcp_registrations(
+    repo_root: Path | str,
+    *,
+    server_names: tuple[str, ...] = ("swarmcns", "cns", "eos"),
+) -> list[dict[str, Any]]:
+    """Detect existing project-scoped SwarmCNS MCP registrations before suggesting global appends."""
+    root = Path(repo_root).expanduser().resolve()
+    regs: list[dict[str, Any]] = []
+    candidates = (
+        ".mcp.json",
+        ".codex/config.toml",
+        ".cursor/mcp.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".vscode/mcp.json",
+        "opencode.json",
+        ".opencode/opencode.json",
+        ".roo/mcp.json",
+        ".cline/mcp.json",
+        ".zed/settings.json",
+        ".amp/settings.json",
+    )
+    for rel in candidates:
+        p = root / rel
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            raw = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if rel.endswith(".toml"):
+            for sname in server_names:
+                if re.search(rf"^\s*\[mcp_servers\.{re.escape(sname)}\]", raw, re.MULTILINE):
+                    prof_m = re.search(r'--profile["\s,=]+([A-Za-z0-9_]+)', raw)
+                    regs.append(
+                        {
+                            "path": rel,
+                            "scope": "project",
+                            "server_name": sname,
+                            "profile": prof_m.group(1) if prof_m else "default",
+                        }
+                    )
+            continue
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        for container_key in ("mcpServers", "mcp", "context_servers", "amp.mcpServers", "servers"):
+            cont = parsed.get(container_key)
+            if not isinstance(cont, dict):
+                continue
+            for sname in server_names:
+                if sname in cont and isinstance(cont[sname], dict):
+                    ent = cont[sname]
+                    raw_args = ent.get("args") if isinstance(ent.get("args"), list) else (
+                        ent.get("command")[1:] if isinstance(ent.get("command"), list) else []
+                    )
+                    regs.append(
+                        {
+                            "path": rel,
+                            "scope": "project",
+                            "server_name": sname,
+                            "profile": _extract_profile_from_args(raw_args),
+                        }
+                    )
+    return regs
+
+
+def _detect_global_mcp_registration(
+    target: str,
+    prefix: Path,
+    *,
+    home_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    eff_home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
+    candidates: list[Path] = []
+    if target == "claude":
+        candidates.append(eff_home / ".claude.json")
+        candidates.append(prefix.parent / ".claude.json")
+    elif target == "codex":
+        candidates.append(prefix / "config.toml")
+        candidates.append(eff_home / ".codex" / "config.toml")
+    elif target == "cursor":
+        candidates.append(prefix / "mcp.json")
+    elif target == "antigravity":
+        candidates.append(prefix / "plugins" / "cns" / "mcp_config.json")
+    elif target == "opencode":
+        candidates.append(prefix / "opencode.json")
+    elif target == "zed":
+        candidates.append(prefix / "settings.json")
+    elif target == "amp":
+        candidates.append(prefix / "settings.json")
+
+    seen: set[Path] = set()
+    for p in candidates:
+        try:
+            if p.is_symlink() or not p.is_file():
+                continue
+            res_p = p.resolve()
+        except OSError:
+            continue
+        if res_p in seen:
+            continue
+        seen.add(res_p)
+        try:
+            raw = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if p.suffix == ".toml":
+            for sname in ("swarmcns", "cns", "eos"):
+                if re.search(rf"^\s*\[mcp_servers\.{re.escape(sname)}\]", raw, re.MULTILINE):
+                    prof_m = re.search(r'--profile["\s,=]+([A-Za-z0-9_]+)', raw)
+                    return {
+                        "path": str(p),
+                        "scope": "global",
+                        "server_name": sname,
+                        "profile": prof_m.group(1) if prof_m else "default",
+                    }
+        else:
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            for ckey in ("mcpServers", "mcp", "context_servers", "amp.mcpServers"):
+                cont = parsed.get(ckey)
+                if not isinstance(cont, dict):
+                    continue
+                for sname in ("swarmcns", "cns", "eos"):
+                    if sname in cont and isinstance(cont[sname], dict):
+                        ent = cont[sname]
+                        raw_args = ent.get("args") if isinstance(ent.get("args"), list) else (
+                            ent.get("command")[1:] if isinstance(ent.get("command"), list) else []
+                        )
+                        return {
+                            "path": str(p),
+                            "scope": "global",
+                            "server_name": sname,
+                            "profile": _extract_profile_from_args(raw_args),
+                        }
+    return None
+
+
+def _has_agents_md_import_line(text: str) -> bool:
+    in_fence = False
+    for raw in text.splitlines():
+        s = raw.lstrip()
+        if s.startswith("```") or s.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if re.search(r"(?:^|\s)@(?:\./)?AGENTS\.md\b", raw):
+            return True
+    return False
+
+
+def build_activation_matrix(
+    target: str,
+    *,
+    prefix: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Emit 5-part IDE Activation Matrix with explicit activation state."""
+    eff_prefix = Path(prefix).expanduser().resolve() if prefix is not None else _default_prefix(target).expanduser().resolve()
+    eff_repo = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+
+    if target == "antigravity":
+        install_dir = eff_prefix / "plugins" / "cns"
+        files_installed = (install_dir / "plugin.json").is_file()
+        skills_discoverable = (install_dir / "skills" / "cns-workflow" / "SKILL.md").is_file()
+    elif target == "herdr":
+        install_dir = eff_prefix / "plugins" / "swarmcns.cns"
+        files_installed = (install_dir / "herdr-plugin.toml").is_file()
+        skills_discoverable = (install_dir / "SKILL.md").is_file()
+    else:
+        install_dir = eff_prefix
+        files_installed = (eff_prefix / ".cns-plugin.json").is_file() or (eff_prefix / ".eos-plugin.json").is_file()
+        skills_discoverable = (eff_prefix / "skills" / "cns-workflow" / "SKILL.md").is_file()
+
+    project_regs = detect_project_mcp_registrations(eff_repo) if eff_repo is not None else []
+    global_reg = _detect_global_mcp_registration(target, eff_prefix, home_dir=home_dir)
+    if project_regs:
+        mcp_registered: str | bool = "project"
+        privilege_profile = str(project_regs[0].get("profile") or "default")
+    elif global_reg is not None:
+        mcp_registered = "global"
+        privilege_profile = str(global_reg.get("profile") or "default")
+    else:
+        mcp_registered = False
+        privilege_profile = "none"
+
+    rules_wired = False
+    if eff_repo is not None and target in VALID_TARGETS:
+        spec = cns_clients.CLIENT_SPECS_BY_ID.get(target)
+        if spec is not None:
+            rfile = eff_repo / spec.repo_rule_path
+            if rfile.is_file() and not rfile.is_symlink():
+                try:
+                    rtxt = rfile.read_text(encoding="utf-8", errors="replace")
+                    rules_wired = (
+                        cns_clients.CNS_MARKER_START in rtxt
+                        or cns_clients.LEGACY_EOS_MARKER_START in rtxt
+                        or "SwarmCNS" in rtxt
+                    )
+                except OSError:
+                    rules_wired = False
+    elif target == "antigravity" and (install_dir / "rules" / "AGENTS.md").is_file():
+        rules_wired = True
+    elif target == "cursor" and (eff_prefix / "rules" / "cns.mdc").is_file():
+        rules_wired = True
+    elif target == "roo" and (eff_prefix / "rules" / "cns.md").is_file():
+        rules_wired = True
+
+    if files_installed and mcp_registered and skills_discoverable:
+        state = "active"
+    elif files_installed:
+        state = "installed_not_activated"
+    elif mcp_registered or rules_wired:
+        state = "missing_optional_bundle"
+    else:
+        state = "missing_optional_bundle"
+
+    return {
+        "target": target,
+        "files_installed": files_installed,
+        "mcp_registered": mcp_registered,
+        "rules_wired": rules_wired,
+        "skills_discoverable": skills_discoverable,
+        "privilege_profile": privilege_profile,
+        "state": state,
+        "project_mcp_registrations": project_regs,
+        "global_mcp_registration": global_reg,
+    }
 
 
 def _build_marker_rule_bytes(rules_bytes: bytes, existing_text: str = "") -> bytes:
@@ -406,6 +712,9 @@ def _plan_target_files(
     *,
     global_cli_path: Path | None = None,
     global_cli_installed: bool = False,
+    repo_root: Path | None = None,
+    profile: str | None = None,
+    server_name: str | None = None,
 ) -> tuple[Path, list[tuple[Path, bytes]], list[str]]:
     if not bundle_dir.is_dir():
         raise FileNotFoundError(f"Bundled plugin directory not found: {bundle_dir}")
@@ -436,7 +745,16 @@ def _plan_target_files(
 
     raw_mcp_bytes = _read_bundle_text(bundle_dir, "mcp_config.json")
     resolved_cli_path = global_cli_path if global_cli_path is not None else (_resolve_eos_home() / "bin" / "cns")
-    mcp_bytes = _build_resolved_mcp_bytes(raw_mcp_bytes, resolved_cli_path)
+    eff_server_name = server_name or ("swarmcns" if repo_root is not None else "cns")
+    eff_profile = profile if profile is not None else ("readonly" if repo_root is not None else None)
+    mcp_bytes = _build_resolved_mcp_bytes(
+        raw_mcp_bytes,
+        resolved_cli_path,
+        server_name=eff_server_name,
+        repo_root=repo_root,
+        profile=eff_profile,
+    )
+    project_regs = detect_project_mcp_registrations(repo_root) if repo_root is not None else []
     _read_bundle_text(bundle_dir, "skills/cns-workflow/SKILL.md")
     _read_bundle_text(bundle_dir, "skills/cns-govern/SKILL.md")
     bundle_skills = _load_bundle_skills(bundle_dir)
@@ -469,18 +787,30 @@ def _plan_target_files(
 
     if target == "claude":
         install_dir = prefix
-        slash_commands = _load_slash_commands()
+        # C-08: Install skills/ only for Claude (no duplicate commands/ shadowed by skills).
         planned = [
             (install_dir / "cns-mcp.snippet.json", mcp_bytes),
             *((install_dir / rel, data) for rel, data in bundle_skills),
-            *((install_dir / "commands" / cmd_name, cmd_bytes) for cmd_name, cmd_bytes in slash_commands),
             (install_dir / "cns-claude.snippet.md", rules_bytes),
             (install_dir / ".cns-plugin.json", _build_plugin_stamp_bytes(target, version)),
         ]
+        if project_regs:
+            mcp_step = (
+                f"Project-scoped MCP registration already detected in `{project_regs[0]['path']}` "
+                f"(server `{project_regs[0]['server_name']}`, profile `{project_regs[0]['profile']}`); no global append needed."
+            )
+        else:
+            mcp_add_repo = f" --repo {repo_root.resolve()}" if repo_root is not None else ""
+            mcp_add_prof = eff_profile or "readonly"
+            mcp_step = (
+                f"Register MCP via `.mcp.json`, `~/.claude.json`, or "
+                f"`claude mcp add {eff_server_name} -- {resolved_cli_path} mcp serve{mcp_add_repo} --profile {mcp_add_prof}` "
+                f"(snippet: `{install_dir / 'cns-mcp.snippet.json'}`)."
+            )
         next_steps = [
-            f"Merge {install_dir / 'cns-mcp.snippet.json'} into your Claude MCP config (`~/.claude.json` or `~/.claude/settings.json` -> `mcpServers`).",
-            f"Optionally import {install_dir / 'cns-claude.snippet.md'} into your Claude instructions without clobbering existing `CLAUDE.md`.",
-            f"{len(slash_commands)} native `/cns*` slash commands installed in `{install_dir / 'commands'}`.",
+            mcp_step,
+            f"Optionally import {install_dir / 'cns-claude.snippet.md'} into your Claude instructions (preserve `@AGENTS.md` on line 1 when `AGENTS.md` exists).",
+            f"Skills installed in `{install_dir / 'skills'}` (no duplicate `commands/`).",
         ]
         return install_dir, planned, next_steps
 
@@ -512,8 +842,15 @@ def _plan_target_files(
             (install_dir / "cns-agents.snippet.md", rules_bytes),
             (install_dir / ".cns-plugin.json", _build_plugin_stamp_bytes(target, version)),
         ]
+        if project_regs:
+            codex_mcp_step = (
+                f"Project-scoped MCP registration already detected in `{project_regs[0]['path']}` "
+                f"(server `{project_regs[0]['server_name']}`, profile `{project_regs[0]['profile']}`); no global append needed."
+            )
+        else:
+            codex_mcp_step = f"Append `{install_dir / 'cns-mcp.snippet.toml'}` to `{install_dir / 'config.toml'}`."
         next_steps = [
-            f"Append `{install_dir / 'cns-mcp.snippet.toml'}` to `{install_dir / 'config.toml'}`.",
+            codex_mcp_step,
             f"Optionally merge `{install_dir / 'cns-agents.snippet.md'}` into `{install_dir / 'AGENTS.md'}`.",
         ]
         return install_dir, planned, next_steps
@@ -641,6 +978,7 @@ def apply_repo_rule_for_target(
     if not dest.resolve().is_relative_to(resolved_repo):
         raise ValueError(f"Rule path escapes repository root: {dest}")
 
+    warnings: list[str] = []
     if spec.rule_mode == "dedicated" and target == "cursor":
         existing = dest.read_text(encoding="utf-8") if dest.is_file() else ""
         if existing:
@@ -650,6 +988,18 @@ def apply_repo_rule_for_target(
     else:
         existing = dest.read_text(encoding="utf-8") if dest.is_file() else ""
         new_text = cns_clients.apply_marker_rule(existing, rules_text)
+        # C-01 (P0 Safety): Never let CLAUDE.md shadow repo AGENTS.md.
+        if target == "claude":
+            agents_path = resolved_repo / "AGENTS.md"
+            has_agents = agents_path.is_file() and not agents_path.is_symlink()
+            if has_agents:
+                if not existing:
+                    new_text = "@AGENTS.md\n\n" + new_text.lstrip("\n")
+                elif not _has_agents_md_import_line(existing):
+                    warnings.append(
+                        "CLAUDE.md already exists alongside AGENTS.md without '@AGENTS.md'; "
+                        "existing rules were preserved, but add '@AGENTS.md' on line 1 so shared rules are not shadowed."
+                    )
 
     if not dry_run:
         _atomic_write_bytes(dest, new_text.encode("utf-8"), mode=0o644)
@@ -659,6 +1009,7 @@ def apply_repo_rule_for_target(
         "rule_file": str(dest),
         "rel_path": rule_rel,
         "dry_run": bool(dry_run),
+        "warnings": warnings,
     }
 
 
@@ -718,6 +1069,9 @@ def check_plugin_install(
     prefix: Path | str | None = None,
     bundle_dir: Path | None = None,
     cns_home: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    profile: str | None = None,
+    server_name: str | None = None,
 ) -> dict[str, Any]:
     """Verify installed SwarmCNS plugin files match the bundled source (SHA-256 + exec bits)."""
     if target not in ALL_INSTALL_TARGETS:
@@ -727,6 +1081,7 @@ def check_plugin_install(
     resolved_prefix = (
         Path(prefix).expanduser().resolve() if prefix is not None else _default_prefix(target).expanduser().resolve()
     )
+    eff_repo = Path(repo_root).expanduser().resolve() if repo_root is not None else None
     global_cli_path, global_cli_installed, global_cli_hint = _resolve_cli_status(cns_home)
     install_dir, planned, _next_steps = _plan_target_files(
         target,
@@ -734,6 +1089,9 @@ def check_plugin_install(
         src_bundle,
         global_cli_path=global_cli_path,
         global_cli_installed=global_cli_installed,
+        repo_root=eff_repo,
+        profile=profile,
+        server_name=server_name,
     )
     version = _load_herdr_bundle_version(src_bundle) if target == "herdr" else _load_bundle_version(src_bundle)
 
@@ -789,6 +1147,7 @@ def check_plugin_install(
         "global_cli_path": str(global_cli_path),
         "global_cli_installed": global_cli_installed,
         "global_cli_hint": global_cli_hint,
+        "activation_matrix": build_activation_matrix(target, prefix=resolved_prefix, repo_root=eff_repo),
         "message": message,
         "next_steps": (
             []
@@ -806,6 +1165,9 @@ def install_plugin(
     upgrade: bool = False,
     bundle_dir: Path | None = None,
     cns_home: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    profile: str | None = None,
+    server_name: str | None = None,
 ) -> dict[str, Any]:
     """Install or preview SwarmCNS plugin artifacts for ``target`` without clobbering user files."""
     if target not in ALL_INSTALL_TARGETS:
@@ -815,6 +1177,7 @@ def install_plugin(
     resolved_prefix = (
         Path(prefix).expanduser().resolve() if prefix is not None else _default_prefix(target).expanduser().resolve()
     )
+    eff_repo = Path(repo_root).expanduser().resolve() if repo_root is not None else None
     global_cli_path, global_cli_installed, global_cli_hint = _resolve_cli_status(cns_home)
 
     install_dir, planned, next_steps = _plan_target_files(
@@ -823,6 +1186,9 @@ def install_plugin(
         src_bundle,
         global_cli_path=global_cli_path,
         global_cli_installed=global_cli_installed,
+        repo_root=eff_repo,
+        profile=profile,
+        server_name=server_name,
     )
     planned_paths = [dest for dest, _data in planned]
 
@@ -896,6 +1262,7 @@ def install_plugin(
         "global_cli_path": str(global_cli_path),
         "global_cli_installed": global_cli_installed,
         "global_cli_hint": global_cli_hint,
+        "activation_matrix": build_activation_matrix(target, prefix=resolved_prefix, repo_root=eff_repo),
         "message": f"{status.capitalize()} SwarmCNS v{version} bundle for target '{target}' at {install_dir}.",
         "next_steps": next_steps,
     }
@@ -1128,9 +1495,21 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "optional repository root to also wire reversible repo-local EOS rule markers "
-            "(e.g. .clinerules, .roo/rules/cns.md, opencode.md, .rules, .goosehints, AGENTS.md)"
+            "optional repository root to also wire reversible repo-local SwarmCNS rule markers "
+            "(e.g. CLAUDE.md with @AGENTS.md, .clinerules, .roo/rules/cns.md, opencode.md, .rules, .goosehints, AGENTS.md) "
+            "and scope generated MCP snippets with --repo <project>"
         ),
+    )
+    ap.add_argument(
+        "--profile",
+        default=None,
+        help="optional MCP privilege profile for generated snippets (defaults to 'readonly' when --repo is passed)",
+    )
+    ap.add_argument(
+        "--server-name",
+        dest="server_name",
+        default=None,
+        help="optional MCP server name for generated snippets (defaults to 'swarmcns' when --repo is passed)",
     )
     ap.add_argument(
         "--cns-home",
@@ -1251,12 +1630,24 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
         upgrade=args.upgrade,
         cns_home=args.cns_home,
+        repo_root=args.repo,
+        profile=args.profile,
+        server_name=args.server_name,
     )
     if args.repo is not None and result.get("ok"):
         try:
             repo_rule_res = apply_repo_rule_for_target(args.target, args.repo, dry_run=args.dry_run)
             result["repo_rule"] = repo_rule_res
             result.setdefault("files", []).append(repo_rule_res["rule_file"])
+            if repo_rule_res.get("warnings"):
+                result.setdefault("warnings", []).extend(repo_rule_res["warnings"])
+            # Refresh activation matrix after repo rule wiring
+            result["activation_matrix"] = build_activation_matrix(
+                args.target,
+                prefix=result["prefix"],
+                repo_root=args.repo,
+                home_dir=args.home_dir,
+            )
         except (OSError, ValueError) as exc:
             result = {
                 "ok": False,

@@ -6060,7 +6060,11 @@ def run_doctor(
             path=f"{f.get('file')}:{f.get('line', 1)}",
             summary=str(f.get("summary") or ""),
             recommendation=str(f.get("recommendation") or ""),
-            details={"excerpt": f.get("excerpt", ""), "layer": f.get("layer", "")},
+            details={
+                "excerpt": f.get("excerpt", ""),
+                "layer": f.get("layer", ""),
+                "client": f.get("client", "repo_shared"),
+            },
         )
 
     # Check repo instruction files for stale EOS version strings (major/minor behind current)
@@ -6300,29 +6304,76 @@ def run_doctor(
             details={"files": os_junk_files},
         )
 
+    def _extract_security_finding_path(msg: str, default_path: str) -> str:
+        m = re.match(r"^([^\s]+(?:lakefile\.(?:lean|toml)|\.mcp\.json|config\.toml|settings(?:\.local)?\.json|opencode\.jsonc?|devcontainer\.json|tasks\.json|\.gitattributes|\.gitmodules|cns\.ts))\b", msg, re.IGNORECASE)
+        if m:
+            return m.group(1)
+        m2 = re.match(r"^([A-Za-z0-9._/\-]+\.[A-Za-z0-9]+)\s+(?:contains|declares|pins|sets|defines|mounts|requests|configures|overrides)\b", msg)
+        if m2:
+            return m2.group(1)
+        return default_path
+
+    def _is_lakefile_finding(msg: str) -> bool:
+        low = msg.lower()
+        return "lakefile.lean" in low or "lakefile.toml" in low
+
     for w in sec_report.get("warnings") or []:
         w_str = str(w)
         if leftover_v1_prefixes and any(pref in w_str for pref in leftover_v1_prefixes):
             continue
+        w_path = _extract_security_finding_path(w_str, f"{runtime_label}/")
+        if _is_lakefile_finding(w_str):
+            w_rec = f"Pin the dependency commit SHA directly in `{w_path}` (or keep it locked in `lake-manifest.json`)."
+            w_cat = "build_manifest"
+        else:
+            w_rec = f"Inspect `{w_path}`; resolve the warning or re-run `install.py --upgrade` if it refers to `{runtime_label}/`."
+            w_cat = "cns_hygiene"
         _add(
             code="DOC-04",
-            category="cns_hygiene",
+            category=w_cat,
             severity="warning",
-            path=f"{runtime_label}/",
+            path=w_path,
             summary=w_str,
-            recommendation=f"Inspect the file inside `{runtime_label}/`; remove deprecated leftover files or re-run `install.py --upgrade`.",
+            recommendation=w_rec,
         )
     for crit in sec_report.get("critical_findings") or []:
         c_str = str(crit)
         if leftover_v1_prefixes and any(pref in c_str for pref in leftover_v1_prefixes):
             continue
+        c_path = _extract_security_finding_path(c_str, str(root))
+        if _is_lakefile_finding(c_str):
+            c_rec = f"Pin the git dependency to a full 40-char commit SHA in `{c_path}` (or lock it in `lake-manifest.json`) and remove build-time RCE hooks."
+            c_cat = "build_manifest"
+        else:
+            c_rec = "Run `cns verify-repo --strict` and resolve all critical security/integrity findings before claiming cards."
+            c_cat = "security"
         _add(
             code="DOC-04",
-            category="security",
+            category=c_cat,
             severity="error",
-            path=str(root),
+            path=c_path,
             summary=c_str,
-            recommendation="Run `cns verify-repo --strict` and resolve all critical security/integrity findings before claiming cards.",
+            recommendation=c_rec,
+        )
+    archived_manifests = list(sec_report.get("archived_manifest_findings") or [])
+    for arch in archived_manifests:
+        if not isinstance(arch, dict):
+            continue
+        pkg = str(arch.get("package") or "")
+        ref = str(arch.get("ref") or "<unpinned>")
+        paths = [str(p) for p in (arch.get("paths") or [])]
+        _add(
+            code="DOC-04",
+            category="archived_build_manifest",
+            severity="info",
+            path=paths[0] if paths else "archive/",
+            summary=(
+                f"Archived/evidence manifest(s) ({len(paths)}) reference unpinned dependency "
+                f"{pkg!r} (ref: {ref}) — non-blocking."
+            ),
+            recommendation="No action required for historical evidence/archive copies unless re-running builds from them.",
+            auto_fixable=False,
+            details={"package": pkg, "ref": ref, "paths": paths, "count": len(paths), "blocking": False},
         )
 
     # 4. Legacy epic compatibility summary (DOC-05)
@@ -7219,6 +7270,47 @@ def run_doctor(
             }
         ]
 
+    # C-02: Explicitly surface refused SPI add-ons (count + reasons)
+    addons_refused_reasons: list[dict[str, str]] = []
+    for bucket in ("skipped", "errored", "refused"):
+        for item in extension_diagnostics.get(bucket) or []:
+            if not isinstance(item, dict):
+                continue
+            status_val = str(item.get("status") or "")
+            reason_val = str(item.get("reason") or "")
+            if (
+                bucket == "refused"
+                or "reject" in status_val.lower()
+                or "refus" in status_val.lower()
+                or "untrusted" in status_val.lower()
+                or "deny" in status_val.lower()
+                or "untrusted" in reason_val.lower()
+                or "critical finding" in reason_val.lower()
+            ):
+                addons_refused_reasons.append(
+                    {
+                        "name": str(item.get("name") or "<unknown>"),
+                        "status": status_val or "refused",
+                        "reason": reason_val or "extension gate refused add-on",
+                    }
+                )
+    addons_refused_count = len(addons_refused_reasons)
+    extension_diagnostics["addons_refused"] = addons_refused_count
+    extension_diagnostics["addons_refused_reasons"] = addons_refused_reasons
+
+    # Read-only Smart Repo-Characteristic Auto-Diagnosis (<200ms shallow)
+    repo_diagnosis: dict[str, Any] = {}
+    try:
+        import cns_init as _cns_init_diag  # noqa: PLC0415
+
+        if hasattr(_cns_init_diag, "diagnose_repo_setup"):
+            repo_diagnosis = _cns_init_diag.diagnose_repo_setup(
+                root,
+                home_dir=eff_global_home,
+            )
+    except Exception:  # noqa: BLE001 — optional diagnostic never breaks doctor
+        repo_diagnosis = {}
+
     checks_executed = [
         f"DOC-{idx:02d}"
         for idx in range(1, 26)
@@ -7278,6 +7370,12 @@ def run_doctor(
         "cloud_config_summary": cloud_config_summary,
         "scale_advisor_summary": scale_advisor_summary,
         "rules_and_hooks_summary": rules_and_hooks_summary,
+        "ide_rule_budgets": lint_report.get("ide_rule_budgets") or {},
+        "trusted_self_mcp": list(sec_report.get("trusted_self_mcp") or []),
+        "archived_manifest_findings": archived_manifests,
+        "addons_refused": addons_refused_count,
+        "addons_refused_reasons": addons_refused_reasons,
+        "repo_diagnosis": repo_diagnosis,
         "runtime_python": runtime_python_info["runtime_python"],
         "runtime_python_info": runtime_python_info,
         "extension_diagnostics": extension_diagnostics,
@@ -7389,6 +7487,16 @@ def format_doctor_report(report: dict[str, Any]) -> str:
         lines.append(f"Copy-ready .gitignore snippet (or run `{cli_cmd} doctor --fix-gitignore`):")
         for pat in report["missing_gitignore"]:
             lines.append(f"  {pat}")
+
+    if report.get("addons_refused", 0):
+        lines.append("")
+        lines.append(f"Extensions: addons_refused={report['addons_refused']}")
+        for ref_item in report.get("addons_refused_reasons") or []:
+            lines.append(f"  - {ref_item.get('name')}: {ref_item.get('status')} ({ref_item.get('reason')})")
+
+    if report.get("trusted_self_mcp"):
+        lines.append("")
+        lines.append(f"Trusted self-MCP config(s): {', '.join(report['trusted_self_mcp'])}")
 
     if report.get("skipped_global_paths"):
         lines.append("")
