@@ -344,6 +344,8 @@
         if (typeof renderActiveTab === "function") renderActiveTab();
         if (typeof syncPopoutIndicators === "function") syncPopoutIndicators();
         if (state && state.chatOpen && typeof renderChat === "function") renderChat();
+        if (state && state.attentionDrawerOpen && typeof renderAttentionDrawerDom === "function") renderAttentionDrawerDom();
+        if (state && state.recapDrawerOpen && typeof renderRecapDrawerDom === "function") renderRecapDrawerDom();
         const inspDlg = document.getElementById("inspectorDialog");
         if (inspDlg && inspDlg.open) {
           if (state.activeInspectorUid === "__settings__" && typeof openSettingsModal === "function") {
@@ -545,6 +547,23 @@
     attentionError: "",
     attentionData: null,
     attentionActiveCategory: "",
+    recapDrawerOpen: false,
+    recapLoading: false,
+    recapError: "",
+    recapData: null,
+    recapTarget: { epic: "", session: "", workstream: "" },
+    recapFull: false,
+    workstreamsData: null,
+    workstreamsRepo: "",
+    workstreamsLoading: false,
+    workstreamsError: "",
+    sessionFindQuery: "",
+    sessionFindResults: [],
+    sessionFindLoading: false,
+    sessionFindError: "",
+    kanbanHydrating: false,
+    kanbanHydrationError: "",
+    lifecycleSignature: "",
     persistentFocusTarget: null,
     settingsFetchEpoch: 0,
     settingsLoadedTabs: new Set(),
@@ -780,6 +799,9 @@
     hscArchiveDrawerError: "",
     hscDagZoomCanvas: null, // null (auto >250) | true | false
     hscKgZoomCanvas: null, // null (auto >250) | true | false
+    dagUserPickedScope: false,
+    kgUserPickedScope: false,
+    hebbianUserPickedScope: false,
     hscSemZoomLevel: { dag: 0, kg: 0, hebbian: 0 },
     hscSemZoomMacroId: { dag: null, kg: null, hebbian: null },
     hscSemZoomFocusId: { dag: null, kg: null, hebbian: null },
@@ -9488,6 +9510,7 @@
   }
 
   let _overviewHydrationPromise = null;
+  let _kanbanHydrationPromise = null;
   let _fullHydrationPromise = null;
 
   function _progressiveTabLabel(tabName) {
@@ -9557,10 +9580,23 @@
     const prevScrollX = (_HAS_WINDOW && typeof window.scrollX === "number") ? window.scrollX : 0;
     const prevScrollY = (_HAS_WINDOW && typeof window.scrollY === "number") ? window.scrollY : 0;
     const activeTabBefore = state.tab;
-    SNAP = nextSnap;
-    state.progressiveTier = tier === "full" ? "full" : "overview";
-    if (tier === "full") {
-      state.fullHydrationError = "";
+    if (tier === "kanban" && state.progressiveTier === "full") {
+      return;
+    }
+    if (tier === "kanban") {
+      SNAP = Object.assign({}, SNAP || {}, nextSnap, {
+        meta: Object.assign({}, (SNAP && SNAP.meta) || {}, nextSnap.meta || {}),
+        board: Object.assign({}, (SNAP && SNAP.board) || {}, nextSnap.board || {}),
+      });
+      state.progressiveTier = "kanban";
+      state.kanbanHydrationError = "";
+    } else {
+      SNAP = nextSnap;
+      state.progressiveTier = tier === "full" ? "full" : "overview";
+      if (tier === "full") {
+        state.fullHydrationError = "";
+        state.kanbanHydrationError = "";
+      }
     }
     rebuildSnapIndex(SNAP);
     syncQueueRevsFromSnapshot(SNAP);
@@ -9575,7 +9611,7 @@
         broadcastSyncEvent("popout-opened", { tabId: resolvedPending });
       }
     }
-    if (tier === "overview") {
+    if (tier === "overview" || tier === "kanban") {
       renderActiveTab();
       return;
     }
@@ -9688,6 +9724,50 @@
     return _overviewHydrationPromise;
   }
 
+  function hydrateKanbanSnapshot() {
+    const kbApi = RUNTIME && typeof RUNTIME.kanban_api === "string" ? RUNTIME.kanban_api : "";
+    if (!kbApi || typeof fetch !== "function") {
+      return hydrateFullSnapshot({ priority: true });
+    }
+    if (state.progressiveTier === "full" || state.progressiveTier === "kanban") {
+      return Promise.resolve(SNAP);
+    }
+    if (_kanbanHydrationPromise) return _kanbanHydrationPromise;
+    state.kanbanHydrating = true;
+    state.kanbanHydrationError = "";
+    _kanbanHydrationPromise = (async () => {
+      try {
+        const res = await fetch(kbApi, { cache: "no-store", priority: "high" });
+        checkResponseBootAndCsrf(res, null);
+        if (!res || !res.ok) {
+          throw new Error(`HTTP ${res ? res.status : "error"}`);
+        }
+        const kbData = await res.json();
+        if (!kbData || typeof kbData !== "object") {
+          throw new Error("Invalid kanban payload");
+        }
+        if (state.progressiveTier !== "full") {
+          _mergeHydratedSnapshot(kbData, "kanban", { silent: false });
+        }
+        const scheduleBg = () => {
+          if (state.progressiveTier !== "full") {
+            void hydrateFullSnapshot({ priority: false });
+          }
+        };
+        if (typeof setTimeout === "function") setTimeout(scheduleBg, 0);
+        else scheduleBg();
+        return kbData;
+      } catch (err) {
+        state.kanbanHydrationError = String((err && err.message) || err || "Failed to load");
+        return hydrateFullSnapshot({ priority: true });
+      } finally {
+        state.kanbanHydrating = false;
+        _kanbanHydrationPromise = null;
+      }
+    })();
+    return _kanbanHydrationPromise;
+  }
+
   function renderActiveTab() {
     updateGlobalTrustAlertBanner();
     const activePanelEl = _HAS_DOCUMENT ? document.getElementById(`panel-${state.tab}`) : null;
@@ -9698,7 +9778,24 @@
       }
       return;
     }
-    if (state.progressiveTier !== "full" && _PROGRESSIVE_FULL_TABS.has(state.tab)) {
+    if (
+      state.tab === "kanban" &&
+      state.progressiveTier !== "full" &&
+      state.progressiveTier !== "kanban" &&
+      RUNTIME &&
+      typeof RUNTIME.kanban_api === "string" &&
+      RUNTIME.kanban_api
+    ) {
+      if (activePanelEl) {
+        activePanelEl.innerHTML = renderTabSkeletonHtml("kanban", { error: state.kanbanHydrationError || state.fullHydrationError });
+        _bindProgressiveRetry(activePanelEl);
+      }
+      if (!state.kanbanHydrationError && !state.fullHydrationError) {
+        void hydrateKanbanSnapshot();
+      }
+      return;
+    }
+    if (state.progressiveTier !== "full" && !(state.tab === "kanban" && state.progressiveTier === "kanban") && _PROGRESSIVE_FULL_TABS.has(state.tab)) {
       if (activePanelEl) {
         activePanelEl.innerHTML = renderTabSkeletonHtml(state.tab, { error: state.fullHydrationError });
         _bindProgressiveRetry(activePanelEl);
@@ -19024,6 +19121,7 @@ cns board search "SummaryRecord"</code></pre>
       ${starterOnboardingHtml}
       ${searchResultsHtml}
       <section id="overviewAttentionHost"></section>
+      <section id="overviewWorkstreamsStrip" class="overview-workstreams-strip"></section>
       <div class="kpi-grid">
         ${kpis
           .map(
@@ -19400,6 +19498,10 @@ cns board search "SummaryRecord"</code></pre>
     const overviewAttHost = document.getElementById("overviewAttentionHost");
     if (overviewAttHost) {
       renderOverviewAttentionCardDom(overviewAttHost);
+    }
+    const overviewWsHost = document.getElementById("overviewWorkstreamsStrip");
+    if (overviewWsHost) {
+      mountOverviewWorkstreamsStrip(overviewWsHost);
     }
     const overviewFrontierHost = document.getElementById("overviewFrontierHost");
     if (overviewFrontierHost) {
@@ -20323,8 +20425,17 @@ cns board search "SummaryRecord"</code></pre>
   function renderKanban() {
     const el = document.getElementById("panel-kanban");
     if (RUNTIME.cards_lifecycle_api && !state.lifecycleLoaded && !state.lifecycleLoading && !state.lifecycleError) {
-      void loadCardsLifecycle().then(() => {
-        if (state.lifecycleLoaded && state.tab === "kanban") renderKanban();
+      const prevSig = state.lifecycleSignature || "";
+      void loadCardsLifecycle().then((ld) => {
+        const nextLd = ld || state.lifecycleData || {};
+        const archLen = Array.isArray(nextLd.archived) ? nextLd.archived.length : 0;
+        const trashLen = Array.isArray(nextLd.trashed) ? nextLd.trashed.length : 0;
+        const nextSig = `${Number(nextLd.archived_count || archLen)}:${Number(nextLd.trashed_count || trashLen)}:${archLen}:${trashLen}`;
+        const changed = prevSig !== nextSig && (archLen > 0 || trashLen > 0 || Boolean(prevSig));
+        state.lifecycleSignature = nextSig;
+        if (state.lifecycleLoaded && state.tab === "kanban" && (changed || state.lifecycleDrawerOpen)) {
+          renderKanban();
+        }
       });
     }
     const streams = SNAP.streams || [];
@@ -20478,6 +20589,7 @@ cns board search "SummaryRecord"</code></pre>
           </select>
         </div>
         <div class="toolbar-group">
+          ${state.progressiveTier === "kanban" ? `<span class="pill pill-mono kanban-fast-badge" id="kanbanFastTierBadge">${esc(t("progressive.kanban_fast_badge"))}</span>` : ""}
           ${RUNTIME.writable ? `<span class="pill pill-writable">${esc(t("kanban.drag_hint_pill"))}</span>` : ""}
           <label class="checkbox-label">
             <input type="checkbox" id="kHideDone" ${state.kanbanHideDone ? "checked" : ""}> ${esc(t("kanban.hide_done"))}
@@ -21333,7 +21445,8 @@ cns board search "SummaryRecord"</code></pre>
       return true;
     });
 
-    const dagUseCanvas = state.hscDagZoomCanvas === true || (state.hscDagZoomCanvas === null && nodes.length > HSC_HYPERSCALE_THRESHOLD);
+    const dagOverThreshold = nodes.length > HSC_HYPERSCALE_THRESHOLD;
+    const dagUseCanvas = state.hscDagZoomCanvas === true || (state.hscDagZoomCanvas === null && !state.dagUserPickedScope && dagOverThreshold);
     if (dagUseCanvas) {
       renderHscSemanticZoomGraphPanel(el, {
         graphKey: "dag",
@@ -21605,6 +21718,7 @@ cns board search "SummaryRecord"</code></pre>
           <button type="button" class="btn btn-sm" id="dagZoomIn" aria-label="${esc(t("graphs.zoom_in"))}" title="${esc(t("graphs.zoom_in"))} (+)">+</button>
           <button type="button" class="btn btn-sm" id="dagFit" title="${esc(t("graphs.fit_title"))}">${esc(t("graphs.fit_btn"))}</button>
           <button type="button" class="btn btn-sm" id="dagReset" title="${esc(t("graphs.reset_zoom"))} (1)">100%</button>
+          ${!dagUseCanvas && dagOverThreshold ? `<button type="button" class="graph-optin-chip" id="dagSuggestCanvasBtn" title="${esc(t("graphs.optin_canvas_hint"))}">${esc(t("graphs.optin_canvas_btn"))}</button>` : ""}
           <button type="button" class="btn btn-sm" id="dagHscCanvasBtn">${esc(t("hsc.graph.zoom_canvas_btn"))}</button>
         </div>
       </div>
@@ -21655,6 +21769,8 @@ cns board search "SummaryRecord"</code></pre>
 
     document.getElementById("dagEpicSel").addEventListener("change", (e) => {
       state.dagAutoFollow = false;
+      state.dagUserPickedScope = true;
+      if (state.hscDagZoomCanvas === null) state.hscDagZoomCanvas = false;
       state.dagEpic = e.target.value;
       state.dagZoom = null;
       renderDag();
@@ -21663,9 +21779,18 @@ cns board search "SummaryRecord"</code></pre>
     if (dagQuickAll) {
       dagQuickAll.addEventListener("click", () => {
         state.dagAutoFollow = false;
+        state.dagUserPickedScope = true;
+        if (state.hscDagZoomCanvas === null) state.hscDagZoomCanvas = false;
         state.dagEpic = "all";
         state.dagZoom = null;
         renderDag();
+      });
+    }
+    const dagSuggestCanvasBtn = document.getElementById("dagSuggestCanvasBtn");
+    if (dagSuggestCanvasBtn) {
+      dagSuggestCanvasBtn.addEventListener("click", () => {
+        state.hscDagZoomCanvas = true;
+        renderDag(targetEl);
       });
     }
     const dagHscCanvasBtn = document.getElementById("dagHscCanvasBtn");
@@ -21679,6 +21804,7 @@ cns board search "SummaryRecord"</code></pre>
     if (dagQuickLatest) {
       dagQuickLatest.addEventListener("click", () => {
         state.dagAutoFollow = true;
+        state.dagUserPickedScope = true;
         state.dagEpic = latestEpicId;
         state.dagZoom = null;
         renderDag();
@@ -21688,6 +21814,7 @@ cns board search "SummaryRecord"</code></pre>
     if (dagQuickHighest && showDagHighest) {
       dagQuickHighest.addEventListener("click", () => {
         state.dagAutoFollow = false;
+        state.dagUserPickedScope = true;
         state.dagEpic = highestDagEpicId;
         state.dagZoom = null;
         renderDag();
@@ -22108,7 +22235,8 @@ cns board search "SummaryRecord"</code></pre>
     if (!el) return;
     const nodes = (SNAP.knowledge && SNAP.knowledge.nodes) || [];
     const edges = (SNAP.knowledge && SNAP.knowledge.edges) || [];
-    const kgUseCanvas = state.hscKgZoomCanvas === true || (state.hscKgZoomCanvas === null && nodes.length > HSC_HYPERSCALE_THRESHOLD);
+    const kgOverThreshold = nodes.length > HSC_HYPERSCALE_THRESHOLD;
+    const kgUseCanvas = state.hscKgZoomCanvas === true || (state.hscKgZoomCanvas === null && !state.kgUserPickedScope && kgOverThreshold);
     if (kgUseCanvas) {
       renderHscSemanticZoomGraphPanel(el, {
         graphKey: "kg",
@@ -22396,6 +22524,7 @@ cns board search "SummaryRecord"</code></pre>
           </label>
         </div>
         <span class="toolbar-group">
+          ${!kgUseCanvas && kgOverThreshold ? `<button type="button" class="graph-optin-chip" id="kgSuggestCanvasBtn" title="${esc(t("graphs.optin_canvas_hint"))}">${esc(t("graphs.optin_canvas_btn"))}</button>` : ""}
           <button type="button" class="btn btn-sm" id="kgHscCanvasBtn">${esc(t("hsc.graph.zoom_canvas_btn"))}</button>
           <span class="pill">${esc(t("graphs.nodes_edges_count", { nodes: matched.length, edges: edges.length }))}</span>
         </span>
@@ -22450,6 +22579,8 @@ cns board search "SummaryRecord"</code></pre>
       renderKnowledge();
     });
     document.getElementById("kgStreamSel").addEventListener("change", (e) => {
+      state.kgUserPickedScope = true;
+      if (state.hscKgZoomCanvas === null) state.hscKgZoomCanvas = false;
       state.kgStream = e.target.value;
       state.kgLimit = 120;
       state.kgSelectedNodeId = null;
@@ -22472,6 +22603,13 @@ cns board search "SummaryRecord"</code></pre>
       loadMoreBtn.addEventListener("click", () => {
         state.kgLimit += 150;
         renderKnowledge();
+      });
+    }
+    const kgSuggestCanvasBtn = document.getElementById("kgSuggestCanvasBtn");
+    if (kgSuggestCanvasBtn) {
+      kgSuggestCanvasBtn.addEventListener("click", () => {
+        state.hscKgZoomCanvas = true;
+        renderKnowledge(targetEl);
       });
     }
     const kgHscCanvasBtn = document.getElementById("kgHscCanvasBtn");
@@ -22641,6 +22779,7 @@ cns board search "SummaryRecord"</code></pre>
   function _resolveHebbianViewMode(data) {
     const explicit = normalizeHebbianViewMode(state.hebbianViewMode);
     if (explicit) return explicit;
+    if (state.hebbianUserPickedScope) return "detail";
     const epicFilter = state.hebbianEpic || "all";
     const totalNodes = Math.max(
       data && Array.isArray(data.nodes) ? data.nodes.length : 0,
@@ -25173,6 +25312,7 @@ cns board search "SummaryRecord"</code></pre>
             </form>
           ` : ""}
           <div style="display:flex;align-items:center;gap:6px;margin-inline-start:auto;flex-wrap:wrap">
+            ${viewMode === "detail" && state.hebbianEpic === "all" && rawNodes.length > HEBBIAN_MACRO_AUTO_THRESHOLD ? `<button type="button" class="graph-optin-chip" id="hebSuggestMacroBtn" title="${esc(t("graphs.optin_macro_hint"))}">${esc(t("graphs.optin_macro_btn"))}</button>` : ""}
             <button type="button" class="btn btn-sm" id="hebLegendToggle" aria-expanded="${legendOpen ? "true" : "false"}" aria-controls="hebLegendPopover" title="${esc(_tHebbian("hebbian.legend.toggle_title", "Toggle visual key & legend"))}">${esc(_tHebbian("hebbian.legend.toggle_label", "Key / Legend"))}</button>
             <button type="button" class="btn btn-sm" id="hebZoomOut" aria-label="${esc(t("graphs.zoom_out"))}" title="${esc(t("graphs.zoom_out"))} (−)">−</button>
             <span id="hebZoomPct" style="min-width:44px;text-align:center;font-family:var(--font-mono);font-size:12px">100%</span>
@@ -25369,10 +25509,23 @@ cns board search "SummaryRecord"</code></pre>
     const epicSel = document.getElementById("hebEpicSel");
     if (epicSel) {
       epicSel.addEventListener("change", (ev) => {
-        state.hebbianEpic = ev.target.value;
-        if (state.hebbianEpic !== "all") {
+        const nextEpic = ev.target.value;
+        state.hebbianUserPickedScope = true;
+        if (!normalizeHebbianViewMode(state.hebbianViewMode)) {
+          state.hebbianViewMode = viewMode;
+        }
+        state.hebbianEpic = nextEpic;
+        if (nextEpic !== "all") {
           state.hebbianViewMode = "detail";
         }
+        state.hebbianZoom = null;
+        renderHebbianGraph(el, { skipFetch: true });
+      });
+    }
+    const hebSuggestMacroBtn = document.getElementById("hebSuggestMacroBtn");
+    if (hebSuggestMacroBtn) {
+      hebSuggestMacroBtn.addEventListener("click", () => {
+        state.hebbianViewMode = writeHebbianViewMode("macro");
         state.hebbianZoom = null;
         renderHebbianGraph(el, { skipFetch: true });
       });
@@ -35564,6 +35717,12 @@ cns board search "SummaryRecord"</code></pre>
 
   async function resolveAttentionItem(item, action, note) {
     if (!item || !item.id) return false;
+    const effAction = String(action || "ack").trim().toLowerCase();
+    const effNote = String(note || "").trim();
+    if (effAction === "custom" && !effNote) {
+      showToast(t("attention.custom_option_required"), "warn");
+      return false;
+    }
     if (!RUNTIME.writable || !RUNTIME.attention_resolve_api) {
       showToast(t("attention.resolve_ro"), "warn");
       return false;
@@ -35578,8 +35737,8 @@ cns board search "SummaryRecord"</code></pre>
         body: JSON.stringify({
           item_id: item.id,
           category: item.category,
-          action: action || "ack",
-          note: String(note || ""),
+          action: effAction,
+          note: effNote,
         }),
       });
       const data = await res.json();
@@ -35594,6 +35753,119 @@ cns board search "SummaryRecord"</code></pre>
       showToast(t("attention.load_error"), "error");
       return false;
     }
+  }
+
+  function _attentionRiskLabel(riskLevel) {
+    const r = String(riskLevel || "low").toLowerCase();
+    if (r === "critical") return t("attention.risk_critical");
+    if (r === "high") return t("attention.risk_high");
+    if (r === "medium") return t("attention.risk_medium");
+    return t("attention.risk_low");
+  }
+
+  function _renderAttentionBriefDom(item, canResolve) {
+    const brief = item && item.brief && typeof item.brief === "object" ? item.brief : null;
+    if (!brief) return null;
+    const riskLevel = String(brief.risk_level || "low").toLowerCase();
+    const wrap = _makeSafeEl("div", `attention-brief is-risk-${riskLevel}`);
+    wrap.dataset.briefRisk = riskLevel;
+
+    const flagsRow = _makeSafeEl("div", "attention-brief-flags");
+    const riskBadge = _makeSafeEl("span", `attention-risk-badge is-${riskLevel}`, _attentionRiskLabel(riskLevel));
+    flagsRow.appendChild(riskBadge);
+    const flags = Array.isArray(brief.blast_radius_flags) ? brief.blast_radius_flags : [];
+    if (flags.length > 0) {
+      flagsRow.appendChild(_makeSafeEl("span", "attention-flag-label", t("attention.brief_flags_label")));
+      flags.forEach((fl) => {
+        if (!fl || typeof fl !== "object") return;
+        const pill = _makeSafeEl("span", "attention-flag-pill", String(fl.label || fl.id || ""));
+        if (fl.reason) pill.title = String(fl.reason);
+        pill.dataset.flagId = String(fl.id || "");
+        flagsRow.appendChild(pill);
+      });
+    }
+    wrap.appendChild(flagsRow);
+
+    const ctxLines = Array.isArray(brief.context_lines) ? brief.context_lines.slice(0, 2) : [];
+    if (ctxLines.length > 0) {
+      const ctxEl = _makeSafeEl("div", "attention-brief-context");
+      ctxLines.forEach((ln) => {
+        if (String(ln || "").trim()) {
+          ctxEl.appendChild(_makeSafeEl("div", "", String(ln)));
+        }
+      });
+      wrap.appendChild(ctxEl);
+    }
+
+    if (brief.recommendation) {
+      const recEl = _makeSafeEl("div", "attention-brief-rec");
+      recEl.appendChild(_makeSafeEl("strong", "", `${t("attention.brief_rec_label")}: `));
+      recEl.appendChild(_makeSafeEl("span", "", String(brief.recommendation)));
+      wrap.appendChild(recEl);
+    }
+
+    const customForm = _makeSafeEl("form", "attention-custom-reply");
+    const customInput = _makeSafeEl("input", "attention-custom-reply-input");
+    customInput.type = "text";
+    customInput.placeholder = t("attention.custom_option_placeholder");
+    customInput.setAttribute("aria-label", t("attention.custom_option_aria"));
+    customInput.dataset.attentionCustomInput = String(item.id || "");
+    const customBtn = _makeSafeEl("button", "btn btn-sm", t("attention.custom_option_submit"));
+    customBtn.type = "submit";
+    customBtn.dataset.attentionAction = "custom";
+    if (!canResolve) {
+      customInput.disabled = true;
+      customBtn.disabled = true;
+      customBtn.title = t("attention.resolve_ro");
+    }
+    customForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      if (!canResolve) return;
+      const val = String(customInput.value || "").trim();
+      if (!val) {
+        showToast(t("attention.custom_option_required"), "warn");
+        if (typeof customInput.focus === "function") customInput.focus();
+        return;
+      }
+      void resolveAttentionItem(item, "custom", val);
+    });
+    customForm.appendChild(customInput);
+    customForm.appendChild(customBtn);
+
+    const opts = Array.isArray(brief.options) ? brief.options : [];
+    if (opts.length > 0) {
+      const optsRow = _makeSafeEl("div", "attention-brief-options");
+      opts.forEach((opt) => {
+        if (!opt || typeof opt !== "object") return;
+        const oid = String(opt.id || "").trim();
+        const isRec = Boolean(opt.recommended);
+        const btnCls = `btn btn-sm attention-brief-opt-btn${isRec ? " is-recommended btn-primary" : ""}`;
+        const optBtn = _makeSafeEl("button", btnCls);
+        optBtn.type = "button";
+        optBtn.dataset.briefOption = oid;
+        if (opt.summary) optBtn.title = String(opt.summary);
+        optBtn.appendChild(_makeSafeEl("span", "", String(opt.label || oid)));
+        if (isRec) {
+          optBtn.appendChild(_makeSafeEl("span", "pill", t("attention.brief_recommended_badge")));
+        }
+        if (oid !== "custom" && !canResolve) {
+          optBtn.disabled = true;
+          optBtn.title = t("attention.resolve_ro");
+        }
+        optBtn.addEventListener("click", () => {
+          if (oid === "custom") {
+            if (typeof customInput.focus === "function") customInput.focus();
+            return;
+          }
+          void resolveAttentionItem(item, oid, String(opt.summary || ""));
+        });
+        optsRow.appendChild(optBtn);
+      });
+      wrap.appendChild(optsRow);
+    }
+
+    wrap.appendChild(customForm);
+    return wrap;
   }
 
   function renderAttentionDrawerDom() {
@@ -35663,6 +35935,9 @@ cns board search "SummaryRecord"</code></pre>
         if (item.created_at) head.appendChild(_makeSafeEl("span", "", String(item.created_at)));
         row.appendChild(head);
         row.appendChild(_makeSafeEl("div", "attention-drawer-item-title", String(item.title || item.id || "")));
+        const canResolve = Boolean(RUNTIME.writable && RUNTIME.attention_resolve_api);
+        const briefEl = _renderAttentionBriefDom(item, canResolve);
+        if (briefEl) row.appendChild(briefEl);
 
         const actions = _makeSafeEl("div", "attention-drawer-item-actions");
         if (item.nav_target) {
@@ -35713,7 +35988,7 @@ cns board search "SummaryRecord"</code></pre>
           });
           actions.appendChild(denyBtn);
         } else {
-          if ((activeCat === "decisions" || activeCat === "direct_mentions") && RUNTIME.writable && RUNTIME.attention_resolve_api) {
+          if (!briefEl && (activeCat === "decisions" || activeCat === "direct_mentions") && canResolve) {
             const replyRow = _makeSafeEl("form", "attention-reply-row");
             const replyIn = _makeSafeEl("input", "attention-reply-input");
             replyIn.type = "text";
@@ -35841,6 +36116,627 @@ cns board search "SummaryRecord"</code></pre>
     }
     renderAttentionDrawerDom();
     void refreshAttentionDrawer();
+  }
+
+  // --- EPIC_080_RCP: Pure-DOM Human Recap Drawer, Active Workstreams Strip & Cross-Session Finder ---
+  const _RECAP_SECTION_ORDER = [
+    { key: "goal", labelKey: "recap.section_goal" },
+    { key: "key_decisions_and_settled_battles", labelKey: "recap.section_decisions" },
+    { key: "open_questions_and_risks", labelKey: "recap.section_risks" },
+    { key: "artifacts_and_code_touched", labelKey: "recap.section_artifacts" },
+    { key: "current_frontier_and_next_move", labelKey: "recap.section_frontier" },
+  ];
+
+  function buildLocalRecapFallback(target) {
+    const tgt = target && typeof target === "object" ? target : {};
+    const epics = Array.isArray(SNAP && SNAP.epics) ? SNAP.epics : [];
+    const items = Array.isArray(SNAP && SNAP.items) ? SNAP.items : [];
+    const decs = Array.isArray(SNAP && SNAP.decisions) ? SNAP.decisions : [];
+    const reqEpic = String(tgt.epic || "").trim();
+    const selEpics = reqEpic
+      ? epics.filter((e) => e && String(e.id || "").toUpperCase() === reqEpic.toUpperCase())
+      : epics.filter((e) => !["complete", "completed", "done", "shipped", "archived"].includes(String(e.status || e.health || "").toLowerCase())).slice(0, 3);
+    const activeIds = new Set(selEpics.map((e) => String(e.id || "").toUpperCase()));
+    const scopedItems = reqEpic
+      ? items.filter((it) => String(it.epic_id || "").toUpperCase() === reqEpic.toUpperCase())
+      : items.filter((it) => !activeIds.size || activeIds.has(String(it.epic_id || "").toUpperCase()));
+    const activeCards = scopedItems.filter((it) => it.item_kind === "card" && (it.claimed || it.status === "in_progress"));
+    const blockedCards = scopedItems.filter((it) => it.item_kind === "card" && ["blocked", "wait-human", "wait_human"].includes(String(it.status || "").toLowerCase()));
+    const readyCards = scopedItems.filter((it) => it.item_kind === "card" && it.effective_status === "ready");
+    const paths = [];
+    scopedItems.forEach((it) => {
+      (Array.isArray(it.owns_paths) ? it.owns_paths : []).forEach((p) => {
+        if (p && !paths.includes(p) && paths.length < 8) paths.push(String(p));
+      });
+    });
+    const goalText = selEpics.length
+      ? `${selEpics[0].id}: ${selEpics[0].title || selEpics[0].scope || ""}`
+      : String((SNAP && SNAP.meta && SNAP.meta.repo_name) || "Repository");
+    const decItems = decs.slice(0, 4).map((d) => `${d.id}: ${d.title || d.summary || ""}`);
+    const riskItems = blockedCards.slice(0, 4).map((c) => `[${c.status}] ${c.id}: ${c.title || ""}`);
+    const frontierItems = activeCards.slice(0, 3).map((c) => `${c.id}: ${c.title || ""}`)
+      .concat(readyCards.slice(0, 2).map((c) => `${c.id}: ${c.title || ""}`));
+    const sections = {
+      goal: { title: t("recap.section_goal"), items: [goalText] },
+      key_decisions_and_settled_battles: { title: t("recap.section_decisions"), items: decItems },
+      open_questions_and_risks: { title: t("recap.section_risks"), items: riskItems },
+      artifacts_and_code_touched: { title: t("recap.section_artifacts"), items: paths },
+      current_frontier_and_next_move: { title: t("recap.section_frontier"), items: frontierItems },
+    };
+    const mdLines = [`# ${goalText}`];
+    _RECAP_SECTION_ORDER.forEach((s, idx) => {
+      mdLines.push(`## ${idx + 1}. ${t(s.labelKey)}`);
+      const vals = sections[s.key].items;
+      (vals.length ? vals : [t("recap.empty_section")]).forEach((v) => mdLines.push(`- ${v}`));
+    });
+    const links = [];
+    if (activeCards[0]) links.push({ kind: "card", label: activeCards[0].id, target: activeCards[0].uid || activeCards[0].id });
+    else if (readyCards[0]) links.push({ kind: "card", label: readyCards[0].id, target: readyCards[0].uid || readyCards[0].id });
+    if (decs[0]) links.push({ kind: "decision", label: decs[0].id, target: decs[0].uid || decs[0].id });
+    links.push({ kind: "board", label: t("recap.open_board"), target: "board" });
+    return {
+      ok: true,
+      found: true,
+      title: goalText,
+      scope_type: reqEpic ? "epic" : "repo",
+      scope_id: reqEpic || "repo",
+      full: Boolean(tgt.full),
+      sections,
+      drilldown_links: links,
+      markdown: mdLines.join("\n"),
+      line_count: mdLines.filter((l) => l.trim()).length,
+    };
+  }
+
+  function _recapApiUrl(target, full) {
+    const base = (RUNTIME && typeof RUNTIME.recap_api === "string" && RUNTIME.recap_api)
+      ? RUNTIME.recap_api
+      : "";
+    if (!base) return "";
+    const qs = new URLSearchParams();
+    if (target && target.epic) qs.set("epic", String(target.epic));
+    if (target && target.session) qs.set("session", String(target.session));
+    if (target && target.workstream) qs.set("workstream", String(target.workstream));
+    qs.set("full", full ? "1" : "0");
+    const sep = base.includes("?") ? "&" : "?";
+    return `${base}${sep}${qs.toString()}`;
+  }
+
+  function _syncRecapScopeSelectDom() {
+    if (!_HAS_DOCUMENT) return;
+    const sel = document.getElementById("recapScopeSelect");
+    if (!sel) return;
+    const tgt = state.recapTarget || { epic: "", session: "", workstream: "" };
+    let desired = "repo";
+    if (tgt.session) desired = `session:${tgt.session}`;
+    else if (tgt.workstream) desired = `workstream:${tgt.workstream}`;
+    else if (tgt.epic) desired = `epic:${tgt.epic}`;
+
+    while (sel.firstChild) sel.removeChild(sel.firstChild);
+    const repoOpt = _makeSafeEl("option", "", t("recap.scope_repo"));
+    repoOpt.value = "repo";
+    sel.appendChild(repoOpt);
+    if (tgt.session) {
+      const sOpt = _makeSafeEl("option", "", `${t("recap.scope_session_prefix")}: ${tgt.session.slice(0, 18)}`);
+      sOpt.value = `session:${tgt.session}`;
+      sel.appendChild(sOpt);
+    }
+    if (tgt.workstream) {
+      const wOpt = _makeSafeEl("option", "", `${t("recap.scope_workstream_prefix")}: ${tgt.workstream.slice(0, 24)}`);
+      wOpt.value = `workstream:${tgt.workstream}`;
+      sel.appendChild(wOpt);
+    }
+    const epics = getSortedEpics((SNAP && SNAP.epics) || [], "newest");
+    epics.slice(0, 40).forEach((ep) => {
+      if (!ep || !ep.id) return;
+      const opt = _makeSafeEl("option", "", `${t("recap.scope_epic_prefix")}: ${ep.id}${ep.title ? " — " + String(ep.title).slice(0, 32) : ""}`);
+      opt.value = `epic:${ep.id}`;
+      sel.appendChild(opt);
+    });
+    sel.value = desired;
+  }
+
+  function _openRecapDrilldownLink(lnk) {
+    if (!lnk || typeof lnk !== "object") return;
+    const kind = String(lnk.kind || "").toLowerCase();
+    const target = String(lnk.target || "").trim();
+    closeRecapDrawer();
+    if (kind === "attention" || target === "cns attention") {
+      void openAttentionDrawer();
+      return;
+    }
+    if (kind === "board" || target === "board") {
+      if (hasBoardTab()) setTab("board");
+      else setTab("overview");
+      return;
+    }
+    if (kind === "card") {
+      const hit = (SNAP.items || []).find((it) => it && (it.uid === target || it.id === lnk.label || (target && it.rel_path === target)));
+      if (hit) {
+        openItemInspector(hit.uid);
+        return;
+      }
+      setTab("kanban");
+      return;
+    }
+    if (kind === "decision" || kind === "decisions") {
+      const dHit = (SNAP.decisions || []).find((d) => d && (d.uid === target || d.id === lnk.label));
+      if (dHit) {
+        openDecisionInspector(dHit.uid);
+        return;
+      }
+      setTab("audit");
+      return;
+    }
+    if (kind === "state" || kind === "spec") {
+      setTab("epics");
+      return;
+    }
+    if (target.includes(":")) {
+      navigateCnsTarget(target);
+    }
+  }
+
+  function _recapLinkLabel(lnk) {
+    const kind = String((lnk && lnk.kind) || "").toLowerCase();
+    if (kind === "card") return t("recap.open_card");
+    if (kind === "decision" || kind === "decisions") return t("recap.open_decision");
+    if (kind === "spec" || kind === "state") return t("recap.open_spec");
+    if (kind === "attention") return t("recap.open_attention");
+    if (kind === "board") return t("recap.open_board");
+    return String((lnk && lnk.label) || t("recap.open_card"));
+  }
+
+  function renderRecapDrawerDom() {
+    if (!_HAS_DOCUMENT) return;
+    const drawer = document.getElementById("recapDrawer");
+    const toggleBtn = document.getElementById("recapToggleBtn");
+    if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(Boolean(state.recapDrawerOpen)));
+    if (!drawer) return;
+    drawer.hidden = !state.recapDrawerOpen;
+    if (!state.recapDrawerOpen) return;
+
+    _syncRecapScopeSelectDom();
+    const expandBtn = document.getElementById("recapExpandBtn");
+    if (expandBtn) {
+      expandBtn.setAttribute("aria-pressed", String(Boolean(state.recapFull)));
+      expandBtn.textContent = state.recapFull ? t("recap.compact_view") : t("recap.expand_full");
+    }
+
+    const bodyEl = document.getElementById("recapBody");
+    const lineBadge = document.getElementById("recapLineBadge");
+    const footerEl = document.getElementById("recapFooterLinks");
+    const data = state.recapData;
+
+    if (lineBadge) {
+      const lc = data && Number(data.line_count || 0);
+      if (lc > 0) {
+        lineBadge.hidden = false;
+        lineBadge.textContent = t("recap.line_count_badge", { count: lc });
+      } else {
+        lineBadge.hidden = true;
+      }
+    }
+
+    if (bodyEl) {
+      while (bodyEl.firstChild) bodyEl.removeChild(bodyEl.firstChild);
+      if (state.recapLoading && !data) {
+        bodyEl.appendChild(_makeSafeEl("div", "empty-state", t("recap.loading")));
+      } else if (state.recapError && !data) {
+        bodyEl.appendChild(_makeSafeEl("div", "dirty-diff-banner is-danger", state.recapError));
+      } else if (!data || data.found === false) {
+        bodyEl.appendChild(_makeSafeEl("div", "empty-state", t("recap.not_found")));
+      } else {
+        if (data.title) {
+          bodyEl.appendChild(_makeSafeEl("div", "attention-drawer-item-title", String(data.title)));
+        }
+        const sections = data.sections && typeof data.sections === "object" ? data.sections : {};
+        _RECAP_SECTION_ORDER.forEach((secDef, idx) => {
+          const secData = sections[secDef.key] || {};
+          const card = _makeSafeEl("section", "recap-section");
+          card.dataset.recapSection = secDef.key;
+          const head = _makeSafeEl("div", "recap-section-head");
+          head.appendChild(_makeSafeEl("span", "recap-section-num", String(idx + 1)));
+          head.appendChild(_makeSafeEl("span", "", t(secDef.labelKey)));
+          card.appendChild(head);
+          const list = _makeSafeEl("ul", "recap-section-list");
+          const rawItems = Array.isArray(secData.items) ? secData.items : [];
+          if (rawItems.length === 0) {
+            list.appendChild(_makeSafeEl("li", "", t("recap.empty_section")));
+          } else {
+            rawItems.forEach((it) => {
+              list.appendChild(_makeSafeEl("li", "", String(it || "")));
+            });
+          }
+          card.appendChild(list);
+          bodyEl.appendChild(card);
+        });
+      }
+    }
+
+    if (footerEl) {
+      while (footerEl.firstChild) footerEl.removeChild(footerEl.firstChild);
+      const links = data && Array.isArray(data.drilldown_links) ? data.drilldown_links.filter((l) => l && l.kind !== "command") : [];
+      if (links.length === 0) {
+        footerEl.hidden = true;
+      } else {
+        footerEl.hidden = false;
+        footerEl.appendChild(_makeSafeEl("span", "recap-footer-label", t("recap.drilldown_label")));
+        links.slice(0, 5).forEach((lnk) => {
+          const btn = _makeSafeEl("button", "btn btn-sm btn-quiet", _recapLinkLabel(lnk));
+          btn.type = "button";
+          btn.dataset.recapDrillKind = String(lnk.kind || "");
+          if (lnk.target) btn.title = String(lnk.target);
+          btn.addEventListener("click", () => _openRecapDrilldownLink(lnk));
+          footerEl.appendChild(btn);
+        });
+      }
+    }
+  }
+
+  async function fetchRecap() {
+    const target = state.recapTarget || { epic: "", session: "", workstream: "" };
+    const url = _recapApiUrl(target, state.recapFull);
+    if (!url || typeof fetch !== "function") {
+      state.recapData = buildLocalRecapFallback(Object.assign({}, target, { full: state.recapFull }));
+      state.recapError = "";
+      state.recapLoading = false;
+      renderRecapDrawerDom();
+      return state.recapData;
+    }
+    state.recapLoading = true;
+    state.recapError = "";
+    renderRecapDrawerDom();
+    try {
+      const res = await _fetchWithTimeout(url, {}, 6000);
+      if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : "error"}`);
+      const payload = await res.json();
+      state.recapData = payload;
+    } catch (_err) {
+      state.recapError = t("recap.load_error");
+      if (!state.recapData) {
+        state.recapData = buildLocalRecapFallback(Object.assign({}, target, { full: state.recapFull }));
+      }
+    } finally {
+      state.recapLoading = false;
+      renderRecapDrawerDom();
+    }
+    return state.recapData;
+  }
+
+  async function openRecapDrawer(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    state.recapDrawerOpen = true;
+    state.recapTarget = {
+      epic: String(o.epic || ""),
+      session: String(o.session || ""),
+      workstream: String(o.workstream || ""),
+    };
+    if (typeof o.full === "boolean") state.recapFull = o.full;
+    state.recapData = null;
+    renderRecapDrawerDom();
+    return fetchRecap();
+  }
+
+  function closeRecapDrawer() {
+    state.recapDrawerOpen = false;
+    renderRecapDrawerDom();
+  }
+
+  function toggleRecapDrawer(forceOpen) {
+    const nextOpen = typeof forceOpen === "boolean" ? forceOpen : !state.recapDrawerOpen;
+    if (nextOpen) {
+      void openRecapDrawer(state.recapTarget);
+    } else {
+      closeRecapDrawer();
+    }
+  }
+
+  async function copyRecapMarkdown() {
+    const md = state.recapData && typeof state.recapData.markdown === "string" ? state.recapData.markdown : "";
+    if (!md) return false;
+    let copied = false;
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(md);
+        copied = true;
+      }
+    } catch (_err) {
+      copied = false;
+    }
+    if (!copied && _HAS_DOCUMENT && typeof document.execCommand === "function") {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = md;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        copied = Boolean(document.execCommand("copy"));
+        document.body.removeChild(ta);
+      } catch (_err) {
+        copied = false;
+      }
+    }
+    showToast(copied ? t("recap.copied_toast") : t("recap.copy_failed_toast"), copied ? "ok" : "warn");
+    return copied;
+  }
+
+  function _collectLocalWorkstreamsFallback() {
+    if (SNAP && Array.isArray(SNAP.active_workstreams) && SNAP.active_workstreams.length > 0) {
+      return SNAP.active_workstreams.slice(0, 10);
+    }
+    const out = [];
+    const seen = new Set();
+    const pres = (SNAP && SNAP.board && Array.isArray(SNAP.board.presence)) ? SNAP.board.presence : [];
+    pres.forEach((p) => {
+      if (!p || out.length >= 10) return;
+      const key = String(p.session_id || p.agent || "");
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      out.push({
+        id: key,
+        title: String(p.card || p.epic || p.agent || key),
+        kind: "session",
+        epic: String(p.epic || ""),
+        session_id: String(p.session_id || ""),
+        agent: String(p.agent || ""),
+        tool: String(p.tool || ""),
+        status: String(p.status || "active"),
+        updated_at: String(p.updated_at || ""),
+        preview: String((p.owns_paths || []).slice(0, 2).join(", ") || p.card || p.agent || ""),
+      });
+    });
+    const epics = getSortedEpics((SNAP && SNAP.epics) || [], "newest");
+    epics.forEach((ep) => {
+      if (!ep || out.length >= 10) return;
+      if (["complete", "completed", "done", "shipped", "archived"].includes(String(ep.status || ep.health || "").toLowerCase())) return;
+      const key = String(ep.id || "");
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      out.push({
+        id: key,
+        title: String(ep.title || key),
+        kind: "epic",
+        epic: key,
+        session_id: "",
+        agent: "",
+        tool: "",
+        status: String(ep.health || ep.status || "active"),
+        updated_at: String(ep.updated_at || ""),
+        preview: String(ep.scope || ep.title || key),
+      });
+    });
+    return out.slice(0, 10);
+  }
+
+  async function fetchWorkstreams() {
+    const wsApi = RUNTIME && typeof RUNTIME.workstreams_api === "string" ? RUNTIME.workstreams_api : "";
+    if (!wsApi || typeof fetch !== "function") return null;
+    const activeRepo = getActiveRepoId();
+    state.workstreamsLoading = true;
+    state.workstreamsError = "";
+    try {
+      const sep = wsApi.includes("?") ? "&" : "?";
+      const res = await _fetchWithTimeout(`${wsApi}${sep}limit=10`, {}, 5000);
+      if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : "error"}`);
+      const payload = await res.json();
+      const list = Array.isArray(payload && payload.workstreams) ? payload.workstreams : [];
+      state.workstreamsData = list.slice(0, 10);
+      state.workstreamsRepo = activeRepo;
+    } catch (_err) {
+      state.workstreamsError = String(_err && _err.message || "error");
+    } finally {
+      state.workstreamsLoading = false;
+      const host = _HAS_DOCUMENT ? document.getElementById("overviewWorkstreamsStrip") : null;
+      if (host) renderOverviewWorkstreamsStripDom(host);
+    }
+    return state.workstreamsData;
+  }
+
+  async function fetchSessionFinderResults(rawQuery) {
+    const q = String(rawQuery || "").trim();
+    state.sessionFindQuery = q;
+    state.sessionFindError = "";
+    const host = _HAS_DOCUMENT ? document.getElementById("overviewWorkstreamsStrip") : null;
+    if (!q) {
+      state.sessionFindResults = [];
+      state.sessionFindLoading = false;
+      if (host) _renderSessionFinderResultsDom(host.querySelector(".ws-finder-results"));
+      return [];
+    }
+    const sfApi = RUNTIME && typeof RUNTIME.session_find_api === "string" ? RUNTIME.session_find_api : "";
+    if (!sfApi || typeof fetch !== "function") {
+      const localWs = _collectLocalWorkstreamsFallback();
+      state.sessionFindResults = localWs
+        .filter((w) => matchesQuery(`${w.title} ${w.epic} ${w.agent} ${w.preview}`, q))
+        .slice(0, 8)
+        .map((w) => ({
+          session_id: w.session_id || w.id,
+          title: w.title,
+          epic_id: w.epic,
+          workstream: w.id,
+          agent: w.agent,
+          tool: w.tool,
+          matched_snippet: w.preview,
+        }));
+      state.sessionFindLoading = false;
+      if (host) _renderSessionFinderResultsDom(host.querySelector(".ws-finder-results"));
+      return state.sessionFindResults;
+    }
+    state.sessionFindLoading = true;
+    if (host) _renderSessionFinderResultsDom(host.querySelector(".ws-finder-results"));
+    try {
+      const sep = sfApi.includes("?") ? "&" : "?";
+      const res = await _fetchWithTimeout(`${sfApi}${sep}q=${encodeURIComponent(q)}&limit=8`, {}, 5000);
+      if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : "error"}`);
+      const payload = await res.json();
+      if (state.sessionFindQuery === q) {
+        const rawHits = Array.isArray(payload && payload.matches)
+          ? payload.matches
+          : (Array.isArray(payload && payload.results) ? payload.results : []);
+        state.sessionFindResults = rawHits.slice(0, 8);
+      }
+    } catch (_err) {
+      if (state.sessionFindQuery === q) {
+        state.sessionFindError = t("workstreams.finder_error");
+        state.sessionFindResults = [];
+      }
+    } finally {
+      if (state.sessionFindQuery === q) {
+        state.sessionFindLoading = false;
+        const nextHost = _HAS_DOCUMENT ? document.getElementById("overviewWorkstreamsStrip") : null;
+        if (nextHost) _renderSessionFinderResultsDom(nextHost.querySelector(".ws-finder-results"));
+      }
+    }
+    return state.sessionFindResults;
+  }
+
+  function _renderSessionFinderResultsDom(container) {
+    if (!container) return;
+    while (container.firstChild) container.removeChild(container.firstChild);
+    const q = String(state.sessionFindQuery || "").trim();
+    if (!q) {
+      container.hidden = true;
+      return;
+    }
+    container.hidden = false;
+    if (state.sessionFindLoading) {
+      container.appendChild(_makeSafeEl("div", "ws-finder-row-snippet", t("workstreams.finder_loading")));
+      return;
+    }
+    if (state.sessionFindError) {
+      container.appendChild(_makeSafeEl("div", "dirty-diff-banner is-danger", state.sessionFindError));
+      return;
+    }
+    const hits = Array.isArray(state.sessionFindResults) ? state.sessionFindResults : [];
+    if (!hits.length) {
+      container.appendChild(_makeSafeEl("div", "ws-finder-row-snippet", t("workstreams.finder_empty")));
+      return;
+    }
+    hits.forEach((hit) => {
+      if (!hit || typeof hit !== "object") return;
+      const row = _makeSafeEl("div", "ws-finder-row");
+      row.dataset.sessionResultId = String(hit.session_id || "");
+      const main = _makeSafeEl("div", "ws-finder-row-main");
+      main.appendChild(_makeSafeEl("div", "ws-finder-row-title", String(hit.title || hit.label || hit.session_id || "")));
+      const metaBits = [hit.epic_id || hit.epic, hit.agent, hit.tool, hit.matched_snippet].filter((x) => Boolean(x && String(x).trim()));
+      if (metaBits.length) {
+        main.appendChild(_makeSafeEl("div", "ws-finder-row-snippet", metaBits.join(" · ")));
+      }
+      const recapBtn = _makeSafeEl("button", "btn btn-sm", t("workstreams.recap_btn"));
+      recapBtn.type = "button";
+      recapBtn.addEventListener("click", () => {
+        void openRecapDrawer({
+          epic: String(hit.epic_id || hit.epic || ""),
+          session: String(hit.session_id || ""),
+          workstream: String(hit.workstream || ""),
+        });
+      });
+      row.appendChild(main);
+      row.appendChild(recapBtn);
+      container.appendChild(row);
+    });
+  }
+
+  function renderOverviewWorkstreamsStripDom(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    while (hostEl.firstChild) hostEl.removeChild(hostEl.firstChild);
+    const list = (Array.isArray(state.workstreamsData) && state.workstreamsRepo === getActiveRepoId() && state.workstreamsData.length > 0)
+      ? state.workstreamsData.slice(0, 10)
+      : _collectLocalWorkstreamsFallback();
+
+    const head = _makeSafeEl("div", "ws-strip-head");
+    const titleGroup = _makeSafeEl("div", "ws-strip-title-group");
+    titleGroup.appendChild(_makeSafeEl("strong", "", t("workstreams.heading")));
+    titleGroup.appendChild(_makeSafeEl("span", "pill pill-mono", t("workstreams.count_badge", { count: list.length })));
+    head.appendChild(titleGroup);
+
+    const finderBar = _makeSafeEl("form", "ws-finder-bar");
+    const finderInput = _makeSafeEl("input", "ws-finder-input");
+    finderInput.id = "sessionFinderInput";
+    finderInput.type = "search";
+    finderInput.value = state.sessionFindQuery || "";
+    finderInput.placeholder = t("workstreams.finder_placeholder");
+    finderInput.setAttribute("aria-label", t("workstreams.finder_aria"));
+    const clearBtn = _makeSafeEl("button", "btn btn-sm btn-quiet", t("workstreams.finder_clear"));
+    clearBtn.type = "button";
+    clearBtn.hidden = !state.sessionFindQuery;
+    const debouncedFind = debounce((val) => {
+      void fetchSessionFinderResults(val);
+    }, 220);
+    finderInput.addEventListener("input", () => {
+      clearBtn.hidden = !String(finderInput.value || "").trim();
+      debouncedFind(finderInput.value);
+    });
+    finderBar.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      void fetchSessionFinderResults(finderInput.value);
+    });
+    clearBtn.addEventListener("click", () => {
+      finderInput.value = "";
+      clearBtn.hidden = true;
+      void fetchSessionFinderResults("");
+    });
+    finderBar.appendChild(finderInput);
+    finderBar.appendChild(clearBtn);
+    head.appendChild(finderBar);
+    hostEl.appendChild(head);
+
+    if (!list.length) {
+      hostEl.appendChild(_makeSafeEl("div", "ws-chip-meta", t("workstreams.empty")));
+    } else {
+      const chipsRow = _makeSafeEl("div", "ws-chips-row");
+      list.slice(0, 10).forEach((ws) => {
+        if (!ws || typeof ws !== "object") return;
+        const wsTitle = String(ws.label || ws.title || ws.epic || ws.epic_id || ws.id || "");
+        const wsEpic = String(ws.epic || ws.epic_id || "");
+        const chip = _makeSafeEl("div", "ws-chip");
+        chip.dataset.workstreamId = String(ws.id || "");
+        if (ws.preview || wsTitle) chip.title = String(ws.preview || wsTitle);
+        const main = _makeSafeEl("div", "ws-chip-main");
+        const stRaw = String(ws.status || "active").toLowerCase();
+        const dotCls = stRaw.includes("block") || stRaw.includes("wait")
+          ? "ws-status-dot is-blocked"
+          : (stRaw.includes("active") || stRaw.includes("progress") || stRaw.includes("live") || stRaw.includes("claim"))
+          ? "ws-status-dot is-active"
+          : "ws-status-dot";
+        main.appendChild(_makeSafeEl("span", dotCls));
+        const txtWrap = _makeSafeEl("div", "ws-chip-text");
+        txtWrap.appendChild(_makeSafeEl("span", "ws-chip-title", wsTitle));
+        const metaStr = [wsEpic, ws.agent || ws.tool, ws.status].filter(Boolean).join(" · ");
+        if (metaStr) txtWrap.appendChild(_makeSafeEl("span", "ws-chip-meta", metaStr));
+        main.appendChild(txtWrap);
+        const recapBtn = _makeSafeEl("button", "btn btn-sm", t("workstreams.recap_btn"));
+        recapBtn.type = "button";
+        recapBtn.addEventListener("click", () => {
+          void openRecapDrawer({
+            epic: wsEpic,
+            session: String(ws.session_id || ""),
+            workstream: String(ws.workstream || (ws.kind === "workstream" || ws.kind === "board_thread" ? (ws.id || "") : "")),
+          });
+        });
+        chip.appendChild(main);
+        chip.appendChild(recapBtn);
+        chipsRow.appendChild(chip);
+      });
+      hostEl.appendChild(chipsRow);
+    }
+
+    const resultsEl = _makeSafeEl("div", "ws-finder-results");
+    resultsEl.id = "sessionFinderResults";
+    resultsEl.hidden = !state.sessionFindQuery;
+    _renderSessionFinderResultsDom(resultsEl);
+    hostEl.appendChild(resultsEl);
+  }
+
+  function mountOverviewWorkstreamsStrip(hostEl) {
+    if (!hostEl) return;
+    renderOverviewWorkstreamsStripDom(hostEl);
+    if (RUNTIME && RUNTIME.workstreams_api && !state.workstreamsLoading && state.workstreamsRepo !== getActiveRepoId()) {
+      void fetchWorkstreams();
+    }
   }
 
   function getActiveChatViewContext() {
@@ -38745,6 +39641,7 @@ cns board search "SummaryRecord"</code></pre>
         { badge: "action", title: t("palette.action_ready"), sub: t("palette.sub_ready"), run: () => { state.kanbanMode = "status"; state.kanbanQuickFilter = "ready"; state.kanbanHideDone = true; setTab("kanban"); } },
         { badge: "action", title: t("palette.action_chat"), sub: t("palette.sub_chat"), run: () => { state.chatOpen = true; renderChat(); } },
         ...(RUNTIME.recall_api ? [{ badge: "action", title: t("recall.title"), sub: t("recall.subtitle"), run: () => toggleRecallDrawer(true) }] : []),
+        { badge: "action", title: t("recap.title"), sub: t("recap.subtitle"), run: () => void openRecapDrawer() },
         { badge: "action", title: t("palette.action_theme"), sub: t("palette.sub_theme"), run: () => {
           const cur = document.querySelector('meta[name="color-scheme"]')?.content || "system";
           applyTheme(cur === "dark" ? "light" : "dark", true);
@@ -39111,6 +40008,39 @@ cns board search "SummaryRecord"</code></pre>
     if (recallToggleBtn) recallToggleBtn.addEventListener("click", () => toggleRecallDrawer());
     const recallCloseBtn = document.getElementById("recallCloseBtn");
     if (recallCloseBtn) recallCloseBtn.addEventListener("click", () => toggleRecallDrawer(false));
+    const recapToggleBtn = document.getElementById("recapToggleBtn");
+    if (recapToggleBtn) recapToggleBtn.addEventListener("click", () => toggleRecapDrawer());
+    const recapCloseBtn = document.getElementById("recapCloseBtn");
+    if (recapCloseBtn) recapCloseBtn.addEventListener("click", () => closeRecapDrawer());
+    const recapRefreshBtn = document.getElementById("recapRefreshBtn");
+    if (recapRefreshBtn) recapRefreshBtn.addEventListener("click", () => { void fetchRecap(); });
+    const recapExpandBtn = document.getElementById("recapExpandBtn");
+    if (recapExpandBtn) {
+      recapExpandBtn.addEventListener("click", () => {
+        state.recapFull = !state.recapFull;
+        void fetchRecap();
+      });
+    }
+    const recapCopyBtn = document.getElementById("recapCopyBtn");
+    if (recapCopyBtn) {
+      recapCopyBtn.addEventListener("click", () => { void copyRecapMarkdown(); });
+    }
+    const recapScopeSelect = document.getElementById("recapScopeSelect");
+    if (recapScopeSelect) {
+      recapScopeSelect.addEventListener("change", () => {
+        const val = String(recapScopeSelect.value || "repo");
+        if (val.startsWith("epic:")) {
+          state.recapTarget = { epic: val.slice("epic:".length), session: "", workstream: "" };
+        } else if (val.startsWith("session:")) {
+          state.recapTarget = { epic: "", session: val.slice("session:".length), workstream: "" };
+        } else if (val.startsWith("workstream:")) {
+          state.recapTarget = { epic: "", session: "", workstream: val.slice("workstream:".length) };
+        } else {
+          state.recapTarget = { epic: "", session: "", workstream: "" };
+        }
+        void fetchRecap();
+      });
+    }
     const attCloseBtn = document.getElementById("attentionCloseBtn");
     if (attCloseBtn) {
       attCloseBtn.addEventListener("click", () => {
@@ -39125,7 +40055,9 @@ cns board search "SummaryRecord"</code></pre>
       });
     }
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && state.attentionDrawerOpen) {
+      if (ev.key === "Escape" && state.recapDrawerOpen) {
+        closeRecapDrawer();
+      } else if (ev.key === "Escape" && state.attentionDrawerOpen) {
         state.attentionDrawerOpen = false;
         renderAttentionDrawerDom();
       }
@@ -46847,8 +47779,20 @@ cns board search "SummaryRecord"</code></pre>
       openAttentionDrawer,
       refreshAttentionDrawer,
       resolveAttentionItem,
+      renderAttentionDrawerDom,
       collectLocalAttentionSnapshot,
       renderOverviewAttentionCardDom,
+      openRecapDrawer,
+      closeRecapDrawer,
+      toggleRecapDrawer,
+      fetchRecap,
+      renderRecapDrawerDom,
+      buildLocalRecapFallback,
+      copyRecapMarkdown,
+      renderOverviewWorkstreamsStripDom,
+      fetchWorkstreams,
+      fetchSessionFinderResults,
+      hydrateKanbanSnapshot,
       getActiveChatViewContext,
       applyChatSettingProposal,
       clearPersistentFocusHighlight,

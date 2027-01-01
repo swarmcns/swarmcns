@@ -141,6 +141,7 @@
             </button>
             <button id="quickAddBtn" type="button" class="btn btn-primary" data-i18n="topbar.quick_add" data-i18n-title="topbar.quick_add_title" title="Create a new card, bug, idea, or apply a multi-card Blueprint to this repository" hidden>+ Quick Add</button>
             <button id="recallToggleBtn" type="button" class="btn btn-quiet" aria-controls="recallDrawer" aria-expanded="false" data-i18n="topbar.recall" data-i18n-title="topbar.recall_title" title="Search project memory (why decisions were made, shipped lessons, and failed attempts — deeper than quick card search)" hidden>Memory</button>
+            <button id="recapToggleBtn" type="button" class="btn btn-quiet" aria-controls="recapDrawer" aria-expanded="false" data-i18n="topbar.recap" data-i18n-title="topbar.recap_title" title="Open succinct 5-section human context recap">Recap</button>
             <button id="autopilotStatusPill" type="button" class="btn btn-sm autopilot-top-pill" data-i18n-title="autopilot.pill_title" title="Open Autopilot &amp; Safety Kernel panel" hidden></button>
             <button id="topInboxBtn" type="button" class="btn btn-inbox" data-i18n-title="topbar.inbox_title" title="Jump directly to your Human Attention queue on Board &amp; Swarms"><span data-i18n="topbar.inbox">Attention</span> <span class="tab-unread-dot" id="topInboxUnreadBadge" hidden>0</span></button>
             <div class="export-menu-wrap" id="exportMenuWrap">
@@ -388,6 +389,29 @@
     </div>
     <div id="attentionCategoryTabs" class="attention-cat-tabs" role="tablist" data-i18n-aria-label="attention.drawer_aria" aria-label="Attention categories"></div>
     <div id="attentionBody" class="attention-drawer-body"></div>
+  </aside>
+
+  <aside id="recapDrawer" class="chat-drawer recap-drawer" data-i18n-aria-label="recap.drawer_aria" aria-label="Human Context Recap Drawer" hidden>
+    <div class="chat-header">
+      <div style="min-width:0">
+        <strong style="font-size:14px" data-i18n="recap.title">Human Recap</strong>
+        <div id="recapSubtitle" class="recap-subtitle" data-i18n="recap.subtitle">Succinct 5-section context reload for humans</div>
+      </div>
+      <div style="display:flex;gap:4px;flex-shrink:0">
+        <button type="button" id="recapCopyBtn" class="btn btn-sm" data-i18n="recap.copy_md">Copy Markdown</button>
+        <button type="button" id="recapRefreshBtn" class="btn btn-sm" data-i18n="common.refresh">Refresh</button>
+        <button type="button" id="recapCloseBtn" class="btn btn-sm" data-i18n="common.close" data-i18n-aria-label="recap.close_aria" aria-label="Close Human Recap drawer">Close</button>
+      </div>
+    </div>
+    <div class="recap-controls">
+      <select id="recapScopeSelect" class="recap-scope-select" data-i18n-aria-label="recap.scope_aria" aria-label="Recap scope">
+        <option value="repo" data-i18n="recap.scope_repo">Whole Repo</option>
+      </select>
+      <button type="button" id="recapExpandBtn" class="btn btn-sm" aria-pressed="false" data-i18n="recap.expand_full">Expand Full</button>
+      <span id="recapLineBadge" class="pill pill-mono" hidden></span>
+    </div>
+    <div id="recapBody" class="recap-drawer-body"></div>
+    <div id="recapFooterLinks" class="recap-footer-links" hidden></div>
   </aside>
 
   <aside id="recallDrawer" class="recall-drawer" data-i18n-aria-label="recall.drawer_aria" aria-label="SwarmCNS Memory Drawer" hidden>
