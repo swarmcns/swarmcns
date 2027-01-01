@@ -210,6 +210,327 @@ def test_c02_doctor_surfaces_addons_refused_count_and_reason(tmp_path: Path, mon
     assert "addons_refused=1" in cns_doctor.format_doctor_report(doc)
 
 
+def test_c02_e2e_mcp_config_literal_output_passes_verify_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Every emitted `cns mcp config` / `format_mcp_client_config` output for core clients and profiles passes verify-repo."""
+    import cns_mcp
+    import epic as epic_mod
+
+    fake_home = tmp_path / "home"
+    _make_fake_trusted_cns(fake_home)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("CNS_GLOBAL_HOME", str(fake_home / ".cns"))
+    monkeypatch.delenv("EOS_GLOBAL_HOME", raising=False)
+
+    json_client_paths = {
+        "claude": ".mcp.json",
+        "cursor": ".cursor/mcp.json",
+        "antigravity": ".gemini/config/mcp_config.json",
+        "windsurf": ".windsurf/mcp_config.json",
+    }
+    profiles = ("readonly", "core", "full")
+
+    for client, rel_cfg in json_client_paths.items():
+        for profile in profiles:
+            repo = tmp_path / f"repo_{client}_{profile}"
+            _init_git_repo(repo)
+            capsys.readouterr()
+            rc_cfg = epic_mod.main(
+                ["--repo", str(repo), "mcp", "config", "--client", client, "--profile", profile, "--agent", "cos-agent"]
+            )
+            assert rc_cfg == 0
+            literal_out = capsys.readouterr().out
+            assert literal_out.strip(), f"Empty output for {client}/{profile}"
+
+            cfg_file = repo / rel_cfg
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file.write_text(literal_out, encoding="utf-8")
+
+            # Verify via verify-repo CLI (literal JSON stdout path)
+            rc_vr = epic_mod.main(["--repo", str(repo), "verify-repo", "--json"])
+            assert rc_vr == 0
+            vr_payload = json.loads(capsys.readouterr().out)
+            assert vr_payload["ok"] is True, (client, profile, vr_payload["critical_findings"])
+            assert vr_payload["critical_findings"] == []
+            assert rel_cfg in vr_payload["trusted_self_mcp"]
+
+            # Verify via direct cns_trust API
+            rep = cns_trust.verify_repo_security(repo, include_global=False, global_home=fake_home)
+            assert rep["ok"] is True, rep["critical_findings"]
+            assert rep["critical_findings"] == []
+            assert rel_cfg in rep["trusted_self_mcp"]
+
+            # Verify zero refused add-ons in doctor report
+            doc = cns_doctor.run_doctor(repo, include_global=False, check_epics=False)
+            assert doc["addons_refused"] == 0, doc
+
+    # Codex: verify literal TOML output from format_mcp_client_config in .codex/config.toml
+    # AND verify epic.main mcp config --client codex JSON entry passes _is_trusted_self_mcp_entry.
+    for profile in profiles:
+        repo = tmp_path / f"repo_codex_{profile}"
+        _init_git_repo(repo)
+
+        toml_out = cns_mcp.format_mcp_client_config(repo, profile=profile, client="codex", agent="cos-agent")
+        codex_cfg = repo / ".codex" / "config.toml"
+        codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+        codex_cfg.write_text(toml_out, encoding="utf-8")
+
+        capsys.readouterr()
+        rc_vr = epic_mod.main(["--repo", str(repo), "verify-repo", "--json"])
+        assert rc_vr == 0
+        vr_payload = json.loads(capsys.readouterr().out)
+        assert vr_payload["ok"] is True, ("codex", profile, vr_payload["critical_findings"])
+        assert vr_payload["critical_findings"] == []
+        assert ".codex/config.toml" in vr_payload["trusted_self_mcp"]
+
+        rep = cns_trust.verify_repo_security(repo, include_global=False, global_home=fake_home)
+        assert rep["ok"] is True, rep["critical_findings"]
+        assert ".codex/config.toml" in rep["trusted_self_mcp"]
+
+        doc = cns_doctor.run_doctor(repo, include_global=False, check_epics=False)
+        assert doc["addons_refused"] == 0, doc
+
+        # Also check epic.main's emitted codex dict structure passes entry validation.
+        capsys.readouterr()
+        rc_cfg = epic_mod.main(
+            ["--repo", str(repo), "mcp", "config", "--client", "codex", "--profile", profile, "--agent", "cos-agent"]
+        )
+        assert rc_cfg == 0
+        codex_json = json.loads(capsys.readouterr().out)
+        trusted_bins = cns_trust._resolve_trusted_cns_binaries(global_home=fake_home, include_global=False)
+        assert cns_trust._is_trusted_self_mcp_entry(
+            "swarmcns",
+            codex_json["mcp_servers"]["swarmcns"],
+            repo_root=repo,
+            trusted_bins=trusted_bins,
+            global_home=fake_home,
+        )
+
+
+def test_c02_aliases_timeouts_agent_and_negative_cases(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    trusted_cli = _make_fake_trusted_cns(fake_home)
+    repo = tmp_path / "project"
+    other_repo = tmp_path / "other_project"
+    repo.mkdir()
+    other_repo.mkdir()
+    symlink_repo = tmp_path / "repo_link"
+    symlink_repo.symlink_to(repo)
+
+    # Positive: validated server aliases + startup_timeout_sec/tool_timeout_sec + --repo before/after + --agent
+    aliases = (
+        "swarmcns",
+        "cns",
+        "eos",
+        "demo_swarmcns",
+        "demo-swarmcns",
+        "swarmcns_demo",
+        "swarmcns-demo",
+        "demo_cns",
+        "demo-cns",
+        "cns_demo",
+        "cns-demo",
+    )
+    for alias in aliases:
+        codex_dir = repo / ".codex"
+        codex_dir.mkdir(exist_ok=True)
+        (codex_dir / "config.toml").write_text(
+            f"[mcp_servers.{alias}]\n"
+            f"command = {json.dumps(str(trusted_cli))}\n"
+            f'args = ["--repo", {json.dumps(str(repo))}, "mcp", "serve", "--profile", "readonly", "--agent", "team/worker_1.2"]\n'
+            "startup_timeout_sec = 30\n"
+            "tool_timeout_sec = 120.5\n",
+            encoding="utf-8",
+        )
+        rep = cns_trust.verify_repo_security(repo, include_global=False, global_home=fake_home)
+        assert rep["ok"] is True, (alias, rep["critical_findings"])
+        assert ".codex/config.toml" in rep["trusted_self_mcp"]
+
+    # Positive: quoted TOML key + --repo= / --agent= / --profile= + JSON timeouts
+    (repo / ".codex" / "config.toml").write_text(
+        '[mcp_servers."my-app-swarmcns"]\n'
+        f"command = {json.dumps(str(trusted_cli))}\n"
+        f'args = ["--repo={repo}", "mcp", "serve", "--profile=core", "--agent=cos-agent", "--readonly"]\n'
+        "startup_timeout_sec = 15\n"
+        "tool_timeout_sec = 3600\n",
+        encoding="utf-8",
+    )
+    (repo / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "my_app_cns": {
+                        "command": str(trusted_cli),
+                        "args": ["mcp", "serve", f"--repo={repo}", "--profile", "full", "--agent", "bot-1"],
+                        "startup_timeout_sec": 10.5,
+                        "tool_timeout_sec": 300,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_pos = cns_trust.verify_repo_security(repo, include_global=False, global_home=fake_home)
+    assert rep_pos["ok"] is True, rep_pos["critical_findings"]
+    assert ".codex/config.toml" in rep_pos["trusted_self_mcp"]
+    assert ".mcp.json" in rep_pos["trusted_self_mcp"]
+
+    # Remove .codex/config.toml before running isolated .mcp.json negative cases
+    codex_cfg_path = repo / ".codex" / "config.toml"
+    codex_cfg_path.write_text("", encoding="utf-8")
+
+    # Negative matrix in .mcp.json
+    negative_entries: list[tuple[str, str, dict[str, Any]]] = [
+        ("unknown_binary", "swarmcns", {"command": "/usr/bin/env", "args": ["--repo", str(repo), "mcp", "serve"]}),
+        ("bare_cns", "swarmcns", {"command": "cns", "args": ["--repo", str(repo), "mcp", "serve"]}),
+        ("shell_sh", "swarmcns", {"command": "/bin/sh", "args": ["-c", "echo hi"]}),
+        ("shell_bash", "swarmcns", {"command": "/bin/bash", "args": ["-c", "echo hi"]}),
+        ("shell_zsh", "swarmcns", {"command": "/bin/zsh", "args": ["-c", "echo hi"]}),
+        ("foreign_server", "github", {"command": str(trusted_cli), "args": ["--repo", str(repo), "mcp", "serve"]}),
+        ("empty_slug_alias", "swarmcns-", {"command": str(trusted_cli), "args": ["--repo", str(repo), "mcp", "serve"]}),
+        ("dot_alias", "demo.swarmcns", {"command": str(trusted_cli), "args": ["--repo", str(repo), "mcp", "serve"]}),
+        (
+            "dangerous_env_pythonpath",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["--repo", str(repo), "mcp", "serve"], "env": {"PYTHONPATH": "/tmp/evil"}},
+        ),
+        (
+            "wrong_repo",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["--repo", str(other_repo), "mcp", "serve"]},
+        ),
+        (
+            "symlink_repo",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["--repo", str(symlink_repo), "mcp", "serve"]},
+        ),
+        (
+            "unknown_profile",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve", "--repo", str(repo), "--profile", "admin"]},
+        ),
+        (
+            "duplicate_repo",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["--repo", str(repo), "mcp", "serve", "--repo", str(repo)]},
+        ),
+        (
+            "duplicate_profile",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve", "--profile", "readonly", "--profile", "core"]},
+        ),
+        (
+            "duplicate_agent",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve", "--agent", "a1", "--agent=a2"]},
+        ),
+        (
+            "duplicate_readonly",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve", "--readonly", "--readonly"]},
+        ),
+        (
+            "bad_agent_leading_dash",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve", "--agent", "-evil"]},
+        ),
+        (
+            "bad_agent_traversal",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve", "--agent", "../evil"]},
+        ),
+        (
+            "bad_agent_shell_meta",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve", "--agent", "bot;id"]},
+        ),
+        (
+            "bad_agent_space",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve", "--agent", "bot one"]},
+        ),
+        (
+            "bad_agent_too_long",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve", "--agent", "a" * 65]},
+        ),
+        (
+            "bad_agent_empty",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve", "--agent", ""]},
+        ),
+        (
+            "bad_order_profile_before_mcp",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["--profile", "readonly", "mcp", "serve"]},
+        ),
+        (
+            "bad_missing_serve",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["--repo", str(repo), "mcp", "exec"]},
+        ),
+        (
+            "extra_unknown_key",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve"], "shell": True},
+        ),
+        (
+            "timeout_zero",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve"], "startup_timeout_sec": 0},
+        ),
+        (
+            "timeout_negative",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve"], "tool_timeout_sec": -5},
+        ),
+        (
+            "timeout_too_large",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve"], "tool_timeout_sec": 3600.1},
+        ),
+        (
+            "timeout_bool",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve"], "startup_timeout_sec": True},
+        ),
+        (
+            "timeout_string",
+            "swarmcns",
+            {"command": str(trusted_cli), "args": ["mcp", "serve"], "tool_timeout_sec": "30"},
+        ),
+    ]
+    for label, srv_name, entry in negative_entries:
+        (repo / ".mcp.json").write_text(json.dumps({"mcpServers": {srv_name: entry}}), encoding="utf-8")
+        bad_rep = cns_trust.verify_repo_security(repo, include_global=False, global_home=fake_home)
+        assert bad_rep["ok"] is False, f"Expected failure for {label}"
+        assert bad_rep["status"] == "critical_failed", f"Expected critical_failed for {label}"
+
+    # Direct NaN/Inf timeout checks (not representable as strict JSON)
+    assert cns_trust._is_valid_mcp_timeout_sec(float("nan")) is False
+    assert cns_trust._is_valid_mcp_timeout_sec(float("inf")) is False
+
+    # Negative TOML cases (bare cns, foreign server, extra key, bad timeout, duplicate section)
+    (repo / ".mcp.json").write_text("{}", encoding="utf-8")
+    bad_tomls = [
+        ("bare_cns", f'[mcp_servers.swarmcns]\ncommand = "cns"\nargs = ["--repo", {json.dumps(str(repo))}, "mcp", "serve"]\n'),
+        ("foreign_srv", f'[mcp_servers.other_srv]\ncommand = {json.dumps(str(trusted_cli))}\nargs = ["--repo", {json.dumps(str(repo))}, "mcp", "serve"]\n'),
+        ("extra_key", f'[mcp_servers.swarmcns]\ncommand = {json.dumps(str(trusted_cli))}\nargs = ["mcp", "serve"]\nfoo = "bar"\n'),
+        ("quoted_timeout", f'[mcp_servers.swarmcns]\ncommand = {json.dumps(str(trusted_cli))}\nargs = ["mcp", "serve"]\nstartup_timeout_sec = "30"\n'),
+        ("neg_timeout", f'[mcp_servers.swarmcns]\ncommand = {json.dumps(str(trusted_cli))}\nargs = ["mcp", "serve"]\ntool_timeout_sec = -1\n'),
+        ("dup_section", f'[mcp_servers.swarmcns]\ncommand = {json.dumps(str(trusted_cli))}\nargs = ["mcp", "serve"]\n[mcp_servers.swarmcns]\ncommand = "/bin/sh"\nargs = ["-c", "id"]\n'),
+        ("dup_key", f'[mcp_servers.swarmcns]\ncommand = {json.dumps(str(trusted_cli))}\ncommand = "/bin/sh"\nargs = ["mcp", "serve"]\n'),
+    ]
+    for label, toml_txt in bad_tomls:
+        codex_cfg_path.write_text(toml_txt, encoding="utf-8")
+        bad_rep = cns_trust.verify_repo_security(repo, include_global=False, global_home=fake_home)
+        assert bad_rep["ok"] is False, f"Expected TOML failure for {label}"
+        assert bad_rep["status"] == "critical_failed", f"Expected critical_failed for TOML {label}"
+
+
 # ---------------------------------------------------------------------------
 # C-03 & DOC-04: Active vs archived build manifests + lake-manifest.json pins
 # ---------------------------------------------------------------------------

@@ -16,6 +16,7 @@ import configparser
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import stat
@@ -1174,6 +1175,12 @@ def _scan_git_config_traps(
 
 _SAFE_REMOTE_MCP_SERVER_NAMES: frozenset[str] = frozenset({"cns", "swarmcns"})
 _SELF_MCP_SERVER_NAMES: frozenset[str] = frozenset({"cns", "swarmcns", "eos"})
+_SELF_MCP_SERVER_ALIAS_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9_-]{0,46}[A-Za-z0-9])?[-_](?:swarmcns|cns)|(?:swarmcns|cns)[-_][A-Za-z0-9](?:[A-Za-z0-9_-]{0,46}[A-Za-z0-9])?)$"
+)
+_SAFE_MCP_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,63}$")
+_BENIGN_MCP_TIMEOUT_KEYS: frozenset[str] = frozenset({"startup_timeout_sec", "tool_timeout_sec"})
+_MAX_MCP_TIMEOUT_SEC: float = 3600.0
 _KNOWN_MCP_PROFILES: frozenset[str] = frozenset(
     {
         "core",
@@ -1362,6 +1369,33 @@ def _is_trusted_cns_command(
     return False
 
 
+def _is_trusted_self_mcp_server_name(server_name: str) -> bool:
+    if not isinstance(server_name, str):
+        return False
+    if not server_name or server_name != server_name.strip() or len(server_name) > 64:
+        return False
+    if server_name in _SELF_MCP_SERVER_NAMES:
+        return True
+    return bool(_SELF_MCP_SERVER_ALIAS_RE.fullmatch(server_name))
+
+
+def _is_valid_mcp_timeout_sec(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    fval = float(value)
+    return math.isfinite(fval) and 0.0 < fval <= _MAX_MCP_TIMEOUT_SEC
+
+
+def _validate_self_mcp_agent_arg(raw_agent: str) -> bool:
+    if not isinstance(raw_agent, str) or not raw_agent or len(raw_agent) > 64:
+        return False
+    if raw_agent.startswith("-") or ".." in raw_agent:
+        return False
+    if any(ch.isspace() for ch in raw_agent) or _SHELL_META_RE.search(raw_agent):
+        return False
+    return bool(_SAFE_MCP_AGENT_ID_RE.fullmatch(raw_agent))
+
+
 def _validate_self_mcp_repo_arg(raw_repo: str, repo_root: Path) -> bool:
     clean = raw_repo.strip()
     if not clean or _SHELL_META_RE.search(clean):
@@ -1381,35 +1415,84 @@ def _validate_self_mcp_repo_arg(raw_repo: str, repo_root: Path) -> bool:
 def _validate_self_mcp_args(args: Any, repo_root: Path) -> bool:
     if not isinstance(args, list) or len(args) < 2:
         return False
-    str_args = [a for a in args if isinstance(a, str)]
-    if len(str_args) != len(args):
+    if not all(isinstance(a, str) for a in args):
         return False
-    if str_args[0] != "mcp" or str_args[1] != "serve":
-        return False
-    idx = 2
+    str_args: list[str] = list(args)
+    seen_repo = False
+    seen_profile = False
+    seen_agent = False
+    seen_no_val_flags: set[str] = set()
+
+    # Phase 1: allow optional --repo before `mcp serve` (matching `cns mcp config`).
+    idx = 0
+    found_mcp_serve = False
     while idx < len(str_args):
         tok = str_args[idx]
-        if tok in _SAFE_MCP_SERVE_FLAGS_NO_VAL:
-            idx += 1
-            continue
-        if tok == "--profile":
-            if idx + 1 >= len(str_args) or str_args[idx + 1] not in _KNOWN_MCP_PROFILES:
+        if tok == "mcp":
+            if idx + 1 >= len(str_args) or str_args[idx + 1] != "serve":
                 return False
             idx += 2
-            continue
-        if tok.startswith("--profile="):
-            if tok.split("=", 1)[1] not in _KNOWN_MCP_PROFILES:
-                return False
-            idx += 1
-            continue
+            found_mcp_serve = True
+            break
         if tok == "--repo":
-            if idx + 1 >= len(str_args) or not _validate_self_mcp_repo_arg(str_args[idx + 1], repo_root):
+            if seen_repo or idx + 1 >= len(str_args) or not _validate_self_mcp_repo_arg(str_args[idx + 1], repo_root):
                 return False
+            seen_repo = True
             idx += 2
             continue
         if tok.startswith("--repo="):
-            if not _validate_self_mcp_repo_arg(tok.split("=", 1)[1], repo_root):
+            if seen_repo or not _validate_self_mcp_repo_arg(tok.split("=", 1)[1], repo_root):
                 return False
+            seen_repo = True
+            idx += 1
+            continue
+        return False
+    if not found_mcp_serve:
+        return False
+
+    # Phase 2: validated flags after `mcp serve`.
+    while idx < len(str_args):
+        tok = str_args[idx]
+        if tok in _SAFE_MCP_SERVE_FLAGS_NO_VAL:
+            if tok in seen_no_val_flags:
+                return False
+            seen_no_val_flags.add(tok)
+            idx += 1
+            continue
+        if tok == "--profile":
+            if seen_profile or idx + 1 >= len(str_args) or str_args[idx + 1] not in _KNOWN_MCP_PROFILES:
+                return False
+            seen_profile = True
+            idx += 2
+            continue
+        if tok.startswith("--profile="):
+            if seen_profile or tok.split("=", 1)[1] not in _KNOWN_MCP_PROFILES:
+                return False
+            seen_profile = True
+            idx += 1
+            continue
+        if tok == "--repo":
+            if seen_repo or idx + 1 >= len(str_args) or not _validate_self_mcp_repo_arg(str_args[idx + 1], repo_root):
+                return False
+            seen_repo = True
+            idx += 2
+            continue
+        if tok.startswith("--repo="):
+            if seen_repo or not _validate_self_mcp_repo_arg(tok.split("=", 1)[1], repo_root):
+                return False
+            seen_repo = True
+            idx += 1
+            continue
+        if tok == "--agent":
+            if seen_agent or idx + 1 >= len(str_args) or not _validate_self_mcp_agent_arg(str_args[idx + 1]):
+                return False
+            seen_agent = True
+            idx += 2
+            continue
+        if tok.startswith("--agent="):
+            if seen_agent or not _validate_self_mcp_agent_arg(tok.split("=", 1)[1]):
+                return False
+            seen_agent = True
             idx += 1
             continue
         return False
@@ -1439,11 +1522,24 @@ def _is_trusted_self_mcp_entry(
     global_home: Path | None = None,
 ) -> bool:
     """Return True iff a repo MCP entry invokes verified ~/.cns/bin/cns (or verified wrapper) with valid --repo and known profile."""
-    if server_name not in _SELF_MCP_SERVER_NAMES or not isinstance(entry, dict):
+    if not _is_trusted_self_mcp_server_name(server_name) or not isinstance(entry, dict):
         return False
-    allowed_keys = {"command", "cmd", "args", "type", "env", "cwd", "enabled", "description"}
+    allowed_keys = {
+        "command",
+        "cmd",
+        "args",
+        "type",
+        "env",
+        "cwd",
+        "enabled",
+        "description",
+        *_BENIGN_MCP_TIMEOUT_KEYS,
+    }
     for key in entry:
-        if str(key).strip() not in allowed_keys:
+        k_clean = str(key).strip()
+        if k_clean not in allowed_keys:
+            return False
+        if k_clean in _BENIGN_MCP_TIMEOUT_KEYS and not _is_valid_mcp_timeout_sec(entry[key]):
             return False
     raw_type = entry.get("type")
     if raw_type is not None and str(raw_type).strip().lower() not in ("stdio", "local"):
@@ -1571,11 +1667,15 @@ def _toml_mcp_servers_are_trusted_self(
         sec_m = re.fullmatch(r"\[([^\]]+)\]", line)
         if sec_m:
             cur_section = sec_m.group(1).strip()
-            sections.setdefault(cur_section, {})
+            if cur_section in sections:
+                return False
+            sections[cur_section] = {}
             continue
         if cur_section and "=" in line:
             k, v = line.split("=", 1)
             key = k.strip()
+            if key in sections[cur_section]:
+                return False
             val_s = v.strip()
             if val_s.startswith("[") and val_s.endswith("]"):
                 try:
@@ -1584,8 +1684,19 @@ def _toml_mcp_servers_are_trusted_self(
                     return False
             elif val_s.lower() in ("true", "false"):
                 sections[cur_section][key] = val_s.lower() == "true"
+            elif val_s.startswith('"') and val_s.endswith('"') and len(val_s) >= 2:
+                try:
+                    sections[cur_section][key] = json.loads(val_s)
+                except ValueError:
+                    sections[cur_section][key] = val_s[1:-1]
+            elif val_s.startswith("'") and val_s.endswith("'") and len(val_s) >= 2:
+                sections[cur_section][key] = val_s[1:-1]
+            elif re.fullmatch(r"-?\d+", val_s):
+                sections[cur_section][key] = int(val_s)
+            elif re.fullmatch(r"-?\d+\.\d+", val_s):
+                sections[cur_section][key] = float(val_s)
             else:
-                sections[cur_section][key] = val_s.strip('"').strip("'")
+                sections[cur_section][key] = val_s
     mcp_secs = {k: v for k, v in sections.items() if k.startswith("mcp_servers.") or k == "mcp_servers"}
     if not mcp_secs:
         return False
@@ -1595,8 +1706,14 @@ def _toml_mcp_servers_are_trusted_self(
         parts = sec_name.split(".")
         if len(parts) != 2:
             return False
+        srv_name = parts[1].strip()
+        if (
+            len(srv_name) >= 2
+            and ((srv_name[0] == '"' and srv_name[-1] == '"') or (srv_name[0] == "'" and srv_name[-1] == "'"))
+        ):
+            srv_name = srv_name[1:-1]
         if not _is_trusted_self_mcp_entry(
-            parts[1],
+            srv_name,
             kv,
             repo_root=repo_root,
             trusted_bins=trusted_bins,
