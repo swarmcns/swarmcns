@@ -201,6 +201,7 @@ REQUIRED_PACKAGED_RUNTIME_ASSETS: tuple[str, ...] = (
     "cns_scale.py",
     "cns_scale_advisor.py",
     "cns_deploy.py",
+    "cns_deploy_spi.py",
     "cns_recap.py",
     "cns_decisions.py",
     "cns_tree_index.py",

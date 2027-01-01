@@ -687,13 +687,15 @@ cns pod rebalance --agents 2500 --apply
 
 ## Portable Single-Namespace Kubernetes Deployment (`cns deploy`)
 
-Offline, zero-network Kubernetes installer backed by the 256-state `evaluate_k8s_deploy_gate()` (`K8sDeployGateMatrix.lean` `#129`, `CnsK8sSecretBootstrapLock.tla` `#30`, `$0` Sim-Lab `--suite k8s` `#32`). Full guide: [Portable Single-Namespace Kubernetes Deployment Handbook](handbooks/KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md).
+Offline, zero-network Kubernetes installer and pluggable `DeployTarget` SPI dispatcher backed by the 256-state `evaluate_k8s_deploy_gate()` (`K8sDeployGateMatrix.lean` `#129`, `CnsK8sSecretBootstrapLock.tla` `#30`, `$0` Sim-Lab `--suite k8s` `#32`) and the 64-state `evaluate_deploy_target_gate()` (`DeployTargetGateMatrix.lean` `#132`, `$0` Sim-Lab `--suite deploy_spi` `#35`). Guides: [Portable Single-Namespace Kubernetes Deployment Handbook](handbooks/KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md) and [Pluggable DeployTarget SPI](DEPLOY_TARGET_SPI.md).
 
 | Command | Purpose |
 | :--- | :--- |
 | `cns deploy k8s [--namespace <ns>] [--postgres-mode bundled\|external] [--postgres-sslmode require\|verify-ca\|verify-full] [--external-postgres-url <url>] [--image-registry <reg>] [--image-tag <tag>] [--storage-class <sc>] [--secrets-mode k8s-secret\|external-secrets] [--secret-name <name>] [--create-namespace] [--replicas <n>] [--release-name <rel>] [--format manifests\|values] [--output/-o <path>] [--audit] [--json]` | Render standalone multi-document K8s YAML or Helm `values.yaml` override offline with optional inline security gate audit |
 | `cns deploy init-secrets [--repo-root <path>] [--namespace <ns>] [--mode k8s-secret\|external-secrets] [--output/-o <path>] [--postgres-mode bundled\|external] [--external-postgres-url <url>] [--secret-name <name>] [--token-label <label>] [--token-profile <profile>] [--allowed-scopes <csv>] [--rotate] [--json]` | Atomically generate `0o600` K8s `Secret` YAML (strictly outside tracked Git dirs, default `.cns-local/k8s-secrets/<ns>/secrets.yaml`) or secret-free `ExternalSecret` template under exclusive lock + monotonic `bootstrap_epoch` |
 | `cns deploy validate --file/-f <path\|-> [--namespace <ns>] [--postgres-mode bundled\|external] [--json]` | Audit rendered multi-document K8s YAML against all 8 VP-Engineering invariants and print verdict + structured findings |
+| `cns deploy targets [--no-entry-points] [--json]` | List built-in (`k8s`) and discovered `swarmcns.deploy_targets` entry-point adapters with capabilities, egress policy, and secret isolation mode |
+| `cns deploy run --target <name> [--op validate\|provision\|status\|teardown] [--spec <path\|->] [--posture <p>] [--target-is-public] [--contains-private-data] [--allow-scoped-https] [--allow-unrestricted-egress] [--allow-llm-https-egress] [--namespace <ns>] [--output/-o <path>] [--audit] [--no-entry-points] [--json]` | Dispatch a lifecycle operation on any registered `DeployTarget` behind the fail-closed 64-state PRIV-06/egress/secret gate (exit `2` on denial) |
 
 ```sh
 # 1. Bootstrap out-of-band secrets (0600, outside tracked Git dirs)
@@ -704,6 +706,10 @@ cns deploy k8s --namespace swarmcns --postgres-mode bundled --format manifests -
 
 # 3. Validate Helm-rendered YAML in CI before applying
 helm template swarmcns deploy/charts/swarmcns --namespace swarmcns | cns deploy validate --file - --namespace swarmcns --postgres-mode bundled
+
+# 4. List pluggable deploy targets and run the built-in k8s adapter via the SPI
+cns deploy targets
+cns deploy run --target k8s --op validate --namespace swarmcns
 ```
 
 [↑ Back to Top](#table-of-contents)

@@ -6621,6 +6621,218 @@ def _scenario_calibrated_decisions_spi(
     )
 
 
+def _scenario_deploy_target_spi_and_gates(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Permanent $0 Sim-Lab #35: Pluggable DeployTarget SPI discovery, built-in k8s target,
+    custom entry-point adapter registration, shadowing refusal, and fail-closed gates.
+    """
+    import cns_deploy_spi  # noqa: PLC0415
+
+    _ = sim_home
+    calls: list[tuple[str, str]] = []
+
+    class _FakeEntryPoint:
+        def __init__(self, name: str, obj: Any) -> None:
+            self.name = name
+            self._obj = obj
+
+        def load(self) -> Any:
+            return self._obj
+
+    class _CustomAdapter:
+        def __init__(self, name: str, egress: str = "allowlist", secrets: str = "external_vault") -> None:
+            self.name = name
+            self.capabilities = frozenset({"validate", "provision", "status", "teardown", "edge_preview"})
+            self.egress_policy = egress
+            self.secret_isolation = secrets
+
+        def validate(self, spec: dict[str, Any]) -> dict[str, Any]:
+            calls.append((self.name, "validate"))
+            return {"ok": True, "adapter": self.name, "namespace": spec.get("namespace", "default")}
+
+        def provision(self, spec: dict[str, Any]) -> dict[str, Any]:
+            calls.append((self.name, "provision"))
+            return {"ok": True, "adapter": self.name, "mode": "simulated"}
+
+        def status(self, spec: dict[str, Any]) -> dict[str, Any]:
+            calls.append((self.name, "status"))
+            return {"ok": True, "adapter": self.name, "state": "ready"}
+
+        def teardown(self, spec: dict[str, Any]) -> dict[str, Any]:
+            calls.append((self.name, "teardown"))
+            return {"ok": True, "adapter": self.name, "removed": False}
+
+    cns_deploy_spi.clear_custom_deploy_targets()
+    try:
+        # (a) Built-in k8s target discovery & descriptor metadata.
+        listed = cns_deploy_spi.list_deploy_targets(include_entry_points=False)
+        by_name = {item["name"]: item for item in listed}
+        if "k8s" not in by_name or by_name["k8s"]["source"] != "builtin":
+            return False, f"(a) built-in k8s target missing from discovery: {listed!r}"
+        if by_name["k8s"]["secret_isolation"] != "readonly_mount":
+            return False, f"(a) unexpected k8s secret isolation: {by_name['k8s']!r}"
+
+        # (b) Dispatch built-in k8s validate + provision (offline) + status + fail-closed teardown.
+        out_file = tmp_root / "deploy_spi_k8s.yaml"
+        val_res = cns_deploy_spi.dispatch_deploy_target(
+            "k8s",
+            "validate",
+            {"namespace": "swarmcns-spi", "postgres_mode": "bundled"},
+            include_entry_points=False,
+        )
+        if not val_res["ok"] or val_res["decision"] != "allow_deploy_target":
+            return False, f"(b) k8s validate failed: {val_res!r}"
+
+        prov_res = cns_deploy_spi.dispatch_deploy_target(
+            "k8s",
+            "provision",
+            {"namespace": "swarmcns-spi", "format": "manifests", "output_path": str(out_file), "audit": True},
+            include_entry_points=False,
+        )
+        if not prov_res["ok"] or not out_file.is_file():
+            return False, f"(b) k8s provision failed: {prov_res!r}"
+
+        stat_res = cns_deploy_spi.dispatch_deploy_target(
+            "k8s",
+            "status",
+            {"namespace": "swarmcns-spi", "output_path": str(out_file)},
+            include_entry_points=False,
+        )
+        if not stat_res["ok"] or not stat_res["result"].get("artifact_exists"):
+            return False, f"(b) k8s status failed: {stat_res!r}"
+
+        td_res = cns_deploy_spi.dispatch_deploy_target(
+            "k8s",
+            "teardown",
+            {"namespace": "swarmcns-spi"},
+            include_entry_points=False,
+        )
+        if td_res["ok"] or td_res["decision"] != "allow_deploy_target":
+            return False, f"(b) k8s offline teardown must fail closed: {td_res!r}"
+
+        # (c) Entry-point discovery, custom adapter execution, and built-in shadowing rejection.
+        custom_ok = _CustomAdapter("cf-sim")
+        shadow_k8s = _CustomAdapter("k8s")
+        unsafe_egress = _CustomAdapter("wide-egress", egress="unrestricted")
+        unsafe_secrets = _CustomAdapter("plain-secrets", secrets="shared_plaintext")
+        loader = lambda _group: [  # noqa: E731
+            _FakeEntryPoint("cf-sim-ep", lambda: custom_ok),
+            _FakeEntryPoint("shadow-k8s-ep", shadow_k8s),
+            _FakeEntryPoint("wide-egress-ep", unsafe_egress),
+            _FakeEntryPoint("plain-secrets-ep", unsafe_secrets),
+        ]
+        targets, sources, diags = cns_deploy_spi.discover_deploy_targets_with_diagnostics(
+            include_entry_points=True,
+            entry_points_loader=loader,
+        )
+        if "cf-sim" not in targets or sources.get("cf-sim") != "entry_point:cf-sim-ep":
+            return False, f"(c) custom entry-point adapter missing: {sources!r}"
+        if sources.get("k8s") != "builtin" or not any("shadow" in d["error"] for d in diags):
+            return False, f"(c) built-in k8s shadowing was not rejected: sources={sources!r}, diags={diags!r}"
+
+        ep_run = cns_deploy_spi.dispatch_deploy_target(
+            "cf-sim",
+            "provision",
+            {"namespace": "sim"},
+            posture="private_team",
+            include_entry_points=True,
+            entry_points_loader=loader,
+        )
+        if not ep_run["ok"] or ("cf-sim", "provision") not in calls:
+            return False, f"(c) custom entry-point adapter did not execute: {ep_run!r}"
+
+        # (d) Fail-closed gates must deny BEFORE invoking any adapter method.
+        calls_before = len(calls)
+        deny_cases = [
+            (
+                "unregistered",
+                cns_deploy_spi.dispatch_deploy_target(
+                    "does-not-exist", "validate", {}, include_entry_points=False
+                ),
+                "deny_unregistered_target",
+            ),
+            (
+                "invalid_posture",
+                cns_deploy_spi.dispatch_deploy_target(
+                    "cf-sim", "validate", {}, posture="mystery", entry_points_loader=loader
+                ),
+                "deny_invalid_posture",
+            ),
+            (
+                "priv06_public_private_data",
+                cns_deploy_spi.dispatch_deploy_target(
+                    "cf-sim",
+                    "provision",
+                    {},
+                    posture="public",
+                    contains_private_data=True,
+                    entry_points_loader=loader,
+                ),
+                "deny_priv06_violation",
+            ),
+            (
+                "egress_unrestricted",
+                cns_deploy_spi.dispatch_deploy_target(
+                    "wide-egress",
+                    "provision",
+                    {},
+                    posture="private_team",
+                    entry_points_loader=loader,
+                ),
+                "deny_egress_policy",
+            ),
+            (
+                "egress_k8s_scoped_without_optin",
+                cns_deploy_spi.dispatch_deploy_target(
+                    "k8s",
+                    "provision",
+                    {"allow_llm_https_egress": True},
+                    posture="private_team",
+                    allow_scoped_https=False,
+                    include_entry_points=False,
+                ),
+                "deny_egress_policy",
+            ),
+            (
+                "secret_plaintext",
+                cns_deploy_spi.dispatch_deploy_target(
+                    "plain-secrets",
+                    "provision",
+                    {},
+                    posture="private_team",
+                    entry_points_loader=loader,
+                ),
+                "deny_secret_isolation",
+            ),
+            (
+                "unsupported_op",
+                cns_deploy_spi.dispatch_deploy_target(
+                    "cf-sim",
+                    "nuke",
+                    {},
+                    posture="private_team",
+                    entry_points_loader=loader,
+                ),
+                "deny_unsupported_operation",
+            ),
+        ]
+        for label, res_d, expected in deny_cases:
+            if res_d["ok"] or res_d["decision"] != expected:
+                return False, f"(d) {label} expected {expected!r}, got {res_d!r}"
+        if len(calls) != calls_before:
+            return False, f"(d) denied gate still invoked adapter method: {calls[calls_before:]!r}"
+    finally:
+        cns_deploy_spi.clear_custom_deploy_targets()
+
+    return (
+        True,
+        f"deploy_spi_sim=PASS(a-d), builtins=1, entry_points_checked=4, shadow_blocked=True, denied_gates=7, calls={len(calls)}",
+    )
+
+
 def run_sim_lab(
     *,
     python_executable: str | None = None,
@@ -6638,13 +6850,14 @@ def run_sim_lab(
     ``suite="k8s"`` runs the portable single-namespace K8s deploy, security gates, secret bootstrap & board directive scenario (1 total).
     ``suite="recap"`` runs the human /recap, Anti-YOLO brief, shipped FO-* flush & FTS5 session-finder scenario (1 total).
     ``suite="decisions"`` runs the Calibrated Decisions SPI offline scenario covering §7.4 criteria (a)-(f) (1 total).
-    ``suite="all"`` runs core + extended + cloud + adaptive + micro_swarm + v2.19 platform + k8s + recap + decisions (34 total).
+    ``suite="deploy_spi"`` runs the pluggable DeployTarget SPI discovery, built-in k8s target & fail-closed gate scenario (1 total).
+    ``suite="all"`` runs core + extended + cloud + adaptive + micro_swarm + v2.19 platform + k8s + recap + decisions + deploy_spi (35 total).
     ``suite="multi_silo"`` runs only ``multi_silo_substrate_isolation`` (1 scenario).
     """
     clean_suite = str(suite or "core").strip().lower()
-    if clean_suite not in ("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s", "recap", "decisions"):
+    if clean_suite not in ("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s", "recap", "decisions", "deploy_spi"):
         raise SimLabError(
-            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all, multi_silo, cloud, adaptive, micro_swarm, k8s, recap, decisions"
+            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all, multi_silo, cloud, adaptive, micro_swarm, k8s, recap, decisions, deploy_spi"
         )
     include_extended = clean_suite in ("extended", "all")
     include_cloud = clean_suite in ("cloud", "all")
@@ -6657,6 +6870,7 @@ def run_sim_lab(
     only_k8s = clean_suite == "k8s"
     only_recap = clean_suite == "recap"
     only_decisions = clean_suite == "decisions"
+    only_deploy_spi = clean_suite == "deploy_spi"
 
     py_exe = str(python_executable or sys.executable)
     t_total_start = time.monotonic()
@@ -6723,6 +6937,16 @@ def run_sim_lab(
                     "calibrated_decisions_spi",
                     "Calibrated Decisions SPI: Deny Short-Circuit, PRIV-06 Egress, NFKC/PII Scrub, Injection Fence, Fail-Closed & Micro-Reserve",
                     lambda: _scenario_calibrated_decisions_spi(
+                        tmp_root, sim_home=sim_home
+                    ),
+                ),
+            ]
+        elif only_deploy_spi:
+            plan = [
+                (
+                    "deploy_target_spi_and_gates",
+                    "Pluggable DeployTarget SPI: Built-In k8s Target, Entry-Point Discovery, Shadowing Refusal & Fail-Closed Gates",
+                    lambda: _scenario_deploy_target_spi_and_gates(
                         tmp_root, sim_home=sim_home
                     ),
                 ),
@@ -7086,6 +7310,13 @@ def run_sim_lab(
                                 tmp_root, sim_home=sim_home
                             ),
                         ),
+                        (
+                            "deploy_target_spi_and_gates",
+                            "Pluggable DeployTarget SPI: Built-In k8s Target, Entry-Point Discovery, Shadowing Refusal & Fail-Closed Gates",
+                            lambda: _scenario_deploy_target_spi_and_gates(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
                     ]
                 )
 
@@ -7140,11 +7371,14 @@ def run_sim_lab(
     elif only_decisions:
         expected_count = 1
         suite_label = "decisions"
+    elif only_deploy_spi:
+        expected_count = 1
+        suite_label = "deploy_spi"
     elif only_adaptive:
         expected_count = 6
         suite_label = "adaptive"
     elif clean_suite == "all":
-        expected_count = 34
+        expected_count = 35
         suite_label = "all"
     elif include_extended:
         expected_count = 13

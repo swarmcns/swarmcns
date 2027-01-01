@@ -14,7 +14,7 @@ Provides:
 - ``audit_k8s_manifests``: static multi-document YAML security auditor.
 - ``init_k8s_secrets``: locked, atomic out-of-band secret bootstrapper
   (``k8s-secret`` or secret-free ``external-secrets`` template).
-- ``main_deploy``: CLI helper for ``cns deploy k8s | init-secrets | validate``.
+- ``main_deploy``: CLI helper for ``cns deploy k8s | init-secrets | validate | targets | run``.
 """
 
 from __future__ import annotations
@@ -3226,11 +3226,81 @@ def _build_deploy_parser() -> argparse.ArgumentParser:
     )
     p_val.add_argument("--json", action="store_true")
 
+    p_tgt = sub.add_parser("targets", help="List discovered pluggable DeployTarget adapters.")
+    p_tgt.add_argument(
+        "--no-entry-points",
+        action="store_true",
+        help="List only built-in and runtime-registered targets without scanning entry points.",
+    )
+    p_tgt.add_argument("--json", action="store_true")
+
+    p_run = sub.add_parser(
+        "run",
+        help="Dispatch validate, provision, status, or teardown on a DeployTarget fail-closed.",
+    )
+    p_run.add_argument("--target", required=True, help="Target name (e.g. k8s)")
+    p_run.add_argument(
+        "--op",
+        choices=("validate", "provision", "status", "teardown"),
+        default="validate",
+        help="Lifecycle operation to dispatch (default: validate)",
+    )
+    p_run.add_argument(
+        "--spec",
+        default=None,
+        help="Optional JSON spec file path, or '-' for stdin.",
+    )
+    p_run.add_argument("--namespace", default=None)
+    p_run.add_argument("--postgres-mode", choices=VALID_POSTGRES_MODES, default=None)
+    p_run.add_argument("--postgres-sslmode", default=None)
+    p_run.add_argument("--external-postgres-url", default=None)
+    p_run.add_argument("--image-registry", default=None)
+    p_run.add_argument("--image-tag", default=None)
+    p_run.add_argument("--storage-class", default=None)
+    p_run.add_argument("--secrets-mode", choices=VALID_SECRET_MODES, default=None)
+    p_run.add_argument("--secret-name", default=None)
+    p_run.add_argument("--create-namespace", action="store_true")
+    p_run.add_argument("--replicas", type=int, default=None)
+    p_run.add_argument("--release-name", default=None)
+    p_run.add_argument("--format", choices=("manifests", "values"), default=None)
+    p_run.add_argument("--output", "-o", default=None)
+    p_run.add_argument("--file", "-f", default=None, help="Optional input manifest file path for validate.")
+    p_run.add_argument("--audit", action="store_true")
+    p_run.add_argument(
+        "--allow-llm-https-egress",
+        action="store_true",
+        help="Opt in to scoped TCP 443 egress for LLM calls (upgrades k8s egress policy to scoped_https).",
+    )
+    p_run.add_argument(
+        "--posture",
+        choices=("public", "private_may_publish", "private_team", "local_only"),
+        default="private_team",
+        help="Repository privacy posture checked by the PRIV-06 deploy gate.",
+    )
+    p_run.add_argument("--target-is-public", action="store_true")
+    p_run.add_argument("--contains-private-data", action="store_true")
+    p_run.add_argument("--allow-scoped-https", action="store_true")
+    p_run.add_argument("--allow-unrestricted-egress", action="store_true")
+    p_run.add_argument("--no-entry-points", action="store_true")
+    p_run.add_argument("--json", action="store_true")
+
     return parser
 
 
+def _load_deploy_spi() -> Any:
+    """Lazily import ``cns_deploy_spi`` to keep base ``cns deploy k8s`` startup minimal."""
+    try:
+        import cns_deploy_spi  # noqa: PLC0415
+
+        return cns_deploy_spi
+    except ImportError:
+        from . import cns_deploy_spi  # type: ignore[no-redef]  # noqa: PLC0415
+
+        return cns_deploy_spi
+
+
 def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
-    """CLI entry helper for ``cns deploy k8s | init-secrets | validate``."""
+    """CLI entry helper for ``cns deploy k8s | init-secrets | validate | targets | run``."""
     parser = _build_deploy_parser()
     if isinstance(args, argparse.Namespace):
         ns = args
@@ -3388,6 +3458,117 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
                     sys.stdout.write(
                         f"  - [{finding['check']}] {finding['resource']}: {finding['message']}\n"
                     )
+            return 0 if result["ok"] else 1
+
+        if cmd == "targets":
+            spi = _load_deploy_spi()
+            targets_map, sources_map, diagnostics = spi.discover_deploy_targets_with_diagnostics(
+                include_entry_points=not ns.no_entry_points,
+            )
+            items = []
+            for tname in sorted(targets_map):
+                desc = spi.validate_deploy_target(targets_map[tname])
+                items.append(
+                    spi.DeployTargetDescriptor(
+                        name=desc.name,
+                        source=sources_map.get(tname, "unknown"),
+                        capabilities=desc.capabilities,
+                        egress_policy=desc.egress_policy,
+                        secret_isolation=desc.secret_isolation,
+                        operations=desc.operations,
+                    ).to_dict()
+                )
+            payload = {
+                "ok": True,
+                "spi_version": spi.DEPLOY_TARGET_SPI_VERSION,
+                "entry_point_group": spi.DEPLOY_TARGET_ENTRY_POINT_GROUP,
+                "targets": items,
+                "diagnostics": diagnostics,
+            }
+            if ns.json:
+                sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+            else:
+                for item in items:
+                    caps = ", ".join(item["capabilities"])
+                    sys.stdout.write(
+                        f"{item['name']} ({item['source']}) "
+                        f"egress={item['egress_policy']} "
+                        f"secrets={item['secret_isolation']} "
+                        f"caps=[{caps}]\n"
+                    )
+                for diag in diagnostics:
+                    sys.stderr.write(
+                        f"warning: entry point {diag['entry_point']}: {diag['error']}\n"
+                    )
+            return 0
+
+        if cmd == "run":
+            spi = _load_deploy_spi()
+            spec: dict[str, Any] = {}
+            if ns.spec:
+                raw_spec = sys.stdin.read() if ns.spec == "-" else _read_via_spi(Path(ns.spec))
+                parsed_spec = json.loads(raw_spec)
+                if not isinstance(parsed_spec, dict):
+                    raise ValueError("--spec JSON must be an object")
+                spec.update(parsed_spec)
+
+            for flag_name, spec_key in (
+                ("namespace", "namespace"),
+                ("postgres_mode", "postgres_mode"),
+                ("postgres_sslmode", "postgres_sslmode"),
+                ("external_postgres_url", "external_postgres_url"),
+                ("image_registry", "image_registry"),
+                ("image_tag", "image_tag"),
+                ("storage_class", "storage_class"),
+                ("secrets_mode", "secrets_mode"),
+                ("secret_name", "secret_name"),
+                ("replicas", "replicas"),
+                ("release_name", "release_name"),
+                ("format", "format"),
+                ("output", "output_path"),
+                ("file", "file"),
+            ):
+                val = getattr(ns, flag_name, None)
+                if val is not None:
+                    spec[spec_key] = val
+            if ns.create_namespace:
+                spec["create_namespace"] = True
+            if ns.audit:
+                spec["audit"] = True
+            if ns.allow_llm_https_egress:
+                spec["allow_llm_https_egress"] = True
+
+            result = spi.dispatch_deploy_target(
+                ns.target,
+                ns.op,
+                spec,
+                posture=ns.posture,
+                target_is_public=ns.target_is_public,
+                contains_private_data=ns.contains_private_data,
+                allow_scoped_https=ns.allow_scoped_https or ns.allow_llm_https_egress,
+                allow_unrestricted_egress=ns.allow_unrestricted_egress,
+                include_entry_points=not ns.no_entry_points,
+            )
+            if ns.json:
+                sys.stdout.write(json.dumps(result, indent=2) + "\n")
+            else:
+                if result["decision"] != "allow_deploy_target":
+                    sys.stderr.write(
+                        f"DENIED: {result['decision']} "
+                        f"(target={result['target']}, op={result['operation']})\n"
+                    )
+                elif result["ok"]:
+                    sys.stdout.write(
+                        f"OK: target={result['target']} op={result['operation']} "
+                        f"decision={result['decision']}\n"
+                    )
+                else:
+                    err = result.get("error") or (result.get("result") or {}).get("error") or "operation failed"
+                    sys.stderr.write(
+                        f"FAILED: target={result['target']} op={result['operation']}: {err}\n"
+                    )
+            if result["decision"] != "allow_deploy_target":
+                return 2
             return 0 if result["ok"] else 1
 
         sys.stderr.write(f"Unknown deploy subcommand: {cmd}\n")
