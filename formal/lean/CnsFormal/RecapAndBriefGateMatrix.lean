@@ -206,7 +206,7 @@ theorem scope_mismatch_never_allows
     recapAndBriefGateTable viewerCanSeePrivate excludePrivate targetIsPrivate false
       hasCriticalBlastRadius briefHasContextAndOptions customReplyAvailable ≠
       RecapAndBriefDecision.allow_brief_with_guardrail := by
-  rw [table_matches_model, table_matches_model]
+  rw [table_matches_model]
   cases viewerCanSeePrivate <;> cases excludePrivate <;> cases targetIsPrivate <;>
     cases hasCriticalBlastRadius <;> cases briefHasContextAndOptions <;>
     cases customReplyAvailable <;> decide
@@ -218,7 +218,7 @@ theorem critical_blast_radius_missing_brief_requires_anti_yolo
       true false customReplyAvailable ≠ RecapAndBriefDecision.allow_recap ∧
     recapAndBriefGateTable viewerCanSeePrivate excludePrivate targetIsPrivate scopeMatches
       true false customReplyAvailable ≠ RecapAndBriefDecision.allow_brief_with_guardrail := by
-  rw [table_matches_model, table_matches_model]
+  rw [table_matches_model]
   cases viewerCanSeePrivate <;> cases excludePrivate <;> cases targetIsPrivate <;>
     cases scopeMatches <;> cases customReplyAvailable <;> decide
 
@@ -230,7 +230,7 @@ theorem critical_blast_radius_missing_custom_reply_requires_anti_yolo
       true briefHasContextAndOptions false ≠ RecapAndBriefDecision.allow_recap ∧
     recapAndBriefGateTable viewerCanSeePrivate excludePrivate targetIsPrivate scopeMatches
       true briefHasContextAndOptions false ≠ RecapAndBriefDecision.allow_brief_with_guardrail := by
-  rw [table_matches_model, table_matches_model]
+  rw [table_matches_model]
   cases viewerCanSeePrivate <;> cases excludePrivate <;> cases targetIsPrivate <;>
     cases scopeMatches <;> cases briefHasContextAndOptions <;> decide
 
