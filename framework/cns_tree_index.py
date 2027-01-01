@@ -1091,9 +1091,37 @@ def _tree_index_db_path(root_res: Path) -> Path:
     return cns_local / TREE_INDEX_FILENAME
 
 
+@contextlib.contextmanager
+def _privacy_scan_scope() -> Iterator[None]:
+    """Enter ``cns_privacy.repo_scan_scope()`` when available so cold scans reuse policy/stream lookups."""
+    try:
+        import cns_privacy as _cpriv  # noqa: PLC0415
+        cm = _cpriv.repo_scan_scope()
+    except Exception:  # noqa: BLE001
+        cm = contextlib.nullcontext()
+    with cm:
+        yield
+
+
 def _open_sqlite_ro(db_path: Path) -> Any:
+    import urllib.parse  # noqa: PLC0415
+
     sq = _sqlite3_mod()
-    uri = f"file:{db_path.as_posix()}?mode=ro"
+    wal_path = db_path.parent / f"{db_path.name}-wal"
+    shm_path = db_path.parent / f"{db_path.name}-shm"
+    journal_path = db_path.parent / f"{db_path.name}-journal"
+    encoded = urllib.parse.quote(str(db_path))
+    has_active_wal = wal_path.exists() and wal_path.stat().st_size > 0
+    if has_active_wal:
+        if not shm_path.exists():
+            # Opening a WAL-mode DB with ?mode=ro creates a -shm file on disk;
+            # fail closed to in-memory scan so read-only callers perform zero writes.
+            raise OSError(f"Active WAL without SHM at {db_path}")
+        uri = f"file:{encoded}?mode=ro"
+    elif journal_path.exists():
+        uri = f"file:{encoded}?mode=ro"
+    else:
+        uri = f"file:{encoded}?mode=ro&immutable=1"
     conn = sq.connect(uri, uri=True, timeout=2.0)
     conn.row_factory = sq.Row
     return conn
@@ -1527,6 +1555,20 @@ def _scan_full_repo_tree(
     privacy_acl_sig: str,
 ) -> tuple[list[EpicEntry], list[ItemEntry], dict[str, int]]:
     """Perform a single top-down pruned scan anchored strictly on ``_cns/EPIC.md`` / ``_eos/EPIC.md``."""
+    with _privacy_scan_scope():
+        return _scan_full_repo_tree_inner(
+            root_res,
+            include_evidence=include_evidence,
+            privacy_acl_sig=privacy_acl_sig,
+        )
+
+
+def _scan_full_repo_tree_inner(
+    root_res: Path,
+    *,
+    include_evidence: bool,
+    privacy_acl_sig: str,
+) -> tuple[list[EpicEntry], list[ItemEntry], dict[str, int]]:
     epics_by_rel: dict[str, EpicEntry] = {}
     items_by_rel: dict[str, ItemEntry] = {}
     dirs_map: dict[str, int] = {}
@@ -1568,11 +1610,12 @@ def _scan_full_repo_tree(
             scan_roots.append((sdir, frozenset()))
 
     # Walk root + private/stream roots with a single logical structural walk count
+    # and shared seen_inodes so nested private/stream directories are never walked twice.
     walk_dirs_visited = 0
+    seen_inodes: set[tuple[int, int]] = set()
     _bump_stat("walk_count", 1)
     for base_dir, extra_skip in scan_roots:
         skip = COMMON_SCAN_SKIP_DIRS | extra_skip
-        seen_inodes: set[tuple[int, int]] = set()
         stack: list[tuple[Path, bool]] = [(base_dir.resolve(), False)]
         while stack:
             cur, inside_epic = stack.pop()
@@ -1598,29 +1641,31 @@ def _scan_full_repo_tree(
             # so a 20,000-dir brownfield repo stays O(epics + containers) on warm stat checks.
             if cur == root_res or cur == base_dir.resolve() or (inside_epic and include_evidence):
                 dirs_map[rel_cur] = int(st_cur.st_mtime_ns)
+            raw_subdirs: list[os.DirEntry[str]] = []
             try:
                 with os.scandir(str(cur)) as it:
-                    entries = sorted(it, key=lambda e: e.name)
+                    for ent in it:
+                        name = ent.name
+                        if name in skip and name not in _EPIC_META_DIRS:
+                            continue
+                        try:
+                            if not ent.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        raw_subdirs.append(ent)
             except OSError:
                 continue
+            subdirs = sorted(raw_subdirs, key=lambda e: e.name)
             meta_name: str | None = None
-            subdirs: list[os.DirEntry[str]] = []
-            for ent in entries:
-                name = ent.name
-                try:
-                    est = ent.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.S_ISLNK(est.st_mode) or not stat.S_ISDIR(est.st_mode):
-                    continue
-                if name in _EPIC_META_DIRS:
+            for ent in subdirs:
+                if ent.name in _EPIC_META_DIRS:
                     epic_md = Path(ent.path) / "EPIC.md"
                     try:
                         if not epic_md.is_symlink() and epic_md.is_file():
-                            meta_name = name
+                            meta_name = ent.name
                     except OSError:
                         pass
-                subdirs.append(ent)
 
             if meta_name is not None and rel_cur not in seen_epics:
                 seen_epics.add(rel_cur)
@@ -1910,38 +1955,39 @@ def _try_incremental_refresh(
         if not any(it.rel_path.startswith(er + "/") for er in affected_epics)
     }
     new_dirs = dict(dirs_map)
-    stream_entries = _configured_stream_entries(root_res)
-    scope_ctx = _load_repo_scope_context(root_res)
-    for er in sorted(affected_epics):
-        ep_path = root_res / er
-        meta_name = _detect_epic_meta_name(ep_path)
-        if meta_name is None:
-            # Epic removed or invalidated
-            for dk in [k for k in new_dirs if k == er or k.startswith(er + "/")]:
-                new_dirs.pop(dk, None)
-            continue
-        st_scope, st_priv = _match_stream_scope(er, stream_entries)
-        ep_entry, ep_items = _parse_single_epic(
-            root_res,
-            ep_path,
-            meta_name,
-            include_evidence=include_evidence,
-            stream_scope=st_scope,
-            stream_private=st_priv,
-            scope_ctx=scope_ctx,
-        )
-        new_epics_by_rel[ep_entry.rel_path] = ep_entry
-        for it_entry in ep_items:
-            new_items_by_rel[it_entry.rel_path] = it_entry
-        for drel, dpath in (
-            (er, ep_path),
-            (f"{er}/{meta_name}", ep_path / meta_name),
-            (f"{er}/{meta_name}/work", ep_path / meta_name / "work"),
-        ):
-            mt = _stat_dir_mtime(dpath)
-            if mt is not None:
-                new_dirs[drel] = mt
-        _record_epic_meta_file_tokens(new_dirs, er, ep_path, meta_name)
+    with _privacy_scan_scope():
+        stream_entries = _configured_stream_entries(root_res)
+        scope_ctx = _load_repo_scope_context(root_res)
+        for er in sorted(affected_epics):
+            ep_path = root_res / er
+            meta_name = _detect_epic_meta_name(ep_path)
+            if meta_name is None:
+                # Epic removed or invalidated
+                for dk in [k for k in new_dirs if k == er or k.startswith(er + "/")]:
+                    new_dirs.pop(dk, None)
+                continue
+            st_scope, st_priv = _match_stream_scope(er, stream_entries)
+            ep_entry, ep_items = _parse_single_epic(
+                root_res,
+                ep_path,
+                meta_name,
+                include_evidence=include_evidence,
+                stream_scope=st_scope,
+                stream_private=st_priv,
+                scope_ctx=scope_ctx,
+            )
+            new_epics_by_rel[ep_entry.rel_path] = ep_entry
+            for it_entry in ep_items:
+                new_items_by_rel[it_entry.rel_path] = it_entry
+            for drel, dpath in (
+                (er, ep_path),
+                (f"{er}/{meta_name}", ep_path / meta_name),
+                (f"{er}/{meta_name}/work", ep_path / meta_name / "work"),
+            ):
+                mt = _stat_dir_mtime(dpath)
+                if mt is not None:
+                    new_dirs[drel] = mt
+            _record_epic_meta_file_tokens(new_dirs, er, ep_path, meta_name)
     return (
         sorted(new_epics_by_rel.values(), key=lambda e: e.rel_path),
         sorted(new_items_by_rel.values(), key=lambda i: i.rel_path),
@@ -2201,11 +2247,12 @@ def search_fts(
     allow_private_partition = any(s != "public" for s in allowed_scopes)
     root_res = Path(repo_root).expanduser().resolve()
     eff_ro = bool(_READ_ONLY_VAR.get() if read_only is None else (read_only or _READ_ONLY_VAR.get()))
-    snap = get_repo_tree_snapshot(
-        root_res,
-        include_evidence=include_evidence,
-        read_only=eff_ro,
-    )
+    with _privacy_scan_scope():
+        snap = get_repo_tree_snapshot(
+            root_res,
+            include_evidence=include_evidence,
+            read_only=eff_ro,
+        )
     epic_norm = str(epic or "").strip().rstrip("/") or None
     epic_leaf = Path(epic_norm).name if epic_norm else None
 
