@@ -15619,15 +15619,11 @@ def _tool_upstream_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
 def _tool_recap(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     """Read-only <=20-line 5-section human context recap (PRIV-06 / ViewerContext isolated)."""
     import cns_recap as _cns_recap  # noqa: PLC0415
-    import cns_storage as _cns_st  # noqa: PLC0415
 
     exclude_private, gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
-    if exclude_private:
-        eff_viewer = _cns_st.ViewerContext.public_only(viewer_id=server.caller_identity or server.agent)
-    else:
-        eff_viewer = _resolve_server_viewer(
-            server, args, multi_user=sec_ctx["multi_user"], for_write=False
-        )
+    eff_viewer = _resolve_server_viewer(
+        server, args, multi_user=sec_ctx["multi_user"], for_write=False
+    )
 
     def _clean_opt_id(key: str) -> str | None:
         raw = args.get(key)
@@ -15679,15 +15675,11 @@ def _tool_recap(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
 def _tool_attention_summary(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     """Read-only unified 5-category Owner Attention summary (PRIV-06 / ViewerContext aware)."""
     import cns_attention as _cns_att  # noqa: PLC0415
-    import cns_storage as _cns_st  # noqa: PLC0415
 
     exclude_private, gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
-    if exclude_private:
-        eff_viewer = _cns_st.ViewerContext.public_only(viewer_id=server.caller_identity or server.agent)
-    else:
-        eff_viewer = _resolve_server_viewer(
-            server, args, multi_user=sec_ctx["multi_user"], for_write=False
-        )
+    eff_viewer = _resolve_server_viewer(
+        server, args, multi_user=sec_ctx["multi_user"], for_write=False
+    )
     summary = _cns_att.collect_owner_attention(
         server.repo_root,
         viewer=eff_viewer,
@@ -15698,9 +15690,15 @@ def _tool_attention_summary(server: "EosMcpServer", args: dict[str, Any]) -> dic
         "read_only": True,
         "gate_verdict": gate_verdict,
         "outcome_state": "done",
-        "exclude_private": exclude_private,
     }
-    return _scrub_host_paths_obj(payload, server.repo_root)
+    if exclude_private:
+        payload.pop("repo_root", None)
+    out = _scrub_host_paths_obj(payload, server.repo_root)
+    if exclude_private:
+        priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
+        out = _scrub_private_obj_recursive(out, server.repo_root, priv_ids, priv_rels)
+    out["exclude_private"] = exclude_private
+    return out
 
 
 def _tool_topology_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:

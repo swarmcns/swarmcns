@@ -26730,7 +26730,7 @@ def build_parser(
     bo_run.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     sim_p = sub.add_parser("sim-lab", help="run the $0 real-process Sim-Lab scenarios or emit a portable CI template")
-    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s"), help="scenario suite: core (7), extended (13), all (32), multi_silo, cloud (2), adaptive (6), micro_swarm (6), or k8s (1)")
+    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s", "recap"), help="scenario suite: core (7), extended (13), all (33), multi_silo, cloud (2), adaptive (6), micro_swarm (6), k8s (1), or recap (1)")
     sim_p.add_argument("--live-llm", dest="live_llm", action="store_true", help="opt-in live LLM hook for adaptive Lean proof campaign (default: $0.00 deterministic)")
     sim_p.add_argument("--emit-template", dest="emit_template", type=Path, default=None, help="write a portable $0 Sim-Lab template into <dir>")
     sim_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
@@ -32894,14 +32894,31 @@ def _main_bound(
                         requested_scopes=getattr(args, "scopes", None),
                         default_exclude_private=False,
                     )
-                    fs_res = _cns_recall.find_sessions(
-                        rc_repo,
-                        str(rc_query or ""),
-                        limit=int(getattr(args, "limit", 10) or 10),
-                        viewer=fs_viewer,
-                        exclude_private=bool(getattr(args, "exclude_private", False)),
-                        rebuild=bool(getattr(args, "rebuild", False)),
-                    )
+                    fs_limit_raw = getattr(args, "limit", None)
+                    fs_limit = int(fs_limit_raw) if fs_limit_raw not in (None, "") else 10
+                    fs_kwargs: dict[str, Any] = {
+                        "limit": fs_limit,
+                        "viewer": fs_viewer,
+                        "exclude_private": bool(getattr(args, "exclude_private", False)),
+                        "rebuild": bool(getattr(args, "rebuild", False)),
+                    }
+                    if epic_filt:
+                        fs_kwargs["epic_filter"] = epic_filt
+                    try:
+                        fs_res = _cns_recall.find_sessions(
+                            rc_repo,
+                            str(rc_query or ""),
+                            **fs_kwargs,
+                        )
+                    except TypeError:
+                        if "epic_filter" not in fs_kwargs:
+                            raise
+                        fs_kwargs.pop("epic_filter", None)
+                        fs_res = _cns_recall.find_sessions(
+                            rc_repo,
+                            str(rc_query or ""),
+                            **fs_kwargs,
+                        )
                 except (_cns_recall.RecallError, ValueError) as exc:
                     raise CnsError(str(exc)) from exc
                 if args.as_json:

@@ -540,3 +540,280 @@ def test_http_recap_workstreams_sessions_kanban_and_custom_resolve(tmp_path: Pat
         assert "Hold prod deploy" in res_ok["note"]
     finally:
         srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 4. EPIC_080_RCP Cross-Seam & Visual QA Remediation Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_sim_lab_recap_suite_and_recall_sessions_epic_filter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import argparse
+    import cns_recall
+
+    # Verify sim-lab --suite accepts "recap" and help text reflects 33 / recap (1)
+    parser = epic_mod.build_parser()
+    ns = parser.parse_args(["sim-lab", "--suite", "recap"])
+    assert ns.suite == "recap"
+    sim_action = next(
+        a
+        for sub in parser._actions
+        if isinstance(sub, argparse._SubParsersAction)
+        for sp in [sub.choices.get("sim-lab")]
+        if sp is not None
+        for a in sp._actions
+        if "--suite" in (a.option_strings or [])
+    )
+    assert "recap" in (sim_action.choices or ())
+    assert "all (33)" in str(sim_action.help)
+    assert "recap (1)" in str(sim_action.help)
+
+    # Verify cns recall --sessions --epic passes epic_filter when supported and falls back gracefully
+    repo = _make_rich_repo(tmp_path, "rc_epic_filt")
+    seen_calls: list[dict[str, Any]] = []
+
+    def _fake_find_with_epic(repo_root: Path, query: str = "", **kwargs: Any) -> dict[str, Any]:
+        seen_calls.append(dict(kwargs))
+        return {"matches": [], "total_matches": 0, "exclude_private": bool(kwargs.get("exclude_private"))}
+
+    monkeypatch.setattr(cns_recall, "find_sessions", _fake_find_with_epic)
+    rc = epic_mod.main(["recall", "recap", "--sessions", "--repo", str(repo), "--epic", "EPIC_001_PUB", "--json"])
+    assert rc == 0
+    _ = capsys.readouterr()
+    assert len(seen_calls) == 1
+    assert seen_calls[0].get("epic_filter") == "EPIC_001_PUB"
+
+    # Graceful fallback when find_sessions lacks epic_filter kwarg
+    fallback_calls: list[dict[str, Any]] = []
+
+    def _fake_find_no_epic(repo_root: Path, query: str = "", *, limit: int = 10, viewer: Any = None, exclude_private: bool = False, rebuild: bool = False) -> dict[str, Any]:
+        fallback_calls.append({"limit": limit, "exclude_private": exclude_private, "rebuild": rebuild})
+        return {"matches": [], "total_matches": 0, "exclude_private": exclude_private}
+
+    monkeypatch.setattr(cns_recall, "find_sessions", _fake_find_no_epic)
+    rc = epic_mod.main(["recall", "recap", "--sessions", "--repo", str(repo), "--epic", "EPIC_001_PUB", "--json"])
+    assert rc == 0
+    _ = capsys.readouterr()
+    assert len(fallback_calls) == 1
+    assert fallback_calls[0]["limit"] >= 1
+
+
+def test_mcp_non_widening_viewer_context_and_attention_scrub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import cns_attention
+    import cns_storage
+
+    repo = _make_rich_repo(tmp_path, "mcp_nowiden")
+    ro = cns_mcp.CnsMcpServer(repo, profile="readonly")
+
+    # Restricted viewer whose clearance does NOT include "public" or "local_private"
+    narrow_viewer = cns_storage.ViewerContext(
+        visible=frozenset({"stream:restricted_only"}),
+        viewer_id="narrow-bot",
+    )
+    monkeypatch.setattr(cns_mcp, "_resolve_server_viewer", lambda *a, **kw: narrow_viewer)
+
+    captured_recap_viewers: list[Any] = []
+    orig_build_recap = cns_recap.build_human_recap
+
+    def _spy_build_recap(*a: Any, **kw: Any) -> dict[str, Any]:
+        captured_recap_viewers.append(kw.get("viewer"))
+        return orig_build_recap(*a, **kw)
+
+    monkeypatch.setattr(cns_recap, "build_human_recap", _spy_build_recap)
+    is_err, _ = _call_mcp(ro, "cns_recap", {"epic": "EPIC_001_PUB", "exclude_private": True})
+    assert not is_err
+    assert len(captured_recap_viewers) == 1
+    assert captured_recap_viewers[0] is narrow_viewer
+    assert "public" not in captured_recap_viewers[0].visible
+
+    # _tool_attention_summary preserves narrow viewer AND scrubs private epic refs recursively
+    captured_att_viewers: list[Any] = []
+
+    def _fake_collect_att(*a: Any, **kw: Any) -> dict[str, Any]:
+        captured_att_viewers.append(kw.get("viewer"))
+        return {
+            "ok": True,
+            "repo_root": str(repo),
+            "counts": {"direct_mentions": 1},
+            "categories": {
+                "direct_mentions": [
+                    {
+                        "id": "dm-1",
+                        "title": "Mention of EPIC_999_PRV secret",
+                        "brief": {"context_lines": ["ref .cns-local/private/EPIC_999_PRV"]},
+                    }
+                ]
+            },
+            "items": [],
+        }
+
+    monkeypatch.setattr(cns_attention, "collect_owner_attention", _fake_collect_att)
+    is_err, att_out = _call_mcp(ro, "cns_attention_summary", {"exclude_private": True})
+    assert not is_err
+    assert len(captured_att_viewers) == 1
+    assert captured_att_viewers[0] is narrow_viewer
+    assert "public" not in captured_att_viewers[0].visible
+    assert "repo_root" not in att_out
+    assert "EPIC_999_PRV" not in json.dumps(att_out)
+
+
+def test_http_rem_edge_rbac_kanban_etag_and_sessions_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import cns_attention
+    import cns_recall
+    import cns_storage
+
+    repo = _make_rich_repo(tmp_path, "http_rem_edge")
+    # Declare streams inside cns/cns_repo_config.yaml (canonical load_streams_config source)
+    cfg_p = repo / "cns" / "cns_repo_config.yaml"
+    cfg_p.write_text(
+        "schema_version: 1\n"
+        "privacy:\n"
+        "  repo_posture: private_team\n"
+        "streams:\n"
+        "  - id: core\n"
+        "    title: Core Stream\n"
+        "    visibility: public\n"
+        "    paths: [specs/EPIC_001_PUB]\n"
+        "  - id: vault\n"
+        "    title: Private Vault\n"
+        "    visibility: local_private\n"
+        "    private: true\n"
+        "    paths: [.cns-local/private]\n",
+        encoding="utf-8",
+    )
+    # Tag public epic into stream "core" and add a card with a private owns_paths entry + secret-like text
+    pub_emd = repo / "specs" / "EPIC_001_PUB" / "_cns" / "EPIC.md"
+    pub_raw = pub_emd.read_text(encoding="utf-8")
+    p_parts = pub_raw.split("---", 2)
+    if len(p_parts) == 3:
+        pub_emd.write_text(f"---{p_parts[1]}stream: core\n---{p_parts[2]}", encoding="utf-8")
+    pub_card = repo / "specs" / "EPIC_001_PUB" / "_cns" / "work" / "S1-01.md"
+    pub_card.write_text(
+        pub_card.read_text(encoding="utf-8").replace(
+            "owns_paths: [framework/cns_site.py]",
+            "owns_paths: [framework/cns_site.py, .cns-local/private/secret.yaml]",
+        ),
+        encoding="utf-8",
+    )
+
+    srv = cns_site.create_live_server(repo, port=0, writable=True, epic_mod=epic_mod)
+    csrf = srv.cns_csrf_token  # type: ignore[attr-defined]
+    try:
+        # 1. /api/kanban.json stream counts are accurate non-None ints + private owns_paths filtered
+        st, kb, _ = _dispatch(srv, "GET", "/api/kanban.json?exclude_private=1")
+        assert st == 200
+        core_streams = [s for s in kb["streams"] if s["id"] == "core"]
+        assert len(core_streams) == 1
+        cs_entry = core_streams[0]
+        for k in ("total", "count", "open", "done", "blocked", "in_progress", "todo"):
+            assert isinstance(cs_entry.get(k), int)
+        assert cs_entry["total"] == 1
+        assert cs_entry["count"] == 1
+        assert cs_entry["open"] == 1
+        assert cs_entry["in_progress"] == 1
+        assert cs_entry["done"] == 0
+        assert all(".cns-local/private" not in p for it in kb["items"] for p in it.get("owns_paths", []))
+
+        # 2. /api/kanban.json fails closed when storage provider returns Locked
+        orig_get_prov = cns_storage.StoreRegistry.get_provider
+
+        class _LockedProvider:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+                self.mount_id = getattr(inner, "mount_id", cns_storage.DEFAULT_MOUNT)
+
+            def capabilities(self) -> Any:
+                return self._inner.capabilities()
+
+            def read(self, ref: Any, *, viewer: Any = None) -> Any:
+                if "EPIC_001_PUB" in str(getattr(ref, "logical_key", "")):
+                    return cns_storage.Locked(
+                        reason="scope_denied",
+                        scope_id="local_private",
+                        ref=ref,
+                    )
+                return self._inner.read(ref, viewer=viewer)
+
+        monkeypatch.setattr(
+            cns_storage.StoreRegistry,
+            "get_provider",
+            lambda self_reg, *a, **kw: _LockedProvider(orig_get_prov(self_reg, *a, **kw)),
+        )
+        st_l, kb_l, _ = _dispatch(srv, "GET", "/api/kanban.json?exclude_private=1&refresh=1")
+        assert st_l == 200
+        assert all(e["id"] != "EPIC_001_PUB" for e in kb_l["epics"])
+        assert all(i["epic_id"] != "EPIC_001_PUB" for i in kb_l["items"])
+        monkeypatch.setattr(cns_storage.StoreRegistry, "get_provider", orig_get_prov)
+
+        # 3. /api/recap and /api/workstreams omit repo_root unconditionally
+        st, rec_full, _ = _dispatch(srv, "GET", "/api/recap?epic=EPIC_001_PUB&exclude_private=0")
+        assert st == 200 and "repo_root" not in rec_full
+        st, ws_full, _ = _dispatch(srv, "GET", "/api/workstreams?limit=5&exclude_private=0")
+        assert st == 200 and "repo_root" not in ws_full
+
+        # 4. /api/sessions/find guarantees ok: True, omits repo_root, and forwards readonly
+        seen_sf_kwargs: list[dict[str, Any]] = []
+        orig_find_sessions = cns_recall.find_sessions
+
+        def _spy_find_sessions(*a: Any, **kw: Any) -> dict[str, Any]:
+            seen_sf_kwargs.append(dict(kw))
+            return {"matches": [], "total_matches": 0, "repo_root": str(repo), "elapsed_ms": 1.2}
+
+        monkeypatch.setattr(cns_recall, "find_sessions", _spy_find_sessions)
+        st, sf_ok, _ = _dispatch(srv, "GET", "/api/sessions/find?q=recap&exclude_private=1")
+        assert st == 200
+        assert sf_ok["ok"] is True
+        assert "repo_root" not in sf_ok
+        assert len(seen_sf_kwargs) == 1
+        monkeypatch.setattr(cns_recall, "find_sessions", orig_find_sessions)
+
+        # 5. /api/attention viewer_clearance_hash ETag isolation + Vary on 304 + repo_root omitted
+        st_pub, att_pub, hdrs_pub = _dispatch(srv, "GET", "/api/attention?exclude_private=1")
+        assert st_pub == 200
+        assert "repo_root" not in att_pub
+        etag_pub = hdrs_pub.get("ETag")
+        assert etag_pub
+        assert "authorization" in (hdrs_pub.get("Vary") or "").lower()
+
+        st_304, _, hdrs_304 = _dispatch(
+            srv, "GET", "/api/attention?exclude_private=1", headers={"If-None-Match": etag_pub}
+        )
+        assert st_304 == 304
+        assert "authorization" in (hdrs_304.get("Vary") or "").lower()
+        assert "x-cns-scopes" in (hdrs_304.get("Vary") or "").lower()
+
+        # Replaying public ETag under a different viewer clearance (no exclude_private) MUST NOT 304
+        st_other, _, _ = _dispatch(
+            srv, "GET", "/api/attention?exclude_private=0", headers={"If-None-Match": etag_pub}
+        )
+        assert st_other == 200
+
+        # 6. POST /api/attention/resolve multi_user non-leader blocked on awaiting_owner even if category spoofed
+        cfg_p = repo / "cns" / "cns_repo_config.yaml"
+        cfg_p.write_text(
+            "schema_version: 1\nprivacy:\n  repo_posture: private_team\nteam:\n  mode: multi_user\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            cns_attention,
+            "collect_owner_attention",
+            lambda *a, **kw: {
+                "ok": True,
+                "items": [{"id": "aw-1", "category": "awaiting_owner", "title": "Need owner signoff"}],
+                "categories": {"awaiting_owner": [{"id": "aw-1", "category": "awaiting_owner"}]},
+                "counts": {"awaiting_owner": 1},
+            },
+        )
+        st_rbac, rbac_body, rbac_hdrs = _dispatch(
+            srv,
+            "POST",
+            "/api/attention/resolve",
+            {"item_id": "aw-1", "category": "direct_mentions", "action": "ack"},
+            headers={"X-SwarmCNS-CSRF": csrf},
+        )
+        assert st_rbac == 403
+        assert rbac_body["error"] == "forbidden_role"
+        assert "authorization" in (rbac_hdrs.get("Vary") or "").lower()
+        assert "x-cns-scopes" in (rbac_hdrs.get("Vary") or "").lower()
+    finally:
+        srv.server_close()

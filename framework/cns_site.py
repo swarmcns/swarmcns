@@ -13930,7 +13930,8 @@ class _RepoContext:
                     cfg_sig = f"{int(cst.st_mtime_ns)}:{int(cst.st_size)}"
                 except OSError:
                     cfg_sig = ""
-            raw = f"t1|r:{self.repo_id}|v:{v_hash}|c:{c_cnt}:{c_upd}|e:{e_max}|cfg:{cfg_sig}"
+            b_sig = self._compute_board_dir_sig(viewer=eff_viewer) or "none"
+            raw = f"t1|r:{self.repo_id}|v:{v_hash}|c:{c_cnt}:{c_upd}|e:{e_max}|cfg:{cfg_sig}|b:{b_sig}"
             return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24]
         except Exception:  # noqa: BLE001
             return None
@@ -14599,7 +14600,11 @@ class _RepoContext:
                 streams_cfg: list[dict[str, Any]] = []
                 stream_by_id: dict[str, dict[str, Any]] = {}
                 try:
-                    sc = cns_config.load_streams_config(repo_root=self.repo_root)
+                    sc = cns_config.load_streams_config(
+                        base_config_path=self.config_path,
+                        extra_config_path=self.extra_streams_path,
+                        repo_root=self.repo_root,
+                    )
                     raw_streams = sc.get("streams") if isinstance(sc, dict) else []
                     for st in raw_streams or []:
                         if not isinstance(st, dict):
@@ -14619,18 +14624,35 @@ class _RepoContext:
                             continue
                         if not eff_viewer.can_see(eff_st_scope):
                             continue
-                        st_title = str(st.get("title") or st.get("name") or sid).strip()
+                        st_title = cns_secret_patterns.redact_secrets(str(st.get("title") or st.get("name") or sid).strip())
                         entry = {
                             "id": sid,
                             "title": st_title,
                             "kind": str(st.get("kind") or "stream").strip(),
                             "visibility": st_vis or eff_st_scope,
                             "scope_id": eff_st_scope,
+                            "total": 0,
+                            "count": 0,
+                            "open": 0,
+                            "done": 0,
+                            "blocked": 0,
+                            "in_progress": 0,
+                            "todo": 0,
                         }
                         streams_cfg.append(entry)
                         stream_by_id[sid] = entry
                 except Exception:  # noqa: BLE001
                     pass
+
+                priv_ep_names: set[str] = set()
+                priv_rel_prefixes: list[str] = []
+                if eff_excl:
+                    try:
+                        priv_ep_names, priv_rel_prefixes, _, _ = _collect_autopilot_private_scope(
+                            self.repo_root, epic_mod=self.epic_mod, viewer=eff_viewer
+                        )
+                    except Exception:  # noqa: BLE001
+                        priv_ep_names, priv_rel_prefixes = set(), []
 
                 iter_fn = getattr(self.epic_mod, "_iter_repo_epics_for_board", None)
                 epics_iter: list[Any] = []
@@ -14648,8 +14670,13 @@ class _RepoContext:
                 root_res = self.repo_root.resolve()
 
                 for ep_ref in epics_iter:
-                    ep_root = Path(getattr(ep_ref, "root", "")).expanduser().resolve()
-                    if not ep_root.is_dir() or ep_root.is_symlink():
+                    ep_raw_path = Path(getattr(ep_ref, "root", "")).expanduser()
+                    if ep_raw_path.is_symlink() or not ep_raw_path.is_dir():
+                        continue
+                    ep_root = ep_raw_path.resolve()
+                    if not ep_root.is_dir():
+                        continue
+                    if _has_symlink_epic_meta_dir(ep_root):
                         continue
                     try:
                         rel_parts = {p.lower() for p in ep_root.relative_to(root_res).parts[:-1]}
@@ -14681,6 +14708,8 @@ class _RepoContext:
                         continue
                     ep_meta: dict[str, Any] = {}
                     ep_meta_dir = cns_config.resolve_epic_meta_dir(ep_root)
+                    if ep_meta_dir.is_symlink():
+                        continue
                     ep_md_path = ep_meta_dir / "EPIC.md"
                     if ep_md_path.is_symlink():
                         continue
@@ -14688,7 +14717,7 @@ class _RepoContext:
                         try:
                             import cns_storage as _cs_k  # noqa: PLC0415
 
-                            _rel_ep = ep_md_path.resolve().relative_to(self.repo_root.resolve()).as_posix()
+                            _rel_ep = ep_md_path.resolve().relative_to(root_res).as_posix()
                             _prov_k = _cs_k.StoreRegistry.for_repo(self.repo_root).get_provider()
                             _mid_k = str(getattr(_prov_k, "mount_id", None) or _cs_k.DEFAULT_MOUNT)
                             _ref_k = _cs_k.ObjRef(
@@ -14697,7 +14726,9 @@ class _RepoContext:
                                 logical_key=_rel_ep,
                             )
                             _res_k = _prov_k.read(_ref_k, viewer=eff_viewer)
-                            ep_raw = _res_k.as_text() if isinstance(_res_k, _cs_k.Readable) else ""
+                            if isinstance(_res_k, _cs_k.Locked) or not isinstance(_res_k, _cs_k.Readable):
+                                continue
+                            ep_raw = _res_k.as_text()
                             fm_res = self.epic_mod.split_front_matter(ep_raw)
                             fm_text = fm_res[0] if isinstance(fm_res, tuple) else ""
                             if fm_text:
@@ -14705,8 +14736,7 @@ class _RepoContext:
                                 if isinstance(loaded_fm, dict):
                                     ep_meta = loaded_fm
                         except Exception:  # noqa: BLE001
-                            if eff_excl:
-                                continue
+                            continue
                     ep_status = str(ep_meta.get("status") or "active").strip().lower()
                     if ep_status in terminal_epic_statuses:
                         continue
@@ -14733,9 +14763,13 @@ class _RepoContext:
                     except Exception:  # noqa: BLE001
                         q_rev = ""
                     ep_id = str(getattr(ep_obj, "name", "") or ep_root.name).strip()
-                    ep_title = str(ep_meta.get("title") or ep_meta.get("name") or ep_id).strip()
+                    ep_title = cns_secret_patterns.redact_secrets(
+                        str(ep_meta.get("title") or ep_meta.get("name") or ep_id).strip()
+                    )
                     ep_stream_id = str(ep_meta.get("stream") or ep_meta.get("stream_id") or "").strip()
-                    ep_stream_title = stream_by_id.get(ep_stream_id, {}).get("title") or ep_stream_id
+                    ep_stream_title = cns_secret_patterns.redact_secrets(
+                        stream_by_id.get(ep_stream_id, {}).get("title") or ep_stream_id
+                    )
                     if q_rev:
                         queue_revs[ep_id] = q_rev
 
@@ -14800,20 +14834,49 @@ class _RepoContext:
                         c_claimed_by = c_agent or c_owner
                         c_claimed = bool(c_claimed_by and c_status in ("in_progress", "claimed", "active"))
                         c_stream_id = str(c_meta.get("stream") or c_meta.get("stream_id") or ep_stream_id).strip()
-                        c_stream_title = stream_by_id.get(c_stream_id, {}).get("title") or ep_stream_title or c_stream_id
+                        c_stream_title = cns_secret_patterns.redact_secrets(
+                            stream_by_id.get(c_stream_id, {}).get("title") or ep_stream_title or c_stream_id
+                        )
                         c_updated = str(c_meta.get("updated") or c_meta.get("claimed_at") or c_meta.get("created") or "").strip()
                         if c_updated > ep_updated:
                             ep_updated = c_updated
 
                         ep_total += 1
+                        st_bucket = stream_by_id.get(c_stream_id)
+                        if st_bucket is not None:
+                            st_bucket["total"] += 1
+                            st_bucket["count"] += 1
                         if c_status in _OVERVIEW_DONE_STATUSES:
                             ep_done += 1
+                            if st_bucket is not None:
+                                st_bucket["done"] += 1
                         elif c_status in ("in_progress", "claimed", "active"):
                             ep_in_prog += 1
+                            if st_bucket is not None:
+                                st_bucket["in_progress"] += 1
+                                st_bucket["open"] += 1
                         elif c_status in ("blocked", "wait-human", "wait_human", "awaiting_owner"):
                             ep_blocked += 1
+                            if st_bucket is not None:
+                                st_bucket["blocked"] += 1
+                                st_bucket["open"] += 1
                         else:
                             ep_todo += 1
+                            if st_bucket is not None:
+                                st_bucket["todo"] += 1
+                                st_bucket["open"] += 1
+
+                        raw_owns = [str(p) for p in (c_meta.get("owns_paths") or []) if str(p or "").strip()]
+                        if eff_excl:
+                            safe_owns = [
+                                cns_secret_patterns.redact_secrets(p)
+                                for p in raw_owns
+                                if not _is_autopilot_ref_private(
+                                    p, priv_ep_names, priv_rel_prefixes, block_local_dotdirs=True
+                                )
+                            ]
+                        else:
+                            safe_owns = [cns_secret_patterns.redact_secrets(p) for p in raw_owns]
 
                         kanban_items.append(
                             {
@@ -14824,7 +14887,9 @@ class _RepoContext:
                                 "epic_title": ep_title,
                                 "stream_id": c_stream_id,
                                 "stream_title": c_stream_title,
-                                "title": str(getattr(c, "title", "") or c_meta.get("title") or cid),
+                                "title": cns_secret_patterns.redact_secrets(
+                                    str(getattr(c, "title", "") or c_meta.get("title") or cid)
+                                ),
                                 "status": c_status,
                                 "effective_status": eff_status,
                                 "stage": str(getattr(c, "stage", "") or c_meta.get("stage") or ""),
@@ -14833,20 +14898,22 @@ class _RepoContext:
                                 "severity": str(c_meta.get("severity") or ""),
                                 "priority": str(c_meta.get("priority") or ""),
                                 "tags": c_tags,
-                                "owner": c_owner,
-                                "agent": c_agent,
+                                "owner": cns_secret_patterns.redact_secrets(c_owner),
+                                "agent": cns_secret_patterns.redact_secrets(c_agent),
                                 "claimed": c_claimed,
-                                "claimed_by": c_claimed_by if c_claimed else "",
+                                "claimed_by": cns_secret_patterns.redact_secrets(c_claimed_by) if c_claimed else "",
                                 "claim_epoch": int(c_meta.get("claim_epoch") or 0),
                                 "hold": c_held,
-                                "hold_reason": str(c_meta.get("hold_reason") or ""),
+                                "hold_reason": cns_secret_patterns.redact_secrets(str(c_meta.get("hold_reason") or "")),
                                 "depends_on": [str(d) for d in c_deps],
-                                "owns_paths": [str(p) for p in (c_meta.get("owns_paths") or []) if str(p or "").strip()],
+                                "owns_paths": safe_owns,
                                 "updated_at": c_updated,
                                 "scope_id": c_scope,
                                 "is_private": c_priv,
                                 "queue_rev": q_rev,
-                                "excerpt": str(c_meta.get("summary") or c_meta.get("title") or "")[:180],
+                                "excerpt": cns_secret_patterns.redact_secrets(
+                                    str(c_meta.get("summary") or c_meta.get("title") or "")[:180]
+                                ),
                             }
                         )
 
@@ -22677,7 +22744,7 @@ def create_live_server(
                         exclude_private=req_excl,
                         epic_mod=epic_mod,
                     )
-                    if req_excl and isinstance(res, dict):
+                    if isinstance(res, dict):
                         res = {k: v for k, v in res.items() if k != "repo_root"}
                     return res
 
@@ -22733,7 +22800,7 @@ def create_live_server(
                         limit=limit_q,
                         epic_mod=epic_mod,
                     )
-                    if req_excl and isinstance(res, dict):
+                    if isinstance(res, dict):
                         res = {k: v for k, v in res.items() if k != "repo_root"}
                     return res
 
@@ -22781,20 +22848,33 @@ def create_live_server(
                     self._send_json(400, {"ok": False, "error": "invalid_limit"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
                 try:
-                    sf_res = recall_mod.find_sessions(
-                        ctx.repo_root,
-                        q_val,
-                        limit=limit_q,
-                        viewer=req_viewer,
-                        exclude_private=req_excl,
-                        rebuild=False,
-                    )
+                    try:
+                        sf_res = recall_mod.find_sessions(
+                            ctx.repo_root,
+                            q_val,
+                            limit=limit_q,
+                            viewer=req_viewer,
+                            exclude_private=req_excl,
+                            rebuild=False,
+                            readonly=bool(ctx.forced_readonly),
+                        )
+                    except TypeError:
+                        sf_res = recall_mod.find_sessions(
+                            ctx.repo_root,
+                            q_val,
+                            limit=limit_q,
+                            viewer=req_viewer,
+                            exclude_private=req_excl,
+                            rebuild=False,
+                        )
                 except recall_mod.RecallSecurityError as exc:
                     self._send_json(403, {"ok": False, "error": "forbidden", "message": str(exc)}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
                 except recall_mod.RecallError as exc:
                     self._send_json(500, {"ok": False, "error": "session_find_error", "message": str(exc)}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
+                if isinstance(sf_res, dict):
+                    sf_res = {"ok": True, **{k: v for k, v in sf_res.items() if k != "repo_root"}}
                 sf_etag_obj = {k: v for k, v in sf_res.items() if k != "elapsed_ms"}
                 sf_etag = f'"{hashlib.sha256(json.dumps(sf_etag_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]}-{req_clearance_hash}"'
                 if _etag_matches(
@@ -22817,13 +22897,14 @@ def create_live_server(
             if route_path == "/api/attention":
                 att_mod = _load_cns_attention()
                 if att_mod is None:
-                    self._send_json(503, {"ok": False, "error": "attention_unavailable"}, head_only=head_only)
+                    self._send_json(503, {"ok": False, "error": "attention_unavailable"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
                 resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
                 if resolved is None:
                     return
                 req_viewer, req_excl = resolved
-                att_sig = f"{req_viewer.viewer_clearance_hash}:{ctx._compute_board_dir_sig(viewer=req_viewer) or 'none'}:{int(time.time() // 5)}"
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                att_sig = f"{req_clearance_hash}:{ctx._compute_board_dir_sig(viewer=req_viewer) or 'none'}:{int(time.time() // 5)}"
                 def _compute_attention_payload() -> dict[str, Any]:
                     att_res = att_mod.collect_owner_attention(
                         ctx.repo_root,
@@ -22831,21 +22912,26 @@ def create_live_server(
                         exclude_private=req_excl,
                         epic_mod=epic_mod,
                     )
-                    if req_excl and isinstance(att_res, dict):
+                    if isinstance(att_res, dict):
                         att_res = {k: v for k, v in att_res.items() if k != "repo_root"}
                     return att_res
 
                 raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
                     "attention",
                     (bool(req_excl),),
-                    viewer_hash=str(req_viewer.viewer_clearance_hash),
+                    viewer_hash=req_clearance_hash,
                     sig=att_sig,
                     max_age_seconds=5.0,
+                    etag_strip_keys=("updated_at",),
                     compute_fn=_compute_attention_payload,
                     bypass_cache=force,
                 )
-                if _etag_matches(self.headers.get("If-None-Match"), etag):
-                    self._send_304(etag)
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
                     return
                 self._send(
                     200,
@@ -22892,8 +22978,12 @@ def create_live_server(
                     ),
                     bypass_cache=force,
                 )
-                if _etag_matches(self.headers.get("If-None-Match"), etag):
-                    self._send_304(etag)
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=str(req_viewer.viewer_clearance_hash),
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
                     return
                 self._send(
                     200,
@@ -24909,11 +24999,25 @@ def create_live_server(
                     return
                 att_mod = _load_cns_attention()
                 if att_mod is None:
-                    self._send_json(503, {"ok": False, "error": "attention_unavailable"})
+                    self._send_json(503, {"ok": False, "error": "attention_unavailable"}, vary=_SCOPE_VARY_HEADERS)
                     return
+                item_id_req = str(body.get("item_id") or body.get("id") or "").strip()
                 cat_req = str(body.get("category") or "").strip().lower()
-                if cat_req == "action_approvals" and (req_excl or not req_viewer.can_see("local_private")):
-                    self._send_json(403, {"ok": False, "error": "forbidden_private_item", "category": cat_req})
+                # Always resolve authoritative category from the visible item so callers
+                # cannot spoof a lower-privilege category to bypass RBAC/privacy gates.
+                eff_cat = cat_req
+                if item_id_req:
+                    att_snap_chk = att_mod.collect_owner_attention(
+                        ctx.repo_root,
+                        viewer=req_viewer,
+                        exclude_private=req_excl,
+                        epic_mod=epic_mod,
+                    )
+                    hit_chk = next((i for i in (att_snap_chk.get("items") or []) if i.get("id") == item_id_req), None)
+                    if hit_chk is not None:
+                        eff_cat = str(hit_chk.get("category") or "").strip().lower()
+                if eff_cat == "action_approvals" and (req_excl or not req_viewer.can_see("local_private")):
+                    self._send_json(403, {"ok": False, "error": "forbidden_private_item", "category": eff_cat}, vary=_SCOPE_VARY_HEADERS)
                     return
                 local_ident_att, actor_handle = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
                 repo_cfg_att = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root) if hasattr(cns_config, "load_repo_config") else {}
@@ -24928,30 +25032,24 @@ def create_live_server(
                             "error": "empty_custom_note",
                             "message": "A non-empty note is required for custom reply actions.",
                         },
+                        vary=_SCOPE_VARY_HEADERS,
                     )
                     return
                 if isinstance(team_cfg_att, dict) and team_cfg_att.get("mode") == "multi_user":
                     if str(local_ident_att.get("role") or "").lower() != "leader":
-                        eff_cat = cat_req
-                        if not eff_cat:
-                            att_snap_chk = att_mod.collect_owner_attention(
-                                ctx.repo_root,
-                                viewer=req_viewer,
-                                exclude_private=req_excl,
-                                epic_mod=epic_mod,
-                            )
-                            item_id_chk = str(body.get("item_id") or body.get("id") or "").strip()
-                            hit_chk = next((i for i in (att_snap_chk.get("items") or []) if i.get("id") == item_id_chk), None)
-                            eff_cat = str(hit_chk.get("category") or "").strip().lower() if hit_chk else ""
-                        if eff_cat in ("action_approvals", "decisions", "owner_inbox") or (
+                        if eff_cat in ("action_approvals", "decisions", "owner_inbox", "awaiting_owner") or (
                             eff_cat == "direct_mentions" and act_req_chk in ("answer", "reply", "custom")
                         ):
-                            self._send_json(403, {"ok": False, "error": "forbidden_role", "message": "Leader role required for owner-level attention resolution."})
+                            self._send_json(
+                                403,
+                                {"ok": False, "error": "forbidden_role", "message": "Leader role required for owner-level attention resolution."},
+                                vary=_SCOPE_VARY_HEADERS,
+                            )
                             return
                 res = att_mod.resolve_owner_attention_item(
                     ctx.repo_root,
-                    str(body.get("item_id") or body.get("id") or ""),
-                    category=cat_req or None,
+                    item_id_req,
+                    category=eff_cat or cat_req or None,
                     action=act_req_chk,
                     note=note_req_val,
                     actor=actor_handle,
@@ -24961,7 +25059,7 @@ def create_live_server(
                 )
                 ctx.invalidate_cache()
                 status_att = 200 if res.get("ok") else (403 if res.get("error") == "forbidden_private_item" else 400)
-                self._send_json(status_att, res)
+                self._send_json(status_att, res, vary=_SCOPE_VARY_HEADERS)
                 return
 
             if route_path == "/api/chat/apply-setting":
