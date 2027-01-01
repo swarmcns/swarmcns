@@ -2271,6 +2271,7 @@ def _get_cached_repo_snapshot(
             viewer=eff_viewer,
             epic_mod=epic_mod,
             lite=lite,
+            include_post_upgrade_notice=False,
         )
         return snap, _build_snapshot_search_hays(snap)
 
@@ -2313,6 +2314,7 @@ def _get_cached_repo_snapshot(
                 viewer=eff_viewer,
                 epic_mod=epic_mod,
                 lite=lite,
+                include_post_upgrade_notice=False,
             )
             return snap, _build_snapshot_search_hays(snap)
 
@@ -2326,6 +2328,7 @@ def _get_cached_repo_snapshot(
                 viewer=eff_viewer,
                 epic_mod=epic_mod,
                 lite=lite,
+                include_post_upgrade_notice=False,
             )
             hays = _build_snapshot_search_hays(snap)
             post_sig = _mcp_snapshot_stat_sig(
@@ -2358,7 +2361,7 @@ def _get_cached_post_upgrade_notice(
     *,
     read_only: bool = False,
 ) -> dict[str, Any] | None:
-    """Stat-keyed, single-flight cache around ``cns_doctor.check_post_upgrade_notice``."""
+    """Stat-keyed, single-flight lightweight version-watermark check (never runs full ``run_doctor``)."""
     repo_res = Path(repo_root).expanduser().resolve()
     cfg_sig = _mcp_config_stat_sig(repo_res)
     key = (
@@ -2391,11 +2394,35 @@ def _get_cached_post_upgrade_notice(
         try:
             import cns_doctor as _eos_doctor  # noqa: PLC0415
 
+            notice: dict[str, Any] | None = None
             try:
-                notice = _eos_doctor.check_post_upgrade_notice(
-                    repo_res,
-                    auto_ack_if_clean=(not read_only),
+                is_cns_repo = (
+                    (repo_res / "cns" / "epic.py").is_file()
+                    or (repo_res / "eos" / "epic.py").is_file()
+                    or _eos_doctor._is_thin_cli_repo(repo_res)
                 )
+                if is_cns_repo:
+                    installed_ver = _eos_doctor.detect_installed_eos_version(repo_res)
+                    seen_rec = _eos_doctor.load_seen_version(repo_res)
+                    prev_seen = str(seen_rec.get("seen_version") or "").strip()
+                    if prev_seen != installed_ver:
+                        cli_cmd = _eos_doctor._cli_prefix(repo_res)
+                        doc_cmd = f"{cli_cmd} doctor"
+                        ack_cmd = f"{cli_cmd} doctor --ack"
+                        ver_span = f"v{prev_seen} -> v{installed_ver}" if prev_seen else f"v{installed_ver}"
+                        notice = {
+                            "installed_version": installed_ver,
+                            "previous_seen_version": prev_seen or None,
+                            "actionable_count": None,
+                            "categories": [],
+                            "banner_lines": [
+                                f"⬆️ SwarmCNS POST-UPGRADE CHECK ({ver_span}): run `{doc_cmd}` to verify repository hygiene.",
+                                f"   Run `{ack_cmd}` to clear this notice once reviewed.",
+                            ],
+                            "command": doc_cmd,
+                            "ack_command": ack_cmd,
+                            "deferred": True,
+                        }
             except (PermissionError, OSError):
                 # Cache None for sandbox/permission-denied host paths so overview stays <50ms.
                 notice = None
@@ -5883,7 +5910,7 @@ def _tool_overview_impl(
         )
     try:
         pu_notice = _get_cached_post_upgrade_notice(
-            server.repo_root, read_only=(server.profile == "readonly")
+            server.repo_root, read_only=(server.profile in ("readonly", "owner_readonly"))
         )
         if pu_notice is not None:
             payload["post_upgrade_notice"] = (
@@ -6451,19 +6478,11 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                 epic_scope_memo: dict[str, tuple[bool, str]] = {}
                 items_list = snap.get("items") or []
                 card_hays = snap_hays.get("cards") or []
-                for idx_it, it in enumerate(items_list):
-                    if not _matches_epic(it):
-                        continue
-                    hay = (
-                        card_hays[idx_it]
-                        if idx_it < len(card_hays)
-                        else " ".join(
-                            str(it.get(k) or "")
-                            for k in ("uid", "id", "title", "status", "lane", "tags", "owner", "agent", "contact", "org")
-                        ).lower()
-                    )
-                    if not all(t in hay for t in terms):
-                        continue
+                seen_card_keys: set[tuple[str, str]] = set()
+                items_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+
+                def _evaluate_card_hit(it: dict[str, Any]) -> dict[str, Any] | None:
+                    nonlocal epics_by_name
                     if epics_by_name is None:
                         epics_by_name = {ep.name: ep for ep in _discover_repo_epics(server.repo_root)}
                     ep_id_str = str(it.get("epic_id") or "")
@@ -6479,7 +6498,7 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                             if not cand_c.error and getattr(cand_c, "read_state", "readable") == "readable":
                                 parsed_c = cand_c
                             elif getattr(cand_c, "read_state", "readable") in ("locked", "redacted"):
-                                continue
+                                return None
                     ep_scope_item = cs.SCOPE_PUBLIC if sidecar_ok_sr else cs.SCOPE_LOCAL_PRIVATE
                     if ep_obj is not None:
                         cached_ep_sc = epic_scope_memo.get(ep_id_str)
@@ -6525,7 +6544,7 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                     )
                     item_is_lp = bool(is_priv_item or item_scope == cs.SCOPE_LOCAL_PRIVATE)
                     if not _viewer_can_see_scope(eff_viewer, item_scope):
-                        continue
+                        return None
                     item_gate = evaluate_mcp_resource_gate(
                         profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
                         is_multi_user=sec_ctx["multi_user"],
@@ -6535,7 +6554,7 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                         item_scope=item_scope,
                     )
                     if item_gate == "filter_private":
-                        continue
+                        return None
                     author = str(it.get("created_by") or "")
                     tier = "local_self"
                     if sec_ctx["multi_user"]:
@@ -6559,7 +6578,7 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                         if tier != "local_self"
                         else str(it.get("title") or "")
                     )
-                    hit = {
+                    hit_row: dict[str, Any] = {
                         "uid": it.get("uid"),
                         "epic": it.get("epic_id"),
                         "id": it.get("id"),
@@ -6569,10 +6588,63 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                         "trust_tier": tier,
                     }
                     if tier != "local_self":
-                        hit["peer_cannot_authorize_execution"] = True
+                        hit_row["peer_cannot_authorize_execution"] = True
+                    return hit_row
+
+                for idx_it, it in enumerate(items_list):
+                    if not _matches_epic(it):
+                        continue
+                    it_key = (str(it.get("epic_id") or ""), str(it.get("id") or ""))
+                    if it_key[0] and it_key[1]:
+                        items_by_key[it_key] = it
+                    hay = (
+                        card_hays[idx_it]
+                        if idx_it < len(card_hays)
+                        else " ".join(
+                            str(it.get(k) or "")
+                            for k in ("uid", "id", "title", "status", "lane", "tags", "owner", "agent", "contact", "org")
+                        ).lower()
+                    )
+                    if not all(t in hay for t in terms):
+                        continue
+                    hit = _evaluate_card_hit(it)
+                    if hit is None:
+                        continue
                     card_hits.append(hit)
+                    if it_key[0] and it_key[1]:
+                        seen_card_keys.add(it_key)
                     if len(card_hits) >= limit:
                         break
+
+                if len(card_hits) < limit and items_by_key:
+                    try:
+                        fts_hits = _cns_tree_index.search_fts(
+                            server.repo_root,
+                            query,
+                            viewer=eff_viewer,
+                            exclude_private=exclude_private,
+                            epic=epic_filter,
+                            limit=min(200, max(limit * 4, 40)),
+                            read_only=True,
+                        )
+                    except Exception:  # noqa: BLE001 — fall back to metadata hits only on index error
+                        fts_hits = []
+                    for fh in fts_hits:
+                        if str(fh.get("kind") or "") != "card":
+                            continue
+                        fh_key = (str(fh.get("epic_id") or ""), str(fh.get("item_id") or ""))
+                        if not fh_key[0] or not fh_key[1] or fh_key in seen_card_keys:
+                            continue
+                        it_match = items_by_key.get(fh_key)
+                        if it_match is None or not _matches_epic(it_match):
+                            continue
+                        hit = _evaluate_card_hit(it_match)
+                        if hit is None:
+                            continue
+                        card_hits.append(hit)
+                        seen_card_keys.add(fh_key)
+                        if len(card_hits) >= limit:
+                            break
             results["cards"] = card_hits
 
         if scope in ("all", "decisions"):
@@ -6739,6 +6811,30 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
             )[:limit]
             results["board"] = _strip_raw_messages(raw_board_hits)
 
+    searched_fields: dict[str, list[str]] = {}
+    if scope in ("all", "cards"):
+        searched_fields["cards"] = [
+            "uid", "id", "title", "status", "lane", "tags", "owner", "agent", "contact", "org", "body_head"
+        ]
+    if scope in ("all", "decisions"):
+        searched_fields["decisions"] = ["uid", "id", "title", "decision", "rationale"]
+    if scope in ("all", "inbox"):
+        searched_fields["inbox"] = ["id", "epic_id", "card", "author", "message", "kind"]
+    if scope in ("all", "board"):
+        searched_fields["board"] = ["id", "author", "summary", "body", "refs", "tags"]
+    results["searched_fields"] = searched_fields
+    total_hits = sum(len(results.get(k) or ()) for k in ("cards", "decisions", "inbox", "board"))
+    if total_hits == 0:
+        results["hint"] = (
+            "No matches found in indexed metadata or card body excerpts. "
+            "Try `cns_recall_related` for full-body, semantic, and graph recall across cards, decisions, specs, and notes."
+        )
+    else:
+        results["hint"] = (
+            "For full-body (beyond card header excerpt), semantic, or graph-connected recall across specs and decisions, "
+            "use `cns_recall_related`."
+        )
+
     return results
 
 
@@ -6778,6 +6874,7 @@ def _tool_recall_related(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     )
     exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
 
+    is_ro_mcp = server.profile in ("readonly", "owner_readonly")
     recall_mod = _load_eos_recall()
     recall_kwargs: dict[str, Any] = {
         "epic": epic_filter,
@@ -6789,7 +6886,9 @@ def _tool_recall_related(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         "reviewed_only": bool(args.get("reviewed_only", False)),
         "federated": bool(args.get("federated", False)),
         "is_static_export": False,
-        "refresh": True,
+        "refresh": not is_ro_mcp,
+        "reinforce": not is_ro_mcp,
+        "read_only": is_ro_mcp,
     }
     if "graph_weight" in args:
         recall_kwargs["graph_weight"] = float(args["graph_weight"])
@@ -16893,7 +16992,10 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
         McpToolSpec(
             name="cns_search",
             tier="read",
-            description="Exact keyword search across cards, decisions, Owner Inbox entries, and active/archived board messages.",
+            description=(
+                "Keyword search across card metadata and body excerpts, decisions, Owner Inbox entries, "
+                "and active/archived board messages. For full-body, semantic, or graph recall use cns_recall_related."
+            ),
             input_schema=_schema(
                 {
                     "query": {"type": "string", "description": "Search query text."},
@@ -19979,7 +20081,7 @@ class CnsMcpServer:
 
         with cns_config.bind_repo_root(target_server.repo_root), _cns_tree_index.request_tree_memo(
             target_server.repo_root,
-            read_only=(target_server.profile == "readonly"),
+            read_only=(target_server.profile in ("readonly", "owner_readonly")),
         ):
             if spec.effect_class != "read":
                 _ver_res = cns_config.check_min_cns_version(target_server.repo_root, mutating=True)

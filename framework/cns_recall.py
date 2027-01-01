@@ -3258,36 +3258,56 @@ def _init_recall_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+def _is_recall_storage_writable(repo_root: Path) -> bool:
+    """Return True only when the recall local storage directory (or repo root) is writable."""
+    try:
+        local_dir = recall_local_dir(repo_root)
+        target = local_dir if local_dir.exists() else repo_root
+        return bool(os.access(str(target), os.W_OK | os.X_OK))
+    except OSError:
+        return False
+
+
 def _open_recall_db(
     repo_root: Path,
     *,
     create: bool = True,
     init_schema: bool = True,
+    read_only: bool = False,
 ) -> sqlite3.Connection | None:
     """Safely open ``.eos-local/recall_index.sqlite`` with ``O_NOFOLLOW``, ``0o600``, WAL, and no extensions.
 
     ``init_schema=False`` skips the recall-corpus schema init/migration (the card index owns its own tables).
+    ``read_only=True`` strictly avoids creating files/directories, acquiring write flags, chmod, WAL, or schema init.
     """
+    eff_create = False if read_only else bool(create)
     root = _resolve_repo_root(repo_root)
     local_dir = recall_local_dir(root)
-    if not create and not local_dir.exists() and not any(os.path.islink(str(root / c)) or (root / c).is_symlink() for c in (".cns-local", ".eos-local")):
+    if not eff_create and not local_dir.exists() and not any(os.path.islink(str(root / c)) or (root / c).is_symlink() for c in (".cns-local", ".eos-local")):
         return None
-    _local_dir, db_path, sidecars = _validate_recall_db_paths(root, create_dir=create)
-    if not create and not db_path.exists() and not os.path.islink(str(db_path)) and not db_path.is_symlink():
+    _local_dir, db_path, sidecars = _validate_recall_db_paths(root, create_dir=eff_create)
+    if not eff_create and not db_path.exists() and not os.path.islink(str(db_path)) and not db_path.is_symlink():
         return None
 
-    open_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    if create:
-        open_flags |= os.O_CREAT
-    opened_readonly = False
-    try:
-        fd = os.open(str(db_path), open_flags, 0o600)
-    except PermissionError:
-        if create:
-            raise
+    opened_readonly = bool(read_only)
+    if opened_readonly:
         ro_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(db_path), ro_flags)
-        opened_readonly = True
+        try:
+            fd = os.open(str(db_path), ro_flags)
+        except (PermissionError, OSError):
+            return None
+    else:
+        open_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        if eff_create:
+            open_flags |= os.O_CREAT
+        try:
+            fd = os.open(str(db_path), open_flags, 0o600)
+        except PermissionError:
+            if eff_create:
+                raise
+            ro_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(db_path), ro_flags)
+            opened_readonly = True
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -3306,9 +3326,20 @@ def _open_recall_db(
     if opened_readonly:
         wal_path = db_path.parent / f"{db_path.name}-wal"
         has_active_wal = wal_path.exists() and wal_path.stat().st_size > 0
-        ro_params = "mode=ro" if has_active_wal else "mode=ro&immutable=1"
-        uri = f"file:{urllib.parse.quote(str(db_path))}?{ro_params}"
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        encoded = urllib.parse.quote(str(db_path))
+        if has_active_wal:
+            try:
+                conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True, timeout=5.0)
+            except sqlite3.OperationalError:
+                try:
+                    conn = sqlite3.connect(f"file:{encoded}?mode=ro&immutable=1", uri=True, timeout=5.0)
+                except sqlite3.OperationalError:
+                    return None
+        else:
+            try:
+                conn = sqlite3.connect(f"file:{encoded}?mode=ro&immutable=1", uri=True, timeout=5.0)
+            except sqlite3.OperationalError:
+                return None
     else:
         conn = sqlite3.connect(str(db_path), timeout=5.0)
     conn.row_factory = sqlite3.Row
@@ -3330,9 +3361,137 @@ def _open_recall_db(
         if not opened_readonly:
             _chmod_0600_safe(sc)
 
-    if create and init_schema and not opened_readonly:
+    if eff_create and init_schema and not opened_readonly:
         _init_recall_schema(conn)
         conn.commit()
+    return conn
+
+
+def _build_in_memory_recall_conn(repo_root: Path) -> sqlite3.Connection:
+    """Build a strictly read-only, zero-disk-write ``:memory:`` recall DB from live repo artifacts."""
+    root = _resolve_repo_root(repo_root)
+    docs_list, edge_list = _collect_repo_corpus(root)
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    if hasattr(conn, "enable_load_extension"):
+        conn.enable_load_extension(False)
+    _init_recall_schema(conn)
+
+    docs_rows: list[tuple[Any, ...]] = []
+    meta_rows: list[tuple[str, str]] = []
+    fts_pub_rows: list[tuple[str, str, str, str]] = []
+    fts_priv_rows: list[tuple[str, str, str, str]] = []
+    chunk_pub_rows: list[tuple[str, int, str, str, str]] = []
+    chunk_priv_rows: list[tuple[str, int, str, str, str]] = []
+
+    for doc in docs_list:
+        did = doc["doc_id"]
+        doc_meta_dict = doc.get("meta_dict") or {}
+        doc_scope = _derive_scope_id(
+            explicit_scope=doc.get("scope_id") or doc_meta_dict.get("scope_id"),
+            visibility=doc["visibility"],
+            is_private=bool(int(doc["is_private"])),
+        )
+        is_non_pub = int(doc["is_private"]) == 1 or doc_scope != cns_storage.SCOPE_PUBLIC
+        docs_rows.append(
+            (
+                did,
+                doc["kind"],
+                doc["epic_id"],
+                doc["card_id"],
+                doc["status"],
+                doc["visibility"],
+                int(doc["is_private"]),
+                int(doc["standing"]),
+                float(doc["updated_epoch"]),
+                doc["rel_path"],
+                int(doc["mtime_ns"]),
+                doc["sha256"],
+                doc["title"],
+                doc["body"],
+                doc["tokens_meta"],
+                str(doc.get("review_status") or "unreviewed"),
+                str(doc.get("reviewed_by") or ""),
+                str(doc.get("reviewed_at") or ""),
+                str(doc.get("author") or ""),
+                str(doc.get("provenance_tier") or "unverified_claim"),
+                int(doc.get("has_receipt") or 0),
+                int(doc.get("receipt_sha_valid") or 0),
+                doc_scope,
+            )
+        )
+        meta_rows.append(
+            (did, json.dumps(doc_meta_dict, sort_keys=True, ensure_ascii=False))
+        )
+        if is_non_pub:
+            fts_priv_rows.append((did, doc["title"], doc["body"], doc["tokens_meta"]))
+        else:
+            fts_pub_rows.append((did, doc["title"], doc["body"], doc["tokens_meta"]))
+        chunks = _chunk_document_text(doc["title"], doc["body"])
+        target_chunk_list = chunk_priv_rows if is_non_pub else chunk_pub_rows
+        for c_idx, (c_title, c_body) in enumerate(chunks):
+            ctx_header = format_chunk_contextual_header(doc, chunk_title=c_title)
+            contextual_body = f"{ctx_header}\n{c_body}" if c_body else ctx_header
+            target_chunk_list.append((did, c_idx, c_title, contextual_body, doc["tokens_meta"]))
+
+    if docs_rows:
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO docs (
+                doc_id, kind, epic_id, card_id, status, visibility,
+                is_private, standing, updated_epoch, rel_path,
+                mtime_ns, sha256, title, body, tokens_meta,
+                review_status, reviewed_by, reviewed_at,
+                author, provenance_tier, has_receipt, receipt_sha_valid, scope_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            docs_rows,
+        )
+    if meta_rows:
+        conn.executemany("INSERT OR REPLACE INTO doc_meta(doc_id, meta_json) VALUES (?, ?)", meta_rows)
+    if fts_pub_rows:
+        conn.executemany(
+            "INSERT INTO fts_public(doc_id, title, body, tokens_meta) VALUES (?, ?, ?, ?)",
+            fts_pub_rows,
+        )
+    if fts_priv_rows:
+        conn.executemany(
+            "INSERT INTO fts_private(doc_id, title, body, tokens_meta) VALUES (?, ?, ?, ?)",
+            fts_priv_rows,
+        )
+    if chunk_pub_rows:
+        conn.executemany(
+            "INSERT INTO doc_chunks(doc_id, chunk_idx, title, body, tokens_meta) VALUES (?, ?, ?, ?, ?)",
+            chunk_pub_rows,
+        )
+    if chunk_priv_rows:
+        conn.executemany(
+            "INSERT INTO doc_chunks_private(doc_id, chunk_idx, title, body, tokens_meta) VALUES (?, ?, ?, ?, ?)",
+            chunk_priv_rows,
+        )
+    if edge_list:
+        conn.executemany(
+            "INSERT OR REPLACE INTO edges(src_id, dst_id, rel, weight) VALUES (?, ?, ?, ?)",
+            edge_list,
+        )
+    conn.execute(
+        "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
+        ("schema_version", str(SCHEMA_VERSION)),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
+        ("contextual_chunk_headers_v", CONTEXTUAL_CHUNK_HEADER_VERSION),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
+        ("review_status_v", REVIEW_STATUS_SCHEMA_MARKER),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
+        ("provenance_tier_v", PROVENANCE_TIER_SCHEMA_MARKER),
+    )
+    conn.commit()
+    conn.execute("PRAGMA query_only=ON;")
     return conn
 
 
@@ -9223,6 +9382,7 @@ def query_recall(
     ppr_max_iters: int = DEFAULT_PPR_MAX_ITERS,
     ppr_alpha: float = DEFAULT_PPR_ALPHA,
     reinforce: bool = True,
+    read_only: bool = False,
     caller_scope: str | None = None,
     lattice: cns_storage.ScopeLattice | None = None,
     shard_provider: Any = None,
@@ -9379,6 +9539,9 @@ def query_recall(
         )
 
     root = _resolve_repo_root(repo_root)
+    eff_read_only = bool(read_only) or not _is_recall_storage_writable(root)
+    if eff_read_only:
+        eff_reinforce = False
     live_sidecar_map, live_sidecar_ok, live_reg, live_mounts_ok, _live_non_pub = (
         _load_live_card_index_scope_guards(root)
     )
@@ -9417,8 +9580,22 @@ def query_recall(
             },
         }
 
-    allow_auto_backfill = bool(eff_reinforce and not eff_exclude_private and not eff_static)
-    if refresh:
+    allow_auto_backfill = bool(
+        eff_reinforce and not eff_exclude_private and not eff_static and not eff_read_only
+    )
+    ro_needs_mem_fallback = False
+    if eff_read_only:
+        chk_conn = _open_recall_db(root, create=False, read_only=True)
+        if chk_conn is None:
+            ro_needs_mem_fallback = True
+        else:
+            try:
+                ro_needs_mem_fallback = _db_needs_migration(chk_conn)
+            except sqlite3.Error:
+                ro_needs_mem_fallback = True
+            finally:
+                chk_conn.close()
+    elif refresh:
         build_or_refresh_recall_index(root, backfill_hebbian=allow_auto_backfill)
     else:
         needs_migration = False
@@ -9476,11 +9653,19 @@ def query_recall(
                 "visibility_decision": "deny_private_doc",
             },
         }
+    if eff_read_only:
+        allow_disk_idx = False
+        eff_shard_mode = "memory"
     repo_scope_floor = _effective_default_repo_scope_floor(eff_reg)
     non_default_mounts = [m for m in eff_reg.list_mounts() if m != cns_storage.DEFAULT_MOUNT]
     has_non_default_mounts = bool(non_default_mounts)
-    with recall_index_lock(root):
-        probe_conn = _open_recall_db(root, create=False)
+    probe_guard = nullcontext() if eff_read_only else recall_index_lock(root)
+    with probe_guard:
+        probe_conn = (
+            None
+            if (eff_read_only and ro_needs_mem_fallback)
+            else _open_recall_db(root, create=False, read_only=eff_read_only)
+        )
         if probe_conn is not None or has_non_default_mounts:
             try:
                 db_doc_scopes = (
@@ -9515,6 +9700,29 @@ def query_recall(
             finally:
                 if probe_conn is not None:
                     probe_conn.close()
+        elif eff_read_only and ro_needs_mem_fallback and bool(repo_scope_floor):
+            mem_probe = _build_in_memory_recall_conn(root)
+            try:
+                use_auto_shards = True
+                auto_provider = open_recall_shard_provider(
+                    root,
+                    allow_plaintext_disk_index=False,
+                    default_mode="memory",
+                    unlocked_scopes=sorted(eff_viewer.visible),
+                )
+                _sync_visible_doc_scopes_to_shard_provider(
+                    mem_probe,
+                    auto_provider,
+                    sorted(eff_viewer.visible),
+                    lattice=eff_auto_lattice,
+                    sidecar_map=live_sidecar_map,
+                    sidecar_ok=live_sidecar_ok,
+                    scope_floor=repo_scope_floor,
+                    repo_root=root,
+                    mount_registry=eff_reg,
+                )
+            finally:
+                mem_probe.close()
     if use_auto_shards and auto_provider is not None and has_non_default_mounts:
         sub_reg = cns_storage.StoreRegistry(repo_root=root)
         for mid in non_default_mounts:
@@ -9568,8 +9776,12 @@ def query_recall(
             )
         finally:
             auto_provider.close_all()
+        if isinstance(auto_res.get("meta"), dict):
+            auto_res["meta"]["read_only"] = eff_read_only
+            auto_res["meta"]["in_memory_fallback"] = bool(eff_read_only and ro_needs_mem_fallback)
         if (
-            int((auto_res.get("meta") or {}).get("hebbian_edges_reinforced") or 0) > 0
+            not eff_read_only
+            and int((auto_res.get("meta") or {}).get("hebbian_edges_reinforced") or 0) > 0
             and not eff_static
             and _hebbian_sync_enabled_in_config(root)
         ):
@@ -9626,8 +9838,17 @@ def query_recall(
         pass
 
     empty_conn_res: dict[str, Any] | None = None
-    with recall_index_lock(root):
-        conn = _open_recall_db(root, create=False)
+    used_in_memory_fallback = False
+    query_guard = nullcontext() if eff_read_only else recall_index_lock(root)
+    with query_guard:
+        if eff_read_only and ro_needs_mem_fallback:
+            conn = _build_in_memory_recall_conn(root)
+            used_in_memory_fallback = True
+        else:
+            conn = _open_recall_db(root, create=False, read_only=eff_read_only)
+            if conn is None and eff_read_only:
+                conn = _build_in_memory_recall_conn(root)
+                used_in_memory_fallback = True
         if conn is None:
             empty_conn_res = {
                 "query": query,
@@ -10644,7 +10865,12 @@ def query_recall(
             team_cfg=team_cfg,
         )
 
-    if hebbian_edges_reinforced > 0 and not is_static_export and _hebbian_sync_enabled_in_config(root):
+    if (
+        not eff_read_only
+        and hebbian_edges_reinforced > 0
+        and not is_static_export
+        and _hebbian_sync_enabled_in_config(root)
+    ):
         try:
             sync_hebbian_crdt(
                 root,
@@ -10685,6 +10911,8 @@ def query_recall(
             "ppr_iters": ppr_iters_run,
             "ppr_alpha": eff_ppr_alpha,
             "reinforce_enabled": eff_reinforce,
+            "read_only": eff_read_only,
+            "in_memory_fallback": used_in_memory_fallback,
             "hebbian_edges_boosted": hebbian_edges_boosted,
             "hebbian_edges_reinforced": hebbian_edges_reinforced,
             "hebbian_neighbor_exposures_recorded": hebbian_neighbor_exposures_recorded,
