@@ -6315,6 +6315,9 @@ def build_or_refresh_recall_index(
                         ):
                             need_backfill = True
                         else:
+                            if _is_sqlite_writable(conn):
+                                if _refresh_sessions_if_stale(root, conn, include_private=True):
+                                    conn.commit()
                             return _warm_hit_stats(conn)
                 except sqlite3.Error:
                     # DB may contain only card_index tables or be corrupted prior to recall schema rebuild.
@@ -6653,6 +6656,7 @@ def build_or_refresh_recall_index(
                             )
             if (root / ".cns-hebbian").is_dir():
                 _import_hebbian_crdt_logs_in_conn(conn, root)
+            _refresh_sessions_if_stale(root, conn, include_private=True)
             conn.commit()
             total_docs = int(conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0])
             public_docs = int(conn.execute("SELECT COUNT(*) FROM fts_public").fetchone()[0])
@@ -18816,6 +18820,1885 @@ def export_recall_graph(
     )
 
 
+# ---------------------------------------------------------------------------
+# Cross-Session / Workstream Finder (EPIC_080_RCP S1-03)
+#
+# Lives in ``.cns-local/recall_index.sqlite`` alongside recall & card_index
+# using independent tables (``session_records``, ``session_fts_public``,
+# ``session_fts_private``, ``session_index_meta``) so ``SCHEMA_VERSION = 2``
+# and ``CARD_INDEX_SCHEMA_VERSION = "4"`` remain untouched.
+# ---------------------------------------------------------------------------
+
+SESSION_INDEX_SCHEMA_VERSION = "1"
+_SESSION_INDEX_TABLES: tuple[str, ...] = (
+    "session_fts_public",
+    "session_fts_private",
+    "session_records",
+    "session_index_meta",
+)
+_SESSION_PRIVATE_PATH_PREFIXES: tuple[str, ...] = (
+    ".cns-local/",
+    ".eos-local/",
+    "internal/private/",
+    ".private-provenance/",
+    "private/",
+)
+_SESSION_STOPWORDS: frozenset[str] = frozenset({
+    "which", "chat", "chats", "session", "sessions", "workstream", "workstreams",
+    "did", "do", "does", "done", "i", "we", "you", "my", "our", "in", "on", "at",
+    "the", "a", "an", "for", "to", "of", "with", "about", "where", "what", "when",
+    "was", "were", "is", "are", "be", "been", "had", "has", "have", "that", "this",
+    "it", "and", "or", "from", "into", "find", "search",
+})
+_SESSION_PEM_RE = re.compile(
+    r"-----BEGIN (?:RSA |OPENSSH |EC |DSA |ENCRYPTED )?PRIVATE KEY-----"
+    r"[\s\S]*?(?:-----END (?:RSA |OPENSSH |EC |DSA |ENCRYPTED )?PRIVATE KEY-----|$)"
+)
+_SESSION_SECRET_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bcns_mcp_[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+)
+_SESSION_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)(?!\[REDACTED_SECRET\])([A-Za-z0-9._~+/=-]{10,})")
+_SESSION_ASSIGN_RE = re.compile(
+    r"(?i)(\b(?:password|passwd|pwd|secret|secret_key|api_key|apikey|access_key|"
+    r"auth_token|access_token|refresh_token|client_secret|private_key|token)\b\s*[:=]\s*)"
+    r"(?!\[REDACTED_SECRET\])"
+    r"(?:\"([^\"]{2,})\"|'([^']{2,})'|([^\s\"',;}{)]{4,}))"
+)
+_SESSION_MAX_CARDS_PER_EPIC = 200
+_SESSION_MAX_BODY_CHARS = 8000
+_SESSION_MAX_SNIPPET_CHARS = 240
+_SESSION_MAX_LOCAL_FILE_BYTES = 256 * 1024
+_SESSION_MAX_BOARD_MESSAGES = 1000
+_SESSION_SKIP_SCAN_DIRS: frozenset[str] = frozenset({
+    ".git", ".hg", ".svn", "__pycache__", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", "node_modules", ".venv", "venv", "dist", "build", "examples",
+})
+
+
+def _scrub_session_text(value: Any) -> str:
+    """Sanitize control chars and redact inline secrets before indexing or returning snippets."""
+    if value is None:
+        return ""
+    text = str(value)
+    if not text:
+        return ""
+    try:
+        text = cns_security.sanitize_untrusted_text(text)
+    except Exception:  # noqa: BLE001 — keep scrubbing even if sanitizer raises
+        pass
+    try:
+        try:
+            import cns_diff as _cns_diff  # noqa: PLC0415
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_diff as _cns_diff  # type: ignore[no-redef] # noqa: PLC0415
+        redacted, _count = _cns_diff.redact_diff_text(text)
+        text = redacted
+    except Exception:  # noqa: BLE001 — local regex scrubbers still run below
+        pass
+    text = _SESSION_PEM_RE.sub("[REDACTED_SECRET]", text)
+    for pat in _SESSION_SECRET_TOKEN_PATTERNS:
+        text = pat.sub("[REDACTED_SECRET]", text)
+    text = _SESSION_BEARER_RE.sub(r"\1[REDACTED_SECRET]", text)
+
+    def _mask_assign(match: re.Match[str]) -> str:
+        prefix = match.group(1)
+        val = match.group(2) or match.group(3) or match.group(4) or ""
+        low_val = val.strip().lower()
+        if low_val in ("none", "null", "true", "false", "redacted", "[redacted]") or val.startswith("$"):
+            return match.group(0)
+        if re.fullmatch(r"\d+", val) and prefix.strip().lower().startswith("token"):
+            return match.group(0)
+        return f"{prefix}[REDACTED_SECRET]"
+
+    return _SESSION_ASSIGN_RE.sub(_mask_assign, text)
+
+
+def _create_session_fts_tables(conn: sqlite3.Connection, *, force_like: bool = False) -> str:
+    """Create privacy-partitioned ``session_fts_public`` / ``session_fts_private`` tables."""
+    if not force_like:
+        try:
+            conn.executescript(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS session_fts_public USING fts5(
+                    session_id UNINDEXED,
+                    title,
+                    body,
+                    tokens_meta,
+                    tokenize='porter unicode61'
+                );
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS session_fts_private USING fts5(
+                    session_id UNINDEXED,
+                    title,
+                    body,
+                    tokens_meta,
+                    tokenize='porter unicode61'
+                );
+                """
+            )
+            return "fts5"
+        except sqlite3.OperationalError:
+            pass
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS session_fts_public (
+            session_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            tokens_meta TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS session_fts_private (
+            session_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            tokens_meta TEXT NOT NULL
+        );
+        """
+    )
+    return "like"
+
+
+def _init_session_index_schema(conn: sqlite3.Connection, *, force_like: bool = False) -> str:
+    """Create (or migrate on version/mode mismatch) session finder tables independently of recall v2."""
+    target_mode = "like" if force_like else "fts5"
+    cur_ver: str | None = None
+    cur_mode: str | None = None
+    try:
+        rows = conn.execute(
+            "SELECT key, value FROM session_index_meta WHERE key IN ('schema_version', 'fts_mode')"
+        ).fetchall()
+        meta = {str(r[0]): str(r[1]) for r in rows}
+        cur_ver = meta.get("schema_version")
+        cur_mode = meta.get("fts_mode")
+    except sqlite3.OperationalError:
+        cur_ver = None
+        cur_mode = None
+
+    objs = _get_existing_tables(conn)
+    have_all = set(_SESSION_INDEX_TABLES).issubset(objs)
+    mode_mismatch = (force_like and cur_mode != "like") or (not force_like and cur_mode == "like")
+    if have_all and cur_ver == SESSION_INDEX_SCHEMA_VERSION and not mode_mismatch:
+        return cur_mode or target_mode
+
+    if not have_all or cur_ver != SESSION_INDEX_SCHEMA_VERSION or mode_mismatch:
+        for tbl in _SESSION_INDEX_TABLES:
+            if tbl in objs:
+                conn.execute(f"DROP TABLE IF EXISTS {tbl}")
+
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS session_index_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS session_records (
+            rid INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL DEFAULT '',
+            agent TEXT NOT NULL DEFAULT '',
+            tool TEXT NOT NULL DEFAULT '',
+            epic_id TEXT NOT NULL DEFAULT '',
+            workstream TEXT NOT NULL DEFAULT '',
+            scope_id TEXT NOT NULL DEFAULT 'local_private',
+            visibility TEXT NOT NULL DEFAULT 'private',
+            is_private INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL DEFAULT '',
+            updated_epoch REAL NOT NULL DEFAULT 0.0,
+            touched_paths_json TEXT NOT NULL DEFAULT '[]',
+            summary_snippet TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_session_records_scope ON session_records(scope_id);
+        CREATE INDEX IF NOT EXISTS idx_session_records_updated ON session_records(updated_epoch DESC);
+        CREATE INDEX IF NOT EXISTS idx_session_records_epic ON session_records(epic_id);
+        """
+    )
+    fts_mode = _create_session_fts_tables(conn, force_like=force_like)
+    conn.execute(
+        "INSERT OR REPLACE INTO session_index_meta(key, value) VALUES ('schema_version', ?)",
+        (SESSION_INDEX_SCHEMA_VERSION,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO session_index_meta(key, value) VALUES ('fts_mode', ?)",
+        (fts_mode,),
+    )
+    return fts_mode
+
+
+def _discover_epic_dirs_for_sessions(root: Path) -> list[tuple[Path, bool]]:
+    """Return ``(epic_dir, forced_private)`` pairs from ``specs/`` and ``internal/private/``."""
+    found: list[tuple[Path, bool]] = []
+    seen: set[str] = set()
+    real_root = Path(os.path.realpath(str(root)))
+
+    def _scan_base(base: Path, *, forced_private: bool) -> None:
+        if not base.exists() or os.path.islink(str(base)) or not base.is_dir():
+            return
+        try:
+            _assert_no_symlink_or_escape(base, boundary_root=real_root, label=base.name)
+        except RecallSecurityError:
+            return
+        stack: list[tuple[Path, int]] = [(base, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            if depth > 4:
+                continue
+            try:
+                entries = sorted(os.scandir(cur), key=lambda e: e.name)
+            except OSError:
+                continue
+            for ent in entries:
+                try:
+                    if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                name = ent.name
+                if name in _SESSION_SKIP_SCAN_DIRS:
+                    continue
+                p = Path(ent.path)
+                if _EPIC_DIR_NAME_RE.match(name):
+                    key = os.path.realpath(str(p))
+                    if key not in seen:
+                        seen.add(key)
+                        found.append((p, forced_private))
+                    continue
+                if name in ("_cns", "_eos"):
+                    continue
+                stack.append((p, depth + 1))
+
+    _scan_base(root / "specs", forced_private=False)
+    _scan_base(root / "internal" / "private", forced_private=True)
+    return found
+
+
+def _read_bounded_regular_text(path: Path, *, boundary_root: Path, max_bytes: int) -> tuple[str, float]:
+    """Read up to ``max_bytes`` from a non-symlink regular file contained inside ``boundary_root``."""
+    try:
+        st = os.lstat(str(path))
+    except OSError:
+        return "", 0.0
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return "", 0.0
+    try:
+        _assert_no_symlink_or_escape(path, boundary_root=boundary_root, label=path.name)
+    except RecallSecurityError:
+        return "", 0.0
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        try:
+            data = os.read(fd, max_bytes)
+        finally:
+            os.close(fd)
+        return data.decode("utf-8", errors="replace"), float(st.st_mtime)
+    except OSError:
+        return "", 0.0
+
+
+def _compute_session_stat_sig(root: Path) -> str:
+    """Fast stat-only signature over session sources, board logs, epics, and privacy config."""
+    parts: list[str] = [SESSION_INDEX_SCHEMA_VERSION]
+
+    def _stat_one(rel: str) -> None:
+        p = root / rel
+        try:
+            st = os.lstat(str(p))
+            if stat.S_ISLNK(st.st_mode):
+                parts.append(f"{rel}:sym")
+            elif stat.S_ISREG(st.st_mode):
+                parts.append(f"{rel}:{int(st.st_mtime_ns)}:{int(st.st_size)}")
+            elif stat.S_ISDIR(st.st_mode):
+                parts.append(f"{rel}:dir:{int(st.st_mtime_ns)}")
+            else:
+                parts.append(f"{rel}:oth")
+        except OSError:
+            parts.append(f"{rel}:-")
+
+    for rel in (
+        *_CORPUS_CONFIG_RELS,
+        ".cns-board/presence.json",
+        ".eos-board/presence.json",
+        ".cns-board/ambient.json",
+        ".eos-board/ambient.json",
+        ".cns-board/messages.jsonl",
+        ".eos-board/messages.jsonl",
+    ):
+        _stat_one(rel)
+
+    for local_rel in (".cns-local", ".eos-local"):
+        for sub in ("session_metadata.json", "sessions.json", "decision_ledger.json"):
+            _stat_one(f"{local_rel}/{sub}")
+        for dsub in ("sessions", "handoffs"):
+            dp = root / local_rel / dsub
+            try:
+                dst = os.lstat(str(dp))
+                if not stat.S_ISLNK(dst.st_mode) and stat.S_ISDIR(dst.st_mode):
+                    parts.append(f"{local_rel}/{dsub}:dir:{int(dst.st_mtime_ns)}")
+                    for fn in sorted(os.listdir(dp))[:128]:
+                        _stat_one(f"{local_rel}/{dsub}/{fn}")
+            except OSError:
+                pass
+
+    for ep_dir, forced_priv in _discover_epic_dirs_for_sessions(root):
+        try:
+            ep_rel = ep_dir.relative_to(root).as_posix()
+        except ValueError:
+            ep_rel = ep_dir.name
+        parts.append(f"ep:{ep_rel}:{'p' if forced_priv else 'o'}")
+        for rel_child in ("EPIC.md", "_cns/STATE.md", "_eos/STATE.md", "_cns/DECISIONS.md", "_eos/DECISIONS.md"):
+            _stat_one(f"{ep_rel}/{rel_child}")
+        for wrel in ("_cns/work", "_eos/work"):
+            wd = ep_dir / wrel
+            try:
+                wst = os.lstat(str(wd))
+                if not stat.S_ISLNK(wst.st_mode) and stat.S_ISDIR(wst.st_mode):
+                    max_mt = int(wst.st_mtime_ns)
+                    cnt = 0
+                    for ent in os.scandir(wd):
+                        if not ent.name.endswith(".md"):
+                            continue
+                        cnt += 1
+                        try:
+                            est = ent.stat(follow_symlinks=False)
+                            if int(est.st_mtime_ns) > max_mt:
+                                max_mt = int(est.st_mtime_ns)
+                        except OSError:
+                            pass
+                    parts.append(f"{ep_rel}/{wrel}:{cnt}:{max_mt}")
+            except OSError:
+                pass
+
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _normalize_session_paths(raw_paths: Any) -> list[str]:
+    items: list[str] = []
+    if isinstance(raw_paths, str):
+        stripped = raw_paths.strip()
+        if stripped:
+            items.append(stripped)
+    elif isinstance(raw_paths, (list, tuple, set)):
+        for x in raw_paths:
+            if x is None:
+                continue
+            sx = str(x).strip()
+            if sx:
+                items.append(sx)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        norm = _scrub_session_text(item).replace("\\", "/").strip()
+        if norm.startswith("./"):
+            norm = norm[2:]
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        out.append(norm)
+    return out
+
+
+def _is_private_session_path(path_str: str, private_prefixes: Sequence[str]) -> bool:
+    norm = str(path_str or "").replace("\\", "/").strip().lstrip("./").lower()
+    if not norm:
+        return False
+    for pref in private_prefixes:
+        pl = pref.replace("\\", "/").strip().lstrip("./").lower()
+        if not pl:
+            continue
+        p_bare = pl.rstrip("/")
+        if norm == p_bare or norm.startswith(p_bare + "/"):
+            return True
+    return False
+
+
+def _format_iso_from_epoch(epoch: float, raw_ts: Any = "") -> str:
+    s = str(raw_ts or "").strip()
+    if s:
+        return _scrub_session_text(s)[:64]
+    if epoch > 0.0:
+        try:
+            return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OverflowError, OSError, ValueError):
+            pass
+    return ""
+
+
+def _clip_session_snippet(text: str, *, max_chars: int = _SESSION_MAX_SNIPPET_CHARS) -> str:
+    clean = re.sub(r"\s+", " ", _scrub_session_text(text)).strip()
+    if len(clean) <= max_chars:
+        return clean
+    return clean[: max_chars - 3].rstrip() + "..."
+
+
+def _text_mentions_private_ref(
+    text: str,
+    private_epic_ids: set[str],
+    private_prefixes: Sequence[str],
+) -> bool:
+    if not text:
+        return False
+    low = text.lower()
+    for epid in private_epic_ids:
+        ep_low = epid.lower()
+        if ep_low and re.search(rf"(?<![a-z0-9_]){re.escape(ep_low)}(?![a-z0-9_])", low):
+            return True
+    for pref in private_prefixes:
+        p_norm = pref.replace("\\", "/").strip().lstrip("./").rstrip("/").lower()
+        if not p_norm or p_norm in ("private",):
+            continue
+        if p_norm in low:
+            return True
+    return False
+
+
+def _collect_epic_and_card_sessions(
+    root: Path,
+    *,
+    policy: Mapping[str, Any] | None,
+    stream_floors: Sequence[tuple[Path, str]],
+) -> tuple[list[dict[str, Any]], set[str], list[str]]:
+    """Scan epics, decisions, state, and card frontmatter into session/workstream records."""
+    entries: list[dict[str, Any]] = []
+    private_epic_ids: set[str] = set()
+    private_prefixes: list[str] = list(_SESSION_PRIVATE_PATH_PREFIXES)
+    real_root = Path(os.path.realpath(str(root)))
+
+    for st_res, _sf in stream_floors:
+        try:
+            rel_s = st_res.relative_to(real_root).as_posix().rstrip("/") + "/"
+            if rel_s and rel_s not in private_prefixes:
+                private_prefixes.append(rel_s)
+        except ValueError:
+            continue
+
+    for ep_dir, forced_private in _discover_epic_dirs_for_sessions(root):
+        try:
+            ep_rel = ep_dir.relative_to(root).as_posix()
+        except ValueError:
+            ep_rel = ep_dir.name
+        epic_id = ep_dir.name
+        epic_title = epic_id
+        epic_scope = cns_storage.SCOPE_LOCAL_PRIVATE if forced_private else cns_storage.SCOPE_PUBLIC
+        epic_is_priv = bool(forced_private)
+        epic_vis = "local_private" if forced_private else "public"
+        epic_updated_at = ""
+        epic_updated_epoch = 0.0
+        epic_body_parts: list[str] = []
+        epic_paths: list[str] = []
+        epic_decisions: list[str] = []
+        epic_agents: list[str] = []
+        epic_tools: list[str] = []
+
+        st_floor = _stream_floor_for_targets(ep_dir, stream_floors)
+        if st_floor == _SCOPE_CONFLICT:
+            epic_scope = cns_storage.SCOPE_LOCAL_PRIVATE
+            epic_is_priv = True
+            epic_vis = "local_private"
+        elif st_floor and st_floor != cns_storage.SCOPE_PUBLIC:
+            epic_scope = _clamp_monotonic_scope(epic_scope, st_floor)
+            epic_is_priv = True
+            epic_vis = epic_scope
+
+        epic_md_text, epic_mtime = _read_bounded_regular_text(
+            ep_dir / "EPIC.md", boundary_root=real_root, max_bytes=16384
+        )
+        if epic_mtime > epic_updated_epoch:
+            epic_updated_epoch = epic_mtime
+        if epic_md_text:
+            fm_text, body_text, _ = epic_mod.split_front_matter(epic_md_text)
+            fm_dict: dict[str, Any] = {}
+            if fm_text:
+                loaded = cns_config.yaml_safe_load(fm_text)
+                if isinstance(loaded, dict):
+                    fm_dict = loaded
+            epic_id = str(fm_dict.get("id") or fm_dict.get("epic_id") or epic_id).strip() or epic_id
+            epic_title = str(fm_dict.get("title") or "").strip() or epic_title
+            if not epic_title or epic_title == epic_id:
+                for line in body_text.splitlines():
+                    s = line.strip()
+                    if s.startswith("#"):
+                        epic_title = s.lstrip("#").strip() or epic_title
+                        break
+            raw_vis = fm_dict.get("visibility")
+            raw_scope = fm_dict.get("scope_id")
+            raw_priv = _truthy_flag(fm_dict.get("private")) or _truthy_flag(fm_dict.get("is_private"))
+            pol_priv = _meta_has_local_private_policy(
+                fm_dict,
+                root,
+                tags=fm_dict.get("tags"),
+                stream_id=str(fm_dict.get("stream") or "") or None,
+                department=str(fm_dict.get("department") or "") or None,
+                policy=policy,
+            )
+            if pol_priv or raw_priv or forced_private:
+                epic_is_priv = True
+            derived_ep_scope = _derive_scope_id(
+                explicit_scope=raw_scope,
+                visibility=raw_vis,
+                is_private=epic_is_priv,
+            )
+            epic_scope = _clamp_monotonic_scope(epic_scope, derived_ep_scope)
+            if epic_scope != cns_storage.SCOPE_PUBLIC:
+                epic_is_priv = True
+                epic_vis = epic_scope
+            else:
+                epic_vis = "public"
+            if fm_dict.get("updated"):
+                epic_updated_at = str(fm_dict.get("updated")).strip()
+                epic_updated_epoch = _parse_epoch(epic_updated_at, fallback_epoch=epic_updated_epoch)
+            if fm_dict.get("owns_paths"):
+                epic_paths.extend(_normalize_session_paths(fm_dict.get("owns_paths")))
+            if body_text.strip():
+                epic_body_parts.append(body_text.strip()[:2000])
+
+        # Decisions & State files inside _cns/ or _eos/
+        cns_state_dir = cns_config.resolve_repo_state_dir(ep_dir, "_cns", "_eos")
+        for fn, cap in (("STATE.md", 2500), ("DECISIONS.md", 4000)):
+            txt, mt = _read_bounded_regular_text(cns_state_dir / fn, boundary_root=real_root, max_bytes=cap)
+            if mt > epic_updated_epoch:
+                epic_updated_epoch = mt
+            if txt.strip():
+                if fn == "DECISIONS.md" and _frontmatter_text_triggers_policy(txt, root, policy=policy):
+                    epic_is_priv = True
+                    epic_scope = _clamp_monotonic_scope(epic_scope, cns_storage.SCOPE_LOCAL_PRIVATE)
+                    epic_vis = epic_scope
+                epic_body_parts.append(txt.strip()[:cap])
+                if fn == "DECISIONS.md":
+                    epic_decisions.append(txt.strip()[:1200])
+
+        if epic_is_priv or epic_scope != cns_storage.SCOPE_PUBLIC:
+            private_epic_ids.add(epic_id)
+            private_epic_ids.add(ep_dir.name)
+            norm_ep_pref = ep_rel.rstrip("/") + "/"
+            if norm_ep_pref not in private_prefixes:
+                private_prefixes.append(norm_ep_pref)
+
+        # Scan work cards (bounded by mtime desc for scale safety)
+        work_dir = cns_state_dir / "work"
+        card_files: list[tuple[float, Path]] = []
+        if work_dir.exists() and not os.path.islink(str(work_dir)) and work_dir.is_dir():
+            try:
+                _assert_no_symlink_or_escape(work_dir, boundary_root=real_root, label="work")
+                for ent in os.scandir(work_dir):
+                    if not ent.name.endswith(".md"):
+                        continue
+                    try:
+                        if ent.is_symlink() or not ent.is_file(follow_symlinks=False):
+                            continue
+                        st = ent.stat(follow_symlinks=False)
+                        card_files.append((float(st.st_mtime), Path(ent.path)))
+                    except OSError:
+                        continue
+            except (OSError, RecallSecurityError):
+                pass
+        card_files.sort(key=lambda pair: -pair[0])
+        card_files = card_files[:_SESSION_MAX_CARDS_PER_EPIC]
+
+        for _cmtime, cpath in card_files:
+            raw_card, cmt = _read_bounded_regular_text(cpath, boundary_root=real_root, max_bytes=8192)
+            if not raw_card:
+                continue
+            if cmt > epic_updated_epoch:
+                epic_updated_epoch = cmt
+            cfm_text, cbody_text, _ = epic_mod.split_front_matter(raw_card)
+            cfm: dict[str, Any] = {}
+            if cfm_text:
+                loaded_c = cns_config.yaml_safe_load(cfm_text)
+                if isinstance(loaded_c, dict):
+                    cfm = loaded_c
+            cid = str(cfm.get("id") or cpath.stem).strip() or cpath.stem
+            ctitle = str(cfm.get("title") or cid).strip() or cid
+            cstatus = str(cfm.get("status") or "").strip()
+            cagent = str(cfm.get("agent") or cfm.get("owner") or "").strip()
+            ctool = str(cfm.get("session_tool") or cfm.get("writer_tool") or "").strip()
+            c_owns = _normalize_session_paths(cfm.get("owns_paths"))
+            c_decs = _normalize_session_paths(cfm.get("decisions"))
+            c_updated_raw = str(cfm.get("updated") or cfm.get("claimed_at") or "").strip()
+            c_updated_ep = _parse_epoch(c_updated_raw, fallback_epoch=cmt) if c_updated_raw else cmt
+            if c_updated_ep > epic_updated_epoch:
+                epic_updated_epoch = c_updated_ep
+                if c_updated_raw:
+                    epic_updated_at = c_updated_raw
+
+            c_priv = (
+                epic_is_priv
+                or _truthy_flag(cfm.get("private"))
+                or _truthy_flag(cfm.get("is_private"))
+                or _meta_has_local_private_policy(
+                    cfm,
+                    root,
+                    tags=cfm.get("tags"),
+                    stream_id=str(cfm.get("stream") or "") or None,
+                    department=str(cfm.get("department") or "") or None,
+                    policy=policy,
+                )
+                or any(_is_private_session_path(p, private_prefixes) for p in c_owns)
+            )
+            c_scope = _clamp_monotonic_scope(
+                epic_scope,
+                _derive_scope_id(
+                    explicit_scope=cfm.get("scope_id"),
+                    visibility=cfm.get("visibility"),
+                    is_private=c_priv,
+                ),
+            )
+            if c_scope != cns_storage.SCOPE_PUBLIC:
+                c_priv = True
+                c_vis = c_scope
+            else:
+                c_vis = "public"
+
+            if cagent and cagent not in epic_agents:
+                epic_agents.append(cagent)
+            if ctool and ctool not in epic_tools:
+                epic_tools.append(ctool)
+
+            # Only merge non-private card paths/titles into a public epic summary
+            # (or promote the epic if a private card belongs to it? Keep public epic safe by excluding private card text!)
+            if c_priv and not epic_is_priv:
+                # Emit the private card strictly under its own private card/session entry so public epic never leaks it.
+                priv_sid = str(cfm.get("claimed_session_id") or cfm.get("session_id") or f"card:{epic_id}:{cid}").strip()
+                entries.append({
+                    "session_id": priv_sid,
+                    "title": ctitle,
+                    "agent": cagent,
+                    "tool": ctool,
+                    "epic_id": epic_id,
+                    "workstream": epic_id,
+                    "scope_id": c_scope,
+                    "visibility": c_vis,
+                    "is_private": True,
+                    "updated_at": _format_iso_from_epoch(c_updated_ep, c_updated_raw),
+                    "updated_epoch": c_updated_ep,
+                    "touched_paths": c_owns,
+                    "body": f"{cid} {ctitle} {cstatus} {' '.join(c_decs)} {cbody_text[:1000]}",
+                    "summary_snippet": _clip_session_snippet(f"{cid}: {ctitle} — {cbody_text[:200]}"),
+                    "tokens_meta": " ".join([epic_id, cid, cstatus, cagent, ctool, *c_owns, *c_decs]),
+                    "source": "card",
+                })
+                continue
+
+            epic_paths.extend(c_owns)
+            epic_decisions.extend(c_decs)
+            epic_body_parts.append(f"{cid} ({cstatus}): {ctitle} {cbody_text[:400]}")
+
+            card_sid = str(cfm.get("claimed_session_id") or cfm.get("session_id") or "").strip()
+            if card_sid:
+                entries.append({
+                    "session_id": card_sid,
+                    "title": f"{cid}: {ctitle}",
+                    "agent": cagent,
+                    "tool": ctool,
+                    "epic_id": epic_id,
+                    "workstream": epic_id,
+                    "scope_id": c_scope,
+                    "visibility": c_vis,
+                    "is_private": c_priv,
+                    "updated_at": _format_iso_from_epoch(c_updated_ep, c_updated_raw),
+                    "updated_epoch": c_updated_ep,
+                    "touched_paths": c_owns,
+                    "body": f"{epic_id} {cid} {ctitle} {cstatus} {' '.join(c_decs)} {cbody_text[:1000]}",
+                    "summary_snippet": _clip_session_snippet(f"{cid}: {ctitle} ({cstatus})"),
+                    "tokens_meta": " ".join([epic_id, cid, cstatus, cagent, ctool, *c_owns, *c_decs]),
+                    "source": "card",
+                })
+
+        epic_body = "\n".join(epic_body_parts)[:_SESSION_MAX_BODY_CHARS]
+        epic_snippet = _clip_session_snippet(
+            epic_decisions[0] if epic_decisions and len(epic_title) < 20 else f"{epic_title} — {epic_body[:220]}"
+        )
+        entries.append({
+            "session_id": f"epic:{epic_id}",
+            "title": epic_title,
+            "agent": epic_agents[0] if epic_agents else "",
+            "tool": epic_tools[0] if epic_tools else "",
+            "epic_id": epic_id,
+            "workstream": epic_id,
+            "scope_id": epic_scope,
+            "visibility": epic_vis,
+            "is_private": epic_is_priv,
+            "updated_at": _format_iso_from_epoch(epic_updated_epoch, epic_updated_at),
+            "updated_epoch": epic_updated_epoch,
+            "touched_paths": epic_paths,
+            "body": epic_body,
+            "summary_snippet": epic_snippet,
+            "tokens_meta": " ".join([epic_id, ep_dir.name, *epic_agents, *epic_tools, *epic_paths[:32]]),
+            "source": "epic",
+        })
+
+    return entries, private_epic_ids, private_prefixes
+
+
+def _collect_board_presence_ambient_sessions(
+    root: Path,
+    *,
+    private_epic_ids: set[str],
+    private_prefixes: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Collect sessions/workstreams from presence.json, ambient.json, and messages.jsonl."""
+    entries: list[dict[str, Any]] = []
+    real_root = Path(os.path.realpath(str(root)))
+    bdir = cns_config.resolve_repo_state_dir(root, ".cns-board", ".eos-board")
+
+    # 1. presence.json
+    pres_text, pres_mt = _read_bounded_regular_text(
+        bdir / "presence.json", boundary_root=real_root, max_bytes=512 * 1024
+    )
+    if pres_text:
+        try:
+            pres_obj = json.loads(pres_text)
+        except json.JSONDecodeError:
+            pres_obj = None
+        sessions_map = pres_obj.get("sessions") if isinstance(pres_obj, dict) else None
+        if isinstance(sessions_map, dict):
+            for key, rec in sessions_map.items():
+                if not isinstance(rec, dict):
+                    continue
+                sid = str(rec.get("session_id") or key).strip()
+                if not sid:
+                    continue
+                agent = str(rec.get("agent") or rec.get("owner") or "").strip()
+                tool = str(rec.get("tool") or rec.get("writer_tool") or "").strip()
+                epic_id = str(rec.get("epic") or rec.get("epic_id") or "").strip()
+                card_id = str(rec.get("card") or rec.get("card_id") or "").strip()
+                branch = str(rec.get("branch") or "").strip()
+                note = str(rec.get("note") or rec.get("summary") or rec.get("title") or "").strip()
+                status = str(rec.get("status") or "").strip()
+                paths = _normalize_session_paths(rec.get("owns_paths") or rec.get("paths") or [])
+                ts_raw = str(rec.get("last_seen") or rec.get("updated_at") or "").strip()
+                ep_ts = _parse_epoch(ts_raw, fallback_epoch=pres_mt) if ts_raw else pres_mt
+                title = str(rec.get("title") or "").strip()
+                if not title:
+                    if epic_id and card_id:
+                        title = f"{epic_id} {card_id}" + (f" — {note[:60]}" if note else "")
+                    elif epic_id:
+                        title = f"{epic_id}" + (f" — {note[:60]}" if note else f" ({agent or sid})")
+                    elif note:
+                        title = note[:90]
+                    else:
+                        title = f"Session {agent or sid}"
+                is_priv = (
+                    _truthy_flag(rec.get("private"))
+                    or _truthy_flag(rec.get("is_private"))
+                    or (epic_id in private_epic_ids)
+                    or any(_is_private_session_path(p, private_prefixes) for p in paths)
+                    or _text_mentions_private_ref(f"{title} {note} {branch}", private_epic_ids, private_prefixes)
+                )
+                scope_id = _derive_scope_id(
+                    explicit_scope=rec.get("scope_id"),
+                    visibility=rec.get("visibility"),
+                    is_private=is_priv,
+                )
+                if scope_id != cns_storage.SCOPE_PUBLIC:
+                    is_priv = True
+                workstream = str(rec.get("workstream") or epic_id or branch or agent or sid).strip()
+                body_text = " ".join(p for p in (title, epic_id, card_id, branch, note, status, agent, tool, " ".join(paths)) if p)
+                entries.append({
+                    "session_id": sid,
+                    "title": title,
+                    "agent": agent,
+                    "tool": tool,
+                    "epic_id": epic_id,
+                    "workstream": workstream,
+                    "scope_id": scope_id,
+                    "visibility": scope_id if is_priv else "public",
+                    "is_private": is_priv,
+                    "updated_at": _format_iso_from_epoch(ep_ts, ts_raw),
+                    "updated_epoch": ep_ts,
+                    "touched_paths": paths,
+                    "body": body_text,
+                    "summary_snippet": _clip_session_snippet(note or title),
+                    "tokens_meta": " ".join([sid, epic_id, card_id, branch, agent, tool, status, *paths]),
+                    "source": "presence",
+                })
+
+    # 2. ambient.json
+    amb_text, amb_mt = _read_bounded_regular_text(
+        bdir / "ambient.json", boundary_root=real_root, max_bytes=512 * 1024
+    )
+    if amb_text:
+        try:
+            amb_obj = json.loads(amb_text)
+        except json.JSONDecodeError:
+            amb_obj = None
+        if isinstance(amb_obj, dict):
+            amb_sessions = amb_obj.get("sessions") if isinstance(amb_obj.get("sessions"), dict) else {}
+            amb_leases = amb_obj.get("leases") if isinstance(amb_obj.get("leases"), dict) else {}
+            all_sids = list(dict.fromkeys([*amb_sessions.keys(), *amb_leases.keys()]))
+            for raw_sid in all_sids:
+                srec = amb_sessions.get(raw_sid) if isinstance(amb_sessions.get(raw_sid), dict) else {}
+                lrec = amb_leases.get(raw_sid) if isinstance(amb_leases.get(raw_sid), dict) else {}
+                sid = str(srec.get("session_id") or lrec.get("session_id") or raw_sid).strip()
+                if not sid:
+                    continue
+                agent = str(srec.get("agent") or lrec.get("agent") or "").strip()
+                tool = str(srec.get("tool") or lrec.get("tool") or "").strip()
+                intent = str(srec.get("intent") or lrec.get("intent") or srec.get("title") or "").strip()
+                branch = str(srec.get("branch") or lrec.get("branch") or "").strip()
+                epic_id = str(srec.get("epic") or srec.get("epic_id") or lrec.get("epic") or "").strip()
+                paths = _normalize_session_paths(
+                    list(srec.get("paths") or []) + list(lrec.get("paths") or [])
+                )
+                ts_raw = str(srec.get("last_seen") or lrec.get("last_seen") or srec.get("created_at") or "").strip()
+                ts_num = srec.get("last_seen_ts") or lrec.get("last_seen_ts")
+                try:
+                    ep_ts = float(ts_num) if ts_num is not None else (_parse_epoch(ts_raw, fallback_epoch=amb_mt) if ts_raw else amb_mt)
+                except (TypeError, ValueError):
+                    ep_ts = amb_mt
+                mount_id = str(srec.get("mount_id") or lrec.get("mount_id") or "default").strip()
+                raw_scope = srec.get("scope_id") or lrec.get("scope_id")
+                if not raw_scope and mount_id and mount_id != "default":
+                    raw_scope = f"mount:{mount_id}"
+                is_priv = (
+                    _truthy_flag(srec.get("private"))
+                    or _truthy_flag(lrec.get("private"))
+                    or (epic_id in private_epic_ids)
+                    or any(_is_private_session_path(p, private_prefixes) for p in paths)
+                    or _text_mentions_private_ref(f"{intent} {branch}", private_epic_ids, private_prefixes)
+                )
+                scope_id = _derive_scope_id(
+                    explicit_scope=raw_scope,
+                    visibility=srec.get("visibility") or lrec.get("visibility"),
+                    is_private=is_priv,
+                )
+                if scope_id != cns_storage.SCOPE_PUBLIC:
+                    is_priv = True
+                title = intent or (f"{epic_id} ({agent or sid})" if epic_id else f"Ambient {agent or sid}")
+                workstream = str(srec.get("workstream") or epic_id or branch or agent or sid).strip()
+                body_text = " ".join(p for p in (title, intent, epic_id, branch, agent, tool, " ".join(paths)) if p)
+                entries.append({
+                    "session_id": sid,
+                    "title": title,
+                    "agent": agent,
+                    "tool": tool,
+                    "epic_id": epic_id,
+                    "workstream": workstream,
+                    "scope_id": scope_id,
+                    "visibility": scope_id if is_priv else "public",
+                    "is_private": is_priv,
+                    "updated_at": _format_iso_from_epoch(ep_ts, ts_raw),
+                    "updated_epoch": ep_ts,
+                    "touched_paths": paths,
+                    "body": body_text,
+                    "summary_snippet": _clip_session_snippet(intent or title),
+                    "tokens_meta": " ".join([sid, epic_id, branch, agent, tool, *paths]),
+                    "source": "ambient",
+                })
+
+    # 3. messages.jsonl (grouped by session_id -> thread_id -> epic -> sender/kind)
+    msg_text, msg_mt = _read_bounded_regular_text(
+        bdir / "messages.jsonl", boundary_root=real_root, max_bytes=1024 * 1024
+    )
+    if msg_text:
+        grouped: dict[str, dict[str, Any]] = {}
+        raw_lines = msg_text.splitlines()[-_SESSION_MAX_BOARD_MESSAGES:]
+        for line in raw_lines:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                msg = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            explicit_sid = str(msg.get("session_id") or msg.get("from_session_id") or "").strip()
+            thread_id = str(msg.get("thread_id") or msg.get("thread") or "").strip()
+            epic_ref = str(msg.get("to_epic") or msg.get("from_epic") or msg.get("epic") or msg.get("epic_id") or "").strip()
+            sender = str(msg.get("from") or msg.get("from_agent") or msg.get("agent") or msg.get("author") or "").strip()
+            kind = str(msg.get("kind") or "note").strip()
+            if explicit_sid:
+                gid = explicit_sid
+            elif thread_id:
+                gid = f"thread:{thread_id}"
+            elif epic_ref:
+                gid = f"board:epic:{epic_ref}"
+            else:
+                gid = f"board:{sender or 'unknown'}:{kind}"
+
+            subject = str(msg.get("subject") or msg.get("title") or "").strip()
+            body = str(msg.get("body") or msg.get("message") or msg.get("summary") or "").strip()
+            msg_paths = _normalize_session_paths(
+                msg.get("paths") or msg.get("owns_paths") or msg.get("files") or msg.get("touched_paths") or []
+            )
+            msg_tags = _normalize_session_paths(msg.get("tags") or [])
+            ts_raw = str(msg.get("ts") or msg.get("timestamp") or msg.get("created_at") or "").strip()
+            ep_ts = _parse_epoch(ts_raw, fallback_epoch=msg_mt) if ts_raw else msg_mt
+            msg_priv = (
+                _truthy_flag(msg.get("private"))
+                or _truthy_flag(msg.get("is_private"))
+                or (epic_ref in private_epic_ids)
+                or (str(msg.get("from_epic") or "").strip() in private_epic_ids)
+                or (str(msg.get("to_epic") or "").strip() in private_epic_ids)
+                or any(_is_private_session_path(p, private_prefixes) for p in msg_paths)
+                or _text_mentions_private_ref(f"{subject} {body}", private_epic_ids, private_prefixes)
+            )
+            msg_scope = _derive_scope_id(
+                explicit_scope=msg.get("scope_id"),
+                visibility=msg.get("visibility"),
+                is_private=msg_priv,
+            )
+            if msg_scope != cns_storage.SCOPE_PUBLIC:
+                msg_priv = True
+
+            slot = grouped.get(gid)
+            if slot is None:
+                title_seed = subject or (body[:80] if body else f"{epic_ref or gid} board thread")
+                slot = {
+                    "session_id": gid,
+                    "title": title_seed,
+                    "agent": sender,
+                    "tool": str(msg.get("tool") or "").strip(),
+                    "epic_id": epic_ref,
+                    "workstream": epic_ref or thread_id or sender or gid,
+                    "scope_id": msg_scope,
+                    "visibility": msg_scope if msg_priv else "public",
+                    "is_private": msg_priv,
+                    "updated_at": _format_iso_from_epoch(ep_ts, ts_raw),
+                    "updated_epoch": ep_ts,
+                    "touched_paths": [],
+                    "body_parts": [],
+                    "meta_parts": [gid, epic_ref, thread_id, kind, sender, *msg_tags],
+                    "summary_snippet": _clip_session_snippet(subject or body),
+                    "source": "board",
+                }
+                grouped[gid] = slot
+            else:
+                slot["scope_id"] = _clamp_monotonic_scope(slot["scope_id"], msg_scope)
+                slot["is_private"] = bool(slot["is_private"] or msg_priv or slot["scope_id"] != cns_storage.SCOPE_PUBLIC)
+                slot["visibility"] = slot["scope_id"] if slot["is_private"] else "public"
+                if ep_ts >= slot["updated_epoch"]:
+                    slot["updated_epoch"] = ep_ts
+                    slot["updated_at"] = _format_iso_from_epoch(ep_ts, ts_raw)
+                    if subject or body:
+                        slot["summary_snippet"] = _clip_session_snippet(subject or body)
+                if not slot["epic_id"] and epic_ref:
+                    slot["epic_id"] = epic_ref
+                if not slot["agent"] and sender:
+                    slot["agent"] = sender
+            for p in msg_paths:
+                if p not in slot["touched_paths"]:
+                    slot["touched_paths"].append(p)
+            slot["meta_parts"].extend(msg_paths)
+            slot["meta_parts"].extend(msg_tags)
+            piece = " — ".join(x for x in (subject, body[:500]) if x)
+            if piece:
+                slot["body_parts"].append(piece)
+
+        for slot in grouped.values():
+            entries.append({
+                "session_id": slot["session_id"],
+                "title": slot["title"],
+                "agent": slot["agent"],
+                "tool": slot["tool"],
+                "epic_id": slot["epic_id"],
+                "workstream": slot["workstream"],
+                "scope_id": slot["scope_id"],
+                "visibility": slot["visibility"],
+                "is_private": slot["is_private"],
+                "updated_at": slot["updated_at"],
+                "updated_epoch": slot["updated_epoch"],
+                "touched_paths": slot["touched_paths"],
+                "body": "\n".join(slot["body_parts"])[:_SESSION_MAX_BODY_CHARS],
+                "summary_snippet": slot["summary_snippet"],
+                "tokens_meta": " ".join(str(x) for x in slot["meta_parts"] if x),
+                "source": "board",
+            })
+
+    return entries
+
+
+def _collect_local_private_sessions(root: Path) -> list[dict[str, Any]]:
+    """Collect optional session metadata from gitignored ``.cns-local/`` / ``.eos-local/`` (always local_private)."""
+    entries: list[dict[str, Any]] = []
+    real_root = Path(os.path.realpath(str(root)))
+
+    def _entry_from_dict(obj: dict[str, Any], fallback_id: str, mtime: float, source_tag: str) -> dict[str, Any]:
+        sid = str(obj.get("session_id") or obj.get("id") or fallback_id).strip()
+        title = str(obj.get("title") or obj.get("subject") or obj.get("summary") or sid).strip()
+        agent = str(obj.get("agent") or obj.get("owner") or "").strip()
+        tool = str(obj.get("tool") or obj.get("writer_tool") or "").strip()
+        epic_id = str(obj.get("epic_id") or obj.get("epic") or "").strip()
+        workstream = str(obj.get("workstream") or epic_id or sid).strip()
+        paths = _normalize_session_paths(
+            obj.get("touched_paths") or obj.get("owns_paths") or obj.get("paths") or obj.get("files") or []
+        )
+        notes = str(obj.get("summary") or obj.get("notes") or obj.get("body") or obj.get("decision") or "").strip()
+        ts_raw = str(obj.get("updated_at") or obj.get("last_seen") or obj.get("ts") or obj.get("created_at") or "").strip()
+        ep_ts = _parse_epoch(ts_raw, fallback_epoch=mtime) if ts_raw else mtime
+        body = " ".join(p for p in (title, notes, epic_id, workstream, agent, tool, " ".join(paths)) if p)
+        return {
+            "session_id": sid,
+            "title": title[:160],
+            "agent": agent,
+            "tool": tool,
+            "epic_id": epic_id,
+            "workstream": workstream,
+            "scope_id": cns_storage.SCOPE_LOCAL_PRIVATE,
+            "visibility": cns_storage.SCOPE_LOCAL_PRIVATE,
+            "is_private": True,
+            "updated_at": _format_iso_from_epoch(ep_ts, ts_raw),
+            "updated_epoch": ep_ts,
+            "touched_paths": paths,
+            "body": body[:_SESSION_MAX_BODY_CHARS],
+            "summary_snippet": _clip_session_snippet(notes or title),
+            "tokens_meta": " ".join([sid, epic_id, workstream, agent, tool, *paths]),
+            "source": source_tag,
+        }
+
+    for local_name in (".cns-local", ".eos-local"):
+        ldir = root / local_name
+        if not ldir.exists() or os.path.islink(str(ldir)) or not ldir.is_dir():
+            continue
+        try:
+            _assert_no_symlink_or_escape(ldir, boundary_root=real_root, label=local_name)
+        except RecallSecurityError:
+            continue
+
+        # Single JSON files: session_metadata.json, sessions.json, decision_ledger.json
+        for fn in ("session_metadata.json", "sessions.json"):
+            txt, mt = _read_bounded_regular_text(
+                ldir / fn, boundary_root=real_root, max_bytes=_SESSION_MAX_LOCAL_FILE_BYTES
+            )
+            if not txt:
+                continue
+            try:
+                loaded = json.loads(txt)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(loaded, list):
+                for idx, item in enumerate(loaded):
+                    if isinstance(item, dict):
+                        entries.append(_entry_from_dict(item, f"local:{fn}:{idx}", mt, "local_private"))
+            elif isinstance(loaded, dict):
+                nested = loaded.get("sessions")
+                if isinstance(nested, dict):
+                    for k, v in nested.items():
+                        if isinstance(v, dict):
+                            entries.append(_entry_from_dict(v, str(k), mt, "local_private"))
+                elif isinstance(nested, list):
+                    for idx, item in enumerate(nested):
+                        if isinstance(item, dict):
+                            entries.append(_entry_from_dict(item, f"local:{fn}:{idx}", mt, "local_private"))
+                else:
+                    entries.append(_entry_from_dict(loaded, f"local:{fn}", mt, "local_private"))
+
+        dl_txt, dl_mt = _read_bounded_regular_text(
+            ldir / "decision_ledger.json", boundary_root=real_root, max_bytes=_SESSION_MAX_LOCAL_FILE_BYTES
+        )
+        if dl_txt:
+            try:
+                dl_obj = json.loads(dl_txt)
+            except json.JSONDecodeError:
+                dl_obj = None
+            decs = dl_obj.get("decisions") if isinstance(dl_obj, dict) else (dl_obj if isinstance(dl_obj, list) else [])
+            if isinstance(decs, list) and decs:
+                snippets: list[str] = []
+                for dec in decs[:64]:
+                    if isinstance(dec, dict):
+                        did = str(dec.get("id") or "").strip()
+                        dt = str(dec.get("title") or dec.get("summary") or dec.get("decision") or "").strip()
+                        if did or dt:
+                            snippets.append(f"{did}: {dt}".strip(": "))
+                if snippets:
+                    entries.append({
+                        "session_id": f"local:decision_ledger:{local_name}",
+                        "title": "Private Decision Ledger",
+                        "agent": "",
+                        "tool": "",
+                        "epic_id": "",
+                        "workstream": "private_decisions",
+                        "scope_id": cns_storage.SCOPE_LOCAL_PRIVATE,
+                        "visibility": cns_storage.SCOPE_LOCAL_PRIVATE,
+                        "is_private": True,
+                        "updated_at": _format_iso_from_epoch(dl_mt),
+                        "updated_epoch": dl_mt,
+                        "touched_paths": [],
+                        "body": "\n".join(snippets)[:_SESSION_MAX_BODY_CHARS],
+                        "summary_snippet": _clip_session_snippet(" | ".join(snippets[:3])),
+                        "tokens_meta": "decision_ledger private_decisions",
+                        "source": "local_private",
+                    })
+
+        for dsub in ("sessions", "handoffs"):
+            dp = ldir / dsub
+            if not dp.exists() or os.path.islink(str(dp)) or not dp.is_dir():
+                continue
+            try:
+                _assert_no_symlink_or_escape(dp, boundary_root=real_root, label=dsub)
+                file_list = sorted(os.scandir(dp), key=lambda e: e.name)[:128]
+            except (OSError, RecallSecurityError):
+                continue
+            for ent in file_list:
+                try:
+                    if ent.is_symlink() or not ent.is_file(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                fp = Path(ent.path)
+                if fp.suffix.lower() == ".json":
+                    txt, mt = _read_bounded_regular_text(
+                        fp, boundary_root=real_root, max_bytes=_SESSION_MAX_LOCAL_FILE_BYTES
+                    )
+                    if not txt:
+                        continue
+                    try:
+                        loaded = json.loads(txt)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(loaded, dict):
+                        entries.append(_entry_from_dict(loaded, f"local:{dsub}:{fp.stem}", mt, "local_private"))
+                elif fp.suffix.lower() == ".md":
+                    txt, mt = _read_bounded_regular_text(
+                        fp, boundary_root=real_root, max_bytes=32768
+                    )
+                    if not txt.strip():
+                        continue
+                    first_line = next((ln.lstrip("#").strip() for ln in txt.splitlines() if ln.strip()), fp.stem)
+                    entries.append({
+                        "session_id": f"local:{dsub}:{fp.stem}",
+                        "title": first_line[:140],
+                        "agent": "",
+                        "tool": "",
+                        "epic_id": "",
+                        "workstream": dsub,
+                        "scope_id": cns_storage.SCOPE_LOCAL_PRIVATE,
+                        "visibility": cns_storage.SCOPE_LOCAL_PRIVATE,
+                        "is_private": True,
+                        "updated_at": _format_iso_from_epoch(mt),
+                        "updated_epoch": mt,
+                        "touched_paths": [],
+                        "body": txt[:_SESSION_MAX_BODY_CHARS],
+                        "summary_snippet": _clip_session_snippet(txt),
+                        "tokens_meta": f"local {dsub} {fp.stem}",
+                        "source": "local_private",
+                    })
+
+    return entries
+
+
+def _merge_session_entry(
+    bucket: dict[str, dict[str, Any]],
+    entry: dict[str, Any],
+    *,
+    private_prefixes: Sequence[str],
+    private_epic_ids: set[str],
+) -> None:
+    """Merge a session record into ``bucket`` with monotonic privacy clamping and secret scrubbing."""
+    sid = _scrub_session_text(entry.get("session_id") or "").strip()
+    if not sid:
+        return
+    title = _scrub_session_text(entry.get("title") or sid).strip() or sid
+    agent = _scrub_session_text(entry.get("agent") or "").strip()
+    tool = _scrub_session_text(entry.get("tool") or "").strip()
+    epic_id = _scrub_session_text(entry.get("epic_id") or "").strip()
+    workstream = _scrub_session_text(entry.get("workstream") or epic_id or sid).strip()
+    raw_paths = _normalize_session_paths(entry.get("touched_paths") or [])
+    body = _scrub_session_text(entry.get("body") or "").strip()
+    summary_snippet = _clip_session_snippet(entry.get("summary_snippet") or body or title)
+    tokens_meta = _scrub_session_text(entry.get("tokens_meta") or "").strip()
+    source = _scrub_session_text(entry.get("source") or "session").strip()
+    try:
+        updated_epoch = float(entry.get("updated_epoch") or 0.0)
+    except (TypeError, ValueError):
+        updated_epoch = 0.0
+    updated_at = _format_iso_from_epoch(updated_epoch, entry.get("updated_at") or "")
+
+    # Fail-closed privacy classification across paths, epic refs, and text refs
+    hit_priv_ref = (
+        bool(entry.get("is_private"))
+        or (epic_id in private_epic_ids)
+        or any(_is_private_session_path(p, private_prefixes) for p in raw_paths)
+        or _text_mentions_private_ref(f"{title}\n{body}\n{summary_snippet}\n{tokens_meta}", private_epic_ids, private_prefixes)
+    )
+    eff_scope = _derive_scope_id(
+        explicit_scope=entry.get("scope_id"),
+        visibility=entry.get("visibility"),
+        is_private=hit_priv_ref,
+    )
+    is_priv = bool(hit_priv_ref or eff_scope != cns_storage.SCOPE_PUBLIC)
+    eff_vis = eff_scope if is_priv else "public"
+
+    if not is_priv:
+        # Defense-in-depth: strip any private path prefix from public rows
+        raw_paths = [p for p in raw_paths if not _is_private_session_path(p, private_prefixes)]
+
+    prev = bucket.get(sid)
+    if prev is None:
+        bucket[sid] = {
+            "session_id": sid,
+            "title": title,
+            "agent": agent,
+            "tool": tool,
+            "epic_id": epic_id,
+            "workstream": workstream,
+            "scope_id": eff_scope,
+            "visibility": eff_vis,
+            "is_private": is_priv,
+            "updated_at": updated_at,
+            "updated_epoch": updated_epoch,
+            "touched_paths": raw_paths,
+            "body": body[:_SESSION_MAX_BODY_CHARS],
+            "summary_snippet": summary_snippet,
+            "tokens_meta": tokens_meta,
+            "sources": [source] if source else [],
+        }
+        return
+
+    # Monotonic privacy clamp: never downgrade a private session to public on merge
+    merged_scope = _clamp_monotonic_scope(prev["scope_id"], eff_scope)
+    merged_priv = bool(prev["is_private"] or is_priv or merged_scope != cns_storage.SCOPE_PUBLIC)
+    prev["scope_id"] = merged_scope
+    prev["is_private"] = merged_priv
+    prev["visibility"] = merged_scope if merged_priv else "public"
+
+    if updated_epoch >= prev["updated_epoch"]:
+        prev["updated_epoch"] = updated_epoch
+        if updated_at:
+            prev["updated_at"] = updated_at
+        if summary_snippet and len(summary_snippet) >= 8:
+            prev["summary_snippet"] = summary_snippet
+    if title and (prev["title"].startswith(("Session ", "Ambient ", "board:")) or len(prev["title"]) < 8):
+        prev["title"] = title
+    if agent and not prev["agent"]:
+        prev["agent"] = agent
+    if tool and not prev["tool"]:
+        prev["tool"] = tool
+    if epic_id and not prev["epic_id"]:
+        prev["epic_id"] = epic_id
+    if workstream and (not prev["workstream"] or prev["workstream"] == sid):
+        prev["workstream"] = workstream
+
+    for p in raw_paths:
+        if p not in prev["touched_paths"]:
+            prev["touched_paths"].append(p)
+    if not merged_priv:
+        prev["touched_paths"] = [p for p in prev["touched_paths"] if not _is_private_session_path(p, private_prefixes)]
+
+    if body and body not in prev["body"]:
+        prev["body"] = (prev["body"] + "\n" + body).strip()[:_SESSION_MAX_BODY_CHARS]
+    if tokens_meta:
+        merged_toks = list(dict.fromkeys((prev["tokens_meta"] + " " + tokens_meta).split()))
+        prev["tokens_meta"] = " ".join(merged_toks)[:2000]
+    if source and source not in prev["sources"]:
+        prev["sources"].append(source)
+
+
+def index_sessions_for_recall(
+    repo_root: Path | str,
+    conn: sqlite3.Connection,
+    *,
+    include_private: bool = True,
+    force_like: bool = False,
+) -> dict[str, Any]:
+    """Index cross-session & workstream records into privacy-partitioned FTS5 tables.
+
+    Public records go strictly into ``session_fts_public``; private/non-public records
+    go strictly into ``session_fts_private``. Inline secrets are redacted before insert.
+    """
+    root = _resolve_repo_root(repo_root)
+    fts_mode = _init_session_index_schema(conn, force_like=force_like)
+    stat_sig = _compute_session_stat_sig(root)
+
+    try:
+        policy = cns_privacy.load_privacy_policy(root)
+    except Exception:  # noqa: BLE001 — fail closed if privacy policy fails to load
+        policy = None
+    all_streams, _streams_ok = _load_live_streams_fail_closed(root)
+    stream_floors = _compile_non_public_stream_floors(root, all_streams)
+
+    epic_entries, private_epic_ids, private_prefixes = _collect_epic_and_card_sessions(
+        root, policy=policy, stream_floors=stream_floors
+    )
+    board_entries = _collect_board_presence_ambient_sessions(
+        root, private_epic_ids=private_epic_ids, private_prefixes=private_prefixes
+    )
+    local_entries = _collect_local_private_sessions(root) if include_private else []
+
+    bucket: dict[str, dict[str, Any]] = {}
+    for entry in (*epic_entries, *board_entries, *local_entries):
+        _merge_session_entry(
+            bucket,
+            entry,
+            private_prefixes=private_prefixes,
+            private_epic_ids=private_epic_ids,
+        )
+
+    # Clear & repopulate atomically inside caller's transaction
+    conn.execute("DELETE FROM session_fts_public")
+    conn.execute("DELETE FROM session_fts_private")
+    conn.execute("DELETE FROM session_records")
+
+    pub_count = 0
+    priv_count = 0
+    for rec in sorted(bucket.values(), key=lambda r: (-float(r["updated_epoch"]), str(r["session_id"]))):
+        is_priv = bool(rec["is_private"] or rec["scope_id"] != cns_storage.SCOPE_PUBLIC)
+        if is_priv and not include_private:
+            continue
+
+        # Final non-leakage check before routing into session_fts_public
+        scrubbed_paths = [
+            _scrub_session_text(p)
+            for p in rec["touched_paths"]
+            if is_priv or not _is_private_session_path(p, private_prefixes)
+        ]
+        scrubbed_title = _scrub_session_text(rec["title"])
+        scrubbed_body = _scrub_session_text(rec["body"])
+        scrubbed_snippet = _clip_session_snippet(rec["summary_snippet"] or scrubbed_body or scrubbed_title)
+        scrubbed_meta = _scrub_session_text(
+            " ".join([
+                rec["session_id"],
+                rec["epic_id"],
+                rec["workstream"],
+                rec["agent"],
+                rec["tool"],
+                "+".join(rec["sources"]),
+                " ".join(scrubbed_paths[:40]),
+                rec["tokens_meta"],
+            ])
+        )
+        if not is_priv and _text_mentions_private_ref(
+            f"{scrubbed_title}\n{scrubbed_body}\n{scrubbed_snippet}\n{scrubbed_meta}",
+            private_epic_ids,
+            private_prefixes,
+        ):
+            is_priv = True
+            rec["scope_id"] = cns_storage.SCOPE_LOCAL_PRIVATE
+            rec["visibility"] = cns_storage.SCOPE_LOCAL_PRIVATE
+            if not include_private:
+                continue
+
+        cur = conn.execute(
+            """
+            INSERT INTO session_records (
+                session_id, title, agent, tool, epic_id, workstream,
+                scope_id, visibility, is_private, updated_at, updated_epoch,
+                touched_paths_json, summary_snippet, source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rec["session_id"],
+                scrubbed_title,
+                _scrub_session_text(rec["agent"]),
+                _scrub_session_text(rec["tool"]),
+                _scrub_session_text(rec["epic_id"]),
+                _scrub_session_text(rec["workstream"]),
+                str(rec["scope_id"]),
+                str(rec["visibility"]),
+                1 if is_priv else 0,
+                str(rec["updated_at"]),
+                float(rec["updated_epoch"]),
+                json.dumps(scrubbed_paths, ensure_ascii=False),
+                scrubbed_snippet,
+                "+".join(rec["sources"]) or "session",
+            ),
+        )
+        rid = int(cur.lastrowid)
+        target_fts = "session_fts_private" if is_priv else "session_fts_public"
+        conn.execute(
+            f"INSERT INTO {target_fts}(rowid, session_id, title, body, tokens_meta) VALUES (?, ?, ?, ?, ?)",
+            (rid, rec["session_id"], scrubbed_title, scrubbed_body, scrubbed_meta),
+        )
+        if is_priv:
+            priv_count += 1
+        else:
+            pub_count += 1
+
+    conn.execute(
+        "INSERT OR REPLACE INTO session_index_meta(key, value) VALUES ('session_stat_sig', ?)",
+        (stat_sig,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO session_index_meta(key, value) VALUES ('fts_mode', ?)",
+        (fts_mode,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO session_index_meta(key, value) VALUES ('schema_version', ?)",
+        (SESSION_INDEX_SCHEMA_VERSION,),
+    )
+    return {
+        "indexed": pub_count + priv_count,
+        "public_sessions": pub_count,
+        "private_sessions": priv_count,
+        "total_sessions": pub_count + priv_count,
+        "mode": fts_mode,
+        "stat_sig": stat_sig,
+    }
+
+
+def _refresh_sessions_if_stale(
+    root: Path,
+    conn: sqlite3.Connection,
+    *,
+    include_private: bool = True,
+) -> bool:
+    """Refresh session finder tables inside ``conn`` only when missing or stale."""
+    try:
+        rows = conn.execute(
+            "SELECT key, value FROM session_index_meta WHERE key IN ('schema_version', 'session_stat_sig')"
+        ).fetchall()
+        meta = {str(r[0]): str(r[1]) for r in rows}
+    except sqlite3.OperationalError:
+        meta = {}
+    sig = _compute_session_stat_sig(root)
+    if meta.get("schema_version") == SESSION_INDEX_SCHEMA_VERSION and meta.get("session_stat_sig") == sig:
+        return False
+    index_sessions_for_recall(root, conn, include_private=include_private)
+    return True
+
+
+def _session_fts_match_exprs(query: str) -> tuple[str, str, list[str]]:
+    """Build safe ``(and_expr, or_expr, like_tokens)`` for natural-language session queries."""
+    raw = str(query or "").strip()
+    if not raw:
+        return "", "", []
+    all_toks: list[str] = []
+    seen_all: set[str] = set()
+    for part in re.split(r"[\s,;]+", raw):
+        cleaned = part.strip("\"'()[]{}*+^:?!")
+        if not cleaned or not re.search(r"\w", cleaned, re.UNICODE):
+            continue
+        key = cleaned.lower()
+        if key in seen_all:
+            continue
+        seen_all.add(key)
+        all_toks.append(cleaned)
+        if len(all_toks) >= MAX_QUERY_TOKENS:
+            break
+    if not all_toks:
+        return "", "", []
+    content_toks = [t for t in all_toks if t.lower() not in _SESSION_STOPWORDS]
+    toks = content_toks if content_toks else all_toks
+    quoted_prefix = ['"' + t.replace('"', '""') + '"*' for t in toks]
+    and_expr = " AND ".join(quoted_prefix)
+    or_expr = " OR ".join(quoted_prefix)
+    return and_expr, or_expr, toks
+
+
+def _format_session_match_row(
+    row: sqlite3.Row,
+    *,
+    score: float,
+    snippet: str = "",
+) -> dict[str, Any]:
+    try:
+        paths = json.loads(str(row["touched_paths_json"] or "[]"))
+        if not isinstance(paths, list):
+            paths = []
+    except ValueError:
+        paths = []
+    clean_paths = [_scrub_session_text(p) for p in paths if p]
+    raw_snip = snippet or str(row["summary_snippet"] or "")
+    return {
+        "session_id": str(row["session_id"]),
+        "title": _scrub_session_text(row["title"]),
+        "epic_id": _scrub_session_text(row["epic_id"]),
+        "workstream": _scrub_session_text(row["workstream"]),
+        "agent": _scrub_session_text(row["agent"]),
+        "tool": _scrub_session_text(row["tool"]),
+        "updated_at": str(row["updated_at"]),
+        "matched_snippet": _clip_session_snippet(raw_snip),
+        "touched_paths": clean_paths,
+        "scope_id": str(row["scope_id"]),
+        "visibility": str(row["visibility"]),
+        "source": str(row["source"]),
+        "score": round(float(score), 6),
+    }
+
+
+def _query_session_tables(
+    conn: sqlite3.Connection,
+    *,
+    query: str,
+    limit: int,
+    eff_viewer: cns_storage.ViewerContext,
+    allow_private_fts: bool,
+    fts_mode: str,
+) -> tuple[list[dict[str, Any]], int]:
+    """Execute privacy-partitioned session lookup over ``conn``; never touches ``session_fts_private`` unless authorized."""
+    if not eff_viewer.visible:
+        return [], 0
+
+    tables: list[tuple[str, bool]] = []
+    if eff_viewer.can_see(cns_storage.SCOPE_PUBLIC):
+        tables.append(("session_fts_public", False))
+    if allow_private_fts:
+        tables.append(("session_fts_private", True))
+    if not tables:
+        return [], 0
+
+    vis_scopes = sorted(eff_viewer.visible)
+    scope_ph = ",".join("?" for _ in vis_scopes)
+    priv_gate_sql = "" if allow_private_fts else " AND r.is_private = 0 AND r.scope_id = 'public'"
+
+    # Visible count only (zero private-count oracle)
+    cnt_row = conn.execute(
+        f"SELECT COUNT(*) FROM session_records r WHERE r.scope_id IN ({scope_ph}){priv_gate_sql}",
+        vis_scopes,
+    ).fetchone()
+    visible_total = int(cnt_row[0]) if cnt_row else 0
+
+    clean_query = str(query or "").strip()
+    if not clean_query:
+        rows = conn.execute(
+            f"""
+            SELECT r.*
+            FROM session_records r
+            WHERE r.scope_id IN ({scope_ph}){priv_gate_sql}
+            ORDER BY r.updated_epoch DESC, r.session_id ASC
+            LIMIT ?
+            """,
+            [*vis_scopes, limit],
+        ).fetchall()
+        matches = [
+            _format_session_match_row(r, score=1.0)
+            for r in rows
+            if eff_viewer.can_see(str(r["scope_id"])) and (allow_private_fts or (not int(r["is_private"]) and str(r["scope_id"]) == cns_storage.SCOPE_PUBLIC))
+        ]
+        return matches[:limit], visible_total
+
+    and_expr, or_expr, like_toks = _session_fts_match_exprs(clean_query)
+    if not like_toks:
+        return [], visible_total
+
+    now_ep = time.time()
+    best_by_sid: dict[str, tuple[float, sqlite3.Row, str]] = {}
+
+    def _accumulate(expr: str, *, mode_weight: float) -> None:
+        fetch_cap = max(limit * 4, 40)
+        for tbl, is_priv_tbl in tables:
+            if is_priv_tbl and not allow_private_fts:
+                continue
+            if fts_mode == "fts5":
+                sql = (
+                    f"SELECT r.*, bm25({tbl}, 0.0, 6.0, 1.5, 4.0) AS raw_bm25, "
+                    f"snippet({tbl}, 2, '[', ']', '...', 18) AS hit_snip "
+                    f"FROM {tbl} "
+                    f"JOIN session_records r ON r.rid = {tbl}.rowid "
+                    f"WHERE {tbl} MATCH ? AND r.scope_id IN ({scope_ph}){priv_gate_sql} "
+                    f"ORDER BY bm25({tbl}, 0.0, 6.0, 1.5, 4.0) ASC, r.updated_epoch DESC "
+                    f"LIMIT ?"
+                )
+                params: list[Any] = [expr, *vis_scopes, fetch_cap]
+                try:
+                    cur_rows = conn.execute(sql, params).fetchall()
+                except sqlite3.OperationalError:
+                    continue
+                for r in cur_rows:
+                    sc = str(r["scope_id"])
+                    if not eff_viewer.can_see(sc):
+                        continue
+                    if not allow_private_fts and (int(r["is_private"]) or sc != cns_storage.SCOPE_PUBLIC):
+                        continue
+                    base = max(0.01, -float(r["raw_bm25"] or 0.0)) * mode_weight
+                    age_days = max(0.0, (now_ep - float(r["updated_epoch"] or 0.0)) / 86400.0)
+                    recency = 1.0 + 0.15 / (1.0 + age_days / 30.0)
+                    score = base * recency
+                    sid = str(r["session_id"])
+                    prev = best_by_sid.get(sid)
+                    if prev is None or score > prev[0]:
+                        best_by_sid[sid] = (score, r, str(r["hit_snip"] or r["summary_snippet"] or ""))
+            else:
+                # Graceful LIKE fallback when SQLite lacks FTS5
+                tok_clauses: list[str] = []
+                tok_params: list[Any] = []
+                for tok in like_toks:
+                    pat = f"%{_like_escape(tok.lower())}%"
+                    tok_clauses.append(
+                        f"(LOWER({tbl}.title) LIKE ? ESCAPE '\\' OR LOWER({tbl}.body) LIKE ? ESCAPE '\\' OR LOWER({tbl}.tokens_meta) LIKE ? ESCAPE '\\')"
+                    )
+                    tok_params.extend([pat, pat, pat])
+                joiner = " AND " if mode_weight >= 1.0 else " OR "
+                sql = (
+                    f"SELECT r.*, {tbl}.title AS _t, {tbl}.body AS _b, {tbl}.tokens_meta AS _m "
+                    f"FROM {tbl} "
+                    f"JOIN session_records r ON r.session_id = {tbl}.session_id "
+                    f"WHERE ({joiner.join(tok_clauses)}) AND r.scope_id IN ({scope_ph}){priv_gate_sql} "
+                    f"ORDER BY r.updated_epoch DESC "
+                    f"LIMIT ?"
+                )
+                cur_rows = conn.execute(sql, [*tok_params, *vis_scopes, fetch_cap]).fetchall()
+                for r in cur_rows:
+                    sc = str(r["scope_id"])
+                    if not eff_viewer.can_see(sc):
+                        continue
+                    if not allow_private_fts and (int(r["is_private"]) or sc != cns_storage.SCOPE_PUBLIC):
+                        continue
+                    hay_title = str(r["_t"] or "").lower()
+                    hay_body = str(r["_b"] or "").lower()
+                    hay_meta = str(r["_m"] or "").lower()
+                    hits = 0.0
+                    for tok in like_toks:
+                        tl = tok.lower()
+                        if tl in hay_title:
+                            hits += 3.0
+                        if tl in hay_meta:
+                            hits += 2.0
+                        if tl in hay_body:
+                            hits += 1.0
+                    score = max(0.01, hits) * mode_weight
+                    sid = str(r["session_id"])
+                    prev = best_by_sid.get(sid)
+                    if prev is None or score > prev[0]:
+                        best_by_sid[sid] = (score, r, str(r["summary_snippet"] or ""))
+
+    _accumulate(and_expr, mode_weight=1.0)
+    if len(best_by_sid) < min(limit, 3) and len(like_toks) > 1:
+        _accumulate(or_expr, mode_weight=0.55)
+
+    ranked = sorted(
+        best_by_sid.values(),
+        key=lambda item: (-item[0], -float(item[1]["updated_epoch"] or 0.0), str(item[1]["session_id"])),
+    )
+    matches = [_format_session_match_row(r, score=score, snippet=snip) for score, r, snip in ranked[:limit]]
+    return matches, visible_total
+
+
+def find_sessions(
+    repo_root: Path | str,
+    query: str = "",
+    *,
+    limit: int = 10,
+    viewer: cns_storage.ViewerContext | None = None,
+    exclude_private: bool = False,
+    rebuild: bool = False,
+) -> dict[str, Any]:
+    """Answer 'which chat/workstream did I do X in?' via privacy-partitioned local FTS5.
+
+    Strict PRIV-06 / ViewerContext isolation: when ``exclude_private=True`` or ``viewer``
+    lacks ``local_private`` clearance, ``session_fts_private`` is NEVER queried and no
+    private or out-of-scope rows or counts are returned.
+    """
+    started = time.perf_counter()
+    root = _resolve_repo_root(repo_root)
+    eff_limit = max(1, min(int(limit), 100))
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=True if exclude_private else None,
+        default_exclude_private=False,
+    )
+    allow_private_fts = (
+        (not bool(exclude_private))
+        and (not eff_viewer.is_static_export)
+        and eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE)
+    )
+    eff_excl = not allow_private_fts
+    current_sig = _compute_session_stat_sig(root)
+
+    # Fast read-only path when index already exists and is fresh
+    if not rebuild:
+        ro_conn: sqlite3.Connection | None = None
+        try:
+            local_dir = recall_local_dir(root)
+            if local_dir.exists():
+                _ldir, db_path, sidecars = _validate_recall_db_paths(root, create_dir=False)
+                if db_path.is_file() and not os.path.islink(str(db_path)) and not db_path.is_symlink():
+                    for sc in sidecars:
+                        if os.path.islink(str(sc)) or sc.is_symlink():
+                            raise RecallSecurityError(f"Refusing symlinked recall sidecar file: {sc}")
+                    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+                    ro_conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+                    ro_conn.row_factory = sqlite3.Row
+                    if hasattr(ro_conn, "enable_load_extension"):
+                        ro_conn.enable_load_extension(False)
+                    ro_conn.execute("PRAGMA busy_timeout=5000;")
+                    ro_conn.execute("PRAGMA query_only=ON;")
+                    meta_rows = {
+                        str(r[0]): str(r[1])
+                        for r in ro_conn.execute(
+                            "SELECT key, value FROM session_index_meta WHERE key IN ('schema_version', 'session_stat_sig', 'fts_mode')"
+                        ).fetchall()
+                    }
+                    if (
+                        meta_rows.get("schema_version") == SESSION_INDEX_SCHEMA_VERSION
+                        and meta_rows.get("session_stat_sig") == current_sig
+                    ):
+                        fts_mode = meta_rows.get("fts_mode") or "fts5"
+                        matches, visible_total = _query_session_tables(
+                            ro_conn,
+                            query=query,
+                            limit=eff_limit,
+                            eff_viewer=eff_viewer,
+                            allow_private_fts=allow_private_fts,
+                            fts_mode=fts_mode,
+                        )
+                        return {
+                            "query": str(query or ""),
+                            "matches": matches,
+                            "total_matches": len(matches),
+                            "indexed_sessions": visible_total,
+                            "mode": fts_mode,
+                            "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                            "exclude_private": eff_excl,
+                        }
+        except RecallSecurityError:
+            raise
+        except (OSError, sqlite3.DatabaseError):
+            pass
+        finally:
+            if ro_conn is not None:
+                try:
+                    ro_conn.close()
+                except sqlite3.Error:
+                    pass
+
+    # Refresh path (RW on disk with 0o600 permissions, or :memory: fallback if read-only)
+    fts_mode = "fts5"
+    matches = []
+    visible_total = 0
+    try:
+        with recall_index_lock(root):
+            conn = _open_recall_db(root, create=True, init_schema=False)
+            assert conn is not None
+            try:
+                if rebuild:
+                    stats = index_sessions_for_recall(root, conn, include_private=True)
+                    fts_mode = str(stats["mode"])
+                    conn.commit()
+                else:
+                    try:
+                        meta_rows = {
+                            str(r[0]): str(r[1])
+                            for r in conn.execute(
+                                "SELECT key, value FROM session_index_meta WHERE key IN ('schema_version', 'session_stat_sig', 'fts_mode')"
+                            ).fetchall()
+                        }
+                    except sqlite3.OperationalError:
+                        meta_rows = {}
+                    if (
+                        meta_rows.get("schema_version") != SESSION_INDEX_SCHEMA_VERSION
+                        or meta_rows.get("session_stat_sig") != current_sig
+                    ):
+                        stats = index_sessions_for_recall(root, conn, include_private=True)
+                        fts_mode = str(stats["mode"])
+                        conn.commit()
+                    else:
+                        fts_mode = meta_rows.get("fts_mode") or "fts5"
+                matches, visible_total = _query_session_tables(
+                    conn,
+                    query=query,
+                    limit=eff_limit,
+                    eff_viewer=eff_viewer,
+                    allow_private_fts=allow_private_fts,
+                    fts_mode=fts_mode,
+                )
+            finally:
+                conn.close()
+                for sc in (
+                    recall_index_path(root),
+                    recall_local_dir(root) / "recall_index.sqlite-wal",
+                    recall_local_dir(root) / "recall_index.sqlite-shm",
+                    recall_local_dir(root) / "recall_index.sqlite-journal",
+                ):
+                    _chmod_0600_safe(sc)
+    except RecallSecurityError:
+        raise
+    except (PermissionError, OSError, sqlite3.OperationalError):
+        mem = sqlite3.connect(":memory:")
+        mem.row_factory = sqlite3.Row
+        try:
+            stats = index_sessions_for_recall(root, mem, include_private=allow_private_fts)
+            fts_mode = str(stats["mode"])
+            matches, visible_total = _query_session_tables(
+                mem,
+                query=query,
+                limit=eff_limit,
+                eff_viewer=eff_viewer,
+                allow_private_fts=allow_private_fts,
+                fts_mode=fts_mode,
+            )
+        finally:
+            mem.close()
+
+    return {
+        "query": str(query or ""),
+        "matches": matches,
+        "total_matches": len(matches),
+        "indexed_sessions": visible_total,
+        "mode": fts_mode,
+        "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+        "exclude_private": eff_excl,
+    }
+
+
+def format_session_finder_text(result: dict[str, Any]) -> str:
+    """Format ``find_sessions()`` results into compact, human-scannable CLI output."""
+    matches = result.get("matches") or []
+    query = str(result.get("query") or "").strip()
+    head = (
+        f"cns find-session: {len(matches)} match(es) "
+        f"of {result.get('indexed_sessions', 0)} indexed session(s) · "
+        f"{result.get('elapsed_ms', 0)} ms · mode: {result.get('mode', 'fts5')}"
+        + (f" · query: {query!r}" if query else "")
+    )
+    if not matches:
+        return head + "\n  No matching sessions or workstreams found."
+    lines = [head]
+    for m in matches:
+        meta_bits = [x for x in (m.get("epic_id"), m.get("agent"), m.get("tool"), m.get("updated_at")) if x]
+        meta = " · ".join(meta_bits)
+        lines.append(f"- [{m.get('session_id')}] {m.get('title')}" + (f" ({meta})" if meta else ""))
+        snip = str(m.get("matched_snippet") or "").strip()
+        if snip:
+            lines.append(f"    {snip}")
+        paths = m.get("touched_paths") or []
+        if paths:
+            shown = ", ".join(str(p) for p in paths[:4])
+            extra = f" (+{len(paths) - 4} more)" if len(paths) > 4 else ""
+            lines.append(f"    paths: {shown}{extra}")
+    return "\n".join(lines)
+
+
+def register_find_session_subparser(subparsers: Any) -> Any:
+    """Register the ``cns find-session`` CLI subparser for wiring in ``epic.py``."""
+    p = subparsers.add_parser(
+        "find-session",
+        help="find which chat or workstream touched a topic, decision, epic, or file path (local FTS5)",
+    )
+    p.add_argument("query", nargs="?", default="", help="search topic, path, epic ID, or decision keyword")
+    p.add_argument("--limit", type=int, default=10, help="maximum sessions to return (default: 10)")
+    p.add_argument("--exclude-private", dest="exclude_private", action="store_true", help="exclude private sessions and local_private records")
+    p.add_argument("--rebuild", action="store_true", help="force rebuild of the local session index before searching")
+    p.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    return p
+
+
+def cmd_find_session(args: Any, *, epic_mod_override: Any | None = None) -> int:
+    """Execute ``cns find-session`` CLI command."""
+    em = epic_mod_override if epic_mod_override is not None else epic_mod
+    raw_repo = getattr(args, "repo", None)
+    if raw_repo is not None:
+        repo_root = Path(raw_repo).expanduser().resolve()
+    elif em is not None and hasattr(em, "_resolve_cli_repo_root"):
+        repo_root = em._resolve_cli_repo_root(None)
+    else:
+        repo_root = Path.cwd().resolve()
+
+    res = find_sessions(
+        repo_root,
+        str(getattr(args, "query", "") or ""),
+        limit=int(getattr(args, "limit", 10) or 10),
+        exclude_private=bool(getattr(args, "exclude_private", False)),
+        rebuild=bool(getattr(args, "rebuild", False)),
+    )
+    if bool(getattr(args, "as_json", False)):
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(format_session_finder_text(res))
+    return 0
+
+
 __all__ = [
     "CARD_INDEX_SCHEMA_VERSION",
     "CARD_SEVERITY_VALUES",
@@ -18916,4 +20799,10 @@ __all__ = [
     "sync_hebbian_crdt",
     "sync_mounts_to_recall_shards",
     "sync_recall_shards_from_index",
+    "SESSION_INDEX_SCHEMA_VERSION",
+    "cmd_find_session",
+    "find_sessions",
+    "format_session_finder_text",
+    "index_sessions_for_recall",
+    "register_find_session_subparser",
 ]
