@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 2ffad0ee770da87d4564ca4ee3c5d437c80db0cd5d8bc02673569f36fa158f6f -->
+<!-- cns-i18n-source-sha256: b7167938e3b30f1dee61641cfef4194590a0c2dc109abebde518f79690a1fb38 -->
 
 # Início rápido do SwarmCNS™ (2 minutos — `v2.19.1`)
 
@@ -8,22 +8,22 @@
 >
 > *Estas 8 páginas são a porta de entrada multilíngue para começar rapidamente — a própria **UI interativa do Painel do SwarmCNS** oferece suporte a **14 idiomas** (incluindo RTL para árabe e hebraico) em **Configurações (Settings) → Idioma**.*
 
-> **O SwarmCNS é o sistema nervoso agêntico.**
-> **Uma camada inovadora de coordenação multiplataforma para agentes de IA e enxames.**
+> **O SwarmCNS (CNS) é o sistema nervoso central para enxames de agentes de IA — como um CMS, para agentes.**
+> **Diga *"card this in your CNS"* ou execute `cns ui` em qualquer IDE ou chat.**
 
-**Potencialize em menos de dois minutos os agentes de programação com IA pelos quais você já paga — com zero servidor na nuvem, zero banco de dados e zero chaves de API obrigatórias.** Seus modelos de código e IDEs são os **cérebros**; o **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) os conecta em arquivos Git simples dentro do seu repositório, oferecendo a agentes isolados entre chats, IDEs, sandboxes na nuvem e máquinas memória compartilhada, reflexos locais de `$0`, coordenação à prova de colisões e homeostase de segurança — escalando progressivamente de `1` a `10,000+` agentes sem limites artificiais. **Thin-Repo por padrão (`<80` linhas, zero Python embutido) — comece com `cns init` (ou passe `--vendor` para repositórios isolados), entre de um segundo laptop via `cns join` zero-diff com consentimento, e adicione Verificação Cruzada entre Modelos (`Writer != Auditor`), escalonamento Tier 1/2 (`cns scale` / `federated_refs`), personas, equipes, fluxos de trabalho componíveis, painéis, portões e roteamento de modelos somente quando optar por ativar.** Este guia atende tanto avaliadores de primeira viagem experimentando a vitrine incluída quanto engenheiros configurando qualquer um dos fluxos de trabalho do SwarmCNS (veja [CHANGELOG.md](../../CHANGELOG.md#2191--2026-12-31) para as notas de `v2.19.1`, o [Manual de Orquestração Adaptativa](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md), o [Manual de Lentes de Missão e Plugins de Visualização](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md), o [Manual de Revisão Cega e Política de Ações](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md), o [Manual de A2A e Interoperabilidade Universal de Agentes](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md), e o [Manual de Enxames em Hiperescala](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)).
+**Captura de contexto sem cerimônia, `/recap` instantâneo e coordenação multiagente à prova de colisões em menos de dois minutos — com zero servidor na nuvem, zero banco de dados e zero chaves de API obrigatórias.** Seus modelos de código e IDEs são os **cérebros**; o **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) armazena decisões, riscos abertos e trabalho ativo em arquivos Git simples dentro do seu repositório para que você recupere o contexto em `<15s` com `/recap` (`cns recap`), revise decisões de alto impacto com segurança (`cns attention`) e encontre qualquer chat anterior em `<50ms` (`cns find-session`). **Thin-Repo por padrão (`<80` linhas, zero Python embutido):** comece com `pip install swarmcns`, `cns init --repo .` e `cns ui` — depois adicione `cns join` em um segundo laptop, Verificação Cruzada entre Modelos (`Writer != Auditor`), níveis de escalonamento, personas, fluxos de trabalho ou adaptadores Kubernetes / `DeployTarget` personalizados apenas quando optar por ativar. Explore o mapa completo de recursos em **[docs/CAPABILITIES.md](../../docs/CAPABILITIES.md)**, notas de versão em [CHANGELOG.md](../../CHANGELOG.md#2191--2026-12-31) e todos os [62 Manuais Operacionais](../../docs/handbooks/README.md).
 
 > [!NOTE]
 > A versão em [inglês (`QUICKSTART.md`)](../../QUICKSTART.md) é a fonte canônica de referência; contribuições via PR de falantes nativos são bem-vindas.
 
-> **Pré-requisito:** Seu projeto precisa ser um **repositório Git** (`git init`) executando **Python 3.10+** com `PyYAML` no macOS ou Linux.
+> **Pré-requisito:** Um **repositório Git** (`git init`) com **Python 3.10+** e `PyYAML` (nativo no macOS e Linux; CLI e Agendador de Tarefas compatíveis no Windows).
 >
 > **Fique atualizado (opcional, zero telemetria):** [Registre sua instalação e entre na lista de e-mails](https://updates.swarmcns.ai) (ou assine o [feed Atom de anúncios](https://updates.swarmcns.ai/feed.atom)). Você também pode se registrar a qualquer momento em **Configurações → Geral** no Painel.
 
 ## Índice
 
 1. [Opção A: Configuração automatizada com seu agente de programação (Recomendado)](#1-opção-a-configuração-automatizada-com-seu-agente-de-programação-recomendado)
-2. [Opção B: Configuração manual e opções de instalação](#2-opção-b-configuração-manual-e-opções-de-instalação)
+2. [Opção B: Configuração manual (Thin-Repo padrão) e instalação isolada](#2-opção-b-configuração-manual-thin-repo-padrão-e-instalação-isolada)
 3. [Fluxo de trabalho essencial do Dia 1](#3-fluxo-de-trabalho-essencial-do-dia-1)
 4. [Testar a vitrine incluída e atualizações seguras](#4-testar-a-vitrine-incluída-e-atualizações-seguras)
 5. [Guias de início rápido (todos os 8 principais fluxos de trabalho)](#5-guias-de-início-rápido-todos-os-8-principais-fluxos-de-trabalho)
@@ -74,44 +74,51 @@ Set up this repo to use SwarmCNS by reading and following https://raw.githubuser
 
 ---
 
-## 2. Opção B: Configuração manual e opções de instalação
+## 2. Opção B: Configuração manual (Thin-Repo padrão) e instalação isolada
 
-Toda instalação copia o **runtime completo do SwarmCNS** (`cns/`), regras de agentes (`CNS_AGENT_RULES.md`, `EPIC_DEVELOPMENT_DISCIPLINE.md`), modelos, blueprints e ativos do Painel sem nunca sobrescrever seu `AGENTS.md` existente nem copiar os próprios `specs/` ou `examples/` do SwarmCNS:
-
-| Comando de instalação | O que instala | Ideal para |
-| :--- | :--- | :--- |
-| Thin-Repo `cns init` (padrão, `<80` linhas) | 4 arquivos declarativos Apache-2.0 / do usuário (`cns/cns_repo_config.yaml`, bloco marcador `AGENTS.md` com consentimento explícito, `.gitignore` mínimo, `specs/CNS_HOME.md`), zero arquivos `.py`, sync automático `refs/cns/*` + fallback somente leitura em forks (`--no-auto-sync` para desativar, `--with-starter` para épico de exemplo) | Padrão recomendado para qualquer repositório Git; todos os recursos rodam pela sua CLI `swarmcns` |
-| Instalação embutida / isolada (`--vendor` ou `scripts/install.py`) | Runtime completo do SwarmCNS (`cns/*.py`), regras, modelos, blueprints e Painel dentro do repo (sem CLI externa) | Ambientes isolados ou repos fixados em um snapshot Python interno |
-| `cns init` em 10 segundos (`uvx swarmcns init [--profile light\|full]`) | X-Ray seguro somente leitura do repo (`--scan-todos` opcional, dicas de perfilador multilíngue), `--profile light` (núcleo mínimo; `cns upgrade-profile` reversível) ou `--profile full`, marcadores reversíveis `<!-- cns:start -->` apenas em clientes já presentes (`--all-clients` para todos os 13), consentimento estrito `[y/N]` opt-in para serviços em segundo plano, `--trial`, `--uninstall` | Integração mais rápida sem configuração via PyPI / `uvx` |
-| Instalação inicial (`--with-starter`) | Runtime completo do SwarmCNS + um épico de integração de exemplo com 4 cartões (`specs/EPIC_000_CNS`) e `specs/CNS_HOME.md` inicial | Exploração pela primeira vez ou repositórios sandbox recém-criados |
-| Módulos de domínio (`--with-module <name>`) | Módulos opt-in repetíveis: `autopilot`, `experiments`, `github_bridge`, `lean`, `ops`, `releases`, `theory`, `trackers` | Fluxos especializados de pesquisa, sincronização de GitHub Issues/PRs, conjuntos de trabalho do Jira/Linear/Trello/Notion/CRM/Sentry/CI, provas, releases ou operações |
-| CLI Global Confiável (`scripts/install_global.py`) | `~/.cns/trusted/` somente leitura + lançador `~/.cns/bin/cns` | Modo Portfólio Multi-Repositório e verificação zero-trust de repositórios externos |
-| Pacote CLI no PyPI (`pip install swarmcns`) | Comandos independentes `cns` e `cns-mcp` (adotando o perfil compacto `core` de 20 ferramentas por padrão; passe `--profile cos` ou `full`) no `PATH` com isolamento de importação zero-trust | CLI instantânea, servidor MCP (`uvx` / `cns-mcp`), `$0` `cns sim-lab` e clientes Hermes / Registro MCP |
-| Pacote de Plugin de IDE (`scripts/install_plugin.py`) | Plugin do Antigravity (`~/.gemini/config/plugins/cns/`), hooks nativos TS do OpenCode sem dependências (`plugins/cns.ts`), ou snippets do Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp (`--target all --upgrade` atualiza IDEs instaladas) | MCP em 1 comando (`cos` `94` ferramentas / `core` `20` ferramentas / `full` `97` ferramentas), hooks de guarda de cartões e quadro ao vivo (Antigravity, Claude Code, OpenCode), `17` comandos slash nativos `/cns*` + `19` skills (incl. `/recap`) e regra-ponteiro enxuta |
+Comece no **modo Thin-Repo** (padrão): `cns init --repo .` grava **apenas 4 pequenos arquivos declarativos (`<80` linhas no total, Apache-2.0 / do usuário, zero Python embutido)** enquanto mantém 100% dos recursos do SwarmCNS em todos os 8 módulos integrados por meio da CLI `swarmcns` instalada.
 
 ```sh
-# 1. Init Thin-Repo padrão (<80 linhas, zero Python embutido; adicione --purpose ou --wizard para ajustar módulos e lentes)
+# 1. Instale a CLI independente e o servidor MCP pelo PyPI
 pip install swarmcns
+
+# 2. Inicialize um Thin Repo (<80 linhas, zero Python embutido; adicione --purpose ou --wizard para ajustar módulos e lentes)
 cns init --dry-run
 cns init --repo .
 cns init --purpose coding,lean --dry-run
 
-# 2. Crie seu primeiro épico e cartão (épico inicial é opcional via --with-starter)
+# 3. Inicie o Painel interativo ao vivo em localhost (127.0.0.1)
+cns ui
+
+# 4. Crie seu primeiro épico e cartão (épico inicial é opcional via --with-starter)
 cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "Core App"
 cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Implement auth"
 
-# 3. No segundo laptop: clone e entre sem diff em arquivos rastreados (com consentimento)
+# 5. No segundo laptop: clone e entre sem diff em arquivos rastreados (com consentimento)
 cns join
 cns board tail
 
 # Atualize um perfil light para full mais tarde (dry-run por padrão; --apply salva um backup 0o600)
 cns upgrade-profile full --apply
+```
 
+| Opção de instalação | O que instala | Ideal para |
+| :--- | :--- | :--- |
+| **Thin-Repo `cns init` (padrão, `<80` linhas)** | 4 arquivos declarativos (`cns/cns_repo_config.yaml`, bloco marcador `AGENTS.md` com consentimento explícito, `.gitignore` mínimo, `specs/CNS_HOME.md`), zero arquivos `.py`, sync automático `refs/cns/*` + fallback somente leitura em forks (`--no-auto-sync` para desativar, `--with-starter` para épico de exemplo) | Padrão recomendado para qualquer repositório Git |
+| **Pacote CLI no PyPI (`pip install swarmcns`)** | Comandos independentes `cns` e `cns-mcp` (adotando o perfil compacto `core` de 20 ferramentas por padrão; passe `--profile cos` ou `full`) no `PATH` | CLI instantânea, servidor MCP (`uvx` / `cns-mcp`) e `$0` `cns sim-lab` |
+| **Onboarding sem configuração com `uvx`** | X-Ray somente leitura do repo (`--scan-todos` opcional), `--profile light\|full`, marcadores reversíveis `<!-- cns:start -->` para clientes (`--all-clients` para todos os 13), consentimento estrito `[y/N]` para serviços, `--trial`, `--uninstall` | Prévia mais rápida pelo PyPI sem editar arquivos do repositório antes |
+| **CLI Global Confiável (`scripts/install_global.py`)** | `~/.cns/trusted/` somente leitura + lançador `~/.cns/bin/cns` | Modo Portfólio Multi-Repositório e verificação zero-trust de repositórios externos |
+| **Pacote de Plugin de IDE (`scripts/install_plugin.py`)** | Plugin do Antigravity, hooks nativos TS do OpenCode sem dependências, ou snippets do Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp (`--target all --upgrade` atualiza IDEs instaladas) | MCP em 1 comando (`cos` `94` ferramentas / `core` `20` ferramentas / `full` `97` ferramentas), hooks de ciclo de vida, `17` comandos slash `/cns*` + `19` skills (incl. `/recap`) |
+| **Módulos de domínio (`--with-module <name>`)** | Módulos opt-in repetíveis: `autopilot`, `experiments`, `github_bridge`, `lean`, `ops`, `releases`, `theory`, `trackers` | Fluxos especializados de Autopilot, pesquisa, provas, GitHub/trackers, releases ou operações |
+
+### Repositórios isolados e embutidos *(Opcional)*
+
+Use o modo embutido apenas para ambientes isolados (air-gapped) ou repositórios que precisem fixar um snapshot Python de `cns/` dentro do próprio repositório. Repositórios embutidos executam via `python3 cns/epic.py` (sem exigir `pip install swarmcns` global):
+
+```sh
 # Instalação isolada / embutida — runtime Python no repositório (passe --with-starter para exemplo)
 cns init --vendor --repo .
 python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo
-
-# Instalação inicial — runtime completo do SwarmCNS + épico de exemplo de integração com 4 cartões (specs/EPIC_000_CNS)
 python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --with-starter
 
 # Módulos opcionais de domínio (repetível)
@@ -121,7 +128,7 @@ python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --
 python3 /path/to/swarmcns/scripts/install_global.py
 ```
 
-Adicione os diretórios locais gerados e arquivos de trava do SwarmCNS ao `.gitignore` do seu repositório (ou execute `python3 cns/epic.py doctor --fix-gitignore`) para que o estado efêmero do quadro nunca polua os commits:
+Adicione os diretórios locais gerados e arquivos de trava do SwarmCNS ao `.gitignore` do seu repositório (ou execute `cns doctor --fix-gitignore`) para que o estado efêmero do quadro nunca polua os commits:
 
 ```gitignore
 .cns-site/
@@ -132,7 +139,7 @@ Adicione os diretórios locais gerados e arquivos de trava do SwarmCNS ao `.giti
 cns/cns_local_streams.yaml
 ```
 
-Em seguida, siga a **Seção 1 (Checklist de Localização)** dentro de `cns/CNS_AGENT_RULES.md` e mescle `AGENTS.cns.example.md` no arquivo de instruções da sua ferramenta (`AGENTS.md`, `CLAUDE.md` ou `.cursor/rules/cns.mdc`), depois execute `python3 cns/epic.py check-rules --strict` para verificar zero conflitos de regras. Configure predefinições fluidas de Permitir/Negar terminal (e acesso local opcional do Grok Bot) em [Permissões de Agentes](../../docs/AGENT_PERMISSIONS.md), e consulte o [Guia de Instalação](../../docs/INSTALLATION.md) para detalhes completos de configuração.
+Em seguida, siga a **Seção 1 (Checklist de Localização)** dentro de `cns/CNS_AGENT_RULES.md` (ou seu bloco marcador `AGENTS.md` de Thin-Repo), depois execute `cns check-rules --strict` para verificar zero conflitos de regras. Configure predefinições fluidas de Permitir/Negar terminal em [Permissões de Agentes](../../docs/AGENT_PERMISSIONS.md), e consulte o [Guia de Instalação](../../docs/INSTALLATION.md) para detalhes completos de configuração.
 
 [↑ Voltar ao topo](#índice)
 
@@ -149,8 +156,8 @@ Você não precisa digitar comandos de baixo nível como `claim`, `comment` ou `
 3. **Abra o Painel ao vivo:** Inicie o Painel local gravável (ou o modo Portfólio Multi-Repositório via `~/.cns/bin/cns` após executar `scripts/install_global.py`) para revisar seu plano, priorizar a fila Kanban por arrastar e soltar, alternar entre **14 idiomas (incluindo RTL completo para árabe e hebraico)** em **Configurações (Settings)**, destacar qualquer aba para uma janela em múltiplos monitores com **`↗ Pop Out`** e aprovar decisões abertas:
 
 ```sh
-# Painel de repositório único (apenas loopback 127.0.0.1)
-python3 cns/epic.py site serve --writable --port 8765
+# Painel de repositório único (apenas loopback 127.0.0.1, atalho gravável)
+cns ui --port 8765
 
 # Painel de Portfólio Multi-Repositório (requer scripts/install_global.py)
 ~/.cns/bin/cns site serve --repos /path/to/repo-a /path/to/repo-b --writable-repos repo-a repo-b --port 8765
@@ -185,20 +192,25 @@ python3 framework/epic.py site serve --writable --repo examples/showcase-demo --
 
 Adicionar `--writable` desbloqueia ordenação Kanban por arrastar e soltar, ações universais de cartão e travas de imutabilidade de cartões reivindicados (`HTTP 409`). Para um tour clique a clique além do Collision Lab multi-IDE de 30 segundos, consulte o [Manual do Demo Project e Collision Lab](../../docs/handbooks/DEMO_AND_COLLISION_LAB_HANDBOOK.md).
 
-Para atualizar uma instalação existente durante uma janela tranquila (quando nenhum agente estiver alterando `_cns/` ativamente), baixe o SwarmCNS mais recente e execute o atualizador rápido de comando único:
+Para atualizar uma instalação existente durante uma janela tranquila (quando nenhum agente estiver alterando `_cns/` ativamente):
 
 ```sh
-# 1. Baixe a versão mais recente do SwarmCNS (ou `pip install -U swarmcns` se instalado via PyPI)
-git -C /path/to/swarmcns pull
+# 1. Atualização Thin-Repo (padrão): atualiza a CLI instalada e os plugins de IDE
+pip install -U swarmcns
+cns doctor
 
-# 2. Atualize código do framework, ativos, regras, doctor rápido e telemetria de FinOps de 7 dias restrita ao repositório
-python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --upgrade
-
-# 3. Atualize a CLI Global Confiável e os plugins de IDE instalados
+# 2. Atualize a CLI Global Confiável e os plugins de IDE instalados (opcional)
 python3 /path/to/swarmcns/scripts/install_global.py --upgrade --upgrade-plugins
 
-# 4. Reinicie seu Painel local para carregar a UI atualizada e o botão "Importar Custos de IDE" em 1 clique
-cd /path/to/your-repo && python3 cns/epic.py site serve --writable
+# 3. Reinicie seu Painel local para carregar a interface atualizada
+cd /path/to/your-repo && cns ui
+```
+
+Para checkouts **isolados e embutidos** executando uma cópia local de `cns/`, baixe o SwarmCNS mais recente e execute o atualizador de comando único:
+
+```sh
+git -C /path/to/swarmcns pull
+python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --upgrade
 ```
 
 O atualizador verifica `cns/CNS_MANIFEST.json` em relação a modificações locais e reivindicações `in_progress` ativas (bloqueando sobrescritas inseguras a menos que `--force` seja passado), executa o **Post-Upgrade Doctor** rápido com `--no-epics` e atualiza automaticamente a telemetria de uso de FinOps restrita ao repositório (`--no-ingest` para pular; execute `python3 cns/epic.py doctor` a qualquer momento para a validação completa epic por epic).
@@ -347,12 +359,12 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 | :--- | :--- | :--- |
 | **`core`** *(padrão do cns-mcp)* | `20` ferramentas | Perfil compacto padrão do `cns-mcp` (`8` leitura + `2` entrada [`cns_intake_add`, `cns_intake_resolve`] + `8` escrita CoS [`cns_card_status`, `cns_card_archive`] + `2` claim/release); passe `--profile cos` ou `--profile full` para o conjunto completo de ferramentas. |
 | **`cloud_worker`** | `14` ferramentas | Perfil HTTP MCP de menor privilégio para agentes em nuvem/remotos (`10` leituras filtradas por escopo + `4` escritas gitignoradas de coordenação/telemetria: `cns_board_post`, `cns_followon_add`, `cns_usage_record`, `cns_request_human_permission`) com TTL obrigatório (`60s`–`24h`, padrão `4h`), vínculo de repo/épico/cartão, bloqueio incondicional de `local_private`, autorrevogação em 2 camadas e isolamento `<untrusted_cloud_worker>`; nega `resources/*`, `prompts/*`, `cns_extensions` e mutações no worktree local. |
-| **`readonly`** | `51` ferramentas | Status, briefs em nuvem seguros `PRIV-06` (`cns_cloud_brief`), resolução de atualidade de `source_id` exportados (`cns_resolve_source_id`), coerência preflight entre épicos (`cns_preflight_check`), triagem do próximo lote (`cns_next_batch`), status de cadeias em segundo plano (`cns_chain_status`), registro de follow-ons (`cns_followon_list`), resumo estratégico local (`cns_strategy_digest`), status ambiental entre chats (`cns_ambient_status`), lista de specs OpenAPI (`cns_openapi_list`), radar de deriva upstream (`cns_upstream_status`), resumos do Autopilot em uma chamada (`cns_autopilot_report`), fila pronta, leitura de cartões, memória GraphRAG `O(N)` (`cns_recall_related`), higiene de backlog, pré-visualizações em lote e plano de auto-manutenção em dry-run (`cns_backlog_hygiene`, `cns_bulk_preview`, `cns_housekeep_plan`), status de corridas de worktree e auditoria de merge (`cns_worktree_race_status`, `cns_merge_audit`), inspeção de personas/equipes/fluxos de trabalho (`cns_personas_catalog`, `cns_teams_list`, `cns_workflows_list`, `cns_workflow_plan`), status do roteador de modelos e catálogo de skills (`cns_models_status`, `cns_skills_catalog_search`), status entre repositórios (`cns_cross_repo_status`), verificação `L0..L4` (`cns_mandate_check_change`), status de Autopilot/Reflex/Skills, Portão de Prova de PR (`cns_check_pr_proof`), inspeção de worktrees vinculadas, ranking FinOps, diffs de worktrees sujas, busca, snapshot do quadro, checagens de confiança/uso, ticks de regras/sentinelas/orquestrador, status de webhook, `cns_ops_due` com PII ocultada e `8` recursos `cns://` filtrados por privacidade. |
-| **`owner_readonly`** | `51` ferramentas | As mesmas `51` ferramentas somente leitura mais leitura de fluxos privados autorizada pelo proprietário para assistentes pessoais remotos via HTTP MCP em loopback (`cns mcp serve --transport http` com interseção `allowed_scopes` por token; padrão `["public"]`). |
+| **`readonly`** | `52` ferramentas | Status, resumo instantâneo (`cns_recap`), atenção unificada do proprietário (`cns_attention_summary`), fronteira de soluções de lentes de missão (`cns_frontier_status`), topologia declarativa e auditoria de negações (`cns_topology_status`), rajadas recentes saneadas de micro-enxames (`cns_micro_swarm_status`), briefs em nuvem seguros `PRIV-06` (`cns_cloud_brief`), resolução de atualidade de `source_id` exportados (`cns_resolve_source_id`), coerência preflight entre épicos (`cns_preflight_check`), triagem do próximo lote (`cns_next_batch`), status de cadeias em segundo plano (`cns_chain_status`), registro de follow-ons (`cns_followon_list`), resumo estratégico local (`cns_strategy_digest`), status ambiental entre chats (`cns_ambient_status`), lista de specs OpenAPI (`cns_openapi_list`), radar de deriva upstream (`cns_upstream_status`), resumos do Autopilot em uma chamada (`cns_autopilot_report`), fila pronta, leitura de cartões, memória GraphRAG `O(N)` (`cns_recall_related`), higiene de backlog, pré-visualizações em lote e plano de auto-manutenção em dry-run (`cns_backlog_hygiene`, `cns_bulk_preview`, `cns_housekeep_plan`), status de corridas de worktree e auditoria de merge (`cns_worktree_race_status`, `cns_merge_audit`), inspeção de personas/equipes/fluxos de trabalho (`cns_personas_catalog`, `cns_teams_list`, `cns_workflows_list`, `cns_workflow_plan`), status do roteador de modelos e catálogo de skills (`cns_models_status`, `cns_skills_catalog_search`), status entre repositórios (`cns_cross_repo_status`), verificação `L0..L4` (`cns_mandate_check_change`), status de Autopilot/Reflex/Skills, Portão de Prova de PR (`cns_check_pr_proof`), inspeção de worktrees vinculadas, ranking FinOps, diffs de worktrees sujas, busca, snapshot do quadro, checagens de confiança/uso, ticks de regras/sentinelas/orquestrador, status de webhook, `cns_ops_due` com PII ocultada e `8` recursos `cns://` filtrados por privacidade. |
+| **`owner_readonly`** | `52` ferramentas | As mesmas `52` ferramentas somente leitura mais leitura de fluxos privados autorizada pelo proprietário para assistentes pessoais remotos via HTTP MCP em loopback (`cns mcp serve --transport http` com interseção `allowed_scopes` por token; padrão `["public"]`). |
 | **`inbox_only`** | `2` ferramentas | Entrada cega (`cns_intake_add`) e encerramento restrito ao criador (`cns_intake_resolve`) para pontes de e-mail externas, escritório privado `support@swarmcns.ai`, fluxos Workspace Gemini e bots sociais/Slack/Discord; nega todo `read`, `cos_write`, `execution_claim` e `resources/list`. |
 | **`cos`** *(predefinição do plugin)* | `94` ferramentas | Adiciona entrada e encerramento em quarentena (`cns_intake_add`, `cns_intake_resolve`), criação e triagem de follow-ons (`cns_followon_add`, `cns_followon_resolve`), mudança de status de cartões (`cns_card_status`), resolução de conflitos ambientais em qualquer lugar (`cns_ambient_conflict_resolve`), chamadas OpenAPI governadas (`cns_openapi_call`), propostas externas em quarentena (`cns_skills_propose_external`), cartões/bugs/comentários, promoção atômica (`cns_promote_card`), auto-manutenção opt-in de `$0` (`cns_housekeep_run`), GC de worktrees (`cns_worktree_gc`), rewind com arquivamento prévio (`cns_rewind_card`), kill-switch global `<= 5s` (`cns_kill_switch_trigger`), propostas de política, resolução `DEC-*`, `wait-human`, arquivo/lixeira reversíveis, rascunhos de resposta `$0`, Owner Email-to-CoS, diretivas da Caixa do Proprietário, publicações no Quadro, Pausa/Retomada, sentinelas, adjudicação de conflitos, QA Skeptic e checkpoints. |
 | **`primitives`** | `7` ferramentas | Perfil enxuto para líderes autônomos com as 7 ferramentas centrais (`cns_claim`, `cns_release`, `cns_frontier_status`, `cns_recall_related`, `cns_check_pr_proof`, `cns_request_human_permission`, `cns_usage_record`). |
-| **`full`** | `97` ferramentas | Adiciona `cns_claim` e `cns_release`; metadados tipados `effect_class` e `outcome_state` com todos os portões de segurança, constitucionais e de cota aplicados e `HUMAN_ONLY_ESCAPE_TOOLS` negadas em todos os `8` perfis. |
+| **`full`** | `97` ferramentas | Adiciona `cns_claim`, `cns_release` e `cns_micro_swarm_run` controlado por `ActionPolicy` (dry-run por padrão salvo `opt_in=true`); metadados tipados `effect_class` e `outcome_state` com todos os portões de segurança, constitucionais e de cota aplicados, orientação `allowed_profiles` ao negar ferramentas conhecidas e `HUMAN_ONLY_ESCAPE_TOOLS` negadas em todos os `8` perfis. |
 
 - **Padrão Zero-Tax sem Autopilot + Governança opcional:** O SwarmCNS não adiciona sobrecarga de governança nem alertas `DOC-19` até você optar por ativar via `/cns-govern` ou `cns/mandates.yaml` (amparado pela Constituição de IA padrão da `Layer 0.5` imutável a agentes, 9 modelos de mandato, 8 mostradores monotônicos e Causal Decision Rollback). Veja o [Manual do Ciclo de Vida Autônomo do Projeto](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md).
 
@@ -689,7 +701,7 @@ python3 cns/epic.py upstream init --dry-run
 python3 cns/epic.py upstream status --json
 python3 cns/epic.py upstream check --dry-run --json
 
-# Inteligência adaptativa, configuração MCP em 1 comando, divisão de épicos, recuperação de Pods, réplicas cifradas e ship-check (v2.14.0)
+# Inteligência adaptativa, configuração MCP em 1 comando, divisão de épicos, recuperação de Pods, réplicas cifradas e ship-check
 cns mcp setup --dry-run
 cns ship-check --audit-bloat
 cns epic split specs/EPIC_001_APP --into 2 --dry-run
@@ -699,13 +711,19 @@ cns replica status
 cns sim-lab --suite adaptive --json
 cns sim-scale --tier c --adaptive --chaos
 
-# Lentes de missão, revisão cega, política de ações, ponte A2A, composição multilaboratório, realocação e Pods (v2.13.0)
+# Lentes de missão, revisão cega, política de ações, ponte A2A, composição multilaboratório, realocação e Pods
 cns frontier status --gaps
 cns approve-action --list
 cns lane-check --json
 cns models --compose --json
 cns storage relocate EPIC_001_APP --to-mount pod-1 --dry-run
 cns pod plan --agents 1500
+
+# Kubernetes portátil e DeployTarget SPI plugável
+cns deploy targets
+cns deploy run --target k8s --op validate --namespace swarmcns
 ```
+
+Consulte o **[Diretório de capacidades](../../docs/CAPABILITIES.md)** para todos os 9 domínios de recursos e **[DeployTarget SPI](../../docs/DEPLOY_TARGET_SPI.md)** para adaptadores de implantação personalizados.
 
 [↑ Voltar ao topo](#índice)

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 2ffad0ee770da87d4564ca4ee3c5d437c80db0cd5d8bc02673569f36fa158f6f -->
+<!-- cns-i18n-source-sha256: b7167938e3b30f1dee61641cfef4194590a0c2dc109abebde518f79690a1fb38 -->
 # SwarmCNS™ 快速开始（2 分钟上手 — `v2.19.1`）
 
 > [!TIP]
@@ -8,18 +8,18 @@
 > *这 8 个页面是用于快速上手的多语言入口——交互式 **SwarmCNS 仪表盘界面**本身通过**设置 → 语言（Settings → Language）**支持 **14 种语言**（含阿拉伯语与希伯来语 RTL）。*
 
 > **SwarmCNS（CNS）是 AI 智能体集群的中枢神经系统 —— 就像面向智能体的 CMS。**
-> **在任意 IDE 或对话中说一句 *“card this in your CNS”*，或运行 `cns` / `scns` / `swarmcns`（`cns ui` 启动实时仪表盘）。**
+> **在任意 IDE 或对话中说一句 *“card this in your CNS”*，或运行 `cns ui`。**
 
-**在两分钟内为你在用的 AI 编程智能体全面赋能——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）则在你的仓库内部通过纯 Git 文件将它们连接起来，为跨对话、跨 IDE、跨云沙盒、跨机器的孤立智能体赋予共享记忆、`$0` 本地反射机制、防碰撞协同以及安全稳态——无人工上限地从 `1` 渐进扩展至 `10,000+` 个智能体。**默认采用 Thin Repo（`<80` 行、零内置 Python）——从 `cns init` 起步（离线仓库可加 `--vendor`），在第二台笔记本上通过同意优先的零改动 `cns join` 加入，仅在需要时按需开启跨模型验证（`Writer != Auditor`）、Tier 1/2 扩展（`cns scale` / `federated_refs`）、专家人格（Personas）、团队、可组合工作流、辩证小组（Panels）、门控与模型路由。** 本指南同时适用于先体验内置演示项目的首次评估者，以及准备配置 SwarmCNS 任意工作流的工程师（`v2.19.1` 发布说明见 [CHANGELOG.md](../../CHANGELOG.md#2191--2026-12-31)、[自适应编排与元认知手册](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md)、[任务透镜与视图插件手册](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md)、[盲审与操作策略手册](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md)、[A2A 与通用智能体互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md)，以及[超大规模蜂群手册](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)）。
+**两分钟内实现零仪式感的上下文捕获、即时 `/recap` 以及防碰撞的多智能体协作——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）将决策、未决风险与活跃工作存储在仓库内的纯 Git 文件中，让你可以通过 `/recap`（`cns recap`）在 `<15s` 内重载上下文，安全审阅高风险决策（`cns attention`），并在 `<50ms` 内找回任意历史对话（`cns find-session`）。**默认采用 Thin-Repo 模式（`<80` 行、零内置 Python）：** 先运行 `pip install swarmcns`、`cns init --repo .` 与 `cns ui`——仅在需要时再按需开启第二台笔记本的 `cns join`、跨模型验证（`Writer != Auditor`）、扩展层级、专家人格（Personas）、工作流或 Kubernetes / 自定义 `DeployTarget` 适配器。在 **[docs/CAPABILITIES.md](../../docs/CAPABILITIES.md)** 浏览完整功能地图，在 [CHANGELOG.md](../../CHANGELOG.md#2191--2026-12-31) 查看发布说明，以及全部 [62 份操作手册](../../docs/handbooks/README.md)。
 
-> **前置条件：** 你的项目必须是一个运行在 macOS 或 Linux 上、配备 **Python 3.10+** 与 `PyYAML` 的 **Git 仓库**（`git init`）。
+> **前置条件：** 配备 **Python 3.10+** 与 `PyYAML` 的 **Git 仓库**（`git init`）（原生支持 macOS 与 Linux；Windows 支持 CLI / 任务计划程序）。
 >
 > **获取更新（自愿、零遥测）：** [登记您的安装并加入邮件列表](https://updates.swarmcns.ai)（或订阅[公告 Atom 订阅源](https://updates.swarmcns.ai/feed.atom)）。您也可以随时在控制台的 **设置 → 常规** 中登记。
 
 ## 目录
 
 1. [方案 A：使用你的编程智能体自动配置（推荐）](#1-方案-a使用你的编程智能体自动配置推荐)
-2. [方案 B：手动安装与配置选项](#2-方案-b手动安装与配置选项)
+2. [方案 B：手动安装（默认 Thin-Repo）与离线安装](#2-方案-b手动安装默认-thin-repo与离线安装)
 3. [第 1 天核心工作流](#3-第-1-天核心工作流)
 4. [试用内置演示项目与安全升级](#4-试用内置演示项目与安全升级)
 5. [快速上手指南（全部 8 大核心工作流）](#5-快速上手指南全部-8-大核心工作流)
@@ -70,44 +70,51 @@ Set up this repo to use SwarmCNS by reading and following https://raw.githubuser
 
 ---
 
-## 2. 方案 B：手动安装与配置选项
+## 2. 方案 B：手动安装（默认 Thin-Repo）与离线安装
 
-每次安装都会复制**完整的 SwarmCNS 运行时**（`cns/`）、智能体规则（`CNS_AGENT_RULES.md`、`EPIC_DEVELOPMENT_DISCIPLINE.md`）、模板、蓝图以及仪表盘静态资源，绝不会覆盖你现有的 `AGENTS.md`，也不会复制 SwarmCNS 自身的 `specs/` 或 `examples/`：
-
-| 安装命令 | 安装内容 | 适用场景 |
-| :--- | :--- | :--- |
-| Thin-Repo `cns init`（默认，`<80` 行） | 4 个 Apache-2.0 / 用户自有的声明式文件（`cns/cns_repo_config.yaml`、同意优先的 `AGENTS.md` 标记块、精简 `.gitignore`、`specs/CNS_HOME.md`），零 `.py` 文件，默认启用自动 `refs/cns/*` 同步 + Fork 只读降级（`--no-auto-sync` 可关闭，`--with-starter` 可附带示例史诗） | 所有 Git 仓库的推荐默认方式；全部 SwarmCNS 功能由已安装的 `swarmcns` CLI 提供 |
-| 内置 / 离线安装（`--vendor` 或 `scripts/install.py`） | 完整的内置 SwarmCNS 运行时（`cns/*.py`）、规则、模板、蓝图与仪表盘（无需外部 CLI） | 离线环境或需将 Python 快照固定在仓库内的场景 |
-| 10 秒 `cns init`（`uvx swarmcns init [--profile light\|full]`） | 安全的只读仓库 X-Ray（可选开启 `--scan-todos`、多语言性能分析器提示）、`--profile light`（最小核心；可逆 `cns upgrade-profile`）或 `--profile full`、仅为已存在的客户端写入可逆 `<!-- cns:start -->` 标记（`--all-clients` 写入全部 13 种）、后台服务严格的 `[y/N]` 确认授权、`--trial`、`--uninstall` | 通过 PyPI / `uvx` 最快实现零配置上手 |
-| 入门安装（`--with-starter`） | 完整 SwarmCNS 运行时 + 包含 4 张卡片的新手示例 Epic（`specs/EPIC_000_CNS`）与起始 `specs/CNS_HOME.md` | 首次探索或全新的沙盒仓库 |
-| 领域模块（`--with-module <name>`） | 可重复指定的可选模块：`autopilot`、`experiments`、`github_bridge`、`lean`、`ops`、`releases`、`theory`、`trackers` | 专项 Autopilot 派发、科研实验、GitHub Issues/PR 同步、Jira/Linear/Trello/Notion/CRM/Sentry/CI 工作集、形式化证明、发布或运维工作流 |
-| 全局受信任 CLI（`scripts/install_global.py`） | 只读的 `~/.cns/trusted/` + `~/.cns/bin/cns` 启动器 | 多仓库组合（Portfolio）模式与外部仓库的零信任校验 |
-| PyPI CLI 安装包（`pip install swarmcns`） | PATH 上的独立 `cns` 与 `cns-mcp`（默认采用紧凑型 `core` 20 工具配置文件；可传入 `--profile cos` 或 `full`）命令，配备零信任导入隔离 | 即用型 CLI、MCP 服务器（`uvx` / `cns-mcp`）、`$0` `cns sim-lab` 以及 Hermes / MCP Registry 客户端 |
-| IDE 插件包（`scripts/install_plugin.py`） | Antigravity 插件（`~/.gemini/config/plugins/cns/`）、原生零依赖 OpenCode TS 钩子（`plugins/cns.ts`）或 Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp 配置片段（`--target all --upgrade` 更新已安装的 IDE） | 一键配置 MCP（`cos` `94` 个工具 / `core` `20` 个工具 / `full` `97` 个工具）、生命周期卡片守卫与实时看板钩子（Antigravity、Claude Code、OpenCode）、`17` 条原生 `/cns*` 斜杠命令 + `19` 个按需技能（含 `/recap`）与精简指引规则 |
+从 **Thin-Repo 模式**（默认）起步：`cns init --repo .` **仅写入 4 个小型声明式文件（共 `<80` 行，Apache-2.0 / 用户自有，零内置 Python）**，同时通过已安装的 `swarmcns` CLI 完整保留全部 8 个内置模块的 100% SwarmCNS 能力。
 
 ```sh
-# 1. 默认 Thin-Repo 初始化（<80 行，零内置 Python；可加 --purpose 或 --wizard 定制模块与透镜）
+# 1. 从 PyPI 安装独立的 CLI 与 MCP 服务器
 pip install swarmcns
+
+# 2. 初始化 Thin Repo（<80 行，零内置 Python；可加 --purpose 或 --wizard 定制模块与透镜）
 cns init --dry-run
 cns init --repo .
 cns init --purpose coding,lean --dry-run
 
-# 2. 创建首个史诗与卡片（Thin Repo 上示例史诗需通过 --with-starter 显式启用）
+# 3. 在 localhost (127.0.0.1) 启动实时交互式仪表盘
+cns ui
+
+# 4. 创建首个史诗与卡片（Thin Repo 上示例史诗需通过 --with-starter 显式启用）
 cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "Core App"
 cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Implement auth"
 
-# 3. 在第二台笔记本上：克隆并以零跟踪文件改动加入（同意优先）
+# 5. 在第二台笔记本上：克隆并以零跟踪文件改动加入（同意优先）
 cns join
 cns board tail
 
 # 稍后将轻量档案升级为完整版（默认试运行；--apply 会先保存 0o600 备份）
 cns upgrade-profile full --apply
+```
 
+| 安装选项 | 安装内容 | 适用场景 |
+| :--- | :--- | :--- |
+| **Thin-Repo `cns init`（默认，`<80` 行）** | 4 个声明式文件（`cns/cns_repo_config.yaml`、同意优先的 `AGENTS.md` 标记块、精简 `.gitignore`、`specs/CNS_HOME.md`），零 `.py` 文件，默认启用自动 `refs/cns/*` 同步 + Fork 只读降级（`--no-auto-sync` 可关闭，`--with-starter` 可附带示例史诗） | 所有 Git 仓库的推荐默认方式 |
+| **PyPI CLI 安装包（`pip install swarmcns`）** | PATH 上的独立 `cns` 与 `cns-mcp`（默认采用紧凑型 `core` 20 工具配置文件；可传入 `--profile cos` 或 `full`）命令 | 即用型 CLI、MCP 服务器（`uvx` / `cns-mcp`）以及 `$0` `cns sim-lab` |
+| **零配置 `uvx` 上手体验** | 只读仓库 X-Ray（可选开启 `--scan-todos`）、`--profile light\|full`、可逆的 `<!-- cns:start -->` 客户端标记（`--all-clients` 覆盖全部 13 种）、后台服务严格的 `[y/N]` 确认授权、`--trial`、`--uninstall` | 不先修改仓库文件即可通过 PyPI 最快预览 |
+| **全局受信任 CLI（`scripts/install_global.py`）** | 只读的 `~/.cns/trusted/` + `~/.cns/bin/cns` 启动器 | 多仓库组合（Portfolio）模式与外部仓库的零信任校验 |
+| **IDE 插件包（`scripts/install_plugin.py`）** | Antigravity 插件、原生零依赖 OpenCode TS 钩子或 Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp 配置片段（`--target all --upgrade` 更新已安装的 IDE） | 一键配置 MCP（`cos` `94` 个工具 / `core` `20` 个工具 / `full` `97` 个工具）、生命周期钩子、`17` 条 `/cns*` 斜杠命令 + `19` 个技能（含 `/recap`） |
+| **领域模块（`--with-module <name>`）** | 可重复指定的可选模块：`autopilot`、`experiments`、`github_bridge`、`lean`、`ops`、`releases`、`theory`、`trackers` | 专项 Autopilot、科研实验、形式化证明、GitHub/追踪器、发布或运维工作流 |
+
+### 离线与内置仓库 *（可选）*
+
+仅在离线（Air-Gapped）环境或必须在仓库内固定 `cns/` Python 快照时使用内置模式。内置仓库通过 `python3 cns/epic.py` 运行（无需全局 `pip install swarmcns`）：
+
+```sh
 # 离线 / 内置安装——完整仓库内 Python 运行时（加 --with-starter 生成示例史诗）
 cns init --vendor --repo .
 python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo
-
-# 入门安装 —— 完整 SwarmCNS 运行时 + 4 张卡片的新手示例 Epic（specs/EPIC_000_CNS）
 python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --with-starter
 
 # 可选领域模块（可重复传入多个）
@@ -117,7 +124,7 @@ python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --
 python3 /path/to/swarmcns/scripts/install_global.py
 ```
 
-将 SwarmCNS 本地生成的目录和锁文件添加到你仓库的 `.gitignore` 中（或运行 `python3 cns/epic.py doctor --fix-gitignore`），以免临时消息板状态污染提交记录：
+将 SwarmCNS 本地生成的目录和锁文件添加到你仓库的 `.gitignore` 中（或运行 `cns doctor --fix-gitignore`），以免临时消息板状态污染提交记录：
 
 ```gitignore
 .cns-site/
@@ -128,7 +135,7 @@ python3 /path/to/swarmcns/scripts/install_global.py
 cns/cns_local_streams.yaml
 ```
 
-接下来，按照 `cns/CNS_AGENT_RULES.md` 中的 **第 1 节（本地化检查清单）** 将 `AGENTS.cns.example.md` 合并到你所用工具的指令文件（`AGENTS.md`、`CLAUDE.md` 或 `.cursor/rules/cns.mdc`）中，然后运行 `python3 cns/epic.py check-rules --strict` 验证无任何规则冲突。可通过[智能体权限指南](../../docs/AGENT_PERMISSIONS.md)配置顺畅的终端允许/拒绝预设（以及可选的本地 Grok Bot 访问），完整配置说明请参阅[安装指南](../../docs/INSTALLATION.md)。
+接下来，按照 `cns/CNS_AGENT_RULES.md`（或你的 Thin-Repo `AGENTS.md` 标记块）中的 **第 1 节（本地化检查清单）** 进行配置，然后运行 `cns check-rules --strict` 验证无任何规则冲突。可通过[智能体权限指南](../../docs/AGENT_PERMISSIONS.md)配置顺畅的终端允许/拒绝预设，完整配置说明请参阅[安装指南](../../docs/INSTALLATION.md)。
 
 [↑ 返回顶部](#目录)
 
@@ -145,8 +152,8 @@ cns/cns_local_streams.yaml
 3. **打开实时仪表盘：** 启动本地可写仪表盘（或在运行 `scripts/install_global.py` 后通过 `~/.cns/bin/cns` 启动多仓库组合模式），审阅规划、拖拽调整看板队列优先级、在**设置**中切换 **14 种语言（含阿拉伯语与希伯来语完整 RTL 支持）**、使用 **`↗ Pop Out`** 将任意标签页弹出到多显示器独立窗口，并审批待定决策：
 
 ```sh
-# 单仓库仪表盘（仅监听本地回环地址 127.0.0.1）
-python3 cns/epic.py site serve --writable --port 8765
+# 单仓库仪表盘（仅监听本地回环地址 127.0.0.1，可写快捷命令）
+cns ui --port 8765
 
 # 多仓库组合仪表盘（需先运行 scripts/install_global.py）
 ~/.cns/bin/cns site serve --repos /path/to/repo-a /path/to/repo-b --writable-repos repo-a repo-b --port 8765
@@ -181,20 +188,25 @@ python3 framework/epic.py site serve --writable --repo examples/showcase-demo --
 
 添加 `--writable` 参数可解锁看板拖拽排序、通用卡片操作以及已认领卡片不可变锁（`HTTP 409`）。如需逐步界面导览及 30 秒多 IDE 碰撞实验室教程，请参阅[演示项目与碰撞实验室手册](../../docs/handbooks/DEMO_AND_COLLISION_LAB_HANDBOOK.md)。
 
-在静默窗口期（即没有任何智能体正在修改 `_cns/` 时）升级现有安装，请拉取最新的 SwarmCNS 并运行快速的单命令升级程序：
+在静默窗口期（即没有任何智能体正在修改 `_cns/` 时）升级现有安装：
 
 ```sh
-# 1. 拉取最新的 SwarmCNS 版本（若通过 PyPI 安装，则运行 `pip install -U swarmcns`）
-git -C /path/to/swarmcns pull
+# 1. Thin-Repo 升级（默认）：升级已安装的 CLI 并按需刷新 IDE 插件
+pip install -U swarmcns
+cns doctor
 
-# 2. 升级框架代码、静态资源、规则、快速体检与仓库范围的 7 天 FinOps 遥测数据
-python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --upgrade
-
-# 3. 刷新全局受信任 CLI 与已安装的 IDE 插件
+# 2. 刷新全局受信任 CLI 与已安装的 IDE 插件（可选）
 python3 /path/to/swarmcns/scripts/install_global.py --upgrade --upgrade-plugins
 
-# 4. 重启本地仪表盘以加载升级后的界面与一键“导入 IDE 成本”按钮
-cd /path/to/your-repo && python3 cns/epic.py site serve --writable
+# 3. 重启本地仪表盘以加载升级后的界面
+cd /path/to/your-repo && cns ui
+```
+
+对于运行仓库内 `cns/` 副本的**离线与内置（Air-Gapped & Vendored）**检出，请拉取最新 SwarmCNS 并运行单命令升级程序：
+
+```sh
+git -C /path/to/swarmcns pull
+python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --upgrade
 ```
 
 升级程序会比对 `cns/CNS_MANIFEST.json` 与本地修改及活跃的 `in_progress` 认领状态（除非显式传入 `--force`，否则会阻止不安全的覆盖），运行快速的 `--no-epics` **升级后体检（Post-Upgrade Doctor）**，并自动刷新仓库范围的 FinOps 使用遥测数据（传入 `--no-ingest` 可跳过；随时运行 `python3 cns/epic.py doctor` 可进行逐个 Epic 的完整校验）。
@@ -343,12 +355,12 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 | :--- | :--- | :--- |
 | **`core`** *(cns-mcp 默认)* | `20` 个工具 | 紧凑型默认 `cns-mcp` 配置文件（`8` 个只读 + `2` 个投递/结单 [`cns_intake_add`, `cns_intake_resolve`] + `8` 个 CoS 写入 [`cns_card_status`, `cns_card_archive`] + `2` 个认领/释放）；传入 `--profile cos` 或 `--profile full` 可启用完整工具集。 |
 | **`cloud_worker`** | `14` 个工具 | 面向云端/远程代理的最小权限 HTTP MCP 配置文件（`10` 个按作用域过滤的只读工具 + `4` 个 gitignore 协同/遥测写入工具：`cns_board_post`、`cns_followon_add`、`cns_usage_record`、`cns_request_human_permission`），强制 TTL（`60s`–`24h`，默认 `4h`）、仓库/史诗/卡片绑定、无条件禁止 `local_private`、双层自动吊销与 `<untrusted_cloud_worker>` 围栏，拒绝 `resources/*`、`prompts/*`、`cns_extensions` 与宿主机工作树修改。 |
-| **`readonly`** | `51` 个工具 | 状态查看、符合 `PRIV-06` 的云端简报（`cns_cloud_brief`）、跨史诗一致性预检（`cns_preflight_check`）、下一批分诊（`cns_next_batch`）、后台集群链状态（`cns_chain_status`）、后续任务台账（`cns_followon_list`）、本地策略简报（`cns_strategy_digest`）、环境同伴状态（`cns_ambient_status`）、OpenAPI 规范列表（`cns_openapi_list`）、上游漂移雷达（`cns_upstream_status`）、一键 Autopilot 摘要（`cns_autopilot_report`）、就绪队列、卡片读取、`O(N)` GraphRAG 记忆召回（`cns_recall_related`）、积压项卫生、批量操作预览与自管家只读预演（`cns_backlog_hygiene`、`cns_bulk_preview`、`cns_housekeep_plan`）、工作树竞赛与合并审计状态（`cns_worktree_race_status`、`cns_merge_audit`）、人格/团队/工作流检查（`cns_personas_catalog`、`cns_teams_list`、`cns_workflows_list`、`cns_workflow_plan`）、模型路由与技能目录状态（`cns_models_status`、`cns_skills_catalog_search`）、跨仓库依赖状态（`cns_cross_repo_status`）、`L0..L4` 策略检查（`cns_mandate_check_change`）、Autopilot/反应树/技能只读状态、PR 证明门控（`cns_check_pr_proof`）、关联工作树检查、FinOps 排行榜、脏工作树 Diff、搜索、消息板快照、信任/用量检查、规则/哨兵/协调器轮询、Webhook 状态、已脱敏 PII 的 `cns_ops_due`，以及 `8` 个经隐私过滤的 `cns://` 资源。 |
-| **`owner_readonly`** | `51` 个工具 | 同样的 `51` 个只读工具，外加仓库所有者授权的私有流只读权限，供远程个人助理通过环回 HTTP MCP（`cns mcp serve --transport http`，支持按令牌 `allowed_scopes`）访问。 |
+| **`readonly`** | `52` 个工具 | 状态查看、即时回顾（`cns_recap`）、统一主人关注摘要（`cns_attention_summary`）、任务透镜前沿状态（`cns_frontier_status`）、声明式拓扑与拒绝审计状态（`cns_topology_status`）、近期脱敏微集群爆发（`cns_micro_swarm_status`）、符合 `PRIV-06` 的云端简报（`cns_cloud_brief`）、跨史诗一致性预检（`cns_preflight_check`）、下一批分诊（`cns_next_batch`）、后台集群链状态（`cns_chain_status`）、后续任务台账（`cns_followon_list`）、本地策略简报（`cns_strategy_digest`）、环境同伴状态（`cns_ambient_status`）、OpenAPI 规范列表（`cns_openapi_list`）、上游漂移雷达（`cns_upstream_status`）、一键 Autopilot 摘要（`cns_autopilot_report`）、就绪队列、卡片读取、`O(N)` GraphRAG 记忆召回（`cns_recall_related`）、积压项卫生、批量操作预览与自管家只读预演（`cns_backlog_hygiene`、`cns_bulk_preview`、`cns_housekeep_plan`）、工作树竞赛与合并审计状态（`cns_worktree_race_status`、`cns_merge_audit`）、人格/团队/工作流检查（`cns_personas_catalog`、`cns_teams_list`、`cns_workflows_list`、`cns_workflow_plan`）、模型路由与技能目录状态（`cns_models_status`、`cns_skills_catalog_search`）、跨仓库依赖状态（`cns_cross_repo_status`）、`L0..L4` 策略检查（`cns_mandate_check_change`）、Autopilot/反应树/技能只读状态、PR 证明门控（`cns_check_pr_proof`）、关联工作树检查、FinOps 排行榜、脏工作树 Diff、搜索、消息板快照、信任/用量检查、规则/哨兵/协调器轮询、Webhook 状态、已脱敏 PII 的 `cns_ops_due`，以及 `8` 个经隐私过滤的 `cns://` 资源。 |
+| **`owner_readonly`** | `52` 个工具 | 同样的 `52` 个只读工具，外加仓库所有者授权的私有流只读权限，供远程个人助理通过环回 HTTP MCP（`cns mcp serve --transport http`，支持按令牌 `allowed_scopes` 交集，默认 `["public"]`）访问。 |
 | **`inbox_only`** | `2` 个工具 | 盲投递工具 `cns_intake_add` 与仅限创建者本人结单的 `cns_intake_resolve`（`inbox_intake` 层级），用于外部邮件桥接、`support@swarmcns.ai` 私有后台、Google Workspace Gemini 与社交/Slack/Discord 机器人；拒绝一切 `read`、`cos_write`、`execution_claim` 与 `resources/list` 访问。 |
 | **`cos`** *(插件预设)* | `94` 个工具 | 在只读基础上增加隔离投递与结单（`cns_intake_add`、`cns_intake_resolve`）、后续任务创建与分诊（`cns_followon_add`、`cns_followon_resolve`）、卡片状态变更（`cns_card_status`）、环境冲突随处解答（`cns_ambient_conflict_resolve`）、受治理 OpenAPI 调用（`cns_openapi_call`）、隔离外部技能提案（`cns_skills_propose_external`）、卡片/缺陷/评论、原子化积压项晋升（`cns_promote_card`）、可选 `$0` 自我管家清理（`cns_housekeep_run`）、工作树 GC（`cns_worktree_gc`）、重置前归档回溯（`cns_rewind_card`）、可逆归档与回收站（`cns_card_archive`/`unarchive`/`trash`/`restore`）、`<= 5s` 全局急停开关（`cns_kill_switch_trigger`）、策略提案、`DEC-*` 决议、`wait-human`、`$0` 回复草稿与邮件操作、负责人收件箱指示、消息板发帖、暂停/恢复、哨兵设置、冲突裁决、怀疑者 QA 与检查点。 |
 | **`primitives`** | `7` 个工具 | 面向自主负责人的精简配置，包含 7 个核心循环工具（`cns_claim`、`cns_release`、`cns_frontier_status`、`cns_recall_related`、`cns_check_pr_proof`、`cns_request_human_permission`、`cns_usage_record`）。 |
-| **`full`** | `97` 个工具 | 增加 `cns_claim` 与 `cns_release`；提供类型化 `effect_class` 与 `outcome_state` 元数据，强制执行所有安全、宪法与配额门控，并在全部 `8` 个配置文件中严格禁止 `HUMAN_ONLY_ESCAPE_TOOLS`。 |
+| **`full`** | `97` 个工具 | 增加 `cns_claim`、`cns_release` 以及受 `ActionPolicy` 门控的 `cns_micro_swarm_run`（除非 `opt_in=true`，默认试运行）；提供类型化 `effect_class` 与 `outcome_state` 元数据，强制执行所有安全、宪法与配额门控，在拒绝已知工具时提示 `allowed_profiles`，并在全部 `8` 个配置文件中严格禁止 `HUMAN_ONLY_ESCAPE_TOOLS`。 |
 
 - **严格非 Autopilot 零税默认 + 可选治理模式：** 在使用 `/cns-govern` 或配置 `cns/mandates.yaml` 主动开启前，SwarmCNS 不增加任何治理开销或 `DOC-19` 告警提示（开启后由智能体不可变的 `Layer 0.5` 默认 SwarmCNS AI 宪法、9 个授权模板、8 个单调调节旋钮与因果决策回滚提供保障）。参见[自主项目生命周期手册](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)。
 
@@ -685,7 +697,7 @@ python3 cns/epic.py upstream init --dry-run
 python3 cns/epic.py upstream status --json
 python3 cns/epic.py upstream check --dry-run --json
 
-# 自适应智能、1 命令 MCP 配置、Epic 拆分、Pod 恢复、加密副本与 ship-check（v2.14.0）
+# 自适应智能、1 命令 MCP 配置、Epic 拆分、Pod 恢复、加密副本与 ship-check
 cns mcp setup --dry-run
 cns ship-check --audit-bloat
 cns epic split specs/EPIC_001_APP --into 2 --dry-run
@@ -695,13 +707,19 @@ cns replica status
 cns sim-lab --suite adaptive --json
 cns sim-scale --tier c --adaptive --chaos
 
-# 任务透镜、盲审、操作策略、A2A 桥接、多实验室组合、迁移与 Pod 规划（v2.13.0）
+# 任务透镜、盲审、操作策略、A2A 桥接、多实验室组合、迁移与 Pod 规划
 cns frontier status --gaps
 cns approve-action --list
 cns lane-check --json
 cns models --compose --json
 cns storage relocate EPIC_001_APP --to-mount pod-1 --dry-run
 cns pod plan --agents 1500
+
+# 便携式 Kubernetes 与可插拔 DeployTarget SPI
+cns deploy targets
+cns deploy run --target k8s --op validate --namespace swarmcns
 ```
+
+参阅 **[功能目录](../../docs/CAPABILITIES.md)** 了解全部 9 大功能域，并参阅 **[DeployTarget SPI](../../docs/DEPLOY_TARGET_SPI.md)** 了解自定义部署适配器。
 
 [↑ 返回顶部](#目录)

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 2ffad0ee770da87d4564ca4ee3c5d437c80db0cd5d8bc02673569f36fa158f6f -->
+<!-- cns-i18n-source-sha256: b7167938e3b30f1dee61641cfef4194590a0c2dc109abebde518f79690a1fb38 -->
 # SwarmCNS™ 빠른 시작 (2분 — `v2.19.1`)
 
 > [!TIP]
@@ -8,18 +8,18 @@
 > *이 8개 페이지는 빠른 시작을 위한 다국어 프론트 도어입니다 — 대화형 **SwarmCNS 대시보드 UI** 자체는 **설정 → 언어(Settings → Language)**에서 **14개 언어**(아랍어 및 히브리어 RTL 포함)를 지원합니다.*
 
 > **SwarmCNS(CNS)는 AI 에이전트 스웜을 위한 중앙 신경계입니다 — 에이전트를 위한 CMS와 같습니다.**
-> **어느 IDE나 채팅에서든 *"card this in your CNS"*라고 말하거나 `cns` / `scns` / `swarmcns`를 실행하세요(`cns ui`로 라이브 대시보드 실행).**
+> **어느 IDE나 채팅에서든 *"card this in your CNS"*라고 말하거나 `cns ui`를 실행하세요.**
 
-**이미 비용을 지불하고 있는 AI 코딩 에이전트를 2분 이내에 초강력하게 업그레이드하세요 — 클라우드 서버도, 데이터베이스도, 필수 API 키도 필요 없습니다.** 여러분의 코딩 모델과 IDE가 **두뇌**라면, **SwarmCNS(CNS)**(`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`)는 저장소 내부의 순수 Git 파일로 이들을 연결하여 채팅, IDE, 클라우드 샌드박스, 머신 전반에 흩어진 고립된 에이전트들에게 공유 메모리, `$0` 로컬 반사 신경, 충돌 방지 조율, 안전 항상성(safety homeostasis)을 부여합니다 — 인공 상한 없이 `1`개에서 `10,000+`개 에이전트까지 점진적으로 확장됩니다. **기본값은 Thin Repo(`<80`줄, 벤더링 Python 제로) — `cns init`으로 시작하고(에어갭 저장소는 `--vendor` 추가), 두 번째 노트북에서는 동의 우선·제로-diff `cns join`으로 합류하세요. 교차 모델 검증(`Writer != Auditor`), Tier 1/2 확장(`cns scale` / `federated_refs`), 페르소나, 팀, 조합형 워크플로, 패널, 게이트 및 모델 라우팅은 필요할 때만 선택(opt-in)해 추가하세요.** 이 가이드는 번들 쇼케이스를 처음 체험해 보는 평가자와 SwarmCNS의 워크플로를 설정하려는 엔지니어 모두를 위한 문서입니다(`v2.19.1` 릴리스 노트는 [CHANGELOG.md](../../CHANGELOG.md#2191--2026-12-31), [적응형 오케스트레이션 및 메타인지 핸드북](../../docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md), [미션 렌즈 및 뷰 플러그인 핸드북](../../docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md), [블라인드 리뷰 및 액션 정책 핸드북](../../docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md), [A2A 및 범용 에이전트 상호운용성 핸드북](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md), 그리고 [하이퍼스케일 스웜 핸드북](../../docs/handbooks/HYPERSCALE_SWARMS_HANDBOOK.md) 참고).
+**2분 이내에 번거로운 절차 없는 컨텍스트 캡처, 즉각적인 `/recap`, 충돌 방지 멀티 에이전트 조율을 경험하세요 — 클라우드 서버도, 데이터베이스도, 필수 API 키도 필요 없습니다.** 여러분의 코딩 모델과 IDE가 **두뇌**라면, **SwarmCNS(CNS)**(`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`)는 결정 사항, 미해결 리스크, 진행 중인 작업을 저장소 내부의 순수 Git 파일에 저장하여 `/recap`(`cns recap`)으로 `<15s` 만에 컨텍스트를 복원하고, 고위험 결정을 안전하게 검토하며(`cns attention`), 과거 채팅을 `<50ms` 만에 찾게 해줍니다(`cns find-session`). **기본값은 Thin-Repo(`<80`줄, 벤더링 Python 제로):** `pip install swarmcns`, `cns init --repo .`, `cns ui`로 시작한 뒤, 필요할 때만 두 번째 노트북의 `cns join`, 교차 모델 검증(`Writer != Auditor`), 확장 티어, 페르소나, 워크플로, Kubernetes/사용자 지정 `DeployTarget` 어댑터를 선택해 추가하세요. 전체 기능 맵은 **[docs/CAPABILITIES.md](../../docs/CAPABILITIES.md)**, 릴리스 노트는 [CHANGELOG.md](../../CHANGELOG.md#2191--2026-12-31), 상세 가이드는 [62개 운영 핸드북](../../docs/handbooks/README.md)에서 확인하세요.
 
-> **사전 요구 사항:** 프로젝트가 macOS 또는 Linux 환경에서 **Python 3.10+** 및 `PyYAML`을 실행하는 **Git 저장소**(`git init`)여야 합니다.
+> **사전 요구 사항:** **Python 3.10+** 및 `PyYAML`이 설치된 **Git 저장소**(`git init`)(macOS·Linux 네이티브 지원, Windows CLI/작업 스케줄러 지원).
 >
 > **업데이트 받기(선택 사항, 텔레메트리 없음):** [설치를 등록하고 메일링 리스트에 가입](https://updates.swarmcns.ai)하거나 [공지 Atom 피드](https://updates.swarmcns.ai/feed.atom)를 구독하세요. 대시보드의 **설정 → 일반**에서도 언제든지 등록할 수 있습니다.
 
 ## 목차
 
 1. [방법 A: 코딩 에이전트를 통한 자동 설정 (권장)](#1-방법-a-코딩-에이전트를-통한-자동-설정-권장)
-2. [방법 B: 수동 설정 및 설치 옵션](#2-방법-b-수동-설정-및-설치-옵션)
+2. [방법 B: 수동 설정 (Thin-Repo 기본값) 및 에어갭 설치](#2-방법-b-수동-설정-thin-repo-기본값-및-에어갭-설치)
 3. [핵심 Day-1 워크플로](#3-핵심-day-1-워크플로)
 4. [번들 쇼케이스 체험 및 안전한 업그레이드](#4-번들-쇼케이스-체험-및-안전한-업그레이드)
 5. [빠른 시작 런북 (8가지 주요 워크플로 전체)](#5-빠른-시작-런북-8가지-주요-워크플로-전체)
@@ -70,44 +70,51 @@ Set up this repo to use SwarmCNS by reading and following https://raw.githubuser
 
 ---
 
-## 2. 방법 B: 수동 설정 및 설치 옵션
+## 2. 방법 B: 수동 설정 (Thin-Repo 기본값) 및 에어갭 설치
 
-모든 설치는 기존 `AGENTS.md`를 절대 덮어쓰거나 SwarmCNS 자체의 `specs/` 또는 `examples/`를 복사하지 않고 **전체 SwarmCNS 런타임**(`cns/`), 에이전트 규칙(`CNS_AGENT_RULES.md`, `EPIC_DEVELOPMENT_DISCIPLINE.md`), 템플릿, 블루프린트 및 대시보드 에셋만 복사합니다:
-
-| 설치 명령 | 설치 항목 | 가장 적합한 용도 |
-| :--- | :--- | :--- |
-| Thin-Repo `cns init` (기본값, `<80`줄) | Apache-2.0 / 사용자 소유 선언적 파일 4개(`cns/cns_repo_config.yaml`, 동의 우선 `AGENTS.md` 마커 블록, 최소 `.gitignore`, `specs/CNS_HOME.md`), `.py` 파일 제로, 자동 `refs/cns/*` 동기화 + 포크 읽기 전용 폴백(`--no-auto-sync`로 해제, `--with-starter`로 샘플 추가) | 모든 Git 저장소의 권장 기본값; 전체 기능은 설치된 `swarmcns` CLI에서 실행 |
-| 벤더링 / 에어갭 설치 (`--vendor` 또는 `scripts/install.py`) | 저장소 내부에 전체 SwarmCNS 런타임(`cns/*.py`), 규칙, 템플릿, 블루프린트, 대시보드 설치 (외부 CLI 불필요) | 에어갭 환경 또는 저장소 내 Python 스냅샷 고정용 |
-| 10초 `cns init` (`uvx swarmcns init [--profile light\|full]`) | 안전한 읽기 전용 저장소 X-Ray (`--scan-todos` 옵트인, 다국어 프로파일러 힌트), `--profile light` (최소 코어; 되돌릴 수 있는 `cns upgrade-profile`) 또는 `--profile full`, 이미 존재하는 클라이언트에만 되돌릴 수 있는 `<!-- cns:start -->` 마커(`--all-clients`로 전체 13개), 백그라운드 서비스에 대한 엄격한 `[y/N]` 옵트인 동의, `--trial`, `--uninstall` | PyPI / `uvx`에서 가장 빠른 제로 설정 온보딩 |
-| 스타터 설치 (`--with-starter`) | 전체 SwarmCNS 런타임 + 4개 카드 샘플 온보딩 에픽(`specs/EPIC_000_CNS`) 및 스타터 `specs/CNS_HOME.md` | 첫 탐색 또는 완전히 새로운 샌드박스 저장소 |
-| 도메인 모듈 (`--with-module <name>`) | 반복 지정 가능한 선택 모듈: `autopilot`, `experiments`, `github_bridge`, `lean`, `ops`, `releases`, `theory`, `trackers` | 특화된 Autopilot 디스패치, 연구, GitHub Issues/PR 동기화, Jira/Linear/Trello/Notion/CRM/Sentry/CI 작업 세트, 증명, 릴리스 또는 운영 워크플로 |
-| 전역 신뢰 CLI (`scripts/install_global.py`) | 읽기 전용 `~/.cns/trusted/` + `~/.cns/bin/cns` 런처 | 멀티 저장소 포트폴리오 모드 및 외부 저장소 제로 트러스트 검증 |
-| PyPI CLI 패키지 (`pip install swarmcns`) | 제로 트러스트 임포트 격리를 갖춘 `PATH` 상의 독립형 `cns` 및 `cns-mcp` (컴팩트 `core` 20개 도구 프로필 기본값; `--profile cos` 또는 `full` 전달 가능) 명령 | 즉시 실행 가능한 CLI, MCP 서버(`uvx` / `cns-mcp`), `$0` `cns sim-lab` 및 Hermes / MCP Registry 클라이언트 |
-| IDE 플러그인 번들 (`scripts/install_plugin.py`) | Antigravity 플러그인(`~/.gemini/config/plugins/cns/`), 무의존성 네이티브 OpenCode TS 훅(`plugins/cns.ts`), 또는 Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp 스니펫(`--target all --upgrade`로 설치된 IDE 일괄 갱신) | 1-명령 MCP(`cos` `94`개 도구 / `core` `20`개 도구 / `full` `97`개 도구), 수명 주기 카드 가드 및 라이브 보드 훅(Antigravity, Claude Code, OpenCode), `17`개 네이티브 `/cns*` 슬래시 명령 + `19`개 스킬(`/recap` 포함) 및 경량 포인터 규칙 |
+**Thin-Repo 모드**(기본값)로 시작하세요. `cns init --repo .`는 **작은 선언적 파일 4개(총 `<80`줄, Apache-2.0 / 사용자 소유, 벤더링 Python 제로)**만 작성하면서도 설치된 `swarmcns` CLI를 통해 8개 내장 모듈 전체의 100% SwarmCNS 기능을 그대로 제공합니다.
 
 ```sh
-# 1. 기본 Thin-Repo 초기화 (<80줄, 벤더링 Python 제로; --purpose 또는 --wizard로 모듈 및 렌즈 맞춤 설정)
+# 1. PyPI에서 독립형 CLI 및 MCP 서버 설치
 pip install swarmcns
+
+# 2. Thin Repo 초기화 (<80줄, 벤더링 Python 제로; --purpose 또는 --wizard로 모듈 및 렌즈 맞춤 설정)
 cns init --dry-run
 cns init --repo .
 cns init --purpose coding,lean --dry-run
 
-# 2. 첫 에픽과 카드 생성 (Thin Repo에서 샘플 에픽은 --with-starter로 선택)
+# 3. localhost (127.0.0.1)에서 실시간 대화형 대시보드 실행
+cns ui
+
+# 4. 첫 에픽과 카드 생성 (Thin Repo에서 샘플 에픽은 --with-starter로 선택)
 cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "Core App"
 cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Implement auth"
 
-# 3. 두 번째 노트북: 클론 후 추적 파일 변경 없이 합류 (동의 우선)
+# 5. 두 번째 노트북: 클론 후 추적 파일 변경 없이 합류 (동의 우선)
 cns join
 cns board tail
 
 # 나중에 light 프로필을 full로 업그레이드 (기본값 dry-run; --apply 시 0o600 백업 저장)
 cns upgrade-profile full --apply
+```
 
+| 설치 옵션 | 설치 항목 | 가장 적합한 용도 |
+| :--- | :--- | :--- |
+| **Thin-Repo `cns init` (기본값, `<80`줄)** | 선언적 파일 4개(`cns/cns_repo_config.yaml`, 동의 우선 `AGENTS.md` 마커 블록, 최소 `.gitignore`, `specs/CNS_HOME.md`), `.py` 파일 제로, 자동 `refs/cns/*` 동기화 + 포크 읽기 전용 폴백(`--no-auto-sync`로 해제, `--with-starter`로 샘플 추가) | 모든 Git 저장소의 권장 기본값 |
+| **PyPI CLI 패키지 (`pip install swarmcns`)** | `PATH` 상의 독립형 `cns` 및 `cns-mcp` (컴팩트 `core` 20개 도구 프로필 기본값; `--profile cos` 또는 `full` 전달 가능) 명령 | 즉시 실행 가능한 CLI, MCP 서버(`uvx` / `cns-mcp`), `$0` `cns sim-lab` |
+| **제로 설정 `uvx` 온보딩** | 읽기 전용 저장소 X-Ray(`--scan-todos` 옵트인), `--profile light\|full`, 되돌릴 수 있는 `<!-- cns:start -->` 클라이언트 마커(`--all-clients`로 전체 13개), 엄격한 `[y/N]` 서비스 동의, `--trial`, `--uninstall` | 저장소 파일을 먼저 수정하지 않는 PyPI 기반 가장 빠른 미리보기 |
+| **전역 신뢰 CLI (`scripts/install_global.py`)** | 읽기 전용 `~/.cns/trusted/` + `~/.cns/bin/cns` 런처 | 멀티 저장소 포트폴리오 모드 및 외부 저장소 제로 트러스트 검증 |
+| **IDE 플러그인 번들 (`scripts/install_plugin.py`)** | Antigravity 플러그인, 무의존성 네이티브 OpenCode TS 훅, 또는 Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp 스니펫(`--target all --upgrade`로 설치된 IDE 일괄 갱신) | 1-명령 MCP(`cos` `94`개 도구 / `core` `20`개 도구 / `full` `97`개 도구), 수명 주기 훅, `17`개 `/cns*` 슬래시 명령 + `19`개 스킬(`/recap` 포함) |
+| **도메인 모듈 (`--with-module <name>`)** | 반복 지정 가능한 선택 모듈: `autopilot`, `experiments`, `github_bridge`, `lean`, `ops`, `releases`, `theory`, `trackers` | 특화된 Autopilot, 연구, 증명, GitHub/트래커, 릴리스 또는 운영 워크플로 |
+
+### 에어갭 및 벤더링 저장소 *(선택 사항)*
+
+에어갭 환경이거나 저장소 내부에 `cns/` Python 스냅샷을 고정해야 하는 경우에만 벤더링 모드를 사용하세요. 벤더링 저장소는 `python3 cns/epic.py`로 실행됩니다(전역 `pip install swarmcns` 불필요):
+
+```sh
 # 에어갭 / 벤더링 설치 — 저장소 내 Python 런타임 (샘플 추가 시 --with-starter)
 cns init --vendor --repo .
 python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo
-
-# 스타터 설치 — 전체 SwarmCNS 런타임 + 4개 카드로 구성된 온보딩 예제 에픽 (specs/EPIC_000_CNS)
 python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --with-starter
 
 # 선택적 도메인 모듈 (반복 지정 가능)
@@ -117,7 +124,7 @@ python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --
 python3 /path/to/swarmcns/scripts/install_global.py
 ```
 
-임시 보드 상태가 커밋을 오염시키지 않도록 SwarmCNS의 로컬 생성 디렉터리와 잠금 파일을 저장소의 `.gitignore`에 추가하세요(또는 `python3 cns/epic.py doctor --fix-gitignore` 실행):
+임시 보드 상태가 커밋을 오염시키지 않도록 SwarmCNS의 로컬 생성 디렉터리와 잠금 파일을 저장소의 `.gitignore`에 추가하세요(또는 `cns doctor --fix-gitignore` 실행):
 
 ```gitignore
 .cns-site/
@@ -128,7 +135,7 @@ python3 /path/to/swarmcns/scripts/install_global.py
 cns/cns_local_streams.yaml
 ```
 
-다음으로 `cns/CNS_AGENT_RULES.md` 내부의 **Section 1 (Localization Checklist)**을 따라 `AGENTS.cns.example.md`를 도구의 지침 파일(`AGENTS.md`, `CLAUDE.md`, 또는 `.cursor/rules/cns.mdc`)에 병합한 뒤, `python3 cns/epic.py check-rules --strict`를 실행해 규칙 충돌이 0건인지 확인하세요. [에이전트 권한](../../docs/AGENT_PERMISSIONS.md)을 통해 매끄러운 Allow/Deny 터미널 프리셋(및 선택적 로컬 Grok Bot 접근)을 구성하고, 전체 구성 세부 사항은 [설치 가이드](../../docs/INSTALLATION.md)를 참고하세요.
+다음으로 `cns/CNS_AGENT_RULES.md`(또는 Thin-Repo `AGENTS.md` 마커 블록) 내부의 **Section 1 (Localization Checklist)**을 따른 뒤, `cns check-rules --strict`를 실행해 규칙 충돌이 0건인지 확인하세요. [에이전트 권한](../../docs/AGENT_PERMISSIONS.md)을 통해 매끄러운 Allow/Deny 터미널 프리셋을 구성하고, 전체 구성 세부 사항은 [설치 가이드](../../docs/INSTALLATION.md)를 참고하세요.
 
 [↑ 맨 위로](#목차)
 
@@ -145,8 +152,8 @@ cns/cns_local_streams.yaml
 3. **라이브 대시보드 열기:** 로컬 쓰기 가능 대시보드(또는 `scripts/install_global.py` 실행 후 `~/.cns/bin/cns`를 통한 멀티 저장소 포트폴리오 모드)를 실행해 계획을 검토하고, 칸반 대기열을 드래그해 우선순위를 조정하며, **설정(Settings)**에서 **14개 언어(아랍어 및 히브리어 완전 RTL 포함)** 간 전환을 하고, **`↗ 창 분리` (`↗ Pop Out`)**로 임의의 탭을 멀티 모니터 창으로 띄우며, 열린 결정 사항을 승인하세요:
 
 ```sh
-# 단일 저장소 대시보드 (루프백 127.0.0.1 전용)
-python3 cns/epic.py site serve --writable --port 8765
+# 단일 저장소 대시보드 (루프백 127.0.0.1 전용, 쓰기 단축 명령)
+cns ui --port 8765
 
 # 멀티 저장소 포트폴리오 대시보드 (scripts/install_global.py 필요)
 ~/.cns/bin/cns site serve --repos /path/to/repo-a /path/to/repo-b --writable-repos repo-a repo-b --port 8765
@@ -181,20 +188,25 @@ python3 framework/epic.py site serve --writable --repo examples/showcase-demo --
 
 `--writable`을 추가하면 드래그 우선순위 칸반 정렬, 범용 카드 액션, 할당된 카드 불변성 잠금(`HTTP 409`)이 활성화됩니다. 클릭별 안내와 30초 멀티 IDE 충돌 실험실은 [데모 프로젝트 및 충돌 실험실 핸드북](../../docs/handbooks/DEMO_AND_COLLISION_LAB_HANDBOOK.md)을 참고하세요.
 
-조용한 시간대(어떠한 에이전트도 `_cns/`를 활발히 수정하지 않을 때)에 기존 설치본을 업그레이드하려면 최신 SwarmCNS를 가져온 뒤 빠른 단일 명령 업그레이더를 실행하세요:
+조용한 시간대(어떠한 에이전트도 `_cns/`를 활발히 수정하지 않을 때)에 기존 설치본을 업그레이드하려면:
 
 ```sh
-# 1. 최신 SwarmCNS 릴리스 가져오기 (PyPI로 설치한 경우 `pip install -U swarmcns` 실행)
-git -C /path/to/swarmcns pull
+# 1. Thin-Repo 업그레이드 (기본값): 설치된 CLI 업그레이드 및 IDE 플러그인 갱신
+pip install -U swarmcns
+cns doctor
 
-# 2. 프레임워크 코드, 에셋, 규칙, 빠른 닥터 및 저장소 범위 최근 7일 FinOps 텔레메트리 업그레이드
-python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --upgrade
-
-# 3. 글로벌 신뢰 CLI와 설치된 IDE 플러그인 갱신
+# 2. 글로벌 신뢰 CLI와 설치된 IDE 플러그인 갱신 (선택 사항)
 python3 /path/to/swarmcns/scripts/install_global.py --upgrade --upgrade-plugins
 
-# 4. 로컬 대시보드를 다시 시작해 업그레이드된 UI와 원클릭 "IDE 비용 가져오기" 버튼 불러오기
-cd /path/to/your-repo && python3 cns/epic.py site serve --writable
+# 3. 로컬 대시보드를 다시 시작해 업그레이드된 UI 불러오기
+cd /path/to/your-repo && cns ui
+```
+
+저장소 내 `cns/` 사본으로 실행되는 **에어갭 및 벤더링** 환경에서는 최신 SwarmCNS를 가져온 뒤 단일 명령 업그레이더를 실행하세요:
+
+```sh
+git -C /path/to/swarmcns pull
+python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --upgrade
 ```
 
 업그레이더는 로컬 수정 사항 및 활성 `in_progress` 할당에 대해 `cns/CNS_MANIFEST.json`을 검증하고(`--force`가 전달되지 않는 한 안전하지 않은 덮어쓰기를 차단), 빠른 `--no-epics` **업그레이드 후 닥터(Post-Upgrade Doctor)**를 실행하며, 저장소 범위 FinOps 사용 텔레메트리를 자동으로 갱신합니다(건너뛰려면 `--no-ingest`, 에픽별 전체 검증은 언제든 `python3 cns/epic.py doctor` 실행).
@@ -342,12 +354,12 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 | MCP 프로필 | 도구 수 | 역량 및 안전 경계 |
 | :--- | :--- | :--- |
 | **`core`** *(cns-mcp 기본값)* | `20`개 도구 | 컴팩트 기본 `cns-mcp` 프로필(읽기 `8` + 수신 `2` [`cns_intake_add`, `cns_intake_resolve`] + CoS 쓰기 `8` [`cns_card_status`, `cns_card_archive`] + claim/release `2`); 전체 도구 세트를 사용하려면 `--profile cos` 또는 `--profile full`을 전달하세요. |
-| **`readonly`** | `51`개 도구 | 상태, `PRIV-06` 안전 클라우드 브리프(`cns_cloud_brief`), 에픽 간 프리플라이트 정합성(`cns_preflight_check`), 다음 배치 트리아지(`cns_next_batch`), 백그라운드 체인 상태(`cns_chain_status`), 후속 원장(`cns_followon_list`), 로컬 전략 다이제스트(`cns_strategy_digest`), 앰비언트 피어 상태(`cns_ambient_status`), OpenAPI 스펙 목록(`cns_openapi_list`), 업스트림 드리프트 레이더(`cns_upstream_status`), 원콜 Autopilot 다이제스트(`cns_autopilot_report`), 준비 대기열, 카드 읽기, `O(N)` GraphRAG 메모리 검색(`cns_recall_related`), 백로그 정리·일괄 미리보기 및 자가 하우스키핑 드라이런 계획(`cns_backlog_hygiene`, `cns_bulk_preview`, `cns_housekeep_plan`), 워크트리 레이스 및 병합 감사 상태(`cns_worktree_race_status`, `cns_merge_audit`), 페르소나/팀/워크플로 점검(`cns_personas_catalog`, `cns_teams_list`, `cns_workflows_list`, `cns_workflow_plan`), 모델 라우터 및 스킬 카탈로그 상태(`cns_models_status`, `cns_skills_catalog_search`), 교차 저장소 상태(`cns_cross_repo_status`), `L0..L4` 점검(`cns_mandate_check_change`), Autopilot/반응 트리/스킬 상태, PR 증명 게이트(`cns_check_pr_proof`), 연결된 워크트리 점검, FinOps 리더보드, 더티 워크트리 Diff, 검색, 보드 스냅샷, 신뢰/사용량 점검, 규칙/센티널/오케스트레이터 틱, 웹훅 상태, PII가 마스킹된 `cns_ops_due` 및 프라이버시 필터링된 `8`개의 `cns://` 리소스. |
-| **`owner_readonly`** | `51`개 도구 | 동일한 `51`개 읽기 전용 도구에 더해 루프백 HTTP MCP(`cns mcp serve --transport http`, 토큰별 `allowed_scopes`)를 통한 원격 개인 비서용 소유자 승인 프라이빗 스트림 읽기 접근을 제공합니다. |
+| **`readonly`** | `52`개 도구 | 상태, 리캡(`cns_recap`), 통합 소유자 알림(`cns_attention_summary`), 미션 렌즈 솔루션 프런티어(`cns_frontier_status`), 선언적 토폴로지 및 거부 감사 상태(`cns_topology_status`), 최근 정제된 마이크로 스웜 버스트(`cns_micro_swarm_status`), `PRIV-06` 안전 클라우드 브리프(`cns_cloud_brief`), 에픽 간 프리플라이트 정합성(`cns_preflight_check`), 다음 배치 트리아지(`cns_next_batch`), 백그라운드 체인 상태(`cns_chain_status`), 후속 원장(`cns_followon_list`), 로컬 전략 다이제스트(`cns_strategy_digest`), 앰비언트 피어 상태(`cns_ambient_status`), OpenAPI 스펙 목록(`cns_openapi_list`), 업스트림 드리프트 레이더(`cns_upstream_status`), 원콜 Autopilot 다이제스트(`cns_autopilot_report`), 준비 대기열, 카드 읽기, `O(N)` GraphRAG 메모리 검색(`cns_recall_related`), 백로그 정리·일괄 미리보기 및 자가 하우스키핑 드라이런 계획(`cns_backlog_hygiene`, `cns_bulk_preview`, `cns_housekeep_plan`), 워크트리 레이스 및 병합 감사 상태(`cns_worktree_race_status`, `cns_merge_audit`), 페르소나/팀/워크플로 점검(`cns_personas_catalog`, `cns_teams_list`, `cns_workflows_list`, `cns_workflow_plan`), 모델 라우터 및 스킬 카탈로그 상태(`cns_models_status`, `cns_skills_catalog_search`), 교차 저장소 상태(`cns_cross_repo_status`), `L0..L4` 점검(`cns_mandate_check_change`), Autopilot/반응 트리/스킬 상태, PR 증명 게이트(`cns_check_pr_proof`), 연결된 워크트리 점검, FinOps 리더보드, 더티 워크트리 Diff, 검색, 보드 스냅샷, 신뢰/사용량 점검, 규칙/센티널/오케스트레이터 틱, 웹훅 상태, PII가 마스킹된 `cns_ops_due` 및 프라이버시 필터링된 `8`개의 `cns://` 리소스. |
+| **`owner_readonly`** | `52`개 도구 | 동일한 `52`개 읽기 전용 도구에 더해 루프백 HTTP MCP(`cns mcp serve --transport http`, 토큰별 `allowed_scopes` 교집합; 기본값 `["public"]`)를 통한 원격 개인 비서용 소유자 승인 프라이빗 스트림 읽기 접근을 제공합니다. |
 | **`inbox_only`** | `2`개 도구 | 블라인드 수신(`cns_intake_add`) 및 작성자 한정 해결 종료(`cns_intake_resolve`, `inbox_intake` 계층) — 외부 이메일 브리지, `support@swarmcns.ai` 백오피스, Google Workspace Gemini, 소셜/Slack/Discord 봇 전용이며 모든 `read`, `cos_write`, `execution_claim` 및 `resources/list` 접근을 거부합니다. |
 | **`cos`** *(플러그인 프리셋)* | `94`개 도구 | 격리 수신 및 종료(`cns_intake_add`, `cns_intake_resolve`), 후속 작업 생성 및 트리아지(`cns_followon_add`, `cns_followon_resolve`), 카드 상태 전환(`cns_card_status`), 앰비언트 충돌 어디서나 해결(`cns_ambient_conflict_resolve`), 거버넌스 OpenAPI 호출(`cns_openapi_call`), 격리된 외부 스킬 제안(`cns_skills_propose_external`), 카드/버그/코멘트, 원자적 백로그 승격(`cns_promote_card`), 선택적 `$0` 자가 하우스키핑(`cns_housekeep_run`), 워크트리 GC(`cns_worktree_gc`), 초기화 전 보관 되감기(`cns_rewind_card`), 가역적 카드 보관함/휴지통(`cns_card_archive`/`unarchive`/`trash`/`restore`), `<= 5s` 전역 킬 스위치(`cns_kill_switch_trigger`), 정책 제안, `DEC-*` 해결, `wait-human`, `$0` 회신 초안 및 이메일 작업, 소유자 수신함 지시, 보드 게시, 일시정지/재개, 센티널, 충돌 조정, 회의론자 QA 및 체크포인트 추가. |
 | **`primitives`** | `7`개 도구 | 자율 리드를 위한 경량 프로필(`cns_claim`, `cns_release`, `cns_frontier_status`, `cns_recall_related`, `cns_check_pr_proof`, `cns_request_human_permission`, `cns_usage_record`). |
-| **`full`** | `97`개 도구 | `cns_claim`과 `cns_release` 추가; 형식화된 `effect_class` 및 `outcome_state` 메타데이터와 함께 모든 안전·헌법·할당량 게이트를 적용하며, `HUMAN_ONLY_ESCAPE_TOOLS`는 `8`개 프로필 모두에서 거부됩니다. |
+| **`full`** | `97`개 도구 | `cns_claim`, `cns_release`, 및 `ActionPolicy` 게이트 적용 `cns_micro_swarm_run`(`opt_in=true`가 아니면 기본값 dry-run) 추가; 형식화된 `effect_class` 및 `outcome_state` 메타데이터와 함께 모든 안전·헌법·할당량 게이트를 적용하며, 거부 시 `allowed_profiles` 안내 및 `HUMAN_ONLY_ESCAPE_TOOLS`는 `8`개 프로필 모두에서 거부됩니다. |
 | **`cloud_worker`** | `14`개 도구 | 원격 클라우드 워커용 최소 권한 HTTP MCP 프로필(`cns_cloud_brief` 포함 읽기 `10`개 + gitignore 영역 협업/텔레메트리 쓰기 `4`개; 호스트 워크트리 변경 불가, `local_private` 무조건 거부, 필수 만료 시간 및 카드 연동 자동 폐기). |
 
 - **엄격한 비-Autopilot 제로-택스(Zero-Tax) 기본값 + 선택적 거버넌스:** `/cns-govern` 또는 `cns/mandates.yaml`로 활성화하기 전까지 SwarmCNS는 거버넌스 부담이나 `DOC-19` 알림을 전혀 발생시키지 않습니다(활성화 시 에이전트 불변 `Layer 0.5` 기본 SwarmCNS AI 헌법, 9개 위임 템플릿, 8개 단조 다이얼 및 인과적 의사결정 롤백이 적용됨). [자율 프로젝트 수명 주기 핸드북](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)을 참조하세요.
@@ -685,7 +697,7 @@ python3 cns/epic.py upstream init --dry-run
 python3 cns/epic.py upstream status --json
 python3 cns/epic.py upstream check --dry-run --json
 
-# 적응형 인텔리전스, 1-명령 MCP 설정, 에픽 분할, Pod 복구, 암호화 레플리카 및 ship-check (v2.14.0)
+# 적응형 인텔리전스, 1-명령 MCP 설정, 에픽 분할, Pod 복구, 암호화 레플리카 및 ship-check
 cns mcp setup --dry-run
 cns ship-check --audit-bloat
 cns epic split specs/EPIC_001_APP --into 2 --dry-run
@@ -695,13 +707,19 @@ cns replica status
 cns sim-lab --suite adaptive --json
 cns sim-scale --tier c --adaptive --chaos
 
-# 미션 렌즈, 블라인드 리뷰, 액션 정책, A2A 브리지, 멀티랩 조합, 재배치 및 Pod 계획 (v2.13.0)
+# 미션 렌즈, 블라인드 리뷰, 액션 정책, A2A 브리지, 멀티랩 조합, 재배치 및 Pod 계획
 cns frontier status --gaps
 cns approve-action --list
 cns lane-check --json
 cns models --compose --json
 cns storage relocate EPIC_001_APP --to-mount pod-1 --dry-run
 cns pod plan --agents 1500
+
+# 이식 가능한 Kubernetes 및 플러그인형 DeployTarget SPI
+cns deploy targets
+cns deploy run --target k8s --op validate --namespace swarmcns
 ```
+
+9개 기능 도메인 전체는 **[기능 디렉터리](../../docs/CAPABILITIES.md)**에서, 사용자 지정 배포 어댑터는 **[DeployTarget SPI](../../docs/DEPLOY_TARGET_SPI.md)**에서 확인하세요.
 
 [↑ 맨 위로](#목차)
