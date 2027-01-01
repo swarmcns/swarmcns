@@ -534,7 +534,7 @@ def is_disposable_temp_repo_path(path: Path | str) -> bool:
                 return True
         parts = [seg.lower() for seg in norm.split("/") if seg]
         for seg in parts:
-            if seg.startswith("pytest-of-") or seg in ("scratch", ".pytest_cache"):
+            if seg.startswith("pytest-of-") or seg in ("scratch", ".pytest_cache", ".cns-worktrees", ".eos-worktrees"):
                 return True
     return False
 
@@ -1028,6 +1028,8 @@ def auto_register_repo(
     session_id: str | None = None,
     workstream: str | None = None,
     allow_temp: bool | None = None,
+    active_days: float = DEFAULT_ACTIVE_PORTFOLIO_DAYS,
+    preserve_activity_group: bool = False,
 ) -> dict[str, Any]:
     """Upsert repository metadata into ``0o600`` ``~/.cns/portfolio.yaml``.
 
@@ -1072,7 +1074,6 @@ def auto_register_repo(
     runtime_kind = _detect_runtime_kind(root)
     detected_deps = _detect_repo_deps(root)
     last_seen = _utc_iso(now)
-    group = _classify_repo_activity_group(root, last_seen=last_seen, now_ts=now)
 
     clean_ide = cns_secret_patterns.redact_secrets(str(ide_client or "").strip())[:48]
     clean_chat = cns_secret_patterns.redact_secrets(str(chat_title or "").strip())[:160]
@@ -1111,6 +1112,17 @@ def auto_register_repo(
             if idx != existing_idx
         }
         prev = entries[existing_idx] if existing_idx is not None else {}
+        existing_last_seen = str(prev.get("last_seen") or "")
+        prev_group = str(prev.get("group") or "").strip().lower()
+        if preserve_activity_group and prev_group in ("active", "dormant"):
+            group = prev_group
+        else:
+            group = _classify_repo_activity_group(
+                root,
+                last_seen=existing_last_seen,
+                now_ts=now,
+                active_days=active_days,
+            )
         if slug is not None and str(slug).strip():
             desired_slug = _sanitize_slug_token(str(slug))
             eff_slug = _unique_slug(desired_slug, used_slugs, canon_str)
@@ -1293,6 +1305,7 @@ def scan_portfolio_repos(
                     global_home=global_home,
                     now_ts=now,
                     allow_temp=allow_temp,
+                    active_days=active_days,
                 )
                 if reg.get("ok") and not reg.get("skipped") and isinstance(reg.get("entry"), dict):
                     rec["slug"] = str(reg["entry"].get("slug") or rec["slug"])

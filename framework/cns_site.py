@@ -48,7 +48,7 @@ from typing import Any, Mapping
 
 import yaml
 
-from _atomic import atomic_write_json, atomic_write_text, read_text_safe
+from _atomic import atomic_write_json, atomic_write_text, read_bytes_safe, read_text_safe
 import cns_version
 from cns_version import CNS_VERSION
 import cns_board
@@ -3295,6 +3295,12 @@ def render_site_html(
     eff_finops_auto_ingest_enabled = cns_config.DEFAULT_FINOPS_AUTO_INGEST_ENABLED
     eff_finops_auto_ingest_cooldown_minutes = cns_config.DEFAULT_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES
     eff_finops_billing_mode = "api"
+    eff_decisions_config: dict[str, Any] = {
+        "shadow_mode": True,
+        "default_egress_rank": "local_only",
+        "enabled": True,
+        "provider": "fallback",
+    }
     if meta.get("repo_root"):
         try:
             _rr_cfg = cns_config.load_repo_config(repo_root=Path(meta["repo_root"]))
@@ -3307,6 +3313,14 @@ def render_site_html(
                 )
             )
             eff_finops_billing_mode = _resolve_repo_finops_billing_mode(meta["repo_root"], cfg_dict=_rr_cfg)
+            if isinstance(_rr_cfg, Mapping) and isinstance(_rr_cfg.get("decisions"), Mapping):
+                _dec_cfg = _rr_cfg["decisions"]
+                eff_decisions_config = {
+                    "shadow_mode": bool(_dec_cfg.get("shadow_mode", True)),
+                    "default_egress_rank": str(_dec_cfg.get("default_egress_rank") or "local_only").strip().lower() or "local_only",
+                    "enabled": bool(_dec_cfg.get("enabled", True)),
+                    "provider": str(_dec_cfg.get("provider") or "fallback").strip().lower() or "fallback",
+                }
         except Exception:
             eff_finops_auto_ingest_enabled = cns_config.DEFAULT_FINOPS_AUTO_INGEST_ENABLED
             eff_finops_auto_ingest_cooldown_minutes = cns_config.DEFAULT_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES
@@ -3456,6 +3470,9 @@ def render_site_html(
         "attention_api": f"{prefix}/attention" if is_live else None,
         "attention_resolve_api": f"{prefix}/attention/resolve" if is_write else None,
         "recap_api": f"{prefix}/recap" if is_live else None,
+        "recap_action_api": f"{prefix}/recap/action" if is_write else None,
+        "focus_ide_api": f"{prefix}/local/focus-ide" if is_write else None,
+        "decisions_config": eff_decisions_config,
         "workstreams_api": f"{prefix}/workstreams" if is_live else None,
         "session_find_api": f"{prefix}/sessions/find" if is_live else None,
         "kanban_api": f"{prefix}/kanban.json" if is_live else None,
@@ -15085,11 +15102,12 @@ class _RepoContext:
         todo_total = 0
         total_cards = 0
         specs_dir = self.repo_root / "specs"
+        sidecar_ok, sidecar_map = _load_merged_sidecar_scope_map(self.repo_root)
         terminal_statuses = {"complete", "completed", "done", "shipped", "archived", "cancelled", "canceled"}
         done_statuses = {"done", "completed", "complete", "moved", "dropped", "archived", "cancelled", "canceled"}
         active_statuses = {"in_progress", "claimed", "active", "review", "verifying"}
         blocked_statuses = {"blocked", "wait-human", "wait_human", "awaiting_owner", "waiting_human"}
-        if specs_dir.is_dir():
+        if specs_dir.is_dir() and (sidecar_ok or not excl_local_priv):
             try:
                 with os.scandir(str(specs_dir)) as it:
                     entries = sorted(
@@ -15119,16 +15137,21 @@ class _RepoContext:
                         is_priv_ep = True
                 except Exception:  # noqa: BLE001
                     pass
+                ep_rel = f"specs/{ent.name}"
+                ep_sc_override = _sidecar_scope_lookup(sidecar_map, ep_rel) if sidecar_ok else "local_private"
+                if ep_sc_override == "local_private":
+                    is_priv_ep = True
                 if excl_local_priv and is_priv_ep:
                     continue
                 ep_title = ent.name
                 ep_status = "active"
                 ep_scope = "local_private" if is_priv_ep else "public"
+                if ep_sc_override and ep_sc_override != "public" and ep_scope == "public":
+                    ep_scope = ep_sc_override
                 ep_md = meta_dir / "EPIC.md"
                 if ep_md.is_file() and not ep_md.is_symlink():
                     try:
-                        with open(str(ep_md), "r", encoding="utf-8", errors="replace") as f:
-                            head = f.read(1536)
+                        head = read_bytes_safe(ep_md, max_bytes=1536).decode("utf-8", errors="replace")
                         if head.startswith("---"):
                             fm_end = head.find("\n---", 3)
                             if fm_end > 0:
@@ -15138,13 +15161,13 @@ class _RepoContext:
                                     ep_status = str(fm.get("status") or ep_status).strip().lower()
                                     raw_vis = str(fm.get("visibility") or "").strip().lower()
                                     raw_sc = str(fm.get("scope_id") or "").strip().lower()
-                                    if fm.get("private") is True or fm.get("is_private") is True or raw_vis in ("local_private", "private", "restricted"):
+                                    if fm.get("private") is True or fm.get("is_private") is True or fm.get("local_private") is True or raw_vis in ("local_private", "private", "restricted"):
                                         is_priv_ep = True
                                         ep_scope = "local_private"
-                                    elif raw_sc:
-                                        ep_scope = raw_sc
-                                    elif raw_vis in ("repo_private", "public"):
-                                        ep_scope = raw_vis
+                                    elif raw_sc and raw_sc != "public":
+                                        ep_scope = raw_sc if ep_scope == "public" else ep_scope
+                                    elif raw_vis and raw_vis != "public":
+                                        ep_scope = raw_vis if ep_scope == "public" else ep_scope
                     except Exception:  # noqa: BLE001
                         continue
                 if pub_only_excl and ep_scope != "public":
@@ -15163,17 +15186,53 @@ class _RepoContext:
                             for went in wit:
                                 if not went.name.endswith(".md") or not went.is_file(follow_symlinks=False):
                                     continue
-                                ep_total += 1
+                                card_rel = f"{ep_rel}/{meta_dir.name}/work/{went.name}"
+                                card_scope = ep_scope
+                                card_sc_ov = _sidecar_scope_lookup(sidecar_map, card_rel) if sidecar_ok else "local_private"
+                                if card_sc_ov and card_sc_ov != "public":
+                                    card_scope = card_sc_ov if card_scope == "public" or card_sc_ov == "local_private" else card_scope
                                 c_st = "todo"
                                 try:
-                                    with open(went.path, "r", encoding="utf-8", errors="replace") as wf:
-                                        whead = wf.read(640)
-                                    for ln in whead.splitlines()[:25]:
-                                        if ln.startswith("status:"):
-                                            c_st = ln.split(":", 1)[1].strip().strip("\"'").lower()
-                                            break
-                                except OSError:
-                                    pass
+                                    whead = read_bytes_safe(Path(went.path), max_bytes=1536).decode("utf-8", errors="replace")
+                                    if whead.startswith("---"):
+                                        w_end = whead.find("\n---", 3)
+                                        if w_end > 0:
+                                            wfm = cns_config.yaml_safe_load(whead[3:w_end]) or {}
+                                            if isinstance(wfm, dict):
+                                                c_st = str(wfm.get("status") or c_st).strip().strip("\"'").lower()
+                                                w_vis = str(wfm.get("visibility") or "").strip().lower()
+                                                w_sc_id = str(wfm.get("scope_id") or "").strip().lower()
+                                                w_sc_fb = str(wfm.get("scope") or "").strip().lower()
+                                                w_sc = (
+                                                    w_sc_id
+                                                    if w_sc_id
+                                                    else (
+                                                        w_sc_fb
+                                                        if w_sc_fb and re.fullmatch(r"[a-z][a-z0-9_:-]{0,63}", w_sc_fb)
+                                                        else ""
+                                                    )
+                                                )
+                                                if (
+                                                    wfm.get("private") is True
+                                                    or wfm.get("is_private") is True
+                                                    or wfm.get("local_private") is True
+                                                    or w_vis in ("local_private", "private", "restricted")
+                                                    or w_sc == "local_private"
+                                                ):
+                                                    card_scope = "local_private"
+                                                elif w_sc and w_sc != "public" and card_scope == "public":
+                                                    card_scope = w_sc
+                                                elif w_vis and w_vis != "public" and card_scope == "public":
+                                                    card_scope = w_vis
+                                except Exception:  # noqa: BLE001
+                                    continue
+                                if excl_local_priv and card_scope == "local_private":
+                                    continue
+                                if pub_only_excl and card_scope != "public":
+                                    continue
+                                if not eff_viewer.can_see(card_scope):
+                                    continue
+                                ep_total += 1
                                 if c_st in done_statuses:
                                     ep_done += 1
                                 elif c_st in active_statuses:
@@ -15311,13 +15370,21 @@ class _RepoContext:
                 self._schedule_bg_overview_refresh(viewer=eff_viewer)
                 return stale_entry
 
-            # Check if a warm snapshot is already in memory before doing a cold fast-path or full build
+            # Check if a warm, fresh snapshot is already in memory before doing a cold fast-path or full build
             warm_snap_entry: dict[str, Any] | None = None
             if use_cache:
+                cur_snap_sig = self._compute_repo_snapshot_sig(viewer=eff_viewer, bypass_memo=False)
+                now_ov = time.monotonic()
                 with self.lock:
                     cand = self.cache.get(viewer_cache_key)
                     if cand is not None and cand.get("snapshot") is not None:
-                        warm_snap_entry = dict(cand)
+                        cand_age = now_ov - float(cand.get("ts", 0.0))
+                        sig_ok = (
+                            (cur_snap_sig is not None and cand.get("repo_sig") == cur_snap_sig)
+                            or (cur_snap_sig is None and cand_age < self.cache_ttl_seconds)
+                        )
+                        if sig_ok and cand_age < self.cache_ttl_seconds:
+                            warm_snap_entry = dict(cand)
 
             if allow_stale_when_busy and (not force) and warm_snap_entry is None:
                 fast_snap = self._build_fast_overview_payload(eff_viewer, _eff_excl)
@@ -26105,6 +26172,13 @@ def create_live_server(
                 return
 
             if route_path == "/api/local/focus-ide":
+                if self.headers.get("X-Forwarded-For") or self.headers.get("Forwarded"):
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "proxied_request_rejected", "message": "IDE focus rejects proxied requests."},
+                        cache_control="no-store",
+                    )
+                    return
                 client_ip = str(self.client_address[0] if getattr(self, "client_address", None) else "").strip()
                 if client_ip not in _LOCALHOST_IPS:
                     self._send_json(
@@ -26187,7 +26261,8 @@ def create_live_server(
                     return
                 uris = _build_ide_uri_links(resolved_repo)
                 app_name = str(ide_spec["app"])
-                argv = ["open", "-a", app_name, str(resolved_repo)]
+                open_bin = "/usr/bin/open" if os.path.isfile("/usr/bin/open") else "open"
+                argv = [open_bin, "-a", app_name, str(resolved_repo)]
                 dry_run = bool(body.get("dry_run", False))
                 launched = False
                 launch_reason = "dry_run" if dry_run else ""
@@ -26225,6 +26300,10 @@ def create_live_server(
                     return
                 if not self._check_csrf(ctx):
                     return
+                rv_recap = self._resolve_request_viewer_or_400(ctx)
+                if rv_recap is None:
+                    return
+                req_viewer_recap, req_excl_recap = rv_recap
                 body = self._read_json_body()
                 if body is None:
                     return
@@ -26239,7 +26318,7 @@ def create_live_server(
                         cache_control="no-store",
                     )
                     return
-                action_kind = str(body.get("action_kind") or body.get("kind") or "directive").strip().lower()
+                action_kind = str(body.get("action_kind") or body.get("action") or body.get("kind") or "directive").strip().lower()
                 if action_kind not in _RECAP_ACTION_KINDS:
                     self._send_json(
                         400,
@@ -26253,6 +26332,10 @@ def create_live_server(
                     )
                     return
                 local_ident, actor_handle = ctx.resolve_local_actor(body, keys=("by", "by_handle", "from_agent", "author"))
+                eff_recap_cfg = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root)
+                is_mu_recap = cns_config.is_multi_user_mode(eff_recap_cfg)
+                local_role_recap = str(local_ident.get("role") or ("leader" if not is_mu_recap else "unknown")).strip().lower()
+                recap_sender_type = "human_owner" if local_role_recap == "leader" else "human_collaborator"
                 target_epic = str(body.get("epic") or "").strip()
                 target_session = str(body.get("session_id") or body.get("session") or "").strip()
                 target_card = str(body.get("card") or "").strip()
@@ -26260,8 +26343,14 @@ def create_live_server(
                 action_title = str(body.get("title") or "").strip() or (
                     f"{action_kind.title()}: {target_epic or target_card or 'recap action'}"
                 )
-                if ctx.exclude_private and (target_epic or target_card):
-                    priv_reason = _card_access_forbidden_reason(ctx, target_epic, target_card)
+                if (req_excl_recap or ctx.exclude_private) and (target_epic or target_card):
+                    priv_reason = _card_access_forbidden_reason(
+                        ctx,
+                        target_epic,
+                        target_card,
+                        exclude_private=bool(req_excl_recap or ctx.exclude_private),
+                        viewer=req_viewer_recap,
+                    )
                     if priv_reason:
                         self._send_json(403, {"ok": False, "error": "forbidden_path", "message": priv_reason}, cache_control="no-store")
                         return
@@ -26396,7 +26485,7 @@ def create_live_server(
                             tool="dashboard",
                             epic=target_epic or None,
                             card=target_card or None,
-                            sender_type="human_owner",
+                            sender_type=recap_sender_type,
                         )
                         handled_by = "core_board_offline_note"
                 elif action_kind == "resolve":
@@ -26421,7 +26510,7 @@ def create_live_server(
                         tool="dashboard",
                         epic=target_epic or None,
                         card=target_card or None,
-                        sender_type="human_owner",
+                        sender_type=recap_sender_type,
                     )
                     result_entry = {"ack": ack_res, "note": note_res}
                     handled_by = "core_resolve"
@@ -26431,6 +26520,8 @@ def create_live_server(
                     eff_msg = action_msg or (f"[{action_kind.upper()}] {action_title}" if action_kind in ("pause", "resume") else action_title)
                     post_kw: dict[str, Any] = {
                         "from_agent": actor_handle,
+                        "user": actor_handle,
+                        "uid": str(local_ident.get("uid") or "").strip() or None,
                         "to": f"epic:{target_epic}" if target_epic else "@all",
                         "message": eff_msg,
                         "kind": eff_kind,
@@ -26438,7 +26529,7 @@ def create_live_server(
                         "tool": "dashboard",
                         "epic": target_epic or None,
                         "card": target_card or None,
-                        "sender_type": "human_owner",
+                        "sender_type": recap_sender_type,
                         "allow_offline": True,
                     }
                     post_sig = inspect.signature(cns_board.post_message)

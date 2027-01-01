@@ -7297,12 +7297,13 @@
 
   function buildSafeIdeUri(scheme, rawPath) {
     const sch = String(scheme || "").toLowerCase();
-    if (sch !== "cursor" && sch !== "vscode") return "";
+    if (sch !== "cursor" && sch !== "vscode" && sch !== "windsurf") return "";
     const p = String(rawPath || "").trim();
     if (!p || p.includes("..") || p.includes("\u0000") || p.includes("\\")) return "";
     const norm = _normalizePosixPath(p);
     if (!norm.startsWith("/")) return "";
-    return `${sch}://file${encodeURI(norm)}`;
+    const encoded = norm.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+    return `${sch}://file${encoded}`;
   }
 
   async function focusLocalIde(ideName, opts) {
@@ -7315,7 +7316,7 @@
       ? RUNTIME.focus_ide_api
       : "/api/local/focus-ide";
     if (!RUNTIME || !RUNTIME.writable || !RUNTIME.csrf_token || typeof fetch !== "function") {
-      const fallbackScheme = matchedIde === "Cursor" ? "cursor" : (matchedIde === "Windsurf" ? "vscode" : "");
+      const fallbackScheme = matchedIde === "Cursor" ? "cursor" : (matchedIde === "Windsurf" ? "windsurf" : "");
       const uri = fallbackScheme ? buildSafeIdeUri(fallbackScheme, repoPath) : "";
       if (uri && _HAS_WINDOW && typeof window.open === "function") {
         window.open(uri, "_self");
@@ -7439,11 +7440,24 @@
     if (!banner) return;
     while (banner.firstChild) banner.removeChild(banner.firstChild);
     const meta = (SNAP && SNAP.meta) || {};
+    const rawLatest = (SNAP && SNAP.latest_installed_version)
+      || (RUNTIME && RUNTIME.latest_installed_version)
+      || meta.latest_installed_version;
+    const latestObj = (rawLatest && typeof rawLatest === "object") ? rawLatest : null;
     const latest = String(
-      (RUNTIME && RUNTIME.latest_installed_version) || meta.latest_installed_version || ""
+      (latestObj && (latestObj.latest_version || latestObj.version))
+      || (typeof rawLatest === "string" ? rawLatest : "")
+      || ""
     ).trim();
-    const current = String(meta.cns_version || "").trim();
-    const isVendored = String(meta.runtime || "").toLowerCase() === "vendored" || Boolean(meta.upgrade_available || (RUNTIME && RUNTIME.upgrade_available));
+    const current = String(
+      (latestObj && latestObj.current_version)
+      || meta.cns_version
+      || (RUNTIME && RUNTIME.cns_version)
+      || ""
+    ).trim();
+    const dictUpgradeAvail = Boolean(latestObj && latestObj.available && latestObj.upgrade_available);
+    const isVendored = String(meta.runtime || "").toLowerCase() === "vendored"
+      || Boolean(meta.upgrade_available || (RUNTIME && RUNTIME.upgrade_available) || dictUpgradeAvail);
     const shouldShow = Boolean(
       !state.vendoredUpgradeDismissed && latest && current && latest !== current && isVendored
     );
@@ -36962,9 +36976,10 @@ cns board search "SummaryRecord"</code></pre>
       metaEl.hidden = true;
       return;
     }
+    const provObj = (data.provenance && typeof data.provenance === "object") ? data.provenance : {};
     const meta = _resolveSessionDisplayMeta(Object.assign({}, data, {
-      title: data.chat_title || data.title || "",
-      epic_id: data.epic_id || (data.scope_type === "epic" ? data.scope_id : ""),
+      title: data.headline || data.chat_title || data.title || "",
+      epic_id: data.epic_id || provObj.epic_id || (data.scope_type === "epic" ? data.scope_id : ""),
     }));
     metaEl.hidden = false;
     const headlineEl = _makeSafeEl("div", "recap-meta-headline", meta.headline);
@@ -37031,13 +37046,23 @@ cns board search "SummaryRecord"</code></pre>
   }
 
   function _renderRecapSection4Dom(card, secData, sections, ctx) {
-    const struct = (sections && typeof sections.specs_artifacts_swarms === "object")
-      ? sections.specs_artifacts_swarms
-      : (secData && typeof secData === "object" ? secData : {});
-    const specs = Array.isArray(struct.specs) ? struct.specs : [];
+    const topStruct = (ctx && typeof ctx === "object" && ctx.specs_artifacts_swarms && typeof ctx.specs_artifacts_swarms === "object")
+      ? ctx.specs_artifacts_swarms
+      : (state.recapData && typeof state.recapData.specs_artifacts_swarms === "object" && state.recapData.specs_artifacts_swarms
+        ? state.recapData.specs_artifacts_swarms
+        : null);
+    const struct = topStruct
+      || ((sections && typeof sections.specs_artifacts_swarms === "object")
+        ? sections.specs_artifacts_swarms
+        : (secData && typeof secData === "object" ? secData : {}));
+    const specs = Array.isArray(struct.specs_written)
+      ? struct.specs_written
+      : (Array.isArray(struct.specs) ? struct.specs : []);
     const artifacts = Array.isArray(struct.artifacts) ? struct.artifacts : [];
     const swarms = Array.isArray(struct.swarms) ? struct.swarms : [];
-    const commits = Array.isArray(struct.commits) ? struct.commits : [];
+    const commits = (struct.commit_summary && Array.isArray(struct.commit_summary.commits))
+      ? struct.commit_summary.commits
+      : (Array.isArray(struct.commits) ? struct.commits : []);
     const rawItems = Array.isArray(secData && secData.items) ? secData.items : [];
     let renderedAny = false;
 
@@ -37049,7 +37074,9 @@ cns board search "SummaryRecord"</code></pre>
       list.forEach((entry) => {
         const li = _makeSafeEl("li", "");
         if (entry && typeof entry === "object") {
-          const text = String(entry.title || entry.label || entry.path || entry.id || "");
+          const text = String(
+            entry.headline || entry.chat_title || entry.session_id || entry.title || entry.label || entry.path || entry.id || ""
+          );
           if (entry.kind && entry.target) {
             const btn = _makeSafeEl("button", "recap-inline-link", text);
             btn.type = "button";
@@ -37109,7 +37136,10 @@ cns board search "SummaryRecord"</code></pre>
     state.recapActionBusy = true;
     renderRecapDrawerDom();
     try {
+      const effActionKind = String(p.action_kind || p.action || p.kind || "directive");
       const payload = Object.assign({}, p, {
+        action_kind: effActionKind,
+        action: p.action || effActionKind,
         confirmed: true,
         repo_id: getActiveRepoId(),
         epic: p.epic || (state.recapTarget && state.recapTarget.epic) || "",
@@ -37205,6 +37235,7 @@ cns board search "SummaryRecord"</code></pre>
         if (!Array.isArray(data.action_proposals)) data.action_proposals = [];
         data.action_proposals.unshift({
           id: `prop-${Date.now()}`,
+          action_kind: "note",
           action: "note",
           title: t("recap.action_title_default"),
           summary: note,
@@ -37279,7 +37310,10 @@ cns board search "SummaryRecord"</code></pre>
         if (data.title && !_isBareUuid(data.title)) {
           bodyEl.appendChild(_makeSafeEl("div", "attention-drawer-item-title", String(data.title)));
         }
-        const ctx = { epic: String(data.epic_id || (data.scope_type === "epic" ? data.scope_id : "") || "") };
+        const ctx = {
+          epic: String(data.epic_id || (data.provenance && data.provenance.epic_id) || (data.scope_type === "epic" ? data.scope_id : "") || ""),
+          specs_artifacts_swarms: data.specs_artifacts_swarms,
+        };
         const sections = data.sections && typeof data.sections === "object" ? data.sections : {};
         _RECAP_SECTION_ORDER.forEach((secDef, idx) => {
           const secData = sections[secDef.key] || {};

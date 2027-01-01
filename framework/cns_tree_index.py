@@ -96,6 +96,8 @@ _MAX_BODY_HEAD_CHARS = 1200
 _EPIC_META_DIRS: tuple[str, ...] = ("_cns", "_eos")
 _STANDARD_CONTAINER_DIRS: tuple[str, ...] = (
     "specs",
+    "specs/INCOMPLETE",
+    "specs/INCOMPLETE/IN-PROCESS",
     "internal/specs",
     "epics",
     "streams",
@@ -129,6 +131,7 @@ _PRIVACY_ACL_LOCAL_DIRS: tuple[str, ...] = (".cns-local", ".eos-local")
 _PRIVACY_POLICY_SUBDIRS: tuple[str, ...] = ("cns/policies", "eos/policies")
 
 _SAFE_EPIC_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+_SCOPE_ID_TOKEN_RE = re.compile(r"^[a-z][a-z0-9_:-]{0,63}$")
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _FRONTMATTER_KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
 _STREAM_PATH_LINE_RE = re.compile(r"^\s*(?:-\s*)?path\s*:\s*(.+?)\s*$")
@@ -371,9 +374,9 @@ def compute_privacy_acl_sig(repo_root: Path | str) -> str:
     return h.hexdigest()
 
 
-def _extract_stream_paths_from_yaml(path: Path) -> list[str]:
-    """Best-effort pure-stdlib extraction of stream directory paths from YAML."""
-    out: list[str] = []
+def _extract_stream_entries_from_yaml(path: Path) -> list[tuple[str, str, bool]]:
+    """Best-effort pure-stdlib extraction of ``(path, scope_id, is_private)`` stream entries from YAML."""
+    out: list[tuple[str, str, bool]] = []
     if path.is_symlink() or not path.is_file():
         return out
     try:
@@ -385,48 +388,113 @@ def _extract_stream_paths_from_yaml(path: Path) -> list[str]:
     in_streams = False
     in_paths_list = False
     streams_indent = 0
+    item_indent = -1
     paths_indent = 0
+    cur_paths: list[str] = []
+    cur_meta: dict[str, str] = {}
+
+    def _flush_item() -> None:
+        if not cur_paths:
+            return
+        vis = str(cur_meta.get("visibility") or "").strip().lower()
+        sc_id = str(cur_meta.get("scope_id") or "").strip().lower()
+        sc_fb = str(cur_meta.get("scope") or "").strip().lower()
+        sc = sc_id if sc_id else (sc_fb if sc_fb and _SCOPE_ID_TOKEN_RE.match(sc_fb) else "")
+        priv = str(cur_meta.get("private") or "").strip().lower() in ("true", "1", "yes")
+        local_priv = str(cur_meta.get("local_private") or "").strip().lower() in ("true", "1", "yes")
+        if local_priv or vis == "local_private" or sc == "local_private":
+            eff_sc, eff_priv = "local_private", True
+        elif priv or vis == "private":
+            eff_sc, eff_priv = "local_private", True
+        elif sc and sc != "public":
+            eff_sc, eff_priv = sc, True
+        elif vis and vis != "public":
+            eff_sc, eff_priv = vis, True
+        else:
+            eff_sc, eff_priv = "public", False
+        for p in cur_paths:
+            norm = _normalize_safe_rel_dir(p)
+            if norm:
+                out.append((norm, eff_sc, eff_priv))
+
     for line in raw.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
         indent = len(line) - len(line.lstrip(" "))
         if stripped in ("streams:", '"streams":', "'streams':"):
+            _flush_item()
+            cur_paths = []
+            cur_meta = {}
             in_streams = True
             in_paths_list = False
             streams_indent = indent
+            item_indent = -1
             continue
         if in_streams and indent <= streams_indent and not stripped.startswith("-"):
+            _flush_item()
+            cur_paths = []
+            cur_meta = {}
             in_streams = False
             in_paths_list = False
+            item_indent = -1
             continue
         if not in_streams:
             continue
-        m_inline = _STREAM_PATHS_INLINE_RE.match(line)
-        if m_inline:
-            for part in m_inline.group(1).split(","):
-                cleaned = part.strip().strip("'\"")
-                if cleaned:
-                    out.append(cleaned)
+        if stripped.startswith("- ") and (item_indent == -1 or indent <= item_indent) and not in_paths_list:
+            _flush_item()
+            cur_paths = []
+            cur_meta = {}
+            item_indent = indent
             in_paths_list = False
-            continue
-        if stripped.startswith("paths:") and stripped == "paths:":
-            in_paths_list = True
-            paths_indent = indent
+            after_dash = stripped[2:].strip()
+            m_kv = _FRONTMATTER_KV_RE.match(after_dash)
+            if m_kv:
+                k = m_kv.group(1).strip().lower()
+                v = m_kv.group(2).strip().strip("'\"")
+                if k == "path" and v:
+                    cur_paths.append(v)
+                elif k in ("visibility", "scope_id", "scope", "private", "local_private"):
+                    cur_meta[k] = v
             continue
         if in_paths_list:
             if indent > paths_indent:
                 m_item = _STREAM_PATHS_ITEM_RE.match(line)
                 if m_item:
-                    out.append(m_item.group(2).strip())
+                    cur_paths.append(m_item.group(2).strip())
                 continue
             in_paths_list = False
+        m_inline = _STREAM_PATHS_INLINE_RE.match(line)
+        if m_inline:
+            for part in m_inline.group(1).split(","):
+                cleaned = part.strip().strip("'\"")
+                if cleaned:
+                    cur_paths.append(cleaned)
+            in_paths_list = False
+            continue
+        if stripped == "paths:":
+            in_paths_list = True
+            paths_indent = indent
+            continue
         m_single = _STREAM_PATH_LINE_RE.match(line)
         if m_single:
             val = m_single.group(1).strip().strip("'\"")
             if val:
-                out.append(val)
+                cur_paths.append(val)
+            continue
+        m_kv = _FRONTMATTER_KV_RE.match(stripped)
+        if m_kv:
+            k = m_kv.group(1).strip().lower()
+            v = m_kv.group(2).strip().strip("'\"")
+            if k in ("visibility", "scope_id", "scope", "private", "local_private"):
+                cur_meta[k] = v
+    _flush_item()
     return out
+
+
+def _extract_stream_paths_from_yaml(path: Path) -> list[str]:
+    """Best-effort pure-stdlib extraction of stream directory paths from YAML."""
+    return [p for p, _sc, _pr in _extract_stream_entries_from_yaml(path)]
 
 
 def _normalize_safe_rel_dir(raw: str) -> str | None:
@@ -439,9 +507,9 @@ def _normalize_safe_rel_dir(raw: str) -> str | None:
     return "/".join(parts)
 
 
-def _configured_stream_rel_paths(root: Path) -> list[str]:
-    rels: list[str] = []
-    seen: set[str] = set()
+def _configured_stream_entries(root: Path) -> list[tuple[str, str, bool]]:
+    """Return deduplicated ``(rel_dir, scope_id, is_private)`` entries across repo & local stream configs."""
+    by_rel: dict[str, tuple[str, bool]] = {}
     cfg_files = (
         root / "cns" / "cns_repo_config.yaml",
         root / "eos" / "eos_repo_config.yaml",
@@ -451,12 +519,42 @@ def _configured_stream_rel_paths(root: Path) -> list[str]:
         root / ".eos-local" / "eos_local_streams.yaml",
     )
     for cfg in cfg_files:
-        for raw_p in _extract_stream_paths_from_yaml(cfg):
-            norm = _normalize_safe_rel_dir(raw_p)
-            if norm and norm not in seen:
-                seen.add(norm)
-                rels.append(norm)
-    return rels
+        for norm, sc, is_priv in _extract_stream_entries_from_yaml(cfg):
+            prev = by_rel.get(norm)
+            if prev is None:
+                by_rel[norm] = (sc, is_priv)
+            else:
+                prev_sc, prev_priv = prev
+                if prev_sc == "local_private" or sc == "local_private":
+                    by_rel[norm] = ("local_private", True)
+                elif is_priv and not prev_priv:
+                    by_rel[norm] = (sc, True)
+                elif sc != "public" and prev_sc == "public":
+                    by_rel[norm] = (sc, True)
+    return [(p, sc, is_priv) for p, (sc, is_priv) in by_rel.items()]
+
+
+def _configured_stream_rel_paths(root: Path) -> list[str]:
+    return [p for p, _sc, _pr in _configured_stream_entries(root)]
+
+
+def _match_stream_scope(
+    rel_path: str, stream_entries: Sequence[tuple[str, str, bool]]
+) -> tuple[str, bool]:
+    """Return strictest matching ``(scope_id, is_private)`` for ``rel_path`` by prefix."""
+    norm = rel_path.replace("\\", "/").strip("/")
+    best_len = -1
+    best_sc = "public"
+    best_priv = False
+    for s_rel, sc, is_priv in stream_entries:
+        if norm == s_rel or norm.startswith(s_rel + "/"):
+            if sc == "local_private":
+                return "local_private", True
+            if len(s_rel) > best_len or (len(s_rel) == best_len and is_priv and not best_priv):
+                best_len = len(s_rel)
+                best_sc = sc
+                best_priv = is_priv
+    return best_sc, best_priv
 
 
 def _is_private_rel_path(rel_path: str) -> bool:
@@ -524,17 +622,23 @@ def _infer_scope_and_privacy(
     parent_scope: str = "public",
 ) -> tuple[str, bool]:
     vis = str(meta.get("visibility") or "").strip().lower()
-    scope_raw = str(meta.get("scope_id") or meta.get("scope") or "").strip().lower()
+    scope_id_raw = str(meta.get("scope_id") or "").strip().lower()
+    scope_fb_raw = str(meta.get("scope") or "").strip().lower()
+    scope_raw = scope_id_raw if scope_id_raw else (scope_fb_raw if scope_fb_raw and _SCOPE_ID_TOKEN_RE.match(scope_fb_raw) else "")
     priv_flag = str(meta.get("private") or "").strip().lower() in ("true", "1", "yes")
     local_priv_flag = str(meta.get("local_private") or "").strip().lower() in ("true", "1", "yes")
-    if parent_private or local_priv_flag or vis == "local_private" or scope_raw == "local_private":
+    if local_priv_flag or vis == "local_private" or scope_raw == "local_private":
+        return "local_private", True
+    if parent_scope == "local_private" or (parent_private and parent_scope in ("", "public", "local_private")):
         return "local_private", True
     if _is_private_rel_path(rel_path):
         return "local_private", True
     if priv_flag or vis == "private":
         return "local_private", True
-    if vis == "repo_private" or scope_raw == "repo_private":
-        return "repo_private", True
+    if scope_raw and scope_raw != "public":
+        return scope_raw, True
+    if vis and vis != "public":
+        return vis, True
     if parent_scope and parent_scope != "public":
         return parent_scope, True
     return "public", False
@@ -880,6 +984,8 @@ def _parse_single_epic(
     meta_name: str,
     *,
     include_evidence: bool,
+    stream_scope: str = "public",
+    stream_private: bool = False,
 ) -> tuple[EpicEntry, list[ItemEntry]]:
     rel_epic = epic_dir.relative_to(root_res).as_posix()
     meta_dir = epic_dir / meta_name
@@ -892,7 +998,9 @@ def _parse_single_epic(
     fm, ep_title, ep_body = _parse_frontmatter_and_head(epic_md)
     epic_id = fm.get("id") or fm.get("epic_id") or epic_dir.name
     ep_status = fm.get("status") or "active"
-    ep_scope, ep_priv = _infer_scope_and_privacy(fm, rel_epic)
+    ep_scope, ep_priv = _infer_scope_and_privacy(
+        fm, rel_epic, parent_private=stream_private, parent_scope=stream_scope
+    )
     epic_entry = EpicEntry(
         rel_path=rel_epic,
         epic_id=epic_id,
@@ -1082,6 +1190,36 @@ def _stat_dir_mtime(path: Path) -> int | None:
     return None
 
 
+def _stat_file_watch_token(path: Path) -> int | None:
+    try:
+        st = os.lstat(str(path))
+        if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            digest = hashlib.sha256(f"{int(st.st_mtime_ns)}:{int(st.st_size)}".encode("ascii")).hexdigest()
+            return int(digest[:15], 16)
+    except OSError:
+        return None
+    return None
+
+
+_WATCHED_EPIC_META_FILENAMES: frozenset[str] = frozenset({"EPIC.md", "DECISIONS.md", "STATE.md"})
+
+
+def _record_epic_meta_file_tokens(
+    dirs_map: dict[str, int],
+    rel_cur: str,
+    epic_dir: Path,
+    meta_name: str,
+) -> None:
+    meta_dir = epic_dir / meta_name
+    for fn in _WATCHED_EPIC_META_FILENAMES:
+        rel_f = f"{rel_cur}/{meta_name}/{fn}" if rel_cur else f"{meta_name}/{fn}"
+        tok = _stat_file_watch_token(meta_dir / fn)
+        if tok is not None:
+            dirs_map[rel_f] = tok
+        else:
+            dirs_map.pop(rel_f, None)
+
+
 def _scan_full_repo_tree(
     root_res: Path,
     *,
@@ -1093,6 +1231,7 @@ def _scan_full_repo_tree(
     items_by_rel: dict[str, ItemEntry] = {}
     dirs_map: dict[str, int] = {}
     seen_epics: set[str] = set()
+    stream_entries = _configured_stream_entries(root_res)
 
     def _record_dir_chain(target_dir: Path) -> None:
         cur = target_dir
@@ -1122,7 +1261,7 @@ def _scan_full_repo_tree(
         pdir = root_res / priv_rel
         if pdir.is_dir() and not pdir.is_symlink() and _is_within_root(pdir, root_res):
             scan_roots.append((pdir, frozenset()))
-    for s_rel in _configured_stream_rel_paths(root_res):
+    for s_rel, _s_sc, _s_priv in stream_entries:
         sdir = root_res / s_rel
         if sdir.is_dir() and not sdir.is_symlink() and _is_within_root(sdir, root_res):
             scan_roots.append((sdir, frozenset()))
@@ -1184,8 +1323,14 @@ def _scan_full_repo_tree(
 
             if meta_name is not None and rel_cur not in seen_epics:
                 seen_epics.add(rel_cur)
+                st_scope, st_priv = _match_stream_scope(rel_cur, stream_entries)
                 ep_entry, ep_items = _parse_single_epic(
-                    root_res, cur, meta_name, include_evidence=include_evidence
+                    root_res,
+                    cur,
+                    meta_name,
+                    include_evidence=include_evidence,
+                    stream_scope=st_scope,
+                    stream_private=st_priv,
                 )
                 epics_by_rel[ep_entry.rel_path] = ep_entry
                 for it_entry in ep_items:
@@ -1198,6 +1343,7 @@ def _scan_full_repo_tree(
                 m_mt = _stat_dir_mtime(cur / meta_name)
                 if m_mt is not None:
                     dirs_map[f"{rel_cur}/{meta_name}" if rel_cur else meta_name] = m_mt
+                _record_epic_meta_file_tokens(dirs_map, rel_cur, cur, meta_name)
 
             eff_inside = inside_epic or (meta_name is not None)
             for ent in reversed(subdirs):
@@ -1217,12 +1363,15 @@ def _scan_full_repo_tree(
 
 
 def _dirs_unchanged(root_res: Path, dirs_map: Mapping[str, int]) -> list[str]:
-    """Return list of relative directory paths whose ``mtime_ns`` changed or disappeared."""
+    """Return list of relative directory or watched-meta-file paths whose token changed or disappeared."""
     changed: list[str] = []
-    for rel, old_mtime in dirs_map.items():
+    for rel, old_token in dirs_map.items():
         dpath = root_res if rel == "" else root_res / rel
-        cur_mtime = _stat_dir_mtime(dpath)
-        if cur_mtime != old_mtime:
+        if rel and Path(rel).name in _WATCHED_EPIC_META_FILENAMES:
+            cur_token = _stat_file_watch_token(dpath)
+        else:
+            cur_token = _stat_dir_mtime(dpath)
+        if cur_token != old_token:
             changed.append(rel)
     return changed
 
@@ -1459,6 +1608,7 @@ def _try_incremental_refresh(
         if not any(it.rel_path.startswith(er + "/") for er in affected_epics)
     }
     new_dirs = dict(dirs_map)
+    stream_entries = _configured_stream_entries(root_res)
     for er in sorted(affected_epics):
         ep_path = root_res / er
         meta_name = _detect_epic_meta_name(ep_path)
@@ -1467,8 +1617,14 @@ def _try_incremental_refresh(
             for dk in [k for k in new_dirs if k == er or k.startswith(er + "/")]:
                 new_dirs.pop(dk, None)
             continue
+        st_scope, st_priv = _match_stream_scope(er, stream_entries)
         ep_entry, ep_items = _parse_single_epic(
-            root_res, ep_path, meta_name, include_evidence=include_evidence
+            root_res,
+            ep_path,
+            meta_name,
+            include_evidence=include_evidence,
+            stream_scope=st_scope,
+            stream_private=st_priv,
         )
         new_epics_by_rel[ep_entry.rel_path] = ep_entry
         for it_entry in ep_items:
@@ -1481,6 +1637,7 @@ def _try_incremental_refresh(
             mt = _stat_dir_mtime(dpath)
             if mt is not None:
                 new_dirs[drel] = mt
+        _record_epic_meta_file_tokens(new_dirs, er, ep_path, meta_name)
     return (
         sorted(new_epics_by_rel.values(), key=lambda e: e.rel_path),
         sorted(new_items_by_rel.values(), key=lambda i: i.rel_path),
@@ -1760,36 +1917,40 @@ def search_fts(
                 if (
                     meta.get("privacy_acl_sig") == snap.privacy_acl_sig
                     and meta.get("has_fts5") == "1"
+                    and meta.get("include_evidence") == ("1" if include_evidence else "0")
                 ):
                     hits: list[dict[str, Any]] = []
-                    pub_sql = (
-                        "SELECT rel_path, epic_id, kind, item_id, title, bm25(fts_public) AS rank "
-                        "FROM fts_public WHERE fts_public MATCH ? "
-                    )
-                    pub_params: list[Any] = [fts_q]
-                    if epic_norm:
-                        pub_sql += "AND (epic_id = ? OR epic_id = ?) "
-                        pub_params.extend([epic_norm, epic_leaf])
-                    pub_sql += "ORDER BY rank ASC LIMIT ?"
-                    pub_params.append(eff_limit)
-                    for row in conn.execute(pub_sql, tuple(pub_params)).fetchall():
-                        hits.append(
-                            {
-                                "rel_path": str(row["rel_path"]),
-                                "epic_id": str(row["epic_id"]),
-                                "kind": str(row["kind"]),
-                                "item_id": str(row["item_id"]),
-                                "title": str(row["title"]),
-                                "scope_id": "public",
-                                "score": float(-row["rank"]),
-                            }
+                    if "public" in allowed_scopes:
+                        pub_sql = (
+                            "SELECT rel_path, epic_id, kind, item_id, title, bm25(fts_public) AS rank "
+                            "FROM fts_public WHERE fts_public MATCH ? "
                         )
-                    if allow_private_partition:
+                        pub_params: list[Any] = [fts_q]
+                        if epic_norm:
+                            pub_sql += "AND (epic_id = ? OR epic_id = ?) "
+                            pub_params.extend([epic_norm, epic_leaf])
+                        pub_sql += "ORDER BY rank ASC LIMIT ?"
+                        pub_params.append(eff_limit)
+                        for row in conn.execute(pub_sql, tuple(pub_params)).fetchall():
+                            hits.append(
+                                {
+                                    "rel_path": str(row["rel_path"]),
+                                    "epic_id": str(row["epic_id"]),
+                                    "kind": str(row["kind"]),
+                                    "item_id": str(row["item_id"]),
+                                    "title": str(row["title"]),
+                                    "scope_id": "public",
+                                    "score": float(-row["rank"]),
+                                }
+                            )
+                    priv_scopes = sorted(s for s in allowed_scopes if s != "public")
+                    if priv_scopes:
+                        placeholders = ", ".join("?" for _ in priv_scopes)
                         priv_sql = (
                             "SELECT rel_path, epic_id, kind, item_id, title, scope_id, bm25(fts_private) AS rank "
-                            "FROM fts_private WHERE fts_private MATCH ? "
+                            f"FROM fts_private WHERE fts_private MATCH ? AND scope_id IN ({placeholders}) "
                         )
-                        priv_params: list[Any] = [fts_q]
+                        priv_params: list[Any] = [fts_q, *priv_scopes]
                         if epic_norm:
                             priv_sql += "AND (epic_id = ? OR epic_id = ?) "
                             priv_params.extend([epic_norm, epic_leaf])

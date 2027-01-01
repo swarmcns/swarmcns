@@ -393,7 +393,8 @@ def test_focus_ide_allowlist_csrf_readonly_and_path_traversal(tmp_path: Path) ->
         assert st == 200, b.decode("utf-8")
         payload = json.loads(b.decode("utf-8"))
         assert payload["ide"] == "Cursor"
-        assert payload["argv"] == ["open", "-a", "Cursor", str(repo.resolve())]
+        expected_open = "/usr/bin/open" if os.path.isfile("/usr/bin/open") else "open"
+        assert payload["argv"] == [expected_open, "-a", "Cursor", str(repo.resolve())]
         assert payload["uris"]["cursor_uri"].startswith("cursor://file")
         assert payload["uris"]["vscode_uri"].startswith("vscode://file")
         assert payload["dry_run"] is True
