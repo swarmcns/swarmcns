@@ -25,7 +25,7 @@ cns recap --workstream <NAME>
 cns recap --full
 ```
 
-*(In external repos use `~/.cns/bin/cns --repo <path> recap ...`; add `--exclude-private` when sharing externally.)*
+*(Non-interactive shells may skip `~/.zshrc`; run `~/.cns/bin/cns --version` directly — do not list or glob `~/.cns/bin`. In external repos use `~/.cns/bin/cns --repo <path> recap ...`; add `--exclude-private` when sharing externally.)*
 
 ## 2. Present Cleanly (Strict `<= 20` Non-Empty Lines)
 

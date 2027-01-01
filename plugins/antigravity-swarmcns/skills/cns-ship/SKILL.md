@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # /cns-ship — Pre-Push Verification Gate
 
-**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback. Non-interactive shells may skip `~/.zshrc`; run `~/.cns/bin/cns --version` directly — do not list or glob `~/.cns/bin`.
 
 Run all 7 strict SwarmCNS pre-push gates in a single deterministic CLI call:
 

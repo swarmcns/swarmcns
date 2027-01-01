@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # /cns-plan — Plan Numbered SwarmCNS Epic & DAG
 
-**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback. Non-interactive shells may skip `~/.zshrc`; run `~/.cns/bin/cns --version` directly — do not list or glob `~/.cns/bin`.
 
 Convert a high-level goal into a numbered SwarmCNS epic with specs, DAG-wired cards, and strict validation.
 

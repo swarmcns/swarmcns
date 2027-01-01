@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # /cns-autopilot — Bounded SwarmCNS Autopilot Control
 
-**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback. Non-interactive shells may skip `~/.zshrc`; run `~/.cns/bin/cns --version` directly — do not list or glob `~/.cns/bin`.
 
 *(100% opt-in — preserves Zero-Tax default when Autopilot is unconfigured. Substitute `framework/epic.py` inside the SwarmCNS source repo, or `~/.cns/bin/cns --repo <path>` for external/`multi_user` repos.)*
 

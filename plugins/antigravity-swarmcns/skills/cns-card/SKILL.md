@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # /cns-card — Fast Plumbing, Smart Thinking
 
-**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback. Non-interactive shells may skip `~/.zshrc`; run `~/.cns/bin/cns --version` directly — do not list or glob `~/.cns/bin`.
 
 Eliminate mechanical wheel-spinning (Python-env hunting, repo-wide test greps, multi-call ID/render/validate loops) with ONE `< 3s` `epic.py new --auto-id` call, while keeping real engineering thought sharp.
 

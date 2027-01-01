@@ -4,7 +4,7 @@ description: Turn a goal into a numbered SwarmCNS Epic (EPIC_<EEE>_<XXX>) with M
 
 # /cns-plan — Plan Numbered SwarmCNS Epic & DAG
 
-**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback. Non-interactive shells may skip `~/.zshrc`; run `~/.cns/bin/cns --version` directly — do not list or glob `~/.cns/bin`.
 
 Goal to plan: `$ARGUMENTS`
 

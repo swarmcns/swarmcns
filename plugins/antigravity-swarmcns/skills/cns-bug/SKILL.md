@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # /cns-bug — File, Fix & Verify Bug Card
 
-**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback. Non-interactive shells may skip `~/.zshrc`; run `~/.cns/bin/cns --version` directly — do not list or glob `~/.cns/bin`.
 
 File a first-class `BUG-*` card, claim it, fix the root cause, sweep sibling surfaces, add a regression test, verify, and close.
 

@@ -4,7 +4,7 @@ description: Govern SwarmCNS v1.9.1 Constitution (Layer 0.5), 3-Choice Policy St
 
 # /cns-govern — Governance, Mandates, Decisions & Lifecycle
 
-**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback. Non-interactive shells may skip `~/.zshrc`; run `~/.cns/bin/cns --version` directly — do not list or glob `~/.cns/bin`.
 
 Target governance scope / decision / card: `$ARGUMENTS`
 
