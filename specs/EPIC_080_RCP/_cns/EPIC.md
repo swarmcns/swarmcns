@@ -1,7 +1,7 @@
 ---
 id: EPIC_080_RCP
 title: "Universal Human /recap, Anti-YOLO Briefs, Cross-Session Finder & Zero-Ceremony Onboarding"
-status: active
+status: complete
 scope: "Deliver universal <15s human /recap (CLI, MCP cns_recap, /recap IDE skill, Dashboard Recap Drawer), Anti-YOLO Decision Context Briefs with deterministic Policy & Security Blast-Radius flags and stale FO-* auto-flush (incl. FO-20261230-002), Active Workstreams strip + FTS5 session finder (cns find-session / cns recall --sessions), Graphs All-Epics view-mode stability & fast Kanban first-load hydration, 60-second disposable-repo onboarding refresh, Lean 4 #130, Sim-Lab #33, 14-lang i18n, Handbook #61, Visual QA, and Cold Cross-Model verifier PASS."
 supersedes: []
 superseded_by: []

@@ -10,15 +10,15 @@
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
 | S2 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **1** | **0** | **0** | **6** | **0** | **0** | **0** | **7** |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **7** | **0** | **0** | **0** | **7** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 080_000_RCP_MASTER_ORCHESTRATION | 080_000_RCP_MASTER_ORCHESTRATION: 0 of 1 done | — | — | S3-01 |
-| 080_001_RCP_HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS | 080_001_RCP_HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS: 6 of 7 done | — | — | S1-01, S1-02, S1-03, S2-01, S2-02, S2-03, S3-01 |
+| 080_000_RCP_MASTER_ORCHESTRATION | 080_000_RCP_MASTER_ORCHESTRATION: 1 of 1 done | — | — | S3-01 |
+| 080_001_RCP_HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS | 080_001_RCP_HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS: 7 of 7 done | — | — | S1-01, S1-02, S1-03, S2-01, S2-02, S2-03, S3-01 |
 
 ## Cards
 
@@ -42,4 +42,4 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Deep Cross-Seam Bug Hunt, Visual QA (127.0.0.1:18767), Cold Cross-Model verifier PASS, push & ATC handoff | todo | — | — | — | — | S2-01, S2-02, S2-03 |
+| [S3-01](../work/S3-01.md) | Deep Cross-Seam Bug Hunt, Visual QA (127.0.0.1:18767), Cold Cross-Model verifier PASS, push & ATC handoff | done | — | — | — | — | S2-01, S2-02, S2-03 |
