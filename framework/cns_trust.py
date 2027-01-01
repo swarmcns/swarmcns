@@ -1192,14 +1192,25 @@ _DANGEROUS_MCP_ENV_KEYS: frozenset[str] = frozenset(
         "PYTHONPATH",
         "PYTHONSTARTUP",
         "PYTHONHOME",
+        "PYTHONOPTIMIZE",
+        "PYTHONUSERBASE",
         "LD_PRELOAD",
         "LD_LIBRARY_PATH",
         "DYLD_INSERT_LIBRARIES",
         "DYLD_LIBRARY_PATH",
+        "BASH_ENV",
+        "ENV",
+        "CNS_GLOBAL_HOME",
+        "EOS_GLOBAL_HOME",
+        "SHELLOPTS",
+        "CDPATH",
+        "IFS",
+        "NODE_OPTIONS",
         "PATH",
         "HOME",
     }
 )
+_DANGEROUS_MCP_ENV_PREFIXES: tuple[str, ...] = ("PYTHON", "LD_", "DYLD_")
 _SAFE_MCP_SERVE_FLAGS_NO_VAL: frozenset[str] = frozenset({"--read-only", "--readonly", "--no-global"})
 _SAFE_REMOTE_MCP_TYPES: frozenset[str] = frozenset({"http", "streamable-http", "streamable_http", "sse"})
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
@@ -1407,7 +1418,8 @@ def _is_trusted_self_mcp_env(env_obj: Any) -> bool:
     for k, v in env_obj.items():
         if not isinstance(k, str) or not isinstance(v, str):
             return False
-        if k.strip().upper() in _DANGEROUS_MCP_ENV_KEYS:
+        ku = k.strip().upper()
+        if not ku or ku in _DANGEROUS_MCP_ENV_KEYS or ku.startswith(_DANGEROUS_MCP_ENV_PREFIXES):
             return False
     return True
 
@@ -2987,20 +2999,7 @@ def _scan_lean_traps(
         ".eos-site",
     }
     if not include_archived:
-        skip_dirs |= {
-            "archive",
-            "archived",
-            "evidence",
-            "reports",
-            "artifacts",
-            "snapshots",
-            "specs",
-            "epics",
-            "streams",
-            "docs",
-            "_private",
-            "scratch",
-        }
+        skip_dirs |= set(_ARCHIVED_MANIFEST_DIR_NAMES)
     lakefile_rels: list[str] = []
     for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
         cur = Path(dirpath)

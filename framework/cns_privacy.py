@@ -2062,7 +2062,7 @@ def _discover_epic_dirs_for_privacy(root: Path, configured_streams: list[dict[st
     def _walk_root(base: Path, *, allow_eos_local: bool = False) -> None:
         if not base.is_dir():
             return
-        prune_dirs = _SCAN_SKIP_DIRS | {
+        epic_prune_dirs = _SCAN_SKIP_DIRS | {
             "archive",
             "archived",
             "evidence",
@@ -2080,11 +2080,11 @@ def _discover_epic_dirs_for_privacy(root: Path, configured_streams: list[dict[st
                 if res not in seen:
                     seen.add(res)
                     found.append(res)
-                dirnames[:] = [d for d in sorted(dirnames) if d not in prune_dirs and d not in ("_cns", "_eos")]
+                dirnames[:] = [d for d in sorted(dirnames) if d not in epic_prune_dirs and d not in ("_cns", "_eos")]
                 continue
             kept: list[str] = []
             for d in sorted(dirnames):
-                if d in prune_dirs:
+                if d in _SCAN_SKIP_DIRS:
                     continue
                 if d in (".cns-local", ".eos-local") and not allow_eos_local:
                     continue

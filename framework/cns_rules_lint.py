@@ -1261,14 +1261,18 @@ def check_cross_ide_rule_budgets(
         if include_global:
             cl_entries.append(("global:CLAUDE.md", home / ".claude" / "CLAUDE.md", None, False))
         claude_text = _read_text_if_safe(root / "CLAUDE.md", root)
+        claude_nested_text = _read_text_if_safe(root / ".claude" / "CLAUDE.md", root)
         agents_text = _read_text_if_safe(root / "AGENTS.md", root)
-        has_agents_import = bool(claude_text and _has_agents_md_import(claude_text))
+        has_agents_import = bool(
+            (claude_text and _has_agents_md_import(claude_text))
+            or (claude_nested_text and _has_agents_md_import(claude_nested_text))
+        )
         if has_agents_import and agents_text is not None:
             cl_entries.append(("AGENTS.md", root / "AGENTS.md", root, False))
         cl_chars, cl_bytes, cl_files = _collect_bytes_and_chars(cl_entries)
         cl_limit = int(IDE_RULE_BUDGETS["claude"]["max_combined_chars"])
         over = cl_chars > cl_limit
-        shadowing = bool(claude_text is not None and agents_text is not None and not has_agents_import)
+        shadowing = bool((claude_text is not None or claude_nested_text is not None) and agents_text is not None and not has_agents_import)
         results["claude"] = {
             "files": [f[0] for f in cl_files],
             "combined_chars": cl_chars,

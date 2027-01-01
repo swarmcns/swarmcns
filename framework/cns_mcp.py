@@ -5512,11 +5512,29 @@ def _tool_overview_impl(
             snap = {"owner_inbox": []}
         else:
             ep_meta_dir = cns_config.resolve_epic_meta_dir(o1_ep_dir)
+            work_dir_ov = ep_meta_dir / "work"
+            card_stats_sig: list[tuple[str, int, int]] = []
+            if work_dir_ov.is_dir() and not work_dir_ov.is_symlink():
+                try:
+                    with os.scandir(str(work_dir_ov)) as wit:
+                        for went in sorted(wit, key=lambda e: e.name):
+                            if not went.name.endswith(".md"):
+                                continue
+                            try:
+                                wst = went.stat(follow_symlinks=False)
+                                if stat.S_ISREG(wst.st_mode):
+                                    card_stats_sig.append((went.name, int(wst.st_mtime_ns), int(wst.st_size)))
+                            except OSError:
+                                continue
+                except OSError:
+                    pass
             o1_sig = (
                 str(o1_ep_dir),
-                _mcp_lstat_token(ep_meta_dir / "work"),
+                _mcp_lstat_token(work_dir_ov),
+                tuple(card_stats_sig),
                 _mcp_lstat_token(ep_meta_dir / "EPIC.md"),
                 _mcp_lstat_token(ep_meta_dir / "STATE.md"),
+                _mcp_lstat_token(ep_meta_dir / "OWNER_INBOX.md"),
                 _mcp_config_stat_sig(repo_res_ov),
                 ep_info_scope,
                 bool(ep_info_priv),
@@ -5525,27 +5543,48 @@ def _tool_overview_impl(
                     bool(getattr(eff_viewer, "is_static_export", False)),
                 ),
             )
+            o1_cache_key = (str(repo_res_ov), "o1_overview", o1_sig)
             o1_hit = None
             with _MCP_CACHE_LOCK:
-                o1_hit = _MCP_SNAPSHOT_CACHE.get(("o1_overview", o1_sig))
+                o1_hit = _MCP_SNAPSHOT_CACHE.get(o1_cache_key)
             if o1_hit is not None:
-                ep_entry, ep_counts = json.loads(json.dumps(o1_hit))
+                ep_entry, ep_counts, o1_inbox = json.loads(json.dumps(o1_hit))
                 epics_list = [ep_entry]
                 meta = {"repo_name": server.repo_root.name, "counts": ep_counts}
-                snap = {"owner_inbox": []}
+                snap = {"owner_inbox": o1_inbox}
             else:
                 cs_ov = streams_mod._storage_spi()
                 ep_counts: dict[str, int] = {"total": 0, "done": 0, "active": 0, "queued": 0, "waiting": 0}
+                visible_cids_ov: set[str] = set()
                 try:
                     ep_cards, _ = epic_mod.load_cards(ep_obj, viewer=eff_viewer)
                     for _cid, c in ep_cards.items():
                         if getattr(c, "error", None) or getattr(c, "read_state", "readable") != "readable":
                             continue
-                        c_sc = _narrow_card_scope(
-                            str(getattr(c, "scope_id", "") or ep_info_scope), ep_info_scope
+                        c_meta = getattr(c, "meta", None) or {}
+                        c_priv = bool(
+                            ep_info_priv
+                            or ep_info_scope == "local_private"
+                            or _card_has_local_private_policy(
+                                c_meta, server.repo_root, epic_root=ep_obj.root
+                            )
+                        )
+                        c_sc = _derive_effective_card_scope(
+                            c_meta,
+                            ep_info_scope,
+                            card_private=c_priv,
+                            repo_root=server.repo_root,
+                            ep=ep_obj,
+                            card_id=str(getattr(c, "id", "") or _cid),
+                            card=c,
+                            sidecar_map=sidecar_map_ov,
+                            sidecar_ok=sidecar_ok_ov,
                         )
                         if not _viewer_can_see_scope(eff_viewer, c_sc):
                             continue
+                        cid_str = str(getattr(c, "id", "") or _cid).strip()
+                        if cid_str:
+                            visible_cids_ov.add(cid_str)
                         ep_counts["total"] += 1
                         st_low = str(getattr(c, "status", "") or "").lower()
                         if st_low in ("done", "shipped", "closed", "complete", "completed"):
@@ -5558,6 +5597,38 @@ def _tool_overview_impl(
                             ep_counts["queued"] += 1
                 except cs_ov.StorageError:
                     pass
+                o1_inbox: list[dict[str, Any]] = []
+                try:
+                    load_eff_ib = getattr(epic_mod, "load_effective_owner_inbox", None)
+                    raw_ib = (
+                        load_eff_ib(ep_obj, repo_root=server.repo_root)
+                        if callable(load_eff_ib)
+                        else epic_mod.load_owner_inbox(ep_obj)
+                    )
+                    for ib in (raw_ib or []):
+                        if not isinstance(ib, dict):
+                            continue
+                        ib_card = str(ib.get("card") or "").strip()
+                        if ib_card and ib_card not in visible_cids_ov:
+                            continue
+                        if _is_truthy_private_flag(ib.get("private")) and not _viewer_can_see_scope(eff_viewer, "local_private"):
+                            continue
+                        ib_sc = _narrow_card_scope(
+                            str(ib.get("scope_id") or ib.get("visibility") or ep_info_scope).strip().lower() or ep_info_scope,
+                            ep_info_scope,
+                        )
+                        if not _viewer_can_see_scope(eff_viewer, ib_sc):
+                            continue
+                        o1_inbox.append(
+                            {
+                                **ib,
+                                "epic_id": ep_obj.name,
+                                "private": bool(ep_info_priv or ep_info_scope in ("local_private", _SCOPE_CONFLICT)),
+                                "rel_path": rel_p,
+                            }
+                        )
+                except Exception:  # noqa: BLE001
+                    o1_inbox = []
                 last_cp = None
                 try:
                     last_cp = streams_mod._extract_last_checkpoint(
@@ -5588,13 +5659,13 @@ def _tool_overview_impl(
                 with _MCP_CACHE_LOCK:
                     _mcp_cache_put(
                         _MCP_SNAPSHOT_CACHE,
-                        ("o1_overview", o1_sig),
-                        json.loads(json.dumps((ep_entry, ep_counts))),
+                        o1_cache_key,
+                        json.loads(json.dumps((ep_entry, ep_counts, o1_inbox))),
                         _MCP_MAX_SNAPSHOT_CACHE,
                     )
                 epics_list = [ep_entry]
                 meta = {"repo_name": server.repo_root.name, "counts": ep_counts}
-                snap = {"owner_inbox": []}
+                snap = {"owner_inbox": o1_inbox}
     else:
         private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
         snap, _ = _get_cached_repo_snapshot(
@@ -5725,8 +5796,15 @@ def _tool_overview_impl(
         ]
     pause_reason = str(control.get("reason") or "")
     if _for_resource or exclude_private:
+        if exclude_private and pause_reason and o1_ep_dir is not None:
+            full_priv_ids, full_priv_prefs, _ = _collect_private_epic_scope(server.repo_root)
+            scrub_ids = set(private_epic_ids) | set(full_priv_ids)
+            scrub_prefs = list(dict.fromkeys([*private_rel_prefixes, *full_priv_prefs]))
+        else:
+            scrub_ids = private_epic_ids
+            scrub_prefs = private_rel_prefixes
         pause_reason = (
-            _scrub_private_refs(pause_reason, server.repo_root, private_epic_ids, private_rel_prefixes)
+            _scrub_private_refs(pause_reason, server.repo_root, scrub_ids, scrub_prefs)
             if exclude_private
             else cns_proof.sanitize_public_text(pause_reason, repo_root=server.repo_root)
         )
