@@ -22697,19 +22697,33 @@ cns board search "SummaryRecord"</code></pre>
     const edges = (SNAP.knowledge && SNAP.knowledge.edges) || [];
     const kgOverThreshold = nodes.length > HSC_HYPERSCALE_THRESHOLD;
     const kgUseCanvas = state.hscKgZoomCanvas === true || (state.hscKgZoomCanvas === null && !state.kgUserPickedScope && kgOverThreshold);
+    const _extractKgEpic = (n) => {
+      if (n.epic_id && String(n.epic_id).toLowerCase() !== "epics") return String(n.epic_id);
+      if (n.epic) return String(n.epic);
+      const hay = `${n.id || ""} ${n.uid || ""} ${n.path || ""} ${n.label || ""}`;
+      const m = hay.match(/\b(EPIC_\d{2,4}_[A-Z0-9]+)\b/);
+      if (m) return m[1];
+      if (String(n.id || "").startsWith("epic/")) return String(n.id).slice(5);
+      return String(n.workstream || n.stream_id || "general");
+    };
     if (kgUseCanvas) {
       renderHscSemanticZoomGraphPanel(el, {
         graphKey: "kg",
-        nodes: nodes.map((n) => ({
-          id: n.id,
-          label: n.label || n.id,
-          epic_id: n.epic_id || n.stream_id || "general",
-          workstream: n.workstream || n.stream_id || n.epic_id || "general",
-          stage: n.workstream || n.stage || n.epic_id || n.stream_id || "general",
-          status: n.status || "",
-          kind: n.kind || "node",
-          openUid: n.uid || null,
-        })),
+        nodes: nodes.map((n) => {
+          const realEpic = _extractKgEpic(n);
+          const streamName = String(n.stream_id || realEpic || "general");
+          return {
+            id: n.id,
+            label: n.label || n.id,
+            epic_id: realEpic,
+            stream_id: streamName,
+            workstream: realEpic,
+            stage: realEpic,
+            status: n.status || "",
+            kind: n.kind || "node",
+            openUid: n.uid || null,
+          };
+        }),
         edges: edges.map((e) => ({ from: e.from, to: e.to, rel: e.rel || "link" })),
         onExitCanvas: () => {
           state.hscKgZoomCanvas = false;
@@ -45489,7 +45503,7 @@ cns board search "SummaryRecord"</code></pre>
     const edgeList = Array.isArray(edges) ? edges : [];
     const n = list.length;
     const minW = Math.max(640, Number(baseW) || 900);
-    const minH = Math.max(540, Number(baseH) || 540);
+    const minH = Math.max(440, Number(baseH) || 440);
     if (n === 0) return { width: minW, height: minH, positions: new Map(), hitBoxes: [] };
 
     const focusNode = list.find((nd) => nd && nd.isFocus) || list[0];
@@ -45509,16 +45523,16 @@ cns board search "SummaryRecord"</code></pre>
 
     const ringNodes = list.filter((nd) => nd.id !== (focusNode ? focusNode.id : null))
       .sort((a, b) => (deg.get(b.id) || 0) - (deg.get(a.id) || 0));
-    const pad = 34;
+    const pad = 92;
     const coords = [];
     if (focusNode) {
       coords.push({ node: focusNode, x: 0, y: 0, r: radii.get(focusNode.id) || 20 });
     }
     let idx = 0;
     let ring = 1;
-    let ringRadius = 115;
+    let ringRadius = 165;
     while (idx < ringNodes.length) {
-      const avgD = 2 * 16 + pad;
+      const avgD = 2 * 22 + pad;
       const capacity = Math.max(6, Math.floor((2 * Math.PI * ringRadius) / avgD));
       const slice = ringNodes.slice(idx, idx + capacity);
       const step = (2 * Math.PI) / slice.length;
@@ -45534,12 +45548,12 @@ cns board search "SummaryRecord"</code></pre>
       });
       idx += slice.length;
       ring += 1;
-      ringRadius += 108;
+      ringRadius += 150;
     }
 
-    // Deterministic pairwise collision relaxation (guarantees dist >= r1 + r2 + 24)
-    const minGap = 24;
-    for (let iter = 0; iter < 18; iter += 1) {
+    // Deterministic pairwise collision relaxation (guarantees dist >= r1 + r2 + 68)
+    const minGap = 68;
+    for (let iter = 0; iter < 20; iter += 1) {
       let moved = false;
       for (let i = 0; i < coords.length; i += 1) {
         for (let j = i + 1; j < coords.length; j += 1) {
@@ -45570,8 +45584,8 @@ cns board search "SummaryRecord"</code></pre>
     let maxAbsX = 0;
     let maxAbsY = 0;
     coords.forEach((c) => {
-      maxAbsX = Math.max(maxAbsX, Math.abs(c.x) + c.r + 70);
-      maxAbsY = Math.max(maxAbsY, Math.abs(c.y) + c.r + 56);
+      maxAbsX = Math.max(maxAbsX, Math.abs(c.x) + c.r + 92);
+      maxAbsY = Math.max(maxAbsY, Math.abs(c.y) + c.r + 72);
     });
     const width = Math.max(minW, Math.ceil(maxAbsX * 2));
     const height = Math.max(minH, Math.ceil(maxAbsY * 2));
@@ -47051,7 +47065,7 @@ cns board search "SummaryRecord"</code></pre>
 
     // Collision-free dynamic layout
     const cssW = Math.max(640, (canvas.getBoundingClientRect ? canvas.getBoundingClientRect().width : 900) || 900);
-    const cssH = 540;
+    const cssH = 440;
     const dpr = (_HAS_WINDOW && Number(window.devicePixelRatio) > 0) ? Math.min(2, Number(window.devicePixelRatio)) : 1;
     canvas.width = Math.round(cssW * dpr);
     canvas.height = Math.round(cssH * dpr);
@@ -47059,12 +47073,12 @@ cns board search "SummaryRecord"</code></pre>
     const { positions, hitBoxes } = layout;
 
     const computeFit = () => {
-      const s = Math.min(cssW / layout.width, cssH / layout.height, 1.2);
+      const s = Math.min((cssW - 48) / layout.width, (cssH - 64) / layout.height, 1.1);
       view.scale = Math.max(0.25, Math.min(4.0, s));
       view.tx = (cssW - layout.width * view.scale) / 2;
       view.ty = (cssH - layout.height * view.scale) / 2;
     };
-    if (view.scale === 1 && view.tx === 0 && view.ty === 0 && (layout.width > cssW || layout.height > cssH)) {
+    if (view.scale === 1 && view.tx === 0 && view.ty === 0) {
       computeFit();
     }
 
@@ -47099,6 +47113,9 @@ cns board search "SummaryRecord"</code></pre>
         ctx2d.stroke();
       });
 
+      const placedLabelBoxes = [];
+      const labelsOverlap = (a, b) => !(a.x2 < b.x1 || b.x2 < a.x1 || a.y2 < b.y1 || b.y2 < a.y1);
+
       sub.nodes.forEach((n) => {
         const p = positions.get(n.id);
         if (!p) return;
@@ -47109,13 +47126,34 @@ cns board search "SummaryRecord"</code></pre>
         ctx2d.lineWidth = n.isFocus ? 3 : 2;
         ctx2d.strokeStyle = (n.blocked > 0 || String(n.status || "").toLowerCase() === "blocked") ? strokeDanger : strokeAccent;
         ctx2d.stroke();
+      });
+
+      // Draw labels in a second pass with screen-space collision avoidance for dense Micro views
+      sub.nodes.forEach((n) => {
+        const p = positions.get(n.id);
+        if (!p) return;
         ctx2d.fillStyle = textFill;
         ctx2d.font = n.isCluster ? "bold 11.5px sans-serif" : "11px sans-serif";
         ctx2d.textAlign = "center";
-        // Macro cluster labels are NEVER truncated; micro labels show full readable text
+        // Macro/Meso cluster labels are NEVER truncated; Micro on-canvas labels declutter cleanly (full text in tooltip)
         const fullLabel = String(n.fullLabel || n.label || n.id);
-        const lbl = n.isCluster ? `${fullLabel} (${n.count})` : fullLabel;
-        ctx2d.fillText(lbl, p.x, p.y + p.r + 14);
+        const microShort = fullLabel.length > 18 ? `${fullLabel.slice(0, 17)}…` : fullLabel;
+        const lbl = n.isCluster ? `${fullLabel} (${n.count})` : microShort;
+        const estW = (typeof ctx2d.measureText === "function" ? ctx2d.measureText(lbl).width : lbl.length * 6.5) + 8;
+        const lx = p.x;
+        const ly = p.y + p.r + 14;
+        const box = {
+          x1: (lx - estW / 2) * view.scale,
+          x2: (lx + estW / 2) * view.scale,
+          y1: (ly - 12) * view.scale,
+          y2: (ly + 4) * view.scale,
+        };
+        const mustDraw = Boolean(n.isFocus || (n.isCluster && curLevel === 0));
+        if (!mustDraw && placedLabelBoxes.some((prev) => labelsOverlap(prev, box))) {
+          return;
+        }
+        placedLabelBoxes.push(box);
+        ctx2d.fillText(lbl, lx, ly);
       });
       ctx2d.restore();
     };
@@ -47129,6 +47167,47 @@ cns board search "SummaryRecord"</code></pre>
         wx: (clientX - rect.left - view.tx) / view.scale,
         wy: (clientY - rect.top - view.ty) / view.scale,
       };
+    };
+
+    const findHitNode = (pt) => {
+      let best = null;
+      let bestDistSq = Infinity;
+      const minScreenHitWorld = 18 / Math.max(0.25, view.scale);
+      for (let i = 0; i < hitBoxes.length; i += 1) {
+        const hb = hitBoxes[i];
+        const dx = pt.wx - hb.x;
+        const dy = pt.wy - hb.y;
+        const dSq = dx * dx + dy * dy;
+        const hitR = Math.max(hb.r, minScreenHitWorld);
+        if (dSq <= hitR * hitR && dSq < bestDistSq) {
+          best = hb.node;
+          bestDistSq = dSq;
+        }
+      }
+      return best;
+    };
+
+    const updateHoverTooltip = (clientX, clientY) => {
+      const pt = toWorld(clientX, clientY);
+      const hovered = findHitNode(pt);
+      if (hovered) {
+        const parts = [String(hovered.fullLabel || hovered.label || hovered.id)];
+        if (hovered.epic_id && String(hovered.epic_id) !== String(hovered.fullLabel || hovered.label || "")) {
+          parts.push(String(hovered.epic_id));
+        }
+        if (hovered.isCluster) parts.push(`(${hovered.count})`);
+        if (hovered.status) parts.push(String(hovered.status));
+        tooltip.textContent = parts.join(" · ");
+        const leftPx = Math.max(8, Math.min(cssW - 280, Math.round(pt.sx + 14)));
+        const topPx = Math.max(8, Math.min(cssH - 44, Math.round(pt.sy + 14)));
+        tooltip.style.left = `${leftPx}px`;
+        tooltip.style.top = `${topPx}px`;
+        tooltip.hidden = false;
+        tooltip.style.display = "block";
+      } else {
+        tooltip.hidden = true;
+        tooltip.style.display = "";
+      }
     };
 
     const zoomAt = (factor, sx, sy) => {
@@ -47179,59 +47258,37 @@ cns board search "SummaryRecord"</code></pre>
         draw();
         return;
       }
-      const pt = toWorld(cxEv, cyEv);
-      let hovered = null;
-      for (let i = 0; i < hitBoxes.length; i += 1) {
-        const hb = hitBoxes[i];
-        const dx = pt.wx - hb.x;
-        const dy = pt.wy - hb.y;
-        if (dx * dx + dy * dy <= hb.r * hb.r) {
-          hovered = hb.node;
-          break;
-        }
-      }
-      if (hovered) {
-        const parts = [String(hovered.fullLabel || hovered.label || hovered.id)];
-        if (hovered.epic_id) parts.push(String(hovered.epic_id));
-        if (hovered.isCluster) parts.push(`(${hovered.count})`);
-        if (hovered.status) parts.push(String(hovered.status));
-        tooltip.textContent = parts.join(" · ");
-        tooltip.hidden = false;
-      } else {
-        tooltip.hidden = true;
-      }
+      updateHoverTooltip(cxEv, cyEv);
+    });
+    canvas.addEventListener("mousemove", (ev) => {
+      if (!dragging) updateHoverTooltip(ev.clientX || 0, ev.clientY || 0);
     });
     const endDrag = () => {
       dragging = false;
       canvas.classList.remove("is-panning");
     };
     canvas.addEventListener("pointerup", endDrag);
-    canvas.addEventListener("pointerleave", () => { endDrag(); tooltip.hidden = true; });
+    canvas.addEventListener("pointerleave", () => { endDrag(); tooltip.hidden = true; tooltip.style.display = ""; });
 
     canvas.addEventListener("click", (ev) => {
       if (movedDist > 5) return;
       if (!canvas.getBoundingClientRect) return;
       const pt = toWorld(ev.clientX || 0, ev.clientY || 0);
-      for (let i = 0; i < hitBoxes.length; i += 1) {
-        const hb = hitBoxes[i];
-        const dx = pt.wx - hb.x;
-        const dy = pt.wy - hb.y;
-        if (dx * dx + dy * dy <= hb.r * hb.r) {
-          if (curLevel === 0) {
-            state.hscSemZoomMacroId[graphKey] = hb.node.id;
-            state.hscSemZoomLevel[graphKey] = 1;
-            view.scale = 1; view.tx = 0; view.ty = 0;
-            renderHscSemanticZoomGraphPanel(el, opts);
-          } else if (curLevel === 1) {
-            const firstMatch = rawNodes.find((rn) => String(rn.epic_id || "general") === hb.node.macroId);
-            state.hscSemZoomFocusId[graphKey] = firstMatch ? firstMatch.id : null;
-            state.hscSemZoomLevel[graphKey] = 2;
-            view.scale = 1; view.tx = 0; view.ty = 0;
-            renderHscSemanticZoomGraphPanel(el, opts);
-          } else if (hb.node.openUid) {
-            openItemInspector(hb.node.openUid);
-          }
-          break;
+      const hitNode = findHitNode(pt);
+      if (hitNode) {
+        if (curLevel === 0) {
+          state.hscSemZoomMacroId[graphKey] = hitNode.id;
+          state.hscSemZoomLevel[graphKey] = 1;
+          view.scale = 1; view.tx = 0; view.ty = 0;
+          renderHscSemanticZoomGraphPanel(el, opts);
+        } else if (curLevel === 1) {
+          const firstMatch = rawNodes.find((rn) => String(rn.epic_id || "general") === hitNode.macroId);
+          state.hscSemZoomFocusId[graphKey] = firstMatch ? firstMatch.id : null;
+          state.hscSemZoomLevel[graphKey] = 2;
+          view.scale = 1; view.tx = 0; view.ty = 0;
+          renderHscSemanticZoomGraphPanel(el, opts);
+        } else if (hitNode.openUid) {
+          openItemInspector(hitNode.openUid);
         }
       }
     });
