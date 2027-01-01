@@ -17359,20 +17359,11 @@ def check_for_upgrades(
     update_available = bool(cur_t is not None and lat_t is not None and lat_t > cur_t)
 
     rcfg: dict[str, Any] = {}
-    runtime_mode = ""
     try:
         rcfg = cns_config.load_repo_config(repo_root=root)
-        runtime_mode = str(rcfg.get("runtime") or "").strip().lower()
     except Exception:
         rcfg = {}
-        runtime_mode = ""
-    is_cli_runtime = runtime_mode in ("cli", "thin")
-    if is_cli_runtime:
-        upgrade_command = cns_config._detect_runtime_upgrade_hint(root, rcfg)
-    else:
-        installer_cand = Path(__file__).resolve().parents[1] / "scripts" / "install.py"
-        installer_path = str(installer_cand) if installer_cand.is_file() else "scripts/install.py"
-        upgrade_command = f"python3 {installer_path} --destination {root} --upgrade"
+    upgrade_command = cns_config._detect_runtime_upgrade_hint(root, rcfg)
     return {
         "checked": True,
         "check_enabled": bool(updates_cfg["check_enabled"]),
@@ -30831,14 +30822,14 @@ def _main_bound(
                 print(res["message"])
             elif res["update_available"]:
                 print(
-                    f"EOS upgrade available: current={res['current_version']}, "
+                    f"SwarmCNS upgrade available: current={res['current_version']}, "
                     f"latest={res['latest_version']} (upstream: {res['upstream_repo']})"
                 )
-                print("Run manually after reviewing release notes (EOS never auto-overwrites):")
+                print("Run manually after reviewing release notes (SwarmCNS never auto-overwrites):")
                 print(f"  {res['upgrade_command']}")
             else:
                 print(
-                    f"EOS is up to date: current={res['current_version']}, "
+                    f"SwarmCNS is up to date: current={res['current_version']}, "
                     f"latest={res['latest_version'] or res['current_version']} (upstream: {res['upstream_repo']})"
                 )
                 print("Manual upgrade command (for reference):")

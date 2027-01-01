@@ -522,6 +522,23 @@ def get_repo_runtime_mode(
             return "vendored"
         raw_tp = str((eff_cfg.get("tool_path") if isinstance(eff_cfg, dict) else "") or "").strip().replace("\\", "/")
         if raw_tp.endswith("/epic.py") or raw_tp == "epic.py":
+            tp_path = Path(raw_tp).expanduser()
+            if tp_path.is_absolute():
+                try:
+                    tp_resolved = tp_path.resolve(strict=False)
+                except OSError:
+                    tp_resolved = tp_path
+                vendored_dirs = (
+                    (root / "cns").resolve(strict=False),
+                    (root / "eos").resolve(strict=False),
+                    (root / "framework").resolve(strict=False),
+                )
+                in_vendored_dir = any(
+                    tp_resolved == d or tp_resolved.is_relative_to(d) for d in vendored_dirs
+                )
+                if in_vendored_dir or (root / "scripts" / "install.py").is_file():
+                    return "vendored"
+                return "cli"
             return "vendored"
         return "cli"
     return "none"
@@ -562,13 +579,20 @@ def parse_semver_tuple(raw: Any) -> tuple[int, int, int, int, str]:
 
 def _detect_runtime_upgrade_hint(repo_root: Path, cfg: dict[str, Any] | None = None) -> str:
     mode = get_repo_runtime_mode(repo_root, cfg)
+    pkg_root = Path(__file__).resolve().parents[1]
     if mode == "vendored":
-        return f"python3 scripts/install.py --destination {repo_root} --upgrade"
+        installer_cand = pkg_root / "scripts" / "install.py"
+        if installer_cand.is_file():
+            return f"python3 {installer_cand} --destination {repo_root} --upgrade"
+        return "pip install --upgrade swarmcns"
     here = str(Path(__file__).resolve()).replace("\\", "/").lower()
     if any(marker in here for marker in ("/.cache/", "/uv/", "/pipx/", "archive-v0")):
         return "uvx swarmcns@latest"
     if "/.cns/trusted" in here or "/.eos/trusted" in here:
-        return "python3 scripts/install_global.py --upgrade"
+        global_installer_cand = pkg_root / "scripts" / "install_global.py"
+        if global_installer_cand.is_file():
+            return f"python3 {global_installer_cand} --upgrade"
+        return "pip install --upgrade swarmcns"
     return "pip install -U swarmcns"
 
 

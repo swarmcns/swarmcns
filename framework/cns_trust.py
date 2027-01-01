@@ -1618,6 +1618,229 @@ def _json_mcp_config_is_trusted_self(
     return found_any
 
 
+_TOML_PARSE_BAD = object()
+_TOML_ALLOWED_MCP_SUBTABLES: frozenset[str] = frozenset({"env", "headers"})
+
+
+def _strip_toml_comment(line: str) -> str | None:
+    """Strip an unquoted trailing TOML comment; return None on unclosed quotes."""
+    in_double = False
+    in_single = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "#":
+            return line[:idx].rstrip()
+    if in_double or in_single:
+        return None
+    return line.rstrip()
+
+
+def _parse_toml_key_segment(raw: str, pos: int) -> tuple[str, int] | None:
+    """Parse one TOML bare or quoted key segment starting at ``pos``."""
+    n = len(raw)
+    while pos < n and raw[pos] in (" ", "\t"):
+        pos += 1
+    if pos >= n:
+        return None
+    ch = raw[pos]
+    if ch == '"':
+        idx = pos + 1
+        escaped = False
+        while idx < n:
+            c = raw[idx]
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == '"':
+                try:
+                    val = json.loads(raw[pos : idx + 1])
+                except ValueError:
+                    return None
+                if not isinstance(val, str):
+                    return None
+                return val, idx + 1
+            idx += 1
+        return None
+    if ch == "'":
+        idx = raw.find("'", pos + 1)
+        if idx == -1:
+            return None
+        return raw[pos + 1 : idx], idx + 1
+    m = re.match(r"[A-Za-z0-9_-]+", raw[pos:])
+    if not m:
+        return None
+    return m.group(0), pos + m.end()
+
+
+def _split_toml_table_path(raw: str) -> list[str] | None:
+    """Split a TOML table header body into decoded key segments; fail-closed on malformed syntax."""
+    parts: list[str] = []
+    pos = 0
+    n = len(raw)
+    while True:
+        seg = _parse_toml_key_segment(raw, pos)
+        if seg is None:
+            return None
+        val, pos = seg
+        parts.append(val)
+        while pos < n and raw[pos] in (" ", "\t"):
+            pos += 1
+        if pos >= n:
+            return parts
+        if raw[pos] != ".":
+            return None
+        pos += 1
+
+
+def _split_toml_kv(line: str) -> tuple[str, str] | None:
+    """Split a single-segment TOML ``key = value`` assignment; fail-closed on malformed syntax."""
+    seg = _parse_toml_key_segment(line, 0)
+    if seg is None:
+        return None
+    key, pos = seg
+    n = len(line)
+    while pos < n and line[pos] in (" ", "\t"):
+        pos += 1
+    if pos >= n or line[pos] != "=":
+        return None
+    return key, line[pos + 1 :].strip()
+
+
+def _parse_toml_value(val_s: str) -> Any:
+    """Parse a strict subset of TOML scalar/array values; return ``_TOML_PARSE_BAD`` on malformed syntax."""
+    if not val_s:
+        return _TOML_PARSE_BAD
+    if val_s.startswith("[") and val_s.endswith("]"):
+        try:
+            return json.loads(val_s)
+        except ValueError:
+            return _TOML_PARSE_BAD
+    if val_s == "true":
+        return True
+    if val_s == "false":
+        return False
+    if val_s.startswith('"') and val_s.endswith('"') and len(val_s) >= 2:
+        try:
+            parsed = json.loads(val_s)
+        except ValueError:
+            return _TOML_PARSE_BAD
+        return parsed if isinstance(parsed, str) else _TOML_PARSE_BAD
+    if val_s.startswith("'") and val_s.endswith("'") and len(val_s) >= 2:
+        if val_s.count("'") != 2:
+            return _TOML_PARSE_BAD
+        return val_s[1:-1]
+    if re.fullmatch(r"[+-]?(?:0|[1-9]\d*)", val_s):
+        return int(val_s)
+    if re.fullmatch(r"[+-]?(?:0|[1-9]\d*)\.\d+(?:[eE][+-]?\d+)?", val_s):
+        return float(val_s)
+    return _TOML_PARSE_BAD
+
+
+def _parse_toml_mcp_servers_fallback(txt: str) -> dict[str, dict[str, Any]] | None:
+    """Pure-stdlib fail-closed TOML parser for Python 3.9/3.10 covering ``[mcp_servers.<alias>]`` and ``.env``/``.headers``.
+
+    Returns ``{alias: server_cfg}`` when non-empty and structurally valid, or ``None`` on malformed syntax,
+    duplicate sections/keys, depth > 3, unsupported subtables, or empty ``mcp_servers``.
+    """
+    servers: dict[str, dict[str, Any]] = {}
+    seen_sections: set[tuple[str, ...]] = set()
+    cur_section_kind: str | None = None
+    cur_target: dict[str, Any] | None = None
+
+    for raw_line in txt.splitlines():
+        stripped_raw = raw_line.strip()
+        if not stripped_raw or stripped_raw.startswith("#"):
+            continue
+        cleaned = _strip_toml_comment(stripped_raw)
+        if cleaned is None:
+            return None
+        line = cleaned.strip()
+        if not line:
+            continue
+
+        if line.startswith("[[") and line.endswith("]]"):
+            arr_parts = _split_toml_table_path(line[2:-2])
+            if arr_parts is None:
+                return None
+            if arr_parts[0] == "mcp_servers":
+                return None
+            cur_section_kind = "other"
+            cur_target = None
+            continue
+
+        if line.startswith("[") and line.endswith("]"):
+            parts = _split_toml_table_path(line[1:-1])
+            if parts is None:
+                return None
+            path_key = tuple(parts)
+            if path_key in seen_sections:
+                return None
+            seen_sections.add(path_key)
+            if parts[0] == "mcp_servers":
+                if len(parts) == 2:
+                    srv_name = parts[1]
+                    if not srv_name:
+                        return None
+                    cur_target = servers.setdefault(srv_name, {})
+                    cur_section_kind = "mcp_server"
+                elif len(parts) == 3:
+                    srv_name, subkey = parts[1], parts[2]
+                    if not srv_name or subkey not in _TOML_ALLOWED_MCP_SUBTABLES:
+                        return None
+                    srv_cfg = servers.setdefault(srv_name, {})
+                    if subkey in srv_cfg:
+                        return None
+                    sub_dict: dict[str, Any] = {}
+                    srv_cfg[subkey] = sub_dict
+                    cur_target = sub_dict
+                    cur_section_kind = "mcp_subtable"
+                else:
+                    return None
+            else:
+                cur_section_kind = "other"
+                cur_target = None
+            continue
+
+        if cur_section_kind is None:
+            seg = _parse_toml_key_segment(line, 0)
+            if seg is not None and seg[0] == "mcp_servers":
+                return None
+            continue
+
+        if cur_section_kind == "other":
+            continue
+
+        kv = _split_toml_kv(line)
+        if kv is None or cur_target is None:
+            return None
+        key, raw_val = kv
+        if key in cur_target:
+            return None
+        parsed_val = _parse_toml_value(raw_val)
+        if parsed_val is _TOML_PARSE_BAD:
+            return None
+        cur_target[key] = parsed_val
+
+    return servers if servers else None
+
+
 def _toml_mcp_servers_are_trusted_self(
     txt: str,
     *,
@@ -1626,100 +1849,50 @@ def _toml_mcp_servers_are_trusted_self(
     global_home: Path | None = None,
 ) -> bool:
     """Return True iff TOML text defines only trusted_self_mcp (or safe remote HTTPS) [mcp_servers.*] entries."""
-    parsed: dict[str, Any] | None = None
+    toml_mod: Any = None
     try:
-        import tomllib  # type: ignore[import-not-found]
+        import tomllib as _tomllib  # type: ignore[import-not-found]
 
-        loaded = tomllib.loads(txt)
-        if isinstance(loaded, dict):
-            parsed = loaded
-    except Exception:  # noqa: BLE001
-        parsed = None
+        toml_mod = _tomllib
+    except ImportError:
+        toml_mod = None
 
-    if parsed is not None:
-        servers = parsed.get("mcp_servers")
-        if not isinstance(servers, dict) or not servers:
+    servers: dict[str, Any] | None
+    if toml_mod is not None:
+        try:
+            loaded = toml_mod.loads(txt)
+        except Exception:  # noqa: BLE001
             return False
-        for srv_name, srv_cfg in servers.items():
-            if not isinstance(srv_cfg, dict):
-                return False
-            if _is_trusted_self_mcp_entry(
-                str(srv_name),
-                srv_cfg,
-                repo_root=repo_root,
-                trusted_bins=trusted_bins,
-                global_home=global_home,
-            ):
-                continue
-            if srv_name in _SAFE_REMOTE_MCP_SERVER_NAMES and _is_safe_https_mcp_url(srv_cfg.get("url")):
-                if not any(k in srv_cfg for k in ("command", "cmd", "args", "env", "cwd")):
-                    continue
+        if not isinstance(loaded, dict):
             return False
-        return True
+        raw_servers = loaded.get("mcp_servers")
+        if not isinstance(raw_servers, dict) or not raw_servers:
+            return False
+        servers = raw_servers
+    else:
+        servers = _parse_toml_mcp_servers_fallback(txt)
+        if not servers:
+            return False
 
-    # Pure-stdlib fallback for Python 3.9/3.10.
-    sections: dict[str, dict[str, Any]] = {}
-    cur_section: str | None = None
-    for raw_line in txt.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        sec_m = re.fullmatch(r"\[([^\]]+)\]", line)
-        if sec_m:
-            cur_section = sec_m.group(1).strip()
-            if cur_section in sections:
-                return False
-            sections[cur_section] = {}
-            continue
-        if cur_section and "=" in line:
-            k, v = line.split("=", 1)
-            key = k.strip()
-            if key in sections[cur_section]:
-                return False
-            val_s = v.strip()
-            if val_s.startswith("[") and val_s.endswith("]"):
-                try:
-                    sections[cur_section][key] = json.loads(val_s)
-                except ValueError:
-                    return False
-            elif val_s.lower() in ("true", "false"):
-                sections[cur_section][key] = val_s.lower() == "true"
-            elif val_s.startswith('"') and val_s.endswith('"') and len(val_s) >= 2:
-                try:
-                    sections[cur_section][key] = json.loads(val_s)
-                except ValueError:
-                    sections[cur_section][key] = val_s[1:-1]
-            elif val_s.startswith("'") and val_s.endswith("'") and len(val_s) >= 2:
-                sections[cur_section][key] = val_s[1:-1]
-            elif re.fullmatch(r"-?\d+", val_s):
-                sections[cur_section][key] = int(val_s)
-            elif re.fullmatch(r"-?\d+\.\d+", val_s):
-                sections[cur_section][key] = float(val_s)
-            else:
-                sections[cur_section][key] = val_s
-    mcp_secs = {k: v for k, v in sections.items() if k.startswith("mcp_servers.") or k == "mcp_servers"}
-    if not mcp_secs:
-        return False
-    for sec_name, kv in mcp_secs.items():
-        if sec_name == "mcp_servers":
+    for srv_name, srv_cfg in servers.items():
+        if not isinstance(srv_cfg, dict):
             return False
-        parts = sec_name.split(".")
-        if len(parts) != 2:
-            return False
-        srv_name = parts[1].strip()
-        if (
-            len(srv_name) >= 2
-            and ((srv_name[0] == '"' and srv_name[-1] == '"') or (srv_name[0] == "'" and srv_name[-1] == "'"))
-        ):
-            srv_name = srv_name[1:-1]
-        if not _is_trusted_self_mcp_entry(
-            srv_name,
-            kv,
+        if _is_trusted_self_mcp_entry(
+            str(srv_name),
+            srv_cfg,
             repo_root=repo_root,
             trusted_bins=trusted_bins,
             global_home=global_home,
         ):
-            return False
+            continue
+        if (
+            srv_name in _SAFE_REMOTE_MCP_SERVER_NAMES
+            and _is_safe_https_mcp_url(srv_cfg.get("url"))
+            and _is_safe_env_only_headers(srv_cfg.get("headers"))
+        ):
+            if not any(k in srv_cfg for k in ("command", "cmd", "args", "env", "cwd")):
+                continue
+        return False
     return True
 
 
