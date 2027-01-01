@@ -2300,7 +2300,8 @@ def _find_epic_specs(
         else:
             specs.append(doc)
 
-    for subdir_name in ("specs", "evidence"):
+    spec_subdirs = ("specs",) if lite else ("specs", "evidence")
+    for subdir_name in spec_subdirs:
         sub = epic_root / subdir_name
         if not sub.is_dir() or sub.is_symlink():
             continue
@@ -2312,7 +2313,9 @@ def _find_epic_specs(
                 continue
             dirnames[:] = [
                 d for d in sorted(dirnames)
-                if d not in SKIP_DIRS and not (cur / d).is_symlink()
+                if d not in SKIP_DIRS
+                and (not lite or d not in _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES)
+                and not (cur / d).is_symlink()
             ]
             for fn in sorted(filenames):
                 if fn.endswith(".md"):

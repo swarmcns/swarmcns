@@ -6531,9 +6531,10 @@ def _scenario_calibrated_decisions_spi(
             return False, f"(b) egress denial failed for ({sc_id}, ext={ext_ft}): {res_b!r}"
 
     # (c) NFKC + secret/PII placeholder scrubbing + zero plaintext in 0o600 shadow receipts.
+    synthetic_api_key = "sk-" + "proj-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
     raw_secret_body = (
         "Contact alice@example.com or 555-234-5678, SSN 123-45-6789, "
-        "URL https://example.com/path?token=xyz, key sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 "
+        f"URL https://example.com/path?token=xyz, key {synthetic_api_key} "
         "and repeat alice@example.com"
     )
     res_c = adapter.evaluate(

@@ -11781,7 +11781,10 @@ def _get_cached_repo_security_report(root: Path) -> dict[str, Any]:
         hit = _TRUST_REPORT_CACHE.get(key)
         if hit is not None and hit[0] == sig:
             return copy.deepcopy(hit[1])
-    report = cns_trust.verify_repo_security(root)
+    try:
+        report = cns_trust.verify_repo_security(root, include_archived_manifests=False)
+    except TypeError:
+        report = cns_trust.verify_repo_security(root)
     with _BOARD_FILE_CACHE_LOCK:
         if len(_TRUST_REPORT_CACHE) >= _MAX_BOARD_FILE_CACHE:
             _TRUST_REPORT_CACHE.pop(next(iter(_TRUST_REPORT_CACHE)), None)

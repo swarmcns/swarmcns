@@ -155,6 +155,8 @@ CORE_REQUIRED_EOS_FILES: tuple[str, ...] = (
     "cns_scale_advisor.py",
     "cns_deploy.py",
     "cns_recap.py",
+    "cns_decisions.py",
+    "cns_tree_index.py",
     "cns_sim_scale.py",
     "cns_mcp.py",
     "cns_site.py",
@@ -2942,6 +2944,7 @@ def _scan_lean_traps(
     warnings: list[str],
     *,
     archived_findings_out: list[dict[str, Any]] | None = None,
+    include_archived: bool = True,
 ) -> None:
     """Scan ``lakefile.lean`` and ``lakefile.toml`` for Lake build-time RCE and unpinned git dep traps.
 
@@ -2949,11 +2952,31 @@ def _scan_lean_traps(
     pinning and report the exact ``lakefile`` path. Archived/evidence copies (``archive/``,
     ``evidence/``, ``reports/``, etc.) are grouped and deduplicated by ``(package, ref)`` as
     non-blocking archival findings that do not trigger ``critical_failed``.
+    When ``include_archived=False`` (fast operational MCP/overview mode), archived/evidence
+    subtrees and ``specs/`` are pruned top-down so hyperscale repos stay sub-second.
     """
     skip_dirs = {
         ".git",
         ".lake",
+        "lake-packages",
+        ".elan",
+        "build",
         "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        "target",
+        "dist",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".cache",
+        ".cns-worktrees",
+        ".eos-worktrees",
         ".cns-local",
         ".cns-board",
         ".cns-chat",
@@ -2962,8 +2985,22 @@ def _scan_lean_traps(
         ".eos-board",
         ".eos-chat",
         ".eos-site",
-        "__pycache__",
     }
+    if not include_archived:
+        skip_dirs |= {
+            "archive",
+            "archived",
+            "evidence",
+            "reports",
+            "artifacts",
+            "snapshots",
+            "specs",
+            "epics",
+            "streams",
+            "docs",
+            "_private",
+            "scratch",
+        }
     lakefile_rels: list[str] = []
     for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
         cur = Path(dirpath)
@@ -3141,6 +3178,7 @@ def verify_repo_security(
     check_signature: bool = True,
     include_global: bool = True,
     global_home: Path | None = None,
+    include_archived_manifests: bool = True,
 ) -> dict[str, Any]:
     """Run full supply-chain, Git-config, IDE-trap, Lean Lakefile, and instruction-poisoning audit on ``repo_root``."""
     root = Path(repo_root).expanduser().resolve()
@@ -3188,6 +3226,7 @@ def verify_repo_security(
         critical,
         warnings,
         archived_findings_out=archived_manifest_findings,
+        include_archived=include_archived_manifests,
     )
     if archived_manifest_findings:
         notes.append(

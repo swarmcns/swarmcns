@@ -1454,7 +1454,7 @@ def _get_cached_verify_repo_security(repo_root: Path) -> dict[str, Any]:
         hit = _MCP_TRUST_SECURITY_CACHE.get(key)
         if hit is not None and hit[0] == sig:
             return json.loads(json.dumps(hit[1]))
-    report = cns_trust.verify_repo_security(repo_res)
+    report = cns_trust.verify_repo_security(repo_res, include_archived_manifests=False)
     with _MCP_CACHE_LOCK:
         _mcp_cache_put(
             _MCP_TRUST_SECURITY_CACHE,
@@ -1779,7 +1779,11 @@ def _mcp_discovery_stat_sig(
                             parts.append(f"EM|{pref}/{name}|{_mcp_lstat_token(m_path / 'EPIC.md')}")
                         parts.append(f"WK|{pref}/{name}|{_mcp_lstat_token(m_path / 'work')}")
                         continue
-                    if name in _MCP_SIG_SKIP_DIRS or (skip_examples and name == "examples"):
+                    if (
+                        name in _MCP_SIG_SKIP_DIRS
+                        or name in _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES
+                        or (skip_examples and name == "examples")
+                    ):
                         continue
                     if is_local_root and depth == 0 and name in (
                         "board", "chains", "recall_shards", "backups", "cache", "logs", "locks"
@@ -1812,7 +1816,7 @@ def _mcp_discovery_stat_sig(
 
         # Include auto-discovered standalone/nested epics at depth 1..5 under custom subdirectories
         # (matching streams._discover_epic_dirs(max_depth=5)).
-        _custom_skip = _MCP_SIG_SKIP_DIRS | {
+        _custom_skip = _MCP_SIG_SKIP_DIRS | _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES | {
             "specs", "epics", "streams", "private", "internal", ".cns-local", ".eos-local",
             ".cns-board", ".eos-board", ".cns-site", ".eos-site", "examples", "fixtures", "test_fixtures",
             "_cns", "_eos",
@@ -1831,7 +1835,12 @@ def _mcp_discovery_stat_sig(
             for ent in ents:
                 if c_dep == 0 and ent.name in _custom_skip:
                     continue
-                if ent.name in _MCP_SIG_SKIP_DIRS or ent.name in ("examples", "fixtures", "test_fixtures", "_cns", "_eos"):
+                if (
+                    ent.name in _MCP_SIG_SKIP_DIRS
+                    or ent.name in _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES
+                    or ent.name in ("examples", "fixtures", "test_fixtures", "_cns", "_eos")
+                    or ent.name.startswith(".")
+                ):
                     continue
                 try:
                     st = ent.stat(follow_symlinks=False)
@@ -1976,7 +1985,13 @@ def _mcp_snapshot_stat_sig(
                     continue
                 for ent in entries:
                     name = ent.name
-                    if name in _MCP_SIG_SKIP_DIRS or name in ("LOG", "generated") or name.endswith(".lock") or ".tmp." in name:
+                    if (
+                        name in _MCP_SIG_SKIP_DIRS
+                        or name in _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES
+                        or name in ("LOG", "generated")
+                        or name.endswith(".lock")
+                        or ".tmp." in name
+                    ):
                         continue
                     if name.startswith((
                         "dashboard_snapshot_cache.json",
@@ -2062,7 +2077,12 @@ def _mcp_snapshot_stat_sig(
             for ent in sc_ents:
                 if sc_dep == 0 and ent.name in _snap_custom_skip:
                     continue
-                if ent.name in _MCP_SIG_SKIP_DIRS or ent.name in ("examples", "fixtures", "test_fixtures", "_cns", "_eos"):
+                if (
+                    ent.name in _MCP_SIG_SKIP_DIRS
+                    or ent.name in _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES
+                    or ent.name in ("examples", "fixtures", "test_fixtures", "_cns", "_eos")
+                    or ent.name.startswith(".")
+                ):
                     continue
                 try:
                     st_top = ent.stat(follow_symlinks=False)
@@ -5442,25 +5462,36 @@ def _tool_overview_impl(
     else:
         o1_ep_dir = None
 
-    private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
     sidecar_map_ov, sidecar_ok_ov = _load_sidecar_scope_map(server.repo_root)
 
     if o1_ep_dir is not None:
-        # O(1) direct epic overview without scanning sibling epics
-        rel_p = o1_ep_dir.relative_to(server.repo_root.resolve()).as_posix()
+        # O(1) direct epic overview without scanning sibling epics or full repo tree
+        repo_res_ov = server.repo_root.resolve()
+        rel_p = o1_ep_dir.relative_to(repo_res_ov).as_posix()
         ep_obj = epic_mod.load_epic(o1_ep_dir, repo_root=server.repo_root)
+        single_priv_ids: set[str] = set()
+        single_priv_prefs: tuple[str, ...] = ()
+        try:
+            if cns_privacy.is_epic_in_private_stream(server.repo_root, o1_ep_dir):
+                single_priv_ids.add(ep_obj.name)
+                single_priv_prefs = (rel_p,)
+        except Exception:  # noqa: BLE001
+            single_priv_ids.add(ep_obj.name)
+            single_priv_prefs = (rel_p,)
+        private_epic_ids: set[str] = set(single_priv_ids)
+        private_rel_prefixes: list[str] = list(single_priv_prefs)
         ep_info_priv, ep_info_scope = _epic_scope_info(
             server.repo_root,
             ep_obj,
-            private_epic_ids=private_epic_ids,
-            private_rel_prefixes=private_rel_prefixes,
+            private_epic_ids=single_priv_ids,
+            private_rel_prefixes=single_priv_prefs,
             sidecar_map=sidecar_map_ov,
             sidecar_ok=sidecar_ok_ov,
         )
         is_priv_ep = (
             ep_info_scope in ("local_private", _SCOPE_CONFLICT)
-            or _is_private_path_or_epic_ref(ep_obj.name, private_epic_ids, private_rel_prefixes)
-            or _is_private_path_or_epic_ref(rel_p, private_epic_ids, private_rel_prefixes)
+            or _is_private_path_or_epic_ref(ep_obj.name, single_priv_ids, single_priv_prefs)
+            or _is_private_path_or_epic_ref(rel_p, single_priv_ids, single_priv_prefs)
         )
         ep_gate = evaluate_mcp_resource_gate(
             profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
@@ -5475,50 +5506,71 @@ def _tool_overview_impl(
             meta = {"repo_name": server.repo_root.name, "counts": {}}
             snap = {"owner_inbox": []}
         else:
-            cs_ov = streams_mod._storage_spi()
-            ep_counts: dict[str, int] = {"total": 0, "done": 0, "active": 0, "queued": 0, "waiting": 0}
-            try:
-                ep_cards, _ = epic_mod.load_cards(ep_obj, viewer=eff_viewer)
-                for _cid, c in ep_cards.items():
-                    if getattr(c, "error", None) or getattr(c, "read_state", "readable") != "readable":
-                        continue
-                    c_sc = _narrow_card_scope(
-                        str(getattr(c, "scope_id", "") or ep_info_scope), ep_info_scope
-                    )
-                    if not _viewer_can_see_scope(eff_viewer, c_sc):
-                        continue
-                    ep_counts["total"] += 1
-                    st_low = str(getattr(c, "status", "") or "").lower()
-                    if st_low in ("done", "shipped", "closed", "complete", "completed"):
-                        ep_counts["done"] += 1
-                    elif st_low in ("active", "in_progress", "claimed", "running"):
-                        ep_counts["active"] += 1
-                    elif st_low in ("waiting", "wait-human", "blocked", "paused"):
-                        ep_counts["waiting"] += 1
-                    else:
-                        ep_counts["queued"] += 1
-            except cs_ov.StorageError:
-                pass
             ep_meta_dir = cns_config.resolve_epic_meta_dir(o1_ep_dir)
-            last_cp = None
-            try:
-                last_cp = streams_mod._extract_last_checkpoint(
-                    ep_meta_dir / "STATE.md", repo_root=server.repo_root, viewer=eff_viewer
-                )
-            except Exception:  # noqa: BLE001
+            o1_sig = (
+                str(o1_ep_dir),
+                _mcp_lstat_token(ep_meta_dir / "work"),
+                _mcp_lstat_token(ep_meta_dir / "EPIC.md"),
+                _mcp_lstat_token(ep_meta_dir / "STATE.md"),
+                _mcp_config_stat_sig(repo_res_ov),
+                ep_info_scope,
+                bool(ep_info_priv),
+                (
+                    tuple(sorted(str(s) for s in getattr(eff_viewer, "visible", ()) or ())),
+                    bool(getattr(eff_viewer, "is_static_export", False)),
+                ),
+            )
+            o1_hit = None
+            with _MCP_CACHE_LOCK:
+                o1_hit = _MCP_SNAPSHOT_CACHE.get(("o1_overview", o1_sig))
+            if o1_hit is not None:
+                ep_entry, ep_counts = json.loads(json.dumps(o1_hit))
+                epics_list = [ep_entry]
+                meta = {"repo_name": server.repo_root.name, "counts": ep_counts}
+                snap = {"owner_inbox": []}
+            else:
+                cs_ov = streams_mod._storage_spi()
+                ep_counts: dict[str, int] = {"total": 0, "done": 0, "active": 0, "queued": 0, "waiting": 0}
+                try:
+                    ep_cards, _ = epic_mod.load_cards(ep_obj, viewer=eff_viewer)
+                    for _cid, c in ep_cards.items():
+                        if getattr(c, "error", None) or getattr(c, "read_state", "readable") != "readable":
+                            continue
+                        c_sc = _narrow_card_scope(
+                            str(getattr(c, "scope_id", "") or ep_info_scope), ep_info_scope
+                        )
+                        if not _viewer_can_see_scope(eff_viewer, c_sc):
+                            continue
+                        ep_counts["total"] += 1
+                        st_low = str(getattr(c, "status", "") or "").lower()
+                        if st_low in ("done", "shipped", "closed", "complete", "completed"):
+                            ep_counts["done"] += 1
+                        elif st_low in ("active", "in_progress", "claimed", "running"):
+                            ep_counts["active"] += 1
+                        elif st_low in ("waiting", "wait-human", "blocked", "paused"):
+                            ep_counts["waiting"] += 1
+                        else:
+                            ep_counts["queued"] += 1
+                except cs_ov.StorageError:
+                    pass
                 last_cp = None
-            ep_status = "active"
-            ep_title = ep_obj.name
-            try:
-                ep_md_fm, ep_md_title, _ = _cns_tree_index._parse_frontmatter_and_head(ep_meta_dir / "EPIC.md")
-                if ep_md_title:
-                    ep_title = ep_md_title
-                if ep_md_fm.get("status"):
-                    ep_status = ep_md_fm["status"]
-            except Exception:  # noqa: BLE001
-                pass
-            epics_list = [
-                {
+                try:
+                    last_cp = streams_mod._extract_last_checkpoint(
+                        ep_meta_dir / "STATE.md", repo_root=server.repo_root, viewer=eff_viewer
+                    )
+                except Exception:  # noqa: BLE001
+                    last_cp = None
+                ep_status = "active"
+                ep_title = ep_obj.name
+                try:
+                    ep_md_fm, ep_md_title, _ = _cns_tree_index._parse_frontmatter_and_head(ep_meta_dir / "EPIC.md")
+                    if ep_md_title:
+                        ep_title = ep_md_title
+                    if ep_md_fm.get("status"):
+                        ep_status = ep_md_fm["status"]
+                except Exception:  # noqa: BLE001
+                    pass
+                ep_entry = {
                     "id": ep_obj.name,
                     "title": ep_title,
                     "status": ep_status,
@@ -5528,10 +5580,18 @@ def _tool_overview_impl(
                     "scope_id": ep_info_scope,
                     "private": ep_info_priv,
                 }
-            ]
-            meta = {"repo_name": server.repo_root.name, "counts": ep_counts}
-            snap = {"owner_inbox": []}
+                with _MCP_CACHE_LOCK:
+                    _mcp_cache_put(
+                        _MCP_SNAPSHOT_CACHE,
+                        ("o1_overview", o1_sig),
+                        json.loads(json.dumps((ep_entry, ep_counts))),
+                        _MCP_MAX_SNAPSHOT_CACHE,
+                    )
+                epics_list = [ep_entry]
+                meta = {"repo_name": server.repo_root.name, "counts": ep_counts}
+                snap = {"owner_inbox": []}
     else:
+        private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
         snap, _ = _get_cached_repo_snapshot(
             server.repo_root,
             eff_viewer=eff_viewer,

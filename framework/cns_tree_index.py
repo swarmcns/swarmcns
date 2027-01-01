@@ -674,6 +674,44 @@ def resolve_epic_dir_o1(
         if is_epic_dir(cand_res):
             return cand_res
 
+    # 3.5 Shallow 1-level prefix match (e.g. EPIC_002_XYZ -> specs/INCOMPLETE/EPIC_002_XYZ_FULL_TITLE)
+    if len(parts) == 1:
+        prefix_under = leaf + "_"
+        containers = (
+            *_STANDARD_CONTAINER_DIRS,
+            "specs/INCOMPLETE",
+            "specs/INCOMPLETE/IN-PROCESS",
+            "specs/COMPLETE",
+            "specs/DEFERRED",
+            *_PRIVATE_CONTAINER_DIRS,
+            *_configured_stream_rel_paths(root_res),
+        )
+        seen_cont: set[str] = set()
+        for rel_c in containers:
+            if rel_c in seen_cont:
+                continue
+            seen_cont.add(rel_c)
+            cdir = root_res / rel_c
+            if not cdir.is_dir() or cdir.is_symlink():
+                continue
+            try:
+                with os.scandir(str(cdir)) as it:
+                    for ent in sorted(it, key=lambda e: e.name):
+                        if ent.name != leaf and not ent.name.startswith(prefix_under):
+                            continue
+                        try:
+                            if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
+                                continue
+                            cand_res = Path(ent.path).resolve()
+                            if not (cand_res == root_res or cand_res.is_relative_to(root_res)):
+                                continue
+                        except OSError:
+                            continue
+                        if is_epic_dir(cand_res):
+                            return cand_res
+            except OSError:
+                continue
+
     # 4. Persistent SQLite index lookup (if already built, read-only open)
     db_path = _tree_index_db_path(root_res)
     if db_path.is_file() and not db_path.is_symlink():

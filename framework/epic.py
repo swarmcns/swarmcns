@@ -20323,10 +20323,16 @@ def _iter_repo_epics_for_board(
 ) -> list[Epic]:
     """Discover all valid Epic objects inside ``repo_root`` (excluding _eos internals & .git)."""
     import cns_board as _eos_board
+    import cns_tree_index as _cns_ti
 
     found: list[Epic] = []
     seen_roots: set[Path] = set()
-    skip = set(_eos_board._SCAN_SKIP_DIRS) | {"examples"}
+    skip = (
+        set(_eos_board._SCAN_SKIP_DIRS)
+        | set(_cns_ti.COMMON_SCAN_SKIP_DIRS)
+        | set(_cns_ti.OPERATIONAL_PRUNE_SUBTREES)
+        | {"examples"}
+    )
     for base in _eos_board._active_card_search_roots(
         repo_root.resolve(),
         include_configured_streams=include_configured_streams,

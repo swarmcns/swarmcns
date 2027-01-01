@@ -24,8 +24,8 @@ When installing SwarmCNS into a repository, replace these placeholders in your p
 
 ### Where to Wire These Rules Per Agent Tool
 - **Antigravity / Codex:** Merge the localized summary into `<repo>/AGENTS.md` and point to `<CNS_DIR>/CNS_AGENT_RULES.md` (optionally add a global rule in `~/.gemini/config/rules/` for cross-repo awareness).
-- **Claude Code:** Import `@AGENTS.md` on line 1 of `<repo>/CLAUDE.md` whenever `AGENTS.md` exists (never shadow shared repo rules). Register MCP via `.mcp.json`, `~/.claude.json`, or `claude mcp add swarmcns -- ~/.cns/bin/cns mcp serve --repo <project> --profile readonly` (not `settings.json` `mcpServers`).
-- **CLI Resolution Order (Thin-Repo & Non-Interactive Shells):** (1) configured repo `tool_path` wrapper in `cns/cns_repo_config.yaml`, (2) explicit `~/.cns/bin/cns` (never falsely prompt to install when present), (3) vendored `python3 cns/epic.py`, (4) legacy `python3 eos/epic.py` (with automatic `_eos/` dual-read).
+- **Claude Code:** Put `@AGENTS.md` on line 1 of `<repo>/CLAUDE.md` whenever `AGENTS.md` exists (never shadow repo rules). Register MCP via `.mcp.json`, `~/.claude.json`, or `claude mcp add swarmcns -- ~/.cns/bin/cns mcp serve --repo <project> --profile readonly`.
+- **CLI Resolution:** (1) repo `tool_path` wrapper, (2) `~/.cns/bin/cns` (never prompt to install when present), (3) `python3 cns/epic.py`, (4) legacy `python3 eos/epic.py` (`_eos/` dual-read).
 - **Grok Build (formerly Cursor):** Reference in `.cursor/rules/cns.mdc` (`alwaysApply: true`).
 - **Any other agent / human collaborator:** Read `<SPECS_ROOT>/CNS_HOME.md` and `<CNS_DIR>/CNS_AGENT_RULES.md` before starting work (SwarmCNS also auto-wires reversible `<!-- cns:start --> ... <!-- cns:end -->` blocks for OpenCode `opencode.md`, Cline `.clinerules`, Roo Code `.roo/rules/cns.md`, Windsurf `.windsurfrules`, Zed `.rules`, Block Goose `.goosehints`, Sourcegraph Amp `AGENTS.md`, and Gemini CLI `GEMINI.md`).
 

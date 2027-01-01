@@ -656,6 +656,7 @@ _APPROVED_SQLITE_CONNECT_FILES: frozenset[str] = frozenset({
     "framework/cns_storage_sqlite.py",
     "framework/cns_recall.py",
     "framework/cns_recall_shards.py",
+    "framework/cns_tree_index.py",
     "framework/cns_housekeep.py",
     "framework/cns_finops_parsers.py",
 })

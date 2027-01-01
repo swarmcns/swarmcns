@@ -865,6 +865,58 @@ def evaluate_spi_plugin_monotonic_gate(
     return "allow"
 
 
+_EXT_SEC_CACHE_LOCK = threading.Lock()
+_EXT_SEC_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+
+
+def _cached_verify_repo_security_fast(root: Path) -> dict[str, Any]:
+    """Run ``cns_trust.verify_repo_security(root, include_archived_manifests=False)`` cached per anchor mtime.
+
+    Includes ``id(cns_trust.verify_repo_security)`` in the key so test monkeypatches never hit stale entries,
+    and falls back to positional call if a monkeypatched stub does not accept ``include_archived_manifests``.
+    """
+    fn = cns_trust.verify_repo_security
+    root_res = root.expanduser().resolve()
+
+    def _mt(p: Path) -> tuple[int, int]:
+        try:
+            st = os.lstat(str(p))
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (-1, -1)
+
+    sig_paths = (
+        root_res / ".git" / "config",
+        root_res / "cns" / "cns_repo_config.yaml",
+        root_res / "eos" / "eos_repo_config.yaml",
+        root_res / ".mcp.json",
+        root_res / ".codex" / "config.toml",
+        root_res / ".cursor" / "mcp.json",
+        root_res / "lakefile.lean",
+        root_res / "lakefile.toml",
+        root_res / "lake-manifest.json",
+        root_res / "AGENTS.md",
+        root_res / "CLAUDE.md",
+        root_res / ".cns-local" / "trust_policy.json",
+    )
+    sig = (id(fn), tuple(_mt(p) for p in sig_paths), int(time.monotonic() // 5))
+    key = str(root_res)
+    with _EXT_SEC_CACHE_LOCK:
+        hit = _EXT_SEC_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            return dict(hit[1])
+    try:
+        rep = fn(root_res, include_archived_manifests=False)
+    except TypeError:
+        rep = fn(root_res)
+    out = dict(rep) if isinstance(rep, Mapping) else {"ok": False}
+    with _EXT_SEC_CACHE_LOCK:
+        if len(_EXT_SEC_CACHE) > 64:
+            _EXT_SEC_CACHE.clear()
+        _EXT_SEC_CACHE[key] = (sig, out)
+    return dict(out)
+
+
 def verify_local_trust_anchor(
     repo_root: Path | str | None = None,
     *,
@@ -1037,7 +1089,7 @@ def verify_local_trust_anchor(
     sec_res: dict[str, Any] | None = None
     if verify_repo and cns_trust is not None:
         try:
-            sec_res = dict(cns_trust.verify_repo_security(root))
+            sec_res = dict(_cached_verify_repo_security_fast(root))
             if not bool(sec_res.get("ok")):
                 return {
                     "ok": False,
@@ -1304,7 +1356,7 @@ def evaluate_extension_trust(
 
     if verify_repo and cns_trust is not None:
         try:
-            sec = cns_trust.verify_repo_security(root)
+            sec = _cached_verify_repo_security_fast(root)
             if not bool(sec.get("ok")):
                 return {
                     "allowed": False,
