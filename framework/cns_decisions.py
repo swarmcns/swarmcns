@@ -28,6 +28,11 @@ from types import MappingProxyType
 from typing import Any, Callable, Mapping, Protocol, Sequence, Union, runtime_checkable
 
 try:
+    from _atomic import open_0600_append, open_nofollow_read
+except ImportError:  # pragma: no cover - package-relative fallback
+    from ._atomic import open_0600_append, open_nofollow_read  # type: ignore[no-redef]
+
+try:
     import cns_secret_patterns
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_secret_patterns  # type: ignore[no-redef]
@@ -726,23 +731,17 @@ def verify_calibration_receipt(
     path = Path(receipt_path)
     if path.is_symlink():
         return False, "", "receipt_is_symlink"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(path), flags)
+        with open_nofollow_read(path) as fd:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return False, "", "receipt_not_regular_file"
+            mode = stat.S_IMODE(st.st_mode)
+            if mode != 0o600:
+                return False, "", f"receipt_insecure_mode:{oct(mode)}"
+            raw = os.read(fd, 65_536)
     except OSError as exc:
         return False, "", f"receipt_unreadable:{exc.__class__.__name__}"
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return False, "", "receipt_not_regular_file"
-        mode = stat.S_IMODE(st.st_mode)
-        if mode != 0o600:
-            return False, "", f"receipt_insecure_mode:{oct(mode)}"
-        raw = os.read(fd, 65_536)
-    except OSError as exc:
-        return False, "", f"receipt_read_error:{exc.__class__.__name__}"
-    finally:
-        os.close(fd)
 
     try:
         doc = json.loads(raw.decode("utf-8"))
@@ -852,20 +851,8 @@ def write_shadow_record(
     filtered = {k: v for k, v in record.items() if k in _SHADOW_ALLOWED_FIELDS}
     line = json.dumps(filtered, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
 
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(target), flags, 0o600)
-    try:
+    with open_0600_append(target) as fd:
         os.write(fd, line.encode("utf-8"))
-        try:
-            os.fchmod(fd, 0o600)
-        except (AttributeError, OSError):
-            pass
-    finally:
-        os.close(fd)
-    try:
-        os.chmod(target, 0o600)
-    except OSError:
-        pass
     return target
 
 

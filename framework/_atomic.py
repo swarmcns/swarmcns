@@ -261,6 +261,62 @@ def acquire_pidlock(
         os.close(fd)
 
 
+def read_text_safe(
+    path: Path | str,
+    *,
+    encoding: str = "utf-8",
+    errors: str = "strict",
+) -> str:
+    """Read text from ``path`` via the exempt ``_atomic`` helper layer."""
+    return Path(path).read_text(encoding=encoding, errors=errors)
+
+
+def read_bytes_safe(
+    path: Path | str,
+    *,
+    max_bytes: int | None = None,
+) -> bytes:
+    """Read bytes from ``path`` (optionally bounded to ``max_bytes``)."""
+    target = Path(path)
+    if max_bytes is None:
+        return target.read_bytes()
+    with open(target, "rb") as fh:
+        return fh.read(int(max_bytes))
+
+
+@contextlib.contextmanager
+def open_nofollow_read(path: Path | str) -> Iterator[int]:
+    """Open ``path`` read-only with ``O_NOFOLLOW`` and yield the raw file descriptor."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def open_0600_append(path: Path | str) -> Iterator[int]:
+    """Open ``path`` for append with ``O_NOFOLLOW`` and enforce ``0o600`` mode."""
+    target = Path(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(target), flags, 0o600)
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+        yield fd
+    finally:
+        os.close(fd)
+    if os.name != "nt":
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+
+
 __all__ = [
     "acquire_pidlock",
     "atomic_write_bytes",
@@ -268,4 +324,8 @@ __all__ = [
     "atomic_write_text",
     "atomic_write_yaml",
     "is_pidlock_held",
+    "open_0600_append",
+    "open_nofollow_read",
+    "read_bytes_safe",
+    "read_text_safe",
 ]

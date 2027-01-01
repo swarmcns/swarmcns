@@ -142,7 +142,7 @@ def test_handbook_61_trial_doc_and_frontdoor_i18n_sync() -> None:
         assert tok in hb61_txt, f"Handbook #61 missing {tok!r}"
 
     hb_readme = (ROOT / "docs" / "handbooks" / "README.md").read_text(encoding="utf-8")
-    assert "All 61 Handbooks by Domain" in hb_readme
+    assert "All 62 Handbooks by Domain" in hb_readme
     assert "HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS_HANDBOOK.md" in hb_readme
 
     trial = ROOT / "instructions" / "DISPOSABLE_60S_TRIAL_PROMPT.md"
@@ -172,10 +172,10 @@ def test_assistant_knowledge_and_chat_cover_recap_anti_yolo_and_session_finder(t
     for tok in (
         "52/52/2/7/14/20/94/97",
         "`97` MCP tools",
-        "130` Lean 4 modules",
-        "1,116` public",
-        "33` `$0` Sim-Lab scenarios",
-        "61` step-by-step operational handbooks",
+        "131` Lean 4 modules",
+        "1,124` public",
+        "34` `$0` Sim-Lab scenarios",
+        "62` step-by-step operational handbooks",
         "RecapAndBriefGateMatrix",
         "DISPOSABLE_60S_TRIAL_PROMPT.md",
         "Anti-YOLO",
@@ -208,7 +208,7 @@ def test_assistant_knowledge_and_chat_cover_recap_anti_yolo_and_session_finder(t
 def test_verification_and_cli_docs_reflect_epic080_totals() -> None:
     ver = (ROOT / "docs" / "VERIFICATION.md").read_text(encoding="utf-8")
     for tok in (
-        "130 Lean 4 modules with `1,116` public theorems",
+        "131 Lean 4 modules with `1,124` public theorems",
         "RecapAndBriefGateMatrix.lean",
         "33` scenarios total",
         "recap_anti_yolo_and_session_finder",
@@ -220,33 +220,33 @@ def test_verification_and_cli_docs_reflect_epic080_totals() -> None:
         assert tok in cli, f"docs/CLI_REFERENCE.md missing {tok!r}"
 
     tour = (ROOT / "docs" / "DASHBOARD_TOUR.md").read_text(encoding="utf-8")
-    for tok in ("Active Workstreams", "Find Session", "Anti-YOLO blast-radius", "/api/kanban.json", "3,893"):
+    for tok in ("Active Workstreams", "Find Session", "Anti-YOLO blast-radius", "/api/kanban.json", "3,947"):
         assert tok in tour, f"docs/DASHBOARD_TOUR.md missing {tok!r}"
 
 
 def test_sim_template_and_catalog_count_parity() -> None:
     sim_src = (FRAMEWORK / "cns_sim.py").read_text(encoding="utf-8")
     assert '"k8s", "recap"' in sim_src
-    assert "all=33" in sim_src
+    assert "34 total" in sim_src
     assert "recap=1" in sim_src
-    assert "all 33 scenarios" in sim_src
+    assert "all 34 scenarios" in sim_src
 
     hb61 = (ROOT / "docs" / "handbooks" / "HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS_HANDBOOK.md").read_text(encoding="utf-8")
     assert "check_v220_epic080_recap_and_brief_ratchet" not in hb61
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "FAQ (129 Q&A)" in readme
-    assert "3,893 UI keys" in readme
+    assert "3,947 UI keys" in readme
     assert "129 FAQs" in readme
 
     qs = (ROOT / "QUICKSTART.md").read_text(encoding="utf-8")
-    assert "130` Lean 4 modules / `1,320` theorems" in qs
-    assert "33` `$0` Sim-Lab scenarios" in qs
+    assert "131` Lean 4 modules / `1,328` theorems" in qs
+    assert "34` `$0` Sim-Lab scenarios" in qs
     assert "129` Q&A" in qs
-    assert "61 Operational Handbooks" in qs
-    assert "3,893` keys" in qs
+    assert "62 Operational Handbooks" in qs
+    assert "3,947` keys" in qs
 
     faq = (ROOT / "docs" / "FAQ.md").read_text(encoding="utf-8")
-    assert "3,893` UI keys" in faq
+    assert "3,947` UI keys" in faq
     assert "52/52/2/7/14/20/94/97" in faq
     assert "91` offline tools" in faq

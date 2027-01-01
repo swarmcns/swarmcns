@@ -7,7 +7,7 @@ Step-by-step, copy-pasteable operational playbooks for **SwarmCNS** — **the ag
 ## Table of Contents
 
 1. [7 Copy-Ready Quick-Start Runbooks](#7-copy-ready-quick-start-runbooks)
-2. [All 61 Handbooks by Domain](#all-61-handbooks-by-domain)
+2. [All 62 Handbooks by Domain](#all-62-handbooks-by-domain)
 3. [Quick Reference Map](#quick-reference-map)
 
 ---
@@ -153,7 +153,7 @@ python3 framework/epic.py sim-lab --json
 
 ---
 
-## All 61 Handbooks by Domain
+## All 62 Handbooks by Domain
 
 ### Metaswarms, Multi-User Admin & Chief of Staff
 
@@ -235,10 +235,11 @@ python3 framework/epic.py sim-lab --json
 55. **[A2A Protocol Bridge, Multi-Lab Model Composition & Universal Agent Interop Handbook](A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md)** — Expose SwarmCNS over the loopback-first A2A JSON-RPC bridge (`cns a2a serve|card|token`, `A2aProfileGateMatrix.lean`), configure 4-step cross-lab model composition presets (`cns models --compose`, `cns models preset apply`, `cns usage leaderboard --by-step-class`, 14-locale RTL Dashboard Settings), run opt-in `PRIV-06`-partitioned memory consolidation (`cns recall --consolidate`), and connect 9 external agent frameworks (`examples/integrations/agent-frameworks/`).
 56. **[Adaptive Orchestration, Metacognition & Cloud Pod Resilience Handbook](ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md)** — Model-agnostic declarative `effort` and `65536` output headroom floor, minimal 7-tool `primitives` MCP profile, 1-command `cns mcp setup`, `RL-12` bloat linters and `cns ship-check`, safe multi-mount `cns epic split`, zero-config Tier `0 <-> 1 <-> 2` runtime scaling, hybrid `depth 2..12` `cortex_subtasks` and Split-Before-Surge, cloud pod checkpointing/`pod_epoch` zombie fencing/`cns pod recover`, encrypted off-host S3/R2 `cns replica` sync, Zero-Back-Edge `cns cortex query`, pre-bisect `STALE_CONTRACT` eviction, AND-OR epistemic percolation with `SUSPECT_HOLD`, closed-loop priority `S(c)`, empirical `C0..C2` ceremony calibration, anti-gaming Thompson bandits, Impossibility & Goal-Reframing Dossiers, parallel Lean 4 antichain verification, and `$0.00` `cns sim-lab --suite adaptive` / `cns sim-scale --adaptive --chaos`.
 57. **[Micro-Swarms, Communication Topologies & Replica Cache Affinity Handbook](MICRO_SWARMS_TOPOLOGY_AND_CACHE_AFFINITY_HANDBOOK.md)** — Opt-in high-concurrency small-model micro-swarm bursts (`triage`, `screen`, `rubric_judge`, `ensemble`, `red_team`, `duel_par`) with `$0` dry-run default, unconditional `<untrusted_micro_swarm>` quarantine, and `PRIV-06` remote clamping; declarative YAML communication topologies (`peer_to_peer_groups` chord bridges, `hierarchical`, `debate`, `relay`) with host-bound sender identity and hard send/char/model budgets; and deterministic KV prefix-cache affinity routing (`cns models pool`) across self-hosted `vLLM`/`SGLang`/`llama.cpp` replicas with DNS-rebinding IP pinning and local-only private-LAN opt-in.
-58. **[Plugin SPI & External Extensions Handbook](PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md)** — Author and package out-of-tree `swarmcns.plugins` (`EXTENSION_API_VERSION = "1.4"`) extensions with CLI subcommands, opt-in `cos_write` MCP tools pinned to `server.repo_root`, federated recall shard and transfer hooks, editable installs, and LaunchAgent reload patterns without modifying SwarmCNS core.
+58. **[Plugin SPI & External Extensions Handbook](PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md)** — Author and package out-of-tree `swarmcns.plugins` (`EXTENSION_API_VERSION = "1.5"`) extensions with CLI subcommands, opt-in `cos_write` MCP tools pinned to `server.repo_root`, federated recall shard and transfer hooks, editable installs, and LaunchAgent reload patterns without modifying SwarmCNS core.
 59. **[Multi-Repo Self-Organization, Modular Rules, Hooks & Unified Attention Handbook](SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md)** — Coordinate multi-repo fleets with 4-mode zero-overhead self-organization (`~/.cns/portfolio.yaml`, `SharedRuntimeLock`, disjoint fleet coordinators, `cns ambient route-check`), universal `cns session title` across 13 IDE/CLI clients, upgrade-safe `.cns/rules/*.md` and declarative `cns/cns_hooks.yaml`, and the Unified Owner Attention Hub (`cns attention`, `cns_attention_summary`, Attention Drawer) paired with instant searchable Settings and 4-segment `[[CNS_NAV:...]]` deep-links.
 60. **[Portable Single-Namespace Kubernetes Deployment Handbook](KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md)** — Deploy `cns-mcp`, `campaigns-steward`, `enclaves-custodian`, and bundled or TLS-enforced external Postgres into any Kubernetes cluster inside one namespace via the offline `cns deploy` engine, cloud-agnostic Helm chart, read-only secret staging, GHCR workflow, and private-registry mirror script (`K8sDeployGateMatrix.lean`, `CnsK8sSecretBootstrapLock.tla`, `$0` Sim-Lab `--suite k8s`).
 61. **[Human `/recap`, Anti-YOLO Decision Briefs & Cross-Session Finder Handbook](HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS_HANDBOOK.md)** — Reload context in `<15s` with strict `<= 20`-line 5-section `/recap` (`cns recap`, `cns_recap` MCP, `#recapDrawer`), review high-stakes decisions with deterministic Anti-YOLO blast-radius flags and custom 3rd-option replies, jump across Active Workstreams, search past chats in `<50ms` via privacy-partitioned FTS5 (`cns find-session`, `cns recall --sessions`), and try SwarmCNS in 60 seconds with zero risk (`RecapAndBriefGateMatrix.lean`, `$0` Sim-Lab `--suite recap`).
+62. **[Calibrated Decisions SPI & Monotonic Semantic Sweeps Handbook](CALIBRATED_DECISIONS_SPI_HANDBOOK.md)** — Separate deterministic governance from optional zero-output-token semantic classification (`cns_decisions.py`, SPI v1.5 `register_decision_providers` / `route_recap_action`), run shadow-first `$0` offline sweeps across backlog overlap, follow-on dedup, recall drift, plan review, and quarantined intake with `PRIV-06` clamping and zero mutation authority (`DecisionGateMatrix.lean`, `$0` Sim-Lab `--suite decisions`).
 
 [↑ Back to Top](#table-of-contents)
 
@@ -308,6 +309,7 @@ python3 framework/epic.py sim-lab --json
 | Build out-of-tree `swarmcns.plugins` extensions with CLI commands, scoped MCP tools, or federated recall hooks | [PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md](PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md) |
 | Coordinate multiple repos without collisions, set live session titles, keep `.cns/rules/*.md` across upgrades, bind `cns_hooks.yaml`, or triage Unified Owner Attention | [SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md](SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md) |
 | Deploy SwarmCNS into any Kubernetes cluster (single namespace, zero `ClusterRole`, read-only secrets, bundled/external TLS Postgres, ACR/ECR/GAR/Harbor mirror) | [KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md](KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md) |
+| Run shadow-first, zero-output-token calibrated semantic sweeps alongside deterministic hard gates (SPI v1.5) | [CALIBRATED_DECISIONS_SPI_HANDBOOK.md](CALIBRATED_DECISIONS_SPI_HANDBOOK.md) |
 
 ---
 

@@ -25,6 +25,11 @@ from typing import Any
 
 import yaml
 
+try:
+    from _atomic import read_text_safe
+except ImportError:  # pragma: no cover - package-relative fallback
+    from ._atomic import read_text_safe  # type: ignore[no-redef]
+
 def _storage_spi() -> Any:
     """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
     try:
@@ -3935,7 +3940,7 @@ def _check_claude_shadowing(repo_root: Path) -> bool:
     if not (agents_p.is_file() and claude_p.is_file()) or agents_p.is_symlink() or claude_p.is_symlink():
         return False
     try:
-        txt = claude_p.read_text(encoding="utf-8", errors="replace")
+        txt = read_text_safe(claude_p, encoding="utf-8", errors="replace")
     except OSError:
         return False
     return not cns_rules_lint._has_agents_md_import(txt)
@@ -3961,7 +3966,7 @@ def _detect_repo_mcp_servers(repo_root: Path) -> set[str]:
         if p.is_symlink() or not p.is_file():
             continue
         try:
-            raw = p.read_text(encoding="utf-8", errors="replace")
+            raw = read_text_safe(p, encoding="utf-8", errors="replace")
         except OSError:
             continue
         low = raw.lower()
@@ -4080,7 +4085,7 @@ def diagnose_repo_setup(
         )
         if cfg_file is not None:
             try:
-                cfg_txt = cfg_file.read_text(encoding="utf-8", errors="replace")
+                cfg_txt = read_text_safe(cfg_file, encoding="utf-8", errors="replace")
                 if "purposes:" not in cfg_txt and "purpose:" not in cfg_txt:
                     pre_purpose_repo = True
             except OSError:
@@ -4129,7 +4134,7 @@ def diagnose_repo_setup(
             cj = eff_home / ".claude.json"
             try:
                 if cj.is_file() and not cj.is_symlink():
-                    cj_low = cj.read_text(encoding="utf-8", errors="replace").lower()
+                    cj_low = read_text_safe(cj, encoding="utf-8", errors="replace").lower()
                     mcp_registered = "swarmcns" in cj_low or '"cns"' in cj_low
             except OSError:
                 mcp_registered = False
@@ -4137,7 +4142,7 @@ def diagnose_repo_setup(
             cfg_t = eff_home / ".codex" / "config.toml"
             if cfg_t.is_file() and not cfg_t.is_symlink():
                 try:
-                    t_low = cfg_t.read_text(encoding="utf-8", errors="replace").lower()
+                    t_low = read_text_safe(cfg_t, encoding="utf-8", errors="replace").lower()
                     mcp_registered = "[mcp_servers.swarmcns]" in t_low or "[mcp_servers.cns]" in t_low
                 except OSError:
                     pass

@@ -51,6 +51,7 @@ import os
 import re
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -869,13 +870,17 @@ _EXT_SEC_CACHE_LOCK = threading.Lock()
 _EXT_SEC_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
 
 
-def _cached_verify_repo_security_fast(root: Path) -> dict[str, Any]:
+def _cached_verify_repo_security_fast(
+    root: Path,
+    *,
+    verify_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
     """Run ``cns_trust.verify_repo_security(root, include_archived_manifests=False)`` cached per anchor mtime.
 
-    Includes ``id(cns_trust.verify_repo_security)`` in the key so test monkeypatches never hit stale entries,
+    Includes ``id(fn)`` in the key so test monkeypatches never hit stale entries,
     and falls back to positional call if a monkeypatched stub does not accept ``include_archived_manifests``.
     """
-    fn = cns_trust.verify_repo_security
+    fn = verify_fn if verify_fn is not None else cns_trust.verify_repo_security
     root_res = root.expanduser().resolve()
 
     def _mt(p: Path) -> tuple[int, int]:
@@ -1356,7 +1361,7 @@ def evaluate_extension_trust(
 
     if verify_repo and cns_trust is not None:
         try:
-            sec = _cached_verify_repo_security_fast(root)
+            sec = _cached_verify_repo_security_fast(root, verify_fn=cns_trust.verify_repo_security)
             if not bool(sec.get("ok")):
                 return {
                     "allowed": False,

@@ -264,8 +264,8 @@ def test_cns_service_reads_pinned_runtime_python_and_renders_units(tmp_path: Pat
 
 
 def test_spi_v14_api_version_and_backcompat() -> None:
-    assert cns_extensions.EXTENSION_API_VERSION == "1.4"
-    assert cns_extensions.SUPPORTED_EXTENSION_API_VERSIONS == ("1.0", "1.1", "1.2", "1.3", "1.4")
+    assert cns_extensions.EXTENSION_API_VERSION == "1.5"
+    assert cns_extensions.SUPPORTED_EXTENSION_API_VERSIONS == ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5")
 
     class _LegacyV13Plugin:
         name = "legacy-v13"
