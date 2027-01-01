@@ -74,6 +74,11 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_trust
 
 try:
+    import cns_tree_index as _cns_tree_index
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_tree_index as _cns_tree_index  # type: ignore[no-redef]
+
+try:
     import cns_orchestrator
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_orchestrator
@@ -1320,23 +1325,164 @@ _MCP_MAX_PRIVATE_SCOPE_CACHE = 64
 _MCP_MAX_EPIC_SCOPE_INFO_CACHE = 512
 _MCP_MAX_OOS_VIEWER_CACHE = 64
 _MCP_MAX_SNAPSHOT_CACHE = 32
+_MCP_MAX_TRUST_SECURITY_CACHE = 32
+_MCP_TRUST_SECURITY_CACHE: dict[str, tuple[str, dict[str, Any]]] = {}
 
 MAX_MCP_BATCH_CARDS: int = 50
 
-_MCP_SIG_SKIP_DIRS: frozenset[str] = frozenset({
-    ".git",
-    "node_modules",
-    "__pycache__",
-    ".venv",
-    "venv",
+_MCP_SIG_SKIP_DIRS: frozenset[str] = frozenset(_cns_tree_index.COMMON_SCAN_SKIP_DIRS) | frozenset({
     "site",
-    "dist",
-    "build",
-    "target",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
 })
+
+
+def _mcp_trust_anchor_and_manifest_sig(repo_root: Path) -> str:
+    """Compute a fast SHA-256 over trust anchors and active build manifest mtimes.
+
+    Skips ``COMMON_SCAN_SKIP_DIRS``, local state dirs, and archived/evidence trees
+    so ``tools/list`` and ``verify_repo`` cache checks stay sub-millisecond even on
+    hyperscale repositories.
+    """
+    repo_res = Path(repo_root).expanduser().resolve()
+    h = hashlib.sha256()
+
+    def _tok(path: Path) -> str:
+        try:
+            st = os.lstat(str(path))
+        except OSError:
+            return "missing"
+        return f"{st.st_mode}:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}"
+
+    def _digest_tok(path: Path) -> str:
+        t = _tok(path)
+        if t == "missing":
+            return t
+        try:
+            if not path.is_symlink() and path.is_file():
+                with open(path, "rb") as fh:
+                    return f"{t}:{hashlib.sha256(fh.read(65536)).hexdigest()[:16]}"
+        except OSError:
+            pass
+        return t
+
+    # Trust anchors & repo config
+    for rel in (
+        "cns/cns_repo_config.yaml",
+        "eos/eos_repo_config.yaml",
+        ".cns-local/trust_policy.json",
+        ".cns-local/trust_cooloff.json",
+        ".cns-local/kill_switch.json",
+        ".eos-local/trust_policy.json",
+        ".eos-local/trust_cooloff.json",
+        ".eos-local/kill_switch.json",
+        ".git/config",
+    ):
+        h.update(f"A|{rel}|{_digest_tok(repo_res / rel)}\n".encode("utf-8"))
+
+    if cns_trust is not None:
+        try:
+            h.update(f"TM|{_digest_tok(cns_trust.trusted_manifest_default_path())}\n".encode("utf-8"))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            for rel in getattr(cns_trust, "REPO_MCP_CONFIG_CANDIDATES", ()):
+                h.update(f"MC|{rel}|{_digest_tok(repo_res / rel)}\n".encode("utf-8"))
+            for rel in getattr(cns_trust, "INSTRUCTION_CANDIDATES", ()):
+                h.update(f"IC|{rel}|{_tok(repo_res / rel)}\n".encode("utf-8"))
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Active build manifests only (root + top-level active package dirs; never .lake or archive/evidence)
+    manifest_names = ("lakefile.lean", "lakefile.toml", "lake-manifest.json")
+    seen_dirs: set[Path] = set()
+    active_dirs: list[Path] = [repo_res]
+    for sub_rel in ("packages", "libs", "lean", "formal", "formal/lean", "src"):
+        sub = repo_res / sub_rel
+        if sub.is_dir() and not sub.is_symlink():
+            active_dirs.append(sub)
+            try:
+                with os.scandir(str(sub)) as it:
+                    for ent in sorted(it, key=lambda e: e.name):
+                        if (
+                            ent.name in _MCP_SIG_SKIP_DIRS
+                            or ent.name in _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES
+                            or ent.name in _cns_tree_index.LOCAL_STATE_SKIP_DIRS
+                        ):
+                            continue
+                        try:
+                            if ent.is_dir(follow_symlinks=False):
+                                active_dirs.append(Path(ent.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    try:
+        with os.scandir(str(repo_res)) as it:
+            for ent in sorted(it, key=lambda e: e.name):
+                if (
+                    ent.name in _MCP_SIG_SKIP_DIRS
+                    or ent.name in _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES
+                    or ent.name in _cns_tree_index.LOCAL_STATE_SKIP_DIRS
+                    or ent.name in ("specs", "epics", "streams", "docs")
+                ):
+                    continue
+                try:
+                    if ent.is_dir(follow_symlinks=False):
+                        active_dirs.append(Path(ent.path))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    for d in active_dirs:
+        if d in seen_dirs:
+            continue
+        seen_dirs.add(d)
+        rel_d = "" if d == repo_res else d.relative_to(repo_res).as_posix()
+        for mn in manifest_names:
+            mp = d / mn
+            if os.path.lexists(str(mp)):
+                h.update(f"M|{rel_d}/{mn}|{_tok(mp)}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _get_cached_verify_repo_security(repo_root: Path) -> dict[str, Any]:
+    """Return ``verify_repo_security`` verdict cached by ``(trust_anchor_sha256, active_manifest_mtimes)``."""
+    repo_res = Path(repo_root).expanduser().resolve()
+    key = str(repo_res)
+    sig = _mcp_trust_anchor_and_manifest_sig(repo_res)
+    with _MCP_CACHE_LOCK:
+        hit = _MCP_TRUST_SECURITY_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            return json.loads(json.dumps(hit[1]))
+    report = cns_trust.verify_repo_security(repo_res)
+    with _MCP_CACHE_LOCK:
+        _mcp_cache_put(
+            _MCP_TRUST_SECURITY_CACHE,
+            key,
+            (sig, json.loads(json.dumps(report))),
+            _MCP_MAX_TRUST_SECURITY_CACHE,
+        )
+    return report
+
+
+def _collect_addons_refused_summary(server: "EosMcpServer") -> dict[str, Any]:
+    """Summarize refused SPI add-ons surfaced on ``server`` diagnostics."""
+    rejections = list(getattr(server, "_ext_rejections", ()) or ())
+    reasons: list[dict[str, str]] = []
+    for rej in rejections:
+        if isinstance(rej, Mapping):
+            name = str(rej.get("name") or rej.get("extension") or rej.get("package_name") or "unknown").strip()
+            status = str(rej.get("status") or "refused").strip()
+            reason = str(rej.get("reason") or status).strip()
+        else:
+            name = "unknown"
+            status = "refused"
+            reason = str(rej).strip()
+        reasons.append({"name": name, "status": status, "reason": reason[:300]})
+    return {
+        "addons_refused": len(reasons),
+        "addons_refused_reasons": reasons,
+    }
 _MCP_SIG_SHARED_LOCAL_FILES: frozenset[str] = frozenset({
     "cns_repo_config.yaml",
     "eos_repo_config.yaml",
@@ -2182,15 +2328,21 @@ def _get_cached_repo_snapshot(
                     ev.set()
 
 
-def _get_cached_post_upgrade_notice(repo_root: Path) -> dict[str, Any] | None:
+def _get_cached_post_upgrade_notice(
+    repo_root: Path,
+    *,
+    read_only: bool = False,
+) -> dict[str, Any] | None:
     """Stat-keyed, single-flight cache around ``cns_doctor.check_post_upgrade_notice``."""
     repo_res = Path(repo_root).expanduser().resolve()
+    cfg_sig = _mcp_config_stat_sig(repo_res)
     key = (
         str(repo_res),
-        _mcp_config_stat_sig(repo_res),
+        cfg_sig,
         _mcp_lstat_token(repo_res / ".cns-local" / "last_seen_eos_version.json"),
         _mcp_lstat_token(repo_res / ".eos-local" / "last_seen_eos_version.json"),
         CNS_VERSION,
+        bool(read_only),
     )
     while True:
         wait_ev: threading.Event | None = None
@@ -2214,14 +2366,27 @@ def _get_cached_post_upgrade_notice(repo_root: Path) -> dict[str, Any] | None:
         try:
             import cns_doctor as _eos_doctor  # noqa: PLC0415
 
-            notice = _eos_doctor.check_post_upgrade_notice(repo_res)
-            with _MCP_CACHE_LOCK:
-                _mcp_cache_put(
-                    _MCP_POST_UPGRADE_CACHE,
-                    key,
-                    dict(notice) if isinstance(notice, dict) else None,
-                    _MCP_MAX_DISCOVERY_CACHE,
+            try:
+                notice = _eos_doctor.check_post_upgrade_notice(
+                    repo_res,
+                    auto_ack_if_clean=(not read_only),
                 )
+            except (PermissionError, OSError):
+                # Cache None for sandbox/permission-denied host paths so overview stays <50ms.
+                notice = None
+            cached_val = dict(notice) if isinstance(notice, dict) else None
+            post_key = (
+                str(repo_res),
+                cfg_sig,
+                _mcp_lstat_token(repo_res / ".cns-local" / "last_seen_eos_version.json"),
+                _mcp_lstat_token(repo_res / ".eos-local" / "last_seen_eos_version.json"),
+                CNS_VERSION,
+                bool(read_only),
+            )
+            with _MCP_CACHE_LOCK:
+                _mcp_cache_put(_MCP_POST_UPGRADE_CACHE, key, cached_val, _MCP_MAX_DISCOVERY_CACHE)
+                if post_key != key:
+                    _mcp_cache_put(_MCP_POST_UPGRADE_CACHE, post_key, cached_val, _MCP_MAX_DISCOVERY_CACHE)
             return notice
         finally:
             with _MCP_CACHE_LOCK:
@@ -2387,7 +2552,10 @@ def _discover_repo_epics_and_symlink_meta(
                 dirnames[:] = [
                     d
                     for d in sorted(dirnames)
-                    if d not in skip_dirs and d not in ("_cns", "_eos") and not (cur / d).is_symlink()
+                    if d not in skip_dirs
+                    and d not in ("_cns", "_eos")
+                    and d not in _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES
+                    and not (cur / d).is_symlink()
                 ]
                 continue
             if len(res_cur.parts) - base_depth >= max_depth:
@@ -2845,7 +3013,8 @@ def _discover_nested_epic_dirs(base_dir: Path, resolved_root: Path) -> list[Path
     except OSError:
         return found
 
-    for dirpath, dirnames, _filenames in os.walk(res_base, followlinks=False):
+    _nested_skip = _MCP_SIG_SKIP_DIRS | _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES
+    for dirpath, dirnames, _filenames in os.walk(res_base, topdown=True, followlinks=False):
         cur = Path(dirpath)
         try:
             res_cur = cur.resolve()
@@ -2861,12 +3030,12 @@ def _discover_nested_epic_dirs(base_dir: Path, resolved_root: Path) -> list[Path
                 found.append(res_cur)
             dirnames[:] = [
                 d for d in sorted(dirnames)
-                if d not in (".git", "__pycache__", "_cns", "_eos") and not (cur / d).is_symlink()
+                if d not in _nested_skip and d not in ("_cns", "_eos") and not (cur / d).is_symlink()
             ]
             continue
         dirnames[:] = [
             d for d in sorted(dirnames)
-            if d not in (".git", "__pycache__") and not (cur / d).is_symlink()
+            if d not in _MCP_SIG_SKIP_DIRS and not (cur / d).is_symlink()
         ]
     return found
 
@@ -5268,41 +5437,30 @@ def _tool_overview_impl(
     )
     exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
 
-    snap, _ = _get_cached_repo_snapshot(
-        server.repo_root,
-        eff_viewer=eff_viewer,
-        exclude_private=exclude_private,
-        lite=lite,
-    )
-    meta = snap.get("meta") or {}
-    epics_list = list(snap.get("epics") or [])
-    filtered_epics: list[dict[str, Any]] = []
+    if epic_filter:
+        o1_ep_dir = _cns_tree_index.resolve_epic_dir_o1(server.repo_root, epic_filter)
+    else:
+        o1_ep_dir = None
+
     private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
     sidecar_map_ov, sidecar_ok_ov = _load_sidecar_scope_map(server.repo_root)
-    for e in epics_list:
-        rel_p = str(e.get("rel_path") or "").strip()
-        ep_dir = (server.repo_root / rel_p).resolve() if rel_p else server.repo_root
-        ep_info_priv, ep_info_scope = (False, "public")
-        if rel_p and ep_dir.is_dir():
-            ep_info_priv, ep_info_scope = _epic_scope_info(
-                server.repo_root,
-                ep_dir,
-                private_epic_ids=private_epic_ids,
-                private_rel_prefixes=private_rel_prefixes,
-                sidecar_map=sidecar_map_ov,
-                sidecar_ok=sidecar_ok_ov,
-            )
-        eff_ep_scope = _narrow_card_scope(str(e.get("scope_id") or "public"), ep_info_scope)
+
+    if o1_ep_dir is not None:
+        # O(1) direct epic overview without scanning sibling epics
+        rel_p = o1_ep_dir.relative_to(server.repo_root.resolve()).as_posix()
+        ep_obj = epic_mod.load_epic(o1_ep_dir, repo_root=server.repo_root)
+        ep_info_priv, ep_info_scope = _epic_scope_info(
+            server.repo_root,
+            ep_obj,
+            private_epic_ids=private_epic_ids,
+            private_rel_prefixes=private_rel_prefixes,
+            sidecar_map=sidecar_map_ov,
+            sidecar_ok=sidecar_ok_ov,
+        )
         is_priv_ep = (
-            _is_truthy_private_flag(e.get("private"))
-            or (ep_info_scope in ("local_private", _SCOPE_CONFLICT))
-            or _is_private_path_or_epic_ref(e.get("id"), private_epic_ids, private_rel_prefixes)
+            ep_info_scope in ("local_private", _SCOPE_CONFLICT)
+            or _is_private_path_or_epic_ref(ep_obj.name, private_epic_ids, private_rel_prefixes)
             or _is_private_path_or_epic_ref(rel_p, private_epic_ids, private_rel_prefixes)
-            or (
-                cns_privacy.is_epic_in_private_stream(server.repo_root, ep_dir)
-                if not (rel_p and ep_dir.is_dir())
-                else False
-            )
         )
         ep_gate = evaluate_mcp_resource_gate(
             profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
@@ -5310,27 +5468,131 @@ def _tool_overview_impl(
             is_private_stream=is_priv_ep,
             exclude_private_requested=exclude_private_req,
             viewer=eff_viewer,
-            item_scope=eff_ep_scope,
+            item_scope=ep_info_scope,
         )
         if ep_gate == "filter_private":
-            if e.get("id"):
-                private_epic_ids.add(str(e["id"]))
-            if rel_p:
-                norm_rel = cns_board.normalize_owned_path(rel_p)
-                if norm_rel and norm_rel not in private_rel_prefixes:
-                    private_rel_prefixes.append(norm_rel)
-            continue
-        filtered_epics.append(e)
-    epics_list = filtered_epics
-    if epic_filter:
-        norm = epic_filter.rstrip("/")
-        epics_list = [
-            e
-            for e in epics_list
-            if str(e.get("id") or "") == norm
-            or str(e.get("rel_path") or "").rstrip("/") == norm
-            or Path(str(e.get("rel_path") or "")).name == norm
-        ]
+            epics_list = []
+            meta = {"repo_name": server.repo_root.name, "counts": {}}
+            snap = {"owner_inbox": []}
+        else:
+            cs_ov = streams_mod._storage_spi()
+            ep_counts: dict[str, int] = {"total": 0, "done": 0, "active": 0, "queued": 0, "waiting": 0}
+            try:
+                ep_cards, _ = epic_mod.load_cards(ep_obj, viewer=eff_viewer)
+                for _cid, c in ep_cards.items():
+                    if getattr(c, "error", None) or getattr(c, "read_state", "readable") != "readable":
+                        continue
+                    c_sc = _narrow_card_scope(
+                        str(getattr(c, "scope_id", "") or ep_info_scope), ep_info_scope
+                    )
+                    if not _viewer_can_see_scope(eff_viewer, c_sc):
+                        continue
+                    ep_counts["total"] += 1
+                    st_low = str(getattr(c, "status", "") or "").lower()
+                    if st_low in ("done", "shipped", "closed", "complete", "completed"):
+                        ep_counts["done"] += 1
+                    elif st_low in ("active", "in_progress", "claimed", "running"):
+                        ep_counts["active"] += 1
+                    elif st_low in ("waiting", "wait-human", "blocked", "paused"):
+                        ep_counts["waiting"] += 1
+                    else:
+                        ep_counts["queued"] += 1
+            except cs_ov.StorageError:
+                pass
+            ep_meta_dir = cns_config.resolve_epic_meta_dir(o1_ep_dir)
+            last_cp = None
+            try:
+                last_cp = streams_mod._extract_last_checkpoint(
+                    ep_meta_dir / "STATE.md", repo_root=server.repo_root, viewer=eff_viewer
+                )
+            except Exception:  # noqa: BLE001
+                last_cp = None
+            ep_status = "active"
+            ep_title = ep_obj.name
+            try:
+                ep_md_fm, ep_md_title, _ = _cns_tree_index._parse_frontmatter_and_head(ep_meta_dir / "EPIC.md")
+                if ep_md_title:
+                    ep_title = ep_md_title
+                if ep_md_fm.get("status"):
+                    ep_status = ep_md_fm["status"]
+            except Exception:  # noqa: BLE001
+                pass
+            epics_list = [
+                {
+                    "id": ep_obj.name,
+                    "title": ep_title,
+                    "status": ep_status,
+                    "rel_path": rel_p,
+                    "counts": ep_counts,
+                    "last_checkpoint": last_cp,
+                    "scope_id": ep_info_scope,
+                    "private": ep_info_priv,
+                }
+            ]
+            meta = {"repo_name": server.repo_root.name, "counts": ep_counts}
+            snap = {"owner_inbox": []}
+    else:
+        snap, _ = _get_cached_repo_snapshot(
+            server.repo_root,
+            eff_viewer=eff_viewer,
+            exclude_private=exclude_private,
+            lite=lite,
+        )
+        meta = snap.get("meta") or {}
+        epics_list = list(snap.get("epics") or [])
+        filtered_epics: list[dict[str, Any]] = []
+        for e in epics_list:
+            rel_p = str(e.get("rel_path") or "").strip()
+            ep_dir = (server.repo_root / rel_p).resolve() if rel_p else server.repo_root
+            ep_info_priv, ep_info_scope = (False, "public")
+            if rel_p and ep_dir.is_dir():
+                ep_info_priv, ep_info_scope = _epic_scope_info(
+                    server.repo_root,
+                    ep_dir,
+                    private_epic_ids=private_epic_ids,
+                    private_rel_prefixes=private_rel_prefixes,
+                    sidecar_map=sidecar_map_ov,
+                    sidecar_ok=sidecar_ok_ov,
+                )
+            eff_ep_scope = _narrow_card_scope(str(e.get("scope_id") or "public"), ep_info_scope)
+            is_priv_ep = (
+                _is_truthy_private_flag(e.get("private"))
+                or (ep_info_scope in ("local_private", _SCOPE_CONFLICT))
+                or _is_private_path_or_epic_ref(e.get("id"), private_epic_ids, private_rel_prefixes)
+                or _is_private_path_or_epic_ref(rel_p, private_epic_ids, private_rel_prefixes)
+                or (
+                    cns_privacy.is_epic_in_private_stream(server.repo_root, ep_dir)
+                    if not (rel_p and ep_dir.is_dir())
+                    else False
+                )
+            )
+            ep_gate = evaluate_mcp_resource_gate(
+                profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
+                is_multi_user=sec_ctx["multi_user"],
+                is_private_stream=is_priv_ep,
+                exclude_private_requested=exclude_private_req,
+                viewer=eff_viewer,
+                item_scope=eff_ep_scope,
+            )
+            if ep_gate == "filter_private":
+                if e.get("id"):
+                    private_epic_ids.add(str(e["id"]))
+                if rel_p:
+                    norm_rel = cns_board.normalize_owned_path(rel_p)
+                    if norm_rel and norm_rel not in private_rel_prefixes:
+                        private_rel_prefixes.append(norm_rel)
+                continue
+            filtered_epics.append(e)
+        epics_list = filtered_epics
+        if epic_filter:
+            norm = epic_filter.rstrip("/")
+            epics_list = [
+                e
+                for e in epics_list
+                if str(e.get("id") or "") == norm
+                or str(e.get("rel_path") or "").rstrip("/") == norm
+                or Path(str(e.get("rel_path") or "")).name == norm
+            ]
     eff_bin_excl = _resolve_binary_exclude_private(
         server, args, eff_viewer=eff_viewer, for_resource=_for_resource, multi_user=sec_ctx["multi_user"]
     )
@@ -5468,8 +5730,18 @@ def _tool_overview_impl(
     payload["active_chains_count"] = active_chains_count
     payload["open_followons_count"] = open_followons_count
     payload["open_decisions_count"] = open_decisions_count
+    addons_summary = _collect_addons_refused_summary(server)
+    payload["addons_refused"] = addons_summary["addons_refused"]
+    if addons_summary["addons_refused"] > 0:
+        payload["addons_refused_reasons"] = (
+            _scrub_host_paths_obj(addons_summary["addons_refused_reasons"], server.repo_root)
+            if (_for_resource or exclude_private)
+            else addons_summary["addons_refused_reasons"]
+        )
     try:
-        pu_notice = _get_cached_post_upgrade_notice(server.repo_root)
+        pu_notice = _get_cached_post_upgrade_notice(
+            server.repo_root, read_only=(server.profile == "readonly")
+        )
         if pu_notice is not None:
             payload["post_upgrade_notice"] = (
                 _scrub_host_paths_obj(pu_notice, server.repo_root)
@@ -6930,7 +7202,7 @@ def _tool_verify_repo(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
     exclude_private = _resolve_binary_exclude_private(
         server, args, multi_user=sec_ctx["multi_user"]
     )
-    report = cns_trust.verify_repo_security(server.repo_root)
+    report = _get_cached_verify_repo_security(server.repo_root)
     clean_ok = bool(report.get("ok")) and (not strict or not report.get("warnings"))
     out = dict(report)
     if exclude_private:
@@ -6952,7 +7224,7 @@ def _tool_trust_status(
     exclude_private = _resolve_binary_exclude_private(
         server, args, for_resource=_for_resource, multi_user=sec_ctx["multi_user"]
     )
-    sec_report = cns_trust.verify_repo_security(server.repo_root)
+    sec_report = _get_cached_verify_repo_security(server.repo_root)
     pol = cns_trust.load_local_trust_policy(server.repo_root)
     sandbox_env = cns_trust.detect_sandbox_environment()
     approvals_data = cns_security.load_local_approvals(server.repo_root)
@@ -6977,6 +7249,7 @@ def _tool_trust_status(
         },
         "sandbox": sandbox_env,
         "approved_card_count": approved_count,
+        **_collect_addons_refused_summary(server),
     }
 
 
@@ -16866,7 +17139,7 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                     "query": {"type": "string", "description": "Search query text."},
                     "epic": {"type": "string", "description": "Optional epic ID or repo-relative path filter."},
                     "no_decay": {"type": "boolean", "description": "Disable 45-day recency decay (default: false)."},
-                    "semantic": {"type": "boolean", "description": "Enable optional Tier-2 local embeddings configured in .eos-local/recall.yaml (default: false)."},
+                    "semantic": {"type": "boolean", "description": "Enable optional Tier-2 local embeddings configured in .cns-local/recall.yaml (or .eos-local/recall.yaml fallback) (default: false)."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum anchor results to return (default: 12)."},
                     "graph_weight": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Optional GraphRAG PPR blend weight (0.0..1.0)."},
                     "reviewed_only": {"type": "boolean", "description": "Exclude draft and unreviewed entries; return only reviewed hits (default: false)."},
@@ -19072,6 +19345,7 @@ class CnsMcpServer:
         self._pending_client_requests: list[dict[str, Any]] = []
         self._pending_roots_req_ids: set[str] = set()
         self._ext_cache_gen: int = -1
+        self._ext_cache_trust_sig: str = ""
         self._ext_registry_cache: dict[str, McpToolSpec] | None = None
         self._ext_allowed_profiles: dict[str, tuple[str, ...] | None] = {}
         self._ext_rejections: list[dict[str, Any]] = []
@@ -19151,6 +19425,7 @@ class CnsMcpServer:
         self.repo_root = candidate
         self._repo_unresolved = False
         self._ext_cache_gen = -1
+        self._ext_cache_trust_sig = ""
         self._ext_registry_cache = None
         return True
 
@@ -19193,7 +19468,12 @@ class CnsMcpServer:
         if cns_extensions is None or not cns_extensions.has_installed_extensions():
             return TOOL_REGISTRY
         gen = cns_extensions.registry_generation()
-        if self._ext_cache_gen == gen and self._ext_registry_cache is not None:
+        trust_sig = _mcp_trust_anchor_and_manifest_sig(self.repo_root)
+        if (
+            self._ext_cache_gen == gen
+            and self._ext_cache_trust_sig == trust_sig
+            and self._ext_registry_cache is not None
+        ):
             return self._ext_registry_cache
 
         accepted, rejections = cns_extensions.collect_extension_mcp_tools(
@@ -19241,13 +19521,15 @@ class CnsMcpServer:
                 transient_rejection = True
                 self._log(f"extension MCP tool skipped ({r_name}, status={r_status}): {r_reason}")
         if transient_rejection:
-            # Do not permanently poison the extension registry cache on transient trust/load failures
-            # (even when another extension loaded cleanly) so subsequent requests recover automatically.
-            self._ext_cache_gen = -1
-            self._ext_registry_cache = None
+            # Cache keyed by (gen, trust_sig) so repeated tools/list calls stay <300ms
+            # without re-running _scan_lean_traps until trust anchor or active manifests change.
+            self._ext_cache_gen = gen
+            self._ext_cache_trust_sig = trust_sig
+            self._ext_registry_cache = merged
             self._ext_allowed_profiles = allowed_map
             return merged
         self._ext_cache_gen = gen
+        self._ext_cache_trust_sig = trust_sig
         self._ext_registry_cache = merged
         self._ext_allowed_profiles = allowed_map
         return merged
@@ -19553,7 +19835,10 @@ class CnsMcpServer:
                 },
             )
 
-        with cns_config.bind_repo_root(target_server.repo_root):
+        with cns_config.bind_repo_root(target_server.repo_root), _cns_tree_index.request_tree_memo(
+            target_server.repo_root,
+            read_only=(target_server.profile == "readonly"),
+        ):
             if spec.effect_class != "read":
                 _ver_res = cns_config.check_min_cns_version(target_server.repo_root, mutating=True)
                 if not _ver_res.get("ok", True):

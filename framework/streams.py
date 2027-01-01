@@ -27,6 +27,11 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
+try:
+    import cns_tree_index as _cns_tree_index
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_tree_index as _cns_tree_index  # type: ignore[no-redef]
+
 
 def _resolve_viewer_context(
     *,
@@ -786,18 +791,9 @@ def classify_card_stalled(
         return (False, reasons)
     return (bool(raw_stalled), [])
 
-SKIP_DIRS = frozenset({
-    ".git",
+SKIP_DIRS = frozenset(_cns_tree_index.COMMON_SCAN_SKIP_DIRS) | frozenset({
     ".hg",
     ".svn",
-    ".venv",
-    "venv",
-    "node_modules",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".lake",
     ".cns-site",
     ".cns-local",
     ".cns-board",
@@ -808,8 +804,6 @@ SKIP_DIRS = frozenset({
     ".eos-chat",
     ".private-provenance",
     "_build",
-    "build",
-    "dist",
     "backups",
     "screenshots",
     "logs",
@@ -2045,7 +2039,7 @@ def _discover_epic_dirs(
         for d in sorted(dirnames):
             if d in SKIP_DIRS:
                 continue
-            if is_epic_dir and d in ("_cns", "_eos"):
+            if is_epic_dir and (d in ("_cns", "_eos") or d in _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES):
                 continue
             child = current / d
             if child.is_symlink():
@@ -2310,7 +2304,20 @@ def _find_epic_specs(
         sub = epic_root / subdir_name
         if not sub.is_dir() or sub.is_symlink():
             continue
-        for p in sorted(sub.rglob("*.md")):
+        _md_files: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(sub, topdown=True, followlinks=False):
+            cur = Path(dirpath)
+            if cur.is_symlink():
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d for d in sorted(dirnames)
+                if d not in SKIP_DIRS and not (cur / d).is_symlink()
+            ]
+            for fn in sorted(filenames):
+                if fn.endswith(".md"):
+                    _md_files.append(cur / fn)
+        for p in sorted(_md_files):
             if not p.is_file() or p.is_symlink():
                 continue
             try:
@@ -3527,7 +3534,12 @@ def collect_private_board_scope(
                 continue
             if _looks_like_epic_dir(cur):
                 _add_epic_cand(cur)
-                dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS and d not in ("_cns", "_eos")]
+                dirnames[:] = [
+                    d for d in sorted(dirnames)
+                    if d not in SKIP_DIRS
+                    and d not in ("_cns", "_eos")
+                    and d not in _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES
+                ]
                 continue
             try:
                 depth = len(cur.resolve().parts) - base_depth

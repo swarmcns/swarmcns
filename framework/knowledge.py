@@ -43,6 +43,11 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_privacy  # type: ignore[no-redef]
 
 try:
+    import cns_tree_index as _cns_tree_index
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_tree_index as _cns_tree_index  # type: ignore[no-redef]
+
+try:
     import cns_review
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_review  # type: ignore[no-redef]
@@ -84,7 +89,11 @@ _TIER_LABELS = {
     _TIER_OPEN_CLAIM: "open_claim",
 }
 _EMPTY_VALUES = frozenset({"", "none", "null", "n/a", "na", "-", "[]", "{}"})
-_COVERAGE_SKIP_DIRS = frozenset(cns_board._SCAN_SKIP_DIRS) | {"examples", "_cns", "_eos"}
+_COVERAGE_SKIP_DIRS = (
+    frozenset(_cns_tree_index.COMMON_SCAN_SKIP_DIRS)
+    | frozenset(cns_board._SCAN_SKIP_DIRS)
+    | {"examples", "_cns", "_eos"}
+)
 _EPIC_DIR_RE = re.compile(r"^EPIC_\d+(?:_|$)", re.IGNORECASE)
 def hashfile(p):
     h=hashlib.sha256()
@@ -98,7 +107,11 @@ def dump(p,d):
 def inventory(root,out,include):
     root=Path(root).resolve();out=Path(out);out.mkdir(parents=True,exist_ok=True)
     rows=[];links=[];errors=[];start=time.monotonic();suffixes={'.tex','.md','.lean','.py','.bib','.mdc'}
-    skip={'.git','.lake','.venv','venv','node_modules','__pycache__','_private','_build','build','generated','generations','.cns-local','.cns-board','.cns-chat','.cns-site','.eos-local','.eos-board','.eos-chat','.eos-site','.private-provenance'}
+    skip = frozenset(_cns_tree_index.COMMON_SCAN_SKIP_DIRS) | frozenset({
+        '_private','_build','generated','generations',
+        '.cns-local','.cns-board','.cns-chat','.cns-site',
+        '.eos-local','.eos-board','.eos-chat','.eos-site','.private-provenance',
+    })
     for name in include:
         source=root/name
         if source.is_symlink():errors.append({'path':name,'reason':'external/symlink root excluded; requires explicit audited source registration'});continue

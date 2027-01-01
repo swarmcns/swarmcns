@@ -21,7 +21,7 @@ Security & privacy invariants:
   bridges so ``A(pub) -> B(priv) -> C(pub)`` never emits ``B``, never jumps
   through ``B`` to ``C``, and never redirects a public card onto a private head.
 - Optional Tier-2 local embeddings are OFF by default, configured strictly in
-  ``.eos-local/recall.yaml``, and gated to loopback-only direct-IP connections
+  ``.cns-local/recall.yaml`` (or ``.eos-local/recall.yaml`` fallback), and gated to loopback-only direct-IP connections
   with zero HTTP redirects, ``timeout <= 5.0s``, and ``<= 2 MiB`` body cap.
 """
 
@@ -171,6 +171,13 @@ CHUNK_TARGET_CHARS = 900
 MAX_QUERY_TOKENS = 32
 MAX_EMBED_TIMEOUT_SECONDS = 5.0
 MAX_EMBED_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_EMBED_BATCH_INPUTS = 32
+TARGET_EMBED_BATCH_RESPONSE_BYTES = 512 * 1024
+EMBED_CHUNK_WINDOW_CHARS = 4000
+EMBED_CHUNK_OVERLAP_CHARS = 256
+EMBED_CHUNK_MAX_WINDOWS = 16
+ESTIMATED_BYTES_PER_EMBED_FLOAT = 20
+DEFAULT_ESTIMATED_EMBED_DIM = 1024
 BRIEF_FOOTER_MAX_ANCHORS = 3
 BRIEF_FOOTER_MAX_BRIDGES = 1
 BRIEF_FOOTER_MAX_CHARS = 600
@@ -3172,6 +3179,15 @@ def _init_recall_schema(conn: sqlite3.Connection) -> None:
             sha256 TEXT NOT NULL,
             vec BLOB NOT NULL,
             PRIMARY KEY (doc_id, model)
+        );
+
+        CREATE TABLE IF NOT EXISTS doc_chunk_vectors (
+            doc_id TEXT NOT NULL,
+            chunk_idx INTEGER NOT NULL,
+            model TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            vec BLOB NOT NULL,
+            PRIMARY KEY (doc_id, chunk_idx, model)
         );
 
         CREATE TABLE IF NOT EXISTS recall_meta (
@@ -6467,6 +6483,8 @@ def build_or_refresh_recall_index(
                 conn.executemany("DELETE FROM doc_chunks WHERE doc_id = ?", rem_params)
                 conn.executemany("DELETE FROM doc_chunks_private WHERE doc_id = ?", rem_params)
                 conn.executemany("DELETE FROM doc_vectors WHERE doc_id = ?", rem_params)
+                if "doc_chunk_vectors" in _get_existing_tables(conn):
+                    conn.executemany("DELETE FROM doc_chunk_vectors WHERE doc_id = ?", rem_params)
                 removed = len(removed_ids)
 
             changed_any = bool(force or removed > 0)
@@ -6565,6 +6583,8 @@ def build_or_refresh_recall_index(
                 conn.executemany("DELETE FROM doc_chunks_private WHERE doc_id = ?", updated_ids)
             if vec_invalidate_ids:
                 conn.executemany("DELETE FROM doc_vectors WHERE doc_id = ?", vec_invalidate_ids)
+                if "doc_chunk_vectors" in _get_existing_tables(conn):
+                    conn.executemany("DELETE FROM doc_chunk_vectors WHERE doc_id = ?", vec_invalidate_ids)
 
             if docs_rows:
                 conn.executemany(
@@ -7557,6 +7577,154 @@ def _request_loopback_embeddings(
     if len(vectors) != len(texts):
         raise RecallError(f"Embedding count mismatch: expected {len(texts)}, got {len(vectors)}")
     return vectors
+
+
+def _window_text_for_embedding(
+    title: str,
+    body: str,
+    *,
+    window_chars: int = EMBED_CHUNK_WINDOW_CHARS,
+    overlap_chars: int = EMBED_CHUNK_OVERLAP_CHARS,
+    max_windows: int = EMBED_CHUNK_MAX_WINDOWS,
+) -> list[str]:
+    """Split long document text into overlapping windows so matches past char 4,000 are indexed."""
+    clean_title = str(title or "").strip()
+    clean_body = str(body or "")
+    eff_win = max(256, int(window_chars))
+    eff_overlap = max(0, min(int(overlap_chars), eff_win // 2))
+    eff_max = max(1, int(max_windows))
+    if len(clean_body) <= eff_win:
+        return [f"{clean_title}\n{clean_body}" if clean_title else clean_body]
+    stride = max(1, eff_win - eff_overlap)
+    chunks: list[str] = []
+    pos = 0
+    while pos < len(clean_body) and len(chunks) < eff_max:
+        slice_txt = clean_body[pos : pos + eff_win]
+        chunks.append(f"{clean_title}\n{slice_txt}" if clean_title else slice_txt)
+        if pos + eff_win >= len(clean_body):
+            break
+        pos += stride
+    return chunks
+
+
+def _estimate_embed_batch_limit(embed_dim: int, max_inputs: int = MAX_EMBED_BATCH_INPUTS) -> int:
+    """Compute bounded micro-batch size keeping estimated JSON response <= 512 KiB."""
+    eff_dim = max(16, int(embed_dim))
+    bytes_per_vec = eff_dim * ESTIMATED_BYTES_PER_EMBED_FLOAT + 64
+    by_bytes = max(1, TARGET_EMBED_BATCH_RESPONSE_BYTES // max(1, bytes_per_vec))
+    return max(1, min(int(max_inputs), by_bytes))
+
+
+def _is_oversize_or_timeout_embed_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError,)):
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in ("2 mib", "oversize", "too large", "http 413", "timeout", "timed out")
+    )
+
+
+def _embed_items_batched_resumable(
+    *,
+    conn: sqlite3.Connection,
+    db_writable: bool,
+    scheme: str,
+    resolved_ip: str,
+    port: int,
+    host_header: str,
+    path_and_query: str,
+    model_name: str,
+    timeout_seconds: float,
+    pending_items: list[tuple[str, str, int, str]],
+    embed_dim_hint: int,
+    doc_chunk_vecs: dict[str, list[array[float]]],
+    doc_vecs: dict[str, array[float]],
+) -> dict[str, Any]:
+    """Embed ``(doc_id, sha256, chunk_idx, text)`` in bounded micro-batches with auto-halving and immediate commits."""
+    if db_writable:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS doc_chunk_vectors (
+                doc_id TEXT NOT NULL,
+                chunk_idx INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                vec BLOB NOT NULL,
+                PRIMARY KEY (doc_id, chunk_idx, model)
+            )
+            """
+        )
+    idx = 0
+    total = len(pending_items)
+    cur_dim = max(16, int(embed_dim_hint))
+    batch_size = _estimate_embed_batch_limit(cur_dim, MAX_EMBED_BATCH_INPUTS)
+    batches_run = 0
+    halvings = 0
+    last_error: str | None = None
+    embedded_items = 0
+
+    while idx < total:
+        take = min(batch_size, total - idx)
+        slice_items = pending_items[idx : idx + take]
+        slice_texts = [item[3] for item in slice_items]
+        try:
+            embs = _request_loopback_embeddings(
+                scheme=scheme,
+                resolved_ip=resolved_ip,
+                port=port,
+                host_header=host_header,
+                path_and_query=path_and_query,
+                model=model_name,
+                texts=slice_texts,
+                timeout_seconds=timeout_seconds,
+            )
+        except RecallSecurityError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if _is_oversize_or_timeout_embed_error(exc) and take > 1:
+                batch_size = max(1, take // 2)
+                halvings += 1
+                continue
+            last_error = str(exc)
+            break
+
+        batches_run += 1
+        if embs and embs[0]:
+            observed_dim = len(embs[0])
+            if observed_dim > cur_dim:
+                cur_dim = observed_dim
+                batch_size = min(batch_size, _estimate_embed_batch_limit(cur_dim, MAX_EMBED_BATCH_INPUTS))
+
+        for (did, sha_val, chunk_idx, _txt), vec_list in zip(slice_items, embs):
+            arr = array("f", vec_list)
+            chunk_list = doc_chunk_vecs.setdefault(did, [])
+            chunk_list.append(arr)
+            if chunk_idx == 0 or did not in doc_vecs:
+                doc_vecs[did] = arr
+            if db_writable:
+                conn.execute(
+                    "INSERT OR REPLACE INTO doc_chunk_vectors(doc_id, chunk_idx, model, sha256, vec) VALUES (?, ?, ?, ?, ?)",
+                    (did, int(chunk_idx), model_name, sha_val, arr.tobytes()),
+                )
+                if chunk_idx == 0:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO doc_vectors(doc_id, model, sha256, vec) VALUES (?, ?, ?, ?)",
+                        (did, model_name, sha_val, arr.tobytes()),
+                    )
+            embedded_items += 1
+
+        if db_writable:
+            conn.commit()
+        idx += take
+
+    return {
+        "batches_run": batches_run,
+        "batch_halvings": halvings,
+        "embedded_items": embedded_items,
+        "error": last_error,
+        "complete": idx >= total,
+    }
 
 
 def _cosine_similarity(vec_a: array[float], vec_b: array[float]) -> float:
@@ -9782,15 +9950,24 @@ def query_recall(
                     snip=snip,
                 )
 
-            # Stage 1B: Optional Tier-2 local embeddings (OFF by default)
+            # Stage 1B: Optional Tier-2 local embeddings (OFF by default, batched + resumable + chunked)
+            vector_coverage_pct = 0.0
+            embedded_doc_count = 0
+            eligible_doc_count = 0
+            lexical_fallback = False
+            embed_batches_run = 0
+            embed_batch_halvings = 0
             if semantic and str(query or "").strip():
                 sem_enabled, endpoint_url, model_name, timeout_s = _extract_semantic_cfg(sem_cfg_raw)
-                if sem_enabled and endpoint_url:
+                if not (sem_enabled and endpoint_url):
+                    lexical_fallback = True
+                else:
                     eligible_ids: list[str] = []
                     for did, drow in doc_records.items():
                         if did not in allowed_nodes or not _matches_epic(drow):
                             continue
                         eligible_ids.append(did)
+                    eligible_doc_count = len(eligible_ids)
 
                     any_priv_eligible = any(bool(private_flags.get(did, False)) for did in eligible_ids)
                     scheme, res_ip, port, host_hdr, path_q = _validate_embedding_endpoint(
@@ -9798,6 +9975,8 @@ def query_recall(
                         doc_is_private=any_priv_eligible,
                     )
                     try:
+                        db_writable_sem = _is_sqlite_writable(conn)
+                        existing_tbls_sem = _get_existing_tables(conn)
                         existing_vecs = {
                             str(vr["doc_id"]): (str(vr["sha256"]), bytes(vr["vec"]))
                             for vr in conn.execute(
@@ -9805,47 +9984,110 @@ def query_recall(
                                 (model_name,),
                             ).fetchall()
                         }
-                        docs_to_embed: list[str] = []
+                        existing_chunk_vecs: dict[str, list[tuple[int, str, bytes]]] = {}
+                        if "doc_chunk_vectors" in existing_tbls_sem:
+                            for cr in conn.execute(
+                                "SELECT doc_id, chunk_idx, sha256, vec FROM doc_chunk_vectors WHERE model = ? ORDER BY doc_id, chunk_idx",
+                                (model_name,),
+                            ).fetchall():
+                                existing_chunk_vecs.setdefault(str(cr["doc_id"]), []).append(
+                                    (int(cr["chunk_idx"]), str(cr["sha256"]), bytes(cr["vec"]))
+                                )
+
                         doc_vecs: dict[str, array[float]] = {}
+                        doc_chunk_vecs: dict[str, list[array[float]]] = {}
+                        pending_chunk_items: list[tuple[str, str, int, str]] = []
+                        embed_dim_hint = DEFAULT_ESTIMATED_EMBED_DIM
+
                         for did in eligible_ids:
                             drow = doc_records[did]
-                            cached = existing_vecs.get(did)
-                            if cached is not None and cached[0] == str(drow["sha256"]):
-                                arr = array("f")
-                                arr.frombytes(cached[1])
-                                doc_vecs[did] = arr
-                            else:
-                                docs_to_embed.append(did)
+                            doc_sha = str(drow["sha256"])
+                            expected_chunks = _window_text_for_embedding(
+                                str(drow["title"]), str(drow["body"])
+                            )
+                            cached_chunks = existing_chunk_vecs.get(did)
+                            if (
+                                cached_chunks
+                                and len(cached_chunks) == len(expected_chunks)
+                                and all(c_sha == doc_sha for _c_idx, c_sha, _cb in cached_chunks)
+                            ):
+                                arrs: list[array[float]] = []
+                                for _c_idx, _c_sha, cb in cached_chunks:
+                                    arr = array("f")
+                                    arr.frombytes(cb)
+                                    arrs.append(arr)
+                                    if arr:
+                                        embed_dim_hint = max(embed_dim_hint, len(arr))
+                                doc_chunk_vecs[did] = arrs
+                                doc_vecs[did] = arrs[0]
+                                continue
+                            if len(expected_chunks) == 1:
+                                cached = existing_vecs.get(did)
+                                if cached is not None and cached[0] == doc_sha:
+                                    arr = array("f")
+                                    arr.frombytes(cached[1])
+                                    if arr:
+                                        embed_dim_hint = max(embed_dim_hint, len(arr))
+                                    doc_vecs[did] = arr
+                                    doc_chunk_vecs[did] = [arr]
+                                    continue
+                            for c_idx, c_text in enumerate(expected_chunks):
+                                pending_chunk_items.append((did, doc_sha, c_idx, c_text))
 
-                        batch_texts = [str(query)]
-                        for did in docs_to_embed:
-                            drow = doc_records[did]
-                            batch_texts.append(f"{drow['title']}\n{drow['body'][:4000]}")
-
-                        embs = _request_loopback_embeddings(
+                        # Embed query first in a single bounded call so embed_dim is known before batching docs
+                        q_embs = _request_loopback_embeddings(
                             scheme=scheme,
                             resolved_ip=res_ip,
                             port=port,
                             host_header=host_hdr,
                             path_and_query=path_q,
                             model=model_name,
-                            texts=batch_texts,
+                            texts=[str(query)],
                             timeout_seconds=timeout_s,
                         )
-                        q_vec = array("f", embs[0])
-                        for did, vec_list in zip(docs_to_embed, embs[1:]):
-                            arr = array("f", vec_list)
-                            doc_vecs[did] = arr
-                            conn.execute(
-                                "INSERT OR REPLACE INTO doc_vectors(doc_id, model, sha256, vec) VALUES (?, ?, ?, ?)",
-                                (did, model_name, str(doc_records[did]["sha256"]), arr.tobytes()),
+                        embed_batches_run += 1
+                        q_vec = array("f", q_embs[0])
+                        if q_vec:
+                            embed_dim_hint = max(embed_dim_hint, len(q_vec))
+
+                        batch_res = {"batches_run": 0, "batch_halvings": 0, "error": None, "complete": True}
+                        if pending_chunk_items:
+                            batch_res = _embed_items_batched_resumable(
+                                conn=conn,
+                                db_writable=db_writable_sem,
+                                scheme=scheme,
+                                resolved_ip=res_ip,
+                                port=port,
+                                host_header=host_hdr,
+                                path_and_query=path_q,
+                                model_name=model_name,
+                                timeout_seconds=timeout_s,
+                                pending_items=pending_chunk_items,
+                                embed_dim_hint=embed_dim_hint,
+                                doc_chunk_vecs=doc_chunk_vecs,
+                                doc_vecs=doc_vecs,
                             )
-                        if docs_to_embed:
-                            conn.commit()
+                            embed_batches_run += int(batch_res["batches_run"])
+                            embed_batch_halvings += int(batch_res["batch_halvings"])
+                            if batch_res["error"]:
+                                semantic_error = str(batch_res["error"])
+
+                        embedded_doc_count = sum(1 for did in eligible_ids if did in doc_chunk_vecs or did in doc_vecs)
+                        if eligible_doc_count > 0:
+                            vector_coverage_pct = round(100.0 * embedded_doc_count / eligible_doc_count, 1)
+                        lexical_fallback = bool(batch_res["error"]) or (
+                            eligible_doc_count > 0 and embedded_doc_count < eligible_doc_count
+                        )
 
                         sem_scored: list[tuple[str, float]] = []
-                        for did, dvec in doc_vecs.items():
-                            sim = _cosine_similarity(q_vec, dvec)
+                        for did in eligible_ids:
+                            chunk_list = doc_chunk_vecs.get(did)
+                            if chunk_list:
+                                sim = max(_cosine_similarity(q_vec, cv) for cv in chunk_list)
+                            elif did in doc_vecs:
+                                sim = _cosine_similarity(q_vec, doc_vecs[did])
+                            else:
+                                continue
                             if sim > 0.0:
                                 sem_scored.append((did, sim))
                         sem_scored.sort(key=lambda item: (-item[1], item[0]))
@@ -9883,11 +10125,12 @@ def query_recall(
                                 bm25_scored[did]["semantic_similarity"] = sem_sim_map.get(did)
                                 bm25_scored[did]["lexical_score"] = lex_rrf
                                 bm25_scored[did]["score"] = rrf * bm25_scored[did]["decay"]
-                        semantic_used = True
+                        semantic_used = embedded_doc_count > 0 or eligible_doc_count == 0
                     except RecallSecurityError:
                         raise
                     except Exception as exc:  # noqa: BLE001
                         semantic_error = str(exc)
+                        lexical_fallback = True
 
             # Stage 2: Load & strip edges strictly to allowed_nodes BEFORE PPR and BEFORE supersedes
             # PRIV-06 strict read partitioning: public queries read ONLY edge_reinforcement_public.
@@ -10425,6 +10668,12 @@ def query_recall(
             "no_decay": bool(no_decay),
             "semantic_used": semantic_used,
             "semantic_error": semantic_error,
+            "vector_coverage_pct": vector_coverage_pct,
+            "embedded_doc_count": embedded_doc_count,
+            "eligible_doc_count": eligible_doc_count,
+            "lexical_fallback": lexical_fallback,
+            "embed_batches_run": embed_batches_run,
+            "embed_batch_halvings": embed_batch_halvings,
             "half_life_days": float(half_life_days),
             "decay_floor": eff_decay_floor,
             "graph_weight": eff_graph_weight,
