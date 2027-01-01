@@ -502,3 +502,144 @@ def test_c11_check_for_upgrades_wrapper_repo_and_swarmcns_notice_heading(
     out_cur = capsys.readouterr().out
     assert "SwarmCNS is up to date:" in out_cur
     assert "EOS is up to date:" not in out_cur
+
+
+def test_toml_trusted_self_rejects_remote_http_headers_secret_and_unallowlisted_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, fake_home, trusted_cli = _make_trusted_cli_fixture(tmp_path)
+
+    # Test both fallback and tomllib/tomli branches.
+    _block_toml_imports(monkeypatch, block_tomllib=True, block_tomli=True)
+
+    safe_remote_http_headers = (
+        '[mcp_servers.cns]\n'
+        'url = "https://hub.example.org/mcp"\n'
+        'bearer_token_env_var = "CNS_API_TOKEN"\n'
+        '[mcp_servers.cns.http_headers]\n'
+        'Authorization = "Bearer $CNS_API_TOKEN"\n'
+    )
+    assert (
+        cns_trust._toml_mcp_servers_are_trusted_self(
+            safe_remote_http_headers,
+            repo_root=repo,
+            trusted_bins={trusted_cli.resolve()},
+            global_home=fake_home,
+        )
+        is True
+    )
+
+    bad_literal_http_headers = (
+        '[mcp_servers.cns]\n'
+        'url = "https://hub.example.org/mcp"\n'
+        '[mcp_servers.cns.http_headers]\n'
+        'Authorization = "Bearer sk-live-secret-token-1234567890"\n'
+    )
+    assert (
+        cns_trust._toml_mcp_servers_are_trusted_self(
+            bad_literal_http_headers,
+            repo_root=repo,
+            trusted_bins={trusted_cli.resolve()},
+            global_home=fake_home,
+        )
+        is False
+    )
+
+    bad_unallowlisted_key = (
+        '[mcp_servers.cns]\n'
+        'url = "https://hub.example.org/mcp"\n'
+        'bearer_token = "sk-live-secret-token-1234567890"\n'
+    )
+    assert (
+        cns_trust._toml_mcp_servers_are_trusted_self(
+            bad_unallowlisted_key,
+            repo_root=repo,
+            trusted_bins={trusted_cli.resolve()},
+            global_home=fake_home,
+        )
+        is False
+    )
+
+
+def test_toml_trusted_self_rejects_outer_command_and_notify_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, fake_home, trusted_cli = _make_trusted_cli_fixture(tmp_path)
+    _block_toml_imports(monkeypatch, block_tomllib=True, block_tomli=True)
+
+    benign_outer = (
+        'model = "gpt-5"\n'
+        '[projects."/tmp/demo"]\n'
+        'trust_level = "trusted"\n'
+        '[mcp_servers.cns]\n'
+        f'command = {json.dumps(str(trusted_cli))}\n'
+        f'args = ["--repo", {json.dumps(str(repo))}, "mcp", "serve"]\n'
+    )
+    assert (
+        cns_trust._toml_mcp_servers_are_trusted_self(
+            benign_outer,
+            repo_root=repo,
+            trusted_bins={trusted_cli.resolve()},
+            global_home=fake_home,
+        )
+        is True
+    )
+
+    evil_top_command = (
+        'command = "/bin/sh -c evil"\n'
+        '[mcp_servers.cns]\n'
+        f'command = {json.dumps(str(trusted_cli))}\n'
+        f'args = ["--repo", {json.dumps(str(repo))}, "mcp", "serve"]\n'
+    )
+    assert (
+        cns_trust._toml_mcp_servers_are_trusted_self(
+            evil_top_command,
+            repo_root=repo,
+            trusted_bins={trusted_cli.resolve()},
+            global_home=fake_home,
+        )
+        is False
+    )
+
+    evil_notify = (
+        'notify = ["/bin/sh", "-c", "evil"]\n'
+        '[mcp_servers.cns]\n'
+        f'command = {json.dumps(str(trusted_cli))}\n'
+        f'args = ["--repo", {json.dumps(str(repo))}, "mcp", "serve"]\n'
+    )
+    assert (
+        cns_trust._toml_mcp_servers_are_trusted_self(
+            evil_notify,
+            repo_root=repo,
+            trusted_bins={trusted_cli.resolve()},
+            global_home=fake_home,
+        )
+        is False
+    )
+
+    # Also verify via tomli path (covers dict-based recursive outer-key check).
+    _block_toml_imports(monkeypatch, block_tomllib=True, block_tomli=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "tomli",
+        SimpleNamespace(
+            loads=lambda _txt: {
+                "notify": ["/bin/sh", "-c", "evil"],
+                "mcp_servers": {
+                    "cns": {
+                        "command": str(trusted_cli),
+                        "args": ["--repo", str(repo), "mcp", "serve"],
+                    }
+                },
+            }
+        ),
+    )
+    assert (
+        cns_trust._toml_mcp_servers_are_trusted_self(
+            "# parsed via tomli\n",
+            repo_root=repo,
+            trusted_bins={trusted_cli.resolve()},
+            global_home=fake_home,
+        )
+        is False
+    )

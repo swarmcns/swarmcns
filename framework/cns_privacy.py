@@ -1139,7 +1139,10 @@ def _clone_privacy_policy(policy: dict[str, Any]) -> dict[str, Any]:
 
 
 def _clone_streams_list(streams: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [dict(item) for item in streams]
+    return [
+        {k: list(v) if isinstance(v, list) else v for k, v in item.items()}
+        for item in streams
+    ]
 
 
 def load_privacy_policy(

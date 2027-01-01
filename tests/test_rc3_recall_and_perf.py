@@ -524,3 +524,56 @@ def test_tree_index_open_sqlite_ro_avoids_shm_creation(tmp_path: Path) -> None:
     with pytest.raises(OSError):
         cns_tree_index._open_sqlite_ro(db_path)
     assert not shm_path.exists()
+
+
+def test_r1_stale_readonly_detects_old_mtime_new_card_same_tick_size_and_deleted_policy(
+    tmp_path: Path,
+) -> None:
+    repo = _seed_repo(tmp_path, with_private=False, name="rc3_r1_edges")
+    policy_file = repo / ".cns-local" / "privacy_policy.yaml"
+    policy_file.parent.mkdir(parents=True, exist_ok=True)
+    policy_file.write_text("repo_posture: private_team\n", encoding="utf-8")
+
+    cns_recall.build_or_refresh_recall_index(repo, force=True, backfill_hebbian=False)
+    db_path = cns_recall.recall_index_path(repo)
+    db_mt = int(os.lstat(str(db_path)).st_mtime_ns)
+
+    # 1. Newly added card with mtime_ns <= db_mtime_ns (e.g. git checkout / cp -p)
+    work_dir = repo / "specs" / "EPIC_001_RC3" / "_cns" / "work"
+    old_card = work_dir / "S1-99.md"
+    old_card.write_text(
+        "---\nid: S1-99\ntitle: Backdated Card\nstatus: todo\nstage: S1\n---\n\n"
+        "Body with backdated_unique_xylophone_token.\n",
+        encoding="utf-8",
+    )
+    os.utime(str(old_card), ns=(db_mt - 10_000_000_000, db_mt - 10_000_000_000))
+    before = _snapshot_dir(repo / ".cns-local")
+    res_old = cns_recall.query_recall(
+        repo, "backdated_unique_xylophone_token", read_only=True, reinforce=False
+    )
+    assert res_old["meta"]["index_stale"] is True
+    assert res_old["meta"]["total_hits"] >= 1
+    assert _snapshot_dir(repo / ".cns-local") == before
+
+    # Refresh index, then test 2. Same-tick size edit (identical mtime_ns, different size)
+    cns_recall.build_or_refresh_recall_index(repo, force=True, backfill_hebbian=False)
+    orig_st = os.lstat(str(old_card))
+    old_card.write_text(
+        "---\nid: S1-99\ntitle: Backdated Card\nstatus: todo\nstage: S1\n---\n\n"
+        "Body with same_tick_resized_marimba_token and extra padding.\n",
+        encoding="utf-8",
+    )
+    os.utime(str(old_card), ns=(int(orig_st.st_atime_ns), int(orig_st.st_mtime_ns)))
+    res_sz = cns_recall.query_recall(
+        repo, "same_tick_resized_marimba_token", read_only=True, reinforce=False
+    )
+    assert res_sz["meta"]["index_stale"] is True
+    assert res_sz["meta"]["total_hits"] >= 1
+
+    # Refresh index, then test 3. Deleted privacy_policy.yaml
+    cns_recall.build_or_refresh_recall_index(repo, force=True, backfill_hebbian=False)
+    policy_file.unlink()
+    res_pol = cns_recall.query_recall(
+        repo, "same_tick_resized_marimba_token", read_only=True, reinforce=False
+    )
+    assert res_pol["meta"]["index_stale"] is True

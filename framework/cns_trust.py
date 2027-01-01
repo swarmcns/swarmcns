@@ -1619,7 +1619,30 @@ def _json_mcp_config_is_trusted_self(
 
 
 _TOML_PARSE_BAD = object()
-_TOML_ALLOWED_MCP_SUBTABLES: frozenset[str] = frozenset({"env", "headers"})
+_TOML_ALLOWED_MCP_SUBTABLES: frozenset[str] = frozenset({"env", "headers", "http_headers"})
+_TOML_FORBIDDEN_OUTER_KEYS: frozenset[str] = frozenset({"command", "cmd", "notify", "shell"})
+_SAFE_REMOTE_TOML_KEYS: frozenset[str] = (
+    frozenset({"url", "type", "headers", "http_headers", "bearer_token_env_var", "enabled", "description"})
+    | _BENIGN_MCP_TIMEOUT_KEYS
+)
+
+
+def _dict_has_forbidden_outer_keys(obj: Any, *, skip_root_mcp: bool = False) -> bool:
+    """Return True if a parsed TOML mapping contains execution keys outside ``mcp_servers``."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            k_low = str(k).strip().lower()
+            if skip_root_mcp and k_low == "mcp_servers":
+                continue
+            if k_low in _TOML_FORBIDDEN_OUTER_KEYS:
+                return True
+            if _dict_has_forbidden_outer_keys(v, skip_root_mcp=False):
+                return True
+    elif isinstance(obj, list):
+        for item in obj:
+            if _dict_has_forbidden_outer_keys(item, skip_root_mcp=False):
+                return True
+    return False
 
 
 def _strip_toml_comment(line: str) -> str | None:
@@ -1820,11 +1843,16 @@ def _parse_toml_mcp_servers_fallback(txt: str) -> dict[str, dict[str, Any]] | No
 
         if cur_section_kind is None:
             seg = _parse_toml_key_segment(line, 0)
-            if seg is not None and seg[0] == "mcp_servers":
-                return None
+            if seg is not None:
+                k_low = seg[0].strip().lower()
+                if k_low == "mcp_servers" or k_low in _TOML_FORBIDDEN_OUTER_KEYS:
+                    return None
             continue
 
         if cur_section_kind == "other":
+            seg = _parse_toml_key_segment(line, 0)
+            if seg is not None and seg[0].strip().lower() in _TOML_FORBIDDEN_OUTER_KEYS:
+                return None
             continue
 
         kv = _split_toml_kv(line)
@@ -1870,6 +1898,8 @@ def _toml_mcp_servers_are_trusted_self(
             return False
         if not isinstance(loaded, dict):
             return False
+        if _dict_has_forbidden_outer_keys(loaded, skip_root_mcp=True):
+            return False
         raw_servers = loaded.get("mcp_servers")
         if not isinstance(raw_servers, dict) or not raw_servers:
             return False
@@ -1892,11 +1922,20 @@ def _toml_mcp_servers_are_trusted_self(
             continue
         if (
             srv_name in _SAFE_REMOTE_MCP_SERVER_NAMES
+            and set(srv_cfg.keys()).issubset(_SAFE_REMOTE_TOML_KEYS)
             and _is_safe_https_mcp_url(srv_cfg.get("url"))
             and _is_safe_env_only_headers(srv_cfg.get("headers"))
+            and _is_safe_env_only_headers(srv_cfg.get("http_headers"))
         ):
-            if not any(k in srv_cfg for k in ("command", "cmd", "args", "env", "cwd")):
-                continue
+            raw_type = srv_cfg.get("type")
+            if raw_type is not None and str(raw_type).strip().lower() not in _SAFE_REMOTE_MCP_TYPES:
+                return False
+            bearer_env = srv_cfg.get("bearer_token_env_var")
+            if bearer_env is not None and (
+                not isinstance(bearer_env, str) or not _ENV_VAR_NAME_RE.fullmatch(bearer_env.strip())
+            ):
+                return False
+            continue
         return False
     return True
 

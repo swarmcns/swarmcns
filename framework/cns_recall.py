@@ -3032,52 +3032,31 @@ def _recall_db_is_stale_readonly(root: Path, conn: sqlite3.Connection) -> bool:
 
     Strictly read-only (zero disk writes, zero locks). Compares the stored
     ``corpus_stat_sig`` against ``_compute_corpus_stat_signature(root)``.
-    If only ``st_ctime_ns`` changed (for example after ``chmod 0o555``), checks
-    file mtimes and indexed ``docs`` rows so an unchanged repo stays fresh while
-    any newer, modified, or deleted corpus file falls back to live ``:memory:``.
+    If only ``st_ctime_ns`` changed (for example after ``chmod 0o555``), compares
+    the ``ctime``-free ``corpus_mtime_size_sig`` so an untouched read-only repo
+    stays fresh while any added, deleted, resized, or retouched doc or policy
+    file immediately falls back to live ``:memory:``.
     """
     try:
-        row = conn.execute(
-            "SELECT value FROM recall_meta WHERE key = 'corpus_stat_sig'"
-        ).fetchone()
+        rows = conn.execute(
+            "SELECT key, value FROM recall_meta WHERE key IN ('corpus_stat_sig', 'corpus_mtime_size_sig')"
+        ).fetchall()
     except sqlite3.Error:
         return True
-    stored_sig = str(row[0] or "").strip() if row is not None else ""
+    meta_map = {str(r[0]): str(r[1] or "").strip() for r in rows}
+    stored_sig = meta_map.get("corpus_stat_sig", "")
+    stored_ms_sig = meta_map.get("corpus_mtime_size_sig", "")
     if not stored_sig:
         return True
     try:
-        live_sig, live_mtimes, has_non_file = _compute_corpus_stat_signature_and_mtimes(root)
+        live_sig, live_ms_sig, _live_mtimes, _has_non_file = _compute_corpus_stat_signature_and_mtimes(root)
     except Exception:  # noqa: BLE001 — fail fresh to in-memory index on stat error
         return True
     if stored_sig == live_sig:
         return False
-    if has_non_file:
-        return True
-    try:
-        db_path = recall_index_path(root)
-        db_mtime_ns = int(os.lstat(str(db_path)).st_mtime_ns)
-        wal_path = db_path.parent / f"{db_path.name}-wal"
-        if wal_path.exists() and not os.path.islink(str(wal_path)):
-            wst = os.lstat(str(wal_path))
-            if wst.st_size > 0 and int(wst.st_mtime_ns) > db_mtime_ns:
-                db_mtime_ns = int(wst.st_mtime_ns)
-    except OSError:
-        return True
-    for mt in live_mtimes.values():
-        if mt > db_mtime_ns:
-            return True
-    try:
-        doc_rows = conn.execute("SELECT rel_path, mtime_ns FROM docs").fetchall()
-    except sqlite3.Error:
-        return True
-    for drow in doc_rows:
-        rel = str(drow[0] or "").strip()
-        if not rel or rel.startswith("mount:"):
-            continue
-        cur_mt = live_mtimes.get(rel)
-        if cur_mt is None or cur_mt != int(drow[1] or 0):
-            return True
-    return False
+    if stored_ms_sig and stored_ms_sig == live_ms_sig:
+        return False
+    return True
 
 
 def _db_needs_migration(conn: sqlite3.Connection) -> bool:
@@ -5935,18 +5914,19 @@ _CORPUS_WELL_KNOWN_FILES: tuple[str, ...] = (
 
 def _compute_corpus_stat_signature(repo_root: Path) -> str:
     """Compute a fast stat-only SHA-256 signature of all SwarmCNS corpus/policy files without reading contents."""
-    sig, _mtimes, _has_non_file = _compute_corpus_stat_signature_and_mtimes(repo_root)
+    sig, _ms_sig, _mtimes, _has_non_file = _compute_corpus_stat_signature_and_mtimes(repo_root)
     return sig
 
 
 def _compute_corpus_stat_signature_and_mtimes(
     repo_root: Path,
-) -> tuple[str, dict[str, int], bool]:
-    """Compute corpus stat SHA-256 signature alongside ``{rel_path: mtime_ns}`` in one pass."""
+) -> tuple[str, str, dict[str, int], bool]:
+    """Compute corpus stat SHA-256 signatures (full and ctime-free) alongside ``{rel_path: mtime_ns}`` in one pass."""
     root = _resolve_repo_root(repo_root)
     real_root = Path(os.path.realpath(str(root)))
     real_root_str = str(real_root)
     entries: list[str] = []
+    ms_entries: list[str] = []
     file_mtimes: dict[str, int] = {}
     has_non_file = False
     seen_paths: set[str] = set()
@@ -5966,8 +5946,10 @@ def _compute_corpus_stat_signature_and_mtimes(
             return
         seen_paths.add(rel)
         mt_ns = int(st.st_mtime_ns)
+        sz = int(st.st_size)
         file_mtimes[rel] = mt_ns
-        entries.append(f"{rel}:{mt_ns}:{int(st.st_ctime_ns)}:{int(st.st_size)}")
+        entries.append(f"{rel}:{mt_ns}:{int(st.st_ctime_ns)}:{sz}")
+        ms_entries.append(f"{rel}:{mt_ns}:{sz}")
 
     def _walk_dir(base: Path) -> None:
         try:
@@ -6016,10 +5998,12 @@ def _compute_corpus_stat_signature_and_mtimes(
                             if rel not in seen_paths:
                                 seen_paths.add(rel)
                                 mt_ns = int(st.st_mtime_ns)
+                                sz = int(st.st_size)
                                 file_mtimes[rel] = mt_ns
                                 entries.append(
-                                    f"{rel}:{mt_ns}:{int(st.st_ctime_ns)}:{int(st.st_size)}"
+                                    f"{rel}:{mt_ns}:{int(st.st_ctime_ns)}:{sz}"
                                 )
+                                ms_entries.append(f"{rel}:{mt_ns}:{sz}")
             except OSError:
                 continue
 
@@ -6041,10 +6025,12 @@ def _compute_corpus_stat_signature_and_mtimes(
                     if name not in seen_paths:
                         seen_paths.add(name)
                         mt_ns = int(st.st_mtime_ns)
+                        sz = int(st.st_size)
                         file_mtimes[name] = mt_ns
                         entries.append(
-                            f"{name}:{mt_ns}:{int(st.st_ctime_ns)}:{int(st.st_size)}"
+                            f"{name}:{mt_ns}:{int(st.st_ctime_ns)}:{sz}"
                         )
+                        ms_entries.append(f"{name}:{mt_ns}:{sz}")
                 elif stat.S_ISDIR(st.st_mode) and cns_board._EPIC_DIR_NUM_RE.match(name):
                     root_epic_dirs.append(Path(de.path))
     except OSError:
@@ -6061,10 +6047,12 @@ def _compute_corpus_stat_signature_and_mtimes(
         if stat.S_ISLNK(ld_st.st_mode):
             has_non_file = True
             entries.append(f"{local_dir.name}:symlink")
+            ms_entries.append(f"{local_dir.name}:symlink")
             continue
         if not stat.S_ISDIR(ld_st.st_mode):
             has_non_file = True
             entries.append(f"{local_dir.name}:notdir")
+            ms_entries.append(f"{local_dir.name}:notdir")
             continue
         seen_local_dirs.add(local_dir)
         seen_dirs.add((int(ld_st.st_dev), int(ld_st.st_ino)))
@@ -6078,14 +6066,17 @@ def _compute_corpus_stat_signature_and_mtimes(
                             if stat.S_ISLNK(sc_st.st_mode):
                                 has_non_file = True
                                 entries.append(f"{local_dir.name}/{de.name}:symlink")
+                                ms_entries.append(f"{local_dir.name}/{de.name}:symlink")
                                 continue
                             if not stat.S_ISREG(sc_st.st_mode):
                                 has_non_file = True
                                 entries.append(f"{local_dir.name}/{de.name}:notreg")
+                                ms_entries.append(f"{local_dir.name}/{de.name}:notreg")
                                 continue
                         except OSError:
                             has_non_file = True
                             entries.append(f"{local_dir.name}/{de.name}:err")
+                            ms_entries.append(f"{local_dir.name}/{de.name}:err")
                             continue
                         _record_file(Path(de.path))
                         continue
@@ -6190,9 +6181,9 @@ def _compute_corpus_stat_signature_and_mtimes(
                     b_rel = bound_ep_dir.name
                 for ent in m_reg_fp.provider.list_refs(b_rel, viewer=v_fp, recursive=True):
                     has_non_file = True
-                    entries.append(
-                        f"mount:{bound_mid}:{ent.ref.logical_key}:{ent.version_token or ''}:{ent.size_bytes}"
-                    )
+                    m_line = f"mount:{bound_mid}:{ent.ref.logical_key}:{ent.version_token or ''}:{ent.size_bytes}"
+                    entries.append(m_line)
+                    ms_entries.append(m_line)
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -6217,7 +6208,12 @@ def _compute_corpus_stat_signature_and_mtimes(
     for line in entries:
         h.update(line.encode("utf-8", errors="replace"))
         h.update(b"\n")
-    return h.hexdigest(), file_mtimes, has_non_file
+    ms_entries.sort()
+    h_ms = hashlib.sha256()
+    for line in ms_entries:
+        h_ms.update(line.encode("utf-8", errors="replace"))
+        h_ms.update(b"\n")
+    return h.hexdigest(), h_ms.hexdigest(), file_mtimes, has_non_file
 
 
 def _seed_historical_verified_citations_in_conn(
@@ -6483,7 +6479,7 @@ def build_or_refresh_recall_index(
 ) -> dict[str, Any]:
     """Incrementally build or refresh ``.eos-local/recall_index.sqlite`` from live EOS repo artifacts."""
     root = _resolve_repo_root(repo_root)
-    stat_sig = _compute_corpus_stat_signature(root)
+    stat_sig, mtime_size_sig, _mtimes_bld, _has_nf_bld = _compute_corpus_stat_signature_and_mtimes(root)
     bf_sidecar_map: dict[str, str] = {}
     bf_sidecar_ok = False
     bf_repo_scope_floor: str | None = None
@@ -6886,6 +6882,10 @@ def build_or_refresh_recall_index(
             conn.execute(
                 "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
                 ("corpus_stat_sig", stat_sig),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
+                ("corpus_mtime_size_sig", mtime_size_sig),
             )
             conn.execute(
                 "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",

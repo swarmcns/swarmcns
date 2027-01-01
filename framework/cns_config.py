@@ -521,8 +521,11 @@ def get_repo_runtime_mode(
         if cfg_file.parent.name == "eos":
             return "vendored"
         raw_tp = str((eff_cfg.get("tool_path") if isinstance(eff_cfg, dict) else "") or "").strip().replace("\\", "/")
+        tp_tokens = raw_tp.split()
+        if len(tp_tokens) >= 2 and Path(tp_tokens[0]).name.lower() in ("python", "python3"):
+            raw_tp = " ".join(tp_tokens[1:])
         if raw_tp.endswith("/epic.py") or raw_tp == "epic.py":
-            tp_path = Path(raw_tp).expanduser()
+            tp_path = Path(os.path.expandvars(raw_tp)).expanduser()
             if tp_path.is_absolute():
                 try:
                     tp_resolved = tp_path.resolve(strict=False)
