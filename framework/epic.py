@@ -24155,13 +24155,32 @@ def _register_ambient_and_openapi_subparsers(
 
     _cns_att_sub.register_attention_subparser(sub)
 
-    import cns_recap as _cns_recap_sub  # noqa: PLC0415
+    recap_p = sub.add_parser(
+        "recap",
+        help="show a <=20-line 5-section human context recap for the repo, an epic, or a session",
+    )
+    recap_p.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    recap_p.add_argument("--epic", default=None, help="recap a specific epic ID")
+    recap_p.add_argument("--session", default=None, help="recap a specific session ID or agent")
+    recap_p.add_argument("--workstream", default=None, help="recap a specific workstream ID or name")
+    recap_p.add_argument("--full", action="store_true", help="expand full details beyond the 20-line default budget")
+    recap_p.add_argument("--lines", type=int, default=20, help="maximum non-empty lines for compact output (default 20)")
+    recap_p.add_argument("--exclude-private", dest="exclude_private", action="store_true", help="exclude local_private epics, sessions, and decisions")
+    recap_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
-    _cns_recap_sub.register_recap_subparser(sub)
-
-    import cns_recall as _cns_recall_fs_sub  # noqa: PLC0415
-
-    _cns_recall_fs_sub.register_find_session_subparser(sub)
+    fs_p = sub.add_parser(
+        "find-session",
+        help="find which chat or workstream touched a topic, decision, epic, or file path (local FTS5)",
+    )
+    fs_p.add_argument("query", nargs="?", default="", help="search topic, path, epic ID, or decision keyword")
+    fs_p.add_argument("--limit", type=int, default=10, help="maximum sessions to return (default: 10)")
+    fs_p.add_argument("--scopes", default=None, help="comma-separated ScopeId filter (intersects with clearance)")
+    fs_p.add_argument("--epic", dest="epic_filter", default=None, help="filter matches to a specific epic ID")
+    fs_p.add_argument("--exclude-private", dest="exclude_private", action="store_true", help="exclude private sessions and local_private records")
+    fs_p.add_argument("--readonly", action="store_true", help="do not write or rebuild the on-disk SQLite index")
+    fs_p.add_argument("--rebuild", action="store_true", help="force rebuild of the local session index before searching")
+    fs_p.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    fs_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     oa_p = sub.add_parser("openapi", help="governed OpenAPI 3.x / Swagger 2.0 tool bridge (dry-run by default)")
     oa_sub = oa_p.add_subparsers(dest="openapi_cmd", required=True)

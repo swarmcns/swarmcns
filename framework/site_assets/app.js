@@ -9673,7 +9673,7 @@
     if (
       options.silent &&
       activeTabBefore === "overview" &&
-      (typingSearch || isProgressMapDropdownFocused())
+      (dlgOpen || typingSearch || isProgressMapDropdownFocused())
     ) {
       const pmHost = _HAS_DOCUMENT ? document.getElementById("overviewProgressMapHost") : null;
       if (pmHost && !pmHost.innerHTML && typeof renderProgressMap === "function") {
@@ -20487,8 +20487,8 @@ cns board search "SummaryRecord"</code></pre>
         const nextSig = `${Number(nextLd.archived_count || archLen)}:${Number(nextLd.trashed_count || trashLen)}:${archLen}:${trashLen}`;
         const changed = prevSig !== nextSig && (archLen > 0 || trashLen > 0 || Boolean(prevSig));
         state.lifecycleSignature = nextSig;
-        if (state.lifecycleLoaded && state.tab === "kanban" && (changed || state.lifecycleDrawerOpen)) {
-          renderKanban();
+        if (changed || state.lifecycleDrawerOpen) {
+          if (state.lifecycleLoaded && state.tab === "kanban") renderKanban();
         }
       });
     }
@@ -39681,7 +39681,8 @@ cns board search "SummaryRecord"</code></pre>
         rebuildSnapIndex(SNAP);
         updateHeader();
         if (state.tab === "board") renderBoard();
-        else if (state.tab === "overview" && !isProgressMapDropdownFocused() && !isSessionFinderFocused()) renderOverview();
+        else if (state.tab === "overview" && isSessionFinderFocused()) { /* preserve focused #sessionFinderInput mid-typing */ }
+        else if (state.tab === "overview" && !isProgressMapDropdownFocused()) renderOverview();
         else if (state.tab === "chronology") renderChronology();
       }
     } catch (e) {}
@@ -39761,8 +39762,10 @@ cns board search "SummaryRecord"</code></pre>
         syncQueueRevsFromSnapshot(SNAP);
         updateHeader();
         if (force || prevHash !== nextHash || ["board", "overview", "chronology"].includes(state.tab)) {
-          if (!force && state.tab === "overview" && (isProgressMapDropdownFocused() || isSessionFinderFocused())) {
-            // Preserve focused #pmEpicSel / #sessionFinderInput mid-interaction
+          if (!force && state.tab === "overview" && isProgressMapDropdownFocused()) {
+            // Preserve focused #pmEpicSel mid-interaction
+          } else if (!force && state.tab === "overview" && isSessionFinderFocused()) {
+            // Preserve focused #sessionFinderInput mid-interaction
           } else {
             renderActiveTab();
           }
@@ -40445,6 +40448,7 @@ cns board search "SummaryRecord"</code></pre>
   // --- Worktree Health & IDE Interop + Attempts/Rewind + FinOps Leaderboard (EPIC_024_WKT & EPIC_023_TOP) ---
   function _makeSafeEl(tag, className, text) {
     const el = document.createElement(tag);
+    if (!el.dataset) el.dataset = {};
     if (className) el.className = className;
     if (text !== undefined && text !== null) el.textContent = String(text);
     return el;
@@ -41254,8 +41258,8 @@ cns board search "SummaryRecord"</code></pre>
       state.doctorNoticeRepo = activeRepo;
       state.doctorNoticeData = (payload && payload.status === "ready" && payload.notice) ? payload.notice : null;
       state.doctorNoticePollAttempts = 0;
-      if (state.doctorNoticeData && state.tab === "overview" && !isProgressMapDropdownFocused() && !isSessionFinderFocused()) {
-        renderOverview();
+      if (state.doctorNoticeData && state.tab === "overview" && !isProgressMapDropdownFocused()) {
+        if (!isSessionFinderFocused()) renderOverview();
       }
     } catch (_err) {
       if (state.doctorNoticeReqToken === reqToken && getActiveRepoId() === activeRepo) {

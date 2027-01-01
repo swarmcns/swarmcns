@@ -745,6 +745,8 @@ cns find-session "RS256 verifier"
 cns recall --sessions "RS256 verifier" --limit 8 --exclude-private
 ```
 
+[↑ Back to Top](#table-of-contents)
+
 ---
 
 ## Least-Privilege MCP Profiles & Tool Tiers
