@@ -88,16 +88,16 @@ def test_v290_mcp_profile_matrix_and_core_20_unchanged(tmp_path: Path) -> None:
 
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
     assert len(cns_mcp.CLOUD_WORKER_PROFILE_TOOLS) == 14
-    assert len(cns_mcp.TOOL_REGISTRY) == 96
+    assert len(cns_mcp.TOOL_REGISTRY) == 97
 
     expected_counts = {
-        "readonly": 51,
-        "owner_readonly": 51,
+        "readonly": 52,
+        "owner_readonly": 52,
         "inbox_only": 2,
         "cloud_worker": 14,
         "core": 20,
-        "cos": 93,
-        "full": 96,
+        "cos": 94,
+        "full": 97,
     }
     for prof, exp_n in expected_counts.items():
         srv = cns_mcp.CnsMcpServer(repo, profile=prof)
@@ -318,13 +318,13 @@ def test_v290_version_manifests_and_handbook_50_parity() -> None:
         p.name for p in (ROOT / "docs" / "handbooks").glob("*.md")
         if p.name.endswith(("_HANDBOOK.md", "_RUNBOOK.md"))
     )
-    assert len(handbooks) == 60
+    assert len(handbooks) == 61
     assert "WORKTREE_RACE_AND_HERDR_HANDBOOK.md" in handbooks
     assert "HYPERSCALE_SWARMS_HANDBOOK.md" in handbooks
     hb_readme = (ROOT / "docs" / "handbooks" / "README.md").read_text(encoding="utf-8")
     assert "WORKTREE_RACE_AND_HERDR_HANDBOOK.md" in hb_readme
     assert "HYPERSCALE_SWARMS_HANDBOOK.md" in hb_readme
-    assert "All 60 Handbooks" in hb_readme
+    assert "All 61 Handbooks" in hb_readme
 
     # All 14 docs/i18n/ front doors match exact SHA-256 of README.md / QUICKSTART.md
     import hashlib
@@ -513,7 +513,7 @@ def test_pr_proof_merge_audit_scrubs_private_paths_and_no_duplicate_prefix(tmp_p
     assert "var(--fg)" not in css_txt
     assert "var(--fg-muted)" not in css_txt
     ak_txt = (ROOT / "framework" / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
-    assert "60` step-by-step operational handbooks" in ak_txt
-    assert "`readonly=51`" in ak_txt
-    assert "`full=96`" in ak_txt
+    assert "61` step-by-step operational handbooks" in ak_txt
+    assert "`readonly=52`" in ak_txt
+    assert "`full=97`" in ak_txt
 

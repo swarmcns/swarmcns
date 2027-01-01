@@ -293,17 +293,17 @@ def test_mcp_profile_counts_and_full_only_micro_swarm_run(tmp_path: Path) -> Non
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
     assert len(cns_mcp.PRIMITIVES_PROFILE_TOOLS) == 7
     assert len(cns_mcp.CLOUD_WORKER_PROFILE_TOOLS) == 14
-    assert len(cns_mcp.TOOL_REGISTRY) == 96
+    assert len(cns_mcp.TOOL_REGISTRY) == 97
 
     expected_counts = {
-        "readonly": 51,
-        "owner_readonly": 51,
+        "readonly": 52,
+        "owner_readonly": 52,
         "inbox_only": 2,
         "primitives": 7,
         "cloud_worker": 14,
         "core": 20,
-        "cos": 93,
-        "full": 96,
+        "cos": 94,
+        "full": 97,
     }
     for prof, want_count in expected_counts.items():
         srv = cns_mcp.EosMcpServer(repo, profile=prof)
@@ -361,7 +361,7 @@ def test_mcp_profile_counts_and_full_only_micro_swarm_run(tmp_path: Path) -> Non
 
 def test_lean_export_covers_117_to_119_and_passes_under_optimize() -> None:
     generated = export_cns_tables_to_lean.generate_lean_files()
-    assert len(generated) == 129
+    assert len(generated) == 130
     for rel in (
         "CnsFormal/MicroSwarmDispatchGateMatrix.lean",
         "CnsFormal/TopologyAccessGateMatrix.lean",

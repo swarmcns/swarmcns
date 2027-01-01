@@ -166,8 +166,8 @@ def _reference_percolation_gate(
 
 def test_lean_109_falsification_percolation_gate_exhaustive_1024_states_and_suite_counts() -> None:
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 129
-    assert len(exporter.generate_lean_files()) == 129
+    assert len(all_mods) == 130
+    assert len(exporter.generate_lean_files()) == 130
     assert exporter.check_lean_files(LEAN_DIR) == []
 
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")

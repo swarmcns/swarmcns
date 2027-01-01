@@ -327,8 +327,8 @@ def test_p0_2_mcp_tool_count_and_five_tools_enforce_allowed_scopes(tmp_path: Pat
         len(cns_mcp.EosMcpServer(repo, profile=p, agent="cnt").handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"])
         for p in ("readonly", "owner_readonly", "inbox_only", "core", "cos", "full")
     )
-    assert profile_counts == (51, 51, 2, 20, 93, 96), profile_counts
-    assert len(cns_mcp.TOOL_REGISTRY) == 96
+    assert profile_counts == (52, 52, 2, 20, 94, 97), profile_counts
+    assert len(cns_mcp.TOOL_REGISTRY) == 97
     # Initialize git repo + linked worktree bound to mount:vault card and local_private card
     subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)

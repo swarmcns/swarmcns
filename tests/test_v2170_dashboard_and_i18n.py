@@ -654,10 +654,10 @@ def test_offline_chat_assistant_v2170_topics_and_knowledge_sync(tmp_path: Path) 
     snap = streams.collect_repo_snapshot(repo, epic_mod=epic)
 
     cases = [
-        ("How do micro-swarms work?", ("cns_micro_swarm.py", "untrusted_micro_swarm", "duel_par", "51/51/2/7/14/20/93/96")),
-        ("Explain communication topology presets and denied sends", ("cns_topology.py", "peer_to_peer_groups", "send_budget_exhausted", "51/51/2/7/14/20/93/96")),
+        ("How do micro-swarms work?", ("cns_micro_swarm.py", "untrusted_micro_swarm", "duel_par", "52/52/2/7/14/20/94/97")),
+        ("Explain communication topology presets and denied sends", ("cns_topology.py", "peer_to_peer_groups", "send_budget_exhausted", "52/52/2/7/14/20/94/97")),
         ("How does replica prefix-cache affinity work?", ("cns_replica_router.py", "cns models pool", "cns replica", ".cns-local/models.json")),
-        ("What's new in this version?", ("51/51/2/7/14/20/93/96", "127", "28", "59", "Herdr v2")),
+        ("What's new in this version?", ("52/52/2/7/14/20/94/97", "127", "28", "59", "Herdr v2")),
     ]
     for prompt, expected_tokens in cases:
         res = cns_control.handle_chat_message(repo, snap, prompt, writable=False)
@@ -670,7 +670,7 @@ def test_offline_chat_assistant_v2170_topics_and_knowledge_sync(tmp_path: Path) 
         "framework/cns_micro_swarm.py",
         "framework/cns_topology.py",
         "framework/cns_replica_router.py",
-        "51/51/2/7/14/20/93/96",
+        "52/52/2/7/14/20/94/97",
         "127` Lean 4 modules",
         "28` TLA+ models",
         "59` operational handbooks",
@@ -803,8 +803,8 @@ def test_v2170_remediation_priv_and_docs_regressions(tmp_path: Path) -> None:
         "InvExactSlotAccounting",
         "InvExactReserveAccounting",
         "PropEventuallyDrained",
-        "129/129",
-        "128/129",
+        "130/130",
+        "129/130",
     ):
         assert tok in ver_md, f"docs/VERIFICATION.md missing {tok!r}"
 
@@ -815,7 +815,7 @@ def test_v2170_remediation_priv_and_docs_regressions(tmp_path: Path) -> None:
         assert "--max-usd-per-burst 0.50" in doc_txt
 
     mcp_hb = (ROOT / "docs" / "handbooks" / "CHIEF_OF_STAFF_MCP_HANDBOOK.md").read_text(encoding="utf-8")
-    assert "51/51/2/7/14/20/93/96" in mcp_hb
+    assert "52/52/2/7/14/20/94/97" in mcp_hb
     assert "register_dashboard_lenses" not in mcp_hb
     for prim_tool in (
         "cns_claim",
