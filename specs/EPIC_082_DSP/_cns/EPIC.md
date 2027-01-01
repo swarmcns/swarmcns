@@ -1,7 +1,7 @@
 ---
 id: EPIC_082_DSP
 title: "Pluggable DeployTarget SPI, Docs & Pre-v2.20.0 Curated Screenshots/README"
-status: active
+status: complete
 scope: "Thin pluggable DeployTarget SPI + k8s wrapper + Lean 4 + Sim-Lab #35 + docs + fresh v2.20.0 screenshots & curated README"
 supersedes: []
 superseded_by: []
@@ -13,7 +13,7 @@ created: "2027-01-01"
 
 # Pluggable DeployTarget SPI, Docs & Pre-v2.20.0 Curated Screenshots/README — Charter
 
-<!-- Front matter above is the SwarmCNS front-matter contract: `epic.py validate` checks it. status: active | complete | superseded | investigation-record. Keep `tracked_by` pointing at `_cns/STATE.md` (or card ids) while the epic has open work, so the work-tracking map never reports it as a dropped ball. Execution progress lives in the cards, not in `open_items`. -->
+<!-- Front matter above is the SwarmCNS front-matter contract: `epic.py validate` checks it. status: complete | complete | superseded | investigation-record. Keep `tracked_by` pointing at `_cns/STATE.md` (or card ids) while the epic has open work, so the work-tracking map never reports it as a dropped ball. Execution progress lives in the cards, not in `open_items`. -->
 
 ## Goal and north star
 

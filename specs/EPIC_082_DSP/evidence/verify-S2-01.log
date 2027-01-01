@@ -1,0 +1,35 @@
+EOS Verification Receipt (v2.19.1)
+Card: S2-01
+Epic: EPIC_082_DSP
+Agent: local
+Git HEAD: 8cb48045d61689df02bef2ea6ac207f721174e2d
+Owned Files SHA-256: sha256:7bcdc43a5e70eec3f4dd542ee5d5aa09229b1ba40ac3aeb5eb8463fefd1326aa
+Writer Tool: antigravity
+Command: ls docs/images/dashboard-overview.png docs/images/dashboard-overview-light.png docs/images/dashboard-recap-drawer.png docs/images/dashboard-dag.png docs/images/dashboard-knowledge-graph.png docs/images/dashboard-knowledge.png docs/images/dashboard-kanban.png docs/images/dashboard-board.png docs/images/dashboard-attention-drawer.png docs/images/dashboard-finops.png docs/images/dashboard-orchestration.png docs/images/dashboard-settings-decisions.png
+Status: PASS
+Exit Code: 0
+Started (UTC): 2027-01-01T06:43:22Z
+Finished (UTC): 2027-01-01T06:43:22Z
+Duration (s): 0.008
+Receipt Schema: v2
+Claim Epoch: 1
+Command Argv JSON: ["ls", "docs/images/dashboard-overview.png", "docs/images/dashboard-overview-light.png", "docs/images/dashboard-recap-drawer.png", "docs/images/dashboard-dag.png", "docs/images/dashboard-knowledge-graph.png", "docs/images/dashboard-knowledge.png", "docs/images/dashboard-kanban.png", "docs/images/dashboard-board.png", "docs/images/dashboard-attention-drawer.png", "docs/images/dashboard-finops.png", "docs/images/dashboard-orchestration.png", "docs/images/dashboard-settings-decisions.png"]
+Parsed Test Summary: no-test-summary (exit=0, stdout_lines=12)
+Holdout Gate: NONE
+
+--- STDOUT ---
+docs/images/dashboard-attention-drawer.png
+docs/images/dashboard-board.png
+docs/images/dashboard-dag.png
+docs/images/dashboard-finops.png
+docs/images/dashboard-kanban.png
+docs/images/dashboard-knowledge-graph.png
+docs/images/dashboard-knowledge.png
+docs/images/dashboard-orchestration.png
+docs/images/dashboard-overview-light.png
+docs/images/dashboard-overview.png
+docs/images/dashboard-recap-drawer.png
+docs/images/dashboard-settings-decisions.png
+
+--- STDERR ---
+

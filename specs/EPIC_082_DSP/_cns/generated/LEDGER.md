@@ -8,10 +8,10 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 2 |
-| S2 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 2 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **2** | **3** | **0** | **0** | **0** | **0** | **0** | **5** |
+| S1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
+| S2 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **5** | **0** | **0** | **0** | **5** |
 
 ## Spec coverage
 
@@ -23,18 +23,18 @@ _No card cites a spec yet._
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Thin Pluggable DeployTarget SPI, k8s wrapper, Lean 4 matrix, Sim-Lab #35 & tests | in_progress | — | — | — | — | — |
-| [S1-02](../work/S1-02.md) | DeployTarget SPI developer documentation & CLI/Architecture/Knowledge sync | in_progress | — | — | — | — | — |
+| [S1-01](../work/S1-01.md) | Thin Pluggable DeployTarget SPI, k8s wrapper, Lean 4 matrix, Sim-Lab #35 & tests | done | — | — | — | — | — |
+| [S1-02](../work/S1-02.md) | DeployTarget SPI developer documentation & CLI/Architecture/Knowledge sync | done | — | — | — | — | — |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | Capture and visually QA fresh real-browser v2.20.0 Dashboard screenshots | in_progress | — | — | — | — | — |
-| [S2-02](../work/S2-02.md) | Curate timeless README.md, DASHBOARD_TOUR.md, CNS_HOME.md & VERIFICATION.md | todo | — | — | — | — | S1-02, S2-01 |
+| [S2-01](../work/S2-01.md) | Capture and visually QA fresh real-browser v2.20.0 Dashboard screenshots | done | — | — | — | — | — |
+| [S2-02](../work/S2-02.md) | Curate timeless README.md, DASHBOARD_TOUR.md, CNS_HOME.md & VERIFICATION.md | done | — | — | — | — | S1-02, S2-01 |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Cross-Seam Bug Hunt, full verification gates, Cold @verifier PASS, push & ATC handoff | todo | — | — | — | — | S1-01, S1-02, S2-01, S2-02 |
+| [S3-01](../work/S3-01.md) | Cross-Seam Bug Hunt, full verification gates, Cold @verifier PASS, push & ATC handoff | done | — | — | — | — | S1-01, S1-02, S2-01, S2-02 |

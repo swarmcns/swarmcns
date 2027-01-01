@@ -1,0 +1,25 @@
+EOS Verification Receipt (v2.19.1)
+Card: S1-02
+Epic: EPIC_082_DSP
+Agent: deploy-spi
+Git HEAD: 8cb48045d61689df02bef2ea6ac207f721174e2d
+Owned Files SHA-256: sha256:f57419e6672627897b1df39c1c59d3848ed2c5dd687d8bbc8a1985bd80f42415
+Writer Tool: antigravity
+Command: python3 framework/epic.py check-rules --strict
+Status: PASS
+Exit Code: 0
+Started (UTC): 2027-01-01T06:41:35Z
+Finished (UTC): 2027-01-01T06:41:35Z
+Duration (s): 0.441
+Receipt Schema: v2
+Claim Epoch: 1
+Command Argv JSON: ["python3", "framework/epic.py", "check-rules", "--strict"]
+Parsed Test Summary: 0 error
+Holdout Gate: NONE
+
+--- STDOUT ---
+SwarmCNS Rule-Conflict Linter — scanned 1 rule file(s), 82 epic(s) (5 gitignored skipped): 0 error(s), 0 warning(s), 0 info
+OK: no rule conflicts or naming-hygiene issues detected.
+
+--- STDERR ---
+
