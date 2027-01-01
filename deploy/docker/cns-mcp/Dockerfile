@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Reproducible multi-stage OCI image for SwarmCNS cns-mcp (loopback engine + in-pod proxy).
 # Build from the repository root:
-#   docker build -f deploy/docker/cns-mcp/Dockerfile -t ghcr.io/swarmcns/cns-mcp:2.19.1 .
+#   docker build -f deploy/docker/cns-mcp/Dockerfile -t ghcr.io/swarmcns/cns-mcp:2.20.0 .
 
 ARG PYTHON_IMAGE=python:3.12-slim
 
@@ -27,7 +27,7 @@ RUN python -m pip install --no-cache-dir "hatchling>=1.25" build \
 
 FROM ${PYTHON_IMAGE} AS runtime
 
-ARG CNS_VERSION=2.19.1
+ARG CNS_VERSION=2.20.0
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 

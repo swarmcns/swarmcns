@@ -1,7 +1,7 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: b7167938e3b30f1dee61641cfef4194590a0c2dc109abebde518f79690a1fb38 -->
+<!-- cns-i18n-source-sha256: 51cb3d8950e1aa69adee1f099d4a671dc43cc633933cb96d1682154b1e04dc29 -->
 
-# SwarmCNS™-Schnellstart (2 Minuten — `v2.19.1`)
+# SwarmCNS™-Schnellstart (2 Minuten — `v2.20.0`)
 
 > [!TIP]
 > **🌐 Einstiegssprachen (8):** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 **Deutsch** · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -11,7 +11,7 @@
 > **SwarmCNS (CNS) ist das zentrale Nervensystem für KI-Agenten-Swarms — wie ein CMS, nur für Agenten.**
 > **Sag *„card this in your CNS“* oder führe `cns ui` in einer beliebigen IDE oder einem Chat aus.**
 
-**Kontexterfassung ohne Overhead, sofortiges `/recap` und kollisionsfreie Multi-Agenten-Koordination in unter zwei Minuten — ohne Cloud-Server, ohne Datenbank und ohne verpflichtende API-Keys.** Deine Coding-Modelle und IDEs sind die **Gehirne**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) speichert Entscheidungen, offene Risiken und aktive Aufgaben in einfachen Git-Dateien in deinem Repository, damit du den Kontext in `<15s` mit `/recap` (`cns recap`) neu laden, kritische Entscheidungen sicher prüfen (`cns attention`) und jeden früheren Chat in `<50ms` finden kannst (`cns find-session`). **Standardmäßig Thin-Repo (`<80` Zeilen, null eingebettetes Python):** Starte mit `pip install swarmcns`, `cns init --repo .` und `cns ui` — und ergänze `cns join` vom zweiten Laptop, Cross-Model-Verifikation (`Writer != Auditor`), Skalierungsstufen, Personas, Workflows oder Kubernetes-/eigene `DeployTarget`-Adapter erst bei Bedarf. Entdecke die vollständige Funktionsübersicht in **[docs/CAPABILITIES.md](../../docs/CAPABILITIES.md)**, die Release Notes in [CHANGELOG.md](../../CHANGELOG.md#2191--2026-12-31) und alle [62 Betriebshandbücher](../../docs/handbooks/README.md).
+**Kontexterfassung ohne Overhead, sofortiges `/recap` und kollisionsfreie Multi-Agenten-Koordination in unter zwei Minuten — ohne Cloud-Server, ohne Datenbank und ohne verpflichtende API-Keys.** Deine Coding-Modelle und IDEs sind die **Gehirne**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) speichert Entscheidungen, offene Risiken und aktive Aufgaben in einfachen Git-Dateien in deinem Repository, damit du den Kontext in `<15s` mit `/recap` (`cns recap`) neu laden, kritische Entscheidungen sicher prüfen (`cns attention`) und jeden früheren Chat in `<50ms` finden kannst (`cns find-session`). **Standardmäßig Thin-Repo (`<80` Zeilen, null eingebettetes Python):** Starte mit `pip install swarmcns`, `cns init --repo .` und `cns ui` — und ergänze `cns join` vom zweiten Laptop, Cross-Model-Verifikation (`Writer != Auditor`), Skalierungsstufen, Personas, Workflows oder Kubernetes-/eigene `DeployTarget`-Adapter erst bei Bedarf. Entdecke die vollständige Funktionsübersicht in **[docs/CAPABILITIES.md](../../docs/CAPABILITIES.md)**, die Release Notes in [CHANGELOG.md](../../CHANGELOG.md#2200--2027-01-01) und alle [62 Betriebshandbücher](../../docs/handbooks/README.md).
 
 > [!NOTE]
 > Die [englische Version (`QUICKSTART.md`)](../../QUICKSTART.md) ist die maßgebliche Quelle; Verbesserungen per Pull Request durch Muttersprachler sind herzlich willkommen.
@@ -378,7 +378,7 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 
 ### Runbook 7 — Demo Project, Advanced Test Lab & 30-Sekunden-Collision-Lab
 
-Erkunde das **Demo Project** mit 16 Epics, sieh dir integrierte Kartenvorlagen und Schleifen-Blueprints an, führe das **`$0.00` 3-stufige `cns sim-scale`** (`100` OS-Prozesse → `1,000` virtuell → `10,000` Steigungstest + `--chaos`) sowie das **Advanced Test Lab** mit 8 Testsuiten aus ([examples/advanced-test-lab/](../../examples/advanced-test-lab/README.md)), teste Live-Multi-IDE-Koordination im 30-Sekunden-**Collision Lab** oder führe die statischen AST- und formalen Verifikationsprüfungen von SwarmCNS (`131` Lean-4-Module / `1,328` Theoreme / `30` TLA+-Modelle / `65` TLC-Configs / `34` `$0`-Sim-Lab-Szenarien) lokal aus ([Verifikationsbericht](../../docs/VERIFICATION.md) · [Handbuch für formale Verifikation](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)).
+Erkunde das **Demo Project** mit 16 Epics, sieh dir integrierte Kartenvorlagen und Schleifen-Blueprints an, führe das **`$0.00` 3-stufige `cns sim-scale`** (`100` OS-Prozesse → `1,000` virtuell → `10,000` Steigungstest + `--chaos`) sowie das **Advanced Test Lab** mit 8 Testsuiten aus ([examples/advanced-test-lab/](../../examples/advanced-test-lab/README.md)), teste Live-Multi-IDE-Koordination im 30-Sekunden-**Collision Lab** oder führe die statischen AST- und formalen Verifikationsprüfungen von SwarmCNS (`132` Lean-4-Module / `1,335` Theoreme / `30` TLA+-Modelle / `65` TLC-Configs / `35` `$0`-Sim-Lab-Szenarien) lokal aus ([Verifikationsbericht](../../docs/VERIFICATION.md) · [Handbuch für formale Verifikation](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)).
 
 ```sh
 # 1. Das 16-Epic-Demo-Project erkunden sowie 28 Kartenvorlagen / 9 Mandatsvorlagen / 24 Schleifen-Blueprints (19 Engineering + 5 vertikal) / 4 Starter-Workflows / 5 Teams / 13 optionale Personas auflisten

@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: b7167938e3b30f1dee61641cfef4194590a0c2dc109abebde518f79690a1fb38 -->
-# SwarmCNS™ クイックスタート（2分で完了 — `v2.19.1`）
+<!-- cns-i18n-source-sha256: 51cb3d8950e1aa69adee1f099d4a671dc43cc633933cb96d1682154b1e04dc29 -->
+# SwarmCNS™ クイックスタート（2分で完了 — `v2.20.0`）
 
 > [!TIP]
 > **🌐 フロントドア言語（8 言語）：** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 **日本語** · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS（CNS）は AI エージェント・スウォームのための中枢神経系 — エージェント版 CMS のような存在です。**
 > **どの IDE やチャットでも *「card this in your CNS」* と伝えるか、`cns ui` を実行してください。**
 
-**2 分以内で、手間ゼロのコンテキスト記録・即座の `/recap`・衝突防止型マルチエージェント協調を実現 — クラウドサーバー不要、データベース不要、必須 API キーもゼロです。** お使いのコーディングモデルと IDE が**頭脳**であり、**SwarmCNS（CNS）**（`pip install swarmcns`、CLI：`cns` / `scns` / `swarmcns`）は決定事項・未解決リスク・進行中の作業をリポジトリ内のプレーンな Git ファイルに保存します。`/recap`（`cns recap`）で `<15s` で文脈を復元し、高リスクな判断を安全に確認（`cns attention`）し、過去のチャットを `<50ms` で検索（`cns find-session`）できます。**デフォルトで Thin-Repo（`<80` 行、ベンダー Python ゼロ）：** まずは `pip install swarmcns`、`cns init --repo .`、`cns ui` から始めましょう — 2 台目のノート PC からの `cns join`、クロスモデル検証（`Writer != Auditor`）、スケーリング階層、ペルソナ、ワークフロー、Kubernetes／カスタム `DeployTarget` アダプターは必要時にのみオプトインできます。機能全体のマップは **[docs/CAPABILITIES.md](../../docs/CAPABILITIES.md)**、リリースノートは [CHANGELOG.md](../../CHANGELOG.md#2191--2026-12-31)、運用ガイドは全 [62 の運用ハンドブック](../../docs/handbooks/README.md) をご覧ください。
+**2 分以内で、手間ゼロのコンテキスト記録・即座の `/recap`・衝突防止型マルチエージェント協調を実現 — クラウドサーバー不要、データベース不要、必須 API キーもゼロです。** お使いのコーディングモデルと IDE が**頭脳**であり、**SwarmCNS（CNS）**（`pip install swarmcns`、CLI：`cns` / `scns` / `swarmcns`）は決定事項・未解決リスク・進行中の作業をリポジトリ内のプレーンな Git ファイルに保存します。`/recap`（`cns recap`）で `<15s` で文脈を復元し、高リスクな判断を安全に確認（`cns attention`）し、過去のチャットを `<50ms` で検索（`cns find-session`）できます。**デフォルトで Thin-Repo（`<80` 行、ベンダー Python ゼロ）：** まずは `pip install swarmcns`、`cns init --repo .`、`cns ui` から始めましょう — 2 台目のノート PC からの `cns join`、クロスモデル検証（`Writer != Auditor`）、スケーリング階層、ペルソナ、ワークフロー、Kubernetes／カスタム `DeployTarget` アダプターは必要時にのみオプトインできます。機能全体のマップは **[docs/CAPABILITIES.md](../../docs/CAPABILITIES.md)**、リリースノートは [CHANGELOG.md](../../CHANGELOG.md#2200--2027-01-01)、運用ガイドは全 [62 の運用ハンドブック](../../docs/handbooks/README.md) をご覧ください。
 
 > **前提条件：** **Python 3.10+** と `PyYAML` を備えた **Git リポジトリ**（`git init`）（macOS・Linux ネイティブ対応、Windows は CLI／タスクスケジューラ対応）。
 >
@@ -374,7 +374,7 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 
 ### ランブック 7 — Demo Project、Advanced Test Lab & 30 秒衝突ラボ
 
-16 エピックの **Demo Project** を探索したり、組み込みカードテンプレートやループブループリントを確認したり、`$0.00` の **3 層 `cns sim-scale`**（`100` OS プロセス → `1,000` 仮想 → `10,000` 勾配スイープ + `--chaos`）や 8 スイート **Advanced Test Lab**（[examples/advanced-test-lab/](../../examples/advanced-test-lab/README.md)）を実行したり、30 秒の **Collision Lab** でライブマルチ IDE 協調のストレステストを行ったり、SwarmCNS の静的 AST・形式的検証チェック（`131` Lean 4 モジュール / `1,328` 定理 / `30` TLA+ モデル / `65` TLC 構成 / `34` `$0` Sim-Lab シナリオ）をローカルで実行したりできます（[検証レポート](../../docs/VERIFICATION.md) · [形式的検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
+16 エピックの **Demo Project** を探索したり、組み込みカードテンプレートやループブループリントを確認したり、`$0.00` の **3 層 `cns sim-scale`**（`100` OS プロセス → `1,000` 仮想 → `10,000` 勾配スイープ + `--chaos`）や 8 スイート **Advanced Test Lab**（[examples/advanced-test-lab/](../../examples/advanced-test-lab/README.md)）を実行したり、30 秒の **Collision Lab** でライブマルチ IDE 協調のストレステストを行ったり、SwarmCNS の静的 AST・形式的検証チェック（`132` Lean 4 モジュール / `1,335` 定理 / `30` TLA+ モデル / `65` TLC 構成 / `35` `$0` Sim-Lab シナリオ）をローカルで実行したりできます（[検証レポート](../../docs/VERIFICATION.md) · [形式的検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
 
 ```sh
 # 1. 16 エピックの Demo Project を体験し、28 個のカードテンプレート / 9 個のガバナンステンプレート / 24 個のループブループリント（19 エンジニアリング + 5 業種別）/ 4 個のスターターワークフロー / 5 チーム / 13 個のオプションペルソナを確認

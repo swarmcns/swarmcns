@@ -506,41 +506,35 @@ def _load_epic_id_config() -> dict[str, Any]:
     """Return ``load_config().get('epic_id') or {}`` via an mtime/size-keyed fast cache.
 
     Avoids re-resolving ``cns_repo_config.yaml`` thousands of times inside hot
-    ``epic_display_name()`` / ``logical_epic_id()`` loops while preserving live
-    policy invalidation on file edits, ``bind_repo_root()`` switches,
-    ``PORTABLE_CNS_CONFIG`` changes, ``_REPO_CONFIG_CACHE.clear()``, and test
-    monkeypatches of ``load_config``.
+    ``epic_display_name()`` / ``logical_epic_id()`` loops when ``bind_repo_root()``
+    is active, while delegating non-bound/env-override cases directly to ``load_config()``
+    (already O(1) via ``_CONFIG``) and preserving live invalidation on file edits,
+    higher-precedence ``cns/cns_repo_config.yaml`` creation, ``_REPO_CONFIG_CACHE.clear()``,
+    and test monkeypatches of ``load_config``.
     """
     if load_config is not _ORIG_LOAD_CONFIG:
         return load_config().get("epic_id") or {}
     env_cfg = get_env(CONFIG_ENV_VAR, LEGACY_CONFIG_ENV_VAR) or ""
     bound_root = _BOUND_REPO_ROOT.get()
-    if not env_cfg and bound_root is None and _CONFIG is not None:
-        return _CONFIG.get("epic_id") or {}
-    cache_key = (env_cfg, str(bound_root) if bound_root is not None else "")
+    if env_cfg or bound_root is None:
+        epic_id_cfg = load_config().get("epic_id") or {}
+        return epic_id_cfg if isinstance(epic_id_cfg, dict) else {}
+    cache_key = ("", str(bound_root))
     entry = _EPIC_ID_CFG_CACHE.get(cache_key)
-    cache_valid = bool(_REPO_CONFIG_CACHE) if (bound_root is not None and not env_cfg) else True
-    if entry is not None and cache_valid:
+    if entry is not None and _REPO_CONFIG_CACHE:
         cfg_path_str, cached_mtime_ns, cached_size, cached_epic_id_cfg = entry
-        try:
-            st = os.stat(cfg_path_str)
-            if int(st.st_mtime_ns) == cached_mtime_ns and int(st.st_size) == cached_size:
-                return cached_epic_id_cfg
-        except OSError:
-            pass
+        primary_cfg = bound_root / "cns" / "cns_repo_config.yaml"
+        higher_prec_appeared = cfg_path_str != str(primary_cfg) and primary_cfg.is_file()
+        if not higher_prec_appeared:
+            try:
+                st = os.stat(cfg_path_str)
+                if int(st.st_mtime_ns) == cached_mtime_ns and int(st.st_size) == cached_size:
+                    return cached_epic_id_cfg
+            except OSError:
+                pass
     full_cfg = load_config()
     epic_id_cfg = full_cfg.get("epic_id") or {}
-    cfg_p: Path | None = None
-    if env_cfg:
-        cand = Path(env_cfg).expanduser().resolve()
-        if cand.is_file():
-            cfg_p = cand
-    elif bound_root is not None:
-        cfg_p = resolve_repo_config_file(bound_root)
-    else:
-        cand = config_path()
-        if cand.is_file():
-            cfg_p = cand
+    cfg_p = resolve_repo_config_file(bound_root)
     if cfg_p is not None:
         try:
             st = os.stat(cfg_p)
@@ -647,7 +641,7 @@ def _read_trusted_source_dir(here_path: Path) -> Path | None:
     """Read ``source_dir`` from ``<prefix>/runtime.json`` for a ``~/.cns/trusted`` runtime."""
     trusted_dir: Path | None = None
     for parent in here_path.parents:
-        if parent.name == "trusted":
+        if parent.name == "trusted" and parent.parent.name in (".cns", ".eos"):
             trusted_dir = parent
             break
     if trusted_dir is None:
@@ -664,8 +658,11 @@ def _read_trusted_source_dir(here_path: Path) -> Path | None:
     raw_src = data.get("source_dir")
     if not isinstance(raw_src, str) or not raw_src.strip():
         return None
-    src_path = Path(raw_src).expanduser().resolve()
-    return src_path if src_path.is_dir() else None
+    try:
+        src_path = Path(raw_src).expanduser().resolve()
+        return src_path if src_path.is_dir() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _detect_runtime_upgrade_hint(repo_root: Path, cfg: dict[str, Any] | None = None) -> str:

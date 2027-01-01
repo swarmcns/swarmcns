@@ -184,11 +184,11 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 ---
 
-## What's New in `v2.19.1`
+## What's New in `v2.20.0`
 
-- **Live-Now Dashboard Focus (`v2.19.1`):** Overview opens directly on active and recent epics with a **5m / 30m / 1h / 3h / 24h** window selector, active-first ordering, and cleaner Sentinel folding ([Dashboard Tour](docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](CHANGELOG.md#2191--2026-12-31)).
-- **Two-Way Chat & Board Decisions:** Answer, drop, or discuss pending decisions inside the Owner Attention drawer, surface active decisions in IDE hooks, and auto-flush shipped decisions during cleanup ([`CHANGELOG.md#2191--2026-12-31`](CHANGELOG.md#2191--2026-12-31)).
-- **Autonomous Scale Adaptation & Cost Estimates:** Activates safe local ephemeral topology overlays and cache affinity with zero tracked Git diffs, plus historical average-output cost estimates on micro-swarm dry runs ([`CHANGELOG.md#2191--2026-12-31`](CHANGELOG.md#2191--2026-12-31)).
+- **Portable Kubernetes & Pluggable `DeployTarget` SPI (`v2.20.0`):** Deploy single-namespace `cns-mcp` and companion services via Helm/OCI with fail-closed security gates, or plug in any cloud or on-prem target via the zero-dep `DeployTarget` SPI ([DeployTarget SPI](docs/DEPLOY_TARGET_SPI.md) · [`CHANGELOG.md#2200--2027-01-01`](CHANGELOG.md#2200--2027-01-01)).
+- **Human `/recap`, Anti-YOLO Decision Briefs & Dashboard UX v2:** Reload full context in under 15 seconds with 5-section `/recap`, 8 blast-radius risk flags, `<50ms` cross-session search (`cns find-session`), persistent Focus Bar, `<200ms` SWR overview, portfolio auto-discovery, and 12 fresh Dashboard screenshots ([Dashboard Tour](docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2200--2027-01-01`](CHANGELOG.md#2200--2027-01-01)).
+- **Calibrated Decisions SPI v1.5, Multi-IDE Safety & 5.5M-File Hyperscale Perf:** Domain-neutral closed-ended DecisionsEngine, hardened multi-IDE self-trust and auto-diagnosis, pruned SQLite/FTS5 tree index (`<300ms` `tools/list`), and the new [Capabilities Directory](docs/CAPABILITIES.md) ([`CHANGELOG.md#2200--2027-01-01`](CHANGELOG.md#2200--2027-01-01)).
 
 Read the full release history in [CHANGELOG.md](CHANGELOG.md) or subscribe at [updates.swarmcns.ai](https://updates.swarmcns.ai).
 
@@ -206,7 +206,7 @@ Read the full release history in [CHANGELOG.md](CHANGELOG.md) or subscribe at [u
 
 Created and maintained by **Nova Spivack**, SwarmCNS grew out of coordinating roughly 15 million lines of agentic code — and now coordinates multi-IDE Metaswarms on its own codebase across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across `v0.1` through `v2.19.1`.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across `v0.1` through `v2.20.0`.
 2. **Claude Code** — Cross-IDE co-development, optional Theory module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.

@@ -43,8 +43,8 @@ def _init_repo(tmp_path: Path, name: str = "recap_doc_repo") -> Path:
     return repo
 
 
-def test_cns_version_stays_at_2191() -> None:
-    assert cns_version.CNS_VERSION == "2.19.1"
+def test_cns_version_is_2200() -> None:
+    assert cns_version.CNS_VERSION == "2.20.0"
 
 
 def test_lean_130_recap_matrix_registered_zero_sorry_and_check_passes() -> None:
@@ -172,9 +172,9 @@ def test_assistant_knowledge_and_chat_cover_recap_anti_yolo_and_session_finder(t
     for tok in (
         "52/52/2/7/14/20/94/97",
         "`97` MCP tools",
-        "131` Lean 4 modules",
-        "1,124` public",
-        "34` `$0` Sim-Lab scenarios",
+        "132` Lean 4 modules",
+        "1,131` public",
+        "35` `$0` Sim-Lab scenarios",
         "62` step-by-step operational handbooks",
         "RecapAndBriefGateMatrix",
         "DISPOSABLE_60S_TRIAL_PROMPT.md",

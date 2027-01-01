@@ -13,7 +13,7 @@ import shutil
 from typing import Any
 
 PLUGIN_NAME = "cns"
-PLUGIN_VERSION = "2.19.1"
+PLUGIN_VERSION = "2.20.0"
 DEFAULT_COMMAND = "cns"
 VALID_PROFILES: tuple[str, ...] = (
     "core",

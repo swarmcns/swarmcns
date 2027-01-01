@@ -3,7 +3,7 @@
 > **SwarmCNS is the agentic nervous system.**
 > **A breakthrough cross-platform coordination layer for AI agents and swarms.**
 
-How **SwarmCNS (`v2.19.1`)** compares with **managed AI agent operating systems**, **hosted and self-hosted software factories**, **cloud agent runtimes**, **native coding agent harnesses**, **multi-agent orchestration frameworks**, **visual LLM app builders**, and **traditional issue trackers**. Your coding models and IDEs are the **brains**; SwarmCNS connects the agents you already run across chats, IDEs, and machines in plain Git files — **supercharging** them with shared memory, `$0` local reflexes, collision-proof locking, tamper-evident verification, and safety homeostasis (**zero cloud server**, zero database, and zero mandatory API keys).
+How **SwarmCNS (`v2.20.0`)** compares with **managed AI agent operating systems**, **hosted and self-hosted software factories**, **cloud agent runtimes**, **native coding agent harnesses**, **multi-agent orchestration frameworks**, **visual LLM app builders**, and **traditional issue trackers**. Your coding models and IDEs are the **brains**; SwarmCNS connects the agents you already run across chats, IDEs, and machines in plain Git files — **supercharging** them with shared memory, `$0` local reflexes, collision-proof locking, tamper-evident verification, and safety homeostasis (**zero cloud server**, zero database, and zero mandatory API keys).
 
 This guide is factual, fair, and practical — showing where each tool excels, where SwarmCNS differs architecturally, and when they work best **together**.
 
@@ -40,7 +40,7 @@ On top of that lightweight core (`new -> claim -> verify -> release -> checkpoin
 
 ## 2. At-a-Glance Category Matrix
 
-| Dimension | **SwarmCNS (`v2.19.1`)** | Managed Agent OS & Factories *(SPIRITT, SuperPlane, Factory.ai, Devin)* | Cloud Runtimes & Enterprise SDKs *(Agno/AgentOS, AWS Strands + AgentCore, MS Agent Framework)* | Native IDE / CLI Harnesses *(Claude Code, Codex, Cursor, Aider)* | Orchestration Frameworks & Visual Builders *(LangGraph, CrewAI, Swarms, Mastra, Dify)* |
+| Dimension | **SwarmCNS (`v2.20.0`)** | Managed Agent OS & Factories *(SPIRITT, SuperPlane, Factory.ai, Devin)* | Cloud Runtimes & Enterprise SDKs *(Agno/AgentOS, AWS Strands + AgentCore, MS Agent Framework)* | Native IDE / CLI Harnesses *(Claude Code, Codex, Cursor, Aider)* | Orchestration Frameworks & Visual Builders *(LangGraph, CrewAI, Swarms, Mastra, Dify)* |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Primary Role** | Git-native control plane coordinating coding, research, and ops agents inside repos | Hosted cloud computers/runners turning tasks into PRs or business actions | Production SDKs and managed cloud runtimes for shipping custom agent services | Interactive and background coding agent loops | Libraries and visual studios for building custom LLM apps, RAG, and multi-agent flows |
 | **Runs Agents For You?** | **Optional** (`cns chain`, `modules/autopilot` `cns dispatch`, opt-in `cns models` router); coordinates any agent you run | **Yes** (managed cloud sandboxes or self-hosted runners) | **Yes** (you deploy FastAPI/containers, AWS microVMs, or .NET/Python services) | **Yes** (each vendor's own model/runtime loop) | **Yes** (you author graph/workflow code or canvas nodes) |
@@ -63,7 +63,7 @@ On top of that lightweight core (`new -> claim -> verify -> release -> checkpoin
 
 Managed agent operating systems and software factories excel when you want a cloud service to provision isolated computers, connect SaaS apps, and execute routine backlog tickets while your laptop is closed. SwarmCNS excels when you want **multi-agent safety across IDEs you already use, local sovereignty, Git-native memory, and formally verified proof gates** with zero vendor lock-in.
 
-| Capability | **SwarmCNS (`v2.19.1`)** | **SPIRITT** *(spiritt.ai)* | **SuperPlane (`1.1`)** | **Factory.ai (Droids)** | **Cognition Devin** | **OpenHands** |
+| Capability | **SwarmCNS (`v2.20.0`)** | **SPIRITT** *(spiritt.ai)* | **SuperPlane (`1.1`)** | **Factory.ai (Droids)** | **Cognition Devin** | **OpenHands** |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Core Model** | Git-native control plane + opt-in local `cns dispatch` + optional Hub | Managed enterprise AI agent OS / autonomous workforce | Open-source automation engine with built-in agent runners | Multi-agent "Droids" & Missions (CLI, Desktop, CI, VPC) | Managed autonomous cloud AI software engineer | Open-source agent runtime & visual workspace |
 | **License & Cost** | `FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge, `$0`, zero markup | Commercial enterprise platform (managed cloud) | Apache-2.0 core + Enterprise `/ee`; seat + usage | Commercial (Pro + metered usage; Enterprise VPC) | Commercial (Pro; Teams/Enterprise tiers) | MIT OSS (BYO keys/infra) + OpenHands Cloud |
@@ -80,7 +80,7 @@ Managed agent operating systems and software factories excel when you want a clo
 
 Cloud agent runtimes and enterprise SDKs are built for **application engineers deploying custom AI agent services** behind APIs, databases, or cloud microVMs. SwarmCNS is built for **developers and teams coordinating coding, research, and ops agents inside Git repositories** without standing up FastAPI servers, Postgres databases, or cloud accounts.
 
-| Capability | **SwarmCNS (`v2.19.1`)** | **Agno / AgentOS** *(agno.com, ex-Phidata)* | **AWS Strands Agents SDK + Bedrock AgentCore** | **Microsoft Agent Framework v1.0** |
+| Capability | **SwarmCNS (`v2.20.0`)** | **Agno / AgentOS** *(agno.com, ex-Phidata)* | **AWS Strands Agents SDK + Bedrock AgentCore** | **Microsoft Agent Framework v1.0** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Core Model** | Git-native multi-agent control plane (zero server, zero DB) | Python SDK + production FastAPI runtime (`80+` endpoints) | Model-driven SDK (Python, TypeScript, Rust) + serverless AWS AgentCore platform | Unified **.NET + Python** successor consolidating **Semantic Kernel** + **AutoGen** |
 | **License & Pricing** | `FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge (`$0`) | **Apache-2.0** SDK & AgentOS runtime (`$0` self-host) + paid Control Plane (Pro ~$150/mo, Enterprise custom) | **Apache-2.0** Strands SDK + pay-per-use managed AWS Bedrock AgentCore | **Apache-2.0 / MIT** open-source SDK (optional Azure AI Foundry hosting) |
@@ -97,7 +97,7 @@ Cloud agent runtimes and enterprise SDKs are built for **application engineers d
 
 Agent harnesses are the **workers** that read code, call LLMs, and edit files. SwarmCNS sits directly beneath them as the shared operating system so multiple harnesses (or multiple chats of the same harness) never collide, repeat work, or lose context across compactions.
 
-| Capability | **SwarmCNS (`v2.19.1`)** | **Claude Code & Agent Teams** | **OpenAI Codex (CLI / Cloud)** | **Cursor & Background Agents** | **Aider** | **`the-harness`** |
+| Capability | **SwarmCNS (`v2.20.0`)** | **Claude Code & Agent Teams** | **OpenAI Codex (CLI / Cloud)** | **Cursor & Background Agents** | **Aider** | **`the-harness`** |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Primary Role** | Cross-harness coordination, memory, proof & safety layer | Anthropic CLI coding harness + native multi-session teams | OpenAI CLI/IDE/Cloud coding harness with worktrees | AI-first IDE + cloud VM background agents | Git-first terminal pair programmer | Lightweight open-source agent execution harness |
 | **Works Across Vendors?** | **Yes** (unifies all `5` harnesses in one shared repo board) | Claude models/runtime | OpenAI models/runtime | Multi-model inside Cursor IDE/Cloud | Multi-model inside Aider CLI | Multi-model inside `the-harness` |
@@ -114,7 +114,7 @@ Agent harnesses are the **workers** that read code, call LLMs, and edit files. S
 
 Orchestration frameworks and visual builders help you **program or draw custom multi-agent applications** (chatbots, RAG pipelines, automated workflows). SwarmCNS helps you **coordinate real coding, research, and ops agents operating directly on a Git repository** with formal verification, file locks, and tamper-evident proofs.
 
-| Capability | **SwarmCNS (`v2.19.1`)** | **Gas Town / Beads** | **LangGraph** | **CrewAI** | **Swarms** *(swarms.ai)* | **Mastra** *(mastra.ai)* | **Dify** *(dify.ai)* |
+| Capability | **SwarmCNS (`v2.20.0`)** | **Gas Town / Beads** | **LangGraph** | **CrewAI** | **Swarms** *(swarms.ai)* | **Mastra** *(mastra.ai)* | **Dify** *(dify.ai)* |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Category** | Git-native AI control plane | Terminal/tmux dark factory + Dolt SQL graph | Stateful graph orchestration SDK | Role-based multi-agent Python SDK | Python & Rust (`swarms-rs`) multi-agent topology framework | **TypeScript-first** agent & workflow framework | Visual drag-and-drop LLM app, RAG & workflow platform |
 | **License & Pricing** | `FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge (`$0`) | OSS | MIT core + paid LangSmith/Platform | MIT core + CrewAI Enterprise | **Apache-2.0** OSS + Swarms Cloud | **Apache-2.0** core + commercial `ee/` | **Dify Open Source License** *(Apache-2.0 + multi-tenant SaaS restriction)* + Cloud/Enterprise |

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 8fd84f197e341ccb77ca01a7983cfd2ac9a7827f0fadf2d2fd1f28597e8aa976 -->
+<!-- cns-i18n-source-sha256: 372a0792e2cd8ba75daa47a36fb9a7ff40a816caf4099cb46acd82b850b5714f -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — O sistema nervoso central para agentes de código com IA](../../docs/images/swarmcns-cover.png)
 
@@ -186,11 +186,11 @@ Veja todos os subcomandos, operações do quadro Metaswarm, checagens de sandbox
 
 ---
 
-## Novidades na `v2.19.1`
+## Novidades na `v2.20.0`
 
-- **Foco em tempo real no painel (`v2.19.1`):** A visão geral abre diretamente em épicos ativos e recentes com seletor de janela **5m / 30m / 1h / 3h / 24h**, ordenação por atividade e recolhimento mais limpo do Sentinel ([Tour pelo painel](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
-- **Decisões bidirecionais entre chat e quadro:** Responda, descarte ou discuta decisões pendentes na gaveta de Atenção do responsável, exiba decisões ativas em hooks de IDE e limpe automaticamente decisões já entregues ([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
-- **Adaptação autônoma de escala e estimativa de custo:** Ativa overlays locais efêmeros de topologia e afinidade de cache sem diffs rastreados no Git, além de estimativas de custo baseadas na média histórica de saída em dry runs de microenxames ([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
+- **Kubernetes portável e `DeployTarget` SPI plugável (`v2.20.0`):** Implante `cns-mcp` e serviços complementares em um único namespace via Helm/OCI com portões de segurança fail-closed, ou conecte qualquer nuvem ou ambiente local pela `DeployTarget` SPI sem dependências ([DeployTarget SPI](../../docs/DEPLOY_TARGET_SPI.md) · [`CHANGELOG.md#2200--2027-01-01`](../../CHANGELOG.md#2200--2027-01-01)).
+- **`/recap` humano, resumos de decisão anti-YOLO e painel UX v2:** Recupere o contexto completo em menos de 15 segundos com `/recap` de 5 seções, 8 sinalizadores de risco de raio de impacto, busca entre sessões em `<50ms` (`cns find-session`), barra de foco persistente, visão geral SWR em `<200ms`, autodescoberta de portfólio e 12 novas capturas do painel ([Tour pelo painel](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2200--2027-01-01`](../../CHANGELOG.md#2200--2027-01-01)).
+- **Decisions SPI v1.5 calibrado, segurança multi-IDE e desempenho em hiperescala (5,5M arquivos):** `DecisionsEngine` fechado e neutro ao domínio, autoconfiança e autodiagnóstico multi-IDE reforçados, índice de árvore SQLite/FTS5 podado (`tools/list` `<300ms`) e o novo [Diretório de recursos](../../docs/CAPABILITIES.md) ([`CHANGELOG.md#2200--2027-01-01`](../../CHANGELOG.md#2200--2027-01-01)).
 
 Leia o histórico completo de versões em [CHANGELOG.md](../../CHANGELOG.md) ou assine em [updates.swarmcns.ai](https://updates.swarmcns.ai).
 
@@ -208,7 +208,7 @@ Leia o histórico completo de versões em [CHANGELOG.md](../../CHANGELOG.md) ou 
 
 Criado e mantido por **Nova Spivack**, o SwarmCNS nasceu ao coordenar cerca de 15 milhões de linhas de código gerado por agentes — e hoje coordena Metaswarms multi-IDE no próprio repositório:
 
-1. **Antigravity** — Construtor principal e orquestrador Metaswarm multiagente da `v0.1` até a `v2.19.1`.
+1. **Antigravity** — Construtor principal e orquestrador Metaswarm multiagente da `v0.1` até a `v2.20.0`.
 2. **Claude Code** — Codesenvolvimento multi-IDE, contribuições ao módulo opcional Theory e testes em múltiplas sessões.
 3. **Codex** — Testes de coordenação multi-IDE, refinamento da CLI e revisões de código.
 4. **Grok Build (formerly Cursor)** — Testes de coordenação multi-IDE, integração de workspace e iteração de interface.

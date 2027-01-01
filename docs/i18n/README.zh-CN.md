@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 8fd84f197e341ccb77ca01a7983cfd2ac9a7827f0fadf2d2fd1f28597e8aa976 -->
+<!-- cns-i18n-source-sha256: 372a0792e2cd8ba75daa47a36fb9a7ff40a816caf4099cb46acd82b850b5714f -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -186,11 +186,11 @@ SwarmCNS 默认坚持纯 Git Markdown，让小型仓库无需承担任何额外�
 
 ---
 
-## `v2.19.1` 更新亮点
+## `v2.20.0` 更新亮点
 
-- **聚焦实时的仪表盘总览（`v2.19.1`）：** 总览页面直接展示活跃与近期的任务集，提供 **5m / 30m / 1h / 3h / 24h** 时间窗口切换、活跃优先排序及更清爽的 Sentinel 折叠（[仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)）。
-- **对话与消息板双向决策：** 可在负责人待办抽屉内直接答复、丢弃或讨论待决事项，在 IDE 钩子中主动展示活跃决策，并在清理时自动归档已发布的决策（[`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)）。
-- **自主规模自适应与成本估算：** 自动启用安全的本地临时拓扑覆盖与缓存亲和策略（零已跟踪 Git 差异），并在微型集群预演中基于历史平均输出提供成本估算（[`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)）。
+- **可移植 Kubernetes 与可插拔 `DeployTarget` SPI（`v2.20.0`）：** 通过 Helm/OCI 与故障闭锁安全门禁部署单命名空间 `cns-mcp` 及配套服务，或借助零依赖 `DeployTarget` SPI 接入任意云端或本地环境（[DeployTarget SPI](../../docs/DEPLOY_TARGET_SPI.md) · [`CHANGELOG.md#2200--2027-01-01`](../../CHANGELOG.md#2200--2027-01-01)）。
+- **人类可读 `/recap`、防盲目决策简报与仪表盘 UX v2：** 借助 5 段式 `/recap` 在 15 秒内重载完整上下文，提供 8 项影响半径风险标记、`<50ms` 跨会话搜索（`cns find-session`）、常驻焦点栏、`<200ms` SWR 总览、项目组合自动发现以及 12 张全新仪表盘截图（[仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2200--2027-01-01`](../../CHANGELOG.md#2200--2027-01-01)）。
+- **校准决策 SPI v1.5、多 IDE 安全与 550 万文件超大规模性能：** 领域中立的封闭式 `DecisionsEngine`、加固的多 IDE 自信任与自动诊断、裁剪后的 SQLite/FTS5 文件树索引（`tools/list` `<300ms`）以及全新[功能目录](../../docs/CAPABILITIES.md)（[`CHANGELOG.md#2200--2027-01-01`](../../CHANGELOG.md#2200--2027-01-01)）。
 
 查看完整更新历史请访问 [CHANGELOG.md](../../CHANGELOG.md)，或订阅 [updates.swarmcns.ai](https://updates.swarmcns.ai)。
 
@@ -208,7 +208,7 @@ SwarmCNS 默认坚持纯 Git Markdown，让小型仓库无需承担任何额外�
 
 SwarmCNS 由 **Nova Spivack** 创建并维护，诞生于协同管理约 1,500 万行智能体代码的实践之中——如今它也用多 IDE Metaswarm 管理自身代码库的演进：
 
-1. **Antigravity** — 跨越 `v0.1` 至 `v2.19.1` 的核心构建者与多智能体 Metaswarm 编排器。
+1. **Antigravity** — 跨越 `v0.1` 至 `v2.20.0` 的核心构建者与多智能体 Metaswarm 编排器。
 2. **Claude Code** — 跨 IDE 协同开发、可选 Theory 模块贡献与多会话测试。
 3. **Codex** — 跨 IDE 协作测试、CLI 打磨与代码评审。
 4. **Grok Build (formerly Cursor)** — 跨 IDE 协作测试、工作区集成与 UI 迭代。

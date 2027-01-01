@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: b7167938e3b30f1dee61641cfef4194590a0c2dc109abebde518f79690a1fb38 -->
-# SwarmCNS™ 快速开始（2 分钟上手 — `v2.19.1`）
+<!-- cns-i18n-source-sha256: 51cb3d8950e1aa69adee1f099d4a671dc43cc633933cb96d1682154b1e04dc29 -->
+# SwarmCNS™ 快速开始（2 分钟上手 — `v2.20.0`）
 
 > [!TIP]
 > **🌐 入口语言（8 种）：** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 **简体中文** · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS（CNS）是 AI 智能体集群的中枢神经系统 —— 就像面向智能体的 CMS。**
 > **在任意 IDE 或对话中说一句 *“card this in your CNS”*，或运行 `cns ui`。**
 
-**两分钟内实现零仪式感的上下文捕获、即时 `/recap` 以及防碰撞的多智能体协作——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）将决策、未决风险与活跃工作存储在仓库内的纯 Git 文件中，让你可以通过 `/recap`（`cns recap`）在 `<15s` 内重载上下文，安全审阅高风险决策（`cns attention`），并在 `<50ms` 内找回任意历史对话（`cns find-session`）。**默认采用 Thin-Repo 模式（`<80` 行、零内置 Python）：** 先运行 `pip install swarmcns`、`cns init --repo .` 与 `cns ui`——仅在需要时再按需开启第二台笔记本的 `cns join`、跨模型验证（`Writer != Auditor`）、扩展层级、专家人格（Personas）、工作流或 Kubernetes / 自定义 `DeployTarget` 适配器。在 **[docs/CAPABILITIES.md](../../docs/CAPABILITIES.md)** 浏览完整功能地图，在 [CHANGELOG.md](../../CHANGELOG.md#2191--2026-12-31) 查看发布说明，以及全部 [62 份操作手册](../../docs/handbooks/README.md)。
+**两分钟内实现零仪式感的上下文捕获、即时 `/recap` 以及防碰撞的多智能体协作——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）将决策、未决风险与活跃工作存储在仓库内的纯 Git 文件中，让你可以通过 `/recap`（`cns recap`）在 `<15s` 内重载上下文，安全审阅高风险决策（`cns attention`），并在 `<50ms` 内找回任意历史对话（`cns find-session`）。**默认采用 Thin-Repo 模式（`<80` 行、零内置 Python）：** 先运行 `pip install swarmcns`、`cns init --repo .` 与 `cns ui`——仅在需要时再按需开启第二台笔记本的 `cns join`、跨模型验证（`Writer != Auditor`）、扩展层级、专家人格（Personas）、工作流或 Kubernetes / 自定义 `DeployTarget` 适配器。在 **[docs/CAPABILITIES.md](../../docs/CAPABILITIES.md)** 浏览完整功能地图，在 [CHANGELOG.md](../../CHANGELOG.md#2200--2027-01-01) 查看发布说明，以及全部 [62 份操作手册](../../docs/handbooks/README.md)。
 
 > **前置条件：** 配备 **Python 3.10+** 与 `PyYAML` 的 **Git 仓库**（`git init`）（原生支持 macOS 与 Linux；Windows 支持 CLI / 任务计划程序）。
 >
@@ -374,7 +374,7 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 
 ### 指南 7 — 演示项目、高级测试实验室与 30 秒碰撞实验室
 
-探索包含 16 个 Epic 的**演示项目（Demo Project）**，查看内置卡片模板与循环蓝图，运行 `$0.00` **三层 `cns sim-scale`**（`100` 操作系统进程 → `1,000` 虚拟智能体 → `10,000` 斜率扫描 + `--chaos`）与 8 套件**高级测试实验室（Advanced Test Lab）**（[examples/advanced-test-lab/](../../examples/advanced-test-lab/README.md)），在 30 秒**碰撞实验室（Collision Lab）**中压测跨 IDE 协同，或在本地运行 SwarmCNS 的静态 AST 与形式化验证检查（`131` 个 Lean 4 模块 / `1,328` 条定理 / `30` 个 TLA+ 模型 / `65` 组 TLC 配置 / `34` 个 `$0` Sim-Lab 场景）（[验证报告](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
+探索包含 16 个 Epic 的**演示项目（Demo Project）**，查看内置卡片模板与循环蓝图，运行 `$0.00` **三层 `cns sim-scale`**（`100` 操作系统进程 → `1,000` 虚拟智能体 → `10,000` 斜率扫描 + `--chaos`）与 8 套件**高级测试实验室（Advanced Test Lab）**（[examples/advanced-test-lab/](../../examples/advanced-test-lab/README.md)），在 30 秒**碰撞实验室（Collision Lab）**中压测跨 IDE 协同，或在本地运行 SwarmCNS 的静态 AST 与形式化验证检查（`132` 个 Lean 4 模块 / `1,335` 条定理 / `30` 个 TLA+ 模型 / `65` 组 TLC 配置 / `35` 个 `$0` Sim-Lab 场景）（[验证报告](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
 
 ```sh
 # 1. 游览包含 16 个 Epic 的演示项目（Demo Project），并查看 28 个卡片模板 / 9 个治理授权模板 / 24 个循环蓝图（19 个工程 + 5 个垂直领域）/ 4 个起始工作流 / 5 个团队 / 13 个可选人格

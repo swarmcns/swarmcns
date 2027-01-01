@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 8fd84f197e341ccb77ca01a7983cfd2ac9a7827f0fadf2d2fd1f28597e8aa976 -->
+<!-- cns-i18n-source-sha256: 372a0792e2cd8ba75daa47a36fb9a7ff40a816caf4099cb46acd82b850b5714f -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중추신경계](../../docs/images/swarmcns-cover.png)
 
@@ -186,11 +186,11 @@ SwarmCNS는 기본적으로 일반 Git Markdown을 유지해 작은 저장소가
 
 ---
 
-## `v2.19.1`의 새로운 기능
+## `v2.20.0`의 새로운 기능
 
-- **실시간 중심 대시보드 (`v2.19.1`):** 개요 화면이 활성 및 최근 에픽을 바로 열며 **5m / 30m / 1h / 3h / 24h** 시간 창 선택, 활성 우선 정렬, 더 깔끔한 Sentinel 접기를 지원합니다([대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
-- **양방향 채팅·보드 의사결정:** 소유자 주의 항목 드로어에서 대기 중인 결정을 답변·삭제·논의하고, IDE 훅에 활성 결정을 노출하며, 정리 과정에서 배포된 결정을 자동으로 비웁니다([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
-- **자율 규모 적응과 비용 추정:** 추적되는 Git diff 없이 안전한 로컬 임시 토폴로지 오버레이와 캐시 친화도를 활성화하고, 마이크로 스웜 드라이 런에 과거 평균 출력 기반 비용 추정치를 제공합니다([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
+- **이식형 Kubernetes 및 플러그형 `DeployTarget` SPI (`v2.20.0`):** 장애 시 차단(fail-closed) 보안 게이트가 적용된 Helm/OCI로 단일 네임스페이스 `cns-mcp` 및 보조 서비스를 배포하거나, 의존성 제로 `DeployTarget` SPI로 모든 클라우드·온프레미스 환경을 연결하세요([DeployTarget SPI](../../docs/DEPLOY_TARGET_SPI.md) · [`CHANGELOG.md#2200--2027-01-01`](../../CHANGELOG.md#2200--2027-01-01)).
+- **사람 중심 `/recap`, 무모한 승인 방지 의사결정 브리프 및 대시보드 UX v2:** 5개 섹션 `/recap`으로 15초 이내에 전체 컨텍스트를 복원하고, 8개 영향 반경 리스크 플래그, `<50ms` 교차 세션 검색(`cns find-session`), 고정 포커스 바, `<200ms` SWR 개요, 포트폴리오 자동 탐색 및 12장의 최신 대시보드 스크린샷을 제공합니다([대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2200--2027-01-01`](../../CHANGELOG.md#2200--2027-01-01)).
+- **보정된 Decisions SPI v1.5, 멀티 IDE 안전성 및 550만 파일 초거대 성능:** 도메인 중립 폐쇄형 `DecisionsEngine`, 강화된 멀티 IDE 자기 신뢰 및 자동 진단, 가지치기된 SQLite/FTS5 트리 인덱스(`<300ms` `tools/list`), 그리고 새로운 [기능 디렉터리](../../docs/CAPABILITIES.md)를 제공합니다([`CHANGELOG.md#2200--2027-01-01`](../../CHANGELOG.md#2200--2027-01-01)).
 
 전체 릴리스 내역은 [CHANGELOG.md](../../CHANGELOG.md)에서 읽거나 [updates.swarmcns.ai](https://updates.swarmcns.ai)에서 구독할 수 있습니다.
 
@@ -208,7 +208,7 @@ SwarmCNS는 기본적으로 일반 Git Markdown을 유지해 작은 저장소가
 
 **Nova Spivack**이 만들고 유지 관리하는 SwarmCNS는 약 1,500만 줄의 에이전트 코드를 조율하는 과정에서 탄생했으며, 지금은 자체 코드베이스도 다중 IDE Metaswarm으로 운영합니다:
 
-1. **Antigravity** — `v0.1`부터 `v2.19.1`까지의 주 빌더이자 멀티 에이전트 Metaswarm 오케스트레이터.
+1. **Antigravity** — `v0.1`부터 `v2.20.0`까지의 주 빌더이자 멀티 에이전트 Metaswarm 오케스트레이터.
 2. **Claude Code** — 크로스 IDE 공동 개발, 선택형 Theory 모듈 기여, 다중 세션 테스트.
 3. **Codex** — 크로스 IDE 협업 테스트, CLI 개선, 코드 리뷰.
 4. **Grok Build (formerly Cursor)** — 크로스 IDE 협업 테스트, 워크스페이스 통합, UI 개선.

@@ -534,6 +534,27 @@ def test_epic_display_name_memoizes_config_and_invalidates_on_mtime_change(
         )
         assert cns_config.epic_display_name(epic_dir) == "EPIC_100_NEW"
 
+    # Malformed source_dir in runtime.json fails closed to fallback without crashing.
+    bad_trusted = tmp_path / ".cns" / "trusted"
+    (bad_trusted / "framework").mkdir(parents=True)
+    (tmp_path / ".cns" / "runtime.json").write_text(
+        json.dumps({"runtime_python": sys.executable, "source_dir": "/bad/\x00/path"}),
+        encoding="utf-8",
+    )
+    assert cns_config._read_trusted_source_dir(bad_trusted / "framework" / "cns_config.py") is None
+
+    # Switching PORTABLE_CNS_CONFIG and resetting _CONFIG never poisons _EPIC_ID_CFG_CACHE.
+    cfg_a = tmp_path / "cfg_a.yaml"
+    cfg_b = tmp_path / "cfg_b.yaml"
+    cfg_a.write_text("epic_id:\n  logical_id_map:\n    custom_folder: EPIC_201_AAA\n", encoding="utf-8")
+    cfg_b.write_text("epic_id:\n  logical_id_map:\n    custom_folder: EPIC_202_BBB\n", encoding="utf-8")
+    monkeypatch.setattr(cns_config, "_CONFIG", None)
+    monkeypatch.setenv("PORTABLE_CNS_CONFIG", str(cfg_a))
+    assert cns_config.epic_display_name(epic_dir) == "EPIC_201_AAA"
+    monkeypatch.setenv("PORTABLE_CNS_CONFIG", str(cfg_b))
+    monkeypatch.setattr(cns_config, "_CONFIG", None)
+    assert cns_config.epic_display_name(epic_dir) == "EPIC_202_BBB"
+
 
 def test_c11_check_for_upgrades_wrapper_repo_and_swarmcns_notice_heading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

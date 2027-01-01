@@ -26,10 +26,10 @@ def _git(repo: Path, *args: str) -> None:
 
 def test_assistant_knowledge_contains_v130_surfaces() -> None:
     """CNS_ASSISTANT_KNOWLEDGE.md stays synchronized with CNS_VERSION and v2.3.3 capabilities."""
-    assert CNS_VERSION == "2.19.1"
+    assert CNS_VERSION == "2.20.0"
     knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     for needle in (
-        "**SwarmCNS Version:** `2.19.1`",
+        "**SwarmCNS Version:** `2.20.0`",
         "Fair Source (`FSL-1.1-Apache-2.0`)",
         "AGPL-3.0-only",
         "check_receipt_integrity()",
@@ -46,10 +46,10 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "epic.py intake",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "131 Lean 4 modules with `1,124` public theorems",
-        "131` Lean 4 modules",
-        "1,124` public",
-        "1,328` total theorems",
+        "132 Lean 4 modules with `1,131` public theorems",
+        "132` Lean 4 modules",
+        "1,131` public",
+        "1,335` total theorems",
         "30` TLA+ models",
         "65/65` verified configs",
         "62` step-by-step operational handbooks",
@@ -59,7 +59,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "CnsK8sSecretBootstrapLock",
         "k8s_portable_deploy_and_security_gates",
         "is_broadcast_control_directive()",
-        "1,328` total theorems",
+        "1,335` total theorems",
         "30 TLA+ / TLC concurrency models",
         "65/65 verified configs",
         "129` Q&A",
@@ -407,9 +407,9 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "epic.py promote",
         "DOC-01`..`DOC-25",
         "`52` readonly / `52` owner_readonly / `2` inbox_only / `7` primitives / `14` cloud_worker / `20` core / `94` cos / `97` full",
-        "`131` Lean 4",
-        "1,124",
-        "1,328",
+        "`132` Lean 4",
+        "1,131",
+        "1,335",
         "`30` TLA+",
         "65/65",
         "`62` handbooks",
@@ -792,7 +792,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "UpstreamDriftGateMatrix.lean",
         "cns_upstream_status",
         "62 operational handbooks",
-        "`131` Lean 4",
+        "`132` Lean 4",
         "`3,947`",
         "52/52/2/7/14/20/94/97",
     ):
@@ -817,9 +817,9 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "0=PASS | 1=FAIL | 2=ERROR | 3=INCOMPLETE",
         "blocked_no_cleared_verifier",
         "RedactedEscalation",
-        "131",
-        "1,124",
-        "1,328",
+        "132",
+        "1,131",
+        "1,335",
         "62 operational handbooks",
         "CnsMultiMountLeaseFencing.tla",
         "STORAGE_SUBSTRATE_SPI_HANDBOOK.md",

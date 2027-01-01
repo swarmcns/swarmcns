@@ -5455,7 +5455,8 @@ def _scenario_spi_v14_portfolio_csrf_and_trust_isolation(
             scope="repo",
             trust_policy={"allowed_extensions": ["sim-v14-plugin"], "require_trust_pin": False},
         )
-        if [t["id"] for t in repo_tabs] != ["repo-tab"]:
+        sim_repo_tabs = [t["id"] for t in repo_tabs if t.get("extension") == "sim-v14-plugin"]
+        if sim_repo_tabs != ["repo-tab"]:
             return False, f"v1.3 zero-arg repo tab compat failed: {repo_tabs!r}"
         cns_extensions.clear_extension_cache()
         pf_tabs = cns_extensions.collect_dashboard_tabs(

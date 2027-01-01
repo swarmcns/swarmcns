@@ -131,6 +131,24 @@ Verified 2026-12-31 on macOS (`Python 3.9/3.10+`, `Lean 4`, `TLC`):
 
 ---
 
+## v2.20.0 verification (Portable Kubernetes & Pluggable `DeployTarget` SPI, Human `/recap` & Anti-YOLO Briefs, Calibrated Decisions SPI v1.5, Multi-IDE Safety, 5.5M-File Hyperscale Perf & Dashboard UX v2)
+
+Verified 2027-01-01 on macOS (`Python 3.10.8`, Lean 4 `v4.37.1`, TLC):
+
+- **Formal Verification & Static Ratchets:**
+  - `python3 -O scripts/export_cns_tables_to_lean.py --check` -> **PASS** (`132/132` live-exported Lean 4 modules, `1,131` public / `204` private / `1,335` total theorems, `0 sorry`, `0 axiom`) + `lake --dir formal/lean build` -> **PASS (`269` jobs)**.
+  - `python3 scripts/run_tlc.py` -> **PASS (`30` models / `65/65` configs, `2m57s`)**.
+  - `python3 scripts/check_cns_invariants.py` -> **exit `0`** (all AST, lock-order, HTTP-gate, privacy, brand-token, 14-locale dashboard i18n, 21-file front-door i18n, capabilities-coverage, and formal sync invariants PASS).
+- **Sim-Lab, CLI Strict Gates & Regression Suites:**
+  - `python3 framework/epic.py sim-lab --suite all --json` -> **`35/35` PASS** (`$0.00`, `45.19s`).
+  - `check-rules --strict`, `check-privacy --strict`, `stale --strict`, `gc --shipped --dry-run --strict`, `doctor --no-global --strict`, `validate --strict --epic examples/EPIC_001_DEM` -> **all exit `0`**.
+  - Targeted release regression & Zero-Mock Stranger CLI E2E (`test_cns_assistant.py`, `test_v220_recap_formal_and_sim.py`, `test_rc3_toml_and_c11.py`, `test_readme_and_quickstart.py`, `test_v220_helm_and_oci.py`, `test_v290_surfaces.py`, `test_dashboard_v232_ui.py`, `test_stranger_cli_e2e.py`) -> **`93 passed in 66.94s`** (full CI matrix verified on push).
+- **Gate 5B Live Local E2E & Real-Browser QA:**
+  - Literal `scripts/install.py --destination <temp-showcase-demo> --upgrade --force` -> **exit `0` in `8.81s`** (`<10s`), live `cns deploy targets --json` and `cns recap` PASS.
+  - Real-browser QA on live `site serve --repo examples/showcase-demo --writable --port 18765` (`1440×900`): initial `GET /` **`604 ms`** (`HTTP 200 OK`, displaying `SwarmCNS v2.20.0` + `What's New · v2.20.0` banner), **`7,991 ms` Auto-Refresh stability** across 8 samples with zero flickering/blanking/reload loops, **`0` console errors**, **`0` failed/aborted HTTP requests** across 50 requests; Overview, Human Recap drawer (`#recapDrawer`), and Settings modal verified and visually inspected.
+  - **Screenshot Freshness Gate:** All `12` curated `docs/images/*.png` Dashboard screenshots were refreshed against live `v2.20.0` UX in `fe95965f` (no visual CSS/HTML layout changes after `fe95965f`).
+- **Cold Cross-Model `@verifier` (`Gemini Neon (High)`):** Round-3 **`VERDICT: PASS (0 P0, 0 P1, 0 P2)`**.
+
 ## v2.19.1 verification (Autonomous Runtime Scale Adaptation, Live-Now Dashboard Focus & Chat↔Board Attention Parity, Historical Micro-Swarm Estimates, Visual Refresh & Rollout Fixes)
 
 Verified 2026-12-31 on macOS (`Python 3.9/3.10+`, `Lean 4`, `TLC`, `Node v24.12.0`, real Chromium browser):

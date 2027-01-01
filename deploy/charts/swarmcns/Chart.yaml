@@ -3,7 +3,7 @@ name: swarmcns
 description: Cloud-agnostic single-namespace Helm chart for SwarmCNS (cns-mcp, campaigns-steward, enclaves-custodian, and optional bundled or external Postgres).
 type: application
 version: 0.1.0
-appVersion: "2.19.1"
+appVersion: "2.20.0"
 home: https://swarmcns.ai
 sources:
   - https://github.com/swarmcns/swarmcns

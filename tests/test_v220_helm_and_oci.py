@@ -98,7 +98,7 @@ class TestHelmChartStructureAndInvariants:
         assert chart["apiVersion"] == "v2"
         assert chart["type"] == "application"
         assert chart["name"] == "swarmcns"
-        assert str(chart["appVersion"]) == "2.19.1"
+        assert str(chart["appVersion"]) == "2.20.0"
         assert chart.get("annotations", {}).get("artifacthub.io/license") == "Apache-2.0"
 
     def test_values_files_valid_and_cloud_agnostic(self) -> None:
@@ -868,9 +868,9 @@ class TestGhcrWorkflowAndAcrScript:
             assert res.returncode == 0, res.stderr
             assert f"Provider:   {expected_provider}" in res.stdout
             assert "Mode:       DRY-RUN" in res.stdout
-            assert ":2.19.1" in res.stdout
+            assert ":2.20.0" in res.stdout
             assert ":sha-" in res.stdout
-            assert "--app-version 2.19.1" in res.stdout
+            assert "--app-version 2.20.0" in res.stdout
             assert "--set cnsMcp.image.registry=" in res.stdout
             assert "--set cnsMcp.image.repository=cns-mcp" in res.stdout
             assert "--set imageRegistry=" not in res.stdout

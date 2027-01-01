@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: b7167938e3b30f1dee61641cfef4194590a0c2dc109abebde518f79690a1fb38 -->
-# SwarmCNS™ 빠른 시작 (2분 — `v2.19.1`)
+<!-- cns-i18n-source-sha256: 51cb3d8950e1aa69adee1f099d4a671dc43cc633933cb96d1682154b1e04dc29 -->
+# SwarmCNS™ 빠른 시작 (2분 — `v2.20.0`)
 
 > [!TIP]
 > **🌐 프론트 도어 언어 (8개):** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 **한국어** · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS(CNS)는 AI 에이전트 스웜을 위한 중앙 신경계입니다 — 에이전트를 위한 CMS와 같습니다.**
 > **어느 IDE나 채팅에서든 *"card this in your CNS"*라고 말하거나 `cns ui`를 실행하세요.**
 
-**2분 이내에 번거로운 절차 없는 컨텍스트 캡처, 즉각적인 `/recap`, 충돌 방지 멀티 에이전트 조율을 경험하세요 — 클라우드 서버도, 데이터베이스도, 필수 API 키도 필요 없습니다.** 여러분의 코딩 모델과 IDE가 **두뇌**라면, **SwarmCNS(CNS)**(`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`)는 결정 사항, 미해결 리스크, 진행 중인 작업을 저장소 내부의 순수 Git 파일에 저장하여 `/recap`(`cns recap`)으로 `<15s` 만에 컨텍스트를 복원하고, 고위험 결정을 안전하게 검토하며(`cns attention`), 과거 채팅을 `<50ms` 만에 찾게 해줍니다(`cns find-session`). **기본값은 Thin-Repo(`<80`줄, 벤더링 Python 제로):** `pip install swarmcns`, `cns init --repo .`, `cns ui`로 시작한 뒤, 필요할 때만 두 번째 노트북의 `cns join`, 교차 모델 검증(`Writer != Auditor`), 확장 티어, 페르소나, 워크플로, Kubernetes/사용자 지정 `DeployTarget` 어댑터를 선택해 추가하세요. 전체 기능 맵은 **[docs/CAPABILITIES.md](../../docs/CAPABILITIES.md)**, 릴리스 노트는 [CHANGELOG.md](../../CHANGELOG.md#2191--2026-12-31), 상세 가이드는 [62개 운영 핸드북](../../docs/handbooks/README.md)에서 확인하세요.
+**2분 이내에 번거로운 절차 없는 컨텍스트 캡처, 즉각적인 `/recap`, 충돌 방지 멀티 에이전트 조율을 경험하세요 — 클라우드 서버도, 데이터베이스도, 필수 API 키도 필요 없습니다.** 여러분의 코딩 모델과 IDE가 **두뇌**라면, **SwarmCNS(CNS)**(`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`)는 결정 사항, 미해결 리스크, 진행 중인 작업을 저장소 내부의 순수 Git 파일에 저장하여 `/recap`(`cns recap`)으로 `<15s` 만에 컨텍스트를 복원하고, 고위험 결정을 안전하게 검토하며(`cns attention`), 과거 채팅을 `<50ms` 만에 찾게 해줍니다(`cns find-session`). **기본값은 Thin-Repo(`<80`줄, 벤더링 Python 제로):** `pip install swarmcns`, `cns init --repo .`, `cns ui`로 시작한 뒤, 필요할 때만 두 번째 노트북의 `cns join`, 교차 모델 검증(`Writer != Auditor`), 확장 티어, 페르소나, 워크플로, Kubernetes/사용자 지정 `DeployTarget` 어댑터를 선택해 추가하세요. 전체 기능 맵은 **[docs/CAPABILITIES.md](../../docs/CAPABILITIES.md)**, 릴리스 노트는 [CHANGELOG.md](../../CHANGELOG.md#2200--2027-01-01), 상세 가이드는 [62개 운영 핸드북](../../docs/handbooks/README.md)에서 확인하세요.
 
 > **사전 요구 사항:** **Python 3.10+** 및 `PyYAML`이 설치된 **Git 저장소**(`git init`)(macOS·Linux 네이티브 지원, Windows CLI/작업 스케줄러 지원).
 >
@@ -374,7 +374,7 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 
 ### 런북 7 — 데모 프로젝트, 고급 테스트 랩(Advanced Test Lab) 및 30초 충돌 실험실
 
-16-에픽 **데모 프로젝트(Demo Project)**를 둘러보고, 내장 카드 템플릿과 루프 블루프린트를 살펴보며, `$0.00` **3티어 `cns sim-scale`**(`100` OS 프로세스 → `1,000` 가상 → `10,000` 기울기 스윕 + `--chaos`) 및 8-스위트 **고급 테스트 랩(Advanced Test Lab)**([examples/advanced-test-lab/](../../examples/advanced-test-lab/README.md))을 실행하고, 30초 **충돌 실험실(Collision Lab)**에서 실시간 멀티 IDE 조율을 스트레스 테스트하거나 SwarmCNS의 정적 AST 및 정형 검증 검사(`131` Lean 4 모듈 / `1,328` 정리 / `30` TLA+ 모델 / `65` TLC 구성 / `34` `$0` Sim-Lab 시나리오)를 로컬에서 실행해 보세요([검증 보고서](../../docs/VERIFICATION.md) · [정형 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)).
+16-에픽 **데모 프로젝트(Demo Project)**를 둘러보고, 내장 카드 템플릿과 루프 블루프린트를 살펴보며, `$0.00` **3티어 `cns sim-scale`**(`100` OS 프로세스 → `1,000` 가상 → `10,000` 기울기 스윕 + `--chaos`) 및 8-스위트 **고급 테스트 랩(Advanced Test Lab)**([examples/advanced-test-lab/](../../examples/advanced-test-lab/README.md))을 실행하고, 30초 **충돌 실험실(Collision Lab)**에서 실시간 멀티 IDE 조율을 스트레스 테스트하거나 SwarmCNS의 정적 AST 및 정형 검증 검사(`132` Lean 4 모듈 / `1,335` 정리 / `30` TLA+ 모델 / `65` TLC 구성 / `35` `$0` Sim-Lab 시나리오)를 로컬에서 실행해 보세요([검증 보고서](../../docs/VERIFICATION.md) · [정형 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)).
 
 ```sh
 # 1. 16-에픽 데모 프로젝트 둘러보기 및 28개 카드 템플릿 / 9개 거버넌스 템플릿 / 24개 루프 블루프린트 (19 엔지니어링 + 5 버티컬) / 4개 스타터 워크플로 / 5개 팀 / 13개 선택적 페르소나 점검
