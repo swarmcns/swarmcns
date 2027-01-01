@@ -58,6 +58,11 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_board  # type: ignore[no-redef]
 
 try:
+    import cns_decisions
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_decisions  # type: ignore[no-redef]
+
+try:
     import cns_finops
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_finops  # type: ignore[no-redef]
@@ -227,6 +232,23 @@ PRIMITIVE_NAMES: tuple[str, ...] = (
     "duel_par",
 )
 
+CLOSED_ENDED_DECISION_PRIMITIVES: frozenset[str] = frozenset({
+    "triage",
+    "screen",
+    "rubric_judge",
+    "ensemble",
+    "duel_par",
+})
+GENERATIVE_ONLY_PRIMITIVES: frozenset[str] = frozenset({"red_team"})
+
+DECISION_PASS_CONFIDENCE_THRESHOLD_FALLBACK: float = 0.65
+DEFAULT_ENSEMBLE_OPTIONS: dict[str, str] = {
+    "accept": "Accept or agree with the proposal based on the provided evidence.",
+    "reject": "Reject or disagree with the proposal based on the provided evidence.",
+    "abstain": "Insufficient evidence in the provided context to cast a vote.",
+}
+_SAFE_VOTE_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
 PRIMITIVE_SCHEMAS: dict[str, dict[str, Any]] = {
     "triage": {
         "type": "object",
@@ -376,6 +398,11 @@ class MicroSwarmItemResult:
     error: str = ""
     affinity_hit: bool = False
     failover: bool = False
+    decision_gate_verdict: str = ""
+    decision_band: str = ""
+    decision_shadow_mode: bool = False
+    decision_calibrated: bool = False
+    decision_provider: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -689,6 +716,405 @@ def resolve_primitive_schema(
         validate_schema_definition(custom_schema)
         return prim, dict(custom_schema), DEFAULT_SYSTEM_PREFIXES[prim]
     return prim, dict(PRIMITIVE_SCHEMAS[prim]), DEFAULT_SYSTEM_PREFIXES[prim]
+
+
+# ---------------------------------------------------------------------------
+# Calibrated Decisions SPI Helpers (Closed-Ended Primitives Only)
+# ---------------------------------------------------------------------------
+
+
+def is_closed_ended_decision_primitive(primitive: str) -> bool:
+    """Return True iff ``primitive`` may dispatch via ``cns_decisions.DecisionsEngine``.
+
+    ``red_team`` is strictly generative (free-text findings) and always returns False.
+    """
+    return str(primitive or "").strip().lower() in CLOSED_ENDED_DECISION_PRIMITIVES
+
+
+def _normalize_ensemble_options(
+    decision_options: Mapping[str, str] | Sequence[str] | None = None,
+) -> dict[str, str]:
+    if decision_options is None:
+        return dict(DEFAULT_ENSEMBLE_OPTIONS)
+    out: dict[str, str] = {}
+    if isinstance(decision_options, Mapping):
+        for k, v in decision_options.items():
+            key = str(k or "").strip()
+            if not _SAFE_VOTE_KEY_RE.fullmatch(key):
+                raise MicroSwarmSchemaError(
+                    f"Invalid ensemble option key {key!r}; must match ^[A-Za-z0-9._-]{{1,64}}$",
+                    code="invalid_decision_option",
+                )
+            out[key] = str(v or key).strip() or key
+    elif isinstance(decision_options, Sequence) and not isinstance(decision_options, (str, bytes)):
+        for raw in decision_options:
+            key = str(raw or "").strip()
+            if not _SAFE_VOTE_KEY_RE.fullmatch(key):
+                raise MicroSwarmSchemaError(
+                    f"Invalid ensemble option key {key!r}; must match ^[A-Za-z0-9._-]{{1,64}}$",
+                    code="invalid_decision_option",
+                )
+            out[key] = key
+    else:
+        raise MicroSwarmSchemaError(
+            "decision_options must be a mapping or sequence of option names",
+            code="invalid_decision_option",
+        )
+    if len(out) < cns_decisions.DECISION_MIN_OPTIONS or len(out) > cns_decisions.DECISION_MAX_OPTIONS:
+        raise MicroSwarmSchemaError(
+            f"ensemble options count must be in "
+            f"[{cns_decisions.DECISION_MIN_OPTIONS}, {cns_decisions.DECISION_MAX_OPTIONS}]",
+            code="invalid_decision_option",
+        )
+    return out
+
+
+def build_decision_questions_for_primitive(
+    primitive: str,
+    *,
+    decision_options: Mapping[str, str] | Sequence[str] | None = None,
+    rubric_criteria: Sequence[str] | None = None,
+) -> list[cns_decisions.DecisionQuestion]:
+    """Build typed, developer-owned calibrated questions for a closed-ended primitive.
+
+    Raises ``MicroSwarmError(code="primitive_generative_only")`` for ``red_team``
+    so free-text security review findings remain strictly generative.
+    """
+    prim = str(primitive or "").strip().lower()
+    if prim not in PRIMITIVE_SCHEMAS:
+        raise MicroSwarmError(
+            f"Unknown micro-swarm primitive {primitive!r}; expected one of {', '.join(PRIMITIVE_NAMES)}",
+            code="invalid_primitive",
+        )
+    if prim not in CLOSED_ENDED_DECISION_PRIMITIVES:
+        raise MicroSwarmError(
+            f"Primitive {prim!r} is strictly generative (free-text findings) and cannot dispatch via DecisionsEngine",
+            code="primitive_generative_only",
+        )
+
+    if prim == "triage":
+        return [
+            cns_decisions.ChoiceQuestion(
+                id="label",
+                instructions="Classify the priority or routing label for this item.",
+                criteria={
+                    "p0": "Critical urgent issue requiring immediate attention.",
+                    "p1": "High priority issue needing prompt attention.",
+                    "p2": "Normal priority work item.",
+                    "p3": "Low priority or minor item.",
+                    "skip": "No action needed; safe to skip.",
+                    "needs_human": "Ambiguous or policy-sensitive item requiring human review.",
+                },
+            ),
+            cns_decisions.NoulQuestion(
+                id="needs_human",
+                instructions="Does this item require human judgment or escalation?",
+            ),
+        ]
+
+    if prim == "screen":
+        return [
+            cns_decisions.ChoiceQuestion(
+                id="verdict",
+                instructions="Screen this item and select the most accurate verdict.",
+                criteria={
+                    "pass": "Meets screening criteria and should advance.",
+                    "reject": "Fails screening criteria and should be rejected.",
+                    "uncertain": "Borderline or insufficient evidence; hold for review.",
+                },
+            ),
+            cns_decisions.ScoreQuestion(
+                id="score",
+                instructions="Rate the item strength on the ordered screening scale.",
+                criteria=(
+                    "0 - clearly invalid or irrelevant",
+                    "1 - weak signal with major gaps",
+                    "2 - borderline or mixed evidence",
+                    "3 - plausible and mostly sound",
+                    "4 - strong and well-supported",
+                ),
+            ),
+        ]
+
+    if prim == "rubric_judge":
+        questions: list[cns_decisions.DecisionQuestion] = [
+            cns_decisions.ChoiceQuestion(
+                id="verdict",
+                instructions="Select the overall rubric verdict for this item.",
+                criteria={
+                    "strong_accept": "Exceeds rubric bar with strong evidence.",
+                    "accept": "Meets rubric bar satisfactorily.",
+                    "borderline": "Partially meets rubric bar; needs review.",
+                    "reject": "Does not meet rubric bar.",
+                },
+            ),
+            cns_decisions.ScoreQuestion(
+                id="score",
+                instructions="Score overall rubric quality on the ordered 0 to 5 scale.",
+                criteria=(
+                    "0 - fails core requirements",
+                    "1 - severe deficiencies",
+                    "2 - below bar with notable gaps",
+                    "3 - borderline or mixed quality",
+                    "4 - solid and meets expectations",
+                    "5 - exemplary and exceeds expectations",
+                ),
+            ),
+        ]
+        if rubric_criteria:
+            for idx, raw_crit in enumerate(list(rubric_criteria)[:16]):
+                crit_label = str(raw_crit or "").strip()[:120]
+                if crit_label:
+                    questions.append(
+                        cns_decisions.NoulQuestion(
+                            id=f"criterion_{idx}",
+                            instructions=f"Does the item satisfy rubric criterion {idx + 1}?",
+                        )
+                    )
+        return questions
+
+    if prim == "ensemble":
+        opts = _normalize_ensemble_options(decision_options)
+        return [
+            cns_decisions.ChoiceQuestion(
+                id="vote",
+                instructions="Select the best-supported ensemble vote option.",
+                criteria=opts,
+            ),
+            cns_decisions.NoulQuestion(
+                id="evidence_sufficient",
+                instructions="Is the provided context sufficient to cast an informed vote?",
+            ),
+        ]
+
+    # duel_par
+    return [
+        cns_decisions.ChoiceQuestion(
+            id="verdict",
+            instructions="Evaluate whether the benchmark task is solved, partial, or unsolved.",
+            criteria={
+                "solved": "All task requirements are fully satisfied.",
+                "partial": "Meaningful progress made, but incomplete.",
+                "unsolved": "Requirements are not satisfied.",
+            },
+        ),
+        cns_decisions.ScoreQuestion(
+            id="score",
+            instructions="Rate task completion on the ordered 0 to 3 scale.",
+            criteria=(
+                "0 - unsolved",
+                "1 - minimal or partial progress",
+                "2 - mostly solved with minor gaps",
+                "3 - fully solved",
+            ),
+        ),
+    ]
+
+
+def _clamp_unit_score(raw_score: float, level_count: int) -> float:
+    denom = max(1, int(level_count) - 1)
+    return round(max(0.0, min(1.0, float(raw_score) / float(denom))), 6)
+
+
+def _map_decision_answers_to_output(
+    primitive: str,
+    dec_res: cns_decisions.DecisionResult,
+    *,
+    questions: Sequence[cns_decisions.DecisionQuestion],
+    rubric_criteria: Sequence[str] | None = None,
+) -> tuple[dict[str, Any] | None, str, float, bool, str]:
+    """Map calibrated ``DecisionResult`` answers to strict primitive schema + gate band.
+
+    Returns ``(parsed_obj_or_none, band, confidence, valid, error_msg)``.
+    Zero fabricated reasoning prose: summary/rationale carry provenance tags only.
+    """
+    if not dec_res.ok:
+        return None, "abstain", 0.0, False, dec_res.error or dec_res.status or "decision_engine_failed"
+
+    answers = dec_res.answers
+    q_by_id = {q.id: q for q in questions}
+    prov_tag = f"calibrated_decision:{dec_res.provider}/{dec_res.model}"[:500]
+    parsed: dict[str, Any]
+    band = "abstain"
+    conf = 0.0
+
+    if primitive == "triage":
+        lbl_ans = answers.get("label")
+        nh_ans = answers.get("needs_human")
+        if not isinstance(lbl_ans, cns_decisions.ChoiceAnswer):
+            return None, "abstain", 0.0, False, "missing_triage_label_answer"
+        label = lbl_ans.choice
+        conf = float(lbl_ans.confidence)
+        needs_human_prob = float(nh_ans.noul) if isinstance(nh_ans, cns_decisions.NoulAnswer) else 0.0
+        if isinstance(nh_ans, cns_decisions.NoulAnswer):
+            conf = min(conf, float(nh_ans.confidence))
+        if label == "needs_human" or needs_human_prob >= 0.5:
+            band = "hold"
+        elif label in ("p0", "p1"):
+            band = "reject"
+        elif label in ("p2", "p3", "skip"):
+            band = "pass"
+        else:
+            band = "abstain"
+        parsed = {
+            "label": label,
+            "confidence": round(max(0.0, min(1.0, float(lbl_ans.confidence))), 6),
+            "rationale": prov_tag,
+        }
+
+    elif primitive == "screen":
+        v_ans = answers.get("verdict")
+        s_ans = answers.get("score")
+        if not isinstance(v_ans, cns_decisions.ChoiceAnswer) or not isinstance(s_ans, cns_decisions.ScoreAnswer):
+            return None, "abstain", 0.0, False, "missing_screen_answers"
+        s_q = q_by_id.get("score")
+        levels = len(s_q.criteria) if isinstance(s_q, cns_decisions.ScoreQuestion) else 5
+        unit_score = _clamp_unit_score(s_ans.score, levels)
+        conf = min(float(v_ans.confidence), float(s_ans.confidence))
+        if v_ans.choice == "pass":
+            band = "pass"
+        elif v_ans.choice == "reject":
+            band = "reject"
+        elif v_ans.choice == "uncertain":
+            band = "hold"
+        else:
+            band = "abstain"
+        parsed = {
+            "verdict": v_ans.choice,
+            "score": unit_score,
+            "reason": prov_tag,
+        }
+
+    elif primitive == "rubric_judge":
+        v_ans = answers.get("verdict")
+        s_ans = answers.get("score")
+        if not isinstance(v_ans, cns_decisions.ChoiceAnswer) or not isinstance(s_ans, cns_decisions.ScoreAnswer):
+            return None, "abstain", 0.0, False, "missing_rubric_answers"
+        s_q = q_by_id.get("score")
+        levels = len(s_q.criteria) if isinstance(s_q, cns_decisions.ScoreQuestion) else 6
+        scaled_score = round(_clamp_unit_score(s_ans.score, levels) * 10.0, 4)
+        conf = min(float(v_ans.confidence), float(s_ans.confidence))
+        criteria_met: list[str] = []
+        if rubric_criteria:
+            for idx, raw_crit in enumerate(list(rubric_criteria)[:16]):
+                crit_label = str(raw_crit or "").strip()[:120]
+                if not crit_label:
+                    continue
+                c_ans = answers.get(f"criterion_{idx}")
+                if isinstance(c_ans, cns_decisions.NoulAnswer) and c_ans.noul >= 0.5:
+                    criteria_met.append(crit_label)
+        if v_ans.choice in ("strong_accept", "accept"):
+            band = "pass"
+        elif v_ans.choice == "borderline":
+            band = "hold"
+        elif v_ans.choice == "reject":
+            band = "reject"
+        else:
+            band = "abstain"
+        parsed = {
+            "score": scaled_score,
+            "verdict": v_ans.choice,
+            "criteria_met": criteria_met,
+            "rationale": prov_tag,
+        }
+
+    elif primitive == "ensemble":
+        vote_ans = answers.get("vote")
+        ev_ans = answers.get("evidence_sufficient")
+        if not isinstance(vote_ans, cns_decisions.ChoiceAnswer):
+            return None, "abstain", 0.0, False, "missing_ensemble_vote_answer"
+        conf = float(vote_ans.confidence)
+        ev_ok = True
+        if isinstance(ev_ans, cns_decisions.NoulAnswer):
+            conf = min(conf, float(ev_ans.confidence))
+            ev_ok = ev_ans.noul >= 0.5
+        if not ev_ok:
+            band = "abstain"
+        elif vote_ans.choice == "reject":
+            band = "reject"
+        elif vote_ans.choice == "abstain":
+            band = "hold"
+        else:
+            band = "pass"
+        parsed = {
+            "vote": vote_ans.choice,
+            "confidence": round(max(0.0, min(1.0, float(vote_ans.confidence))), 6),
+            "summary": prov_tag,
+        }
+
+    elif primitive == "duel_par":
+        v_ans = answers.get("verdict")
+        s_ans = answers.get("score")
+        if not isinstance(v_ans, cns_decisions.ChoiceAnswer) or not isinstance(s_ans, cns_decisions.ScoreAnswer):
+            return None, "abstain", 0.0, False, "missing_duel_par_answers"
+        s_q = q_by_id.get("score")
+        levels = len(s_q.criteria) if isinstance(s_q, cns_decisions.ScoreQuestion) else 4
+        unit_score = _clamp_unit_score(s_ans.score, levels)
+        conf = min(float(v_ans.confidence), float(s_ans.confidence))
+        if v_ans.choice == "solved":
+            band = "pass"
+        elif v_ans.choice == "partial":
+            band = "hold"
+        elif v_ans.choice == "unsolved":
+            band = "reject"
+        else:
+            band = "abstain"
+        parsed = {
+            "verdict": v_ans.choice,
+            "score": unit_score,
+            "summary": prov_tag,
+        }
+    else:
+        return None, "abstain", 0.0, False, f"unsupported_decision_primitive:{primitive}"
+
+    errs = _validate_value_against_schema(parsed, PRIMITIVE_SCHEMAS[primitive])
+    if errs:
+        return None, "abstain", 0.0, False, f"schema_validation_failed:{';'.join(errs[:3])}"
+    return parsed, band, max(0.0, min(1.0, conf)), True, ""
+
+
+def _is_decision_engine_loopback(engine: Any) -> bool:
+    if engine is None or isinstance(engine, cns_decisions.DeterministicFallbackEngine):
+        return True
+    if isinstance(engine, cns_decisions.LocalClassifierAdapter):
+        return engine._is_loopback_base_url()  # noqa: SLF001
+    if isinstance(engine, cns_decisions.GeminiDecisionAdapter):
+        return False
+    prov = str(getattr(engine, "provider", "") or "").strip().lower()
+    if prov == "deterministic_fallback":
+        return True
+    if prov == "local_classifier" and hasattr(engine, "_is_loopback_base_url"):
+        try:
+            return bool(engine._is_loopback_base_url())  # noqa: SLF001
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
+def _resolve_decision_input_rate_per_1m(
+    *,
+    model: str = "",
+    repo_root: Path | str | None = None,
+) -> tuple[float, str]:
+    clean_model = str(model or cns_decisions.DEFAULT_DECISION_MODEL).strip()
+    try:
+        priced = cns_finops.resolve_model_pricing(
+            model=clean_model,
+            tool="gemini",
+            repo_root=repo_root,
+        )
+        rates = priced.get("rates") if isinstance(priced, Mapping) else None
+        if priced.get("priced") and isinstance(rates, Mapping):
+            raw_in = rates.get("input_per_1m")
+            if raw_in is not None and math.isfinite(float(raw_in)) and float(raw_in) >= 0.0:
+                return float(raw_in), "finops_pricing"
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning("cns_finops decision pricing lookup failed (%s); falling back", type(exc).__name__)
+    _LOGGER.warning(
+        "Using DECISION_INPUT_PER_1M_FALLBACK for decision micro-reserve estimation (model=%r)",
+        clean_model,
+    )
+    return float(cns_decisions.DECISION_INPUT_PER_1M_FALLBACK), "default_fallback"
 
 
 # ---------------------------------------------------------------------------
@@ -1076,11 +1502,95 @@ def estimate_micro_swarm_cost(
     repo_root: Path | str | None = None,
     viewer: cns_storage.ViewerContext | None = None,
     historical_avg_output_tokens_per_item: float | None = None,
+    use_decisions: bool = False,
+    decision_options: Mapping[str, str] | Sequence[str] | None = None,
+    rubric_criteria: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Pure ``$0`` local dry-run cost estimator (zero network calls)."""
     prim_id, _schema, def_prefix = resolve_primitive_schema(primitive)
     norm_items = _normalize_items(items, default_prefix=(system_prefix or def_prefix))
     eff_caps, cap_errs = resolve_micro_swarm_caps(overrides=caps)
+
+    if use_decisions:
+        dec_questions = build_decision_questions_for_primitive(
+            prim_id,
+            decision_options=decision_options,
+            rubric_criteria=rubric_criteria,
+        )
+        eff_model = str(model or cns_decisions.DEFAULT_DECISION_MODEL).strip()
+        if is_paid:
+            if cost_per_1k_input_usd is not None:
+                in_per_1m = float(cost_per_1k_input_usd) * 1000.0
+                pricing_source = "explicit"
+            else:
+                in_per_1m, pricing_source = _resolve_decision_input_rate_per_1m(
+                    model=eff_model,
+                    repo_root=repo_root,
+                )
+        else:
+            in_per_1m = 0.0
+            pricing_source = "zero_cost"
+
+        est_input_tokens = 0
+        est_cost_usd = 0.0
+        dec_cap_errs = list(cap_errs)
+        for item in norm_items:
+            payload_bytes = (item.system_prefix + "\n" + item.prompt).encode("utf-8")
+            try:
+                reserve = cns_decisions.compute_decision_micro_reserve(
+                    payload_bytes,
+                    len(dec_questions),
+                    input_per_1m=in_per_1m if is_paid else cns_decisions.DECISION_INPUT_PER_1M_FALLBACK,
+                )
+                est_input_tokens += int(reserve["est_input_tokens"])
+                if is_paid:
+                    est_cost_usd += float(reserve["reserve_usd"])
+            except cns_decisions.DecisionInputTooLargeError as exc:
+                dec_cap_errs.append(f"decision_input_too_large({item.agent_id}):{exc}")
+
+        est_cost_usd = round(est_cost_usd, 8) if is_paid else 0.0
+        historical_estimate = _empty_historical_estimate(prim_id, est_input_tokens)
+        worst_case_estimate: dict[str, Any] = {
+            "output_tokens_per_item": 0,
+            "estimated_input_tokens": est_input_tokens,
+            "estimated_output_tokens": 0,
+            "estimated_total_tokens": est_input_tokens,
+            "estimated_cost_usd": est_cost_usd,
+        }
+        within_caps = (
+            len(dec_cap_errs) == 0
+            and len(norm_items) <= eff_caps.max_agents
+            and len(norm_items) <= eff_caps.max_calls
+            and est_input_tokens <= eff_caps.max_total_tokens
+            and est_cost_usd <= eff_caps.max_usd_per_burst + 1e-12
+        )
+        return {
+            "primitive": prim_id,
+            "dispatch_backend": "decisions",
+            "item_count": len(norm_items),
+            "question_count": len(dec_questions),
+            "unique_prefixes": len({_prefix_hash(i.system_prefix) for i in norm_items}),
+            "estimated_input_tokens": est_input_tokens,
+            "estimated_output_tokens": 0,
+            "estimated_total_tokens": est_input_tokens,
+            "estimated_prefix_cache_savings_tokens": 0,
+            "estimated_cost_usd": est_cost_usd,
+            "estimated_historical_output_tokens": None,
+            "estimated_historical_cost_usd": None,
+            "historical_sample_count": 0,
+            "worst_case_estimate": worst_case_estimate,
+            "historical_estimate": historical_estimate,
+            "pricing_source": pricing_source,
+            "is_paid": bool(is_paid),
+            "within_caps": within_caps,
+            "cap_errors": dec_cap_errs,
+            "max_usd_per_burst": eff_caps.max_usd_per_burst,
+            "max_total_tokens": eff_caps.max_total_tokens,
+            "max_agents": eff_caps.max_agents,
+            "max_calls": eff_caps.max_calls,
+            "max_concurrency": eff_caps.max_concurrency,
+            "wall_timeout_seconds": eff_caps.wall_timeout_seconds,
+        }
 
     seen_prefix_tokens: dict[str, int] = {}
     est_input_tokens = 0
@@ -1478,6 +1988,621 @@ def _extract_result_fields(raw_res: Any) -> dict[str, Any]:
     }
 
 
+def _run_micro_swarm_with_decisions(
+    root: Path,
+    *,
+    prim_id: str,
+    norm_items: list[MicroSwarmItem],
+    eff_prefix: str,
+    clean_burst_id: str,
+    opt_in: bool,
+    dry_run: bool | None,
+    actor: str,
+    mcp_profile: str,
+    approval_token: str | None,
+    scope_id: str,
+    owner_authorized_remote_private: bool,
+    viewer: cns_storage.ViewerContext | None,
+    caps: MicroSwarmCaps | Mapping[str, Any] | None,
+    kill_switch_check: Callable[[], bool] | None,
+    is_paid: bool | None,
+    cost_per_1k_input_usd: float | None,
+    persist_summary: bool,
+    _action_policy_preapproved: bool,
+    decision_engine: cns_decisions.DecisionsEngine | None,
+    shadow_mode: bool,
+    max_egress_rank: str,
+    contains_free_text_external: bool,
+    decision_policy_ctx: Mapping[str, Any] | None,
+    decision_min_confidence: float,
+    decision_options: Mapping[str, str] | Sequence[str] | None,
+    rubric_criteria: Sequence[str] | None,
+    decision_action_is_autonomous: bool,
+    decision_shadow_path: Path | str | None,
+) -> dict[str, Any]:
+    """Dispatch closed-ended primitives through ``cns_decisions.DecisionsEngine``.
+
+    Enforces:
+      - ``red_team`` hard rejection (strictly generative)
+      - ``$0`` offline ``DeterministicFallbackEngine`` default
+      - ``$0`` dry-run default when ``opt_in=False`` or ``dry_run=True``
+      - Shadow-Mode Graduation default (``shadow_mode=True``) writing ``0o600``
+        provenance-only records via ``cns_decisions.write_shadow_record``
+      - Monotonic ``evaluate_decision_gate`` (short-circuits on ``deny`` / egress / budget)
+      - Existing NEVER-AI ``evaluate_micro_swarm_dispatch_gate`` (Lean #117)
+      - ``PRIV-06`` remote egress clamping & unconditional ``<untrusted_micro_swarm>`` fencing
+      - ``output_tokens == 0`` and ``mutation_authority == "none"``
+    """
+    dec_questions = build_decision_questions_for_primitive(
+        prim_id,
+        decision_options=decision_options,
+        rubric_criteria=rubric_criteria,
+    )
+    eff_engine: Any = (
+        decision_engine
+        if decision_engine is not None
+        else cns_decisions.DeterministicFallbackEngine()
+    )
+    engine_is_fallback = isinstance(eff_engine, cns_decisions.DeterministicFallbackEngine)
+    engine_is_loopback = _is_decision_engine_loopback(eff_engine)
+    is_remote = not engine_is_loopback
+    eff_is_paid = bool(is_paid) if is_paid is not None else is_remote
+    eff_model = str(getattr(eff_engine, "model", cns_decisions.DEFAULT_DECISION_MODEL) or cns_decisions.DEFAULT_DECISION_MODEL)
+    eff_provider = str(getattr(eff_engine, "provider", "deterministic_fallback") or "deterministic_fallback")
+    eff_egress_rank = cns_decisions.clamp_effective_egress_rank(
+        max_egress_rank,
+        contains_free_text_external=contains_free_text_external,
+    )
+    eff_min_conf = max(0.0, min(1.0, float(decision_min_confidence)))
+
+    eff_policy_ctx: dict[str, Any] = dict(decision_policy_ctx) if isinstance(decision_policy_ctx, Mapping) else {}
+    if owner_authorized_remote_private and "owner_authorized_remote_private" not in eff_policy_ctx:
+        eff_policy_ctx["owner_authorized_remote_private"] = True
+
+    eff_caps, cap_errors = resolve_micro_swarm_caps(root, overrides=caps, is_remote=is_remote)
+    estimate = estimate_micro_swarm_cost(
+        prim_id,
+        norm_items,
+        system_prefix=eff_prefix,
+        caps=eff_caps,
+        is_paid=eff_is_paid,
+        cost_per_1k_input_usd=cost_per_1k_input_usd,
+        model=eff_model,
+        provider=eff_provider,
+        repo_root=root,
+        viewer=viewer,
+        use_decisions=True,
+        decision_options=decision_options,
+        rubric_criteria=rubric_criteria,
+    )
+
+    eff_burst_scope = str(scope_id or "public").strip() or "public"
+    pre_joined_scope = cns_action_policy.stricter_scope_id(eff_burst_scope, eff_burst_scope, default="public")
+    for _item in norm_items:
+        _raw_item_scope = str(_item.scope_id or "").strip() or eff_burst_scope
+        pre_joined_scope = cns_action_policy.stricter_scope_id(
+            pre_joined_scope,
+            _raw_item_scope,
+            default="local_private",
+        )
+
+    def _base_summary(
+        *,
+        ok: bool,
+        mode: str,
+        gate: str,
+        results: list[MicroSwarmItemResult],
+        error: str = "",
+        network_calls: int = 0,
+        total_in_tok: int = 0,
+        total_cost: float = 0.0,
+        total_redactions: int = 0,
+        aborted_ks: int = 0,
+        shadow_written: int = 0,
+        joined_scope_val: str = pre_joined_scope,
+        approval_request_id: str = "",
+    ) -> dict[str, Any]:
+        succeeded = sum(1 for r in results if r.ok)
+        failed = sum(1 for r in results if not r.ok)
+        suspicious_count = sum(len(r.suspicious_warnings) for r in results)
+        out: dict[str, Any] = {
+            "ok": ok,
+            "burst_id": clean_burst_id,
+            "primitive": prim_id,
+            "dispatch_backend": "decisions",
+            "mode": mode,
+            "gate_decision": gate,
+            "item_count": len(norm_items),
+            "succeeded": succeeded,
+            "failed": failed,
+            "truncated": 0,
+            "aborted_kill_switch": aborted_ks,
+            "batch_count": len(norm_items) if results else 0,
+            "network_calls": network_calls,
+            "total_input_tokens": total_in_tok,
+            "total_output_tokens": 0,
+            "total_cache_read_tokens": 0,
+            "total_cost_usd": round(total_cost, 8),
+            "estimated_cost_usd": estimate["estimated_cost_usd"],
+            "estimated_historical_output_tokens": None,
+            "estimated_historical_cost_usd": None,
+            "historical_sample_count": 0,
+            "estimate": estimate,
+            "results": results,
+            "suspicious_warning_count": suspicious_count,
+            "redaction_count": total_redactions,
+            "scope_id": joined_scope_val,
+            "trust_tier": cns_security.MICRO_SWARM_TRUST_TIER,
+            "mutation_authority": "none",
+            "decision_shadow_mode": bool(shadow_mode),
+            "decision_shadow_log_count": shadow_written,
+            "decision_provider": eff_provider,
+            "decision_egress_rank": eff_egress_rank,
+            "decision_gate_verdicts": {r.agent_id: r.decision_gate_verdict for r in results},
+        }
+        if error:
+            out["error"] = error
+        if approval_request_id:
+            out["request_id"] = approval_request_id
+        return out
+
+    # 1. Kill switch dominates everything.
+    ks_active, ks_reason = _is_kill_switch_active(root, kill_switch_check=kill_switch_check)
+    if ks_active:
+        gate = evaluate_micro_swarm_dispatch_gate(
+            explicit_opt_in=bool(opt_in),
+            endpoint_ssrf_pinned_ok=True,
+            replica_allowlisted_or_loopback=True,
+            scope_allowed_for_endpoint=True,
+            action_policy_allowed=True,
+            atomic_budget_reserved=True,
+            caps_and_schema_ok=True,
+            kill_switch_clear=False,
+        )
+        summary = _base_summary(
+            ok=False,
+            mode="denied",
+            gate=gate,
+            results=[],
+            error=ks_reason,
+            aborted_ks=len(norm_items),
+        )
+        if persist_summary and bool(opt_in) and (dry_run is not True):
+            _persist_run_summary(root, summary)
+        return summary
+
+    # 2. Zero-network $0 dry-run default when not opted in or dry_run=True.
+    if not (bool(opt_in) and (dry_run is not True)):
+        gate = evaluate_micro_swarm_dispatch_gate(
+            explicit_opt_in=False,
+            endpoint_ssrf_pinned_ok=True,
+            replica_allowlisted_or_loopback=True,
+            scope_allowed_for_endpoint=True,
+            action_policy_allowed=True,
+            atomic_budget_reserved=True,
+            caps_and_schema_ok=estimate["within_caps"],
+            kill_switch_clear=True,
+        )
+        return _base_summary(ok=True, mode="dry_run", gate=gate, results=[])
+
+    # 3. PRIV-06 remote scope clamping & credential/enclave-URI stripping per item.
+    joined_scope = cns_action_policy.stricter_scope_id(eff_burst_scope, eff_burst_scope, default="public")
+    scope_all_ok = True
+    scope_err = ""
+    total_redactions = 0
+    sanitized_items: list[MicroSwarmItem] = []
+    for item in norm_items:
+        raw_item_scope = str(item.scope_id or "").strip() or eff_burst_scope
+        item_scope = cns_action_policy.stricter_scope_id(
+            eff_burst_scope,
+            raw_item_scope,
+            default="local_private",
+        )
+        clamped = clamp_prompt_for_egress(
+            item.prompt,
+            system_prefix=item.system_prefix or eff_prefix,
+            scope_id=item_scope,
+            is_remote=is_remote,
+            owner_authorized_remote_private=owner_authorized_remote_private,
+            viewer=viewer,
+        )
+        total_redactions += int(clamped["redaction_count"])
+        if not clamped["scope_allowed"]:
+            scope_all_ok = False
+            scope_err = str(clamped["denial_reason"])
+        joined_scope = cns_action_policy.stricter_scope_id(
+            joined_scope,
+            clamped["effective_scope_id"],
+            default="local_private",
+        )
+        sanitized_items.append(
+            MicroSwarmItem(
+                agent_id=item.agent_id,
+                prompt=clamped["sanitized_prompt"],
+                role=item.role,
+                system_prefix=clamped["sanitized_system_prefix"],
+                affinity_key=item.affinity_key,
+                scope_id=clamped["effective_scope_id"],
+                model_id=item.model_id,
+                metadata=item.metadata,
+            )
+        )
+
+    # 4. ActionPolicy check (effect_class="spend") against joined strictest scope.
+    ap_args = {
+        "primitive": prim_id,
+        "dispatch_backend": "decisions",
+        "item_count": len(norm_items),
+        "is_remote": is_remote,
+        "max_usd_per_burst": eff_caps.max_usd_per_burst,
+    }
+    approval_request_id = ""
+    if _action_policy_preapproved:
+        ap_res: dict[str, Any] = {"allowed": True, "verdict": "permit_preapproved", "reasons": []}
+    else:
+        ap_res = cns_action_policy.evaluate_action_policy(
+            root,
+            actor=actor,
+            profile=mcp_profile,
+            tool="cns_micro_swarm_run",
+            effect_class="spend",
+            target_resource=f"micro_swarm:{prim_id}",
+            scope_id=joined_scope,
+            args=ap_args,
+            approval_token=approval_token,
+            consume_approval=bool(approval_token),
+        )
+        if (
+            not bool(ap_res.get("allowed", False))
+            and str(ap_res.get("verdict") or "") == "ask_human"
+            and approval_token is None
+        ):
+            try:
+                req_rec = cns_action_policy.request_action_approval(
+                    root,
+                    actor=actor,
+                    profile=mcp_profile,
+                    tool="cns_micro_swarm_run",
+                    effect_class="spend",
+                    target_resource=f"micro_swarm:{prim_id}",
+                    scope_id=joined_scope,
+                    args=ap_args,
+                    reason=";".join(str(r) for r in (ap_res.get("reasons") or [])) or "micro_swarm_spend_requires_approval",
+                    rule_ids=tuple(str(r) for r in (ap_res.get("matched_rules") or ap_res.get("rule_ids") or ())),
+                )
+                approval_request_id = str(req_rec.get("request_id") or "")
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("micro_swarm request_action_approval failed: %s", type(exc).__name__)
+    action_policy_ok = bool(ap_res.get("allowed", False))
+
+    # 5. Caps & budget checks + sovereign NEVER-AI Lean #117 gate.
+    caps_ok = (
+        len(cap_errors) == 0
+        and len(estimate["cap_errors"]) == 0
+        and len(sanitized_items) <= eff_caps.max_agents
+        and len(sanitized_items) <= eff_caps.max_calls
+        and estimate["estimated_input_tokens"] <= eff_caps.max_total_tokens
+    )
+    budget_ok = (not eff_is_paid) or (estimate["estimated_cost_usd"] <= eff_caps.max_usd_per_burst + 1e-12)
+    gate = evaluate_micro_swarm_dispatch_gate(
+        explicit_opt_in=True,
+        endpoint_ssrf_pinned_ok=True,
+        replica_allowlisted_or_loopback=True,
+        scope_allowed_for_endpoint=scope_all_ok,
+        action_policy_allowed=action_policy_ok,
+        atomic_budget_reserved=budget_ok,
+        caps_and_schema_ok=caps_ok,
+        kill_switch_clear=True,
+    )
+    if gate != "dispatch_execute":
+        err_msg = scope_err or (
+            ";".join(ap_res.get("reasons") or []) if not action_policy_ok else (
+                ";".join(estimate["cap_errors"] or cap_errors) if (estimate["cap_errors"] or cap_errors) else gate
+            )
+        )
+        summary = _base_summary(
+            ok=False,
+            mode="denied",
+            gate=gate,
+            results=[],
+            error=err_msg,
+            total_redactions=total_redactions,
+            joined_scope_val=joined_scope,
+            approval_request_id=approval_request_id,
+        )
+        if persist_summary:
+            _persist_run_summary(root, summary)
+        return summary
+
+    # 6. Per-item evaluation via DecisionsEngine + evaluate_decision_gate().
+    in_per_1m = 0.0
+    if eff_is_paid:
+        if cost_per_1k_input_usd is not None:
+            in_per_1m = float(cost_per_1k_input_usd) * 1000.0
+        else:
+            in_per_1m, _src = _resolve_decision_input_rate_per_1m(model=eff_model, repo_root=root)
+
+    results: list[MicroSwarmItemResult] = []
+    network_calls = 0
+    total_in_tok = 0
+    spent_usd = 0.0
+    shadow_written = 0
+    deadline = time.monotonic() + eff_caps.wall_timeout_seconds
+
+    for item in sanitized_items:
+        ks_now, ks_why = _is_kill_switch_active(root, kill_switch_check=kill_switch_check)
+        if ks_now:
+            g_verdict = cns_decisions.evaluate_decision_gate(
+                det_verdict="allow",
+                kill_switch_clear=False,
+                privacy_egress_ok=True,
+                budget_ok=True,
+                engine_ok=False,
+                calibrated_ok=False,
+                shadow_mode=bool(shadow_mode),
+                band="abstain",
+                confidence_ok=False,
+                action_is_autonomous=bool(decision_action_is_autonomous),
+            )
+            results.append(
+                MicroSwarmItemResult(
+                    agent_id=item.agent_id,
+                    role=item.role,
+                    model=eff_model,
+                    replica_id="decisions",
+                    batch_key=f"decisions:{prim_id}",
+                    ok=False,
+                    status="aborted_kill_switch",
+                    parsed_output=None,
+                    fenced_text="",
+                    error=ks_why,
+                    decision_gate_verdict=g_verdict,
+                    decision_band="abstain",
+                    decision_shadow_mode=bool(shadow_mode),
+                    decision_calibrated=False,
+                    decision_provider=eff_provider,
+                )
+            )
+            continue
+
+        raw_det = str(item.metadata.get("det_verdict") or "allow").strip().lower()
+        det_verdict = raw_det if raw_det in cns_decisions.DET_VERDICTS else "deny"
+
+        # Strict short-circuit: det_verdict == deny never invokes DecisionsEngine.
+        if det_verdict == "deny":
+            g_verdict = cns_decisions.evaluate_decision_gate(
+                det_verdict="deny",
+                kill_switch_clear=True,
+                privacy_egress_ok=True,
+                budget_ok=True,
+                engine_ok=False,
+                calibrated_ok=False,
+                shadow_mode=bool(shadow_mode),
+                band="abstain",
+                confidence_ok=False,
+                action_is_autonomous=bool(decision_action_is_autonomous),
+            )
+            results.append(
+                MicroSwarmItemResult(
+                    agent_id=item.agent_id,
+                    role=item.role,
+                    model=eff_model,
+                    replica_id="decisions",
+                    batch_key=f"decisions:{prim_id}",
+                    ok=False,
+                    status=g_verdict,
+                    parsed_output=None,
+                    fenced_text="",
+                    error="deterministic_deny_short_circuit",
+                    decision_gate_verdict=g_verdict,
+                    decision_band="abstain",
+                    decision_shadow_mode=bool(shadow_mode),
+                    decision_calibrated=False,
+                    decision_provider=eff_provider,
+                )
+            )
+            continue
+
+        # Privacy egress check (enforces contains_free_text_external -> zdr_only clamping).
+        egress_ok, item_eff_rank, egress_reason = cns_decisions.check_privacy_egress(
+            item.scope_id,
+            eff_policy_ctx,
+            max_egress_rank=eff_egress_rank,
+            contains_free_text_external=contains_free_text_external,
+            provider_is_loopback=engine_is_loopback,
+        )
+
+        # Item-level dynamic micro-reserve budget check.
+        item_budget_ok = True
+        item_budget_err = ""
+        shared_input = f"{item.system_prefix}\n\n{item.prompt}" if item.system_prefix else item.prompt
+        try:
+            reserve_info = cns_decisions.compute_decision_micro_reserve(
+                shared_input.encode("utf-8"),
+                len(dec_questions),
+                input_per_1m=in_per_1m if eff_is_paid else cns_decisions.DECISION_INPUT_PER_1M_FALLBACK,
+            )
+            if eff_is_paid and (spent_usd + float(reserve_info["reserve_usd"])) > (eff_caps.max_usd_per_burst + 1e-12):
+                item_budget_ok = False
+                item_budget_err = f"burst budget cap ${eff_caps.max_usd_per_burst:.6f} would be exceeded"
+        except cns_decisions.DecisionInputTooLargeError as exc:
+            item_budget_ok = False
+            item_budget_err = str(exc)
+
+        if not egress_ok or not item_budget_ok:
+            g_verdict = cns_decisions.evaluate_decision_gate(
+                det_verdict=det_verdict,
+                kill_switch_clear=True,
+                privacy_egress_ok=egress_ok,
+                budget_ok=item_budget_ok,
+                engine_ok=False,
+                calibrated_ok=False,
+                shadow_mode=bool(shadow_mode),
+                band="abstain",
+                confidence_ok=False,
+                action_is_autonomous=bool(decision_action_is_autonomous),
+            )
+            shadow_ok = bool(shadow_mode) and det_verdict == "allow"
+            results.append(
+                MicroSwarmItemResult(
+                    agent_id=item.agent_id,
+                    role=item.role,
+                    model=eff_model,
+                    replica_id="decisions",
+                    batch_key=f"decisions:{prim_id}",
+                    ok=shadow_ok,
+                    status=g_verdict,
+                    parsed_output=None,
+                    fenced_text="",
+                    error=egress_reason if not egress_ok else item_budget_err,
+                    decision_gate_verdict=g_verdict,
+                    decision_band="abstain",
+                    decision_shadow_mode=bool(shadow_mode),
+                    decision_calibrated=False,
+                    decision_provider=eff_provider,
+                )
+            )
+            continue
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            results.append(
+                MicroSwarmItemResult(
+                    agent_id=item.agent_id,
+                    role=item.role,
+                    model=eff_model,
+                    replica_id="decisions",
+                    batch_key=f"decisions:{prim_id}",
+                    ok=False,
+                    status="wall_timeout_exceeded",
+                    parsed_output=None,
+                    fenced_text="",
+                    error="wall_timeout_seconds exceeded",
+                    decision_gate_verdict="deny_engine_unavailable" if decision_action_is_autonomous else "hold_engine_unavailable",
+                    decision_band="abstain",
+                    decision_shadow_mode=bool(shadow_mode),
+                    decision_calibrated=False,
+                    decision_provider=eff_provider,
+                )
+            )
+            continue
+
+        call_timeout = max(0.1, min(cns_decisions.DECISION_INTERACTIVE_TIMEOUT_S, remaining))
+        dec_res: cns_decisions.DecisionResult = eff_engine.evaluate(
+            shared_input,
+            dec_questions,
+            scope_id=item.scope_id,
+            policy_ctx=eff_policy_ctx,
+            max_egress_rank=item_eff_rank,
+            contains_free_text_external=contains_free_text_external,
+            timeout_s=call_timeout,
+        )
+        if not engine_is_fallback and not engine_is_loopback:
+            network_calls += 1
+        total_in_tok += int(dec_res.input_tokens)
+        spent_usd = round(spent_usd + float(dec_res.cost_usd), 8)
+        total_redactions += int(dec_res.redaction_count)
+
+        parsed_obj, band, conf, valid, map_err = _map_decision_answers_to_output(
+            prim_id,
+            dec_res,
+            questions=dec_questions,
+            rubric_criteria=rubric_criteria,
+        )
+        conf_ok = valid and (conf >= eff_min_conf)
+        g_verdict = cns_decisions.evaluate_decision_gate(
+            det_verdict=det_verdict,
+            kill_switch_clear=True,
+            privacy_egress_ok=True,
+            budget_ok=True,
+            engine_ok=bool(dec_res.ok and valid),
+            calibrated_ok=bool(dec_res.calibrated),
+            shadow_mode=bool(shadow_mode),
+            band=band,
+            confidence_ok=conf_ok,
+            action_is_autonomous=bool(decision_action_is_autonomous),
+        )
+
+        if shadow_mode:
+            try:
+                cns_decisions.write_shadow_record(
+                    root,
+                    dec_res,
+                    seam=f"micro_swarm:{prim_id}",
+                    gate_verdict=g_verdict,
+                    shadow_path=decision_shadow_path,
+                )
+                shadow_written += 1
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("decision shadow log write skipped: %s", type(exc).__name__)
+
+        fenced_text = ""
+        suspicious_warnings: tuple[str, ...] = ()
+        if parsed_obj is not None:
+            quarantined = cns_security.quarantine_micro_swarm_output(
+                json.dumps(parsed_obj, ensure_ascii=False),
+                agent_id=item.agent_id,
+                role=item.role,
+                model=dec_res.model or eff_model,
+                replica_id=dec_res.provider or eff_provider,
+            )
+            fenced_text = quarantined["fenced_text"]
+            suspicious_warnings = tuple(quarantined["suspicious_warnings"])
+
+        if shadow_mode:
+            item_ok = det_verdict == "allow"
+            item_status = g_verdict
+        else:
+            item_ok = g_verdict == "allow_advisory_pass"
+            item_status = "ok" if item_ok else g_verdict
+
+        results.append(
+            MicroSwarmItemResult(
+                agent_id=item.agent_id,
+                role=item.role,
+                model=dec_res.model or eff_model,
+                replica_id=dec_res.provider or eff_provider,
+                batch_key=f"decisions:{prim_id}",
+                ok=item_ok,
+                status=item_status,
+                parsed_output=parsed_obj,
+                fenced_text=fenced_text,
+                trust_tier=cns_security.MICRO_SWARM_TRUST_TIER,
+                mutation_authority="none",
+                suspicious_warnings=suspicious_warnings,
+                input_tokens=int(dec_res.input_tokens),
+                output_tokens=0,
+                cache_read_tokens=0,
+                cost_usd=float(dec_res.cost_usd),
+                latency_ms=int(round(float(dec_res.latency_ms))),
+                error=map_err if not valid else "",
+                decision_gate_verdict=g_verdict,
+                decision_band=band,
+                decision_shadow_mode=bool(shadow_mode),
+                decision_calibrated=bool(dec_res.calibrated),
+                decision_provider=str(dec_res.provider or eff_provider),
+            )
+        )
+
+    aborted_ks = sum(1 for r in results if r.status == "aborted_kill_switch")
+    summary = _base_summary(
+        ok=all(r.ok for r in results),
+        mode="execute",
+        gate=gate,
+        results=results,
+        network_calls=network_calls,
+        total_in_tok=total_in_tok,
+        total_cost=spent_usd,
+        total_redactions=total_redactions,
+        aborted_ks=aborted_ks,
+        shadow_written=shadow_written,
+        joined_scope_val=joined_scope,
+    )
+    if persist_summary:
+        _persist_run_summary(root, summary)
+    return summary
+
+
 def run_micro_swarm(
     repo_root: Path | str,
     *,
@@ -1506,6 +2631,17 @@ def run_micro_swarm(
     persist_summary: bool = True,
     burst_id: str | None = None,
     _action_policy_preapproved: bool = False,
+    use_decisions: bool | None = None,
+    decision_engine: cns_decisions.DecisionsEngine | None = None,
+    shadow_mode: bool = True,
+    max_egress_rank: str = "any",
+    contains_free_text_external: bool = False,
+    decision_policy_ctx: Mapping[str, Any] | None = None,
+    decision_min_confidence: float = DECISION_PASS_CONFIDENCE_THRESHOLD_FALLBACK,
+    decision_options: Mapping[str, str] | Sequence[str] | None = None,
+    rubric_criteria: Sequence[str] | None = None,
+    decision_action_is_autonomous: bool = False,
+    decision_shadow_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Execute or dry-run a bounded micro-swarm burst with full formal safety gates."""
     root = Path(repo_root).expanduser().resolve()
@@ -1516,6 +2652,40 @@ def run_micro_swarm(
     clean_burst_id = str(burst_id or f"msw-{secrets.token_hex(6)}").strip()
     if not _SAFE_BURST_ID_RE.fullmatch(clean_burst_id):
         clean_burst_id = f"msw-{secrets.token_hex(6)}"
+
+    eff_use_decisions = (decision_engine is not None) if use_decisions is None else bool(use_decisions)
+    if eff_use_decisions:
+        return _run_micro_swarm_with_decisions(
+            root,
+            prim_id=prim_id,
+            norm_items=norm_items,
+            eff_prefix=eff_prefix,
+            clean_burst_id=clean_burst_id,
+            opt_in=opt_in,
+            dry_run=dry_run,
+            actor=actor,
+            mcp_profile=mcp_profile,
+            approval_token=approval_token,
+            scope_id=scope_id,
+            owner_authorized_remote_private=owner_authorized_remote_private,
+            viewer=viewer,
+            caps=caps,
+            kill_switch_check=kill_switch_check,
+            is_paid=is_paid,
+            cost_per_1k_input_usd=cost_per_1k_input_usd,
+            persist_summary=persist_summary,
+            _action_policy_preapproved=_action_policy_preapproved,
+            decision_engine=decision_engine,
+            shadow_mode=shadow_mode,
+            max_egress_rank=max_egress_rank,
+            contains_free_text_external=contains_free_text_external,
+            decision_policy_ctx=decision_policy_ctx,
+            decision_min_confidence=decision_min_confidence,
+            decision_options=decision_options,
+            rubric_criteria=rubric_criteria,
+            decision_action_is_autonomous=decision_action_is_autonomous,
+            decision_shadow_path=decision_shadow_path,
+        )
 
     # Auto-load local 0o600 replica pool from .cns-local/models.json when caller did not inject one.
     eff_replica_router = replica_router
@@ -2364,10 +3534,14 @@ def run_micro_swarm(
 
 
 __all__ = [
+    "CLOSED_ENDED_DECISION_PRIMITIVES",
+    "DECISION_PASS_CONFIDENCE_THRESHOLD_FALLBACK",
+    "DEFAULT_ENSEMBLE_OPTIONS",
     "DEFAULT_MAX_SLOTS_FOR_PROFILE",
     "DEFAULT_PAID_INPUT_USD_PER_1K_FALLBACK",
     "DEFAULT_PAID_OUTPUT_USD_PER_1K_FALLBACK",
     "DEFAULT_SYSTEM_PREFIXES",
+    "GENERATIVE_ONLY_PRIMITIVES",
     "HARD_MAX_AGENTS_LOOPBACK",
     "HARD_MAX_AGENTS_REMOTE",
     "HARD_MAX_CALLS",
@@ -2395,11 +3569,13 @@ __all__ = [
     "RUN_SUMMARY_LOG_REL_KEY",
     "TRUNCATED_FINISH_REASONS",
     "WALL_TIMEOUT_SECONDS_FALLBACK",
+    "build_decision_questions_for_primitive",
     "clamp_prompt_for_egress",
     "describe_micro_swarm_status",
     "estimate_micro_swarm_cost",
     "evaluate_micro_swarm_dispatch_gate",
     "group_items_for_kv_cache",
+    "is_closed_ended_decision_primitive",
     "resolve_micro_swarm_caps",
     "resolve_primitive_schema",
     "run_micro_swarm",
