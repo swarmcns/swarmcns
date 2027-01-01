@@ -309,8 +309,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suite",
         default=None,
-        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s", "recap", "decisions"),
-        help="Optional Sim-Lab suite (core=7, extended=13, all=34, multi_silo=1, cloud=2, adaptive=6, micro_swarm=6, k8s=1, recap=1, decisions=1).",
+        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s", "recap", "decisions", "deploy_spi"),
+        help="Optional Sim-Lab suite (core=7, extended=13, all=35, multi_silo=1, cloud=2, adaptive=6, micro_swarm=6, k8s=1, recap=1, decisions=1, deploy_spi=1).",
     )
     parser.add_argument(
         "--keep-temp",
@@ -389,7 +389,7 @@ cns sim-lab --json
 6. **`autopilot_safety_cycle`** — Capability/protected-path clamping, `green->amber->orange->red` budget pacing, `$0` reflex triage + hop-limit storm halt, Layer-1 skill rejection + SHA-256 admission, and real-process `<= 5s` kill-switch termination.
 7. **`multi_silo_substrate_isolation`** — 4-silo isolation inside one repo (`public` + `local_private` on `git_plain`, `mount:finance` on `companion_git`, `mount:legal` on `sqlite_local` with 0 `git` subprocesses, deferred `force_private_tags`, and a `scope_conflict` trap) across StoreRegistry/SPI, Recall Shards, Snapshot, Dashboard HTTP, and MCP for all 6 viewers.
 
-Run `--suite cloud` for the 2 universal cloud Mode A/B scenarios (2/2), `--suite adaptive` for the 6 adaptive orchestration, Lean 4, and pod-failover scenarios (6/6), `--suite micro_swarm` for the 6 micro-swarm, topology, replica-affinity, scale-advisor, reactive-board, and SPI v1.4 scenarios (6/6), `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite k8s` for the portable Kubernetes scenario (1/1), `--suite recap` for the human recap, Anti-YOLO brief, and session finder scenario (1/1), `--suite decisions` for the Calibrated Decisions SPI scenario (1/1), `--suite core` for the default 7 scenarios, `--suite extended` for 13 scenarios, or `--suite all` for all 34 scenarios.
+Run `--suite cloud` for the 2 universal cloud Mode A/B scenarios (2/2), `--suite adaptive` for the 6 adaptive orchestration, Lean 4, and pod-failover scenarios (6/6), `--suite micro_swarm` for the 6 micro-swarm, topology, replica-affinity, scale-advisor, reactive-board, and SPI v1.4 scenarios (6/6), `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite k8s` for the portable Kubernetes scenario (1/1), `--suite recap` for the human recap, Anti-YOLO brief, and session finder scenario (1/1), `--suite decisions` for the Calibrated Decisions SPI scenario (1/1), `--suite deploy_spi` for the pluggable DeployTarget SPI scenario (1/1), `--suite core` for the default 7 scenarios, `--suite extended` for 13 scenarios, or `--suite all` for all 35 scenarios.
 """
 
 

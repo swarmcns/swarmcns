@@ -998,7 +998,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
     res_formal = cns_control.handle_chat_message(
         repo, snap, "How many Lean 4 modules and TLA+ models does SwarmCNS have?", writable=False
     )
-    for tok in ("131", "1,124", "1,328", "DecisionGateMatrix", "K8sDeployGateMatrix", "ScaleAutoAdaptGateMatrix", "SelfOrgCoordinatorGateMatrix", "PreActionRouteVerdictMatrix", "DeclarativeHookGateMatrix", "ChatNavActionGateMatrix", "ScaleAdvisorGateMatrix", "AutopilotMicroSwarmGateMatrix", "ShipCheckUnreadHoldGateMatrix", "PortfolioExtensionRouteGateMatrix", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "CrossCnsFederatedLinkMatrix", "TransferPostureDowngradeMatrix", "0 sorry", "30", "65/65", "CnsK8sSecretBootstrapLock.tla", "CnsScaleAutoAdaptHysteresis.tla", "CnsSharedRuntimeLock.tla", "CnsDeclarativeHookGate.tla", "CnsAutopilotMicroSwarmDispatch.tla", "CnsMicroSwarmBackpressure.tla", "CnsTopologyBudgetEnforcement.tla", "CnsCrossRepoTransfer.tla", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "97", "52/52/2/7/14/20/94/97", "62", "129", "3,947"):
+    for tok in ("132", "1,131", "1,335", "DeployTargetGateMatrix", "DecisionGateMatrix", "K8sDeployGateMatrix", "ScaleAutoAdaptGateMatrix", "SelfOrgCoordinatorGateMatrix", "PreActionRouteVerdictMatrix", "DeclarativeHookGateMatrix", "ChatNavActionGateMatrix", "ScaleAdvisorGateMatrix", "AutopilotMicroSwarmGateMatrix", "ShipCheckUnreadHoldGateMatrix", "PortfolioExtensionRouteGateMatrix", "EpicSplitGateMatrix", "PodCheckpointFailoverGateMatrix", "ExternalEventWakeGateMatrix", "InboundWebhookGateMatrix", "CrossCnsFederatedLinkMatrix", "TransferPostureDowngradeMatrix", "0 sorry", "30", "65/65", "CnsK8sSecretBootstrapLock.tla", "CnsScaleAutoAdaptHysteresis.tla", "CnsSharedRuntimeLock.tla", "CnsDeclarativeHookGate.tla", "CnsAutopilotMicroSwarmDispatch.tla", "CnsMicroSwarmBackpressure.tla", "CnsTopologyBudgetEnforcement.tla", "CnsCrossRepoTransfer.tla", "CnsPodFailoverFencing.tla", "CnsEpicSplitAndSurge.tla", "CnsFalsificationPercolation.tla", "IndInv", "97", "52/52/2/7/14/20/94/97", "62", "129", "3,947"):
         assert tok in res_formal["reply"], f"Formal counts reply missing {tok!r}: {res_formal['reply']}"
 
     # Mission Lenses, Solution Frontier, View Plugins & Handbook #53
@@ -1060,7 +1060,7 @@ def test_assistant_v214_adaptive_and_handbook_56(tmp_path: Path) -> None:
         ("How do cns cortex query, cns cortex invalidate, and STALE_CONTRACT work?", ("cns cortex query", "cns cortex invalidate", "STALE_CONTRACT", "SUSPECT_HOLD")),
         ("How do RL-12 bloat checks and cns ship-check work?", ("RL-12", "cns ship-check", "audit-bloat")),
         ("How do declarative effort, headroom floor, ceremony_level, and the Impossibility Dossier work?", ("65536", "ceremony_level", "Impossibility & Goal-Reframing Dossier", "Thompson")),
-        ("How do I run cns sim-lab --suite adaptive and where is Handbook #56?", ("sim-lab --suite adaptive", "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md", "131", "30")),
+        ("How do I run cns sim-lab --suite adaptive and where is Handbook #56?", ("sim-lab --suite adaptive", "ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md", "132", "30")),
     ):
         res = cns_control.handle_chat_message(repo, snap, prompt, writable=False)
         assert res["provider"] == "local"
@@ -1087,3 +1087,23 @@ def test_assistant_k8s_portable_deploy_and_handbook_60(tmp_path: Path) -> None:
         assert res["provider"] == "local"
         for tok in expected_tokens:
             assert tok in res["reply"], f"K8s reply for {prompt!r} missing {tok!r}: {res['reply']}"
+
+
+def test_assistant_deploy_target_spi(tmp_path: Path) -> None:
+    """$0 Chat Assistant answers DeployTarget SPI, cns deploy targets/run & Sim-Lab #35 queries."""
+    repo = tmp_path / "assistant_deploy_spi_repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    install_mod.install(repo)
+    snap = streams_mod.collect_repo_snapshot(repo, epic_mod=epic_mod)
+
+    for prompt, expected_tokens in (
+        ("How do I build a custom DeployTarget SPI adapter with swarmcns.deploy_targets?", ("cns_deploy_spi.py", "swarmcns.deploy_targets", "DEPLOY_TARGET_SPI.md", "DeployTargetGateMatrix.lean")),
+        ("How do cns deploy targets and cns deploy run work?", ("cns deploy targets", "cns deploy run", "private_may_publish", "deploy_spi")),
+    ):
+        res = cns_control.handle_chat_message(repo, snap, prompt, writable=False)
+        assert res["provider"] == "local"
+        for tok in expected_tokens:
+            assert tok in res["reply"], f"DeployTarget SPI reply for {prompt!r} missing {tok!r}: {res['reply']}"

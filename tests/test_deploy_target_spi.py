@@ -525,3 +525,170 @@ class TestLean4AndSimLabDeploySpi:
         cli_res = json.loads(proc.stdout)
         assert cli_res["all_passed"] is True
         assert cli_res["scenarios"][0]["id"] == "deploy_target_spi_and_gates"
+
+
+class TestVerifierHardeningRegressions:
+    """Regressions for Cold Cross-Model @verifier P1-1, P1-2, and P1-3 findings."""
+
+    def test_p1_1_default_posture_is_fail_closed_private_may_publish(self) -> None:
+        res = cns_deploy_spi.dispatch_deploy_target(
+            "k8s",
+            "validate",
+            {"namespace": "swarmcns"},
+            contains_private_data=True,
+            include_entry_points=False,
+        )
+        assert res["ok"] is False
+        assert res["decision"] == "deny_priv06_violation"
+        assert res["checks"]["priv06_safe"] is False
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(FRAMEWORK_DIR / "epic.py"),
+                "deploy",
+                "run",
+                "--target",
+                "k8s",
+                "--op",
+                "validate",
+                "--contains-private-data",
+                "--no-entry-points",
+                "--json",
+            ],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 2
+        payload = json.loads(proc.stdout)
+        assert payload["decision"] == "deny_priv06_violation"
+        assert payload["checks"]["priv06_safe"] is False
+
+    def test_p1_2_entry_point_batch_atomicity_and_mutated_custom_quarantine(self) -> None:
+        class _ValidTarget:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.capabilities = frozenset({"validate"})
+                self.egress_policy = "none"
+                self.secret_isolation = "readonly_mount"
+
+            def validate(self, spec: dict) -> dict:
+                return {"ok": True}
+
+            def provision(self, spec: dict) -> dict:
+                return {"ok": True}
+
+            def status(self, spec: dict) -> dict:
+                return {"ok": True}
+
+            def teardown(self, spec: dict) -> dict:
+                return {"ok": True}
+
+        class _BatchShadowEP:
+            name = "batch_shadow"
+
+            def load(self):
+                return [_ValidTarget("leaked-target"), _ValidTarget("k8s")]
+
+        targets, _sources, diags = cns_deploy_spi.discover_deploy_targets_with_diagnostics(
+            include_entry_points=True,
+            entry_points_loader=lambda _g: [_BatchShadowEP()],
+        )
+        assert "leaked-target" not in targets
+        assert any(d["entry_point"] == "batch_shadow" for d in diags)
+
+        mut = _ValidTarget("mut-target")
+        cns_deploy_spi.register_deploy_target(mut)
+        try:
+            mut.egress_policy = "invalid_mutated_policy"
+            listed = cns_deploy_spi.list_deploy_targets(include_entry_points=False)
+            assert all(item["name"] != "mut-target" for item in listed)
+            t2, _s2, d2 = cns_deploy_spi.discover_deploy_targets_with_diagnostics(
+                include_entry_points=False
+            )
+            assert "mut-target" not in t2
+            assert any(d["entry_point"] == "custom:mut-target" for d in d2)
+        finally:
+            cns_deploy_spi.unregister_deploy_target("mut-target")
+
+    def test_p1_3_strict_bool_replicas_and_k8s_only_egress_flag(self) -> None:
+        # String "false" must NOT enable scoped_https egress
+        res_false = cns_deploy_spi.dispatch_deploy_target(
+            "k8s",
+            "provision",
+            {"namespace": "swarmcns", "allow_llm_https_egress": "false"},
+            include_entry_points=False,
+        )
+        assert res_false["ok"] is True
+        assert res_false["egress_policy"] == "none"
+
+        # Invalid bool string fails closed on egress gate
+        res_bad_bool = cns_deploy_spi.dispatch_deploy_target(
+            "k8s",
+            "provision",
+            {"namespace": "swarmcns", "allow_llm_https_egress": "maybe"},
+            include_entry_points=False,
+        )
+        assert res_bad_bool["ok"] is False
+        assert res_bad_bool["decision"] == "deny_egress_policy"
+
+        # replicas=0 and replicas=False must NOT silently coerce to 1
+        res_zero = cns_deploy_spi.dispatch_deploy_target(
+            "k8s",
+            "validate",
+            {"namespace": "swarmcns", "replicas": 0},
+            include_entry_points=False,
+        )
+        assert res_zero["ok"] is False
+        assert "error" in res_zero
+
+        res_bool_rep = cns_deploy_spi.dispatch_deploy_target(
+            "k8s",
+            "validate",
+            {"namespace": "swarmcns", "replicas": True},
+            include_entry_points=False,
+        )
+        assert res_bool_rep["ok"] is False
+        assert "error" in res_bool_rep
+
+        # --allow-llm-https-egress must NOT grant allow_scoped_https to non-k8s targets
+        class _ScopedThirdParty:
+            name = "thirdparty-scoped"
+            capabilities = frozenset({"validate"})
+            egress_policy = "scoped_https"
+            secret_isolation = "external_vault"
+
+            def validate(self, spec: dict) -> dict:
+                return {"ok": True}
+
+            def provision(self, spec: dict) -> dict:
+                return {"ok": True}
+
+            def status(self, spec: dict) -> dict:
+                return {"ok": True}
+
+            def teardown(self, spec: dict) -> dict:
+                return {"ok": True}
+
+        cns_deploy_spi.register_deploy_target(_ScopedThirdParty())
+        try:
+            import cns_deploy as cns_deploy_mod
+
+            rc = cns_deploy_mod.main_deploy(
+                [
+                    "run",
+                    "--target",
+                    "thirdparty-scoped",
+                    "--op",
+                    "validate",
+                    "--allow-llm-https-egress",
+                    "--no-entry-points",
+                    "--json",
+                ]
+            )
+            assert rc == 2
+        finally:
+            cns_deploy_spi.unregister_deploy_target("thirdparty-scoped")

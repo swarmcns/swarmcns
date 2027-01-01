@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 87fb910607f2da66b34e174c9fca7c94d2bae8d87958c1ecfa678b4c05867b69 -->
+<!-- cns-i18n-source-sha256: 2ffad0ee770da87d4564ca4ee3c5d437c80db0cd5d8bc02673569f36fa158f6f -->
 # SwarmCNS™ 快速开始（2 分钟上手 — `v2.19.1`）
 
 > [!TIP]

@@ -274,6 +274,30 @@ def _import_cns_deploy() -> Any:
         return cns_deploy
 
 
+def _parse_strict_bool(value: Any, field_name: str, *, default: bool = False) -> bool:
+    """Strictly parse a boolean spec field without treating ``'false'`` as ``True``."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    raise ValueError(f"invalid boolean value for {field_name!r}: {value!r}")
+
+
+def _parse_strict_replicas(value: Any, *, default: int = 1) -> int:
+    """Strictly parse replicas without coercing ``0`` or ``bool`` to ``1``."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"invalid replicas value (boolean not allowed): {value!r}")
+    return int(value)
+
+
 class K8sDeployTarget:
     """Built-in offline single-namespace Kubernetes ``DeployTarget`` adapter."""
 
@@ -300,7 +324,9 @@ class K8sDeployTarget:
         cns_deploy = _import_cns_deploy()
         namespace = str(spec.get("namespace") or cns_deploy.DEFAULT_K8S_NAMESPACE)
         postgres_mode = str(spec.get("postgres_mode") or "bundled")
-        allow_llm_https_egress = bool(spec.get("allow_llm_https_egress", False))
+        allow_llm_https_egress = _parse_strict_bool(
+            spec.get("allow_llm_https_egress"), "allow_llm_https_egress", default=False
+        )
 
         yaml_text = spec.get("manifests")
         if yaml_text is None:
@@ -320,8 +346,10 @@ class K8sDeployTarget:
                 storage_class=spec.get("storage_class"),
                 secrets_mode=str(spec.get("secrets_mode") or "k8s-secret"),
                 secret_name=str(spec.get("secret_name") or cns_deploy.DEFAULT_SECRET_NAME),
-                create_namespace=bool(spec.get("create_namespace", False)),
-                replicas=int(spec.get("replicas") or 1),
+                create_namespace=_parse_strict_bool(
+                    spec.get("create_namespace"), "create_namespace", default=False
+                ),
+                replicas=_parse_strict_replicas(spec.get("replicas"), default=1),
                 release_name=str(spec.get("release_name") or cns_deploy.DEFAULT_RELEASE_NAME),
                 allow_llm_https_egress=allow_llm_https_egress,
             )
@@ -341,8 +369,10 @@ class K8sDeployTarget:
         fmt = str(spec.get("format") or "manifests")
         if fmt not in ("manifests", "values"):
             raise ValueError(f"invalid k8s format {fmt!r}; expected 'manifests' or 'values'")
-        allow_llm_https_egress = bool(spec.get("allow_llm_https_egress", False))
-        do_audit = bool(spec.get("audit", True))
+        allow_llm_https_egress = _parse_strict_bool(
+            spec.get("allow_llm_https_egress"), "allow_llm_https_egress", default=False
+        )
+        do_audit = _parse_strict_bool(spec.get("audit"), "audit", default=True)
 
         kwargs: dict[str, Any] = {
             "namespace": namespace,
@@ -354,8 +384,10 @@ class K8sDeployTarget:
             "storage_class": spec.get("storage_class"),
             "secrets_mode": str(spec.get("secrets_mode") or "k8s-secret"),
             "secret_name": str(spec.get("secret_name") or cns_deploy.DEFAULT_SECRET_NAME),
-            "create_namespace": bool(spec.get("create_namespace", False)),
-            "replicas": int(spec.get("replicas") or 1),
+            "create_namespace": _parse_strict_bool(
+                spec.get("create_namespace"), "create_namespace", default=False
+            ),
+            "replicas": _parse_strict_replicas(spec.get("replicas"), default=1),
             "release_name": str(spec.get("release_name") or cns_deploy.DEFAULT_RELEASE_NAME),
             "allow_llm_https_egress": allow_llm_https_egress,
         }
@@ -410,7 +442,9 @@ class K8sDeployTarget:
         cns_deploy = _import_cns_deploy()
         namespace = str(spec.get("namespace") or cns_deploy.DEFAULT_K8S_NAMESPACE)
         postgres_mode = str(spec.get("postgres_mode") or "bundled")
-        allow_llm_https_egress = bool(spec.get("allow_llm_https_egress", False))
+        allow_llm_https_egress = _parse_strict_bool(
+            spec.get("allow_llm_https_egress"), "allow_llm_https_egress", default=False
+        )
         ns_ok, ns_err = cns_deploy.validate_k8s_namespace(namespace)
 
         payload: dict[str, Any] = {
@@ -561,15 +595,35 @@ def discover_deploy_targets_with_diagnostics(
     built-in targets.
     """
     ensure_builtin_targets()
+    diagnostics: list[dict[str, str]] = []
     with _REGISTRY_LOCK:
         targets: dict[str, DeployTarget] = dict(_BUILTIN_TARGETS)
         sources: dict[str, str] = dict(_BUILTIN_SOURCES)
-        for name, target in _CUSTOM_TARGETS.items():
-            if name not in targets:
-                targets[name] = target
-                sources[name] = _CUSTOM_SOURCES.get(name, "custom")
+        custom_snapshot = list(_CUSTOM_TARGETS.items())
+        custom_sources = dict(_CUSTOM_SOURCES)
 
-    diagnostics: list[dict[str, str]] = []
+    for name, target in custom_snapshot:
+        if name in targets:
+            continue
+        try:
+            desc = validate_deploy_target(target)
+            if desc.name != name:
+                raise ValueError(
+                    f"custom target {name!r} mutated its name to {desc.name!r}"
+                )
+            if desc.name in _BUILTIN_TARGETS or desc.name in targets:
+                raise ValueError(
+                    f"custom target {desc.name!r} collides with already registered target"
+                )
+            targets[desc.name] = target
+            sources[desc.name] = custom_sources.get(name, "custom")
+        except Exception as exc:  # noqa: BLE001
+            diagnostics.append(
+                {
+                    "entry_point": f"custom:{name}",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
     if include_entry_points:
         loader = entry_points_loader or _load_entry_points
         try:
@@ -601,18 +655,21 @@ def discover_deploy_targets_with_diagnostics(
                 candidates = _resolve_entry_point_targets(loaded)
                 if not candidates:
                     raise ValueError("entry point returned no DeployTarget instances")
+                staged: dict[str, DeployTarget] = {}
                 for candidate in candidates:
                     desc = validate_deploy_target(candidate)
                     if desc.name in _BUILTIN_TARGETS:
                         raise ValueError(
                             f"entry point {ep_name!r} cannot shadow built-in target {desc.name!r}"
                         )
-                    if desc.name in targets:
+                    if desc.name in targets or desc.name in staged:
                         raise ValueError(
                             f"entry point {ep_name!r} collides with already registered target {desc.name!r}"
                         )
-                    targets[desc.name] = candidate
-                    sources[desc.name] = f"entry_point:{ep_name}"
+                    staged[desc.name] = candidate
+                for staged_name, staged_target in staged.items():
+                    targets[staged_name] = staged_target
+                    sources[staged_name] = f"entry_point:{ep_name}"
             except Exception as exc:  # noqa: BLE001
                 diagnostics.append(
                     {
@@ -687,8 +744,15 @@ def _effective_egress_policy(target: DeployTarget, spec: Mapping[str, Any]) -> s
     explicitly passes through the fail-closed egress gate.
     """
     base = str(getattr(target, "egress_policy", ""))
-    if getattr(target, "name", "") == "k8s" and bool(spec.get("allow_llm_https_egress", False)):
-        return "scoped_https"
+    if getattr(target, "name", "") == "k8s":
+        try:
+            allow_llm = _parse_strict_bool(
+                spec.get("allow_llm_https_egress"), "allow_llm_https_egress", default=False
+            )
+        except ValueError:
+            return "invalid"
+        if allow_llm:
+            return "scoped_https"
     return base
 
 
@@ -697,7 +761,7 @@ def dispatch_deploy_target(
     operation: str,
     spec: Mapping[str, Any] | None = None,
     *,
-    posture: str = "private_team",
+    posture: str = "private_may_publish",
     target_is_public: bool = False,
     contains_private_data: bool = False,
     allow_scoped_https: bool = False,

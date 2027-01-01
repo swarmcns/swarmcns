@@ -50,7 +50,7 @@ Thirty bounded TLC models (`60` paired Fixed + Buggy configs + `5` `*_IndInv.cfg
 
 ### 2. Lean 4 Finite Decision Matrices (`formal/lean/CnsFormal/`, `scripts/export_cns_tables_to_lean.py`)
 
-Live Python security, governance, and authorization tables auto-export into **131 Lean 4 modules with `1,124` public theorems** (`204` private, `1,328` total theorems, `0 sorry`, `0 axiom`, zero Mathlib, `131/131` live-exported from Python under `python3 -O` + `table_matches_model` AST ratchets; `130/131` emit explicit exhaustive match tables while `A2aProfileGateMatrix.lean` (`1/131`) binds its `8,192`-state domain to live `cns_a2a` helpers during export and verifies paired Lean definitions with `by rfl` to avoid an `8,192`-arm match table) and are checked for zero drift on every PR:
+Live Python security, governance, and authorization tables auto-export into **132 Lean 4 modules with `1,131` public theorems** (`204` private, `1,335` total theorems, `0 sorry`, `0 axiom`, zero Mathlib, `132/132` live-exported from Python under `python3 -O` + `table_matches_model` AST ratchets; `131/132` emit explicit exhaustive match tables while `A2aProfileGateMatrix.lean` (`1/132`) binds its `8,192`-state domain to live `cns_a2a` helpers during export and verifies paired Lean definitions with `by rfl` to avoid an `8,192`-arm match table) and are checked for zero drift on every PR:
 
 | Domain | Modules |
 | :--- | :--- |

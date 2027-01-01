@@ -3274,8 +3274,8 @@ def _build_deploy_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--posture",
         choices=("public", "private_may_publish", "private_team", "local_only"),
-        default="private_team",
-        help="Repository privacy posture checked by the PRIV-06 deploy gate.",
+        default=None,
+        help="Repository privacy posture checked by the PRIV-06 deploy gate (default: resolved from repo config, fail-closed to private_may_publish).",
     )
     p_run.add_argument("--target-is-public", action="store_true")
     p_run.add_argument("--contains-private-data", action="store_true")
@@ -3285,6 +3285,25 @@ def _build_deploy_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--json", action="store_true")
 
     return parser
+
+
+def _resolve_deploy_posture(explicit_posture: str | None) -> str:
+    """Resolve repository privacy posture fail-closed to ``private_may_publish``."""
+    if explicit_posture:
+        return explicit_posture
+    try:
+        try:
+            import cns_privacy  # noqa: PLC0415
+        except ImportError:
+            from . import cns_privacy  # type: ignore[no-redef]  # noqa: PLC0415
+        repo_root = _find_git_root(Path.cwd()) or Path.cwd()
+        resolved = cns_privacy.resolve_repo_posture(repo_root)
+        posture = str(resolved.get("posture") or "").strip()
+        if posture in ("public", "private_may_publish", "private_team", "local_only"):
+            return posture
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        return "private_may_publish"
+    return "private_may_publish"
 
 
 def _load_deploy_spi() -> Any:
@@ -3538,14 +3557,15 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
             if ns.allow_llm_https_egress:
                 spec["allow_llm_https_egress"] = True
 
+            resolved_posture = _resolve_deploy_posture(ns.posture)
             result = spi.dispatch_deploy_target(
                 ns.target,
                 ns.op,
                 spec,
-                posture=ns.posture,
+                posture=resolved_posture,
                 target_is_public=ns.target_is_public,
                 contains_private_data=ns.contains_private_data,
-                allow_scoped_https=ns.allow_scoped_https or ns.allow_llm_https_egress,
+                allow_scoped_https=ns.allow_scoped_https or (ns.target == "k8s" and ns.allow_llm_https_egress),
                 allow_unrestricted_egress=ns.allow_unrestricted_egress,
                 include_entry_points=not ns.no_entry_points,
             )

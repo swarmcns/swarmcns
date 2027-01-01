@@ -358,7 +358,7 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 
 ### Runbook 7 — Demo Project, Advanced Test Lab & 30-Second Collision Lab
 
-Explore the 16-epic **Demo Project**, inspect built-in card templates and loop blueprints, run the `$0.00` **3-tier `cns sim-scale`** (`100` OS procs → `1,000` virtual → `10,000` slope sweep + `--chaos`) and 8-suite **Advanced Test Lab** ([examples/advanced-test-lab/](examples/advanced-test-lab/README.md)), stress-test live multi-IDE coordination in a 30-second **Collision Lab**, or run SwarmCNS's static AST and formal verification checks (`131` Lean 4 modules / `1,328` theorems / `30` TLA+ models / `65` configs / `34` `$0` Sim-Lab scenarios) locally ([Verification Report](docs/VERIFICATION.md) · [Formal Verification Handbook](docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)).
+Explore the 16-epic **Demo Project**, inspect built-in card templates and loop blueprints, run the `$0.00` **3-tier `cns sim-scale`** (`100` OS procs → `1,000` virtual → `10,000` slope sweep + `--chaos`) and 8-suite **Advanced Test Lab** ([examples/advanced-test-lab/](examples/advanced-test-lab/README.md)), stress-test live multi-IDE coordination in a 30-second **Collision Lab**, or run SwarmCNS's static AST and formal verification checks (`132` Lean 4 modules / `1,335` theorems / `30` TLA+ models / `65` configs / `35` `$0` Sim-Lab scenarios) locally ([Verification Report](docs/VERIFICATION.md) · [Formal Verification Handbook](docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)).
 
 ```sh
 # 1. Tour the 16-epic Demo Project and inspect 28 card templates / 9 mandate templates / 24 loop blueprints (19 engineering + 5 vertical) / 4 starter workflows / 5 teams / 13 optional personas

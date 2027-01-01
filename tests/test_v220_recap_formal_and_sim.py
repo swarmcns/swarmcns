@@ -208,7 +208,7 @@ def test_assistant_knowledge_and_chat_cover_recap_anti_yolo_and_session_finder(t
 def test_verification_and_cli_docs_reflect_epic080_totals() -> None:
     ver = (ROOT / "docs" / "VERIFICATION.md").read_text(encoding="utf-8")
     for tok in (
-        "131 Lean 4 modules with `1,124` public theorems",
+        "132 Lean 4 modules with `1,131` public theorems",
         "RecapAndBriefGateMatrix.lean",
         "33` scenarios total",
         "recap_anti_yolo_and_session_finder",
@@ -229,7 +229,7 @@ def test_sim_template_and_catalog_count_parity() -> None:
     assert '"k8s", "recap"' in sim_src
     assert "35 total" in sim_src
     assert "recap=1" in sim_src
-    assert "all 34 scenarios" in sim_src
+    assert "all 35 scenarios" in sim_src
 
     hb61 = (ROOT / "docs" / "handbooks" / "HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS_HANDBOOK.md").read_text(encoding="utf-8")
     assert "check_v220_epic080_recap_and_brief_ratchet" not in hb61
@@ -240,8 +240,8 @@ def test_sim_template_and_catalog_count_parity() -> None:
     assert "129 FAQs" in readme
 
     qs = (ROOT / "QUICKSTART.md").read_text(encoding="utf-8")
-    assert "131` Lean 4 modules / `1,328` theorems" in qs
-    assert "34` `$0` Sim-Lab scenarios" in qs
+    assert "132` Lean 4 modules / `1,335` theorems" in qs
+    assert "35` `$0` Sim-Lab scenarios" in qs
     assert "129` Q&A" in qs
     assert "62 Operational Handbooks" in qs
     assert "3,947` keys" in qs
