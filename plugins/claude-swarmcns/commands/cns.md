@@ -4,7 +4,7 @@ description: Smart SwarmCNS cockpit — onboard new repos with cns init or rehyd
 
 # /cns — Smart SwarmCNS Cockpit
 
-**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback. Non-interactive shells may skip `~/.zshrc`; run `~/.cns/bin/cns --version` directly — do not list or glob `~/.cns/bin`.
 
 User goal / context (optional): `$ARGUMENTS`
 

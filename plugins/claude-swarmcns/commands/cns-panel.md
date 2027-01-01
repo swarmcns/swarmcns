@@ -5,7 +5,7 @@ license: Apache-2.0
 
 # /cns-panel — Multi-Round Dialectical Panel
 
-**CLI resolution:** Use the repo's configured `tool_path` wrapper or installed `cns` CLI (falling back to `python3 cns/epic.py` only in vendored repos).
+**CLI resolution:** Use the repo's configured `tool_path` wrapper or installed `cns` CLI (falling back to `python3 cns/epic.py` only in vendored repos). Non-interactive shells may skip `~/.zshrc`; run `~/.cns/bin/cns --version` directly — do not list or glob `~/.cns/bin`.
 
 Topic, format, or roster (optional): `$ARGUMENTS`
 

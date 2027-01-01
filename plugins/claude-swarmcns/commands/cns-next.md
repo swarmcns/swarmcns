@@ -4,7 +4,7 @@ description: Pick top ready SwarmCNS card, claim with owns_paths, implement clea
 
 # /cns-next — Execute Next Ready Card
 
-**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback. Non-interactive shells may skip `~/.zshrc`; run `~/.cns/bin/cns --version` directly — do not list or glob `~/.cns/bin`.
 
 Optional target card/epic: `$ARGUMENTS`
 

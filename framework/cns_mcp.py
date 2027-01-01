@@ -22,6 +22,7 @@ Security guarantees:
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import inspect
 import io
@@ -5440,13 +5441,34 @@ def _resolve_resource_viewer(
     return (eff_viewer, gate_excl, eff_bin_excl)
 
 
+def _with_repo_scan_scope(fn: Any) -> Any:
+    """Wrap an MCP tool helper in a re-entrant ``cns_privacy.repo_scan_scope()``."""
+    @functools.wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        with cns_privacy.repo_scan_scope():
+            return fn(*args, **kwargs)
+    return _wrapped
+
+
+def _with_search_request_scopes(fn: Any) -> Any:
+    """Wrap ``_tool_search_impl`` in both ``repo_scan_scope`` and read-only ``request_tree_memo``."""
+    @functools.wraps(fn)
+    def _wrapped(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+        with (
+            cns_privacy.repo_scan_scope(),
+            _cns_tree_index.request_tree_memo(server.repo_root, read_only=True),
+        ):
+            return fn(server, args)
+    return _wrapped
+
+
 def _tool_overview(
     server: "EosMcpServer",
     args: dict[str, Any],
     *,
     _for_resource: bool = False,
 ) -> dict[str, Any]:
-    with _mcp_request_sig_memo(is_http=bool(getattr(server, "is_http", False))):
+    with _mcp_request_sig_memo(is_http=bool(getattr(server, "is_http", False))), cns_privacy.repo_scan_scope():
         sec_ctx = _security_context(server.repo_root)
         exclude_private_req = _resolve_exclude_private_req(server, args, for_resource=_for_resource)
         eff_viewer = _resolve_server_viewer(
@@ -5472,6 +5494,7 @@ def _tool_overview(
         )
 
 
+@_with_repo_scan_scope
 def _tool_overview_impl(
     server: "EosMcpServer",
     args: dict[str, Any],
@@ -6442,10 +6465,15 @@ def _tool_card_read_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
 
 
 def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    with _mcp_request_sig_memo(is_http=bool(getattr(server, "is_http", False))):
+    with (
+        _mcp_request_sig_memo(is_http=bool(getattr(server, "is_http", False))),
+        cns_privacy.repo_scan_scope(),
+        _cns_tree_index.request_tree_memo(server.repo_root, read_only=True),
+    ):
         return _tool_search_impl(server, args)
 
 
+@_with_search_request_scopes
 def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     query = str(args["query"]).strip()
     if not query:
@@ -6463,6 +6491,8 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
         server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
     )
     private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
+    body_head_cap = int(getattr(_cns_tree_index, "_MAX_BODY_HEAD_CHARS", 1200))
+    truncated_card_keys: set[tuple[str, str]] = set()
     results: dict[str, Any] = {"query": query, "scope": scope}
 
     if scope in ("all", "cards", "decisions", "inbox"):
@@ -6621,6 +6651,14 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                     }
                     if tier != "local_self":
                         hit_row["peer_cannot_authorize_execution"] = True
+                    if (
+                        parsed_c is not None
+                        and ep_id_str
+                        and cid_str
+                        and len(re.sub(r"\s+", " ", str(getattr(parsed_c, "body", "") or "")).strip())
+                        > body_head_cap
+                    ):
+                        truncated_card_keys.add((ep_id_str, cid_str))
                     return hit_row
 
                 for it_key, it in pre_filtered_cards:
@@ -6634,6 +6672,7 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                         break
 
                 if len(card_hits) < limit and items_by_key:
+                    fts_ran_ok = False
                     try:
                         fts_hits = _cns_tree_index.search_fts(
                             server.repo_root,
@@ -6644,8 +6683,47 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                             limit=min(200, max(limit * 4, 40)),
                             read_only=True,
                         )
+                        fts_ran_ok = True
                     except Exception:  # noqa: BLE001 — fall back to metadata hits only on index error
                         fts_hits = []
+                    if fts_ran_ok:
+                        try:
+                            tree_snap = _cns_tree_index.get_repo_tree_snapshot(
+                                server.repo_root,
+                                include_evidence=False,
+                                read_only=True,
+                            )
+                            allowed_card_scopes = _cns_tree_index._viewer_allowed_scopes(
+                                eff_viewer, exclude_private=exclude_private
+                            )
+                            allow_priv_card_partition = any(s != "public" for s in allowed_card_scopes)
+                            epic_norm_sr = epic_filter.rstrip("/") if epic_filter else None
+                            epic_leaf_sr = Path(epic_norm_sr).name if epic_norm_sr else None
+                            for ti in tree_snap.items:
+                                if ti.kind != "card":
+                                    continue
+                                if ti.scope_id not in allowed_card_scopes:
+                                    continue
+                                if ti.is_private and not allow_priv_card_partition:
+                                    continue
+                                if (
+                                    epic_norm_sr
+                                    and ti.epic_id not in (epic_norm_sr, epic_leaf_sr)
+                                    and not str(ti.rel_path or "").rstrip("/").startswith(epic_norm_sr)
+                                ):
+                                    continue
+                                if not allow_priv_card_partition and (
+                                    _is_private_path_or_epic_ref(ti.epic_id, private_epic_ids, private_rel_prefixes)
+                                    or _is_private_path_or_epic_ref(ti.rel_path, private_epic_ids, private_rel_prefixes)
+                                ):
+                                    continue
+                                ti_key = (str(ti.epic_id), str(ti.item_id))
+                                if ti_key not in items_by_key:
+                                    continue
+                                if len(ti.body_head) >= body_head_cap:
+                                    truncated_card_keys.add(ti_key)
+                        except Exception:  # noqa: BLE001 — best-effort truncation accounting only
+                            pass
                     for fh in fts_hits:
                         if str(fh.get("kind") or "") != "card":
                             continue
@@ -6833,6 +6911,15 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
         searched_fields["cards"] = [
             "uid", "id", "title", "status", "lane", "tags", "owner", "agent", "contact", "org", "body_head"
         ]
+        results["cards_body_head_max_chars"] = body_head_cap
+        results["truncated_cards_count"] = len(truncated_card_keys)
+        results["cards_truncated"] = bool(truncated_card_keys)
+        results["searched_field_notes"] = {
+            "cards.body_head": (
+                f"First {body_head_cap:,} normalized chars of card body only; "
+                "use `cns_recall_related` for full-body recall."
+            )
+        }
     if scope in ("all", "decisions"):
         searched_fields["decisions"] = ["uid", "id", "title", "decision", "rationale"]
     if scope in ("all", "inbox"):
@@ -6841,13 +6928,27 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
         searched_fields["board"] = ["id", "author", "summary", "body", "refs", "tags"]
     results["searched_fields"] = searched_fields
     total_hits = sum(len(results.get(k) or ()) for k in ("cards", "decisions", "inbox", "board"))
+    trunc_n = len(truncated_card_keys)
     if total_hits == 0:
+        if trunc_n > 0:
+            results["hint"] = (
+                f"No matches found in indexed metadata or card body excerpts (`body_head` is capped at the first {body_head_cap:,} chars; "
+                f"{trunc_n} searched card(s) hit that preview cap). "
+                "Try `cns_recall_related` for full-body, semantic, and graph recall across cards, decisions, specs, and notes."
+            )
+        else:
+            results["hint"] = (
+                f"No matches found in indexed metadata or card body excerpts (`body_head` is capped at the first {body_head_cap:,} chars). "
+                "Try `cns_recall_related` for full-body, semantic, and graph recall across cards, decisions, specs, and notes."
+            )
+    elif trunc_n > 0:
         results["hint"] = (
-            "No matches found in indexed metadata or card body excerpts. "
-            "Try `cns_recall_related` for full-body, semantic, and graph recall across cards, decisions, specs, and notes."
+            f"{trunc_n} searched card(s) hit or exceeded the {body_head_cap:,}-char `body_head` preview cap. "
+            "For full-body, semantic, or graph-connected recall across specs and decisions, use `cns_recall_related`."
         )
     else:
         results["hint"] = (
+            f"Card body search uses a {body_head_cap:,}-char `body_head` preview cap. "
             "For full-body (beyond card header excerpt), semantic, or graph-connected recall across specs and decisions, "
             "use `cns_recall_related`."
         )

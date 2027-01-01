@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # /cns-design — Rigorous Multi-Critic Design Loop
 
-**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback. Non-interactive shells may skip `~/.zshrc`; run `~/.cns/bin/cns --version` directly — do not list or glob `~/.cns/bin`.
 
 Design, simplify, or audit a UI, workflow, API/schema, or existing surface with zero ceremony bloat.
 
