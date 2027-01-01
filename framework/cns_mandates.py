@@ -54,6 +54,11 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_config
 
 try:
+    import cns_tree_index as _cns_tree_index
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_tree_index as _cns_tree_index  # type: ignore[no-redef]
+
+try:
     import cns_v19_gates
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_v19_gates
@@ -1410,9 +1415,28 @@ def _extract_sop_policies(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
 
     specs_dir = root / "specs"
     if specs_dir.is_dir() and not specs_dir.is_symlink():
-        sop_cards = sorted(
-            set(specs_dir.glob("**/_cns/work/SOP-*.md")) | set(specs_dir.glob("**/_eos/work/SOP-*.md"))
-        )
+        sop_card_set: set[Path] = set()
+        _sop_skip = _cns_tree_index.COMMON_SCAN_SKIP_DIRS | _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES
+        for dirpath, dirnames, _filenames in os.walk(specs_dir, topdown=True, followlinks=False):
+            cur = Path(dirpath)
+            if cur.is_symlink():
+                dirnames[:] = []
+                continue
+            for meta_name in ("_cns", "_eos"):
+                work_dir = cur / meta_name / "work"
+                if work_dir.is_dir() and not (cur / meta_name).is_symlink() and not work_dir.is_symlink():
+                    try:
+                        with os.scandir(str(work_dir)) as it:
+                            for ent in it:
+                                if ent.name.startswith("SOP-") and ent.name.endswith(".md"):
+                                    sop_card_set.add(Path(ent.path))
+                    except OSError:
+                        pass
+            dirnames[:] = [
+                d for d in sorted(dirnames)
+                if d not in _sop_skip and d not in ("_cns", "_eos") and not (cur / d).is_symlink()
+            ]
+        sop_cards = sorted(sop_card_set)
         for sop_md in sop_cards:
             if sop_md.is_symlink():
                 errors.append(f"Refusing symlinked SOP card: {sop_md}")

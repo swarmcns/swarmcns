@@ -64,6 +64,11 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     _fcntl = None
 
+try:
+    import cns_tree_index as _cns_tree_index
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_tree_index as _cns_tree_index  # type: ignore[no-redef]
+
 from _atomic import atomic_write_json, atomic_write_text
 import cns_config
 import cns_security
@@ -217,18 +222,9 @@ DEFAULT_INBOX_POLL_INTERVAL_SECONDS = 60.0
 INTAKE_NOTICE_COALESCE_SECONDS = 10.0
 
 _GLOB_CHARS = frozenset("*?[")
-_SCAN_SKIP_DIRS = frozenset({
-    ".git",
+_SCAN_SKIP_DIRS = frozenset(_cns_tree_index.COMMON_SCAN_SKIP_DIRS) | frozenset({
     ".hg",
     ".svn",
-    ".venv",
-    "venv",
-    "node_modules",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".lake",
     ".cns-site",
     ".cns-chat",
     ".cns-board",
@@ -237,8 +233,6 @@ _SCAN_SKIP_DIRS = frozenset({
     ".eos-chat",
     ".eos-board",
     "_build",
-    "build",
-    "dist",
 })
 _EPIC_DIR_NUM_RE = re.compile(r"^EPIC_(\d+)(?:_|$)", re.IGNORECASE)
 _ARCHIVE_ID_RE = re.compile(r"^board-(\d{3,6})$")
@@ -2143,10 +2137,13 @@ def _resolve_next_archive_seq_unlocked(
     max_num = max_in_index
     adir = _archive_dir(bdir)
     if adir.is_dir():
-        for p in adir.rglob("board-*.jsonl"):
-            m = _ARCHIVE_ID_RE.match(p.stem)
-            if m:
-                max_num = max(max_num, int(m.group(1)))
+        for dirpath, dirnames, filenames in os.walk(adir, topdown=True, followlinks=False):
+            dirnames[:] = [d for d in dirnames if d not in _SCAN_SKIP_DIRS]
+            for fn in filenames:
+                if fn.startswith("board-") and fn.endswith(".jsonl"):
+                    m = _ARCHIVE_ID_RE.match(Path(fn).stem)
+                    if m:
+                        max_num = max(max_num, int(m.group(1)))
     return max_num + 1
 
 
@@ -6605,7 +6602,13 @@ def _resolve_archive_file_unlocked(bdir: Path, archive_id: str) -> Path:
     if direct.is_file():
         return direct
     if adir.is_dir():
-        for match in sorted(adir.rglob(f"{clean_id}.jsonl")):
+        target_name = f"{clean_id}.jsonl"
+        matches: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(adir, topdown=True, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SCAN_SKIP_DIRS)
+            if target_name in filenames:
+                matches.append(Path(dirpath) / target_name)
+        for match in sorted(matches):
             resolved = match.resolve()
             if str(resolved).startswith(str(adir) + os.sep) and resolved.is_file():
                 return resolved
@@ -8895,6 +8898,12 @@ def _scan_active_card_path_owners(root: Path) -> list[tuple[str, str, list[str]]
             cur = Path(dirpath)
             cns_work = cns_config.resolve_epic_meta_dir(cur) / "work"
             if cns_work.is_dir():
+                dirnames[:] = [
+                    d for d in dirnames
+                    if d not in skip
+                    and d not in ("_cns", "_eos")
+                    and d not in _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES
+                ]
                 epic_name = cur.name
                 try:
                     entries = sorted(
@@ -11727,18 +11736,29 @@ def _trust_security_sig(root: Path) -> tuple[Any, ...]:
     items.append(_path_lstat_sig(cns_dir))
     if cns_dir.is_dir() and not cns_dir.is_symlink():
         cns_entries: list[tuple[str, Any]] = []
-        for p in sorted(cns_dir.rglob("*")):
-            if "__pycache__" in p.parts:
-                continue
-            cns_entries.append((p.relative_to(cns_dir).as_posix(), _path_lstat_sig(p)))
+        for dirpath, dirnames, filenames in os.walk(cns_dir, topdown=True, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SCAN_SKIP_DIRS)
+            dp = Path(dirpath)
+            if dp != cns_dir:
+                cns_entries.append((dp.relative_to(cns_dir).as_posix(), _path_lstat_sig(dp)))
+            for fn in sorted(filenames):
+                fp = dp / fn
+                cns_entries.append((fp.relative_to(cns_dir).as_posix(), _path_lstat_sig(fp)))
+        cns_entries.sort(key=lambda pair: pair[0])
         items.append(tuple(cns_entries))
     cr_dir = root / ".cursor" / "rules"
     items.append(_path_lstat_sig(cr_dir))
     if cr_dir.is_dir() and not cr_dir.is_symlink():
-        cr_entries = [
-            (p.relative_to(cr_dir).as_posix(), _path_lstat_sig(p))
-            for p in sorted(cr_dir.rglob("*"))
-        ]
+        cr_entries: list[tuple[str, Any]] = []
+        for dirpath, dirnames, filenames in os.walk(cr_dir, topdown=True, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SCAN_SKIP_DIRS)
+            dp = Path(dirpath)
+            if dp != cr_dir:
+                cr_entries.append((dp.relative_to(cr_dir).as_posix(), _path_lstat_sig(dp)))
+            for fn in sorted(filenames):
+                fp = dp / fn
+                cr_entries.append((fp.relative_to(cr_dir).as_posix(), _path_lstat_sig(fp)))
+        cr_entries.sort(key=lambda pair: pair[0])
         items.append(tuple(cr_entries))
     return tuple(items)
 
@@ -12249,24 +12269,29 @@ def _load_archived_message_ids_unlocked(bdir: Path) -> set[str]:
     _reg = cns_storage.StoreRegistry.for_repo(bdir.parent)
     _prov = _reg.get_provider(cns_storage.DEFAULT_MOUNT)
     _viewer = cns_storage.ViewerContext.local_cli()
-    for p in adir.rglob("board-*.jsonl"):
-        try:
-            _raw_bytes, _ = _prov.read_local_path_bounded(p, viewer=_viewer)
-            for line in _raw_bytes.decode("utf-8", errors="replace").splitlines():
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    obj = json.loads(s)
-                    if isinstance(obj, dict) and obj.get("id"):
-                        mid = str(obj["id"])
-                        if mid not in seen_ids:
-                            seen_ids.add(mid)
-                            ordered_ids.append(mid)
-                except json.JSONDecodeError:
-                    continue
-        except Exception:  # noqa: BLE001
-            continue
+    for dirpath, dirnames, filenames in os.walk(adir, topdown=True, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in _SCAN_SKIP_DIRS]
+        for fn in filenames:
+            if not (fn.startswith("board-") and fn.endswith(".jsonl")):
+                continue
+            p = Path(dirpath) / fn
+            try:
+                _raw_bytes, _ = _prov.read_local_path_bounded(p, viewer=_viewer)
+                for line in _raw_bytes.decode("utf-8", errors="replace").splitlines():
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                        if isinstance(obj, dict) and obj.get("id"):
+                            mid = str(obj["id"])
+                            if mid not in seen_ids:
+                                seen_ids.add(mid)
+                                ordered_ids.append(mid)
+                    except json.JSONDecodeError:
+                        continue
+            except Exception:  # noqa: BLE001
+                continue
     # Persist bounded recent_ids.json so subsequent calls do zero rglob scans.
     try:
         _append_recent_archived_ids_unlocked(bdir, ordered_ids, force_seed=True)
@@ -15284,7 +15309,7 @@ def redeem_invite(
 
     root = resolve_primary_repo_root(repo_root)
     if cns_trust is not None:
-        security_report = cns_trust.verify_repo_security(root)
+        security_report = _get_cached_repo_security_report(root)
         if not security_report.get("ok", True) and not allow_unverified_repo:
             raise cns_trust.TamperedRepoError(
                 "Refusing team join: repository failed EOS supply-chain & security verification: "

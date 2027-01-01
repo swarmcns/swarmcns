@@ -61,6 +61,11 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_config
 
 try:
+    import cns_tree_index as _cns_tree_index
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_tree_index as _cns_tree_index  # type: ignore[no-redef]
+
+try:
     import cns_secret_patterns
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_secret_patterns
@@ -285,18 +290,9 @@ DEFAULT_PUBLIC_ROLE_EMAILS: frozenset[str] = frozenset({
 PRIVACY_HOOK_START = "# >>> eos-privacy-hook >>>"
 PRIVACY_HOOK_END = "# <<< eos-privacy-hook <<<"
 
-_SCAN_SKIP_DIRS = frozenset({
-    ".git",
+_SCAN_SKIP_DIRS = frozenset(_cns_tree_index.COMMON_SCAN_SKIP_DIRS) | frozenset({
     ".hg",
     ".svn",
-    ".venv",
-    "venv",
-    "node_modules",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".lake",
     ".cns-site",
     ".cns-board",
     ".cns-chat",
@@ -2138,9 +2134,23 @@ def _resolve_stream_epic_dir(raw_stream: dict[str, Any], root: Path) -> Path | N
         if any((cand / m / "EPIC.md").is_file() for m in ("_cns", "_eos")):
             return cand
         if kind in ("cns_epics", "epics_dir") and cand.is_dir():
-            for child in sorted(cand.rglob("EPIC.md")):
-                if child.parent.name in ("_cns", "_eos") and (child.parent / "work").is_dir():
-                    return child.parent.parent.resolve()
+            _found_epics: list[Path] = []
+            for dirpath, dirnames, filenames in os.walk(cand, topdown=True, followlinks=False):
+                cur = Path(dirpath)
+                if cur.is_symlink():
+                    dirnames[:] = []
+                    continue
+                if cur.name in ("_cns", "_eos") and "EPIC.md" in filenames and (cur / "work").is_dir():
+                    _found_epics.append(cur.parent.resolve())
+                    dirnames[:] = []
+                    continue
+                dirnames[:] = [
+                    d for d in sorted(dirnames)
+                    if d not in _SCAN_SKIP_DIRS and d not in _cns_tree_index.OPERATIONAL_PRUNE_SUBTREES
+                    and not (cur / d).is_symlink()
+                ]
+            if _found_epics:
+                return sorted(_found_epics, key=lambda p: p.as_posix())[0]
     return None
 
 
