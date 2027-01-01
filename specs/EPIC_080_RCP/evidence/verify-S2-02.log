@@ -1,0 +1,25 @@
+EOS Verification Receipt (v2.19.1)
+Card: S2-02
+Epic: EPIC_080_RCP
+Agent: worker-ui
+Git HEAD: 5fdd357dfc7302bd2c05628e0306abb50aeb1918
+Owned Files SHA-256: sha256:0d5fba5c339c5f0f837722b0ff66f751f048b461eb6a6820f167b12e89c628c3
+Writer Tool: antigravity
+Command: /usr/bin/python3 -m pytest -q tests/test_v220_recap_dashboard_ui.py
+Status: PASS
+Exit Code: 0
+Started (UTC): 2027-01-01T01:22:26Z
+Finished (UTC): 2027-01-01T01:22:27Z
+Duration (s): 0.748
+Receipt Schema: v2
+Claim Epoch: 1
+Command Argv JSON: ["/usr/bin/python3", "-m", "pytest", "-q", "tests/test_v220_recap_dashboard_ui.py"]
+Parsed Test Summary: 4 passed
+Holdout Gate: NONE
+
+--- STDOUT ---
+....                                                                     [100%]
+4 passed in 0.18s
+
+--- STDERR ---
+

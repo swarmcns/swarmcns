@@ -9,16 +9,16 @@
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
-| S2 | 0 | 3 | 0 | 0 | 0 | 0 | 0 | 3 |
+| S2 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
 | S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **1** | **3** | **0** | **3** | **0** | **0** | **0** | **7** |
+| **Total** | **1** | **0** | **0** | **6** | **0** | **0** | **0** | **7** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
 | 080_000_RCP_MASTER_ORCHESTRATION | 080_000_RCP_MASTER_ORCHESTRATION: 0 of 1 done | — | — | S3-01 |
-| 080_001_RCP_HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS | 080_001_RCP_HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS: 3 of 7 done | — | — | S1-01, S1-02, S1-03, S2-01, S2-02, S2-03, S3-01 |
+| 080_001_RCP_HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS | 080_001_RCP_HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS: 6 of 7 done | — | — | S1-01, S1-02, S1-03, S2-01, S2-02, S2-03, S3-01 |
 
 ## Cards
 
@@ -34,9 +34,9 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | CLI, MCP cns_recap (97 tools, core=20 frozen) & HTTP /api/recap, /api/workstreams, /api/sessions/find, /api/kanban.json | in_progress | — | — | — | — | S1-01, S1-02, S1-03 |
-| [S2-02](../work/S2-02.md) | Dashboard Recap Drawer, Anti-YOLO Attention UI, Active Workstreams strip, Graphs/Kanban UX fixes & 14-lang i18n | in_progress | — | — | — | — | S1-01, S1-02, S1-03 |
-| [S2-03](../work/S2-03.md) | Lean 4 #130, $0 Sim-Lab #33, AST ratchet, 60s disposable trial onboarding, Handbook #61 & docs/assistant sync | in_progress | — | — | — | — | S1-01, S1-02, S1-03 |
+| [S2-01](../work/S2-01.md) | CLI, MCP cns_recap (97 tools, core=20 frozen) & HTTP /api/recap, /api/workstreams, /api/sessions/find, /api/kanban.json | done | — | — | — | — | S1-01, S1-02, S1-03 |
+| [S2-02](../work/S2-02.md) | Dashboard Recap Drawer, Anti-YOLO Attention UI, Active Workstreams strip, Graphs/Kanban UX fixes & 14-lang i18n | done | — | — | — | — | S1-01, S1-02, S1-03 |
+| [S2-03](../work/S2-03.md) | Lean 4 #130, $0 Sim-Lab #33, AST ratchet, 60s disposable trial onboarding, Handbook #61 & docs/assistant sync | done | — | — | — | — | S1-01, S1-02, S1-03 |
 
 ### S3
 
