@@ -126,10 +126,11 @@ def test_docs_autonomy_ladder_runbook8_and_assistant_sync(tmp_path: Path) -> Non
     hb_ide = (ROOT / "docs" / "handbooks" / "IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md").read_text(encoding="utf-8")
     hb_wf = (ROOT / "docs" / "handbooks" / "WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md").read_text(encoding="utf-8")
 
-    for doc in (readme, quickstart):
-        assert "Choose Your Autonomy Level (Levels 0–5)" in doc
-        assert "/cns-autopilot" in doc
-    assert "examples/advanced-test-lab/README.md" in readme
+    capabilities = (ROOT / "docs" / "CAPABILITIES.md").read_text(encoding="utf-8")
+    assert "Choose Your Autonomy Level (Levels 0–5)" in quickstart
+    assert "/cns-autopilot" in quickstart
+    assert "docs/CAPABILITIES.md" in readme
+    assert "examples/advanced-test-lab/README.md" in capabilities
     assert "examples/advanced-test-lab/run_lab.py" in quickstart
     assert "cns_autopilot_report" in quickstart
     assert "autopilot report" in quickstart
@@ -144,17 +145,19 @@ def test_docs_autonomy_ladder_runbook8_and_assistant_sync(tmp_path: Path) -> Non
     assert "Zero-Tax" in hb_wf or "Orchestration" in hb_wf
     assert "autopilot report" in hb_ap
 
-    # Verify all 14 i18n front-door files keep clean Autonomy/Autopilot discoverability:
-    # README.* stays plain-English external-reader friendly; QUICKSTART.* carries CLI/MCP commands.
+    # Verify all 21 i18n front-door files keep clean Autonomy/Capabilities discoverability:
+    # README.* links to CAPABILITIES.md; CAPABILITIES.* links to advanced-test-lab; QUICKSTART.* carries CLI/MCP commands.
     i18n_dir = ROOT / "docs" / "i18n"
     for loc_path in sorted(i18n_dir.glob("*.md")):
         txt = loc_path.read_text(encoding="utf-8")
-        assert "/cns-autopilot" in txt, f"{loc_path.name} missing /cns-autopilot"
         if loc_path.name.startswith("QUICKSTART."):
+            assert "/cns-autopilot" in txt, f"{loc_path.name} missing /cns-autopilot"
             assert "cns_autopilot_report" in txt, f"{loc_path.name} missing cns_autopilot_report"
             assert "autopilot report" in txt, f"{loc_path.name} missing autopilot report"
-        else:
+        elif loc_path.name.startswith("CAPABILITIES."):
             assert "examples/advanced-test-lab/README.md" in txt, f"{loc_path.name} missing advanced-test-lab link"
+        else:
+            assert "docs/CAPABILITIES.md" in txt, f"{loc_path.name} missing docs/CAPABILITIES.md link"
 
     # $0 Chat Assistant queries
     repo = _init_repo(tmp_path, "assistant_ux")

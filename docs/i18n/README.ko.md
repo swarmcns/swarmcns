@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 8d02c01c586c13d5cbeaf9221b55f167c36a483a97285793d6e33b746f655b15 -->
+<!-- cns-i18n-source-sha256: 8fd84f197e341ccb77ca01a7983cfd2ac9a7827f0fadf2d2fd1f28597e8aa976 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중추신경계](../../docs/images/swarmcns-cover.png)
 
@@ -188,7 +188,7 @@ SwarmCNS는 기본적으로 일반 Git Markdown을 유지해 작은 저장소가
 
 ## `v2.19.1`의 새로운 기능
 
-- **실시간 중심 대시보드:** 개요 화면이 활성 및 최근 에픽을 바로 열며 **5m / 30m / 1h / 3h / 24h** 시간 창 선택, 활성 우선 정렬, 더 깔끔한 Sentinel 접기를 지원합니다([대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
+- **실시간 중심 대시보드 (`v2.19.1`):** 개요 화면이 활성 및 최근 에픽을 바로 열며 **5m / 30m / 1h / 3h / 24h** 시간 창 선택, 활성 우선 정렬, 더 깔끔한 Sentinel 접기를 지원합니다([대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
 - **양방향 채팅·보드 의사결정:** 소유자 주의 항목 드로어에서 대기 중인 결정을 답변·삭제·논의하고, IDE 훅에 활성 결정을 노출하며, 정리 과정에서 배포된 결정을 자동으로 비웁니다([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
 - **자율 규모 적응과 비용 추정:** 추적되는 Git diff 없이 안전한 로컬 임시 토폴로지 오버레이와 캐시 친화도를 활성화하고, 마이크로 스웜 드라이 런에 과거 평균 출력 기반 비용 추정치를 제공합니다([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
 

@@ -186,7 +186,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 ## What's New in `v2.19.1`
 
-- **Live-Now Dashboard Focus:** Overview opens directly on active and recent epics with a **5m / 30m / 1h / 3h / 24h** window selector, active-first ordering, and cleaner Sentinel folding ([Dashboard Tour](docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](CHANGELOG.md#2191--2026-12-31)).
+- **Live-Now Dashboard Focus (`v2.19.1`):** Overview opens directly on active and recent epics with a **5m / 30m / 1h / 3h / 24h** window selector, active-first ordering, and cleaner Sentinel folding ([Dashboard Tour](docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](CHANGELOG.md#2191--2026-12-31)).
 - **Two-Way Chat & Board Decisions:** Answer, drop, or discuss pending decisions inside the Owner Attention drawer, surface active decisions in IDE hooks, and auto-flush shipped decisions during cleanup ([`CHANGELOG.md#2191--2026-12-31`](CHANGELOG.md#2191--2026-12-31)).
 - **Autonomous Scale Adaptation & Cost Estimates:** Activates safe local ephemeral topology overlays and cache affinity with zero tracked Git diffs, plus historical average-output cost estimates on micro-swarm dry runs ([`CHANGELOG.md#2191--2026-12-31`](CHANGELOG.md#2191--2026-12-31)).
 

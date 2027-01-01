@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 8d02c01c586c13d5cbeaf9221b55f167c36a483a97285793d6e33b746f655b15 -->
+<!-- cns-i18n-source-sha256: 8fd84f197e341ccb77ca01a7983cfd2ac9a7827f0fadf2d2fd1f28597e8aa976 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — El sistema nervioso central para agentes de programación con IA](../../docs/images/swarmcns-cover.png)
 
@@ -188,7 +188,7 @@ Consulta todos los subcomandos, operaciones del tablero Metaswarm, comprobacione
 
 ## Novedades en `v2.19.1`
 
-- **Enfoque en tiempo real en el panel:** La vista general abre directamente en las épicas activas y recientes con un selector de ventana **5m / 30m / 1h / 3h / 24h**, ordenación prioritaria por actividad y un plegado más limpio de Sentinel ([Recorrido por el panel](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
+- **Enfoque en tiempo real en el panel (`v2.19.1`):** La vista general abre directamente en las épicas activas y recientes con un selector de ventana **5m / 30m / 1h / 3h / 24h**, ordenación prioritaria por actividad y un plegado más limpio de Sentinel ([Recorrido por el panel](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
 - **Decisiones bidireccionales entre chat y tablero:** Responde, descarta o debate decisiones pendientes dentro del panel de Atención del propietario, muestra decisiones activas en hooks de IDE y limpia automáticamente las decisiones ya enviadas ([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
 - **Adaptación autónoma de escala y estimación de costes:** Activa superposiciones locales efímeras de topología y afinidad de caché sin cambios rastreados en Git, además de estimaciones de coste basadas en el promedio histórico de salida en ensayos de microenjambres ([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
 

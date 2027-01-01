@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 8d02c01c586c13d5cbeaf9221b55f167c36a483a97285793d6e33b746f655b15 -->
+<!-- cns-i18n-source-sha256: 8fd84f197e341ccb77ca01a7983cfd2ac9a7827f0fadf2d2fd1f28597e8aa976 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Le système nerveux central des agents de code IA](../../docs/images/swarmcns-cover.png)
 
@@ -188,7 +188,7 @@ Consultez toutes les sous-commandes, opérations du tableau Metaswarm, vérifica
 
 ## Nouveautés de `v2.19.1`
 
-- **Tableau de bord centré sur l’activité en direct :** La vue d’ensemble ouvre directement sur les épiques actives et récentes avec un sélecteur **5m / 30m / 1h / 3h / 24h**, un tri actif-d’abord et un repliement plus propre de Sentinel ([Visite du tableau de bord](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
+- **Tableau de bord centré sur l’activité en direct (`v2.19.1`) :** La vue d’ensemble ouvre directement sur les épiques actives et récentes avec un sélecteur **5m / 30m / 1h / 3h / 24h**, un tri actif-d’abord et un repliement plus propre de Sentinel ([Visite du tableau de bord](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
 - **Décisions bidirectionnelles chat et tableau :** Répondez, abandonnez ou discutez des décisions en attente dans le tiroir Attention du propriétaire, exposez les décisions actives dans les hooks IDE et purgez automatiquement celles livrées lors du nettoyage ([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
 - **Adaptation autonome d’échelle et estimation des coûts :** Active des surcouches locales éphémères de topologie et d’affinité de cache sans diff Git suivi, ainsi que des estimations de coût basées sur la sortie moyenne historique lors des essais à blanc de micro-essaims ([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
 

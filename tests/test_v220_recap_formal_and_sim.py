@@ -235,9 +235,9 @@ def test_sim_template_and_catalog_count_parity() -> None:
     assert "check_v220_epic080_recap_and_brief_ratchet" not in hb61
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "FAQ (129 Q&A)" in readme
     assert "3,947 UI keys" in readme
     assert "129 FAQs" in readme
+    assert "docs/CAPABILITIES.md" in readme
 
     qs = (ROOT / "QUICKSTART.md").read_text(encoding="utf-8")
     assert "132` Lean 4 modules / `1,335` theorems" in qs

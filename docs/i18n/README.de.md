@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 8d02c01c586c13d5cbeaf9221b55f167c36a483a97285793d6e33b746f655b15 -->
+<!-- cns-i18n-source-sha256: 8fd84f197e341ccb77ca01a7983cfd2ac9a7827f0fadf2d2fd1f28597e8aa976 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Das zentrale Nervensystem für KI-Coding-Agenten](../../docs/images/swarmcns-cover.png)
 
@@ -188,7 +188,7 @@ Alle Unterbefehle, Metaswarm-Board-Operationen, Sandbox-Prüfungen und MCP-Serve
 
 ## Neu in `v2.19.1`
 
-- **Live-Fokus im Dashboard:** Die Übersicht öffnet direkt auf aktiven und aktuellen Epics mit einem **5m / 30m / 1h / 3h / 24h**-Zeitfenster, Aktiv-zuerst-Sortierung und saubererem Sentinel-Falten ([Dashboard-Tour](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
+- **Live-Fokus im Dashboard (`v2.19.1`):** Die Übersicht öffnet direkt auf aktiven und aktuellen Epics mit einem **5m / 30m / 1h / 3h / 24h**-Zeitfenster, Aktiv-zuerst-Sortierung und saubererem Sentinel-Falten ([Dashboard-Tour](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
 - **Zwei-Wege-Entscheidungen zwischen Chat & Board:** Beantworten, verwerfen oder besprechen Sie offene Entscheidungen direkt im Owner-Attention-Drawer, zeigen Sie aktive Entscheidungen in IDE-Hooks an und räumen Sie ausgelieferte Entscheidungen beim Aufräumen automatisch ab ([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
 - **Autonome Skalierungsanpassung & Kostenschätzungen:** Aktiviert sichere, lokale ephemere Topologie-Overlays und Cache-Affinität ohne getrackte Git-Diffs sowie Kostenschätzungen auf Basis historischer Durchschnittsausgaben bei Mikro-Swarm-Dry-Runs ([`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)).
 

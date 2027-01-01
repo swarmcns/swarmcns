@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 8d02c01c586c13d5cbeaf9221b55f167c36a483a97285793d6e33b746f655b15 -->
+<!-- cns-i18n-source-sha256: 8fd84f197e341ccb77ca01a7983cfd2ac9a7827f0fadf2d2fd1f28597e8aa976 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -188,7 +188,7 @@ SwarmCNS 默认坚持纯 Git Markdown，让小型仓库无需承担任何额外�
 
 ## `v2.19.1` 更新亮点
 
-- **聚焦实时的仪表盘总览：** 总览页面直接展示活跃与近期的任务集，提供 **5m / 30m / 1h / 3h / 24h** 时间窗口切换、活跃优先排序及更清爽的 Sentinel 折叠（[仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)）。
+- **聚焦实时的仪表盘总览（`v2.19.1`）：** 总览页面直接展示活跃与近期的任务集，提供 **5m / 30m / 1h / 3h / 24h** 时间窗口切换、活跃优先排序及更清爽的 Sentinel 折叠（[仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)）。
 - **对话与消息板双向决策：** 可在负责人待办抽屉内直接答复、丢弃或讨论待决事项，在 IDE 钩子中主动展示活跃决策，并在清理时自动归档已发布的决策（[`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)）。
 - **自主规模自适应与成本估算：** 自动启用安全的本地临时拓扑覆盖与缓存亲和策略（零已跟踪 Git 差异），并在微型集群预演中基于历史平均输出提供成本估算（[`CHANGELOG.md#2191--2026-12-31`](../../CHANGELOG.md#2191--2026-12-31)）。
 
