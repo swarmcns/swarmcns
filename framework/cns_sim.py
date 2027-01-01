@@ -6299,9 +6299,13 @@ def _scenario_recap_anti_yolo_and_session_finder(
     )
 
     # Completed epic that shipped plugins/herdr-swarmcns for FO-* auto-flush check.
+    from datetime import datetime as _dt, timezone as _tz  # noqa: PLC0415
+
+    today_iso = _dt.now(_tz.utc).strftime("%Y-%m-%d")
     ep_done_dir = repo / "specs" / "EPIC_002_HRD"
     epic_mod.init_epic(ep_done_dir, "EPIC_002_HRD", "Herdr Cockpit Mod Integration", light=False)
     ep_done = epic_mod.load_epic(ep_done_dir)
+    _sim_store_write(repo, "plugins/herdr-swarmcns/mod.py", "# shipped herdr mod\n")
     epic_mod.new_card(ep_done, "S1-01", "Ship Herdr v2 cockpit mod", "S1", owns_paths=["plugins/herdr-swarmcns/mod.py"])
     epic_mod.claim_card(ep_done, "S1-01", agent="sim-agent")
     epic_mod.release_card(ep_done, "S1-01", agent="sim-agent", status="done", note="Shipped")
@@ -6309,7 +6313,7 @@ def _scenario_recap_anti_yolo_and_session_finder(
         repo,
         "specs/EPIC_002_HRD/_cns/EPIC.md",
         "---\nid: EPIC_002_HRD\ntitle: Herdr Cockpit Mod Integration\nstatus: complete\n"
-        "scope: Ship plugins/herdr-swarmcns herdr-app integration\ncreated: '2026-12-20'\nupdated: '2026-12-30'\n---\n",
+        f"scope: Ship plugins/herdr-swarmcns herdr-app integration\ncreated: '2026-12-20'\nupdated: '{today_iso}'\n---\n",
     )
 
     # Private epic for PRIV-06 non-oracle isolation verification.
