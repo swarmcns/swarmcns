@@ -51,19 +51,22 @@ spec:
             - configMapRef:
                 name: {{ include "swarmcns.fullname" . }}-config
           env:
+            {{- $custodianSvc := printf "%s-enclaves-custodian" (include "swarmcns.fullname" .) -}}
+            {{- $ns := include "swarmcns.namespace" . }}
             - name: CNS_MCP_URL
               value: {{ printf "http://%s-cns-mcp:%d/mcp" (include "swarmcns.fullname" .) (int .Values.cnsMcp.service.port) | quote }}
-            - name: POSTGRES_USER
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecretName }}
-                  key: postgres_user
-                  optional: true
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecretName }}
-                  key: postgres_password
+            - name: CNS_ENC_CUSTODIAN_HOST
+              value: "0.0.0.0"
+            - name: CNS_ENC_CUSTODIAN_PORT
+              value: {{ .Values.enclavesCustodian.service.port | toString | quote }}
+            - name: CNS_ENC_CUSTODIAN_ALLOW_NON_LOOPBACK
+              value: "1"
+            - name: CNS_ENC_CUSTODIAN_STATE
+              value: {{ printf "%s/custodian_state.json" (trimSuffix "/" .Values.enclavesCustodian.persistence.mountPath) | quote }}
+            - name: CNS_ENC_CUSTODIAN_ALLOWED_HOSTS
+              value: {{ printf "%s,%s.%s.svc,%s.%s.svc.cluster.local" $custodianSvc $custodianSvc $ns $custodianSvc $ns | quote }}
+            - name: CNS_ENC_CUSTODIAN_ADMIN_TOKEN_FILE
+              value: "/etc/swarmcns/secrets/CNS_ENC_CUSTODIAN_ADMIN_TOKEN"
             - name: CNS_SIGNING_KEY_FILE
               value: "/etc/swarmcns/secrets/signing_key"
             {{- range $k, $v := .Values.enclavesCustodian.env }}
@@ -74,6 +77,8 @@ spec:
             - name: swarmcns-secrets
               mountPath: /etc/swarmcns/secrets
               readOnly: true
+            - name: custodian-data
+              mountPath: {{ .Values.enclavesCustodian.persistence.mountPath | quote }}
             - name: tmp
               mountPath: /tmp
           livenessProbe:
@@ -97,9 +102,16 @@ spec:
       volumes:
         - name: swarmcns-secrets
           secret:
-            secretName: {{ .Values.secrets.existingSecretName }}
+            secretName: {{ include "swarmcns.enclavesSecretName" . }}
             defaultMode: {{ .Values.secrets.secretDefaultMode }}
             optional: false
+        - name: custodian-data
+          {{- if .Values.enclavesCustodian.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "swarmcns.fullname" . }}-enclaves-custodian-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.enclavesCustodian.tmpSizeLimit | quote }}

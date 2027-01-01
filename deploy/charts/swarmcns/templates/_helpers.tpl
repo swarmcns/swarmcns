@@ -57,6 +57,10 @@ Fail-closed validation guard for single-namespace RFC-1123 naming and Postgres T
 {{- if not (has $secretsMode (list "k8s-secret" "external-secrets")) -}}
 {{- fail (printf "Invalid secrets.mode %q: must be k8s-secret or external-secrets." $secretsMode) -}}
 {{- end -}}
+{{- $secModeVal := int (default 256 .Values.secrets.secretDefaultMode) -}}
+{{- if or (lt $secModeVal 0) (gt $secModeVal 256) -}}
+{{- fail (printf "Invalid secrets.secretDefaultMode %d: must be between 0 and 256 (0400 octal)." $secModeVal) -}}
+{{- end -}}
 {{- if eq $secretsMode "external-secrets" -}}
 {{- $storeKind := default "" .Values.secrets.externalSecrets.secretStoreRef.kind -}}
 {{- if ne $storeKind "SecretStore" -}}
@@ -171,6 +175,25 @@ Resolve Postgres SSL mode based on postgres.mode.
 {{- if eq .Values.postgres.mode "external" -}}
 {{- .Values.postgres.external.sslMode | lower -}}
 {{- else -}}
-{{- "prefer" -}}
+{{- "disable" -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+Resolve per-component isolated Secret names derived from secrets.existingSecretName.
+*/}}
+{{- define "swarmcns.mcpSecretName" -}}
+{{- default (printf "%s-mcp" .Values.secrets.existingSecretName) .Values.secrets.mcpSecretName -}}
+{{- end -}}
+
+{{- define "swarmcns.campaignsSecretName" -}}
+{{- default (printf "%s-campaigns" .Values.secrets.existingSecretName) .Values.secrets.campaignsSecretName -}}
+{{- end -}}
+
+{{- define "swarmcns.enclavesSecretName" -}}
+{{- default (printf "%s-enclaves" .Values.secrets.existingSecretName) .Values.secrets.enclavesSecretName -}}
+{{- end -}}
+
+{{- define "swarmcns.postgresSecretName" -}}
+{{- default (printf "%s-postgres" .Values.secrets.existingSecretName) .Values.secrets.postgresSecretName -}}
 {{- end -}}

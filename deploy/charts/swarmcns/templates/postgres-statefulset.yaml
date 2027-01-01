@@ -101,7 +101,7 @@ spec:
             sizeLimit: {{ .Values.postgres.bundled.tmpSizeLimit | quote }}
         - name: swarmcns-secrets
           secret:
-            secretName: {{ .Values.secrets.existingSecretName }}
+            secretName: {{ include "swarmcns.postgresSecretName" . }}
             defaultMode: {{ .Values.secrets.secretDefaultMode }}
             optional: false
       {{- with .Values.postgres.bundled.nodeSelector }}

@@ -84,7 +84,7 @@ spec:
       volumes:
         - name: swarmcns-secrets
           secret:
-            secretName: {{ .Values.secrets.existingSecretName }}
+            secretName: {{ include "swarmcns.mcpSecretName" . }}
             defaultMode: {{ .Values.secrets.secretDefaultMode }}
             optional: false
         - name: cns-local-memory

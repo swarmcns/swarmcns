@@ -98,10 +98,17 @@ class TestAmbientEnvIsolationAndStaticAudit:
         es_raw = Path(es_res["output_path"]).read_text(encoding="utf-8")
         assert sentinel_a not in es_raw
         assert sentinel_b not in es_raw
-        es_doc = yaml.safe_load(es_raw)
-        secret_keys = [entry["secretKey"] for entry in es_doc["spec"]["data"]]
-        assert "GEMINI_API_KEY" in secret_keys
-        assert "CAMPAIGNS_LLM_API_KEY" in secret_keys
+        es_docs = _load_docs(es_raw)
+        assert len(es_docs) == 4
+        es_by_name = {d["metadata"]["name"]: d for d in es_docs}
+        for llm_sec_name in ("swarmcns-secrets-mcp", "swarmcns-secrets-campaigns"):
+            secret_keys = [entry["secretKey"] for entry in es_by_name[llm_sec_name]["spec"]["data"]]
+            assert "GEMINI_API_KEY" in secret_keys
+            assert "CAMPAIGNS_LLM_API_KEY" in secret_keys
+        for iso_sec_name in ("swarmcns-secrets-enclaves", "swarmcns-secrets-postgres"):
+            secret_keys = [entry["secretKey"] for entry in es_by_name[iso_sec_name]["spec"]["data"]]
+            assert "GEMINI_API_KEY" not in secret_keys
+            assert "CAMPAIGNS_LLM_API_KEY" not in secret_keys
 
         captured = capsys.readouterr()
         assert sentinel_a not in captured.out + captured.err
@@ -160,10 +167,19 @@ class TestOperatorLlmKeyFlags:
 
         out_path = Path(payload["output_path"])
         assert stat.S_IMODE(out_path.lstat().st_mode) == 0o600
-        doc = yaml.safe_load(out_path.read_text(encoding="utf-8"))
-        assert doc["stringData"]["GEMINI_API_KEY"] == secret_g
-        assert doc["stringData"]["CAMPAIGNS_LLM_API_KEY"] == secret_c
-        assert "UNRELATED_KEY" not in doc["stringData"]
+        docs = _load_docs(out_path.read_text(encoding="utf-8"))
+        assert len(docs) == 4
+        by_name = {d["metadata"]["name"]: d for d in docs}
+        for llm_sec_name in ("swarmcns-secrets-mcp", "swarmcns-secrets-campaigns"):
+            sd = by_name[llm_sec_name]["stringData"]
+            assert sd["GEMINI_API_KEY"] == secret_g
+            assert sd["CAMPAIGNS_LLM_API_KEY"] == secret_c
+            assert "UNRELATED_KEY" not in sd
+        for iso_sec_name in ("swarmcns-secrets-enclaves", "swarmcns-secrets-postgres"):
+            sd = by_name[iso_sec_name]["stringData"]
+            assert "GEMINI_API_KEY" not in sd
+            assert "CAMPAIGNS_LLM_API_KEY" not in sd
+            assert "UNRELATED_KEY" not in sd
         assert secret_ignored not in out_path.read_text(encoding="utf-8")
 
         state_raw = (out_path.parent / ".bootstrap_state.json").read_text(encoding="utf-8")
@@ -209,9 +225,13 @@ class TestOperatorLlmKeyFlags:
             llm_env_file=env_file,
         )
         assert res["llm_key_names"] == ["GEMINI_API_KEY", "CUSTOM_LLM_TOKEN"]
-        doc = yaml.safe_load(Path(res["output_path"]).read_text(encoding="utf-8"))
-        assert doc["stringData"]["GEMINI_API_KEY"] == "alpha-val"
-        assert doc["stringData"]["CUSTOM_LLM_TOKEN"] == "beta-val"
+        by_name = {d["metadata"]["name"]: d for d in _load_docs(Path(res["output_path"]).read_text(encoding="utf-8"))}
+        assert by_name["swarmcns-secrets-mcp"]["stringData"]["GEMINI_API_KEY"] == "alpha-val"
+        assert by_name["swarmcns-secrets-mcp"]["stringData"]["CUSTOM_LLM_TOKEN"] == "beta-val"
+        assert by_name["swarmcns-secrets-campaigns"]["stringData"]["GEMINI_API_KEY"] == "alpha-val"
+        assert by_name["swarmcns-secrets-campaigns"]["stringData"]["CUSTOM_LLM_TOKEN"] == "beta-val"
+        assert "GEMINI_API_KEY" not in by_name["swarmcns-secrets-enclaves"]["stringData"]
+        assert "CUSTOM_LLM_TOKEN" not in by_name["swarmcns-secrets-postgres"]["stringData"]
 
     def test_llm_key_file_default_and_named(
         self,
@@ -230,7 +250,11 @@ class TestOperatorLlmKeyFlags:
         assert res_default["llm_key_names"] == ["GEMINI_API_KEY"]
         p_def = Path(res_default["output_path"])
         assert stat.S_IMODE(p_def.lstat().st_mode) == 0o600
-        assert yaml.safe_load(p_def.read_text(encoding="utf-8"))["stringData"]["GEMINI_API_KEY"] == key_val
+        def_by_name = {d["metadata"]["name"]: d for d in _load_docs(p_def.read_text(encoding="utf-8"))}
+        assert def_by_name["swarmcns-secrets-mcp"]["stringData"]["GEMINI_API_KEY"] == key_val
+        assert def_by_name["swarmcns-secrets-campaigns"]["stringData"]["GEMINI_API_KEY"] == key_val
+        assert "GEMINI_API_KEY" not in def_by_name["swarmcns-secrets-enclaves"]["stringData"]
+        assert "GEMINI_API_KEY" not in def_by_name["swarmcns-secrets-postgres"]["stringData"]
 
         rc = cns_deploy.main_deploy(
             [
@@ -253,7 +277,11 @@ class TestOperatorLlmKeyFlags:
         assert payload["llm_key_names"] == ["CAMPAIGNS_LLM_API_KEY"]
         p_named = Path(payload["output_path"])
         assert stat.S_IMODE(p_named.lstat().st_mode) == 0o600
-        assert yaml.safe_load(p_named.read_text(encoding="utf-8"))["stringData"]["CAMPAIGNS_LLM_API_KEY"] == key_val
+        named_by_name = {d["metadata"]["name"]: d for d in _load_docs(p_named.read_text(encoding="utf-8"))}
+        assert named_by_name["swarmcns-secrets-mcp"]["stringData"]["CAMPAIGNS_LLM_API_KEY"] == key_val
+        assert named_by_name["swarmcns-secrets-campaigns"]["stringData"]["CAMPAIGNS_LLM_API_KEY"] == key_val
+        assert "CAMPAIGNS_LLM_API_KEY" not in named_by_name["swarmcns-secrets-enclaves"]["stringData"]
+        assert "CAMPAIGNS_LLM_API_KEY" not in named_by_name["swarmcns-secrets-postgres"]["stringData"]
 
     def test_external_secrets_mode_writes_placeholders_only_even_with_file_flag(
         self,
@@ -275,13 +303,19 @@ class TestOperatorLlmKeyFlags:
         assert stat.S_IMODE(out_path.lstat().st_mode) == 0o600
         raw_yaml = out_path.read_text(encoding="utf-8")
         assert raw_val not in raw_yaml
-        doc = yaml.safe_load(raw_yaml)
-        assert doc["kind"] == "ExternalSecret"
-        assert "stringData" not in doc
-        assert {
-            "secretKey": "GEMINI_API_KEY",
-            "remoteRef": {"key": "swarmcns/ext-sec/GEMINI_API_KEY"},
-        } in doc["spec"]["data"]
+        docs = _load_docs(raw_yaml)
+        assert len(docs) == 4
+        by_name = {d["metadata"]["name"]: d for d in docs}
+        for doc in docs:
+            assert doc["kind"] == "ExternalSecret"
+            assert "stringData" not in doc
+        for llm_sec_name in ("swarmcns-secrets-mcp", "swarmcns-secrets-campaigns"):
+            assert {
+                "secretKey": "GEMINI_API_KEY",
+                "remoteRef": {"key": "swarmcns/ext-sec/GEMINI_API_KEY"},
+            } in by_name[llm_sec_name]["spec"]["data"]
+        for iso_sec_name in ("swarmcns-secrets-enclaves", "swarmcns-secrets-postgres"):
+            assert all(e["secretKey"] != "GEMINI_API_KEY" for e in by_name[iso_sec_name]["spec"]["data"])
 
         key_file = tmp_path / "single.key"
         key_file.write_text(f"{raw_val}\n", encoding="utf-8")
@@ -294,11 +328,16 @@ class TestOperatorLlmKeyFlags:
         )
         raw_yaml2 = Path(res2["output_path"]).read_text(encoding="utf-8")
         assert raw_val not in raw_yaml2
-        doc2 = yaml.safe_load(raw_yaml2)
-        assert {
-            "secretKey": "CAMPAIGNS_LLM_API_KEY",
-            "remoteRef": {"key": "swarmcns/ext-sec-key/CAMPAIGNS_LLM_API_KEY"},
-        } in doc2["spec"]["data"]
+        docs2 = _load_docs(raw_yaml2)
+        assert len(docs2) == 4
+        by_name2 = {d["metadata"]["name"]: d for d in docs2}
+        for llm_sec_name in ("swarmcns-secrets-mcp", "swarmcns-secrets-campaigns"):
+            assert {
+                "secretKey": "CAMPAIGNS_LLM_API_KEY",
+                "remoteRef": {"key": "swarmcns/ext-sec-key/CAMPAIGNS_LLM_API_KEY"},
+            } in by_name2[llm_sec_name]["spec"]["data"]
+        for iso_sec_name in ("swarmcns-secrets-enclaves", "swarmcns-secrets-postgres"):
+            assert all(e["secretKey"] != "CAMPAIGNS_LLM_API_KEY" for e in by_name2[iso_sec_name]["spec"]["data"])
 
         captured = capsys.readouterr()
         assert raw_val not in captured.out + captured.err
@@ -742,15 +781,27 @@ class TestScopedLlmHttpsEgressAndValidate:
         )
         assert es_render.returncode == 0, es_render.stderr
         es_docs = [d for d in _load_docs(es_render.stdout) if d.get("kind") == "ExternalSecret"]
-        assert len(es_docs) == 1
-        assert {
-            "secretKey": "GEMINI_API_KEY",
-            "remoteRef": {"key": "swarmcns/helm-ns/GEMINI_API_KEY"},
-        } in es_docs[0]["spec"]["data"]
-        assert {
-            "secretKey": "CAMPAIGNS_LLM_API_KEY",
-            "remoteRef": {"key": "swarmcns/helm-ns/CAMPAIGNS_LLM_API_KEY"},
-        } in es_docs[0]["spec"]["data"]
+        assert len(es_docs) == 4
+        es_by_name = {d["metadata"]["name"]: d for d in es_docs}
+        assert set(es_by_name.keys()) == {
+            "swarmcns-secrets-mcp",
+            "swarmcns-secrets-campaigns",
+            "swarmcns-secrets-enclaves",
+            "swarmcns-secrets-postgres",
+        }
+        for llm_sec_name in ("swarmcns-secrets-mcp", "swarmcns-secrets-campaigns"):
+            assert {
+                "secretKey": "GEMINI_API_KEY",
+                "remoteRef": {"key": "swarmcns/helm-ns/GEMINI_API_KEY"},
+            } in es_by_name[llm_sec_name]["spec"]["data"]
+            assert {
+                "secretKey": "CAMPAIGNS_LLM_API_KEY",
+                "remoteRef": {"key": "swarmcns/helm-ns/CAMPAIGNS_LLM_API_KEY"},
+            } in es_by_name[llm_sec_name]["spec"]["data"]
+        for iso_sec_name in ("swarmcns-secrets-enclaves", "swarmcns-secrets-postgres"):
+            iso_keys = [entry["secretKey"] for entry in es_by_name[iso_sec_name]["spec"]["data"]]
+            assert "GEMINI_API_KEY" not in iso_keys
+            assert "CAMPAIGNS_LLM_API_KEY" not in iso_keys
 
         es_bad = subprocess.run(
             [

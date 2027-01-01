@@ -53,17 +53,17 @@ spec:
           env:
             - name: CNS_MCP_URL
               value: {{ printf "http://%s-cns-mcp:%d/mcp" (include "swarmcns.fullname" .) (int .Values.cnsMcp.service.port) | quote }}
-            - name: POSTGRES_USER
+            - name: CAMPAIGNS_STEWARD_HOST
+              value: "0.0.0.0"
+            - name: CAMPAIGNS_STEWARD_PORT
+              value: {{ .Values.campaignsSteward.service.port | toString | quote }}
+            - name: CAMPAIGNS_DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.secrets.existingSecretName }}
-                  key: postgres_user
-                  optional: true
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecretName }}
-                  key: postgres_password
+                  name: {{ include "swarmcns.campaignsSecretName" . }}
+                  key: database_url
+            - name: CAMPAIGNS_STEWARD_REQUIRE_PG_TLS
+              value: {{ ternary "true" "false" (eq .Values.postgres.mode "external") | quote }}
             - name: CNS_SIGNING_KEY_FILE
               value: "/etc/swarmcns/secrets/signing_key"
             {{- range $k, $v := .Values.campaignsSteward.env }}
@@ -74,6 +74,8 @@ spec:
             - name: swarmcns-secrets
               mountPath: /etc/swarmcns/secrets
               readOnly: true
+            - name: cns-local-memory
+              mountPath: /app/.cns-local
             - name: tmp
               mountPath: /tmp
           livenessProbe:
@@ -97,9 +99,13 @@ spec:
       volumes:
         - name: swarmcns-secrets
           secret:
-            secretName: {{ .Values.secrets.existingSecretName }}
+            secretName: {{ include "swarmcns.campaignsSecretName" . }}
             defaultMode: {{ .Values.secrets.secretDefaultMode }}
             optional: false
+        - name: cns-local-memory
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.campaignsSteward.localStateSizeLimit | quote }}
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.campaignsSteward.tmpSizeLimit | quote }}

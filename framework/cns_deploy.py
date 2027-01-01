@@ -94,7 +94,7 @@ DEFAULT_POSTGRES_RUN_AS_UID: int = 70
 DEFAULT_MCP_PROXY_PORT: int = 8766
 DEFAULT_MCP_INTERNAL_PORT: int = 18766
 DEFAULT_STEWARD_PORT: int = 8080
-DEFAULT_CUSTODIAN_PORT: int = 8081
+DEFAULT_CUSTODIAN_PORT: int = 8090
 DEFAULT_POSTGRES_PORT: int = 5432
 DEFAULT_REPO_ROOT_MOUNT: str = "/var/lib/swarmcns/repo"
 CLOUD_WORKER_DEFAULT_TTL_SECONDS: int = 14400
@@ -232,8 +232,18 @@ _CLOUD_INGRESS_CLASSES: frozenset[str] = frozenset(
     {"alb", "aws-alb", "gce", "gce-internal", "azure/application-gateway"}
 )
 _PG_URL_ENV_NAMES: frozenset[str] = frozenset(
-    {"DATABASE_URL", "POSTGRES_URL", "PGURL", "SWARMCNS_DATABASE_URL"}
+    {"DATABASE_URL", "CAMPAIGNS_DATABASE_URL", "POSTGRES_URL", "PGURL", "SWARMCNS_DATABASE_URL"}
 )
+_EXPLICIT_LLM_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "CAMPAIGNS_LLM_API_KEY",
+    }
+)
+_ISOLATED_NO_LLM_COMPONENTS: frozenset[str] = frozenset({"enclaves-custodian", "postgres"})
+_LLM_SECRET_COMPONENTS: frozenset[str] = frozenset({"cns-mcp", "campaigns-steward"})
 _PG_SSLMODE_ENV_NAMES: tuple[str, ...] = (
     "CNS_POSTGRES_SSLMODE",
     "SWARMCNS_POSTGRES_SSLMODE",
@@ -555,10 +565,40 @@ def _resolve_image_repo(image_registry: str | None, component: str = "cns-mcp") 
     return f"{_resolve_registry_prefix(image_registry)}/{component}"
 
 
+def _resolve_component_tag(
+    component_tag: str | None,
+    fallback_tag: str | None,
+    default_version: str,
+) -> str:
+    if isinstance(component_tag, str) and component_tag.strip():
+        return component_tag.strip()
+    if isinstance(fallback_tag, str) and fallback_tag.strip():
+        return fallback_tag.strip()
+    return default_version
+
+
+def _component_secret_names(base_secret_name: str) -> dict[str, str]:
+    return {
+        "cns-mcp": f"{base_secret_name}-mcp",
+        "campaigns-steward": f"{base_secret_name}-campaigns",
+        "enclaves-custodian": f"{base_secret_name}-enclaves",
+        "postgres": f"{base_secret_name}-postgres",
+    }
+
+
+def _is_llm_secret_key_name(key: str) -> bool:
+    upper = key.strip().upper()
+    return (
+        upper in _EXPLICIT_LLM_SECRET_KEYS
+        or upper.endswith("_API_KEY")
+        or upper.endswith("_LLM_API_KEY")
+    )
+
+
 def _validate_render_options(
     namespace: str,
     postgres_mode: str,
-    postgres_sslmode: str,
+    postgres_sslmode: str | None,
     external_postgres_url: str | None,
     secrets_mode: str,
     secret_name: str,
@@ -578,6 +618,8 @@ def _validate_render_options(
         )
     if not _RFC1123_LABEL_RE.fullmatch(secret_name):
         raise ValueError("secret_name must be a valid RFC-1123 DNS label")
+    if len(secret_name) + len("-campaigns") > 63:
+        raise ValueError("secret_name must be <= 53 characters to fit per-component secret suffixes")
     if not _RFC1123_LABEL_RE.fullmatch(release_name):
         raise ValueError("release_name must be a valid RFC-1123 DNS label")
     if isinstance(replicas, bool) or not isinstance(replicas, int) or replicas < 1:
@@ -591,13 +633,16 @@ def _validate_render_options(
                 raise ValueError(pg_err)
             _, parsed, _ = _parse_postgres_url(external_postgres_url)
             effective_sslmode = parsed["sslmodes"][0]
-        elif effective_sslmode not in ALLOWED_EXTERNAL_POSTGRES_SSLMODES:
-            raise ValueError(
-                "external postgres_mode requires postgres_sslmode in require, verify-ca, or verify-full"
-            )
+        else:
+            if not effective_sslmode:
+                effective_sslmode = "require"
+            if effective_sslmode not in ALLOWED_EXTERNAL_POSTGRES_SSLMODES:
+                raise ValueError(
+                    "external postgres_mode requires postgres_sslmode in require, verify-ca, or verify-full"
+                )
     else:
         if not effective_sslmode:
-            effective_sslmode = "prefer"
+            effective_sslmode = "disable"
     return effective_sslmode
 
 
@@ -605,10 +650,13 @@ def render_k8s_values(
     namespace: str = DEFAULT_K8S_NAMESPACE,
     *,
     postgres_mode: str = "bundled",
-    postgres_sslmode: str = "require",
+    postgres_sslmode: str | None = None,
     external_postgres_url: str | None = None,
     image_registry: str | None = None,
     image_tag: str | None = None,
+    mcp_image_tag: str | None = None,
+    steward_image_tag: str | None = None,
+    custodian_image_tag: str | None = None,
     storage_class: str | None = None,
     secrets_mode: str = "k8s-secret",
     secret_name: str = DEFAULT_SECRET_NAME,
@@ -629,7 +677,12 @@ def render_k8s_values(
         replicas,
         release_name,
     )
-    tag = image_tag.strip() if isinstance(image_tag, str) and image_tag.strip() else _get_cns_version()
+    default_version = _get_cns_version()
+    base_tag = image_tag.strip() if isinstance(image_tag, str) and image_tag.strip() else default_version
+    mcp_tag = _resolve_component_tag(mcp_image_tag, base_tag, default_version)
+    steward_tag = _resolve_component_tag(steward_image_tag, base_tag, default_version)
+    custodian_tag = _resolve_component_tag(custodian_image_tag, base_tag, default_version)
+    secret_names = _component_secret_names(secret_name)
     registry = _resolve_registry_prefix(image_registry)
     clean_storage_class = storage_class.strip() if isinstance(storage_class, str) else ""
 
@@ -665,6 +718,11 @@ def render_k8s_values(
         "secrets": {
             "mode": secrets_mode,
             "existingSecretName": secret_name,
+            "mcpSecretName": secret_names["cns-mcp"],
+            "campaignsSecretName": secret_names["campaigns-steward"],
+            "enclavesSecretName": secret_names["enclaves-custodian"],
+            "postgresSecretName": secret_names["postgres"],
+            "secretDefaultMode": 0o400,
         },
         "networkPolicy": {
             "enabled": True,
@@ -675,7 +733,7 @@ def render_k8s_values(
             "replicaCount": replicas,
             "image": {
                 "repository": "cns-mcp",
-                "tag": tag,
+                "tag": mcp_tag,
             },
             "service": {"port": DEFAULT_MCP_PROXY_PORT},
             "internalPort": DEFAULT_MCP_INTERNAL_PORT,
@@ -685,18 +743,28 @@ def render_k8s_values(
             "replicaCount": replicas,
             "image": {
                 "repository": "campaigns-steward",
-                "tag": tag,
+                "tag": steward_tag,
             },
             "service": {"port": DEFAULT_STEWARD_PORT},
+            "livenessProbe": {"path": "/healthz"},
+            "readinessProbe": {"path": "/readyz"},
         },
         "enclavesCustodian": {
             "enabled": True,
             "replicaCount": replicas,
             "image": {
                 "repository": "enclaves-custodian",
-                "tag": tag,
+                "tag": custodian_tag,
             },
             "service": {"port": DEFAULT_CUSTODIAN_PORT},
+            "livenessProbe": {"path": "/healthz"},
+            "readinessProbe": {"path": "/readyz"},
+            "persistence": {
+                "enabled": True,
+                "mountPath": "/data",
+                "storageClassName": clean_storage_class,
+                "size": "1Gi",
+            },
         },
         "postgres": {
             "mode": postgres_mode,
@@ -772,6 +840,7 @@ def _build_app_deployment(
     extra_volumes: list[dict[str, Any]] | None = None,
     liveness_path: str = "/health",
     readiness_path: str = "/readyz",
+    include_database_url: bool = True,
 ) -> dict[str, Any]:
     labels = _base_labels(component, release_name, version)
     selector_labels = {
@@ -786,17 +855,20 @@ def _build_app_deployment(
         {"name": "SWARMCNS_POSTGRES_SSLMODE", "value": effective_sslmode},
         {"name": "SWARMCNS_COMPONENT", "value": component},
         {"name": "SWARMCNS_SECRET_DIR", "value": "/etc/swarmcns/secrets"},
-        {
-            "name": "DATABASE_URL",
-            "valueFrom": {
-                "secretKeyRef": {
-                    "name": secret_name,
-                    "key": "database_url",
-                    "optional": False,
-                }
-            },
-        },
     ]
+    if include_database_url:
+        env.append(
+            {
+                "name": "DATABASE_URL",
+                "valueFrom": {
+                    "secretKeyRef": {
+                        "name": secret_name,
+                        "key": "database_url",
+                        "optional": False,
+                    }
+                },
+            }
+        )
     if extra_env:
         env.extend(extra_env)
 
@@ -816,7 +888,7 @@ def _build_app_deployment(
             "name": "secrets",
             "secret": {
                 "secretName": secret_name,
-                "defaultMode": 0o440,
+                "defaultMode": 0o400,
             },
         },
         {
@@ -1045,10 +1117,13 @@ def render_k8s_manifests(
     namespace: str = DEFAULT_K8S_NAMESPACE,
     *,
     postgres_mode: str = "bundled",
-    postgres_sslmode: str = "require",
+    postgres_sslmode: str | None = None,
     external_postgres_url: str | None = None,
     image_registry: str | None = None,
     image_tag: str | None = None,
+    mcp_image_tag: str | None = None,
+    steward_image_tag: str | None = None,
+    custodian_image_tag: str | None = None,
     storage_class: str | None = None,
     secrets_mode: str = "k8s-secret",
     secret_name: str = DEFAULT_SECRET_NAME,
@@ -1069,10 +1144,14 @@ def render_k8s_manifests(
         release_name,
     )
     version = _get_cns_version()
-    tag = image_tag.strip() if isinstance(image_tag, str) and image_tag.strip() else version
-    mcp_image = f"{_resolve_image_repo(image_registry, 'cns-mcp')}:{tag}"
-    steward_image = f"{_resolve_image_repo(image_registry, 'campaigns-steward')}:{tag}"
-    custodian_image = f"{_resolve_image_repo(image_registry, 'enclaves-custodian')}:{tag}"
+    base_tag = image_tag.strip() if isinstance(image_tag, str) and image_tag.strip() else version
+    mcp_tag = _resolve_component_tag(mcp_image_tag, base_tag, version)
+    steward_tag = _resolve_component_tag(steward_image_tag, base_tag, version)
+    custodian_tag = _resolve_component_tag(custodian_image_tag, base_tag, version)
+    secret_names = _component_secret_names(secret_name)
+    mcp_image = f"{_resolve_image_repo(image_registry, 'cns-mcp')}:{mcp_tag}"
+    steward_image = f"{_resolve_image_repo(image_registry, 'campaigns-steward')}:{steward_tag}"
+    custodian_image = f"{_resolve_image_repo(image_registry, 'enclaves-custodian')}:{custodian_tag}"
 
     docs: list[dict[str, Any]] = []
     if create_namespace:
@@ -1238,7 +1317,7 @@ def render_k8s_manifests(
             version=version,
             port=DEFAULT_MCP_PROXY_PORT,
             replicas=replicas,
-            secret_name=secret_name,
+            secret_name=secret_names["cns-mcp"],
             postgres_mode=postgres_mode,
             effective_sslmode=effective_sslmode,
             extra_env=[
@@ -1286,6 +1365,7 @@ def render_k8s_manifests(
     )
 
     # Workload 2: campaigns-steward
+    campaigns_secret = secret_names["campaigns-steward"]
     docs.append(
         _build_app_deployment(
             name="campaigns-steward",
@@ -1296,9 +1376,41 @@ def render_k8s_manifests(
             version=version,
             port=DEFAULT_STEWARD_PORT,
             replicas=replicas,
-            secret_name=secret_name,
+            secret_name=campaigns_secret,
             postgres_mode=postgres_mode,
             effective_sslmode=effective_sslmode,
+            liveness_path="/healthz",
+            readiness_path="/readyz",
+            extra_env=[
+                {"name": "CAMPAIGNS_STEWARD_HOST", "value": "0.0.0.0"},
+                {"name": "CAMPAIGNS_STEWARD_PORT", "value": str(DEFAULT_STEWARD_PORT)},
+                {
+                    "name": "CAMPAIGNS_DATABASE_URL",
+                    "valueFrom": {
+                        "secretKeyRef": {
+                            "name": campaigns_secret,
+                            "key": "database_url",
+                            "optional": False,
+                        }
+                    },
+                },
+                {
+                    "name": "CAMPAIGNS_STEWARD_REQUIRE_PG_TLS",
+                    "value": "true" if postgres_mode == "external" else "false",
+                },
+            ],
+            extra_volume_mounts=[
+                {
+                    "name": "cns-local-memory",
+                    "mountPath": "/app/.cns-local",
+                }
+            ],
+            extra_volumes=[
+                {
+                    "name": "cns-local-memory",
+                    "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"},
+                }
+            ],
         )
     )
     docs.append(
@@ -1313,6 +1425,28 @@ def render_k8s_manifests(
     )
 
     # Workload 3: enclaves-custodian
+    custodian_pvc_spec: dict[str, Any] = {
+        "accessModes": ["ReadWriteOnce"],
+        "resources": {"requests": {"storage": "1Gi"}},
+    }
+    if storage_class and storage_class.strip():
+        custodian_pvc_spec["storageClassName"] = storage_class.strip()
+    docs.append(
+        {
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": "enclaves-custodian-data",
+                "namespace": namespace,
+                "labels": _base_labels("enclaves-custodian", release_name, version),
+            },
+            "spec": custodian_pvc_spec,
+        }
+    )
+    custodian_allowed_hosts = (
+        f"enclaves-custodian,enclaves-custodian.{namespace}.svc,"
+        f"enclaves-custodian.{namespace}.svc.cluster.local"
+    )
     docs.append(
         _build_app_deployment(
             name="enclaves-custodian",
@@ -1323,9 +1457,35 @@ def render_k8s_manifests(
             version=version,
             port=DEFAULT_CUSTODIAN_PORT,
             replicas=replicas,
-            secret_name=secret_name,
+            secret_name=secret_names["enclaves-custodian"],
             postgres_mode=postgres_mode,
             effective_sslmode=effective_sslmode,
+            liveness_path="/healthz",
+            readiness_path="/readyz",
+            include_database_url=False,
+            extra_env=[
+                {"name": "CNS_ENC_CUSTODIAN_HOST", "value": "0.0.0.0"},
+                {"name": "CNS_ENC_CUSTODIAN_PORT", "value": str(DEFAULT_CUSTODIAN_PORT)},
+                {"name": "CNS_ENC_CUSTODIAN_ALLOW_NON_LOOPBACK", "value": "1"},
+                {"name": "CNS_ENC_CUSTODIAN_STATE", "value": "/data/custodian_state.json"},
+                {"name": "CNS_ENC_CUSTODIAN_ALLOWED_HOSTS", "value": custodian_allowed_hosts},
+                {
+                    "name": "CNS_ENC_CUSTODIAN_ADMIN_TOKEN_FILE",
+                    "value": "/etc/swarmcns/secrets/CNS_ENC_CUSTODIAN_ADMIN_TOKEN",
+                },
+            ],
+            extra_volume_mounts=[
+                {
+                    "name": "custodian-data",
+                    "mountPath": "/data",
+                }
+            ],
+            extra_volumes=[
+                {
+                    "name": "custodian-data",
+                    "persistentVolumeClaim": {"claimName": "enclaves-custodian-data"},
+                }
+            ],
         )
     )
     docs.append(
@@ -1346,7 +1506,7 @@ def render_k8s_manifests(
                 namespace=namespace,
                 release_name=release_name,
                 version=version,
-                secret_name=secret_name,
+                secret_name=secret_names["postgres"],
                 storage_class=storage_class,
             )
         )
@@ -1727,6 +1887,32 @@ def _egress_rule_allows_tcp_443(rule: Mapping[str, Any]) -> bool:
     return False
 
 
+def _resolve_workload_component(doc: Mapping[str, Any], name: str) -> str:
+    metadata = doc.get("metadata") if isinstance(doc.get("metadata"), Mapping) else {}
+    labels = metadata.get("labels") if isinstance(metadata.get("labels"), Mapping) else {}
+    comp = labels.get("app.kubernetes.io/component")
+    if isinstance(comp, str) and comp.strip():
+        return comp.strip()
+    spec = doc.get("spec") if isinstance(doc.get("spec"), Mapping) else {}
+    tmpl = spec.get("template") if isinstance(spec.get("template"), Mapping) else {}
+    tmpl_meta = tmpl.get("metadata") if isinstance(tmpl.get("metadata"), Mapping) else {}
+    tmpl_labels = tmpl_meta.get("labels") if isinstance(tmpl_meta.get("labels"), Mapping) else {}
+    t_comp = tmpl_labels.get("app.kubernetes.io/component")
+    if isinstance(t_comp, str) and t_comp.strip():
+        return t_comp.strip()
+    stripped = name.strip()
+    if stripped in _ALL_KNOWN_COMPONENTS:
+        return stripped
+    for known in _ALL_KNOWN_COMPONENTS:
+        if stripped.endswith(f"-{known}"):
+            return known
+    return stripped
+
+
+def _is_valid_secret_mode(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, int) and 0 <= val <= 0o400
+
+
 def audit_k8s_manifests(
     yaml_text: str,
     *,
@@ -1796,6 +1982,8 @@ def audit_k8s_manifests(
         )
 
     saw_external_pg_tls = False
+    component_secret_refs: dict[str, set[str]] = {}
+    secret_docs_meta: list[tuple[str, str, str, str, str, list[str], bool]] = []
 
     for idx, raw_doc in enumerate(docs):
         if not isinstance(raw_doc, Mapping):
@@ -2175,7 +2363,38 @@ def audit_k8s_manifests(
                 }
             )
 
+        # Record Secret / ExternalSecret metadata for per-pod isolation checks.
+        if kind in ("Secret", "ExternalSecret"):
+            labels = metadata.get("labels") if isinstance(metadata.get("labels"), Mapping) else {}
+            secret_comp = str(labels.get("app.kubernetes.io/component") or "").strip()
+            secret_keys: list[str] = []
+            target_name = ""
+            has_data_from = False
+            if kind == "Secret":
+                sd = raw_doc.get("stringData") if isinstance(raw_doc.get("stringData"), Mapping) else {}
+                bd = raw_doc.get("data") if isinstance(raw_doc.get("data"), Mapping) else {}
+                secret_keys.extend(str(k) for k in sd.keys())
+                secret_keys.extend(str(k) for k in bd.keys())
+            else:
+                es_spec_meta = raw_doc.get("spec") if isinstance(raw_doc.get("spec"), Mapping) else {}
+                es_target = es_spec_meta.get("target") if isinstance(es_spec_meta.get("target"), Mapping) else {}
+                raw_tname = es_target.get("name")
+                if isinstance(raw_tname, str) and raw_tname.strip():
+                    target_name = raw_tname.strip()
+                es_data = es_spec_meta.get("data")
+                if isinstance(es_data, list):
+                    for entry in es_data:
+                        if isinstance(entry, Mapping) and isinstance(entry.get("secretKey"), str):
+                            secret_keys.append(entry["secretKey"])
+                es_data_from = es_spec_meta.get("dataFrom")
+                if es_data_from:
+                    has_data_from = True
+            secret_docs_meta.append(
+                (resource_id, kind, name, target_name, secret_comp, secret_keys, has_data_from)
+            )
+
         # Pod spec & container hardening checks
+        workload_component = _resolve_workload_component(raw_doc, name)
         for pod_spec in _extract_pod_specs(raw_doc):
             if pod_spec.get("automountServiceAccountToken") is not False:
                 app_secret_readonly_only = False
@@ -2217,6 +2436,100 @@ def audit_k8s_manifests(
                     vname = str(vol.get("name") or "")
                     if _is_secret_volume(vol) and vname:
                         secret_vol_names.add(vname)
+                    secret_cfg = vol.get("secret")
+                    if isinstance(secret_cfg, Mapping):
+                        s_name = secret_cfg.get("secretName")
+                        if (
+                            isinstance(s_name, str)
+                            and s_name.strip()
+                            and workload_component in _ALL_KNOWN_COMPONENTS
+                        ):
+                            component_secret_refs.setdefault(workload_component, set()).add(s_name.strip())
+                        if "defaultMode" not in secret_cfg or not _is_valid_secret_mode(secret_cfg["defaultMode"]):
+                            dm = secret_cfg.get("defaultMode")
+                            app_secret_readonly_only = False
+                            findings.append(
+                                {
+                                    "check": "app_secret_readonly_only",
+                                    "severity": "error",
+                                    "resource": resource_id,
+                                    "message": (
+                                        f"Secret volume '{vname or '<unnamed>'}' defaultMode {dm!r} "
+                                        "must be explicitly set and <= 0o400 (256)"
+                                    ),
+                                }
+                            )
+                        s_items = secret_cfg.get("items")
+                        if isinstance(s_items, list):
+                            for item in s_items:
+                                if isinstance(item, Mapping) and "mode" in item:
+                                    im = item["mode"]
+                                    if not _is_valid_secret_mode(im):
+                                        app_secret_readonly_only = False
+                                        findings.append(
+                                            {
+                                                "check": "app_secret_readonly_only",
+                                                "severity": "error",
+                                                "resource": resource_id,
+                                                "message": (
+                                                    f"Secret volume '{vname or '<unnamed>'}' item mode {im!r} "
+                                                    "must be <= 0o400 (256)"
+                                                ),
+                                            }
+                                        )
+                    projected_cfg = vol.get("projected")
+                    if isinstance(projected_cfg, Mapping):
+                        sources = projected_cfg.get("sources")
+                        has_secret_src = False
+                        if isinstance(sources, list):
+                            for src in sources:
+                                if isinstance(src, Mapping) and isinstance(src.get("secret"), Mapping):
+                                    has_secret_src = True
+                                    ps_cfg = src["secret"]
+                                    ps_name = ps_cfg.get("name")
+                                    if (
+                                        isinstance(ps_name, str)
+                                        and ps_name.strip()
+                                        and workload_component in _ALL_KNOWN_COMPONENTS
+                                    ):
+                                        component_secret_refs.setdefault(workload_component, set()).add(
+                                            ps_name.strip()
+                                        )
+                                    ps_items = ps_cfg.get("items")
+                                    if isinstance(ps_items, list):
+                                        for item in ps_items:
+                                            if isinstance(item, Mapping) and "mode" in item:
+                                                im = item["mode"]
+                                                if not _is_valid_secret_mode(im):
+                                                    app_secret_readonly_only = False
+                                                    findings.append(
+                                                        {
+                                                            "check": "app_secret_readonly_only",
+                                                            "severity": "error",
+                                                            "resource": resource_id,
+                                                            "message": (
+                                                                f"Projected Secret volume '{vname or '<unnamed>'}' "
+                                                                f"item mode {im!r} must be <= 0o400 (256)"
+                                                            ),
+                                                        }
+                                                    )
+                        if has_secret_src and (
+                            "defaultMode" not in projected_cfg
+                            or not _is_valid_secret_mode(projected_cfg["defaultMode"])
+                        ):
+                            dm = projected_cfg.get("defaultMode")
+                            app_secret_readonly_only = False
+                            findings.append(
+                                {
+                                    "check": "app_secret_readonly_only",
+                                    "severity": "error",
+                                    "resource": resource_id,
+                                    "message": (
+                                        f"Projected Secret volume '{vname or '<unnamed>'}' defaultMode {dm!r} "
+                                        "must be explicitly set and <= 0o400 (256)"
+                                    ),
+                                }
+                            )
                     if "hostPath" in vol:
                         containers_hardened = False
                         findings.append(
@@ -2383,18 +2696,39 @@ def audit_k8s_manifests(
                                 }
                             )
 
+                env_from_list = container.get("envFrom")
+                if isinstance(env_from_list, list):
+                    for ef in env_from_list:
+                        if isinstance(ef, Mapping) and isinstance(ef.get("secretRef"), Mapping):
+                            sr_name = ef["secretRef"].get("name")
+                            if (
+                                isinstance(sr_name, str)
+                                and sr_name.strip()
+                                and workload_component in _ALL_KNOWN_COMPONENTS
+                            ):
+                                component_secret_refs.setdefault(workload_component, set()).add(sr_name.strip())
+
                 env_list = container.get("env")
                 if isinstance(env_list, list):
                     for env_entry in env_list:
                         if not isinstance(env_entry, Mapping):
                             continue
+                        val_from = env_entry.get("valueFrom")
+                        if isinstance(val_from, Mapping) and isinstance(val_from.get("secretKeyRef"), Mapping):
+                            skr_name = val_from["secretKeyRef"].get("name")
+                            if (
+                                isinstance(skr_name, str)
+                                and skr_name.strip()
+                                and workload_component in _ALL_KNOWN_COMPONENTS
+                            ):
+                                component_secret_refs.setdefault(workload_component, set()).add(skr_name.strip())
                         env_name = str(env_entry.get("name") or "")
                         env_val = env_entry.get("value")
                         if not isinstance(env_val, str):
                             continue
                         if env_name in _PG_URL_ENV_NAMES:
-                            url_ok, url_err = validate_external_postgres_url(env_val)
                             if postgres_mode == "external":
+                                url_ok, url_err = validate_external_postgres_url(env_val)
                                 if url_ok:
                                     saw_external_pg_tls = True
                                 else:
@@ -2407,16 +2741,6 @@ def audit_k8s_manifests(
                                             "message": f"{env_name} failed TLS validation: {url_err}",
                                         }
                                     )
-                            elif "sslmode=disable" in env_val.lower():
-                                postgres_tls_valid = False
-                                findings.append(
-                                    {
-                                        "check": "postgres_tls_valid",
-                                        "severity": "error",
-                                        "resource": c_res,
-                                        "message": f"{env_name} must not disable TLS",
-                                    }
-                                )
                         elif env_name in _PG_SSLMODE_ENV_NAMES and postgres_mode == "external":
                             mode_low = env_val.strip().lower()
                             if mode_low in ALLOWED_EXTERNAL_POSTGRES_SSLMODES:
@@ -2431,6 +2755,68 @@ def audit_k8s_manifests(
                                         "message": f"{env_name}='{env_val}' is invalid for external Postgres",
                                     }
                                 )
+
+    # Per-pod Secret isolation checks (enclaves-custodian and postgres must never share LLM Secrets or keys).
+    llm_secret_refs = set()
+    for llm_comp in _LLM_SECRET_COMPONENTS:
+        llm_secret_refs |= component_secret_refs.get(llm_comp, set())
+    isolated_secret_refs = set()
+    for iso_comp in _ISOLATED_NO_LLM_COMPONENTS:
+        iso_refs = component_secret_refs.get(iso_comp, set())
+        isolated_secret_refs |= iso_refs
+        shared = sorted(iso_refs & llm_secret_refs)
+        if shared:
+            app_secret_readonly_only = False
+            findings.append(
+                {
+                    "check": "app_secret_readonly_only",
+                    "severity": "error",
+                    "resource": f"secret-isolation/{iso_comp}",
+                    "message": (
+                        f"Component '{iso_comp}' must not share Secret(s) {shared} "
+                        "with cns-mcp or campaigns-steward"
+                    ),
+                }
+            )
+
+    for s_res_id, s_kind, s_name, s_target_name, s_comp, s_keys, s_has_data_from in secret_docs_meta:
+        candidate_names = [n for n in (s_name, s_target_name) if n]
+        is_isolated_target = s_comp in _ISOLATED_NO_LLM_COMPONENTS or any(
+            n in isolated_secret_refs
+            or n.endswith("-enclaves")
+            or n.endswith("-enclaves-custodian")
+            or n.endswith("-postgres")
+            for n in candidate_names
+        )
+        if not is_isolated_target:
+            continue
+        if s_has_data_from:
+            app_secret_readonly_only = False
+            findings.append(
+                {
+                    "check": "app_secret_readonly_only",
+                    "severity": "error",
+                    "resource": s_res_id,
+                    "message": (
+                        f"{s_kind} '{s_target_name or s_name}' for isolated component must not use "
+                        "spec.dataFrom bulk secret extraction"
+                    ),
+                }
+            )
+        bad_keys = sorted({k for k in s_keys if _is_llm_secret_key_name(k)})
+        if bad_keys:
+            app_secret_readonly_only = False
+            findings.append(
+                {
+                    "check": "app_secret_readonly_only",
+                    "severity": "error",
+                    "resource": s_res_id,
+                    "message": (
+                        f"{s_kind} '{s_target_name or s_name}' for isolated component must not contain "
+                        f"LLM API key(s): {', '.join(bad_keys)}"
+                    ),
+                }
+            )
 
     if postgres_mode == "external" and postgres_tls_valid and not saw_external_pg_tls:
         postgres_tls_valid = False
@@ -2857,6 +3243,8 @@ def init_k8s_secrets(
         )
     if not _RFC1123_LABEL_RE.fullmatch(secret_name):
         raise ValueError("secret_name must be a valid RFC-1123 DNS label")
+    if len(secret_name) + len("-campaigns") > 63:
+        raise ValueError("secret_name must be <= 53 characters to fit per-component secret suffixes")
     if not _SAFE_TOKEN_LABEL_RE.fullmatch(token_label):
         raise ValueError("token_label must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
     if token_profile not in VALID_TOKEN_PROFILES:
@@ -2944,6 +3332,7 @@ def init_k8s_secrets(
         state = _read_bootstrap_state(state_path, repo_root=base_dir)
         current_epoch = int(state.get("bootstrap_epoch", 0))
 
+        secret_names = _component_secret_names(secret_name)
         if target.exists() and not rotate:
             file_mode = stat.S_IMODE(target.lstat().st_mode) if os.name != "nt" else 0o600
             return {
@@ -2953,6 +3342,7 @@ def init_k8s_secrets(
                 "mode": mode,
                 "namespace": namespace,
                 "secret_name": secret_name,
+                "secret_names": secret_names,
                 "output_path": str(target),
                 "bootstrap_epoch": current_epoch,
                 "file_mode": oct(file_mode),
@@ -2969,6 +3359,8 @@ def init_k8s_secrets(
         raw_token: str | None = None
         token_fingerprint: str | None = None
         token_expires_at: str | None = None
+        cns_ver = _get_cns_version()
+        manifests: list[dict[str, Any]] = []
 
         if mode == "k8s-secret":
             raw_token = f"cns_mcp_{secrets.token_urlsafe(32)}"
@@ -2978,6 +3370,7 @@ def init_k8s_secrets(
             pg_password = secrets.token_urlsafe(32)
             signing_key = secrets.token_urlsafe(32)
             session_key = secrets.token_urlsafe(32)
+            custodian_admin_token = secrets.token_urlsafe(32)
 
             if postgres_mode == "external":
                 if external_postgres_url is not None:
@@ -2991,6 +3384,7 @@ def init_k8s_secrets(
                 db_url = (
                     f"postgresql://swarmcns:{pg_password}"
                     f"@postgres.{namespace}.svc.cluster.local:{DEFAULT_POSTGRES_PORT}/swarmcns"
+                    "?sslmode=disable"
                 )
 
             token_entry: dict[str, Any] = {
@@ -3023,94 +3417,165 @@ def init_k8s_secrets(
                 },
             }
 
-            string_data: dict[str, str] = {
+            mcp_string_data: dict[str, str] = {
                 "mcp_http_tokens.json": json.dumps(tokens_payload, indent=2) + "\n",
                 "database_url": db_url,
-                "postgres_user": pg_user,
-                "postgres_password": pg_password,
+                "signing_key": signing_key,
+                "session_signing_key": session_key,
+            }
+            campaigns_string_data: dict[str, str] = {
+                "database_url": db_url,
                 "signing_key": signing_key,
                 "session_signing_key": session_key,
             }
             for llm_k, llm_v in llm_secret_values.items():
-                string_data[llm_k] = llm_v
+                mcp_string_data[llm_k] = llm_v
+                campaigns_string_data[llm_k] = llm_v
 
-            manifest: dict[str, Any] = {
-                "apiVersion": "v1",
-                "kind": "Secret",
-                "type": "Opaque",
-                "metadata": {
-                    "name": secret_name,
-                    "namespace": namespace,
-                    "annotations": {
-                        "swarmcns.ai/bootstrap-epoch": str(new_epoch),
-                        "swarmcns.ai/managed-out-of-band": "true",
-                    },
-                    "labels": _base_labels("secrets", DEFAULT_RELEASE_NAME, _get_cns_version()),
-                },
-                "stringData": string_data,
+            enclaves_string_data: dict[str, str] = {
+                "CNS_ENC_CUSTODIAN_ADMIN_TOKEN": custodian_admin_token,
+                "signing_key": signing_key,
             }
-        else:
-            es_data: list[dict[str, Any]] = [
-                {
-                    "secretKey": "mcp_http_tokens.json",
-                    "remoteRef": {"key": f"swarmcns/{namespace}/mcp_http_tokens.json"},
-                },
-                {
-                    "secretKey": "database_url",
-                    "remoteRef": {"key": f"swarmcns/{namespace}/database_url"},
-                },
-                {
-                    "secretKey": "postgres_user",
-                    "remoteRef": {"key": f"swarmcns/{namespace}/postgres_user"},
-                },
-                {
-                    "secretKey": "postgres_password",
-                    "remoteRef": {"key": f"swarmcns/{namespace}/postgres_password"},
-                },
-                {
-                    "secretKey": "signing_key",
-                    "remoteRef": {"key": f"swarmcns/{namespace}/signing_key"},
-                },
-                {
-                    "secretKey": "session_signing_key",
-                    "remoteRef": {"key": f"swarmcns/{namespace}/session_signing_key"},
-                },
-            ]
-            for llm_k in resolved_llm_key_names:
-                es_data.append(
+            postgres_string_data: dict[str, str] = {
+                "postgres_user": pg_user,
+                "postgres_password": pg_password,
+            }
+
+            per_component_secrets = (
+                ("cns-mcp", secret_names["cns-mcp"], mcp_string_data),
+                ("campaigns-steward", secret_names["campaigns-steward"], campaigns_string_data),
+                ("enclaves-custodian", secret_names["enclaves-custodian"], enclaves_string_data),
+                ("postgres", secret_names["postgres"], postgres_string_data),
+            )
+            for comp, comp_secret_name, comp_data in per_component_secrets:
+                manifests.append(
                     {
-                        "secretKey": llm_k,
-                        "remoteRef": {"key": f"swarmcns/{namespace}/{llm_k}"},
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "type": "Opaque",
+                        "metadata": {
+                            "name": comp_secret_name,
+                            "namespace": namespace,
+                            "annotations": {
+                                "swarmcns.ai/bootstrap-epoch": str(new_epoch),
+                                "swarmcns.ai/managed-out-of-band": "true",
+                            },
+                            "labels": _base_labels(comp, DEFAULT_RELEASE_NAME, cns_ver),
+                        },
+                        "stringData": comp_data,
                     }
                 )
-            manifest = {
-                "apiVersion": "external-secrets.io/v1beta1",
-                "kind": "ExternalSecret",
-                "metadata": {
-                    "name": secret_name,
-                    "namespace": namespace,
-                    "annotations": {
-                        "swarmcns.ai/bootstrap-epoch": str(new_epoch),
-                        "swarmcns.ai/managed-out-of-band": "true",
-                    },
-                    "labels": _base_labels("secrets", DEFAULT_RELEASE_NAME, _get_cns_version()),
-                },
-                "spec": {
-                    "refreshInterval": "1h",
-                    "secretStoreRef": {
-                        "name": "REPLACE_WITH_SECRET_STORE",
-                        "kind": "SecretStore",
-                    },
-                    "target": {
-                        "name": secret_name,
-                        "creationPolicy": "Owner",
-                        "template": {"type": "Opaque"},
-                    },
-                    "data": es_data,
-                },
-            }
+        else:
+            llm_es_entries = [
+                {
+                    "secretKey": llm_k,
+                    "remoteRef": {"key": f"swarmcns/{namespace}/{llm_k}"},
+                }
+                for llm_k in resolved_llm_key_names
+            ]
+            per_component_es: tuple[tuple[str, str, list[dict[str, Any]]], ...] = (
+                (
+                    "cns-mcp",
+                    secret_names["cns-mcp"],
+                    [
+                        {
+                            "secretKey": "mcp_http_tokens.json",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/mcp_http_tokens.json"},
+                        },
+                        {
+                            "secretKey": "database_url",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/database_url"},
+                        },
+                        {
+                            "secretKey": "signing_key",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/signing_key"},
+                        },
+                        {
+                            "secretKey": "session_signing_key",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/session_signing_key"},
+                        },
+                        *llm_es_entries,
+                    ],
+                ),
+                (
+                    "campaigns-steward",
+                    secret_names["campaigns-steward"],
+                    [
+                        {
+                            "secretKey": "database_url",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/database_url"},
+                        },
+                        {
+                            "secretKey": "signing_key",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/signing_key"},
+                        },
+                        {
+                            "secretKey": "session_signing_key",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/session_signing_key"},
+                        },
+                        *llm_es_entries,
+                    ],
+                ),
+                (
+                    "enclaves-custodian",
+                    secret_names["enclaves-custodian"],
+                    [
+                        {
+                            "secretKey": "CNS_ENC_CUSTODIAN_ADMIN_TOKEN",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/CNS_ENC_CUSTODIAN_ADMIN_TOKEN"},
+                        },
+                        {
+                            "secretKey": "signing_key",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/signing_key"},
+                        },
+                    ],
+                ),
+                (
+                    "postgres",
+                    secret_names["postgres"],
+                    [
+                        {
+                            "secretKey": "postgres_user",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/postgres_user"},
+                        },
+                        {
+                            "secretKey": "postgres_password",
+                            "remoteRef": {"key": f"swarmcns/{namespace}/postgres_password"},
+                        },
+                    ],
+                ),
+            )
+            for comp, comp_secret_name, es_data in per_component_es:
+                manifests.append(
+                    {
+                        "apiVersion": "external-secrets.io/v1beta1",
+                        "kind": "ExternalSecret",
+                        "metadata": {
+                            "name": comp_secret_name,
+                            "namespace": namespace,
+                            "annotations": {
+                                "swarmcns.ai/bootstrap-epoch": str(new_epoch),
+                                "swarmcns.ai/managed-out-of-band": "true",
+                            },
+                            "labels": _base_labels(comp, DEFAULT_RELEASE_NAME, cns_ver),
+                        },
+                        "spec": {
+                            "refreshInterval": "1h",
+                            "secretStoreRef": {
+                                "name": "REPLACE_WITH_SECRET_STORE",
+                                "kind": "SecretStore",
+                            },
+                            "target": {
+                                "name": comp_secret_name,
+                                "creationPolicy": "Owner",
+                                "template": {"type": "Opaque"},
+                            },
+                            "data": es_data,
+                        },
+                    }
+                )
 
-        rendered_yaml = _yaml_safe_dump(manifest)
+        rendered_yaml = _yaml_safe_dump_all(manifests)
         _atomic_write_0600(target, rendered_yaml, repo_root=base_dir)
         manifest_sha256 = hashlib.sha256(rendered_yaml.encode("utf-8")).hexdigest()
         new_state = {
@@ -3119,6 +3584,7 @@ def init_k8s_secrets(
             "mode": mode,
             "namespace": namespace,
             "secret_name": secret_name,
+            "secret_names": secret_names,
             "postgres_mode": postgres_mode,
             "token_label": token_label if mode == "k8s-secret" else None,
             "token_fingerprint": token_fingerprint,
@@ -3135,6 +3601,7 @@ def init_k8s_secrets(
             "mode": mode,
             "namespace": namespace,
             "secret_name": secret_name,
+            "secret_names": secret_names,
             "output_path": str(target),
             "bootstrap_epoch": new_epoch,
             "file_mode": oct(file_mode),
@@ -3163,10 +3630,13 @@ def _build_deploy_parser() -> argparse.ArgumentParser:
     p_k8s = sub.add_parser("k8s", help="Render Helm values.yaml or standalone K8s manifests.")
     p_k8s.add_argument("--namespace", default=DEFAULT_K8S_NAMESPACE)
     p_k8s.add_argument("--postgres-mode", choices=VALID_POSTGRES_MODES, default="bundled")
-    p_k8s.add_argument("--postgres-sslmode", default="require")
+    p_k8s.add_argument("--postgres-sslmode", default=None)
     p_k8s.add_argument("--external-postgres-url", default=None)
     p_k8s.add_argument("--image-registry", default=None)
     p_k8s.add_argument("--image-tag", default=None)
+    p_k8s.add_argument("--mcp-image-tag", default=None)
+    p_k8s.add_argument("--steward-image-tag", default=None)
+    p_k8s.add_argument("--custodian-image-tag", default=None)
     p_k8s.add_argument("--storage-class", default=None)
     p_k8s.add_argument("--secrets-mode", choices=VALID_SECRET_MODES, default="k8s-secret")
     p_k8s.add_argument("--secret-name", default=DEFAULT_SECRET_NAME)
@@ -3256,6 +3726,9 @@ def _build_deploy_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--external-postgres-url", default=None)
     p_run.add_argument("--image-registry", default=None)
     p_run.add_argument("--image-tag", default=None)
+    p_run.add_argument("--mcp-image-tag", default=None)
+    p_run.add_argument("--steward-image-tag", default=None)
+    p_run.add_argument("--custodian-image-tag", default=None)
     p_run.add_argument("--storage-class", default=None)
     p_run.add_argument("--secrets-mode", choices=VALID_SECRET_MODES, default=None)
     p_run.add_argument("--secret-name", default=None)
@@ -3339,6 +3812,9 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
                         external_postgres_url=ns.external_postgres_url,
                         image_registry=ns.image_registry,
                         image_tag=ns.image_tag,
+                        mcp_image_tag=ns.mcp_image_tag,
+                        steward_image_tag=ns.steward_image_tag,
+                        custodian_image_tag=ns.custodian_image_tag,
                         storage_class=ns.storage_class,
                         secrets_mode=ns.secrets_mode,
                         secret_name=ns.secret_name,
@@ -3357,6 +3833,9 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
                     external_postgres_url=ns.external_postgres_url,
                     image_registry=ns.image_registry,
                     image_tag=ns.image_tag,
+                    mcp_image_tag=ns.mcp_image_tag,
+                    steward_image_tag=ns.steward_image_tag,
+                    custodian_image_tag=ns.custodian_image_tag,
                     storage_class=ns.storage_class,
                     secrets_mode=ns.secrets_mode,
                     secret_name=ns.secret_name,
@@ -3538,6 +4017,9 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
                 ("external_postgres_url", "external_postgres_url"),
                 ("image_registry", "image_registry"),
                 ("image_tag", "image_tag"),
+                ("mcp_image_tag", "mcp_image_tag"),
+                ("steward_image_tag", "steward_image_tag"),
+                ("custodian_image_tag", "custodian_image_tag"),
                 ("storage_class", "storage_class"),
                 ("secrets_mode", "secrets_mode"),
                 ("secret_name", "secret_name"),

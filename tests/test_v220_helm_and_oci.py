@@ -75,6 +75,7 @@ class TestHelmChartStructureAndInvariants:
         "campaigns-steward-deployment.yaml",
         "campaigns-steward-service.yaml",
         "enclaves-custodian-deployment.yaml",
+        "enclaves-custodian-pvc.yaml",
         "enclaves-custodian-service.yaml",
         "postgres-statefulset.yaml",
         "postgres-service.yaml",
@@ -120,8 +121,8 @@ class TestHelmChartStructureAndInvariants:
         assert csc["capabilities"]["drop"] == ["ALL"]
         assert csc["seccompProfile"]["type"] == "RuntimeDefault"
 
-        # 0440 octal = 288 decimal: readable by fsGroup 10001, not world-readable.
-        assert values["secrets"]["secretDefaultMode"] == 0o440
+        # 0400 octal = 256 decimal: owner read-only.
+        assert values["secrets"]["secretDefaultMode"] == 0o400
         assert values["secrets"]["mode"] == "k8s-secret"
         assert values["networkPolicy"]["enabled"] is True
         assert values["networkPolicy"]["allowLlmHttpsEgress"] is False
@@ -187,7 +188,13 @@ class TestHelmChartStructureAndInvariants:
             assert "livenessProbe:" in text, f"{rel} missing livenessProbe"
             assert "readinessProbe:" in text, f"{rel} missing readinessProbe"
             assert "resources:" in text, f"{rel} missing resources"
-            assert "secretName: {{ .Values.secrets.existingSecretName }}" in text, f"{rel} missing existingSecretName"
+            expected_secret_helper = {
+                "cns-mcp-deployment.yaml": 'include "swarmcns.mcpSecretName"',
+                "campaigns-steward-deployment.yaml": 'include "swarmcns.campaignsSecretName"',
+                "enclaves-custodian-deployment.yaml": 'include "swarmcns.enclavesSecretName"',
+                "postgres-statefulset.yaml": 'include "swarmcns.postgresSecretName"',
+            }[rel]
+            assert expected_secret_helper in text, f"{rel} missing isolated secret helper {expected_secret_helper}"
 
         values = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
         pg_pod_sc = values["postgres"]["bundled"]["podSecurityContext"]
@@ -237,6 +244,7 @@ class TestHelmChartStructureAndInvariants:
             "postgres_password",
             "signing_key",
             "session_signing_key",
+            "CNS_ENC_CUSTODIAN_ADMIN_TOKEN",
         )
         for key in canonical_keys:
             assert f"secretKey: {key}" in ext_secret_text, f"externalsecret.yaml missing canonical key {key}"

@@ -236,6 +236,7 @@ def test_render_k8s_manifests_bundled_passes_audit_and_contains_all_workloads() 
     assert ("NetworkPolicy", "swarmcns-default-isolation") in kinds_names
     assert ("Deployment", "cns-mcp") in kinds_names
     assert ("Deployment", "campaigns-steward") in kinds_names
+    assert ("PersistentVolumeClaim", "enclaves-custodian-data") in kinds_names
     assert ("Deployment", "enclaves-custodian") in kinds_names
     assert ("StatefulSet", "postgres") in kinds_names
     assert ("Service", "postgres") in kinds_names
@@ -248,29 +249,87 @@ def test_render_k8s_manifests_bundled_passes_audit_and_contains_all_workloads() 
     assert audit["decision"] == "allow_k8s_deploy"
     assert audit["findings"] == []
 
-    # Verify custom image registry, component images, unified ports, CNS_* envs, emptyDir, and Postgres UID 70.
+    # Verify custom image registry, component images, unified ports, CNS_* envs,
+    # per-pod isolated Secrets, defaultMode 0o400 (256), probes, PVC, and Postgres UID 70.
     mcp_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cns-mcp")
     assert mcp_dep["spec"]["replicas"] == 2
-    mcp_container = mcp_dep["spec"]["template"]["spec"]["containers"][0]
+    mcp_pod = mcp_dep["spec"]["template"]["spec"]
+    mcp_container = mcp_pod["containers"][0]
     assert mcp_container["image"] == "myregistry.azurecr.io/swarmcns/cns-mcp:v2.20.0"
     assert "args" not in mcp_container
+    mcp_secret_vol = next(v for v in mcp_pod["volumes"] if v["name"] == "secrets")
+    assert mcp_secret_vol["secret"]["secretName"] == "swarmcns-secrets-mcp"
+    assert mcp_secret_vol["secret"]["defaultMode"] == 0o400
     mcp_env = {e["name"]: e for e in mcp_container["env"]}
     assert mcp_env["CNS_NAMESPACE"]["value"] == "cns-prod"
+    assert mcp_env["CNS_POSTGRES_SSLMODE"]["value"] == "disable"
+    assert mcp_env["SWARMCNS_POSTGRES_SSLMODE"]["value"] == "disable"
     assert mcp_env["CNS_MCP_SERVICE_NAME"]["value"] == "cns-mcp"
     assert mcp_env["CNS_MCP_INTERNAL_PORT"]["value"] == "18766"
     assert mcp_env["CNS_MCP_LISTEN_PORT"]["value"] == "8766"
     assert mcp_env["CNS_REPO_ROOT"]["value"] == "/var/lib/swarmcns/repo"
     assert mcp_env["CNS_MCP_TOKENS_SECRET_PATH"]["value"] == "/etc/swarmcns/secrets/mcp_http_tokens.json"
     assert mcp_env["POD_NAMESPACE"]["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.namespace"
+    assert mcp_env["DATABASE_URL"]["valueFrom"]["secretKeyRef"]["name"] == "swarmcns-secrets-mcp"
     assert mcp_env["DATABASE_URL"]["valueFrom"]["secretKeyRef"]["key"] == "database_url"
     assert any(m["mountPath"] == "/var/lib/swarmcns/repo/.cns-local" for m in mcp_container["volumeMounts"])
 
     steward_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "campaigns-steward")
-    assert steward_dep["spec"]["template"]["spec"]["containers"][0]["image"] == "myregistry.azurecr.io/swarmcns/campaigns-steward:v2.20.0"
-    assert steward_dep["spec"]["template"]["spec"]["containers"][0]["ports"][0]["containerPort"] == 8080
+    steward_pod = steward_dep["spec"]["template"]["spec"]
+    steward_c = steward_pod["containers"][0]
+    assert steward_c["image"] == "myregistry.azurecr.io/swarmcns/campaigns-steward:v2.20.0"
+    assert steward_c["ports"][0]["containerPort"] == 8080
+    assert steward_c["livenessProbe"]["httpGet"]["path"] == "/healthz"
+    assert steward_c["readinessProbe"]["httpGet"]["path"] == "/readyz"
+    steward_secret_vol = next(v for v in steward_pod["volumes"] if v["name"] == "secrets")
+    assert steward_secret_vol["secret"]["secretName"] == "swarmcns-secrets-campaigns"
+    assert steward_secret_vol["secret"]["defaultMode"] == 256
+    steward_local_vol = next(v for v in steward_pod["volumes"] if v["name"] == "cns-local-memory")
+    assert steward_local_vol["emptyDir"] == {"medium": "Memory", "sizeLimit": "64Mi"}
+    assert any(m["mountPath"] == "/app/.cns-local" and m["name"] == "cns-local-memory" for m in steward_c["volumeMounts"])
+    steward_env = {e["name"]: e for e in steward_c["env"]}
+    assert steward_env["CAMPAIGNS_STEWARD_HOST"]["value"] == "0.0.0.0"
+    assert steward_env["CAMPAIGNS_STEWARD_PORT"]["value"] == "8080"
+    assert steward_env["CAMPAIGNS_DATABASE_URL"]["valueFrom"]["secretKeyRef"] == {
+        "name": "swarmcns-secrets-campaigns",
+        "key": "database_url",
+        "optional": False,
+    }
+    assert steward_env["CAMPAIGNS_STEWARD_REQUIRE_PG_TLS"]["value"] == "false"
+
+    custodian_pvc = next(
+        d for d in docs if d["kind"] == "PersistentVolumeClaim" and d["metadata"]["name"] == "enclaves-custodian-data"
+    )
+    assert custodian_pvc["metadata"]["namespace"] == "cns-prod"
+    assert custodian_pvc["spec"]["accessModes"] == ["ReadWriteOnce"]
+    assert custodian_pvc["spec"]["resources"]["requests"]["storage"] == "1Gi"
+    assert "storageClassName" not in custodian_pvc["spec"]
+
     custodian_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "enclaves-custodian")
-    assert custodian_dep["spec"]["template"]["spec"]["containers"][0]["image"] == "myregistry.azurecr.io/swarmcns/enclaves-custodian:v2.20.0"
-    assert custodian_dep["spec"]["template"]["spec"]["containers"][0]["ports"][0]["containerPort"] == 8081
+    custodian_pod = custodian_dep["spec"]["template"]["spec"]
+    custodian_c = custodian_pod["containers"][0]
+    assert custodian_c["image"] == "myregistry.azurecr.io/swarmcns/enclaves-custodian:v2.20.0"
+    assert custodian_c["ports"][0]["containerPort"] == 8090
+    assert custodian_c["livenessProbe"]["httpGet"]["path"] == "/healthz"
+    assert custodian_c["readinessProbe"]["httpGet"]["path"] == "/readyz"
+    custodian_secret_vol = next(v for v in custodian_pod["volumes"] if v["name"] == "secrets")
+    assert custodian_secret_vol["secret"]["secretName"] == "swarmcns-secrets-enclaves"
+    assert custodian_secret_vol["secret"]["defaultMode"] == 256
+    custodian_data_vol = next(v for v in custodian_pod["volumes"] if v["name"] == "custodian-data")
+    assert custodian_data_vol["persistentVolumeClaim"]["claimName"] == "enclaves-custodian-data"
+    assert any(m["mountPath"] == "/data" and m["name"] == "custodian-data" for m in custodian_c["volumeMounts"])
+    custodian_env = {e["name"]: e for e in custodian_c["env"]}
+    assert "DATABASE_URL" not in custodian_env
+    assert custodian_env["CNS_ENC_CUSTODIAN_HOST"]["value"] == "0.0.0.0"
+    assert custodian_env["CNS_ENC_CUSTODIAN_PORT"]["value"] == "8090"
+    assert custodian_env["CNS_ENC_CUSTODIAN_ALLOW_NON_LOOPBACK"]["value"] == "1"
+    assert custodian_env["CNS_ENC_CUSTODIAN_STATE"]["value"] == "/data/custodian_state.json"
+    assert custodian_env["CNS_ENC_CUSTODIAN_ALLOWED_HOSTS"]["value"] == (
+        "enclaves-custodian,enclaves-custodian.cns-prod.svc,enclaves-custodian.cns-prod.svc.cluster.local"
+    )
+    assert custodian_env["CNS_ENC_CUSTODIAN_ADMIN_TOKEN_FILE"]["value"] == (
+        "/etc/swarmcns/secrets/CNS_ENC_CUSTODIAN_ADMIN_TOKEN"
+    )
 
     pg_sts = next(d for d in docs if d["kind"] == "StatefulSet" and d["metadata"]["name"] == "postgres")
     pg_pod_sc = pg_sts["spec"]["template"]["spec"]["securityContext"]
@@ -280,7 +339,11 @@ def test_render_k8s_manifests_bundled_passes_audit_and_contains_all_workloads() 
     assert pg_pod_sc["fsGroup"] == 70
     assert pg_c_sc["runAsUser"] == 70
     assert pg_c_sc["runAsGroup"] == 70
+    pg_secret_vol = next(v for v in pg_sts["spec"]["template"]["spec"]["volumes"] if v["name"] == "secrets")
+    assert pg_secret_vol["secret"]["secretName"] == "swarmcns-secrets-postgres"
+    assert pg_secret_vol["secret"]["defaultMode"] == 256
     pg_env = {e["name"]: e for e in pg_sts["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert pg_env["POSTGRES_PASSWORD"]["valueFrom"]["secretKeyRef"]["name"] == "swarmcns-secrets-postgres"
     assert pg_env["POSTGRES_PASSWORD"]["valueFrom"]["secretKeyRef"]["key"] == "postgres_password"
     vct_spec = pg_sts["spec"]["volumeClaimTemplates"][0]["spec"]
     assert "storageClassName" not in vct_spec
@@ -314,9 +377,24 @@ def test_render_k8s_values_matches_helm_chart_schema_and_bare_semver() -> None:
     assert not rendered["cnsMcp"]["image"]["tag"].startswith("v")
     assert rendered["campaignsSteward"]["image"]["repository"] == "campaigns-steward"
     assert rendered["campaignsSteward"]["service"]["port"] == 8080
+    assert rendered["campaignsSteward"]["livenessProbe"] == {"path": "/healthz"}
+    assert rendered["campaignsSteward"]["readinessProbe"] == {"path": "/readyz"}
     assert rendered["enclavesCustodian"]["image"]["repository"] == "enclaves-custodian"
-    assert rendered["enclavesCustodian"]["service"]["port"] == 8081
+    assert rendered["enclavesCustodian"]["service"]["port"] == 8090
+    assert rendered["enclavesCustodian"]["livenessProbe"] == {"path": "/healthz"}
+    assert rendered["enclavesCustodian"]["readinessProbe"] == {"path": "/readyz"}
+    assert rendered["enclavesCustodian"]["persistence"] == {
+        "enabled": True,
+        "mountPath": "/data",
+        "storageClassName": "",
+        "size": "1Gi",
+    }
     assert rendered["secrets"]["existingSecretName"] == "custom-secret"
+    assert rendered["secrets"]["mcpSecretName"] == "custom-secret-mcp"
+    assert rendered["secrets"]["campaignsSecretName"] == "custom-secret-campaigns"
+    assert rendered["secrets"]["enclavesSecretName"] == "custom-secret-enclaves"
+    assert rendered["secrets"]["postgresSecretName"] == "custom-secret-postgres"
+    assert rendered["secrets"]["secretDefaultMode"] == 256
     assert rendered["postgres"]["external"]["host"] == "db.internal"
     assert rendered["postgres"]["external"]["port"] == 5433
     assert rendered["postgres"]["external"]["database"] == "appdb"
@@ -351,6 +429,9 @@ def test_render_k8s_manifests_external_omits_postgres_and_enforces_tls() -> None
     assert "MY_TOP_SECRET" not in yaml_text
     docs = _load_docs(yaml_text)
     assert all(not (d.get("kind") == "StatefulSet" and d.get("metadata", {}).get("name") == "postgres") for d in docs)
+    steward_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "campaigns-steward")
+    steward_env = {e["name"]: e for e in steward_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert steward_env["CAMPAIGNS_STEWARD_REQUIRE_PG_TLS"]["value"] == "true"
 
     audit = cns_deploy.audit_k8s_manifests(
         yaml_text, expected_namespace="ext-ns", postgres_mode="external"
@@ -705,18 +786,50 @@ def test_init_k8s_secrets_k8s_secret_mode_permissions_idempotency_and_rotation(t
     raw_yaml = secret_file.read_text(encoding="utf-8")
     # Plaintext bearer token MUST NEVER be persisted to disk.
     assert first["bearer_token"] not in raw_yaml
-    parsed = _load_docs(raw_yaml)[0]
-    assert parsed["kind"] == "Secret"
-    assert parsed["metadata"]["namespace"] == "alpha"
-    assert set(parsed["stringData"].keys()) == {
+    parsed_docs = _load_docs(raw_yaml)
+    assert len(parsed_docs) == 4
+    by_name = {d["metadata"]["name"]: d for d in parsed_docs}
+    assert set(by_name.keys()) == {
+        "swarmcns-secrets-mcp",
+        "swarmcns-secrets-campaigns",
+        "swarmcns-secrets-enclaves",
+        "swarmcns-secrets-postgres",
+    }
+    for doc in parsed_docs:
+        assert doc["kind"] == "Secret"
+        assert doc["metadata"]["namespace"] == "alpha"
+
+    mcp_sec = by_name["swarmcns-secrets-mcp"]
+    assert set(mcp_sec["stringData"].keys()) == {
         "mcp_http_tokens.json",
         "database_url",
-        "postgres_user",
-        "postgres_password",
         "signing_key",
         "session_signing_key",
     }
-    tokens_obj = json.loads(parsed["stringData"]["mcp_http_tokens.json"])
+    assert mcp_sec["stringData"]["database_url"].endswith("?sslmode=disable")
+
+    campaigns_sec = by_name["swarmcns-secrets-campaigns"]
+    assert set(campaigns_sec["stringData"].keys()) == {
+        "database_url",
+        "signing_key",
+        "session_signing_key",
+    }
+    assert campaigns_sec["stringData"]["database_url"].endswith("?sslmode=disable")
+
+    enclaves_sec = by_name["swarmcns-secrets-enclaves"]
+    assert set(enclaves_sec["stringData"].keys()) == {
+        "CNS_ENC_CUSTODIAN_ADMIN_TOKEN",
+        "signing_key",
+    }
+    assert enclaves_sec["stringData"]["CNS_ENC_CUSTODIAN_ADMIN_TOKEN"]
+
+    postgres_sec = by_name["swarmcns-secrets-postgres"]
+    assert set(postgres_sec["stringData"].keys()) == {
+        "postgres_user",
+        "postgres_password",
+    }
+
+    tokens_obj = json.loads(mcp_sec["stringData"]["mcp_http_tokens.json"])
     rec = tokens_obj["tokens"]["k8s-default"]
     assert rec["profile"] == "readonly"
     assert cns_mcp_http.profile_leq(rec["profile"], "readonly") is True
@@ -752,17 +865,38 @@ def test_init_k8s_secrets_external_secrets_mode_zero_raw_secrets(tmp_path: Path)
     assert res["bearer_token"] is None
     assert res["bootstrap_epoch"] == 1
     content = Path(res["output_path"]).read_text(encoding="utf-8")
-    parsed = _load_docs(content)[0]
-    assert parsed["kind"] == "ExternalSecret"
-    assert "stringData" not in parsed
+    parsed_docs = _load_docs(content)
+    assert len(parsed_docs) == 4
     assert "cns_mcp_" not in content
-    assert [entry["secretKey"] for entry in parsed["spec"]["data"]] == [
+    by_name = {d["metadata"]["name"]: d for d in parsed_docs}
+    assert set(by_name.keys()) == {
+        "swarmcns-secrets-mcp",
+        "swarmcns-secrets-campaigns",
+        "swarmcns-secrets-enclaves",
+        "swarmcns-secrets-postgres",
+    }
+    for doc in parsed_docs:
+        assert doc["kind"] == "ExternalSecret"
+        assert "stringData" not in doc
+
+    assert [e["secretKey"] for e in by_name["swarmcns-secrets-mcp"]["spec"]["data"]] == [
         "mcp_http_tokens.json",
         "database_url",
-        "postgres_user",
-        "postgres_password",
         "signing_key",
         "session_signing_key",
+    ]
+    assert [e["secretKey"] for e in by_name["swarmcns-secrets-campaigns"]["spec"]["data"]] == [
+        "database_url",
+        "signing_key",
+        "session_signing_key",
+    ]
+    assert [e["secretKey"] for e in by_name["swarmcns-secrets-enclaves"]["spec"]["data"]] == [
+        "CNS_ENC_CUSTODIAN_ADMIN_TOKEN",
+        "signing_key",
+    ]
+    assert [e["secretKey"] for e in by_name["swarmcns-secrets-postgres"]["spec"]["data"]] == [
+        "postgres_user",
+        "postgres_password",
     ]
 
 
@@ -1160,3 +1294,381 @@ def test_seeded_fuzz_audit_matches_gate_and_never_crashes() -> None:
         assert result["decision"] == expected_decision
         assert result["ok"] == (expected_decision == "allow_k8s_deploy")
         assert isinstance(result["findings"], list)
+
+
+# ---------------------------------------------------------------------------
+# 9. S2-07 / INB-20270101-008 4-Container Seam Parity Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_per_component_image_tags_and_fallbacks(capsys: pytest.CaptureFixture[str]) -> None:
+    vals = cns_deploy.render_k8s_values(
+        "tags-ns",
+        image_tag="2.30.0",
+        mcp_image_tag="2.31.1",
+        steward_image_tag="2.32.2",
+        custodian_image_tag="2.33.3",
+        storage_class="local-path",
+        as_dict=True,
+    )
+    assert isinstance(vals, dict)
+    assert vals["cnsMcp"]["image"]["tag"] == "2.31.1"
+    assert vals["campaignsSteward"]["image"]["tag"] == "2.32.2"
+    assert vals["enclavesCustodian"]["image"]["tag"] == "2.33.3"
+    assert vals["enclavesCustodian"]["persistence"]["storageClassName"] == "local-path"
+
+    # Partial override falls back to image_tag, then _get_cns_version().
+    vals_partial = cns_deploy.render_k8s_values(
+        "tags-ns",
+        image_tag="2.30.0",
+        custodian_image_tag="2.33.9",
+        as_dict=True,
+    )
+    assert isinstance(vals_partial, dict)
+    assert vals_partial["cnsMcp"]["image"]["tag"] == "2.30.0"
+    assert vals_partial["campaignsSteward"]["image"]["tag"] == "2.30.0"
+    assert vals_partial["enclavesCustodian"]["image"]["tag"] == "2.33.9"
+
+    rendered = cns_deploy.render_k8s_manifests(
+        "tags-ns",
+        image_tag="2.30.0",
+        mcp_image_tag="2.31.1",
+        custodian_image_tag="2.33.3",
+        storage_class="local-path",
+    )
+    docs = _load_docs(rendered)
+    images = {
+        d["metadata"]["name"]: d["spec"]["template"]["spec"]["containers"][0]["image"]
+        for d in docs
+        if d["kind"] == "Deployment"
+    }
+    assert images["cns-mcp"].endswith(":2.31.1")
+    assert images["campaigns-steward"].endswith(":2.30.0")
+    assert images["enclaves-custodian"].endswith(":2.33.3")
+    pvc = next(d for d in docs if d["kind"] == "PersistentVolumeClaim" and d["metadata"]["name"] == "enclaves-custodian-data")
+    assert pvc["spec"]["storageClassName"] == "local-path"
+
+    # CLI flags on `cns deploy k8s`
+    rc = cns_deploy.main_deploy(
+        [
+            "k8s",
+            "--namespace",
+            "tags-cli",
+            "--format",
+            "values",
+            "--image-tag",
+            "2.40.0",
+            "--mcp-image-tag",
+            "2.41.0",
+            "--steward-image-tag",
+            "2.42.0",
+            "--custodian-image-tag",
+            "2.43.0",
+        ]
+    )
+    assert rc == 0
+    cli_vals = _load_docs(capsys.readouterr().out)[0]
+    assert cli_vals["cnsMcp"]["image"]["tag"] == "2.41.0"
+    assert cli_vals["campaignsSteward"]["image"]["tag"] == "2.42.0"
+    assert cli_vals["enclavesCustodian"]["image"]["tag"] == "2.43.0"
+
+
+def test_bundled_sslmode_defaults_disable_and_external_defaults_require(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vals_bundled = cns_deploy.render_k8s_values("pg-ns", postgres_mode="bundled", as_dict=True)
+    assert isinstance(vals_bundled, dict)
+    assert vals_bundled["postgres"]["external"]["sslMode"] == "disable"
+
+    vals_ext = cns_deploy.render_k8s_values("pg-ns", postgres_mode="external", as_dict=True)
+    assert isinstance(vals_ext, dict)
+    assert vals_ext["postgres"]["external"]["sslMode"] == "require"
+
+    with pytest.raises(ValueError, match="postgres_sslmode"):
+        cns_deploy.render_k8s_values("pg-ns", postgres_mode="external", postgres_sslmode="disable")
+
+    bundled_docs = _load_docs(cns_deploy.render_k8s_manifests("pg-ns", postgres_mode="bundled"))
+    cm = next(d for d in bundled_docs if d["kind"] == "ConfigMap")
+    assert cm["data"]["CNS_POSTGRES_SSLMODE"] == "disable"
+    assert cm["data"]["SWARMCNS_POSTGRES_SSLMODE"] == "disable"
+
+    # Bundled audit allows sslmode=disable in DATABASE_URL env var.
+    for d in bundled_docs:
+        if d["kind"] == "Deployment" and d["metadata"]["name"] == "cns-mcp":
+            d["spec"]["template"]["spec"]["containers"][0]["env"].append(
+                {
+                    "name": "SWARMCNS_DATABASE_URL",
+                    "value": "postgresql://swarmcns:pw@postgres.pg-ns.svc.cluster.local:5432/swarmcns?sslmode=disable",
+                }
+            )
+    bundled_audit = cns_deploy.audit_k8s_manifests(
+        _dump_docs(bundled_docs), expected_namespace="pg-ns", postgres_mode="bundled"
+    )
+    assert bundled_audit["ok"] is True
+
+    # External audit stays fail-closed for sslmode=disable in CAMPAIGNS_DATABASE_URL.
+    ext_docs = _load_docs(cns_deploy.render_k8s_manifests("pg-ns", postgres_mode="external"))
+    for d in ext_docs:
+        if d["kind"] == "Deployment" and d["metadata"]["name"] == "campaigns-steward":
+            d["spec"]["template"]["spec"]["containers"][0]["env"].append(
+                {
+                    "name": "CAMPAIGNS_DATABASE_URL",
+                    "value": "postgresql://swarmcns:pw@pg.external:5432/swarmcns?sslmode=disable",
+                }
+            )
+    ext_audit = cns_deploy.audit_k8s_manifests(
+        _dump_docs(ext_docs), expected_namespace="pg-ns", postgres_mode="external"
+    )
+    assert ext_audit["ok"] is False
+    assert ext_audit["decision"] == "deny_external_postgres_without_tls"
+
+    # CLI --postgres-sslmode default is None so bundled emits disable.
+    rc = cns_deploy.main_deploy(["k8s", "--namespace", "pg-ns", "--format", "values"])
+    assert rc == 0
+    cli_vals = _load_docs(capsys.readouterr().out)[0]
+    assert cli_vals["postgres"]["external"]["sslMode"] == "disable"
+
+
+def test_audit_rejects_shared_secrets_isolated_llm_keys_and_loose_default_mode() -> None:
+    # (a) enclaves-custodian sharing Secret with cns-mcp fails app_secret_readonly_only.
+    docs_shared = _base_docs()
+    for d in docs_shared:
+        if d["kind"] == "Deployment" and d["metadata"]["name"] == "enclaves-custodian":
+            for v in d["spec"]["template"]["spec"]["volumes"]:
+                if v["name"] == "secrets":
+                    v["secret"]["secretName"] = "swarmcns-secrets-mcp"
+    res_shared = cns_deploy.audit_k8s_manifests(_dump_docs(docs_shared), expected_namespace="swarmcns")
+    assert res_shared["ok"] is False
+    assert res_shared["checks"]["app_secret_readonly_only"] is False
+    assert res_shared["decision"] == "deny_app_secret_write_access"
+
+    # (a2) postgres sharing Secret via secretKeyRef with campaigns-steward fails.
+    docs_pg_shared = _base_docs()
+    for d in docs_pg_shared:
+        if d["kind"] == "StatefulSet" and d["metadata"]["name"] == "postgres":
+            for e in d["spec"]["template"]["spec"]["containers"][0]["env"]:
+                if e["name"] == "POSTGRES_PASSWORD":
+                    e["valueFrom"]["secretKeyRef"]["name"] = "swarmcns-secrets-campaigns"
+    res_pg_shared = cns_deploy.audit_k8s_manifests(_dump_docs(docs_pg_shared), expected_namespace="swarmcns")
+    assert res_pg_shared["ok"] is False
+    assert res_pg_shared["checks"]["app_secret_readonly_only"] is False
+
+    # (b) Secret and ExternalSecret for enclaves-custodian/postgres with LLM keys fail.
+    for comp, sec_name, bad_key in (
+        ("enclaves-custodian", "swarmcns-secrets-enclaves", "GEMINI_API_KEY"),
+        ("enclaves-custodian", "swarmcns-secrets-enclaves", "OPENAI_API_KEY"),
+        ("enclaves-custodian", "swarmcns-secrets-enclaves", "ANTHROPIC_API_KEY"),
+        ("postgres", "swarmcns-secrets-postgres", "CAMPAIGNS_LLM_API_KEY"),
+        ("postgres", "swarmcns-secrets-postgres", "CUSTOM_API_KEY"),
+        ("enclaves-custodian", "swarmcns-secrets-enclaves", "PROVIDER_LLM_API_KEY"),
+    ):
+        docs_llm = _base_docs()
+        docs_llm.append(
+            {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {
+                    "name": sec_name,
+                    "namespace": "swarmcns",
+                    "labels": {"app.kubernetes.io/component": comp},
+                },
+                "stringData": {bad_key: "SHOULD_NOT_ECHO_VALUE"},
+            }
+        )
+        res_llm = cns_deploy.audit_k8s_manifests(_dump_docs(docs_llm), expected_namespace="swarmcns")
+        assert res_llm["ok"] is False, f"Expected failure for {comp}/{bad_key}"
+        assert res_llm["checks"]["app_secret_readonly_only"] is False
+        assert "SHOULD_NOT_ECHO_VALUE" not in json.dumps(res_llm)
+
+    docs_es_llm = _base_docs()
+    docs_es_llm.append(
+        {
+            "apiVersion": "external-secrets.io/v1beta1",
+            "kind": "ExternalSecret",
+            "metadata": {
+                "name": "swarmcns-secrets-enclaves",
+                "namespace": "swarmcns",
+                "labels": {"app.kubernetes.io/component": "enclaves-custodian"},
+            },
+            "spec": {
+                "secretStoreRef": {"name": "ns-store", "kind": "SecretStore"},
+                "data": [{"secretKey": "GEMINI_API_KEY", "remoteRef": {"key": "k"}}],
+            },
+        }
+    )
+    res_es_llm = cns_deploy.audit_k8s_manifests(_dump_docs(docs_es_llm), expected_namespace="swarmcns")
+    assert res_es_llm["ok"] is False
+    assert res_es_llm["checks"]["app_secret_readonly_only"] is False
+
+    # (c) Secret volume defaultMode > 0o400 (256) fails app_secret_readonly_only.
+    for bad_mode in (0o440, 0o644):
+        docs_dm = _base_docs()
+        for d in docs_dm:
+            if d["kind"] == "Deployment" and d["metadata"]["name"] == "cns-mcp":
+                for v in d["spec"]["template"]["spec"]["volumes"]:
+                    if v["name"] == "secrets":
+                        v["secret"]["defaultMode"] = bad_mode
+        res_dm = cns_deploy.audit_k8s_manifests(_dump_docs(docs_dm), expected_namespace="swarmcns")
+        assert res_dm["ok"] is False
+        assert res_dm["checks"]["app_secret_readonly_only"] is False
+        assert res_dm["decision"] == "deny_app_secret_write_access"
+
+    # Projected Secret volume defaultMode > 0o400 also fails.
+    docs_proj = _base_docs()
+    for d in docs_proj:
+        if d["kind"] == "Deployment" and d["metadata"]["name"] == "campaigns-steward":
+            d["spec"]["template"]["spec"]["volumes"].append(
+                {
+                    "name": "proj-sec",
+                    "projected": {
+                        "defaultMode": 0o440,
+                        "sources": [{"secret": {"name": "swarmcns-secrets-campaigns"}}],
+                    },
+                }
+            )
+    res_proj = cns_deploy.audit_k8s_manifests(_dump_docs(docs_proj), expected_namespace="swarmcns")
+    assert res_proj["ok"] is False
+    assert res_proj["checks"]["app_secret_readonly_only"] is False
+
+
+def test_verifier_p1_regressions_default_mode_items_externalsecret_and_helm_pg_alias() -> None:
+    import shutil
+
+    # P1-2a: Omitted defaultMode on Secret volume fails closed (K8s default is 0644).
+    docs_omit = _base_docs()
+    for d in docs_omit:
+        if d["kind"] == "Deployment" and d["metadata"]["name"] == "cns-mcp":
+            for v in d["spec"]["template"]["spec"]["volumes"]:
+                if v["name"] == "secrets":
+                    v["secret"].pop("defaultMode", None)
+    res_omit = cns_deploy.audit_k8s_manifests(_dump_docs(docs_omit), expected_namespace="swarmcns")
+    assert res_omit["ok"] is False
+    assert res_omit["checks"]["app_secret_readonly_only"] is False
+
+    # P1-2b: Secret volume items[*].mode > 0o400 fails closed.
+    docs_item = _base_docs()
+    for d in docs_item:
+        if d["kind"] == "Deployment" and d["metadata"]["name"] == "cns-mcp":
+            for v in d["spec"]["template"]["spec"]["volumes"]:
+                if v["name"] == "secrets":
+                    v["secret"]["items"] = [{"key": "signing_key", "path": "signing_key", "mode": 420}]
+    res_item = cns_deploy.audit_k8s_manifests(_dump_docs(docs_item), expected_namespace="swarmcns")
+    assert res_item["ok"] is False
+    assert res_item["checks"]["app_secret_readonly_only"] is False
+
+    # P1-2c: Projected Secret omitted defaultMode and items[*].mode > 0o400 fail closed.
+    docs_proj_omit = _base_docs()
+    for d in docs_proj_omit:
+        if d["kind"] == "Deployment" and d["metadata"]["name"] == "campaigns-steward":
+            d["spec"]["template"]["spec"]["volumes"].append(
+                {
+                    "name": "proj-sec-omit",
+                    "projected": {"sources": [{"secret": {"name": "swarmcns-secrets-campaigns"}}]},
+                }
+            )
+    res_po = cns_deploy.audit_k8s_manifests(_dump_docs(docs_proj_omit), expected_namespace="swarmcns")
+    assert res_po["ok"] is False
+    assert res_po["checks"]["app_secret_readonly_only"] is False
+
+    docs_proj_item = _base_docs()
+    for d in docs_proj_item:
+        if d["kind"] == "Deployment" and d["metadata"]["name"] == "campaigns-steward":
+            d["spec"]["template"]["spec"]["volumes"].append(
+                {
+                    "name": "proj-sec-item",
+                    "projected": {
+                        "defaultMode": 0o400,
+                        "sources": [
+                            {
+                                "secret": {
+                                    "name": "swarmcns-secrets-campaigns",
+                                    "items": [{"key": "signing_key", "path": "signing_key", "mode": 0o440}],
+                                }
+                            }
+                        ],
+                    },
+                }
+            )
+    res_pi = cns_deploy.audit_k8s_manifests(_dump_docs(docs_proj_item), expected_namespace="swarmcns")
+    assert res_pi["ok"] is False
+    assert res_pi["checks"]["app_secret_readonly_only"] is False
+
+    # P1-3a: ExternalSecret targeting isolated secret via spec.target.name carrying LLM key fails closed.
+    docs_es_target = _base_docs()
+    docs_es_target.append(
+        {
+            "apiVersion": "external-secrets.io/v1beta1",
+            "kind": "ExternalSecret",
+            "metadata": {"name": "es-generic-sync", "namespace": "swarmcns"},
+            "spec": {
+                "secretStoreRef": {"name": "ns-store", "kind": "SecretStore"},
+                "target": {"name": "swarmcns-secrets-enclaves"},
+                "data": [{"secretKey": "GEMINI_API_KEY", "remoteRef": {"key": "k"}}],
+            },
+        }
+    )
+    res_est = cns_deploy.audit_k8s_manifests(_dump_docs(docs_es_target), expected_namespace="swarmcns")
+    assert res_est["ok"] is False
+    assert res_est["checks"]["app_secret_readonly_only"] is False
+
+    # P1-3b: ExternalSecret targeting isolated secret with spec.dataFrom fails closed.
+    docs_es_df = _base_docs()
+    docs_es_df.append(
+        {
+            "apiVersion": "external-secrets.io/v1beta1",
+            "kind": "ExternalSecret",
+            "metadata": {"name": "es-bulk-sync", "namespace": "swarmcns"},
+            "spec": {
+                "secretStoreRef": {"name": "ns-store", "kind": "SecretStore"},
+                "target": {"name": "swarmcns-secrets-enclaves"},
+                "dataFrom": [{"extract": {"key": "all-secrets"}}],
+            },
+        }
+    )
+    res_edf = cns_deploy.audit_k8s_manifests(_dump_docs(docs_es_df), expected_namespace="swarmcns")
+    assert res_edf["ok"] is False
+    assert res_edf["checks"]["app_secret_readonly_only"] is False
+
+    # P1-3c: Release-prefixed workload with stripped component labels still caught for shared Secret.
+    docs_strip = _base_docs()
+    for d in docs_strip:
+        if d["kind"] == "Deployment" and d["metadata"]["name"] == "enclaves-custodian":
+            d["metadata"]["name"] = "myrel-enclaves-custodian"
+            d["metadata"].pop("labels", None)
+            d["spec"]["template"]["metadata"].pop("labels", None)
+            for v in d["spec"]["template"]["spec"]["volumes"]:
+                if v["name"] == "secrets":
+                    v["secret"]["secretName"] = "swarmcns-secrets-mcp"
+    res_strip = cns_deploy.audit_k8s_manifests(_dump_docs(docs_strip), expected_namespace="swarmcns")
+    assert res_strip["ok"] is False
+    assert res_strip["checks"]["app_secret_readonly_only"] is False
+
+    # P1-1 & P1-2 (Helm chart): bundled Helm render emits Service/postgres alias and rejects secretDefaultMode > 256.
+    helm_bin = shutil.which("helm")
+    if helm_bin:
+        chart_dir = REPO_ROOT / "deploy" / "charts" / "swarmcns"
+        rendered_helm = subprocess.run(
+            [helm_bin, "template", "myrel", str(chart_dir), "-n", "helm-pg"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rendered_helm.returncode == 0, rendered_helm.stderr
+        helm_docs = _load_docs(rendered_helm.stdout)
+        pg_svcs = {
+            d["metadata"]["name"]
+            for d in helm_docs
+            if d.get("kind") == "Service" and d.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") == "postgres"
+        }
+        assert "postgres" in pg_svcs
+        assert "myrel-swarmcns-postgres" in pg_svcs
+        assert cns_deploy.audit_k8s_manifests(rendered_helm.stdout, expected_namespace="helm-pg")["ok"] is True
+
+        bad_mode_helm = subprocess.run(
+            [helm_bin, "template", "myrel", str(chart_dir), "-n", "helm-pg", "--set", "secrets.secretDefaultMode=288"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_mode_helm.returncode != 0
+

@@ -36,15 +36,13 @@ External Postgres requires `postgres.external.sslMode` to be one of `require`, `
 
 ## Secrets Setup
 
-Create the `Secret` named `swarmcns-secrets` (or match `secrets.existingSecretName`) out of band before installing, using `cns deploy init-secrets --namespace swarmcns`, or set `secrets.mode=external-secrets` to pull read-only from your existing namespace-scoped `SecretStore` (`ClusterSecretStore` is blocked by chart validation).
+Create the per-component Secrets (`<existingSecretName>-mcp`, `<existingSecretName>-campaigns`, `<existingSecretName>-enclaves`, `<existingSecretName>-postgres`, default prefix `swarmcns-secrets`) out of band before installing using `cns deploy init-secrets --namespace swarmcns`, or set `secrets.mode=external-secrets` to pull read-only from your existing namespace-scoped `SecretStore` (`ClusterSecretStore` is blocked by chart validation). All Secret volumes mount read-only with `defaultMode: 256` (`0400`).
 
-Required keys in the secret:
-- `mcp_http_tokens.json` — SHA-256 hashed bearer token store for `cns-mcp`.
-- `database_url` — Postgres connection URL (`sslmode=require|verify-ca|verify-full` for external Postgres).
-- `postgres_user` — Database username.
-- `postgres_password` — Password for Postgres (used by bundled StatefulSet and external connection env).
-- `signing_key` — Application HMAC/signing key.
-- `session_signing_key` — Session signing key.
+Per-component Secret keys (enforcing zero LLM keys on `enclaves-custodian` and `postgres`):
+- **`swarmcns-secrets-mcp`**: `mcp_http_tokens.json`, `database_url`, `signing_key`, `session_signing_key`, plus optional operator-selected LLM keys.
+- **`swarmcns-secrets-campaigns`**: `database_url`, `signing_key`, `session_signing_key`, plus optional operator-selected LLM keys.
+- **`swarmcns-secrets-enclaves`**: `CNS_ENC_CUSTODIAN_ADMIN_TOKEN`, `signing_key` (zero LLM keys, zero database credentials).
+- **`swarmcns-secrets-postgres`**: `postgres_user`, `postgres_password` (zero LLM keys).
 
 ## Configuration Overview
 

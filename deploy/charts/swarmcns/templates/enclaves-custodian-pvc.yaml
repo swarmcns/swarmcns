@@ -1,0 +1,19 @@
+{{- if and .Values.enclavesCustodian.enabled .Values.enclavesCustodian.persistence.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "swarmcns.fullname" . }}-enclaves-custodian-data
+  namespace: {{ include "swarmcns.namespace" . }}
+  labels:
+    {{- include "swarmcns.labels" . | nindent 4 }}
+    app.kubernetes.io/component: enclaves-custodian
+spec:
+  accessModes:
+    {{- toYaml .Values.enclavesCustodian.persistence.accessModes | nindent 4 }}
+  {{- if .Values.enclavesCustodian.persistence.storageClassName }}
+  storageClassName: {{ .Values.enclavesCustodian.persistence.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.enclavesCustodian.persistence.size | quote }}
+{{- end }}

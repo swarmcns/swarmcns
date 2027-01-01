@@ -1,10 +1,10 @@
 SwarmCNS ({{ .Chart.AppVersion }}) has been rendered into namespace {{ include "swarmcns.namespace" . }}.
 
 Postgres mode: {{ .Values.postgres.mode }} (sslMode={{ include "swarmcns.postgresSslMode" . }})
-Secrets mode:  {{ .Values.secrets.mode }} (secret={{ .Values.secrets.existingSecretName }}, read-only mount)
+Secrets mode:  {{ .Values.secrets.mode }} (per-component isolated secrets, defaultMode=0400, read-only mount)
 
 1. Verify all pods are healthy and ready:
-   kubectl -n {{ include "swarmcns.namespace" . }} get pods,svc,networkpolicy
+   kubectl -n {{ include "swarmcns.namespace" . }} get pods,svc,pvc,networkpolicy
 
 2. Check cns-mcp health and readiness over port-forward:
    kubectl -n {{ include "swarmcns.namespace" . }} port-forward svc/{{ include "swarmcns.fullname" . }}-cns-mcp {{ .Values.cnsMcp.service.port }}:{{ .Values.cnsMcp.service.port }}
@@ -14,5 +14,8 @@ Secrets mode:  {{ .Values.secrets.mode }} (secret={{ .Values.secrets.existingSec
 3. Security reminder:
    - This chart manages zero DNS/registrar records and creates zero ClusterRoles.
    - LLM HTTPS egress (TCP 443) is disabled by default; when networkPolicy.allowLlmHttpsEgress=true, it is granted only to cns-mcp and campaigns-steward pods (enclaves-custodian and postgres remain zero-internet-egress).
-   - Ensure Secret {{ .Values.secrets.existingSecretName }} exists in namespace {{ include "swarmcns.namespace" . }} (for example via `cns deploy init-secrets --namespace {{ include "swarmcns.namespace" . }}`; pass `--llm-env-file` or `--llm-key-file` and `--llm-key-name` to include operator-selected LLM keys explicitly).
-   - Canonical Secret keys: mcp_http_tokens.json, database_url, postgres_user, postgres_password, signing_key, session_signing_key.
+   - Ensure isolated per-component Secrets exist in namespace {{ include "swarmcns.namespace" . }} (for example via `cns deploy init-secrets --namespace {{ include "swarmcns.namespace" . }}`; pass `--llm-env-file` or `--llm-key-file` and `--llm-key-name` to include operator-selected LLM keys explicitly in cns-mcp and campaigns-steward only):
+     - {{ include "swarmcns.mcpSecretName" . }}: mcp_http_tokens.json, database_url, signing_key, session_signing_key (+ optional LLM keys)
+     - {{ include "swarmcns.campaignsSecretName" . }}: database_url, signing_key, session_signing_key (+ optional LLM keys)
+     - {{ include "swarmcns.enclavesSecretName" . }}: CNS_ENC_CUSTODIAN_ADMIN_TOKEN, signing_key (zero LLM keys)
+     - {{ include "swarmcns.postgresSecretName" . }}: postgres_user, postgres_password (zero LLM keys)

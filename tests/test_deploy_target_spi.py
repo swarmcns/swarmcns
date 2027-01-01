@@ -692,3 +692,63 @@ class TestVerifierHardeningRegressions:
             assert rc == 2
         finally:
             cns_deploy_spi.unregister_deploy_target("thirdparty-scoped")
+
+    def test_k8s_target_per_component_image_tags_and_sslmode_defaults(self) -> None:
+        prov_vals = cns_deploy_spi.dispatch_deploy_target(
+            "k8s",
+            "provision",
+            {
+                "namespace": "spi-tags",
+                "format": "values",
+                "image_tag": "2.40.0",
+                "mcp_image_tag": "2.41.0",
+                "steward_image_tag": "2.42.0",
+                "custodian_image_tag": "2.43.0",
+            },
+            include_entry_points=False,
+        )
+        assert prov_vals["ok"] is True
+        content = prov_vals["result"]["content"]
+        assert "2.41.0" in content
+        assert "2.42.0" in content
+        assert "2.43.0" in content
+        assert "sslMode: disable" in content
+
+        val_res = cns_deploy_spi.dispatch_deploy_target(
+            "k8s",
+            "validate",
+            {
+                "namespace": "spi-tags",
+                "image_tag": "2.40.0",
+                "custodian_image_tag": "2.43.0",
+            },
+            include_entry_points=False,
+        )
+        assert val_res["ok"] is True
+        assert val_res["result"]["decision"] == "allow_k8s_deploy"
+
+        # CLI `cns deploy run` forwards per-component image tag flags.
+        rc = cns_deploy.main_deploy(
+            [
+                "run",
+                "--target",
+                "k8s",
+                "--op",
+                "provision",
+                "--namespace",
+                "spi-tags",
+                "--format",
+                "values",
+                "--image-tag",
+                "2.50.0",
+                "--mcp-image-tag",
+                "2.51.0",
+                "--steward-image-tag",
+                "2.52.0",
+                "--custodian-image-tag",
+                "2.53.0",
+                "--no-entry-points",
+                "--json",
+            ]
+        )
+        assert rc == 0
