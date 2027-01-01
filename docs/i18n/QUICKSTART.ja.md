@@ -83,7 +83,7 @@ Set up this repo to use SwarmCNS by reading and following https://raw.githubuser
 | ドメインモジュール（`--with-module <name>`） | 複数指定可能なオプトインモジュール：`autopilot`、`experiments`、`github_bridge`、`lean`、`ops`、`releases`、`theory`、`trackers` | 特化型の Autopilot ディスパッチ、研究、GitHub Issues/PR 同期、Jira/Linear/Trello/Notion/CRM/Sentry/CI ワーキングセット、証明、リリース、運用ワークフロー |
 | グローバルトラスト CLI（`scripts/install_global.py`） | 読み取り専用 `~/.cns/trusted/` + `~/.cns/bin/cns` ランチャー | マルチリポジトリ・ポートフォリオモードおよび外部リポジトリのゼロトラスト検証 |
 | PyPI CLI パッケージ（`pip install swarmcns`） | ゼロトラスト・インポート分離を備えた `PATH` 上のスタンドアロン `cns` および `cns-mcp`（デフォルトはコンパクトな `core` 20 ツールプロファイル；`--profile cos` または `full` を指定可能）コマンド | 即座に使える CLI、MCP サーバー（`uvx` / `cns-mcp`）、`$0` `cns sim-lab`、Hermes / MCP レジストリクライアント |
-| IDE プラグインバンドル（`scripts/install_plugin.py`） | Antigravity プラグイン（`~/.gemini/config/plugins/cns/`）、ネイティブ依存ゼロの OpenCode TS フック（`plugins/cns.ts`）、または Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp スニペット（`--target all --upgrade` で導入済み IDE を一括更新） | 1 コマンド MCP（`cos` `93` ツール / `core` `20` ツール / `full` `96` ツール）、ライフサイクル・カードガード＆ライブボードフック（Antigravity、Claude Code、OpenCode）、`17` 個のネイティブ `/cns*` スラッシュコマンド＋ `18` 個のスキル＆軽量ポインタルール |
+| IDE プラグインバンドル（`scripts/install_plugin.py`） | Antigravity プラグイン（`~/.gemini/config/plugins/cns/`）、ネイティブ依存ゼロの OpenCode TS フック（`plugins/cns.ts`）、または Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp スニペット（`--target all --upgrade` で導入済み IDE を一括更新） | 1 コマンド MCP（`cos` `94` ツール / `core` `20` ツール / `full` `97` ツール）、ライフサイクル・カードガード＆ライブボードフック（Antigravity、Claude Code、OpenCode）、`17` 個のネイティブ `/cns*` スラッシュコマンド＋ `19` 個のスキル（`/recap` を含む）＆軽量ポインタルール |
 
 ```sh
 # 1. デフォルトの Thin-Repo 初期化（<80 行、ベンダー Python ゼロ；--purpose や --wizard でモジュールとレンズを調整可能）

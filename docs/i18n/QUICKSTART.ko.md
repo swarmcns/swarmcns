@@ -83,7 +83,7 @@ Set up this repo to use SwarmCNS by reading and following https://raw.githubuser
 | 도메인 모듈 (`--with-module <name>`) | 반복 지정 가능한 선택 모듈: `autopilot`, `experiments`, `github_bridge`, `lean`, `ops`, `releases`, `theory`, `trackers` | 특화된 Autopilot 디스패치, 연구, GitHub Issues/PR 동기화, Jira/Linear/Trello/Notion/CRM/Sentry/CI 작업 세트, 증명, 릴리스 또는 운영 워크플로 |
 | 전역 신뢰 CLI (`scripts/install_global.py`) | 읽기 전용 `~/.cns/trusted/` + `~/.cns/bin/cns` 런처 | 멀티 저장소 포트폴리오 모드 및 외부 저장소 제로 트러스트 검증 |
 | PyPI CLI 패키지 (`pip install swarmcns`) | 제로 트러스트 임포트 격리를 갖춘 `PATH` 상의 독립형 `cns` 및 `cns-mcp` (컴팩트 `core` 20개 도구 프로필 기본값; `--profile cos` 또는 `full` 전달 가능) 명령 | 즉시 실행 가능한 CLI, MCP 서버(`uvx` / `cns-mcp`), `$0` `cns sim-lab` 및 Hermes / MCP Registry 클라이언트 |
-| IDE 플러그인 번들 (`scripts/install_plugin.py`) | Antigravity 플러그인(`~/.gemini/config/plugins/cns/`), 무의존성 네이티브 OpenCode TS 훅(`plugins/cns.ts`), 또는 Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp 스니펫(`--target all --upgrade`로 설치된 IDE 일괄 갱신) | 1-명령 MCP(`cos` `93`개 도구 / `core` `20`개 도구 / `full` `96`개 도구), 수명 주기 카드 가드 및 라이브 보드 훅(Antigravity, Claude Code, OpenCode), `17`개 네이티브 `/cns*` 슬래시 명령 + `18`개 스킬 및 경량 포인터 규칙 |
+| IDE 플러그인 번들 (`scripts/install_plugin.py`) | Antigravity 플러그인(`~/.gemini/config/plugins/cns/`), 무의존성 네이티브 OpenCode TS 훅(`plugins/cns.ts`), 또는 Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp 스니펫(`--target all --upgrade`로 설치된 IDE 일괄 갱신) | 1-명령 MCP(`cos` `94`개 도구 / `core` `20`개 도구 / `full` `97`개 도구), 수명 주기 카드 가드 및 라이브 보드 훅(Antigravity, Claude Code, OpenCode), `17`개 네이티브 `/cns*` 슬래시 명령 + `19`개 스킬(`/recap` 포함) 및 경량 포인터 규칙 |
 
 ```sh
 # 1. 기본 Thin-Repo 초기화 (<80줄, 벤더링 Python 제로; --purpose 또는 --wizard로 모듈 및 렌즈 맞춤 설정)

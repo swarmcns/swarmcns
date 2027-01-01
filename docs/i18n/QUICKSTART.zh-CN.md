@@ -83,7 +83,7 @@ Set up this repo to use SwarmCNS by reading and following https://raw.githubuser
 | 领域模块（`--with-module <name>`） | 可重复指定的可选模块：`autopilot`、`experiments`、`github_bridge`、`lean`、`ops`、`releases`、`theory`、`trackers` | 专项 Autopilot 派发、科研实验、GitHub Issues/PR 同步、Jira/Linear/Trello/Notion/CRM/Sentry/CI 工作集、形式化证明、发布或运维工作流 |
 | 全局受信任 CLI（`scripts/install_global.py`） | 只读的 `~/.cns/trusted/` + `~/.cns/bin/cns` 启动器 | 多仓库组合（Portfolio）模式与外部仓库的零信任校验 |
 | PyPI CLI 安装包（`pip install swarmcns`） | PATH 上的独立 `cns` 与 `cns-mcp`（默认采用紧凑型 `core` 20 工具配置文件；可传入 `--profile cos` 或 `full`）命令，配备零信任导入隔离 | 即用型 CLI、MCP 服务器（`uvx` / `cns-mcp`）、`$0` `cns sim-lab` 以及 Hermes / MCP Registry 客户端 |
-| IDE 插件包（`scripts/install_plugin.py`） | Antigravity 插件（`~/.gemini/config/plugins/cns/`）、原生零依赖 OpenCode TS 钩子（`plugins/cns.ts`）或 Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp 配置片段（`--target all --upgrade` 更新已安装的 IDE） | 一键配置 MCP（`cos` `93` 个工具 / `core` `20` 个工具 / `full` `96` 个工具）、生命周期卡片守卫与实时看板钩子（Antigravity、Claude Code、OpenCode）、`17` 条原生 `/cns*` 斜杠命令 + `18` 个按需技能与精简指引规则 |
+| IDE 插件包（`scripts/install_plugin.py`） | Antigravity 插件（`~/.gemini/config/plugins/cns/`）、原生零依赖 OpenCode TS 钩子（`plugins/cns.ts`）或 Claude/Cursor/Codex/Cline/Roo/Zed/Goose/Amp 配置片段（`--target all --upgrade` 更新已安装的 IDE） | 一键配置 MCP（`cos` `94` 个工具 / `core` `20` 个工具 / `full` `97` 个工具）、生命周期卡片守卫与实时看板钩子（Antigravity、Claude Code、OpenCode）、`17` 条原生 `/cns*` 斜杠命令 + `19` 个按需技能（含 `/recap`）与精简指引规则 |
 
 ```sh
 # 1. 默认 Thin-Repo 初始化（<80 行，零内置 Python；可加 --purpose 或 --wizard 定制模块与透镜）
