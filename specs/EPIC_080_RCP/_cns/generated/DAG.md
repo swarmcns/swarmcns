@@ -4,17 +4,13 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [S1-01](../work/S1-01.md) — Universal human /recap engine, active workstreams collector, finite gate & IDE skill
-- [S1-02](../work/S1-02.md) — Anti-YOLO decision context briefs, blast-radius flags & stale FO-* auto-flush
-- [S1-03](../work/S1-03.md) — Privacy-partitioned local FTS5 cross-session and workstream finder
+_None._
 
 ## In progress
 
-_None._
+- [S2-01](../work/S2-01.md) — CLI, MCP cns_recap (97 tools, core=20 frozen) & HTTP /api/recap, /api/workstreams, /api/sessions/find, /api/kanban.json
+- [S2-02](../work/S2-02.md) — Dashboard Recap Drawer, Anti-YOLO Attention UI, Active Workstreams strip, Graphs/Kanban UX fixes & 14-lang i18n
+- [S2-03](../work/S2-03.md) — Lean 4 #130, $0 Sim-Lab #33, AST ratchet, 60s disposable trial onboarding, Handbook #61 & docs/assistant sync
 
 ## Blocked
 
@@ -26,7 +22,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-3 cards: S1-01 (todo) → S2-01 (todo) → S3-01 (todo)
+2 cards: S2-01 (in_progress) → S3-01 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -36,28 +32,14 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    S1_01["S1-01 · Universal human /recap engine, active workstreams collector…"]:::todo
-    S1_02["S1-02 · Anti-YOLO decision context briefs, blast-radius flags & sta…"]:::todo
-    S1_03["S1-03 · Privacy-partitioned local FTS5 cross-session and workstream…"]:::todo
-  end
   subgraph stage_S2 [S2]
-    S2_01["S2-01 · CLI, MCP cns_recap (97 tools, core=20 frozen) & HTTP /api/r…"]:::todo
-    S2_02["S2-02 · Dashboard Recap Drawer, Anti-YOLO Attention UI, Active Work…"]:::todo
-    S2_03["S2-03 · Lean 4 #130, $0 Sim-Lab #33, AST ratchet, 60s disposable tr…"]:::todo
+    S2_01["S2-01 · CLI, MCP cns_recap (97 tools, core=20 frozen) & HTTP /api/r…"]:::in_progress
+    S2_02["S2-02 · Dashboard Recap Drawer, Anti-YOLO Attention UI, Active Work…"]:::in_progress
+    S2_03["S2-03 · Lean 4 #130, $0 Sim-Lab #33, AST ratchet, 60s disposable tr…"]:::in_progress
   end
   subgraph stage_S3 [S3]
     S3_01["S3-01 · Deep Cross-Seam Bug Hunt, Visual QA (127.0.0.1:18767), Cold…"]:::todo
   end
-  S1_01 --> S2_01
-  S1_02 --> S2_01
-  S1_03 --> S2_01
-  S1_01 --> S2_02
-  S1_02 --> S2_02
-  S1_03 --> S2_02
-  S1_01 --> S2_03
-  S1_02 --> S2_03
-  S1_03 --> S2_03
   S2_01 --> S3_01
   S2_02 --> S3_01
   S2_03 --> S3_01
