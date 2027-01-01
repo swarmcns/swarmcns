@@ -49,6 +49,11 @@ except ImportError:  # pragma: no cover - optional sibling fallback
     except ImportError:
         cns_followon = None  # type: ignore[assignment]
 
+try:
+    import cns_decisions
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_decisions  # type: ignore[no-redef]
+
 
 BACKLOG_PROMOTION_GATE_VERDICTS: tuple[str, ...] = (
     "ok",
@@ -2246,6 +2251,249 @@ def _scan_overlap_partition(
     return findings
 
 
+def audit_overlap_with_decisions(
+    candidate_pairs: Sequence[Mapping[str, Any]],
+    *,
+    partition_scope: str = "public",
+    engine: Any | None = None,
+    repo_root: Path | str | None = None,
+    policy_ctx: Mapping[str, Any] | None = None,
+    shadow_mode: bool = True,
+    max_egress_rank: str = "any",
+    noul_threshold: float = 0.70,
+    min_confidence: float = 0.65,
+    kill_switch_clear: bool = True,
+    budget_ok: bool = True,
+    timeout_s: float | None = None,
+) -> dict[str, Any]:
+    """Post-lexical Shadow-First semantic duplicate/already-shipped audit (advisory only).
+
+    Enforces strict single-partition visibility isolation:
+      - ``local_private`` (or unknown/opaque) partitions stay ``$0`` lexical and
+        never invoke remote decision providers.
+      - Mixed-scope ``candidate_pairs`` are rejected fail-closed with ``ValueError``.
+      - ``evaluate_backlog_promotion_gate`` remains 100% deterministic NEVER-AI.
+    """
+    norm_scope = str(partition_scope or "local_private").strip().lower()
+    if norm_scope not in ("public", "repo_private", "private", "local_private"):
+        norm_scope = "local_private"
+
+    pairs = list(candidate_pairs or ())
+    if not pairs:
+        return {
+            "ok": True,
+            "partition_scope": norm_scope,
+            "shadow_mode": bool(shadow_mode),
+            "advisory_only": True,
+            "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+            "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+            "gate_verdict": "shadow_log_only" if shadow_mode else "allow_advisory_pass",
+            "provider": "deterministic_fallback",
+            "model": "offline-fallback",
+            "candidates_evaluated": 0,
+            "advisory_matches": [],
+            "cost_usd": 0.0,
+            "output_tokens": 0,
+            "skipped_reason": "no_candidates",
+        }
+
+    # Strict single-partition isolation check across all candidate pairs.
+    for idx, pair in enumerate(pairs):
+        if not isinstance(pair, Mapping):
+            raise ValueError(f"candidate_pairs[{idx}] must be a mapping")
+        for key in ("deferred_scope", "done_scope"):
+            raw_s = pair.get(key)
+            if raw_s is not None and str(raw_s).strip():
+                pair_scope = str(raw_s).strip().lower()
+                if pair_scope != norm_scope:
+                    raise ValueError(
+                        f"Mixed visibility partition refused at candidate_pairs[{idx}]: "
+                        f"{key}={pair_scope!r} != partition_scope={norm_scope!r}"
+                    )
+
+    if norm_scope == "local_private":
+        gate_v = cns_decisions.evaluate_decision_gate(
+            det_verdict="allow",
+            kill_switch_clear=kill_switch_clear,
+            privacy_egress_ok=False,
+            budget_ok=budget_ok,
+            engine_ok=False,
+            calibrated_ok=False,
+            shadow_mode=shadow_mode,
+            band="abstain",
+            confidence_ok=False,
+            action_is_autonomous=False,
+        )
+        return {
+            "ok": True,
+            "partition_scope": norm_scope,
+            "shadow_mode": bool(shadow_mode),
+            "advisory_only": True,
+            "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+            "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+            "gate_verdict": gate_v,
+            "provider": "lexical_only",
+            "model": "offline-lexical",
+            "candidates_evaluated": 0,
+            "advisory_matches": [],
+            "cost_usd": 0.0,
+            "output_tokens": 0,
+            "skipped_reason": "local_private_lexical_only",
+        }
+
+    eff_engine = engine if engine is not None else cns_decisions.DeterministicFallbackEngine()
+    is_loopback = isinstance(eff_engine, cns_decisions.LocalClassifierAdapter)
+    ctx = dict(policy_ctx) if isinstance(policy_ctx, Mapping) else {}
+    egress_ok, eff_rank, egress_reason = cns_decisions.check_privacy_egress(
+        norm_scope,
+        ctx,
+        max_egress_rank=max_egress_rank,
+        contains_free_text_external=False,
+        provider_is_loopback=is_loopback,
+    )
+
+    if not egress_ok or not kill_switch_clear or not budget_ok:
+        gate_v = cns_decisions.evaluate_decision_gate(
+            det_verdict="allow",
+            kill_switch_clear=kill_switch_clear,
+            privacy_egress_ok=egress_ok,
+            budget_ok=budget_ok,
+            engine_ok=False,
+            calibrated_ok=False,
+            shadow_mode=shadow_mode,
+            band="abstain",
+            confidence_ok=False,
+            action_is_autonomous=False,
+        )
+        reason = (
+            "kill_switch_blocked"
+            if not kill_switch_clear
+            else (egress_reason if not egress_ok else "budget_exhausted")
+        )
+        return {
+            "ok": bool(shadow_mode),
+            "partition_scope": norm_scope,
+            "shadow_mode": bool(shadow_mode),
+            "advisory_only": True,
+            "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+            "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+            "egress_rank": eff_rank,
+            "gate_verdict": gate_v,
+            "provider": str(getattr(eff_engine, "provider", "unknown")),
+            "model": str(getattr(eff_engine, "model", "unknown")),
+            "candidates_evaluated": 0,
+            "advisory_matches": [],
+            "cost_usd": 0.0,
+            "output_tokens": 0,
+            "skipped_reason": reason,
+        }
+
+    batch_pairs = pairs[: cns_decisions.DECISION_MAX_QUESTIONS]
+    lines: list[str] = []
+    questions: list[cns_decisions.NoulQuestion] = []
+    for idx, pair in enumerate(batch_pairs):
+        def_uid = str(pair.get("deferred_uid") or f"deferred_{idx}").strip()
+        def_title = str(pair.get("deferred_title") or "").strip()
+        done_uid = str(pair.get("done_uid") or f"done_{idx}").strip()
+        done_title = str(pair.get("done_title") or "").strip()
+        lines.append(f"[{idx}] deferred={def_uid} ({def_title}) | done={done_uid} ({done_title})")
+        questions.append(
+            cns_decisions.NoulQuestion(
+                id=f"dup_{idx}",
+                instructions=(
+                    f"For pair [{idx}], is deferred item {def_uid} semantically duplicated or "
+                    f"already shipped by completed item {done_uid}?"
+                ),
+            )
+        )
+
+    eff_timeout = (
+        float(timeout_s)
+        if timeout_s is not None
+        else cns_decisions.DECISION_BATCH_TIMEOUT_S
+    )
+    res = eff_engine.evaluate(
+        "\n".join(lines),
+        questions,
+        scope_id=norm_scope,
+        policy_ctx=ctx,
+        max_egress_rank=eff_rank,
+        contains_free_text_external=False,
+        timeout_s=eff_timeout,
+    )
+
+    advisory_matches: list[dict[str, Any]] = []
+    any_high_match = False
+    all_conf_ok = bool(res.ok and res.answers)
+    for idx, pair in enumerate(batch_pairs):
+        ans = res.answers.get(f"dup_{idx}")
+        if not isinstance(ans, cns_decisions.NoulAnswer):
+            all_conf_ok = False
+            continue
+        conf_ok = ans.confidence >= float(min_confidence)
+        if not conf_ok:
+            all_conf_ok = False
+        is_dup = bool(res.calibrated and conf_ok and ans.noul >= float(noul_threshold))
+        if is_dup:
+            any_high_match = True
+            advisory_matches.append(
+                {
+                    "code": "advisory_semantic_backlog_overlap",
+                    "deferred_uid": str(pair.get("deferred_uid") or f"deferred_{idx}"),
+                    "done_uid": str(pair.get("done_uid") or f"done_{idx}"),
+                    "noul": round(ans.noul, 6),
+                    "confidence": round(ans.confidence, 6),
+                    "shadow_only": bool(shadow_mode),
+                    "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+                    "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+                }
+            )
+
+    band = "abstain" if not res.ok else ("hold" if any_high_match else "pass")
+    gate_v = cns_decisions.evaluate_decision_gate(
+        det_verdict="allow",
+        kill_switch_clear=kill_switch_clear,
+        privacy_egress_ok=egress_ok,
+        budget_ok=budget_ok,
+        engine_ok=res.ok,
+        calibrated_ok=res.calibrated,
+        shadow_mode=shadow_mode,
+        band=band,
+        confidence_ok=all_conf_ok,
+        action_is_autonomous=False,
+    )
+
+    if shadow_mode and repo_root is not None:
+        cns_decisions.write_shadow_record(
+            repo_root,
+            res,
+            seam="backlog_overlap",
+            gate_verdict=gate_v,
+        )
+
+    return {
+        "ok": True if shadow_mode else bool(res.ok),
+        "partition_scope": norm_scope,
+        "shadow_mode": bool(shadow_mode),
+        "advisory_only": True,
+        "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+        "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+        "egress_rank": eff_rank,
+        "gate_verdict": gate_v,
+        "provider": res.provider,
+        "model": res.model,
+        "calibrated": bool(res.calibrated),
+        "status": res.status,
+        "candidates_evaluated": len(batch_pairs),
+        "advisory_matches": advisory_matches,
+        "cost_usd": float(res.cost_usd),
+        "input_tokens": int(res.input_tokens),
+        "output_tokens": 0,
+        "input_sha256": res.input_sha256,
+        "questions_sha256": res.questions_sha256,
+    }
+
+
 def _scan_shipped_backlog_overlap(
     *,
     epics: list[Any],
@@ -4374,6 +4622,7 @@ __all__ = [
     "NEXT_BATCH_TIERS",
     "PROMOTED_LEDGER_FILENAME",
     "audit_backlog_reconciliation",
+    "audit_overlap_with_decisions",
     "build_next_batch_audit",
     "classify_next_batch_tier",
     "doctor_backlog_findings",
