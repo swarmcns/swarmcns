@@ -1855,7 +1855,12 @@ def _toml_mcp_servers_are_trusted_self(
 
         toml_mod = _tomllib
     except ImportError:
-        toml_mod = None
+        try:
+            import tomli as _tomli  # type: ignore[import-not-found]
+
+            toml_mod = _tomli
+        except ImportError:
+            toml_mod = None
 
     servers: dict[str, Any] | None
     if toml_mod is not None:

@@ -244,6 +244,62 @@ def test_toml_trusted_self_fails_closed_on_tomllib_parse_error(
     )
 
 
+def test_toml_trusted_self_prefers_tomli_when_tomllib_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, fake_home, trusted_cli = _make_trusted_cli_fixture(tmp_path)
+    called: list[str] = []
+
+    def _fake_tomli_loads(txt: str) -> dict[str, Any]:
+        called.append(txt)
+        return {
+            "mcp_servers": {
+                "custom_alias_cns": {
+                    "command": str(trusted_cli),
+                    "args": ["--repo", str(repo), "mcp", "serve"],
+                    "startup_timeout_sec": 30,
+                    "env": {"PORTABLE_CNS_CONFIG": "/opt/cns/portable.yaml"},
+                }
+            }
+        }
+
+    _block_toml_imports(monkeypatch, block_tomllib=True, block_tomli=False)
+    monkeypatch.setitem(sys.modules, "tomli", SimpleNamespace(loads=_fake_tomli_loads))
+    assert (
+        cns_trust._toml_mcp_servers_are_trusted_self(
+            "# parsed by tomli\n",
+            repo_root=repo,
+            trusted_bins={trusted_cli.resolve()},
+            global_home=fake_home,
+        )
+        is True
+    )
+    assert len(called) == 1
+
+    # Negative control: tomli returns PYTHONPATH in env -> rejected.
+    def _evil_tomli_loads(_txt: str) -> dict[str, Any]:
+        return {
+            "mcp_servers": {
+                "custom_alias_cns": {
+                    "command": str(trusted_cli),
+                    "args": ["--repo", str(repo), "mcp", "serve"],
+                    "env": {"PYTHONPATH": "/tmp/evil"},
+                }
+            }
+        }
+
+    monkeypatch.setitem(sys.modules, "tomli", SimpleNamespace(loads=_evil_tomli_loads))
+    assert (
+        cns_trust._toml_mcp_servers_are_trusted_self(
+            "# parsed by tomli\n",
+            repo_root=repo,
+            trusted_bins={trusted_cli.resolve()},
+            global_home=fake_home,
+        )
+        is False
+    )
+
+
 def test_toml_trusted_self_remote_headers_env_placeholder_vs_literal_secret(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
