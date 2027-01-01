@@ -2356,14 +2356,45 @@
     }
   }
 
+  function _resolveCsrfTokenForUrl(url) {
+    const rawUrl = String(url || "");
+    if (rawUrl.startsWith("/api/portfolio/")) {
+      if (typeof getPortfolioCsrfToken === "function") {
+        const pt = getPortfolioCsrfToken();
+        if (pt) return pt;
+      }
+      return (RUNTIME && RUNTIME.portfolio_csrf_token) || (RUNTIME && RUNTIME.csrf_token) || "";
+    }
+    try {
+      const parsed = new URL(rawUrl, _HAS_WINDOW && window.location ? window.location.origin : "http://127.0.0.1");
+      const repoParam = parsed.searchParams.get("repo") || (typeof getActiveRepoId === "function" ? getActiveRepoId() : "");
+      if (repoParam && RUNTIME && RUNTIME.cns_repo_csrf_tokens && typeof RUNTIME.cns_repo_csrf_tokens === "object") {
+        const repoTok = RUNTIME.cns_repo_csrf_tokens[repoParam];
+        if (repoTok) return String(repoTok);
+      }
+    } catch (_e) {}
+    return (RUNTIME && RUNTIME.csrf_token) || "";
+  }
+
+  function _appendActiveRepoIfNeeded(url) {
+    const rawUrl = String(url || "");
+    if (!rawUrl.startsWith("/api/ext/")) return rawUrl;
+    const activeRepo = typeof getActiveRepoId === "function" ? String(getActiveRepoId() || "").trim() : "";
+    if (!activeRepo || /[?&]repo=/.test(rawUrl)) return rawUrl;
+    const sep = rawUrl.includes("?") ? "&" : "?";
+    return `${rawUrl}${sep}repo=${encodeURIComponent(activeRepo)}`;
+  }
+
   async function apiPostJson(url, payload, opts) {
     const options = opts && typeof opts === "object" ? opts : {};
+    const targetUrl = _appendActiveRepoIfNeeded(url);
     incrementFetchSeq();
-    const res = await fetch(url, {
+    const res = await fetch(targetUrl, {
       method: "POST",
+      credentials: "same-origin",
       headers: {
         "Content-Type": "application/json",
-        "X-SwarmCNS-CSRF": RUNTIME.csrf_token || "",
+        "X-SwarmCNS-CSRF": _resolveCsrfTokenForUrl(targetUrl),
       },
       body: JSON.stringify(payload || {}),
     });
@@ -8872,6 +8903,22 @@
 
     const tabId = String(tab.id || "").toLowerCase();
     state.extAdminActiveSection = state.extAdminActiveSection || {};
+    state.extAdminScope = state.extAdminScope || {};
+
+    const buildScopedDataUrl = () => {
+      const scope = state.extAdminScope[tabId] || null;
+      if (!scope) return dataUrl;
+      const sep = dataUrl.includes("?") ? "&" : "?";
+      const qs = new URLSearchParams();
+      if (scope.all_orgs) {
+        qs.set("all_orgs", "1");
+      } else {
+        if (scope.org_id) qs.set("org_id", String(scope.org_id));
+        if (scope.brand_id) qs.set("brand_id", String(scope.brand_id));
+      }
+      const qStr = qs.toString();
+      return qStr ? `${dataUrl}${sep}${qStr}` : dataUrl;
+    };
 
     const renderPayload = (payload) => {
       _clearEl(panelEl);
@@ -8926,6 +8973,88 @@
       hdrRight.appendChild(refBtn);
       hdr.appendChild(hdrRight);
       root.appendChild(hdr);
+
+      const wsCtx = payload && payload.workspace_context && typeof payload.workspace_context === "object"
+        ? payload.workspace_context
+        : null;
+      const orgsAvail = wsCtx && Array.isArray(wsCtx.orgs_available) ? wsCtx.orgs_available : [];
+      const brandsAvail = wsCtx && Array.isArray(wsCtx.brands_available) ? wsCtx.brands_available : [];
+      if (wsCtx && (orgsAvail.length > 0 || brandsAvail.length > 0)) {
+        const ribbon = document.createElement("div");
+        ribbon.className = "ext-admin-workspace-bar";
+        ribbon.setAttribute("role", "region");
+        ribbon.setAttribute("aria-label", "Workspace organization and brand scope");
+        ribbon.style.display = "flex";
+        ribbon.style.flexWrap = "wrap";
+        ribbon.style.gap = "8px";
+        ribbon.style.alignItems = "center";
+        ribbon.style.margin = "0 0 12px 0";
+
+        if (orgsAvail.length > 0) {
+          const orgLbl = document.createElement("label");
+          orgLbl.textContent = "Org: ";
+          const orgSel = document.createElement("select");
+          orgSel.className = "ext-admin-input";
+          orgSel.setAttribute("aria-label", "Organization scope");
+          const allOpt = document.createElement("option");
+          allOpt.value = "__all_orgs__";
+          allOpt.textContent = "All Organizations (Read-Only)";
+          orgSel.appendChild(allOpt);
+          for (const o of orgsAvail) {
+            const opt = document.createElement("option");
+            opt.value = String(o.org_id || "");
+            opt.textContent = String(o.display_name || o.org_id || "");
+            orgSel.appendChild(opt);
+          }
+          orgSel.value = wsCtx.all_orgs ? "__all_orgs__" : String(wsCtx.org_id || orgsAvail[0].org_id || "");
+          orgSel.addEventListener("change", () => {
+            if (orgSel.value === "__all_orgs__") {
+              state.extAdminScope[tabId] = { all_orgs: true, org_id: "", brand_id: "" };
+            } else {
+              state.extAdminScope[tabId] = { all_orgs: false, org_id: orgSel.value, brand_id: "" };
+            }
+            loadAndRender();
+          });
+          orgLbl.appendChild(orgSel);
+          ribbon.appendChild(orgLbl);
+        }
+
+        if (brandsAvail.length > 0 && !wsCtx.all_orgs) {
+          const curOrg = String(wsCtx.org_id || "");
+          const matchingBrands = curOrg
+            ? brandsAvail.filter((b) => !b.org_id || String(b.org_id) === curOrg)
+            : brandsAvail;
+          if (matchingBrands.length > 0) {
+            const brLbl = document.createElement("label");
+            brLbl.textContent = "Brand: ";
+            const brSel = document.createElement("select");
+            brSel.className = "ext-admin-input";
+            brSel.setAttribute("aria-label", "Brand scope");
+            const allB = document.createElement("option");
+            allB.value = "";
+            allB.textContent = "All Brands";
+            brSel.appendChild(allB);
+            for (const b of matchingBrands) {
+              const opt = document.createElement("option");
+              opt.value = String(b.brand_id || "");
+              opt.textContent = String(b.display_name || b.brand_id || "");
+              brSel.appendChild(opt);
+            }
+            brSel.value = String(wsCtx.brand_id || "");
+            brSel.addEventListener("change", () => {
+              state.extAdminScope[tabId] = {
+                all_orgs: false,
+                org_id: curOrg,
+                brand_id: brSel.value,
+              };
+              loadAndRender();
+            });
+            brLbl.appendChild(brSel);
+            ribbon.appendChild(brLbl);
+          }
+        }
+        root.appendChild(ribbon);
+      }
 
       const sections = payload && Array.isArray(payload.sections) ? payload.sections : [];
       if (!sections.length) {
@@ -9011,7 +9140,7 @@
       loading.className = "ext-admin-loading";
       loading.textContent = `Loading ${String(tab.label || tab.id)}…`;
       panelEl.appendChild(loading);
-      fetch(dataUrl, { credentials: "same-origin" })
+      fetch(buildScopedDataUrl(), { credentials: "same-origin" })
         .then((res) => {
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           return res.json();
