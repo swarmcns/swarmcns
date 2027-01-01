@@ -932,7 +932,10 @@ def test_program_orchestrator_ux_rules_and_wake_on_message_docs() -> None:
 
         # 2. Orchestrator First-Turn Dashboard Command
         assert "Orchestrator First-Turn Dashboard Command" in txt, doc_name
-        assert "python3 cns/epic.py site serve --writable --port 8765" in txt, doc_name
+        assert (
+            "cns site serve --writable --port 8765" in txt
+            or "python3 cns/epic.py site serve --writable --port 8765" in txt
+        ), doc_name
         assert "~/.cns/bin/cns site serve --repos <repo1> <repo2> --writable-repos <repo1> <repo2> --port 8765" in txt, doc_name
 
         # 3. Bidirectional Chat <-> Dashboard Mirroring

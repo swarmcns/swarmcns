@@ -279,7 +279,7 @@ def test_yes_apply_manifest_install_upgrade_lint_and_uninstall_roundtrip(tmp_pat
     (home / ".cline").mkdir(parents=True)
 
     orig_agents = "# Existing Agents Rules\n\nAlways run pytest.\n"
-    orig_claude = "# Existing Claude Rules\n\nKeep functions small.\n"
+    orig_claude = "@AGENTS.md\n\n# Existing Claude Rules\n\nKeep functions small.\n"
     (repo / "AGENTS.md").write_text(orig_agents, encoding="utf-8")
     (repo / "CLAUDE.md").write_text(orig_claude, encoding="utf-8")
 

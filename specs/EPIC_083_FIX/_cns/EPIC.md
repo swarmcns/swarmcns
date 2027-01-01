@@ -1,7 +1,7 @@
 ---
 id: EPIC_083_FIX
 title: "Stage-2 Real-Client Retest Remediation"
-status: active
+status: complete
 scope: "Stage-2 Real-Client Retest Remediation (replace with one line: what this epic is the authority for)"
 supersedes: []
 superseded_by: []

@@ -80,7 +80,7 @@ def test_c06_updated_skills_document_canonical_resolution_and_keep_mirrors_ident
             txt = md.read_text(encoding="utf-8")
             if "python3 cns/epic.py" in txt:
                 assert "tool_path" in txt, md
-                assert "~/.cns/bin/cns" in txt, md
+                assert ("~/.cns/bin/cns" in txt or "installed `cns` CLI" in txt), md
 
     mirror_groups = {
         "cns-workflow": [

@@ -8,8 +8,8 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
-| **Total** | **4** | **0** | **0** | **0** | **0** | **0** | **0** | **4** |
+| S1 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
+| **Total** | **0** | **0** | **0** | **4** | **0** | **0** | **0** | **4** |
 
 ## Spec coverage
 
@@ -21,7 +21,7 @@ _No card cites a spec yet._
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01-01](../work/S1-01-01.md) | Fix C-02/DOC-04 MCP self-trust and literal cns mcp config E2E test | todo | — | — | — | — | — |
-| [S1-02-01](../work/S1-02-01.md) | Fix N-1 perf, N-2 read-only recall, and N-3 cns_search body/hint | todo | — | — | — | — | — |
-| [S1-03-01](../work/S1-03-01.md) | Fix C-11 upgrade hint, N-4 init-epic --repo, and N-5 doctor addons_refused | todo | — | — | — | — | — |
-| [S1-04-01](../work/S1-04-01.md) | Fix C-06 wrapper parity, C-01 Claude 40k rule budget, and C-09 profile default | todo | — | — | — | — | — |
+| [S1-01-01](../work/S1-01-01.md) | Fix C-02/DOC-04 MCP self-trust and literal cns mcp config E2E test | done | — | — | — | — | — |
+| [S1-02-01](../work/S1-02-01.md) | Fix N-1 perf, N-2 read-only recall, and N-3 cns_search body/hint | done | — | — | — | — | — |
+| [S1-03-01](../work/S1-03-01.md) | Fix C-11 upgrade hint, N-4 init-epic --repo, and N-5 doctor addons_refused | done | — | — | — | — | — |
+| [S1-04-01](../work/S1-04-01.md) | Fix C-06 wrapper parity, C-01 Claude 40k rule budget, and C-09 profile default | done | — | — | — | — | — |

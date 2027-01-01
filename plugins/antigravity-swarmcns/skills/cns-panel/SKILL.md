@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # /cns-panel — Multi-Round Dialectical Panel
 
-**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+**CLI resolution:** Use the repo's configured `tool_path` wrapper or installed `cns` CLI (falling back to `python3 cns/epic.py` only in vendored repos).
 
 Convene a structured multi-round Dialectical Panel directly in chat, during design, or inside active epic development.
 
