@@ -1530,7 +1530,7 @@ def lint_repo_rules(
             findings.append(
                 RuleLintFinding(
                     code="RL-09",
-                    severity="warning",
+                    severity="info",
                     layer="L3_repo_contract",
                     file="CLAUDE.md",
                     line=1,

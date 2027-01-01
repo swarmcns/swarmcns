@@ -410,7 +410,8 @@ def test_stdio_subprocess_line_delimited_full_protocol_and_zero_stdout_pollution
     assert init_res["serverInfo"] == {"name": "cns-mcp", "version": CNS_VERSION}
 
     assert by_id[2]["result"] == {}
-    assert len(by_id[3]["result"]["tools"]) == 94
+    core_tools = [t for t in by_id[3]["result"]["tools"] if t["name"] in cns_mcp.TOOL_REGISTRY]
+    assert len(core_tools) == 94
 
     ov_payload = _parse_tool_payload(by_id[4]["result"])
     assert ov_payload["profile"] == "cos"
@@ -487,7 +488,8 @@ def test_stdio_subprocess_content_length_and_protocol_errors(tmp_path: Path) -> 
 
     assert by_id[1]["result"]["protocolVersion"] == "2024-11-05"
     assert by_id[2]["result"] == {}
-    assert len(by_id[3]["result"]["tools"]) == 94
+    core_tools = [t for t in by_id[3]["result"]["tools"] if t["name"] in cns_mcp.TOOL_REGISTRY]
+    assert len(core_tools) == 94
     ov_cl = _parse_tool_payload(by_id[4]["result"])
     assert ov_cl.get("repo_name", Path(ov_cl.get("repo_root", "stdio_cl")).name) == "stdio_cl"
     assert ov_cl["counts"]["cards"] == 3

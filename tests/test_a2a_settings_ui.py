@@ -368,7 +368,7 @@ def test_handbook_55_comparison_and_knowledge_sync() -> None:
     # Assistant knowledge synced
     kb_text = KNOWLEDGE_PATH.read_text(encoding="utf-8")
     for term in (
-        "61` step-by-step operational handbooks",
+        "62` step-by-step operational handbooks",
         "A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md",
         "cns a2a serve|card|token",
         "cns models --compose",

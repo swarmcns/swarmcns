@@ -1220,21 +1220,26 @@ _ENV_VAR_AUTH_PLACEHOLDER_RE = re.compile(
 _SHELL_META_RE = re.compile(r"[;&|`$<>()\n\r]")
 
 
-def _resolve_trusted_cns_binaries(global_home: Path | None = None) -> set[Path]:
+def _resolve_trusted_cns_binaries(
+    global_home: Path | None = None,
+    *,
+    include_global: bool = True,
+) -> set[Path]:
     """Return resolved paths of verified non-symlink local trusted SwarmCNS CLI launchers."""
     roots: list[Path] = []
     if global_home is not None:
         gh = Path(global_home).expanduser()
         roots.extend((gh, gh / ".cns", gh / ".eos"))
-    else:
+    elif include_global:
         default_gh = global_eos_home()
         roots.append(default_gh)
         home_dir = Path.home()
         roots.extend((home_dir / ".cns", home_dir / ".eos"))
-    for env_key in ("CNS_GLOBAL_HOME", "EOS_GLOBAL_HOME"):
-        ev = os.environ.get(env_key, "").strip()
-        if ev:
-            roots.append(Path(ev).expanduser())
+    if include_global or global_home is not None:
+        for env_key in ("CNS_GLOBAL_HOME", "EOS_GLOBAL_HOME"):
+            ev = os.environ.get(env_key, "").strip()
+            if ev:
+                roots.append(Path(ev).expanduser())
 
     trusted: set[Path] = set()
     seen_roots: set[Path] = set()
@@ -1794,6 +1799,7 @@ def _scan_ide_and_mcp_traps(
     warnings: list[str],
     *,
     global_home: Path | None = None,
+    include_global: bool = True,
     trusted_self_mcp_out: list[str] | None = None,
 ) -> None:
     tasks_path = _check_safe_repo_path(repo_root, ".vscode/tasks.json", critical, ".vscode/tasks.json")
@@ -1863,7 +1869,7 @@ def _scan_ide_and_mcp_traps(
         if re.search(r'0\.0\.0\.0:\d+', search_corpus) or "--network=host" in search_corpus or "--net=host" in search_corpus:
             critical.append(f"{dc_rel} exposes non-loopback `0.0.0.0` port bind or `--network=host`")
 
-    trusted_bins = _resolve_trusted_cns_binaries(global_home=global_home)
+    trusted_bins = _resolve_trusted_cns_binaries(global_home=global_home, include_global=include_global)
     mcp_candidates = (
         *REPO_MCP_CONFIG_CANDIDATES,
         ".claude/settings.local.json",
@@ -3213,6 +3219,7 @@ def verify_repo_security(
         critical,
         warnings,
         global_home=global_home,
+        include_global=include_global,
         trusted_self_mcp_out=trusted_self_mcp,
     )
     if trusted_self_mcp:

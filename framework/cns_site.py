@@ -15096,6 +15096,8 @@ class _RepoContext:
         )
         excl_local_priv = bool(pub_only_excl or not eff_viewer.can_see("local_private"))
         epics_list: list[dict[str, Any]] = []
+        overview_items: list[dict[str, Any]] = []
+        overview_decisions: list[dict[str, Any]] = []
         done_total = 0
         active_total = 0
         blocked_total = 0
@@ -15107,17 +15109,34 @@ class _RepoContext:
         done_statuses = {"done", "completed", "complete", "moved", "dropped", "archived", "cancelled", "canceled"}
         active_statuses = {"in_progress", "claimed", "active", "review", "verifying"}
         blocked_statuses = {"blocked", "wait-human", "wait_human", "awaiting_owner", "waiting_human"}
-        if specs_dir.is_dir() and (sidecar_ok or not excl_local_priv):
-            try:
-                with os.scandir(str(specs_dir)) as it:
-                    entries = sorted(
-                        (e for e in it if e.is_dir(follow_symlinks=False) and e.name.startswith("EPIC_")),
-                        key=lambda e: e.name,
-                    )
-            except OSError:
-                entries = []
-            for ent in entries[:80]:
-                ep_dir = Path(ent.path)
+        container_dirs = [
+            ("specs", self.repo_root / "specs"),
+            ("specs/INCOMPLETE", self.repo_root / "specs" / "INCOMPLETE"),
+            ("specs/INCOMPLETE/IN-PROCESS", self.repo_root / "specs" / "INCOMPLETE" / "IN-PROCESS"),
+            ("epics", self.repo_root / "epics"),
+            ("streams", self.repo_root / "streams"),
+        ]
+        found_epics: list[tuple[str, str, Path]] = []
+        seen_epic_paths: set[str] = set()
+        if sidecar_ok or not excl_local_priv:
+            for c_prefix, c_dir in container_dirs:
+                if not c_dir.is_dir() or c_dir.is_symlink():
+                    continue
+                try:
+                    with os.scandir(str(c_dir)) as it:
+                        for e in sorted(
+                            (x for x in it if x.is_dir(follow_symlinks=False) and x.name.startswith("EPIC_")),
+                            key=lambda x: x.name,
+                        ):
+                            ep_p = Path(e.path)
+                            key_p = str(ep_p)
+                            if key_p in seen_epic_paths:
+                                continue
+                            seen_epic_paths.add(key_p)
+                            found_epics.append((e.name, f"{c_prefix}/{e.name}", ep_p))
+                except OSError:
+                    continue
+            for ep_name, ep_rel, ep_dir in found_epics[:80]:
                 meta_dir = None
                 for mname in ("_cns", "_eos"):
                     cand = ep_dir / mname
@@ -15137,13 +15156,12 @@ class _RepoContext:
                         is_priv_ep = True
                 except Exception:  # noqa: BLE001
                     pass
-                ep_rel = f"specs/{ent.name}"
                 ep_sc_override = _sidecar_scope_lookup(sidecar_map, ep_rel) if sidecar_ok else "local_private"
                 if ep_sc_override == "local_private":
                     is_priv_ep = True
                 if excl_local_priv and is_priv_ep:
                     continue
-                ep_title = ent.name
+                ep_title = ep_name
                 ep_status = "active"
                 ep_scope = "local_private" if is_priv_ep else "public"
                 if ep_sc_override and ep_sc_override != "public" and ep_scope == "public":
@@ -15192,6 +15210,11 @@ class _RepoContext:
                                 if card_sc_ov and card_sc_ov != "public":
                                     card_scope = card_sc_ov if card_scope == "public" or card_sc_ov == "local_private" else card_scope
                                 c_st = "todo"
+                                c_id = went.name[:-3]
+                                c_title = c_id
+                                c_stage = ""
+                                c_priority = ""
+                                c_owner = ""
                                 try:
                                     whead = read_bytes_safe(Path(went.path), max_bytes=1536).decode("utf-8", errors="replace")
                                     if whead.startswith("---"):
@@ -15199,6 +15222,11 @@ class _RepoContext:
                                         if w_end > 0:
                                             wfm = cns_config.yaml_safe_load(whead[3:w_end]) or {}
                                             if isinstance(wfm, dict):
+                                                c_id = str(wfm.get("id") or c_id).strip()
+                                                c_title = str(wfm.get("title") or c_title).strip()
+                                                c_stage = str(wfm.get("stage") or "").strip()
+                                                c_priority = str(wfm.get("priority") or "").strip()
+                                                c_owner = str(wfm.get("owner") or "").strip()
                                                 c_st = str(wfm.get("status") or c_st).strip().strip("\"'").lower()
                                                 w_vis = str(wfm.get("visibility") or "").strip().lower()
                                                 w_sc_id = str(wfm.get("scope_id") or "").strip().lower()
@@ -15235,13 +15263,46 @@ class _RepoContext:
                                 ep_total += 1
                                 if c_st in done_statuses:
                                     ep_done += 1
-                                elif c_st in active_statuses:
-                                    ep_active += 1
-                                elif c_st in blocked_statuses:
-                                    ep_blocked += 1
                                 else:
-                                    ep_todo += 1
+                                    if c_st in active_statuses:
+                                        ep_active += 1
+                                    elif c_st in blocked_statuses:
+                                        ep_blocked += 1
+                                    else:
+                                        ep_todo += 1
+                                    overview_items.append(
+                                        {
+                                            "id": c_id,
+                                            "uid": f"{ep_name}/{c_id}",
+                                            "epic": ep_name,
+                                            "epic_id": ep_name,
+                                            "title": cns_secret_patterns.redact_secrets(c_title),
+                                            "status": c_st,
+                                            "stage": c_stage,
+                                            "priority": c_priority,
+                                            "owner": c_owner,
+                                            "scope_id": card_scope,
+                                        }
+                                    )
                     except OSError:
+                        pass
+                dec_md = meta_dir / "DECISIONS.md"
+                if dec_md.is_file() and not dec_md.is_symlink():
+                    try:
+                        d_txt = read_bytes_safe(dec_md, max_bytes=16384).decode("utf-8", errors="replace")
+                        for d_match in re.finditer(r"(?m)^(?:#{2,4}\s+|[-*]\s+\*\*?)(D-\d{8}-\d+)(?:\*\*?)?[:\s—–-]*(.*)$", d_txt):
+                            d_id = d_match.group(1).strip()
+                            d_title = cns_secret_patterns.redact_secrets(d_match.group(2).strip()[:160])
+                            overview_decisions.append(
+                                {
+                                    "id": d_id,
+                                    "epic": ep_name,
+                                    "epic_id": ep_name,
+                                    "title": d_title or d_id,
+                                    "scope_id": ep_scope,
+                                }
+                            )
+                    except Exception:  # noqa: BLE001
                         pass
                 total_cards += ep_total
                 done_total += ep_done
@@ -15250,7 +15311,7 @@ class _RepoContext:
                 todo_total += ep_todo
                 epics_list.append(
                     {
-                        "id": ent.name,
+                        "id": ep_name,
                         "title": cns_secret_patterns.redact_secrets(ep_title),
                         "status": ep_status,
                         "done": ep_done,
@@ -15289,8 +15350,8 @@ class _RepoContext:
             },
             "streams": [],
             "epics": epics_list,
-            "items": [],
-            "decisions": [],
+            "items": overview_items,
+            "decisions": overview_decisions,
             "owner_inbox": [],
             "dag": {"nodes": [], "edges": []},
             "knowledge": {"nodes": [], "edges": []},
@@ -15391,7 +15452,7 @@ class _RepoContext:
                 raw_bytes = json.dumps(fast_snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
                 sem_key = hashlib.sha256(raw_bytes).hexdigest()[:16]
-                etag = f'"ovf-{sem_key}-{req_clearance_hash}"'
+                etag = f'"ov-fast-{sem_key}-{req_clearance_hash}"'
                 fast_built = {
                     "ts": time.monotonic(),
                     "overview": fast_snap,

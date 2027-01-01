@@ -6051,7 +6051,8 @@ def run_doctor(
     )
     for f in lint_report.get("findings") or []:
         sev = str(f.get("severity") or "info")
-        if sev not in ("error", "warning"):
+        summary_s = str(f.get("summary") or "")
+        if sev not in ("error", "warning") and "shadows repository AGENTS.md" not in summary_s:
             continue
         _add(
             code=str(f.get("code") or "RL-00"),

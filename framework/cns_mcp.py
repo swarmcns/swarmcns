@@ -19664,11 +19664,10 @@ class CnsMcpServer:
                 transient_rejection = True
                 self._log(f"extension MCP tool skipped ({r_name}, status={r_status}): {r_reason}")
         if transient_rejection:
-            # Cache keyed by (gen, trust_sig) so repeated tools/list calls stay <300ms
-            # without re-running _scan_lean_traps until trust anchor or active manifests change.
-            self._ext_cache_gen = gen
-            self._ext_cache_trust_sig = trust_sig
-            self._ext_registry_cache = merged
+            # Never permanently poison _ext_cache_gen on transient trust/load errors.
+            self._ext_cache_gen = -1
+            self._ext_cache_trust_sig = ""
+            self._ext_registry_cache = None
             self._ext_allowed_profiles = allowed_map
             return merged
         self._ext_cache_gen = gen

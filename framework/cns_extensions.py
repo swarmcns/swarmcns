@@ -892,6 +892,7 @@ def _cached_verify_repo_security_fast(
 
     sig_paths = (
         root_res / ".git" / "config",
+        root_res / ".git" / "hooks",
         root_res / "cns" / "cns_repo_config.yaml",
         root_res / "eos" / "eos_repo_config.yaml",
         root_res / ".mcp.json",
@@ -903,8 +904,24 @@ def _cached_verify_repo_security_fast(
         root_res / "AGENTS.md",
         root_res / "CLAUDE.md",
         root_res / ".cns-local" / "trust_policy.json",
+        cns_trust.trusted_git_hooks_path(),
     )
-    sig = (id(fn), tuple(_mt(p) for p in sig_paths), int(time.monotonic() // 5))
+    hooks_sig: tuple[tuple[str, int, int, int], ...] = ()
+    hooks_dir = root_res / ".git" / "hooks"
+    try:
+        if hooks_dir.is_dir() and not hooks_dir.is_symlink():
+            h_entries = []
+            with os.scandir(str(hooks_dir)) as hit:
+                for hent in hit:
+                    try:
+                        hst = hent.stat(follow_symlinks=False)
+                        h_entries.append((hent.name, hst.st_mtime_ns, hst.st_size, hst.st_mode))
+                    except OSError:
+                        continue
+            hooks_sig = tuple(sorted(h_entries))
+    except OSError:
+        hooks_sig = ()
+    sig = (id(fn), tuple(_mt(p) for p in sig_paths), hooks_sig, int(time.monotonic() // 5))
     key = str(root_res)
     with _EXT_SEC_CACHE_LOCK:
         hit = _EXT_SEC_CACHE.get(key)

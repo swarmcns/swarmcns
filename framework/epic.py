@@ -17364,9 +17364,7 @@ def check_for_upgrades(
         runtime_mode = str(rcfg.get("runtime") or "").strip().lower()
     except Exception:
         runtime_mode = ""
-    is_cli_runtime = runtime_mode == "cli" or (
-        not (root / "cns" / "epic.py").is_file() and not (root / "eos" / "epic.py").is_file()
-    )
+    is_cli_runtime = runtime_mode == "cli"
     if is_cli_runtime:
         upgrade_command = "~/.cns/bin/cns update"
     else:

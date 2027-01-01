@@ -20,7 +20,7 @@ cns --version
 ## Included Components & Optional Local MCP Server
 
 - **Skills (`skills/`):** On-demand guides for SwarmCNS state rehydration, atomic work-card claims, `cns verify` receipts, conversation forking safety, live board directives, and strict pre-push checks (`install_plugin.py --target claude` installs `skills/` only without duplicate `commands/` shadowed by skills).
-- **Optional Local Stdio MCP Server:** Claude Code users who want local MCP tools (`readonly` default for safe repo-scoped inspection; `cos` / `full` when write access is explicitly needed) can register the server in `.mcp.json`, `~/.claude.json`, or via `claude mcp add` (not `settings.json` `mcpServers`):
+- **Optional Local Stdio MCP Server:** Claude Code users who want local MCP tools (`readonly` default for safe repo-scoped inspection; `primitives` / `core` / `cos` / `full` when explicit profiles or write access are needed) can register the server in `.mcp.json`, `~/.claude.json`, or via `claude mcp add` (not `settings.json` `mcpServers`):
 
 ```bash
 claude mcp add swarmcns -- ~/.cns/bin/cns mcp serve --repo /path/to/project --profile readonly

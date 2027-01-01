@@ -7147,7 +7147,7 @@
         }
       }
     } catch (_err) {}
-    if (_HAS_WINDOW && window.location && typeof URLSearchParams === "function" && typeof history !== "undefined" && history.replaceState) {
+    if (typeof window !== "undefined" && window.location && typeof URLSearchParams === "function" && typeof history !== "undefined" && history.replaceState) {
       try {
         const qs = new URLSearchParams(window.location.search || "");
         if (clean.epic) qs.set("focus_epic", clean.epic);
@@ -7366,7 +7366,7 @@
   }
 
   function syncFocusBarDom() {
-    if (!_HAS_DOCUMENT) return;
+    if (typeof document === "undefined") return;
     const bar = document.getElementById("persistentFocusBar");
     if (!bar) return;
     while (bar.firstChild) bar.removeChild(bar.firstChild);

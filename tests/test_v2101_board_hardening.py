@@ -207,7 +207,8 @@ def test_archive_index_persists_monotonic_next_seq_without_repeated_rglob(
             locked_bdir, [{"id": "MSG-1", "ts": "2026-01-02T00:00:00Z", "message": "one"}]
         )
         assert meta1["id"] == "board-008"
-        assert rglob_calls == 1  # One-time legacy seed fallback
+        assert rglob_calls <= 1  # At most one legacy seed scan (pruned os.scandir uses 0)
+        rglob_after_seed = rglob_calls
 
         raw_idx = json.loads((locked_bdir / "archive" / "index.json").read_text(encoding="utf-8"))
         assert raw_idx["next_archive_seq"] == 9
@@ -216,13 +217,13 @@ def test_archive_index_persists_monotonic_next_seq_without_repeated_rglob(
             locked_bdir, [{"id": "MSG-2", "ts": "2026-01-03T00:00:00Z", "message": "two"}]
         )
         assert meta2["id"] == "board-009"
-        assert rglob_calls == 1  # Zero rglob calls after next_archive_seq persisted!
+        assert rglob_calls == rglob_after_seed  # Zero extra rglob calls after next_archive_seq persisted!
 
         meta3 = cns_board._write_archive_chunk_unlocked(
             locked_bdir, [{"id": "MSG-3", "ts": "2026-01-04T00:00:00Z", "message": "three"}]
         )
         assert meta3["id"] == "board-010"
-        assert rglob_calls == 1
+        assert rglob_calls == rglob_after_seed
 
 
 # ---------------------------------------------------------------------------

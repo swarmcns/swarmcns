@@ -194,15 +194,16 @@ def test_archive_recent_ids_eliminates_repeated_rglob(
 
         monkeypatch.setattr(Path, "rglob", _counting_rglob)
 
-        # First call seeds recent_ids.json (one-time rglob).
+        # First call seeds recent_ids.json (at most one rglob; pruned os.scandir uses 0).
         ids1 = cns_board._load_archived_message_ids_unlocked(bdir)
         assert "LEGACY-1" in ids1
-        assert rglob_calls == 1
+        assert rglob_calls <= 1
+        rglob_after_seed = rglob_calls
 
-        # Subsequent calls hit recent_ids.json with ZERO rglob scans.
+        # Subsequent calls hit recent_ids.json with ZERO extra rglob scans.
         ids2 = cns_board._load_archived_message_ids_unlocked(bdir)
         assert "LEGACY-1" in ids2
-        assert rglob_calls == 1
+        assert rglob_calls == rglob_after_seed
 
         # Seed index.json next_archive_seq so we measure only dedup rglob calls here.
         cns_board._save_archive_index_unlocked(bdir, [], next_archive_seq=2)
@@ -216,11 +217,11 @@ def test_archive_recent_ids_eliminates_repeated_rglob(
             ],
         )
         assert added == 1
-        assert rglob_calls == 1
+        assert rglob_calls == rglob_after_seed
 
         ids3 = cns_board._load_archived_message_ids_unlocked(bdir)
         assert {"LEGACY-1", "LEGACY-2"}.issubset(ids3)
-        assert rglob_calls == 1
+        assert rglob_calls == rglob_after_seed
 
 
 def test_protected_card_events_survive_rollover_until_acked(

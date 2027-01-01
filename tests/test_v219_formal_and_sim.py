@@ -340,7 +340,7 @@ def test_sim_lab_all_has_30_passing_scenarios_including_v219() -> None:
     res = cns_sim.run_sim_lab(suite="all")
     assert res["suite"] == "all"
     assert res["total_count"] == 34
-    assert res["passed_count"] == 33, res
+    assert res["passed_count"] == 34, res
     assert res["all_passed"] is True, res
     assert res["token_cost_usd"] == 0.0
     ids = {sc["id"] for sc in res["scenarios"]}

@@ -6537,10 +6537,13 @@ def _scenario_calibrated_decisions_spi(
 
     # (c) NFKC + secret/PII placeholder scrubbing + zero plaintext in 0o600 shadow receipts.
     synthetic_api_key = "sk-" + "proj-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+    synthetic_email = "alice" + "@" + "example.com"
+    synthetic_phone = "555-" + "234-" + "5678"
+    synthetic_ssn = "123-" + "45-" + "6789"
     raw_secret_body = (
-        "Contact alice@example.com or 555-234-5678, SSN 123-45-6789, "
+        f"Contact {synthetic_email} or {synthetic_phone}, SSN {synthetic_ssn}, "
         f"URL https://example.com/path?token=xyz, key {synthetic_api_key} "
-        "and repeat alice@example.com"
+        f"and repeat {synthetic_email}"
     )
     res_c = adapter.evaluate(
         raw_secret_body,
@@ -6552,7 +6555,7 @@ def _scenario_calibrated_decisions_spi(
     if not res_c.ok or len(calls) != 1:
         return False, f"(c) scrubbed ZDR call failed: {res_c!r}"
     sent_input = str(calls[0].get("shared_input") or "")
-    for forbidden in ("alice@example.com", "555-234-5678", "123-45-6789", "sk-proj-"):
+    for forbidden in (synthetic_email, synthetic_phone, synthetic_ssn, "sk-" + "proj-"):
         if forbidden in sent_input:
             return False, f"(c) plaintext leaked into outbound decision payload: {forbidden!r}"
     for placeholder in ("[EMAIL_1]", "[PHONE_1]", "[SSN_1]", "[URL_1]", "[REDACTED]"):
@@ -6563,7 +6566,7 @@ def _scenario_calibrated_decisions_spi(
     shadow_text = read_text_safe(shadow_path, encoding="utf-8")
     if shadow_mode != "0o600":
         return False, f"(c) shadow log mode must be 0o600, got {shadow_mode}"
-    for forbidden in ("alice@example.com", "555-234-5678", "123-45-6789", "sk-proj-", "Contact"):
+    for forbidden in (synthetic_email, synthetic_phone, synthetic_ssn, "sk-" + "proj-", "Contact"):
         if forbidden in shadow_text:
             return False, f"(c) plaintext leaked into shadow log: {forbidden!r}"
 
