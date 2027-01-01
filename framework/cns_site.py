@@ -14686,7 +14686,18 @@ class _RepoContext:
                         continue
                     if ep_md_path.is_file():
                         try:
-                            ep_raw = ep_md_path.read_text(encoding="utf-8", errors="replace")
+                            import cns_storage as _cs_k  # noqa: PLC0415
+
+                            _rel_ep = ep_md_path.resolve().relative_to(self.repo_root.resolve()).as_posix()
+                            _prov_k = _cs_k.StoreRegistry.for_repo(self.repo_root).get_provider()
+                            _mid_k = str(getattr(_prov_k, "mount_id", None) or _cs_k.DEFAULT_MOUNT)
+                            _ref_k = _cs_k.ObjRef(
+                                backend=_prov_k.capabilities().backend_id,
+                                mount=_mid_k,
+                                logical_key=_rel_ep,
+                            )
+                            _res_k = _prov_k.read(_ref_k, viewer=eff_viewer)
+                            ep_raw = _res_k.as_text() if isinstance(_res_k, _cs_k.Readable) else ""
                             fm_res = self.epic_mod.split_front_matter(ep_raw)
                             fm_text = fm_res[0] if isinstance(fm_res, tuple) else ""
                             if fm_text:

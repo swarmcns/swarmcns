@@ -154,6 +154,7 @@ CORE_REQUIRED_EOS_FILES: tuple[str, ...] = (
     "cns_scale.py",
     "cns_scale_advisor.py",
     "cns_deploy.py",
+    "cns_recap.py",
     "cns_sim_scale.py",
     "cns_mcp.py",
     "cns_site.py",

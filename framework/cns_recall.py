@@ -19082,7 +19082,7 @@ def _discover_epic_dirs_for_sessions(root: Path) -> list[tuple[Path, bool]]:
 
 
 def _read_bounded_regular_text(path: Path, *, boundary_root: Path, max_bytes: int) -> tuple[str, float]:
-    """Read up to ``max_bytes`` from a non-symlink regular file contained inside ``boundary_root``."""
+    """Read up to ``max_bytes`` from a non-symlink regular file contained inside ``boundary_root`` via Storage SPI."""
     try:
         st = os.lstat(str(path))
     except OSError:
@@ -19094,14 +19094,31 @@ def _read_bounded_regular_text(path: Path, *, boundary_root: Path, max_bytes: in
     except RecallSecurityError:
         return "", 0.0
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(path), flags)
-        try:
-            data = os.read(fd, max_bytes)
-        finally:
-            os.close(fd)
-        return data.decode("utf-8", errors="replace"), float(st.st_mtime)
-    except OSError:
+        rel_key = path.resolve().relative_to(boundary_root.resolve()).as_posix()
+        prov = cns_storage.StoreRegistry.for_repo(boundary_root).get_provider()
+        mount_id = str(getattr(prov, "mount_id", None) or cns_storage.DEFAULT_MOUNT)
+        ref = cns_storage.ObjRef(
+            backend=prov.capabilities().backend_id,
+            mount=mount_id,
+            logical_key=rel_key,
+        )
+        res = prov.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+        if isinstance(res, cns_storage.Locked) and getattr(res, "scope_id", None):
+            retry_viewer = cns_storage.ViewerContext.create(
+                "local-session-indexer",
+                visible={
+                    cns_storage.SCOPE_PUBLIC,
+                    cns_storage.SCOPE_REPO_PRIVATE,
+                    cns_storage.SCOPE_LOCAL_PRIVATE,
+                    str(res.scope_id),
+                },
+            )
+            res = prov.read(ref, viewer=retry_viewer)
+        if isinstance(res, cns_storage.Readable):
+            raw = res.as_bytes()[: max(0, int(max_bytes))]
+            return raw.decode("utf-8", errors="replace"), float(st.st_mtime)
+        return "", 0.0
+    except Exception:  # noqa: BLE001
         return "", 0.0
 
 

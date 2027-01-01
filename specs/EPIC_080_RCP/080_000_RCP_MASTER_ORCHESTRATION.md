@@ -26,4 +26,4 @@ Make SwarmCNS immediately valuable to solo and team engineers within 60 seconds 
 3. `scripts/check_cns_invariants.py` + `tests/test_i18n_v110.py` + full pytest suite green.
 4. Real-browser Visual QA on `127.0.0.1:18767` (light & dark themes, 0 console/4xx/5xx errors).
 5. Cold Cross-Model `@verifier` (`Gemini Carbon (Medium)`) `VERDICT: PASS (0 P0, 0 P1, 0 P2)`.
-6. `python3 framework/epic.py ship-check --strict --json`, clean push to `origin/main`, GitHub Actions CI green, `--kind handoff` posted to both `/Users/nova/swarmcns/.cns-board/` and `/Users/nova/nova-repos-ATC/.cns-board/`, and `epic_080_rcp_done` set `READY --ci-green --broadcast`.
+6. `python3 framework/epic.py ship-check --strict --json`, clean push to `origin/main`, GitHub Actions CI green, `--kind handoff` posted to both the SwarmCNS repo `.cns-board/` and the ATC `.cns-board/`, and `epic_080_rcp_done` set `READY --ci-green --broadcast`.
