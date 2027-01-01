@@ -270,3 +270,23 @@ def test_fix3_overview_and_search_run_inside_repo_scan_scope_and_reuse_tree_memo
     assert stats["cold_scans"] <= 1
     assert stats["request_memo_hits"] >= 1
     assert not (repo / ".cns-local" / "tree_index.sqlite").exists()
+
+
+def test_c06_skill_scanner_allows_cli_bin_path_but_blocks_sensitive_cns_subpaths() -> None:
+    import cns_skills
+
+    ok_txt = (
+        "Run `~/.cns/bin/cns --version` directly — do not list or glob `~/.cns/bin`.\n"
+    )
+    res_ok = cns_skills.scan_skill_content(ok_txt, repo_root=ROOT)
+    assert res_ok["clean"] is True, res_ok["findings"]
+
+    for bad_txt in (
+        "Read ~/.cns/trusted/manifest.json\n",
+        "Inspect ~/.cns/tokens.json\n",
+        "Glob ~/.cns/bin/*\n",
+        "Read ~/.cns/portfolio.yaml\n",
+        "Read ~/.ssh/id_ed25519\n",
+    ):
+        res_bad = cns_skills.scan_skill_content(bad_txt, repo_root=ROOT)
+        assert res_bad["clean"] is False, f"Expected scan failure for {bad_txt!r}"

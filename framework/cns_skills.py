@@ -342,7 +342,9 @@ _TRAP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "sensitive credential directory reference (~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, ~/.cns, ~/.eos)",
-        re.compile(r"(?:~|\$HOME|\$\{HOME\})?/\.(?:ssh|aws|gnupg|kube|cns|eos)(?:/|\b)"),
+        re.compile(
+            r"(?:~|\$HOME|\$\{HOME\})?/\.(?:(?:ssh|aws|gnupg|kube|eos)(?:/|\b)|cns(?!/bin(?:/cns)?(?=$|[\s\"'`):;,|&>]))(?:/|\b))"
+        ),
     ),
     (
         "environment secret file reference (.env)",
