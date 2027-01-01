@@ -18,6 +18,7 @@ modifies any file on disk.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -43,11 +44,64 @@ ALWAYS_ON_BUDGET_WARN_CHARS = 12_000
 RL12_BOOSTER_COUNT_THRESHOLD = 5
 RL12_BOOSTER_DENSITY_PER_1000 = 3.0
 
+VALID_RULE_CLIENTS: tuple[str, ...] = (
+    "antigravity",
+    "claude",
+    "codex",
+    "cursor",
+    "windsurf",
+    "repo_shared",
+)
+
+# Per-IDE truncation/eviction budgets (§2.8).
+IDE_RULE_BUDGETS: dict[str, dict[str, Any]] = {
+    "codex": {"max_combined_bytes": 32_768},
+    "windsurf": {"max_file_chars": 6_000, "max_combined_chars": 12_000},
+    "claude": {"max_combined_chars": 40_000, "requires_agents_import": True},
+    "cursor": {"max_always_on_chars": 12_000},
+    "antigravity": {"max_tokens": 16_000, "chars_per_token": 4},
+}
+
+_AGENTS_MD_IMPORT_RE = re.compile(r"(?:^|\s)@(?:\./)?AGENTS\.md\b", re.MULTILINE)
+
+_EPIC_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".lake",
+        "lake-packages",
+        ".elan",
+        "build",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        "target",
+        "dist",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".cache",
+        ".cns-worktrees",
+        ".eos-worktrees",
+        "examples",
+        "formal",
+        "tests",
+        "backups",
+        "backup",
+        ".backups",
+    }
+)
+
 REPO_RULE_FILES: tuple[str, ...] = (
     "AGENTS.md",
     "CLAUDE.md",
     "GEMINI.md",
     ".cursorrules",
+    ".windsurfrules",
     ".clinerules",
     ".roo/rules/cns.md",
     ".roo/rules/eos.md",
@@ -280,9 +334,64 @@ class RuleLintFinding:
     excerpt: str
     summary: str
     recommendation: str
+    client: str = "repo_shared"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _infer_rule_client(path: Path, *, display_path: str = "", is_global: bool = False) -> str:
+    """Classify the IDE/client provenance of a scanned rule file."""
+    parts_lower = [p.lower() for p in path.parts]
+    name_lower = path.name.lower()
+    disp_lower = (display_path or path.as_posix()).lower().replace("\\", "/")
+
+    if is_global or disp_lower.startswith("global:"):
+        if ".gemini" in parts_lower or "antigravity" in parts_lower or name_lower == "gemini.md":
+            return "antigravity"
+        if ".claude" in parts_lower or name_lower == "claude.md":
+            return "claude"
+        if ".codex" in parts_lower:
+            return "codex"
+        if ".cursor" in parts_lower or name_lower == ".cursorrules":
+            return "cursor"
+        if "windsurf" in parts_lower or ".windsurf" in parts_lower or name_lower == ".windsurfrules":
+            return "windsurf"
+        return "repo_shared"
+
+    if disp_lower == "claude.md" or disp_lower.startswith(".claude/") or name_lower == "claude.md":
+        return "claude"
+    if disp_lower == "gemini.md" or disp_lower.startswith(".gemini/") or name_lower == "gemini.md":
+        return "antigravity"
+    if disp_lower == ".cursorrules" or disp_lower.startswith(".cursor/"):
+        return "cursor"
+    if disp_lower == ".windsurfrules" or disp_lower.startswith(".windsurf/"):
+        return "windsurf"
+    if disp_lower.startswith(".codex/"):
+        return "codex"
+    return "repo_shared"
+
+
+def _has_agents_md_import(text: str) -> bool:
+    """Return True iff ``text`` imports ``@AGENTS.md`` outside fenced code blocks."""
+    for _lineno, line in _iter_non_fenced_lines(text):
+        if _AGENTS_MD_IMPORT_RE.search(line):
+            return True
+    return False
+
+
+def _is_always_on_rule_text(text: str, *, display_path: str, is_global: bool) -> bool:
+    if text.startswith("---"):
+        fm_end = text.find("\n---", 3)
+        if fm_end != -1 and _ON_DEMAND_FRONTMATTER_RE.search(text[3:fm_end]):
+            return False
+    file_name = Path(display_path).name
+    return (
+        is_global
+        or file_name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".windsurfrules", ".clinerules", "opencode.md")
+        or display_path.endswith(".mdc")
+        or display_path.startswith((".roo/rules/", ".cns/rules/", ".windsurf/rules/"))
+    )
 
 
 def _is_safe_regular_file(path: Path, root: Path | None = None) -> bool:
@@ -315,11 +424,14 @@ def _discover_repo_rule_files(repo_root: Path) -> list[Path]:
     for rel in REPO_RULE_FILES:
         _add(repo_root / rel)
 
-    for rules_dir in (repo_root / ".cursor" / "rules", repo_root / ".roo" / "rules"):
+    for rules_dir in (repo_root / ".cursor" / "rules", repo_root / ".roo" / "rules", repo_root / ".windsurf" / "rules"):
         if rules_dir.is_dir() and not rules_dir.is_symlink():
             for p in sorted(rules_dir.rglob("*")):
                 if p.suffix.lower() in (".md", ".mdc", ".txt"):
                     _add(p)
+
+    for single_rel in (".codex/AGENTS.md", ".claude/CLAUDE.md"):
+        _add(repo_root / single_rel)
 
     # Modular upgrade-safe repo-local rules (.cns/rules/**/*.md) with strict repo-root containment.
     if _cns_hooks is not None and hasattr(_cns_hooks, "list_safe_rule_paths"):
@@ -353,6 +465,7 @@ def _discover_global_rule_files(
     for single in (
         home / ".claude" / "CLAUDE.md",
         home / ".codex" / "AGENTS.md",
+        home / ".codeium" / "windsurf" / "memories" / "global_rules.md",
     ):
         try:
             if _is_safe_regular_file(single):
@@ -363,6 +476,7 @@ def _discover_global_rule_files(
     for folder in (
         home / ".gemini" / "config" / "rules",
         home / ".cursor" / "rules",
+        home / ".windsurf" / "rules",
     ):
         try:
             if not folder.is_dir() or folder.is_symlink():
@@ -418,6 +532,7 @@ def _lint_rl12_bloat(
     display_path: str,
     is_global: bool,
     findings: list[RuleLintFinding],
+    client: str = "repo_shared",
 ) -> None:
     """Emit RL-12a/b/c warnings for urgency boosters, review/thinking rituals, and token countdowns."""
     layer = "L4_personal" if is_global else "L3_repo_contract"
@@ -453,6 +568,7 @@ def _lint_rl12_bloat(
                         "Rely on deterministic verification commands and roll-up/milestone review gates "
                         "instead of mandating per-step self-review or explicit thinking-tag wrappers."
                     ),
+                    client=client,
                 )
             )
 
@@ -470,6 +586,7 @@ def _lint_rl12_bloat(
                         "Remove visible per-turn token countdowns. Expose factual wall-clock timeout env vars "
                         "or coarse spend bands outside turn-level prose instead."
                     ),
+                    client=client,
                 )
             )
 
@@ -499,6 +616,7 @@ def _lint_rl12_bloat(
                     "as crisp declarative invariants; reserve mechanical enforcement for hooks/validators "
                     "and API effort settings."
                 ),
+                client=client,
             )
         )
 
@@ -512,12 +630,12 @@ def _lint_rule_text_into(
     push_policy: str = "no_push",
     audit_bloat: bool = False,
     bloat_only: bool = False,
+    client: str = "repo_shared",
 ) -> tuple[bool, int]:
     """Scan instruction/rule text in memory. Returns (mentions_eos, char_count)."""
     mentions_eos = bool(_EOS_WIRING_CUE_RE.search(text))
     char_count = len(text)
     file_has_eos_boundary = bool(_EOS_BOUNDARY_CUE_RE.search(text))
-    file_name = Path(display_path).name
 
     if audit_bloat:
         _lint_rl12_bloat(
@@ -525,26 +643,13 @@ def _lint_rule_text_into(
             display_path=display_path,
             is_global=is_global,
             findings=findings,
+            client=client,
         )
     if bloat_only:
         return mentions_eos, char_count
 
     # RL-08: Always-on context budget check (skip files explicitly marked on-demand in frontmatter)
-    has_on_demand_fm = False
-    if text.startswith("---"):
-        fm_end = text.find("\n---", 3)
-        if fm_end != -1 and _ON_DEMAND_FRONTMATTER_RE.search(text[3:fm_end]):
-            has_on_demand_fm = True
-    is_always_on = (
-        not has_on_demand_fm
-        and (
-            is_global
-            or file_name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".clinerules", "opencode.md")
-            or display_path.endswith(".mdc")
-            or display_path.startswith(".roo/rules/")
-            or display_path.startswith(".cns/rules/")
-        )
-    )
+    is_always_on = _is_always_on_rule_text(text, display_path=display_path, is_global=is_global)
     if is_always_on and char_count > ALWAYS_ON_BUDGET_WARN_CHARS:
         findings.append(
             RuleLintFinding(
@@ -560,6 +665,7 @@ def _lint_rule_text_into(
                     "invariants here and move deep checklists into on-demand files (such as "
                     "eos/CNS_AGENT_RULES.md and docs/handbooks/) with explicit 'when to read' triggers."
                 ),
+                client=client,
             )
         )
 
@@ -730,6 +836,7 @@ def _lint_rule_text_into(
                         "human authorization or Release Playbook Gate 6 (or set push_policy: push_on_complete "
                         "strictly for an authorized orchestrator at exit gate)."
                     ),
+                    client=client,
                 )
             )
 
@@ -773,6 +880,7 @@ def _lint_single_file(
     push_policy: str = "no_push",
     audit_bloat: bool = False,
     bloat_only: bool = False,
+    client: str = "repo_shared",
 ) -> tuple[bool, int]:
     """Scan one instruction/rule file. Returns (mentions_eos, char_count)."""
     try:
@@ -787,6 +895,7 @@ def _lint_single_file(
         push_policy=push_policy,
         audit_bloat=audit_bloat,
         bloat_only=bloat_only,
+        client=client,
     )
 
 
@@ -862,37 +971,57 @@ def _git_ignored_paths(repo_root: Path, rel_paths: list[str]) -> set[str]:
     return {line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()}
 
 
-def _lint_epic_and_spec_naming(repo_root: Path, findings: list[RuleLintFinding]) -> dict[str, Any]:
-    """Inspect discovered epics for duplicate non-unique spec filenames or unkeyed epic directories."""
-    raw_epics: list[Path] = []
-    skip_top = {
-        ".git",
-        "node_modules",
-        ".venv",
-        "venv",
-        "examples",
-        "formal",
-        "tests",
-        "backups",
-        "backup",
-        ".backups",
-    }
-    for meta_name in ("_cns", "_eos"):
-      for cns_dir in sorted(repo_root.rglob(meta_name)):
-        try:
-            if not cns_dir.is_dir() or cns_dir.is_symlink():
-                continue
-            rel_parts = cns_dir.relative_to(repo_root).parts
-        except (ValueError, OSError):
-            continue
-        if any(part in skip_top or part.startswith((".cns-", ".eos-")) for part in rel_parts):
-            continue
-        if (cns_dir / "EPIC.md").is_file():
-            raw_epics.append(cns_dir.parent)
+def _lint_epic_and_spec_naming(
+    repo_root: Path,
+    findings: list[RuleLintFinding],
+    *,
+    include_ignored_epics: bool = False,
+) -> dict[str, Any]:
+    """Inspect discovered epics for duplicate non-unique spec filenames or unkeyed epic directories.
 
+    Uses top-down pruned ``os.walk`` and anchors strictly on directories containing ``_cns/``
+    or ``_eos/`` with ``EPIC.md`` so pre-existing brownfield host ``specs/`` folders are never
+    mistaken for SwarmCNS epics.
+    """
+    raw_epics: list[Path] = []
+    seen_epics: set[Path] = set()
+    for dirpath, dirnames, _filenames in os.walk(repo_root, topdown=True, followlinks=False):
+        cur = Path(dirpath)
+        if cur.is_symlink():
+            dirnames[:] = []
+            continue
+        meta_present = [m for m in ("_cns", "_eos") if m in dirnames]
+        if meta_present:
+            for meta_name in meta_present:
+                cns_dir = cur / meta_name
+                try:
+                    if not cns_dir.is_dir() or cns_dir.is_symlink():
+                        continue
+                    rel_parts = cns_dir.relative_to(repo_root).parts
+                except (ValueError, OSError):
+                    continue
+                if any(part in _EPIC_SCAN_SKIP_DIRS or part.startswith((".cns-", ".eos-")) for part in rel_parts):
+                    continue
+                if (cns_dir / "EPIC.md").is_file() and cur not in seen_epics:
+                    seen_epics.add(cur)
+                    raw_epics.append(cur)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _EPIC_SCAN_SKIP_DIRS
+            and d not in ("_cns", "_eos")
+            and not d.startswith((".cns-", ".eos-"))
+        )
+
+    raw_epics.sort(key=lambda p: p.as_posix())
     epic_rel_map = {ep.relative_to(repo_root).as_posix(): ep for ep in raw_epics}
     ignored_epics = _git_ignored_paths(repo_root, list(epic_rel_map.keys()))
-    epics_found = [ep for rel, ep in epic_rel_map.items() if rel not in ignored_epics]
+    if include_ignored_epics:
+        epics_found = list(epic_rel_map.values())
+        ignored_skipped = 0
+    else:
+        epics_found = [ep for rel, ep in epic_rel_map.items() if rel not in ignored_epics]
+        ignored_skipped = len(ignored_epics)
 
     spec_basenames: dict[str, list[str]] = {}
     non_unique_epics: list[str] = []
@@ -908,7 +1037,10 @@ def _lint_epic_and_spec_naming(repo_root: Path, findings: list[RuleLintFinding])
                 if sp.is_file() and not sp.is_symlink():
                     raw_spec_rels.append((sp.name.lower(), sp.relative_to(repo_root).as_posix()))
 
-    ignored_specs = _git_ignored_paths(repo_root, [r for _, r in raw_spec_rels])
+    if include_ignored_epics:
+        ignored_specs: set[str] = set()
+    else:
+        ignored_specs = _git_ignored_paths(repo_root, [r for _, r in raw_spec_rels])
     for lower_name, rel_sp in raw_spec_rels:
         if rel_sp not in ignored_specs:
             spec_basenames.setdefault(lower_name, []).append(rel_sp)
@@ -951,7 +1083,302 @@ def _lint_epic_and_spec_naming(repo_root: Path, findings: list[RuleLintFinding])
 
     return {
         "epics_scanned": len(epics_found),
+        "epics_ignored_skipped": ignored_skipped,
         "non_unique_epic_dirs": non_unique_epics,
+    }
+
+
+def _read_text_if_safe(path: Path, root: Path | None = None) -> str | None:
+    if not _is_safe_regular_file(path, root):
+        return None
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def check_cross_ide_rule_budgets(
+    repo_root: Path | str,
+    *,
+    home_dir: Path | None = None,
+    include_global: bool = False,
+    client: str | None = None,
+) -> dict[str, Any]:
+    """Check per-IDE always-on rule truncation/eviction budgets (§2.8).
+
+    Evaluates:
+      - ``codex``: 32,768 bytes combined global + repo ``AGENTS.md``
+      - ``windsurf``: 6,000 chars/file & 12,000 chars total
+      - ``claude``: ``@AGENTS.md`` import + 40,000 chars combined
+      - ``cursor``: 12,000 chars always-on ``.mdc`` / ``.cursorrules``
+      - ``antigravity``: 16,000 estimated tokens (``chars // 4``) combined global + repo rules
+    """
+    root = Path(repo_root).expanduser().resolve()
+    raw_home = (home_dir or Path.home()).expanduser()
+    try:
+        home = raw_home.resolve()
+    except OSError:
+        home = raw_home
+
+    norm_client = str(client).strip().lower() if client else None
+    target_clients = (
+        [norm_client]
+        if (norm_client and norm_client in IDE_RULE_BUDGETS)
+        else list(IDE_RULE_BUDGETS.keys())
+    )
+
+    results: dict[str, Any] = {}
+    warnings: list[RuleLintFinding] = []
+
+    def _collect_bytes_and_chars(entries: list[tuple[str, Path, Path | None, bool]]) -> tuple[int, int, list[tuple[str, int, int]]]:
+        total_bytes = 0
+        total_chars = 0
+        per_file: list[tuple[str, int, int]] = []
+        seen: set[Path] = set()
+        for disp, p, containment_root, require_always_on in entries:
+            if not _is_safe_regular_file(p, containment_root):
+                continue
+            res_p = p.resolve()
+            if res_p in seen:
+                continue
+            seen.add(res_p)
+            txt = _read_text_if_safe(p, containment_root)
+            if txt is None:
+                continue
+            if require_always_on and not _is_always_on_rule_text(txt, display_path=disp, is_global=(containment_root is None)):
+                continue
+            n_bytes = len(txt.encode("utf-8"))
+            n_chars = len(txt)
+            total_bytes += n_bytes
+            total_chars += n_chars
+            per_file.append((disp, n_chars, n_bytes))
+        return total_chars, total_bytes, per_file
+
+    # Codex: 32,768 bytes combined global + repo AGENTS.md
+    if "codex" in target_clients:
+        codex_entries: list[tuple[str, Path, Path | None, bool]] = [("AGENTS.md", root / "AGENTS.md", root, False), (".codex/AGENTS.md", root / ".codex" / "AGENTS.md", root, False)]
+        if include_global:
+            codex_entries.append(("global:AGENTS.md", home / ".codex" / "AGENTS.md", None, False))
+        c_chars, c_bytes, c_files = _collect_bytes_and_chars(codex_entries)
+        limit_bytes = int(IDE_RULE_BUDGETS["codex"]["max_combined_bytes"])
+        over = c_bytes > limit_bytes
+        results["codex"] = {
+            "files": [f[0] for f in c_files],
+            "combined_bytes": c_bytes,
+            "combined_chars": c_chars,
+            "limit_bytes": limit_bytes,
+            "over_budget": over,
+            "ok": not over,
+        }
+        if over:
+            warnings.append(
+                RuleLintFinding(
+                    code="RL-08",
+                    severity="warning",
+                    layer="L3_repo_contract",
+                    file="AGENTS.md",
+                    line=1,
+                    excerpt=f"Codex combined AGENTS.md size {c_bytes:,} bytes exceeds {limit_bytes:,}-byte limit",
+                    summary="Combined global + repo AGENTS.md exceeds Codex's 32,768-byte context cap and risks silent truncation.",
+                    recommendation="Trim always-on AGENTS.md prose and move deep checklists into on-demand skills or docs/.",
+                    client="codex",
+                )
+            )
+
+    # Windsurf: 6,000 chars/file & 12,000 chars total
+    if "windsurf" in target_clients:
+        ws_entries: list[tuple[str, Path, Path | None, bool]] = [(".windsurfrules", root / ".windsurfrules", root, False)]
+        ws_dir = root / ".windsurf" / "rules"
+        if ws_dir.is_dir() and not ws_dir.is_symlink():
+            for p in sorted(ws_dir.rglob("*")):
+                if p.suffix.lower() in (".md", ".mdc", ".txt"):
+                    ws_entries.append((p.relative_to(root).as_posix(), p, root, False))
+        if include_global:
+            ws_entries.append(("global:windsurf/global_rules.md", home / ".codeium" / "windsurf" / "memories" / "global_rules.md", None, False))
+            try:
+                gws_dir = home / ".windsurf" / "rules"
+                if gws_dir.is_dir() and not gws_dir.is_symlink():
+                    for p in sorted(gws_dir.glob("*")):
+                        if p.suffix.lower() in (".md", ".mdc", ".txt"):
+                            ws_entries.append((f"global:windsurf/{p.name}", p, None, False))
+            except OSError:
+                pass
+        w_chars, w_bytes, w_files = _collect_bytes_and_chars(ws_entries)
+        per_file_limit = int(IDE_RULE_BUDGETS["windsurf"]["max_file_chars"])
+        total_limit = int(IDE_RULE_BUDGETS["windsurf"]["max_combined_chars"])
+        oversized_files = [f[0] for f in w_files if f[1] > per_file_limit]
+        over = bool(oversized_files) or w_chars > total_limit
+        results["windsurf"] = {
+            "files": [f[0] for f in w_files],
+            "combined_chars": w_chars,
+            "combined_bytes": w_bytes,
+            "limit_file_chars": per_file_limit,
+            "limit_combined_chars": total_limit,
+            "oversized_files": oversized_files,
+            "over_budget": over,
+            "ok": not over,
+        }
+        if oversized_files:
+            warnings.append(
+                RuleLintFinding(
+                    code="RL-08",
+                    severity="warning",
+                    layer="L3_repo_contract",
+                    file=oversized_files[0],
+                    line=1,
+                    excerpt=f"Windsurf rule file exceeds {per_file_limit:,}-char limit: {', '.join(oversized_files[:3])}",
+                    summary="Windsurf rule file exceeds the 6,000-character per-file cap and risks truncation.",
+                    recommendation="Split oversized Windsurf rule files under 6,000 characters and keep combined rules under 12,000 characters.",
+                    client="windsurf",
+                )
+            )
+        elif w_chars > total_limit:
+            warnings.append(
+                RuleLintFinding(
+                    code="RL-08",
+                    severity="warning",
+                    layer="L3_repo_contract",
+                    file=w_files[0][0] if w_files else ".windsurfrules",
+                    line=1,
+                    excerpt=f"Windsurf combined rules {w_chars:,} chars exceeds {total_limit:,}-char limit",
+                    summary="Combined Windsurf rules exceed the 12,000-character cap and risk eviction.",
+                    recommendation="Condense always-on Windsurf rules to under 12,000 combined characters.",
+                    client="windsurf",
+                )
+            )
+
+    # Claude: @AGENTS.md import + 40,000 chars combined
+    if "claude" in target_clients:
+        cl_entries: list[tuple[str, Path, Path | None, bool]] = [
+            ("CLAUDE.md", root / "CLAUDE.md", root, False),
+            (".claude/CLAUDE.md", root / ".claude" / "CLAUDE.md", root, False),
+        ]
+        if include_global:
+            cl_entries.append(("global:CLAUDE.md", home / ".claude" / "CLAUDE.md", None, False))
+        claude_text = _read_text_if_safe(root / "CLAUDE.md", root)
+        agents_text = _read_text_if_safe(root / "AGENTS.md", root)
+        has_agents_import = bool(claude_text and _has_agents_md_import(claude_text))
+        if has_agents_import and agents_text is not None:
+            cl_entries.append(("AGENTS.md", root / "AGENTS.md", root, False))
+        cl_chars, cl_bytes, cl_files = _collect_bytes_and_chars(cl_entries)
+        cl_limit = int(IDE_RULE_BUDGETS["claude"]["max_combined_chars"])
+        over = cl_chars > cl_limit
+        shadowing = bool(claude_text is not None and agents_text is not None and not has_agents_import)
+        results["claude"] = {
+            "files": [f[0] for f in cl_files],
+            "combined_chars": cl_chars,
+            "combined_bytes": cl_bytes,
+            "limit_chars": cl_limit,
+            "has_agents_import": has_agents_import,
+            "shadows_agents_md": shadowing,
+            "over_budget": over,
+            "ok": (not over and not shadowing),
+        }
+        if over:
+            warnings.append(
+                RuleLintFinding(
+                    code="RL-08",
+                    severity="warning",
+                    layer="L3_repo_contract",
+                    file="CLAUDE.md",
+                    line=1,
+                    excerpt=f"Claude combined instructions {cl_chars:,} chars exceeds {cl_limit:,}-char limit",
+                    summary="Combined Claude instructions exceed 40,000 characters and risk context dilution or eviction.",
+                    recommendation="Keep CLAUDE.md and @AGENTS.md concise; move detailed playbooks to on-demand skills.",
+                    client="claude",
+                )
+            )
+
+    # Cursor: always-on .mdc + .cursorrules
+    if "cursor" in target_clients:
+        cur_entries: list[tuple[str, Path, Path | None, bool]] = [(".cursorrules", root / ".cursorrules", root, False)]
+        cur_dir = root / ".cursor" / "rules"
+        if cur_dir.is_dir() and not cur_dir.is_symlink():
+            for p in sorted(cur_dir.rglob("*")):
+                if p.suffix.lower() in (".md", ".mdc", ".txt"):
+                    cur_entries.append((p.relative_to(root).as_posix(), p, root, True))
+        if include_global:
+            try:
+                gcur_dir = home / ".cursor" / "rules"
+                if gcur_dir.is_dir() and not gcur_dir.is_symlink():
+                    for p in sorted(gcur_dir.glob("*")):
+                        if p.suffix.lower() in (".md", ".mdc", ".txt"):
+                            cur_entries.append((f"global:cursor/{p.name}", p, None, True))
+            except OSError:
+                pass
+        cur_chars, cur_bytes, cur_files = _collect_bytes_and_chars(cur_entries)
+        cur_limit = int(IDE_RULE_BUDGETS["cursor"]["max_always_on_chars"])
+        over = cur_chars > cur_limit
+        results["cursor"] = {
+            "files": [f[0] for f in cur_files],
+            "combined_chars": cur_chars,
+            "combined_bytes": cur_bytes,
+            "limit_chars": cur_limit,
+            "over_budget": over,
+            "ok": not over,
+        }
+        if over:
+            warnings.append(
+                RuleLintFinding(
+                    code="RL-08",
+                    severity="warning",
+                    layer="L3_repo_contract",
+                    file=cur_files[0][0] if cur_files else ".cursor/rules/",
+                    line=1,
+                    excerpt=f"Cursor always-on rules {cur_chars:,} chars exceeds {cur_limit:,}-char limit",
+                    summary="Combined always-on Cursor rules (.mdc / .cursorrules) risk eviction.",
+                    recommendation="Mark task-specific `.mdc` rules with `alwaysApply: false` or narrow `globs:` patterns.",
+                    client="cursor",
+                )
+            )
+
+    # Antigravity: 16,000 tokens (chars // 4) combined global + repo rules
+    if "antigravity" in target_clients:
+        ag_entries: list[tuple[str, Path, Path | None, bool]] = [
+            ("GEMINI.md", root / "GEMINI.md", root, False),
+            ("AGENTS.md", root / "AGENTS.md", root, False),
+        ]
+        if include_global:
+            try:
+                gag_dir = home / ".gemini" / "config" / "rules"
+                if gag_dir.is_dir() and not gag_dir.is_symlink():
+                    for p in sorted(gag_dir.glob("*")):
+                        if p.suffix.lower() in (".md", ".mdc", ".txt"):
+                            ag_entries.append((f"global:gemini/{p.name}", p, None, True))
+            except OSError:
+                pass
+        ag_chars, ag_bytes, ag_files = _collect_bytes_and_chars(ag_entries)
+        cpt = int(IDE_RULE_BUDGETS["antigravity"]["chars_per_token"])
+        tok_limit = int(IDE_RULE_BUDGETS["antigravity"]["max_tokens"])
+        est_tokens = ag_chars // cpt
+        over = est_tokens > tok_limit
+        results["antigravity"] = {
+            "files": [f[0] for f in ag_files],
+            "combined_chars": ag_chars,
+            "combined_bytes": ag_bytes,
+            "estimated_tokens": est_tokens,
+            "limit_tokens": tok_limit,
+            "over_budget": over,
+            "ok": not over,
+        }
+        if over:
+            warnings.append(
+                RuleLintFinding(
+                    code="RL-08",
+                    severity="warning",
+                    layer="L4_personal" if include_global else "L3_repo_contract",
+                    file=ag_files[0][0] if ag_files else "GEMINI.md",
+                    line=1,
+                    excerpt=f"Antigravity combined rules ~{est_tokens:,} tokens ({ag_chars:,} chars) exceeds {tok_limit:,}-token budget",
+                    summary="Combined Antigravity rules risk exceeding the 16k-token budget and dropping rules.",
+                    recommendation="Convert deep checklists into conditional rules or on-demand skills to keep always-on rules under 16k tokens.",
+                    client="antigravity",
+                )
+            )
+
+    return {
+        "budgets": results,
+        "findings": warnings,
     }
 
 
@@ -964,18 +1391,34 @@ def lint_repo_rules(
     push_policy: str | None = None,
     audit_bloat: bool = False,
     include_shipped: bool = False,
+    include_ignored_epics: bool = False,
+    client: str | None = None,
 ) -> dict[str, Any]:
     """Run read-only heuristic rule-conflict and naming-hygiene checks on ``repo_root``."""
     root = Path(repo_root).expanduser().resolve()
     eff_push_policy = _resolve_lint_push_policy(root, push_policy)
+    eff_client = str(client).strip().lower() if client else None
+    if eff_client in ("", "all"):
+        eff_client = None
+
+    def _client_in_scope(prov: str) -> bool:
+        if eff_client is None:
+            return True
+        return prov in (eff_client, "repo_shared")
+
     findings: list[RuleLintFinding] = []
     scanned_files: list[str] = []
+    rule_clients: dict[str, str] = {}
 
     repo_files = _discover_repo_rule_files(root)
     any_repo_mentions_eos = False
     for p in repo_files:
         rel = p.relative_to(root).as_posix()
+        prov = _infer_rule_client(p, display_path=rel, is_global=False)
+        if not _client_in_scope(prov):
+            continue
         scanned_files.append(rel)
+        rule_clients[rel] = prov
         mentions_eos, _ = _lint_single_file(
             p,
             display_path=rel,
@@ -983,6 +1426,7 @@ def lint_repo_rules(
             findings=findings,
             push_policy=eff_push_policy,
             audit_bloat=audit_bloat,
+            client=prov,
         )
         if mentions_eos:
             any_repo_mentions_eos = True
@@ -993,7 +1437,11 @@ def lint_repo_rules(
             if sp.resolve() in seen_resolved:
                 continue
             rel = sp.relative_to(root).as_posix()
+            prov = _infer_rule_client(sp, display_path=rel, is_global=False)
+            if not _client_in_scope(prov):
+                continue
             scanned_files.append(rel)
+            rule_clients[rel] = prov
             is_ref_doc = sp.name in _SKIP_EOS_SHIPPED_BASENAMES
             _lint_single_file(
                 sp,
@@ -1003,13 +1451,18 @@ def lint_repo_rules(
                 push_policy=eff_push_policy,
                 audit_bloat=True,
                 bloat_only=is_ref_doc,
+                client=prov,
             )
 
     skipped_global_paths: list[str] = []
     if include_global:
         for gp in _discover_global_rule_files(global_home, skipped=skipped_global_paths):
+            prov = _infer_rule_client(gp, display_path=f"global:{gp.name}", is_global=True)
+            if not _client_in_scope(prov):
+                continue
             disp = f"global:{gp.name}"
             scanned_files.append(disp)
+            rule_clients[disp] = prov
             _lint_single_file(
                 gp,
                 display_path=disp,
@@ -1017,6 +1470,7 @@ def lint_repo_rules(
                 findings=findings,
                 push_policy=eff_push_policy,
                 audit_bloat=audit_bloat,
+                client=prov,
             )
         for skipped_desc in skipped_global_paths:
             findings.append(
@@ -1042,7 +1496,11 @@ def lint_repo_rules(
                 disp = ep.relative_to(root).as_posix()
             except ValueError:
                 disp = ep.name
+            prov = _infer_rule_client(ep, display_path=disp, is_global=False)
+            if not _client_in_scope(prov):
+                continue
             scanned_files.append(disp)
+            rule_clients[disp] = prov
             mentions_eos, _ = _lint_single_file(
                 ep,
                 display_path=disp,
@@ -1050,9 +1508,43 @@ def lint_repo_rules(
                 findings=findings,
                 push_policy=eff_push_policy,
                 audit_bloat=audit_bloat,
+                client=prov,
             )
             if mentions_eos:
                 any_repo_mentions_eos = True
+
+    # C-01: Detect CLAUDE.md shadowing AGENTS.md without @AGENTS.md import
+    if _client_in_scope("claude"):
+        agents_txt = _read_text_if_safe(root / "AGENTS.md", root)
+        claude_txt = _read_text_if_safe(root / "CLAUDE.md", root)
+        if agents_txt is not None and claude_txt is not None and not _has_agents_md_import(claude_txt):
+            findings.append(
+                RuleLintFinding(
+                    code="RL-09",
+                    severity="warning",
+                    layer="L3_repo_contract",
+                    file="CLAUDE.md",
+                    line=1,
+                    excerpt="CLAUDE.md exists alongside AGENTS.md without '@AGENTS.md'",
+                    summary="CLAUDE.md shadows repository AGENTS.md in Claude Code because '@AGENTS.md' is missing.",
+                    recommendation=(
+                        "Add '@AGENTS.md' on line 1 of CLAUDE.md so Claude Code loads the shared repository rules "
+                        "alongside Claude-specific instructions."
+                    ),
+                    client="claude",
+                )
+            )
+
+    # Cross-IDE Rule Budget & Eviction Guard (§2.8)
+    budget_res = check_cross_ide_rule_budgets(
+        root,
+        home_dir=global_home,
+        include_global=include_global,
+        client=eff_client,
+    )
+    for bf in budget_res["findings"]:
+        if _client_in_scope(bf.client):
+            findings.append(bf)
 
     # RL-09: Warn if SwarmCNS/EOS is vendored (cns/epic.py or eos/epic.py) or configured as a Thin Repo
     # (cns/cns_repo_config.yaml or eos/cns_repo_config.yaml without epic.py) and repo has instruction files
@@ -1063,7 +1555,7 @@ def lint_repo_rules(
         or (root / "eos" / "cns_repo_config.yaml").is_file()
         or (root / "eos" / "eos_repo_config.yaml").is_file()
     )
-    if (has_vendored_eos or has_thin_cns) and repo_files and not any_repo_mentions_eos:
+    if (has_vendored_eos or has_thin_cns) and repo_files and not any_repo_mentions_eos and eff_client is None:
         if has_vendored_eos:
             vendored_dir = "cns" if (root / "cns" / "epic.py").is_file() else "eos"
             excerpt_txt = f"No repo instruction file references CNS_AGENT_RULES.md or {vendored_dir}/epic.py"
@@ -1099,7 +1591,11 @@ def lint_repo_rules(
             )
         )
 
-    naming_stats = _lint_epic_and_spec_naming(root, findings)
+    naming_stats = _lint_epic_and_spec_naming(
+        root,
+        findings,
+        include_ignored_epics=include_ignored_epics,
+    )
 
     # Audit modular .cns/rules/*.md metadata, symlink containment, and PRIV-06 posture.
     repo_local_rules_meta: dict[str, Any] = {
@@ -1171,9 +1667,13 @@ def lint_repo_rules(
         "ok": len(errors) == 0,
         "strict_ok": len(errors) == 0 and len(warnings) == 0,
         "repo_root": str(root),
+        "client_scope": eff_client or "all",
         "scanned_files": scanned_files,
+        "rule_clients": rule_clients,
         "skipped_global_paths": skipped_global_paths,
         "epics_scanned": naming_stats["epics_scanned"],
+        "epics_ignored_skipped": naming_stats["epics_ignored_skipped"],
+        "ide_rule_budgets": budget_res["budgets"],
         "repo_local_rules": repo_local_rules_meta,
         "counts": {
             "errors": len(errors),
@@ -1186,9 +1686,20 @@ def lint_repo_rules(
 
 def format_lint_report(report: dict[str, Any]) -> str:
     counts = report["counts"]
+    epics_scanned = int(report.get("epics_scanned") or 0)
+    ignored_skipped = int(report.get("epics_ignored_skipped") or 0)
+    if epics_scanned == 0 and ignored_skipped > 0:
+        epic_label = (
+            f"epics_scanned: 0 ({ignored_skipped} gitignored epics skipped; "
+            "pass --include-ignored-epics to scan)"
+        )
+    else:
+        epic_label = f"{epics_scanned} epic(s)"
+        if ignored_skipped > 0:
+            epic_label += f" ({ignored_skipped} gitignored skipped)"
     header = (
         f"SwarmCNS Rule-Conflict Linter — scanned {len(report['scanned_files'])} rule file(s), "
-        f"{report['epics_scanned']} epic(s): "
+        f"{epic_label}: "
         f"{counts['errors']} error(s), {counts['warnings']} warning(s), {counts['info']} info"
     )
     lines = [header]
@@ -1198,8 +1709,10 @@ def format_lint_report(report: dict[str, Any]) -> str:
 
     for f in report["findings"]:
         tag = f["severity"].upper()
+        client_tag = f.get("client")
+        client_suffix = f" [client={client_tag}]" if client_tag and client_tag != "repo_shared" else ""
         lines.append("")
-        lines.append(f"[{tag}] {f['code']} ({f['layer']}) {f['file']}:{f['line']}")
+        lines.append(f"[{tag}] {f['code']} ({f['layer']}) {f['file']}:{f['line']}{client_suffix}")
         lines.append(f"  Excerpt: {f['excerpt']}")
         lines.append(f"  Issue:   {f['summary']}")
         lines.append(f"  Fix:     {f['recommendation']}")
@@ -1208,10 +1721,13 @@ def format_lint_report(report: dict[str, Any]) -> str:
 
 __all__ = [
     "ALWAYS_ON_BUDGET_WARN_CHARS",
+    "IDE_RULE_BUDGETS",
     "REPO_RULE_FILES",
     "RL12_BOOSTER_COUNT_THRESHOLD",
     "RL12_BOOSTER_DENSITY_PER_1000",
     "RuleLintFinding",
+    "VALID_RULE_CLIENTS",
+    "check_cross_ide_rule_budgets",
     "format_lint_report",
     "lint_repo_rules",
     "lint_rule_text",

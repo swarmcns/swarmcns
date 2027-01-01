@@ -3,7 +3,7 @@
 On-demand docs (repo `AGENTS.md` + global rules win): `framework/CNS_AGENT_RULES.md`, `framework/CNS_ASSISTANT_KNOWLEDGE.md`, `framework/EPIC_DEVELOPMENT_DISCIPLINE.md`.
 
 ## Start, Claim & Verify
-Check `epic.py board status`, `attention --json`, `specs/CNS_HOME.md`, `_cns/STATE.md`, `DECISIONS.md`, and the card. Thin Repos: `cns join --read-only`. Before edits across repos/swarms: `ambient route-check`.
+Check `board status`, `attention --json`, `specs/CNS_HOME.md`, `_cns/STATE.md`, `DECISIONS.md`, and the card. CLI resolution order: (1) configured repo `tool_path` wrapper, (2) `~/.cns/bin/cns`, (3) `python3 cns/epic.py`, (4) `python3 eos/epic.py` (`_eos/` dual-read). Thin Repos: `cns join --read-only`. Before edits across repos/swarms: `ambient route-check`.
 ```sh
 python framework/epic.py brief S1-01 --epic specs/EPIC_001_DEM
 python framework/epic.py claim S1-01 --agent <id> --epic specs/EPIC_001_DEM --owns-paths <files>

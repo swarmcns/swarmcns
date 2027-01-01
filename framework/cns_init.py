@@ -2206,7 +2206,7 @@ def _write_home_doc_only(target_root: Path, xray: dict[str, Any]) -> tuple[str |
             "Short entrypoint for humans and AI agents. Rehydrate from here and any active epic's `_cns/STATE.md`.\n\n"
             "- **CLI:** `cns` (configured in `cns/cns_repo_config.yaml`, `runtime: cli`)\n"
             "- **Dashboard:** `cns ui --port 8765`\n"
-            "- **Start an epic:** `cns init-epic --id EPIC_001_<XXX> --title \"<Title>\"`\n"
+            "- **Start an epic:** `cns init-epic --epic specs/EPIC_001_<XXX> --id EPIC_001_<XXX> --title \"<Title>\"`\n"
             "- **Team join:** `cns join` (read-only/local-only until you opt in)\n"
         )
     _spi_write_text(home_path, content, repo_root=target_root)
@@ -3287,6 +3287,7 @@ def run_repo_init(
         "services_result": services_result,
         "tool_path": eff_tool_path,
         "xray": xray,
+        "diagnosis": diagnose_repo_setup(target_root),
         "written_files": written_files,
         "starter_epic": starter_res,
         "verification": verify_res,
@@ -3454,6 +3455,9 @@ def format_init_summary(result: dict[str, Any]) -> str:
             lines.append(f"  Action policy:  {purpose_plan['action_policy_written']}")
         elif result.get("status") == "dry_run" and purpose_plan.get("action_policy_path"):
             lines.append(f"  Action policy:  {purpose_plan['action_policy_path']} (planned)")
+    if result.get("diagnosis") and isinstance(result["diagnosis"], dict):
+        lines.append("")
+        lines.append(format_repo_diagnosis_screen(result["diagnosis"]))
     if result.get("cross_model_hint"):
         lines.append(f"  Tip:            {result['cross_model_hint']}")
     advisory = str(result.get("autopilot_advisory") or AUTOPILOT_COST_ADVISORY).strip()
@@ -3893,6 +3897,337 @@ def upgrade_repo_profile(
     }
 
 
+_DIAGNOSE_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".lake",
+        "lake-packages",
+        ".elan",
+        "build",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        "target",
+        "dist",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".cache",
+        ".cns-worktrees",
+        ".eos-worktrees",
+        ".cns-local",
+        ".eos-local",
+        ".cns-board",
+        ".eos-board",
+    }
+)
+
+
+def _check_claude_shadowing(repo_root: Path) -> bool:
+    """Return True iff ``CLAUDE.md`` exists alongside ``AGENTS.md`` without ``@AGENTS.md``."""
+    agents_p = repo_root / "AGENTS.md"
+    claude_p = repo_root / "CLAUDE.md"
+    if not (agents_p.is_file() and claude_p.is_file()) or agents_p.is_symlink() or claude_p.is_symlink():
+        return False
+    try:
+        txt = claude_p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return not cns_rules_lint._has_agents_md_import(txt)
+
+
+def _detect_repo_mcp_servers(repo_root: Path) -> set[str]:
+    """Read-only shallow scan of project MCP config files for registered SwarmCNS server names."""
+    found: set[str] = set()
+    candidates = (
+        ".mcp.json",
+        ".cursor/mcp.json",
+        ".codex/config.toml",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".vscode/mcp.json",
+        "opencode.json",
+        ".opencode/opencode.json",
+        ".roo/mcp.json",
+        ".cline/mcp.json",
+    )
+    for rel in candidates:
+        p = repo_root / rel
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            raw = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        low = raw.lower()
+        for key in ("swarmcns", '"cns"', "[mcp_servers.cns]", "[mcp_servers.swarmcns]"):
+            if key in low:
+                found.add(rel)
+                break
+    return found
+
+
+def diagnose_repo_setup(
+    repo_root: Path | str,
+    *,
+    home_dir: Path | str | None = None,
+    cns_home: Path | str | None = None,
+    max_depth: int = 3,
+    max_entries: int = 5000,
+) -> dict[str, Any]:
+    """Fast (<200ms) read-only shallow auto-diagnosis of repository characteristics.
+
+    Detects brownfield vs greenfield, domain signals (``*.lean``/``*.tex`` -> ``research``,
+    app/CI -> ``coding``, deploy/infra -> ``ops``), bounded scale tier, existing rule files
+    and wrappers, ``CLAUDE.md`` shadowing ``AGENTS.md``, pre-purpose configs, and installed
+    IDEs lacking bundle or MCP activation. Never writes to disk.
+    """
+    import time
+
+    t0 = time.monotonic()
+    root = Path(repo_root).expanduser().resolve()
+    raw_home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    try:
+        eff_home = raw_home.resolve()
+    except OSError:
+        eff_home = raw_home
+    eff_cns_home = Path(cns_home).expanduser().resolve() if cns_home is not None else (eff_home / ".cns")
+
+    domain_signals: dict[str, list[str]] = {"research": [], "coding": [], "ops": []}
+    entries_sampled = 0
+    has_non_dot_files = False
+    truncated = False
+    wrapper_candidates: list[str] = []
+
+    def _add_sig(dom: str, marker: str) -> None:
+        lst = domain_signals[dom]
+        if marker not in lst and len(lst) < 8:
+            lst.append(marker)
+
+    if root.is_dir():
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            cur = Path(dirpath)
+            if cur.is_symlink():
+                dirnames[:] = []
+                continue
+            try:
+                rel_dir = cur.relative_to(root)
+            except ValueError:
+                dirnames[:] = []
+                continue
+            depth = len(rel_dir.parts)
+            if depth >= max_depth:
+                dirnames[:] = []
+            else:
+                dirnames[:] = sorted(d for d in dirnames if d not in _DIAGNOSE_SKIP_DIRS)
+
+            for dname in dirnames:
+                dl = dname.lower()
+                if dl in ("k8s", "helm", "terraform", "charts", "deploy"):
+                    _add_sig("ops", dname + "/")
+                elif dl in ("src", "app", "lib", "packages", "tests"):
+                    _add_sig("coding", dname + "/")
+
+            for fn in sorted(filenames):
+                entries_sampled += 1
+                if not fn.startswith("."):
+                    has_non_dot_files = True
+                fl = fn.lower()
+                rel_f = (rel_dir / fn).as_posix() if depth > 0 else fn
+                if fl in ("lakefile.lean", "lakefile.toml", "lean-toolchain") or fl.endswith(".lean"):
+                    _add_sig("research", rel_f)
+                elif fl.endswith(".tex") or fl.endswith(".bib"):
+                    _add_sig("research", rel_f)
+                elif fl in ("pyproject.toml", "package.json", "cargo.toml", "go.mod", "tsconfig.json", "makefile"):
+                    _add_sig("coding", rel_f)
+                elif fl in ("dockerfile", "docker-compose.yml", "docker-compose.yaml", "chart.yaml") or fl.endswith(".tf"):
+                    _add_sig("ops", rel_f)
+                if depth <= 1 and fn in ("cns", "cns.sh", "cns-wrapper", "cns_local.sh"):
+                    wrapper_candidates.append(rel_f)
+                if entries_sampled >= max_entries:
+                    truncated = True
+                    dirnames[:] = []
+                    break
+            if truncated:
+                break
+
+    if (root / ".github" / "workflows").is_dir():
+        _add_sig("coding", ".github/workflows/")
+    if (root / "deploy" / "charts").is_dir():
+        _add_sig("ops", "deploy/charts/")
+
+    existing_rules = [
+        name
+        for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".windsurfrules", ".clinerules", "opencode.md")
+        if (root / name).is_file() and not (root / name).is_symlink()
+    ]
+    has_cns_cfg = (root / "cns" / "cns_repo_config.yaml").is_file() or (root / "eos" / "eos_repo_config.yaml").is_file() or (root / "eos" / "cns_repo_config.yaml").is_file()
+    has_cns_state = (root / "specs" / "CNS_HOME.md").is_file() or (root / "specs" / "EOS_HOME.md").is_file() or (root / "_cns").is_dir() or (root / "_eos").is_dir()
+    pre_purpose_repo = False
+    if has_cns_cfg:
+        cfg_file = next(
+            (
+                root / rel
+                for rel in ("cns/cns_repo_config.yaml", "eos/cns_repo_config.yaml", "eos/eos_repo_config.yaml")
+                if (root / rel).is_file() and not (root / rel).is_symlink()
+            ),
+            None,
+        )
+        if cfg_file is not None:
+            try:
+                cfg_txt = cfg_file.read_text(encoding="utf-8", errors="replace")
+                if "purposes:" not in cfg_txt and "purpose:" not in cfg_txt:
+                    pre_purpose_repo = True
+            except OSError:
+                pass
+
+    is_brownfield = bool(
+        has_non_dot_files
+        and (
+            bool(existing_rules)
+            or bool(domain_signals["research"])
+            or bool(domain_signals["coding"])
+            or bool(domain_signals["ops"])
+            or (root / "specs").is_dir()
+            or entries_sampled >= 5
+        )
+    )
+    mode = "brownfield" if is_brownfield else "greenfield"
+
+    scores = {k: len(v) for k, v in domain_signals.items()}
+    best_domain = max(scores, key=lambda k: (scores[k], 1 if k == "research" else 0)) if any(scores.values()) else "general"
+
+    if truncated or entries_sampled >= 1000:
+        scale_tier = "large"
+    elif entries_sampled >= 150:
+        scale_tier = "medium"
+    else:
+        scale_tier = "small"
+
+    claude_shadows_agents = _check_claude_shadowing(root)
+    project_mcp_configs = sorted(_detect_repo_mcp_servers(root))
+
+    detected_clients = cns_clients.detect_installed_clients(root, home_dir=eff_home)
+    ide_activation: list[dict[str, Any]] = []
+    for cl in detected_clients:
+        cid = str(cl.get("client_id") or "")
+        spec = cns_clients.CLIENT_SPECS_BY_ID.get(cid)
+        bundle_installed = False
+        if spec is not None and spec.plugin_prefix_rel:
+            pdir = eff_home.joinpath(*Path(spec.plugin_prefix_rel).parts)
+            if cid == "antigravity":
+                bundle_installed = (pdir / "plugins" / "cns" / "plugin.json").is_file() or (pdir / "plugins" / "eos" / "plugin.json").is_file()
+            else:
+                bundle_installed = (pdir / ".cns-plugin.json").is_file() or (pdir / ".eos-plugin.json").is_file()
+        mcp_registered = bool(project_mcp_configs)
+        if not mcp_registered and cid == "claude":
+            cj = eff_home / ".claude.json"
+            try:
+                if cj.is_file() and not cj.is_symlink():
+                    cj_low = cj.read_text(encoding="utf-8", errors="replace").lower()
+                    mcp_registered = "swarmcns" in cj_low or '"cns"' in cj_low
+            except OSError:
+                mcp_registered = False
+        elif not mcp_registered and cid == "codex":
+            cfg_t = eff_home / ".codex" / "config.toml"
+            if cfg_t.is_file() and not cfg_t.is_symlink():
+                try:
+                    t_low = cfg_t.read_text(encoding="utf-8", errors="replace").lower()
+                    mcp_registered = "[mcp_servers.swarmcns]" in t_low or "[mcp_servers.cns]" in t_low
+                except OSError:
+                    pass
+        state = (
+            "active"
+            if (bundle_installed and mcp_registered)
+            else ("installed_not_activated" if bundle_installed else "missing_optional_bundle")
+        )
+        ide_activation.append(
+            {
+                "client_id": cid,
+                "display_name": cl.get("display_name") or cid,
+                "in_repo": bool(cl.get("in_repo")),
+                "in_home": bool(cl.get("in_home")),
+                "bundle_installed": bundle_installed,
+                "mcp_registered": mcp_registered,
+                "state": state,
+            }
+        )
+
+    # Conservative default: private/research signals default to no_push
+    rec_push_policy = "no_push" if (best_domain == "research" or not is_brownfield) else "no_push"
+    rec_privacy_posture = "private_may_publish" if best_domain == "research" else "private_team"
+
+    safe_auto_mechanics = {
+        "tree_index_fts5": True,
+        "prune_lake_and_archives": bool(domain_signals["research"] or scale_tier == "large"),
+        "claude_agents_import": claude_shadows_agents,
+    }
+    recommended_policy = {
+        "purpose": best_domain,
+        "privacy_posture": rec_privacy_posture,
+        "push_policy": rec_push_policy,
+        "ide_mcp_profile": "readonly",
+    }
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    return {
+        "repo_root": str(root),
+        "mode": mode,
+        "domain": best_domain,
+        "domain_signals": domain_signals,
+        "scale_tier": scale_tier,
+        "entries_sampled": entries_sampled,
+        "truncated": truncated,
+        "existing_files": {
+            "rule_files": existing_rules,
+            "has_gitignore": (root / ".gitignore").is_file(),
+            "has_cns_config": has_cns_cfg,
+            "has_cns_state": has_cns_state,
+            "custom_wrappers": wrapper_candidates,
+            "project_mcp_configs": project_mcp_configs,
+        },
+        "pre_purpose_repo": pre_purpose_repo,
+        "claude_shadows_agents": claude_shadows_agents,
+        "global_cli_installed": (eff_cns_home / "bin" / "cns").is_file(),
+        "installed_ides": ide_activation,
+        "safe_auto_mechanics": safe_auto_mechanics,
+        "recommended_policy": recommended_policy,
+        "dry_run_safe": True,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def format_repo_diagnosis_screen(diag: dict[str, Any]) -> str:
+    """Format ``diagnose_repo_setup()`` as a concise 1-screen Recommended Profile."""
+    pol = diag.get("recommended_policy") or {}
+    mech = diag.get("safe_auto_mechanics") or {}
+    ef = diag.get("existing_files") or {}
+    ides = diag.get("installed_ides") or []
+    lines = [
+        f"Recommended Profile ({diag.get('mode')}, domain={diag.get('domain')}, scale={diag.get('scale_tier')}, {diag.get('elapsed_ms', 0)}ms):",
+        f"  Policy choices (confirm before applying):",
+        f"    purpose={pol.get('purpose')}  privacy_posture={pol.get('privacy_posture')}  push_policy={pol.get('push_policy')}  mcp_profile={pol.get('ide_mcp_profile')}",
+        f"  Safe auto-applied mechanics:",
+        f"    tree_index_fts5={bool(mech.get('tree_index_fts5'))}  prune_lake_and_archives={bool(mech.get('prune_lake_and_archives'))}  claude_agents_import={bool(mech.get('claude_agents_import'))}",
+    ]
+    if diag.get("claude_shadows_agents"):
+        lines.append("  Warning: CLAUDE.md exists alongside AGENTS.md without '@AGENTS.md' (shadowing shared rules).")
+    if diag.get("pre_purpose_repo"):
+        lines.append("  Note: pre-purpose config detected; preview changes with `cns onboard --refresh --dry-run`.")
+    if ef.get("rule_files"):
+        lines.append(f"  Existing rules: {', '.join(ef['rule_files'])}")
+    if ef.get("project_mcp_configs"):
+        lines.append(f"  Existing MCP:   {', '.join(ef['project_mcp_configs'])}")
+    if ides:
+        ide_summary = ", ".join(f"{i['client_id']} ({i['state']})" for i in ides[:6])
+        lines.append(f"  Installed IDEs: {ide_summary}")
+    return "\n".join(lines)
+
+
 __all__ = [
     "AUTOPILOT_COST_ADVISORY",
     "CNS_INIT_RULE_BLOCK_BODY",
@@ -3914,8 +4249,10 @@ __all__ = [
     "build_rule_file_content",
     "build_verified_badge_snippet",
     "detect_repo_purposes",
+    "diagnose_repo_setup",
     "evaluate_init_target_gate",
     "format_init_summary",
+    "format_repo_diagnosis_screen",
     "parse_repo_purposes",
     "resolve_framework_dir",
     "resolve_instructions_dir",

@@ -19,13 +19,14 @@ cns --version
 
 ## Included Components & Optional Local MCP Server
 
-- **Workflow Skill (`skills/cns-workflow/SKILL.md`):** On-demand guide for SwarmCNS state rehydration, atomic work-card claims, `cns verify` receipts, conversation forking safety, live board directives, and strict pre-push checks.
-- **17 Native Slash Commands (`commands/cns*.md`, plus `cns-workflow.md`):** `/cns`, `/cns-status`, `/cns-next`, `/cns-card`, `/cns-bug`, `/cns-ship`, `/cns-rewind`, `/cns-top`, `/cns-plan`, `/cns-crucible`, `/cns-panel`, `/cns-flow`, `/cns-design`, `/cns-audit`, `/cns-harden`, `/cns-govern`, and `/cns-autopilot` with `$ARGUMENTS` support.
-- **Optional Local Stdio MCP Server:** Claude Code users who want the 92 Chief of Staff MCP tools (`core` 20, `primitives` 7, `readonly` 50, `owner_readonly` 50, `cloud_worker` 14, `inbox_only` 2, `cos` 92, `full` 95) can register the local stdio server in one command (or install via `/plugin marketplace add swarmcns/swarmcns`):
+- **Skills (`skills/`):** On-demand guides for SwarmCNS state rehydration, atomic work-card claims, `cns verify` receipts, conversation forking safety, live board directives, and strict pre-push checks (`install_plugin.py --target claude` installs `skills/` only without duplicate `commands/` shadowed by skills).
+- **Optional Local Stdio MCP Server:** Claude Code users who want local MCP tools (`readonly` default for safe repo-scoped inspection; `cos` / `full` when write access is explicitly needed) can register the server in `.mcp.json`, `~/.claude.json`, or via `claude mcp add` (not `settings.json` `mcpServers`):
 
 ```bash
-claude mcp add cns -- cns mcp serve --profile cos
+claude mcp add swarmcns -- ~/.cns/bin/cns mcp serve --repo /path/to/project --profile readonly
 ```
+
+When creating `CLAUDE.md` in a repo that has `AGENTS.md`, always place `@AGENTS.md` on line 1 so Claude Code does not shadow shared repository rules.
 
 ## Security & Privacy
 
