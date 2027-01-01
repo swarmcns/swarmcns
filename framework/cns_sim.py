@@ -72,6 +72,11 @@ import threading
 import time
 from typing import Any
 
+try:
+    from _atomic import read_text_safe
+except ImportError:  # pragma: no cover - package-relative fallback
+    from ._atomic import read_text_safe  # type: ignore[no-redef]
+
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
@@ -384,7 +389,7 @@ cns sim-lab --json
 6. **`autopilot_safety_cycle`** — Capability/protected-path clamping, `green->amber->orange->red` budget pacing, `$0` reflex triage + hop-limit storm halt, Layer-1 skill rejection + SHA-256 admission, and real-process `<= 5s` kill-switch termination.
 7. **`multi_silo_substrate_isolation`** — 4-silo isolation inside one repo (`public` + `local_private` on `git_plain`, `mount:finance` on `companion_git`, `mount:legal` on `sqlite_local` with 0 `git` subprocesses, deferred `force_private_tags`, and a `scope_conflict` trap) across StoreRegistry/SPI, Recall Shards, Snapshot, Dashboard HTTP, and MCP for all 6 viewers.
 
-Run `--suite cloud` for the 2 universal cloud Mode A/B scenarios (2/2), `--suite adaptive` for the 6 adaptive orchestration, Lean 4, and pod-failover scenarios (6/6), `--suite micro_swarm` for the 6 micro-swarm, topology, replica-affinity, scale-advisor, reactive-board, and SPI v1.4 scenarios (6/6), `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite k8s` for the portable Kubernetes scenario (1/1), `--suite recap` for the human recap, Anti-YOLO brief, and session finder scenario (1/1), `--suite core` for the default 7 scenarios, `--suite extended` for 13 scenarios, or `--suite all` for all 33 scenarios.
+Run `--suite cloud` for the 2 universal cloud Mode A/B scenarios (2/2), `--suite adaptive` for the 6 adaptive orchestration, Lean 4, and pod-failover scenarios (6/6), `--suite micro_swarm` for the 6 micro-swarm, topology, replica-affinity, scale-advisor, reactive-board, and SPI v1.4 scenarios (6/6), `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite k8s` for the portable Kubernetes scenario (1/1), `--suite recap` for the human recap, Anti-YOLO brief, and session finder scenario (1/1), `--suite decisions` for the Calibrated Decisions SPI scenario (1/1), `--suite core` for the default 7 scenarios, `--suite extended` for 13 scenarios, or `--suite all` for all 34 scenarios.
 """
 
 
@@ -6555,7 +6560,7 @@ def _scenario_calibrated_decisions_spi(
             return False, f"(c) expected placeholder {placeholder!r} missing from {sent_input!r}"
     shadow_path = cns_decisions.write_shadow_record(repo, res_c, seam="sim_decisions", gate_verdict="shadow_log_only")
     shadow_mode = oct(shadow_path.stat().st_mode & 0o777)
-    shadow_text = shadow_path.read_text(encoding="utf-8")
+    shadow_text = read_text_safe(shadow_path, encoding="utf-8")
     if shadow_mode != "0o600":
         return False, f"(c) shadow log mode must be 0o600, got {shadow_mode}"
     for forbidden in ("alice@example.com", "555-234-5678", "123-45-6789", "sk-proj-", "Contact"):

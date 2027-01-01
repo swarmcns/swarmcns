@@ -36,11 +36,11 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 try:
-    from _atomic import acquire_pidlock
+    from _atomic import acquire_pidlock, read_text_safe
     import cns_storage
     import cns_storage_git  # noqa: F401 - registers default git_plain factory
 except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import acquire_pidlock  # type: ignore[no-redef]
+    from ._atomic import acquire_pidlock, read_text_safe  # type: ignore[no-redef]
     from . import cns_storage  # type: ignore[no-redef]
     from . import cns_storage_git  # type: ignore[no-redef] # noqa: F401
 
@@ -2705,7 +2705,7 @@ def _read_regular_secret_input_file(raw_path: Path | str, *, label: str) -> str:
     if lstat.st_size > _LLM_INPUT_MAX_BYTES:
         raise ValueError(f"{label} exceeds maximum allowed size ({_LLM_INPUT_MAX_BYTES} bytes)")
     try:
-        return path.read_text(encoding="utf-8")
+        return read_text_safe(path, encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"Failed to read {label} as UTF-8: {path}") from exc
 

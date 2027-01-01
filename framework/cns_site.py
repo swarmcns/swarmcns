@@ -48,7 +48,7 @@ from typing import Any, Mapping
 
 import yaml
 
-from _atomic import atomic_write_json, atomic_write_text
+from _atomic import atomic_write_json, atomic_write_text, read_text_safe
 import cns_version
 from cns_version import CNS_VERSION
 import cns_board
@@ -24210,7 +24210,7 @@ def create_live_server(
                         and target_file.resolve().is_relative_to(ctx.repo_root.resolve())
                         and not cns_secret_patterns.is_synthetic_fixture_path(clean_rel)
                     ):
-                        raw_txt = target_file.read_text(encoding="utf-8", errors="replace")
+                        raw_txt = read_text_safe(target_file, encoding="utf-8", errors="replace")
                         if cns_secret_patterns.has_raw_credential(raw_txt):
                             self._send_json(
                                 400,
@@ -25733,7 +25733,7 @@ def create_live_server(
                         if cfg_p.is_symlink():
                             self._send_json(403, {"error": "symlink_config", "message": "Refusing symlinked repo config"})
                             return
-                        raw_existing = cfg_p.read_text(encoding="utf-8") if cfg_p.is_file() else ""
+                        raw_existing = read_text_safe(cfg_p, encoding="utf-8") if cfg_p.is_file() else ""
                         cur_sha256 = hashlib.sha256(raw_existing.encode("utf-8")).hexdigest() if raw_existing else ""
                         if expected_sha256 is not None and expected_sha256 != cur_sha256:
                             self._send_json(

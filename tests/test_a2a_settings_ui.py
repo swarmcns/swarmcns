@@ -361,7 +361,7 @@ def test_handbook_55_comparison_and_knowledge_sync() -> None:
         "Multi-Lab Model Composition",
         "Observational Memory Consolidation",
         "9 zero-core-dep starter adapters",
-        "All 61 Handbooks",
+        "All 62 Handbooks",
     ):
         assert term in cmp_text, f"Missing {term!r} in COMPARISON_MATRIX.md"
 

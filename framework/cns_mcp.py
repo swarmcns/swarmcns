@@ -39,6 +39,11 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 try:
+    from _atomic import read_text_safe
+except ImportError:  # pragma: no cover - package-relative fallback
+    from ._atomic import read_text_safe  # type: ignore[no-redef]
+
+try:
     import cns_board
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_board
@@ -15225,7 +15230,7 @@ def _tool_email_send_outbound(server: "EosMcpServer", args: dict[str, Any]) -> d
         drafts_path = server.repo_root / cns_email_cos.OUTBOUND_DRAFTS_REL_PATH
         if drafts_path.is_file() and not drafts_path.is_symlink():
             try:
-                doc = json.loads(drafts_path.read_text(encoding="utf-8"))
+                doc = json.loads(read_text_safe(drafts_path, encoding="utf-8"))
                 d_row = (doc.get("drafts") or {}).get(draft_id)
                 d_cid = str((d_row or {}).get("card_id") or "").strip() if isinstance(d_row, dict) else ""
                 if d_cid and _is_private_path_or_epic_ref(d_cid, priv_ids, priv_rels):

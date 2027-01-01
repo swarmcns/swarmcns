@@ -565,7 +565,7 @@ def test_sim_lab_recap_suite_and_recall_sessions_epic_filter(tmp_path: Path, mon
         if "--suite" in (a.option_strings or [])
     )
     assert "recap" in (sim_action.choices or ())
-    assert "all (33)" in str(sim_action.help)
+    assert "all (34)" in str(sim_action.help)
     assert "recap (1)" in str(sim_action.help)
 
     # Verify cns recall --sessions --epic passes epic_filter when supported and falls back gracefully

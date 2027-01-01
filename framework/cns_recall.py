@@ -52,6 +52,11 @@ from zoneinfo import ZoneInfo
 import yaml
 
 try:
+    from _atomic import open_nofollow_read
+except ImportError:  # pragma: no cover - package-relative fallback
+    from ._atomic import open_nofollow_read  # type: ignore[no-redef]
+
+try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
@@ -21233,10 +21238,9 @@ def _load_single_partition_docs_for_drift(
     db_path = recall_index_path(repo_root)
     if not db_path.is_file() or db_path.is_symlink():
         return []
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(db_path), flags)
-        os.close(fd)
+        with open_nofollow_read(db_path):
+            pass
     except OSError:
         return []
     uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"

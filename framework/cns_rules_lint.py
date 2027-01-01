@@ -24,6 +24,11 @@ import re
 from typing import Any
 
 try:
+    from _atomic import read_text_safe
+except ImportError:  # pragma: no cover - package-relative fallback
+    from ._atomic import read_text_safe  # type: ignore[no-redef]
+
+try:
     import cns_config as _eos_config  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - package-relative fallback
     try:
@@ -1092,7 +1097,7 @@ def _read_text_if_safe(path: Path, root: Path | None = None) -> str | None:
     if not _is_safe_regular_file(path, root):
         return None
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
+        return read_text_safe(path, encoding="utf-8", errors="replace")
     except OSError:
         return None
 

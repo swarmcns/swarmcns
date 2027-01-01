@@ -50,7 +50,7 @@ Thirty bounded TLC models (`60` paired Fixed + Buggy configs + `5` `*_IndInv.cfg
 
 ### 2. Lean 4 Finite Decision Matrices (`formal/lean/CnsFormal/`, `scripts/export_cns_tables_to_lean.py`)
 
-Live Python security, governance, and authorization tables auto-export into **130 Lean 4 modules with `1,116` public theorems** (`204` private, `1,320` total theorems, `0 sorry`, `0 axiom`, zero Mathlib, `130/130` live-exported from Python under `python3 -O` + `table_matches_model` AST ratchets; `129/130` emit explicit exhaustive match tables while `A2aProfileGateMatrix.lean` (`1/130`) binds its `8,192`-state domain to live `cns_a2a` helpers during export and verifies paired Lean definitions with `by rfl` to avoid an `8,192`-arm match table) and are checked for zero drift on every PR:
+Live Python security, governance, and authorization tables auto-export into **131 Lean 4 modules with `1,124` public theorems** (`204` private, `1,328` total theorems, `0 sorry`, `0 axiom`, zero Mathlib, `131/131` live-exported from Python under `python3 -O` + `table_matches_model` AST ratchets; `130/131` emit explicit exhaustive match tables while `A2aProfileGateMatrix.lean` (`1/131`) binds its `8,192`-state domain to live `cns_a2a` helpers during export and verifies paired Lean definitions with `by rfl` to avoid an `8,192`-arm match table) and are checked for zero drift on every PR:
 
 | Domain | Modules |
 | :--- | :--- |
@@ -66,7 +66,7 @@ Live Python security, governance, and authorization tables auto-export into **13
 | **Plugin SPI v1.3, Cross-CNS Federated Links & Transfer Downgrade Gates (`4`)** | `ExternalEventWakeGateMatrix.lean` (`#113`, `64` states), `InboundWebhookGateMatrix.lean` (`#114`, `64` states), `CrossCnsFederatedLinkMatrix.lean` (`#115`, `1,024` states), `TransferPostureDowngradeMatrix.lean` (`#116`, `384` states) |
 | **Micro-Swarms, Communication Topologies & Replica Prefix-Cache Affinity Gates (`3`)** | `MicroSwarmDispatchGateMatrix.lean` (`#117`, `256` states, `10` theorems), `TopologyAccessGateMatrix.lean` (`#118`, `192` states, `9` theorems), `ReplicaAffinityRouteGateMatrix.lean` (`#119`, `128` states, `7` theorems) |
 | **Scale Advisor, Autopilot Micro-Swarm, Unread-HOLD Barrier & Portfolio Extension Route Gates (`4`)** | `ScaleAdvisorGateMatrix.lean` (`#120`, `32` states, `7` theorems), `AutopilotMicroSwarmGateMatrix.lean` (`#121`, `256` states, `9` theorems), `ShipCheckUnreadHoldGateMatrix.lean` (`#122`, `32` states, `6` theorems), `PortfolioExtensionRouteGateMatrix.lean` (`#123`, `768` states, `9` theorems) |
-| **Self-Org Coordinator, Pre-Action Routing, Declarative Hooks, Chat Nav, Scale Auto-Adapt, K8s Deploy & Recap/Brief Gates (`7`)** | `SelfOrgCoordinatorGateMatrix.lean` (`#124`, `32` states, `7` theorems), `PreActionRouteVerdictMatrix.lean` (`#125`, `16` states, `7` theorems), `DeclarativeHookGateMatrix.lean` (`#126`, `512` states, `10` theorems), `ChatNavActionGateMatrix.lean` (`#127`, `128` states, `9` theorems), `ScaleAutoAdaptGateMatrix.lean` (`#128`, `128` states, `7` theorems), `K8sDeployGateMatrix.lean` (`#129`, `256` states, `9` theorems), `RecapAndBriefGateMatrix.lean` (`#130`, `128` states, `9` theorems) |
+| **Self-Org Coordinator, Pre-Action Routing, Declarative Hooks, Chat Nav, Scale Auto-Adapt, K8s Deploy, Recap/Brief & Calibrated Decisions Gates (`8`)** | `SelfOrgCoordinatorGateMatrix.lean` (`#124`, `32` states, `7` theorems), `PreActionRouteVerdictMatrix.lean` (`#125`, `16` states, `7` theorems), `DeclarativeHookGateMatrix.lean` (`#126`, `512` states, `10` theorems), `ChatNavActionGateMatrix.lean` (`#127`, `128` states, `9` theorems), `ScaleAutoAdaptGateMatrix.lean` (`#128`, `128` states, `7` theorems), `K8sDeployGateMatrix.lean` (`#129`, `256` states, `9` theorems), `RecapAndBriefGateMatrix.lean` (`#130`, `128` states, `9` theorems), `DecisionGateMatrix.lean` (`#131`, `3,072` states, `8` theorems) |
 
 ### 3. Static AST & Hygiene CI Ratchets (`scripts/check_cns_invariants.py`)
 
@@ -97,6 +97,14 @@ Verified 2026-12-31 on macOS (`Python 3.9/3.10+`, offline exporter `--check`):
 - **`$0` Digital-Twin Sim-Lab:** **`33` scenarios total (`all=33`)**, adding `#33` `recap_anti_yolo_and_session_finder` (`--suite recap` PASS, `$0.00` token cost, covering `<= 20`-line 5-section recap, `PRIV-06` non-oracle isolation, Anti-YOLO critical blast-radius brief + custom 3rd-option reply, shipped-artifact `FO-*` auto-flush, and privacy-partitioned FTS5 cross-session finder).
 - **Static Ratchets & Onboarding Docs:** `check_v220_epic080_recap_and_brief_ratchet()` in `scripts/check_cns_invariants.py` (verifying `framework/cns_recap.py` offline purity, 4 identical `cns-recap/SKILL.md` bundles, Lean `#130` live export & `0 sorry`/`0 axiom`, Sim-Lab `#33`, and `instructions/DISPOSABLE_60S_TRIAL_PROMPT.md`), Handbook `#61` (`HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS_HANDBOOK.md`), and `97` MCP tools (`52/52/2/7/14/20/94/97`, `core=20` frozen).
 - **Untested limits:** `lake` / `elan` binaries were not installed on `PATH` inside the sandbox, so `RecapAndBriefGateMatrix.lean` was verified via `python3 -O scripts/export_cns_tables_to_lean.py --check` and AST/hygiene ratchets; run `lake --dir formal/lean build` in an environment with Lean 4 installed before release tagging.
+
+---
+
+## Calibrated Decisions SPI, Hyperscale Tree Index & Dashboard UX v2 Verification (`CNS_VERSION` `2.19.1`)
+
+- **Lean 4 Formal Verification:** `python3 -O scripts/export_cns_tables_to_lean.py --check` (`OK`) — **`131` modules, `1,124` public / `204` private / `1,328` total theorems**, `0 sorry`, `0 axiom`, adding `#131` `DecisionGateMatrix.lean` (`3,072` finite states, `8` public theorems covering `decision_gate_state_count_eq`, `table_matches_model`, deterministic deny/hold preservation, unreliable-signal fail-closed degradation, and shadow-mode zero-behavior-change).
+- **`$0` Digital-Twin Sim-Lab:** **`34` scenarios total (`all=34`)**, adding `#34` `--suite decisions` covering offline `$0` fallback, shadow-mode provenance-only `0o600` JSONL, PII/secret placeholder scrubbing + `zdr_only` clamping, prompt-injection breakout neutralization, and monotonic gate invariants.
+- **Documentation & UI Parity:** Handbook `#62` (`CALIBRATED_DECISIONS_SPI_HANDBOOK.md`), SPI `EXTENSION_API_VERSION = "1.5"`, and **`3,947` Dashboard UI keys × `14` locales** with full RTL support.
 
 ---
 

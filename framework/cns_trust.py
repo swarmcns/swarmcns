@@ -27,9 +27,9 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 try:
-    from _atomic import atomic_write_text
+    from _atomic import atomic_write_text, read_text_safe
 except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_text
+    from ._atomic import atomic_write_text, read_text_safe
 
 try:
     import cns_security
@@ -2898,7 +2898,7 @@ def _load_lake_manifest_pins(manifest_path: Path) -> dict[str, str]:
             return {}
         if manifest_path.stat().st_size > 2 * 1024 * 1024:
             return {}
-        data = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+        data = json.loads(read_text_safe(manifest_path, encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
@@ -3028,7 +3028,7 @@ def _scan_lean_traps(
         if lf_path is None:
             continue
         try:
-            raw = lf_path.read_text(encoding="utf-8", errors="replace")
+            raw = read_text_safe(lf_path, encoding="utf-8", errors="replace")
         except OSError:
             continue
 

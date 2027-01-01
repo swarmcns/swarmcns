@@ -22,13 +22,24 @@ import contextvars
 import hashlib
 import os
 import re
-import sqlite3
 import stat
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
+
+
+def _sqlite3_mod() -> Any:
+    """Lazy-load stdlib ``sqlite3`` so Tier-0 imports never pay SQLite startup cost."""
+    import sqlite3 as _sq
+
+    return _sq
+
+try:
+    from _atomic import read_bytes_safe, read_text_safe
+except ImportError:  # pragma: no cover - package-relative fallback
+    from ._atomic import read_bytes_safe, read_text_safe  # type: ignore[no-redef]
 
 COMMON_SCAN_SKIP_DIRS: frozenset[str] = frozenset({
     ".git",
@@ -315,8 +326,7 @@ def _small_file_digest_token(path: Path, max_bytes: int = 131072) -> str:
     if not tok.startswith("F:"):
         return tok
     try:
-        with open(path, "rb") as fh:
-            data = fh.read(max_bytes)
+        data = read_bytes_safe(path, max_bytes=max_bytes)
         digest = hashlib.sha256(data).hexdigest()[:16]
         return f"{tok}:{digest}"
     except OSError:
@@ -367,7 +377,7 @@ def _extract_stream_paths_from_yaml(path: Path) -> list[str]:
     if path.is_symlink() or not path.is_file():
         return out
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        raw = read_text_safe(path, encoding="utf-8", errors="replace")
     except OSError:
         return out
     if "streams:" not in raw and '"streams"' not in raw and "'streams'" not in raw:
@@ -465,8 +475,7 @@ def _parse_frontmatter_and_head(path: Path) -> tuple[dict[str, str], str, str]:
     try:
         if path.is_symlink() or not path.is_file():
             return {}, "", ""
-        with open(path, "rb") as fh:
-            raw = fh.read(_MAX_HEADER_BYTES)
+        raw = read_bytes_safe(path, max_bytes=_MAX_HEADER_BYTES)
     except OSError:
         return {}, "", ""
     text = raw.decode("utf-8", errors="replace")
@@ -730,7 +739,7 @@ def resolve_epic_dir_o1(
                             return cand_res
             finally:
                 conn.close()
-        except (sqlite3.Error, OSError):
+        except (_sqlite3_mod().Error, OSError):
             pass
     return None
 
@@ -740,14 +749,15 @@ def _tree_index_db_path(root_res: Path) -> Path:
     return cns_local / TREE_INDEX_FILENAME
 
 
-def _open_sqlite_ro(db_path: Path) -> sqlite3.Connection:
+def _open_sqlite_ro(db_path: Path) -> Any:
+    sq = _sqlite3_mod()
     uri = f"file:{db_path.as_posix()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-    conn.row_factory = sqlite3.Row
+    conn = sq.connect(uri, uri=True, timeout=2.0)
+    conn.row_factory = sq.Row
     return conn
 
 
-def _open_sqlite_rw(root_res: Path) -> tuple[sqlite3.Connection | None, Path | None]:
+def _open_sqlite_rw(root_res: Path) -> tuple[Any | None, Path | None]:
     """Open ``.cns-local/tree_index.sqlite`` (0o600, WAL) safely, or return ``(None, None)``."""
     local_dir = root_res / ".cns-local"
     if local_dir.is_symlink():
@@ -759,9 +769,10 @@ def _open_sqlite_rw(root_res: Path) -> tuple[sqlite3.Connection | None, Path | N
     db_path = local_dir / TREE_INDEX_FILENAME
     if db_path.is_symlink():
         return None, None
+    sq = _sqlite3_mod()
     try:
-        conn = sqlite3.connect(str(db_path), timeout=5.0)
-        conn.row_factory = sqlite3.Row
+        conn = sq.connect(str(db_path), timeout=5.0)
+        conn.row_factory = sq.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         try:
@@ -770,20 +781,20 @@ def _open_sqlite_rw(root_res: Path) -> tuple[sqlite3.Connection | None, Path | N
             pass
         _ensure_schema(conn)
         return conn, db_path
-    except (sqlite3.Error, OSError):
+    except (sq.Error, OSError):
         return None, None
 
 
-def _fts5_supported(conn: sqlite3.Connection) -> bool:
+def _fts5_supported(conn: Any) -> bool:
     try:
         conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS _fts5_probe USING fts5(x)")
         conn.execute("DROP TABLE IF EXISTS _fts5_probe")
         return True
-    except sqlite3.Error:
+    except _sqlite3_mod().Error:
         return False
 
 
-def _ensure_schema(conn: sqlite3.Connection) -> bool:
+def _ensure_schema(conn: Any) -> bool:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS meta (
@@ -1335,10 +1346,10 @@ def _persist_snapshot_sqlite(
             pass
         _bump_stat("sqlite_writes", 1)
         return True
-    except (sqlite3.Error, OSError):
+    except (_sqlite3_mod().Error, OSError):
         try:
             conn.rollback()
-        except sqlite3.Error:
+        except _sqlite3_mod().Error:
             pass
         _bump_stat("in_memory_fallbacks", 1)
         return False
@@ -1355,9 +1366,10 @@ def _load_snapshot_from_sqlite(
     db_path = _tree_index_db_path(root_res)
     if not db_path.is_file() or db_path.is_symlink():
         return None
+    sq = _sqlite3_mod()
     try:
         conn = _open_sqlite_ro(db_path)
-    except (sqlite3.Error, OSError):
+    except (sq.Error, OSError):
         return None
     try:
         meta = {str(r["key"]): str(r["value"]) for r in conn.execute("SELECT key, value FROM meta").fetchall()}
@@ -1401,7 +1413,7 @@ def _load_snapshot_from_sqlite(
             for r in conn.execute("SELECT * FROM items ORDER BY rel_path").fetchall()
         ]
         return epics, items, dirs_map
-    except (sqlite3.Error, OSError):
+    except (sq.Error, OSError):
         return None
     finally:
         conn.close()
@@ -1802,7 +1814,7 @@ def search_fts(
                     return hits[:eff_limit]
             finally:
                 conn.close()
-        except (sqlite3.Error, OSError):
+        except (_sqlite3_mod().Error, OSError):
             pass
 
     # Pure in-memory fallback (used in readonly mode without prebuilt SQLite index)
