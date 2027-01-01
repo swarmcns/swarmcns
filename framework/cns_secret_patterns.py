@@ -151,6 +151,16 @@ _URL_WITH_FRAGMENT_RE: re.Pattern[str] = re.compile(
     re.IGNORECASE,
 )
 
+ENCLAVE_URI_PATTERN: re.Pattern[str] = re.compile(
+    r"(?:cns\+enc|enclave)://[^\s'\"`\)\]},;<>]+",
+    re.IGNORECASE,
+)
+
+URL_PATTERN: re.Pattern[str] = re.compile(
+    r"https?://[^\s\"'<>()\[\]{},;]+",
+    re.IGNORECASE,
+)
+
 _SENSITIVE_QUERY_PARAM_RE: re.Pattern[str] = re.compile(
     r"(?i)([?&](?:api[_-]?key|x-api-key|x-goog-api-key|key|token|access[_-]?token|auth|secret|signature|sig)=)(?!\[REDACTED\])([^&#\s\"'<>]+)"
 )
@@ -486,11 +496,13 @@ def is_synthetic_fixture_path(rel_path: str) -> bool:
 
 
 __all__ = [
+    "ENCLAVE_URI_PATTERN",
     "HARD_NEVER_COMMIT_PII_PATTERNS",
     "LOCAL_HOME_PATH_PATTERN",
     "PII_PATTERNS",
     "REPLICA_ENV_SECRET_PATTERNS",
     "SECRET_PATTERNS",
+    "URL_PATTERN",
     "has_pii",
     "has_raw_credential",
     "is_synthetic_fixture_path",

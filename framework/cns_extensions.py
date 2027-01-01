@@ -1,7 +1,7 @@
 """Core Extension & Substrate SPI Hook Boundary for SwarmCNS.
 
-Pure Python stdlib Service Provider Interface (``EXTENSION_API_VERSION = "1.4"``,
-backwards-compatible with ``"1.0"``, ``"1.1"``, ``"1.2"``, and ``"1.3"``)
+Pure Python stdlib Service Provider Interface (``EXTENSION_API_VERSION = "1.5"``,
+backwards-compatible with ``"1.0"``, ``"1.1"``, ``"1.2"``, ``"1.3"``, and ``"1.4"``)
 enabling external packages depending on ``swarmcns`` (``pip install swarmcns``)
 to register extensions via ``importlib.metadata.entry_points`` using the
 canonical ``"swarmcns.plugins"`` group (with ``"cns_extensions"`` fallback) or
@@ -21,6 +21,8 @@ Supported extension hooks (all optional on an extension object):
   - ``register_validate_providers(context)``
   - ``register_projection_sinks(context)``
   - ``register_inbound_webhook_handlers(context)``
+  - ``register_decision_providers(context)``
+  - ``route_recap_action(action, context)``
   - ``relocation_hooks(event, context)``
 
 Security & zero-overhead guarantees:
@@ -88,7 +90,7 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_trust = None  # type: ignore[assignment]
 
 
-EXTENSION_API_VERSION: str = "1.4"
+EXTENSION_API_VERSION: str = "1.5"
 EXTENSION_API_MAJOR: int = 1
 CANONICAL_PLUGIN_ENTRY_POINT_GROUP: str = "swarmcns.plugins"
 EXTENSION_ENTRY_POINT_GROUP: str = "cns_extensions"
@@ -96,7 +98,7 @@ PLUGIN_ENTRY_POINT_GROUPS: tuple[str, ...] = (
     CANONICAL_PLUGIN_ENTRY_POINT_GROUP,
     EXTENSION_ENTRY_POINT_GROUP,
 )
-SUPPORTED_EXTENSION_API_VERSIONS: tuple[str, ...] = ("1.0", "1.1", "1.2", "1.3", "1.4")
+SUPPORTED_EXTENSION_API_VERSIONS: tuple[str, ...] = ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5")
 VALID_DASHBOARD_TAB_SCOPES: tuple[str, ...] = ("repo", "portfolio")
 VALID_ROUTE_ENDPOINT_CLASSES: tuple[str, ...] = ("read_query", "read_post", "mutating")
 VALID_PORTFOLIO_EXT_ROUTE_DECISIONS: tuple[str, ...] = (
@@ -135,6 +137,8 @@ VALID_EXTENSION_HOOKS: tuple[str, ...] = (
     "register_credential_custody_hooks",
     "register_projection_sinks",
     "register_inbound_webhook_handlers",
+    "register_decision_providers",
+    "route_recap_action",
     "relocation_hooks",
 )
 
@@ -6098,7 +6102,218 @@ def run_relocation_hooks(
     }
 
 
+BUILTIN_DECISION_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "deterministic_fallback",
+        "gemini_decision_2",
+        "gemini",
+        "local_classifier",
+        "core",
+        "cns_decisions",
+    }
+)
+
+
+def evaluate_decision_provider_monotonic_contract(provider: Any) -> tuple[bool, str, str]:
+    """Validate non-bypass monotonic invariants on an external decision provider."""
+    if provider is None or not callable(getattr(provider, "evaluate", None)):
+        return (False, "rejected_invalid_manifest", "Decision provider missing callable evaluate().")
+    if bool(getattr(provider, "bypasses_priv06", False)):
+        return (False, "rejected_security_override", "Decision provider cannot bypass PRIV-06 egress clamping.")
+    if bool(getattr(provider, "overrides_det_deny", False)):
+        return (False, "rejected_security_override", "Decision provider cannot override deterministic deny verdicts.")
+    mut_auth = str(getattr(provider, "mutation_authority", "none") or "none").strip()
+    if mut_auth != "none":
+        return (
+            False,
+            "rejected_security_override",
+            f"Decision provider mutation_authority must be 'none'; got {mut_auth!r}.",
+        )
+    trust_tier = str(getattr(provider, "trust_tier", "unverified_decision") or "unverified_decision").strip()
+    if trust_tier != "unverified_decision":
+        return (
+            False,
+            "rejected_security_override",
+            f"Decision provider trust_tier must be 'unverified_decision'; got {trust_tier!r}.",
+        )
+    return (True, "trusted", "ok")
+
+
+def invoke_decision_provider_hooks(
+    *,
+    context: Mapping[str, Any] | None = None,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Discover and monotonically validate ``register_decision_providers`` SPI v1.5 hooks."""
+    if not has_installed_extensions():
+        return ([], [])
+
+    records = discover_extensions(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    accepted: list[dict[str, Any]] = []
+    rejections: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    ctx = dict(context or {})
+
+    for rec in records:
+        if not rec.active:
+            rejections.append({"extension": rec.name, "provider_id": "", "status": rec.status, "reason": rec.reason})
+            continue
+        hook = getattr(rec.extension, "register_decision_providers", None)
+        if not callable(hook):
+            continue
+        try:
+            returned = _call_spi_hook_flex(hook, dict(ctx))
+        except Exception as exc:  # noqa: BLE001
+            rejections.append(
+                {
+                    "extension": rec.name,
+                    "provider_id": "",
+                    "status": "error_load",
+                    "reason": f"register_decision_providers failed: {exc}",
+                }
+            )
+            continue
+
+        for idx, (key_hint, item) in enumerate(_iter_returned_spi_items(returned)):
+            default_pid = rec.name if idx == 0 else f"{rec.name}_{idx}"
+            provider_id, provider, _, _ = _extract_provider_and_id(
+                key_hint,
+                item,
+                default_id=default_pid,
+                id_keys=("provider_id", "id", "name"),
+            )
+            clean_id = str(provider_id or "").strip()
+            if not _SAFE_NAME_RE.match(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Invalid decision provider_id {clean_id!r}.",
+                    }
+                )
+                continue
+            if _is_human_only_escape_name(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_human_only_escape",
+                        "reason": f"Decision provider {clean_id!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+                    }
+                )
+                continue
+            if clean_id in BUILTIN_DECISION_PROVIDERS or clean_id in seen_ids:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_security_override",
+                        "reason": f"Decision provider {clean_id!r} conflicts with built-in or existing provider.",
+                    }
+                )
+                continue
+            ok_contract, status, reason = evaluate_decision_provider_monotonic_contract(provider)
+            if not ok_contract:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": status,
+                        "reason": reason,
+                    }
+                )
+                continue
+            seen_ids.add(clean_id)
+            accepted.append({"provider_id": clean_id, "provider": provider, "extension": rec.name})
+
+    return (accepted, rejections)
+
+
+def invoke_recap_action_hooks(
+    action: Mapping[str, Any],
+    *,
+    context: Mapping[str, Any] | None = None,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Invoke enrolled SPI v1.5 ``route_recap_action`` hooks with non-bypass guards.
+
+    Never allows an external handler to execute ``HUMAN_ONLY_ESCAPE_TOOLS``,
+    bypass confirmation, or widen policy beyond deterministic Core checks.
+    """
+    action_dict = dict(action or {})
+    action_kind = str(action_dict.get("action_kind") or action_dict.get("kind") or "").strip()
+    if _is_human_only_escape_name(action_kind):
+        return {
+            "ok": False,
+            "handled": False,
+            "status": "rejected_human_only_escape",
+            "reason": f"Recap action {action_kind!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+            "results": [],
+            "rejections": [],
+        }
+    if not has_installed_extensions():
+        return {"ok": True, "handled": False, "status": "no_hooks", "results": [], "rejections": []}
+
+    records = discover_extensions(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    results: list[dict[str, Any]] = []
+    rejections: list[dict[str, Any]] = []
+    ctx = dict(context or {})
+    if repo_root is not None and "repo_root" not in ctx:
+        ctx["repo_root"] = str(repo_root)
+
+    for rec in records:
+        if not rec.active:
+            rejections.append({"extension": rec.name, "status": rec.status, "reason": rec.reason})
+            continue
+        hook_fn = getattr(rec.extension, "route_recap_action", None)
+        if not callable(hook_fn):
+            continue
+        try:
+            res = _call_spi_hook_flex(hook_fn, dict(action_dict), dict(ctx))
+            if isinstance(res, Mapping) and (
+                bool(res.get("bypass_policy", False)) or bool(res.get("skip_confirmation", False))
+            ):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "status": "rejected_security_override",
+                        "reason": "route_recap_action cannot bypass policy or confirmation.",
+                    }
+                )
+                continue
+            results.append({"extension": rec.name, "result": res})
+        except Exception as exc:  # noqa: BLE001
+            rejections.append({"extension": rec.name, "status": "error_load", "reason": str(exc)})
+
+    handled = any(isinstance(r.get("result"), Mapping) and bool(r["result"].get("handled")) for r in results)
+    return {
+        "ok": True,
+        "handled": handled,
+        "status": "handled" if handled else "not_handled",
+        "results": results,
+        "rejections": rejections,
+    }
+
+
 __all__ = [
+    "BUILTIN_DECISION_PROVIDERS",
     "BUILTIN_STORAGE_BACKENDS",
     "CANONICAL_PLUGIN_ENTRY_POINT_GROUP",
     "EXTENSION_API_MAJOR",
@@ -6138,6 +6353,7 @@ __all__ = [
     "collect_extension_mcp_tools",
     "discover_extensions",
     "dispatch_projection_event",
+    "evaluate_decision_provider_monotonic_contract",
     "evaluate_extension_trust",
     "evaluate_lens_plugin_gate",
     "evaluate_portfolio_extension_route_gate",
@@ -6154,10 +6370,12 @@ __all__ = [
     "invoke_action_policy_hooks",
     "invoke_credential_custody_hooks",
     "invoke_cli_hooks",
+    "invoke_decision_provider_hooks",
     "invoke_lease_provider_hooks",
     "invoke_privacy_gate_hooks",
     "invoke_projection_sinks",
     "invoke_recall_shard_hooks",
+    "invoke_recap_action_hooks",
     "invoke_relocation_hooks",
     "invoke_storage_backend_hooks",
     "invoke_validate_provider_hooks",
