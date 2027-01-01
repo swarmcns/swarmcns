@@ -4,7 +4,11 @@
   const _HAS_WINDOW = typeof window !== "undefined";
   const _HAS_DOCUMENT = typeof document !== "undefined";
   const _IS_APP_SHELL = Boolean(_HAS_WINDOW && window.__CNS_APP_SHELL__ === true);
-  const _PROGRESSIVE_FULL_TABS = new Set(["kanban", "epics", "graphs", "audit", "chronology", "finops"]);
+  const _PROGRESSIVE_FULL_TABS = new Set(["overview", "board", "mission", "module", "kanban", "epics", "graphs", "audit", "chronology", "finops", "recap"]);
+  function _isProgressiveFullTab(tabName) {
+    const k = String(tabName || "").trim();
+    return _PROGRESSIVE_FULL_TABS.has(k) || k.startsWith("ext-");
+  }
 
   let SNAP = (_HAS_WINDOW && window.__EOS_SNAPSHOT__) || {
     meta: { repo_name: "SwarmCNS Dashboard", counts: {} },
@@ -554,6 +558,11 @@
     recapFetchEpoch: 0,
     recapTarget: { epic: "", session: "", workstream: "" },
     recapFull: false,
+    recapActionStatus: "",
+    recapActionBusy: false,
+    recapActionResult: null,
+    focusScope: { repo: "", epic: "", workstream: "", chatTitle: "", sessionId: "", ideClient: "", repoPath: "" },
+    vendoredUpgradeDismissed: false,
     workstreamsData: null,
     workstreamsRepo: "",
     workstreamsLoading: false,
@@ -806,6 +815,11 @@
     hscSemZoomLevel: { dag: 0, kg: 0, hebbian: 0 },
     hscSemZoomMacroId: { dag: null, kg: null, hebbian: null },
     hscSemZoomFocusId: { dag: null, kg: null, hebbian: null },
+    hscSemZoomView: {
+      dag: { scale: 1, tx: 0, ty: 0 },
+      kg: { scale: 1, tx: 0, ty: 0 },
+      hebbian: { scale: 1, tx: 0, ty: 0 },
+    },
     hscFrontierTab: "facts", // "facts" | "leases"
     hscFrontierFactFilter: "all", // "all" | "PROVED" | "DEAD_END" | "NEEDED_LEMMA" | "STRATEGY_PIVOT"
     hscCortexFactsData: null,
@@ -7095,11 +7109,366 @@
     state.kgUserPickedScope = false;
     state.hebbianUserPickedScope = false;
     state.kanbanHydrationError = "";
+    state.focusScope = _cleanFocusScope(null);
+    _persistFocusToStorageAndUrl(state.focusScope);
+    if (typeof syncFocusBarDom === "function") syncFocusBarDom();
+  }
+
+  const _FOCUS_STORAGE_KEY = "cns_tab_focus_v1";
+
+  function _cleanFocusScope(raw) {
+    const o = raw && typeof raw === "object" ? raw : {};
+    return {
+      repo: String(o.repo || "").trim(),
+      epic: String(o.epic || "").trim(),
+      workstream: String(o.workstream || "").trim(),
+      chatTitle: String(o.chatTitle || "").trim(),
+      sessionId: String(o.sessionId || "").trim(),
+      ideClient: String(o.ideClient || "").trim(),
+      repoPath: String(o.repoPath || "").trim(),
+    };
+  }
+
+  function getPersistentFocus() {
+    if (!state.focusScope || typeof state.focusScope !== "object") {
+      state.focusScope = _cleanFocusScope(null);
+    }
+    return state.focusScope;
+  }
+
+  function _persistFocusToStorageAndUrl(scope) {
+    const clean = _cleanFocusScope(scope);
+    try {
+      if (typeof sessionStorage !== "undefined" && sessionStorage) {
+        if (clean.repo || clean.epic || clean.workstream || clean.sessionId || clean.chatTitle) {
+          sessionStorage.setItem(_FOCUS_STORAGE_KEY, JSON.stringify(clean));
+        } else {
+          sessionStorage.removeItem(_FOCUS_STORAGE_KEY);
+        }
+      }
+    } catch (_err) {}
+    if (_HAS_WINDOW && window.location && typeof URLSearchParams === "function" && typeof history !== "undefined" && history.replaceState) {
+      try {
+        const qs = new URLSearchParams(window.location.search || "");
+        if (clean.epic) qs.set("focus_epic", clean.epic);
+        else qs.delete("focus_epic");
+        if (clean.workstream) qs.set("focus_ws", clean.workstream);
+        else qs.delete("focus_ws");
+        if (clean.sessionId) qs.set("focus_session", clean.sessionId);
+        else qs.delete("focus_session");
+        const qStr = qs.toString();
+        const nextUrl = `${window.location.pathname || "/"}${qStr ? `?${qStr}` : ""}${window.location.hash || ""}`;
+        if (`${window.location.pathname || "/"}${window.location.search || ""}${window.location.hash || ""}` !== nextUrl) {
+          history.replaceState(null, "", nextUrl);
+        }
+      } catch (_err) {}
+    }
+  }
+
+  function _applyFocusAcrossTabs(scope) {
+    const epicVal = scope && scope.epic ? String(scope.epic) : "";
+    if (epicVal) {
+      state.kanbanEpic = epicVal;
+      state.dagEpic = epicVal;
+      state.hebbianEpic = epicVal;
+      state.selectedEpicId = epicVal;
+      state.epicsAutoFollow = false;
+      state.dagAutoFollow = false;
+      state.hscSemZoomMacroId.dag = epicVal;
+      state.hscSemZoomMacroId.kg = epicVal;
+      state.hscSemZoomMacroId.hebbian = epicVal;
+    } else {
+      state.kanbanEpic = "all";
+      state.dagEpic = null;
+      state.hebbianEpic = "all";
+      state.epicsAutoFollow = true;
+      state.dagAutoFollow = true;
+    }
+  }
+
+  function setPersistentFocus(partial, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const prev = getPersistentFocus();
+    const activeRepo = getActiveRepoId();
+    const merged = _cleanFocusScope(Object.assign({}, prev, partial || {}, {
+      repo: (partial && partial.repo !== undefined) ? partial.repo : (prev.repo || activeRepo),
+    }));
+    state.focusScope = merged;
+    _persistFocusToStorageAndUrl(merged);
+    if (options.applyToTabs !== false) {
+      _applyFocusAcrossTabs(merged);
+    }
+    syncFocusBarDom();
+    if (options.rerender && typeof renderActiveTab === "function") {
+      renderActiveTab();
+    }
+    return merged;
+  }
+
+  function clearPersistentFocus(opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    state.focusScope = _cleanFocusScope(null);
+    _persistFocusToStorageAndUrl(state.focusScope);
+    if (options.applyToTabs !== false) {
+      _applyFocusAcrossTabs(state.focusScope);
+    }
+    syncFocusBarDom();
+    if (options.rerender && typeof renderActiveTab === "function") {
+      renderActiveTab();
+    }
+    return state.focusScope;
+  }
+
+  function hydrateFocusFromUrlAndSession() {
+    const activeRepo = getActiveRepoId();
+    let loaded = null;
+    try {
+      if (typeof sessionStorage !== "undefined" && sessionStorage) {
+        const raw = sessionStorage.getItem(_FOCUS_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object" && (!parsed.repo || parsed.repo === activeRepo)) {
+            loaded = _cleanFocusScope(parsed);
+          }
+        }
+      }
+    } catch (_err) {}
+    if (_HAS_WINDOW && window.location && typeof URLSearchParams === "function") {
+      try {
+        const qs = new URLSearchParams(window.location.search || "");
+        const uEpic = String(qs.get("focus_epic") || "").trim();
+        const uWs = String(qs.get("focus_ws") || "").trim();
+        const uSess = String(qs.get("focus_session") || "").trim();
+        if (uEpic || uWs || uSess) {
+          loaded = _cleanFocusScope({
+            repo: activeRepo,
+            epic: uEpic || (loaded ? loaded.epic : ""),
+            workstream: uWs || (loaded ? loaded.workstream : ""),
+            sessionId: uSess || (loaded ? loaded.sessionId : ""),
+            chatTitle: loaded ? loaded.chatTitle : "",
+            ideClient: loaded ? loaded.ideClient : "",
+            repoPath: loaded ? loaded.repoPath : "",
+          });
+        }
+      } catch (_err) {}
+    }
+    if (loaded && (loaded.epic || loaded.workstream || loaded.sessionId || loaded.chatTitle)) {
+      state.focusScope = loaded;
+      _applyFocusAcrossTabs(loaded);
+    }
+    syncFocusBarDom();
+    return getPersistentFocus();
+  }
+
+  async function _copyTextWithToast(text, successKey, failKey) {
+    const value = String(text || "").trim();
+    if (!value) return false;
+    let copied = false;
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(value);
+        copied = true;
+      }
+    } catch (_err) {
+      copied = false;
+    }
+    if (!copied && _HAS_DOCUMENT && typeof document.execCommand === "function") {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = value;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        copied = Boolean(document.execCommand("copy"));
+        document.body.removeChild(ta);
+      } catch (_err) {
+        copied = false;
+      }
+    }
+    if (typeof showToast === "function") {
+      const okMsg = successKey ? t(successKey) : t("focus.copied_toast");
+      const failMsg = failKey ? t(failKey) : t("focus.copy_failed_toast");
+      showToast(copied ? okMsg : failMsg, copied ? "ok" : "warn");
+    }
+    return copied;
+  }
+
+  function buildSafeIdeUri(scheme, rawPath) {
+    const sch = String(scheme || "").toLowerCase();
+    if (sch !== "cursor" && sch !== "vscode") return "";
+    const p = String(rawPath || "").trim();
+    if (!p || p.includes("..") || p.includes("\u0000") || p.includes("\\")) return "";
+    const norm = _normalizePosixPath(p);
+    if (!norm.startsWith("/")) return "";
+    return `${sch}://file${encodeURI(norm)}`;
+  }
+
+  async function focusLocalIde(ideName, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const allow = new Set(["Antigravity", "Claude", "Codex", "Cursor", "Windsurf", "Terminal", "iTerm"]);
+    const rawIde = String(ideName || "Antigravity").trim();
+    const matchedIde = Array.from(allow).find((x) => x.toLowerCase() === rawIde.toLowerCase()) || "Antigravity";
+    const repoPath = String(o.repoPath || (SNAP && SNAP.meta && SNAP.meta.repo_root) || "").trim();
+    const endpoint = (RUNTIME && typeof RUNTIME.focus_ide_api === "string" && RUNTIME.focus_ide_api)
+      ? RUNTIME.focus_ide_api
+      : "/api/local/focus-ide";
+    if (!RUNTIME || !RUNTIME.writable || !RUNTIME.csrf_token || typeof fetch !== "function") {
+      const fallbackScheme = matchedIde === "Cursor" ? "cursor" : (matchedIde === "Windsurf" ? "vscode" : "");
+      const uri = fallbackScheme ? buildSafeIdeUri(fallbackScheme, repoPath) : "";
+      if (uri && _HAS_WINDOW && typeof window.open === "function") {
+        window.open(uri, "_self");
+        return { ok: true, ide: matchedIde, uri };
+      }
+      return { ok: false, error: "readonly" };
+    }
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-SwarmCNS-CSRF": String(RUNTIME.csrf_token),
+        },
+        body: JSON.stringify({
+          ide: matchedIde,
+          repo_path: repoPath,
+          repo_id: getActiveRepoId(),
+          session_id: String(o.sessionId || ""),
+        }),
+      });
+      let data = {};
+      try {
+        data = await res.json();
+      } catch (_e) {
+        data = {};
+      }
+      if (!res.ok) {
+        const msg = String((data && (data.error || data.message)) || `HTTP ${res.status}`);
+        if (typeof showToast === "function") {
+          showToast(t("focus.open_ide_error", { error: msg }), "warn");
+        }
+        return { ok: false, error: msg };
+      }
+      if (typeof showToast === "function") {
+        showToast(t("focus.open_ide_ok", { ide: matchedIde }), "ok");
+      }
+      return Object.assign({ ok: true, ide: matchedIde }, data);
+    } catch (err) {
+      const msg = String((err && err.message) || err || "error");
+      if (typeof showToast === "function") {
+        showToast(t("focus.open_ide_error", { error: msg }), "warn");
+      }
+      return { ok: false, error: msg };
+    }
+  }
+
+  function syncFocusBarDom() {
+    if (!_HAS_DOCUMENT) return;
+    const bar = document.getElementById("persistentFocusBar");
+    if (!bar) return;
+    while (bar.firstChild) bar.removeChild(bar.firstChild);
+    const scope = getPersistentFocus();
+    const hasSubFocus = Boolean(scope.epic || scope.workstream || scope.chatTitle || scope.sessionId);
+    const activeRepoName = String((SNAP && SNAP.meta && (SNAP.meta.repo_name || SNAP.meta.repo_id)) || getActiveRepoId() || "");
+    if (!hasSubFocus && !isMultiRepoMode()) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const pill = _pfEl("div", "persistent-focus-pill");
+    pill.dataset.focusActive = hasSubFocus ? "1" : "0";
+    pill.appendChild(_pfEl("span", "", t("focus.focused_on", { repo: activeRepoName })));
+    const subLabel = scope.chatTitle || scope.epic || scope.workstream || (scope.sessionId ? scope.sessionId.slice(0, 12) : "");
+    if (subLabel) {
+      pill.appendChild(_pfEl("span", "", `· ${subLabel}`));
+    }
+    if (scope.epic && scope.chatTitle && scope.chatTitle !== scope.epic) {
+      pill.appendChild(_pfEl("span", "pill pill-mono", scope.epic));
+    }
+    if (scope.sessionId) {
+      const copyIdBtn = _pfEl("button", "recap-copy-badge", `${scope.sessionId.slice(0, 10)} ⧉`);
+      copyIdBtn.type = "button";
+      copyIdBtn.title = t("focus.copy_session_id");
+      copyIdBtn.addEventListener("click", () => { void _copyTextWithToast(scope.sessionId); });
+      pill.appendChild(copyIdBtn);
+    }
+    bar.appendChild(pill);
+
+    const actions = _pfEl("div", "persistent-focus-actions");
+    const repoPath = scope.repoPath || String((SNAP && SNAP.meta && SNAP.meta.repo_root) || "").trim();
+    if (repoPath) {
+      if (RUNTIME && RUNTIME.writable && RUNTIME.csrf_token) {
+        const ideBtn = _pfEl("button", "btn btn-sm btn-quiet", t("focus.open_ide"));
+        ideBtn.type = "button";
+        ideBtn.addEventListener("click", () => {
+          void focusLocalIde(scope.ideClient || "Antigravity", { repoPath, sessionId: scope.sessionId });
+        });
+        actions.appendChild(ideBtn);
+      }
+      const cursorUri = buildSafeIdeUri("cursor", repoPath);
+      if (cursorUri) {
+        const cLink = _pfEl("a", "btn btn-sm btn-quiet", "Cursor ↗");
+        cLink.href = cursorUri;
+        actions.appendChild(cLink);
+      }
+      const vscodeUri = buildSafeIdeUri("vscode", repoPath);
+      if (vscodeUri) {
+        const vLink = _pfEl("a", "btn btn-sm btn-quiet", "VS Code ↗");
+        vLink.href = vscodeUri;
+        actions.appendChild(vLink);
+      }
+    }
+    if (hasSubFocus) {
+      const clearBtn = _pfEl("button", "btn btn-sm btn-quiet persistent-focus-clear", "×");
+      clearBtn.type = "button";
+      clearBtn.setAttribute("aria-label", t("focus.clear_aria"));
+      clearBtn.title = t("focus.clear_aria");
+      clearBtn.addEventListener("click", () => {
+        clearPersistentFocus({ applyToTabs: true, rerender: true });
+      });
+      actions.appendChild(clearBtn);
+    }
+    bar.appendChild(actions);
+  }
+
+  function renderVendoredUpgradeBannerDom() {
+    if (!_HAS_DOCUMENT) return;
+    const banner = document.getElementById("vendoredUpgradeBanner");
+    if (!banner) return;
+    while (banner.firstChild) banner.removeChild(banner.firstChild);
+    const meta = (SNAP && SNAP.meta) || {};
+    const latest = String(
+      (RUNTIME && RUNTIME.latest_installed_version) || meta.latest_installed_version || ""
+    ).trim();
+    const current = String(meta.cns_version || "").trim();
+    const isVendored = String(meta.runtime || "").toLowerCase() === "vendored" || Boolean(meta.upgrade_available || (RUNTIME && RUNTIME.upgrade_available));
+    const shouldShow = Boolean(
+      !state.vendoredUpgradeDismissed && latest && current && latest !== current && isVendored
+    );
+    if (!shouldShow) {
+      banner.hidden = true;
+      return;
+    }
+    banner.hidden = false;
+    banner.appendChild(_pfEl("span", "", t("portfolio.upgrade_banner", { latest, current })));
+    const dismissBtn = _pfEl("button", "btn btn-sm btn-quiet", t("portfolio.upgrade_banner_dismiss"));
+    dismissBtn.type = "button";
+    dismissBtn.addEventListener("click", () => {
+      state.vendoredUpgradeDismissed = true;
+      banner.hidden = true;
+    });
+    banner.appendChild(dismissBtn);
   }
 
   function navigateToRepo(slug) {
     if (!slug || !_HAS_WINDOW) return;
     resetRepoFocusState();
+    const activePanelEl = _HAS_DOCUMENT ? document.getElementById(`panel-${state.tab}`) : null;
+    if (activePanelEl) {
+      activePanelEl.innerHTML = renderTabSkeletonHtml(state.tab, {});
+    }
     const hash = window.location.hash || "";
     window.location.assign(`/?repo=${encodeURIComponent(slug)}${hash}`);
   }
@@ -7112,22 +7481,45 @@
     if (!wrap || !sel) return;
     if (!isMultiRepoMode()) {
       wrap.hidden = true;
+      syncFocusBarDom();
       return;
     }
     const list = Array.isArray(RUNTIME.portfolio) && RUNTIME.portfolio.length
       ? RUNTIME.portfolio
       : [{ repo_id: getActiveRepoId(), repo_name: (SNAP.meta && SNAP.meta.repo_name) || getActiveRepoId(), writable: RUNTIME.writable }];
     const activeId = getActiveRepoId();
-    sel.innerHTML = list
-      .map((r) => {
-        const rid = String(r.repo_id || "");
-        const rname = String(r.repo_name || rid);
-        const roTag = r.forced_readonly ? ` [${t("portfolio.forced_ro_tag")}]` : r.writable ? "" : ` [${t("portfolio.ro_tag")}]`;
-        return `<option value="${esc(rid)}" ${rid === activeId ? "selected" : ""}>${esc(rname)}${esc(roTag)}</option>`;
-      })
-      .join("");
+    while (sel.firstChild) sel.removeChild(sel.firstChild);
+    const hasGroups = list.some((r) => r && (r.group === "active" || r.group === "dormant"));
+    const makeOption = (r) => {
+      const rid = String(r.repo_id || "");
+      const rname = String(r.repo_name || rid);
+      const roTag = r.forced_readonly ? ` [${t("portfolio.forced_ro_tag")}]` : r.writable ? "" : ` [${t("portfolio.ro_tag")}]`;
+      const opt = _pfEl("option", "", `${rname}${roTag}`);
+      opt.value = rid;
+      if (rid === activeId) opt.selected = true;
+      return opt;
+    };
+    if (hasGroups) {
+      const activeList = list.filter((r) => r && String(r.group || "active").toLowerCase() !== "dormant");
+      const dormantList = list.filter((r) => r && String(r.group || "").toLowerCase() === "dormant");
+      if (activeList.length) {
+        const ogA = document.createElement("optgroup");
+        ogA.label = t("portfolio.group_active");
+        activeList.forEach((r) => ogA.appendChild(makeOption(r)));
+        sel.appendChild(ogA);
+      }
+      if (dormantList.length) {
+        const ogD = document.createElement("optgroup");
+        ogD.label = t("portfolio.group_dormant");
+        dormantList.forEach((r) => ogD.appendChild(makeOption(r)));
+        sel.appendChild(ogD);
+      }
+    } else {
+      list.forEach((r) => sel.appendChild(makeOption(r)));
+    }
     if (cnt) cnt.textContent = String(list.length);
     wrap.hidden = false;
+    syncFocusBarDom();
     if (!sel.dataset.boundPortfolio) {
       sel.dataset.boundPortfolio = "1";
       sel.addEventListener("change", () => {
@@ -9386,6 +9778,8 @@
       history.replaceState(null, "", targetHash);
     }
     renderActiveTab();
+    if (typeof syncFocusBarDom === "function") syncFocusBarDom();
+    if (typeof renderVendoredUpgradeBannerDom === "function") renderVendoredUpgradeBannerDom();
     if (typeof syncPopoutIndicators === "function") syncPopoutIndicators();
     if (prevTab !== rawTab && _HAS_WINDOW && typeof window.scrollTo === "function") {
       try {
@@ -9531,12 +9925,18 @@
   let _fullHydrationPromise = null;
 
   function _progressiveTabLabel(tabName) {
-    if (tabName === "kanban") return _tProgressive("progressive.tab_kanban", "Kanban board");
-    if (tabName === "epics") return _tProgressive("progressive.tab_epics", "Epics & Specs");
-    if (tabName === "graphs") return _tProgressive("progressive.tab_graphs", "Graphs");
-    if (tabName === "finops") return _tProgressive("progressive.tab_finops", "FinOps");
-    if (tabName === "audit") return _tProgressive("progressive.tab_audit", "Audit & Rules");
-    if (tabName === "chronology") return _tProgressive("progressive.tab_chronology", "Chronology");
+    const k = String(tabName || "");
+    if (k === "kanban") return _tProgressive("progressive.tab_kanban", "Kanban board");
+    if (k === "epics") return _tProgressive("progressive.tab_epics", "Epics & Specs");
+    if (k === "graphs") return _tProgressive("progressive.tab_graphs", "Graphs");
+    if (k === "finops") return _tProgressive("progressive.tab_finops", "FinOps");
+    if (k === "audit") return _tProgressive("progressive.tab_audit", "Audit & Rules");
+    if (k === "chronology") return _tProgressive("progressive.tab_chronology", "Chronology");
+    if (k === "board") return _tProgressive("progressive.tab_board", "Board & Swarms");
+    if (k === "mission") return _tProgressive("progressive.tab_mission", "Mission");
+    if (k === "module") return _tProgressive("progressive.tab_module", "Module");
+    if (k === "recap") return _tProgressive("progressive.tab_recap", "Recap");
+    if (k.startsWith("ext-")) return _tProgressive("progressive.tab_ext", "Extension");
     return _tProgressive("progressive.tab_overview", "Overview");
   }
 
@@ -9550,6 +9950,7 @@
     const retryBtnHtml = errText
       ? `<button type="button" class="btn btn-sm btn-primary" data-progressive-retry="1">${esc(_tProgressive("progressive.retry_btn", "Retry"))}</button>`
       : "";
+    const spinnerHtml = errText ? "" : `<span class="prog-skel-spinner" aria-hidden="true"></span>`;
     let bodyHtml = "";
     if (tabName === "kanban") {
       bodyHtml = `<div class="prog-skel-kanban">${Array.from({ length: 4 }).map(() => (
@@ -9561,10 +9962,14 @@
       )).join("")}</div><div class="prog-skel-main"><div class="prog-skel-bar prog-skel-w60"></div><div class="prog-skel-card"></div><div class="prog-skel-card"></div></div></div>`;
     } else if (tabName === "graphs") {
       bodyHtml = `<div class="prog-skel-stage"><div class="prog-skel-bar prog-skel-w40"></div><div class="prog-skel-canvas"></div></div>`;
-    } else if (tabName === "overview" || tabName === "finops") {
+    } else if (tabName === "overview" || tabName === "finops" || tabName === "mission") {
       bodyHtml = `<div class="prog-skel-kpis">${Array.from({ length: 6 }).map(() => (
         `<div class="prog-skel-kpi"><div class="prog-skel-bar prog-skel-w50"></div><div class="prog-skel-bar prog-skel-lg prog-skel-w40"></div><div class="prog-skel-bar prog-skel-w80"></div></div>`
       )).join("")}</div><div class="prog-skel-card"></div><div class="prog-skel-card"></div>`;
+    } else if (tabName === "board" || tabName === "module" || String(tabName || "").startsWith("ext-")) {
+      bodyHtml = `<div class="prog-skel-card"></div><div class="prog-skel-list">${Array.from({ length: 4 }).map(() => (
+        `<div class="prog-skel-row"><div class="prog-skel-bar prog-skel-w70"></div><div class="prog-skel-bar prog-skel-w40"></div></div>`
+      )).join("")}</div>`;
     } else {
       bodyHtml = `<div class="prog-skel-list">${Array.from({ length: 5 }).map(() => (
         `<div class="prog-skel-row"><div class="prog-skel-bar prog-skel-w70"></div><div class="prog-skel-bar prog-skel-w40"></div></div>`
@@ -9572,7 +9977,7 @@
     }
     return `<div class="progressive-skeleton ${errText ? "is-error" : ""}" role="status" aria-live="polite" data-progressive-skeleton="${esc(tabName)}">
       <div class="progressive-skeleton-head">
-        <span class="progressive-skeleton-status">${esc(statusMsg)}</span>
+        <span class="progressive-skeleton-status">${spinnerHtml}${esc(statusMsg)}</span>
         ${retryBtnHtml}
       </div>
       ${errText ? "" : bodyHtml}
@@ -9844,7 +10249,7 @@
       }
       return;
     }
-    if (state.progressiveTier !== "full" && !(state.tab === "kanban" && state.progressiveTier === "kanban") && _PROGRESSIVE_FULL_TABS.has(state.tab)) {
+    if (state.progressiveTier !== "full" && !(state.tab === "kanban" && state.progressiveTier === "kanban") && _isProgressiveFullTab(state.tab)) {
       if (activePanelEl) {
         activePanelEl.innerHTML = renderTabSkeletonHtml(state.tab, { error: state.fullHydrationError });
         _bindProgressiveRetry(activePanelEl);
@@ -19967,6 +20372,9 @@ cns board search "SummaryRecord"</code></pre>
     const hasPriorityTie = Boolean(priorityTieSet && priorityTieSet.has(cardUid));
     const commentCount = Number(it.comment_count != null ? it.comment_count : (it.comments || []).length) || 0;
     const liveness = it.claimed ? evaluateCardClaimLiveness(it) : { stalled: false, longLock: false, reason: "" };
+    const isPausedCard = Boolean(it.hold || (it.awaiting && String(it.awaiting).trim()) || it.effective_status === "held");
+    const isLiveAgent = isCardActivelyExecutingByAgent(it, { snapshot: SNAP, worktreesData: state.worktreesData });
+    const headerShowsHoldPill = !isLiveAgent && isPausedCard && Boolean(it.hold);
 
     const quickActions = it.item_kind === "card" && RUNTIME.writable
       ? isInboxItem(it)
@@ -20011,8 +20419,6 @@ cns board search "SummaryRecord"</code></pre>
         </span>
         ${
           (() => {
-            const isPausedCard = Boolean(it.hold || (it.awaiting && String(it.awaiting).trim()) || it.effective_status === "held");
-            const isLiveAgent = isCardActivelyExecutingByAgent(it, { snapshot: SNAP, worktreesData: state.worktreesData });
             if (isLiveAgent) {
               return `<span class="pill pill-claimed"><span class="pulse-dot"></span> ${esc(t("status.claimed"))}</span>`;
             }
@@ -20033,7 +20439,7 @@ cns board search "SummaryRecord"</code></pre>
         ${renderReadyScorePillHtml(it)}
         ${formatSourceChannelBadgeHtml(it.source_channel)}
         ${it.epic_id ? `<span class="pill pill-mono" title="${esc(it.epic_id)}">${esc(it.epic_id)}</span>` : ""}
-        ${it.hold ? `<span class="pill pill-held">${esc(t("card.paused_on_hold"))}</span>` : ""}
+        ${it.hold && !headerShowsHoldPill ? `<span class="pill pill-held">${esc(t("card.paused_on_hold"))}</span>` : ""}
         ${renderCardWakeChipHtml(it)}
         ${renderCardReviewBadgeHtml(it)}
         ${it.persona ? `<span class="pill ${it.persona_can_edit_code === false ? "orch-badge-containment" : "pill-mono"}">${esc(t("orchestration.card_persona_badge", { name: String(it.persona) }))}${it.persona_can_edit_code === false ? ` · ${esc(t("orchestration.readonly_containment"))}` : ""}</span>` : ""}
@@ -22298,7 +22704,8 @@ cns board search "SummaryRecord"</code></pre>
           id: n.id,
           label: n.label || n.id,
           epic_id: n.epic_id || n.stream_id || "general",
-          stage: n.kind || "node",
+          workstream: n.workstream || n.stream_id || n.epic_id || "general",
+          stage: n.workstream || n.stage || n.epic_id || n.stream_id || "general",
           status: n.status || "",
           kind: n.kind || "node",
           openUid: n.uid || null,
@@ -36404,6 +36811,399 @@ cns board search "SummaryRecord"</code></pre>
     return String((lnk && lnk.label) || t("recap.open_card"));
   }
 
+  const _RECAP_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const _RECAP_INLINE_TOKEN_RE = /\b(EPIC_[A-Z0-9_]+|D-\d{4,8}-\d{1,4}|DEC-[A-Z0-9-]+|[A-Z]{2,8}-\d{2,4}(?:-\d{1,4})?)\b/g;
+
+  function _isBareUuid(val) {
+    return _RECAP_UUID_RE.test(String(val || "").trim());
+  }
+
+  function _normalizeRuntimeBadge(rawTool, rawRunner, rawKind, rawStatus) {
+    const tool = String(rawTool || "").trim().toLowerCase();
+    const runner = String(rawRunner || "").trim().toLowerCase();
+    const kind = String(rawKind || "").trim().toLowerCase();
+    const st = String(rawStatus || "").trim().toLowerCase();
+    if (tool.includes("antigravity") || runner.includes("antigravity")) return { label: "Antigravity", ide: "Antigravity", isIde: true };
+    if (tool.includes("claude") || runner.includes("claude")) return { label: "Claude Code", ide: "Claude", isIde: true };
+    if (tool.includes("codex") || runner.includes("codex")) return { label: "Codex", ide: "Codex", isIde: true };
+    if (tool.includes("cursor") || runner.includes("cursor")) return { label: "Cursor", ide: "Cursor", isIde: true };
+    if (tool.includes("windsurf") || runner.includes("windsurf")) return { label: "Windsurf", ide: "Windsurf", isIde: true };
+    if (tool.includes("sentinel") || kind.includes("sentinel") || st.includes("sentinel")) return { label: t("recap.badge_sentinel"), ide: "", isIde: false };
+    if (tool.includes("autopilot") || runner.includes("autopilot") || kind.includes("autopilot")) return { label: t("recap.badge_autopilot"), ide: "", isIde: false };
+    if (tool.includes("mcp") || runner.includes("mcp")) return { label: t("recap.badge_mcp_bot"), ide: "", isIde: false };
+    if (tool === "ci" || runner.includes("github-actions") || kind === "ci") return { label: t("recap.badge_ci"), ide: "", isIde: false };
+    if (tool.includes("headless") || runner.includes("headless")) return { label: t("recap.badge_headless"), ide: "", isIde: false };
+    if (tool.includes("cli") || tool.includes("terminal") || runner.includes("cli")) return { label: t("recap.badge_cli"), ide: "", isIde: false };
+    if (kind === "epic" || st === "idle") return { label: t("recap.badge_idle"), ide: "", isIde: false };
+    return { label: t("recap.badge_cli"), ide: "", isIde: false };
+  }
+
+  function _resolveSessionDisplayMeta(entry) {
+    const e = entry && typeof entry === "object" ? entry : {};
+    const sessionId = String(e.session_id || e.run_id || e.pid || "").trim();
+    const epicId = String(e.epic_id || e.epic || "").trim();
+    const epicTitle = String(e.epic_title || "").trim();
+    const agent = String(e.agent || e.runner_name || e.handle || "").trim();
+    const rawChatTitle = String(e.chat_title || e.conversation_title || "").trim();
+    const rawLabel = String(e.title || e.label || "").trim();
+    const badge = _normalizeRuntimeBadge(e.ide_client || e.tool || e.runtime, e.runner || e.runner_name, e.kind, e.status);
+    const workerCount = Number(e.worker_count || (Array.isArray(e.workers) ? e.workers.length : 0)) || 0;
+    const swarmActive = Boolean(e.swarm_active || e.is_swarm || workerCount > 0);
+    const epicHit = epicId ? (SNAP.epics || []).find((ep) => ep && String(ep.id || "").toUpperCase() === epicId.toUpperCase()) : null;
+    const resolvedEpicTitle = epicTitle || (epicHit && epicHit.title ? String(epicHit.title) : "");
+
+    let headline = "";
+    if (rawChatTitle && !_isBareUuid(rawChatTitle)) {
+      headline = rawChatTitle;
+    } else if (rawLabel && !_isBareUuid(rawLabel)) {
+      headline = rawLabel;
+    } else if (agent && epicId && !_isBareUuid(agent)) {
+      headline = `${agent} · ${resolvedEpicTitle || epicId}`;
+    } else if (resolvedEpicTitle) {
+      headline = `${epicId}: ${resolvedEpicTitle}`;
+    } else if (epicId && !_isBareUuid(epicId)) {
+      headline = epicId;
+    } else if (agent && !_isBareUuid(agent)) {
+      headline = agent;
+    } else {
+      headline = t("recap.untitled_session");
+    }
+    return {
+      headline,
+      sessionId,
+      epicId,
+      workstream: String(e.workstream || (e.kind === "workstream" ? e.id : "") || "").trim(),
+      runtimeLabel: badge.label,
+      ideName: badge.ide,
+      isIde: badge.isIde,
+      swarmActive,
+      workerCount,
+      repoPath: String(e.repo_path || (SNAP && SNAP.meta && SNAP.meta.repo_root) || "").trim(),
+    };
+  }
+
+  function _appendSafeText(parentEl, text) {
+    if (!parentEl || text == null || text === "") return;
+    const str = String(text);
+    if (_HAS_DOCUMENT && typeof document.createTextNode === "function") {
+      parentEl.appendChild(document.createTextNode(str));
+    } else {
+      parentEl.appendChild(_makeSafeEl("span", "", str));
+    }
+  }
+
+  function _appendRecapTextWithLinks(parentEl, rawText, ctx) {
+    const s = String(rawText == null ? "" : rawText);
+    if (!parentEl || !s) return;
+    const context = ctx && typeof ctx === "object" ? ctx : {};
+    let lastIdx = 0;
+    _RECAP_INLINE_TOKEN_RE.lastIndex = 0;
+    let m;
+    while ((m = _RECAP_INLINE_TOKEN_RE.exec(s)) !== null) {
+      const tok = m[1];
+      const isEpic = tok.startsWith("EPIC_");
+      const isDateDec = /^D-\d{4,8}-\d{1,4}$/.test(tok);
+      const isDec = isDateDec || /^DEC-/.test(tok);
+      const epicMatch = isEpic ? (SNAP.epics || []).find((e) => e && String(e.id || "").toUpperCase() === tok.toUpperCase()) : null;
+      const decMatch = isDec ? (SNAP.decisions || []).find((d) => d && String(d.id || "").toUpperCase() === tok.toUpperCase()) : null;
+      const cardMatch = (SNAP.items || []).find((it) => it && String(it.id || "").toUpperCase() === tok.toUpperCase());
+      if (epicMatch || decMatch || cardMatch || isEpic || isDateDec) {
+        if (m.index > lastIdx) {
+          _appendSafeText(parentEl, s.slice(lastIdx, m.index));
+        }
+        const btn = _makeSafeEl("button", "recap-inline-link", tok);
+        btn.type = "button";
+        btn.dataset.recapInlineTarget = tok;
+        btn.addEventListener("click", () => {
+          if (decMatch) {
+            _openRecapDrilldownLink({ kind: "decision", label: tok, target: decMatch.uid || tok, epic_id: decMatch.epic_id || context.epic || "" });
+          } else if (cardMatch) {
+            _openRecapDrilldownLink({ kind: "card", label: tok, target: cardMatch.uid || tok, epic_id: cardMatch.epic_id || context.epic || "" });
+          } else if (isEpic) {
+            setPersistentFocus({ epic: tok }, { applyToTabs: true });
+            state.selectedEpicId = tok;
+            state.epicsAutoFollow = false;
+            closeRecapDrawer();
+            setTab("epics");
+          } else if (isDateDec) {
+            _openRecapDrilldownLink({ kind: "decision", label: tok, target: tok, epic_id: context.epic || "" });
+          }
+        });
+        parentEl.appendChild(btn);
+        lastIdx = m.index + tok.length;
+      }
+    }
+    if (lastIdx === 0) {
+      parentEl.textContent = s;
+    } else if (lastIdx < s.length) {
+      _appendSafeText(parentEl, s.slice(lastIdx));
+    }
+  }
+
+  function _renderRecapMetaHeaderDom(data) {
+    const metaEl = _HAS_DOCUMENT ? document.getElementById("recapMetaHeader") : null;
+    if (!metaEl) return;
+    while (metaEl.firstChild) metaEl.removeChild(metaEl.firstChild);
+    if (!data || data.found === false) {
+      metaEl.hidden = true;
+      return;
+    }
+    const meta = _resolveSessionDisplayMeta(Object.assign({}, data, {
+      title: data.chat_title || data.title || "",
+      epic_id: data.epic_id || (data.scope_type === "epic" ? data.scope_id : ""),
+    }));
+    metaEl.hidden = false;
+    const headlineEl = _makeSafeEl("div", "recap-meta-headline", meta.headline);
+    headlineEl.dataset.recapHeadline = "1";
+    metaEl.appendChild(headlineEl);
+
+    const badges = _makeSafeEl("div", "recap-meta-badges");
+    if (meta.runtimeLabel) {
+      const rtPill = _makeSafeEl("span", "pill recap-ide-badge", meta.runtimeLabel);
+      rtPill.dataset.recapRuntimePill = meta.runtimeLabel;
+      badges.appendChild(rtPill);
+    }
+    if (meta.swarmActive) {
+      const swText = t("recap.badge_swarm_workers", { count: meta.workerCount || 1 });
+      const swPill = _makeSafeEl("span", "pill recap-swarm-badge", swText);
+      swPill.dataset.recapSwarmBadge = "1";
+      badges.appendChild(swPill);
+    }
+    if (meta.sessionId) {
+      const idBtn = _makeSafeEl("button", "recap-copy-badge", `${meta.sessionId.slice(0, 12)} ⧉`);
+      idBtn.type = "button";
+      idBtn.title = t("focus.copy_session_id");
+      idBtn.dataset.recapSessionCopy = meta.sessionId;
+      idBtn.addEventListener("click", () => { void _copyTextWithToast(meta.sessionId); });
+      badges.appendChild(idBtn);
+    }
+    const copyNameBtn = _makeSafeEl("button", "recap-copy-badge", t("focus.copy_chat_name"));
+    copyNameBtn.type = "button";
+    copyNameBtn.addEventListener("click", () => { void _copyTextWithToast(meta.headline); });
+    badges.appendChild(copyNameBtn);
+
+    if (meta.epicId || meta.workstream) {
+      const provLabel = meta.epicId || meta.workstream;
+      const provBtn = _makeSafeEl("button", "recap-provenance-pill", provLabel);
+      provBtn.type = "button";
+      provBtn.dataset.recapProvenance = provLabel;
+      provBtn.addEventListener("click", () => {
+        setPersistentFocus({
+          epic: meta.epicId,
+          workstream: meta.workstream,
+          chatTitle: meta.headline,
+          sessionId: meta.sessionId,
+          ideClient: meta.ideName,
+          repoPath: meta.repoPath,
+        }, { applyToTabs: true });
+        if (meta.epicId) {
+          state.selectedEpicId = meta.epicId;
+          state.epicsAutoFollow = false;
+          closeRecapDrawer();
+          setTab("epics");
+        }
+      });
+      badges.appendChild(provBtn);
+    }
+    if (meta.repoPath && RUNTIME && RUNTIME.writable && RUNTIME.csrf_token) {
+      const ideBtn = _makeSafeEl("button", "recap-copy-badge", t("focus.open_ide"));
+      ideBtn.type = "button";
+      ideBtn.addEventListener("click", () => {
+        void focusLocalIde(meta.ideName || "Antigravity", { repoPath: meta.repoPath, sessionId: meta.sessionId });
+      });
+      badges.appendChild(ideBtn);
+    }
+    metaEl.appendChild(badges);
+  }
+
+  function _renderRecapSection4Dom(card, secData, sections, ctx) {
+    const struct = (sections && typeof sections.specs_artifacts_swarms === "object")
+      ? sections.specs_artifacts_swarms
+      : (secData && typeof secData === "object" ? secData : {});
+    const specs = Array.isArray(struct.specs) ? struct.specs : [];
+    const artifacts = Array.isArray(struct.artifacts) ? struct.artifacts : [];
+    const swarms = Array.isArray(struct.swarms) ? struct.swarms : [];
+    const commits = Array.isArray(struct.commits) ? struct.commits : [];
+    const rawItems = Array.isArray(secData && secData.items) ? secData.items : [];
+    let renderedAny = false;
+
+    const addGroup = (headingText, list) => {
+      if (!list.length) return;
+      renderedAny = true;
+      card.appendChild(_makeSafeEl("div", "recap-subsection-head", headingText));
+      const ul = _makeSafeEl("ul", "recap-section-list");
+      list.forEach((entry) => {
+        const li = _makeSafeEl("li", "");
+        if (entry && typeof entry === "object") {
+          const text = String(entry.title || entry.label || entry.path || entry.id || "");
+          if (entry.kind && entry.target) {
+            const btn = _makeSafeEl("button", "recap-inline-link", text);
+            btn.type = "button";
+            btn.addEventListener("click", () => _openRecapDrilldownLink(entry));
+            li.appendChild(btn);
+          } else {
+            _appendRecapTextWithLinks(li, text, ctx);
+          }
+        } else {
+          _appendRecapTextWithLinks(li, String(entry || ""), ctx);
+        }
+        ul.appendChild(li);
+      });
+      card.appendChild(ul);
+    };
+
+    addGroup(t("recap.sub_specs"), specs);
+    addGroup(t("recap.sub_artifacts"), artifacts);
+    addGroup(t("recap.sub_swarms"), swarms);
+    if (!renderedAny) {
+      const ul = _makeSafeEl("ul", "recap-section-list");
+      if (rawItems.length === 0) {
+        ul.appendChild(_makeSafeEl("li", "", t("recap.empty_section")));
+      } else {
+        rawItems.forEach((it) => {
+          const li = _makeSafeEl("li", "");
+          _appendRecapTextWithLinks(li, String(it || ""), ctx);
+          ul.appendChild(li);
+        });
+      }
+      card.appendChild(ul);
+    }
+    if (commits.length > 0) {
+      const det = _makeSafeEl("details", "recap-commits-details");
+      det.appendChild(_makeSafeEl("summary", "", t("recap.commits_summary", { count: commits.length })));
+      const cul = _makeSafeEl("ul", "recap-section-list");
+      commits.slice(0, 12).forEach((c) => {
+        const li = _makeSafeEl("li", "");
+        li.textContent = typeof c === "object" && c ? String(c.summary || c.sha || c.path || "") : String(c || "");
+        cul.appendChild(li);
+      });
+      det.appendChild(cul);
+      card.appendChild(det);
+    }
+  }
+
+  async function submitConfirmedRecapAction(proposal) {
+    const p = proposal && typeof proposal === "object" ? proposal : {};
+    const endpoint = (RUNTIME && typeof RUNTIME.recap_action_api === "string" && RUNTIME.recap_action_api)
+      ? RUNTIME.recap_action_api
+      : "/api/recap/action";
+    if (!RUNTIME || !RUNTIME.csrf_token || typeof fetch !== "function") {
+      const errMsg = "CSRF token unavailable";
+      showToast(t("recap.action_error_toast", { error: errMsg }), "warn");
+      return { ok: false, error: errMsg };
+    }
+    state.recapActionBusy = true;
+    renderRecapDrawerDom();
+    try {
+      const payload = Object.assign({}, p, {
+        confirmed: true,
+        repo_id: getActiveRepoId(),
+        epic: p.epic || (state.recapTarget && state.recapTarget.epic) || "",
+        session_id: p.session_id || (state.recapTarget && state.recapTarget.session) || "",
+      });
+      const res = await fetch(endpoint, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-SwarmCNS-CSRF": String(RUNTIME.csrf_token),
+        },
+        body: JSON.stringify(payload),
+      });
+      let body = {};
+      try {
+        body = await res.json();
+      } catch (_e) {
+        body = {};
+      }
+      if (!res.ok) {
+        const err = String((body && (body.error || body.message)) || `HTTP ${res.status}`);
+        showToast(t("recap.action_error_toast", { error: err }), "warn");
+        return { ok: false, error: err };
+      }
+      state.recapActionResult = body;
+      showToast(t("recap.action_confirmed_toast"), "ok");
+      return Object.assign({ ok: true }, body);
+    } catch (err) {
+      const msg = String((err && err.message) || err || "error");
+      showToast(t("recap.action_error_toast", { error: msg }), "warn");
+      return { ok: false, error: msg };
+    } finally {
+      state.recapActionBusy = false;
+      renderRecapDrawerDom();
+    }
+  }
+
+  function _renderRecapActionsBarDom(data) {
+    const bar = _HAS_DOCUMENT ? document.getElementById("recapActionsBar") : null;
+    if (!bar) return;
+    while (bar.firstChild) bar.removeChild(bar.firstChild);
+    if (!data || data.found === false) {
+      bar.hidden = true;
+      return;
+    }
+    const proposals = Array.isArray(data.action_proposals) ? data.action_proposals : [];
+    const resObj = state.recapActionResult && typeof state.recapActionResult === "object" ? state.recapActionResult : null;
+    bar.hidden = false;
+
+    proposals.slice(0, 3).forEach((prop) => {
+      if (!prop || typeof prop !== "object") return;
+      const card = _makeSafeEl("div", "recap-action-card");
+      card.dataset.recapActionProposal = String(prop.id || prop.action || "proposal");
+      const head = _makeSafeEl("div", "recap-action-card-head");
+      head.appendChild(_makeSafeEl("span", "recap-action-title", String(prop.title || t("recap.action_title_default"))));
+      const confirmBtn = _makeSafeEl("button", "btn btn-sm btn-primary", t("recap.action_confirm_btn"));
+      confirmBtn.type = "button";
+      confirmBtn.disabled = Boolean(state.recapActionBusy);
+      confirmBtn.dataset.recapConfirmBtn = "1";
+      confirmBtn.addEventListener("click", () => { void submitConfirmedRecapAction(prop); });
+      head.appendChild(confirmBtn);
+      card.appendChild(head);
+      card.appendChild(_makeSafeEl("div", "recap-action-desc", String(prop.summary || t("recap.action_proposal_label"))));
+      bar.appendChild(card);
+    });
+
+    if (resObj && (resObj.copyable_prompt || resObj.ide_prompt)) {
+      const promptStr = String(resObj.copyable_prompt || resObj.ide_prompt);
+      const wrap = _makeSafeEl("div", "recap-action-card");
+      wrap.appendChild(_makeSafeEl("pre", "recap-action-prompt", promptStr));
+      const copyBtn = _makeSafeEl("button", "btn btn-sm", t("recap.action_copy_prompt"));
+      copyBtn.type = "button";
+      copyBtn.addEventListener("click", () => { void _copyTextWithToast(promptStr); });
+      wrap.appendChild(copyBtn);
+      bar.appendChild(wrap);
+    }
+
+    if (RUNTIME && RUNTIME.writable) {
+      const form = _makeSafeEl("form", "recap-action-form");
+      const inp = _makeSafeEl("input", "recap-action-input");
+      inp.type = "text";
+      inp.placeholder = t("recap.action_placeholder");
+      inp.setAttribute("aria-label", t("recap.action_submit_aria"));
+      const subBtn = _makeSafeEl("button", "btn btn-sm btn-primary", t("recap.action_propose_btn"));
+      subBtn.type = "submit";
+      subBtn.disabled = Boolean(state.recapActionBusy);
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        const note = String(inp.value || "").trim();
+        if (!note) return;
+        inp.value = "";
+        if (!Array.isArray(data.action_proposals)) data.action_proposals = [];
+        data.action_proposals.unshift({
+          id: `prop-${Date.now()}`,
+          action: "note",
+          title: t("recap.action_title_default"),
+          summary: note,
+          note,
+        });
+        renderRecapDrawerDom();
+      });
+      form.appendChild(inp);
+      form.appendChild(subBtn);
+      bar.appendChild(form);
+    }
+  }
+
   function renderRecapDrawerDom() {
     if (!_HAS_DOCUMENT) return;
     const drawer = document.getElementById("recapDrawer");
@@ -36435,10 +37235,22 @@ cns board search "SummaryRecord"</code></pre>
       }
     }
 
+    _renderRecapMetaHeaderDom(data);
+
     if (bodyEl) {
       while (bodyEl.firstChild) bodyEl.removeChild(bodyEl.firstChild);
       if (state.recapLoading && !data) {
-        bodyEl.appendChild(_makeSafeEl("div", "empty-state", t("recap.loading")));
+        const skel = _makeSafeEl("div", "progressive-skeleton");
+        skel.setAttribute("role", "status");
+        const head = _makeSafeEl("div", "progressive-skeleton-head");
+        const st = _makeSafeEl("span", "progressive-skeleton-status");
+        st.appendChild(_makeSafeEl("span", "prog-skel-spinner"));
+        _appendSafeText(st, t("recap.loading"));
+        head.appendChild(st);
+        skel.appendChild(head);
+        skel.appendChild(_makeSafeEl("div", "prog-skel-bar prog-skel-w70"));
+        skel.appendChild(_makeSafeEl("div", "prog-skel-card"));
+        bodyEl.appendChild(skel);
       } else if (state.recapError && !data) {
         bodyEl.appendChild(_makeSafeEl("div", "dirty-diff-banner is-danger", state.recapError));
       } else if (!data || data.found === false) {
@@ -36450,9 +37262,10 @@ cns board search "SummaryRecord"</code></pre>
         if (state.recapError) {
           bodyEl.appendChild(_makeSafeEl("div", "dirty-diff-banner is-danger", state.recapError));
         }
-        if (data.title) {
+        if (data.title && !_isBareUuid(data.title)) {
           bodyEl.appendChild(_makeSafeEl("div", "attention-drawer-item-title", String(data.title)));
         }
+        const ctx = { epic: String(data.epic_id || (data.scope_type === "epic" ? data.scope_id : "") || "") };
         const sections = data.sections && typeof data.sections === "object" ? data.sections : {};
         _RECAP_SECTION_ORDER.forEach((secDef, idx) => {
           const secData = sections[secDef.key] || {};
@@ -36462,20 +37275,28 @@ cns board search "SummaryRecord"</code></pre>
           head.appendChild(_makeSafeEl("span", "recap-section-num", String(idx + 1)));
           head.appendChild(_makeSafeEl("span", "", t(secDef.labelKey)));
           card.appendChild(head);
-          const list = _makeSafeEl("ul", "recap-section-list");
-          const rawItems = Array.isArray(secData.items) ? secData.items : [];
-          if (rawItems.length === 0) {
-            list.appendChild(_makeSafeEl("li", "", t("recap.empty_section")));
+          if (secDef.key === "artifacts_and_code_touched") {
+            _renderRecapSection4Dom(card, secData, sections, ctx);
           } else {
-            rawItems.forEach((it) => {
-              list.appendChild(_makeSafeEl("li", "", String(it || "")));
-            });
+            const list = _makeSafeEl("ul", "recap-section-list");
+            const rawItems = Array.isArray(secData.items) ? secData.items : [];
+            if (rawItems.length === 0) {
+              list.appendChild(_makeSafeEl("li", "", t("recap.empty_section")));
+            } else {
+              rawItems.forEach((it) => {
+                const li = _makeSafeEl("li", "");
+                _appendRecapTextWithLinks(li, String(it || ""), ctx);
+                list.appendChild(li);
+              });
+            }
+            card.appendChild(list);
           }
-          card.appendChild(list);
           bodyEl.appendChild(card);
         });
       }
     }
+
+    _renderRecapActionsBarDom(data);
 
     if (footerEl) {
       while (footerEl.firstChild) footerEl.removeChild(footerEl.firstChild);
@@ -36544,6 +37365,7 @@ cns board search "SummaryRecord"</code></pre>
     };
     if (typeof o.full === "boolean") state.recapFull = o.full;
     state.recapData = null;
+    state.recapActionResult = null;
     renderRecapDrawerDom();
     return fetchRecap();
   }
@@ -36782,14 +37604,21 @@ cns board search "SummaryRecord"</code></pre>
       chipsHost.appendChild(_makeSafeEl("div", "ws-chip-meta", t("workstreams.empty")));
       return;
     }
+    const seenKeys = new Set();
+    const deduped = [];
+    list.forEach((ws) => {
+      if (!ws || typeof ws !== "object" || deduped.length >= 10) return;
+      const key = String(ws.session_id || `${ws.epic || ws.epic_id || ""}::${ws.id || ""}`).toLowerCase();
+      if (key && seenKeys.has(key)) return;
+      if (key) seenKeys.add(key);
+      deduped.push(ws);
+    });
     const chipsRow = _makeSafeEl("div", "ws-chips-row");
-    list.slice(0, 10).forEach((ws) => {
-      if (!ws || typeof ws !== "object") return;
-      const wsTitle = String(ws.label || ws.title || ws.epic || ws.epic_id || ws.id || "");
-      const wsEpic = String(ws.epic || ws.epic_id || "");
+    deduped.forEach((ws) => {
+      const meta = _resolveSessionDisplayMeta(ws);
       const chip = _makeSafeEl("div", "ws-chip");
       chip.dataset.workstreamId = String(ws.id || "");
-      if (ws.preview || wsTitle) chip.title = String(ws.preview || wsTitle);
+      if (ws.preview || meta.headline) chip.title = String(ws.preview || meta.headline);
       const main = _makeSafeEl("div", "ws-chip-main");
       const stRaw = String(ws.status || "active").toLowerCase();
       const dotCls = stRaw.includes("block") || stRaw.includes("wait")
@@ -36799,20 +37628,73 @@ cns board search "SummaryRecord"</code></pre>
         : "ws-status-dot";
       main.appendChild(_makeSafeEl("span", dotCls));
       const txtWrap = _makeSafeEl("div", "ws-chip-text");
-      txtWrap.appendChild(_makeSafeEl("span", "ws-chip-title", wsTitle));
-      const metaStr = [wsEpic, ws.agent || ws.tool, ws.status].filter(Boolean).join(" · ");
-      if (metaStr) txtWrap.appendChild(_makeSafeEl("span", "ws-chip-meta", metaStr));
+      const titleEl = _makeSafeEl("span", "ws-chip-title", meta.headline);
+      titleEl.dataset.wsHeadline = "1";
+      txtWrap.appendChild(titleEl);
+      const badgeRow = _makeSafeEl("div", "ws-badge-row");
+      if (meta.runtimeLabel) {
+        const rt = _makeSafeEl("span", "pill recap-ide-badge", meta.runtimeLabel);
+        rt.dataset.wsRuntimePill = meta.runtimeLabel;
+        badgeRow.appendChild(rt);
+      }
+      if (meta.swarmActive) {
+        badgeRow.appendChild(_makeSafeEl("span", "pill recap-swarm-badge", t("recap.badge_swarm_workers", { count: meta.workerCount || 1 })));
+      }
+      if (meta.sessionId) {
+        const idBtn = _makeSafeEl("button", "recap-copy-badge", `${meta.sessionId.slice(0, 10)} ⧉`);
+        idBtn.type = "button";
+        idBtn.title = t("focus.copy_session_id");
+        idBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void _copyTextWithToast(meta.sessionId);
+        });
+        badgeRow.appendChild(idBtn);
+      }
+      if (meta.epicId) {
+        const epBtn = _makeSafeEl("button", "recap-provenance-pill", meta.epicId);
+        epBtn.type = "button";
+        epBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          setPersistentFocus({
+            epic: meta.epicId,
+            workstream: meta.workstream,
+            chatTitle: meta.headline,
+            sessionId: meta.sessionId,
+            ideClient: meta.ideName,
+            repoPath: meta.repoPath,
+          }, { applyToTabs: true, rerender: false });
+          const rawQuery = (ws.recap_query && typeof ws.recap_query === "object")
+            ? ws.recap_query
+            : {
+                epic: meta.epicId,
+                session: meta.sessionId,
+                workstream: meta.workstream,
+              };
+          void openRecapDrawer(_narrowRecapTarget(rawQuery));
+        });
+        badgeRow.appendChild(epBtn);
+      }
+      txtWrap.appendChild(badgeRow);
       main.appendChild(txtWrap);
+
       const recapBtn = _makeSafeEl("button", "btn btn-sm", t("workstreams.recap_btn"));
       recapBtn.type = "button";
       recapBtn.addEventListener("click", () => {
         const rawQuery = (ws.recap_query && typeof ws.recap_query === "object")
           ? ws.recap_query
           : {
-              epic: wsEpic,
-              session: String(ws.session_id || ""),
-              workstream: String(ws.workstream || (ws.kind === "workstream" || ws.kind === "board_thread" || ws.kind === "thread" ? (ws.id || "") : "")),
+              epic: meta.epicId,
+              session: meta.sessionId,
+              workstream: meta.workstream,
             };
+        setPersistentFocus({
+          epic: meta.epicId,
+          workstream: meta.workstream,
+          chatTitle: meta.headline,
+          sessionId: meta.sessionId,
+          ideClient: meta.ideName,
+          repoPath: meta.repoPath,
+        }, { applyToTabs: false });
         void openRecapDrawer(_narrowRecapTarget(rawQuery));
       });
       chip.appendChild(main);
@@ -38162,6 +39044,7 @@ cns board search "SummaryRecord"</code></pre>
         <div data-cns-section="models_simple">${aiSectionHtml}</div>
         ${_wrapSettingsAccordionHtml("models_advanced", t("settings.models_mode_advanced"), t("settings.section_status_collapsed"), `<div id="settingsModelsAdvancedAnchor"></div>`, false)}
         ${_wrapSettingsAccordionHtml("a2a_composition", t("a2a_composition.heading"), t("settings.section_status_collapsed"), `<div id="settingsA2aCompositionMount"></div>`, false)}
+        ${_wrapSettingsAccordionHtml("calibrated_decisions", t("decisions.heading"), t("settings.section_status_collapsed"), `<div id="settingsCalibratedDecisionsMount"></div>`, false)}
       </div>
     `;
 
@@ -38258,6 +39141,10 @@ cns board search "SummaryRecord"</code></pre>
     const a2aCompositionHost = document.getElementById("settingsA2aCompositionMount");
     if (a2aCompositionHost) {
       renderA2aCompositionSettingsSection(a2aCompositionHost);
+    }
+    const decisionsHost = document.getElementById("settingsCalibratedDecisionsMount");
+    if (decisionsHost) {
+      renderCalibratedDecisionsSettingsDom(decisionsHost);
     }
     const privacyPanelHost = document.getElementById("settingsPrivacyPostureMount") || document.getElementById("settingsPrivacyPanel");
     if (privacyPanelHost) {
@@ -40340,6 +41227,8 @@ cns board search "SummaryRecord"</code></pre>
     syncQueueRevsFromSnapshot(SNAP);
     if (isDesktopAlertsActive()) seedCurrentDesktopAlertEvents(SNAP);
     updateHeader();
+    hydrateFocusFromUrlAndSession();
+    renderVendoredUpgradeBannerDom();
     const hashTab = (window.location.hash || "").replace(/^#/, "");
     if (popoutTabParam || deferredPopoutParam) {
       state.isPopout = true;
@@ -44534,6 +45423,171 @@ cns board search "SummaryRecord"</code></pre>
     return list.slice(list.length - cap);
   }
 
+  function renderCalibratedDecisionsSettingsDom(mountEl) {
+    if (!mountEl || !_HAS_DOCUMENT) return;
+    while (mountEl.firstChild) mountEl.removeChild(mountEl.firstChild);
+    const cfg = (RUNTIME && typeof RUNTIME.decisions_config === "object" && RUNTIME.decisions_config)
+      || (SNAP && SNAP.meta && typeof SNAP.meta.decisions === "object" && SNAP.meta.decisions)
+      || {};
+    const shadowActive = cfg.shadow_mode !== false;
+    const egressRank = String(cfg.default_egress_rank || "local_only");
+    const card = _pfEl("div", "panel decisions-settings-card");
+    const meta = _pfEl("div", "decisions-settings-meta");
+    const shadowBadge = _pfEl(
+      "span",
+      `pill ${shadowActive ? "pill-ready" : "pill-mono"}`,
+      shadowActive ? t("decisions.shadow_mode_active") : t("decisions.shadow_mode_off")
+    );
+    shadowBadge.dataset.decisionsShadow = shadowActive ? "1" : "0";
+    meta.appendChild(shadowBadge);
+    meta.appendChild(_pfEl("span", "pill pill-mono", t("decisions.egress_summary", { rank: egressRank })));
+    card.appendChild(meta);
+    card.appendChild(_pfEl("div", "decisions-settings-note", t("decisions.shadow_mode_note")));
+    const link = _pfEl("a", "btn btn-sm", t("decisions.handbook_link"));
+    link.href = "https://github.com/swarmcns/swarmcns/blob/main/docs/handbooks/CALIBRATED_DECISIONS_SPI_HANDBOOK.md";
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    card.appendChild(link);
+    mountEl.appendChild(card);
+  }
+
+  function _pickDefaultActiveEpic(allNodes) {
+    const nodes = Array.isArray(allNodes) ? allNodes : [];
+    const focusedEpic = (state.focusScope && state.focusScope.epic) ? String(state.focusScope.epic) : "";
+    if (focusedEpic && nodes.some((n) => String(n.epic_id || "") === focusedEpic)) {
+      return focusedEpic;
+    }
+    const counts = new Map();
+    const isGeneric = (eid) => {
+      const up = String(eid || "").trim().toUpperCase();
+      return !up || up === "INBOX" || up === "GENERAL" || up === "__OTHER__" || up === "UNASSIGNED";
+    };
+    nodes.forEach((n) => {
+      const eid = String(n.epic_id || "general");
+      counts.set(eid, (counts.get(eid) || 0) + 1);
+    });
+    const epics = Array.isArray(SNAP && SNAP.epics) ? SNAP.epics : [];
+    for (let i = epics.length - 1; i >= 0; i -= 1) {
+      const ep = epics[i];
+      if (!ep || !ep.id) continue;
+      const st = String(ep.status || ep.health || "").toLowerCase();
+      if (["complete", "completed", "done", "shipped", "archived"].includes(st)) continue;
+      if (!isGeneric(ep.id) && counts.has(String(ep.id))) {
+        return String(ep.id);
+      }
+    }
+    const rankedNonGeneric = Array.from(counts.entries())
+      .filter(([eid]) => !isGeneric(eid))
+      .sort((a, b) => b[1] - a[1]);
+    if (rankedNonGeneric.length > 0) return rankedNonGeneric[0][0];
+    const rankedAll = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+    return rankedAll.length > 0 ? rankedAll[0][0] : "general";
+  }
+
+  function computeCollisionFreeMicroLayout(nodes, edges, baseW, baseH) {
+    const list = Array.isArray(nodes) ? nodes : [];
+    const edgeList = Array.isArray(edges) ? edges : [];
+    const n = list.length;
+    const minW = Math.max(640, Number(baseW) || 900);
+    const minH = Math.max(540, Number(baseH) || 540);
+    if (n === 0) return { width: minW, height: minH, positions: new Map(), hitBoxes: [] };
+
+    const focusNode = list.find((nd) => nd && nd.isFocus) || list[0];
+    const deg = new Map();
+    list.forEach((nd) => deg.set(nd.id, 0));
+    edgeList.forEach((e) => {
+      if (deg.has(e.from)) deg.set(e.from, deg.get(e.from) + 1);
+      if (deg.has(e.to)) deg.set(e.to, deg.get(e.to) + 1);
+    });
+    const radii = new Map();
+    list.forEach((nd) => {
+      const r = nd.isCluster
+        ? Math.max(22, Math.min(36, 18 + Math.log2(1 + (nd.count || 1)) * 4))
+        : (nd.isFocus ? 20 : 13);
+      radii.set(nd.id, r);
+    });
+
+    const ringNodes = list.filter((nd) => nd.id !== (focusNode ? focusNode.id : null))
+      .sort((a, b) => (deg.get(b.id) || 0) - (deg.get(a.id) || 0));
+    const pad = 34;
+    const coords = [];
+    if (focusNode) {
+      coords.push({ node: focusNode, x: 0, y: 0, r: radii.get(focusNode.id) || 20 });
+    }
+    let idx = 0;
+    let ring = 1;
+    let ringRadius = 115;
+    while (idx < ringNodes.length) {
+      const avgD = 2 * 16 + pad;
+      const capacity = Math.max(6, Math.floor((2 * Math.PI * ringRadius) / avgD));
+      const slice = ringNodes.slice(idx, idx + capacity);
+      const step = (2 * Math.PI) / slice.length;
+      const phase = (ring % 2 === 0) ? step / 2 : 0;
+      slice.forEach((nd, k) => {
+        const ang = k * step - Math.PI / 2 + phase;
+        coords.push({
+          node: nd,
+          x: Math.cos(ang) * ringRadius,
+          y: Math.sin(ang) * ringRadius,
+          r: radii.get(nd.id) || 13,
+        });
+      });
+      idx += slice.length;
+      ring += 1;
+      ringRadius += 108;
+    }
+
+    // Deterministic pairwise collision relaxation (guarantees dist >= r1 + r2 + 24)
+    const minGap = 24;
+    for (let iter = 0; iter < 18; iter += 1) {
+      let moved = false;
+      for (let i = 0; i < coords.length; i += 1) {
+        for (let j = i + 1; j < coords.length; j += 1) {
+          const a = coords[i];
+          const b = coords[j];
+          let dx = b.x - a.x;
+          let dy = b.y - a.y;
+          let dist = Math.hypot(dx, dy);
+          const minDist = a.r + b.r + minGap;
+          if (dist < minDist) {
+            if (dist < 0.001) {
+              dx = Math.cos((i + j) * 0.7);
+              dy = Math.sin((i + j) * 0.7);
+              dist = 1;
+            }
+            const push = (minDist - dist) / 2;
+            const ux = dx / dist;
+            const uy = dy / dist;
+            if (i > 0) { a.x -= ux * push; a.y -= uy * push; }
+            if (j > 0) { b.x += ux * push; b.y += uy * push; }
+            moved = true;
+          }
+        }
+      }
+      if (!moved) break;
+    }
+
+    let maxAbsX = 0;
+    let maxAbsY = 0;
+    coords.forEach((c) => {
+      maxAbsX = Math.max(maxAbsX, Math.abs(c.x) + c.r + 70);
+      maxAbsY = Math.max(maxAbsY, Math.abs(c.y) + c.r + 56);
+    });
+    const width = Math.max(minW, Math.ceil(maxAbsX * 2));
+    const height = Math.max(minH, Math.ceil(maxAbsY * 2));
+    const cx = width / 2;
+    const cy = height / 2;
+    const positions = new Map();
+    const hitBoxes = [];
+    coords.forEach((c) => {
+      const px = cx + c.x;
+      const py = cy + c.y;
+      positions.set(c.node.id, { x: px, y: py, r: c.r });
+      hitBoxes.push({ node: c.node, x: px, y: py, r: c.r + 6 });
+    });
+    return { width, height, positions, hitBoxes };
+  }
+
   function computeSemanticZoomGraph(nodes, edges, opts) {
     const allNodes = Array.isArray(nodes) ? nodes : [];
     const allEdges = Array.isArray(edges) ? edges : [];
@@ -44541,7 +45595,7 @@ cns board search "SummaryRecord"</code></pre>
     const level = o.level === 2 ? 2 : o.level === 1 ? 1 : 0;
 
     if (level === 0) {
-      // Zoom 0 (Macro): <= 20 super-nodes grouped by epic_id/domain with curved highway counts
+      // Zoom 0 (Macro): <= 20 super-nodes grouped by epic_id/domain with FULL untruncated labels
       const byDomain = new Map();
       const nodeToDomain = new Map();
       for (let i = 0; i < allNodes.length; i += 1) {
@@ -44550,7 +45604,7 @@ cns board search "SummaryRecord"</code></pre>
         nodeToDomain.set(n.id, dom);
         let b = byDomain.get(dom);
         if (!b) {
-          b = { id: dom, label: dom, count: 0, blocked: 0, done: 0, level: 0, isCluster: true };
+          b = { id: dom, label: dom, fullLabel: dom, count: 0, blocked: 0, done: 0, level: 0, isCluster: true };
           byDomain.set(dom, b);
         }
         b.count += 1;
@@ -44562,7 +45616,7 @@ cns board search "SummaryRecord"</code></pre>
       const overflowMap = new Map();
       if (sorted.length > HSC_MACRO_MAX_NODES) {
         const rest = sorted.slice(HSC_MACRO_MAX_NODES - 1);
-        const agg = { id: "__other__", label: `+${rest.length} other`, count: 0, blocked: 0, done: 0, level: 0, isCluster: true };
+        const agg = { id: "__other__", label: `+${rest.length} other`, fullLabel: `+${rest.length} other`, count: 0, blocked: 0, done: 0, level: 0, isCluster: true };
         rest.forEach((r) => {
           agg.count += r.count;
           agg.blocked += r.blocked;
@@ -44592,32 +45646,58 @@ cns board search "SummaryRecord"</code></pre>
     }
 
     if (level === 1) {
-      // Zoom 1 (Meso): stage/squad clusters inside selected macro domain
-      const macroId = o.macroId && o.macroId !== "__other__" ? String(o.macroId) : (allNodes[0] ? String(allNodes[0].epic_id || "general") : "general");
-      const scoped = allNodes.filter((n) => String(n.epic_id || "general") === macroId);
-      const byStage = new Map();
-      const nodeToStage = new Map();
-      scoped.forEach((n) => {
-        const st = String(n.stage || "general");
-        nodeToStage.set(n.id, st);
-        let b = byStage.get(st);
+      // Zoom 1 (Meso): cluster by REAL Epics/Workstreams (never 3 generic type circles epic/card/spec!)
+      const GENERIC_TYPES = new Set(["epic", "card", "spec", "node", "memory", "decision"]);
+      const defaultEpic = _pickDefaultActiveEpic(allNodes);
+      const rawMacro = o.macroId && o.macroId !== "__other__" ? String(o.macroId) : defaultEpic;
+      const scopedByEpic = allNodes.filter((n) => String(n.epic_id || "general") === rawMacro);
+      const distinctEpics = new Set(allNodes.map((n) => String(n.epic_id || "general")));
+      const useCrossEpicMeso = !o.macroId || rawMacro === "all" || scopedByEpic.length <= 1 && distinctEpics.size > 1;
+      const activeNodes = useCrossEpicMeso ? allNodes : scopedByEpic;
+      const macroId = useCrossEpicMeso ? "all" : rawMacro;
+
+      const byCluster = new Map();
+      const nodeToCluster = new Map();
+      activeNodes.forEach((n) => {
+        let clusterKey = "";
+        if (useCrossEpicMeso) {
+          clusterKey = String(n.epic_id || n.workstream || "general");
+        } else {
+          const cand = String(n.workstream || n.squad || n.stage || "").trim();
+          clusterKey = (cand && !GENERIC_TYPES.has(cand.toLowerCase())) ? cand : String(n.epic_id || "general");
+        }
+        nodeToCluster.set(n.id, clusterKey);
+        let b = byCluster.get(clusterKey);
         if (!b) {
-          b = { id: `${macroId}::${st}`, label: st, macroId, stage: st, count: 0, blocked: 0, done: 0, level: 1, isCluster: true };
-          byStage.set(st, b);
+          b = {
+            id: useCrossEpicMeso ? clusterKey : `${macroId}::${clusterKey}`,
+            label: clusterKey,
+            fullLabel: clusterKey,
+            macroId: useCrossEpicMeso ? clusterKey : macroId,
+            stage: clusterKey,
+            count: 0,
+            blocked: 0,
+            done: 0,
+            level: 1,
+            isCluster: true,
+          };
+          byCluster.set(clusterKey, b);
         }
         b.count += 1;
         if (String(n.status || "").toLowerCase() === "blocked") b.blocked += 1;
         if (String(n.status || "").toLowerCase() === "done") b.done += 1;
       });
-      const stageNodes = Array.from(byStage.values()).slice(0, HSC_MICRO_MAX_NODES);
+      const stageNodes = Array.from(byCluster.values())
+        .sort((a, b) => b.blocked - a.blocked || b.count - a.count)
+        .slice(0, HSC_MICRO_MAX_NODES);
       const stageSet = new Set(stageNodes.map((n) => n.id));
       const edgeAgg = new Map();
       allEdges.forEach((e) => {
-        const us = nodeToStage.get(e.from);
-        const vs = nodeToStage.get(e.to);
+        const us = nodeToCluster.get(e.from);
+        const vs = nodeToCluster.get(e.to);
         if (!us || !vs || us === vs) return;
-        const u = `${macroId}::${us}`;
-        const v = `${macroId}::${vs}`;
+        const u = useCrossEpicMeso ? us : `${macroId}::${us}`;
+        const v = useCrossEpicMeso ? vs : `${macroId}::${vs}`;
         if (!stageSet.has(u) || !stageSet.has(v)) return;
         const ek = `${u}=>${v}`;
         edgeAgg.set(ek, (edgeAgg.get(ek) || 0) + 1);
@@ -44626,10 +45706,10 @@ cns board search "SummaryRecord"</code></pre>
         const parts = k.split("=>");
         return { from: parts[0], to: parts[1], weight: w };
       });
-      return { level: 1, macroId, nodes: stageNodes, edges: stageEdges, totalNodes: scoped.length, capped: byStage.size > HSC_MICRO_MAX_NODES };
+      return { level: 1, macroId, nodes: stageNodes, edges: stageEdges, totalNodes: activeNodes.length, capped: byCluster.size > HSC_MICRO_MAX_NODES };
     }
 
-    // Zoom 2 (Micro): strict k=2-hop neighborhood capped at <= 150 drawn nodes
+    // Zoom 2 (Micro): strict k=2-hop neighborhood capped at <= 150 drawn nodes; defaults to active epic (never INBOX!)
     const adj = new Map();
     const byId = new Map();
     allNodes.forEach((n) => {
@@ -44642,7 +45722,16 @@ cns board search "SummaryRecord"</code></pre>
         adj.get(e.to).push(e.from);
       }
     });
-    let focusId = o.focusId && byId.has(o.focusId) ? o.focusId : (allNodes[0] ? allNodes[0].id : null);
+    let focusId = o.focusId && byId.has(o.focusId) ? o.focusId : null;
+    if (!focusId && allNodes.length > 0) {
+      const targetEpic = o.macroId && o.macroId !== "__other__" && o.macroId !== "all"
+        ? String(o.macroId)
+        : _pickDefaultActiveEpic(allNodes);
+      const epicCandidates = allNodes.filter((n) => String(n.epic_id || "general") === targetEpic);
+      const pool = epicCandidates.length > 0 ? epicCandidates : allNodes;
+      pool.sort((a, b) => ((adj.get(b.id) || []).length) - ((adj.get(a.id) || []).length));
+      focusId = pool[0] ? pool[0].id : null;
+    }
     const chosen = new Set();
     if (focusId) {
       const queue = [{ id: focusId, dist: 0 }];
@@ -45799,7 +46888,7 @@ cns board search "SummaryRecord"</code></pre>
     });
   }
 
-  // --- Macro-to-Micro HiDPI <canvas> Semantic Zoom ---
+  // --- Macro-to-Micro HiDPI <canvas> Semantic Zoom with Smooth Pan/Zoom ---
   function renderHscSemanticZoomGraphPanel(el, opts) {
     if (!el || !_HAS_DOCUMENT) return;
     clearDomNode(el);
@@ -45809,6 +46898,14 @@ cns board search "SummaryRecord"</code></pre>
     const curLevel = Number(state.hscSemZoomLevel[graphKey] || 0);
     const curMacroId = state.hscSemZoomMacroId[graphKey] || null;
     const curFocusId = state.hscSemZoomFocusId[graphKey] || null;
+    if (!state.hscSemZoomView || typeof state.hscSemZoomView !== "object") {
+      state.hscSemZoomView = {};
+    }
+    if (!state.hscSemZoomView[graphKey]) {
+      state.hscSemZoomView[graphKey] = { scale: 1, tx: 0, ty: 0 };
+    }
+    const view = state.hscSemZoomView[graphKey];
+
     const sub = computeSemanticZoomGraph(rawNodes, rawEdges, {
       level: curLevel,
       macroId: curMacroId,
@@ -45828,6 +46925,9 @@ cns board search "SummaryRecord"</code></pre>
       b.setAttribute("aria-pressed", curLevel === z.lvl ? "true" : "false");
       b.addEventListener("click", () => {
         state.hscSemZoomLevel[graphKey] = z.lvl;
+        view.scale = 1;
+        view.tx = 0;
+        view.ty = 0;
         renderHscSemanticZoomGraphPanel(el, opts);
       });
       left.appendChild(b);
@@ -45837,13 +46937,62 @@ cns board search "SummaryRecord"</code></pre>
       back.type = "button";
       back.addEventListener("click", () => {
         state.hscSemZoomLevel[graphKey] = Math.max(0, curLevel - 1);
+        view.scale = 1;
+        view.tx = 0;
+        view.ty = 0;
         renderHscSemanticZoomGraphPanel(el, opts);
       });
       left.appendChild(back);
     }
+
+    // Active-Epic / Node Focus selector (defaults to active epic, never INBOX)
+    const epicIds = Array.from(new Set(rawNodes.map((n) => String(n.epic_id || "general")))).sort();
+    const defaultEpic = _pickDefaultActiveEpic(rawNodes);
+    const focusSel = makePrivacyEl("select", "hsc-semzoom-focus-select");
+    focusSel.setAttribute("aria-label", t("hsc.graph.focus_aria"));
+    const allOpt = makePrivacyEl("option", "", t("hsc.graph.focus_default"));
+    allOpt.value = "";
+    focusSel.appendChild(allOpt);
+    epicIds.forEach((eid) => {
+      const opt = makePrivacyEl("option", "", eid);
+      opt.value = eid;
+      if ((curMacroId || defaultEpic) === eid) opt.selected = true;
+      focusSel.appendChild(opt);
+    });
+    focusSel.addEventListener("change", () => {
+      const chosenEpic = String(focusSel.value || "");
+      state.hscSemZoomMacroId[graphKey] = chosenEpic || null;
+      state.hscSemZoomFocusId[graphKey] = null;
+      if (chosenEpic) {
+        setPersistentFocus({ epic: chosenEpic }, { applyToTabs: false });
+      }
+      view.scale = 1;
+      view.tx = 0;
+      view.ty = 0;
+      renderHscSemanticZoomGraphPanel(el, opts);
+    });
+    left.appendChild(focusSel);
     tb.appendChild(left);
 
     const right = makePrivacyEl("div", "toolbar-group");
+    const zoomOutBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.graph.zoom_out"));
+    zoomOutBtn.type = "button";
+    zoomOutBtn.dataset.semzoomAct = "zoom_out";
+    const zoomInBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.graph.zoom_in"));
+    zoomInBtn.type = "button";
+    zoomInBtn.dataset.semzoomAct = "zoom_in";
+    const fitBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.graph.zoom_fit"));
+    fitBtn.type = "button";
+    fitBtn.dataset.semzoomAct = "fit";
+    const resetBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.graph.zoom_reset"));
+    resetBtn.type = "button";
+    resetBtn.dataset.semzoomAct = "reset";
+    const zoomPct = makePrivacyEl("span", "pill pill-mono", `${Math.round(view.scale * 100)}%`);
+    right.appendChild(zoomOutBtn);
+    right.appendChild(zoomPct);
+    right.appendChild(zoomInBtn);
+    right.appendChild(fitBtn);
+    right.appendChild(resetBtn);
     right.appendChild(makePrivacyEl("span", "pill pill-mono", t("hsc.graph.zoom_cap_badge", { drawn: sub.nodes.length, total: rawNodes.length })));
     if (opts && typeof opts.onExitCanvas === "function") {
       const exitBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.graph.zoom_svg_btn"));
@@ -45854,40 +47003,81 @@ cns board search "SummaryRecord"</code></pre>
     tb.appendChild(right);
     wrap.appendChild(tb);
 
+    // Scope Breadcrumb
+    const crumbBar = makePrivacyEl("div", "hsc-semzoom-breadcrumb");
+    crumbBar.dataset.semzoomBreadcrumb = "1";
+    const allCrumb = makePrivacyEl("button", "hsc-semzoom-crumb-btn", t("hsc.graph.breadcrumb_all"));
+    allCrumb.type = "button";
+    allCrumb.addEventListener("click", () => {
+      state.hscSemZoomLevel[graphKey] = 0;
+      state.hscSemZoomMacroId[graphKey] = null;
+      state.hscSemZoomFocusId[graphKey] = null;
+      view.scale = 1;
+      view.tx = 0;
+      view.ty = 0;
+      renderHscSemanticZoomGraphPanel(el, opts);
+    });
+    crumbBar.appendChild(allCrumb);
+    if (curLevel >= 1 && (sub.macroId || curMacroId)) {
+      crumbBar.appendChild(makePrivacyEl("span", "", "›"));
+      const mLabel = String(sub.macroId || curMacroId);
+      const mCrumb = makePrivacyEl("button", "hsc-semzoom-crumb-btn", mLabel);
+      mCrumb.type = "button";
+      mCrumb.addEventListener("click", () => {
+        state.hscSemZoomLevel[graphKey] = 1;
+        state.hscSemZoomFocusId[graphKey] = null;
+        renderHscSemanticZoomGraphPanel(el, opts);
+      });
+      crumbBar.appendChild(mCrumb);
+    }
+    if (curLevel === 2 && sub.focusId) {
+      crumbBar.appendChild(makePrivacyEl("span", "", "›"));
+      crumbBar.appendChild(makePrivacyEl("span", "pill pill-mono", String(sub.focusId)));
+    }
+    wrap.appendChild(crumbBar);
     wrap.appendChild(makePrivacyEl("div", "hsc-strip-sub", t("hsc.graph.zoom_hint")));
 
+    const stage = makePrivacyEl("div", "hsc-semzoom-canvas-stage");
     const canvas = makePrivacyEl("canvas", "hsc-semzoom-canvas");
     canvas.id = `hscSemZoomCanvas_${graphKey}`;
     canvas.setAttribute("role", "img");
     canvas.setAttribute("aria-label", t("hsc.graph.zoom_canvas_btn"));
-    wrap.appendChild(canvas);
+    const tooltip = makePrivacyEl("div", "hsc-semzoom-tooltip", "");
+    tooltip.hidden = true;
+    stage.appendChild(canvas);
+    stage.appendChild(tooltip);
+    wrap.appendChild(stage);
     el.appendChild(wrap);
 
-    // HiDPI radial/layered layout + spatial hit-test list
+    // Collision-free dynamic layout
     const cssW = Math.max(640, (canvas.getBoundingClientRect ? canvas.getBoundingClientRect().width : 900) || 900);
     const cssH = 540;
     const dpr = (_HAS_WINDOW && Number(window.devicePixelRatio) > 0) ? Math.min(2, Number(window.devicePixelRatio)) : 1;
     canvas.width = Math.round(cssW * dpr);
     canvas.height = Math.round(cssH * dpr);
+    const layout = computeCollisionFreeMicroLayout(sub.nodes, sub.edges, cssW, cssH);
+    const { positions, hitBoxes } = layout;
 
-    const positions = new Map();
-    const nCount = sub.nodes.length || 1;
-    const cx = cssW / 2;
-    const cy = cssH / 2;
-    const radius = Math.min(cssW, cssH) * 0.36;
-    const hitBoxes = [];
-    sub.nodes.forEach((n, idx) => {
-      const angle = (idx / nCount) * Math.PI * 2 - Math.PI / 2;
-      const x = n.isFocus ? cx : cx + Math.cos(angle) * radius;
-      const y = n.isFocus ? cy : cy + Math.sin(angle) * radius;
-      const r = n.isCluster ? Math.max(20, Math.min(34, 18 + Math.log2(1 + (n.count || 1)) * 4)) : (n.isFocus ? 20 : 12);
-      positions.set(n.id, { x, y, r });
-      hitBoxes.push({ node: n, x, y, r: r + 6 });
-    });
+    const computeFit = () => {
+      const s = Math.min(cssW / layout.width, cssH / layout.height, 1.2);
+      view.scale = Math.max(0.25, Math.min(4.0, s));
+      view.tx = (cssW - layout.width * view.scale) / 2;
+      view.ty = (cssH - layout.height * view.scale) / 2;
+    };
+    if (view.scale === 1 && view.tx === 0 && view.ty === 0 && (layout.width > cssW || layout.height > cssH)) {
+      computeFit();
+    }
 
-    const ctx2d = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
-    if (ctx2d) {
-      ctx2d.scale(dpr, dpr);
+    const draw = () => {
+      zoomPct.textContent = `${Math.round(view.scale * 100)}%`;
+      const ctx2d = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+      if (!ctx2d) return;
+      ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx2d.clearRect(0, 0, cssW, cssH);
+      ctx2d.save();
+      ctx2d.translate(view.tx, view.ty);
+      ctx2d.scale(view.scale, view.scale);
+
       const isDark = detectActiveThemeIsDark();
       const edgeStroke = isDark ? "rgba(148,163,184,0.35)" : "rgba(100,116,139,0.32)";
       const textFill = isDark ? "#f1f5f9" : "#0f172a";
@@ -45920,31 +47110,123 @@ cns board search "SummaryRecord"</code></pre>
         ctx2d.strokeStyle = (n.blocked > 0 || String(n.status || "").toLowerCase() === "blocked") ? strokeDanger : strokeAccent;
         ctx2d.stroke();
         ctx2d.fillStyle = textFill;
-        ctx2d.font = "11px sans-serif";
+        ctx2d.font = n.isCluster ? "bold 11.5px sans-serif" : "11px sans-serif";
         ctx2d.textAlign = "center";
-        const lbl = n.isCluster ? `${String(n.label).slice(0, 14)} (${n.count})` : String(n.label || n.id).slice(0, 14);
+        // Macro cluster labels are NEVER truncated; micro labels show full readable text
+        const fullLabel = String(n.fullLabel || n.label || n.id);
+        const lbl = n.isCluster ? `${fullLabel} (${n.count})` : fullLabel;
         ctx2d.fillText(lbl, p.x, p.y + p.r + 14);
       });
-    }
+      ctx2d.restore();
+    };
+    draw();
 
-    canvas.addEventListener("click", (ev) => {
-      if (!canvas.getBoundingClientRect) return;
-      const rect = canvas.getBoundingClientRect();
-      const px = ev.clientX - rect.left;
-      const py = ev.clientY - rect.top;
+    const toWorld = (clientX, clientY) => {
+      const rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
+      return {
+        sx: clientX - rect.left,
+        sy: clientY - rect.top,
+        wx: (clientX - rect.left - view.tx) / view.scale,
+        wy: (clientY - rect.top - view.ty) / view.scale,
+      };
+    };
+
+    const zoomAt = (factor, sx, sy) => {
+      const prevScale = view.scale;
+      const nextScale = Math.max(0.25, Math.min(4.0, prevScale * factor));
+      const wx = (sx - view.tx) / prevScale;
+      const wy = (sy - view.ty) / prevScale;
+      view.scale = nextScale;
+      view.tx = sx - wx * nextScale;
+      view.ty = sy - wy * nextScale;
+      draw();
+    };
+
+    zoomInBtn.addEventListener("click", () => zoomAt(1.25, cssW / 2, cssH / 2));
+    zoomOutBtn.addEventListener("click", () => zoomAt(0.8, cssW / 2, cssH / 2));
+    fitBtn.addEventListener("click", () => { computeFit(); draw(); });
+    resetBtn.addEventListener("click", () => { view.scale = 1; view.tx = 0; view.ty = 0; draw(); });
+
+    canvas.addEventListener("wheel", (ev) => {
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      const pt = toWorld(ev.clientX || 0, ev.clientY || 0);
+      const factor = ev.deltaY < 0 ? 1.12 : 0.89;
+      zoomAt(factor, pt.sx, pt.sy);
+    }, { passive: false });
+
+    let dragging = false;
+    let movedDist = 0;
+    let lastX = 0;
+    let lastY = 0;
+    canvas.addEventListener("pointerdown", (ev) => {
+      dragging = true;
+      movedDist = 0;
+      lastX = ev.clientX || 0;
+      lastY = ev.clientY || 0;
+      canvas.classList.add("is-panning");
+    });
+    canvas.addEventListener("pointermove", (ev) => {
+      const cxEv = ev.clientX || 0;
+      const cyEv = ev.clientY || 0;
+      if (dragging) {
+        const dx = cxEv - lastX;
+        const dy = cyEv - lastY;
+        movedDist += Math.hypot(dx, dy);
+        view.tx += dx;
+        view.ty += dy;
+        lastX = cxEv;
+        lastY = cyEv;
+        draw();
+        return;
+      }
+      const pt = toWorld(cxEv, cyEv);
+      let hovered = null;
       for (let i = 0; i < hitBoxes.length; i += 1) {
         const hb = hitBoxes[i];
-        const dx = px - hb.x;
-        const dy = py - hb.y;
+        const dx = pt.wx - hb.x;
+        const dy = pt.wy - hb.y;
+        if (dx * dx + dy * dy <= hb.r * hb.r) {
+          hovered = hb.node;
+          break;
+        }
+      }
+      if (hovered) {
+        const parts = [String(hovered.fullLabel || hovered.label || hovered.id)];
+        if (hovered.epic_id) parts.push(String(hovered.epic_id));
+        if (hovered.isCluster) parts.push(`(${hovered.count})`);
+        if (hovered.status) parts.push(String(hovered.status));
+        tooltip.textContent = parts.join(" · ");
+        tooltip.hidden = false;
+      } else {
+        tooltip.hidden = true;
+      }
+    });
+    const endDrag = () => {
+      dragging = false;
+      canvas.classList.remove("is-panning");
+    };
+    canvas.addEventListener("pointerup", endDrag);
+    canvas.addEventListener("pointerleave", () => { endDrag(); tooltip.hidden = true; });
+
+    canvas.addEventListener("click", (ev) => {
+      if (movedDist > 5) return;
+      if (!canvas.getBoundingClientRect) return;
+      const pt = toWorld(ev.clientX || 0, ev.clientY || 0);
+      for (let i = 0; i < hitBoxes.length; i += 1) {
+        const hb = hitBoxes[i];
+        const dx = pt.wx - hb.x;
+        const dy = pt.wy - hb.y;
         if (dx * dx + dy * dy <= hb.r * hb.r) {
           if (curLevel === 0) {
             state.hscSemZoomMacroId[graphKey] = hb.node.id;
             state.hscSemZoomLevel[graphKey] = 1;
+            view.scale = 1; view.tx = 0; view.ty = 0;
             renderHscSemanticZoomGraphPanel(el, opts);
           } else if (curLevel === 1) {
-            const firstMatch = rawNodes.find((rn) => String(rn.epic_id || "general") === hb.node.macroId && String(rn.stage || "general") === hb.node.stage);
+            const firstMatch = rawNodes.find((rn) => String(rn.epic_id || "general") === hb.node.macroId);
             state.hscSemZoomFocusId[graphKey] = firstMatch ? firstMatch.id : null;
             state.hscSemZoomLevel[graphKey] = 2;
+            view.scale = 1; view.tx = 0; view.ty = 0;
             renderHscSemanticZoomGraphPanel(el, opts);
           } else if (hb.node.openUid) {
             openItemInspector(hb.node.openUid);
@@ -47957,6 +49239,21 @@ cns board search "SummaryRecord"</code></pre>
       fetchWorkstreams,
       fetchSessionFinderResults,
       hydrateKanbanSnapshot,
+      getPersistentFocus,
+      setPersistentFocus,
+      clearPersistentFocus,
+      syncFocusBarDom,
+      renderVendoredUpgradeBannerDom,
+      buildSafeIdeUri,
+      focusLocalIde,
+      isBareUuid: _isBareUuid,
+      resolveSessionDisplayMeta: _resolveSessionDisplayMeta,
+      submitConfirmedRecapAction,
+      computeCollisionFreeMicroLayout,
+      pickDefaultActiveEpic: _pickDefaultActiveEpic,
+      renderCalibratedDecisionsSettingsDom,
+      isProgressiveFullTab: _isProgressiveFullTab,
+      syncPortfolioHeader,
       getActiveChatViewContext,
       applyChatSettingProposal,
       clearPersistentFocusHighlight,
