@@ -38,6 +38,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
@@ -82,6 +83,49 @@ PORTFOLIO_LOCK_FILENAME = ".portfolio.lock"
 FLEET_OWNERS_FILENAME = "fleet_owners.json"
 FLEET_OWNERS_LOCK_FILENAME = ".fleet_owners.lock"
 SHARED_RUNTIME_LOCK_FILENAME = "shared_runtime.lock"
+LATEST_INSTALLED_VERSION_FILENAME = "latest_installed_version.json"
+CONTROLLER_HUB_FILENAME = "controller_hub.json"
+DEFAULT_ACTIVE_PORTFOLIO_DAYS = 14.0
+
+_PORTFOLIO_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".lake",
+        "lake-packages",
+        ".elan",
+        "build",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        "target",
+        "dist",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".cache",
+        ".cns-worktrees",
+        ".eos-worktrees",
+        "library",
+        "applications",
+        "pictures",
+        "music",
+        "movies",
+        "downloads",
+    }
+)
+_DISPOSABLE_TEMP_PREFIXES: tuple[str, ...] = (
+    "/tmp",
+    "/private/tmp",
+    "/var/folders",
+    "/private/var/folders",
+    "/usr/tmp",
+    "/var/tmp",
+)
 
 DEFAULT_COORDINATOR_TTL_SECONDS = 3600
 DEFAULT_REGISTRY_LOCK_TIMEOUT_SECONDS = 5.0
@@ -450,6 +494,235 @@ def _detect_repo_posture(root: Path) -> str:
     return "private_may_publish"
 
 
+def is_disposable_temp_repo_path(path: Path | str) -> bool:
+    """Return ``True`` if ``path`` points into a disposable temp/test/scratch directory."""
+    raw = str(path or "").strip()
+    if not raw:
+        return True
+    candidates: list[str] = [raw]
+    try:
+        p = Path(raw).expanduser()
+        candidates.append(str(p))
+        try:
+            candidates.append(str(p.resolve()))
+        except OSError:
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+
+    sys_tmp_roots: list[str] = []
+    try:
+        tdir = tempfile.gettempdir()
+        if tdir:
+            sys_tmp_roots.append(tdir.rstrip("/"))
+            try:
+                sys_tmp_roots.append(str(Path(tdir).resolve()).rstrip("/"))
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+
+    prefixes = (*_DISPOSABLE_TEMP_PREFIXES, *(t for t in sys_tmp_roots if t))
+    for cand in candidates:
+        norm = cand.replace("\\", "/")
+        norm_low = norm.lower()
+        for pref in prefixes:
+            pl = pref.lower().rstrip("/")
+            if not pl:
+                continue
+            if norm_low == pl or norm_low.startswith(pl + "/"):
+                return True
+        parts = [seg.lower() for seg in norm.split("/") if seg]
+        for seg in parts:
+            if seg.startswith("pytest-of-") or seg in ("scratch", ".pytest_cache"):
+                return True
+    return False
+
+
+def _is_portfolio_discoverable(root: Path) -> bool:
+    """Honor ``portfolio.discoverable: false`` opt-out in repository config."""
+    try:
+        cfg = cns_config.load_repo_config(repo_root=root)
+    except Exception:  # noqa: BLE001
+        return True
+    if not isinstance(cfg, Mapping):
+        return True
+    pf = cfg.get("portfolio")
+    if isinstance(pf, Mapping) and pf.get("discoverable") is False:
+        return False
+    return True
+
+
+def _parse_iso_to_epoch(raw: Any) -> float:
+    s = str(raw or "").strip()
+    if not s:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return float(dt.timestamp())
+    except ValueError:
+        return 0.0
+
+
+def _classify_repo_activity_group(
+    root: Path,
+    *,
+    last_seen: str = "",
+    now_ts: float | None = None,
+    active_days: float = DEFAULT_ACTIVE_PORTFOLIO_DAYS,
+) -> str:
+    """Classify a repo into ``'active'`` or ``'dormant'`` using bounded local mtime probes."""
+    now = time.time() if now_ts is None else float(now_ts)
+    cutoff = now - max(1.0, float(active_days)) * 86400.0
+    if _parse_iso_to_epoch(last_seen) >= cutoff:
+        return "active"
+    board_names = (".cns-board", ".eos-board")
+    for bname in board_names:
+        bdir = root / bname
+        if not bdir.is_dir():
+            continue
+        for fname in ("presence.json", "ambient.json", "messages.jsonl"):
+            fp = bdir / fname
+            try:
+                st = os.lstat(str(fp))
+                if stat.S_ISREG(st.st_mode) and st.st_size > 2 and float(st.st_mtime) >= cutoff:
+                    return "active"
+            except OSError:
+                continue
+    specs_dir = root / "specs"
+    if specs_dir.is_dir():
+        try:
+            with os.scandir(str(specs_dir)) as it:
+                count = 0
+                for entry in it:
+                    count += 1
+                    if count > 64:
+                        break
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if not entry.name.startswith("EPIC_"):
+                        continue
+                    for meta_name in ("_cns", "_eos"):
+                        st_path = os.path.join(entry.path, meta_name, "STATE.md")
+                        try:
+                            st = os.lstat(st_path)
+                            if stat.S_ISREG(st.st_mode) and float(st.st_mtime) >= cutoff:
+                                return "active"
+                        except OSError:
+                            continue
+        except OSError:
+            pass
+    return "dormant"
+
+
+def _parse_semver_tuple(raw: Any) -> tuple[int, ...] | None:
+    s = str(raw or "").strip().lstrip("vV")
+    if not s:
+        return None
+    head = s.split("-", 1)[0].split("+", 1)[0]
+    parts = head.split(".")
+    nums: list[int] = []
+    for p in parts:
+        if not p.isdigit():
+            return None
+        nums.append(int(p))
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums[:4])
+
+
+def read_latest_installed_version(
+    global_home: Path | str | None = None,
+    *,
+    current_version: str | None = None,
+) -> dict[str, Any]:
+    """Passively read ``~/.cns/latest_installed_version.json`` with zero network I/O."""
+    cur_v = str(current_version or "").strip()
+    base: dict[str, Any] = {
+        "available": False,
+        "latest_version": "",
+        "current_version": cur_v,
+        "upgrade_available": False,
+        "installed_at": "",
+        "source": "passive_local_file",
+    }
+    try:
+        home = resolve_selforg_home(global_home, for_write=False)
+    except ValueError:
+        return base
+    raw_text, err = _read_global_text(home, LATEST_INSTALLED_VERSION_FILENAME)
+    if err or not raw_text:
+        return base
+    try:
+        doc = json.loads(raw_text)
+    except ValueError:
+        return base
+    if not isinstance(doc, Mapping):
+        return base
+    latest = str(doc.get("version") or doc.get("latest_version") or "").strip()
+    if not latest:
+        return base
+    installed_at = str(doc.get("installed_at") or doc.get("updated_at") or "").strip()
+    upgrade_avail = False
+    cur_t = _parse_semver_tuple(cur_v)
+    lat_t = _parse_semver_tuple(latest)
+    if cur_t is not None and lat_t is not None:
+        upgrade_avail = lat_t > cur_t
+    return {
+        "available": True,
+        "latest_version": latest,
+        "current_version": cur_v,
+        "upgrade_available": upgrade_avail,
+        "installed_at": installed_at,
+        "source": "passive_local_file",
+    }
+
+
+def read_controller_hub_pointer(
+    global_home: Path | str | None = None,
+) -> dict[str, Any]:
+    """Passively read neutral ``~/.cns/controller_hub.json`` with zero network I/O."""
+    base: dict[str, Any] = {
+        "available": False,
+        "url": "",
+        "name": "",
+        "status": "",
+        "updated_at": "",
+        "source": "passive_local_file",
+    }
+    try:
+        home = resolve_selforg_home(global_home, for_write=False)
+    except ValueError:
+        return base
+    raw_text, err = _read_global_text(home, CONTROLLER_HUB_FILENAME)
+    if err or not raw_text:
+        return base
+    try:
+        doc = json.loads(raw_text)
+    except ValueError:
+        return base
+    if not isinstance(doc, Mapping):
+        return base
+    raw_url = str(doc.get("url") or doc.get("endpoint") or "").strip()
+    if raw_url and not raw_url.startswith(("http://", "https://")):
+        raw_url = ""
+    raw_name = cns_secret_patterns.redact_secrets(str(doc.get("name") or doc.get("label") or "").strip())[:80]
+    raw_status = str(doc.get("status") or "configured").strip().lower()[:32]
+    updated_at = str(doc.get("updated_at") or "").strip()[:48]
+    if not raw_url and not raw_name:
+        return base
+    return {
+        "available": True,
+        "url": raw_url,
+        "name": raw_name,
+        "status": raw_status,
+        "updated_at": updated_at,
+        "source": "passive_local_file",
+    }
+
+
 def _detect_runtime_kind(root: Path) -> str:
     if os.environ.get("CNS_TRUSTED_RUNTIME") == "1":
         return "trusted_global"
@@ -503,6 +776,12 @@ def _normalize_portfolio_entry(raw_item: Any, slug_hint: str | None = None) -> d
     runtime_kind = "local_install"
     detected_deps: list[str] = []
     last_seen = ""
+    group = ""
+    ide_client = ""
+    chat_title = ""
+    session_id = ""
+    workstream = ""
+    sessions_list: list[dict[str, str]] = []
 
     if isinstance(raw_item, str):
         raw_path = raw_item.strip()
@@ -531,6 +810,26 @@ def _normalize_portfolio_entry(raw_item: Any, slug_hint: str | None = None) -> d
                 if isinstance(d, str) and _normalize_scope_token(d) not in (None, _WILDCARD_SCOPE)
             ][:MAX_DETECTED_DEPS]
         last_seen = str(raw_item.get("last_seen") or "").strip()
+        raw_group = str(raw_item.get("group") or "").strip().lower()
+        if raw_group in ("active", "dormant"):
+            group = raw_group
+        ide_client = cns_secret_patterns.redact_secrets(str(raw_item.get("ide_client") or "").strip())[:48]
+        chat_title = cns_secret_patterns.redact_secrets(str(raw_item.get("chat_title") or "").strip())[:160]
+        session_id = str(raw_item.get("session_id") or "").strip()[:120]
+        workstream = cns_secret_patterns.redact_secrets(str(raw_item.get("workstream") or "").strip())[:120]
+        raw_sessions = raw_item.get("sessions")
+        if isinstance(raw_sessions, list):
+            for s in raw_sessions[:20]:
+                if isinstance(s, Mapping) and str(s.get("session_id") or "").strip():
+                    sessions_list.append(
+                        {
+                            "session_id": str(s.get("session_id") or "").strip()[:120],
+                            "ide_client": cns_secret_patterns.redact_secrets(str(s.get("ide_client") or "").strip())[:48],
+                            "chat_title": cns_secret_patterns.redact_secrets(str(s.get("chat_title") or "").strip())[:160],
+                            "workstream": cns_secret_patterns.redact_secrets(str(s.get("workstream") or "").strip())[:120],
+                            "last_seen": str(s.get("last_seen") or "").strip()[:48],
+                        }
+                    )
 
     if not raw_path:
         return None
@@ -540,7 +839,7 @@ def _normalize_portfolio_entry(raw_item: Any, slug_hint: str | None = None) -> d
     except OSError:
         canon_str = str(canon)
     slug = _sanitize_slug_token(explicit_slug or canon.name or "repo")
-    return {
+    entry: dict[str, Any] = {
         "slug": slug,
         "path": canon_str,
         "abs_path": canon_str,
@@ -549,6 +848,19 @@ def _normalize_portfolio_entry(raw_item: Any, slug_hint: str | None = None) -> d
         "detected_deps": detected_deps,
         "last_seen": last_seen,
     }
+    if group:
+        entry["group"] = group
+    if ide_client:
+        entry["ide_client"] = ide_client
+    if chat_title:
+        entry["chat_title"] = chat_title
+    if session_id:
+        entry["session_id"] = session_id
+    if workstream:
+        entry["workstream"] = workstream
+    if sessions_list:
+        entry["sessions"] = sessions_list
+    return entry
 
 
 def _parse_portfolio_doc(raw_text: str | None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -711,11 +1023,18 @@ def auto_register_repo(
     global_home: Path | str | None = None,
     now_ts: float | None = None,
     lock_timeout_seconds: float = DEFAULT_REGISTRY_LOCK_TIMEOUT_SECONDS,
+    ide_client: str | None = None,
+    chat_title: str | None = None,
+    session_id: str | None = None,
+    workstream: str | None = None,
+    allow_temp: bool | None = None,
 ) -> dict[str, Any]:
     """Upsert repository metadata into ``0o600`` ``~/.cns/portfolio.yaml``.
 
-    Honors ``CNS_NO_PORTFOLIO_REGISTER=1`` opt-out env var. Never leaks private
-    file contents; stores only canonical path + posture + runtime + deps metadata.
+    Honors ``CNS_NO_PORTFOLIO_REGISTER=1`` env var, ``portfolio.discoverable: false``
+    repo config opt-out, and excludes disposable temp/scratch paths. Never leaks
+    private file contents; stores only canonical path + posture + runtime + deps +
+    optional redacted session metadata.
     """
     if _is_truthy_env("CNS_NO_PORTFOLIO_REGISTER"):
         return {
@@ -726,15 +1045,39 @@ def auto_register_repo(
         }
 
     root = _canonical_repo_path(repo_root)
+    if not _is_portfolio_discoverable(root):
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "portfolio_discoverable_false",
+            "entry": None,
+        }
+
     canon_str = str(root)
     now = time.time() if now_ts is None else float(now_ts)
     home = resolve_selforg_home(global_home, for_write=True)
+    # Always reject disposable temp repos when writing to a real (non-temp) home or when allow_temp=False.
+    eff_reject_temp = (allow_temp is False) or (allow_temp is None and not is_disposable_temp_repo_path(home))
+    if eff_reject_temp and is_disposable_temp_repo_path(root):
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "disposable_temp_path",
+            "entry": None,
+        }
+
     lock_path = home / PORTFOLIO_LOCK_FILENAME
 
     posture = _detect_repo_posture(root)
     runtime_kind = _detect_runtime_kind(root)
     detected_deps = _detect_repo_deps(root)
     last_seen = _utc_iso(now)
+    group = _classify_repo_activity_group(root, last_seen=last_seen, now_ts=now)
+
+    clean_ide = cns_secret_patterns.redact_secrets(str(ide_client or "").strip())[:48]
+    clean_chat = cns_secret_patterns.redact_secrets(str(chat_title or "").strip())[:160]
+    clean_sid = str(session_id or "").strip()[:120]
+    clean_ws = cns_secret_patterns.redact_secrets(str(workstream or "").strip())[:120]
 
     lock_payload = json.dumps({"pid": os.getpid(), "op": "auto_register_repo", "at": last_seen}).encode("utf-8")
     cm, _fd = _acquire_file_lock_with_timeout(
@@ -767,11 +1110,12 @@ def auto_register_repo(
             for idx, item in enumerate(entries)
             if idx != existing_idx
         }
+        prev = entries[existing_idx] if existing_idx is not None else {}
         if slug is not None and str(slug).strip():
             desired_slug = _sanitize_slug_token(str(slug))
             eff_slug = _unique_slug(desired_slug, used_slugs, canon_str)
         elif existing_idx is not None:
-            eff_slug = str(entries[existing_idx].get("slug") or _sanitize_slug_token(root.name))
+            eff_slug = str(prev.get("slug") or _sanitize_slug_token(root.name))
             if eff_slug in used_slugs:
                 eff_slug = _unique_slug(eff_slug, used_slugs, canon_str)
         else:
@@ -785,7 +1129,40 @@ def auto_register_repo(
             "runtime_kind": runtime_kind,
             "detected_deps": detected_deps,
             "last_seen": last_seen,
+            "group": group,
         }
+        eff_ide = clean_ide or str(prev.get("ide_client") or "").strip()
+        eff_chat = clean_chat or str(prev.get("chat_title") or "").strip()
+        eff_sid = clean_sid or str(prev.get("session_id") or "").strip()
+        eff_ws = clean_ws or str(prev.get("workstream") or "").strip()
+        if eff_ide:
+            record["ide_client"] = eff_ide
+        if eff_chat:
+            record["chat_title"] = eff_chat
+        if eff_sid:
+            record["session_id"] = eff_sid
+        if eff_ws:
+            record["workstream"] = eff_ws
+
+        merged_sessions: list[dict[str, str]] = [
+            dict(s) for s in (prev.get("sessions") or []) if isinstance(s, Mapping) and s.get("session_id")
+        ]
+        if clean_sid:
+            merged_sessions = [s for s in merged_sessions if str(s.get("session_id")) != clean_sid]
+            merged_sessions.insert(
+                0,
+                {
+                    "session_id": clean_sid,
+                    "ide_client": clean_ide,
+                    "chat_title": clean_chat,
+                    "workstream": clean_ws,
+                    "last_seen": last_seen,
+                },
+            )
+            merged_sessions = merged_sessions[:12]
+        if merged_sessions:
+            record["sessions"] = merged_sessions
+
         if existing_idx is not None:
             entries[existing_idx] = record
         else:
@@ -815,6 +1192,152 @@ def auto_register_repo(
         "repo_count": len(entries),
         "mode": mode_num,
         "mode_name": mode_name,
+    }
+
+
+def _is_cns_or_legacy_repo_dir(directory: Path) -> bool:
+    """Return ``True`` if ``directory`` looks like a SwarmCNS or legacy-EOS repository."""
+    markers = (
+        ("cns", "cns_repo_config.yaml"),
+        ("eos", "eos_repo_config.yaml"),
+        (".cns-local", "cns_repo_config.yaml"),
+        (".eos-local", "eos_repo_config.yaml"),
+        ("cns", "epic.py"),
+        ("eos", "epic.py"),
+        ("specs", "CNS_HOME.md"),
+        ("specs", "EOS_HOME.md"),
+    )
+    for parts in markers:
+        try:
+            if directory.joinpath(*parts).is_file():
+                return True
+        except OSError:
+            continue
+    for dname in (".cns-board", ".eos-board"):
+        try:
+            if (directory / dname).is_dir():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def scan_portfolio_repos(
+    roots: Sequence[Path | str] | Path | str,
+    *,
+    max_depth: int = 3,
+    active_days: float = DEFAULT_ACTIVE_PORTFOLIO_DAYS,
+    now_ts: float | None = None,
+    register: bool = False,
+    global_home: Path | str | None = None,
+    allow_temp: bool | None = None,
+) -> dict[str, Any]:
+    """Shallow pruned scan discovering SwarmCNS / legacy-EOS repos grouped active vs dormant.
+
+    Skips heavy/build directories (``.git``, ``.lake``, ``node_modules``, ``.venv``, etc.),
+    excludes disposable temp/scratch paths (unless ``allow_temp=True``), and honors
+    ``portfolio.discoverable: false``. Does not descend past discovered repo boundaries.
+    """
+    eff_depth = max(0, min(int(max_depth), 6))
+    now = time.time() if now_ts is None else float(now_ts)
+    if isinstance(roots, (Path, str)):
+        raw_roots = [roots]
+    else:
+        raw_roots = list(roots)
+
+    home_for_check: Path | None = None
+    if register:
+        try:
+            home_for_check = resolve_selforg_home(global_home, for_write=False)
+        except ValueError:
+            home_for_check = None
+    reject_temp = (allow_temp is False) or (
+        allow_temp is None and (home_for_check is None or not is_disposable_temp_repo_path(home_for_check))
+    )
+
+    seen_roots: set[str] = set()
+    discovered: list[dict[str, Any]] = []
+    roots_scanned: list[str] = []
+    skipped_opt_out = 0
+    skipped_temp = 0
+
+    def _walk(cur: Path, depth: int) -> None:
+        nonlocal skipped_opt_out, skipped_temp
+        try:
+            canon = str(cur.resolve())
+        except OSError:
+            return
+        if canon in seen_roots:
+            return
+        seen_roots.add(canon)
+        if _is_cns_or_legacy_repo_dir(cur):
+            if reject_temp and is_disposable_temp_repo_path(cur):
+                skipped_temp += 1
+                return
+            if not _is_portfolio_discoverable(cur):
+                skipped_opt_out += 1
+                return
+            group = _classify_repo_activity_group(cur, now_ts=now, active_days=active_days)
+            rec: dict[str, Any] = {
+                "slug": _sanitize_slug_token(cur.name),
+                "path": canon,
+                "abs_path": canon,
+                "posture": _detect_repo_posture(cur),
+                "runtime_kind": _detect_runtime_kind(cur),
+                "group": group,
+                "legacy_eos": bool((cur / "eos" / "eos_repo_config.yaml").is_file() or (cur / "eos" / "epic.py").is_file() or (cur / "specs" / "EOS_HOME.md").is_file()),
+            }
+            if register:
+                reg = auto_register_repo(
+                    cur,
+                    global_home=global_home,
+                    now_ts=now,
+                    allow_temp=allow_temp,
+                )
+                if reg.get("ok") and not reg.get("skipped") and isinstance(reg.get("entry"), dict):
+                    rec["slug"] = str(reg["entry"].get("slug") or rec["slug"])
+            discovered.append(rec)
+            return
+        if depth >= eff_depth:
+            return
+        try:
+            with os.scandir(str(cur)) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            return
+        for ent in entries:
+            name_low = ent.name.lower()
+            if name_low in _PORTFOLIO_SCAN_SKIP_DIRS or ent.name.startswith("."):
+                continue
+            try:
+                if not ent.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            _walk(Path(ent.path), depth + 1)
+
+    for r in raw_roots:
+        rp = Path(r).expanduser()
+        if not rp.is_dir():
+            continue
+        try:
+            roots_scanned.append(str(rp.resolve()))
+        except OSError:
+            continue
+        _walk(rp, 0)
+
+    active = [d for d in discovered if d["group"] == "active"]
+    dormant = [d for d in discovered if d["group"] != "active"]
+    return {
+        "ok": True,
+        "roots_scanned": roots_scanned,
+        "max_depth": eff_depth,
+        "count": len(discovered),
+        "repos": discovered,
+        "active": active,
+        "dormant": dormant,
+        "skipped_opt_out": skipped_opt_out,
+        "skipped_temp": skipped_temp,
     }
 
 
@@ -2155,6 +2678,8 @@ def cmd_ambient_route_check(args: argparse.Namespace) -> int:
 
 
 __all__ = [
+    "CONTROLLER_HUB_FILENAME",
+    "DEFAULT_ACTIVE_PORTFOLIO_DAYS",
     "DEFAULT_COORDINATOR_TTL_SECONDS",
     "DEFAULT_LOCK_POLL_SECONDS",
     "DEFAULT_REGISTRY_LOCK_TIMEOUT_SECONDS",
@@ -2164,6 +2689,7 @@ __all__ = [
     "ERR_SHARED_RUNTIME_BUSY",
     "ERR_TARGET_REPO_NOT_FOUND",
     "FLEET_OWNERS_FILENAME",
+    "LATEST_INSTALLED_VERSION_FILENAME",
     "PORTFOLIO_FILENAME",
     "PRE_ACTION_ROUTE_VERDICTS",
     "SELFORG_GATE_ACTIONS",
@@ -2182,10 +2708,14 @@ __all__ = [
     "evaluate_selforg_coordinator_gate",
     "fleet_coordinator_status",
     "forget_portfolio_repo",
+    "is_disposable_temp_repo_path",
     "load_portfolio_entries",
     "peer_board_handoff",
+    "read_controller_hub_pointer",
+    "read_latest_installed_version",
     "register_fleet_coordinator",
     "resolve_selforg_home",
     "route_pre_action",
+    "scan_portfolio_repos",
     "unregister_fleet_coordinator",
 ]
