@@ -326,16 +326,22 @@ def test_v290_version_manifests_and_handbook_50_parity() -> None:
     assert "HYPERSCALE_SWARMS_HANDBOOK.md" in hb_readme
     assert "All 62 Handbooks" in hb_readme
 
-    # All 14 docs/i18n/ front doors match exact SHA-256 of README.md / QUICKSTART.md
+    # All 21 docs/i18n/ front doors match exact SHA-256 of README.md / QUICKSTART.md / docs/CAPABILITIES.md
     import hashlib
     readme_sha = hashlib.sha256((ROOT / "README.md").read_bytes()).hexdigest()
     qs_sha = hashlib.sha256((ROOT / "QUICKSTART.md").read_bytes()).hexdigest()
+    cap_sha = hashlib.sha256((ROOT / "docs" / "CAPABILITIES.md").read_bytes()).hexdigest()
     for p in sorted((ROOT / "docs" / "i18n").glob("README.*.md")):
         m = re.search(r"<!-- cns-i18n-source-sha256: ([0-9a-f]{64}) -->", p.read_text(encoding="utf-8"))
         assert m is not None and m.group(1) == readme_sha, f"SHA mismatch in {p.name}"
     for p in sorted((ROOT / "docs" / "i18n").glob("QUICKSTART.*.md")):
         m = re.search(r"<!-- cns-i18n-source-sha256: ([0-9a-f]{64}) -->", p.read_text(encoding="utf-8"))
         assert m is not None and m.group(1) == qs_sha, f"SHA mismatch in {p.name}"
+    cap_i18n = sorted((ROOT / "docs" / "i18n").glob("CAPABILITIES.*.md"))
+    assert len(cap_i18n) == 7, f"Expected 7 CAPABILITIES.*.md translations, got {len(cap_i18n)}"
+    for p in cap_i18n:
+        m = re.search(r"<!-- cns-i18n-source-sha256: ([0-9a-f]{64}) -->", p.read_text(encoding="utf-8"))
+        assert m is not None and m.group(1) == cap_sha, f"SHA mismatch in {p.name}"
 
 
 def test_mcp_merge_audit_redacts_private_paths_commit_and_range(tmp_path: Path) -> None:

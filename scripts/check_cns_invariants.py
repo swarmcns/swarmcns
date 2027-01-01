@@ -1771,12 +1771,18 @@ def check_v120_bridge_invariants(
 
 
 I18N_FRONTDOOR_LANGS: tuple[str, ...] = ("zh-CN", "ja", "ko", "es", "pt-BR", "de", "fr")
-I18N_FRONTDOOR_SOURCES: tuple[str, ...] = ("README.md", "QUICKSTART.md")
+I18N_FRONTDOOR_SOURCES: tuple[str, ...] = ("README.md", "QUICKSTART.md", "CAPABILITIES.md")
+I18N_FRONTDOOR_SOURCE_PATHS: dict[str, str] = {
+    "README.md": "README.md",
+    "QUICKSTART.md": "QUICKSTART.md",
+    "CAPABILITIES.md": "docs/CAPABILITIES.md",
+}
 _I18N_SOURCE_RE = re.compile(r"^<!--\s*(?:cns|eos)-i18n-source:\s*([A-Za-z0-9._-]+)\s*-->$")
 _I18N_SHA_RE = re.compile(r"^<!--\s*cns-i18n-source-sha256:\s*([0-9a-f]{64})\s*-->$")
 _I18N_BIDI_TROJAN_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
 _I18N_PUBLIC_EXAMPLE_EPICS: frozenset[str] = frozenset({"EPIC_000_CNS", "EPIC_000_EOS", "EPIC_001_APP", "EPIC_001_DEM"})
 _I18N_INTERNAL_ID_RE = re.compile(r"\b(EPIC_\d{3}_[A-Z0-9]{3}|IDE-\d{2,})\b")
+_MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
 
 def check_i18n_frontdoor_sync(
@@ -1784,30 +1790,32 @@ def check_i18n_frontdoor_sync(
     *,
     repo_root: pathlib.Path = REPO_ROOT,
 ) -> None:
-    """Enforce zero-drift SHA-256 sync, zero BiDi Trojan Source chars, and public hygiene across all 7 front-door doc locales."""
+    """Enforce zero-drift SHA-256 sync, zero BiDi Trojan Source chars, and public hygiene across all 21 front-door doc translations."""
     import hashlib
 
     i18n_dir = repo_root / "docs" / "i18n"
     if not i18n_dir.is_dir():
-        errors.append("Missing docs/i18n/ directory for front-door multi-language README & QUICKSTART")
+        errors.append("Missing docs/i18n/ directory for front-door multi-language README, QUICKSTART & CAPABILITIES")
         return
 
     canonical_shas: dict[str, str] = {}
     for src_name in I18N_FRONTDOOR_SOURCES:
-        src_path = repo_root / src_name
+        src_rel = I18N_FRONTDOOR_SOURCE_PATHS.get(src_name, src_name)
+        src_path = repo_root / src_rel
         if not src_path.is_file():
-            errors.append(f"Missing canonical source doc {src_name!r}")
+            errors.append(f"Missing canonical source doc {src_rel!r}")
             continue
         canonical_shas[src_name] = hashlib.sha256(src_path.read_bytes()).hexdigest()
 
     for src_name in I18N_FRONTDOOR_SOURCES:
-        stem = src_name[:-3]  # README or QUICKSTART
+        src_rel = I18N_FRONTDOOR_SOURCE_PATHS.get(src_name, src_name)
+        stem = src_name[:-3]  # README, QUICKSTART, or CAPABILITIES
         expected_sha = canonical_shas.get(src_name)
         for lang in I18N_FRONTDOOR_LANGS:
             loc_path = i18n_dir / f"{stem}.{lang}.md"
             rel = _rel(loc_path, repo_root)
             if not loc_path.is_file():
-                errors.append(f"Missing front-door translation {rel} (required for {src_name})")
+                errors.append(f"Missing front-door translation {rel} (required for {src_rel})")
                 continue
             text = loc_path.read_text(encoding="utf-8")
             lines = text.splitlines()
@@ -1819,7 +1827,7 @@ def check_i18n_frontdoor_sync(
             if not m_src or m_src.group(1) != src_name:
                 errors.append(
                     f"Missing or mismatched source header on line 1 of {rel} "
-                    f"(expected '<!-- eos-i18n-source: {src_name} -->')"
+                    f"(expected '<!-- cns-i18n-source: {src_name} -->')"
                 )
             if not m_sha:
                 errors.append(
@@ -1829,7 +1837,7 @@ def check_i18n_frontdoor_sync(
             elif expected_sha and m_sha.group(1) != expected_sha:
                 errors.append(
                     f"Front-door translation drift in {rel}: source SHA-256 is {m_sha.group(1)[:12]}..., "
-                    f"but canonical {src_name} is {expected_sha[:12]}... — refresh all 7 locales before release"
+                    f"but canonical {src_rel} is {expected_sha[:12]}... — refresh all 7 locales before release"
                 )
             # Check zero BiDi Trojan Source chars (everywhere) and zero internal epic/idea IDs (prose)
             in_fence = False
@@ -1850,6 +1858,65 @@ def check_i18n_frontdoor_sync(
                     if token in _I18N_PUBLIC_EXAMPLE_EPICS:
                         continue
                     errors.append(f"Internal epic/idea ID {token!r} leaked into public translation {rel}:{lineno}")
+
+
+def check_capabilities_directory_coverage(
+    errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
+) -> None:
+    """Verify docs/CAPABILITIES.md exists, links every handbook/runbook, and has zero broken relative links."""
+    caps_path = repo_root / "docs" / "CAPABILITIES.md"
+    if not caps_path.is_file():
+        errors.append("Missing capabilities directory doc: docs/CAPABILITIES.md")
+        return
+
+    text = caps_path.read_text(encoding="utf-8")
+    linked_paths: set[pathlib.Path] = set()
+    fence_char = ""
+    fence_len = 0
+    for lineno, line in enumerate(text.splitlines(), 1):
+        m_fence = _FRONTDOOR_FENCE_RE.match(line)
+        if m_fence:
+            marker = m_fence.group(1)
+            info_string = line[m_fence.end():]
+            if not fence_char:
+                if marker[0] == "`" and "`" in info_string:
+                    pass
+                else:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    continue
+            elif marker[0] == fence_char and len(marker) >= fence_len and not info_string.strip():
+                fence_char = ""
+                fence_len = 0
+                continue
+        if fence_char:
+            continue
+        scrubbed = _strip_inline_code_spans(line)
+        for _label, target in _MD_LINK_RE.findall(scrubbed):
+            if target.startswith(("http://", "https://", "mailto:", "tel:", "data:", "#")):
+                continue
+            rel_part = target.split("#", 1)[0]
+            if not rel_part:
+                continue
+            resolved = (caps_path.parent / rel_part).resolve()
+            if not resolved.exists():
+                errors.append(
+                    f"Capabilities directory broken link in docs/CAPABILITIES.md:{lineno}: {target!r} does not exist"
+                )
+            else:
+                linked_paths.add(resolved)
+
+    handbooks_dir = repo_root / "docs" / "handbooks"
+    if handbooks_dir.is_dir():
+        for hb in sorted(handbooks_dir.glob("*.md")):
+            if not hb.name.endswith(("_HANDBOOK.md", "_RUNBOOK.md")):
+                continue
+            if hb.resolve() not in linked_paths:
+                errors.append(
+                    f"Capabilities directory orphan: docs/handbooks/{hb.name} is not linked from docs/CAPABILITIES.md"
+                )
 
 
 _FRONTDOOR_JARGON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -8357,6 +8424,7 @@ def main() -> int:
     check_legacy_eos_doc_stragglers(errors)
     check_dashboard_i18n_parity(errors)
     check_i18n_frontdoor_sync(errors)
+    check_capabilities_directory_coverage(errors)
     check_frontdoor_external_hygiene(errors)
     check_formal_sync(errors)
     if errors:
@@ -8364,7 +8432,7 @@ def main() -> int:
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
-    print("OK: all SwarmCNS AST, lock-order, HTTP-gate, asset, ops-PII, Unicode, isolation, secret-hygiene, context-budget, v1.9.3-privacy, brand-token, dashboard-i18n, front-door i18n, and formal sync invariants passed.")
+    print("OK: all SwarmCNS AST, lock-order, HTTP-gate, asset, ops-PII, Unicode, isolation, secret-hygiene, context-budget, v1.9.3-privacy, brand-token, dashboard-i18n, front-door i18n, capabilities-coverage, and formal sync invariants passed.")
     return 0
 
 

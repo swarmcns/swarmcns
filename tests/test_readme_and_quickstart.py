@@ -132,14 +132,13 @@ def test_readme_anchors_toc_and_back_to_top() -> None:
     # 3. Required front-door sections and zero-loss destination links exist in README.md
     h2_titles = [title for lvl, title, _slug, _idx in headings if lvl == 2]
     for expected_h2 in (
-        "Live Dashboard & Visual Tour",
-        "Why SwarmCNS Exists",
-        "Breakthrough Capabilities",
+        "Why Teams & Enterprises Adopt SwarmCNS",
         "Quick Start (60 Seconds)",
-        "Ways to Use SwarmCNS",
-        "Platform Capabilities at a Glance",
-        f"What's New in `v{CNS_VERSION}`",
+        "Live Dashboard & Visual Tour",
+        "What Stops Breaking",
+        "Scale, Formal Safety & SwarmCNS Hub",
         "Essential CLI (6 Daily Commands)",
+        f"What's New in `v{CNS_VERSION}`",
         "Fair Source License, How It Was Built & Community",
     ):
         assert expected_h2 in h2_titles, f"README.md missing front-door section: {expected_h2!r}"
@@ -180,7 +179,15 @@ def test_readme_anchors_toc_and_back_to_top() -> None:
 
 
 def test_readme_and_quickstart_relative_links_and_assets_exist() -> None:
-    for doc_name in ("README.md", "QUICKSTART.md", "docs/CLI_REFERENCE.md", "docs/DASHBOARD_TOUR.md", "docs/INSTALLATION.md", "llms.txt"):
+    for doc_name in (
+        "README.md",
+        "QUICKSTART.md",
+        "docs/CAPABILITIES.md",
+        "docs/CLI_REFERENCE.md",
+        "docs/DASHBOARD_TOUR.md",
+        "docs/INSTALLATION.md",
+        "llms.txt",
+    ):
         doc_path = ROOT / doc_name
         text = doc_path.read_text(encoding="utf-8")
         for _label, target in _extract_markdown_links(text):
@@ -614,16 +621,22 @@ def test_i18n_frontdoor_translations_sync_links_anchors_and_cli(tmp_path: Path) 
     import cns_config
 
     locales = ("zh-CN", "ja", "ko", "es", "pt-BR", "de", "fr")
+    source_paths = {
+        "README.md": "README.md",
+        "QUICKSTART.md": "QUICKSTART.md",
+        "CAPABILITIES.md": "docs/CAPABILITIES.md",
+    }
     i18n_dir = ROOT / "docs" / "i18n"
     assert i18n_dir.is_dir(), "Missing docs/i18n/ directory"
 
-    # Canonical README.md & QUICKSTART.md must link to all 7 localized copies in their top language bar
-    for src_name in ("README.md", "QUICKSTART.md"):
-        src_text = (ROOT / src_name).read_text(encoding="utf-8")
+    # Canonical README.md, QUICKSTART.md & docs/CAPABILITIES.md must link to all 7 localized copies in their top language bar
+    for src_name, src_rel in source_paths.items():
+        src_text = (ROOT / src_rel).read_text(encoding="utf-8")
         stem = src_name[:-3]
+        expected_prefix = "i18n" if src_rel.startswith("docs/") else "docs/i18n"
         for lang in locales:
-            assert f"docs/i18n/{stem}.{lang}.md" in src_text, (
-                f"{src_name} language bar missing link to docs/i18n/{stem}.{lang}.md"
+            assert f"{expected_prefix}/{stem}.{lang}.md" in src_text, (
+                f"{src_rel} language bar missing link to {expected_prefix}/{stem}.{lang}.md"
             )
 
     # Build full CLI parser with all 8 optional modules enabled
@@ -643,14 +656,15 @@ def test_i18n_frontdoor_translations_sync_links_anchors_and_cli(tmp_path: Path) 
     parser = epic.build_parser(_pre_repo_root=mod_repo)
 
     canonical_shas = {
-        name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
-        for name in ("README.md", "QUICKSTART.md")
+        src_name: hashlib.sha256((ROOT / src_rel).read_bytes()).hexdigest()
+        for src_name, src_rel in source_paths.items()
     }
 
     total_checked_cmds = 0
-    for src_name in ("README.md", "QUICKSTART.md"):
+    for src_name, src_rel in source_paths.items():
         stem = src_name[:-3]
         expected_sha = canonical_shas[src_name]
+        expected_backlink = f"../{src_name}" if src_rel.startswith("docs/") else f"../../{src_rel}"
         for lang in locales:
             loc_path = i18n_dir / f"{stem}.{lang}.md"
             rel_label = f"docs/i18n/{stem}.{lang}.md"
@@ -663,8 +677,11 @@ def test_i18n_frontdoor_translations_sync_links_anchors_and_cli(tmp_path: Path) 
             assert lines[1].strip() == f"<!-- cns-i18n-source-sha256: {expected_sha} -->", (
                 f"{rel_label}:2 SHA-256 mismatch (expected {expected_sha})"
             )
-            assert f"v{CNS_VERSION}" in text, f"{rel_label} missing v{CNS_VERSION}"
-            assert f"../../{src_name}" in text, f"{rel_label} missing canonical English back-link"
+            if src_name != "CAPABILITIES.md":
+                assert f"v{CNS_VERSION}" in text, f"{rel_label} missing v{CNS_VERSION}"
+            assert expected_backlink in text, (
+                f"{rel_label} missing canonical English back-link ({expected_backlink})"
+            )
 
             # Verify every internal #anchor, relative path, and cross-file #anchor resolves
             headings = _extract_headings(text)
@@ -719,7 +736,7 @@ def test_i18n_frontdoor_translations_sync_links_anchors_and_cli(tmp_path: Path) 
                 for dest_rel in ("docs/CLI_REFERENCE.md", "docs/DASHBOARD_TOUR.md", "docs/INSTALLATION.md", "llms.txt"):
                     assert f"../../{dest_rel}" in text, f"{rel_label} missing link to ../../{dest_rel}"
 
-    assert total_checked_cmds >= 200, f"Expected >=200 parsed CLI commands across 14 i18n files, got {total_checked_cmds}"
+    assert total_checked_cmds >= 200, f"Expected >=200 parsed CLI commands across 21 i18n files, got {total_checked_cmds}"
 
 
 def test_i18n_frontdoor_sync_ratchet_catches_drift_and_leaks(tmp_path: Path) -> None:
@@ -741,6 +758,7 @@ def test_i18n_frontdoor_sync_ratchet_catches_drift_and_leaks(tmp_path: Path) -> 
     (fake_repo / "docs" / "i18n").mkdir(parents=True)
     (fake_repo / "README.md").write_text("# EOS\nhello\n", encoding="utf-8")
     (fake_repo / "QUICKSTART.md").write_text("# QS\nhello\n", encoding="utf-8")
+    (fake_repo / "docs" / "CAPABILITIES.md").write_text("# Capabilities\nhello\n", encoding="utf-8")
     bad_sha = "0" * 64
     (fake_repo / "docs" / "i18n" / "README.zh-CN.md").write_text(
         f"<!-- eos-i18n-source: README.md -->\n<!-- cns-i18n-source-sha256: {bad_sha} -->\n"
@@ -749,10 +767,77 @@ def test_i18n_frontdoor_sync_ratchet_catches_drift_and_leaks(tmp_path: Path) -> 
         + "BiDi test \u202e hidden.\n",
         encoding="utf-8",
     )
+    (fake_repo / "docs" / "i18n" / "CAPABILITIES.ja.md").write_text(
+        f"<!-- cns-i18n-source: CAPABILITIES.md -->\n<!-- cns-i18n-source-sha256: {bad_sha} -->\n"
+        + ("line\n" * 20)
+        + "See EPIC_099_BAR for details.\n",
+        encoding="utf-8",
+    )
     neg_errors: list[str] = []
     mod.check_i18n_frontdoor_sync(neg_errors, repo_root=fake_repo)
     assert any("drift" in e.lower() for e in neg_errors), f"Expected SHA-256 drift error, got {neg_errors}"
+    assert any("CAPABILITIES.ja.md" in e and "drift" in e.lower() for e in neg_errors), (
+        f"Expected CAPABILITIES SHA-256 drift error, got {neg_errors}"
+    )
     assert any("EPIC_025_FOO" in e for e in neg_errors), f"Expected leaked epic ID error, got {neg_errors}"
+    assert any("EPIC_099_BAR" in e for e in neg_errors), f"Expected leaked CAPABILITIES epic ID error, got {neg_errors}"
     assert any("IDE-12" in e for e in neg_errors), f"Expected leaked idea ID error, got {neg_errors}"
     assert any("BiDi Trojan Source" in e and "U+202E" in e for e in neg_errors), f"Expected BiDi error, got {neg_errors}"
     assert any("Missing front-door translation" in e for e in neg_errors), f"Expected missing locale error, got {neg_errors}"
+
+
+def test_capabilities_directory_coverage_ratchet(tmp_path: Path) -> None:
+    """Negative & positive tests for check_capabilities_directory_coverage()."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("check_cns_invariants", ROOT / "scripts" / "check_cns_invariants.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. Missing docs/CAPABILITIES.md fails clearly
+    missing_repo = tmp_path / "missing_caps"
+    missing_repo.mkdir()
+    missing_errors: list[str] = []
+    mod.check_capabilities_directory_coverage(missing_errors, repo_root=missing_repo)
+    assert any("Missing capabilities directory doc" in e for e in missing_errors), missing_errors
+
+    # 2. Unmapped handbook/runbook, code-only mention, and broken relative link are all caught
+    bad_repo = tmp_path / "bad_caps"
+    hb_dir = bad_repo / "docs" / "handbooks"
+    hb_dir.mkdir(parents=True)
+    (hb_dir / "MAPPED_HANDBOOK.md").write_text("# Mapped\n", encoding="utf-8")
+    (hb_dir / "ORPHAN_HANDBOOK.md").write_text("# Orphan\n", encoding="utf-8")
+    (hb_dir / "INCIDENT_RUNBOOK.md").write_text("# Runbook\n", encoding="utf-8")
+    (bad_repo / "docs" / "CAPABILITIES.md").write_text(
+        "# Capabilities\n\n"
+        "- [Mapped](handbooks/MAPPED_HANDBOOK.md#top)\n"
+        "- [Broken](DOES_NOT_EXIST.md)\n"
+        "- Inline mention only: `handbooks/ORPHAN_HANDBOOK.md`\n"
+        "```md\n"
+        "- [Fenced](handbooks/INCIDENT_RUNBOOK.md)\n"
+        "```\n"
+        "- [External](https://example.com/ok)\n"
+        "- [Anchor](#capabilities)\n",
+        encoding="utf-8",
+    )
+    bad_errors: list[str] = []
+    mod.check_capabilities_directory_coverage(bad_errors, repo_root=bad_repo)
+    assert any("ORPHAN_HANDBOOK.md" in e for e in bad_errors), f"Expected orphan handbook error, got {bad_errors}"
+    assert any("INCIDENT_RUNBOOK.md" in e for e in bad_errors), f"Expected orphan runbook error, got {bad_errors}"
+    assert any("DOES_NOT_EXIST.md" in e for e in bad_errors), f"Expected broken link error, got {bad_errors}"
+    assert not any("MAPPED_HANDBOOK.md" in e for e in bad_errors), f"Unexpected error for mapped handbook: {bad_errors}"
+
+    # 3. Clean repo with 100% handbook/runbook coverage passes with zero errors
+    (bad_repo / "docs" / "CAPABILITIES.md").write_text(
+        "# Capabilities\n\n"
+        "- [Mapped](handbooks/MAPPED_HANDBOOK.md#top)\n"
+        "- [Orphan Fixed](handbooks/ORPHAN_HANDBOOK.md)\n"
+        "- [Incident](handbooks/INCIDENT_RUNBOOK.md)\n"
+        "- [External](https://example.com/ok)\n"
+        "- [Anchor](#capabilities)\n",
+        encoding="utf-8",
+    )
+    ok_errors: list[str] = []
+    mod.check_capabilities_directory_coverage(ok_errors, repo_root=bad_repo)
+    assert not ok_errors, f"Expected zero errors for valid capabilities directory, got {ok_errors}"
