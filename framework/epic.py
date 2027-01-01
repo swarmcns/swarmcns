@@ -24127,6 +24127,12 @@ def _register_ambient_and_openapi_subparsers(
     pf_fg.add_argument("slug", help="repository slug or path to forget")
     pf_fg.add_argument("--global-home", dest="global_home", type=Path, default=None, help="optional override for ~/.cns registry home")
     pf_fg.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    pf_sc = pf_sub.add_parser("scan", help="shallow pruned scan discovering SwarmCNS / legacy-EOS repos grouped into active vs dormant")
+    pf_sc.add_argument("roots", nargs="*", type=Path, default=None, help="optional root directories to scan (defaults to home directory)")
+    pf_sc.add_argument("--max-depth", dest="max_depth", type=int, default=3, help="maximum directory depth to scan (default: 3)")
+    pf_sc.add_argument("--register", action="store_true", help="also register discovered repos into ~/.cns/portfolio.yaml")
+    pf_sc.add_argument("--global-home", dest="global_home", type=Path, default=None, help="optional override for ~/.cns registry home")
+    pf_sc.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     pf_co = pf_sub.add_parser("coordinator", help="manage neutral pluggable fleet coordinator registrations (~/.cns/fleet_owners.json)")
     pf_co.add_argument("coordinator_action", choices=["register", "unregister", "status"], help="coordinator registry action")
     pf_co.add_argument("--id", dest="coordinator_id", default="", help="coordinator ID")
@@ -26694,6 +26700,8 @@ def build_parser(
     rc_p.add_argument("--reviewed-only", dest="reviewed_only", action="store_true", help="exclude draft and unreviewed entries; return only reviewed hits")
     rc_p.add_argument("--federated", dest="federated", action="store_true", help="opt-in bounded federated recall across authorized peer repositories/enclaves")
     rc_p.add_argument("--sessions", action="store_true", help="search chats and workstreams via privacy-partitioned local FTS5 (delegates to find-session)")
+    rc_p.add_argument("--audit-drift", dest="audit_drift", action="store_true", help="run opt-in single-partition shadow-mode semantic drift/contradiction audit (alias: `cns recall audit-drift`)")
+    rc_p.add_argument("--partition", dest="audit_partition", choices=("fts_public", "fts_private"), default="fts_public", help="with audit-drift: single visibility partition to scan (default: fts_public)")
     rc_p.add_argument("--rebuild", action="store_true", help="with --sessions: force rebuild of the local session index before searching")
     rc_p.add_argument("--exclude-private", dest="exclude_private", action="store_true", help="exclude private streams and private-policy cards")
     rc_p.add_argument("--scopes", default=None, help="comma-separated ScopeId filter (strictly intersects caller clearance; never widens)")
@@ -28967,6 +28975,22 @@ def _main_bound(
                 return int(_cns_so.cmd_portfolio_presence(args))
             if pcmd == "forget":
                 return int(_cns_so.cmd_portfolio_forget(args))
+            if pcmd == "scan":
+                scan_roots = list(getattr(args, "roots", None) or []) or [Path.home()]
+                res = _cns_so.scan_portfolio_repos(
+                    scan_roots,
+                    max_depth=max(1, int(getattr(args, "max_depth", 3) or 3)),
+                    register=bool(getattr(args, "register", False)),
+                    global_home=getattr(args, "global_home", None),
+                )
+                if getattr(args, "as_json", False):
+                    print(json.dumps(res, indent=2, ensure_ascii=False))
+                else:
+                    repos_found = list(res.get("repos") or [])
+                    print(f"portfolio scan: {len(repos_found)} repo(s) discovered ({res.get('active_count', 0)} active, {res.get('dormant_count', 0)} dormant)")
+                    for item in repos_found:
+                        print(f"  - [{item.get('group', 'dormant')}] {item.get('slug', '')}: {item.get('path', '')}")
+                return 0
             if pcmd == "coordinator":
                 return int(_cns_so.cmd_portfolio_coordinator(args))
             return 2
@@ -32930,10 +32954,22 @@ def _main_bound(
                 if cand_ef.exists() and (cns_config.has_epic_meta_dir(cand_ef) or cand_ef.name in ("_cns", "_eos")):
                     epic_filt = load_epic(cand_ef).name
             want_sessions = bool(getattr(args, "sessions", False))
+            want_audit_drift = bool(getattr(args, "audit_drift", False)) or str(getattr(args, "query", "") or "").strip() == "audit-drift"
             want_consolidate = bool(getattr(args, "consolidate", False))
             want_backfill = bool(getattr(args, "backfill_hebbian", False))
             want_sync_hebbian = bool(getattr(args, "sync_hebbian", False))
             rc_query = getattr(args, "query", None)
+            if want_audit_drift:
+                part = str(getattr(args, "audit_partition", "fts_public") or "fts_public")
+                if bool(getattr(args, "exclude_private", False)):
+                    part = "fts_public"
+                res = _cns_recall.audit_drift_with_decisions(rc_repo, partition=part)
+                if args.as_json:
+                    print(json.dumps(res, indent=2, ensure_ascii=False))
+                else:
+                    cands = list(res.get("candidates") or [])
+                    print(f"recall audit-drift ({part}): {len(cands)} advisory candidate(s), shadow_mode={res.get('shadow_mode', True)}")
+                return 0
             if want_sessions:
                 try:
                     fs_viewer = _cns_recall.resolve_viewer_context(
