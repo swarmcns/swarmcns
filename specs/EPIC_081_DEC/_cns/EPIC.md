@@ -1,7 +1,7 @@
 ---
 id: EPIC_081_DEC
 title: "Calibrated Decisions SPI v1.5, Multi-IDE Safety, 5.5M-File Hyperscale Perf & Dashboard UX"
-status: active
+status: complete
 scope: "Deliver domain-neutral DecisionsEngine SPI v1.5, DecisionGateMatrix.lean, Core decision seams (C1-C7), K8s operator key selector & scoped :443 egress, Multi-IDE Safety C-01..C-13 + Codex Activation Matrix, 5.5M-file Hyperscale SQLite/FTS5 Tree Index + batched resumable recall, Portfolio Auto-Discovery + persistent cross-tab Focus Bar + allowlisted IDE focus, Kanban/overview<200ms/all-tab skeletons, Recap UX v2, and Graphs pan/zoom/layout fixes."
 supersedes: []
 superseded_by: []

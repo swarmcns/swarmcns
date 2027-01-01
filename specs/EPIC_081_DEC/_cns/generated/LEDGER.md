@@ -8,19 +8,19 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
-| S2 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| S4 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| S5 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **11** | **0** | **0** | **0** | **0** | **0** | **0** | **11** |
+| S1 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
+| S2 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| S4 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| S5 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **11** | **0** | **0** | **0** | **11** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 081_001_DEC_CALIBRATED_DECISIONS_CRUCIBLE_AND_SPI | 081_001_DEC_CALIBRATED_DECISIONS_CRUCIBLE_AND_SPI: 0 of 7 done | — | — | DEC-00-01, DEC-01-01, DEC-01-02, DEC-01-03, DEC-02-01, DEC-02-02, DEC-02-03 |
-| 081_002_DEC_MULTI_IDE_HYPERSCALE_PORTFOLIO_AND_UX | 081_002_DEC_MULTI_IDE_HYPERSCALE_PORTFOLIO_AND_UX: 0 of 5 done | — | — | DEC-01-03, DEC-02-04, DEC-03-01, DEC-04-01, DEC-05-01 |
+| 081_001_DEC_CALIBRATED_DECISIONS_CRUCIBLE_AND_SPI | 081_001_DEC_CALIBRATED_DECISIONS_CRUCIBLE_AND_SPI: 7 of 7 done | — | — | DEC-00-01, DEC-01-01, DEC-01-02, DEC-01-03, DEC-02-01, DEC-02-02, DEC-02-03 |
+| 081_002_DEC_MULTI_IDE_HYPERSCALE_PORTFOLIO_AND_UX | 081_002_DEC_MULTI_IDE_HYPERSCALE_PORTFOLIO_AND_UX: 5 of 5 done | — | — | DEC-01-03, DEC-02-04, DEC-03-01, DEC-04-01, DEC-05-01 |
 
 ## Cards
 
@@ -28,34 +28,34 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [DEC-00-01](../work/DEC-00-01.md) | Pure evaluate_decision_gate (3,072 states) & live-exported Lean 4 DecisionGateMatrix.lean | todo | — | — | — | — | — |
-| [DEC-01-01](../work/DEC-01-01.md) | DecisionsEngine SPI, 3-stage scrub_with_placeholders, DeterministicFallbackEngine & LocalClassifierAdapter | todo | — | — | — | — | DEC-00-01 |
-| [DEC-01-02](../work/DEC-01-02.md) | cns_llm_router.call_decision_api(), cns_finops pricing & UTF-8-byte dynamic micro-reserve | todo | — | — | — | — | DEC-01-01 |
-| [DEC-01-03](../work/DEC-01-03.md) | Neutral Extension SPI v1.5 (register_decision_providers & route_recap_action), Shadow-Mode & $0 Sim-Lab | todo | — | — | — | — | DEC-01-02 |
+| [DEC-00-01](../work/DEC-00-01.md) | Pure evaluate_decision_gate (3,072 states) & live-exported Lean 4 DecisionGateMatrix.lean | done | — | — | — | — | — |
+| [DEC-01-01](../work/DEC-01-01.md) | DecisionsEngine SPI, 3-stage scrub_with_placeholders, DeterministicFallbackEngine & LocalClassifierAdapter | done | — | — | — | — | DEC-00-01 |
+| [DEC-01-02](../work/DEC-01-02.md) | cns_llm_router.call_decision_api(), cns_finops pricing & UTF-8-byte dynamic micro-reserve | done | — | — | — | — | DEC-01-01 |
+| [DEC-01-03](../work/DEC-01-03.md) | Neutral Extension SPI v1.5 (register_decision_providers & route_recap_action), Shadow-Mode & $0 Sim-Lab | done | — | — | — | — | DEC-01-02 |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [DEC-02-01](../work/DEC-02-01.md) | Wire cns_micro_swarm.py closed-ended primitives to DecisionsEngine | todo | — | — | — | — | DEC-01-03 |
-| [DEC-02-02](../work/DEC-02-02.md) | Wire cns_email_cos.py inbox triage (contains_free_text_external=True -> zdr_only, escalate_or_tag_only) | todo | — | — | — | — | DEC-01-03 |
-| [DEC-02-03](../work/DEC-02-03.md) | Wire Shadow-Mode semantic sweeps (C3-C7) + Handbook #62 + 14-locale Decision settings UI | todo | — | — | — | — | DEC-02-01, DEC-02-02 |
-| [DEC-02-04](../work/DEC-02-04.md) | K8s operator-selected LLM key flags & opt-in scoped :443 egress | todo | — | — | — | — | — |
+| [DEC-02-01](../work/DEC-02-01.md) | Wire cns_micro_swarm.py closed-ended primitives to DecisionsEngine | done | — | — | — | — | DEC-01-03 |
+| [DEC-02-02](../work/DEC-02-02.md) | Wire cns_email_cos.py inbox triage (contains_free_text_external=True -> zdr_only, escalate_or_tag_only) | done | — | — | — | — | DEC-01-03 |
+| [DEC-02-03](../work/DEC-02-03.md) | Wire Shadow-Mode semantic sweeps (C3-C7) + Handbook #62 + 14-locale Decision settings UI | done | — | — | — | — | DEC-02-01, DEC-02-02 |
+| [DEC-02-04](../work/DEC-02-04.md) | K8s operator-selected LLM key flags & opt-in scoped :443 egress | done | — | — | — | — | — |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [DEC-03-01](../work/DEC-03-01.md) | Multi-IDE Safety & Self-Trust (C-01..C-13), Codex Activation Matrix & Client-Scoped Rule Provenance | todo | — | — | — | — | — |
+| [DEC-03-01](../work/DEC-03-01.md) | Multi-IDE Safety & Self-Trust (C-01..C-13), Codex Activation Matrix & Client-Scoped Rule Provenance | done | — | — | — | — | — |
 
 ### S4
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [DEC-04-01](../work/DEC-04-01.md) | 5.5M-File Hyperscale Perf: Pruned Walker, Persistent SQLite/FTS5 Tree Index, <300ms tools/list & Batched Recall | todo | — | — | — | — | DEC-03-01 |
+| [DEC-04-01](../work/DEC-04-01.md) | 5.5M-File Hyperscale Perf: Pruned Walker, Persistent SQLite/FTS5 Tree Index, <300ms tools/list & Batched Recall | done | — | — | — | — | DEC-03-01 |
 
 ### S5
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [DEC-05-01](../work/DEC-05-01.md) | Portfolio Auto-Discovery, Persistent Focus Bar, Local IDE Focus, Dashboard UX/Perf (Kanban/Overview/Recap v2/Graphs) & Sync | todo | — | — | — | — | DEC-01-03, DEC-02-03, DEC-04-01 |
+| [DEC-05-01](../work/DEC-05-01.md) | Portfolio Auto-Discovery, Persistent Focus Bar, Local IDE Focus, Dashboard UX/Perf (Kanban/Overview/Recap v2/Graphs) & Sync | done | — | — | — | — | DEC-01-03, DEC-02-03, DEC-04-01 |

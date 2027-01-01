@@ -4,12 +4,7 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [DEC-02-04](../work/DEC-02-04.md) — K8s operator-selected LLM key flags & opt-in scoped :443 egress
-- [DEC-03-01](../work/DEC-03-01.md) — Multi-IDE Safety & Self-Trust (C-01..C-13), Codex Activation Matrix & Client-Scoped Rule Provenance
+_None._
 
 ## In progress
 
@@ -25,46 +20,8 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-7 cards: DEC-00-01 (todo) → DEC-01-01 (todo) → DEC-01-02 (todo) → DEC-01-03 (todo) → DEC-02-01 (todo) → DEC-02-03 (todo) → DEC-05-01 (todo)
+_No open cards._
 
 ## Graph (open cards only; done and dropped cards omitted)
 
-```mermaid
-graph TD
-  classDef todo fill:#ffffff,stroke:#888888
-  classDef in_progress fill:#dbeafe,stroke:#1d4ed8
-  classDef blocked fill:#fee2e2,stroke:#b91c1c
-  classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    DEC_00_01["DEC-00-01 · Pure evaluate_decision_gate (3,072 states) & live-exported…"]:::todo
-    DEC_01_01["DEC-01-01 · DecisionsEngine SPI, 3-stage scrub_with_placeholders, Deter…"]:::todo
-    DEC_01_02["DEC-01-02 · cns_llm_router.call_decision_api(), cns_finops pricing & UT…"]:::todo
-    DEC_01_03["DEC-01-03 · Neutral Extension SPI v1.5 (register_decision_providers & r…"]:::todo
-  end
-  subgraph stage_S2 [S2]
-    DEC_02_01["DEC-02-01 · Wire cns_micro_swarm.py closed-ended primitives to Decision…"]:::todo
-    DEC_02_02["DEC-02-02 · Wire cns_email_cos.py inbox triage (contains_free_text_exte…"]:::todo
-    DEC_02_03["DEC-02-03 · Wire Shadow-Mode semantic sweeps (C3-C7) + Handbook #62 + 1…"]:::todo
-    DEC_02_04["DEC-02-04 · K8s operator-selected LLM key flags & opt-in scoped :443 eg…"]:::todo
-  end
-  subgraph stage_S3 [S3]
-    DEC_03_01["DEC-03-01 · Multi-IDE Safety & Self-Trust (C-01..C-13), Codex Activatio…"]:::todo
-  end
-  subgraph stage_S4 [S4]
-    DEC_04_01["DEC-04-01 · 5.5M-File Hyperscale Perf: Pruned Walker, Persistent SQLite…"]:::todo
-  end
-  subgraph stage_S5 [S5]
-    DEC_05_01["DEC-05-01 · Portfolio Auto-Discovery, Persistent Focus Bar, Local IDE F…"]:::todo
-  end
-  DEC_00_01 --> DEC_01_01
-  DEC_01_01 --> DEC_01_02
-  DEC_01_02 --> DEC_01_03
-  DEC_01_03 --> DEC_02_01
-  DEC_01_03 --> DEC_02_02
-  DEC_02_01 --> DEC_02_03
-  DEC_02_02 --> DEC_02_03
-  DEC_03_01 --> DEC_04_01
-  DEC_01_03 --> DEC_05_01
-  DEC_02_03 --> DEC_05_01
-  DEC_04_01 --> DEC_05_01
-```
+_No open cards._
