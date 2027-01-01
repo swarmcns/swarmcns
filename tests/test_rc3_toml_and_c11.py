@@ -417,11 +417,26 @@ def test_c11_upgrade_hint_is_always_cwd_independent(
     assert hint_global == f"python3 {global_installer.resolve()} --upgrade"
     assert "python3 scripts/" not in hint_global
 
-    # Case 2: ~/.cns/trusted without install_global.py -> pip fallback.
+    # Case 2: ~/.cns/trusted with runtime.json source_dir -> uses source_dir/scripts/install_global.py.
     global_installer.rename(fake_trusted / "scripts" / "install_global.py.bak")
+    fake_source = tmp_path / "swarmcns_src"
+    (fake_source / "scripts").mkdir(parents=True)
+    (fake_source / "scripts" / "install_global.py").write_text("# src global installer\n", encoding="utf-8")
+    (fake_source / "scripts" / "install.py").write_text("# src local installer\n", encoding="utf-8")
+    pin_path = tmp_path / ".cns" / "runtime.json"
+    pin_path.write_text(
+        json.dumps({"runtime_python": sys.executable, "source_dir": str(fake_source)}),
+        encoding="utf-8",
+    )
+    hint_global_src = cns_config._detect_runtime_upgrade_hint(repo)
+    assert hint_global_src == f"python3 {(fake_source / 'scripts' / 'install_global.py').resolve()} --upgrade"
+    assert "python3 scripts/" not in hint_global_src
+
+    # Case 2b: ~/.cns/trusted without runtime.json source_dir -> matches cns_doctor.py:6181 (never pip).
+    pin_path.unlink()
     hint_global_fallback = cns_config._detect_runtime_upgrade_hint(repo)
-    assert hint_global_fallback == "pip install --upgrade swarmcns"
-    assert "python3 scripts/" not in hint_global_fallback
+    assert hint_global_fallback == "python3 /path/to/swarmcns/scripts/install_global.py --upgrade"
+    assert "pip install" not in hint_global_fallback
 
     # Case 3: vendored with install.py present -> absolute path.
     vend_repo = tmp_path / "vend_repo"
@@ -434,11 +449,90 @@ def test_c11_upgrade_hint_is_always_cwd_independent(
     assert hint_vend == f"python3 {local_installer.resolve()} --destination {vend_repo.resolve()} --upgrade"
     assert "python3 scripts/" not in hint_vend
 
-    # Case 4: vendored without install.py -> pip fallback.
+    # Case 4: vendored via ~/.cns/trusted with runtime.json source_dir -> uses source_dir/scripts/install.py.
     local_installer.rename(fake_trusted / "scripts" / "install.py.bak")
+    pin_path.write_text(
+        json.dumps({"runtime_python": sys.executable, "source_dir": str(fake_source)}),
+        encoding="utf-8",
+    )
+    hint_vend_src = cns_config._detect_runtime_upgrade_hint(vend_repo)
+    assert hint_vend_src == f"python3 {(fake_source / 'scripts' / 'install.py').resolve()} --destination {vend_repo.resolve()} --upgrade"
+
+    # Case 4b: vendored without install.py or source_dir -> install.py placeholder (never pip).
+    pin_path.unlink()
     hint_vend_fallback = cns_config._detect_runtime_upgrade_hint(vend_repo)
-    assert hint_vend_fallback == "pip install --upgrade swarmcns"
-    assert "python3 scripts/" not in hint_vend_fallback
+    assert hint_vend_fallback == f"python3 /path/to/swarmcns/scripts/install.py --destination {vend_repo.resolve()} --upgrade"
+    assert "pip install" not in hint_vend_fallback
+
+    # Case 5: genuine pip site-packages install on CLI repo -> pip install -U swarmcns.
+    fake_site = tmp_path / "venv" / "lib" / "python3.12" / "site-packages" / "swarmcns_pkg"
+    fake_site.mkdir(parents=True)
+    monkeypatch.setattr(cns_config, "__file__", str(fake_site / "cns_config.py"))
+    assert cns_config._detect_runtime_upgrade_hint(repo) == "pip install -U swarmcns"
+
+
+def test_c11_install_global_records_source_dir_and_portable_config_honored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import install_global  # noqa: E402
+
+    prefix = tmp_path / "global_cns"
+    pin_path = install_global.write_runtime_pin(prefix, python_exe=sys.executable)
+    pin_data = json.loads(pin_path.read_text(encoding="utf-8"))
+    assert pin_data["source_dir"] == str(ROOT.resolve())
+
+    # Portable config env var honored by load_repo_config + get_repo_runtime_mode.
+    bare_repo = tmp_path / "bare_portable_repo"
+    bare_repo.mkdir()
+    portable_cfg = tmp_path / "portable_cns_config.yaml"
+    portable_cfg.write_text("repo_id: portable-demo\ntool_path: /opt/cns/framework/epic.py\n", encoding="utf-8")
+    monkeypatch.setenv("PORTABLE_CNS_CONFIG", str(portable_cfg))
+    loaded = cns_config.load_repo_config(repo_root=bare_repo)
+    assert loaded.get("repo_id") == "portable-demo"
+    assert cns_config.get_repo_runtime_mode(bare_repo) == "cli"
+
+
+def test_epic_display_name_memoizes_config_and_invalidates_on_mtime_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "memo_repo"
+    (repo / "cns").mkdir(parents=True)
+    cfg_file = repo / "cns" / "cns_repo_config.yaml"
+    cfg_file.write_text(
+        "repo_id: memo-demo\nepic_id:\n  logical_id_map:\n    custom_folder: EPIC_099_MEM\n",
+        encoding="utf-8",
+    )
+    epic_dir = repo / "specs" / "custom_folder"
+    epic_dir.mkdir(parents=True)
+
+    cns_config._REPO_CONFIG_CACHE.clear()
+    cns_config._EPIC_ID_CFG_CACHE.clear()
+
+    resolve_calls = 0
+    orig_resolve = cns_config.resolve_repo_config_file
+
+    def _counting_resolve(repo_root: Path | str) -> Path | None:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return orig_resolve(repo_root)
+
+    monkeypatch.setattr(cns_config, "resolve_repo_config_file", _counting_resolve)
+
+    with cns_config.bind_repo_root(repo):
+        for _ in range(50):
+            assert cns_config.epic_display_name(epic_dir) == "EPIC_099_MEM"
+        # Only resolved on the first miss (load_config + cache population), never 50x.
+        assert resolve_calls <= 2
+
+        # Live policy edit on disk immediately invalidates via mtime/size change.
+        cfg_file.write_text(
+            "repo_id: memo-demo\nepic_id:\n  logical_id_map:\n    custom_folder: EPIC_100_NEW\n  extra_padding: true\n",
+            encoding="utf-8",
+        )
+        assert cns_config.epic_display_name(epic_dir) == "EPIC_100_NEW"
 
 
 def test_c11_check_for_upgrades_wrapper_repo_and_swarmcns_notice_heading(

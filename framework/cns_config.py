@@ -498,6 +498,63 @@ def load_config(
     return _CONFIG
 
 
+_ORIG_LOAD_CONFIG = load_config
+_EPIC_ID_CFG_CACHE: dict[tuple[str, str], tuple[str, int, int, dict[str, Any]]] = {}
+
+
+def _load_epic_id_config() -> dict[str, Any]:
+    """Return ``load_config().get('epic_id') or {}`` via an mtime/size-keyed fast cache.
+
+    Avoids re-resolving ``cns_repo_config.yaml`` thousands of times inside hot
+    ``epic_display_name()`` / ``logical_epic_id()`` loops while preserving live
+    policy invalidation on file edits, ``bind_repo_root()`` switches,
+    ``PORTABLE_CNS_CONFIG`` changes, ``_REPO_CONFIG_CACHE.clear()``, and test
+    monkeypatches of ``load_config``.
+    """
+    if load_config is not _ORIG_LOAD_CONFIG:
+        return load_config().get("epic_id") or {}
+    env_cfg = get_env(CONFIG_ENV_VAR, LEGACY_CONFIG_ENV_VAR) or ""
+    bound_root = _BOUND_REPO_ROOT.get()
+    if not env_cfg and bound_root is None and _CONFIG is not None:
+        return _CONFIG.get("epic_id") or {}
+    cache_key = (env_cfg, str(bound_root) if bound_root is not None else "")
+    entry = _EPIC_ID_CFG_CACHE.get(cache_key)
+    cache_valid = bool(_REPO_CONFIG_CACHE) if (bound_root is not None and not env_cfg) else True
+    if entry is not None and cache_valid:
+        cfg_path_str, cached_mtime_ns, cached_size, cached_epic_id_cfg = entry
+        try:
+            st = os.stat(cfg_path_str)
+            if int(st.st_mtime_ns) == cached_mtime_ns and int(st.st_size) == cached_size:
+                return cached_epic_id_cfg
+        except OSError:
+            pass
+    full_cfg = load_config()
+    epic_id_cfg = full_cfg.get("epic_id") or {}
+    cfg_p: Path | None = None
+    if env_cfg:
+        cand = Path(env_cfg).expanduser().resolve()
+        if cand.is_file():
+            cfg_p = cand
+    elif bound_root is not None:
+        cfg_p = resolve_repo_config_file(bound_root)
+    else:
+        cand = config_path()
+        if cand.is_file():
+            cfg_p = cand
+    if cfg_p is not None:
+        try:
+            st = os.stat(cfg_p)
+            _EPIC_ID_CFG_CACHE[cache_key] = (
+                str(cfg_p),
+                int(st.st_mtime_ns),
+                int(st.st_size),
+                epic_id_cfg if isinstance(epic_id_cfg, dict) else {},
+            )
+        except OSError:
+            pass
+    return epic_id_cfg if isinstance(epic_id_cfg, dict) else {}
+
+
 def get_repo_runtime_mode(
     repo_root: Path | str,
     cfg: dict[str, Any] | None = None,
@@ -515,6 +572,12 @@ def get_repo_runtime_mode(
     if (root / "cns" / "epic.py").is_file() or (root / "eos" / "epic.py").is_file():
         return "vendored"
     cfg_file = resolve_repo_config_file(root)
+    if cfg_file is None:
+        env = get_env(CONFIG_ENV_VAR, LEGACY_CONFIG_ENV_VAR)
+        if env:
+            env_path = Path(env).expanduser().resolve()
+            if env_path.is_file():
+                cfg_file = env_path
     if cfg_file is not None:
         if cfg_file.parent == root / "framework" and (root / "framework" / "epic.py").is_file():
             return "vendored"
@@ -580,22 +643,59 @@ def parse_semver_tuple(raw: Any) -> tuple[int, int, int, int, str]:
     return (major, minor, patch, 1, "")
 
 
+def _read_trusted_source_dir(here_path: Path) -> Path | None:
+    """Read ``source_dir`` from ``<prefix>/runtime.json`` for a ``~/.cns/trusted`` runtime."""
+    trusted_dir: Path | None = None
+    for parent in here_path.parents:
+        if parent.name == "trusted":
+            trusted_dir = parent
+            break
+    if trusted_dir is None:
+        return None
+    pin_path = trusted_dir.parent / "runtime.json"
+    if pin_path.is_symlink() or not pin_path.is_file():
+        return None
+    try:
+        data = json.loads(pin_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_src = data.get("source_dir")
+    if not isinstance(raw_src, str) or not raw_src.strip():
+        return None
+    src_path = Path(raw_src).expanduser().resolve()
+    return src_path if src_path.is_dir() else None
+
+
 def _detect_runtime_upgrade_hint(repo_root: Path, cfg: dict[str, Any] | None = None) -> str:
-    mode = get_repo_runtime_mode(repo_root, cfg)
-    pkg_root = Path(__file__).resolve().parents[1]
+    root = Path(repo_root).expanduser().resolve()
+    mode = get_repo_runtime_mode(root, cfg)
+    here_path = Path(__file__).resolve()
+    pkg_root = here_path.parents[1]
+    here = str(here_path).replace("\\", "/").lower()
+    in_trusted = "/.cns/trusted" in here or "/.eos/trusted" in here
+    source_dir = _read_trusted_source_dir(here_path) if in_trusted else None
     if mode == "vendored":
         installer_cand = pkg_root / "scripts" / "install.py"
         if installer_cand.is_file():
-            return f"python3 {installer_cand} --destination {repo_root} --upgrade"
-        return "pip install --upgrade swarmcns"
-    here = str(Path(__file__).resolve()).replace("\\", "/").lower()
+            return f"python3 {installer_cand} --destination {root} --upgrade"
+        if source_dir is not None:
+            src_installer = source_dir / "scripts" / "install.py"
+            if src_installer.is_file():
+                return f"python3 {src_installer} --destination {root} --upgrade"
+        return f"python3 /path/to/swarmcns/scripts/install.py --destination {root} --upgrade"
     if any(marker in here for marker in ("/.cache/", "/uv/", "/pipx/", "archive-v0")):
         return "uvx swarmcns@latest"
-    if "/.cns/trusted" in here or "/.eos/trusted" in here:
+    if in_trusted:
         global_installer_cand = pkg_root / "scripts" / "install_global.py"
         if global_installer_cand.is_file():
             return f"python3 {global_installer_cand} --upgrade"
-        return "pip install --upgrade swarmcns"
+        if source_dir is not None:
+            src_global_installer = source_dir / "scripts" / "install_global.py"
+            if src_global_installer.is_file():
+                return f"python3 {src_global_installer} --upgrade"
+        return "python3 /path/to/swarmcns/scripts/install_global.py --upgrade"
     return "pip install -U swarmcns"
 
 
@@ -692,6 +792,12 @@ def load_repo_config(path: Path | None = None, *, repo_root: Path | None = None)
     cand = path
     if cand is None and repo_root is not None:
         cand = resolve_repo_config_file(repo_root)
+    if cand is None:
+        env = get_env(CONFIG_ENV_VAR, LEGACY_CONFIG_ENV_VAR)
+        if env:
+            env_path = Path(env).expanduser().resolve()
+            if env_path.is_file():
+                cand = env_path
     if cand is None or not Path(cand).is_file():
         return {}
     try:
@@ -1686,7 +1792,7 @@ def board_config() -> dict[str, Any]:
 
 
 def logical_epic_id(folder: Path) -> str | None:
-    cfg = load_config().get("epic_id") or {}
+    cfg = _load_epic_id_config()
     mapping = cfg.get("logical_id_map") or {}
     if folder.name in mapping:
         return str(mapping[folder.name])
@@ -1704,7 +1810,7 @@ def logical_epic_id(folder: Path) -> str | None:
 def folder_matches_epic_id(root: Path, epic_id: str) -> bool:
     if root.name == epic_id or root.name.startswith(epic_id + "_"):
         return True
-    cfg = load_config().get("epic_id") or {}
+    cfg = _load_epic_id_config()
     if not cfg.get("allow_lowercase_folder"):
         return False
     logical = logical_epic_id(root)

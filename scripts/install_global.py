@@ -380,6 +380,7 @@ def write_runtime_pin(
     *,
     python_exe: str | None = None,
     entry_point_group: str = PLUGIN_ENTRY_POINT_GROUP,
+    source_dir: Path | str | None = None,
 ) -> Path:
     """Atomically persist ``<prefix>/runtime.json`` (``0o600``) pinning the global Python runtime."""
     base = _resolve_global_prefix(prefix)
@@ -394,10 +395,14 @@ def write_runtime_pin(
         if info is not None
         else (f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
     )
+    resolved_source_dir = (
+        Path(source_dir).expanduser().resolve() if source_dir is not None else ROOT.resolve()
+    )
     payload: dict[str, Any] = {
         "schema_version": RUNTIME_PIN_SCHEMA_VERSION,
         "runtime_python": py,
         "python_version": py_ver,
+        "source_dir": str(resolved_source_dir),
         "selected_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "entry_point_group": str(entry_point_group or PLUGIN_ENTRY_POINT_GROUP),
     }
