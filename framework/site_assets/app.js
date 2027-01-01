@@ -36285,12 +36285,24 @@ cns board search "SummaryRecord"</code></pre>
       sel.appendChild(wOpt);
     }
     const epics = getSortedEpics((SNAP && SNAP.epics) || [], "newest");
+    let hasDesiredEpic = false;
     epics.slice(0, 40).forEach((ep) => {
       if (!ep || !ep.id) return;
+      const val = `epic:${ep.id}`;
+      if (val === desired) hasDesiredEpic = true;
       const opt = _makeSafeEl("option", "", `${t("recap.scope_epic_prefix")}: ${ep.id}${ep.title ? " — " + String(ep.title).slice(0, 32) : ""}`);
-      opt.value = `epic:${ep.id}`;
+      opt.value = val;
       sel.appendChild(opt);
     });
+    if (desired.startsWith("epic:") && !hasDesiredEpic && tgt.epic) {
+      const extraEp = epics.find((ep) => ep && ep.id && `epic:${ep.id}` === desired);
+      const extraLabel = extraEp
+        ? `${t("recap.scope_epic_prefix")}: ${extraEp.id}${extraEp.title ? " — " + String(extraEp.title).slice(0, 32) : ""}`
+        : `${t("recap.scope_epic_prefix")}: ${String(tgt.epic)}`;
+      const extraOpt = _makeSafeEl("option", "", extraLabel);
+      extraOpt.value = desired;
+      sel.appendChild(extraOpt);
+    }
     sel.value = desired;
   }
 
@@ -36310,7 +36322,11 @@ cns board search "SummaryRecord"</code></pre>
     const stemMatch = target.match(/([^/\\]+)\.md$/i);
     const stem = stemMatch ? stemMatch[1] : "";
     const targetParts = target.includes("/") ? target.split("/").filter(Boolean) : [];
-    const targetEpic = String(lnk.epic_id || lnk.epic || (targetParts.length === 2 ? targetParts[0] : "")).trim();
+    const epicPathMatch = target.match(/(?:^|\/)([^/\\]+)\/(?:_cns|_eos)\/work\/[^/\\]+\.md$/i);
+    const inferredPathEpic = epicPathMatch ? epicPathMatch[1] : "";
+    const targetEpic = String(
+      lnk.epic_id || lnk.epic || inferredPathEpic || (targetParts.length === 2 ? targetParts[0] : "")
+    ).trim();
     const targetCard = targetParts.length === 2 ? targetParts[1] : target;
     closeRecapDrawer();
     if (kind === "attention" || target === "cns attention") {
@@ -36329,16 +36345,17 @@ cns board search "SummaryRecord"</code></pre>
         const itId = String(it.id || "");
         const itEpic = String(it.epic_id || "");
         const itRel = String(it.rel_path || "");
-        if (target && (itUid === target || itRel === target)) return true;
+        const itPath = String(it.path || "");
+        if (target && (itUid === target || itRel === target || itPath === target)) return true;
         if (targetEpic && targetCard && itEpic.toUpperCase() === targetEpic.toUpperCase() && itId.toUpperCase() === targetCard.toUpperCase()) return true;
         if (label && itId && itId.toUpperCase() === label.toUpperCase()) {
           if (!targetEpic || itEpic.toUpperCase() === targetEpic.toUpperCase()) return true;
         }
-        if (stem) {
+        if (stem && (!targetEpic || itEpic.toUpperCase() === targetEpic.toUpperCase())) {
           if (itId.toUpperCase() === stem.toUpperCase()) return true;
           if (itUid.toUpperCase().endsWith(`/${stem.toUpperCase()}`)) return true;
         }
-        if (target && itId.toUpperCase() === target.toUpperCase()) return true;
+        if (target && (!targetEpic || itEpic.toUpperCase() === targetEpic.toUpperCase()) && itId.toUpperCase() === target.toUpperCase()) return true;
         return false;
       });
       if (hit) {

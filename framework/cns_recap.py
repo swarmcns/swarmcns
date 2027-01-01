@@ -257,6 +257,21 @@ def _effective_exclude_private(viewer: Any, exclude_private: bool) -> bool:
     return False
 
 
+def _exclude_local_private(viewer: Any, exclude_private: bool) -> bool:
+    """Return True iff ``local_private`` paths and unlabelled local entries must be hidden.
+
+    Unlike :func:`_effective_exclude_private` (which stays False for viewers
+    holding ``repo_private`` or ``mount:*`` scopes), this returns True whenever
+    ``viewer`` lacks ``local_private`` clearance so ``.cns-local/private/*``,
+    ``.eos-local/private/*``, ``.private-provenance``, and ``internal/private/*``
+    paths and unlabelled local-private presence/ambient/board entries never leak.
+    """
+    return bool(
+        _effective_exclude_private(viewer, exclude_private)
+        or (viewer is not None and not viewer.can_see("local_private"))
+    )
+
+
 def _load_board() -> Any | None:
     try:
         import cns_board as _cb  # type: ignore[import-not-found]
@@ -468,6 +483,7 @@ def _scan_epics_with_isolation(
     epics without ever leaking their IDs, titles, or paths.
     """
     eff_excl = _effective_exclude_private(viewer, exclude_private)
+    excl_local_priv = _exclude_local_private(viewer, exclude_private)
     em = _load_epic_mod(epic_mod)
     seen_dirs: set[Path] = set()
     raw_dirs: list[tuple[Path, str]] = []
@@ -583,7 +599,7 @@ def _scan_epics_with_isolation(
                 updated_ep = 0.0
         if not updated_str and updated_ep > 0.0:
             updated_str = datetime.fromtimestamp(updated_ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if eff_excl and _is_private_path(rel_dir):
+        if excl_local_priv and _is_private_path(rel_dir):
             hidden_ids.add(eid.upper())
             hidden_ids.add(ep_dir.name.upper())
             continue
@@ -625,6 +641,7 @@ def _parse_cards_for_epic(
     exclude_private: bool = False,
 ) -> list[dict[str, Any]]:
     eff_excl = _effective_exclude_private(viewer, exclude_private)
+    excl_local_priv = _exclude_local_private(viewer, exclude_private)
     work_dir = ep["meta_dir"] / "work"
     if not work_dir.is_dir() or work_dir.is_symlink():
         return []
@@ -653,7 +670,7 @@ def _parse_cards_for_epic(
         owns = [
             _scrub_snippet(p, max_len=100)
             for p in owns_raw
-            if str(p or "").strip() and (not eff_excl or not _is_private_path(p))
+            if str(p or "").strip() and (not excl_local_priv or not _is_private_path(p))
         ]
         evidence_raw = fm.get("evidence") or []
         if isinstance(evidence_raw, str):
@@ -661,7 +678,7 @@ def _parse_cards_for_epic(
         evidence = [str(x).strip() for x in evidence_raw if str(x or "").strip()]
         neg_memories = _extract_negative_memory_lines(body)
         rel_card = _rel_posix(root, md)
-        if eff_excl and _is_private_path(rel_card):
+        if excl_local_priv and _is_private_path(rel_card):
             continue
         cards.append(
             {
@@ -884,11 +901,12 @@ def _load_presence_records(
     exclude_private: bool = False,
 ) -> list[dict[str, Any]]:
     eff_excl = _effective_exclude_private(viewer, exclude_private)
+    excl_local_priv = _exclude_local_private(viewer, exclude_private)
     rows: list[dict[str, Any]] = []
     cb = _load_board()
     if cb is not None and callable(getattr(cb, "list_presence", None)):
         try:
-            rows = list(cb.list_presence(root, include_inactive=True, exclude_private=eff_excl) or [])
+            rows = list(cb.list_presence(root, include_inactive=True, exclude_private=excl_local_priv) or [])
         except Exception:  # noqa: BLE001
             rows = []
     if not rows:
@@ -936,7 +954,7 @@ def _load_presence_records(
         )
         if hidden_re is not None and any(_text_mentions_hidden(v, hidden_re) for v in (*check_fields, *raw_paths)):
             continue
-        if eff_excl and any(_is_private_path(v) for v in (*check_fields, *raw_paths)):
+        if excl_local_priv and any(_is_private_path(v) for v in (*check_fields, *raw_paths)):
             continue
         safe_paths = [_scrub_snippet(p, max_len=100) for p in raw_paths if str(p or "").strip()]
         sid = str(rec.get("session_id") or rec.get("key") or rec.get("agent") or "").strip()
@@ -972,6 +990,7 @@ def _load_ambient_sessions(
     exclude_private: bool = False,
 ) -> list[dict[str, Any]]:
     eff_excl = _effective_exclude_private(viewer, exclude_private)
+    excl_local_priv = _exclude_local_private(viewer, exclude_private)
     bdir = cns_config.resolve_repo_state_dir(root, ".cns-board", ".eos-board")
     amb_path = bdir / "ambient.json"
     txt = _spi_read_text(root, amb_path)
@@ -1020,7 +1039,7 @@ def _load_ambient_sessions(
         )
         if hidden_re is not None and any(_text_mentions_hidden(v, hidden_re) for v in (*check_fields, *raw_paths)):
             continue
-        if eff_excl and any(_is_private_path(v) for v in (*check_fields, *raw_paths)):
+        if excl_local_priv and any(_is_private_path(v) for v in (*check_fields, *raw_paths)):
             continue
         safe_paths = list(dict.fromkeys(_scrub_snippet(p, max_len=100) for p in raw_paths if str(p or "").strip()))
         ts_val = rec.get("last_seen") or rec.get("updated_at") or rec.get("heartbeat_at") or ""
@@ -1056,6 +1075,7 @@ def _load_board_messages(
     limit: int = 80,
 ) -> list[dict[str, Any]]:
     eff_excl = _effective_exclude_private(viewer, exclude_private)
+    excl_local_priv = _exclude_local_private(viewer, exclude_private)
     msgs: list[dict[str, Any]] = []
     cb = _load_board()
     if cb is not None and callable(getattr(cb, "collect_board_snapshot", None)):
@@ -1107,7 +1127,7 @@ def _load_board_messages(
         raw_msg = str(row.get("message") or row.get("summary") or "")
         if _text_mentions_hidden(raw_msg, hidden_re) or _text_mentions_hidden(row.get("card"), hidden_re):
             continue
-        if eff_excl and _is_private_path(raw_msg):
+        if excl_local_priv and _is_private_path(raw_msg):
             continue
         ts_val = str(row.get("ts") or row.get("created_at") or "").strip()
         out.append(
@@ -1418,6 +1438,7 @@ def build_human_recap(
     """
     root = _resolve_repo_root(repo_root)
     eff_excl = _effective_exclude_private(viewer, exclude_private)
+    excl_local_priv = _exclude_local_private(viewer, exclude_private)
     eff_max_lines = max(6, min(int(max_lines or DEFAULT_MAX_LINES), 200))
     viewer_can_priv = (viewer is None) or bool(viewer.can_see("local_private"))
 
@@ -1433,9 +1454,22 @@ def build_human_recap(
     ambient = _load_ambient_sessions(root, hidden_epic_ids, viewer=viewer, exclude_private=eff_excl)
     board_msgs = _load_board_messages(root, hidden_epic_ids, viewer=viewer, exclude_private=eff_excl, limit=80)
 
-    def _gate_check(*, target_is_private: bool, scope_matches: bool) -> str:
+    def _gate_check(
+        *,
+        target_is_private: bool,
+        scope_matches: bool,
+        target_scopes: Any = None,
+    ) -> str:
+        eff_can_see_target = viewer_can_priv
+        if viewer is not None and target_scopes is not None:
+            norm_scopes = {
+                _normalize_item_scope(raw_scope=sc, default="public")
+                for sc in target_scopes
+                if sc
+            }
+            eff_can_see_target = all(bool(viewer.can_see(sc)) for sc in norm_scopes) if norm_scopes else True
         return evaluate_recap_and_brief_gate(
-            viewer_can_see_private=viewer_can_priv,
+            viewer_can_see_private=eff_can_see_target,
             exclude_private=bool(exclude_private),
             target_is_private=target_is_private,
             scope_matches=scope_matches,
@@ -1485,17 +1519,21 @@ def build_human_recap(
                 full=full,
                 max_lines=eff_max_lines,
             )
-        target_priv = any(s.get("scope_id") == "local_private" for s in matched_sessions) or any(
-            e.get("scope_id") == "local_private" for e in session_epics
-        )
+        sess_target_scopes = {
+            _normalize_item_scope(raw_scope=s.get("scope_id"), default="public") for s in matched_sessions
+        } | {
+            _normalize_item_scope(raw_scope=e.get("scope_id"), default="public") for e in session_epics
+        }
+        target_priv = any(sc != "public" for sc in sess_target_scopes)
         scope_ok = all(
-            _viewer_allows_scope(viewer, s.get("scope_id") or "public", exclude_private=eff_excl)
-            for s in matched_sessions
-        ) and all(
-            _viewer_allows_scope(viewer, e.get("scope_id") or "public", exclude_private=eff_excl)
-            for e in session_epics
+            _viewer_allows_scope(viewer, sc, exclude_private=eff_excl)
+            for sc in sess_target_scopes
         )
-        gate_decision = _gate_check(target_is_private=target_priv, scope_matches=scope_ok)
+        gate_decision = _gate_check(
+            target_is_private=target_priv,
+            scope_matches=scope_ok,
+            target_scopes=sess_target_scopes,
+        )
         if gate_decision != "allow_recap":
             return _empty_opaque_recap(
                 root,
@@ -1540,7 +1578,11 @@ def build_human_recap(
         ]
         if not ep_hit and not sess_hits and not thread_hits:
             target_is_hidden = _text_mentions_hidden(clean_ws, hidden_re) or clean_ws.upper() in hidden_epic_ids
-            _gate_check(target_is_private=target_is_hidden, scope_matches=not target_is_hidden)
+            _gate_check(
+                target_is_private=target_is_hidden,
+                scope_matches=not target_is_hidden,
+                target_scopes={"local_private"} if target_is_hidden else set(),
+            )
             return _empty_opaque_recap(
                 root,
                 scope_type=scope_type,
@@ -1550,17 +1592,21 @@ def build_human_recap(
                 full=full,
                 max_lines=eff_max_lines,
             )
-        target_priv = (
-            (ep_hit is not None and ep_hit.get("scope_id") == "local_private")
-            or any(s.get("scope_id") == "local_private" for s in sess_hits)
-            or any(m.get("scope_id") == "local_private" for m in thread_hits)
+        ws_target_scopes: set[str] = set()
+        if ep_hit is not None:
+            ws_target_scopes.add(_normalize_item_scope(raw_scope=ep_hit.get("scope_id"), default="public"))
+        ws_target_scopes.update(_normalize_item_scope(raw_scope=s.get("scope_id"), default="public") for s in sess_hits)
+        ws_target_scopes.update(_normalize_item_scope(raw_scope=m.get("scope_id"), default="public") for m in thread_hits)
+        target_priv = any(sc != "public" for sc in ws_target_scopes)
+        scope_ok = all(
+            _viewer_allows_scope(viewer, sc, exclude_private=eff_excl)
+            for sc in ws_target_scopes
         )
-        scope_ok = (
-            (ep_hit is None or _viewer_allows_scope(viewer, ep_hit.get("scope_id") or "public", exclude_private=eff_excl))
-            and all(_viewer_allows_scope(viewer, s.get("scope_id") or "public", exclude_private=eff_excl) for s in sess_hits)
-            and all(_viewer_allows_scope(viewer, m.get("scope_id") or "public", exclude_private=eff_excl) for m in thread_hits)
+        gate_decision = _gate_check(
+            target_is_private=target_priv,
+            scope_matches=scope_ok,
+            target_scopes=ws_target_scopes,
         )
-        gate_decision = _gate_check(target_is_private=target_priv, scope_matches=scope_ok)
         if gate_decision != "allow_recap":
             return _empty_opaque_recap(
                 root,
@@ -1589,7 +1635,11 @@ def build_human_recap(
         )
         if hit is None:
             target_is_hidden = req_epic.upper() in hidden_epic_ids
-            _gate_check(target_is_private=target_is_hidden, scope_matches=False)
+            _gate_check(
+                target_is_private=target_is_hidden,
+                scope_matches=False,
+                target_scopes={"local_private"} if target_is_hidden else set(),
+            )
             return _empty_opaque_recap(
                 root,
                 scope_type=scope_type,
@@ -1599,9 +1649,14 @@ def build_human_recap(
                 full=full,
                 max_lines=eff_max_lines,
             )
-        target_priv = hit.get("scope_id") == "local_private"
-        scope_ok = _viewer_allows_scope(viewer, hit.get("scope_id") or "public", exclude_private=eff_excl)
-        gate_decision = _gate_check(target_is_private=target_priv, scope_matches=scope_ok)
+        hit_scope = _normalize_item_scope(raw_scope=hit.get("scope_id"), default="public")
+        target_priv = hit_scope != "public"
+        scope_ok = _viewer_allows_scope(viewer, hit_scope, exclude_private=eff_excl)
+        gate_decision = _gate_check(
+            target_is_private=target_priv,
+            scope_matches=scope_ok,
+            target_scopes={hit_scope},
+        )
         if gate_decision != "allow_recap":
             return _empty_opaque_recap(
                 root,
@@ -1657,14 +1712,14 @@ def build_human_recap(
                         artifact_paths.append(p)
                 if c["evidence"]:
                     ev_clean = _scrub_snippet(c["evidence"][-1], max_len=80)
-                    if not _text_mentions_hidden(ev_clean, hidden_re) and (not eff_excl or not _is_private_path(ev_clean)):
+                    if not _text_mentions_hidden(ev_clean, hidden_re) and (not excl_local_priv or not _is_private_path(ev_clean)):
                         receipts.append({"card": c["id"], "epic": ep["id"], "evidence": ev_clean})
             state_rel = _rel_posix(root, ep["meta_dir"] / "STATE.md")
-            if state_rel and (not eff_excl or not _is_private_path(state_rel)):
-                drilldown_links.append({"label": f"{ep['id']} STATE", "target": state_rel, "kind": "state"})
+            if state_rel and (not excl_local_priv or not _is_private_path(state_rel)):
+                drilldown_links.append({"label": f"{ep['id']} STATE", "target": state_rel, "kind": "state", "epic": ep["id"]})
             dec_rel = _rel_posix(root, ep["meta_dir"] / "DECISIONS.md")
-            if dec_rel and (ep["meta_dir"] / "DECISIONS.md").is_file() and (not eff_excl or not _is_private_path(dec_rel)):
-                drilldown_links.append({"label": f"{ep['id']} DECISIONS", "target": dec_rel, "kind": "decisions"})
+            if dec_rel and (ep["meta_dir"] / "DECISIONS.md").is_file() and (not excl_local_priv or not _is_private_path(dec_rel)):
+                drilldown_links.append({"label": f"{ep['id']} DECISIONS", "target": dec_rel, "kind": "decisions", "epic": ep["id"]})
 
     selected_card_ids_upper = {str(c.get("id") or "").upper() for c in all_cards if c.get("id")}
 
@@ -1686,7 +1741,7 @@ def build_human_recap(
     # Session owned paths
     for s in selected_sessions:
         for p in s.get("owns_paths") or []:
-            if p not in artifact_paths and (not eff_excl or not _is_private_path(p)):
+            if p not in artifact_paths and (not excl_local_priv or not _is_private_path(p)):
                 artifact_paths.append(p)
 
     # Open Owner Attention (strictly scoped to matched epic/session/thread)
@@ -1760,7 +1815,7 @@ def build_human_recap(
             continue
         if _mentions_hidden(d.get("summary")) or _mentions_hidden(d.get("why")) or _mentions_hidden(d.get("epic")) or _mentions_hidden(d.get("ref")):
             continue
-        if eff_excl and _is_private_path(d.get("ref")):
+        if excl_local_priv and _is_private_path(d.get("ref")):
             continue
         seen_dec_ids.add(d["id"])
         dedup_decs.append(d)
@@ -1769,7 +1824,7 @@ def build_human_recap(
 
     risk_records = [
         r for r in risk_records
-        if not _mentions_hidden(r.get("summary")) and not _mentions_hidden(r.get("ref")) and (not eff_excl or not _is_private_path(r.get("ref")))
+        if not _mentions_hidden(r.get("summary")) and not _mentions_hidden(r.get("ref")) and (not excl_local_priv or not _is_private_path(r.get("ref")))
     ]
 
     # Compose Section 1: Goal
@@ -1809,7 +1864,7 @@ def build_human_recap(
     goal_items = [
         _scrub_snippet(g, max_len=140)
         for g in goal_items
-        if not _mentions_hidden(g) and (not eff_excl or not _is_private_path(g))
+        if not _mentions_hidden(g) and (not excl_local_priv or not _is_private_path(g))
     ] or ["No visible goal summary in current scope."]
     receipts = [
         {
@@ -1821,7 +1876,7 @@ def build_human_recap(
         if not _mentions_hidden(rc.get("card"))
         and not _mentions_hidden(rc.get("epic"))
         and not _mentions_hidden(rc.get("evidence"))
-        and (not eff_excl or not _is_private_path(rc.get("evidence")))
+        and (not excl_local_priv or not _is_private_path(rc.get("evidence")))
     ]
 
     # Compose Section 2: Key Decisions & Settled Battles
@@ -1889,14 +1944,14 @@ def build_human_recap(
     frontier_items = [
         _scrub_snippet(f, max_len=125)
         for f in frontier_items
-        if not _mentions_hidden(f) and (not eff_excl or not _is_private_path(f))
+        if not _mentions_hidden(f) and (not excl_local_priv or not _is_private_path(f))
     ] or ["All visible cards complete or idle; run `cns status` for details."]
 
     # Add compact drill-down links for top card / attention / board
     if active_cards:
-        drilldown_links.append({"label": f"Card {active_cards[0]['id']}", "target": active_cards[0]["rel_path"], "kind": "card"})
+        drilldown_links.append({"label": f"Card {active_cards[0]['id']}", "target": active_cards[0]["rel_path"], "kind": "card", "epic": active_cards[0]["epic"]})
     elif ready_cards:
-        drilldown_links.append({"label": f"Card {ready_cards[0]['id']}", "target": ready_cards[0]["rel_path"], "kind": "card"})
+        drilldown_links.append({"label": f"Card {ready_cards[0]['id']}", "target": ready_cards[0]["rel_path"], "kind": "card", "epic": ready_cards[0]["epic"]})
     if risk_records:
         drilldown_links.append({"label": "Owner Attention", "target": "cns attention", "kind": "attention"})
     drilldown_links.append({"label": "Next", "target": next_cmd, "kind": "command"})
@@ -1911,14 +1966,18 @@ def build_human_recap(
             continue
         if _mentions_hidden(raw_lbl) or _mentions_hidden(raw_t):
             continue
-        if eff_excl and (_is_private_path(raw_lbl) or _is_private_path(raw_t)):
+        if excl_local_priv and (_is_private_path(raw_lbl) or _is_private_path(raw_t)):
             continue
         lbl = _scrub_snippet(raw_lbl, max_len=60)
         t = _scrub_snippet(raw_t, max_len=120)
         if not t or t in seen_targets:
             continue
         seen_targets.add(t)
-        dedup_links.append({"label": lbl, "target": t, "kind": str(lnk.get("kind") or "ref")})
+        entry: dict[str, str] = {"label": lbl, "target": t, "kind": str(lnk.get("kind") or "ref")}
+        raw_ep = str(lnk.get("epic") or "").strip()
+        if raw_ep and not _mentions_hidden(raw_ep):
+            entry["epic"] = _scrub_snippet(raw_ep, max_len=60)
+        dedup_links.append(entry)
 
     # Determine effective privacy scope label
     all_scopes = {e["scope_id"] for e in selected_epics} | {s["scope_id"] for s in selected_sessions}

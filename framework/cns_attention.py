@@ -1588,7 +1588,14 @@ def collect_owner_attention(
     """Collect unified 5-category Owner Attention summary honoring PRIV-06 / ViewerContext."""
     root = _load_board().resolve_primary_repo_root(repo_root)
     eff_excl = bool(exclude_private) or (viewer is not None and not viewer.can_see("local_private"))
-    epics = _iter_repo_epic_dirs(root, include_private=not eff_excl, epic_mod=epic_mod)
+    pub_only_excl = bool(exclude_private) or (
+        viewer is not None
+        and (
+            bool(getattr(viewer, "is_static_export", False))
+            or set(getattr(viewer, "visible", ()) or ()).issubset({"public"})
+        )
+    )
+    epics = _iter_repo_epic_dirs(root, include_private=not pub_only_excl, epic_mod=epic_mod)
     terminal_epic_ids = frozenset(
         eid for eid, ep_dir, meta in epics if _is_epic_terminal(root, ep_dir, meta)
     )
@@ -1600,14 +1607,14 @@ def collect_owner_attention(
             epics,
             local_acks,
             viewer=viewer,
-            exclude_private=eff_excl,
+            exclude_private=pub_only_excl,
             epic_mod=epic_mod,
         ),
         "direct_mentions": _collect_direct_mentions(
             root,
             local_acks,
             viewer=viewer,
-            exclude_private=eff_excl,
+            exclude_private=pub_only_excl,
             terminal_epic_ids=terminal_epic_ids,
         ),
         "decisions": _collect_open_decisions(
@@ -1615,7 +1622,7 @@ def collect_owner_attention(
             epics,
             local_acks,
             viewer=viewer,
-            exclude_private=eff_excl,
+            exclude_private=pub_only_excl,
             terminal_epic_ids=terminal_epic_ids,
         ),
         "action_approvals": _collect_action_approvals(root, local_acks, viewer=viewer, exclude_private=eff_excl),
@@ -1624,7 +1631,7 @@ def collect_owner_attention(
             epics,
             local_acks,
             viewer=viewer,
-            exclude_private=eff_excl,
+            exclude_private=pub_only_excl,
         ),
     }
     # Enrich every attention item across all 5 categories with a deterministic Anti-YOLO brief,
@@ -1676,8 +1683,15 @@ def resolve_owner_attention_item(
         return {"ok": False, "error": "empty_item_id", "message": "item_id is required"}
     root = _load_board().resolve_primary_repo_root(repo_root)
     eff_excl = bool(exclude_private) or (viewer is not None and not viewer.can_see("local_private"))
+    pub_only_excl = bool(exclude_private) or (
+        viewer is not None
+        and (
+            bool(getattr(viewer, "is_static_export", False))
+            or set(getattr(viewer, "visible", ()) or ()).issubset({"public"})
+        )
+    )
     cat = str(category or "").strip().lower()
-    snap = collect_owner_attention(root, viewer=viewer, exclude_private=eff_excl, epic_mod=epic_mod)
+    snap = collect_owner_attention(root, viewer=viewer, exclude_private=pub_only_excl, epic_mod=epic_mod)
     hit = next(
         (i for i in snap["items"] if i["id"] == clean_id and (not cat or i["category"] == cat)),
         None,

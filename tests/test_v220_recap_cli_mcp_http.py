@@ -817,3 +817,174 @@ def test_http_rem_edge_rbac_kanban_etag_and_sessions_ok(tmp_path: Path, monkeypa
         assert "x-cns-scopes" in (rbac_hdrs.get("Vary") or "").lower()
     finally:
         srv.server_close()
+
+
+def test_multi_scope_viewer_access_without_local_private(tmp_path: Path) -> None:
+    import cns_attention
+    import cns_recall
+    import cns_storage
+
+    repo = _make_rich_repo(tmp_path, "multiscope_repo")
+
+    # Configure repo_private, mount:finance, and mount:legal epics + streams
+    streams_yaml = repo / "cns" / "streams.yaml"
+    streams_yaml.write_text(
+        streams_yaml.read_text(encoding="utf-8")
+        + "  - id: team\n    title: Team Repo Private\n    visibility: repo_private\n    paths: [specs/EPIC_010_TEM]\n"
+        + "  - id: fin\n    title: Finance Mount\n    scope_id: mount:finance\n    paths: [specs/EPIC_020_FIN]\n"
+        + "  - id: leg\n    title: Legal Mount\n    scope_id: mount:legal\n    paths: [specs/EPIC_030_LEG]\n",
+        encoding="utf-8",
+    )
+    cfg_path = repo / "cns" / "cns_repo_config.yaml"
+    cfg_path.write_text(
+        "schema_version: 1\nprivacy:\n  repo_posture: private_team\n",
+        encoding="utf-8",
+    )
+
+    def _add_scoped_epic(eid: str, title: str, scope_id: str, card_title: str) -> None:
+        ep_dir = repo / "specs" / eid
+        epic_mod.init_epic(ep_dir, eid, title, light=True, scope=f"Scope {eid}")
+        ep = epic_mod.load_epic(ep_dir)
+        epic_mod.new_card(ep, "S1-01", card_title, stage="S1", scope=card_title)
+        emd = ep_dir / "_cns" / "EPIC.md"
+        txt = emd.read_text(encoding="utf-8")
+        parts = txt.split("---", 2)
+        if len(parts) == 3:
+            extra = f"scope_id: {scope_id}\n"
+            if scope_id == "repo_private":
+                extra += "visibility: repo_private\n"
+            emd.write_text(f"---{parts[1]}{extra}---{parts[2]}", encoding="utf-8")
+        cpath = ep_dir / "_cns" / "work" / "S1-01.md"
+        cpath.write_text(
+            cpath.read_text(encoding="utf-8").replace("status: todo", "status: wait-human"),
+            encoding="utf-8",
+        )
+
+    _add_scoped_epic("EPIC_010_TEM", "TeamRepoPrivateEpic", "repo_private", "TeamCardVisible")
+    _add_scoped_epic("EPIC_020_FIN", "FinanceMountEpic", "mount:finance", "FinanceCardVisible")
+    _add_scoped_epic("EPIC_030_LEG", "LegalMountEpic", "mount:legal", "LegalCardDenied")
+
+    # Seed FTS5 session index with finance & legal & local_private markers
+    cns_board.post_message(
+        repo,
+        from_agent="fin-bot",
+        to="@owner",
+        kind="note",
+        epic="EPIC_020_FIN",
+        message="Quarterly ledger reconciliation fin-needle-ok",
+        scope_id="mount:finance",
+    )
+    cns_board.post_message(
+        repo,
+        from_agent="leg-bot",
+        to="@owner",
+        kind="note",
+        epic="EPIC_030_LEG",
+        message="Litigation brief leg-needle-secret",
+        scope_id="mount:legal",
+    )
+    cns_recall.find_sessions(repo, "", rebuild=True)
+    cns_board.clear_caches()
+    epic_mod.clear_path_caches()
+
+    fin_viewer = cns_storage.ViewerContext.create("fin-user", visible={"public", "mount:finance"})
+    team_viewer = cns_storage.ViewerContext.create("team-user", visible={"public", "repo_private"})
+
+    # cns_attention direct: finance sees FinanceCardVisible, NOT LegalCardDenied or EPIC_999_PRV
+    att_fin = cns_attention.collect_owner_attention(repo, viewer=fin_viewer, epic_mod=epic_mod)
+    att_fin_dump = json.dumps(att_fin)
+    assert "FinanceCardVisible" in att_fin_dump
+    assert "LegalCardDenied" not in att_fin_dump
+    assert "ConfidentialVaultSecretCard" not in att_fin_dump
+    assert att_fin["categories"]["action_approvals"] == []
+
+    # HTTP server checks with multi-scope viewer (without local_private)
+    owner_viewer = cns_storage.ViewerContext.create(
+        "local", visible={"public", "repo_private", "local_private", "mount:finance", "mount:legal"}
+    )
+    srv = cns_site.create_live_server(repo, port=0, writable=True, epic_mod=epic_mod, viewer=owner_viewer)
+    try:
+        fin_hdrs = {"X-CNS-Scopes": "public,mount:finance"}
+        team_hdrs = {"X-CNS-Scopes": "public,repo_private"}
+
+        # /api/recap
+        st_fr, fr_body, _ = _dispatch(srv, "GET", "/api/recap?epic=EPIC_020_FIN", headers=fin_hdrs)
+        assert st_fr == 200 and fr_body["found"] is True
+        assert "FinanceCardVisible" in json.dumps(fr_body)
+        assert "repo_root" not in fr_body
+        st_fl, fl_body, _ = _dispatch(srv, "GET", "/api/recap?epic=EPIC_030_LEG", headers=fin_hdrs)
+        assert st_fl == 200 and fl_body["found"] is False
+        st_fp, fp_body, _ = _dispatch(srv, "GET", "/api/recap?epic=EPIC_999_PRV", headers=fin_hdrs)
+        assert st_fp == 200 and fp_body["found"] is False
+
+        st_tr, tr_body, _ = _dispatch(srv, "GET", "/api/recap?epic=EPIC_010_TEM", headers=team_hdrs)
+        assert st_tr == 200 and tr_body["found"] is True
+        assert "TeamCardVisible" in json.dumps(tr_body)
+
+        # /api/workstreams
+        st_fw, fw_body, _ = _dispatch(srv, "GET", "/api/workstreams?limit=20", headers=fin_hdrs)
+        assert st_fw == 200
+        fw_dump = json.dumps(fw_body)
+        assert "EPIC_020_FIN" in fw_dump
+        assert "EPIC_030_LEG" not in fw_dump
+        assert "EPIC_999_PRV" not in fw_dump
+
+        # /api/kanban.json
+        st_fk, fk_body, _ = _dispatch(srv, "GET", "/api/kanban.json?refresh=1", headers=fin_hdrs)
+        assert st_fk == 200
+        fk_ids = {e["id"] for e in fk_body["epics"]}
+        assert "EPIC_020_FIN" in fk_ids
+        assert "EPIC_030_LEG" not in fk_ids
+        assert "EPIC_999_PRV" not in fk_ids
+
+        st_tk, tk_body, _ = _dispatch(srv, "GET", "/api/kanban.json?refresh=1", headers=team_hdrs)
+        assert st_tk == 200
+        tk_ids = {e["id"] for e in tk_body["epics"]}
+        assert "EPIC_010_TEM" in tk_ids
+        assert "EPIC_030_LEG" not in tk_ids
+        assert "EPIC_999_PRV" not in tk_ids
+
+        # /api/sessions/find
+        st_fs, fs_body, _ = _dispatch(srv, "GET", "/api/sessions/find?q=fin-needle-ok", headers=fin_hdrs)
+        assert st_fs == 200 and fs_body["ok"] is True
+        assert "repo_root" not in fs_body
+        assert "fin-needle-ok" in json.dumps(fs_body)
+        st_ls, ls_body, _ = _dispatch(srv, "GET", "/api/sessions/find?q=leg-needle-secret", headers=fin_hdrs)
+        assert st_ls == 200 and ls_body["ok"] is True
+        assert ls_body["matches"] == [] and ls_body["total_matches"] == 0
+
+        # /api/attention
+        st_fa, fa_body, _ = _dispatch(srv, "GET", "/api/attention", headers=fin_hdrs)
+        assert st_fa == 200 and "repo_root" not in fa_body
+        fa_dump = json.dumps(fa_body)
+        assert "FinanceCardVisible" in fa_dump
+        assert "LegalCardDenied" not in fa_dump
+        assert "ConfidentialVaultSecretCard" not in fa_dump
+    finally:
+        srv.server_close()
+
+    # MCP cns_recap & cns_attention_summary with finance / team viewers (no local_private)
+    mcp_fin = cns_mcp.CnsMcpServer(
+        repo, profile="cos", viewer=fin_viewer, allowed_scopes=frozenset({"public", "mount:finance"})
+    )
+    mcp_fin_recap = cns_mcp._tool_recap(mcp_fin, {"epic": "EPIC_020_FIN"})
+    assert mcp_fin_recap["found"] is True
+    assert "FinanceCardVisible" in json.dumps(mcp_fin_recap)
+    assert "repo_root" not in mcp_fin_recap
+    mcp_fin_deny = cns_mcp._tool_recap(mcp_fin, {"epic": "EPIC_030_LEG"})
+    assert mcp_fin_deny["found"] is False
+    mcp_fin_att = cns_mcp._tool_attention_summary(mcp_fin, {})
+    assert "FinanceCardVisible" in json.dumps(mcp_fin_att)
+    assert "LegalCardDenied" not in json.dumps(mcp_fin_att)
+    assert "ConfidentialVaultSecretCard" not in json.dumps(mcp_fin_att)
+    assert "repo_root" not in mcp_fin_att
+
+    mcp_team = cns_mcp.CnsMcpServer(
+        repo, profile="cloud_worker", allowed_scopes=frozenset({"public", "repo_private"})
+    )
+    mcp_team_recap = cns_mcp._tool_recap(mcp_team, {"epic": "EPIC_010_TEM"})
+    assert mcp_team_recap["found"] is True
+    assert "TeamCardVisible" in json.dumps(mcp_team_recap)
+    assert "repo_root" not in mcp_team_recap
+    mcp_team_lp = cns_mcp._tool_recap(mcp_team, {"epic": "EPIC_999_PRV"})
+    assert mcp_team_lp["found"] is False

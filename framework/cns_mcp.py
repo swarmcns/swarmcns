@@ -2871,9 +2871,16 @@ def _discover_nested_epic_dirs(base_dir: Path, resolved_root: Path) -> list[Path
     return found
 
 
-def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], list[Path]]:
-    """Return ``(private_epic_names, private_rel_prefixes, private_epic_dirs)`` including nested ``.eos-local/`` epics."""
+def _collect_private_epic_scope(repo_root: Path, *, viewer: Any = None) -> tuple[set[str], list[str], list[Path]]:
+    """Return ``(private_epic_names, private_rel_prefixes, private_epic_dirs)`` including nested ``.eos-local/`` epics.
+
+    When ``viewer`` is supplied, only epics/paths blocked for ``viewer`` are returned
+    so viewers cleared for ``repo_private`` or ``mount:*`` scopes are not over-scrubbed
+    while ``local_private`` and out-of-scope mounts remain redacted.
+    """
     resolved_root = repo_root.resolve()
+    viewer_hash = str(getattr(viewer, "viewer_clearance_hash", "") or "") if viewer is not None else ""
+    excl_lp_scope = (viewer is None) or (not bool(viewer.can_see("local_private")))
     ps_sig = _mcp_discovery_stat_sig(
         resolved_root,
         include_configured_streams=True,
@@ -2883,6 +2890,7 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
     if ps_sig is not None:
         ps_key = (
             str(resolved_root),
+            viewer_hash,
             ps_sig,
             id(cns_privacy._load_all_configured_streams),
             id(cns_privacy.list_private_streams),
@@ -2922,40 +2930,41 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
         except ValueError:
             pass
 
-    for st in cns_privacy._load_all_configured_streams(resolved_root):
-        if not cns_privacy._has_explicit_local_private_flag(st):
-            continue
-        for rel_p in cns_privacy._stream_paths(st, resolved_root):
-            _add_rel(rel_p)
-            cand = (resolved_root / rel_p).resolve()
-            nested = _discover_nested_epic_dirs(cand, resolved_root)
-            if nested:
-                for nep in nested:
+    if excl_lp_scope:
+        for st in cns_privacy._load_all_configured_streams(resolved_root):
+            if not cns_privacy._has_explicit_local_private_flag(st):
+                continue
+            for rel_p in cns_privacy._stream_paths(st, resolved_root):
+                _add_rel(rel_p)
+                cand = (resolved_root / rel_p).resolve()
+                nested = _discover_nested_epic_dirs(cand, resolved_root)
+                if nested:
+                    for nep in nested:
+                        _add_ep_dir(nep)
+                elif (cand / "_cns").is_dir() or (cand / "_eos").is_dir() or str(st.get("kind") or "") == "epic_stream":
+                    _add_ep_dir(cand)
+                elif cand.name and cand.name.upper().startswith("EPIC_"):
+                    names.add(cand.name)
+
+        for s in cns_privacy.list_private_streams(resolved_root):
+            for sp in s.get("paths") or []:
+                _add_rel(str(sp))
+                cand = (resolved_root / str(sp)).resolve()
+                for nep in _discover_nested_epic_dirs(cand, resolved_root):
                     _add_ep_dir(nep)
-            elif (cand / "_cns").is_dir() or (cand / "_eos").is_dir() or str(st.get("kind") or "") == "epic_stream":
-                _add_ep_dir(cand)
-            elif cand.name and cand.name.upper().startswith("EPIC_"):
-                names.add(cand.name)
+            if s.get("epic_dir"):
+                _add_rel(str(s["epic_dir"]))
+                _add_ep_dir(resolved_root / str(s["epic_dir"]))
 
-    for s in cns_privacy.list_private_streams(resolved_root):
-        for sp in s.get("paths") or []:
-            _add_rel(str(sp))
-            cand = (resolved_root / str(sp)).resolve()
-            for nep in _discover_nested_epic_dirs(cand, resolved_root):
+        try:
+            policy = cns_privacy.load_privacy_policy(resolved_root)
+            priv_root = str(policy.get("private_storage_root") or cns_privacy.DEFAULT_PRIVATE_STORAGE_ROOT)
+        except Exception:  # noqa: BLE001
+            priv_root = cns_privacy.DEFAULT_PRIVATE_STORAGE_ROOT
+        for rel_extra in (priv_root, ".cns-local/streams", ".eos-local/streams", "internal/founder-private"):
+            _add_rel(rel_extra)
+            for nep in _discover_nested_epic_dirs((resolved_root / rel_extra).resolve(), resolved_root):
                 _add_ep_dir(nep)
-        if s.get("epic_dir"):
-            _add_rel(str(s["epic_dir"]))
-            _add_ep_dir(resolved_root / str(s["epic_dir"]))
-
-    try:
-        policy = cns_privacy.load_privacy_policy(resolved_root)
-        priv_root = str(policy.get("private_storage_root") or cns_privacy.DEFAULT_PRIVATE_STORAGE_ROOT)
-    except Exception:  # noqa: BLE001
-        priv_root = cns_privacy.DEFAULT_PRIVATE_STORAGE_ROOT
-    for rel_extra in (priv_root, ".cns-local/streams", ".eos-local/streams", "internal/founder-private"):
-        _add_rel(rel_extra)
-        for nep in _discover_nested_epic_dirs((resolved_root / rel_extra).resolve(), resolved_root):
-            _add_ep_dir(nep)
 
     mnt_ok_ps, mount_scope_roots_ps = _load_mount_scope_roots(resolved_root)
     sidecar_map_ps, sidecar_ok_ps = _load_sidecar_scope_map(resolved_root)
@@ -3049,7 +3058,11 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
                         if ep_eff_sc in (cs_mcp.SCOPE_PUBLIC, cs_mcp.SCOPE_REPO_PRIVATE) and _card_has_local_private_policy(
                             ep_fm, resolved_root, epic_root=ep.root
                         ):
-                            ep_is_priv = True
+                            if excl_lp_scope:
+                                ep_is_priv = True
+                        if viewer is not None and not ep_is_priv:
+                            if ep_eff_sc == _SCOPE_CONFLICT or not bool(viewer.can_see(ep_eff_sc)):
+                                ep_is_priv = True
         if ep_is_priv:
             _add_ep_dir(ep.root)
             ep_id_attr = str(getattr(ep, "epic_id", "") or getattr(ep, "id", "") or "").strip()
@@ -15624,6 +15637,10 @@ def _tool_recap(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     eff_viewer = _resolve_server_viewer(
         server, args, multi_user=sec_ctx["multi_user"], for_write=False
     )
+    pub_only_excl = bool(
+        eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})
+    )
+    excl_local_priv = bool(pub_only_excl or not eff_viewer.can_see("local_private"))
 
     def _clean_opt_id(key: str) -> str | None:
         raw = args.get(key)
@@ -15654,7 +15671,7 @@ def _tool_recap(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
         full=full,
         max_lines=max_lines,
         viewer=eff_viewer,
-        exclude_private=exclude_private,
+        exclude_private=pub_only_excl,
     )
     payload: dict[str, Any] = {
         **recap,
@@ -15662,11 +15679,11 @@ def _tool_recap(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
         "gate_verdict": gate_verdict,
         "outcome_state": "done",
     }
-    if exclude_private:
+    if excl_local_priv:
         payload.pop("repo_root", None)
     out = _scrub_host_paths_obj(payload, server.repo_root)
     if exclude_private:
-        priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
+        priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root, viewer=eff_viewer)
         out = _scrub_private_obj_recursive(out, server.repo_root, priv_ids, priv_rels)
     out["exclude_private"] = exclude_private
     return out
@@ -15680,10 +15697,14 @@ def _tool_attention_summary(server: "EosMcpServer", args: dict[str, Any]) -> dic
     eff_viewer = _resolve_server_viewer(
         server, args, multi_user=sec_ctx["multi_user"], for_write=False
     )
+    pub_only_excl = bool(
+        eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})
+    )
+    excl_local_priv = bool(pub_only_excl or not eff_viewer.can_see("local_private"))
     summary = _cns_att.collect_owner_attention(
         server.repo_root,
         viewer=eff_viewer,
-        exclude_private=exclude_private,
+        exclude_private=pub_only_excl,
     )
     payload: dict[str, Any] = {
         **summary,
@@ -15691,11 +15712,11 @@ def _tool_attention_summary(server: "EosMcpServer", args: dict[str, Any]) -> dic
         "gate_verdict": gate_verdict,
         "outcome_state": "done",
     }
-    if exclude_private:
+    if excl_local_priv:
         payload.pop("repo_root", None)
     out = _scrub_host_paths_obj(payload, server.repo_root)
     if exclude_private:
-        priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
+        priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root, viewer=eff_viewer)
         out = _scrub_private_obj_recursive(out, server.repo_root, priv_ids, priv_rels)
     out["exclude_private"] = exclude_private
     return out

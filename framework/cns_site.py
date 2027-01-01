@@ -14538,11 +14538,14 @@ class _RepoContext:
         recap_mod = _load_cns_recap()
         if recap_mod is None:
             return []
+        pub_only_excl = bool(
+            eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})
+        ) if eff_viewer is not None else bool(eff_excl)
         try:
             res = recap_mod.collect_active_workstreams(
                 self.repo_root,
                 viewer=eff_viewer,
-                exclude_private=eff_excl,
+                exclude_private=pub_only_excl,
                 limit=10,
                 epic_mod=self.epic_mod,
             )
@@ -14593,6 +14596,10 @@ class _RepoContext:
         }
         with cns_config.bind_repo_root(self.repo_root):
             eff_viewer, eff_excl = self._resolve_eff_viewer(viewer)
+            pub_only_excl = bool(
+                eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})
+            )
+            excl_local_priv = bool(pub_only_excl or not eff_viewer.can_see("local_private"))
             req_clearance_hash = str(eff_viewer.viewer_clearance_hash)
             kb_sig = f"{self._compute_kanban_sig(viewer=eff_viewer)}:{int(time.time() // 5)}"
 
@@ -14620,7 +14627,7 @@ class _RepoContext:
                             or st_vis in ("local_private", "private", "restricted")
                         )
                         eff_st_scope = st_scope or ("local_private" if st_priv else (st_vis if st_vis in ("repo_private", "public") else "public"))
-                        if eff_excl and eff_st_scope != "public":
+                        if pub_only_excl and eff_st_scope != "public":
                             continue
                         if not eff_viewer.can_see(eff_st_scope):
                             continue
@@ -14695,7 +14702,7 @@ class _RepoContext:
                             is_priv_ep = True
                     except Exception:  # noqa: BLE001
                         pass
-                    if eff_excl and is_priv_ep:
+                    if excl_local_priv and is_priv_ep:
                         continue
                     try:
                         ep_obj = self.epic_mod.load_epic(ep_root, repo_root=self.repo_root)
@@ -14745,7 +14752,7 @@ class _RepoContext:
                     if ep_meta.get("is_private") is True or ep_meta.get("private") is True or ep_vis in ("local_private", "private", "restricted"):
                         is_priv_ep = True
                     ep_scope = ep_scope_raw or ("local_private" if is_priv_ep else (ep_vis if ep_vis in ("repo_private", "public") else "public"))
-                    if eff_excl and ep_scope != "public":
+                    if pub_only_excl and ep_scope != "public":
                         continue
                     if not eff_viewer.can_see(ep_scope):
                         continue
@@ -14794,7 +14801,7 @@ class _RepoContext:
                             or c_vis in ("local_private", "private", "restricted")
                         )
                         c_scope = c_scope_raw or ("local_private" if c_priv else ep_scope)
-                        if eff_excl and c_scope != "public":
+                        if pub_only_excl and c_scope != "public":
                             continue
                         if not eff_viewer.can_see(c_scope):
                             continue
@@ -14872,7 +14879,7 @@ class _RepoContext:
                                 cns_secret_patterns.redact_secrets(p)
                                 for p in raw_owns
                                 if not _is_autopilot_ref_private(
-                                    p, priv_ep_names, priv_rel_prefixes, block_local_dotdirs=True
+                                    p, priv_ep_names, priv_rel_prefixes, block_local_dotdirs=excl_local_priv
                                 )
                             ]
                         else:
@@ -22707,6 +22714,9 @@ def create_live_server(
                 if resolved is None:
                     return
                 req_viewer, req_excl = resolved
+                pub_only_excl = bool(
+                    req_viewer.is_static_export or req_viewer.visible.issubset({"public"})
+                )
                 req_clearance_hash = str(req_viewer.viewer_clearance_hash)
 
                 def _opt_param(name: str) -> str:
@@ -22741,7 +22751,7 @@ def create_live_server(
                         full=full_q,
                         max_lines=max_lines_q,
                         viewer=req_viewer,
-                        exclude_private=req_excl,
+                        exclude_private=pub_only_excl,
                         epic_mod=epic_mod,
                     )
                     if isinstance(res, dict):
@@ -22750,7 +22760,7 @@ def create_live_server(
 
                 raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
                     "recap",
-                    (epic_q, session_q, ws_q, full_q, max_lines_q, bool(req_excl)),
+                    (epic_q, session_q, ws_q, full_q, max_lines_q, bool(pub_only_excl)),
                     viewer_hash=req_clearance_hash,
                     sig=recap_sig,
                     max_age_seconds=5.0,
@@ -22783,6 +22793,9 @@ def create_live_server(
                 if resolved is None:
                     return
                 req_viewer, req_excl = resolved
+                pub_only_excl = bool(
+                    req_viewer.is_static_export or req_viewer.visible.issubset({"public"})
+                )
                 req_clearance_hash = str(req_viewer.viewer_clearance_hash)
                 limit_raw = str((qs.get("limit") or [""])[0] or "").strip()
                 try:
@@ -22796,7 +22809,7 @@ def create_live_server(
                     res = recap_mod.collect_active_workstreams(
                         ctx.repo_root,
                         viewer=req_viewer,
-                        exclude_private=req_excl,
+                        exclude_private=pub_only_excl,
                         limit=limit_q,
                         epic_mod=epic_mod,
                     )
@@ -22806,7 +22819,7 @@ def create_live_server(
 
                 raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
                     "workstreams",
-                    (limit_q, bool(req_excl)),
+                    (limit_q, bool(pub_only_excl)),
                     viewer_hash=req_clearance_hash,
                     sig=ws_sig,
                     max_age_seconds=5.0,
@@ -22839,6 +22852,9 @@ def create_live_server(
                 if resolved is None:
                     return
                 req_viewer, req_excl = resolved
+                pub_only_excl = bool(
+                    req_viewer.is_static_export or req_viewer.visible.issubset({"public"})
+                )
                 req_clearance_hash = str(req_viewer.viewer_clearance_hash)
                 q_val = str((qs.get("q") or [""])[0] or "")
                 limit_raw = str((qs.get("limit") or [""])[0] or "").strip()
@@ -22854,7 +22870,7 @@ def create_live_server(
                             q_val,
                             limit=limit_q,
                             viewer=req_viewer,
-                            exclude_private=req_excl,
+                            exclude_private=pub_only_excl,
                             rebuild=False,
                             readonly=bool(ctx.forced_readonly),
                         )
@@ -22864,7 +22880,7 @@ def create_live_server(
                             q_val,
                             limit=limit_q,
                             viewer=req_viewer,
-                            exclude_private=req_excl,
+                            exclude_private=pub_only_excl,
                             rebuild=False,
                         )
                 except recall_mod.RecallSecurityError as exc:
@@ -22903,13 +22919,16 @@ def create_live_server(
                 if resolved is None:
                     return
                 req_viewer, req_excl = resolved
+                pub_only_excl = bool(
+                    req_viewer.is_static_export or req_viewer.visible.issubset({"public"})
+                )
                 req_clearance_hash = str(req_viewer.viewer_clearance_hash)
                 att_sig = f"{req_clearance_hash}:{ctx._compute_board_dir_sig(viewer=req_viewer) or 'none'}:{int(time.time() // 5)}"
                 def _compute_attention_payload() -> dict[str, Any]:
                     att_res = att_mod.collect_owner_attention(
                         ctx.repo_root,
                         viewer=req_viewer,
-                        exclude_private=req_excl,
+                        exclude_private=pub_only_excl,
                         epic_mod=epic_mod,
                     )
                     if isinstance(att_res, dict):
@@ -22918,7 +22937,7 @@ def create_live_server(
 
                 raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
                     "attention",
-                    (bool(req_excl),),
+                    (bool(pub_only_excl),),
                     viewer_hash=req_clearance_hash,
                     sig=att_sig,
                     max_age_seconds=5.0,
@@ -25005,12 +25024,15 @@ def create_live_server(
                 cat_req = str(body.get("category") or "").strip().lower()
                 # Always resolve authoritative category from the visible item so callers
                 # cannot spoof a lower-privilege category to bypass RBAC/privacy gates.
+                pub_only_excl = bool(
+                    req_viewer.is_static_export or req_viewer.visible.issubset({"public"})
+                )
                 eff_cat = cat_req
                 if item_id_req:
                     att_snap_chk = att_mod.collect_owner_attention(
                         ctx.repo_root,
                         viewer=req_viewer,
-                        exclude_private=req_excl,
+                        exclude_private=pub_only_excl,
                         epic_mod=epic_mod,
                     )
                     hit_chk = next((i for i in (att_snap_chk.get("items") or []) if i.get("id") == item_id_req), None)
@@ -25054,7 +25076,7 @@ def create_live_server(
                     note=note_req_val,
                     actor=actor_handle,
                     viewer=req_viewer,
-                    exclude_private=req_excl,
+                    exclude_private=pub_only_excl,
                     epic_mod=epic_mod,
                 )
                 ctx.invalidate_cache()

@@ -1205,6 +1205,106 @@ async function main() {
   cardBtn.click();
   assert.strictEqual(envDrill.app.getHebbianState().activeInspectorUid, "EPIC_080_RCP/S2-02", "Stem match must open card inspector");
 
+  // 7. P2 #3: Two epics both having S1-01 must open the EXACT recapped epic's S1-01 (via lnk.epic AND path inference)
+  const twoEpicsSnap = {
+    meta: { repo_id: "multi-demo", repo_name: "Multi Demo", counts: { epics: 2, cards: 2 }, enabled_modules: [] },
+    streams: [{ id: "core", title: "Core", color: "#0066cc" }],
+    epics: [
+      { id: "EPIC_AAA", title: "Alpha Epic", status: "active", health: "active", status_summary: { total: 1, done: 0 }, updated: "2026-12-31T00:00:00Z" },
+      { id: "EPIC_ZZZ", title: "Zeta Epic", status: "active", health: "active", status_summary: { total: 1, done: 0 }, updated: "2026-12-30T00:00:00Z" },
+    ],
+    items: [
+      { uid: "EPIC_AAA/S1-01", id: "S1-01", epic_id: "EPIC_AAA", stream_id: "core", item_kind: "card", title: "Alpha S1-01", status: "in_progress", tags: [], rel_path: "specs/EPIC_AAA/_cns/work/S1-01.md" },
+      { uid: "EPIC_ZZZ/S1-01", id: "S1-01", epic_id: "EPIC_ZZZ", stream_id: "core", item_kind: "card", title: "Zeta S1-01", status: "in_progress", tags: [], rel_path: "specs/EPIC_ZZZ/_cns/work/S1-01.md" },
+    ],
+    decisions: [],
+    owner_inbox: [],
+    dag: { nodes: [], edges: [] },
+    knowledge: { nodes: [], edges: [] },
+    audit: { stale_evidence: [], awaiting_owner: [], overdue_ledger: [], parse_errors: [] },
+    board: { queue_revs: {} },
+  };
+  const envExactPath = createSandbox({
+    snapshot: twoEpicsSnap,
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers: { get: () => "" },
+      json: async () => ({
+        ok: true, found: true, title: "Zeta Recap", line_count: 3, markdown: "# Z",
+        sections: { goal: { items: ["g"] } },
+        drilldown_links: [{ kind: "card", label: "Card S1-01", target: "specs/EPIC_ZZZ/_cns/work/S1-01.md" }],
+      }),
+    }),
+  });
+  await envExactPath.app.openRecapDrawer({ epic: "EPIC_ZZZ" });
+  const zBtn = envExactPath.byId.get("recapFooterLinks").querySelector('[data-recap-drill-kind="card"]');
+  assert(zBtn, "Zeta card drilldown button must exist");
+  zBtn.click();
+  assert.strictEqual(
+    envExactPath.app.getHebbianState().activeInspectorUid,
+    "EPIC_ZZZ/S1-01",
+    "Path-inferred epic must open EPIC_ZZZ/S1-01 rather than EPIC_AAA/S1-01"
+  );
+
+  // Also test lnk.epic override when rel_path differs from target string
+  const envExactMeta = createSandbox({
+    snapshot: {
+      ...twoEpicsSnap,
+      items: [
+        { uid: "EPIC_AAA/S1-01", id: "S1-01", epic_id: "EPIC_AAA", stream_id: "core", item_kind: "card", title: "Alpha S1-01", status: "in_progress", tags: [] },
+        { uid: "EPIC_ZZZ/S1-01", id: "S1-01", epic_id: "EPIC_ZZZ", stream_id: "core", item_kind: "card", title: "Zeta S1-01", status: "in_progress", tags: [] },
+      ],
+    },
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers: { get: () => "" },
+      json: async () => ({
+        ok: true, found: true, title: "Zeta Recap", line_count: 3, markdown: "# Z",
+        sections: { goal: { items: ["g"] } },
+        drilldown_links: [{ kind: "card", label: "Card S1-01", target: "alt/path/S1-01.md", epic: "EPIC_ZZZ" }],
+      }),
+    }),
+  });
+  await envExactMeta.app.openRecapDrawer({ epic: "EPIC_ZZZ" });
+  envExactMeta.byId.get("recapFooterLinks").querySelector('[data-recap-drill-kind="card"]').click();
+  assert.strictEqual(
+    envExactMeta.app.getHebbianState().activeInspectorUid,
+    "EPIC_ZZZ/S1-01",
+    "lnk.epic must gate stem fallback to EPIC_ZZZ/S1-01"
+  );
+
+  // 8. P2 #3: #recapScopeSelect with 45 epics preserves epic #45
+  const manyEpics = Array.from({ length: 45 }, (_, idx) => {
+    const n = String(idx + 1).padStart(3, "0");
+    const day = String(45 - idx).padStart(2, "0");
+    return { id: `EPIC_${n}_M`, title: `Epic ${n}`, status: "active", updated: `2026-11-${day}T00:00:00Z` };
+  });
+  const env45 = createSandbox({
+    snapshot: {
+      meta: { repo_id: "many-demo", repo_name: "Many Demo", counts: { epics: 45, cards: 0 }, enabled_modules: [] },
+      streams: [{ id: "core", title: "Core", color: "#0066cc" }],
+      epics: manyEpics,
+      items: [],
+      decisions: [],
+      owner_inbox: [],
+      dag: { nodes: [], edges: [] },
+      knowledge: { nodes: [], edges: [] },
+      audit: { stale_evidence: [], awaiting_owner: [], overdue_ledger: [], parse_errors: [] },
+      board: { queue_revs: {} },
+    },
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers: { get: () => "" },
+      json: async () => ({
+        ok: true, found: true, title: "Epic 045", line_count: 3, markdown: "# 45",
+        sections: { goal: { items: ["g"] } },
+        drilldown_links: [],
+      }),
+    }),
+  });
+  await env45.app.openRecapDrawer({ epic: "EPIC_045_M" });
+  const sel45 = env45.byId.get("recapScopeSelect");
+  assert.strictEqual(sel45.value, "epic:EPIC_045_M", "#recapScopeSelect must preserve epic #45");
+  const opt45 = Array.from(sel45.children).find((el) => el.value === "epic:EPIC_045_M");
+  assert(opt45, "#recapScopeSelect must append an <option> for epic #45 outside the top 40");
+
   console.log("EPIC080_CROSS_SEAM_REGRESSIONS_OK");
 }
 

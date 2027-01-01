@@ -744,3 +744,132 @@ def test_p2_cli_lines_and_missing_repo_validation(tmp_path: Path, capsys: pytest
     rc_big = cns_recap.cmd_recap(parser.parse_args(["recap", "--repo", str(repo), "--lines", "999", "--json"]))
     assert rc_big == 0
     assert json.loads(capsys.readouterr().out)["max_lines"] == 200
+
+
+def test_p1_no_local_private_leak_for_repo_private_or_mount_viewers(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, "recap_lp_clamp")
+    _seed_epic_with_history(
+        repo,
+        "EPIC_001_PUB",
+        "Public Work",
+        cards=[
+            {
+                "id": "S1-01",
+                "title": "Public card with leaked private path",
+                "status": "in_progress",
+                "owns_paths": ["framework/cns_recap.py", "internal/private/secret_plan.md", ".cns-local/private/vault.md"],
+            }
+        ],
+    )
+    _seed_epic_with_history(
+        repo,
+        "EPIC_002_TEM",
+        "Team Work",
+        visibility="repo_private",
+        cards=[{"id": "S1-01", "title": "Team card", "status": "in_progress"}],
+    )
+    # Seed mount:team_a and mount:other epics
+    _seed_epic_with_history(
+        repo,
+        "EPIC_003_MNT",
+        "TeamA Mount Epic",
+        visibility="mount:team_a",
+        cards=[{"id": "S1-01", "title": "TeamA card", "status": "in_progress"}],
+    )
+    _seed_epic_with_history(
+        repo,
+        "EPIC_004_OTH",
+        "Other Mount Epic",
+        visibility="mount:other",
+        cards=[{"id": "S1-01", "title": "OtherMountSecretCard", "status": "in_progress"}],
+    )
+
+    # Seed unlabelled presence, ambient, and board entries referencing private paths
+    bdir = repo / ".cns-board"
+    bdir.mkdir(parents=True, exist_ok=True)
+    (bdir / "presence.json").write_text(
+        json.dumps(
+            {
+                "sessions": {
+                    "sess-lp-leak": {
+                        "session_id": "sess-lp-leak",
+                        "agent": "lp-bot",
+                        "title": "UnlabelledVaultPresence",
+                        "status": "active",
+                        "is_active": True,
+                        "owns_paths": [".cns-local/private/secret_doc.md"],
+                    },
+                    "sess-ok": {
+                        "session_id": "sess-ok",
+                        "agent": "pub-bot",
+                        "title": "PublicPresenceOk",
+                        "status": "active",
+                        "is_active": True,
+                        "owns_paths": ["framework/cns_recap.py"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bdir / "ambient.json").write_text(
+        json.dumps(
+            {
+                "sessions": {
+                    "amb-lp-leak": {
+                        "session_id": "amb-lp-leak",
+                        "agent": "amb-bot",
+                        "title": "UnlabelledVaultAmbient",
+                        "paths": ["internal/private/deals.md"],
+                    }
+                },
+                "leases": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cns_board.post_message(
+        repo,
+        from_agent="worker",
+        to="all",
+        kind="note",
+        message="Check .cns-local/private/secret_board_note.md immediately",
+    )
+
+    for vis in ({"public", "repo_private"}, {"public", "mount:team_a"}):
+        viewer = cns_storage.ViewerContext.create("scoped", visible=vis)
+        rec = cns_recap.build_human_recap(repo, epic="EPIC_001_PUB", viewer=viewer, epic_mod=epic_mod)
+        rec_dump = json.dumps(rec)
+        assert rec["found"] is True
+        assert "internal/private/" not in rec_dump
+        assert ".cns-local/private/" not in rec_dump
+        assert "UnlabelledVaultPresence" not in rec_dump
+        assert "UnlabelledVaultAmbient" not in rec_dump
+        assert "secret_board_note" not in rec_dump
+        # Drilldown links include exact epic ID
+        card_links = [l for l in rec["drilldown_links"] if l["kind"] == "card"]
+        assert card_links and card_links[0].get("epic") == "EPIC_001_PUB"
+        state_links = [l for l in rec["drilldown_links"] if l["kind"] == "state"]
+        assert state_links and state_links[0].get("epic") == "EPIC_001_PUB"
+
+        ws = cns_recap.collect_active_workstreams(repo, viewer=viewer, epic_mod=epic_mod)
+        ws_dump = json.dumps(ws)
+        assert "UnlabelledVaultPresence" not in ws_dump
+        assert "UnlabelledVaultAmbient" not in ws_dump
+        assert "secret_board_note" not in ws_dump
+        assert "internal/private/" not in ws_dump
+        assert ".cns-local/private/" not in ws_dump
+        assert "PublicPresenceOk" in ws_dump
+        assert "OtherMountSecretCard" not in ws_dump
+
+        # Cross-mount request MUST fail closed with opaque not-found
+        denied = cns_recap.build_human_recap(repo, epic="EPIC_004_OTH", viewer=viewer, epic_mod=epic_mod)
+        assert denied["found"] is False
+        assert "OtherMountSecretCard" not in json.dumps(denied)
+
+    # Cleared owner viewer sees local_private paths
+    owner_viewer = cns_storage.ViewerContext.create(
+        "owner", visible={"public", "repo_private", "local_private"}
+    )
+    owner_ws = cns_recap.collect_active_workstreams(repo, viewer=owner_viewer, epic_mod=epic_mod)
+    assert "UnlabelledVaultPresence" in json.dumps(owner_ws)
