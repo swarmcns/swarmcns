@@ -278,12 +278,12 @@ def test_n2_readonly_profiles_no_writes_when_index_exists(tmp_path: Path, profil
     assert db_path.exists()
 
     # Snapshot DB contents and edge_reinforcement_public row count before read-only recall.
-    before_snap = _snapshot_local_state(repo)
     conn = sqlite3.connect(str(db_path))
     try:
         before_hebb = conn.execute("SELECT COUNT(*) FROM edge_reinforcement_public").fetchone()[0]
     finally:
         conn.close()
+    before_snap = _snapshot_local_state(repo)
 
     srv = cns_mcp.CnsMcpServer(repo, profile=profile, is_http=False)
     res = cns_mcp._tool_recall_related(srv, {"query": "public_body_zebra_token", "limit": 5})

@@ -988,6 +988,160 @@ def _extract_master_privacy_layer(
     return out
 
 
+_PRIVACY_POLICY_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+_PRIVACY_POLICY_CACHE_LOCK = threading.Lock()
+_PRIVACY_POLICY_CACHE_MAX = 128
+
+_STREAMS_CACHE: dict[str, tuple[tuple[Any, ...], list[dict[str, Any]]]] = {}
+_STREAMS_CACHE_LOCK = threading.Lock()
+_STREAMS_CACHE_MAX = 128
+
+_SHARED_REPO_CONFIG_RELS: tuple[str, ...] = (
+    "cns/cns_repo_config.yaml",
+    "eos/cns_repo_config.yaml",
+    "eos/eos_repo_config.yaml",
+    "framework/cns_repo_config.yaml",
+    "cns_repo_config.yaml",
+)
+
+_LOCAL_STREAM_CONFIG_RELS: tuple[str, ...] = (
+    "cns/cns_local_streams.yaml",
+    "eos/cns_local_streams.yaml",
+    "eos/eos_local_streams.yaml",
+    ".cns-local/cns_local_streams.yaml",
+    ".cns-local/eos_local_streams.yaml",
+    ".eos-local/cns_local_streams.yaml",
+    ".eos-local/eos_local_streams.yaml",
+)
+
+_OSS_SIGNAL_FILES: tuple[str, ...] = (
+    "LICENSE",
+    "LICENSE.md",
+    "LICENSE.txt",
+    "CONTRIBUTING.md",
+    "CODE_OF_CONDUCT.md",
+)
+
+_SYMLINK_SENTINEL = object()
+
+
+def clear_privacy_policy_cache() -> None:
+    """Clear the bounded mtime-keyed privacy policy and configured streams caches."""
+    with _PRIVACY_POLICY_CACHE_LOCK:
+        _PRIVACY_POLICY_CACHE.clear()
+    with _STREAMS_CACHE_LOCK:
+        _STREAMS_CACHE.clear()
+
+
+def _policy_path_stat_token(path: Path) -> Any:
+    """Return a fast stat tuple for cache keying, or ``_SYMLINK_SENTINEL`` for symlinks."""
+    try:
+        st = os.lstat(path)
+    except PermissionError:
+        return ("perm_err",)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return _SYMLINK_SENTINEL
+    return (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _master_policy_cache_sig() -> tuple[Any, ...] | None:
+    env_sig = (
+        os.environ.get("CNS_MASTER_POLICY_PATH"),
+        os.environ.get("EOS_MASTER_POLICY_PATH"),
+        os.environ.get("CNS_GLOBAL_HOME"),
+        os.environ.get("EOS_GLOBAL_HOME"),
+        os.environ.get("CNS_HOME"),
+        os.environ.get("EOS_HOME"),
+        os.environ.get("HOME"),
+        bool(os.environ.get("PYTEST_CURRENT_TEST", "").strip()),
+    )
+    override = (
+        os.environ.get("CNS_MASTER_POLICY_PATH", "").strip()
+        or os.environ.get("EOS_MASTER_POLICY_PATH", "").strip()
+    )
+    allow_override = env_sig[-1]
+    mp_tokens: list[Any] = []
+    if override and allow_override:
+        tok = _policy_path_stat_token(Path(override).expanduser())
+        if tok is _SYMLINK_SENTINEL:
+            return None
+        mp_tokens.append(tok)
+    else:
+        global_home = (
+            os.environ.get("CNS_GLOBAL_HOME", "").strip()
+            or os.environ.get("EOS_GLOBAL_HOME", "").strip()
+        )
+        if global_home:
+            tok = _policy_path_stat_token(Path(global_home).expanduser() / "master_policy.yaml")
+            if tok is _SYMLINK_SENTINEL:
+                return None
+            mp_tokens.append(tok)
+        else:
+            for base_name in (".cns", ".eos"):
+                tok = _policy_path_stat_token(Path.home() / base_name / "master_policy.yaml")
+                if tok is _SYMLINK_SENTINEL:
+                    return None
+                mp_tokens.append(tok)
+    return (env_sig, tuple(mp_tokens))
+
+
+def _privacy_policy_cache_sig(root: Path) -> tuple[Any, ...] | None:
+    mp_sig = _master_policy_cache_sig()
+    if mp_sig is None:
+        return None
+    tokens: list[Any] = [mp_sig]
+    for rel in (
+        *_SHARED_REPO_CONFIG_RELS,
+        ".cns-local",
+        ".eos-local",
+        ".cns-local/privacy_policy.yaml",
+        ".eos-local/privacy_policy.yaml",
+        ".git",
+        *_OSS_SIGNAL_FILES,
+    ):
+        tok = _policy_path_stat_token(root / rel)
+        if tok is _SYMLINK_SENTINEL:
+            return None
+        tokens.append(tok)
+    git_cfg = _resolve_git_config_path(root)
+    if git_cfg is None:
+        tokens.append(None)
+    else:
+        gtok = _policy_path_stat_token(git_cfg)
+        if gtok is _SYMLINK_SENTINEL:
+            return None
+        tokens.append((str(git_cfg), gtok))
+    return tuple(tokens)
+
+
+def _streams_cache_sig(root: Path) -> tuple[Any, ...] | None:
+    tokens: list[Any] = []
+    for rel in (
+        *_SHARED_REPO_CONFIG_RELS,
+        ".cns-local",
+        ".eos-local",
+        *_LOCAL_STREAM_CONFIG_RELS,
+    ):
+        tok = _policy_path_stat_token(root / rel)
+        if tok is _SYMLINK_SENTINEL:
+            return None
+        tokens.append(tok)
+    return tuple(tokens)
+
+
+def _clone_privacy_policy(policy: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: list(v) if isinstance(v, list) else v
+        for k, v in policy.items()
+    }
+
+
+def _clone_streams_list(streams: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [dict(item) for item in streams]
+
+
 def load_privacy_policy(
     repo_root: Path | str,
     *,
@@ -995,11 +1149,28 @@ def load_privacy_policy(
 ) -> dict[str, Any]:
     """Load merged privacy policy from repo config, ``.eos-local/privacy_policy.yaml``, and Master Policy."""
     root = Path(repo_root).expanduser().resolve()
+    root_key = str(root)
     cache = _scan_cache() if master_policy is None else None
-    ckey = ("privacy_policy", str(root))
+    ckey = ("privacy_policy", root_key)
     if cache is not None and ckey in cache:
         return cache[ckey]
+    stat_sig = _privacy_policy_cache_sig(root) if master_policy is None else None
+    if stat_sig is not None:
+        with _PRIVACY_POLICY_CACHE_LOCK:
+            hit = _PRIVACY_POLICY_CACHE.get(root_key)
+            if hit is not None and hit[0] == stat_sig:
+                res_copy = _clone_privacy_policy(hit[1])
+                if cache is not None:
+                    cache[ckey] = res_copy
+                return res_copy
     res = _load_privacy_policy_uncached(root, master_policy=master_policy)
+    if stat_sig is not None:
+        post_sig = _privacy_policy_cache_sig(root)
+        if post_sig == stat_sig:
+            with _PRIVACY_POLICY_CACHE_LOCK:
+                if root_key not in _PRIVACY_POLICY_CACHE and len(_PRIVACY_POLICY_CACHE) >= _PRIVACY_POLICY_CACHE_MAX:
+                    _PRIVACY_POLICY_CACHE.pop(next(iter(_PRIVACY_POLICY_CACHE)))
+                _PRIVACY_POLICY_CACHE[root_key] = (stat_sig, _clone_privacy_policy(res))
     if cache is not None:
         cache[ckey] = res
     return res
@@ -1230,14 +1401,31 @@ def _scan_cache() -> dict[Any, Any] | None:
 
 def _load_all_configured_streams(root: Path) -> list[dict[str, Any]]:
     """Load streams from repo config, ``eos/cns_local_streams.yaml``, and ``.eos-local/cns_local_streams.yaml``."""
+    root_key = str(root)
     cache = _scan_cache()
-    if cache is not None:
-        ckey = ("streams", str(root))
-        if ckey in cache:
-            return cache[ckey]
-        cache[ckey] = _load_all_configured_streams_uncached(root)
+    ckey = ("streams", root_key)
+    if cache is not None and ckey in cache:
         return cache[ckey]
-    return _load_all_configured_streams_uncached(root)
+    stat_sig = _streams_cache_sig(root)
+    if stat_sig is not None:
+        with _STREAMS_CACHE_LOCK:
+            hit = _STREAMS_CACHE.get(root_key)
+            if hit is not None and hit[0] == stat_sig:
+                res_copy = _clone_streams_list(hit[1])
+                if cache is not None:
+                    cache[ckey] = res_copy
+                return res_copy
+    res = _load_all_configured_streams_uncached(root)
+    if stat_sig is not None:
+        post_sig = _streams_cache_sig(root)
+        if post_sig == stat_sig:
+            with _STREAMS_CACHE_LOCK:
+                if root_key not in _STREAMS_CACHE and len(_STREAMS_CACHE) >= _STREAMS_CACHE_MAX:
+                    _STREAMS_CACHE.pop(next(iter(_STREAMS_CACHE)))
+                _STREAMS_CACHE[root_key] = (stat_sig, _clone_streams_list(res))
+    if cache is not None:
+        cache[ckey] = res
+    return res
 
 
 def _load_all_configured_streams_uncached(root: Path) -> list[dict[str, Any]]:

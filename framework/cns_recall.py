@@ -3027,6 +3027,59 @@ def _ensure_card_index_scope_columns(conn: sqlite3.Connection) -> bool:
     return added
 
 
+def _recall_db_is_stale_readonly(root: Path, conn: sqlite3.Connection) -> bool:
+    """Return True when an on-disk recall index is stale relative to live repo artifacts.
+
+    Strictly read-only (zero disk writes, zero locks). Compares the stored
+    ``corpus_stat_sig`` against ``_compute_corpus_stat_signature(root)``.
+    If only ``st_ctime_ns`` changed (for example after ``chmod 0o555``), checks
+    file mtimes and indexed ``docs`` rows so an unchanged repo stays fresh while
+    any newer, modified, or deleted corpus file falls back to live ``:memory:``.
+    """
+    try:
+        row = conn.execute(
+            "SELECT value FROM recall_meta WHERE key = 'corpus_stat_sig'"
+        ).fetchone()
+    except sqlite3.Error:
+        return True
+    stored_sig = str(row[0] or "").strip() if row is not None else ""
+    if not stored_sig:
+        return True
+    try:
+        live_sig, live_mtimes, has_non_file = _compute_corpus_stat_signature_and_mtimes(root)
+    except Exception:  # noqa: BLE001 — fail fresh to in-memory index on stat error
+        return True
+    if stored_sig == live_sig:
+        return False
+    if has_non_file:
+        return True
+    try:
+        db_path = recall_index_path(root)
+        db_mtime_ns = int(os.lstat(str(db_path)).st_mtime_ns)
+        wal_path = db_path.parent / f"{db_path.name}-wal"
+        if wal_path.exists() and not os.path.islink(str(wal_path)):
+            wst = os.lstat(str(wal_path))
+            if wst.st_size > 0 and int(wst.st_mtime_ns) > db_mtime_ns:
+                db_mtime_ns = int(wst.st_mtime_ns)
+    except OSError:
+        return True
+    for mt in live_mtimes.values():
+        if mt > db_mtime_ns:
+            return True
+    try:
+        doc_rows = conn.execute("SELECT rel_path, mtime_ns FROM docs").fetchall()
+    except sqlite3.Error:
+        return True
+    for drow in doc_rows:
+        rel = str(drow[0] or "").strip()
+        if not rel or rel.startswith("mount:"):
+            continue
+        cur_mt = live_mtimes.get(rel)
+        if cur_mt is None or cur_mt != int(drow[1] or 0):
+            return True
+    return False
+
+
 def _db_needs_migration(conn: sqlite3.Connection) -> bool:
     objs = _get_existing_tables(conn)
     if not objs or "docs" not in objs:
@@ -3336,16 +3389,18 @@ def _open_recall_db(
 
     if opened_readonly:
         wal_path = db_path.parent / f"{db_path.name}-wal"
+        shm_path = db_path.parent / f"{db_path.name}-shm"
         has_active_wal = wal_path.exists() and wal_path.stat().st_size > 0
         encoded = urllib.parse.quote(str(db_path))
         if has_active_wal:
+            if not shm_path.exists():
+                # Opening a WAL-mode DB with ?mode=ro creates a -shm file on disk;
+                # return None so read-only callers stay strictly zero-write and use :memory:.
+                return None
             try:
                 conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True, timeout=5.0)
             except sqlite3.OperationalError:
-                try:
-                    conn = sqlite3.connect(f"file:{encoded}?mode=ro&immutable=1", uri=True, timeout=5.0)
-                except sqlite3.OperationalError:
-                    return None
+                return None
         else:
             try:
                 conn = sqlite3.connect(f"file:{encoded}?mode=ro&immutable=1", uri=True, timeout=5.0)
@@ -5880,10 +5935,20 @@ _CORPUS_WELL_KNOWN_FILES: tuple[str, ...] = (
 
 def _compute_corpus_stat_signature(repo_root: Path) -> str:
     """Compute a fast stat-only SHA-256 signature of all SwarmCNS corpus/policy files without reading contents."""
+    sig, _mtimes, _has_non_file = _compute_corpus_stat_signature_and_mtimes(repo_root)
+    return sig
+
+
+def _compute_corpus_stat_signature_and_mtimes(
+    repo_root: Path,
+) -> tuple[str, dict[str, int], bool]:
+    """Compute corpus stat SHA-256 signature alongside ``{rel_path: mtime_ns}`` in one pass."""
     root = _resolve_repo_root(repo_root)
     real_root = Path(os.path.realpath(str(root)))
     real_root_str = str(real_root)
     entries: list[str] = []
+    file_mtimes: dict[str, int] = {}
+    has_non_file = False
     seen_paths: set[str] = set()
     seen_dirs: set[tuple[int, int]] = set()
     skip_dirs = {".git", ".hg", ".svn", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".venv", "venv", "dist", "build"}
@@ -5900,7 +5965,9 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
         if not rel or rel in seen_paths:
             return
         seen_paths.add(rel)
-        entries.append(f"{rel}:{int(st.st_mtime_ns)}:{int(st.st_ctime_ns)}:{int(st.st_size)}")
+        mt_ns = int(st.st_mtime_ns)
+        file_mtimes[rel] = mt_ns
+        entries.append(f"{rel}:{mt_ns}:{int(st.st_ctime_ns)}:{int(st.st_size)}")
 
     def _walk_dir(base: Path) -> None:
         try:
@@ -5948,8 +6015,10 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
                             rel = f"{cur_rel}/{name}" if cur_rel else name
                             if rel not in seen_paths:
                                 seen_paths.add(rel)
+                                mt_ns = int(st.st_mtime_ns)
+                                file_mtimes[rel] = mt_ns
                                 entries.append(
-                                    f"{rel}:{int(st.st_mtime_ns)}:{int(st.st_ctime_ns)}:{int(st.st_size)}"
+                                    f"{rel}:{mt_ns}:{int(st.st_ctime_ns)}:{int(st.st_size)}"
                                 )
             except OSError:
                 continue
@@ -5971,8 +6040,10 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
                 if stat.S_ISREG(st.st_mode) and name.lower().endswith(".md"):
                     if name not in seen_paths:
                         seen_paths.add(name)
+                        mt_ns = int(st.st_mtime_ns)
+                        file_mtimes[name] = mt_ns
                         entries.append(
-                            f"{name}:{int(st.st_mtime_ns)}:{int(st.st_ctime_ns)}:{int(st.st_size)}"
+                            f"{name}:{mt_ns}:{int(st.st_ctime_ns)}:{int(st.st_size)}"
                         )
                 elif stat.S_ISDIR(st.st_mode) and cns_board._EPIC_DIR_NUM_RE.match(name):
                     root_epic_dirs.append(Path(de.path))
@@ -5988,9 +6059,11 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
         except OSError:
             continue
         if stat.S_ISLNK(ld_st.st_mode):
+            has_non_file = True
             entries.append(f"{local_dir.name}:symlink")
             continue
         if not stat.S_ISDIR(ld_st.st_mode):
+            has_non_file = True
             entries.append(f"{local_dir.name}:notdir")
             continue
         seen_local_dirs.add(local_dir)
@@ -6003,12 +6076,15 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
                         try:
                             sc_st = os.lstat(de.path)
                             if stat.S_ISLNK(sc_st.st_mode):
+                                has_non_file = True
                                 entries.append(f"{local_dir.name}/{de.name}:symlink")
                                 continue
                             if not stat.S_ISREG(sc_st.st_mode):
+                                has_non_file = True
                                 entries.append(f"{local_dir.name}/{de.name}:notreg")
                                 continue
                         except OSError:
+                            has_non_file = True
                             entries.append(f"{local_dir.name}/{de.name}:err")
                             continue
                         _record_file(Path(de.path))
@@ -6113,6 +6189,7 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
                 except ValueError:
                     b_rel = bound_ep_dir.name
                 for ent in m_reg_fp.provider.list_refs(b_rel, viewer=v_fp, recursive=True):
+                    has_non_file = True
                     entries.append(
                         f"mount:{bound_mid}:{ent.ref.logical_key}:{ent.version_token or ''}:{ent.size_bytes}"
                     )
@@ -6140,7 +6217,7 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
     for line in entries:
         h.update(line.encode("utf-8", errors="replace"))
         h.update(b"\n")
-    return h.hexdigest()
+    return h.hexdigest(), file_mtimes, has_non_file
 
 
 def _seed_historical_verified_citations_in_conn(
@@ -9536,6 +9613,7 @@ def query_recall(
         if isinstance(sp_res.get("meta"), dict):
             sp_res["meta"]["read_only"] = eff_read_only
             sp_res["meta"]["in_memory_fallback"] = False
+            sp_res["meta"]["index_stale"] = False
         return _merge_extension_enclave_recall(
             sp_res,
             root=root,
@@ -9599,17 +9677,39 @@ def query_recall(
         eff_reinforce and not eff_exclude_private and not eff_static and not eff_read_only
     )
     ro_needs_mem_fallback = False
+    ro_index_stale = False
     if eff_read_only:
-        chk_conn = _open_recall_db(root, create=False, read_only=True)
-        if chk_conn is None:
+        ro_db_path = recall_index_path(root)
+        ro_wal_path = ro_db_path.parent / f"{ro_db_path.name}-wal"
+        ro_shm_path = ro_db_path.parent / f"{ro_db_path.name}-shm"
+        try:
+            has_unreadable_wal = (
+                ro_db_path.exists()
+                and not os.path.islink(str(ro_db_path))
+                and ro_wal_path.exists()
+                and ro_wal_path.stat().st_size > 0
+                and not ro_shm_path.exists()
+            )
+        except OSError:
+            has_unreadable_wal = False
+        if has_unreadable_wal:
             ro_needs_mem_fallback = True
+            ro_index_stale = True
         else:
-            try:
-                ro_needs_mem_fallback = _db_needs_migration(chk_conn)
-            except sqlite3.Error:
+            chk_conn = _open_recall_db(root, create=False, read_only=True)
+            if chk_conn is None:
                 ro_needs_mem_fallback = True
-            finally:
-                chk_conn.close()
+            else:
+                try:
+                    ro_needs_mem_fallback = _db_needs_migration(chk_conn)
+                    if not ro_needs_mem_fallback:
+                        ro_index_stale = _recall_db_is_stale_readonly(root, chk_conn)
+                        if ro_index_stale:
+                            ro_needs_mem_fallback = True
+                except sqlite3.Error:
+                    ro_needs_mem_fallback = True
+                finally:
+                    chk_conn.close()
     elif refresh:
         build_or_refresh_recall_index(root, backfill_hebbian=allow_auto_backfill)
     else:
@@ -9776,6 +9876,7 @@ def query_recall(
         if isinstance(auto_res.get("meta"), dict):
             auto_res["meta"]["read_only"] = eff_read_only
             auto_res["meta"]["in_memory_fallback"] = bool(eff_read_only and ro_needs_mem_fallback)
+            auto_res["meta"]["index_stale"] = bool(ro_index_stale)
         if (
             not eff_read_only
             and int((auto_res.get("meta") or {}).get("hebbian_edges_reinforced") or 0) > 0
@@ -9877,6 +9978,9 @@ def query_recall(
                     "ppr_iters": 0,
                     "ppr_alpha": eff_ppr_alpha,
                     "reinforce_enabled": eff_reinforce,
+                    "read_only": eff_read_only,
+                    "in_memory_fallback": used_in_memory_fallback,
+                    "index_stale": bool(ro_index_stale),
                     "hebbian_edges_boosted": 0,
                     "hebbian_edges_reinforced": 0,
                     "hebbian_neighbor_exposures_recorded": 0,
@@ -10915,6 +11019,7 @@ def query_recall(
             "reinforce_enabled": eff_reinforce,
             "read_only": eff_read_only,
             "in_memory_fallback": used_in_memory_fallback,
+            "index_stale": bool(ro_index_stale),
             "hebbian_edges_boosted": hebbian_edges_boosted,
             "hebbian_edges_reinforced": hebbian_edges_reinforced,
             "hebbian_neighbor_exposures_recorded": hebbian_neighbor_exposures_recorded,
