@@ -17358,15 +17358,17 @@ def check_for_upgrades(
     lat_t = _parse_semver_tuple(latest_version)
     update_available = bool(cur_t is not None and lat_t is not None and lat_t > cur_t)
 
+    rcfg: dict[str, Any] = {}
     runtime_mode = ""
     try:
-        rcfg = cns_config.load_repo_config(root)
+        rcfg = cns_config.load_repo_config(repo_root=root)
         runtime_mode = str(rcfg.get("runtime") or "").strip().lower()
     except Exception:
+        rcfg = {}
         runtime_mode = ""
-    is_cli_runtime = runtime_mode == "cli"
+    is_cli_runtime = runtime_mode in ("cli", "thin")
     if is_cli_runtime:
-        upgrade_command = "~/.cns/bin/cns update"
+        upgrade_command = cns_config._detect_runtime_upgrade_hint(root, rcfg)
     else:
         installer_cand = Path(__file__).resolve().parents[1] / "scripts" / "install.py"
         installer_path = str(installer_cand) if installer_cand.is_file() else "scripts/install.py"
@@ -29064,8 +29066,17 @@ def _main_bound(
             eff_id = args.id
             if eff_epic is None and not eff_id:
                 raise CnsError("init-epic requires at least one of --epic or --id")
+            explicit_repo = getattr(args, "repo", None) or getattr(args, "top_repo", None)
+            target_repo = _resolve_cli_repo_root(explicit_repo) if explicit_repo is not None else None
             if eff_epic is None and eff_id:
-                eff_epic = Path("specs") / str(eff_id).strip()
+                base_specs = (target_repo / "specs") if target_repo is not None else Path("specs")
+                eff_epic = base_specs / str(eff_id).strip()
+            else:
+                eff_epic_path = Path(eff_epic).expanduser()
+                if not eff_epic_path.is_absolute() and target_repo is not None:
+                    eff_epic = target_repo / eff_epic_path
+                else:
+                    eff_epic = eff_epic_path
             if not eff_id and eff_epic is not None:
                 eff_id = Path(eff_epic).name
             written = init_epic(eff_epic, str(eff_id), args.title, args.light, args.scope, team=getattr(args, "team", None))

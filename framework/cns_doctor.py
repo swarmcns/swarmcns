@@ -7295,6 +7295,60 @@ def run_doctor(
                         "reason": reason_val or "extension gate refused add-on",
                     }
                 )
+    # Parity with cns_overview: also surface refused MCP tools declared by active extensions.
+    try:
+        import types as _types  # noqa: PLC0415
+        import cns_extensions as _cns_ext_mcp  # noqa: PLC0415
+
+        if (
+            hasattr(_cns_ext_mcp, "has_installed_extensions")
+            and hasattr(_cns_ext_mcp, "collect_extension_mcp_tools")
+            and _cns_ext_mcp.has_installed_extensions()
+        ):
+            reserved_tools: set[str] = set()
+            escape_tools: set[str] = set()
+            try:
+                import cns_mcp as _cns_mcp_mod  # noqa: PLC0415
+
+                reserved_tools = set(_cns_mcp_mod.TOOL_REGISTRY.keys())
+                escape_tools = set(_cns_mcp_mod.HUMAN_ONLY_ESCAPE_TOOLS)
+            except Exception:  # noqa: BLE001 — fall back to built-in deny-list inside cns_extensions
+                reserved_tools = set()
+                escape_tools = set()
+            _probe_srv = _types.SimpleNamespace(repo_root=root, profile="core", agent="doctor")
+            _accepted_tools, _tool_rejections = _cns_ext_mcp.collect_extension_mcp_tools(
+                _probe_srv,
+                repo_root=root,
+                reserved_tool_names=reserved_tools,
+                human_only_escape_tools=escape_tools or None,
+            )
+            seen_inactive_ext = {
+                (item["name"], item["status"])
+                for item in addons_refused_reasons
+            }
+            redact_fn = getattr(_cns_ext_mcp, "_redact_diagnostic_text", None)
+            for rej in _tool_rejections or []:
+                if not isinstance(rej, dict):
+                    continue
+                r_name = str(
+                    rej.get("name") or rej.get("extension") or rej.get("package_name") or "unknown"
+                ).strip()
+                r_tool = str(rej.get("tool") or "").strip()
+                r_status = str(rej.get("status") or "refused").strip()
+                if not r_tool and (r_name, r_status) in seen_inactive_ext:
+                    continue
+                r_reason = str(rej.get("reason") or r_status).strip()
+                if callable(redact_fn):
+                    r_reason = str(redact_fn(r_reason))
+                addons_refused_reasons.append(
+                    {
+                        "name": r_name,
+                        "status": r_status,
+                        "reason": r_reason[:300],
+                    }
+                )
+    except Exception:  # noqa: BLE001 — optional diagnostic never breaks doctor
+        pass
     addons_refused_count = len(addons_refused_reasons)
     extension_diagnostics["addons_refused"] = addons_refused_count
     extension_diagnostics["addons_refused_reasons"] = addons_refused_reasons
