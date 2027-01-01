@@ -2,6 +2,9 @@
 
 Find past shipped work, standing decisions, and Negative Memory across your repository in milliseconds (`cns recall`), defer work cleanly with read-only conditional triggers (`wake_on:`), benchmark two AI role-stacks from the exact same base commit (`cns bakeoff`), enforce Holdout Scenarios and Typed Personas, collaborate in live `#epic` Factory Rooms, monitor multi-repo portfolios with FinOps v2 telemetry, and validate runtime invariants using SwarmCNS™'s `$0` Digital-Twin Simulation Lab (`cns sim-lab`).
 
+> [!NOTE]
+> **Guide map — which handbook owns what:** This handbook is the canonical reference for **hybrid local `cns recall`**, read-only **`wake_on:` triggers**, **role-stack `cns bakeoff` scorecards**, **Holdout Scenarios / Typed Personas**, and **`#epic` Factory Rooms**. For deeper dives on companion topics mentioned here, see **[Knowledge Factory Handbook](KNOWLEDGE_FACTORY_HANDBOOK.md)** (curated `KFL`/`DEC` graph & doc-rot reminders), **[Terminal Control Room & FinOps Handbook](TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md)** (`cns top` & telemetry/cost accounting), **[Human `/recap` & Cross-Session Finder Handbook](HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS_HANDBOOK.md)** (`cns find-session`), and **[Demo Project & Collision Lab Handbook](DEMO_AND_COLLISION_LAB_HANDBOOK.md)** (interactive sandbox & collision stress tests).
+
 ## Table of Contents
 
 1. [1. Executive Summary](#1-executive-summary)

@@ -2,6 +2,9 @@
 
 Run bounded, human-governed Autopilot dispatching (`cns dispatch`) with mechanical capability caps, Green/Amber/Orange/Red budget pacing, `$0` local reactive reflexes (`cns reflex`), SHA-256-pinned skills (`cns skills`), ACP editor connections (`cns acp serve`), and a deterministic `<= 5s` global kill-switch (`cns kill-switch`). This guide serves both agent builders seeking safe automation defaults and platform engineers configuring SwarmCNS™'s Layer-1 Safety Kernel and opt-in `modules/autopilot/` dispatcher.
 
+> [!NOTE]
+> **Autopilot guide split (Safety Kernel vs. Governance Lifecycle):** This handbook owns the **always-on Layer-1 Safety Kernel** — capability profiles, Green/Amber/Orange/Red budget pacing, `$0` reactive reflexes (`cns reflex`), SHA-256-pinned skills (`cns skills`), native ACP (`cns acp serve`), `cns dispatch`, and the `<= 5s` global kill switch (`cns kill-switch`). For **Autopilot v2 governance** (AI Constitution `Layer 0.5`, 3-Choice Policy Studio `cns/mandates.yaml`, Causal Decision Rollback, `wait-human`, and reversible archive/trash), read **[Autonomous Project Lifecycle Handbook](AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)**.
+
 ## Table of Contents
 
 1. [1. Executive Summary](#1-executive-summary)

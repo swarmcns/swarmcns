@@ -2,6 +2,13 @@
 
 Accept external ideas, bug reports, Slack/bot drops, and authenticated emails safely into SwarmCNS's quarantined **#1 Inbox** stream without exposing coding agents to prompt injection or polluting `OWNER_INBOX.md`. This handbook is written for both human operators triaging incoming work and automation builders wiring Gmail, Cloudflare Email Routing, or blind write-only MCP bots.
 
+> [!NOTE]
+> **Intake & automation guide split — pick the right guide:**
+> - **This guide** owns **quarantined `#1 Inbox` triage** (`INB-*` cards), **Push-on-Intake** `.cns-board/` notices, and the **Dual Email Bridge** (Gmail / Cloudflare Email Routing Workers / Google Workspace flows).
+> - **Outbound signed webhooks & GitHub `repository_dispatch`** (Slack, Discord, Zapier, n8n, Make, PagerDuty, mobile approval relays) → **[Webhooks & Automation Bridges Handbook](WEBHOOKS_AND_AUTOMATION_BRIDGES_HANDBOOK.md)**.
+> - **External AI assistants & multi-stream bot routing** (Grok, Dot, Duet, OpenClaw, `cns_routing.yaml`, `cns_intake_resolve`) → **[External Bots & Automated Streams Handbook](EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md)**.
+> - **Two-tier public GitHub + `support@swarmcns.ai` customer support operations** → **[Community & Support Control Plane Handbook](COMMUNITY_SUPPORT_CONTROL_PLANE_HANDBOOK.md)**.
+
 ## Table of Contents
 
 1. [1. Executive Summary](#1-executive-summary)

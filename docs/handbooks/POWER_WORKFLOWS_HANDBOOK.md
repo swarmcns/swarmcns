@@ -2,6 +2,9 @@
 
 Combine SwarmCNS's highest-leverage capabilities into fast, repeatable end-to-end engineering workflows—from 10-second repository onboarding and automated pull-request proof gates to parallel IDE worktrees, time-travel rollbacks, live terminal supervision, and offline build replays. This guide serves both team leads adopting multi-agent workflows and engineers looking for copy-ready commands across Antigravity, Claude Code, Codex, Cursor, and GitHub Actions.
 
+> [!NOTE]
+> **Where this guide fits:** This handbook preserves end-to-end recipe sequences combining onboarding, parallel worktrees, rollbacks, PR proof gates, `cns top`, and build replays. For the current Thin-Repo-first setup and everyday reference guides, start with **[Quick Start](../../QUICKSTART.md)**, **[Thin-Repo & `cns join` Handbook](THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)**, **[Worktree & `cns rewind` Handbook](WORKTREE_AND_REWIND_HANDBOOK.md)**, **[PR Proof Packets & Trust Handbook](PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md)**, or the **[Capabilities Directory](../CAPABILITIES.md)**.
+
 ## Table of Contents
 
 1. [1. Executive Summary](#1-executive-summary)

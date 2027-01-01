@@ -2,6 +2,9 @@
 
 Govern autonomous software and knowledge factories safely with **Constitutional Autopilot v2**: an agent-immutable **Default SwarmCNS AI Constitution (`Layer 0.5`)**, the **3-Choice Policy Studio (`cns/mandates.yaml`)**, **8 monotonic safety dials**, **Causal Decision Rollback (`DEC-*`)**, **`wait-human` gates**, and **reversible card archive/trash**. Designed for both team leads adopting bounded autonomous execution and engineers configuring formal `L0..L4` governance boundaries, SwarmCNS preserves a **strict Non-Autopilot Zero-Tax default** when governance is not enabled.
 
+> [!NOTE]
+> **Autopilot guide split (Governance Lifecycle vs. Safety Kernel):** This handbook owns **Constitutional Autopilot v2 governance** — the `Layer 0.5` AI Constitution, 3-Choice Policy Studio (`cns/mandates.yaml`), 8 monotonic dials, self-healing multi-wave runs, Causal Decision Rollback (`DEC-*`), `wait-human` gates, and reversible archive/trash. For the **Layer-1 Safety Kernel** (`cns reflex`, `cns skills`, `cns acp serve`, budget pacing bands, `cns dispatch` runner internals, and the `<= 5s` kill switch), read **[Autopilot Safety Kernel, Reflexes, Admitted Skills & ACP Handbook](AUTOPILOT_REFLEX_AND_ACP_HANDBOOK.md)**.
+
 ## Table of Contents
 
 1. [1. Executive Summary](#1-executive-summary)

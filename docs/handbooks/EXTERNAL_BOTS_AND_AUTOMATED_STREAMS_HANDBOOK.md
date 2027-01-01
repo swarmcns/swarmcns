@@ -2,6 +2,13 @@
 
 Turn SwarmCNS™ into a personal or team automation hub where external AI assistants and bots—such as Grok, Dot, Duet, OpenClaw, Slack/Discord bots, or custom scripts—watch social feeds, bookmarks, email, and the web, route items into specialized streams, and close their own resolved items without ever gaining access to your executable code or private files.
 
+> [!NOTE]
+> **Intake & automation guide split — pick the right guide:**
+> - **This guide** owns **connecting external AI assistants and bots** (Grok, Dot, Duet, OpenClaw, social/bookmark/web watchers) to multi-stream routing (`cns_routing.yaml`) and closing their own items with `cns_intake_resolve`.
+> - **Outbound signed webhooks & GitHub `repository_dispatch`** (Slack, Discord, Zapier, n8n, Make, PagerDuty, mobile relays) → **[Webhooks & Automation Bridges Handbook](WEBHOOKS_AND_AUTOMATION_BRIDGES_HANDBOOK.md)**.
+> - **Email bridge & quarantined `#1 Inbox` triage** (Gmail, Cloudflare Email Worker, `INB-*` promotion rules) → **[Inbox Triage & Dual Email Bridge Handbook](INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md)**.
+> - **Full private-company fleet governance & PII boundaries** → **[Autonomous Bot Fleet & Company Ops Handbook](AUTONOMOUS_BOT_FLEET_COMPANY_OPS_HANDBOOK.md)**.
+
 ## Table of Contents
 
 1. [1. Executive Summary](#1-executive-summary)

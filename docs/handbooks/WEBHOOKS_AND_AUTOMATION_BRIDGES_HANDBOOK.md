@@ -2,6 +2,13 @@
 
 Connect **SwarmCNS** to external automation platforms, incident tools, issue trackers, and mobile chat relays with zero background daemons and zero open ports on your workstation. This handbook covers outbound signed webhooks, inbound GitHub `repository_dispatch` intake, Zapier, IFTTT, n8n, Make, Slack, Discord, PagerDuty, two-way mobile approvals, and Linear/Jira syncing.
 
+> [!NOTE]
+> **Intake & automation guide split — pick the right guide:**
+> - **This guide** owns **outbound signed webhooks** (`cns notify`: Slack, Discord, Zapier, n8n, Make, PagerDuty, mobile approval relays) and **GitHub `repository_dispatch` intake** (`cns-intake.yml`).
+> - **Email & quarantined `#1 Inbox` triage** (Gmail, Cloudflare Email Worker, `INB-*` triage) → **[Inbox Triage & Dual Email Bridge Handbook](INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md)**.
+> - **External AI assistants & multi-stream bot routing** (Grok, Dot, Duet, OpenClaw, `cns_routing.yaml`, `cns_intake_resolve`) → **[External Bots & Automated Streams Handbook](EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md)**.
+> - **Filtered tracker & observability syncs** (Jira, Linear, Trello, Notion, Sentry/Datadog exports) → **[Selective Tracker & CRM Bridge Handbook](TRACKER_AND_CRM_BRIDGE_HANDBOOK.md)**.
+
 ## Table of Contents
 
 1. [1. Executive Summary](#1-executive-summary)
