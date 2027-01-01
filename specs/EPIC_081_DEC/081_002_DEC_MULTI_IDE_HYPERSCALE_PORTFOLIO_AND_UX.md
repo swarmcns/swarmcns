@@ -53,6 +53,10 @@ Verified across all supported IDE/client targets (`antigravity`, `claude`, `code
    - Fast (`< 200 ms` shallow) `diagnose_repo_setup()` wired into `cns init`, `cns onboard` (`--refresh` for older pre-purpose repos), and `cns doctor`:
      - Auto-detects repo characteristics: brownfield vs greenfield, domain signals (`*.lean`/`*.tex` -> `research`, app/CI -> `coding`, ops), scale tier, existing `AGENTS.md`/`CLAUDE.md`/wrappers, and installed IDEs on host lacking bundle/MCP activation.
      - Auto-applies 100% safe internal mechanics (`tree_index`/FTS5, `.lake`/archive pruning, `@AGENTS.md` non-shadowing) with zero user tuning, while presenting ONLY genuine policy choices (purpose, privacy posture, `push_policy` defaulting conservative `no_push` on private/research signals, and IDE `readonly` MCP wiring) as a 1-screen Recommended Profile (`--dry-run` preview on pre-purpose repos, never mutating existing configs silently).
+8. **Cross-IDE Rule Budget & Eviction Guard (`cns check-rules`, `cns doctor`, `plugins/`):**
+   - Tighten SwarmCNS's always-on plugin/repo pointer kernel to `<= 2,500` chars (~600 tokens), pushing deep procedures to on-demand skills.
+   - Ensure hard safety rules (`no_push`, `card_guard`, `PRIV-06`, `owns_paths`) remain mechanically enforced in CLI/MCP even if an IDE truncates always-on rules.
+   - Add per-IDE truncation/eviction budget checks to `cns check-rules` and `cns doctor`: Codex (`32,768` bytes combined global+repo `AGENTS.md`), Windsurf (`6,000` chars/file & `12,000` chars total), Claude Code (`@AGENTS.md` import + `40,000` chars), Cursor (always-on `.mdc`), and Antigravity (`16k` tokens), warning whenever combined global+repo rules risk eviction in a detected IDE.
 
 ---
 
