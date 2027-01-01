@@ -1472,6 +1472,18 @@ def _get_cached_verify_repo_security(repo_root: Path) -> dict[str, Any]:
 
 def _collect_addons_refused_summary(server: "EosMcpServer") -> dict[str, Any]:
     """Summarize refused SPI add-ons surfaced on ``server`` diagnostics."""
+    if (
+        getattr(server, "_ext_registry_cache", None) is None
+        and not getattr(server, "_ext_rejections", None)
+        and callable(getattr(server, "_effective_tool_registry", None))
+        and cns_extensions.has_installed_extensions()
+    ):
+        try:
+            server._effective_tool_registry()
+        except Exception as exc:  # noqa: BLE001 — optional diagnostic never breaks overview
+            log_fn = getattr(server, "_log", None)
+            if callable(log_fn):
+                log_fn(f"extension summary probe failed: {type(exc).__name__}: {exc}")
     rejections = list(getattr(server, "_ext_rejections", ()) or ())
     reasons: list[dict[str, str]] = []
     for rej in rejections:
@@ -6246,20 +6258,21 @@ def _tool_card_read_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
             + (" in multi_user mode." if sec_ctx["multi_user"] else "."),
             decision="deny_mcp_scope_clearance",
         )
-    try:
-        eff_exclude_private = _resolve_binary_exclude_private(
-            server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
-        )
-        _load_eos_recall().confirm_hebbian_followup(
-            server.repo_root,
-            epic_id=ep.name,
-            card_ids=[card.id],
-            signal_kind="followup_open",
-            exclude_private=eff_exclude_private,
-            caller_is_private=bool(card_is_lp or card_scope != cs.SCOPE_PUBLIC),
-        )
-    except Exception:  # noqa: BLE001
-        pass
+    if server.profile not in ("readonly", "owner_readonly"):
+        try:
+            eff_exclude_private = _resolve_binary_exclude_private(
+                server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
+            )
+            _load_eos_recall().confirm_hebbian_followup(
+                server.repo_root,
+                epic_id=ep.name,
+                card_ids=[card.id],
+                signal_kind="followup_open",
+                exclude_private=eff_exclude_private,
+                caller_is_private=bool(card_is_lp or card_scope != cs.SCOPE_PUBLIC),
+            )
+        except Exception:  # noqa: BLE001
+            pass
     tier, author, canonical_sha, approved_locally = _compute_card_trust(card, ep, server.repo_root, sec_ctx)
 
     comments_raw = epic_mod.parse_card_comments(card.body)

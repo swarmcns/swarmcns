@@ -452,3 +452,63 @@ def test_n3_search_all_scope_includes_searched_fields_and_hint_on_empty(tmp_path
     assert "body_head" in res["searched_fields"]["cards"]
     assert "cns_recall_related" in res["hint"]
     assert not (repo / ".cns-local" / "tree_index.sqlite").exists()
+
+
+def test_n2_card_read_readonly_never_mutates_hebbian_or_opens_lock(tmp_path: Path) -> None:
+    repo = _seed_test_repo(tmp_path, with_private_card=False)
+    cns_recall.build_or_refresh_recall_index(repo)
+    db_path = repo / ".cns-local" / "recall_index.sqlite"
+    assert db_path.exists()
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    finally:
+        conn.close()
+    lock_path = repo / ".cns-local" / "recall_index.lock"
+    if lock_path.exists():
+        lock_path.unlink()
+
+    before_local = _snapshot_local_state(repo)
+    for prof in ("readonly", "owner_readonly"):
+        srv = cns_mcp.CnsMcpServer(repo, profile=prof, is_http=False)
+        out = cns_mcp._tool_card_read(srv, {"epic": "EPIC_001_TST", "card_id": "S1-01"})
+        assert out.get("card_id") == "S1-01" or (isinstance(out.get("card"), dict) and out["card"].get("id") == "S1-01")
+    assert not lock_path.exists()
+    assert _snapshot_local_state(repo) == before_local
+
+    # Direct confirm_hebbian_followup on a chmod 0o555 repo must not raise PermissionError.
+    _chmod_tree(repo, 0o555, 0o444)
+    try:
+        res_cf = cns_recall.confirm_hebbian_followup(
+            repo,
+            epic_id="EPIC_001_TST",
+            card_ids=["S1-01"],
+            signal_kind="followup_open",
+        )
+        assert res_cf["hebbian_edges_reinforced"] == 0
+    finally:
+        _chmod_tree(repo, 0o755, 0o644)
+
+
+def test_n2_readonly_in_memory_fallback_isolates_multiscope_shards(tmp_path: Path) -> None:
+    repo = _seed_test_repo(tmp_path, with_private_card=True)
+    # Remove any on-disk index so query_recall must use :memory: fallback.
+    idx = repo / ".cns-local" / "recall_index.sqlite"
+    if idx.exists():
+        idx.unlink()
+    viewer_pub = cns_storage.ViewerContext(
+        visible=frozenset({cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE}),
+        viewer_id="scoped-viewer",
+    )
+    res = cns_recall.query_recall(
+        repo,
+        "secret_body_orchid_token",
+        viewer=viewer_pub,
+        exclude_private=False,
+        read_only=True,
+    )
+    assert res["meta"]["read_only"] is True
+    assert res["meta"]["in_memory_fallback"] is True
+    assert res["anchors"] == []
+    assert not idx.exists()
+

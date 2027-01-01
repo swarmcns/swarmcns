@@ -30624,6 +30624,18 @@ def _main_bound(
                 )
             repo_root = _resolve_cli_repo_root(explicit_repo_arg)
             if args.mcp_cmd == "config":
+                client_key = str(args.client or "").strip().lower()
+                client_spec = getattr(_eos_mcp, "MCP_CLIENT_SPECS", {}).get(client_key)
+                if client_spec is not None and getattr(client_spec, "config_format", "") == "toml":
+                    print(
+                        _eos_mcp.format_mcp_client_config(
+                            repo_root,
+                            profile=args.profile,
+                            client=args.client,
+                            agent=args.agent,
+                        )
+                    )
+                    return 0
                 cfg = _eos_mcp.build_mcp_client_config(
                     repo_root,
                     profile=args.profile,

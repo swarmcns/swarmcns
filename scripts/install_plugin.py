@@ -615,14 +615,18 @@ def _claude_agents_shadow_warning(repo_root: Path | None) -> str | None:
         agents_path = resolved / "AGENTS.md"
         if not agents_path.is_file() or agents_path.is_symlink():
             return None
-        claude_path = resolved / "CLAUDE.md"
-        if claude_path.is_file() and not claude_path.is_symlink():
-            text = claude_path.read_text(encoding="utf-8", errors="replace")
-            if not _has_agents_md_import_line(text):
-                return (
-                    "CLAUDE.md already exists alongside AGENTS.md without '@AGENTS.md'; "
-                    "existing rules were preserved, but add '@AGENTS.md' on line 1 so shared rules are not shadowed."
-                )
+        for claude_path, label in (
+            (resolved / "CLAUDE.md", "CLAUDE.md"),
+            (resolved / ".claude" / "CLAUDE.md", ".claude/CLAUDE.md"),
+        ):
+            if claude_path.is_file() and not claude_path.is_symlink():
+                text = claude_path.read_text(encoding="utf-8", errors="replace")
+                if not _has_agents_md_import_line(text):
+                    return (
+                        f"{label} already exists alongside AGENTS.md without '@AGENTS.md'; "
+                        f"existing rules were preserved, but add '@AGENTS.md' on line 1 of {label} so shared rules are not shadowed."
+                    )
+                return None
     except OSError:
         return None
     return None

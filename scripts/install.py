@@ -887,8 +887,17 @@ def _claude_agents_shadow_warning(destination: Path) -> str | None:
         agents_path = dest / "AGENTS.md"
         if not agents_path.is_file() or agents_path.is_symlink():
             return None
-        claude_path = dest / "CLAUDE.md"
-        if not claude_path.is_file() or claude_path.is_symlink():
+        claude_path = None
+        claude_label = "CLAUDE.md"
+        for cand_path, cand_label in (
+            (dest / "CLAUDE.md", "CLAUDE.md"),
+            (dest / ".claude" / "CLAUDE.md", ".claude/CLAUDE.md"),
+        ):
+            if cand_path.is_file() and not cand_path.is_symlink():
+                claude_path = cand_path
+                claude_label = cand_label
+                break
+        if claude_path is None:
             return None
         text = claude_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -904,9 +913,9 @@ def _claude_agents_shadow_warning(destination: Path) -> str | None:
         if re.search(r"(?:^|\s)@(?:\./)?AGENTS\.md\b", raw):
             return None
     return (
-        "WARNING: CLAUDE.md exists alongside AGENTS.md without '@AGENTS.md'. "
+        f"WARNING: {claude_label} exists alongside AGENTS.md without '@AGENTS.md'. "
         "Claude Code shadows repository AGENTS.md when '@AGENTS.md' is missing; "
-        "add '@AGENTS.md' on line 1 of CLAUDE.md so shared rules load cleanly."
+        f"add '@AGENTS.md' on line 1 of {claude_label} so shared rules load cleanly."
     )
 
 

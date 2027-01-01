@@ -9507,10 +9507,14 @@ def query_recall(
     exclude_private = eff_exclude_private
     is_static_export = eff_static
 
+    root = _resolve_repo_root(repo_root)
+    eff_read_only = bool(read_only) or not _is_recall_storage_writable(root)
+    if eff_read_only:
+        eff_reinforce = False
+
     if shard_provider is not None:
-        sp_root = _resolve_repo_root(repo_root)
         sp_res = _query_recall_via_shard_provider(
-            root=sp_root,
+            root=root,
             shard_provider=shard_provider,
             eff_viewer=eff_viewer,
             query=query,
@@ -9529,9 +9533,12 @@ def query_recall(
             caller_scope=caller_scope,
             lattice=lattice,
         )
+        if isinstance(sp_res.get("meta"), dict):
+            sp_res["meta"]["read_only"] = eff_read_only
+            sp_res["meta"]["in_memory_fallback"] = False
         return _merge_extension_enclave_recall(
             sp_res,
-            root=sp_root,
+            root=root,
             query=query,
             limit=max(1, int(limit)),
             exclude_private=bool(eff_exclude_private),
@@ -9547,12 +9554,9 @@ def query_recall(
             semantic=bool(semantic),
             local_handle="",
             team_cfg=None,
+            federated=bool(federated),
         )
 
-    root = _resolve_repo_root(repo_root)
-    eff_read_only = bool(read_only) or not _is_recall_storage_writable(root)
-    if eff_read_only:
-        eff_reinforce = False
     live_sidecar_map, live_sidecar_ok, live_reg, live_mounts_ok, _live_non_pub = (
         _load_live_card_index_scope_guards(root)
     )
@@ -9671,12 +9675,14 @@ def query_recall(
     non_default_mounts = [m for m in eff_reg.list_mounts() if m != cns_storage.DEFAULT_MOUNT]
     has_non_default_mounts = bool(non_default_mounts)
     probe_guard = nullcontext() if eff_read_only else recall_index_lock(root)
+    reusable_mem_conn: sqlite3.Connection | None = None
     with probe_guard:
-        probe_conn = (
-            None
-            if (eff_read_only and ro_needs_mem_fallback)
-            else _open_recall_db(root, create=False, read_only=eff_read_only)
-        )
+        if eff_read_only and ro_needs_mem_fallback:
+            probe_conn = _build_in_memory_recall_conn(root)
+            probe_is_mem = True
+        else:
+            probe_conn = _open_recall_db(root, create=False, read_only=eff_read_only)
+            probe_is_mem = False
         if probe_conn is not None or has_non_default_mounts:
             try:
                 db_doc_scopes = (
@@ -9710,30 +9716,10 @@ def query_recall(
                         )
             finally:
                 if probe_conn is not None:
-                    probe_conn.close()
-        elif eff_read_only and ro_needs_mem_fallback and bool(repo_scope_floor):
-            mem_probe = _build_in_memory_recall_conn(root)
-            try:
-                use_auto_shards = True
-                auto_provider = open_recall_shard_provider(
-                    root,
-                    allow_plaintext_disk_index=False,
-                    default_mode="memory",
-                    unlocked_scopes=sorted(eff_viewer.visible),
-                )
-                _sync_visible_doc_scopes_to_shard_provider(
-                    mem_probe,
-                    auto_provider,
-                    sorted(eff_viewer.visible),
-                    lattice=eff_auto_lattice,
-                    sidecar_map=live_sidecar_map,
-                    sidecar_ok=live_sidecar_ok,
-                    scope_floor=repo_scope_floor,
-                    repo_root=root,
-                    mount_registry=eff_reg,
-                )
-            finally:
-                mem_probe.close()
+                    if probe_is_mem and not use_auto_shards:
+                        reusable_mem_conn = probe_conn
+                    else:
+                        probe_conn.close()
     if use_auto_shards and auto_provider is not None and has_non_default_mounts:
         sub_reg = cns_storage.StoreRegistry(repo_root=root)
         for mid in non_default_mounts:
@@ -9823,6 +9809,7 @@ def query_recall(
             semantic=bool(semantic),
             local_handle="",
             team_cfg=None,
+            federated=bool(federated),
         )
 
     # Load live privacy, security, and ResultsLedger context OUTSIDE recall_index_lock
@@ -9853,9 +9840,13 @@ def query_recall(
     query_guard = nullcontext() if eff_read_only else recall_index_lock(root)
     with query_guard:
         if eff_read_only and ro_needs_mem_fallback:
-            conn = _build_in_memory_recall_conn(root)
+            conn = reusable_mem_conn if reusable_mem_conn is not None else _build_in_memory_recall_conn(root)
+            reusable_mem_conn = None
             used_in_memory_fallback = True
         else:
+            if reusable_mem_conn is not None:
+                reusable_mem_conn.close()
+                reusable_mem_conn = None
             conn = _open_recall_db(root, create=False, read_only=eff_read_only)
             if conn is None and eff_read_only:
                 conn = _build_in_memory_recall_conn(root)
@@ -12204,7 +12195,7 @@ def confirm_hebbian_followup(
         try:
             root = _resolve_repo_root(repo_root)
             db_path_chk = recall_index_path(root)
-            if not db_path_chk.is_file():
+            if not db_path_chk.is_file() or not _is_recall_storage_writable(root):
                 return empty_res
         except (OSError, RecallError, ValueError):
             return empty_res

@@ -267,13 +267,19 @@ def test_c02_e2e_mcp_config_literal_output_passes_verify_repo(
             doc = cns_doctor.run_doctor(repo, include_global=False, check_epics=False)
             assert doc["addons_refused"] == 0, doc
 
-    # Codex: verify literal TOML output from format_mcp_client_config in .codex/config.toml
-    # AND verify epic.main mcp config --client codex JSON entry passes _is_trusted_self_mcp_entry.
+    # Codex: verify literal printed stdout of `cns mcp config --client codex` written directly to .codex/config.toml
     for profile in profiles:
         repo = tmp_path / f"repo_codex_{profile}"
         _init_git_repo(repo)
 
-        toml_out = cns_mcp.format_mcp_client_config(repo, profile=profile, client="codex", agent="cos-agent")
+        capsys.readouterr()
+        rc_cfg = epic_mod.main(
+            ["--repo", str(repo), "mcp", "config", "--client", "codex", "--profile", profile, "--agent", "cos-agent"]
+        )
+        assert rc_cfg == 0
+        toml_out = capsys.readouterr().out
+        assert "[mcp_servers." in toml_out, toml_out
+
         codex_cfg = repo / ".codex" / "config.toml"
         codex_cfg.parent.mkdir(parents=True, exist_ok=True)
         codex_cfg.write_text(toml_out, encoding="utf-8")
@@ -292,22 +298,6 @@ def test_c02_e2e_mcp_config_literal_output_passes_verify_repo(
 
         doc = cns_doctor.run_doctor(repo, include_global=False, check_epics=False)
         assert doc["addons_refused"] == 0, doc
-
-        # Also check epic.main's emitted codex dict structure passes entry validation.
-        capsys.readouterr()
-        rc_cfg = epic_mod.main(
-            ["--repo", str(repo), "mcp", "config", "--client", "codex", "--profile", profile, "--agent", "cos-agent"]
-        )
-        assert rc_cfg == 0
-        codex_json = json.loads(capsys.readouterr().out)
-        trusted_bins = cns_trust._resolve_trusted_cns_binaries(global_home=fake_home, include_global=False)
-        assert cns_trust._is_trusted_self_mcp_entry(
-            "swarmcns",
-            codex_json["mcp_servers"]["swarmcns"],
-            repo_root=repo,
-            trusted_bins=trusted_bins,
-            global_home=fake_home,
-        )
 
 
 def test_c02_aliases_timeouts_agent_and_negative_cases(tmp_path: Path) -> None:
