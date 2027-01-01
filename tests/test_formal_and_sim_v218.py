@@ -52,7 +52,7 @@ NEW_LEAN_MODULES: tuple[str, ...] = (
 def test_cns_formal_root_imports_123_modules_including_v218() -> None:
     root_text = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     imports = [line.strip() for line in root_text.splitlines() if line.strip().startswith("import CnsFormal.")]
-    assert len(imports) == 129, f"Expected 129 Lean modules in CnsFormal.lean, got {len(imports)}"
+    assert len(imports) == 130, f"Expected 130 Lean modules in CnsFormal.lean, got {len(imports)}"
     assert len(imports) == len(set(imports))
     for mod in NEW_LEAN_MODULES:
         assert f"import CnsFormal.{mod}" in imports
@@ -160,7 +160,7 @@ def test_lean_exporter_check_passes_under_python_O() -> None:
 
 def test_live_python_gates_match_generated_lean_tables() -> None:
     generated = exporter.generate_lean_files()
-    assert len(generated) == 129
+    assert len(generated) == 130
 
     # Verify ScaleAdvisorGateMatrix arm-for-arm parity.
     sa_lines = {

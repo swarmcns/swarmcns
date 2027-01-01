@@ -191,13 +191,13 @@ def _invoke_site(
 def test_mcp_tool_counts_empty_scopes_and_mount_scope_ceiling(tmp_path: Path) -> None:
     repo = _make_tri_scope_repo(tmp_path, "mcp_counts")
     expected = {
-        "readonly": 51,
-        "owner_readonly": 51,
+        "readonly": 52,
+        "owner_readonly": 52,
         "inbox_only": 2,
         "cloud_worker": 14,
         "core": 20,
-        "cos": 93,
-        "full": 96,
+        "cos": 94,
+        "full": 97,
     }
     for prof, want in expected.items():
         srv = cns_mcp.CnsMcpServer(repo, profile=prof)

@@ -129,7 +129,7 @@ def test_cns_panel_bundle_files_scan_budget_and_discovery() -> None:
     fm_re = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
     skills_dir = REPO_ROOT / "plugins" / "antigravity-swarmcns" / "skills"
     skill_files = sorted(skills_dir.glob("*/SKILL.md"))
-    assert len(skill_files) == 18
+    assert len(skill_files) == 19
     total_fm = sum(len(fm_re.match(sf.read_text(encoding="utf-8")).group(0)) for sf in skill_files)
     assert total_fm < 5000
 
