@@ -227,7 +227,7 @@ def test_verification_and_cli_docs_reflect_epic080_totals() -> None:
 def test_sim_template_and_catalog_count_parity() -> None:
     sim_src = (FRAMEWORK / "cns_sim.py").read_text(encoding="utf-8")
     assert '"k8s", "recap"' in sim_src
-    assert "34 total" in sim_src
+    assert "35 total" in sim_src
     assert "recap=1" in sim_src
     assert "all 34 scenarios" in sim_src
 

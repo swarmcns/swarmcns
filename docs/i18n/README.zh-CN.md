@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: e83be401d0f67d1b494cae79fe8613ce44ee3a63cd6bed705b0627ea013b83f1 -->
+<!-- cns-i18n-source-sha256: 159637cc10564cbe6a7e199e66d027f317d5a9a06ca4d0ad2ec5cc104f3af6e0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 在任意 AI 智能体中说一句 *“card this in your CNS”* —— **SwarmCNS™ (`CNS`)**（`pip install swarmcns`，CLI：`cns` / `swarmcns`）使用纯 Git 文件将你已在付费使用的 AI 智能体和编程工具跨对话、跨 IDE、跨设备、跨团队连接起来——适用于软件工程、科学研究、商业运营、CRM 与知识管理。你的模型和 IDE 是**大脑**；SwarmCNS 是连接它们的**中枢神经系统**——赋予智能体共享**记忆**、实时**协同**、`$0` **安全护栏**以及按需启用的 **Autopilot 编排**，零云服务器、零数据库、零强制 API 密钥。
 
-[快速开始](QUICKSTART.zh-CN.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [安装与插件](../../docs/INSTALLATION.md) · [CLI 参考](../../docs/CLI_REFERENCE.md) · [仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [对比矩阵](../../docs/COMPARISON_MATRIX.md) · [操作手册（62 篇指南）](../../docs/handbooks/README.md) · [常见问题（129 问）](../../docs/FAQ.md) · [安全模型](../../SECURITY.md) · [验证报告](../../docs/VERIFICATION.md)
+[快速开始](QUICKSTART.zh-CN.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [安装与插件](../../docs/INSTALLATION.md) · [CLI 参考](../../docs/CLI_REFERENCE.md) · [仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [DeployTarget SPI](../../docs/DEPLOY_TARGET_SPI.md) · [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [对比矩阵](../../docs/COMPARISON_MATRIX.md) · [操作手册（62 篇指南）](../../docs/handbooks/README.md) · [常见问题（129 问）](../../docs/FAQ.md) · [安全模型](../../SECURITY.md) · [验证报告](../../docs/VERIFICATION.md)
 
 **在 X 上关注我们：** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star、登记与支持：** **[GitHub Star](https://github.com/swarmcns/swarmcns)** · **[探索 Hub](https://hub.swarmcns.ai)** · **[♥ 赞助](https://github.com/sponsors/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)**（[公告 Atom](https://updates.swarmcns.ai/feed.atom) · [发布 Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions)）
 
@@ -29,29 +29,29 @@
 
 ## 实时仪表盘与视觉导览
 
-启动本地、零 CDN 的仪表盘（`cns ui`，或运行 `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` 体验内置**演示项目**）——全新 **`v2.18.0` 零成本规模与负载顾问、可选 Autopilot 微蜂群路由、Plugin SPI v1.4、Hub v1.3 架构镜像与响应式看板子循环**、**`v2.17.0` 可选微蜂群批量推理、声明式通信拓扑、稳定副本 KV 前缀缓存亲和性与原生 Herdr v2 集成**、**`v2.16.1` HTTP MCP 100×+ 性能提升**、**`v2.16.0` 跨 CNS 迁移与 100% 实时导出 Lean 4 一致性**、**`v2.14.0` 自适应编排与 Pod 恢复**、**任务透镜（Mission Lenses）**、**赫布记忆图**、**待审批操作**以及**实时进度图**（**地铁图**、**网格**与**甘特图**视图），并配合**仓库用途**、**扩缩容与 Pod** 以及 **A2A / 组合**控制项，完整覆盖 **14 种语言**（含阿拉伯语与希伯来语 RTL）：
+启动本地、零 CDN 的 14 语言仪表盘（`cns ui`，或运行 `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` 体验内置合成**演示项目**）。无需离开本机，即可监督活跃工作流、通过 **Human Recap** 折叠面板在数秒内重建上下文、在宏观/中观/微观层级浏览依赖图与知识图谱，并裁决高风险负责人决策：
 
 ![SwarmCNS 实时仪表盘概览](../../docs/images/dashboard-overview.png)
 
 <table>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-board.png" alt="Board &amp; Swarms 实时协作">
-      <br><b>Board &amp; Swarms</b> — 实时多 IDE 会话、文件锁定、团队花名册与线程化交接。
+      <img src="../../docs/images/dashboard-recap-drawer.png" alt="即时人类 /recap 折叠面板">
+      <br><b>即时人类 <code>/recap</code> 折叠面板</b> — 15 秒内重建完整上下文，涵盖目标、关键决策、开放问题、下一步行动与一键下钻。
     </td>
     <td width="50%">
-      <img src="../../docs/images/dashboard-knowledge.png" alt="赫布记忆图与 GraphRAG 召回">
-      <br><b>赫布记忆图与召回</b> — 支持连边强度热力着色、关系筛选与史诗宏观视图的 HiDPI 2D Canvas 图谱。
+      <img src="../../docs/images/dashboard-dag.png" alt="依赖 DAG 与关键路径">
+      <br><b>依赖 DAG 与关键路径</b> — 支持缩放的卡片依赖网络、活跃史诗聚焦、关键路径高亮与实时缩略图。
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-kanban.png" alt="看板与卡片操作">
-      <br><b>看板与卡片操作</b> — 拖拽调整队列优先级、文件作用域锁以及实时卡片操作。
+      <img src="../../docs/images/dashboard-knowledge-graph.png" alt="知识图谱宏观/中观/微观缩放">
+      <br><b>知识图谱（宏观 / 中观 / 微观）</b> — 多尺度语义缩放，串联规范、决策、工作卡与验证证据。
     </td>
     <td width="50%">
-      <img src="../../docs/images/dashboard-approvals.png" alt="待审批操作与策略门控">
-      <br><b>待审批操作与策略门控</b> — 默认拒绝的 <code>action_policy.yaml</code> 审核队列与一次性人工审批令牌。
+      <img src="../../docs/images/dashboard-knowledge.png" alt="赫布记忆图与 GraphRAG 召回">
+      <br><b>赫布记忆图与召回</b> — 支持连边强度热力着色、关系筛选与运营洞察的 HiDPI 2D Canvas 图谱。
     </td>
   </tr>
 </table>

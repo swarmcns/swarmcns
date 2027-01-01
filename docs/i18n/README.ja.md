@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: e83be401d0f67d1b494cae79fe8613ce44ee3a63cd6bed705b0627ea013b83f1 -->
+<!-- cns-i18n-source-sha256: 159637cc10564cbe6a7e199e66d027f317d5a9a06ca4d0ad2ec5cc104f3af6e0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 どの AI エージェントでも *「card this in your CNS」* と話しかけるだけ — **SwarmCNS™ (`CNS`)**（`pip install swarmcns`、CLI: `cns` / `swarmcns`）は、既に利用中の AI エージェントやコーディングツールをチャット、IDE、デバイス、チームをまたいでプレーンな Git ファイルでつなぎます。ソフトウェア開発、科学研究、ビジネス運用、CRM、ナレッジ管理に対応します。モデルと IDE が**頭脳**なら、SwarmCNS はそれらを結ぶ**中枢神経系** — クラウドサーバーなし、データベースなし、必須 API キーなしで、共有**メモリ**、リアルタイム**協調**、`$0` **安全ガードレール**、オプトインの **Autopilot オーケストレーション**をもたらします。
 
-[クイックスタート](QUICKSTART.ja.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [インストールとプラグイン](../../docs/INSTALLATION.md) · [CLI リファレンス](../../docs/CLI_REFERENCE.md) · [ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [比較マトリクス](../../docs/COMPARISON_MATRIX.md) · [ハンドブック（62 ガイド）](../../docs/handbooks/README.md) · [FAQ（129 問答）](../../docs/FAQ.md) · [セキュリティ](../../SECURITY.md) · [検証記録](../../docs/VERIFICATION.md)
+[クイックスタート](QUICKSTART.ja.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [インストールとプラグイン](../../docs/INSTALLATION.md) · [CLI リファレンス](../../docs/CLI_REFERENCE.md) · [ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [DeployTarget SPI](../../docs/DEPLOY_TARGET_SPI.md) · [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [比較マトリクス](../../docs/COMPARISON_MATRIX.md) · [ハンドブック（62 ガイド）](../../docs/handbooks/README.md) · [FAQ（129 問答）](../../docs/FAQ.md) · [セキュリティ](../../SECURITY.md) · [検証記録](../../docs/VERIFICATION.md)
 
 **X でフォロー:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star・登録・支援:** **[GitHub で Star](https://github.com/swarmcns/swarmcns)** · **[Hub を探索](https://hub.swarmcns.ai)** · **[♥ スポンサー](https://github.com/sponsors/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)**（[お知らせ Atom](https://updates.swarmcns.ai/feed.atom) · [リリース Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions)）
 
@@ -29,29 +29,29 @@
 
 ## ライブダッシュボード & ビジュアルツアー
 
-ゼロ CDN のローカルダッシュボードを起動します（`cns ui`、同梱の**デモプロジェクト**を試す場合は `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766`）— **`v2.18.0` ゼロコストのスケール＆ワークロードアドバイザー・オプトイン型 Autopilot マイクロスウォームルーティング・Plugin SPI v1.4・Hub v1.3 スキーマミラー＆リアクティブボードサブループ**、**`v2.17.0` オプトイン型マイクロスウォーム一括推論・宣言的通信トポロジー・レプリカ KV プレフィックスキャッシュ親和性・ネイティブ Herdr v2 統合**、**`v2.16.1` HTTP MCP 100 倍以上高速化**、**`v2.16.0` クロス CNS 転送＆Lean 4 ライブエクスポートパリティ**、**`v2.14.0` 適応的オーケストレーション＆ポッド復旧**、**ミッションレンズ（Mission Lenses）**、**ヘッブ記憶グラフ**、**保留中のアクション承認**、および**ライブ進捗マップ**（**サブウェイ**・**グリッド**・**ガント**表示）に加え、**リポジトリの目的**、**スケーリングとポッド**、**A2A / 構成**コントロールを **14 言語**（アラビア語・ヘブライ語 RTL 対応）で提供します：
+ゼロ CDN・14 言語対応のローカルダッシュボードを起動します（`cns ui`、同梱の合成**デモプロジェクト**を試す場合は `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766`）。ローカル環境のまま、アクティブなワークストリームの監視、**Human Recap** による数秒での文脈復元、依存 DAG・ナレッジグラフ・ヘッブ記憶グラフのズーム探索、高リスク判断の承認を行えます：
 
 ![SwarmCNS ライブダッシュボード概要](../../docs/images/dashboard-overview.png)
 
 <table>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-board.png" alt="Board &amp; Swarms ライブ協調">
-      <br><b>Board &amp; Swarms</b> — 複数 IDE セッション、ファイルロック、チーム名簿、スレッド引き継ぎ。
+      <img src="../../docs/images/dashboard-recap-drawer.png" alt="即時 Human /recap パネル">
+      <br><b>即時 Human <code>/recap</code> パネル</b> — 目標・主要決定・未解決課題・次の一手とワンクリック詳細遷移で 15 秒以内に文脈を再読み込み。
     </td>
     <td width="50%">
-      <img src="../../docs/images/dashboard-knowledge.png" alt="ヘッブ記憶グラフ & GraphRAG リコール">
-      <br><b>ヘッブ記憶グラフ &amp; リコール</b> — エッジ強度のヒートカラー表示、リレーションフィルター、エピックマクロビューを備えた HiDPI 2D Canvas グラフ。
+      <img src="../../docs/images/dashboard-dag.png" alt="依存 DAG & クリティカルパス">
+      <br><b>依存 DAG &amp; クリティカルパス</b> — アクティブエピック絞り込み、クリティカルパス強調、ミニマップ付きズーム可能グラフ。
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-kanban.png" alt="カンバン & カード操作">
-      <br><b>カンバン &amp; カード操作</b> — ドラッグで優先順位変更、ファイルスコープロック、リアルタイムのカード操作。
+      <img src="../../docs/images/dashboard-knowledge-graph.png" alt="ナレッジグラフ（マクロ / メソ / ミクロ）">
+      <br><b>ナレッジグラフ（マクロ / メソ / ミクロ）</b> — 仕様・決定・カード・検証証跡を結ぶマルチスケール意味ズーム。
     </td>
     <td width="50%">
-      <img src="../../docs/images/dashboard-approvals.png" alt="保留中のアクション承認 & ポリシーゲート">
-      <br><b>保留中のアクション承認 &amp; ポリシーゲート</b> — 使い捨ての人間承認トークンを備えたデフォルト拒否 <code>action_policy.yaml</code> レビューキュー。
+      <img src="../../docs/images/dashboard-knowledge.png" alt="ヘッブ記憶グラフ & GraphRAG リコール">
+      <br><b>ヘッブ記憶グラフ &amp; リコール</b> — エッジ強度のヒートカラー表示、リレーションフィルター、運用インサイトを備えた HiDPI 2D Canvas グラフ。
     </td>
   </tr>
 </table>

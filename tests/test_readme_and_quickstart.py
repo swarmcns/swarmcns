@@ -19,10 +19,10 @@ from cns_version import CNS_VERSION  # noqa: E402
 EXPECTED_HERO_SCREENSHOTS = (
     "docs/images/swarmcns-cover.png",
     "docs/images/dashboard-overview.png",
-    "docs/images/dashboard-board.png",
-    "docs/images/dashboard-kanban.png",
+    "docs/images/dashboard-recap-drawer.png",
+    "docs/images/dashboard-dag.png",
+    "docs/images/dashboard-knowledge-graph.png",
     "docs/images/dashboard-knowledge.png",
-    "docs/images/dashboard-approvals.png",
     "docs/images/dashboard-mission-lens.png",
     "docs/images/dashboard-purpose-wizard.png",
     "docs/images/dashboard-pods-scaling.png",

@@ -60,7 +60,7 @@ def test_cns_formal_root_imports_127_modules_including_v219() -> None:
         for line in root_text.splitlines()
         if line.strip().startswith("import CnsFormal.")
     ]
-    assert len(imports) == 131, f"Expected 131 Lean modules in CnsFormal.lean, got {len(imports)}"
+    assert len(imports) == 132, f"Expected 132 Lean modules in CnsFormal.lean, got {len(imports)}"
     assert len(imports) == len(set(imports))
     for mod in NEW_LEAN_MODULES:
         assert f"import CnsFormal.{mod}" in imports
@@ -169,7 +169,7 @@ def test_lean_exporter_check_passes_under_python_O() -> None:
 
 def test_live_python_gates_match_generated_lean_tables() -> None:
     generated = exporter.generate_lean_files()
-    assert len(generated) == 131
+    assert len(generated) == 132
 
     # SelfOrgCoordinatorGateMatrix (32 states)
     so_lines = {
@@ -339,8 +339,8 @@ def test_sim_lab_suite_help_mentions_30_scenarios() -> None:
 def test_sim_lab_all_has_30_passing_scenarios_including_v219() -> None:
     res = cns_sim.run_sim_lab(suite="all")
     assert res["suite"] == "all"
-    assert res["total_count"] == 34
-    assert res["passed_count"] == 34, res
+    assert res["total_count"] == 35
+    assert res["passed_count"] == 35, res
     assert res["all_passed"] is True, res
     assert res["token_cost_usd"] == 0.0
     ids = {sc["id"] for sc in res["scenarios"]}

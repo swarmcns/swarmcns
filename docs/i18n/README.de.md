@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: e83be401d0f67d1b494cae79fe8613ce44ee3a63cd6bed705b0627ea013b83f1 -->
+<!-- cns-i18n-source-sha256: 159637cc10564cbe6a7e199e66d027f317d5a9a06ca4d0ad2ec5cc104f3af6e0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Das zentrale Nervensystem für KI-Coding-Agenten](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 Sag einfach *"card this in your CNS"* in einem beliebigen KI-Agenten — **SwarmCNS™ (`CNS`)** (`pip install swarmcns`, CLI: `cns` / `swarmcns`) verbindet die KI-Agenten und Coding-Tools, für die du bereits bezahlst, über Chats, IDEs, Geräte und Teams hinweg in einfachen Git-Dateien — für Softwareentwicklung, wissenschaftliche Forschung, Unternehmensabläufe, CRM und Wissensmanagement. Deine Modelle und IDEs sind die **Gehirne**; SwarmCNS ist das **zentrale Nervensystem**, das sie verbindet — mit gemeinsamem **Gedächtnis**, Live-**Koordination**, `$0`-**Sicherheits-Leitplanken** und optionaler **Autopilot-Orchestrierung**, ganz ohne Cloud-Server, ohne Datenbank und ohne verpflichtende API-Keys.
 
-[Schnellstart](QUICKSTART.de.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [Installation & Plugins](../../docs/INSTALLATION.md) · [CLI-Referenz](../../docs/CLI_REFERENCE.md) · [Dashboard-Tour](../../docs/DASHBOARD_TOUR.md) · [Plattform-Karte](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [Vergleichsmatrix](../../docs/COMPARISON_MATRIX.md) · [Handbücher (62 Leitfäden)](../../docs/handbooks/README.md) · [FAQ (129 F&A)](../../docs/FAQ.md) · [Sicherheit](../../SECURITY.md) · [Verifikation](../../docs/VERIFICATION.md)
+[Schnellstart](QUICKSTART.de.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [Installation & Plugins](../../docs/INSTALLATION.md) · [CLI-Referenz](../../docs/CLI_REFERENCE.md) · [Dashboard-Tour](../../docs/DASHBOARD_TOUR.md) · [DeployTarget SPI](../../docs/DEPLOY_TARGET_SPI.md) · [Plattform-Karte](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [Vergleichsmatrix](../../docs/COMPARISON_MATRIX.md) · [Handbücher (62 Leitfäden)](../../docs/handbooks/README.md) · [FAQ (129 F&A)](../../docs/FAQ.md) · [Sicherheit](../../SECURITY.md) · [Verifikation](../../docs/VERIFICATION.md)
 
 **Folge uns auf X:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star, Anmeldung & Unterstützung:** **[Star auf GitHub](https://github.com/swarmcns/swarmcns)** · **[Hub erkunden](https://hub.swarmcns.ai)** · **[♥ Sponsorn](https://github.com/sponsors/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)** ([Ankündigungs-Atom](https://updates.swarmcns.ai/feed.atom) · [Release-Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions))
 
@@ -29,29 +29,29 @@ Sag einfach *"card this in your CNS"* in einem beliebigen KI-Agenten — **Swarm
 
 ## Live-Dashboard & Visuelle Tour
 
-Starte das lokale Dashboard ohne CDN (`cns ui` oder `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` für das mitgelieferte **Demo Project**) — mit **`v2.18.0` Kostenloser Skalierungs- & Workload-Berater, Opt-in-Autopilot-Micro-Swarm-Routing, Plugin-SPI v1.4, Hub-v1.3-Schema-Spiegel & reaktiver Board-Subloop**, **`v2.17.0` Opt-in-Micro-Swarm-Masseninferenz, deklarativen Kommunikationstopologien, stabiler Replica-KV-Prefix-Cache-Affinität & nativer Herdr-v2-Integration**, **`v2.16.1` HTTP-MCP-Performance (100×+)**, **`v2.16.0` Cross-CNS-Transfer & 100 % Live-exportierter Lean-4-Parität**, **`v2.14.0` Adaptiver Orchestrierung & Pod-Wiederherstellung**, **Missions-Linsen (Mission Lenses)**, dem **Hebb’schen Speichergraphen**, **Ausstehenden Aktionsfreigaben** und der **Live-Fortschrittskarte** (**Subway**-, **Grid**- und **Gantt**-Ansichten), ergänzt durch Steuerungen für **Repository-Zweck**, **Skalierung & Pods** und **A2A / Komposition** in **14 Sprachen** (inkl. Arabisch & Hebräisch RTL):
+Starte das lokale Dashboard ohne CDN in 14 Sprachen (`cns ui` oder `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` für das mitgelieferte synthetische **Demo Project**). Überwache aktive Workstreams, lade den vollständigen Kontext in Sekunden per **Human Recap**, navigiere Abhängigkeits- und Wissensgraphen auf allen Zoom-Stufen und triff wichtige Freigaben direkt lokal:
 
 ![SwarmCNS Live-Dashboard-Übersicht](../../docs/images/dashboard-overview.png)
 
 <table>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-board.png" alt="Live-Koordination Board &amp; Swarms">
-      <br><b>Board &amp; Swarms</b> — Live-Multi-IDE-Sitzungen, Dateisperren, Team-Übersicht und Thread-Übergaben.
+      <img src="../../docs/images/dashboard-recap-drawer.png" alt="Human /recap Ausklapp-Panel">
+      <br><b>Sofortiges Human-<code>/recap</code>-Panel</b> — Kontext in unter 15 Sekunden neu laden mit Ziel, Schlüsselentscheidungen, offenen Fragen, nächstem Schritt und 1-Klick-Drill-ins.
     </td>
     <td width="50%">
-      <img src="../../docs/images/dashboard-knowledge.png" alt="Hebb’scher Speichergraph & GraphRAG-Abruf">
-      <br><b>Hebb’scher Speichergraph &amp; Abruf</b> — HiDPI-2D-Canvas-Graph mit Kantenstärke-Wärmefärbung, Relationsfiltern und Epic-Makroansicht.
+      <img src="../../docs/images/dashboard-dag.png" alt="Abhängigkeits-DAG & Kritischer Pfad">
+      <br><b>Abhängigkeits-DAG &amp; Kritischer Pfad</b> — Zoombarer Aufgabengraph mit Fokus auf das aktive Epic, hervorgehobenem kritischem Pfad und Live-Minimap.
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-kanban.png" alt="Kanban & Kartenaktionen">
-      <br><b>Kanban &amp; Kartenaktionen</b> — Per Drag-and-Drop priorisierbare Warteschlangen, Dateibereichs-Sperren und Live-Kartenaktionen.
+      <img src="../../docs/images/dashboard-knowledge-graph.png" alt="Wissensgraph Macro / Meso / Micro">
+      <br><b>Wissensgraph (Macro / Meso / Micro)</b> — Mehrskaliger semantischer Zoom über Spezifikationen, Entscheidungen, Karten und Nachweise.
     </td>
     <td width="50%">
-      <img src="../../docs/images/dashboard-approvals.png" alt="Ausstehende Aktionsfreigaben & Policy-Gate">
-      <br><b>Ausstehende Aktionsfreigaben &amp; Policy-Gate</b> — Default-Deny-Warteschlange für <code>action_policy.yaml</code> mit einmaligen menschlichen Freigabe-Tokens.
+      <img src="../../docs/images/dashboard-knowledge.png" alt="Hebb’scher Speichergraph & GraphRAG-Abruf">
+      <br><b>Hebb’scher Speichergraph &amp; Abruf</b> — HiDPI-2D-Canvas-Graph mit Kantenstärke-Wärmefärbung, Relationsfiltern und Operator-Insights.
     </td>
   </tr>
 </table>

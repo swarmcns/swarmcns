@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: e83be401d0f67d1b494cae79fe8613ce44ee3a63cd6bed705b0627ea013b83f1 -->
+<!-- cns-i18n-source-sha256: 159637cc10564cbe6a7e199e66d027f317d5a9a06ca4d0ad2ec5cc104f3af6e0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — O Sistema Nervoso Central para Agentes de Código IA](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 Diga *"card this in your CNS"* em qualquer agente de IA — **SwarmCNS™ (`CNS`)** (`pip install swarmcns`, CLI: `cns` / `swarmcns`) conecta os agentes de IA e ferramentas de programação pelos quais você já paga entre chats, IDEs, dispositivos e equipes usando arquivos Git simples — para engenharia de software, pesquisa científica, operações de negócios, CRM e gestão do conhecimento. Seus modelos e IDEs são os **cérebros**; o SwarmCNS é o **Sistema Nervoso Central** que os conecta — dando aos seus agentes **Memória** compartilhada, **Coordenação** ao vivo, **Guardrails de Segurança** de `$0` e **Orquestração Autopilot** opcional, sem servidor na nuvem, sem banco de dados e sem chaves de API obrigatórias.
 
-[Início Rápido](QUICKSTART.pt-BR.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [Instalação e Plugins](../../docs/INSTALLATION.md) · [Referência CLI](../../docs/CLI_REFERENCE.md) · [Tour do Dashboard](../../docs/DASHBOARD_TOUR.md) · [Mapa da Plataforma](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [Matriz Comparativa](../../docs/COMPARISON_MATRIX.md) · [Manuais (62 Guias)](../../docs/handbooks/README.md) · [FAQ (129 P&R)](../../docs/FAQ.md) · [Segurança](../../SECURITY.md) · [Verificação](../../docs/VERIFICATION.md)
+[Início Rápido](QUICKSTART.pt-BR.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [Instalação e Plugins](../../docs/INSTALLATION.md) · [Referência CLI](../../docs/CLI_REFERENCE.md) · [Tour do Dashboard](../../docs/DASHBOARD_TOUR.md) · [DeployTarget SPI](../../docs/DEPLOY_TARGET_SPI.md) · [Mapa da Plataforma](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [Matriz Comparativa](../../docs/COMPARISON_MATRIX.md) · [Manuais (62 Guias)](../../docs/handbooks/README.md) · [FAQ (129 P&R)](../../docs/FAQ.md) · [Segurança](../../SECURITY.md) · [Verificação](../../docs/VERIFICATION.md)
 
 **Siga no X:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star, cadastro e apoio:** **[Star no GitHub](https://github.com/swarmcns/swarmcns)** · **[Explorar Hub](https://hub.swarmcns.ai)** · **[♥ Apoiar](https://github.com/sponsors/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)** ([Atom Anúncios](https://updates.swarmcns.ai/feed.atom) · [Atom Releases](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions))
 
@@ -29,29 +29,29 @@ Diga *"card this in your CNS"* em qualquer agente de IA — **SwarmCNS™ (`CNS`
 
 ## Dashboard ao Vivo e Tour Visual
 
-Inicie o Dashboard local sem CDN (`cns ui` ou `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` para o **Demo Project** incluído) — com **`v2.18.0` Consultor de Escala e Carga sem custo, Roteamento opcional de Micro-Enxames no Autopilot, Plugin SPI v1.4, Espelho de Esquema Hub v1.3 e Subloop Reativo do Quadro**, **`v2.17.0` Inferência em Massa de Micro-Enxames opcional, Topologias de Comunicação declarativas, Afinidade de Cache de Prefixo KV em Réplicas e Integração Nativa com Herdr v2**, **`v2.16.1` Desempenho HTTP MCP 100×+**, **`v2.16.0` Transferência entre CNS e Paridade Lean 4 ao vivo**, **`v2.14.0` Orquestração Adaptativa e Recuperação de Pods**, **Lentes de Missão**, o **Grafo de Memória Hebbiana**, as **Aprovações de Ação Pendentes** e o **Mapa de Progresso ao Vivo** (visões **Subway**, **Grid** e **Gantt**), ao lado dos controles de **Propósito do Repositório**, **Escalabilidade e Pods** e **A2A / Composição** em **14 idiomas** (incluindo árabe e hebraico RTL):
+Inicie o Dashboard local sem CDN em 14 idiomas (`cns ui` ou `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` para o **Demo Project** sintético incluído). Supervisione fluxos de trabalho ativos, recarregue o contexto em segundos com o **Human Recap**, navegue em grafos de dependências e conhecimento em múltiplas escalas e resolva decisões críticas localmente:
 
 ![Visão Geral do Dashboard SwarmCNS](../../docs/images/dashboard-overview.png)
 
 <table>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-board.png" alt="Coordenação ao vivo Board &amp; Swarms">
-      <br><b>Board &amp; Swarms</b> — Sessões multi-IDE ao vivo, travas de arquivos, equipe e handoffs em threads.
+      <img src="../../docs/images/dashboard-recap-drawer.png" alt="Painel Human /recap">
+      <br><b>Painel Instantâneo Human <code>/recap</code></b> — Recarregue o contexto completo em menos de 15 segundos com Objetivo, Decisões-Chave, Questões Abertas, Próximo Passo e links diretos.
     </td>
     <td width="50%">
-      <img src="../../docs/images/dashboard-knowledge.png" alt="Grafo de Memória Hebbiana e Recall GraphRAG">
-      <br><b>Grafo de Memória Hebbiana e Recall</b> — Grafo em Canvas 2D HiDPI com coloração térmica da força das arestas, filtros de relação e Visão Macro de Épicos.
+      <img src="../../docs/images/dashboard-dag.png" alt="DAG de Dependências e Caminho Crítico">
+      <br><b>DAG de Dependências e Caminho Crítico</b> — Grafo com zoom, foco no épico ativo, destaque do caminho crítico e minimapa ao vivo.
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-kanban.png" alt="Kanban e Ações de Cartões">
-      <br><b>Kanban e Ações de Cartões</b> — Filas priorizáveis por arrastar e soltar, travas de escopo de arquivos e ações ao vivo.
+      <img src="../../docs/images/dashboard-knowledge-graph.png" alt="Grafo de Conhecimento Macro / Meso / Micro">
+      <br><b>Grafo de Conhecimento (Macro / Meso / Micro)</b> — Zoom semântico multiescala conectando specs, decisões, cartões e evidências.
     </td>
     <td width="50%">
-      <img src="../../docs/images/dashboard-approvals.png" alt="Aprovações de Ação Pendentes e Portão de Política">
-      <br><b>Aprovações de Ação Pendentes e Política</b> — Fila de revisão <code>action_policy.yaml</code> de negação por padrão com tokens humanos de uso único.
+      <img src="../../docs/images/dashboard-knowledge.png" alt="Grafo de Memória Hebbiana e Recall GraphRAG">
+      <br><b>Grafo de Memória Hebbiana e Recall</b> — Canvas 2D HiDPI com coloração térmica da força das arestas, filtros de relação e insights operacionais.
     </td>
   </tr>
 </table>

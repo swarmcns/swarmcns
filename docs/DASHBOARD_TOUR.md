@@ -21,13 +21,13 @@ python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766
 4. [Kanban Board & Universal Card Actions](#kanban-board--universal-card-actions)
 5. [Epics & Specs Reader](#epics--specs-reader)
 6. [Graphs — Dependency DAG](#graphs--dependency-dag)
-7. [Graphs — Knowledge Graph & Universal Search (353 Nodes · 947 Edges)](#graphs--knowledge-graph--universal-search-353-nodes--947-edges)
+7. [Graphs — Knowledge Graph & Universal Search (Macro / Meso / Micro Zoom)](#graphs--knowledge-graph--universal-search-macro--meso--micro-zoom)
 8. [Graphs — Hebbian Memory Graph (Live Edge-Strength Heat)](#graphs--hebbian-memory-graph-live-edge-strength-heat)
 9. [Audit & Rules — Decisions, Pending Action Approvals, Evidence Audit & 4-Layer Rule Health](#audit--rules--decisions-evidence-audit--4-layer-rule-health)
 10. [Chronology Timeline](#chronology-timeline)
 11. [Board & Swarms — Live Presence, Sentinels, Master Orchestrator & Inbox](#board--swarms--live-presence-sentinels-master-orchestrator--inbox)
 12. [Opt-In Autopilot v2 & Kill Switch](#opt-in-autopilot-v2--kill-switch)
-13. [Unified Owner Attention Drawer, Human Inbox & Two-Way Chat/Board Parity](#unified-owner-attention-drawer-human-inbox--two-way-chatboard-parity)
+13. [Unified Owner Attention Drawer, Human Recap Foldout & Two-Way Chat/Board Parity](#unified-owner-attention-drawer-human-recap-foldout--two-way-chatboard-parity)
 14. [Team Governance, Supply-Chain Trust & Hardware/Budget Caps](#team-governance-supply-chain-trust--hardwarebudget-caps)
 15. [Settings, Repo Purpose, Scaling & Pods, A2A Composition, Stream Governance, Upstream Drift Radar & Optional Model Routing (`cns models`)](#settings-runtime--scale-stream-governance-upstream-drift-radar--optional-model-routing-cns-models)
 16. [Instant `⌘K` / `Ctrl+K` Command Palette](#instant-k--ctrlk-command-palette)
@@ -120,15 +120,19 @@ On large indexed repositories (`git_indexed` / `federated_refs`), Kanban automat
 
 ---
 
-## Graphs — Knowledge Graph & Universal Search (353 Nodes · 947 Edges)
+## Graphs — Knowledge Graph & Universal Search (Macro / Meso / Micro Zoom)
 
-![SwarmCNS Dashboard Knowledge Graph](images/dashboard-knowledge.png)
+Navigate large repositories smoothly with **Zoom 0: Macro** (epic clusters), **Zoom 1: Meso**, and **Zoom 2: Micro (`k=2`)** neighborhood controls alongside instant universal search across specs, cards, decisions, and verification evidence:
+
+![SwarmCNS Dashboard Knowledge Graph — Macro/Meso/Micro Zoom](images/dashboard-knowledge-graph.png)
 
 [↑ Back to Top](#table-of-contents)
 
 ---
 
 ## Graphs — Hebbian Memory Graph (Live Edge-Strength Heat)
+
+![SwarmCNS Dashboard Hebbian Memory Graph](images/dashboard-knowledge.png)
 
 Open **Graphs → Hebbian Memory** (live server only, backed by read-only privacy-partitioned `GET /api/recall/graph` with viewer-isolated `ETag`/`304` caching) to inspect your local GraphRAG memory network on a fast **HiDPI 2D Canvas**:
 
@@ -192,9 +196,13 @@ On default solo repositories with no recent bursts, no custom `cns/topology.yaml
 
 ---
 
-## Unified Owner Attention Drawer, Human Inbox & Two-Way Chat/Board Parity
+## Unified Owner Attention Drawer, Human Recap Foldout & Two-Way Chat/Board Parity
 
-Click **Recap** in the top bar (or open any chip in the **Active Workstreams** strip on Overview) for a strict `<= 20`-line 5-section context brief (**Goal**, **Key Decisions & Settled Battles**, **Open Questions & Critical Risks**, **Artifacts & Code Touched**, **Current Frontier / Exact Next Move**), plus inline **Find Session** local FTS5 search (`<50ms`, `GET /api/sessions/find`). Click **Attention** in the top bar (or the **Needs Your Attention** banner on Overview) to inspect all 5 owner-needed queues in one place (**Direct to You**, **Action Approvals**, **Owner Inbox**, **Open Decisions**, and **Awaiting Owner**) with deterministic **Anti-YOLO blast-radius flags** (`secrets`, `prod_deploy`, `destructive_delete`, `public_visibility`, `iam_auth`, `billing_spend`, `schema_migration`, `external_comms`), 2-line context, structured options, and an explicit **Custom / 3rd Option** reply input. Changes sync immediately to the board and IDE chat hooks, while `cns gc --shipped --apply` automatically flushes shipped and expired decisions.
+Click **Recap** in the top bar (or open any chip in the **Active Workstreams** strip on Overview) for a strict `<= 20`-line 5-section context brief (**Goal**, **Key Decisions & Settled Battles**, **Open Questions & Critical Risks**, **Artifacts & Code Touched**, **Current Frontier / Exact Next Move**), plus inline **Find Session** local FTS5 search (`<50ms`, `GET /api/sessions/find`):
+
+![SwarmCNS Dashboard Human Recap Foldout](images/dashboard-recap-drawer.png)
+
+Click **Attention** in the top bar (or the **Needs Your Attention** banner on Overview) to inspect all 5 owner-needed queues in one place (**Direct to You**, **Action Approvals**, **Owner Inbox**, **Open Decisions**, and **Awaiting Owner**) with deterministic **Anti-YOLO blast-radius flags** (`secrets`, `prod_deploy`, `destructive_delete`, `public_visibility`, `iam_auth`, `billing_spend`, `schema_migration`, `external_comms`), 2-line context, structured options, and an explicit **Custom / 3rd Option** reply input. Changes sync immediately to the board and IDE chat hooks, while `cns gc --shipped --apply` automatically flushes shipped and expired decisions.
 
 ![SwarmCNS Dashboard Unified Owner Attention Drawer](images/dashboard-attention-drawer.png)
 
@@ -232,9 +240,17 @@ Use SwarmCNS's built-in `$0` offline local mode, or configure optional per-task 
 
 ![SwarmCNS Dashboard Settings and Model Configuration](images/dashboard-settings.png)
 
-### Instant Searchable Settings & Chat Deep-Link Config Proposals
+### Empirical Multi-Agent FinOps Leaderboard
 
-Type anywhere in the sticky **Search settings…** bar to filter sections across all four Settings tabs, jump directly with **Jump to section**, and expand collapsible accordions on demand. In **SwarmCNS Chat**, the `$0` built-in assistant emits clickable `[[CNS_NAV:...]]` deep-link pills and inline **Config Proposal Cards** showing exact before/after diffs with 1-click **Apply** and **Undo**.
+Track real cost per verified done card, rework waste, first-pass verification rate, cache hit percentage, and cycle time across `All time` / `7d` / `30d` windows and `API (USD)` / `Subscription` billing modes:
+
+![SwarmCNS Dashboard Empirical Multi-Agent FinOps Leaderboard](images/dashboard-finops.png)
+
+### Instant Searchable Settings, Calibrated Decisions & Chat Config Proposals
+
+Type anywhere in the sticky **Search settings…** bar to filter sections across all four Settings tabs, jump directly with **Jump to section**, expand collapsible accordions on demand, or inspect **Calibrated Decisions** shadow mode and egress boundaries under **Settings → Models & AI**:
+
+![SwarmCNS Dashboard Calibrated Decisions Settings](images/dashboard-settings-decisions.png)
 
 ![SwarmCNS Dashboard Instant Searchable Settings](images/dashboard-settings-search.png)
 

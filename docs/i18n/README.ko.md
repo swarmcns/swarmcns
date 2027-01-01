@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: e83be401d0f67d1b494cae79fe8613ce44ee3a63cd6bed705b0627ea013b83f1 -->
+<!-- cns-i18n-source-sha256: 159637cc10564cbe6a7e199e66d027f317d5a9a06ca4d0ad2ec5cc104f3af6e0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 어느 AI 에이전트에서든 *"card this in your CNS"*라고 말해 보세요 — **SwarmCNS™ (`CNS`)**(`pip install swarmcns`, CLI: `cns` / `swarmcns`)는 이미 비용을 지불해 사용 중인 AI 에이전트와 코딩 도구를 채팅, IDE, 기기, 팀 너머로 순수 Git 파일 안에서 연결합니다. 소프트웨어 엔지니어링, 과학 연구, 비즈니스 운영, CRM, 지식 관리 전반에 활용할 수 있습니다. 모델과 IDE가 **두뇌**라면, SwarmCNS는 이를 잇는 **중앙 신경계**로서 클라우드 서버, 데이터베이스, 필수 API 키 없이도 공유 **기억**, 실시간 **조율**, `$0` **안전 가드레일**, 선택형 **Autopilot 오케스트레이션**을 제공합니다.
 
-[빠른 시작](QUICKSTART.ko.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [설치 및 플러그인](../../docs/INSTALLATION.md) · [CLI 레퍼런스](../../docs/CLI_REFERENCE.md) · [대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [비교 매트릭스](../../docs/COMPARISON_MATRIX.md) · [핸드북 (62개 가이드)](../../docs/handbooks/README.md) · [FAQ (129 문답)](../../docs/FAQ.md) · [보안 모델](../../SECURITY.md) · [검증 기록](../../docs/VERIFICATION.md)
+[빠른 시작](QUICKSTART.ko.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [설치 및 플러그인](../../docs/INSTALLATION.md) · [CLI 레퍼런스](../../docs/CLI_REFERENCE.md) · [대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [DeployTarget SPI](../../docs/DEPLOY_TARGET_SPI.md) · [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [비교 매트릭스](../../docs/COMPARISON_MATRIX.md) · [핸드북 (62개 가이드)](../../docs/handbooks/README.md) · [FAQ (129 문답)](../../docs/FAQ.md) · [보안 모델](../../SECURITY.md) · [검증 기록](../../docs/VERIFICATION.md)
 
 **X 팔로우:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star·등록·후원:** **[GitHub Star](https://github.com/swarmcns/swarmcns)** · **[Hub 둘러보기](https://hub.swarmcns.ai)** · **[♥ 후원](https://github.com/sponsors/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)** ([공지 Atom](https://updates.swarmcns.ai/feed.atom) · [릴리스 Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions))
 
@@ -29,29 +29,29 @@
 
 ## 라이브 대시보드 및 비주얼 투어
 
-제로 CDN 로컬 대시보드를 실행하세요(`cns ui`, 또는 내장 **데모 프로젝트**는 `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766`) — **`v2.18.0` 무비용 스케일·워크로드 어드바이저·옵트인 Autopilot 마이크로 스웜 라우팅·Plugin SPI v1.4·Hub v1.3 스키마 미러·리액티브 보드 서블루프**, **`v2.17.0` 옵트인 마이크로 스웜 대량 추론·선언적 통신 토폴로지·레플리카 KV 프리픽스 캐시 친화성·네이티브 Herdr v2 통합**, **`v2.16.1` HTTP MCP 100배+ 성능 개선**, **`v2.16.0` 크로스 CNS 전송 및 Lean 4 실시간 내보내기 정합성**, **`v2.14.0` 적응형 오케스트레이션 및 포드 복구**, **미션 렌즈(Mission Lenses)**, **헵 기억 그래프**, **대기 중인 작업 승인**, 그리고 **실시간 진행 지도**(**지하철 노선도**·**그리드**·**간트** 보기)와 함께 **저장소 목적**, **확장 및 포드**, **A2A / 구성** 제어를 **14개 언어**(아랍어·히브리어 RTL 포함)로 제공합니다:
+제로 CDN·14개 언어 지원 로컬 대시보드를 실행하세요(`cns ui`, 또는 내장 합성 **데모 프로젝트**는 `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766`). 로컬 머신을 떠나지 않고 활성 워크스트림을 감독하고, **Human Recap**으로 몇 초 만에 컨텍스트를 복원하며, 의존 DAG·지식 그래프·헵 기억 그래프를 탐색하고 중요한 오너 결정을 처리할 수 있습니다:
 
 ![SwarmCNS 라이브 대시보드 개요](../../docs/images/dashboard-overview.png)
 
 <table>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-board.png" alt="Board &amp; Swarms 실시간 협업">
-      <br><b>Board &amp; Swarms</b> — 실시간 멀티 IDE 세션, 파일 잠금, 팀 로스터 및 스레드 핸드오프.
+      <img src="../../docs/images/dashboard-recap-drawer.png" alt="즉시 Human /recap 폴드아웃">
+      <br><b>즉시 Human <code>/recap</code> 폴드아웃</b> — 목표, 핵심 결정, 미결 질문, 다음 단계와 원클릭 드릴인으로 15초 내 전체 컨텍스트 복원.
     </td>
     <td width="50%">
-      <img src="../../docs/images/dashboard-knowledge.png" alt="헵 기억 그래프 및 GraphRAG 리콜">
-      <br><b>헵 기억 그래프 및 리콜</b> — 엣지 강도 히트 컬러링, 관계 필터, 에픽 매크로 보기를 지원하는 HiDPI 2D Canvas 그래프.
+      <img src="../../docs/images/dashboard-dag.png" alt="의존 DAG 및 크리티컬 패스">
+      <br><b>의존 DAG 및 크리티컬 패스</b> — 활성 에픽 포커스, 크리티컬 패스 강조, 미니맵을 지원하는 줌 가능 작업 그래프.
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-kanban.png" alt="칸반 및 카드 액션">
-      <br><b>칸반 및 카드 액션</b> — 드래그 우선순위 큐, 파일 범위 잠금, 실시간 카드 작업.
+      <img src="../../docs/images/dashboard-knowledge-graph.png" alt="지식 그래프 (매크로 / 메소 / 마이크로)">
+      <br><b>지식 그래프 (매크로 / 메소 / 마이크로)</b> — 스펙, 결정, 카드, 검증 증거를 연결하는 멀티스케일 시맨틱 줌.
     </td>
     <td width="50%">
-      <img src="../../docs/images/dashboard-approvals.png" alt="대기 중인 작업 승인 및 정책 게이트">
-      <br><b>대기 중인 작업 승인 및 정책 게이트</b> — 일회용 인간 승인 토큰이 적용된 기본 거부 <code>action_policy.yaml</code> 검토 큐.
+      <img src="../../docs/images/dashboard-knowledge.png" alt="헵 기억 그래프 및 GraphRAG 리콜">
+      <br><b>헵 기억 그래프 및 리콜</b> — 엣지 강도 히트 컬러링, 관계 필터, 운영 인사이트를 지원하는 HiDPI 2D Canvas 그래프.
     </td>
   </tr>
 </table>
