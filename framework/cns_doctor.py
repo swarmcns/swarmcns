@@ -7347,8 +7347,14 @@ def run_doctor(
                         "reason": r_reason[:300],
                     }
                 )
-    except Exception:  # noqa: BLE001 — optional diagnostic never breaks doctor
-        pass
+    except Exception as exc:  # noqa: BLE001 — optional diagnostic never breaks doctor
+        extension_diagnostics.setdefault("errored", []).append(
+            {
+                "name": "<mcp_tool_diagnostics>",
+                "status": "error_load",
+                "reason": f"{type(exc).__name__}: {exc}"[:160],
+            }
+        )
     addons_refused_count = len(addons_refused_reasons)
     extension_diagnostics["addons_refused"] = addons_refused_count
     extension_diagnostics["addons_refused_reasons"] = addons_refused_reasons

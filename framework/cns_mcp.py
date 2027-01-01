@@ -6480,6 +6480,25 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                 card_hays = snap_hays.get("cards") or []
                 seen_card_keys: set[tuple[str, str]] = set()
                 items_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+                pre_filtered_cards: list[tuple[tuple[str, str], dict[str, Any]]] = []
+
+                for idx_it, it in enumerate(items_list):
+                    if not _matches_epic(it):
+                        continue
+                    it_key = (str(it.get("epic_id") or ""), str(it.get("id") or ""))
+                    if it_key[0] and it_key[1]:
+                        items_by_key[it_key] = it
+                    hay = (
+                        card_hays[idx_it]
+                        if idx_it < len(card_hays)
+                        else " ".join(
+                            str(it.get(k) or "")
+                            for k in ("uid", "id", "title", "status", "lane", "tags", "owner", "agent", "contact", "org")
+                        ).lower()
+                    )
+                    if not all(t in hay for t in terms):
+                        continue
+                    pre_filtered_cards.append((it_key, it))
 
                 def _evaluate_card_hit(it: dict[str, Any]) -> dict[str, Any] | None:
                     nonlocal epics_by_name
@@ -6591,22 +6610,7 @@ def _tool_search_impl(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                         hit_row["peer_cannot_authorize_execution"] = True
                     return hit_row
 
-                for idx_it, it in enumerate(items_list):
-                    if not _matches_epic(it):
-                        continue
-                    it_key = (str(it.get("epic_id") or ""), str(it.get("id") or ""))
-                    if it_key[0] and it_key[1]:
-                        items_by_key[it_key] = it
-                    hay = (
-                        card_hays[idx_it]
-                        if idx_it < len(card_hays)
-                        else " ".join(
-                            str(it.get(k) or "")
-                            for k in ("uid", "id", "title", "status", "lane", "tags", "owner", "agent", "contact", "org")
-                        ).lower()
-                    )
-                    if not all(t in hay for t in terms):
-                        continue
+                for it_key, it in pre_filtered_cards:
                     hit = _evaluate_card_hit(it)
                     if hit is None:
                         continue

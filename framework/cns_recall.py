@@ -3290,24 +3290,35 @@ def _open_recall_db(
         return None
 
     opened_readonly = bool(read_only)
+    ro_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     if opened_readonly:
-        ro_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(str(db_path), ro_flags)
-        except (PermissionError, OSError):
-            return None
+        open_attempts: list[tuple[int, bool]] = [(ro_flags, True)]
     else:
-        open_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        rw_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         if eff_create:
-            open_flags |= os.O_CREAT
+            rw_flags |= os.O_CREAT
+        open_attempts = [(rw_flags, False)]
+        if not eff_create:
+            open_attempts.append((ro_flags, True))
+
+    fd = -1
+    for attempt_idx, (attempt_flags, is_ro_attempt) in enumerate(open_attempts):
         try:
-            fd = os.open(str(db_path), open_flags, 0o600)
+            fd = os.open(str(db_path), attempt_flags, 0o600)
+            opened_readonly = is_ro_attempt
+            break
         except PermissionError:
-            if eff_create:
-                raise
-            ro_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(db_path), ro_flags)
-            opened_readonly = True
+            if attempt_idx + 1 < len(open_attempts):
+                continue
+            if opened_readonly:
+                return None
+            raise
+        except OSError:
+            if opened_readonly:
+                return None
+            raise
+    if fd < 0:
+        return None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
