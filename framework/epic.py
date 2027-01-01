@@ -17358,9 +17358,21 @@ def check_for_upgrades(
     lat_t = _parse_semver_tuple(latest_version)
     update_available = bool(cur_t is not None and lat_t is not None and lat_t > cur_t)
 
-    installer_cand = Path(__file__).resolve().parents[1] / "scripts" / "install.py"
-    installer_path = str(installer_cand) if installer_cand.is_file() else "/path/to/eos/scripts/install.py"
-    upgrade_command = f"python3 {installer_path} --destination {root} --upgrade"
+    runtime_mode = ""
+    try:
+        rcfg = cns_config.load_repo_config(root)
+        runtime_mode = str(rcfg.get("runtime") or "").strip().lower()
+    except Exception:
+        runtime_mode = ""
+    is_cli_runtime = runtime_mode == "cli" or (
+        not (root / "cns" / "epic.py").is_file() and not (root / "eos" / "epic.py").is_file()
+    )
+    if is_cli_runtime:
+        upgrade_command = "~/.cns/bin/cns update"
+    else:
+        installer_cand = Path(__file__).resolve().parents[1] / "scripts" / "install.py"
+        installer_path = str(installer_cand) if installer_cand.is_file() else "scripts/install.py"
+        upgrade_command = f"python3 {installer_path} --destination {root} --upgrade"
     return {
         "checked": True,
         "check_enabled": bool(updates_cfg["check_enabled"]),
@@ -24695,6 +24707,7 @@ def build_parser(
         sp.add_argument("--posture", dest="posture", choices=tuple(cns_privacy.VALID_REPO_POSTURES), default=None, help="explicit repository privacy posture (public, private_may_publish, private_team, local_only)")
         sp.add_argument("--purpose", dest="purpose", default=None, help="repository purpose preset(s), comma-separated: coding, lean, research, ops, or all")
         sp.add_argument("--wizard", dest="wizard", action="store_true", help="run interactive Purpose Setup Wizard (safe to re-run on already-initialized repos)")
+        sp.add_argument("--refresh", dest="refresh", action="store_true", help="preview recommended profile refresh via diagnose_repo_setup() without mutating existing configs")
         sp.add_argument("--scaffold-action-policy", dest="scaffold_action_policy", action="store_true", default=None, help="scaffold a starter default-deny cns/action_policy.yaml when none exists")
         sp.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
@@ -24829,8 +24842,9 @@ def build_parser(
     ini.add_argument("--team", default=None, help="optional named agent team slug (attaches team in EPIC.md or enables team personas during repo init)")
     _add_repo_init_flags(ini)
 
-    ini_ep = sub.add_parser("init-epic", parents=[common], help="bootstrap _cns/ for a new or resumed epic")
-    ini_ep.add_argument("--id", required=True, help="epic id, for example EPIC_912_XYZ (the folder must be named EPIC_912_XYZ_<DESCRIPTION>)")
+    ini_ep = sub.add_parser("init-epic", help="bootstrap _cns/ for a new or resumed epic")
+    ini_ep.add_argument("--epic", type=Path, default=None, help="epic folder or ID (defaults to specs/<--id> when omitted)")
+    ini_ep.add_argument("--id", default=None, help="epic id, for example EPIC_912_XYZ (defaults to --epic folder basename when omitted)")
     ini_ep.add_argument("--title", required=True)
     ini_ep.add_argument("--scope", default="", help="one line for the EPIC.md front matter 'scope' (default: the title, to be replaced)")
     ini_ep.add_argument("--light", action="store_true", help="small epic: EPIC.md, DECISIONS.md, STATE.md and work/ only (no PLAN.md, LOG/, generated/, README.md)")
@@ -26028,6 +26042,8 @@ def build_parser(
     cr.add_argument("--include-global", dest="include_global", action="store_true", help="also scan personal global IDE rule files (~/.gemini, ~/.claude, ~/.codex, ~/.cursor)")
     cr.add_argument("--include-shipped", dest="include_shipped", action="store_true", help="also scan shipped instructions/*.md files for bloat/RL-12 hygiene")
     cr.add_argument("--audit-bloat", dest="audit_bloat", action="store_true", help="enable RL-12 prompt-bloat checks (urgency boosters, review/thinking rituals, token countdowns)")
+    cr.add_argument("--include-ignored-epics", dest="include_ignored_epics", action="store_true", help="also scan epics under gitignored paths (e.g. brownfield ignored specs/)")
+    cr.add_argument("--client", dest="client", default=None, help="scope global rule checks to a single IDE client (antigravity, claude, codex, cursor, windsurf)")
     cr.add_argument("--extra-file", dest="extra_files", action="append", default=[], help="additional rule file to scan (repeatable)")
     cr.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
@@ -29016,8 +29032,16 @@ def _main_bound(
 
             return int(_cns_rep.cmd_replica(args))
         if args.cmd == "init-epic":
-            written = init_epic(args.epic, args.id, args.title, args.light, args.scope, team=getattr(args, "team", None))
-            root = Path(args.epic).expanduser().resolve()
+            eff_epic = args.epic
+            eff_id = args.id
+            if eff_epic is None and not eff_id:
+                raise CnsError("init-epic requires at least one of --epic or --id")
+            if eff_epic is None and eff_id:
+                eff_epic = Path("specs") / str(eff_id).strip()
+            if not eff_id and eff_epic is not None:
+                eff_id = Path(eff_epic).name
+            written = init_epic(eff_epic, str(eff_id), args.title, args.light, args.scope, team=getattr(args, "team", None))
+            root = Path(eff_epic).expanduser().resolve()
             meta_dir = cns_config.resolve_epic_meta_dir(root)
             print(f"created {meta_dir} ({'light' if args.light else 'full'}): " + ", ".join(sorted(p.relative_to(meta_dir).as_posix() for p in written)))
             print("next: edit EPIC.md (scope, standing rules), then `cns new` for each work item, `cns validate`, and `cns render`.")
@@ -29110,6 +29134,13 @@ def _main_bound(
                 except _eos_bp.BlueprintError as exc:
                     raise CnsError(str(exc)) from exc
             eff_dry_run = bool(getattr(args, "dry_run", False))
+            if getattr(args, "refresh", False):
+                diag = _eos_init.diagnose_repo_setup(target_root)
+                if getattr(args, "as_json", False):
+                    print(json.dumps({"ok": True, "refresh": True, "dry_run": True, "diagnosis": diag}, indent=2))
+                else:
+                    print(_eos_init.format_repo_diagnosis_screen(diag))
+                return 0
             if args.cmd == "xray" and not getattr(args, "yes", False) and not getattr(args, "uninstall", False):
                 eff_dry_run = True
             res = _eos_init.run_repo_init(
@@ -29863,6 +29894,8 @@ def _main_bound(
                 extra_files=list(args.extra_files or []),
                 audit_bloat=bool(getattr(args, "audit_bloat", False)),
                 include_shipped=bool(getattr(args, "include_shipped", False)),
+                include_ignored_epics=bool(getattr(args, "include_ignored_epics", False)),
+                client=getattr(args, "client", None),
             )
             if args.as_json:
                 print(json.dumps(report, indent=2))
@@ -30197,11 +30230,6 @@ def _main_bound(
             if args.ack:
                 ack_rec = _eos_doctor.ack_doctor_version(repo_root, reason="cli_ack")
                 report["acknowledged"] = ack_rec
-            elif report.get("clean"):
-                try:
-                    report["acknowledged"] = _eos_doctor.ack_doctor_version(repo_root, reason="auto_clean")
-                except OSError:
-                    pass
             if args.as_json:
                 print(json.dumps(report, indent=2))
             else:

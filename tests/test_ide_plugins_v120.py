@@ -1064,6 +1064,10 @@ def test_install_plugin_slash_commands_and_non_clobber_upgrade(tmp_path: Path, t
     for cmd in EXPECTED_SLASH_COMMANDS:
         if target == "antigravity":
             dest = prefix / "plugins" / "cns" / "skills" / cmd / "SKILL.md"
+        elif target == "claude":
+            # C-08: Claude Code consumes skills/ directly; duplicate commands/ are omitted
+            dest = prefix / "skills" / cmd / "SKILL.md"
+            assert not (prefix / "commands" / f"{cmd}.md").exists()
         else:
             dest = prefix / "commands" / f"{cmd}.md"
         assert dest.is_file(), f"Missing installed slash command {dest} for target {target}"
@@ -1080,7 +1084,7 @@ def test_install_plugin_slash_commands_and_non_clobber_upgrade(tmp_path: Path, t
     sentinel_dest = (
         prefix / "plugins" / "cns" / "skills" / "cns" / "SKILL.md"
         if target == "antigravity"
-        else prefix / "commands" / "cns.md"
+        else (prefix / "skills" / "cns" / "SKILL.md" if target == "claude" else prefix / "commands" / "cns.md")
     )
     sentinel_dest.write_text("# local-override\n", encoding="utf-8")
 
