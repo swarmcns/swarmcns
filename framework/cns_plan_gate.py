@@ -55,6 +55,11 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_config  # type: ignore[no-redef]
 
 try:
+    import cns_decisions
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_decisions  # type: ignore[no-redef]
+
+try:
     import cns_secret_patterns
 except ImportError:  # pragma: no cover - package-relative fallback
     try:
@@ -2748,6 +2753,179 @@ def record_rollback_receipt(
     return {**rec, "provider": clean_provider, "rollback_cmd_sha256": clean_sha}
 
 
+def review_plan_ac_with_decisions(
+    plan_text: str,
+    *,
+    scope_id: str = "public",
+    engine: Any | None = None,
+    repo_root: Path | str | None = None,
+    policy_ctx: Mapping[str, Any] | None = None,
+    shadow_mode: bool = True,
+    max_egress_rank: str = "any",
+    min_testability_score: float = 2.0,
+    threat_model_threshold: float = 0.65,
+    min_confidence: float = 0.65,
+    kill_switch_clear: bool = True,
+    budget_ok: bool = True,
+    timeout_s: float | None = None,
+) -> dict[str, Any]:
+    """Opt-in advisory semantic AC testability + missing-threat-model review.
+
+    Strictly advisory: NEVER overrides ``evaluate_plan_and_qa_gate``, plan digest
+    approvals, or human override checks.
+    """
+    gherkin_check = has_valid_gherkin_ac(str(plan_text or ""))
+    norm_scope = str(scope_id or "local_private").strip().lower()
+    eff_engine = engine if engine is not None else cns_decisions.DeterministicFallbackEngine()
+    is_loopback = isinstance(eff_engine, cns_decisions.LocalClassifierAdapter)
+    ctx = dict(policy_ctx) if isinstance(policy_ctx, Mapping) else {}
+    egress_ok, eff_rank, egress_reason = cns_decisions.check_privacy_egress(
+        norm_scope,
+        ctx,
+        max_egress_rank=max_egress_rank,
+        contains_free_text_external=False,
+        provider_is_loopback=is_loopback,
+    )
+
+    if not egress_ok or not kill_switch_clear or not budget_ok:
+        gate_v = cns_decisions.evaluate_decision_gate(
+            det_verdict="allow",
+            kill_switch_clear=kill_switch_clear,
+            privacy_egress_ok=egress_ok,
+            budget_ok=budget_ok,
+            engine_ok=False,
+            calibrated_ok=False,
+            shadow_mode=shadow_mode,
+            band="abstain",
+            confidence_ok=False,
+            action_is_autonomous=False,
+        )
+        reason = (
+            "kill_switch_blocked"
+            if not kill_switch_clear
+            else (egress_reason if not egress_ok else "budget_exhausted")
+        )
+        return {
+            "ok": bool(shadow_mode),
+            "advisory_only": True,
+            "overrides_plan_gate": False,
+            "shadow_mode": bool(shadow_mode),
+            "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+            "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+            "egress_rank": eff_rank,
+            "gate_verdict": gate_v,
+            "gherkin_check": gherkin_check,
+            "ac_testability_score": None,
+            "missing_threat_model_prob": None,
+            "advisory_flags": [],
+            "cost_usd": 0.0,
+            "output_tokens": 0,
+            "skipped_reason": reason,
+        }
+
+    questions: list[cns_decisions.DecisionQuestion] = [
+        cns_decisions.ScoreQuestion(
+            id="ac_testability",
+            instructions="Score how concretely testable the acceptance criteria in this plan are.",
+            criteria=(
+                "untestable_prose",
+                "vague_outcomes",
+                "partially_testable",
+                "fully_testable_assertions",
+            ),
+        ),
+        cns_decisions.NoulQuestion(
+            id="missing_threat_model",
+            instructions="Does this plan omit a threat model or failure-boundary analysis for its stated risks?",
+        ),
+    ]
+    eff_timeout = (
+        float(timeout_s)
+        if timeout_s is not None
+        else cns_decisions.DECISION_INTERACTIVE_TIMEOUT_S
+    )
+    res = eff_engine.evaluate(
+        str(plan_text or ""),
+        questions,
+        scope_id=norm_scope,
+        policy_ctx=ctx,
+        max_egress_rank=eff_rank,
+        contains_free_text_external=False,
+        timeout_s=eff_timeout,
+    )
+
+    advisory_flags: list[str] = []
+    score_val: float | None = None
+    threat_prob: float | None = None
+    conf_ok = bool(res.ok and res.answers)
+
+    score_ans = res.answers.get("ac_testability")
+    if isinstance(score_ans, cns_decisions.ScoreAnswer):
+        score_val = round(score_ans.score, 6)
+        if score_ans.confidence < float(min_confidence):
+            conf_ok = False
+        elif res.calibrated and score_ans.score < float(min_testability_score):
+            advisory_flags.append("low_ac_testability")
+    else:
+        conf_ok = False
+
+    tm_ans = res.answers.get("missing_threat_model")
+    if isinstance(tm_ans, cns_decisions.NoulAnswer):
+        threat_prob = round(tm_ans.noul, 6)
+        if tm_ans.confidence < float(min_confidence):
+            conf_ok = False
+        elif res.calibrated and tm_ans.noul >= float(threat_model_threshold):
+            advisory_flags.append("missing_threat_model")
+    else:
+        conf_ok = False
+
+    band = "abstain" if not res.ok else ("hold" if advisory_flags else "pass")
+    gate_v = cns_decisions.evaluate_decision_gate(
+        det_verdict="allow",
+        kill_switch_clear=kill_switch_clear,
+        privacy_egress_ok=egress_ok,
+        budget_ok=budget_ok,
+        engine_ok=res.ok,
+        calibrated_ok=res.calibrated,
+        shadow_mode=shadow_mode,
+        band=band,
+        confidence_ok=conf_ok,
+        action_is_autonomous=False,
+    )
+
+    if shadow_mode and repo_root is not None:
+        cns_decisions.write_shadow_record(
+            repo_root,
+            res,
+            seam="plan_ac_review",
+            gate_verdict=gate_v,
+        )
+
+    return {
+        "ok": True if shadow_mode else bool(res.ok),
+        "advisory_only": True,
+        "overrides_plan_gate": False,
+        "shadow_mode": bool(shadow_mode),
+        "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+        "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+        "egress_rank": eff_rank,
+        "gate_verdict": gate_v,
+        "provider": res.provider,
+        "model": res.model,
+        "calibrated": bool(res.calibrated),
+        "status": res.status,
+        "gherkin_check": gherkin_check,
+        "ac_testability_score": score_val,
+        "missing_threat_model_prob": threat_prob,
+        "advisory_flags": advisory_flags,
+        "cost_usd": float(res.cost_usd),
+        "input_tokens": int(res.input_tokens),
+        "output_tokens": 0,
+        "input_sha256": res.input_sha256,
+        "questions_sha256": res.questions_sha256,
+    }
+
+
 __all__ = [
     "AUTO_PLAN_PLAYBOOK_PATHS",
     "AUTO_QA_PLAYBOOK_PATHS",
@@ -2781,5 +2959,6 @@ __all__ = [
     "record_plan_check_receipt",
     "record_qa_receipt",
     "record_rollback_receipt",
+    "review_plan_ac_with_decisions",
     "run_devcontainer_qa_gate",
 ]

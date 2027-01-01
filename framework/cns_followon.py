@@ -43,6 +43,11 @@ except ImportError:  # pragma: no cover - Windows fallback
     _fcntl = None  # type: ignore[assignment]
 
 try:
+    import cns_decisions
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_decisions  # type: ignore[no-redef]
+
+try:
     from _atomic import atomic_write_json, atomic_write_text
 except ImportError:  # pragma: no cover - package-relative fallback
     from ._atomic import atomic_write_json, atomic_write_text  # type: ignore[no-redef]
@@ -1843,6 +1848,265 @@ def extract_followons_from_text(text: str) -> list[dict[str, Any]]:
     return items
 
 
+_SEVERITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+
+
+def classify_and_dedup_followons_with_decisions(
+    candidates: Sequence[Mapping[str, Any]],
+    open_followons: Sequence[Mapping[str, Any]] = (),
+    *,
+    scope_id: str = "public",
+    engine: Any | None = None,
+    repo_root: Path | str | None = None,
+    policy_ctx: Mapping[str, Any] | None = None,
+    shadow_mode: bool = True,
+    max_egress_rank: str = "any",
+    dup_threshold: float = 0.75,
+    min_confidence: float = 0.65,
+    kill_switch_clear: bool = True,
+    budget_ok: bool = True,
+    timeout_s: float | None = None,
+) -> dict[str, Any]:
+    """Shadow-first batched semantic dedup + ``kind``/``severity`` tagger (``escalate_or_tag_only``).
+
+    Never suppresses, drops, archives, or downgrades any candidate severity, and
+    leaves ``evaluate_followon_triage_gate`` 100% deterministic NEVER-AI.
+    """
+    cand_list = [dict(c) for c in (candidates or ()) if isinstance(c, Mapping)]
+    open_list = [dict(o) for o in (open_followons or ()) if isinstance(o, Mapping)]
+    norm_scope = str(scope_id or "local_private").strip().lower()
+
+    if not cand_list:
+        return {
+            "ok": True,
+            "action_mode": "escalate_or_tag_only",
+            "shadow_mode": bool(shadow_mode),
+            "advisory_only": True,
+            "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+            "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+            "gate_verdict": "shadow_log_only" if shadow_mode else "allow_advisory_pass",
+            "provider": "deterministic_fallback",
+            "model": "offline-fallback",
+            "items": [],
+            "cost_usd": 0.0,
+            "output_tokens": 0,
+            "skipped_reason": "no_candidates",
+        }
+
+    eff_engine = engine if engine is not None else cns_decisions.DeterministicFallbackEngine()
+    is_loopback = isinstance(eff_engine, cns_decisions.LocalClassifierAdapter)
+    ctx = dict(policy_ctx) if isinstance(policy_ctx, Mapping) else {}
+    egress_ok, eff_rank, egress_reason = cns_decisions.check_privacy_egress(
+        norm_scope,
+        ctx,
+        max_egress_rank=max_egress_rank,
+        contains_free_text_external=False,
+        provider_is_loopback=is_loopback,
+    )
+
+    if not egress_ok or not kill_switch_clear or not budget_ok:
+        gate_v = cns_decisions.evaluate_decision_gate(
+            det_verdict="allow",
+            kill_switch_clear=kill_switch_clear,
+            privacy_egress_ok=egress_ok,
+            budget_ok=budget_ok,
+            engine_ok=False,
+            calibrated_ok=False,
+            shadow_mode=shadow_mode,
+            band="abstain",
+            confidence_ok=False,
+            action_is_autonomous=False,
+        )
+        reason = (
+            "kill_switch_blocked"
+            if not kill_switch_clear
+            else (egress_reason if not egress_ok else "budget_exhausted")
+        )
+        return {
+            "ok": bool(shadow_mode),
+            "action_mode": "escalate_or_tag_only",
+            "shadow_mode": bool(shadow_mode),
+            "advisory_only": True,
+            "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+            "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+            "egress_rank": eff_rank,
+            "gate_verdict": gate_v,
+            "provider": str(getattr(eff_engine, "provider", "unknown")),
+            "model": str(getattr(eff_engine, "model", "unknown")),
+            "items": [
+                {
+                    **c,
+                    "suppressed": False,
+                    "advisory_tags": {},
+                }
+                for c in cand_list
+            ],
+            "cost_usd": 0.0,
+            "output_tokens": 0,
+            "skipped_reason": reason,
+        }
+
+    # Build at most 3 questions per candidate (kind, severity, optional dedup) within 1,000-Q cap.
+    q_per_item = 3 if open_list else 2
+    max_items = max(1, cns_decisions.DECISION_MAX_QUESTIONS // q_per_item)
+    batch = cand_list[:max_items]
+
+    kind_criteria = {k: f"Follow-on category: {k}" for k in FOLLOWON_KINDS}
+    sev_criteria = {s: f"Priority severity: {s}" for s in FOLLOWON_SEVERITIES}
+
+    context_lines: list[str] = ["CANDIDATES:"]
+    questions: list[cns_decisions.DecisionQuestion] = []
+    for idx, cand in enumerate(batch):
+        title = str(cand.get("title") or "").strip()
+        summary = str(cand.get("summary") or "").strip()
+        context_lines.append(f"[C{idx}] {title}" + (f" :: {summary}" if summary else ""))
+        questions.append(
+            cns_decisions.ChoiceQuestion(
+                id=f"kind_{idx}",
+                instructions=f"Classify the follow-on kind for candidate [C{idx}].",
+                criteria=kind_criteria,
+            )
+        )
+        questions.append(
+            cns_decisions.ChoiceQuestion(
+                id=f"sev_{idx}",
+                instructions=f"Classify the severity for candidate [C{idx}].",
+                criteria=sev_criteria,
+            )
+        )
+        if open_list:
+            questions.append(
+                cns_decisions.NoulQuestion(
+                    id=f"dup_{idx}",
+                    instructions=(
+                        f"Is candidate [C{idx}] semantically a duplicate of any item in OPEN_FOLLOWONS?"
+                    ),
+                )
+            )
+
+    if open_list:
+        context_lines.append("OPEN_FOLLOWONS:")
+        for oidx, item in enumerate(open_list[:200]):
+            oid = str(item.get("id") or f"open_{oidx}").strip()
+            otitle = str(item.get("title") or "").strip()
+            context_lines.append(f"[O{oidx}] {oid}: {otitle}")
+
+    eff_timeout = (
+        float(timeout_s)
+        if timeout_s is not None
+        else cns_decisions.DECISION_BATCH_TIMEOUT_S
+    )
+    res = eff_engine.evaluate(
+        "\n".join(context_lines),
+        questions,
+        scope_id=norm_scope,
+        policy_ctx=ctx,
+        max_egress_rank=eff_rank,
+        contains_free_text_external=False,
+        timeout_s=eff_timeout,
+    )
+
+    tagged_items: list[dict[str, Any]] = []
+    any_dup = False
+    all_conf_ok = bool(res.ok and res.answers)
+    for idx, cand in enumerate(cand_list):
+        existing_sev = str(cand.get("severity") or "P2").strip().upper()
+        if existing_sev not in _SEVERITY_RANK:
+            existing_sev = "P2"
+        existing_kind = str(cand.get("kind") or "implied").strip().lower()
+        if existing_kind not in FOLLOWON_KINDS:
+            existing_kind = "implied"
+
+        tags: dict[str, Any] = {}
+        if idx < len(batch) and res.ok:
+            kind_ans = res.answers.get(f"kind_{idx}")
+            if isinstance(kind_ans, cns_decisions.ChoiceAnswer):
+                if kind_ans.confidence < float(min_confidence):
+                    all_conf_ok = False
+                elif kind_ans.choice in FOLLOWON_KINDS:
+                    tags["suggested_kind"] = kind_ans.choice
+                    tags["kind_confidence"] = round(kind_ans.confidence, 6)
+            sev_ans = res.answers.get(f"sev_{idx}")
+            if isinstance(sev_ans, cns_decisions.ChoiceAnswer):
+                if sev_ans.confidence < float(min_confidence):
+                    all_conf_ok = False
+                elif sev_ans.choice in _SEVERITY_RANK:
+                    # Strictly monotonic: never suggest downgrading an explicit higher severity.
+                    tags["suggested_severity"] = sev_ans.choice
+                    tags["severity_confidence"] = round(sev_ans.confidence, 6)
+                    if _SEVERITY_RANK[sev_ans.choice] < _SEVERITY_RANK[existing_sev]:
+                        tags["escalated_severity"] = sev_ans.choice
+            if open_list:
+                dup_ans = res.answers.get(f"dup_{idx}")
+                if isinstance(dup_ans, cns_decisions.NoulAnswer):
+                    if dup_ans.confidence < float(min_confidence):
+                        all_conf_ok = False
+                    tags["semantic_dup_probability"] = round(dup_ans.noul, 6)
+                    tags["dup_confidence"] = round(dup_ans.confidence, 6)
+                    if res.calibrated and dup_ans.confidence >= float(min_confidence) and dup_ans.noul >= float(dup_threshold):
+                        tags["is_duplicate_candidate"] = True
+                        any_dup = True
+
+        # Strictly escalate_or_tag_only: preserve every item unsuppressed with original fields intact.
+        tagged_items.append(
+            {
+                **cand,
+                "kind": existing_kind,
+                "severity": existing_sev,
+                "suppressed": False,
+                "advisory_tags": tags,
+                "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+                "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+            }
+        )
+
+    band = "abstain" if not res.ok else ("hold" if any_dup else "pass")
+    gate_v = cns_decisions.evaluate_decision_gate(
+        det_verdict="allow",
+        kill_switch_clear=kill_switch_clear,
+        privacy_egress_ok=egress_ok,
+        budget_ok=budget_ok,
+        engine_ok=res.ok,
+        calibrated_ok=res.calibrated,
+        shadow_mode=shadow_mode,
+        band=band,
+        confidence_ok=all_conf_ok,
+        action_is_autonomous=False,
+    )
+
+    if shadow_mode and repo_root is not None:
+        cns_decisions.write_shadow_record(
+            repo_root,
+            res,
+            seam="followon_harvest",
+            gate_verdict=gate_v,
+        )
+
+    return {
+        "ok": True if shadow_mode else bool(res.ok),
+        "action_mode": "escalate_or_tag_only",
+        "shadow_mode": bool(shadow_mode),
+        "advisory_only": True,
+        "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+        "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+        "egress_rank": eff_rank,
+        "gate_verdict": gate_v,
+        "provider": res.provider,
+        "model": res.model,
+        "calibrated": bool(res.calibrated),
+        "status": res.status,
+        "items": tagged_items,
+        "duplicate_candidates_flagged": sum(
+            1 for it in tagged_items if it.get("advisory_tags", {}).get("is_duplicate_candidate")
+        ),
+        "cost_usd": float(res.cost_usd),
+        "input_tokens": int(res.input_tokens),
+        "output_tokens": 0,
+        "input_sha256": res.input_sha256,
+        "questions_sha256": res.questions_sha256,
+    }
+
+
 def compute_harvest_key(source_session: str, title: str) -> str:
     """Return deterministic 24-hex SHA-256 harvest fingerprint for ``(source_session, normalized_title)``."""
     clean_session = str(source_session or "").strip()
@@ -3382,6 +3646,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "UNTRUSTED_ALLOWLIST_FIELDS",
     "add_followon",
+    "classify_and_dedup_followons_with_decisions",
     "compute_harvest_key",
     "count_open_followons",
     "evaluate_followon_triage_gate",

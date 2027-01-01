@@ -62,6 +62,11 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_board
 
 try:
+    import cns_decisions
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_decisions  # type: ignore[no-redef]
+
+try:
     import cns_config
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_config
@@ -20964,6 +20969,369 @@ def cmd_find_session(args: Any, *, epic_mod_override: Any | None = None) -> int:
     return 0
 
 
+_VALID_DRIFT_PARTITIONS: frozenset[str] = frozenset({"fts_public", "fts_private"})
+
+
+def _load_single_partition_docs_for_drift(
+    repo_root: Path,
+    partition: str,
+    *,
+    limit: int = 32,
+) -> list[dict[str, Any]]:
+    """Read documents strictly from ONE FTS partition table (never mixing tables)."""
+    if partition not in _VALID_DRIFT_PARTITIONS:
+        raise RecallSecurityError(f"Invalid drift audit partition {partition!r}")
+    db_path = recall_index_path(repo_root)
+    if not db_path.is_file() or db_path.is_symlink():
+        return []
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(db_path), flags)
+        os.close(fd)
+    except OSError:
+        return []
+    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        if hasattr(conn, "enable_load_extension"):
+            conn.enable_load_extension(False)
+        table_name = "fts_public" if partition == "fts_public" else "fts_private"
+        rows = conn.execute(
+            f"SELECT doc_id, title, substr(body, 1, 600) AS body_excerpt FROM {table_name} LIMIT ?",
+            (int(max(1, min(limit, 200))),),
+        ).fetchall()
+        scope_label = cns_storage.SCOPE_PUBLIC if partition == "fts_public" else "repo_private"
+        return [
+            {
+                "doc_id": str(r["doc_id"]),
+                "title": str(r["title"] or ""),
+                "body": str(r["body_excerpt"] or ""),
+                "scope_id": scope_label,
+                "is_private": partition == "fts_private",
+            }
+            for r in rows
+        ]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def audit_drift_with_decisions(
+    repo_root: Path | str,
+    *,
+    partition: str = "fts_public",
+    engine: Any | None = None,
+    policy_ctx: Mapping[str, Any] | None = None,
+    shadow_mode: bool = True,
+    max_egress_rank: str = "any",
+    max_pairs: int = 50,
+    noul_threshold: float = 0.70,
+    min_confidence: float = 0.65,
+    kill_switch_clear: bool = True,
+    budget_ok: bool = True,
+    viewer: cns_storage.ViewerContext | None = None,
+    timeout_s: float | None = None,
+    documents: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Single-partition advisory drift/contradiction audit (never writes graph edges).
+
+    Strictly enforces:
+      - ``partition`` must be exactly ``"fts_public"`` OR ``"fts_private"`` (never mixed).
+      - ``fts_private`` requires a non-public ``ViewerContext`` and ZDR attestation
+        plus owner remote-private authorization before any remote call.
+      - Emits advisory candidate flags only (``edges_written = 0``,
+        ``mutation_authority = "none"``).
+    """
+    norm_part = str(partition or "").strip().lower()
+    if norm_part not in _VALID_DRIFT_PARTITIONS:
+        raise RecallSecurityError(
+            f"Drift audit partition must be 'fts_public' or 'fts_private' (never mixed); got {partition!r}"
+        )
+
+    eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
+    if norm_part == "fts_private":
+        if eff_viewer.is_static_export or eff_viewer.visible.issubset({cns_storage.SCOPE_PUBLIC}):
+            raise RecallSecurityError(
+                "ViewerContext does not authorize auditing the 'fts_private' partition"
+            )
+
+    scope_id = cns_storage.SCOPE_PUBLIC if norm_part == "fts_public" else "repo_private"
+    root = Path(repo_root).expanduser().resolve()
+
+    if documents is not None:
+        docs: list[dict[str, Any]] = []
+        for idx, doc in enumerate(documents):
+            if not isinstance(doc, Mapping):
+                raise RecallSecurityError(f"documents[{idx}] must be a mapping")
+            is_priv = bool(doc.get("is_private", False))
+            doc_scope = str(doc.get("scope_id") or ("repo_private" if is_priv else cns_storage.SCOPE_PUBLIC)).strip().lower()
+            if norm_part == "fts_public" and (is_priv or doc_scope != cns_storage.SCOPE_PUBLIC):
+                raise RecallSecurityError(
+                    f"Cross-partition document refused in 'fts_public' audit at index {idx}: scope_id={doc_scope!r}"
+                )
+            if norm_part == "fts_private" and (not is_priv and doc_scope == cns_storage.SCOPE_PUBLIC):
+                raise RecallSecurityError(
+                    f"Cross-partition document refused in 'fts_private' audit at index {idx}: scope_id={doc_scope!r}"
+                )
+            docs.append(dict(doc))
+    else:
+        docs = _load_single_partition_docs_for_drift(root, norm_part, limit=max(2, min(max_pairs + 1, 64)))
+
+    # Build bounded deterministic pairs strictly within this single partition.
+    eff_max_pairs = max(1, min(int(max_pairs), cns_decisions.DECISION_MAX_QUESTIONS // 3))
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for i in range(len(docs)):
+        for j in range(i + 1, len(docs)):
+            pairs.append((docs[i], docs[j]))
+            if len(pairs) >= eff_max_pairs:
+                break
+        if len(pairs) >= eff_max_pairs:
+            break
+
+    if not pairs:
+        return {
+            "ok": True,
+            "partition": norm_part,
+            "scope_id": scope_id,
+            "shadow_mode": bool(shadow_mode),
+            "advisory_only": True,
+            "edges_written": 0,
+            "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+            "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+            "gate_verdict": "shadow_log_only" if shadow_mode else "allow_advisory_pass",
+            "pairs_evaluated": 0,
+            "contradiction_candidates": [],
+            "supersedes_candidates": [],
+            "drift_candidates": [],
+            "cost_usd": 0.0,
+            "output_tokens": 0,
+            "skipped_reason": "insufficient_documents_in_partition",
+        }
+
+    eff_engine = engine if engine is not None else cns_decisions.DeterministicFallbackEngine()
+    is_loopback = isinstance(eff_engine, cns_decisions.LocalClassifierAdapter)
+    ctx = dict(policy_ctx) if isinstance(policy_ctx, Mapping) else {}
+    egress_ok, eff_rank, egress_reason = cns_decisions.check_privacy_egress(
+        scope_id,
+        ctx,
+        max_egress_rank=max_egress_rank,
+        contains_free_text_external=False,
+        provider_is_loopback=is_loopback,
+    )
+
+    if not egress_ok or not kill_switch_clear or not budget_ok:
+        gate_v = cns_decisions.evaluate_decision_gate(
+            det_verdict="allow",
+            kill_switch_clear=kill_switch_clear,
+            privacy_egress_ok=egress_ok,
+            budget_ok=budget_ok,
+            engine_ok=False,
+            calibrated_ok=False,
+            shadow_mode=shadow_mode,
+            band="abstain",
+            confidence_ok=False,
+            action_is_autonomous=False,
+        )
+        reason = (
+            "kill_switch_blocked"
+            if not kill_switch_clear
+            else (egress_reason if not egress_ok else "budget_exhausted")
+        )
+        return {
+            "ok": bool(shadow_mode),
+            "partition": norm_part,
+            "scope_id": scope_id,
+            "shadow_mode": bool(shadow_mode),
+            "advisory_only": True,
+            "edges_written": 0,
+            "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+            "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+            "egress_rank": eff_rank,
+            "gate_verdict": gate_v,
+            "pairs_evaluated": 0,
+            "contradiction_candidates": [],
+            "supersedes_candidates": [],
+            "drift_candidates": [],
+            "cost_usd": 0.0,
+            "output_tokens": 0,
+            "skipped_reason": reason,
+        }
+
+    lines: list[str] = [f"PARTITION={norm_part}"]
+    questions: list[cns_decisions.NoulQuestion] = []
+    for idx, (doc_a, doc_b) in enumerate(pairs):
+        a_id = str(doc_a.get("doc_id") or f"a_{idx}")
+        b_id = str(doc_b.get("doc_id") or f"b_{idx}")
+        a_title = str(doc_a.get("title") or "").strip()
+        b_title = str(doc_b.get("title") or "").strip()
+        a_body = str(doc_a.get("body") or "").strip()[:400]
+        b_body = str(doc_b.get("body") or "").strip()[:400]
+        lines.append(f"[P{idx}] A={a_id} ({a_title}): {a_body} || B={b_id} ({b_title}): {b_body}")
+        questions.append(
+            cns_decisions.NoulQuestion(
+                id=f"contradicts_{idx}",
+                instructions=f"For pair [P{idx}], does document A contradict document B?",
+            )
+        )
+        questions.append(
+            cns_decisions.NoulQuestion(
+                id=f"supersedes_{idx}",
+                instructions=f"For pair [P{idx}], does one document clearly supersede the other?",
+            )
+        )
+        questions.append(
+            cns_decisions.NoulQuestion(
+                id=f"drifted_from_decision_{idx}",
+                instructions=f"For pair [P{idx}], has either document drifted from an adopted decision?",
+            )
+        )
+
+    eff_timeout = (
+        float(timeout_s)
+        if timeout_s is not None
+        else cns_decisions.DECISION_BATCH_TIMEOUT_S
+    )
+    res = eff_engine.evaluate(
+        "\n".join(lines),
+        questions,
+        scope_id=scope_id,
+        policy_ctx=ctx,
+        max_egress_rank=eff_rank,
+        contains_free_text_external=False,
+        timeout_s=eff_timeout,
+    )
+
+    contradiction_cands: list[dict[str, Any]] = []
+    supersedes_cands: list[dict[str, Any]] = []
+    drift_cands: list[dict[str, Any]] = []
+    all_conf_ok = bool(res.ok and res.answers)
+
+    for idx, (doc_a, doc_b) in enumerate(pairs):
+        a_id = str(doc_a.get("doc_id") or f"a_{idx}")
+        b_id = str(doc_b.get("doc_id") or f"b_{idx}")
+        for qprefix, bucket in (
+            ("contradicts", contradiction_cands),
+            ("supersedes", supersedes_cands),
+            ("drifted_from_decision", drift_cands),
+        ):
+            ans = res.answers.get(f"{qprefix}_{idx}")
+            if not isinstance(ans, cns_decisions.NoulAnswer):
+                all_conf_ok = False
+                continue
+            if ans.confidence < float(min_confidence):
+                all_conf_ok = False
+                continue
+            if res.calibrated and ans.noul >= float(noul_threshold):
+                bucket.append(
+                    {
+                        "src_id": a_id,
+                        "dst_id": b_id,
+                        "partition": norm_part,
+                        "relation_candidate": qprefix,
+                        "noul": round(ans.noul, 6),
+                        "confidence": round(ans.confidence, 6),
+                        "advisory_only": True,
+                        "edge_written": False,
+                    }
+                )
+
+    any_flag = bool(contradiction_cands or supersedes_cands or drift_cands)
+    band = "abstain" if not res.ok else ("hold" if any_flag else "pass")
+    gate_v = cns_decisions.evaluate_decision_gate(
+        det_verdict="allow",
+        kill_switch_clear=kill_switch_clear,
+        privacy_egress_ok=egress_ok,
+        budget_ok=budget_ok,
+        engine_ok=res.ok,
+        calibrated_ok=res.calibrated,
+        shadow_mode=shadow_mode,
+        band=band,
+        confidence_ok=all_conf_ok,
+        action_is_autonomous=False,
+    )
+
+    if shadow_mode:
+        cns_decisions.write_shadow_record(
+            root,
+            res,
+            seam=f"recall_audit_drift:{norm_part}",
+            gate_verdict=gate_v,
+        )
+
+    return {
+        "ok": True if shadow_mode else bool(res.ok),
+        "partition": norm_part,
+        "scope_id": scope_id,
+        "shadow_mode": bool(shadow_mode),
+        "advisory_only": True,
+        "edges_written": 0,
+        "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+        "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+        "egress_rank": eff_rank,
+        "gate_verdict": gate_v,
+        "provider": res.provider,
+        "model": res.model,
+        "calibrated": bool(res.calibrated),
+        "status": res.status,
+        "pairs_evaluated": len(pairs),
+        "contradiction_candidates": contradiction_cands,
+        "supersedes_candidates": supersedes_cands,
+        "drift_candidates": drift_cands,
+        "cost_usd": float(res.cost_usd),
+        "input_tokens": int(res.input_tokens),
+        "output_tokens": 0,
+        "input_sha256": res.input_sha256,
+        "questions_sha256": res.questions_sha256,
+    }
+
+
+def register_audit_drift_subparser(subparsers: Any) -> Any:
+    """Register the ``cns recall audit-drift`` advisory CLI subparser."""
+    p = subparsers.add_parser(
+        "audit-drift",
+        help="run single-partition advisory contradiction/supersedes/drift audit (shadow-first)",
+    )
+    p.add_argument(
+        "--partition",
+        choices=("fts_public", "fts_private"),
+        default="fts_public",
+        help="single FTS visibility partition to audit (default: fts_public)",
+    )
+    p.add_argument("--max-pairs", type=int, default=50, help="maximum document pairs to evaluate")
+    p.add_argument("--repo", type=Path, default=None, help="repository root")
+    p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    return p
+
+
+def cmd_audit_drift(args: Any, *, epic_mod_override: Any | None = None) -> int:
+    """Execute ``cns recall audit-drift`` advisory CLI command."""
+    em = epic_mod_override if epic_mod_override is not None else epic_mod
+    raw_repo = getattr(args, "repo", None)
+    if raw_repo is not None:
+        repo_root = Path(raw_repo).expanduser().resolve()
+    elif em is not None and hasattr(em, "_resolve_cli_repo_root"):
+        repo_root = em._resolve_cli_repo_root(None)
+    else:
+        repo_root = Path.cwd().resolve()
+    res = audit_drift_with_decisions(
+        repo_root,
+        partition=str(getattr(args, "partition", "fts_public") or "fts_public"),
+        max_pairs=int(getattr(args, "max_pairs", 50) or 50),
+    )
+    if bool(getattr(args, "as_json", False)):
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Recall Drift Audit ({res['partition']}, shadow={res['shadow_mode']}): "
+            f"pairs={res['pairs_evaluated']} contradictions={len(res['contradiction_candidates'])} "
+            f"supersedes={len(res['supersedes_candidates'])} drift={len(res['drift_candidates'])} "
+            f"edges_written=0"
+        )
+    return 0
+
+
 __all__ = [
     "CARD_INDEX_SCHEMA_VERSION",
     "CARD_SEVERITY_VALUES",
@@ -21065,9 +21433,12 @@ __all__ = [
     "sync_mounts_to_recall_shards",
     "sync_recall_shards_from_index",
     "SESSION_INDEX_SCHEMA_VERSION",
+    "audit_drift_with_decisions",
+    "cmd_audit_drift",
     "cmd_find_session",
     "find_sessions",
     "format_session_finder_text",
     "index_sessions_for_recall",
+    "register_audit_drift_subparser",
     "register_find_session_subparser",
 ]

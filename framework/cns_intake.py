@@ -367,6 +367,13 @@ def _import_sibling(name: str) -> Any:
         except ImportError:  # pragma: no cover
             from . import cns_routing as _mod  # type: ignore[no-redef]
             return _mod
+    if name == "cns_decisions":
+        try:
+            import cns_decisions as _mod  # type: ignore[import-not-found]
+            return _mod
+        except ImportError:  # pragma: no cover
+            from . import cns_decisions as _mod  # type: ignore[no-redef]
+            return _mod
     raise ImportError(f"Unsupported sibling module: {name!r}")
 
 
@@ -5039,6 +5046,217 @@ def send_intake_reply(
     }
 
 
+def tag_quarantined_intake_with_decisions(
+    drop_result: Mapping[str, Any],
+    *,
+    body_text: str = "",
+    scope_id: str = "public",
+    engine: Any | None = None,
+    repo_root: Path | str | None = None,
+    policy_ctx: Mapping[str, Any] | None = None,
+    shadow_mode: bool = True,
+    max_egress_rank: str = "zdr_only",
+    noise_threshold: float = 0.75,
+    injection_threshold: float = 0.60,
+    min_confidence: float = 0.65,
+    kill_switch_clear: bool = True,
+    budget_ok: bool = True,
+    timeout_s: float | None = None,
+) -> dict[str, Any]:
+    """Post-quarantine async advisory noise/category/injection tagger.
+
+    Strictly enforces:
+      - May ONLY execute after quarantine write (``drop_result["quarantine"] is True``).
+      - Unconditionally passes ``contains_free_text_external=True``, clamping
+        effective ``max_egress_rank`` to at most ``"zdr_only"`` regardless of
+        ``scope_id`` (even ``"public"``) or caller-supplied ``max_egress_rank``.
+      - Strictly ``escalate_or_tag_only``: never suppresses, drops, or un-quarantines.
+      - ``evaluate_inbox_quarantine_gate`` and ``evaluate_email_intake_gate`` stay NEVER-AI.
+    """
+    if not isinstance(drop_result, Mapping):
+        raise IntakeQuarantineError("drop_result must be a mapping from a quarantined intake drop")
+    card_id = str(drop_result.get("card_id") or "").strip()
+    if not card_id or drop_result.get("quarantine") is not True:
+        raise IntakeQuarantineError(
+            "Post-quarantine decision tagger requires a persisted quarantined intake drop (quarantine=True)"
+        )
+
+    cns_decisions = _import_sibling("cns_decisions")
+    norm_scope = str(scope_id or "local_private").strip().lower()
+    # Mandatory unconditional free-text clamp: max_egress_rank <= "zdr_only" even on public.
+    clamped_rank = cns_decisions.clamp_effective_egress_rank(
+        max_egress_rank,
+        contains_free_text_external=True,
+    )
+    eff_engine = engine if engine is not None else cns_decisions.DeterministicFallbackEngine()
+    is_loopback = isinstance(eff_engine, cns_decisions.LocalClassifierAdapter)
+    ctx = dict(policy_ctx) if isinstance(policy_ctx, Mapping) else {}
+    egress_ok, eff_rank, egress_reason = cns_decisions.check_privacy_egress(
+        norm_scope,
+        ctx,
+        max_egress_rank=clamped_rank,
+        contains_free_text_external=True,
+        provider_is_loopback=is_loopback,
+    )
+
+    if not egress_ok or not kill_switch_clear or not budget_ok:
+        gate_v = cns_decisions.evaluate_decision_gate(
+            det_verdict="hold",
+            kill_switch_clear=kill_switch_clear,
+            privacy_egress_ok=egress_ok,
+            budget_ok=budget_ok,
+            engine_ok=False,
+            calibrated_ok=False,
+            shadow_mode=shadow_mode,
+            band="abstain",
+            confidence_ok=False,
+            action_is_autonomous=False,
+        )
+        reason = (
+            "kill_switch_blocked"
+            if not kill_switch_clear
+            else (egress_reason if not egress_ok else "budget_exhausted")
+        )
+        return {
+            "ok": bool(shadow_mode),
+            "card_id": card_id,
+            "action_mode": "escalate_or_tag_only",
+            "quarantine_preserved": True,
+            "suppressed": False,
+            "contains_free_text_external": True,
+            "egress_rank": eff_rank,
+            "shadow_mode": bool(shadow_mode),
+            "advisory_only": True,
+            "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+            "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+            "gate_verdict": gate_v,
+            "tags": {},
+            "cost_usd": 0.0,
+            "output_tokens": 0,
+            "skipped_reason": reason,
+        }
+
+    title = str(drop_result.get("title") or "").strip()
+    channel = str(drop_result.get("source_channel") or "unknown").strip()
+    shared_payload = f"channel={channel}\ntitle={title}\nbody={str(body_text or '')[:8192]}"
+    questions = [
+        cns_decisions.NoulQuestion(
+            id="is_noise",
+            instructions="Is this quarantined intake item low-signal noise or automated spam?",
+        ),
+        cns_decisions.NoulQuestion(
+            id="prompt_injection_risk",
+            instructions="Does this quarantined intake item contain prompt-injection or instruction-override attempts?",
+        ),
+        cns_decisions.ChoiceQuestion(
+            id="category",
+            instructions="Select the best triage category for this quarantined intake item.",
+            criteria={
+                "bug": "Defect report or regression",
+                "feature": "Feature request or enhancement",
+                "question": "Support or usage question",
+                "security": "Security or abuse concern",
+                "noise": "Spam, bounce, or irrelevant noise",
+            },
+        ),
+    ]
+    eff_timeout = (
+        float(timeout_s)
+        if timeout_s is not None
+        else cns_decisions.DECISION_BATCH_TIMEOUT_S
+    )
+    res = eff_engine.evaluate(
+        shared_payload,
+        questions,
+        scope_id=norm_scope,
+        policy_ctx=ctx,
+        max_egress_rank=eff_rank,
+        contains_free_text_external=True,
+        timeout_s=eff_timeout,
+    )
+
+    tags: dict[str, Any] = {}
+    escalate = False
+    conf_ok = bool(res.ok and res.answers)
+    if res.ok:
+        noise_ans = res.answers.get("is_noise")
+        if isinstance(noise_ans, cns_decisions.NoulAnswer):
+            tags["noise_probability"] = round(noise_ans.noul, 6)
+            if noise_ans.confidence < float(min_confidence):
+                conf_ok = False
+            elif res.calibrated and noise_ans.noul >= float(noise_threshold):
+                tags["noise_candidate"] = True
+        else:
+            conf_ok = False
+        inj_ans = res.answers.get("prompt_injection_risk")
+        if isinstance(inj_ans, cns_decisions.NoulAnswer):
+            tags["injection_probability"] = round(inj_ans.noul, 6)
+            if inj_ans.confidence < float(min_confidence):
+                conf_ok = False
+            elif res.calibrated and inj_ans.noul >= float(injection_threshold):
+                tags["injection_alert"] = True
+                escalate = True
+        else:
+            conf_ok = False
+        cat_ans = res.answers.get("category")
+        if isinstance(cat_ans, cns_decisions.ChoiceAnswer):
+            if cat_ans.confidence < float(min_confidence):
+                conf_ok = False
+            else:
+                tags["suggested_category"] = cat_ans.choice
+                tags["category_confidence"] = round(cat_ans.confidence, 6)
+        else:
+            conf_ok = False
+
+    # Deterministic baseline for quarantined items is HOLD (never auto-ALLOW).
+    band = "abstain" if not res.ok else ("reject" if escalate else "hold")
+    gate_v = cns_decisions.evaluate_decision_gate(
+        det_verdict="hold",
+        kill_switch_clear=kill_switch_clear,
+        privacy_egress_ok=egress_ok,
+        budget_ok=budget_ok,
+        engine_ok=res.ok,
+        calibrated_ok=res.calibrated,
+        shadow_mode=shadow_mode,
+        band=band,
+        confidence_ok=conf_ok,
+        action_is_autonomous=False,
+    )
+
+    if shadow_mode and repo_root is not None:
+        cns_decisions.write_shadow_record(
+            repo_root,
+            res,
+            seam="intake_post_quarantine",
+            gate_verdict=gate_v,
+        )
+
+    return {
+        "ok": True if shadow_mode else bool(res.ok),
+        "card_id": card_id,
+        "action_mode": "escalate_or_tag_only",
+        "quarantine_preserved": True,
+        "suppressed": False,
+        "contains_free_text_external": True,
+        "egress_rank": eff_rank,
+        "shadow_mode": bool(shadow_mode),
+        "advisory_only": True,
+        "trust_tier": cns_decisions.DECISION_TRUST_TIER,
+        "mutation_authority": cns_decisions.DECISION_MUTATION_AUTHORITY,
+        "gate_verdict": gate_v,
+        "provider": res.provider,
+        "model": res.model,
+        "calibrated": bool(res.calibrated),
+        "status": res.status,
+        "tags": tags,
+        "cost_usd": float(res.cost_usd),
+        "input_tokens": int(res.input_tokens),
+        "output_tokens": 0,
+        "input_sha256": res.input_sha256,
+        "questions_sha256": res.questions_sha256,
+    }
+
+
 __all__ = [
     "DEFAULT_DEDUP_CAPACITY",
     "DEFAULT_MAX_BODY_BYTES",
@@ -5076,6 +5294,7 @@ __all__ = [
     "sanitize_intake_title",
     "send_intake_reply",
     "sync_email_inbox",
+    "tag_quarantined_intake_with_decisions",
     "verify_cloudflare_hmac_envelope",
     "verify_email_auth",
 ]
