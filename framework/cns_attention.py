@@ -98,6 +98,592 @@ _DECISION_HEADING_RE = re.compile(
 )
 _DECISION_CLOSED_MARKERS = ("resolved", "decided", "approved", "rejected", "superseded", "closed", "done", "rolled_back", "archived")
 
+_SEVERITY_RANK: dict[str, int] = {
+    "critical": 0,
+    "high": 1,
+    "medium": 2,
+    "low": 3,
+}
+
+BLAST_RADIUS_FLAGS: dict[str, dict[str, str]] = {
+    "secrets": {
+        "id": "secrets",
+        "severity": "critical",
+        "label": "Secrets & Credentials",
+        "description": "Touches secrets, credentials, .env files, tokens, or private keys.",
+    },
+    "destructive_delete": {
+        "id": "destructive_delete",
+        "severity": "critical",
+        "label": "Destructive Delete",
+        "description": "Deletes files, branches, repos, buckets, volumes, or database objects, or force-pushes.",
+    },
+    "prod_deploy": {
+        "id": "prod_deploy",
+        "severity": "critical",
+        "label": "Production Deploy / DNS",
+        "description": "Deploys to production, cuts release tags, publishes packages, or mutates DNS/infra.",
+    },
+    "public_visibility": {
+        "id": "public_visibility",
+        "severity": "critical",
+        "label": "Public Visibility / PRIV-06",
+        "description": "Flips private content public, risks external disclosure, or affects PRIV-06 boundaries.",
+    },
+    "iam_auth": {
+        "id": "iam_auth",
+        "severity": "high",
+        "label": "IAM / Auth / Permissions",
+        "description": "Changes authentication, authorization, RBAC, OAuth/OIDC, ACLs, or permission scopes.",
+    },
+    "billing_spend": {
+        "id": "billing_spend",
+        "severity": "high",
+        "label": "Billing & Spend",
+        "description": "Touches paid APIs, cloud budgets, spend caps, billing, invoices, or subscriptions.",
+    },
+    "schema_migration": {
+        "id": "schema_migration",
+        "severity": "high",
+        "label": "Schema / Storage Migration",
+        "description": "Modifies database schemas, migrations, backfills, or durable storage formats.",
+    },
+    "external_comms": {
+        "id": "external_comms",
+        "severity": "medium",
+        "label": "External Communications",
+        "description": "Sends emails, DMs, social posts, webhooks, broadcasts, or opens public PRs/issues.",
+    },
+}
+
+_BLAST_RADIUS_TEXT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "secrets",
+        re.compile(
+            r"(?<!\w)\.env(?:\.[a-z0-9_-]+)?\b"
+            r"|\b(?:secrets?|credentials?|api[\s_-]?keys?|private[\s_-]?keys?|access[\s_-]?tokens?|"
+            r"refresh[\s_-]?tokens?|auth[\s_-]?tokens?|client[\s_-]?secrets?|signing[\s_-]?keys?|"
+            r"ssh[\s_-]?keys?|encryption[\s_-]?keys?|master[\s_-]?keys?|id[\s_-]?rsa|id[\s_-]?ed25519|"
+            r"passwords?|passphrases?|vault|keychain|kms|secret[\s_-]?mounts?|gitleaks)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "destructive_delete",
+        re.compile(
+            r"\b(?:rm\s+-[a-z]*[rf][a-z]*|rm\s+--recursive|shutil\.rmtree|"
+            r"drop\s+(?:table|schema|database|db|index|column)|truncate\s+table|"
+            r"delete\s+(?:branch|bucket|repo(?:sitory)?|database|db|table|schema|volume|cluster|"
+            r"files?|records?|users?|data|dir(?:ectory)?)|"
+            r"git\s+branch\s+-D|force[\s_-]?push|push\s+--force(?:-with-lease)?|push\s+-f|"
+            r"wipe\s+(?:db|data|disk|repo|volume)|purge\s+(?:data|cache|records|bucket)|"
+            r"destroy\s+(?:infra|cluster|stack|bucket|database|env)|"
+            r"permanent(?:ly)?\s+delete|irreversible\s+delet(?:e|ion)|"
+            r"destructive[\s_-]?delete)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "prod_deploy",
+        re.compile(
+            r"\b(?:prod(?:uction)?[\s_-]+(?:deploy(?:ment)?|env(?:ironment)?|db|database|cluster|"
+            r"rollout|server|service|release|config|cutover|k8s|kubernetes|cloudflare|railway)|"
+            r"deploy(?:ing)?\s+(?:to\s+)?prod(?:uction)?|release[\s_-]+tags?|git[\s_-]+tag|"
+            r"dns(?:\s+records?|\s+cutover|\s+change)?|cloudflare[\s_-]+(?:prod|workers?|dns)|"
+            r"railway[\s_-]+(?:prod|deploy)|k8s[\s_-]+prod|kubernetes[\s_-]+prod|"
+            r"helm[\s_-]+upgrade|terraform[\s_-]+apply|vercel\s+--prod|fly[\s_-]+deploy|"
+            r"cut\s+(?:a\s+)?release|publish\s+(?:to\s+)?pypi|pypi[\s_-]+upload)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "public_visibility",
+        re.compile(
+            r"\b(?:priv-06|private\s*(?:->|→|to)\s*public|"
+            r"flip(?:ping)?\s+(?:repo\s+|visibility\s+)?(?:to\s+)?public|"
+            r"make\s+(?:repo|repository|project|epic|bucket|package)\s+public|"
+            r"public[\s_-]+visibility|visibility\s*[:=]\s*public|"
+            r"repo[\s_-]+posture\s*[:=]\s*public|"
+            r"open[\s-]?source\s+(?:release|publish|repo)|"
+            r"external[\s_-]+disclosure|declassif(?:y|ication)|"
+            r"publicly\s+(?:publish|expose|release|share)|make[\s_-]+public)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "iam_auth",
+        re.compile(
+            r"\b(?:iam|rbac|abac|oauth2?|oidc|sso|saml|mfa|2fa|acls?|"
+            r"auth(?:n|z|entication|orization)|auth[\s_-]+middleware|"
+            r"permissions?|access[\s_-]+control|role[\s_-]+bindings?|"
+            r"privilege[\s_-]+escalation|admin[\s_-]+roles?|jwt|csrf|"
+            r"(?:oauth|iam|auth|token|permission|rbac|access)[\s_-]+scopes?|"
+            r"scope[\s_-]+id|viewer[\s_-]+context|allowlist|entitlements?|iam[\s_-]+auth)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "billing_spend",
+        re.compile(
+            r"\b(?:billing|billed|invoices?|stripe|payments?|credit[\s_-]+cards?|"
+            r"subscriptions?|spend[\s_-]+caps?|spend[\s_-]+limits?|"
+            r"budget[\s_-]+(?:cap|limit|increase|change)|paid[\s_-]+apis?|"
+            r"cloud[\s_-]+spend|paid[\s_-]+tier|cost[\s_-]+cap|quota[\s_-]+purchase|"
+            r"ai[\s_-]+credits?|charge[\s_-]+card|pricing[\s_-]+change|paid[\s_-]+plan)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "schema_migration",
+        re.compile(
+            r"\b(?:schema[\s_-]+migrations?|db[\s_-]+migrations?|database[\s_-]+migrations?|"
+            r"alembic|prisma[\s_-]+migrate|flyway|liquibase|knex[\s_-]+migrate|"
+            r"drizzle(?:-kit)?\s+(?:push|migrate)|alter[\s_-]+table|create[\s_-]+table|"
+            r"drop[\s_-]+column|add[\s_-]+column|backfill|storage[\s_-]+format[\s_-]+change|"
+            r"schema[\s_-]+version[\s_-]+(?:bump|migration|upgrade|change)|"
+            r"sqlite[\s_-]+migration|postgres(?:ql)?[\s_-]+migration)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "external_comms",
+        re.compile(
+            r"\b(?:emails?|e-mails?|smtp|sendgrid|resend|mailgun|social[\s_-]+posts?|"
+            r"tweets?|linkedin[\s_-]+post|blog[\s_-]+posts?|newsletters?|press[\s_-]+release|"
+            r"webhooks?|public[\s_-]+(?:pr|prs|pull[\s_-]+request|issue|issues|github[\s_-]+issue|"
+            r"github[\s_-]+pr|announcement|discussion)|open(?:ing)?\s+(?:a\s+)?(?:public\s+)?pr|"
+            r"external[\s_-]+(?:comms?|communications?|email|message|outreach|post|webhook)|"
+            r"send(?:ing)?\s+(?:email|dm|dms|message|announcement|broadcast)|"
+            r"broadcast(?:ing)?\s+(?:email|update)|slack[\s_-]+(?:post|webhook|broadcast)|"
+            r"discord[\s_-]+(?:post|webhook|broadcast)|awesome-herdr[\s_-]+pr)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_BLAST_RADIUS_PATH_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("secrets", re.compile(r"(?:^|/)(?:\.env(?:\.[a-z0-9_-]+)?|[^/]*\.(?:pem|key)|id_rsa|id_ed25519|secrets?|credentials?)(?:/|$|\.)", re.IGNORECASE)),
+    ("iam_auth", re.compile(r"(?:^|/)(?:iam|auth|oauth|rbac|acl|permissions?)(?:/|$)", re.IGNORECASE)),
+    ("prod_deploy", re.compile(r"(?:^|/)(?:deploy/prod|k8s/prod|kubernetes/prod|terraform/prod|helm|\.github/workflows/release)(?:/|$|\.)", re.IGNORECASE)),
+    ("schema_migration", re.compile(r"(?:^|/)(?:migrations?|alembic|prisma/schema\.prisma|schema\.sql)(?:/|$)", re.IGNORECASE)),
+)
+
+_CUSTOM_REPLY_ACTIONS = frozenset({"custom", "reply", "answer"})
+_CTRL_ESC_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _sanitize_brief_text(raw: Any, *, max_len: int = 240) -> str:
+    """Scrub secrets and ANSI/control characters from freeform brief snippets."""
+    txt = str(raw or "")
+    if not txt:
+        return ""
+    txt = _CTRL_ESC_RE.sub(" ", txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    try:
+        import cns_secret_patterns as _csp  # noqa: PLC0415
+
+        if callable(getattr(_csp, "redact_secrets", None)):
+            txt = str(_csp.redact_secrets(txt))
+    except Exception:  # noqa: BLE001
+        pass
+    if max_len > 0 and len(txt) > max_len:
+        return txt[: max_len - 1].rstrip() + "…"
+    return txt
+
+
+def _extract_item_paths(item: dict[str, Any], meta: dict[str, Any] | None = None) -> list[str]:
+    """Collect candidate repo-relative paths from item/meta fields and freeform text."""
+    raw_paths: list[str] = []
+    sources: list[dict[str, Any]] = [item]
+    if isinstance(meta, dict):
+        sources.append(meta)
+    for src in sources:
+        for key in ("owns_paths", "paths", "affected_paths", "files"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                raw_paths.append(val.strip())
+            elif isinstance(val, (list, tuple, set)):
+                for p in val:
+                    if str(p or "").strip():
+                        raw_paths.append(str(p).strip())
+        for key in ("path", "target"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip() and ("/" in val or "." in val):
+                raw_paths.append(val.strip())
+    blob = " ".join(
+        str(src.get(k) or "")
+        for src in sources
+        for k in ("title", "summary", "message", "reason", "description", "note")
+    )
+    for extracted in _extract_candidate_repo_paths(blob):
+        raw_paths.append(extracted)
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in raw_paths:
+        norm = _normalize_repo_path_token(p)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def _is_protected_repo_path(rel_path: str) -> bool:
+    """Return True if ``rel_path`` overlaps ``cns_security.DEFAULT_PROTECTED_PATHS``."""
+    low = rel_path.strip().replace("\\", "/").lstrip("./").lower()
+    if not low:
+        return False
+    try:
+        import fnmatch
+        import cns_security as _csec  # noqa: PLC0415
+
+        for pat in getattr(_csec, "DEFAULT_PROTECTED_PATHS", ()):
+            pat_l = str(pat or "").strip().replace("\\", "/").lower()
+            if not pat_l:
+                continue
+            if pat_l.endswith("/**"):
+                prefix = pat_l[:-3]
+                if low == prefix or low.startswith(prefix + "/"):
+                    return True
+            elif fnmatch.fnmatch(low, pat_l):
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def classify_blast_radius(
+    item: dict[str, Any],
+    *,
+    repo_root: Path | str | None = None,
+) -> tuple[list[dict[str, str]], str]:
+    """Deterministically classify Policy & Security Blast-Radius flags and risk level.
+
+    Returns ``(flags, risk_level)`` where ``risk_level`` is one of
+    ``"critical" | "high" | "medium" | "low"``. Never executes network calls and
+    never echoes raw secret values into flag reasons.
+    """
+    if not isinstance(item, dict):
+        return [], "low"
+    meta = item.get("_brief_meta") if isinstance(item.get("_brief_meta"), dict) else {}
+    parts: list[str] = []
+    for src in (item, meta):
+        for key in (
+            "title",
+            "summary",
+            "message",
+            "reason",
+            "description",
+            "body",
+            "note",
+            "recommendation",
+            "scope",
+        ):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+        for key in ("kind", "action", "effect_class"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                # Normalize snake_case action identifiers so word boundaries match cleanly.
+                parts.append(val.strip().replace("_", " "))
+        for opt in (src.get("options") or []) if isinstance(src.get("options"), list) else []:
+            if isinstance(opt, str):
+                parts.append(opt)
+            elif isinstance(opt, dict):
+                parts.append(f"{opt.get('label') or ''} {opt.get('summary') or ''}")
+    scan_text = _sanitize_brief_text(" | ".join(parts), max_len=4000)
+    cand_paths = _extract_item_paths(item, meta)
+
+    found: dict[str, dict[str, str]] = {}
+
+    def _add_flag(flag_id: str, reason: str) -> None:
+        if flag_id in found:
+            return
+        spec = BLAST_RADIUS_FLAGS[flag_id]
+        found[flag_id] = {
+            "id": spec["id"],
+            "severity": spec["severity"],
+            "label": spec["label"],
+            "reason": _sanitize_brief_text(reason, max_len=140),
+        }
+
+    for flag_id, pat in _BLAST_RADIUS_TEXT_RULES:
+        m = pat.search(scan_text)
+        if m:
+            matched_lbl = _sanitize_brief_text(m.group(0), max_len=40).lower()
+            _add_flag(flag_id, f"matched signal '{matched_lbl}'")
+
+    root_path: Path | None = None
+    if repo_root is not None:
+        try:
+            rp = Path(repo_root).expanduser().resolve()
+            if rp.is_dir():
+                root_path = rp
+        except OSError:
+            root_path = None
+
+    for rel_p in cand_paths:
+        is_prot = _is_protected_repo_path(rel_p)
+        exists_note = ""
+        if root_path is not None and _resolve_contained_non_symlink_path(root_path, rel_p) is not None:
+            exists_note = " (in repo)"
+        for flag_id, pat in _BLAST_RADIUS_PATH_RULES:
+            if pat.search(rel_p):
+                prot_lbl = "protected path" if is_prot else "sensitive path"
+                _add_flag(flag_id, f"references {prot_lbl} '{rel_p}'{exists_note}")
+
+    ordered_flags = sorted(
+        found.values(),
+        key=lambda f: (_SEVERITY_RANK.get(f["severity"], 9), f["id"]),
+    )
+    if any(f["severity"] == "critical" for f in ordered_flags):
+        risk_level = "critical"
+    elif any(f["severity"] == "high" for f in ordered_flags) or len(ordered_flags) >= 2:
+        risk_level = "high"
+    elif any(f["severity"] == "medium" for f in ordered_flags):
+        risk_level = "medium"
+    else:
+        risk_level = "low"
+    return ordered_flags, risk_level
+
+
+def _build_brief_options(
+    item: dict[str, Any],
+    meta: dict[str, Any],
+    risk_level: str,
+    flags: list[dict[str, str]],
+) -> tuple[list[dict[str, Any]], str]:
+    """Derive 2-3 concise structured options and a 1-line recommendation."""
+    cat = str(item.get("category") or "decisions").strip().lower()
+    raw_rec = _sanitize_brief_text(item.get("recommendation") or meta.get("recommendation") or "", max_len=140)
+    raw_opts = item.get("options") if isinstance(item.get("options"), list) else (
+        meta.get("options") if isinstance(meta.get("options"), list) else []
+    )
+    flag_ids = ", ".join(f["id"] for f in flags[:3])
+    is_high_risk = risk_level in ("critical", "high")
+
+    options: list[dict[str, Any]] = []
+    if raw_opts:
+        for idx, opt in enumerate(raw_opts[:3]):
+            if isinstance(opt, dict):
+                oid = str(opt.get("id") or f"opt_{idx + 1}").strip()[:40]
+                lbl = _sanitize_brief_text(opt.get("label") or opt.get("title") or oid, max_len=60)
+                summ = _sanitize_brief_text(opt.get("summary") or opt.get("description") or "", max_len=120)
+                rec_flag = bool(opt.get("recommended"))
+            else:
+                oid = f"opt_{idx + 1}"
+                lbl = _sanitize_brief_text(opt, max_len=60)
+                summ = ""
+                rec_flag = False
+            if not lbl:
+                continue
+            options.append({"id": oid, "label": lbl, "summary": summ, "recommended": rec_flag})
+        if options and not any(o["recommended"] for o in options):
+            # Never auto-recommend the first option blindly when critical/high flags are present.
+            if is_high_risk and len(options) >= 2:
+                options[1]["recommended"] = True
+            else:
+                options[0]["recommended"] = True
+        if len(options) < 3 and not any(o["id"] == "custom" for o in options):
+            options.append(
+                {
+                    "id": "custom",
+                    "label": "Custom 3rd option",
+                    "summary": "Provide your own instruction or alternate constraints.",
+                    "recommended": False,
+                }
+            )
+    else:
+        if cat == "action_approvals":
+            options = [
+                {
+                    "id": "approve",
+                    "label": "Approve",
+                    "summary": "Authorize this action under current policy.",
+                    "recommended": not is_high_risk,
+                },
+                {
+                    "id": "deny",
+                    "label": "Deny",
+                    "summary": "Block this action and keep repository state unchanged.",
+                    "recommended": is_high_risk,
+                },
+                {
+                    "id": "custom",
+                    "label": "Custom reply",
+                    "summary": "Specify narrower scope, conditions, or an alternate path.",
+                    "recommended": False,
+                },
+            ]
+        elif cat == "direct_mentions":
+            options = [
+                {
+                    "id": "ack",
+                    "label": "Acknowledge",
+                    "summary": "Mark seen without changing direction.",
+                    "recommended": risk_level == "low",
+                },
+                {
+                    "id": "answer",
+                    "label": "Reply with guidance",
+                    "summary": "Answer directly on the board to unblock the sender.",
+                    "recommended": risk_level != "low",
+                },
+                {
+                    "id": "custom",
+                    "label": "Custom instruction",
+                    "summary": "Send an explicit alternative direction or redirect.",
+                    "recommended": False,
+                },
+            ]
+        elif cat == "owner_inbox":
+            options = [
+                {
+                    "id": "ack",
+                    "label": "Acknowledge",
+                    "summary": "Confirm review and clear from OWNER_INBOX.",
+                    "recommended": risk_level == "low",
+                },
+                {
+                    "id": "hold",
+                    "label": "Hold for follow-up",
+                    "summary": "Keep open until your requested changes are addressed.",
+                    "recommended": risk_level != "low",
+                },
+                {
+                    "id": "custom",
+                    "label": "Custom reply",
+                    "summary": "Record your own note or alternate direction.",
+                    "recommended": False,
+                },
+            ]
+        elif cat == "awaiting_owner":
+            options = [
+                {
+                    "id": "approve",
+                    "label": "Unblock & continue",
+                    "summary": "Acknowledge the wait-human gate and resume execution.",
+                    "recommended": risk_level == "low",
+                },
+                {
+                    "id": "hold",
+                    "label": "Pause / redirect",
+                    "summary": "Keep paused until blast-radius concerns are resolved.",
+                    "recommended": risk_level != "low",
+                },
+                {
+                    "id": "custom",
+                    "label": "Custom direction",
+                    "summary": "Provide explicit instructions for the next step.",
+                    "recommended": False,
+                },
+            ]
+        else:
+            options = [
+                {
+                    "id": "accept",
+                    "label": "Accept & proceed",
+                    "summary": raw_rec or "Proceed with the proposed decision.",
+                    "recommended": not is_high_risk,
+                },
+                {
+                    "id": "defer",
+                    "label": "Hold / defer",
+                    "summary": "Pause or drop pending further review.",
+                    "recommended": is_high_risk,
+                },
+                {
+                    "id": "custom",
+                    "label": "Custom 3rd option",
+                    "summary": "Supply your own direction or modified constraints.",
+                    "recommended": False,
+                },
+            ]
+
+    rec_opt = next((o for o in options if o.get("recommended")), options[0])
+    if flags and is_high_risk:
+        recommendation = (
+            f"{rec_opt['label']} — touches {flag_ids} ({risk_level} blast radius); "
+            "review explicitly before authorizing."
+        )
+    elif flags:
+        recommendation = f"{rec_opt['label']} — note {flag_ids} ({risk_level} blast radius)."
+    elif raw_rec:
+        recommendation = f"{rec_opt['label']} — {raw_rec}"
+    else:
+        recommendation = f"{rec_opt['label']} — low blast radius with no policy flags detected."
+    return options[:3], _sanitize_brief_text(recommendation, max_len=180)
+
+
+def build_anti_yolo_brief(
+    item: dict[str, Any],
+    *,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic Anti-YOLO Decision Context Brief for one attention item.
+
+    Guarantees 1-2 crisp context lines, deterministic blast-radius flags, risk level,
+    2-3 structured options (never YOLO-recommending approve on high/critical items),
+    a 1-line recommendation, and an explicit 3rd-option custom reply prompt.
+    """
+    if not isinstance(item, dict):
+        item = {}
+    meta = item.get("_brief_meta") if isinstance(item.get("_brief_meta"), dict) else {}
+    flags, risk_level = classify_blast_radius(item, repo_root=repo_root)
+
+    item_id = _sanitize_brief_text(item.get("id") or "item", max_len=64)
+    cat = str(item.get("category") or "decisions").strip().lower()
+    epic_id = _sanitize_brief_text(item.get("epic") or meta.get("source_epic") or "", max_len=48)
+    card_id = _sanitize_brief_text(item.get("card") or meta.get("source_card") or "", max_len=48)
+    author = _sanitize_brief_text(item.get("author") or meta.get("created_by") or "", max_len=48)
+    session_id = _sanitize_brief_text(item.get("source_session") or meta.get("source_session") or "", max_len=24)
+    cand_paths = _extract_item_paths(item, meta)
+
+    origin_parts: list[str] = []
+    if epic_id:
+        origin_parts.append(epic_id)
+    if card_id:
+        origin_parts.append(card_id)
+    if author:
+        origin_parts.append(f"by {author}")
+    if session_id:
+        origin_parts.append(f"session {session_id[:12]}")
+    if cand_paths:
+        origin_parts.append(f"surface: {', '.join(cand_paths[:2])}")
+    origin_line = f"Origin ({cat}): " + (" · ".join(origin_parts) if origin_parts else "unlinked active item")
+
+    if flags:
+        flag_names = ", ".join(f["id"] for f in flags[:4])
+        why_line = f"Why you: Touches {risk_level} blast-radius area(s) ({flag_names}) — confirm explicitly before proceeding."
+    elif cat == "action_approvals":
+        why_line = "Why you: ActionPolicy gate requires explicit owner approval or denial before execution."
+    elif cat == "direct_mentions":
+        why_line = "Why you: Direct question/escalation addressed to you needs an answer or acknowledgment."
+    elif cat == "owner_inbox":
+        why_line = "Why you: Pending OWNER_INBOX note flagged for your review."
+    elif cat == "awaiting_owner":
+        why_line = "Why you: Card is paused in wait-human status until you reply or approve."
+    else:
+        why_line = "Why you: Open decision awaits your choice (or a custom direction) to unblock work."
+
+    context_lines = [
+        _sanitize_brief_text(origin_line, max_len=160),
+        _sanitize_brief_text(why_line, max_len=160),
+    ]
+    options, recommendation = _build_brief_options(item, meta, risk_level, flags)
+    custom_reply_prompt = (
+        f"Or enter a custom direction / 3rd option "
+        f'(CLI: cns attention --resolve {item_id} --action custom --note "<your instruction>").'
+    )
+    return {
+        "context_lines": context_lines,
+        "blast_radius_flags": flags,
+        "risk_level": risk_level,
+        "options": options,
+        "recommendation": recommendation,
+        "custom_reply_prompt": custom_reply_prompt,
+    }
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -459,6 +1045,11 @@ def _collect_owner_inbox(
                     "author": str(e.get("author") or "").strip() or None,
                     "created_at": str(e.get("created") or "").strip() or None,
                     "nav_target": f"audit:inbox::{eid}",
+                    "_brief_meta": {
+                        "message": str(e.get("message") or "").strip(),
+                        "options": e.get("options") if isinstance(e.get("options"), list) else [],
+                        "recommendation": str(e.get("recommendation") or "").strip(),
+                    },
                 }
             )
     return out
@@ -534,6 +1125,10 @@ def _collect_direct_mentions(
                 "author": str(row.get("from_agent") or row.get("from") or "").strip() or None,
                 "created_at": str(row.get("ts") or row.get("created_at") or "").strip() or None,
                 "nav_target": f"board:direct::{mid}",
+                "_brief_meta": {
+                    "message": str(row.get("message") or row.get("summary") or "").strip(),
+                    "source_session": str(row.get("session_id") or row.get("source_session") or "").strip(),
+                },
             }
         )
     return out
@@ -637,6 +1232,7 @@ def _collect_open_decisions(
                     "author": None,
                     "created_at": None,
                     "nav_target": f"board:decisions::{did}",
+                    "_brief_meta": {"summary": body},
                 }
             )
 
@@ -676,6 +1272,12 @@ def _collect_open_decisions(
                                 "author": str(rec.get("requested_by") or rec.get("author") or "").strip() or None,
                                 "created_at": str(rec.get("created_at") or "").strip() or None,
                                 "nav_target": f"board:decisions::{did}",
+                                "_brief_meta": {
+                                    "summary": str(rec.get("summary") or rec.get("description") or "").strip(),
+                                    "options": rec.get("options") if isinstance(rec.get("options"), list) else [],
+                                    "recommendation": str(rec.get("recommendation") or "").strip(),
+                                    "owns_paths": rec.get("owns_paths") if isinstance(rec.get("owns_paths"), list) else [],
+                                },
                             }
                         )
     # Also include open kind="decision" entries from durable follow-on ledger (strictly PRIV-06 / viewer scoped)
@@ -715,6 +1317,13 @@ def _collect_open_decisions(
                         "author": str(frow.get("created_by") or frow.get("author") or "").strip() or None,
                         "created_at": str(frow.get("created_at") or "").strip() or None,
                         "nav_target": f"board:decisions::{fid}",
+                        "_brief_meta": {
+                            "summary": str(frow.get("summary") or "").strip(),
+                            "options": frow.get("options") if isinstance(frow.get("options"), list) else [],
+                            "recommendation": str(frow.get("recommendation") or "").strip(),
+                            "owns_paths": frow.get("owns_paths") if isinstance(frow.get("owns_paths"), list) else [],
+                            "source_session": str(frow.get("source_session") or "").strip(),
+                        },
                     }
                 )
     except Exception:  # noqa: BLE001
@@ -762,6 +1371,14 @@ def _collect_action_approvals(
                 "author": str(row.get("requested_by") or row.get("agent") or "").strip() or None,
                 "created_at": str(row.get("created_at") or "").strip() or None,
                 "nav_target": f"audit:approvals::{aid}",
+                "_brief_meta": {
+                    "action": str(row.get("action") or "").strip(),
+                    "effect_class": str(row.get("effect_class") or "").strip(),
+                    "reason": str(row.get("reason") or "").strip(),
+                    "summary": str(row.get("summary") or "").strip(),
+                    "target": str(row.get("target") or "").strip(),
+                    "paths": row.get("paths") if isinstance(row.get("paths"), list) else [],
+                },
             }
         )
     return out
@@ -824,6 +1441,8 @@ def _collect_awaiting_owner_cards(
             if key in seen or cid in local_acks or key in local_acks:
                 continue
             seen.add(key)
+            raw_owns = fm.get("owns_paths")
+            owns_list = list(raw_owns) if isinstance(raw_owns, list) else ([str(raw_owns)] if raw_owns else [])
             out.append(
                 {
                     "id": cid,
@@ -836,6 +1455,11 @@ def _collect_awaiting_owner_cards(
                     "author": str(fm.get("agent") or fm.get("owner") or "").strip() or None,
                     "created_at": str(fm.get("updated") or fm.get("created") or "").strip() or None,
                     "nav_target": f"kanban:waiting::{cid}",
+                    "_brief_meta": {
+                        "owns_paths": owns_list,
+                        "scope": str(fm.get("scope") or "").strip(),
+                        "source_session": str(fm.get("session_id") or "").strip(),
+                    },
                 }
             )
     return out
@@ -890,6 +1514,13 @@ def collect_owner_attention(
             exclude_private=eff_excl,
         ),
     }
+    # Enrich every attention item across all 5 categories with a deterministic Anti-YOLO brief,
+    # then drop transient private collector metadata before returning.
+    for cat in ATTENTION_CATEGORIES:
+        for entry in cats[cat]:
+            entry["brief"] = build_anti_yolo_brief(entry, repo_root=root)
+            entry.pop("_brief_meta", None)
+
     counts = {k: len(cats[k]) for k in ATTENTION_CATEGORIES}
     total = sum(counts.values())
     items: list[dict[str, Any]] = []
@@ -947,10 +1578,24 @@ def resolve_owner_attention_item(
     if cat in ("direct_mentions", "decisions") and hit is None:
         return {"ok": False, "error": "item_not_found", "item_id": clean_id}
 
+    act_l = str(action or "ack").strip().lower()
+    clean_note = str(note or "").strip()
+    if act_l == "custom" and not clean_note:
+        return {
+            "ok": False,
+            "error": "empty_custom_note",
+            "item_id": clean_id,
+            "category": cat,
+            "message": "A non-empty note is required for custom reply actions.",
+        }
+    if act_l == "custom" and cat in ("owner_inbox", "awaiting_owner") and hit is None:
+        return {"ok": False, "error": "item_not_found", "item_id": clean_id, "category": cat}
+
+    is_custom = act_l == "custom"
+    reply_action_label = "custom_reply" if is_custom else "answered"
+
     if cat == "direct_mentions":
-        act_l = str(action or "ack").strip().lower()
-        clean_note = str(note or "").strip()
-        if act_l in ("answer", "reply") and clean_note:
+        if act_l in _CUSTOM_REPLY_ACTIONS and clean_note:
             reply_epic = str((hit or {}).get("epic") or "").strip() or None
             reply_scope = str((hit or {}).get("scope_id") or "").strip().lower() or None
             try:
@@ -977,7 +1622,16 @@ def resolve_owner_attention_item(
             except Exception:  # noqa: BLE001
                 pass
             _save_local_ack(root, clean_id, actor=actor, note=clean_note)
-            return {"ok": True, "item_id": clean_id, "category": cat, "action": "answered", "source": "board_reply"}
+            out_dm: dict[str, Any] = {
+                "ok": True,
+                "item_id": clean_id,
+                "category": cat,
+                "action": reply_action_label,
+                "source": "board_reply",
+            }
+            if is_custom:
+                out_dm["note"] = clean_note
+            return out_dm
         try:
             _load_board().ack_human_attention(root, actor or "owner", up_to_id=clean_id)
             try:
@@ -997,30 +1651,61 @@ def resolve_owner_attention_item(
                     ep_obj = em.load_epic(ep_dir)
                     entries = em.load_owner_inbox(ep_obj) or []
                     if any(str(e.get("id") or "").strip() == clean_id for e in entries):
-                        em.ack_owner_inbox(ep_obj, clean_id, note=note or "Acknowledged via Owner Attention Hub", by=actor)
+                        em.ack_owner_inbox(ep_obj, clean_id, note=clean_note or "Acknowledged via Owner Attention Hub", by=actor)
+                        if act_l in _CUSTOM_REPLY_ACTIONS and clean_note:
+                            _save_local_ack(root, clean_id, actor=actor, note=clean_note)
+                            return {
+                                "ok": True,
+                                "item_id": clean_id,
+                                "category": cat,
+                                "action": reply_action_label,
+                                "source": "owner_inbox",
+                                "note": clean_note,
+                            }
                         return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked", "source": "owner_inbox"}
                 except Exception:  # noqa: BLE001
                     continue
-        _save_local_ack(root, clean_id, actor=actor, note=note)
+        _save_local_ack(root, clean_id, actor=actor, note=clean_note or note)
+        if act_l in _CUSTOM_REPLY_ACTIONS and clean_note:
+            return {
+                "ok": True,
+                "item_id": clean_id,
+                "category": cat,
+                "action": reply_action_label,
+                "source": "local_ack",
+                "note": clean_note,
+            }
         return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "source": "local_ack"}
 
     if cat == "action_approvals":
         ap = _load_action_policy()
-        if ap is not None and action == "approve" and callable(getattr(ap, "approve_action", None)):
+        if ap is not None and act_l == "approve" and callable(getattr(ap, "approve_action", None)):
             try:
-                res = ap.approve_action(root, clean_id, approver=actor, note=note)
+                res = ap.approve_action(root, clean_id, approver=actor, note=clean_note)
                 return {"ok": True, "item_id": clean_id, "category": cat, "action": "approve", "result": res}
             except Exception as exc:  # noqa: BLE001
                 return {"ok": False, "error": "approval_resolve_failed", "item_id": clean_id, "message": str(exc)}
-        if ap is not None and action == "deny" and callable(getattr(ap, "deny_action", None)):
+        if ap is not None and act_l == "deny" and callable(getattr(ap, "deny_action", None)):
             try:
-                res = ap.deny_action(root, clean_id, actor=actor, reason=note)
+                res = ap.deny_action(root, clean_id, actor=actor, reason=clean_note)
                 return {"ok": True, "item_id": clean_id, "category": cat, "action": "deny", "result": res}
             except Exception as exc:  # noqa: BLE001
                 return {"ok": False, "error": "approval_resolve_failed", "item_id": clean_id, "message": str(exc)}
-        if action in ("approve", "deny"):
+        if act_l in ("approve", "deny"):
             return {"ok": False, "error": "approval_policy_unavailable", "item_id": clean_id}
-        _save_local_ack(root, clean_id, actor=actor, note=note or f"attention:{action}")
+        if act_l in _CUSTOM_REPLY_ACTIONS and clean_note:
+            # Anti-YOLO safeguard: a custom reply never silently executes an action approval.
+            _save_local_ack(root, clean_id, actor=actor, note=clean_note)
+            return {
+                "ok": True,
+                "item_id": clean_id,
+                "category": cat,
+                "action": reply_action_label,
+                "source": "local_ack",
+                "note": clean_note,
+                "approval_executed": False,
+            }
+        _save_local_ack(root, clean_id, actor=actor, note=clean_note or f"attention:{action}")
         return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "source": "local_ack"}
 
     # decisions / awaiting_owner: resolve real FO-* follow-ons in the ledger + record non-destructive local ack
@@ -1028,11 +1713,10 @@ def resolve_owner_attention_item(
         try:
             import cns_followon as _cns_fo  # noqa: PLC0415
 
-            act_l = str(action or "ack").strip().lower()
             fo_act = "drop" if act_l in ("drop", "dropped", "dismiss") else (
-                "answer" if (act_l in ("answer", "reply", "resolve") and str(note or "").strip()) else "done"
+                "answer" if (act_l in (*_CUSTOM_REPLY_ACTIONS, "resolve") and clean_note) else "done"
             )
-            fo_res_txt = str(note or "").strip() or (
+            fo_res_txt = clean_note or (
                 "Dismissed via Owner Attention Hub" if fo_act == "drop" else "Acknowledged via Owner Attention Hub"
             )
             _cns_fo.resolve_followon(
@@ -1046,15 +1730,22 @@ def resolve_owner_attention_item(
                 viewer=viewer,
             )
             _save_local_ack(root, clean_id, actor=actor, note=fo_res_txt)
-            return {"ok": True, "item_id": clean_id, "category": cat, "action": fo_act, "source": "followon_ledger"}
+            out_fo: dict[str, Any] = {
+                "ok": True,
+                "item_id": clean_id,
+                "category": cat,
+                "action": "custom_reply" if is_custom else fo_act,
+                "source": "followon_ledger",
+            }
+            if is_custom:
+                out_fo["note"] = clean_note
+            return out_fo
         except Exception as exc:  # noqa: BLE001
-            _save_local_ack(root, clean_id, actor=actor, note=note or f"attention:{action}:{exc}")
+            _save_local_ack(root, clean_id, actor=actor, note=clean_note or f"attention:{action}:{exc}")
             return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "source": "local_ack"}
 
     if cat == "decisions":
-        act_l = str(action or "ack").strip().lower()
-        clean_note = str(note or "").strip()
-        if act_l in ("answer", "reply") and clean_note:
+        if act_l in _CUSTOM_REPLY_ACTIONS and clean_note:
             reply_epic = str((hit or {}).get("epic") or "").strip() or None
             reply_scope = str((hit or {}).get("scope_id") or "").strip().lower() or None
             try:
@@ -1072,14 +1763,283 @@ def resolve_owner_attention_item(
             except Exception as exc:  # noqa: BLE001
                 return {"ok": False, "error": "board_reply_failed", "item_id": clean_id, "category": cat, "message": str(exc)}
             _save_local_ack(root, clean_id, actor=actor, note=clean_note)
-            return {"ok": True, "item_id": clean_id, "category": cat, "action": "answered", "source": "board_and_local_ack"}
+            out_dec: dict[str, Any] = {
+                "ok": True,
+                "item_id": clean_id,
+                "category": cat,
+                "action": reply_action_label,
+                "source": "board_and_local_ack",
+            }
+            if is_custom:
+                out_dec["note"] = clean_note
+            return out_dec
 
-    _save_local_ack(root, clean_id, actor=actor, note=note or f"attention:{action}")
+    if cat == "awaiting_owner" and act_l in _CUSTOM_REPLY_ACTIONS and clean_note:
+        reply_epic = str((hit or {}).get("epic") or "").strip() or None
+        reply_scope = str((hit or {}).get("scope_id") or "").strip().lower() or None
+        try:
+            _load_board().post_message(
+                root,
+                from_agent=actor or "owner",
+                to="@all",
+                kind="answer",
+                epic=reply_epic,
+                card=clean_id,
+                scope_id=reply_scope,
+                message=f"[Owner Direction {clean_id}] {clean_note}",
+                sender_type="human_owner",
+                tool="dashboard",
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": "board_reply_failed", "item_id": clean_id, "category": cat, "message": str(exc)}
+        _save_local_ack(root, clean_id, actor=actor, note=clean_note)
+        return {
+            "ok": True,
+            "item_id": clean_id,
+            "category": cat,
+            "action": reply_action_label,
+            "source": "board_and_local_ack",
+            "note": clean_note,
+        }
+
+    _save_local_ack(root, clean_id, actor=actor, note=clean_note or f"attention:{action}")
     return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "source": "local_ack"}
 
 
 _FO_EPIC_ID_RE = re.compile(r"\b(EPIC_\d{3}_[A-Z0-9]{2,8})\b")
 _FO_SEMVER_RE = re.compile(r"\bv(\d+)\.(\d+)\.(\d+)\b")
+_FO_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_FO_URL_RE = re.compile(r"\b(?:https?|file|mailto|ssh|git)://\S+", re.IGNORECASE)
+_FO_PATH_CAND_RE = re.compile(r"(?<![A-Za-z0-9_:/.-])((?:\./)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+|[A-Za-z0-9_.-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|toml|yaml|yml|sql|sh|rs|go|lean|tla))(?![A-Za-z0-9_.-])")
+_FO_GENERIC_ROOTS = frozenset({"specs", "docs", "tests", "scripts", "framework", "plugins", "modules", "examples", "instructions", "src", "lib", "app"})
+_FO_GENERIC_FILES = frozenset({
+    "readme.md",
+    "skill.md",
+    "epic.md",
+    "state.md",
+    "decisions.md",
+    "plan.md",
+    "changelog.md",
+    "agents.md",
+    "claude.md",
+    "gemini.md",
+    "quickstart.md",
+    "package.json",
+    "pyproject.toml",
+})
+_FO_DOMAIN_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "into", "from", "that", "this", "these", "those",
+    "should", "whether", "decide", "decision", "decisions", "invest", "upgrade",
+    "add", "fix", "update", "new", "use", "using", "via", "all", "any", "open",
+    "done", "complete", "completed", "shipped", "ship", "release", "version",
+    "epic", "card", "cards", "swarmcns", "cns", "eos", "owner", "pending", "awaiting",
+    "doc", "docs", "test", "tests", "testing", "suite", "script", "scripts",
+    "file", "files", "path", "paths", "repo", "repository", "code", "plugins",
+    "plugin", "framework", "specs", "module", "modules", "integration", "support",
+    "follow", "followon", "follow-on", "approve", "enable", "disable", "default",
+    "option", "options", "status", "change", "changes", "create", "remove", "drop",
+    "keep", "move", "merge", "commit", "push", "branch", "also", "more", "less",
+    "only", "just", "will", "would", "could", "can", "may", "might", "not", "are",
+    "was", "were", "been", "has", "have", "had", "but", "yet", "now", "next",
+    "after", "before", "while", "when", "where", "what", "which", "who", "how",
+    "why", "their", "there", "here", "our", "your", "its", "per", "over", "under",
+    "between", "within", "without", "about", "across", "around", "against", "toward",
+    "upon", "onto", "draft", "plan", "work", "task", "item", "items", "issue",
+    "review", "check", "need", "needs", "make", "set", "run", "build", "offline",
+    "full", "substantive", "apache", "listing", "submission", "redacted",
+})
+
+
+def _normalize_repo_path_token(raw: str) -> str:
+    """Normalize a candidate repo-relative path without allowing absolute/URL traversal."""
+    s = str(raw or "").strip().strip("`'\"()[]{}<>,;:")
+    if not s or "://" in s or s.startswith("/") or s.startswith("~"):
+        return ""
+    s = s.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.rstrip("/")
+    if not s or ".." in s.split("/") or s.startswith(".") and "/" not in s and not s.startswith(".env"):
+        return ""
+    low = s.lower()
+    if low in _FO_GENERIC_ROOTS or low in _FO_GENERIC_FILES:
+        return ""
+    if "/" not in low and "." not in low:
+        return ""
+    return low
+
+
+def _extract_candidate_repo_paths(text: str) -> list[str]:
+    """Extract concrete repo-relative path/artifact references from freeform text.
+
+    Preserves markdown link labels like ``[plugins/herdr-swarmcns](file://...)`` while
+    stripping the URL target itself so ``file://`` / ``https://`` URLs never masquerade
+    as repo-relative paths.
+    """
+    raw = str(text or "")
+    if not raw:
+        return []
+    # Unwrap markdown links to keep their visible label text, then strip bare URLs.
+    cleaned = _FO_MD_LINK_RE.sub(lambda m: f" {m.group(1)} ", raw)
+    cleaned = _FO_URL_RE.sub(" ", cleaned)
+    seen: set[str] = set()
+    out: list[str] = []
+    for m in _FO_PATH_CAND_RE.finditer(cleaned):
+        cand = _normalize_repo_path_token(m.group(1))
+        if not cand or cand in seen:
+            continue
+        # Reject single-segment generic directories and bare version-like strings (e.g. 2.19.1.py doesn't occur).
+        if "/" in cand:
+            segs = [seg for seg in cand.split("/") if seg]
+            if len(segs) < 2 or all(seg in _FO_GENERIC_ROOTS for seg in segs):
+                continue
+        seen.add(cand)
+        out.append(cand)
+    return out
+
+
+def _extract_domain_tokens(text: str) -> set[str]:
+    """Extract normalized non-stopword domain tokens (``len >= 3``) for artifact matching."""
+    cleaned = _FO_MD_LINK_RE.sub(lambda m: f" {m.group(1)} ", str(text or ""))
+    cleaned = _FO_URL_RE.sub(" ", cleaned).lower()
+    raw_tokens = re.findall(r"[a-z0-9]{3,}", cleaned)
+    return {t for t in raw_tokens if t not in _FO_DOMAIN_STOPWORDS and not t.isdigit()}
+
+
+def _parse_iso_date_str(raw: Any) -> str:
+    """Extract a ``YYYY-MM-DD`` calendar date string when parseable, else empty string."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", s)
+    return m.group(1) if m else ""
+
+
+def _build_completed_epic_profiles(
+    root: Path,
+    epics: list[tuple[str, Path, dict[str, Any]]],
+    done_ids: set[str],
+) -> list[dict[str, Any]]:
+    """Build concrete path/artifact + domain-token profiles for completed epics."""
+    profiles: list[dict[str, Any]] = []
+    for eid, ep_dir, meta in epics:
+        is_term = _is_epic_terminal(root, ep_dir, meta)
+        if not (is_term or eid.upper() in done_ids or ep_dir.name.upper() in done_ids):
+            continue
+        meta_dir = cns_config.resolve_epic_meta_dir(ep_dir)
+        title = str(meta.get("title") or "")
+        scope = str(meta.get("scope") or "")
+        updated_candidates = [_parse_iso_date_str(meta.get("updated")), _parse_iso_date_str(meta.get("completed")), _parse_iso_date_str(meta.get("created"))]
+        artifact_paths: set[str] = set()
+        for p in _extract_candidate_repo_paths(f"{title} {scope}"):
+            artifact_paths.add(p)
+
+        text_blobs: list[str] = [title, scope]
+        work_dir = meta_dir / "work"
+        if work_dir.is_dir() and not work_dir.is_symlink():
+            for md in sorted(work_dir.glob("*.md")):
+                if md.is_symlink():
+                    continue
+                md_txt = _spi_read_text(root, md)
+                if not md_txt:
+                    continue
+                fm = _split_frontmatter(md_txt)
+                if not fm:
+                    continue
+                st = str(fm.get("status") or "").strip().lower()
+                if st not in ("done", "complete", "completed", "shipped"):
+                    continue
+                updated_candidates.append(_parse_iso_date_str(fm.get("updated")))
+                raw_owns = fm.get("owns_paths")
+                if isinstance(raw_owns, str):
+                    owns_iter = [raw_owns]
+                elif isinstance(raw_owns, list):
+                    owns_iter = [str(x or "") for x in raw_owns]
+                else:
+                    owns_iter = []
+                for op in owns_iter:
+                    norm_op = _normalize_repo_path_token(op)
+                    if norm_op:
+                        artifact_paths.add(norm_op)
+                c_title = str(fm.get("title") or "")
+                if c_title:
+                    text_blobs.append(c_title)
+                    for p in _extract_candidate_repo_paths(c_title):
+                        artifact_paths.add(p)
+
+        if not artifact_paths:
+            continue
+        latest_updated = max((d for d in updated_candidates if d), default="")
+        status_l = str(meta.get("status") or "").strip().lower()
+        is_complete_status = status_l in _TERMINAL_EPIC_STATUSES or is_term
+        profiles.append(
+            {
+                "epic_id": eid,
+                "dir_name": ep_dir.name,
+                "artifact_paths": artifact_paths,
+                "domain_tokens": _extract_domain_tokens(" ".join(text_blobs)),
+                "updated_date": latest_updated,
+                "is_complete_status": is_complete_status,
+            }
+        )
+    return profiles
+
+
+def _match_completed_epic_by_artifact(
+    row: dict[str, Any],
+    profiles: list[dict[str, Any]],
+) -> tuple[str, str, list[str]] | None:
+    """Match an unlinked open ``FO-*`` decision to a completed epic's delivered artifacts.
+
+    Safeguards (all 3 required):
+      1. Concrete repo-relative path/artifact match (exact or parent/child prefix) against
+         the completed epic's ``EPIC.md`` title/scope or done cards' ``owns_paths``.
+      2. Strong domain token overlap (``>= 2`` non-stopword domain tokens).
+      3. Epic already has terminal ``status: complete`` OR ``completed_epic_updated >= fo_created``.
+    """
+    if not profiles:
+        return None
+    raw_owns = row.get("owns_paths")
+    owns_blob = " ".join(str(x or "") for x in raw_owns) if isinstance(raw_owns, list) else str(raw_owns or "")
+    text_blob = f"{row.get('title') or ''} {row.get('summary') or ''} {owns_blob}"
+    cand_paths = _extract_candidate_repo_paths(text_blob)
+    if isinstance(raw_owns, list):
+        for op in raw_owns:
+            norm = _normalize_repo_path_token(str(op or ""))
+            if norm and norm not in cand_paths:
+                cand_paths.append(norm)
+    if not cand_paths:
+        return None
+
+    fo_tokens = _extract_domain_tokens(text_blob)
+    if len(fo_tokens) < 2:
+        return None
+    fo_date = _parse_iso_date_str(row.get("created_at") or row.get("updated_at"))
+
+    best: tuple[tuple[int, int, str], str, str, list[str]] | None = None
+    for prof in profiles:
+        if not prof["is_complete_status"]:
+            if not (prof["updated_date"] and fo_date and prof["updated_date"] >= fo_date):
+                continue
+        matched_path = ""
+        for cp in cand_paths:
+            for ap in prof["artifact_paths"]:
+                if cp == ap or ap.startswith(cp + "/") or cp.startswith(ap + "/"):
+                    if len(cp) > len(matched_path):
+                        matched_path = cp
+                    break
+        if not matched_path:
+            continue
+        overlap = sorted(fo_tokens & prof["domain_tokens"])
+        if len(overlap) < 2:
+            continue
+        rank = (len(overlap), len(matched_path), prof["epic_id"])
+        if best is None or rank > best[0]:
+            best = (rank, prof["epic_id"], matched_path, overlap)
+
+    if best is None:
+        return None
+    return best[1], best[2], best[3]
 
 
 def _parse_semver_tuple(ver: str) -> tuple[int, int, int] | None:
@@ -1098,14 +2058,17 @@ def flush_shipped_followon_decisions(
     include_private: bool = True,
     epic_mod: Any | None = None,
 ) -> dict[str, Any]:
-    """Auto-flush open ``FO-*`` decisions whose referenced epic or release version has already shipped."""
+    """Auto-flush open ``FO-*`` decisions whose referenced epic, artifact, or release version has shipped."""
     root = _load_board().resolve_primary_repo_root(repo_root)
+    epics = _iter_repo_epic_dirs(root, include_private=include_private, epic_mod=epic_mod)
     done_ids = {str(x).strip().upper() for x in (completed_epic_ids or set()) if str(x).strip()}
     if not done_ids:
-        for eid, ep_dir, meta in _iter_repo_epic_dirs(root, include_private=include_private, epic_mod=epic_mod):
+        for eid, ep_dir, meta in epics:
             if _is_epic_terminal(root, ep_dir, meta):
                 done_ids.add(eid.upper())
                 done_ids.add(ep_dir.name.upper())
+    completed_profiles = _build_completed_epic_profiles(root, epics, done_ids)
+
     cur_ver_str = str(current_version or "").strip()
     if not cur_ver_str:
         try:
@@ -1146,6 +2109,16 @@ def flush_shipped_followon_decisions(
                 if v_tup <= cur_ver_tuple:
                     reason = f"referenced release v{v_tup[0]}.{v_tup[1]}.{v_tup[2]} already shipped (current v{cur_ver_str})"
                     break
+        # Unlinked decision matching concrete delivered paths/artifacts of a completed epic
+        # (checked before generic 48h TTL so the recorded reason accurately cites the shipped epic).
+        if not reason and not src_ep:
+            art_hit = _match_completed_epic_by_artifact(row, completed_profiles)
+            if art_hit is not None:
+                matched_eid, matched_path, overlap_tokens = art_hit
+                reason = (
+                    f"referenced artifact '{matched_path}' delivered by completed epic {matched_eid} "
+                    f"(matched tokens: {', '.join(overlap_tokens[:4])})"
+                )
         if not reason and _is_expired_unlinked_chat_followon(row):
             reason = "unlinked chat-harvested decision expired (>48h without card/epic link)"
         if not reason:
@@ -1282,13 +2255,26 @@ def flush_completed_owner_inbox(
     }
 
 
+def _format_risk_badge(brief: dict[str, Any]) -> str:
+    """Render a compact blast-radius badge such as `` [CRITICAL: secrets, prod_deploy]``."""
+    risk = str(brief.get("risk_level") or "low").strip().upper()
+    flags = brief.get("blast_radius_flags") or []
+    flag_ids = [str(f.get("id") or "") for f in flags if isinstance(f, dict) and f.get("id")]
+    if flag_ids:
+        shown = ", ".join(flag_ids[:3])
+        if len(flag_ids) > 3:
+            shown += f", +{len(flag_ids) - 3}"
+        return f" [{risk}: {shown}]"
+    return f" [{risk}]" if risk != "LOW" else ""
+
+
 def format_pre_invocation_attention_lines(
     repo_root: Path | str,
     *,
     max_lines: int = 6,
     exclude_private: bool = False,
 ) -> list[str]:
-    """Return compact chat-first PreInvocation lines when owner attention items exist (empty list when 0)."""
+    """Return compact chat-first PreInvocation lines with Anti-YOLO briefs (empty list when 0)."""
     snap = collect_owner_attention(repo_root, exclude_private=exclude_private)
     total = int(snap.get("total_count") or 0)
     if total <= 0:
@@ -1296,11 +2282,30 @@ def format_pre_invocation_attention_lines(
     counts = snap.get("counts") or {}
     parts = [f"{k}={v}" for k, v in counts.items() if v]
     lines = [f"[SwarmCNS Attention] {total} pending item(s): {', '.join(parts)}"]
-    cap = max(1, min(int(max_lines), 12)) - 1
-    for item in (snap.get("items") or [])[:cap]:
+    budget = max(1, min(int(max_lines), 12)) - 2  # Reserve header + CLI hint footer.
+    used = 0
+    for item in snap.get("items") or []:
+        if used >= budget:
+            break
+        brief = item.get("brief") if isinstance(item.get("brief"), dict) else build_anti_yolo_brief(item)
         ep = f" ({item['epic']})" if item.get("epic") else ""
-        lines.append(f"  - [{item['category']}] {item['id']}{ep}: {item['title'][:100]}")
-    lines.append("  Run `cns attention --ack <id>` to acknowledge from chat (syncs to Dashboard).")
+        badge = _format_risk_badge(brief)
+        lines.append(f"  - [{item['category']}] {item['id']}{ep}{badge}: {item['title'][:90]}")
+        used += 1
+        if used < budget:
+            ctx = (brief.get("context_lines") or [""])[0]
+            rec = str(brief.get("recommendation") or "").strip()
+            detail_parts: list[str] = []
+            if ctx:
+                detail_parts.append(ctx[:90])
+            if rec:
+                detail_parts.append(f"Rec: {rec[:90]}")
+            if detail_parts:
+                lines.append("    " + " | ".join(detail_parts))
+                used += 1
+    lines.append(
+        '  Run `cns attention --resolve <id> --action custom --note "..."` (or `--ack <id>`) to respond from chat.'
+    )
     return lines
 
 
@@ -1314,8 +2319,18 @@ def format_attention_text(summary: dict[str, Any]) -> str:
         + "(" + ", ".join(f"{k}={counts.get(k, 0)}" for k in ATTENTION_CATEGORIES) + ")"
     ]
     for item in summary.get("items") or []:
+        brief = item.get("brief") if isinstance(item.get("brief"), dict) else build_anti_yolo_brief(item)
         ep = f" [{item['epic']}]" if item.get("epic") else ""
-        lines.append(f"  [{item['category']}] {item['id']}{ep}: {item['title']}")
+        badge = _format_risk_badge(brief)
+        lines.append(f"  [{item['category']}] {item['id']}{ep}{badge}: {item['title']}")
+        for ctx_line in (brief.get("context_lines") or [])[:2]:
+            lines.append(f"    {ctx_line}")
+        rec = str(brief.get("recommendation") or "").strip()
+        if rec:
+            lines.append(f"    Rec: {rec}")
+        lines.append(
+            f'    Custom reply: cns attention --resolve {item["id"]} --action custom --note "<your instruction>"'
+        )
     return "\n".join(lines)
 
 
@@ -1327,8 +2342,14 @@ def register_attention_subparser(subparsers: Any) -> Any:
     p.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     p.add_argument("--ack", dest="ack_id", default=None, help="acknowledge an attention item ID")
     p.add_argument("--resolve", dest="resolve_id", default=None, help="resolve an attention item ID")
+    p.add_argument(
+        "--action",
+        default=None,
+        choices=("ack", "resolve", "answer", "reply", "custom", "approve", "deny", "drop", "defer"),
+        help="explicit resolution action (use 'custom' with --note for a 3rd-option reply)",
+    )
     p.add_argument("--category", default=None, choices=ATTENTION_CATEGORIES, help="optional category hint for --ack/--resolve")
-    p.add_argument("--note", default="", help="optional acknowledgment/resolution note")
+    p.add_argument("--note", default="", help="optional acknowledgment/resolution/custom reply note")
     p.add_argument("--exclude-private", dest="exclude_private", action="store_true", help="exclude local_private items")
     p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     return p
@@ -1346,11 +2367,17 @@ def cmd_attention(args: Any, *, epic_mod: Any | None = None) -> int:
 
     target_id = getattr(args, "resolve_id", None) or getattr(args, "ack_id", None)
     if target_id:
+        explicit_action = getattr(args, "action", None)
+        eff_action = (
+            str(explicit_action).strip().lower()
+            if explicit_action
+            else ("resolve" if getattr(args, "resolve_id", None) else "ack")
+        )
         res = resolve_owner_attention_item(
             repo_root,
             str(target_id),
             category=getattr(args, "category", None),
-            action="resolve" if getattr(args, "resolve_id", None) else "ack",
+            action=eff_action,
             note=str(getattr(args, "note", "") or ""),
             epic_mod=em,
         )
@@ -1374,6 +2401,9 @@ def cmd_attention(args: Any, *, epic_mod: Any | None = None) -> int:
 
 __all__ = [
     "ATTENTION_CATEGORIES",
+    "BLAST_RADIUS_FLAGS",
+    "build_anti_yolo_brief",
+    "classify_blast_radius",
     "cmd_attention",
     "collect_owner_attention",
     "flush_completed_owner_inbox",
