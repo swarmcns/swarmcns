@@ -505,6 +505,61 @@ def _load_cns_recall() -> Any | None:
         return None
 
 
+def _load_cns_selforg() -> Any | None:
+    try:
+        import cns_selforg as _mod
+        return _mod
+    except ImportError:  # pragma: no cover
+        return None
+
+
+_IDE_FOCUS_ALLOWLIST: dict[str, dict[str, str | None]] = {
+    "antigravity": {"label": "Antigravity", "app": "Antigravity", "uri_scheme": None},
+    "claude": {"label": "Claude", "app": "Claude", "uri_scheme": None},
+    "codex": {"label": "Codex", "app": "Codex", "uri_scheme": None},
+    "cursor": {"label": "Cursor", "app": "Cursor", "uri_scheme": "cursor"},
+    "windsurf": {"label": "Windsurf", "app": "Windsurf", "uri_scheme": "windsurf"},
+    "terminal": {"label": "Terminal", "app": "Terminal", "uri_scheme": None},
+    "iterm": {"label": "iTerm", "app": "iTerm", "uri_scheme": None},
+}
+_LOCALHOST_IPS: frozenset[str] = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+_RECAP_ACTION_KINDS: frozenset[str] = frozenset(
+    {"directive", "card", "intake", "note", "pause", "resume", "resolve"}
+)
+
+
+def _build_ide_uri_links(resolved_repo: Path) -> dict[str, str]:
+    """Return safe percent-encoded native URI deep-links for local repo directories."""
+    quoted = urllib.parse.quote(resolved_repo.as_posix(), safe="/:-_.")
+    return {
+        "cursor_uri": f"cursor://file{quoted}",
+        "vscode_uri": f"vscode://file{quoted}",
+        "windsurf_uri": f"windsurf://file{quoted}",
+    }
+
+
+def _read_passive_portfolio_notices(current_version: str) -> dict[str, Any]:
+    """Read passive zero-network local update & neutral controller hub pointers."""
+    selforg = _load_cns_selforg()
+    if selforg is None:
+        return {
+            "latest_installed_version": {"available": False, "upgrade_available": False, "current_version": current_version},
+            "controller_hub": {"available": False},
+        }
+    try:
+        latest_ver = selforg.read_latest_installed_version(current_version=current_version)
+    except Exception:  # noqa: BLE001
+        latest_ver = {"available": False, "upgrade_available": False, "current_version": current_version}
+    try:
+        hub_ptr = selforg.read_controller_hub_pointer()
+    except Exception:  # noqa: BLE001
+        hub_ptr = {"available": False}
+    return {
+        "latest_installed_version": latest_ver,
+        "controller_hub": hub_ptr,
+    }
+
+
 def _apply_allowlisted_chat_setting(
     ctx: "_RepoContext",
     action_id: str,
@@ -12149,6 +12204,7 @@ class _RepoContext:
         self._tier1_store_key: tuple[int, int] | None = None
         self._bg_refresh_lock = threading.Lock()
         self._bg_refresh_inflight: set[tuple[str, str]] = set()
+        self._bg_overview_inflight: set[tuple[str, str]] = set()
         self._disk_cache_enabled = os.environ.get("CNS_DASHBOARD_DISK_CACHE", "1").strip().lower() not in (
             "0",
             "false",
@@ -14988,6 +15044,207 @@ class _RepoContext:
                 "sig": kb_sig,
             }
 
+    def _schedule_bg_overview_refresh(self, *, viewer: Any) -> None:
+        """Kick off a deduplicated daemon refresh for ``/api/overview.json`` without blocking callers."""
+        eff_viewer, _eff_excl = self._resolve_eff_viewer(viewer)
+        r_key = (self.repo_id, str(eff_viewer.viewer_clearance_hash))
+        with self._bg_refresh_lock:
+            if r_key in self._bg_overview_inflight:
+                return
+            self._bg_overview_inflight.add(r_key)
+
+        def _worker() -> None:
+            try:
+                self.get_overview_entry(
+                    force=False,
+                    viewer=eff_viewer,
+                    allow_stale_when_busy=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug("Background overview refresh failed: %s", exc)
+            finally:
+                with self._bg_refresh_lock:
+                    self._bg_overview_inflight.discard(r_key)
+
+        threading.Thread(
+            target=_worker,
+            name="cns-overview-bg-refresh",
+            daemon=True,
+        ).start()
+
+    def _build_fast_overview_payload(self, eff_viewer: Any, eff_excl: bool) -> dict[str, Any]:
+        """Lightweight <50ms cold-start overview builder (zero DAG/knowledge/chronology/git walks)."""
+        pub_only_excl = bool(
+            eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})
+        )
+        excl_local_priv = bool(pub_only_excl or not eff_viewer.can_see("local_private"))
+        epics_list: list[dict[str, Any]] = []
+        done_total = 0
+        active_total = 0
+        blocked_total = 0
+        todo_total = 0
+        total_cards = 0
+        specs_dir = self.repo_root / "specs"
+        terminal_statuses = {"complete", "completed", "done", "shipped", "archived", "cancelled", "canceled"}
+        done_statuses = {"done", "completed", "complete", "moved", "dropped", "archived", "cancelled", "canceled"}
+        active_statuses = {"in_progress", "claimed", "active", "review", "verifying"}
+        blocked_statuses = {"blocked", "wait-human", "wait_human", "awaiting_owner", "waiting_human"}
+        if specs_dir.is_dir():
+            try:
+                with os.scandir(str(specs_dir)) as it:
+                    entries = sorted(
+                        (e for e in it if e.is_dir(follow_symlinks=False) and e.name.startswith("EPIC_")),
+                        key=lambda e: e.name,
+                    )
+            except OSError:
+                entries = []
+            for ent in entries[:80]:
+                ep_dir = Path(ent.path)
+                meta_dir = None
+                for mname in ("_cns", "_eos"):
+                    cand = ep_dir / mname
+                    if cand.is_dir() and not cand.is_symlink():
+                        meta_dir = cand
+                        break
+                if meta_dir is None:
+                    continue
+                is_priv_ep = False
+                try:
+                    if cns_privacy.is_epic_in_private_stream(self.repo_root, ep_dir):
+                        is_priv_ep = True
+                except Exception:  # noqa: BLE001
+                    is_priv_ep = True
+                try:
+                    if cns_config._is_private_epic_root(ep_dir, repo_root=self.repo_root):
+                        is_priv_ep = True
+                except Exception:  # noqa: BLE001
+                    pass
+                if excl_local_priv and is_priv_ep:
+                    continue
+                ep_title = ent.name
+                ep_status = "active"
+                ep_scope = "local_private" if is_priv_ep else "public"
+                ep_md = meta_dir / "EPIC.md"
+                if ep_md.is_file() and not ep_md.is_symlink():
+                    try:
+                        with open(str(ep_md), "r", encoding="utf-8", errors="replace") as f:
+                            head = f.read(1536)
+                        if head.startswith("---"):
+                            fm_end = head.find("\n---", 3)
+                            if fm_end > 0:
+                                fm = cns_config.yaml_safe_load(head[3:fm_end]) or {}
+                                if isinstance(fm, dict):
+                                    ep_title = str(fm.get("title") or ep_title)
+                                    ep_status = str(fm.get("status") or ep_status).strip().lower()
+                                    raw_vis = str(fm.get("visibility") or "").strip().lower()
+                                    raw_sc = str(fm.get("scope_id") or "").strip().lower()
+                                    if fm.get("private") is True or fm.get("is_private") is True or raw_vis in ("local_private", "private", "restricted"):
+                                        is_priv_ep = True
+                                        ep_scope = "local_private"
+                                    elif raw_sc:
+                                        ep_scope = raw_sc
+                                    elif raw_vis in ("repo_private", "public"):
+                                        ep_scope = raw_vis
+                    except Exception:  # noqa: BLE001
+                        continue
+                if pub_only_excl and ep_scope != "public":
+                    continue
+                if not eff_viewer.can_see(ep_scope):
+                    continue
+                ep_done = 0
+                ep_active = 0
+                ep_blocked = 0
+                ep_todo = 0
+                ep_total = 0
+                work_dir = meta_dir / "work"
+                if work_dir.is_dir() and not work_dir.is_symlink() and ep_status not in terminal_statuses:
+                    try:
+                        with os.scandir(str(work_dir)) as wit:
+                            for went in wit:
+                                if not went.name.endswith(".md") or not went.is_file(follow_symlinks=False):
+                                    continue
+                                ep_total += 1
+                                c_st = "todo"
+                                try:
+                                    with open(went.path, "r", encoding="utf-8", errors="replace") as wf:
+                                        whead = wf.read(640)
+                                    for ln in whead.splitlines()[:25]:
+                                        if ln.startswith("status:"):
+                                            c_st = ln.split(":", 1)[1].strip().strip("\"'").lower()
+                                            break
+                                except OSError:
+                                    pass
+                                if c_st in done_statuses:
+                                    ep_done += 1
+                                elif c_st in active_statuses:
+                                    ep_active += 1
+                                elif c_st in blocked_statuses:
+                                    ep_blocked += 1
+                                else:
+                                    ep_todo += 1
+                    except OSError:
+                        pass
+                total_cards += ep_total
+                done_total += ep_done
+                active_total += ep_active
+                blocked_total += ep_blocked
+                todo_total += ep_todo
+                epics_list.append(
+                    {
+                        "id": ent.name,
+                        "title": cns_secret_patterns.redact_secrets(ep_title),
+                        "status": ep_status,
+                        "done": ep_done,
+                        "total": ep_total,
+                        "in_progress": ep_active,
+                        "blocked": ep_blocked,
+                        "todo": ep_todo,
+                        "card_count": ep_total,
+                        "scope_id": ep_scope,
+                    }
+                )
+        passive = _read_passive_portfolio_notices(CNS_VERSION)
+        return {
+            "schema_version": 2,
+            "progressive_tier": "overview",
+            "overview_cold_fast": True,
+            "progressive_incomplete_tabs": list(_OVERVIEW_INCOMPLETE_TABS),
+            "meta": {
+                "repo_id": self.repo_id,
+                "repo_name": self.repo_name,
+                "cns_version": CNS_VERSION,
+                "untrusted_forced_readonly": bool(self.forced_readonly),
+                "trust_warnings": list(self.trust_warnings),
+                "trust_status": self.trust_status,
+                "counts": {
+                    "epics": len(epics_list),
+                    "cards": total_cards,
+                    "total_cards": total_cards,
+                    "done": done_total,
+                    "in_progress": active_total,
+                    "blocked": blocked_total,
+                    "todo": todo_total,
+                },
+                "visible_scopes": sorted(eff_viewer.visible),
+                "viewer_clearance_hash": str(eff_viewer.viewer_clearance_hash),
+            },
+            "streams": [],
+            "epics": epics_list,
+            "items": [],
+            "decisions": [],
+            "owner_inbox": [],
+            "dag": {"nodes": [], "edges": []},
+            "knowledge": {"nodes": [], "edges": []},
+            "audit": {"stale_evidence": [], "awaiting_owner": [], "overdue_ledger": [], "parse_errors": []},
+            "board": {},
+            "sentinels": [],
+            "human_waits": [],
+            "chronology_count": 0,
+            "active_workstreams": [],
+            "latest_installed_version": passive["latest_installed_version"],
+            "controller_hub": passive["controller_hub"],
+        }
+
     def get_overview_entry(
         self,
         *,
@@ -15010,6 +15267,9 @@ class _RepoContext:
                             return dict(hit)
                 overview_snap = self._build_tier1_overview_payload(t1_store, eff_viewer)
                 overview_snap["active_workstreams"] = self._collect_overview_workstreams(eff_viewer, _eff_excl)
+                passive = _read_passive_portfolio_notices(CNS_VERSION)
+                overview_snap["latest_installed_version"] = passive["latest_installed_version"]
+                overview_snap["controller_hub"] = passive["controller_hub"]
                 raw_bytes = json.dumps(overview_snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
                 sem_key = hashlib.sha256(raw_bytes).hexdigest()[:16]
@@ -15046,11 +15306,47 @@ class _RepoContext:
                             stale_entry = dict(cv)
                             break
 
-            # Reuse warm full snapshot entry if available; otherwise delegate with SWR
-            if allow_stale_when_busy and stale_entry is not None and self.build_lock.locked():
-                self._schedule_bg_snapshot_refresh(lite=True, viewer=eff_viewer)
+            # Stale-while-revalidate: serve cached overview immediately and refresh in background
+            if allow_stale_when_busy and (not force) and stale_entry is not None:
+                self._schedule_bg_overview_refresh(viewer=eff_viewer)
                 return stale_entry
-            snap_entry = self.get_snapshot_entry(
+
+            # Check if a warm snapshot is already in memory before doing a cold fast-path or full build
+            warm_snap_entry: dict[str, Any] | None = None
+            if use_cache:
+                with self.lock:
+                    cand = self.cache.get(viewer_cache_key)
+                    if cand is not None and cand.get("snapshot") is not None:
+                        warm_snap_entry = dict(cand)
+
+            if allow_stale_when_busy and (not force) and warm_snap_entry is None:
+                fast_snap = self._build_fast_overview_payload(eff_viewer, _eff_excl)
+                raw_bytes = json.dumps(fast_snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+                sem_key = hashlib.sha256(raw_bytes).hexdigest()[:16]
+                etag = f'"ovf-{sem_key}-{req_clearance_hash}"'
+                fast_built = {
+                    "ts": time.monotonic(),
+                    "overview": fast_snap,
+                    "json_bytes": raw_bytes,
+                    "gzip_bytes": gz_bytes,
+                    "etag": etag,
+                    "viewer_clearance_hash": req_clearance_hash,
+                    "repo_sig": None,
+                    "overview_sig": ov_sig,
+                    "cold_fast": True,
+                }
+                if use_cache and ov_sig is not None:
+                    c_key = (self.repo_id, req_clearance_hash, f"fast:{ov_sig}")
+                    with self._overview_cache_lock:
+                        self._overview_cache.pop(c_key, None)
+                        while len(self._overview_cache) >= self._OVERVIEW_CACHE_MAX_ENTRIES:
+                            self._overview_cache.pop(next(iter(self._overview_cache)), None)
+                        self._overview_cache[c_key] = fast_built
+                self._schedule_bg_overview_refresh(viewer=eff_viewer)
+                return dict(fast_built)
+
+            snap_entry = warm_snap_entry if warm_snap_entry is not None else self.get_snapshot_entry(
                 force=force,
                 lite=True,
                 viewer=eff_viewer,
@@ -15059,6 +15355,9 @@ class _RepoContext:
             full_snap = snap_entry["snapshot"]
             overview_snap = build_overview_snapshot(full_snap)
             overview_snap["active_workstreams"] = self._collect_overview_workstreams(eff_viewer, _eff_excl)
+            passive = _read_passive_portfolio_notices(CNS_VERSION)
+            overview_snap["latest_installed_version"] = passive["latest_installed_version"]
+            overview_snap["controller_hub"] = passive["controller_hub"]
             raw_bytes = json.dumps(overview_snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
             sem_key = hashlib.sha256(raw_bytes).hexdigest()[:16]
@@ -18533,6 +18832,26 @@ def create_live_server(
                     ext_diag["errored_count"] = len(merged_errored)
                     ext_diag["ok"] = False
 
+                passive_pf = _read_passive_portfolio_notices(boot_eos_version)
+                selforg_mod = _load_cns_selforg()
+                active_slugs: list[str] = []
+                dormant_slugs: list[str] = []
+                for tile in repos_summary:
+                    r_ctx = repo_registry.get(str(tile.get("repo_id") or ""))
+                    tile_group = "active"
+                    if int(tile.get("active_swarms") or 0) > 0 or int(tile.get("unread_attention") or 0) > 0:
+                        tile_group = "active"
+                    elif r_ctx is not None and selforg_mod is not None and hasattr(selforg_mod, "_classify_repo_activity_group"):
+                        try:
+                            tile_group = str(selforg_mod._classify_repo_activity_group(r_ctx.repo_root))
+                        except Exception:  # noqa: BLE001
+                            tile_group = "active"
+                    tile["group"] = tile_group
+                    tile["can_focus_ide"] = bool(r_ctx.writable) if r_ctx is not None else False
+                    if tile_group == "dormant":
+                        dormant_slugs.append(str(tile.get("repo_id") or ""))
+                    else:
+                        active_slugs.append(str(tile.get("repo_id") or ""))
                 self._send_json(
                     200,
                     {
@@ -18540,6 +18859,9 @@ def create_live_server(
                         "active_repo": default_repo_id,
                         "is_multi_repo": is_multi_repo,
                         "repos": repos_summary,
+                        "portfolio_groups": {"active": active_slugs, "dormant": dormant_slugs},
+                        "latest_installed_version": passive_pf["latest_installed_version"],
+                        "controller_hub": passive_pf["controller_hub"],
                         "portfolio_tabs": pf_tabs,
                         "portfolio_csrf_token": portfolio_csrf_token,
                         "runtime_python": ext_diag.get("runtime_python") or sys.executable or "python3",
@@ -25778,6 +26100,365 @@ def create_live_server(
                         "viewer_clearance_hash": str(req_viewer.viewer_clearance_hash),
                     },
                     vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+
+            if route_path == "/api/local/focus-ide":
+                client_ip = str(self.client_address[0] if getattr(self, "client_address", None) else "").strip()
+                if client_ip not in _LOCALHOST_IPS:
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "localhost_only", "message": "IDE focus is restricted to localhost requests."},
+                        cache_control="no-store",
+                    )
+                    return
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "focus a local IDE")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                raw_ide = str(body.get("ide") or "").strip()
+                ide_key = raw_ide.lower()
+                if ide_key not in _IDE_FOCUS_ALLOWLIST:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "invalid_ide",
+                            "message": f"Unsupported IDE {raw_ide!r}.",
+                            "allowed": [v["label"] for v in _IDE_FOCUS_ALLOWLIST.values()],
+                        },
+                        cache_control="no-store",
+                    )
+                    return
+                ide_spec = _IDE_FOCUS_ALLOWLIST[ide_key]
+                raw_repo_path = str(body.get("repo_path") or "").strip()
+                if not raw_repo_path:
+                    resolved_repo = ctx.repo_root.expanduser().resolve()
+                else:
+                    if "\x00" in raw_repo_path or ".." in raw_repo_path.replace("\\", "/").split("/"):
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "invalid_repo_path", "message": "Path traversal or null byte rejected."},
+                            cache_control="no-store",
+                        )
+                        return
+                    cand_path = Path(raw_repo_path).expanduser()
+                    try:
+                        resolved_repo = cand_path.resolve()
+                    except OSError:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "invalid_repo_path", "message": "Unable to resolve repo_path."},
+                            cache_control="no-store",
+                        )
+                        return
+                if not resolved_repo.exists() or not resolved_repo.is_dir():
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "repo_path_not_found", "message": "repo_path must be an existing directory."},
+                        cache_control="no-store",
+                    )
+                    return
+                allowed_roots: set[Path] = {c.repo_root.expanduser().resolve() for c in repo_registry.values()}
+                selforg_mod = _load_cns_selforg()
+                if selforg_mod is not None and hasattr(selforg_mod, "load_portfolio_entries"):
+                    try:
+                        pf_res = selforg_mod.load_portfolio_entries()
+                        for ent in (pf_res.get("entries") or []):
+                            ap = str(ent.get("abs_path") or ent.get("path") or "").strip()
+                            if ap:
+                                try:
+                                    allowed_roots.add(Path(ap).expanduser().resolve())
+                                except OSError:
+                                    continue
+                    except Exception:  # noqa: BLE001
+                        pass
+                if resolved_repo not in allowed_roots:
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "repo_path_not_registered", "message": "repo_path must match an active or registered portfolio repo."},
+                        cache_control="no-store",
+                    )
+                    return
+                uris = _build_ide_uri_links(resolved_repo)
+                app_name = str(ide_spec["app"])
+                argv = ["open", "-a", app_name, str(resolved_repo)]
+                dry_run = bool(body.get("dry_run", False))
+                launched = False
+                launch_reason = "dry_run" if dry_run else ""
+                if not dry_run:
+                    if sys.platform == "darwin":
+                        try:
+                            import subprocess as _sp  # noqa: PLC0415
+
+                            _sp.Popen(argv, shell=False, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+                            launched = True
+                            launch_reason = "launched"
+                        except OSError as exc:
+                            launch_reason = f"launch_failed: {exc}"
+                    else:
+                        launch_reason = "unsupported_platform"
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "ide": ide_spec["label"],
+                        "repo_path": str(resolved_repo),
+                        "launched": launched,
+                        "dry_run": dry_run,
+                        "reason": launch_reason,
+                        "argv": argv,
+                        "uris": uris,
+                    },
+                    cache_control="no-store",
+                )
+                return
+
+            if route_path == "/api/recap/action":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "execute recap action")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                if body.get("confirmed") is not True:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "confirmation_required",
+                            "message": "Recap actions require explicit confirmed: true and never execute silently.",
+                        },
+                        cache_control="no-store",
+                    )
+                    return
+                action_kind = str(body.get("action_kind") or body.get("kind") or "directive").strip().lower()
+                if action_kind not in _RECAP_ACTION_KINDS:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "invalid_action_kind",
+                            "message": f"Unsupported recap action_kind {action_kind!r}.",
+                            "allowed": sorted(_RECAP_ACTION_KINDS),
+                        },
+                        cache_control="no-store",
+                    )
+                    return
+                local_ident, actor_handle = ctx.resolve_local_actor(body, keys=("by", "by_handle", "from_agent", "author"))
+                target_epic = str(body.get("epic") or "").strip()
+                target_session = str(body.get("session_id") or body.get("session") or "").strip()
+                target_card = str(body.get("card") or "").strip()
+                action_msg = str(body.get("message") or body.get("note") or body.get("summary") or "").strip()
+                action_title = str(body.get("title") or "").strip() or (
+                    f"{action_kind.title()}: {target_epic or target_card or 'recap action'}"
+                )
+                if ctx.exclude_private and (target_epic or target_card):
+                    priv_reason = _card_access_forbidden_reason(ctx, target_epic, target_card)
+                    if priv_reason:
+                        self._send_json(403, {"ok": False, "error": "forbidden_path", "message": priv_reason}, cache_control="no-store")
+                        return
+                # Audit via cns_action_policy
+                ap_mod = _lazy_import_framework_module("cns_action_policy")
+                pol_res: dict[str, Any] = {"allowed": True, "verdict": "allow", "policy_present": False}
+                if ap_mod is not None and hasattr(ap_mod, "evaluate_action_policy"):
+                    try:
+                        pol_res = dict(
+                            ap_mod.evaluate_action_policy(
+                                ctx.repo_root,
+                                actor=actor_handle,
+                                profile="dashboard",
+                                tool=f"recap.action.{action_kind}",
+                                effect_class="write",
+                                target_resource=target_epic or target_card or ctx.repo_id,
+                                scope_id="local_private" if not ctx.exclude_private else "public",
+                                args={"action_kind": action_kind, "epic": target_epic, "card": target_card},
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        pol_res = {"allowed": False, "verdict": "error", "error": str(exc)}
+                if not pol_res.get("allowed", False):
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "action_policy_denied", "policy": pol_res},
+                        cache_control="no-store",
+                    )
+                    return
+                action_payload = {
+                    "action_kind": action_kind,
+                    "title": action_title,
+                    "message": action_msg,
+                    "epic": target_epic or None,
+                    "session_id": target_session or None,
+                    "card": target_card or None,
+                    "confirmed": True,
+                    "actor": actor_handle,
+                    "repo_id": ctx.repo_id,
+                }
+                # Check neutral SPI v1.5 route_recap_action hooks first
+                ext_mod = _load_cns_extensions()
+                if ext_mod is not None and hasattr(ext_mod, "invoke_recap_action_hooks"):
+                    hook_res = ext_mod.invoke_recap_action_hooks(
+                        action_payload,
+                        context={"repo_root": str(ctx.repo_root), "repo_id": ctx.repo_id, "actor": actor_handle},
+                        repo_root=ctx.repo_root,
+                        actor_handle=actor_handle,
+                    )
+                    if hook_res.get("status") == "rejected_human_only_escape":
+                        self._send_json(
+                            403,
+                            {"ok": False, "error": "rejected_human_only_escape", "hook_result": hook_res, "policy": pol_res},
+                            cache_control="no-store",
+                        )
+                        return
+                    if hook_res.get("handled"):
+                        ctx.invalidate_cache()
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "handled_by": "extension",
+                                "action_kind": action_kind,
+                                "hook_result": hook_res,
+                                "policy": pol_res,
+                            },
+                            cache_control="no-store",
+                        )
+                        return
+
+                # Standalone Core default: detect live owner/swarm for target epic/session
+                has_live_owner = False
+                try:
+                    pres_rows = cns_board.list_presence(ctx.repo_root, include_inactive=False, exclude_private=ctx.exclude_private) or []
+                    for pr in pres_rows:
+                        if not isinstance(pr, dict):
+                            continue
+                        p_sid = str(pr.get("session_id") or "").strip()
+                        p_ep = str(pr.get("epic") or "").strip().upper()
+                        if target_session and p_sid.lower() == target_session.lower():
+                            has_live_owner = True
+                            break
+                        if target_epic and p_ep == target_epic.upper():
+                            has_live_owner = True
+                            break
+                except Exception:  # noqa: BLE001
+                    has_live_owner = False
+
+                prompt_parts = [f"Repo: {ctx.repo_root}"]
+                if target_epic:
+                    prompt_parts.append(f"Epic: {target_epic}")
+                if target_card:
+                    prompt_parts.append(f"Card: {target_card}")
+                prompt_parts.append(f"Action ({action_kind}): {action_msg or action_title}")
+                ide_prompt = "\n".join(prompt_parts)
+
+                result_entry: Any = None
+                handled_by = "core_board_note"
+                if action_kind in ("card", "intake") or (action_kind == "directive" and not has_live_owner):
+                    if cns_intake is not None and hasattr(cns_intake, "create_intake_drop"):
+                        try:
+                            drop_res = cns_intake.create_intake_drop(
+                                ctx.repo_root,
+                                title=action_title,
+                                body=action_msg or action_title,
+                                source_channel="cli",
+                                source_ref="dashboard_recap_action",
+                                sender=actor_handle,
+                                target_epic_hint=target_epic or None,
+                                caller_identity=actor_handle,
+                                enforce_rate_limit=True,
+                                notify_board=True,
+                            )
+                            result_entry = drop_res
+                            handled_by = "core_intake_drop"
+                        except Exception as exc:  # noqa: BLE001
+                            self._send_json(
+                                400,
+                                {"ok": False, "error": "intake_drop_failed", "message": str(exc), "ide_prompt": ide_prompt},
+                                cache_control="no-store",
+                            )
+                            return
+                    else:
+                        result_entry = cns_board.post_message(
+                            ctx.repo_root,
+                            from_agent=actor_handle,
+                            to=f"epic:{target_epic}" if target_epic else "@all",
+                            message=action_msg or action_title,
+                            kind="note",
+                            priority="high",
+                            tool="dashboard",
+                            epic=target_epic or None,
+                            card=target_card or None,
+                            sender_type="human_owner",
+                        )
+                        handled_by = "core_board_offline_note"
+                elif action_kind == "resolve":
+                    target_msg_id = str(body.get("target_id") or "").strip() or None
+                    ack_res: Any = None
+                    if target_msg_id and callable(getattr(cns_board, "ack_human_attention", None)):
+                        try:
+                            ack_res = cns_board.ack_human_attention(
+                                ctx.repo_root,
+                                actor_handle,
+                                uid=str(local_ident.get("uid") or "").strip(),
+                                up_to_id=target_msg_id,
+                            )
+                        except Exception:  # noqa: BLE001
+                            ack_res = None
+                    note_res = cns_board.post_message(
+                        ctx.repo_root,
+                        from_agent=actor_handle,
+                        to=f"epic:{target_epic}" if target_epic else "@all",
+                        message=action_msg or f"Resolved {target_msg_id or target_card or target_epic or 'item'}",
+                        kind="note",
+                        tool="dashboard",
+                        epic=target_epic or None,
+                        card=target_card or None,
+                        sender_type="human_owner",
+                    )
+                    result_entry = {"ack": ack_res, "note": note_res}
+                    handled_by = "core_resolve"
+                else:
+                    eff_kind = "directive" if action_kind in ("directive", "pause", "resume") else "note"
+                    eff_prio = "high" if eff_kind == "directive" else "normal"
+                    eff_msg = action_msg or (f"[{action_kind.upper()}] {action_title}" if action_kind in ("pause", "resume") else action_title)
+                    post_kw: dict[str, Any] = {
+                        "from_agent": actor_handle,
+                        "to": f"epic:{target_epic}" if target_epic else "@all",
+                        "message": eff_msg,
+                        "kind": eff_kind,
+                        "priority": eff_prio,
+                        "tool": "dashboard",
+                        "epic": target_epic or None,
+                        "card": target_card or None,
+                        "sender_type": "human_owner",
+                        "allow_offline": True,
+                    }
+                    post_sig = inspect.signature(cns_board.post_message)
+                    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in post_sig.parameters.values()):
+                        post_kw = {k: v for k, v in post_kw.items() if k in post_sig.parameters}
+                    result_entry = cns_board.post_message(ctx.repo_root, **post_kw)
+                    handled_by = "core_board_directive" if eff_kind == "directive" else "core_board_note"
+
+                ctx.invalidate_cache()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "handled_by": handled_by,
+                        "action_kind": action_kind,
+                        "has_live_owner": has_live_owner,
+                        "ide_prompt": ide_prompt,
+                        "entry": result_entry,
+                        "policy": pol_res,
+                    },
                     cache_control="no-store",
                 )
                 return

@@ -92,6 +92,177 @@ _PRIVATE_PATH_MARKERS = (".cns-local/private", ".eos-local/private", ".private-p
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 _EPIC_ID_EXTRACT_RE = re.compile(r"\b(EPIC_\d{3}_[A-Z0-9]{2,8})\b", re.IGNORECASE)
+_BARE_UUID_RE = re.compile(
+    r"^(?:(?:sess(?:ion)?|run|id)[-_])?(?:"
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|[0-9a-f]{16,}"
+    r")$",
+    re.IGNORECASE,
+)
+_IDE_CLIENT_LABELS: dict[str, str] = {
+    "antigravity": "Antigravity",
+    "agy": "Antigravity",
+    "claude": "Claude Code",
+    "claude-code": "Claude Code",
+    "claude_code": "Claude Code",
+    "claudecode": "Claude Code",
+    "cursor": "Cursor",
+    "codex": "Codex",
+    "windsurf": "Windsurf",
+}
+_HEADLESS_RUNTIME_LABELS: dict[str, str] = {
+    "mcp": "MCP Bot",
+    "mcp_bot": "MCP Bot",
+    "mcp-bot": "MCP Bot",
+    "mcpbot": "MCP Bot",
+    "autopilot": "Autopilot",
+    "ci": "CI",
+    "github-actions": "CI",
+    "github_actions": "CI",
+    "headless": "Headless",
+    "daemon": "Headless",
+    "cron": "Headless",
+    "bot": "MCP Bot",
+    "sentinel": "Sentinel",
+}
+_CLI_RUNTIME_LABELS: frozenset[str] = frozenset({"cli", "terminal", "shell", "zsh", "bash"})
+_GENERIC_INBOX_TOKENS: frozenset[str] = frozenset({"inbox", "triage", "triage_inbox", "generic"})
+
+
+def _looks_like_bare_uuid(value: Any) -> bool:
+    s = str(value or "").strip()
+    if not s:
+        return True
+    if " " in s:
+        return False
+    return bool(_BARE_UUID_RE.match(s))
+
+
+def _is_generic_inbox_token(value: Any) -> bool:
+    tok = str(value or "").strip().lower()
+    if not tok:
+        return True
+    return tok in _GENERIC_INBOX_TOKENS or tok.endswith("_inbox") or tok == "epic_000_inb"
+
+
+def _normalize_ide_client_badge(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    if s in _IDE_CLIENT_LABELS:
+        return _IDE_CLIENT_LABELS[s]
+    for key, label in _IDE_CLIENT_LABELS.items():
+        if key in s:
+            return label
+    return ""
+
+
+def _format_workstream_identity(
+    rec: dict[str, Any],
+    *,
+    kind: str = "session",
+    epic_title: str = "",
+) -> dict[str, Any]:
+    """Deterministic 4-tier headline & runtime-badge fallback (never a bare UUID)."""
+    sid = str(rec.get("session_id") or "").strip()
+    agent = _scrub_snippet(rec.get("agent") or "", max_len=48)
+    raw_chat = _scrub_snippet(rec.get("chat_title") or "", max_len=120)
+    raw_title = _scrub_snippet(rec.get("title") or "", max_len=120)
+    ep_id = _scrub_snippet(rec.get("epic") or "", max_len=60)
+    ep_label = _scrub_snippet(epic_title or ep_id, max_len=80)
+    card_id = _scrub_snippet(rec.get("card") or "", max_len=40)
+    host = _scrub_snippet(rec.get("host") or "", max_len=48)
+    worktree = _scrub_snippet(rec.get("worktree") or "", max_len=80)
+    pid_val = rec.get("pid")
+    swarm_active = bool(rec.get("swarm_active") or int(rec.get("worker_count") or 0) > 0)
+    worker_count = max(0, int(rec.get("worker_count") or 0))
+    is_sentinel = bool(rec.get("is_sentinel"))
+
+    raw_ide = str(rec.get("ide_client") or "").strip()
+    raw_tool = str(rec.get("tool") or "").strip()
+    raw_rt = str(rec.get("runtime_kind") or "").strip().lower()
+
+    ide_badge = _normalize_ide_client_badge(raw_ide) or _normalize_ide_client_badge(raw_tool)
+    headless_badge = ""
+    for cand in (raw_rt, raw_tool.lower(), raw_ide.lower(), agent.lower()):
+        if not cand:
+            continue
+        if cand in _HEADLESS_RUNTIME_LABELS:
+            headless_badge = _HEADLESS_RUNTIME_LABELS[cand]
+            break
+        for hk, hlbl in _HEADLESS_RUNTIME_LABELS.items():
+            if hk in ("autopilot", "mcp_bot", "mcp-bot", "sentinel", "headless") and hk in cand:
+                headless_badge = hlbl
+                break
+        if headless_badge:
+            break
+
+    human_chat = raw_chat if (raw_chat and not _looks_like_bare_uuid(raw_chat)) else ""
+    human_title = raw_title if (raw_title and not _looks_like_bare_uuid(raw_title)) else ""
+
+    if kind == "epic":
+        runtime_kind = "idle_epic"
+        runtime_badge = "Sentinel" if is_sentinel else ("Active" if rec.get("is_active") else "Idle")
+        if ep_title_clean := _scrub_snippet(epic_title or raw_title, max_len=90):
+            headline = (
+                f"{ep_id} — {ep_title_clean}"
+                if ep_id and ep_id.lower() not in ep_title_clean.lower()
+                else ep_title_clean
+            )
+        else:
+            headline = ep_id or "Project Epic"
+        if _looks_like_bare_uuid(headline):
+            headline = ep_id or "Project Epic"
+    elif ide_badge:
+        runtime_kind = "ide"
+        runtime_badge = ide_badge
+        if human_chat:
+            headline = human_chat
+        elif human_title:
+            headline = human_title
+        else:
+            tail = ep_label or card_id or "Active Session"
+            headline = f"{ide_badge} — {tail}"
+    elif headless_badge and raw_rt not in _CLI_RUNTIME_LABELS:
+        runtime_kind = "headless"
+        runtime_badge = headless_badge
+        runner = agent if (agent and not _looks_like_bare_uuid(agent)) else headless_badge
+        if human_chat:
+            headline = human_chat
+        elif human_title:
+            headline = human_title
+        else:
+            tail = ep_label or card_id or "Stream"
+            headline = f"{runner} — {tail}"
+    elif raw_rt in _CLI_RUNTIME_LABELS or raw_tool.lower() in _CLI_RUNTIME_LABELS or pid_val or host or agent or sid:
+        runtime_kind = "cli"
+        runtime_badge = "CLI"
+        who = agent if (agent and not _looks_like_bare_uuid(agent)) else "CLI Agent"
+        if human_chat:
+            headline = human_chat
+        elif human_title:
+            headline = human_title
+        else:
+            tail = card_id or ep_label or "Active Session"
+            headline = f"{who} — {tail}"
+    else:
+        runtime_kind = "idle_epic"
+        runtime_badge = "Sentinel" if is_sentinel else "Idle"
+        headline = human_chat or human_title or ep_label or "Active Workstream"
+
+    headline = _scrub_snippet(headline, max_len=120) or "Active Workstream"
+    return {
+        "headline": headline,
+        "chat_title": human_chat or "",
+        "ide_client": ide_badge or "",
+        "runtime_kind": runtime_kind,
+        "runtime_badge": runtime_badge,
+        "swarm_active": swarm_active,
+        "worker_count": worker_count,
+        "pid": pid_val if isinstance(pid_val, int) and pid_val > 0 else None,
+        "host": host or None,
+        "worktree": worktree or None,
+    }
 
 
 def evaluate_recap_and_brief_gate(
@@ -943,6 +1114,7 @@ def _load_presence_records(
         if isinstance(raw_paths, str):
             raw_paths = [raw_paths]
         check_fields = (
+            rec.get("chat_title"),
             rec.get("title"),
             rec.get("session_title"),
             rec.get("note"),
@@ -962,14 +1134,33 @@ def _load_presence_records(
             continue
         last_seen = str(rec.get("last_seen") or rec.get("updated_at") or "").strip()
         status = str(rec.get("status") or ("active" if rec.get("is_active") else "recent")).strip().lower()
+        raw_wc = rec.get("worker_count")
+        try:
+            worker_count = max(0, int(raw_wc)) if raw_wc is not None else 0
+        except (TypeError, ValueError):
+            worker_count = 0
+        raw_pid = rec.get("pid")
+        try:
+            pid_val = int(raw_pid) if raw_pid is not None and int(raw_pid) > 0 else None
+        except (TypeError, ValueError):
+            pid_val = None
         out.append(
             {
                 "session_id": sid,
                 "agent": _scrub_snippet(rec.get("agent") or "", max_len=48) or None,
                 "tool": _scrub_snippet(rec.get("tool") or rec.get("writer_tool") or "", max_len=32) or None,
+                "ide_client": _scrub_snippet(rec.get("ide_client") or "", max_len=32) or None,
+                "runtime_kind": _scrub_snippet(rec.get("runtime_kind") or "", max_len=32) or None,
+                "chat_title": _scrub_snippet(rec.get("chat_title") or rec.get("session_title") or "", max_len=120),
                 "epic": _scrub_snippet(ep_ref, max_len=60) or None,
                 "card": _scrub_snippet(rec.get("card") or "", max_len=40) or None,
-                "title": _scrub_snippet(rec.get("title") or rec.get("session_title") or rec.get("note") or rec.get("summary") or "", max_len=80),
+                "title": _scrub_snippet(rec.get("chat_title") or rec.get("title") or rec.get("session_title") or rec.get("note") or rec.get("summary") or "", max_len=120),
+                "swarm_active": bool(rec.get("swarm_active") or worker_count > 0),
+                "worker_count": worker_count,
+                "is_sentinel": bool(rec.get("is_sentinel") or status == "sentinel"),
+                "pid": pid_val,
+                "host": _scrub_snippet(rec.get("host") or "", max_len=48) or None,
+                "worktree": _scrub_snippet(rec.get("worktree") or "", max_len=80) or None,
                 "status": status,
                 "is_active": bool(rec.get("is_active", status in ("active", "paused"))),
                 "updated_at": last_seen,
@@ -1028,6 +1219,7 @@ def _load_ambient_sessions(
         if isinstance(lease, dict):
             raw_paths.extend(list(lease.get("paths") or []))
         check_fields = (
+            rec.get("chat_title"),
             rec.get("title"),
             rec.get("session_title"),
             rec.get("note"),
@@ -1043,14 +1235,33 @@ def _load_ambient_sessions(
             continue
         safe_paths = list(dict.fromkeys(_scrub_snippet(p, max_len=100) for p in raw_paths if str(p or "").strip()))
         ts_val = rec.get("last_seen") or rec.get("updated_at") or rec.get("heartbeat_at") or ""
+        raw_wc = rec.get("worker_count")
+        try:
+            worker_count = max(0, int(raw_wc)) if raw_wc is not None else 0
+        except (TypeError, ValueError):
+            worker_count = 0
+        raw_pid = rec.get("pid")
+        try:
+            pid_val = int(raw_pid) if raw_pid is not None and int(raw_pid) > 0 else None
+        except (TypeError, ValueError):
+            pid_val = None
         out.append(
             {
                 "session_id": sid,
                 "agent": _scrub_snippet(rec.get("agent") or "", max_len=48) or None,
                 "tool": _scrub_snippet(rec.get("tool") or "", max_len=32) or None,
+                "ide_client": _scrub_snippet(rec.get("ide_client") or "", max_len=32) or None,
+                "runtime_kind": _scrub_snippet(rec.get("runtime_kind") or "", max_len=32) or None,
+                "chat_title": _scrub_snippet(rec.get("chat_title") or rec.get("session_title") or "", max_len=120),
                 "epic": _scrub_snippet(ep_ref, max_len=60) or None,
                 "card": _scrub_snippet(rec.get("card") or "", max_len=40) or None,
-                "title": _scrub_snippet(rec.get("title") or rec.get("session_title") or rec.get("note") or rec.get("summary") or "", max_len=80),
+                "title": _scrub_snippet(rec.get("chat_title") or rec.get("title") or rec.get("session_title") or rec.get("note") or rec.get("summary") or "", max_len=120),
+                "swarm_active": bool(rec.get("swarm_active") or worker_count > 0),
+                "worker_count": worker_count,
+                "is_sentinel": bool(rec.get("is_sentinel")),
+                "pid": pid_val,
+                "host": _scrub_snippet(rec.get("host") or "", max_len=48) or None,
+                "worktree": _scrub_snippet(rec.get("worktree") or "", max_len=80) or None,
                 "status": "active",
                 "is_active": True,
                 "updated_at": str(ts_val) if isinstance(ts_val, str) else (
@@ -1173,27 +1384,47 @@ def collect_active_workstreams(
     messages = _load_board_messages(root, hidden_epic_ids, viewer=viewer, exclude_private=eff_excl, limit=60)
 
     by_id: dict[str, dict[str, Any]] = {}
+    epic_title_map: dict[str, str] = {e["id"].upper(): str(e.get("title") or e["id"]) for e in epics}
+    session_dedup_key_to_wid: dict[tuple[str, str], str] = {}
 
     def _upsert_session(rec: dict[str, Any]) -> None:
         sid = rec["session_id"]
+        ep_ref = str(rec.get("epic") or "").strip()
+        ep_title = epic_title_map.get(ep_ref.upper(), "") if ep_ref else ""
+        ident = _format_workstream_identity(rec, kind="session", epic_title=ep_title)
+        dedup_chat = ident["chat_title"].strip().lower()
         wid = f"session:{sid}"
+        if dedup_chat and ep_ref:
+            dk = (ep_ref.upper(), dedup_chat)
+            if dk in session_dedup_key_to_wid:
+                wid = session_dedup_key_to_wid[dk]
+            else:
+                session_dedup_key_to_wid[dk] = wid
         existing = by_id.get(wid)
-        preview_bits = [b for b in (rec.get("epic"), rec.get("card"), rec.get("title")) if b]
+        preview_bits = [b for b in (rec.get("epic"), rec.get("card"), ident["headline"] if ident["headline"] != rec.get("agent") else "") if b]
         if not preview_bits and rec.get("owns_paths"):
             preview_bits.append(", ".join(rec["owns_paths"][:2]))
         preview = _scrub_snippet(" · ".join(preview_bits) or f"{rec.get('agent') or 'agent'} session", max_len=120)
-        label = _scrub_snippet(
-            rec.get("title") or (f"{rec['agent']} ({rec['epic']})" if rec.get("agent") and rec.get("epic") else rec.get("agent") or sid[:20]),
-            max_len=60,
-        )
+        label = _scrub_snippet(ident["headline"], max_len=100)
         if existing is None:
             by_id[wid] = {
                 "id": wid,
                 "kind": "session",
                 "label": label,
+                "headline": ident["headline"],
+                "chat_title": ident["chat_title"],
+                "ide_client": ident["ide_client"],
+                "runtime_kind": ident["runtime_kind"],
+                "runtime_badge": ident["runtime_badge"],
+                "swarm_active": ident["swarm_active"],
+                "worker_count": ident["worker_count"],
+                "pid": ident["pid"],
+                "host": ident["host"],
+                "worktree": ident["worktree"],
                 "status": rec["status"] or ("active" if rec["is_active"] else "recent"),
                 "is_active": bool(rec["is_active"]),
                 "epic": rec.get("epic"),
+                "epic_title": ep_title or None,
                 "session_id": sid,
                 "agent": rec.get("agent"),
                 "tool": rec.get("tool"),
@@ -1205,9 +1436,18 @@ def collect_active_workstreams(
                 "source": rec["source"],
                 "recap_query": {"session": sid},
                 "drilldown_ref": f"session:{sid}",
+                "provenance": {
+                    "epic_id": rec.get("epic"),
+                    "epic_title": ep_title or None,
+                    "workstream_id": wid,
+                    "session_id": sid,
+                    "target": f"epic:{ep_ref}" if ep_ref else f"session:{sid}",
+                },
             }
         else:
             existing["is_active"] = existing["is_active"] or bool(rec["is_active"])
+            existing["swarm_active"] = existing["swarm_active"] or ident["swarm_active"]
+            existing["worker_count"] = max(int(existing.get("worker_count") or 0), ident["worker_count"])
             if float(rec.get("updated_epoch") or 0.0) > float(existing["updated_epoch"]):
                 existing["updated_epoch"] = float(rec["updated_epoch"])
                 existing["updated_at"] = rec.get("updated_at") or existing["updated_at"]
@@ -1215,12 +1455,25 @@ def collect_active_workstreams(
             existing["touched_paths"] = merged_paths[:5]
             if not existing.get("epic") and rec.get("epic"):
                 existing["epic"] = rec["epic"]
+                existing["epic_title"] = ep_title or None
+                existing["provenance"]["epic_id"] = rec["epic"]
+                existing["provenance"]["epic_title"] = ep_title or None
+                existing["provenance"]["target"] = f"epic:{ep_ref}"
             if not existing.get("agent") and rec.get("agent"):
                 existing["agent"] = rec["agent"]
             if not existing.get("tool") and rec.get("tool"):
                 existing["tool"] = rec["tool"]
-            if rec.get("title") and len(existing["label"]) < 10:
+            if not existing.get("ide_client") and ident["ide_client"]:
+                existing["ide_client"] = ident["ide_client"]
+                existing["runtime_kind"] = ident["runtime_kind"]
+                existing["runtime_badge"] = ident["runtime_badge"]
+            if not existing.get("chat_title") and ident["chat_title"]:
+                existing["chat_title"] = ident["chat_title"]
+                existing["headline"] = ident["headline"]
                 existing["label"] = label
+            elif rec.get("title") and len(existing["label"]) < 10:
+                existing["label"] = label
+                existing["headline"] = ident["headline"]
 
     for rec in presence:
         _upsert_session(rec)
@@ -1244,13 +1497,30 @@ def collect_active_workstreams(
         preview_head = f"{done_c}/{total_c} done" if total_c else ep["status"]
         preview_tail = active_c[0]["title"] if active_c else ep["goal_hint"]
         wid = f"epic:{ep['id']}"
+        ep_is_active = bool(active_c or ep["status"] in ("active", "in_progress"))
+        ep_ident = _format_workstream_identity(
+            {"epic": ep["id"], "title": ep["title"], "is_active": ep_is_active, "is_sentinel": bool(ep.get("status") == "sentinel")},
+            kind="epic",
+            epic_title=ep["title"],
+        )
         by_id[wid] = {
             "id": wid,
             "kind": "epic",
-            "label": _scrub_snippet(f"{ep['id']} — {ep['title']}", max_len=60),
+            "label": _scrub_snippet(ep_ident["headline"], max_len=100),
+            "headline": ep_ident["headline"],
+            "chat_title": "",
+            "ide_client": "",
+            "runtime_kind": ep_ident["runtime_kind"],
+            "runtime_badge": ep_ident["runtime_badge"],
+            "swarm_active": False,
+            "worker_count": 0,
+            "pid": None,
+            "host": None,
+            "worktree": None,
             "status": status,
-            "is_active": bool(active_c or ep["status"] in ("active", "in_progress")),
+            "is_active": ep_is_active,
             "epic": ep["id"],
+            "epic_title": ep["title"],
             "session_id": None,
             "agent": active_c[0]["agent"] if active_c else None,
             "tool": None,
@@ -1262,10 +1532,17 @@ def collect_active_workstreams(
             "source": "epic",
             "recap_query": {"epic": ep["id"]},
             "drilldown_ref": f"{ep['rel_dir']}/_cns/STATE.md",
+            "provenance": {
+                "epic_id": ep["id"],
+                "epic_title": ep["title"],
+                "workstream_id": wid,
+                "session_id": None,
+                "target": f"{ep['rel_dir']}/_cns/STATE.md",
+            },
         }
 
-    # Add recent board threads not already subsumed by an epic entry
-    represented_epics = {w["epic"].upper() for w in by_id.values() if w.get("kind") == "epic" and w.get("epic")}
+    # Add recent board threads not already subsumed by an epic or session entry
+    represented_epics = {str(w["epic"]).upper() for w in by_id.values() if w.get("epic")}
     thread_latest: dict[str, dict[str, Any]] = {}
     for msg in messages:
         ep_ref = msg.get("epic")
@@ -1288,9 +1565,20 @@ def collect_active_workstreams(
             "id": wid,
             "kind": "thread",
             "label": label,
+            "headline": label,
+            "chat_title": "",
+            "ide_client": "",
+            "runtime_kind": "thread",
+            "runtime_badge": "Thread",
+            "swarm_active": False,
+            "worker_count": 0,
+            "pid": None,
+            "host": None,
+            "worktree": None,
             "status": "recent",
             "is_active": False,
             "epic": msg.get("epic"),
+            "epic_title": epic_title_map.get(str(msg.get("epic") or "").upper()) or None,
             "session_id": None,
             "agent": msg.get("from_agent") or None,
             "tool": None,
@@ -1302,6 +1590,13 @@ def collect_active_workstreams(
             "source": "board",
             "recap_query": {"workstream": wid},
             "drilldown_ref": f"board:thread::{tkey}",
+            "provenance": {
+                "epic_id": msg.get("epic"),
+                "epic_title": epic_title_map.get(str(msg.get("epic") or "").upper()) or None,
+                "workstream_id": wid,
+                "session_id": None,
+                "target": f"board:thread::{tkey}",
+            },
         }
 
     ranked = sorted(
@@ -1547,8 +1842,17 @@ def build_human_recap(
         selected_sessions = matched_sessions
         selected_epics = session_epics
         first_s = matched_sessions[0] if matched_sessions else {}
-        label = first_s.get("title") or first_s.get("agent") or req_session[:24]
-        title = f"Session {label}"
+        first_ep_title = session_epics[0]["title"] if session_epics else ""
+        s_ident = _format_workstream_identity(
+            {
+                **first_s,
+                "session_id": first_s.get("session_id") or req_session,
+                "epic": first_s.get("epic") or (session_epics[0]["id"] if session_epics else ""),
+            },
+            kind="session",
+            epic_title=first_ep_title,
+        )
+        title = s_ident["headline"]
     elif req_ws:
         scope_type = "workstream"
         scope_id = req_ws
@@ -1723,10 +2027,15 @@ def build_human_recap(
 
     selected_card_ids_upper = {str(c.get("id") or "").upper() for c in all_cards if c.get("id")}
 
-    # Private decision ledger (only when cleared, and strictly scoped to matched epic/session/thread)
+    # Private decision ledger (only when cleared, and strictly scoped to matched epic/session/thread; never fall back to INBOX)
+    explicit_inbox_req = _is_generic_inbox_token(req_epic) if req_epic else (
+        _is_generic_inbox_token(req_ws) if req_ws else False
+    )
     ledger_decs = _parse_decision_ledger(root, viewer=viewer, exclude_private=eff_excl)
     for lrec in ledger_decs:
         lrec_ep = str(lrec.get("epic") or "").strip().upper()
+        if not explicit_inbox_req and _is_generic_inbox_token(lrec_ep) and scope_type in ("epic", "workstream", "session"):
+            continue
         if scope_type in ("epic", "workstream"):
             if not selected_epic_ids_upper or lrec_ep not in selected_epic_ids_upper:
                 continue
@@ -1895,8 +2204,118 @@ def build_human_recap(
     if not risk_items:
         risk_items = ["No open owner decisions, wait-human cards, or P0/P1 blockers."]
 
-    # Compose Section 4: Artifacts & Code Touched
+    # Compose Section 4: Specs, Artifacts & Swarms (ViewerContext-filtered & backward compatible)
+    specs_written: list[dict[str, str]] = []
+    seen_spec_paths: set[str] = set()
+    for ep in selected_epics:
+        ep_dir_path = Path(ep["path"]) if ep.get("path") else None
+        ep_rel_dir = str(ep.get("rel_dir") or "").strip()
+        if ep_rel_dir and not _mentions_hidden(ep_rel_dir) and (not excl_local_priv or not _is_private_path(ep_rel_dir)):
+            ep_md_rel = f"{ep_rel_dir}/_cns/EPIC.md"
+            if ep_md_rel not in seen_spec_paths:
+                seen_spec_paths.add(ep_md_rel)
+                specs_written.append(
+                    {
+                        "id": _scrub_snippet(ep["id"], max_len=48),
+                        "title": _scrub_snippet(ep.get("title") or ep["id"], max_len=90),
+                        "path": _scrub_snippet(ep_md_rel, max_len=160),
+                        "epic": _scrub_snippet(ep["id"], max_len=48),
+                        "kind": "epic",
+                    }
+                )
+        if ep_dir_path is not None and ep_dir_path.is_dir():
+            try:
+                with os.scandir(str(ep_dir_path)) as it:
+                    for ent in sorted(it, key=lambda e: e.name):
+                        if not ent.name.lower().endswith(".md") or ent.name.startswith("."):
+                            continue
+                        if not ent.is_file(follow_symlinks=False):
+                            continue
+                        rel_sp = _rel_posix(root, Path(ent.path))
+                        if not rel_sp or rel_sp in seen_spec_paths:
+                            continue
+                        if _mentions_hidden(rel_sp) or (excl_local_priv and _is_private_path(rel_sp)):
+                            continue
+                        seen_spec_paths.add(rel_sp)
+                        specs_written.append(
+                            {
+                                "id": _scrub_snippet(Path(ent.name).stem, max_len=60),
+                                "title": _scrub_snippet(ent.name, max_len=90),
+                                "path": _scrub_snippet(rel_sp, max_len=160),
+                                "epic": _scrub_snippet(ep["id"], max_len=48),
+                                "kind": "spec",
+                            }
+                        )
+                        if len(specs_written) >= 30:
+                            break
+            except OSError:
+                pass
+
+    structured_artifacts: list[dict[str, str]] = []
+    seen_art_paths: set[str] = set()
+    for p in artifact_paths:
+        if p in seen_art_paths or _mentions_hidden(p) or (excl_local_priv and _is_private_path(p)):
+            continue
+        seen_art_paths.add(p)
+        art_kind = "handbook" if "handbook" in p.lower() else ("evidence" if "evidence" in p.lower() else "code")
+        structured_artifacts.append(
+            {
+                "label": _scrub_snippet(Path(p).name or p, max_len=80),
+                "path": _scrub_snippet(p, max_len=160),
+                "epic": _scrub_snippet(selected_epics[0]["id"], max_len=48) if selected_epics else "",
+                "kind": art_kind,
+            }
+        )
+    for rc in receipts:
+        rc_lbl = f"{rc['card']} ({rc['evidence']})"
+        structured_artifacts.append(
+            {
+                "label": _scrub_snippet(rc_lbl, max_len=100),
+                "path": _scrub_snippet(rc["evidence"], max_len=160),
+                "epic": _scrub_snippet(rc["epic"], max_len=48),
+                "kind": "receipt",
+            }
+        )
+
+    epic_title_lookup = {e["id"].upper(): str(e.get("title") or e["id"]) for e in selected_epics}
+    swarms_records: list[dict[str, Any]] = []
+    seen_swarm_ids: set[str] = set()
+    for s in selected_sessions:
+        s_sid = str(s.get("session_id") or "").strip()
+        if not s_sid or s_sid in seen_swarm_ids:
+            continue
+        seen_swarm_ids.add(s_sid)
+        s_ep = str(s.get("epic") or "").strip()
+        s_ident = _format_workstream_identity(s, kind="session", epic_title=epic_title_lookup.get(s_ep.upper(), ""))
+        swarms_records.append(
+            {
+                "session_id": s_sid,
+                "headline": s_ident["headline"],
+                "chat_title": s_ident["chat_title"],
+                "runtime_badge": s_ident["runtime_badge"],
+                "runtime_kind": s_ident["runtime_kind"],
+                "ide_client": s_ident["ide_client"],
+                "swarm_active": s_ident["swarm_active"],
+                "worker_count": s_ident["worker_count"],
+                "status": str(s.get("status") or "active"),
+                "epic": s_ep or None,
+                "agent": s.get("agent"),
+            }
+        )
+
+    commit_summary: dict[str, Any] = {
+        "paths_count": len(artifact_paths),
+        "specs_count": len(specs_written),
+        "artifacts_count": len(structured_artifacts),
+        "swarms_count": len(swarms_records),
+        "commits": [],
+    }
+
     artifact_items: list[str] = []
+    if specs_written:
+        spec_names = ", ".join(s["id"] for s in (specs_written if full else specs_written[:3]))
+        extra_sp = f" (+{len(specs_written) - 3} more)" if (not full and len(specs_written) > 3) else ""
+        artifact_items.append(_scrub_snippet(f"Specs: {spec_names}{extra_sp}", max_len=125))
     if artifact_paths:
         shown_paths = artifact_paths if full else artifact_paths[:6]
         if full:
@@ -1905,6 +2324,14 @@ def build_human_recap(
             head = ", ".join(shown_paths[:3])
             extra = f" (+{len(artifact_paths) - 3} more)" if len(artifact_paths) > 3 else ""
             artifact_items.append(_scrub_snippet(f"Paths: {head}{extra}", max_len=125))
+    if swarms_records:
+        sw0 = swarms_records[0]
+        artifact_items.append(
+            _scrub_snippet(
+                f"Swarms: {len(swarms_records)} active/recent ({sw0['headline']} [{sw0['runtime_badge']}])",
+                max_len=125,
+            )
+        )
     if receipts:
         rc = receipts[-1]
         artifact_items.append(_scrub_snippet(f"Latest receipt: {rc['card']} ({rc['evidence']})", max_len=125))
@@ -1988,11 +2415,69 @@ def build_human_recap(
     else:
         eff_scope = "public"
 
+    # Build clickable frontier card records & top-level identity/provenance metadata
+    frontier_card_records: list[dict[str, str]] = [
+        {
+            "id": _scrub_snippet(c["id"], max_len=48),
+            "title": _scrub_snippet(c["title"], max_len=90),
+            "status": _scrub_snippet(c["status"], max_len=32),
+            "epic": _scrub_snippet(c["epic"], max_len=48),
+            "path": _scrub_snippet(c["rel_path"], max_len=160),
+        }
+        for c in [*active_cards, *ready_cards]
+        if not _mentions_hidden(c.get("epic")) and not _mentions_hidden(c.get("rel_path"))
+    ]
+    primary_ep_obj = selected_epics[0] if selected_epics else None
+    primary_sess_obj = selected_sessions[0] if selected_sessions else None
+    if primary_sess_obj is not None:
+        top_ident = _format_workstream_identity(
+            primary_sess_obj,
+            kind="session",
+            epic_title=(primary_ep_obj["title"] if primary_ep_obj else ""),
+        )
+    elif primary_ep_obj is not None:
+        top_ident = _format_workstream_identity(
+            {
+                "epic": primary_ep_obj["id"],
+                "title": primary_ep_obj["title"],
+                "is_active": bool(active_cards or primary_ep_obj["status"] in ("active", "in_progress")),
+            },
+            kind="epic",
+            epic_title=primary_ep_obj["title"],
+        )
+    else:
+        top_ident = _format_workstream_identity(
+            {"title": title, "session_id": scope_id if scope_type == "session" else ""},
+            kind="session" if scope_type == "session" else "idle_epic",
+        )
+    provenance_meta: dict[str, Any] = {
+        "epic_id": primary_ep_obj["id"] if primary_ep_obj else None,
+        "epic_title": primary_ep_obj["title"] if primary_ep_obj else None,
+        "workstream_id": f"{scope_type}:{scope_id}",
+        "session_id": primary_sess_obj["session_id"] if primary_sess_obj else (scope_id if scope_type == "session" else None),
+        "target": (
+            f"{primary_ep_obj['rel_dir']}/_cns/STATE.md"
+            if primary_ep_obj and primary_ep_obj.get("rel_dir")
+            else (f"session:{primary_sess_obj['session_id']}" if primary_sess_obj else f"{scope_type}:{scope_id}")
+        ),
+    }
+
+    sec4_dict: dict[str, Any] = {
+        "title": SECTION_TITLES["artifacts_and_code_touched"],
+        "items": artifact_items,
+        "paths": artifact_paths if full else artifact_paths[:10],
+        "receipts": receipts if full else receipts[-5:],
+        "specs_written": specs_written if full else specs_written[:10],
+        "artifacts": structured_artifacts if full else structured_artifacts[:12],
+        "swarms": swarms_records if full else swarms_records[:10],
+        "commit_summary": commit_summary,
+    }
     sections: dict[str, dict[str, Any]] = {
         "goal": {
             "title": SECTION_TITLES["goal"],
             "summary": goal_line,
             "items": goal_items,
+            "epic_id": primary_ep_obj["id"] if primary_ep_obj else None,
         },
         "key_decisions_and_settled_battles": {
             "title": SECTION_TITLES["key_decisions_and_settled_battles"],
@@ -2004,17 +2489,13 @@ def build_human_recap(
             "items": risk_items,
             "records": risk_records if full else risk_records[:6],
         },
-        "artifacts_and_code_touched": {
-            "title": SECTION_TITLES["artifacts_and_code_touched"],
-            "items": artifact_items,
-            "paths": artifact_paths if full else artifact_paths[:10],
-            "receipts": receipts if full else receipts[-5:],
-        },
+        "artifacts_and_code_touched": sec4_dict,
         "current_frontier_and_next_move": {
             "title": SECTION_TITLES["current_frontier_and_next_move"],
             "items": frontier_items,
             "active_cards": [c["id"] for c in active_cards],
             "ready_cards": [c["id"] for c in ready_cards],
+            "card_records": frontier_card_records if full else frontier_card_records[:8],
             "next_command": next_cmd,
         },
     }
@@ -2024,7 +2505,17 @@ def build_human_recap(
         "found": True,
         "not_found": False,
         "repo_root": str(root),
-        "title": _scrub_snippet(title, max_len=100),
+        "title": _scrub_snippet(title, max_len=120),
+        "headline": top_ident["headline"],
+        "chat_title": top_ident["chat_title"],
+        "ide_client": top_ident["ide_client"],
+        "runtime_kind": top_ident["runtime_kind"],
+        "runtime_badge": top_ident["runtime_badge"],
+        "swarm_active": top_ident["swarm_active"],
+        "worker_count": top_ident["worker_count"],
+        "session_id": provenance_meta["session_id"],
+        "provenance": provenance_meta,
+        "specs_artifacts_swarms": dict(sec4_dict),
         "scope_type": scope_type,
         "scope_id": _scrub_snippet(scope_id, max_len=80),
         "effective_scope": eff_scope,
