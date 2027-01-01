@@ -5089,7 +5089,7 @@ def tag_quarantined_intake_with_decisions(
         contains_free_text_external=True,
     )
     eff_engine = engine if engine is not None else cns_decisions.DeterministicFallbackEngine()
-    is_loopback = isinstance(eff_engine, cns_decisions.LocalClassifierAdapter)
+    is_loopback = cns_decisions.is_loopback_engine(eff_engine)
     ctx = dict(policy_ctx) if isinstance(policy_ctx, Mapping) else {}
     egress_ok, eff_rank, egress_reason = cns_decisions.check_privacy_egress(
         norm_scope,
@@ -5118,7 +5118,7 @@ def tag_quarantined_intake_with_decisions(
             else (egress_reason if not egress_ok else "budget_exhausted")
         )
         return {
-            "ok": bool(shadow_mode),
+            "ok": bool(shadow_mode) and not gate_v.startswith("deny_"),
             "card_id": card_id,
             "action_mode": "escalate_or_tag_only",
             "quarantine_preserved": True,
@@ -5165,7 +5165,8 @@ def tag_quarantined_intake_with_decisions(
         if timeout_s is not None
         else cns_decisions.DECISION_BATCH_TIMEOUT_S
     )
-    res = eff_engine.evaluate(
+    res = cns_decisions.dispatch_decision_safely(
+        eff_engine,
         shared_payload,
         questions,
         scope_id=norm_scope,
@@ -5173,6 +5174,7 @@ def tag_quarantined_intake_with_decisions(
         max_egress_rank=eff_rank,
         contains_free_text_external=True,
         timeout_s=eff_timeout,
+        kind="intake_item",
     )
 
     tags: dict[str, Any] = {}
@@ -5232,7 +5234,7 @@ def tag_quarantined_intake_with_decisions(
         )
 
     return {
-        "ok": True if shadow_mode else bool(res.ok),
+        "ok": (not gate_v.startswith("deny_")) if shadow_mode else bool(res.ok),
         "card_id": card_id,
         "action_mode": "escalate_or_tag_only",
         "quarantine_preserved": True,

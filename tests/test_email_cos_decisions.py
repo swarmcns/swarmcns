@@ -769,6 +769,9 @@ def test_gemini_decision_adapter_end_to_end_single_pass_mock_router(tmp_path: Pa
     assert len(router_calls[0]["questions"]) == 7
     assert "user@example.com" not in router_calls[0]["shared_input"]
     assert "[EMAIL_1]" in router_calls[0]["shared_input"]
+    # Zero double XML fencing for built-in GeminiDecisionAdapter.
+    assert router_calls[0]["shared_input"].count("<untrusted_inbox_item ") == 1
+    assert router_calls[0]["shared_input"].count("</untrusted_inbox_item>") == 1
 
 
 def test_evaluate_owner_email_cos_gate_untouched_and_never_ai() -> None:

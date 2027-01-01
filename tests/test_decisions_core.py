@@ -264,3 +264,124 @@ def test_shadow_record_0600_and_zero_plaintext(tmp_path: Path) -> None:
     sym.symlink_to(out)
     with pytest.raises(cns_decisions.DecisionContractError):
         cns_decisions.write_shadow_record(tmp_path, res, seam="test_seam", shadow_path=sym)
+
+
+def test_p0_loopback_url_parsing_rejects_userinfo_whitespace_and_control_chars() -> None:
+    valid_urls = (
+        "http://127.0.0.1:11434",
+        "http://localhost:8000/",
+        "http://localhost.:8000/v1",
+        "https://[::1]:11434",
+    )
+    for url in valid_urls:
+        eng = cns_decisions.LocalClassifierAdapter(base_url=url)
+        assert eng._is_loopback_base_url() is True, url
+        assert cns_decisions.is_loopback_engine(eng) is True, url
+
+    invalid_urls = (
+        "http://127.0.0.1@evil.com:11434",
+        "http://user:pass@127.0.0.1:11434",
+        "http://127.0.0.1\\@evil.com:11434",
+        "http://127.0.0.1\tevil.com:11434",
+        "http://127.0.0.1\nevil.com:11434",
+        "http://127.0.0.1\x00.evil.com:11434",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1.evil.com:11434",
+        "ftp://127.0.0.1:21",
+        "http://127.0.0.1 :11434",
+    )
+    for url in invalid_urls:
+        eng = cns_decisions.LocalClassifierAdapter(base_url=url)
+        assert eng._is_loopback_base_url() is False, url
+        assert cns_decisions.is_loopback_engine(eng) is False, url
+
+    assert cns_decisions.is_loopback_engine(cns_decisions.DeterministicFallbackEngine()) is True
+    assert cns_decisions.is_loopback_engine(cns_decisions.GeminiDecisionAdapter()) is False
+
+    class _CustomLoopbackSpoof:
+        provider = "local_classifier"
+
+        def _is_loopback_base_url(self) -> bool:
+            return True
+
+    assert cns_decisions.is_loopback_engine(_CustomLoopbackSpoof()) is False
+
+
+def test_p1_free_text_opt_out_blocks_repo_private_and_public() -> None:
+    zdr_priv_ctx = {
+        "zdr_attested": True,
+        "zdr_policy_ref": "zdr-v1",
+        "owner_authorized_remote_private": True,
+        "owner_external_free_text_opt_in": False,
+    }
+    for scope in ("public", "repo_private", "private"):
+        ok, _eff, reason = cns_decisions.check_privacy_egress(
+            scope,
+            zdr_priv_ctx,
+            max_egress_rank="any",
+            contains_free_text_external=True,
+        )
+        assert ok is False, scope
+        assert reason == "owner_external_free_text_opt_in_denied", scope
+
+    # Even without ZDR attestation on public, explicit opt-out returns denied reason.
+    ok_pub, _, reason_pub = cns_decisions.check_privacy_egress(
+        "public",
+        {"owner_external_free_text_opt_in": False},
+        max_egress_rank="any",
+        contains_free_text_external=True,
+    )
+    assert ok_pub is False
+    assert reason_pub == "owner_external_free_text_opt_in_denied"
+
+
+def test_dispatch_decision_safely_handles_errors_and_bad_return_type() -> None:
+    qs = [cns_decisions.NoulQuestion(id="q1", instructions="flag?")]
+
+    class _TooLargeEngine:
+        provider = "custom"
+        model = "m"
+
+        def evaluate(self, *_args, **_kwargs):
+            raise cns_decisions.DecisionInputTooLargeError("too big")
+
+    res_big = cns_decisions.dispatch_decision_safely(_TooLargeEngine(), "hello", qs, kind="test_item")
+    assert res_big.ok is False
+    assert res_big.status == "input_too_large"
+
+    class _BadReturnEngine:
+        provider = "custom"
+        model = "m"
+
+        def evaluate(self, *_args, **_kwargs):
+            return {"ok": True}
+
+    res_bad = cns_decisions.dispatch_decision_safely(_BadReturnEngine(), "hello", qs, kind="test_item")
+    assert res_bad.ok is False
+    assert res_bad.status == "error"
+    assert "DecisionResult" in res_bad.error
+
+    # Custom engine receives fenced XML once with clean input_sha256.
+    seen: list[str] = []
+
+    class _CaptureEngine:
+        provider = "custom"
+        model = "m"
+
+        def evaluate(self, shared_input, questions, **_kwargs):
+            seen.append(shared_input)
+            return cns_decisions.DecisionResult(
+                ok=True,
+                provider="custom",
+                model="m",
+                calibrated=True,
+                status="ok",
+                input_sha256=cns_decisions.canonical_input_sha256("hello"),
+                questions_sha256=cns_decisions.canonical_questions_sha256(questions),
+            )
+
+    res_ok = cns_decisions.dispatch_decision_safely(_CaptureEngine(), "hello", qs, kind="test_item")
+    assert res_ok.ok is True
+    assert len(seen) == 1
+    assert seen[0].count("<untrusted_test_item ") == 1
+    assert res_ok.input_sha256 == cns_decisions.canonical_input_sha256("hello")

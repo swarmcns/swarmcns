@@ -32973,8 +32973,15 @@ def _main_bound(
                 if args.as_json:
                     print(json.dumps(res, indent=2, ensure_ascii=False))
                 else:
-                    cands = list(res.get("candidates") or [])
-                    print(f"recall audit-drift ({part}): {len(cands)} advisory candidate(s), shadow_mode={res.get('shadow_mode', True)}")
+                    c_cnt = len(res.get("contradiction_candidates") or [])
+                    s_cnt = len(res.get("supersedes_candidates") or [])
+                    d_cnt = len(res.get("drift_candidates") or [])
+                    total_cands = c_cnt + s_cnt + d_cnt
+                    print(
+                        f"recall audit-drift ({part}): {total_cands} advisory candidate(s) "
+                        f"(contradictions={c_cnt}, supersedes={s_cnt}, drift={d_cnt}), "
+                        f"shadow_mode={res.get('shadow_mode', True)}"
+                    )
                 return 0
             if want_sessions:
                 try:

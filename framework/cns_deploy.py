@@ -2741,7 +2741,7 @@ def _parse_llm_env_file(
         val = val_raw.strip()
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
             val = val[1:-1]
-        if not val:
+        if not val.strip():
             raise ValueError(f"LLM key {key!r} in --llm-env-file must not be empty")
         if key in parsed:
             raise ValueError(f"duplicate LLM key {key!r} in --llm-env-file")

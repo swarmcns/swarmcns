@@ -254,6 +254,9 @@ def check_privacy_egress(
     if norm_scope == "local_private":
         return False, eff_rank, "remote_blocks_local_private"
 
+    if contains_free_text_external and ctx.get("owner_external_free_text_opt_in") is False:
+        return False, eff_rank, "owner_external_free_text_opt_in_denied"
+
     zdr_policy_ref = str(ctx.get("zdr_policy_ref") or "").strip()
     zdr_attested = (ctx.get("zdr_attested") is True) and bool(zdr_policy_ref)
     owner_auth_private = ctx.get("owner_authorized_remote_private") is True
@@ -262,8 +265,6 @@ def check_privacy_egress(
         if eff_rank == "zdr_only" or contains_free_text_external:
             if not zdr_attested:
                 return False, eff_rank, "zdr_attestation_required"
-            if contains_free_text_external and ctx.get("owner_external_free_text_opt_in") is False:
-                return False, eff_rank, "owner_external_free_text_opt_in_denied"
         return True, eff_rank, "public_egress_ok"
 
     if norm_scope in ("repo_private", "private"):
@@ -1195,15 +1196,10 @@ class LocalClassifierAdapter:
         self._caller = caller
 
     def _is_loopback_base_url(self) -> bool:
-        raw = self.base_url.lower()
-        if not (raw.startswith("http://") or raw.startswith("https://")):
-            return False
-        rest = raw.split("://", 1)[1].split("/", 1)[0]
-        if rest.startswith("["):
-            host = rest.split("]", 1)[0].lstrip("[")
-        else:
-            host = rest.split(":", 1)[0]
-        return host in _LOOPBACK_HOSTS
+        return cns_security.is_loopback_http_url(
+            self.base_url,
+            allowed_hosts=_LOOPBACK_HOSTS,
+        )
 
     def evaluate(
         self,
@@ -1320,6 +1316,146 @@ class LocalClassifierAdapter:
             )
 
 
+def is_loopback_engine(engine: Any) -> bool:
+    """Return True only for offline fallback or loopback-verified local classifier engines.
+
+    Returns ``False`` for ``GeminiDecisionAdapter``, non-loopback
+    ``LocalClassifierAdapter`` URLs, and any custom/external engine.
+    """
+    if isinstance(engine, DeterministicFallbackEngine):
+        return True
+    if isinstance(engine, LocalClassifierAdapter):
+        return bool(engine._is_loopback_base_url())  # noqa: SLF001
+    return False
+
+
+def dispatch_decision_safely(
+    engine: Any,
+    shared_input: str,
+    questions: Sequence[DecisionQuestion],
+    *,
+    scope_id: str = "public",
+    policy_ctx: Mapping[str, Any] | None = None,
+    max_egress_rank: str = "any",
+    contains_free_text_external: bool = False,
+    timeout_s: float = DECISION_INTERACTIVE_TIMEOUT_S,
+    kind: str = "untrusted_input",
+    already_scrubbed: bool = False,
+    already_fenced: bool = False,
+    scrub_redaction_count: int = 0,
+) -> DecisionResult:
+    """Scrub, fence once, invoke ``engine.evaluate(...)``, and fail closed on error.
+
+    Built-in adapters (``GeminiDecisionAdapter``, ``LocalClassifierAdapter``,
+    and ``DeterministicFallbackEngine``) handle XML fencing internally, so they
+    receive clean scrubbed text to prevent double XML fencing while preserving
+    clean ``input_sha256``. Custom engines receive XML-fenced input once.
+    """
+    t0 = time.monotonic()
+    qs = validate_questions(questions)
+    q_sha = canonical_questions_sha256(qs)
+    eff_rank = clamp_effective_egress_rank(
+        max_egress_rank,
+        contains_free_text_external=contains_free_text_external,
+    )
+    engine_provider = str(getattr(engine, "provider", "custom") or "custom")
+    engine_model = str(getattr(engine, "model", "unknown") or "unknown")
+    ctx = dict(policy_ctx) if isinstance(policy_ctx, Mapping) else {}
+
+    if already_scrubbed:
+        scrub_text = str(shared_input or "")
+        redactions = int(scrub_redaction_count)
+    else:
+        scrub = scrub_with_placeholders(shared_input)
+        redactions = int(scrub.replacement_count)
+        if not scrub.ok:
+            return DecisionResult(
+                ok=False,
+                provider=engine_provider,
+                model=engine_model,
+                calibrated=False,
+                status="deny_pii_or_secret",
+                input_sha256=canonical_input_sha256(""),
+                questions_sha256=q_sha,
+                egress_rank=eff_rank,
+                gate_verdict="deny_priv06_egress",
+                redaction_count=redactions,
+                latency_ms=(time.monotonic() - t0) * 1000.0,
+                error=f"residual_pii_or_secret:{','.join(scrub.residual_hits)}",
+            )
+        scrub_text = scrub.scrubbed_text
+
+    in_sha = canonical_input_sha256(scrub_text)
+    is_builtin = isinstance(
+        engine,
+        (GeminiDecisionAdapter, LocalClassifierAdapter, DeterministicFallbackEngine),
+    )
+    if already_fenced or is_builtin:
+        payload_input = scrub_text
+    else:
+        payload_input = fence_decision_input(scrub_text, kind=kind)
+
+    try:
+        raw_res = engine.evaluate(
+            payload_input,
+            qs,
+            scope_id=scope_id,
+            policy_ctx=ctx,
+            max_egress_rank=eff_rank,
+            contains_free_text_external=contains_free_text_external,
+            timeout_s=float(timeout_s),
+        )
+        if not isinstance(raw_res, DecisionResult):
+            return DecisionResult(
+                ok=False,
+                provider=engine_provider,
+                model=engine_model,
+                calibrated=False,
+                status="error",
+                input_sha256=in_sha,
+                questions_sha256=q_sha,
+                egress_rank=eff_rank,
+                redaction_count=redactions,
+                latency_ms=(time.monotonic() - t0) * 1000.0,
+                error=f"Engine returned {type(raw_res).__name__}, expected DecisionResult",
+            )
+        return raw_res
+    except DecisionInputTooLargeError as exc:
+        return DecisionResult(
+            ok=False,
+            provider=engine_provider,
+            model=engine_model,
+            calibrated=False,
+            status="input_too_large",
+            input_sha256=in_sha,
+            questions_sha256=q_sha,
+            egress_rank=eff_rank,
+            redaction_count=redactions,
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+            error=str(exc),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ == "DecisionInputTooLargeError":
+            err_status = "input_too_large"
+        elif isinstance(exc, TimeoutError):
+            err_status = "timeout_abstain"
+        else:
+            err_status = "error"
+        return DecisionResult(
+            ok=False,
+            provider=engine_provider,
+            model=engine_model,
+            calibrated=False,
+            status=err_status,
+            input_sha256=in_sha,
+            questions_sha256=q_sha,
+            egress_rank=eff_rank,
+            redaction_count=redactions,
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+            error=str(exc),
+        )
+
+
 __all__ = [
     "ChoiceAnswer",
     "ChoiceQuestion",
@@ -1363,8 +1499,10 @@ __all__ = [
     "check_privacy_egress",
     "clamp_effective_egress_rank",
     "compute_decision_micro_reserve",
+    "dispatch_decision_safely",
     "evaluate_decision_gate",
     "fence_decision_input",
+    "is_loopback_engine",
     "scrub_with_placeholders",
     "validate_questions",
     "verify_calibration_receipt",
