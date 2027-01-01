@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: f75b158864b4168c24390fe0620613734418db6ad1f99ae664b638c3b642595e -->
+<!-- cns-i18n-source-sha256: 3034b838564abb03345be04980eade78396a8b41d533a6102a04510af6cfd314 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 在任意 AI 智能体中说一句 *“card this in your CNS”* —— **SwarmCNS™ (`CNS`)**（`pip install swarmcns`，CLI：`cns` / `swarmcns`）使用纯 Git 文件将你已在付费使用的 AI 智能体和编程工具跨对话、跨 IDE、跨设备、跨团队连接起来——适用于软件工程、科学研究、商业运营、CRM 与知识管理。你的模型和 IDE 是**大脑**；SwarmCNS 是连接它们的**中枢神经系统**——赋予智能体共享**记忆**、实时**协同**、`$0` **安全护栏**以及按需启用的 **Autopilot 编排**，零云服务器、零数据库、零强制 API 密钥。
 
-[快速开始](QUICKSTART.zh-CN.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [安装与插件](../../docs/INSTALLATION.md) · [CLI 参考](../../docs/CLI_REFERENCE.md) · [仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [对比矩阵](../../docs/COMPARISON_MATRIX.md) · [操作手册（60 篇指南）](../../docs/handbooks/README.md) · [常见问题（128 问）](../../docs/FAQ.md) · [安全模型](../../SECURITY.md) · [验证报告](../../docs/VERIFICATION.md)
+[快速开始](QUICKSTART.zh-CN.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [安装与插件](../../docs/INSTALLATION.md) · [CLI 参考](../../docs/CLI_REFERENCE.md) · [仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [对比矩阵](../../docs/COMPARISON_MATRIX.md) · [操作手册（61 篇指南）](../../docs/handbooks/README.md) · [常见问题（128 问）](../../docs/FAQ.md) · [安全模型](../../SECURITY.md) · [验证报告](../../docs/VERIFICATION.md)
 
 **在 X 上关注我们：** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star、登记与支持：** **[GitHub Star](https://github.com/swarmcns/swarmcns)** · **[探索 Hub](https://hub.swarmcns.ai)** · **[♥ 赞助](https://github.com/sponsors/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)**（[公告 Atom](https://updates.swarmcns.ai/feed.atom) · [发布 Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions)）
 
@@ -150,6 +150,25 @@ SwarmCNS 采用渐进式扩展设计，确保小型仓库永远无需承担复�
 
 ---
 
+## 60 秒一次性仓库体验（零风险）
+
+在临时目录中体验 `/recap`、Anti-YOLO 决策简报和 `cns find-session`，结束后直接删除目录即可（[体验提示词](../../instructions/DISPOSABLE_60S_TRIAL_PROMPT.md)）：
+
+```sh
+mkdir -p /tmp/cns-60s-trial && cd /tmp/cns-60s-trial && git init -b main
+echo "# Disposable Trial" > README.md && git add README.md && git commit -m "init"
+cns init --repo .
+cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "API Auth Refresh"
+cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Switch tokens to RS256"
+cns followon add --kind decision --title "Rotate prod .env signing keys for RS256 cutover" --severity P0
+cns recap --epic specs/EPIC_001_APP
+cns attention
+cns find-session "RS256"
+cd ~ && rm -rf /tmp/cns-60s-trial
+```
+
+---
+
 ## 快速开始（60 秒）
 
 环境要求：macOS 或 Linux，已安装 **Git** 与 **Python 3.10+**（`PyYAML`）。
@@ -207,8 +226,8 @@ cns ui
 
 | 能力 | SwarmCNS 带来的价值 | 深入了解 |
 | :--- | :--- | :--- |
-| **形式化验证与压力测试** | **129 个 Lean 4 证明模块**（`1,107` 公开 / `1,311` 总定理，`0 sorry`，`0 axiom`）、**30 个 TLA+ 并发模型**（`65` 组配置）、**32 个 `$0` Sim-Lab 场景**、`<1s` 静态安全棘轮、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` 智能体 + 自适应混沌），以及在线 3 容器 Git 2.47.3 `reftable` Docker 端到端测试。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **原生 MCP、ACP 与 A2A 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`8` 套最小权限配置下的 `96` 个工具**（`core=20` 保持不变）（精简 `20` 工具默认值、`7` 工具 `primitives` 精简配置、`14` 工具云工作节点配置），支持按访问者隔离的内存缓存（热读/搜索 `<50ms`）与有界批量建卡（`cns_new_cards_batch`）、1 命令 `cns mcp setup`、`16` 套 IDE/客户端预设、**`9` 个零依赖智能体框架适配器**、原生 `cns acp serve` 以及回环 **`cns a2a serve`** JSON-RPC 2.0 桥接器。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 与通用互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
+| **形式化验证与压力测试** | **130 个 Lean 4 证明模块**（`1,116` 公开 / `1,320` 总定理，`0 sorry`，`0 axiom`）、**30 个 TLA+ 并发模型**（`65` 组配置）、**32 个 `$0` Sim-Lab 场景**、`<1s` 静态安全棘轮、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` 智能体 + 自适应混沌），以及在线 3 容器 Git 2.47.3 `reftable` Docker 端到端测试。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **原生 MCP、ACP 与 A2A 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`8` 套最小权限配置下的 `97` 个工具**（`core=20` 保持不变）（精简 `20` 工具默认值、`7` 工具 `primitives` 精简配置、`14` 工具云工作节点配置），支持按访问者隔离的内存缓存（热读/搜索 `<50ms`）与有界批量建卡（`cns_new_cards_batch`）、1 命令 `cns mcp setup`、`16` 套 IDE/客户端预设、**`9` 个零依赖智能体框架适配器**、原生 `cns acp serve` 以及回环 **`cns a2a serve`** JSON-RPC 2.0 桥接器。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 与通用互操作手册](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
 | **官方 IDE 插件与安全升级** | 在 **10 大 IDE 生态**中无冲突安装，内置原生 `/cns*` 斜杠命令、按需技能（`0` 常驻上下文膨胀）、`cns ship-check` 膨胀检测以及 `<5s` 非破坏性 `--upgrade`。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 插件手册](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **本地 GraphRAG 召回与高速搜索** | 本地 `0o600` 权限 SQLite FTS5 + 2 跳图召回（`cns recall`）与即时卡片检索（`cns find`），在公开与私有工作区之间执行严格的隐私分区。 | [知识工厂手册](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [召回手册](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
 | **可组合模块、蓝图与存储后端** | 零依赖核心（`PyYAML` + Python 标准库）、可插拔 Git/SQLite/插件存储后端、加密 S3/R2 副本同步（`cns replica`）、可移植单命名空间 Kubernetes 安装器（`cns deploy`）、`8` 个可选领域模块（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、可复用 YAML 蓝图与 **60 篇操作手册**。 | [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [60 篇手册](../../docs/handbooks/README.md) |

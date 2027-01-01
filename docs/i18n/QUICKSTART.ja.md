@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 76e95206567b41520dd59e0fb92ce37a73271c1fa3cb35d276ebe6ab654111d5 -->
+<!-- cns-i18n-source-sha256: ff41ce9d2baeb5091b874af694e1086e10b297ba10e40092352c2367067e0365 -->
 # SwarmCNS™ クイックスタート（2分で完了 — `v2.19.1`）
 
 > [!TIP]
@@ -30,6 +30,23 @@
 ## 1. 方法 A：コーディングエージェントによる自動セットアップ（推奨）
 
 自分のリポジトリの隔離コピーで試す **100% 元に戻せるドライラン** から、**新規**または**既存**リポジトリへの本格導入まで、安心できるレベルを選べます。Git リポジトリ内で**任意の** AI コーディングエージェント（**Antigravity、Claude Code、Codex、Grok Build（旧 Cursor）、Windsurf、Gemini CLI**）を開き、次の 1 行を貼り付けてください。
+
+### 60 秒使い捨てリポジトリ体験 *（リスクゼロ・終了後削除）*
+
+一時フォルダで `cns init` -> `cns recap` -> `cns attention` -> `cns find-session` を試して、完了後にフォルダごと削除できます（[プロンプト](../../instructions/DISPOSABLE_60S_TRIAL_PROMPT.md)）:
+
+```sh
+mkdir -p /tmp/cns-60s-trial && cd /tmp/cns-60s-trial && git init -b main
+echo "# Disposable Trial" > README.md && git add README.md && git commit -m "init"
+cns init --repo .
+cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "API Auth Refresh"
+cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Switch tokens to RS256"
+cns followon add --kind decision --title "Rotate prod .env signing keys for RS256 cutover" --severity P0
+cns recap --epic specs/EPIC_001_APP
+cns attention
+cns find-session "RS256"
+cd ~ && rm -rf /tmp/cns-60s-trial
+```
 
 ### 自分のリポジトリでのリスクゼロ・ドライラン *（100% 元に戻せます）*
 
@@ -328,9 +345,9 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 | **`readonly`** | `51` ツール | ステータス、`PRIV-06` 保護クラウドブリーフ（`cns_cloud_brief`）、クロスエピック整合プリフライト（`cns_preflight_check`）、次バッチトリアージ（`cns_next_batch`）、バックグラウンドチェーン状態（`cns_chain_status`）、フォローオン台帳（`cns_followon_list`）、ローカル戦略ダイジェスト（`cns_strategy_digest`）、アンビエントピア状態（`cns_ambient_status`）、OpenAPI 仕様一覧（`cns_openapi_list`）、アップストリームドリフト・レーダー（`cns_upstream_status`）、ワンコール Autopilot 要約（`cns_autopilot_report`）、着手可能キュー、カード読み取り、`O(N)` GraphRAG メモリ検索（`cns_recall_related`）、バックログ整理・一括プレビュー＆セルフハウスキーピングのドライラン計画（`cns_backlog_hygiene`、`cns_bulk_preview`、`cns_housekeep_plan`）、ワークツリーレース＆マージ監査状態（`cns_worktree_race_status`、`cns_merge_audit`）、ペルソナ／チーム／ワークフロー確認（`cns_personas_catalog`、`cns_teams_list`、`cns_workflows_list`、`cns_workflow_plan`）、モデルルーター＆スキルカタログ状態（`cns_models_status`、`cns_skills_catalog_search`）、クロスリポジトリ状態（`cns_cross_repo_status`）、`L0..L4` チェック（`cns_mandate_check_change`）、Autopilot／反応ツリー／スキル状態、PR 証明ゲート（`cns_check_pr_proof`）、リンクされた worktree 検査、FinOps リーダーボード、ダーティ worktree 差分、検索、ボードスナップショット、トラスト／使用量チェック、ルール／センチネル／オーケストレーターティック、Webhook ステータス、PII 編集済み `cns_ops_due`、および `8` つのプライバシーフィルタ済み `cns://` リソース。 |
 | **`owner_readonly`** | `51` ツール | 同じ `51` 個の読み取り専用ツールに加え、ループバック HTTP MCP（`cns mcp serve --transport http`、トークン別 `allowed_scopes`）経由のリモート個人アシスタント向けオーナー承認済みプライベートストリーム読み取りアクセスを提供。 |
 | **`inbox_only`** | `2` ツール | ブラインド受信（`cns_intake_add`）と作成者限定の解決クローズ（`cns_intake_resolve`、`inbox_intake` 階層）。外部メールブリッジ、`support@swarmcns.ai` バックオフィス、Google Workspace Gemini、ソーシャル/Slack/Discord ボット向けで、すべての `read`・`cos_write`・`execution_claim`・`resources/list` を拒否します。 |
-| **`cos`** *（プラグインプリセット）* | `93` ツール | 隔離受信とクローズ（`cns_intake_add`、`cns_intake_resolve`）、フォローオン登録・トリアージ（`cns_followon_add`、`cns_followon_resolve`）、カード状態更新（`cns_card_status`）、アンビエント競合のどこでも解決（`cns_ambient_conflict_resolve`）、ガバナンス付き OpenAPI 呼び出し（`cns_openapi_call`）、隔離された外部スキル提案（`cns_skills_propose_external`）、カード／バグ／コメント追加、アトミックなバックログ昇格（`cns_promote_card`）、オプトインの `$0` セルフハウスキーピング（`cns_housekeep_run`）、worktree GC（`cns_worktree_gc`）、リセット前アーカイブによるリワインド（`cns_rewind_card`）、可逆カードアーカイブ／ゴミ箱（`cns_card_archive`/`unarchive`/`trash`/`restore`）、`<= 5s` グローバルキルスイッチ（`cns_kill_switch_trigger`）、ポリシー提案、`DEC-*` 解決、`wait-human`、`$0` 返信ドラフト＆メールアクション、オーナー受信箱指示、ボード投稿、一時停止／再開、センチネル、競合裁定、スケプティック QA、チェックポイントを追加。 |
+| **`cos`** *（プラグインプリセット）* | `94` ツール | 隔離受信とクローズ（`cns_intake_add`、`cns_intake_resolve`）、フォローオン登録・トリアージ（`cns_followon_add`、`cns_followon_resolve`）、カード状態更新（`cns_card_status`）、アンビエント競合のどこでも解決（`cns_ambient_conflict_resolve`）、ガバナンス付き OpenAPI 呼び出し（`cns_openapi_call`）、隔離された外部スキル提案（`cns_skills_propose_external`）、カード／バグ／コメント追加、アトミックなバックログ昇格（`cns_promote_card`）、オプトインの `$0` セルフハウスキーピング（`cns_housekeep_run`）、worktree GC（`cns_worktree_gc`）、リセット前アーカイブによるリワインド（`cns_rewind_card`）、可逆カードアーカイブ／ゴミ箱（`cns_card_archive`/`unarchive`/`trash`/`restore`）、`<= 5s` グローバルキルスイッチ（`cns_kill_switch_trigger`）、ポリシー提案、`DEC-*` 解決、`wait-human`、`$0` 返信ドラフト＆メールアクション、オーナー受信箱指示、ボード投稿、一時停止／再開、センチネル、競合裁定、スケプティック QA、チェックポイントを追加。 |
 | **`primitives`** | `7` ツール | 自律リード向けの軽量プロファイル（`cns_claim`、`cns_release`、`cns_frontier_status`、`cns_recall_related`、`cns_check_pr_proof`、`cns_request_human_permission`、`cns_usage_record`）。 |
-| **`full`** | `96` ツール | `cns_claim` と `cns_release` を追加。型付き `effect_class`・`outcome_state` メタデータを備え、すべての安全・憲法・クオータゲートを強制し、`HUMAN_ONLY_ESCAPE_TOOLS` を全 `8` プロファイルで拒否します。 |
+| **`full`** | `97` ツール | `cns_claim` と `cns_release` を追加。型付き `effect_class`・`outcome_state` メタデータを備え、すべての安全・憲法・クオータゲートを強制し、`HUMAN_ONLY_ESCAPE_TOOLS` を全 `8` プロファイルで拒否します。 |
 | **`cloud_worker`** | `14` ツール | リモートクラウドワーカー向けの最小権限 HTTP MCP プロファイル（`cns_cloud_brief` を含む読み取り `10` 件 + gitignore 領域への協調／テレメトリ書き込み `4` 件。ホストワークツリー変更不可、`local_private` 無条件拒否、必須 TTL とカード紐付け自動失効）。 |
 
 - **厳格な非 Autopilot ゼロ税デフォルト + オプトイン・ガバナンス：** `/cns-govern` または `cns/mandates.yaml` で有効化するまで、SwarmCNS はガバナンス負荷や `DOC-19` 警告を一切発生させません（有効化後はエージェント不変の `Layer 0.5` デフォルト SwarmCNS AI 憲法、9 つのマンデートテンプレート、8 つの単調ダイヤル、因果意思決定ロールバックが保護します）。[自律プロジェクトライフサイクルハンドブック](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)をご覧ください。

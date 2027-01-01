@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: f75b158864b4168c24390fe0620613734418db6ad1f99ae664b638c3b642595e -->
+<!-- cns-i18n-source-sha256: 3034b838564abb03345be04980eade78396a8b41d533a6102a04510af6cfd314 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 어느 AI 에이전트에서든 *"card this in your CNS"*라고 말해 보세요 — **SwarmCNS™ (`CNS`)**(`pip install swarmcns`, CLI: `cns` / `swarmcns`)는 이미 비용을 지불해 사용 중인 AI 에이전트와 코딩 도구를 채팅, IDE, 기기, 팀 너머로 순수 Git 파일 안에서 연결합니다. 소프트웨어 엔지니어링, 과학 연구, 비즈니스 운영, CRM, 지식 관리 전반에 활용할 수 있습니다. 모델과 IDE가 **두뇌**라면, SwarmCNS는 이를 잇는 **중앙 신경계**로서 클라우드 서버, 데이터베이스, 필수 API 키 없이도 공유 **기억**, 실시간 **조율**, `$0` **안전 가드레일**, 선택형 **Autopilot 오케스트레이션**을 제공합니다.
 
-[빠른 시작](QUICKSTART.ko.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [설치 및 플러그인](../../docs/INSTALLATION.md) · [CLI 레퍼런스](../../docs/CLI_REFERENCE.md) · [대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [비교 매트릭스](../../docs/COMPARISON_MATRIX.md) · [핸드북 (60개 가이드)](../../docs/handbooks/README.md) · [FAQ (128 문답)](../../docs/FAQ.md) · [보안 모델](../../SECURITY.md) · [검증 기록](../../docs/VERIFICATION.md)
+[빠른 시작](QUICKSTART.ko.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [설치 및 플러그인](../../docs/INSTALLATION.md) · [CLI 레퍼런스](../../docs/CLI_REFERENCE.md) · [대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [비교 매트릭스](../../docs/COMPARISON_MATRIX.md) · [핸드북 (61개 가이드)](../../docs/handbooks/README.md) · [FAQ (128 문답)](../../docs/FAQ.md) · [보안 모델](../../SECURITY.md) · [검증 기록](../../docs/VERIFICATION.md)
 
 **X 팔로우:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star·등록·후원:** **[GitHub Star](https://github.com/swarmcns/swarmcns)** · **[Hub 둘러보기](https://hub.swarmcns.ai)** · **[♥ 후원](https://github.com/sponsors/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)** ([공지 Atom](https://updates.swarmcns.ai/feed.atom) · [릴리스 Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions))
 
@@ -150,6 +150,25 @@ SwarmCNS는 소규모 저장소에 복잡성 부담을 지우지 않도록 단�
 
 ---
 
+## 60초 일회용 저장소 체험 (위험 제로)
+
+임시 폴더에서 `/recap`, Anti-YOLO 브리프, `cns find-session`을 체험하고 끝나면 폴더만 삭제하세요 ([체험 프롬프트](../../instructions/DISPOSABLE_60S_TRIAL_PROMPT.md)):
+
+```sh
+mkdir -p /tmp/cns-60s-trial && cd /tmp/cns-60s-trial && git init -b main
+echo "# Disposable Trial" > README.md && git add README.md && git commit -m "init"
+cns init --repo .
+cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "API Auth Refresh"
+cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Switch tokens to RS256"
+cns followon add --kind decision --title "Rotate prod .env signing keys for RS256 cutover" --severity P0
+cns recap --epic specs/EPIC_001_APP
+cns attention
+cns find-session "RS256"
+cd ~ && rm -rf /tmp/cns-60s-trial
+```
+
+---
+
 ## 빠른 시작 (60초)
 
 macOS 또는 Linux에 **Git**과 **Python 3.10+**(`PyYAML`)가 필요합니다.
@@ -207,8 +226,8 @@ cns ui
 
 | 역량 | SwarmCNS가 제공하는 것 | 자세히 보기 |
 | :--- | :--- | :--- |
-| **정형 검증 및 스트레스 테스트** | **Lean 4 증명 모듈 129개**(`1,107` 공개 / `1,311` 전체 정리, `0 sorry`, `0 axiom`, 100% 실시간 내보내기), **TLA+ 동시성 모델 30개**(`IndInv` 포함 `65` TLC 구성), **`$0` Sim-Lab 시나리오 32개**, `<1s` 정적 안전 래칫, **`$0.00` `cns sim-scale`**(`100 → 1,000 → 10,000` 에이전트 + 적응형 카오스), 실시간 3-컨테이너 Git 2.47.3 `reftable` Docker E2E. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [정형 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **네이티브 MCP, ACP 및 A2A 서버** | **`8`개 최소 권한 프로필에 걸친 `96`개 도구**(컴팩트 `20`개 기본값, `7`개 `primitives` 리드 프로필, 제한된 `14`개 클라우드 워커 프로필)를 뷰어 격리 캐싱(웜 읽기/검색 `<50ms`) 및 유한 배치 카드 생성(`cns_new_cards_batch`)과 함께 제공하는 제로 의존성 `stdio` 및 로컬 HTTP MCP 서버, 1-명령 `cns mcp setup`, `16`개 IDE/클라이언트 프리셋, **`9`개 제로 의존성 에이전트 프레임워크 어댑터**, 네이티브 `cns acp serve`, 그리고 루프백 **`cns a2a serve`** JSON-RPC 2.0 브리지. | [비서실장 MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 및 범용 상호운용 핸드북](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
+| **정형 검증 및 스트레스 테스트** | **Lean 4 증명 모듈 130개**(`1,116` 공개 / `1,320` 전체 정리, `0 sorry`, `0 axiom`, 100% 실시간 내보내기), **TLA+ 동시성 모델 30개**(`IndInv` 포함 `65` TLC 구성), **`$0` Sim-Lab 시나리오 32개**, `<1s` 정적 안전 래칫, **`$0.00` `cns sim-scale`**(`100 → 1,000 → 10,000` 에이전트 + 적응형 카오스), 실시간 3-컨테이너 Git 2.47.3 `reftable` Docker E2E. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [정형 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **네이티브 MCP, ACP 및 A2A 서버** | **`8`개 최소 권한 프로필에 걸친 `97`개 도구**(컴팩트 `20`개 기본값, `7`개 `primitives` 리드 프로필, 제한된 `14`개 클라우드 워커 프로필)를 뷰어 격리 캐싱(웜 읽기/검색 `<50ms`) 및 유한 배치 카드 생성(`cns_new_cards_batch`)과 함께 제공하는 제로 의존성 `stdio` 및 로컬 HTTP MCP 서버, 1-명령 `cns mcp setup`, `16`개 IDE/클라이언트 프리셋, **`9`개 제로 의존성 에이전트 프레임워크 어댑터**, 네이티브 `cns acp serve`, 그리고 루프백 **`cns a2a serve`** JSON-RPC 2.0 브리지. | [비서실장 MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A 및 범용 상호운용 핸드북](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
 | **공식 IDE 플러그인 및 안전 업그레이드** | **10개 IDE 생태계**에 충돌 없이 설치, 네이티브 `/cns*` 슬래시 명령어, 온디맨드 스킬(상시 컨텍스트 팽창 `0`), `cns ship-check` 비대화 린팅, `<5s` 비파괴 `--upgrade`. | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 플러그인 핸드북](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **로컬 GraphRAG 리콜 및 고속 검색** | 공개·비공개 워크스페이스 간 엄격한 프라이버시 파티셔닝을 갖춘 로컬 `0o600` SQLite FTS5 + 2-홉 그래프 리콜(`cns recall`) 및 즉시 카드 검색(`cns find`). | [지식 팩토리 핸드북](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [리콜 핸드북](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
 | **조합형 모듈, 블루프린트 및 스토리지 백엔드** | 제로 의존성 코어(`PyYAML` + Python 표준 라이브러리), 플러그형 Git/SQLite/플러그인 스토리지 백엔드, 암호화 S3/R2 레플리카 동기화(`cns replica`), 포터블 단일 네임스페이스 Kubernetes 설치(`cns deploy`), `8`개 선택형 도메인 모듈(Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), 재사용 YAML 블루프린트 및 **60개 운영 핸드북**. | [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [60개 핸드북](../../docs/handbooks/README.md) |

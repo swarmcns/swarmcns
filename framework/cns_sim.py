@@ -99,6 +99,7 @@ try:
     import cns_epic_split
     import cns_extensions
     import cns_finops
+    import cns_followon
     import cns_frontier
     import cns_hooks
     import cns_human_wait
@@ -114,6 +115,7 @@ try:
     import cns_privacy
     import cns_proof
     import cns_recall
+    import cns_recap
     import cns_reflex
     import cns_replica_router
     import cns_rewind
@@ -149,6 +151,7 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_epic_split,
         cns_extensions,
         cns_finops,
+        cns_followon,
         cns_frontier,
         cns_hooks,
         cns_human_wait,
@@ -164,6 +167,7 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_privacy,
         cns_proof,
         cns_recall,
+        cns_recap,
         cns_reflex,
         cns_replica_router,
         cns_rewind,
@@ -6254,6 +6258,205 @@ def _scenario_k8s_portable_deploy_and_security_gates(
     )
 
 
+def _scenario_recap_anti_yolo_and_session_finder(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Permanent $0 Sim-Lab #33: <=20-line 5-section recap, PRIV-06 non-oracle isolation,
+    Anti-YOLO blast-radius brief + custom 3rd-option reply, shipped-artifact FO-* auto-flush,
+    and FTS5 cross-session finder.
+    """
+    repo = _init_extended_git_repo(tmp_root / "recap_sim_repo", sim_home, repo_id="sim-recap")
+    (repo / "cns").mkdir(exist_ok=True)
+    _sim_store_write(
+        repo,
+        "cns/cns_repo_config.yaml",
+        "schema_version: 1\n"
+        "privacy:\n"
+        "  repo_posture: private_team\n"
+        "team:\n"
+        "  mode: solo\n",
+    )
+    _sim_store_write(repo, ".gitignore", ".cns-local/\n.cns-board/\n")
+
+    # Public active epic with adopted + rejected decisions and an active card.
+    ep_pub_dir = repo / "specs" / "EPIC_001_PUB"
+    epic_mod.init_epic(ep_pub_dir, "EPIC_001_PUB", "Auth Migration", light=False)
+    ep_pub = epic_mod.load_epic(ep_pub_dir)
+    epic_mod.new_card(ep_pub, "S1-01", "Switch tokens to RS256", "S1", owns_paths=["src/auth/tokens.py"])
+    epic_mod.claim_card(ep_pub, "S1-01", agent="sim-agent", session_id="sess-auth-pub")
+    _sim_store_write(
+        repo,
+        "specs/EPIC_001_PUB/_cns/DECISIONS.md",
+        "# Decisions\n\n"
+        "## D-20261231-01: Adopt RS256 token signing\n"
+        "Status: approved\n"
+        "Decided to rotate to RS256 for multi-service verification.\n\n"
+        "## D-20261231-02: Shared HS256 secret across services\n"
+        "Status: rejected\n"
+        "Rejected because leaking one verifier key compromises signing.\n",
+    )
+
+    # Completed epic that shipped plugins/herdr-swarmcns for FO-* auto-flush check.
+    ep_done_dir = repo / "specs" / "EPIC_002_HRD"
+    epic_mod.init_epic(ep_done_dir, "EPIC_002_HRD", "Herdr Cockpit Mod Integration", light=False)
+    ep_done = epic_mod.load_epic(ep_done_dir)
+    epic_mod.new_card(ep_done, "S1-01", "Ship Herdr v2 cockpit mod", "S1", owns_paths=["plugins/herdr-swarmcns/mod.py"])
+    epic_mod.claim_card(ep_done, "S1-01", agent="sim-agent")
+    epic_mod.release_card(ep_done, "S1-01", agent="sim-agent", status="done", note="Shipped")
+    _sim_store_write(
+        repo,
+        "specs/EPIC_002_HRD/_cns/EPIC.md",
+        "---\nid: EPIC_002_HRD\ntitle: Herdr Cockpit Mod Integration\nstatus: complete\n"
+        "scope: Ship plugins/herdr-swarmcns herdr-app integration\ncreated: '2026-12-20'\nupdated: '2026-12-30'\n---\n",
+    )
+
+    # Private epic for PRIV-06 non-oracle isolation verification.
+    ep_priv = repo / "internal" / "private" / "EPIC_003_PRV"
+    epic_mod.init_epic(ep_priv, "EPIC_003_PRV", "Top Secret Acquisition", light=False)
+    _sim_store_write(
+        repo,
+        "internal/private/EPIC_003_PRV/_cns/EPIC.md",
+        "---\nid: EPIC_003_PRV\ntitle: Top Secret Acquisition\nvisibility: local_private\n"
+        "scope_id: local_private\nstatus: active\ncreated: '2026-12-30'\nupdated: '2026-12-31'\n---\n",
+    )
+    _sim_store_write(
+        repo,
+        "internal/private/EPIC_003_PRV/_cns/STATE.md",
+        "# State\n\nSecret acquisition term sheet review.\n",
+    )
+
+    # Board posts + sessions for active workstreams and FTS5 cross-session finder.
+    cns_board.post_message(
+        repo,
+        from_agent="sim-agent",
+        kind="note",
+        to="@all",
+        message="Migrated RS256 JWKS verifier endpoint in auth session.",
+        epic="EPIC_001_PUB",
+        session_id="sess-auth-pub",
+    )
+    cns_board.post_message(
+        repo,
+        from_agent="priv-agent",
+        kind="note",
+        to="@owner",
+        message="Confidential merger diligence memo for secret acquisition.",
+        epic="EPIC_003_PRV",
+        session_id="sess-priv-merger",
+        scope_id="local_private",
+    )
+
+    # (a) <=20-line 5-section human recap + settled/rejected decisions.
+    recap = cns_recap.build_human_recap(repo, epic="EPIC_001_PUB", viewer=cns_storage.ViewerContext.public_only())
+    if not recap.get("found"):
+        return False, f"public recap not found: {recap!r}"
+    if int(recap.get("line_count") or 99) > 20:
+        return False, f"recap exceeded 20-line budget: {recap.get('line_count')} lines"
+    for sec_key in cns_recap.RECAP_SECTIONS:
+        if sec_key not in (recap.get("sections") or {}):
+            return False, f"recap missing required section {sec_key!r}"
+    md = str(recap.get("markdown") or "")
+    if "RS256" not in md or "HS256" not in md:
+        return False, f"recap did not include adopted/rejected decisions: {md!r}"
+
+    # (b) PRIV-06 non-oracle isolation across recap + finite gate.
+    priv_blocked = cns_recap.build_human_recap(
+        repo, epic="EPIC_003_PRV", viewer=cns_storage.ViewerContext.public_only(), exclude_private=True
+    )
+    if priv_blocked.get("found") is not False:
+        return False, f"private recap leaked existence to public viewer: {priv_blocked!r}"
+    if "Top Secret Acquisition" in json.dumps(priv_blocked) or "merger" in json.dumps(priv_blocked).lower():
+        return False, f"private recap leaked title/content to public viewer: {priv_blocked!r}"
+    gate_deny = cns_recap.evaluate_recap_and_brief_gate(False, True, True, True, False, True, True)
+    if gate_deny != "deny_private_viewer_isolation":
+        return False, f"gate failed privacy check: {gate_deny!r}"
+    gate_req = cns_recap.evaluate_recap_and_brief_gate(True, False, False, True, True, False, True)
+    if gate_req != "require_anti_yolo_brief":
+        return False, f"gate failed anti-yolo check: {gate_req!r}"
+
+    # (c) Anti-YOLO blast-radius brief + custom 3rd-option reply.
+    dec_shipped = cns_followon.add_followon(
+        repo,
+        kind="decision",
+        title="Publish plugins/herdr-swarmcns Herdr cockpit mod integration note",
+        summary="Follow-up note for plugins/herdr-swarmcns herdr-app integration",
+        severity="P3",
+        created_by="agent",
+    )
+    dec_crit = cns_followon.add_followon(
+        repo,
+        kind="decision",
+        title="Rotate production deploy secrets and .env tokens for auth cutover",
+        summary="Touches prod_deploy secrets and .env signing keys",
+        severity="P0",
+        created_by="agent",
+    )
+    # Age timestamps slightly so shipped-epic safeguard sees completed_epic_updated >= fo_created or complete status.
+    dec_shipped_id = str((dec_shipped.get("followon") or {}).get("id") or "")
+    dec_crit_id = str((dec_crit.get("followon") or {}).get("id") or "")
+    att = cns_attention.collect_owner_attention(repo, viewer=cns_storage.ViewerContext.local_cli())
+    crit_item = next(
+        (it for it in (att.get("categories", {}).get("decisions") or []) if dec_crit_id in str(it.get("id"))),
+        None,
+    )
+    if crit_item is None:
+        return False, f"critical decision {dec_crit_id} missing from attention hub: {att.get('categories', {}).get('decisions')!r}"
+    brief = crit_item.get("brief") or {}
+    flag_ids = {f.get("id") for f in (brief.get("blast_radius_flags") or [])}
+    if brief.get("risk_level") != "critical" or not ({"secrets", "prod_deploy"} & flag_ids):
+        return False, f"Anti-YOLO brief missed critical blast radius: {brief!r}"
+    if len(brief.get("context_lines") or []) < 1 or len(brief.get("options") or []) < 2 or not brief.get("custom_reply_prompt"):
+        return False, f"Anti-YOLO brief incomplete: {brief!r}"
+    custom_res = cns_attention.resolve_owner_attention_item(
+        repo,
+        crit_item["id"],
+        category="decisions",
+        action="custom",
+        note="Stage new keys in vault first, then roll out canary.",
+        actor="owner",
+    )
+    if not custom_res.get("ok") or custom_res.get("action") not in ("custom", "custom_reply"):
+        return False, f"custom 3rd-option reply failed: {custom_res!r}"
+
+    # (d) Shipped-artifact FO-* auto-flush (flushes shipped Herdr decision, keeps open unrelated decision).
+    dec_open = cns_followon.add_followon(
+        repo,
+        kind="decision",
+        title="Choose regional caching strategy for billing webhooks",
+        summary="Open architectural choice for future billing cache tier",
+        severity="P2",
+        created_by="agent",
+    )
+    dec_open_id = str((dec_open.get("followon") or {}).get("id") or "")
+    flush = cns_attention.flush_shipped_followon_decisions(repo, dry_run=False)
+    flushed_ids = {str(x.get("id") or "") for x in (flush.get("flushed") or [])}
+    if dec_shipped_id not in flushed_ids:
+        return False, f"shipped-artifact FO-* {dec_shipped_id} was not auto-flushed: {flush!r}"
+    if dec_open_id in flushed_ids:
+        return False, f"unrelated open FO-* {dec_open_id} was wrongly auto-flushed: {flush!r}"
+
+    # (e) Privacy-partitioned FTS5 cross-session finder.
+    pub_find = cns_recall.find_sessions(
+        repo, "RS256 JWKS verifier", viewer=cns_storage.ViewerContext.public_only(), exclude_private=True
+    )
+    pub_matches = pub_find.get("matches") or []
+    if not any("sess-auth-pub" in str(r.get("session_id") or "") or "EPIC_001_PUB" in str(r.get("epic_id") or "") for r in pub_matches):
+        return False, f"find_sessions missed public RS256 session: {pub_find!r}"
+    priv_find = cns_recall.find_sessions(
+        repo, "merger diligence acquisition", viewer=cns_storage.ViewerContext.public_only(), exclude_private=True
+    )
+    if priv_find.get("matches"):
+        return False, f"find_sessions leaked private session to public viewer: {priv_find!r}"
+
+    return (
+        True,
+        f"recap_lines={recap['line_count']}, priv_non_oracle=ok, brief_flags={sorted(flag_ids)}, "
+        f"custom_reply=ok, flushed={len(flushed_ids)}, fts5_finder=ok",
+    )
+
+
 def run_sim_lab(
     *,
     python_executable: str | None = None,
@@ -6269,13 +6472,14 @@ def run_sim_lab(
     ``suite="adaptive"`` runs the 6 adaptive orchestration, Lean 4 & pod-failover scenarios (6 total).
     ``suite="micro_swarm"`` runs the 6 micro-swarm, topology, replica-affinity, scale-advisor, reactive-board & SPI v1.4 scenarios (6 total).
     ``suite="k8s"`` runs the portable single-namespace K8s deploy, security gates, secret bootstrap & board directive scenario (1 total).
-    ``suite="all"`` runs core + extended + cloud + adaptive + micro_swarm + v2.19 platform + k8s (32 total).
+    ``suite="recap"`` runs the human /recap, Anti-YOLO brief, shipped FO-* flush & FTS5 session-finder scenario (1 total).
+    ``suite="all"`` runs core + extended + cloud + adaptive + micro_swarm + v2.19 platform + k8s + recap (33 total).
     ``suite="multi_silo"`` runs only ``multi_silo_substrate_isolation`` (1 scenario).
     """
     clean_suite = str(suite or "core").strip().lower()
-    if clean_suite not in ("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s"):
+    if clean_suite not in ("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s", "recap"):
         raise SimLabError(
-            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all, multi_silo, cloud, adaptive, micro_swarm, k8s"
+            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all, multi_silo, cloud, adaptive, micro_swarm, k8s, recap"
         )
     include_extended = clean_suite in ("extended", "all")
     include_cloud = clean_suite in ("cloud", "all")
@@ -6286,6 +6490,7 @@ def run_sim_lab(
     only_adaptive = clean_suite == "adaptive"
     only_micro_swarm = clean_suite == "micro_swarm"
     only_k8s = clean_suite == "k8s"
+    only_recap = clean_suite == "recap"
 
     py_exe = str(python_executable or sys.executable)
     t_total_start = time.monotonic()
@@ -6332,6 +6537,16 @@ def run_sim_lab(
                     "k8s_portable_deploy_and_security_gates",
                     "Portable K8s Deploy, Hostile Manifest Rejection, Secret Bootstrap, Symlink Staging & Board Directives",
                     lambda: _scenario_k8s_portable_deploy_and_security_gates(
+                        tmp_root, sim_home=sim_home
+                    ),
+                ),
+            ]
+        elif only_recap:
+            plan = [
+                (
+                    "recap_anti_yolo_and_session_finder",
+                    "Human /recap (<=20 lines), PRIV-06 Isolation, Anti-YOLO Briefs, Shipped FO-* Flush & FTS5 Session Finder",
+                    lambda: _scenario_recap_anti_yolo_and_session_finder(
                         tmp_root, sim_home=sim_home
                     ),
                 ),
@@ -6681,6 +6896,13 @@ def run_sim_lab(
                                 tmp_root, sim_home=sim_home
                             ),
                         ),
+                        (
+                            "recap_anti_yolo_and_session_finder",
+                            "Human /recap (<=20 lines), PRIV-06 Isolation, Anti-YOLO Briefs, Shipped FO-* Flush & FTS5 Session Finder",
+                            lambda: _scenario_recap_anti_yolo_and_session_finder(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
                     ]
                 )
 
@@ -6729,11 +6951,14 @@ def run_sim_lab(
     elif only_k8s:
         expected_count = 1
         suite_label = "k8s"
+    elif only_recap:
+        expected_count = 1
+        suite_label = "recap"
     elif only_adaptive:
         expected_count = 6
         suite_label = "adaptive"
     elif clean_suite == "all":
-        expected_count = 32
+        expected_count = 33
         suite_label = "all"
     elif include_extended:
         expected_count = 13
@@ -6895,8 +7120,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suite",
         default="core",
-        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s"),
-        help="Scenario suite to run: core (7 scenarios, default), extended (13), all (32), multi_silo (1), cloud (2), adaptive (6), micro_swarm (6), or k8s (1).",
+        choices=("core", "extended", "all", "multi_silo", "cloud", "adaptive", "micro_swarm", "k8s", "recap"),
+        help="Scenario suite to run: core (7 scenarios, default), extended (13), all (33), multi_silo (1), cloud (2), adaptive (6), micro_swarm (6), k8s (1), or recap (1).",
     )
     parser.add_argument(
         "--live-llm",

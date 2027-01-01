@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 76e95206567b41520dd59e0fb92ce37a73271c1fa3cb35d276ebe6ab654111d5 -->
+<!-- cns-i18n-source-sha256: ff41ce9d2baeb5091b874af694e1086e10b297ba10e40092352c2367067e0365 -->
 # SwarmCNS™ 빠른 시작 (2분 — `v2.19.1`)
 
 > [!TIP]
@@ -30,6 +30,23 @@
 ## 1. 방법 A: 코딩 에이전트를 통한 자동 설정 (권장)
 
 저장소의 격리된 사본에서 진행하는 **100% 되돌릴 수 있는 드라이런(Dry Run)**부터 **신규** 또는 **기존** 저장소의 전체 설정까지 원하는 수준을 선택하세요. Git 저장소 내부에서 **아무** AI 코딩 에이전트(**Antigravity, Claude Code, Codex, Grok Build (구 Cursor), Windsurf, Gemini CLI**)를 열고 아래 한 줄을 붙여넣으세요:
+
+### 60초 일회용 저장소 체험 *(위험 제로, 끝나면 삭제)*
+
+임시 폴더에서 `cns init` -> `cns recap` -> `cns attention` -> `cns find-session`을 체험하고 끝나면 폴더만 삭제하세요 ([프롬프트](../../instructions/DISPOSABLE_60S_TRIAL_PROMPT.md)):
+
+```sh
+mkdir -p /tmp/cns-60s-trial && cd /tmp/cns-60s-trial && git init -b main
+echo "# Disposable Trial" > README.md && git add README.md && git commit -m "init"
+cns init --repo .
+cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "API Auth Refresh"
+cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Switch tokens to RS256"
+cns followon add --kind decision --title "Rotate prod .env signing keys for RS256 cutover" --severity P0
+cns recap --epic specs/EPIC_001_APP
+cns attention
+cns find-session "RS256"
+cd ~ && rm -rf /tmp/cns-60s-trial
+```
 
 ### 내 저장소에서 위험 부담 없이 드라이런 해보기 *(100% 되돌릴 수 있음)*
 
@@ -328,9 +345,9 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 | **`readonly`** | `51`개 도구 | 상태, `PRIV-06` 안전 클라우드 브리프(`cns_cloud_brief`), 에픽 간 프리플라이트 정합성(`cns_preflight_check`), 다음 배치 트리아지(`cns_next_batch`), 백그라운드 체인 상태(`cns_chain_status`), 후속 원장(`cns_followon_list`), 로컬 전략 다이제스트(`cns_strategy_digest`), 앰비언트 피어 상태(`cns_ambient_status`), OpenAPI 스펙 목록(`cns_openapi_list`), 업스트림 드리프트 레이더(`cns_upstream_status`), 원콜 Autopilot 다이제스트(`cns_autopilot_report`), 준비 대기열, 카드 읽기, `O(N)` GraphRAG 메모리 검색(`cns_recall_related`), 백로그 정리·일괄 미리보기 및 자가 하우스키핑 드라이런 계획(`cns_backlog_hygiene`, `cns_bulk_preview`, `cns_housekeep_plan`), 워크트리 레이스 및 병합 감사 상태(`cns_worktree_race_status`, `cns_merge_audit`), 페르소나/팀/워크플로 점검(`cns_personas_catalog`, `cns_teams_list`, `cns_workflows_list`, `cns_workflow_plan`), 모델 라우터 및 스킬 카탈로그 상태(`cns_models_status`, `cns_skills_catalog_search`), 교차 저장소 상태(`cns_cross_repo_status`), `L0..L4` 점검(`cns_mandate_check_change`), Autopilot/반응 트리/스킬 상태, PR 증명 게이트(`cns_check_pr_proof`), 연결된 워크트리 점검, FinOps 리더보드, 더티 워크트리 Diff, 검색, 보드 스냅샷, 신뢰/사용량 점검, 규칙/센티널/오케스트레이터 틱, 웹훅 상태, PII가 마스킹된 `cns_ops_due` 및 프라이버시 필터링된 `8`개의 `cns://` 리소스. |
 | **`owner_readonly`** | `51`개 도구 | 동일한 `51`개 읽기 전용 도구에 더해 루프백 HTTP MCP(`cns mcp serve --transport http`, 토큰별 `allowed_scopes`)를 통한 원격 개인 비서용 소유자 승인 프라이빗 스트림 읽기 접근을 제공합니다. |
 | **`inbox_only`** | `2`개 도구 | 블라인드 수신(`cns_intake_add`) 및 작성자 한정 해결 종료(`cns_intake_resolve`, `inbox_intake` 계층) — 외부 이메일 브리지, `support@swarmcns.ai` 백오피스, Google Workspace Gemini, 소셜/Slack/Discord 봇 전용이며 모든 `read`, `cos_write`, `execution_claim` 및 `resources/list` 접근을 거부합니다. |
-| **`cos`** *(플러그인 프리셋)* | `93`개 도구 | 격리 수신 및 종료(`cns_intake_add`, `cns_intake_resolve`), 후속 작업 생성 및 트리아지(`cns_followon_add`, `cns_followon_resolve`), 카드 상태 전환(`cns_card_status`), 앰비언트 충돌 어디서나 해결(`cns_ambient_conflict_resolve`), 거버넌스 OpenAPI 호출(`cns_openapi_call`), 격리된 외부 스킬 제안(`cns_skills_propose_external`), 카드/버그/코멘트, 원자적 백로그 승격(`cns_promote_card`), 선택적 `$0` 자가 하우스키핑(`cns_housekeep_run`), 워크트리 GC(`cns_worktree_gc`), 초기화 전 보관 되감기(`cns_rewind_card`), 가역적 카드 보관함/휴지통(`cns_card_archive`/`unarchive`/`trash`/`restore`), `<= 5s` 전역 킬 스위치(`cns_kill_switch_trigger`), 정책 제안, `DEC-*` 해결, `wait-human`, `$0` 회신 초안 및 이메일 작업, 소유자 수신함 지시, 보드 게시, 일시정지/재개, 센티널, 충돌 조정, 회의론자 QA 및 체크포인트 추가. |
+| **`cos`** *(플러그인 프리셋)* | `94`개 도구 | 격리 수신 및 종료(`cns_intake_add`, `cns_intake_resolve`), 후속 작업 생성 및 트리아지(`cns_followon_add`, `cns_followon_resolve`), 카드 상태 전환(`cns_card_status`), 앰비언트 충돌 어디서나 해결(`cns_ambient_conflict_resolve`), 거버넌스 OpenAPI 호출(`cns_openapi_call`), 격리된 외부 스킬 제안(`cns_skills_propose_external`), 카드/버그/코멘트, 원자적 백로그 승격(`cns_promote_card`), 선택적 `$0` 자가 하우스키핑(`cns_housekeep_run`), 워크트리 GC(`cns_worktree_gc`), 초기화 전 보관 되감기(`cns_rewind_card`), 가역적 카드 보관함/휴지통(`cns_card_archive`/`unarchive`/`trash`/`restore`), `<= 5s` 전역 킬 스위치(`cns_kill_switch_trigger`), 정책 제안, `DEC-*` 해결, `wait-human`, `$0` 회신 초안 및 이메일 작업, 소유자 수신함 지시, 보드 게시, 일시정지/재개, 센티널, 충돌 조정, 회의론자 QA 및 체크포인트 추가. |
 | **`primitives`** | `7`개 도구 | 자율 리드를 위한 경량 프로필(`cns_claim`, `cns_release`, `cns_frontier_status`, `cns_recall_related`, `cns_check_pr_proof`, `cns_request_human_permission`, `cns_usage_record`). |
-| **`full`** | `96`개 도구 | `cns_claim`과 `cns_release` 추가; 형식화된 `effect_class` 및 `outcome_state` 메타데이터와 함께 모든 안전·헌법·할당량 게이트를 적용하며, `HUMAN_ONLY_ESCAPE_TOOLS`는 `8`개 프로필 모두에서 거부됩니다. |
+| **`full`** | `97`개 도구 | `cns_claim`과 `cns_release` 추가; 형식화된 `effect_class` 및 `outcome_state` 메타데이터와 함께 모든 안전·헌법·할당량 게이트를 적용하며, `HUMAN_ONLY_ESCAPE_TOOLS`는 `8`개 프로필 모두에서 거부됩니다. |
 | **`cloud_worker`** | `14`개 도구 | 원격 클라우드 워커용 최소 권한 HTTP MCP 프로필(`cns_cloud_brief` 포함 읽기 `10`개 + gitignore 영역 협업/텔레메트리 쓰기 `4`개; 호스트 워크트리 변경 불가, `local_private` 무조건 거부, 필수 만료 시간 및 카드 연동 자동 폐기). |
 
 - **엄격한 비-Autopilot 제로-택스(Zero-Tax) 기본값 + 선택적 거버넌스:** `/cns-govern` 또는 `cns/mandates.yaml`로 활성화하기 전까지 SwarmCNS는 거버넌스 부담이나 `DOC-19` 알림을 전혀 발생시키지 않습니다(활성화 시 에이전트 불변 `Layer 0.5` 기본 SwarmCNS AI 헌법, 9개 위임 템플릿, 8개 단조 다이얼 및 인과적 의사결정 롤백이 적용됨). [자율 프로젝트 수명 주기 핸드북](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)을 참조하세요.

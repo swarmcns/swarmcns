@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 76e95206567b41520dd59e0fb92ce37a73271c1fa3cb35d276ebe6ab654111d5 -->
+<!-- cns-i18n-source-sha256: ff41ce9d2baeb5091b874af694e1086e10b297ba10e40092352c2367067e0365 -->
 
 # Inicio rápido de SwarmCNS™ (2 minutos — `v2.19.1`)
 
@@ -34,6 +34,23 @@
 ## 1. Opción A: Configuración automatizada con tu agente de programación (Recomendado)
 
 Elige tu nivel de comodidad — desde una **prueba en seco 100 % reversible** sobre una copia aislada de tu repositorio hasta una configuración completa en un repositorio **nuevo** o **existente**. Abre **cualquier** agente de programación de IA (**Antigravity, Claude Code, Codex, Grok Build (antes Cursor), Windsurf o Gemini CLI**) dentro de tu repositorio Git y pega una línea:
+
+### Prueba Desechable de 60 Segundos *(Cero Riesgo, borra al terminar)*
+
+Prueba `cns init` -> `cns recap` -> `cns attention` -> `cns find-session` en una carpeta temporal y bórrala sin dejar rastro ([Prompt](../../instructions/DISPOSABLE_60S_TRIAL_PROMPT.md)):
+
+```sh
+mkdir -p /tmp/cns-60s-trial && cd /tmp/cns-60s-trial && git init -b main
+echo "# Disposable Trial" > README.md && git add README.md && git commit -m "init"
+cns init --repo .
+cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "API Auth Refresh"
+cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Switch tokens to RS256"
+cns followon add --kind decision --title "Rotate prod .env signing keys for RS256 cutover" --severity P0
+cns recap --epic specs/EPIC_001_APP
+cns attention
+cns find-session "RS256"
+cd ~ && rm -rf /tmp/cns-60s-trial
+```
 
 ### Prueba en seco sin riesgo sobre tu propio repositorio *(100 % reversible)*
 
@@ -332,9 +349,9 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 | **`readonly`** | `51` herramientas | Estado, briefs en la nube seguros con `PRIV-06` (`cns_cloud_brief`), resolución de frescura de `source_id` exportados (`cns_resolve_source_id`), coherencia preflight entre épicas (`cns_preflight_check`), triaje del siguiente lote (`cns_next_batch`), estado de cadenas en segundo plano (`cns_chain_status`), registro de seguimientos (`cns_followon_list`), resumen estratégico local (`cns_strategy_digest`), estado ambiental entre chats (`cns_ambient_status`), lista de specs OpenAPI (`cns_openapi_list`), radar de deriva upstream (`cns_upstream_status`), resúmenes Autopilot en una llamada (`cns_autopilot_report`), cola lista, lectura de tarjetas, memoria GraphRAG `O(N)` (`cns_recall_related`), higiene de backlog, previsualización masiva y plan de autolimpieza en dry-run (`cns_backlog_hygiene`, `cns_bulk_preview`, `cns_housekeep_plan`), estado de carreras de worktree y auditoría de merge (`cns_worktree_race_status`, `cns_merge_audit`), inspección de personas/equipos/flujos (`cns_personas_catalog`, `cns_teams_list`, `cns_workflows_list`, `cns_workflow_plan`), estado del enrutador de modelos y catálogo de skills (`cns_models_status`, `cns_skills_catalog_search`), estado entre repos (`cns_cross_repo_status`), comprobación `L0..L4` (`cns_mandate_check_change`), estado de Autopilot/Reflex/Skills, puerta de prueba de PR (`cns_check_pr_proof`), inspección de worktrees vinculados, tabla FinOps, diffs de worktrees sucios, búsqueda, instantánea del tablero, comprobaciones de confianza/uso, ciclos de reglas/centinelas/orquestador, estado de webhooks, `cns_ops_due` con PII redactada y `8` recursos `cns://` filtrados por privacidad. |
 | **`owner_readonly`** | `51` herramientas | Las mismas `51` herramientas de solo lectura más acceso autorizado por el propietario a flujos privados para asistentes personales remotos por HTTP MCP en loopback (`cns mcp serve --transport http` con intersección `allowed_scopes` por token; predeterminado `["public"]`). |
 | **`inbox_only`** | `2` herramientas | Entrada ciega (`cns_intake_add`) y cierre limitado al creador (`cns_intake_resolve`) para puentes de correo externos, oficina privada `support@swarmcns.ai`, flujos de Workspace Gemini y bots sociales/Slack/Discord; deniega todo `read`, `cos_write`, `execution_claim` y `resources/list`. |
-| **`cos`** *(preajuste de plugin)* | `93` herramientas | Añade entrada y cierre en cuarentena (`cns_intake_add`, `cns_intake_resolve`), creación y triaje de seguimientos (`cns_followon_add`, `cns_followon_resolve`), transición de estado de tarjetas (`cns_card_status`), resolución en cualquier lugar de conflictos ambientales (`cns_ambient_conflict_resolve`), llamadas OpenAPI gobernadas (`cns_openapi_call`), propuestas externas en cuarentena (`cns_skills_propose_external`), tarjetas/errores/comentarios, promoción atómica (`cns_promote_card`), autolimpieza opcional `$0` (`cns_housekeep_run`), GC de worktrees (`cns_worktree_gc`), reversión con archivo previo al reinicio (`cns_rewind_card`), archivo/papelera reversibles (`cns_card_archive`/`unarchive`/`trash`/`restore`), kill-switch global `<= 5s` (`cns_kill_switch_trigger`), propuestas de política, resolución `DEC-*`, `wait-human`, borradores de respuesta `$0` y acciones de correo, directivas en Owner Inbox, publicaciones en tablero, pausa/reanudación, centinelas, adjudicación de conflictos, QA Skeptic y puntos de control. |
+| **`cos`** *(preajuste de plugin)* | `94` herramientas | Añade entrada y cierre en cuarentena (`cns_intake_add`, `cns_intake_resolve`), creación y triaje de seguimientos (`cns_followon_add`, `cns_followon_resolve`), transición de estado de tarjetas (`cns_card_status`), resolución en cualquier lugar de conflictos ambientales (`cns_ambient_conflict_resolve`), llamadas OpenAPI gobernadas (`cns_openapi_call`), propuestas externas en cuarentena (`cns_skills_propose_external`), tarjetas/errores/comentarios, promoción atómica (`cns_promote_card`), autolimpieza opcional `$0` (`cns_housekeep_run`), GC de worktrees (`cns_worktree_gc`), reversión con archivo previo al reinicio (`cns_rewind_card`), archivo/papelera reversibles (`cns_card_archive`/`unarchive`/`trash`/`restore`), kill-switch global `<= 5s` (`cns_kill_switch_trigger`), propuestas de política, resolución `DEC-*`, `wait-human`, borradores de respuesta `$0` y acciones de correo, directivas en Owner Inbox, publicaciones en tablero, pausa/reanudación, centinelas, adjudicación de conflictos, QA Skeptic y puntos de control. |
 | **`primitives`** | `7` herramientas | Perfil ligero para líderes autónomos con las 7 herramientas centrales (`cns_claim`, `cns_release`, `cns_frontier_status`, `cns_recall_related`, `cns_check_pr_proof`, `cns_request_human_permission`, `cns_usage_record`). |
-| **`full`** | `96` herramientas | Añade `cns_claim` y `cns_release`; metadatos tipados `effect_class` y `outcome_state` con todas las puertas de seguridad, constitucionales y de cuota aplicadas y `HUMAN_ONLY_ESCAPE_TOOLS` denegadas en los `8` perfiles. |
+| **`full`** | `97` herramientas | Añade `cns_claim` y `cns_release`; metadatos tipados `effect_class` y `outcome_state` con todas las puertas de seguridad, constitucionales y de cuota aplicadas y `HUMAN_ONLY_ESCAPE_TOOLS` denegadas en los `8` perfiles. |
 | **`cloud_worker`** | `14` herramientas | Perfil HTTP MCP de privilegios mínimos para workers remotos en la nube (`10` de lectura incl. `cns_cloud_brief` + `4` escrituras de coordinación/telemetría ignoradas por Git; cero mutaciones del árbol anfitrión, `local_private` denegado incondicionalmente y revocación automática ligada a la tarjeta). |
 
 - **Valor predeterminado Zero-Tax sin Autopilot + Gobernanza opcional:** SwarmCNS no añade sobrecarga de gobernanza ni avisos `DOC-19` hasta que optas por activarla con `/cns-govern` o `cns/mandates.yaml` (respaldado por la Constitución de IA por defecto de `Layer 0.5` inmutable para agentes, 9 plantillas de mandato, 8 diales monotónicos y Causal Decision Rollback). Consulta el [Manual del Ciclo de Vida Autónomo del Proyecto](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md).

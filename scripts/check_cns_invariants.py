@@ -8181,6 +8181,112 @@ def check_v220_epic079_k8s_ratchets(
         )
 
 
+def check_v220_epic080_recap_and_brief_ratchet(
+    errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
+    ast_cache: dict[pathlib.Path, ast.Module] | None = None,
+) -> None:
+    """Enforce v2.20.0 EPIC_080_RCP offline purity, skill parity, Lean #130, Sim-Lab #33 & trial doc."""
+    # (a) framework/cns_recap.py offline purity (zero network/subprocess imports).
+    recap_py = repo_root / "framework" / "cns_recap.py"
+    banned_roots = frozenset(
+        {"urllib", "http", "socket", "requests", "httpx", "ssl", "aiohttp", "ftplib", "smtplib", "subprocess"}
+    )
+    if not recap_py.is_file():
+        errors.append("v2.20.0 recap ratchet violation: missing framework/cns_recap.py")
+    else:
+        try:
+            tree = _parsed_ast(recap_py, ast_cache=ast_cache)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        root = alias.name.split(".", 1)[0]
+                        if root in banned_roots:
+                            errors.append(
+                                f"v2.20.0 recap ratchet violation: framework/cns_recap.py:{node.lineno} "
+                                f"imports banned module {alias.name!r}"
+                            )
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    root = node.module.split(".", 1)[0]
+                    if root in banned_roots:
+                        errors.append(
+                            f"v2.20.0 recap ratchet violation: framework/cns_recap.py:{node.lineno} "
+                            f"imports from banned module {node.module!r}"
+                        )
+        except SyntaxError as exc:
+            errors.append(f"v2.20.0 recap ratchet syntax error in framework/cns_recap.py: {exc}")
+
+    # (b) 4 identical cns-recap/SKILL.md skill bundles.
+    skill_paths = [
+        repo_root / ".agents" / "skills" / "cns-recap" / "SKILL.md",
+        repo_root / "plugins" / "agent-plugin" / "skills" / "cns-recap" / "SKILL.md",
+        repo_root / "plugins" / "antigravity-swarmcns" / "skills" / "cns-recap" / "SKILL.md",
+        repo_root / "plugins" / "claude-swarmcns" / "skills" / "cns-recap" / "SKILL.md",
+    ]
+    skill_texts: list[tuple[str, str]] = []
+    for sp in skill_paths:
+        rel_sp = _rel(sp, repo_root)
+        if not sp.is_file():
+            errors.append(f"v2.20.0 recap ratchet violation: missing {rel_sp}")
+        else:
+            skill_texts.append((rel_sp, sp.read_text(encoding="utf-8")))
+    if len(skill_texts) == 4:
+        ref_rel, ref_txt = skill_texts[0]
+        for rel_sp, txt in skill_texts[1:]:
+            if txt != ref_txt:
+                errors.append(
+                    f"v2.20.0 recap ratchet violation: {rel_sp} differs from {ref_rel}"
+                )
+
+    # (c) Lean 4 #130 live export registration & 0 sorry / 0 axiom.
+    lean_file = repo_root / "formal" / "lean" / "CnsFormal" / "RecapAndBriefGateMatrix.lean"
+    lean_root = repo_root / "formal" / "lean" / "CnsFormal.lean"
+    lean_exp = repo_root / "scripts" / "export_cns_tables_to_lean.py"
+    if not lean_file.is_file():
+        errors.append(
+            "v2.20.0 recap formal ratchet violation: missing formal/lean/CnsFormal/RecapAndBriefGateMatrix.lean"
+        )
+    else:
+        lt = lean_file.read_text(encoding="utf-8", errors="replace")
+        if re.search(r"\bsorry\b|\badmit\b|\baxiom\b", lt):
+            errors.append(
+                "v2.20.0 recap formal ratchet violation: RecapAndBriefGateMatrix.lean contains sorry/admit/axiom"
+            )
+        if "theorem table_matches_model" not in lt:
+            errors.append(
+                "v2.20.0 recap formal ratchet violation: RecapAndBriefGateMatrix.lean missing theorem table_matches_model"
+            )
+    if not lean_root.is_file() or "import CnsFormal.RecapAndBriefGateMatrix" not in lean_root.read_text(
+        encoding="utf-8", errors="replace"
+    ):
+        errors.append(
+            "v2.20.0 recap formal ratchet violation: formal/lean/CnsFormal.lean missing import CnsFormal.RecapAndBriefGateMatrix"
+        )
+    if not lean_exp.is_file() or '"CnsFormal/RecapAndBriefGateMatrix.lean"' not in lean_exp.read_text(
+        encoding="utf-8", errors="replace"
+    ):
+        errors.append(
+            "v2.20.0 recap formal ratchet violation: scripts/export_cns_tables_to_lean.py missing RecapAndBriefGateMatrix.lean export"
+        )
+
+    # (d) Sim-Lab #33 registration.
+    sim_py = repo_root / "framework" / "cns_sim.py"
+    if not sim_py.is_file() or "recap_anti_yolo_and_session_finder" not in sim_py.read_text(
+        encoding="utf-8", errors="replace"
+    ):
+        errors.append(
+            "v2.20.0 recap ratchet violation: framework/cns_sim.py missing recap_anti_yolo_and_session_finder"
+        )
+
+    # (e) 60-second disposable repo trial prompt presence.
+    trial_doc = repo_root / "instructions" / "DISPOSABLE_60S_TRIAL_PROMPT.md"
+    if not trial_doc.is_file():
+        errors.append(
+            "v2.20.0 recap ratchet violation: missing instructions/DISPOSABLE_60S_TRIAL_PROMPT.md"
+        )
+
+
 def main() -> int:
     errors: list[str] = []
     ast_cache: dict[pathlib.Path, ast.Module] = {}
@@ -8242,6 +8348,7 @@ def main() -> int:
     check_v218_epic076_ratchets(errors, ast_cache=ast_cache)
     check_v219_epic077_ratchets(errors, ast_cache=ast_cache)
     check_v220_epic079_k8s_ratchets(errors, ast_cache=ast_cache)
+    check_v220_epic080_recap_and_brief_ratchet(errors, ast_cache=ast_cache)
     check_v217_undefined_globals_ratchet(errors, ast_cache=ast_cache)
     check_no_hardcoded_cns_version_fallbacks(errors, ast_cache=ast_cache)
     check_v1100_release_doc_and_formal_guards(errors)

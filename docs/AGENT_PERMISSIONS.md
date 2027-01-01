@@ -34,6 +34,7 @@ Choose between a **Full SwarmCNS CLI** allowlist for coordinators and a **Narrow
 | :--- | :--- | :--- |
 | **Full SwarmCNS CLI (local repo)** | `python cns/epic.py`, `python3 cns/epic.py`, `<env>/bin/python cns/epic.py` | Swarm coordinators and solo developers running `ready`, `claim`, `release`, `checkpoint`, `validate`, and `board`. |
 | **Global Trusted CLI (external / multi-user repos)** | `~/.cns/bin/cns` | Inspecting third-party checkouts or joined multi-user Metaswarms without running repo-local Python ([Security Model](../SECURITY.md)). |
+| **Read-Only SwarmCNS CLI (safe recall & recap)** | `cns recap`, `cns find-session`, `cns attention`, `cns recall` | Instant `<= 20`-line 5-section context recap, `<50ms` local FTS5 session finder, Anti-YOLO decision brief review, and read-only GraphRAG lookup with zero repo mutations. |
 | **Narrow Board-Only Subset** | `python3 cns/epic.py board`, `python3 cns/epic.py status`, `python3 cns/epic.py claim`, `python3 cns/epic.py release` | Least-privilege setups where you only want auto-approval for claiming cards and cross-session board coordination (pair with `python` or `<env>/bin/python` variants as needed). |
 | **Read-Only Git Inspection** | `git status`, `git diff`, `git log` | Safe dirty-tree checks before editing or releasing work. |
 

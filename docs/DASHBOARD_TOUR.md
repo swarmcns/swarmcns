@@ -87,7 +87,7 @@ When `1` or `2` optional modules are enabled (such as **Orchestration**), SwarmC
 
 ## Kanban Board & Universal Card Actions
 
-On large indexed repositories (`git_indexed` / `federated_refs`), Kanban automatically enables **Virtualized Kanban** rendering and **3-level Hierarchy Zoom** alongside a **Paced Digest & 200-row Ring Buffer** on Board & Swarms so hundreds of active cards remain responsive without DOM bloat.
+On large indexed repositories (`git_indexed` / `federated_refs`), Kanban automatically enables **Virtualized Kanban** rendering and **3-level Hierarchy Zoom** alongside a **Paced Digest & 200-row Ring Buffer** on Board & Swarms so hundreds of active cards remain responsive without DOM bloat. First-load hydration pulls the lightweight active-first `GET /api/kanban.json` endpoint immediately while full snapshot indexing finishes silently in the background; on **Graphs**, switching to **All Epics** preserves your chosen view mode and offers an opt-in button for Hyperscale Canvas / Macro View instead of switching automatically.
 
 ![SwarmCNS Dashboard Kanban](images/dashboard-kanban.png)
 
@@ -194,7 +194,7 @@ On default solo repositories with no recent bursts, no custom `cns/topology.yaml
 
 ## Unified Owner Attention Drawer, Human Inbox & Two-Way Chat/Board Parity
 
-Click **Attention** in the top bar (or the **Needs Your Attention** banner on Overview) to inspect all 5 owner-needed queues in one place (**Direct to You**, **Action Approvals**, **Owner Inbox**, **Open Decisions**, and **Awaiting Owner**). Answer, drop, or open any decision in Chat directly inside the drawer — changes sync immediately to the board and IDE chat hooks, while `cns gc --shipped --apply` automatically flushes shipped and expired decisions.
+Click **Recap** in the top bar (or open any chip in the **Active Workstreams** strip on Overview) for a strict `<= 20`-line 5-section context brief (**Goal**, **Key Decisions & Settled Battles**, **Open Questions & Critical Risks**, **Artifacts & Code Touched**, **Current Frontier / Exact Next Move**), plus inline **Find Session** local FTS5 search (`<50ms`, `GET /api/sessions/find`). Click **Attention** in the top bar (or the **Needs Your Attention** banner on Overview) to inspect all 5 owner-needed queues in one place (**Direct to You**, **Action Approvals**, **Owner Inbox**, **Open Decisions**, and **Awaiting Owner**) with deterministic **Anti-YOLO blast-radius flags** (`secrets`, `prod_deploy`, `destructive_delete`, `public_visibility`, `iam_auth`, `billing_spend`, `schema_migration`, `external_comms`), 2-line context, structured options, and an explicit **Custom / 3rd Option** reply input. Changes sync immediately to the board and IDE chat hooks, while `cns gc --shipped --apply` automatically flushes shipped and expired decisions.
 
 ![SwarmCNS Dashboard Unified Owner Attention Drawer](images/dashboard-attention-drawer.png)
 

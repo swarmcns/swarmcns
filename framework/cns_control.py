@@ -5006,6 +5006,18 @@ def _local_grounded_chat(
             "writable": writable,
         }
 
+    if re.search(r"(?:/recap\b|\bcns\s+recap\b|\bcns_recap\b|anti[-_\s]?yolo|blast[-_\s]?radius|find-session|recall\s+--sessions|disposable\s+(?:60|repo)\s+trial|60[- ]?second\s+trial|recapandbriefgatematrix|handbook\s*#?\s*61)", low):
+        return {
+            "reply": (
+                f"**Human `/recap`, Anti-YOLO Decision Briefs & Cross-Session Finder (`v{CNS_VERSION}`, `framework/cns_recap.py`, `framework/cns_attention.py`, `framework/cns_recall.py`):**\n"
+                "- **Instant `<= 20`-Line `/recap` (`cns recap`, MCP `cns_recap`, `GET /api/recap`, `#recapDrawer`):** Offline pure-stdlib summary across 5 sections (**Goal**, **Key Decisions & Settled Battles**, **Open Questions & Critical Risks**, **Artifacts & Code Touched**, **Current Frontier / Exact Next Move**). Supports `--epic`, `--session`, `--workstream`, `--full`, and `--exclude-private` with strict `PRIV-06` non-oracle isolation (`core=20` frozen; **`97` total MCP tools**, **`52/52/2/7/14/20/94/97`**).\n"
+                "- **Anti-YOLO Decision Briefs & Custom 3rd Option:** Every Owner Attention item includes 2 context lines, 8 deterministic blast-radius flags (`secrets`, `destructive_delete`, `prod_deploy`, `public_visibility`, `iam_auth`, `billing_spend`, `schema_migration`, `external_comms`), risk escalation (`critical|high|medium|low`), options that never blindly recommend approve on high/critical items, and custom replies via `cns attention --resolve <ID> --action custom --note \"<instruction>\"`. `cns gc --shipped --apply` auto-flushes unlinked `FO-*` decisions matching completed epics.\n"
+                "- **Fast Cross-Session Finder (`cns find-session`, `cns recall --sessions`, `GET /api/sessions/find`):** Searches privacy-partitioned local SQLite FTS5 (`session_fts_public` / `session_fts_private`, `0o600`, `LIKE` fallback) in `<50ms` to answer *\"which chat did I do X in?\"* without leaking private sessions.\n"
+                "- **60-Second Disposable Repo Trial & Formal Proofs:** Try `instructions/DISPOSABLE_60S_TRIAL_PROMPT.md` in `/tmp` (`git init`, `cns init`, 1 decision + 1 task, `cns recap`, `cns attention`, `cns find-session`, delete folder — zero risk). Backed by Lean 4 `#130` (`RecapAndBriefGateMatrix.lean`, `128` states, `9` theorems, `0 sorry`), `$0` Sim-Lab `#33` (`cns sim-lab --suite recap`, `33/33` in `--suite all`), and **Handbook `#61`** (`HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS_HANDBOOK.md`)."
+            ),
+            "provider": "local",
+            "model": "builtin-qa",
+        }
     if re.search(r"\b(?:cns\s+deploy|kubernetes|k8s|helm\s+chart|helm\s+upgrade|init-secrets|build-and-push-acr|k8s_pod_proxy|k8sdeploygatematrix|cnsk8ssecretbootstraplock|handbook\s*#?\s*60)\b", low):
         return {
             "provider": "local",
@@ -5304,7 +5316,7 @@ def _local_grounded_chat(
             "provider": "local",
             "reply": (
                 f"**SwarmCNS v{CNS_VERSION} Sim-Lab, Adaptive Suite, Holdout Scenarios & Typed Personas (`cns sim-lab`):**\n"
-                "- **Simulation Lab:** Run `cns sim-lab` (`--suite core|extended|all|multi_silo|cloud|adaptive|micro_swarm|k8s`) to exercise multi-agent workflows, `wake_on:` triggers, cloud workers, micro-swarms/topologies/replica affinity/scale-advisor/reactive-board/SPI-v1.4 (`6` scenarios), self-org/hooks/attention (`3` scenarios), Kubernetes deploy gates (`1` scenario), and handoff contracts against deterministic **Holdout Scenarios** at `$0.00` (`32/32` total via `--suite all`). `cns sim-lab --suite adaptive` runs `6` scenarios (incl. real `lake` Lean 4 proof campaign, pod failover chaos, 2,400 depth-10 `cortex_subtasks`, epistemic percolation, bandits, and `epic split` chaos; backed by `129` Lean 4 modules / `30` TLA+ models — see `docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md` and `docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md`).\n"
+                "- **Simulation Lab:** Run `cns sim-lab` (`--suite core|extended|all|multi_silo|cloud|adaptive|micro_swarm|k8s|recap`) to exercise multi-agent workflows, `wake_on:` triggers, cloud workers, micro-swarms/topologies/replica affinity/scale-advisor/reactive-board/SPI-v1.4 (`6` scenarios), self-org/hooks/attention (`3` scenarios), Kubernetes deploy gates (`1` scenario), human `/recap` / Anti-YOLO / FTS5 session finder (`1` scenario), and handoff contracts against deterministic **Holdout Scenarios** at `$0.00` (`33/33` total via `--suite all`). `cns sim-lab --suite adaptive` runs `6` scenarios (incl. real `lake` Lean 4 proof campaign, pod failover chaos, 2,400 depth-10 `cortex_subtasks`, epistemic percolation, bandits, and `epic split` chaos; backed by `130` Lean 4 modules / `30` TLA+ models — see `docs/handbooks/ADAPTIVE_ORCHESTRATION_AND_METACOGNITION_HANDBOOK.md`, `docs/handbooks/SELF_ORG_HOOKS_AND_ATTENTION_HANDBOOK.md`, and `docs/handbooks/HUMAN_RECAP_AND_ANTI_YOLO_BRIEFS_HANDBOOK.md`).\n"
                 "- **Typed Personas:** Cards and briefs can bind **Typed Personas** with explicit role boundaries and acceptance checks without leaking internal test state."
             ),
             "proposals": [],
@@ -5726,7 +5738,7 @@ def _local_grounded_chat(
                 f"**SwarmCNS v{CNS_VERSION} Formal Verification & Catalog Totals:**\n"
                 "- **Lean 4 Proofs (`formal/lean/`):** **`129` Lean 4 modules** (`1,107` public / `204` private / `1,311` total theorems, `0 sorry`, `0 axiom`, zero Mathlib, Lean 4 `v4.37.1`, `129/129` live-exported under `python3 -O` + `table_matches_model` AST ratchets, incl. `#129 K8sDeployGateMatrix`, `#128 ScaleAutoAdaptGateMatrix`, `#124–#127`: `SelfOrgCoordinatorGateMatrix`, `PreActionRouteVerdictMatrix`, `DeclarativeHookGateMatrix`, `ChatNavActionGateMatrix`, `#120–#123`: `ScaleAdvisorGateMatrix`, `AutopilotMicroSwarmGateMatrix`, `ShipCheckUnreadHoldGateMatrix`, `PortfolioExtensionRouteGateMatrix`, `#117–#119`: `MicroSwarmDispatchGateMatrix`, `TopologyAccessGateMatrix`, `ReplicaAffinityRouteGateMatrix`, and `#108–#116`: `EpicSplitGateMatrix`, `FalsificationPercolationGateMatrix`, `RaceRollUpCommitGateMatrix`, `DynamicSurgeCeremonyGateMatrix`, `PodCheckpointFailoverGateMatrix`, `ExternalEventWakeGateMatrix`, `InboundWebhookGateMatrix`, `CrossCnsFederatedLinkMatrix`, `TransferPostureDowngradeMatrix`).\n"
                 "- **TLA+ / TLC Models (`formal/tla/`):** **`30` TLA+ models** — **`65/65` verified TLC configs** (`30` Fixed PASS + `30` Buggy FAIL + `5` `*_IndInv.cfg` inductive-step PASS; sound liveness without `SYMMETRY`, incl. `#30 CnsK8sSecretBootstrapLock.tla`, `#29 CnsScaleAutoAdaptHysteresis.tla`, `#27 CnsSharedRuntimeLock.tla`, `#28 CnsDeclarativeHookGate.tla`, `#26 CnsAutopilotMicroSwarmDispatch.tla`, `#24 CnsMicroSwarmBackpressure.tla`, `#25 CnsTopologyBudgetEnforcement.tla`, `#23 CnsCrossRepoTransfer.tla`, and `#20–#22`: `CnsFalsificationPercolation.tla`, `CnsEpicSplitAndSurge.tla`, `CnsPodFailoverFencing.tla`, alongside `#19` `CnsSingleUseApproval.tla`).\n"
-                "- **Sim-Lab, MCP, Dashboard & Docs Totals:** **`32` `$0` Sim-Lab scenarios** (`core=7`, `extended=13`, `cloud=2`, `adaptive=6`, `micro_swarm=6`, `k8s=1`, `all=32`), **`96` MCP tools** (`51/51/2/7/14/20/93/96` across `8` profiles), **`DOC-01`..`DOC-25`**, **`60` operational handbooks**, **`128` FAQ items**, and **`3,835` Dashboard UI keys × `14` locales + RTL**."
+                "- **Sim-Lab, MCP, Dashboard & Docs Totals:** **`33` `$0` Sim-Lab scenarios** (`core=7`, `extended=13`, `cloud=2`, `adaptive=6`, `micro_swarm=6`, `k8s=1`, `recap=1`, `all=33`), **`97` MCP tools** (`52/52/2/7/14/20/94/97` across `8` profiles), **`DOC-01`..`DOC-25`**, **`61` operational handbooks**, **`129` FAQ items**, and **`3,835` Dashboard UI keys × `14` locales + RTL**."
             ),
             "proposals": [],
             "writable": writable,
@@ -5776,6 +5788,7 @@ def _local_grounded_chat(
         "pod_epoch", "cns cortex query", "cortex invalidate", "stale_contract", "suspect_hold", "cns ship-check", "ship-check",
         "rl-12", "audit-bloat", "ceremony_level", "impossibility dossier", "thompson bandit", "spawn_stall_breaker",
         "adaptive orchestration", "sim-lab --suite adaptive", "sim-scale --adaptive",
+        "/recap", "cns recap", "cns_recap", "anti-yolo", "anti yolo", "blast-radius", "blast radius", "find-session", "recall --sessions", "disposable trial", "60-second", "recapandbriefgatematrix", "handbook 61",
     )
     if any(k in low for k in _knowledge_topics):
         knowledge = _load_assistant_knowledge()

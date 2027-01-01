@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: f75b158864b4168c24390fe0620613734418db6ad1f99ae664b638c3b642595e -->
+<!-- cns-i18n-source-sha256: 3034b838564abb03345be04980eade78396a8b41d533a6102a04510af6cfd314 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 どの AI エージェントでも *「card this in your CNS」* と話しかけるだけ — **SwarmCNS™ (`CNS`)**（`pip install swarmcns`、CLI: `cns` / `swarmcns`）は、既に利用中の AI エージェントやコーディングツールをチャット、IDE、デバイス、チームをまたいでプレーンな Git ファイルでつなぎます。ソフトウェア開発、科学研究、ビジネス運用、CRM、ナレッジ管理に対応します。モデルと IDE が**頭脳**なら、SwarmCNS はそれらを結ぶ**中枢神経系** — クラウドサーバーなし、データベースなし、必須 API キーなしで、共有**メモリ**、リアルタイム**協調**、`$0` **安全ガードレール**、オプトインの **Autopilot オーケストレーション**をもたらします。
 
-[クイックスタート](QUICKSTART.ja.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [インストールとプラグイン](../../docs/INSTALLATION.md) · [CLI リファレンス](../../docs/CLI_REFERENCE.md) · [ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [比較マトリクス](../../docs/COMPARISON_MATRIX.md) · [ハンドブック（60 ガイド）](../../docs/handbooks/README.md) · [FAQ（128 問答）](../../docs/FAQ.md) · [セキュリティ](../../SECURITY.md) · [検証記録](../../docs/VERIFICATION.md)
+[クイックスタート](QUICKSTART.ja.md) · [SwarmCNS Hub](https://hub.swarmcns.ai) · [インストールとプラグイン](../../docs/INSTALLATION.md) · [CLI リファレンス](../../docs/CLI_REFERENCE.md) · [ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [比較マトリクス](../../docs/COMPARISON_MATRIX.md) · [ハンドブック（61 ガイド）](../../docs/handbooks/README.md) · [FAQ（128 問答）](../../docs/FAQ.md) · [セキュリティ](../../SECURITY.md) · [検証記録](../../docs/VERIFICATION.md)
 
 **X でフォロー:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star・登録・支援:** **[GitHub で Star](https://github.com/swarmcns/swarmcns)** · **[Hub を探索](https://hub.swarmcns.ai)** · **[♥ スポンサー](https://github.com/sponsors/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)**（[お知らせ Atom](https://updates.swarmcns.ai/feed.atom) · [リリース Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions)）
 
@@ -89,7 +89,7 @@ Claude Code、Codex、Antigravity、Cursor に内蔵されたエージェント�
 - **取りこぼしゼロのフォローオン台帳とマルチストリーム・バックグラウンドチェーン:** フォローアップ作業や未解決の判断がチャットのスクロールに埋もれるのを防ぎます。SwarmCNS はチャット・ダッシュボード・MCP・Autopilot からフォローオンを自動収集・追跡し（`cns followon`）、1 つのオーケストレーターがマルチストリームのバックグラウンドチェーン（`cns chain`）を手動プロンプト監視なしで順次実行できます（[自律プロジェクトライフサイクルハンドブック](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md) · [プログラムオーケストレーターハンドブック](../../docs/handbooks/PROGRAM_ORCHESTRATOR_HANDBOOK.md)）。
 - **憲法型 Autopilot・合成可能ワークフロー・チーム・弁証法パネル（オプトイン）:** ソロ開発では手間ゼロの軽量 Git カードから始め、必要なときだけ自律オーケストレーションを有効化できます。境界付きマルチウェーブ Autopilot（自己修復リトライ、支出上限、`$0` 自己メンテナンス、人間所有の AI 憲法）へ段階的に拡張でき、純 YAML の再利用ワークフロー、人間の席を持つ専門チーム、難解な設計・デバッグの膠着を破る複数ラウンドの弁証法レビューパネルを組み合わせられます（[ワークフロー・チーム・パネルハンドブック](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md) · [ブレークスルー発見ハンドブック](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md)）。
 - **プラガブルなストレージバックエンドとマルチサイロ隔離:** 最初は設定不要のプレーン Git Markdown で始め、厳格なデータ境界が必要なチームは外部コンパニオンリポジトリ、ローカル SQLite DB、またはカスタムストレージプラグインを接続できます。公開ロードマップ、創業者限定の非公開メモ、部門別サイロを 1 つのワークスペース内で安全に共存させ、CLI・ダッシュボード・検索・MCP の全体で可視性隔離を自動適用します（[ストレージ基盤ガイド](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)）。
-- **数学的に検証されたガードレールと `$0.00` スケールシミュレーション:** 多くのエージェントツールがプロンプトに安全を委ねるなか、SwarmCNS は機械的に安全を強制します。重要なロック・プライバシー境界・アクションポリシー・ロールオーバー枠・ポッドフェイルオーバー・Kubernetes デプロイゲート・予算停止は **129 個の Lean 4 証明モジュール**（`0 sorry`、Python ライブエクスポート）、**30 個の TLA+ 並行性モデル**、**32 個の `$0` Sim-Lab シナリオ**、そして `100 → 1,000 → 10,000` エージェント＋カオスファジングで検証済みの内蔵 **`$0.00` `cns sim-scale`** スイートによって裏付けられています（[検証と証明](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
+- **数学的に検証されたガードレールと `$0.00` スケールシミュレーション:** 多くのエージェントツールがプロンプトに安全を委ねるなか、SwarmCNS は機械的に安全を強制します。重要なロック・プライバシー境界・アクションポリシー・ロールオーバー枠・ポッドフェイルオーバー・Kubernetes デプロイゲート・予算停止は **129 個の Lean 4 証明モジュール**（`0 sorry`、Python ライブエクスポート）、**30 個の TLA+ 並行性モデル**、**33 個の `$0` Sim-Lab シナリオ**、そして `100 → 1,000 → 10,000` エージェント＋カオスファジングで検証済みの内蔵 **`$0.00` `cns sim-scale`** スイートによって裏付けられています（[検証と証明](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)）。
 - **ポータブル単一名前空間 Kubernetes インストーラー:** クラウド非依存の Helm チャート、オフライン `cns deploy` レンダラー／監査、Git 外の読み取り専用シークレット初期化、内蔵または TLS 必須の外部 Postgres により、クラスタ全体権限や DNS ロックインゼロで任意の Kubernetes クラスタ（EKS、AKS、GKE、k3s、kind、OpenShift）へデプロイできます（[Kubernetes デプロイハンドブック](../../docs/handbooks/KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md)）。
 - **実証的 FinOps・ロールスタック比較実験・ゼロノイズ上流ドリフトレーダー:** 推測ではなく実データで本当に価値のあるモデルを見極められます。検証済みカード 1 枚あたりの実コストでモデルを比較し（プロンプトキャッシュ命中率や手戻り追跡つき）、ロールスタック同士の直接対決（`cns bakeoff`）を実行し、12 の LLM プロバイダーに USD 上限付きでタスクをルーティングできます。さらにオプトインで CLI・プロトコル・SDK の破壊的変更を低ノイズ監視できます（`cns upstream`）（[コントロールルーム & FinOps ハンドブック](../../docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md) · [上流ドリフトレーダーハンドブック](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)）。
 - **コーディング以外の活用 — 企業運用・ナレッジベース・ボット艦隊・科学スウォーム:** SwarmCNS はコード以外のリポジトリにも対応します。隔離ストリームで CRM パイプライン、メール・サポートトリアージ、SNS/コミュニティ監視、個人・社内ナレッジベース、デフォルトドライランの OpenAPI ツールを運用できるほか、オプトインモジュールで Lean 4 定理証明スウォーム、AutoResearch 実験ラチェット、構造化理論トラッキングも有効にできます（[外部ボットハンドブック](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md) · [CRM & ビジネス運用ハンドブック](../../docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md) · [実験 & AutoResearch ハンドブック](../../docs/handbooks/EXPERIMENTS_AND_AUTORESEARCH_HANDBOOK.md)）。
@@ -150,6 +150,25 @@ SwarmCNS は小規模リポジトリに複雑さの負担を課さない段階�
 
 ---
 
+## 60 秒使い捨てリポジトリ体験（リスクゼロ）
+
+一時フォルダで `/recap`、Anti-YOLO ブリーフ、`cns find-session` を試して、完了後にフォルダごと削除できます（[体験プロンプト](../../instructions/DISPOSABLE_60S_TRIAL_PROMPT.md)）:
+
+```sh
+mkdir -p /tmp/cns-60s-trial && cd /tmp/cns-60s-trial && git init -b main
+echo "# Disposable Trial" > README.md && git add README.md && git commit -m "init"
+cns init --repo .
+cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "API Auth Refresh"
+cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Switch tokens to RS256"
+cns followon add --kind decision --title "Rotate prod .env signing keys for RS256 cutover" --severity P0
+cns recap --epic specs/EPIC_001_APP
+cns attention
+cns find-session "RS256"
+cd ~ && rm -rf /tmp/cns-60s-trial
+```
+
+---
+
 ## クイックスタート（60 秒）
 
 macOS または Linux 上の **Git** と **Python 3.10+**（`PyYAML`）が必要です。
@@ -207,8 +226,8 @@ cns ui
 
 | 機能 | SwarmCNS が提供するもの | 詳細 |
 | :--- | :--- | :--- |
-| **形式検証とストレステスト** | **129 個の Lean 4 証明モジュール**（`1,107` 公開 / `1,311` 全定理、`0 sorry`、`0 axiom`、ライブエクスポート）、**30 個の TLA+ 並行性モデル**（`65` 構成）、**32 個の `$0` Sim-Lab シナリオ**、`<1s` 静的安全性ラチェット、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` エージェント + 適応カオス）、ライブ 3 コンテナ Git 2.47.3 `reftable` Docker E2E。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **ネイティブ MCP・ACP・A2A サーバー** | **`8` つの最小権限プロファイルで `96` ツール**（`core=20` 維持）（軽量 `20` ツール既定、`7` ツールの `primitives` リードプロファイル、`14` ツール・クラウドワーカープロファイル）をビューア分離キャッシュ（ウォーム読み取り/検索 `<50ms`）および上限付きバッチカード作成（`cns_new_cards_batch`）付きで公開するゼロ依存 `stdio`・ローカル HTTP MCP サーバー、1 コマンド `cns mcp setup`、`16` の IDE/クライアントプリセット、**`9` つのゼロ依存フレームワークアダプター**、ネイティブ `cns acp serve`、およびループバック **`cns a2a serve`** JSON-RPC 2.0 ブリッジ。 | [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A & 汎用相互運用ハンドブック](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
+| **形式検証とストレステスト** | **130 個の Lean 4 証明モジュール**（`1,116` 公開 / `1,320` 全定理、`0 sorry`、`0 axiom`、ライブエクスポート）、**30 個の TLA+ 並行性モデル**（`65` 構成）、**33 個の `$0` Sim-Lab シナリオ**、`<1s` 静的安全性ラチェット、**`$0.00` `cns sim-scale`**（`100 → 1,000 → 10,000` エージェント + 適応カオス）、ライブ 3 コンテナ Git 2.47.3 `reftable` Docker E2E。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **ネイティブ MCP・ACP・A2A サーバー** | **`8` つの最小権限プロファイルで `97` ツール**（`core=20` 維持）（軽量 `20` ツール既定、`7` ツールの `primitives` リードプロファイル、`14` ツール・クラウドワーカープロファイル）をビューア分離キャッシュ（ウォーム読み取り/検索 `<50ms`）および上限付きバッチカード作成（`cns_new_cards_batch`）付きで公開するゼロ依存 `stdio`・ローカル HTTP MCP サーバー、1 コマンド `cns mcp setup`、`16` の IDE/クライアントプリセット、**`9` つのゼロ依存フレームワークアダプター**、ネイティブ `cns acp serve`、およびループバック **`cns a2a serve`** JSON-RPC 2.0 ブリッジ。 | [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [A2A & 汎用相互運用ハンドブック](../../docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md) |
 | **公式 IDE プラグインと安全アップグレード** | **10 の IDE エコシステム**に競合なしで導入でき、ネイティブ `/cns*` スラッシュコマンド、オンデマンドスキル（常時コンテキスト肥大 `0`）、`cns ship-check` による肥大化検査、`<5s` の非破壊 `--upgrade` を備えます。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE プラグインハンドブック](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **ローカル GraphRAG リコールと高速検索** | 公開・非公開ワークスペース間の厳格なプライバシー分割を備えた、ローカル `0o600` SQLite FTS5 + 2 ホップグラフリコール（`cns recall`）と即時カード検索（`cns find`）。 | [ナレッジファクトリハンドブック](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
 | **合成可能モジュール・ブループリント・ストレージ** | ゼロ依存コア（`PyYAML` + Python 標準ライブラリ）、プラガブルな Git/SQLite/プラグインストレージ、暗号化 S3/R2 レプリカ同期（`cns replica`）、ポータブル単一名前空間 Kubernetes インストーラー（`cns deploy`）、`8` つのオプトインドメインモジュール（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、再利用 YAML ブループリント、**60 冊の運用ハンドブック**。 | [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [60 ハンドブック](../../docs/handbooks/README.md) |
