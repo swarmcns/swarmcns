@@ -1,13 +1,13 @@
 # SwarmCNS™ Installation & Upgrade Guide
 
-This guide covers installing **SwarmCNS™ (`CNS`)** into a new or existing Git repository, connecting official IDE plugins and MCP clients, wiring your AI agent rules, enabling optional domain modules, and performing safe upgrades on macOS or Linux.
+This guide covers installing **SwarmCNS™ (`CNS`)** into a new or existing Git repository (Thin-Repo default via `pip install swarmcns` → `cns init --repo .` → `cns ui`), connecting official IDE plugins and MCP clients, wiring your AI agent rules, enabling optional domain modules, using Air-Gapped & Vendored installs, and performing safe upgrades. See the **[Capabilities Directory](CAPABILITIES.md)** for the full feature map.
 
 ## Table of Contents
 
 1. [Requirements](#requirements)
-2. [10-Second PyPI / `uvx` Onboarding or 1-Prompt Setup](#10-second-pypi--uvx-onboarding-or-1-prompt-setup)
+2. [Quick Install: Thin-Repo Mode (Recommended Default)](#quick-install-thin-repo-mode-recommended-default)
 3. [Run Directly From the SwarmCNS Checkout](#run-directly-from-the-swarmcns-checkout)
-4. [Install SwarmCNS Into Your Project (`install.py`)](#install-swarmcns-into-your-project-installpy)
+4. [Air-Gapped & Vendored Install (`install.py` / `--vendor`)](#air-gapped--vendored-install-installpy----vendor)
 5. [Wire Agent Instructions, Rules & Terminal Allowlists (Required)](#wire-agent-instructions-rules--terminal-allowlists-required)
 6. [Official IDE Plugins vs. Repo Install (Zero Conflict)](#official-ide-plugins-vs-repo-install-zero-conflict)
 7. [Supported MCP Clients & 1-Command Client Setup](#supported-mcp-clients--1-command-client-setup)
@@ -18,7 +18,7 @@ This guide covers installing **SwarmCNS™ (`CNS`)** into a new or existing Git 
 12. [Optional Automated GitHub Actions CI](#optional-automated-github-actions-ci)
 13. [Optional Worktree Examples](#optional-worktree-examples)
 14. [Optional Background Services & Chain Sidecar](#optional-background-services--chain-sidecar)
-15. [Optional Single-Namespace Kubernetes Deployment (`cns deploy` & Helm v3)](#optional-single-namespace-kubernetes-deployment-cns-deploy--helm-v3)
+15. [Optional Deployment: Kubernetes & Pluggable DeployTarget SPI](#optional-deployment-kubernetes--pluggable-deploytarget-spi)
 
 ---
 
@@ -28,7 +28,7 @@ Before installing SwarmCNS, verify that your workstation meets these three prere
 
 - **Git (required):** SwarmCNS is built specifically for Git repositories and should **not** be used without Git. Git enforces append-only decision history (`epic.py validate --strict` checks `_cns/DECISIONS.md` against `HEAD`), preserves rollback history, isolates private files via `.gitignore`, and powers cross-device board sync. Run `git init` before adopting SwarmCNS in a new folder.
 - **Python 3.10+ and `PyYAML`:** `PyYAML` (`requirements.txt`) is the only runtime dependency (`pytest` in `requirements-dev.txt` is only for running SwarmCNS's own test suite). Use a virtual environment or named Conda environment, and never run Python with `-O` (schema checks rely on `assert` statements).
-- **Local macOS or Linux POSIX filesystem:** Locking and lifecycle storage rely on POSIX `flock`, hard links, and `fsync`. Windows and shared network filesystems have not been certified.
+- **OS Support:** **macOS and Linux** are certified natively (POSIX `flock`, hard links, and `fsync`). **Windows** supports the CLI and Task Scheduler background services; shared network filesystems are not certified.
 
 A plain repository install creates no background daemon, global service, credentials, or external database.
 
@@ -36,24 +36,31 @@ A plain repository install creates no background daemon, global service, credent
 
 ---
 
-## 10-Second PyPI / `uvx` Onboarding or 1-Prompt Setup
+## Quick Install: Thin-Repo Mode (Recommended Default)
 
-Bootstrap any Git repo in 10 seconds with **Thin-Repo mode** (the default since `v2.8.0`): bare `cns init` writes **only 4 small declarative files (`<80` lines total, Apache-2.0 / user-owned, zero vendored Python)** while retaining 100% of SwarmCNS capabilities across all 8 built-in modules via the installed `swarmcns` package. Thin Repos enable `sync.auto_refs: true` for automatic cross-machine `refs/cns/*` coordination (with fork read-only fallback) and consent-first `cns join` for teammates ([Thin-Repo & `cns join` Handbook](handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)):
+Bootstrap any Git repo in 10 seconds with **Thin-Repo mode** (the default): `cns init --repo .` writes **only 4 small declarative files (`<80` lines total, Apache-2.0 / user-owned, zero vendored Python)** while retaining 100% of SwarmCNS capabilities across all 8 built-in modules via the installed `swarmcns` package. Thin Repos enable `sync.auto_refs: true` for automatic cross-machine `refs/cns/*` coordination (with fork read-only fallback) and consent-first `cns join` for teammates ([Thin-Repo & `cns join` Handbook](handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)):
 
 ```sh
-# 1. Preview what SwarmCNS would do to your repo (read-only X-Ray, changes nothing)
-uvx swarmcns init --dry-run
-
-# 2. Install the standalone CLI & MCP server from PyPI
+# 1. Install the standalone CLI & MCP server from PyPI
 pip install swarmcns
 
-# 3. Initialize a Thin Repo (4 declarative files, runtime: cli, sync.auto_refs: true; add --profile full for cross-model QA + isolated worktrees)
+# 2. Initialize a Thin Repo (4 declarative files, runtime: cli, sync.auto_refs: true)
 cns init --repo .
+
+# 3. Launch the live interactive Dashboard on localhost (127.0.0.1)
+cns ui
+```
+
+Optional preview, customization, and multi-device commands:
+
+```sh
+# Preview without touching files (read-only X-Ray)
+uvx swarmcns init --dry-run
+
+# Tailor modules, lenses, or action policies during init
 cns init --purpose coding,lean,research
 cns init --wizard
 cns init --scaffold-action-policy
-
-# Optional Thin-Repo flags
 cns init --with-starter
 cns init --no-auto-sync
 cns init --all-clients
@@ -63,7 +70,7 @@ cns init --posture public
 cns join --read-only
 cns join --agent laptop-2 --yes
 
-# 4. Upgrade from Light to Full anytime (dry-run preview first; --apply saves a 0o600 backup and never deletes cards/history)
+# Upgrade from Light to Full anytime (dry-run preview first; --apply saves a 0o600 backup and never deletes cards/history)
 cns upgrade-profile full --dry-run
 cns upgrade-profile full --apply
 
@@ -73,7 +80,7 @@ cns hints list
 cns hints dismiss cross_model_qa
 ```
 
-**Air-gapped / Vendored Opt-In (`--vendor`):** Pass `cns init --vendor` (or run `scripts/install.py` below) when an offline build environment requires a self-contained copy of the Python runtime inside `cns/`. `scripts/install.py --upgrade` detects Thin Repos and refuses loudly (directing you to `pip install -U swarmcns`) rather than silently vendoring Python.
+**Air-gapped / Vendored Opt-In:** For offline build environments that require a self-contained copy of the Python runtime inside `cns/`, jump to [Air-Gapped & Vendored Install (`install.py` / `--vendor`)](#air-gapped--vendored-install-installpy----vendor). `scripts/install.py --upgrade` detects Thin Repos and refuses loudly (directing you to `pip install -U swarmcns`) rather than silently vendoring Python.
 
 **Light vs. Full Adoption Profiles:** `cns init` starts in **`light`** mode by default (zero-tax solo/core workflow — cards, claims, receipts, Dashboard, and `<200ms` Tier-1 preflight). When your team or swarm grows, switching to **`full`** is a single reversible command (`cns upgrade-profile full --apply`) that writes a `0o600` backup under `.cns-local/` and enables **Cross-Model Verification (`Writer != Auditor`)** plus **isolated git worktrees** without deleting or altering any existing `_cns/` cards, decisions, or receipts.
 
@@ -106,12 +113,15 @@ See [README.md](../README.md) and [QUICKSTART.md](../QUICKSTART.md) for the two-
 
 ---
 
-## Install SwarmCNS Into Your Project (`install.py`)
+## Air-Gapped & Vendored Install (`install.py` / `--vendor`)
 
-The installer copies SwarmCNS's lightweight self-contained runtime (`cns/`), the agent operating rulebook (`cns/CNS_AGENT_RULES.md`), and a starter rule template (`AGENTS.cns.example.md`) into your target repository. Passing `--with-starter` also scaffolds a 4-card onboarding epic (`specs/EPIC_000_CNS`: `S1-01` through `S2-02`) and `specs/CNS_HOME.md` so your Kanban board and DAG work immediately.
+Use vendored mode only for air-gapped environments or repositories that must pin an in-repo Python runtime snapshot inside `cns/`. Vendored installs execute via `python3 cns/epic.py` without requiring a global `pip install swarmcns`:
 
 ```sh
-# Plain install — full SwarmCNS runtime, no sample cards (recommended for existing repos)
+# Vendored Thin-Repo alternative (copies runtime into cns/)
+cns init --vendor --repo .
+
+# Plain install — full SwarmCNS runtime, no sample cards (recommended for air-gapped repos)
 python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo
 
 # Starter install — adds a 4-card onboarding example epic (specs/EPIC_000_CNS + specs/CNS_HOME.md)
@@ -123,7 +133,7 @@ python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --
 
 The installer checks destination paths up front and refuses to overwrite any existing file or symlink. It never replaces your project's `AGENTS.md` or existing SwarmCNS state, and never copies SwarmCNS's own top-level `specs/` or `examples/`. If an install is interrupted mid-way, inspect and clean up the partial state before retrying rather than running over it blindly.
 
-Add SwarmCNS's generated and local-only paths to your project's `.gitignore` (or run `python3 cns/epic.py doctor --fix-gitignore`):
+Add SwarmCNS's generated and local-only paths to your project's `.gitignore` (or run `cns doctor --fix-gitignore` / `python3 cns/epic.py doctor --fix-gitignore`):
 
 ```gitignore
 .cns-site/
@@ -167,8 +177,8 @@ python3 cns/epic.py check-rules
 5. **Open the live Dashboard & start agents:** Launch the local writable Dashboard (or Multi-Repo Portfolio mode) to inspect the Subway Map, drag-prioritize Kanban, and use the `$0` offline **Dashboard Chat** (with rolling phased history and optional `cns models` `12`-preset routing in `0o600` `.cns-local/models.json`):
 
 ```sh
-# Single repository Dashboard (loopback 127.0.0.1 only)
-python3 cns/epic.py site serve --writable --port 8765
+# Single repository Dashboard (loopback 127.0.0.1 only, writable shortcut)
+cns ui --port 8765
 
 # Multi-Repo Portfolio Dashboard (requires scripts/install_global.py)
 ~/.cns/bin/cns site serve --repos /path/to/repo-a /path/to/repo-b --writable-repos repo-a repo-b --port 8765
@@ -186,7 +196,7 @@ SwarmCNS has three separate, non-overlapping layers — so installing the IDE pl
 | :--- | :--- | :--- | :--- |
 | **1. Per-Repo Runtime** | `<repo>/cns/` | Repo-local CLI, rules (`cns/CNS_AGENT_RULES.md`), templates, blueprints, and local Dashboard | `scripts/install.py --destination <repo> --upgrade` |
 | **2. Global Trusted CLI** | `~/.cns/trusted/` & `~/.cns/bin/cns` | Multi-Repo Portfolio Dashboard, zero-trust verification of external repos, and the live MCP server binary | `scripts/install_global.py --upgrade` |
-| **3. Official IDE Plugin** *(optional, recommended)* | `~/.gemini/config/plugins/cns/` (or `~/.claude/`, `~/.cursor/`, `~/.codex/`, `~/.config/opencode/` incl. native `plugins/cns.ts` TS hooks, `~/.cline/`, `~/.roo/`, `~/.config/zed/`, `~/.config/goose/`, `~/.amp/`) | Registers SwarmCNS's `90`-tool (`cos`) **Chief of Staff MCP** server across every workspace automatically, installs native card-guard & live board hooks (Antigravity, Claude Code, and zero-dep OpenCode `plugins/cns.ts`), installs the **17 native `/cns*` slash commands** + **`18` skills** (zero always-on context bloat), and adds an 8-line pointer rule | `scripts/install_plugin.py --target all --upgrade` *(or add `--upgrade-plugins` to `install_global.py`)* |
+| **3. Official IDE Plugin** *(optional, recommended)* | `~/.gemini/config/plugins/cns/` (or `~/.claude/`, `~/.cursor/`, `~/.codex/`, `~/.config/opencode/` incl. native `plugins/cns.ts` TS hooks, `~/.cline/`, `~/.roo/`, `~/.config/zed/`, `~/.config/goose/`, `~/.amp/`) | Registers SwarmCNS's `94`-tool (`cos`) **Chief of Staff MCP** server across every workspace automatically, installs native card-guard & live board hooks (Antigravity, Claude Code, and zero-dep OpenCode `plugins/cns.ts`), installs the **17 native `/cns*` slash commands** + **`19` skills** (incl. `/recap`, zero always-on context bloat), and adds an 8-line pointer rule | `scripts/install_plugin.py --target all --upgrade` *(or add `--upgrade-plugins` to `install_global.py`)* |
 
 - **Why install the plugin if you already install SwarmCNS per repo?** Repo installs give agents the local `cns/` files inside that project; the plugin automatically wires `~/.cns/bin/cns mcp serve --profile cos` into **Antigravity, Claude Code, Cursor (Grok Build), Codex, OpenCode, Cline, Roo Code, Zed, Goose, Amp, or Hermes** across *all* your repositories, pushes unread Antigravity board directives automatically before each turn, and loads deep SwarmCNS checklists on demand instead of consuming your always-on global rule budget.
 - **6-ecosystem marketplace & registry support:** Alongside the local installer (`scripts/install_plugin.py`), SwarmCNS ships native manifests for **Antigravity**, **Claude Code** (`/plugin marketplace add swarmcns/swarmcns`), **Cursor / Grok Build** ([.cursor-plugin/plugin.json](../.cursor-plugin/plugin.json)), **OpenAI Codex** (native `.agents/skills/` auto-discovery or explicit verified GitHub repo install `npx skills add swarmcns/swarmcns` — **supply-chain caution:** always pin the official `swarmcns/swarmcns` repository directly and never install skills from third-party search/leaderboards), **Nous Research Hermes** ([plugins/hermes-swarmcns/README.md](../plugins/hermes-swarmcns/README.md)), and the **Official MCP Registry** ([server.json](../server.json)).
@@ -217,7 +227,7 @@ cns site service status
 
 ## Supported MCP Clients & 1-Command Client Setup
 
-SwarmCNS ships a **zero-dependency Model Context Protocol (MCP) server** (`cns mcp serve` / `cns-mcp`) across `8` least-privilege profiles (`readonly` 50, `owner_readonly` 50, `inbox_only` 2, `primitives` 7, `cloud_worker` 14, `core` 20 tools by default, `cos` 92, `full` 95 — `50/50/2/7/14/20/92/95`) and `16` `--client` presets ([Chief of Staff MCP Handbook](handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [CLI Reference](CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers)). Third-party Python packages can also extend SwarmCNS via the canonical `swarmcns.plugins` entry-point group (dual-discovering legacy `cns_extensions`, `EXTENSION_API_VERSION = "1.3"`) for custom storage, lease, recall-shard, privacy, validation, projection-sink, action-policy, credential-custody, dashboard-lens, and DMZ inbound webhook providers ([Storage-Agnostic Substrate SPI Handbook](handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)):
+SwarmCNS ships a **zero-dependency Model Context Protocol (MCP) server** (`cns mcp serve` / `cns-mcp`) across `8` least-privilege profiles (`readonly` 52, `owner_readonly` 52, `inbox_only` 2, `primitives` 7, `cloud_worker` 14, `core` 20 tools by default, `cos` 94, `full` 97 — `52/52/2/7/14/20/94/97`) and `16` `--client` presets ([Chief of Staff MCP Handbook](handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [CLI Reference](CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers)). Third-party Python packages can also extend SwarmCNS via the canonical `swarmcns.plugins` entry-point group (dual-discovering legacy `cns_extensions`, `EXTENSION_API_VERSION = "1.5"`) for custom storage, lease, recall-shard, privacy, validation, projection-sink, action-policy, credential-custody, decision, dashboard-lens, and DMZ inbound webhook providers ([Storage-Agnostic Substrate SPI Handbook](handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md) · [Plugin SPI & External Extensions Handbook](handbooks/PLUGIN_SPI_AND_EXTERNAL_EXTENSIONS_HANDBOOK.md)):
 
 | Category | Compatible Clients & Hubs | Config Preset / Target |
 | :--- | :--- | :--- |
@@ -410,28 +420,32 @@ For multi-service setups, linger configuration, and process-group isolation deta
 
 ---
 
-## Optional Single-Namespace Kubernetes Deployment (`cns deploy` & Helm v3)
+## Optional Deployment: Kubernetes & Pluggable DeployTarget SPI
 
-Deploy `cns-mcp`, `campaigns-steward`, `enclaves-custodian`, and bundled or TLS-enforced external Postgres into any standard Kubernetes cluster (EKS, AKS, GKE, k3s, kind, OpenShift) inside a single namespace with zero `ClusterRole`, read-only secret mounts, and zero DNS management:
+Deploy `cns-mcp`, `campaigns-steward`, `enclaves-custodian`, and bundled or TLS-enforced external Postgres into any standard Kubernetes cluster (EKS, AKS, GKE, k3s, kind, OpenShift) inside a single namespace with zero `ClusterRole`, read-only secret mounts, and zero DNS management — or plug in a custom adapter for Docker, Railway, Fly.io, Modal, E2B, or Cloudflare via the **[DeployTarget SPI](DEPLOY_TARGET_SPI.md)**:
 
 ```sh
-# 1. Generate out-of-band 0600 Kubernetes Secret YAML (strictly outside tracked Git dirs)
+# 1. List available DeployTarget adapters and validate via the built-in k8s target
+cns deploy targets
+cns deploy run --target k8s --op validate --namespace swarmcns
+
+# 2. Generate out-of-band 0600 Kubernetes Secret YAML (strictly outside tracked Git dirs)
 cns deploy init-secrets --namespace swarmcns --mode k8s-secret
 
-# 2. Install via the cloud-agnostic Helm v3 chart (bundled Postgres default)
+# 3. Install via the cloud-agnostic Helm v3 chart (bundled Postgres default)
 helm upgrade --install swarmcns oci://ghcr.io/swarmcns/charts/swarmcns \
   --version 0.1.0 \
   --namespace swarmcns --create-namespace \
   -f deploy/charts/swarmcns/values-bundled-postgres.yaml
 
-# 3. Validate rendered manifests offline against all 8 security invariants
+# 4. Validate rendered manifests offline against all 8 security invariants
 helm template swarmcns deploy/charts/swarmcns --namespace swarmcns | \
   cns deploy validate --file - --namespace swarmcns --postgres-mode bundled
 
-# 4. Optional: preview mirroring to Azure ACR, AWS ECR, GCP Artifact Registry, or Harbor
+# 5. Optional: preview mirroring to Azure ACR, AWS ECR, GCP Artifact Registry, or Harbor
 ./deploy/scripts/build-and-push-acr.sh --registry myorg.azurecr.io --namespace swarmcns
 ```
 
-See the **[Portable Single-Namespace Kubernetes Deployment Handbook](handbooks/KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md)** for external TLS Postgres, `ExternalSecret` templates, read-only in-memory secret staging (`deploy/docker/cns-mcp/`), GHCR multi-arch builds, and full security specifications.
+See **[Pluggable DeployTarget SPI](DEPLOY_TARGET_SPI.md)** and the **[Portable Single-Namespace Kubernetes Deployment Handbook](handbooks/KUBERNETES_PORTABLE_DEPLOYMENT_HANDBOOK.md)** for external TLS Postgres, `ExternalSecret` templates, read-only in-memory secret staging (`deploy/docker/cns-mcp/`), GHCR multi-arch builds, and full security specifications.
 
 [↑ Back to Top](#table-of-contents)
