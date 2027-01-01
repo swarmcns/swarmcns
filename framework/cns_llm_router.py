@@ -310,6 +310,7 @@ _LOW_COST_TIER_TOKENS: frozenset[str] = frozenset(
         "fast",
         "hydrogen",
         "spark",
+        "decision",
         "chat",
         "8b",
         "7b",
@@ -942,10 +943,11 @@ def infer_cost_tier(
                         rate_entry = pv
                         break
             if isinstance(rate_entry, Mapping):
+                in_1m = float(rate_entry.get("input_per_1m") or 0.0)
                 out_1m = float(rate_entry.get("output_per_1m") or 0.0)
                 if out_1m >= 12.0:
                     return "frontier"
-                if 0.0 < out_1m <= 2.5:
+                if (0.0 < out_1m <= 2.5) or (out_1m == 0.0 and 0.0 < in_1m <= 0.50):
                     return "low"
         except Exception:  # noqa: BLE001
             pass
@@ -1550,7 +1552,7 @@ def _send_http_json(
     headers: dict[str, str],
     *,
     provider: str,
-    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    timeout_seconds: int | float = DEFAULT_TIMEOUT_SECONDS,
     resolve_dns: bool = True,
     allow_private_lan_cidrs: Sequence[str] = (),
     allow_insecure_lan_http: bool = False,
@@ -1586,7 +1588,7 @@ def _send_http_json(
         headers=headers,
         method="POST",
     )
-    timeout_s = max(1, min(180, int(timeout_seconds)))
+    timeout_s = max(0.1, min(180.0, float(timeout_seconds)))
 
     try:
         if mocked_urlopen and not mocked_opener:
@@ -4537,6 +4539,328 @@ def _record_router_finops_usage(
     return round(cost_usd, 8), cost_source, recorded
 
 
+DECISION_ENDPOINT_URL: str = "https://generativelanguage.googleapis.com/v1beta/decisions"
+DECISION_ALLOWED_HOST: str = "generativelanguage.googleapis.com"
+DECISION_DEFAULT_MODEL: str = "gemini-decision-2"
+DECISION_MAX_INPUT_TOKENS: int = 262_144
+DECISION_INPUT_PER_1M_FALLBACK: float = 0.10
+DECISION_INTERACTIVE_TIMEOUT_S: float = 2.0
+DECISION_BATCH_TIMEOUT_S: float = 10.0
+DECISION_MIN_QUESTIONS: int = 1
+DECISION_MAX_QUESTIONS: int = 1_000
+
+
+class DecisionInputTooLargeError(LlmRouterError, ValueError):
+    """Raised locally when UTF-8-estimated decision input exceeds context limit."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="decision_input_too_large")
+
+
+def _resolve_decision_input_per_1m(
+    model: str,
+    repo_root: Path | str | None = None,
+    explicit_input_per_1m: float | None = None,
+) -> float:
+    if explicit_input_per_1m is not None:
+        val = float(explicit_input_per_1m)
+        if math.isfinite(val) and val >= 0.0:
+            return val
+    try:
+        if __package__:
+            from . import cns_finops as _cns_finops
+        else:
+            import cns_finops as _cns_finops  # type: ignore[no-redef]
+        if repo_root is not None:
+            table = _cns_finops.load_pricing_table(repo_root)
+            resolved = _cns_finops.resolve_model_pricing(model, table)
+            if isinstance(resolved, Mapping) and resolved.get("input_per_1m") is not None:
+                val = float(resolved["input_per_1m"])
+                if math.isfinite(val) and val >= 0.0:
+                    return val
+        models_fb = (_cns_finops.DEFAULT_PRICING_FALLBACK or {}).get("models") or {}
+        entry = models_fb.get(model)
+        if isinstance(entry, Mapping) and entry.get("input_per_1m") is not None:
+            val = float(entry["input_per_1m"])
+            if math.isfinite(val) and val >= 0.0:
+                return val
+    except Exception:  # noqa: BLE001
+        pass
+    return DECISION_INPUT_PER_1M_FALLBACK
+
+
+def estimate_decision_micro_reserve(
+    payload_utf8_bytes: bytes,
+    num_questions: int,
+    *,
+    model: str = DECISION_DEFAULT_MODEL,
+    repo_root: Path | str | None = None,
+    model_max_input_tokens: int = DECISION_MAX_INPUT_TOKENS,
+    input_per_1m: float | None = None,
+) -> dict[str, Any]:
+    """Compute exact UTF-8-byte dynamic micro-reserve for calibrated decision calls."""
+    q_count = int(num_questions)
+    if q_count < DECISION_MIN_QUESTIONS or q_count > DECISION_MAX_QUESTIONS:
+        raise LlmRouterConfigError(
+            f"Decision questions count must be in [{DECISION_MIN_QUESTIONS}, {DECISION_MAX_QUESTIONS}]; got {q_count}",
+            code="invalid_decision_questions",
+        )
+    max_tok = max(1, int(model_max_input_tokens))
+    est_input_tokens = math.ceil(len(payload_utf8_bytes) / 2.5) + (q_count * 32)
+    if est_input_tokens > max_tok:
+        raise DecisionInputTooLargeError(
+            f"Estimated decision input ({est_input_tokens} tokens) exceeds model max ({max_tok} tokens)"
+        )
+    eff_in_per_1m = _resolve_decision_input_per_1m(model, repo_root=repo_root, explicit_input_per_1m=input_per_1m)
+    input_rate_per_token = eff_in_per_1m / 1_000_000.0
+    max_window_ceiling_usd = math.ceil(max_tok * input_rate_per_token * 1_000_000) / 1_000_000
+    reserve_usd = min(
+        math.ceil(est_input_tokens * 1.15) * input_rate_per_token + 0.0001,
+        max_window_ceiling_usd,
+    )
+    return {
+        "est_input_tokens": int(est_input_tokens),
+        "model_max_input_tokens": int(max_tok),
+        "input_per_1m": float(eff_in_per_1m),
+        "max_window_ceiling_usd": float(max_window_ceiling_usd),
+        "reserve_usd": round(float(reserve_usd), 8),
+    }
+
+
+def call_decision_api(
+    *,
+    shared_input: str,
+    questions: Sequence[Mapping[str, Any]],
+    repo_root: Path | str | None = None,
+    model: str = DECISION_DEFAULT_MODEL,
+    api_key_env: str = "GEMINI_API_KEY",
+    timeout_s: float | None = None,
+    is_batch: bool = False,
+    max_usd_per_batch: float | None = None,
+    burst_id: str = "",
+    card_uid: str = "",
+    caps_cfg: Mapping[str, Any] | None = None,
+    profile_name: str = "decisions:gemini-decision-2",
+    base_url: str = DECISION_ENDPOINT_URL,
+    resolve_dns: bool = True,
+    disable_env_proxy: bool = True,
+    allow_private_lan_cidrs: Sequence[str] = (),
+    allow_insecure_lan_http: bool = False,
+) -> dict[str, Any]:
+    """Call ``POST /v1beta/decisions`` via IP-pinned SSRF, redirect blocker & micro-reserve.
+
+    Reuses ``_send_http_json``, ``_NoRedirectHandler``, 4 MiB response cap,
+    circuit breaker (``CIRCUIT_BREAKER_THRESHOLD = 3``), and atomic budget
+    reservations. Fails closed locally above 262,144 UTF-8-estimated tokens.
+    """
+    t0 = time.monotonic()
+    q_list = list(questions or ())
+    if len(q_list) < DECISION_MIN_QUESTIONS or len(q_list) > DECISION_MAX_QUESTIONS:
+        return {
+            "ok": False,
+            "status": "error",
+            "error_code": "invalid_decision_questions",
+            "error": f"Expected {DECISION_MIN_QUESTIONS}..{DECISION_MAX_QUESTIONS} questions; got {len(q_list)}",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        }
+
+    # Strict endpoint validation: HTTPS + generativelanguage.googleapis.com only.
+    parsed_url = urllib.parse.urlsplit(str(base_url or DECISION_ENDPOINT_URL).strip())
+    host_norm = (parsed_url.hostname or "").strip().lower().rstrip(".")
+    if parsed_url.scheme.lower() != "https" or host_norm != DECISION_ALLOWED_HOST:
+        return {
+            "ok": False,
+            "status": "deny_ssrf",
+            "error_code": "disallowed_decision_endpoint",
+            "error": f"Decision endpoint must use https://{DECISION_ALLOWED_HOST}",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        }
+
+    try:
+        clean_env_var = _validate_api_key_env(api_key_env)
+    except LlmRouterError as exc:
+        return {
+            "ok": False,
+            "status": "error",
+            "error_code": exc.code,
+            "error": str(exc),
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        }
+
+    payload = {
+        "model": str(model or DECISION_DEFAULT_MODEL).strip(),
+        "input": str(shared_input or ""),
+        "questions": q_list,
+    }
+    payload_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    # Local fail-closed token limit check & UTF-8 dynamic micro-reserve (raises DecisionInputTooLargeError).
+    reserve_info = estimate_decision_micro_reserve(
+        payload_bytes,
+        len(q_list),
+        model=payload["model"],
+        repo_root=repo_root,
+    )
+
+    eff_timeout = float(
+        (DECISION_BATCH_TIMEOUT_S if is_batch else DECISION_INTERACTIVE_TIMEOUT_S)
+        if timeout_s is None
+        else timeout_s
+    )
+    eff_timeout = max(0.1, min(30.0, eff_timeout))
+    eff_root = _resolve_primary_repo_root(repo_root) if repo_root is not None else Path("__decisions_global__")
+
+    now_ts = time.time()
+    cb_closed, retry_after_s = _is_circuit_closed(eff_root, profile_name, now_ts=now_ts)
+    if not cb_closed:
+        return {
+            "ok": False,
+            "status": "circuit_open",
+            "error_code": "circuit_open",
+            "error": f"Decision circuit breaker open; retry after {retry_after_s}s",
+            "retry_after_s": retry_after_s,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+            "reserve_usd": reserve_info["reserve_usd"],
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        }
+
+    api_key = str(os.environ.get(clean_env_var) or "").strip()
+    if not api_key:
+        return {
+            "ok": False,
+            "status": "missing_api_key",
+            "error_code": "missing_api_key",
+            "error": f"API key environment variable {clean_env_var} is not set",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+            "reserve_usd": reserve_info["reserve_usd"],
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        }
+
+    eff_caps = dict(caps_cfg) if isinstance(caps_cfg, Mapping) else {}
+    reservation_id: str | None = None
+    committed = False
+    actual_cost_usd = 0.0
+    do_reserve = (repo_root is not None) or bool(eff_caps) or (max_usd_per_batch is not None)
+    if do_reserve:
+        reservation_id, budget_ev = _reserve_budget_atomic(
+            eff_root,
+            caps_cfg=eff_caps,
+            worst_case_usd=reserve_info["reserve_usd"],
+            burst_id=burst_id or "decisions",
+            max_usd_per_burst=max_usd_per_batch,
+            card_uid=card_uid,
+            estimated_prompt_tokens=reserve_info["est_input_tokens"],
+            requested_max_tokens=0,
+            fail_closed_on_ledger_error=False if repo_root is None else True,
+            is_paid=True,
+            now_ts=now_ts,
+        )
+        if not budget_ev.get("within_caps"):
+            return {
+                "ok": False,
+                "status": "deny_budget",
+                "error_code": "budget_cap_exceeded",
+                "error": "; ".join(str(r) for r in (budget_ev.get("reasons") or [])),
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+                "reserve_usd": reserve_info["reserve_usd"],
+                "max_window_ceiling_usd": reserve_info["max_window_ceiling_usd"],
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
+            }
+
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": f"SwarmCNS/{CNS_VERSION}",
+        "x-goog-api-key": api_key,
+    }
+    try:
+        data, http_status, err_code, err_msg = _send_http_json(
+            str(base_url),
+            payload,
+            headers,
+            provider="gemini",
+            timeout_seconds=eff_timeout,
+            resolve_dns=resolve_dns,
+            allow_private_lan_cidrs=allow_private_lan_cidrs,
+            allow_insecure_lan_http=allow_insecure_lan_http,
+            disable_env_proxy=disable_env_proxy,
+        )
+        if data is None:
+            low_err = str(err_msg or "").lower()
+            is_timeout = ("timed out" in low_err) or ("timeout" in low_err)
+            circ_eligible = (
+                is_timeout
+                or err_code == "transport_error"
+                or http_status == 429
+                or (http_status is not None and 500 <= http_status < 600)
+            )
+            if circ_eligible:
+                _record_circuit_failure(eff_root, profile_name, now_ts=time.time())
+            return {
+                "ok": False,
+                "status": "timeout_abstain" if is_timeout else "error",
+                "error_code": err_code or "decision_api_error",
+                "error": _redact_http_error_text(err_msg),
+                "http_status": http_status,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+                "reserve_usd": reserve_info["reserve_usd"],
+                "max_window_ceiling_usd": reserve_info["max_window_ceiling_usd"],
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
+            }
+
+        _record_circuit_success(eff_root, profile_name)
+        usage = data.get("usage") if isinstance(data.get("usage"), Mapping) else {}
+        input_tokens = _extract_nonneg_int(
+            usage.get("input_tokens")
+            if usage.get("input_tokens") is not None
+            else usage.get("promptTokenCount", reserve_info["est_input_tokens"])
+        )
+        actual_cost_usd = round((input_tokens / 1_000_000.0) * reserve_info["input_per_1m"], 8)
+        committed = True
+        return {
+            "ok": True,
+            "status": "ok",
+            "model": str(data.get("model") or payload["model"]),
+            "calibrated": bool(data.get("calibrated", True)),
+            "calibration_version": str(data.get("calibration_version") or ""),
+            "answers": data.get("answers") if data.get("answers") is not None else {},
+            "input_tokens": input_tokens,
+            "output_tokens": 0,
+            "cost_usd": actual_cost_usd,
+            "reserve_usd": reserve_info["reserve_usd"],
+            "max_window_ceiling_usd": reserve_info["max_window_ceiling_usd"],
+            "http_status": http_status,
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        }
+    finally:
+        if reservation_id:
+            _reconcile_budget_reservation(
+                eff_root,
+                reservation_id,
+                actual_cost_usd=actual_cost_usd if committed else 0.0,
+                committed=committed,
+                burst_id=burst_id or "decisions",
+                card_uid=card_uid,
+            )
+
+
 def route_llm_call(
     repo_root: Path | str,
     *,
@@ -5807,12 +6131,22 @@ __all__ = [
     "CIRCUIT_BREAKER_THRESHOLD",
     "COST_TIERS",
     "COST_TIER_RANK",
+    "DECISION_ALLOWED_HOST",
+    "DECISION_BATCH_TIMEOUT_S",
+    "DECISION_DEFAULT_MODEL",
+    "DECISION_ENDPOINT_URL",
+    "DECISION_INPUT_PER_1M_FALLBACK",
+    "DECISION_INTERACTIVE_TIMEOUT_S",
+    "DECISION_MAX_INPUT_TOKENS",
+    "DECISION_MAX_QUESTIONS",
+    "DECISION_MIN_QUESTIONS",
     "DEFAULT_EFFORT_FALLBACK",
     "DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK",
     "DEFAULT_MAX_TOKENS_PER_CALL",
     "DEFAULT_MIN_RESPONSE_TOKENS",
     "DEFAULT_SETTINGS",
     "DEFAULT_TIMEOUT_SECONDS",
+    "DecisionInputTooLargeError",
     "EFFORT_LEVELS",
     "EFFORT_THINKING_BUDGET_RATIO_FALLBACK",
     "LOOPBACK_HOSTS",
@@ -5841,7 +6175,9 @@ __all__ = [
     "apply_effort_to_payload",
     "apply_preset_config",
     "build_updated_models_doc",
+    "call_decision_api",
     "discover_model_capabilities",
+    "estimate_decision_micro_reserve",
     "evaluate_model_routing_budget_gate",
     "infer_cost_tier",
     "load_effective_models_config",

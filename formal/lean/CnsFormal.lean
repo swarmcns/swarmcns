@@ -128,3 +128,4 @@ import CnsFormal.ChatNavActionGateMatrix
 import CnsFormal.ScaleAutoAdaptGateMatrix
 import CnsFormal.K8sDeployGateMatrix
 import CnsFormal.RecapAndBriefGateMatrix
+import CnsFormal.DecisionGateMatrix

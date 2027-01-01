@@ -645,6 +645,12 @@ DEFAULT_PRICING_FALLBACK: dict[str, Any] = {
             "cache_read_per_1m": 0.075,
             "billing_mode": "api",
         },
+        "gemini-decision-2": {
+            "input_per_1m": 0.10,
+            "output_per_1m": 0.00,
+            "cache_read_per_1m": 0.0,
+            "billing_mode": "api",
+        },
         "gpt-4.1": {
             "input_per_1m": 2.0,
             "output_per_1m": 8.0,
