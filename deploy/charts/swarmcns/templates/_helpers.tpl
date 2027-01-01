@@ -63,6 +63,11 @@ Fail-closed validation guard for single-namespace RFC-1123 naming and Postgres T
 {{- fail (printf "ExternalSecrets must use namespace-scoped SecretStore (got %q); ClusterSecretStore is blocked." $storeKind) -}}
 {{- end -}}
 {{- end -}}
+{{- range (.Values.secrets.externalSecrets.llmKeyNames | default list) -}}
+{{- if not (regexMatch "^[A-Z][A-Z0-9_]{1,63}$" (toString .)) -}}
+{{- fail (printf "Invalid secrets.externalSecrets.llmKeyNames entry %q: must match ^[A-Z][A-Z0-9_]{1,63}$." (toString .)) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/*

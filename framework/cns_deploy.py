@@ -112,6 +112,17 @@ _PG_URL_RE = re.compile(
     r"^(?P<scheme>postgres(?:ql)?)://(?P<rest>[^\s]+)$",
     re.IGNORECASE,
 )
+_LLM_KEY_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
+_LLM_KEY_DEFAULT_NAME: str = "GEMINI_API_KEY"
+_LLM_INPUT_MAX_BYTES: int = 65536
+_LLM_EGRESS_ALLOWED_COMPONENTS: frozenset[str] = frozenset({"cns-mcp", "campaigns-steward"})
+_ALL_KNOWN_COMPONENTS: tuple[str, ...] = (
+    "cns-mcp",
+    "campaigns-steward",
+    "enclaves-custodian",
+    "postgres",
+)
+_LLM_HTTPS_PORT: int = 443
 
 _WORKLOAD_KINDS: frozenset[str] = frozenset(
     {"Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod", "ReplicaSet"}
@@ -604,6 +615,7 @@ def render_k8s_values(
     create_namespace: bool = False,
     replicas: int = 1,
     release_name: str = DEFAULT_RELEASE_NAME,
+    allow_llm_https_egress: bool = False,
     as_dict: bool = False,
 ) -> str | dict[str, Any]:
     """Render a Helm ``values.yaml`` override for ``deploy/charts/swarmcns/``."""
@@ -656,6 +668,7 @@ def render_k8s_values(
         },
         "networkPolicy": {
             "enabled": True,
+            "allowLlmHttpsEgress": bool(allow_llm_https_egress),
         },
         "cnsMcp": {
             "enabled": True,
@@ -1042,6 +1055,7 @@ def render_k8s_manifests(
     create_namespace: bool = False,
     replicas: int = 1,
     release_name: str = DEFAULT_RELEASE_NAME,
+    allow_llm_https_egress: bool = False,
 ) -> str:
     """Render complete, offline, single-namespace multi-document Kubernetes YAML."""
     effective_sslmode = _validate_render_options(
@@ -1181,6 +1195,37 @@ def render_k8s_manifests(
             },
         }
     )
+
+    if allow_llm_https_egress:
+        for llm_component in ("cns-mcp", "campaigns-steward"):
+            docs.append(
+                {
+                    "apiVersion": "networking.k8s.io/v1",
+                    "kind": "NetworkPolicy",
+                    "metadata": {
+                        "name": f"{release_name}-llm-https-egress-{llm_component}",
+                        "namespace": namespace,
+                        "labels": _base_labels(llm_component, release_name, version),
+                    },
+                    "spec": {
+                        "podSelector": {
+                            "matchLabels": {
+                                "app.kubernetes.io/name": "swarmcns",
+                                "app.kubernetes.io/instance": release_name,
+                                "app.kubernetes.io/component": llm_component,
+                            }
+                        },
+                        "policyTypes": ["Egress"],
+                        "egress": [
+                            {
+                                "ports": [
+                                    {"protocol": "TCP", "port": _LLM_HTTPS_PORT},
+                                ]
+                            }
+                        ],
+                    },
+                }
+            )
 
     # Workload 1: cns-mcp
     docs.append(
@@ -1549,11 +1594,145 @@ def _audit_single_doc_metadata(
     return single_ns_ok, secret_ro_ok, zero_dns_ok, no_lockin_ok
 
 
+def _netpol_selector_matches_component(pod_selector: Mapping[str, Any], component: str) -> bool:
+    """Return True if a NetworkPolicy podSelector could match ``component`` (fail-closed)."""
+    match_labels = pod_selector.get("matchLabels")
+    if isinstance(match_labels, Mapping) and "app.kubernetes.io/component" in match_labels:
+        if str(match_labels["app.kubernetes.io/component"]) != component:
+            return False
+    match_exprs = pod_selector.get("matchExpressions")
+    if isinstance(match_exprs, list):
+        for expr in match_exprs:
+            if not isinstance(expr, Mapping):
+                continue
+            if str(expr.get("key") or "") != "app.kubernetes.io/component":
+                continue
+            op = str(expr.get("operator") or "")
+            vals = [str(v) for v in (expr.get("values") or [])] if isinstance(expr.get("values"), list) else []
+            if op == "In" and component not in vals:
+                return False
+            if op == "NotIn" and component in vals:
+                return False
+            if op == "DoesNotExist":
+                return False
+    return True
+
+
+def _netpol_selector_scoped_to_llm_components(pod_selector: Mapping[str, Any]) -> bool:
+    """Return True iff ``pod_selector`` positively restricts pods to LLM egress components."""
+    matched = [c for c in _ALL_KNOWN_COMPONENTS if _netpol_selector_matches_component(pod_selector, c)]
+    if not matched or any(c not in _LLM_EGRESS_ALLOWED_COMPONENTS for c in matched):
+        return False
+
+    positive_scoped = False
+    match_labels = pod_selector.get("matchLabels")
+    if isinstance(match_labels, Mapping) and "app.kubernetes.io/component" in match_labels:
+        val = str(match_labels["app.kubernetes.io/component"])
+        if val not in _LLM_EGRESS_ALLOWED_COMPONENTS:
+            return False
+        positive_scoped = True
+
+    match_exprs = pod_selector.get("matchExpressions")
+    if isinstance(match_exprs, list):
+        for expr in match_exprs:
+            if not isinstance(expr, Mapping):
+                continue
+            if str(expr.get("key") or "") != "app.kubernetes.io/component":
+                continue
+            op = str(expr.get("operator") or "")
+            vals = [str(v) for v in (expr.get("values") or [])] if isinstance(expr.get("values"), list) else []
+            if op == "In" and vals and all(v in _LLM_EGRESS_ALLOWED_COMPONENTS for v in vals):
+                positive_scoped = True
+            else:
+                return False
+    return positive_scoped
+
+
+def _egress_rule_is_intra_namespace_only(rule: Mapping[str, Any], expected_namespace: str) -> bool:
+    """Return True when an egress rule only allows peers inside ``expected_namespace``."""
+    peers = rule.get("to")
+    if not isinstance(peers, list) or not peers:
+        return False
+    for peer in peers:
+        if not isinstance(peer, Mapping):
+            return False
+        if "ipBlock" in peer:
+            return False
+        ns_sel = peer.get("namespaceSelector")
+        if ns_sel is not None:
+            match_labels = (
+                ns_sel.get("matchLabels")
+                if isinstance(ns_sel, Mapping) and isinstance(ns_sel.get("matchLabels"), Mapping)
+                else {}
+            )
+            if match_labels.get("kubernetes.io/metadata.name") != expected_namespace:
+                return False
+            if isinstance(ns_sel, Mapping) and ns_sel.get("matchExpressions"):
+                return False
+        if "podSelector" not in peer and ns_sel is None:
+            return False
+    return True
+
+
+def _egress_rule_ports_match_strict(
+    rule: Mapping[str, Any],
+    *,
+    allowed_port: int,
+    allowed_protocols: frozenset[str],
+    default_protocol: str = "TCP",
+) -> bool:
+    """Return True iff rule.ports is non-empty and every entry strictly matches port/protocol."""
+    rule_ports = rule.get("ports")
+    if not isinstance(rule_ports, list) or not rule_ports:
+        return False
+    for p in rule_ports:
+        if not isinstance(p, Mapping):
+            return False
+        port = p.get("port")
+        if isinstance(port, bool) or port != allowed_port:
+            return False
+        end_port = p.get("endPort")
+        if end_port is not None and (isinstance(end_port, bool) or end_port != allowed_port):
+            return False
+        proto = str(p.get("protocol") or default_protocol).upper()
+        if proto not in allowed_protocols:
+            return False
+    return True
+
+
+def _egress_rule_allows_tcp_443(rule: Mapping[str, Any]) -> bool:
+    """Return True if an egress rule permits TCP port 443 (including wildcard/empty ports)."""
+    rule_ports = rule.get("ports")
+    if not isinstance(rule_ports, list) or not rule_ports:
+        return True
+    for p in rule_ports:
+        if not isinstance(p, Mapping):
+            return True
+        proto = str(p.get("protocol") or "TCP").upper()
+        if proto != "TCP":
+            continue
+        port = p.get("port")
+        if port is None:
+            return True
+        if isinstance(port, str) and port.lower() == "https":
+            return True
+        if isinstance(port, int) and not isinstance(port, bool):
+            end_port = p.get("endPort")
+            if end_port is None:
+                if port == _LLM_HTTPS_PORT:
+                    return True
+            elif isinstance(end_port, int) and not isinstance(end_port, bool):
+                if port <= _LLM_HTTPS_PORT <= end_port:
+                    return True
+    return False
+
+
 def audit_k8s_manifests(
     yaml_text: str,
     *,
     expected_namespace: str = DEFAULT_K8S_NAMESPACE,
     postgres_mode: str = "bundled",
+    allow_llm_https_egress: bool = False,
 ) -> dict[str, Any]:
     """Statically audit multi-document K8s YAML against all 8 security invariants."""
     findings: list[dict[str, str]] = []
@@ -1737,9 +1916,15 @@ def audit_k8s_manifests(
                             }
                         )
 
-        # NetworkPolicy single-namespace confinement
+        # NetworkPolicy single-namespace confinement & scoped LLM HTTPS egress
         if kind == "NetworkPolicy":
             np_spec = raw_doc.get("spec") if isinstance(raw_doc.get("spec"), Mapping) else {}
+            np_pod_sel = (
+                np_spec.get("podSelector")
+                if isinstance(np_spec.get("podSelector"), Mapping)
+                else {}
+            )
+            policy_types = np_spec.get("policyTypes")
             for direction, peer_key in (("ingress", "from"), ("egress", "to")):
                 rules = np_spec.get(direction)
                 if not isinstance(rules, list):
@@ -1747,19 +1932,75 @@ def audit_k8s_manifests(
                 for rule in rules:
                     if not isinstance(rule, Mapping):
                         continue
+                    is_dns_port53_only = False
+                    if direction == "egress":
+                        is_dns_port53_only = _egress_rule_ports_match_strict(
+                            rule,
+                            allowed_port=53,
+                            allowed_protocols=frozenset({"UDP", "TCP"}),
+                            default_protocol="UDP",
+                        )
+                        is_external_pg_only = postgres_mode == "external" and _egress_rule_ports_match_strict(
+                            rule,
+                            allowed_port=DEFAULT_POSTGRES_PORT,
+                            allowed_protocols=frozenset({"TCP"}),
+                            default_protocol="TCP",
+                        )
+                        is_intra_ns = _egress_rule_is_intra_namespace_only(rule, expected_namespace)
+                        if not is_intra_ns and not is_dns_port53_only and not is_external_pg_only:
+                            is_strict_443 = _egress_rule_ports_match_strict(
+                                rule,
+                                allowed_port=_LLM_HTTPS_PORT,
+                                allowed_protocols=frozenset({"TCP"}),
+                                default_protocol="TCP",
+                            )
+                            allows_443 = _egress_rule_allows_tcp_443(rule)
+                            scoped_llm = _netpol_selector_scoped_to_llm_components(np_pod_sel)
+                            if not allow_llm_https_egress:
+                                single_namespace_confined = False
+                                detail = (
+                                    "TCP 443 egress" if allows_443 else "external egress"
+                                )
+                                findings.append(
+                                    {
+                                        "check": "single_namespace_confined",
+                                        "severity": "error",
+                                        "resource": resource_id,
+                                        "message": (
+                                            f"Unrequested {detail} rule present while "
+                                            "allow_llm_https_egress is disabled"
+                                        ),
+                                    }
+                                )
+                            elif not is_strict_443:
+                                single_namespace_confined = False
+                                findings.append(
+                                    {
+                                        "check": "single_namespace_confined",
+                                        "severity": "error",
+                                        "resource": resource_id,
+                                        "message": (
+                                            "Opt-in LLM egress rule must restrict ports strictly to TCP 443"
+                                        ),
+                                    }
+                                )
+                            elif not scoped_llm:
+                                single_namespace_confined = False
+                                findings.append(
+                                    {
+                                        "check": "single_namespace_confined",
+                                        "severity": "error",
+                                        "resource": resource_id,
+                                        "message": (
+                                            "TCP 443 egress rule must be scoped strictly to "
+                                            "cns-mcp and/or campaigns-steward pods "
+                                            "(enclaves-custodian and postgres must remain zero-internet-egress)"
+                                        ),
+                                    }
+                                )
                     peers = rule.get(peer_key)
                     if not isinstance(peers, list):
                         continue
-                    is_dns_port53_only = False
-                    if direction == "egress":
-                        rule_ports = rule.get("ports")
-                        if isinstance(rule_ports, list) and rule_ports:
-                            is_dns_port53_only = all(
-                                isinstance(p, Mapping)
-                                and p.get("port") == 53
-                                and str(p.get("protocol") or "UDP").upper() in ("UDP", "TCP")
-                                for p in rule_ports
-                            )
                     for peer in peers:
                         if not isinstance(peer, Mapping):
                             continue
@@ -1799,6 +2040,8 @@ def audit_k8s_manifests(
                                         "message": f"NetworkPolicy {direction} namespaceSelector escapes '{expected_namespace}'",
                                     }
                                 )
+            # Catch policyTypes including Egress with empty rule list (deny-all is safe; do nothing).
+            _ = policy_types
 
         # ConfigMap Postgres TLS inspection
         if kind == "ConfigMap":
@@ -2215,6 +2458,7 @@ def audit_k8s_manifests(
         "decision": decision,
         "namespace": expected_namespace,
         "postgres_mode": postgres_mode,
+        "allow_llm_https_egress": bool(allow_llm_https_egress),
         "document_count": len(docs),
         "checks": {
             "namespace_valid": namespace_valid,
@@ -2417,6 +2661,157 @@ def _read_bootstrap_state(state_path: Path, *, repo_root: Path | None = None) ->
     return {"bootstrap_epoch": 0}
 
 
+def _normalize_llm_key_names(raw: Sequence[str] | str | None) -> list[str]:
+    """Validate and deduplicate operator-supplied LLM secret key names."""
+    if raw is None:
+        return []
+    items = [raw] if isinstance(raw, str) else list(raw)
+    result: list[str] = []
+    for entry in items:
+        if not isinstance(entry, str):
+            raise ValueError(f"invalid LLM key name {entry!r}; expected uppercase identifier")
+        if not entry.strip():
+            raise ValueError("LLM key name must not be empty")
+        for part in entry.split(","):
+            name = part.strip()
+            if not name:
+                raise ValueError("LLM key name must not be empty")
+            if not _LLM_KEY_NAME_RE.fullmatch(name):
+                raise ValueError(
+                    f"invalid LLM key name {name!r}; must match ^[A-Z][A-Z0-9_]{{1,63}}$"
+                )
+            if name not in result:
+                result.append(name)
+    return result
+
+
+def _read_regular_secret_input_file(raw_path: Path | str, *, label: str) -> str:
+    """Safely read an operator-supplied secret input file without symlinks or echoing."""
+    path = Path(raw_path).expanduser()
+    if path.is_symlink():
+        raise PermissionError(f"Refusing symlink path for {label}: {path}")
+    _refuse_symlink_output_path(
+        path,
+        Path(path.anchor) if path.is_absolute() else Path.cwd().resolve(),
+    )
+    try:
+        lstat = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise ValueError(f"{label} does not exist: {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"{label} is not accessible: {path}") from exc
+    if not stat.S_ISREG(lstat.st_mode):
+        raise ValueError(f"{label} must be a regular file: {path}")
+    if lstat.st_size > _LLM_INPUT_MAX_BYTES:
+        raise ValueError(f"{label} exceeds maximum allowed size ({_LLM_INPUT_MAX_BYTES} bytes)")
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Failed to read {label} as UTF-8: {path}") from exc
+
+
+def _parse_llm_env_file(
+    raw_path: Path | str,
+    *,
+    requested_names: Sequence[str] | None = None,
+) -> dict[str, str]:
+    """Parse an explicit operator-supplied dotenv file without reading ``os.environ``."""
+    text = _read_regular_secret_input_file(raw_path, label="--llm-env-file")
+    req_list = list(requested_names or [])
+    req_set = set(req_list)
+    parsed: dict[str, str] = {}
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") and "=" in line:
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            raise ValueError(f"malformed entry on line {lineno} in --llm-env-file (expected KEY=VALUE)")
+        key_raw, val_raw = line.split("=", 1)
+        key = key_raw.strip()
+        if req_set and key not in req_set:
+            continue
+        if not _LLM_KEY_NAME_RE.fullmatch(key):
+            raise ValueError(
+                f"invalid LLM key name on line {lineno} in --llm-env-file; "
+                "must match ^[A-Z][A-Z0-9_]{1,63}$"
+            )
+        val = val_raw.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if not val:
+            raise ValueError(f"LLM key {key!r} in --llm-env-file must not be empty")
+        if key in parsed:
+            raise ValueError(f"duplicate LLM key {key!r} in --llm-env-file")
+        parsed[key] = val
+
+    if req_list:
+        missing = [name for name in req_list if name not in parsed]
+        if missing:
+            raise ValueError(
+                f"requested LLM key(s) not found in --llm-env-file: {', '.join(missing)}"
+            )
+        return {name: parsed[name] for name in req_list}
+
+    if not parsed:
+        raise ValueError("--llm-env-file contains no valid KEY=VALUE entries")
+    return parsed
+
+
+def _read_llm_key_file(
+    raw_path: Path | str,
+    *,
+    requested_names: Sequence[str] | None = None,
+) -> dict[str, str]:
+    """Read a single raw LLM key from an explicit operator-supplied file."""
+    req_list = list(requested_names or [])
+    if len(req_list) > 1:
+        raise ValueError("--llm-key-file supports at most one --llm-key-name")
+    key_name = req_list[0] if req_list else _LLM_KEY_DEFAULT_NAME
+    text = _read_regular_secret_input_file(raw_path, label="--llm-key-file")
+    value = text.strip()
+    if not value or "\n" in value or "\r" in value:
+        raise ValueError("--llm-key-file must contain a single non-empty key value")
+    return {key_name: value}
+
+
+def _resolve_operator_llm_keys(
+    *,
+    mode: str,
+    llm_env_file: Path | str | None,
+    llm_key_file: Path | str | None,
+    llm_key_names: Sequence[str] | str | None,
+) -> tuple[dict[str, str], list[str]]:
+    """Resolve explicit operator-selected LLM keys without touching ``os.environ``."""
+    if llm_env_file is not None and llm_key_file is not None:
+        raise ValueError("cannot combine --llm-env-file and --llm-key-file")
+    names = _normalize_llm_key_names(llm_key_names)
+
+    if mode == "external-secrets":
+        if llm_env_file is not None:
+            parsed = _parse_llm_env_file(llm_env_file, requested_names=names)
+            return {}, list(parsed.keys())
+        if llm_key_file is not None:
+            parsed = _read_llm_key_file(llm_key_file, requested_names=names)
+            return {}, list(parsed.keys())
+        return {}, names
+
+    if llm_env_file is not None:
+        parsed = _parse_llm_env_file(llm_env_file, requested_names=names)
+        return parsed, list(parsed.keys())
+    if llm_key_file is not None:
+        parsed = _read_llm_key_file(llm_key_file, requested_names=names)
+        return parsed, list(parsed.keys())
+    if names:
+        raise ValueError(
+            "k8s-secret mode with --llm-key-name requires --llm-env-file or --llm-key-file "
+            "(ambient environment variables are never harvested)"
+        )
+    return {}, []
+
+
 def init_k8s_secrets(
     repo_root: Path | str | None = None,
     *,
@@ -2431,6 +2826,9 @@ def init_k8s_secrets(
     allowed_scopes: Sequence[str] | None = None,
     token_ttl: int | None = None,
     in_cluster_repo_root: str | None = None,
+    llm_env_file: Path | str | None = None,
+    llm_key_file: Path | str | None = None,
+    llm_key_names: Sequence[str] | str | None = None,
     rotate: bool = False,
     lock_timeout_seconds: float = 10.0,
 ) -> dict[str, Any]:
@@ -2518,6 +2916,13 @@ def init_k8s_secrets(
         if not pg_ok:
             raise ValueError(pg_err)
 
+    llm_secret_values, resolved_llm_key_names = _resolve_operator_llm_keys(
+        mode=mode,
+        llm_env_file=llm_env_file,
+        llm_key_file=llm_key_file,
+        llm_key_names=llm_key_names,
+    )
+
     base_dir = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
     if output_path is not None:
         raw_target = Path(output_path).expanduser()
@@ -2554,6 +2959,7 @@ def init_k8s_secrets(
                 "token_label": token_label,
                 "token_fingerprint": state.get("token_fingerprint"),
                 "bearer_token": None,
+                "llm_key_names": list(state.get("llm_key_names") or []),
             }
 
         is_rotation = target.exists() and rotate
@@ -2617,6 +3023,17 @@ def init_k8s_secrets(
                 },
             }
 
+            string_data: dict[str, str] = {
+                "mcp_http_tokens.json": json.dumps(tokens_payload, indent=2) + "\n",
+                "database_url": db_url,
+                "postgres_user": pg_user,
+                "postgres_password": pg_password,
+                "signing_key": signing_key,
+                "session_signing_key": session_key,
+            }
+            for llm_k, llm_v in llm_secret_values.items():
+                string_data[llm_k] = llm_v
+
             manifest: dict[str, Any] = {
                 "apiVersion": "v1",
                 "kind": "Secret",
@@ -2630,16 +3047,42 @@ def init_k8s_secrets(
                     },
                     "labels": _base_labels("secrets", DEFAULT_RELEASE_NAME, _get_cns_version()),
                 },
-                "stringData": {
-                    "mcp_http_tokens.json": json.dumps(tokens_payload, indent=2) + "\n",
-                    "database_url": db_url,
-                    "postgres_user": pg_user,
-                    "postgres_password": pg_password,
-                    "signing_key": signing_key,
-                    "session_signing_key": session_key,
-                },
+                "stringData": string_data,
             }
         else:
+            es_data: list[dict[str, Any]] = [
+                {
+                    "secretKey": "mcp_http_tokens.json",
+                    "remoteRef": {"key": f"swarmcns/{namespace}/mcp_http_tokens.json"},
+                },
+                {
+                    "secretKey": "database_url",
+                    "remoteRef": {"key": f"swarmcns/{namespace}/database_url"},
+                },
+                {
+                    "secretKey": "postgres_user",
+                    "remoteRef": {"key": f"swarmcns/{namespace}/postgres_user"},
+                },
+                {
+                    "secretKey": "postgres_password",
+                    "remoteRef": {"key": f"swarmcns/{namespace}/postgres_password"},
+                },
+                {
+                    "secretKey": "signing_key",
+                    "remoteRef": {"key": f"swarmcns/{namespace}/signing_key"},
+                },
+                {
+                    "secretKey": "session_signing_key",
+                    "remoteRef": {"key": f"swarmcns/{namespace}/session_signing_key"},
+                },
+            ]
+            for llm_k in resolved_llm_key_names:
+                es_data.append(
+                    {
+                        "secretKey": llm_k,
+                        "remoteRef": {"key": f"swarmcns/{namespace}/{llm_k}"},
+                    }
+                )
             manifest = {
                 "apiVersion": "external-secrets.io/v1beta1",
                 "kind": "ExternalSecret",
@@ -2663,32 +3106,7 @@ def init_k8s_secrets(
                         "creationPolicy": "Owner",
                         "template": {"type": "Opaque"},
                     },
-                    "data": [
-                        {
-                            "secretKey": "mcp_http_tokens.json",
-                            "remoteRef": {"key": f"swarmcns/{namespace}/mcp_http_tokens.json"},
-                        },
-                        {
-                            "secretKey": "database_url",
-                            "remoteRef": {"key": f"swarmcns/{namespace}/database_url"},
-                        },
-                        {
-                            "secretKey": "postgres_user",
-                            "remoteRef": {"key": f"swarmcns/{namespace}/postgres_user"},
-                        },
-                        {
-                            "secretKey": "postgres_password",
-                            "remoteRef": {"key": f"swarmcns/{namespace}/postgres_password"},
-                        },
-                        {
-                            "secretKey": "signing_key",
-                            "remoteRef": {"key": f"swarmcns/{namespace}/signing_key"},
-                        },
-                        {
-                            "secretKey": "session_signing_key",
-                            "remoteRef": {"key": f"swarmcns/{namespace}/session_signing_key"},
-                        },
-                    ],
+                    "data": es_data,
                 },
             }
 
@@ -2704,6 +3122,7 @@ def init_k8s_secrets(
             "postgres_mode": postgres_mode,
             "token_label": token_label if mode == "k8s-secret" else None,
             "token_fingerprint": token_fingerprint,
+            "llm_key_names": list(resolved_llm_key_names),
             "manifest_sha256": manifest_sha256,
             "updated_at": now_iso,
         }
@@ -2722,6 +3141,7 @@ def init_k8s_secrets(
             "token_label": token_label if mode == "k8s-secret" else None,
             "token_fingerprint": token_fingerprint,
             "bearer_token": raw_token,
+            "llm_key_names": list(resolved_llm_key_names),
         }
         if mode == "k8s-secret" and token_profile == "cloud_worker":
             result_payload["ttl_seconds"] = eff_token_ttl
@@ -2753,6 +3173,11 @@ def _build_deploy_parser() -> argparse.ArgumentParser:
     p_k8s.add_argument("--create-namespace", action="store_true")
     p_k8s.add_argument("--replicas", type=int, default=1)
     p_k8s.add_argument("--release-name", default=DEFAULT_RELEASE_NAME)
+    p_k8s.add_argument(
+        "--allow-llm-https-egress",
+        action="store_true",
+        help="Opt in to TCP 443 egress ONLY for cns-mcp and campaigns-steward pods.",
+    )
     p_k8s.add_argument("--format", choices=("manifests", "values"), default="manifests")
     p_k8s.add_argument("--output", "-o", default=None)
     p_k8s.add_argument("--audit", action="store_true")
@@ -2771,6 +3196,22 @@ def _build_deploy_parser() -> argparse.ArgumentParser:
     p_sec.add_argument("--allowed-scopes", default=None, help="Comma-separated ScopeId list")
     p_sec.add_argument("--token-ttl", type=int, default=None, help="Token TTL in seconds (60..86400 for cloud_worker; default 14400)")
     p_sec.add_argument("--in-cluster-repo-root", default=None, help=f"In-cluster repo root mount path for cloud_worker binding (default {DEFAULT_REPO_ROOT_MOUNT})")
+    p_sec.add_argument(
+        "--llm-env-file",
+        default=None,
+        help="Explicit dotenv file with operator-selected LLM API keys (never reads os.environ).",
+    )
+    p_sec.add_argument(
+        "--llm-key-file",
+        default=None,
+        help="Explicit file containing a single raw LLM API key (never reads os.environ).",
+    )
+    p_sec.add_argument(
+        "--llm-key-name",
+        action="append",
+        default=None,
+        help="Repeatable or comma-separated LLM key name matching ^[A-Z][A-Z0-9_]{1,63}$.",
+    )
     p_sec.add_argument("--rotate", action="store_true")
     p_sec.add_argument("--json", action="store_true")
 
@@ -2778,6 +3219,11 @@ def _build_deploy_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--file", "-f", required=True, help="YAML file path, or '-' for stdin")
     p_val.add_argument("--namespace", default=DEFAULT_K8S_NAMESPACE)
     p_val.add_argument("--postgres-mode", choices=VALID_POSTGRES_MODES, default="bundled")
+    p_val.add_argument(
+        "--allow-llm-https-egress",
+        action="store_true",
+        help="Permit scoped TCP 443 egress strictly for cns-mcp and campaigns-steward pods.",
+    )
     p_val.add_argument("--json", action="store_true")
 
     return parser
@@ -2810,6 +3256,7 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
                         create_namespace=ns.create_namespace,
                         replicas=ns.replicas,
                         release_name=ns.release_name,
+                        allow_llm_https_egress=ns.allow_llm_https_egress,
                     )
                 )
                 audit_result: dict[str, Any] | None = None
@@ -2827,12 +3274,14 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
                     create_namespace=ns.create_namespace,
                     replicas=ns.replicas,
                     release_name=ns.release_name,
+                    allow_llm_https_egress=ns.allow_llm_https_egress,
                 )
                 audit_result = (
                     audit_k8s_manifests(
                         rendered,
                         expected_namespace=ns.namespace,
                         postgres_mode=ns.postgres_mode,
+                        allow_llm_https_egress=ns.allow_llm_https_egress,
                     )
                     if ns.audit
                     else None
@@ -2896,6 +3345,9 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
                 allowed_scopes=scopes,
                 token_ttl=ns.token_ttl,
                 in_cluster_repo_root=ns.in_cluster_repo_root,
+                llm_env_file=ns.llm_env_file,
+                llm_key_file=ns.llm_key_file,
+                llm_key_names=ns.llm_key_name,
                 rotate=ns.rotate,
             )
             if ns.json:
@@ -2908,6 +3360,10 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
                 )
                 if result.get("token_fingerprint"):
                     sys.stdout.write(f"MCP token fingerprint: {result['token_fingerprint']}\n")
+                if result.get("llm_key_names"):
+                    sys.stdout.write(
+                        f"LLM key names included: {', '.join(result['llm_key_names'])}\n"
+                    )
                 if result.get("bearer_token"):
                     sys.stdout.write(
                         f"MCP bearer token (shown once — save now): {result['bearer_token']}\n"
@@ -2921,6 +3377,7 @@ def main_deploy(args: Sequence[str] | argparse.Namespace | None = None) -> int:
                 yaml_text,
                 expected_namespace=ns.namespace,
                 postgres_mode=ns.postgres_mode,
+                allow_llm_https_egress=ns.allow_llm_https_egress,
             )
             if ns.json:
                 sys.stdout.write(json.dumps(result, indent=2) + "\n")

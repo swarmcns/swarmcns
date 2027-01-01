@@ -124,6 +124,8 @@ class TestHelmChartStructureAndInvariants:
         assert values["secrets"]["secretDefaultMode"] == 0o440
         assert values["secrets"]["mode"] == "k8s-secret"
         assert values["networkPolicy"]["enabled"] is True
+        assert values["networkPolicy"]["allowLlmHttpsEgress"] is False
+        assert values["secrets"]["externalSecrets"]["llmKeyNames"] == []
         assert values["postgres"]["mode"] == "bundled"
         assert values["postgres"]["bundled"]["persistence"]["storageClassName"] == ""
         assert values["postgres"]["external"]["sslMode"] == "require"
@@ -259,6 +261,8 @@ class TestHelmChartStructureAndInvariants:
         assert "kind: NetworkPolicy" in np_text
         assert "default-deny" in np_text
         assert "allow-intra-namespace" in np_text
+        assert ".Values.networkPolicy.allowLlmHttpsEgress" in np_text
+        assert 'list "cns-mcp" "campaigns-steward"' in np_text
         assert 'include "swarmcns.namespace"' in np_text
 
     def test_optional_helm_cli_lint_and_render(self) -> None:
@@ -304,6 +308,25 @@ class TestHelmChartStructureAndInvariants:
             check=False,
         )
         assert bad_ssl.returncode != 0
+
+        egress = subprocess.run(
+            [
+                helm_bin,
+                "template",
+                "swarmcns",
+                str(CHART_DIR),
+                "--set",
+                "networkPolicy.allowLlmHttpsEgress=true",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert egress.returncode == 0, egress.stderr
+        assert "swarmcns-llm-https-egress-cns-mcp" in egress.stdout
+        assert "swarmcns-llm-https-egress-campaigns-steward" in egress.stdout
+        assert "swarmcns-llm-https-egress-enclaves-custodian" not in egress.stdout
+        assert "swarmcns-llm-https-egress-postgres" not in egress.stdout
 
 
 class TestDockerfileAndEntrypoint:

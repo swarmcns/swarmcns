@@ -56,6 +56,9 @@ secrets:
     secretStoreRef:
       kind: "SecretStore"
       name: "swarmcns-secret-store"
+    # Optional operator-declared uppercase LLM key names (^[A-Z][A-Z0-9_]{1,63}$)
+    # rendered as ExternalSecret remoteRef placeholders with zero raw credentials.
+    llmKeyNames: []
     remoteKeys:
       mcpHttpTokens: "swarmcns/mcp_http_tokens.json"
       databaseUrl: "swarmcns/database_url"
@@ -67,6 +70,9 @@ secrets:
 # Network isolation inside the single namespace.
 networkPolicy:
   enabled: true
+  # Strict zero-internet-egress by default. When true, grants TCP 443 egress
+  # ONLY to cns-mcp and campaigns-steward pods (never enclaves-custodian or postgres).
+  allowLlmHttpsEgress: false
   # Optional extra ingress peers allowed to reach cns-mcp:8766 (e.g. an ingress controller namespace).
   mcpIngressFrom: []
   # Optional CIDR blocks for external Postgres when postgres.mode == "external".

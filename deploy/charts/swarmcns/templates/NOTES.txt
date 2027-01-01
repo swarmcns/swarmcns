@@ -13,5 +13,6 @@ Secrets mode:  {{ .Values.secrets.mode }} (secret={{ .Values.secrets.existingSec
 
 3. Security reminder:
    - This chart manages zero DNS/registrar records and creates zero ClusterRoles.
-   - Ensure Secret {{ .Values.secrets.existingSecretName }} exists in namespace {{ include "swarmcns.namespace" . }} (for example via `cns deploy init-secrets --namespace {{ include "swarmcns.namespace" . }}`).
+   - LLM HTTPS egress (TCP 443) is disabled by default; when networkPolicy.allowLlmHttpsEgress=true, it is granted only to cns-mcp and campaigns-steward pods (enclaves-custodian and postgres remain zero-internet-egress).
+   - Ensure Secret {{ .Values.secrets.existingSecretName }} exists in namespace {{ include "swarmcns.namespace" . }} (for example via `cns deploy init-secrets --namespace {{ include "swarmcns.namespace" . }}`; pass `--llm-env-file` or `--llm-key-file` and `--llm-key-name` to include operator-selected LLM keys explicitly).
    - Canonical Secret keys: mcp_http_tokens.json, database_url, postgres_user, postgres_password, signing_key, session_signing_key.

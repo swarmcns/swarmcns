@@ -56,5 +56,7 @@ Required keys in the secret:
 | `postgres.mode` | `bundled` | `bundled` deploys an in-namespace StatefulSet; `external` wires TLS-enforced external DB. |
 | `postgres.external.sslMode` | `require` | Must be `require`, `verify-ca`, or `verify-full` when `postgres.mode=external`. |
 | `secrets.mode` | `k8s-secret` | `k8s-secret` (pre-created read-only Secret) or `external-secrets` (`ExternalSecret` pull). |
+| `secrets.externalSecrets.llmKeyNames` | `[]` | Optional uppercase LLM key names (`^[A-Z][A-Z0-9_]{1,63}$`) pulled via `ExternalSecret`. |
 | `networkPolicy.enabled` | `true` | Enforce intra-namespace ingress/egress NetworkPolicies. |
+| `networkPolicy.allowLlmHttpsEgress` | `false` | Opt-in TCP `443` egress strictly for `cns-mcp` and `campaigns-steward` pods (`enclaves-custodian` and `postgres` stay zero-internet-egress). |
 | `postgres.bundled.persistence.storageClassName` | `""` | Empty uses cluster default StorageClass (no vendor lock-in). |
