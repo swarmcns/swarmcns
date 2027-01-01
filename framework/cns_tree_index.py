@@ -654,6 +654,10 @@ def _load_repo_scope_context(root_res: Path) -> dict[str, Any]:
     """Load merged sidecar scope overrides, storage.default_scope/mounts, and privacy_policy.yaml (fail-closed)."""
     sidecar_ok = True
     sidecar_map: dict[str, str] = {}
+    try:
+        import cns_storage_git as _cs_git_sc  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        _cs_git_sc = None
     for dname in (".cns-local", ".eos-local"):
         ldir = root_res / dname
         try:
@@ -670,14 +674,32 @@ def _load_repo_scope_context(root_res: Path) -> dict[str, Any]:
                 if not isinstance(parsed, dict):
                     sidecar_ok = False
                     break
-                for k, v in parsed.items():
-                    if not isinstance(k, str) or not isinstance(v, str):
+                if (
+                    "scopes" in parsed
+                    and isinstance(parsed.get("scopes"), dict)
+                    and set(parsed.keys()) <= {"version", "scopes"}
+                ):
+                    raw_entries = parsed["scopes"]
+                else:
+                    raw_entries = parsed
+                for k, v in raw_entries.items():
+                    if not isinstance(k, str) or not k.strip() or "\x00" in k:
                         sidecar_ok = False
                         break
-                    rk = k.strip().replace("\\", "/").lstrip("./")
+                    rk = k.strip().replace("\\", "/")
+                    while rk.startswith("./"):
+                        rk = rk[2:]
+                    rk = rk.strip("/")
+                    if not rk or any(seg in ("", ".", "..") for seg in rk.split("/")):
+                        sidecar_ok = False
+                        break
+                    if not isinstance(v, str) or not v.strip():
+                        sidecar_ok = False
+                        break
                     rv = v.strip().lower()
-                    if not rk or not rv:
-                        continue
+                    if _cs_git_sc is not None and not _cs_git_sc.is_valid_scope_id(rv):
+                        sidecar_ok = False
+                        break
                     prev = sidecar_map.get(rk)
                     sidecar_map[rk] = _clamp_tree_scope(prev, rv) if prev else rv
                 if not sidecar_ok:
@@ -743,16 +765,29 @@ def _load_repo_scope_context(root_res: Path) -> dict[str, Any]:
 
 
 def _sidecar_lookup_rel(sidecar_map: Mapping[str, str], rel_path: str) -> str:
-    norm = str(rel_path or "").strip().replace("\\", "/").lstrip("./").rstrip("/")
+    norm = str(rel_path or "").strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.strip("/")
     if not norm or not sidecar_map:
         return ""
     eff = ""
     parts = norm.split("/")
     for i in range(1, len(parts) + 1):
         cand = "/".join(parts[:i])
-        val = sidecar_map.get(cand)
-        if val:
-            eff = _clamp_tree_scope(eff, val) if eff else val
+        alts = [cand]
+        if "/_cns/" in cand:
+            alts.append(cand.replace("/_cns/", "/_eos/", 1))
+        elif "/_eos/" in cand:
+            alts.append(cand.replace("/_eos/", "/_cns/", 1))
+        elif cand.endswith("/_cns"):
+            alts.append(cand[:-5] + "/_eos")
+        elif cand.endswith("/_eos"):
+            alts.append(cand[:-5] + "/_cns")
+        for key in alts:
+            val = sidecar_map.get(key)
+            if val:
+                eff = _clamp_tree_scope(eff, val) if eff else val
     return eff
 
 
@@ -1876,6 +1911,7 @@ def _try_incremental_refresh(
     }
     new_dirs = dict(dirs_map)
     stream_entries = _configured_stream_entries(root_res)
+    scope_ctx = _load_repo_scope_context(root_res)
     for er in sorted(affected_epics):
         ep_path = root_res / er
         meta_name = _detect_epic_meta_name(ep_path)
@@ -1892,6 +1928,7 @@ def _try_incremental_refresh(
             include_evidence=include_evidence,
             stream_scope=st_scope,
             stream_private=st_priv,
+            scope_ctx=scope_ctx,
         )
         new_epics_by_rel[ep_entry.rel_path] = ep_entry
         for it_entry in ep_items:

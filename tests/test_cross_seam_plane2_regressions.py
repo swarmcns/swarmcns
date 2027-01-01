@@ -678,3 +678,132 @@ def test_verifier_p1_3_recap_specs_written_frontmatter_and_sidecar_isolation(tmp
     sec4_text = "\n".join(rec_pub["sections"]["artifacts_and_code_touched"]["items"])
     assert "001_099_PRIV_SPEC.md" not in sec4_text
     assert "001_098_SIDECAR_SPEC.md" not in sec4_text
+
+
+def test_verifier_round2_incremental_refresh_envelope_sidecar_and_decisions_scope(tmp_path: Path) -> None:
+    import cns_recap
+
+    # P0-1 (Round 2): _try_incremental_refresh preserves scope_ctx on newly added cards
+    repo = tmp_path / "verif_r2_inc"
+    repo.mkdir()
+    (repo / "cns").mkdir(exist_ok=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "repo_id: verif-r2\n"
+        "privacy:\n"
+        "  repo_posture: public\n"
+        "  force_private_tags:\n"
+        "    - secret_tag\n"
+        "storage:\n"
+        "  default_scope: repo_private\n",
+        encoding="utf-8",
+    )
+    ep = _make_epic(repo, "specs/EPIC_001_PUB", "EPIC_001_PUB", "Public Dir Epic")
+    (repo / ".cns-local").mkdir(exist_ok=True)
+    (repo / ".cns-local" / "storage_scopes_default.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "scopes": {
+                    "specs/EPIC_001_PUB/_cns/work/C_SIDECAR_INC.md": "local_private",
+                    "specs/EPIC_001_PUB/_cns/DECISIONS.md": "local_private",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    pub_viewer = cns_storage.ViewerContext.public_only()
+    assert cns_tree_index.search_fts(repo, "Public", viewer=pub_viewer, exclude_private=True, limit=20) == []
+
+    # Trigger _try_incremental_refresh by adding cards inside specs/EPIC_001_PUB/_cns/work/
+    (ep / "_cns" / "work" / "C_SIDECAR_INC.md").write_text(
+        "---\nid: C_SIDECAR_INC\ntitle: Incremental Sidecar Secret\nstatus: todo\n---\n\nHidden inc.\n",
+        encoding="utf-8",
+    )
+    (ep / "_cns" / "work" / "C_TAG_INC.md").write_text(
+        "---\nid: C_TAG_INC\ntitle: Incremental Tag Secret\nstatus: todo\ntags:\n  - secret_tag\n---\n\nHidden tag.\n",
+        encoding="utf-8",
+    )
+    assert cns_tree_index.search_fts(repo, "Incremental", viewer=pub_viewer, exclude_private=True, limit=20) == []
+    assert cns_tree_index.search_fts(repo, "Public", viewer=pub_viewer, exclude_private=True, limit=20) == []
+
+    # P1-1 (Round 2): canonical {"version": 1, "scopes": {...}} envelope works for public + local_cli + viewer=None
+    repo2 = tmp_path / "verif_r2_env"
+    repo2.mkdir()
+    ep2 = _make_epic(repo2, "specs/EPIC_001_PUB", "EPIC_001_PUB", "Public Envelope Epic")
+    (ep2 / "_cns" / "work" / "C_PUB.md").write_text(
+        "---\nid: C_PUB\ntitle: TrulyPublicCard\nstatus: todo\n---\n\nPublic card.\n",
+        encoding="utf-8",
+    )
+    (ep2 / "_cns" / "work" / "C_SEC.md").write_text(
+        "---\nid: C_SEC\ntitle: EnvelopeSecretCard\nstatus: todo\n---\n\nSecret card.\n",
+        encoding="utf-8",
+    )
+    (ep2 / "_cns" / "DECISIONS.md").write_text(
+        "---\nepic_id: EPIC_001_PUB\n---\n\n## D-20261231-01: Private Decision\n",
+        encoding="utf-8",
+    )
+    (ep2 / "001_001_PUB_SPEC.md").write_text("# Public Spec\n", encoding="utf-8")
+    (ep2 / "001_099_SEC_SPEC.md").write_text("# Envelope Secret Spec\n", encoding="utf-8")
+    (repo2 / ".cns-local").mkdir(exist_ok=True)
+    (repo2 / ".cns-local" / "storage_scopes_default.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "scopes": {
+                    "specs/EPIC_001_PUB/_cns/work/C_SEC.md": "local_private",
+                    "specs/EPIC_001_PUB/001_099_SEC_SPEC.md": "local_private",
+                    "specs/EPIC_001_PUB/_cns/DECISIONS.md": "local_private",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    hits_pub2 = cns_tree_index.search_fts(repo2, "TrulyPublicCard", viewer=pub_viewer, exclude_private=True, limit=20)
+    assert any(h["item_id"] == "C_PUB" for h in hits_pub2), hits_pub2
+    assert cns_tree_index.search_fts(repo2, "EnvelopeSecretCard", viewer=pub_viewer, exclude_private=True, limit=20) == []
+
+    hits_loc2 = cns_tree_index.search_fts(
+        repo2, "TrulyPublicCard", viewer=cns_storage.ViewerContext.local_cli(), exclude_private=False, limit=20
+    )
+    assert any(h["item_id"] == "C_PUB" for h in hits_loc2), hits_loc2
+
+    rec_loc = cns_recap.build_human_recap(
+        repo2, epic="EPIC_001_PUB", viewer=cns_storage.ViewerContext.local_cli(), exclude_private=False
+    )
+    loc_specs = [s["path"] for s in rec_loc["specs_artifacts_swarms"]["specs_written"]]
+    assert any("001_001_PUB_SPEC.md" in p for p in loc_specs), loc_specs
+
+    rec_pub2 = cns_recap.build_human_recap(
+        repo2, epic="EPIC_001_PUB", viewer=pub_viewer, exclude_private=True
+    )
+    pub_specs = [s["path"] for s in rec_pub2["specs_artifacts_swarms"]["specs_written"]]
+    assert any("001_001_PUB_SPEC.md" in p for p in pub_specs), pub_specs
+    assert not any("001_099_SEC_SPEC.md" in p for p in pub_specs), pub_specs
+
+    # Corrupt sidecar fails closed in cns_recap even when viewer=None, exclude_private=False
+    (repo2 / ".cns-local" / "storage_scopes_default.json").write_text("{corrupt", encoding="utf-8")
+    rec_corrupt = cns_recap.build_human_recap(repo2, epic="EPIC_001_PUB", viewer=None, exclude_private=False)
+    corrupt_specs = [
+        s["path"]
+        for s in ((rec_corrupt.get("specs_artifacts_swarms") or {}).get("specs_written") or [])
+        if s.get("kind") == "spec"
+    ]
+    assert corrupt_specs == [], corrupt_specs
+
+    # Restore valid envelope sidecar and verify P2-1: _build_fast_overview_payload hides sidecar-private DECISIONS.md
+    (repo2 / ".cns-local" / "storage_scopes_default.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "scopes": {
+                    "specs/EPIC_001_PUB/_cns/DECISIONS.md": "local_private",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx2 = _make_site_ctx(repo2, writable=False, exclude_private=False)
+    ov_pub2 = ctx2._build_fast_overview_payload(pub_viewer, True)
+    assert ov_pub2["decisions"] == [], ov_pub2["decisions"]
+    ov_loc2 = ctx2._build_fast_overview_payload(cns_storage.ViewerContext.local_cli(), False)
+    assert any(d["id"] == "D-20261231-01" for d in ov_loc2["decisions"]), ov_loc2["decisions"]

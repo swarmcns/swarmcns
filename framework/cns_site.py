@@ -15307,19 +15307,46 @@ class _RepoContext:
                 dec_md = meta_dir / "DECISIONS.md"
                 if dec_md.is_file() and not dec_md.is_symlink():
                     try:
+                        dec_rel = f"{ep_rel}/{meta_dir.name}/DECISIONS.md"
+                        dec_scope = ep_scope
+                        d_res = dec_md.resolve()
+                        for mr, m_sc in mount_scope_roots:
+                            if _mount_root_applies(repo_res_ov, d_res, mr, _cs_git):
+                                dec_scope = _cs_git._clamp_boundary_scope(dec_scope, m_sc)
+                        dec_sc_ov = _sidecar_scope_lookup(sidecar_map, dec_rel)
+                        if dec_sc_ov:
+                            dec_scope = _cs_git._clamp_boundary_scope(dec_scope, dec_sc_ov)
                         d_txt = read_bytes_safe(dec_md, max_bytes=16384).decode("utf-8", errors="replace")
-                        for d_match in re.finditer(r"(?m)^(?:#{2,4}\s+|[-*]\s+\*\*?)(D-\d{8}-\d+)(?:\*\*?)?[:\s—–-]*(.*)$", d_txt):
-                            d_id = d_match.group(1).strip()
-                            d_title = cns_secret_patterns.redact_secrets(d_match.group(2).strip()[:160])
-                            overview_decisions.append(
-                                {
-                                    "id": d_id,
-                                    "epic": ep_name,
-                                    "epic_id": ep_name,
-                                    "title": d_title or d_id,
-                                    "scope_id": ep_scope,
-                                }
-                            )
+                        if d_txt.startswith("---"):
+                            d_fm_end = d_txt.find("\n---", 3)
+                            if d_fm_end > 0:
+                                dfm = cns_config.yaml_safe_load(d_txt[3:d_fm_end]) or {}
+                                if isinstance(dfm, dict):
+                                    d_fm_sc = _clamp_meta_explicit_scope(dfm)
+                                    if d_fm_sc:
+                                        dec_scope = _cs_git._clamp_boundary_scope(dec_scope, d_fm_sc)
+                                    if cns_privacy.card_has_local_private_policy(
+                                        dfm, self.repo_root, epic_root=ep_dir, policy=priv_policy
+                                    ):
+                                        dec_scope = _cs_git._clamp_boundary_scope(dec_scope, "local_private")
+                        dec_visible = (
+                            not (excl_local_priv and dec_scope == "local_private")
+                            and not (pub_only_excl and dec_scope != "public")
+                            and eff_viewer.can_see(dec_scope)
+                        )
+                        if dec_visible:
+                            for d_match in re.finditer(r"(?m)^(?:#{2,4}\s+|[-*]\s+\*\*?)(D-\d{8}-\d+)(?:\*\*?)?[:\s—–-]*(.*)$", d_txt):
+                                d_id = d_match.group(1).strip()
+                                d_title = cns_secret_patterns.redact_secrets(d_match.group(2).strip()[:160])
+                                overview_decisions.append(
+                                    {
+                                        "id": d_id,
+                                        "epic": ep_name,
+                                        "epic_id": ep_name,
+                                        "title": d_title or d_id,
+                                        "scope_id": dec_scope,
+                                    }
+                                )
                     except Exception:  # noqa: BLE001
                         pass
                 total_cards += ep_total

@@ -2264,6 +2264,8 @@ def build_human_recap(
                             )
                         except Exception:  # noqa: BLE001
                             continue
+                        if sp_scope in ("__scope_conflict__", "__cns_scope_conflict__"):
+                            continue
                         if excl_local_priv and sp_scope == "local_private":
                             continue
                         if eff_excl and sp_scope != "public":
