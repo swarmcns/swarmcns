@@ -301,8 +301,9 @@ jobs:
 
           # 1. Verify framework/ uses only Python stdlib, PyYAML, and sibling SwarmCNS modules
           #    (plus optional disabled/legacy worktree and reconciliation hooks).
-          #    Include tomllib (Python 3.11+ stdlib) for Python 3.10 fallback guards.
-          stdlib = set(sys.stdlib_module_names) | {"tomllib"}
+          #    Include tomllib (Python 3.11+ stdlib), optional tomli (PEP 680 Python 3.10 backport),
+          #    and sre_parse (removed in Python 3.15+) for try/except ImportError compatibility guards.
+          stdlib = set(sys.stdlib_module_names) | {"tomllib", "tomli", "sre_parse"}
           framework_dir = pathlib.Path("framework")
           allowed_local = (
               {p.stem for p in framework_dir.rglob("*.py")}
