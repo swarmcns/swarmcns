@@ -1074,21 +1074,9 @@ def _map_decision_answers_to_output(
 
 
 def _is_decision_engine_loopback(engine: Any) -> bool:
-    if engine is None or isinstance(engine, cns_decisions.DeterministicFallbackEngine):
+    if engine is None:
         return True
-    if isinstance(engine, cns_decisions.LocalClassifierAdapter):
-        return engine._is_loopback_base_url()  # noqa: SLF001
-    if isinstance(engine, cns_decisions.GeminiDecisionAdapter):
-        return False
-    prov = str(getattr(engine, "provider", "") or "").strip().lower()
-    if prov == "deterministic_fallback":
-        return True
-    if prov == "local_classifier" and hasattr(engine, "_is_loopback_base_url"):
-        try:
-            return bool(engine._is_loopback_base_url())  # noqa: SLF001
-        except Exception:  # noqa: BLE001
-            return False
-    return False
+    return cns_decisions.is_loopback_engine(engine)
 
 
 def _resolve_decision_input_rate_per_1m(
@@ -2442,7 +2430,7 @@ def _run_micro_swarm_with_decisions(
                 confidence_ok=False,
                 action_is_autonomous=bool(decision_action_is_autonomous),
             )
-            shadow_ok = bool(shadow_mode) and det_verdict == "allow"
+            shadow_ok = bool(shadow_mode) and det_verdict == "allow" and not g_verdict.startswith("deny_")
             results.append(
                 MicroSwarmItemResult(
                     agent_id=item.agent_id,
@@ -2466,6 +2454,19 @@ def _run_micro_swarm_with_decisions(
 
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
+            g_verdict = cns_decisions.evaluate_decision_gate(
+                det_verdict=det_verdict,
+                kill_switch_clear=True,
+                privacy_egress_ok=True,
+                budget_ok=True,
+                engine_ok=False,
+                calibrated_ok=False,
+                shadow_mode=bool(shadow_mode),
+                band="abstain",
+                confidence_ok=False,
+                action_is_autonomous=bool(decision_action_is_autonomous),
+            )
+            timeout_ok = bool(shadow_mode) and det_verdict == "allow" and not g_verdict.startswith("deny_")
             results.append(
                 MicroSwarmItemResult(
                     agent_id=item.agent_id,
@@ -2473,12 +2474,12 @@ def _run_micro_swarm_with_decisions(
                     model=eff_model,
                     replica_id="decisions",
                     batch_key=f"decisions:{prim_id}",
-                    ok=False,
-                    status="wall_timeout_exceeded",
+                    ok=timeout_ok,
+                    status=g_verdict if shadow_mode else "wall_timeout_exceeded",
                     parsed_output=None,
                     fenced_text="",
                     error="wall_timeout_seconds exceeded",
-                    decision_gate_verdict="deny_engine_unavailable" if decision_action_is_autonomous else "hold_engine_unavailable",
+                    decision_gate_verdict=g_verdict,
                     decision_band="abstain",
                     decision_shadow_mode=bool(shadow_mode),
                     decision_calibrated=False,
@@ -2488,7 +2489,8 @@ def _run_micro_swarm_with_decisions(
             continue
 
         call_timeout = max(0.1, min(cns_decisions.DECISION_INTERACTIVE_TIMEOUT_S, remaining))
-        dec_res: cns_decisions.DecisionResult = eff_engine.evaluate(
+        dec_res: cns_decisions.DecisionResult = cns_decisions.dispatch_decision_safely(
+            eff_engine,
             shared_input,
             dec_questions,
             scope_id=item.scope_id,
@@ -2496,6 +2498,7 @@ def _run_micro_swarm_with_decisions(
             max_egress_rank=item_eff_rank,
             contains_free_text_external=contains_free_text_external,
             timeout_s=call_timeout,
+            kind="micro_swarm_input",
         )
         if not engine_is_fallback and not engine_is_loopback:
             network_calls += 1

@@ -21231,10 +21231,18 @@ def _load_single_partition_docs_for_drift(
     partition: str,
     *,
     limit: int = 32,
+    viewer: cns_storage.ViewerContext | None = None,
 ) -> list[dict[str, Any]]:
-    """Read documents strictly from ONE FTS partition table (never mixing tables)."""
+    """Read documents strictly from ONE FTS partition table joined with ``docs`` scopes."""
     if partition not in _VALID_DRIFT_PARTITIONS:
         raise RecallSecurityError(f"Invalid drift audit partition {partition!r}")
+    eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
+    if partition == "fts_private" and (
+        eff_viewer.is_static_export or not eff_viewer.can_see("repo_private")
+    ):
+        raise RecallSecurityError(
+            "ViewerContext does not authorize auditing the 'fts_private' partition"
+        )
     db_path = recall_index_path(repo_root)
     if not db_path.is_file() or db_path.is_symlink():
         return []
@@ -21250,21 +21258,43 @@ def _load_single_partition_docs_for_drift(
         if hasattr(conn, "enable_load_extension"):
             conn.enable_load_extension(False)
         table_name = "fts_public" if partition == "fts_public" else "fts_private"
+        where_clause = (
+            "d.is_private = 0 AND LOWER(d.scope_id) = 'public'"
+            if partition == "fts_public"
+            else "LOWER(d.scope_id) = 'repo_private'"
+        )
         rows = conn.execute(
-            f"SELECT doc_id, title, substr(body, 1, 600) AS body_excerpt FROM {table_name} LIMIT ?",
+            f"SELECT p.doc_id, p.title, substr(p.body, 1, 600) AS body_excerpt, "
+            f"d.scope_id AS scope_id, d.is_private AS is_private "
+            f"FROM {table_name} p INNER JOIN docs d ON d.doc_id = p.doc_id "
+            f"WHERE {where_clause} LIMIT ?",
             (int(max(1, min(limit, 200))),),
         ).fetchall()
-        scope_label = cns_storage.SCOPE_PUBLIC if partition == "fts_public" else "repo_private"
-        return [
-            {
-                "doc_id": str(r["doc_id"]),
-                "title": str(r["title"] or ""),
-                "body": str(r["body_excerpt"] or ""),
-                "scope_id": scope_label,
-                "is_private": partition == "fts_private",
-            }
-            for r in rows
-        ]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            doc_scope = str(r["scope_id"] or "").strip().lower()
+            doc_is_priv = bool(int(r["is_private"] or 0))
+            if not eff_viewer.can_see(doc_scope):
+                continue
+            if partition == "fts_public" and (
+                doc_is_priv or doc_scope != cns_storage.SCOPE_PUBLIC
+            ):
+                continue
+            if partition == "fts_private" and (
+                doc_scope != "repo_private"
+                or doc_scope in ("local_private", "encrypted", "opaque")
+            ):
+                continue
+            out.append(
+                {
+                    "doc_id": str(r["doc_id"]),
+                    "title": str(r["title"] or ""),
+                    "body": str(r["body_excerpt"] or ""),
+                    "scope_id": doc_scope,
+                    "is_private": partition == "fts_private",
+                }
+            )
+        return out
     except sqlite3.Error:
         return []
     finally:
@@ -21314,23 +21344,64 @@ def audit_drift_with_decisions(
     root = Path(repo_root).expanduser().resolve()
 
     if documents is not None:
+        try:
+            import cns_action_policy as _cns_ap
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_action_policy as _cns_ap  # type: ignore[no-redef]
         docs: list[dict[str, Any]] = []
         for idx, doc in enumerate(documents):
             if not isinstance(doc, Mapping):
                 raise RecallSecurityError(f"documents[{idx}] must be a mapping")
             is_priv = bool(doc.get("is_private", False))
-            doc_scope = str(doc.get("scope_id") or ("repo_private" if is_priv else cns_storage.SCOPE_PUBLIC)).strip().lower()
+            vis_raw = str(doc.get("visibility") or "").strip().lower()
+            raw_scope = str(doc.get("scope_id") or "").strip().lower()
+            if vis_raw in ("encrypted", "opaque"):
+                vis_scope = vis_raw
+            elif vis_raw == "local_private":
+                vis_scope = "local_private"
+            elif vis_raw in ("private", "repo_private"):
+                vis_scope = "repo_private"
+            elif vis_raw == cns_storage.SCOPE_PUBLIC:
+                vis_scope = cns_storage.SCOPE_PUBLIC
+            elif vis_raw:
+                vis_scope = "local_private"
+            else:
+                vis_scope = ""
+            if raw_scope in ("encrypted", "opaque") or vis_scope in ("encrypted", "opaque"):
+                doc_scope = raw_scope if raw_scope in ("encrypted", "opaque") else vis_scope
+            elif raw_scope and vis_scope:
+                doc_scope = _cns_ap.stricter_scope_id(raw_scope, vis_scope)
+            elif raw_scope:
+                doc_scope = raw_scope
+            elif vis_scope:
+                doc_scope = vis_scope
+            else:
+                doc_scope = "repo_private" if is_priv else cns_storage.SCOPE_PUBLIC
             if norm_part == "fts_public" and (is_priv or doc_scope != cns_storage.SCOPE_PUBLIC):
                 raise RecallSecurityError(
                     f"Cross-partition document refused in 'fts_public' audit at index {idx}: scope_id={doc_scope!r}"
                 )
-            if norm_part == "fts_private" and (not is_priv and doc_scope == cns_storage.SCOPE_PUBLIC):
-                raise RecallSecurityError(
-                    f"Cross-partition document refused in 'fts_private' audit at index {idx}: scope_id={doc_scope!r}"
-                )
+            if norm_part == "fts_private":
+                if not is_priv and doc_scope == cns_storage.SCOPE_PUBLIC:
+                    raise RecallSecurityError(
+                        f"Cross-partition document refused in 'fts_private' audit at index {idx}: scope_id={doc_scope!r}"
+                    )
+                if doc_scope in ("local_private", "encrypted", "opaque"):
+                    raise RecallSecurityError(
+                        f"Disallowed scope refused in 'fts_private' audit at index {idx}: scope_id={doc_scope!r}"
+                    )
+                if doc_scope != "repo_private" or not eff_viewer.can_see(doc_scope):
+                    raise RecallSecurityError(
+                        f"ViewerContext/partition refused document in 'fts_private' audit at index {idx}: scope_id={doc_scope!r}"
+                    )
             docs.append(dict(doc))
     else:
-        docs = _load_single_partition_docs_for_drift(root, norm_part, limit=max(2, min(max_pairs + 1, 64)))
+        docs = _load_single_partition_docs_for_drift(
+            root,
+            norm_part,
+            limit=max(2, min(max_pairs + 1, 64)),
+            viewer=eff_viewer,
+        )
 
     # Build bounded deterministic pairs strictly within this single partition.
     eff_max_pairs = max(1, min(int(max_pairs), cns_decisions.DECISION_MAX_QUESTIONS // 3))
@@ -21364,7 +21435,7 @@ def audit_drift_with_decisions(
         }
 
     eff_engine = engine if engine is not None else cns_decisions.DeterministicFallbackEngine()
-    is_loopback = isinstance(eff_engine, cns_decisions.LocalClassifierAdapter)
+    is_loopback = cns_decisions.is_loopback_engine(eff_engine)
     ctx = dict(policy_ctx) if isinstance(policy_ctx, Mapping) else {}
     egress_ok, eff_rank, egress_reason = cns_decisions.check_privacy_egress(
         scope_id,
@@ -21393,7 +21464,7 @@ def audit_drift_with_decisions(
             else (egress_reason if not egress_ok else "budget_exhausted")
         )
         return {
-            "ok": bool(shadow_mode),
+            "ok": bool(shadow_mode) and not gate_v.startswith("deny_"),
             "partition": norm_part,
             "scope_id": scope_id,
             "shadow_mode": bool(shadow_mode),
@@ -21446,7 +21517,8 @@ def audit_drift_with_decisions(
         if timeout_s is not None
         else cns_decisions.DECISION_BATCH_TIMEOUT_S
     )
-    res = eff_engine.evaluate(
+    res = cns_decisions.dispatch_decision_safely(
+        eff_engine,
         "\n".join(lines),
         questions,
         scope_id=scope_id,
@@ -21454,6 +21526,7 @@ def audit_drift_with_decisions(
         max_egress_rank=eff_rank,
         contains_free_text_external=False,
         timeout_s=eff_timeout,
+        kind="recall_drift_audit",
     )
 
     contradiction_cands: list[dict[str, Any]] = []
@@ -21514,7 +21587,7 @@ def audit_drift_with_decisions(
         )
 
     return {
-        "ok": True if shadow_mode else bool(res.ok),
+        "ok": (not gate_v.startswith("deny_")) if shadow_mode else bool(res.ok),
         "partition": norm_part,
         "scope_id": scope_id,
         "shadow_mode": bool(shadow_mode),

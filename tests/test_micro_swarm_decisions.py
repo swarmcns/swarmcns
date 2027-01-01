@@ -666,3 +666,77 @@ def test_local_classifier_adapter_uncalibrated_capped_to_hold(tmp_path: Path) ->
     assert res["total_cost_usd"] == 0.0
     assert res["results"][0].decision_calibrated is False
     assert res["results"][0].decision_gate_verdict == "hold_low_confidence"
+
+
+def test_wall_timeout_routes_through_decision_gate_and_userinfo_local_url_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    _permit_spend(repo)
+
+    # Force deadline expiry deterministically (0 remaining seconds).
+    ticks = iter([100.0, 200.0, 200.0, 200.0, 200.0, 200.0])
+    monkeypatch.setattr(cns_micro_swarm.time, "monotonic", lambda: next(ticks, 200.0))
+
+    eng = _StubDecisionsEngine()
+    res_shadow = cns_micro_swarm.run_micro_swarm(
+        repo,
+        primitive="triage",
+        items=[{"agent_id": "t1", "prompt": "classify me", "scope_id": "public"}],
+        opt_in=True,
+        dry_run=False,
+        decision_engine=eng,
+        shadow_mode=True,
+        caps={"wall_timeout_seconds": 1.0},
+        persist_summary=False,
+    )
+    assert res_shadow["results"][0].decision_gate_verdict == "shadow_log_only"
+    assert res_shadow["results"][0].ok is True
+    assert eng.calls == []
+
+    # Active mode with expired deadline fails closed with wall_timeout_exceeded.
+    ticks2 = iter([100.0, 200.0, 200.0, 200.0, 200.0, 200.0])
+    monkeypatch.setattr(cns_micro_swarm.time, "monotonic", lambda: next(ticks2, 200.0))
+    res_active = cns_micro_swarm.run_micro_swarm(
+        repo,
+        primitive="triage",
+        items=[{"agent_id": "t2", "prompt": "classify me", "scope_id": "public"}],
+        opt_in=True,
+        dry_run=False,
+        decision_engine=eng,
+        shadow_mode=False,
+        caps={"wall_timeout_seconds": 1.0},
+        persist_summary=False,
+    )
+    assert res_active["results"][0].ok is False
+    assert res_active["results"][0].status == "wall_timeout_exceeded"
+    assert res_active["results"][0].decision_gate_verdict == "hold_engine_unavailable"
+    assert eng.calls == []
+
+    # Non-loopback userinfo URL inside LocalClassifierAdapter must NOT be treated as loopback.
+    spoof_calls: list[int] = []
+
+    def _spoof_caller(**_kw: Any) -> dict[str, Any]:
+        spoof_calls.append(1)
+        return {"ok": True, "input_tokens": 10, "answers": {}}
+
+    spoof = cns_decisions.LocalClassifierAdapter(
+        base_url="http://127.0.0.1@evil.example.com:11434",
+        model="local-triage",
+        caller=_spoof_caller,
+    )
+    res_spoof = cns_micro_swarm.run_micro_swarm(
+        repo,
+        primitive="triage",
+        items=[{"agent_id": "s1", "prompt": "local secret", "scope_id": "local_private"}],
+        opt_in=True,
+        dry_run=False,
+        decision_engine=spoof,
+        shadow_mode=False,
+        persist_summary=False,
+    )
+    assert res_spoof["ok"] is False
+    assert spoof_calls == []
+    assert res_spoof["mode"] == "denied"
+    assert res_spoof["gate_decision"] in ("deny_priv06_egress", "deny_remote_local_private") or "local_private" in res_spoof.get("error", "")

@@ -391,12 +391,25 @@ def test_c5_recall_sqlite_single_table_isolation(tmp_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     try:
+        conn.execute(
+            "CREATE TABLE docs (doc_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL, is_private INTEGER NOT NULL)"
+        )
         conn.execute("CREATE VIRTUAL TABLE fts_public USING fts5(doc_id UNINDEXED, title, body, tokens_meta)")
         conn.execute("CREATE VIRTUAL TABLE fts_private USING fts5(doc_id UNINDEXED, title, body, tokens_meta)")
+        conn.execute("INSERT INTO docs VALUES ('pub1', 'public', 0)")
+        conn.execute("INSERT INTO docs VALUES ('pub2', 'public', 0)")
+        conn.execute("INSERT INTO docs VALUES ('rp1', 'repo_private', 1)")
+        conn.execute("INSERT INTO docs VALUES ('rp2', 'repo_private', 1)")
+        conn.execute("INSERT INTO docs VALUES ('lp1', 'local_private', 1)")
+        conn.execute("INSERT INTO docs VALUES ('enc1', 'encrypted', 1)")
+        conn.execute("INSERT INTO docs VALUES ('opq1', 'opaque', 1)")
         conn.execute("INSERT INTO fts_public VALUES ('pub1', 'Pub Alpha', 'Public text one', '')")
         conn.execute("INSERT INTO fts_public VALUES ('pub2', 'Pub Beta', 'Public text two', '')")
-        conn.execute("INSERT INTO fts_private VALUES ('priv1', 'Secret Marker', 'TOP_SECRET_CANARY', '')")
-        conn.execute("INSERT INTO fts_private VALUES ('priv2', 'Secret Marker 2', 'OTHER_CANARY', '')")
+        conn.execute("INSERT INTO fts_private VALUES ('rp1', 'Repo Priv 1', 'REPO_PRIV_ONE', '')")
+        conn.execute("INSERT INTO fts_private VALUES ('rp2', 'Repo Priv 2', 'REPO_PRIV_TWO', '')")
+        conn.execute("INSERT INTO fts_private VALUES ('lp1', 'Local Secret', 'LOCAL_PRIVATE_CANARY', '')")
+        conn.execute("INSERT INTO fts_private VALUES ('enc1', 'Encrypted Secret', 'ENCRYPTED_CANARY', '')")
+        conn.execute("INSERT INTO fts_private VALUES ('opq1', 'Opaque Secret', 'OPAQUE_CANARY', '')")
         conn.commit()
     finally:
         conn.close()
@@ -405,8 +418,57 @@ def test_c5_recall_sqlite_single_table_isolation(tmp_path: Path) -> None:
     res = cns_recall.audit_drift_with_decisions(tmp_path, partition="fts_public", engine=eng, shadow_mode=True)
     assert res["pairs_evaluated"] == 1
     assert res["edges_written"] == 0
-    assert "TOP_SECRET_CANARY" not in eng.calls[0]["shared_input"]
-    assert "priv1" not in eng.calls[0]["shared_input"]
+    assert "REPO_PRIV_ONE" not in eng.calls[0]["shared_input"]
+    assert "LOCAL_PRIVATE_CANARY" not in eng.calls[0]["shared_input"]
+    assert "rp1" not in eng.calls[0]["shared_input"]
+
+    # fts_private audit MUST exclude local_private, encrypted, and opaque docs via docs join.
+    eng_priv = _RecordingEngine(noul_value=0.10)
+    res_priv = cns_recall.audit_drift_with_decisions(
+        tmp_path,
+        partition="fts_private",
+        engine=eng_priv,
+        viewer=cns_storage.ViewerContext.local_cli(),
+        policy_ctx={
+            "zdr_attested": True,
+            "zdr_policy_ref": "zdr-v1",
+            "owner_authorized_remote_private": True,
+        },
+        shadow_mode=True,
+    )
+    assert res_priv["pairs_evaluated"] == 1
+    priv_sent = eng_priv.calls[0]["shared_input"]
+    assert "REPO_PRIV_ONE" in priv_sent
+    assert "REPO_PRIV_TWO" in priv_sent
+    for forbidden in ("LOCAL_PRIVATE_CANARY", "ENCRYPTED_CANARY", "OPAQUE_CANARY", "lp1", "enc1", "opq1"):
+        assert forbidden not in priv_sent
+
+    # documents=... MUST reject local_private, encrypted, opaque, and visibility=local_private masking.
+    for bad_doc in (
+        {"doc_id": "b1", "title": "LP", "body": "x", "scope_id": "local_private", "is_private": True},
+        {"doc_id": "b2", "title": "EN", "body": "x", "scope_id": "encrypted", "is_private": True},
+        {"doc_id": "b3", "title": "OP", "body": "x", "scope_id": "opaque", "is_private": True},
+        {
+            "doc_id": "b4",
+            "title": "Masked",
+            "body": "x",
+            "scope_id": "repo_private",
+            "visibility": "local_private",
+            "is_private": True,
+        },
+    ):
+        with pytest.raises(cns_recall.RecallSecurityError):
+            cns_recall.audit_drift_with_decisions(
+                tmp_path,
+                partition="fts_private",
+                documents=[
+                    {"doc_id": "ok1", "title": "RP", "body": "y", "scope_id": "repo_private", "is_private": True},
+                    bad_doc,
+                ],
+                viewer=cns_storage.ViewerContext.local_cli(),
+                engine=eng_priv,
+                shadow_mode=True,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -538,3 +600,120 @@ def test_c7_intake_requires_quarantine_and_clamps_zdr_only_even_on_public(tmp_pa
         True,
         False,
     ) != "allow_quarantine_ingest"
+
+
+def test_p2_kill_switch_shadow_mode_returns_ok_false_across_c3_c7(tmp_path: Path) -> None:
+    eng = _RecordingEngine()
+    # C3 local_private with kill_switch_clear=False
+    r_c3_lp = cns_backlog.audit_overlap_with_decisions(
+        [{"deferred_uid": "D-1", "deferred_title": "a", "done_uid": "D-2", "done_title": "b"}],
+        partition_scope="local_private",
+        engine=eng,
+        kill_switch_clear=False,
+        shadow_mode=True,
+    )
+    assert r_c3_lp["gate_verdict"] == "deny_kill_switch"
+    assert r_c3_lp["ok"] is False
+
+    # C3 public with kill_switch_clear=False
+    r_c3 = cns_backlog.audit_overlap_with_decisions(
+        [{"deferred_uid": "D-1", "deferred_title": "a", "done_uid": "D-2", "done_title": "b"}],
+        partition_scope="public",
+        engine=eng,
+        kill_switch_clear=False,
+        shadow_mode=True,
+    )
+    assert r_c3["gate_verdict"] == "deny_kill_switch"
+    assert r_c3["ok"] is False
+
+    # C4 followon
+    r_c4 = cns_followon.classify_and_dedup_followons_with_decisions(
+        [{"title": "fix thing", "summary": "details"}],
+        scope_id="public",
+        engine=eng,
+        kill_switch_clear=False,
+        shadow_mode=True,
+    )
+    assert r_c4["gate_verdict"] == "deny_kill_switch"
+    assert r_c4["ok"] is False
+
+    # C5 recall
+    r_c5 = cns_recall.audit_drift_with_decisions(
+        tmp_path,
+        partition="fts_public",
+        documents=[
+            {"doc_id": "d1", "title": "A", "body": "x", "scope_id": "public", "is_private": False},
+            {"doc_id": "d2", "title": "B", "body": "y", "scope_id": "public", "is_private": False},
+        ],
+        engine=eng,
+        kill_switch_clear=False,
+        shadow_mode=True,
+    )
+    assert r_c5["gate_verdict"] == "deny_kill_switch"
+    assert r_c5["ok"] is False
+
+    # C6 plan_gate
+    r_c6 = cns_plan_gate.review_plan_ac_with_decisions(
+        "## Acceptance Criteria\n- Given x, when y, then z.\n",
+        repo_root=tmp_path,
+        scope_id="public",
+        engine=eng,
+        kill_switch_clear=False,
+        shadow_mode=True,
+    )
+    assert r_c6["gate_verdict"] == "deny_kill_switch"
+    assert r_c6["ok"] is False
+
+    # C7 intake
+    drop = {"card_id": "INB-KS-1", "quarantine": True, "title": "t", "source_channel": "email"}
+    r_c7 = cns_intake.tag_quarantined_intake_with_decisions(
+        drop,
+        body_text="hello",
+        scope_id="public",
+        engine=eng,
+        kill_switch_clear=False,
+        shadow_mode=True,
+    )
+    assert r_c7["gate_verdict"] == "deny_kill_switch"
+    assert r_c7["ok"] is False
+
+
+def test_p2_epic_cli_audit_drift_sums_all_candidate_lists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+    import epic as epic_mod
+
+    monkeypatch.setattr(
+        cns_recall,
+        "audit_drift_with_decisions",
+        lambda *_a, **_kw: {
+            "ok": True,
+            "partition": "fts_public",
+            "shadow_mode": True,
+            "contradiction_candidates": [{"a": 1}],
+            "supersedes_candidates": [{"b": 2}, {"b": 3}],
+            "drift_candidates": [{"c": 4}],
+        },
+    )
+    args = argparse.Namespace(
+        cmd="recall",
+        query="audit-drift",
+        audit_drift=True,
+        audit_partition="fts_public",
+        exclude_private=False,
+        repo=tmp_path,
+        epic=None,
+        sessions=False,
+        consolidate=False,
+        backfill_hebbian=False,
+        sync_hebbian=False,
+        as_json=False,
+    )
+    rc = epic_mod._main_bound(args, pre_root=tmp_path, cli_repo_root=tmp_path)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "4 advisory candidate(s)" in out
+    assert "contradictions=1, supersedes=2, drift=1" in out

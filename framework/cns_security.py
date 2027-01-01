@@ -20,6 +20,7 @@ import re
 import stat
 import subprocess
 import sys
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
@@ -2244,6 +2245,37 @@ def import_claude_agent_persona(
     }
 
 
+def is_loopback_http_url(
+    url: str,
+    *,
+    allowed_hosts: frozenset[str] | set[str] | tuple[str, ...] = ("127.0.0.1", "::1", "localhost"),
+) -> bool:
+    """Validate that ``url`` is an http/https loopback URL without userinfo, control chars, or smuggling."""
+    raw = str(url or "")
+    if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or "\\" in parsed.netloc
+    ):
+        return False
+    try:
+        _ = parsed.port
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    norm_hosts = {str(h).lower().rstrip(".") for h in allowed_hosts}
+    return host in norm_hosts
+
+
 __all__ = [
     "ConsentRequiredError",
     "DEFAULT_PROTECTED_PATHS",
@@ -2266,6 +2298,7 @@ __all__ = [
     "is_broad_wildcard_pattern",
     "is_card_approved",
     "is_doc_or_spec_path",
+    "is_loopback_http_url",
     "is_safe_non_code_path",
     "load_holdout_config",
     "load_local_approvals",

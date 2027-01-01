@@ -1934,13 +1934,7 @@ def _resolve_inbox_triage_scope_id(card_meta: Mapping[str, Any] | None) -> str:
 
 def _is_loopback_decision_engine(engine: Any) -> bool:
     """Return True only for offline fallback or loopback-verified local classifier engines."""
-    provider = str(getattr(engine, "provider", "") or "").strip().lower()
-    if provider == "deterministic_fallback":
-        return True
-    if provider == "local_classifier":
-        check_fn = getattr(engine, "_is_loopback_base_url", None)
-        return bool(callable(check_fn) and check_fn())
-    return False
+    return cns_decisions.is_loopback_engine(engine)
 
 
 def _evaluate_inbox_decision_signals(
@@ -2353,39 +2347,20 @@ def triage_inbox_item_with_decisions(
             egress_reason=reason,
         )
 
-    # 4. Prompt-injection XML fencing around scrubbed context.
-    fenced_input = cns_decisions.fence_decision_input(scrub.scrubbed_text, kind="inbox_item")
-
-    # 5. Single-pass batched evaluation (always contains_free_text_external=True).
-    try:
-        raw_result = engine.evaluate(
-            fenced_input,
-            questions,
-            scope_id=scope_id,
-            policy_ctx=eff_policy_ctx,
-            max_egress_rank=eff_egress_rank,
-            contains_free_text_external=True,
-            timeout_s=eff_timeout,
-        )
-        if not isinstance(raw_result, cns_decisions.DecisionResult):
-            raise cns_decisions.DecisionContractError(
-                f"Engine returned {type(raw_result).__name__}, expected DecisionResult"
-            )
-        result = raw_result
-    except Exception as exc:  # noqa: BLE001
-        err_status = "timeout_abstain" if isinstance(exc, TimeoutError) else "error"
-        result = cns_decisions.DecisionResult(
-            ok=False,
-            provider=engine_provider,
-            model=engine_model,
-            calibrated=False,
-            status=err_status,
-            input_sha256=in_sha,
-            questions_sha256=q_sha,
-            egress_rank=eff_egress_rank,
-            redaction_count=scrub.replacement_count,
-            error=str(exc),
-        )
+    # 4. Single-pass batched evaluation with single XML fencing & fail-closed error handling.
+    result = cns_decisions.dispatch_decision_safely(
+        engine,
+        scrub.scrubbed_text,
+        questions,
+        scope_id=scope_id,
+        policy_ctx=eff_policy_ctx,
+        max_egress_rank=eff_egress_rank,
+        contains_free_text_external=True,
+        timeout_s=eff_timeout,
+        kind="inbox_item",
+        already_scrubbed=True,
+        scrub_redaction_count=scrub.replacement_count,
+    )
 
     signals = _evaluate_inbox_decision_signals(
         result.answers,

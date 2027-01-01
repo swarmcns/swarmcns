@@ -4573,11 +4573,18 @@ def _resolve_decision_input_per_1m(
             import cns_finops as _cns_finops  # type: ignore[no-redef]
         if repo_root is not None:
             table = _cns_finops.load_pricing_table(repo_root)
-            resolved = _cns_finops.resolve_model_pricing(model, table)
-            if isinstance(resolved, Mapping) and resolved.get("input_per_1m") is not None:
-                val = float(resolved["input_per_1m"])
-                if math.isfinite(val) and val >= 0.0:
-                    return val
+            resolved = _cns_finops.resolve_model_pricing(model, pricing_table=table)
+            if isinstance(resolved, Mapping):
+                rates = resolved.get("rates")
+                raw_rate = (
+                    rates.get("input_per_1m")
+                    if isinstance(rates, Mapping) and rates.get("input_per_1m") is not None
+                    else resolved.get("input_per_1m")
+                )
+                if raw_rate is not None:
+                    val = float(raw_rate)
+                    if math.isfinite(val) and val >= 0.0:
+                        return val
         models_fb = (_cns_finops.DEFAULT_PRICING_FALLBACK or {}).get("models") or {}
         entry = models_fb.get(model)
         if isinstance(entry, Mapping) and entry.get("input_per_1m") is not None:
@@ -4749,11 +4756,25 @@ def call_decision_api(
             "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
         }
 
-    eff_caps = dict(caps_cfg) if isinstance(caps_cfg, Mapping) else {}
+    if isinstance(caps_cfg, Mapping):
+        eff_caps = dict(caps_cfg)
+        if eff_caps.get("max_tokens_per_call") is None:
+            eff_caps["max_tokens_per_call"] = max(DEFAULT_MAX_TOKENS_PER_CALL, DECISION_MAX_INPUT_TOKENS)
+    elif repo_root is not None:
+        loaded_cfg = load_effective_models_config(eff_root)
+        loaded_caps = loaded_cfg.get("caps") if isinstance(loaded_cfg, Mapping) else {}
+        eff_caps = dict(loaded_caps) if isinstance(loaded_caps, Mapping) else {}
+        loaded_tok_cap = eff_caps.get("max_tokens_per_call")
+        if loaded_tok_cap is None or loaded_tok_cap == DEFAULT_MAX_TOKENS_PER_CALL:
+            eff_caps["max_tokens_per_call"] = max(DEFAULT_MAX_TOKENS_PER_CALL, DECISION_MAX_INPUT_TOKENS)
+    else:
+        eff_caps = {"max_tokens_per_call": max(DEFAULT_MAX_TOKENS_PER_CALL, DECISION_MAX_INPUT_TOKENS)}
     reservation_id: str | None = None
     committed = False
     actual_cost_usd = 0.0
-    do_reserve = (repo_root is not None) or bool(eff_caps) or (max_usd_per_batch is not None)
+    committed_input_tokens = 0
+    committed_model = payload["model"]
+    do_reserve = (repo_root is not None) or isinstance(caps_cfg, Mapping) or (max_usd_per_batch is not None)
     if do_reserve:
         reservation_id, budget_ev = _reserve_budget_atomic(
             eff_root,
@@ -4833,11 +4854,13 @@ def call_decision_api(
             else usage.get("promptTokenCount", reserve_info["est_input_tokens"])
         )
         actual_cost_usd = round((input_tokens / 1_000_000.0) * reserve_info["input_per_1m"], 8)
+        committed_input_tokens = input_tokens
+        committed_model = str(data.get("model") or payload["model"])
         committed = True
         return {
             "ok": True,
             "status": "ok",
-            "model": str(data.get("model") or payload["model"]),
+            "model": committed_model,
             "calibrated": bool(data.get("calibrated", True)),
             "calibration_version": str(data.get("calibration_version") or ""),
             "answers": data.get("answers") if data.get("answers") is not None else {},
@@ -4850,6 +4873,34 @@ def call_decision_api(
             "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
         }
     finally:
+        if committed and repo_root is not None:
+            try:
+                if __package__:
+                    from . import cns_device as _cns_device
+                else:
+                    import cns_device as _cns_device  # type: ignore[no-redef]
+                _cns_device.record_usage_event(
+                    eff_root,
+                    kind="llm_call",
+                    card_uid=card_uid,
+                    tokens=committed_input_tokens,
+                    input_tokens=committed_input_tokens,
+                    output_tokens=0,
+                    cache_read_tokens=0,
+                    cost_usd=actual_cost_usd,
+                    cost_source="explicit",
+                    actor="cns-llm-router",
+                    tool=f"cns_llm_router:{profile_name}",
+                    model=committed_model,
+                    model_family="gemini",
+                    runner="gemini",
+                    wall_seconds=max(0.0, time.monotonic() - t0),
+                    stage="decisions",
+                    session_id=burst_id or "",
+                    now_epoch=time.time(),
+                )
+            except Exception:  # noqa: BLE001
+                _LOGGER.warning("Failed to record decision usage event for %s", profile_name)
         if reservation_id:
             _reconcile_budget_reservation(
                 eff_root,

@@ -2777,7 +2777,7 @@ def review_plan_ac_with_decisions(
     gherkin_check = has_valid_gherkin_ac(str(plan_text or ""))
     norm_scope = str(scope_id or "local_private").strip().lower()
     eff_engine = engine if engine is not None else cns_decisions.DeterministicFallbackEngine()
-    is_loopback = isinstance(eff_engine, cns_decisions.LocalClassifierAdapter)
+    is_loopback = cns_decisions.is_loopback_engine(eff_engine)
     ctx = dict(policy_ctx) if isinstance(policy_ctx, Mapping) else {}
     egress_ok, eff_rank, egress_reason = cns_decisions.check_privacy_egress(
         norm_scope,
@@ -2806,7 +2806,7 @@ def review_plan_ac_with_decisions(
             else (egress_reason if not egress_ok else "budget_exhausted")
         )
         return {
-            "ok": bool(shadow_mode),
+            "ok": bool(shadow_mode) and not gate_v.startswith("deny_"),
             "advisory_only": True,
             "overrides_plan_gate": False,
             "shadow_mode": bool(shadow_mode),
@@ -2844,7 +2844,8 @@ def review_plan_ac_with_decisions(
         if timeout_s is not None
         else cns_decisions.DECISION_INTERACTIVE_TIMEOUT_S
     )
-    res = eff_engine.evaluate(
+    res = cns_decisions.dispatch_decision_safely(
+        eff_engine,
         str(plan_text or ""),
         questions,
         scope_id=norm_scope,
@@ -2852,6 +2853,7 @@ def review_plan_ac_with_decisions(
         max_egress_rank=eff_rank,
         contains_free_text_external=False,
         timeout_s=eff_timeout,
+        kind="plan_ac_review",
     )
 
     advisory_flags: list[str] = []
@@ -2902,7 +2904,7 @@ def review_plan_ac_with_decisions(
         )
 
     return {
-        "ok": True if shadow_mode else bool(res.ok),
+        "ok": (not gate_v.startswith("deny_")) if shadow_mode else bool(res.ok),
         "advisory_only": True,
         "overrides_plan_gate": False,
         "shadow_mode": bool(shadow_mode),

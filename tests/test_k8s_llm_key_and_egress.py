@@ -770,3 +770,16 @@ class TestScopedLlmHttpsEgressAndValidate:
             check=False,
         )
         assert es_bad.returncode != 0
+
+    def test_parse_llm_env_file_rejects_quoted_whitespace_only(self, tmp_path: Path) -> None:
+        env1 = tmp_path / "dq.env"
+        env1.write_text('GEMINI_API_KEY="   "\n', encoding="utf-8")
+        env1.chmod(0o600)
+        with pytest.raises(ValueError, match="must not be empty"):
+            cns_deploy._parse_llm_env_file(env1)
+
+        env2 = tmp_path / "sq.env"
+        env2.write_text("GEMINI_API_KEY='\t  '\n", encoding="utf-8")
+        env2.chmod(0o600)
+        with pytest.raises(ValueError, match="must not be empty"):
+            cns_deploy._parse_llm_env_file(env2)
