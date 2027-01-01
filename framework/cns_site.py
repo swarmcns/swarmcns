@@ -15105,6 +15105,15 @@ class _RepoContext:
         total_cards = 0
         specs_dir = self.repo_root / "specs"
         sidecar_ok, sidecar_map = _load_merged_sidecar_scope_map(self.repo_root)
+        mount_scope_ok, mount_scope_roots = _load_mount_scope_roots(self.repo_root)
+        policy_ok = True
+        priv_policy: dict[str, Any] = {}
+        try:
+            priv_policy = cns_privacy.load_privacy_policy(self.repo_root)
+        except Exception:  # noqa: BLE001
+            policy_ok = False
+        import cns_storage_git as _cs_git  # noqa: PLC0415
+        repo_res_ov = self.repo_root.resolve()
         terminal_statuses = {"complete", "completed", "done", "shipped", "archived", "cancelled", "canceled"}
         done_statuses = {"done", "completed", "complete", "moved", "dropped", "archived", "cancelled", "canceled"}
         active_statuses = {"in_progress", "claimed", "active", "review", "verifying"}
@@ -15118,7 +15127,8 @@ class _RepoContext:
         ]
         found_epics: list[tuple[str, str, Path]] = []
         seen_epic_paths: set[str] = set()
-        if sidecar_ok or not excl_local_priv:
+        # Fail closed unconditionally on corrupt/symlinked sidecars, invalid mounts, or corrupt privacy policy
+        if sidecar_ok and mount_scope_ok and policy_ok:
             for c_prefix, c_dir in container_dirs:
                 if not c_dir.is_dir() or c_dir.is_symlink():
                     continue
@@ -15156,16 +15166,19 @@ class _RepoContext:
                         is_priv_ep = True
                 except Exception:  # noqa: BLE001
                     pass
-                ep_sc_override = _sidecar_scope_lookup(sidecar_map, ep_rel) if sidecar_ok else "local_private"
-                if ep_sc_override == "local_private":
-                    is_priv_ep = True
-                if excl_local_priv and is_priv_ep:
+                ep_scope = "local_private" if is_priv_ep else "public"
+                try:
+                    ep_res = ep_dir.resolve()
+                    for mr, m_sc in mount_scope_roots:
+                        if _mount_root_applies(repo_res_ov, ep_res, mr, _cs_git):
+                            ep_scope = _cs_git._clamp_boundary_scope(ep_scope, m_sc)
+                except OSError:
                     continue
+                ep_sc_override = _sidecar_scope_lookup(sidecar_map, ep_rel)
+                if ep_sc_override:
+                    ep_scope = _cs_git._clamp_boundary_scope(ep_scope, ep_sc_override)
                 ep_title = ep_name
                 ep_status = "active"
-                ep_scope = "local_private" if is_priv_ep else "public"
-                if ep_sc_override and ep_sc_override != "public" and ep_scope == "public":
-                    ep_scope = ep_sc_override
                 ep_md = meta_dir / "EPIC.md"
                 if ep_md.is_file() and not ep_md.is_symlink():
                     try:
@@ -15177,17 +15190,24 @@ class _RepoContext:
                                 if isinstance(fm, dict):
                                     ep_title = str(fm.get("title") or ep_title)
                                     ep_status = str(fm.get("status") or ep_status).strip().lower()
-                                    raw_vis = str(fm.get("visibility") or "").strip().lower()
-                                    raw_sc = str(fm.get("scope_id") or "").strip().lower()
-                                    if fm.get("private") is True or fm.get("is_private") is True or fm.get("local_private") is True or raw_vis in ("local_private", "private", "restricted"):
-                                        is_priv_ep = True
-                                        ep_scope = "local_private"
-                                    elif raw_sc and raw_sc != "public":
-                                        ep_scope = raw_sc if ep_scope == "public" else ep_scope
-                                    elif raw_vis and raw_vis != "public":
-                                        ep_scope = raw_vis if ep_scope == "public" else ep_scope
+                                    fm_sc = _clamp_meta_explicit_scope(fm)
+                                    if fm_sc:
+                                        ep_scope = _cs_git._clamp_boundary_scope(ep_scope, fm_sc)
+                                    if cns_privacy.card_has_local_private_policy(
+                                        fm, self.repo_root, epic_root=ep_dir, policy=priv_policy
+                                    ):
+                                        ep_scope = _cs_git._clamp_boundary_scope(ep_scope, "local_private")
+                                    elif cns_privacy.card_matches_private_policy(
+                                        card_meta=fm, policy=priv_policy, repo_root=self.repo_root
+                                    ):
+                                        raw_v = str(fm.get("visibility") or "").strip().lower()
+                                        ep_scope = _cs_git._clamp_boundary_scope(
+                                            ep_scope, "repo_private" if raw_v == "repo_private" else "local_private"
+                                        )
                     except Exception:  # noqa: BLE001
                         continue
+                if excl_local_priv and ep_scope == "local_private":
+                    continue
                 if pub_only_excl and ep_scope != "public":
                     continue
                 if not eff_viewer.can_see(ep_scope):
@@ -15204,11 +15224,19 @@ class _RepoContext:
                             for went in wit:
                                 if not went.name.endswith(".md") or not went.is_file(follow_symlinks=False):
                                     continue
+                                card_path = Path(went.path)
                                 card_rel = f"{ep_rel}/{meta_dir.name}/work/{went.name}"
                                 card_scope = ep_scope
-                                card_sc_ov = _sidecar_scope_lookup(sidecar_map, card_rel) if sidecar_ok else "local_private"
-                                if card_sc_ov and card_sc_ov != "public":
-                                    card_scope = card_sc_ov if card_scope == "public" or card_sc_ov == "local_private" else card_scope
+                                try:
+                                    c_res = card_path.resolve()
+                                    for mr, m_sc in mount_scope_roots:
+                                        if _mount_root_applies(repo_res_ov, c_res, mr, _cs_git):
+                                            card_scope = _cs_git._clamp_boundary_scope(card_scope, m_sc)
+                                except OSError:
+                                    continue
+                                card_sc_ov = _sidecar_scope_lookup(sidecar_map, card_rel)
+                                if card_sc_ov:
+                                    card_scope = _cs_git._clamp_boundary_scope(card_scope, card_sc_ov)
                                 c_st = "todo"
                                 c_id = went.name[:-3]
                                 c_title = c_id
@@ -15216,7 +15244,7 @@ class _RepoContext:
                                 c_priority = ""
                                 c_owner = ""
                                 try:
-                                    whead = read_bytes_safe(Path(went.path), max_bytes=1536).decode("utf-8", errors="replace")
+                                    whead = read_bytes_safe(card_path, max_bytes=1536).decode("utf-8", errors="replace")
                                     if whead.startswith("---"):
                                         w_end = whead.find("\n---", 3)
                                         if w_end > 0:
@@ -15228,30 +15256,20 @@ class _RepoContext:
                                                 c_priority = str(wfm.get("priority") or "").strip()
                                                 c_owner = str(wfm.get("owner") or "").strip()
                                                 c_st = str(wfm.get("status") or c_st).strip().strip("\"'").lower()
-                                                w_vis = str(wfm.get("visibility") or "").strip().lower()
-                                                w_sc_id = str(wfm.get("scope_id") or "").strip().lower()
-                                                w_sc_fb = str(wfm.get("scope") or "").strip().lower()
-                                                w_sc = (
-                                                    w_sc_id
-                                                    if w_sc_id
-                                                    else (
-                                                        w_sc_fb
-                                                        if w_sc_fb and re.fullmatch(r"[a-z][a-z0-9_:-]{0,63}", w_sc_fb)
-                                                        else ""
-                                                    )
-                                                )
-                                                if (
-                                                    wfm.get("private") is True
-                                                    or wfm.get("is_private") is True
-                                                    or wfm.get("local_private") is True
-                                                    or w_vis in ("local_private", "private", "restricted")
-                                                    or w_sc == "local_private"
+                                                w_fm_sc = _clamp_meta_explicit_scope(wfm)
+                                                if w_fm_sc:
+                                                    card_scope = _cs_git._clamp_boundary_scope(card_scope, w_fm_sc)
+                                                if cns_privacy.card_has_local_private_policy(
+                                                    wfm, self.repo_root, epic_root=ep_dir, policy=priv_policy
                                                 ):
-                                                    card_scope = "local_private"
-                                                elif w_sc and w_sc != "public" and card_scope == "public":
-                                                    card_scope = w_sc
-                                                elif w_vis and w_vis != "public" and card_scope == "public":
-                                                    card_scope = w_vis
+                                                    card_scope = _cs_git._clamp_boundary_scope(card_scope, "local_private")
+                                                elif cns_privacy.card_matches_private_policy(
+                                                    card_meta=wfm, policy=priv_policy, repo_root=self.repo_root
+                                                ):
+                                                    w_v = str(wfm.get("visibility") or "").strip().lower()
+                                                    card_scope = _cs_git._clamp_boundary_scope(
+                                                        card_scope, "repo_private" if w_v == "repo_private" else "local_private"
+                                                    )
                                 except Exception:  # noqa: BLE001
                                     continue
                                 if excl_local_priv and card_scope == "local_private":
@@ -26404,12 +26422,13 @@ def create_live_server(
                 action_title = str(body.get("title") or "").strip() or (
                     f"{action_kind.title()}: {target_epic or target_card or 'recap action'}"
                 )
-                if (req_excl_recap or ctx.exclude_private) and (target_epic or target_card):
+                eff_recap_excl = bool(req_excl_recap or ctx.exclude_private)
+                if target_epic or target_card:
                     priv_reason = _card_access_forbidden_reason(
                         ctx,
                         target_epic,
                         target_card,
-                        exclude_private=bool(req_excl_recap or ctx.exclude_private),
+                        exclude_private=eff_recap_excl,
                         viewer=req_viewer_recap,
                     )
                     if priv_reason:
@@ -26420,6 +26439,7 @@ def create_live_server(
                 pol_res: dict[str, Any] = {"allowed": True, "verdict": "allow", "policy_present": False}
                 if ap_mod is not None and hasattr(ap_mod, "evaluate_action_policy"):
                     try:
+                        eff_pol_scope = "public" if (eff_recap_excl or not req_viewer_recap.can_see("local_private")) else "local_private"
                         pol_res = dict(
                             ap_mod.evaluate_action_policy(
                                 ctx.repo_root,
@@ -26428,7 +26448,7 @@ def create_live_server(
                                 tool=f"recap.action.{action_kind}",
                                 effect_class="write",
                                 target_resource=target_epic or target_card or ctx.repo_id,
-                                scope_id="local_private" if not ctx.exclude_private else "public",
+                                scope_id=eff_pol_scope,
                                 args={"action_kind": action_kind, "epic": target_epic, "card": target_card},
                             )
                         )
@@ -26483,25 +26503,46 @@ def create_live_server(
                         )
                         return
 
-                # Standalone Core default: detect live owner/swarm for target epic/session
+                # Standalone Core default: detect live owner/swarm for target epic/session (ViewerContext-filtered)
                 has_live_owner = False
                 try:
-                    pres_rows = cns_board.list_presence(ctx.repo_root, include_inactive=False, exclude_private=ctx.exclude_private) or []
+                    pres_rows = cns_board.list_presence(
+                        ctx.repo_root,
+                        include_inactive=False,
+                        exclude_private=eff_recap_excl,
+                    ) or []
                     for pr in pres_rows:
                         if not isinstance(pr, dict):
                             continue
                         p_sid = str(pr.get("session_id") or "").strip()
-                        p_ep = str(pr.get("epic") or "").strip().upper()
-                        if target_session and p_sid.lower() == target_session.lower():
-                            has_live_owner = True
-                            break
-                        if target_epic and p_ep == target_epic.upper():
-                            has_live_owner = True
-                            break
+                        p_ep = str(pr.get("epic") or "").strip()
+                        matched = bool(
+                            (target_session and p_sid.lower() == target_session.lower())
+                            or (target_epic and p_ep.upper() == target_epic.upper())
+                        )
+                        if not matched:
+                            continue
+                        if p_ep:
+                            p_forbid = _card_access_forbidden_reason(
+                                ctx,
+                                p_ep,
+                                "",
+                                exclude_private=eff_recap_excl,
+                                viewer=req_viewer_recap,
+                            )
+                            if p_forbid:
+                                continue
+                        has_live_owner = True
+                        break
                 except Exception:  # noqa: BLE001
                     has_live_owner = False
 
-                prompt_parts = [f"Repo: {ctx.repo_root}"]
+                repo_prompt_label = (
+                    ctx.repo_id
+                    if (eff_recap_excl or not req_viewer_recap.can_see("local_private"))
+                    else str(ctx.repo_root)
+                )
+                prompt_parts = [f"Repo: {repo_prompt_label}"]
                 if target_epic:
                     prompt_parts.append(f"Epic: {target_epic}")
                 if target_card:

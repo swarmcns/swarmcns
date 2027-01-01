@@ -2224,6 +2224,15 @@ def build_human_recap(
                     }
                 )
         if ep_dir_path is not None and ep_dir_path.is_dir():
+            # Load sidecar/mount/privacy scope context once per epic for spec-file isolation
+            _sp_scope_ctx: dict[str, Any] | None = None
+            try:
+                import cns_tree_index as _cti_rec  # noqa: PLC0415
+                _sp_scope_ctx = _cti_rec._load_repo_scope_context(root.resolve())
+            except Exception:  # noqa: BLE001
+                _sp_scope_ctx = {"sidecar_ok": False, "mounts_ok": False, "policy_ok": False}
+            ep_base_scope = _normalize_item_scope(raw_scope=ep.get("scope_id"), default="public")
+            ep_base_priv = bool(ep.get("is_private") or ep_base_scope != "public")
             try:
                 with os.scandir(str(ep_dir_path)) as it:
                     for ent in sorted(it, key=lambda e: e.name):
@@ -2231,10 +2240,35 @@ def build_human_recap(
                             continue
                         if not ent.is_file(follow_symlinks=False):
                             continue
-                        rel_sp = _rel_posix(root, Path(ent.path))
+                        sp_path = Path(ent.path)
+                        rel_sp = _rel_posix(root, sp_path)
                         if not rel_sp or rel_sp in seen_spec_paths:
                             continue
                         if _mentions_hidden(rel_sp) or (excl_local_priv and _is_private_path(rel_sp)):
+                            continue
+                        try:
+                            import cns_tree_index as _cti_rec  # noqa: PLC0415
+                            sfm, sfm_raw, _stitle, _sbody = _cti_rec._parse_frontmatter_and_head_with_raw(sp_path)
+                            sp_scope, sp_priv = _cti_rec._infer_scope_and_privacy(
+                                sfm, rel_sp, parent_private=ep_base_priv, parent_scope=ep_base_scope
+                            )
+                            sp_scope, sp_priv = _cti_rec._apply_scope_context(
+                                sp_scope,
+                                sp_priv,
+                                rel_sp,
+                                sp_path,
+                                meta_raw=sfm_raw,
+                                epic_root=ep_dir_path,
+                                root_res=root.resolve(),
+                                scope_ctx=_sp_scope_ctx,
+                            )
+                        except Exception:  # noqa: BLE001
+                            continue
+                        if excl_local_priv and sp_scope == "local_private":
+                            continue
+                        if eff_excl and sp_scope != "public":
+                            continue
+                        if viewer is not None and not viewer.can_see(sp_scope):
                             continue
                         seen_spec_paths.add(rel_sp)
                         specs_written.append(

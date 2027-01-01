@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import hashlib
+import json
 import os
 import re
 import stat
@@ -568,41 +569,45 @@ def _is_private_rel_path(rel_path: str) -> bool:
     )
 
 
-def _parse_frontmatter_and_head(path: Path) -> tuple[dict[str, str], str, str]:
-    """Read up to ``_MAX_HEADER_BYTES`` and extract ``(frontmatter_kv, title, body_head)``."""
+def _parse_frontmatter_and_head_with_raw(path: Path) -> tuple[dict[str, str], dict[str, Any], str, str]:
+    """Read bounded frontmatter + YAML dict + head text without loading large markdown files."""
     try:
-        if path.is_symlink() or not path.is_file():
-            return {}, "", ""
+        st = os.lstat(str(path))
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return {}, {}, "", ""
         raw = read_bytes_safe(path, max_bytes=_MAX_HEADER_BYTES)
     except OSError:
-        return {}, "", ""
+        return {}, {}, "", ""
     text = raw.decode("utf-8", errors="replace")
     meta: dict[str, str] = {}
+    meta_raw: dict[str, Any] = {}
     body = text
+    fm_block = ""
     if text.startswith("---\n"):
         end_idx = text.find("\n---\n", 4)
         if end_idx != -1:
             fm_block = text[4:end_idx]
             body = text[end_idx + 5 :]
-            for line in fm_block.splitlines():
-                m = _FRONTMATTER_KV_RE.match(line)
-                if m:
-                    key = m.group(1).strip().lower()
-                    val = m.group(2).strip().strip("'\"")
-                    if key and key not in meta:
-                        meta[key] = val
     elif text.startswith("---\r\n"):
         end_idx = text.find("\r\n---\r\n", 5)
         if end_idx != -1:
             fm_block = text[5:end_idx]
             body = text[end_idx + 7 :]
-            for line in fm_block.splitlines():
-                m = _FRONTMATTER_KV_RE.match(line)
-                if m:
-                    key = m.group(1).strip().lower()
-                    val = m.group(2).strip().strip("'\"")
-                    if key and key not in meta:
-                        meta[key] = val
+    if fm_block:
+        for line in fm_block.splitlines():
+            m = _FRONTMATTER_KV_RE.match(line)
+            if m:
+                key = m.group(1).strip().lower()
+                val = m.group(2).strip().strip("'\"")
+                if key and key not in meta:
+                    meta[key] = val
+        try:
+            import cns_config as _ccfg  # noqa: PLC0415
+            parsed_fm = _ccfg.yaml_safe_load(fm_block)
+            if isinstance(parsed_fm, dict):
+                meta_raw = dict(parsed_fm)
+        except Exception:  # noqa: BLE001
+            meta_raw = dict(meta)
     title = meta.get("title", "")
     if not title:
         for line in body.splitlines():
@@ -611,7 +616,208 @@ def _parse_frontmatter_and_head(path: Path) -> tuple[dict[str, str], str, str]:
                 title = s.lstrip("#").strip()
                 break
     body_head = re.sub(r"\s+", " ", body).strip()[:_MAX_BODY_HEAD_CHARS]
+    return meta, meta_raw, title, body_head
+
+
+def _parse_frontmatter_and_head(path: Path) -> tuple[dict[str, str], str, str]:
+    """Read bounded frontmatter + head text without loading large markdown files."""
+    meta, _meta_raw, title, body_head = _parse_frontmatter_and_head_with_raw(path)
     return meta, title, body_head
+
+
+def _clamp_tree_scope(cur: str, nxt: str) -> str:
+    """Monotonically clamp two scope IDs using ``cns_storage_git._clamp_boundary_scope``."""
+    c = str(cur or "public").strip().lower() or "public"
+    n = str(nxt or "public").strip().lower() or "public"
+    if c == "public":
+        return n
+    if n == "public" or c == n:
+        return c
+    try:
+        import cns_storage_git as _csg  # noqa: PLC0415
+        return str(_csg._clamp_boundary_scope(c, n))
+    except Exception:  # noqa: BLE001
+        if c == "local_private" or n == "local_private":
+            return "local_private"
+        return "__cns_scope_conflict__"
+
+
+def _tree_conflict_scope() -> str:
+    try:
+        import cns_storage_git as _csg  # noqa: PLC0415
+        return str(_csg._SCOPE_CONFLICT)
+    except Exception:  # noqa: BLE001
+        return "__scope_conflict__"
+
+
+def _load_repo_scope_context(root_res: Path) -> dict[str, Any]:
+    """Load merged sidecar scope overrides, storage.default_scope/mounts, and privacy_policy.yaml (fail-closed)."""
+    sidecar_ok = True
+    sidecar_map: dict[str, str] = {}
+    for dname in (".cns-local", ".eos-local"):
+        ldir = root_res / dname
+        try:
+            if ldir.is_symlink():
+                sidecar_ok = False
+                break
+            sp = ldir / "storage_scopes_default.json"
+            if sp.is_symlink():
+                sidecar_ok = False
+                break
+            if sp.is_file():
+                raw_b = read_bytes_safe(sp, max_bytes=2 * 1024 * 1024)
+                parsed = json.loads(raw_b.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    sidecar_ok = False
+                    break
+                for k, v in parsed.items():
+                    if not isinstance(k, str) or not isinstance(v, str):
+                        sidecar_ok = False
+                        break
+                    rk = k.strip().replace("\\", "/").lstrip("./")
+                    rv = v.strip().lower()
+                    if not rk or not rv:
+                        continue
+                    prev = sidecar_map.get(rk)
+                    sidecar_map[rk] = _clamp_tree_scope(prev, rv) if prev else rv
+                if not sidecar_ok:
+                    break
+        except Exception:  # noqa: BLE001
+            sidecar_ok = False
+            break
+
+    mounts_ok = True
+    mount_roots: list[tuple[Path, str]] = []
+    try:
+        import cns_config as _ccfg  # noqa: PLC0415
+        import cns_storage as _cs  # noqa: PLC0415
+
+        cfg_doc = _ccfg.load_repo_config(repo_root=root_res)
+        if isinstance(cfg_doc, dict):
+            storage_cfg = cfg_doc.get("storage")
+            if isinstance(storage_cfg, dict):
+                raw_def_sc = str(storage_cfg.get("default_scope") or "").strip()
+                if raw_def_sc:
+                    norm_def = _cs.validate_scope_id(raw_def_sc)
+                    if norm_def != _cs.SCOPE_PUBLIC:
+                        mount_roots.append((root_res, norm_def))
+                if storage_cfg.get("mounts"):
+                    mounts_cfg = _ccfg.load_storage_mounts_config(cfg_doc, repo_root=root_res)
+                    for mspec in mounts_cfg.values():
+                        if not isinstance(mspec, dict):
+                            continue
+                        raw_ms = str(mspec.get("default_scope") or "").strip()
+                        if not raw_ms:
+                            continue
+                        norm_ms = _cs.validate_scope_id(raw_ms)
+                        if norm_ms == _cs.SCOPE_PUBLIC:
+                            continue
+                        raw_p = mspec.get("path") or mspec.get("root")
+                        if not isinstance(raw_p, str) or not raw_p.strip():
+                            continue
+                        mp = Path(raw_p.strip()).expanduser()
+                        if not mp.is_absolute():
+                            mp = root_res / mp
+                        mount_roots.append((mp.resolve(), norm_ms))
+    except Exception:  # noqa: BLE001
+        mounts_ok = False
+        mount_roots = []
+
+    policy_ok = True
+    priv_policy: dict[str, Any] = {}
+    try:
+        import cns_privacy as _cpriv  # noqa: PLC0415
+        priv_policy = _cpriv.load_privacy_policy(root_res)
+    except Exception:  # noqa: BLE001
+        policy_ok = False
+        priv_policy = {}
+
+    return {
+        "sidecar_ok": sidecar_ok,
+        "sidecar_map": sidecar_map,
+        "mounts_ok": mounts_ok,
+        "mount_roots": mount_roots,
+        "policy_ok": policy_ok,
+        "privacy_policy": priv_policy,
+    }
+
+
+def _sidecar_lookup_rel(sidecar_map: Mapping[str, str], rel_path: str) -> str:
+    norm = str(rel_path or "").strip().replace("\\", "/").lstrip("./").rstrip("/")
+    if not norm or not sidecar_map:
+        return ""
+    eff = ""
+    parts = norm.split("/")
+    for i in range(1, len(parts) + 1):
+        cand = "/".join(parts[:i])
+        val = sidecar_map.get(cand)
+        if val:
+            eff = _clamp_tree_scope(eff, val) if eff else val
+    return eff
+
+
+def _apply_scope_context(
+    base_scope: str,
+    base_priv: bool,
+    rel_path: str,
+    target_path: Path,
+    *,
+    meta_raw: Mapping[str, Any],
+    epic_root: Path,
+    root_res: Path,
+    scope_ctx: Mapping[str, Any] | None,
+) -> tuple[str, bool]:
+    if scope_ctx is None:
+        return base_scope, base_priv
+    if not (scope_ctx.get("sidecar_ok") and scope_ctx.get("mounts_ok") and scope_ctx.get("policy_ok")):
+        return _tree_conflict_scope(), True
+
+    eff = base_scope or "public"
+    sc_ov = _sidecar_lookup_rel(scope_ctx.get("sidecar_map") or {}, rel_path)
+    if sc_ov:
+        eff = _clamp_tree_scope(eff, sc_ov)
+
+    mount_roots = scope_ctx.get("mount_roots") or []
+    if mount_roots:
+        try:
+            import cns_storage_git as _csg  # noqa: PLC0415
+            t_res = target_path.resolve()
+            for mr, m_sc in mount_roots:
+                if t_res != mr and not t_res.is_relative_to(mr):
+                    continue
+                if mr == root_res and t_res.is_relative_to(root_res):
+                    if _csg._is_local_private_rel(t_res.relative_to(root_res).as_posix()):
+                        continue
+                eff = _clamp_tree_scope(eff, m_sc)
+        except Exception:  # noqa: BLE001
+            return _tree_conflict_scope(), True
+
+    if meta_raw:
+        try:
+            import cns_privacy as _cpriv  # noqa: PLC0415
+            priv_pol = scope_ctx.get("privacy_policy") or {}
+            if _cpriv.card_has_local_private_policy(
+                meta_raw,
+                root_res,
+                epic_root=epic_root,
+                policy=priv_pol,
+            ):
+                eff = _clamp_tree_scope(eff, "local_private")
+            elif _cpriv.card_matches_private_policy(
+                card_meta=dict(meta_raw),
+                policy=priv_pol,
+                repo_root=root_res,
+            ):
+                raw_vis = str(meta_raw.get("visibility") or "").strip().lower()
+                raw_sc = str(meta_raw.get("scope_id") or "").strip().lower()
+                if raw_vis == "repo_private" or raw_sc == "repo_private":
+                    eff = _clamp_tree_scope(eff, "repo_private")
+                else:
+                    eff = _clamp_tree_scope(eff, "local_private")
+        except Exception:  # noqa: BLE001
+            return _tree_conflict_scope(), True
+
+    return eff, (eff != "public")
 
 
 def _infer_scope_and_privacy(
@@ -627,21 +833,18 @@ def _infer_scope_and_privacy(
     scope_raw = scope_id_raw if scope_id_raw else (scope_fb_raw if scope_fb_raw and _SCOPE_ID_TOKEN_RE.match(scope_fb_raw) else "")
     priv_flag = str(meta.get("private") or "").strip().lower() in ("true", "1", "yes")
     local_priv_flag = str(meta.get("local_private") or "").strip().lower() in ("true", "1", "yes")
-    if local_priv_flag or vis == "local_private" or scope_raw == "local_private":
-        return "local_private", True
-    if parent_scope == "local_private" or (parent_private and parent_scope in ("", "public", "local_private")):
-        return "local_private", True
+    eff = parent_scope or "public"
+    if parent_private and eff in ("", "public"):
+        eff = "local_private"
     if _is_private_rel_path(rel_path):
-        return "local_private", True
-    if priv_flag or vis == "private":
-        return "local_private", True
-    if scope_raw and scope_raw != "public":
-        return scope_raw, True
-    if vis and vis != "public":
-        return vis, True
-    if parent_scope and parent_scope != "public":
-        return parent_scope, True
-    return "public", False
+        eff = _clamp_tree_scope(eff, "local_private")
+    if local_priv_flag or vis == "local_private" or scope_raw == "local_private" or priv_flag or vis == "private":
+        eff = _clamp_tree_scope(eff, "local_private")
+    if scope_raw and scope_raw not in ("public", "local_private"):
+        eff = _clamp_tree_scope(eff, scope_raw)
+    if vis and vis not in ("public", "local_private", "private"):
+        eff = _clamp_tree_scope(eff, vis)
+    return eff, (eff != "public")
 
 
 def walk_pruned_dirs(
@@ -986,6 +1189,7 @@ def _parse_single_epic(
     include_evidence: bool,
     stream_scope: str = "public",
     stream_private: bool = False,
+    scope_ctx: Mapping[str, Any] | None = None,
 ) -> tuple[EpicEntry, list[ItemEntry]]:
     rel_epic = epic_dir.relative_to(root_res).as_posix()
     meta_dir = epic_dir / meta_name
@@ -995,33 +1199,54 @@ def _parse_single_epic(
         ep_mtime = int(ep_st.st_mtime_ns)
     except OSError:
         ep_mtime = 0
-    fm, ep_title, ep_body = _parse_frontmatter_and_head(epic_md)
+    fm, fm_raw, ep_title, ep_body = _parse_frontmatter_and_head_with_raw(epic_md)
     epic_id = fm.get("id") or fm.get("epic_id") or epic_dir.name
     ep_status = fm.get("status") or "active"
     ep_scope, ep_priv = _infer_scope_and_privacy(
         fm, rel_epic, parent_private=stream_private, parent_scope=stream_scope
+    )
+    ep_scope, ep_priv = _apply_scope_context(
+        ep_scope,
+        ep_priv,
+        rel_epic,
+        epic_dir,
+        meta_raw=fm_raw,
+        epic_root=epic_dir,
+        root_res=root_res,
+        scope_ctx=scope_ctx,
+    )
+    ep_md_rel = f"{rel_epic}/{meta_name}/EPIC.md"
+    ep_md_scope, ep_md_priv = _apply_scope_context(
+        ep_scope,
+        ep_priv,
+        ep_md_rel,
+        epic_md,
+        meta_raw=fm_raw,
+        epic_root=epic_dir,
+        root_res=root_res,
+        scope_ctx=scope_ctx,
     )
     epic_entry = EpicEntry(
         rel_path=rel_epic,
         epic_id=epic_id,
         title=ep_title or epic_id,
         status=ep_status,
-        scope_id=ep_scope,
-        is_private=ep_priv,
+        scope_id=ep_md_scope,
+        is_private=ep_md_priv,
         meta_dir=meta_name,
         mtime_ns=ep_mtime,
     )
     items: list[ItemEntry] = [
         ItemEntry(
-            rel_path=f"{rel_epic}/{meta_name}/EPIC.md",
+            rel_path=ep_md_rel,
             epic_id=epic_id,
             kind="epic",
             item_id=epic_id,
             title=ep_title or epic_id,
             status=ep_status,
             lane="",
-            scope_id=ep_scope,
-            is_private=ep_priv,
+            scope_id=ep_md_scope,
+            is_private=ep_md_priv,
             mtime_ns=ep_mtime,
             body_head=ep_body,
         )
@@ -1047,11 +1272,21 @@ def _parse_single_epic(
             except OSError:
                 continue
             cp = Path(ce.path)
-            cfm, ctitle, cbody = _parse_frontmatter_and_head(cp)
+            cfm, cfm_raw, ctitle, cbody = _parse_frontmatter_and_head_with_raw(cp)
             c_rel = cp.relative_to(root_res).as_posix()
             c_id = cfm.get("id") or cp.stem
             c_scope, c_priv = _infer_scope_and_privacy(
-                cfm, c_rel, parent_private=ep_priv, parent_scope=ep_scope
+                cfm, c_rel, parent_private=ep_md_priv, parent_scope=ep_md_scope
+            )
+            c_scope, c_priv = _apply_scope_context(
+                c_scope,
+                c_priv,
+                c_rel,
+                cp,
+                meta_raw=cfm_raw,
+                epic_root=epic_dir,
+                root_res=root_res,
+                scope_ctx=scope_ctx,
             )
             items.append(
                 ItemEntry(
@@ -1077,10 +1312,20 @@ def _parse_single_epic(
             d_mtime = int(dst.st_mtime_ns)
         except OSError:
             d_mtime = 0
-        dfm, dtitle, dbody = _parse_frontmatter_and_head(dec_md)
+        dfm, dfm_raw, dtitle, dbody = _parse_frontmatter_and_head_with_raw(dec_md)
         d_rel = dec_md.relative_to(root_res).as_posix()
         d_scope, d_priv = _infer_scope_and_privacy(
-            dfm, d_rel, parent_private=ep_priv, parent_scope=ep_scope
+            dfm, d_rel, parent_private=ep_md_priv, parent_scope=ep_md_scope
+        )
+        d_scope, d_priv = _apply_scope_context(
+            d_scope,
+            d_priv,
+            d_rel,
+            dec_md,
+            meta_raw=dfm_raw,
+            epic_root=epic_dir,
+            root_res=root_res,
+            scope_ctx=scope_ctx,
         )
         items.append(
             ItemEntry(
@@ -1115,10 +1360,20 @@ def _parse_single_epic(
         except OSError:
             continue
         tp = Path(te.path)
-        tfm, ttitle, tbody = _parse_frontmatter_and_head(tp)
+        tfm, tfm_raw, ttitle, tbody = _parse_frontmatter_and_head_with_raw(tp)
         t_rel = tp.relative_to(root_res).as_posix()
         t_scope, t_priv = _infer_scope_and_privacy(
-            tfm, t_rel, parent_private=ep_priv, parent_scope=ep_scope
+            tfm, t_rel, parent_private=ep_md_priv, parent_scope=ep_md_scope
+        )
+        t_scope, t_priv = _apply_scope_context(
+            t_scope,
+            t_priv,
+            t_rel,
+            tp,
+            meta_raw=tfm_raw,
+            epic_root=epic_dir,
+            root_res=root_res,
+            scope_ctx=scope_ctx,
         )
         items.append(
             ItemEntry(
@@ -1156,10 +1411,20 @@ def _parse_single_epic(
                     except OSError:
                         continue
                     fp = Path(fe.path)
-                    ffm, ftitle, fbody = _parse_frontmatter_and_head(fp)
+                    ffm, ffm_raw, ftitle, fbody = _parse_frontmatter_and_head_with_raw(fp)
                     f_rel = fp.relative_to(root_res).as_posix()
                     f_scope, f_priv = _infer_scope_and_privacy(
-                        ffm, f_rel, parent_private=ep_priv, parent_scope=ep_scope
+                        ffm, f_rel, parent_private=ep_md_priv, parent_scope=ep_md_scope
+                    )
+                    f_scope, f_priv = _apply_scope_context(
+                        f_scope,
+                        f_priv,
+                        f_rel,
+                        fp,
+                        meta_raw=ffm_raw,
+                        epic_root=epic_dir,
+                        root_res=root_res,
+                        scope_ctx=scope_ctx,
                     )
                     items.append(
                         ItemEntry(
@@ -1232,6 +1497,7 @@ def _scan_full_repo_tree(
     dirs_map: dict[str, int] = {}
     seen_epics: set[str] = set()
     stream_entries = _configured_stream_entries(root_res)
+    scope_ctx = _load_repo_scope_context(root_res)
 
     def _record_dir_chain(target_dir: Path) -> None:
         cur = target_dir
@@ -1331,6 +1597,7 @@ def _scan_full_repo_tree(
                     include_evidence=include_evidence,
                     stream_scope=st_scope,
                     stream_private=st_priv,
+                    scope_ctx=scope_ctx,
                 )
                 epics_by_rel[ep_entry.rel_path] = ep_entry
                 for it_entry in ep_items:

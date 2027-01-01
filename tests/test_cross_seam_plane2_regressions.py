@@ -516,3 +516,165 @@ assert(src.includes("latestObj && latestObj.available && latestObj.upgrade_avail
 console.log("OK");
 """
     assert _run_node(js) == "OK"
+
+
+# ---------------------------------------------------------------------------
+# Cold Cross-Model @verifier Round-1 Regressions (P0-1, P1-1, P1-2, P1-3)
+# ---------------------------------------------------------------------------
+
+def test_verifier_p0_1_and_p1_1_tree_index_and_fast_overview_scope_isolation(tmp_path: Path) -> None:
+    repo = tmp_path / "verif_p01_p11"
+    repo.mkdir()
+    (repo / "cns").mkdir(exist_ok=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "repo_id: verif-p01\n"
+        "privacy:\n"
+        "  repo_posture: public\n"
+        "  force_private_tags:\n"
+        "    - secret_tag\n"
+        "storage:\n"
+        "  default_scope: repo_private\n",
+        encoding="utf-8",
+    )
+    ep = _make_epic(repo, "specs/EPIC_001_PUB", "EPIC_001_PUB", "Public Dir Epic")
+    (ep / "_cns" / "work" / "C_TAG.md").write_text(
+        "---\nid: C_TAG\ntitle: Tagged Secret Card\nstatus: todo\ntags:\n  - secret_tag\n---\n\nHidden tag body.\n",
+        encoding="utf-8",
+    )
+    (ep / "_cns" / "work" / "C_SIDECAR.md").write_text(
+        "---\nid: C_SIDECAR\ntitle: Sidecar Secret Card\nstatus: todo\n---\n\nHidden sidecar body.\n",
+        encoding="utf-8",
+    )
+    (repo / ".cns-local").mkdir(exist_ok=True)
+    (repo / ".cns-local" / "storage_scopes_default.json").write_text(
+        json.dumps({"specs/EPIC_001_PUB/_cns/work/C_SIDECAR.md": "local_private"}),
+        encoding="utf-8",
+    )
+
+    # P0-1: public_only viewer sees ZERO rows from fts_public despite public dir + no private: true frontmatter
+    pub_viewer = cns_storage.ViewerContext.public_only()
+    assert cns_tree_index.search_fts(repo, "Public", viewer=pub_viewer, exclude_private=True, limit=20) == []
+    assert cns_tree_index.search_fts(repo, "Secret", viewer=pub_viewer, exclude_private=True, limit=20) == []
+
+    # repo_private viewer sees EPIC_001_PUB (default_scope=repo_private) but NOT local_private C_TAG / C_SIDECAR
+    rp_viewer = cns_storage.ViewerContext(viewer_id="rp-test", visible=frozenset({"public", "repo_private"}))
+    hits_rp_pub = cns_tree_index.search_fts(repo, "Public", viewer=rp_viewer, exclude_private=False, limit=20)
+    hits_rp_sec = cns_tree_index.search_fts(repo, "Secret", viewer=rp_viewer, exclude_private=False, limit=20)
+    rp_ids = {h["item_id"] for h in hits_rp_pub} | {h["item_id"] for h in hits_rp_sec}
+    assert "EPIC_001_PUB" in rp_ids, (hits_rp_pub, hits_rp_sec)
+    assert "C_TAG" not in rp_ids
+    assert "C_SIDECAR" not in rp_ids
+
+    # P1-1: cold-start _build_fast_overview_payload honors storage.default_scope & force_private_tags
+    ctx = _make_site_ctx(repo, writable=False, exclude_private=False)
+    ov_pub = ctx._build_fast_overview_payload(pub_viewer, True)
+    assert ov_pub["epics"] == []
+    assert ov_pub["items"] == []
+
+    ov_rp = ctx._build_fast_overview_payload(rp_viewer, False)
+    assert {e["id"] for e in ov_rp["epics"]} == {"EPIC_001_PUB"}
+    assert {it["id"] for it in ov_rp["items"]} == set()
+
+    # Corrupt sidecar fails closed unconditionally even for local full viewer
+    (repo / ".cns-local" / "storage_scopes_default.json").write_text("{corrupt json", encoding="utf-8")
+    ov_corrupt = ctx._build_fast_overview_payload(cns_storage.ViewerContext.local_cli(), False)
+    assert ov_corrupt["epics"] == []
+    assert ov_corrupt["items"] == []
+
+
+def test_verifier_p1_2_recap_action_custom_scope_presence_oracle_and_host_path(tmp_path: Path) -> None:
+    repo = tmp_path / "verif_p12"
+    repo.mkdir()
+    _make_epic(
+        repo,
+        "specs/EPIC_009_EXEC",
+        "EPIC_009_EXEC",
+        "Executive Epic",
+        fm_extra="scope_id: stream:exec\n",
+    )
+    (repo / "specs" / "EPIC_009_EXEC" / "_cns" / "work" / "EX-1.md").write_text(
+        "---\nid: EX-1\ntitle: Exec Card\nstatus: todo\nscope_id: stream:exec\n---\n\nExec details.\n",
+        encoding="utf-8",
+    )
+    _make_epic(
+        repo,
+        "specs/EPIC_999_SEC",
+        "EPIC_999_SEC",
+        "Private Sec Epic",
+        fm_extra="private: true\nvisibility: local_private\n",
+    )
+    cns_board.record_presence(
+        repo,
+        agent="sec-bot",
+        epic="EPIC_999_SEC",
+        session_id="sess-private-777",
+    )
+
+    srv = _start_test_server(repo, writable=True, exclude_private=False)
+    try:
+        # (a) Caller cleared for public,repo_private,local_private (NOT stream:exec) must get 403
+        st_exec, body_exec = _post_json(
+            srv,
+            "/api/recap/action",
+            {
+                "confirmed": True,
+                "action_kind": "note",
+                "epic": "EPIC_009_EXEC",
+                "card": "EX-1",
+                "message": "Probe",
+            },
+            headers={"X-CNS-Scopes": "public,repo_private,local_private"},
+        )
+        assert st_exec == 403, body_exec
+
+        # (b) & (c) Public caller probing private session_id must NOT see has_live_owner=True or host path
+        st_pub, pub_data = _post_json(
+            srv,
+            "/api/recap/action",
+            {
+                "confirmed": True,
+                "action_kind": "note",
+                "session_id": "sess-private-777",
+                "message": "Hello public",
+            },
+            headers={"X-CNS-Scopes": "public"},
+        )
+        assert st_pub == 200, pub_data
+        assert pub_data.get("has_live_owner") is False
+        assert str(repo) not in str(pub_data.get("ide_prompt") or "")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_verifier_p1_3_recap_specs_written_frontmatter_and_sidecar_isolation(tmp_path: Path) -> None:
+    import cns_recap
+
+    repo = tmp_path / "verif_p13"
+    repo.mkdir()
+    ep = _make_epic(repo, "specs/EPIC_001_PUB", "EPIC_001_PUB", "Public Epic")
+    (ep / "001_001_PUB_SPEC.md").write_text("# Public Spec\n", encoding="utf-8")
+    (ep / "001_099_PRIV_SPEC.md").write_text(
+        "---\nprivate: true\nvisibility: local_private\n---\n\n# Secret Spec\n",
+        encoding="utf-8",
+    )
+    (ep / "001_098_SIDECAR_SPEC.md").write_text("# Sidecar Spec\n", encoding="utf-8")
+    (repo / ".cns-local").mkdir(exist_ok=True)
+    (repo / ".cns-local" / "storage_scopes_default.json").write_text(
+        json.dumps({"specs/EPIC_001_PUB/001_098_SIDECAR_SPEC.md": "local_private"}),
+        encoding="utf-8",
+    )
+
+    rec_pub = cns_recap.build_human_recap(
+        repo,
+        epic="EPIC_001_PUB",
+        viewer=cns_storage.ViewerContext.public_only(),
+        exclude_private=True,
+    )
+    spec_paths = [s["path"] for s in rec_pub["specs_artifacts_swarms"]["specs_written"]]
+    assert any("001_001_PUB_SPEC.md" in p for p in spec_paths)
+    assert not any("001_099_PRIV_SPEC.md" in p for p in spec_paths), spec_paths
+    assert not any("001_098_SIDECAR_SPEC.md" in p for p in spec_paths), spec_paths
+    sec4_text = "\n".join(rec_pub["sections"]["artifacts_and_code_touched"]["items"])
+    assert "001_099_PRIV_SPEC.md" not in sec4_text
+    assert "001_098_SIDECAR_SPEC.md" not in sec4_text
