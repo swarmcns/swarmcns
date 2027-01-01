@@ -711,3 +711,507 @@ main().catch((err) => {
 '''
     out = _run_node(node_script)
     assert "S2_02_NODE_UI_TESTS_OK" in out
+
+
+def test_epic080_cross_seam_ui_and_hydration_regressions() -> None:
+    node_script = r'''
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+function makeEl(tag, doc) {
+  const attrs = new Map();
+  const listeners = new Map();
+  const el = {
+    tagName: String(tag || "div").toUpperCase(),
+    id: "",
+    className: "",
+    type: "",
+    value: "",
+    title: "",
+    name: "",
+    placeholder: "",
+    hidden: false,
+    disabled: false,
+    open: false,
+    checked: false,
+    focused: false,
+    style: { setProperty() {}, removeProperty() {} },
+    dataset: {},
+    children: [],
+    parentNode: null,
+    _text: "",
+    _innerHTML: "",
+    classList: {
+      add(...cs) {
+        const s = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+        cs.forEach((c) => { if (c) s.add(c); });
+        el.className = Array.from(s).join(" ");
+      },
+      remove(...cs) {
+        const s = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+        cs.forEach((c) => s.delete(c));
+        el.className = Array.from(s).join(" ");
+      },
+      toggle(c, force) {
+        const has = el.classList.contains(c);
+        const want = force === undefined ? !has : Boolean(force);
+        if (want) el.classList.add(c);
+        else el.classList.remove(c);
+        return want;
+      },
+      contains(c) { return String(el.className || "").split(/\s+/).filter(Boolean).includes(c); },
+    },
+    get textContent() {
+      if (this.children.length > 0) return this.children.map((c) => c.textContent || "").join("");
+      return this._text;
+    },
+    set textContent(v) { this.children = []; this._text = String(v == null ? "" : v); },
+    get innerHTML() { return this._innerHTML; },
+    set innerHTML(v) { this._innerHTML = String(v == null ? "" : v); this.children = []; },
+    get firstChild() { return this.children[0] || null; },
+    appendChild(child) {
+      if (!child) return child;
+      child.parentNode = this;
+      this.children.push(child);
+      if (child.id && doc) doc._byId.set(child.id, child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (!child) return child;
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      if (child.id && doc) doc._byId.set(child.id, child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    },
+    setAttribute(k, v) {
+      attrs.set(k, String(v));
+      if (k === "id") { this.id = String(v); if (doc) doc._byId.set(this.id, this); }
+    },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener(ev, fn) {
+      if (!listeners.has(ev)) listeners.set(ev, []);
+      listeners.get(ev).push(fn);
+    },
+    dispatchEvent(evObj) {
+      const list = listeners.get(evObj.type) || [];
+      list.forEach((fn) => fn(evObj));
+    },
+    click() {
+      this.dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {}, target: this });
+    },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+    focus() {
+      this.focused = true;
+      if (doc) doc.activeElement = this;
+    },
+    blur() {
+      this.focused = false;
+      if (doc && doc.activeElement === this) doc.activeElement = null;
+    },
+    contains(other) {
+      let cur = other;
+      while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+      return false;
+    },
+    querySelector(sel) {
+      const hit = this.querySelectorAll(sel)[0] || null;
+      if (hit) return hit;
+      if (sel === ".toast-close-btn") return makeEl("button", doc);
+      return null;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const ch of (node.children || [])) {
+          let match = false;
+          if (sel.startsWith("#")) match = ch.id === sel.slice(1);
+          else if (sel.startsWith(".")) match = ch.classList && ch.classList.contains(sel.slice(1));
+          else if (sel === "[data-progressive-retry]") match = ch.dataset.progressiveRetry !== undefined || (ch._innerHTML || "").includes("data-progressive-retry");
+          else if (sel === "[data-ws-count]") match = ch.dataset.wsCount !== undefined;
+          else if (sel.startsWith("[data-brief-option=")) {
+            const val = sel.match(/="([^"]+)"/)?.[1];
+            match = ch.dataset.briefOption === val;
+          } else if (sel.startsWith("[data-recap-drill-kind=")) {
+            const val = sel.match(/="([^"]+)"/)?.[1];
+            match = ch.dataset.recapDrillKind === val;
+          }
+          if (match) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    },
+    closest() { return null; },
+    getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 600 }; },
+  };
+  return el;
+}
+
+function collectText(el) {
+  if (!el) return "";
+  const parts = [];
+  if (el._text) parts.push(el._text);
+  for (const ch of (el.children || [])) parts.push(collectText(ch));
+  return parts.join(" ");
+}
+
+function createSandbox(opts) {
+  const byId = new Map();
+  const doc = {
+    _byId: byId,
+    documentElement: makeEl("html"),
+    head: makeEl("head"),
+    body: makeEl("body"),
+    activeElement: null,
+    hidden: false,
+    createElement(tag) { return makeEl(tag, doc); },
+    createTextNode(t) { const el = makeEl("#text", doc); el._text = String(t || ""); return el; },
+    getElementById(id) {
+      if (byId.has(id)) return byId.get(id);
+      if (id && (id.startsWith("k") || id.startsWith("overview"))) {
+        const d = makeEl("div", doc);
+        d.id = id;
+        return d;
+      }
+      return null;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+    removeEventListener() {},
+    execCommand() { return true; },
+  };
+  doc.documentElement.dir = "ltr";
+  doc.documentElement.lang = "en";
+  doc.documentElement.dataset.theme = "light";
+  [
+    "repoTitle", "repoMeta", "count-kanban", "count-epics", "count-graphs", "count-audit", "count-chronology",
+    "globalSearch", "globalSearchClear", "globalSearchKbd", "refreshBtn", "autoRefreshWrap", "autoRefreshChk",
+    "quickAddBtn", "alertsToggleBtn", "settingsBtn", "chatToggleBtn", "chatCloseBtn", "chatForm", "chatInput",
+    "chatFabWrap", "chatFabBtn", "chatFabHideBtn", "inspectorDialog", "inspectorTitle", "inspectorBadges",
+    "inspectorBody", "cmdPalette", "cmdPaletteInput", "cmdPaletteList", "cmdPaletteBtn", "exportMenuWrap",
+    "exportMenuBtn", "exportDropdown", "toastStack", "topInboxBtn", "topInboxUnreadBadge",
+    "portfolioControlsWrap", "portfolioRepoSelect", "portfolioDrawerBtn", "portfolioCountBadge",
+    "globalTrustAlertBanner", "serverReloadBtn", "serverRestartBanner",
+    "attentionDrawer", "attentionCategoryTabs", "attentionBody", "attentionCloseBtn", "attentionRefreshBtn",
+    "recapDrawer", "recapToggleBtn", "recapScopeSelect", "recapExpandBtn", "recapCopyBtn",
+    "recapRefreshBtn", "recapCloseBtn", "recapBody", "recapFooterLinks", "recapLineBadge",
+    "overviewWorkstreamsStrip", "panel-overview", "panel-kanban", "panel-graphs",
+    "panel-audit", "panel-epics", "panel-board", "toastWrap", "streamManagerDialog",
+  ].forEach((id) => {
+    const el = makeEl(id === "recapScopeSelect" ? "select" : (id.includes("Dialog") || id === "cmdPalette" ? "dialog" : "div"), doc);
+    el.id = id;
+    byId.set(id, el);
+  });
+  byId.get("recapDrawer").hidden = true;
+  byId.get("attentionDrawer").hidden = true;
+
+  const fetchCalls = [];
+  const win = {
+    location: { hash: "", search: "", pathname: "/", origin: "http://127.0.0.1:8765", assign() {} },
+    history: { replaceState() {} },
+    scrollX: 0, scrollY: 0, scrollTo() {},
+    localStorage: { _m: new Map(), getItem(k) { return this._m.get(k) || null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } },
+    matchMedia() { return { matches: false, addEventListener() {} }; },
+    addEventListener() {}, removeEventListener() {},
+    requestAnimationFrame(fn) { return fn(); },
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    devicePixelRatio: 1,
+    __EOS_SNAPSHOT__: opts.snapshot || {
+      meta: { repo_id: "demo", repo_name: "Demo", counts: { epics: 2, cards: 5 }, enabled_modules: [] },
+      streams: [{ id: "core", title: "Core", color: "#0066cc" }],
+      epics: [
+        { id: "EPIC_DONE_1", title: "Done Epic", status: "complete", health: "complete", status_summary: { total: 3, done: 3 } },
+        { id: "EPIC_080_RCP", title: "Recap UX", status: "active", health: "active", status_summary: { total: 2, done: 0 } },
+      ],
+      items: [
+        { uid: "EPIC_080_RCP/S2-02", id: "S2-02", epic_id: "EPIC_080_RCP", stream_id: "core", item_kind: "card", status: "in_progress", effective_status: "claimed", title: "Dashboard UI", tags: [] },
+      ],
+      decisions: [],
+      owner_inbox: [],
+      dag: { nodes: [], edges: [] },
+      knowledge: { nodes: [], edges: [] },
+      audit: { stale_evidence: [], awaiting_owner: [], overdue_ledger: [], parse_errors: [] },
+      board: { queue_revs: {} },
+    },
+    __EOS_RUNTIME__: Object.assign({
+      writable: true, csrf_token: "tok-test",
+      snapshot_api: "/api/snapshot.json",
+      kanban_api: "/api/kanban.json",
+      recap_api: "/api/recap",
+      workstreams_api: "/api/workstreams",
+      session_find_api: "/api/sessions/find",
+      attention_api: "/api/attention",
+      attention_resolve_api: "/api/attention/resolve",
+    }, opts.runtime || {}),
+  };
+  win.__EOS_I18N_META__ = { default_locale: "en", locales: [{ code: "en", dir: "ltr", bcp47: "en-US" }] };
+  win.__EOS_I18N_EN__ = JSON.parse(fs.readFileSync("framework/site_assets/i18n/en.json", "utf8"));
+  win.__EOS_I18N_BUNDLES__ = { en: win.__EOS_I18N_EN__ };
+  win.document = doc;
+  const ctx = {
+    window: win, document: doc, localStorage: win.localStorage,
+    history: win.history,
+    navigator: { languages: ["en-US"], language: "en-US", clipboard: { writeText: async () => {} }, userAgent: "node-test" },
+    console, Math, Date, JSON, Object, Array, String, Number, Boolean, RegExp, Error, Promise,
+    Set, Map, WeakMap, URL, Blob, URLSearchParams, Intl, encodeURIComponent, decodeURIComponent,
+    HTMLDialogElement: function () {},
+    ResizeObserver: class { observe() {} disconnect() {} },
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    AbortController: globalThis.AbortController,
+    module: { exports: {} },
+    fetch: async (url, init) => {
+      fetchCalls.push({ url: String(url), init: init || {} });
+      if (opts.fetchImpl) return opts.fetchImpl(String(url), init || {});
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({}) };
+    },
+  };
+  ctx.HTMLDialogElement.prototype = { closedBy: "any" };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("framework/site_assets/app.js", "utf8"), ctx, { filename: "app.js" });
+  return { app: ctx.module.exports, byId, doc, fetchCalls, win };
+}
+
+async function main() {
+  // 1. P0 #1 / P1-1: answer/custom focus customInput (never POST opt.summary), custom disabled when RO, defer sends empty note
+  const envBrief = createSandbox({
+    fetchImpl: async (url) => {
+      if (url.includes("/api/attention/resolve")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+      }
+      return {
+        ok: true, status: 200, headers: { get: () => "" },
+        json: async () => ({
+          total_count: 1, primary_category: "decisions",
+          counts: { decisions: 1, direct_mentions: 0, action_approvals: 0, owner_inbox: 0, awaiting_owner: 0 },
+          categories: {
+            decisions: [{
+              id: "DEC-B1", category: "decisions", title: "Risky choice",
+              brief: {
+                risk_level: "high", blast_radius_flags: [], context_lines: ["Ctx"], recommendation: "Check",
+                options: [
+                  { id: "answer", label: "Reply", summary: "TOOLTIP PLACEHOLDER", recommended: false },
+                  { id: "custom", label: "Custom", summary: "CUSTOM PLACEHOLDER", recommended: false },
+                  { id: "defer", label: "Defer", summary: "DEFER TOOLTIP", recommended: true },
+                ],
+              },
+            }],
+          },
+        }),
+      };
+    },
+  });
+  envBrief.app.getHebbianState().attentionDrawerOpen = true;
+  envBrief.app.getHebbianState().attentionActiveCategory = "decisions";
+  await envBrief.app.refreshAttentionDrawer();
+  const body = envBrief.byId.get("attentionBody");
+  const customInput = body.querySelector(".attention-custom-reply-input");
+  const answerBtn = body.querySelector('[data-brief-option="answer"]');
+  const customBtn = body.querySelector('[data-brief-option="custom"]');
+  const deferBtn = body.querySelector('[data-brief-option="defer"]');
+  assert(answerBtn && customBtn && deferBtn && customInput);
+  answerBtn.click();
+  assert.strictEqual(envBrief.doc.activeElement, customInput, "answer option must focus customInput");
+  customInput.blur();
+  customBtn.click();
+  assert.strictEqual(envBrief.doc.activeElement, customInput, "custom option must focus customInput");
+  assert.strictEqual(envBrief.fetchCalls.filter((c) => c.url.includes("/resolve")).length, 0, "answer/custom must NOT auto-POST");
+  deferBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  const deferPost = envBrief.fetchCalls.find((c) => c.url.includes("/api/attention/resolve"));
+  assert(deferPost, "defer option must POST");
+  assert.strictEqual(JSON.parse(deferPost.init.body).note, "", "defer option must send empty note");
+
+  const envBriefRo = createSandbox({
+    runtime: { writable: false, attention_resolve_api: null },
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers: { get: () => "" },
+      json: async () => ({
+        total_count: 1, primary_category: "decisions",
+        counts: { decisions: 1, direct_mentions: 0, action_approvals: 0, owner_inbox: 0, awaiting_owner: 0 },
+        categories: {
+          decisions: [{
+            id: "DEC-RO", category: "decisions", title: "RO choice",
+            brief: { risk_level: "low", blast_radius_flags: [], context_lines: [], recommendation: "", options: [{ id: "custom", label: "Custom", summary: "" }] },
+          }],
+        },
+      }),
+    }),
+  });
+  envBriefRo.app.getHebbianState().attentionDrawerOpen = true;
+  envBriefRo.app.getHebbianState().attentionActiveCategory = "decisions";
+  await envBriefRo.app.refreshAttentionDrawer();
+  assert.strictEqual(envBriefRo.byId.get("attentionBody").querySelector('[data-brief-option="custom"]').disabled, true, "custom btn must be disabled when !canResolve");
+
+  // 2. P1-3: Kanban-after-Overview merge preserves completed epics & overview counts when active_only=true; no (undefined) stream counts
+  const envKb = createSandbox({});
+  const stKb = envKb.app.getHebbianState();
+  stKb.progressiveTier = "overview";
+  stKb.tab = "kanban";
+  envKb.app.mergeHydratedSnapshot({
+    active_only: true,
+    meta: { repo_id: "demo", repo_name: "Demo", counts: { epics: 1, cards: 2 } },
+    streams: [{ id: "core", title: "Core", color: "#0066cc" }],
+    epics: [{ id: "EPIC_080_RCP", title: "Recap UX", status: "active", health: "active" }],
+    items: [],
+    board: {},
+  }, "kanban", {});
+  assert.strictEqual(envKb.byId.get("panel-kanban").innerHTML.includes("(undefined)"), false, "Kanban dropdown must never render (undefined)");
+  assert(envKb.byId.get("panel-kanban").innerHTML.includes("(0)"), "Kanban dropdown must render (0) when counts omitted");
+  stKb.tab = "overview";
+  envKb.app.renderOverview();
+  const ovHtml = envKb.byId.get("panel-overview").innerHTML;
+  assert.strictEqual(ovHtml.includes(">undefined<"), false, "Overview streams must never render undefined");
+  assert(ovHtml.includes("2 epics"), `Overview meta counts preserved, got: ${ovHtml.slice(0, 600)}`);
+  const fbDone = envKb.app.buildLocalRecapFallback({ epic: "EPIC_DONE_1" });
+  assert(fbDone.title.includes("EPIC_DONE_1"), "Completed epic must be preserved across Kanban-after-Overview merge");
+
+  // 3. P1-4: recapFetchEpoch discards stale responses + error banner rendered even with fallback data
+  let resolveFirst;
+  let callNum = 0;
+  const envRace = createSandbox({
+    fetchImpl: async (url) => {
+      if (url.includes("/api/recap")) {
+        callNum += 1;
+        if (callNum === 1) {
+          return new Promise((res) => { resolveFirst = res; });
+        }
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            ok: true, found: true, title: "FRESH_SCOPE_TITLE", line_count: 5, markdown: "# FRESH",
+            sections: { goal: { items: ["fresh goal"] } }, drilldown_links: [],
+          }),
+        };
+      }
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({}) };
+    },
+  });
+  const p1 = envRace.app.openRecapDrawer({ epic: "EPIC_OLD" });
+  const p2 = envRace.app.openRecapDrawer({ epic: "EPIC_NEW" });
+  await p2;
+  resolveFirst({
+    ok: true, status: 200, headers: { get: () => "" },
+    json: async () => ({
+      ok: true, found: true, title: "STALE_SCOPE_TITLE", line_count: 5, markdown: "# STALE",
+      sections: { goal: { items: ["stale goal"] } }, drilldown_links: [],
+    }),
+  });
+  await p1;
+  assert(collectText(envRace.byId.get("recapBody")).includes("FRESH_SCOPE_TITLE"), "Fresh response must win");
+  assert(!collectText(envRace.byId.get("recapBody")).includes("STALE_SCOPE_TITLE"), "Stale response must be discarded");
+
+  const envErr = createSandbox({
+    fetchImpl: async () => { throw new Error("boom"); },
+  });
+  await envErr.app.openRecapDrawer({ epic: "EPIC_080_RCP" });
+  assert(envErr.byId.get("recapBody").children.some((c) => c.className.includes("dirty-diff-banner")), "Recap error banner must render even with fallback data");
+
+  // 3b. Attention error banner renders even when fallback data exists
+  envErr.app.getHebbianState().attentionDrawerOpen = true;
+  await envErr.app.refreshAttentionDrawer();
+  assert(envErr.byId.get("attentionBody").children.some((c) => c.className.includes("dirty-diff-banner")), "Attention error banner must render even with fallback data");
+
+  // 3c. _bindProgressiveRetry clears both fullHydrationError and kanbanHydrationError and retries kanban when on kanban tab
+  const appSrc = fs.readFileSync("framework/site_assets/app.js", "utf8");
+  const retryIdx = appSrc.indexOf("function _bindProgressiveRetry(");
+  assert(retryIdx >= 0);
+  const retryBlock = appSrc.slice(retryIdx, retryIdx + 500);
+  assert(retryBlock.includes('state.fullHydrationError = "";'));
+  assert(retryBlock.includes('state.kanbanHydrationError = "";'));
+  assert(retryBlock.includes('if (state.tab === "kanban")') && retryBlock.includes("hydrateKanbanSnapshot()"));
+
+  // 4. P1-5: ws.recap_query direct routing + offline Session Finder label + #sessionFinderInput preserved across strip refresh
+  const envWs = createSandbox({
+    runtime: { session_find_api: "" },
+    snapshot: {
+      meta: { repo_id: "demo", repo_name: "Demo", counts: {}, enabled_modules: [] },
+      active_workstreams: [
+        { id: "ws-thread-1", label: "Thread Workstream", kind: "thread", epic: "EPIC_080_RCP", session_id: "s-1", recap_query: { workstream: "ws-thread-1" }, status: "active" },
+      ],
+      streams: [], epics: [], items: [], decisions: [], owner_inbox: [],
+      dag: { nodes: [], edges: [] }, knowledge: { nodes: [], edges: [] },
+      audit: { stale_evidence: [], awaiting_owner: [], overdue_ledger: [], parse_errors: [] },
+    },
+  });
+  const wsHost = envWs.byId.get("overviewWorkstreamsStrip");
+  envWs.app.renderOverviewWorkstreamsStripDom(wsHost);
+  const inputBefore = wsHost.querySelector("#sessionFinderInput");
+  envWs.app.renderOverviewWorkstreamsStripDom(wsHost);
+  const inputAfter = wsHost.querySelector("#sessionFinderInput");
+  assert.strictEqual(inputBefore, inputAfter, "#sessionFinderInput DOM element must be preserved across strip refreshes");
+  const wsRecapBtn = wsHost.querySelector(".ws-chip").children[1];
+  wsRecapBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepStrictEqual(
+    JSON.parse(JSON.stringify(envWs.app.getHebbianState().recapTarget)),
+    { epic: "", session: "", workstream: "ws-thread-1" },
+    "Workstream click must consume ws.recap_query directly with single narrowest scope"
+  );
+  const offlineHits = await envWs.app.fetchSessionFinderResults("Thread");
+  assert.strictEqual(offlineHits[0].title, "Thread Workstream", "Offline finder must use label fallback");
+  assert(!String(offlineHits[0].title).includes("undefined"));
+
+  // 5. P2-2: resetRepoFocusState clears all EPIC_080 & graph scope state
+  const stReset = envWs.app.getHebbianState();
+  stReset.workstreamsData = [{ id: "x" }];
+  stReset.workstreamsRepo = "demo";
+  stReset.recapData = { ok: true };
+  stReset.sessionFindResults = [{ session_id: "1" }];
+  stReset.dagUserPickedScope = true;
+  stReset.kgUserPickedScope = true;
+  stReset.hebbianUserPickedScope = true;
+  stReset.kanbanHydrationError = "err";
+  envWs.app.resetRepoFocusState();
+  assert.strictEqual(stReset.workstreamsData, null);
+  assert.strictEqual(stReset.workstreamsRepo, "");
+  assert.strictEqual(stReset.recapData, null);
+  assert.strictEqual(stReset.sessionFindResults.length, 0);
+  assert.strictEqual(stReset.dagUserPickedScope, false);
+  assert.strictEqual(stReset.kgUserPickedScope, false);
+  assert.strictEqual(stReset.hebbianUserPickedScope, false);
+  assert.strictEqual(stReset.kanbanHydrationError, "");
+
+  // 6. P2 #10: Recap drilldown stem matching opens inspector for specs/.../S2-02.md
+  const envDrill = createSandbox({
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers: { get: () => "" },
+      json: async () => ({
+        ok: true, found: true, title: "Drilldown", line_count: 3, markdown: "# D",
+        sections: { goal: { items: ["g"] } },
+        drilldown_links: [{ kind: "card", label: "Open S2-02", target: "specs/EPIC_080_RCP/_cns/work/S2-02.md" }],
+      }),
+    }),
+  });
+  await envDrill.app.openRecapDrawer({ epic: "EPIC_080_RCP" });
+  const cardBtn = envDrill.byId.get("recapFooterLinks").querySelector('[data-recap-drill-kind="card"]');
+  assert(cardBtn, "Drilldown card button must exist");
+  cardBtn.click();
+  assert.strictEqual(envDrill.app.getHebbianState().activeInspectorUid, "EPIC_080_RCP/S2-02", "Stem match must open card inspector");
+
+  console.log("EPIC080_CROSS_SEAM_REGRESSIONS_OK");
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'''
+    out = _run_node(node_script)
+    assert "EPIC080_CROSS_SEAM_REGRESSIONS_OK" in out

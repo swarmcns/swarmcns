@@ -551,6 +551,7 @@
     recapLoading: false,
     recapError: "",
     recapData: null,
+    recapFetchEpoch: 0,
     recapTarget: { epic: "", session: "", workstream: "" },
     recapFull: false,
     workstreamsData: null,
@@ -1474,7 +1475,7 @@
     const epics = Array.isArray(s.epics) ? s.epics : [];
     epics.forEach((e) => {
       const st = (e && e.status_summary) || {};
-      const tot = Number(st.total || 0);
+      const tot = Number(st.total ?? st.count ?? 0);
       const done = Number(st.done || 0) + Number(st.moved || 0);
       if (e && e.id && tot > 0 && done >= tot) {
         out.push({
@@ -7078,6 +7079,22 @@
     state.cloudStatusData = null;
     state.cloudStatusError = "";
     state.cloudStatusRevokingLabel = "";
+    state.workstreamsData = null;
+    state.workstreamsRepo = "";
+    state.workstreamsLoading = false;
+    state.workstreamsError = "";
+    state.recapData = null;
+    state.recapError = "";
+    state.recapLoading = false;
+    state.recapFetchEpoch = (state.recapFetchEpoch || 0) + 1;
+    state.sessionFindQuery = "";
+    state.sessionFindResults = [];
+    state.sessionFindLoading = false;
+    state.sessionFindError = "";
+    state.dagUserPickedScope = false;
+    state.kgUserPickedScope = false;
+    state.hebbianUserPickedScope = false;
+    state.kanbanHydrationError = "";
   }
 
   function navigateToRepo(slug) {
@@ -9568,7 +9585,12 @@
     if (retryBtn && typeof retryBtn.addEventListener === "function") {
       retryBtn.addEventListener("click", () => {
         state.fullHydrationError = "";
-        void hydrateFullSnapshot({ priority: true });
+        state.kanbanHydrationError = "";
+        if (state.tab === "kanban") {
+          void hydrateKanbanSnapshot();
+        } else {
+          void hydrateFullSnapshot({ priority: true });
+        }
         renderActiveTab();
       });
     }
@@ -9584,9 +9606,33 @@
       return;
     }
     if (tier === "kanban") {
+      const prevEpics = (SNAP && Array.isArray(SNAP.epics)) ? SNAP.epics : [];
+      const nextEpics = Array.isArray(nextSnap.epics) ? nextSnap.epics : [];
+      const nextEpicById = new Map();
+      nextEpics.forEach((ep) => {
+        if (ep && ep.id) nextEpicById.set(String(ep.id), ep);
+      });
+      const seenEpicIds = new Set();
+      const mergedEpics = [];
+      prevEpics.forEach((ep) => {
+        if (!ep || !ep.id) return;
+        const eid = String(ep.id);
+        seenEpicIds.add(eid);
+        mergedEpics.push(nextEpicById.has(eid) ? nextEpicById.get(eid) : ep);
+      });
+      nextEpics.forEach((ep) => {
+        if (!ep || !ep.id) return;
+        const eid = String(ep.id);
+        if (!seenEpicIds.has(eid)) mergedEpics.push(ep);
+      });
+      const mergedMeta = Object.assign({}, (SNAP && SNAP.meta) || {}, nextSnap.meta || {});
+      if (nextSnap.active_only === true && SNAP && SNAP.meta && SNAP.meta.counts) {
+        mergedMeta.counts = SNAP.meta.counts;
+      }
       SNAP = Object.assign({}, SNAP || {}, nextSnap, {
-        meta: Object.assign({}, (SNAP && SNAP.meta) || {}, nextSnap.meta || {}),
+        meta: mergedMeta,
         board: Object.assign({}, (SNAP && SNAP.board) || {}, nextSnap.board || {}),
+        epics: mergedEpics.length > 0 ? mergedEpics : (nextEpics.length > 0 ? nextEpics : prevEpics),
       });
       state.progressiveTier = "kanban";
       state.kanbanHydrationError = "";
@@ -9620,11 +9666,14 @@
       || (_HAS_DOCUMENT && document.getElementById("streamManagerDialog") && document.getElementById("streamManagerDialog").open)
     );
     const activeEl = _HAS_DOCUMENT ? document.activeElement : null;
-    const typingSearch = Boolean(activeEl && activeEl.id === "globalSearch");
+    const typingSearch = Boolean(activeEl && (activeEl.id === "globalSearch" || activeEl.id === "sessionFinderInput"));
+    if (options.silent && (state.isDragging || dlgOpen)) {
+      return;
+    }
     if (
       options.silent &&
       activeTabBefore === "overview" &&
-      (dlgOpen || typingSearch || isProgressMapDropdownFocused())
+      (typingSearch || isProgressMapDropdownFocused())
     ) {
       const pmHost = _HAS_DOCUMENT ? document.getElementById("overviewProgressMapHost") : null;
       if (pmHost && !pmHost.innerHTML && typeof renderProgressMap === "function") {
@@ -12781,6 +12830,11 @@
     if (scopeEl && typeof scopeEl.contains === "function") return scopeEl.contains(active);
     const host = document.getElementById("overviewProgressMapHost");
     return Boolean(host && host.contains(active));
+  }
+
+  function isSessionFinderFocused() {
+    if (!_HAS_DOCUMENT || !document.activeElement) return false;
+    return document.activeElement.id === "sessionFinderInput";
   }
 
   function hasOpenNonDialogOverlay() {
@@ -18629,7 +18683,7 @@ cns board search "SummaryRecord"</code></pre>
       if (!openCards.length) return;
 
       const st = ep.status_summary || {};
-      const total = epCards.length || Number(st.total || ep.cards_count || 0);
+      const total = epCards.length || Number(st.total ?? st.count ?? ep.cards_count ?? 0);
       const done = epCards.length
         ? epCards.filter((c) => ["done", "moved"].includes(String(c.status || "").toLowerCase())).length
         : (Number(st.done || 0) + Number(st.moved || 0));
@@ -19274,7 +19328,7 @@ cns board search "SummaryRecord"</code></pre>
               ${sortedRadar
                 .map((e) => {
                   const st = e.status_summary || {};
-                  const tot = st.total || 0;
+                  const tot = Number(st.total ?? st.count ?? 0);
                   const done = (st.done || 0) + (st.moved || 0);
                   const pct = tot ? Math.round((done / tot) * 100) : 0;
                   const isSwarm = liveSwarmSet.has(e.id);
@@ -19348,7 +19402,7 @@ cns board search "SummaryRecord"</code></pre>
               return `<button type="button" class="stream-tile" style="--stream-color:${esc(s.color)}" data-goto-stream="${esc(s.id)}">
           <div class="stream-tile-top">
             <span class="stream-tile-title">${esc(sTitle)}</span>
-            <span class="pill">${isInb ? esc(t("inbox.untriaged_count", { count: untriagedCount })) : s.item_count}</span>
+            <span class="pill">${isInb ? esc(t("inbox.untriaged_count", { count: untriagedCount })) : Number(s.item_count ?? s.total ?? s.count ?? 0)}</span>
           </div>
           <div class="k-card-meta">
             <span class="pill pill-mono">${esc(s.category)}</span>
@@ -20575,7 +20629,7 @@ cns board search "SummaryRecord"</code></pre>
           </div>
           <select id="kStreamSel" aria-label="${esc(t("kanban.filter_stream_aria"))}">
             <option value="all">${esc(t("kanban.all_streams_opt", { count: streams.length }))}</option>
-            ${streams.map((s) => `<option value="${esc(s.id)}" ${state.kanbanStream === s.id ? "selected" : ""}>${esc(s.id === "inbox" ? t("inbox.stream_title") : s.title)} (${s.item_count})</option>`).join("")}
+            ${streams.map((s) => `<option value="${esc(s.id)}" ${state.kanbanStream === s.id ? "selected" : ""}>${esc(s.id === "inbox" ? t("inbox.stream_title") : s.title)} (${Number(s.item_count ?? s.total ?? s.count ?? 0)})</option>`).join("")}
           </select>
           <select id="kEpicSel" aria-label="${esc(t("kanban.filter_epic_aria"))}">
             <option value="all">${esc(t("kanban.all_epics_opt", { count: epics.length }))}</option>
@@ -35848,16 +35902,17 @@ cns board search "SummaryRecord"</code></pre>
         if (isRec) {
           optBtn.appendChild(_makeSafeEl("span", "pill", t("attention.brief_recommended_badge")));
         }
-        if (oid !== "custom" && !canResolve) {
+        if (!canResolve) {
           optBtn.disabled = true;
           optBtn.title = t("attention.resolve_ro");
         }
         optBtn.addEventListener("click", () => {
-          if (oid === "custom") {
+          if (oid === "custom" || oid === "answer") {
             if (typeof customInput.focus === "function") customInput.focus();
             return;
           }
-          void resolveAttentionItem(item, oid, String(opt.summary || ""));
+          const note = (oid === "defer" || oid === "hold") ? "" : String(opt.summary || "");
+          void resolveAttentionItem(item, oid, note);
         });
         optsRow.appendChild(optBtn);
       });
@@ -35915,6 +35970,9 @@ cns board search "SummaryRecord"</code></pre>
       if (state.attentionError && !state.attentionData) {
         bodyEl.appendChild(_makeSafeEl("div", "dirty-diff-banner is-danger", state.attentionError));
         return;
+      }
+      if (state.attentionError) {
+        bodyEl.appendChild(_makeSafeEl("div", "dirty-diff-banner is-danger", state.attentionError));
       }
       const list = Array.isArray(cats[activeCat]) ? cats[activeCat] : [];
       if (!list.length) {
@@ -36071,7 +36129,7 @@ cns board search "SummaryRecord"</code></pre>
     state.attentionError = "";
     renderAttentionDrawerDom();
     try {
-      const res = await _fetchWithTimeout(RUNTIME.attention_api, {}, 5000);
+      const res = await _fetchWithTimeout(RUNTIME.attention_api, {}, 10000);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const payload = await res.json();
       state.attentionData = payload;
@@ -36236,10 +36294,24 @@ cns board search "SummaryRecord"</code></pre>
     sel.value = desired;
   }
 
+  function _narrowRecapTarget(raw) {
+    const r = raw && typeof raw === "object" ? raw : {};
+    if (r.session) return { epic: "", session: String(r.session), workstream: "" };
+    if (r.workstream) return { epic: "", session: "", workstream: String(r.workstream) };
+    if (r.epic) return { epic: String(r.epic), session: "", workstream: "" };
+    return { epic: "", session: "", workstream: "" };
+  }
+
   function _openRecapDrilldownLink(lnk) {
     if (!lnk || typeof lnk !== "object") return;
     const kind = String(lnk.kind || "").toLowerCase();
     const target = String(lnk.target || "").trim();
+    const label = String(lnk.label || "").trim();
+    const stemMatch = target.match(/([^/\\]+)\.md$/i);
+    const stem = stemMatch ? stemMatch[1] : "";
+    const targetParts = target.includes("/") ? target.split("/").filter(Boolean) : [];
+    const targetEpic = String(lnk.epic_id || lnk.epic || (targetParts.length === 2 ? targetParts[0] : "")).trim();
+    const targetCard = targetParts.length === 2 ? targetParts[1] : target;
     closeRecapDrawer();
     if (kind === "attention" || target === "cns attention") {
       void openAttentionDrawer();
@@ -36251,7 +36323,24 @@ cns board search "SummaryRecord"</code></pre>
       return;
     }
     if (kind === "card") {
-      const hit = (SNAP.items || []).find((it) => it && (it.uid === target || it.id === lnk.label || (target && it.rel_path === target)));
+      const hit = (SNAP.items || []).find((it) => {
+        if (!it) return false;
+        const itUid = String(it.uid || "");
+        const itId = String(it.id || "");
+        const itEpic = String(it.epic_id || "");
+        const itRel = String(it.rel_path || "");
+        if (target && (itUid === target || itRel === target)) return true;
+        if (targetEpic && targetCard && itEpic.toUpperCase() === targetEpic.toUpperCase() && itId.toUpperCase() === targetCard.toUpperCase()) return true;
+        if (label && itId && itId.toUpperCase() === label.toUpperCase()) {
+          if (!targetEpic || itEpic.toUpperCase() === targetEpic.toUpperCase()) return true;
+        }
+        if (stem) {
+          if (itId.toUpperCase() === stem.toUpperCase()) return true;
+          if (itUid.toUpperCase().endsWith(`/${stem.toUpperCase()}`)) return true;
+        }
+        if (target && itId.toUpperCase() === target.toUpperCase()) return true;
+        return false;
+      });
       if (hit) {
         openItemInspector(hit.uid);
         return;
@@ -36260,7 +36349,18 @@ cns board search "SummaryRecord"</code></pre>
       return;
     }
     if (kind === "decision" || kind === "decisions") {
-      const dHit = (SNAP.decisions || []).find((d) => d && (d.uid === target || d.id === lnk.label));
+      const dHit = (SNAP.decisions || []).find((d) => {
+        if (!d) return false;
+        const dUid = String(d.uid || "");
+        const dId = String(d.id || "");
+        const dEpic = String(d.epic_id || "");
+        if (target && dUid === target) return true;
+        if (targetEpic && targetCard && dEpic.toUpperCase() === targetEpic.toUpperCase() && dId.toUpperCase() === targetCard.toUpperCase()) return true;
+        if (label && dId.toUpperCase() === label.toUpperCase()) return true;
+        if (stem && dId.toUpperCase() === stem.toUpperCase()) return true;
+        if (target && dId.toUpperCase() === target.toUpperCase()) return true;
+        return false;
+      });
       if (dHit) {
         openDecisionInspector(dHit.uid);
         return;
@@ -36325,8 +36425,14 @@ cns board search "SummaryRecord"</code></pre>
       } else if (state.recapError && !data) {
         bodyEl.appendChild(_makeSafeEl("div", "dirty-diff-banner is-danger", state.recapError));
       } else if (!data || data.found === false) {
+        if (state.recapError) {
+          bodyEl.appendChild(_makeSafeEl("div", "dirty-diff-banner is-danger", state.recapError));
+        }
         bodyEl.appendChild(_makeSafeEl("div", "empty-state", t("recap.not_found")));
       } else {
+        if (state.recapError) {
+          bodyEl.appendChild(_makeSafeEl("div", "dirty-diff-banner is-danger", state.recapError));
+        }
         if (data.title) {
           bodyEl.appendChild(_makeSafeEl("div", "attention-drawer-item-title", String(data.title)));
         }
@@ -36375,9 +36481,11 @@ cns board search "SummaryRecord"</code></pre>
   }
 
   async function fetchRecap() {
+    const epoch = (state.recapFetchEpoch = (state.recapFetchEpoch || 0) + 1);
     const target = state.recapTarget || { epic: "", session: "", workstream: "" };
     const url = _recapApiUrl(target, state.recapFull);
     if (!url || typeof fetch !== "function") {
+      if (epoch !== state.recapFetchEpoch) return state.recapData;
       state.recapData = buildLocalRecapFallback(Object.assign({}, target, { full: state.recapFull }));
       state.recapError = "";
       state.recapLoading = false;
@@ -36388,18 +36496,23 @@ cns board search "SummaryRecord"</code></pre>
     state.recapError = "";
     renderRecapDrawerDom();
     try {
-      const res = await _fetchWithTimeout(url, {}, 6000);
+      const res = await _fetchWithTimeout(url, {}, 12000);
+      if (epoch !== state.recapFetchEpoch) return state.recapData;
       if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : "error"}`);
       const payload = await res.json();
+      if (epoch !== state.recapFetchEpoch) return state.recapData;
       state.recapData = payload;
     } catch (_err) {
+      if (epoch !== state.recapFetchEpoch) return state.recapData;
       state.recapError = t("recap.load_error");
       if (!state.recapData) {
         state.recapData = buildLocalRecapFallback(Object.assign({}, target, { full: state.recapFull }));
       }
     } finally {
-      state.recapLoading = false;
-      renderRecapDrawerDom();
+      if (epoch === state.recapFetchEpoch) {
+        state.recapLoading = false;
+        renderRecapDrawerDom();
+      }
     }
     return state.recapData;
   }
@@ -36519,18 +36632,23 @@ cns board search "SummaryRecord"</code></pre>
     state.workstreamsError = "";
     try {
       const sep = wsApi.includes("?") ? "&" : "?";
-      const res = await _fetchWithTimeout(`${wsApi}${sep}limit=10`, {}, 5000);
+      const res = await _fetchWithTimeout(`${wsApi}${sep}limit=10`, {}, 10000);
       if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : "error"}`);
       const payload = await res.json();
+      if (activeRepo !== getActiveRepoId()) return state.workstreamsData;
       const list = Array.isArray(payload && payload.workstreams) ? payload.workstreams : [];
       state.workstreamsData = list.slice(0, 10);
       state.workstreamsRepo = activeRepo;
     } catch (_err) {
-      state.workstreamsError = String(_err && _err.message || "error");
+      if (activeRepo === getActiveRepoId()) {
+        state.workstreamsError = String((_err && _err.message) || "error");
+      }
     } finally {
-      state.workstreamsLoading = false;
-      const host = _HAS_DOCUMENT ? document.getElementById("overviewWorkstreamsStrip") : null;
-      if (host) renderOverviewWorkstreamsStripDom(host);
+      if (activeRepo === getActiveRepoId()) {
+        state.workstreamsLoading = false;
+        const host = _HAS_DOCUMENT ? document.getElementById("overviewWorkstreamsStrip") : null;
+        if (host) renderOverviewWorkstreamsStripDom(host);
+      }
     }
     return state.workstreamsData;
   }
@@ -36550,16 +36668,16 @@ cns board search "SummaryRecord"</code></pre>
     if (!sfApi || typeof fetch !== "function") {
       const localWs = _collectLocalWorkstreamsFallback();
       state.sessionFindResults = localWs
-        .filter((w) => matchesQuery(`${w.title} ${w.epic} ${w.agent} ${w.preview}`, q))
+        .filter((w) => matchesQuery(`${w.label || w.title || w.id} ${w.epic || w.epic_id || ""} ${w.agent || ""} ${w.preview || ""}`, q))
         .slice(0, 8)
         .map((w) => ({
           session_id: w.session_id || w.id,
-          title: w.title,
-          epic_id: w.epic,
+          title: w.label || w.title || w.id,
+          epic_id: w.epic || w.epic_id || "",
           workstream: w.id,
-          agent: w.agent,
-          tool: w.tool,
-          matched_snippet: w.preview,
+          agent: w.agent || "",
+          tool: w.tool || "",
+          matched_snippet: w.preview || "",
         }));
       state.sessionFindLoading = false;
       if (host) _renderSessionFinderResultsDom(host.querySelector(".ws-finder-results"));
@@ -36569,7 +36687,7 @@ cns board search "SummaryRecord"</code></pre>
     if (host) _renderSessionFinderResultsDom(host.querySelector(".ws-finder-results"));
     try {
       const sep = sfApi.includes("?") ? "&" : "?";
-      const res = await _fetchWithTimeout(`${sfApi}${sep}q=${encodeURIComponent(q)}&limit=8`, {}, 5000);
+      const res = await _fetchWithTimeout(`${sfApi}${sep}q=${encodeURIComponent(q)}&limit=8`, {}, 15000);
       if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : "error"}`);
       const payload = await res.json();
       if (state.sessionFindQuery === q) {
@@ -36628,11 +36746,11 @@ cns board search "SummaryRecord"</code></pre>
       const recapBtn = _makeSafeEl("button", "btn btn-sm", t("workstreams.recap_btn"));
       recapBtn.type = "button";
       recapBtn.addEventListener("click", () => {
-        void openRecapDrawer({
+        void openRecapDrawer(_narrowRecapTarget({
           epic: String(hit.epic_id || hit.epic || ""),
           session: String(hit.session_id || ""),
           workstream: String(hit.workstream || ""),
-        });
+        }));
       });
       row.appendChild(main);
       row.appendChild(recapBtn);
@@ -36640,17 +36758,76 @@ cns board search "SummaryRecord"</code></pre>
     });
   }
 
+  function _populateWorkstreamsChipsDom(chipsHost, list) {
+    if (!chipsHost) return;
+    while (chipsHost.firstChild) chipsHost.removeChild(chipsHost.firstChild);
+    if (!list.length) {
+      chipsHost.appendChild(_makeSafeEl("div", "ws-chip-meta", t("workstreams.empty")));
+      return;
+    }
+    const chipsRow = _makeSafeEl("div", "ws-chips-row");
+    list.slice(0, 10).forEach((ws) => {
+      if (!ws || typeof ws !== "object") return;
+      const wsTitle = String(ws.label || ws.title || ws.epic || ws.epic_id || ws.id || "");
+      const wsEpic = String(ws.epic || ws.epic_id || "");
+      const chip = _makeSafeEl("div", "ws-chip");
+      chip.dataset.workstreamId = String(ws.id || "");
+      if (ws.preview || wsTitle) chip.title = String(ws.preview || wsTitle);
+      const main = _makeSafeEl("div", "ws-chip-main");
+      const stRaw = String(ws.status || "active").toLowerCase();
+      const dotCls = stRaw.includes("block") || stRaw.includes("wait")
+        ? "ws-status-dot is-blocked"
+        : (stRaw.includes("active") || stRaw.includes("progress") || stRaw.includes("live") || stRaw.includes("claim"))
+        ? "ws-status-dot is-active"
+        : "ws-status-dot";
+      main.appendChild(_makeSafeEl("span", dotCls));
+      const txtWrap = _makeSafeEl("div", "ws-chip-text");
+      txtWrap.appendChild(_makeSafeEl("span", "ws-chip-title", wsTitle));
+      const metaStr = [wsEpic, ws.agent || ws.tool, ws.status].filter(Boolean).join(" · ");
+      if (metaStr) txtWrap.appendChild(_makeSafeEl("span", "ws-chip-meta", metaStr));
+      main.appendChild(txtWrap);
+      const recapBtn = _makeSafeEl("button", "btn btn-sm", t("workstreams.recap_btn"));
+      recapBtn.type = "button";
+      recapBtn.addEventListener("click", () => {
+        const rawQuery = (ws.recap_query && typeof ws.recap_query === "object")
+          ? ws.recap_query
+          : {
+              epic: wsEpic,
+              session: String(ws.session_id || ""),
+              workstream: String(ws.workstream || (ws.kind === "workstream" || ws.kind === "board_thread" || ws.kind === "thread" ? (ws.id || "") : "")),
+            };
+        void openRecapDrawer(_narrowRecapTarget(rawQuery));
+      });
+      chip.appendChild(main);
+      chip.appendChild(recapBtn);
+      chipsRow.appendChild(chip);
+    });
+    chipsHost.appendChild(chipsRow);
+  }
+
   function renderOverviewWorkstreamsStripDom(hostEl) {
     if (!hostEl || !_HAS_DOCUMENT) return;
-    while (hostEl.firstChild) hostEl.removeChild(hostEl.firstChild);
     const list = (Array.isArray(state.workstreamsData) && state.workstreamsRepo === getActiveRepoId() && state.workstreamsData.length > 0)
       ? state.workstreamsData.slice(0, 10)
       : _collectLocalWorkstreamsFallback();
 
+    const existingChipsHost = typeof hostEl.querySelector === "function" ? hostEl.querySelector(".ws-chips-host") : null;
+    const existingInput = typeof hostEl.querySelector === "function" ? hostEl.querySelector("#sessionFinderInput") : null;
+    if (existingChipsHost && existingInput) {
+      const countBadge = typeof hostEl.querySelector === "function" ? hostEl.querySelector("[data-ws-count]") : null;
+      if (countBadge) countBadge.textContent = t("workstreams.count_badge", { count: list.length });
+      _populateWorkstreamsChipsDom(existingChipsHost, list);
+      return;
+    }
+
+    while (hostEl.firstChild) hostEl.removeChild(hostEl.firstChild);
+
     const head = _makeSafeEl("div", "ws-strip-head");
     const titleGroup = _makeSafeEl("div", "ws-strip-title-group");
     titleGroup.appendChild(_makeSafeEl("strong", "", t("workstreams.heading")));
-    titleGroup.appendChild(_makeSafeEl("span", "pill pill-mono", t("workstreams.count_badge", { count: list.length })));
+    const countPill = _makeSafeEl("span", "pill pill-mono", t("workstreams.count_badge", { count: list.length }));
+    countPill.dataset.wsCount = "1";
+    titleGroup.appendChild(countPill);
     head.appendChild(titleGroup);
 
     const finderBar = _makeSafeEl("form", "ws-finder-bar");
@@ -36684,45 +36861,9 @@ cns board search "SummaryRecord"</code></pre>
     head.appendChild(finderBar);
     hostEl.appendChild(head);
 
-    if (!list.length) {
-      hostEl.appendChild(_makeSafeEl("div", "ws-chip-meta", t("workstreams.empty")));
-    } else {
-      const chipsRow = _makeSafeEl("div", "ws-chips-row");
-      list.slice(0, 10).forEach((ws) => {
-        if (!ws || typeof ws !== "object") return;
-        const wsTitle = String(ws.label || ws.title || ws.epic || ws.epic_id || ws.id || "");
-        const wsEpic = String(ws.epic || ws.epic_id || "");
-        const chip = _makeSafeEl("div", "ws-chip");
-        chip.dataset.workstreamId = String(ws.id || "");
-        if (ws.preview || wsTitle) chip.title = String(ws.preview || wsTitle);
-        const main = _makeSafeEl("div", "ws-chip-main");
-        const stRaw = String(ws.status || "active").toLowerCase();
-        const dotCls = stRaw.includes("block") || stRaw.includes("wait")
-          ? "ws-status-dot is-blocked"
-          : (stRaw.includes("active") || stRaw.includes("progress") || stRaw.includes("live") || stRaw.includes("claim"))
-          ? "ws-status-dot is-active"
-          : "ws-status-dot";
-        main.appendChild(_makeSafeEl("span", dotCls));
-        const txtWrap = _makeSafeEl("div", "ws-chip-text");
-        txtWrap.appendChild(_makeSafeEl("span", "ws-chip-title", wsTitle));
-        const metaStr = [wsEpic, ws.agent || ws.tool, ws.status].filter(Boolean).join(" · ");
-        if (metaStr) txtWrap.appendChild(_makeSafeEl("span", "ws-chip-meta", metaStr));
-        main.appendChild(txtWrap);
-        const recapBtn = _makeSafeEl("button", "btn btn-sm", t("workstreams.recap_btn"));
-        recapBtn.type = "button";
-        recapBtn.addEventListener("click", () => {
-          void openRecapDrawer({
-            epic: wsEpic,
-            session: String(ws.session_id || ""),
-            workstream: String(ws.workstream || (ws.kind === "workstream" || ws.kind === "board_thread" ? (ws.id || "") : "")),
-          });
-        });
-        chip.appendChild(main);
-        chip.appendChild(recapBtn);
-        chipsRow.appendChild(chip);
-      });
-      hostEl.appendChild(chipsRow);
-    }
+    const chipsHost = _makeSafeEl("div", "ws-chips-host");
+    _populateWorkstreamsChipsDom(chipsHost, list);
+    hostEl.appendChild(chipsHost);
 
     const resultsEl = _makeSafeEl("div", "ws-finder-results");
     resultsEl.id = "sessionFinderResults";
@@ -39523,7 +39664,7 @@ cns board search "SummaryRecord"</code></pre>
         rebuildSnapIndex(SNAP);
         updateHeader();
         if (state.tab === "board") renderBoard();
-        else if (state.tab === "overview" && !isProgressMapDropdownFocused()) renderOverview();
+        else if (state.tab === "overview" && !isProgressMapDropdownFocused() && !isSessionFinderFocused()) renderOverview();
         else if (state.tab === "chronology") renderChronology();
       }
     } catch (e) {}
@@ -39593,6 +39734,7 @@ cns board search "SummaryRecord"</code></pre>
           state.microSwarmsRepo = null;
           state.topologyRepo = null;
           state.modelsReplicasRepo = null;
+          state.workstreamsRepo = "";
         }
         SNAP = next;
         state.progressiveTier = "full";
@@ -39602,8 +39744,8 @@ cns board search "SummaryRecord"</code></pre>
         syncQueueRevsFromSnapshot(SNAP);
         updateHeader();
         if (force || prevHash !== nextHash || ["board", "overview", "chronology"].includes(state.tab)) {
-          if (!force && state.tab === "overview" && isProgressMapDropdownFocused()) {
-            // Preserve focused #pmEpicSel dropdown mid-interaction
+          if (!force && state.tab === "overview" && (isProgressMapDropdownFocused() || isSessionFinderFocused())) {
+            // Preserve focused #pmEpicSel / #sessionFinderInput mid-interaction
           } else {
             renderActiveTab();
           }
@@ -40038,6 +40180,7 @@ cns board search "SummaryRecord"</code></pre>
         } else {
           state.recapTarget = { epic: "", session: "", workstream: "" };
         }
+        state.recapData = null;
         void fetchRecap();
       });
     }
@@ -41094,7 +41237,7 @@ cns board search "SummaryRecord"</code></pre>
       state.doctorNoticeRepo = activeRepo;
       state.doctorNoticeData = (payload && payload.status === "ready" && payload.notice) ? payload.notice : null;
       state.doctorNoticePollAttempts = 0;
-      if (state.doctorNoticeData && state.tab === "overview" && !isProgressMapDropdownFocused()) {
+      if (state.doctorNoticeData && state.tab === "overview" && !isProgressMapDropdownFocused() && !isSessionFinderFocused()) {
         renderOverview();
       }
     } catch (_err) {

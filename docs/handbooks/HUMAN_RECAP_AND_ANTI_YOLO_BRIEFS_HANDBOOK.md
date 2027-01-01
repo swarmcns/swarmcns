@@ -147,7 +147,7 @@ Risk level escalates deterministically: any `critical` flag → `critical`; any 
 
 - **Lean 4 `#130`:** `formal/lean/CnsFormal/RecapAndBriefGateMatrix.lean` (`128` states, `9` theorems, verified by `python3 -O scripts/export_cns_tables_to_lean.py --check`).
 - **`$0` Sim-Lab `#33`:** `recap_anti_yolo_and_session_finder` (`cns sim-lab --suite recap` and included in `--suite all`, `33/33` scenarios).
-- **AST CI Ratchet:** `check_v220_epic080_recap_and_brief_ratchet()` in `scripts/check_cns_invariants.py` (offline purity, 4 identical `cns-recap` skills, Lean `#130` registration & `0 sorry`/`0 axiom`, Sim-Lab `#33` registration, and `DISPOSABLE_60S_TRIAL_PROMPT.md` presence).
+- **Static Invariant Checks:** Automated AST ratchets in `scripts/check_cns_invariants.py` enforce zero network imports across the recap and attention modules, byte-identical `cns-recap` skills across all bundled plugins, Lean 4 `#130` registration with `0 sorry` / `0 axiom`, Sim-Lab `#33` registration, and presence of the 60-second disposable trial prompt.
 
 [↑ Back to Top](#table-of-contents)
 
