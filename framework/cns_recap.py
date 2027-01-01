@@ -201,11 +201,59 @@ def _viewer_allows_scope(viewer: Any, scope_id: str, *, exclude_private: bool = 
     return True
 
 
+def _build_hidden_epic_re(hidden_epic_ids: set[str]) -> re.Pattern[str] | None:
+    """Build an escaped word-boundary regex matching ALL hidden epic IDs and dir names."""
+    clean = sorted({str(x).strip() for x in hidden_epic_ids if str(x).strip()}, key=len, reverse=True)
+    if not clean:
+        return None
+    alt = "|".join(re.escape(tok) for tok in clean)
+    return re.compile(rf"(?<![A-Za-z0-9_])(?:{alt})(?![A-Za-z0-9_])", re.IGNORECASE)
+
+
+def _text_mentions_hidden(value: Any, hidden_re: re.Pattern[str] | None) -> bool:
+    if hidden_re is None:
+        return False
+    s = str(value or "")
+    if not s:
+        return False
+    return hidden_re.search(s) is not None
+
+
+def _has_symlink_segment(root: Path, path: Path) -> bool:
+    """Check every path segment from ``root`` to ``path`` for symlinks BEFORE ``.resolve()``."""
+    try:
+        root_norm = Path(os.path.abspath(str(root)))
+        path_norm = Path(os.path.abspath(str(path)))
+        rel = path_norm.relative_to(root_norm)
+    except ValueError:
+        return True
+    if os.path.islink(str(root_norm)):
+        return True
+    cur = root_norm
+    for part in rel.parts:
+        cur = cur / part
+        if os.path.islink(str(cur)):
+            return True
+    return False
+
+
 def _effective_exclude_private(viewer: Any, exclude_private: bool) -> bool:
+    """Return True iff the caller is restricted strictly to public items.
+
+    Viewers cleared for ``repo_private`` or custom ``mount:*`` scopes (without
+    ``local_private``) are NOT collapsed to public-only here; per-item
+    ``viewer.can_see(scope_id)`` enforces exact scope clearance everywhere.
+    """
     if exclude_private:
         return True
-    if viewer is not None and not viewer.can_see("local_private"):
-        return True
+    if viewer is not None:
+        if getattr(viewer, "is_static_export", False):
+            return True
+        vis = getattr(viewer, "visible", None)
+        if vis is not None:
+            return len(set(vis) - {"public"}) == 0
+        if not viewer.can_see("local_private"):
+            return True
     return False
 
 
@@ -269,8 +317,10 @@ def _resolve_repo_root(repo_root: Path | str) -> Path:
     return Path(repo_root).expanduser().resolve()
 
 
-def _spi_read_text(root: Path, path: Path) -> str | None:
+def _spi_read_text(root: Path, path: Path, *, viewer: Any = None) -> str | None:
     """Read a repo-contained non-symlink text file via ``cns_storage.ArtifactStoreProvider``."""
+    if _has_symlink_segment(root, path):
+        return None
     try:
         if path.is_symlink() or not path.is_file():
             return None
@@ -285,7 +335,8 @@ def _spi_read_text(root: Path, path: Path) -> str | None:
             mount=mount_id,
             logical_key=rel_key,
         )
-        res = prov.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+        eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
+        res = prov.read(ref, viewer=eff_viewer)
         if isinstance(res, cns_storage.Readable):
             return res.as_text()
         return None
@@ -469,8 +520,8 @@ def _scan_epics_with_isolation(
     except Exception:  # noqa: BLE001
         pass
 
-    # Fallback specs/ and default local private store walks (for hidden-ID suppression and cleared owner reads)
-    for base_rel in ("specs", ".cns-local/private", ".eos-local/private"):
+    # Fallback specs/ and private store walks (for hidden-ID suppression and cleared owner reads)
+    for base_rel in ("specs", "internal/private", ".cns-local/private", ".eos-local/private"):
         base_dir = _resolve_contained_non_symlink(root, base_rel)
         if base_dir is None or not base_dir.is_dir():
             continue
@@ -492,17 +543,31 @@ def _scan_epics_with_isolation(
     visible: list[dict[str, Any]] = []
     hidden_ids: set[str] = set()
     for ep_dir, fallback_name in raw_dirs:
+        if _has_symlink_segment(root, ep_dir):
+            continue
         meta_dir = cns_config.resolve_epic_meta_dir(ep_dir)
-        if meta_dir.is_symlink():
+        if _has_symlink_segment(root, meta_dir) or meta_dir.is_symlink():
             continue
         emd = meta_dir / "EPIC.md"
-        emd_txt = _spi_read_text(root, emd) or ""
+        # Read EPIC.md strictly for internal scope classification; if viewer is blocked by SPI, fail closed.
+        emd_txt = _spi_read_text(root, emd, viewer=None) or ""
         meta, emd_body = _split_frontmatter(emd_txt)
         eid = str(meta.get("id") or fallback_name or ep_dir.name).strip()
         scope_id = _epic_scope_id(root, ep_dir, meta)
+        rel_dir = _rel_posix(root, ep_dir)
+        if _is_private_path(rel_dir) and scope_id == "public":
+            scope_id = "local_private"
         if not _viewer_allows_scope(viewer, scope_id, exclude_private=eff_excl):
             hidden_ids.add(eid.upper())
             hidden_ids.add(ep_dir.name.upper())
+            if fallback_name:
+                hidden_ids.add(fallback_name.upper())
+            continue
+        if emd.is_file() and _spi_read_text(root, emd, viewer=viewer) is None:
+            hidden_ids.add(eid.upper())
+            hidden_ids.add(ep_dir.name.upper())
+            if fallback_name:
+                hidden_ids.add(fallback_name.upper())
             continue
         title = _scrub_snippet(meta.get("title") or meta.get("name") or eid, max_len=100)
         goal_hint = _scrub_snippet(
@@ -518,7 +583,6 @@ def _scan_epics_with_isolation(
                 updated_ep = 0.0
         if not updated_str and updated_ep > 0.0:
             updated_str = datetime.fromtimestamp(updated_ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        rel_dir = _rel_posix(root, ep_dir)
         if eff_excl and _is_private_path(rel_dir):
             hidden_ids.add(eid.upper())
             hidden_ids.add(ep_dir.name.upper())
@@ -568,7 +632,7 @@ def _parse_cards_for_epic(
     for md in sorted(work_dir.glob("*.md")):
         if md.is_symlink():
             continue
-        txt = _spi_read_text(root, md)
+        txt = _spi_read_text(root, md, viewer=viewer)
         if not txt:
             continue
         fm, body = _split_frontmatter(txt)
@@ -640,9 +704,9 @@ def _extract_negative_memory_lines(body: str) -> list[str]:
     return out
 
 
-def _parse_decisions_for_epic(root: Path, ep: dict[str, Any]) -> list[dict[str, Any]]:
+def _parse_decisions_for_epic(root: Path, ep: dict[str, Any], *, viewer: Any = None) -> list[dict[str, Any]]:
     dec_path = ep["meta_dir"] / "DECISIONS.md"
-    txt = _spi_read_text(root, dec_path)
+    txt = _spi_read_text(root, dec_path, viewer=viewer)
     if not txt:
         return []
     rel_dec = _rel_posix(root, dec_path)
@@ -723,7 +787,7 @@ def _parse_decision_ledger(root: Path, *, viewer: Any, exclude_private: bool) ->
     if eff_excl or not _viewer_allows_scope(viewer, "local_private", exclude_private=eff_excl):
         return []
     dl_path = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local") / "decision_ledger.json"
-    txt = _spi_read_text(root, dl_path)
+    txt = _spi_read_text(root, dl_path, viewer=viewer)
     if not txt:
         return []
     try:
@@ -760,9 +824,9 @@ def _parse_decision_ledger(root: Path, *, viewer: Any, exclude_private: bool) ->
     return out
 
 
-def _parse_state_summary(root: Path, ep: dict[str, Any]) -> tuple[str, list[str]]:
+def _parse_state_summary(root: Path, ep: dict[str, Any], *, viewer: Any = None) -> tuple[str, list[str]]:
     state_path = ep["meta_dir"] / "STATE.md"
-    txt = _spi_read_text(root, state_path)
+    txt = _spi_read_text(root, state_path, viewer=viewer)
     if not txt:
         return "", []
     _, body = _split_frontmatter(txt)
@@ -842,6 +906,7 @@ def _load_presence_records(
                 rows = []
 
     out: list[dict[str, Any]] = []
+    hidden_re = _build_hidden_epic_re(hidden_epic_ids)
     for rec in rows:
         if not isinstance(rec, dict):
             continue
@@ -854,14 +919,24 @@ def _load_presence_records(
         if not _viewer_allows_scope(viewer, rec_scope, exclude_private=eff_excl):
             continue
         ep_ref = str(rec.get("epic") or "").strip()
-        if ep_ref and ep_ref.upper() in hidden_epic_ids:
-            continue
-        if eff_excl and any(_is_private_path(rec.get(k)) for k in ("epic", "worktree", "branch")):
+        if ep_ref and (ep_ref.upper() in hidden_epic_ids or _text_mentions_hidden(ep_ref, hidden_re)):
             continue
         raw_paths = rec.get("owns_paths") or []
         if isinstance(raw_paths, str):
             raw_paths = [raw_paths]
-        if eff_excl and any(_is_private_path(p) for p in raw_paths):
+        check_fields = (
+            rec.get("title"),
+            rec.get("session_title"),
+            rec.get("note"),
+            rec.get("summary"),
+            rec.get("card"),
+            rec.get("epic"),
+            rec.get("worktree"),
+            rec.get("branch"),
+        )
+        if hidden_re is not None and any(_text_mentions_hidden(v, hidden_re) for v in (*check_fields, *raw_paths)):
+            continue
+        if eff_excl and any(_is_private_path(v) for v in (*check_fields, *raw_paths)):
             continue
         safe_paths = [_scrub_snippet(p, max_len=100) for p in raw_paths if str(p or "").strip()]
         sid = str(rec.get("session_id") or rec.get("key") or rec.get("agent") or "").strip()
@@ -874,9 +949,9 @@ def _load_presence_records(
                 "session_id": sid,
                 "agent": _scrub_snippet(rec.get("agent") or "", max_len=48) or None,
                 "tool": _scrub_snippet(rec.get("tool") or rec.get("writer_tool") or "", max_len=32) or None,
-                "epic": ep_ref or None,
+                "epic": _scrub_snippet(ep_ref, max_len=60) or None,
                 "card": _scrub_snippet(rec.get("card") or "", max_len=40) or None,
-                "title": _scrub_snippet(rec.get("title") or rec.get("session_title") or rec.get("note") or "", max_len=80),
+                "title": _scrub_snippet(rec.get("title") or rec.get("session_title") or rec.get("note") or rec.get("summary") or "", max_len=80),
                 "status": status,
                 "is_active": bool(rec.get("is_active", status in ("active", "paused"))),
                 "updated_at": last_seen,
@@ -911,6 +986,7 @@ def _load_ambient_sessions(
     sessions = doc.get("sessions") if isinstance(doc.get("sessions"), dict) else {}
     leases = doc.get("leases") if isinstance(doc.get("leases"), dict) else {}
     out: list[dict[str, Any]] = []
+    hidden_re = _build_hidden_epic_re(hidden_epic_ids)
     for key, rec in sessions.items():
         if not isinstance(rec, dict):
             continue
@@ -926,13 +1002,25 @@ def _load_ambient_sessions(
         if not sid:
             continue
         ep_ref = str(rec.get("epic") or "").strip()
-        if ep_ref and ep_ref.upper() in hidden_epic_ids:
+        if ep_ref and (ep_ref.upper() in hidden_epic_ids or _text_mentions_hidden(ep_ref, hidden_re)):
             continue
         raw_paths = list(rec.get("paths") or [])
         lease = leases.get(sid)
         if isinstance(lease, dict):
             raw_paths.extend(list(lease.get("paths") or []))
-        if eff_excl and any(_is_private_path(p) for p in raw_paths):
+        check_fields = (
+            rec.get("title"),
+            rec.get("session_title"),
+            rec.get("note"),
+            rec.get("summary"),
+            rec.get("card"),
+            rec.get("epic"),
+            rec.get("worktree"),
+            rec.get("branch"),
+        )
+        if hidden_re is not None and any(_text_mentions_hidden(v, hidden_re) for v in (*check_fields, *raw_paths)):
+            continue
+        if eff_excl and any(_is_private_path(v) for v in (*check_fields, *raw_paths)):
             continue
         safe_paths = list(dict.fromkeys(_scrub_snippet(p, max_len=100) for p in raw_paths if str(p or "").strip()))
         ts_val = rec.get("last_seen") or rec.get("updated_at") or rec.get("heartbeat_at") or ""
@@ -941,9 +1029,9 @@ def _load_ambient_sessions(
                 "session_id": sid,
                 "agent": _scrub_snippet(rec.get("agent") or "", max_len=48) or None,
                 "tool": _scrub_snippet(rec.get("tool") or "", max_len=32) or None,
-                "epic": ep_ref or None,
+                "epic": _scrub_snippet(ep_ref, max_len=60) or None,
                 "card": _scrub_snippet(rec.get("card") or "", max_len=40) or None,
-                "title": _scrub_snippet(rec.get("title") or rec.get("summary") or "", max_len=80),
+                "title": _scrub_snippet(rec.get("title") or rec.get("session_title") or rec.get("note") or rec.get("summary") or "", max_len=80),
                 "status": "active",
                 "is_active": True,
                 "updated_at": str(ts_val) if isinstance(ts_val, str) else (
@@ -1001,6 +1089,7 @@ def _load_board_messages(
                 pass
 
     out: list[dict[str, Any]] = []
+    hidden_re = _build_hidden_epic_re(hidden_epic_ids)
     for row in msgs:
         if not isinstance(row, dict):
             continue
@@ -1013,13 +1102,11 @@ def _load_board_messages(
         if not _viewer_allows_scope(viewer, row_scope, exclude_private=eff_excl):
             continue
         ep_ref = str(row.get("epic") or row.get("to_epic") or "").strip()
-        if ep_ref and ep_ref.upper() in hidden_epic_ids:
+        if ep_ref and (ep_ref.upper() in hidden_epic_ids or _text_mentions_hidden(ep_ref, hidden_re)):
             continue
         raw_msg = str(row.get("message") or row.get("summary") or "")
-        if hidden_epic_ids:
-            mentioned = {m.upper() for m in _EPIC_ID_EXTRACT_RE.findall(raw_msg)}
-            if mentioned & hidden_epic_ids:
-                continue
+        if _text_mentions_hidden(raw_msg, hidden_re) or _text_mentions_hidden(row.get("card"), hidden_re):
+            continue
         if eff_excl and _is_private_path(raw_msg):
             continue
         ts_val = str(row.get("ts") or row.get("created_at") or "").strip()
@@ -1325,12 +1412,14 @@ def build_human_recap(
 ) -> dict[str, Any]:
     """Build a structured 5-section human recap with strict ``<=20``-line default budget.
 
-    Supports whole-repo, ``epic``, ``session``, and ``workstream`` scopes with
-    fail-closed non-oracle ``PRIV-06`` / ``ViewerContext`` isolation.
+    Supports whole-repo, ``session``, ``workstream``, and ``epic`` scopes (prioritized
+    ``session`` > ``workstream`` > ``epic``) with fail-closed non-oracle ``PRIV-06`` /
+    ``ViewerContext`` isolation enforced through :func:`evaluate_recap_and_brief_gate`.
     """
     root = _resolve_repo_root(repo_root)
     eff_excl = _effective_exclude_private(viewer, exclude_private)
-    eff_max_lines = max(6, int(max_lines or DEFAULT_MAX_LINES))
+    eff_max_lines = max(6, min(int(max_lines or DEFAULT_MAX_LINES), 200))
+    viewer_can_priv = (viewer is None) or bool(viewer.can_see("local_private"))
 
     req_epic = str(epic or "").strip()
     req_session = str(session or "").strip()
@@ -1339,41 +1428,32 @@ def build_human_recap(
     epics, hidden_epic_ids = _scan_epics_with_isolation(
         root, viewer=viewer, exclude_private=eff_excl, epic_mod=epic_mod
     )
+    hidden_re = _build_hidden_epic_re(hidden_epic_ids)
     presence = _load_presence_records(root, hidden_epic_ids, viewer=viewer, exclude_private=eff_excl)
     ambient = _load_ambient_sessions(root, hidden_epic_ids, viewer=viewer, exclude_private=eff_excl)
     board_msgs = _load_board_messages(root, hidden_epic_ids, viewer=viewer, exclude_private=eff_excl, limit=80)
 
-    # Determine scope & filter targets
+    def _gate_check(*, target_is_private: bool, scope_matches: bool) -> str:
+        return evaluate_recap_and_brief_gate(
+            viewer_can_see_private=viewer_can_priv,
+            exclude_private=bool(exclude_private),
+            target_is_private=target_is_private,
+            scope_matches=scope_matches,
+            has_critical_blast_radius=False,
+            brief_has_context_and_options=True,
+            custom_reply_available=True,
+        )
+
+    # Determine scope & filter targets (priority: req_session > req_ws > req_epic)
     scope_type = "repo"
     scope_id = root.name
     selected_epics: list[dict[str, Any]] = [e for e in epics if not e["is_terminal"]] or epics[:3]
     selected_sessions: list[dict[str, Any]] = []
+    selected_thread_msgs: list[dict[str, Any]] = []
     title = f"{root.name} (repo recap)"
+    gate_decision = _gate_check(target_is_private=False, scope_matches=True)
 
-    if req_epic:
-        scope_type = "epic"
-        scope_id = req_epic
-        hit = next(
-            (e for e in epics if e["id"].upper() == req_epic.upper() or e["dir_name"].upper() == req_epic.upper()),
-            None,
-        )
-        if hit is None:
-            return _empty_opaque_recap(
-                root,
-                scope_type=scope_type,
-                scope_id=scope_id,
-                viewer=viewer,
-                exclude_private=exclude_private,
-                full=full,
-                max_lines=eff_max_lines,
-            )
-        selected_epics = [hit]
-        title = f"{hit['id']} — {hit['title']}"
-        selected_sessions = [
-            s for s in [*presence, *ambient]
-            if str(s.get("epic") or "").upper() in (hit["id"].upper(), hit["dir_name"].upper())
-        ]
-    elif req_session:
+    if req_session:
         scope_type = "session"
         scope_id = req_session
         matched_sessions = [
@@ -1395,6 +1475,28 @@ def build_human_recap(
                         if ep not in session_epics:
                             session_epics.append(ep)
         if not matched_sessions and not session_epics:
+            _gate_check(target_is_private=False, scope_matches=False)
+            return _empty_opaque_recap(
+                root,
+                scope_type=scope_type,
+                scope_id=scope_id,
+                viewer=viewer,
+                exclude_private=exclude_private,
+                full=full,
+                max_lines=eff_max_lines,
+            )
+        target_priv = any(s.get("scope_id") == "local_private" for s in matched_sessions) or any(
+            e.get("scope_id") == "local_private" for e in session_epics
+        )
+        scope_ok = all(
+            _viewer_allows_scope(viewer, s.get("scope_id") or "public", exclude_private=eff_excl)
+            for s in matched_sessions
+        ) and all(
+            _viewer_allows_scope(viewer, e.get("scope_id") or "public", exclude_private=eff_excl)
+            for e in session_epics
+        )
+        gate_decision = _gate_check(target_is_private=target_priv, scope_matches=scope_ok)
+        if gate_decision != "allow_recap":
             return _empty_opaque_recap(
                 root,
                 scope_type=scope_type,
@@ -1437,6 +1539,29 @@ def build_human_recap(
             or (m.get("from_agent") and str(m["from_agent"]).lower() in (low_ws, low_clean))
         ]
         if not ep_hit and not sess_hits and not thread_hits:
+            target_is_hidden = _text_mentions_hidden(clean_ws, hidden_re) or clean_ws.upper() in hidden_epic_ids
+            _gate_check(target_is_private=target_is_hidden, scope_matches=not target_is_hidden)
+            return _empty_opaque_recap(
+                root,
+                scope_type=scope_type,
+                scope_id=scope_id,
+                viewer=viewer,
+                exclude_private=exclude_private,
+                full=full,
+                max_lines=eff_max_lines,
+            )
+        target_priv = (
+            (ep_hit is not None and ep_hit.get("scope_id") == "local_private")
+            or any(s.get("scope_id") == "local_private" for s in sess_hits)
+            or any(m.get("scope_id") == "local_private" for m in thread_hits)
+        )
+        scope_ok = (
+            (ep_hit is None or _viewer_allows_scope(viewer, ep_hit.get("scope_id") or "public", exclude_private=eff_excl))
+            and all(_viewer_allows_scope(viewer, s.get("scope_id") or "public", exclude_private=eff_excl) for s in sess_hits)
+            and all(_viewer_allows_scope(viewer, m.get("scope_id") or "public", exclude_private=eff_excl) for m in thread_hits)
+        )
+        gate_decision = _gate_check(target_is_private=target_priv, scope_matches=scope_ok)
+        if gate_decision != "allow_recap":
             return _empty_opaque_recap(
                 root,
                 scope_type=scope_type,
@@ -1448,12 +1573,51 @@ def build_human_recap(
             )
         selected_epics = [ep_hit] if ep_hit else []
         selected_sessions = sess_hits
+        selected_thread_msgs = thread_hits
         if ep_hit:
             title = f"{ep_hit['id']} — {ep_hit['title']}"
         elif sess_hits:
             title = f"Workstream {sess_hits[0].get('title') or sess_hits[0].get('agent') or clean_ws[:24]}"
         else:
             title = f"Thread {clean_ws[:24]}"
+    elif req_epic:
+        scope_type = "epic"
+        scope_id = req_epic
+        hit = next(
+            (e for e in epics if e["id"].upper() == req_epic.upper() or e["dir_name"].upper() == req_epic.upper()),
+            None,
+        )
+        if hit is None:
+            target_is_hidden = req_epic.upper() in hidden_epic_ids
+            _gate_check(target_is_private=target_is_hidden, scope_matches=False)
+            return _empty_opaque_recap(
+                root,
+                scope_type=scope_type,
+                scope_id=scope_id,
+                viewer=viewer,
+                exclude_private=exclude_private,
+                full=full,
+                max_lines=eff_max_lines,
+            )
+        target_priv = hit.get("scope_id") == "local_private"
+        scope_ok = _viewer_allows_scope(viewer, hit.get("scope_id") or "public", exclude_private=eff_excl)
+        gate_decision = _gate_check(target_is_private=target_priv, scope_matches=scope_ok)
+        if gate_decision != "allow_recap":
+            return _empty_opaque_recap(
+                root,
+                scope_type=scope_type,
+                scope_id=scope_id,
+                viewer=viewer,
+                exclude_private=exclude_private,
+                full=full,
+                max_lines=eff_max_lines,
+            )
+        selected_epics = [hit]
+        title = f"{hit['id']} — {hit['title']}"
+        selected_sessions = [
+            s for s in [*presence, *ambient]
+            if str(s.get("epic") or "").upper() in (hit["id"].upper(), hit["dir_name"].upper())
+        ]
 
     # Gather cards, decisions, risks, artifacts, frontier
     all_cards: list[dict[str, Any]] = []
@@ -1464,6 +1628,8 @@ def build_human_recap(
     drilldown_links: list[dict[str, str]] = []
 
     selected_epic_ids_upper = {e["id"].upper() for e in selected_epics}
+    selected_thread_msg_ids = {str(m.get("id") or "") for m in selected_thread_msgs if m.get("id")}
+    selected_thread_epics_upper = {str(m.get("epic") or "").strip().upper() for m in selected_thread_msgs if m.get("epic")}
     if selected_epics:
         for ep in selected_epics:
             cards = _parse_cards_for_epic(root, ep, viewer=viewer, exclude_private=eff_excl)
@@ -1472,7 +1638,7 @@ def build_human_recap(
                 if sess_cards:
                     cards = sess_cards
             all_cards.extend(cards)
-            decision_records.extend(_parse_decisions_for_epic(root, ep))
+            decision_records.extend(_parse_decisions_for_epic(root, ep, viewer=viewer))
             for c in cards:
                 for nm in c["negative_memories"]:
                     decision_records.append(
@@ -1490,7 +1656,9 @@ def build_human_recap(
                     if p not in artifact_paths:
                         artifact_paths.append(p)
                 if c["evidence"]:
-                    receipts.append({"card": c["id"], "epic": ep["id"], "evidence": _scrub_snippet(c["evidence"][-1], max_len=80)})
+                    ev_clean = _scrub_snippet(c["evidence"][-1], max_len=80)
+                    if not _text_mentions_hidden(ev_clean, hidden_re) and (not eff_excl or not _is_private_path(ev_clean)):
+                        receipts.append({"card": c["id"], "epic": ep["id"], "evidence": ev_clean})
             state_rel = _rel_posix(root, ep["meta_dir"] / "STATE.md")
             if state_rel and (not eff_excl or not _is_private_path(state_rel)):
                 drilldown_links.append({"label": f"{ep['id']} STATE", "target": state_rel, "kind": "state"})
@@ -1498,11 +1666,20 @@ def build_human_recap(
             if dec_rel and (ep["meta_dir"] / "DECISIONS.md").is_file() and (not eff_excl or not _is_private_path(dec_rel)):
                 drilldown_links.append({"label": f"{ep['id']} DECISIONS", "target": dec_rel, "kind": "decisions"})
 
-    # Private decision ledger (only when cleared)
+    selected_card_ids_upper = {str(c.get("id") or "").upper() for c in all_cards if c.get("id")}
+
+    # Private decision ledger (only when cleared, and strictly scoped to matched epic/session/thread)
     ledger_decs = _parse_decision_ledger(root, viewer=viewer, exclude_private=eff_excl)
     for lrec in ledger_decs:
-        if scope_type in ("epic", "workstream") and selected_epic_ids_upper:
-            if str(lrec.get("epic") or "").upper() not in selected_epic_ids_upper:
+        lrec_ep = str(lrec.get("epic") or "").strip().upper()
+        if scope_type in ("epic", "workstream"):
+            if not selected_epic_ids_upper or lrec_ep not in selected_epic_ids_upper:
+                continue
+        elif scope_type == "session":
+            if selected_epic_ids_upper:
+                if lrec_ep not in selected_epic_ids_upper:
+                    continue
+            else:
                 continue
         decision_records.append(lrec)
 
@@ -1512,7 +1689,7 @@ def build_human_recap(
             if p not in artifact_paths and (not eff_excl or not _is_private_path(p)):
                 artifact_paths.append(p)
 
-    # Open Owner Attention (decisions, wait-human, owner_inbox, direct_mentions, action_approvals)
+    # Open Owner Attention (strictly scoped to matched epic/session/thread)
     attn_mod = _load_attention_mod()
     if attn_mod is not None and callable(getattr(attn_mod, "collect_owner_attention", None)):
         try:
@@ -1520,18 +1697,33 @@ def build_human_recap(
                 root, viewer=viewer, exclude_private=eff_excl, epic_mod=epic_mod
             )
             for item in attn_snap.get("items") or []:
+                item_id = str(item.get("id") or "").strip()
                 item_ep = str(item.get("epic") or "").strip().upper()
-                if scope_type == "epic" and selected_epic_ids_upper and item_ep not in selected_epic_ids_upper:
-                    continue
-                if scope_type == "session" and selected_epic_ids_upper and item_ep and item_ep not in selected_epic_ids_upper:
-                    continue
+                item_card = str(item.get("card") or "").strip().upper()
+                if scope_type == "epic":
+                    if not selected_epic_ids_upper or item_ep not in selected_epic_ids_upper:
+                        continue
+                elif scope_type == "session":
+                    ep_match = bool(selected_epic_ids_upper and item_ep and item_ep in selected_epic_ids_upper)
+                    card_match = bool(selected_card_ids_upper and item_card and item_card in selected_card_ids_upper)
+                    if not (ep_match or card_match):
+                        continue
+                elif scope_type == "workstream":
+                    if selected_epic_ids_upper:
+                        if item_ep not in selected_epic_ids_upper:
+                            continue
+                    else:
+                        msg_match = bool(item_id and item_id in selected_thread_msg_ids)
+                        th_ep_match = bool(selected_thread_epics_upper and item_ep and item_ep in selected_thread_epics_upper)
+                        if not (msg_match or th_ep_match):
+                            continue
                 risk_records.append(
                     {
-                        "id": str(item.get("id") or "attn"),
+                        "id": item_id or "attn",
                         "kind": str(item.get("category") or "attention"),
                         "severity": "high" if item.get("category") in ("action_approvals", "direct_mentions") else "medium",
-                        "summary": _scrub_snippet(item.get("title") or item.get("id"), max_len=100),
-                        "ref": str(item.get("nav_target") or f"attention:{item.get('id')}"),
+                        "summary": _scrub_snippet(item.get("title") or item_id, max_len=100),
+                        "ref": _scrub_snippet(str(item.get("nav_target") or f"attention:{item_id}"), max_len=100),
                     }
                 )
         except Exception:  # noqa: BLE001
@@ -1556,11 +1748,9 @@ def build_human_recap(
                 }
             )
 
-    # Filter out any line referencing a hidden private epic ID
+    # Filter out any item referencing a hidden private epic ID (escaped word-boundary regex for ALL IDs)
     def _mentions_hidden(text: Any) -> bool:
-        if not hidden_epic_ids:
-            return False
-        return bool({m.upper() for m in _EPIC_ID_EXTRACT_RE.findall(str(text or ""))} & hidden_epic_ids)
+        return _text_mentions_hidden(text, hidden_re)
 
     # Deduplicate decisions preserving rejected/settled battles first when compact
     dedup_decs: list[dict[str, Any]] = []
@@ -1568,7 +1758,9 @@ def build_human_recap(
     for d in decision_records:
         if d["id"] in seen_dec_ids:
             continue
-        if _mentions_hidden(d.get("summary")) or _mentions_hidden(d.get("why")) or _mentions_hidden(d.get("epic")):
+        if _mentions_hidden(d.get("summary")) or _mentions_hidden(d.get("why")) or _mentions_hidden(d.get("epic")) or _mentions_hidden(d.get("ref")):
+            continue
+        if eff_excl and _is_private_path(d.get("ref")):
             continue
         seen_dec_ids.add(d["id"])
         dedup_decs.append(d)
@@ -1577,13 +1769,13 @@ def build_human_recap(
 
     risk_records = [
         r for r in risk_records
-        if not _mentions_hidden(r.get("summary")) and not _mentions_hidden(r.get("ref"))
+        if not _mentions_hidden(r.get("summary")) and not _mentions_hidden(r.get("ref")) and (not eff_excl or not _is_private_path(r.get("ref")))
     ]
 
     # Compose Section 1: Goal
     if selected_epics:
         primary_ep = selected_epics[0]
-        state_sum, _ = _parse_state_summary(root, primary_ep)
+        state_sum, _ = _parse_state_summary(root, primary_ep, viewer=viewer)
         done_n = sum(1 for c in all_cards if c["status"] == "done")
         total_n = len(all_cards)
         progress = f"{done_n}/{total_n} done" if total_n else primary_ep["status"]
@@ -1603,10 +1795,34 @@ def build_human_recap(
             max_len=135,
         )
         goal_items = [goal_line]
-    else:
-        recent_msg = board_msgs[-1]["message"] if board_msgs else "Active board thread"
-        goal_line = _scrub_snippet(f"Workstream {scope_id}: {recent_msg}", max_len=135)
+    elif selected_thread_msgs:
+        latest_t = max(selected_thread_msgs, key=lambda m: float(m.get("ts_epoch") or 0.0))
+        goal_line = _scrub_snippet(f"Workstream {scope_id}: {latest_t.get('message') or 'Active board thread'}", max_len=135)
         goal_items = [goal_line]
+        tid_val = str(latest_t.get("thread_id") or scope_id).strip()
+        drilldown_links.append({"label": f"Thread {tid_val[:20]}", "target": f"board:thread::{tid_val}", "kind": "thread"})
+    else:
+        goal_line = _scrub_snippet(f"Workstream {scope_id}: Active workstream", max_len=135)
+        goal_items = [goal_line]
+
+    # Uniform hidden-epic, private-path, and secret scrubbing on goal_items & receipts
+    goal_items = [
+        _scrub_snippet(g, max_len=140)
+        for g in goal_items
+        if not _mentions_hidden(g) and (not eff_excl or not _is_private_path(g))
+    ] or ["No visible goal summary in current scope."]
+    receipts = [
+        {
+            "card": _scrub_snippet(rc["card"], max_len=48),
+            "epic": _scrub_snippet(rc["epic"], max_len=48),
+            "evidence": _scrub_snippet(rc["evidence"], max_len=80),
+        }
+        for rc in receipts
+        if not _mentions_hidden(rc.get("card"))
+        and not _mentions_hidden(rc.get("epic"))
+        and not _mentions_hidden(rc.get("evidence"))
+        and (not eff_excl or not _is_private_path(rc.get("evidence")))
+    ]
 
     # Compose Section 2: Key Decisions & Settled Battles
     dec_items: list[str] = []
@@ -1669,6 +1885,13 @@ def build_human_recap(
         else:
             frontier_items.append("All visible cards complete or idle; run `cns status` for details.")
 
+    # Uniform hidden-epic, private-path, and secret scrubbing on frontier_items
+    frontier_items = [
+        _scrub_snippet(f, max_len=125)
+        for f in frontier_items
+        if not _mentions_hidden(f) and (not eff_excl or not _is_private_path(f))
+    ] or ["All visible cards complete or idle; run `cns status` for details."]
+
     # Add compact drill-down links for top card / attention / board
     if active_cards:
         drilldown_links.append({"label": f"Card {active_cards[0]['id']}", "target": active_cards[0]["rel_path"], "kind": "card"})
@@ -1678,15 +1901,24 @@ def build_human_recap(
         drilldown_links.append({"label": "Owner Attention", "target": "cns attention", "kind": "attention"})
     drilldown_links.append({"label": "Next", "target": next_cmd, "kind": "command"})
 
-    # Deduplicate drill-down links
+    # Deduplicate and uniformly scrub/filter drill-down links
     dedup_links: list[dict[str, str]] = []
     seen_targets: set[str] = set()
     for lnk in drilldown_links:
-        t = lnk.get("target") or ""
+        raw_lbl = str(lnk.get("label") or "")
+        raw_t = str(lnk.get("target") or "")
+        if not raw_t:
+            continue
+        if _mentions_hidden(raw_lbl) or _mentions_hidden(raw_t):
+            continue
+        if eff_excl and (_is_private_path(raw_lbl) or _is_private_path(raw_t)):
+            continue
+        lbl = _scrub_snippet(raw_lbl, max_len=60)
+        t = _scrub_snippet(raw_t, max_len=120)
         if not t or t in seen_targets:
             continue
         seen_targets.add(t)
-        dedup_links.append(lnk)
+        dedup_links.append({"label": lbl, "target": t, "kind": str(lnk.get("kind") or "ref")})
 
     # Determine effective privacy scope label
     all_scopes = {e["scope_id"] for e in selected_epics} | {s["scope_id"] for s in selected_sessions}
@@ -1739,6 +1971,7 @@ def build_human_recap(
         "effective_scope": eff_scope,
         "privacy_filtered": eff_excl,
         "exclude_private": bool(exclude_private),
+        "gate_decision": gate_decision,
         "viewer_clearance_hash": str(getattr(viewer, "viewer_clearance_hash", "") or ""),
         "full": bool(full),
         "max_lines": eff_max_lines,
@@ -1779,7 +2012,9 @@ def _render_recap_lines(
         if links:
             lines.append("## Drill-down" if markdown else "Drill-down:")
             for lnk in links:
-                lines.append(f"- {lnk.get('label')}: `{lnk.get('target')}`" if markdown else f"  - {lnk.get('label')}: {lnk.get('target')}")
+                lbl_s = _scrub_snippet(lnk.get("label") or "ref", max_len=60)
+                tgt_s = _scrub_snippet(lnk.get("target") or "", max_len=160)
+                lines.append(f"- {lbl_s}: `{tgt_s}`" if markdown else f"  - {lbl_s}: {tgt_s}")
         return lines
 
     # Compact budget: strictly <= eff_max non-empty lines while keeping all 5 sections.
@@ -1889,10 +2124,27 @@ def register_recap_subparser(subparsers: Any) -> Any:
 
 def cmd_recap(args: Any, epic_mod: Any | None = None) -> int:
     """Execute ``cns recap`` CLI command."""
+    import sys
+
+    raw_lines = getattr(args, "lines", DEFAULT_MAX_LINES)
+    try:
+        lines_val = int(DEFAULT_MAX_LINES if raw_lines is None else raw_lines)
+    except (TypeError, ValueError):
+        print("ERR: --lines must be a positive integer", file=sys.stderr)
+        return 1
+    if lines_val <= 0:
+        print("ERR: --lines must be >= 1", file=sys.stderr)
+        return 1
+    eff_lines = max(6, min(lines_val, 200))
+
     raw_repo = getattr(args, "repo", None)
     em = _load_epic_mod(epic_mod)
     if raw_repo is not None:
-        repo_root = Path(raw_repo).expanduser().resolve()
+        repo_cand = Path(raw_repo).expanduser()
+        if not repo_cand.exists() or not repo_cand.is_dir():
+            print(f"ERR: --repo path does not exist or is not a directory: {raw_repo}", file=sys.stderr)
+            return 1
+        repo_root = repo_cand.resolve()
     elif em is not None and hasattr(em, "_resolve_cli_repo_root"):
         repo_root = em._resolve_cli_repo_root(None)
     else:
@@ -1904,7 +2156,7 @@ def cmd_recap(args: Any, epic_mod: Any | None = None) -> int:
         session=getattr(args, "session", None),
         workstream=getattr(args, "workstream", None),
         full=bool(getattr(args, "full", False)),
-        max_lines=int(getattr(args, "lines", DEFAULT_MAX_LINES) or DEFAULT_MAX_LINES),
+        max_lines=eff_lines,
         exclude_private=bool(getattr(args, "exclude_private", False)),
         epic_mod=em,
     )

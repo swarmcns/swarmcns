@@ -11,6 +11,7 @@ import json
 import subprocess
 import sys
 import types
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -419,13 +420,15 @@ def test_flush_shipped_followon_decisions_matches_unlinked_artifacts_and_safegua
     # Completed EPIC_075_HRD matching real repo metadata & done card owns_paths
     hrd_dir = repo / "specs" / "EPIC_075_HRD" / "_cns"
     (hrd_dir / "work").mkdir(parents=True)
+    today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     (hrd_dir / "EPIC.md").write_text(
         "---\n"
         "id: EPIC_075_HRD\n"
         'title: "Herdr v2 Native Mod, Layout, Link Handler & HC Protocol Bridge"\n'
         "status: complete\n"
         'scope: "Upgrade plugins/herdr-swarmcns into a substantive Apache-2.0 native Herdr v2 herdr-app mod, cockpit layout, link handler, OSC 7501/7577 + hc bridge, offline test suite, docs, and awesome-herdr PR draft"\n'
-        'created: "2026-12-30"\n'
+        f'created: "{today_iso}"\n'
+        f'updated: "{today_iso}"\n'
         "---\n",
         encoding="utf-8",
     )
@@ -435,7 +438,7 @@ def test_flush_shipped_followon_decisions_matches_unlinked_artifacts_and_safegua
         'title: "Native Herdr v2 mod"\n'
         "status: done\n"
         'owns_paths: ["plugins/herdr-swarmcns/mods", "plugins/herdr-swarmcns/layouts", "plugins/herdr-swarmcns/README.md"]\n'
-        'updated: "2026-12-30"\n'
+        f'updated: "{today_iso}"\n'
         "---\n",
         encoding="utf-8",
     )
@@ -515,3 +518,159 @@ def test_flush_shipped_followon_decisions_matches_unlinked_artifacts_and_safegua
     remaining_ids = {r["id"] for r in cns_followon.list_followons(repo, status="open", kind="decision")}
     assert f_shipped["id"] not in remaining_ids
     assert {f_unrelated_same_path["id"], f_no_path["id"], f_active_path["id"], f_linked_active["id"]} <= remaining_ids
+
+
+def test_p0_hold_defer_never_closes_or_marks_done(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, ep = _make_repo(tmp_path, "hold_defer_repo")
+    meta_dir = cns_config.resolve_epic_meta_dir(ep.root)
+    epic_mod.append_owner_inbox(ep, message="Check release plan", kind="note", card_id="S1-01")
+    dm = cns_board.post_message(
+        repo, from_agent="worker-1", to="@owner", kind="question", message="Need answer?", needs_human=True
+    )
+    (meta_dir / "DECISIONS.md").write_text("# Decisions\n\n- **DEC-HOLD-1**: Pending review.\n", encoding="utf-8")
+    fo = cns_followon.add_followon(repo, kind="decision", title="Deferrable choice", created_by="coord")["followon"]
+    card_path = meta_dir / "work" / "S1-01.md"
+    card_path.write_text(card_path.read_text(encoding="utf-8").replace("status: todo", "status: wait-human"), encoding="utf-8")
+    fake_ap = types.SimpleNamespace(
+        list_pending_approvals=lambda _r: [{"approval_id": "APR-HOLD", "status": "pending", "summary": "Prod deploy"}],
+    )
+    monkeypatch.setitem(sys.modules, "cns_action_policy", fake_ap)
+
+    snap = cns_attention.collect_owner_attention(repo)
+    inbox_id = snap["categories"]["owner_inbox"][0]["id"]
+
+    # FO-* defer sets ledger status to deferred (NEVER done!)
+    r_fo = cns_attention.resolve_owner_attention_item(repo, fo["id"], category="decisions", action="defer")
+    assert r_fo["ok"] is True and r_fo["action"] == "defer"
+    deferred_rows = cns_followon.list_followons(repo, status="deferred", kind="decision")
+    assert any(r["id"] == fo["id"] for r in deferred_rows)
+    assert all(r["id"] != fo["id"] for r in cns_followon.list_followons(repo, status="done", kind="decision"))
+
+    # Non-FO hold/defer is strictly non-closing (items remain visible!)
+    for cat, iid, act in (
+        ("owner_inbox", inbox_id, "hold"),
+        ("direct_mentions", dm["id"], "defer"),
+        ("decisions", "DEC-HOLD-1", "hold"),
+        ("awaiting_owner", "S1-01", "hold"),
+        ("action_approvals", "APR-HOLD", "defer"),
+    ):
+        res = cns_attention.resolve_owner_attention_item(repo, iid, category=cat, action=act)
+        assert res["ok"] is True and res["source"] == "non_closing"
+        if cat == "action_approvals":
+            assert res["approval_executed"] is False
+
+    after = cns_attention.collect_owner_attention(repo)
+    assert after["counts"]["owner_inbox"] == 1
+    assert after["counts"]["direct_mentions"] == 1
+    assert after["counts"]["awaiting_owner"] == 1
+    assert after["counts"]["action_approvals"] == 1
+    assert any(i["id"] == "DEC-HOLD-1" for i in after["categories"]["decisions"])
+
+
+def test_p1_not_found_all_categories_namespaced_acks_and_title_scrub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _ = _make_repo(tmp_path, "att_p1_repo")
+    for cat in cns_attention.ATTENTION_CATEGORIES:
+        res = cns_attention.resolve_owner_attention_item(repo, "NOPE-999", category=cat, action="ack")
+        assert res["ok"] is False and res["error"] == "item_not_found"
+
+    # Namespaced acks do not collide across categories; legacy bare IDs still work
+    cns_attention._save_local_ack(repo, "SHARED-1", category="decisions", note="ack dec")
+    acks = cns_attention._load_local_acks(repo)
+    assert cns_attention._is_locally_acked(acks, "decisions", "SHARED-1") is True
+    assert cns_attention._is_locally_acked(acks, "owner_inbox", "SHARED-1") is False
+    cns_attention._save_local_ack(repo, "LEGACY-1", note="bare")
+    acks2 = cns_attention._load_local_acks(repo)
+    assert cns_attention._is_locally_acked(acks2, "owner_inbox", "LEGACY-1") is True
+
+    # Secret in title is scrubbed by format_attention_text and max_lines is strictly sliced
+    fake_tok = "sk-" + "proj-" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6"
+    cns_board.post_message(
+        repo,
+        from_agent="worker-1",
+        to="@owner",
+        kind="question",
+        message=f"Leaked {fake_tok}?",
+        needs_human=True,
+    )
+    snap = cns_attention.collect_owner_attention(repo)
+    assert fake_tok not in cns_attention.format_attention_text(snap)
+    assert len(cns_attention.format_pre_invocation_attention_lines(repo, max_lines=1)) == 1
+    assert len(cns_attention.format_pre_invocation_attention_lines(repo, max_lines=2)) == 2
+
+
+def test_p1_raw_abs_tilde_blast_radius_gate_and_scope_id(tmp_path: Path) -> None:
+    repo, ep = _make_repo(tmp_path, "att_raw_paths")
+    flags_ssh, risk_ssh = cns_attention.classify_blast_radius({"title": "Check key", "paths": ["~/.ssh/id_ed25519"]})
+    assert risk_ssh == "critical" and any(f["id"] == "secrets" for f in flags_ssh)
+
+    flags_mig, risk_mig = cns_attention.classify_blast_radius({"title": "Run step", "target": "/srv/app/migrations/001.sql"})
+    assert risk_mig == "high" and any(f["id"] == "schema_migration" for f in flags_mig)
+
+    flags_auth, risk_auth = cns_attention.classify_blast_radius({"title": "Patch file", "owns_paths": ["/opt/app/auth/rbac.py"]})
+    assert risk_auth == "high" and any(f["id"] == "iam_auth" for f in flags_auth)
+
+    epic_mod.append_owner_inbox(ep, message="Inbox note", kind="note", card_id="S1-01")
+    meta_dir = cns_config.resolve_epic_meta_dir(ep.root)
+    cpath = meta_dir / "work" / "S1-01.md"
+    cpath.write_text(cpath.read_text(encoding="utf-8").replace("status: todo", "status: wait-human"), encoding="utf-8")
+    snap = cns_attention.collect_owner_attention(repo)
+    inbox_item = snap["categories"]["owner_inbox"][0]
+    await_item = snap["categories"]["awaiting_owner"][0]
+    assert inbox_item["scope_id"] == "public"
+    assert await_item["scope_id"] == "public"
+    assert "gate_decision" in inbox_item["brief"]
+    assert inbox_item["brief"]["gate_decision"] in ("allow_recap", "allow_brief_with_guardrail")
+
+
+def test_p1_flush_safeguards_date_prose_future_semver_and_resolve_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _ = _make_repo(tmp_path, "fo_p1_safeguards")
+    old_ep = repo / "specs" / "EPIC_050_OLD" / "_cns"
+    (old_ep / "work").mkdir(parents=True)
+    (old_ep / "EPIC.md").write_text(
+        "---\nid: EPIC_050_OLD\ntitle: \"Old Widget\"\nstatus: complete\n"
+        "scope: \"Delivered cli/mcp docs and src/widget_old.py\"\nupdated: \"2025-01-01\"\n---\n",
+        encoding="utf-8",
+    )
+    f_newer = cns_followon.add_followon(
+        repo,
+        kind="decision",
+        title="Rework src/widget_old.py widget parser",
+        created_by="owner",
+    )["followon"]
+    f_prose = cns_followon.add_followon(
+        repo,
+        kind="decision",
+        title="Design cli/mcp widget experience",
+        created_by="owner",
+    )["followon"]
+    f_future = cns_followon.add_followon(
+        repo,
+        kind="decision",
+        title="Should we drop legacy flag in v9.9.9 after v2.19.0 shipped?",
+        created_by="owner",
+    )["followon"]
+
+    dry = cns_attention.flush_shipped_followon_decisions(repo, dry_run=True, current_version="2.19.1")
+    flushed_ids = {r["id"] for r in dry["flushed"]}
+    assert f_newer["id"] not in flushed_ids
+    assert f_prose["id"] not in flushed_ids
+    assert f_future["id"] not in flushed_ids
+
+    # resolve_followon() raising MUST NOT append item to flushed
+    f_ship = cns_followon.add_followon(
+        repo,
+        kind="decision",
+        title="Ship EPIC_050_OLD follow-up",
+        created_by="owner",
+    )["followon"]
+
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("ledger locked")
+
+    monkeypatch.setattr(cns_followon, "resolve_followon", _boom)
+    res_err = cns_attention.flush_shipped_followon_decisions(repo, dry_run=False, current_version="2.19.1")
+    assert all(r["id"] != f_ship["id"] for r in res_err["flushed"])

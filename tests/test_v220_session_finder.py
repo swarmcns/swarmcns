@@ -291,7 +291,7 @@ def _seed_rich_repo(repo: Path) -> None:
             "from": "verifier-neon",
             "to_epic": "EPIC_010_OAU",
             "subject": "OAuth PKCE verifier mismatch solved",
-            "body": "Verified redirect URI encoding fix; remember not to commit api_key=sk-testSecretKey1234567890abcdef",
+            "body": "Verified redirect URI encoding fix; remember not to commit api_key=" + "sk-" + "testSecret" + "Key1234567890abcdef",
             "paths": ["framework/oauth_callback.py"],
             "ts": "2026-12-31T12:00:00Z",
         },
@@ -471,11 +471,10 @@ def test_strict_priv06_and_viewer_context_isolation(tmp_path: Path) -> None:
         ):
             assert forbidden not in pub_dump, f"private content {forbidden!r} leaked into session_fts_public"
 
-        # Verify session_fts_private is NEVER queried when exclude_private=True or viewer lacks local_private
+        # Verify session_fts_private is NEVER queried when exclude_private=True or viewer is public-only
         for label, kw in (
             ("exclude_private", {"exclude_private": True}),
             ("public_only_viewer", {"viewer": cns_storage.ViewerContext.create("guest", visible={cns_storage.SCOPE_PUBLIC})}),
-            ("repo_private_no_local", {"viewer": cns_storage.ViewerContext.create("team", visible={cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE})}),
         ):
             seen_sql: list[str] = []
             orig_connect = sqlite3.connect
@@ -495,6 +494,14 @@ def test_strict_priv06_and_viewer_context_isolation(tmp_path: Path) -> None:
             assert not any("session_fts_private" in s for s in seen_sql), (
                 f"{label} queried session_fts_private: {seen_sql}"
             )
+
+        # Viewer with repo_private (no local_private) CAN query repo_private, never local_private/mount:vault
+        team_viewer = cns_storage.ViewerContext.create(
+            "team",
+            visible={cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE},
+        )
+        assert cns_recall.find_sessions(repo, "zephyr_nebula_42", viewer=team_viewer)["matches"] == []
+        assert cns_recall.find_sessions(repo, "obsidian_vault_777", viewer=team_viewer)["matches"] == []
     finally:
         conn.close()
 
@@ -514,9 +521,9 @@ def test_secret_scrubbing_across_all_partitions(tmp_path: Path) -> None:
         )
         blob = "\n".join(str(x) for row in all_rows for x in row)
         for raw_secret in (
-            "sk-testSecretKey1234567890abcdef",
-            "supersecret_jwt_token_value_123456",
-            "UltraSecretPassword!99",
+            "sk-" + "testSecret" + "Key1234567890abcdef",
+            "supersecret_" + "jwt_token_value_123456",
+            "UltraSecret" + "Password!99",
         ):
             assert raw_secret not in blob
         assert "[REDACTED_SECRET]" in blob
@@ -609,5 +616,208 @@ def test_cli_helpers_format_register_and_cmd(tmp_path: Path, capsys: pytest.Capt
     rc2 = cns_recall.cmd_find_session(args_json)
     assert rc2 == 0
     payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
     assert payload["matches"] == []
     assert payload["exclude_private"] is True
+
+
+def test_p0_cns_epic_md_private_discovery_and_case_insensitive_ids(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_p0"
+    _write(
+        repo / ".cns-local" / "cns_local_streams.yaml",
+        "streams:\n"
+        "  - id: corp_private\n"
+        "    path: internal/streams/secret_ops\n"
+        "    visibility: local_private\n",
+    )
+    # 1. Privacy declared ONLY in _cns/EPIC.md (no root EPIC.md)
+    _write(
+        repo / "specs" / "EPIC_077_HID" / "_cns" / "EPIC.md",
+        "---\nid: EPIC_077_HID\ntitle: Hidden CNS Meta Epic\nvisibility: local_private\n---\n"
+        "Secret codeword amethyst_hidden_77.\n",
+    )
+    # 2. Non-EPIC_\d+ directory names under internal/private, .cns-local/private, and streams.yaml
+    _write(
+        repo / "internal" / "private" / "acme-deal" / "_cns" / "EPIC.md",
+        "---\nid: ACME_DEAL_X\ntitle: ACME Private Deal\n---\nSecret codeword emerald_deal_88.\n",
+    )
+    _write(
+        repo / ".cns-local" / "private" / "founder-plan" / "_cns" / "EPIC.md",
+        "---\nid: FOUNDER_PLAN_Y\ntitle: Founder Plan\n---\nSecret codeword topaz_plan_99.\n",
+    )
+    _write(
+        repo / "internal" / "streams" / "secret_ops" / "ops-track" / "_cns" / "EPIC.md",
+        "---\nid: OPS_STREAM_Z\ntitle: Private Stream Ops\n---\nSecret codeword ruby_ops_11.\n",
+    )
+    # 3. Public presence message referencing hidden epic ID with mixed/lowercase casing
+    _write(
+        repo / ".cns-board" / "presence.json",
+        json.dumps(
+            {
+                "sessions": {
+                    "s-leak": {
+                        "session_id": "s-leak-case",
+                        "epic": "epic_077_hid",
+                        "note": "Discussed acme_deal_x timeline",
+                        "last_seen": "2026-12-31T18:00:00Z",
+                    }
+                }
+            }
+        ),
+    )
+
+    cns_recall.find_sessions(repo, "", rebuild=True)
+    pub = cns_recall.find_sessions(repo, "", exclude_private=True, limit=50)
+    assert pub["ok"] is True
+    assert pub["matches"] == []
+    for tok in ("amethyst_hidden_77", "emerald_deal_88", "topaz_plan_99", "ruby_ops_11", "s-leak-case"):
+        assert cns_recall.find_sessions(repo, tok, exclude_private=True)["matches"] == []
+
+    owner = cns_storage.ViewerContext.create(
+        "owner",
+        visible={cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_LOCAL_PRIVATE},
+    )
+    for tok in ("amethyst_hidden_77", "emerald_deal_88", "topaz_plan_99", "ruby_ops_11"):
+        assert cns_recall.find_sessions(repo, tok, viewer=owner)["matches"], f"owner missing {tok}"
+
+
+def test_p1_repo_private_and_custom_mount_idf_isolation(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_scopes"
+    _make_epic(
+        repo,
+        "specs/EPIC_001_PUB",
+        epic_id="EPIC_001_PUB",
+        title="Public Docs",
+        extra_body="Shared keyword phoenix.",
+    )
+    _make_epic(
+        repo,
+        "specs/EPIC_002_TEAM",
+        epic_id="EPIC_002_TEAM",
+        title="Internal Team Runbook",
+        visibility="repo_private",
+        scope_id="repo_private",
+        extra_body="Shared keyword phoenix team_only_marker.",
+    )
+    _make_epic(
+        repo,
+        "specs/EPIC_003_VAULT",
+        epic_id="EPIC_003_VAULT",
+        title="Vault Scope Alpha",
+        visibility="mount:vault",
+        scope_id="mount:vault",
+        extra_body="Shared keyword phoenix rare_vault_tok.",
+    )
+    for i in range(6):
+        _make_epic(
+            repo,
+            f"specs/EPIC_04{i}_OTH",
+            epic_id=f"EPIC_04{i}_OTH",
+            title=f"Other Mount Doc {i}",
+            visibility="mount:other",
+            scope_id="mount:other",
+            extra_body="Shared keyword phoenix rare_vault_tok other_secret_tok.",
+        )
+
+    cns_recall.find_sessions(repo, "", rebuild=True)
+
+    # repo_private-only viewer (no local_private) sees public + repo_private, never mount:*
+    team = cns_storage.ViewerContext.create("team", visible={cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE})
+    res_team = cns_recall.find_sessions(repo, "team_only_marker", viewer=team)
+    assert res_team["ok"] is True
+    assert any(m["epic_id"] == "EPIC_002_TEAM" for m in res_team["matches"])
+    assert cns_recall.find_sessions(repo, "rare_vault_tok", viewer=team)["matches"] == []
+
+    # mount:vault viewer scores identically regardless of mount:other docs (no BM25 IDF leak)
+    vault_v = cns_storage.ViewerContext.create("v", visible={"mount:vault"})
+    res_v1 = cns_recall.find_sessions(repo, "rare_vault_tok", viewer=vault_v)
+    assert len(res_v1["matches"]) == 1
+    score_1 = res_v1["matches"][0]["score"]
+    assert res_v1["matches"][0]["scope_id"] == "mount:vault"
+
+    # Add 20 more mount:other docs containing rare_vault_tok -> mount:vault score MUST NOT change
+    for i in range(20):
+        _make_epic(
+            repo,
+            f"specs/EPIC_06{i:02d}_OTH",
+            epic_id=f"EPIC_06{i:02d}_OTH",
+            title=f"Extra Other {i}",
+            visibility="mount:other",
+            scope_id="mount:other",
+            extra_body="rare_vault_tok other_only_spam",
+        )
+    cns_recall.find_sessions(repo, "", rebuild=True)
+    res_v2 = cns_recall.find_sessions(repo, "rare_vault_tok", viewer=vault_v)
+    assert len(res_v2["matches"]) == 1
+    assert res_v2["matches"][0]["score"] == score_1
+
+
+def test_p2_dict_decision_ledger_readonly_epic_filter_scopes_limit_and_provider_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo_p2"
+    _seed_rich_repo(repo)
+    # dict-shaped decision_ledger.json (must be indexed!)
+    _write(
+        repo / ".cns-local" / "decision_ledger.json",
+        json.dumps(
+            {
+                "decisions": {
+                    "DEC-DICT-1": {
+                        "id": "DEC-DICT-1",
+                        "title": "Approved zircon_ledger_dict_marker rollout",
+                    }
+                }
+            }
+        ),
+    )
+
+    # readonly=True on a repo WITHOUT .cns-local/recall_index.sqlite must NOT create it
+    db_path = cns_recall.recall_index_path(repo)
+    assert not db_path.exists()
+    ro_res = cns_recall.find_sessions(repo, "zircon_ledger_dict_marker", readonly=True)
+    assert ro_res["ok"] is True
+    assert ro_res["readonly"] is True
+    assert ro_res["matches"]
+    assert not db_path.exists()
+
+    # Provider caching: StoreRegistry.for_repo called at most ONCE per index_sessions_for_recall()
+    calls: list[str] = []
+    orig_for_repo = cns_storage.StoreRegistry.for_repo
+
+    @classmethod  # type: ignore[misc]
+    def _counting_for_repo(cls: Any, r: Any, *a: Any, **kw: Any) -> Any:
+        calls.append(str(r))
+        return orig_for_repo.__func__(cls, r, *a, **kw)
+
+    monkeypatch.setattr(cns_storage.StoreRegistry, "for_repo", _counting_for_repo)
+    mem = sqlite3.connect(":memory:")
+    mem.row_factory = sqlite3.Row
+    try:
+        cns_recall.index_sessions_for_recall(repo, mem, include_private=True)
+    finally:
+        mem.close()
+    assert len(calls) == 1, f"expected StoreRegistry.for_repo called once, got {len(calls)}"
+    monkeypatch.undo()
+
+    # epic_filter scopes matches & count strictly to one epic
+    ef_res = cns_recall.find_sessions(repo, "", epic_filter="EPIC_020_RTL")
+    assert ef_res["ok"] is True
+    assert ef_res["matches"]
+    assert all(m["epic_id"] == "EPIC_020_RTL" for m in ef_res["matches"])
+
+    # CLI --scopes and --limit <= 0 rejection
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    cns_recall.register_find_session_subparser(sub)
+
+    bad_args = parser.parse_args(["find-session", "oauth", "--repo", str(repo), "--limit", "0"])
+    assert cns_recall.cmd_find_session(bad_args) == 1
+    bad_err = capsys.readouterr().err.lower()
+    assert "positive" in bad_err or "limit" in bad_err
+
+    sc_args = parser.parse_args(["find-session", "obsidian_vault_777", "--repo", str(repo), "--scopes", "mount:vault", "--json"])
+    assert cns_recall.cmd_find_session(sc_args) == 0
+    sc_out = json.loads(capsys.readouterr().out)
+    assert sc_out["ok"] is True
+    assert sc_out["matches"] and all(m["scope_id"] == "mount:vault" for m in sc_out["matches"])

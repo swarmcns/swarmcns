@@ -573,3 +573,174 @@ def test_cli_register_and_cmd_recap(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert rc2 == 0
     out_txt = capsys.readouterr().out
     assert sum(1 for ln in out_txt.splitlines() if ln.strip()) <= 18
+
+
+def test_p1_gate_parity_repo_private_viewer_and_symlink_segment_guard(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, "recap_gate_repo")
+    _seed_epic_with_history(
+        repo,
+        "EPIC_001_PUB",
+        "Public Epic",
+        cards=[{"id": "S1-01", "title": "Public card", "status": "in_progress"}],
+    )
+    _seed_epic_with_history(
+        repo,
+        "EPIC_002_TEM",
+        "Team Repo Private Epic",
+        visibility="repo_private",
+        cards=[{"id": "S1-01", "title": "Team card", "status": "in_progress"}],
+    )
+    _seed_epic_with_history(
+        repo,
+        "EPIC_003_PRV",
+        "Local Private Epic",
+        visibility="local_private",
+        rel_parent=".cns-local/private",
+        cards=[{"id": "S1-01", "title": "Owner card", "status": "in_progress"}],
+    )
+
+    team_viewer = cns_storage.ViewerContext.create("team", visible={"public", "repo_private"})
+    team_recap = cns_recap.build_human_recap(repo, epic="EPIC_002_TEM", viewer=team_viewer, epic_mod=epic_mod)
+    assert team_recap["found"] is True
+    assert team_recap["gate_decision"] == "allow_recap"
+    assert team_recap["privacy_filtered"] is False
+
+    # team_viewer still MUST NOT see local_private
+    team_priv = cns_recap.build_human_recap(repo, epic="EPIC_003_PRV", viewer=team_viewer, epic_mod=epic_mod)
+    assert team_priv["found"] is False
+    assert "Owner card" not in json.dumps(team_priv)
+
+    # Intermediate symlinked directory must be blocked BEFORE .resolve()
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "secret.md").write_text("outside secret", encoding="utf-8")
+    link_dir = repo / "specs" / "linked_parent"
+    link_dir.symlink_to(outside)
+    assert cns_recap._spi_read_text(repo, link_dir / "secret.md") is None
+
+
+def test_p1_hidden_epic_word_boundary_scrubbing_and_thread_scoping(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, "recap_scrub_repo")
+    # Non-EPIC_\d+ directory inside internal/private/
+    priv_meta = repo / "internal" / "private" / "secret-deal-alpha" / "_cns"
+    (priv_meta / "work").mkdir(parents=True)
+    (priv_meta / "EPIC.md").write_text(
+        "---\nid: secret-deal-alpha\ntitle: Secret Deal Alpha\nvisibility: local_private\nstatus: active\n---\n",
+        encoding="utf-8",
+    )
+    (priv_meta / "work" / "S1-01.md").write_text(
+        "---\nid: S1-01\ntitle: NDA negotiations\nstatus: in_progress\n---\n",
+        encoding="utf-8",
+    )
+    _seed_epic_with_history(
+        repo,
+        "EPIC_010_PUB",
+        "Public Scope Epic",
+        cards=[
+            {
+                "id": "S1-01",
+                "title": "Public task",
+                "status": "in_progress",
+                "evidence": [f"ok-receipt {SYNTHETIC_API_KEY}"],
+                "owns_paths": [f"framework/ok.py"],
+            }
+        ],
+    )
+    local_dir = repo / ".cns-local"
+    local_dir.mkdir(exist_ok=True)
+    (local_dir / "decision_ledger.json").write_text(
+        json.dumps(
+            {
+                "decisions": {
+                    "DEC-OTHER": {
+                        "id": "DEC-OTHER",
+                        "epic": "EPIC_999_OTHER",
+                        "status": "approved",
+                        "title": "Unrelated ledger decision",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_board_files(
+        repo,
+        presence={
+            "sessions": {
+                "sess-pub": {
+                    "session_id": "sess-pub",
+                    "agent": "pub-worker",
+                    "epic": "EPIC_010_PUB",
+                    "session_title": "Touches secret-deal-alpha deal",
+                    "status": "active",
+                    "last_seen": "2027-01-01T00:00:00Z",
+                },
+                "sess-clean": {
+                    "session_id": "sess-clean",
+                    "agent": "clean-worker",
+                    "epic": "EPIC_010_PUB",
+                    "title": "Clean session title",
+                    "status": "active",
+                    "last_seen": "2027-01-01T00:01:00Z",
+                },
+            }
+        },
+        messages=[
+            {
+                "id": "MSG-A",
+                "from_agent": "alice",
+                "thread_id": "thr-target",
+                "message": "Target thread message alpha",
+                "ts": "2027-01-01T00:02:00Z",
+            },
+            {
+                "id": "MSG-B",
+                "from_agent": "bob",
+                "thread_id": "thr-other",
+                "message": "Unrelated latest board message beta",
+                "ts": "2027-01-01T00:05:00Z",
+            },
+        ],
+    )
+
+    pub_viewer = cns_storage.ViewerContext.create("guest", visible={"public"})
+    # Presence record mentioning non-EPIC_\d+ hidden ID in session_title MUST be suppressed
+    pub_recap = cns_recap.build_human_recap(repo, viewer=pub_viewer, full=True, epic_mod=epic_mod)
+    assert "secret-deal-alpha" not in json.dumps(pub_recap)
+    assert SYNTHETIC_API_KEY not in json.dumps(pub_recap)
+
+    # workstream="thread:thr-target" MUST use thr-target message, NOT latest unrelated MSG-B!
+    ws_recap = cns_recap.build_human_recap(repo, workstream="thread:thr-target", epic_mod=epic_mod)
+    assert ws_recap["found"] is True
+    assert "Target thread message alpha" in ws_recap["sections"]["goal"]["summary"]
+    assert "Unrelated latest board message beta" not in json.dumps(ws_recap)
+    assert "Unrelated ledger decision" not in json.dumps(ws_recap)
+
+    # Priority: req_session > req_ws > req_epic
+    prio = cns_recap.build_human_recap(
+        repo,
+        session="sess-clean",
+        workstream="thread:thr-target",
+        epic="EPIC_010_PUB",
+        epic_mod=epic_mod,
+    )
+    assert prio["scope_type"] == "session"
+    assert prio["scope_id"] == "sess-clean"
+
+
+def test_p2_cli_lines_and_missing_repo_validation(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    repo = _make_repo(tmp_path, "recap_cli_val")
+    _seed_epic_with_history(repo, "EPIC_001_VAL", "CLI Validation", cards=[{"id": "S1-01", "title": "t"}])
+    parser = argparse.ArgumentParser()
+    subs = parser.add_subparsers(dest="cmd")
+    cns_recap.register_recap_subparser(subs)
+
+    assert cns_recap.cmd_recap(parser.parse_args(["recap", "--repo", str(repo), "--lines", "0"])) == 1
+    assert "lines" in capsys.readouterr().err.lower()
+
+    assert cns_recap.cmd_recap(parser.parse_args(["recap", "--repo", str(tmp_path / "does_not_exist")])) == 1
+    assert "does not exist" in capsys.readouterr().err.lower()
+
+    rc_big = cns_recap.cmd_recap(parser.parse_args(["recap", "--repo", str(repo), "--lines", "999", "--json"]))
+    assert rc_big == 0
+    assert json.loads(capsys.readouterr().out)["max_lines"] == 200

@@ -19034,18 +19034,68 @@ def _init_session_index_schema(conn: sqlite3.Connection, *, force_like: bool = F
     return fts_mode
 
 
+def _has_cns_or_eos_dir(path: Path) -> bool:
+    """Return True if ``path`` directly contains a non-symlink ``_cns`` or ``_eos`` dir."""
+    for meta_name in ("_cns", "_eos"):
+        cand = path / meta_name
+        try:
+            st = os.lstat(str(cand))
+        except OSError:
+            continue
+        if not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode):
+            return True
+    return False
+
+
+def _has_symlink_segment(boundary_root: Path, path: Path) -> bool:
+    """Check every path segment from ``boundary_root`` to ``path`` for symlinks BEFORE ``.resolve()``."""
+    try:
+        root_norm = Path(os.path.abspath(str(boundary_root)))
+        path_norm = Path(os.path.abspath(str(path)))
+        rel = path_norm.relative_to(root_norm)
+    except ValueError:
+        return True
+    if os.path.islink(str(root_norm)):
+        return True
+    cur = root_norm
+    for part in rel.parts:
+        cur = cur / part
+        if os.path.islink(str(cur)):
+            return True
+    return False
+
+
+def _is_private_epic_ref(ref: Any, private_epic_ids: set[str]) -> bool:
+    """Case-insensitive check whether ``ref`` matches any known private epic ID or dir name."""
+    norm = str(ref or "").strip().lower()
+    return bool(norm and norm in private_epic_ids)
+
+
 def _discover_epic_dirs_for_sessions(root: Path) -> list[tuple[Path, bool]]:
-    """Return ``(epic_dir, forced_private)`` pairs from ``specs/`` and ``internal/private/``."""
-    found: list[tuple[Path, bool]] = []
-    seen: set[str] = set()
+    """Return sorted ``(epic_dir, forced_private)`` pairs from specs, private stores, and streams.yaml."""
+    found: dict[str, tuple[Path, bool]] = {}
     real_root = Path(os.path.realpath(str(root)))
 
-    def _scan_base(base: Path, *, forced_private: bool) -> None:
-        if not base.exists() or os.path.islink(str(base)) or not base.is_dir():
+    def _register(p: Path, forced_private: bool) -> None:
+        if _has_symlink_segment(root, p):
+            return
+        key = os.path.realpath(str(p))
+        if key in found:
+            # Monotonic privacy upgrade if discovered again under a private root
+            if forced_private and not found[key][1]:
+                found[key] = (found[key][0], True)
+            return
+        found[key] = (p, forced_private)
+
+    def _scan_base(base: Path, *, forced_private: bool, match_meta_dir: bool = False) -> None:
+        if not base.exists() or _has_symlink_segment(root, base) or not base.is_dir():
             return
         try:
             _assert_no_symlink_or_escape(base, boundary_root=real_root, label=base.name)
         except RecallSecurityError:
+            return
+        if (match_meta_dir or _EPIC_DIR_NAME_RE.match(base.name)) and _has_cns_or_eos_dir(base):
+            _register(base, forced_private)
             return
         stack: list[tuple[Path, int]] = [(base, 0)]
         while stack:
@@ -19063,43 +19113,84 @@ def _discover_epic_dirs_for_sessions(root: Path) -> list[tuple[Path, bool]]:
                 except OSError:
                     continue
                 name = ent.name
-                if name in _SESSION_SKIP_SCAN_DIRS:
+                if name in _SESSION_SKIP_SCAN_DIRS or name in ("_cns", "_eos"):
                     continue
                 p = Path(ent.path)
-                if _EPIC_DIR_NAME_RE.match(name):
-                    key = os.path.realpath(str(p))
-                    if key not in seen:
-                        seen.add(key)
-                        found.append((p, forced_private))
-                    continue
-                if name in ("_cns", "_eos"):
+                if _EPIC_DIR_NAME_RE.match(name) or (match_meta_dir and _has_cns_or_eos_dir(p)):
+                    _register(p, forced_private)
                     continue
                 stack.append((p, depth + 1))
 
-    _scan_base(root / "specs", forced_private=False)
-    _scan_base(root / "internal" / "private", forced_private=True)
-    return found
+    _scan_base(root / "specs", forced_private=False, match_meta_dir=False)
+    _scan_base(root / "internal" / "private", forced_private=True, match_meta_dir=True)
+    _scan_base(root / ".cns-local" / "private", forced_private=True, match_meta_dir=True)
+    _scan_base(root / ".eos-local" / "private", forced_private=True, match_meta_dir=True)
+
+    # Configured streams.yaml paths (including non-public / private stream roots)
+    try:
+        sc = cns_config.load_streams_config(repo_root=root)
+        streams_list = sc.get("streams") if isinstance(sc, dict) else []
+        for entry in streams_list or []:
+            if not isinstance(entry, dict):
+                continue
+            sf = _stream_entry_scope_floor(entry)
+            is_priv_stream = bool(sf is not None and sf != cns_storage.SCOPE_PUBLIC)
+            raw_paths = entry.get("paths") or ([entry.get("path")] if entry.get("path") else [])
+            if isinstance(raw_paths, str):
+                raw_paths = [raw_paths]
+            for rp in raw_paths:
+                rp_s = str(rp or "").strip()
+                if not rp_s:
+                    continue
+                rp_path = Path(rp_s)
+                if rp_path.is_absolute() or ".." in rp_path.parts:
+                    continue
+                cand = root / rp_path
+                _scan_base(cand, forced_private=is_priv_stream, match_meta_dir=is_priv_stream)
+    except Exception:  # noqa: BLE001 — fail closed without aborting discovery
+        pass
+
+    def _sort_key(pair: tuple[Path, bool]) -> str:
+        try:
+            return pair[0].relative_to(root).as_posix()
+        except ValueError:
+            return pair[0].as_posix()
+
+    return sorted(found.values(), key=_sort_key)
 
 
-def _read_bounded_regular_text(path: Path, *, boundary_root: Path, max_bytes: int) -> tuple[str, float]:
+def _read_bounded_regular_text(
+    path: Path,
+    *,
+    boundary_root: Path,
+    max_bytes: int,
+    provider: Any = None,
+    real_boundary: Path | None = None,
+    backend_id: str | None = None,
+    mount_id: str | None = None,
+) -> tuple[str, float]:
     """Read up to ``max_bytes`` from a non-symlink regular file contained inside ``boundary_root`` via Storage SPI."""
+    if _has_symlink_segment(boundary_root, path):
+        return "", 0.0
     try:
         st = os.lstat(str(path))
     except OSError:
         return "", 0.0
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         return "", 0.0
+    eff_boundary = real_boundary if real_boundary is not None else Path(os.path.realpath(str(boundary_root)))
     try:
-        _assert_no_symlink_or_escape(path, boundary_root=boundary_root, label=path.name)
+        _assert_no_symlink_or_escape(path, boundary_root=eff_boundary, label=path.name)
     except RecallSecurityError:
         return "", 0.0
     try:
-        rel_key = path.resolve().relative_to(boundary_root.resolve()).as_posix()
-        prov = cns_storage.StoreRegistry.for_repo(boundary_root).get_provider()
-        mount_id = str(getattr(prov, "mount_id", None) or cns_storage.DEFAULT_MOUNT)
+        rel_key = path.resolve().relative_to(eff_boundary).as_posix()
+        prov = provider if provider is not None else cns_storage.StoreRegistry.for_repo(eff_boundary).get_provider()
+        eff_backend = backend_id if backend_id is not None else prov.capabilities().backend_id
+        eff_mount = mount_id if mount_id is not None else str(getattr(prov, "mount_id", None) or cns_storage.DEFAULT_MOUNT)
         ref = cns_storage.ObjRef(
-            backend=prov.capabilities().backend_id,
-            mount=mount_id,
+            backend=eff_backend,
+            mount=eff_mount,
             logical_key=rel_key,
         )
         res = prov.read(ref, viewer=cns_storage.ViewerContext.local_cli())
@@ -19122,8 +19213,12 @@ def _read_bounded_regular_text(path: Path, *, boundary_root: Path, max_bytes: in
         return "", 0.0
 
 
-def _compute_session_stat_sig(root: Path) -> str:
-    """Fast stat-only signature over session sources, board logs, epics, and privacy config."""
+def _compute_session_stat_sig(
+    root: Path,
+    *,
+    epic_dirs: Sequence[tuple[Path, bool]] | None = None,
+) -> str:
+    """Fast deterministic stat-only signature over session sources, board logs, epics, and privacy config."""
     parts: list[str] = [SESSION_INDEX_SCHEMA_VERSION]
 
     def _stat_one(rel: str) -> None:
@@ -19166,13 +19261,22 @@ def _compute_session_stat_sig(root: Path) -> str:
             except OSError:
                 pass
 
-    for ep_dir, forced_priv in _discover_epic_dirs_for_sessions(root):
+    discovered = list(epic_dirs) if epic_dirs is not None else _discover_epic_dirs_for_sessions(root)
+    for ep_dir, forced_priv in discovered:
         try:
             ep_rel = ep_dir.relative_to(root).as_posix()
         except ValueError:
             ep_rel = ep_dir.name
         parts.append(f"ep:{ep_rel}:{'p' if forced_priv else 'o'}")
-        for rel_child in ("EPIC.md", "_cns/STATE.md", "_eos/STATE.md", "_cns/DECISIONS.md", "_eos/DECISIONS.md"):
+        for rel_child in (
+            "_cns/EPIC.md",
+            "_eos/EPIC.md",
+            "EPIC.md",
+            "_cns/STATE.md",
+            "_eos/STATE.md",
+            "_cns/DECISIONS.md",
+            "_eos/DECISIONS.md",
+        ):
             _stat_one(f"{ep_rel}/{rel_child}")
         for wrel in ("_cns/work", "_eos/work"):
             wd = ep_dir / wrel
@@ -19283,22 +19387,35 @@ def _collect_epic_and_card_sessions(
     *,
     policy: Mapping[str, Any] | None,
     stream_floors: Sequence[tuple[Path, str]],
+    epic_dirs: Sequence[tuple[Path, bool]] | None = None,
+    provider: Any = None,
+    real_root: Path | None = None,
+    backend_id: str | None = None,
+    mount_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], set[str], list[str]]:
     """Scan epics, decisions, state, and card frontmatter into session/workstream records."""
     entries: list[dict[str, Any]] = []
     private_epic_ids: set[str] = set()
     private_prefixes: list[str] = list(_SESSION_PRIVATE_PATH_PREFIXES)
-    real_root = Path(os.path.realpath(str(root)))
+    eff_root = real_root if real_root is not None else Path(os.path.realpath(str(root)))
+    read_kw: dict[str, Any] = {
+        "boundary_root": eff_root,
+        "provider": provider,
+        "real_boundary": eff_root,
+        "backend_id": backend_id,
+        "mount_id": mount_id,
+    }
 
     for st_res, _sf in stream_floors:
         try:
-            rel_s = st_res.relative_to(real_root).as_posix().rstrip("/") + "/"
+            rel_s = st_res.relative_to(eff_root).as_posix().rstrip("/") + "/"
             if rel_s and rel_s not in private_prefixes:
                 private_prefixes.append(rel_s)
         except ValueError:
             continue
 
-    for ep_dir, forced_private in _discover_epic_dirs_for_sessions(root):
+    discovered = list(epic_dirs) if epic_dirs is not None else _discover_epic_dirs_for_sessions(root)
+    for ep_dir, forced_private in discovered:
         try:
             ep_rel = ep_dir.relative_to(root).as_posix()
         except ValueError:
@@ -19326,9 +19443,15 @@ def _collect_epic_and_card_sessions(
             epic_is_priv = True
             epic_vis = epic_scope
 
+        # P0 #1 (PRIV-06): Resolve _cns / _eos EPIC.md FIRST, fallback to ep_dir / EPIC.md.
+        cns_state_dir = cns_config.resolve_repo_state_dir(ep_dir, "_cns", "_eos")
         epic_md_text, epic_mtime = _read_bounded_regular_text(
-            ep_dir / "EPIC.md", boundary_root=real_root, max_bytes=16384
+            cns_state_dir / "EPIC.md", max_bytes=16384, **read_kw
         )
+        if not epic_md_text:
+            epic_md_text, epic_mtime = _read_bounded_regular_text(
+                ep_dir / "EPIC.md", max_bytes=16384, **read_kw
+            )
         if epic_mtime > epic_updated_epoch:
             epic_updated_epoch = epic_mtime
         if epic_md_text:
@@ -19379,9 +19502,8 @@ def _collect_epic_and_card_sessions(
                 epic_body_parts.append(body_text.strip()[:2000])
 
         # Decisions & State files inside _cns/ or _eos/
-        cns_state_dir = cns_config.resolve_repo_state_dir(ep_dir, "_cns", "_eos")
         for fn, cap in (("STATE.md", 2500), ("DECISIONS.md", 4000)):
-            txt, mt = _read_bounded_regular_text(cns_state_dir / fn, boundary_root=real_root, max_bytes=cap)
+            txt, mt = _read_bounded_regular_text(cns_state_dir / fn, max_bytes=cap, **read_kw)
             if mt > epic_updated_epoch:
                 epic_updated_epoch = mt
             if txt.strip():
@@ -19394,8 +19516,8 @@ def _collect_epic_and_card_sessions(
                     epic_decisions.append(txt.strip()[:1200])
 
         if epic_is_priv or epic_scope != cns_storage.SCOPE_PUBLIC:
-            private_epic_ids.add(epic_id)
-            private_epic_ids.add(ep_dir.name)
+            private_epic_ids.add(epic_id.lower())
+            private_epic_ids.add(ep_dir.name.lower())
             norm_ep_pref = ep_rel.rstrip("/") + "/"
             if norm_ep_pref not in private_prefixes:
                 private_prefixes.append(norm_ep_pref)
@@ -19405,7 +19527,7 @@ def _collect_epic_and_card_sessions(
         card_files: list[tuple[float, Path]] = []
         if work_dir.exists() and not os.path.islink(str(work_dir)) and work_dir.is_dir():
             try:
-                _assert_no_symlink_or_escape(work_dir, boundary_root=real_root, label="work")
+                _assert_no_symlink_or_escape(work_dir, boundary_root=eff_root, label="work")
                 for ent in os.scandir(work_dir):
                     if not ent.name.endswith(".md"):
                         continue
@@ -19422,7 +19544,7 @@ def _collect_epic_and_card_sessions(
         card_files = card_files[:_SESSION_MAX_CARDS_PER_EPIC]
 
         for _cmtime, cpath in card_files:
-            raw_card, cmt = _read_bounded_regular_text(cpath, boundary_root=real_root, max_bytes=8192)
+            raw_card, cmt = _read_bounded_regular_text(cpath, max_bytes=8192, **read_kw)
             if not raw_card:
                 continue
             if cmt > epic_updated_epoch:
@@ -19561,15 +19683,26 @@ def _collect_board_presence_ambient_sessions(
     *,
     private_epic_ids: set[str],
     private_prefixes: Sequence[str],
+    provider: Any = None,
+    real_root: Path | None = None,
+    backend_id: str | None = None,
+    mount_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Collect sessions/workstreams from presence.json, ambient.json, and messages.jsonl."""
     entries: list[dict[str, Any]] = []
-    real_root = Path(os.path.realpath(str(root)))
+    eff_root = real_root if real_root is not None else Path(os.path.realpath(str(root)))
+    read_kw: dict[str, Any] = {
+        "boundary_root": eff_root,
+        "provider": provider,
+        "real_boundary": eff_root,
+        "backend_id": backend_id,
+        "mount_id": mount_id,
+    }
     bdir = cns_config.resolve_repo_state_dir(root, ".cns-board", ".eos-board")
 
     # 1. presence.json
     pres_text, pres_mt = _read_bounded_regular_text(
-        bdir / "presence.json", boundary_root=real_root, max_bytes=512 * 1024
+        bdir / "presence.json", max_bytes=512 * 1024, **read_kw
     )
     if pres_text:
         try:
@@ -19607,7 +19740,7 @@ def _collect_board_presence_ambient_sessions(
                 is_priv = (
                     _truthy_flag(rec.get("private"))
                     or _truthy_flag(rec.get("is_private"))
-                    or (epic_id in private_epic_ids)
+                    or _is_private_epic_ref(epic_id, private_epic_ids)
                     or any(_is_private_session_path(p, private_prefixes) for p in paths)
                     or _text_mentions_private_ref(f"{title} {note} {branch}", private_epic_ids, private_prefixes)
                 )
@@ -19641,7 +19774,7 @@ def _collect_board_presence_ambient_sessions(
 
     # 2. ambient.json
     amb_text, amb_mt = _read_bounded_regular_text(
-        bdir / "ambient.json", boundary_root=real_root, max_bytes=512 * 1024
+        bdir / "ambient.json", max_bytes=512 * 1024, **read_kw
     )
     if amb_text:
         try:
@@ -19679,7 +19812,7 @@ def _collect_board_presence_ambient_sessions(
                 is_priv = (
                     _truthy_flag(srec.get("private"))
                     or _truthy_flag(lrec.get("private"))
-                    or (epic_id in private_epic_ids)
+                    or _is_private_epic_ref(epic_id, private_epic_ids)
                     or any(_is_private_session_path(p, private_prefixes) for p in paths)
                     or _text_mentions_private_ref(f"{intent} {branch}", private_epic_ids, private_prefixes)
                 )
@@ -19714,7 +19847,7 @@ def _collect_board_presence_ambient_sessions(
 
     # 3. messages.jsonl (grouped by session_id -> thread_id -> epic -> sender/kind)
     msg_text, msg_mt = _read_bounded_regular_text(
-        bdir / "messages.jsonl", boundary_root=real_root, max_bytes=1024 * 1024
+        bdir / "messages.jsonl", max_bytes=1024 * 1024, **read_kw
     )
     if msg_text:
         grouped: dict[str, dict[str, Any]] = {}
@@ -19754,9 +19887,9 @@ def _collect_board_presence_ambient_sessions(
             msg_priv = (
                 _truthy_flag(msg.get("private"))
                 or _truthy_flag(msg.get("is_private"))
-                or (epic_ref in private_epic_ids)
-                or (str(msg.get("from_epic") or "").strip() in private_epic_ids)
-                or (str(msg.get("to_epic") or "").strip() in private_epic_ids)
+                or _is_private_epic_ref(epic_ref, private_epic_ids)
+                or _is_private_epic_ref(msg.get("from_epic"), private_epic_ids)
+                or _is_private_epic_ref(msg.get("to_epic"), private_epic_ids)
                 or any(_is_private_session_path(p, private_prefixes) for p in msg_paths)
                 or _text_mentions_private_ref(f"{subject} {body}", private_epic_ids, private_prefixes)
             )
@@ -19835,10 +19968,24 @@ def _collect_board_presence_ambient_sessions(
     return entries
 
 
-def _collect_local_private_sessions(root: Path) -> list[dict[str, Any]]:
+def _collect_local_private_sessions(
+    root: Path,
+    *,
+    provider: Any = None,
+    real_root: Path | None = None,
+    backend_id: str | None = None,
+    mount_id: str | None = None,
+) -> list[dict[str, Any]]:
     """Collect optional session metadata from gitignored ``.cns-local/`` / ``.eos-local/`` (always local_private)."""
     entries: list[dict[str, Any]] = []
-    real_root = Path(os.path.realpath(str(root)))
+    eff_root = real_root if real_root is not None else Path(os.path.realpath(str(root)))
+    read_kw: dict[str, Any] = {
+        "boundary_root": eff_root,
+        "provider": provider,
+        "real_boundary": eff_root,
+        "backend_id": backend_id,
+        "mount_id": mount_id,
+    }
 
     def _entry_from_dict(obj: dict[str, Any], fallback_id: str, mtime: float, source_tag: str) -> dict[str, Any]:
         sid = str(obj.get("session_id") or obj.get("id") or fallback_id).strip()
@@ -19878,14 +20025,14 @@ def _collect_local_private_sessions(root: Path) -> list[dict[str, Any]]:
         if not ldir.exists() or os.path.islink(str(ldir)) or not ldir.is_dir():
             continue
         try:
-            _assert_no_symlink_or_escape(ldir, boundary_root=real_root, label=local_name)
+            _assert_no_symlink_or_escape(ldir, boundary_root=eff_root, label=local_name)
         except RecallSecurityError:
             continue
 
         # Single JSON files: session_metadata.json, sessions.json, decision_ledger.json
         for fn in ("session_metadata.json", "sessions.json"):
             txt, mt = _read_bounded_regular_text(
-                ldir / fn, boundary_root=real_root, max_bytes=_SESSION_MAX_LOCAL_FILE_BYTES
+                ldir / fn, max_bytes=_SESSION_MAX_LOCAL_FILE_BYTES, **read_kw
             )
             if not txt:
                 continue
@@ -19911,15 +20058,21 @@ def _collect_local_private_sessions(root: Path) -> list[dict[str, Any]]:
                     entries.append(_entry_from_dict(loaded, f"local:{fn}", mt, "local_private"))
 
         dl_txt, dl_mt = _read_bounded_regular_text(
-            ldir / "decision_ledger.json", boundary_root=real_root, max_bytes=_SESSION_MAX_LOCAL_FILE_BYTES
+            ldir / "decision_ledger.json", max_bytes=_SESSION_MAX_LOCAL_FILE_BYTES, **read_kw
         )
         if dl_txt:
             try:
                 dl_obj = json.loads(dl_txt)
             except json.JSONDecodeError:
                 dl_obj = None
-            decs = dl_obj.get("decisions") if isinstance(dl_obj, dict) else (dl_obj if isinstance(dl_obj, list) else [])
-            if isinstance(decs, list) and decs:
+            raw_decs = dl_obj.get("decisions") if isinstance(dl_obj, dict) else (dl_obj if isinstance(dl_obj, list) else [])
+            if isinstance(raw_decs, dict):
+                decs: list[Any] = list(raw_decs.values())
+            elif isinstance(raw_decs, list):
+                decs = raw_decs
+            else:
+                decs = []
+            if decs:
                 snippets: list[str] = []
                 for dec in decs[:64]:
                     if isinstance(dec, dict):
@@ -19952,7 +20105,7 @@ def _collect_local_private_sessions(root: Path) -> list[dict[str, Any]]:
             if not dp.exists() or os.path.islink(str(dp)) or not dp.is_dir():
                 continue
             try:
-                _assert_no_symlink_or_escape(dp, boundary_root=real_root, label=dsub)
+                _assert_no_symlink_or_escape(dp, boundary_root=eff_root, label=dsub)
                 file_list = sorted(os.scandir(dp), key=lambda e: e.name)[:128]
             except (OSError, RecallSecurityError):
                 continue
@@ -19965,7 +20118,7 @@ def _collect_local_private_sessions(root: Path) -> list[dict[str, Any]]:
                 fp = Path(ent.path)
                 if fp.suffix.lower() == ".json":
                     txt, mt = _read_bounded_regular_text(
-                        fp, boundary_root=real_root, max_bytes=_SESSION_MAX_LOCAL_FILE_BYTES
+                        fp, max_bytes=_SESSION_MAX_LOCAL_FILE_BYTES, **read_kw
                     )
                     if not txt:
                         continue
@@ -19977,7 +20130,7 @@ def _collect_local_private_sessions(root: Path) -> list[dict[str, Any]]:
                         entries.append(_entry_from_dict(loaded, f"local:{dsub}:{fp.stem}", mt, "local_private"))
                 elif fp.suffix.lower() == ".md":
                     txt, mt = _read_bounded_regular_text(
-                        fp, boundary_root=real_root, max_bytes=32768
+                        fp, max_bytes=32768, **read_kw
                     )
                     if not txt.strip():
                         continue
@@ -20034,7 +20187,7 @@ def _merge_session_entry(
     # Fail-closed privacy classification across paths, epic refs, and text refs
     hit_priv_ref = (
         bool(entry.get("is_private"))
-        or (epic_id in private_epic_ids)
+        or _is_private_epic_ref(epic_id, private_epic_ids)
         or any(_is_private_session_path(p, private_prefixes) for p in raw_paths)
         or _text_mentions_private_ref(f"{title}\n{body}\n{summary_snippet}\n{tokens_meta}", private_epic_ids, private_prefixes)
     )
@@ -20124,8 +20277,21 @@ def index_sessions_for_recall(
     go strictly into ``session_fts_private``. Inline secrets are redacted before insert.
     """
     root = _resolve_repo_root(repo_root)
+    real_root = Path(os.path.realpath(str(root)))
     fts_mode = _init_session_index_schema(conn, force_like=force_like)
-    stat_sig = _compute_session_stat_sig(root)
+    discovered_epics = _discover_epic_dirs_for_sessions(root)
+    stat_sig = _compute_session_stat_sig(root, epic_dirs=discovered_epics)
+
+    # Cache StoreRegistry provider ONCE per indexing pass (avoids per-file provider construction).
+    cached_prov: Any = None
+    cached_backend: str | None = None
+    cached_mount: str | None = None
+    try:
+        cached_prov = cns_storage.StoreRegistry.for_repo(real_root).get_provider()
+        cached_backend = str(cached_prov.capabilities().backend_id)
+        cached_mount = str(getattr(cached_prov, "mount_id", None) or cns_storage.DEFAULT_MOUNT)
+    except Exception:  # noqa: BLE001 — fail closed if store registry unavailable
+        cached_prov = None
 
     try:
         policy = cns_privacy.load_privacy_policy(root)
@@ -20134,13 +20300,19 @@ def index_sessions_for_recall(
     all_streams, _streams_ok = _load_live_streams_fail_closed(root)
     stream_floors = _compile_non_public_stream_floors(root, all_streams)
 
+    prov_kw: dict[str, Any] = {
+        "provider": cached_prov,
+        "real_root": real_root,
+        "backend_id": cached_backend,
+        "mount_id": cached_mount,
+    }
     epic_entries, private_epic_ids, private_prefixes = _collect_epic_and_card_sessions(
-        root, policy=policy, stream_floors=stream_floors
+        root, policy=policy, stream_floors=stream_floors, epic_dirs=discovered_epics, **prov_kw
     )
     board_entries = _collect_board_presence_ambient_sessions(
-        root, private_epic_ids=private_epic_ids, private_prefixes=private_prefixes
+        root, private_epic_ids=private_epic_ids, private_prefixes=private_prefixes, **prov_kw
     )
-    local_entries = _collect_local_private_sessions(root) if include_private else []
+    local_entries = _collect_local_private_sessions(root, **prov_kw) if include_private else []
 
     bucket: dict[str, dict[str, Any]] = {}
     for entry in (*epic_entries, *board_entries, *local_entries):
@@ -20341,27 +20513,43 @@ def _query_session_tables(
     eff_viewer: cns_storage.ViewerContext,
     allow_private_fts: bool,
     fts_mode: str,
+    epic_filter: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Execute privacy-partitioned session lookup over ``conn``; never touches ``session_fts_private`` unless authorized."""
+    """Execute privacy-partitioned session lookup over ``conn``; never touches ``session_fts_private`` unless authorized.
+
+    Incomparable custom scopes (e.g. ``mount:*``, ``tenant:*``, ``stream:*``) are
+    scored separately per-scope without FTS5 ``bm25()`` so term frequencies never
+    leak BM25 IDF across custom scopes.
+    """
     if not eff_viewer.visible:
         return [], 0
 
-    tables: list[tuple[str, bool]] = []
-    if eff_viewer.can_see(cns_storage.SCOPE_PUBLIC):
-        tables.append(("session_fts_public", False))
-    if allow_private_fts:
-        tables.append(("session_fts_private", True))
-    if not tables:
+    standard_scopes = frozenset({
+        cns_storage.SCOPE_PUBLIC,
+        cns_storage.SCOPE_REPO_PRIVATE,
+        cns_storage.SCOPE_LOCAL_PRIVATE,
+    })
+    vis_scopes = sorted(eff_viewer.visible)
+    pub_allowed = eff_viewer.can_see(cns_storage.SCOPE_PUBLIC)
+    non_pub_scopes = sorted(s for s in vis_scopes if s != cns_storage.SCOPE_PUBLIC)
+    eff_allow_priv = bool(allow_private_fts and non_pub_scopes)
+    if not pub_allowed and not eff_allow_priv:
         return [], 0
 
-    vis_scopes = sorted(eff_viewer.visible)
+    std_priv_scopes = [s for s in non_pub_scopes if s in standard_scopes]
+    custom_scopes = [s for s in non_pub_scopes if s not in standard_scopes]
+
+    clean_epic = str(epic_filter or "").strip().upper()
+    epic_sql = " AND UPPER(r.epic_id) = ?" if clean_epic else ""
+    epic_params: list[Any] = [clean_epic] if clean_epic else []
+
     scope_ph = ",".join("?" for _ in vis_scopes)
-    priv_gate_sql = "" if allow_private_fts else " AND r.is_private = 0 AND r.scope_id = 'public'"
+    priv_gate_sql = "" if eff_allow_priv else " AND r.is_private = 0 AND r.scope_id = 'public'"
 
     # Visible count only (zero private-count oracle)
     cnt_row = conn.execute(
-        f"SELECT COUNT(*) FROM session_records r WHERE r.scope_id IN ({scope_ph}){priv_gate_sql}",
-        vis_scopes,
+        f"SELECT COUNT(*) FROM session_records r WHERE r.scope_id IN ({scope_ph}){priv_gate_sql}{epic_sql}",
+        [*vis_scopes, *epic_params],
     ).fetchone()
     visible_total = int(cnt_row[0]) if cnt_row else 0
 
@@ -20371,16 +20559,16 @@ def _query_session_tables(
             f"""
             SELECT r.*
             FROM session_records r
-            WHERE r.scope_id IN ({scope_ph}){priv_gate_sql}
+            WHERE r.scope_id IN ({scope_ph}){priv_gate_sql}{epic_sql}
             ORDER BY r.updated_epoch DESC, r.session_id ASC
             LIMIT ?
             """,
-            [*vis_scopes, limit],
+            [*vis_scopes, *epic_params, limit],
         ).fetchall()
         matches = [
             _format_session_match_row(r, score=1.0)
             for r in rows
-            if eff_viewer.can_see(str(r["scope_id"])) and (allow_private_fts or (not int(r["is_private"]) and str(r["scope_id"]) == cns_storage.SCOPE_PUBLIC))
+            if eff_viewer.can_see(str(r["scope_id"])) and (eff_allow_priv or (not int(r["is_private"]) and str(r["scope_id"]) == cns_storage.SCOPE_PUBLIC))
         ]
         return matches[:limit], visible_total
 
@@ -20388,25 +20576,47 @@ def _query_session_tables(
     if not like_toks:
         return [], visible_total
 
+    # Detect whether any incomparable custom-scope rows exist in session_records when private FTS is enabled
+    has_custom_rows = False
+    if eff_allow_priv and (custom_scopes or std_priv_scopes):
+        cust_chk = conn.execute(
+            "SELECT 1 FROM session_records WHERE scope_id NOT IN ('public', 'repo_private', 'local_private') LIMIT 1"
+        ).fetchone()
+        has_custom_rows = cust_chk is not None
+
     now_ep = time.time()
     best_by_sid: dict[str, tuple[float, sqlite3.Row, str]] = {}
 
+    # Build partition query specs: (table_name, is_priv_table, allowed_scopes_list, force_like_no_idf)
+    partitions: list[tuple[str, bool, list[str], bool]] = []
+    if pub_allowed:
+        partitions.append(("session_fts_public", False, [cns_storage.SCOPE_PUBLIC], fts_mode != "fts5"))
+    if eff_allow_priv:
+        if std_priv_scopes:
+            # Avoid FTS5 bm25() over session_fts_private when custom-scope rows share the table (no IDF leak).
+            partitions.append(("session_fts_private", True, std_priv_scopes, (fts_mode != "fts5") or has_custom_rows))
+        # Each custom scope (mount:*, tenant:*, stream:*) is always queried and scored independently via LIKE.
+        for c_scope in custom_scopes:
+            partitions.append(("session_fts_private", True, [c_scope], True))
+
     def _accumulate(expr: str, *, mode_weight: float) -> None:
         fetch_cap = max(limit * 4, 40)
-        for tbl, is_priv_tbl in tables:
-            if is_priv_tbl and not allow_private_fts:
+        for tbl, is_priv_tbl, part_scopes, use_like in partitions:
+            if is_priv_tbl and not eff_allow_priv:
                 continue
-            if fts_mode == "fts5":
+            p_ph = ",".join("?" for _ in part_scopes)
+            p_gate = "" if is_priv_tbl else " AND r.is_private = 0 AND r.scope_id = 'public'"
+            if not use_like:
                 sql = (
                     f"SELECT r.*, bm25({tbl}, 0.0, 6.0, 1.5, 4.0) AS raw_bm25, "
                     f"snippet({tbl}, 2, '[', ']', '...', 18) AS hit_snip "
                     f"FROM {tbl} "
                     f"JOIN session_records r ON r.rid = {tbl}.rowid "
-                    f"WHERE {tbl} MATCH ? AND r.scope_id IN ({scope_ph}){priv_gate_sql} "
+                    f"WHERE {tbl} MATCH ? AND r.scope_id IN ({p_ph}){p_gate}{epic_sql} "
                     f"ORDER BY bm25({tbl}, 0.0, 6.0, 1.5, 4.0) ASC, r.updated_epoch DESC "
                     f"LIMIT ?"
                 )
-                params: list[Any] = [expr, *vis_scopes, fetch_cap]
+                params: list[Any] = [expr, *part_scopes, *epic_params, fetch_cap]
                 try:
                     cur_rows = conn.execute(sql, params).fetchall()
                 except sqlite3.OperationalError:
@@ -20415,7 +20625,7 @@ def _query_session_tables(
                     sc = str(r["scope_id"])
                     if not eff_viewer.can_see(sc):
                         continue
-                    if not allow_private_fts and (int(r["is_private"]) or sc != cns_storage.SCOPE_PUBLIC):
+                    if not eff_allow_priv and (int(r["is_private"]) or sc != cns_storage.SCOPE_PUBLIC):
                         continue
                     base = max(0.01, -float(r["raw_bm25"] or 0.0)) * mode_weight
                     age_days = max(0.0, (now_ep - float(r["updated_epoch"] or 0.0)) / 86400.0)
@@ -20426,7 +20636,7 @@ def _query_session_tables(
                     if prev is None or score > prev[0]:
                         best_by_sid[sid] = (score, r, str(r["hit_snip"] or r["summary_snippet"] or ""))
             else:
-                # Graceful LIKE fallback when SQLite lacks FTS5
+                # Per-scope LIKE scoring (used when SQLite lacks FTS5 or for custom-scope IDF isolation)
                 tok_clauses: list[str] = []
                 tok_params: list[Any] = []
                 for tok in like_toks:
@@ -20436,20 +20646,21 @@ def _query_session_tables(
                     )
                     tok_params.extend([pat, pat, pat])
                 joiner = " AND " if mode_weight >= 1.0 else " OR "
+                join_cond = f"r.rid = {tbl}.rowid" if fts_mode == "fts5" else f"r.session_id = {tbl}.session_id"
                 sql = (
                     f"SELECT r.*, {tbl}.title AS _t, {tbl}.body AS _b, {tbl}.tokens_meta AS _m "
                     f"FROM {tbl} "
-                    f"JOIN session_records r ON r.session_id = {tbl}.session_id "
-                    f"WHERE ({joiner.join(tok_clauses)}) AND r.scope_id IN ({scope_ph}){priv_gate_sql} "
+                    f"JOIN session_records r ON {join_cond} "
+                    f"WHERE ({joiner.join(tok_clauses)}) AND r.scope_id IN ({p_ph}){p_gate}{epic_sql} "
                     f"ORDER BY r.updated_epoch DESC "
                     f"LIMIT ?"
                 )
-                cur_rows = conn.execute(sql, [*tok_params, *vis_scopes, fetch_cap]).fetchall()
+                cur_rows = conn.execute(sql, [*tok_params, *part_scopes, *epic_params, fetch_cap]).fetchall()
                 for r in cur_rows:
                     sc = str(r["scope_id"])
                     if not eff_viewer.can_see(sc):
                         continue
-                    if not allow_private_fts and (int(r["is_private"]) or sc != cns_storage.SCOPE_PUBLIC):
+                    if not eff_allow_priv and (int(r["is_private"]) or sc != cns_storage.SCOPE_PUBLIC):
                         continue
                     hay_title = str(r["_t"] or "").lower()
                     hay_body = str(r["_b"] or "").lower()
@@ -20489,12 +20700,16 @@ def find_sessions(
     viewer: cns_storage.ViewerContext | None = None,
     exclude_private: bool = False,
     rebuild: bool = False,
+    readonly: bool = False,
+    epic_filter: str | None = None,
+    scopes: Sequence[str] | str | None = None,
 ) -> dict[str, Any]:
     """Answer 'which chat/workstream did I do X in?' via privacy-partitioned local FTS5.
 
     Strict PRIV-06 / ViewerContext isolation: when ``exclude_private=True`` or ``viewer``
-    lacks ``local_private`` clearance, ``session_fts_private`` is NEVER queried and no
-    private or out-of-scope rows or counts are returned.
+    has no non-public scopes, ``session_fts_private`` is NEVER queried and no private or
+    out-of-scope rows or counts are returned. When ``readonly=True``, the on-disk SQLite
+    index is never created or modified (stale/missing indexes query ephemeral ``:memory:``).
     """
     started = time.perf_counter()
     root = _resolve_repo_root(repo_root)
@@ -20502,12 +20717,14 @@ def find_sessions(
     eff_viewer = resolve_viewer_context(
         viewer=viewer,
         exclude_private=True if exclude_private else None,
+        requested_scopes=scopes,
         default_exclude_private=False,
     )
+    non_public_scopes = frozenset(eff_viewer.visible) - {cns_storage.SCOPE_PUBLIC}
     allow_private_fts = (
         (not bool(exclude_private))
         and (not eff_viewer.is_static_export)
-        and eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE)
+        and bool(non_public_scopes)
     )
     eff_excl = not allow_private_fts
     current_sig = _compute_session_stat_sig(root)
@@ -20548,8 +20765,10 @@ def find_sessions(
                             eff_viewer=eff_viewer,
                             allow_private_fts=allow_private_fts,
                             fts_mode=fts_mode,
+                            epic_filter=epic_filter,
                         )
                         return {
+                            "ok": True,
                             "query": str(query or ""),
                             "matches": matches,
                             "total_matches": len(matches),
@@ -20557,6 +20776,7 @@ def find_sessions(
                             "mode": fts_mode,
                             "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
                             "exclude_private": eff_excl,
+                            "readonly": bool(readonly),
                         }
         except RecallSecurityError:
             raise
@@ -20569,75 +20789,86 @@ def find_sessions(
                 except sqlite3.Error:
                     pass
 
-    # Refresh path (RW on disk with 0o600 permissions, or :memory: fallback if read-only)
+    # Refresh path (ephemeral :memory: when readonly=True, else RW on disk with 0o600 permissions)
     fts_mode = "fts5"
-    matches = []
+    matches: list[dict[str, Any]] = []
     visible_total = 0
-    try:
-        with recall_index_lock(root):
-            conn = _open_recall_db(root, create=True, init_schema=False)
-            assert conn is not None
-            try:
-                if rebuild:
-                    stats = index_sessions_for_recall(root, conn, include_private=True)
-                    fts_mode = str(stats["mode"])
-                    conn.commit()
-                else:
-                    try:
-                        meta_rows = {
-                            str(r[0]): str(r[1])
-                            for r in conn.execute(
-                                "SELECT key, value FROM session_index_meta WHERE key IN ('schema_version', 'session_stat_sig', 'fts_mode')"
-                            ).fetchall()
-                        }
-                    except sqlite3.OperationalError:
-                        meta_rows = {}
-                    if (
-                        meta_rows.get("schema_version") != SESSION_INDEX_SCHEMA_VERSION
-                        or meta_rows.get("session_stat_sig") != current_sig
-                    ):
-                        stats = index_sessions_for_recall(root, conn, include_private=True)
-                        fts_mode = str(stats["mode"])
-                        conn.commit()
-                    else:
-                        fts_mode = meta_rows.get("fts_mode") or "fts5"
-                matches, visible_total = _query_session_tables(
-                    conn,
-                    query=query,
-                    limit=eff_limit,
-                    eff_viewer=eff_viewer,
-                    allow_private_fts=allow_private_fts,
-                    fts_mode=fts_mode,
-                )
-            finally:
-                conn.close()
-                for sc in (
-                    recall_index_path(root),
-                    recall_local_dir(root) / "recall_index.sqlite-wal",
-                    recall_local_dir(root) / "recall_index.sqlite-shm",
-                    recall_local_dir(root) / "recall_index.sqlite-journal",
-                ):
-                    _chmod_0600_safe(sc)
-    except RecallSecurityError:
-        raise
-    except (PermissionError, OSError, sqlite3.OperationalError):
+
+    def _run_ephemeral_memory() -> tuple[str, list[dict[str, Any]], int]:
         mem = sqlite3.connect(":memory:")
         mem.row_factory = sqlite3.Row
         try:
-            stats = index_sessions_for_recall(root, mem, include_private=allow_private_fts)
-            fts_mode = str(stats["mode"])
-            matches, visible_total = _query_session_tables(
+            stats_m = index_sessions_for_recall(root, mem, include_private=allow_private_fts)
+            m_mode = str(stats_m["mode"])
+            m_matches, m_total = _query_session_tables(
                 mem,
                 query=query,
                 limit=eff_limit,
                 eff_viewer=eff_viewer,
                 allow_private_fts=allow_private_fts,
-                fts_mode=fts_mode,
+                fts_mode=m_mode,
+                epic_filter=epic_filter,
             )
+            return m_mode, m_matches, m_total
         finally:
             mem.close()
 
+    if readonly:
+        fts_mode, matches, visible_total = _run_ephemeral_memory()
+    else:
+        try:
+            with recall_index_lock(root):
+                conn = _open_recall_db(root, create=True, init_schema=False)
+                assert conn is not None
+                try:
+                    if rebuild:
+                        stats = index_sessions_for_recall(root, conn, include_private=True)
+                        fts_mode = str(stats["mode"])
+                        conn.commit()
+                    else:
+                        try:
+                            meta_rows = {
+                                str(r[0]): str(r[1])
+                                for r in conn.execute(
+                                    "SELECT key, value FROM session_index_meta WHERE key IN ('schema_version', 'session_stat_sig', 'fts_mode')"
+                                ).fetchall()
+                            }
+                        except sqlite3.OperationalError:
+                            meta_rows = {}
+                        if (
+                            meta_rows.get("schema_version") != SESSION_INDEX_SCHEMA_VERSION
+                            or meta_rows.get("session_stat_sig") != current_sig
+                        ):
+                            stats = index_sessions_for_recall(root, conn, include_private=True)
+                            fts_mode = str(stats["mode"])
+                            conn.commit()
+                        else:
+                            fts_mode = meta_rows.get("fts_mode") or "fts5"
+                    matches, visible_total = _query_session_tables(
+                        conn,
+                        query=query,
+                        limit=eff_limit,
+                        eff_viewer=eff_viewer,
+                        allow_private_fts=allow_private_fts,
+                        fts_mode=fts_mode,
+                        epic_filter=epic_filter,
+                    )
+                finally:
+                    conn.close()
+                    for sc in (
+                        recall_index_path(root),
+                        recall_local_dir(root) / "recall_index.sqlite-wal",
+                        recall_local_dir(root) / "recall_index.sqlite-shm",
+                        recall_local_dir(root) / "recall_index.sqlite-journal",
+                    ):
+                        _chmod_0600_safe(sc)
+        except RecallSecurityError:
+            raise
+        except (PermissionError, OSError, sqlite3.OperationalError):
+            fts_mode, matches, visible_total = _run_ephemeral_memory()
+
     return {
+        "ok": True,
         "query": str(query or ""),
         "matches": matches,
         "total_matches": len(matches),
@@ -20645,6 +20876,7 @@ def find_sessions(
         "mode": fts_mode,
         "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
         "exclude_private": eff_excl,
+        "readonly": bool(readonly),
     }
 
 
@@ -20684,7 +20916,10 @@ def register_find_session_subparser(subparsers: Any) -> Any:
     )
     p.add_argument("query", nargs="?", default="", help="search topic, path, epic ID, or decision keyword")
     p.add_argument("--limit", type=int, default=10, help="maximum sessions to return (default: 10)")
+    p.add_argument("--scopes", default=None, help="comma-separated ScopeId filter (intersects with clearance)")
+    p.add_argument("--epic", dest="epic_filter", default=None, help="filter matches to a specific epic ID")
     p.add_argument("--exclude-private", dest="exclude_private", action="store_true", help="exclude private sessions and local_private records")
+    p.add_argument("--readonly", action="store_true", help="do not write or rebuild the on-disk SQLite index")
     p.add_argument("--rebuild", action="store_true", help="force rebuild of the local session index before searching")
     p.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
@@ -20694,6 +20929,16 @@ def register_find_session_subparser(subparsers: Any) -> Any:
 def cmd_find_session(args: Any, *, epic_mod_override: Any | None = None) -> int:
     """Execute ``cns find-session`` CLI command."""
     em = epic_mod_override if epic_mod_override is not None else epic_mod
+    raw_limit = getattr(args, "limit", 10)
+    try:
+        lim_val = int(10 if raw_limit is None else raw_limit)
+    except (TypeError, ValueError):
+        print("ERR: --limit must be a positive integer", file=sys.stderr)
+        return 1
+    if lim_val <= 0:
+        print("ERR: --limit must be >= 1", file=sys.stderr)
+        return 1
+
     raw_repo = getattr(args, "repo", None)
     if raw_repo is not None:
         repo_root = Path(raw_repo).expanduser().resolve()
@@ -20705,9 +20950,12 @@ def cmd_find_session(args: Any, *, epic_mod_override: Any | None = None) -> int:
     res = find_sessions(
         repo_root,
         str(getattr(args, "query", "") or ""),
-        limit=int(getattr(args, "limit", 10) or 10),
+        limit=lim_val,
         exclude_private=bool(getattr(args, "exclude_private", False)),
         rebuild=bool(getattr(args, "rebuild", False)),
+        readonly=bool(getattr(args, "readonly", False)),
+        epic_filter=getattr(args, "epic_filter", None),
+        scopes=getattr(args, "scopes", None),
     )
     if bool(getattr(args, "as_json", False)):
         print(json.dumps(res, indent=2, ensure_ascii=False))

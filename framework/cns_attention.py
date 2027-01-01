@@ -39,8 +39,28 @@ def _load_board() -> Any:
         return _cb
 
 
-def _spi_read_text(root: Path, path: Path) -> str | None:
+def _has_symlink_segment(root: Path, path: Path) -> bool:
+    """Check every path segment from ``root`` to ``path`` for symlinks BEFORE ``.resolve()``."""
+    try:
+        root_norm = Path(os.path.abspath(str(root)))
+        path_norm = Path(os.path.abspath(str(path)))
+        rel = path_norm.relative_to(root_norm)
+    except ValueError:
+        return True
+    if os.path.islink(str(root_norm)):
+        return True
+    cur = root_norm
+    for part in rel.parts:
+        cur = cur / part
+        if os.path.islink(str(cur)):
+            return True
+    return False
+
+
+def _spi_read_text(root: Path, path: Path, *, viewer: Any = None) -> str | None:
     """Read a repo-contained text file through ``cns_storage.ArtifactStoreProvider``."""
+    if _has_symlink_segment(root, path):
+        return None
     try:
         rel_key = path.resolve().relative_to(root.resolve()).as_posix()
     except (OSError, ValueError):
@@ -49,7 +69,8 @@ def _spi_read_text(root: Path, path: Path) -> str | None:
         prov = cns_storage.StoreRegistry.for_repo(root).get_provider()
         mount_id = str(getattr(prov, "mount_id", None) or cns_storage.DEFAULT_MOUNT)
         ref = cns_storage.ObjRef(backend=prov.capabilities().backend_id, mount=mount_id, logical_key=rel_key)
-        res = prov.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+        eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
+        res = prov.read(ref, viewer=eff_viewer)
         if isinstance(res, cns_storage.Readable):
             return res.as_text()
         return None
@@ -351,6 +372,37 @@ def _is_protected_repo_path(rel_path: str) -> bool:
     return False
 
 
+def _extract_raw_blast_radius_paths(item: dict[str, Any], meta: dict[str, Any] | None = None) -> list[str]:
+    """Collect raw sanitized paths (including ``/abs/...`` and ``~/...``) for blast-radius scanning."""
+    raw_paths: list[str] = []
+    sources: list[dict[str, Any]] = [item]
+    if isinstance(meta, dict):
+        sources.append(meta)
+    for src in sources:
+        for key in ("owns_paths", "paths", "affected_paths", "files"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                raw_paths.append(val.strip())
+            elif isinstance(val, (list, tuple, set)):
+                for p in val:
+                    if str(p or "").strip():
+                        raw_paths.append(str(p).strip())
+        for key in ("path", "target"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                raw_paths.append(val.strip())
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in raw_paths:
+        clean = _sanitize_brief_text(p, max_len=300).replace("\\", "/").strip()
+        if clean.startswith("./"):
+            clean = clean[2:]
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
 def classify_blast_radius(
     item: dict[str, Any],
     *,
@@ -377,6 +429,7 @@ def classify_blast_radius(
             "note",
             "recommendation",
             "scope",
+            "target",
         ):
             val = src.get(key)
             if isinstance(val, str) and val.strip():
@@ -391,8 +444,11 @@ def classify_blast_radius(
                 parts.append(opt)
             elif isinstance(opt, dict):
                 parts.append(f"{opt.get('label') or ''} {opt.get('summary') or ''}")
+    raw_blast_paths = _extract_raw_blast_radius_paths(item, meta)
+    parts.extend(raw_blast_paths)
     scan_text = _sanitize_brief_text(" | ".join(parts), max_len=4000)
     cand_paths = _extract_item_paths(item, meta)
+    all_scan_paths = list(dict.fromkeys([*raw_blast_paths, *cand_paths]))
 
     found: dict[str, dict[str, str]] = {}
 
@@ -422,10 +478,14 @@ def classify_blast_radius(
         except OSError:
             root_path = None
 
-    for rel_p in cand_paths:
+    for rel_p in all_scan_paths:
         is_prot = _is_protected_repo_path(rel_p)
         exists_note = ""
-        if root_path is not None and _resolve_contained_non_symlink_path(root_path, rel_p) is not None:
+        if (
+            root_path is not None
+            and not rel_p.startswith(("/", "~"))
+            and _resolve_contained_non_symlink_path(root_path, rel_p) is not None
+        ):
             exists_note = " (in repo)"
         for flag_id, pat in _BLAST_RADIUS_PATH_RULES:
             if pat.search(rel_p):
@@ -675,6 +735,27 @@ def build_anti_yolo_brief(
         f"Or enter a custom direction / 3rd option "
         f'(CLI: cns attention --resolve {item_id} --action custom --note "<your instruction>").'
     )
+    gate_decision = "allow_brief_with_guardrail" if risk_level in ("critical", "high") else "allow_recap"
+    try:
+        try:
+            import cns_recap as _cns_recap  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_recap as _cns_recap  # type: ignore[no-redef]
+        item_scope = str(item.get("scope_id") or meta.get("scope_id") or "public").strip().lower()
+        target_is_priv = item_scope != "public"
+        gate_decision = str(
+            _cns_recap.evaluate_recap_and_brief_gate(
+                viewer_can_see_private=True,
+                exclude_private=False,
+                target_is_private=target_is_priv,
+                scope_matches=True,
+                has_critical_blast_radius=(risk_level in ("critical", "high")),
+                brief_has_context_and_options=bool(context_lines and len(options) >= 2),
+                custom_reply_available=bool(custom_reply_prompt),
+            )
+        )
+    except Exception:  # noqa: BLE001
+        pass
     return {
         "context_lines": context_lines,
         "blast_radius_flags": flags,
@@ -682,6 +763,7 @@ def build_anti_yolo_brief(
         "options": options,
         "recommendation": recommendation,
         "custom_reply_prompt": custom_reply_prompt,
+        "gate_decision": gate_decision,
     }
 
 
@@ -735,7 +817,33 @@ def _load_local_acks(root: Path) -> set[str]:
     return set()
 
 
-def _save_local_ack(root: Path, item_id: str, *, actor: str = "owner", note: str = "") -> None:
+def _ack_key(category: str, item_id: str) -> str:
+    cat = str(category or "").strip().lower()
+    iid = str(item_id or "").strip()
+    return f"{cat}:{iid}" if cat else iid
+
+
+def _is_locally_acked(local_acks: set[str], category: str, item_id: str, *extra_ids: str) -> bool:
+    """Check namespaced ``category:item_id`` ack key with legacy bare-ID compatibility."""
+    if not local_acks:
+        return False
+    for cand in (item_id, *extra_ids):
+        c = str(cand or "").strip()
+        if not c:
+            continue
+        if _ack_key(category, c) in local_acks or c in local_acks:
+            return True
+    return False
+
+
+def _save_local_ack(
+    root: Path,
+    item_id: str,
+    *,
+    category: str = "",
+    actor: str = "owner",
+    note: str = "",
+) -> None:
     p = _attention_acks_path(root)
     data: dict[str, Any] = {"schema_version": 1, "acked_ids": [], "records": {}}
     if p.is_file() and not p.is_symlink():
@@ -747,11 +855,12 @@ def _save_local_ack(root: Path, item_id: str, *, actor: str = "owner", note: str
                     data = loaded
             except ValueError:
                 pass
+    store_key = _ack_key(category, item_id) if category else str(item_id or "").strip()
     acked = set(str(x).strip() for x in (data.get("acked_ids") or []) if str(x).strip())
-    acked.add(item_id)
+    acked.add(store_key)
     data["acked_ids"] = sorted(acked)
     recs = dict(data.get("records") or {}) if isinstance(data.get("records"), dict) else {}
-    recs[item_id] = {"actor": actor, "note": note[:280], "acked_at": _utc_now_iso()}
+    recs[store_key] = {"actor": actor, "category": category or None, "note": note[:280], "acked_at": _utc_now_iso()}
     data["records"] = recs
     _spi_write_text(root, p, json.dumps(data, indent=2) + "\n", mode=0o600)
 
@@ -942,11 +1051,11 @@ def _is_epic_terminal(root: Path, epic_dir: Path, meta: dict[str, Any]) -> bool:
     return bool(rel_parts & {"complete", "archive", "archives"})
 
 
-def _parse_inbox_entries(path: Path, *, root: Path | None = None) -> list[dict[str, Any]]:
+def _parse_inbox_entries(path: Path, *, root: Path | None = None, viewer: Any = None) -> list[dict[str, Any]]:
     if not path.is_file() or path.is_symlink():
         return []
     eff_root = root if root is not None else path.parent
-    raw_txt = _spi_read_text(eff_root, path)
+    raw_txt = _spi_read_text(eff_root, path, viewer=viewer)
     if not raw_txt:
         return []
     entries: list[dict[str, Any]] = []
@@ -1017,12 +1126,12 @@ def _collect_owner_inbox(
                 ep_obj = em.load_epic(ep_dir)
                 entries = list(em.load_owner_inbox(ep_obj) or [])
             except Exception:  # noqa: BLE001
-                entries = _parse_inbox_entries(cns_config.resolve_epic_meta_dir(ep_dir) / "OWNER_INBOX.md", root=root)
+                entries = _parse_inbox_entries(cns_config.resolve_epic_meta_dir(ep_dir) / "OWNER_INBOX.md", root=root, viewer=viewer)
         else:
-            entries = _parse_inbox_entries(cns_config.resolve_epic_meta_dir(ep_dir) / "OWNER_INBOX.md", root=root)
+            entries = _parse_inbox_entries(cns_config.resolve_epic_meta_dir(ep_dir) / "OWNER_INBOX.md", root=root, viewer=viewer)
         for e in entries:
             iid = str(e.get("id") or "").strip()
-            if not iid or iid in seen_ids or iid in local_acks:
+            if not iid or iid in seen_ids or _is_locally_acked(local_acks, "owner_inbox", iid):
                 continue
             e_scope = _item_scope_from_meta(e, default=ep_scope)
             if exclude_private and e_scope != "public":
@@ -1039,6 +1148,7 @@ def _collect_owner_inbox(
                     "category": "owner_inbox",
                     "epic": eid,
                     "card": str(e.get("card") or "").strip() or None,
+                    "scope_id": e_scope,
                     "kind": str(e.get("kind") or "note").strip().lower(),
                     "status": st,
                     "title": str(e.get("message") or e.get("title") or iid).strip()[:200],
@@ -1049,6 +1159,7 @@ def _collect_owner_inbox(
                         "message": str(e.get("message") or "").strip(),
                         "options": e.get("options") if isinstance(e.get("options"), list) else [],
                         "recommendation": str(e.get("recommendation") or "").strip(),
+                        "scope_id": e_scope,
                     },
                 }
             )
@@ -1087,7 +1198,7 @@ def _collect_direct_mentions(
         if not isinstance(row, dict):
             continue
         mid = str(row.get("id") or "").strip()
-        if not mid or mid in seen or mid in local_acks:
+        if not mid or mid in seen or _is_locally_acked(local_acks, "direct_mentions", mid):
             continue
         if row.get("is_own") is True or row.get("unread") is False:
             continue
@@ -1182,7 +1293,7 @@ def _collect_open_decisions(
         dec_path = cns_config.resolve_epic_meta_dir(ep_dir) / "DECISIONS.md"
         if not dec_path.is_file() or dec_path.is_symlink():
             continue
-        text = _spi_read_text(root, dec_path)
+        text = _spi_read_text(root, dec_path, viewer=viewer)
         if not text:
             continue
         lines = text.splitlines()
@@ -1211,7 +1322,7 @@ def _collect_open_decisions(
             if not did:
                 continue
             low = body.lower()
-            if did in seen or did in local_acks:
+            if did in seen or _is_locally_acked(local_acks, "decisions", did):
                 continue
             # Only treat explicitly open/pending decisions as owner-attention items.
             if not any(tok in low for tok in open_markers):
@@ -1240,7 +1351,7 @@ def _collect_open_decisions(
     if not exclude_private and (viewer is None or viewer.can_see("local_private")):
         dl_path = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local") / "decision_ledger.json"
         if dl_path.is_file() and not dl_path.is_symlink():
-            dl_txt = _spi_read_text(root, dl_path)
+            dl_txt = _spi_read_text(root, dl_path, viewer=viewer)
             if dl_txt:
                 try:
                     dl_doc = json.loads(dl_txt)
@@ -1256,7 +1367,7 @@ def _collect_open_decisions(
                         if st not in ("pending", "open", "awaiting"):
                             continue
                         did = str(rec.get("id") or dec_key).strip()
-                        if not did or did in seen or did in local_acks:
+                        if not did or did in seen or _is_locally_acked(local_acks, "decisions", did):
                             continue
                         seen.add(did)
                         out.append(
@@ -1296,7 +1407,7 @@ def _collect_open_decisions(
                 if not isinstance(frow, dict):
                     continue
                 fid = str(frow.get("id") or "").strip()
-                if not fid or fid in seen or fid in local_acks:
+                if not fid or fid in seen or _is_locally_acked(local_acks, "decisions", fid):
                     continue
                 f_epic = str(frow.get("source_epic") or frow.get("epic") or "").strip()
                 if f_epic and f_epic in terminal_epic_ids:
@@ -1354,7 +1465,7 @@ def _collect_action_approvals(
         if not isinstance(row, dict):
             continue
         aid = str(row.get("approval_id") or row.get("request_id") or row.get("id") or "").strip()
-        if not aid or aid in local_acks:
+        if not aid or _is_locally_acked(local_acks, "action_approvals", aid):
             continue
         st = str(row.get("status") or "pending").strip().lower()
         if st not in ("pending", "open", "awaiting"):
@@ -1404,7 +1515,7 @@ def _collect_awaiting_owner_cards(
         for md in sorted(work_dir.glob("*.md")):
             if md.is_symlink():
                 continue
-            md_txt = _spi_read_text(root, md)
+            md_txt = _spi_read_text(root, md, viewer=viewer)
             if not md_txt:
                 continue
             fm = _split_frontmatter(md_txt)
@@ -1438,7 +1549,7 @@ def _collect_awaiting_owner_cards(
                 continue
             cid = str(fm.get("id") or md.stem).strip()
             key = f"{eid}:{cid}"
-            if key in seen or cid in local_acks or key in local_acks:
+            if key in seen or _is_locally_acked(local_acks, "awaiting_owner", cid, key):
                 continue
             seen.add(key)
             raw_owns = fm.get("owns_paths")
@@ -1449,6 +1560,7 @@ def _collect_awaiting_owner_cards(
                     "category": "awaiting_owner",
                     "epic": eid,
                     "card": cid,
+                    "scope_id": card_scope,
                     "kind": "wait_human",
                     "status": st or "awaiting_owner",
                     "title": str(fm.get("title") or cid).strip()[:200],
@@ -1459,6 +1571,7 @@ def _collect_awaiting_owner_cards(
                         "owns_paths": owns_list,
                         "scope": str(fm.get("scope") or "").strip(),
                         "source_session": str(fm.get("session_id") or "").strip(),
+                        "scope_id": card_scope,
                     },
                 }
             )
@@ -1575,8 +1688,9 @@ def resolve_owner_attention_item(
         return {"ok": False, "error": "item_not_found", "item_id": clean_id}
     if cat == "action_approvals" and eff_excl:
         return {"ok": False, "error": "forbidden_private_item", "item_id": clean_id, "category": cat}
-    if cat in ("direct_mentions", "decisions") and hit is None:
-        return {"ok": False, "error": "item_not_found", "item_id": clean_id}
+    # P1 #4: Require a visible matching item across ALL 5 categories before mutating or acking.
+    if hit is None:
+        return {"ok": False, "error": "item_not_found", "item_id": clean_id, "category": cat}
 
     act_l = str(action or "ack").strip().lower()
     clean_note = str(note or "").strip()
@@ -1588,8 +1702,52 @@ def resolve_owner_attention_item(
             "category": cat,
             "message": "A non-empty note is required for custom reply actions.",
         }
-    if act_l == "custom" and cat in ("owner_inbox", "awaiting_owner") and hit is None:
-        return {"ok": False, "error": "item_not_found", "item_id": clean_id, "category": cat}
+
+    # P0 #1 (Anti-YOLO option inversion): hold/defer MUST NOT close or ack non-FO items.
+    if act_l in ("defer", "deferred", "hold"):
+        if cat == "decisions" and clean_id.upper().startswith("FO-"):
+            try:
+                import cns_followon as _cns_fo  # noqa: PLC0415
+
+                fo_res_txt = clean_note or "Deferred via Owner Attention Hub"
+                _cns_fo.resolve_followon(
+                    root,
+                    clean_id,
+                    action="defer",
+                    resolution=fo_res_txt,
+                    actor=actor or "owner",
+                    via="dashboard",
+                    post_to_board=False,
+                    viewer=viewer,
+                )
+                return {
+                    "ok": True,
+                    "item_id": clean_id,
+                    "category": cat,
+                    "action": "defer",
+                    "source": "followon_ledger",
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "ok": False,
+                    "error": "followon_defer_failed",
+                    "item_id": clean_id,
+                    "category": cat,
+                    "message": str(exc),
+                }
+        non_close_label = "deferred" if act_l in ("defer", "deferred") else "held"
+        out_hold: dict[str, Any] = {
+            "ok": True,
+            "item_id": clean_id,
+            "category": cat,
+            "action": non_close_label,
+            "source": "non_closing",
+        }
+        if clean_note:
+            out_hold["note"] = clean_note
+        if cat == "action_approvals":
+            out_hold["approval_executed"] = False
+        return out_hold
 
     is_custom = act_l == "custom"
     reply_action_label = "custom_reply" if is_custom else "answered"
@@ -1621,7 +1779,7 @@ def resolve_owner_attention_item(
                 _load_board().ack_messages(root, actor or "owner", up_to_id=clean_id)
             except Exception:  # noqa: BLE001
                 pass
-            _save_local_ack(root, clean_id, actor=actor, note=clean_note)
+            _save_local_ack(root, clean_id, category=cat, actor=actor, note=clean_note)
             out_dm: dict[str, Any] = {
                 "ok": True,
                 "item_id": clean_id,
@@ -1640,7 +1798,7 @@ def resolve_owner_attention_item(
                 pass
             return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked", "source": "board"}
         except Exception as exc:  # noqa: BLE001
-            _save_local_ack(root, clean_id, actor=actor, note=note or str(exc))
+            _save_local_ack(root, clean_id, category=cat, actor=actor, note=note or str(exc))
             return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "warning": str(exc)}
 
     if cat == "owner_inbox":
@@ -1653,7 +1811,7 @@ def resolve_owner_attention_item(
                     if any(str(e.get("id") or "").strip() == clean_id for e in entries):
                         em.ack_owner_inbox(ep_obj, clean_id, note=clean_note or "Acknowledged via Owner Attention Hub", by=actor)
                         if act_l in _CUSTOM_REPLY_ACTIONS and clean_note:
-                            _save_local_ack(root, clean_id, actor=actor, note=clean_note)
+                            _save_local_ack(root, clean_id, category=cat, actor=actor, note=clean_note)
                             return {
                                 "ok": True,
                                 "item_id": clean_id,
@@ -1665,7 +1823,7 @@ def resolve_owner_attention_item(
                         return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked", "source": "owner_inbox"}
                 except Exception:  # noqa: BLE001
                     continue
-        _save_local_ack(root, clean_id, actor=actor, note=clean_note or note)
+        _save_local_ack(root, clean_id, category=cat, actor=actor, note=clean_note or note)
         if act_l in _CUSTOM_REPLY_ACTIONS and clean_note:
             return {
                 "ok": True,
@@ -1695,7 +1853,7 @@ def resolve_owner_attention_item(
             return {"ok": False, "error": "approval_policy_unavailable", "item_id": clean_id}
         if act_l in _CUSTOM_REPLY_ACTIONS and clean_note:
             # Anti-YOLO safeguard: a custom reply never silently executes an action approval.
-            _save_local_ack(root, clean_id, actor=actor, note=clean_note)
+            _save_local_ack(root, clean_id, category=cat, actor=actor, note=clean_note)
             return {
                 "ok": True,
                 "item_id": clean_id,
@@ -1705,7 +1863,7 @@ def resolve_owner_attention_item(
                 "note": clean_note,
                 "approval_executed": False,
             }
-        _save_local_ack(root, clean_id, actor=actor, note=clean_note or f"attention:{action}")
+        _save_local_ack(root, clean_id, category=cat, actor=actor, note=clean_note or f"attention:{action}")
         return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "source": "local_ack"}
 
     # decisions / awaiting_owner: resolve real FO-* follow-ons in the ledger + record non-destructive local ack
@@ -1713,11 +1871,18 @@ def resolve_owner_attention_item(
         try:
             import cns_followon as _cns_fo  # noqa: PLC0415
 
-            fo_act = "drop" if act_l in ("drop", "dropped", "dismiss") else (
-                "answer" if (act_l in (*_CUSTOM_REPLY_ACTIONS, "resolve") and clean_note) else "done"
-            )
+            if act_l in ("drop", "dropped", "dismiss"):
+                fo_act = "drop"
+            elif act_l in ("defer", "deferred", "hold"):
+                fo_act = "defer"
+            elif act_l in (*_CUSTOM_REPLY_ACTIONS, "resolve") and clean_note:
+                fo_act = "answer"
+            else:
+                fo_act = "done"
             fo_res_txt = clean_note or (
-                "Dismissed via Owner Attention Hub" if fo_act == "drop" else "Acknowledged via Owner Attention Hub"
+                "Dismissed via Owner Attention Hub"
+                if fo_act == "drop"
+                else ("Deferred via Owner Attention Hub" if fo_act == "defer" else "Acknowledged via Owner Attention Hub")
             )
             _cns_fo.resolve_followon(
                 root,
@@ -1729,7 +1894,8 @@ def resolve_owner_attention_item(
                 post_to_board=(fo_act == "answer"),
                 viewer=viewer,
             )
-            _save_local_ack(root, clean_id, actor=actor, note=fo_res_txt)
+            if fo_act != "defer":
+                _save_local_ack(root, clean_id, category=cat, actor=actor, note=fo_res_txt)
             out_fo: dict[str, Any] = {
                 "ok": True,
                 "item_id": clean_id,
@@ -1741,7 +1907,7 @@ def resolve_owner_attention_item(
                 out_fo["note"] = clean_note
             return out_fo
         except Exception as exc:  # noqa: BLE001
-            _save_local_ack(root, clean_id, actor=actor, note=clean_note or f"attention:{action}:{exc}")
+            _save_local_ack(root, clean_id, category=cat, actor=actor, note=clean_note or f"attention:{action}:{exc}")
             return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "source": "local_ack"}
 
     if cat == "decisions":
@@ -1762,7 +1928,7 @@ def resolve_owner_attention_item(
                 )
             except Exception as exc:  # noqa: BLE001
                 return {"ok": False, "error": "board_reply_failed", "item_id": clean_id, "category": cat, "message": str(exc)}
-            _save_local_ack(root, clean_id, actor=actor, note=clean_note)
+            _save_local_ack(root, clean_id, category=cat, actor=actor, note=clean_note)
             out_dec: dict[str, Any] = {
                 "ok": True,
                 "item_id": clean_id,
@@ -1792,7 +1958,7 @@ def resolve_owner_attention_item(
             )
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": "board_reply_failed", "item_id": clean_id, "category": cat, "message": str(exc)}
-        _save_local_ack(root, clean_id, actor=actor, note=clean_note)
+        _save_local_ack(root, clean_id, category=cat, actor=actor, note=clean_note)
         return {
             "ok": True,
             "item_id": clean_id,
@@ -1802,7 +1968,7 @@ def resolve_owner_attention_item(
             "note": clean_note,
         }
 
-    _save_local_ack(root, clean_id, actor=actor, note=clean_note or f"attention:{action}")
+    _save_local_ack(root, clean_id, category=cat, actor=actor, note=clean_note or f"attention:{action}")
     return {"ok": True, "item_id": clean_id, "category": cat, "action": "acked_local", "source": "local_ack"}
 
 
@@ -1915,6 +2081,21 @@ def _parse_iso_date_str(raw: Any) -> str:
     return m.group(1) if m else ""
 
 
+_CONCRETE_CODE_CONFIG_EXTS = frozenset({
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".toml", ".yaml", ".yml",
+    ".sql", ".sh", ".rs", ".go", ".lean", ".tla", ".json", ".md", ".html", ".css",
+})
+
+
+def _is_concrete_repo_artifact(root: Path, cand: str) -> bool:
+    """Return True iff ``cand`` exists under ``root`` or carries a concrete code/config extension."""
+    if not cand:
+        return False
+    if _resolve_contained_non_symlink_path(root, cand) is not None:
+        return True
+    return Path(cand).suffix.lower() in _CONCRETE_CODE_CONFIG_EXTS
+
+
 def _build_completed_epic_profiles(
     root: Path,
     epics: list[tuple[str, Path, dict[str, Any]]],
@@ -1931,8 +2112,11 @@ def _build_completed_epic_profiles(
         scope = str(meta.get("scope") or "")
         updated_candidates = [_parse_iso_date_str(meta.get("updated")), _parse_iso_date_str(meta.get("completed")), _parse_iso_date_str(meta.get("created"))]
         artifact_paths: set[str] = set()
+        # Require EPIC.md-extracted candidate paths to exist under root OR have a concrete code/config extension
+        # (prevents prose tokens like "cli/mcp" from becoming false artifact matches).
         for p in _extract_candidate_repo_paths(f"{title} {scope}"):
-            artifact_paths.add(p)
+            if _is_concrete_repo_artifact(root, p):
+                artifact_paths.add(p)
 
         text_blobs: list[str] = [title, scope]
         work_dir = meta_dir / "work"
@@ -2018,9 +2202,10 @@ def _match_completed_epic_by_artifact(
 
     best: tuple[tuple[int, int, str], str, str, list[str]] | None = None
     for prof in profiles:
-        if not prof["is_complete_status"]:
-            if not (prof["updated_date"] and fo_date and prof["updated_date"] >= fo_date):
-                continue
+        # Unconditionally enforce updated_date >= fo_date across ALL completed epics
+        # so newer post-ship decisions are never falsely flushed by an older completed epic.
+        if fo_date and (not prof["updated_date"] or prof["updated_date"] < fo_date):
+            continue
         matched_path = ""
         for cp in cand_paths:
             for ap in prof["artifact_paths"]:
@@ -2104,11 +2289,14 @@ def flush_shipped_followon_decisions(
                     reason = f"referenced epic {ep_match} is complete"
                     break
         if not reason and cur_ver_tuple is not None:
-            for vm in _FO_SEMVER_RE.finditer(text):
-                v_tup = (int(vm.group(1)), int(vm.group(2)), int(vm.group(3)))
-                if v_tup <= cur_ver_tuple:
-                    reason = f"referenced release v{v_tup[0]}.{v_tup[1]}.{v_tup[2]} already shipped (current v{cur_ver_str})"
-                    break
+            semver_hits = [
+                (int(vm.group(1)), int(vm.group(2)), int(vm.group(3)))
+                for vm in _FO_SEMVER_RE.finditer(text)
+            ]
+            # Do NOT semver-flush when any referenced version in the text is still in the future (> current).
+            if semver_hits and all(vt <= cur_ver_tuple for vt in semver_hits):
+                v_tup = semver_hits[0]
+                reason = f"referenced release v{v_tup[0]}.{v_tup[1]}.{v_tup[2]} already shipped (current v{cur_ver_str})"
         # Unlinked decision matching concrete delivered paths/artifacts of a completed epic
         # (checked before generic 48h TTL so the recorded reason accurately cites the shipped epic).
         if not reason and not src_ep:
@@ -2124,13 +2312,6 @@ def flush_shipped_followon_decisions(
         if not reason:
             kept += 1
             continue
-        flushed.append(
-            {
-                "id": fid,
-                "reason": reason,
-                "action": "would_resolve_done" if dry_run else "resolved_done",
-            }
-        )
         if not dry_run:
             try:
                 _cns_fo.resolve_followon(
@@ -2143,7 +2324,15 @@ def flush_shipped_followon_decisions(
                     post_to_board=False,
                 )
             except Exception:  # noqa: BLE001
-                pass
+                kept += 1
+                continue
+        flushed.append(
+            {
+                "id": fid,
+                "reason": reason,
+                "action": "would_resolve_done" if dry_run else "resolved_done",
+            }
+        )
     return {
         "ok": True,
         "dry_run": bool(dry_run),
@@ -2290,7 +2479,8 @@ def format_pre_invocation_attention_lines(
         brief = item.get("brief") if isinstance(item.get("brief"), dict) else build_anti_yolo_brief(item)
         ep = f" ({item['epic']})" if item.get("epic") else ""
         badge = _format_risk_badge(brief)
-        lines.append(f"  - [{item['category']}] {item['id']}{ep}{badge}: {item['title'][:90]}")
+        safe_title = _sanitize_brief_text(item.get("title") or item.get("id") or "", max_len=90)
+        lines.append(f"  - [{item['category']}] {item['id']}{ep}{badge}: {safe_title}")
         used += 1
         if used < budget:
             ctx = (brief.get("context_lines") or [""])[0]
@@ -2306,7 +2496,7 @@ def format_pre_invocation_attention_lines(
     lines.append(
         '  Run `cns attention --resolve <id> --action custom --note "..."` (or `--ack <id>`) to respond from chat.'
     )
-    return lines
+    return lines[: max(1, int(max_lines))]
 
 
 def format_attention_text(summary: dict[str, Any]) -> str:
@@ -2322,7 +2512,8 @@ def format_attention_text(summary: dict[str, Any]) -> str:
         brief = item.get("brief") if isinstance(item.get("brief"), dict) else build_anti_yolo_brief(item)
         ep = f" [{item['epic']}]" if item.get("epic") else ""
         badge = _format_risk_badge(brief)
-        lines.append(f"  [{item['category']}] {item['id']}{ep}{badge}: {item['title']}")
+        safe_title = _sanitize_brief_text(item.get("title") or item.get("id") or "", max_len=200)
+        lines.append(f"  [{item['category']}] {item['id']}{ep}{badge}: {safe_title}")
         for ctx_line in (brief.get("context_lines") or [])[:2]:
             lines.append(f"    {ctx_line}")
         rec = str(brief.get("recommendation") or "").strip()
@@ -2345,7 +2536,7 @@ def register_attention_subparser(subparsers: Any) -> Any:
     p.add_argument(
         "--action",
         default=None,
-        choices=("ack", "resolve", "answer", "reply", "custom", "approve", "deny", "drop", "defer"),
+        choices=("ack", "resolve", "answer", "reply", "custom", "approve", "deny", "drop", "defer", "hold"),
         help="explicit resolution action (use 'custom' with --note for a 3rd-option reply)",
     )
     p.add_argument("--category", default=None, choices=ATTENTION_CATEGORIES, help="optional category hint for --ack/--resolve")
