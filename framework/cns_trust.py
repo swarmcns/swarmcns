@@ -1802,7 +1802,9 @@ def _parse_toml_mcp_servers_fallback(txt: str) -> dict[str, dict[str, Any]] | No
             arr_parts = _split_toml_table_path(line[2:-2])
             if arr_parts is None:
                 return None
-            if arr_parts[0] == "mcp_servers":
+            if arr_parts[0] == "mcp_servers" or any(
+                p.strip().lower() in _TOML_FORBIDDEN_OUTER_KEYS for p in arr_parts
+            ):
                 return None
             cur_section_kind = "other"
             cur_target = None
@@ -1837,21 +1839,24 @@ def _parse_toml_mcp_servers_fallback(txt: str) -> dict[str, dict[str, Any]] | No
                 else:
                     return None
             else:
+                if any(p.strip().lower() in _TOML_FORBIDDEN_OUTER_KEYS for p in parts):
+                    return None
                 cur_section_kind = "other"
                 cur_target = None
             continue
 
-        if cur_section_kind is None:
-            seg = _parse_toml_key_segment(line, 0)
-            if seg is not None:
-                k_low = seg[0].strip().lower()
-                if k_low == "mcp_servers" or k_low in _TOML_FORBIDDEN_OUTER_KEYS:
-                    return None
-            continue
-
-        if cur_section_kind == "other":
-            seg = _parse_toml_key_segment(line, 0)
-            if seg is not None and seg[0].strip().lower() in _TOML_FORBIDDEN_OUTER_KEYS:
+        if cur_section_kind in (None, "other"):
+            if "=" not in line:
+                return None
+            lhs, rhs = line.split("=", 1)
+            lhs_parts = _split_toml_table_path(lhs.strip())
+            if not lhs_parts:
+                return None
+            if cur_section_kind is None and lhs_parts[0].strip().lower() == "mcp_servers":
+                return None
+            if any(p.strip().lower() in _TOML_FORBIDDEN_OUTER_KEYS for p in lhs_parts):
+                return None
+            if _parse_toml_value(rhs.strip()) is _TOML_PARSE_BAD:
                 return None
             continue
 
@@ -1934,6 +1939,8 @@ def _toml_mcp_servers_are_trusted_self(
             if bearer_env is not None and (
                 not isinstance(bearer_env, str) or not _ENV_VAR_NAME_RE.fullmatch(bearer_env.strip())
             ):
+                return False
+            if not all(_is_valid_mcp_timeout_sec(srv_cfg[k]) for k in _BENIGN_MCP_TIMEOUT_KEYS if k in srv_cfg):
                 return False
             continue
         return False

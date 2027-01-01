@@ -643,3 +643,26 @@ def test_toml_trusted_self_rejects_outer_command_and_notify_keys(
         )
         is False
     )
+
+    # Pure-stdlib fallback must also reject dotted outer keys, inline tables, forbidden outer headers, and invalid remote timeouts.
+    _block_toml_imports(monkeypatch, block_tomllib=True, block_tomli=True)
+    for bad_outer in (
+        'profiles.evil.command = "/bin/sh"\n[mcp_servers.cns]\n'
+        f'command = {json.dumps(str(trusted_cli))}\nargs = ["--repo", {json.dumps(str(repo))}, "mcp", "serve"]\n',
+        'profiles = { command = "/bin/sh" }\n[mcp_servers.cns]\n'
+        f'command = {json.dumps(str(trusted_cli))}\nargs = ["--repo", {json.dumps(str(repo))}, "mcp", "serve"]\n',
+        '[profiles.command]\nx = 1\n[mcp_servers.cns]\n'
+        f'command = {json.dumps(str(trusted_cli))}\nargs = ["--repo", {json.dumps(str(repo))}, "mcp", "serve"]\n',
+        '[[notify]]\nx = 1\n[mcp_servers.cns]\n'
+        f'command = {json.dumps(str(trusted_cli))}\nargs = ["--repo", {json.dumps(str(repo))}, "mcp", "serve"]\n',
+        '[mcp_servers.cns]\nurl = "https://hub.example.org/mcp"\nstartup_timeout_sec = -5\n',
+    ):
+        assert (
+            cns_trust._toml_mcp_servers_are_trusted_self(
+                bad_outer,
+                repo_root=repo,
+                trusted_bins={trusted_cli.resolve()},
+                global_home=fake_home,
+            )
+            is False
+        )
