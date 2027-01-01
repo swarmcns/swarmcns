@@ -4,6 +4,8 @@ description: Read-only SwarmCNS pulse — active epics X/Y done, remaining tasks
 
 # /cns-status — Read-Only SwarmCNS Pulse
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 Optional filter/scope: `$ARGUMENTS`
 
 Strictly read-only — do not modify files or claim cards.
@@ -11,13 +13,13 @@ Strictly read-only — do not modify files or claim cards.
 1. Read `specs/CNS_HOME.md` and each active epic's `_cns/STATE.md`.
 2. Run:
    ```sh
-   python3 cns/epic.py board status
-   python3 cns/epic.py ready --epic <EPIC_DIR>
-   python3 cns/epic.py inbox list --epic <EPIC_DIR>
-   python3 cns/epic.py worktree list
-   python3 cns/epic.py board presence
-   python3 cns/epic.py board read --for coordinator --unread
-   python3 cns/epic.py stale --check-backlog
+   cns board status
+   cns ready --epic <EPIC_DIR>
+   cns inbox list --epic <EPIC_DIR>
+   cns worktree list
+   cns board presence
+   cns board read --for coordinator --unread
+   cns stale --check-backlog
    ```
 3. Summarize concisely:
    - Active epics (`X/Y` done, gate, remaining tasks)

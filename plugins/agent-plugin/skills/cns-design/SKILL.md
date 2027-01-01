@@ -6,6 +6,8 @@ license: Apache-2.0
 
 # /cns-design — Rigorous Multi-Critic Design Loop
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 Design, simplify, or audit a UI, workflow, API/schema, or existing surface with zero ceremony bloat.
 
 ## Step 0a — Anti-Bloat Triage Gate
@@ -22,7 +24,7 @@ Pick the blueprint that matches the ask before running the loop:
 | :--- | :--- | :--- |
 | One agreed design to refine and ship | `rigorous-design-loop` | Steps 0b–3 below |
 | Audit or simplify an existing system or surface | `system-redesign-audit` | Read-only audit, no alternatives |
-| **Compare several visual directions, overhaul an IA, or pick a look before building** | **`design-direction-sprint`** (or `design-to-delivery` to continue through build and hardening) | `python3 cns/epic.py blueprint apply design-direction-sprint --epic <EPIC_DIR> --var product="<product>" --var surface="<surface>"` |
+| **Compare several visual directions, overhaul an IA, or pick a look before building** | **`design-direction-sprint`** (or `design-to-delivery` to continue through build and hardening) | `cns blueprint apply design-direction-sprint --epic <EPIC_DIR> --var product="<product>" --var surface="<surface>"` |
 
 `design-direction-sprint` runs Stage S1 (precedent lookup, code-grounded IA noise audit, offline direction portfolio, independent visual QA), stops at a **human direction pick**, then Stage S1b weaves the chosen direction app-wide (`include_app_wide_spine=true`). No production code changes before the pick.
 

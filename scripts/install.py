@@ -880,6 +880,36 @@ def _ast_load_str_constant(rel_path: str, var_name: str) -> str:
     raise RuntimeError(f"Could not extract string constant {var_name} from {rel_path}")
 
 
+def _claude_agents_shadow_warning(destination: Path) -> str | None:
+    """Return a C-01 warning when ``destination`` has ``CLAUDE.md`` alongside ``AGENTS.md`` without ``@AGENTS.md``."""
+    try:
+        dest = destination.resolve()
+        agents_path = dest / "AGENTS.md"
+        if not agents_path.is_file() or agents_path.is_symlink():
+            return None
+        claude_path = dest / "CLAUDE.md"
+        if not claude_path.is_file() or claude_path.is_symlink():
+            return None
+        text = claude_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    in_fence = False
+    for raw in text.splitlines():
+        s = raw.lstrip()
+        if s.startswith("```") or s.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if re.search(r"(?:^|\s)@(?:\./)?AGENTS\.md\b", raw):
+            return None
+    return (
+        "WARNING: CLAUDE.md exists alongside AGENTS.md without '@AGENTS.md'. "
+        "Claude Code shadows repository AGENTS.md when '@AGENTS.md' is missing; "
+        "add '@AGENTS.md' on line 1 of CLAUDE.md so shared rules load cleanly."
+    )
+
+
 def _refresh_vendored_rule_blocks(destination: Path, *, runtime_rel: str = "cns") -> list[str]:
     """Refresh valid managed ``<!-- cns:start..end -->`` blocks in ``destination`` to the vendored snippet."""
     import cns_clients  # noqa: PLC0415
@@ -1307,6 +1337,7 @@ def upgrade(
         'preserved': preserved,
         'preserved_rules': preserved_rules,
         'unassigned_in_progress': unassigned_in_progress,
+        'warnings': ([w] if (w := _claude_agents_shadow_warning(destination)) else []),
         'manifest': manifest_path,
     }
 
@@ -1644,6 +1675,8 @@ if __name__ == '__main__':
                 f"{len(res['updated'])} updated{pruned_tag}{rules_tag}, "
                 f"{len(res['preserved'])} project files preserved ({', '.join(res['preserved']) or 'none'})."
             )
+            for warning in res.get('warnings') or ():
+                print(warning)
             unassigned_list = res.get('unassigned_in_progress') or []
             if unassigned_list:
                 preview = ", ".join(
@@ -1755,6 +1788,9 @@ if __name__ == '__main__':
             dest_resolved = Path(args.destination).expanduser().resolve()
             if not any((p / '.git').exists() for p in (dest_resolved, *dest_resolved.parents)):
                 print('WARNING: Target directory is not inside a Git repository. SwarmCNS requires Git—run `git init` before using SwarmCNS in production.')
+            shadow_warn = _claude_agents_shadow_warning(dest_resolved)
+            if shadow_warn:
+                print(shadow_warn)
             try:
                 import cns_doctor  # noqa: E402
                 print(cns_doctor.OPTIONAL_AUTOMATION_TIP)

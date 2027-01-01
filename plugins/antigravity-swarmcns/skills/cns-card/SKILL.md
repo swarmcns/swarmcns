@@ -6,6 +6,8 @@ license: Apache-2.0
 
 # /cns-card — Fast Plumbing, Smart Thinking
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 Eliminate mechanical wheel-spinning (Python-env hunting, repo-wide test greps, multi-call ID/render/validate loops) with ONE `< 3s` `epic.py new --auto-id` call, while keeping real engineering thought sharp.
 
 ## 1. Pick Mode & Visibility (`repo_posture`)
@@ -31,9 +33,9 @@ Eliminate mechanical wheel-spinning (Python-env hunting, repo-wide test greps, m
 ## 4. Create Card(s) in One Command
 
 ```sh
-python3 cns/epic.py new --private --auto-id --title "<concise title>" --scope "<scope>" --acceptance "<done check>" --json
-python3 cns/epic.py new --epic <EPIC_DIR> --auto-id --stage S1 --title "<concise title>" --depends-on <IDS...> --owns-paths <PATHS...> --scope "<scope>" --acceptance "<done check>" --json
-python3 cns/epic.py new --private --auto-id --batch-json '[{"title":"Item A","scope":"..."},{"title":"Item B","scope":"..."}]' --json
+cns new --private --auto-id --title "<concise title>" --scope "<scope>" --acceptance "<done check>" --json
+cns new --epic <EPIC_DIR> --auto-id --stage S1 --title "<concise title>" --depends-on <IDS...> --owns-paths <PATHS...> --scope "<scope>" --acceptance "<done check>" --json
+cns new --private --auto-id --batch-json '[{"title":"Item A","scope":"..."},{"title":"Item B","scope":"..."}]' --json
 ```
 
 Cross-repo 1-liners (default `< 1s` fast-file on every stream; `--epic` optional, never auto-picks a `status: complete` epic):

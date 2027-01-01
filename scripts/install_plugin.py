@@ -606,6 +606,28 @@ def _detect_global_mcp_registration(
     return None
 
 
+def _claude_agents_shadow_warning(repo_root: Path | None) -> str | None:
+    """Return a C-01 warning when ``repo_root`` has ``CLAUDE.md`` alongside ``AGENTS.md`` without ``@AGENTS.md``."""
+    if repo_root is None:
+        return None
+    try:
+        resolved = repo_root.resolve()
+        agents_path = resolved / "AGENTS.md"
+        if not agents_path.is_file() or agents_path.is_symlink():
+            return None
+        claude_path = resolved / "CLAUDE.md"
+        if claude_path.is_file() and not claude_path.is_symlink():
+            text = claude_path.read_text(encoding="utf-8", errors="replace")
+            if not _has_agents_md_import_line(text):
+                return (
+                    "CLAUDE.md already exists alongside AGENTS.md without '@AGENTS.md'; "
+                    "existing rules were preserved, but add '@AGENTS.md' on line 1 so shared rules are not shadowed."
+                )
+    except OSError:
+        return None
+    return None
+
+
 def _has_agents_md_import_line(text: str) -> bool:
     in_fence = False
     for raw in text.splitlines():
@@ -801,11 +823,13 @@ def _plan_target_files(
             )
         else:
             mcp_add_repo = f" --repo {repo_root.resolve()}" if repo_root is not None else ""
-            mcp_add_prof = eff_profile or "readonly"
+            _, _, eff_mcp_args = _extract_mcp_server_entry(mcp_bytes)
+            extracted_prof = _extract_profile_from_args(eff_mcp_args)
+            mcp_add_prof = eff_profile or (extracted_prof if extracted_prof not in ("default", "unknown") else "readonly")
             mcp_step = (
                 f"Register MCP via `.mcp.json`, `~/.claude.json`, or "
                 f"`claude mcp add {eff_server_name} -- {resolved_cli_path} mcp serve{mcp_add_repo} --profile {mcp_add_prof}` "
-                f"(snippet: `{install_dir / 'cns-mcp.snippet.json'}`)."
+                f"(snippet: `{install_dir / 'cns-mcp.snippet.json'}`; repo-scoped default is `readonly` — pass `--profile core` to match `cns mcp config` or `--profile cos` for full CoS workflows)."
             )
         next_steps = [
             mcp_step,
@@ -995,11 +1019,10 @@ def apply_repo_rule_for_target(
             if has_agents:
                 if not existing:
                     new_text = "@AGENTS.md\n\n" + new_text.lstrip("\n")
-                elif not _has_agents_md_import_line(existing):
-                    warnings.append(
-                        "CLAUDE.md already exists alongside AGENTS.md without '@AGENTS.md'; "
-                        "existing rules were preserved, but add '@AGENTS.md' on line 1 so shared rules are not shadowed."
-                    )
+                else:
+                    shadow_warn = _claude_agents_shadow_warning(resolved_repo)
+                    if shadow_warn:
+                        warnings.append(shadow_warn)
 
     if not dry_run:
         _atomic_write_bytes(dest, new_text.encode("utf-8"), mode=0o644)
@@ -1225,6 +1248,11 @@ def install_plugin(
             ],
         }
 
+    install_warnings: list[str] = []
+    shadow_warn = _claude_agents_shadow_warning(eff_repo)
+    if shadow_warn:
+        install_warnings.append(shadow_warn)
+
     if dry_run:
         return {
             "ok": True,
@@ -1240,6 +1268,7 @@ def install_plugin(
             "global_cli_path": str(global_cli_path),
             "global_cli_installed": global_cli_installed,
             "global_cli_hint": global_cli_hint,
+            "warnings": install_warnings,
             "message": f"Dry run: would write {len(planned_paths)} file(s) for target '{target}' into {install_dir}.",
             "next_steps": next_steps,
         }
@@ -1262,6 +1291,7 @@ def install_plugin(
         "global_cli_path": str(global_cli_path),
         "global_cli_installed": global_cli_installed,
         "global_cli_hint": global_cli_hint,
+        "warnings": install_warnings,
         "activation_matrix": build_activation_matrix(target, prefix=resolved_prefix, repo_root=eff_repo),
         "message": f"{status.capitalize()} SwarmCNS v{version} bundle for target '{target}' at {install_dir}.",
         "next_steps": next_steps,
@@ -1640,7 +1670,10 @@ def main(argv: list[str] | None = None) -> int:
             result["repo_rule"] = repo_rule_res
             result.setdefault("files", []).append(repo_rule_res["rule_file"])
             if repo_rule_res.get("warnings"):
-                result.setdefault("warnings", []).extend(repo_rule_res["warnings"])
+                existing_warnings = result.setdefault("warnings", [])
+                for w in repo_rule_res["warnings"]:
+                    if w not in existing_warnings:
+                        existing_warnings.append(w)
             # Refresh activation matrix after repo rule wiring
             result["activation_matrix"] = build_activation_matrix(
                 args.target,
@@ -1672,6 +1705,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {prefix_tag} {file_path}", file=stream)
         if result["global_cli_hint"]:
             print(f"\nHint: {result['global_cli_hint']}", file=stream)
+        if result.get("warnings"):
+            print("\nWarnings:", file=stream)
+            for warning in result["warnings"]:
+                print(f"  - WARNING: {warning}", file=stream)
         if result["next_steps"]:
             print("\nNext steps:", file=stream)
             for step in result["next_steps"]:

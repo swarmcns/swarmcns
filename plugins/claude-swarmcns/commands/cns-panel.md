@@ -5,6 +5,8 @@ license: Apache-2.0
 
 # /cns-panel — Multi-Round Dialectical Panel
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 Topic, format, or roster (optional): `$ARGUMENTS`
 
 1. **Compose the panel (`>= 3` members, default `5`, or as many as desired) + Moderator chair:**
@@ -17,8 +19,8 @@ Topic, format, or roster (optional): `$ARGUMENTS`
    - The **Moderator** enforces **equal turn-taking**, **100% answered questions** (zero dropped threads), healthy dialectic, and drives the panel to a **binding conclusion, summary, and durable documentation** (consensus or binding ruling preserving minority dissents).
 3. **Persist durable output (when inside an SwarmCNS epic):**
    ```sh
-   python3 cns/epic.py blueprint apply dialectical-panel --epic <EPIC_DIR> --var topic="<topic>"
-   python3 cns/epic.py new --epic <EPIC_DIR> --auto-id --template dialectical-panel --var topic="<topic>"
-   python3 cns/epic.py render --epic <EPIC_DIR>
+   cns blueprint apply dialectical-panel --epic <EPIC_DIR> --var topic="<topic>"
+   cns new --epic <EPIC_DIR> --auto-id --template dialectical-panel --var topic="<topic>"
+   cns render --epic <EPIC_DIR>
    ```
    *(Substitute `framework/epic.py` inside the SwarmCNS source repo.)*

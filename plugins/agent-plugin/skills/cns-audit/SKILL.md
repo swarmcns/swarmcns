@@ -6,6 +6,8 @@ license: Apache-2.0
 
 # /cns-audit — Cold Read-Only Cross-Seam & Align Audit
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 Perform a zero-edit, cold read-only audit of code, specs, and verification evidence before closing an epic or shipping.
 
 ## 1. Rehydrate Ground Truth
@@ -18,9 +20,9 @@ Read:
 ## 2. Run Mechanical & Cross-Seam Checks
 
 ```sh
-python3 cns/epic.py orchestrator skeptic --solo --epic <EPIC_DIR>
-python3 cns/epic.py stale --strict --check-backlog
-python3 cns/epic.py check-privacy --strict
+cns orchestrator skeptic --solo --epic <EPIC_DIR>
+cns stale --strict --check-backlog
+cns check-privacy --strict
 ```
 Audit subsystem seams (CLI <-> core <-> MCP <-> Dashboard API <-> Frontend JS <-> exporters/installers):
 - Contract drift, stale caches, missing auth/CSRF/path-containment guards, silent fallbacks, and unverified evidence.

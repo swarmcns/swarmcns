@@ -6,6 +6,8 @@ license: Apache-2.0
 
 # /cns-status — Read-Only SwarmCNS Pulse
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 Inspect live SwarmCNS repository status without modifying any files or claiming cards.
 
 ## 1. Read Live State
@@ -13,13 +15,13 @@ Inspect live SwarmCNS repository status without modifying any files or claiming 
 1. Read `specs/CNS_HOME.md` and each active epic's `_cns/STATE.md`.
 2. Run read-only SwarmCNS status commands:
    ```sh
-   python3 cns/epic.py board status
-   python3 cns/epic.py ready --epic <EPIC_DIR>
-   python3 cns/epic.py inbox list --epic <EPIC_DIR>
-   python3 cns/epic.py worktree list
-   python3 cns/epic.py board presence
-   python3 cns/epic.py board read --for coordinator --unread
-   python3 cns/epic.py stale --check-backlog
+   cns board status
+   cns ready --epic <EPIC_DIR>
+   cns inbox list --epic <EPIC_DIR>
+   cns worktree list
+   cns board presence
+   cns board read --for coordinator --unread
+   cns stale --check-backlog
    ```
    *(Use `~/.cns/bin/cns --repo <path> ...` for external/`multi_user` repos, or `framework/epic.py` inside the SwarmCNS source repo.)*
 

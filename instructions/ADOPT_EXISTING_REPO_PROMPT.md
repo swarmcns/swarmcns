@@ -56,5 +56,5 @@ Present a concise, actionable onboarding plan covering:
 3. Initialize the approved epics (`cns/epic.py init`), create the approved cards (`cns/epic.py new`) pointing `spec:` at existing docs where applicable, record any major standing architectural decisions in `_cns/DECISIONS.md`, and create a short `specs/CNS_HOME.md`.
 4. Wire the localized SwarmCNS rules pointer into `AGENTS.md` / `CLAUDE.md` / `.cursor/rules/`.
 5. Run `cns/epic.py checkpoint --epic <EPIC_DIR>` on every created epic and confirm `validate --strict: OK` with zero errors.
-6. Build a quick verification snapshot (`cns/epic.py site build --out .cns-site`), **remind me to start (or restart if already running, then hard-reload the browser tab) the SwarmCNS web Dashboard server**, and print the exact launch command (`python3 cns/epic.py site serve --writable --port 8765`) inside its own fenced code block.
+6. Build a quick verification snapshot (`cns site build --out .cns-site`), **remind me to start (or restart if already running, then hard-reload the browser tab) the SwarmCNS web Dashboard server**, and print the exact launch command (resolve CLI via `tool_path` in `cns/cns_repo_config.yaml` -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback, e.g. `cns site serve --writable --port 8765`) inside its own fenced code block.
 ```

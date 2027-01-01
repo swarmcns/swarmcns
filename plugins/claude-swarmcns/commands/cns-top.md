@@ -4,12 +4,14 @@ description: Capture live SwarmCNS fleet snapshot (cns top --once) and FinOps le
 
 # /cns-top — Live Fleet & FinOps Control Room
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 Optional filter/flag: `$ARGUMENTS`
 
 1. Run the pure-stdlib terminal cockpit snapshot and FinOps leaderboard:
    ```sh
-   python3 cns/epic.py top --once --plain
-   python3 cns/epic.py usage leaderboard
+   cns top --once --plain
+   cns usage leaderboard
    ```
    *(Or `cns top --once --plain` and `cns usage leaderboard` if `eos` is on `PATH`; pass `--json` for structured parsing or `--share-card` for a public-safe summary.)*
 2. Summarize concisely in chat:

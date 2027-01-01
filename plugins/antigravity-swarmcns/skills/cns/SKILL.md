@@ -6,6 +6,8 @@ license: Apache-2.0
 
 # /cns — Smart SwarmCNS Cockpit
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 Run SwarmCNS state detection and either onboard the repository or execute under SwarmCNS discipline.
 
 ## 1. Detect Repository SwarmCNS State
@@ -24,15 +26,15 @@ Read live Markdown state before acting (never rely on chat memory):
 
 1. Check pause/board state and unread directives:
    ```sh
-   python3 cns/epic.py board status
-   python3 cns/epic.py board presence
+   cns board status
+   cns board presence
    ```
    *(Substitute `framework/epic.py` inside SwarmCNS itself, or `~/.cns/bin/cns --repo <path> ...` for external/`multi_user` repos.)*
 2. Read `specs/CNS_HOME.md`, the active epic's `_cns/STATE.md`, `_cns/OWNER_INBOX.md`, and append-only `_cns/DECISIONS.md`.
 3. Inspect ready cards and worktrees:
    ```sh
-   python3 cns/epic.py ready --epic <EPIC_DIR>
-   python3 cns/epic.py worktree list
+   cns ready --epic <EPIC_DIR>
+   cns worktree list
    ```
 
 ## 3. Execute or Report

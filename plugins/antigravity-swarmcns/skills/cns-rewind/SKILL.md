@@ -6,19 +6,21 @@ license: Apache-2.0
 
 # /cns-rewind — Archive-Before-Reset Card Rollback
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 Safely roll back a stuck or failed claimed card while preserving attempt artifacts and secret-redacted Negative Memory.
 
 ## 1. Inspect Current Card & Worktree State
 
 ```sh
-python3 cns/epic.py worktree list
-python3 cns/epic.py diff <CARD_ID> --epic <EPIC_DIR>
+cns worktree list
+cns diff <CARD_ID> --epic <EPIC_DIR>
 ```
 
 ## 2. Rewind Cleanly (Never Use Blind `git clean`)
 
 ```sh
-python3 cns/epic.py rewind <CARD_ID> --epic <EPIC_DIR> --reason "<concise failure summary>" --failure-category <test_failure|timeout|manual_rewind>
+cns rewind <CARD_ID> --epic <EPIC_DIR> --reason "<concise failure summary>" --failure-category <test_failure|timeout|manual_rewind>
 ```
 What `epic.py rewind` guarantees:
 - Archives bounded patches, diffs, verify log tails, and count-only diffstats to `.cns-local/attempts/<EPIC>/<CARD>/epoch_<N>.{json,patch}` (`0600`) **before** resetting.

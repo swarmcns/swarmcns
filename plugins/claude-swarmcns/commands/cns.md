@@ -4,16 +4,18 @@ description: Smart SwarmCNS cockpit — onboard new repos with cns init or rehyd
 
 # /cns — Smart SwarmCNS Cockpit
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 User goal / context (optional): `$ARGUMENTS`
 
 1. **Detect SwarmCNS state:** Check whether `specs/CNS_HOME.md` and `cns/epic.py` (or `framework/epic.py` inside the SwarmCNS source repo) exist.
    - If missing: preview non-destructive onboarding with `cns init --dry-run` (or `uvx swarmcns init --dry-run`) and confirm before running `cns init`.
 2. **Rehydrate live state:** Read `specs/CNS_HOME.md`, the active epic's `_cns/STATE.md`, `_cns/OWNER_INBOX.md`, and append-only `_cns/DECISIONS.md`. Run:
    ```sh
-   python3 cns/epic.py board status
-   python3 cns/epic.py board presence
-   python3 cns/epic.py ready --epic <EPIC_DIR>
-   python3 cns/epic.py worktree list
+   cns board status
+   cns board presence
+   cns ready --epic <EPIC_DIR>
+   cns worktree list
    ```
    *(Substitute `framework/epic.py` inside SwarmCNS itself, or `~/.cns/bin/cns --repo <path> ...` for external/`multi_user` repos.)*
 3. **Act or summarize:**

@@ -6,6 +6,8 @@ license: Apache-2.0
 
 # /cns-panel — Multi-Round Dialectical Panel
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 Convene a structured multi-round Dialectical Panel directly in chat, during design, or inside active epic development.
 
 ## 1. Panel Composition & Archetypes (`>= 3` Members, Default `5`)
@@ -40,10 +42,10 @@ The **Moderator** chair enforces:
 
 When inside an SwarmCNS epic (substitute `framework/epic.py` inside the SwarmCNS source repo):
 ```sh
-python3 cns/epic.py blueprint apply dialectical-panel --epic <EPIC_DIR> --var topic="<topic>"
+cns blueprint apply dialectical-panel --epic <EPIC_DIR> --var topic="<topic>"
 ```
 Or for a single spike card:
 ```sh
-python3 cns/epic.py new --epic <EPIC_DIR> --auto-id --template dialectical-panel --var topic="<topic>"
+cns new --epic <EPIC_DIR> --auto-id --template dialectical-panel --var topic="<topic>"
 ```
-Record Panel Notes, consensus/ruling, minority dissents, and recommended follow-on cards or `DEC-*` entries, then run `python3 cns/epic.py render --epic <EPIC_DIR>`.
+Record Panel Notes, consensus/ruling, minority dissents, and recommended follow-on cards or `DEC-*` entries, then run `cns render --epic <EPIC_DIR>`.

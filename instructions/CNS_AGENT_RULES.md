@@ -234,20 +234,20 @@ When running multiple concurrent agents — inside one tool (`/swarm`, `/teamwor
        3. **Skip orchestrator:** Let the swarms run standalone.
      - **Orchestrator Announce-on-Join Rule (`--role program-lead`):** Whenever a `--role program-lead` Orchestrator starts (especially mid-run after swarms are already active), on its very first turn it posts a high-priority announcement to `@all` via:
        ```sh
-       python3 cns/epic.py board post --from program-lead --role program-lead --to @all --priority high --kind directive --message "..."
+       cns board post --from program-lead --role program-lead --to @all --priority high --kind directive --message "..."
        ```
        announcing (a) that it is now live as Program Orchestrator, (b) which epics/sentinel chain it oversees, and (c) that active swarms and side chats should route escalations, gate completions, and uncommitted-file handoffs to `@program-lead` (which also immediately registers `program-lead` in `.cns-board/presence.json` for auto-discovery).
      - **Orchestrator First-Turn Dashboard Command (`--role program-lead`):** On its very first turn, a `--role program-lead` Orchestrator includes a copy-ready fenced code block showing how to launch the visual SwarmCNS Dashboard for both the current repo and Multi-Repo Portfolio mode:
        ```sh
-       # Current repository (writable Control Plane)
-       python3 cns/epic.py site serve --writable --port 8765
+       # Current repository (writable Control Plane; resolve via tool_path -> ~/.cns/bin/cns -> python3 cns/epic.py)
+       cns site serve --writable --port 8765
 
        # Multi-Repo Portfolio option
        ~/.cns/bin/cns site serve --repos <repo1> <repo2> --writable-repos <repo1> <repo2> --port 8765
        ```
      - **Acknowledge-on-Pickup (`@coordinator` & `@program-lead`):** Whenever `@coordinator` or `@program-lead` reads a new unread directive or handoff on `.cns-board/`, it replies on the board with a 1-line `--kind answer --reply-to <MSG-ID>` confirming receipt and target card/wave **and** briefly mentions picked-up directives in its next visible chat milestone update so the human sees confirmation in both chat and the Dashboard:
        ```sh
-       python3 cns/epic.py board post --from program-lead --role program-lead --to @owner --kind answer --reply-to MSG-20261206-120102-a1b2c3 --message "Ack: picked up directive for Wave 2 / S2-01."
+       cns board post --from program-lead --role program-lead --to @owner --kind answer --reply-to MSG-20261206-120102-a1b2c3 --message "Ack: picked up directive for Wave 2 / S2-01."
        ```
      - **Bidirectional Chat <-> Dashboard Mirroring (`--role program-lead`):**
        - *Orchestrator -> Dashboard (`@owner`):* Whenever a `--role program-lead` Orchestrator posts a milestone update, blocker, or decision request in chat, mirror a concise summary to `@owner` on `.cns-board/` (`--kind note` or `--kind handoff` for FYI milestones; `--kind question` or `--kind escalation` for decisions needing a reply) so it appears live in the Dashboard `Direct to You (@owner)` inbox.
@@ -256,7 +256,7 @@ When running multiple concurrent agents — inside one tool (`/swarm`, `/teamwor
      - **Multi-User / Multi-Device Metaswarm 'State of Play' Rollups:** In multi-user or multi-device Metaswarms, on periodic check-ins (after `epic.py board sync` when remote refs exist, and only when relevant updates occurred), a `--role program-lead` Orchestrator delivers a concise, attributed **"Running State of Play"** in chat (mirrored to the Dashboard) attributing every update clearly by `@user`, device/host, swarm/tool, epic, and card — highlighting cross-user dependencies, handoffs, blocks, and pending approvals while strictly preserving SwarmCNS zero-trust fencing (informational status only; never auto-executing peer cards without local consent).
      - **Reactive Zero-Token Wakeup (`epic.py board watch --wake-on-message`):** Instead of noisy LLM polling loops, `--role program-lead` Orchestrators and coordinators in non-hook IDEs or waiting, Sentinel-chained, or long-running `/swarm` chats run background `board watch --wake-on-message` (OS `kqueue`/`inotify` event-driven watcher with `stat()` fallback and live `presence.json` heartbeat; 0 LLM tokens, opt-in `shell=False` `--on-message <cmd>`) and speak in chat only when something relevant happens:
        ```sh
-       python3 cns/epic.py board watch --agent coordinator --epic <EPIC_ID> --wake-on-message --timeout 300
+       cns board watch --agent coordinator --epic <EPIC_ID> --wake-on-message --timeout 300
        ```
        Exits immediately with code **`12`** (`NEW_BOARD_MESSAGE`) when any unread message addressed to `--agent`, `--epic`, `@all`, or `@owner` arrives (excluding messages sent by `--agent` itself; supports `--json` and `--interval`), or exits **`0`** (`TIMEOUT`) when `--timeout` elapses for a quiet periodic stall/CI/State-of-Play check. Acknowledge handled messages race-free with `<CNS_DIR>/epic.py board ack --agent coordinator --up-to <MSG-ID>`.
      - **Zero overhead for single standalone swarms:** Do **not** offer a Program Orchestrator for 1 standalone swarm.

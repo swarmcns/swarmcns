@@ -6,6 +6,8 @@ license: Apache-2.0
 
 # /cns-autopilot — Bounded SwarmCNS Autopilot Control
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 *(100% opt-in — preserves Zero-Tax default when Autopilot is unconfigured. Substitute `framework/epic.py` inside the SwarmCNS source repo, or `~/.cns/bin/cns --repo <path>` for external/`multi_user` repos.)*
 
 Parse the requested sub-action (`status`, `report`, `dry-run <epic>`, `start <epic> [flags]`, `stop`, or interactive overview if empty).
@@ -14,12 +16,12 @@ Parse the requested sub-action (`status`, `report`, `dry-run <epic>`, `start <ep
 
 Run without mutating state:
 ```sh
-python3 cns/epic.py autopilot status --json
-python3 cns/epic.py autopilot report --since 24h --history 10 --json
-python3 cns/epic.py autopilot budget --json
-python3 cns/epic.py kill-switch status --json
-python3 cns/epic.py autopilot ledger --limit 5 --json
-python3 cns/epic.py board status
+cns autopilot status --json
+cns autopilot report --since 24h --history 10 --json
+cns autopilot budget --json
+cns kill-switch status --json
+cns autopilot ledger --limit 5 --json
+cns board status
 ```
 Summarize run state (`idle` / `running` / `paused_awaiting_human` / `stopped_breaker` / `kill_switch_active`), escalation tier (`Tier 0..3`), budget band (`green`/`amber`/`orange`/`red`) + USD spend, active workers, recent `ResultsLedger` wins/losses, any 4-part `why_stopped` / `what_succeeded` / `question_for_human` / `resume_command` handoff, and the exact next command.
 
@@ -27,9 +29,9 @@ Summarize run state (`idle` / `running` / `paused_awaiting_human` / `stopped_bre
 
 Preview eligibility, capability bounds, and gates without dispatching:
 ```sh
-python3 cns/epic.py ready --epic <EPIC_DIR> --score
-python3 cns/epic.py dispatch --epic <EPIC_DIR> --dry-run --json
-python3 cns/epic.py reflex eval --dry-run --json
+cns ready --epic <EPIC_DIR> --score
+cns dispatch --epic <EPIC_DIR> --dry-run --json
+cns reflex eval --dry-run --json
 ```
 Report eligible cards, shielded `awaiting:`/`INB-*`/`DEC-*` cards, effective profile/dials, and `gate_reason`. Mention `python3 examples/advanced-test-lab/run_lab.py --bench all --mode deterministic --json` for a `$0` clean-room trial.
 
@@ -50,6 +52,6 @@ Report eligible cards, shielded `awaiting:`/`INB-*`/`DEC-*` cards, effective pro
 
 Trigger deterministic halt, pause board, and archive dirty worktrees cleanly:
 ```sh
-python3 cns/epic.py kill-switch trigger --actor owner --reason "Stopped via /cns-autopilot stop" --grace-seconds 5.0 --json
+cns kill-switch trigger --actor owner --reason "Stopped via /cns-autopilot stop" --grace-seconds 5.0 --json
 ```
 Report stopped processes, archived attempts, and exact human resume commands (`kill-switch clear --unpause-board` or `kill-switch clear` + `board resume`).

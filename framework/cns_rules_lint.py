@@ -1267,7 +1267,8 @@ def check_cross_ide_rule_budgets(
             (claude_text and _has_agents_md_import(claude_text))
             or (claude_nested_text and _has_agents_md_import(claude_nested_text))
         )
-        if has_agents_import and agents_text is not None:
+        claude_absent = claude_text is None and claude_nested_text is None
+        if (has_agents_import or claude_absent) and agents_text is not None:
             cl_entries.append(("AGENTS.md", root / "AGENTS.md", root, False))
         cl_chars, cl_bytes, cl_files = _collect_bytes_and_chars(cl_entries)
         cl_limit = int(IDE_RULE_BUDGETS["claude"]["max_combined_chars"])
@@ -1289,7 +1290,7 @@ def check_cross_ide_rule_budgets(
                     code="RL-08",
                     severity="warning",
                     layer="L3_repo_contract",
-                    file="CLAUDE.md",
+                    file=cl_files[0][0] if cl_files else "CLAUDE.md",
                     line=1,
                     excerpt=f"Claude combined instructions {cl_chars:,} chars exceeds {cl_limit:,}-char limit",
                     summary="Combined Claude instructions exceed 40,000 characters and risk context dilution or eviction.",
@@ -1522,27 +1523,34 @@ def lint_repo_rules(
             if mentions_eos:
                 any_repo_mentions_eos = True
 
-    # C-01: Detect CLAUDE.md shadowing AGENTS.md without @AGENTS.md import
+    # C-01: Detect CLAUDE.md (or .claude/CLAUDE.md) shadowing AGENTS.md without @AGENTS.md import
     if _client_in_scope("claude"):
         agents_txt = _read_text_if_safe(root / "AGENTS.md", root)
         claude_txt = _read_text_if_safe(root / "CLAUDE.md", root)
-        if agents_txt is not None and claude_txt is not None and not _has_agents_md_import(claude_txt):
-            findings.append(
-                RuleLintFinding(
-                    code="RL-09",
-                    severity="info",
-                    layer="L3_repo_contract",
-                    file="CLAUDE.md",
-                    line=1,
-                    excerpt="CLAUDE.md exists alongside AGENTS.md without '@AGENTS.md'",
-                    summary="CLAUDE.md shadows repository AGENTS.md in Claude Code because '@AGENTS.md' is missing.",
-                    recommendation=(
-                        "Add '@AGENTS.md' on line 1 of CLAUDE.md so Claude Code loads the shared repository rules "
-                        "alongside Claude-specific instructions."
-                    ),
-                    client="claude",
+        claude_nested_txt = _read_text_if_safe(root / ".claude" / "CLAUDE.md", root)
+        if agents_txt is not None:
+            shadow_file: str | None = None
+            if claude_txt is not None and not _has_agents_md_import(claude_txt):
+                shadow_file = "CLAUDE.md"
+            elif claude_txt is None and claude_nested_txt is not None and not _has_agents_md_import(claude_nested_txt):
+                shadow_file = ".claude/CLAUDE.md"
+            if shadow_file is not None:
+                findings.append(
+                    RuleLintFinding(
+                        code="RL-09",
+                        severity="warning",
+                        layer="L3_repo_contract",
+                        file=shadow_file,
+                        line=1,
+                        excerpt=f"{shadow_file} exists alongside AGENTS.md without '@AGENTS.md'",
+                        summary=f"{shadow_file} shadows repository AGENTS.md in Claude Code because '@AGENTS.md' is missing.",
+                        recommendation=(
+                            f"Add '@AGENTS.md' on line 1 of {shadow_file} so Claude Code loads the shared repository rules "
+                            "alongside Claude-specific instructions."
+                        ),
+                        client="claude",
+                    )
                 )
-            )
 
     # Cross-IDE Rule Budget & Eviction Guard (§2.8)
     budget_res = check_cross_ide_rule_budgets(

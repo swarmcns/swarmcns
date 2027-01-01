@@ -6,6 +6,8 @@ license: Apache-2.0
 
 # /cns-plan — Plan Numbered SwarmCNS Epic & DAG
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 Convert a high-level goal into a numbered SwarmCNS epic with specs, DAG-wired cards, and strict validation.
 
 ## 1. Premise Interrogation (`/office-hours` Mode) & Unique Epic ID
@@ -15,7 +17,7 @@ For new product bets or ambiguous goals, run a brief `/office-hours` premise int
 ## 2. Bootstrap Epic & Write Specs
 
 ```sh
-python3 cns/epic.py init-epic --epic specs/EPIC_<EEE>_<XXX> --id EPIC_<EEE>_<XXX> --title "<title>" --scope "<1-line scope>"
+cns init-epic --epic specs/EPIC_<EEE>_<XXX> --id EPIC_<EEE>_<XXX> --title "<title>" --scope "<1-line scope>"
 ```
 1. Write `<EEE>_000_<XXX>_MASTER_ORCHESTRATION.md` (architecture, gates, scope; keep live card status only in `_cns/`).
 2. Write numbered child spec(s) `<EEE>_<NNN>_<XXX>_<NAME>.md` for distinct subsystems.
@@ -24,7 +26,7 @@ python3 cns/epic.py init-epic --epic specs/EPIC_<EEE>_<XXX> --id EPIC_<EEE>_<XXX
 
 Create compact, non-overlapping cards (or apply a blueprint via `epic.py blueprint apply <name> --epic specs/EPIC_<EEE>_<XXX>`):
 ```sh
-python3 cns/epic.py new <CARD_ID> --epic specs/EPIC_<EEE>_<XXX> --title "<title>" --stage <STAGE> --depends-on <IDS...> --owns-paths <PATHS...> --scope "<scope + acceptance>"
+cns new <CARD_ID> --epic specs/EPIC_<EEE>_<XXX> --title "<title>" --stage <STAGE> --depends-on <IDS...> --owns-paths <PATHS...> --scope "<scope + acceptance>"
 ```
 Ensure every card has explicit `depends_on`, disjoint `owns_paths`, and testable `## Acceptance` criteria.
 
@@ -33,7 +35,7 @@ Before locking cards into an Epic/Spec, check for `fast_filed: true` cards (**Fa
 ## 4. Render & Validate Strictly
 
 ```sh
-python3 cns/epic.py render --epic specs/EPIC_<EEE>_<XXX>
-python3 cns/epic.py validate --strict --epic specs/EPIC_<EEE>_<XXX>
+cns render --epic specs/EPIC_<EEE>_<XXX>
+cns validate --strict --epic specs/EPIC_<EEE>_<XXX>
 ```
 Update `specs/CNS_HOME.md` with the new epic pointer and summarize the DAG and first ready cards.

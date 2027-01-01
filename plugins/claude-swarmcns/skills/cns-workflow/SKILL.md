@@ -14,17 +14,17 @@ Use inside SwarmCNS-managed repos (`specs/CNS_HOME.md`, `<EPIC>/_cns/`, `cns/epi
 - **Wrong-Repo Stop Guard:** Verify `git rev-parse --show-toplevel` and `specs/CNS_HOME.md` match target repo/epic before editing.
 - Read pause state, handoff, epic `_cns/STATE.md`, append-only `_cns/DECISIONS.md` (`D-YYYYMMDD-NN`), and target card:
   ```sh
-  python3 cns/epic.py board status
-  python3 cns/epic.py brief <CARD_ID> --epic <EPIC_DIR>
+  cns board status
+  cns brief <CARD_ID> --epic <EPIC_DIR>
   ```
 
 ## 2. Claim, Verify, Release & Checkpoint
 Claim on primary checkout before editing or fanning out; verify via SHA-256 receipts; merge & test before `done`; checkpoint:
 ```sh
-python3 cns/epic.py claim <CARD_ID> --agent <agent-id> --epic <EPIC_DIR> --owns-paths <paths...>
-python3 cns/epic.py verify <CARD_ID> --epic <EPIC_DIR> -- pytest -q
-python3 cns/epic.py release <CARD_ID> --agent <agent-id> --status done --note "Verified" --epic <EPIC_DIR>
-python3 cns/epic.py checkpoint --epic <EPIC_DIR>
+cns claim <CARD_ID> --agent <agent-id> --epic <EPIC_DIR> --owns-paths <paths...>
+cns verify <CARD_ID> --epic <EPIC_DIR> -- pytest -q
+cns release <CARD_ID> --agent <agent-id> --status done --note "Verified" --epic <EPIC_DIR>
+cns checkpoint --epic <EPIC_DIR>
 ```
 Helpers: `promote`, `diff`, `cns guard check-cmd|freeze`, `cns skills context-bill --audit-bloat`, `cns preflight`, `cns rewind`. Never hand-write `_cns/work/*.md` — use `epic.py new`.
 
@@ -38,21 +38,21 @@ On **Fork in Current Folder** or **Fork in New Git Worktree**:
 ## 4. Direct-to-Live-Swarm Messaging & Reactive Watch
 Intra-swarm workers use their native IDE board; coordinators use `.cns-board/`. Steer directly rather than asking humans to copy-paste:
 ```sh
-python3 cns/epic.py board presence
-python3 cns/epic.py board post --to-epic <EPIC_ID> --priority high --kind directive --message "<update>"
+cns board presence
+cns board post --to-epic <EPIC_ID> --priority high --kind directive --message "<update>"
 ```
 `PreInvocation` checks `.cns-board/` each turn; on waiting, Sentinel-chained, long, or non-hook chats, run background OS-event (`kqueue`/`inotify` + `presence.json` heartbeat) watch and ack race-free:
 ```sh
-python3 cns/epic.py board read --for coordinator --unread
-python3 cns/epic.py board watch --agent coordinator --epic <EPIC_ID> --wake-on-message
-python3 cns/epic.py board ack --agent coordinator --up-to <MSG-ID>
+cns board read --for coordinator --unread
+cns board watch --agent coordinator --epic <EPIC_ID> --wake-on-message
+cns board ack --agent coordinator --up-to <MSG-ID>
 ```
 Offer `--role program-lead` only for 2+ concurrent or Sentinel-chained swarms; first turn posts `--from program-lead --role program-lead --to @all --priority high --kind directive`.
 
 ## 5. Pre-Push Gate & Unread-HOLD Barrier (Exit `12`)
 Run all 7 strict gates (`check-pr`, `stale --strict`, `gc --shipped`, `check-privacy`, `validate --strict`, `check-rules`, Unread-HOLD) in one call:
 ```sh
-python3 cns/epic.py ship-check --strict --json
+cns ship-check --strict --json
 ```
 Exits **`12`** when paused or unread `HOLD`/`directive` awaits (interactive override only). Re-run affected gates after post-verify edits; run `audit-public --strict` before public flip and `doctor --no-global --strict` for isolated diagnostics.
 

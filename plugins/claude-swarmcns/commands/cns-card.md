@@ -4,6 +4,8 @@ description: Fast Plumbing, Smart Thinking — create 1-N scoped or private Swar
 
 # /cns-card — Fast Plumbing, Smart Thinking
 
+**CLI resolution:** `tool_path` (`cns/cns_repo_config.yaml`) -> `~/.cns/bin/cns` -> `python3 cns/epic.py` fallback.
+
 Card request / details: `$ARGUMENTS`
 
 1. **Pick Mode & Visibility (`repo_posture`):**
@@ -14,7 +16,7 @@ Card request / details: `$ARGUMENTS`
 2. **Cross-repo 1-liners (default `< 1s` fast-file; `--epic` optional, never auto-picks a `status: complete` epic):** `cns card --repo <path> --title "..."` / `cns bug --repo <path> --title "..." --severity P0 --scope "..."`. Cards without `--acceptance`/`--spec` get `fast_filed: true` (**Fast-filed · Needs Triage**); clear with `epic.py triage <ID> --epic <EPIC_DIR> --acceptance "..."` or `epic.py promote`.
 3. **Create Card(s) in One `< 3s` Call (auto-assigns ID, renders `LEDGER.md`/`DAG.md`/`STATE.md`, and validates):**
    ```sh
-   python3 cns/epic.py new --private --auto-id --title "<concise title>" --scope "<scope>" --acceptance "<done check>" --json
-   python3 cns/epic.py new --epic <EPIC_DIR> --auto-id --stage <STAGE> --title "<concise title>" --depends-on <IDS...> --owns-paths <PATHS...> --scope "<scope>" --acceptance "<done check>" --json
-   python3 cns/epic.py new --private --auto-id --batch-json '[{"title":"Item A","scope":"..."}]' --json
+   cns new --private --auto-id --title "<concise title>" --scope "<scope>" --acceptance "<done check>" --json
+   cns new --epic <EPIC_DIR> --auto-id --stage <STAGE> --title "<concise title>" --depends-on <IDS...> --owns-paths <PATHS...> --scope "<scope>" --acceptance "<done check>" --json
+   cns new --private --auto-id --batch-json '[{"title":"Item A","scope":"..."}]' --json
    ```
