@@ -24155,6 +24155,14 @@ def _register_ambient_and_openapi_subparsers(
 
     _cns_att_sub.register_attention_subparser(sub)
 
+    import cns_recap as _cns_recap_sub  # noqa: PLC0415
+
+    _cns_recap_sub.register_recap_subparser(sub)
+
+    import cns_recall as _cns_recall_fs_sub  # noqa: PLC0415
+
+    _cns_recall_fs_sub.register_find_session_subparser(sub)
+
     oa_p = sub.add_parser("openapi", help="governed OpenAPI 3.x / Swagger 2.0 tool bridge (dry-run by default)")
     oa_sub = oa_p.add_subparsers(dest="openapi_cmd", required=True)
 
@@ -26650,6 +26658,8 @@ def build_parser(
     rc_p.add_argument("--graph-weight", dest="graph_weight", type=float, default=None, help="graph PPR blend weight in [0.0, 1.0]")
     rc_p.add_argument("--reviewed-only", dest="reviewed_only", action="store_true", help="exclude draft and unreviewed entries; return only reviewed hits")
     rc_p.add_argument("--federated", dest="federated", action="store_true", help="opt-in bounded federated recall across authorized peer repositories/enclaves")
+    rc_p.add_argument("--sessions", action="store_true", help="search chats and workstreams via privacy-partitioned local FTS5 (delegates to find-session)")
+    rc_p.add_argument("--rebuild", action="store_true", help="with --sessions: force rebuild of the local session index before searching")
     rc_p.add_argument("--exclude-private", dest="exclude_private", action="store_true", help="exclude private streams and private-policy cards")
     rc_p.add_argument("--scopes", default=None, help="comma-separated ScopeId filter (strictly intersects caller clearance; never widens)")
     rc_p.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
@@ -28097,6 +28107,10 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
     if cmd == "hooks":
         hact = str(getattr(args, "hooks_action", "") or "")
         return hact == "run" and not bool(getattr(args, "dry_run", False))
+    if cmd == "recap":
+        return False
+    if cmd == "find-session":
+        return bool(getattr(args, "rebuild", False))
     if cmd == "attention":
         return bool(getattr(args, "ack_id", None) or getattr(args, "resolve_id", None))
     if cmd == "openapi":
@@ -28952,6 +28966,14 @@ def _main_bound(
             import cns_attention as _cns_att_cli  # noqa: PLC0415
 
             return int(_cns_att_cli.cmd_attention(args, epic_mod=sys.modules[__name__]))
+        if args.cmd == "recap":
+            import cns_recap as _cns_recap_cli  # noqa: PLC0415
+
+            return int(_cns_recap_cli.cmd_recap(args, epic_mod=sys.modules[__name__]))
+        if args.cmd == "find-session":
+            import cns_recall as _cns_recall_fs_cli  # noqa: PLC0415
+
+            return int(_cns_recall_fs_cli.cmd_find_session(args, epic_mod_override=sys.modules[__name__]))
         if args.cmd == "openapi":
             return _handle_openapi_cmd(args, _resolve_cli_repo_root(getattr(args, "repo", None)))
         if args.cmd == "verify-roundtrip":
@@ -32860,10 +32882,33 @@ def _main_bound(
                 cand_ef = Path(str(epic_filt)).expanduser()
                 if cand_ef.exists() and (cns_config.has_epic_meta_dir(cand_ef) or cand_ef.name in ("_cns", "_eos")):
                     epic_filt = load_epic(cand_ef).name
+            want_sessions = bool(getattr(args, "sessions", False))
             want_consolidate = bool(getattr(args, "consolidate", False))
             want_backfill = bool(getattr(args, "backfill_hebbian", False))
             want_sync_hebbian = bool(getattr(args, "sync_hebbian", False))
             rc_query = getattr(args, "query", None)
+            if want_sessions:
+                try:
+                    fs_viewer = _cns_recall.resolve_viewer_context(
+                        exclude_private=bool(getattr(args, "exclude_private", False)),
+                        requested_scopes=getattr(args, "scopes", None),
+                        default_exclude_private=False,
+                    )
+                    fs_res = _cns_recall.find_sessions(
+                        rc_repo,
+                        str(rc_query or ""),
+                        limit=int(getattr(args, "limit", 10) or 10),
+                        viewer=fs_viewer,
+                        exclude_private=bool(getattr(args, "exclude_private", False)),
+                        rebuild=bool(getattr(args, "rebuild", False)),
+                    )
+                except (_cns_recall.RecallError, ValueError) as exc:
+                    raise CnsError(str(exc)) from exc
+                if args.as_json:
+                    print(json.dumps(fs_res, indent=2, ensure_ascii=False))
+                else:
+                    print(_cns_recall.format_session_finder_text(fs_res))
+                return 0
             if want_consolidate:
                 try:
                     eff_cmode = str(getattr(args, "consolidate_mode", "extractive") or "extractive")

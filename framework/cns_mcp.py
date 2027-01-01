@@ -15616,6 +15616,66 @@ def _tool_upstream_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
     return out
 
 
+def _tool_recap(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+    """Read-only <=20-line 5-section human context recap (PRIV-06 / ViewerContext isolated)."""
+    import cns_recap as _cns_recap  # noqa: PLC0415
+    import cns_storage as _cns_st  # noqa: PLC0415
+
+    exclude_private, gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
+    if exclude_private:
+        eff_viewer = _cns_st.ViewerContext.public_only(viewer_id=server.caller_identity or server.agent)
+    else:
+        eff_viewer = _resolve_server_viewer(
+            server, args, multi_user=sec_ctx["multi_user"], for_write=False
+        )
+
+    def _clean_opt_id(key: str) -> str | None:
+        raw = args.get(key)
+        if raw is None:
+            return None
+        val = str(raw).strip()
+        if not val:
+            return None
+        if "\x00" in val or ".." in val.replace("\\", "/").split("/"):
+            raise ValueError(f"{key} must not contain null bytes or '..' traversal")
+        return val
+
+    epic_id = _clean_opt_id("epic")
+    session_id = _clean_opt_id("session")
+    workstream_id = _clean_opt_id("workstream")
+    full = bool(args.get("full", False))
+    raw_max_lines = args.get("max_lines", _cns_recap.DEFAULT_MAX_LINES)
+    try:
+        max_lines = max(6, min(200, int(raw_max_lines)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_lines must be an integer between 6 and 200") from exc
+
+    recap = _cns_recap.build_human_recap(
+        server.repo_root,
+        epic=epic_id,
+        session=session_id,
+        workstream=workstream_id,
+        full=full,
+        max_lines=max_lines,
+        viewer=eff_viewer,
+        exclude_private=exclude_private,
+    )
+    payload: dict[str, Any] = {
+        **recap,
+        "read_only": True,
+        "gate_verdict": gate_verdict,
+        "outcome_state": "done",
+    }
+    if exclude_private:
+        payload.pop("repo_root", None)
+    out = _scrub_host_paths_obj(payload, server.repo_root)
+    if exclude_private:
+        priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
+        out = _scrub_private_obj_recursive(out, server.repo_root, priv_ids, priv_rels)
+    out["exclude_private"] = exclude_private
+    return out
+
+
 def _tool_attention_summary(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     """Read-only unified 5-category Owner Attention summary (PRIV-06 / ViewerContext aware)."""
     import cns_attention as _cns_att  # noqa: PLC0415
@@ -17259,6 +17319,50 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                 }
             ),
             handler=_tool_frontier_status,
+        ),
+        McpToolSpec(
+            name="cns_recap",
+            tier="read",
+            effect_class="read",
+            idempotent_hint=True,
+            open_world_hint=False,
+            description=(
+                "Return a <=20-line 5-section human context recap (Goal, Key Decisions & Settled Battles, "
+                "Open Questions & Critical Risks, Artifacts & Code Touched, Current Frontier / Exact Next Move) "
+                "for the repo, an epic, a session, or a workstream with strict PRIV-06 / ViewerContext non-oracle "
+                "isolation (read-only; core=20 remains frozen)."
+            ),
+            input_schema=_schema(
+                {
+                    "epic": {
+                        "type": "string",
+                        "description": "Optional epic ID to recap.",
+                    },
+                    "session": {
+                        "type": "string",
+                        "description": "Optional session ID or agent handle to recap.",
+                    },
+                    "workstream": {
+                        "type": "string",
+                        "description": "Optional workstream ID or name to recap.",
+                    },
+                    "full": {
+                        "type": "boolean",
+                        "description": "Expand full details beyond the default 20-line budget.",
+                    },
+                    "max_lines": {
+                        "type": "integer",
+                        "minimum": 6,
+                        "maximum": 200,
+                        "description": "Maximum non-empty lines for compact output (default 20).",
+                    },
+                    "exclude_private": {
+                        "type": "boolean",
+                        "description": "Exclude local_private epics, sessions, and decisions.",
+                    },
+                }
+            ),
+            handler=_tool_recap,
         ),
         McpToolSpec(
             name="cns_attention_summary",

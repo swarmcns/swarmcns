@@ -489,6 +489,22 @@ def _load_cns_nav_registry() -> Any | None:
         return None
 
 
+def _load_cns_recap() -> Any | None:
+    try:
+        import cns_recap as _mod
+        return _mod
+    except ImportError:  # pragma: no cover
+        return None
+
+
+def _load_cns_recall() -> Any | None:
+    try:
+        import cns_recall as _mod
+        return _mod
+    except ImportError:  # pragma: no cover
+        return None
+
+
 def _apply_allowlisted_chat_setting(
     ctx: "_RepoContext",
     action_id: str,
@@ -1363,6 +1379,7 @@ def build_overview_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         "orchestrator": src.get("orchestrator"),
         "orchestration": src.get("orchestration"),
         "community": src.get("community"),
+        "active_workstreams": list(src.get("active_workstreams") or [])[:10],
     }
     return overview
 
@@ -3383,6 +3400,10 @@ def render_site_html(
         "models_replicas_api": f"{prefix}/models/replicas" if is_live else None,
         "attention_api": f"{prefix}/attention" if is_live else None,
         "attention_resolve_api": f"{prefix}/attention/resolve" if is_write else None,
+        "recap_api": f"{prefix}/recap" if is_live else None,
+        "workstreams_api": f"{prefix}/workstreams" if is_live else None,
+        "session_find_api": f"{prefix}/sessions/find" if is_live else None,
+        "kanban_api": f"{prefix}/kanban.json" if is_live else None,
         "nav_registry_api": f"{prefix}/nav-registry" if is_live else None,
         "chat_apply_setting_api": f"{prefix}/chat/apply-setting" if is_write else None,
         "extension_tabs": _collect_extension_tabs_for_repo(meta.get("repo_root") or None) if is_live else [],
@@ -14511,6 +14532,377 @@ class _RepoContext:
         parts = [f"r:{self.repo_id}", f"v:{v_hash}", f"rs:{r_sig}", f"bs:{b_sig}", f"fs:{f_sig}"]
         return hashlib.sha256("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:24]
 
+    def _collect_overview_workstreams(self, eff_viewer: Any, eff_excl: bool) -> list[dict[str, Any]]:
+        """Collect compact active workstreams (capped <= 10) for /api/overview.json."""
+        recap_mod = _load_cns_recap()
+        if recap_mod is None:
+            return []
+        try:
+            res = recap_mod.collect_active_workstreams(
+                self.repo_root,
+                viewer=eff_viewer,
+                exclude_private=eff_excl,
+                limit=10,
+                epic_mod=self.epic_mod,
+            )
+            ws_list = res.get("workstreams") if isinstance(res, dict) else []
+            return list(ws_list or [])[:10]
+        except Exception as exc:  # noqa: BLE001
+            import logging as _logging  # noqa: PLC0415
+
+            _logging.getLogger(__name__).warning("overview active_workstreams collection failed: %s", exc)
+            return []
+
+    def _compute_kanban_sig(self, *, viewer: Any = None) -> str:
+        """Compute fast viewer-isolated cache signature for active-first ``/api/kanban.json``."""
+        eff_viewer, eff_excl = self._resolve_eff_viewer(viewer)
+        v_hash = str(eff_viewer.viewer_clearance_hash)
+        b_sig = self._compute_board_dir_sig(viewer=eff_viewer) or "none"
+        parts = [f"r:{self.repo_id}", f"v:{v_hash}", f"ex:{int(eff_excl)}", f"b:{b_sig}"]
+        iter_fn = getattr(self.epic_mod, "_iter_repo_epics_for_board", None)
+        epics_iter = []
+        if callable(iter_fn):
+            try:
+                epics_iter = list(iter_fn(self.repo_root, include_configured_streams=True))
+            except TypeError:
+                epics_iter = list(iter_fn(self.repo_root))
+            except Exception:  # noqa: BLE001
+                epics_iter = []
+        for ep in sorted(epics_iter, key=lambda e: str(getattr(e, "name", ""))):
+            ep_root = Path(getattr(ep, "root", ""))
+            meta_dir = cns_config.resolve_epic_meta_dir(ep_root)
+            for rel in ("EPIC.md", "work"):
+                tgt = meta_dir / rel
+                try:
+                    st = os.lstat(str(tgt))
+                    parts.append(f"{ep.name}/{rel}:{st.st_mtime_ns}:{st.st_size}")
+                except OSError:
+                    parts.append(f"{ep.name}/{rel}:missing")
+        return hashlib.sha256("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:24]
+
+    def get_kanban_entry(
+        self,
+        *,
+        force: bool = False,
+        viewer: Any = None,
+    ) -> dict[str, Any]:
+        """Build fast active-first viewer-isolated ``/api/kanban.json`` without indexing completed epics."""
+        terminal_epic_statuses = {
+            "complete", "completed", "done", "shipped", "archived", "cancelled", "canceled"
+        }
+        with cns_config.bind_repo_root(self.repo_root):
+            eff_viewer, eff_excl = self._resolve_eff_viewer(viewer)
+            req_clearance_hash = str(eff_viewer.viewer_clearance_hash)
+            kb_sig = f"{self._compute_kanban_sig(viewer=eff_viewer)}:{int(time.time() // 5)}"
+
+            def _compute_kanban_payload() -> dict[str, Any]:
+                streams_cfg: list[dict[str, Any]] = []
+                stream_by_id: dict[str, dict[str, Any]] = {}
+                try:
+                    sc = cns_config.load_streams_config(repo_root=self.repo_root)
+                    raw_streams = sc.get("streams") if isinstance(sc, dict) else []
+                    for st in raw_streams or []:
+                        if not isinstance(st, dict):
+                            continue
+                        sid = str(st.get("id") or "").strip()
+                        if not sid:
+                            continue
+                        st_vis = str(st.get("visibility") or "").strip().lower()
+                        st_scope = str(st.get("scope_id") or "").strip().lower()
+                        st_priv = bool(
+                            st.get("private") is True
+                            or st.get("is_private") is True
+                            or st_vis in ("local_private", "private", "restricted")
+                        )
+                        eff_st_scope = st_scope or ("local_private" if st_priv else (st_vis if st_vis in ("repo_private", "public") else "public"))
+                        if eff_excl and eff_st_scope != "public":
+                            continue
+                        if not eff_viewer.can_see(eff_st_scope):
+                            continue
+                        st_title = str(st.get("title") or st.get("name") or sid).strip()
+                        entry = {
+                            "id": sid,
+                            "title": st_title,
+                            "kind": str(st.get("kind") or "stream").strip(),
+                            "visibility": st_vis or eff_st_scope,
+                            "scope_id": eff_st_scope,
+                        }
+                        streams_cfg.append(entry)
+                        stream_by_id[sid] = entry
+                except Exception:  # noqa: BLE001
+                    pass
+
+                iter_fn = getattr(self.epic_mod, "_iter_repo_epics_for_board", None)
+                epics_iter: list[Any] = []
+                if callable(iter_fn):
+                    try:
+                        epics_iter = list(iter_fn(self.repo_root, include_configured_streams=True))
+                    except TypeError:
+                        epics_iter = list(iter_fn(self.repo_root))
+                    except Exception:  # noqa: BLE001
+                        epics_iter = []
+
+                active_epics: list[dict[str, Any]] = []
+                kanban_items: list[dict[str, Any]] = []
+                queue_revs: dict[str, str] = {}
+                root_res = self.repo_root.resolve()
+
+                for ep_ref in epics_iter:
+                    ep_root = Path(getattr(ep_ref, "root", "")).expanduser().resolve()
+                    if not ep_root.is_dir() or ep_root.is_symlink():
+                        continue
+                    try:
+                        rel_parts = {p.lower() for p in ep_root.relative_to(root_res).parts[:-1]}
+                    except ValueError:
+                        rel_parts = set()
+                    if rel_parts & {"complete", "archive", "archives"}:
+                        continue
+                    is_priv_ep = False
+                    try:
+                        if cns_privacy.is_epic_in_private_stream(self.repo_root, ep_root):
+                            is_priv_ep = True
+                    except Exception:  # noqa: BLE001
+                        is_priv_ep = True
+                    try:
+                        if cns_config._is_private_epic_root(ep_root, repo_root=self.repo_root):
+                            is_priv_ep = True
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if eff_excl and is_priv_ep:
+                        continue
+                    try:
+                        ep_obj = self.epic_mod.load_epic(ep_root, repo_root=self.repo_root)
+                    except TypeError:
+                        try:
+                            ep_obj = self.epic_mod.load_epic(ep_root)
+                        except Exception:  # noqa: BLE001
+                            continue
+                    except Exception:  # noqa: BLE001
+                        continue
+                    ep_meta: dict[str, Any] = {}
+                    ep_meta_dir = cns_config.resolve_epic_meta_dir(ep_root)
+                    ep_md_path = ep_meta_dir / "EPIC.md"
+                    if ep_md_path.is_symlink():
+                        continue
+                    if ep_md_path.is_file():
+                        try:
+                            ep_raw = ep_md_path.read_text(encoding="utf-8", errors="replace")
+                            fm_res = self.epic_mod.split_front_matter(ep_raw)
+                            fm_text = fm_res[0] if isinstance(fm_res, tuple) else ""
+                            if fm_text:
+                                loaded_fm = cns_config.yaml_safe_load(fm_text)
+                                if isinstance(loaded_fm, dict):
+                                    ep_meta = loaded_fm
+                        except Exception:  # noqa: BLE001
+                            if eff_excl:
+                                continue
+                    ep_status = str(ep_meta.get("status") or "active").strip().lower()
+                    if ep_status in terminal_epic_statuses:
+                        continue
+                    ep_vis = str(ep_meta.get("visibility") or "").strip().lower()
+                    ep_scope_raw = str(ep_meta.get("scope_id") or "").strip().lower()
+                    if ep_meta.get("is_private") is True or ep_meta.get("private") is True or ep_vis in ("local_private", "private", "restricted"):
+                        is_priv_ep = True
+                    ep_scope = ep_scope_raw or ("local_private" if is_priv_ep else (ep_vis if ep_vis in ("repo_private", "public") else "public"))
+                    if eff_excl and ep_scope != "public":
+                        continue
+                    if not eff_viewer.can_see(ep_scope):
+                        continue
+
+                    try:
+                        try:
+                            cards, _ = self.epic_mod.load_cards(ep_obj, viewer=eff_viewer)
+                        except TypeError:
+                            cards, _ = self.epic_mod.load_cards(ep_obj)
+                    except Exception:  # noqa: BLE001
+                        cards = {}
+
+                    try:
+                        q_rev = str(self.epic_mod.compute_queue_rev(ep_obj, cards, repo_root=self.repo_root))
+                    except Exception:  # noqa: BLE001
+                        q_rev = ""
+                    ep_id = str(getattr(ep_obj, "name", "") or ep_root.name).strip()
+                    ep_title = str(ep_meta.get("title") or ep_meta.get("name") or ep_id).strip()
+                    ep_stream_id = str(ep_meta.get("stream") or ep_meta.get("stream_id") or "").strip()
+                    ep_stream_title = stream_by_id.get(ep_stream_id, {}).get("title") or ep_stream_id
+                    if q_rev:
+                        queue_revs[ep_id] = q_rev
+
+                    ep_total = 0
+                    ep_done = 0
+                    ep_in_prog = 0
+                    ep_blocked = 0
+                    ep_todo = 0
+                    ep_updated = str(ep_meta.get("updated") or ep_meta.get("created") or "").strip()
+
+                    for cid in sorted(cards):
+                        c = cards[cid]
+                        c_meta = getattr(c, "meta", None) if isinstance(getattr(c, "meta", None), dict) else {}
+                        if c_meta.get("archived") is True or c_meta.get("trashed") is True:
+                            continue
+                        c_vis = str(c_meta.get("visibility") or "").strip().lower()
+                        c_scope_raw = str(c_meta.get("scope_id") or "").strip().lower()
+                        c_priv = bool(
+                            is_priv_ep
+                            or c_meta.get("is_private") is True
+                            or c_meta.get("private") is True
+                            or c_vis in ("local_private", "private", "restricted")
+                        )
+                        c_scope = c_scope_raw or ("local_private" if c_priv else ep_scope)
+                        if eff_excl and c_scope != "public":
+                            continue
+                        if not eff_viewer.can_see(c_scope):
+                            continue
+
+                        c_status = str(getattr(c, "status", "todo") or "todo").strip().lower()
+                        c_held = False
+                        try:
+                            c_held = bool(self.epic_mod.is_card_held(c))
+                        except Exception:  # noqa: BLE001
+                            c_held = bool(c_meta.get("hold"))
+                        c_deps = list(getattr(c, "deps", None) or c_meta.get("depends_on") or [])
+                        deps_all_done = True
+                        if c_deps and c_status == "todo":
+                            for d_id in c_deps:
+                                try:
+                                    if not self.epic_mod.dep_done(cards, d_id):
+                                        deps_all_done = False
+                                        break
+                                except Exception:  # noqa: BLE001
+                                    deps_all_done = False
+                                    break
+                        if c_status == "todo":
+                            if c_held:
+                                eff_status = "held"
+                            elif not deps_all_done:
+                                eff_status = "waiting_deps"
+                            else:
+                                eff_status = "ready"
+                        else:
+                            eff_status = c_status
+
+                        c_tags = [str(t).strip() for t in (c_meta.get("tags") or []) if str(t or "").strip()]
+                        c_kind = str(c_meta.get("kind") or "task").strip().lower()
+                        c_is_bug = c_kind == "bug" or any(t.lower() == "bug" for t in c_tags)
+                        c_agent = str(c_meta.get("agent") or "").strip()
+                        c_owner = str(c_meta.get("owner") or "").strip()
+                        c_claimed_by = c_agent or c_owner
+                        c_claimed = bool(c_claimed_by and c_status in ("in_progress", "claimed", "active"))
+                        c_stream_id = str(c_meta.get("stream") or c_meta.get("stream_id") or ep_stream_id).strip()
+                        c_stream_title = stream_by_id.get(c_stream_id, {}).get("title") or ep_stream_title or c_stream_id
+                        c_updated = str(c_meta.get("updated") or c_meta.get("claimed_at") or c_meta.get("created") or "").strip()
+                        if c_updated > ep_updated:
+                            ep_updated = c_updated
+
+                        ep_total += 1
+                        if c_status in _OVERVIEW_DONE_STATUSES:
+                            ep_done += 1
+                        elif c_status in ("in_progress", "claimed", "active"):
+                            ep_in_prog += 1
+                        elif c_status in ("blocked", "wait-human", "wait_human", "awaiting_owner"):
+                            ep_blocked += 1
+                        else:
+                            ep_todo += 1
+
+                        kanban_items.append(
+                            {
+                                "id": str(getattr(c, "id", cid) or cid),
+                                "uid": f"{ep_id}/{getattr(c, 'id', cid) or cid}",
+                                "item_kind": "card",
+                                "epic_id": ep_id,
+                                "epic_title": ep_title,
+                                "stream_id": c_stream_id,
+                                "stream_title": c_stream_title,
+                                "title": str(getattr(c, "title", "") or c_meta.get("title") or cid),
+                                "status": c_status,
+                                "effective_status": eff_status,
+                                "stage": str(getattr(c, "stage", "") or c_meta.get("stage") or ""),
+                                "kind": c_kind,
+                                "is_bug": c_is_bug,
+                                "severity": str(c_meta.get("severity") or ""),
+                                "priority": str(c_meta.get("priority") or ""),
+                                "tags": c_tags,
+                                "owner": c_owner,
+                                "agent": c_agent,
+                                "claimed": c_claimed,
+                                "claimed_by": c_claimed_by if c_claimed else "",
+                                "claim_epoch": int(c_meta.get("claim_epoch") or 0),
+                                "hold": c_held,
+                                "hold_reason": str(c_meta.get("hold_reason") or ""),
+                                "depends_on": [str(d) for d in c_deps],
+                                "owns_paths": [str(p) for p in (c_meta.get("owns_paths") or []) if str(p or "").strip()],
+                                "updated_at": c_updated,
+                                "scope_id": c_scope,
+                                "is_private": c_priv,
+                                "queue_rev": q_rev,
+                                "excerpt": str(c_meta.get("summary") or c_meta.get("title") or "")[:180],
+                            }
+                        )
+
+                    active_epics.append(
+                        {
+                            "id": ep_id,
+                            "title": ep_title,
+                            "status": ep_status,
+                            "stream_id": ep_stream_id,
+                            "stream_title": ep_stream_title,
+                            "stage": str(ep_meta.get("stage") or ""),
+                            "queue_rev": q_rev,
+                            "done": ep_done,
+                            "total": ep_total,
+                            "in_progress": ep_in_prog,
+                            "blocked": ep_blocked,
+                            "todo": ep_todo,
+                            "card_count": ep_total,
+                            "updated_at": ep_updated,
+                            "scope_id": ep_scope,
+                            "is_private": is_priv_ep,
+                        }
+                    )
+
+                active_epics.sort(key=lambda e: (str(e.get("updated_at") or ""), str(e.get("id") or "")), reverse=True)
+                return {
+                    "schema_version": 2,
+                    "progressive_tier": "kanban",
+                    "active_only": True,
+                    "meta": {
+                        "repo_id": self.repo_id,
+                        "counts": {
+                            "epics": len(active_epics),
+                            "cards": len(kanban_items),
+                            "total_cards": len(kanban_items),
+                            "done": sum(e["done"] for e in active_epics),
+                            "in_progress": sum(e["in_progress"] for e in active_epics),
+                            "blocked": sum(e["blocked"] for e in active_epics),
+                            "todo": sum(e["todo"] for e in active_epics),
+                        },
+                        "visible_scopes": sorted(eff_viewer.visible),
+                        "viewer_clearance_hash": req_clearance_hash,
+                    },
+                    "streams": streams_cfg,
+                    "epics": active_epics,
+                    "items": kanban_items,
+                    "board": {"queue_revs": queue_revs},
+                }
+
+            raw_bytes, etag = self.get_or_compute_endpoint_cache(
+                "kanban",
+                (bool(eff_excl),),
+                viewer_hash=req_clearance_hash,
+                sig=kb_sig,
+                max_age_seconds=5.0,
+                compute_fn=_compute_kanban_payload,
+                bypass_cache=force,
+            )
+            gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+            return {
+                "json_bytes": raw_bytes,
+                "gzip_bytes": gz_bytes,
+                "etag": etag,
+                "viewer_clearance_hash": req_clearance_hash,
+                "sig": kb_sig,
+            }
+
     def get_overview_entry(
         self,
         *,
@@ -14532,6 +14924,7 @@ class _RepoContext:
                         if hit is not None:
                             return dict(hit)
                 overview_snap = self._build_tier1_overview_payload(t1_store, eff_viewer)
+                overview_snap["active_workstreams"] = self._collect_overview_workstreams(eff_viewer, _eff_excl)
                 raw_bytes = json.dumps(overview_snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
                 sem_key = hashlib.sha256(raw_bytes).hexdigest()[:16]
@@ -14580,6 +14973,7 @@ class _RepoContext:
             )
             full_snap = snap_entry["snapshot"]
             overview_snap = build_overview_snapshot(full_snap)
+            overview_snap["active_workstreams"] = self._collect_overview_workstreams(eff_viewer, _eff_excl)
             raw_bytes = json.dumps(overview_snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
             sem_key = hashlib.sha256(raw_bytes).hexdigest()[:16]
@@ -22201,6 +22595,214 @@ def create_live_server(
                     cache_control="no-store",
                 )
                 return
+            if route_path == "/api/kanban.json":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                kb_entry = ctx.get_kanban_entry(force=force, viewer=req_viewer)
+                etag = str(kb_entry["etag"])
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
+                    return
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    kb_entry["json_bytes"],
+                    head_only=head_only,
+                    etag=etag,
+                    vary=_SCOPE_VARY_HEADERS,
+                    precompressed_gzip=kb_entry.get("gzip_bytes"),
+                )
+                return
+            if route_path == "/api/recap":
+                recap_mod = _load_cns_recap()
+                if recap_mod is None:
+                    self._send_json(503, {"ok": False, "error": "recap_unavailable"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                    return
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+
+                def _opt_param(name: str) -> str:
+                    return str((qs.get(name) or [""])[0] or "").strip()
+
+                epic_q = _opt_param("epic")
+                session_q = _opt_param("session")
+                ws_q = _opt_param("workstream")
+                for p_name, p_val in (("epic", epic_q), ("session", session_q), ("workstream", ws_q)):
+                    if p_val and ("\x00" in p_val or ".." in p_val.replace("\\", "/").split("/")):
+                        self._send_json(400, {"ok": False, "error": "invalid_parameter", "parameter": p_name}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                        return
+                full_raw = _opt_param("full").lower()
+                full_q = full_raw in ("1", "true", "yes")
+                max_lines_raw = _opt_param("max_lines")
+                try:
+                    max_lines_q = max(6, min(200, int(max_lines_raw))) if max_lines_raw else int(recap_mod.DEFAULT_MAX_LINES)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid_max_lines"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                    return
+                recap_sig = (
+                    f"{req_clearance_hash}:{ctx._compute_board_dir_sig(viewer=req_viewer) or 'none'}:"
+                    f"{epic_q}:{session_q}:{ws_q}:{int(full_q)}:{max_lines_q}:{int(time.time() // 5)}"
+                )
+
+                def _compute_recap_payload() -> dict[str, Any]:
+                    res = recap_mod.build_human_recap(
+                        ctx.repo_root,
+                        epic=epic_q or None,
+                        session=session_q or None,
+                        workstream=ws_q or None,
+                        full=full_q,
+                        max_lines=max_lines_q,
+                        viewer=req_viewer,
+                        exclude_private=req_excl,
+                        epic_mod=epic_mod,
+                    )
+                    if req_excl and isinstance(res, dict):
+                        res = {k: v for k, v in res.items() if k != "repo_root"}
+                    return res
+
+                raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
+                    "recap",
+                    (epic_q, session_q, ws_q, full_q, max_lines_q, bool(req_excl)),
+                    viewer_hash=req_clearance_hash,
+                    sig=recap_sig,
+                    max_age_seconds=5.0,
+                    etag_strip_keys=("updated_at",),
+                    compute_fn=_compute_recap_payload,
+                    bypass_cache=force,
+                )
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
+                    return
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
+                return
+            if route_path == "/api/workstreams":
+                recap_mod = _load_cns_recap()
+                if recap_mod is None:
+                    self._send_json(503, {"ok": False, "error": "recap_unavailable"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                    return
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                limit_raw = str((qs.get("limit") or [""])[0] or "").strip()
+                try:
+                    limit_q = max(1, min(50, int(limit_raw))) if limit_raw else 10
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid_limit"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                    return
+                ws_sig = f"{req_clearance_hash}:{ctx._compute_board_dir_sig(viewer=req_viewer) or 'none'}:{limit_q}:{int(time.time() // 5)}"
+
+                def _compute_ws_payload() -> dict[str, Any]:
+                    res = recap_mod.collect_active_workstreams(
+                        ctx.repo_root,
+                        viewer=req_viewer,
+                        exclude_private=req_excl,
+                        limit=limit_q,
+                        epic_mod=epic_mod,
+                    )
+                    if req_excl and isinstance(res, dict):
+                        res = {k: v for k, v in res.items() if k != "repo_root"}
+                    return res
+
+                raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
+                    "workstreams",
+                    (limit_q, bool(req_excl)),
+                    viewer_hash=req_clearance_hash,
+                    sig=ws_sig,
+                    max_age_seconds=5.0,
+                    etag_strip_keys=("updated_at",),
+                    compute_fn=_compute_ws_payload,
+                    bypass_cache=force,
+                )
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
+                    return
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
+                return
+            if route_path == "/api/sessions/find":
+                recall_mod = _load_cns_recall()
+                if recall_mod is None:
+                    self._send_json(503, {"ok": False, "error": "recall_unavailable"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                    return
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                q_val = str((qs.get("q") or [""])[0] or "")
+                limit_raw = str((qs.get("limit") or [""])[0] or "").strip()
+                try:
+                    limit_q = max(1, min(50, int(limit_raw))) if limit_raw else 10
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid_limit"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                    return
+                try:
+                    sf_res = recall_mod.find_sessions(
+                        ctx.repo_root,
+                        q_val,
+                        limit=limit_q,
+                        viewer=req_viewer,
+                        exclude_private=req_excl,
+                        rebuild=False,
+                    )
+                except recall_mod.RecallSecurityError as exc:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": str(exc)}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                    return
+                except recall_mod.RecallError as exc:
+                    self._send_json(500, {"ok": False, "error": "session_find_error", "message": str(exc)}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                    return
+                sf_etag_obj = {k: v for k, v in sf_res.items() if k != "elapsed_ms"}
+                sf_etag = f'"{hashlib.sha256(json.dumps(sf_etag_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]}-{req_clearance_hash}"'
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    sf_etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(sf_etag, vary=_SCOPE_VARY_HEADERS)
+                    return
+                sf_bytes = json.dumps(sf_res, ensure_ascii=False).encode("utf-8")
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    sf_bytes,
+                    head_only=head_only,
+                    etag=sf_etag,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
+                return
             if route_path == "/api/attention":
                 att_mod = _load_cns_attention()
                 if att_mod is None:
@@ -24305,6 +24907,18 @@ def create_live_server(
                 local_ident_att, actor_handle = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
                 repo_cfg_att = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root) if hasattr(cns_config, "load_repo_config") else {}
                 team_cfg_att = cns_config.load_team_config(repo_cfg_att) if hasattr(cns_config, "load_team_config") else {}
+                act_req_chk = str(body.get("action") or "ack").strip().lower()
+                note_req_val = str(body.get("note") or "")
+                if act_req_chk == "custom" and not note_req_val.strip():
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "empty_custom_note",
+                            "message": "A non-empty note is required for custom reply actions.",
+                        },
+                    )
+                    return
                 if isinstance(team_cfg_att, dict) and team_cfg_att.get("mode") == "multi_user":
                     if str(local_ident_att.get("role") or "").lower() != "leader":
                         eff_cat = cat_req
@@ -24318,9 +24932,8 @@ def create_live_server(
                             item_id_chk = str(body.get("item_id") or body.get("id") or "").strip()
                             hit_chk = next((i for i in (att_snap_chk.get("items") or []) if i.get("id") == item_id_chk), None)
                             eff_cat = str(hit_chk.get("category") or "").strip().lower() if hit_chk else ""
-                        act_req_chk = str(body.get("action") or "ack").strip().lower()
                         if eff_cat in ("action_approvals", "decisions", "owner_inbox") or (
-                            eff_cat == "direct_mentions" and act_req_chk in ("answer", "reply")
+                            eff_cat == "direct_mentions" and act_req_chk in ("answer", "reply", "custom")
                         ):
                             self._send_json(403, {"ok": False, "error": "forbidden_role", "message": "Leader role required for owner-level attention resolution."})
                             return
@@ -24328,8 +24941,8 @@ def create_live_server(
                     ctx.repo_root,
                     str(body.get("item_id") or body.get("id") or ""),
                     category=cat_req or None,
-                    action=str(body.get("action") or "ack").strip().lower(),
-                    note=str(body.get("note") or ""),
+                    action=act_req_chk,
+                    note=note_req_val,
                     actor=actor_handle,
                     viewer=req_viewer,
                     exclude_private=req_excl,

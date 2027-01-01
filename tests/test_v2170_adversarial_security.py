@@ -512,10 +512,10 @@ def test_mcp_profile_freeze_full_only_run_and_allowed_profiles(tmp_path: Path) -
     assert len(srv_prim._permitted_tools()) == 7
     assert len(srv_cloud._permitted_tools()) == 14
     assert len(srv_core._permitted_tools()) == 20
-    assert len(srv_ro._permitted_tools()) == 51
-    assert len(srv_oro._permitted_tools()) == 51
-    assert len(srv_cos._permitted_tools()) == 93
-    assert len(srv_full._permitted_tools()) == 96
+    assert len(srv_ro._permitted_tools()) == 52
+    assert len(srv_oro._permitted_tools()) == 52
+    assert len(srv_cos._permitted_tools()) == 94
+    assert len(srv_full._permitted_tools()) == 97
 
     # None of the compact profiles expose new v2.17 tools
     for srv in (srv_inbox, srv_prim, srv_cloud, srv_core):
